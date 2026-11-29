@@ -97,7 +97,7 @@ fn main(boot: BootInfo) -> ! {
         }
     }
     kprintln!("nothing to do; halting");
-    qemu::exit(qemu::EXIT_SUCCESS);
+    arch::halt_forever()
 }
 
 #[panic_handler]
