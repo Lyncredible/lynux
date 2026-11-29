@@ -30,6 +30,7 @@ pub mod net;
 pub mod ns;
 pub mod pci;
 pub mod pidfd;
+pub mod pidns;
 pub mod pipe;
 pub mod pty;
 pub mod pvh;

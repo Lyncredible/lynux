@@ -299,7 +299,10 @@ pub fn on_exec(tf: &mut TrapFrame) {
         (s.options, s.seized)
     };
     if opts & O_TRACEEXEC != 0 {
-        event(tf, EVENT_EXEC, t.tid as u64);
+        // The (former) thread id as the tracer numbers it.
+        let tracer = t.ptrace.st.lock().tracer.upgrade();
+        let nr = tracer.map_or(t.tid, |tr| tr.ns.lock().pid.nr(t.tid));
+        event(tf, EVENT_EXEC, nr as u64);
     } else if !seized {
         signal::send_thread(&current_arc(), SIGTRAP);
     }
@@ -532,7 +535,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
         attach(&me, &parent, false, 0);
         return Ok(0);
     }
-    let t = find_task(pid).ok_or(ESRCH)?;
+    let t = crate::pidns::find_task(pid).ok_or(ESRCH)?;
     if req == ATTACH || req == SEIZE {
         if Arc::ptr_eq(&t.process, &me.process)
             || traced(&t)
@@ -723,9 +726,9 @@ pub fn sys_process_vm(
         return Err(EINVAL);
     }
     // Any thread id works, as on Linux.
-    let t = match find_task(pid) {
+    let t = match crate::pidns::find_task(pid) {
         Some(t) => t,
-        None => find_process(pid)
+        None => crate::pidns::find_process(pid)
             .and_then(|p| p.main_thread())
             .ok_or(ESRCH)?,
     };

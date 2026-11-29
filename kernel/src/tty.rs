@@ -660,7 +660,8 @@ impl Tty {
                 if s.session != p.sid() {
                     return Err(ENOTTY);
                 }
-                uaccess::write::<i32>(arg, s.pgrp as i32)?;
+                // Process group and session ids in the caller's PID namespace.
+                uaccess::write::<i32>(arg, crate::pidns::vnr(s.pgrp) as i32)?;
                 Ok(0)
             }
             0x5410 => {
@@ -668,6 +669,7 @@ impl Tty {
                 if pg <= 0 {
                     return Err(EINVAL);
                 }
+                let pg = crate::pidns::global_id(pg as u32) as i32;
                 if self.st.lock().session != p.sid() {
                     return Err(ENOTTY);
                 }
@@ -686,7 +688,7 @@ impl Tty {
                 if s == 0 || s != p.sid() {
                     return Err(ENOTTY);
                 }
-                uaccess::write::<i32>(arg, s as i32)?;
+                uaccess::write::<i32>(arg, crate::pidns::vnr(s) as i32)?;
                 Ok(0)
             }
             0x540e => {

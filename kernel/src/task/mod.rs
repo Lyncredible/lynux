@@ -316,8 +316,13 @@ pub fn register_process(p: &Arc<Process>) {
     PROCS.lock().insert(p.pid, Arc::downgrade(p));
 }
 
+/// Forget a reaped process, releasing its PID-namespace numbers.
 pub fn unregister_process(pid: u32) {
-    PROCS.lock().remove(&pid);
+    let p = PROCS.lock().remove(&pid).and_then(|w| w.upgrade());
+    if let Some(p) = p {
+        let ns = p.ns.lock().pid.clone();
+        crate::pidns::detach(&ns, pid);
+    }
 }
 
 /// Allocate a task whose kernel stack holds `tf`; it starts in `task_start`.
@@ -363,8 +368,14 @@ pub fn new_task(
     t
 }
 
+/// Forget an exited thread; a non-leader's PID-namespace numbers go too (a
+/// leader's stay with its zombie until it is reaped).
 pub fn unregister_task(tid: u32) {
-    TASKS.lock().remove(&tid);
+    let t = TASKS.lock().remove(&tid).and_then(|w| w.upgrade());
+    if let Some(t) = t.filter(|t| t.tid != t.process.pid) {
+        let ns = t.process.ns.lock().pid.clone();
+        crate::pidns::detach(&ns, tid);
+    }
 }
 
 /// Make the boot context the idle task.

@@ -30,14 +30,14 @@ fn cpu_clock(id: i32) -> KResult<u64> {
         let t = if pid == 0 {
             Some(crate::task::current_arc())
         } else {
-            crate::task::find_task(pid)
+            crate::pidns::find_task(pid)
         };
         t.ok_or(EINVAL)?.times.get()
     } else {
         let p = if pid == 0 {
             Some(current().process.clone())
         } else {
-            crate::task::find_process(pid)
+            crate::pidns::find_process(pid)
         };
         crate::task::acct::process_times(&*p.ok_or(EINVAL)?)
     };
@@ -232,7 +232,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
             SIGEV_NONE => (0, None, Some(value)),
             SIGEV_SIGNAL => (signo as u32, None, Some(value)),
             n if n == SIGEV_THREAD_ID | SIGEV_SIGNAL || n == SIGEV_THREAD_ID => {
-                let th = crate::task::find_task(tid as u32)
+                let th = crate::pidns::find_task(tid as u32)
                     .filter(|x| alloc::sync::Arc::ptr_eq(&x.process, p))
                     .ok_or(EINVAL)?;
                 (signo as u32, Some(th), Some(value))

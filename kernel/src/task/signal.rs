@@ -1,5 +1,5 @@
 //! POSIX signals with Linux x86_64 rt_sigframe layout.
-use super::{ChildEvent, Process, State, Task, current, find_process};
+use super::{ChildEvent, Process, State, Task, current};
 use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::uaccess;
@@ -373,6 +373,8 @@ pub fn fill_siginfo(p: &Process, sig: u32, timer: Option<super::itimer::TimerInf
         b[24..32].copy_from_slice(&value.to_le_bytes());
     } else if sig == SIGCHLD {
         if let Some((code, pid, status)) = sigchld_info(p) {
+            // The child's number in the receiver's namespace.
+            let pid = p.ns.lock().pid.nr(pid);
             b[8..12].copy_from_slice(&code.to_le_bytes());
             b[16..20].copy_from_slice(&pid.to_le_bytes());
             b[24..28].copy_from_slice(&status.to_le_bytes());
@@ -386,22 +388,42 @@ fn kick(t: &Arc<Task>, sig: u32) {
     }
 }
 
+/// A signal sent by the current process that the init of a (non-initial)
+/// PID namespace drops (Linux SIGNAL_UNKILLABLE): one it has no handler
+/// for, unless SIGKILL or SIGSTOP from an ancestor namespace.
+pub fn init_drops(target: &Process, sig: u32) -> bool {
+    let ns = target.ns.lock().pid.clone();
+    if ns.is_init() || ns.nr(target.pid) != 1 || sig == 0 {
+        return false;
+    }
+    let from_outside = ns.nr(current().pid()) == 0;
+    target.sig.lock().actions[sig as usize].handler == SIG_DFL
+        && !(from_outside && (sig == SIGKILL || sig == SIGSTOP))
+}
+
+/// kill(2): `pid` in the caller's PID namespace; -1 is every process it
+/// can see except its namespace's init and itself.
 pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     let me = current();
+    let ns = crate::pidns::current();
     let targets: alloc::vec::Vec<Arc<Process>> = if pid > 0 {
-        alloc::vec![find_process(pid as u32).ok_or(ESRCH)?]
+        alloc::vec![crate::pidns::find_process(pid as u32).ok_or(ESRCH)?]
+    } else if pid == -1 {
+        crate::pidns::visible_processes()
+            .into_iter()
+            .filter(|p| ns.nr(p.pid) > 1 && p.pid != me.pid() && p.zombie.lock().is_none())
+            .collect()
     } else {
         let pg = if pid == 0 {
             me.process.pgid()
-        } else if pid == -1 {
-            0
         } else {
-            (-pid) as u32
+            ns.global((-pid) as u32).ok_or(ESRCH)?
         };
+        // Every member of the group, even outside the caller's namespace:
+        // Linux signals the group itself (struct pid), not visible numbers.
         super::all_processes()
             .into_iter()
-            .filter(|p| p.pid > 1 && (pg == 0 || p.pgid() == pg) && p.zombie.lock().is_none())
-            .filter(|p| pid != -1 || p.pid != me.pid())
+            .filter(|p| p.pid > 1 && p.pgid() == pg && p.zombie.lock().is_none())
             .collect()
     };
     if targets.is_empty() {
@@ -415,7 +437,9 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     for p in targets {
         if super::cred::may_signal(&me.process, &p, sig) {
             any = true;
-            send_process(&p, sig);
+            if !init_drops(&p, sig) {
+                send_process(&p, sig);
+            }
         }
     }
     if any { Ok(()) } else { Err(EPERM) }

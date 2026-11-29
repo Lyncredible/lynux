@@ -215,6 +215,9 @@ fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
         .map(|m| m.root.clone())
 }
 
+/// Where the mount rooted at `root` is attached. Mounts of a filesystem on
+/// its own root (proc over /proc: one instance, the same nodes) are
+/// skipped, giving the underlying mount's point.
 fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
     let k = key(root);
     table()
@@ -222,7 +225,7 @@ fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
         .lock()
         .iter()
         .rev()
-        .find(|m| key(&m.root) == k)
+        .find(|m| key(&m.root) == k && key(&m.point) != k)
         .map(|m| m.point.clone())
 }
 
@@ -455,6 +458,9 @@ fn walk(
         while let Some(m) = mounted_on(&child) {
             if no_xdev {
                 return Err(EXDEV); // into a mount
+            }
+            if key(&m) == key(&child) {
+                break; // stacked on itself
             }
             child = m;
         }

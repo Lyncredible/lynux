@@ -1249,7 +1249,13 @@ fn posix_lock(f: &Arc<File>, cmd: i32, arg: u64) -> KResult<u64> {
             match c {
                 Some((p, t)) => {
                     fl[0..2].copy_from_slice(&t.to_le_bytes());
-                    fl[24..28].copy_from_slice(&(p as i32).to_le_bytes());
+                    // OFD locks (36) report -1; others the holder's number.
+                    let nr = if cmd == 36 {
+                        -1
+                    } else {
+                        crate::pidns::vnr(p) as i32
+                    };
+                    fl[24..28].copy_from_slice(&nr.to_le_bytes());
                 }
                 None => fl[0..2].copy_from_slice(&2i16.to_le_bytes()),
             }
