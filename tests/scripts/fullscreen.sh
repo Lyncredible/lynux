@@ -28,7 +28,7 @@ $T send-keys -t w 'nano -I n.txt' Enter
 screen "GNU nano"
 $T send-keys -t w 'typed in nano'
 $T send-keys -t w C-o
-screen "Write to File"
+screen "File Name to Write\|Write to File"
 $T send-keys -t w Enter
 screen "Wrote 1 line"
 $T send-keys -t w C-x
