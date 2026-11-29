@@ -71,6 +71,10 @@ fn do_clone(
     {
         return Err(EINVAL);
     }
+    // Shared handlers need a shared address space (Linux).
+    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return Err(EINVAL);
+    }
     // Namespaces are per process: none can be created for a thread.
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
@@ -92,8 +96,6 @@ fn do_clone(
         child_ns.pid.clone()
     };
     let tid = alloc_tid();
-    crate::pidns::attach(&pidns, tid)?;
-    let numbered = Numbered(&pidns, tid, true);
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         let i = me.inner.lock();
         (
@@ -122,7 +124,10 @@ fn do_clone(
     } else {
         Arc::new(SpinLock::new(fs.lock().clone()))
     };
+    // PID-namespace numbers are taken only once nothing else can fail, so
+    // every number given out (above all a namespace's 1) names a task.
     let process = if flags & CLONE_THREAD != 0 {
+        crate::pidns::attach(&pidns, tid)?;
         me.process.clone()
     } else {
         let parent = if flags & CLONE_PARENT != 0 {
@@ -130,6 +135,7 @@ fn do_clone(
         } else {
             me.process.clone()
         };
+        crate::pidns::attach(&pidns, tid)?;
         let p = Process::new(
             tid,
             Arc::downgrade(&parent),
@@ -206,14 +212,14 @@ fn do_clone(
         *child.sched.lock() = sched;
     }
     process.threads.lock().push(child.clone());
-    numbered.keep();
     // The parent sees the child's number in its namespace; the child its own.
+    // The child exists now: a fault in these stores is ignored, as Linux.
     let vtid = crate::pidns::vnr(tid);
     if flags & CLONE_PARENT_SETTID != 0 {
-        uaccess::write::<u32>(ptid, vtid)?;
+        let _ = uaccess::write::<u32>(ptid, vtid);
     }
     if flags & CLONE_CHILD_SETTID != 0 {
-        write_u32_in(&mm, ctid, pidns.nr(tid))?;
+        let _ = write_u32_in(&mm, ctid, pidns.nr(tid));
     }
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
@@ -230,23 +236,6 @@ fn do_clone(
         });
     }
     Ok(vtid as u64)
-}
-
-/// The numbers of a task being created, released unless kept.
-struct Numbered<'a>(&'a crate::pidns::PidNs, u32, bool);
-
-impl Numbered<'_> {
-    fn keep(mut self) {
-        self.2 = false;
-    }
-}
-
-impl Drop for Numbered<'_> {
-    fn drop(&mut self) {
-        if self.2 {
-            crate::pidns::detach(self.0, self.1);
-        }
-    }
 }
 
 /// Whether `p` is the init (number 1) of a PID namespace, including the

@@ -218,6 +218,37 @@ static void t_setns(void) {
     CHECK(reap(h) == 0);
 }
 
+// kill(0) signals the caller's whole process group, members outside its
+// namespace included (as Linux); a failed first clone still leaves pid 1.
+static volatile int usr1;
+static void on_usr1(int s) {
+    (void)s;
+    usr1++;
+}
+
+static void t_group(void) {
+    pid_t h = fork();
+    if (h == 0) {
+        signal(SIGUSR1, on_usr1);
+        EXPECT(setpgid(0, 0) == 0);
+        EXPECT(unshare(CLONE_NEWPID) == 0);
+        // Fails before any number is taken; so does a thread clone.
+        EXPECT(syscall(SYS_clone3, (void *)0, 8) == -1 && errno == EINVAL);
+        EXPECT(syscall(SYS_clone, CLONE_SIGHAND | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
+        // A bad parent_tid pointer doesn't fail the clone.
+        pid_t c = (pid_t)syscall(SYS_clone, CLONE_PARENT_SETTID | SIGCHLD, 0, (void *)8, 0, 0);
+        if (c == 0) {
+            if (getpid() != 1 || getpgrp() != 0) _exit(1);
+            _exit(kill(0, SIGUSR1) == 0 ? 0 : 1);
+        }
+        EXPECT(c > 0 && reap(c) == 0);
+        for (int i = 0; i < 100 && !usr1; i++) msleep(10);
+        EXPECT(usr1 == 1);
+        _exit(0);
+    }
+    CHECK(reap(h) == 0);
+}
+
 // clone(CLONE_NEWPID) and nesting up to 32 levels.
 static int depth(int n) {
     if (unshare(CLONE_NEWPID) != 0) return errno == ENOSPC ? n : -1;
@@ -244,6 +275,7 @@ int main(void) {
     t_init_exit();
     t_setns();
     t_nesting();
+    t_group();
     t_unshare(); // last: it changes our pid_for_children
     if (fails == 0) printf("TEST PASS pidns\n");
     return fails != 0;

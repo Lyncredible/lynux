@@ -419,6 +419,8 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
         } else {
             ns.global((-pid) as u32).ok_or(ESRCH)?
         };
+        // Every member of the group, even outside the caller's namespace:
+        // Linux signals the group itself (struct pid), not visible numbers.
         super::all_processes()
             .into_iter()
             .filter(|p| p.pid > 1 && p.pgid() == pg && p.zombie.lock().is_none())

@@ -134,7 +134,7 @@ pub fn attach(ns: &Arc<PidNs>, g: u32) -> KResult<()> {
             if st.dead {
                 drop(st);
                 for d in done {
-                    detach_one(d, g);
+                    unattach_one(d, g);
                 }
                 return Err(ENOMEM);
             }
@@ -153,6 +153,18 @@ fn detach_one(n: &PidNs, g: u32) {
     let mut st = n.st.lock();
     if let Some(nr) = st.to_local.remove(&g) {
         st.to_global.remove(&nr);
+    }
+}
+
+/// Undo a just-made allocation: the number is handed out again if it was
+/// the last one (so a namespace whose first task failed still gets 1).
+fn unattach_one(n: &PidNs, g: u32) {
+    let mut st = n.st.lock();
+    if let Some(nr) = st.to_local.remove(&g) {
+        st.to_global.remove(&nr);
+        if st.next == nr + 1 {
+            st.next = nr;
+        }
     }
 }
 
