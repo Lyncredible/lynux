@@ -317,6 +317,11 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         213 | 291 => Err(ENOSYS), // epoll
         217 => sys_getdents64(i(a[0]), a[1], a[2]),
         218 => proc::sys_set_tid_address(a[0]),
+        222 => time::sys_timer_create(i(a[0]), a[1], a[2]),
+        223 => time::sys_timer_settime(i(a[0]), i(a[1]), a[2], a[3]),
+        224 => time::sys_timer_gettime(i(a[0]), a[1]),
+        225 => time::sys_timer_getoverrun(i(a[0])),
+        226 => time::sys_timer_delete(i(a[0])),
         228 => time::sys_clock_gettime(i(a[0]), a[1]),
         229 => time::sys_clock_getres(i(a[0]), a[1]),
         230 => time::sys_clock_nanosleep(i(a[0]), i(a[1]), a[2], a[3]),

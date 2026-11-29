@@ -100,43 +100,188 @@ fn ignored(p: &Process, sig: u32) -> bool {
     a.handler == SIG_IGN || (a.handler == SIG_DFL && default_action(sig) == Default_::Ign)
 }
 
-/// Send a signal to a whole process.
-pub fn send_process(p: &Arc<Process>, sig: u32) {
-    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
-        return;
-    }
-    if sig == SIGCONT || sig == SIGKILL {
-        // Resume a stopped process; drop pending stop signals.
-        if p.stopped.swap(false, Ordering::Relaxed) {
-            *p.event.lock() = ChildEvent::Continued;
-            notify_parent(p, SIGCHLD);
+/// A POSIX timer notification queued in a pending set (thread or process).
+#[derive(Clone, Copy)]
+pub struct TimerNote {
+    pub signo: u32,
+    pub id: i32,
+    pub value: u64,
+}
+
+// Each pending set has three parts kept in sync under its lock: `bits`
+// (what everyone reads), `plain` (ordinary signals) and `notes` (timers).
+fn set_bits(bits: &mut SigSet, plain: SigSet, notes: &[TimerNote]) {
+    *bits = plain | notes.iter().fold(0, |m, n| m | bit(n.signo));
+}
+
+/// Standard (non-RT) signals don't queue: a second instance is dropped.
+fn coalesces(bits: SigSet, sig: u32) -> bool {
+    sig < 32 && bits & bit(sig) != 0
+}
+
+/// Make an ordinary `sig` pending for thread `i`.
+pub fn raise_thread(i: &mut super::TaskInner, sig: u32) {
+    i.plain |= bit(sig);
+    set_bits(&mut i.pending, i.plain, &i.notes);
+}
+
+fn raise_shared(s: &mut super::SigState, sig: u32) {
+    s.shared_plain |= bit(sig);
+    set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
+}
+
+fn flush_set(
+    bits: &mut SigSet,
+    plain: &mut SigSet,
+    notes: &mut alloc::vec::Vec<TimerNote>,
+    mask: SigSet,
+    gone: &mut alloc::vec::Vec<i32>,
+) {
+    *plain &= !mask;
+    notes.retain(|n| {
+        let keep = mask & bit(n.signo) == 0;
+        if !keep {
+            gone.push(n.id);
         }
-        p.sig.lock().shared_pending &= !STOP_SET;
+        keep
+    });
+    set_bits(bits, *plain, notes);
+}
+
+/// Discard pending signals in `mask` (thread sets too if `threads`),
+/// including timer notifications, whose timers may then fire again.
+pub fn flush(p: &Process, mask: SigSet, threads: bool) {
+    let mut gone = alloc::vec::Vec::new();
+    {
+        let mut s = p.sig.lock();
+        let s = &mut *s;
+        flush_set(
+            &mut s.shared_pending,
+            &mut s.shared_plain,
+            &mut s.shared_notes,
+            mask,
+            &mut gone,
+        );
+    }
+    if threads {
         for t in p.threads.lock().iter() {
-            t.inner.lock().pending &= !STOP_SET;
-            if t.state() == State::Stopped {
-                t.set_state(State::Interruptible);
-                super::wake(t);
-            }
+            let mut i = t.inner.lock();
+            let i = &mut *i;
+            flush_set(&mut i.pending, &mut i.plain, &mut i.notes, mask, &mut gone);
         }
     }
-    if STOP_SET & bit(sig) != 0 {
-        p.sig.lock().shared_pending &= !bit(SIGCONT);
+    for id in gone {
+        super::itimer::unqueue(p, id);
     }
-    // Blocked signals are queued even if ignored: the disposition may change
-    // before they are unblocked, and signalfd/sigwait read them.
-    // Tracers see ignored signals too.
-    let blocked =
-        p.threads.lock().iter().any(|t| {
-            t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed)
-        });
-    if ignored(p, sig) && !blocked {
-        return;
+}
+
+/// Drop queued notifications of timer `id` (all timers if None) after the
+/// timer was deleted.
+pub fn purge_timer_notes(p: &Process, id: Option<i32>) {
+    let keep = |n: &TimerNote| id.is_some_and(|x| x != n.id);
+    {
+        let mut s = p.sig.lock();
+        let s = &mut *s;
+        s.shared_notes.retain(keep);
+        set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
     }
-    p.sig.lock().shared_pending |= bit(sig);
-    // signalfd readiness.
-    super::wait::poll_wake();
-    // Wake a thread that can take it.
+    for t in p.threads.lock().iter() {
+        let mut i = t.inner.lock();
+        let i = &mut *i;
+        i.notes.retain(keep);
+        set_bits(&mut i.pending, i.plain, &i.notes);
+    }
+}
+
+/// Take pending `sig` for `t` from its own set if pending there, else from
+/// the process's. An ordinary instance goes first; otherwise the oldest timer
+/// notification for `sig` is consumed and its details returned.
+pub fn take_pending(
+    t: &Task,
+    i: &mut super::TaskInner,
+    s: &mut super::SigState,
+    sig: u32,
+) -> Option<super::itimer::TimerInfo> {
+    let (bits, plain, notes) = if i.pending & bit(sig) != 0 {
+        (&mut i.pending, &mut i.plain, &mut i.notes)
+    } else {
+        (
+            &mut s.shared_pending,
+            &mut s.shared_plain,
+            &mut s.shared_notes,
+        )
+    };
+    let info = if *plain & bit(sig) != 0 {
+        *plain &= !bit(sig);
+        None
+    } else {
+        notes
+            .iter()
+            .position(|n| n.signo == sig)
+            .map(|k| notes.remove(k))
+            .map(|n| super::itimer::consumed(&t.process, n))
+    };
+    set_bits(bits, *plain, notes);
+    info
+}
+
+/// Queue a timer notification at its actual target (`t`, else the process).
+/// Returns false if nothing was queued: the target discards the signal
+/// (ignored and not blocked) or a standard signal is already pending there.
+pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: TimerNote) -> bool {
+    let sig = note.signo;
+    if p.zombie.lock().is_some() {
+        return false;
+    }
+    job_control(p, sig);
+    match t {
+        Some(t) => {
+            let blocked =
+                t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed);
+            if ignored(p, sig) && !blocked {
+                return false;
+            }
+            {
+                let mut i = t.inner.lock();
+                let i = &mut *i;
+                if coalesces(i.pending, sig) {
+                    return false;
+                }
+                i.notes.push(note);
+                set_bits(&mut i.pending, i.plain, &i.notes);
+            }
+            super::wait::poll_wake();
+            kick(t, sig);
+        }
+        None => {
+            if ignored(p, sig) && !blocked_anywhere(p, sig) {
+                return false;
+            }
+            {
+                let mut s = p.sig.lock();
+                let s = &mut *s;
+                if coalesces(s.shared_pending, sig) {
+                    return false;
+                }
+                s.shared_notes.push(note);
+                set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
+            }
+            super::wait::poll_wake();
+            wake_taker(p, sig);
+        }
+    }
+    true
+}
+
+fn blocked_anywhere(p: &Process, sig: u32) -> bool {
+    p.threads
+        .lock()
+        .iter()
+        .any(|t| t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed))
+}
+
+/// Wake a thread that can take process-directed `sig`.
+fn wake_taker(p: &Process, sig: u32) {
     let threads = p.threads.lock().clone();
     match threads
         .iter()
@@ -148,6 +293,53 @@ pub fn send_process(p: &Arc<Process>, sig: u32) {
     }
 }
 
+/// Job-control side effects of sending `sig` to `p` (any source, timers
+/// included): SIGCONT/SIGKILL resume a stopped process and drop pending
+/// stops; a stop signal drops a pending SIGCONT.
+fn job_control(p: &Arc<Process>, sig: u32) {
+    if sig == SIGCONT || sig == SIGKILL {
+        // Resume a stopped process; drop pending stop signals.
+        if p.stopped.swap(false, Ordering::Relaxed) {
+            *p.event.lock() = ChildEvent::Continued;
+            notify_parent(p, SIGCHLD);
+        }
+        flush(p, STOP_SET, true);
+        for t in p.threads.lock().iter() {
+            if t.state() == State::Stopped {
+                t.set_state(State::Interruptible);
+                super::wake(t);
+            }
+        }
+    }
+    if STOP_SET & bit(sig) != 0 {
+        flush(p, bit(SIGCONT), false);
+    }
+}
+
+/// Send a signal to a whole process.
+pub fn send_process(p: &Arc<Process>, sig: u32) {
+    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
+        return;
+    }
+    job_control(p, sig);
+    // Blocked signals are queued even if ignored: the disposition may change
+    // before they are unblocked, and signalfd/sigwait read them.
+    // Tracers see ignored signals too.
+    if ignored(p, sig) && !blocked_anywhere(p, sig) {
+        return;
+    }
+    {
+        let mut s = p.sig.lock();
+        if coalesces(s.shared_pending, sig) {
+            return;
+        }
+        raise_shared(&mut s, sig);
+    }
+    // signalfd readiness.
+    super::wait::poll_wake();
+    wake_taker(p, sig);
+}
+
 /// Send to one thread.
 pub fn send_thread(t: &Arc<Task>, sig: u32) {
     if sig == 0 || sig > 64 {
@@ -157,9 +349,35 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
     if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
         return;
     }
-    t.inner.lock().pending |= bit(sig);
+    {
+        let mut i = t.inner.lock();
+        if coalesces(i.pending, sig) {
+            return;
+        }
+        raise_thread(&mut i, sig);
+    }
     super::wait::poll_wake();
     kick(t, sig);
+}
+
+/// Fill a 128-byte siginfo_t for `sig` being delivered (SIGCHLD and timer
+/// details; SI_USER otherwise).
+pub fn fill_siginfo(p: &Process, sig: u32, timer: Option<super::itimer::TimerInfo>, b: &mut [u8]) {
+    b[..128].fill(0);
+    b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    // A timer notification wins, whatever the signal number.
+    if let Some((id, overrun, value)) = timer {
+        b[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // SI_TIMER
+        b[16..20].copy_from_slice(&id.to_le_bytes());
+        b[20..24].copy_from_slice(&overrun.to_le_bytes());
+        b[24..32].copy_from_slice(&value.to_le_bytes());
+    } else if sig == SIGCHLD {
+        if let Some((code, pid, status)) = sigchld_info(p) {
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[16..20].copy_from_slice(&pid.to_le_bytes());
+            b[24..28].copy_from_slice(&status.to_le_bytes());
+        }
+    }
 }
 
 fn kick(t: &Arc<Task>, sig: u32) {
@@ -241,7 +459,7 @@ const INFO_OFF: u64 = UC_OFF + 304;
 const FRAME_SIZE: u64 = INFO_OFF + 128;
 
 /// Pick a pending deliverable signal and dequeue it.
-fn dequeue(t: &Task) -> Option<u32> {
+fn dequeue(t: &Task) -> Option<(u32, Option<super::itimer::TimerInfo>)> {
     let mut i = t.inner.lock();
     let mut s = t.process.sig.lock();
     let avail = (i.pending | s.shared_pending) & (!i.sigmask | UNBLOCKABLE);
@@ -249,12 +467,8 @@ fn dequeue(t: &Task) -> Option<u32> {
         return None;
     }
     let sig = avail.trailing_zeros() + 1;
-    if i.pending & bit(sig) != 0 {
-        i.pending &= !bit(sig);
-    } else {
-        s.shared_pending &= !bit(sig);
-    }
-    Some(sig)
+    let info = take_pending(t, &mut i, &mut s, sig);
+    Some((sig, info))
 }
 
 /// Deliver pending signals before returning to user mode.
@@ -264,13 +478,17 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         super::exit::do_exit_thread();
     }
     super::ptrace::pending_traps(tf);
-    while let Some(mut sig) = dequeue(t) {
+    while let Some((mut sig, mut timer)) = dequeue(t) {
         if sig == SIGKILL {
             super::exit::exit_group(sig as i32);
         }
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
+            let orig = sig;
             sig = super::ptrace::signal_stop(tf, sig);
+            if sig != orig {
+                timer = None; // replaced by the tracer
+            }
             if sig == 0 {
                 continue;
             }
@@ -279,7 +497,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             }
             let mut i = t.inner.lock();
             if i.sigmask & bit(sig) != 0 {
-                i.pending |= bit(sig);
+                raise_thread(&mut i, sig);
                 continue;
             }
         }
@@ -299,7 +517,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             },
             _ => {
                 restart_syscall(tf, act.flags & SA_RESTART != 0);
-                if setup_frame(t, tf, sig, &act).is_err() {
+                if setup_frame(t, tf, sig, timer, &act).is_err() {
                     super::exit::exit_group(SIGSEGV as i32);
                 }
                 if act.flags & SA_RESETHAND != 0 {
@@ -352,7 +570,13 @@ fn stop_process(sig: u32) {
     }
 }
 
-fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResult<()> {
+fn setup_frame(
+    t: &Task,
+    tf: &mut TrapFrame,
+    sig: u32,
+    timer: Option<super::itimer::TimerInfo>,
+    act: &SigAction,
+) -> KResult<()> {
     let (mask, alt) = {
         let i = t.inner.lock();
         (i.saved_mask.unwrap_or(i.sigmask), i.altstack)
@@ -400,16 +624,12 @@ fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResu
     put(&mut buf, MCTX_OFF + 176, 0);
     put(&mut buf, MCTX_OFF + 184, fp);
     put(&mut buf, MASK_OFF, mask);
-    // siginfo: signo, errno, code
-    buf[INFO_OFF as usize..INFO_OFF as usize + 4].copy_from_slice(&(sig as i32).to_le_bytes());
-    if sig == SIGCHLD {
-        if let Some((code, pid, status)) = sigchld_info(&t.process) {
-            let i = INFO_OFF as usize;
-            buf[i + 8..i + 12].copy_from_slice(&code.to_le_bytes());
-            buf[i + 16..i + 20].copy_from_slice(&pid.to_le_bytes());
-            buf[i + 24..i + 28].copy_from_slice(&status.to_le_bytes());
-        }
-    }
+    fill_siginfo(
+        &t.process,
+        sig,
+        timer,
+        &mut buf[INFO_OFF as usize..INFO_OFF as usize + 128],
+    );
     uaccess::write_bytes(frame, &buf)?;
     {
         let mut i = t.inner.lock();

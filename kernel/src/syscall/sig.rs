@@ -23,10 +23,7 @@ pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> KResult<u64>
         };
         // Setting SIG_IGN discards pending instances.
         if a.handler == SIG_IGN {
-            p.sig.lock().shared_pending &= !bit(sig);
-            for t in p.threads.lock().iter() {
-                t.inner.lock().pending &= !bit(sig);
-            }
+            crate::task::signal::flush(p, bit(sig), true);
         }
     }
     if old != 0 {
@@ -104,7 +101,8 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
         None
     };
     let t = current();
-    let take = || -> Option<u32> {
+    // Consumes the timer notification too, even when `info` is NULL.
+    let take = || -> Option<(u32, Option<crate::task::itimer::TimerInfo>)> {
         let mut i = t.inner.lock();
         let mut s = t.process.sig.lock();
         let avail = (i.pending | s.shared_pending) & want;
@@ -112,12 +110,11 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
             return None;
         }
         let sig = avail.trailing_zeros() + 1;
-        i.pending &= !bit(sig);
-        s.shared_pending &= !bit(sig);
-        Some(sig)
+        let info = crate::task::signal::take_pending(t, &mut i, &mut s, sig);
+        Some((sig, info))
     };
     // Temporarily unblock nothing: signals in `want` are normally blocked.
-    let r = wait_event(&[], deadline, false, || {
+    let r = wait_event(&[], deadline, true, || {
         if let Some(s) = take() {
             return Some(Ok(s));
         }
@@ -126,7 +123,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
         }
         None
     });
-    let sig = match r {
+    let (sig, timer) = match r {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(e),
         Err(WaitError::TimedOut) => return Err(EAGAIN),
@@ -134,7 +131,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
     };
     if info != 0 {
         let mut b = [0u8; 128];
-        b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        crate::task::signal::fill_siginfo(&t.process, sig, timer, &mut b);
         uaccess::write_bytes(info, &b)?;
     }
     Ok(sig as u64)

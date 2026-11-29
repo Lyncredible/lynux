@@ -283,7 +283,7 @@ pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
     if seized {
         child.ptrace.st.lock().start_stop = true;
     } else {
-        child.inner.lock().pending |= bit(SIGSTOP);
+        signal::raise_thread(&mut child.inner.lock(), SIGSTOP);
     }
     Some(ev)
 }
