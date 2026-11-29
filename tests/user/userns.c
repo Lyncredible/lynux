@@ -345,6 +345,62 @@ static void t_privileged_map(void) {
     CHECK(WEXITSTATUS(st) == EPERM);
 }
 
+// Write `m` as the uid map of a new child namespace (from this one).
+static int child_map(const char *m) {
+    int go[2];
+    if (pipe(go)) return -1;
+    fflush(stdout);
+    pid_t c = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    if (c == 0) {
+        char x;
+        close(go[1]);
+        _exit(read(go[0], &x, 1) < 0);
+    }
+    int r = wrf("/proc/%d/uid_map", c, m) ? errno : 0;
+    close(go[0]);
+    close(go[1]);
+    waitpid(c, NULL, 0);
+    return r;
+}
+
+static void in_two_extents(void) {
+    // Root of this namespace (kernel uid 100000) with CAP_SETUID here may
+    // map child ranges that lie inside one of its extents.
+    CHECK(setresgid(0, 0, 0) == 0 && setresuid(0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0); // children's /proc files are ours
+    CHECK(child_map("0 0 10") == 0);
+    CHECK(child_map("0 9 1") == 0);    // last id of an extent
+    CHECK(child_map("0 25 5") == 0);   // end of the second
+    CHECK(child_map("0 0 11") == EPERM);  // past the end
+    CHECK(child_map("0 9 2") == EPERM);   // last id plus one
+    CHECK(child_map("0 5 20") == EPERM);  // spans the gap
+    CHECK(child_map("0 0 4294967295") == EPERM); // oversized
+    CHECK(child_map("0 12 1") == EPERM);  // in the gap
+}
+
+static void t_ranges(void) {
+    int go[2];
+    CHECK(pipe(go) == 0);
+    fflush(stdout);
+    pid_t c = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    if (c == 0) {
+        char x;
+        close(go[1]);
+        if (read(go[0], &x, 1) != 1) _exit(90);
+        in_two_extents();
+        fflush(stdout);
+        _exit(fails);
+    }
+    CHECK(wrf("/proc/%d/uid_map", c, "0 100000 10\n20 200000 10\n") == 0);
+    CHECK(wrf("/proc/%d/gid_map", c, "0 100000 10\n") == 0);
+    CHECK(write(go[1], "g", 1) == 1);
+    int st;
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(go[0]);
+    close(go[1]);
+}
+
 static void t_chrooted(void) {
     CHECK(chroot("/tmp") == 0);
     DENIED(unshare(CLONE_NEWUSER), EPERM);
@@ -370,6 +426,7 @@ static void root_tests(void) {
     CHECK(rd("/proc/self/uid_map", b, sizeof b) > 0 && strcmp(b, want) == 0);
     DENIED(wr("/proc/self/uid_map", "0 0 1"), EPERM);
     IN_CHILD(t_privileged_map);
+    IN_CHILD(t_ranges);
     IN_CHILD(t_chrooted);
     // Fixtures for the unprivileged run.
     mkdir("/tmp/un", 0755);

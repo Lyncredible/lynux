@@ -96,7 +96,8 @@ impl UserNs {
         self.parent.is_none()
     }
 
-    /// The kernel id range for `count` ids from `id` if one extent covers it.
+    /// The kernel id range for `count` (>= 1) ids from `id` if one extent
+    /// contains all of it.
     fn down_range(&self, id: u32, count: u32, gid: bool) -> Option<u32> {
         if self.is_init() {
             return Some(id);
@@ -105,7 +106,10 @@ impl UserNs {
         st.maps[gid as usize]
             .as_ref()?
             .iter()
-            .find(|e| id.wrapping_sub(e.first) < e.count && id - e.first <= e.count - count)
+            .find(|e| {
+                let off = id.wrapping_sub(e.first);
+                off < e.count && e.count.checked_sub(count).is_some_and(|room| off <= room)
+            })
             .map(|e| e.lower + (id - e.first))
     }
 
