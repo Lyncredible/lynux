@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,8 +102,42 @@ static void openat2_tests(void) {
     CHECK(o2(d, "..", O_TMPFILE | O_RDWR, RESOLVE_BENEATH) == -1 && errno == EXDEV);
     CHECK((fd = o2(d, "d", O_TMPFILE | O_RDWR, RESOLVE_BENEATH)) >= 0);
     close(fd);
+    // O_TMPFILE resolves its directory (plain openat too).
+    CHECK((fd = open("/tmp/o2", O_TMPFILE | O_RDWR, 0600)) >= 0);
+    close(fd);
+    CHECK(open("/tmp/o2/missing", O_TMPFILE | O_RDWR, 0600) == -1 && errno == ENOENT);
+    CHECK(open("/tmp/o2/d/f", O_TMPFILE | O_RDWR, 0600) == -1 && errno == ENOTDIR);
+    CHECK(open("/tmp/o2", O_TMPFILE | O_RDONLY, 0600) == -1 && errno == EINVAL);
     close(root);
     close(d);
+}
+
+// Concurrent raw set*id calls (no glibc all-thread broadcast) from two
+// threads changing different ids: each must always read back its own last
+// value, i.e. neither update may be lost.
+static volatile int stop_ids;
+static void *gid_flipper(void *a) {
+    (void)a;
+    for (int i = 0; !stop_ids; i++) {
+        gid_t want = (i & 1) ? 2000 : 0, r, e, sv;
+        if (syscall(SYS_setresgid, -1, want, -1)) return (void *)1;
+        if (getresgid(&r, &e, &sv) || e != want || sv != 2000) return (void *)2;
+    }
+    return NULL;
+}
+static void cred_race(void) {
+    // Saved ids keep both values of each toggle permitted while unprivileged.
+    CHECK(syscall(SYS_setresgid, 0, 0, 2000) == 0);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, gid_flipper, NULL) == 0);
+    for (int i = 0; i < 20000; i++) {
+        uid_t want = (i & 1) ? 1000 : 0, r, e, sv;
+        CHECK(syscall(SYS_setresuid, -1, want, -1) == 0);
+        CHECK(getresuid(&r, &e, &sv) == 0 && e == want && r == 0 && sv == 0);
+    }
+    stop_ids = 1;
+    void *rv;
+    CHECK(pthread_join(t, &rv) == 0 && rv == NULL);
 }
 
 // Cross-process access (pidfd_getfd, process_vm_readv, ptrace attach) needs
@@ -119,6 +154,13 @@ static void access_tests(void) {
     }
     int pp[2];
     CHECK(pipe(pp) == 0);
+    pid_t r = fork();
+    if (r == 0) {
+        cred_race();
+        _exit(0);
+    }
+    int rst;
+    CHECK(waitpid(r, &rst, 0) == r && WIFEXITED(rst) && WEXITSTATUS(rst) == 0);
     pid_t k = fork();
     if (k == 0) {
         // Drop to uid/gid 1000: the root parent is no longer accessible.

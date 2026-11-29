@@ -228,11 +228,7 @@ fn open_node_r(
 pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
     let s = user_path(p)?;
     if flags & O_TMPFILE == O_TMPFILE {
-        let n: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
-        return install_fd(
-            File::new(n, flags & !O_TMPFILE, String::new()),
-            flags & O_CLOEXEC != 0,
-        );
+        return open_tmpfile(&lookup_at(dirfd, &s, true)?, flags);
     }
     let f = open_node(dirfd, &s, flags, mode)?;
     if flags & O_PATH == 0 {
@@ -296,17 +292,31 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     let s = user_path(p)?;
     let restrict = Some(path::Restrict { flags: resolve });
     if flags & O_TMPFILE == O_TMPFILE {
-        // The directory argument is resolved under the restrictions too.
-        if lookup_at_r(dirfd, &s, true, restrict)?.node.kind() != Kind::Dir {
-            return Err(ENOTDIR);
-        }
-        return sys_openat(dirfd, p, flags, mode as u32);
+        // The directory argument is resolved under the restrictions too,
+        // and that very directory is used.
+        return open_tmpfile(&lookup_at_r(dirfd, &s, true, restrict)?, flags);
     }
     let f = open_node_r(dirfd, &s, flags, mode as u32, restrict)?;
     if flags & O_PATH == 0 {
         crate::inotify::file_event(&f, crate::inotify::IN_OPEN);
     }
     install_fd(f, flags & O_CLOEXEC != 0)
+}
+
+/// O_TMPFILE in the already resolved directory `dir`: an unnamed file
+/// (anonymous tmpfs storage, whatever filesystem `dir` is on).
+fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
+    if dir.node.kind() != Kind::Dir {
+        return Err(ENOTDIR);
+    }
+    if flags & O_ACCMODE == O_RDONLY {
+        return Err(EINVAL);
+    }
+    let n: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
+    install_fd(
+        File::new(n, flags & !O_TMPFILE, String::new()),
+        flags & O_CLOEXEC != 0,
+    )
 }
 
 pub fn sys_close(fd: i32) -> KResult<u64> {

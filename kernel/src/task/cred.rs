@@ -22,117 +22,109 @@ impl Cred {
     }
 }
 
-/// Install `new` for `p`. A change of effective or fs ids makes the process
-/// non-dumpable (Linux commit_creds with suid_dumpable = 0).
-fn commit(p: &Process, new: Cred) {
+/// Read, validate and replace `p`'s credentials under one lock hold. `f`
+/// edits a copy (or refuses); a change of effective or fs ids also makes
+/// the process non-dumpable (Linux commit_creds with suid_dumpable = 0).
+fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R> {
     let mut c = p.cred.lock();
+    let mut new = *c;
+    let r = f(&mut new)?;
     if (c.euid, c.egid, c.fsuid, c.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid) {
         p.dumpable
             .store(false, core::sync::atomic::Ordering::Relaxed);
     }
     *c = new;
+    Ok(r)
 }
 
 const KEEP: u32 = u32::MAX;
 
-/// setresuid/setresgid core: each id KEEP or, unprivileged, one of the
-/// current real/effective/saved ids.
-fn set_res(p: &Process, r: u32, e: u32, s: u32, gid: bool) -> KResult<()> {
-    let mut c = *p.cred.lock();
-    let priv_ = c.privileged();
-    let (cr, ce, cs) = if gid {
-        (c.gid, c.egid, c.sgid)
+/// (real, effective, saved, fs) ids of one kind.
+fn ids(c: &mut Cred, gid: bool) -> [&mut u32; 4] {
+    if gid {
+        [&mut c.gid, &mut c.egid, &mut c.sgid, &mut c.fsgid]
     } else {
-        (c.uid, c.euid, c.suid)
-    };
-    let ok = |v: u32| v == KEEP || priv_ || v == cr || v == ce || v == cs;
+        [&mut c.uid, &mut c.euid, &mut c.suid, &mut c.fsuid]
+    }
+}
+
+/// setresuid/setresgid: each id KEEP or, unprivileged, one of the current
+/// real/effective/saved ids. The fs id follows the effective one.
+fn res(c: &mut Cred, r: u32, e: u32, s: u32, gid: bool) -> KResult<()> {
+    let priv_ = c.privileged();
+    let [cr, ce, cs, cf] = ids(c, gid);
+    let cur = [*cr, *ce, *cs];
+    let ok = |v: u32| v == KEEP || priv_ || cur.contains(&v);
     if !(ok(r) && ok(e) && ok(s)) {
         return Err(EPERM);
     }
-    let pick = |v: u32, old: u32| if v == KEEP { old } else { v };
-    let (nr, ne, ns) = (pick(r, cr), pick(e, ce), pick(s, cs));
-    if gid {
-        (c.gid, c.egid, c.sgid, c.fsgid) = (nr, ne, ns, ne);
-    } else {
-        (c.uid, c.euid, c.suid, c.fsuid) = (nr, ne, ns, ne);
+    for (slot, v) in [(&mut *cr, r), (&mut *ce, e), (&mut *cs, s)] {
+        if v != KEEP {
+            *slot = v;
+        }
     }
-    commit(p, c);
+    *cf = *ce;
     Ok(())
 }
 
 pub fn setresid(p: &Process, r: u32, e: u32, s: u32, gid: bool) -> KResult<()> {
-    set_res(p, r, e, s, gid)
+    update(p, |c| res(c, r, e, s, gid))
 }
 
-/// setuid/setgid: privileged sets all three; otherwise only the effective
-/// id, to the real or saved one.
+/// setuid/setgid: privileged sets real, effective and saved; otherwise only
+/// the effective id, to the real or saved one.
 pub fn setid(p: &Process, v: u32, gid: bool) -> KResult<()> {
-    let c = *p.cred.lock();
-    if c.privileged() {
-        return set_res(p, v, v, v, gid);
-    }
-    let (cr, cs) = if gid {
-        (c.gid, c.sgid)
-    } else {
-        (c.uid, c.suid)
-    };
-    if v != cr && v != cs {
-        return Err(EPERM);
-    }
-    set_res(p, KEEP, v, KEEP, gid)
-}
-
-/// setreuid/setregid: the saved id follows the new effective one when the
-/// real id is set, or the effective id is set to something other than the
-/// old real id.
-pub fn setreid(p: &Process, r: u32, e: u32, gid: bool) -> KResult<()> {
-    let c = *p.cred.lock();
-    let (cr, ce, cs) = if gid {
-        (c.gid, c.egid, c.sgid)
-    } else {
-        (c.uid, c.euid, c.suid)
-    };
-    if !c.privileged()
-        && (r != KEEP && r != cr && r != ce || e != KEEP && e != cr && e != ce && e != cs)
-    {
-        return Err(EPERM);
-    }
-    let ne = if e == KEEP { ce } else { e };
-    let s = if r != KEEP || (e != KEEP && e != cr) {
-        ne
-    } else {
-        KEEP
-    };
-    let _ = cs;
-    // Privilege was checked against the rules above.
-    let mut n = c;
-    let pick = |v: u32, old: u32| if v == KEEP { old } else { v };
-    if gid {
-        (n.gid, n.egid, n.sgid, n.fsgid) = (pick(r, c.gid), ne, pick(s, c.sgid), ne);
-    } else {
-        (n.uid, n.euid, n.suid, n.fsuid) = (pick(r, c.uid), ne, pick(s, c.suid), ne);
-    }
-    commit(p, n);
-    Ok(())
-}
-
-/// setfsuid/setfsgid: returns the old value; changes only if allowed.
-pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
-    let mut c = *p.cred.lock();
-    let (old, ids) = if gid {
-        (c.fsgid, [c.gid, c.egid, c.sgid, c.fsgid])
-    } else {
-        (c.fsuid, [c.uid, c.euid, c.suid, c.fsuid])
-    };
-    if v != KEEP && (c.privileged() || ids.contains(&v)) {
-        if gid {
-            c.fsgid = v;
-        } else {
-            c.fsuid = v;
+    update(p, |c| {
+        if c.privileged() {
+            return res(c, v, v, v, gid);
         }
-        commit(p, c);
-    }
-    old
+        let [cr, _, cs, _] = ids(c, gid);
+        if v != *cr && v != *cs {
+            return Err(EPERM);
+        }
+        res(c, KEEP, v, KEEP, gid)
+    })
+}
+
+/// setreuid/setregid: unprivileged, real may become the real or effective
+/// id and effective any of the three. The saved id follows the new
+/// effective one when the real id is set, or the effective id is set to
+/// something other than the old real id.
+pub fn setreid(p: &Process, r: u32, e: u32, gid: bool) -> KResult<()> {
+    update(p, |c| {
+        let priv_ = c.privileged();
+        let [cr, ce, cs, cf] = ids(c, gid);
+        let (or, oe, os) = (*cr, *ce, *cs);
+        if !priv_ && (r != KEEP && r != or && r != oe || e != KEEP && e != or && e != oe && e != os)
+        {
+            return Err(EPERM);
+        }
+        if r != KEEP {
+            *cr = r;
+        }
+        if e != KEEP {
+            *ce = e;
+        }
+        if r != KEEP || (e != KEEP && e != or) {
+            *cs = *ce;
+        }
+        *cf = *ce;
+        Ok(())
+    })
+}
+
+/// setfsuid/setfsgid: returns the old value; changes it only if allowed.
+pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
+    update(p, |c| {
+        let priv_ = c.privileged();
+        let [cr, ce, cs, cf] = ids(c, gid);
+        let old = *cf;
+        if v != KEEP && (priv_ || [*cr, *ce, *cs, *cf].contains(&v)) {
+            *cf = v;
+        }
+        Ok(old)
+    })
+    .unwrap_or(0)
 }
 
 /// Whether `caller` may inspect or modify `target` (ptrace attach,
