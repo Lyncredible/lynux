@@ -1,0 +1,55 @@
+//! In-kernel self tests, selected with `test=NAME` on the command line.
+use crate::mm::{frame, paging};
+use crate::{kprintln, qemu};
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+pub fn run(name: &str) -> ! {
+    match name {
+        "boot" => {}
+        "mm" => mm(),
+        _ => {
+            kprintln!("unknown test {}", name);
+            qemu::exit(qemu::EXIT_FAILURE);
+        }
+    }
+    kprintln!("TEST PASS {}", name);
+    qemu::exit(qemu::EXIT_SUCCESS)
+}
+
+fn mm() {
+    let (free0, _) = frame::stats();
+    {
+        let mut v: Vec<u64> = (0..100_000).collect();
+        v.retain(|x| x % 3 == 0);
+        assert_eq!(
+            v.iter().sum::<u64>(),
+            (0..100_000u64).filter(|x| x % 3 == 0).sum()
+        );
+        let mut m = BTreeMap::new();
+        for i in 0..10_000u32 {
+            m.insert(i.wrapping_mul(2654435761), i);
+        }
+        assert_eq!(m.len(), 10_000);
+        let big = alloc::vec![7u8; 8 << 20];
+        assert_eq!(big[(8 << 20) - 1], 7);
+    }
+    // Page mapping in a fresh address space.
+    let root = paging::new_root().unwrap();
+    let f = frame::alloc().unwrap();
+    unsafe { *(crate::phys_to_virt(f) as *mut u64) = 0xdead_beef };
+    assert!(paging::map(root, 0x40_0000, f, paging::W | paging::U));
+    assert_eq!(paging::translate(root, 0x40_0123), Some(f + 0x123));
+    let old = paging::read_cr3();
+    paging::write_cr3(root);
+    let val = unsafe { *(0x40_0000 as *const u64) };
+    paging::write_cr3(old);
+    assert_eq!(val, 0xdead_beef);
+    paging::unmap(root, 0x40_0000);
+    frame::decref(f);
+    paging::free_root(root);
+    let (free1, _) = frame::stats();
+    kprintln!("frames free before={} after={}", free0, free1);
+    // Heap keeps its small-object pages; large ones must be returned.
+    assert!(free0 - free1 < 512, "leaked {} frames", free0 - free1);
+}

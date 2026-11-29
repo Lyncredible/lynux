@@ -1,0 +1,135 @@
+//! x86_64 4-level page tables, accessed through the HHDM.
+use super::frame;
+use crate::phys_to_virt;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub const P: u64 = 1 << 0;
+pub const W: u64 = 1 << 1;
+pub const U: u64 = 1 << 2;
+pub const PS: u64 = 1 << 7;
+pub const G: u64 = 1 << 8;
+/// Software bit: page is copy-on-write.
+pub const COW: u64 = 1 << 9;
+pub const NX: u64 = 1 << 63;
+pub const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}
+
+pub fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) v) };
+    v & ADDR_MASK
+}
+
+pub fn write_cr3(v: u64) {
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) v) };
+}
+
+pub fn invlpg(va: u64) {
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) va) };
+}
+
+/// Adopt the boot page tables and drop the low identity map.
+pub fn init() {
+    let root = read_cr3();
+    KERNEL_ROOT.store(root, Ordering::Relaxed);
+    unsafe { *table(root) = 0 };
+    write_cr3(root);
+}
+
+fn table(p: u64) -> *mut u64 {
+    phys_to_virt(p) as *mut u64
+}
+
+fn idx(va: u64, level: u32) -> usize {
+    ((va >> (12 + 9 * level)) & 511) as usize
+}
+
+/// Pointer to the leaf PTE for `va`; allocates intermediate tables if `create`.
+pub fn walk(root: u64, va: u64, create: bool) -> Option<*mut u64> {
+    let mut t = root;
+    for level in (1..4).rev() {
+        let e = unsafe { table(t).add(idx(va, level)) };
+        let v = unsafe { *e };
+        if v & P == 0 {
+            if !create {
+                return None;
+            }
+            let n = frame::alloc()?;
+            unsafe { *e = n | P | W | U };
+            t = n;
+        } else {
+            if v & PS != 0 {
+                return None;
+            }
+            t = v & ADDR_MASK;
+        }
+    }
+    Some(unsafe { table(t).add(idx(va, 0)) })
+}
+
+pub fn map(root: u64, va: u64, pa: u64, flags: u64) -> bool {
+    match walk(root, va, true) {
+        Some(e) => {
+            unsafe { *e = (pa & ADDR_MASK) | flags | P };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Clear the PTE; returns the old entry if it was present.
+pub fn unmap(root: u64, va: u64) -> Option<u64> {
+    let e = walk(root, va, false)?;
+    let old = unsafe { *e };
+    if old & P == 0 {
+        return None;
+    }
+    unsafe { *e = 0 };
+    Some(old)
+}
+
+pub fn get_pte(root: u64, va: u64) -> Option<u64> {
+    let e = walk(root, va, false)?;
+    let v = unsafe { *e };
+    if v & P != 0 { Some(v) } else { None }
+}
+
+pub fn translate(root: u64, va: u64) -> Option<u64> {
+    get_pte(root, va).map(|e| (e & ADDR_MASK) | (va & 0xfff))
+}
+
+/// New address space sharing the kernel half.
+pub fn new_root() -> Option<u64> {
+    let r = frame::alloc()?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(table(kernel_root()).add(256), table(r).add(256), 256);
+    }
+    Some(r)
+}
+
+/// Free the user-half page-table pages (not the mapped frames) and the root.
+pub fn free_root(root: u64) {
+    fn free_level(t: u64, level: u32) {
+        if level > 0 {
+            for i in 0..512 {
+                let v = unsafe { *table(t).add(i) };
+                if v & P != 0 && v & PS == 0 {
+                    free_level(v & ADDR_MASK, level - 1);
+                }
+            }
+        }
+        frame::decref(t);
+    }
+    for i in 0..256 {
+        let v = unsafe { *table(root).add(i) };
+        if v & P != 0 {
+            free_level(v & ADDR_MASK, 2);
+        }
+    }
+    frame::decref(root);
+}
