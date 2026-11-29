@@ -347,7 +347,7 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
     if infop != 0 {
         let mut b = [0u8; 128];
         if cpid != 0 {
-            let (code, status) = if st == 0xffff {
+            let (code, status): (i32, i32) = if st == 0xffff {
                 (6, crate::task::signal::SIGCONT as i32) // CLD_CONTINUED
             } else if st & 0xff == 0x7f {
                 (5, (st >> 8) & 0xff) // CLD_STOPPED
@@ -359,7 +359,7 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
                 (2, st & 0x7f) // CLD_KILLED
             };
             b[0..4].copy_from_slice(&(crate::task::signal::SIGCHLD as i32).to_le_bytes());
-            b[8..12].copy_from_slice(&(code as i32).to_le_bytes());
+            b[8..12].copy_from_slice(&code.to_le_bytes());
             b[16..20].copy_from_slice(&cpid.to_le_bytes());
             b[24..28].copy_from_slice(&status.to_le_bytes());
         }
