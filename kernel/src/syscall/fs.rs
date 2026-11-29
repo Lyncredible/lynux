@@ -332,6 +332,7 @@ fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
     if dir.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
+    perm::check(&*dir.node, MAY_WRITE | MAY_EXEC)?;
     if flags & O_ACCMODE == O_RDONLY {
         return Err(EINVAL);
     }
@@ -684,18 +685,20 @@ pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> 
     }
     // Checked as the real ids, or the effective ones with AT_EACCESS; the
     // walk itself uses the fs ids, as Linux (which also switches those).
-    let n = lookup_flags(dirfd, p, flags)?;
-    if mode != 0 {
-        // Real ids keep capabilities only for real root (permitted set).
-        let c = *current().process.cred.lock();
-        let (u, g, caps) = if flags & 0x200 != 0 {
-            (c.euid, c.egid, c.eff)
-        } else {
-            (c.uid, c.gid, if c.uid == 0 { c.prm } else { 0 })
-        };
-        perm::check_as(&*n, mode, u, g, caps)?;
+    // One identity for the walk and the final check: the real ids, or the
+    // ordinary fs credentials with AT_EACCESS.
+    let run = || -> KResult<u64> {
+        let n = lookup_flags(dirfd, p, flags & !0x200)?;
+        if mode != 0 {
+            perm::check(&*n, mode)?;
+        }
+        Ok(0)
+    };
+    if flags & 0x200 != 0 {
+        run()
+    } else {
+        perm::as_real_ids(run)
     }
-    Ok(0)
 }
 
 // ---- directories ----

@@ -45,6 +45,74 @@ static struct stat st(const char *p) {
     return s;
 }
 
+// A copy of dynamic /bin/true whose PT_INTERP points at a same-length path
+// under `dir`, holding a copy of the real loader with mode `mode`.
+static int interp_copy(const char *dir, const char *prog, int mode) {
+    static char buf[4 << 20], ld[4 << 20];
+    int fd = open("/bin/true", O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    const char *orig = "/lib64/ld-linux-x86-64.so.2";
+    char *at = memmem(buf, n, orig, strlen(orig));
+    if (!at) return -1;
+    char np[64];
+    snprintf(np, sizeof np, "%s/", dir);
+    while (strlen(np) < strlen(orig)) strcat(np, "l");
+    if (strlen(np) != strlen(orig)) return -1;
+    memcpy(at, np, strlen(np));
+    fd = open(prog, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (fd < 0 || write(fd, buf, n) != n) return -1;
+    close(fd);
+    fd = open(orig, O_RDONLY);
+    ssize_t m = read(fd, ld, sizeof ld);
+    close(fd);
+    fd = open(np, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, ld, m) != m) return -1;
+    close(fd);
+    return chmod(np, mode);
+}
+static int run(const char *prog) {
+    pid_t k = fork();
+    if (k == 0) {
+        execl(prog, prog, (char *)NULL);
+        _exit(errno == EACCES ? 100 : 101);
+    }
+    int ws;
+    waitpid(k, &ws, 0);
+    return WIFEXITED(ws) ? WEXITSTATUS(ws) : -1;
+}
+static void script(const char *p, const char *interp) {
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    dprintf(fd, "#!%s\nexit 0\n", interp);
+    close(fd);
+}
+// Interpreters (shebang chains, PT_INTERP) need execute permission too.
+static void interp_checks(const char *dir) {
+    char prog[128], s1[128], s2[128], sh[128], ldd[128];
+    snprintf(ldd, sizeof ldd, "%s/i", dir);
+    CHECK(mkdir(ldd, 0755) == 0);
+    snprintf(prog, sizeof prog, "%s/true", dir);
+    CHECK(interp_copy(ldd, prog, 0644) == 0);
+    CHECK(run(prog) == 100); // loader not executable
+    CHECK(interp_copy(ldd, prog, 0755) == 0);
+    CHECK(run(prog) == 0);
+    snprintf(sh, sizeof sh, "%s/sh", dir);
+    int in = open("/bin/sh", O_RDONLY), out = open(sh, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    static char b[1 << 20];
+    ssize_t n;
+    while ((n = read(in, b, sizeof b)) > 0) CHECK(write(out, b, n) == n);
+    close(in);
+    close(out);
+    snprintf(s1, sizeof s1, "%s/s1", dir);
+    snprintf(s2, sizeof s2, "%s/s2", dir);
+    script(s1, sh);
+    CHECK(run(s1) == 100); // shebang interpreter not executable
+    CHECK(chmod(sh, 0755) == 0 && run(s1) == 0);
+    CHECK(chmod(sh, 0644) == 0);
+    script(s2, s1);
+    CHECK(run(s2) == 100); // chained: s2 -> s1 -> non-executable sh
+}
+
 static void user_checks(void) {
     gid_t gl[4];
     CHECK(getgroups(4, gl) == 1 && gl[0] == 2000);
@@ -128,12 +196,18 @@ static void user_checks(void) {
     }
     int ws;
     CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    // O_TMPFILE needs write+search on its directory.
+    DENIED(open("/tmp/pm", O_TMPFILE | O_RDWR, 0600), EACCES);
+    CHECK((fd = open("/tmp/pm/home", O_TMPFILE | O_RDWR, 0600)) >= 0);
+    close(fd);
+    interp_checks("/tmp/pm/home");
     // Privileged operations.
     DENIED(chroot("/tmp/pm/home"), EPERM);
     DENIED(mknod("/tmp/pm/home/null", S_IFCHR | 0666, makedev(1, 3)), EPERM);
     CHECK(mknod("/tmp/pm/home/fifo", S_IFIFO | 0600, 0) == 0);
     DENIED(setgroups(0, NULL), EPERM);
 }
+
 
 
 // ---- capabilities ----
@@ -240,6 +314,18 @@ static void cap_root(void) {
     }
     CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     if (WEXITSTATUS(ws)) printf("seteuid child %d\n", WEXITSTATUS(ws));
+    for (int nnp = 0; nnp < 2; nnp++) {
+        k = fork();
+        if (k == 0) {
+            // Root exec restores dropped permitted caps, unless NO_NEW_PRIVS.
+            if (capset_self(FULL & ~BIT(CAP_CHOWN), FULL & ~BIT(CAP_CHOWN), 0)) _exit(2);
+            if (nnp && (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)) _exit(3);
+            execl("/proc/self/exe", "perm", "--caps", nnp ? "nnp" : "full", (char *)NULL);
+            _exit(4);
+        }
+        CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+        if (WEXITSTATUS(ws)) printf("nnp=%d child %d\n", nnp, WEXITSTATUS(ws));
+    }
     FILE *f = fopen("/proc/self/status", "r");
     char line[256];
     int seen = 0;
@@ -253,6 +339,11 @@ static void cap_root(void) {
 static int after_exec(const char *want) {
     if (capget_self()) return 20;
     if (!strcmp(want, "0")) return cap_eff || cap_prm || prctl(PR_GET_KEEPCAPS) ? 21 : 0;
+    if (!strcmp(want, "full")) return cap_eff == FULL && cap_prm == FULL ? 0 : 23;
+    if (!strcmp(want, "nnp")) {
+        unsigned long long w = FULL & ~BIT(CAP_CHOWN);
+        return cap_eff == w && cap_prm == w ? 0 : 24;
+    }
     unsigned long long b = FULL & ~BIT(CAP_SYS_CHROOT);
     return cap_eff == b && cap_prm == b ? 0 : 22;
 }
@@ -313,6 +404,9 @@ static void host_checks(void) {
         break;
     }
     if (d) closedir(d);
+    int tf = open("/etc", O_TMPFILE | O_RDWR, 0600);
+    CHECK(tf == -1 && (errno == EACCES || errno == EOPNOTSUPP));
+    interp_checks("/tmp/pm");
     DENIED(chroot("/tmp/pm"), EPERM);
     DENIED(mknod("/tmp/pm/null", S_IFCHR | 0666, makedev(1, 3)), EPERM);
     CHECK(mknod("/tmp/pm/fifo", S_IFIFO | 0600, 0) == 0);
@@ -364,6 +458,9 @@ int main(int argc, char **argv) {
         if (setresuid(1000, 0, 0)) _exit(2);
         if (access("/tmp/pm/secret", R_OK) != -1 || errno != EACCES) _exit(3);
         if (faccessat(AT_FDCWD, "/tmp/pm/secret", R_OK, AT_EACCESS) != 0) _exit(4);
+        // The walk uses the same identity: real uid 1000 can't search priv.
+        if (access("/tmp/pm/priv/f", F_OK) != -1 || errno != EACCES) _exit(40);
+        if (faccessat(AT_FDCWD, "/tmp/pm/priv/f", F_OK, AT_EACCESS) != 0) _exit(41);
         gid_t g = 2000;
         if (setgroups(1, &g) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(5);
         user_checks();

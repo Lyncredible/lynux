@@ -210,10 +210,7 @@ pub fn sys_execve(
         let r = lookup_at(dirfd, &p, true)?;
         (r.node, r.path)
     };
-    if node.kind() == crate::fs::Kind::Dir {
-        return Err(EACCES);
-    }
-    crate::fs::perm::check(&*node, crate::fs::perm::MAY_EXEC)?;
+    crate::fs::perm::may_exec(&*node)?;
     let shown = if p.starts_with('/') || dirfd != AT_FDCWD {
         canon.clone()
     } else {

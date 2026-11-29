@@ -29,8 +29,31 @@ pub fn fs_ids() -> (u32, u32, u64) {
     if !crate::task::has_current() {
         return (0, 0, crate::task::cred::CAP_FULL);
     }
+    if let Some(a) = *current().access_cred.lock() {
+        return a;
+    }
     let c = *current().process.cred.lock();
     (c.fsuid, c.fsgid, c.eff)
+}
+
+/// Run `f` (walk and checks) as access(2)'s identity: the real ids, with
+/// capabilities only for real root (Linux access_override_creds).
+pub fn as_real_ids<R>(f: impl FnOnce() -> R) -> R {
+    let c = *current().process.cred.lock();
+    let caps = if c.uid == 0 { c.prm } else { 0 };
+    *current().access_cred.lock() = Some((c.uid, c.gid, caps));
+    let r = f();
+    *current().access_cred.lock() = None;
+    r
+}
+
+/// exec permission on a program or interpreter: a regular file with
+/// execute permission.
+pub fn may_exec(n: &dyn Node) -> KResult<()> {
+    if n.kind() != Kind::File {
+        return Err(EACCES);
+    }
+    check(n, MAY_EXEC)
 }
 
 /// Whether `gid` is `primary` or one of the caller's supplementary groups.

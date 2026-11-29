@@ -108,13 +108,17 @@ fn fix_caps(old: &Cred, new: &mut Cred) {
 /// anyone else ends up with none. KEEPCAPS is reset.
 pub fn exec(p: &Process) {
     let mut c = p.cred.lock();
-    if c.euid == 0 || c.uid == 0 {
-        c.prm = c.bset | c.inh;
-        c.eff = if c.euid == 0 { c.prm } else { 0 };
+    let old_prm = c.prm;
+    c.prm = if c.euid == 0 || c.uid == 0 {
+        c.bset | c.inh
     } else {
-        c.prm = 0;
-        c.eff = 0;
+        0
+    };
+    // NO_NEW_PRIVS: exec never grants what the process doesn't hold.
+    if c.no_new_privs {
+        c.prm &= old_prm;
     }
+    c.eff = if c.euid == 0 { c.prm } else { 0 };
     c.keepcaps = false;
 }
 
