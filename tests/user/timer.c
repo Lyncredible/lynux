@@ -26,6 +26,12 @@ static void counter(int s, siginfo_t *si, void *u) {
     (void)s, (void)si, (void)u;
     atomic_fetch_add(&counted, 1);
 }
+static void *tid_thread_unblocked(void *a) {
+    pthread_sigmask(SIG_UNBLOCK, a, NULL);
+    target_tid = gettid();
+    while (!atomic_load(&release_thread)) usleep(1000);
+    return NULL;
+}
 static void *tid_thread(void *a) {
     (void)a;
     target_tid = gettid();
@@ -143,6 +149,69 @@ int main(void) {
     usleep(60000);
     timer_delete(td);
     CHECK(atomic_load(&counted) == 0);
+    // An ordinary instance of the same RT signal is not absorbed by a timer
+    // notification: both arrive, each with its own si_code.
+    sigemptyset(&set);
+    sigaddset(&set, rs);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    CHECK(timer_create(CLOCK_MONOTONIC, &ea, &ta) == 0);
+    CHECK(timer_settime(ta, 0, &once, NULL) == 0);
+    usleep(30000);
+    kill(getpid(), rs);
+    int codes = 0;
+    for (int k = 0; k < 2; k++) {
+        CHECK(sigtimedwait(&set, &si, &sec) == rs);
+        codes |= si.si_code == SI_TIMER ? 1 : si.si_code == SI_USER ? 2 : 4;
+    }
+    CHECK(codes == 3);
+    CHECK(sigtimedwait(&set, &si, &zero) == -1 && errno == EAGAIN);
+    // timer_delete drops a queued notification: nothing is delivered after
+    // it, and the signal is no longer pending (Linux drops it lazily at
+    // dequeue, Lynux at delete).
+    CHECK(timer_settime(ta, 0, &once, NULL) == 0);
+    usleep(30000);
+    sigset_t pend;
+    CHECK(sigpending(&pend) == 0 && sigismember(&pend, rs));
+    CHECK(timer_delete(ta) == 0);
+    CHECK(sigtimedwait(&set, &si, &zero) == -1 && errno == EAGAIN);
+    CHECK(sigpending(&pend) == 0 && !sigismember(&pend, rs));
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    // A timer on SIGCHLD carries SI_TIMER metadata.
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    struct sigevent ec = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGCHLD, .sigev_value.sival_int = 55};
+    timer_t tc;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ec, &tc) == 0 && timer_settime(tc, 0, &once, NULL) == 0);
+    CHECK(sigtimedwait(&set, &si, &sec) == SIGCHLD && si.si_code == SI_TIMER && si.si_value.sival_int == 55);
+    timer_delete(tc);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    // Thread-directed timer whose target ignores the signal while another
+    // thread blocks it: nothing is queued, and the timer keeps working once
+    // a handler is installed.
+    int is = SIGRTMIN + 5;
+    signal(is, SIG_IGN);
+    sigemptyset(&set);
+    sigaddset(&set, is);
+    sigprocmask(SIG_BLOCK, &set, NULL); // main thread blocks it
+    atomic_store(&release_thread, 0);
+    target_tid = 0;
+    atomic_store(&counted, 0);
+    CHECK(pthread_create(&tt, NULL, tid_thread_unblocked, &set) == 0);
+    while (!target_tid) usleep(1000);
+    struct sigevent ei = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = is};
+    ei._sigev_un._tid = target_tid;
+    timer_t ti;
+    CHECK(timer_create(CLOCK_MONOTONIC, &ei, &ti) == 0 && timer_settime(ti, 0, &rep2, NULL) == 0);
+    usleep(30000);
+    sa.sa_sigaction = counter;
+    CHECK(sigaction(is, &sa, NULL) == 0);
+    for (int k = 0; k < 100 && atomic_load(&counted) == 0; k++) usleep(5000);
+    CHECK(atomic_load(&counted) > 0);
+    timer_delete(ti);
+    atomic_store(&release_thread, 1);
+    pthread_join(tt, NULL);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
     printf("signal timers ok\n");
     // SIGEV_THREAD (glibc helper thread + sigwaitinfo on SIGTIMER).
     struct sigevent te = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = notify, .sigev_value.sival_int = 77};

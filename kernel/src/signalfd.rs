@@ -97,18 +97,18 @@ impl Node for SignalFd {
             let rec = &mut buf[n..n + INFO];
             rec.fill(0);
             rec[0..4].copy_from_slice(&s.to_le_bytes()); // ssi_signo
-            if s == SIGCHLD {
-                if let Some((code, pid, status)) = sigchld_info(&t.process) {
-                    rec[8..12].copy_from_slice(&code.to_le_bytes());
-                    rec[12..16].copy_from_slice(&pid.to_le_bytes());
-                    rec[40..44].copy_from_slice(&status.to_le_bytes());
-                }
-            } else if let Some((id, overrun, value)) = timer {
+            if let Some((id, overrun, value)) = timer {
                 rec[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // SI_TIMER
                 rec[24..28].copy_from_slice(&id.to_le_bytes()); // ssi_tid
                 rec[32..36].copy_from_slice(&overrun.to_le_bytes()); // ssi_overrun
                 rec[44..48].copy_from_slice(&(value as i32).to_le_bytes()); // ssi_int
                 rec[48..56].copy_from_slice(&value.to_le_bytes()); // ssi_ptr
+            } else if s == SIGCHLD {
+                if let Some((code, pid, status)) = sigchld_info(&t.process) {
+                    rec[8..12].copy_from_slice(&code.to_le_bytes());
+                    rec[12..16].copy_from_slice(&pid.to_le_bytes());
+                    rec[40..44].copy_from_slice(&status.to_le_bytes());
+                }
             } else {
                 rec[8..12].copy_from_slice(&0i32.to_le_bytes()); // SI_USER
             }

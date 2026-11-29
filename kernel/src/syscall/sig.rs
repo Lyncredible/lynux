@@ -23,10 +23,7 @@ pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> KResult<u64>
         };
         // Setting SIG_IGN discards pending instances.
         if a.handler == SIG_IGN {
-            p.sig.lock().shared_pending &= !bit(sig);
-            for t in p.threads.lock().iter() {
-                t.inner.lock().pending &= !bit(sig);
-            }
+            crate::task::signal::flush(p, bit(sig), true);
         }
     }
     if old != 0 {

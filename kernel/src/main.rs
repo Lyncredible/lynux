@@ -262,7 +262,7 @@ fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32) {
         i.sigmask &= !bit(sig);
         t.process.sig.lock().actions[sig as usize].handler = SIG_DFL;
     }
-    i.pending |= bit(sig);
+    task::signal::raise_thread(&mut i, sig);
 }
 
 /// Kernel-mode page fault (e.g. on user memory access); returns true if fixed up.

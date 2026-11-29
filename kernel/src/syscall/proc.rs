@@ -131,6 +131,8 @@ fn do_clone(
         fs,
         sigmask,
         pending: 0,
+        plain: 0,
+        notes: alloc::vec::Vec::new(),
         saved_mask: None,
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
             ctid

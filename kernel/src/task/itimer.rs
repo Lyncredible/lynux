@@ -1,10 +1,9 @@
 //! ITIMER_REAL / alarm and POSIX timers (timer_create): deadlines checked by
 //! the timer tick, delivering a signal to the process or one thread.
 //!
-//! Pending signals are bitmasks, so each POSIX timer expiry also queues a
-//! notification carrying the timer's identity; the dequeue paths consume it
-//! (`consume`) to fill siginfo. A timer has at most one notification queued;
-//! expirations meanwhile count as overruns.
+//! A POSIX timer expiry queues a `TimerNote` in its target's pending set
+//! (signal::send_timer), where dequeue consumes it (`consumed`). A timer has
+//! at most one notification queued; expirations meanwhile count as overruns.
 use super::{Process, Task};
 use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
@@ -37,22 +36,13 @@ struct Timer {
     last_overrun: u32,
 }
 
-struct Note {
-    pid: u32,
-    id: i32,
-    signo: u32,
-    /// Thread-directed: only this thread consumes it.
-    tid: Option<u32>,
-}
-
 struct State {
     timers: BTreeMap<(u32, i32), Timer>,
-    notes: Vec<Note>,
 }
 
+// Lock order: a pending set's lock (task inner / process sig) before STATE.
 static STATE: SpinLock<State> = SpinLock::new(State {
     timers: BTreeMap::new(),
-    notes: Vec::new(),
 });
 
 fn arm(x: &mut Timer, now: u64, value: u64, interval: u64) -> (u64, u64) {
@@ -154,58 +144,52 @@ pub fn overrun(p: &Process, id: i32) -> Option<u32> {
 }
 
 pub fn delete(p: &Process, id: i32) -> bool {
-    let mut st = STATE.lock();
-    st.notes.retain(|n| !(n.pid == p.pid && n.id == id));
-    id >= 0 && st.timers.remove(&(p.pid, id)).is_some()
+    let gone = id >= 0 && STATE.lock().timers.remove(&(p.pid, id)).is_some();
+    if gone {
+        super::signal::purge_timer_notes(p, Some(id));
+    }
+    gone
 }
 
-/// exec and exit drop POSIX timers (ITIMER_REAL survives exec).
+/// exec drops POSIX timers (ITIMER_REAL survives exec).
 pub fn exec(p: &Process) {
-    let mut st = STATE.lock();
-    st.timers.retain(|k, _| k.0 != p.pid || k.1 == ITIMER);
-    st.notes.retain(|n| n.pid != p.pid);
+    STATE
+        .lock()
+        .timers
+        .retain(|k, _| k.0 != p.pid || k.1 == ITIMER);
+    super::signal::purge_timer_notes(p, None);
 }
 
-/// Called when thread `tid` dequeues `sig` (from its own pending set if
-/// `own`, else the process's). Consumes the matching timer notification, if
-/// any. Returns its details and whether another notification for `sig`
-/// remains for the same pending set (the caller re-raises the bit).
-pub fn consume(pid: u32, tid: u32, sig: u32, own: bool) -> (Option<TimerInfo>, bool) {
+/// A queued notification of timer `id` was dequeued: returns siginfo details
+/// and records its overrun for timer_getoverrun.
+pub fn consumed(p: &Process, n: super::signal::TimerNote) -> TimerInfo {
     let mut st = STATE.lock();
-    let target = |n: &Note| {
-        n.pid == pid
-            && n.signo == sig
-            && if own {
-                n.tid == Some(tid)
-            } else {
-                n.tid.is_none()
-            }
-    };
-    let Some(i) = st.notes.iter().position(target) else {
-        return (None, false);
-    };
-    let n = st.notes.remove(i);
-    let more = st.notes.iter().any(target);
-    let info = st.timers.get_mut(&(pid, n.id)).map(|x| {
+    let overrun = st.timers.get_mut(&(p.pid, n.id)).map_or(0, |x| {
         x.queued = false;
         x.last_overrun = core::mem::take(&mut x.overrun);
-        (n.id, x.last_overrun, x.value)
+        x.last_overrun
     });
-    (info, more)
+    (n.id, overrun, n.value)
+}
+
+/// A notification of timer `id` was discarded or flushed unconsumed.
+pub fn unqueue(p: &Process, id: i32) {
+    if let Some(x) = STATE.lock().timers.get_mut(&(p.pid, id)) {
+        x.queued = false;
+        x.overrun = 0;
+    }
 }
 
 pub fn tick(now: u64) {
-    enum To {
-        Proc(Arc<Process>),
-        Thread(Arc<Task>),
+    enum Fire {
+        Alarm(Arc<Process>, u32),
+        Timer(Arc<Process>, Option<Arc<Task>>, super::signal::TimerNote),
     }
     let mut fire = Vec::new();
     {
         let mut st = STATE.lock();
-        let State { timers, notes } = &mut *st;
-        timers.retain(|k, x| {
+        st.timers.retain(|k, x| {
             let Some(p) = x.proc.upgrade() else {
-                notes.retain(|n| !(n.pid == k.0 && n.id == k.1));
                 return false;
             };
             if x.deadline == 0 || x.deadline > now {
@@ -225,19 +209,16 @@ pub fn tick(now: u64) {
                 return true;
             }
             if k.1 == ITIMER {
-                fire.push((To::Proc(p), x.signo));
+                fire.push(Fire::Alarm(p, x.signo));
                 return true;
             }
-            // Ignored and unblocked: nothing would be queued.
-            let discard = super::signal::discarded(&p, x.signo);
-            let to = match &x.thread {
-                None => To::Proc(p),
+            let thread = match &x.thread {
+                None => None,
                 Some(w) => match w.upgrade() {
-                    Some(t) => To::Thread(t),
+                    Some(t) => Some(t),
                     None => {
-                        // Target thread gone: discard (never redirect to the
-                        // process), including a notification it left queued.
-                        notes.retain(|n| !(n.pid == k.0 && n.id == k.1));
+                        // Target thread gone (its pending notes with it):
+                        // discard, never redirect to the process.
                         x.queued = false;
                         x.overrun = 0;
                         return true;
@@ -248,28 +229,26 @@ pub fn tick(now: u64) {
                 x.overrun = x.overrun.saturating_add(missed as u32 + 1);
                 return true;
             }
-            if discard {
-                return true;
-            }
+            // Tentatively queued; undone below if delivery queues nothing.
             x.queued = true;
             x.overrun = missed as u32;
-            notes.push(Note {
-                pid: k.0,
-                id: k.1,
+            let note = super::signal::TimerNote {
                 signo: x.signo,
-                tid: match &to {
-                    To::Thread(t) => Some(t.tid),
-                    To::Proc(_) => None,
-                },
-            });
-            fire.push((to, x.signo));
+                id: k.1,
+                value: x.value,
+            };
+            fire.push(Fire::Timer(p, thread, note));
             true
         });
     }
-    for (to, sig) in fire {
-        match to {
-            To::Thread(t) => super::signal::send_thread(&t, sig),
-            To::Proc(p) => super::signal::send_process(&p, sig),
+    for f in fire {
+        match f {
+            Fire::Alarm(p, sig) => super::signal::send_process(&p, sig),
+            Fire::Timer(p, t, note) => {
+                if !super::signal::send_timer(&p, t.as_ref(), note) {
+                    unqueue(&p, note.id);
+                }
+            }
         }
     }
 }

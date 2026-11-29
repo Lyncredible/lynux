@@ -49,7 +49,12 @@ pub struct TaskInner {
     pub files: Arc<SpinLock<FdTable>>,
     pub fs: Arc<SpinLock<FsCtx>>,
     pub sigmask: SigSet,
+    /// Pending signals: `plain | signals of notes` (see signal::set_bits).
     pub pending: SigSet,
+    /// Ordinary (non-timer) pending signals.
+    pub plain: SigSet,
+    /// Queued POSIX timer notifications directed at this thread.
+    pub notes: alloc::vec::Vec<signal::TimerNote>,
     /// Mask to restore after a signal handler runs (sigsuspend/pselect).
     pub saved_mask: Option<SigSet>,
     pub clear_child_tid: u64,
@@ -131,6 +136,8 @@ impl Task {
 pub struct SigState {
     pub actions: [SigAction; 65],
     pub shared_pending: SigSet,
+    pub shared_plain: SigSet,
+    pub shared_notes: alloc::vec::Vec<signal::TimerNote>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +198,8 @@ impl Process {
             sig: SpinLock::new(SigState {
                 actions: [SigAction::default(); 65],
                 shared_pending: 0,
+                shared_plain: 0,
+                shared_notes: alloc::vec::Vec::new(),
             }),
             zombie: SpinLock::new(None),
             event: SpinLock::new(ChildEvent::None),
@@ -354,6 +363,8 @@ pub fn init_idle() {
         })),
         sigmask: 0,
         pending: 0,
+        plain: 0,
+        notes: alloc::vec::Vec::new(),
         saved_mask: None,
         clear_child_tid: 0,
         robust_list: 0,
