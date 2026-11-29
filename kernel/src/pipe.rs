@@ -45,24 +45,22 @@ impl Pipe {
     }
 }
 
-/// One end of a pipe.
+/// One end of a pipe (a FIFO opened O_RDWR is both).
 pub struct End {
     pipe: Arc<Pipe>,
+    read: bool,
     write: bool,
 }
 
 impl End {
-    fn new(pipe: Arc<Pipe>, write: bool) -> Arc<End> {
+    fn new(pipe: Arc<Pipe>, read: bool, write: bool) -> Arc<End> {
         {
             let mut s = pipe.st.lock();
-            if write {
-                s.writers += 1;
-            } else {
-                s.readers += 1;
-            }
+            s.readers += read as usize;
+            s.writers += write as usize;
         }
         pipe.changed();
-        Arc::new(End { pipe, write })
+        Arc::new(End { pipe, read, write })
     }
 }
 
@@ -84,7 +82,7 @@ impl Node for End {
         true
     }
     fn read_at(&self, _off: u64, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
-        if self.write {
+        if !self.read {
             return Err(EBADF);
         }
         if buf.is_empty() {
@@ -159,24 +157,23 @@ impl Node for End {
     }
     fn poll(&self) -> u16 {
         let s = self.pipe.st.lock();
+        let mut m = 0;
         if self.write {
             if s.readers == 0 {
-                POLLERR | POLLOUT
+                m |= POLLERR | POLLOUT;
             } else if s.buf.len() < PIPE_BUF_SIZE {
-                POLLOUT
-            } else {
-                0
+                m |= POLLOUT;
             }
-        } else {
-            let mut m = 0;
+        }
+        if self.read {
             if !s.buf.is_empty() {
                 m |= POLLIN;
             }
             if s.writers == 0 {
                 m |= POLLHUP;
             }
-            m
         }
+        m
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
         if cmd == 0x541b {
@@ -195,11 +192,8 @@ impl Drop for End {
     fn drop(&mut self) {
         {
             let mut s = self.pipe.st.lock();
-            if self.write {
-                s.writers -= 1;
-            } else {
-                s.readers -= 1;
-            }
+            s.readers -= self.read as usize;
+            s.writers -= self.write as usize;
         }
         self.pipe.changed();
     }
@@ -207,7 +201,7 @@ impl Drop for End {
 
 pub fn new_pair() -> (Arc<dyn Node>, Arc<dyn Node>) {
     let p = Pipe::new();
-    (End::new(p.clone(), false), End::new(p, true))
+    (End::new(p.clone(), true, false), End::new(p, false, true))
 }
 
 static FIFOS: SpinLock<alloc::vec::Vec<(u64, Arc<Pipe>)>> = SpinLock::new(alloc::vec::Vec::new());
@@ -227,19 +221,17 @@ pub fn open_fifo(n: &Arc<TmpNode>, flags: u32) -> KResult<Arc<dyn Node>> {
             }
         }
     };
-    let write = flags & O_ACCMODE != O_RDONLY;
-    if write
-        && flags & O_ACCMODE == O_WRONLY
-        && flags & O_NONBLOCK != 0
-        && pipe.st.lock().readers == 0
-    {
+    let mode = flags & O_ACCMODE;
+    let (read, write) = (mode != O_WRONLY, mode != O_RDONLY);
+    if mode == O_WRONLY && flags & O_NONBLOCK != 0 && pipe.st.lock().readers == 0 {
         return Err(ENXIO);
     }
-    let end = End::new(pipe.clone(), write);
-    if flags & O_NONBLOCK == 0 {
+    let end = End::new(pipe.clone(), read, write);
+    // O_RDWR never blocks: the opener is both reader and writer.
+    if flags & O_NONBLOCK == 0 && !(read && write) {
         wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
             let s = pipe.st.lock();
-            if (write && s.readers > 0) || (!write && s.writers > 0) {
+            if (write && s.readers > 0) || (read && s.writers > 0) {
                 Some(())
             } else {
                 None

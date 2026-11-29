@@ -64,6 +64,32 @@ static void t_files(void) {
     unlink("/tmp/x");
 }
 
+static void t_at(void) {
+    // Absolute paths ignore dirfd, even an invalid one.
+    CHECK(faccessat(12345, "/bin/hello", F_OK, 0) == 0);
+    int fd = openat(12345, "/tmp/abs", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(unlinkat(-7, "/tmp/abs", 0) == 0);
+    int dfd = open("/bin", O_RDONLY | O_DIRECTORY);
+    struct stat st;
+    CHECK(fstatat(dfd, "hello", &st, 0) == 0);
+    CHECK(fstatat(9999, "hello", &st, 0) == -1 && errno == EBADF);
+    close(dfd);
+    // FIFO opened O_RDWR: no blocking, reads its own writes.
+    CHECK(mkfifo("/tmp/fifo", 0644) == 0);
+    fd = open("/tmp/fifo", O_RDWR);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "ab", 2) == 2);
+    char b[2];
+    CHECK(read(fd, b, 2) == 2 && b[0] == 'a');
+    close(fd);
+    fd = open("/tmp/fifo", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0 && read(fd, b, 1) == -1 && errno == EAGAIN);
+    close(fd);
+    unlink("/tmp/fifo");
+}
+
 static void t_mmap(void) {
     char *p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(p != MAP_FAILED);
@@ -210,6 +236,7 @@ static void t_misc(void) {
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     t_files();
+    t_at();
     t_mmap();
     t_proc();
     t_signals();
