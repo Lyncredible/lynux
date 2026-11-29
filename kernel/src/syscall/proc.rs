@@ -169,7 +169,7 @@ fn do_clone(
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
-        crate::task::ptrace::event(ev, tid as u64);
+        crate::task::ptrace::event(tf, ev, tid as u64);
     }
     if flags & CLONE_VFORK != 0 {
         let _ = wait_event(&[&VFORK_WAIT], None, false, || {
@@ -221,7 +221,7 @@ pub fn sys_execve(
         p.clone()
     };
     exec_commit(tf, img, &canon, &comm);
-    crate::task::ptrace::on_exec();
+    crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
 

@@ -2,6 +2,7 @@
 //! process_vm_readv/writev.
 use super::signal::{self, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP, bit};
 use super::*;
+use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::mm::vm::Mm;
 use crate::uaccess;
@@ -93,8 +94,17 @@ fn sigkill_pending(t: &Task) -> bool {
 }
 
 /// Enter a ptrace-stop reported to the tracer as `status`; returns how the
-/// tracer resumed us.
-fn stop(status: i32, signo: u32, code: i32, group: bool) -> Resume {
+/// tracer resumed us. The tracer reads and writes `tf` (the user registers)
+/// meanwhile, through another pointer: `black_box` makes the compiler flush
+/// stores before the stop and reload after it.
+fn stop(tf: &mut TrapFrame, status: i32, signo: u32, code: i32, group: bool) -> Resume {
+    core::hint::black_box(&mut *tf);
+    let r = stop_inner(status, signo, code, group);
+    core::hint::black_box(&mut *tf);
+    r
+}
+
+fn stop_inner(status: i32, signo: u32, code: i32, group: bool) -> Resume {
     let t = current_arc();
     let tracer = {
         let mut s = t.ptrace.st.lock();
@@ -147,10 +157,16 @@ fn deliver(r: Resume) {
 }
 
 /// Syscall-entry/exit stop (PTRACE_SYSCALL).
-pub fn syscall_stop() {
+pub fn syscall_stop(tf: &mut TrapFrame) {
     let opts = current().ptrace.st.lock().options;
     let sig = SIGTRAP | if opts & O_TRACESYSGOOD != 0 { 0x80 } else { 0 };
-    deliver(stop(((sig as i32) << 8) | 0x7f, SIGTRAP, sig as i32, false));
+    deliver(stop(
+        tf,
+        ((sig as i32) << 8) | 0x7f,
+        SIGTRAP,
+        sig as i32,
+        false,
+    ));
 }
 
 /// Whether syscalls of the current task stop for the tracer.
@@ -159,11 +175,11 @@ pub fn tracing_syscalls() -> bool {
 }
 
 /// Signal-delivery-stop: returns the signal to deliver instead (0: none).
-pub fn signal_stop(sig: u32) -> u32 {
+pub fn signal_stop(tf: &mut TrapFrame, sig: u32) -> u32 {
     if !traced(current()) {
         return sig;
     }
-    match stop(((sig as i32) << 8) | 0x7f, sig, 0, false) {
+    match stop(tf, ((sig as i32) << 8) | 0x7f, sig, 0, false) {
         Resume::Cont(s) => s,
         Resume::Listen => 0,
     }
@@ -174,17 +190,17 @@ pub fn is_traced() -> bool {
 }
 
 /// Group-stop of a tracee: true if it should then stay job-control stopped.
-pub fn group_stop(sig: u32) -> bool {
+pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
     let seized = current().ptrace.st.lock().seized;
     let ev = if seized { (EVENT_STOP as i32) << 16 } else { 0 };
     matches!(
-        stop(((sig as i32) << 8) | 0x7f | ev, sig, 0, true),
+        stop(tf, ((sig as i32) << 8) | 0x7f | ev, sig, 0, true),
         Resume::Listen
     )
 }
 
 /// PTRACE_EVENT_STOP traps requested by INTERRUPT or auto-attach (seized).
-pub fn pending_traps() {
+pub fn pending_traps(tf: &mut TrapFrame) {
     let t = current();
     if !traced(t) {
         t.ptrace.interrupt.store(false, Ordering::Relaxed);
@@ -193,15 +209,15 @@ pub fn pending_traps() {
     let start = core::mem::take(&mut t.ptrace.st.lock().start_stop);
     if start | t.ptrace.interrupt.swap(false, Ordering::Relaxed) {
         let st = ((((EVENT_STOP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-        deliver(stop(st, SIGTRAP, 0, false));
+        deliver(stop(tf, st, SIGTRAP, 0, false));
     }
 }
 
 /// PTRACE_EVENT_* stop with event message `msg`.
-pub fn event(ev: u32, msg: u64) {
+pub fn event(tf: &mut TrapFrame, ev: u32, msg: u64) {
     current().ptrace.st.lock().event_msg = msg;
     let st = ((((ev << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-    deliver(stop(st, SIGTRAP, 0, false));
+    deliver(stop(tf, st, SIGTRAP, 0, false));
 }
 
 fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
@@ -273,7 +289,7 @@ pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
 }
 
 /// Successful execve.
-pub fn on_exec() {
+pub fn on_exec(tf: &mut TrapFrame) {
     let t = current();
     if !traced(t) {
         return;
@@ -283,7 +299,7 @@ pub fn on_exec() {
         (s.options, s.seized)
     };
     if opts & O_TRACEEXEC != 0 {
-        event(EVENT_EXEC, t.tid as u64);
+        event(tf, EVENT_EXEC, t.tid as u64);
     } else if !seized {
         signal::send_thread(&current_arc(), SIGTRAP);
     }
@@ -293,7 +309,8 @@ pub fn on_exec() {
 pub fn exit_event(status: i32) {
     let t = current();
     if traced(t) && t.ptrace.st.lock().options & O_TRACEEXIT != 0 {
-        event(EVENT_EXIT, status as u32 as u64);
+        // Exiting never returns to the syscall path, so no live `&mut` aliases it.
+        event(t.trap_frame(), EVENT_EXIT, status as u32 as u64);
     }
 }
 

@@ -262,14 +262,14 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     if t.process.group_exiting.load(Ordering::Relaxed) {
         super::exit::do_exit_thread();
     }
-    super::ptrace::pending_traps();
+    super::ptrace::pending_traps(tf);
     while let Some(mut sig) = dequeue(t) {
         if sig == SIGKILL {
             super::exit::exit_group(sig as i32);
         }
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
-            sig = super::ptrace::signal_stop(sig);
+            sig = super::ptrace::signal_stop(tf, sig);
             if sig == 0 {
                 continue;
             }
@@ -288,7 +288,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             SIG_DFL => match default_action(sig) {
                 Default_::Ign | Default_::Cont => continue,
                 Default_::Stop => {
-                    if !super::ptrace::is_traced() || super::ptrace::group_stop(sig) {
+                    if !super::ptrace::is_traced() || super::ptrace::group_stop(tf, sig) {
                         stop_process(sig);
                     }
                     continue;

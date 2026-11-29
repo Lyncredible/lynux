@@ -87,7 +87,7 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         // Syscall-entry stop: the tracer may rewrite the number and arguments.
         tf.error = nr;
         tf.rax = (-(ENOSYS.0 as i64)) as u64;
-        crate::task::ptrace::syscall_stop();
+        crate::task::ptrace::syscall_stop(tf);
         nr = tf.error;
         a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
     }
@@ -123,7 +123,7 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         let (vec, orig) = (tf.vector, tf.error);
         tf.vector = SYSCALL_VECTOR;
         tf.error = nr;
-        crate::task::ptrace::syscall_stop();
+        crate::task::ptrace::syscall_stop(tf);
         if vec != SYSCALL_VECTOR {
             tf.vector = vec;
             tf.error = orig;

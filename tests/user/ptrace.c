@@ -55,6 +55,7 @@ static void t_syscalls(void) {
         CHECK(ptrace(PTRACE_SYSCALL, c, 0, 0) == 0);
         st = waitstop(c);
         if (WIFEXITED(st)) {
+            if (WEXITSTATUS(st) != 0) printf("child status %d\n", WEXITSTATUS(st));
             CHECK(WEXITSTATUS(st) == 0);
             break;
         }
