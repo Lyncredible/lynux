@@ -212,6 +212,25 @@ int main(void) {
     atomic_store(&release_thread, 1);
     pthread_join(tt, NULL);
     sigprocmask(SIG_UNBLOCK, &set, NULL);
+    // Job control: a stopped process is continued by its own SIGCONT timer,
+    // and the handler still sees SI_TIMER.
+    pid_t jc = fork();
+    if (jc == 0) {
+        struct sigaction ca = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO};
+        sigaction(SIGCONT, &ca, NULL);
+        struct sigevent ce = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGCONT, .sigev_value.sival_int = 33};
+        timer_t ct;
+        struct itimerspec in50 = {.it_value.tv_nsec = 50000000};
+        got = 0;
+        if (timer_create(CLOCK_MONOTONIC, &ce, &ct) || timer_settime(ct, 0, &in50, NULL)) _exit(2);
+        raise(SIGSTOP);
+        for (int k = 0; k < 100 && !got; k++) usleep(5000);
+        _exit(got == SIGCONT && code == SI_TIMER && val == 33 ? 0 : 3);
+    }
+    int jst;
+    CHECK(waitpid(jc, &jst, WUNTRACED) == jc && WIFSTOPPED(jst));
+    CHECK(waitpid(jc, &jst, WCONTINUED) == jc && WIFCONTINUED(jst));
+    CHECK(waitpid(jc, &jst, 0) == jc && WIFEXITED(jst) && WEXITSTATUS(jst) == 0);
     printf("signal timers ok\n");
     // SIGEV_THREAD (glibc helper thread + sigwaitinfo on SIGTIMER).
     struct sigevent te = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = notify, .sigev_value.sival_int = 77};

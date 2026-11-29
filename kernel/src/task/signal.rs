@@ -233,6 +233,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: TimerNote) -> b
     if p.zombie.lock().is_some() {
         return false;
     }
+    job_control(p, sig);
     match t {
         Some(t) => {
             let blocked =
@@ -292,11 +293,10 @@ fn wake_taker(p: &Process, sig: u32) {
     }
 }
 
-/// Send a signal to a whole process.
-pub fn send_process(p: &Arc<Process>, sig: u32) {
-    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
-        return;
-    }
+/// Job-control side effects of sending `sig` to `p` (any source, timers
+/// included): SIGCONT/SIGKILL resume a stopped process and drop pending
+/// stops; a stop signal drops a pending SIGCONT.
+fn job_control(p: &Arc<Process>, sig: u32) {
     if sig == SIGCONT || sig == SIGKILL {
         // Resume a stopped process; drop pending stop signals.
         if p.stopped.swap(false, Ordering::Relaxed) {
@@ -314,6 +314,14 @@ pub fn send_process(p: &Arc<Process>, sig: u32) {
     if STOP_SET & bit(sig) != 0 {
         flush(p, bit(SIGCONT), false);
     }
+}
+
+/// Send a signal to a whole process.
+pub fn send_process(p: &Arc<Process>, sig: u32) {
+    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
+        return;
+    }
+    job_control(p, sig);
     // Blocked signals are queued even if ignored: the disposition may change
     // before they are unblocked, and signalfd/sigwait read them.
     // Tracers see ignored signals too.
