@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -163,6 +164,15 @@ static void t_names(const char *d) {
     CHECK(utimensat(AT_FDCWD, b, ts, 0) == 0);
     CHECK(stat(b, &st) == 0 && (st.st_mode & 07777) == 0600 && (!root || (st.st_uid == 1234 && st.st_gid == 5678)));
     CHECK(st.st_mtime == 1200000000);
+    // fchmodat2: flags honoured; a symlink itself can't be chmodded.
+    CHECK(syscall(452, AT_FDCWD, b, 0640, 0) == 0 && stat(b, &st) == 0 &&
+          (st.st_mode & 07777) == 0640);
+    CHECK(syscall(452, AT_FDCWD, l, 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP);
+    CHECK(syscall(452, AT_FDCWD, b, 0600, 1) == -1 && errno == EINVAL);
+    int pfd = open(b, O_PATH);
+    CHECK(syscall(452, pfd, "", 0600, AT_EMPTY_PATH) == 0 && stat(b, &st) == 0 &&
+          (st.st_mode & 07777) == 0600);
+    close(pfd);
     // fifo and device nodes
     char f[600];
     snprintf(f, sizeof f, "%s/fifo", dir);
