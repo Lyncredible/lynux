@@ -50,6 +50,14 @@ static void t_syscalls(void) {
     int tmp = st;
     loc.iov_base = &tmp;
     CHECK(process_vm_readv(c, &loc, 1, &rem, 1, 0) == sizeof tmp && tmp == 0x55aa);
+    // A bad local buffer: EFAULT if nothing moved, else the bytes delivered.
+    struct iovec bad[2] = {{&tmp, sizeof tmp}, {(void *)16, sizeof tmp}};
+    struct iovec rem2 = {&word, 2 * sizeof tmp};
+    CHECK(process_vm_readv(c, &bad[1], 1, &rem, 1, 0) == -1 && errno == EFAULT);
+    CHECK(process_vm_readv(c, bad, 2, &rem2, 1, 0) == sizeof tmp);
+    CHECK(process_vm_writev(c, &bad[1], 1, &rem, 1, 0) == -1 && errno == EFAULT);
+    CHECK(process_vm_writev(c, bad, 2, &rem2, 1, 0) == sizeof tmp);
+    CHECK(ptrace(PTRACE_POKEDATA, c, &word, (void *)0x55aa) == 0);
     int phase = 0, seen_getpid = 0, seen_getppid = 0;
     for (;;) {
         CHECK(ptrace(PTRACE_SYSCALL, c, 0, 0) == 0);
