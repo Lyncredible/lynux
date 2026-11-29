@@ -19,3 +19,18 @@ Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`
 | 10 | [Networking: virtio-net, TCP/UDP, DNS](tasks/10-network.md) | [x] |
 | 11 | [HTTPS: git clone, curl](tasks/11-https.md) | [x] |
 | 12 | [Dotfiles end-to-end](tasks/12-dotfiles.md) | [x] |
+
+## Phase 2: close gaps with Linux
+
+Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, tmux, strace, ...).
+
+| # | Task | Status |
+|---|------|--------|
+| 13 | [Loopback networking, TCP servers](tasks/13-loopback.md) | [ ] |
+| 14 | [Named AF_UNIX sockets, SCM_RIGHTS](tasks/14-unix-sockets.md) | [ ] |
+| 15 | [Pseudo-terminals (/dev/ptmx, /dev/pts)](tasks/15-pty.md) | [ ] |
+| 16 | [ptrace (strace)](tasks/16-ptrace.md) | [ ] |
+| 17 | [Accounting & /proc accuracy (top, ps)](tasks/17-accounting.md) | [ ] |
+| 18 | [Misc: xattr, IPv6 loopback](tasks/18-misc.md) | [ ] |
+| 19 | [Workload suite](tasks/19-workloads.md) | [~] |
+

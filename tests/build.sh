@@ -40,3 +40,11 @@ rm -rf $F/src && git init -q -b main $F/src && cp tests/data/zsh-plugin/plugin.z
   git clone -q --bare $F/src $F/www/plugin.git && git -C $F/www/plugin.git update-server-info && rm -rf $F/src
 cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
+
+# Extra workloads rootfs (large; only built when requested or missing).
+if [ -n "$LYNUX_EXTRA" ] || [ ! -f build/rootfs-extra.cpio ]; then
+  python3 tools/mkrootfs.py rootfs/extra.txt build/rootfs-extra rootfs/overlay
+  mkdir -p build/rootfs-extra/tests && cp tests/scripts/*.sh build/user/bin/* build/rootfs-extra/tests/
+  cp build/fixture/ca.pem build/rootfs-extra/tests/fixture-ca.pem
+  python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio
+fi

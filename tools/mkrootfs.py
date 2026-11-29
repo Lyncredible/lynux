@@ -8,8 +8,10 @@ MANIFEST lines (comments with #):
   cmd:ls                resolved via PATH
   tree:/usr/share/zsh   a whole directory tree
   ?...                  optional entry (skipped if missing)
+  include:other.txt     another manifest (relative to this one)
+  glob:/usr/include/*.h shell-style pattern
 """
-import os, shutil, stat, subprocess, sys
+import glob, os, shutil, stat, subprocess, sys
 
 out = None
 done = set()
@@ -105,16 +107,13 @@ def add_tree(root):
             add(os.path.join(dirpath, n))
 
 
-def main():
-    global out
-    manifest, out = sys.argv[1], sys.argv[2]
-    overlays = sys.argv[3:]
-    if os.path.exists(out):
-        shutil.rmtree(out)
-    os.makedirs(out)
+def load(manifest):
     for line in open(manifest):
         line = line.split("#")[0].strip()
         if not line:
+            continue
+        if line.startswith("include:"):
+            load(os.path.join(os.path.dirname(manifest), line[8:]))
             continue
         optional = line.startswith("?")
         line = line.lstrip("?")
@@ -126,11 +125,27 @@ def main():
                 add(p)
             elif line.startswith("tree:"):
                 add_tree(line[5:])
+            elif line.startswith("glob:"):
+                hits = glob.glob(line[5:])
+                if not hits:
+                    raise FileNotFoundError(line)
+                for h in sorted(hits):
+                    add(h)
             else:
                 add(line)
         except FileNotFoundError as e:
             if not optional:
                 sys.exit("missing: %s" % e)
+
+
+def main():
+    global out
+    manifest, out = sys.argv[1], sys.argv[2]
+    overlays = sys.argv[3:]
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    load(manifest)
     for ov in overlays:
         for dirpath, dirnames, filenames in os.walk(ov):
             rel = os.path.relpath(dirpath, ov)
