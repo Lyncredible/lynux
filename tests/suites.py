@@ -9,6 +9,7 @@ def register(test):
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",
          fixture="https")
@@ -77,3 +78,4 @@ def register(test):
          initrd=X, needs=X, timeout=120)
     test("pty-tools", "init=/bin/sh -- /tests/pty.sh", ["script ok", "python pty ok", "tmux ok", "TEST PASS pty-tools"],
          initrd=X, needs=X, timeout=120)
+    test("strace", "init=/bin/sh -- /tests/strace.sh", ["TEST PASS strace"], initrd=X, needs=X, timeout=120)
