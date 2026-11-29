@@ -11,6 +11,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,6 +39,41 @@ static void *writer(void *a) {
 
 static void on_usr1(int s) { (void)s; }
 static struct epoll_event *volatile bad = (void *)8;
+
+// Count connections a listener holds without accept: connect `n` clients
+// (nonblocking), then accept whatever was queued.
+static int queued_after(int l, struct sockaddr_in *a, int n, int *cl) {
+    for (int k = 0; k < n; k++) {
+        cl[k] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        connect(cl[k], (struct sockaddr *)a, sizeof *a);
+        usleep(20000);
+    }
+    usleep(100000);
+    int got = 0, c;
+    while ((c = accept4(l, NULL, NULL, SOCK_NONBLOCK)) >= 0) {
+        got++;
+        close(c);
+    }
+    return got;
+}
+
+// listen(2) backlog: Linux queues backlog + 1 connections; later SYNs aren't
+// admitted (dropped on Linux, reset on Lynux) until accept makes room.
+static void backlog(void) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(l, (struct sockaddr *)&a, &al) == 0);
+    CHECK(listen(l, 2) == 0);
+    int cl[8];
+    CHECK(queued_after(l, &a, 6, cl) == 3);
+    for (int k = 0; k < 6; k++) close(cl[k]);
+    // Relisten with a smaller backlog: no stale spare admits more.
+    CHECK(listen(l, 0) == 0);
+    CHECK(queued_after(l, &a, 4, cl) == 1);
+    for (int k = 0; k < 4; k++) close(cl[k]);
+    close(l);
+}
 
 int main(int argc, char **argv) {
     (void)argc;
@@ -139,6 +176,27 @@ int main(int argc, char **argv) {
     CHECK(epoll_wait(ep3, ev, 2, 0) == 2);
     CHECK(epoll_wait(ep3, ev, 8, 0) == 3);
 
+    // Round-robin: repeated maxevents=1 waits reach every level-ready entry.
+    int seen = 0;
+    for (int k = 0; k < 3; k++) {
+        CHECK(epoll_wait(ep3, ev, 1, 0) == 1);
+        seen |= 1 << ev[0].data.u64;
+    }
+    CHECK(seen == 0xe);
+
+    // A failed copy-out doesn't consume ONESHOT/ET deliveries.
+    int e4 = eventfd(1, 0), e5 = eventfd(1, 0);
+    int ep4 = epoll_create1(0);
+    CHECK(add(ep4, e4, EPOLLIN | EPOLLONESHOT, 4) == 0);
+    CHECK(epoll_wait(ep4, bad, 8, 0) == -1 && errno == EFAULT);
+    CHECK(epoll_wait(ep4, ev, 8, 0) == 1 && ev[0].data.u64 == 4);
+    CHECK(epoll_wait(ep4, ev, 8, 0) == 0);
+    int ep5 = epoll_create1(0);
+    CHECK(add(ep5, e5, EPOLLIN | EPOLLET, 5) == 0);
+    CHECK(epoll_wait(ep5, bad, 8, 0) == -1 && errno == EFAULT);
+    CHECK(epoll_wait(ep5, ev, 8, 0) == 1 && ev[0].data.u64 == 5);
+    CHECK(epoll_wait(ep5, ev, 8, 0) == 0);
+
     // Nested: an epoll fd is readable when its set has ready entries; loops refused.
     CHECK(add(ep2, ep3, EPOLLIN, 77) == 0);
     CHECK(epoll_wait(ep2, ev, 8, 0) == 1 && ev[0].data.u64 == 77 && ev[0].events == EPOLLIN);
@@ -185,6 +243,7 @@ int main(int argc, char **argv) {
     CHECK(epoll_wait(ep, bad, 8, 0) == 0); // nothing to copy
     CHECK(write(p[1], "y", 1) == 1);
     CHECK(epoll_wait(ep, bad, 8, 0) == -1 && errno == EFAULT);
+    backlog();
     printf("TEST PASS epoll\n");
     return 0;
 }

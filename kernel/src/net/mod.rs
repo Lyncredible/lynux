@@ -111,23 +111,38 @@ pub fn is_up() -> bool {
 }
 
 impl Stack {
-    /// Top up listeners' spare Listen-state sockets (within their backlog).
+    /// Keep listeners' Listen-state sockets in line with their backlog:
+    /// up to SPARE of them, but never more than the free accept-queue room,
+    /// so a full queue admits no new connection (queued ones are kept).
     pub fn refill(&mut self) {
         use smoltcp::socket::tcp;
+        let socks = &mut self.sockets;
         for q in self.listen_q.values_mut() {
-            let listening = q
-                .handles
-                .iter()
-                .filter(|&&h| self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen)
-                .count();
-            // Never hold more than `max` queued connections plus the spares.
-            let room = (q.max + SPARE).saturating_sub(q.handles.len());
-            for _ in 0..SPARE.saturating_sub(listening).min(room) {
+            let idle = |s: &SocketSet<'static>, h: SocketHandle| {
+                s.get::<tcp::Socket>(h).state() == tcp::State::Listen
+            };
+            let listening = q.handles.iter().filter(|&&h| idle(socks, h)).count();
+            let queued = q.handles.len() - listening;
+            // Linux admits backlog + 1 connections (acceptq full: > backlog).
+            let want = SPARE.min((q.max + 1).saturating_sub(queued));
+            if listening > want {
+                let mut extra = listening - want;
+                q.handles.retain(|&h| {
+                    if extra > 0 && idle(socks, h) {
+                        extra -= 1;
+                        socks.remove(h);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            for _ in listening..want {
                 let mut t = socket::InetSocket::new_tcp(q.nodelay);
                 if t.listen(q.ep).is_err() {
                     break;
                 }
-                q.handles.push(self.sockets.add(t));
+                q.handles.push(socks.add(t));
             }
         }
     }

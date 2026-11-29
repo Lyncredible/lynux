@@ -12,6 +12,7 @@ use crate::sync::SpinLock;
 use crate::task::wait::{POLL_WAIT, WaitError, poll_generation, wait_event};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
@@ -47,6 +48,8 @@ impl Item {
 
 pub struct Epoll {
     items: SpinLock<Vec<Item>>,
+    /// Round-robin scan start (index into `items`).
+    cursor: AtomicUsize,
     ino: u64,
 }
 
@@ -59,6 +62,7 @@ impl Epoll {
     pub fn new() -> Arc<Epoll> {
         Arc::new(Epoll {
             items: SpinLock::new(Vec::new()),
+            cursor: AtomicUsize::new(0),
             ino: procfs_ino(),
         })
     }
@@ -144,20 +148,28 @@ impl Epoll {
         })
     }
 
-    /// Collect up to `max` ready events, updating ET/ONESHOT state.
-    fn collect(&self, max: usize, out: &mut Vec<(u32, u64)>) {
+    /// Collect up to `max` ready events, scanning round-robin from where the
+    /// previous call stopped (so level-ready entries can't starve later
+    /// ones), and tentatively marking ET/ONESHOT entries delivered.
+    fn collect(&self, max: usize) -> Vec<Hit> {
         let now_gen = poll_generation();
-        let snap: Vec<(usize, Arc<File>, u32, bool, Option<u64>)> = {
+        let snap: Vec<(i32, Arc<File>, u32, bool, Option<u64>)> = {
             let mut v = self.items.lock();
             v.retain(|i| i.file.strong_count() > 0);
-            v.iter()
-                .enumerate()
-                .filter_map(|(k, i)| Some((k, i.file.upgrade()?, i.events, i.disabled, i.reported)))
+            let n = v.len();
+            let start = if n == 0 {
+                0
+            } else {
+                self.cursor.load(Ordering::Relaxed) % n
+            };
+            (0..n)
+                .map(|k| &v[(start + k) % n])
+                .filter_map(|i| Some((i.fd, i.file.upgrade()?, i.events, i.disabled, i.reported)))
                 .collect()
         };
-        let mut hits = Vec::new();
-        for (k, f, events, disabled, reported) in snap {
-            if out.len() + hits.len() >= max {
+        let mut found = Vec::new();
+        for (fd, f, events, disabled, reported) in snap {
+            if found.len() >= max {
                 break;
             }
             if disabled || (events & EPOLLET != 0 && reported == Some(now_gen)) {
@@ -165,36 +177,72 @@ impl Epoll {
             }
             let r = ready(&f, events);
             if r != 0 {
-                hits.push((k, f, r));
+                found.push((fd, f, r));
             }
         }
         let mut v = self.items.lock();
-        for (k, f, r) in hits {
+        let mut hits = Vec::new();
+        for (fd, f, r) in found {
             // The list may have changed while unlocked: match by identity.
-            let Some(i) = v
-                .get_mut(k)
-                .filter(|i| core::ptr::eq(i.file.as_ptr(), Arc::as_ptr(&f)))
-            else {
+            let Some(k) = v.iter().position(|i| i.same(fd, &f)) else {
                 continue;
             };
+            let i = &mut v[k];
             if i.disabled {
                 continue;
             }
-            if i.events & EPOLLONESHOT != 0 {
-                i.disabled = true;
-            }
+            hits.push(Hit {
+                fd,
+                file: Arc::as_ptr(&f),
+                events: r,
+                data: i.data,
+                was_reported: i.reported,
+                oneshot: i.events & EPOLLONESHOT != 0,
+                set_reported: if i.events & EPOLLET != 0 {
+                    Some(now_gen)
+                } else {
+                    i.reported
+                },
+            });
+            i.disabled = i.events & EPOLLONESHOT != 0;
             if i.events & EPOLLET != 0 {
                 i.reported = Some(now_gen);
             }
-            out.push((r, i.data));
+            self.cursor.store(k + 1, Ordering::Relaxed);
+        }
+        hits
+    }
+
+    /// Undo `collect`'s delivery marks for hits that never reached the caller
+    /// (failed copy-out): they are reported again by the next wait.
+    pub fn rollback(&self, hits: &[Hit]) {
+        let mut v = self.items.lock();
+        for (n, h) in hits.iter().enumerate() {
+            let Some(k) = v
+                .iter()
+                .position(|i| i.fd == h.fd && core::ptr::eq(i.file.as_ptr(), h.file))
+            else {
+                continue;
+            };
+            let i = &mut v[k];
+            // Untouched since collect (no EPOLL_CTL_MOD meanwhile).
+            if i.reported != h.set_reported || (h.oneshot && !i.disabled) {
+                continue;
+            }
+            if h.oneshot {
+                i.disabled = false;
+            }
+            i.reported = h.was_reported;
+            if n == 0 {
+                self.cursor.store(k, Ordering::Relaxed);
+            }
         }
     }
 
-    pub fn wait(&self, max: usize, timeout_ns: Option<u64>) -> KResult<Vec<(u32, u64)>> {
+    pub fn wait(&self, max: usize, timeout_ns: Option<u64>) -> KResult<Vec<Hit>> {
         let deadline = timeout_ns.map(|t| crate::arch::time::monotonic_ns() + t);
         let r = wait_event(&[&POLL_WAIT], deadline, true, || {
-            let mut out = Vec::new();
-            self.collect(max, &mut out);
+            let out = self.collect(max);
             if !out.is_empty()
                 || timeout_ns == Some(0)
                 || deadline.is_some_and(|d| d <= crate::arch::time::monotonic_ns())
@@ -210,6 +258,17 @@ impl Epoll {
             Err(_) => Err(EINTR),
         }
     }
+}
+
+/// One reported event, with what's needed to undo its delivery marks.
+pub struct Hit {
+    fd: i32,
+    file: *const File,
+    pub events: u32,
+    pub data: u64,
+    was_reported: Option<u64>,
+    set_reported: Option<u64>,
+    oneshot: bool,
 }
 
 impl Node for Epoll {

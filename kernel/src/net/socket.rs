@@ -637,7 +637,7 @@ impl SocketOps for InetSocket {
         if !st.listening {
             claim_listen(self.ino)?;
         }
-        let max = backlog.clamp(1, 128);
+        let max = backlog.min(128);
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,

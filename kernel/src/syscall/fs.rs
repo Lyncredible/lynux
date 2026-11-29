@@ -1101,10 +1101,15 @@ fn epoll_wait_common(
     }
     let ep = epoll_of(&file(epfd)?)?;
     let v = with_sigmask(sigmask, || ep.wait(max as usize, timeout))?;
-    for (k, (e, d)) in v.iter().enumerate() {
+    for (k, h) in v.iter().enumerate() {
         let p = evs + k as u64 * 12;
-        uaccess::write::<u32>(p, *e)?;
-        uaccess::write::<u64>(p + 4, *d)?;
+        let r =
+            uaccess::write::<u32>(p, h.events).and_then(|_| uaccess::write::<u64>(p + 4, h.data));
+        if let Err(e) = r {
+            // Events not copied stay pending; report what was (as Linux).
+            ep.rollback(&v[k..]);
+            return if k == 0 { Err(e) } else { Ok(k as u64) };
+        }
     }
     Ok(v.len() as u64)
 }
