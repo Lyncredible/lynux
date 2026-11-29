@@ -11,6 +11,7 @@ run: build
 	tools/qemu.sh $(KERNEL) "$(INITRD)" "$(CMDLINE)"
 
 test: build
+	tests/build.sh
 	python3 tests/run.py $(if $(K),-k $(K))
 
 lint:

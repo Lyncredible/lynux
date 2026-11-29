@@ -1,0 +1,193 @@
+//! Virtual filesystem layer.
+pub mod cpio;
+pub mod path;
+pub mod tmpfs;
+
+use crate::errno::*;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    CharDev,
+    BlockDev,
+    Fifo,
+    Socket,
+}
+
+impl Kind {
+    pub fn from_mode(mode: u32) -> Kind {
+        match mode & S_IFMT {
+            S_IFDIR => Kind::Dir,
+            S_IFLNK => Kind::Symlink,
+            S_IFCHR => Kind::CharDev,
+            S_IFBLK => Kind::BlockDev,
+            S_IFIFO => Kind::Fifo,
+            S_IFSOCK => Kind::Socket,
+            _ => Kind::File,
+        }
+    }
+    pub fn mode_bits(self) -> u32 {
+        match self {
+            Kind::File => S_IFREG,
+            Kind::Dir => S_IFDIR,
+            Kind::Symlink => S_IFLNK,
+            Kind::CharDev => S_IFCHR,
+            Kind::BlockDev => S_IFBLK,
+            Kind::Fifo => S_IFIFO,
+            Kind::Socket => S_IFSOCK,
+        }
+    }
+    /// d_type for getdents64.
+    pub fn dtype(self) -> u8 {
+        match self {
+            Kind::Fifo => 1,
+            Kind::CharDev => 2,
+            Kind::Dir => 4,
+            Kind::BlockDev => 6,
+            Kind::File => 8,
+            Kind::Symlink => 10,
+            Kind::Socket => 12,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+impl Timespec {
+    pub fn now() -> Timespec {
+        let ns = crate::arch::time::realtime_ns();
+        Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stat {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub atime: Timespec,
+    pub mtime: Timespec,
+    pub ctime: Timespec,
+}
+
+pub struct DirEntry {
+    pub name: String,
+    pub ino: u64,
+    pub kind: Kind,
+}
+
+/// Poll event bits (same as Linux).
+pub const POLLIN: u16 = 0x1;
+pub const POLLPRI: u16 = 0x2;
+pub const POLLOUT: u16 = 0x4;
+pub const POLLERR: u16 = 0x8;
+pub const POLLHUP: u16 = 0x10;
+pub const POLLNVAL: u16 = 0x20;
+pub const POLLRDHUP: u16 = 0x2000;
+
+/// A filesystem object: regular file, directory, device, pipe, socket...
+/// Default methods return the error appropriate for an object lacking that capability.
+#[allow(unused_variables)]
+pub trait Node: Send + Sync {
+    fn stat(&self) -> Stat;
+    fn kind(&self) -> Kind {
+        Kind::from_mode(self.stat().mode)
+    }
+
+    // ---- data ----
+    /// `nonblock`: O_NONBLOCK on the open file.
+    fn read_at(&self, off: u64, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn write_at(&self, off: u64, buf: &[u8], nonblock: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn truncate(&self, len: u64) -> KResult<()> {
+        Err(EINVAL)
+    }
+    /// Physical frame holding page `idx` of the file (allocated if needed).
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        Err(ENODEV)
+    }
+    /// True for stream-like nodes where the file offset is unused.
+    fn is_stream(&self) -> bool {
+        !matches!(self.kind(), Kind::File | Kind::Dir | Kind::Symlink | Kind::BlockDev)
+    }
+    fn poll(&self) -> u16 {
+        POLLIN | POLLOUT
+    }
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        Err(ENOTTY)
+    }
+    /// Called when an open file referencing this node is closed for the last time.
+    fn release(&self) {}
+    /// Called when opened (devices can return a different node, e.g. /dev/tty).
+    fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>>;
+
+    // ---- directories ----
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
+        Err(ENOTDIR)
+    }
+    fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
+        Err(ENOTDIR)
+    }
+    fn link(&self, name: &str, target: &Arc<dyn Node>) -> KResult<()> {
+        Err(ENOTDIR)
+    }
+    fn unlink(&self, name: &str, dir: bool) -> KResult<()> {
+        Err(ENOTDIR)
+    }
+    /// Move `name` from this directory to `newdir/newname`.
+    fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        Err(ENOTDIR)
+    }
+    fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        Err(ENOTDIR)
+    }
+    fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
+        Err(ENOTDIR)
+    }
+    fn readlink(&self) -> KResult<String> {
+        Err(EINVAL)
+    }
+    fn set_mode(&self, mode: u32) -> KResult<()> {
+        Err(EPERM)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        Err(EPERM)
+    }
+    fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
+        Ok(())
+    }
+    /// For downcasting (e.g. directories implemented by tmpfs).
+    fn as_any(&self) -> &dyn core::any::Any;
+}
+
+pub fn same_node(a: &Arc<dyn Node>, b: &Arc<dyn Node>) -> bool {
+    let (sa, sb) = (a.stat(), b.stat());
+    sa.dev == sb.dev && sa.ino == sb.ino
+}

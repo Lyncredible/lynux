@@ -1,0 +1,97 @@
+//! Character devices.
+use crate::errno::*;
+use crate::fs::*;
+use alloc::sync::Arc;
+
+pub const fn mkdev(major: u64, minor: u64) -> u64 {
+    (major << 8) | minor
+}
+
+struct Simple {
+    rdev: u64,
+    ino: u64,
+}
+
+impl Node for Simple {
+    fn stat(&self) -> Stat {
+        Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: self.rdev, ..Default::default() }
+    }
+    fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        match self.rdev {
+            0x103 => Ok(0),
+            0x105 | 0x107 => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            _ => {
+                fill_random(buf);
+                Ok(buf.len())
+            }
+        }
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if self.rdev == 0x107 { Err(ENOSPC) } else { Ok(buf.len()) }
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+pub fn open(rdev: u64, flags: u32) -> KResult<Arc<dyn Node>> {
+    match rdev {
+        0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple { rdev, ino: 1000 + rdev })),
+        _ => crate::tty::open(rdev, flags),
+    }
+}
+
+static RNG: crate::sync::SpinLock<u64> = crate::sync::SpinLock::new(0);
+
+fn rdrand() -> Option<u64> {
+    for _ in 0..10 {
+        let v: u64;
+        let ok: u8;
+        unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok) };
+        if ok != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn has_rdrand() -> bool {
+    let ecx: u32;
+    unsafe {
+        core::arch::asm!("push rbx", "cpuid", "pop rbx", inout("eax") 1u32 => _, out("ecx") ecx, out("edx") _);
+    }
+    ecx & (1 << 30) != 0
+}
+
+pub fn random_u64() -> u64 {
+    if has_rdrand() {
+        if let Some(v) = rdrand() {
+            return v;
+        }
+    }
+    let mut s = RNG.lock();
+    if *s == 0 {
+        *s = crate::arch::msr::rdtsc() | 1;
+    }
+    // xorshift64*
+    *s ^= *s >> 12;
+    *s ^= *s << 25;
+    *s ^= *s >> 27;
+    s.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ crate::arch::msr::rdtsc()
+}
+
+pub fn fill_random(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(8) {
+        let v = random_u64().to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+}

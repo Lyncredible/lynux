@@ -12,13 +12,18 @@ extern crate alloc;
 
 pub mod arch;
 pub mod console;
+pub mod dev;
+pub mod errno;
+pub mod fs;
 pub mod ktest;
 pub mod mm;
+pub mod pipe;
 pub mod pvh;
 pub mod qemu;
 pub mod serial;
 pub mod sync;
 pub mod trap;
+pub mod tty;
 
 /// Base of the direct map of physical memory.
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
@@ -100,6 +105,26 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     main(boot)
 }
 
+fn init_rootfs(boot: &BootInfo) {
+    use alloc::sync::Arc;
+    let root: Arc<dyn fs::Node> = fs::tmpfs::TmpNode::new_root();
+    fs::path::set_root(root.clone());
+    if let Some((pa, len)) = boot.initrd {
+        let data = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), len as usize) };
+        let t0 = arch::time::monotonic_ns();
+        match fs::cpio::unpack(data, &root) {
+            Ok(n) => kprintln!(
+                "initramfs: {} entries, {} KiB in {} ms",
+                n,
+                len / 1024,
+                (arch::time::monotonic_ns() - t0) / 1_000_000
+            ),
+            Err(e) => kprintln!("initramfs: unpack failed: {:?}", e),
+        }
+        mm::frame::free_range(pa, pa + len);
+    }
+}
+
 /// Called on every timer interrupt.
 pub fn timer_tick(_tf: &mut arch::TrapFrame) {}
 
@@ -118,6 +143,7 @@ pub fn kernel_page_fault(_tf: &mut arch::TrapFrame, _addr: u64) -> bool {
 
 fn main(boot: BootInfo) -> ! {
     arch::enable_interrupts();
+    init_rootfs(&boot);
     for arg in boot.cmdline.split(' ') {
         if let Some(t) = arg.strip_prefix("test=") {
             ktest::run(t);

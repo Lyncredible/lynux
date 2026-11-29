@@ -9,6 +9,7 @@ pub fn run(name: &str) -> ! {
         "boot" => {}
         "mm" => mm(),
         "irq" => irq(),
+        "vfs" => vfs(),
         _ => {
             kprintln!("unknown test {}", name);
             qemu::exit(qemu::EXIT_FAILURE);
@@ -74,4 +75,47 @@ fn irq() {
     kprintln!("realtime {} s since epoch", secs);
     assert!(secs > 1_700_000_000, "RTC looks wrong");
     unsafe { core::arch::asm!("int3") };
+}
+
+fn vfs() {
+    use crate::fs::path::{self, Base};
+    use crate::fs::{Kind, Node};
+    use alloc::sync::Arc;
+    let root = path::root();
+    let base = Base { node: root.clone(), path: "/".into() };
+    let r = |p: &str, f: bool| path::resolve(&root, &base, p, f);
+    // initramfs content (tests/data/vfs)
+    let hello = r("/etc/hello.txt", true).expect("initramfs file");
+    let mut buf = [0u8; 64];
+    let n = hello.node.read_at(0, &mut buf, false).unwrap();
+    assert_eq!(&buf[..n], b"hello from initramfs\n");
+    let l = r("/etc/link", true).unwrap();
+    assert_eq!(l.path, "/etc/hello.txt");
+    let h2 = r("/etc/hard", true).unwrap();
+    assert_eq!(h2.node.stat().ino, hello.node.stat().ino);
+    assert_eq!(hello.node.stat().nlink, 2);
+    // mutations
+    let etc = r("/etc", true).unwrap().node;
+    let d = etc.create("d", Kind::Dir, 0o755, 0).unwrap();
+    let f = d.create("f", Kind::File, 0o644, 0).unwrap();
+    f.write_at(5000, b"xyz", false).unwrap();
+    assert_eq!(f.stat().size, 5003);
+    let mut b2 = [1u8; 8];
+    f.read_at(4998, &mut b2, false).unwrap();
+    assert_eq!(&b2[..5], b"\0\0xyz");
+    assert_eq!(r("/etc/d/../d/./f", true).unwrap().path, "/etc/d/f");
+    etc.symlink("dl", "d").unwrap();
+    assert_eq!(r("/etc/dl/f", true).unwrap().path, "/etc/d/f");
+    assert_eq!(r("/etc/dl", false).unwrap().node.kind(), Kind::Symlink);
+    let etc2: Arc<dyn Node> = etc.clone();
+    d.rename("f", &etc2, "g").unwrap();
+    assert!(r("/etc/d/f", true).is_err());
+    assert_eq!(r("/etc/g", true).unwrap().node.stat().size, 5003);
+    assert_eq!(etc.unlink("d", true), Ok(()));
+    let (dir, dp, last) = path::resolve_parent(&root, &base, "/etc/new").unwrap();
+    assert_eq!((dp.as_str(), last.as_str()), ("/etc", "new"));
+    assert_eq!(dir.stat().ino, etc.stat().ino);
+    assert!(r("/etc/hello.txt/x", true).is_err());
+    let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
+    kprintln!("/etc: {:?}", names);
 }
