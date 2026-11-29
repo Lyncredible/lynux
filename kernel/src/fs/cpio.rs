@@ -29,13 +29,20 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
         let (rmaj, rmin) = (f(9), f(10));
         let namesize = f(11) as usize;
         let name_start = off + 110;
-        let name = core::str::from_utf8(&data[name_start..name_start + namesize - 1])
-            .map_err(|_| EINVAL)?;
-        let data_start = (name_start + namesize + 3) & !3;
-        let body = &data[data_start..data_start + size];
+        let name_end = name_start.checked_add(namesize).ok_or(EINVAL)?;
+        if namesize == 0 || name_end > data.len() {
+            return Err(EINVAL);
+        }
+        let name = core::str::from_utf8(&data[name_start..name_end - 1]).map_err(|_| EINVAL)?;
+        let data_start = (name_end + 3) & !3;
+        let data_end = data_start.checked_add(size).ok_or(EINVAL)?;
+        if data_end > data.len() {
+            return Err(EINVAL);
+        }
+        let body = &data[data_start..data_end];
         off = (data_start + size + 3) & !3;
         if name == "TRAILER!!!" {
-            break;
+            return Ok(count);
         }
         let name = name.trim_start_matches("./");
         if name.is_empty() || name == "." {
@@ -74,6 +81,13 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
         };
         let _ = node.set_times(Some(t), Some(t));
         count += 1;
+    }
+    // No trailer: only zero padding may remain.
+    if data
+        .get(off..)
+        .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    {
+        return Err(EINVAL);
     }
     Ok(count)
 }

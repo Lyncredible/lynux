@@ -24,10 +24,12 @@ pub fn file(fd: i32) -> KResult<Arc<File>> {
     current().files().lock().get(fd)
 }
 
-fn base_for(dirfd: i32) -> KResult<(Arc<dyn Node>, Base)> {
+/// Root and starting directory for resolving `p` relative to `dirfd`.
+/// Absolute paths ignore `dirfd` entirely (as on Linux).
+fn base_for(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, Base)> {
     let fs = current().fs();
     let f = fs.lock();
-    if dirfd == AT_FDCWD {
+    if dirfd == AT_FDCWD || p.starts_with('/') {
         return Ok((f.root.clone(), f.cwd.clone()));
     }
     let root = f.root.clone();
@@ -46,12 +48,12 @@ fn base_for(dirfd: i32) -> KResult<(Arc<dyn Node>, Base)> {
 }
 
 pub fn lookup_at(dirfd: i32, p: &str, follow: bool) -> KResult<Resolved> {
-    let (root, base) = base_for(dirfd)?;
+    let (root, base) = base_for(dirfd, p)?;
     path::resolve(&root, &base, p, follow)
 }
 
 pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, String)> {
-    let (root, base) = base_for(dirfd)?;
+    let (root, base) = base_for(dirfd, p)?;
     path::resolve_parent(&root, &base, p)
 }
 
@@ -90,7 +92,7 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
                     return Err(EEXIST);
                 }
                 if n.kind() == Kind::Symlink && follow {
-                    let (root, _) = base_for(dirfd)?;
+                    let root = current().fs().lock().root.clone();
                     let target = path::resolve(
                         &root,
                         &Base {
