@@ -166,8 +166,9 @@ static void t_prio(void) {
     struct sched_param sp = {0};
     CHECK(sched_getscheduler(0) == SCHED_OTHER);
     CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0);
-    CHECK(sched_setscheduler(0, SCHED_BATCH, &sp) == -1 && errno == EINVAL);
-    CHECK(sched_setscheduler(0, SCHED_IDLE, &sp) == -1 && errno == EINVAL);
+    CHECK(sched_setscheduler(0, SCHED_BATCH, &sp) == 0 && sched_getscheduler(0) == SCHED_BATCH);
+    CHECK(sched_setscheduler(0, SCHED_IDLE, &sp) == 0 && sched_getscheduler(0) == SCHED_IDLE);
+    CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0); // root may leave SCHED_IDLE
     setpriority(PRIO_PROCESS, 0, 0);
 }
 

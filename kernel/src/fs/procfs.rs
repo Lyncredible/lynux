@@ -477,7 +477,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 15] = [
+    const NAMES: [(&str, Kind); 16] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -493,6 +493,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("statm", Kind::File),
         ("task", Kind::Dir),
         ("limits", Kind::File),
+        ("ns", Kind::Dir),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -558,8 +559,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                         .map(|t| pid_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
-                "mounts" => genf(ino, || mounts().into_bytes()),
-                "mountinfo" => genf(ino, || mountinfo().into_bytes()),
+                "mounts" => genf(ino, move || mounts(pid).into_bytes()),
+                "mountinfo" => genf(ino, move || mountinfo(pid).into_bytes()),
+                "ns" => ns_dir(pid),
                 "statm" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_statm(&p).into_bytes())
@@ -609,9 +611,20 @@ fn root_entry() -> super::path::MountInfo {
     })
 }
 
-fn mounts() -> String {
+/// The mounts of `pid`'s mount namespace.
+fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
+    match task::find_process(pid) {
+        Some(p) => {
+            let ns = p.ns.lock().mnt.clone();
+            super::path::mounts_in(&ns)
+        }
+        None => super::path::mounts(),
+    }
+}
+
+fn mounts(pid: u32) -> String {
     let mut s = String::new();
-    for m in core::iter::once(root_entry()).chain(super::path::mounts()) {
+    for m in core::iter::once(root_entry()).chain(ns_mounts(pid)) {
         if m.target == "/" && m.fstype == "rootfs" {
             s += "rootfs / rootfs rw 0 0\n";
             continue;
@@ -627,10 +640,10 @@ fn mounts() -> String {
     s
 }
 
-fn mountinfo() -> String {
+fn mountinfo(pid: u32) -> String {
     let mut s = String::new();
     for (i, m) in core::iter::once(root_entry())
-        .chain(super::path::mounts())
+        .chain(ns_mounts(pid))
         .enumerate()
     {
         let o = if m.ro { "ro" } else { "rw" };
@@ -798,7 +811,7 @@ pub fn root() -> Arc<dyn Node> {
                     )
                     .into_bytes()
                 }),
-                "mounts" => genf(ino, || mounts().into_bytes()),
+                "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
                 "filesystems" => genf(ino, || {
                     b"nodev\ttmpfs\nnodev\tproc\n\text2\n\text3\n\text4\n".to_vec()
                 }),
@@ -826,6 +839,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "osrelease",
                         "ostype",
                         "hostname",
+                        "domainname",
                         "ngroups_max",
                         "pid_max",
                         "cap_last_cap",
@@ -848,7 +862,16 @@ fn sys_dir() -> Arc<dyn Node> {
                     Ok(match n {
                         "osrelease" => genf(111, || b"6.8.0-lynux\n".to_vec()),
                         "ostype" => genf(112, || b"Linux\n".to_vec()),
-                        "hostname" => genf(113, || b"lynux\n".to_vec()),
+                        "hostname" => genf(113, || {
+                            let mut v = crate::ns::current().uts.names.lock().0.clone();
+                            v.push(b'\n');
+                            v
+                        }),
+                        "domainname" => genf(117, || {
+                            let mut v = crate::ns::current().uts.names.lock().1.clone();
+                            v.push(b'\n');
+                            v
+                        }),
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
@@ -914,4 +937,41 @@ pub fn mount_proc() {
 
 pub fn simple_stat(ino: u64) -> Stat {
     stat_of(ino, S_IFDIR | 0o555, 0)
+}
+
+fn ns_of(pid: u32) -> Option<crate::ns::Namespaces> {
+    task::find_process(pid).map(|p| p.ns.lock().clone())
+}
+
+/// /proc/<pid>/ns: one magic link per namespace type.
+fn ns_dir(pid: u32) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        ino: ino_for(pid, 5, 0),
+        parent: None,
+        list: Box::new(|| {
+            crate::ns::KINDS
+                .iter()
+                .map(|n| (n.to_string(), Kind::Symlink))
+                .collect()
+        }),
+        get: Box::new(move |name| {
+            let i = crate::ns::KINDS
+                .iter()
+                .position(|k| *k == name)
+                .ok_or(ENOENT)?;
+            let kind = crate::ns::KINDS[i];
+            Ok(Arc::new(Link {
+                ino: ino_for(pid, 5, 1 + i as u32),
+                target: Box::new(move || {
+                    let n = ns_of(pid).ok_or(ENOENT)?;
+                    Ok(crate::ns::NsFile::name(kind, &n))
+                }),
+                magic: Some(Box::new(move || {
+                    let n = ns_of(pid)?;
+                    let name = crate::ns::NsFile::name(kind, &n);
+                    Some((crate::ns::NsFile::node(kind, n), name))
+                })),
+            }) as Arc<dyn Node>)
+        }),
+    })
 }

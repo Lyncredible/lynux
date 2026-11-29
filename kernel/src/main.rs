@@ -27,6 +27,7 @@ pub mod inotify;
 pub mod ktest;
 pub mod mm;
 pub mod net;
+pub mod ns;
 pub mod pci;
 pub mod pidfd;
 pub mod pipe;

@@ -3,6 +3,7 @@ include:base.txt
 # Python
 cmd:python3
 tree:/usr/lib/python$PYVER
+?tree:/usr/share/python-wheels
 # C toolchain (gcc, binutils, glibc headers/crt)
 cmd:gcc
 cmd:cc
@@ -59,6 +60,14 @@ cmd:watch
 cmd:timeout
 cmd:nohup
 cmd:flock
+cmd:nice
+cmd:renice
+cmd:chrt
+cmd:taskset
+cmd:ionice
+cmd:unshare
+cmd:nsenter
+cmd:prlimit
 cmd:xxd
 tree:/usr/share/terminfo
 ?tree:/etc/terminfo

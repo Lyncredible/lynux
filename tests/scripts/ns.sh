@@ -1,0 +1,39 @@
+#!/bin/sh
+# Namespace and scheduling tools: unshare, nsenter, chrt, ionice, taskset,
+# nice/renice, prlimit.
+set -e
+export LANG=C.UTF-8
+host=$(hostname)
+[ "$(unshare -u sh -c 'hostname inner && hostname')" = inner ]
+[ "$(hostname)" = "$host" ]
+mkdir -p /tmp/nsmnt
+unshare -m sh -c 'mount -t tmpfs none /tmp/nsmnt && touch /tmp/nsmnt/x && grep -q " /tmp/nsmnt " /proc/self/mounts'
+[ ! -e /tmp/nsmnt/x ]
+! grep -q " /tmp/nsmnt " /proc/self/mounts
+echo "unshare ok"
+# A long-lived namespace that nsenter joins by pid.
+unshare -um sh -c 'hostname held; mount -t tmpfs none /tmp/nsmnt; echo hi > /tmp/nsmnt/f; exec sleep 30' &
+pid=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(cat /proc/$pid/comm 2>/dev/null)" = sleep ] && break
+    sleep 0.2
+done
+[ "$(nsenter -t $pid -u hostname)" = held ]
+[ "$(nsenter -t $pid -m cat /tmp/nsmnt/f)" = hi ]
+[ "$(readlink /proc/$pid/ns/uts)" != "$(readlink /proc/self/ns/uts)" ]
+kill $pid
+wait $pid || true
+echo "nsenter ok"
+chrt -f 10 sh -c 'chrt -p $$' | grep -q "SCHED_FIFO"
+chrt -r 5 sh -c 'chrt -p $$' | grep -q "priority: 5"
+ionice -c 3 sh -c 'ionice -p $$' | grep -q idle
+ionice -c 2 -n 4 sh -c 'ionice -p $$' | grep -q "best-effort: prio 4"
+taskset -c 0 true
+[ "$(nice -n 7 nice)" = 7 ]
+renice -n 3 -p $$ >/dev/null
+prlimit --nofile=256:512 sh -c 'ulimit -n' | grep -q 256
+echo "sched ok"
+# An unprivileged user can't do any of it.
+if setpriv --reuid=1000 --regid=1000 --clear-groups unshare -u true 2>/dev/null; then exit 1; fi
+if setpriv --reuid=1000 --regid=1000 --clear-groups chrt -f 1 true 2>/dev/null; then exit 1; fi
+echo "TEST PASS ns-tools"
