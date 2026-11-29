@@ -1,0 +1,41 @@
+#!/bin/sh
+# strace(1) over ptrace: plain, -f across fork/exec/pipes, -c summary, -e filters, -p attach.
+export HOME=/root LANG=C
+fail() { echo "STRACE-FAIL $*"; exit 1; }
+cd /tmp
+strace -o st.txt true || fail true
+grep -q '^execve("/usr/bin/true", \["true"\]' st.txt || fail execve "$(head -3 st.txt)"
+grep -q '^exit_group(0) *= ?' st.txt || fail exit_group "$(tail -3 st.txt)"
+grep -q '^+++ exited with 0 +++' st.txt || fail exited
+# -f: children, exec, pipes; exit status passes through.
+strace -f -o f.txt sh -c 'echo hi | tr a-z A-Z > out.txt; exit 3'
+[ $? = 3 ] || fail exit-status
+[ "$(cat out.txt)" = HI ] || fail output
+grep -q 'execve("/usr/bin/tr"' f.txt || fail f-exec
+[ "$(grep -c '+++ exited with' f.txt)" -ge 3 ] || fail f-exits "$(grep exited f.txt)"
+grep -q "write(1, \"hi\\\\n\", 3" f.txt || fail f-write
+# Errors are decoded.
+strace -o e.txt -e trace=openat sh -c ': < /nonexistent' 2>/dev/null
+grep -q 'openat(AT_FDCWD, "/nonexistent", O_RDONLY) = -1 ENOENT (No such file or directory)' e.txt || fail errno "$(cat e.txt)"
+grep -q 'mmap' e.txt && fail filter
+# Signals are shown and delivered.
+strace -o s.txt sh -c 'trap "echo got" USR1; kill -USR1 $$' > sig.out
+grep -q 'SIGUSR1 {si_signo=SIGUSR1' s.txt || fail signal "$(grep -- --- s.txt)"
+[ "$(cat sig.out)" = got ] || fail signal-delivery
+# -c summary.
+strace -c -o c.txt ls / > /dev/null || fail summary-run
+grep -q 'total' c.txt && grep -q ' openat$' c.txt || fail summary "$(cat c.txt)"
+# Threads: -f follows clone(CLONE_THREAD).
+python3 -c 'import threading; t = threading.Thread(target=lambda: open("/dev/null").close()); t.start(); t.join()' &&
+strace -f -o t.txt python3 -c 'import threading; t = threading.Thread(target=lambda: open("/etc/passwd").close()); t.start(); t.join()' || fail threads-run
+grep -q 'clone3\|clone(' t.txt && grep -q 'openat(AT_FDCWD, "/etc/passwd"' t.txt || fail threads "$(grep -E 'clone|passwd' t.txt)"
+# -p: attach to a running process, then detach on its exit.
+sh -c 'sleep 0.5; echo attached-ok > p.out' &
+bg=$!
+strace -o p.txt -p $bg &
+sp=$!
+wait $bg
+wait $sp
+[ "$(cat p.out)" = attached-ok ] || fail attach-run
+grep -q 'wait4\|+++ exited with 0 +++' p.txt || fail attach "$(cat p.txt)"
+echo "TEST PASS strace"

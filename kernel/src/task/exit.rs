@@ -37,12 +37,19 @@ pub fn do_exit_thread() -> ! {
     let t = current();
     let me = current_arc();
     let p = t.process.clone();
+    let code = if p.group_exiting.load(Ordering::Relaxed) || p.threads.lock().len() == 1 {
+        p.exit_code.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    super::ptrace::exit_event(code);
     let ctid = t.inner.lock().clear_child_tid;
     if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
         let _ = crate::uaccess::write::<u32>(ctid, 0);
         crate::syscall::futex::wake(ctid, 1);
     }
     release_vfork(t);
+    super::ptrace::on_exit(t, code);
     // Close files now so pipe readers see EOF.
     let files = core::mem::take(&mut t.inner.lock().files);
     drop(files);
@@ -76,6 +83,7 @@ fn process_exit(p: &Arc<Process>) {
         });
     }
     crate::tty::process_exited(p);
+    super::ptrace::tracer_exited(p);
     // Reparent children to init.
     let children = core::mem::take(&mut *p.children.lock());
     if !children.is_empty() {

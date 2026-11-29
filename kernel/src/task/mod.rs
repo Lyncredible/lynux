@@ -1,6 +1,7 @@
 //! Tasks (threads), processes (thread groups) and the round-robin scheduler.
 pub mod exit;
 pub mod itimer;
+pub mod ptrace;
 pub mod signal;
 pub mod switch;
 pub mod wait;
@@ -68,6 +69,7 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    pub ptrace: ptrace::PtraceTask,
 }
 
 unsafe impl Sync for Task {}
@@ -118,7 +120,9 @@ impl Task {
     pub fn signal_pending(&self) -> bool {
         let i = self.inner.lock();
         let shared = self.process.sig.lock().shared_pending;
-        ((i.pending | shared) & !i.sigmask) != 0 || (i.pending | shared) & signal::UNBLOCKABLE != 0
+        ((i.pending | shared) & !i.sigmask) != 0
+            || (i.pending | shared) & signal::UNBLOCKABLE != 0
+            || self.ptrace.interrupt.load(Ordering::Relaxed)
     }
 }
 
@@ -156,6 +160,8 @@ pub struct Process {
     pub rlimits: SpinLock<[(u64, u64); 16]>,
     /// Nice value (recorded for get/setpriority; the scheduler ignores it).
     pub nice: AtomicI32,
+    /// Threads traced by this process (kept until their exit is waited for).
+    pub tracees: SpinLock<Vec<Arc<Task>>>,
 }
 
 impl Process {
@@ -186,6 +192,7 @@ impl Process {
             stopped: AtomicBool::new(false),
             exe: SpinLock::new(String::new()),
             rlimits: SpinLock::new(rl),
+            tracees: SpinLock::new(Vec::new()),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -293,6 +300,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        ptrace: ptrace::PtraceTask::new(),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.
@@ -435,6 +443,13 @@ fn finish_switch() {
 #[unsafe(no_mangle)]
 extern "C" fn schedule_tail() {
     finish_switch();
+    // A traced new task stops before its first user instruction.
+    let t = current();
+    if t.ptrace.traced.load(Ordering::Relaxed) {
+        crate::arch::enable_interrupts();
+        crate::return_to_user(t.trap_frame());
+        unsafe { core::arch::asm!("cli") };
+    }
 }
 
 pub fn yield_now() {

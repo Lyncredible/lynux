@@ -125,11 +125,11 @@ pub fn send_process(p: &Arc<Process>, sig: u32) {
     }
     // Blocked signals are queued even if ignored: the disposition may change
     // before they are unblocked, and signalfd/sigwait read them.
-    let blocked = p
-        .threads
-        .lock()
-        .iter()
-        .any(|t| t.inner.lock().sigmask & bit(sig) != 0);
+    // Tracers see ignored signals too.
+    let blocked =
+        p.threads.lock().iter().any(|t| {
+            t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed)
+        });
     if ignored(p, sig) && !blocked {
         return;
     }
@@ -153,7 +153,7 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
     if sig == 0 || sig > 64 {
         return;
     }
-    let blocked = t.inner.lock().sigmask & bit(sig) != 0;
+    let blocked = t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed);
     if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
         return;
     }
@@ -263,17 +263,35 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     if t.process.group_exiting.load(Ordering::Relaxed) {
         super::exit::do_exit_thread();
     }
-    while let Some(sig) = dequeue(t) {
-        let act = t.process.sig.lock().actions[sig as usize];
+    super::ptrace::pending_traps(tf);
+    while let Some(mut sig) = dequeue(t) {
         if sig == SIGKILL {
             super::exit::exit_group(sig as i32);
         }
+        if super::ptrace::is_traced() {
+            // Signal-delivery-stop: the tracer may suppress or replace it.
+            sig = super::ptrace::signal_stop(tf, sig);
+            if sig == 0 {
+                continue;
+            }
+            if sig == SIGKILL {
+                super::exit::exit_group(sig as i32);
+            }
+            let mut i = t.inner.lock();
+            if i.sigmask & bit(sig) != 0 {
+                i.pending |= bit(sig);
+                continue;
+            }
+        }
+        let act = t.process.sig.lock().actions[sig as usize];
         match act.handler {
             SIG_IGN => continue,
             SIG_DFL => match default_action(sig) {
                 Default_::Ign | Default_::Cont => continue,
                 Default_::Stop => {
-                    stop_process(sig);
+                    if !super::ptrace::is_traced() || super::ptrace::group_stop(tf, sig) {
+                        stop_process(sig);
+                    }
                     continue;
                 }
                 Default_::Term => super::exit::exit_group(sig as i32),

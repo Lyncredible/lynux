@@ -80,9 +80,22 @@ pub fn set_trace(on: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     crate::arch::enable_interrupts();
-    let nr = tf.rax;
-    let a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
-    let r = dispatch(tf, nr, a);
+    let mut nr = tf.rax;
+    let mut a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
+    let ptraced = crate::task::ptrace::tracing_syscalls();
+    if ptraced {
+        // Syscall-entry stop: the tracer may rewrite the number and arguments.
+        tf.error = nr;
+        tf.rax = (-(ENOSYS.0 as i64)) as u64;
+        crate::task::ptrace::syscall_stop(tf);
+        nr = tf.error;
+        a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
+    }
+    let r = if ptraced && nr == u64::MAX {
+        Ok(tf.rax) // skipped by the tracer
+    } else {
+        dispatch(tf, nr, a)
+    };
     let v = match r {
         Ok(v) => v,
         Err(e) => (-(e.0 as i64)) as u64,
@@ -104,6 +117,17 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     // rt_sigreturn/execve rewrite the whole frame.
     if !(nr == 15 || (nr == 59 || nr == 322) && r.is_ok()) {
         tf.rax = v;
+    }
+    if crate::task::ptrace::tracing_syscalls() {
+        // Syscall-exit stop (reporting the syscall even if exec reset the frame).
+        let (vec, orig) = (tf.vector, tf.error);
+        tf.vector = SYSCALL_VECTOR;
+        tf.error = nr;
+        crate::task::ptrace::syscall_stop(tf);
+        if vec != SYSCALL_VECTOR {
+            tf.vector = vec;
+            tf.error = orig;
+        }
     }
     crate::return_to_user(tf);
 }
@@ -310,6 +334,11 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         293 => sys_pipe2(a[0], a[1] as u32),
         284 => sys_eventfd2(a[0], 0),
         290 => sys_eventfd2(a[0], a[1] as u32),
+        101 => crate::task::ptrace::sys_ptrace(a[0], a[1] as u32, a[2], a[3]),
+        310 => {
+            crate::task::ptrace::sys_process_vm(a[0] as u32, a[1], a[2], a[3], a[4], a[5], false)
+        }
+        311 => crate::task::ptrace::sys_process_vm(a[0] as u32, a[1], a[2], a[3], a[4], a[5], true),
         282 => sys_signalfd4(a[0] as i32, a[1], a[2], 0),
         289 => sys_signalfd4(a[0] as i32, a[1], a[2], a[3] as u32),
         295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),

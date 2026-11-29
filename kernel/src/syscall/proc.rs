@@ -166,7 +166,11 @@ fn do_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         write_u32_in(&mm, ctid, tid)?;
     }
+    let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
+    if let Some(ev) = ev {
+        crate::task::ptrace::event(tf, ev, tid as u64);
+    }
     if flags & CLONE_VFORK != 0 {
         let _ = wait_event(&[&VFORK_WAIT], None, false, || {
             if child.vfork_done.load(Ordering::Relaxed) {
@@ -217,6 +221,7 @@ pub fn sys_execve(
         p.clone()
     };
     exec_commit(tf, img, &canon, &comm);
+    crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
 
@@ -306,8 +311,11 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
         None,
         true,
         || -> Option<KResult<(u32, i32)>> {
-            let children = me.children.lock();
             let mut any = false;
+            if let Some(v) = crate::task::ptrace::wait_tracees(&me, pid, &mut any) {
+                return Some(Ok(v));
+            }
+            let children = me.children.lock();
             for c in children.iter() {
                 if !matches(c) {
                     continue;
@@ -345,7 +353,17 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
         Err(_) => return Err(EINTR),
     };
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
-        // Reap.
+        // Reap (a traced thread's exit is only removed from the tracee list).
+        crate::task::ptrace::reaped(&me, cpid);
+        if !me.children.lock().iter().any(|c| c.pid == cpid) {
+            if rusage != 0 {
+                uaccess::write_bytes(rusage, &[0u8; 144])?;
+            }
+            if status != 0 {
+                uaccess::write::<i32>(status, st)?;
+            }
+            return Ok(cpid as u64);
+        }
         me.children.lock().retain(|c| c.pid != cpid);
         unregister_process(cpid);
         super::fs::release_all_locks(cpid);
