@@ -12,6 +12,7 @@ def register(test):
     test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("timer", "init=/tests/timer", ["TEST PASS timer"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("epoll", "init=/tests/epoll", ["TEST PASS epoll"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("inotify", "init=/tests/inotify", ["TEST PASS inotify"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
@@ -51,7 +52,7 @@ def register(test):
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
 
     test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "served-ok", "py6 v6 ::1", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
-    test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)
+    test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "tail ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"

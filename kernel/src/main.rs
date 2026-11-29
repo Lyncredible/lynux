@@ -23,6 +23,7 @@ pub mod exec;
 pub mod fd;
 pub mod fs;
 pub mod init;
+pub mod inotify;
 pub mod ktest;
 pub mod mm;
 pub mod net;

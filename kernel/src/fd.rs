@@ -40,6 +40,19 @@ pub struct File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        use crate::inotify::*;
+        if self.flags() & O_PATH == 0 && !self.node.is_stream() {
+            let m = if self.writable() {
+                IN_CLOSE_WRITE
+            } else {
+                IN_CLOSE_NOWRITE
+            };
+            file_event(&self.path, &*self.node, m);
+            // Last reference to an unlinked inode.
+            if self.node.stat().nlink == 0 && Arc::strong_count(&self.node) == 1 {
+                self_event(&*self.node, IN_DELETE_SELF);
+            }
+        }
         self.node.release();
     }
 }
