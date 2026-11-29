@@ -86,4 +86,15 @@ fn irq() {
     kprintln!("realtime {} s since epoch", secs);
     assert!(secs > 1_700_000_000, "RTC looks wrong");
     unsafe { core::arch::asm!("int3") };
+    // RTC decoding: 2026-01-02, BCD, 12-hour mode (status B = 0).
+    let day = time::days_from_civil(2026, 1, 2) as u64 * 86400;
+    let midnight = time::rtc_to_epoch([0x00, 0x05, 0x12, 0x02, 0x01, 0x26], 0);
+    assert_eq!(midnight, day + 5 * 60, "12:05 AM");
+    let noon = time::rtc_to_epoch([0x00, 0x05, 0x92, 0x02, 0x01, 0x26], 0);
+    assert_eq!(noon, day + 12 * 3600 + 5 * 60, "12:05 PM");
+    let pm = time::rtc_to_epoch([0x30, 0x00, 0x81, 0x02, 0x01, 0x26], 0);
+    assert_eq!(pm, day + 13 * 3600 + 30, "1 PM");
+    // Binary, 24-hour mode.
+    let bin = time::rtc_to_epoch([59, 59, 23, 2, 1, 26], 0x06);
+    assert_eq!(bin, day + 86399);
 }
