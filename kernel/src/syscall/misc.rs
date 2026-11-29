@@ -417,7 +417,11 @@ fn prio_targets(
             } else {
                 crate::userns::down(who, false).unwrap_or(crate::userns::INVALID)
             };
-            all.filter(|p| p.cred.lock().uid == uid).collect()
+            // Only processes the caller's PID namespace can see (Linux
+            // task_pid_vnr); groups, by contrast, include hidden members.
+            let ns = crate::pidns::current();
+            all.filter(|p| p.cred.lock().uid == uid && ns.nr(p.pid) != 0)
+                .collect()
         }
         _ => return Err(EINVAL),
     };

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -237,11 +238,19 @@ static void t_group(void) {
         EXPECT(syscall(SYS_clone, CLONE_SIGHAND | SIGCHLD, 0, 0, 0, 0) == -1 && errno == EINVAL);
         // A bad parent_tid pointer doesn't fail the clone.
         pid_t c = (pid_t)syscall(SYS_clone, CLONE_PARENT_SETTID | SIGCHLD, 0, (void *)8, 0, 0);
+        errno = 0;
+        int nice0 = getpriority(PRIO_PROCESS, 0);
         if (c == 0) {
             if (getpid() != 1 || getpgrp() != 0) _exit(1);
+            // PRIO_USER reaches only processes visible here: just us.
+            if (setpriority(PRIO_USER, 0, nice0 + 3) != 0) _exit(2);
+            errno = 0;
+            if (getpriority(PRIO_USER, 0) != nice0 + 3 || errno) _exit(3);
             _exit(kill(0, SIGUSR1) == 0 ? 0 : 1);
         }
         EXPECT(c > 0 && reap(c) == 0);
+        errno = 0;
+        EXPECT(getpriority(PRIO_PROCESS, 0) == nice0 && errno == 0);
         for (int i = 0; i < 100 && !usr1; i++) msleep(10);
         EXPECT(usr1 == 1);
         _exit(0);
