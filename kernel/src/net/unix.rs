@@ -1,101 +1,691 @@
-//! AF_UNIX sockets: connected pairs (socketpair). Named sockets are not supported.
-use super::socket::{SockAddr, SocketOps};
+//! AF_UNIX sockets: SOCK_STREAM, SOCK_SEQPACKET and SOCK_DGRAM; socketpair,
+//! filesystem and abstract ("@name") addresses, listen/accept, SCM_RIGHTS,
+//! SCM_CREDENTIALS and SO_PEERCRED.
+use super::socket::{
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SockAddr, SocketOps, deadline,
+    int_opt, timeval_bytes, timeval_ns,
+};
 use crate::errno::*;
+use crate::fd::File;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use alloc::sync::Arc;
+use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+
+const STREAM: u32 = 1;
+const DGRAM: u32 = 2;
+/// Bytes queued per receiving socket before senders block.
+const CAP: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Default)]
+struct Cred {
+    pid: u32,
+    uid: u32,
+    gid: u32,
+}
+
+fn my_cred() -> Cred {
+    Cred {
+        pid: crate::task::current().pid(),
+        uid: 0,
+        gid: 0,
+    }
+}
+
+struct Msg {
+    data: Vec<u8>,
+    /// Stream: bytes of `data` already read.
+    off: usize,
+    fds: Vec<Arc<File>>,
+    from: String,
+    cred: Cred,
+}
+
+#[derive(Default)]
+struct QState {
+    msgs: VecDeque<Msg>,
+    bytes: usize,
+    /// The peer shut down writing or closed (EOF once drained).
+    eof: bool,
+    /// The owner closed: sends fail.
+    closed: bool,
+}
+
+/// Receive queue of one socket.
+struct Queue {
+    st: SpinLock<QState>,
+    wq: WaitQueue,
+}
+
+impl Queue {
+    fn new() -> Arc<Queue> {
+        Arc::new(Queue {
+            st: SpinLock::new(QState::default()),
+            wq: WaitQueue::new(),
+        })
+    }
+    fn wake(&self) {
+        self.wq.wake_all();
+        poll_wake();
+    }
+}
+
+enum Conn {
+    None,
+    Listening {
+        backlog: VecDeque<Arc<UnixSocket>>,
+        max: usize,
+    },
+    Connected {
+        tx: Arc<Queue>,
+        peer: Weak<UnixSocket>,
+        peer_cred: Cred,
+        peer_name: String,
+    },
+}
+
+struct Inner {
+    name: String,
+    conn: Conn,
+    /// Datagram default destination (connect on SOCK_DGRAM).
+    dgram_peer: Option<(Weak<UnixSocket>, String)>,
+    shut_rd: bool,
+    shut_wr: bool,
+    passcred: bool,
+    listen_cred: Cred,
+    rcvtimeo: u64,
+    sndtimeo: u64,
+}
 
 pub struct UnixSocket {
     ty: u32,
-    /// (receive end, send end) once connected.
-    ends: SpinLock<Option<(Arc<dyn Node>, Option<Arc<dyn Node>>)>>,
+    rx: Arc<Queue>,
+    inner: SpinLock<Inner>,
+    /// Woken when a connection is queued on a listener or the backlog shrinks.
+    accept_wq: WaitQueue,
     ino: u64,
+    me: Weak<UnixSocket>,
+}
+
+/// Bound sockets: "@abstract" names and "#dev:ino" keys of socket inodes.
+static NAMES: SpinLock<BTreeMap<String, Weak<UnixSocket>>> = SpinLock::new(BTreeMap::new());
+
+fn inode_key(st: &Stat) -> String {
+    alloc::format!("#{}:{}", st.dev, st.ino)
+}
+
+fn wait<T>(qs: &[&WaitQueue], timeo: u64, cond: impl FnMut() -> Option<KResult<T>>) -> KResult<T> {
+    match wait_event(qs, deadline(timeo), true, cond) {
+        Ok(r) => r,
+        Err(WaitError::Interrupted) => Err(ERESTARTSYS),
+        Err(WaitError::TimedOut) => Err(EAGAIN),
+    }
 }
 
 impl UnixSocket {
     pub fn new(ty: u32) -> Arc<UnixSocket> {
-        let ino = crate::fs::procfs_ino();
-        Arc::new(UnixSocket {
+        Arc::new_cyclic(|me| UnixSocket {
             ty,
-            ends: SpinLock::new(None),
-            ino,
+            rx: Queue::new(),
+            inner: SpinLock::new(Inner {
+                name: String::new(),
+                conn: Conn::None,
+                dgram_peer: None,
+                shut_rd: false,
+                shut_wr: false,
+                passcred: false,
+                listen_cred: Cred::default(),
+                rcvtimeo: 0,
+                sndtimeo: 0,
+            }),
+            accept_wq: WaitQueue::new(),
+            ino: crate::fs::procfs_ino(),
+            me: me.clone(),
         })
     }
 
+    fn connect_to(a: &Arc<UnixSocket>, b: &Arc<UnixSocket>, a_cred: Cred, b_cred: Cred) {
+        let bn = b.inner.lock().name.clone();
+        let an = a.inner.lock().name.clone();
+        a.inner.lock().conn = Conn::Connected {
+            tx: b.rx.clone(),
+            peer: Arc::downgrade(b),
+            peer_cred: b_cred,
+            peer_name: bn,
+        };
+        b.inner.lock().conn = Conn::Connected {
+            tx: a.rx.clone(),
+            peer: Arc::downgrade(a),
+            peer_cred: a_cred,
+            peer_name: an,
+        };
+    }
+
     pub fn pair(ty: u32) -> (Arc<UnixSocket>, Arc<UnixSocket>) {
-        let (r1, w1) = crate::pipe::new_pair();
-        let (r2, w2) = crate::pipe::new_pair();
-        let a = Self::new(ty);
-        let b = Self::new(ty);
-        *a.ends.lock() = Some((r1, Some(w2)));
-        *b.ends.lock() = Some((r2, Some(w1)));
+        let (a, b) = (Self::new(ty), Self::new(ty));
+        let c = my_cred();
+        if ty == DGRAM {
+            // Datagram pairs are just default destinations (no EOF on close, as on Linux).
+            a.inner.lock().dgram_peer = Some((Arc::downgrade(&b), String::new()));
+            b.inner.lock().dgram_peer = Some((Arc::downgrade(&a), String::new()));
+        } else {
+            Self::connect_to(&a, &b, c, c);
+        }
         (a, b)
     }
 
-    fn ends(&self) -> KResult<(Arc<dyn Node>, Option<Arc<dyn Node>>)> {
-        self.ends.lock().clone().ok_or(ENOTCONN)
+    /// Socket bound to `name` (path or "@abstract").
+    fn resolve(name: &str) -> KResult<Arc<UnixSocket>> {
+        let key = if name.starts_with('@') {
+            String::from(name)
+        } else {
+            let r = crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, name, true)?;
+            let st = r.node.stat();
+            if Kind::from_mode(st.mode) != Kind::Socket {
+                return Err(ECONNREFUSED);
+            }
+            inode_key(&st)
+        };
+        NAMES
+            .lock()
+            .get(&key)
+            .and_then(|w| w.upgrade())
+            .ok_or(ECONNREFUSED)
+    }
+
+    fn autobind(&self) -> KResult<()> {
+        let mut names = NAMES.lock();
+        names.retain(|_, w| w.strong_count() > 0);
+        for _ in 0..0x100000 {
+            let mut b = [0u8; 4];
+            crate::dev::fill_random(&mut b);
+            let n = alloc::format!("@{:05x}", u32::from_le_bytes(b) & 0xfffff);
+            if !names.contains_key(&n) {
+                names.insert(n.clone(), self.me.clone());
+                self.inner.lock().name = n;
+                return Ok(());
+            }
+        }
+        Err(EADDRINUSE)
+    }
+
+    fn timeo(&self, rcv: bool) -> u64 {
+        let i = self.inner.lock();
+        if rcv { i.rcvtimeo } else { i.sndtimeo }
+    }
+
+    /// Destination queue and our name for a send.
+    fn target(&self, to: Option<SockAddr>) -> KResult<(Arc<Queue>, Option<Arc<UnixSocket>>)> {
+        let i = self.inner.lock();
+        if self.ty != DGRAM {
+            if i.shut_wr {
+                return Err(EPIPE);
+            }
+            return match &i.conn {
+                Conn::Connected { tx, peer, .. } => Ok((tx.clone(), peer.upgrade())),
+                _ => Err(if to.is_some() { EOPNOTSUPP } else { ENOTCONN }),
+            };
+        }
+        if i.shut_wr {
+            return Err(EPIPE);
+        }
+        let dst = match to {
+            Some(SockAddr::Unix(n)) => {
+                drop(i);
+                Self::resolve(&n)?
+            }
+            Some(_) => return Err(EINVAL),
+            None => match &i.dgram_peer {
+                Some((w, _)) => w.upgrade().ok_or(ECONNREFUSED)?,
+                None => return Err(ENOTCONN),
+            },
+        };
+        if dst.ty != DGRAM {
+            return Err(EPROTOTYPE);
+        }
+        Ok((dst.rx.clone(), Some(dst)))
+    }
+}
+
+impl Drop for UnixSocket {
+    fn drop(&mut self) {
+        let me = self as *const UnixSocket;
+        let mut q = self.rx.st.lock();
+        q.closed = true;
+        let dropped: Vec<Msg> = q.msgs.drain(..).collect();
+        q.bytes = 0;
+        drop(q);
+        drop(dropped); // in-flight fds closed here
+        let i = self.inner.get_mut();
+        if let Conn::Connected { tx, .. } = &i.conn {
+            tx.st.lock().eof = true;
+            tx.wake();
+        }
+        if let Conn::Listening { backlog, .. } = &mut i.conn {
+            backlog.clear(); // pending connections see EOF/ECONNRESET
+        }
+        if i.name.starts_with('@') {
+            let mut n = NAMES.lock();
+            if n.get(&i.name)
+                .is_some_and(|w| core::ptr::eq(w.as_ptr(), me))
+            {
+                n.remove(&i.name);
+            }
+        }
+        self.rx.wake();
     }
 }
 
 impl SocketOps for UnixSocket {
-    fn bind(&self, _addr: SockAddr) -> KResult<()> {
-        Err(EOPNOTSUPP)
-    }
-    fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
-        let SockAddr::Unix(p) = addr else {
-            return Err(EAFNOSUPPORT);
+    fn bind(&self, addr: SockAddr) -> KResult<()> {
+        let SockAddr::Unix(name) = addr else {
+            return Err(EINVAL);
         };
-        if p.starts_with('@') {
-            return Err(ECONNREFUSED);
+        if !self.inner.lock().name.is_empty() {
+            return Err(EINVAL);
         }
-        // No listeners exist: report ENOENT for missing paths, else refused.
-        match crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, &p, true) {
-            Ok(_) => Err(ECONNREFUSED),
-            Err(e) => Err(e),
+        if name.is_empty() {
+            return self.autobind();
+        }
+        let key = if name.starts_with('@') {
+            name.clone()
+        } else {
+            let (dir, _, base) =
+                crate::syscall::fs::lookup_parent_at(crate::syscall::fs::AT_FDCWD, &name)?;
+            let umask = crate::task::current().fs().lock().umask;
+            let n = dir
+                .create(&base, Kind::Socket, 0o777 & !umask, 0)
+                .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
+            inode_key(&n.stat())
+        };
+        let mut names = NAMES.lock();
+        if names.get(&key).is_some_and(|w| w.strong_count() > 0) {
+            return Err(EADDRINUSE);
+        }
+        names.insert(key, self.me.clone());
+        self.inner.lock().name = name;
+        Ok(())
+    }
+
+    fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
+        let SockAddr::Unix(name) = addr else {
+            if self.ty == DGRAM && addr == SockAddr::Unspec {
+                self.inner.lock().dgram_peer = None;
+                return Ok(());
+            }
+            return Err(EINVAL);
+        };
+        if name.is_empty() {
+            return Err(EINVAL);
+        }
+        let dst = Self::resolve(&name)?;
+        if dst.ty != self.ty {
+            return Err(EPROTOTYPE);
+        }
+        if self.ty == DGRAM {
+            self.inner.lock().dgram_peer = Some((Arc::downgrade(&dst), name));
+            return Ok(());
+        }
+        match self.inner.lock().conn {
+            Conn::None => {}
+            Conn::Connected { .. } => return Err(EISCONN),
+            Conn::Listening { .. } => return Err(EINVAL),
+        }
+        let me = self.me.upgrade().ok_or(EINVAL)?;
+        let timeo = self.timeo(false);
+        wait(&[&dst.accept_wq], timeo, || {
+            let mut di = dst.inner.lock();
+            let lcred = di.listen_cred;
+            let dname = di.name.clone();
+            match &mut di.conn {
+                Conn::Listening { backlog, max } => {
+                    if backlog.len() >= *max {
+                        return if nonblock { Some(Err(EAGAIN)) } else { None };
+                    }
+                    // Server-side endpoint, handed out by accept().
+                    let s = UnixSocket::new(self.ty);
+                    s.inner.lock().name = dname.clone();
+                    backlog.push_back(s.clone());
+                    drop(di);
+                    Self::connect_to(&me, &s, my_cred(), lcred);
+                    if let Conn::Connected { peer_name, .. } = &mut me.inner.lock().conn {
+                        *peer_name = dname;
+                    }
+                    Some(Ok(()))
+                }
+                _ => Some(Err(ECONNREFUSED)),
+            }
+        })?;
+        dst.accept_wq.wake_all();
+        poll_wake();
+        Ok(())
+    }
+
+    fn listen(&self, backlog: usize) -> KResult<()> {
+        if self.ty == DGRAM {
+            return Err(EOPNOTSUPP);
+        }
+        if self.inner.lock().name.is_empty() {
+            self.autobind()?;
+        }
+        let mut i = self.inner.lock();
+        let max = backlog.clamp(1, 4096);
+        match &mut i.conn {
+            Conn::None => {
+                i.conn = Conn::Listening {
+                    backlog: VecDeque::new(),
+                    max,
+                };
+                i.listen_cred = my_cred();
+            }
+            Conn::Listening { max: m, .. } => *m = max,
+            Conn::Connected { .. } => return Err(EINVAL),
+        }
+        drop(i);
+        self.accept_wq.wake_all();
+        Ok(())
+    }
+
+    fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
+        let timeo = self.timeo(true);
+        let s = wait(&[&self.accept_wq], timeo, || {
+            let mut i = self.inner.lock();
+            match &mut i.conn {
+                Conn::Listening { backlog, .. } => match backlog.pop_front() {
+                    Some(s) => Some(Ok(s)),
+                    None if nonblock => Some(Err(EAGAIN)),
+                    None => None,
+                },
+                _ => Some(Err(EINVAL)),
+            }
+        })?;
+        self.accept_wq.wake_all(); // blocked connectors: space in the backlog
+        let peer = match &s.inner.lock().conn {
+            Conn::Connected { peer_name, .. } => peer_name.clone(),
+            _ => String::new(),
+        };
+        Ok((s, SockAddr::Unix(peer)))
+    }
+
+    fn sendto(&self, buf: &[u8], flags: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
+        self.sendmsg(buf, flags, to, nb, Ancillary::default())
+    }
+
+    fn sendmsg(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nb: bool,
+        anc: Ancillary,
+    ) -> KResult<usize> {
+        let nb = nb || flags & MSG_DONTWAIT != 0;
+        // `_dst` keeps the receiving socket alive while queueing.
+        let (q, _dst) = self.target(to)?;
+        let (from, cred) = (self.inner.lock().name.clone(), my_cred());
+        let timeo = self.timeo(false);
+        if self.ty != STREAM {
+            if buf.len() > CAP {
+                return Err(EMSGSIZE);
+            }
+            let mut anc = Some(anc);
+            return wait(&[&q.wq], timeo, || {
+                let mut s = q.st.lock();
+                if s.closed {
+                    return Some(Err(if self.ty == DGRAM {
+                        ECONNREFUSED
+                    } else {
+                        EPIPE
+                    }));
+                }
+                if s.bytes + buf.len() > CAP && !s.msgs.is_empty() {
+                    return if nb { Some(Err(EAGAIN)) } else { None };
+                }
+                s.bytes += buf.len();
+                s.msgs.push_back(Msg {
+                    data: buf.to_vec(),
+                    off: 0,
+                    fds: anc.take().unwrap().fds,
+                    from: from.clone(),
+                    cred,
+                });
+                drop(s);
+                q.wake();
+                Some(Ok(buf.len()))
+            });
+        }
+        // Stream: queue as much as fits, blocking for the rest unless non-blocking.
+        let mut done = 0;
+        let mut fds = Some(anc.fds);
+        loop {
+            let r = wait(&[&q.wq], timeo, || {
+                let mut s = q.st.lock();
+                if s.closed {
+                    return Some(Err(EPIPE));
+                }
+                let room = CAP.saturating_sub(s.bytes);
+                if room == 0 {
+                    return if nb { Some(Err(EAGAIN)) } else { None };
+                }
+                let k = room.min(buf.len() - done);
+                s.bytes += k;
+                s.msgs.push_back(Msg {
+                    data: buf[done..done + k].to_vec(),
+                    off: 0,
+                    fds: fds.take().unwrap_or_default(),
+                    from: String::new(),
+                    cred,
+                });
+                drop(s);
+                q.wake();
+                Some(Ok(k))
+            });
+            match r {
+                Ok(k) => done += k,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => return Ok(done),
+            }
+            if done == buf.len() {
+                return Ok(done);
+            }
         }
     }
-    fn listen(&self, _b: usize) -> KResult<()> {
-        Err(EOPNOTSUPP)
-    }
-    fn accept(&self, _nb: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        Err(EINVAL)
-    }
-    fn sendto(&self, buf: &[u8], _flags: u32, _to: Option<SockAddr>, nb: bool) -> KResult<usize> {
-        let (_, w) = self.ends()?;
-        let w = w.ok_or(EPIPE)?;
-        w.write_at(0, buf, nb || _flags & super::socket::MSG_DONTWAIT != 0)
-    }
+
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
-        let (r, _) = self.ends()?;
-        let n = r.read_at(0, buf, nb || flags & super::socket::MSG_DONTWAIT != 0)?;
-        Ok((n, SockAddr::Unix(Default::default()), 0))
+        let (n, a, f, _) = self.recvmsg(buf, flags, nb)?;
+        Ok((n, a, f))
     }
-    fn shutdown(&self, how: u32) -> KResult<()> {
-        let mut e = self.ends.lock();
-        let Some((_, w)) = e.as_mut() else {
-            return Err(ENOTCONN);
+
+    fn recvmsg(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nb: bool,
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        let nb = nb || flags & MSG_DONTWAIT != 0;
+        let peek = flags & MSG_PEEK != 0;
+        let (listening, connected, passcred) = {
+            let i = self.inner.lock();
+            (
+                matches!(i.conn, Conn::Listening { .. }),
+                matches!(i.conn, Conn::Connected { .. }),
+                i.passcred,
+            )
         };
+        if listening || (self.ty != DGRAM && !connected) {
+            return Err(EINVAL);
+        }
+        let q = &self.rx;
+        let timeo = self.timeo(true);
+        let mut anc = Ancillary::default();
+        if self.ty != STREAM {
+            let r = wait(&[&q.wq], timeo, || {
+                let mut s = q.st.lock();
+                if s.msgs.is_empty() {
+                    if s.eof || self.inner.lock().shut_rd {
+                        return Some(Ok((0, SockAddr::Unix(String::new()), 0)));
+                    }
+                    return if nb { Some(Err(EAGAIN)) } else { None };
+                }
+                let m = s.msgs.front().unwrap();
+                let n = m.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&m.data[..n]);
+                let full = m.data.len();
+                let from = SockAddr::Unix(m.from.clone());
+                let mut mflags = 0;
+                if full > buf.len() {
+                    mflags |= MSG_TRUNC;
+                }
+                if passcred {
+                    anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
+                }
+                if !peek {
+                    let m = s.msgs.pop_front().unwrap();
+                    s.bytes -= m.data.len();
+                    anc.fds = m.fds;
+                }
+                let ret = if flags & MSG_TRUNC != 0 { full } else { n };
+                Some(Ok((ret, from, mflags)))
+            })?;
+            q.wake();
+            return Ok((r.0, r.1, r.2, anc));
+        }
+        let waitall = flags & MSG_WAITALL != 0 && !peek;
+        let mut done = 0;
+        loop {
+            let r = wait(&[&q.wq], timeo, || {
+                let mut s = q.st.lock();
+                if s.msgs.is_empty() {
+                    if s.eof || self.inner.lock().shut_rd || done > 0 && !waitall {
+                        return Some(Ok(true));
+                    }
+                    return if nb { Some(Err(EAGAIN)) } else { None };
+                }
+                // Copy across queued chunks; stop at a chunk carrying fds
+                // after the first one (file descriptors mark a boundary).
+                let mut i = 0;
+                let mut first = true;
+                while done < buf.len() && i < s.msgs.len() {
+                    let m = &s.msgs[i];
+                    if !first && !m.fds.is_empty() {
+                        break;
+                    }
+                    if first && passcred {
+                        anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
+                    }
+                    let avail = &m.data[m.off..];
+                    let k = avail.len().min(buf.len() - done);
+                    buf[done..done + k].copy_from_slice(&avail[..k]);
+                    done += k;
+                    if peek {
+                        i += 1;
+                    } else {
+                        let m = &mut s.msgs[i];
+                        m.off += k;
+                        anc.fds.append(&mut m.fds);
+                        if m.off == m.data.len() {
+                            s.msgs.pop_front();
+                        }
+                        s.bytes -= k;
+                    }
+                    first = false;
+                    if !anc.fds.is_empty() {
+                        break;
+                    }
+                }
+                Some(Ok(!waitall || done == buf.len()))
+            });
+            match r {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+            q.wake();
+            if peek {
+                break;
+            }
+        }
+        q.wake();
+        Ok((done, SockAddr::Unix(String::new()), 0, anc))
+    }
+
+    fn shutdown(&self, how: u32) -> KResult<()> {
+        let mut i = self.inner.lock();
+        if self.ty != DGRAM && !matches!(i.conn, Conn::Connected { .. }) {
+            return Err(ENOTCONN);
+        }
+        if how == 0 || how == 2 {
+            i.shut_rd = true;
+            self.rx.wake();
+        }
         if how == 1 || how == 2 {
-            *w = None; // peer sees EOF
+            i.shut_wr = true;
+            if let Conn::Connected { tx, .. } = &i.conn {
+                tx.st.lock().eof = true;
+                tx.wake();
+            }
         }
         Ok(())
     }
+
     fn sockname(&self) -> KResult<SockAddr> {
-        Ok(SockAddr::Unix(Default::default()))
+        Ok(SockAddr::Unix(self.inner.lock().name.clone()))
     }
+
     fn peername(&self) -> KResult<SockAddr> {
-        self.ends()?;
-        Ok(SockAddr::Unix(Default::default()))
+        let i = self.inner.lock();
+        match (&i.conn, &i.dgram_peer) {
+            (Conn::Connected { peer_name, .. }, _) => Ok(SockAddr::Unix(peer_name.clone())),
+            (_, Some((_, n))) => Ok(SockAddr::Unix(n.clone())),
+            _ => Err(ENOTCONN),
+        }
     }
-    fn setsockopt(&self, _l: i32, _n: i32, _v: &[u8]) -> KResult<()> {
+
+    fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        let iv = v
+            .get(..4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        let mut i = self.inner.lock();
+        match (level, name) {
+            (1, 16) => i.passcred = iv != 0,       // SO_PASSCRED
+            (1, 20) => i.rcvtimeo = timeval_ns(v), // SO_RCVTIMEO
+            (1, 21) => i.sndtimeo = timeval_ns(v), // SO_SNDTIMEO
+            _ => {}
+        }
         Ok(())
     }
+
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        let i = self.inner.lock();
         Ok(match (level, name) {
-            (1, 3) => (self.ty as i32).to_le_bytes().to_vec(),
-            (1, 39) => 1i32.to_le_bytes().to_vec(),
-            _ => 0i32.to_le_bytes().to_vec(),
+            (1, 3) => int_opt(self.ty as i32),      // SO_TYPE
+            (1, 4) => int_opt(0),                   // SO_ERROR
+            (1, 7) | (1, 8) => int_opt(CAP as i32), // SO_SNDBUF/RCVBUF
+            (1, 16) => int_opt(i.passcred as i32),  // SO_PASSCRED
+            (1, 17) => {
+                // SO_PEERCRED
+                let c = match &i.conn {
+                    Conn::Connected { peer_cred, .. } => *peer_cred,
+                    Conn::Listening { .. } => i.listen_cred,
+                    Conn::None => return Err(ENOTCONN),
+                };
+                let mut v = (c.pid as i32).to_le_bytes().to_vec();
+                v.extend_from_slice(&c.uid.to_le_bytes());
+                v.extend_from_slice(&c.gid.to_le_bytes());
+                v
+            }
+            (1, 20) => timeval_bytes(i.rcvtimeo),
+            (1, 21) => timeval_bytes(i.sndtimeo),
+            (1, 30) => int_opt(matches!(i.conn, Conn::Listening { .. }) as i32), // SO_ACCEPTCONN
+            (1, 39) => int_opt(1),                                               // SO_DOMAIN
+            (1, 38) => int_opt(0),                                               // SO_PROTOCOL
+            (1, 31) => return Err(ENOPROTOOPT),                                  // SO_PEERSEC
+            _ => int_opt(0),
         })
     }
 }
@@ -123,15 +713,42 @@ impl Node for UnixSocket {
         self.sendto(buf, 0, None, nb)
     }
     fn poll(&self) -> u16 {
-        match self.ends.lock().as_ref() {
-            None => POLLOUT | POLLHUP,
-            Some((r, w)) => {
-                (r.poll() & (POLLIN | POLLHUP))
-                    | w.as_ref()
-                        .map(|w| w.poll() & (POLLOUT | POLLERR))
-                        .unwrap_or(0)
+        let i = self.inner.lock();
+        let rx = self.rx.st.lock();
+        let readable = !rx.msgs.is_empty() || rx.eof || i.shut_rd;
+        let mut ev = 0;
+        match &i.conn {
+            Conn::Listening { backlog, .. } => {
+                if !backlog.is_empty() {
+                    ev |= POLLIN;
+                }
             }
+            Conn::Connected { tx, .. } => {
+                if readable {
+                    ev |= POLLIN;
+                }
+                if rx.eof {
+                    ev |= POLLRDHUP;
+                }
+                let t = tx.st.lock();
+                if t.closed {
+                    ev |= POLLOUT | POLLHUP;
+                } else if t.bytes < CAP && !i.shut_wr {
+                    ev |= POLLOUT;
+                }
+                if rx.eof && i.shut_wr {
+                    ev |= POLLHUP;
+                }
+            }
+            Conn::None if self.ty == DGRAM => {
+                if readable {
+                    ev |= POLLIN;
+                }
+                ev |= POLLOUT;
+            }
+            Conn::None => ev |= POLLOUT | POLLHUP,
         }
+        ev
     }
     fn as_socket(&self) -> Option<&dyn SocketOps> {
         Some(self)

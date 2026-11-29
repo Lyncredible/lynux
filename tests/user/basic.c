@@ -17,6 +17,7 @@
 #include <time.h>
 #include <poll.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <stdint.h>
@@ -66,6 +67,24 @@ static void t_files(void) {
     CHECK(fscanf(f, "%d", &v) == 1 && v == 42);
     fclose(f);
     unlink("/tmp/x");
+}
+
+// Process-shared futexes/semaphores in MAP_SHARED memory wake across processes.
+static void t_shared_futex(void) {
+    sem_t *sem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(sem != MAP_FAILED && sem_init(sem, 1, 0) == 0);
+    int *flag = (int *)(sem + 1);
+    pid_t c = fork();
+    if (c == 0) {
+        // Blocks in FUTEX_WAIT (shared) until the parent posts.
+        _exit(sem_wait(sem) == 0 && *flag == 7 ? 0 : 1);
+    }
+    usleep(100000);
+    *flag = 7;
+    CHECK(sem_post(sem) == 0);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    munmap(sem, 4096);
 }
 
 static void t_prio(void) {
@@ -312,6 +331,7 @@ int main(void) {
     t_at();
     t_eventfd();
     t_prio();
+    t_shared_futex();
     t_mmap();
     t_proc();
     t_signals();

@@ -115,7 +115,17 @@ pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32)
 }
 
 fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64> {
-    match ops(f).sendto(data, flags | MSG_NOSIGNAL, to, f.nonblock()) {
+    send_anc(f, data, flags, to, Ancillary::default())
+}
+
+fn send_anc(
+    f: &File,
+    data: &[u8],
+    flags: u32,
+    to: Option<SockAddr>,
+    anc: Ancillary,
+) -> KResult<u64> {
+    match ops(f).sendmsg(data, flags | MSG_NOSIGNAL, to, f.nonblock(), anc) {
         Err(EPIPE) if flags & MSG_NOSIGNAL == 0 => {
             crate::task::signal::send_thread(
                 &crate::task::current_arc(),
@@ -140,6 +150,8 @@ struct MsgHdr {
     name: u64,
     namelen: u32,
     iov: Vec<(u64, u64)>,
+    control: u64,
+    controllen: u64,
 }
 
 fn read_msghdr(m: u64) -> KResult<MsgHdr> {
@@ -147,7 +159,101 @@ fn read_msghdr(m: u64) -> KResult<MsgHdr> {
         name: uaccess::read(m)?,
         namelen: uaccess::read(m + 8)?,
         iov: iovecs(uaccess::read(m + 16)?, uaccess::read(m + 24)?)?,
+        control: uaccess::read(m + 32)?,
+        controllen: uaccess::read(m + 40)?,
     })
+}
+
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
+const MSG_CTRUNC: u32 = 8;
+const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+
+/// Parse cmsgs: SCM_RIGHTS fds become open files in flight.
+fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
+    let mut anc = Ancillary::default();
+    if h.control == 0 || h.controllen == 0 {
+        return Ok(anc);
+    }
+    let len = (h.controllen as usize).min(64 * 1024);
+    let c = uaccess::read_vec(h.control, len)?;
+    let mut off = 0;
+    while off + 16 <= len {
+        let clen = u64::from_le_bytes(c[off..off + 8].try_into().unwrap()) as usize;
+        let level = i32::from_le_bytes(c[off + 8..off + 12].try_into().unwrap());
+        let ty = i32::from_le_bytes(c[off + 12..off + 16].try_into().unwrap());
+        if clen < 16 || off + clen > len {
+            return Err(EINVAL);
+        }
+        if level == SOL_SOCKET && ty == SCM_RIGHTS {
+            for k in (off + 16..off + clen).step_by(4) {
+                if k + 4 > off + clen {
+                    break;
+                }
+                let fd = i32::from_le_bytes(c[k..k + 4].try_into().unwrap());
+                anc.fds.push(file(fd)?);
+            }
+            if anc.fds.len() > 253 {
+                return Err(EINVAL);
+            }
+        } else if level == SOL_SOCKET && ty == SCM_CREDENTIALS {
+            // Credentials are always the sender's real ones.
+        } else {
+            return Err(EINVAL);
+        }
+        off += clen.next_multiple_of(8);
+    }
+    Ok(anc)
+}
+
+/// Store received ancillary data; returns (controllen used, MSG_CTRUNC if cut).
+fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32)> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut trunc = 0;
+    let room = if h.control == 0 {
+        0
+    } else {
+        h.controllen as usize
+    };
+    let push = |out: &mut Vec<u8>, ty: i32, data: &[u8]| {
+        let clen = 16 + data.len();
+        out.extend_from_slice(&(clen as u64).to_le_bytes());
+        out.extend_from_slice(&SOL_SOCKET.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(8).min(room.max(out.len())), 0);
+    };
+    if let Some(c) = anc.cred {
+        if out.len() + 28 <= room {
+            let mut d = Vec::new();
+            for v in c {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            push(&mut out, SCM_CREDENTIALS, &d);
+        } else {
+            trunc = MSG_CTRUNC;
+        }
+    }
+    if !anc.fds.is_empty() {
+        let fit = room.saturating_sub(out.len() + 16) / 4;
+        let n = anc.fds.len().min(fit);
+        if n < anc.fds.len() {
+            trunc = MSG_CTRUNC; // the rest are closed (dropped)
+        }
+        let mut d = Vec::new();
+        for f in anc.fds.into_iter().take(n) {
+            let fd = install_fd(f, flags & MSG_CMSG_CLOEXEC != 0)?;
+            d.extend_from_slice(&(fd as i32).to_le_bytes());
+        }
+        if n > 0 {
+            push(&mut out, SCM_RIGHTS, &d);
+        }
+    }
+    if !out.is_empty() {
+        uaccess::write_bytes(h.control, &out)?;
+    }
+    Ok((out.len() as u64, trunc))
 }
 
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
@@ -161,14 +267,17 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     } else {
         None
     };
-    send(f, &data, flags, to)
+    let anc = read_control(&h)?;
+    send_anc(f, &data, flags, to, anc)
 }
 
 fn recvmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let h = read_msghdr(m)?;
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
     let mut data = vec![0u8; (total as usize).min(1 << 20)];
-    let (n, from, mflags) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
+    let (n, from, mut mflags, anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    let (clen, trunc) = write_control(&h, anc, flags)?;
+    mflags |= trunc;
     let mut off = 0;
     for (b, l) in &h.iov {
         let k = (*l as usize).min(n.min(data.len()) - off);
@@ -184,7 +293,7 @@ fn recvmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
         uaccess::write_bytes(h.name, &b[..k])?;
         uaccess::write::<u32>(m + 8, b.len() as u32)?;
     }
-    uaccess::write::<u64>(m + 40, 0)?; // msg_controllen
+    uaccess::write::<u64>(m + 40, clen)?; // msg_controllen
     uaccess::write::<i32>(m + 48, mflags as i32)?;
     Ok(n as u64)
 }

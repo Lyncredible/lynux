@@ -53,7 +53,7 @@ pub struct Vma {
 }
 
 impl Vma {
-    fn shared(&self) -> bool {
+    pub fn shared(&self) -> bool {
         self.flags & MAP_SHARED != 0
     }
     fn pte_flags(&self, writable: bool) -> u64 {
