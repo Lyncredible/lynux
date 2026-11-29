@@ -1,6 +1,7 @@
 //! Virtual filesystem layer.
 pub mod cpio;
 pub mod path;
+pub mod procfs;
 pub mod tmpfs;
 
 use crate::errno::*;
@@ -188,6 +189,10 @@ pub trait Node: Send + Sync {
     }
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
+    }
+    /// "Magic" symlinks (/proc/PID/fd/N) resolve directly to an object.
+    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+        None
     }
     /// For downcasting (e.g. directories implemented by tmpfs).
     fn as_any(&self) -> &dyn core::any::Any;

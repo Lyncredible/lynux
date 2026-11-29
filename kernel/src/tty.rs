@@ -1,20 +1,580 @@
-//! Serial console TTY (minimal; full line discipline in task 08).
+//! Serial console TTY with a Linux-compatible line discipline.
 use crate::errno::*;
 use crate::fs::*;
+use crate::sync::SpinLock;
+use crate::task::signal::{
+    SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, kill_pid,
+};
+use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use crate::task::{Process, current};
+use crate::uaccess;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
-pub struct Console;
+// c_iflag
+const ICRNL: u32 = 0o400;
+const INLCR: u32 = 0o100;
+const IGNCR: u32 = 0o200;
+const ISTRIP: u32 = 0o40;
+// c_oflag
+const OPOST: u32 = 1;
+const ONLCR: u32 = 4;
+// c_lflag
+const ISIG: u32 = 1;
+const ICANON: u32 = 2;
+const ECHO: u32 = 0o10;
+const ECHOE: u32 = 0o20;
+const ECHOK: u32 = 0o40;
+const ECHONL: u32 = 0o100;
+const NOFLSH: u32 = 0o200;
+const TOSTOP: u32 = 0o400;
+const ECHOCTL: u32 = 0o1000;
+const ECHOKE: u32 = 0o4000;
+const IEXTEN: u32 = 0o100000;
 
-impl Node for Console {
-    fn stat(&self) -> Stat {
-        Stat {
-            dev: 5,
-            ino: 2000,
-            mode: S_IFCHR | 0o620,
-            nlink: 1,
-            rdev: crate::dev::mkdev(5, 1),
-            ..Default::default()
+const VINTR: usize = 0;
+const VQUIT: usize = 1;
+const VERASE: usize = 2;
+const VKILL: usize = 3;
+const VEOF: usize = 4;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+const VSUSP: usize = 10;
+const VEOL: usize = 11;
+const VWERASE: usize = 14;
+const VLNEXT: usize = 15;
+const VEOL2: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 19],
+    ispeed: u32,
+    ospeed: u32,
+}
+
+impl Termios {
+    fn default() -> Termios {
+        let mut cc = [0u8; 19];
+        let init = [
+            3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0,
+        ];
+        cc[..17].copy_from_slice(&init);
+        Termios {
+            iflag: ICRNL | 0o2000 | 0o40000, // ICRNL | IXON | IUTF8
+            oflag: OPOST | ONLCR,
+            cflag: 0o2277, // B38400 | CS8 | CREAD | HUPCL
+            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
+            line: 0,
+            cc,
+            ispeed: 38400,
+            ospeed: 38400,
         }
+    }
+    fn to_bytes(self, v2: bool) -> Vec<u8> {
+        let mut b = Vec::with_capacity(44);
+        for f in [self.iflag, self.oflag, self.cflag, self.lflag] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        b.push(self.line);
+        b.extend_from_slice(&self.cc);
+        if v2 {
+            b.extend_from_slice(&self.ispeed.to_le_bytes());
+            b.extend_from_slice(&self.ospeed.to_le_bytes());
+        }
+        b
+    }
+    fn from_bytes(b: &[u8], v2: bool) -> Termios {
+        let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let mut cc = [0u8; 19];
+        cc.copy_from_slice(&b[17..36]);
+        Termios {
+            iflag: u(0),
+            oflag: u(4),
+            cflag: u(8),
+            lflag: u(12),
+            line: b[16],
+            cc,
+            ispeed: if v2 { u(36) } else { 38400 },
+            ospeed: if v2 { u(40) } else { 38400 },
+        }
+    }
+}
+
+struct State {
+    termios: Termios,
+    rows: u16,
+    cols: u16,
+    /// Bytes ready for read().
+    ready: VecDeque<u8>,
+    /// Canonical line being edited.
+    line: Vec<u8>,
+    /// Number of complete lines (or EOF markers) in `ready` for canonical reads.
+    eof_pending: usize,
+    lnext: bool,
+    /// Time of the last received byte (VTIME interbyte timer).
+    last_rx: u64,
+    session: u32,
+    pgrp: u32,
+}
+
+pub struct Tty {
+    st: SpinLock<State>,
+    wq: WaitQueue,
+}
+
+pub static CONSOLE: Tty = Tty {
+    st: SpinLock::new(State {
+        termios: Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: 0,
+            line: 0,
+            cc: [0; 19],
+            ispeed: 0,
+            ospeed: 0,
+        },
+        rows: 24,
+        cols: 80,
+        ready: VecDeque::new(),
+        line: Vec::new(),
+        eof_pending: 0,
+        lnext: false,
+        last_rx: 0,
+        session: 0,
+        pgrp: 0,
+    }),
+    wq: WaitQueue::new(),
+};
+
+pub fn init(cmdline: &str) {
+    let mut s = CONSOLE.st.lock();
+    s.termios = Termios::default();
+    for a in cmdline.split(' ') {
+        if let Some(v) = a.strip_prefix("tty.rows=") {
+            s.rows = v.parse().unwrap_or(24);
+        }
+        if let Some(v) = a.strip_prefix("tty.cols=") {
+            s.cols = v.parse().unwrap_or(80);
+        }
+    }
+}
+
+fn out_raw(b: &[u8]) {
+    for &c in b {
+        crate::serial::write_byte(c);
+    }
+}
+
+fn out_post(t: &Termios, b: &[u8]) {
+    let post = t.oflag & OPOST != 0;
+    for &c in b {
+        if post && c == b'\n' && t.oflag & ONLCR != 0 {
+            crate::serial::write_byte(b'\r');
+        }
+        crate::serial::write_byte(c);
+    }
+}
+
+fn echo_char(t: &Termios, c: u8) {
+    if c < 0x20 && c != b'\n' && c != b'\t' && t.lflag & ECHOCTL != 0 {
+        out_raw(&[b'^', c + 0x40]);
+    } else if c == 0x7f && t.lflag & ECHOCTL != 0 {
+        out_raw(b"^?");
+    } else {
+        out_post(t, &[c]);
+    }
+}
+
+fn signal_pgrp(pgrp: u32, sig: u32) {
+    if pgrp != 0 {
+        let _ = kill_pid(-(pgrp as i32), sig);
+    }
+}
+
+/// Feed one received byte through the line discipline (interrupt context).
+pub fn serial_input(mut c: u8) {
+    let mut sig = None;
+    {
+        let mut s = CONSOLE.st.lock();
+        s.last_rx = crate::arch::time::monotonic_ns();
+        let t = s.termios;
+        if t.iflag & ISTRIP != 0 {
+            c &= 0x7f;
+        }
+        if c == b'\r' {
+            if t.iflag & IGNCR != 0 {
+                return;
+            }
+            if t.iflag & ICRNL != 0 {
+                c = b'\n';
+            }
+        } else if c == b'\n' && t.iflag & INLCR != 0 {
+            c = b'\r';
+        }
+        let lnext = core::mem::take(&mut s.lnext);
+        if !lnext && t.lflag & ISIG != 0 {
+            let s_ = if c == t.cc[VINTR] && c != 0 {
+                Some(SIGINT)
+            } else if c == t.cc[VQUIT] && c != 0 {
+                Some(SIGQUIT)
+            } else if c == t.cc[VSUSP] && c != 0 {
+                Some(SIGTSTP)
+            } else {
+                None
+            };
+            if let Some(sg) = s_ {
+                if t.lflag & NOFLSH == 0 {
+                    s.ready.clear();
+                    s.line.clear();
+                    s.eof_pending = 0;
+                }
+                if t.lflag & ECHO != 0 {
+                    echo_char(&t, c);
+                }
+                sig = Some((s.pgrp, sg));
+            }
+        }
+        if sig.is_none() {
+            if t.lflag & ICANON != 0 {
+                if !lnext && t.lflag & IEXTEN != 0 && c == t.cc[VLNEXT] && c != 0 {
+                    s.lnext = true;
+                } else if !lnext && c == t.cc[VERASE] && c != 0 || !lnext && c == 0x08 {
+                    if s.line.pop().is_some() && t.lflag & ECHO != 0 && t.lflag & ECHOE != 0 {
+                        out_raw(b"\x08 \x08");
+                    }
+                } else if !lnext && c == t.cc[VWERASE] && c != 0 && t.lflag & IEXTEN != 0 {
+                    while s.line.last() == Some(&b' ') {
+                        s.line.pop();
+                        if t.lflag & ECHO != 0 {
+                            out_raw(b"\x08 \x08");
+                        }
+                    }
+                    while s.line.last().is_some_and(|&x| x != b' ') {
+                        s.line.pop();
+                        if t.lflag & ECHO != 0 {
+                            out_raw(b"\x08 \x08");
+                        }
+                    }
+                } else if !lnext && c == t.cc[VKILL] && c != 0 {
+                    while s.line.pop().is_some() {
+                        if t.lflag & ECHO != 0 && t.lflag & ECHOKE != 0 {
+                            out_raw(b"\x08 \x08");
+                        }
+                    }
+                } else if !lnext && c == t.cc[VEOF] && c != 0 {
+                    let l = core::mem::take(&mut s.line);
+                    if l.is_empty() {
+                        s.eof_pending += 1;
+                    }
+                    s.ready.extend(l);
+                } else {
+                    let eol =
+                        c == b'\n' || (!lnext && c != 0 && (c == t.cc[VEOL] || c == t.cc[VEOL2]));
+                    s.line.push(c);
+                    if t.lflag & ECHO != 0 || (c == b'\n' && t.lflag & ECHONL != 0) {
+                        echo_char(&t, c);
+                    }
+                    if eol {
+                        let l = core::mem::take(&mut s.line);
+                        s.ready.extend(l);
+                    }
+                }
+            } else {
+                s.ready.push_back(c);
+                if t.lflag & ECHO != 0 {
+                    echo_char(&t, c);
+                }
+            }
+        }
+    }
+    if let Some((pgrp, sg)) = sig {
+        signal_pgrp(pgrp, sg);
+    }
+    CONSOLE.wq.wake_all();
+    poll_wake();
+}
+
+impl Tty {
+    fn readable(&self) -> bool {
+        let s = self.st.lock();
+        !s.ready.is_empty() || s.eof_pending > 0
+    }
+
+    /// Job control check for background processes.
+    fn job_check(&self, sig: u32) -> KResult<()> {
+        self.job_check_inner(sig, false)
+    }
+
+    /// Terminal-control operations (tcsetattr, tcsetpgrp, tcflush): SIGTTOU
+    /// for background callers regardless of TOSTOP.
+    fn ctl_check(&self) -> KResult<()> {
+        self.job_check_inner(SIGTTOU, true)
+    }
+
+    fn job_check_inner(&self, sig: u32, ctl: bool) -> KResult<()> {
+        let p = &current().process;
+        let (session, pgrp, tostop) = {
+            let s = self.st.lock();
+            (s.session, s.pgrp, s.termios.lflag & TOSTOP != 0)
+        };
+        if session == 0 || p.sid() != session || pgrp == 0 || p.pgid() == pgrp {
+            return Ok(());
+        }
+        if sig == SIGTTOU && !tostop && !ctl {
+            return Ok(());
+        }
+        // Ignored or blocked SIGTTOU: allow; SIGTTIN: EIO.
+        let blocked = current().inner.lock().sigmask & crate::task::signal::bit(sig) != 0;
+        let ignored = p.sig.lock().actions[sig as usize].handler == crate::task::signal::SIG_IGN;
+        if blocked || ignored {
+            return if sig == SIGTTIN { Err(EIO) } else { Ok(()) };
+        }
+        signal_pgrp(p.pgid(), sig);
+        Err(ERESTARTSYS)
+    }
+
+    fn read(&self, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
+        self.job_check(SIGTTIN)?;
+        let (canon, vmin, vtime) = {
+            let s = self.st.lock();
+            (
+                s.termios.lflag & ICANON != 0,
+                s.termios.cc[VMIN] as usize,
+                s.termios.cc[VTIME] as u64,
+            )
+        };
+        let vtime_ns = vtime * 100_000_000;
+        let start = crate::arch::time::monotonic_ns();
+        loop {
+            // Noncanonical timers: VMIN=0 counts from the start of the read;
+            // VMIN>0 is an interbyte timer that starts with the first byte
+            // (input queued before the read counts as arriving at its start).
+            let deadline = if canon || vtime == 0 {
+                None
+            } else if vmin == 0 {
+                Some(start + vtime_ns)
+            } else {
+                let s = self.st.lock();
+                (!s.ready.is_empty()).then(|| s.last_rx.max(start) + vtime_ns)
+            };
+            let r = wait_event(&[&self.wq], deadline, true, || {
+                let mut s = self.st.lock();
+                if canon {
+                    if s.ready.is_empty() {
+                        if s.eof_pending > 0 {
+                            s.eof_pending -= 1;
+                            return Some(Some(Ok(0)));
+                        }
+                        return if nonblock {
+                            Some(Some(Err(EAGAIN)))
+                        } else {
+                            None
+                        };
+                    }
+                    // Deliver up to and including one newline.
+                    let mut n = 0;
+                    while n < buf.len() {
+                        let Some(c) = s.ready.pop_front() else { break };
+                        buf[n] = c;
+                        n += 1;
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                    return Some(Some(Ok(n)));
+                }
+                let now = crate::arch::time::monotonic_ns();
+                let want = vmin.max(1).min(buf.len());
+                let expired = vtime > 0
+                    && if vmin == 0 {
+                        now >= start + vtime_ns
+                    } else {
+                        now >= s.last_rx.max(start) + vtime_ns
+                    };
+                let enough = s.ready.len() >= want || (vmin == 0 && !s.ready.is_empty());
+                if enough || (expired && !s.ready.is_empty()) {
+                    let n = buf.len().min(s.ready.len());
+                    for b in buf.iter_mut().take(n) {
+                        *b = s.ready.pop_front().unwrap();
+                    }
+                    Some(Some(Ok(n)))
+                } else if vmin == 0 && (vtime == 0 || expired) {
+                    Some(Some(Ok(0)))
+                } else if nonblock {
+                    Some(Some(Err(EAGAIN)))
+                } else if vmin > 0 && vtime > 0 && !s.ready.is_empty() && deadline.is_none() {
+                    Some(None) // first byte arrived: start the interbyte timer
+                } else {
+                    None
+                }
+            });
+            match r {
+                Ok(Some(v)) => return v,
+                Ok(None) => continue,
+                Err(WaitError::TimedOut) => continue, // re-evaluate with the new time
+                Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
+            }
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> KResult<usize> {
+        self.job_check(SIGTTOU)?;
+        let t = self.st.lock().termios;
+        out_post(&t, buf);
+        Ok(buf.len())
+    }
+
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        let p = current().process.clone();
+        match cmd {
+            0x5401 | 0x802c542a => {
+                let t = self.st.lock().termios;
+                uaccess::write_bytes(arg, &t.to_bytes(cmd != 0x5401))?;
+                Ok(0)
+            }
+            0x5402..=0x5404 | 0x402c542b..=0x402c542d => {
+                let v2 = cmd > 0x5404;
+                let mut b = [0u8; 44];
+                uaccess::read_bytes(arg, &mut b[..if v2 { 44 } else { 36 }])?;
+                self.ctl_check()?;
+                let mut s = self.st.lock();
+                let old_canon = s.termios.lflag & ICANON != 0;
+                s.termios = Termios::from_bytes(&b, v2);
+                if cmd == 0x5404 || cmd == 0x402c542d {
+                    s.ready.clear();
+                    s.line.clear();
+                }
+                // Leaving canonical mode: pending partial line becomes readable.
+                if old_canon && s.termios.lflag & ICANON == 0 {
+                    let l = core::mem::take(&mut s.line);
+                    s.ready.extend(l);
+                }
+                drop(s);
+                self.wq.wake_all();
+                Ok(0)
+            }
+            0x5413 => {
+                let s = self.st.lock();
+                uaccess::write::<[u16; 4]>(arg, [s.rows, s.cols, 0, 0])?;
+                Ok(0)
+            }
+            0x5414 => {
+                let [r, c, _, _]: [u16; 4] = uaccess::read(arg)?;
+                let pg = {
+                    let mut s = self.st.lock();
+                    s.rows = r;
+                    s.cols = c;
+                    s.pgrp
+                };
+                signal_pgrp(pg, SIGWINCH);
+                Ok(0)
+            }
+            0x540f => {
+                let s = self.st.lock();
+                if s.session != p.sid() {
+                    return Err(ENOTTY);
+                }
+                uaccess::write::<i32>(arg, s.pgrp as i32)?;
+                Ok(0)
+            }
+            0x5410 => {
+                let pg: i32 = uaccess::read(arg)?;
+                if pg <= 0 {
+                    return Err(EINVAL);
+                }
+                if self.st.lock().session != p.sid() {
+                    return Err(ENOTTY);
+                }
+                self.ctl_check()?;
+                if !crate::task::all_processes()
+                    .iter()
+                    .any(|q| q.pgid() == pg as u32 && q.sid() == p.sid())
+                {
+                    return Err(EPERM);
+                }
+                self.st.lock().pgrp = pg as u32;
+                Ok(0)
+            }
+            0x5429 => {
+                let s = self.st.lock().session;
+                if s == 0 || s != p.sid() {
+                    return Err(ENOTTY);
+                }
+                uaccess::write::<i32>(arg, s as i32)?;
+                Ok(0)
+            }
+            0x540e => {
+                // TIOCSCTTY
+                let mut s = self.st.lock();
+                if p.sid() != p.pid {
+                    return Err(EPERM);
+                }
+                s.session = p.sid();
+                s.pgrp = p.pgid();
+                Ok(0)
+            }
+            0x5422 => {
+                // TIOCNOTTY
+                let mut s = self.st.lock();
+                if s.session == p.sid() && p.sid() == p.pid {
+                    let pg = s.pgrp;
+                    s.session = 0;
+                    s.pgrp = 0;
+                    drop(s);
+                    signal_pgrp(pg, SIGHUP);
+                    signal_pgrp(pg, SIGCONT);
+                }
+                Ok(0)
+            }
+            0x541b => {
+                let s = self.st.lock();
+                uaccess::write::<i32>(arg, s.ready.len() as i32)?;
+                Ok(0)
+            }
+            0x5411 => {
+                uaccess::write::<i32>(arg, 0)?;
+                Ok(0)
+            } // TIOCOUTQ
+            0x540b => {
+                // TCFLSH
+                self.ctl_check()?;
+                if arg != 1 {
+                    let mut s = self.st.lock();
+                    s.ready.clear();
+                    s.line.clear();
+                }
+                Ok(0)
+            }
+            0x5409 | 0x540a | 0x5425 | 0x5427 | 0x5428 => Ok(0), // TCSBRK, TCXONC, TCSBRKP, TIOCSBRK, TIOCCBRK
+            0x5415..=0x5418 => {
+                // modem control
+                if cmd == 0x5415 {
+                    uaccess::write::<i32>(arg, 0x002 | 0x004 | 0x020 | 0x100)?;
+                }
+                Ok(0)
+            }
+            0x5437 | 0x5432 => Err(EINVAL), // TIOCVHANGUP, TIOCGLCKTRMIOS
+            0x5430 => Err(ENOTTY),          // TIOCGPTN: not a pty
+            _ => Err(ENOTTY),
+        }
+    }
+}
+
+/// File node for the serial console (/dev/console, /dev/ttyS0, /dev/tty).
+pub struct ConsoleNode {
+    inode: Arc<dyn Node>,
+}
+
+impl Node for ConsoleNode {
+    fn stat(&self) -> Stat {
+        self.inode.stat()
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
@@ -22,33 +582,74 @@ impl Node for Console {
     fn is_stream(&self) -> bool {
         true
     }
-    fn read_at(&self, _off: u64, _buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        Ok(0)
+    fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        CONSOLE.read(buf, nb)
     }
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        for &b in buf {
-            if b == b'\n' {
-                crate::serial::write_byte(b'\r');
-            }
-            crate::serial::write_byte(b);
+        CONSOLE.write(buf)
+    }
+    fn poll(&self) -> u16 {
+        let mut m = POLLOUT;
+        if CONSOLE.readable() {
+            m |= POLLIN;
         }
-        Ok(buf.len())
+        m
+    }
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        CONSOLE.ioctl(cmd, arg)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 }
 
-pub fn open(rdev: u64, _flags: u32) -> KResult<Arc<dyn Node>> {
+pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node>> {
     match rdev {
-        0x500 | 0x501 | 0x440 => Ok(Arc::new(Console)),
+        0x500 => {
+            // /dev/tty: the controlling terminal.
+            let p = &current().process;
+            if CONSOLE.st.lock().session != p.sid() {
+                return Err(ENXIO);
+            }
+            Ok(Arc::new(ConsoleNode { inode }))
+        }
+        0x501 | 0x440 => {
+            let p = &current().process;
+            let mut s = CONSOLE.st.lock();
+            // A session leader without a terminal acquires it.
+            if flags & crate::fd::O_NOCTTY == 0 && s.session == 0 && p.sid() == p.pid {
+                s.session = p.sid();
+                s.pgrp = p.pgid();
+            }
+            Ok(Arc::new(ConsoleNode { inode }))
+        }
         _ => Err(ENXIO),
     }
 }
 
-use crate::task::Process;
+/// Session owning the console (0 if none).
+pub fn console_session() -> u32 {
+    CONSOLE.st.lock().session
+}
 
-pub fn serial_input(_b: u8) {}
-pub fn process_exited(_p: &Arc<Process>) {}
+pub fn process_exited(p: &Arc<Process>) {
+    let mut s = CONSOLE.st.lock();
+    if s.session == p.pid {
+        let pg = s.pgrp;
+        s.session = 0;
+        s.pgrp = 0;
+        drop(s);
+        signal_pgrp(pg, SIGHUP);
+    }
+}
+
 pub fn process_forked(_parent: &Arc<Process>, _child: &Arc<Process>) {}
-pub fn session_created(_p: &Arc<Process>) {}
+
+/// Give the console to a new session leader that has none (boot-time init).
+pub fn session_created(p: &Arc<Process>) {
+    if p.pid == 1 {
+        let mut s = CONSOLE.st.lock();
+        s.session = 1;
+        s.pgrp = 1;
+    }
+}

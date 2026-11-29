@@ -46,6 +46,9 @@ cmd:find
 cmd:xargs
 cmd:hostname
 cmd:stty
+cmd:tty
+cmd:ps
+cmd:kill
 cmd:tput
 cmd:clear
 cmd:diff

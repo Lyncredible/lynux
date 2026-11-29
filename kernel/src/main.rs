@@ -145,6 +145,9 @@ pub fn timer_tick(tf: &mut arch::TrapFrame) {
 
 /// Called for each byte received on COM1.
 pub fn serial_rx(b: u8) {
+    if !task::has_current() {
+        return;
+    }
     tty::serial_input(b);
 }
 
@@ -246,6 +249,7 @@ fn main(boot: BootInfo) -> ! {
             syscall::set_trace(true);
         }
     }
+    tty::init(boot.cmdline);
     init::setup_dev();
     task::init_idle();
     init::start(boot.cmdline);

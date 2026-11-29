@@ -208,11 +208,17 @@ pub fn sys_execve(
     };
     let (node, ipath, argv) = crate::exec::resolve_script(node, shown, argv)?;
     let img = crate::exec::load(&node, &ipath, &argv, &envp)?;
-    exec_commit(tf, img, &canon, &argv);
+    // comm is the basename of the filename passed to execve (fexecve: fd number).
+    let comm = if p.is_empty() {
+        alloc::format!("{}", dirfd)
+    } else {
+        p.clone()
+    };
+    exec_commit(tf, img, &canon, &comm);
     Ok(0)
 }
 
-fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, argv: &[String]) {
+fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &str) {
     let me = current();
     // Other threads die on exec.
     let others: alloc::vec::Vec<_> = me
@@ -234,7 +240,6 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, argv: &[
         i.altstack = Default::default();
         i.clear_child_tid = 0;
         i.robust_list = 0;
-        let name = argv.first().map(|s| s.as_str()).unwrap_or(path);
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();

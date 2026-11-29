@@ -9,19 +9,12 @@ pub const fn mkdev(major: u64, minor: u64) -> u64 {
 
 struct Simple {
     rdev: u64,
-    ino: u64,
+    inode: Arc<dyn Node>,
 }
 
 impl Node for Simple {
     fn stat(&self) -> Stat {
-        Stat {
-            dev: 5,
-            ino: self.ino,
-            mode: S_IFCHR | 0o666,
-            nlink: 1,
-            rdev: self.rdev,
-            ..Default::default()
-        }
+        self.inode.stat()
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
@@ -54,13 +47,11 @@ impl Node for Simple {
     }
 }
 
-pub fn open(rdev: u64, flags: u32) -> KResult<Arc<dyn Node>> {
+/// Open device `rdev`; `inode` is the device file (its stat is reported, as on Linux).
+pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node>> {
     match rdev {
-        0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple {
-            rdev,
-            ino: 1000 + rdev,
-        })),
-        _ => crate::tty::open(rdev, flags),
+        0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple { rdev, inode })),
+        _ => crate::tty::open(inode, rdev, flags),
     }
 }
 
