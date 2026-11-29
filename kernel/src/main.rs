@@ -2,6 +2,7 @@
 #![no_main]
 #![allow(
     clippy::missing_safety_doc,
+    clippy::needless_range_loop,
     clippy::new_without_default,
     clippy::too_many_arguments,
     clippy::upper_case_acronyms
