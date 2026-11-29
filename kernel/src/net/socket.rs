@@ -150,6 +150,94 @@ fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) 
     }
 }
 
+const REUSEADDR: u8 = 1;
+const REUSEPORT: u8 = 2;
+
+/// A local endpoint claimed by bind/autobind/listen.
+#[derive(Clone, Copy)]
+struct Claim {
+    stream: bool,
+    addr: Option<Ipv4Addr>, // None = INADDR_ANY
+    port: u16,
+    reuse: u8,
+    listening: bool,
+    ino: u64,
+}
+
+static PORTS: SpinLock<Vec<Claim>> = SpinLock::new(Vec::new());
+
+/// Whether claim `n` may coexist with existing claim `e` on the same port (socket(7)):
+/// SO_REUSEPORT on both always; for TCP, SO_REUSEADDR on both unless `e` listens;
+/// for UDP, SO_REUSEADDR on both.
+fn compatible(e: &Claim, n: &Claim) -> bool {
+    if e.reuse & n.reuse & REUSEPORT != 0 {
+        return true;
+    }
+    e.reuse & n.reuse & REUSEADDR != 0 && !(n.stream && e.listening)
+}
+
+fn clashes(t: &[Claim], n: &Claim) -> bool {
+    t.iter().any(|e| {
+        e.stream == n.stream
+            && e.port == n.port
+            && e.ino != n.ino
+            && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
+            && !compatible(e, n)
+    })
+}
+
+/// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on conflict.
+fn reserve(stream: bool, addr: Option<Ipv4Addr>, port: u16, reuse: u8, ino: u64) -> KResult<u16> {
+    let mut t = PORTS.lock();
+    let mut c = Claim {
+        stream,
+        addr,
+        port,
+        reuse,
+        listening: false,
+        ino,
+    };
+    if port == 0 {
+        c.port = (0..16384)
+            .map(|_| ephemeral_port())
+            .find(|&p| {
+                !clashes(
+                    &t,
+                    &Claim {
+                        port: p,
+                        reuse: 0,
+                        ..c
+                    },
+                )
+            })
+            .ok_or(EADDRINUSE)?;
+    } else if clashes(&t, &c) {
+        return Err(EADDRINUSE);
+    }
+    t.push(c);
+    Ok(c.port)
+}
+
+/// Mark a TCP socket's claim as listening; EADDRINUSE if another socket on the
+/// endpoint listens (or is bound) without SO_REUSEPORT on both.
+fn claim_listen(ino: u64) -> KResult<()> {
+    let mut t = PORTS.lock();
+    let i = t.iter().position(|e| e.ino == ino).ok_or(EINVAL)?;
+    let n = Claim {
+        listening: true,
+        ..t[i]
+    };
+    if clashes(&t, &n) {
+        return Err(EADDRINUSE);
+    }
+    t[i].listening = true;
+    Ok(())
+}
+
+fn release(ino: u64) {
+    PORTS.lock().retain(|e| e.ino != ino);
+}
+
 fn deadline(timeo: u64) -> Option<u64> {
     (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
 }
@@ -177,6 +265,17 @@ fn endpoint(ip: Ipv4Addr, port: u16) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(ip), port)
 }
 
+fn dest_ep(ip: Ipv4Addr, port: u16) -> IpEndpoint {
+    endpoint(
+        if ip.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            ip
+        },
+        port,
+    )
+}
+
 fn from_endpoint(e: IpEndpoint) -> SockAddr {
     let IpAddress::Ipv4(ip) = e.addr;
     SockAddr::Inet(ip, e.port)
@@ -186,6 +285,8 @@ fn from_endpoint(e: IpEndpoint) -> SockAddr {
 struct St {
     handle: Option<SocketHandle>,
     port: u16,
+    /// Address given to bind (None: INADDR_ANY).
+    bound: Option<Ipv4Addr>,
     remote: Option<IpEndpoint>,
     /// TCP listen: one smoltcp socket per pending connection slot.
     backlog: Vec<SocketHandle>,
@@ -194,6 +295,8 @@ struct St {
     err: i32,
     shut_rd: bool,
     nodelay: bool,
+    /// REUSEADDR | REUSEPORT bits.
+    reuse: u8,
     rcvtimeo: u64,
     sndtimeo: u64,
 }
@@ -236,10 +339,14 @@ impl InetSocket {
             return Ok(h);
         }
         if st.port == 0 {
-            st.port = ephemeral_port();
+            st.port = reserve(false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
-        u.bind(st.port).map_err(|_| EADDRINUSE)?;
+        let ep = IpListenEndpoint {
+            addr: st.bound.map(IpAddress::Ipv4),
+            port: st.port,
+        };
+        u.bind(ep).map_err(|_| EADDRINUSE)?;
         let h = s.sockets.add(u);
         st.handle = Some(h);
         Ok(h)
@@ -350,7 +457,13 @@ impl SocketOps for InetSocket {
         if st.port != 0 {
             return Err(EINVAL);
         }
-        st.port = if port == 0 { ephemeral_port() } else { port };
+        let bound = (!ip.is_unspecified()).then_some(ip);
+        st.port = reserve(self.stream, bound, port, st.reuse, self.ino)?;
+        st.bound = bound;
+        if !self.stream {
+            // Receive from now on, as Linux does once bound.
+            with(|s| self.udp_handle(s, &mut st))?;
+        }
         Ok(())
     }
 
@@ -359,7 +472,7 @@ impl SocketOps for InetSocket {
             let mut st = self.st.lock();
             match addr {
                 SockAddr::Unspec => st.remote = None,
-                SockAddr::Inet(ip, port) => st.remote = Some(endpoint(ip, port)),
+                SockAddr::Inet(ip, port) => st.remote = Some(dest_ep(ip, port)),
                 _ => return Err(EAFNOSUPPORT),
             }
             return Ok(());
@@ -375,16 +488,25 @@ impl SocketOps for InetSocket {
             if st.handle.is_some() || st.listening {
                 return Err(EISCONN);
             }
-            if ip.is_loopback() || ip.is_unspecified() {
-                return Err(ECONNREFUSED);
-            }
+            // Linux: connecting to INADDR_ANY means the local host.
+            let ip = if ip.is_unspecified() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                ip
+            };
             if st.port == 0 {
-                st.port = ephemeral_port();
+                st.port = reserve(true, st.bound, 0, st.reuse, self.ino)?;
             }
-            let (lport, nodelay) = (st.port, st.nodelay);
+            let (nodelay, local) = (
+                st.nodelay,
+                IpListenEndpoint {
+                    addr: st.bound.map(IpAddress::Ipv4),
+                    port: st.port,
+                },
+            );
             let h = with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(nodelay);
-                t.connect(s.iface.context(), endpoint(ip, port), lport)
+                t.connect(s.iface.context(), endpoint(ip, port), local)
                     .map_err(|_| EINVAL)?;
                 Ok(s.sockets.add(t))
             })?;
@@ -421,14 +543,18 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         if st.port == 0 {
-            st.port = ephemeral_port();
+            st.port = reserve(true, None, 0, st.reuse, self.ino)?;
+        }
+        if !st.listening {
+            claim_listen(self.ino)?;
         }
         let want = backlog.clamp(1, 8);
         let (port, nodelay) = (st.port, st.nodelay);
+        let addr = st.bound.map(IpAddress::Ipv4);
         while st.backlog.len() < want {
             let h = with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(nodelay);
-                t.listen(IpListenEndpoint { addr: None, port })
+                t.listen(IpListenEndpoint { addr, port })
                     .map_err(|_| EADDRINUSE)?;
                 Ok(s.sockets.add(t))
             })?;
@@ -439,12 +565,12 @@ impl SocketOps for InetSocket {
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let (port, nodelay) = {
+        let (port, nodelay, addr) = {
             let st = self.st.lock();
             if !st.listening {
                 return Err(EINVAL);
             }
-            (st.port, st.nodelay)
+            (st.port, st.nodelay, st.bound.map(IpAddress::Ipv4))
         };
         let h = wait(None, || {
             let mut st = self.st.lock();
@@ -460,7 +586,7 @@ impl SocketOps for InetSocket {
                     // Replace the consumed slot.
                     let n = with(|s| {
                         let mut t = Self::new_tcp(nodelay);
-                        let _ = t.listen(IpListenEndpoint { addr: None, port });
+                        let _ = t.listen(IpListenEndpoint { addr, port });
                         s.sockets.add(t)
                     });
                     st.backlog.push(n);
@@ -495,16 +621,12 @@ impl SocketOps for InetSocket {
             return self.tcp_send(buf, flags, nonblock);
         }
         let dest = match to {
-            Some(SockAddr::Inet(ip, port)) => endpoint(ip, port),
+            Some(SockAddr::Inet(ip, port)) => dest_ep(ip, port),
             Some(_) => return Err(EAFNOSUPPORT),
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
-        }
-        let IpAddress::Ipv4(dip) = dest.addr;
-        if dip.is_loopback() {
-            return Ok(buf.len()); // no loopback interface: datagrams are dropped
         }
         let timeo = self.st.lock().sndtimeo;
         wait(deadline(timeo), || {
@@ -595,10 +717,27 @@ impl SocketOps for InetSocket {
 
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
-        let ip = if st.handle.is_some() && (st.remote.is_some() || self.stream) && !st.listening {
-            super::LOCAL_IP
-        } else {
-            Ipv4Addr::UNSPECIFIED
+        let unspec = st.bound.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let ip = match (st.handle, st.remote) {
+            (Some(h), _) if self.stream && !st.listening => with(|s| {
+                s.sockets
+                    .get::<tcp::Socket>(h)
+                    .local_endpoint()
+                    .map(|e| {
+                        let IpAddress::Ipv4(ip) = e.addr;
+                        ip
+                    })
+                    .unwrap_or(unspec)
+            }),
+            (_, Some(r)) if !self.stream && st.bound.is_none() => {
+                let IpAddress::Ipv4(ip) = r.addr;
+                if ip.is_loopback() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    super::LOCAL_IP
+                }
+            }
+            _ => unspec,
         };
         Ok(SockAddr::Inet(ip, st.port))
     }
@@ -636,7 +775,16 @@ impl SocketOps for InetSocket {
                     });
                 }
             }
-            _ => {} // accepted and ignored (SO_REUSEADDR, SO_KEEPALIVE, buffer sizes, ...)
+            (SOL_SOCKET, 2 | 15) => {
+                // SO_REUSEADDR / SO_REUSEPORT
+                let bit = if name == 2 { REUSEADDR } else { REUSEPORT };
+                if iv != 0 {
+                    st.reuse |= bit;
+                } else {
+                    st.reuse &= !bit;
+                }
+            }
+            _ => {} // accepted and ignored (SO_KEEPALIVE, buffer sizes, ...)
         }
         Ok(())
     }
@@ -761,6 +909,7 @@ impl Node for InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
+        release(self.ino);
         let st = self.st.get_mut();
         let backlog = core::mem::take(&mut st.backlog);
         let h = st.handle.take();

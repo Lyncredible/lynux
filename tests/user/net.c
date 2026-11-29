@@ -139,7 +139,130 @@ static void t_udp(void) {
     close(s);
 }
 
+// Loopback TCP (127.0.0.1 and own address) and UDP.
+static void t_loopback(void) {
+    const char *addrs[] = {"127.0.0.1", "10.0.2.15"};
+    for (int k = 0; k < 2; k++) {
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = {.sin_family = AF_INET};
+        CHECK(bind(l, (void *)&a, sizeof a) == 0 && listen(l, 4) == 0);
+        socklen_t al = sizeof a;
+        CHECK(getsockname(l, (void *)&a, &al) == 0 && a.sin_port != 0);
+        inet_pton(AF_INET, addrs[k], &a.sin_addr);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(connect(c, (void *)&a, sizeof a) == 0);
+        struct sockaddr_in peer;
+        al = sizeof peer;
+        int s = accept(l, (void *)&peer, &al);
+        CHECK(s >= 0 && peer.sin_addr.s_addr == a.sin_addr.s_addr);
+        // Bulk transfer larger than socket buffers, both directions.
+        static char buf[200000], got[200000];
+        for (size_t i = 0; i < sizeof buf; i++) buf[i] = (char)(i * 7);
+        pid_t w = fork();
+        if (w == 0) {
+            size_t off = 0;
+            while (off < sizeof buf) {
+                ssize_t n = write(c, buf + off, sizeof buf - off);
+                if (n <= 0) _exit(1);
+                off += n;
+            }
+            shutdown(c, SHUT_WR);
+            _exit(0);
+        }
+        size_t off = 0;
+        ssize_t n;
+        while ((n = read(s, got + off, sizeof got - off)) > 0) off += n;
+        CHECK(off == sizeof buf && memcmp(buf, got, off) == 0);
+        CHECK(write(s, "bye", 3) == 3);
+        char b3[4] = {0};
+        CHECK(read(c, b3, 3) == 3 && strcmp(b3, "bye") == 0);
+        close(s), close(c), close(l);
+    }
+    // A client bound to 10.0.2.15 keeps that source when connecting to 127.0.0.1.
+    {
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET};
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        CHECK(bind(l, (void *)&a, sizeof a) == 0 && listen(l, 1) == 0);
+        socklen_t al = sizeof a;
+        getsockname(l, (void *)&a, &al);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in me = {.sin_family = AF_INET};
+        inet_pton(AF_INET, "10.0.2.15", &me.sin_addr);
+        CHECK(bind(c, (void *)&me, sizeof me) == 0);
+        CHECK(connect(c, (void *)&a, sizeof a) == 0);
+        struct sockaddr_in got, peer;
+        al = sizeof got;
+        CHECK(getsockname(c, (void *)&got, &al) == 0 && got.sin_addr.s_addr == me.sin_addr.s_addr);
+        al = sizeof peer;
+        int s = accept(l, (void *)&peer, &al);
+        CHECK(s >= 0 && peer.sin_addr.s_addr == me.sin_addr.s_addr && peer.sin_port == got.sin_port);
+        close(s), close(c), close(l);
+    }
+    // Conflicting binds: EADDRINUSE unless both set SO_REUSEADDR; port freed on close.
+    {
+        int a1 = socket(AF_INET, SOCK_DGRAM, 0), a2 = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET};
+        CHECK(bind(a1, (void *)&a, sizeof a) == 0);
+        socklen_t al = sizeof a;
+        getsockname(a1, (void *)&a, &al);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        CHECK(bind(a2, (void *)&a, sizeof a) == -1 && errno == EADDRINUSE);
+        close(a1);
+        CHECK(bind(a2, (void *)&a, sizeof a) == 0);
+        close(a2);
+        int t1 = socket(AF_INET, SOCK_STREAM, 0), t2 = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        struct sockaddr_in b = {.sin_family = AF_INET};
+        CHECK(bind(t1, (void *)&b, sizeof b) == 0 && listen(t1, 1) == 0);
+        al = sizeof b;
+        getsockname(t1, (void *)&b, &al);
+        CHECK(bind(t2, (void *)&b, sizeof b) == -1 && errno == EADDRINUSE);
+        close(t1), close(t2);
+        t1 = socket(AF_INET, SOCK_STREAM, 0), t2 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t1, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        setsockopt(t2, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        CHECK(bind(t1, (void *)&b, sizeof b) == 0 && bind(t2, (void *)&b, sizeof b) == 0);
+        // SO_REUSEADDR does not allow two listeners, nor binding over one.
+        CHECK(listen(t1, 1) == 0);
+        CHECK(listen(t2, 1) == -1 && errno == EADDRINUSE);
+        int t3 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t3, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        CHECK(bind(t3, (void *)&b, sizeof b) == -1 && errno == EADDRINUSE);
+        close(t1), close(t2), close(t3);
+        // SO_REUSEPORT on both: two listeners on one port.
+        t1 = socket(AF_INET, SOCK_STREAM, 0), t2 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t1, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        setsockopt(t2, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        CHECK(bind(t1, (void *)&b, sizeof b) == 0 && bind(t2, (void *)&b, sizeof b) == 0);
+        CHECK(listen(t1, 1) == 0 && listen(t2, 1) == 0);
+        t3 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t3, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        CHECK(bind(t3, (void *)&b, sizeof b) == -1 && errno == EADDRINUSE);
+        close(t1), close(t2), close(t3);
+    }
+    // Nothing listening: refused.
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (void *)&a, sizeof a) == -1 && errno == ECONNREFUSED);
+    close(c);
+    // UDP over loopback.
+    int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in b = {.sin_family = AF_INET};
+    inet_pton(AF_INET, "127.0.0.1", &b.sin_addr);
+    CHECK(bind(u1, (void *)&b, sizeof b) == 0);
+    socklen_t bl = sizeof b;
+    getsockname(u1, (void *)&b, &bl);
+    CHECK(sendto(u2, "dgram", 5, 0, (void *)&b, sizeof b) == 5);
+    char d[8] = {0};
+    CHECK(recv(u1, d, sizeof d, 0) == 5 && strcmp(d, "dgram") == 0);
+    close(u1), close(u2);
+}
+
 int main(int argc, char **argv) {
+    t_loopback();
     t_socketpair();
     t_udp();
     t_tcp(argc > 1 ? argv[1] : "example.com");

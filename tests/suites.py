@@ -42,3 +42,4 @@ def register(test):
     X = "build/rootfs-extra.cpio"
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
 
+    test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
