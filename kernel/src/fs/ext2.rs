@@ -678,9 +678,14 @@ impl Ext {
                     return Err(e);
                 }
                 if old != 0 {
-                    self.xattr_block_release(old)?;
-                } else {
-                    self.blocks_add(ino, 1)?;
+                    // Keep the inode on the old block and drop the copy.
+                    if let Err(e) = self.xattr_block_release(old) {
+                        let _ = self.free_block(n);
+                        return Err(e);
+                    }
+                } else if let Err(e) = self.blocks_add(ino, 1) {
+                    let _ = self.free_block(n);
+                    return Err(e);
                 }
                 p32(self.raw(ino)?, I_FILE_ACL, n);
             }
