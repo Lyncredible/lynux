@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 #![allow(
+    clippy::collapsible_if,
+    clippy::type_complexity,
     clippy::missing_safety_doc,
     clippy::needless_range_loop,
     clippy::new_without_default,

@@ -7,7 +7,14 @@ pub struct Console;
 
 impl Node for Console {
     fn stat(&self) -> Stat {
-        Stat { dev: 5, ino: 2000, mode: S_IFCHR | 0o620, nlink: 1, rdev: crate::dev::mkdev(5, 1), ..Default::default() }
+        Stat {
+            dev: 5,
+            ino: 2000,
+            mode: S_IFCHR | 0o620,
+            nlink: 1,
+            rdev: crate::dev::mkdev(5, 1),
+            ..Default::default()
+        }
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)

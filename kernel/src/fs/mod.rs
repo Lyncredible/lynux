@@ -74,7 +74,10 @@ pub struct Timespec {
 impl Timespec {
     pub fn now() -> Timespec {
         let ns = crate::arch::time::realtime_ns();
-        Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 }
+        Timespec {
+            sec: (ns / 1_000_000_000) as i64,
+            nsec: (ns % 1_000_000_000) as i64,
+        }
     }
 }
 
@@ -135,7 +138,10 @@ pub trait Node: Send + Sync {
     }
     /// True for stream-like nodes where the file offset is unused.
     fn is_stream(&self) -> bool {
-        !matches!(self.kind(), Kind::File | Kind::Dir | Kind::Symlink | Kind::BlockDev)
+        !matches!(
+            self.kind(),
+            Kind::File | Kind::Dir | Kind::Symlink | Kind::BlockDev
+        )
     }
     fn poll(&self) -> u16 {
         POLLIN | POLLOUT

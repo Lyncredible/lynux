@@ -14,7 +14,14 @@ struct Simple {
 
 impl Node for Simple {
     fn stat(&self) -> Stat {
-        Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: self.rdev, ..Default::default() }
+        Stat {
+            dev: 5,
+            ino: self.ino,
+            mode: S_IFCHR | 0o666,
+            nlink: 1,
+            rdev: self.rdev,
+            ..Default::default()
+        }
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
@@ -36,7 +43,11 @@ impl Node for Simple {
         }
     }
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        if self.rdev == 0x107 { Err(ENOSPC) } else { Ok(buf.len()) }
+        if self.rdev == 0x107 {
+            Err(ENOSPC)
+        } else {
+            Ok(buf.len())
+        }
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -45,7 +56,10 @@ impl Node for Simple {
 
 pub fn open(rdev: u64, flags: u32) -> KResult<Arc<dyn Node>> {
     match rdev {
-        0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple { rdev, ino: 1000 + rdev })),
+        0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple {
+            rdev,
+            ino: 1000 + rdev,
+        })),
         _ => crate::tty::open(rdev, flags),
     }
 }
@@ -73,10 +87,10 @@ pub fn has_rdrand() -> bool {
 }
 
 pub fn random_u64() -> u64 {
-    if has_rdrand() {
-        if let Some(v) = rdrand() {
-            return v;
-        }
+    if has_rdrand()
+        && let Some(v) = rdrand()
+    {
+        return v;
     }
     let mut s = RNG.lock();
     if *s == 0 {
