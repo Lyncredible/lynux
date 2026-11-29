@@ -10,7 +10,7 @@ python3 tools/mkcpio.py build/vfs build/vfs.cpio
 rm -rf build/user && mkdir -p build/user/bin
 for src in tests/user/*.c; do
   name=$(basename "$src" .c)
-  gcc -static -O2 -Wall -Wno-unused-result -o "build/user/bin/$name" "$src" -lpthread
+  gcc -static -O2 -Wall -Wno-unused-result -o "build/user/bin/$name" "$src" -lpthread -lutil
 done
 python3 tools/mkcpio.py build/user build/user.cpio
 

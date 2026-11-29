@@ -86,6 +86,7 @@ pub fn setup_dev() {
     ensure_dir(&root, "sys", 0o555);
     ensure_dir(&root, "root", 0o700);
     crate::fs::procfs::mount_proc();
+    crate::pty::mount_devpts();
 }
 
 /// Start PID 1 from `init=PATH` (default /sbin/init), with extra args after `--`.

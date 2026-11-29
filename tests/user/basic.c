@@ -18,6 +18,9 @@
 #include <poll.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <sys/signalfd.h>
+#include <poll.h>
+#include <stdint.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <stdint.h>
@@ -85,6 +88,31 @@ static void t_shared_futex(void) {
     int st;
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     munmap(sem, 4096);
+}
+
+// signalfd: blocked SIGCHLD (default-ignored) is queued and reported with details.
+static void t_signalfd(void) {
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGCHLD);
+    sigaddset(&m, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &m, NULL) == 0);
+    int fd = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
+    CHECK(fd >= 0);
+    struct signalfd_siginfo si;
+    CHECK(read(fd, &si, sizeof si) == -1 && errno == EAGAIN);
+    pid_t c = fork();
+    if (c == 0) _exit(7);
+    struct pollfd p = {fd, POLLIN, 0};
+    CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
+    CHECK(read(fd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGCHLD);
+    CHECK(si.ssi_code == CLD_EXITED && si.ssi_pid == (uint32_t)c && si.ssi_status == 7);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c);
+    kill(getpid(), SIGUSR1);
+    CHECK(read(fd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1);
+    close(fd);
+    CHECK(sigprocmask(SIG_UNBLOCK, &m, NULL) == 0);
 }
 
 static void t_prio(void) {
@@ -331,6 +359,7 @@ int main(void) {
     t_at();
     t_eventfd();
     t_prio();
+    t_signalfd();
     t_shared_futex();
     t_mmap();
     t_proc();

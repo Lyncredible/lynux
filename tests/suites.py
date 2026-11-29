@@ -8,6 +8,7 @@ def register(test):
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
+    test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",
          fixture="https")
@@ -73,4 +74,6 @@ def register(test):
          disks=[(512, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
                  FSCK + " && debugfs -R 'cat /root/marker' $IMG 2>/dev/null | tr '\\n' ' ' | grep -qx 'boot1 boot2 '")])
     test("unix-py", "init=/bin/sh -- /tests/unix-py.sh", ["mp forkserver ok", "py-unix ok", "TEST PASS unix-py"],
+         initrd=X, needs=X, timeout=120)
+    test("pty-tools", "init=/bin/sh -- /tests/pty.sh", ["script ok", "python pty ok", "tmux ok", "TEST PASS pty-tools"],
          initrd=X, needs=X, timeout=120)
