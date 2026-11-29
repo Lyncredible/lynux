@@ -16,6 +16,10 @@ struct State {
     buf: VecDeque<u8>,
     readers: usize,
     writers: usize,
+    /// Total opens per side: a blocked FIFO open succeeds once the other side
+    /// was opened, even if it already closed again (as Linux's r/w_counter).
+    r_opens: u64,
+    w_opens: u64,
 }
 
 pub struct Pipe {
@@ -32,6 +36,8 @@ impl Pipe {
                 buf: VecDeque::new(),
                 readers: 0,
                 writers: 0,
+                r_opens: 0,
+                w_opens: 0,
             }),
             rq: WaitQueue::new(),
             wq: WaitQueue::new(),
@@ -58,6 +64,8 @@ impl End {
             let mut s = pipe.st.lock();
             s.readers += read as usize;
             s.writers += write as usize;
+            s.r_opens += read as u64;
+            s.w_opens += write as u64;
         }
         pipe.changed();
         Arc::new(End { pipe, read, write })
@@ -226,12 +234,21 @@ pub fn open_fifo(n: &Arc<TmpNode>, flags: u32) -> KResult<Arc<dyn Node>> {
     if mode == O_WRONLY && flags & O_NONBLOCK != 0 && pipe.st.lock().readers == 0 {
         return Err(ENXIO);
     }
+    let (r0, w0) = {
+        let s = pipe.st.lock();
+        (s.r_opens, s.w_opens)
+    };
     let end = End::new(pipe.clone(), read, write);
     // O_RDWR never blocks: the opener is both reader and writer.
     if flags & O_NONBLOCK == 0 && !(read && write) {
         wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
             let s = pipe.st.lock();
-            if (write && s.readers > 0) || (read && s.writers > 0) {
+            let other_opened = if write {
+                s.r_opens != r0
+            } else {
+                s.w_opens != w0
+            };
+            if (write && s.readers > 0) || (read && s.writers > 0) || other_opened {
                 Some(())
             } else {
                 None

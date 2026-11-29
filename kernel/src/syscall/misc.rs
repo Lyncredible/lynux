@@ -153,24 +153,53 @@ pub fn sys_sched_getaffinity(_pid: u64, len: u64, mask: u64) -> KResult<u64> {
 }
 
 // Scheduling priority: nice values are recorded per process but don't affect scheduling.
-fn prio_target(which: u32, who: u32) -> KResult<alloc::sync::Arc<crate::task::Process>> {
-    let pid = match which {
-        0 if who != 0 => who,     // PRIO_PROCESS
-        0..=2 => current().pid(), // self; PRIO_PGRP/PRIO_USER approximated by the caller
+// Every process runs as uid 0, so PRIO_USER matches all processes for uid 0.
+fn prio_targets(
+    which: u32,
+    who: u32,
+) -> KResult<alloc::vec::Vec<alloc::sync::Arc<crate::task::Process>>> {
+    let me = &current().process;
+    let all = crate::task::all_processes()
+        .into_iter()
+        .filter(|p| p.pid > 0 && p.zombie.lock().is_none());
+    let v: alloc::vec::Vec<_> = match which {
+        0 => {
+            let pid = if who == 0 { me.pid } else { who };
+            find_process(pid).into_iter().collect()
+        }
+        1 => {
+            let pg = if who == 0 { me.pgid() } else { who };
+            all.filter(|p| p.pgid() == pg).collect()
+        }
+        2 => {
+            if who != 0 {
+                return Err(ESRCH); // no other users exist
+            }
+            all.collect()
+        }
         _ => return Err(EINVAL),
     };
-    find_process(pid).ok_or(ESRCH)
+    if v.is_empty() {
+        return Err(ESRCH);
+    }
+    Ok(v)
 }
 
+/// Highest priority (lowest nice) among the targets, as 20 - nice (kernel ABI).
 pub fn sys_getpriority(which: u32, who: u32) -> KResult<u64> {
-    let p = prio_target(which, who)?;
-    Ok((20 - p.nice.load(core::sync::atomic::Ordering::Relaxed)) as u64) // kernel ABI: 20 - nice
+    let n = prio_targets(which, who)?
+        .iter()
+        .map(|p| p.nice.load(core::sync::atomic::Ordering::Relaxed))
+        .min()
+        .unwrap();
+    Ok((20 - n) as u64)
 }
 
 pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> KResult<u64> {
-    let p = prio_target(which, who)?;
-    p.nice
-        .store(prio.clamp(-20, 19), core::sync::atomic::Ordering::Relaxed);
+    for p in prio_targets(which, who)? {
+        p.nice
+            .store(prio.clamp(-20, 19), core::sync::atomic::Ordering::Relaxed);
+    }
     Ok(0)
 }
 
@@ -193,15 +222,14 @@ pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
     Ok(0)
 }
 
-/// sched_setparam (policy None) / sched_setscheduler: only SCHED_OTHER,
-/// SCHED_BATCH and SCHED_IDLE with priority 0 are accepted.
+/// sched_setparam (policy None) / sched_setscheduler: only SCHED_OTHER with
+/// priority 0 is supported; other policies are rejected.
 pub fn sys_sched_set(pid: u32, policy: Option<u32>, param: u64) -> KResult<u64> {
     sched_target(pid)?;
     let policy = policy.map(|p| p & !0x4000_0000).unwrap_or(0); // strip SCHED_RESET_ON_FORK
     let prio: i32 = uaccess::read(param)?;
     match (policy, prio) {
-        (0 | 3 | 5, 0) => Ok(0),
-        (1 | 2, 1..=99) => Err(EPERM),
+        (0, 0) => Ok(0),
         _ => Err(EINVAL),
     }
 }

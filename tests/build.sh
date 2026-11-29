@@ -30,9 +30,13 @@ if [ ! -f $F/server.pem ]; then
     -extfile $F/ext.cnf -out $F/server.pem 2>/dev/null
 fi
 rm -rf $F/www && mkdir -p $F/www && echo "fixture-ok" > $F/www/hello.txt
-git init -q $F/src && printf 'hello from fixture\n' > $F/src/README && \
+git init -q -b main $F/src && printf 'hello from fixture\n' > $F/src/README && \
   git -C $F/src add README && \
   git -C $F/src -c user.name=t -c user.email=t@t commit -qm init && \
   git clone -q --bare $F/src $F/www/repo.git && git -C $F/www/repo.git update-server-info && rm -rf $F/src
+rm -rf $F/src && git init -q -b main $F/src && cp tests/data/zsh-plugin/plugin.zsh $F/src/ && \
+  git -C $F/src add plugin.zsh && \
+  git -C $F/src -c user.name=t -c user.email=t@t commit -qm plugin && \
+  git clone -q --bare $F/src $F/www/plugin.git && git -C $F/www/plugin.git update-server-info && rm -rf $F/src
 cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
