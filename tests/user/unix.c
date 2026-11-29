@@ -189,12 +189,36 @@ static void t_stream_bulk(void) {
     close(sv[1]);
 }
 
+// A failed control-buffer copy must not leave received descriptors behind.
+static void t_rights_fault(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    send_fd(sv[0], p[0], "x");
+    close(p[0]);
+    close(p[1]);
+    int before = dup(0);
+    close(before);
+    char b[4];
+    struct iovec io = {b, sizeof b};
+    struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = (void *)16, .msg_controllen = 64};
+    ssize_t r = recvmsg(sv[1], &m, 0);
+    CHECK(r == 1 || (r == -1 && errno == EFAULT));
+    int after = dup(0);
+    CHECK(after == before); // nothing installed behind the caller's back
+    close(after);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     t_stream(0);
     t_stream(1);
     t_seqpacket();
     t_dgram();
     t_autobind();
+    t_rights_fault();
     t_stream_bulk();
     printf("TEST PASS unix\n");
     return 0;

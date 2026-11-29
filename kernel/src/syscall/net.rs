@@ -211,6 +211,7 @@ fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
 fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32)> {
     let mut out: Vec<u8> = Vec::new();
     let mut trunc = 0;
+    let mut installed: Vec<i32> = Vec::new();
     let room = if h.control == 0 {
         0
     } else {
@@ -243,15 +244,33 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32)> 
         }
         let mut d = Vec::new();
         for f in anc.fds.into_iter().take(n) {
-            let fd = install_fd(f, flags & MSG_CMSG_CLOEXEC != 0)?;
-            d.extend_from_slice(&(fd as i32).to_le_bytes());
+            // As Linux: when the fd table is full, deliver what fits and
+            // report MSG_CTRUNC; the rest are dropped.
+            match install_fd(f, flags & MSG_CMSG_CLOEXEC != 0) {
+                Ok(fd) => {
+                    installed.push(fd as i32);
+                    d.extend_from_slice(&(fd as i32).to_le_bytes());
+                }
+                Err(_) => {
+                    trunc = MSG_CTRUNC;
+                    break;
+                }
+            }
         }
-        if n > 0 {
+        if !installed.is_empty() {
             push(&mut out, SCM_RIGHTS, &d);
         }
     }
     if !out.is_empty() {
-        uaccess::write_bytes(h.control, &out)?;
+        if let Err(e) = uaccess::write_bytes(h.control, &out) {
+            // The caller never learns these numbers: take them back.
+            let files = crate::task::current().files();
+            let mut t = files.lock();
+            for fd in installed {
+                let _ = t.close(fd);
+            }
+            return Err(e);
+        }
     }
     Ok((out.len() as u64, trunc))
 }
