@@ -1,9 +1,9 @@
-//! Namespaces. User, UTS, mount, IPC and PID namespaces are per process
+//! Namespaces. User, UTS, mount, IPC, PID and network namespaces are per process
 //! (unshare, clone CLONE_NEW*, setns); each non-user namespace is owned by
 //! the user namespace it was created in, which scopes CAP_SYS_ADMIN over
 //! it. A process's PID namespace is fixed; unshare/setns change the one
-//! its children are created in. Network, cgroup and time namespaces exist
-//! only as the initial ones.
+//! its children are created in. Cgroup and time namespaces exist only as
+//! the initial ones.
 use crate::errno::*;
 use crate::fs::path::{self, MntNs};
 use crate::fs::{Kind, Node, Stat, Timespec};
@@ -24,9 +24,10 @@ pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Namespaces that can be created.
-pub const SUPPORTED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID;
+pub const SUPPORTED: u64 =
+    CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
 /// Namespaces owned by a user namespace (all supported but the user one).
-const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID;
+const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET;
 /// Every namespace flag.
 pub const ALL: u64 =
     SUPPORTED | CLONE_NEWTIME | CLONE_NEWCGROUP | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
@@ -37,7 +38,7 @@ const INIT_IPC_ID: u64 = 0xEFFF_FFFF;
 const INIT_UTS_ID: u64 = 0xEFFF_FFFE;
 const INIT_CGROUP_ID: u64 = 0xEFFF_FFFB;
 const INIT_TIME_ID: u64 = 0xEFFF_FFFA;
-const INIT_NET_ID: u64 = 0xF000_0098;
+pub const INIT_NET_ID: u64 = 0xF000_0098;
 /// st_dev of namespace files (nsfs).
 pub const NSFS_DEV: u64 = 4;
 
@@ -69,6 +70,7 @@ pub struct Namespaces {
     /// The process's own PID namespace, and the one for its children.
     pub pid: Arc<crate::pidns::PidNs>,
     pub pid_children: Arc<crate::pidns::PidNs>,
+    pub net: Arc<crate::net::NetNs>,
 }
 
 static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
@@ -90,6 +92,7 @@ pub fn init() -> Namespaces {
             }),
             pid: crate::pidns::init(),
             pid_children: crate::pidns::init(),
+            net: crate::net::init_ns(),
         })
         .clone()
 }
@@ -115,6 +118,9 @@ impl Namespaces {
                 id: new_id(),
                 owner: owner.clone(),
             });
+        }
+        if flags & CLONE_NEWNET != 0 {
+            n.net = crate::net::NetNs::create(owner.clone());
         }
         n
     }
@@ -183,7 +189,7 @@ fn id_of(ns: &Namespaces, kind: &str) -> u64 {
         "cgroup" => INIT_CGROUP_ID,
         "ipc" => ns.ipc.id,
         "mnt" => ns.mnt.id,
-        "net" => INIT_NET_ID,
+        "net" => ns.net.id,
         "pid" => ns.pid.id,
         "pid_for_children" => ns.pid_children.id,
         "time" => INIT_TIME_ID,
@@ -337,7 +343,7 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
 fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     let cur = current();
     let t = crate::task::current();
-    if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER) != 0
+    if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWNET) != 0
         && !single_threaded()
     {
         return Err(EINVAL);
@@ -376,6 +382,12 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
             return Err(EPERM);
         }
         n.ipc = src.ipc.clone();
+    }
+    if flags & CLONE_NEWNET != 0 {
+        if !may(&src.net.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        n.net = src.net.clone();
     }
     if flags & CLONE_NEWNS != 0 {
         if !may(&src.mnt.owner, CAP_SYS_ADMIN) || !c.capable(cred::CAP_SYS_CHROOT) {

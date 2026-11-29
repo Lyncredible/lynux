@@ -108,9 +108,12 @@ pub struct UnixSocket {
     accept_wq: WaitQueue,
     ino: u64,
     me: Weak<UnixSocket>,
+    /// Abstract names are per network namespace.
+    net: Arc<crate::net::NetNs>,
 }
 
-/// Bound sockets: "@abstract" names and "#dev:ino" keys of socket inodes.
+/// Bound sockets: "<netns id>:@abstract" names and "#dev:ino" keys of
+/// socket inodes.
 static NAMES: SpinLock<BTreeMap<String, Weak<UnixSocket>>> = SpinLock::new(BTreeMap::new());
 
 fn inode_key(st: &Stat) -> String {
@@ -127,6 +130,11 @@ fn wait<T>(qs: &[&WaitQueue], timeo: u64, cond: impl FnMut() -> Option<KResult<T
 
 impl UnixSocket {
     pub fn new(ty: u32) -> Arc<UnixSocket> {
+        Self::new_in(ty, crate::net::current())
+    }
+
+    /// A socket in network namespace `net`.
+    fn new_in(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
             ty,
             rx: Queue::new(),
@@ -144,7 +152,13 @@ impl UnixSocket {
             accept_wq: WaitQueue::new(),
             ino: crate::fs::procfs_ino(),
             me: me.clone(),
+            net,
         })
+    }
+
+    /// The NAMES key of abstract name `name` in this socket's namespace.
+    fn abstract_key(&self, name: &str) -> String {
+        alloc::format!("{:x}:{}", self.net.id, name)
     }
 
     fn connect_to(a: &Arc<UnixSocket>, b: &Arc<UnixSocket>, a_cred: Cred, b_cred: Cred) {
@@ -178,9 +192,9 @@ impl UnixSocket {
     }
 
     /// Socket bound to `name` (path or "@abstract").
-    fn resolve(name: &str) -> KResult<Arc<UnixSocket>> {
+    fn resolve(&self, name: &str) -> KResult<Arc<UnixSocket>> {
         let key = if name.starts_with('@') {
-            String::from(name)
+            self.abstract_key(name)
         } else {
             let r = crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, name, true)?;
             let st = r.node.stat();
@@ -203,8 +217,9 @@ impl UnixSocket {
             let mut b = [0u8; 4];
             crate::dev::fill_random(&mut b);
             let n = alloc::format!("@{:05x}", u32::from_le_bytes(b) & 0xfffff);
-            if !names.contains_key(&n) {
-                names.insert(n.clone(), self.me.clone());
+            let k = self.abstract_key(&n);
+            if let alloc::collections::btree_map::Entry::Vacant(e) = names.entry(k) {
+                e.insert(self.me.clone());
                 self.inner.lock().name = n;
                 return Ok(());
             }
@@ -235,7 +250,7 @@ impl UnixSocket {
         let dst = match to {
             Some(SockAddr::Unix(n)) => {
                 drop(i);
-                Self::resolve(&n)?
+                self.resolve(&n)?
             }
             Some(_) => return Err(EINVAL),
             None => match &i.dgram_peer {
@@ -268,11 +283,10 @@ impl Drop for UnixSocket {
             backlog.clear(); // pending connections see EOF/ECONNRESET
         }
         if i.name.starts_with('@') {
+            let k = alloc::format!("{:x}:{}", self.net.id, i.name);
             let mut n = NAMES.lock();
-            if n.get(&i.name)
-                .is_some_and(|w| core::ptr::eq(w.as_ptr(), me))
-            {
-                n.remove(&i.name);
+            if n.get(&k).is_some_and(|w| core::ptr::eq(w.as_ptr(), me)) {
+                n.remove(&k);
             }
         }
         self.rx.wake();
@@ -280,6 +294,10 @@ impl Drop for UnixSocket {
 }
 
 impl SocketOps for UnixSocket {
+    fn netns(&self) -> Arc<crate::net::NetNs> {
+        self.net.clone()
+    }
+
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let SockAddr::Unix(name) = addr else {
             return Err(EINVAL);
@@ -291,7 +309,7 @@ impl SocketOps for UnixSocket {
             return self.autobind();
         }
         let key = if name.starts_with('@') {
-            name.clone()
+            self.abstract_key(&name)
         } else {
             let (dir, _, base) =
                 crate::syscall::fs::lookup_parent_at(crate::syscall::fs::AT_FDCWD, &name)?;
@@ -321,7 +339,7 @@ impl SocketOps for UnixSocket {
         if name.is_empty() {
             return Err(EINVAL);
         }
-        let dst = Self::resolve(&name)?;
+        let dst = self.resolve(&name)?;
         if dst.ty != self.ty {
             return Err(EPROTOTYPE);
         }
@@ -346,7 +364,7 @@ impl SocketOps for UnixSocket {
                         return if nonblock { Some(Err(EAGAIN)) } else { None };
                     }
                     // Server-side endpoint, handed out by accept().
-                    let s = UnixSocket::new(self.ty);
+                    let s = UnixSocket::new_in(self.ty, self.net.clone());
                     s.inner.lock().name = dname.clone();
                     backlog.push_back(s.clone());
                     drop(di);

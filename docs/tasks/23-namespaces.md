@@ -24,8 +24,8 @@ as on Linux.
   The scheduler stays round-robin for every policy.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
-  Network, cgroup and time namespaces exist only as the initial ones
-  (EINVAL to create). SCHED_DEADLINE is unsupported.
+  Cgroup and time namespaces exist only as the initial ones (EINVAL to
+  create). SCHED_DEADLINE is unsupported.
 
 ## Part 2: user namespaces
 - [x] `userns.rs`: namespace tree (33 levels; ENOSPC beyond), owner ids,
@@ -73,3 +73,19 @@ Tests: `ns`, `userns` (C; also pass as root on real Linux via
 
 Tests: `pidns` (C; also passes on real Linux), `ns-tools` (`unshare -pf
 --mount-proc` with ps, `nsenter -p`).
+
+## Part 4: network namespaces
+- [x] Each namespace has its own smoltcp stack, port table and interfaces;
+  sockets stay in the namespace they were created in. The initial one has
+  `lo` and `eth0`; a new one only `lo`, down and without addresses (127/8
+  still bindable; connect gives ENETUNREACH) until SIOCSIFFLAGS brings it
+  up (CAP_NET_ADMIN in the owner).
+- [x] Interface ioctls: SIOCGIFCONF, SIOCGIFINDEX/NAME, SIOCG/SIFFLAGS,
+  SIOCGIFADDR/NETMASK/BRDADDR/MTU/HWADDR.
+- [x] Abstract unix names are per namespace; path sockets are shared.
+- [x] connect to an unrouted destination fails with ENETUNREACH.
+- Limits: no netlink (so no `ip`/getifaddrs), veth, or /proc/net.
+
+Tests: `netns` (C; also passes on real Linux), `ns-tools` (HTTP server and
+curl inside `unshare -n` and unprivileged `unshare -rn`, beside one on the
+same port outside).
