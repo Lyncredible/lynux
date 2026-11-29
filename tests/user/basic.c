@@ -131,7 +131,7 @@ static void t_signalfd(void) {
         _exit(0);
     }
     CHECK(read(bfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1);
-    CHECK(read(fd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGCHLD); // the child's exit
+    CHECK(read(bfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGCHLD); // the child's exit
     CHECK(waitpid(c, &st, 0) == c);
     pthread_t th;
     sfd_reader = bfd;
