@@ -82,6 +82,8 @@ impl Node for SignalFd {
         let first = if nb {
             self.take().ok_or(EAGAIN)?
         } else {
+            // Interruptible: signal delivery kicks interruptible sleepers
+            // (and every thread when the signal is blocked in all of them).
             match wait_event(&[], None, true, || {
                 if let Some(s) = self.take() {
                     return Some(Ok(s));

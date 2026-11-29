@@ -686,10 +686,7 @@ impl Ext {
         p32(&mut blk, 4, 1);
         p32(&mut blk, 8, 1);
         p32(&mut blk, 12, if zero { 0 } else { bhash });
-        // Clear the in-inode area.
-        if let Some((st, end)) = self.xattr_ibody(ino)? {
-            self.raw(ino)?[st - 4..end].fill(0);
-        }
+        let ibody = self.xattr_ibody(ino)?;
         let old = g32(self.raw(ino)?, I_FILE_ACL);
         if list.is_empty() {
             if old != 0 {
@@ -699,25 +696,38 @@ impl Ext {
             }
         } else {
             let shared = old != 0 && g32(&self.bread(old)?, 4) > 1;
-            let b = if old != 0 && !shared {
-                old
+            if old != 0 && !shared {
+                self.bwrite(old, &blk)?;
             } else {
+                // New block (none yet, or copy-on-write of a shared one):
+                // write it before dropping the old reference.
                 let g = (ino - 1) / self.ipg;
                 let n = self.alloc_block(self.gd(g, 8))?;
-                if old != 0 {
-                    self.xattr_block_release(old)?;
-                } else {
-                    self.blocks_add(ino, 1)?;
+                if let Err(e) = self.bwrite(n, &blk) {
+                    let _ = self.free_block(n);
+                    return Err(e);
                 }
-                n
-            };
-            self.bwrite(b, &blk)?;
-            p32(self.raw(ino)?, I_FILE_ACL, b);
+                if old != 0 {
+                    // Keep the inode on the old block and drop the copy.
+                    if let Err(e) = self.xattr_block_release(old) {
+                        let _ = self.free_block(n);
+                        return Err(e);
+                    }
+                } else if let Err(e) = self.blocks_add(ino, 1) {
+                    let _ = self.free_block(n);
+                    return Err(e);
+                }
+                p32(self.raw(ino)?, I_FILE_ACL, n);
+            }
             if g32(&self.sb, S_COMPAT) & COMPAT_EXT_ATTR == 0 {
                 let v = g32(&self.sb, S_COMPAT) | COMPAT_EXT_ATTR;
                 p32(&mut self.sb, S_COMPAT, v);
                 self.sb_dirty = true;
             }
+        }
+        // Only now that the block is written: drop the in-inode copies.
+        if let Some((st, end)) = ibody {
+            self.raw(ino)?[st - 4..end].fill(0);
         }
         put_time(self.raw(ino)?, I_CTIME, Timespec::now());
         self.iwrite(ino)
@@ -1077,6 +1087,19 @@ impl Ext {
             self.flush_page(ino, idx, 0, end)?;
         }
         Ok(())
+    }
+
+    /// Write everything back, then mark the volume clean. The clean bit is
+    /// only set once writeback succeeded.
+    fn finish(&mut self) -> KResult<()> {
+        if self.ro {
+            return Ok(());
+        }
+        self.sync_all()?;
+        let st = g16(&self.sb, S_STATE) | STATE_VALID;
+        p16(&mut self.sb, S_STATE, st);
+        self.write_super()?;
+        self.disk.flush()
     }
 
     fn sync_all(&mut self) -> KResult<()> {
@@ -1617,15 +1640,7 @@ impl Fs {
 
     /// Flush everything and mark the volume clean (umount, remount ro).
     pub fn unmount(&self) -> KResult<()> {
-        let mut e = self.e.lock();
-        if e.ro {
-            return Ok(());
-        }
-        e.sync_all()?;
-        let st = g16(&e.sb, S_STATE) | STATE_VALID;
-        p16(&mut e.sb, S_STATE, st);
-        e.write_super()?;
-        e.disk.flush()
+        self.e.lock().finish()
     }
 
     pub fn remount(&self, ro: bool) -> KResult<()> {
@@ -2247,13 +2262,13 @@ impl Node for Inode {
 impl Drop for Fs {
     /// Last reference gone (e.g. after a lazy umount): flush and mark clean.
     fn drop(&mut self) {
-        let e = self.e.get_mut();
-        if !e.ro {
-            let _ = e.sync_all();
-            let st = g16(&e.sb, S_STATE) | STATE_VALID;
-            p16(&mut e.sb, S_STATE, st);
-            let _ = e.write_super();
-            let _ = e.disk.flush();
+        // Deferred (lazy umount) path: nobody to return an error to, so log it;
+        // the volume stays marked not clean.
+        if let Err(err) = self.e.get_mut().finish() {
+            crate::kprintln!(
+                "ext2: final writeback failed ({:?}); volume left unclean",
+                err
+            );
         }
     }
 }

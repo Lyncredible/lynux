@@ -57,6 +57,10 @@ host)
   for i in $(seq 1 500); do echo $i > /mnt/bigdir/new$i; done
   [ "$(ls /mnt/bigdir | wc -l)" = 2000 ] || fail count2
   [ "$(cat /mnt/bigdir/f1)" = 1 ] || fail f1
+  # Full disk: a failed xattr update keeps the old attributes.
+  dd if=/dev/zero of=/mnt/fill bs=64k 2>/dev/null || true
+  /tests/xattr /mnt enospc | grep -q "TEST PASS xattr-enospc" || fail xattr-enospc
+  rm /mnt/fill
   umount /mnt
   ;;
 journal)

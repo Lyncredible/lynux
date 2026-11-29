@@ -95,6 +95,21 @@ int main(void) {
     fclose(f);
     unsigned long us, ni, sy, id;
     CHECK(sscanf(buf, "cpu %lu %lu %lu %lu", &us, &ni, &sy, &id) == 4 && us + sy >= 70);
+    // wait4 with a faulting rusage pointer: EFAULT, but the child is reaped
+    // and its CPU time is added exactly once.
+    struct rusage before, after;
+    getrusage(RUSAGE_CHILDREN, &before);
+    pid_t fk = fork();
+    if (fk == 0) {
+        spin(0.2);
+        _exit(0);
+    }
+    int fst;
+    CHECK(wait4(fk, &fst, 0, (struct rusage *)16) == -1 && errno == EFAULT);
+    CHECK(wait4(fk, &fst, 0, NULL) == -1 && errno == ECHILD);
+    getrusage(RUSAGE_CHILDREN, &after);
+    double add = tv(after.ru_utime) + tv(after.ru_stime) - tv(before.ru_utime) - tv(before.ru_stime);
+    CHECK(add > 0.1 && add < 0.35);
     printf("TEST PASS acct\n");
     return 0;
 }

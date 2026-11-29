@@ -64,12 +64,14 @@ def register(test):
            " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)")
     HX = (" && echo hi > $d/hx.src && debugfs -w -R \"write $d/hx.src hx\" $IMG"
           " && debugfs -w -R 'ea_set /hx user.inode small' $IMG"
-          " && python3 -c \"print('B'*300, end='')\" > $d/v && debugfs -w -R \"ea_set -f $d/v /hx user.blockattr\" $IMG")
+          " && python3 -c \"print('B'*300, end='')\" > $d/v && debugfs -w -R \"ea_set -f $d/v /hx user.blockattr\" $IMG"
+          " && debugfs -w -R \"write $d/hx.src hx2\" $IMG && debugfs -w -R 'ea_set /hx2 user.inode2 small2' $IMG")
     ext("ext3-host", "host", POP + " && mkfs.ext3 -q -F -d $d $IMG" + HX + " && rm -rf $d",
         check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
         " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux"
         " && ! debugfs -R 'ea_get /hx user.inode' $IMG 2>/dev/null | grep -q small"
-        " && [ $(debugfs -R 'ea_get -V /hx user.blockattr' $IMG 2>/dev/null | wc -c) -ge 300 ]")
+        " && [ $(debugfs -R 'ea_get -V /hx user.blockattr' $IMG 2>/dev/null | wc -c) -ge 300 ]"
+        " && debugfs -R 'ea_get -V /hx2 user.inode2' $IMG 2>/dev/null | grep -qx small2")
     ext("ext3-journal", "journal",
         "mkfs.ext3 -q -F $IMG && d=$(mktemp -d) && echo original-content > $d/o"
         " && debugfs -w -R \"write $d/o victim\" $IMG && b=$(debugfs -R 'bmap victim 0' $IMG)"

@@ -26,6 +26,25 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/xattr-file", argv[1]);
     snprintf(keep, sizeof keep, "%s/xattr-keep", argv[1]);
     char buf[4096];
+    if (argc > 2 && !strcmp(argv[2], "enospc")) {
+        // Disk full: moving hx2's in-inode attribute to a block fails, and
+        // the original must survive.
+        char hx[512];
+        snprintf(hx, sizeof hx, "%s/hx2", argv[1]);
+        CHECK(getxattr(hx, "user.inode2", buf, sizeof buf) == 6 && !memcmp(buf, "small2", 6));
+        // Keep the inode cached and force a write-back after the failure.
+        int hfd = open(hx, O_RDONLY);
+        CHECK(hfd >= 0);
+        memset(buf, 'v', 200);
+        CHECK(setxattr(hx, "user.more", buf, 200, 0) == -1 && errno == ENOSPC);
+        CHECK(fgetxattr(hfd, "user.inode2", buf, sizeof buf) == 6 && !memcmp(buf, "small2", 6));
+        CHECK(fchmod(hfd, 0640) == 0);
+        close(hfd);
+        CHECK(getxattr(hx, "user.inode2", buf, sizeof buf) == 6 && !memcmp(buf, "small2", 6));
+        CHECK(getxattr(hx, "user.more", buf, sizeof buf) == -1 && errno == ENODATA);
+        printf("TEST PASS xattr-enospc\n");
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "host")) {
         // Made by host debugfs: user.inode in the inode body, user.blockattr in a block.
         char hx[512];
