@@ -1,4 +1,4 @@
-//! Serial console TTY with a Linux-compatible line discipline.
+//! TTYs (serial console, pty slaves) with a Linux-compatible line discipline.
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -9,8 +9,9 @@ use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
 use crate::task::{Process, current};
 use crate::uaccess;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // c_iflag
 const ICRNL: u32 = 0o400;
@@ -123,9 +124,26 @@ struct State {
     pgrp: u32,
 }
 
+/// Pseudo-terminal state; the master side reads `out` and writes input.
+pub struct Pty {
+    pub index: u32,
+    /// Slave output (after OPOST) waiting for the master.
+    pub out: SpinLock<VecDeque<u8>>,
+    pub locked: AtomicBool,
+    pub master_open: AtomicBool,
+    pub slaves: AtomicUsize,
+    pub slave_opened: AtomicBool,
+    pub uid: u32,
+}
+
+/// Queue limit for pty output and input.
+pub const PTY_CAP: usize = 64 * 1024;
+
 pub struct Tty {
     st: SpinLock<State>,
-    wq: WaitQueue,
+    /// Woken on any state change (input, output, open/close).
+    pub wq: WaitQueue,
+    pub pty: Option<Pty>,
 }
 
 pub static CONSOLE: Tty = Tty {
@@ -151,7 +169,65 @@ pub static CONSOLE: Tty = Tty {
         pgrp: 0,
     }),
     wq: WaitQueue::new(),
+    pty: None,
 };
+
+/// Live pseudo-terminals.
+static PTYS: SpinLock<Vec<Weak<Tty>>> = SpinLock::new(Vec::new());
+
+/// Create a pty pair's terminal (index = lowest free, at most 256).
+pub fn new_pty() -> KResult<Arc<Tty>> {
+    let mut v = PTYS.lock();
+    v.retain(|w| w.strong_count() > 0);
+    let used: Vec<u32> = v
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .map(|t| t.pty.as_ref().unwrap().index)
+        .collect();
+    let index = (0..256).find(|i| !used.contains(i)).ok_or(ENOSPC)?;
+    let mut st = State {
+        termios: Termios::default(),
+        rows: 0,
+        cols: 0,
+        ready: VecDeque::new(),
+        line: Vec::new(),
+        eof_pending: 0,
+        lnext: false,
+        last_rx: 0,
+        session: 0,
+        pgrp: 0,
+    };
+    st.termios.ispeed = 38400;
+    st.termios.ospeed = 38400;
+    let t = Arc::new(Tty {
+        st: SpinLock::new(st),
+        wq: WaitQueue::new(),
+        pty: Some(Pty {
+            index,
+            out: SpinLock::new(VecDeque::new()),
+            locked: AtomicBool::new(true),
+            master_open: AtomicBool::new(true),
+            slaves: AtomicUsize::new(0),
+            slave_opened: AtomicBool::new(false),
+            uid: 0,
+        }),
+    });
+    v.push(Arc::downgrade(&t));
+    Ok(t)
+}
+
+/// The live pty with `index` (master still open).
+pub fn pty(index: u32) -> Option<Arc<Tty>> {
+    PTYS.lock().iter().filter_map(|w| w.upgrade()).find(|t| {
+        t.pty
+            .as_ref()
+            .is_some_and(|p| p.index == index && p.master_open.load(Ordering::SeqCst))
+    })
+}
+
+pub fn ptys() -> Vec<Arc<Tty>> {
+    PTYS.lock().iter().filter_map(|w| w.upgrade()).collect()
+}
 
 pub fn init(cmdline: &str) {
     let mut s = CONSOLE.st.lock();
@@ -166,29 +242,42 @@ pub fn init(cmdline: &str) {
     }
 }
 
-fn out_raw(b: &[u8]) {
-    for &c in b {
-        crate::serial::write_byte(c);
-    }
-}
-
-fn out_post(t: &Termios, b: &[u8]) {
-    let post = t.oflag & OPOST != 0;
-    for &c in b {
-        if post && c == b'\n' && t.oflag & ONLCR != 0 {
-            crate::serial::write_byte(b'\r');
+impl Tty {
+    fn out_raw(&self, b: &[u8]) {
+        match &self.pty {
+            Some(p) => p.out.lock().extend(b),
+            None => {
+                for &c in b {
+                    crate::serial::write_byte(c);
+                }
+            }
         }
-        crate::serial::write_byte(c);
     }
-}
 
-fn echo_char(t: &Termios, c: u8) {
-    if c < 0x20 && c != b'\n' && c != b'\t' && t.lflag & ECHOCTL != 0 {
-        out_raw(&[b'^', c + 0x40]);
-    } else if c == 0x7f && t.lflag & ECHOCTL != 0 {
-        out_raw(b"^?");
-    } else {
-        out_post(t, &[c]);
+    fn out_post(&self, t: &Termios, b: &[u8]) {
+        let post = t.oflag & OPOST != 0;
+        if post && t.oflag & ONLCR != 0 && b.contains(&b'\n') {
+            let mut v = Vec::with_capacity(b.len() + 8);
+            for &c in b {
+                if c == b'\n' {
+                    v.push(b'\r');
+                }
+                v.push(c);
+            }
+            self.out_raw(&v);
+        } else {
+            self.out_raw(b);
+        }
+    }
+
+    fn echo_char(&self, t: &Termios, c: u8) {
+        if c < 0x20 && c != b'\n' && c != b'\t' && t.lflag & ECHOCTL != 0 {
+            self.out_raw(&[b'^', c + 0x40]);
+        } else if c == 0x7f && t.lflag & ECHOCTL != 0 {
+            self.out_raw(b"^?");
+        } else {
+            self.out_post(t, &[c]);
+        }
     }
 }
 
@@ -199,112 +288,166 @@ fn signal_pgrp(pgrp: u32, sig: u32) {
 }
 
 /// Feed one received byte through the line discipline (interrupt context).
-pub fn serial_input(mut c: u8) {
-    let mut sig = None;
-    {
-        let mut s = CONSOLE.st.lock();
-        s.last_rx = crate::arch::time::monotonic_ns();
-        let t = s.termios;
-        if t.iflag & ISTRIP != 0 {
-            c &= 0x7f;
-        }
-        if c == b'\r' {
-            if t.iflag & IGNCR != 0 {
-                return;
-            }
-            if t.iflag & ICRNL != 0 {
-                c = b'\n';
-            }
-        } else if c == b'\n' && t.iflag & INLCR != 0 {
-            c = b'\r';
-        }
-        let lnext = core::mem::take(&mut s.lnext);
-        if !lnext && t.lflag & ISIG != 0 {
-            let s_ = if c == t.cc[VINTR] && c != 0 {
-                Some(SIGINT)
-            } else if c == t.cc[VQUIT] && c != 0 {
-                Some(SIGQUIT)
-            } else if c == t.cc[VSUSP] && c != 0 {
-                Some(SIGTSTP)
-            } else {
-                None
-            };
-            if let Some(sg) = s_ {
-                if t.lflag & NOFLSH == 0 {
-                    s.ready.clear();
-                    s.line.clear();
-                    s.eof_pending = 0;
-                }
-                if t.lflag & ECHO != 0 {
-                    echo_char(&t, c);
-                }
-                sig = Some((s.pgrp, sg));
-            }
-        }
-        if sig.is_none() {
-            if t.lflag & ICANON != 0 {
-                if !lnext && t.lflag & IEXTEN != 0 && c == t.cc[VLNEXT] && c != 0 {
-                    s.lnext = true;
-                } else if !lnext && c == t.cc[VERASE] && c != 0 || !lnext && c == 0x08 {
-                    if s.line.pop().is_some() && t.lflag & ECHO != 0 && t.lflag & ECHOE != 0 {
-                        out_raw(b"\x08 \x08");
-                    }
-                } else if !lnext && c == t.cc[VWERASE] && c != 0 && t.lflag & IEXTEN != 0 {
-                    while s.line.last() == Some(&b' ') {
-                        s.line.pop();
-                        if t.lflag & ECHO != 0 {
-                            out_raw(b"\x08 \x08");
-                        }
-                    }
-                    while s.line.last().is_some_and(|&x| x != b' ') {
-                        s.line.pop();
-                        if t.lflag & ECHO != 0 {
-                            out_raw(b"\x08 \x08");
-                        }
-                    }
-                } else if !lnext && c == t.cc[VKILL] && c != 0 {
-                    while s.line.pop().is_some() {
-                        if t.lflag & ECHO != 0 && t.lflag & ECHOKE != 0 {
-                            out_raw(b"\x08 \x08");
-                        }
-                    }
-                } else if !lnext && c == t.cc[VEOF] && c != 0 {
-                    let l = core::mem::take(&mut s.line);
-                    if l.is_empty() {
-                        s.eof_pending += 1;
-                    }
-                    s.ready.extend(l);
-                } else {
-                    let eol =
-                        c == b'\n' || (!lnext && c != 0 && (c == t.cc[VEOL] || c == t.cc[VEOL2]));
-                    s.line.push(c);
-                    if t.lflag & ECHO != 0 || (c == b'\n' && t.lflag & ECHONL != 0) {
-                        echo_char(&t, c);
-                    }
-                    if eol {
-                        let l = core::mem::take(&mut s.line);
-                        s.ready.extend(l);
-                    }
-                }
-            } else {
-                s.ready.push_back(c);
-                if t.lflag & ECHO != 0 {
-                    echo_char(&t, c);
-                }
-            }
-        }
-    }
-    if let Some((pgrp, sg)) = sig {
-        signal_pgrp(pgrp, sg);
-    }
-    CONSOLE.wq.wake_all();
-    poll_wake();
+pub fn serial_input(c: u8) {
+    CONSOLE.input(c);
 }
 
 impl Tty {
-    fn readable(&self) -> bool {
+    /// Feed one input byte through the line discipline.
+    pub fn input(&self, mut c: u8) {
+        let mut sig = None;
+        {
+            let mut s = self.st.lock();
+            s.last_rx = crate::arch::time::monotonic_ns();
+            let t = s.termios;
+            if t.iflag & ISTRIP != 0 {
+                c &= 0x7f;
+            }
+            if c == b'\r' {
+                if t.iflag & IGNCR != 0 {
+                    return;
+                }
+                if t.iflag & ICRNL != 0 {
+                    c = b'\n';
+                }
+            } else if c == b'\n' && t.iflag & INLCR != 0 {
+                c = b'\r';
+            }
+            let lnext = core::mem::take(&mut s.lnext);
+            if !lnext && t.lflag & ISIG != 0 {
+                let s_ = if c == t.cc[VINTR] && c != 0 {
+                    Some(SIGINT)
+                } else if c == t.cc[VQUIT] && c != 0 {
+                    Some(SIGQUIT)
+                } else if c == t.cc[VSUSP] && c != 0 {
+                    Some(SIGTSTP)
+                } else {
+                    None
+                };
+                if let Some(sg) = s_ {
+                    if t.lflag & NOFLSH == 0 {
+                        s.ready.clear();
+                        s.line.clear();
+                        s.eof_pending = 0;
+                    }
+                    if t.lflag & ECHO != 0 {
+                        self.echo_char(&t, c);
+                    }
+                    sig = Some((s.pgrp, sg));
+                }
+            }
+            if sig.is_none() {
+                if t.lflag & ICANON != 0 {
+                    if !lnext && t.lflag & IEXTEN != 0 && c == t.cc[VLNEXT] && c != 0 {
+                        s.lnext = true;
+                    } else if !lnext && c == t.cc[VERASE] && c != 0 || !lnext && c == 0x08 {
+                        if s.line.pop().is_some() && t.lflag & ECHO != 0 && t.lflag & ECHOE != 0 {
+                            self.out_raw(b"\x08 \x08");
+                        }
+                    } else if !lnext && c == t.cc[VWERASE] && c != 0 && t.lflag & IEXTEN != 0 {
+                        while s.line.last() == Some(&b' ') {
+                            s.line.pop();
+                            if t.lflag & ECHO != 0 {
+                                self.out_raw(b"\x08 \x08");
+                            }
+                        }
+                        while s.line.last().is_some_and(|&x| x != b' ') {
+                            s.line.pop();
+                            if t.lflag & ECHO != 0 {
+                                self.out_raw(b"\x08 \x08");
+                            }
+                        }
+                    } else if !lnext && c == t.cc[VKILL] && c != 0 {
+                        while s.line.pop().is_some() {
+                            if t.lflag & ECHO != 0 && t.lflag & ECHOKE != 0 {
+                                self.out_raw(b"\x08 \x08");
+                            }
+                        }
+                    } else if !lnext && c == t.cc[VEOF] && c != 0 {
+                        let l = core::mem::take(&mut s.line);
+                        if l.is_empty() {
+                            s.eof_pending += 1;
+                        }
+                        s.ready.extend(l);
+                    } else {
+                        let eol = c == b'\n'
+                            || (!lnext && c != 0 && (c == t.cc[VEOL] || c == t.cc[VEOL2]));
+                        s.line.push(c);
+                        if t.lflag & ECHO != 0 || (c == b'\n' && t.lflag & ECHONL != 0) {
+                            self.echo_char(&t, c);
+                        }
+                        if eol {
+                            let l = core::mem::take(&mut s.line);
+                            s.ready.extend(l);
+                        }
+                    }
+                } else {
+                    s.ready.push_back(c);
+                    if t.lflag & ECHO != 0 {
+                        self.echo_char(&t, c);
+                    }
+                }
+            }
+        }
+        if let Some((pgrp, sg)) = sig {
+            signal_pgrp(pgrp, sg);
+        }
+        self.wq.wake_all();
+        poll_wake();
+    }
+}
+
+impl Tty {
+    pub fn readable(&self) -> bool {
         let s = self.st.lock();
-        !s.ready.is_empty() || s.eof_pending > 0
+        !s.ready.is_empty() || s.eof_pending > 0 || self.hung_up()
+    }
+
+    /// Pty slave whose master has closed.
+    pub fn hung_up(&self) -> bool {
+        self.pty
+            .as_ref()
+            .is_some_and(|p| !p.master_open.load(Ordering::SeqCst))
+    }
+
+    /// Bytes queued for reading (FIONREAD) and whether input has room.
+    pub fn input_room(&self) -> bool {
+        self.st.lock().ready.len() < PTY_CAP
+    }
+
+    pub fn set_winsize(&self, r: u16, c: u16) {
+        let pg = {
+            let mut s = self.st.lock();
+            let changed = s.rows != r || s.cols != c;
+            s.rows = r;
+            s.cols = c;
+            if changed { s.pgrp } else { 0 }
+        };
+        signal_pgrp(pg, SIGWINCH);
+    }
+
+    pub fn session(&self) -> u32 {
+        self.st.lock().session
+    }
+
+    /// Master closed (or vhangup): SIGHUP+SIGCONT to the session leader and
+    /// foreground group, which lose the terminal.
+    pub fn hangup(&self) {
+        let (sid, pg) = {
+            let mut s = self.st.lock();
+            let r = (s.session, s.pgrp);
+            s.session = 0;
+            s.pgrp = 0;
+            r
+        };
+        for target in [pg as i32, sid as i32] {
+            if target > 0 {
+                let _ = kill_pid(-target, SIGHUP);
+                let _ = kill_pid(-target, SIGCONT);
+            }
+        }
+        self.wq.wake_all();
+        poll_wake();
     }
 
     /// Job control check for background processes.
@@ -366,6 +509,9 @@ impl Tty {
             };
             let r = wait_event(&[&self.wq], deadline, true, || {
                 let mut s = self.st.lock();
+                if s.ready.is_empty() && s.eof_pending == 0 && self.hung_up() {
+                    return Some(Some(Ok(0)));
+                }
                 if canon {
                     if s.ready.is_empty() {
                         if s.eof_pending > 0 {
@@ -416,7 +562,14 @@ impl Tty {
                 }
             });
             match r {
-                Ok(Some(v)) => return v,
+                Ok(Some(v)) => {
+                    if self.pty.is_some() {
+                        // Room for the master's blocked writes.
+                        self.wq.wake_all();
+                        poll_wake();
+                    }
+                    return v;
+                }
                 Ok(None) => continue,
                 Err(WaitError::TimedOut) => continue, // re-evaluate with the new time
                 Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
@@ -424,14 +577,42 @@ impl Tty {
         }
     }
 
-    fn write(&self, buf: &[u8]) -> KResult<usize> {
+    pub fn write(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
         self.job_check(SIGTTOU)?;
-        let t = self.st.lock().termios;
-        out_post(&t, buf);
-        Ok(buf.len())
+        let Some(p) = &self.pty else {
+            let t = self.st.lock().termios;
+            self.out_post(&t, buf);
+            return Ok(buf.len());
+        };
+        let mut done = 0;
+        while done < buf.len() {
+            if self.hung_up() {
+                return if done > 0 { Ok(done) } else { Err(EIO) };
+            }
+            let room = PTY_CAP.saturating_sub(p.out.lock().len());
+            if room == 0 {
+                if done > 0 || nonblock {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                let r = wait_event(&[&self.wq], None, true, || {
+                    (p.out.lock().len() < PTY_CAP || self.hung_up()).then_some(())
+                });
+                if r.is_err() {
+                    return Err(ERESTARTSYS);
+                }
+                continue;
+            }
+            let n = room.min(buf.len() - done);
+            let t = self.st.lock().termios;
+            self.out_post(&t, &buf[done..done + n]);
+            done += n;
+            self.wq.wake_all();
+            poll_wake();
+        }
+        Ok(done)
     }
 
-    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+    pub fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
         let p = current().process.clone();
         match cmd {
             0x5401 | 0x802c542a => {
@@ -467,13 +648,7 @@ impl Tty {
             }
             0x5414 => {
                 let [r, c, _, _]: [u16; 4] = uaccess::read(arg)?;
-                let pg = {
-                    let mut s = self.st.lock();
-                    s.rows = r;
-                    s.cols = c;
-                    s.pgrp
-                };
-                signal_pgrp(pg, SIGWINCH);
+                self.set_winsize(r, c);
                 Ok(0)
             }
             0x540f => {
@@ -512,8 +687,17 @@ impl Tty {
             }
             0x540e => {
                 // TIOCSCTTY
-                let mut s = self.st.lock();
                 if p.sid() != p.pid {
+                    return Err(EPERM);
+                }
+                if self.st.lock().session == p.sid() {
+                    return Ok(0);
+                }
+                if self.pty.is_some() && ctty(p.sid()).is_some() {
+                    return Err(EPERM);
+                }
+                let mut s = self.st.lock();
+                if self.pty.is_some() && s.session != 0 && arg != 1 {
                     return Err(EPERM);
                 }
                 s.session = p.sid();
@@ -561,18 +745,82 @@ impl Tty {
                 Ok(0)
             }
             0x5437 | 0x5432 => Err(EINVAL), // TIOCVHANGUP, TIOCGLCKTRMIOS
-            0x5430 => Err(ENOTTY),          // TIOCGPTN: not a pty
             _ => Err(ENOTTY),
         }
     }
 }
 
-/// File node for the serial console (/dev/console, /dev/ttyS0, /dev/tty).
-pub struct ConsoleNode {
+/// A terminal: the serial console or a pty.
+#[derive(Clone)]
+pub enum TtyRef {
+    Console,
+    Pty(Arc<Tty>),
+}
+
+impl TtyRef {
+    pub fn get(&self) -> &Tty {
+        match self {
+            TtyRef::Console => &CONSOLE,
+            TtyRef::Pty(t) => t,
+        }
+    }
+}
+
+/// The controlling terminal of session `sid`.
+pub fn ctty(sid: u32) -> Option<TtyRef> {
+    if sid == 0 {
+        return None;
+    }
+    if CONSOLE.session() == sid {
+        return Some(TtyRef::Console);
+    }
+    ptys()
+        .into_iter()
+        .find(|t| t.session() == sid)
+        .map(TtyRef::Pty)
+}
+
+/// tty_nr for /proc/PID/stat (0: none).
+pub fn ctty_nr(sid: u32) -> u32 {
+    match ctty(sid) {
+        Some(TtyRef::Console) => 0x501,
+        Some(TtyRef::Pty(t)) => (136 << 8) | t.pty.as_ref().unwrap().index,
+        None => 0,
+    }
+}
+
+/// File node for a terminal's tty side (/dev/console, /dev/ttyS0, /dev/tty, /dev/pts/N).
+pub struct TtyNode {
+    tty: TtyRef,
     inode: Arc<dyn Node>,
 }
 
-impl Node for ConsoleNode {
+impl TtyNode {
+    pub fn new(tty: TtyRef, inode: Arc<dyn Node>) -> Arc<TtyNode> {
+        if let TtyRef::Pty(t) = &tty {
+            let p = t.pty.as_ref().unwrap();
+            p.slaves.fetch_add(1, Ordering::SeqCst);
+            p.slave_opened.store(true, Ordering::SeqCst);
+        }
+        Arc::new(TtyNode { tty, inode })
+    }
+}
+
+impl Drop for TtyNode {
+    fn drop(&mut self) {
+        if let TtyRef::Pty(t) = &self.tty {
+            t.pty
+                .as_ref()
+                .unwrap()
+                .slaves
+                .fetch_sub(1, Ordering::SeqCst);
+            t.wq.wake_all();
+            poll_wake();
+        }
+    }
+}
+
+impl Node for TtyNode {
     fn stat(&self) -> Stat {
         self.inode.stat()
     }
@@ -583,23 +831,56 @@ impl Node for ConsoleNode {
         true
     }
     fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
-        CONSOLE.read(buf, nb)
+        self.tty.get().read(buf, nb)
     }
-    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        CONSOLE.write(buf)
+    fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        self.tty.get().write(buf, nb)
     }
     fn poll(&self) -> u16 {
-        let mut m = POLLOUT;
-        if CONSOLE.readable() {
+        let t = self.tty.get();
+        let mut m = 0;
+        if t.readable() {
             m |= POLLIN;
+        }
+        match &t.pty {
+            None => m |= POLLOUT,
+            Some(p) => {
+                if t.hung_up() {
+                    m |= POLLHUP;
+                } else if p.out.lock().len() < PTY_CAP {
+                    m |= POLLOUT;
+                }
+            }
         }
         m
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
-        CONSOLE.ioctl(cmd, arg)
+        let t = self.tty.get();
+        if t.hung_up() && cmd != 0x5401 && cmd != 0x5413 {
+            return Err(EIO);
+        }
+        match cmd {
+            0x5430 if t.pty.is_none() => Err(ENOTTY), // TIOCGPTN
+            _ => t.ioctl(cmd, arg),
+        }
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+impl Tty {
+    /// Open of the tty side: a session leader without a terminal acquires it.
+    fn acquire_on_open(&self, flags: u32) {
+        let p = &current().process;
+        if flags & crate::fd::O_NOCTTY != 0 || p.sid() != p.pid || ctty(p.sid()).is_some() {
+            return;
+        }
+        let mut s = self.st.lock();
+        if s.session == 0 {
+            s.session = p.sid();
+            s.pgrp = p.pgid();
+        }
     }
 }
 
@@ -607,21 +888,22 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
     match rdev {
         0x500 => {
             // /dev/tty: the controlling terminal.
-            let p = &current().process;
-            if CONSOLE.st.lock().session != p.sid() {
-                return Err(ENXIO);
-            }
-            Ok(Arc::new(ConsoleNode { inode }))
+            let t = ctty(current().process.sid()).ok_or(ENXIO)?;
+            Ok(TtyNode::new(t, inode))
         }
         0x501 | 0x440 => {
-            let p = &current().process;
-            let mut s = CONSOLE.st.lock();
-            // A session leader without a terminal acquires it.
-            if flags & crate::fd::O_NOCTTY == 0 && s.session == 0 && p.sid() == p.pid {
-                s.session = p.sid();
-                s.pgrp = p.pgid();
+            CONSOLE.acquire_on_open(flags);
+            Ok(TtyNode::new(TtyRef::Console, inode))
+        }
+        0x502 => crate::pty::open_master(inode),
+        r if (136..144).contains(&(r >> 8)) => {
+            let idx = (((r >> 8) - 136) << 8 | (r & 0xff)) as u32;
+            let t = pty(idx).ok_or(EIO)?;
+            if t.pty.as_ref().unwrap().locked.load(Ordering::SeqCst) {
+                return Err(EIO);
             }
-            Ok(Arc::new(ConsoleNode { inode }))
+            t.acquire_on_open(flags);
+            Ok(TtyNode::new(TtyRef::Pty(t), inode))
         }
         _ => Err(ENXIO),
     }
@@ -633,13 +915,18 @@ pub fn console_session() -> u32 {
 }
 
 pub fn process_exited(p: &Arc<Process>) {
-    let mut s = CONSOLE.st.lock();
-    if s.session == p.pid {
-        let pg = s.pgrp;
-        s.session = 0;
-        s.pgrp = 0;
-        drop(s);
-        signal_pgrp(pg, SIGHUP);
+    let mut all: Vec<TtyRef> = ptys().into_iter().map(TtyRef::Pty).collect();
+    all.push(TtyRef::Console);
+    for t in all {
+        let mut s = t.get().st.lock();
+        if s.session == p.pid {
+            let pg = s.pgrp;
+            s.session = 0;
+            s.pgrp = 0;
+            drop(s);
+            signal_pgrp(pg, SIGHUP);
+            signal_pgrp(pg, SIGCONT);
+        }
     }
 }
 

@@ -1014,6 +1014,28 @@ pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     Ok(0)
 }
 
+pub fn sys_signalfd4(fd: i32, mask: u64, size: u64, flags: u32) -> KResult<u64> {
+    use crate::signalfd::SignalFd;
+    if size != 8 || flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let m: u64 = uaccess::read(mask)?;
+    if fd != -1 {
+        let f = file(fd)?;
+        let s = f.node.as_any().downcast_ref::<SignalFd>().ok_or(EINVAL)?;
+        s.set_mask(m);
+        return Ok(fd as u64);
+    }
+    install_fd(
+        File::new(
+            SignalFd::new(m),
+            O_RDWR | (flags & O_NONBLOCK),
+            String::new(),
+        ),
+        flags & O_CLOEXEC != 0,
+    )
+}
+
 pub fn sys_eventfd2(init: u64, flags: u32) -> KResult<u64> {
     if flags & !(1 | O_NONBLOCK | O_CLOEXEC) != 0 {
         return Err(EINVAL);

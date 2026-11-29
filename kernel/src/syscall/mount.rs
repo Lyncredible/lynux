@@ -87,6 +87,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
             (r, dev)
         }
         "proc" => (crate::fs::procfs::root(), 0),
+        "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
         _ => return Err(ENODEV),
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());

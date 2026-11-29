@@ -254,11 +254,7 @@ fn pid_stat(p: &Arc<Process>) -> String {
         .map(|t| t.inner.lock().comm.clone())
         .unwrap_or_default();
     let ppid = p.parent().map(|x| x.pid).unwrap_or(0);
-    let tty = if crate::tty::console_session() == p.sid() {
-        0x501
-    } else {
-        0
-    };
+    let tty = crate::tty::ctty_nr(p.sid());
     format!(
         "{} ({}) {} {} {} {} {} -1 4194560 0 0 0 0 0 0 0 0 20 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         p.pid,

@@ -310,6 +310,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         293 => sys_pipe2(a[0], a[1] as u32),
         284 => sys_eventfd2(a[0], 0),
         290 => sys_eventfd2(a[0], a[1] as u32),
+        282 => sys_signalfd4(a[0] as i32, a[1], a[2], 0),
+        289 => sys_signalfd4(a[0] as i32, a[1], a[2], a[3] as u32),
         295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
         296 => sys_writev(i(a[0]), a[1], a[2], Some(a[3] as i64)),
         302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),

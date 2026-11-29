@@ -5,4 +5,4 @@
 - [x] SCM_RIGHTS (fds in flight, MSG_CMSG_CLOEXEC, MSG_CTRUNC), SO_PASSCRED/SCM_CREDENTIALS, SO_PEERCRED, MSG_PEEK/TRUNC/WAITALL, shutdown.
 - [x] Process-shared futexes in MAP_SHARED memory keyed by physical page (sem_open/pshared semaphores across processes).
 - [x] Tests: `unix` (C; same assertions pass on host Linux), `unix-py` (multiprocessing fork/spawn/forkserver, send_fds, socketserver, asyncio).
-- [ ] tmux (needs task 15 PTYs).
+- [x] tmux (task 15).
