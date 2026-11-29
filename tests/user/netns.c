@@ -147,6 +147,7 @@ int main(void) {
     int pl = un_listen("/tmp/netns.sock");
     CHECK(pl >= 0);
     int home = open("/proc/self/ns/net", O_RDONLY);
+    int pre = socket(AF_UNIX, SOCK_STREAM, 0); // connected after unshare
 
     CHECK(unshare(CLONE_NEWNET) == 0);
     struct stat hs, ns;
@@ -175,6 +176,16 @@ int main(void) {
     int pc = un_connect("/tmp/netns.sock");
     CHECK(pc >= 0);
     close(pc);
+    CHECK(accept(pl, 0, 0) >= 0);
+    // A socket made before unshare stays in the old namespace, and so does
+    // the peer its connect creates: lo is up there.
+    socklen_t pl_len;
+    struct sockaddr_un pa = un("/tmp/netns.sock", &pl_len);
+    CHECK(connect(pre, (void *)&pa, pl_len) == 0);
+    int pacc = accept(pl, 0, 0);
+    CHECK(pacc >= 0);
+    CHECK(ifreq(pacc, SIOCGIFFLAGS, "lo", &r) == 0 && (r.ifr_flags & IFF_UP));
+    CHECK(ifreq(pre, SIOCGIFFLAGS, "lo", &r) == 0 && (r.ifr_flags & IFF_UP));
 
     // Bring lo up: 127.0.0.1 works, and the port is free here.
     CHECK(ifreq(s2, SIOCGIFFLAGS, "lo", &r) == 0);

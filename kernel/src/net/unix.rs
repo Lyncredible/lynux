@@ -130,6 +130,11 @@ fn wait<T>(qs: &[&WaitQueue], timeo: u64, cond: impl FnMut() -> Option<KResult<T
 
 impl UnixSocket {
     pub fn new(ty: u32) -> Arc<UnixSocket> {
+        Self::new_in(ty, crate::net::current())
+    }
+
+    /// A socket in network namespace `net`.
+    fn new_in(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
             ty,
             rx: Queue::new(),
@@ -147,7 +152,7 @@ impl UnixSocket {
             accept_wq: WaitQueue::new(),
             ino: crate::fs::procfs_ino(),
             me: me.clone(),
-            net: crate::net::current(),
+            net,
         })
     }
 
@@ -359,7 +364,7 @@ impl SocketOps for UnixSocket {
                         return if nonblock { Some(Err(EAGAIN)) } else { None };
                     }
                     // Server-side endpoint, handed out by accept().
-                    let s = UnixSocket::new(self.ty);
+                    let s = UnixSocket::new_in(self.ty, self.net.clone());
                     s.inner.lock().name = dname.clone();
                     backlog.push_back(s.clone());
                     drop(di);
