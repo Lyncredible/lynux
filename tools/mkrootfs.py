@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build a root filesystem from the host's distro binaries.
+
+Usage: mkrootfs.py MANIFEST OUT_DIR [OVERLAY_DIR...]
+
+MANIFEST lines (comments with #):
+  /usr/bin/zsh          a file (symlinks and ELF dependencies follow)
+  cmd:ls                resolved via PATH
+  tree:/usr/share/zsh   a whole directory tree
+  ?...                  optional entry (skipped if missing)
+"""
+import os, shutil, stat, subprocess, sys
+
+out = None
+done = set()
+inodes = {}  # (dev, ino) of host file -> first copy (preserve hard links)
+
+
+def dest(p):
+    """Output path for host path `p`; refuses anything escaping the output tree."""
+    d = os.path.join(out, p.lstrip("/"))
+    parent = os.path.realpath(os.path.dirname(d))
+    root = os.path.realpath(out)
+    if parent != root and not parent.startswith(root + os.sep):
+        sys.exit("refusing to write outside %s: %s" % (out, d))
+    return d
+
+
+def is_elf(p):
+    try:
+        with open(p, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def deps(p):
+    try:
+        r = subprocess.run(["ldd", p], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return []
+    res = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            t = line.split("=>")[1].strip().split(" ")[0]
+            if t.startswith("/"):
+                res.append(t)
+        elif line.startswith("/"):
+            res.append(line.split(" ")[0])
+    return res
+
+
+def add(p):
+    p = os.path.normpath(p)
+    if p in done:
+        return
+    done.add(p)
+    if not os.path.lexists(p):
+        raise FileNotFoundError(p)
+    parent = os.path.dirname(p)
+    rparent = os.path.realpath(parent)
+    if rparent != parent:
+        # Record each symlinked ancestor as a symlink in the image, then place
+        # the entry under its real parent so writes never go through a link.
+        cur = ""
+        for c in parent.strip("/").split("/"):
+            cur += "/" + c
+            if os.path.islink(cur):
+                add(cur)
+        return add(os.path.join(rparent, os.path.basename(p)))
+    os.makedirs(os.path.dirname(dest(os.path.join(parent, "x"))), exist_ok=True)
+    d = dest(p)
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        t = os.readlink(p)
+        if not os.path.lexists(d):
+            os.symlink(t, d)
+        target = t if t.startswith("/") else os.path.join(parent, t)
+        if os.path.lexists(target):
+            add(target)
+        return
+    if stat.S_ISDIR(st.st_mode):
+        os.makedirs(d, exist_ok=True)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    rst = os.stat(p)
+    key = (rst.st_dev, rst.st_ino)
+    if not os.path.exists(d):
+        if key in inodes:
+            os.link(inodes[key], d)
+            return
+        shutil.copy2(p, d)
+        inodes[key] = d
+    if is_elf(p):
+        for dep in deps(p):
+            add(dep)
+
+
+def add_tree(root):
+    add(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for n in dirnames + filenames:
+            add(os.path.join(dirpath, n))
+
+
+def main():
+    global out
+    manifest, out = sys.argv[1], sys.argv[2]
+    overlays = sys.argv[3:]
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    for line in open(manifest):
+        line = line.split("#")[0].strip()
+        if not line:
+            continue
+        optional = line.startswith("?")
+        line = line.lstrip("?")
+        try:
+            if line.startswith("cmd:"):
+                p = shutil.which(line[4:])
+                if not p:
+                    raise FileNotFoundError(line)
+                add(p)
+            elif line.startswith("tree:"):
+                add_tree(line[5:])
+            else:
+                add(line)
+        except FileNotFoundError as e:
+            if not optional:
+                sys.exit("missing: %s" % e)
+    for ov in overlays:
+        for dirpath, dirnames, filenames in os.walk(ov):
+            rel = os.path.relpath(dirpath, ov)
+            os.makedirs(os.path.dirname(dest(os.path.join("/", rel, "x"))), exist_ok=True)
+            for f in filenames:
+                s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
+                if os.path.lexists(d):
+                    os.unlink(d)
+                shutil.copy2(s, d, follow_symlinks=False)
+
+
+if __name__ == "__main__":
+    main()

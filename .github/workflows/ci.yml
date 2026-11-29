@@ -18,7 +18,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 cpio
+          sudo apt-get install -y qemu-system-x86 cpio zsh bash gawk git curl ncurses-bin ca-certificates
       - name: Toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@v2
