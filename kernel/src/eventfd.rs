@@ -1,0 +1,99 @@
+//! eventfd(2).
+use crate::errno::*;
+use crate::fs::*;
+use crate::sync::SpinLock;
+use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use alloc::sync::Arc;
+
+pub const EFD_SEMAPHORE: u32 = 1;
+const MAX: u64 = u64::MAX - 1;
+
+pub struct EventFd {
+    count: SpinLock<u64>,
+    semaphore: bool,
+    wq: WaitQueue,
+    ino: u64,
+}
+
+impl EventFd {
+    pub fn new(init: u64, flags: u32) -> Arc<EventFd> {
+        Arc::new(EventFd {
+            count: SpinLock::new(init),
+            semaphore: flags & EFD_SEMAPHORE != 0,
+            wq: WaitQueue::new(),
+            ino: procfs_ino(),
+        })
+    }
+    fn changed(&self) {
+        self.wq.wake_all();
+        poll_wake();
+    }
+}
+
+fn map(r: Result<KResult<usize>, WaitError>) -> KResult<usize> {
+    match r {
+        Ok(r) => r,
+        Err(_) => Err(ERESTARTSYS),
+    }
+}
+
+impl Node for EventFd {
+    fn stat(&self) -> Stat {
+        Stat {
+            dev: 10,
+            ino: self.ino,
+            mode: 0o600,
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        if buf.len() < 8 {
+            return Err(EINVAL);
+        }
+        let r = map(wait_event(&[&self.wq], None, true, || {
+            let mut c = self.count.lock();
+            if *c == 0 {
+                return if nb { Some(Err(EAGAIN)) } else { None };
+            }
+            let v = if self.semaphore { 1 } else { *c };
+            *c -= v;
+            buf[..8].copy_from_slice(&v.to_le_bytes());
+            Some(Ok(8))
+        }));
+        self.changed();
+        r
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        if buf.len() < 8 {
+            return Err(EINVAL);
+        }
+        let v = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        if v == u64::MAX {
+            return Err(EINVAL);
+        }
+        let r = map(wait_event(&[&self.wq], None, true, || {
+            let mut c = self.count.lock();
+            if MAX - *c < v {
+                return if nb { Some(Err(EAGAIN)) } else { None };
+            }
+            *c += v;
+            Some(Ok(8))
+        }));
+        self.changed();
+        r
+    }
+    fn poll(&self) -> u16 {
+        let c = *self.count.lock();
+        (if c > 0 { POLLIN } else { 0 }) | if c < MAX { POLLOUT } else { 0 }
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

@@ -1020,6 +1020,21 @@ pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     Ok(0)
 }
 
+pub fn sys_eventfd2(init: u64, flags: u32) -> KResult<u64> {
+    if flags & !(1 | O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let node = crate::eventfd::EventFd::new(init as u32 as u64, flags);
+    install_fd(
+        File::new(
+            node,
+            O_RDWR | (flags & O_NONBLOCK),
+            "anon_inode:[eventfd]".into(),
+        ),
+        flags & O_CLOEXEC != 0,
+    )
+}
+
 pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     let n = uaccess::read_cstr(name, 249)?;
     let node: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();

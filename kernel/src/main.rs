@@ -16,6 +16,7 @@ pub mod arch;
 pub mod console;
 pub mod dev;
 pub mod errno;
+pub mod eventfd;
 pub mod exec;
 pub mod fd;
 pub mod fs;
