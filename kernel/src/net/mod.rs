@@ -1,0 +1,146 @@
+//! Networking: virtio-net + smoltcp, polled from the timer tick.
+pub mod socket;
+pub mod unix;
+pub mod virtio;
+
+use crate::sync::SpinLock;
+use crate::task::wait::{WaitQueue, poll_wake};
+use alloc::vec::Vec;
+use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
+
+pub struct Stack {
+    pub iface: Interface,
+    pub dev: virtio::VirtioNet,
+    pub sockets: SocketSet<'static>,
+    /// Closed-by-user TCP sockets finishing their shutdown.
+    orphans: Vec<SocketHandle>,
+}
+
+pub static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
+/// Woken whenever socket state may have changed.
+pub static NET_WQ: WaitQueue = WaitQueue::new();
+static UP: AtomicBool = AtomicBool::new(false);
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+
+fn now() -> Instant {
+    Instant::from_micros((crate::arch::time::monotonic_ns() / 1000) as i64)
+}
+
+pub fn ephemeral_port() -> u16 {
+    if NEXT_PORT.load(Ordering::Relaxed) == 0 {
+        let mut b = [0u8; 2];
+        crate::dev::fill_random(&mut b);
+        let _ = NEXT_PORT.compare_exchange(
+            0,
+            49152 + u16::from_le_bytes(b) % 8192,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+    let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    if p >= 65000 {
+        NEXT_PORT.store(49152, Ordering::Relaxed);
+    }
+    p
+}
+
+pub fn init() {
+    let Some(mut dev) = virtio::VirtioNet::probe() else {
+        crate::kprintln!("net: no virtio-net device");
+        return;
+    };
+    let mut seed = [0u8; 8];
+    crate::dev::fill_random(&mut seed);
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac)));
+    cfg.random_seed = u64::from_le_bytes(seed);
+    let mut iface = Interface::new(cfg, &mut dev, now());
+    iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
+    });
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Addr::new(10, 0, 2, 2))
+        .unwrap();
+    *STACK.lock() = Some(Stack {
+        iface,
+        dev,
+        sockets: SocketSet::new(Vec::new()),
+        orphans: Vec::new(),
+    });
+    UP.store(true, Ordering::Release);
+    crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
+}
+
+pub fn is_up() -> bool {
+    UP.load(Ordering::Acquire)
+}
+
+impl Stack {
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        for _ in 0..16 {
+            match self.iface.poll(now(), &mut self.dev, &mut self.sockets) {
+                PollResult::SocketStateChanged => changed = true,
+                PollResult::None => break,
+            }
+        }
+        // Reap orphaned sockets once fully closed.
+        let socks = &mut self.sockets;
+        self.orphans.retain(|&h| {
+            let s = socks.get::<smoltcp::socket::tcp::Socket>(h);
+            if matches!(
+                s.state(),
+                smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait
+            ) {
+                socks.remove(h);
+                false
+            } else {
+                true
+            }
+        });
+        changed
+    }
+}
+
+/// Run `f` on the stack, then push any resulting packets out.
+pub fn with<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
+    let (r, changed) = {
+        let mut g = STACK.lock();
+        let s = g.as_mut().expect("network not initialized");
+        let r = f(s);
+        (r, s.poll())
+    };
+    if changed {
+        wake();
+    }
+    r
+}
+
+pub fn orphan(h: SocketHandle) {
+    with(|s| s.orphans.push(h));
+}
+
+fn wake() {
+    NET_WQ.wake_all();
+    poll_wake();
+}
+
+/// Timer-tick poll (interrupt context).
+pub fn tick() {
+    if !is_up() {
+        return;
+    }
+    let changed = match STACK.try_lock() {
+        Some(mut g) => g.as_mut().is_some_and(|s| s.poll()),
+        None => false,
+    };
+    if changed {
+        wake();
+    }
+}

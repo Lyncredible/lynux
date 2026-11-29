@@ -308,7 +308,7 @@ pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     do_write(&f, buf, len, Some(off))
 }
 
-fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
+pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     if cnt > 1024 {
         return Err(EINVAL);
     }
@@ -328,6 +328,10 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> 
     for (b, l) in iovecs(iov, cnt)? {
         if l == 0 {
             continue;
+        }
+        // Streams: don't block for later iovecs once some data was read.
+        if total > 0 && f.node.is_stream() && f.node.poll() & crate::fs::POLLIN == 0 {
+            break;
         }
         let n = do_read(&f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64))?;
         total += n;

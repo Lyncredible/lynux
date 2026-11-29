@@ -2,6 +2,13 @@
 pub mod cpio;
 pub mod path;
 pub mod procfs;
+
+static ANON_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Inode number for an anonymous object (socket, ...).
+pub fn procfs_ino() -> u64 {
+    ANON_INO.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 pub mod tmpfs;
 
 use crate::errno::*;
@@ -189,6 +196,10 @@ pub trait Node: Send + Sync {
     }
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
+    }
+    /// Socket operations, for socket nodes.
+    fn as_socket(&self) -> Option<&dyn crate::net::socket::SocketOps> {
+        None
     }
     /// "Magic" symlinks (/proc/PID/fd/N) resolve directly to an object.
     fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {

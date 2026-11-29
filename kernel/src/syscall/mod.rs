@@ -3,6 +3,7 @@ pub mod fs;
 pub mod futex;
 pub mod misc;
 pub mod mm;
+pub mod net;
 pub mod proc;
 pub mod sig;
 pub mod time;
@@ -153,6 +154,24 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         20 => sys_writev(i(a[0]), a[1], a[2], None),
         21 => sys_faccessat(AT_FDCWD, a[0], a[1] as u32, 0),
         22 => sys_pipe2(a[0], 0),
+        41 => net::sys_socket(a[0] as u32, a[1] as u32, a[2] as u32),
+        42 => net::sys_connect(i(a[0]), a[1], a[2] as u32),
+        43 => net::sys_accept4(i(a[0]), a[1], a[2], 0),
+        44 => net::sys_sendto(i(a[0]), a[1], a[2], a[3] as u32, a[4], a[5] as u32),
+        45 => net::sys_recvfrom(i(a[0]), a[1], a[2], a[3] as u32, a[4], a[5]),
+        46 => net::sys_sendmsg(i(a[0]), a[1], a[2] as u32),
+        47 => net::sys_recvmsg(i(a[0]), a[1], a[2] as u32),
+        48 => net::sys_shutdown(i(a[0]), a[1] as u32),
+        49 => net::sys_bind(i(a[0]), a[1], a[2] as u32),
+        50 => net::sys_listen(i(a[0]), a[1] as i32),
+        51 => net::sys_getsockname(i(a[0]), a[1], a[2]),
+        52 => net::sys_getpeername(i(a[0]), a[1], a[2]),
+        53 => net::sys_socketpair(a[0] as u32, a[1] as u32, a[2] as u32, a[3]),
+        54 => net::sys_setsockopt(i(a[0]), a[1] as i32, a[2] as i32, a[3], a[4] as u32),
+        55 => net::sys_getsockopt(i(a[0]), a[1] as i32, a[2] as i32, a[3], a[4]),
+        288 => net::sys_accept4(i(a[0]), a[1], a[2], a[3] as u32),
+        299 => net::sys_recvmmsg(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
+        307 => net::sys_sendmmsg(i(a[0]), a[1], a[2] as u32, a[3] as u32),
         23 => sys_select(i(a[0]), a[1], a[2], a[3], a[4], false),
         24 => {
             crate::task::yield_now();

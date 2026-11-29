@@ -7,6 +7,7 @@ def register(test):
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
+    test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
          initrd="build/rootfs-base.cpio", script=[
              ("# ", "echo hi $((6*7))\r"),

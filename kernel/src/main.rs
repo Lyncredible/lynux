@@ -22,6 +22,8 @@ pub mod fs;
 pub mod init;
 pub mod ktest;
 pub mod mm;
+pub mod net;
+pub mod pci;
 pub mod pipe;
 pub mod pvh;
 pub mod qemu;
@@ -139,6 +141,7 @@ pub fn timer_tick(tf: &mut arch::TrapFrame) {
     if task::has_current() {
         task::tick(ticks);
         task::itimer::tick(arch::time::monotonic_ns());
+        net::tick();
     }
     let _ = tf;
 }
@@ -249,6 +252,7 @@ fn main(boot: BootInfo) -> ! {
             syscall::set_trace(true);
         }
     }
+    net::init();
     tty::init(boot.cmdline);
     init::setup_dev();
     task::init_idle();

@@ -1,0 +1,276 @@
+//! Socket syscalls.
+use super::fs::{file, install_fd, iovecs};
+use crate::errno::*;
+use crate::fd::{File, O_NONBLOCK, O_RDWR};
+use crate::fs::Node;
+use crate::net::socket::*;
+use crate::net::unix::UnixSocket;
+use crate::uaccess;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const SOCK_NONBLOCK: u32 = 0o4000;
+const SOCK_CLOEXEC: u32 = 0o2000000;
+
+fn sock(fd: i32) -> KResult<Arc<File>> {
+    let f = file(fd)?;
+    if f.node.as_socket().is_none() {
+        return Err(ENOTSOCK);
+    }
+    Ok(f)
+}
+
+fn ops(f: &File) -> &dyn SocketOps {
+    f.node.as_socket().unwrap()
+}
+
+fn install(node: Arc<dyn Node>, flags: u32) -> KResult<u64> {
+    let nb = if flags & SOCK_NONBLOCK != 0 {
+        O_NONBLOCK
+    } else {
+        0
+    };
+    install_fd(
+        File::new(node, O_RDWR | nb, String::new()),
+        flags & SOCK_CLOEXEC != 0,
+    )
+}
+
+pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
+    let kind = ty & 0xf;
+    let node: Arc<dyn Node> = match domain as u16 {
+        AF_UNIX => match kind {
+            1 | 2 | 5 => UnixSocket::new(kind),
+            _ => return Err(EPROTONOSUPPORT),
+        },
+        AF_INET => {
+            if !crate::net::is_up() {
+                return Err(EAFNOSUPPORT);
+            }
+            match (kind, proto) {
+                (SOCK_STREAM, 0 | 6) => InetSocket::new(true),
+                (SOCK_DGRAM, 0 | 17) => InetSocket::new(false),
+                (SOCK_DGRAM, 1) | (3, _) => return Err(EACCES), // ICMP/raw
+                _ => return Err(EPROTONOSUPPORT),
+            }
+        }
+        _ => return Err(EAFNOSUPPORT),
+    };
+    install(node, ty)
+}
+
+pub fn sys_socketpair(domain: u32, ty: u32, _proto: u32, sv: u64) -> KResult<u64> {
+    if domain as u16 != AF_UNIX {
+        return Err(EOPNOTSUPP);
+    }
+    let (a, b) = UnixSocket::pair(ty & 0xf);
+    let fa = install(a, ty)?;
+    let fb = match install(b, ty) {
+        Ok(fb) => fb,
+        Err(e) => {
+            let _ = crate::task::current().files().lock().close(fa as i32);
+            return Err(e);
+        }
+    };
+    uaccess::write::<[i32; 2]>(sv, [fa as i32, fb as i32])?;
+    Ok(0)
+}
+
+pub fn sys_bind(fd: i32, addr: u64, len: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    ops(&f).bind(SockAddr::from_user(addr, len)?)?;
+    Ok(0)
+}
+
+pub fn sys_connect(fd: i32, addr: u64, len: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    ops(&f).connect(SockAddr::from_user(addr, len)?, f.nonblock())?;
+    Ok(0)
+}
+
+pub fn sys_listen(fd: i32, backlog: i32) -> KResult<u64> {
+    let f = sock(fd)?;
+    ops(&f).listen(backlog.max(1) as usize)?;
+    Ok(0)
+}
+
+pub fn sys_accept4(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    let (n, peer) = ops(&f).accept(f.nonblock())?;
+    peer.to_user(addr, lenp)?;
+    install(n, flags)
+}
+
+pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    let data = uaccess::read_vec(buf, len as usize)?;
+    let to = if addr != 0 {
+        Some(SockAddr::from_user(addr, alen)?)
+    } else {
+        None
+    };
+    send(&f, &data, flags, to)
+}
+
+fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64> {
+    match ops(f).sendto(data, flags | MSG_NOSIGNAL, to, f.nonblock()) {
+        Err(EPIPE) if flags & MSG_NOSIGNAL == 0 => {
+            crate::task::signal::send_thread(
+                &crate::task::current_arc(),
+                crate::task::signal::SIGPIPE,
+            );
+            Err(EPIPE)
+        }
+        r => r.map(|n| n as u64),
+    }
+}
+
+pub fn sys_recvfrom(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, lenp: u64) -> KResult<u64> {
+    let f = sock(fd)?;
+    let mut data = vec![0u8; (len as usize).min(1 << 20)];
+    let (n, from, _) = ops(&f).recvfrom(&mut data, flags, f.nonblock())?;
+    uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
+    from.to_user(addr, lenp)?;
+    Ok(n as u64)
+}
+
+struct MsgHdr {
+    name: u64,
+    namelen: u32,
+    iov: Vec<(u64, u64)>,
+}
+
+fn read_msghdr(m: u64) -> KResult<MsgHdr> {
+    Ok(MsgHdr {
+        name: uaccess::read(m)?,
+        namelen: uaccess::read(m + 8)?,
+        iov: iovecs(uaccess::read(m + 16)?, uaccess::read(m + 24)?)?,
+    })
+}
+
+fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
+    let h = read_msghdr(m)?;
+    let mut data = Vec::new();
+    for (b, l) in &h.iov {
+        data.extend_from_slice(&uaccess::read_vec(*b, *l as usize)?);
+    }
+    let to = if h.name != 0 && h.namelen != 0 {
+        Some(SockAddr::from_user(h.name, h.namelen)?)
+    } else {
+        None
+    };
+    send(f, &data, flags, to)
+}
+
+fn recvmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
+    let h = read_msghdr(m)?;
+    let total: u64 = h.iov.iter().map(|x| x.1).sum();
+    let mut data = vec![0u8; (total as usize).min(1 << 20)];
+    let (n, from, mflags) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
+    let mut off = 0;
+    for (b, l) in &h.iov {
+        let k = (*l as usize).min(n.min(data.len()) - off);
+        if k == 0 {
+            break;
+        }
+        uaccess::write_bytes(*b, &data[off..off + k])?;
+        off += k;
+    }
+    if h.name != 0 {
+        let b = from.to_bytes();
+        let k = (h.namelen as usize).min(b.len());
+        uaccess::write_bytes(h.name, &b[..k])?;
+        uaccess::write::<u32>(m + 8, b.len() as u32)?;
+    }
+    uaccess::write::<u64>(m + 40, 0)?; // msg_controllen
+    uaccess::write::<i32>(m + 48, mflags as i32)?;
+    Ok(n as u64)
+}
+
+pub fn sys_sendmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    sendmsg_one(&f, m, flags)
+}
+
+pub fn sys_recvmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    recvmsg_one(&f, m, flags)
+}
+
+pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    let mut i = 0;
+    while i < n.min(1024) {
+        let m = v + i as u64 * 64;
+        match sendmsg_one(&f, m, flags) {
+            Ok(k) => uaccess::write::<u32>(m + 56, k as u32)?,
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => break,
+        }
+        i += 1;
+    }
+    Ok(i as u64)
+}
+
+pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, _timeout: u64) -> KResult<u64> {
+    let f = sock(fd)?;
+    let mut i = 0;
+    let mut fl = flags;
+    while i < n.min(1024) {
+        let m = v + i as u64 * 64;
+        match recvmsg_one(&f, m, fl) {
+            Ok(k) => uaccess::write::<u32>(m + 56, k as u32)?,
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => break,
+        }
+        i += 1;
+        if fl & 0x10000 != 0 {
+            fl |= MSG_DONTWAIT; // MSG_WAITFORONE
+        }
+    }
+    Ok(i as u64)
+}
+
+pub fn sys_shutdown(fd: i32, how: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    if how > 2 {
+        return Err(EINVAL);
+    }
+    ops(&f).shutdown(how)?;
+    Ok(0)
+}
+
+pub fn sys_getsockname(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
+    let f = sock(fd)?;
+    ops(&f).sockname()?.to_user(addr, lenp)?;
+    Ok(0)
+}
+
+pub fn sys_getpeername(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
+    let f = sock(fd)?;
+    ops(&f).peername()?.to_user(addr, lenp)?;
+    Ok(0)
+}
+
+pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
+    let f = sock(fd)?;
+    let v = if val != 0 {
+        uaccess::read_vec(val, (len as usize).min(256))?
+    } else {
+        Vec::new()
+    };
+    ops(&f).setsockopt(level, name, &v)?;
+    Ok(0)
+}
+
+pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KResult<u64> {
+    let f = sock(fd)?;
+    let v = ops(&f).getsockopt(level, name)?;
+    let len: u32 = uaccess::read(lenp)?;
+    let n = (len as usize).min(v.len());
+    uaccess::write_bytes(val, &v[..n])?;
+    uaccess::write::<u32>(lenp, n as u32)?;
+    Ok(0)
+}
