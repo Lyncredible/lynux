@@ -9,12 +9,14 @@ basic)
   mount -t "$ty" /dev/vda /mnt
   if [ "${BOOT:-1}" = 1 ]; then
     /tests/fstest /mnt
+    /tests/xattr /mnt
     mkdir /mnt/persist
     seq 1 100000 > /mnt/persist/big
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
   else
     (cd /mnt/persist && md5sum -c sums) || fail sums
+    /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
     [ "$(cat /mnt/names/b)" = AAA ] || fail names
     [ -L /mnt/names/sl ] || fail symlink
     echo again >> /mnt/persist/small
@@ -42,6 +44,7 @@ basic)
 host)
   mount -t "$ty" /dev/vda /mnt
   (cd /mnt && md5sum -c --quiet sums) || fail sums
+  /tests/xattr /mnt host | grep -q "TEST PASS xattr-host" || fail xattr-host
   [ "$(ls /mnt/bigdir | wc -l)" = 3000 ] || fail count
   for i in $(seq 0 2 2999); do rm /mnt/bigdir/f$i; done
   for i in $(seq 1 500); do echo $i > /mnt/bigdir/new$i; done

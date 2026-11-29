@@ -8,6 +8,7 @@ pub mod net;
 pub mod proc;
 pub mod sig;
 pub mod time;
+pub mod xattr;
 
 use crate::arch::{TrapFrame, gdt, msr};
 use crate::errno::*;
@@ -214,9 +215,20 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
         26 | 162 | 306 => mount::sys_sync(), // msync, sync, syncfs
         // xattrs (not stored yet): no attributes exist, setting is unsupported.
-        188..=190 => Err(EOPNOTSUPP),
-        191..=193 | 197..=199 => Err(ENODATA),
-        194..=196 => Ok(0),
+        188..=199 => {
+            use xattr::Target::*;
+            let t = match nr {
+                188 | 191 | 194 | 197 => Path(a[0], true),
+                189 | 192 | 195 | 198 => Path(a[0], false),
+                _ => Fd(a[0] as i32),
+            };
+            match nr {
+                188..=190 => xattr::sys_setxattr(t, a[1], a[2], a[3], a[4] as u32),
+                191..=193 => xattr::sys_getxattr(t, a[1], a[2], a[3]),
+                194..=196 => xattr::sys_listxattr(t, a[1], a[2]),
+                _ => xattr::sys_removexattr(t, a[1]),
+            }
+        }
         74 | 75 => mount::sys_fsync(a[0] as i32), // fsync, fdatasync
         169 => mount::sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32),
         165 => mount::sys_mount(a[0], a[1], a[2], a[3], a[4]),

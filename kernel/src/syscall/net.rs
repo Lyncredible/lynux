@@ -45,13 +45,14 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
             1 | 2 | 5 => UnixSocket::new(kind),
             _ => return Err(EPROTONOSUPPORT),
         },
-        AF_INET => {
+        AF_INET | AF_INET6 => {
+            let v6 = domain as u16 == AF_INET6;
             if !crate::net::is_up() {
                 return Err(EAFNOSUPPORT);
             }
             match (kind, proto) {
-                (SOCK_STREAM, 0 | 6) => InetSocket::new(true),
-                (SOCK_DGRAM, 0 | 17) => InetSocket::new(false),
+                (SOCK_STREAM, 0 | 6) => InetSocket::new(true, v6),
+                (SOCK_DGRAM, 0 | 17) => InetSocket::new(false, v6),
                 (SOCK_DGRAM, 1) | (3, _) => return Err(EACCES), // ICMP/raw
                 _ => return Err(EPROTONOSUPPORT),
             }

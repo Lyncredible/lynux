@@ -153,6 +153,39 @@ fn is_local_ip(ip: &[u8]) -> bool {
     ip[0] == 127 || ip == super::LOCAL_IP.octets()
 }
 
+/// A neighbor solicitation for ::1 (smoltcp never answers those): retarget it
+/// to ::1 itself and loop it back, so the stack learns its own MAC from the
+/// source link-layer option.
+fn ndp_loop(f: &mut [u8]) -> bool {
+    const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    if f.len() < 78 || f[12..14] != [0x86, 0xdd] || f[20] != 58 || f[54] != 135 || f[62..78] != LO6
+    {
+        return false;
+    }
+    f[38..54].copy_from_slice(&LO6);
+    let plen = u16::from_be_bytes([f[18], f[19]]) as usize;
+    if 54 + plen > f.len() {
+        return false;
+    }
+    f[56..58].fill(0);
+    // ICMPv6 checksum: pseudo-header (src, dst, length, next header) + payload.
+    let mut sum: u32 = 0;
+    let mut add = |b: &[u8]| {
+        for c in b.chunks(2) {
+            sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+        }
+    };
+    add(&f[22..54]);
+    add(&(plen as u32).to_be_bytes());
+    add(&[0, 0, 0, 58]);
+    add(&f[54..54 + plen]);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    f[56..58].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    true
+}
+
 impl TxQueue {
     /// Whether an outgoing frame must be looped back instead of sent:
     /// unicast to our own MAC, or an ARP request for one of our addresses.
@@ -248,6 +281,10 @@ impl phy::TxToken for TxToken<'_> {
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
         if t.is_loop(&frame) {
+            t.looped.push_back(frame);
+            return r;
+        }
+        if ndp_loop(&mut frame) {
             t.looped.push_back(frame);
             return r;
         }

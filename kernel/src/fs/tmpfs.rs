@@ -47,6 +47,7 @@ pub struct TmpNode {
     me: Weak<TmpNode>,
     /// Pipe backing a FIFO node, created on first open.
     pub fifo: SpinLock<Option<Arc<dyn Node>>>,
+    xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
 }
 
 impl Drop for TmpNode {
@@ -90,6 +91,7 @@ impl TmpNode {
             data: SpinLock::new(data),
             me: me.clone(),
             fifo: SpinLock::new(None),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -127,6 +129,22 @@ fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
 }
 
 impl Node for TmpNode {
+    fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
+        self.xattrs.lock().get(name).cloned().ok_or(ENODATA)
+    }
+    fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
+        xattr_map_set(&mut self.xattrs.lock(), name, value, flags)?;
+        self.meta.lock().ctime = Timespec::now();
+        Ok(())
+    }
+    fn xattr_remove(&self, name: &str) -> KResult<()> {
+        self.xattrs.lock().remove(name).ok_or(ENODATA)?;
+        self.meta.lock().ctime = Timespec::now();
+        Ok(())
+    }
+    fn xattr_list(&self) -> KResult<Vec<String>> {
+        Ok(self.xattrs.lock().keys().cloned().collect())
+    }
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
         let (size, blocks) = match &*self.data.lock() {
