@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,20 @@ static void openat2_tests(void) {
     CHECK(o2(root, "proc/self/status", O_RDONLY, RESOLVE_NO_XDEV) == -1 && errno == EXDEV);
     CHECK((fd = o2(d, "d/f", O_RDONLY, RESOLVE_NO_XDEV)) >= 0);
     close(fd);
+    // An absolute path starts in the root's mount, wherever the cwd is;
+    // leaving the cwd's mount by ".." is a crossing.
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof cwd) != NULL && chdir("/proc") == 0);
+    CHECK((fd = o2(AT_FDCWD, "/etc/passwd", O_RDONLY, RESOLVE_NO_XDEV)) >= 0);
+    close(fd);
+    int procd = open(".", O_DIRECTORY | O_RDONLY);
+    CHECK((fd = o2(procd, "/etc/passwd", O_RDONLY, RESOLVE_NO_XDEV)) >= 0);
+    close(fd);
+    CHECK(o2(AT_FDCWD, "../etc/passwd", O_RDONLY, RESOLVE_NO_XDEV) == -1 && errno == EXDEV);
+    CHECK((fd = o2(procd, "self/status", O_RDONLY, RESOLVE_NO_XDEV)) >= 0);
+    close(fd);
+    close(procd);
+    CHECK(chdir(cwd) == 0);
 
     // RESOLVE_NO_MAGICLINKS: /proc/self/fd/N is refused.
     char p[64];
@@ -115,10 +130,10 @@ static void openat2_tests(void) {
 // Concurrent raw set*id calls (no glibc all-thread broadcast) from two
 // threads changing different ids: each must always read back its own last
 // value, i.e. neither update may be lost.
-static volatile int stop_ids;
+static atomic_int stop_ids;
 static void *gid_flipper(void *a) {
     (void)a;
-    for (int i = 0; !stop_ids; i++) {
+    for (int i = 0; !atomic_load(&stop_ids); i++) {
         gid_t want = (i & 1) ? 2000 : 0, r, e, sv;
         if (syscall(SYS_setresgid, -1, want, -1)) return (void *)1;
         if (getresgid(&r, &e, &sv) || e != want || sv != 2000) return (void *)2;
@@ -135,7 +150,7 @@ static void cred_race(void) {
         CHECK(syscall(SYS_setresuid, -1, want, -1) == 0);
         CHECK(getresuid(&r, &e, &sv) == 0 && e == want && r == 0 && sv == 0);
     }
-    stop_ids = 1;
+    atomic_store(&stop_ids, 1);
     void *rv;
     CHECK(pthread_join(t, &rv) == 0 && rv == NULL);
 }

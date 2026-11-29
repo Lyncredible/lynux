@@ -125,6 +125,34 @@ fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
         .map(|m| m.point.clone())
 }
 
+/// Root directory of the mount containing directory `n`: climb ".." until
+/// a mounted filesystem's root or the global root.
+fn mount_root(n: &Arc<dyn Node>) -> (u64, u64) {
+    let top = key(&root());
+    let mut n = n.clone();
+    for _ in 0..4096 {
+        if key(&n) == top || mount_point_of(&n).is_some() {
+            break;
+        }
+        match n.lookup("..") {
+            Ok(p) if key(&p) != key(&n) => n = p,
+            _ => break,
+        }
+    }
+    key(&n)
+}
+
+/// Whether `to` is in the same mount as directory `from`. Non-directories
+/// (magic link targets) can't be climbed: compared by device instead.
+fn same_mount(from: &Arc<dyn Node>, to: &Arc<dyn Node>) -> bool {
+    let m = mount_root(from);
+    if to.kind() == Kind::Dir {
+        m == mount_root(to)
+    } else {
+        m.0 == to.stat().dev
+    }
+}
+
 /// Where a relative lookup starts.
 #[derive(Clone)]
 pub struct Base {
@@ -215,9 +243,11 @@ fn walk(
         (root.clone(), Vec::new())
     };
     let root = &root;
-    let start_dev = base.node.stat().dev;
-    let xdev = |n: &Arc<dyn Node>| -> KResult<()> {
-        if has(RESOLVE_NO_XDEV) && n.stat().dev != start_dev {
+    // RESOLVE_NO_XDEV: the walk stays in the mount it starts in (the root's
+    // for absolute paths); any mount transition fails.
+    let no_xdev = has(RESOLVE_NO_XDEV);
+    let jump = |from: &Arc<dyn Node>, to: &Arc<dyn Node>| -> KResult<()> {
+        if no_xdev && !same_mount(from, to) {
             Err(EXDEV)
         } else {
             Ok(())
@@ -227,7 +257,6 @@ fn walk(
         return Err(EXDEV);
     }
     let (mut cur, mut comps): (Arc<dyn Node>, Vec<String>) = if path.starts_with('/') {
-        xdev(root)?;
         (root.clone(), root_comps.clone())
     } else {
         (
@@ -256,12 +285,14 @@ fn walk(
                 }
                 continue;
             }
+            if no_xdev && mount_point_of(&cur).is_some() {
+                return Err(EXDEV); // ".." out of a mount's root
+            }
             let mut n = cur.clone();
             while let Some(p) = mount_point_of(&n) {
                 n = p;
             }
             cur = n.lookup("..")?;
-            xdev(&cur)?;
             comps.pop();
             continue;
         }
@@ -279,7 +310,7 @@ fn walk(
                         ELOOP
                     });
                 }
-                xdev(&target)?;
+                jump(&cur, &target)?;
                 links += 1;
                 if links > 40 {
                     return Err(ELOOP);
@@ -304,7 +335,7 @@ fn walk(
                 if beneath {
                     return Err(EXDEV);
                 }
-                xdev(root)?;
+                jump(&cur, root)?;
                 cur = root.clone();
                 comps = root_comps.clone();
             }
@@ -315,9 +346,11 @@ fn walk(
             continue;
         }
         while let Some(m) = mounted_on(&child) {
+            if no_xdev {
+                return Err(EXDEV); // into a mount
+            }
             child = m;
         }
-        xdev(&child)?;
         if last && !stop_before_last {
             comps.push(c);
             return Ok((child, comps, None, Some(cur)));
