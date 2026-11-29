@@ -138,12 +138,13 @@ pub fn send_process(p: &Arc<Process>, sig: u32) {
     super::wait::poll_wake();
     // Wake a thread that can take it.
     let threads = p.threads.lock().clone();
-    let target = threads
+    match threads
         .iter()
         .find(|t| t.inner.lock().sigmask & bit(sig) == 0)
-        .or(threads.first());
-    if let Some(t) = target {
-        kick(t, sig);
+    {
+        Some(t) => kick(t, sig),
+        // Blocked everywhere: any thread may be waiting for it (signalfd, sigwait).
+        None => threads.iter().for_each(|t| kick(t, sig)),
     }
 }
 
