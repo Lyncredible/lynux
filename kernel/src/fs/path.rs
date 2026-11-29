@@ -62,18 +62,30 @@ pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
         .map(|m| m.info.clone())
 }
 
-/// Detach the topmost mount whose root is `root`; EBUSY if something is mounted on top of it.
-pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+fn umount_index(m: &[Mount], root: &Arc<dyn Node>) -> KResult<usize> {
     let k = key(root);
-    let mut m = MOUNTS.lock();
     let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
-    let target = m[i].info.target.clone();
-    if m[i + 1..]
-        .iter()
-        .any(|x| x.info.target.starts_with(&target) && x.info.target != target)
-    {
+    let t = &m[i].info.target;
+    let below = |x: &Mount| {
+        x.info.target.len() > t.len()
+            && x.info.target.starts_with(t.as_str())
+            && (t == "/" || x.info.target.as_bytes()[t.len()] == b'/')
+    };
+    if m[i + 1..].iter().any(below) {
         return Err(EBUSY);
     }
+    Ok(i)
+}
+
+/// EBUSY if something is mounted below the mount whose root is `root`.
+pub fn umount_check(root: &Arc<dyn Node>) -> KResult<()> {
+    umount_index(&MOUNTS.lock(), root).map(|_| ())
+}
+
+/// Detach the topmost mount whose root is `root`.
+pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+    let mut m = MOUNTS.lock();
+    let i = umount_index(&m, root)?;
     Ok(m.remove(i).info)
 }
 

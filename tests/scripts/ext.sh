@@ -21,6 +21,21 @@ basic)
   fi
   grep -q "/dev/vda /mnt $ty rw" /proc/mounts || fail mounts
   df /mnt | grep -q /dev/vda || fail df
+  # Busy: an open file keeps a normal umount from succeeding.
+  exec 3</mnt/persist/small
+  if umount /mnt 2>/dev/null; then fail umount-busy; fi
+  grep -q " /mnt " /proc/mounts || fail detached-while-busy
+  exec 3<&-
+  # Lazy: detached at once; the disk stays owned until the last file closes.
+  exec 4>/mnt/persist/lazy
+  umount -l /mnt
+  grep -q " /mnt " /proc/mounts && fail lazy-still-listed
+  echo late-write >&4
+  if mount -t "$ty" /dev/vda /mnt 2>/dev/null; then fail double-mount; fi
+  exec 4>&-
+  mount -t "$ty" /dev/vda /mnt
+  [ "$(cat /mnt/persist/lazy)" = late-write ] || fail lazy-data
+  rm /mnt/persist/lazy
   umount /mnt
   grep -q /mnt /proc/mounts && fail still-mounted
   ;;
@@ -52,6 +67,9 @@ ext4ro)
   grep -q "/dev/vda /mnt ext4 ro" /proc/mounts || fail not-ro
   (cd /mnt && md5sum -c --quiet sums) || fail sums
   if touch /mnt/x 2>/dev/null; then fail writable; fi
+  if mount -o remount,rw /mnt 2>/dev/null; then fail remount-rw; fi
+  grep -q "/dev/vda /mnt ext4 ro" /proc/mounts || fail ro-after-remount
+  if touch /mnt/x 2>/dev/null; then fail writable-after-remount; fi
   umount /mnt
   ;;
 esac
