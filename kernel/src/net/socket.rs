@@ -1,0 +1,790 @@
+//! BSD socket objects: AF_INET TCP/UDP over smoltcp.
+use super::{NET_WQ, Stack, ephemeral_port, with};
+use crate::errno::*;
+use crate::fs::*;
+use crate::sync::SpinLock;
+use crate::task::wait::{WaitError, wait_event};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::net::Ipv4Addr;
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::{tcp, udp};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+
+pub const AF_UNIX: u16 = 1;
+pub const AF_INET: u16 = 2;
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+
+pub const MSG_PEEK: u32 = 2;
+pub const MSG_TRUNC: u32 = 0x20;
+pub const MSG_DONTWAIT: u32 = 0x40;
+pub const MSG_WAITALL: u32 = 0x100;
+pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const POLLRDHUP: u16 = 0x2000;
+
+const SOL_SOCKET: i32 = 1;
+const SO_TYPE: i32 = 3;
+const SO_ERROR: i32 = 4;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
+const SO_RCVTIMEO: i32 = 20;
+const SO_SNDTIMEO: i32 = 21;
+const SO_DOMAIN: i32 = 39;
+const SO_ACCEPTCONN: i32 = 30;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+
+const TCP_RX: usize = 256 * 1024;
+const TCP_TX: usize = 128 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SockAddr {
+    Unspec,
+    Inet(Ipv4Addr, u16),
+    Unix(alloc::string::String),
+}
+
+impl SockAddr {
+    pub fn from_user(addr: u64, len: u32) -> KResult<SockAddr> {
+        if len < 2 {
+            return Err(EINVAL);
+        }
+        let b = crate::uaccess::read_vec(addr, (len as usize).min(128))?;
+        match u16::from_le_bytes([b[0], b[1]]) {
+            0 => Ok(SockAddr::Unspec),
+            AF_INET => {
+                if b.len() < 8 {
+                    return Err(EINVAL);
+                }
+                Ok(SockAddr::Inet(
+                    Ipv4Addr::new(b[4], b[5], b[6], b[7]),
+                    u16::from_be_bytes([b[2], b[3]]),
+                ))
+            }
+            AF_UNIX => {
+                let p = &b[2..];
+                let end = p.iter().position(|&c| c == 0).unwrap_or(p.len());
+                // Abstract names start with NUL: keep them as "@name".
+                let s = if end == 0 && p.len() > 1 {
+                    let mut s = alloc::string::String::from("@");
+                    s.push_str(&alloc::string::String::from_utf8_lossy(&p[1..]));
+                    s
+                } else {
+                    alloc::string::String::from_utf8_lossy(&p[..end]).into_owned()
+                };
+                Ok(SockAddr::Unix(s))
+            }
+            10 => Err(EAFNOSUPPORT),
+            _ => Err(EAFNOSUPPORT),
+        }
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            SockAddr::Unspec => vec![0, 0],
+            SockAddr::Inet(ip, port) => {
+                let mut v = vec![0u8; 16];
+                v[..2].copy_from_slice(&AF_INET.to_le_bytes());
+                v[2..4].copy_from_slice(&port.to_be_bytes());
+                v[4..8].copy_from_slice(&ip.octets());
+                v
+            }
+            SockAddr::Unix(p) => {
+                let mut v = AF_UNIX.to_le_bytes().to_vec();
+                if let Some(a) = p.strip_prefix('@') {
+                    v.push(0);
+                    v.extend_from_slice(a.as_bytes());
+                } else if !p.is_empty() {
+                    v.extend_from_slice(p.as_bytes());
+                    v.push(0);
+                }
+                v
+            }
+        }
+    }
+    /// Store into a user sockaddr buffer with value-result length.
+    pub fn to_user(&self, addr: u64, lenp: u64) -> KResult<()> {
+        if addr == 0 || lenp == 0 {
+            return Ok(());
+        }
+        let b = self.to_bytes();
+        let len: u32 = crate::uaccess::read(lenp)?;
+        let n = (len as usize).min(b.len());
+        crate::uaccess::write_bytes(addr, &b[..n])?;
+        crate::uaccess::write::<u32>(lenp, b.len() as u32)
+    }
+}
+
+/// Operations shared by all socket families.
+pub trait SocketOps: Send + Sync {
+    fn bind(&self, addr: SockAddr) -> KResult<()>;
+    fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()>;
+    fn listen(&self, backlog: usize) -> KResult<()>;
+    fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)>;
+    fn sendto(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nonblock: bool,
+    ) -> KResult<usize>;
+    fn recvfrom(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> KResult<(usize, SockAddr, u32)>;
+    fn shutdown(&self, how: u32) -> KResult<()>;
+    fn sockname(&self) -> KResult<SockAddr>;
+    fn peername(&self) -> KResult<SockAddr>;
+    fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()>;
+    fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>>;
+}
+
+fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) -> KResult<T> {
+    match wait_event(&[&NET_WQ], deadline, true, &mut cond) {
+        Ok(r) => r,
+        Err(WaitError::Interrupted) => Err(ERESTARTSYS),
+        Err(WaitError::TimedOut) => Err(EAGAIN),
+    }
+}
+
+fn deadline(timeo: u64) -> Option<u64> {
+    (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
+}
+
+fn int_opt(v: i32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn timeval_ns(val: &[u8]) -> u64 {
+    if val.len() < 16 {
+        return 0;
+    }
+    let s = i64::from_le_bytes(val[..8].try_into().unwrap()).max(0) as u64;
+    let us = i64::from_le_bytes(val[8..16].try_into().unwrap()).max(0) as u64;
+    s * 1_000_000_000 + us * 1000
+}
+
+fn timeval_bytes(ns: u64) -> Vec<u8> {
+    let mut v = ((ns / 1_000_000_000) as i64).to_le_bytes().to_vec();
+    v.extend_from_slice(&(((ns % 1_000_000_000) / 1000) as i64).to_le_bytes());
+    v
+}
+
+fn endpoint(ip: Ipv4Addr, port: u16) -> IpEndpoint {
+    IpEndpoint::new(IpAddress::Ipv4(ip), port)
+}
+
+fn from_endpoint(e: IpEndpoint) -> SockAddr {
+    let IpAddress::Ipv4(ip) = e.addr;
+    SockAddr::Inet(ip, e.port)
+}
+
+#[derive(Default)]
+struct St {
+    handle: Option<SocketHandle>,
+    port: u16,
+    remote: Option<IpEndpoint>,
+    /// TCP listen: one smoltcp socket per pending connection slot.
+    backlog: Vec<SocketHandle>,
+    listening: bool,
+    connecting: bool,
+    err: i32,
+    shut_rd: bool,
+    nodelay: bool,
+    rcvtimeo: u64,
+    sndtimeo: u64,
+}
+
+pub struct InetSocket {
+    stream: bool,
+    st: SpinLock<St>,
+    ino: u64,
+}
+
+impl InetSocket {
+    pub fn new(stream: bool) -> Arc<InetSocket> {
+        Arc::new(InetSocket {
+            stream,
+            st: SpinLock::new(St::default()),
+            ino: crate::fs::procfs_ino(),
+        })
+    }
+
+    fn new_tcp(nodelay: bool) -> tcp::Socket<'static> {
+        let mut t = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_RX]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_TX]),
+        );
+        t.set_nagle_enabled(!nodelay);
+        t.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+        t
+    }
+
+    fn new_udp() -> udp::Socket<'static> {
+        udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 128 * 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 128 * 1024]),
+        )
+    }
+
+    /// UDP: make sure a smoltcp socket exists and is bound.
+    fn udp_handle(&self, s: &mut Stack, st: &mut St) -> KResult<SocketHandle> {
+        if let Some(h) = st.handle {
+            return Ok(h);
+        }
+        if st.port == 0 {
+            st.port = ephemeral_port();
+        }
+        let mut u = Self::new_udp();
+        u.bind(st.port).map_err(|_| EADDRINUSE)?;
+        let h = s.sockets.add(u);
+        st.handle = Some(h);
+        Ok(h)
+    }
+
+    fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
+        let (h, timeo) = {
+            let st = self.st.lock();
+            if st.shut_rd {
+                return Ok(0);
+            }
+            (st.handle.ok_or(ENOTCONN)?, st.rcvtimeo)
+        };
+        let peek = flags & MSG_PEEK != 0;
+        let mut done = 0;
+        let dl = deadline(timeo);
+        let r = wait(dl, || {
+            with(|s| {
+                let t = s.sockets.get_mut::<tcp::Socket>(h);
+                if t.can_recv() {
+                    let r = if peek {
+                        t.peek_slice(&mut buf[done..])
+                    } else {
+                        t.recv_slice(&mut buf[done..])
+                    };
+                    done += r.unwrap_or(0);
+                    if flags & MSG_WAITALL != 0 && !peek && done < buf.len() && t.may_recv() {
+                        return None;
+                    }
+                    Some(Ok(done))
+                } else if !t.may_recv() || (done > 0 && flags & MSG_WAITALL == 0) {
+                    Some(Ok(done))
+                } else if nonblock {
+                    Some(Err(EAGAIN))
+                } else {
+                    None
+                }
+            })
+        });
+        match r {
+            Err(_) if done > 0 => Ok(done),
+            r => r,
+        }
+    }
+
+    fn tcp_send(&self, buf: &[u8], flags: u32, nonblock: bool) -> KResult<usize> {
+        let (h, timeo) = {
+            let st = self.st.lock();
+            (st.handle.ok_or(ENOTCONN)?, st.sndtimeo)
+        };
+        if self.st.lock().connecting && !nonblock {
+            // Wait for a pending nonblocking connect to finish.
+            wait(None, || {
+                with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
+                    tcp::State::SynSent | tcp::State::SynReceived => None,
+                    _ => Some(Ok(())),
+                })
+            })?;
+        }
+        let mut done = 0;
+        let dl = deadline(timeo);
+        while done < buf.len() {
+            let r = wait(dl, || {
+                with(|s| {
+                    let t = s.sockets.get_mut::<tcp::Socket>(h);
+                    if !t.may_send() {
+                        if matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                            return if nonblock { Some(Err(EAGAIN)) } else { None };
+                        }
+                        Some(Err(EPIPE))
+                    } else if t.can_send() {
+                        Some(Ok(t.send_slice(&buf[done..]).unwrap_or(0)))
+                    } else if nonblock {
+                        Some(Err(EAGAIN))
+                    } else {
+                        None
+                    }
+                })
+            });
+            match r {
+                Ok(n) => done += n,
+                Err(e) if done > 0 && e != EPIPE => return Ok(done),
+                Err(EPIPE) => {
+                    if flags & MSG_NOSIGNAL == 0 {
+                        crate::task::signal::send_thread(
+                            &crate::task::current_arc(),
+                            crate::task::signal::SIGPIPE,
+                        );
+                    }
+                    return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl SocketOps for InetSocket {
+    fn bind(&self, addr: SockAddr) -> KResult<()> {
+        let SockAddr::Inet(ip, port) = addr else {
+            return Err(EAFNOSUPPORT);
+        };
+        if !ip.is_unspecified() && ip != super::LOCAL_IP && !ip.is_loopback() {
+            return Err(EADDRNOTAVAIL);
+        }
+        let mut st = self.st.lock();
+        if st.port != 0 {
+            return Err(EINVAL);
+        }
+        st.port = if port == 0 { ephemeral_port() } else { port };
+        Ok(())
+    }
+
+    fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
+        if !self.stream {
+            let mut st = self.st.lock();
+            match addr {
+                SockAddr::Unspec => st.remote = None,
+                SockAddr::Inet(ip, port) => st.remote = Some(endpoint(ip, port)),
+                _ => return Err(EAFNOSUPPORT),
+            }
+            return Ok(());
+        }
+        let SockAddr::Inet(ip, port) = addr else {
+            return Err(EAFNOSUPPORT);
+        };
+        let h = {
+            let mut st = self.st.lock();
+            if st.connecting {
+                return Err(EALREADY);
+            }
+            if st.handle.is_some() || st.listening {
+                return Err(EISCONN);
+            }
+            if ip.is_loopback() || ip.is_unspecified() {
+                return Err(ECONNREFUSED);
+            }
+            if st.port == 0 {
+                st.port = ephemeral_port();
+            }
+            let (lport, nodelay) = (st.port, st.nodelay);
+            let h = with(|s| -> KResult<SocketHandle> {
+                let mut t = Self::new_tcp(nodelay);
+                t.connect(s.iface.context(), endpoint(ip, port), lport)
+                    .map_err(|_| EINVAL)?;
+                Ok(s.sockets.add(t))
+            })?;
+            st.handle = Some(h);
+            st.remote = Some(endpoint(ip, port));
+            st.connecting = true;
+            h
+        };
+        if nonblock {
+            return Err(EINPROGRESS);
+        }
+        let r = wait(None, || {
+            with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
+                tcp::State::SynSent | tcp::State::SynReceived => None,
+                tcp::State::Closed => Some(Err(ECONNREFUSED)),
+                _ => Some(Ok(())),
+            })
+        });
+        match r {
+            Err(ERESTARTSYS) => Err(EINTR), // connect continues in the background
+            r => {
+                self.st.lock().connecting = false;
+                r
+            }
+        }
+    }
+
+    fn listen(&self, backlog: usize) -> KResult<()> {
+        if !self.stream {
+            return Err(EOPNOTSUPP);
+        }
+        let mut st = self.st.lock();
+        if st.handle.is_some() {
+            return Err(EINVAL);
+        }
+        if st.port == 0 {
+            st.port = ephemeral_port();
+        }
+        let want = backlog.clamp(1, 8);
+        let (port, nodelay) = (st.port, st.nodelay);
+        while st.backlog.len() < want {
+            let h = with(|s| -> KResult<SocketHandle> {
+                let mut t = Self::new_tcp(nodelay);
+                t.listen(IpListenEndpoint { addr: None, port })
+                    .map_err(|_| EADDRINUSE)?;
+                Ok(s.sockets.add(t))
+            })?;
+            st.backlog.push(h);
+        }
+        st.listening = true;
+        Ok(())
+    }
+
+    fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
+        let (port, nodelay) = {
+            let st = self.st.lock();
+            if !st.listening {
+                return Err(EINVAL);
+            }
+            (st.port, st.nodelay)
+        };
+        let h = wait(None, || {
+            let mut st = self.st.lock();
+            let found = with(|s| {
+                st.backlog.iter().position(|&h| {
+                    let t = s.sockets.get::<tcp::Socket>(h);
+                    !matches!(t.state(), tcp::State::Listen | tcp::State::SynReceived)
+                })
+            });
+            match found {
+                Some(i) => {
+                    let h = st.backlog.remove(i);
+                    // Replace the consumed slot.
+                    let n = with(|s| {
+                        let mut t = Self::new_tcp(nodelay);
+                        let _ = t.listen(IpListenEndpoint { addr: None, port });
+                        s.sockets.add(t)
+                    });
+                    st.backlog.push(n);
+                    Some(Ok(h))
+                }
+                None if nonblock => Some(Err(EAGAIN)),
+                None => None,
+            }
+        })?;
+        let remote = with(|s| s.sockets.get::<tcp::Socket>(h).remote_endpoint());
+        let c = InetSocket::new(true);
+        {
+            let mut st = c.st.lock();
+            st.handle = Some(h);
+            st.port = port;
+            st.remote = remote;
+            st.nodelay = nodelay;
+        }
+        let addr = remote.map(from_endpoint).unwrap_or(SockAddr::Unspec);
+        Ok((c, addr))
+    }
+
+    fn sendto(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nonblock: bool,
+    ) -> KResult<usize> {
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        if self.stream {
+            return self.tcp_send(buf, flags, nonblock);
+        }
+        let dest = match to {
+            Some(SockAddr::Inet(ip, port)) => endpoint(ip, port),
+            Some(_) => return Err(EAFNOSUPPORT),
+            None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
+        };
+        if buf.len() > 65507 {
+            return Err(EMSGSIZE);
+        }
+        let IpAddress::Ipv4(dip) = dest.addr;
+        if dip.is_loopback() {
+            return Ok(buf.len()); // no loopback interface: datagrams are dropped
+        }
+        let timeo = self.st.lock().sndtimeo;
+        wait(deadline(timeo), || {
+            let mut st = self.st.lock();
+            with(|s| {
+                let h = match self.udp_handle(s, &mut st) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                let u = s.sockets.get_mut::<udp::Socket>(h);
+                match u.send_slice(buf, dest) {
+                    Ok(()) => Some(Ok(buf.len())),
+                    Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
+                    Err(udp::SendError::BufferFull) => None,
+                    Err(_) => Some(Err(ENETUNREACH)),
+                }
+            })
+        })
+    }
+
+    fn recvfrom(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> KResult<(usize, SockAddr, u32)> {
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        if self.stream {
+            let n = self.tcp_recv(buf, flags, nonblock)?;
+            let peer = self
+                .st
+                .lock()
+                .remote
+                .map(from_endpoint)
+                .unwrap_or(SockAddr::Unspec);
+            return Ok((n, peer, 0));
+        }
+        let timeo = self.st.lock().rcvtimeo;
+        wait(deadline(timeo), || {
+            let mut st = self.st.lock();
+            let remote = st.remote;
+            with(|s| {
+                let h = match self.udp_handle(s, &mut st) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                let u = s.sockets.get_mut::<udp::Socket>(h);
+                loop {
+                    // Connected: datagrams from other peers are dropped (for peeks too).
+                    if let Ok((_, m)) = u.peek() {
+                        if remote.is_some_and(|r| r != m.endpoint) {
+                            let _ = u.recv();
+                            continue;
+                        }
+                    }
+                    let r = if flags & MSG_PEEK != 0 {
+                        u.peek().map(|(d, m)| (d, m.endpoint))
+                    } else {
+                        u.recv().map(|(d, m)| (d, m.endpoint))
+                    };
+                    match r {
+                        Ok((d, from)) => {
+                            let n = d.len().min(buf.len());
+                            buf[..n].copy_from_slice(&d[..n]);
+                            let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };
+                            let len = if flags & MSG_TRUNC != 0 { d.len() } else { n };
+                            return Some(Ok((len, from_endpoint(from), fl)));
+                        }
+                        Err(_) if nonblock => return Some(Err(EAGAIN)),
+                        Err(_) => return None,
+                    }
+                }
+            })
+        })
+    }
+
+    fn shutdown(&self, how: u32) -> KResult<()> {
+        let mut st = self.st.lock();
+        let h = st.handle.ok_or(ENOTCONN)?;
+        if how == 0 || how == 2 {
+            st.shut_rd = true;
+        }
+        if self.stream && (how == 1 || how == 2) {
+            with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
+        }
+        Ok(())
+    }
+
+    fn sockname(&self) -> KResult<SockAddr> {
+        let st = self.st.lock();
+        let ip = if st.handle.is_some() && (st.remote.is_some() || self.stream) && !st.listening {
+            super::LOCAL_IP
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        Ok(SockAddr::Inet(ip, st.port))
+    }
+
+    fn peername(&self) -> KResult<SockAddr> {
+        let st = self.st.lock();
+        if self.stream && (st.handle.is_none() || st.connecting) {
+            if let Some(h) = st.handle {
+                let est = with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
+                if est {
+                    return st.remote.map(from_endpoint).ok_or(ENOTCONN);
+                }
+            }
+            return Err(ENOTCONN);
+        }
+        st.remote.map(from_endpoint).ok_or(ENOTCONN)
+    }
+
+    fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()> {
+        let iv = val
+            .get(..4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        let mut st = self.st.lock();
+        match (level, name) {
+            (SOL_SOCKET, SO_RCVTIMEO) => st.rcvtimeo = timeval_ns(val),
+            (SOL_SOCKET, SO_SNDTIMEO) => st.sndtimeo = timeval_ns(val),
+            (IPPROTO_TCP, TCP_NODELAY) => {
+                st.nodelay = iv != 0;
+                if let (true, Some(h)) = (self.stream, st.handle) {
+                    with(|s| {
+                        s.sockets
+                            .get_mut::<tcp::Socket>(h)
+                            .set_nagle_enabled(iv == 0)
+                    });
+                }
+            }
+            _ => {} // accepted and ignored (SO_REUSEADDR, SO_KEEPALIVE, buffer sizes, ...)
+        }
+        Ok(())
+    }
+
+    fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        let mut st = self.st.lock();
+        Ok(match (level, name) {
+            (SOL_SOCKET, SO_TYPE) => int_opt(if self.stream { 1 } else { 2 }),
+            (SOL_SOCKET, SO_DOMAIN) => int_opt(AF_INET as i32),
+            (SOL_SOCKET, SO_ACCEPTCONN) => int_opt(st.listening as i32),
+            (SOL_SOCKET, SO_ERROR) => {
+                if st.connecting {
+                    if let Some(h) = st.handle {
+                        match with(|s| s.sockets.get::<tcp::Socket>(h).state()) {
+                            tcp::State::SynSent | tcp::State::SynReceived => {}
+                            tcp::State::Closed => {
+                                st.connecting = false;
+                                st.err = ECONNREFUSED.0;
+                            }
+                            _ => st.connecting = false,
+                        }
+                    }
+                }
+                int_opt(core::mem::take(&mut st.err))
+            }
+            (SOL_SOCKET, SO_SNDBUF) => int_opt(TCP_TX as i32),
+            (SOL_SOCKET, SO_RCVBUF) => int_opt(TCP_RX as i32),
+            (SOL_SOCKET, SO_RCVTIMEO) => timeval_bytes(st.rcvtimeo),
+            (SOL_SOCKET, SO_SNDTIMEO) => timeval_bytes(st.sndtimeo),
+            (IPPROTO_TCP, TCP_NODELAY) => int_opt(st.nodelay as i32),
+            _ => int_opt(0),
+        })
+    }
+}
+
+impl Node for InetSocket {
+    fn stat(&self) -> Stat {
+        Stat {
+            dev: 8,
+            ino: self.ino,
+            mode: S_IFSOCK | 0o777,
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.recvfrom(buf, 0, nb).map(|r| r.0)
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        self.sendto(buf, MSG_NOSIGNAL, None, nb)
+    }
+    fn poll(&self) -> u16 {
+        let mut st = self.st.lock();
+        if st.listening {
+            let ready = with(|s| {
+                st.backlog.iter().any(|&h| {
+                    !matches!(
+                        s.sockets.get::<tcp::Socket>(h).state(),
+                        tcp::State::Listen | tcp::State::SynReceived
+                    )
+                })
+            });
+            return if ready { POLLIN } else { 0 };
+        }
+        let Some(h) = st.handle else {
+            return if self.stream {
+                POLLOUT | POLLHUP
+            } else {
+                POLLOUT
+            };
+        };
+        if !self.stream {
+            return with(|s| {
+                let u = s.sockets.get::<udp::Socket>(h);
+                (if u.can_recv() { POLLIN } else { 0 }) | if u.can_send() { POLLOUT } else { 0 }
+            });
+        }
+        let shut_rd = st.shut_rd;
+        let (state, can_recv, may_recv, can_send) = with(|s| {
+            let t = s.sockets.get::<tcp::Socket>(h);
+            (t.state(), t.can_recv(), t.may_recv(), t.can_send())
+        });
+        if st.connecting {
+            match state {
+                tcp::State::SynSent | tcp::State::SynReceived => return 0,
+                tcp::State::Closed => {
+                    st.connecting = false;
+                    st.err = ECONNREFUSED.0;
+                    return POLLOUT | POLLERR | POLLHUP;
+                }
+                _ => st.connecting = false,
+            }
+        }
+        let mut m = 0;
+        if can_recv || !may_recv || shut_rd {
+            m |= POLLIN;
+        }
+        if !may_recv {
+            m |= POLLRDHUP;
+        }
+        if can_send {
+            m |= POLLOUT;
+        }
+        if state == tcp::State::Closed {
+            m |= POLLHUP | POLLOUT;
+        }
+        m
+    }
+    fn as_socket(&self) -> Option<&dyn SocketOps> {
+        Some(self)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl Drop for InetSocket {
+    fn drop(&mut self) {
+        let st = self.st.get_mut();
+        let backlog = core::mem::take(&mut st.backlog);
+        let h = st.handle.take();
+        let stream = self.stream;
+        if h.is_none() && backlog.is_empty() {
+            return;
+        }
+        with(|s| {
+            for b in backlog {
+                s.sockets.remove(b);
+            }
+            if let Some(h) = h {
+                if stream {
+                    let t = s.sockets.get_mut::<tcp::Socket>(h);
+                    if t.state() == tcp::State::Closed {
+                        s.sockets.remove(h);
+                    } else {
+                        t.close();
+                        s.orphans.push(h);
+                    }
+                } else {
+                    s.sockets.remove(h);
+                }
+            }
+        });
+    }
+}

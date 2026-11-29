@@ -1,0 +1,261 @@
+//! Legacy (0.9.5) virtio-net driver over the PCI I/O BAR, polled.
+use crate::arch::io::*;
+use crate::mm::frame;
+use crate::phys_to_virt;
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+use smoltcp::phy::{self, DeviceCapabilities, Medium};
+use smoltcp::time::Instant;
+
+const REG_DEV_FEATURES: u16 = 0x00;
+const REG_GUEST_FEATURES: u16 = 0x04;
+const REG_QUEUE_PFN: u16 = 0x08;
+const REG_QUEUE_SIZE: u16 = 0x0c;
+const REG_QUEUE_SEL: u16 = 0x0e;
+const REG_QUEUE_NOTIFY: u16 = 0x10;
+const REG_STATUS: u16 = 0x12;
+const REG_MAC: u16 = 0x14;
+
+const F_MAC: u32 = 1 << 5;
+const DESC_F_WRITE: u16 = 2;
+const HDR: usize = 10; // virtio_net_hdr without MRG_RXBUF
+const BUF: usize = 2048;
+
+#[repr(C)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+struct Queue {
+    io: u16,
+    idx: u16,
+    size: u16,
+    base: *mut u8,
+    used_off: usize,
+    last_used: u16,
+    bufs: u64, // physical base of size*BUF bytes
+}
+
+unsafe impl Send for Queue {}
+
+impl Queue {
+    fn new(io: u16, idx: u16) -> Option<Queue> {
+        unsafe {
+            outw(io + REG_QUEUE_SEL, idx);
+            let size = inw(io + REG_QUEUE_SIZE);
+            if size == 0 {
+                return None;
+            }
+            let n = size as usize;
+            let avail_end = 16 * n + 6 + 2 * n;
+            let used_off = avail_end.next_multiple_of(4096);
+            let total = used_off + (6 + 8 * n).next_multiple_of(4096);
+            let pages = total / 4096;
+            let pa = frame::alloc_contig(pages, 4096)?;
+            core::ptr::write_bytes(phys_to_virt(pa), 0, total);
+            let bufs = frame::alloc_contig(n * BUF / 4096, 4096)?;
+            core::ptr::write_bytes(phys_to_virt(bufs), 0, n * BUF);
+            outl(io + REG_QUEUE_PFN, (pa / 4096) as u32);
+            Some(Queue {
+                io,
+                idx,
+                size,
+                base: phys_to_virt(pa),
+                used_off,
+                last_used: 0,
+                bufs,
+            })
+        }
+    }
+    fn desc(&self, i: u16) -> *mut Desc {
+        unsafe { (self.base as *mut Desc).add(i as usize) }
+    }
+    fn avail_idx(&self) -> *mut u16 {
+        unsafe { self.base.add(16 * self.size as usize + 2) as *mut u16 }
+    }
+    fn avail_ring(&self, i: u16) -> *mut u16 {
+        unsafe {
+            self.base
+                .add(16 * self.size as usize + 4 + 2 * (i % self.size) as usize)
+                as *mut u16
+        }
+    }
+    fn used_idx(&self) -> u16 {
+        unsafe { read_volatile(self.base.add(self.used_off + 2) as *const u16) }
+    }
+    fn used_elem(&self, i: u16) -> (u32, u32) {
+        unsafe {
+            let p = self
+                .base
+                .add(self.used_off + 4 + 8 * (i % self.size) as usize)
+                as *const u32;
+            (read_volatile(p), read_volatile(p.add(1)))
+        }
+    }
+    fn buf(&self, i: u16) -> *mut u8 {
+        phys_to_virt(self.bufs + i as u64 * BUF as u64)
+    }
+    /// Make descriptor `i` (covering its buffer, `len` bytes) available.
+    fn push(&mut self, i: u16, len: u32, flags: u16) {
+        unsafe {
+            write_volatile(
+                self.desc(i),
+                Desc {
+                    addr: self.bufs + i as u64 * BUF as u64,
+                    len,
+                    flags,
+                    next: 0,
+                },
+            );
+            let a = read_volatile(self.avail_idx());
+            write_volatile(self.avail_ring(a), i);
+            fence(Ordering::SeqCst);
+            write_volatile(self.avail_idx(), a.wrapping_add(1));
+            fence(Ordering::SeqCst);
+        }
+    }
+    fn notify(&self) {
+        unsafe { outw(self.io + REG_QUEUE_NOTIFY, self.idx) };
+    }
+    /// Next completed descriptor (id, written length).
+    fn pop_used(&mut self) -> Option<(u16, u32)> {
+        if self.used_idx() == self.last_used {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let (id, len) = self.used_elem(self.last_used);
+        self.last_used = self.last_used.wrapping_add(1);
+        Some((id as u16, len))
+    }
+}
+
+pub struct VirtioNet {
+    pub mac: [u8; 6],
+    rx: Queue,
+    tx: TxQueue,
+}
+
+pub struct TxQueue {
+    q: Queue,
+    free: Vec<u16>,
+}
+
+impl TxQueue {
+    fn reclaim(&mut self) {
+        while let Some((id, _)) = self.q.pop_used() {
+            self.free.push(id);
+        }
+    }
+}
+
+impl VirtioNet {
+    pub fn probe() -> Option<VirtioNet> {
+        let d = crate::pci::scan()
+            .into_iter()
+            .find(|d| d.vendor == 0x1af4 && d.device == 0x1000)?;
+        crate::pci::enable(&d);
+        let bar = crate::pci::bar(&d, 0);
+        if bar & 1 == 0 {
+            crate::kprintln!("virtio-net: BAR0 is not I/O");
+            return None;
+        }
+        let io = (bar & !3) as u16;
+        unsafe {
+            outb(io + REG_STATUS, 0);
+            outb(io + REG_STATUS, 1 | 2); // ACKNOWLEDGE | DRIVER
+            let f = inl(io + REG_DEV_FEATURES);
+            outl(io + REG_GUEST_FEATURES, f & F_MAC);
+            let mut rx = Queue::new(io, 0)?;
+            let tq = Queue::new(io, 1)?;
+            let mut mac = [0u8; 6];
+            for (i, m) in mac.iter_mut().enumerate() {
+                *m = inb(io + REG_MAC + i as u16);
+            }
+            for i in 0..rx.size {
+                rx.push(i, BUF as u32, DESC_F_WRITE);
+            }
+            outb(io + REG_STATUS, 1 | 2 | 4); // DRIVER_OK
+            rx.notify();
+            let free = (0..tq.size).collect();
+            crate::kprintln!(
+                "virtio-net: io={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                io,
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5]
+            );
+            Some(VirtioNet {
+                mac,
+                rx,
+                tx: TxQueue { q: tq, free },
+            })
+        }
+    }
+}
+
+pub struct RxToken(Vec<u8>);
+pub struct TxToken<'a>(&'a mut TxQueue);
+
+impl phy::RxToken for RxToken {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl phy::TxToken for TxToken<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let t = self.0;
+        t.reclaim();
+        let len = len.min(BUF - HDR);
+        let Some(i) = t.free.pop() else {
+            let mut scratch = alloc::vec![0u8; len];
+            return f(&mut scratch);
+        };
+        let b = t.q.buf(i);
+        let r = unsafe {
+            core::ptr::write_bytes(b, 0, HDR);
+            f(core::slice::from_raw_parts_mut(b.add(HDR), len))
+        };
+        t.q.push(i, (HDR + len) as u32, 0);
+        t.q.notify();
+        r
+    }
+}
+
+impl phy::Device for VirtioNet {
+    type RxToken<'a> = RxToken;
+    type TxToken<'a> = TxToken<'a>;
+
+    fn receive(&mut self, _ts: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        let (id, len) = self.rx.pop_used()?;
+        let n = (len as usize).clamp(HDR, BUF);
+        let data =
+            unsafe { core::slice::from_raw_parts(self.rx.buf(id).add(HDR), n - HDR) }.to_vec();
+        self.rx.push(id, BUF as u32, DESC_F_WRITE);
+        self.rx.notify();
+        Some((RxToken(data), TxToken(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _ts: Instant) -> Option<TxToken<'_>> {
+        self.tx.reclaim();
+        if self.tx.free.is_empty() {
+            return None;
+        }
+        Some(TxToken(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1514;
+        c.max_burst_size = Some(64);
+        c
+    }
+}
