@@ -18,7 +18,14 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
     let mut off = 0usize;
     let mut count = 0;
     let mut inodes: BTreeMap<u64, Arc<dyn Node>> = BTreeMap::new();
-    while off + 110 <= data.len() {
+    loop {
+        // Archives may be concatenated, separated by zero padding (as on Linux).
+        while data.get(off) == Some(&0) {
+            off += 1;
+        }
+        if off + 110 > data.len() {
+            break;
+        }
         let h = &data[off..off + 110];
         if &h[0..6] != b"070701" && &h[0..6] != b"070702" {
             return Err(EINVAL);
@@ -42,7 +49,8 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
         let body = &data[data_start..data_end];
         off = (data_start + size + 3) & !3;
         if name == "TRAILER!!!" {
-            return Ok(count);
+            inodes.clear(); // hard link inode numbers are per archive
+            continue;
         }
         let name = name.trim_start_matches("./");
         if name.is_empty() || name == "." {

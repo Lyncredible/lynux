@@ -162,6 +162,41 @@ fn vfs() {
         Err(crate::errno::EINVAL)
     );
     assert_eq!(crate::fs::cpio::unpack(&[0u8; 64], &root), Ok(0));
+    // Concatenated archives (zero padding between) are all unpacked.
+    fn entry(out: &mut alloc::vec::Vec<u8>, name: &str, mode: u32, body: &[u8]) {
+        out.extend_from_slice(b"070701");
+        let fields = [
+            1,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            body.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ];
+        for v in fields {
+            out.extend_from_slice(alloc::format!("{:08x}", v).as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let mut two = alloc::vec::Vec::new();
+    for (name, body) in [("cat1", b"1"), ("cat2", b"2")] {
+        entry(&mut two, name, 0o100644, body);
+        entry(&mut two, "TRAILER!!!", 0, b"");
+        two.resize(two.len().next_multiple_of(512), 0);
+    }
+    assert_eq!(crate::fs::cpio::unpack(&two, &root), Ok(2));
+    assert!(root.lookup("cat1").is_ok() && root.lookup("cat2").is_ok());
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
 }
