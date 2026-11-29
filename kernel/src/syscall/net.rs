@@ -224,8 +224,11 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResul
             return Err(EINVAL);
         }
         Some(
-            crate::arch::time::monotonic_ns()
-                .saturating_add(sec as u64 * 1_000_000_000 + nsec as u64),
+            crate::arch::time::monotonic_ns().saturating_add(
+                (sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64),
+            ),
         )
     } else {
         None
