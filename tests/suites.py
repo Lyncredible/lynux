@@ -6,3 +6,13 @@ def register(test):
     test("hello", "init=/bin/hello", ["TEST PASS hello"], initrd="build/user.cpio")
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
+    test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
+    test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
+         initrd="build/rootfs-base.cpio", script=[
+             ("# ", "echo hi $((6*7))\r"),
+             ("hi 42", "print -P '%n@%m'\r"),
+             ("root@lynux", "stty -a | grep -q icanon && tty && echo tty-$((1+1))\r"),
+             ("tty-2", "sleep 10\r"),
+             ("sleep 10", "\x03"),
+             ("# ", "exit 0\r"),
+         ])

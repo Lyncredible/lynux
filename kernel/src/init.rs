@@ -45,6 +45,7 @@ pub fn setup_dev() {
     ensure_dir(&root, "proc", 0o555);
     ensure_dir(&root, "sys", 0o555);
     ensure_dir(&root, "root", 0o700);
+    crate::fs::procfs::mount_proc();
 }
 
 /// Start PID 1 from `init=PATH` (default /sbin/init), with extra args after `--`.
@@ -75,8 +76,8 @@ pub fn start(cmdline: &str) {
         node: root.clone(),
         path: "/".into(),
     };
-    let node = match path::resolve(&root, &base, &init, true) {
-        Ok(r) => r.node,
+    let (node, canon) = match path::resolve(&root, &base, &init, true) {
+        Ok(r) => (r.node, r.path),
         Err(e) => {
             kprintln!("init {} not found ({:?})", init, e);
             crate::qemu::exit(crate::qemu::EXIT_FAILURE);
@@ -105,7 +106,7 @@ pub fn start(cmdline: &str) {
             crate::qemu::exit(crate::qemu::EXIT_FAILURE);
         }
     };
-    *p.exe.lock() = init.clone();
+    *p.exe.lock() = canon;
     let inner = TaskInner {
         mm: img.mm,
         files: Arc::new(SpinLock::new(fds)),
@@ -125,7 +126,11 @@ pub fn start(cmdline: &str) {
         fs_base: 0,
         gs_base: 0,
         altstack: Default::default(),
-        comm: "init".into(),
+        comm: {
+            let mut c: String = init.rsplit('/').next().unwrap_or("init").into();
+            c.truncate(15);
+            c
+        },
     };
     let tf = crate::arch::TrapFrame {
         rip: img.entry,

@@ -213,7 +213,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         99 => misc::sys_sysinfo(a[0]),
         100 => time::sys_times(a[0]),
         102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid
-        105 | 106 | 113 | 114 | 117 | 119 | 116 => Ok(0), // set*id, setgroups
+        105 | 106 | 113 | 114 | 117 | 119 | 116 | 122 | 123 => Ok(0), // set*id, setgroups, setfs*id
         115 => misc::sys_getgroups(a[0] as i32, a[1]),
         118 | 120 => misc::sys_getresid(a[0], a[1], a[2]),
         109 => proc::sys_setpgid(i(a[0]), i(a[1])),

@@ -133,6 +133,18 @@ fn walk(
         }
         let mut child = cur.lookup(&c)?;
         if child.kind() == Kind::Symlink && (!last || follow_last || trailing_slash) {
+            if let Some((target, tpath)) = child.magic_link() {
+                links += 1;
+                if links > 40 {
+                    return Err(ELOOP);
+                }
+                comps = split(&tpath).map(|s| s.to_string()).collect();
+                if queue.is_empty() {
+                    return Ok((target, comps, None));
+                }
+                cur = target;
+                continue;
+            }
             links += 1;
             if links > 40 {
                 return Err(ELOOP);

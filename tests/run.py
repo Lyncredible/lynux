@@ -14,9 +14,12 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 TESTS = {}
 
 
-def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None):
+def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None):
+    """`script`: list of (wait_for, send) pairs for interactive tests; the
+    console output must contain `wait_for` (after the previous match) before
+    `send` is typed."""
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
-                       timeout=timeout, needs=needs)
+                       timeout=timeout, needs=needs, script=script)
 
 
 test("boot", "test=boot", ["TEST PASS boot"])
@@ -39,12 +42,7 @@ def run_one(name, t, verbose):
     if t["needs"] and not os.path.exists(t["needs"] if os.path.isabs(t["needs"]) else os.path.join(ROOT, t["needs"])):
         return None, "skipped (missing %s)" % t["needs"]
     start = time.time()
-    try:
-        p = subprocess.run([QEMU, KERNEL, initrd, t["cmdline"]], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=t["timeout"])
-        out, code = p.stdout.decode("utf-8", "replace"), p.returncode
-    except subprocess.TimeoutExpired as e:
-        out, code = (e.stdout or b"").decode("utf-8", "replace"), "timeout"
+    out, code = run_qemu([QEMU, KERNEL, initrd, t["cmdline"]], t["timeout"], t["script"] or [])
     dt = time.time() - start
     missing = [e for e in t["expect"] if e not in out]
     ok = code == QEMU_PASS and not missing and "KERNEL PANIC" not in out
@@ -54,6 +52,54 @@ def run_one(name, t, verbose):
     if missing:
         msg += " missing=%r" % missing
     return ok, msg
+
+
+def run_qemu(cmd, timeout, script):
+    """Run QEMU, feeding `script` interactively. Returns (output, exit code)."""
+    import threading
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    buf = bytearray()
+    cond = threading.Condition()
+
+    def reader():
+        while True:
+            b = p.stdout.read1(65536)
+            if not b:
+                break
+            with cond:
+                buf.extend(b)
+                cond.notify_all()
+        with cond:
+            cond.notify_all()
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    deadline = time.time() + timeout
+    pos = 0
+    code = None
+    try:
+        for want, send in script:
+            w = want.encode()
+            with cond:
+                while True:
+                    i = buf.find(w, pos)
+                    if i >= 0:
+                        pos = i + len(w)
+                        break
+                    left = deadline - time.time()
+                    if left <= 0 or p.poll() is not None:
+                        raise TimeoutError(want)
+                    cond.wait(min(left, 0.5))
+            time.sleep(0.05)
+            p.stdin.write(send.encode())
+            p.stdin.flush()
+        code = p.wait(timeout=max(1, deadline - time.time()))
+    except (TimeoutError, subprocess.TimeoutExpired, BrokenPipeError):
+        p.kill()
+        p.wait()
+        code = "timeout"
+    th.join(5)
+    return buf.decode("utf-8", "replace"), code
 
 
 def main():

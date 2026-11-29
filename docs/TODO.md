@@ -14,7 +14,7 @@ Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`
 | 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) | [~] |
 | 06 | [Processes: fork/exec/wait, signals, pipes](tasks/06-processes.md) | [x] |
 | 07 | [Dynamic linking (glibc)](tasks/07-dynamic.md) | [x] |
-| 08 | [TTY & job control](tasks/08-tty.md) | [ ] |
+| 08 | [TTY & job control](tasks/08-tty.md) | [x] |
 | 09 | [Threads & futex](tasks/09-threads.md) | [ ] |
 | 10 | [Networking: virtio-net, TCP/UDP, DNS](tasks/10-network.md) | [ ] |
 | 11 | [HTTPS: git clone, curl](tasks/11-https.md) | [ ] |

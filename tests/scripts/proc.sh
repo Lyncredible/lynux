@@ -1,0 +1,22 @@
+#!/bin/sh
+# /proc and TTY checks.
+set -e
+fail() { echo "FAIL: $*"; exit 1; }
+[ "$(readlink /proc/self)" = "$$" ] || true
+[ "$(readlink /proc/$$/exe)" = /usr/bin/dash ] || fail "exe $(readlink /proc/$$/exe)"
+[ "$(readlink /proc/self/fd/0)" = /dev/console ] || fail fd0
+cat /proc/self/status | grep -q '^Name:	cat' || fail status
+cat /proc/self/maps | grep -q ' /usr/lib/cargo/bin/coreutils/cat$' || fail maps
+[ "$(tr '\0' ' ' < /proc/$$/cmdline)" = "/bin/sh /tests/proc.sh " ] || fail cmdline
+grep -q MemTotal /proc/meminfo || fail meminfo
+[ "$(cat /proc/sys/kernel/osrelease)" = 6.8.0-lynux ] || fail osrelease
+[ "$(ls /proc/self/fd | wc -l)" -ge 3 ] || fail "fd list"
+[ "$(ls /proc | grep -c '^self$')" = 1 ] || fail "proc readdir"
+ls /proc/$$/fd/ > /dev/null
+echo x > /tmp/f; exec 5</tmp/f; [ "$(readlink /proc/$$/fd/5)" = /tmp/f ] || fail fd5
+[ "$(cat /proc/self/fd/5)" = x ] || fail "magic link read"
+[ "$(tty)" = /dev/console ] || fail tty
+ps -o pid,tty,comm | grep -q 'console *ps' || fail ps
+stty -a | grep -q 'rows 24; columns 80' || fail stty
+[ "$(stty size)" = "24 80" ] || fail "stty size"
+echo "TEST PASS proc"

@@ -157,7 +157,10 @@ impl Node for TmpNode {
 
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
         match self.kind() {
-            Kind::CharDev | Kind::BlockDev => crate::dev::open(self.rdev(), flags),
+            Kind::CharDev | Kind::BlockDev => {
+                let rdev = self.rdev();
+                crate::dev::open(self, rdev, flags)
+            }
             Kind::Fifo => crate::pipe::open_fifo(&self, flags),
             _ => Ok(self),
         }
