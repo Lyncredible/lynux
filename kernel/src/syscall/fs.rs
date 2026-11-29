@@ -202,6 +202,9 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
 fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
+    if len < f.node.io_min() {
+        return Err(EINVAL);
+    }
     if len == 0 {
         return Ok(0);
     }
@@ -235,6 +238,9 @@ fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
 fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
+    if len < f.node.io_min() {
+        return Err(EINVAL);
+    }
     while total < len || len == 0 {
         let want = (len - total).min(CHUNK);
         let data = uaccess::read_vec(buf + total as u64, want)?;
@@ -1019,6 +1025,21 @@ pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     };
     uaccess::write::<[i32; 2]>(fds, [a as i32, b as i32])?;
     Ok(0)
+}
+
+pub fn sys_eventfd2(init: u64, flags: u32) -> KResult<u64> {
+    if flags & !(1 | O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let node = crate::eventfd::EventFd::new(init as u32 as u64, flags);
+    install_fd(
+        File::new(
+            node,
+            O_RDWR | (flags & O_NONBLOCK),
+            "anon_inode:[eventfd]".into(),
+        ),
+        flags & O_CLOEXEC != 0,
+    )
 }
 
 pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {

@@ -58,3 +58,13 @@ cmd:sha256sum
 tree:/usr/share/terminfo
 ?tree:/lib/terminfo
 ?tree:/etc/terminfo
+# Network tools
+cmd:curl
+cmd:git
+tree:/usr/lib/git-core
+tree:/usr/share/git-core
+/etc/ssl/certs/ca-certificates.crt
+/etc/ssl/openssl.cnf
+/usr/lib/ssl/cert.pem
+/usr/lib/ssl/certs
+/usr/lib/ssl/openssl.cnf

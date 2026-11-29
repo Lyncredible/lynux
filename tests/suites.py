@@ -8,6 +8,10 @@ def register(test):
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
+    test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",
+         fixture="https")
+    test("https-live", "init=/bin/sh -- /tests/https-live.sh", ["TEST PASS https-live"],
+         initrd="build/rootfs-base.cpio", timeout=120, live=True)
     test("tty", "init=/tests/tty", ["TEST PASS tty"], initrd="build/rootfs-base.cpio",
          script=[("ready-vtime", "ab"), ("ready-queued", "xy")])
     test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
