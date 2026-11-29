@@ -20,6 +20,19 @@ static void handler(int s, siginfo_t *si, void *u) {
     got = s, code = si->si_code, val = si->si_value.sival_int;
 }
 
+static atomic_int counted, release_thread;
+static volatile pid_t target_tid;
+static void counter(int s, siginfo_t *si, void *u) {
+    (void)s, (void)si, (void)u;
+    atomic_fetch_add(&counted, 1);
+}
+static void *tid_thread(void *a) {
+    (void)a;
+    target_tid = gettid();
+    while (!atomic_load(&release_thread)) usleep(1000);
+    return NULL;
+}
+
 static atomic_int thread_calls;
 static void notify(union sigval v) {
     if (v.sival_int == 77) atomic_fetch_add(&thread_calls, 1);
@@ -78,10 +91,58 @@ int main(void) {
     siginfo_t si;
     CHECK(sigwaitinfo(&set, &si) == SIGRTMIN + 1 && si.si_code == SI_TIMER && si.si_value.sival_int == 42);
     CHECK(si.si_overrun >= 3);
-    CHECK(timer_getoverrun(t) >= 0);
+    // timer_getoverrun reports the overrun of the last delivered signal.
+    CHECK(timer_getoverrun(t) == si.si_overrun);
     CHECK(timer_delete(t) == 0);
     CHECK(timer_delete(t) == -1 && errno == EINVAL);
     sigprocmask(SIG_UNBLOCK, &set, NULL);
+    // Two timers sharing one (RT) signal: both notifications arrive, each
+    // with its own sigval, and nothing is left pending.
+    int rs = SIGRTMIN + 2;
+    sigemptyset(&set);
+    sigaddset(&set, rs);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    timer_t ta, tb;
+    struct sigevent ea = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = rs, .sigev_value.sival_int = 101};
+    struct sigevent eb = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = rs, .sigev_value.sival_int = 202};
+    CHECK(timer_create(CLOCK_MONOTONIC, &ea, &ta) == 0 && timer_create(CLOCK_MONOTONIC, &eb, &tb) == 0);
+    struct itimerspec once = {.it_value.tv_nsec = 10000000};
+    CHECK(timer_settime(ta, 0, &once, NULL) == 0 && timer_settime(tb, 0, &once, NULL) == 0);
+    usleep(50000);
+    struct timespec zero = {0, 0}, sec = {1, 0};
+    int sum = 0;
+    for (int k = 0; k < 2; k++) {
+        CHECK(sigtimedwait(&set, &si, &sec) == rs && si.si_code == SI_TIMER);
+        sum += si.si_value.sival_int;
+    }
+    CHECK(sum == 303);
+    CHECK(sigtimedwait(&set, &si, &zero) == -1 && errno == EAGAIN);
+    // Consumed without siginfo (NULL info): the timer can fire again.
+    CHECK(timer_settime(ta, 0, &once, NULL) == 0);
+    CHECK(sigtimedwait(&set, NULL, &sec) == rs);
+    CHECK(timer_settime(ta, 0, &once, NULL) == 0);
+    CHECK(sigtimedwait(&set, &si, &sec) == rs && si.si_value.sival_int == 101);
+    timer_delete(ta);
+    timer_delete(tb);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    // SIGEV_THREAD_ID whose target exited: dropped, not sent to the process.
+    sa.sa_sigaction = counter;
+    sigaction(SIGRTMIN + 3, &sa, NULL);
+    pthread_t tt;
+    CHECK(pthread_create(&tt, NULL, tid_thread, NULL) == 0);
+    while (!target_tid) usleep(1000);
+    struct sigevent et = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGRTMIN + 3};
+    et._sigev_un._tid = target_tid;
+    timer_t td;
+    CHECK(timer_create(CLOCK_MONOTONIC, &et, &td) == 0);
+    atomic_store(&release_thread, 1);
+    pthread_join(tt, NULL);
+    usleep(20000);
+    struct itimerspec rep2 = {.it_value.tv_nsec = 5000000, .it_interval.tv_nsec = 5000000};
+    CHECK(timer_settime(td, 0, &rep2, NULL) == 0);
+    usleep(60000);
+    timer_delete(td);
+    CHECK(atomic_load(&counted) == 0);
     printf("signal timers ok\n");
     // SIGEV_THREAD (glibc helper thread + sigwaitinfo on SIGTIMER).
     struct sigevent te = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = notify, .sigev_value.sival_int = 77};

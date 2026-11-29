@@ -29,7 +29,7 @@ impl SignalFd {
     }
 
     /// Dequeue one signal in the mask pending for the caller.
-    fn take(&self) -> Option<u32> {
+    fn take(&self) -> Option<(u32, Option<crate::task::itimer::TimerInfo>)> {
         let want = *self.mask.lock();
         let t = current();
         let mut i = t.inner.lock();
@@ -39,12 +39,8 @@ impl SignalFd {
             return None;
         }
         let sig = avail.trailing_zeros() + 1;
-        if i.pending & bit(sig) != 0 {
-            i.pending &= !bit(sig);
-        } else {
-            s.shared_pending &= !bit(sig);
-        }
-        Some(sig)
+        let info = crate::task::signal::take_pending(t, &mut i, &mut s, sig);
+        Some((sig, info))
     }
 
     fn pending(&self) -> bool {
@@ -97,7 +93,7 @@ impl Node for SignalFd {
         };
         let mut n = 0;
         let mut sig = Some(first);
-        while let Some(s) = sig {
+        while let Some((s, timer)) = sig {
             let rec = &mut buf[n..n + INFO];
             rec.fill(0);
             rec[0..4].copy_from_slice(&s.to_le_bytes()); // ssi_signo
@@ -107,6 +103,12 @@ impl Node for SignalFd {
                     rec[12..16].copy_from_slice(&pid.to_le_bytes());
                     rec[40..44].copy_from_slice(&status.to_le_bytes());
                 }
+            } else if let Some((id, overrun, value)) = timer {
+                rec[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // SI_TIMER
+                rec[24..28].copy_from_slice(&id.to_le_bytes()); // ssi_tid
+                rec[32..36].copy_from_slice(&overrun.to_le_bytes()); // ssi_overrun
+                rec[44..48].copy_from_slice(&(value as i32).to_le_bytes()); // ssi_int
+                rec[48..56].copy_from_slice(&value.to_le_bytes()); // ssi_ptr
             } else {
                 rec[8..12].copy_from_slice(&0i32.to_le_bytes()); // SI_USER
             }

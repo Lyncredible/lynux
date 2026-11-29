@@ -100,6 +100,41 @@ fn ignored(p: &Process, sig: u32) -> bool {
     a.handler == SIG_IGN || (a.handler == SIG_DFL && default_action(sig) == Default_::Ign)
 }
 
+/// Whether a process-directed `sig` would be dropped at once (ignored, and
+/// neither blocked nor traced anywhere).
+pub fn discarded(p: &Process, sig: u32) -> bool {
+    ignored(p, sig)
+        && !p.threads.lock().iter().any(|t| {
+            t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed)
+        })
+}
+
+/// Take pending `sig` for `t` (its own pending set first), consuming the
+/// matching timer notification; another queued notification for the same
+/// signal re-raises it.
+pub fn take_pending(
+    t: &Task,
+    i: &mut super::TaskInner,
+    s: &mut super::SigState,
+    sig: u32,
+) -> Option<super::itimer::TimerInfo> {
+    let own = i.pending & bit(sig) != 0;
+    if own {
+        i.pending &= !bit(sig);
+    } else {
+        s.shared_pending &= !bit(sig);
+    }
+    let (info, more) = super::itimer::consume(t.process.pid, t.tid, sig, own);
+    if more {
+        if own {
+            i.pending |= bit(sig);
+        } else {
+            s.shared_pending |= bit(sig);
+        }
+    }
+    info
+}
+
 /// Send a signal to a whole process.
 pub fn send_process(p: &Arc<Process>, sig: u32) {
     if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
@@ -164,7 +199,7 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
 
 /// Fill a 128-byte siginfo_t for `sig` being delivered (SIGCHLD and timer
 /// details; SI_USER otherwise).
-pub fn fill_siginfo(p: &Process, sig: u32, b: &mut [u8]) {
+pub fn fill_siginfo(p: &Process, sig: u32, timer: Option<super::itimer::TimerInfo>, b: &mut [u8]) {
     b[..128].fill(0);
     b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
     if sig == SIGCHLD {
@@ -173,7 +208,7 @@ pub fn fill_siginfo(p: &Process, sig: u32, b: &mut [u8]) {
             b[16..20].copy_from_slice(&pid.to_le_bytes());
             b[24..28].copy_from_slice(&status.to_le_bytes());
         }
-    } else if let Some((id, overrun, value)) = super::itimer::take_info(p, sig) {
+    } else if let Some((id, overrun, value)) = timer {
         b[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // SI_TIMER
         b[16..20].copy_from_slice(&id.to_le_bytes());
         b[20..24].copy_from_slice(&overrun.to_le_bytes());
@@ -260,7 +295,7 @@ const INFO_OFF: u64 = UC_OFF + 304;
 const FRAME_SIZE: u64 = INFO_OFF + 128;
 
 /// Pick a pending deliverable signal and dequeue it.
-fn dequeue(t: &Task) -> Option<u32> {
+fn dequeue(t: &Task) -> Option<(u32, Option<super::itimer::TimerInfo>)> {
     let mut i = t.inner.lock();
     let mut s = t.process.sig.lock();
     let avail = (i.pending | s.shared_pending) & (!i.sigmask | UNBLOCKABLE);
@@ -268,12 +303,8 @@ fn dequeue(t: &Task) -> Option<u32> {
         return None;
     }
     let sig = avail.trailing_zeros() + 1;
-    if i.pending & bit(sig) != 0 {
-        i.pending &= !bit(sig);
-    } else {
-        s.shared_pending &= !bit(sig);
-    }
-    Some(sig)
+    let info = take_pending(t, &mut i, &mut s, sig);
+    Some((sig, info))
 }
 
 /// Deliver pending signals before returning to user mode.
@@ -283,13 +314,17 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         super::exit::do_exit_thread();
     }
     super::ptrace::pending_traps(tf);
-    while let Some(mut sig) = dequeue(t) {
+    while let Some((mut sig, mut timer)) = dequeue(t) {
         if sig == SIGKILL {
             super::exit::exit_group(sig as i32);
         }
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
+            let orig = sig;
             sig = super::ptrace::signal_stop(tf, sig);
+            if sig != orig {
+                timer = None; // replaced by the tracer
+            }
             if sig == 0 {
                 continue;
             }
@@ -318,7 +353,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             },
             _ => {
                 restart_syscall(tf, act.flags & SA_RESTART != 0);
-                if setup_frame(t, tf, sig, &act).is_err() {
+                if setup_frame(t, tf, sig, timer, &act).is_err() {
                     super::exit::exit_group(SIGSEGV as i32);
                 }
                 if act.flags & SA_RESETHAND != 0 {
@@ -371,7 +406,13 @@ fn stop_process(sig: u32) {
     }
 }
 
-fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResult<()> {
+fn setup_frame(
+    t: &Task,
+    tf: &mut TrapFrame,
+    sig: u32,
+    timer: Option<super::itimer::TimerInfo>,
+    act: &SigAction,
+) -> KResult<()> {
     let (mask, alt) = {
         let i = t.inner.lock();
         (i.saved_mask.unwrap_or(i.sigmask), i.altstack)
@@ -422,6 +463,7 @@ fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResu
     fill_siginfo(
         &t.process,
         sig,
+        timer,
         &mut buf[INFO_OFF as usize..INFO_OFF as usize + 128],
     );
     uaccess::write_bytes(frame, &buf)?;
