@@ -178,10 +178,10 @@ pub fn timer_tick(tf: &mut arch::TrapFrame) {
     let ticks = arch::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
     if task::has_current() {
         task::tick(ticks);
+        task::acct::tick(tf.from_user(), ticks);
         task::itimer::tick(arch::time::monotonic_ns());
         net::tick();
     }
-    let _ = tf;
 }
 
 /// Called for each byte received on COM1.

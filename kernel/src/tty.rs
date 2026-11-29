@@ -430,6 +430,10 @@ impl Tty {
         self.st.lock().session
     }
 
+    pub fn fg_pgrp(&self) -> u32 {
+        self.st.lock().pgrp
+    }
+
     /// Master closed (or vhangup): SIGHUP+SIGCONT to the session leader and
     /// foreground group, which lose the terminal.
     pub fn hangup(&self) {
@@ -778,6 +782,11 @@ pub fn ctty(sid: u32) -> Option<TtyRef> {
         .into_iter()
         .find(|t| t.session() == sid)
         .map(TtyRef::Pty)
+}
+
+/// Foreground process group of session `sid`'s terminal (-1: none).
+pub fn ctty_pgrp(sid: u32) -> i32 {
+    ctty(sid).map(|t| t.get().fg_pgrp() as i32).unwrap_or(-1)
 }
 
 /// tty_nr for /proc/PID/stat (0: none).

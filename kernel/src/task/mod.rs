@@ -1,4 +1,5 @@
 //! Tasks (threads), processes (thread groups) and the round-robin scheduler.
+pub mod acct;
 pub mod exit;
 pub mod itimer;
 pub mod ptrace;
@@ -16,7 +17,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use signal::{SigAction, SigSet};
 use switch::FpuState;
 use wait::WaitQueue;
@@ -70,6 +71,7 @@ pub struct Task {
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
     pub ptrace: ptrace::PtraceTask,
+    pub times: acct::Times,
 }
 
 unsafe impl Sync for Task {}
@@ -162,6 +164,13 @@ pub struct Process {
     pub nice: AtomicI32,
     /// Threads traced by this process (kept until their exit is waited for).
     pub tracees: SpinLock<Vec<Arc<Task>>>,
+    /// CPU time of exited threads, and of reaped children (ns).
+    pub dead_times: acct::Times,
+    pub child_times: acct::Times,
+    pub maxrss_kb: AtomicU64,
+    pub cmaxrss_kb: AtomicU64,
+    /// Monotonic time of creation.
+    pub start_ns: u64,
 }
 
 impl Process {
@@ -193,6 +202,11 @@ impl Process {
             exe: SpinLock::new(String::new()),
             rlimits: SpinLock::new(rl),
             tracees: SpinLock::new(Vec::new()),
+            dead_times: acct::Times::default(),
+            child_times: acct::Times::default(),
+            maxrss_kb: AtomicU64::new(0),
+            cmaxrss_kb: AtomicU64::new(0),
+            start_ns: crate::arch::time::monotonic_ns(),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -301,6 +315,7 @@ pub fn new_task(
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
         ptrace: ptrace::PtraceTask::new(),
+        times: acct::Times::default(),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.
@@ -404,6 +419,7 @@ pub fn schedule() {
         return;
     }
     next.set_state(State::Running);
+    acct::CTXT.fetch_add(1, Ordering::Relaxed);
     unsafe {
         (*prev.fpu.get()).save();
         (*next.fpu.get()).restore();

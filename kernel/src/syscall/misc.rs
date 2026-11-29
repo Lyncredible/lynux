@@ -70,12 +70,19 @@ pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
     Ok(0)
 }
 
-pub fn sys_getrusage(_who: i32, buf: u64) -> KResult<u64> {
-    let mut b = [0u8; 144];
-    let ns = crate::arch::time::monotonic_ns();
-    let us = ns / 1000;
-    b[0..8].copy_from_slice(&((us / 1_000_000) as i64).to_le_bytes());
-    b[8..16].copy_from_slice(&((us % 1_000_000) as i64).to_le_bytes());
+pub fn sys_getrusage(who: i32, buf: u64) -> KResult<u64> {
+    use crate::task::acct;
+    let t = current();
+    let p = &t.process;
+    let b = match who {
+        0 => acct::rusage(acct::process_times(p), acct::note_rss(p, &t.mm())),
+        -1 => acct::rusage(
+            p.child_times.get(),
+            p.cmaxrss_kb.load(core::sync::atomic::Ordering::Relaxed),
+        ),
+        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm())),
+        _ => return Err(EINVAL),
+    };
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }

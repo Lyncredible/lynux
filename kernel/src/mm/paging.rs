@@ -134,6 +134,13 @@ pub fn free_root(root: u64) {
     frame::decref(root);
 }
 
+/// Number of present user pages.
+pub fn count_user_pages(root: u64) -> u64 {
+    let mut n = 0;
+    for_each_present(root, 0, USER_TOP, &mut |_, _| n += 1);
+    n
+}
+
 /// Call `f(va, pte)` for every present leaf PTE with `start <= va < end` (user half),
 /// skipping absent upper-level tables.
 pub fn for_each_present(root: u64, start: u64, end: u64, f: &mut dyn FnMut(u64, &mut u64)) {

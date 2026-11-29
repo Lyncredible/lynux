@@ -121,6 +121,7 @@ fn do_clone(
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         parent.children.lock().push(p.clone());
         register_process(&p);
+        crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
         crate::tty::process_forked(&me.process, &p);
         p
     };
@@ -352,6 +353,7 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
         Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
         Err(_) => return Err(EINTR),
     };
+    let mut ru_done = false;
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
         // Reap (a traced thread's exit is only removed from the tracee list).
         crate::task::ptrace::reaped(&me, cpid);
@@ -364,6 +366,20 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
             }
             return Ok(cpid as u64);
         }
+        let child = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
+        if let Some(c) = &child {
+            crate::task::acct::reaped(&me, c);
+            if rusage != 0 {
+                let t = crate::task::acct::process_times(c);
+                let (cu, cs) = c.child_times.get();
+                let rss = c.maxrss_kb.load(Ordering::Relaxed);
+                uaccess::write_bytes(
+                    rusage,
+                    &crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss),
+                )?;
+                ru_done = true;
+            }
+        }
         me.children.lock().retain(|c| c.pid != cpid);
         unregister_process(cpid);
         super::fs::release_all_locks(cpid);
@@ -371,7 +387,7 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
     if status != 0 && cpid != 0 {
         uaccess::write::<i32>(status, st)?;
     }
-    if rusage != 0 {
+    if rusage != 0 && !ru_done {
         uaccess::write_bytes(rusage, &[0u8; 144])?;
     }
     Ok(cpid as u64)

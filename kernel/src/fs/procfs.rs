@@ -36,10 +36,20 @@ struct GenFile {
     genf: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
 }
 
-/// Snapshot of a generated file for one open.
+/// A generated file for one open: content is produced at open and again
+/// on each read from offset 0 (seq_file semantics, for pread/lseek readers like top).
 struct Snapshot {
-    ino: u64,
-    data: Vec<u8>,
+    src: Arc<GenFile>,
+    data: crate::sync::SpinLock<Vec<u8>>,
+}
+
+fn copy_out(data: &[u8], off: u64, buf: &mut [u8]) -> usize {
+    if off as usize >= data.len() {
+        return 0;
+    }
+    let n = buf.len().min(data.len() - off as usize);
+    buf[..n].copy_from_slice(&data[off as usize..off as usize + n]);
+    n
 }
 
 impl Node for GenFile {
@@ -47,14 +57,14 @@ impl Node for GenFile {
         stat_of(self.ino, S_IFREG | 0o444, 0)
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let data = (self.genf)();
         Ok(Arc::new(Snapshot {
-            ino: self.ino,
-            data: (self.genf)(),
+            src: self,
+            data: crate::sync::SpinLock::new(data),
         }))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        let d = (self.genf)();
-        Snapshot { ino: 0, data: d }.read_at(off, buf, false)
+        Ok(copy_out(&(self.genf)(), off, buf))
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -63,18 +73,17 @@ impl Node for GenFile {
 
 impl Node for Snapshot {
     fn stat(&self) -> Stat {
-        stat_of(self.ino, S_IFREG | 0o444, 0)
+        self.src.stat()
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        if off as usize >= self.data.len() {
-            return Ok(0);
+        if off == 0 {
+            let d = (self.src.genf)();
+            *self.data.lock() = d;
         }
-        let n = buf.len().min(self.data.len() - off as usize);
-        buf[..n].copy_from_slice(&self.data[off as usize..off as usize + n]);
-        Ok(n)
+        Ok(copy_out(&self.data.lock(), off, buf))
     }
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
         Ok(buf.len())
@@ -240,14 +249,52 @@ fn state_char(p: &Process) -> char {
     } else if p.stopped.load(core::sync::atomic::Ordering::Relaxed) {
         'T'
     } else {
-        match p.main_thread().map(|t| t.state()) {
-            Some(task::State::Running) | Some(task::State::Runnable) => 'R',
-            _ => 'S',
+        match p.main_thread() {
+            Some(t) if t.ptrace.st.lock().stopped => 't',
+            Some(t) => match t.state() {
+                task::State::Running | task::State::Runnable => 'R',
+                task::State::Uninterruptible => 'D',
+                task::State::Stopped => 'T',
+                _ => 'S',
+            },
+            None => 'Z',
         }
     }
 }
 
+/// Memory figures of a process: (vsize bytes, rss pages, mm layout).
+fn mem_of(p: &Process) -> (u64, u64, [u64; 7]) {
+    match p.main_thread() {
+        Some(t) => {
+            let mm = t.mm();
+            let (vs, rss) = (task::acct::vsize(&mm), task::acct::rss_pages(&mm));
+            let i = mm.inner.lock();
+            let (code_start, code_end) = i
+                .vmas
+                .values()
+                .find(|v| v.prot & 4 != 0 && v.file.is_some())
+                .map(|v| (v.start, v.end))
+                .unwrap_or((0, 0));
+            (
+                vs,
+                rss,
+                [
+                    code_start,
+                    code_end,
+                    i.brk_start,
+                    i.arg_start,
+                    i.arg_end,
+                    i.env_start,
+                    i.env_end,
+                ],
+            )
+        }
+        None => (0, 0, [0; 7]),
+    }
+}
+
 fn pid_stat(p: &Arc<Process>) -> String {
+    use task::acct::{clock_t, process_times};
     let t = p.main_thread();
     let comm = t
         .as_ref()
@@ -255,8 +302,22 @@ fn pid_stat(p: &Arc<Process>) -> String {
         .unwrap_or_default();
     let ppid = p.parent().map(|x| x.pid).unwrap_or(0);
     let tty = crate::tty::ctty_nr(p.sid());
+    let tpgid = crate::tty::ctty_pgrp(p.sid());
+    let (u, st) = process_times(p);
+    let (cu, cs) = p.child_times.get();
+    let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
+    let (vsize, rss, l) = mem_of(p);
+    let (mask, pend) = t
+        .as_ref()
+        .map(|t| {
+            let i = t.inner.lock();
+            (i.sigmask, i.pending)
+        })
+        .unwrap_or((0, 0));
+    let (ign, caught) = sig_sets(p);
+    let code = p.zombie.lock().unwrap_or(0);
     format!(
-        "{} ({}) {} {} {} {} {} -1 4194560 0 0 0 0 0 0 0 0 20 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({}) {} {} {} {} {} {} 4194560 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
         p.pid,
         comm,
         state_char(p),
@@ -264,7 +325,58 @@ fn pid_stat(p: &Arc<Process>) -> String {
         p.pgid(),
         p.sid(),
         tty,
-        p.threads.lock().len()
+        tpgid,
+        clock_t(u),
+        clock_t(st),
+        clock_t(cu),
+        clock_t(cs),
+        20 + nice,
+        nice,
+        p.threads.lock().len(),
+        clock_t(p.start_ns),
+        vsize,
+        rss,
+        u64::MAX,
+        l[0],
+        l[1],
+        l[3], // startstack (approx.: argv)
+        pend | p.sig.lock().shared_pending,
+        mask,
+        ign,
+        caught,
+        0, // start_data
+        0, // end_data
+        l[2],
+        l[3],
+        l[4],
+        l[5],
+        l[6],
+        code
+    )
+}
+
+fn sig_sets(p: &Process) -> (u64, u64) {
+    let s = p.sig.lock();
+    let (mut ign, mut caught) = (0u64, 0u64);
+    for i in 1..65 {
+        match s.actions[i].handler {
+            0 => {}
+            1 => ign |= 1 << (i - 1),
+            _ => caught |= 1 << (i - 1),
+        }
+    }
+    (ign, caught)
+}
+
+fn pid_statm(p: &Process) -> String {
+    let (vsize, rss, l) = mem_of(p);
+    let text = (l[1] - l[0]) / 4096;
+    format!(
+        "{} {} 0 {} 0 {} 0\n",
+        vsize / 4096,
+        rss,
+        text,
+        (vsize / 4096).saturating_sub(text)
     )
 }
 
@@ -281,22 +393,31 @@ fn pid_status(p: &Arc<Process>) -> String {
             (i.sigmask, i.pending)
         })
         .unwrap_or((0, 0));
+    let (ign, caught) = sig_sets(p);
     let s = p.sig.lock();
-    let (mut ign, mut caught) = (0u64, 0u64);
-    for i in 1..65 {
-        match s.actions[i].handler {
-            0 => {}
-            1 => ign |= 1 << (i - 1),
-            _ => caught |= 1 << (i - 1),
-        }
-    }
+    let tracer = t
+        .as_ref()
+        .and_then(|t| t.ptrace.st.lock().tracer.upgrade())
+        .map(|x| x.pid)
+        .unwrap_or(0);
+    let (vsize, rss, _) = mem_of(p);
+    let peak = p
+        .maxrss_kb
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCpus_allowed_list:\t0\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCpus_allowed_list:\t0\n",
         comm,
         state_char(p),
         p.pid,
         p.pid,
         p.parent().map(|x| x.pid).unwrap_or(0),
+        tracer,
+        vsize / 1024,
+        vsize / 1024,
+        peak,
+        rss * 4,
+        rss * 4,
         p.threads.lock().len(),
         pend,
         s.shared_pending,
@@ -418,7 +539,11 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 }),
                 "mounts" => genf(ino, || mounts().into_bytes()),
                 "mountinfo" => genf(ino, || mountinfo().into_bytes()),
-                "statm" => genf(ino, || b"1000 500 100 100 0 500 0\n".to_vec()),
+                "statm" => genf(ino, move || {
+                    task::find_process(pid)
+                        .map(|p| pid_statm(&p).into_bytes())
+                        .unwrap_or_default()
+                }),
                 "limits" => genf(ino, || {
                     b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 4096                 files\n".to_vec()
                 }),
@@ -501,6 +626,61 @@ fn mountinfo() -> String {
         );
     }
     s
+}
+
+fn loadavg() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let f = |i: usize| {
+        let v = task::acct::LOADAVG[i].load(Relaxed);
+        format!("{}.{:02}", v >> 11, ((v & 2047) * 100) >> 11)
+    };
+    let all = task::all_processes();
+    let running = all
+        .iter()
+        .flat_map(|p| p.threads.lock().clone())
+        .filter(|t| matches!(t.state(), task::State::Running | task::State::Runnable))
+        .count();
+    let last = all.iter().map(|p| p.pid).max().unwrap_or(1);
+    format!(
+        "{} {} {} {}/{} {}\n",
+        f(0),
+        f(1),
+        f(2),
+        running,
+        all.len(),
+        last
+    )
+}
+
+fn proc_stat() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    use task::acct::*;
+    // /proc/stat is in USER_HZ (100) units.
+    let d = crate::arch::time::HZ / 100;
+    let (u, s, i) = (
+        CPU_USER.load(Relaxed) / d,
+        CPU_SYS.load(Relaxed) / d,
+        CPU_IDLE.load(Relaxed) / d,
+    );
+    let btime =
+        (crate::arch::time::realtime_ns() - crate::arch::time::monotonic_ns()) / 1_000_000_000;
+    let threads: Vec<_> = task::all_processes()
+        .iter()
+        .flat_map(|p| p.threads.lock().clone())
+        .collect();
+    let running = threads
+        .iter()
+        .filter(|t| matches!(t.state(), task::State::Running | task::State::Runnable))
+        .count();
+    let blocked = threads
+        .iter()
+        .filter(|t| t.state() == task::State::Uninterruptible)
+        .count();
+    format!(
+        "cpu  {u} 0 {s} {i} 0 0 0 0 0 0\ncpu0 {u} 0 {s} {i} 0 0 0 0 0 0\nintr 0\nctxt {}\nbtime {btime}\nprocesses {}\nprocs_running {running}\nprocs_blocked {blocked}\nsoftirq 0\n",
+        CTXT.load(Relaxed),
+        FORKS.load(Relaxed) + 1,
+    )
 }
 
 fn meminfo() -> String {
@@ -586,12 +766,14 @@ pub fn root() -> Arc<dyn Node> {
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
                 "uptime" => genf(ino, || {
                     let ns = crate::arch::time::monotonic_ns();
+                    let idle = task::acct::CPU_IDLE.load(core::sync::atomic::Ordering::Relaxed)
+                        * (1_000_000_000 / crate::arch::time::HZ);
                     format!(
                         "{}.{:02} {}.{:02}\n",
                         ns / 1_000_000_000,
                         (ns / 10_000_000) % 100,
-                        ns / 1_000_000_000,
-                        0
+                        idle / 1_000_000_000,
+                        (idle / 10_000_000) % 100
                     )
                     .into_bytes()
                 }),
@@ -599,12 +781,8 @@ pub fn root() -> Arc<dyn Node> {
                 "filesystems" => genf(ino, || {
                     b"nodev\ttmpfs\nnodev\tproc\n\text2\n\text3\n\text4\n".to_vec()
                 }),
-                "loadavg" => genf(ino, || {
-                    format!("0.00 0.00 0.00 1/{} 1\n", task::all_processes().len()).into_bytes()
-                }),
-                "stat" => genf(ino, || {
-                    b"cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nbtime 0\n".to_vec()
-                }),
+                "loadavg" => genf(ino, || loadavg().into_bytes()),
+                "stat" => genf(ino, || proc_stat().into_bytes()),
                 "cmdline" => genf(ino, || b"lynux\n".to_vec()),
                 "sys" => sys_dir(),
                 _ => return Err(ENOENT),
