@@ -553,6 +553,13 @@ impl SocketOps for InetSocket {
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 loop {
+                    // Connected: datagrams from other peers are dropped (for peeks too).
+                    if let Ok((_, m)) = u.peek() {
+                        if remote.is_some_and(|r| r != m.endpoint) {
+                            let _ = u.recv();
+                            continue;
+                        }
+                    }
                     let r = if flags & MSG_PEEK != 0 {
                         u.peek().map(|(d, m)| (d, m.endpoint))
                     } else {
@@ -560,9 +567,6 @@ impl SocketOps for InetSocket {
                     };
                     match r {
                         Ok((d, from)) => {
-                            if remote.is_some_and(|r| r != from) && flags & MSG_PEEK == 0 {
-                                continue; // connected: drop datagrams from others
-                            }
                             let n = d.len().min(buf.len());
                             buf[..n].copy_from_slice(&d[..n]);
                             let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };

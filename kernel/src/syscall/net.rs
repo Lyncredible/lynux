@@ -214,8 +214,22 @@ pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
     Ok(i as u64)
 }
 
-pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, _timeout: u64) -> KResult<u64> {
+/// recvmmsg: like Linux, the timeout is checked after each received datagram
+/// (a blocking receive itself is not bounded); the remaining time is written back.
+pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResult<u64> {
     let f = sock(fd)?;
+    let end = if timeout != 0 {
+        let [sec, nsec]: [i64; 2] = uaccess::read(timeout)?;
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(EINVAL);
+        }
+        Some(
+            crate::arch::time::monotonic_ns()
+                .saturating_add(sec as u64 * 1_000_000_000 + nsec as u64),
+        )
+    } else {
+        None
+    };
     let mut i = 0;
     let mut fl = flags;
     while i < n.min(1024) {
@@ -228,6 +242,17 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, _timeout: u64) -> KResu
         i += 1;
         if fl & 0x10000 != 0 {
             fl |= MSG_DONTWAIT; // MSG_WAITFORONE
+        }
+        if let Some(end) = end {
+            let now = crate::arch::time::monotonic_ns();
+            let left = end.saturating_sub(now);
+            uaccess::write::<[i64; 2]>(
+                timeout,
+                [(left / 1_000_000_000) as i64, (left % 1_000_000_000) as i64],
+            )?;
+            if left == 0 {
+                break;
+            }
         }
     }
     Ok(i as u64)
