@@ -17,7 +17,13 @@ inodes = {}  # (dev, ino) of host file -> first copy (preserve hard links)
 
 
 def dest(p):
-    return os.path.join(out, p.lstrip("/"))
+    """Output path for host path `p`; refuses anything escaping the output tree."""
+    d = os.path.join(out, p.lstrip("/"))
+    parent = os.path.realpath(os.path.dirname(d))
+    root = os.path.realpath(out)
+    if parent != root and not parent.startswith(root + os.sep):
+        sys.exit("refusing to write outside %s: %s" % (out, d))
+    return d
 
 
 def is_elf(p):
@@ -45,19 +51,6 @@ def deps(p):
     return res
 
 
-def add_parents(p):
-    """Make sure every parent directory exists, copying symlinked parents as symlinks."""
-    parts = p.strip("/").split("/")
-    cur = ""
-    for i, c in enumerate(parts[:-1]):
-        cur += "/" + c
-        if os.path.islink(cur):
-            add(cur)
-            rest = "/".join(parts[i + 1:])
-            return add_parents(os.path.join(os.path.realpath(cur), rest))
-        os.makedirs(dest(cur), exist_ok=True)
-
-
 def add(p):
     p = os.path.normpath(p)
     if p in done:
@@ -65,14 +58,25 @@ def add(p):
     done.add(p)
     if not os.path.lexists(p):
         raise FileNotFoundError(p)
-    add_parents(p)
+    parent = os.path.dirname(p)
+    rparent = os.path.realpath(parent)
+    if rparent != parent:
+        # Record each symlinked ancestor as a symlink in the image, then place
+        # the entry under its real parent so writes never go through a link.
+        cur = ""
+        for c in parent.strip("/").split("/"):
+            cur += "/" + c
+            if os.path.islink(cur):
+                add(cur)
+        return add(os.path.join(rparent, os.path.basename(p)))
+    os.makedirs(os.path.dirname(dest(os.path.join(parent, "x"))), exist_ok=True)
     d = dest(p)
     st = os.lstat(p)
     if stat.S_ISLNK(st.st_mode):
         t = os.readlink(p)
         if not os.path.lexists(d):
             os.symlink(t, d)
-        target = t if t.startswith("/") else os.path.join(os.path.dirname(p), t)
+        target = t if t.startswith("/") else os.path.join(parent, t)
         if os.path.lexists(target):
             add(target)
         return
@@ -81,17 +85,16 @@ def add(p):
         return
     if not stat.S_ISREG(st.st_mode):
         return
-    real = os.path.realpath(p)
-    rst = os.stat(real)
+    rst = os.stat(p)
     key = (rst.st_dev, rst.st_ino)
     if not os.path.exists(d):
         if key in inodes:
             os.link(inodes[key], d)
             return
-        shutil.copy2(real, d)
+        shutil.copy2(p, d)
         inodes[key] = d
-    if is_elf(real):
-        for dep in deps(real):
+    if is_elf(p):
+        for dep in deps(p):
             add(dep)
 
 
@@ -131,9 +134,9 @@ def main():
     for ov in overlays:
         for dirpath, dirnames, filenames in os.walk(ov):
             rel = os.path.relpath(dirpath, ov)
-            os.makedirs(os.path.join(out, rel), exist_ok=True)
+            os.makedirs(os.path.dirname(dest(os.path.join("/", rel, "x"))), exist_ok=True)
             for f in filenames:
-                s, d = os.path.join(dirpath, f), os.path.join(out, rel, f)
+                s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
                 if os.path.lexists(d):
                     os.unlink(d)
                 shutil.copy2(s, d, follow_symlinks=False)
