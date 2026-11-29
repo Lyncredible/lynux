@@ -1,4 +1,5 @@
 // Networking: socketpair, DNS (glibc resolver over UDP), TCP HTTP request.
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s (errno=%d)\n", __FILE__, __LINE__, #c, errno); exit(1); } } while (0)
@@ -71,8 +73,68 @@ static void t_tcp(const char *host) {
     close(s);
 }
 
+// Minimal DNS A query for example.com.
+static int dns_query(unsigned char *q, unsigned short id) {
+    static const unsigned char body[] = {1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+                                         3, 'c', 'o', 'm', 0, 0, 1, 0, 1};
+    q[0] = id >> 8;
+    q[1] = id;
+    memcpy(q + 2, body, sizeof body);
+    return 2 + sizeof body;
+}
+
+static void t_udp(void) {
+    struct sockaddr_in dns = {.sin_family = AF_INET, .sin_port = htons(53)};
+    inet_pton(AF_INET, "10.0.2.3", &dns.sin_addr);
+    struct sockaddr_in other = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, "10.0.2.2", &other.sin_addr);
+    unsigned char q[64], b[512], b2[512];
+    int n = dns_query(q, 0x1234);
+
+    // Connected to DNS: peek sees the reply without consuming it.
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(connect(s, (struct sockaddr *)&dns, sizeof dns) == 0);
+    CHECK(send(s, q, n, 0) == n);
+    struct pollfd p = {s, POLLIN, 0};
+    CHECK(poll(&p, 1, 5000) == 1);
+    ssize_t k = recv(s, b, sizeof b, MSG_PEEK);
+    CHECK(k > 12 && b[0] == 0x12 && b[1] == 0x34);
+    CHECK(recv(s, b2, sizeof b2, 0) == k && memcmp(b, b2, k) == 0);
+    close(s);
+
+    // Connected elsewhere: a reply from another peer is filtered for peek and recv.
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(connect(s, (struct sockaddr *)&other, sizeof other) == 0);
+    CHECK(sendto(s, q, n, 0, (struct sockaddr *)&dns, sizeof dns) == n);
+    usleep(500000);
+    CHECK(recv(s, b, sizeof b, MSG_PEEK | MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    CHECK(recv(s, b, sizeof b, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    close(s);
+
+    // recvmmsg: timeout validated, batch of two replies.
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(connect(s, (struct sockaddr *)&dns, sizeof dns) == 0);
+    struct iovec iov[2] = {{b, sizeof b}, {b2, sizeof b2}};
+    struct mmsghdr mm[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        mm[i].msg_hdr.msg_iov = &iov[i];
+        mm[i].msg_hdr.msg_iovlen = 1;
+    }
+    struct timespec bad = {0, 1000000000};
+    CHECK(recvmmsg(s, mm, 2, MSG_DONTWAIT, &bad) == -1 && errno == EINVAL);
+    CHECK(send(s, q, n, 0) == n);
+    n = dns_query(q, 0x5678);
+    CHECK(send(s, q, n, 0) == n);
+    usleep(500000);
+    struct timespec to = {2, 0};
+    CHECK(recvmmsg(s, mm, 2, 0, &to) == 2 && mm[0].msg_len > 12 && mm[1].msg_len > 12);
+    CHECK(to.tv_sec <= 2 && (to.tv_sec < 2 || to.tv_nsec == 0));
+    close(s);
+}
+
 int main(int argc, char **argv) {
     t_socketpair();
+    t_udp();
     t_tcp(argc > 1 ? argv[1] : "example.com");
     printf("TEST PASS net\n");
     return 0;
