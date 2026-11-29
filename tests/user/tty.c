@@ -55,15 +55,23 @@ int main(void) {
     fflush(stdout);
     char buf[16];
     ssize_t n = read(0, buf, sizeof buf);
-    double t0 = now();
+    double t0 = now(), dt;
     CHECK(n == 2 && memcmp(buf, "ab", 2) == 0);
+    // Input queued before read(): the interbyte timer starts at the read, not at arrival.
+    printf("ready-queued\n");
+    fflush(stdout);
+    usleep(800000); // harness types "xy" meanwhile
+    t0 = now();
+    n = read(0, buf, sizeof buf);
+    dt = now() - t0;
+    CHECK(n == 2 && memcmp(buf, "xy", 2) == 0 && dt > 0.2 && dt < 1.0);
     // VMIN=0, VTIME=2: no input -> returns 0 after ~0.2s.
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 2;
     CHECK(tcsetattr(0, TCSANOW, &raw) == 0);
     t0 = now();
     n = read(0, buf, sizeof buf);
-    double dt = now() - t0;
+    dt = now() - t0;
     CHECK(n == 0 && dt > 0.15 && dt < 1.0);
     tcsetattr(0, TCSANOW, &t);
     printf("TEST PASS tty\n");
