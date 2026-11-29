@@ -64,7 +64,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
         qemu::exit(qemu::EXIT_SUCCESS);
     }
     kprintln!("nothing to do; halting");
-    qemu::exit(qemu::EXIT_SUCCESS);
+    arch::halt_forever()
 }
 
 #[panic_handler]
