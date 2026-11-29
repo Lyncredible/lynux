@@ -11,15 +11,49 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
-fn ensure_dir(parent: &Arc<dyn Node>, name: &str, mode: u32) -> Arc<dyn Node> {
+fn ensure_dir(parent: &Arc<dyn Node>, name: &str, mode: u32) -> Option<Arc<dyn Node>> {
     parent
         .lookup(name)
-        .unwrap_or_else(|_| parent.create(name, Kind::Dir, mode, 0).unwrap())
+        .or_else(|_| parent.create(name, Kind::Dir, mode, 0))
+        .ok()
+}
+
+fn mount_tmpfs(at: &Arc<dyn Node>, target: &str, mode: u32) -> Arc<dyn Node> {
+    let t: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_root();
+    let _ = t.set_mode(mode);
+    let dev = t.stat().dev;
+    path::mount(
+        at.clone(),
+        t.clone(),
+        path::MountInfo {
+            source: "tmpfs".into(),
+            target: target.into(),
+            fstype: if target == "/dev" {
+                "devtmpfs".into()
+            } else {
+                "tmpfs".into()
+            },
+            ro: false,
+            dev,
+        },
+    );
+    t
 }
 
 pub fn setup_dev() {
     let root = path::root();
-    let dev = ensure_dir(&root, "dev", 0o755);
+    let disk_root = path::root_info().is_some();
+    let Some(mut dev) = ensure_dir(&root, "dev", 0o755) else {
+        crate::kprintln!("init: no /dev");
+        return;
+    };
+    if disk_root {
+        // Device nodes and runtime state live in memory, as with devtmpfs.
+        dev = mount_tmpfs(&dev, "/dev", 0o755);
+        if let Some(run) = ensure_dir(&root, "run", 0o755) {
+            mount_tmpfs(&run, "/run", 0o755);
+        }
+    }
     for (name, rdev, mode) in [
         ("null", 0x103, 0o666),
         ("zero", 0x105, 0o666),
@@ -33,6 +67,12 @@ pub fn setup_dev() {
     ] {
         if dev.lookup(name).is_err() {
             dev.create(name, Kind::CharDev, mode, rdev).unwrap();
+        }
+    }
+    for (i, d) in crate::blk::disks().iter().enumerate() {
+        let rdev = crate::dev::mkdev(crate::blk::MAJOR, 16 * i as u64);
+        if dev.lookup(&d.name).is_err() {
+            dev.create(&d.name, Kind::BlockDev, 0o660, rdev).unwrap();
         }
     }
     let _ = dev.symlink("fd", "/proc/self/fd");

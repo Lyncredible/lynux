@@ -3,6 +3,7 @@ pub mod fs;
 pub mod futex;
 pub mod misc;
 pub mod mm;
+pub mod mount;
 pub mod net;
 pub mod proc;
 pub mod sig;
@@ -187,7 +188,15 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Ok(0)
         }
         25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
-        26 | 74 | 75 | 162 => Ok(0), // msync, fsync, fdatasync, sync
+        26 | 162 | 306 => mount::sys_sync(), // msync, sync, syncfs
+        // xattrs (not stored yet): no attributes exist, setting is unsupported.
+        188..=190 => Err(EOPNOTSUPP),
+        191..=193 | 197..=199 => Err(ENODATA),
+        194..=196 => Ok(0),
+        74 | 75 => mount::sys_fsync(a[0] as i32), // fsync, fdatasync
+        169 => mount::sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32),
+        165 => mount::sys_mount(a[0], a[1], a[2], a[3], a[4]),
+        166 => mount::sys_umount2(a[0], a[1] as u32),
         27 => mm::sys_mincore(a[0], a[1], a[2]),
         28 => mm::sys_madvise(a[0], a[1], a[2] as u32),
         32 => sys_dup(i(a[0])),
@@ -257,8 +266,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         131 => sig::sys_sigaltstack(a[0], a[1]),
         132 => sys_utime(a[0], a[1]),
         133 => sys_mknodat(AT_FDCWD, a[0], a[1] as u32, a[2]),
-        137 => sys_statfs(a[1]),
-        138 => sys_statfs(a[1]),
+        137 => mount::sys_statfs(a[0], a[1]),
+        138 => mount::sys_fstatfs(a[0] as i32, a[1]),
         157 => misc::sys_prctl(i(a[0]), a[1], a[2]),
         158 => misc::sys_arch_prctl(i(a[0]), a[1]),
         160 => misc::sys_prlimit64(0, a[0] as u32, a[1], 0),

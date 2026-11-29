@@ -43,3 +43,31 @@ def register(test):
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
 
     test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
+    # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
+    B = "build/rootfs-base.cpio"
+    FSCK = "e2fsck -fn $IMG"
+    def ext(name, mode, prep, size=256, ty="ext3", check=FSCK, boots=1):
+        test(name, "init=/bin/sh -- /tests/ext.sh %s %s" % (mode, ty), ["TEST PASS ext-" + mode],
+             initrd=B, timeout=180, disks=[(size, prep, check)], boots=boots)
+    ext("ext3", "basic", "mkfs.ext3 -q -F $IMG", boots=2,
+        check=FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again")
+    ext("ext2-1k", "basic", "mkfs.ext2 -q -F -b 1024 $IMG", ty="ext2", boots=2)
+    POP = ("d=$(mktemp -d) && mkdir $d/bigdir && for i in $(seq 0 2999); do echo $i > $d/bigdir/f$i; done"
+           " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)")
+    ext("ext3-host", "host", POP + " && mkfs.ext3 -q -F -d $d $IMG && rm -rf $d",
+        check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]")
+    ext("ext3-journal", "journal",
+        "mkfs.ext3 -q -F $IMG && d=$(mktemp -d) && echo original-content > $d/o"
+        " && debugfs -w -R \"write $d/o victim\" $IMG && b=$(debugfs -R 'bmap victim 0' $IMG)"
+        " && printf 'replayed-content\\n' > $d/n && truncate -s 4096 $d/n"
+        " && printf 'jo\\njw -b %s %s\\njc\\n' $b $d/n | debugfs -w -f - $IMG && rm -rf $d"
+        " && dumpe2fs -h $IMG | grep -q needs_recovery", size=64)
+    ext("ext3-mkfs", "mkfs", None)
+    ext("ext4-ro", "ext4ro", POP + " && mkfs.ext4 -q -F -O ^64bit,^metadata_csum -d $d $IMG && rm -rf $d",
+        ty="ext4")
+
+    # Root filesystem on ext3 (image built from the base rootfs), two boots.
+    test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
+         timeout=120, needs=B, boots=2,
+         disks=[(512, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
+                 FSCK + " && debugfs -R 'cat /root/marker' $IMG 2>/dev/null | tr '\\n' ' ' | grep -qx 'boot1 boot2 '")])

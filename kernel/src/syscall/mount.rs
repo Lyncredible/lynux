@@ -1,0 +1,205 @@
+//! mount(2), umount2(2), sync, statfs.
+use super::fs::{AT_FDCWD, file, lookup_at};
+use crate::errno::*;
+use crate::fs::ext2;
+use crate::fs::path::{self, MountInfo};
+use crate::fs::*;
+use crate::uaccess;
+use alloc::string::String;
+use alloc::sync::Arc;
+
+const MS_RDONLY: u64 = 1;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
+/// Propagation changes (MS_SHARED/PRIVATE/SLAVE/UNBINDABLE): accepted, no-op.
+const MS_PROPAGATION: u64 = (1 << 20) | (1 << 18) | (1 << 19) | (1 << 17);
+const MNT_DETACH: u32 = 2;
+
+fn opt_str(p: u64) -> KResult<String> {
+    if p == 0 {
+        Ok(String::new())
+    } else {
+        uaccess::read_cstr(p, 4096)
+    }
+}
+
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> KResult<u64> {
+    let tpath = uaccess::read_cstr(target, 4096)?;
+    let t = lookup_at(AT_FDCWD, &tpath, true)?;
+    let ro = flags & MS_RDONLY != 0;
+    if flags & MS_REMOUNT != 0 {
+        let info = path::mount_of(&t.node).ok_or(EINVAL)?;
+        if let Some(fs) = ext2::fs_of(&t.node) {
+            fs.remount(ro)?;
+        }
+        if flags & MS_BIND == 0 || info.fstype != "none" {
+            path::set_mount_ro(&t.node, ro);
+        }
+        return Ok(0);
+    }
+    if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
+        return Ok(0);
+    }
+    if flags & MS_MOVE != 0 {
+        return Err(EINVAL);
+    }
+    if t.node.kind() != Kind::Dir {
+        return Err(ENOTDIR);
+    }
+    let spath = opt_str(src)?;
+    if flags & MS_BIND != 0 {
+        let s = lookup_at(AT_FDCWD, &spath, true)?;
+        let dev = s.node.stat().dev;
+        path::mount(
+            t.node,
+            s.node,
+            MountInfo {
+                source: s.path,
+                target: t.path,
+                fstype: "none".into(),
+                ro,
+                dev,
+            },
+        );
+        return Ok(0);
+    }
+    let ty = opt_str(fstype)?;
+    let (root, dev): (Arc<dyn Node>, u64) = match ty.as_str() {
+        "ext2" | "ext3" | "ext4" => {
+            let s = lookup_at(AT_FDCWD, &spath, true)?;
+            let st = s.node.stat();
+            if Kind::from_mode(st.mode) != Kind::BlockDev {
+                return Err(ENOTBLK);
+            }
+            let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
+            // One live filesystem per disk, including lazily detached ones.
+            if ext2::disk_in_use(&disk) {
+                return Err(EBUSY);
+            }
+            let fs = ext2::Fs::mount(disk, st.rdev, ro)?;
+            ext2::register(&fs);
+            (fs.root(), st.rdev)
+        }
+        "tmpfs" => {
+            let r = crate::fs::tmpfs::TmpNode::new_root();
+            let dev = r.stat().dev;
+            (r, dev)
+        }
+        "proc" => (crate::fs::procfs::root(), 0),
+        _ => return Err(ENODEV),
+    };
+    let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
+    let source = if spath.is_empty() { ty.clone() } else { spath };
+    path::mount(
+        t.node,
+        root,
+        MountInfo {
+            source,
+            target: t.path,
+            fstype: ty,
+            ro,
+            dev,
+        },
+    );
+    Ok(0)
+}
+
+pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
+    if flags & !(MNT_DETACH | 1 | 4 | 8) != 0 {
+        return Err(EINVAL);
+    }
+    let tpath = uaccess::read_cstr(target, 4096)?;
+    let t = lookup_at(AT_FDCWD, &tpath, true)?;
+    path::mount_of(&t.node).ok_or(EINVAL)?;
+    path::umount_check(&t.node)?;
+    if let Some(fs) = ext2::fs_of(&t.node) {
+        if flags & MNT_DETACH == 0 {
+            // Root referenced by the mount table and `t` only.
+            if fs.busy(2) {
+                return Err(EBUSY);
+            }
+            // Flush before detaching: on failure the volume stays mounted.
+            fs.unmount()?;
+        }
+        // A lazily detached volume is flushed when its last reference goes
+        // (Fs::drop); until then the disk cannot be mounted again.
+    }
+    path::umount(&t.node)?;
+    Ok(0)
+}
+
+pub fn sys_sync() -> KResult<u64> {
+    ext2::sync_all();
+    Ok(0)
+}
+
+pub fn sys_fsync(fd: i32) -> KResult<u64> {
+    file(fd)?.node.fsync()?;
+    Ok(0)
+}
+
+fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
+    let s = node.statfs().unwrap_or_else(|| {
+        let (free, total) = crate::mm::frame::stats();
+        StatFs {
+            magic: 0x0102_1994, // TMPFS_MAGIC
+            bsize: 4096,
+            blocks: total as u64,
+            bfree: free as u64,
+            bavail: free as u64,
+            files: 1 << 20,
+            ffree: 1 << 19,
+            namelen: 255,
+            flags: 0,
+        }
+    });
+    let mut b = [0u8; 120];
+    let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put(0, s.magic);
+    put(8, s.bsize);
+    put(16, s.blocks);
+    put(24, s.bfree);
+    put(32, s.bavail);
+    put(40, s.files);
+    put(48, s.ffree);
+    put(56, node.stat().dev); // f_fsid
+    put(64, s.namelen);
+    put(72, s.bsize); // f_frsize
+    put(80, s.flags | 0x400); // ST_RELATIME
+    uaccess::write_bytes(buf, &b)?;
+    Ok(0)
+}
+
+pub fn sys_statfs(p: u64, buf: u64) -> KResult<u64> {
+    let s = uaccess::read_cstr(p, 4096)?;
+    let n = lookup_at(AT_FDCWD, &s, true)?;
+    put_statfs(&n.node, buf)
+}
+
+pub fn sys_fstatfs(fd: i32, buf: u64) -> KResult<u64> {
+    put_statfs(&file(fd)?.node, buf)
+}
+
+/// reboot(2): power off / restart / halt end the VM after flushing filesystems.
+pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> KResult<u64> {
+    if magic1 != 0xfee1_dead || ![672274793, 85072278, 369367448, 537993216].contains(&magic2) {
+        return Err(EINVAL);
+    }
+    match cmd {
+        0x4321_fedc | 0x0123_4567 | 0xcdef_0123 => {
+            crate::kprintln!(
+                "reboot: {}",
+                if cmd == 0x0123_4567 {
+                    "restarting"
+                } else {
+                    "power off"
+                }
+            );
+            ext2::shutdown();
+            crate::qemu::exit(crate::qemu::EXIT_SUCCESS);
+        }
+        0x89ab_cdef | 0 => Ok(0), // Ctrl-Alt-Del on/off
+        _ => Err(EINVAL),
+    }
+}

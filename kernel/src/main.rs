@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod arch;
+pub mod blk;
 pub mod console;
 pub mod dev;
 pub mod errno;
@@ -136,6 +137,40 @@ fn init_rootfs(boot: &BootInfo) {
     }
 }
 
+/// `root=/dev/vdX [ro]`: use an ext2/3 volume as the root filesystem
+/// (replacing the initramfs, which is then only a fallback).
+fn mount_disk_root(cmdline: &str) {
+    let Some(dev) = cmdline.split(' ').find_map(|a| a.strip_prefix("root=")) else {
+        return;
+    };
+    let ro = cmdline.split(' ').any(|a| a == "ro");
+    let Some(i) = blk::disks()
+        .iter()
+        .position(|d| dev == alloc::format!("/dev/{}", d.name))
+    else {
+        kprintln!("root: {} not found", dev);
+        return;
+    };
+    let disk = blk::disks()[i].clone();
+    let rdev = dev::mkdev(blk::MAJOR, 16 * i as u64);
+    match fs::ext2::Fs::mount(disk, rdev, ro) {
+        Ok(f) => {
+            fs::ext2::register(&f);
+            let ro = f.read_only();
+            fs::path::set_root(f.root());
+            fs::path::set_root_info(fs::path::MountInfo {
+                source: dev.into(),
+                target: "/".into(),
+                fstype: "ext3".into(),
+                ro,
+                dev: rdev,
+            });
+            kprintln!("root: {} ({})", dev, if ro { "ro" } else { "rw" });
+        }
+        Err(e) => kprintln!("root: mounting {} failed: {:?}", dev, e),
+    }
+}
+
 /// Called on every timer interrupt.
 pub fn timer_tick(tf: &mut arch::TrapFrame) {
     let ticks = arch::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
@@ -254,6 +289,8 @@ fn main(boot: BootInfo) -> ! {
         }
     }
     net::init();
+    blk::init();
+    mount_disk_root(boot.cmdline);
     tty::init(boot.cmdline);
     init::setup_dev();
     task::init_idle();

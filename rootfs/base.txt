@@ -104,3 +104,22 @@ tree:/usr/lib/x86_64-linux-gnu/gconv
 tree:/usr/lib/locale/C.utf8
 cmd:mkfifo
 ?cmd:wget
+# Block devices and ext filesystems
+cmd:dd
+cmd:sync
+cmd:df
+cmd:mount
+cmd:umount
+cmd:findmnt
+/usr/sbin/blockdev
+/usr/sbin/mke2fs
+/usr/sbin/mkfs.ext2
+/usr/sbin/mkfs.ext3
+/usr/sbin/mkfs.ext4
+/usr/sbin/e2fsck
+/usr/sbin/fsck.ext2
+/usr/sbin/fsck.ext3
+/usr/sbin/debugfs
+/usr/sbin/dumpe2fs
+/usr/sbin/tune2fs
+?/etc/mke2fs.conf

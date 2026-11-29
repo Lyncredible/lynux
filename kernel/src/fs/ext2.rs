@@ -1,0 +1,2039 @@
+//! ext2/ext3 filesystem on a block device.
+//!
+//! All updates are written through synchronously (data and metadata), so an
+//! ext3 journal is never needed for our own writes: it is replayed on mount if
+//! the volume needs recovery and is otherwise left empty, which keeps the
+//! volume valid for Linux and e2fsck. Indexed (htree) directories are read
+//! linearly; modifying one clears its index flag, as old ext2 drivers did.
+//! One spinlock guards the whole filesystem (I/O is polled and never sleeps).
+use super::*;
+use crate::blk::{Disk, SECTOR};
+use crate::errno::*;
+use crate::mm::frame;
+use crate::phys_to_virt;
+use crate::sync::SpinLock;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
+use alloc::vec::Vec;
+
+const MAGIC: u16 = 0xEF53;
+const ROOT_INO: u32 = 2;
+const PAGE: usize = 4096;
+
+const COMPAT_HAS_JOURNAL: u32 = 0x4;
+const INCOMPAT_FILETYPE: u32 = 0x2;
+const INCOMPAT_RECOVER: u32 = 0x4;
+const INCOMPAT_EXTENTS: u32 = 0x40;
+const INCOMPAT_FLEX_BG: u32 = 0x200;
+const INCOMPAT_OK: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_EXTENTS | INCOMPAT_FLEX_BG;
+const RO_SPARSE_SUPER: u32 = 0x1;
+const RO_LARGE_FILE: u32 = 0x2;
+const RO_OK: u32 = RO_SPARSE_SUPER | RO_LARGE_FILE | 0x4 /* btree_dir */ | 0x20 /* dir_nlink */ | 0x40 /* extra_isize */;
+
+const INDEX_FL: u32 = 0x1000;
+const EXTENTS_FL: u32 = 0x80000;
+const STATE_VALID: u16 = 1;
+
+// Superblock field offsets.
+const S_INODES: usize = 0;
+const S_BLOCKS: usize = 4;
+const S_FREE_BLOCKS: usize = 12;
+const S_FREE_INODES: usize = 16;
+const S_FIRST_DATA: usize = 20;
+const S_LOG_BS: usize = 24;
+const S_BPG: usize = 32;
+const S_IPG: usize = 40;
+const S_MTIME: usize = 44;
+const S_WTIME: usize = 48;
+const S_MNT_COUNT: usize = 52;
+const S_STATE: usize = 58;
+const S_REV: usize = 76;
+const S_FIRST_INO: usize = 84;
+const S_INODE_SIZE: usize = 88;
+const S_COMPAT: usize = 92;
+const S_INCOMPAT: usize = 96;
+const S_RO_COMPAT: usize = 100;
+const S_JOURNAL_INUM: usize = 224;
+const S_LAST_ORPHAN: usize = 232;
+
+// Inode field offsets.
+const I_MODE: usize = 0;
+const I_UID: usize = 2;
+const I_SIZE: usize = 4;
+const I_ATIME: usize = 8;
+const I_CTIME: usize = 12;
+const I_MTIME: usize = 16;
+const I_DTIME: usize = 20;
+const I_GID: usize = 24;
+const I_LINKS: usize = 26;
+const I_BLOCKS: usize = 28;
+const I_FLAGS: usize = 32;
+const I_BLOCK: usize = 40;
+const I_FILE_ACL: usize = 104;
+const I_SIZE_HIGH: usize = 108;
+const I_BLOCKS_HI: usize = 116;
+const I_UID_HIGH: usize = 120;
+const I_GID_HIGH: usize = 122;
+const I_EXTRA_ISIZE: usize = 128;
+
+fn g16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn g32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn p16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn p32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn be32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn now() -> u32 {
+    Timespec::now().sec as u32
+}
+
+fn ftype(k: Kind) -> u8 {
+    match k {
+        Kind::File => 1,
+        Kind::Dir => 2,
+        Kind::CharDev => 3,
+        Kind::BlockDev => 4,
+        Kind::Fifo => 5,
+        Kind::Socket => 6,
+        Kind::Symlink => 7,
+    }
+}
+
+/// Group 0, 1 and powers of 3, 5, 7 hold superblock backups (sparse_super).
+fn has_super(g: u32, sparse: bool) -> bool {
+    if !sparse || g <= 1 {
+        return true;
+    }
+    for p in [3u32, 5, 7] {
+        let mut x = p;
+        while x < g {
+            x *= p;
+        }
+        if x == g {
+            return true;
+        }
+    }
+    false
+}
+
+/// In-memory state of a live inode.
+struct IData {
+    raw: Vec<u8>,
+    /// Page cache: page index -> physical frame (one reference held here).
+    pages: BTreeMap<u64, u64>,
+    /// Pages handed out to mmap: written back on fsync/sync/umount.
+    mapped: bool,
+}
+
+struct DirEnt {
+    lb: u64,
+    off: usize,
+    ino: u32,
+    rec_len: usize,
+    name: String,
+    ft: u8,
+}
+
+pub struct Ext {
+    disk: Arc<Disk>,
+    ro: bool,
+    bs: usize,
+    groups: u32,
+    ipg: u32,
+    bpg: u32,
+    isz: usize,
+    first_data: u32,
+    first_ino: u32,
+    filetype: bool,
+    sb: Vec<u8>,
+    gdt: Vec<u8>,
+    sb_dirty: bool,
+    /// Metadata block cache (write-through, so entries are always clean).
+    cache: BTreeMap<u32, Vec<u8>>,
+    idata: BTreeMap<u32, IData>,
+}
+
+pub struct Fs {
+    pub dev: u64,
+    pub e: SpinLock<Ext>,
+    nodes: SpinLock<BTreeMap<u32, Weak<Inode>>>,
+    me: Weak<Fs>,
+}
+
+pub struct Inode {
+    fs: Arc<Fs>,
+    ino: u32,
+}
+
+const CACHE_MAX: usize = 4096;
+
+impl Ext {
+    fn sectors(&self, b: u32) -> u64 {
+        b as u64 * (self.bs / SECTOR) as u64
+    }
+    fn per(&self) -> u64 {
+        (self.bs / 4) as u64
+    }
+
+    fn bread(&mut self, b: u32) -> KResult<Vec<u8>> {
+        if b == 0 || b >= g32(&self.sb, S_BLOCKS) {
+            return Err(EIO);
+        }
+        if let Some(v) = self.cache.get(&b) {
+            return Ok(v.clone());
+        }
+        let mut v = vec![0u8; self.bs];
+        self.disk.read(self.sectors(b), &mut v)?;
+        if self.cache.len() >= CACHE_MAX {
+            let k = *self.cache.keys().next().unwrap();
+            self.cache.remove(&k);
+        }
+        self.cache.insert(b, v.clone());
+        Ok(v)
+    }
+
+    fn bwrite(&mut self, b: u32, data: &[u8]) -> KResult<()> {
+        if self.ro {
+            return Err(EROFS);
+        }
+        self.disk.write(self.sectors(b), data)?;
+        if let Some(v) = self.cache.get_mut(&b) {
+            v.copy_from_slice(data);
+        }
+        Ok(())
+    }
+
+    // ---- group descriptors ----
+    fn gd(&self, g: u32, off: usize) -> u32 {
+        g32(&self.gdt, g as usize * 32 + off)
+    }
+    fn gd16(&self, g: u32, off: usize) -> u16 {
+        g16(&self.gdt, g as usize * 32 + off)
+    }
+    fn gd16_add(&mut self, g: u32, off: usize, d: i32) -> KResult<()> {
+        let o = g as usize * 32 + off;
+        let v = (g16(&self.gdt, o) as i32 + d) as u16;
+        p16(&mut self.gdt, o, v);
+        // Write the descriptor-table block holding this entry.
+        let blk = (g as usize * 32) / self.bs;
+        let s = blk * self.bs;
+        let mut b = vec![0u8; self.bs];
+        let n = (self.gdt.len() - s).min(self.bs);
+        b[..n].copy_from_slice(&self.gdt[s..s + n]);
+        let gdt_block = self.first_data + 1 + blk as u32;
+        // Keep bytes past the table (if any) as on disk.
+        if n < self.bs {
+            let old = self.bread(gdt_block)?;
+            b[n..].copy_from_slice(&old[n..]);
+        }
+        self.bwrite(gdt_block, &b)
+    }
+    fn sb_add(&mut self, off: usize, d: i32) {
+        let v = (g32(&self.sb, off) as i64 + d as i64) as u32;
+        p32(&mut self.sb, off, v);
+        self.sb_dirty = true;
+    }
+
+    pub fn write_super(&mut self) -> KResult<()> {
+        if self.ro {
+            return Ok(());
+        }
+        p32(&mut self.sb, S_WTIME, now());
+        self.disk.write_bytes(1024, &self.sb)?;
+        self.sb_dirty = false;
+        Ok(())
+    }
+
+    // ---- inodes ----
+    fn iloc(&mut self, ino: u32) -> KResult<(u32, usize)> {
+        if ino == 0 || ino > g32(&self.sb, S_INODES) {
+            return Err(EIO);
+        }
+        let g = (ino - 1) / self.ipg;
+        let idx = ((ino - 1) % self.ipg) as usize;
+        let table = self.gd(g, 8);
+        let byte = idx * self.isz;
+        Ok((table + (byte / self.bs) as u32, byte % self.bs))
+    }
+
+    fn iread_disk(&mut self, ino: u32) -> KResult<Vec<u8>> {
+        let (b, o) = self.iloc(ino)?;
+        let blk = self.bread(b)?;
+        Ok(blk[o..o + self.isz].to_vec())
+    }
+
+    fn raw(&mut self, ino: u32) -> KResult<&mut Vec<u8>> {
+        if !self.idata.contains_key(&ino) {
+            let raw = self.iread_disk(ino)?;
+            self.idata.insert(
+                ino,
+                IData {
+                    raw,
+                    pages: BTreeMap::new(),
+                    mapped: false,
+                },
+            );
+        }
+        Ok(&mut self.idata.get_mut(&ino).unwrap().raw)
+    }
+
+    fn iwrite(&mut self, ino: u32) -> KResult<()> {
+        let raw = self.raw(ino)?.clone();
+        let (b, o) = self.iloc(ino)?;
+        let mut blk = self.bread(b)?;
+        blk[o..o + self.isz].copy_from_slice(&raw);
+        self.bwrite(b, &blk)
+    }
+
+    fn mode(&mut self, ino: u32) -> KResult<u16> {
+        Ok(g16(self.raw(ino)?, I_MODE))
+    }
+    fn kind(&mut self, ino: u32) -> KResult<Kind> {
+        Ok(Kind::from_mode(self.mode(ino)? as u32))
+    }
+    fn size(&mut self, ino: u32) -> KResult<u64> {
+        let r = self.raw(ino)?;
+        let lo = g32(r, I_SIZE) as u64;
+        let hi = if Kind::from_mode(g16(r, I_MODE) as u32) == Kind::File {
+            g32(r, I_SIZE_HIGH) as u64
+        } else {
+            0
+        };
+        Ok(lo | hi << 32)
+    }
+    fn set_size(&mut self, ino: u32, sz: u64) -> KResult<()> {
+        let large = sz > 0x7fff_ffff;
+        let r = self.raw(ino)?;
+        p32(r, I_SIZE, sz as u32);
+        if Kind::from_mode(g16(r, I_MODE) as u32) == Kind::File {
+            p32(r, I_SIZE_HIGH, (sz >> 32) as u32);
+        }
+        if large && g32(&self.sb, S_RO_COMPAT) & RO_LARGE_FILE == 0 {
+            let v = g32(&self.sb, S_RO_COMPAT) | RO_LARGE_FILE;
+            p32(&mut self.sb, S_RO_COMPAT, v);
+            self.sb_dirty = true;
+        }
+        Ok(())
+    }
+    fn blocks_add(&mut self, ino: u32, nblocks: i64) -> KResult<()> {
+        let d = nblocks * (self.bs / 512) as i64;
+        let r = self.raw(ino)?;
+        let cur = g32(r, I_BLOCKS) as u64 | (g16(r, I_BLOCKS_HI) as u64) << 32;
+        let v = (cur as i64 + d).max(0) as u64;
+        p32(r, I_BLOCKS, v as u32);
+        p16(r, I_BLOCKS_HI, (v >> 32) as u16);
+        Ok(())
+    }
+    fn links(&mut self, ino: u32) -> KResult<u16> {
+        Ok(g16(self.raw(ino)?, I_LINKS))
+    }
+    fn links_add(&mut self, ino: u32, d: i32) -> KResult<()> {
+        let r = self.raw(ino)?;
+        let v = (g16(r, I_LINKS) as i32 + d).max(0) as u16;
+        p16(r, I_LINKS, v);
+        let t = now();
+        p32(r, I_CTIME, t);
+        Ok(())
+    }
+    fn touch(&mut self, ino: u32, m: bool, c: bool) -> KResult<()> {
+        let t = now();
+        let r = self.raw(ino)?;
+        if m {
+            p32(r, I_MTIME, t);
+        }
+        if c {
+            p32(r, I_CTIME, t);
+        }
+        Ok(())
+    }
+
+    // ---- block allocation ----
+    fn group_blocks(&self, g: u32) -> u32 {
+        let total = g32(&self.sb, S_BLOCKS) - self.first_data;
+        (total - g * self.bpg).min(self.bpg)
+    }
+
+    /// Allocate a block and zero it on disk (indirect blocks).
+    fn alloc_zeroed(&mut self, goal: u32) -> KResult<u32> {
+        let b = self.alloc_block(goal)?;
+        let z = vec![0u8; self.bs];
+        self.bwrite(b, &z)?;
+        self.cache.insert(b, z);
+        Ok(b)
+    }
+
+    fn alloc_block(&mut self, goal: u32) -> KResult<u32> {
+        if self.ro {
+            return Err(EROFS);
+        }
+        if g32(&self.sb, S_FREE_BLOCKS) == 0 {
+            return Err(ENOSPC);
+        }
+        let goal = goal.max(self.first_data).min(g32(&self.sb, S_BLOCKS) - 1);
+        let g0 = (goal - self.first_data) / self.bpg;
+        for k in 0..self.groups {
+            let g = (g0 + k) % self.groups;
+            if self.gd16(g, 12) == 0 {
+                continue;
+            }
+            let bm_blk = self.gd(g, 0);
+            let mut bm = self.bread(bm_blk)?;
+            let n = self.group_blocks(g) as usize;
+            let start = if k == 0 {
+                (goal - self.first_data - g * self.bpg) as usize
+            } else {
+                0
+            };
+            let pick = (start..n)
+                .chain(0..start)
+                .find(|&i| bm[i / 8] & (1 << (i % 8)) == 0);
+            if let Some(i) = pick {
+                bm[i / 8] |= 1 << (i % 8);
+                self.bwrite(bm_blk, &bm)?;
+                self.gd16_add(g, 12, -1)?;
+                self.sb_add(S_FREE_BLOCKS, -1);
+                return Ok(self.first_data + g * self.bpg + i as u32);
+            }
+        }
+        Err(ENOSPC)
+    }
+
+    fn free_block(&mut self, b: u32) -> KResult<()> {
+        if b < self.first_data || b >= g32(&self.sb, S_BLOCKS) {
+            return Err(EIO);
+        }
+        let g = (b - self.first_data) / self.bpg;
+        let i = ((b - self.first_data) % self.bpg) as usize;
+        let bm_blk = self.gd(g, 0);
+        let mut bm = self.bread(bm_blk)?;
+        if bm[i / 8] & (1 << (i % 8)) == 0 {
+            return Ok(()); // already free
+        }
+        bm[i / 8] &= !(1 << (i % 8));
+        self.bwrite(bm_blk, &bm)?;
+        self.gd16_add(g, 12, 1)?;
+        self.sb_add(S_FREE_BLOCKS, 1);
+        self.cache.remove(&b);
+        Ok(())
+    }
+
+    fn alloc_inode(&mut self, dir: bool, parent: u32) -> KResult<u32> {
+        if self.ro {
+            return Err(EROFS);
+        }
+        if g32(&self.sb, S_FREE_INODES) == 0 {
+            return Err(ENOSPC);
+        }
+        let pg = (parent - 1) / self.ipg;
+        // Directories go to the group with the most free inodes (spread);
+        // files stay near their parent.
+        let order: Vec<u32> = if dir {
+            let mut v: Vec<u32> = (0..self.groups).collect();
+            v.sort_by_key(|&g| core::cmp::Reverse((self.gd16(g, 14), self.gd16(g, 12))));
+            v
+        } else {
+            (0..self.groups).map(|k| (pg + k) % self.groups).collect()
+        };
+        for g in order {
+            if self.gd16(g, 14) == 0 {
+                continue;
+            }
+            let bm_blk = self.gd(g, 4);
+            let mut bm = self.bread(bm_blk)?;
+            let first = if g == 0 {
+                self.first_ino as usize - 1
+            } else {
+                0
+            };
+            if let Some(i) = (first..self.ipg as usize).find(|&i| bm[i / 8] & (1 << (i % 8)) == 0) {
+                bm[i / 8] |= 1 << (i % 8);
+                self.bwrite(bm_blk, &bm)?;
+                self.gd16_add(g, 14, -1)?;
+                if dir {
+                    self.gd16_add(g, 16, 1)?;
+                }
+                self.sb_add(S_FREE_INODES, -1);
+                return Ok(g * self.ipg + i as u32 + 1);
+            }
+        }
+        Err(ENOSPC)
+    }
+
+    fn free_inode(&mut self, ino: u32) -> KResult<()> {
+        let dir = self.kind(ino)? == Kind::Dir;
+        // Free data blocks, then mark the inode deleted.
+        if !self.fast_symlink(ino)? && !self.is_dev(ino)? {
+            self.trunc_blocks(ino, 0)?;
+        }
+        let acl = g32(self.raw(ino)?, I_FILE_ACL);
+        if acl != 0 {
+            self.free_block(acl)?;
+            let r = self.raw(ino)?;
+            p32(r, I_FILE_ACL, 0);
+        }
+        let t = now();
+        let r = self.raw(ino)?;
+        p32(r, I_DTIME, t);
+        p16(r, I_LINKS, 0);
+        self.iwrite(ino)?;
+        let g = (ino - 1) / self.ipg;
+        let i = ((ino - 1) % self.ipg) as usize;
+        let bm_blk = self.gd(g, 4);
+        let mut bm = self.bread(bm_blk)?;
+        bm[i / 8] &= !(1 << (i % 8));
+        self.bwrite(bm_blk, &bm)?;
+        self.gd16_add(g, 14, 1)?;
+        if dir {
+            self.gd16_add(g, 16, -1)?;
+        }
+        self.sb_add(S_FREE_INODES, 1);
+        if let Some(d) = self.idata.get_mut(&ino) {
+            for (_, f) in core::mem::take(&mut d.pages) {
+                frame::decref(f);
+            }
+        }
+        Ok(())
+    }
+
+    fn fast_symlink(&mut self, ino: u32) -> KResult<bool> {
+        let per_block = self.bs as u32 / 512;
+        let r = self.raw(ino)?;
+        let acl = if g32(r, I_FILE_ACL) != 0 {
+            per_block
+        } else {
+            0
+        };
+        Ok(Kind::from_mode(g16(r, I_MODE) as u32) == Kind::Symlink
+            && g32(r, I_BLOCKS) == acl
+            && g32(r, I_FLAGS) & EXTENTS_FL == 0)
+    }
+    fn is_dev(&mut self, ino: u32) -> KResult<bool> {
+        Ok(matches!(
+            self.kind(ino)?,
+            Kind::CharDev | Kind::BlockDev | Kind::Fifo | Kind::Socket
+        ))
+    }
+
+    // ---- block mapping ----
+    /// Physical block of logical block `lb` (0 = hole). With `alloc`, holes are filled.
+    fn bmap(&mut self, ino: u32, lb: u64, alloc: bool) -> KResult<u32> {
+        if g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL != 0 {
+            if alloc {
+                return Err(EROFS);
+            }
+            return self.extent_map(ino, lb);
+        }
+        let per = self.per();
+        let (slot, path): (usize, Vec<u64>) = if lb < 12 {
+            (lb as usize, vec![])
+        } else if lb < 12 + per {
+            (12, vec![lb - 12])
+        } else if lb < 12 + per + per * per {
+            let x = lb - 12 - per;
+            (13, vec![x / per, x % per])
+        } else if lb < 12 + per + per * per + per * per * per {
+            let x = lb - 12 - per - per * per;
+            (14, vec![x / (per * per), (x / per) % per, x % per])
+        } else {
+            return Err(EFBIG);
+        };
+        let goal = (ino - 1) / self.ipg * self.bpg + self.first_data;
+        let mut b = g32(self.raw(ino)?, I_BLOCK + 4 * slot);
+        let levels = path.len();
+        if b == 0 {
+            if !alloc {
+                return Ok(0);
+            }
+            b = if levels == 0 {
+                self.alloc_block(goal)?
+            } else {
+                self.alloc_zeroed(goal)?
+            };
+            p32(self.raw(ino)?, I_BLOCK + 4 * slot, b);
+            self.blocks_add(ino, 1)?;
+            self.iwrite(ino)?;
+        }
+        for (k, idx) in path.into_iter().enumerate() {
+            let mut blk = self.bread(b)?;
+            let mut n = g32(&blk, idx as usize * 4);
+            if n == 0 {
+                if !alloc {
+                    return Ok(0);
+                }
+                n = if k + 1 == levels {
+                    self.alloc_block(b)?
+                } else {
+                    self.alloc_zeroed(b)?
+                };
+                p32(&mut blk, idx as usize * 4, n);
+                self.bwrite(b, &blk)?;
+                self.cache.insert(b, blk);
+                self.blocks_add(ino, 1)?;
+                self.iwrite(ino)?;
+            }
+            b = n;
+        }
+        Ok(b)
+    }
+
+    /// ext4 extent lookup (read-only support).
+    fn extent_map(&mut self, ino: u32, lb: u64) -> KResult<u32> {
+        let mut node = self.raw(ino)?[I_BLOCK..I_BLOCK + 60].to_vec();
+        loop {
+            if g16(&node, 0) != 0xF30A {
+                return Err(EIO);
+            }
+            let n = g16(&node, 2) as usize;
+            let depth = g16(&node, 6);
+            if depth == 0 {
+                for i in 0..n {
+                    let e = &node[12 + 12 * i..24 + 12 * i];
+                    let first = g32(e, 0) as u64;
+                    let mut len = g16(e, 4) as u64;
+                    let uninit = len > 32768;
+                    if uninit {
+                        len -= 32768;
+                    }
+                    if lb >= first && lb < first + len {
+                        if uninit {
+                            return Ok(0);
+                        }
+                        let start = (g16(e, 6) as u64) << 32 | g32(e, 8) as u64;
+                        return Ok((start + lb - first) as u32);
+                    }
+                }
+                return Ok(0);
+            }
+            let mut next = None;
+            for i in 0..n {
+                let e = &node[12 + 12 * i..24 + 12 * i];
+                if g32(e, 0) as u64 <= lb {
+                    next = Some((g16(e, 8) as u64) << 32 | g32(e, 4) as u64);
+                }
+            }
+            let Some(b) = next else { return Ok(0) };
+            node = self.bread(b as u32)?;
+        }
+    }
+
+    /// Free all blocks from logical block `keep` on.
+    fn trunc_blocks(&mut self, ino: u32, keep: u64) -> KResult<()> {
+        if g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL != 0 {
+            return Err(EROFS);
+        }
+        let per = self.per();
+        let mut freed = 0i64;
+        for i in (keep.min(12) as usize)..12 {
+            let b = g32(self.raw(ino)?, I_BLOCK + 4 * i);
+            if b != 0 {
+                self.free_block(b)?;
+                freed += 1;
+                p32(self.raw(ino)?, I_BLOCK + 4 * i, 0);
+            }
+        }
+        let spans = [per, per * per, per * per * per];
+        let mut base = 12u64;
+        for (k, &span) in spans.iter().enumerate() {
+            let slot = 12 + k;
+            let b = g32(self.raw(ino)?, I_BLOCK + 4 * slot);
+            let start = keep.saturating_sub(base);
+            if b != 0 && start < span {
+                let (empty, n) = self.free_tree(b, k as u32 + 1, start)?;
+                freed += n;
+                if empty {
+                    self.free_block(b)?;
+                    freed += 1;
+                    p32(self.raw(ino)?, I_BLOCK + 4 * slot, 0);
+                }
+            }
+            base += span;
+        }
+        self.blocks_add(ino, -freed)?;
+        self.iwrite(ino)
+    }
+
+    /// Free entries of indirect block `b` (at `level`) covering index >= `start`.
+    /// Returns (block now empty, blocks freed).
+    fn free_tree(&mut self, b: u32, level: u32, start: u64) -> KResult<(bool, i64)> {
+        let per = self.per();
+        let child_span = per.pow(level - 1);
+        let mut blk = self.bread(b)?;
+        let mut freed = 0;
+        let mut changed = false;
+        for i in 0..per {
+            let lo = i * child_span;
+            if lo + child_span <= start {
+                continue;
+            }
+            let p = g32(&blk, i as usize * 4);
+            if p == 0 {
+                continue;
+            }
+            if level == 1 {
+                self.free_block(p)?;
+                freed += 1;
+                p32(&mut blk, i as usize * 4, 0);
+                changed = true;
+            } else {
+                let (empty, n) = self.free_tree(p, level - 1, start.saturating_sub(lo))?;
+                freed += n;
+                if empty {
+                    self.free_block(p)?;
+                    freed += 1;
+                    p32(&mut blk, i as usize * 4, 0);
+                    changed = true;
+                }
+            }
+        }
+        let empty = blk.chunks(4).all(|c| c == [0, 0, 0, 0]);
+        if changed && !empty {
+            self.bwrite(b, &blk)?;
+            self.cache.insert(b, blk);
+        }
+        Ok((empty, freed))
+    }
+
+    // ---- file data (page cache) ----
+    fn page(&mut self, ino: u32, idx: u64) -> KResult<u64> {
+        self.raw(ino)?;
+        if let Some(&f) = self.idata[&ino].pages.get(&idx) {
+            return Ok(f);
+        }
+        let f = frame::alloc().ok_or(ENOMEM)?;
+        let size = self.size(ino)?;
+        let bpp = (PAGE / self.bs) as u64;
+        let buf = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(f), PAGE) };
+        for k in 0..bpp {
+            let lb = idx * bpp + k;
+            if lb * self.bs as u64 >= size {
+                break;
+            }
+            let b = match self.bmap(ino, lb, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    frame::decref(f);
+                    return Err(e);
+                }
+            };
+            if b != 0 {
+                let s = k as usize * self.bs;
+                if let Err(e) = self.disk.read(self.sectors(b), &mut buf[s..s + self.bs]) {
+                    frame::decref(f);
+                    return Err(e);
+                }
+            }
+        }
+        self.idata.get_mut(&ino).unwrap().pages.insert(idx, f);
+        Ok(f)
+    }
+
+    fn read(&mut self, ino: u32, off: u64, buf: &mut [u8]) -> KResult<usize> {
+        let size = self.size(ino)?;
+        if off >= size {
+            return Ok(0);
+        }
+        let n = (buf.len() as u64).min(size - off) as usize;
+        let mut done = 0;
+        while done < n {
+            let pos = off + done as u64;
+            let po = (pos % PAGE as u64) as usize;
+            let k = (PAGE - po).min(n - done);
+            let f = self.page(ino, pos / PAGE as u64)?;
+            let src = unsafe { core::slice::from_raw_parts(phys_to_virt(f).add(po), k) };
+            buf[done..done + k].copy_from_slice(src);
+            done += k;
+        }
+        Ok(n)
+    }
+
+    /// Write blocks of cached page `idx` overlapping [from, to) bytes to disk.
+    fn flush_page(&mut self, ino: u32, idx: u64, from: usize, to: usize) -> KResult<()> {
+        let f = self.idata[&ino].pages[&idx];
+        let bs = self.bs;
+        let mut s = from / bs * bs;
+        while s < to {
+            let lb = idx * (PAGE / bs) as u64 + (s / bs) as u64;
+            let b = self.bmap(ino, lb, true)?;
+            let data = unsafe { core::slice::from_raw_parts(phys_to_virt(f).add(s), bs) };
+            self.disk.write(self.sectors(b), data)?;
+            s += bs;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, ino: u32, off: u64, buf: &[u8]) -> KResult<usize> {
+        if self.ro {
+            return Err(EROFS);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = off + done as u64;
+            let po = (pos % PAGE as u64) as usize;
+            let k = (PAGE - po).min(buf.len() - done);
+            let idx = pos / PAGE as u64;
+            let f = self.page(ino, idx)?;
+            let dst = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(f).add(po), k) };
+            dst.copy_from_slice(&buf[done..done + k]);
+            if let Err(e) = self.flush_page(ino, idx, po, po + k) {
+                if done == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+            done += k;
+            if pos + k as u64 > self.size(ino)? {
+                self.set_size(ino, pos + k as u64)?;
+            }
+        }
+        self.touch(ino, true, true)?;
+        self.iwrite(ino)?;
+        Ok(done)
+    }
+
+    fn truncate(&mut self, ino: u32, len: u64) -> KResult<()> {
+        if self.ro {
+            return Err(EROFS);
+        }
+        let old = self.size(ino)?;
+        if len < old {
+            let bs = self.bs as u64;
+            // Zero the tail of the last kept block on disk and in the cache.
+            if !len.is_multiple_of(bs) {
+                let lb = len / bs;
+                let b = self.bmap(ino, lb, false)?;
+                if b != 0 {
+                    let mut blk = vec![0u8; self.bs];
+                    self.disk.read(self.sectors(b), &mut blk)?;
+                    blk[(len % bs) as usize..].fill(0);
+                    self.disk.write(self.sectors(b), &blk)?;
+                }
+            }
+            if let Some(d) = self.idata.get_mut(&ino) {
+                let first_gone = len.div_ceil(PAGE as u64);
+                let gone: Vec<u64> = d.pages.range(first_gone..).map(|(&k, _)| k).collect();
+                for k in gone {
+                    frame::decref(d.pages.remove(&k).unwrap());
+                }
+                if !len.is_multiple_of(PAGE as u64) {
+                    if let Some(&f) = d.pages.get(&(len / PAGE as u64)) {
+                        let o = (len % PAGE as u64) as usize;
+                        unsafe { core::ptr::write_bytes(phys_to_virt(f).add(o), 0, PAGE - o) };
+                    }
+                }
+            }
+            self.set_size(ino, len)?;
+            self.trunc_blocks(ino, len.div_ceil(bs))?;
+        } else {
+            self.set_size(ino, len)?;
+        }
+        self.touch(ino, true, true)?;
+        self.iwrite(ino)
+    }
+
+    /// Write back pages that may have been modified through shared mappings.
+    fn sync_inode(&mut self, ino: u32) -> KResult<()> {
+        let Some(d) = self.idata.get(&ino) else {
+            return Ok(());
+        };
+        if !d.mapped || self.ro {
+            return Ok(());
+        }
+        let size = self.size(ino)?;
+        let idxs: Vec<u64> = self.idata[&ino].pages.keys().copied().collect();
+        for idx in idxs {
+            let start = idx * PAGE as u64;
+            if start >= size {
+                continue;
+            }
+            let end = ((size - start) as usize).min(PAGE);
+            self.flush_page(ino, idx, 0, end)?;
+        }
+        Ok(())
+    }
+
+    /// Write everything back, then mark the volume clean. The clean bit is
+    /// only set once writeback succeeded.
+    fn finish(&mut self) -> KResult<()> {
+        if self.ro {
+            return Ok(());
+        }
+        self.sync_all()?;
+        let st = g16(&self.sb, S_STATE) | STATE_VALID;
+        p16(&mut self.sb, S_STATE, st);
+        self.write_super()?;
+        self.disk.flush()
+    }
+
+    fn sync_all(&mut self) -> KResult<()> {
+        let inos: Vec<u32> = self.idata.keys().copied().collect();
+        for ino in inos {
+            self.sync_inode(ino)?;
+        }
+        if self.sb_dirty {
+            self.write_super()?;
+        }
+        self.disk.flush()
+    }
+
+    // ---- directories ----
+    fn dir_entries(&mut self, ino: u32) -> KResult<Vec<DirEnt>> {
+        let size = self.size(ino)?;
+        let nb = size.div_ceil(self.bs as u64);
+        let mut v = Vec::new();
+        for lb in 0..nb {
+            let b = self.bmap(ino, lb, false)?;
+            if b == 0 {
+                continue;
+            }
+            let blk = self.bread(b)?;
+            let mut off = 0;
+            while off + 8 <= self.bs {
+                let ino = g32(&blk, off);
+                let rec_len = g16(&blk, off + 4) as usize;
+                if rec_len < 8 || off + rec_len > self.bs {
+                    return Err(EIO);
+                }
+                let nl = if self.filetype {
+                    blk[off + 6] as usize
+                } else {
+                    g16(&blk, off + 6) as usize
+                };
+                let ft = if self.filetype { blk[off + 7] } else { 0 };
+                if ino != 0 && 8 + nl <= rec_len {
+                    v.push(DirEnt {
+                        lb,
+                        off,
+                        ino,
+                        rec_len,
+                        name: String::from_utf8_lossy(&blk[off + 8..off + 8 + nl]).into_owned(),
+                        ft,
+                    });
+                }
+                off += rec_len;
+            }
+        }
+        Ok(v)
+    }
+
+    fn find(&mut self, dir: u32, name: &str) -> KResult<Option<DirEnt>> {
+        Ok(self.dir_entries(dir)?.into_iter().find(|e| e.name == name))
+    }
+
+    fn put_dirent(&self, blk: &mut [u8], off: usize, ino: u32, rec_len: usize, name: &str, ft: u8) {
+        p32(blk, off, ino);
+        p16(blk, off + 4, rec_len as u16);
+        if self.filetype {
+            blk[off + 6] = name.len() as u8;
+            blk[off + 7] = ft;
+        } else {
+            p16(blk, off + 6, name.len() as u16);
+        }
+        blk[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
+    }
+
+    fn clear_index(&mut self, dir: u32) -> KResult<()> {
+        let r = self.raw(dir)?;
+        let fl = g32(r, I_FLAGS);
+        if fl & INDEX_FL != 0 {
+            p32(r, I_FLAGS, fl & !INDEX_FL);
+            self.iwrite(dir)?;
+        }
+        Ok(())
+    }
+
+    fn add_entry(&mut self, dir: u32, name: &str, ino: u32, kind: Kind) -> KResult<()> {
+        if name.len() > 255 {
+            return Err(ENAMETOOLONG);
+        }
+        self.clear_index(dir)?;
+        let need = (8 + name.len()).next_multiple_of(4);
+        let ft = ftype(kind);
+        let size = self.size(dir)?;
+        let nb = size.div_ceil(self.bs as u64);
+        for lb in 0..nb {
+            let b = self.bmap(dir, lb, false)?;
+            if b == 0 {
+                continue;
+            }
+            let mut blk = self.bread(b)?;
+            let mut off = 0;
+            while off + 8 <= self.bs {
+                let e_ino = g32(&blk, off);
+                let rec_len = g16(&blk, off + 4) as usize;
+                if rec_len < 8 || off + rec_len > self.bs {
+                    return Err(EIO);
+                }
+                let nl = if self.filetype {
+                    blk[off + 6] as usize
+                } else {
+                    g16(&blk, off + 6) as usize
+                };
+                let used = if e_ino == 0 {
+                    0
+                } else {
+                    (8 + nl).next_multiple_of(4)
+                };
+                if rec_len - used >= need {
+                    if e_ino == 0 {
+                        self.put_dirent(&mut blk, off, ino, rec_len, name, ft);
+                    } else {
+                        p16(&mut blk, off + 4, used as u16);
+                        self.put_dirent(&mut blk, off + used, ino, rec_len - used, name, ft);
+                    }
+                    self.bwrite(b, &blk)?;
+                    self.cache.insert(b, blk);
+                    self.touch(dir, true, true)?;
+                    return self.iwrite(dir);
+                }
+                off += rec_len;
+            }
+        }
+        // Append a block.
+        let b = self.bmap(dir, nb, true)?;
+        let mut blk = vec![0u8; self.bs];
+        self.put_dirent(&mut blk, 0, ino, self.bs, name, ft);
+        self.bwrite(b, &blk)?;
+        self.cache.insert(b, blk);
+        self.set_size(dir, (nb + 1) * self.bs as u64)?;
+        self.touch(dir, true, true)?;
+        self.iwrite(dir)
+    }
+
+    fn remove_entry(&mut self, dir: u32, e: &DirEnt) -> KResult<()> {
+        self.clear_index(dir)?;
+        let b = self.bmap(dir, e.lb, false)?;
+        let mut blk = self.bread(b)?;
+        // Merge into the previous entry of the block, or clear the inode.
+        let mut prev = None;
+        let mut off = 0;
+        while off < e.off {
+            prev = Some(off);
+            off += g16(&blk, off + 4) as usize;
+        }
+        match prev {
+            Some(p) => {
+                let l = g16(&blk, p + 4) as usize + e.rec_len;
+                p16(&mut blk, p + 4, l as u16);
+            }
+            None => p32(&mut blk, e.off, 0),
+        }
+        self.bwrite(b, &blk)?;
+        self.cache.insert(b, blk);
+        self.touch(dir, true, true)?;
+        self.iwrite(dir)
+    }
+
+    fn set_dotdot(&mut self, dir: u32, parent: u32) -> KResult<()> {
+        let e = self.find(dir, "..")?.ok_or(EIO)?;
+        let b = self.bmap(dir, e.lb, false)?;
+        let mut blk = self.bread(b)?;
+        p32(&mut blk, e.off, parent);
+        self.bwrite(b, &blk)?;
+        self.cache.insert(b, blk);
+        Ok(())
+    }
+
+    fn is_empty_dir(&mut self, dir: u32) -> KResult<bool> {
+        Ok(self
+            .dir_entries(dir)?
+            .iter()
+            .all(|e| e.name == "." || e.name == ".."))
+    }
+
+    fn new_inode(
+        &mut self,
+        parent: u32,
+        kind: Kind,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> KResult<u32> {
+        let ino = self.alloc_inode(kind == Kind::Dir, parent)?;
+        let mut raw = vec![0u8; self.isz];
+        let t = now();
+        p16(
+            &mut raw,
+            I_MODE,
+            (kind.mode_bits() | (mode & 0o7777)) as u16,
+        );
+        p16(&mut raw, I_UID, uid as u16);
+        p16(&mut raw, I_UID_HIGH, (uid >> 16) as u16);
+        p16(&mut raw, I_GID, gid as u16);
+        p16(&mut raw, I_GID_HIGH, (gid >> 16) as u16);
+        p32(&mut raw, I_ATIME, t);
+        p32(&mut raw, I_CTIME, t);
+        p32(&mut raw, I_MTIME, t);
+        if self.isz >= 160 {
+            p16(&mut raw, I_EXTRA_ISIZE, 32);
+        }
+        // A reused inode keeps its generation incremented, as Linux does.
+        let old = self.iread_disk(ino)?;
+        p32(&mut raw, 100, g32(&old, 100).wrapping_add(1));
+        self.idata.insert(
+            ino,
+            IData {
+                raw,
+                pages: BTreeMap::new(),
+                mapped: false,
+            },
+        );
+        Ok(ino)
+    }
+
+    // ---- ext3 journal ----
+    /// Replay a JBD/JBD2 journal that needs recovery, then mark it empty.
+    fn replay_journal(&mut self) -> KResult<()> {
+        let jino = g32(&self.sb, S_JOURNAL_INUM);
+        if jino == 0 {
+            return Err(EINVAL);
+        }
+        let jb = |e: &mut Ext, lb: u32| -> KResult<u32> {
+            match e.bmap(jino, lb as u64, false)? {
+                0 => Err(EIO),
+                b => Ok(b),
+            }
+        };
+        let jsb_blk = jb(self, 0)?;
+        let mut jsb = vec![0u8; self.bs];
+        self.disk.read(self.sectors(jsb_blk), &mut jsb)?;
+        if be32(&jsb, 0) != 0xC03B_3998 {
+            return Err(EINVAL);
+        }
+        let maxlen = be32(&jsb, 16);
+        let first = be32(&jsb, 20);
+        let mut seq = be32(&jsb, 24);
+        let start = be32(&jsb, 28);
+        let v2 = be32(&jsb, 4) == 4;
+        let incompat = if v2 { be32(&jsb, 40) } else { 0 };
+        let (f64, csum3, csum2) = (incompat & 2 != 0, incompat & 0x10 != 0, incompat & 8 != 0);
+        if start == 0 {
+            return Ok(());
+        }
+        // JBD2 tag: blocknr, csum16, flags16[, blocknr_hi]; CSUM_V3 tag3 is 16 bytes.
+        let tag_size = if csum3 {
+            16
+        } else {
+            8 + if f64 { 4 } else { 0 }
+        };
+        let tail = if csum2 || csum3 { 4 } else { 0 };
+        let wrap = |b: u32| if b >= maxlen { first + (b - maxlen) } else { b };
+        // Pass 1: find committed transactions and revoked blocks.
+        struct Tx {
+            seq: u32,
+            tags: Vec<(u64, u32, bool)>, // (fs block, journal block, escaped)
+        }
+        let mut txs: Vec<Tx> = Vec::new();
+        let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut pos = start;
+        let mut cur = Tx {
+            seq,
+            tags: Vec::new(),
+        };
+        let mut cur_revokes: Vec<u64> = Vec::new();
+        let mut buf = vec![0u8; self.bs];
+        for _ in 0..maxlen {
+            let pb = jb(self, pos)?;
+            self.disk.read(self.sectors(pb), &mut buf)?;
+            if be32(&buf, 0) != 0xC03B_3998 || be32(&buf, 8) != seq {
+                break;
+            }
+            match be32(&buf, 4) {
+                1 => {
+                    let mut off = 12;
+                    let mut data = wrap(pos + 1);
+                    loop {
+                        if off + tag_size > self.bs - tail {
+                            break;
+                        }
+                        let t = &buf[off..off + tag_size];
+                        let mut blk = be32(t, 0) as u64;
+                        let flags = if csum3 {
+                            be32(t, 4)
+                        } else {
+                            u16::from_be_bytes([t[6], t[7]]) as u32
+                        };
+                        if f64 {
+                            blk |= (be32(t, 8) as u64) << 32;
+                        }
+                        cur.tags.push((blk, data, flags & 1 != 0));
+                        data = wrap(data + 1);
+                        off += tag_size;
+                        if flags & 2 == 0 {
+                            off += 16; // UUID follows
+                        }
+                        if flags & 8 != 0 {
+                            break;
+                        }
+                    }
+                    pos = data;
+                }
+                2 => {
+                    for r in cur_revokes.drain(..) {
+                        let e = revoked.entry(r).or_insert(seq);
+                        *e = (*e).max(seq);
+                    }
+                    txs.push(core::mem::replace(
+                        &mut cur,
+                        Tx {
+                            seq: seq + 1,
+                            tags: Vec::new(),
+                        },
+                    ));
+                    seq += 1;
+                    pos = wrap(pos + 1);
+                }
+                5 => {
+                    let count = (be32(&buf, 12) as usize).min(self.bs);
+                    let rsz = if f64 { 8 } else { 4 };
+                    let mut off = 16;
+                    while off + rsz <= count {
+                        let b = if f64 {
+                            (be32(&buf, off) as u64) << 32 | be32(&buf, off + 4) as u64
+                        } else {
+                            be32(&buf, off) as u64
+                        };
+                        cur_revokes.push(b);
+                        off += rsz;
+                    }
+                    pos = wrap(pos + 1);
+                }
+                _ => break,
+            }
+        }
+        // Pass 2: write back blocks of committed transactions not revoked later.
+        let mut n = 0;
+        for tx in &txs {
+            for &(blk, jblk, esc) in &tx.tags {
+                if revoked.get(&blk).is_some_and(|&rs| rs >= tx.seq) {
+                    continue;
+                }
+                let pb = jb(self, jblk)?;
+                self.disk.read(self.sectors(pb), &mut buf)?;
+                if esc {
+                    buf[..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+                }
+                self.disk.write(self.sectors(blk as u32), &buf)?;
+                n += 1;
+            }
+        }
+        crate::kprintln!(
+            "ext3: journal replayed: {} transactions, {} blocks",
+            txs.len(),
+            n
+        );
+        // Mark the journal empty.
+        jsb[24..28].copy_from_slice(&seq.to_be_bytes());
+        jsb[28..32].copy_from_slice(&0u32.to_be_bytes());
+        self.disk.write(self.sectors(jsb_blk), &jsb)?;
+        self.cache.clear();
+        // Replayed blocks may include the superblock and descriptors: reload.
+        let mut sb = vec![0u8; 1024];
+        self.disk.read_bytes(1024, &mut sb)?;
+        let v = g32(&sb, S_INCOMPAT) & !INCOMPAT_RECOVER;
+        p32(&mut sb, S_INCOMPAT, v);
+        self.sb = sb;
+        self.load_gdt()?;
+        self.disk.write_bytes(1024, &self.sb)?;
+        Ok(())
+    }
+
+    fn load_gdt(&mut self) -> KResult<()> {
+        let len = (self.groups as usize * 32).next_multiple_of(SECTOR);
+        let mut gdt = vec![0u8; len.next_multiple_of(self.bs)];
+        self.disk
+            .read(self.sectors(self.first_data + 1), &mut gdt)?;
+        gdt.truncate(self.groups as usize * 32);
+        self.gdt = gdt;
+        Ok(())
+    }
+
+    /// Process the orphan list left by an unclean shutdown.
+    fn orphans(&mut self) -> KResult<()> {
+        let mut ino = g32(&self.sb, S_LAST_ORPHAN);
+        let mut n = 0;
+        while ino != 0 && n < 100_000 {
+            let next = g32(self.raw(ino)?, I_DTIME);
+            if self.links(ino)? == 0 {
+                self.free_inode(ino)?;
+            } else {
+                let sz = self.size(ino)?;
+                self.trunc_blocks(ino, sz.div_ceil(self.bs as u64))?;
+                p32(self.raw(ino)?, I_DTIME, 0);
+                self.iwrite(ino)?;
+            }
+            self.idata.remove(&ino);
+            ino = next;
+            n += 1;
+        }
+        p32(&mut self.sb, S_LAST_ORPHAN, 0);
+        self.sb_dirty = true;
+        Ok(())
+    }
+}
+
+/// Whether this driver can write a volume with these superblock features.
+fn writable_features(sb: &[u8]) -> bool {
+    g32(sb, S_REV) == 0
+        || (g32(sb, S_INCOMPAT) & INCOMPAT_EXTENTS == 0 && g32(sb, S_RO_COMPAT) & !RO_OK == 0)
+}
+
+impl Fs {
+    /// Mount the ext2/3 volume on `disk`.
+    pub fn mount(disk: Arc<Disk>, dev: u64, mut ro: bool) -> KResult<Arc<Fs>> {
+        let mut sb = vec![0u8; 1024];
+        disk.read_bytes(1024, &mut sb)?;
+        if g16(&sb, 56) != MAGIC {
+            return Err(EINVAL);
+        }
+        let rev = g32(&sb, S_REV);
+        let incompat = if rev >= 1 { g32(&sb, S_INCOMPAT) } else { 0 };
+        let ro_compat = if rev >= 1 { g32(&sb, S_RO_COMPAT) } else { 0 };
+        if incompat & !INCOMPAT_OK != 0 {
+            crate::kprintln!("ext2: unsupported features {:#x}", incompat & !INCOMPAT_OK);
+            return Err(EINVAL);
+        }
+        if incompat & INCOMPAT_EXTENTS != 0 && !ro {
+            crate::kprintln!("ext2: extents: mounting read-only");
+            ro = true;
+        }
+        if ro_compat & !RO_OK != 0 {
+            crate::kprintln!(
+                "ext2: read-only (ro_compat features {:#x})",
+                ro_compat & !RO_OK
+            );
+            ro = true;
+        }
+        let bs = 1024usize << g32(&sb, S_LOG_BS);
+        if bs > PAGE {
+            return Err(EINVAL);
+        }
+        let blocks = g32(&sb, S_BLOCKS);
+        let first_data = g32(&sb, S_FIRST_DATA);
+        let bpg = g32(&sb, S_BPG);
+        let ipg = g32(&sb, S_IPG);
+        if bpg == 0 || ipg == 0 || disk.size() < blocks as u64 * bs as u64 {
+            return Err(EINVAL);
+        }
+        let groups = (blocks - first_data).div_ceil(bpg);
+        let (isz, first_ino) = if rev >= 1 {
+            (g16(&sb, S_INODE_SIZE) as usize, g32(&sb, S_FIRST_INO))
+        } else {
+            (128, 11)
+        };
+        if !(128..=bs).contains(&isz) || !isz.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        let mut e = Ext {
+            disk,
+            ro,
+            bs,
+            groups,
+            ipg,
+            bpg,
+            isz,
+            first_data,
+            first_ino,
+            filetype: incompat & INCOMPAT_FILETYPE != 0,
+            sb,
+            gdt: Vec::new(),
+            sb_dirty: false,
+            cache: BTreeMap::new(),
+            idata: BTreeMap::new(),
+        };
+        e.load_gdt()?;
+        if incompat & INCOMPAT_RECOVER != 0 {
+            if g32(&e.sb, S_COMPAT) & COMPAT_HAS_JOURNAL == 0 || e.disk.read_only {
+                return Err(EINVAL);
+            }
+            let was_ro = e.ro;
+            e.ro = false;
+            e.replay_journal()?;
+            e.ro = was_ro;
+        }
+        if !e.ro {
+            if g32(&e.sb, S_LAST_ORPHAN) != 0 {
+                e.orphans()?;
+            }
+            // Mounted read-write: not clean until unmounted.
+            let st = g16(&e.sb, S_STATE) & !STATE_VALID;
+            p16(&mut e.sb, S_STATE, st);
+            let c = g16(&e.sb, S_MNT_COUNT).wrapping_add(1);
+            p16(&mut e.sb, S_MNT_COUNT, c);
+            p32(&mut e.sb, S_MTIME, now());
+            e.write_super()?;
+            e.disk.flush()?;
+        }
+        if e.kind(ROOT_INO)? != Kind::Dir {
+            return Err(EINVAL);
+        }
+        Ok(Arc::new_cyclic(|me| Fs {
+            dev,
+            e: SpinLock::new(e),
+            nodes: SpinLock::new(BTreeMap::new()),
+            me: me.clone(),
+        }))
+    }
+
+    pub fn root(&self) -> Arc<dyn Node> {
+        self.iget(ROOT_INO)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.e.lock().ro
+    }
+
+    fn iget(&self, ino: u32) -> Arc<Inode> {
+        let mut n = self.nodes.lock();
+        if let Some(i) = n.get(&ino).and_then(|w| w.upgrade()) {
+            return i;
+        }
+        n.retain(|_, w| w.strong_count() > 0);
+        let i = Arc::new(Inode {
+            fs: self.me.upgrade().unwrap(),
+            ino,
+        });
+        n.insert(ino, Arc::downgrade(&i));
+        i
+    }
+
+    pub fn sync(&self) -> KResult<()> {
+        self.e.lock().sync_all()
+    }
+
+    /// Flush everything and mark the volume clean (umount, remount ro).
+    pub fn unmount(&self) -> KResult<()> {
+        self.e.lock().finish()
+    }
+
+    pub fn remount(&self, ro: bool) -> KResult<()> {
+        if ro {
+            self.unmount()?;
+            self.e.lock().ro = true;
+        } else {
+            let mut e = self.e.lock();
+            if e.ro {
+                if e.disk.read_only || !writable_features(&e.sb) {
+                    return Err(EROFS);
+                }
+                e.ro = false;
+                let st = g16(&e.sb, S_STATE) & !STATE_VALID;
+                p16(&mut e.sb, S_STATE, st);
+                if let Err(err) = e.write_super() {
+                    e.ro = true;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Open files, cwds or mappings inside the filesystem, besides `root`
+    /// held `expected_root_refs` times (mount table + caller).
+    pub fn busy(&self, expected_root_refs: usize) -> bool {
+        self.nodes.lock().iter().any(|(&ino, w)| {
+            let n = w.strong_count();
+            if ino == ROOT_INO {
+                n > expected_root_refs
+            } else {
+                n > 0
+            }
+        })
+    }
+
+    pub fn statfs(&self) -> StatFs {
+        let e = self.e.lock();
+        let free = g32(&e.sb, S_FREE_BLOCKS) as u64;
+        let r = g32(&e.sb, 8) as u64;
+        // f_blocks excludes the metadata overhead, like Linux's default (bsddf).
+        let overhead = e.first_data as u64
+            + (0..e.groups)
+                .map(|g| {
+                    let sup = has_super(g, g32(&e.sb, S_RO_COMPAT) & RO_SPARSE_SUPER != 0);
+                    let gdt_blocks = (e.groups as u64 * 32).div_ceil(e.bs as u64)
+                        + if sup { g16(&e.sb, 206) as u64 } else { 0 };
+                    let itb = (e.ipg as u64 * e.isz as u64).div_ceil(e.bs as u64);
+                    (if sup { 1 + gdt_blocks } else { 0 }) + 2 + itb
+                })
+                .sum::<u64>();
+        StatFs {
+            magic: 0xEF53,
+            bsize: e.bs as u64,
+            blocks: (g32(&e.sb, S_BLOCKS) as u64).saturating_sub(overhead),
+            bfree: free,
+            bavail: free.saturating_sub(r),
+            files: g32(&e.sb, S_INODES) as u64,
+            ffree: g32(&e.sb, S_FREE_INODES) as u64,
+            namelen: 255,
+            flags: if e.ro { 1 } else { 0 },
+        }
+    }
+}
+
+impl Inode {
+    fn ext(&self) -> crate::sync::SpinLockGuard<'_, Ext> {
+        self.fs.e.lock()
+    }
+    fn child(&self, target: &Arc<dyn Node>) -> KResult<u32> {
+        let i = target.as_any().downcast_ref::<Inode>().ok_or(EXDEV)?;
+        if !Arc::ptr_eq(&i.fs, &self.fs) {
+            return Err(EXDEV);
+        }
+        Ok(i.ino)
+    }
+    fn dir_check(e: &mut Ext, ino: u32) -> KResult<()> {
+        if e.kind(ino)? != Kind::Dir {
+            return Err(ENOTDIR);
+        }
+        Ok(())
+    }
+    /// Drop one link to `ino`; frees it now if unreferenced, else when last closed.
+    fn drop_link(&self, e: &mut Ext, ino: u32, dir: bool) -> KResult<()> {
+        e.links_add(ino, if dir { -2 } else { -1 })?;
+        e.iwrite(ino)?;
+        if e.links(ino)? == 0 {
+            let live = self
+                .fs
+                .nodes
+                .lock()
+                .get(&ino)
+                .is_some_and(|w| w.strong_count() > 0);
+            if !live {
+                e.free_inode(ino)?;
+                e.idata.remove(&ino);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Inode {
+    fn drop(&mut self) {
+        let mut e = self.fs.e.lock();
+        if e.ro {
+            e.idata.remove(&self.ino);
+            return;
+        }
+        let gone = e.links(self.ino).map(|l| l == 0).unwrap_or(false);
+        if gone && e.idata.contains_key(&self.ino) {
+            let _ = e.free_inode(self.ino);
+        } else {
+            let _ = e.sync_inode(self.ino);
+        }
+        if let Some(d) = e.idata.remove(&self.ino) {
+            for (_, f) in d.pages {
+                frame::decref(f);
+            }
+        }
+    }
+}
+
+impl Node for Inode {
+    fn stat(&self) -> Stat {
+        let mut e = self.ext();
+        let size = e.size(self.ino).unwrap_or(0);
+        let r = match e.raw(self.ino) {
+            Ok(r) => r.clone(),
+            Err(_) => return Stat::default(),
+        };
+        let mode = g16(&r, I_MODE) as u32;
+        let kind = Kind::from_mode(mode);
+        let rdev = if matches!(kind, Kind::CharDev | Kind::BlockDev) {
+            let old = g32(&r, I_BLOCK);
+            if old != 0 {
+                (((old >> 8) & 0xff) as u64) << 8 | (old & 0xff) as u64
+            } else {
+                let n = g32(&r, I_BLOCK + 4);
+                let major = ((n & 0xfff00) >> 8) as u64;
+                let minor = ((n & 0xff) | ((n >> 12) & 0xfff00)) as u64;
+                (major << 8) | minor
+            }
+        } else {
+            0
+        };
+        let ts = |o: usize| Timespec {
+            sec: g32(&r, o) as i64,
+            nsec: 0,
+        };
+        Stat {
+            dev: self.fs.dev,
+            ino: self.ino as u64,
+            mode,
+            nlink: g16(&r, I_LINKS) as u32,
+            uid: g16(&r, I_UID) as u32 | (g16(&r, I_UID_HIGH) as u32) << 16,
+            gid: g16(&r, I_GID) as u32 | (g16(&r, I_GID_HIGH) as u32) << 16,
+            rdev,
+            size,
+            blocks: g32(&r, I_BLOCKS) as u64 | (g16(&r, I_BLOCKS_HI) as u64) << 32,
+            atime: ts(I_ATIME),
+            mtime: ts(I_MTIME),
+            ctime: ts(I_CTIME),
+        }
+    }
+
+    fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
+        let (kind, rdev) = {
+            let s = self.stat();
+            (Kind::from_mode(s.mode), s.rdev)
+        };
+        match kind {
+            Kind::CharDev | Kind::BlockDev => crate::dev::open(self, rdev, flags),
+            Kind::Fifo => crate::pipe::open_fifo(&*self, flags),
+            Kind::Socket => Err(ENXIO),
+            _ => Ok(self),
+        }
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let mut done = 0;
+        // Chunked so the filesystem lock (and interrupts) is released regularly.
+        while done < buf.len() {
+            let k = (buf.len() - done).min(64 * 1024);
+            let mut e = self.ext();
+            match e.kind(self.ino)? {
+                Kind::Dir => return Err(EISDIR),
+                Kind::File => {}
+                _ => return Err(EINVAL),
+            }
+            let n = e.read(self.ino, off + done as u64, &mut buf[done..done + k])?;
+            done += n;
+            if n < k {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            let k = (buf.len() - done).min(64 * 1024);
+            let mut e = self.ext();
+            if e.kind(self.ino)? != Kind::File {
+                return Err(EINVAL);
+            }
+            match e.write(self.ino, off + done as u64, &buf[done..done + k]) {
+                Ok(n) => {
+                    done += n;
+                    if n < k {
+                        break;
+                    }
+                }
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    fn truncate(&self, len: u64) -> KResult<()> {
+        let mut e = self.ext();
+        match e.kind(self.ino)? {
+            Kind::Dir => Err(EISDIR),
+            Kind::File => e.truncate(self.ino, len),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        let mut e = self.ext();
+        if e.kind(self.ino)? != Kind::File {
+            return Err(ENODEV);
+        }
+        e.page(self.ino, idx)
+    }
+
+    fn map_shared_writable(&self) {
+        let mut e = self.ext();
+        if e.raw(self.ino).is_ok() {
+            e.idata.get_mut(&self.ino).unwrap().mapped = true;
+        }
+    }
+
+    fn fsync(&self) -> KResult<()> {
+        let mut e = self.ext();
+        e.sync_inode(self.ino)?;
+        if e.sb_dirty {
+            e.write_super()?;
+        }
+        e.disk.flush()
+    }
+
+    fn statfs(&self) -> Option<StatFs> {
+        Some(self.fs.statfs())
+    }
+
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
+        let ino = {
+            let mut e = self.ext();
+            Self::dir_check(&mut e, self.ino)?;
+            e.find(self.ino, name)?.ok_or(ENOENT)?.ino
+        };
+        Ok(self.fs.iget(ino))
+    }
+
+    fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        let ents = e.dir_entries(self.ino)?;
+        let mut v = Vec::with_capacity(ents.len());
+        for d in ents {
+            let kind = match d.ft {
+                1 => Kind::File,
+                2 => Kind::Dir,
+                3 => Kind::CharDev,
+                4 => Kind::BlockDev,
+                5 => Kind::Fifo,
+                6 => Kind::Socket,
+                7 => Kind::Symlink,
+                _ => e.kind(d.ino).unwrap_or(Kind::File),
+            };
+            v.push(DirEntry {
+                name: d.name,
+                ino: d.ino as u64,
+                kind,
+            });
+        }
+        Ok(v)
+    }
+
+    fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
+        let ino = {
+            let mut e = self.ext();
+            Self::dir_check(&mut e, self.ino)?;
+            if e.ro {
+                return Err(EROFS);
+            }
+            if e.links(self.ino)? == 0 {
+                return Err(ENOENT);
+            }
+            if e.find(self.ino, name)?.is_some() {
+                return Err(EEXIST);
+            }
+            if kind == Kind::Dir && e.links(self.ino)? >= 65000 {
+                return Err(EMLINK);
+            }
+            let ino = e.new_inode(self.ino, kind, mode, 0, 0)?;
+            match kind {
+                Kind::Dir => {
+                    p16(e.raw(ino)?, I_LINKS, 2);
+                    let b = e.bmap(ino, 0, true)?;
+                    let mut blk = vec![0u8; e.bs];
+                    e.put_dirent(&mut blk, 0, ino, 12, ".", 2);
+                    let bs = e.bs;
+                    e.put_dirent(&mut blk, 12, self.ino, bs - 12, "..", 2);
+                    e.bwrite(b, &blk)?;
+                    e.cache.insert(b, blk);
+                    e.set_size(ino, bs as u64)?;
+                    e.links_add(self.ino, 1)?;
+                    e.iwrite(self.ino)?;
+                }
+                Kind::CharDev | Kind::BlockDev => {
+                    p16(e.raw(ino)?, I_LINKS, 1);
+                    let (major, minor) = ((rdev >> 8) as u32, (rdev & 0xff) as u32);
+                    if major < 256 && minor < 256 {
+                        p32(e.raw(ino)?, I_BLOCK, major << 8 | minor);
+                    } else {
+                        let n = (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
+                        p32(e.raw(ino)?, I_BLOCK + 4, n);
+                    }
+                }
+                _ => p16(e.raw(ino)?, I_LINKS, 1),
+            }
+            e.iwrite(ino)?;
+            if let Err(err) = e.add_entry(self.ino, name, ino, kind) {
+                let _ = e.free_inode(ino);
+                e.idata.remove(&ino);
+                if kind == Kind::Dir {
+                    let _ = e.links_add(self.ino, -1);
+                    let _ = e.iwrite(self.ino);
+                }
+                return Err(err);
+            }
+            ino
+        };
+        Ok(self.fs.iget(ino))
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
+        if target.len() >= 4096 {
+            return Err(ENAMETOOLONG);
+        }
+        let ino = {
+            let mut e = self.ext();
+            Self::dir_check(&mut e, self.ino)?;
+            if e.ro {
+                return Err(EROFS);
+            }
+            if e.find(self.ino, name)?.is_some() {
+                return Err(EEXIST);
+            }
+            let ino = e.new_inode(self.ino, Kind::Symlink, 0o777, 0, 0)?;
+            p16(e.raw(ino)?, I_LINKS, 1);
+            if target.len() < 60 {
+                let r = e.raw(ino)?;
+                r[I_BLOCK..I_BLOCK + target.len()].copy_from_slice(target.as_bytes());
+            } else {
+                let b = e.bmap(ino, 0, true)?;
+                let mut blk = vec![0u8; e.bs];
+                blk[..target.len()].copy_from_slice(target.as_bytes());
+                e.bwrite(b, &blk)?;
+            }
+            e.set_size(ino, target.len() as u64)?;
+            e.iwrite(ino)?;
+            if let Err(err) = e.add_entry(self.ino, name, ino, Kind::Symlink) {
+                let _ = e.free_inode(ino);
+                e.idata.remove(&ino);
+                return Err(err);
+            }
+            ino
+        };
+        Ok(self.fs.iget(ino))
+    }
+
+    fn readlink(&self) -> KResult<String> {
+        let mut e = self.ext();
+        if e.kind(self.ino)? != Kind::Symlink {
+            return Err(EINVAL);
+        }
+        let size = e.size(self.ino)? as usize;
+        if size > 4096 {
+            return Err(EIO);
+        }
+        let bytes = if e.fast_symlink(self.ino)? {
+            e.raw(self.ino)?[I_BLOCK..I_BLOCK + size.min(60)].to_vec()
+        } else {
+            let b = e.bmap(self.ino, 0, false)?;
+            if b == 0 {
+                return Err(EIO);
+            }
+            e.bread(b)?[..size].to_vec()
+        };
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn link(&self, name: &str, target: &Arc<dyn Node>) -> KResult<()> {
+        let ino = self.child(target)?;
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        if e.ro {
+            return Err(EROFS);
+        }
+        let kind = e.kind(ino)?;
+        if kind == Kind::Dir {
+            return Err(EPERM);
+        }
+        if e.links(ino)? == 0 {
+            return Err(ENOENT);
+        }
+        if e.links(ino)? >= 65000 {
+            return Err(EMLINK);
+        }
+        if e.find(self.ino, name)?.is_some() {
+            return Err(EEXIST);
+        }
+        e.add_entry(self.ino, name, ino, kind)?;
+        e.links_add(ino, 1)?;
+        e.iwrite(ino)
+    }
+
+    fn unlink(&self, name: &str, dir: bool) -> KResult<()> {
+        if name == "." || name == ".." {
+            return Err(if dir { EINVAL } else { EISDIR });
+        }
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        if e.ro {
+            return Err(EROFS);
+        }
+        let ent = e.find(self.ino, name)?.ok_or(ENOENT)?;
+        let is_dir = e.kind(ent.ino)? == Kind::Dir;
+        if dir && !is_dir {
+            return Err(ENOTDIR);
+        }
+        if !dir && is_dir {
+            return Err(EISDIR);
+        }
+        if is_dir && !e.is_empty_dir(ent.ino)? {
+            return Err(ENOTEMPTY);
+        }
+        e.remove_entry(self.ino, &ent)?;
+        if is_dir {
+            e.links_add(self.ino, -1)?;
+            e.iwrite(self.ino)?;
+        }
+        self.drop_link(&mut e, ent.ino, is_dir)
+    }
+
+    fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        let nd = self.child(newdir)?;
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        Self::dir_check(&mut e, nd)?;
+        if e.ro {
+            return Err(EROFS);
+        }
+        let src = e.find(self.ino, name)?.ok_or(ENOENT)?;
+        let kind = e.kind(src.ino)?;
+        let is_dir = kind == Kind::Dir;
+        if is_dir && nd != self.ino {
+            // Refuse moving a directory into its own subtree.
+            let mut p = nd;
+            let mut hops = 0;
+            while p != ROOT_INO && hops < 4096 {
+                if p == src.ino {
+                    return Err(EINVAL);
+                }
+                p = e.find(p, "..")?.ok_or(EIO)?.ino;
+                hops += 1;
+            }
+        }
+        if let Some(dst) = e.find(nd, newname)? {
+            if dst.ino == src.ino {
+                return Ok(());
+            }
+            let dkind = e.kind(dst.ino)?;
+            if is_dir && dkind != Kind::Dir {
+                return Err(ENOTDIR);
+            }
+            if !is_dir && dkind == Kind::Dir {
+                return Err(EISDIR);
+            }
+            if dkind == Kind::Dir && !e.is_empty_dir(dst.ino)? {
+                return Err(ENOTEMPTY);
+            }
+            e.remove_entry(nd, &dst)?;
+            if dkind == Kind::Dir {
+                e.links_add(nd, -1)?;
+                e.iwrite(nd)?;
+            }
+            self.drop_link(&mut e, dst.ino, dkind == Kind::Dir)?;
+        }
+        e.add_entry(nd, newname, src.ino, kind)?;
+        // The old entry may have moved if both names live in the same directory.
+        let src2 = e.find(self.ino, name)?.ok_or(EIO)?;
+        e.remove_entry(self.ino, &src2)?;
+        if is_dir && nd != self.ino {
+            e.set_dotdot(src.ino, nd)?;
+            e.links_add(self.ino, -1)?;
+            e.iwrite(self.ino)?;
+            e.links_add(nd, 1)?;
+            e.iwrite(nd)?;
+        }
+        e.touch(src.ino, false, true)?;
+        e.iwrite(src.ino)
+    }
+
+    fn set_mode(&self, mode: u32) -> KResult<()> {
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let r = e.raw(self.ino)?;
+        let m = (g16(r, I_MODE) as u32 & S_IFMT) | (mode & 0o7777);
+        p16(r, I_MODE, m as u16);
+        e.touch(self.ino, false, true)?;
+        e.iwrite(self.ino)
+    }
+
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let r = e.raw(self.ino)?;
+        if let Some(u) = uid {
+            p16(r, I_UID, u as u16);
+            p16(r, I_UID_HIGH, (u >> 16) as u16);
+        }
+        if let Some(g) = gid {
+            p16(r, I_GID, g as u16);
+            p16(r, I_GID_HIGH, (g >> 16) as u16);
+        }
+        e.touch(self.ino, false, true)?;
+        e.iwrite(self.ino)
+    }
+
+    fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let r = e.raw(self.ino)?;
+        if let Some(a) = atime {
+            p32(r, I_ATIME, a.sec as u32);
+        }
+        if let Some(m) = mtime {
+            p32(r, I_MTIME, m.sec as u32);
+        }
+        e.touch(self.ino, false, true)?;
+        e.iwrite(self.ino)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl Drop for Fs {
+    /// Last reference gone (e.g. after a lazy umount): flush and mark clean.
+    fn drop(&mut self) {
+        // Deferred (lazy umount) path: nobody to return an error to, so log it;
+        // the volume stays marked not clean.
+        if let Err(err) = self.e.get_mut().finish() {
+            crate::kprintln!(
+                "ext2: final writeback failed ({:?}); volume left unclean",
+                err
+            );
+        }
+    }
+}
+
+/// Whether a live filesystem (mounted or detached but still referenced) uses `disk`.
+pub fn disk_in_use(disk: &Arc<Disk>) -> bool {
+    MOUNTED
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .any(|f| Arc::ptr_eq(&f.e.lock().disk, disk))
+}
+
+/// Mounted ext filesystems (for sync(2)).
+static MOUNTED: SpinLock<Vec<Weak<Fs>>> = SpinLock::new(Vec::new());
+
+pub fn register(fs: &Arc<Fs>) {
+    let mut m = MOUNTED.lock();
+    m.retain(|w| w.strong_count() > 0);
+    m.push(Arc::downgrade(fs));
+}
+
+pub fn sync_all() {
+    let v: Vec<Arc<Fs>> = MOUNTED.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for fs in v {
+        let _ = fs.sync();
+    }
+}
+
+/// Power-off: flush every mounted volume and mark it clean.
+pub fn shutdown() {
+    let v: Vec<Arc<Fs>> = MOUNTED.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for fs in v {
+        if let Err(e) = fs.unmount() {
+            crate::kprintln!("ext2: unmount failed: {:?}", e);
+        }
+    }
+}
+
+/// Filesystem object of a mounted root node (for umount/remount).
+pub fn fs_of(n: &Arc<dyn Node>) -> Option<Arc<Fs>> {
+    n.as_any().downcast_ref::<Inode>().map(|i| i.fs.clone())
+}
