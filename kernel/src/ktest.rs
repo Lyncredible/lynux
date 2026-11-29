@@ -146,6 +146,22 @@ fn vfs() {
     let file_node = r("/etc/g", true).unwrap().node;
     assert_eq!(etc.rename("g", &file_node, "x"), Err(crate::errno::ENOTDIR));
     assert!(r("/etc/g", true).is_ok());
+    // Truncated archives are rejected, not a panic.
+    let mut bad = alloc::vec::Vec::new();
+    bad.extend_from_slice(b"070701");
+    bad.extend_from_slice(&[b'0'; 104]);
+    bad[6 + 6 * 8..6 + 7 * 8].copy_from_slice(b"00100000"); // filesize 1 MiB
+    bad[6 + 11 * 8..6 + 12 * 8].copy_from_slice(b"00000002"); // namesize
+    bad.extend_from_slice(b"a\0\0\0xx");
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad, &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad[..50], &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert_eq!(crate::fs::cpio::unpack(&[0u8; 64], &root), Ok(0));
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
 }
