@@ -1,0 +1,196 @@
+//! Physical frame allocator: bitmap (1 = used) + per-frame refcounts.
+use crate::sync::SpinLock;
+use crate::{phys_to_virt, pvh};
+
+pub const PAGE_SIZE: usize = 4096;
+/// Only RAM below this address is managed (covered by the boot HHDM).
+const MAX_PHYS: u64 = 4 << 30;
+
+struct FrameAlloc {
+    bitmap: &'static mut [u64],
+    refcnt: &'static mut [u16],
+    nframes: usize,
+    next: usize,
+    free: usize,
+}
+
+static FA: SpinLock<Option<FrameAlloc>> = SpinLock::new(None);
+
+fn align_up(x: u64, a: u64) -> u64 {
+    (x + a - 1) & !(a - 1)
+}
+
+/// `reserved`: physical ranges (start, end) that must not be handed out.
+pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
+    let top = mm
+        .iter()
+        .filter(|e| e.ty == pvh::MEM_RAM)
+        .map(|e| (e.addr + e.size).min(MAX_PHYS))
+        .max()
+        .unwrap_or(0);
+    let nframes = (top / PAGE_SIZE as u64) as usize;
+    let words = nframes.div_ceil(64);
+    let meta_bytes = align_up((words * 8 + nframes * 2) as u64, PAGE_SIZE as u64);
+    // Find a RAM spot for metadata not overlapping reserved ranges.
+    let overlaps = |s: u64, e: u64| reserved.iter().any(|&(rs, re)| s < re && rs < e);
+    let mut meta = None;
+    'outer: for e in mm.iter().filter(|e| e.ty == pvh::MEM_RAM) {
+        let mut s = align_up(e.addr.max(1 << 20), PAGE_SIZE as u64);
+        let end = (e.addr + e.size).min(MAX_PHYS);
+        while s + meta_bytes <= end {
+            if !overlaps(s, s + meta_bytes) {
+                meta = Some(s);
+                break 'outer;
+            }
+            s += PAGE_SIZE as u64 * 256;
+        }
+    }
+    let meta = meta.expect("no room for frame metadata");
+    let bitmap = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(meta) as *mut u64, words) };
+    let refcnt = unsafe {
+        core::slice::from_raw_parts_mut(phys_to_virt(meta + words as u64 * 8) as *mut u16, nframes)
+    };
+    bitmap.fill(!0);
+    refcnt.fill(0);
+    let mut fa = FrameAlloc {
+        bitmap,
+        refcnt,
+        nframes,
+        next: 0,
+        free: 0,
+    };
+    for e in mm.iter().filter(|e| e.ty == pvh::MEM_RAM) {
+        let s = align_up(e.addr, PAGE_SIZE as u64) / PAGE_SIZE as u64;
+        let end = (e.addr + e.size).min(MAX_PHYS) / PAGE_SIZE as u64;
+        for f in s..end {
+            fa.set_free(f as usize);
+        }
+    }
+    let mut reserve = |s: u64, e: u64| {
+        for f in s / PAGE_SIZE as u64..align_up(e, PAGE_SIZE as u64) / PAGE_SIZE as u64 {
+            if (f as usize) < nframes {
+                fa.set_used(f as usize);
+            }
+        }
+    };
+    reserve(0, 1 << 20);
+    reserve(meta, meta + meta_bytes);
+    for &(s, e) in reserved {
+        reserve(s, e);
+    }
+    *FA.lock() = Some(fa);
+}
+
+impl FrameAlloc {
+    fn is_used(&self, f: usize) -> bool {
+        self.bitmap[f / 64] & (1 << (f % 64)) != 0
+    }
+    fn set_used(&mut self, f: usize) {
+        if !self.is_used(f) {
+            self.bitmap[f / 64] |= 1 << (f % 64);
+            self.free -= 1;
+        }
+    }
+    fn set_free(&mut self, f: usize) {
+        if self.is_used(f) {
+            self.bitmap[f / 64] &= !(1 << (f % 64));
+            self.free += 1;
+        }
+    }
+    fn alloc(&mut self) -> Option<usize> {
+        let words = self.bitmap.len();
+        for i in 0..words {
+            let w = (self.next / 64 + i) % words;
+            if self.bitmap[w] != !0 {
+                let f = w * 64 + (!self.bitmap[w]).trailing_zeros() as usize;
+                if f >= self.nframes {
+                    continue;
+                }
+                self.set_used(f);
+                self.next = f + 1;
+                return Some(f);
+            }
+        }
+        None
+    }
+    /// `n` contiguous frames starting at a multiple of `align` frames.
+    fn alloc_contig(&mut self, n: usize, align: usize) -> Option<usize> {
+        let mut start = 256usize.next_multiple_of(align); // skip low memory
+        'search: while start + n <= self.nframes {
+            if let Some(f) = (start..start + n).find(|&f| self.is_used(f)) {
+                start = (f + 1).next_multiple_of(align);
+                continue 'search;
+            }
+            for f in start..start + n {
+                self.set_used(f);
+            }
+            return Some(start);
+        }
+        None
+    }
+}
+
+/// Allocate one zeroed frame with refcount 1. Returns physical address.
+pub fn alloc() -> Option<u64> {
+    let p = {
+        let mut g = FA.lock();
+        let fa = g.as_mut().unwrap();
+        let f = fa.alloc()?;
+        fa.refcnt[f] = 1;
+        (f * PAGE_SIZE) as u64
+    };
+    unsafe { core::ptr::write_bytes(phys_to_virt(p), 0, PAGE_SIZE) };
+    Some(p)
+}
+
+/// Allocate `n` contiguous frames aligned to `align` bytes (power of two,
+/// at least a page). Not zeroed; refcount 1 each.
+pub fn alloc_contig(n: usize, align: usize) -> Option<u64> {
+    let mut g = FA.lock();
+    let fa = g.as_mut().unwrap();
+    let f = fa.alloc_contig(n, (align / PAGE_SIZE).max(1))?;
+    for g in f..f + n {
+        fa.refcnt[g] = 1;
+    }
+    Some((f * PAGE_SIZE) as u64)
+}
+
+pub fn incref(p: u64) {
+    let mut g = FA.lock();
+    let fa = g.as_mut().unwrap();
+    let f = (p / PAGE_SIZE as u64) as usize;
+    fa.refcnt[f] += 1;
+}
+
+pub fn refcount(p: u64) -> u16 {
+    let g = FA.lock();
+    g.as_ref().unwrap().refcnt[(p / PAGE_SIZE as u64) as usize]
+}
+
+/// Drop a reference; frees the frame when it reaches zero.
+pub fn decref(p: u64) {
+    let mut g = FA.lock();
+    let fa = g.as_mut().unwrap();
+    let f = (p / PAGE_SIZE as u64) as usize;
+    assert!(fa.refcnt[f] > 0, "decref of free frame {:#x}", p);
+    fa.refcnt[f] -= 1;
+    if fa.refcnt[f] == 0 {
+        fa.set_free(f);
+    }
+}
+
+/// Free a frame range directly (for frames never refcounted, e.g. initrd).
+pub fn free_range(s: u64, e: u64) {
+    let mut g = FA.lock();
+    let fa = g.as_mut().unwrap();
+    for f in align_up(s, PAGE_SIZE as u64) / PAGE_SIZE as u64..e / PAGE_SIZE as u64 {
+        fa.refcnt[f as usize] = 0;
+        fa.set_free(f as usize);
+    }
+}
+
+pub fn stats() -> (usize, usize) {
+    let g = FA.lock();
+    let fa = g.as_ref().unwrap();
+    (fa.free, fa.nframes)
+}
