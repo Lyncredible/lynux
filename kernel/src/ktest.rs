@@ -38,7 +38,7 @@ fn mm() {
             let l = core::alloc::Layout::from_size_align(100, align).unwrap();
             let p = unsafe { alloc::alloc::alloc(l) };
             assert!(
-                !p.is_null() && p as usize % align == 0,
+                !p.is_null() && (p as usize).is_multiple_of(align),
                 "misaligned {:p} for {}",
                 p,
                 align

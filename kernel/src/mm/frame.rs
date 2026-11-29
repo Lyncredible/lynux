@@ -117,11 +117,9 @@ impl FrameAlloc {
     fn alloc_contig(&mut self, n: usize, align: usize) -> Option<usize> {
         let mut start = 256usize.next_multiple_of(align); // skip low memory
         'search: while start + n <= self.nframes {
-            for f in start..start + n {
-                if self.is_used(f) {
-                    start = (f + 1).next_multiple_of(align);
-                    continue 'search;
-                }
+            if let Some(f) = (start..start + n).find(|&f| self.is_used(f)) {
+                start = (f + 1).next_multiple_of(align);
+                continue 'search;
             }
             for f in start..start + n {
                 self.set_used(f);
