@@ -97,6 +97,7 @@ fn process_exit(p: &Arc<Process>) {
         init.child_wait.wake_all();
     }
     *p.zombie.lock() = Some(status);
+    super::wait::poll_wake(); // pidfd readiness
     let parent = p.parent();
     if let Some(parent) = parent {
         let a = parent.sig.lock().actions[SIGCHLD as usize];

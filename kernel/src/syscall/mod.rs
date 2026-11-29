@@ -380,6 +380,11 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         275 | 276 | 278 | 326 => Err(ENOSYS), // splice, tee, vmsplice, copy_file_range: callers fall back
         435 => proc::sys_clone3(tf, a[0], a[1]),
         436 => sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32),
+        437 => sys_openat2(i(a[0]), a[1], a[2], a[3]),
+        434 => proc::sys_pidfd_open(i(a[0]), a[1] as u32),
+        424 => proc::sys_pidfd_send_signal(i(a[0]), i(a[1]), a[2], a[3] as u32),
+        438 => proc::sys_pidfd_getfd(i(a[0]), i(a[1]), a[2] as u32),
+        247 => proc::sys_waitid(i(a[0]), i(a[1]), a[2], i(a[3]), a[4]),
         439 => sys_faccessat(i(a[0]), a[1], a[2] as u32, a[3] as u32),
         _ => {
             crate::kprintln!(

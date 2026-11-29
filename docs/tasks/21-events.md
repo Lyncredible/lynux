@@ -21,9 +21,12 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   MASK_CREATE, ONLYDIR, DONT_FOLLOW, event merging, queue overflow,
   FIONREAD. IN_DELETE_SELF + IN_IGNORED once the last link and descriptor
   are gone. Not reported: mmap writes, IN_UNMOUNT.
-- [ ] openat2 (tar), pidfd_open, /proc/self/mountinfo
-- [ ] python multiprocessing.Pool prints nothing
+- [x] openat2 (437): RESOLVE_BENEATH, IN_ROOT, NO_SYMLINKS, NO_MAGICLINKS,
+  NO_XDEV (CACHED accepted); extensible-struct size checks. GNU tar needs it.
+- [x] pidfd_open, pidfd_send_signal, pidfd_getfd (434, 424, 438); pidfds
+  poll readable on exit. waitid (247) incl. P_PIDFD, WNOWAIT, WSTOPPED,
+  WCONTINUED, PIDFD_NONBLOCK (EAGAIN). Not done: CLONE_PIDFD.
 
-Tests: `epoll`, `inotify` (both checked against the host kernel), `events`
+Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
-`tail -F` across a log rotation).
+`tail -F` across a log rotation, tar round trip of /etc, Python pidfd + waitid).

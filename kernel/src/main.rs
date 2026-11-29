@@ -28,6 +28,7 @@ pub mod ktest;
 pub mod mm;
 pub mod net;
 pub mod pci;
+pub mod pidfd;
 pub mod pipe;
 pub mod pty;
 pub mod pvh;

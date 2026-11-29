@@ -155,6 +155,27 @@ fn join(comps: &[String]) -> String {
     s
 }
 
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
+
+/// openat2(2) resolution restrictions. With BENEATH or IN_ROOT the walk is
+/// anchored at the starting directory (`base`): BENEATH fails with EXDEV on
+/// escaping it, IN_ROOT treats it as the root.
+#[derive(Clone, Copy)]
+pub struct Restrict {
+    pub flags: u64,
+}
+
+impl Restrict {
+    fn has(r: Option<Restrict>, f: u64) -> bool {
+        r.is_some_and(|r| r.flags & f != 0)
+    }
+}
+
 /// Walk `path` from `base` (or `root` if absolute).
 /// Returns the parent directory, canonical components of the parent,
 /// and the final component (None if the path names the start dir or root);
@@ -173,6 +194,7 @@ fn walk(
     path: &str,
     follow_last: bool,
     stop_before_last: bool,
+    r: Option<Restrict>,
 ) -> KResult<Walked> {
     if path.is_empty() {
         return Err(ENOENT);
@@ -180,8 +202,33 @@ fn walk(
     if path.len() > 4096 {
         return Err(ENAMETOOLONG);
     }
-    let (mut cur, mut comps): (Arc<dyn Node>, Vec<String>) = if path.starts_with('/') {
+    let has = |f| Restrict::has(r, f);
+    let beneath = has(RESOLVE_BENEATH);
+    let anchored = beneath || has(RESOLVE_IN_ROOT);
+    // Anchored walks treat the starting directory as the root.
+    let (root, root_comps): (Arc<dyn Node>, Vec<String>) = if anchored {
+        (
+            base.node.clone(),
+            split(&base.path).map(|s| s.to_string()).collect(),
+        )
+    } else {
         (root.clone(), Vec::new())
+    };
+    let root = &root;
+    let start_dev = base.node.stat().dev;
+    let xdev = |n: &Arc<dyn Node>| -> KResult<()> {
+        if has(RESOLVE_NO_XDEV) && n.stat().dev != start_dev {
+            Err(EXDEV)
+        } else {
+            Ok(())
+        }
+    };
+    if path.starts_with('/') && beneath {
+        return Err(EXDEV);
+    }
+    let (mut cur, mut comps): (Arc<dyn Node>, Vec<String>) = if path.starts_with('/') {
+        xdev(root)?;
+        (root.clone(), root_comps.clone())
     } else {
         (
             base.node.clone(),
@@ -204,6 +251,9 @@ fn walk(
         }
         if c == ".." {
             if key(&cur) == key(root) {
+                if beneath {
+                    return Err(EXDEV);
+                }
                 continue;
             }
             let mut n = cur.clone();
@@ -211,12 +261,25 @@ fn walk(
                 n = p;
             }
             cur = n.lookup("..")?;
+            xdev(&cur)?;
             comps.pop();
             continue;
         }
         let mut child = cur.lookup(&c)?;
         if child.kind() == Kind::Symlink && (!last || follow_last || trailing_slash) {
+            if has(RESOLVE_NO_SYMLINKS) {
+                return Err(ELOOP);
+            }
             if let Some((target, tpath)) = child.magic_link() {
+                if has(RESOLVE_NO_MAGICLINKS) || anchored {
+                    // Magic links can jump anywhere (Linux: ELOOP / EXDEV).
+                    return Err(if anchored && !has(RESOLVE_NO_MAGICLINKS) {
+                        EXDEV
+                    } else {
+                        ELOOP
+                    });
+                }
+                xdev(&target)?;
                 links += 1;
                 if links > 40 {
                     return Err(ELOOP);
@@ -238,8 +301,12 @@ fn walk(
                 queue.push_front(f);
             }
             if target.starts_with('/') {
+                if beneath {
+                    return Err(EXDEV);
+                }
+                xdev(root)?;
                 cur = root.clone();
-                comps.clear();
+                comps = root_comps.clone();
             }
             if queue.is_empty() {
                 // symlink to "/" or "."
@@ -247,9 +314,10 @@ fn walk(
             }
             continue;
         }
-        while let Some(r) = mounted_on(&child) {
-            child = r;
+        while let Some(m) = mounted_on(&child) {
+            child = m;
         }
+        xdev(&child)?;
         if last && !stop_before_last {
             comps.push(c);
             return Ok((child, comps, None, Some(cur)));
@@ -262,7 +330,17 @@ fn walk(
 
 /// Resolve a path to a node.
 pub fn resolve(root: &Arc<dyn Node>, base: &Base, path: &str, follow: bool) -> KResult<Resolved> {
-    let (n, comps, _, parent) = walk(root, base, path, follow, false)?;
+    resolve_with(root, base, path, follow, None)
+}
+
+pub fn resolve_with(
+    root: &Arc<dyn Node>,
+    base: &Base,
+    path: &str,
+    follow: bool,
+    r: Option<Restrict>,
+) -> KResult<Resolved> {
+    let (n, comps, _, parent) = walk(root, base, path, follow, false, r)?;
     if path.ends_with('/') && n.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
@@ -280,7 +358,16 @@ pub fn resolve_parent(
     base: &Base,
     path: &str,
 ) -> KResult<(Arc<dyn Node>, String, String)> {
-    let (dir, comps, last, _) = walk(root, base, path, true, true)?;
+    resolve_parent_with(root, base, path, None)
+}
+
+pub fn resolve_parent_with(
+    root: &Arc<dyn Node>,
+    base: &Base,
+    path: &str,
+    r: Option<Restrict>,
+) -> KResult<(Arc<dyn Node>, String, String)> {
+    let (dir, comps, last, _) = walk(root, base, path, true, true, r)?;
     if dir.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }

@@ -25,11 +25,14 @@ pub fn file(fd: i32) -> KResult<Arc<File>> {
 }
 
 /// Root and starting directory for resolving `p` relative to `dirfd`.
-/// Absolute paths ignore `dirfd` entirely (as on Linux).
-fn base_for(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, Base)> {
+/// Absolute paths ignore `dirfd` entirely (as on Linux), unless resolution
+/// is anchored at it (openat2 RESOLVE_BENEATH / RESOLVE_IN_ROOT).
+fn base_for_r(dirfd: i32, p: &str, r: Option<path::Restrict>) -> KResult<(Arc<dyn Node>, Base)> {
+    let anchored =
+        r.is_some_and(|r| r.flags & (path::RESOLVE_BENEATH | path::RESOLVE_IN_ROOT) != 0);
     let fs = current().fs();
     let f = fs.lock();
-    if dirfd == AT_FDCWD || p.starts_with('/') {
+    if dirfd == AT_FDCWD || (p.starts_with('/') && !anchored) {
         return Ok((f.root.clone(), f.cwd.clone()));
     }
     let root = f.root.clone();
@@ -48,13 +51,25 @@ fn base_for(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, Base)> {
 }
 
 pub fn lookup_at(dirfd: i32, p: &str, follow: bool) -> KResult<Resolved> {
-    let (root, base) = base_for(dirfd, p)?;
-    path::resolve(&root, &base, p, follow)
+    lookup_at_r(dirfd, p, follow, None)
+}
+
+fn lookup_at_r(dirfd: i32, p: &str, follow: bool, r: Option<path::Restrict>) -> KResult<Resolved> {
+    let (root, base) = base_for_r(dirfd, p, r)?;
+    path::resolve_with(&root, &base, p, follow, r)
 }
 
 pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, String)> {
-    let (root, base) = base_for(dirfd, p)?;
-    path::resolve_parent(&root, &base, p)
+    lookup_parent_at_r(dirfd, p, None)
+}
+
+fn lookup_parent_at_r(
+    dirfd: i32,
+    p: &str,
+    r: Option<path::Restrict>,
+) -> KResult<(Arc<dyn Node>, String, String)> {
+    let (root, base) = base_for_r(dirfd, p, r)?;
+    path::resolve_parent_with(&root, &base, p, r)
 }
 
 fn user_path(p: u64) -> KResult<String> {
@@ -105,16 +120,30 @@ pub fn install_fd(f: Arc<File>, cloexec: bool) -> KResult<u64> {
 }
 
 pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File>> {
+    open_node_r(dirfd, p, flags, mode, None)
+}
+
+fn open_node_r(
+    dirfd: i32,
+    p: &str,
+    flags: u32,
+    mode: u32,
+    restrict: Option<path::Restrict>,
+) -> KResult<Arc<File>> {
     let umask = current().fs().lock().umask;
     let follow = flags & O_NOFOLLOW == 0;
     let r = if flags & O_CREAT != 0 {
-        let (dir, dpath, name) = lookup_parent_at(dirfd, p)?;
+        let (dir, dpath, name) = lookup_parent_at_r(dirfd, p, restrict)?;
         match dir.lookup(&name) {
             Ok(n) => {
                 if flags & O_EXCL != 0 {
                     return Err(EEXIST);
                 }
-                if n.kind() == Kind::Symlink && follow {
+                if n.kind() == Kind::Symlink && follow && restrict.is_some() {
+                    // Re-walk with the restrictions applied to the link
+                    // (a dangling one is not created through).
+                    lookup_at_r(dirfd, p, true, restrict)?
+                } else if n.kind() == Kind::Symlink && follow {
                     let root = current().fs().lock().root.clone();
                     let target = path::resolve(
                         &root,
@@ -163,7 +192,7 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
             Err(e) => return Err(e),
         }
     } else {
-        lookup_at(dirfd, p, follow)?
+        lookup_at_r(dirfd, p, follow, restrict)?
     };
     let kind = r.node.kind();
     if kind == Kind::Symlink && flags & O_PATH == 0 {
@@ -205,6 +234,75 @@ pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
         );
     }
     let f = open_node(dirfd, &s, flags, mode)?;
+    if flags & O_PATH == 0 {
+        crate::inotify::file_event(&f, crate::inotify::IN_OPEN);
+    }
+    install_fd(f, flags & O_CLOEXEC != 0)
+}
+
+/// openat2(2): `struct open_how { u64 flags, mode, resolve; }`.
+pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
+    const VALID: u32 = O_ACCMODE
+        | O_CREAT
+        | O_EXCL
+        | O_NOCTTY
+        | O_TRUNC
+        | O_APPEND
+        | O_NONBLOCK
+        | O_DSYNC
+        | O_ASYNC
+        | O_DIRECT
+        | O_LARGEFILE
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_NOATIME
+        | O_CLOEXEC
+        | O_PATH
+        | O_TMPFILE
+        | 0o4000000; // __O_SYNC
+    if size < 24 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    // A larger struct from a newer ABI is fine if the unknown tail is zero.
+    for off in (24..size).step_by(8) {
+        let n = (size - off).min(8);
+        let mut b = [0u8; 8];
+        uaccess::read_bytes(how + off, &mut b[..n as usize])?;
+        if b != [0; 8] {
+            return Err(E2BIG);
+        }
+    }
+    let flags: u64 = uaccess::read(how)?;
+    let mode: u64 = uaccess::read(how + 8)?;
+    let resolve: u64 = uaccess::read(how + 16)?;
+    if flags > u32::MAX as u64 || flags as u32 & !VALID != 0 || resolve & !0x3f != 0 {
+        return Err(EINVAL);
+    }
+    let flags = flags as u32;
+    let creating = flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE;
+    if mode & !0o7777 != 0 || (mode != 0 && !creating) {
+        return Err(EINVAL);
+    }
+    if resolve & path::RESOLVE_BENEATH != 0 && resolve & path::RESOLVE_IN_ROOT != 0 {
+        return Err(EINVAL);
+    }
+    if resolve == 0 {
+        return sys_openat(dirfd, p, flags, mode as u32);
+    }
+    let s = user_path(p)?;
+    if flags & O_TMPFILE == O_TMPFILE {
+        return sys_openat(dirfd, p, flags, mode as u32);
+    }
+    let f = open_node_r(
+        dirfd,
+        &s,
+        flags,
+        mode as u32,
+        Some(path::Restrict { flags: resolve }),
+    )?;
     if flags & O_PATH == 0 {
         crate::inotify::file_event(&f, crate::inotify::IN_OPEN);
     }
