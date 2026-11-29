@@ -1,0 +1,378 @@
+// File permissions (DAC): mode bits vs fs ids and groups, sticky and setgid
+// directories, chmod/chown/utimes rules, access(2) real vs effective ids.
+// Runs as root (on a Linux host: inside `unshare --map-auto -r`); fixtures
+// live under /tmp/pm.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/capability.h>
+#include <sys/fsuid.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int fails;
+#define CHECK(c)                                                                     \
+    do {                                                                             \
+        if (!(c)) {                                                                  \
+            printf("FAIL %s:%d: %s (errno=%d)\n", __FILE__, __LINE__, #c, errno);    \
+            fails++;                                                                 \
+        }                                                                            \
+    } while (0)
+#define DENIED(c, e) CHECK((c) == -1 && errno == (e))
+
+static void mk(const char *p, int mode, uid_t u, gid_t g) {
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, "data", 4) == 4);
+    close(fd);
+    CHECK(chown(p, u, g) == 0 && chmod(p, mode) == 0);
+}
+static void mkd(const char *p, int mode, uid_t u, gid_t g) {
+    CHECK(mkdir(p, 0700) == 0 && chown(p, u, g) == 0 && chmod(p, mode) == 0);
+}
+static struct stat st(const char *p) {
+    struct stat s;
+    memset(&s, 0, sizeof s);
+    CHECK(lstat(p, &s) == 0);
+    return s;
+}
+
+static void user_checks(void) {
+    gid_t gl[4];
+    CHECK(getgroups(4, gl) == 1 && gl[0] == 2000);
+    // Reading and writing by owner/group/other bits.
+    DENIED(open("/tmp/pm/secret", O_RDONLY), EACCES);
+    DENIED(access("/tmp/pm/secret", R_OK), EACCES);
+    int fd = open("/tmp/pm/pub", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    DENIED(open("/tmp/pm/pub", O_WRONLY), EACCES);
+    DENIED(open("/tmp/pm/pub", O_RDONLY | O_TRUNC), EACCES);
+    CHECK(access("/tmp/pm/pub", R_OK) == 0);
+    DENIED(access("/tmp/pm/pub", W_OK), EACCES);
+    fd = open("/tmp/pm/grp", O_RDONLY); // via supplementary group 2000
+    CHECK(fd >= 0);
+    close(fd);
+    DENIED(truncate("/tmp/pm/pub", 0), EACCES);
+    // Search permission on each directory.
+    struct stat s;
+    DENIED(stat("/tmp/pm/priv/f", &s), EACCES);
+    CHECK(opendir("/tmp/pm/priv") == NULL && errno == EACCES);
+    DENIED(chdir("/tmp/pm/priv"), EACCES);
+    // No writing into a root directory.
+    DENIED(open("/tmp/pm/new", O_CREAT | O_WRONLY, 0644), EACCES);
+    DENIED(mkdir("/tmp/pm/newd", 0755), EACCES);
+    DENIED(unlink("/tmp/pm/pub"), EACCES);
+    DENIED(rename("/tmp/pm/pub", "/tmp/pm/home/pub"), EACCES);
+    DENIED(symlink("x", "/tmp/pm/ln"), EACCES);
+    DENIED(link("/tmp/pm/pub", "/tmp/pm/hl"), EACCES);
+    // New files belong to the caller.
+    CHECK((fd = open("/tmp/pm/home/f", O_CREAT | O_WRONLY, 0640)) >= 0);
+    close(fd);
+    s = st("/tmp/pm/home/f");
+    CHECK(s.st_uid == 1000 && s.st_gid == 1000);
+    CHECK(mkdir("/tmp/pm/home/d", 0755) == 0 && st("/tmp/pm/home/d").st_uid == 1000);
+    CHECK(symlink("f", "/tmp/pm/home/l") == 0 && st("/tmp/pm/home/l").st_uid == 1000);
+    // A file created read-only can still be written through that open.
+    CHECK((fd = open("/tmp/pm/home/ro", O_CREAT | O_RDWR, 0400)) >= 0 && write(fd, "x", 1) == 1);
+    close(fd);
+    DENIED(open("/tmp/pm/home/ro", O_WRONLY), EACCES);
+    // chmod / chown / utimes.
+    CHECK(chmod("/tmp/pm/home/f", 0600) == 0);
+    DENIED(chmod("/tmp/pm/pub", 0666), EPERM);
+    DENIED(chown("/tmp/pm/home/f", 0, -1), EPERM);
+    CHECK(chown("/tmp/pm/home/f", -1, 2000) == 0 && st("/tmp/pm/home/f").st_gid == 2000);
+    DENIED(chown("/tmp/pm/home/f", -1, 5), EPERM);
+    CHECK(chown("/tmp/pm/home/f", 1000, -1) == 0); // own uid: no-op allowed
+    DENIED(chown("/tmp/pm/pub", 0, 0), EPERM);
+    CHECK(chmod("/tmp/pm/home/f", 02755) == 0 && (st("/tmp/pm/home/f").st_mode & 07777) == 02755);
+    CHECK(chown("/tmp/pm/home/f", -1, 1000) == 0); // in group 1000 (fsgid)
+    CHECK((st("/tmp/pm/home/f").st_mode & 07777) == 0755); // chown cleared setgid (g+x)
+    CHECK(chmod("/tmp/pm/home/f", 02644) == 0 && (st("/tmp/pm/home/f").st_mode & 07777) == 02644);
+    CHECK(chown("/tmp/pm/home/f", -1, 2000) == 0 && (st("/tmp/pm/home/f").st_mode & 07777) == 02644);
+    struct timespec ts[2] = {{1, 0}, {2, 0}};
+    DENIED(utimensat(AT_FDCWD, "/tmp/pm/pub", NULL, 0), EACCES);
+    DENIED(utimensat(AT_FDCWD, "/tmp/pm/pub", ts, 0), EPERM);
+    CHECK(utimensat(AT_FDCWD, "/tmp/pm/wpub", NULL, 0) == 0); // writable, not owned
+    DENIED(utimensat(AT_FDCWD, "/tmp/pm/wpub", ts, 0), EPERM);
+    CHECK(utimensat(AT_FDCWD, "/tmp/pm/home/f", ts, 0) == 0 && st("/tmp/pm/home/f").st_mtime == 2);
+    // Sticky directory: only own entries may be removed or renamed.
+    CHECK((fd = open("/tmp/pm/sticky/mine", O_CREAT | O_WRONLY, 0644)) >= 0);
+    close(fd);
+    DENIED(unlink("/tmp/pm/sticky/rootf"), EPERM);
+    DENIED(rename("/tmp/pm/sticky/rootf", "/tmp/pm/sticky/x"), EPERM);
+    DENIED(rename("/tmp/pm/sticky/mine", "/tmp/pm/sticky/rootf"), EPERM);
+    CHECK(rename("/tmp/pm/sticky/mine", "/tmp/pm/sticky/m2") == 0);
+    CHECK(unlink("/tmp/pm/sticky/m2") == 0);
+    // Setgid directory: group (and setgid on subdirectories) inherited.
+    CHECK((fd = open("/tmp/pm/sgid/f", O_CREAT | O_WRONLY, 0644)) >= 0);
+    close(fd);
+    CHECK(st("/tmp/pm/sgid/f").st_gid == 3000);
+    CHECK(mkdir("/tmp/pm/sgid/d", 0755) == 0);
+    s = st("/tmp/pm/sgid/d");
+    CHECK(s.st_gid == 3000 && (s.st_mode & S_ISGID));
+    // Execute permission.
+    DENIED(access("/tmp/pm/rootonly", X_OK), EACCES);
+    pid_t k = fork();
+    if (k == 0) {
+        execl("/tmp/pm/rootonly", "rootonly", (char *)NULL);
+        _exit(errno == EACCES ? 0 : 1);
+    }
+    int ws;
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    // Privileged operations.
+    DENIED(chroot("/tmp/pm/home"), EPERM);
+    DENIED(mknod("/tmp/pm/home/null", S_IFCHR | 0666, makedev(1, 3)), EPERM);
+    CHECK(mknod("/tmp/pm/home/fifo", S_IFIFO | 0600, 0) == 0);
+    DENIED(setgroups(0, NULL), EPERM);
+}
+
+
+// ---- capabilities ----
+struct caphdr { unsigned version; int pid; };
+struct capdata { unsigned eff, prm, inh; };
+#define CAP_V3 0x20080522
+static unsigned long long cap_eff, cap_prm, cap_inh;
+static int capget_self(void) {
+    struct caphdr h = {CAP_V3, 0};
+    struct capdata d[2];
+    if (syscall(SYS_capget, &h, d)) return -1;
+    cap_eff = d[0].eff | (unsigned long long)d[1].eff << 32;
+    cap_prm = d[0].prm | (unsigned long long)d[1].prm << 32;
+    cap_inh = d[0].inh | (unsigned long long)d[1].inh << 32;
+    return 0;
+}
+static int capset_self(unsigned long long e, unsigned long long p, unsigned long long i) {
+    struct caphdr h = {CAP_V3, 0};
+    struct capdata d[2] = {{e, p, i}, {e >> 32, p >> 32, i >> 32}};
+    return syscall(SYS_capset, &h, d);
+}
+#define FULL ((1ULL << 41) - 1)
+#define BIT(c) (1ULL << (c))
+
+// Behaviour any process sees, privileged or not.
+static void cap_common(void) {
+    struct caphdr h = {0, 0};
+    CHECK(syscall(SYS_capget, &h, NULL) == 0 && h.version == CAP_V3); // version probe
+    h.version = 1;
+    struct capdata d[2];
+    DENIED(syscall(SYS_capget, &h, d), EINVAL);
+    CHECK(h.version == CAP_V3);
+    FILE *f = fopen("/proc/sys/kernel/cap_last_cap", "r");
+    int last = -1;
+    CHECK(f && fscanf(f, "%d", &last) == 1 && last >= 40);
+    if (f) fclose(f);
+    CHECK(prctl(PR_CAPBSET_READ, CAP_CHOWN) == 1);
+    DENIED(prctl(PR_CAPBSET_READ, last + 1), EINVAL);
+    CHECK(prctl(PR_GET_KEEPCAPS) == 0);
+    CHECK(prctl(PR_SET_KEEPCAPS, 1) == 0 && prctl(PR_GET_KEEPCAPS) == 1);
+    CHECK(prctl(PR_SET_KEEPCAPS, 0) == 0 && prctl(PR_GET_KEEPCAPS) == 0);
+    DENIED(prctl(PR_SET_KEEPCAPS, 2), EINVAL);
+    CHECK(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0) == 0);
+    CHECK(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == 0);
+    CHECK(capget_self() == 0);
+    // Permitted can't grow; effective must stay within permitted.
+    if (cap_prm != FULL) DENIED(capset_self(cap_eff, FULL, cap_inh), EPERM);
+    DENIED(capset_self(cap_eff | BIT(CAP_CHOWN), cap_prm & ~BIT(CAP_CHOWN), cap_inh), EPERM);
+}
+
+// Root: transitions on uid changes, KEEPCAPS, capability-based DAC, exec.
+static void cap_root(void) {
+    CHECK(capget_self() == 0 && cap_eff == FULL && cap_prm == FULL);
+    int ws;
+    pid_t k = fork();
+    if (k == 0) {
+        // Leaving uid 0 entirely drops everything.
+        if (setresuid(1000, 1000, 1000) || capget_self()) _exit(2);
+        if (cap_eff || cap_prm) _exit(3);
+        _exit(0);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    k = fork();
+    if (k == 0) {
+        // KEEPCAPS keeps permitted; effective comes back with capset.
+        if (prctl(PR_SET_KEEPCAPS, 1) || setresuid(1000, 1000, 1000) || capget_self()) _exit(2);
+        if (cap_eff || cap_prm != FULL) _exit(3);
+        if (chown("/tmp/pm/home/f", 0, -1) != -1 || errno != EPERM) _exit(4);
+        if (capset_self(BIT(CAP_CHOWN), cap_prm, 0)) _exit(5);
+        if (chown("/tmp/pm/home/f", 0, -1) || chown("/tmp/pm/home/f", 1000, -1)) _exit(6);
+        if (open("/tmp/pm/secret", O_RDONLY) != -1 || errno != EACCES) _exit(7); // no DAC caps
+        // exec resets caps for a non-root process.
+        execl("/proc/self/exe", "perm", "--caps", "0", (char *)NULL);
+        _exit(8);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    if (WEXITSTATUS(ws)) printf("keepcaps child %d\n", WEXITSTATUS(ws));
+    k = fork();
+    if (k == 0) {
+        // seteuid away from 0 clears effective; back to 0 restores it.
+        if (seteuid(1000) || capget_self() || cap_eff || cap_prm != FULL) _exit(2);
+        if (open("/tmp/pm/secret", O_RDONLY) != -1 || errno != EACCES) _exit(3);
+        if (seteuid(0) || capget_self() || cap_eff != FULL) _exit(4);
+        // setfsuid away from 0 drops just the filesystem capabilities.
+        setfsuid(1000);
+        if (capget_self() || (cap_eff & BIT(CAP_DAC_OVERRIDE)) || !(cap_eff & BIT(CAP_KILL))) _exit(5);
+        if (open("/tmp/pm/secret", O_RDONLY) != -1 || errno != EACCES) _exit(6);
+        setfsuid(0);
+        int fd = open("/tmp/pm/secret", O_RDONLY);
+        if (fd < 0) _exit(7);
+        close(fd);
+        // Root without DAC_OVERRIDE/READ_SEARCH is bound by mode bits.
+        if (capset_self(FULL & ~(BIT(CAP_DAC_OVERRIDE) | BIT(CAP_DAC_READ_SEARCH)), FULL, 0)) _exit(8);
+        if (open("/tmp/pm/u600", O_RDONLY) != -1 || errno != EACCES) _exit(9); // 1000's 0600
+        if (open("/tmp/pm/secret", O_RDONLY) < 0) _exit(10); // root's own file
+        // Without CAP_SETUID, uid 0 can't become arbitrary users.
+        if (capset_self(FULL & ~BIT(CAP_SETUID), FULL & ~BIT(CAP_SETUID), 0)) _exit(11);
+        if (setresuid(1000, 1000, 1000) != -1 || errno != EPERM) _exit(12);
+        // Bounding set: dropped caps read as 0; dropping needs SETPCAP.
+        if (prctl(PR_CAPBSET_DROP, CAP_SYS_CHROOT) || prctl(PR_CAPBSET_READ, CAP_SYS_CHROOT) != 0) _exit(13);
+        // Exec as root: permitted = bounding set, so CHROOT stays out.
+        execl("/proc/self/exe", "perm", "--caps", "root", (char *)NULL);
+        _exit(14);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    if (WEXITSTATUS(ws)) printf("seteuid child %d\n", WEXITSTATUS(ws));
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    int seen = 0;
+    while (f && fgets(line, sizeof line, f))
+        if (!strcmp(line, "CapEff:\t000001ffffffffff\n") || !strcmp(line, "CapBnd:\t000001ffffffffff\n")) seen++;
+    if (f) fclose(f);
+    CHECK(seen == 2);
+}
+
+// Re-exec'd: report the capability state after exec.
+static int after_exec(const char *want) {
+    if (capget_self()) return 20;
+    if (!strcmp(want, "0")) return cap_eff || cap_prm || prctl(PR_GET_KEEPCAPS) ? 21 : 0;
+    unsigned long long b = FULL & ~BIT(CAP_SYS_CHROOT);
+    return cap_eff == b && cap_prm == b ? 0 : 22;
+}
+
+// Unprivileged run on a Linux host: the same rules against root-owned
+// system files (the root fixtures need privilege).
+static void host_checks(void) {
+    uid_t me = getuid();
+    struct stat s;
+    DENIED(open("/etc/shadow", O_RDONLY), EACCES);
+    DENIED(access("/etc/passwd", W_OK), EACCES);
+    CHECK(access("/etc/passwd", R_OK) == 0);
+    DENIED(open("/etc/passwd", O_RDONLY | O_TRUNC), EACCES);
+    DENIED(truncate("/etc/passwd", 0), EACCES);
+    DENIED(stat("/root/.bashrc", &s), EACCES);
+    CHECK(opendir("/root") == NULL && errno == EACCES);
+    DENIED(chdir("/root"), EACCES);
+    DENIED(open("/lynux-perm-test", O_CREAT | O_WRONLY, 0644), EACCES);
+    DENIED(mkdir("/lynux-perm-test", 0755), EACCES);
+    DENIED(unlink("/etc/passwd"), EACCES);
+    DENIED(symlink("x", "/lynux-perm-test"), EACCES);
+    DENIED(chmod("/etc/passwd", 0666), EPERM);
+    struct timespec ts[2] = {{1, 0}, {2, 0}};
+    DENIED(utimensat(AT_FDCWD, "/etc/passwd", NULL, 0), EACCES);
+    DENIED(utimensat(AT_FDCWD, "/etc/passwd", ts, 0), EPERM);
+    mkd("/tmp/pm", 0755, me, getgid());
+    int fd = open("/tmp/pm/f", O_CREAT | O_WRONLY, 0640);
+    CHECK(fd >= 0);
+    close(fd);
+    s = st("/tmp/pm/f");
+    CHECK(s.st_uid == me && s.st_gid == getgid());
+    CHECK((fd = open("/tmp/pm/ro", O_CREAT | O_RDWR, 0400)) >= 0 && write(fd, "x", 1) == 1);
+    close(fd);
+    DENIED(open("/tmp/pm/ro", O_WRONLY), EACCES);
+    DENIED(chown("/tmp/pm/f", 0, -1), EPERM);
+    CHECK(chown("/tmp/pm/f", me, -1) == 0);
+    CHECK(chmod("/tmp/pm/f", 02755) == 0 && (st("/tmp/pm/f").st_mode & 07777) == 02755);
+    CHECK(chown("/tmp/pm/f", -1, getgid()) == 0 && (st("/tmp/pm/f").st_mode & 07777) == 0755);
+    CHECK(utimensat(AT_FDCWD, "/tmp/pm/f", ts, 0) == 0 && st("/tmp/pm/f").st_mtime == 2);
+    mk("/tmp/pm/x", 0600, me, getgid());
+    DENIED(access("/tmp/pm/x", X_OK), EACCES);
+    pid_t k = fork();
+    if (k == 0) {
+        execl("/tmp/pm/x", "x", (char *)NULL);
+        _exit(errno == EACCES ? 0 : 1);
+    }
+    int ws;
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    // Sticky /tmp: someone else's entry can't be removed.
+    DIR *d = opendir("/tmp");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[512];
+        snprintf(p, sizeof p, "/tmp/%s", e->d_name);
+        if (e->d_name[0] == '.' || lstat(p, &s) || s.st_uid == me) continue;
+        DENIED(unlink(p), EPERM); // sticky check precedes EISDIR
+        DENIED(rename(p, "/tmp/pm/stolen"), EPERM);
+        break;
+    }
+    if (d) closedir(d);
+    DENIED(chroot("/tmp/pm"), EPERM);
+    DENIED(mknod("/tmp/pm/null", S_IFCHR | 0666, makedev(1, 3)), EPERM);
+    CHECK(mknod("/tmp/pm/fifo", S_IFIFO | 0600, 0) == 0);
+    DENIED(setgroups(0, NULL), EPERM);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--caps")) return after_exec(argv[2]);
+    cap_common();
+    if (geteuid() != 0) {
+        host_checks();
+        if (fails == 0) printf("TEST PASS perm (unprivileged subset)\n");
+        return fails != 0;
+    }
+    umask(022);
+    mkd("/tmp/pm", 0755, 0, 0);
+    mk("/tmp/pm/secret", 0600, 0, 0);
+    mk("/tmp/pm/pub", 0644, 0, 0);
+    mk("/tmp/pm/wpub", 0666, 0, 0);
+    mk("/tmp/pm/grp", 0640, 0, 2000);
+    mkd("/tmp/pm/priv", 0700, 0, 0);
+    mk("/tmp/pm/priv/f", 0644, 0, 0);
+    mkd("/tmp/pm/sticky", 01777, 0, 0);
+    mk("/tmp/pm/sticky/rootf", 0644, 0, 0);
+    mkd("/tmp/pm/home", 0755, 1000, 1000);
+    mkd("/tmp/pm/sgid", 02777, 0, 3000);
+    mk("/tmp/pm/noexec", 0644, 0, 0);
+    mk("/tmp/pm/rootonly", 0700, 0, 0);
+    mk("/tmp/pm/u600", 0600, 1000, 1000);
+
+    // Root: DAC is overridden, except execute needs some x bit.
+    int fd = open("/tmp/pm/secret", O_RDWR);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(access("/tmp/pm/priv/f", R_OK | W_OK) == 0);
+    DENIED(access("/tmp/pm/noexec", X_OK), EACCES);
+    CHECK(access("/tmp/pm/rootonly", X_OK) == 0);
+    pid_t k = fork();
+    if (k == 0) {
+        execl("/tmp/pm/noexec", "noexec", (char *)NULL);
+        _exit(errno == EACCES ? 0 : 1);
+    }
+    int ws;
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+
+    k = fork();
+    if (k == 0) {
+        // access(2) uses real ids; AT_EACCESS the effective ones.
+        if (setresuid(1000, 0, 0)) _exit(2);
+        if (access("/tmp/pm/secret", R_OK) != -1 || errno != EACCES) _exit(3);
+        if (faccessat(AT_FDCWD, "/tmp/pm/secret", R_OK, AT_EACCESS) != 0) _exit(4);
+        gid_t g = 2000;
+        if (setgroups(1, &g) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(5);
+        user_checks();
+        _exit(fails ? 6 : 0);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws));
+    if (WEXITSTATUS(ws)) printf("child exit %d\n", WEXITSTATUS(ws));
+    CHECK(WEXITSTATUS(ws) == 0);
+    cap_root();
+    if (fails == 0) printf("TEST PASS perm\n");
+    return fails != 0;
+}

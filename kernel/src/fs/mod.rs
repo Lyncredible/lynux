@@ -2,6 +2,7 @@
 pub mod cpio;
 pub mod ext2;
 pub mod path;
+pub mod perm;
 pub mod procfs;
 
 static ANON_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);

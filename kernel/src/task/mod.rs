@@ -182,6 +182,8 @@ pub struct Process {
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
+    /// Supplementary groups (setgroups).
+    pub groups: SpinLock<Vec<u32>>,
 }
 
 impl Process {
@@ -222,6 +224,7 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
+            groups: SpinLock::new(Vec::new()),
         })
     }
     pub fn pgid(&self) -> u32 {

@@ -1,10 +1,35 @@
-//! Process credentials: real/effective/saved/filesystem uid and gid, with
-//! the Linux set*id rules (euid 0 is privileged) and ptrace-style access
-//! checks. File permission checks don't consult them yet.
+//! Process credentials: real/effective/saved/filesystem uid and gid with
+//! the Linux set*id rules, and capability sets (effective, permitted,
+//! inheritable, bounding) that follow uid transitions and exec as Linux
+//! does without file capabilities. Privilege checks test capabilities.
 use super::Process;
 use crate::errno::*;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub const CAP_CHOWN: u32 = 0;
+pub const CAP_DAC_OVERRIDE: u32 = 1;
+pub const CAP_DAC_READ_SEARCH: u32 = 2;
+pub const CAP_FOWNER: u32 = 3;
+pub const CAP_FSETID: u32 = 4;
+pub const CAP_KILL: u32 = 5;
+pub const CAP_SETGID: u32 = 6;
+pub const CAP_SETUID: u32 = 7;
+pub const CAP_SETPCAP: u32 = 8;
+pub const CAP_SYS_CHROOT: u32 = 18;
+pub const CAP_SYS_PTRACE: u32 = 19;
+pub const CAP_MKNOD: u32 = 27;
+pub const CAP_LAST_CAP: u32 = 40;
+pub const CAP_FULL: u64 = (1 << (CAP_LAST_CAP + 1)) - 1;
+/// Capabilities tied to fsuid 0 (Linux CAP_FS_SET).
+const CAP_FS_MASK: u64 = 1 << CAP_CHOWN
+    | 1 << CAP_DAC_OVERRIDE
+    | 1 << CAP_DAC_READ_SEARCH
+    | 1 << CAP_FOWNER
+    | 1 << CAP_FSETID
+    | 1 << 9 // LINUX_IMMUTABLE
+    | 1 << CAP_MKNOD
+    | 1 << 32; // MAC_OVERRIDE
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cred {
     pub uid: u32,
     pub euid: u32,
@@ -14,12 +39,106 @@ pub struct Cred {
     pub egid: u32,
     pub sgid: u32,
     pub fsgid: u32,
+    pub eff: u64,
+    pub prm: u64,
+    pub inh: u64,
+    pub bset: u64,
+    /// PR_SET_KEEPCAPS: keep permitted caps when leaving uid 0.
+    pub keepcaps: bool,
+    pub no_new_privs: bool,
+}
+
+impl Default for Cred {
+    /// init: root with every capability.
+    fn default() -> Self {
+        Cred {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            eff: CAP_FULL,
+            prm: CAP_FULL,
+            inh: 0,
+            bset: CAP_FULL,
+            keepcaps: false,
+            no_new_privs: false,
+        }
+    }
 }
 
 impl Cred {
-    pub fn privileged(&self) -> bool {
-        self.euid == 0
+    pub fn capable(&self, cap: u32) -> bool {
+        self.eff & (1 << cap) != 0
     }
+}
+
+/// Whether the current process has `cap` (the kernel itself always does).
+pub fn capable(cap: u32) -> bool {
+    !super::has_current() || super::current().process.cred.lock().capable(cap)
+}
+
+/// Capability effects of a uid change (Linux cap_emulate_setxuid and the
+/// setfsuid fixup).
+fn fix_caps(old: &Cred, new: &mut Cred) {
+    let root = |c: &Cred| c.uid == 0 || c.euid == 0 || c.suid == 0;
+    if root(old) && !root(new) && !new.keepcaps {
+        new.prm = 0;
+        new.eff = 0;
+    }
+    if old.euid == 0 && new.euid != 0 {
+        new.eff = 0;
+    }
+    if old.euid != 0 && new.euid == 0 {
+        new.eff = new.prm;
+    }
+    if old.fsuid == 0 && new.fsuid != 0 {
+        new.eff &= !CAP_FS_MASK;
+    }
+    if old.fsuid != 0 && new.fsuid == 0 {
+        new.eff |= new.prm & CAP_FS_MASK;
+    }
+}
+
+/// exec without file capabilities: root (real or effective) gets the
+/// bounding set (plus inheritable) as permitted, effective if euid 0;
+/// anyone else ends up with none. KEEPCAPS is reset.
+pub fn exec(p: &Process) {
+    let mut c = p.cred.lock();
+    if c.euid == 0 || c.uid == 0 {
+        c.prm = c.bset | c.inh;
+        c.eff = if c.euid == 0 { c.prm } else { 0 };
+    } else {
+        c.prm = 0;
+        c.eff = 0;
+    }
+    c.keepcaps = false;
+}
+
+/// capset: permitted may only shrink, effective must be within it, and
+/// inheritable within the old inheritable+permitted (bounding set with
+/// CAP_SETPCAP).
+pub fn capset(p: &Process, eff: u64, prm: u64, inh: u64) -> KResult<()> {
+    update(p, |c| {
+        let inh_limit = if c.capable(CAP_SETPCAP) {
+            c.inh | c.bset
+        } else {
+            c.inh | c.prm
+        };
+        if prm & !c.prm != 0 || eff & !prm != 0 || inh & !inh_limit != 0 {
+            return Err(EPERM);
+        }
+        (c.eff, c.prm, c.inh) = (eff & CAP_FULL, prm & CAP_FULL, inh & CAP_FULL);
+        Ok(())
+    })
+}
+
+/// Other credential state under the same lock (prctl).
+pub fn modify<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R> {
+    update(p, f)
 }
 
 /// Read, validate and replace `p`'s credentials under one lock hold. `f`
@@ -29,6 +148,8 @@ fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R>
     let mut c = p.cred.lock();
     let mut new = *c;
     let r = f(&mut new)?;
+    let old = *c;
+    fix_caps(&old, &mut new);
     if (c.euid, c.egid, c.fsuid, c.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid) {
         p.dumpable
             .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -38,6 +159,11 @@ fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R>
 }
 
 const KEEP: u32 = u32::MAX;
+
+/// The capability that lifts the set*id restrictions.
+fn id_cap(gid: bool) -> u32 {
+    if gid { CAP_SETGID } else { CAP_SETUID }
+}
 
 /// (real, effective, saved, fs) ids of one kind.
 fn ids(c: &mut Cred, gid: bool) -> [&mut u32; 4] {
@@ -51,7 +177,7 @@ fn ids(c: &mut Cred, gid: bool) -> [&mut u32; 4] {
 /// setresuid/setresgid: each id KEEP or, unprivileged, one of the current
 /// real/effective/saved ids. The fs id follows the effective one.
 fn res(c: &mut Cred, r: u32, e: u32, s: u32, gid: bool) -> KResult<()> {
-    let priv_ = c.privileged();
+    let priv_ = c.capable(id_cap(gid));
     let [cr, ce, cs, cf] = ids(c, gid);
     let cur = [*cr, *ce, *cs];
     let ok = |v: u32| v == KEEP || priv_ || cur.contains(&v);
@@ -75,7 +201,7 @@ pub fn setresid(p: &Process, r: u32, e: u32, s: u32, gid: bool) -> KResult<()> {
 /// the effective id, to the real or saved one.
 pub fn setid(p: &Process, v: u32, gid: bool) -> KResult<()> {
     update(p, |c| {
-        if c.privileged() {
+        if c.capable(id_cap(gid)) {
             return res(c, v, v, v, gid);
         }
         let [cr, _, cs, _] = ids(c, gid);
@@ -92,7 +218,7 @@ pub fn setid(p: &Process, v: u32, gid: bool) -> KResult<()> {
 /// something other than the old real id.
 pub fn setreid(p: &Process, r: u32, e: u32, gid: bool) -> KResult<()> {
     update(p, |c| {
-        let priv_ = c.privileged();
+        let priv_ = c.capable(id_cap(gid));
         let [cr, ce, cs, cf] = ids(c, gid);
         let (or, oe, os) = (*cr, *ce, *cs);
         if !priv_ && (r != KEEP && r != or && r != oe || e != KEEP && e != or && e != oe && e != os)
@@ -116,7 +242,7 @@ pub fn setreid(p: &Process, r: u32, e: u32, gid: bool) -> KResult<()> {
 /// setfsuid/setfsgid: returns the old value; changes it only if allowed.
 pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
     update(p, |c| {
-        let priv_ = c.privileged();
+        let priv_ = c.capable(id_cap(gid));
         let [cr, ce, cs, cf] = ids(c, gid);
         let old = *cf;
         if v != KEEP && (priv_ || [*cr, *ce, *cs, *cf].contains(&v)) {
@@ -136,7 +262,7 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
         return true;
     }
     let c = *caller.cred.lock();
-    if c.privileged() {
+    if c.capable(CAP_SYS_PTRACE) {
         return true;
     }
     let t = *target.cred.lock();
@@ -153,7 +279,7 @@ pub fn may_signal(caller: &Process, target: &Process, sig: u32) -> bool {
         return true;
     }
     let c = *caller.cred.lock();
-    if c.privileged() {
+    if c.capable(CAP_KILL) {
         return true;
     }
     let t = *target.cred.lock();

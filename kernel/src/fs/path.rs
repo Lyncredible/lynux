@@ -272,6 +272,8 @@ fn walk(
         if cur.kind() != Kind::Dir {
             return Err(ENOTDIR);
         }
+        // Search permission on every directory walked through.
+        super::perm::check(&*cur, super::perm::MAY_EXEC)?;
         if last && stop_before_last && c != "." && c != ".." {
             return Ok((cur, comps, Some(c), None));
         }

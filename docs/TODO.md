@@ -35,4 +35,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 19 | [Workload suite](tasks/19-workloads.md) | [x] |
 | 20 | [Block devices + ext2/ext3 filesystem](tasks/20-ext.md) | [x] |
 | 21 | [Event APIs: epoll, inotify, openat2, pidfd](tasks/21-events.md) | [x] |
+| 22 | [File permissions, capabilities](tasks/22-perms.md) | [x] |
 

@@ -35,6 +35,8 @@ cmd:cut
 cmd:date
 cmd:sleep
 cmd:id
+cmd:setpriv
+cmd:chown
 cmd:printf
 cmd:test
 cmd:true
