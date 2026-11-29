@@ -144,3 +144,21 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
         && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
     ids && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// Whether `caller` may send `sig` to `target` (Linux kill_ok_by_cred):
+/// same process, privileged (CAP_KILL), the caller's real or effective uid
+/// matching the target's real or saved uid, or SIGCONT within a session.
+pub fn may_signal(caller: &Process, target: &Process, sig: u32) -> bool {
+    if core::ptr::eq(caller, target) {
+        return true;
+    }
+    let c = *caller.cred.lock();
+    if c.privileged() {
+        return true;
+    }
+    let t = *target.cred.lock();
+    if [c.uid, c.euid].iter().any(|&u| u == t.uid || u == t.suid) {
+        return true;
+    }
+    sig == super::signal::SIGCONT && caller.sid() == target.sid()
+}

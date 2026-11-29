@@ -289,6 +289,12 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     if resolve == 0 {
         return sys_openat(dirfd, p, flags, mode as u32);
     }
+    // RESOLVE_CACHED promises a lookup done purely from caches. The walk
+    // here may always do filesystem work, so the caller must retry without
+    // it (Linux also returns EAGAIN whenever it can't stay cached).
+    if resolve & path::RESOLVE_CACHED != 0 {
+        return Err(EAGAIN);
+    }
     let s = user_path(p)?;
     let restrict = Some(path::Restrict { flags: resolve });
     if flags & O_TMPFILE == O_TMPFILE {

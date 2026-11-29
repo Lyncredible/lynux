@@ -15,6 +15,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -91,6 +92,15 @@ static void openat2_tests(void) {
     CHECK(o2(root, "proc/self/status", O_RDONLY, RESOLVE_NO_XDEV) == -1 && errno == EXDEV);
     CHECK((fd = o2(d, "d/f", O_RDONLY, RESOLVE_NO_XDEV)) >= 0);
     close(fd);
+    // RESOLVE_CACHED: success only from caches, else EAGAIN. Lynux can't
+    // guarantee a cache-only walk, so it always says EAGAIN.
+    struct utsname u;
+    CHECK(uname(&u) == 0);
+    int lynux = strstr(u.release, "lynux") != NULL;
+    fd = o2(d, "d/f", O_RDONLY, RESOLVE_CACHED);
+    CHECK(lynux ? (fd == -1 && errno == EAGAIN) : (fd >= 0 || errno == EAGAIN));
+    if (fd >= 0) close(fd);
+    CHECK(o2(d, "d/f", O_RDONLY, RESOLVE_CACHED | RESOLVE_BENEATH) == -1 ? errno == EAGAIN : !lynux);
     // An absolute path starts in the root's mount, wherever the cwd is;
     // leaving the cwd's mount by ".." is a crossing.
     char cwd[256];
@@ -190,6 +200,13 @@ static void access_tests(void) {
         struct iovec l = {buf, 4}, r = {&k, 4};
         if (process_vm_readv(getppid(), &l, 1, &r, 1, 0) != -1 || errno != EPERM) _exit(16);
         if (ptrace(PTRACE_ATTACH, getppid(), 0, 0) != -1 || errno != EPERM) _exit(17);
+        // Signals need matching ids too, including the sig-0 probe; SIGCONT
+        // within the session is allowed.
+        if (pidfd_send(pf, 0) != -1 || errno != EPERM) _exit(21);
+        if (pidfd_send(pf, SIGUSR1) != -1 || errno != EPERM) _exit(22);
+        if (kill(getppid(), 0) != -1 || errno != EPERM) _exit(23);
+        if (syscall(SYS_tgkill, getppid(), getppid(), 0) != -1 || errno != EPERM) _exit(24);
+        if (kill(getppid(), SIGCONT) != 0) _exit(25);
         // Its own dumpable child with the same ids is accessible.
         prctl(PR_SET_DUMPABLE, 1);
         int q[2];
@@ -201,6 +218,7 @@ static void access_tests(void) {
             _exit(0);
         }
         int pg = pidfd_open(g, 0);
+        if (pidfd_send(pg, 0) != 0 || kill(g, 0) != 0) _exit(26);
         int dup = pidfd_getfd(pg, q[1]);
         if (dup < 0) _exit(19);
         close(q[1]);

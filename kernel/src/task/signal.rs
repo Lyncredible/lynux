@@ -410,10 +410,15 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     if sig > 64 {
         return Err(EINVAL);
     }
+    // Only permitted targets get it; EPERM if there were none (as Linux).
+    let mut any = false;
     for p in targets {
-        send_process(&p, sig);
+        if super::cred::may_signal(&me.process, &p, sig) {
+            any = true;
+            send_process(&p, sig);
+        }
     }
-    Ok(())
+    if any { Ok(()) } else { Err(EPERM) }
 }
 
 pub fn notify_parent(p: &Arc<Process>, sig: u32) {

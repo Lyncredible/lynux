@@ -401,6 +401,10 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
         return Err(EINVAL);
     }
     let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    // The signal-0 probe is permission-checked too.
+    if !crate::task::cred::may_signal(&current().process, &p, sig as u32) {
+        return Err(EPERM);
+    }
     if sig != 0 {
         crate::task::signal::send_process(&p, sig as u32);
     }

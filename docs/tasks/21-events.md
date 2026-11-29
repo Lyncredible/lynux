@@ -22,14 +22,16 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   FIONREAD. IN_DELETE_SELF + IN_IGNORED once the last link and descriptor
   are gone. Not reported: mmap writes, IN_UNMOUNT.
 - [x] openat2 (437): RESOLVE_BENEATH, IN_ROOT, NO_SYMLINKS, NO_MAGICLINKS,
-  NO_XDEV (CACHED accepted); extensible-struct size checks. GNU tar needs it.
+  NO_XDEV, CACHED (EAGAIN); extensible-struct size checks. GNU tar needs it.
 - [x] pidfd_open, pidfd_send_signal, pidfd_getfd (434, 424, 438); pidfds
   poll readable on exit. waitid (247) incl. P_PIDFD, WNOWAIT, WSTOPPED,
   WCONTINUED, PIDFD_NONBLOCK (EAGAIN). Not done: CLONE_PIDFD.
 - [x] Credentials: per-process real/effective/saved/fs uid and gid with the
   Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.
   pidfd_getfd, process_vm_* and ptrace attach require privilege or matching
-  ids plus a dumpable target. Not enforced yet: file permissions, kill(2).
+  ids plus a dumpable target; kill, tgkill and pidfd_send_signal use the
+  Linux signal permission rule. RESOLVE_CACHED always gives EAGAIN (no
+  cache-only walk). Not enforced yet: file permissions.
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
