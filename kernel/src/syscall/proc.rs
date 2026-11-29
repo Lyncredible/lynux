@@ -131,15 +131,9 @@ fn do_clone(
             Ordering::Relaxed,
         );
         *p.ns.lock() = child_ns;
-        // SCHED_RESET_ON_FORK: the child starts with the default policy and
-        // non-negative nice.
-        let sched = *me.process.sched.lock();
-        if sched.0 & 0x4000_0000 != 0 {
-            if p.nice.load(Ordering::Relaxed) < 0 {
-                p.nice.store(0, Ordering::Relaxed);
-            }
-        } else {
-            *p.sched.lock() = sched;
+        // SCHED_RESET_ON_FORK: the child starts with non-negative nice.
+        if me.sched.lock().0 & 0x4000_0000 != 0 && p.nice.load(Ordering::Relaxed) < 0 {
+            p.nice.store(0, Ordering::Relaxed);
         }
         p.ioprio
             .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -186,6 +180,11 @@ fn do_clone(
     let mut fpu = switch::FpuState::new();
     fpu.save();
     let child = new_task(tid, process.clone(), inner, &ctf, fpu);
+    // The new thread inherits the creator's policy unless RESET_ON_FORK.
+    let sched = *me.sched.lock();
+    if sched.0 & 0x4000_0000 == 0 {
+        *child.sched.lock() = sched;
+    }
     process.threads.lock().push(child.clone());
     if flags & CLONE_PARENT_SETTID != 0 {
         uaccess::write::<u32>(ptid, tid)?;

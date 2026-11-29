@@ -7,16 +7,18 @@ use crate::uaccess;
 pub fn sys_uname(buf: u64) -> KResult<u64> {
     let mut b = [0u8; 65 * 6];
     let (node, domain) = crate::ns::current().uts.names.lock().clone();
-    let fields = [
-        "Linux",
-        node.as_str(),
-        "6.8.0-lynux",
-        "#1 SMP Lynux",
-        "x86_64",
-        domain.as_str(),
+    let fields: [&[u8]; 6] = [
+        b"Linux",
+        &node,
+        b"6.8.0-lynux",
+        b"#1 SMP Lynux",
+        b"x86_64",
+        &domain,
     ];
+    // Each field is 65 bytes with room for the terminator.
     for (i, f) in fields.iter().enumerate() {
-        b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
+        let n = f.len().min(64);
+        b[i * 65..i * 65 + n].copy_from_slice(&f[..n]);
     }
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
@@ -482,17 +484,17 @@ pub fn sys_ioprio_get(which: u32, who: u32) -> KResult<u64> {
     Ok(v.into_iter().min_by_key(|&x| rank(x)).unwrap_or(0) as u64)
 }
 
-// Scheduling policy: stored per process; the scheduler is round-robin for
+// Scheduling policy: stored per thread; the scheduler is round-robin for
 // every policy.
-fn sched_target(pid: u32) -> KResult<alloc::sync::Arc<crate::task::Process>> {
+fn sched_target(pid: u32) -> KResult<alloc::sync::Arc<crate::task::Task>> {
     if (pid as i32) < 0 {
         return Err(EINVAL);
     }
     if pid == 0 {
-        return Ok(current().process.clone());
+        return Ok(crate::task::current_arc());
     }
-    find_process(pid)
-        .or_else(|| crate::task::find_task(pid).map(|t| t.process.clone()))
+    crate::task::find_task(pid)
+        .or_else(|| find_process(pid).and_then(|p| p.main_thread()))
         .ok_or(ESRCH)
 }
 
@@ -503,27 +505,37 @@ pub fn sys_sched_getscheduler(pid: u32) -> KResult<u64> {
 }
 
 pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
-    let p = sched_target(pid)?;
-    let prio = p.sched.lock().1;
+    let t = sched_target(pid)?;
+    let prio = t.sched.lock().1;
     uaccess::write::<i32>(param, prio as i32)?;
     Ok(0)
 }
 
-/// sched_setparam (policy None) / sched_setscheduler: only SCHED_OTHER with
-/// priority 0 is supported; other policies are rejected.
 /// sched_setscheduler / sched_setparam (policy None keeps the current one).
 /// SCHED_FIFO/RR take priority 1-99 and need CAP_SYS_NICE; the others 0.
 pub fn sys_sched_set(pid: u32, policy: Option<u32>, param: u64) -> KResult<u64> {
     if param == 0 {
         return Err(EINVAL);
     }
-    let p = sched_target(pid)?;
+    let t = sched_target(pid)?;
     let prio: i32 = uaccess::read(param)?;
-    set_policy(&p, policy, prio)
+    set_sched(&t, policy, prio, None)
 }
 
-fn set_policy(p: &crate::task::Process, policy: Option<u32>, prio: i32) -> KResult<u64> {
-    let cur = *p.sched.lock();
+/// Validate a complete scheduling update against the current state and
+/// commit it, all under the task's policy lock. `nice` (sched_setattr with a
+/// normal policy) is part of the same update.
+fn set_sched(
+    t: &crate::task::Task,
+    policy: Option<u32>,
+    prio: i32,
+    nice: Option<i32>,
+) -> KResult<u64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    may_renice(&t.process)?;
+    let privileged = crate::task::cred::capable(CAP_SYS_NICE);
+    let mut s = t.sched.lock();
+    let cur = *s;
     let full = policy.unwrap_or(cur.0);
     let pol = full & !SCHED_RESET_ON_FORK;
     let ok = match pol {
@@ -534,17 +546,21 @@ fn set_policy(p: &crate::task::Process, policy: Option<u32>, prio: i32) -> KResu
     if !ok {
         return Err(EINVAL);
     }
-    may_renice(p)?;
     let rt = matches!(pol, 1 | 2);
     let raising = rt && (cur.0 & !SCHED_RESET_ON_FORK != pol || prio as u32 > cur.1);
     // Clearing RESET_ON_FORK is also privileged, and so is leaving
     // SCHED_IDLE (treated as nice 20; RLIMIT_NICE is 0).
     let unreset = cur.0 & SCHED_RESET_ON_FORK != 0 && full & SCHED_RESET_ON_FORK == 0;
     let unidle = cur.0 & !SCHED_RESET_ON_FORK == 5 && pol != 5;
-    if (raising || unreset || unidle) && !crate::task::cred::capable(CAP_SYS_NICE) {
+    let nice = nice.filter(|_| !rt).map(|n| n.clamp(-20, 19));
+    let lowering = nice.is_some_and(|n| n < t.process.nice.load(Relaxed));
+    if (raising || unreset || unidle || lowering) && !privileged {
         return Err(EPERM);
     }
-    *p.sched.lock() = (full, prio as u32);
+    *s = (full, prio as u32);
+    if let Some(n) = nice {
+        t.process.nice.store(n, Relaxed);
+    }
     Ok(0)
 }
 
@@ -557,9 +573,9 @@ pub fn sys_sched_getattr(pid: u32, attr: u64, size: u32, flags: u32) -> KResult<
     if attr == 0 || flags != 0 || !(48..=4096).contains(&size) {
         return Err(EINVAL);
     }
-    let p = sched_target(pid)?;
-    let (pol, prio) = *p.sched.lock();
-    let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
+    let t = sched_target(pid)?;
+    let (pol, prio) = *t.sched.lock();
+    let nice = t.process.nice.load(core::sync::atomic::Ordering::Relaxed);
     let n = (size as usize).min(56);
     let mut b = [0u8; 56];
     b[0..4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -600,22 +616,13 @@ pub fn sys_sched_setattr(pid: u32, attr: u64, flags: u32) -> KResult<u64> {
     if pol == 6 {
         return Err(EINVAL); // SCHED_DEADLINE: not supported
     }
-    let p = sched_target(pid)?;
+    let t = sched_target(pid)?;
     let full = if fl != 0 {
         pol | SCHED_RESET_ON_FORK
     } else {
         pol
     };
-    set_policy(&p, Some(full), g32(20) as i32)?;
-    if matches!(pol, 0 | 3 | 5) {
-        let nice = (g32(16) as i32).clamp(-20, 19);
-        use core::sync::atomic::Ordering::Relaxed;
-        if nice < p.nice.load(Relaxed) && !crate::task::cred::capable(CAP_SYS_NICE) {
-            return Err(EPERM);
-        }
-        p.nice.store(nice, Relaxed);
-    }
-    Ok(0)
+    set_sched(&t, Some(full), g32(20) as i32, Some(g32(16) as i32))
 }
 
 pub fn sys_sched_prio_limit(policy: u32, max: bool) -> KResult<u64> {

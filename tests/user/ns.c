@@ -5,7 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +129,14 @@ static void unprivileged(void) {
     CHECK(wait_ok(k) == 0);
 }
 
+static atomic_int thread_tid, thread_stop;
+static void *idle_thread(void *a) {
+    (void)a;
+    atomic_store(&thread_tid, gettid());
+    while (!atomic_load(&thread_stop)) sched_yield();
+    return NULL;
+}
+
 static void root_tests(void) {
     char host[65];
     struct utsname u;
@@ -146,6 +156,11 @@ static void root_tests(void) {
         char big[66];
         memset(big, 'x', sizeof big);
         DENIED(sethostname(big, 65), EINVAL);
+        // 64 non-UTF-8 bytes fill nodename exactly, leaving other fields.
+        memset(big, 0xff, 64);
+        if (sethostname(big, 64) || uname(&u)) _exit(8);
+        if (memcmp(u.nodename, big, 64) || u.nodename[64] || strcmp(u.release, "") == 0) _exit(9);
+        if (strcmp(u.sysname, "Linux") || strcmp(u.domainname, "dom")) _exit(10);
         _exit(fails ? 7 : 0);
     }
     CHECK(wait_ok(k) == 0);
@@ -217,6 +232,18 @@ static void root_tests(void) {
         _exit(fails ? 7 : 0);
     }
     CHECK(wait_ok(k) == 0);
+    // A process sharing its fs context (CLONE_FS) can't join a mount
+    // namespace: that would move a peer's root and cwd.
+    {
+        char p[64];
+        snprintf(p, sizeof p, "/proc/%d/ns/mnt", a);
+        int fd = open(p, O_RDONLY);
+        CHECK(fd >= 0);
+        k = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+        if (k == 0) _exit(setns(fd, CLONE_NEWNS) == -1 && errno == EINVAL ? 0 : 1);
+        CHECK(k > 0 && wait_ok(k) == 0);
+        close(fd);
+    }
     CHECK(write(go[1], "g", 1) == 1);
     CHECK(wait_ok(a) == 0);
     rmdir("/tmp/nsm");
@@ -246,14 +273,31 @@ static void root_tests(void) {
         if (sched_setscheduler(0, SCHED_FIFO, &q) != -1 || errno != EPERM) _exit(6);
         if (sched_setscheduler(getppid(), SCHED_OTHER, &(struct sched_param){0}) != -1 || errno != EPERM) _exit(7);
         if (ioprio_set(1, getppid(), IOPRIO(2, 0)) != -1 || errno != EPERM) _exit(8);
+        // A refused sched_setattr (nice can't go down) changes nothing.
+        struct { unsigned size, policy; unsigned long long flags; int nice; unsigned prio;
+                 unsigned long long rt, dl, per; } at = {48, SCHED_BATCH, 0, 8, 0, 0, 0, 0};
+        if (setpriority(PRIO_PROCESS, 0, 9)) _exit(11);
+        if (syscall(SYS_sched_setattr, 0, &at, 0) != -1 || errno != EPERM) _exit(12);
+        if (sched_getscheduler(0) != SCHED_OTHER || getpriority(PRIO_PROCESS, 0) != 9) _exit(13);
         q.sched_priority = 0;
         if (sched_setscheduler(0, SCHED_IDLE, &q)) _exit(9);
         if (sched_setscheduler(0, SCHED_OTHER, &q) != -1 || errno != EPERM) _exit(10);
         _exit(0);
     }
-    CHECK(wait_ok(k) == 0);
+    int st = wait_ok(k);
+    if (st) printf("sched child %d\n", st);
+    CHECK(st == 0);
     sp.sched_priority = 0;
     CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0);
+    // Policies are per thread.
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, idle_thread, NULL) == 0);
+    while (!atomic_load(&thread_tid)) sched_yield();
+    sp.sched_priority = 7;
+    CHECK(sched_setscheduler(atomic_load(&thread_tid), SCHED_FIFO, &sp) == 0);
+    CHECK(sched_getscheduler(atomic_load(&thread_tid)) == SCHED_FIFO && sched_getscheduler(0) == SCHED_OTHER);
+    atomic_store(&thread_stop, 1);
+    CHECK(pthread_join(th, NULL) == 0);
     CHECK(ioprio_set(1, 0, IOPRIO(1, 2)) == 0 && ioprio_get(1, 0) == IOPRIO(1, 2));
     k = fork();
     if (k == 0) _exit(ioprio_get(1, 0) == IOPRIO(1, 2) ? 0 : 1); // inherited

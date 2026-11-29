@@ -863,12 +863,14 @@ fn sys_dir() -> Arc<dyn Node> {
                         "osrelease" => genf(111, || b"6.8.0-lynux\n".to_vec()),
                         "ostype" => genf(112, || b"Linux\n".to_vec()),
                         "hostname" => genf(113, || {
-                            alloc::format!("{}\n", crate::ns::current().uts.names.lock().0)
-                                .into_bytes()
+                            let mut v = crate::ns::current().uts.names.lock().0.clone();
+                            v.push(b'\n');
+                            v
                         }),
                         "domainname" => genf(117, || {
-                            alloc::format!("{}\n", crate::ns::current().uts.names.lock().1)
-                                .into_bytes()
+                            let mut v = crate::ns::current().uts.names.lock().1.clone();
+                            v.push(b'\n');
+                            v
                         }),
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),

@@ -7,6 +7,7 @@ use crate::fs::{Kind, Node, Stat, Timespec};
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const CLONE_NEWTIME: u64 = 0x80;
@@ -43,8 +44,8 @@ pub fn new_id() -> u64 {
 
 pub struct Uts {
     pub id: u64,
-    /// (nodename, domainname)
-    pub names: SpinLock<(String, String)>,
+    /// (nodename, domainname): raw bytes, at most 64 each.
+    pub names: SpinLock<(Vec<u8>, Vec<u8>)>,
 }
 
 pub struct Ipc {
@@ -67,7 +68,7 @@ pub fn init() -> Namespaces {
         .get_or_insert_with(|| Namespaces {
             uts: Arc::new(Uts {
                 id: INIT_UTS_ID,
-                names: SpinLock::new(("lynux".into(), "(none)".into())),
+                names: SpinLock::new((b"lynux".to_vec(), b"(none)".to_vec())),
             }),
             mnt: path::init_mnt(),
             ipc: Arc::new(Ipc { id: INIT_IPC_ID }),
@@ -260,6 +261,12 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC) != 0 && !single_threaded() {
         return Err(EINVAL);
     }
+    // Joining a mount namespace resets root/cwd: the fs context must not be
+    // shared with another task (clone(CLONE_FS) without CLONE_THREAD).
+    let t = crate::task::current();
+    if flags & CLONE_NEWNS != 0 && Arc::strong_count(&t.inner.lock().fs) > 1 {
+        return Err(EINVAL);
+    }
     let mut n = cur.clone();
     if flags & CLONE_NEWUTS != 0 {
         n.uts = src.uts.clone();
@@ -273,7 +280,6 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
         }
         n.mnt = src.mnt.clone();
     }
-    let t = crate::task::current();
     *t.process.ns.lock() = n;
     if flags & CLONE_NEWNS != 0 {
         // As Linux: root and cwd move to the namespace's root.
@@ -295,13 +301,12 @@ pub fn set_name(name: &[u8], domain: bool) -> KResult<()> {
     if name.len() > 64 {
         return Err(EINVAL);
     }
-    let s = String::from_utf8_lossy(name).into_owned();
     let ns = current();
     let mut n = ns.uts.names.lock();
     if domain {
-        n.1 = s
+        n.1 = name.to_vec()
     } else {
-        n.0 = s
+        n.0 = name.to_vec()
     }
     Ok(())
 }

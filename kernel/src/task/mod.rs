@@ -76,6 +76,9 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority, per
+    /// thread. The scheduler itself is round-robin; these are bookkeeping.
+    pub sched: SpinLock<(u32, u32)>,
     /// access(2) in progress: (uid, gid, caps) used instead of the fs ids.
     pub access_cred: SpinLock<Option<(u32, u32, u64)>>,
     pub ptrace: ptrace::PtraceTask,
@@ -187,9 +190,6 @@ pub struct Process {
     /// Supplementary groups (setgroups).
     pub groups: SpinLock<Vec<u32>>,
     pub ns: SpinLock<crate::ns::Namespaces>,
-    /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority. The
-    /// scheduler itself is round-robin; these are bookkeeping.
-    pub sched: SpinLock<(u32, u32)>,
     /// ioprio_set value (class << 13 | level).
     pub ioprio: core::sync::atomic::AtomicU32,
 }
@@ -234,7 +234,6 @@ impl Process {
             dumpable: AtomicBool::new(true),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
-            sched: SpinLock::new((0, 0)),
             ioprio: core::sync::atomic::AtomicU32::new(0),
         })
     }
@@ -344,6 +343,7 @@ pub fn new_task(
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
+        sched: SpinLock::new((0, 0)),
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
     });

@@ -20,6 +20,7 @@ as on Linux.
   sched_setattr/getattr. RT and raising priority need CAP_SYS_NICE.
   ioprio_get/set (RT class needs CAP_SYS_ADMIN or CAP_SYS_NICE).
   setpriority permission rules (EPERM for others, EACCES for lowering nice).
+  Policy and RT priority are per thread; nice and ioprio are per process.
   The scheduler stays round-robin for every policy.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
