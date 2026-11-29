@@ -197,6 +197,10 @@ pub trait Node: Send + Sync {
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
     }
+    /// Smallest valid read/write length (e.g. 8 for eventfd); shorter is EINVAL.
+    fn io_min(&self) -> usize {
+        0
+    }
     /// Socket operations, for socket nodes.
     fn as_socket(&self) -> Option<&dyn crate::net::socket::SocketOps> {
         None

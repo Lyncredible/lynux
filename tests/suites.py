@@ -8,9 +8,12 @@ def register(test):
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
-    test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio", timeout=120)
+    test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",
+         fixture="https")
+    test("https-live", "init=/bin/sh -- /tests/https-live.sh", ["TEST PASS https-live"],
+         initrd="build/rootfs-base.cpio", timeout=120, live=True)
     test("tty", "init=/tests/tty", ["TEST PASS tty"], initrd="build/rootfs-base.cpio",
-         script=[("ready-vtime", "ab")])
+         script=[("ready-vtime", "ab"), ("ready-queued", "xy")])
     test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
          initrd="build/rootfs-base.cpio", script=[
              ("# ", "echo hi $((6*7))\r"),
@@ -22,7 +25,7 @@ def register(test):
          ])
     # Stop condition: the user's dotfiles under zsh (antigen, oh-my-zsh, powerlevel10k + gitstatusd).
     test("dotfiles", "init=/bin/sh -- /tests/dotfiles.sh", ["install done", "DOTFILES-42", "master"],
-         initrd="build/rootfs-base.cpio", timeout=400, script=[
+         initrd="build/rootfs-base.cpio", timeout=400, live=True, script=[
              ("Installing romkatv/powerlevel10k", "cd ~/.dotfiles\r"),
              ("master", "(( $+functions[prompt_vcs] && GITSTATUS_DAEMON_PID_POWERLEVEL9K > 0 )) && echo DOTFILES-$((40+2))\r"),
              ("DOTFILES-42", "exit\r"),

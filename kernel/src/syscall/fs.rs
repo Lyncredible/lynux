@@ -202,6 +202,9 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
 fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
+    if len < f.node.io_min() {
+        return Err(EINVAL);
+    }
     if len == 0 {
         return Ok(0);
     }
@@ -235,6 +238,9 @@ fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
 fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
+    if len < f.node.io_min() {
+        return Err(EINVAL);
+    }
     while total < len || len == 0 {
         let want = (len - total).min(CHUNK);
         let data = uaccess::read_vec(buf + total as u64, want)?;

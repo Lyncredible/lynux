@@ -53,6 +53,9 @@ impl Node for EventFd {
     fn is_stream(&self) -> bool {
         true
     }
+    fn io_min(&self) -> usize {
+        8
+    }
     fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
         if buf.len() < 8 {
             return Err(EINVAL);
