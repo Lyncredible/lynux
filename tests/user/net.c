@@ -224,7 +224,23 @@ static void t_loopback(void) {
         setsockopt(t1, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         setsockopt(t2, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         CHECK(bind(t1, (void *)&b, sizeof b) == 0 && bind(t2, (void *)&b, sizeof b) == 0);
-        close(t1), close(t2);
+        // SO_REUSEADDR does not allow two listeners, nor binding over one.
+        CHECK(listen(t1, 1) == 0);
+        CHECK(listen(t2, 1) == -1 && errno == EADDRINUSE);
+        int t3 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t3, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        CHECK(bind(t3, (void *)&b, sizeof b) == -1 && errno == EADDRINUSE);
+        close(t1), close(t2), close(t3);
+        // SO_REUSEPORT on both: two listeners on one port.
+        t1 = socket(AF_INET, SOCK_STREAM, 0), t2 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t1, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        setsockopt(t2, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        CHECK(bind(t1, (void *)&b, sizeof b) == 0 && bind(t2, (void *)&b, sizeof b) == 0);
+        CHECK(listen(t1, 1) == 0 && listen(t2, 1) == 0);
+        t3 = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(t3, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        CHECK(bind(t3, (void *)&b, sizeof b) == -1 && errno == EADDRINUSE);
+        close(t1), close(t2), close(t3);
     }
     // Nothing listening: refused.
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(9)};

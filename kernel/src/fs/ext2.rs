@@ -1268,6 +1268,12 @@ impl Ext {
     }
 }
 
+/// Whether this driver can write a volume with these superblock features.
+fn writable_features(sb: &[u8]) -> bool {
+    g32(sb, S_REV) == 0
+        || (g32(sb, S_INCOMPAT) & INCOMPAT_EXTENTS == 0 && g32(sb, S_RO_COMPAT) & !RO_OK == 0)
+}
+
 impl Fs {
     /// Mount the ext2/3 volume on `disk`.
     pub fn mount(disk: Arc<Disk>, dev: u64, mut ro: bool) -> KResult<Arc<Fs>> {
@@ -1411,16 +1417,32 @@ impl Fs {
         } else {
             let mut e = self.e.lock();
             if e.ro {
-                if e.disk.read_only || g32(&e.sb, S_RO_COMPAT) & !RO_OK != 0 {
+                if e.disk.read_only || !writable_features(&e.sb) {
                     return Err(EROFS);
                 }
                 e.ro = false;
                 let st = g16(&e.sb, S_STATE) & !STATE_VALID;
                 p16(&mut e.sb, S_STATE, st);
-                e.write_super()?;
+                if let Err(err) = e.write_super() {
+                    e.ro = true;
+                    return Err(err);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Open files, cwds or mappings inside the filesystem, besides `root`
+    /// held `expected_root_refs` times (mount table + caller).
+    pub fn busy(&self, expected_root_refs: usize) -> bool {
+        self.nodes.lock().iter().any(|(&ino, w)| {
+            let n = w.strong_count();
+            if ino == ROOT_INO {
+                n > expected_root_refs
+            } else {
+                n > 0
+            }
+        })
     }
 
     pub fn statfs(&self) -> StatFs {
@@ -1955,6 +1977,29 @@ impl Node for Inode {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
+}
+
+impl Drop for Fs {
+    /// Last reference gone (e.g. after a lazy umount): flush and mark clean.
+    fn drop(&mut self) {
+        let e = self.e.get_mut();
+        if !e.ro {
+            let _ = e.sync_all();
+            let st = g16(&e.sb, S_STATE) | STATE_VALID;
+            p16(&mut e.sb, S_STATE, st);
+            let _ = e.write_super();
+            let _ = e.disk.flush();
+        }
+    }
+}
+
+/// Whether a live filesystem (mounted or detached but still referenced) uses `disk`.
+pub fn disk_in_use(disk: &Arc<Disk>) -> bool {
+    MOUNTED
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .any(|f| Arc::ptr_eq(&f.e.lock().disk, disk))
 }
 
 /// Mounted ext filesystems (for sync(2)).

@@ -181,39 +181,92 @@ fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) 
     }
 }
 
-/// Local endpoints claimed by bind/autobind: (stream, addr (None = any), port, reuse, owner ino).
-type Claim = (bool, Option<Ipv4Addr>, u16, bool, u64);
+const REUSEADDR: u8 = 1;
+const REUSEPORT: u8 = 2;
+
+/// A local endpoint claimed by bind/autobind/listen.
+#[derive(Clone, Copy)]
+struct Claim {
+    stream: bool,
+    addr: Option<Ipv4Addr>, // None = INADDR_ANY
+    port: u16,
+    reuse: u8,
+    listening: bool,
+    ino: u64,
+}
+
 static PORTS: SpinLock<Vec<Claim>> = SpinLock::new(Vec::new());
 
-/// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on overlap
-/// unless both sockets set SO_REUSEADDR/SO_REUSEPORT.
-fn reserve(stream: bool, addr: Option<Ipv4Addr>, port: u16, reuse: bool, ino: u64) -> KResult<u16> {
+/// Whether claim `n` may coexist with existing claim `e` on the same port (socket(7)):
+/// SO_REUSEPORT on both always; for TCP, SO_REUSEADDR on both unless `e` listens;
+/// for UDP, SO_REUSEADDR on both.
+fn compatible(e: &Claim, n: &Claim) -> bool {
+    if e.reuse & n.reuse & REUSEPORT != 0 {
+        return true;
+    }
+    e.reuse & n.reuse & REUSEADDR != 0 && !(n.stream && e.listening)
+}
+
+fn clashes(t: &[Claim], n: &Claim) -> bool {
+    t.iter().any(|e| {
+        e.stream == n.stream
+            && e.port == n.port
+            && e.ino != n.ino
+            && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
+            && !compatible(e, n)
+    })
+}
+
+/// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on conflict.
+fn reserve(stream: bool, addr: Option<Ipv4Addr>, port: u16, reuse: u8, ino: u64) -> KResult<u16> {
     let mut t = PORTS.lock();
-    let clash = |p: u16, t: &[Claim]| {
-        t.iter().any(|&(s, a, q, r, o)| {
-            s == stream
-                && q == p
-                && o != ino
-                && (a.is_none() || addr.is_none() || a == addr)
-                && !(r && reuse)
-        })
+    let mut c = Claim {
+        stream,
+        addr,
+        port,
+        reuse,
+        listening: false,
+        ino,
     };
-    let port = if port == 0 {
-        (0..16384)
+    if port == 0 {
+        c.port = (0..16384)
             .map(|_| ephemeral_port())
-            .find(|&p| !clash(p, &t))
-            .ok_or(EADDRINUSE)?
-    } else if clash(port, &t) {
+            .find(|&p| {
+                !clashes(
+                    &t,
+                    &Claim {
+                        port: p,
+                        reuse: 0,
+                        ..c
+                    },
+                )
+            })
+            .ok_or(EADDRINUSE)?;
+    } else if clashes(&t, &c) {
         return Err(EADDRINUSE);
-    } else {
-        port
+    }
+    t.push(c);
+    Ok(c.port)
+}
+
+/// Mark a TCP socket's claim as listening; EADDRINUSE if another socket on the
+/// endpoint listens (or is bound) without SO_REUSEPORT on both.
+fn claim_listen(ino: u64) -> KResult<()> {
+    let mut t = PORTS.lock();
+    let i = t.iter().position(|e| e.ino == ino).ok_or(EINVAL)?;
+    let n = Claim {
+        listening: true,
+        ..t[i]
     };
-    t.push((stream, addr, port, reuse, ino));
-    Ok(port)
+    if clashes(&t, &n) {
+        return Err(EADDRINUSE);
+    }
+    t[i].listening = true;
+    Ok(())
 }
 
 fn release(ino: u64) {
-    PORTS.lock().retain(|e| e.4 != ino);
+    PORTS.lock().retain(|e| e.ino != ino);
 }
 
 pub(super) fn deadline(timeo: u64) -> Option<u64> {
@@ -273,7 +326,8 @@ struct St {
     err: i32,
     shut_rd: bool,
     nodelay: bool,
-    reuse: bool,
+    /// REUSEADDR | REUSEPORT bits.
+    reuse: u8,
     rcvtimeo: u64,
     sndtimeo: u64,
 }
@@ -522,6 +576,9 @@ impl SocketOps for InetSocket {
         if st.port == 0 {
             st.port = reserve(true, None, 0, st.reuse, self.ino)?;
         }
+        if !st.listening {
+            claim_listen(self.ino)?;
+        }
         let want = backlog.clamp(1, 8);
         let (port, nodelay) = (st.port, st.nodelay);
         let addr = st.bound.map(IpAddress::Ipv4);
@@ -749,7 +806,15 @@ impl SocketOps for InetSocket {
                     });
                 }
             }
-            (SOL_SOCKET, 2 | 15) => st.reuse = iv != 0, // SO_REUSEADDR / SO_REUSEPORT
+            (SOL_SOCKET, 2 | 15) => {
+                // SO_REUSEADDR / SO_REUSEPORT
+                let bit = if name == 2 { REUSEADDR } else { REUSEPORT };
+                if iv != 0 {
+                    st.reuse |= bit;
+                } else {
+                    st.reuse &= !bit;
+                }
+            }
             _ => {} // accepted and ignored (SO_KEEPALIVE, buffer sizes, ...)
         }
         Ok(())

@@ -73,10 +73,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
                 return Err(ENOTBLK);
             }
             let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
-            if path::mounts()
-                .iter()
-                .any(|m| m.dev == st.rdev && m.fstype.starts_with("ext"))
-            {
+            // One live filesystem per disk, including lazily detached ones.
+            if ext2::disk_in_use(&disk) {
                 return Err(EBUSY);
             }
             let fs = ext2::Fs::mount(disk, st.rdev, ro)?;
@@ -114,16 +112,18 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     path::mount_of(&t.node).ok_or(EINVAL)?;
+    path::umount_check(&t.node)?;
     if let Some(fs) = ext2::fs_of(&t.node) {
-        // Only the last mount of a filesystem flushes it and marks it clean.
-        let info = path::umount(&t.node)?;
-        let still = path::mounts()
-            .iter()
-            .any(|m| m.dev == info.dev && m.fstype == info.fstype);
-        if !still {
+        if flags & MNT_DETACH == 0 {
+            // Root referenced by the mount table and `t` only.
+            if fs.busy(2) {
+                return Err(EBUSY);
+            }
+            // Flush before detaching: on failure the volume stays mounted.
             fs.unmount()?;
         }
-        return Ok(0);
+        // A lazily detached volume is flushed when its last reference goes
+        // (Fs::drop); until then the disk cannot be mounted again.
     }
     path::umount(&t.node)?;
     Ok(0)
