@@ -119,6 +119,11 @@ fn do_clone(
         *p.exe.lock() = me.process.exe.lock().clone();
         p.nice
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+        *p.cred.lock() = *me.process.cred.lock();
+        p.dumpable.store(
+            me.process.dumpable.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -262,6 +267,8 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
+    // A new image is dumpable again (set-id binaries aren't honored).
+    me.process.dumpable.store(true, Ordering::Relaxed);
     {
         let mut s = me.process.sig.lock();
         for a in s.actions.iter_mut() {
@@ -405,6 +412,9 @@ pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    if !crate::task::cred::may_access(&current().process, &p) {
+        return Err(EPERM);
+    }
     let t = p.threads.lock().first().cloned().ok_or(ESRCH)?;
     let f = t.files().lock().get(target)?;
     super::fs::install_fd(f, true)
@@ -486,21 +496,28 @@ fn wait_common(
     // Reap and account exactly once, then copy out (as Linux: a fault in the
     // copies returns EFAULT, but the child is gone either way).
     let mut ru = [0u8; 144];
-    if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff && !nowait {
-        // A traced thread's exit is only removed from the tracee list.
-        crate::task::ptrace::reaped(&me, cpid);
-        let child = {
-            let mut ch = me.children.lock();
-            ch.iter().position(|c| c.pid == cpid).map(|i| ch.remove(i))
-        };
-        if let Some(c) = child {
-            crate::task::acct::reaped(&me, &c);
-            let t = crate::task::acct::process_times(&c);
+    if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
+        // Usage of the exited child (and its reaped children), reported even
+        // with WNOWAIT; reaping and accounting happen only without it.
+        let child = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
+        if let Some(c) = &child {
+            let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
             ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
-            unregister_process(cpid);
-            super::fs::release_all_locks(cpid);
+        }
+        if !nowait {
+            // A traced thread's exit is only removed from the tracee list.
+            crate::task::ptrace::reaped(&me, cpid);
+            let child = {
+                let mut ch = me.children.lock();
+                ch.iter().position(|c| c.pid == cpid).map(|i| ch.remove(i))
+            };
+            if let Some(c) = child {
+                crate::task::acct::reaped(&me, &c);
+                unregister_process(cpid);
+                super::fs::release_all_locks(cpid);
+            }
         }
     }
     Ok((cpid, st, ru))

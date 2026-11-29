@@ -26,6 +26,10 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] pidfd_open, pidfd_send_signal, pidfd_getfd (434, 424, 438); pidfds
   poll readable on exit. waitid (247) incl. P_PIDFD, WNOWAIT, WSTOPPED,
   WCONTINUED, PIDFD_NONBLOCK (EAGAIN). Not done: CLONE_PIDFD.
+- [x] Credentials: per-process real/effective/saved/fs uid and gid with the
+  Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.
+  pidfd_getfd, process_vm_* and ptrace attach require privilege or matching
+  ids plus a dumpable target. Not enforced yet: file permissions, kill(2).
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,

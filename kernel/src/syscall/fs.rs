@@ -139,10 +139,11 @@ fn open_node_r(
                 if flags & O_EXCL != 0 {
                     return Err(EEXIST);
                 }
-                if n.kind() == Kind::Symlink && follow && restrict.is_some() {
-                    // Re-walk with the restrictions applied to the link
-                    // (a dangling one is not created through).
-                    lookup_at_r(dirfd, p, true, restrict)?
+                if restrict.is_some() {
+                    // Re-walk the whole path so the restrictions also cover
+                    // the final entry (mount crossing, a followed symlink;
+                    // a dangling link is not created through).
+                    lookup_at_r(dirfd, p, follow, restrict)?
                 } else if n.kind() == Kind::Symlink && follow {
                     let root = current().fs().lock().root.clone();
                     let target = path::resolve(
@@ -293,16 +294,15 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
         return sys_openat(dirfd, p, flags, mode as u32);
     }
     let s = user_path(p)?;
+    let restrict = Some(path::Restrict { flags: resolve });
     if flags & O_TMPFILE == O_TMPFILE {
+        // The directory argument is resolved under the restrictions too.
+        if lookup_at_r(dirfd, &s, true, restrict)?.node.kind() != Kind::Dir {
+            return Err(ENOTDIR);
+        }
         return sys_openat(dirfd, p, flags, mode as u32);
     }
-    let f = open_node_r(
-        dirfd,
-        &s,
-        flags,
-        mode as u32,
-        Some(path::Restrict { flags: resolve }),
-    )?;
+    let f = open_node_r(dirfd, &s, flags, mode as u32, restrict)?;
     if flags & O_PATH == 0 {
         crate::inotify::file_event(&f, crate::inotify::IN_OPEN);
     }

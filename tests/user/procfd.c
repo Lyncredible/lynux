@@ -8,7 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -91,8 +96,84 @@ static void openat2_tests(void) {
     CHECK((fd = o2(AT_FDCWD, p, O_RDONLY, 0)) >= 0);
     close(fd);
     CHECK(o2(AT_FDCWD, p, O_RDONLY, RESOLVE_NO_MAGICLINKS) == -1 && errno == ELOOP);
+    // The final entry and O_TMPFILE's directory are covered too.
+    CHECK(o2(root, "proc", O_CREAT | O_RDONLY, RESOLVE_NO_XDEV) == -1 && errno == EXDEV);
+    CHECK(o2(d, "..", O_TMPFILE | O_RDWR, RESOLVE_BENEATH) == -1 && errno == EXDEV);
+    CHECK((fd = o2(d, "d", O_TMPFILE | O_RDWR, RESOLVE_BENEATH)) >= 0);
+    close(fd);
     close(root);
     close(d);
+}
+
+// Cross-process access (pidfd_getfd, process_vm_readv, ptrace attach) needs
+// matching credentials or privilege.
+static void access_tests(void) {
+    int me = pidfd_open(getpid(), 0);
+    if (geteuid() != 0) {
+        // Host run as a normal user: root's init is off limits.
+        int init = pidfd_open(1, 0);
+        CHECK(init >= 0 && pidfd_getfd(init, 0) == -1 && errno == EPERM);
+        close(init);
+        close(me);
+        return;
+    }
+    int pp[2];
+    CHECK(pipe(pp) == 0);
+    pid_t k = fork();
+    if (k == 0) {
+        // Drop to uid/gid 1000: the root parent is no longer accessible.
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        if (getuid() != 1000 || geteuid() != 1000 || getgid() != 1000) _exit(11);
+        if (setuid(0) != -1 || errno != EPERM) _exit(12);
+        if (prctl(PR_GET_DUMPABLE) != 0) _exit(13); // creds changed
+        int pf = pidfd_open(getppid(), 0);
+        if (pf < 0) _exit(14);
+        if (pidfd_getfd(pf, pp[0]) != -1 || errno != EPERM) _exit(15);
+        char buf[4];
+        struct iovec l = {buf, 4}, r = {&k, 4};
+        if (process_vm_readv(getppid(), &l, 1, &r, 1, 0) != -1 || errno != EPERM) _exit(16);
+        if (ptrace(PTRACE_ATTACH, getppid(), 0, 0) != -1 || errno != EPERM) _exit(17);
+        // Its own dumpable child with the same ids is accessible.
+        prctl(PR_SET_DUMPABLE, 1);
+        int q[2];
+        if (pipe(q)) _exit(18);
+        pid_t g = fork();
+        if (g == 0) {
+            char c;
+            read(q[0], &c, 1);
+            _exit(0);
+        }
+        int pg = pidfd_open(g, 0);
+        int dup = pidfd_getfd(pg, q[1]);
+        if (dup < 0) _exit(19);
+        close(q[1]);
+        if (write(dup, "x", 1) != 1) _exit(20); // releases the grandchild
+        close(dup);
+        waitpid(g, NULL, 0);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(k, &st, 0) == k);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) printf("child exit %d\n", WEXITSTATUS(st));
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // Root may access anyone.
+    k = fork();
+    if (k == 0) {
+        if (setuid(1000)) _exit(1);
+        pause();
+        _exit(0);
+    }
+    usleep(50000);
+    int pk = pidfd_open(k, 0);
+    int dup = pidfd_getfd(pk, 1);
+    CHECK(dup >= 0);
+    close(dup);
+    kill(k, SIGKILL);
+    waitpid(k, NULL, 0);
+    close(pk);
+    close(pp[0]);
+    close(pp[1]);
+    close(me);
 }
 
 static void pidfd_tests(void) {
@@ -154,6 +235,22 @@ static void pidfd_tests(void) {
     kill(k, SIGCONT);
     CHECK(waitid(P_PID, k, &si, WCONTINUED) == 0 && si.si_code == CLD_CONTINUED && si.si_status == SIGCONT);
     CHECK(waitid(P_ALL, 0, &si, WEXITED) == 0 && si.si_pid == k && si.si_status == 3);
+    // WNOWAIT still reports the child's resource usage.
+    k = fork();
+    if (k == 0) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        do clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1); while (t1.tv_sec == 0 && t1.tv_nsec < 50000000);
+        _exit(0);
+    }
+    struct rusage ru;
+    memset(&ru, 0, sizeof ru);
+    CHECK(syscall(SYS_waitid, P_PID, k, &si, WEXITED | WNOWAIT, &ru) == 0 && si.si_pid == k);
+    long us = ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec + ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
+    CHECK(us >= 30000);
+    memset(&ru, 0, sizeof ru);
+    CHECK(syscall(SYS_waitid, P_PID, k, &si, WEXITED, &ru) == 0 && si.si_pid == k);
+    CHECK(ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec + ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec >= 30000);
     CHECK(waitid(P_ALL, 0, &si, 0) == -1 && errno == EINVAL);
     CHECK(waitid(P_PID, 0, &si, WEXITED) == -1 && errno == EINVAL);
     CHECK(waitid(9, 0, &si, WEXITED) == -1 && errno == EINVAL);
@@ -165,6 +262,7 @@ static void pidfd_tests(void) {
 int main(void) {
     openat2_tests();
     pidfd_tests();
+    access_tests();
     printf("TEST PASS procfd\n");
     return 0;
 }
