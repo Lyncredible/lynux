@@ -20,3 +20,10 @@ def register(test):
              ("sleep 10", "\x03"),
              ("# ", "exit 0\r"),
          ])
+    # Stop condition: the user's dotfiles under zsh (antigen, oh-my-zsh, powerlevel10k + gitstatusd).
+    test("dotfiles", "init=/bin/sh -- /tests/dotfiles.sh", ["install done", "DOTFILES-42", "master"],
+         initrd="build/rootfs-base.cpio", timeout=400, script=[
+             ("Installing romkatv/powerlevel10k", "cd ~/.dotfiles\r"),
+             ("master", "(( $+functions[prompt_vcs] && GITSTATUS_DAEMON_PID_POWERLEVEL9K > 0 )) && echo DOTFILES-$((40+2))\r"),
+             ("DOTFILES-42", "exit\r"),
+         ])

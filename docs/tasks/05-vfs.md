@@ -5,4 +5,5 @@
 - [x] tmpfs with page-frame file data (mmap-ready), hard links, rename, unlink.
 - [x] cpio newc unpack (hard links via ino); `tools/mkcpio.py`.
 - [x] /dev null, zero, full, random, urandom; console stub.
-- [ ] /proc, /dev/pts, file syscalls (with task 04/06).
+- [x] /proc (task 08), file syscalls (task 04/06).
+- [ ] /dev/pts (not needed so far).

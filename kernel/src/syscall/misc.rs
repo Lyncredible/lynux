@@ -151,3 +151,71 @@ pub fn sys_sched_getaffinity(_pid: u64, len: u64, mask: u64) -> KResult<u64> {
     uaccess::write::<u64>(mask, 1)?;
     Ok(8)
 }
+
+// Scheduling priority: nice values are recorded per process but don't affect scheduling.
+fn prio_target(which: u32, who: u32) -> KResult<alloc::sync::Arc<crate::task::Process>> {
+    let pid = match which {
+        0 if who != 0 => who,     // PRIO_PROCESS
+        0..=2 => current().pid(), // self; PRIO_PGRP/PRIO_USER approximated by the caller
+        _ => return Err(EINVAL),
+    };
+    find_process(pid).ok_or(ESRCH)
+}
+
+pub fn sys_getpriority(which: u32, who: u32) -> KResult<u64> {
+    let p = prio_target(which, who)?;
+    Ok((20 - p.nice.load(core::sync::atomic::Ordering::Relaxed)) as u64) // kernel ABI: 20 - nice
+}
+
+pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> KResult<u64> {
+    let p = prio_target(which, who)?;
+    p.nice
+        .store(prio.clamp(-20, 19), core::sync::atomic::Ordering::Relaxed);
+    Ok(0)
+}
+
+// Scheduling policy: everything runs SCHED_OTHER under the round-robin scheduler.
+fn sched_target(pid: u32) -> KResult<()> {
+    if pid != 0 && find_process(pid).is_none() && crate::task::find_task(pid).is_none() {
+        return Err(ESRCH);
+    }
+    Ok(())
+}
+
+pub fn sys_sched_getscheduler(pid: u32) -> KResult<u64> {
+    sched_target(pid)?;
+    Ok(0) // SCHED_OTHER
+}
+
+pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
+    sched_target(pid)?;
+    uaccess::write::<i32>(param, 0)?;
+    Ok(0)
+}
+
+/// sched_setparam (policy None) / sched_setscheduler: only SCHED_OTHER,
+/// SCHED_BATCH and SCHED_IDLE with priority 0 are accepted.
+pub fn sys_sched_set(pid: u32, policy: Option<u32>, param: u64) -> KResult<u64> {
+    sched_target(pid)?;
+    let policy = policy.map(|p| p & !0x4000_0000).unwrap_or(0); // strip SCHED_RESET_ON_FORK
+    let prio: i32 = uaccess::read(param)?;
+    match (policy, prio) {
+        (0 | 3 | 5, 0) => Ok(0),
+        (1 | 2, 1..=99) => Err(EPERM),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_sched_prio_limit(policy: u32, max: bool) -> KResult<u64> {
+    match policy {
+        0 | 3 | 5 => Ok(0),
+        1 | 2 => Ok(if max { 99 } else { 1 }),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
+    sched_target(pid)?;
+    uaccess::write::<[i64; 2]>(ts, [0, 10_000_000])?;
+    Ok(0)
+}

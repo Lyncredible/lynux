@@ -2,6 +2,9 @@
 
 A Linux-ABI-compatible x86_64 kernel written in Rust. Runs unmodified distro binaries.
 
+Status: boots under QEMU/KVM, runs Ubuntu's zsh/bash/coreutils/git/curl, clones over HTTPS and
+runs the [dotfiles](https://github.com/Lyncredible/dotfiles) end to end (`make test K=dotfiles`).
+
 ## Quick start
 ```
 make build          # kernel: target/x86_64-unknown-none/release/lynux
