@@ -76,6 +76,18 @@ static void t_at(void) {
     CHECK(fstatat(dfd, "hello", &st, 0) == 0);
     CHECK(fstatat(9999, "hello", &st, 0) == -1 && errno == EBADF);
     close(dfd);
+    // O_CREAT through a dangling symlink with an absolute target.
+    CHECK(mkdir("/tmp/dl", 0755) == 0);
+    CHECK(symlink("/tmp/abs_target", "/tmp/dl/l") == 0);
+    fd = open("/tmp/dl/l", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(access("/tmp/abs_target", F_OK) == 0);
+    CHECK(symlink("rel_target", "/tmp/dl/r") == 0);
+    fd = open("/tmp/dl/r", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(access("/tmp/dl/rel_target", F_OK) == 0);
     // FIFO opened O_RDWR: no blocking, reads its own writes.
     CHECK(mkfifo("/tmp/fifo", 0644) == 0);
     fd = open("/tmp/fifo", O_RDWR);
