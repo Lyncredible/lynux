@@ -59,6 +59,9 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
         v if v < 32 => exception(tf),
         v => kprintln!("unexpected interrupt {:#x}", v),
     }
+    if tf.from_user() {
+        crate::return_to_user(tf);
+    }
 }
 
 fn exception(tf: &mut TrapFrame) {

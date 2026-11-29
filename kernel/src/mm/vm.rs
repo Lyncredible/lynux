@@ -1,0 +1,445 @@
+//! User address spaces: VMAs, demand paging, copy-on-write.
+use super::frame::{self, PAGE_SIZE};
+use super::paging::{self, COW, NX, P, U, USER_TOP, W};
+use crate::errno::*;
+use crate::fs::Node;
+use crate::phys_to_virt;
+use crate::sync::SpinLock;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const PROT_EXEC: u32 = 4;
+pub const MAP_SHARED: u32 = 0x01;
+pub const MAP_PRIVATE: u32 = 0x02;
+pub const MAP_FIXED: u32 = 0x10;
+pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_GROWSDOWN: u32 = 0x100;
+pub const MAP_NORESERVE: u32 = 0x4000;
+pub const MAP_POPULATE: u32 = 0x8000;
+pub const MAP_STACK: u32 = 0x20000;
+pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+
+/// Software PTE bit: page belongs to a MAP_SHARED mapping.
+const SHARED: u64 = 1 << 10;
+
+pub const PAGE: u64 = PAGE_SIZE as u64;
+pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
+pub const STACK_SIZE: u64 = 8 << 20;
+pub const MMAP_TOP: u64 = 0x7fff_f000_0000 - (1 << 30);
+pub const MMAP_BOTTOM: u64 = 0x1_0000;
+
+pub fn page_down(x: u64) -> u64 {
+    x & !(PAGE - 1)
+}
+pub fn page_up(x: u64) -> u64 {
+    (x + PAGE - 1) & !(PAGE - 1)
+}
+
+#[derive(Clone)]
+pub struct Vma {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u32,
+    pub flags: u32,
+    pub file: Option<Arc<dyn Node>>,
+    /// File offset of `start`.
+    pub offset: u64,
+    /// Display name for /proc/self/maps ("[stack]", path...).
+    pub name: String,
+}
+
+impl Vma {
+    fn shared(&self) -> bool {
+        self.flags & MAP_SHARED != 0
+    }
+    fn pte_flags(&self, writable: bool) -> u64 {
+        let mut f = P | U;
+        if writable {
+            f |= W;
+        }
+        if self.prot & PROT_EXEC == 0 {
+            f |= NX;
+        }
+        if self.shared() {
+            f |= SHARED;
+        }
+        f
+    }
+}
+
+pub struct MmInner {
+    pub root: u64,
+    pub vmas: BTreeMap<u64, Vma>,
+    pub brk_start: u64,
+    pub brk: u64,
+    pub exe: Option<String>,
+    pub arg_start: u64,
+    pub arg_end: u64,
+    pub env_start: u64,
+    pub env_end: u64,
+}
+
+pub struct Mm {
+    pub inner: SpinLock<MmInner>,
+}
+
+impl Drop for Mm {
+    fn drop(&mut self) {
+        let m = self.inner.get_mut();
+        paging::for_each_present(m.root, 0, USER_TOP, &mut |_, e| {
+            frame::decref(*e & paging::ADDR_MASK);
+            *e = 0;
+        });
+        paging::free_root(m.root);
+    }
+}
+
+impl Mm {
+    pub fn new() -> KResult<Arc<Mm>> {
+        let root = paging::new_root().ok_or(ENOMEM)?;
+        Ok(Arc::new(Mm {
+            inner: SpinLock::new(MmInner {
+                root,
+                vmas: BTreeMap::new(),
+                brk_start: 0,
+                brk: 0,
+                exe: None,
+                arg_start: 0,
+                arg_end: 0,
+                env_start: 0,
+                env_end: 0,
+            }),
+        }))
+    }
+
+    pub fn root(&self) -> u64 {
+        self.inner.lock().root
+    }
+
+    /// Duplicate for fork: private writable pages become COW in both.
+    pub fn fork(&self) -> KResult<Arc<Mm>> {
+        let child = Mm::new()?;
+        {
+            let mut src = self.inner.lock();
+            let mut dst = child.inner.lock();
+            dst.vmas = src.vmas.clone();
+            dst.brk_start = src.brk_start;
+            dst.brk = src.brk;
+            dst.exe = src.exe.clone();
+            dst.arg_start = src.arg_start;
+            dst.arg_end = src.arg_end;
+            dst.env_start = src.env_start;
+            dst.env_end = src.env_end;
+            let droot = dst.root;
+            let mut oom = false;
+            paging::for_each_present(src.root, 0, USER_TOP, &mut |va, e| {
+                let pa = *e & paging::ADDR_MASK;
+                if *e & SHARED == 0 && *e & (W | COW) != 0 {
+                    *e = (*e & !W) | COW;
+                }
+                frame::incref(pa);
+                if !paging::map(droot, va, pa, *e & !paging::ADDR_MASK) {
+                    oom = true;
+                }
+            });
+            let _ = &mut src;
+            paging::flush_all();
+            if oom {
+                return Err(ENOMEM);
+            }
+        }
+        Ok(child)
+    }
+}
+
+impl MmInner {
+    pub fn find(&self, addr: u64) -> Option<&Vma> {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .map(|(_, v)| v)
+            .filter(|v| addr < v.end)
+    }
+
+    /// Split VMAs so that `addr` is a boundary.
+    fn split_at(&mut self, addr: u64) {
+        let Some((&s, v)) = self.vmas.range(..addr).next_back() else {
+            return;
+        };
+        if v.end <= addr {
+            return;
+        }
+        let mut hi = v.clone();
+        let lo = self.vmas.get_mut(&s).unwrap();
+        lo.end = addr;
+        if hi.file.is_some() {
+            hi.offset += addr - hi.start;
+        }
+        hi.start = addr;
+        self.vmas.insert(addr, hi);
+    }
+
+    /// Remove mappings in [start, end).
+    pub fn unmap(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+        let keys: Vec<u64> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
+        for k in keys {
+            self.vmas.remove(&k);
+        }
+        paging::for_each_present(self.root, start, end, &mut |va, e| {
+            frame::decref(*e & paging::ADDR_MASK);
+            *e = 0;
+            paging::invlpg(va);
+        });
+    }
+
+    fn range_free(&self, start: u64, end: u64) -> bool {
+        if let Some(v) = self.vmas.range(..end).next_back().map(|(_, v)| v) {
+            if v.end > start {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Find a free gap of `len` bytes, top-down below MMAP_TOP.
+    pub fn find_gap(&self, len: u64) -> Option<u64> {
+        let mut top = MMAP_TOP;
+        for (_, v) in self.vmas.range(..MMAP_TOP).rev() {
+            if v.end <= top && top - v.end >= len {
+                return Some(top - len);
+            }
+            top = top.min(v.start);
+        }
+        if top >= MMAP_BOTTOM + len {
+            Some(top - len)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, v: Vma) {
+        self.vmas.insert(v.start, v);
+    }
+
+    /// Create a mapping. Returns the address.
+    pub fn mmap(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        file: Option<Arc<dyn Node>>,
+        offset: u64,
+        name: String,
+    ) -> KResult<u64> {
+        let len = page_up(len);
+        if len == 0 || len > USER_TOP {
+            return Err(EINVAL);
+        }
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+        let start = if fixed {
+            if addr & (PAGE - 1) != 0 || addr + len > USER_TOP {
+                return Err(EINVAL);
+            }
+            if flags & MAP_FIXED_NOREPLACE != 0 && !self.range_free(addr, addr + len) {
+                return Err(EEXIST);
+            }
+            self.unmap(addr, addr + len);
+            addr
+        } else if addr != 0
+            && page_down(addr) + len <= MMAP_TOP
+            && self.range_free(page_down(addr), page_down(addr) + len)
+        {
+            page_down(addr)
+        } else {
+            self.find_gap(len).ok_or(ENOMEM)?
+        };
+        // Shared anonymous memory is backed by an unnamed tmpfs file.
+        let (file, offset) = match (file, flags & MAP_SHARED != 0) {
+            (None, true) => {
+                let n: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_anon_file();
+                n.truncate(len)?;
+                (Some(n), 0)
+            }
+            (f, _) => (f, offset),
+        };
+        self.insert(Vma {
+            start,
+            end: start + len,
+            prot,
+            flags,
+            file,
+            offset,
+            name,
+        });
+        if flags & MAP_POPULATE != 0 {
+            for a in (start..start + len).step_by(PAGE_SIZE) {
+                let _ = self.fault(a, false);
+            }
+        }
+        Ok(start)
+    }
+
+    pub fn mprotect(&mut self, start: u64, end: u64, prot: u32) -> KResult<()> {
+        // Every page in the range must be mapped.
+        let mut a = start;
+        while a < end {
+            let v = self.find(a).ok_or(ENOMEM)?;
+            a = v.end;
+        }
+        self.split_at(start);
+        self.split_at(end);
+        for (_, v) in self.vmas.range_mut(start..end) {
+            v.prot = prot;
+        }
+        let vmas = &self.vmas;
+        paging::for_each_present(self.root, start, end, &mut |va, e| {
+            let v = vmas.range(..=va).next_back().unwrap().1;
+            let old = *e;
+            let want_w = prot & PROT_WRITE != 0;
+            let (w, cow) = if v.shared() {
+                (want_w, false)
+            } else if want_w && old & W != 0 {
+                (true, false)
+            } else {
+                (false, old & (W | COW) != 0 || want_w)
+            };
+            let mut ne = (old & paging::ADDR_MASK) | v.pte_flags(w);
+            if cow {
+                ne |= COW;
+            }
+            if prot == 0 {
+                ne &= !U;
+            }
+            *e = ne;
+            paging::invlpg(va);
+        });
+        Ok(())
+    }
+
+    /// Handle a page fault at `addr`. Returns Err(EFAULT) for SIGSEGV.
+    pub fn fault(&mut self, addr: u64, write: bool) -> KResult<()> {
+        let page = page_down(addr);
+        let v = self.find(addr).ok_or(EFAULT)?.clone();
+        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
+            return Err(EFAULT);
+        }
+        let root = self.root;
+        if let Some(e) = paging::get_pte(root, page) {
+            if write && e & W == 0 {
+                if e & COW == 0 {
+                    return Err(EFAULT);
+                }
+                let old = e & paging::ADDR_MASK;
+                if frame::refcount(old) == 1 {
+                    paging::map(root, page, old, (e & !(paging::ADDR_MASK | COW)) | W);
+                } else {
+                    let n = frame::alloc().ok_or(ENOMEM)?;
+                    copy_page(n, old);
+                    paging::map(root, page, n, (e & !(paging::ADDR_MASK | COW)) | W);
+                    frame::decref(old);
+                }
+            }
+            paging::invlpg(page);
+            return Ok(());
+        }
+        let writable = v.prot & PROT_WRITE != 0;
+        match &v.file {
+            Some(f) => {
+                let idx = (v.offset + (page - v.start)) / PAGE;
+                let fp = f.get_page(idx).map_err(|_| EFAULT)?;
+                if v.shared() {
+                    frame::incref(fp);
+                    paging::map(root, page, fp, v.pte_flags(writable));
+                } else if write {
+                    let n = frame::alloc().ok_or(ENOMEM)?;
+                    copy_page(n, fp);
+                    paging::map(root, page, n, v.pte_flags(true));
+                } else {
+                    frame::incref(fp);
+                    let cow = if writable { COW } else { 0 };
+                    paging::map(root, page, fp, v.pte_flags(false) | cow);
+                }
+            }
+            None => {
+                let n = frame::alloc().ok_or(ENOMEM)?;
+                if !paging::map(root, page, n, v.pte_flags(writable)) {
+                    frame::decref(n);
+                    return Err(ENOMEM);
+                }
+            }
+        }
+        paging::invlpg(page);
+        Ok(())
+    }
+
+    /// Make [addr, addr+len) accessible from the kernel (faulting pages in).
+    pub fn prefault(&mut self, addr: u64, len: u64, write: bool) -> KResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(EFAULT)?;
+        if end > USER_TOP {
+            return Err(EFAULT);
+        }
+        let mut p = page_down(addr);
+        while p < end {
+            match paging::get_pte(self.root, p) {
+                Some(e) if !write || e & W != 0 => {
+                    if e & U == 0 {
+                        return Err(EFAULT);
+                    }
+                }
+                _ => self.fault(p, write)?,
+            }
+            p += PAGE;
+        }
+        Ok(())
+    }
+
+    pub fn set_brk(&mut self, new: u64) -> u64 {
+        if new < self.brk_start {
+            return self.brk;
+        }
+        let old_end = page_up(self.brk);
+        let new_end = page_up(new);
+        if new_end > old_end {
+            if !self.range_free(old_end, new_end) {
+                return self.brk;
+            }
+            // Extend (or create) the heap VMA.
+            let heap = self
+                .vmas
+                .range_mut(..old_end)
+                .next_back()
+                .map(|(_, v)| v)
+                .filter(|v| v.end == old_end && v.name == "[heap]");
+            match heap {
+                Some(v) => v.end = new_end,
+                None => self.insert(Vma {
+                    start: old_end,
+                    end: new_end,
+                    prot: PROT_READ | PROT_WRITE,
+                    flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                    file: None,
+                    offset: 0,
+                    name: "[heap]".into(),
+                }),
+            }
+        } else if new_end < old_end {
+            self.unmap(new_end, old_end);
+        }
+        self.brk = new;
+        new
+    }
+}
+
+fn copy_page(dst: u64, src: u64) {
+    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(src), phys_to_virt(dst), PAGE_SIZE) };
+}

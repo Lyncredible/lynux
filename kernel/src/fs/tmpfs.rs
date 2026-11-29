@@ -101,6 +101,11 @@ impl TmpNode {
         r
     }
 
+    /// An unlinked regular file (backing for shared anonymous memory, memfd).
+    pub fn new_anon_file() -> Arc<TmpNode> {
+        TmpNode::new(1, Kind::File, 0o600, 0, Weak::new())
+    }
+
     fn arc(&self) -> Arc<TmpNode> {
         self.me.upgrade().unwrap()
     }

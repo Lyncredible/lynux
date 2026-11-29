@@ -72,6 +72,10 @@ impl<T: ?Sized> SpinLock<T> {
         }
     }
 
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
     /// Force unlock (used by panic path only).
     pub unsafe fn force_unlock(&self) {
         self.locked.store(false, Ordering::Release);
@@ -93,5 +97,11 @@ impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         irq_restore(self.irq_was_enabled);
+    }
+}
+
+impl<T: Default> Default for SpinLock<T> {
+    fn default() -> Self {
+        SpinLock::new(T::default())
     }
 }

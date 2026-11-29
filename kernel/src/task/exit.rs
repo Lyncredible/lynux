@@ -1,0 +1,105 @@
+//! Thread and process exit.
+use super::signal::{self, SIGCHLD, SIGKILL};
+use super::wait::WaitQueue;
+use super::*;
+
+/// Woken when any vfork child execs or exits.
+pub static VFORK_WAIT: WaitQueue = WaitQueue::new();
+
+/// Terminate the whole thread group. `status` is a wait(2) status word.
+pub fn exit_group(status: i32) -> ! {
+    let t = current();
+    let p = t.process.clone();
+    if !p.group_exiting.swap(true, Ordering::Relaxed) {
+        p.exit_code.store(status, Ordering::Relaxed);
+    }
+    let others: Vec<Arc<Task>> = p
+        .threads
+        .lock()
+        .iter()
+        .filter(|x| x.tid != t.tid)
+        .cloned()
+        .collect();
+    for o in others {
+        signal::send_thread(&o, SIGKILL);
+    }
+    do_exit_thread()
+}
+
+pub fn release_vfork(t: &Task) {
+    if !t.vfork_done.swap(true, Ordering::Relaxed) {
+        VFORK_WAIT.wake_all();
+    }
+}
+
+/// Exit the current thread; the process exits with the last thread.
+pub fn do_exit_thread() -> ! {
+    let t = current();
+    let me = current_arc();
+    let p = t.process.clone();
+    let ctid = t.inner.lock().clear_child_tid;
+    if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
+        let _ = crate::uaccess::write::<u32>(ctid, 0);
+        crate::syscall::futex::wake(ctid, 1);
+    }
+    release_vfork(t);
+    // Close files now so pipe readers see EOF.
+    let files = core::mem::take(&mut t.inner.lock().files);
+    drop(files);
+    let last = {
+        let mut th = p.threads.lock();
+        th.retain(|x| x.tid != t.tid);
+        th.is_empty()
+    };
+    unregister_task(t.tid);
+    if last {
+        process_exit(&p);
+    }
+    drop(p);
+    let irq = crate::sync::irq_save();
+    me.set_state(State::Dead);
+    drop(me);
+    schedule();
+    crate::sync::irq_restore(irq);
+    unreachable!("dead task scheduled");
+}
+
+fn process_exit(p: &Arc<Process>) {
+    let status = p.exit_code.load(Ordering::Relaxed);
+    if p.pid == 1 {
+        crate::kprintln!("init exited with status {:#x}", status);
+        crate::qemu::exit(if status == 0 {
+            crate::qemu::EXIT_SUCCESS
+        } else {
+            crate::qemu::EXIT_FAILURE
+        });
+    }
+    crate::tty::process_exited(p);
+    // Reparent children to init.
+    let children = core::mem::take(&mut *p.children.lock());
+    if !children.is_empty() {
+        let init = find_process(1).expect("init missing");
+        for c in children.iter() {
+            *c.parent.lock() = Arc::downgrade(&init);
+        }
+        init.children.lock().extend(children);
+        init.child_wait.wake_all();
+    }
+    *p.zombie.lock() = Some(status);
+    let parent = p.parent();
+    if let Some(parent) = parent {
+        let a = parent.sig.lock().actions[SIGCHLD as usize];
+        if a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0 {
+            // Auto-reap.
+            parent.children.lock().retain(|c| c.pid != p.pid);
+            unregister_process(p.pid);
+            parent.child_wait.wake_all();
+        } else {
+            signal::notify_parent(p, SIGCHLD);
+        }
+    }
+}
+
+pub fn exit_status(code: i32) -> i32 {
+    (code & 0xff) << 8
+}

@@ -1,0 +1,139 @@
+//! Wait queues and timed sleeps.
+use super::{State, Task, current, current_arc, wake};
+use crate::errno::*;
+use crate::sync::{SpinLock, irq_restore, irq_save};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub struct WaitQueue {
+    waiters: SpinLock<Vec<Weak<Task>>>,
+}
+
+impl WaitQueue {
+    pub const fn new() -> WaitQueue {
+        WaitQueue {
+            waiters: SpinLock::new(Vec::new()),
+        }
+    }
+    fn add(&self, t: &Arc<Task>) {
+        self.waiters.lock().push(Arc::downgrade(t));
+    }
+    fn remove(&self, t: &Arc<Task>) {
+        self.waiters
+            .lock()
+            .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(t)));
+    }
+    pub fn wake_all(&self) {
+        let ws: Vec<Weak<Task>> = core::mem::take(&mut *self.waiters.lock());
+        for w in ws {
+            if let Some(t) = w.upgrade() {
+                wake(&t);
+            }
+        }
+    }
+}
+
+/// Woken whenever any pollable object changes state (poll/select re-check).
+pub static POLL_WAIT: WaitQueue = WaitQueue::new();
+
+pub fn poll_wake() {
+    POLL_WAIT.wake_all();
+}
+
+static TIMERS: SpinLock<BTreeMap<(u64, u64), Weak<Task>>> = SpinLock::new(BTreeMap::new());
+static TIMER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Wake tasks whose deadline passed (called from the timer interrupt).
+pub fn run_timers(now: u64) {
+    let mut expired = Vec::new();
+    {
+        let mut t = TIMERS.lock();
+        while let Some((&k, _)) = t.first_key_value() {
+            if k.0 > now {
+                break;
+            }
+            expired.push(t.remove(&k).unwrap());
+        }
+    }
+    for w in expired {
+        if let Some(t) = w.upgrade() {
+            wake(&t);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitError {
+    Interrupted,
+    TimedOut,
+}
+
+impl From<WaitError> for Errno {
+    fn from(e: WaitError) -> Errno {
+        match e {
+            WaitError::Interrupted => EINTR,
+            WaitError::TimedOut => ETIMEDOUT,
+        }
+    }
+}
+
+/// Sleep until `cond` returns Some, a signal arrives (if `interruptible`),
+/// or the monotonic `deadline` (ns) passes.
+pub fn wait_event<T>(
+    queues: &[&WaitQueue],
+    deadline: Option<u64>,
+    interruptible: bool,
+    mut cond: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    let me = current_arc();
+    loop {
+        let irq = irq_save();
+        if let Some(v) = cond() {
+            irq_restore(irq);
+            return Ok(v);
+        }
+        if interruptible && current().signal_pending() {
+            irq_restore(irq);
+            return Err(WaitError::Interrupted);
+        }
+        let now = crate::arch::time::monotonic_ns();
+        if deadline.is_some_and(|d| now >= d) {
+            irq_restore(irq);
+            return Err(WaitError::TimedOut);
+        }
+        for q in queues {
+            q.add(&me);
+        }
+        let tkey = deadline.map(|d| {
+            let k = (d, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
+            TIMERS.lock().insert(k, Arc::downgrade(&me));
+            k
+        });
+        me.set_state(if interruptible {
+            State::Interruptible
+        } else {
+            State::Uninterruptible
+        });
+        super::schedule();
+        if let Some(k) = tkey {
+            TIMERS.lock().remove(&k);
+        }
+        for q in queues {
+            q.remove(&me);
+        }
+        irq_restore(irq);
+    }
+}
+
+/// Sleep for `ns` nanoseconds (interruptible). Returns remaining ns if interrupted.
+pub fn sleep_ns(ns: u64) -> Result<(), u64> {
+    let deadline = crate::arch::time::monotonic_ns() + ns;
+    match wait_event::<()>(&[], Some(deadline), true, || None) {
+        Err(WaitError::Interrupted) => {
+            Err(deadline.saturating_sub(crate::arch::time::monotonic_ns()))
+        }
+        _ => Ok(()),
+    }
+}

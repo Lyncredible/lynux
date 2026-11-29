@@ -1,0 +1,181 @@
+//! Open files and per-process descriptor tables.
+use crate::errno::*;
+use crate::fs::Node;
+use crate::sync::SpinLock;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_ACCMODE: u32 = 3;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_NOCTTY: u32 = 0o400;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DSYNC: u32 = 0o10000;
+pub const O_ASYNC: u32 = 0o20000;
+pub const O_DIRECT: u32 = 0o40000;
+pub const O_LARGEFILE: u32 = 0o100000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_NOATIME: u32 = 0o1000000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+pub const O_TMPFILE: u32 = 0o20000000;
+
+pub struct File {
+    pub node: Arc<dyn Node>,
+    pub pos: SpinLock<u64>,
+    pub flags: AtomicU32,
+    /// Canonical path at open time ("" for anonymous objects).
+    pub path: String,
+    /// Directory iteration cursor: last name returned by getdents.
+    pub dir_cursor: SpinLock<Option<String>>,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        self.node.release();
+    }
+}
+
+impl File {
+    pub fn new(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
+        Arc::new(File {
+            node,
+            pos: SpinLock::new(0),
+            flags: AtomicU32::new(flags & !O_CLOEXEC),
+            path,
+            dir_cursor: SpinLock::new(None),
+        })
+    }
+    pub fn flags(&self) -> u32 {
+        self.flags.load(Ordering::Relaxed)
+    }
+    pub fn readable(&self) -> bool {
+        self.flags() & O_PATH == 0 && self.flags() & O_ACCMODE != O_WRONLY
+    }
+    pub fn writable(&self) -> bool {
+        self.flags() & O_PATH == 0 && self.flags() & O_ACCMODE != O_RDONLY
+    }
+    pub fn nonblock(&self) -> bool {
+        self.flags() & O_NONBLOCK != 0
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> KResult<usize> {
+        if !self.readable() {
+            return Err(EBADF);
+        }
+        if self.node.is_stream() {
+            return self.node.read_at(0, buf, self.nonblock());
+        }
+        let mut pos = self.pos.lock();
+        let n = self.node.read_at(*pos, buf, self.nonblock())?;
+        *pos += n as u64;
+        Ok(n)
+    }
+
+    pub fn write(&self, buf: &[u8]) -> KResult<usize> {
+        if !self.writable() {
+            return Err(EBADF);
+        }
+        if self.node.is_stream() {
+            return self.node.write_at(0, buf, self.nonblock());
+        }
+        let mut pos = self.pos.lock();
+        if self.flags() & O_APPEND != 0 {
+            *pos = self.node.stat().size;
+        }
+        let n = self.node.write_at(*pos, buf, self.nonblock())?;
+        *pos += n as u64;
+        Ok(n)
+    }
+}
+
+#[derive(Clone)]
+pub struct FdEntry {
+    pub file: Arc<File>,
+    pub cloexec: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct FdTable {
+    pub fds: Vec<Option<FdEntry>>,
+}
+
+pub const MAX_FDS: usize = 65536;
+
+impl FdTable {
+    pub fn get(&self, fd: i32) -> KResult<Arc<File>> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.fds
+            .get(fd as usize)
+            .and_then(|e| e.as_ref())
+            .map(|e| e.file.clone())
+            .ok_or(EBADF)
+    }
+
+    pub fn entry_mut(&mut self, fd: i32) -> KResult<&mut FdEntry> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.fds
+            .get_mut(fd as usize)
+            .and_then(|e| e.as_mut())
+            .ok_or(EBADF)
+    }
+
+    /// Lowest free descriptor >= `min`.
+    pub fn alloc(
+        &mut self,
+        file: Arc<File>,
+        cloexec: bool,
+        min: usize,
+        limit: usize,
+    ) -> KResult<i32> {
+        let mut i = min;
+        while i < self.fds.len() && self.fds[i].is_some() {
+            i += 1;
+        }
+        if i >= limit.min(MAX_FDS) {
+            return Err(EMFILE);
+        }
+        self.set(i as i32, file, cloexec);
+        Ok(i as i32)
+    }
+
+    pub fn set(&mut self, fd: i32, file: Arc<File>, cloexec: bool) -> Option<FdEntry> {
+        let i = fd as usize;
+        if self.fds.len() <= i {
+            self.fds.resize(i + 1, None);
+        }
+        self.fds[i].replace(FdEntry { file, cloexec })
+    }
+
+    pub fn close(&mut self, fd: i32) -> KResult<FdEntry> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.fds
+            .get_mut(fd as usize)
+            .and_then(|e| e.take())
+            .ok_or(EBADF)
+    }
+
+    pub fn close_on_exec(&mut self) -> Vec<FdEntry> {
+        let mut closed = Vec::new();
+        for e in self.fds.iter_mut() {
+            if e.as_ref().is_some_and(|e| e.cloexec) {
+                closed.push(e.take().unwrap());
+            }
+        }
+        closed
+    }
+}

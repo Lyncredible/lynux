@@ -1,0 +1,192 @@
+//! Signal syscalls.
+use crate::arch::TrapFrame;
+use crate::errno::*;
+use crate::task::signal::*;
+use crate::task::wait::{WaitError, wait_event};
+use crate::task::{current, current_arc, find_task};
+use crate::uaccess;
+
+pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> KResult<u64> {
+    if sig == 0 || sig > 64 || size != 8 {
+        return Err(EINVAL);
+    }
+    let p = &current().process;
+    let prev = p.sig.lock().actions[sig as usize];
+    if act != 0 {
+        if sig == SIGKILL || sig == SIGSTOP {
+            return Err(EINVAL);
+        }
+        let a: SigAction = uaccess::read(act)?;
+        p.sig.lock().actions[sig as usize] = SigAction {
+            mask: a.mask & !UNBLOCKABLE,
+            ..a
+        };
+        // Setting SIG_IGN discards pending instances.
+        if a.handler == SIG_IGN {
+            p.sig.lock().shared_pending &= !bit(sig);
+            for t in p.threads.lock().iter() {
+                t.inner.lock().pending &= !bit(sig);
+            }
+        }
+    }
+    if old != 0 {
+        uaccess::write(old, prev)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: u64) -> KResult<u64> {
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    let t = current();
+    let cur = t.inner.lock().sigmask;
+    if set != 0 {
+        let s: u64 = uaccess::read(set)?;
+        let n = match how {
+            0 => cur | s,
+            1 => cur & !s,
+            2 => s,
+            _ => return Err(EINVAL),
+        };
+        t.inner.lock().sigmask = n & !UNBLOCKABLE;
+    }
+    if old != 0 {
+        uaccess::write(old, cur)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_rt_sigreturn(tf: &mut TrapFrame) -> KResult<u64> {
+    if sigreturn(tf).is_err() {
+        crate::task::exit::exit_group(SIGSEGV as i32);
+    }
+    Ok(0)
+}
+
+pub fn sys_rt_sigpending(set: u64) -> KResult<u64> {
+    let t = current();
+    let p = t.inner.lock().pending | t.process.sig.lock().shared_pending;
+    uaccess::write(set, p)?;
+    Ok(0)
+}
+
+pub fn sys_rt_sigsuspend(set: u64, size: u64) -> KResult<u64> {
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    let m: u64 = uaccess::read(set)?;
+    let t = current();
+    {
+        let mut i = t.inner.lock();
+        i.saved_mask = Some(i.sigmask);
+        i.sigmask = m & !UNBLOCKABLE;
+    }
+    let _ = wait_event::<()>(&[], None, true, || None);
+    Err(EINTR)
+}
+
+pub fn sys_pause() -> KResult<u64> {
+    let _ = wait_event::<()>(&[], None, true, || None);
+    Err(EINTR)
+}
+
+pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u64> {
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    let want: u64 = uaccess::read(set)?;
+    let deadline = if ts != 0 {
+        let s: i64 = uaccess::read(ts)?;
+        let ns: i64 = uaccess::read(ts + 8)?;
+        Some(crate::arch::time::monotonic_ns() + s as u64 * 1_000_000_000 + ns as u64)
+    } else {
+        None
+    };
+    let t = current();
+    let take = || -> Option<u32> {
+        let mut i = t.inner.lock();
+        let mut s = t.process.sig.lock();
+        let avail = (i.pending | s.shared_pending) & want;
+        if avail == 0 {
+            return None;
+        }
+        let sig = avail.trailing_zeros() + 1;
+        i.pending &= !bit(sig);
+        s.shared_pending &= !bit(sig);
+        Some(sig)
+    };
+    // Temporarily unblock nothing: signals in `want` are normally blocked.
+    let r = wait_event(&[], deadline, false, || {
+        if let Some(s) = take() {
+            return Some(Ok(s));
+        }
+        if t.signal_pending() {
+            return Some(Err(EINTR));
+        }
+        None
+    });
+    let sig = match r {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e),
+        Err(WaitError::TimedOut) => return Err(EAGAIN),
+        Err(_) => return Err(EINTR),
+    };
+    if info != 0 {
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        uaccess::write_bytes(info, &b)?;
+    }
+    Ok(sig as u64)
+}
+
+pub fn sys_sigaltstack(ss: u64, old: u64) -> KResult<u64> {
+    let t = current();
+    let cur = t.inner.lock().altstack;
+    if old != 0 {
+        let rsp = t.trap_frame().rsp;
+        let on = cur.size != 0 && rsp >= cur.sp && rsp < cur.sp + cur.size;
+        let flags = if cur.size == 0 {
+            2
+        } else if on {
+            1
+        } else {
+            0
+        };
+        uaccess::write::<u64>(old, cur.sp)?;
+        uaccess::write::<i32>(old + 8, flags)?;
+        uaccess::write::<u64>(old + 16, cur.size)?;
+    }
+    if ss != 0 {
+        let sp: u64 = uaccess::read(ss)?;
+        let flags: i32 = uaccess::read(ss + 8)?;
+        let size: u64 = uaccess::read(ss + 16)?;
+        let n = if flags & 2 != 0 {
+            AltStack::default()
+        } else {
+            AltStack { sp, flags, size }
+        };
+        t.inner.lock().altstack = n;
+    }
+    Ok(0)
+}
+
+pub fn sys_kill(pid: i32, sig: u32) -> KResult<u64> {
+    kill_pid(pid, sig)?;
+    Ok(0)
+}
+
+pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
+    let t = find_task(tid as u32).ok_or(ESRCH)?;
+    if tgid > 0 && t.pid() != tgid as u32 {
+        return Err(ESRCH);
+    }
+    if sig > 64 {
+        return Err(EINVAL);
+    }
+    if sig != 0 {
+        send_thread(&t, sig);
+    }
+    let _ = current_arc;
+    Ok(0)
+}

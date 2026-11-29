@@ -45,3 +45,10 @@ pub fn open(rdev: u64, _flags: u32) -> KResult<Arc<dyn Node>> {
         _ => Err(ENXIO),
     }
 }
+
+use crate::task::Process;
+
+pub fn serial_input(_b: u8) {}
+pub fn process_exited(_p: &Arc<Process>) {}
+pub fn process_forked(_parent: &Arc<Process>, _child: &Arc<Process>) {}
+pub fn session_created(_p: &Arc<Process>) {}

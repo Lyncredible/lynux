@@ -16,7 +16,10 @@ pub mod arch;
 pub mod console;
 pub mod dev;
 pub mod errno;
+pub mod exec;
+pub mod fd;
 pub mod fs;
+pub mod init;
 pub mod ktest;
 pub mod mm;
 pub mod pipe;
@@ -24,8 +27,11 @@ pub mod pvh;
 pub mod qemu;
 pub mod serial;
 pub mod sync;
+pub mod syscall;
+pub mod task;
 pub mod trap;
 pub mod tty;
+pub mod uaccess;
 
 /// Base of the direct map of physical memory.
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
@@ -128,31 +134,122 @@ fn init_rootfs(boot: &BootInfo) {
 }
 
 /// Called on every timer interrupt.
-pub fn timer_tick(_tf: &mut arch::TrapFrame) {}
+pub fn timer_tick(tf: &mut arch::TrapFrame) {
+    let ticks = arch::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    if task::has_current() {
+        task::tick(ticks);
+        task::itimer::tick(arch::time::monotonic_ns());
+    }
+    let _ = tf;
+}
 
 /// Called for each byte received on COM1.
-pub fn serial_rx(_b: u8) {}
+pub fn serial_rx(b: u8) {
+    tty::serial_input(b);
+}
 
-/// User-mode exception; returns true if handled.
-pub fn user_exception(_tf: &mut arch::TrapFrame) -> bool {
-    false
+/// Deliver signals and honor preemption before returning to user mode.
+pub fn return_to_user(tf: &mut arch::TrapFrame) {
+    loop {
+        if task::NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) {
+            task::schedule();
+        }
+        task::signal::handle_signals(tf);
+        if !task::NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+    }
+}
+
+/// User-mode exception; returns true if handled (possibly by queueing a signal).
+pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
+    use task::signal::*;
+    let t = task::current_arc();
+    if tf.vector == 14 {
+        let addr = arch::read_cr2();
+        let write = tf.error & 2 != 0;
+        let mm = t.mm();
+        let r = mm.inner.lock().fault(addr, write);
+        match r {
+            Ok(()) => return true,
+            Err(errno::ENOMEM) => {
+                kprintln!("lynux: out of memory, killing pid {}", t.pid());
+                task::exit::exit_group(SIGKILL as i32);
+            }
+            Err(_) => {}
+        }
+        if syscall_trace_faults() {
+            kprintln!(
+                "[{}] SIGSEGV at {:#x} rip={:#x} err={:#x}",
+                t.tid,
+                addr,
+                tf.rip,
+                tf.error
+            );
+        }
+    }
+    let sig = match tf.vector {
+        0 | 16 | 19 => SIGFPE,
+        1 | 3 => SIGTRAP,
+        6 => SIGILL,
+        17 => SIGBUS,
+        _ => SIGSEGV,
+    };
+    force_signal(&t, sig);
+    true
+}
+
+fn syscall_trace_faults() -> bool {
+    syscall::tracing()
+}
+
+/// Synchronous signal: cannot be blocked or ignored.
+fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32) {
+    use task::signal::*;
+    {
+        let mut s = t.process.sig.lock();
+        let a = &mut s.actions[sig as usize];
+        if a.handler == SIG_IGN {
+            a.handler = SIG_DFL;
+        }
+    }
+    let mut i = t.inner.lock();
+    if i.sigmask & bit(sig) != 0 {
+        i.sigmask &= !bit(sig);
+        t.process.sig.lock().actions[sig as usize].handler = SIG_DFL;
+    }
+    i.pending |= bit(sig);
 }
 
 /// Kernel-mode page fault (e.g. on user memory access); returns true if fixed up.
-pub fn kernel_page_fault(_tf: &mut arch::TrapFrame, _addr: u64) -> bool {
-    false
+pub fn kernel_page_fault(tf: &mut arch::TrapFrame, addr: u64) -> bool {
+    if addr >= mm::paging::USER_TOP || !task::has_current() {
+        return false;
+    }
+    let mm = task::current().mm();
+    let Some(mut g) = mm.inner.try_lock() else {
+        return false;
+    };
+    let _ = tf;
+    g.fault(addr, tf.error & 2 != 0).is_ok()
 }
 
 fn main(boot: BootInfo) -> ! {
+    syscall::init();
     arch::enable_interrupts();
     init_rootfs(&boot);
     for arg in boot.cmdline.split(' ') {
         if let Some(t) = arg.strip_prefix("test=") {
             ktest::run(t);
         }
+        if arg == "strace" {
+            syscall::set_trace(true);
+        }
     }
-    kprintln!("nothing to do; halting");
-    arch::halt_forever()
+    init::setup_dev();
+    task::init_idle();
+    init::start(boot.cmdline);
+    task::idle_loop()
 }
 
 #[panic_handler]
