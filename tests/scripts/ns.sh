@@ -85,4 +85,21 @@ kill -KILL $child
 wait $pid || true
 [ ! -d /proc/$child ]
 echo "pidns ok"
+# Network namespaces: an HTTP server outside on 127.0.0.1:8000, another on
+# the same port inside a new namespace (as root, and as uid 1000 owning its
+# user namespace); each curl reaches only its own.
+mkdir -p /tmp/web/outer /tmp/web/inner && echo outer > /tmp/web/outer/who && echo inner > /tmp/web/inner/who
+chmod -R a+rX /tmp/web
+(cd /tmp/web/outer && exec python3 -m http.server -b 127.0.0.1 8000 >/dev/null 2>&1) &
+web=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    curl -s http://127.0.0.1:8000/who >/dev/null && break
+    sleep 0.3
+done
+unshare -n python3 /tests/netns.py /tmp/web/inner
+$U unshare -rn python3 /tests/netns.py /tmp/web/inner
+[ "$(curl -s http://127.0.0.1:8000/who)" = outer ]
+[ "$(readlink /proc/self/ns/net)" != "$(unshare -n readlink /proc/self/ns/net)" ]
+kill $web
+echo "netns ok"
 echo "TEST PASS ns-tools"

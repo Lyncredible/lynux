@@ -1360,6 +1360,10 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             uaccess::write::<i32>(arg, f.node.stat().size.saturating_sub(pos) as i32)?;
             Ok(0)
         }
+        c if crate::net::iface::is_ifreq(c) => match f.node.as_socket() {
+            Some(s) => crate::net::iface::ioctl(&s.netns(), cmd, arg),
+            None => f.node.ioctl(cmd, arg),
+        },
         _ => f.node.ioctl(cmd, arg),
     }
 }

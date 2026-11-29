@@ -1,5 +1,5 @@
 //! BSD socket objects: AF_INET/AF_INET6 TCP/UDP over smoltcp.
-use super::{NET_WQ, Stack, ephemeral_port, with};
+use super::{NET_WQ, NetNs, Stack, ephemeral_port};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -153,6 +153,8 @@ pub struct Ancillary {
 
 /// Operations shared by all socket families.
 pub trait SocketOps: Send + Sync {
+    /// The network namespace the socket belongs to.
+    fn netns(&self) -> Arc<NetNs>;
     fn sendmsg(
         &self,
         buf: &[u8],
@@ -212,7 +214,7 @@ const REUSEPORT: u8 = 2;
 
 /// A local endpoint claimed by bind/autobind/listen.
 #[derive(Clone, Copy)]
-struct Claim {
+pub(crate) struct Claim {
     stream: bool,
     addr: Option<IpAddress>, // None = INADDR_ANY / in6addr_any
     port: u16,
@@ -220,8 +222,6 @@ struct Claim {
     listening: bool,
     ino: u64,
 }
-
-static PORTS: SpinLock<Vec<Claim>> = SpinLock::new(Vec::new());
 
 /// Whether claim `n` may coexist with existing claim `e` on the same port (socket(7)):
 /// SO_REUSEPORT on both always; for TCP, SO_REUSEADDR on both unless `e` listens;
@@ -244,8 +244,15 @@ fn clashes(t: &[Claim], n: &Claim) -> bool {
 }
 
 /// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on conflict.
-fn reserve(stream: bool, addr: Option<IpAddress>, port: u16, reuse: u8, ino: u64) -> KResult<u16> {
-    let mut t = PORTS.lock();
+fn reserve(
+    ns: &NetNs,
+    stream: bool,
+    addr: Option<IpAddress>,
+    port: u16,
+    reuse: u8,
+    ino: u64,
+) -> KResult<u16> {
+    let mut t = ns.ports.lock();
     let mut c = Claim {
         stream,
         addr,
@@ -277,8 +284,8 @@ fn reserve(stream: bool, addr: Option<IpAddress>, port: u16, reuse: u8, ino: u64
 
 /// Mark a TCP socket's claim as listening; EADDRINUSE if another socket on the
 /// endpoint listens (or is bound) without SO_REUSEPORT on both.
-fn claim_listen(ino: u64) -> KResult<()> {
-    let mut t = PORTS.lock();
+fn claim_listen(ns: &NetNs, ino: u64) -> KResult<()> {
+    let mut t = ns.ports.lock();
     let i = t.iter().position(|e| e.ino == ino).ok_or(EINVAL)?;
     let n = Claim {
         listening: true,
@@ -291,8 +298,8 @@ fn claim_listen(ino: u64) -> KResult<()> {
     Ok(())
 }
 
-fn release(ino: u64) {
-    PORTS.lock().retain(|e| e.ino != ino);
+fn release(ns: &NetNs, ino: u64) {
+    ns.ports.lock().retain(|e| e.ino != ino);
 }
 
 pub(super) fn deadline(timeo: u64) -> Option<u64> {
@@ -363,15 +370,23 @@ pub struct InetSocket {
     v6: bool,
     st: SpinLock<St>,
     ino: u64,
+    /// The network namespace it was created in.
+    ns: Arc<NetNs>,
 }
 
 impl InetSocket {
+    /// A socket in the caller's network namespace.
     pub fn new(stream: bool, v6: bool) -> Arc<InetSocket> {
+        Self::new_in(super::current(), stream, v6)
+    }
+
+    fn new_in(ns: Arc<NetNs>, stream: bool, v6: bool) -> Arc<InetSocket> {
         Arc::new(InetSocket {
             stream,
             v6,
             st: SpinLock::new(St::default()),
             ino: crate::fs::procfs_ino(),
+            ns,
         })
     }
 
@@ -431,7 +446,7 @@ impl InetSocket {
             return Ok(h);
         }
         if st.port == 0 {
-            st.port = reserve(false, st.bound, 0, st.reuse, self.ino)?;
+            st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
         let ep = IpListenEndpoint {
@@ -456,7 +471,7 @@ impl InetSocket {
         let mut done = 0;
         let dl = deadline(timeo);
         let r = wait(dl, || {
-            with(|s| {
+            self.ns.with(|s| {
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 if t.can_recv() {
                     let r = if peek {
@@ -492,17 +507,18 @@ impl InetSocket {
         if self.st.lock().connecting && !nonblock {
             // Wait for a pending nonblocking connect to finish.
             wait(None, || {
-                with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
-                    tcp::State::SynSent | tcp::State::SynReceived => None,
-                    _ => Some(Ok(())),
-                })
+                self.ns
+                    .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
+                        tcp::State::SynSent | tcp::State::SynReceived => None,
+                        _ => Some(Ok(())),
+                    })
             })?;
         }
         let mut done = 0;
         let dl = deadline(timeo);
         while done < buf.len() {
             let r = wait(dl, || {
-                with(|s| {
+                self.ns.with(|s| {
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
                     if !t.may_send() {
                         if matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived) {
@@ -538,12 +554,13 @@ impl InetSocket {
 }
 
 impl SocketOps for InetSocket {
+    fn netns(&self) -> Arc<NetNs> {
+        self.ns.clone()
+    }
+
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let (ip, port) = self.ip_of(addr)?;
-        let local = match ip {
-            IpAddress::Ipv4(a) => a == super::LOCAL_IP || a.is_loopback(),
-            IpAddress::Ipv6(a) => a.is_loopback(),
-        };
+        let local = self.ns.is_local(ip);
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
@@ -552,11 +569,11 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         let bound = (!ip.is_unspecified()).then_some(ip);
-        st.port = reserve(self.stream, bound, port, st.reuse, self.ino)?;
+        st.port = reserve(&self.ns, self.stream, bound, port, st.reuse, self.ino)?;
         st.bound = bound;
         if !self.stream {
             // Receive from now on, as Linux does once bound.
-            with(|s| self.udp_handle(s, &mut st))?;
+            self.ns.with(|s| self.udp_handle(s, &mut st))?;
         }
         Ok(())
     }
@@ -584,7 +601,7 @@ impl SocketOps for InetSocket {
             }
             let remote = dest_ep(ip, port);
             if st.port == 0 {
-                st.port = reserve(true, st.bound, 0, st.reuse, self.ino)?;
+                st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
             }
             let (nodelay, local) = (
                 st.nodelay,
@@ -593,10 +610,16 @@ impl SocketOps for InetSocket {
                     port: st.port,
                 },
             );
-            let h = with(|s| -> KResult<SocketHandle> {
+            if !self.ns.routable(remote.addr) {
+                return Err(ENETUNREACH);
+            }
+            let h = self.ns.with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(nodelay);
                 t.connect(s.iface.context(), remote, local)
-                    .map_err(|_| EINVAL)?;
+                    .map_err(|e| match e {
+                        tcp::ConnectError::Unaddressable => ENETUNREACH,
+                        _ => EINVAL,
+                    })?;
                 Ok(s.sockets.add(t))
             })?;
             st.handle = Some(h);
@@ -608,11 +631,12 @@ impl SocketOps for InetSocket {
             return Err(EINPROGRESS);
         }
         let r = wait(None, || {
-            with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
-                tcp::State::SynSent | tcp::State::SynReceived => None,
-                tcp::State::Closed => Some(Err(ECONNREFUSED)),
-                _ => Some(Ok(())),
-            })
+            self.ns
+                .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
+                    tcp::State::SynSent | tcp::State::SynReceived => None,
+                    tcp::State::Closed => Some(Err(ECONNREFUSED)),
+                    _ => Some(Ok(())),
+                })
         });
         match r {
             Err(ERESTARTSYS) => Err(EINTR), // connect continues in the background
@@ -632,10 +656,10 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         if st.port == 0 {
-            st.port = reserve(true, None, 0, st.reuse, self.ino)?;
+            st.port = reserve(&self.ns, true, None, 0, st.reuse, self.ino)?;
         }
         if !st.listening {
-            claim_listen(self.ino)?;
+            claim_listen(&self.ns, self.ino)?;
         }
         let max = backlog.min(128);
         let ep = IpListenEndpoint {
@@ -644,7 +668,7 @@ impl SocketOps for InetSocket {
         };
         let nodelay = st.nodelay;
         let ino = self.ino;
-        with(|s| -> KResult<()> {
+        self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.max = max; // listen() again just changes the backlog
             } else {
@@ -678,7 +702,7 @@ impl SocketOps for InetSocket {
         };
         let ino = self.ino;
         let h = wait(None, || {
-            let found = with(|s| {
+            let found = self.ns.with(|s| {
                 let q = s.listen_q.get_mut(&ino)?;
                 let i = q
                     .handles
@@ -694,8 +718,10 @@ impl SocketOps for InetSocket {
                 None => None,
             }
         })?;
-        let remote = with(|s| s.sockets.get::<tcp::Socket>(h).remote_endpoint());
-        let c = InetSocket::new(true, self.v6);
+        let remote = self
+            .ns
+            .with(|s| s.sockets.get::<tcp::Socket>(h).remote_endpoint());
+        let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
         {
             let mut st = c.st.lock();
             st.handle = Some(h);
@@ -731,7 +757,7 @@ impl SocketOps for InetSocket {
         let timeo = self.st.lock().sndtimeo;
         wait(deadline(timeo), || {
             let mut st = self.st.lock();
-            with(|s| {
+            self.ns.with(|s| {
                 let h = match self.udp_handle(s, &mut st) {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
@@ -768,7 +794,7 @@ impl SocketOps for InetSocket {
         wait(deadline(timeo), || {
             let mut st = self.st.lock();
             let remote = st.remote;
-            with(|s| {
+            self.ns.with(|s| {
                 let h = match self.udp_handle(s, &mut st) {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
@@ -810,7 +836,8 @@ impl SocketOps for InetSocket {
             st.shut_rd = true;
         }
         if self.stream && (how == 1 || how == 2) {
-            with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
+            self.ns
+                .with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
         }
         Ok(())
     }
@@ -819,7 +846,7 @@ impl SocketOps for InetSocket {
         let st = self.st.lock();
         let unspec = st.bound.unwrap_or(self.any());
         let ip = match (st.handle, st.remote) {
-            (Some(h), _) if self.stream && !st.listening => with(|s| {
+            (Some(h), _) if self.stream && !st.listening => self.ns.with(|s| {
                 s.sockets
                     .get::<tcp::Socket>(h)
                     .local_endpoint()
@@ -845,7 +872,7 @@ impl SocketOps for InetSocket {
         let st = self.st.lock();
         if self.stream && (st.handle.is_none() || st.connecting) {
             if let Some(h) = st.handle {
-                let est = with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
+                let est = self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
                 if est {
                     return st.remote.map(|e| self.ep_addr(e)).ok_or(ENOTCONN);
                 }
@@ -867,7 +894,7 @@ impl SocketOps for InetSocket {
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
                 if let (true, Some(h)) = (self.stream, st.handle) {
-                    with(|s| {
+                    self.ns.with(|s| {
                         s.sockets
                             .get_mut::<tcp::Socket>(h)
                             .set_nagle_enabled(iv == 0)
@@ -899,7 +926,7 @@ impl SocketOps for InetSocket {
             (SOL_SOCKET, SO_ERROR) => {
                 if st.connecting {
                     if let Some(h) = st.handle {
-                        match with(|s| s.sockets.get::<tcp::Socket>(h).state()) {
+                        match self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).state()) {
                             tcp::State::SynSent | tcp::State::SynReceived => {}
                             tcp::State::Closed => {
                                 st.connecting = false;
@@ -947,7 +974,7 @@ impl Node for InetSocket {
         let mut st = self.st.lock();
         if st.listening {
             let ino = self.ino;
-            let ready = with(|s| {
+            let ready = self.ns.with(|s| {
                 s.listen_q.get(&ino).is_some_and(|q| {
                     q.handles
                         .iter()
@@ -964,13 +991,13 @@ impl Node for InetSocket {
             };
         };
         if !self.stream {
-            return with(|s| {
+            return self.ns.with(|s| {
                 let u = s.sockets.get::<udp::Socket>(h);
                 (if u.can_recv() { POLLIN } else { 0 }) | if u.can_send() { POLLOUT } else { 0 }
             });
         }
         let shut_rd = st.shut_rd;
-        let (state, can_recv, may_recv, can_send) = with(|s| {
+        let (state, can_recv, may_recv, can_send) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.state(), t.can_recv(), t.may_recv(), t.can_send())
         });
@@ -1010,7 +1037,7 @@ impl Node for InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        release(self.ino);
+        release(&self.ns, self.ino);
         let st = self.st.get_mut();
         let listening = st.listening;
         let h = st.handle.take();
@@ -1019,7 +1046,7 @@ impl Drop for InetSocket {
             return;
         }
         let ino = self.ino;
-        with(|s| {
+        self.ns.with(|s| {
             if let Some(q) = s.listen_q.remove(&ino) {
                 for b in q.handles {
                     s.sockets.remove(b);

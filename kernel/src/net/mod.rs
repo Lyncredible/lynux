@@ -1,4 +1,8 @@
-//! Networking: virtio-net + smoltcp, polled from the timer tick.
+//! Networking: virtio-net + smoltcp, polled from the timer tick. Each
+//! network namespace has its own stack, ports and interfaces: the initial
+//! one has `lo` and `eth0` (the NIC); a new one only `lo`, down and without
+//! addresses until brought up (SIOCSIFFLAGS), as Linux.
+pub mod iface;
 pub mod socket;
 pub mod unix;
 pub mod virtio;
@@ -45,11 +49,200 @@ impl ListenQ {
     }
 }
 
-pub static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
 /// Woken whenever socket state may have changed.
 pub static NET_WQ: WaitQueue = WaitQueue::new();
 static UP: AtomicBool = AtomicBool::new(false);
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub const IFF_UP: u16 = 1;
+pub const IFF_LOOPBACK: u16 = 8;
+pub const IFF_RUNNING: u16 = 0x40;
+pub const IFF_BROADCAST: u16 = 2;
+pub const IFF_MULTICAST: u16 = 0x1000;
+
+/// A network interface. Every interface of a namespace shares its stack;
+/// an interface's addresses are on the stack while it is up.
+#[derive(Clone)]
+pub struct Link {
+    pub name: &'static str,
+    pub index: u32,
+    pub up: bool,
+    pub flags: u16,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    pub addrs: Vec<IpCidr>,
+}
+
+pub struct NetNs {
+    pub id: u64,
+    /// The user namespace whose CAP_NET_ADMIN governs it.
+    pub owner: alloc::sync::Arc<crate::userns::UserNs>,
+    stack: SpinLock<Stack>,
+    pub(crate) ports: SpinLock<Vec<socket::Claim>>,
+    pub links: SpinLock<Vec<Link>>,
+}
+
+static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
+/// Every namespace, for the timer poll. Strong references, so none is freed
+/// in the interrupt; ones only this list holds go when another is made.
+static ALL: SpinLock<Vec<alloc::sync::Arc<NetNs>>> = SpinLock::new(Vec::new());
+
+fn lo_link(up: bool) -> Link {
+    Link {
+        name: "lo",
+        index: 1,
+        up,
+        flags: IFF_LOOPBACK | if up { IFF_UP | IFF_RUNNING } else { 0 },
+        mac: [0; 6],
+        mtu: 65536,
+        addrs: alloc::vec![
+            IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8),
+            IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128),
+        ],
+    }
+}
+
+fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
+    let mut seed = [0u8; 8];
+    crate::dev::fill_random(&mut seed);
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac)));
+    cfg.random_seed = u64::from_le_bytes(seed);
+    let iface = Interface::new(cfg, &mut dev, now());
+    Stack {
+        iface,
+        dev,
+        sockets: SocketSet::new(Vec::new()),
+        orphans: Vec::new(),
+        listen_q: alloc::collections::BTreeMap::new(),
+    }
+}
+
+impl NetNs {
+    fn new(
+        id: u64,
+        owner: alloc::sync::Arc<crate::userns::UserNs>,
+        dev: virtio::VirtioNet,
+        links: Vec<Link>,
+    ) -> alloc::sync::Arc<NetNs> {
+        let n = alloc::sync::Arc::new(NetNs {
+            id,
+            owner,
+            stack: SpinLock::new(new_stack(dev)),
+            ports: SpinLock::new(Vec::new()),
+            links: SpinLock::new(links),
+        });
+        n.sync_addrs();
+        let old: Vec<_> = {
+            let mut all = ALL.lock();
+            let (keep, old) = core::mem::take(&mut *all)
+                .into_iter()
+                .partition(|x| alloc::sync::Arc::strong_count(x) > 1);
+            *all = keep;
+            all.push(n.clone());
+            old
+        };
+        drop(old);
+        n
+    }
+
+    /// A new namespace: `lo` only, down.
+    pub fn create(owner: alloc::sync::Arc<crate::userns::UserNs>) -> alloc::sync::Arc<NetNs> {
+        Self::new(
+            crate::ns::new_id(),
+            owner,
+            virtio::VirtioNet::loopback(),
+            alloc::vec![lo_link(false)],
+        )
+    }
+
+    /// Put the addresses of up interfaces on the stack.
+    fn sync_addrs(&self) {
+        let links = self.links.lock().clone();
+        self.with(|s| {
+            s.iface.update_ip_addrs(|a| {
+                a.clear();
+                for l in links.iter().filter(|l| l.up) {
+                    for c in &l.addrs {
+                        let _ = a.push(*c);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Bring an interface up or down (SIOCSIFFLAGS).
+    pub fn set_up(&self, index: u32, up: bool) {
+        {
+            let mut links = self.links.lock();
+            let Some(l) = links.iter_mut().find(|l| l.index == index) else {
+                return;
+            };
+            l.up = up;
+            if up {
+                l.flags |= IFF_UP | IFF_RUNNING;
+            } else {
+                l.flags &= !(IFF_UP | IFF_RUNNING);
+            }
+        }
+        self.sync_addrs();
+    }
+
+    /// Whether `ip` may be bound: an address of this namespace, or any of
+    /// 127/8 (bindable even while lo is down, as Linux).
+    pub fn is_local(&self, ip: smoltcp::wire::IpAddress) -> bool {
+        match ip {
+            smoltcp::wire::IpAddress::Ipv4(a) if a.is_loopback() => true,
+            _ => self.with(|s| s.iface.has_ip_addr(ip)),
+        }
+    }
+
+    /// Whether there is a route to `ip`: an up interface's address or
+    /// subnet, or the default route (with its interface up).
+    pub fn routable(&self, ip: smoltcp::wire::IpAddress) -> bool {
+        let links = self.links.lock().clone();
+        let up = links.iter().filter(|l| l.up);
+        if up
+            .clone()
+            .any(|l| l.addrs.iter().any(|c| c.contains_addr(&ip)))
+        {
+            return true;
+        }
+        let v4 = matches!(ip, smoltcp::wire::IpAddress::Ipv4(_));
+        v4 && links.iter().any(|l| l.up && l.index != 1)
+            && self.with(|s| {
+                let mut any = false;
+                s.iface.routes_mut().update(|r| any = !r.is_empty());
+                any
+            })
+    }
+
+    /// Run `f` on the stack, then push any resulting packets out.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Stack) -> R) -> R {
+        let (r, changed) = {
+            let mut s = self.stack.lock();
+            let r = f(&mut s);
+            (r, s.poll())
+        };
+        if changed {
+            wake();
+        }
+        r
+    }
+}
+
+/// The initial network namespace.
+pub fn init_ns() -> alloc::sync::Arc<NetNs> {
+    INIT.lock().clone().expect("network not initialized")
+}
+
+/// The caller's network namespace.
+pub fn current() -> alloc::sync::Arc<NetNs> {
+    if crate::task::has_current() {
+        crate::task::current().process.ns.lock().net.clone()
+    } else {
+        init_ns()
+    }
+}
 
 pub const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
@@ -76,32 +269,40 @@ pub fn ephemeral_port() -> u16 {
 }
 
 pub fn init() {
-    let Some(mut dev) = virtio::VirtioNet::probe() else {
+    let owner = crate::userns::init();
+    let Some(dev) = virtio::VirtioNet::probe() else {
         crate::kprintln!("net: no virtio-net device");
+        *INIT.lock() = Some(NetNs::new(
+            crate::ns::INIT_NET_ID,
+            owner,
+            virtio::VirtioNet::loopback(),
+            alloc::vec![lo_link(true)],
+        ));
+        UP.store(true, Ordering::Release);
         return;
     };
-    let mut seed = [0u8; 8];
-    crate::dev::fill_random(&mut seed);
-    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac)));
-    cfg.random_seed = u64::from_le_bytes(seed);
-    let mut iface = Interface::new(cfg, &mut dev, now());
-    iface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
-        a.push(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8)).unwrap();
-        a.push(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128))
+    let eth0 = Link {
+        name: "eth0",
+        index: 2,
+        up: true,
+        flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST,
+        mac: dev.mac,
+        mtu: 1500,
+        addrs: alloc::vec![IpCidr::new(LOCAL_IP.into(), 24)],
+    };
+    let n = NetNs::new(
+        crate::ns::INIT_NET_ID,
+        owner,
+        dev,
+        alloc::vec![lo_link(true), eth0],
+    );
+    n.with(|s| {
+        s.iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 2, 2))
             .unwrap();
     });
-    iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Addr::new(10, 0, 2, 2))
-        .unwrap();
-    *STACK.lock() = Some(Stack {
-        iface,
-        dev,
-        sockets: SocketSet::new(Vec::new()),
-        orphans: Vec::new(),
-        listen_q: alloc::collections::BTreeMap::new(),
-    });
+    *INIT.lock() = Some(n);
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
 }
@@ -177,24 +378,6 @@ impl Stack {
     }
 }
 
-/// Run `f` on the stack, then push any resulting packets out.
-pub fn with<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
-    let (r, changed) = {
-        let mut g = STACK.lock();
-        let s = g.as_mut().expect("network not initialized");
-        let r = f(s);
-        (r, s.poll())
-    };
-    if changed {
-        wake();
-    }
-    r
-}
-
-pub fn orphan(h: SocketHandle) {
-    with(|s| s.orphans.push(h));
-}
-
 fn wake() {
     NET_WQ.wake_all();
     poll_wake();
@@ -205,10 +388,14 @@ pub fn tick() {
     if !is_up() {
         return;
     }
-    let changed = match STACK.try_lock() {
-        Some(mut g) => g.as_mut().is_some_and(|s| s.poll()),
-        None => false,
-    };
+    let Some(all) = ALL.try_lock() else { return };
+    let mut changed = false;
+    for n in all.iter() {
+        if let Some(mut s) = n.stack.try_lock() {
+            changed |= s.poll();
+        }
+    }
+    drop(all);
     if changed {
         wake();
     }

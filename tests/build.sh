@@ -16,7 +16,7 @@ python3 tools/mkcpio.py build/user build/user.cpio
 
 # Rootfs from host distro binaries -> build/rootfs-base.cpio
 python3 tools/mkrootfs.py rootfs/base.txt build/rootfs-base rootfs/overlay
-mkdir -p build/rootfs-base/tests && cp tests/scripts/*.sh build/user/bin/* build/rootfs-base/tests/
+mkdir -p build/rootfs-base/tests && cp tests/scripts/*.sh tests/scripts/*.py build/user/bin/* build/rootfs-base/tests/
 
 # HTTPS fixture: private CA + cert for 10.0.2.2, and a git repo served over dumb HTTP.
 F=build/fixture
@@ -51,6 +51,6 @@ if [ -n "$LYNUX_EXTRA" ] || [ "$(cat $X.stamp 2>/dev/null)" != "$stamp" ] || [ !
   echo "$stamp" > $X.stamp
 fi
 rm -rf build/rootfs-extra/tests && mkdir -p build/rootfs-extra/tests
-cp tests/scripts/*.sh build/user/bin/* build/fixture/ca.pem build/rootfs-extra/tests/
+cp tests/scripts/*.sh tests/scripts/*.py build/user/bin/* build/fixture/ca.pem build/rootfs-extra/tests/
 mv build/rootfs-extra/tests/ca.pem build/rootfs-extra/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio

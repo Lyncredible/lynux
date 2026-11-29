@@ -134,14 +134,15 @@ impl Queue {
     }
 }
 
+/// The NIC, or (no queues) a loopback-only device for a network namespace.
 pub struct VirtioNet {
     pub mac: [u8; 6],
-    rx: Queue,
+    rx: Option<Queue>,
     tx: TxQueue,
 }
 
 pub struct TxQueue {
-    q: Queue,
+    q: Option<Queue>,
     free: Vec<u16>,
     mac: [u8; 6],
     /// Frames addressed to ourselves, delivered back to the stack (loopback).
@@ -202,7 +203,8 @@ impl TxQueue {
 
 impl TxQueue {
     fn reclaim(&mut self) {
-        while let Some((id, _)) = self.q.pop_used() {
+        let Some(q) = self.q.as_mut() else { return };
+        while let Some((id, _)) = q.pop_used() {
             self.free.push(id);
         }
     }
@@ -211,6 +213,21 @@ impl TxQueue {
 impl VirtioNet {
     pub fn looped_pending(&self) -> bool {
         !self.tx.looped.is_empty()
+    }
+
+    /// A device that only loops back frames to itself (a namespace's lo).
+    pub fn loopback() -> VirtioNet {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        VirtioNet {
+            mac,
+            rx: None,
+            tx: TxQueue {
+                q: None,
+                free: Vec::new(),
+                mac,
+                looped: VecDeque::new(),
+            },
+        }
     }
     pub fn probe() -> Option<VirtioNet> {
         let d = crate::pci::scan()
@@ -252,9 +269,9 @@ impl VirtioNet {
             );
             Some(VirtioNet {
                 mac,
-                rx,
+                rx: Some(rx),
                 tx: TxQueue {
-                    q: tq,
+                    q: Some(tq),
                     free,
                     mac,
                     looped: VecDeque::new(),
@@ -288,16 +305,19 @@ impl phy::TxToken for TxToken<'_> {
             t.looped.push_back(frame);
             return r;
         }
+        let Some(q) = t.q.as_mut() else {
+            return r; // loopback-only: nowhere else to go
+        };
         let Some(i) = t.free.pop() else {
             return r; // ring full: drop (TCP retransmits)
         };
-        let b = t.q.buf(i);
+        let b = q.buf(i);
         unsafe {
             core::ptr::write_bytes(b, 0, HDR);
             core::ptr::copy_nonoverlapping(frame.as_ptr(), b.add(HDR), len);
         }
-        t.q.push(i, (HDR + len) as u32, 0);
-        t.q.notify();
+        q.push(i, (HDR + len) as u32, 0);
+        q.notify();
         r
     }
 }
@@ -310,18 +330,18 @@ impl phy::Device for VirtioNet {
         if let Some(f) = self.tx.looped.pop_front() {
             return Some((RxToken(f), TxToken(&mut self.tx)));
         }
-        let (id, len) = self.rx.pop_used()?;
+        let rx = self.rx.as_mut()?;
+        let (id, len) = rx.pop_used()?;
         let n = (len as usize).clamp(HDR, BUF);
-        let data =
-            unsafe { core::slice::from_raw_parts(self.rx.buf(id).add(HDR), n - HDR) }.to_vec();
-        self.rx.push(id, BUF as u32, DESC_F_WRITE);
-        self.rx.notify();
+        let data = unsafe { core::slice::from_raw_parts(rx.buf(id).add(HDR), n - HDR) }.to_vec();
+        rx.push(id, BUF as u32, DESC_F_WRITE);
+        rx.notify();
         Some((RxToken(data), TxToken(&mut self.tx)))
     }
 
     fn transmit(&mut self, _ts: Instant) -> Option<TxToken<'_>> {
         self.tx.reclaim();
-        if self.tx.free.is_empty() {
+        if self.tx.q.is_some() && self.tx.free.is_empty() {
             return None;
         }
         Some(TxToken(&mut self.tx))
