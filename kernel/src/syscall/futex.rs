@@ -1,4 +1,5 @@
-//! futex(2): wait/wake keyed by (address space, user address).
+//! futex(2): wait/wake keyed by (address space, user address), or by physical
+//! address for process-shared futexes in MAP_SHARED memory (as Linux does).
 use crate::errno::*;
 use crate::sync::SpinLock;
 use crate::task::current;
@@ -14,7 +15,10 @@ const FUTEX_CMP_REQUEUE: i32 = 4;
 const FUTEX_WAKE_OP: i32 = 5;
 const FUTEX_WAIT_BITSET: i32 = 9;
 const FUTEX_WAKE_BITSET: i32 = 10;
+const FUTEX_PRIVATE_FLAG: i32 = 128;
 const FUTEX_CLOCK_REALTIME: i32 = 256;
+/// Key space for shared futexes: (SHARED, physical address).
+const SHARED: u64 = u64::MAX;
 
 struct Futex {
     wq: WaitQueue,
@@ -25,8 +29,17 @@ struct Futex {
 
 static FUTEXES: SpinLock<BTreeMap<(u64, u64), Arc<Futex>>> = SpinLock::new(BTreeMap::new());
 
-fn key(addr: u64) -> (u64, u64) {
-    (current().mm().root(), addr)
+fn key(addr: u64, shared: bool) -> (u64, u64) {
+    let mm = current().mm();
+    if shared {
+        let mut m = mm.inner.lock();
+        if m.find(addr).is_some_and(|v| v.shared()) && m.prefault(addr, 4, false).is_ok() {
+            if let Some(e) = crate::mm::paging::get_pte(m.root, addr & !0xfff) {
+                return (SHARED, (e & crate::mm::paging::ADDR_MASK) + (addr & 0xfff));
+            }
+        }
+    }
+    (mm.root(), addr)
 }
 
 fn get(k: (u64, u64)) -> Arc<Futex> {
@@ -70,11 +83,15 @@ fn wake_key(k: (u64, u64), n: u32) -> u32 {
 
 /// Wake from kernel context (clear_child_tid).
 pub fn wake(addr: u64, n: u32) -> u32 {
-    wake_key(key(addr), n)
+    wake_key(key(addr, true), n)
 }
 
-fn wait(addr: u64, val: u32, deadline: Option<u64>) -> KResult<u64> {
-    let k = key(addr);
+fn wake_sh(addr: u64, n: u32, shared: bool) -> u32 {
+    wake_key(key(addr, shared), n)
+}
+
+fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool) -> KResult<u64> {
+    let k = key(addr, shared);
     let f = get(k);
     // Check the value after registering as a waiter so no wake is lost.
     *f.waiters.lock() += 1;
@@ -131,9 +148,11 @@ fn timeout(op: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
 
 pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32) -> KResult<u64> {
     let realtime = op & FUTEX_CLOCK_REALTIME != 0;
+    let sh = op & FUTEX_PRIVATE_FLAG == 0;
     let cmd = op & 0x7f;
+    let wake = |a: u64, n: u32| wake_sh(a, n, sh);
     match cmd {
-        FUTEX_WAIT | FUTEX_WAIT_BITSET => wait(addr, val, timeout(cmd, utime, realtime)?),
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => wait(addr, val, timeout(cmd, utime, realtime)?, sh),
         FUTEX_WAKE | FUTEX_WAKE_BITSET => Ok(wake(addr, val) as u64),
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             if cmd == FUTEX_CMP_REQUEUE {

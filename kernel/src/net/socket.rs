@@ -116,8 +116,39 @@ impl SockAddr {
     }
 }
 
+/// Ancillary data carried by sendmsg/recvmsg.
+#[derive(Default)]
+pub struct Ancillary {
+    /// SCM_RIGHTS: open files in flight.
+    pub fds: Vec<Arc<crate::fd::File>>,
+    /// SCM_CREDENTIALS (pid, uid, gid), delivered when SO_PASSCRED is set.
+    pub cred: Option<[u32; 3]>,
+}
+
 /// Operations shared by all socket families.
 pub trait SocketOps: Send + Sync {
+    fn sendmsg(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nonblock: bool,
+        anc: Ancillary,
+    ) -> KResult<usize> {
+        if !anc.fds.is_empty() {
+            return Err(EINVAL);
+        }
+        self.sendto(buf, flags, to, nonblock)
+    }
+    fn recvmsg(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
+        Ok((n, a, f, Ancillary::default()))
+    }
     fn bind(&self, addr: SockAddr) -> KResult<()>;
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()>;
     fn listen(&self, backlog: usize) -> KResult<()>;
@@ -238,15 +269,15 @@ fn release(ino: u64) {
     PORTS.lock().retain(|e| e.ino != ino);
 }
 
-fn deadline(timeo: u64) -> Option<u64> {
+pub(super) fn deadline(timeo: u64) -> Option<u64> {
     (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
 }
 
-fn int_opt(v: i32) -> Vec<u8> {
+pub(super) fn int_opt(v: i32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
-fn timeval_ns(val: &[u8]) -> u64 {
+pub(super) fn timeval_ns(val: &[u8]) -> u64 {
     if val.len() < 16 {
         return 0;
     }
@@ -255,7 +286,7 @@ fn timeval_ns(val: &[u8]) -> u64 {
     s * 1_000_000_000 + us * 1000
 }
 
-fn timeval_bytes(ns: u64) -> Vec<u8> {
+pub(super) fn timeval_bytes(ns: u64) -> Vec<u8> {
     let mut v = ((ns / 1_000_000_000) as i64).to_le_bytes().to_vec();
     v.extend_from_slice(&(((ns % 1_000_000_000) / 1000) as i64).to_le_bytes());
     v

@@ -27,7 +27,7 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | # | Task | Status |
 |---|------|--------|
 | 13 | [Loopback networking, TCP servers](tasks/13-loopback.md) | [x] |
-| 14 | [Named AF_UNIX sockets, SCM_RIGHTS](tasks/14-unix-sockets.md) | [ ] |
+| 14 | [Named AF_UNIX sockets, SCM_RIGHTS](tasks/14-unix-sockets.md) | [x] |
 | 15 | [Pseudo-terminals (/dev/ptmx, /dev/pts)](tasks/15-pty.md) | [ ] |
 | 16 | [ptrace (strace)](tasks/16-ptrace.md) | [ ] |
 | 17 | [Accounting & /proc accuracy (top, ps)](tasks/17-accounting.md) | [ ] |
