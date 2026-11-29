@@ -9,7 +9,7 @@ Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`
 |---|------|--------|
 | 01 | [Boot & serial](tasks/01-boot.md) | [x] |
 | 02 | [Memory management](tasks/02-memory.md) | [~] |
-| 03 | [Interrupts & timer](tasks/03-interrupts.md) | [ ] |
+| 03 | [Interrupts & timer](tasks/03-interrupts.md) | [x] |
 | 04 | [User mode & syscalls](tasks/04-usermode.md) | [ ] |
 | 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) | [ ] |
 | 06 | [Processes: fork/exec/wait, signals, pipes](tasks/06-processes.md) | [ ] |

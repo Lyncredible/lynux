@@ -18,6 +18,7 @@ pub mod pvh;
 pub mod qemu;
 pub mod serial;
 pub mod sync;
+pub mod trap;
 
 /// Base of the direct map of physical memory.
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
@@ -81,6 +82,15 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     }
     mm::frame::init(mm, &reserved);
     mm::paging::init();
+    arch::gdt::init();
+    arch::idt::init();
+    arch::pic::init();
+    arch::init_fpu();
+    arch::time::calibrate_tsc();
+    arch::time::init_pit();
+    arch::pic::unmask(0);
+    serial::enable_rx_irq();
+    arch::pic::unmask(4);
     let (free, total) = mm::frame::stats();
     kprintln!("memory: {} MiB free of {} MiB", free / 256, total / 256);
     let boot = BootInfo {
@@ -90,7 +100,24 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     main(boot)
 }
 
+/// Called on every timer interrupt.
+pub fn timer_tick(_tf: &mut arch::TrapFrame) {}
+
+/// Called for each byte received on COM1.
+pub fn serial_rx(_b: u8) {}
+
+/// User-mode exception; returns true if handled.
+pub fn user_exception(_tf: &mut arch::TrapFrame) -> bool {
+    false
+}
+
+/// Kernel-mode page fault (e.g. on user memory access); returns true if fixed up.
+pub fn kernel_page_fault(_tf: &mut arch::TrapFrame, _addr: u64) -> bool {
+    false
+}
+
 fn main(boot: BootInfo) -> ! {
+    arch::enable_interrupts();
     for arg in boot.cmdline.split(' ') {
         if let Some(t) = arg.strip_prefix("test=") {
             ktest::run(t);
