@@ -196,6 +196,20 @@ fn vfs() {
         two.resize(two.len().next_multiple_of(512), 0);
     }
     assert_eq!(crate::fs::cpio::unpack(&two, &root), Ok(2));
+    // Names must be NUL-terminated; extra NULs are allowed and stripped.
+    let mut bad = alloc::vec::Vec::new();
+    entry(&mut bad, "unterminated", 0o100644, b"");
+    let nul = 110 + "unterminated".len();
+    bad[nul] = b'x';
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad, &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert!(root.lookup("unterminatedx").is_err());
+    let mut padded = alloc::vec::Vec::new();
+    entry(&mut padded, "pad\0\0", 0o100644, b"p");
+    assert_eq!(crate::fs::cpio::unpack(&padded, &root), Ok(1));
+    assert!(root.lookup("pad").is_ok());
     assert!(root.lookup("cat1").is_ok() && root.lookup("cat2").is_ok());
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
