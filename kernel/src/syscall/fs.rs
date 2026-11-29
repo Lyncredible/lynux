@@ -929,6 +929,10 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
     )?;
     let ns = user_path(np)?;
     let (dir, _, name) = lookup_parent_at(nd, &ns)?;
+    if dir.lookup(&name).is_ok() {
+        return Err(EEXIST);
+    }
+    perm::may_link(&*target)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);

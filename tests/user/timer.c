@@ -225,6 +225,9 @@ int main(void) {
         if (timer_create(CLOCK_MONOTONIC, &ce, &ct) || timer_settime(ct, 0, &in50, NULL)) _exit(2);
         raise(SIGSTOP);
         for (int k = 0; k < 100 && !got; k++) usleep(5000);
+        // Linux drops the continued status once the child exits: give the
+        // parent's WCONTINUED wait time to see it.
+        usleep(200000);
         _exit(got == SIGCONT && code == SI_TIMER && val == 33 ? 0 : 3);
     }
     int jst;

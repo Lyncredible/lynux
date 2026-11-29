@@ -115,6 +115,32 @@ static void interp_checks(const char *dir) {
     CHECK(run(s2) == 100); // chained: s2 -> s1 -> non-executable sh
 }
 
+// fs.protected_hardlinks and fs.protected_symlinks (both on).
+static void link_checks(void) {
+    // Hard links to someone else's file only if it's a safe source:
+    // regular, not setuid, and readable and writable by the caller.
+    DENIED(link("/tmp/pm/pub", "/tmp/pm/home/hl"), EPERM);
+    DENIED(link("/tmp/pm/suid", "/tmp/pm/home/hs"), EPERM);
+    CHECK(link("/tmp/pm/wpub", "/tmp/pm/home/hw") == 0);
+    CHECK(link("/tmp/pm/home/f", "/tmp/pm/home/f2") == 0); // own file
+    DENIED(link("/tmp/pm/pub", "/tmp/pm/home/f2"), EEXIST);
+    // In a sticky world-writable directory, someone else's symlink is
+    // followed only if the directory's owner owns it.
+    char b[64];
+    DENIED(open("/tmp/pm/sticky/l2000", O_RDONLY), EACCES);
+    DENIED(stat("/tmp/pm/sticky/l2000/x", &(struct stat){0}), ENOTDIR); // only trailing links
+    CHECK(readlink("/tmp/pm/sticky/l2000", b, sizeof b) > 0);
+    int fd = open("/tmp/pm/sticky/lroot", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(symlink("/tmp/pm/pub", "/tmp/pm/sticky/l1000") == 0);
+    CHECK((fd = open("/tmp/pm/sticky/l1000", O_RDONLY)) >= 0);
+    close(fd);
+    unlink("/tmp/pm/sticky/l1000");
+    CHECK((fd = open("/tmp/pm/sgid/l2000", O_RDONLY)) >= 0); // not sticky
+    close(fd);
+}
+
 static void user_checks(void) {
     gid_t gl[4];
     CHECK(getgroups(4, gl) == 1 && gl[0] == 2000);
@@ -143,7 +169,7 @@ static void user_checks(void) {
     DENIED(unlink("/tmp/pm/pub"), EACCES);
     DENIED(rename("/tmp/pm/pub", "/tmp/pm/home/pub"), EACCES);
     DENIED(symlink("x", "/tmp/pm/ln"), EACCES);
-    DENIED(link("/tmp/pm/pub", "/tmp/pm/hl"), EACCES);
+    DENIED(link("/tmp/pm/pub", "/tmp/pm/hl"), EPERM); // protected_hardlinks first
     // New files belong to the caller.
     CHECK((fd = open("/tmp/pm/home/f", O_CREAT | O_WRONLY, 0640)) >= 0);
     close(fd);
@@ -203,6 +229,7 @@ static void user_checks(void) {
     CHECK((fd = open("/tmp/pm/home", O_TMPFILE | O_RDWR, 0600)) >= 0);
     close(fd);
     interp_checks("/tmp/pm/home");
+    link_checks();
     // Privileged operations.
     DENIED(chroot("/tmp/pm/home"), EPERM);
     DENIED(mknod("/tmp/pm/home/null", S_IFCHR | 0666, makedev(1, 3)), EPERM);
@@ -511,6 +538,15 @@ int main(int argc, char **argv) {
     mk("/tmp/pm/noexec", 0644, 0, 0);
     mk("/tmp/pm/rootonly", 0700, 0, 0);
     mk("/tmp/pm/u600", 0600, 1000, 1000);
+    mk("/tmp/pm/suid", 04666, 0, 0);
+    CHECK(symlink("/tmp/pm/pub", "/tmp/pm/sticky/l2000") == 0 &&
+          lchown("/tmp/pm/sticky/l2000", 2000, 2000) == 0);
+    CHECK(symlink("/tmp/pm/pub", "/tmp/pm/sticky/lroot") == 0);
+    CHECK(symlink("/tmp/pm/pub", "/tmp/pm/sgid/l2000") == 0 &&
+          lchown("/tmp/pm/sgid/l2000", 2000, 2000) == 0);
+    // No capability overrides symlink protection; CAP_FOWNER does hard links.
+    DENIED(open("/tmp/pm/sticky/l2000", O_RDONLY), EACCES);
+    CHECK(link("/tmp/pm/secret", "/tmp/pm/hsecret") == 0 && unlink("/tmp/pm/hsecret") == 0);
 
     // Root: DAC is overridden, except execute needs some x bit.
     int fd = open("/tmp/pm/secret", O_RDWR);
