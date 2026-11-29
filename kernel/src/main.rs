@@ -2,13 +2,18 @@
 #![no_main]
 #![allow(
     clippy::missing_safety_doc,
+    clippy::needless_range_loop,
     clippy::new_without_default,
     clippy::too_many_arguments,
     clippy::upper_case_acronyms
 )]
 
+extern crate alloc;
+
 pub mod arch;
 pub mod console;
+pub mod ktest;
+pub mod mm;
 pub mod pvh;
 pub mod qemu;
 pub mod serial;
@@ -33,35 +38,63 @@ unsafe fn cstr_at(p: u64) -> &'static str {
     core::str::from_utf8(unsafe { core::slice::from_raw_parts(base, n) }).unwrap_or("")
 }
 
+unsafe extern "C" {
+    static __kernel_end: u8;
+}
+const KERNEL_VMA: u64 = 0xffff_ffff_8000_0000;
+
+pub struct BootInfo {
+    pub cmdline: &'static str,
+    pub initrd: Option<(u64, u64)>,
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     serial::init();
     kprintln!("Lynux {} booting", env!("CARGO_PKG_VERSION"));
     let si = unsafe { &*(phys_to_virt(start_info as u64) as *const pvh::StartInfo) };
-    if si.magic != pvh::MAGIC {
-        panic!("bad PVH magic {:#x}", si.magic);
+    if si.magic != pvh::MAGIC || si.version < 1 {
+        panic!(
+            "bad PVH start info magic={:#x} version={}",
+            si.magic, si.version
+        );
     }
     let cmdline = unsafe { cstr_at(si.cmdline_paddr) };
     kprintln!("cmdline: {}", cmdline);
-    if si.version >= 1 {
-        let mm = unsafe {
-            core::slice::from_raw_parts(
-                phys_to_virt(si.memmap_paddr) as *const pvh::MemmapEntry,
-                si.memmap_entries as usize,
-            )
-        };
-        for e in mm {
-            kprintln!(
-                "mem {:#012x}-{:#012x} type {}",
-                e.addr,
-                e.addr + e.size,
-                e.ty
-            );
-        }
+    let mm = unsafe {
+        core::slice::from_raw_parts(
+            phys_to_virt(si.memmap_paddr) as *const pvh::MemmapEntry,
+            si.memmap_entries as usize,
+        )
+    };
+    let mods = unsafe {
+        core::slice::from_raw_parts(
+            phys_to_virt(si.modlist_paddr) as *const pvh::ModEntry,
+            si.nr_modules as usize,
+        )
+    };
+    let kend = unsafe { &__kernel_end as *const u8 as u64 } - KERNEL_VMA;
+    let mut reserved = [(0u64, 0u64); 8];
+    reserved[0] = (0x100000, kend);
+    for (i, m) in mods.iter().take(4).enumerate() {
+        reserved[1 + i] = (m.paddr, m.paddr + m.size);
     }
-    if cmdline.split(' ').any(|a| a == "test=boot") {
-        kprintln!("TEST PASS boot");
-        qemu::exit(qemu::EXIT_SUCCESS);
+    mm::frame::init(mm, &reserved);
+    mm::paging::init();
+    let (free, total) = mm::frame::stats();
+    kprintln!("memory: {} MiB free of {} MiB", free / 256, total / 256);
+    let boot = BootInfo {
+        cmdline,
+        initrd: mods.first().map(|m| (m.paddr, m.size)),
+    };
+    main(boot)
+}
+
+fn main(boot: BootInfo) -> ! {
+    for arg in boot.cmdline.split(' ') {
+        if let Some(t) = arg.strip_prefix("test=") {
+            ktest::run(t);
+        }
     }
     kprintln!("nothing to do; halting");
     arch::halt_forever()
