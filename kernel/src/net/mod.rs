@@ -18,6 +18,31 @@ pub struct Stack {
     pub sockets: SocketSet<'static>,
     /// Closed-by-user TCP sockets finishing their shutdown.
     orphans: Vec<SocketHandle>,
+    /// TCP listeners by socket inode.
+    pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
+}
+
+/// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
+/// an unmatched SYN with RST) plus connections not yet accepted.
+pub struct ListenQ {
+    pub ep: smoltcp::wire::IpListenEndpoint,
+    pub nodelay: bool,
+    /// listen(2) backlog: connections queued before further SYNs are refused.
+    pub max: usize,
+    pub handles: Vec<SocketHandle>,
+}
+
+/// Listen-state sockets kept ready per listener, so bursts of SYNs queue.
+const SPARE: usize = 4;
+
+impl ListenQ {
+    /// Whether `h` holds a connection ready for accept.
+    pub fn ready(s: &SocketSet<'static>, h: SocketHandle) -> bool {
+        !matches!(
+            s.get::<smoltcp::socket::tcp::Socket>(h).state(),
+            smoltcp::socket::tcp::State::Listen | smoltcp::socket::tcp::State::SynReceived
+        )
+    }
 }
 
 pub static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
@@ -75,6 +100,7 @@ pub fn init() {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        listen_q: alloc::collections::BTreeMap::new(),
     });
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
@@ -85,10 +111,34 @@ pub fn is_up() -> bool {
 }
 
 impl Stack {
+    /// Top up listeners' spare Listen-state sockets (within their backlog).
+    pub fn refill(&mut self) {
+        use smoltcp::socket::tcp;
+        for q in self.listen_q.values_mut() {
+            let listening = q
+                .handles
+                .iter()
+                .filter(|&&h| self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen)
+                .count();
+            // Never hold more than `max` queued connections plus the spares.
+            let room = (q.max + SPARE).saturating_sub(q.handles.len());
+            for _ in 0..SPARE.saturating_sub(listening).min(room) {
+                let mut t = socket::InetSocket::new_tcp(q.nodelay);
+                if t.listen(q.ep).is_err() {
+                    break;
+                }
+                q.handles.push(self.sockets.add(t));
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        self.refill();
         for _ in 0..64 {
-            match self.iface.poll(now(), &mut self.dev, &mut self.sockets) {
+            let r = self.iface.poll(now(), &mut self.dev, &mut self.sockets);
+            self.refill();
+            match r {
                 PollResult::SocketStateChanged => changed = true,
                 PollResult::None if self.dev.looped_pending() => {}
                 PollResult::None => break,

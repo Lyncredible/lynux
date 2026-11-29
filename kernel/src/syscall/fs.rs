@@ -1051,6 +1051,89 @@ pub fn sys_eventfd2(init: u64, flags: u32) -> KResult<u64> {
     )
 }
 
+pub fn sys_epoll_create1(flags: u32) -> KResult<u64> {
+    if flags & !O_CLOEXEC != 0 {
+        return Err(EINVAL);
+    }
+    install_fd(
+        File::new(
+            crate::epoll::Epoll::new(),
+            O_RDWR,
+            "anon_inode:[eventpoll]".into(),
+        ),
+        flags & O_CLOEXEC != 0,
+    )
+}
+
+fn epoll_of(f: &Arc<File>) -> KResult<Arc<crate::epoll::Epoll>> {
+    let n = f.node.clone();
+    if n.as_any().downcast_ref::<crate::epoll::Epoll>().is_none() {
+        return Err(EINVAL);
+    }
+    // SAFETY: the concrete type was checked just above.
+    Ok(unsafe { Arc::from_raw(Arc::into_raw(n) as *const crate::epoll::Epoll) })
+}
+
+pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> KResult<u64> {
+    let ef = file(epfd)?;
+    let tf = file(fd)?;
+    let ep = epoll_of(&ef)?;
+    let (events, data) = if op == crate::epoll::CTL_DEL {
+        (0, 0)
+    } else {
+        let e: u32 = uaccess::read(ev)?;
+        let d: u64 = uaccess::read(ev + 4)?;
+        (crate::epoll::valid_events(e), d)
+    };
+    ep.ctl(op, fd, &tf, events, data)?;
+    Ok(0)
+}
+
+fn epoll_wait_common(
+    epfd: i32,
+    evs: u64,
+    max: i32,
+    timeout: Option<u64>,
+    sigmask: u64,
+) -> KResult<u64> {
+    if max <= 0 || max > (i32::MAX / 12) {
+        return Err(EINVAL);
+    }
+    let ep = epoll_of(&file(epfd)?)?;
+    let v = with_sigmask(sigmask, || ep.wait(max as usize, timeout))?;
+    for (k, (e, d)) in v.iter().enumerate() {
+        let p = evs + k as u64 * 12;
+        uaccess::write::<u32>(p, *e)?;
+        uaccess::write::<u64>(p + 4, *d)?;
+    }
+    Ok(v.len() as u64)
+}
+
+pub fn sys_epoll_pwait(
+    epfd: i32,
+    evs: u64,
+    max: i32,
+    timeout_ms: i32,
+    sigmask: u64,
+) -> KResult<u64> {
+    let t = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1_000_000);
+    epoll_wait_common(epfd, evs, max, t, sigmask)
+}
+
+pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tsp: u64, sigmask: u64) -> KResult<u64> {
+    let t = if tsp == 0 {
+        None
+    } else {
+        let s: i64 = uaccess::read(tsp)?;
+        let ns: i64 = uaccess::read(tsp + 8)?;
+        if s < 0 || !(0..1_000_000_000).contains(&ns) {
+            return Err(EINVAL);
+        }
+        Some(s as u64 * 1_000_000_000 + ns as u64)
+    };
+    epoll_wait_common(epfd, evs, max, t, sigmask)
+}
+
 pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     let n = uaccess::read_cstr(name, 249)?;
     let node: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
