@@ -24,7 +24,16 @@ fn opt_str(p: u64) -> KResult<String> {
     }
 }
 
+fn admin() -> KResult<()> {
+    if crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> KResult<u64> {
+    admin()?;
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let ro = flags & MS_RDONLY != 0;
@@ -110,11 +119,14 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     if flags & !(MNT_DETACH | 1 | 4 | 8) != 0 {
         return Err(EINVAL);
     }
+    admin()?;
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     path::mount_of(&t.node).ok_or(EINVAL)?;
     path::umount_check(&t.node)?;
-    if let Some(fs) = ext2::fs_of(&t.node) {
+    // Still mounted in another namespace: only this one's entry goes.
+    let elsewhere = path::mounted_elsewhere(&t.node);
+    if let Some(fs) = ext2::fs_of(&t.node).filter(|_| !elsewhere) {
         if flags & MNT_DETACH == 0 {
             // Root referenced by the mount table and `t` only.
             if fs.busy(2) {

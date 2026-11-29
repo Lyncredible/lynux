@@ -186,6 +186,12 @@ pub struct Process {
     pub dumpable: AtomicBool,
     /// Supplementary groups (setgroups).
     pub groups: SpinLock<Vec<u32>>,
+    pub ns: SpinLock<crate::ns::Namespaces>,
+    /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority. The
+    /// scheduler itself is round-robin; these are bookkeeping.
+    pub sched: SpinLock<(u32, u32)>,
+    /// ioprio_set value (class << 13 | level).
+    pub ioprio: core::sync::atomic::AtomicU32,
 }
 
 impl Process {
@@ -227,6 +233,9 @@ impl Process {
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
             groups: SpinLock::new(Vec::new()),
+            ns: SpinLock::new(crate::ns::init()),
+            sched: SpinLock::new((0, 0)),
+            ioprio: core::sync::atomic::AtomicU32::new(0),
         })
     }
     pub fn pgid(&self) -> u32 {

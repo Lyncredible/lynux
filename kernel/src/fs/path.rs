@@ -15,13 +15,68 @@ pub struct MountInfo {
     pub dev: u64,
 }
 
+#[derive(Clone)]
 struct Mount {
     point: Arc<dyn Node>,
     root: Arc<dyn Node>,
     info: MountInfo,
 }
 
-static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
+/// A mount namespace: its own mount table (mounts are private; there is no
+/// propagation between namespaces). The root filesystem itself is global.
+pub struct MntNs {
+    pub id: u64,
+    mounts: SpinLock<Vec<Mount>>,
+}
+
+/// Every live mount namespace (for "still mounted elsewhere" checks).
+static ALL_MNT: SpinLock<Vec<alloc::sync::Weak<MntNs>>> = SpinLock::new(Vec::new());
+static INIT_MNT: SpinLock<Option<Arc<MntNs>>> = SpinLock::new(None);
+
+impl MntNs {
+    fn with(id: u64, mounts: Vec<Mount>) -> Arc<MntNs> {
+        let ns = Arc::new(MntNs {
+            id,
+            mounts: SpinLock::new(mounts),
+        });
+        let mut all = ALL_MNT.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&ns));
+        ns
+    }
+    /// A new namespace starting with a copy of this one's mounts.
+    pub fn copy(&self) -> Arc<MntNs> {
+        let m = self.mounts.lock().clone();
+        MntNs::with(crate::ns::new_id(), m)
+    }
+}
+
+/// The initial mount namespace.
+pub fn init_mnt() -> Arc<MntNs> {
+    INIT_MNT
+        .lock()
+        .get_or_insert_with(|| MntNs::with(crate::ns::INIT_MNT_ID, Vec::new()))
+        .clone()
+}
+
+/// The caller's mount namespace (the initial one for the kernel itself).
+fn table() -> Arc<MntNs> {
+    if crate::task::has_current() {
+        crate::task::current().process.ns.lock().mnt.clone()
+    } else {
+        init_mnt()
+    }
+}
+
+/// Whether a mount of `root` exists in a namespace other than the caller's.
+pub fn mounted_elsewhere(root: &Arc<dyn Node>) -> bool {
+    let me = table();
+    let k = key(root);
+    let all: Vec<Arc<MntNs>> = ALL_MNT.lock().iter().filter_map(|w| w.upgrade()).collect();
+    all.iter()
+        .filter(|ns| !Arc::ptr_eq(ns, &me))
+        .any(|ns| ns.mounts.lock().iter().any(|m| key(&m.root) == k))
+}
 static ROOT_INFO: SpinLock<Option<MountInfo>> = SpinLock::new(None);
 
 pub fn set_root_info(i: MountInfo) {
@@ -44,7 +99,7 @@ pub fn root() -> Arc<dyn Node> {
 
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
-    MOUNTS.lock().push(Mount {
+    table().mounts.lock().push(Mount {
         point,
         root: fs_root,
         info,
@@ -54,7 +109,8 @@ pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
 /// The mount whose root is `root` (the node a path to a mount point resolves to).
 pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
     let k = key(root);
-    MOUNTS
+    table()
+        .mounts
         .lock()
         .iter()
         .rev()
@@ -79,25 +135,36 @@ fn umount_index(m: &[Mount], root: &Arc<dyn Node>) -> KResult<usize> {
 
 /// EBUSY if something is mounted below the mount whose root is `root`.
 pub fn umount_check(root: &Arc<dyn Node>) -> KResult<()> {
-    umount_index(&MOUNTS.lock(), root).map(|_| ())
+    umount_index(&table().mounts.lock(), root).map(|_| ())
 }
 
 /// Detach the topmost mount whose root is `root`.
 pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
-    let mut m = MOUNTS.lock();
+    let t = table();
+    let mut m = t.mounts.lock();
     let i = umount_index(&m, root)?;
     Ok(m.remove(i).info)
 }
 
 pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) {
     let k = key(root);
-    if let Some(x) = MOUNTS.lock().iter_mut().rev().find(|x| key(&x.root) == k) {
+    if let Some(x) = table()
+        .mounts
+        .lock()
+        .iter_mut()
+        .rev()
+        .find(|x| key(&x.root) == k)
+    {
         x.info.ro = ro;
     }
 }
 
 pub fn mounts() -> Vec<MountInfo> {
-    MOUNTS.lock().iter().map(|m| m.info.clone()).collect()
+    mounts_in(&table())
+}
+
+pub fn mounts_in(ns: &MntNs) -> Vec<MountInfo> {
+    ns.mounts.lock().iter().map(|m| m.info.clone()).collect()
 }
 
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {
@@ -107,7 +174,8 @@ fn key(n: &Arc<dyn Node>) -> (u64, u64) {
 
 fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
     let k = key(n);
-    MOUNTS
+    table()
+        .mounts
         .lock()
         .iter()
         .rev()
@@ -117,7 +185,8 @@ fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
 
 fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
     let k = key(root);
-    MOUNTS
+    table()
+        .mounts
         .lock()
         .iter()
         .rev()

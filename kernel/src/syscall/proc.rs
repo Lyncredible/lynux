@@ -71,6 +71,11 @@ fn do_clone(
     {
         return Err(EINVAL);
     }
+    // Namespaces are per process: none can be created for a thread.
+    if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
+        return Err(EINVAL);
+    }
+    let child_ns = crate::ns::for_clone(flags)?;
     let tid = alloc_tid();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         let i = me.inner.lock();
@@ -125,6 +130,19 @@ fn do_clone(
             me.process.dumpable.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        *p.ns.lock() = child_ns;
+        // SCHED_RESET_ON_FORK: the child starts with the default policy and
+        // non-negative nice.
+        let sched = *me.process.sched.lock();
+        if sched.0 & 0x4000_0000 != 0 {
+            if p.nice.load(Ordering::Relaxed) < 0 {
+                p.nice.store(0, Ordering::Relaxed);
+            }
+        } else {
+            *p.sched.lock() = sched;
+        }
+        p.ioprio
+            .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -596,5 +614,56 @@ pub fn sys_set_robust_list(head: u64, len: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     current().inner.lock().robust_list = head;
+    Ok(0)
+}
+
+/// unshare(2): namespaces, the fs context (cwd/root/umask) and the fd table.
+pub fn sys_unshare(flags: u64) -> KResult<u64> {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_FS: u64 = 0x200;
+    const CLONE_FILES: u64 = 0x400;
+    const CLONE_SIGHAND: u64 = 0x800;
+    const CLONE_SYSVSEM: u64 = 0x4_0000;
+    let known = crate::ns::ALL
+        | CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM;
+    if flags & !known != 0 {
+        return Err(EINVAL);
+    }
+    let me = current();
+    // Unsharing the thread group, signal handlers or address space only
+    // works when they aren't shared to begin with.
+    if flags & (CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) != 0 && me.process.threads.lock().len() > 1
+    {
+        return Err(EINVAL);
+    }
+    crate::ns::unshare(flags)?;
+    // A new mount namespace implies a private fs context.
+    if flags & (CLONE_FS | crate::ns::CLONE_NEWNS) != 0 {
+        let mut i = me.inner.lock();
+        let copy = i.fs.lock().clone();
+        i.fs = Arc::new(SpinLock::new(copy));
+    }
+    if flags & CLONE_FILES != 0 {
+        let mut i = me.inner.lock();
+        let copy: FdTable = i.files.lock().clone();
+        i.files = Arc::new(SpinLock::new(copy));
+    }
+    Ok(0)
+}
+
+/// setns(2): `fd` is a namespace file or a pidfd.
+pub fn sys_setns(fd: i32, nstype: u64) -> KResult<u64> {
+    let f = file(fd)?;
+    if let Some(n) = f.node.as_any().downcast_ref::<crate::ns::NsFile>() {
+        crate::ns::setns_file(n, nstype)?;
+        return Ok(0);
+    }
+    let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    crate::ns::setns_process(&p, nstype)?;
     Ok(0)
 }
