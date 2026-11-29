@@ -8,14 +8,14 @@ Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`
 | # | Task | Status |
 |---|------|--------|
 | 01 | [Boot & serial](tasks/01-boot.md) | [x] |
-| 02 | [Memory management](tasks/02-memory.md) | [~] |
+| 02 | [Memory management](tasks/02-memory.md) | [x] |
 | 03 | [Interrupts & timer](tasks/03-interrupts.md) | [x] |
 | 04 | [User mode & syscalls](tasks/04-usermode.md) | [x] |
-| 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) | [~] |
+| 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) | [x] |
 | 06 | [Processes: fork/exec/wait, signals, pipes](tasks/06-processes.md) | [x] |
 | 07 | [Dynamic linking (glibc)](tasks/07-dynamic.md) | [x] |
 | 08 | [TTY & job control](tasks/08-tty.md) | [x] |
-| 09 | [Threads & futex](tasks/09-threads.md) | [ ] |
+| 09 | [Threads & futex](tasks/09-threads.md) | [x] |
 | 10 | [Networking: virtio-net, TCP/UDP, DNS](tasks/10-network.md) | [x] |
 | 11 | [HTTPS: git clone, curl](tasks/11-https.md) | [x] |
-| 12 | [Dotfiles end-to-end](tasks/12-dotfiles.md) | [ ] |
+| 12 | [Dotfiles end-to-end](tasks/12-dotfiles.md) | [x] |

@@ -117,6 +117,8 @@ fn do_clone(
         p.sig.lock().actions = me.process.sig.lock().actions;
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
+        p.nice
+            .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::tty::process_forked(&me.process, &p);

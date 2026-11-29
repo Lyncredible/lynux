@@ -16,7 +16,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <stdint.h>
 #include <unistd.h>
 
@@ -64,6 +66,33 @@ static void t_files(void) {
     CHECK(fscanf(f, "%d", &v) == 1 && v == 42);
     fclose(f);
     unlink("/tmp/x");
+}
+
+static void t_prio(void) {
+    CHECK(setpriority(PRIO_PROCESS, 0, 5) == 0);
+    errno = 0;
+    CHECK(getpriority(PRIO_PROCESS, 0) == 5 && errno == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        setpgid(0, 0);
+        pause();
+        _exit(0);
+    }
+    setpgid(c, c);
+    CHECK(setpriority(PRIO_PGRP, c, 7) == 0);
+    CHECK(getpriority(PRIO_PROCESS, c) == 7 && getpriority(PRIO_PROCESS, 0) == 5);
+    CHECK(getpriority(PRIO_PGRP, 99999) == -1 && errno == ESRCH);
+    CHECK(getpriority(PRIO_USER, 1234) == -1 && errno == ESRCH);
+    errno = 0;
+    CHECK(getpriority(PRIO_USER, 0) == 5 && errno == 0); // min nice over all processes
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    struct sched_param sp = {0};
+    CHECK(sched_getscheduler(0) == SCHED_OTHER);
+    CHECK(sched_setscheduler(0, SCHED_OTHER, &sp) == 0);
+    CHECK(sched_setscheduler(0, SCHED_BATCH, &sp) == -1 && errno == EINVAL);
+    CHECK(sched_setscheduler(0, SCHED_IDLE, &sp) == -1 && errno == EINVAL);
+    setpriority(PRIO_PROCESS, 0, 0);
 }
 
 static void t_eventfd(void) {
@@ -118,6 +147,19 @@ static void t_at(void) {
     fd = open("/tmp/fifo", O_RDWR | O_NONBLOCK);
     CHECK(fd >= 0 && read(fd, b, 1) == -1 && errno == EAGAIN);
     close(fd);
+    // A blocked reader's open completes even if the writer already wrote and closed.
+    pid_t c = fork();
+    if (c == 0) {
+        int r = open("/tmp/fifo", O_RDONLY);
+        char x[4] = {0};
+        _exit(r >= 0 && read(r, x, 4) == 2 && x[0] == 'h' ? 0 : 1);
+    }
+    usleep(100000);
+    fd = open("/tmp/fifo", O_WRONLY);
+    CHECK(fd >= 0 && write(fd, "hi", 2) == 2);
+    close(fd);
+    int wst;
+    CHECK(waitpid(c, &wst, 0) == c && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
     unlink("/tmp/fifo");
 }
 
@@ -269,6 +311,7 @@ int main(void) {
     t_files();
     t_at();
     t_eventfd();
+    t_prio();
     t_mmap();
     t_proc();
     t_signals();

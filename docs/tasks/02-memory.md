@@ -4,4 +4,4 @@
 - [x] Kernel heap: size classes ≤4KiB from frames; larger = contiguous frames.
 - [x] Page-table walk/map/unmap; per-process roots share kernel half (PML4 256..511).
 - [x] Drop boot identity map; HHDM at `0xffff800000000000`.
-- [ ] VMAs, demand paging, COW (with task 04/06).
+- [x] VMAs, demand paging, COW fork, shared anonymous memory (task 04/06).

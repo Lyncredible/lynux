@@ -23,3 +23,18 @@ def register(test):
              ("sleep 10", "\x03"),
              ("# ", "exit 0\r"),
          ])
+    # Hermetic version of the dotfiles flow (local HTTPS fixture, pinned inputs).
+    test("zsh-plugins", "init=/bin/sh -- /tests/zsh-plugins.sh", ["setup done", "PLUGIN-LOADED", "git:main ?0", "git:main ?1", "Z-42"],
+         initrd="build/rootfs-base.cpio", fixture="https", script=[
+             ("PLUGIN-LOADED", "true\r"),
+             ("git:main ?0", "touch ~/repo/new\r"),
+             ("git:main ?1", "echo Z-$((40+2))\r"),
+             ("Z-42", "exit\r"),
+         ])
+    # Stop condition (live): the user's dotfiles under zsh (antigen, oh-my-zsh, powerlevel10k + gitstatusd).
+    test("dotfiles", "init=/bin/sh -- /tests/dotfiles.sh", ["install done", "DOTFILES-42", "master"],
+         initrd="build/rootfs-base.cpio", timeout=400, live=True, script=[
+             ("Installing romkatv/powerlevel10k", "cd ~/.dotfiles\r"),
+             ("master", "(( $+functions[prompt_vcs] && GITSTATUS_DAEMON_PID_POWERLEVEL9K > 0 )) && echo DOTFILES-$((40+2))\r"),
+             ("DOTFILES-42", "exit\r"),
+         ])

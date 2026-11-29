@@ -154,6 +154,8 @@ pub struct Process {
     pub stopped: AtomicBool,
     pub exe: SpinLock<String>,
     pub rlimits: SpinLock<[(u64, u64); 16]>,
+    /// Nice value (recorded for get/setpriority; the scheduler ignores it).
+    pub nice: AtomicI32,
 }
 
 impl Process {
@@ -178,6 +180,7 @@ impl Process {
             zombie: SpinLock::new(None),
             event: SpinLock::new(ChildEvent::None),
             child_wait: WaitQueue::new(),
+            nice: AtomicI32::new(0),
             exit_code: AtomicI32::new(0),
             group_exiting: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
