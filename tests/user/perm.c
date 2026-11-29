@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -326,6 +328,71 @@ static void cap_root(void) {
         CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
         if (WEXITSTATUS(ws)) printf("nnp=%d child %d\n", nnp, WEXITSTATUS(ws));
     }
+    // Cross-process access also needs the target's permitted caps to be a
+    // subset of the caller's.
+    int go[2], ready[2];
+    CHECK(pipe(go) == 0 && pipe(ready) == 0);
+    pid_t tgt = fork();
+    if (tgt == 0) {
+        // Same ids as the prober, but keeps a full permitted set.
+        char c;
+        if (prctl(PR_SET_KEEPCAPS, 1) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+        prctl(PR_SET_DUMPABLE, 1);
+        write(ready[1], "r", 1);
+        read(go[0], &c, 1); // first probe done: drop the caps
+        if (capset_self(0, 0, 0)) _exit(3);
+        write(ready[1], "r", 1);
+        read(go[0], &c, 1);
+        _exit(0);
+    }
+    char c;
+    CHECK(read(ready[0], &c, 1) == 1);
+    k = fork();
+    if (k == 0) {
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+        int pf = syscall(SYS_pidfd_open, tgt, 0);
+        if (pf < 0) _exit(3);
+        if (syscall(SYS_pidfd_getfd, pf, 0, 0) != -1 || errno != EPERM) _exit(4);
+        struct iovec l = {&c, 1}, r = {&c, 1};
+        if (process_vm_readv(tgt, &l, 1, &r, 1, 0) != -1 || errno != EPERM) _exit(5);
+        write(go[1], "g", 1);
+        read(ready[0], &c, 1);
+        int fd = syscall(SYS_pidfd_getfd, pf, 0, 0); // now allowed
+        if (fd < 0) _exit(6);
+        _exit(0);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    if (WEXITSTATUS(ws)) {
+        printf("subset child %d\n", WEXITSTATUS(ws));
+        kill(tgt, SIGKILL);
+        waitpid(tgt, &ws, 0);
+    } else {
+        write(go[1], "g", 1);
+        CHECK(waitpid(tgt, &ws, 0) == tgt && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    }
+    k = fork();
+    if (k == 0) {
+        // Inheritable additions stay within the bounding set, with or
+        // without CAP_SETPCAP.
+        if (prctl(PR_CAPBSET_DROP, CAP_CHOWN)) _exit(2);
+        if (capset_self(FULL, FULL, BIT(CAP_CHOWN)) != -1 || errno != EPERM) _exit(3);
+        unsigned long long e = FULL & ~BIT(CAP_SETPCAP);
+        if (capset_self(e, FULL, 0)) _exit(4);
+        if (capset_self(e, FULL, BIT(CAP_CHOWN)) != -1 || errno != EPERM) _exit(5);
+        if (capset_self(e, FULL, BIT(CAP_KILL))) _exit(6);
+        _exit(0);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    if (WEXITSTATUS(ws)) printf("inh child %d\n", WEXITSTATUS(ws));
+    k = fork();
+    if (k == 0) {
+        // exec copies the effective ids into the saved and fs ids.
+        if (setresgid(0, 2000, 0) || setresuid(0, 1000, 0)) _exit(2);
+        execl("/proc/self/exe", "perm", "--caps", "ids", (char *)NULL);
+        _exit(3);
+    }
+    CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    if (WEXITSTATUS(ws)) printf("exec ids child %d\n", WEXITSTATUS(ws));
     FILE *f = fopen("/proc/self/status", "r");
     char line[256];
     int seen = 0;
@@ -339,6 +406,14 @@ static void cap_root(void) {
 static int after_exec(const char *want) {
     if (capget_self()) return 20;
     if (!strcmp(want, "0")) return cap_eff || cap_prm || prctl(PR_GET_KEEPCAPS) ? 21 : 0;
+    if (!strcmp(want, "ids")) {
+        uid_t r, e, sv;
+        gid_t gr, ge, gs;
+        if (getresuid(&r, &e, &sv) || getresgid(&gr, &ge, &gs)) return 25;
+        if (r != 0 || e != 1000 || sv != 1000 || gr != 0 || ge != 2000 || gs != 2000) return 26;
+        if (setfsuid(-1) != 1000 || setfsgid(-1) != 2000) return 27;
+        return 0;
+    }
     if (!strcmp(want, "full")) return cap_eff == FULL && cap_prm == FULL ? 0 : 23;
     if (!strcmp(want, "nnp")) {
         unsigned long long w = FULL & ~BIT(CAP_CHOWN);

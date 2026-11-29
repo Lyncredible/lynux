@@ -103,11 +103,14 @@ fn fix_caps(old: &Cred, new: &mut Cred) {
     }
 }
 
-/// exec without file capabilities: root (real or effective) gets the
-/// bounding set (plus inheritable) as permitted, effective if euid 0;
-/// anyone else ends up with none. KEEPCAPS is reset.
+/// exec without file capabilities: saved/fs ids become the effective ones;
+/// root (real or effective) gets the bounding set (plus inheritable) as
+/// permitted, effective if euid 0; anyone else ends up with none (and
+/// NO_NEW_PRIVS never adds). KEEPCAPS is reset.
 pub fn exec(p: &Process) {
     let mut c = p.cred.lock();
+    // The saved and fs ids take the (final) effective ones.
+    (c.suid, c.fsuid, c.sgid, c.fsgid) = (c.euid, c.euid, c.egid, c.egid);
     let old_prm = c.prm;
     c.prm = if c.euid == 0 || c.uid == 0 {
         c.bset | c.inh
@@ -127,11 +130,12 @@ pub fn exec(p: &Process) {
 /// CAP_SETPCAP).
 pub fn capset(p: &Process, eff: u64, prm: u64, inh: u64) -> KResult<()> {
     update(p, |c| {
-        let inh_limit = if c.capable(CAP_SETPCAP) {
-            c.inh | c.bset
-        } else {
-            c.inh | c.prm
-        };
+        // Additions to inheritable: always within the bounding set, and
+        // without CAP_SETPCAP also within permitted.
+        let mut inh_limit = c.inh | c.bset;
+        if !c.capable(CAP_SETPCAP) {
+            inh_limit &= c.inh | c.prm;
+        }
         if prm & !c.prm != 0 || eff & !prm != 0 || inh & !inh_limit != 0 {
             return Err(EPERM);
         }
@@ -260,7 +264,8 @@ pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
 /// Whether `caller` may inspect or modify `target` (ptrace attach,
 /// process_vm_*, pidfd_getfd): Linux PTRACE_MODE_ATTACH_REALCREDS without
 /// an LSM. Same process, or privileged (CAP_SYS_PTRACE), or the caller's
-/// real ids match all of the target's ids and the target is dumpable.
+/// real ids match all of the target's ids, the target is dumpable and its
+/// permitted capabilities are a subset of the caller's.
 pub fn may_access(caller: &Process, target: &Process) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
@@ -272,7 +277,8 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
     let t = *target.cred.lock();
     let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
         && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
-    ids && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
+    // The target may not hold permitted capabilities the caller lacks.
+    ids && t.prm & !c.prm == 0 && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `caller` may send `sig` to `target` (Linux kill_ok_by_cred):
