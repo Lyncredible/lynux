@@ -240,15 +240,13 @@ impl Node for TmpNode {
                 }
             }
             // Zero the tail of the last partial page.
-            if !len.is_multiple_of(PAGE_SIZE as u64) && len < *size {
-                if let Some(&p) = pages.get(keep - 1) {
-                    if p != 0 {
-                        let po = len as usize % PAGE_SIZE;
-                        unsafe {
-                            core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po)
-                        };
-                    }
-                }
+            if !len.is_multiple_of(PAGE_SIZE as u64)
+                && len < *size
+                && let Some(&p) = pages.get(keep - 1)
+                && p != 0
+            {
+                let po = len as usize % PAGE_SIZE;
+                unsafe { core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po) };
             }
             *size = len;
         }
@@ -364,12 +362,11 @@ impl Node for TmpNode {
             if !dir && is_dir {
                 return Err(EISDIR);
             }
-            if is_dir {
-                if let Data::Dir { entries: e, .. } = &*v.data.lock() {
-                    if !e.is_empty() {
-                        return Err(ENOTEMPTY);
-                    }
-                }
+            if is_dir
+                && let Data::Dir { entries: e, .. } = &*v.data.lock()
+                && !e.is_empty()
+            {
+                return Err(ENOTEMPTY);
             }
             entries.remove(name);
             v
@@ -389,6 +386,9 @@ impl Node for TmpNode {
         let nd = downcast(newdir).ok_or(EXDEV)?;
         if nd.dev != self.dev {
             return Err(EXDEV);
+        }
+        if nd.kind() != Kind::Dir {
+            return Err(ENOTDIR);
         }
         let src = {
             let d = self.data.lock();
@@ -415,11 +415,16 @@ impl Node for TmpNode {
                 }
             }
         }
-        if let Ok(existing) = nd.lookup(newname) {
-            if let Some(e) = downcast(&existing) {
-                if core::ptr::eq(e, &*src) {
-                    return Ok(());
-                }
+        let existing = match nd.lookup(newname) {
+            Ok(e) => Some(e),
+            Err(ENOENT) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(existing) = existing {
+            if let Some(e) = downcast(&existing)
+                && core::ptr::eq(e, &*src)
+            {
+                return Ok(());
             }
             let ex_dir = existing.kind() == Kind::Dir;
             if src_dir && !ex_dir {

@@ -142,6 +142,10 @@ fn vfs() {
     assert_eq!((dp.as_str(), last.as_str()), ("/etc", "new"));
     assert_eq!(dir.stat().ino, etc.stat().ino);
     assert!(r("/etc/hello.txt/x", true).is_err());
+    // Renaming into a non-directory must fail and leave the source intact.
+    let file_node = r("/etc/g", true).unwrap().node;
+    assert_eq!(etc.rename("g", &file_node, "x"), Err(crate::errno::ENOTDIR));
+    assert!(r("/etc/g", true).is_ok());
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
 }

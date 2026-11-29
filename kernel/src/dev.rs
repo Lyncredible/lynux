@@ -87,10 +87,10 @@ pub fn has_rdrand() -> bool {
 }
 
 pub fn random_u64() -> u64 {
-    if has_rdrand() {
-        if let Some(v) = rdrand() {
-            return v;
-        }
+    if has_rdrand()
+        && let Some(v) = rdrand()
+    {
+        return v;
     }
     let mut s = RNG.lock();
     if *s == 0 {
