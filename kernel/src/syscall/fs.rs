@@ -391,7 +391,7 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
         return Err(ESPIPE);
     }
     let mut pos = f.pos.lock();
-    let size = f.node.stat().size as i64;
+    let size = f.node.seek_end() as i64;
     let new = match whence {
         0 => off,
         1 => *pos as i64 + off,
@@ -482,23 +482,6 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, _mask: u32, buf: u64) -> KResul
     Ok(0)
 }
 
-pub fn sys_statfs(buf: u64) -> KResult<u64> {
-    let (free, total) = crate::mm::frame::stats();
-    let mut b = [0u8; 120];
-    let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    put(0, 0x0102_1994); // TMPFS_MAGIC
-    put(8, 4096);
-    put(16, total as u64);
-    put(24, free as u64);
-    put(32, free as u64);
-    put(40, 1 << 20);
-    put(48, 1 << 19);
-    put(64, 255);
-    put(72, 4096);
-    uaccess::write_bytes(buf, &b)?;
-    Ok(0)
-}
-
 pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
     let n = lookup_flags(dirfd, p, flags)?;
     if mode & 1 != 0 {
@@ -528,7 +511,11 @@ pub fn sys_getdents64(fd: i32, buf: u64, len: u64) -> KResult<u64> {
         let parent = node.lookup("..").map(|n| n.stat().ino).unwrap_or(1);
         entries.push(("..".into(), parent, 4));
     }
-    for e in node.readdir()? {
+    // The cursor is the last name returned: entries must be visited in name order.
+    let mut list = node.readdir()?;
+    list.retain(|e| e.name != "." && e.name != "..");
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in list {
         if cursor
             .as_ref()
             .is_some_and(|c| e.name.as_str() <= c.as_str())

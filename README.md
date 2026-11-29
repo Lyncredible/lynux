@@ -4,6 +4,7 @@ A Linux-ABI-compatible x86_64 kernel written in Rust. Runs unmodified distro bin
 
 Status: boots under QEMU/KVM, runs Ubuntu's zsh/bash/coreutils/git/curl, clones over HTTPS and
 runs the [dotfiles](https://github.com/Lyncredible/dotfiles) end to end (`make test-live K=dotfiles`).
+Mounts and boots from ext2/ext3 on virtio-blk (`root=/dev/vda`).
 
 ## Quick start
 ```
@@ -11,7 +12,9 @@ make build          # kernel: target/x86_64-unknown-none/release/lynux
 make test           # boot tests in QEMU (KVM if available)
 make run CMDLINE=…  # boot interactively
 ```
-Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3.
+Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fsprogs.
+
+Disk boot: `tools/qemu.sh KERNEL "" "root=/dev/vda init=/bin/sh" -drive file=disk.img,if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0,disable-modern=on`.
 
 ## Layout
 - `kernel/` kernel crate (PVH boot, x86_64)

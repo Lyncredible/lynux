@@ -1,5 +1,6 @@
 //! Virtual filesystem layer.
 pub mod cpio;
+pub mod ext2;
 pub mod path;
 pub mod procfs;
 
@@ -105,6 +106,19 @@ pub struct Stat {
     pub ctime: Timespec,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatFs {
+    pub magic: u64,
+    pub bsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namelen: u64,
+    pub flags: u64,
+}
+
 pub struct DirEntry {
     pub name: String,
     pub ino: u64,
@@ -139,6 +153,21 @@ pub trait Node: Send + Sync {
     }
     fn truncate(&self, len: u64) -> KResult<()> {
         Err(EINVAL)
+    }
+    /// A writable MAP_SHARED mapping of this file was created: its cached
+    /// pages may change behind the filesystem's back.
+    fn map_shared_writable(&self) {}
+    /// Write cached data and metadata to stable storage (fsync/msync).
+    fn fsync(&self) -> KResult<()> {
+        Ok(())
+    }
+    /// statfs(2) for the filesystem containing this node (None: tmpfs-like defaults).
+    fn statfs(&self) -> Option<StatFs> {
+        None
+    }
+    /// End position for SEEK_END (block devices: device size, though st_size is 0).
+    fn seek_end(&self) -> u64 {
+        self.stat().size
     }
     /// Physical frame holding page `idx` of the file (allocated if needed).
     fn get_page(&self, idx: u64) -> KResult<u64> {

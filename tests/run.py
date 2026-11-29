@@ -15,14 +15,21 @@ TESTS = {}
 
 
 def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None,
-         fixture=None, live=False):
+         fixture=None, live=False, disks=(), boots=1):
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
     `send` is typed. `fixture="https"` starts the local HTTPS server and passes
     its URL as $FIXTURE. `live` tests reach the Internet and run only with
-    LYNUX_LIVE=1."""
+    LYNUX_LIVE=1.
+
+    `disks`: list of (size_mib, prepare, check) for virtio-blk disks vda, vdb...
+    A fresh image is created per run; `prepare` (host shell command, image path
+    as $IMG, or None) runs before boot and `check` after the last boot (non-zero
+    exit fails the test). `boots`: boot count; each boot must pass (persistence),
+    with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT."""
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
-                       timeout=timeout, needs=needs, script=script, fixture=fixture, live=live)
+                       timeout=timeout, needs=needs, script=script, fixture=fixture, live=live,
+                       disks=list(disks), boots=boots)
 
 
 test("boot", "test=boot", ["TEST PASS boot"])
@@ -56,16 +63,46 @@ def run_one(name, t, verbose):
         kv = "env.FIXTURE=https://10.0.2.2:%s" % port
         head, sep, rest = cmdline.partition(" -- ")  # kernel args go before init's "--"
         cmdline = "%s %s%s%s" % (head, kv, sep, rest)
+    extra, imgs = [], []
+    for i, (size, prep, _) in enumerate(t["disks"]):
+        img = os.path.join(ROOT, "build/disk-%s-%d.img" % (name, i))
+        if os.path.exists(img):
+            os.unlink(img)
+        with open(img, "wb") as f:
+            f.truncate(size << 20)
+        if prep:
+            r = subprocess.run(prep, shell=True, env=dict(os.environ, IMG=img), capture_output=True, text=True)
+            if r.returncode:
+                return False, "disk prepare failed: %s" % (r.stdout + r.stderr)[-2000:]
+        imgs.append(img)
+        extra += ["-drive", "file=%s,if=none,id=d%d,format=raw" % (img, i),
+                  "-device", "virtio-blk-pci,drive=d%d,disable-modern=on" % i]
     start = time.time()
+    out, ok = "", True
     try:
-        out, code = run_qemu([QEMU, KERNEL, initrd, cmdline], t["timeout"], t["script"] or [])
+        for boot in range(1, t["boots"] + 1):
+            cl = cmdline
+            if t["boots"] > 1:
+                head, sep, rest = cl.partition(" -- ")
+                cl = "%s env.BOOT=%d%s%s" % (head, boot, sep, rest)
+            o, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [])
+            out += o
+            if code != QEMU_PASS or "KERNEL PANIC" in o:
+                ok = False
+                break
     finally:
         if server:
             server.kill()
             server.wait()
     dt = time.time() - start
     missing = [e for e in t["expect"] if e not in out]
-    ok = code == QEMU_PASS and not missing and "KERNEL PANIC" not in out
+    ok = ok and not missing
+    for (size, _, check), img in zip(t["disks"], imgs):
+        if ok and check:
+            r = subprocess.run(check, shell=True, env=dict(os.environ, IMG=img), capture_output=True, text=True)
+            if r.returncode:
+                ok = False
+                out += "\ndisk check failed:\n" + (r.stdout + r.stderr)[-3000:]
     if verbose or not ok:
         sys.stdout.write(out[-6000:] + "\n")
     msg = "%.1fs exit=%s" % (dt, code)

@@ -339,7 +339,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 14] = [
+    const NAMES: [(&str, Kind); 15] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -351,6 +351,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("comm", Kind::File),
         ("maps", Kind::File),
         ("mounts", Kind::File),
+        ("mountinfo", Kind::File),
         ("statm", Kind::File),
         ("task", Kind::Dir),
         ("limits", Kind::File),
@@ -420,6 +421,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                         .unwrap_or_default()
                 }),
                 "mounts" => genf(ino, || mounts().into_bytes()),
+                "mountinfo" => genf(ino, || mountinfo().into_bytes()),
                 "statm" => genf(ino, || b"1000 500 100 100 0 500 0\n".to_vec()),
                 "limits" => genf(ino, || {
                     b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 4096                 files\n".to_vec()
@@ -455,8 +457,54 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
     })
 }
 
+fn root_entry() -> super::path::MountInfo {
+    super::path::root_info().unwrap_or(super::path::MountInfo {
+        source: "rootfs".into(),
+        target: "/".into(),
+        fstype: "rootfs".into(),
+        ro: false,
+        dev: 0,
+    })
+}
+
 fn mounts() -> String {
-    "rootfs / tmpfs rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /tmp tmpfs rw 0 0\n".into()
+    let mut s = String::new();
+    for m in core::iter::once(root_entry()).chain(super::path::mounts()) {
+        if m.target == "/" && m.fstype == "rootfs" {
+            s += "rootfs / rootfs rw 0 0\n";
+            continue;
+        }
+        s += &format!(
+            "{} {} {} {},relatime 0 0\n",
+            m.source,
+            m.target,
+            m.fstype,
+            if m.ro { "ro" } else { "rw" }
+        );
+    }
+    s
+}
+
+fn mountinfo() -> String {
+    let mut s = String::new();
+    for (i, m) in core::iter::once(root_entry())
+        .chain(super::path::mounts())
+        .enumerate()
+    {
+        let o = if m.ro { "ro" } else { "rw" };
+        s += &format!(
+            "{} 1 {}:{} / {} {},relatime - {} {} {}\n",
+            i + 1,
+            m.dev >> 8,
+            m.dev & 0xff,
+            m.target,
+            o,
+            m.fstype,
+            m.source,
+            o
+        );
+    }
+    s
 }
 
 fn meminfo() -> String {
@@ -552,7 +600,9 @@ pub fn root() -> Arc<dyn Node> {
                     .into_bytes()
                 }),
                 "mounts" => genf(ino, || mounts().into_bytes()),
-                "filesystems" => genf(ino, || b"nodev\ttmpfs\nnodev\tproc\n".to_vec()),
+                "filesystems" => genf(ino, || {
+                    b"nodev\ttmpfs\nnodev\tproc\n\text2\n\text3\n\text4\n".to_vec()
+                }),
                 "loadavg" => genf(ino, || {
                     format!("0.00 0.00 0.00 1/{} 1\n", task::all_processes().len()).into_bytes()
                 }),
@@ -651,7 +701,17 @@ fn sys_dir() -> Arc<dyn Node> {
 pub fn mount_proc() {
     let r = super::path::root();
     if let Ok(dir) = r.lookup("proc") {
-        super::path::mount(dir, root());
+        super::path::mount(
+            dir,
+            root(),
+            super::path::MountInfo {
+                source: "proc".into(),
+                target: "/proc".into(),
+                fstype: "proc".into(),
+                ro: false,
+                dev: 0,
+            },
+        );
     }
 }
 

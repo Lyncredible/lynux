@@ -4,12 +4,34 @@ use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
 
+/// What /proc/mounts shows for a mount.
+#[derive(Clone)]
+pub struct MountInfo {
+    pub source: String,
+    pub target: String,
+    pub fstype: String,
+    pub ro: bool,
+    /// st_dev of the mounted filesystem.
+    pub dev: u64,
+}
+
 struct Mount {
     point: Arc<dyn Node>,
     root: Arc<dyn Node>,
+    info: MountInfo,
 }
 
 static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
+static ROOT_INFO: SpinLock<Option<MountInfo>> = SpinLock::new(None);
+
+pub fn set_root_info(i: MountInfo) {
+    *ROOT_INFO.lock() = Some(i);
+}
+
+/// The root filesystem's entry (None: initramfs rootfs).
+pub fn root_info() -> Option<MountInfo> {
+    ROOT_INFO.lock().clone()
+}
 static ROOT: SpinLock<Option<Arc<dyn Node>>> = SpinLock::new(None);
 
 pub fn set_root(r: Arc<dyn Node>) {
@@ -21,11 +43,49 @@ pub fn root() -> Arc<dyn Node> {
 }
 
 /// Mount `fs_root` on top of directory `point`.
-pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>) {
+pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
     MOUNTS.lock().push(Mount {
         point,
         root: fs_root,
+        info,
     });
+}
+
+/// The mount whose root is `root` (the node a path to a mount point resolves to).
+pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
+    let k = key(root);
+    MOUNTS
+        .lock()
+        .iter()
+        .rev()
+        .find(|m| key(&m.root) == k)
+        .map(|m| m.info.clone())
+}
+
+/// Detach the topmost mount whose root is `root`; EBUSY if something is mounted on top of it.
+pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+    let k = key(root);
+    let mut m = MOUNTS.lock();
+    let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+    let target = m[i].info.target.clone();
+    if m[i + 1..]
+        .iter()
+        .any(|x| x.info.target.starts_with(&target) && x.info.target != target)
+    {
+        return Err(EBUSY);
+    }
+    Ok(m.remove(i).info)
+}
+
+pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) {
+    let k = key(root);
+    if let Some(x) = MOUNTS.lock().iter_mut().rev().find(|x| key(&x.root) == k) {
+        x.info.ro = ro;
+    }
+}
+
+pub fn mounts() -> Vec<MountInfo> {
+    MOUNTS.lock().iter().map(|m| m.info.clone()).collect()
 }
 
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {
