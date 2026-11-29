@@ -76,6 +76,8 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// access(2) in progress: (uid, gid, caps) used instead of the fs ids.
+    pub access_cred: SpinLock<Option<(u32, u32, u64)>>,
     pub ptrace: ptrace::PtraceTask,
     pub times: acct::Times,
 }
@@ -182,6 +184,8 @@ pub struct Process {
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
+    /// Supplementary groups (setgroups).
+    pub groups: SpinLock<Vec<u32>>,
 }
 
 impl Process {
@@ -222,6 +226,7 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
+            groups: SpinLock::new(Vec::new()),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -329,6 +334,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        access_cred: SpinLock::new(None),
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
     });

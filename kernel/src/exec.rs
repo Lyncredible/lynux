@@ -244,6 +244,7 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
         let t = crate::task::current();
         let fsx = t.fs().lock().clone();
         let inode = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?.node;
+        crate::fs::perm::may_exec(&*inode)?;
         let ielf = parse(&inode)?;
         let (ilo, ihi) = load_bias_span(&ielf);
         let ibase = if ielf.ty == ET_DYN {
@@ -380,6 +381,7 @@ pub fn resolve_script(
         let t = crate::task::current();
         let fsx = t.fs().lock().clone();
         node = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?.node;
+        crate::fs::perm::may_exec(&*node)?;
         path = interp.to_string();
     }
     Err(ELOOP)

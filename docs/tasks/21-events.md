@@ -31,7 +31,7 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   pidfd_getfd, process_vm_* and ptrace attach require privilege or matching
   ids plus a dumpable target; kill, tgkill and pidfd_send_signal use the
   Linux signal permission rule. RESOLVE_CACHED always gives EAGAIN (no
-  cache-only walk). Not enforced yet: file permissions.
+  cache-only walk). File permissions: task 22.
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,

@@ -108,11 +108,21 @@ pub fn sys_getrandom(buf: u64, len: u64, _flags: u32) -> KResult<u64> {
     Ok(len as u64)
 }
 
-pub fn sys_getgroups(size: i32, _list: u64) -> KResult<u64> {
+pub fn sys_getgroups(size: i32, list: u64) -> KResult<u64> {
     if size < 0 {
         return Err(EINVAL);
     }
-    Ok(0)
+    let g = current().process.groups.lock().clone();
+    if size == 0 {
+        return Ok(g.len() as u64);
+    }
+    if (size as usize) < g.len() {
+        return Err(EINVAL);
+    }
+    for (i, v) in g.iter().enumerate() {
+        uaccess::write::<u32>(list + 4 * i as u64, *v)?;
+    }
+    Ok(g.len() as u64)
 }
 
 pub fn sys_getresid(a: u64, b: u64, c: u64, gid: bool) -> KResult<u64> {
@@ -158,25 +168,147 @@ pub fn sys_setfsid(v: u32, gid: bool) -> KResult<u64> {
     Ok(crate::task::cred::setfsid(&current().process, v, gid) as u64)
 }
 
-/// Supplementary groups aren't kept; setting them needs privilege.
-pub fn sys_setgroups() -> KResult<u64> {
-    if current().process.cred.lock().privileged() {
-        Ok(0)
-    } else {
-        Err(EPERM)
+/// setgroups: privileged; at most NGROUPS_MAX (65536) entries.
+pub fn sys_setgroups(size: i32, list: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(crate::task::cred::CAP_SETGID) {
+        return Err(EPERM);
+    }
+    if !(0..=65536).contains(&size) {
+        return Err(EINVAL);
+    }
+    let mut g = alloc::vec::Vec::with_capacity(size as usize);
+    for i in 0..size as u64 {
+        g.push(uaccess::read::<u32>(list + 4 * i)?);
+    }
+    g.sort_unstable();
+    g.dedup();
+    *current().process.groups.lock() = g;
+    Ok(0)
+}
+
+const CAP_V1: u32 = 0x1998_0330;
+const CAP_V2: u32 = 0x2007_1026;
+const CAP_V3: u32 = 0x2008_0522;
+
+/// Number of 32-bit data words for a capability header version. An
+/// unknown version is answered with the preferred one: `None` for a probe
+/// without data, EINVAL otherwise.
+fn cap_words(hdr: u64, data: u64) -> KResult<Option<usize>> {
+    match uaccess::read::<u32>(hdr)? {
+        CAP_V1 => Ok(Some(1)),
+        CAP_V2 | CAP_V3 => Ok(Some(2)),
+        _ => {
+            uaccess::write::<u32>(hdr, CAP_V3)?;
+            if data == 0 { Ok(None) } else { Err(EINVAL) }
+        }
     }
 }
 
-pub fn sys_capget(_hdr: u64, data: u64) -> KResult<u64> {
-    if data != 0 {
-        uaccess::write_bytes(data, &[0xffu8; 24])?;
+pub fn sys_capget(hdr: u64, data: u64) -> KResult<u64> {
+    let Some(n) = cap_words(hdr, data)? else {
+        return Ok(0);
+    };
+    let pid = uaccess::read::<i32>(hdr + 4)?;
+    if pid < 0 {
+        return Err(EINVAL);
+    }
+    let c = if pid == 0 || pid as u32 == current().pid() {
+        *current().process.cred.lock()
+    } else {
+        *find_process(pid as u32).ok_or(ESRCH)?.cred.lock()
+    };
+    if data == 0 {
+        return Ok(0);
+    }
+    for i in 0..n {
+        let sh = 32 * i;
+        for (k, v) in [c.eff, c.prm, c.inh].into_iter().enumerate() {
+            uaccess::write::<u32>(data + 12 * i as u64 + 4 * k as u64, (v >> sh) as u32)?;
+        }
     }
     Ok(0)
 }
 
-pub fn sys_prctl(op: i32, a2: u64, _a3: u64) -> KResult<u64> {
+pub fn sys_capset(hdr: u64, data: u64) -> KResult<u64> {
+    let Some(n) = cap_words(hdr, data)? else {
+        return Err(EINVAL);
+    };
+    let pid = uaccess::read::<i32>(hdr + 4)?;
+    if pid != 0 && pid as u32 != current().pid() {
+        return Err(EPERM);
+    }
+    let mut sets = [0u64; 3];
+    for i in 0..n {
+        for (k, s) in sets.iter_mut().enumerate() {
+            let v = uaccess::read::<u32>(data + 12 * i as u64 + 4 * k as u64)? as u64;
+            *s |= v << (32 * i);
+        }
+    }
+    crate::task::cred::capset(&current().process, sets[0], sets[1], sets[2])?;
+    Ok(0)
+}
+
+pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
+    use crate::task::cred::{self, CAP_LAST_CAP, CAP_SETPCAP};
     let t = current();
+    let p = &t.process;
     match op {
+        7 => Ok(p.cred.lock().keepcaps as u64), // PR_GET_KEEPCAPS
+        8 => {
+            // PR_SET_KEEPCAPS
+            if a2 > 1 {
+                return Err(EINVAL);
+            }
+            cred::modify(p, |c| {
+                c.keepcaps = a2 == 1;
+                Ok(0)
+            })
+        }
+        23 | 24 => {
+            // PR_CAPBSET_READ / PR_CAPBSET_DROP
+            if a2 > CAP_LAST_CAP as u64 {
+                return Err(EINVAL);
+            }
+            if op == 23 {
+                return Ok((p.cred.lock().bset >> a2) & 1);
+            }
+            cred::modify(p, |c| {
+                if !c.capable(CAP_SETPCAP) {
+                    return Err(EPERM);
+                }
+                c.bset &= !(1 << a2);
+                Ok(0)
+            })
+        }
+        27 => Ok(0), // PR_GET_SECUREBITS
+        28 => {
+            // PR_SET_SECUREBITS: only the default (none) is supported.
+            if !cred::capable(CAP_SETPCAP) {
+                Err(EPERM)
+            } else if a2 == 0 {
+                Ok(0)
+            } else {
+                Err(EINVAL)
+            }
+        }
+        38 => {
+            // PR_SET_NO_NEW_PRIVS (one-way; set-id exec isn't honored anyway)
+            if a2 != 1 {
+                return Err(EINVAL);
+            }
+            cred::modify(p, |c| {
+                c.no_new_privs = true;
+                Ok(0)
+            })
+        }
+        39 => Ok(p.cred.lock().no_new_privs as u64), // PR_GET_NO_NEW_PRIVS
+        47 => match a2 {
+            // PR_CAP_AMBIENT: the ambient set is always empty.
+            1..=3 if a3 > CAP_LAST_CAP as u64 => Err(EINVAL),
+            1 | 3 | 4 => Ok(0), // IS_SET, LOWER, CLEAR_ALL
+            2 => Err(EPERM),    // RAISE: not supported
+            _ => Err(EINVAL),
+        },
         15 => {
             // PR_SET_NAME
             let n = uaccess::read_cstr(a2, 16).unwrap_or_default();

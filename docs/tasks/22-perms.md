@@ -1,0 +1,30 @@
+# 22: File permissions and capabilities
+
+Goal: unprivileged users work as on Linux. `setpriv` drops to uid 1000, and
+shell, git, gcc and python3 run under real permission checks.
+
+- [x] DAC (`fs/perm.rs`): mode bits against fsuid/fsgid and supplementary
+  groups. Checked on the search of every path component, open (and
+  O_TRUNC), create/mkdir/mknod/symlink/link, unlink/rmdir/rename (sticky
+  directories; a moved directory needs write), truncate, exec, chdir.
+  access(2) uses the real ids; with AT_EACCESS, the effective ones.
+- [x] Ownership: new nodes get the caller's fs ids. In a setgid directory
+  they get its group, and new subdirectories inherit the setgid bit.
+  chmod needs the owner (setgid is dropped outside the group), and chown
+  follows the chown_ok/chgrp_ok rules. chown clears setuid/setgid. utimes
+  needs the owner for explicit times, or write permission for "now".
+- [x] Supplementary groups: setgroups/getgroups, shown in `/proc/<pid>/status`.
+- [x] Capabilities: effective/permitted/inheritable/bounding sets.
+  - uid changes follow cap_emulate_setxuid, with the fsuid fixup and
+    KEEPCAPS. exec applies the root rules (no file capabilities).
+  - capget/capset with version probing. prctl supports KEEPCAPS,
+    CAPBSET_READ/DROP, the ambient set (always empty),
+    SECUREBITS (0 only) and NO_NEW_PRIVS.
+  - `/proc/sys/kernel/cap_last_cap` and the `Cap*` status lines.
+- [x] Privilege checks are per capability: DAC_OVERRIDE/READ_SEARCH, FOWNER,
+  CHOWN, FSETID, SETUID/SETGID, KILL, SYS_PTRACE, SYS_CHROOT, MKNOD.
+- Not done: honoring set-id binaries on exec, file capabilities, ACLs,
+  permission checks for AF_UNIX socket paths, clearing setuid on write.
+
+Tests: `perm` (C, rules plus capability transitions) and `users` (setpriv
+workload: denied access, git, gcc, python3).

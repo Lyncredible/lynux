@@ -2,6 +2,7 @@
 use crate::errno::*;
 use crate::fd::*;
 use crate::fs::path::{self, Base, Resolved};
+use crate::fs::perm::{self, MAY_EXEC, MAY_READ, MAY_WRITE};
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::current;
@@ -132,6 +133,7 @@ fn open_node_r(
 ) -> KResult<Arc<File>> {
     let umask = current().fs().lock().umask;
     let follow = flags & O_NOFOLLOW == 0;
+    let mut created = false;
     let r = if flags & O_CREAT != 0 {
         let (dir, dpath, name) = lookup_parent_at_r(dirfd, p, restrict)?;
         match dir.lookup(&name) {
@@ -182,7 +184,10 @@ fn open_node_r(
                 if name == "." {
                     return Err(EISDIR);
                 }
+                perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
                 let n = dir.create(&name, Kind::File, mode & !umask, 0)?;
+                perm::init_owner(&*dir, &*n);
+                created = true;
                 crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
                 Resolved {
                     node: n,
@@ -204,6 +209,18 @@ fn open_node_r(
     }
     if kind == Kind::Dir && flags & O_ACCMODE != O_RDONLY {
         return Err(EISDIR);
+    }
+    // A file this call created is opened as requested regardless of its mode.
+    if !created && flags & O_PATH == 0 {
+        let mut mask = match flags & O_ACCMODE {
+            O_RDONLY => MAY_READ,
+            O_WRONLY => MAY_WRITE,
+            _ => MAY_READ | MAY_WRITE,
+        };
+        if flags & O_TRUNC != 0 {
+            mask |= MAY_WRITE;
+        }
+        perm::check(&*r.node, mask)?;
     }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
         r.node.truncate(0)?;
@@ -315,6 +332,7 @@ fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
     if dir.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
+    perm::check(&*dir.node, MAY_WRITE | MAY_EXEC)?;
     if flags & O_ACCMODE == O_RDONLY {
         return Err(EINVAL);
     }
@@ -662,14 +680,25 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, _mask: u32, buf: u64) -> KResul
 }
 
 pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
-    let n = lookup_flags(dirfd, p, flags)?;
-    if mode & 1 != 0 {
-        let s = n.stat();
-        if s.mode & 0o111 == 0 && n.kind() != Kind::Dir {
-            return Err(EACCES);
-        }
+    if mode & !7 != 0 {
+        return Err(EINVAL);
     }
-    Ok(0)
+    // Checked as the real ids, or the effective ones with AT_EACCESS; the
+    // walk itself uses the fs ids, as Linux (which also switches those).
+    // One identity for the walk and the final check: the real ids, or the
+    // ordinary fs credentials with AT_EACCESS.
+    let run = || -> KResult<u64> {
+        let n = lookup_flags(dirfd, p, flags & !0x200)?;
+        if mode != 0 {
+            perm::check(&*n, mode)?;
+        }
+        Ok(0)
+    };
+    if flags & 0x200 != 0 {
+        run()
+    } else {
+        perm::as_real_ids(run)
+    }
 }
 
 // ---- directories ----
@@ -740,6 +769,9 @@ pub fn sys_getcwd(buf: u64, size: u64) -> KResult<u64> {
 }
 
 fn set_cwd(r: Resolved) -> KResult<u64> {
+    if r.node.kind() == Kind::Dir {
+        perm::check(&*r.node, MAY_EXEC)?;
+    }
     if r.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
@@ -766,10 +798,14 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
 
 pub fn sys_chroot(p: u64) -> KResult<u64> {
     let s = user_path(p)?;
+    if !crate::task::cred::capable(crate::task::cred::CAP_SYS_CHROOT) {
+        return Err(EPERM);
+    }
     let r = lookup_at(AT_FDCWD, &s, true)?;
     if r.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
+    perm::check(&*r.node, MAY_EXEC)?;
     current().fs().lock().root = r.node;
     Ok(0)
 }
@@ -780,8 +816,10 @@ pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
     if name == "." || name == ".." || dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let umask = current().fs().lock().umask;
     let n = dir.create(&name, Kind::Dir, mode & !umask & 0o7777, 0)?;
+    perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
     Ok(0)
 }
@@ -795,7 +833,15 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
     } else {
         Kind::from_mode(mode)
     };
+    // Device nodes need privilege (CAP_MKNOD).
+    if matches!(kind, Kind::CharDev | Kind::BlockDev)
+        && !crate::task::cred::capable(crate::task::cred::CAP_MKNOD)
+    {
+        return Err(EPERM);
+    }
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let n = dir.create(&name, kind, mode & !umask & 0o7777, dev)?;
+    perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
     Ok(0)
 }
@@ -807,6 +853,9 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     let child = dir.lookup(&name).ok();
+    if let Some(c) = &child {
+        perm::may_delete(&*dir, &**c)?;
+    }
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     if let Some(c) = child {
         crate::inotify::unhash(&*dir, &name, &*c);
@@ -828,6 +877,15 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     }
     let node = odir.lookup(&oname)?;
     let target = ndir.lookup(&nname).ok();
+    perm::may_delete(&*odir, &*node)?;
+    match &target {
+        Some(t) => perm::may_delete(&*ndir, &**t)?,
+        None => perm::check(&*ndir, MAY_WRITE | MAY_EXEC)?,
+    }
+    // Moving a directory to a new parent rewrites its "..".
+    if node.kind() == Kind::Dir && !same_node(&odir, &ndir) {
+        perm::check(&*node, MAY_WRITE)?;
+    }
     odir.rename(&oname, &ndir, &nname)?;
     // Both names already refer to the same inode: a successful no-op, with
     // no events and no entry changes (as Linux).
@@ -863,6 +921,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
     )?;
     let ns = user_path(np)?;
     let (dir, _, name) = lookup_parent_at(nd, &ns)?;
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);
     crate::inotify::dir_event(&*dir, &name, Some(&*target), crate::inotify::IN_CREATE, 0);
@@ -876,7 +935,9 @@ pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> KResult<u64> {
     if dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let n = dir.symlink(&name, &t)?;
+    perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
     Ok(0)
 }
@@ -896,14 +957,14 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
 
 pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, _f: u32) -> KResult<u64> {
     let (n, r) = lookup_flags_path(dirfd, p, 0)?;
-    n.set_mode(mode)?;
+    n.set_mode(chmod_mode(&*n, mode)?)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
 pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
     let f = file(fd)?;
-    f.node.set_mode(mode)?;
+    f.node.set_mode(chmod_mode(&*f.node, mode)?)?;
     crate::inotify::file_event(&f, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -912,16 +973,46 @@ fn id(v: u32) -> Option<u32> {
     if v == u32::MAX { None } else { Some(v) }
 }
 
+/// chmod: owner or privileged; an unprivileged caller outside the file's
+/// group can't set setgid on a non-directory (silently dropped, as Linux).
+fn chmod_mode(n: &dyn Node, mode: u32) -> KResult<u32> {
+    perm::owner(n)?;
+    let s = n.stat();
+    if n.kind() != Kind::Dir && !perm::may_keep_sgid(s.gid) {
+        return Ok(mode & !perm::S_ISGID);
+    }
+    Ok(mode)
+}
+
+/// chown with permission checks; a non-directory loses setuid (and
+/// setgid if group-executable) when an id is set.
+fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
+    let (u, g) = (id(uid), id(gid));
+    let s = n.stat();
+    perm::may_chown(&s, u, g)?;
+    n.set_owner(u, g)?;
+    if (u.is_some() || g.is_some()) && n.kind() != Kind::Dir {
+        let mut kill = perm::S_ISUID;
+        if s.mode & 0o010 != 0 {
+            kill |= perm::S_ISGID;
+        }
+        if s.mode & kill != 0 {
+            n.set_mode(s.mode & 0o7777 & !kill)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn sys_fchownat(dirfd: i32, p: u64, uid: u32, gid: u32, flags: u32) -> KResult<u64> {
     let (n, r) = lookup_flags_path(dirfd, p, flags)?;
-    n.set_owner(id(uid), id(gid))?;
+    chown(&*n, uid, gid)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
 pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> KResult<u64> {
     let f = file(fd)?;
-    f.node.set_owner(id(uid), id(gid))?;
+    chown(&*f.node, uid, gid)?;
     crate::inotify::file_event(&f, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -940,6 +1031,10 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
     }
     let s = user_path(p)?;
     let r = lookup_at(AT_FDCWD, &s, true)?;
+    if r.node.kind() == Kind::Dir {
+        return Err(EISDIR);
+    }
+    perm::check(&*r.node, MAY_WRITE)?;
     r.node.truncate(len as u64)?;
     crate::inotify::entry_event(
         r.parent.as_deref(),
@@ -975,14 +1070,25 @@ pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
     Ok(0)
 }
 
-fn timespec_at(p: u64) -> KResult<Option<Timespec>> {
+/// A utimensat time and whether it is explicit (not UTIME_NOW/OMIT).
+fn timespec_at(p: u64) -> KResult<(Option<Timespec>, bool)> {
     let sec: i64 = uaccess::read(p)?;
     let nsec: i64 = uaccess::read(p + 8)?;
     Ok(match nsec {
-        0x3fff_ffff => Some(Timespec::now()), // UTIME_NOW
-        0x3fff_fffe => None,                  // UTIME_OMIT
-        _ => Some(Timespec { sec, nsec }),
+        0x3fff_ffff => (Some(Timespec::now()), false), // UTIME_NOW
+        0x3fff_fffe => (None, false),                  // UTIME_OMIT
+        _ => (Some(Timespec { sec, nsec }), true),
     })
+}
+
+/// Setting explicit times needs ownership (EPERM); setting them to now
+/// also works with write permission (EACCES otherwise).
+fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
+    match perm::owner(n) {
+        Ok(()) => Ok(()),
+        Err(e) if explicit => Err(e),
+        Err(_) => perm::check(n, MAY_WRITE),
+    }
 }
 
 pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
@@ -995,8 +1101,16 @@ pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64>
     let (a, m) = if times == 0 {
         (Some(Timespec::now()), Some(Timespec::now()))
     } else {
-        (timespec_at(times)?, timespec_at(times + 16)?)
+        let ((a, ea), (m, em)) = (timespec_at(times)?, timespec_at(times + 16)?);
+        if a.is_none() && m.is_none() {
+            return Ok(0);
+        }
+        may_set_times(&*n, ea || em)?;
+        (a, m)
     };
+    if times == 0 {
+        may_set_times(&*n, false)?;
+    }
     n.set_times(a, m)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
@@ -1004,6 +1118,7 @@ pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64>
 
 pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
     let n = lookup_flags(dirfd, p, 0)?;
+    may_set_times(&*n, times != 0)?;
     if times == 0 {
         n.set_times(Some(Timespec::now()), Some(Timespec::now()))?;
     } else {
@@ -1022,6 +1137,7 @@ pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
 
 pub fn sys_utime(p: u64, times: u64) -> KResult<u64> {
     let n = lookup_flags(AT_FDCWD, p, 0)?;
+    may_set_times(&*n, times != 0)?;
     if times == 0 {
         n.set_times(Some(Timespec::now()), Some(Timespec::now()))?;
     } else {

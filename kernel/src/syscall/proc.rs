@@ -120,6 +120,7 @@ fn do_clone(
         p.nice
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         *p.cred.lock() = *me.process.cred.lock();
+        *p.groups.lock() = me.process.groups.lock().clone();
         p.dumpable.store(
             me.process.dumpable.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -209,12 +210,7 @@ pub fn sys_execve(
         let r = lookup_at(dirfd, &p, true)?;
         (r.node, r.path)
     };
-    if node.kind() == crate::fs::Kind::Dir {
-        return Err(EACCES);
-    }
-    if node.stat().mode & 0o111 == 0 {
-        return Err(EACCES);
-    }
+    crate::fs::perm::may_exec(&*node)?;
     let shown = if p.starts_with('/') || dirfd != AT_FDCWD {
         canon.clone()
     } else {
@@ -269,6 +265,7 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::task::itimer::exec(&me.process);
     // A new image is dumpable again (set-id binaries aren't honored).
     me.process.dumpable.store(true, Ordering::Relaxed);
+    crate::task::cred::exec(&me.process);
     {
         let mut s = me.process.sig.lock();
         for a in s.actions.iter_mut() {
