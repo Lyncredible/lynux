@@ -129,6 +129,13 @@ static void t_udp(void) {
     struct timespec to = {2, 0};
     CHECK(recvmmsg(s, mm, 2, 0, &to) == 2 && mm[0].msg_len > 12 && mm[1].msg_len > 12);
     CHECK(to.tv_sec <= 2 && (to.tv_sec < 2 || to.tv_nsec == 0));
+    // A huge valid timeout must not overflow into an already-expired deadline:
+    // with 2 datagrams queued and vlen 2, both are returned.
+    CHECK(send(s, q, n, 0) == n);
+    CHECK(send(s, q, n, 0) == n);
+    usleep(500000);
+    struct timespec huge = {0x7fffffffffffffffLL, 999999999};
+    CHECK(recvmmsg(s, mm, 2, 0, &huge) == 2 && huge.tv_sec > 1000000000);
     close(s);
 }
 
