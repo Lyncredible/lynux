@@ -60,25 +60,54 @@ fn cmos(reg: u8) -> u8 {
     }
 }
 
+/// Raw RTC registers: seconds, minutes, hours, day, month, year (2-digit).
+pub type RtcRegs = [u8; 6];
+
+fn rtc_snapshot() -> RtcRegs {
+    [cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9)]
+}
+
+fn rtc_updating() -> bool {
+    cmos(0x0a) & 0x80 != 0
+}
+
 fn read_rtc() -> u64 {
-    while cmos(0x0a) & 0x80 != 0 {}
-    let (mut s, mut m, mut h, mut d, mut mo, mut y) =
-        (cmos(0), cmos(2), cmos(4), cmos(7), cmos(8), cmos(9) as u64);
-    let b = cmos(0x0b);
-    let bcd = |v: u8| (v & 0xf) + (v >> 4) * 10;
-    if b & 0x04 == 0 {
-        s = bcd(s);
-        m = bcd(m);
-        h = bcd(h & 0x7f) | (h & 0x80);
-        d = bcd(d);
-        mo = bcd(mo);
-        y = bcd(y as u8) as u64;
+    // Re-read until two consecutive snapshots taken outside an update agree.
+    let mut prev = None;
+    loop {
+        while rtc_updating() {}
+        let snap = rtc_snapshot();
+        if rtc_updating() {
+            prev = None;
+            continue;
+        }
+        if prev == Some(snap) {
+            return rtc_to_epoch(snap, cmos(0x0b));
+        }
+        prev = Some(snap);
     }
-    if b & 0x02 == 0 && h & 0x80 != 0 {
-        h = ((h & 0x7f) + 12) % 24;
+}
+
+/// Convert raw RTC registers to Unix seconds given status register B.
+pub fn rtc_to_epoch(r: RtcRegs, status_b: u8) -> u64 {
+    let bcd = |v: u8| {
+        if status_b & 0x04 == 0 {
+            (v & 0xf) + (v >> 4) * 10
+        } else {
+            v
+        }
+    };
+    let pm = r[2] & 0x80 != 0;
+    let mut h = bcd(r[2] & 0x7f);
+    if status_b & 0x02 == 0 {
+        // 12-hour mode: 12 AM = 0, 12 PM = 12.
+        h %= 12;
+        if pm {
+            h += 12;
+        }
     }
-    let year = 2000 + y;
-    days_from_civil(year as i64, mo as u32, d as u32) as u64 * 86400
+    let (s, m, d, mo, y) = (bcd(r[0]), bcd(r[1]), bcd(r[3]), bcd(r[4]), bcd(r[5]));
+    days_from_civil(2000 + y as i64, mo as u32, d as u32) as u64 * 86400
         + h as u64 * 3600
         + m as u64 * 60
         + s as u64
