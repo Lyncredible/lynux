@@ -27,4 +27,24 @@ with tempfile.TemporaryDirectory() as t:
     assert os.path.isfile(os.path.join(o, "real", "file")) and not os.path.islink(os.path.join(o, "real"))
     # Overlay into a path under an absolute image symlink is refused.
     assert r.returncode != 0 and "refusing" in r.stderr, r.stderr
+
+# The extra-rootfs cache key changes with file modes and symlink targets.
+def fp(*paths):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "tools/fingerprint.py")] + list(paths),
+                          capture_output=True, text=True, check=True).stdout
+
+
+with tempfile.TemporaryDirectory() as t:
+    d = os.path.join(t, "ov")
+    os.makedirs(d)
+    f = os.path.join(d, "f")
+    open(f, "w").write("x")
+    os.symlink("a", os.path.join(d, "l"))
+    k0 = fp(d)
+    os.chmod(f, 0o600)
+    k1 = fp(d)
+    os.unlink(os.path.join(d, "l"))
+    os.symlink("b", os.path.join(d, "l"))
+    k2 = fp(d)
+    assert len({k0, k1, k2}) == 3, "fingerprint ignores mode or link target"
 print("mkrootfs ok")
