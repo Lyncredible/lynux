@@ -88,9 +88,10 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     if TRACE.load(core::sync::atomic::Ordering::Relaxed) {
         let t = crate::task::current();
         crate::kprintln!(
-            "[{}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}",
+            "[{}] {}#{}({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}",
             t.tid,
             name(nr),
+            nr,
             a[0],
             a[1],
             a[2],
@@ -278,7 +279,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         319 => sys_memfd_create(a[0], a[1] as u32),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
-        334 => Err(ENOSYS), // rseq: glibc copes
+        334 => Err(ENOSYS),                   // rseq: glibc copes
+        221 => Ok(0),                         // fadvise64
+        275 | 276 | 278 | 326 => Err(ENOSYS), // splice, tee, vmsplice, copy_file_range: callers fall back
         435 => proc::sys_clone3(tf, a[0], a[1]),
         436 => sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32),
         439 => sys_faccessat(i(a[0]), a[1], a[2] as u32, a[3] as u32),

@@ -163,8 +163,19 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
 }
 
 pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
+    if addr & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
     let pages = page_up(len) / PAGE;
     let mm = current().mm();
+    {
+        let m = mm.inner.lock();
+        let mut a = addr;
+        while a < addr + pages * PAGE {
+            let v = m.find(a).ok_or(ENOMEM)?;
+            a = v.end;
+        }
+    }
     let root = mm.root();
     for i in 0..pages {
         let present = crate::mm::paging::get_pte(root, addr + i * PAGE).is_some() as u8;

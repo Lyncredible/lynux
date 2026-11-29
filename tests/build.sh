@@ -13,3 +13,8 @@ for src in tests/user/*.c; do
   gcc -static -O2 -Wall -Wno-unused-result -o "build/user/bin/$name" "$src" -lpthread
 done
 python3 tools/mkcpio.py build/user build/user.cpio
+
+# Rootfs from host distro binaries -> build/rootfs-base.cpio
+python3 tools/mkrootfs.py rootfs/base.txt build/rootfs-base rootfs/overlay
+mkdir -p build/rootfs-base/tests && cp tests/scripts/*.sh build/rootfs-base/tests/
+python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
