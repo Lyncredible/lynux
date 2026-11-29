@@ -8,6 +8,7 @@ pub fn run(name: &str) -> ! {
     match name {
         "boot" => {}
         "mm" => mm(),
+        "irq" => irq(),
         _ => {
             kprintln!("unknown test {}", name);
             qemu::exit(qemu::EXIT_FAILURE);
@@ -52,4 +53,25 @@ fn mm() {
     kprintln!("frames free before={} after={}", free0, free1);
     // Heap keeps its small-object pages; large ones must be returned.
     assert!(free0 - free1 < 512, "leaked {} frames", free0 - free1);
+}
+
+fn irq() {
+    use crate::arch::time;
+    use core::sync::atomic::Ordering;
+    let t0 = time::TICKS.load(Ordering::Relaxed);
+    let n0 = time::monotonic_ns();
+    while time::TICKS.load(Ordering::Relaxed) < t0 + 100 {
+        unsafe { core::arch::asm!("hlt") };
+    }
+    let dt = time::monotonic_ns() - n0;
+    kprintln!(
+        "100 ticks = {} us, tsc {} MHz",
+        dt / 1000,
+        time::tsc_hz() / 1_000_000
+    );
+    assert!((80_000_000..200_000_000).contains(&dt), "tick/tsc mismatch");
+    let secs = time::realtime_ns() / 1_000_000_000;
+    kprintln!("realtime {} s since epoch", secs);
+    assert!(secs > 1_700_000_000, "RTC looks wrong");
+    unsafe { core::arch::asm!("int3") };
 }

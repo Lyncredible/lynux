@@ -1,0 +1,80 @@
+//! Trap dispatch.
+use crate::arch::{TrapFrame, pic, read_cr2, time};
+use crate::kprintln;
+use core::sync::atomic::Ordering;
+
+pub const IRQ_TIMER: u64 = 0x20;
+pub const IRQ_COM1: u64 = 0x24;
+
+const EXC_NAMES: [&str; 32] = [
+    "divide error",
+    "debug",
+    "NMI",
+    "breakpoint",
+    "overflow",
+    "bound",
+    "invalid opcode",
+    "device not available",
+    "double fault",
+    "coproc overrun",
+    "invalid TSS",
+    "segment not present",
+    "stack fault",
+    "general protection",
+    "page fault",
+    "reserved",
+    "x87 FP",
+    "alignment check",
+    "machine check",
+    "SIMD FP",
+    "virtualization",
+    "control protection",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "hypervisor injection",
+    "VMM communication",
+    "security",
+    "",
+];
+
+#[unsafe(no_mangle)]
+extern "C" fn trap_handler(tf: &mut TrapFrame) {
+    match tf.vector {
+        IRQ_TIMER => {
+            time::TICKS.fetch_add(1, Ordering::Relaxed);
+            pic::eoi(0);
+            crate::timer_tick(tf);
+        }
+        IRQ_COM1 => {
+            while let Some(b) = crate::serial::try_read_byte() {
+                crate::serial_rx(b);
+            }
+            pic::eoi(4);
+        }
+        0x27 | 0x2f => {} // spurious
+        v if v < 32 => exception(tf),
+        v => kprintln!("unexpected interrupt {:#x}", v),
+    }
+}
+
+fn exception(tf: &mut TrapFrame) {
+    if tf.from_user() && crate::user_exception(tf) {
+        return;
+    }
+    if tf.vector == 3 {
+        kprintln!("breakpoint at {:#x}", tf.rip);
+        return;
+    }
+    let cr2 = read_cr2();
+    if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
+        return;
+    }
+    panic!(
+        "{} (vector {}) err={:#x} rip={:#x} cr2={:#x} rsp={:#x}\n{:#x?}",
+        EXC_NAMES[tf.vector as usize], tf.vector, tf.error, tf.rip, cr2, tf.rsp, tf
+    );
+}

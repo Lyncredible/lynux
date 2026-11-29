@@ -21,6 +21,7 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None):
 
 test("boot", "test=boot", ["TEST PASS boot"])
 test("mm", "test=mm", ["TEST PASS mm"])
+test("irq", "test=irq", ["TEST PASS irq"])
 
 # Extra suites register themselves here.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
