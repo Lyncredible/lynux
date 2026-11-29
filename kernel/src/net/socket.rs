@@ -177,6 +177,17 @@ fn endpoint(ip: Ipv4Addr, port: u16) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(ip), port)
 }
 
+fn dest_ep(ip: Ipv4Addr, port: u16) -> IpEndpoint {
+    endpoint(
+        if ip.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            ip
+        },
+        port,
+    )
+}
+
 fn from_endpoint(e: IpEndpoint) -> SockAddr {
     let IpAddress::Ipv4(ip) = e.addr;
     SockAddr::Inet(ip, e.port)
@@ -186,6 +197,8 @@ fn from_endpoint(e: IpEndpoint) -> SockAddr {
 struct St {
     handle: Option<SocketHandle>,
     port: u16,
+    /// Address given to bind (None: INADDR_ANY).
+    bound: Option<Ipv4Addr>,
     remote: Option<IpEndpoint>,
     /// TCP listen: one smoltcp socket per pending connection slot.
     backlog: Vec<SocketHandle>,
@@ -239,7 +252,11 @@ impl InetSocket {
             st.port = ephemeral_port();
         }
         let mut u = Self::new_udp();
-        u.bind(st.port).map_err(|_| EADDRINUSE)?;
+        let ep = IpListenEndpoint {
+            addr: st.bound.map(IpAddress::Ipv4),
+            port: st.port,
+        };
+        u.bind(ep).map_err(|_| EADDRINUSE)?;
         let h = s.sockets.add(u);
         st.handle = Some(h);
         Ok(h)
@@ -351,6 +368,11 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         st.port = if port == 0 { ephemeral_port() } else { port };
+        st.bound = (!ip.is_unspecified()).then_some(ip);
+        if !self.stream {
+            // Receive from now on, as Linux does once bound.
+            with(|s| self.udp_handle(s, &mut st))?;
+        }
         Ok(())
     }
 
@@ -359,7 +381,7 @@ impl SocketOps for InetSocket {
             let mut st = self.st.lock();
             match addr {
                 SockAddr::Unspec => st.remote = None,
-                SockAddr::Inet(ip, port) => st.remote = Some(endpoint(ip, port)),
+                SockAddr::Inet(ip, port) => st.remote = Some(dest_ep(ip, port)),
                 _ => return Err(EAFNOSUPPORT),
             }
             return Ok(());
@@ -375,9 +397,12 @@ impl SocketOps for InetSocket {
             if st.handle.is_some() || st.listening {
                 return Err(EISCONN);
             }
-            if ip.is_loopback() || ip.is_unspecified() {
-                return Err(ECONNREFUSED);
-            }
+            // Linux: connecting to INADDR_ANY means the local host.
+            let ip = if ip.is_unspecified() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                ip
+            };
             if st.port == 0 {
                 st.port = ephemeral_port();
             }
@@ -425,10 +450,11 @@ impl SocketOps for InetSocket {
         }
         let want = backlog.clamp(1, 8);
         let (port, nodelay) = (st.port, st.nodelay);
+        let addr = st.bound.map(IpAddress::Ipv4);
         while st.backlog.len() < want {
             let h = with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(nodelay);
-                t.listen(IpListenEndpoint { addr: None, port })
+                t.listen(IpListenEndpoint { addr, port })
                     .map_err(|_| EADDRINUSE)?;
                 Ok(s.sockets.add(t))
             })?;
@@ -439,12 +465,12 @@ impl SocketOps for InetSocket {
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let (port, nodelay) = {
+        let (port, nodelay, addr) = {
             let st = self.st.lock();
             if !st.listening {
                 return Err(EINVAL);
             }
-            (st.port, st.nodelay)
+            (st.port, st.nodelay, st.bound.map(IpAddress::Ipv4))
         };
         let h = wait(None, || {
             let mut st = self.st.lock();
@@ -460,7 +486,7 @@ impl SocketOps for InetSocket {
                     // Replace the consumed slot.
                     let n = with(|s| {
                         let mut t = Self::new_tcp(nodelay);
-                        let _ = t.listen(IpListenEndpoint { addr: None, port });
+                        let _ = t.listen(IpListenEndpoint { addr, port });
                         s.sockets.add(t)
                     });
                     st.backlog.push(n);
@@ -495,16 +521,12 @@ impl SocketOps for InetSocket {
             return self.tcp_send(buf, flags, nonblock);
         }
         let dest = match to {
-            Some(SockAddr::Inet(ip, port)) => endpoint(ip, port),
+            Some(SockAddr::Inet(ip, port)) => dest_ep(ip, port),
             Some(_) => return Err(EAFNOSUPPORT),
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
-        }
-        let IpAddress::Ipv4(dip) = dest.addr;
-        if dip.is_loopback() {
-            return Ok(buf.len()); // no loopback interface: datagrams are dropped
         }
         let timeo = self.st.lock().sndtimeo;
         wait(deadline(timeo), || {
@@ -595,10 +617,27 @@ impl SocketOps for InetSocket {
 
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
-        let ip = if st.handle.is_some() && (st.remote.is_some() || self.stream) && !st.listening {
-            super::LOCAL_IP
-        } else {
-            Ipv4Addr::UNSPECIFIED
+        let unspec = st.bound.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let ip = match (st.handle, st.remote) {
+            (Some(h), _) if self.stream && !st.listening => with(|s| {
+                s.sockets
+                    .get::<tcp::Socket>(h)
+                    .local_endpoint()
+                    .map(|e| {
+                        let IpAddress::Ipv4(ip) = e.addr;
+                        ip
+                    })
+                    .unwrap_or(unspec)
+            }),
+            (_, Some(r)) if !self.stream && st.bound.is_none() => {
+                let IpAddress::Ipv4(ip) = r.addr;
+                if ip.is_loopback() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    super::LOCAL_IP
+                }
+            }
+            _ => unspec,
         };
         Ok(SockAddr::Inet(ip, st.port))
     }

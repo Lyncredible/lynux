@@ -2,6 +2,7 @@
 use crate::arch::io::*;
 use crate::mm::frame;
 use crate::phys_to_virt;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
@@ -142,6 +143,28 @@ pub struct VirtioNet {
 pub struct TxQueue {
     q: Queue,
     free: Vec<u16>,
+    mac: [u8; 6],
+    /// Frames addressed to ourselves, delivered back to the stack (loopback).
+    pub looped: VecDeque<Vec<u8>>,
+}
+
+/// IPv4 addresses that are ours: the interface address and 127.0.0.0/8.
+fn is_local_ip(ip: &[u8]) -> bool {
+    ip[0] == 127 || ip == super::LOCAL_IP.octets()
+}
+
+impl TxQueue {
+    /// Whether an outgoing frame must be looped back instead of sent:
+    /// unicast to our own MAC, or an ARP request for one of our addresses.
+    fn is_loop(&self, f: &[u8]) -> bool {
+        if f.len() < 14 {
+            return false;
+        }
+        if f[..6] == self.mac {
+            return true;
+        }
+        f.len() >= 42 && f[12..14] == [0x08, 0x06] && f[20..22] == [0, 1] && is_local_ip(&f[38..42])
+    }
 }
 
 impl TxQueue {
@@ -153,6 +176,9 @@ impl TxQueue {
 }
 
 impl VirtioNet {
+    pub fn looped_pending(&self) -> bool {
+        !self.tx.looped.is_empty()
+    }
     pub fn probe() -> Option<VirtioNet> {
         let d = crate::pci::scan()
             .into_iter()
@@ -194,7 +220,12 @@ impl VirtioNet {
             Some(VirtioNet {
                 mac,
                 rx,
-                tx: TxQueue { q: tq, free },
+                tx: TxQueue {
+                    q: tq,
+                    free,
+                    mac,
+                    looped: VecDeque::new(),
+                },
             })
         }
     }
@@ -214,15 +245,20 @@ impl phy::TxToken for TxToken<'_> {
         let t = self.0;
         t.reclaim();
         let len = len.min(BUF - HDR);
+        let mut frame = alloc::vec![0u8; len];
+        let r = f(&mut frame);
+        if t.is_loop(&frame) {
+            t.looped.push_back(frame);
+            return r;
+        }
         let Some(i) = t.free.pop() else {
-            let mut scratch = alloc::vec![0u8; len];
-            return f(&mut scratch);
+            return r; // ring full: drop (TCP retransmits)
         };
         let b = t.q.buf(i);
-        let r = unsafe {
+        unsafe {
             core::ptr::write_bytes(b, 0, HDR);
-            f(core::slice::from_raw_parts_mut(b.add(HDR), len))
-        };
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), b.add(HDR), len);
+        }
         t.q.push(i, (HDR + len) as u32, 0);
         t.q.notify();
         r
@@ -234,6 +270,9 @@ impl phy::Device for VirtioNet {
     type TxToken<'a> = TxToken<'a>;
 
     fn receive(&mut self, _ts: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        if let Some(f) = self.tx.looped.pop_front() {
+            return Some((RxToken(f), TxToken(&mut self.tx)));
+        }
         let (id, len) = self.rx.pop_used()?;
         let n = (len as usize).clamp(HDR, BUF);
         let data =

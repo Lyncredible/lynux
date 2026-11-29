@@ -62,6 +62,7 @@ pub fn init() {
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.update_ip_addrs(|a| {
         a.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
+        a.push(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8)).unwrap();
     });
     iface
         .routes_mut()
@@ -84,9 +85,10 @@ pub fn is_up() -> bool {
 impl Stack {
     fn poll(&mut self) -> bool {
         let mut changed = false;
-        for _ in 0..16 {
+        for _ in 0..64 {
             match self.iface.poll(now(), &mut self.dev, &mut self.sockets) {
                 PollResult::SocketStateChanged => changed = true,
+                PollResult::None if self.dev.looped_pending() => {}
                 PollResult::None => break,
             }
         }
