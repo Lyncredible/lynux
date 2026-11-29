@@ -147,11 +147,8 @@ pub struct TxQueue {
     mac: [u8; 6],
     /// Frames addressed to ourselves, delivered back to the stack (loopback).
     pub looped: VecDeque<Vec<u8>>,
-}
-
-/// IPv4 addresses that are ours: the interface address and 127.0.0.0/8.
-fn is_local_ip(ip: &[u8]) -> bool {
-    ip[0] == 127 || ip == super::LOCAL_IP.octets()
+    /// IPv4 addresses on the stack, besides 127.0.0.0/8.
+    local: Vec<[u8; 4]>,
 }
 
 /// A neighbor solicitation for ::1 (smoltcp never answers those): retarget it
@@ -197,7 +194,10 @@ impl TxQueue {
         if f[..6] == self.mac {
             return true;
         }
-        f.len() >= 42 && f[12..14] == [0x08, 0x06] && f[20..22] == [0, 1] && is_local_ip(&f[38..42])
+        f.len() >= 42
+            && f[12..14] == [0x08, 0x06]
+            && f[20..22] == [0, 1]
+            && (f[38] == 127 || self.local.iter().any(|a| *a == f[38..42]))
     }
 }
 
@@ -211,6 +211,11 @@ impl TxQueue {
 }
 
 impl VirtioNet {
+    /// Set the IPv4 addresses whose ARP requests are answered locally.
+    pub fn set_local(&mut self, v: Vec<[u8; 4]>) {
+        self.tx.local = v;
+    }
+
     pub fn looped_pending(&self) -> bool {
         !self.tx.looped.is_empty()
     }
@@ -226,6 +231,7 @@ impl VirtioNet {
                 free: Vec::new(),
                 mac,
                 looped: VecDeque::new(),
+                local: Vec::new(),
             },
         }
     }
@@ -275,6 +281,7 @@ impl VirtioNet {
                     free,
                     mac,
                     looped: VecDeque::new(),
+                    local: Vec::new(),
                 },
             })
         }

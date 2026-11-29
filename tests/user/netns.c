@@ -169,6 +169,12 @@ int main(void) {
     CHECK(bind(b, (void *)&a, sizeof a) == 0);
     close(b);
     CHECK(tcp_connect("10.0.2.2", 80) == -1 && errno == ENETUNREACH);
+    // UDP fails at once too (a resolver must not wait for its timeout).
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in dns = in4("10.0.2.3", 53);
+    CHECK(sendto(u, "q", 1, 0, (void *)&dns, sizeof dns) == -1 && errno == ENETUNREACH);
+    CHECK(connect(u, (void *)&dns, sizeof dns) == -1 && errno == ENETUNREACH);
+    close(u);
     // Abstract names are per namespace; path sockets are not.
     CHECK(un_connect("@lynux-netns") == -1 && errno == ECONNREFUSED);
     int al2 = un_listen("@lynux-netns");

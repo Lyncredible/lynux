@@ -1,8 +1,10 @@
 //! Networking: virtio-net + smoltcp, polled from the timer tick. Each
 //! network namespace has its own stack, ports and interfaces: the initial
 //! one has `lo` and `eth0` (the NIC); a new one only `lo`, down and without
-//! addresses until brought up (SIOCSIFFLAGS), as Linux.
+//! addresses until first brought up, as Linux. Only up interfaces' addresses
+//! are on the stack.
 pub mod iface;
+pub mod netlink;
 pub mod socket;
 pub mod unix;
 pub mod virtio;
@@ -87,6 +89,14 @@ static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
 /// in the interrupt; ones only this list holds go when another is made.
 static ALL: SpinLock<Vec<alloc::sync::Arc<NetNs>>> = SpinLock::new(Vec::new());
 
+/// Loopback addresses, which lo gets when first brought up (as Linux).
+fn lo_addrs() -> Vec<IpCidr> {
+    alloc::vec![
+        IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8),
+        IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128),
+    ]
+}
+
 fn lo_link(up: bool) -> Link {
     Link {
         name: "lo",
@@ -95,10 +105,7 @@ fn lo_link(up: bool) -> Link {
         flags: IFF_LOOPBACK | if up { IFF_UP | IFF_RUNNING } else { 0 },
         mac: [0; 6],
         mtu: 65536,
-        addrs: alloc::vec![
-            IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8),
-            IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128),
-        ],
+        addrs: if up { lo_addrs() } else { Vec::new() },
     }
 }
 
@@ -156,9 +163,19 @@ impl NetNs {
     }
 
     /// Put the addresses of up interfaces on the stack.
-    fn sync_addrs(&self) {
+    pub(crate) fn sync_addrs(&self) {
         let links = self.links.lock().clone();
+        let v4 = links
+            .iter()
+            .filter(|l| l.up)
+            .flat_map(|l| l.addrs.iter())
+            .filter_map(|c| match c {
+                IpCidr::Ipv4(c) => Some(c.address().octets()),
+                _ => None,
+            })
+            .collect();
         self.with(|s| {
+            s.dev.set_local(v4);
             s.iface.update_ip_addrs(|a| {
                 a.clear();
                 for l in links.iter().filter(|l| l.up) {
@@ -178,6 +195,9 @@ impl NetNs {
                 return;
             };
             l.up = up;
+            if up && l.flags & IFF_LOOPBACK != 0 && l.addrs.is_empty() {
+                l.addrs = lo_addrs();
+            }
             if up {
                 l.flags |= IFF_UP | IFF_RUNNING;
             } else {
@@ -378,7 +398,7 @@ impl Stack {
     }
 }
 
-fn wake() {
+pub(crate) fn wake() {
     NET_WQ.wake_all();
     poll_wake();
 }
