@@ -33,4 +33,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 17 | [Accounting & /proc accuracy (top, ps)](tasks/17-accounting.md) | [ ] |
 | 18 | [Misc: xattr, IPv6 loopback](tasks/18-misc.md) | [ ] |
 | 19 | [Workload suite](tasks/19-workloads.md) | [~] |
+| 20 | [Block devices + ext2/ext3 filesystem](tasks/20-ext.md) | [ ] |
 
