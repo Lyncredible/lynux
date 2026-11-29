@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <poll.h>
+#include <sys/eventfd.h>
+#include <stdint.h>
 #include <unistd.h>
 
 static int failures;
@@ -62,6 +64,23 @@ static void t_files(void) {
     CHECK(fscanf(f, "%d", &v) == 1 && v == 42);
     fclose(f);
     unlink("/tmp/x");
+}
+
+static void t_eventfd(void) {
+    int e = eventfd(5, EFD_NONBLOCK);
+    CHECK(e >= 0);
+    uint64_t v = 0;
+    CHECK(read(e, &v, 0) == -1 && errno == EINVAL);
+    CHECK(read(e, &v, 4) == -1 && errno == EINVAL);
+    CHECK(write(e, &v, 0) == -1 && errno == EINVAL);
+    CHECK(read(e, &v, 8) == 8 && v == 5); // rejected reads left the counter intact
+    CHECK(read(e, &v, 8) == -1 && errno == EAGAIN);
+    v = 3;
+    CHECK(write(e, &v, 8) == 8);
+    close(e);
+    e = eventfd(2, EFD_SEMAPHORE);
+    CHECK(read(e, &v, 8) == 8 && v == 1 && read(e, &v, 8) == 8 && v == 1);
+    close(e);
 }
 
 static void t_at(void) {
@@ -249,6 +268,7 @@ int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     t_files();
     t_at();
+    t_eventfd();
     t_mmap();
     t_proc();
     t_signals();

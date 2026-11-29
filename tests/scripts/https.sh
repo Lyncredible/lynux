@@ -1,9 +1,13 @@
 #!/bin/sh
-# HTTPS via curl (OpenSSL) and git (libcurl-gnutls).
+# HTTPS against the local fixture ($FIXTURE, CA in /tests/fixture-ca.pem):
+# curl (OpenSSL) and git clone (libcurl-gnutls).
 set -e
-curl -sSI https://github.com | head -1 | grep -q '^HTTP/2 200'
+CA=/tests/fixture-ca.pem
+curl -fsS --cacert $CA -o /tmp/hello "$FIXTURE/hello.txt"
+[ "$(cat /tmp/hello)" = fixture-ok ]
+# Certificate verification is enforced: no CA, no connection.
+if curl -fsS -o /dev/null "$FIXTURE/hello.txt" 2>/dev/null; then echo "FAIL: untrusted cert accepted"; exit 1; fi
 cd /tmp
-git clone -q --depth 1 https://github.com/Lyncredible/dotfiles.git
-[ -f dotfiles/install.sh ]
-git --no-pager -C dotfiles log --oneline -1
+git -c http.sslCAInfo=$CA clone -q "$FIXTURE/repo.git" repo
+[ "$(cat repo/README)" = "hello from fixture" ]
 echo "TEST PASS https"

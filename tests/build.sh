@@ -17,4 +17,22 @@ python3 tools/mkcpio.py build/user build/user.cpio
 # Rootfs from host distro binaries -> build/rootfs-base.cpio
 python3 tools/mkrootfs.py rootfs/base.txt build/rootfs-base rootfs/overlay
 mkdir -p build/rootfs-base/tests && cp tests/scripts/*.sh build/user/bin/* build/rootfs-base/tests/
+
+# HTTPS fixture: private CA + cert for 10.0.2.2, and a git repo served over dumb HTTP.
+F=build/fixture
+if [ ! -f $F/server.pem ]; then
+  rm -rf $F && mkdir -p $F
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=lynux-test-ca \
+    -keyout $F/ca.key -out $F/ca.pem 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj /CN=10.0.2.2 -keyout $F/server.key -out $F/server.csr 2>/dev/null
+  printf 'subjectAltName=IP:10.0.2.2\n' > $F/ext.cnf
+  openssl x509 -req -in $F/server.csr -CA $F/ca.pem -CAkey $F/ca.key -CAcreateserial -days 3650 \
+    -extfile $F/ext.cnf -out $F/server.pem 2>/dev/null
+fi
+rm -rf $F/www && mkdir -p $F/www && echo "fixture-ok" > $F/www/hello.txt
+git init -q $F/src && printf 'hello from fixture\n' > $F/src/README && \
+  git -C $F/src add README && \
+  git -C $F/src -c user.name=t -c user.email=t@t commit -qm init && \
+  git clone -q --bare $F/src $F/www/repo.git && git -C $F/www/repo.git update-server-info && rm -rf $F/src
+cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio

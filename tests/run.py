@@ -14,12 +14,15 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 TESTS = {}
 
 
-def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None):
+def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None,
+         fixture=None, live=False):
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
-    `send` is typed."""
+    `send` is typed. `fixture="https"` starts the local HTTPS server and passes
+    its URL as $FIXTURE. `live` tests reach the Internet and run only with
+    LYNUX_LIVE=1."""
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
-                       timeout=timeout, needs=needs, script=script)
+                       timeout=timeout, needs=needs, script=script, fixture=fixture, live=live)
 
 
 test("boot", "test=boot", ["TEST PASS boot"])
@@ -41,8 +44,25 @@ def run_one(name, t, verbose):
         initrd = os.path.join(ROOT, initrd)
     if t["needs"] and not os.path.exists(t["needs"] if os.path.isabs(t["needs"]) else os.path.join(ROOT, t["needs"])):
         return None, "skipped (missing %s)" % t["needs"]
+    if t["live"] and os.environ.get("LYNUX_LIVE") != "1":
+        return None, "skipped (live; set LYNUX_LIVE=1)"
+    cmdline, server = t["cmdline"], None
+    if t["fixture"] == "https":
+        f = os.path.join(ROOT, "build/fixture")
+        server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/fixture_https.py"),
+                                   os.path.join(f, "www"), os.path.join(f, "server.pem"),
+                                   os.path.join(f, "server.key")], stdout=subprocess.PIPE)
+        port = server.stdout.readline().decode().strip()
+        kv = "env.FIXTURE=https://10.0.2.2:%s" % port
+        head, sep, rest = cmdline.partition(" -- ")  # kernel args go before init's "--"
+        cmdline = "%s %s%s%s" % (head, kv, sep, rest)
     start = time.time()
-    out, code = run_qemu([QEMU, KERNEL, initrd, t["cmdline"]], t["timeout"], t["script"] or [])
+    try:
+        out, code = run_qemu([QEMU, KERNEL, initrd, cmdline], t["timeout"], t["script"] or [])
+    finally:
+        if server:
+            server.kill()
+            server.wait()
     dt = time.time() - start
     missing = [e for e in t["expect"] if e not in out]
     ok = code == QEMU_PASS and not missing and "KERNEL PANIC" not in out
@@ -106,10 +126,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", default="")
     ap.add_argument("-v", action="store_true")
+    ap.add_argument("--live", action="store_true", help="run only live (Internet) tests")
     a = ap.parse_args()
+    if a.live:
+        os.environ["LYNUX_LIVE"] = "1"
     failed = 0
     for name, t in TESTS.items():
-        if a.k not in name:
+        if a.k not in name or (a.live and not t["live"]):
             continue
         ok, msg = run_one(name, t, a.v)
         status = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
