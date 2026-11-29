@@ -162,6 +162,7 @@ impl Node for TmpNode {
                 crate::dev::open(self, rdev, flags)
             }
             Kind::Fifo => crate::pipe::open_fifo(&self, flags),
+            Kind::Socket => Err(ENXIO),
             _ => Ok(self),
         }
     }
