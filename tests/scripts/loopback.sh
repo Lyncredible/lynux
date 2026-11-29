@@ -18,4 +18,16 @@ pid=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf http://127.0.0.1:8000/x.txt && break; sleep 0.5; done
 [ "$(curl -s http://localhost:8000/x.txt)" = served-ok ]
 kill $pid
+# IPv6: http.server on [::] (dual stack), curl over ::1 and IPv4.
+python3 -m http.server 8001 -b :: -d www >/dev/null 2>&1 &
+pid=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf -g 'http://[::1]:8001/x.txt' && break; sleep 0.5; done
+[ "$(curl -s -6 http://localhost:8001/x.txt)" = served-ok ]
+[ "$(curl -s -4 http://localhost:8001/x.txt)" = served-ok ]
+kill $pid
+python3 -c '
+import socket
+s = socket.create_server(("::1", 0), family=socket.AF_INET6)
+c = socket.create_connection(("::1", s.getsockname()[1])); a, peer = s.accept()
+c.sendall(b"v6"); print("py6", a.recv(10).decode(), peer[0])'
 echo "TEST PASS loopback"

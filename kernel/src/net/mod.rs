@@ -63,6 +63,8 @@ pub fn init() {
     iface.update_ip_addrs(|a| {
         a.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
         a.push(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8)).unwrap();
+        a.push(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128))
+            .unwrap();
     });
     iface
         .routes_mut()

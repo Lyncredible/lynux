@@ -125,6 +125,27 @@ pub struct DirEntry {
     pub kind: Kind,
 }
 
+pub const XATTR_CREATE: u32 = 1;
+pub const XATTR_REPLACE: u32 = 2;
+
+/// Apply a set with XATTR_CREATE/REPLACE semantics to an in-memory map.
+pub fn xattr_map_set(
+    m: &mut alloc::collections::BTreeMap<String, Vec<u8>>,
+    name: &str,
+    value: &[u8],
+    flags: u32,
+) -> KResult<()> {
+    let exists = m.contains_key(name);
+    if flags & XATTR_CREATE != 0 && exists {
+        return Err(EEXIST);
+    }
+    if flags & XATTR_REPLACE != 0 && !exists {
+        return Err(ENODATA);
+    }
+    m.insert(name.into(), value.to_vec());
+    Ok(())
+}
+
 /// Poll event bits (same as Linux).
 pub const POLLIN: u16 = 0x1;
 pub const POLLPRI: u16 = 0x2;
@@ -225,6 +246,21 @@ pub trait Node: Send + Sync {
     }
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
+    }
+    // ---- extended attributes (full names, e.g. "user.foo") ----
+    /// ENODATA if absent; EOPNOTSUPP if the filesystem has none.
+    fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
+        Err(EOPNOTSUPP)
+    }
+    /// `flags`: XATTR_CREATE (1) / XATTR_REPLACE (2).
+    fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
+        Err(EOPNOTSUPP)
+    }
+    fn xattr_remove(&self, name: &str) -> KResult<()> {
+        Err(EOPNOTSUPP)
+    }
+    fn xattr_list(&self) -> KResult<Vec<String>> {
+        Err(EOPNOTSUPP)
     }
     /// Smallest valid read/write length (e.g. 8 for eventfd); shorter is EINVAL.
     fn io_min(&self) -> usize {

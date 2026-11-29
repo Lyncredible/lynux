@@ -78,6 +78,79 @@ const I_UID_HIGH: usize = 120;
 const I_GID_HIGH: usize = 122;
 const I_EXTRA_ISIZE: usize = 128;
 
+// Extended attributes (external block, plus read-only in-inode area).
+const XATTR_MAGIC: u32 = 0xEA02_0000;
+const COMPAT_EXT_ATTR: u32 = 0x8;
+
+/// (name index, name without prefix, value)
+type Xa = (u8, Vec<u8>, Vec<u8>);
+
+fn xattr_split(name: &str) -> Option<(u8, &str)> {
+    for (pre, i) in [("user.", 1), ("trusted.", 4), ("security.", 6)] {
+        if let Some(n) = name.strip_prefix(pre) {
+            return Some((i, n));
+        }
+    }
+    match name {
+        "system.posix_acl_access" => Some((2, "")),
+        "system.posix_acl_default" => Some((3, "")),
+        _ => None,
+    }
+}
+
+fn xattr_join(i: u8, n: &[u8]) -> Option<String> {
+    let pre = match i {
+        1 => "user.",
+        2 => return Some("system.posix_acl_access".into()),
+        3 => return Some("system.posix_acl_default".into()),
+        4 => "trusted.",
+        6 => "security.",
+        7 => "system.",
+        _ => return None,
+    };
+    Some(alloc::format!("{}{}", pre, core::str::from_utf8(n).ok()?))
+}
+
+/// ext2_xattr_hash_entry (name chars as signed char, as Linux on x86).
+fn xattr_hash(name: &[u8], value: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    for &c in name {
+        h = (h << 5) ^ (h >> 27) ^ (c as i8 as i32 as u32);
+    }
+    for w in value.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..w.len()].copy_from_slice(w);
+        h = (h << 16) ^ (h >> 16) ^ u32::from_le_bytes(b);
+    }
+    h
+}
+
+/// Entries starting at `start` (value offsets relative to `base`), up to `end`.
+fn xattr_parse(buf: &[u8], start: usize, base: usize, end: usize) -> KResult<Vec<Xa>> {
+    let mut v = Vec::new();
+    let mut off = start;
+    while off + 4 <= end && g32(buf, off) != 0 {
+        if off + 16 > end {
+            return Err(EIO);
+        }
+        let nl = buf[off] as usize;
+        let idx = buf[off + 1];
+        let voff = g16(buf, off + 2) as usize;
+        let vinum = g32(buf, off + 4);
+        let vsize = g32(buf, off + 8) as usize;
+        if vinum != 0 || off + 16 + nl > end || base + voff + vsize > end {
+            return Err(EIO);
+        }
+        v.push((
+            idx,
+            buf[off + 16..off + 16 + nl].to_vec(),
+            buf[base + voff..base + voff + vsize].to_vec(),
+        ));
+        off += (16 + nl + 3) & !3;
+    }
+    Ok(v)
+}
+
 fn g16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
@@ -477,7 +550,7 @@ impl Ext {
         }
         let acl = g32(self.raw(ino)?, I_FILE_ACL);
         if acl != 0 {
-            self.free_block(acl)?;
+            self.xattr_block_release(acl)?;
             let r = self.raw(ino)?;
             p32(r, I_FILE_ACL, 0);
         }
@@ -503,6 +576,132 @@ impl Ext {
             }
         }
         Ok(())
+    }
+
+    // ---- extended attributes ----
+    /// In-inode area: (start of entries, end), if present.
+    fn xattr_ibody(&mut self, ino: u32) -> KResult<Option<(usize, usize)>> {
+        let isz = self.isz;
+        if isz <= 128 + 4 {
+            return Ok(None);
+        }
+        let r = self.raw(ino)?;
+        let st = 128 + g16(r, I_EXTRA_ISIZE) as usize;
+        Ok((st + 4 <= isz && g32(r, st) == XATTR_MAGIC).then_some((st + 4, isz)))
+    }
+
+    fn xattrs(&mut self, ino: u32) -> KResult<Vec<Xa>> {
+        let mut v = Vec::new();
+        if let Some((st, end)) = self.xattr_ibody(ino)? {
+            let r = self.raw(ino)?.clone();
+            v.extend(xattr_parse(&r, st, st, end)?);
+        }
+        let b = g32(self.raw(ino)?, I_FILE_ACL);
+        if b != 0 {
+            let blk = self.bread(b)?;
+            if g32(&blk, 0) != XATTR_MAGIC || g32(&blk, 8) != 1 {
+                return Err(EIO);
+            }
+            v.extend(xattr_parse(&blk, 32, 0, self.bs)?);
+        }
+        Ok(v)
+    }
+
+    /// Drop one reference to an xattr block, freeing it with the last.
+    fn xattr_block_release(&mut self, b: u32) -> KResult<()> {
+        let mut blk = self.bread(b)?;
+        let refs = g32(&blk, 4);
+        if g32(&blk, 0) == XATTR_MAGIC && refs > 1 {
+            p32(&mut blk, 4, refs - 1);
+            self.bwrite(b, &blk)
+        } else {
+            self.free_block(b)
+        }
+    }
+
+    /// Store `list` as the inode's attributes (all in the external block;
+    /// the in-inode area is cleared).
+    fn xattrs_write(&mut self, ino: u32, mut list: Vec<Xa>) -> KResult<()> {
+        let bs = self.bs;
+        // Lay out the block first: ENOSPC leaves everything unchanged.
+        list.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
+        let mut blk = vec![0u8; bs];
+        let (mut eoff, mut vend) = (32usize, bs);
+        let (mut bhash, mut zero) = (0u32, false);
+        for (idx, name, value) in &list {
+            let esz = (16 + name.len() + 3) & !3;
+            let vsz = (value.len() + 3) & !3;
+            if name.len() > 255 || eoff + esz + 4 > vend.saturating_sub(vsz) {
+                return Err(ENOSPC);
+            }
+            vend -= vsz;
+            blk[vend..vend + value.len()].copy_from_slice(value);
+            let h = xattr_hash(name, value);
+            blk[eoff] = name.len() as u8;
+            blk[eoff + 1] = *idx;
+            p16(
+                &mut blk,
+                eoff + 2,
+                if value.is_empty() { 0 } else { vend as u16 },
+            );
+            p32(&mut blk, eoff + 8, value.len() as u32);
+            p32(&mut blk, eoff + 12, h);
+            blk[eoff + 16..eoff + 16 + name.len()].copy_from_slice(name);
+            // ext2_xattr_rehash: any zero entry hash zeroes the block hash.
+            zero |= h == 0;
+            bhash = (bhash << 16) ^ (bhash >> 16) ^ h;
+            eoff += esz;
+        }
+        p32(&mut blk, 0, XATTR_MAGIC);
+        p32(&mut blk, 4, 1);
+        p32(&mut blk, 8, 1);
+        p32(&mut blk, 12, if zero { 0 } else { bhash });
+        let ibody = self.xattr_ibody(ino)?;
+        let old = g32(self.raw(ino)?, I_FILE_ACL);
+        if list.is_empty() {
+            if old != 0 {
+                self.xattr_block_release(old)?;
+                p32(self.raw(ino)?, I_FILE_ACL, 0);
+                self.blocks_add(ino, -1)?;
+            }
+        } else {
+            let shared = old != 0 && g32(&self.bread(old)?, 4) > 1;
+            if old != 0 && !shared {
+                self.bwrite(old, &blk)?;
+            } else {
+                // New block (none yet, or copy-on-write of a shared one):
+                // write it before dropping the old reference.
+                let g = (ino - 1) / self.ipg;
+                let n = self.alloc_block(self.gd(g, 8))?;
+                if let Err(e) = self.bwrite(n, &blk) {
+                    let _ = self.free_block(n);
+                    return Err(e);
+                }
+                if old != 0 {
+                    // Keep the inode on the old block and drop the copy.
+                    if let Err(e) = self.xattr_block_release(old) {
+                        let _ = self.free_block(n);
+                        return Err(e);
+                    }
+                } else if let Err(e) = self.blocks_add(ino, 1) {
+                    let _ = self.free_block(n);
+                    return Err(e);
+                }
+                p32(self.raw(ino)?, I_FILE_ACL, n);
+            }
+            if g32(&self.sb, S_COMPAT) & COMPAT_EXT_ATTR == 0 {
+                let v = g32(&self.sb, S_COMPAT) | COMPAT_EXT_ATTR;
+                p32(&mut self.sb, S_COMPAT, v);
+                self.sb_dirty = true;
+            }
+        }
+        // Only now that the block is written: drop the in-inode copies.
+        if let Some((st, end)) = ibody {
+            self.raw(ino)?[st - 4..end].fill(0);
+        }
+        let t = now();
+        p32(self.raw(ino)?, I_CTIME, t);
+        self.iwrite(ino)
     }
 
     fn fast_symlink(&mut self, ino: u32) -> KResult<bool> {
@@ -1931,6 +2130,56 @@ impl Node for Inode {
         }
         e.touch(src.ino, false, true)?;
         e.iwrite(src.ino)
+    }
+
+    fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
+        let (i, n) = xattr_split(name).ok_or(EOPNOTSUPP)?;
+        let mut e = self.ext();
+        e.xattrs(self.ino)?
+            .into_iter()
+            .find(|x| x.0 == i && x.1 == n.as_bytes())
+            .map(|x| x.2)
+            .ok_or(ENODATA)
+    }
+
+    fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
+        let (i, n) = xattr_split(name).ok_or(EOPNOTSUPP)?;
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let mut v = e.xattrs(self.ino)?;
+        let pos = v.iter().position(|x| x.0 == i && x.1 == n.as_bytes());
+        match pos {
+            Some(_) if flags & XATTR_CREATE != 0 => return Err(EEXIST),
+            None if flags & XATTR_REPLACE != 0 => return Err(ENODATA),
+            Some(p) => v[p].2 = value.to_vec(),
+            None => v.push((i, n.as_bytes().to_vec(), value.to_vec())),
+        }
+        e.xattrs_write(self.ino, v)
+    }
+
+    fn xattr_remove(&self, name: &str) -> KResult<()> {
+        let (i, n) = xattr_split(name).ok_or(EOPNOTSUPP)?;
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let mut v = e.xattrs(self.ino)?;
+        let p = v
+            .iter()
+            .position(|x| x.0 == i && x.1 == n.as_bytes())
+            .ok_or(ENODATA)?;
+        v.remove(p);
+        e.xattrs_write(self.ino, v)
+    }
+
+    fn xattr_list(&self) -> KResult<Vec<String>> {
+        let mut e = self.ext();
+        Ok(e.xattrs(self.ino)?
+            .iter()
+            .filter_map(|x| xattr_join(x.0, &x.1))
+            .collect())
     }
 
     fn set_mode(&self, mode: u32) -> KResult<()> {

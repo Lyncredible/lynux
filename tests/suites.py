@@ -9,8 +9,10 @@ def register(test):
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",
          fixture="https")
@@ -46,20 +48,29 @@ def register(test):
     X = "build/rootfs-extra.cpio"
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
 
-    test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
+    test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "served-ok", "py6 v6 ::1", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"
     def ext(name, mode, prep, size=256, ty="ext3", check=FSCK, boots=1):
         test(name, "init=/bin/sh -- /tests/ext.sh %s %s" % (mode, ty), ["TEST PASS ext-" + mode],
              initrd=B, timeout=180, disks=[(size, prep, check)], boots=boots)
+    XA = " && debugfs -R 'ea_get -V /xattr-keep user.keep' $IMG 2>/dev/null | grep -qx persisted"
     ext("ext3", "basic", "mkfs.ext3 -q -F $IMG", boots=2,
-        check=FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again")
-    ext("ext2-1k", "basic", "mkfs.ext2 -q -F -b 1024 $IMG", ty="ext2", boots=2)
+        check=FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA)
+    ext("ext2-1k", "basic", "mkfs.ext2 -q -F -b 1024 $IMG", ty="ext2", boots=2, check=FSCK + XA)
     POP = ("d=$(mktemp -d) && mkdir $d/bigdir && for i in $(seq 0 2999); do echo $i > $d/bigdir/f$i; done"
            " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)")
-    ext("ext3-host", "host", POP + " && mkfs.ext3 -q -F -d $d $IMG && rm -rf $d",
-        check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]")
+    HX = (" && echo hi > $d/hx.src && debugfs -w -R \"write $d/hx.src hx\" $IMG"
+          " && debugfs -w -R 'ea_set /hx user.inode small' $IMG"
+          " && python3 -c \"print('B'*300, end='')\" > $d/v && debugfs -w -R \"ea_set -f $d/v /hx user.blockattr\" $IMG"
+          " && debugfs -w -R \"write $d/hx.src hx2\" $IMG && debugfs -w -R 'ea_set /hx2 user.inode2 small2' $IMG")
+    ext("ext3-host", "host", POP + " && mkfs.ext3 -q -F -d $d $IMG" + HX + " && rm -rf $d",
+        check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
+        " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux"
+        " && ! debugfs -R 'ea_get /hx user.inode' $IMG 2>/dev/null | grep -q small"
+        " && [ $(debugfs -R 'ea_get -V /hx user.blockattr' $IMG 2>/dev/null | wc -c) -ge 300 ]"
+        " && debugfs -R 'ea_get -V /hx2 user.inode2' $IMG 2>/dev/null | grep -qx small2")
     ext("ext3-journal", "journal",
         "mkfs.ext3 -q -F $IMG && d=$(mktemp -d) && echo original-content > $d/o"
         " && debugfs -w -R \"write $d/o victim\" $IMG && b=$(debugfs -R 'bmap victim 0' $IMG)"
