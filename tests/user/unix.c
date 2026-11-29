@@ -208,6 +208,26 @@ static void t_rights_fault(void) {
     int after = dup(0);
     CHECK(after == before); // nothing installed behind the caller's back
     close(after);
+    // Valid control buffer but a faulting data buffer: the copy that fails
+    // comes after the descriptors were delivered into the control message.
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cb;
+    for (int mm = 0; mm < 2; mm++) {
+        CHECK(pipe(p) == 0);
+        send_fd(sv[0], p[0], "y");
+        close(p[0]);
+        close(p[1]);
+        struct iovec bad = {(void *)16, sizeof b};
+        struct msghdr m2 = {.msg_iov = &bad, .msg_iovlen = 1, .msg_control = cb.b, .msg_controllen = sizeof cb.b};
+        if (mm) {
+            struct mmsghdr v = {.msg_hdr = m2};
+            CHECK(recvmmsg(sv[1], &v, 1, 0, NULL) == -1 && errno == EFAULT);
+        } else {
+            CHECK(recvmsg(sv[1], &m2, 0) == -1 && errno == EFAULT);
+        }
+        after = dup(0);
+        CHECK(after == before);
+        close(after);
+    }
     close(sv[0]);
     close(sv[1]);
 }
