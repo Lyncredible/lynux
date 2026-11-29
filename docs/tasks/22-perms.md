@@ -23,8 +23,14 @@ shell, git, gcc and python3 run under real permission checks.
   - `/proc/sys/kernel/cap_last_cap` and the `Cap*` status lines.
 - [x] Privilege checks are per capability: DAC_OVERRIDE/READ_SEARCH, FOWNER,
   CHOWN, FSETID, SETUID/SETGID, KILL, SYS_PTRACE, SYS_CHROOT, MKNOD.
+- [x] Link protections, on as in distributions (`/proc/sys/fs/protected_*`):
+  hard links to another user's file need CAP_FOWNER or a safe source
+  (regular, not set-id, readable and writable), else EPERM; a trailing
+  symlink in a sticky world-writable directory is followed only by its owner
+  or if the directory's owner owns it (EACCES, even for root).
 - Not done: honoring set-id binaries on exec, file capabilities, ACLs,
   permission checks for AF_UNIX socket paths, clearing setuid on write.
 
-Tests: `perm` (C, rules plus capability transitions) and `users` (setpriv
+Tests: `perm` (C, rules plus capability transitions; passes on real Linux
+via `tools/linux-ref.sh`) and `users` (setpriv
 workload: denied access, git, gcc, python3).

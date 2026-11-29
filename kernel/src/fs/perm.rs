@@ -175,6 +175,38 @@ pub fn init_owner(dir: &dyn Node, n: &dyn Node) {
     }
 }
 
+/// protected_symlinks (Linux may_follow_link): a symlink in a sticky,
+/// world-writable directory is followed only by its owner, or if the
+/// directory's owner owns it. No capability overrides this.
+pub fn may_follow(dir: &dyn Node, link: &dyn Node) -> KResult<()> {
+    let l = link.stat();
+    if l.uid == fs_ids().0 {
+        return Ok(());
+    }
+    let d = dir.stat();
+    if d.mode & (S_ISVTX | 0o002) != (S_ISVTX | 0o002) || d.uid == l.uid {
+        Ok(())
+    } else {
+        Err(EACCES)
+    }
+}
+
+/// protected_hardlinks (Linux may_linkat): only the owner (or CAP_FOWNER)
+/// may link a file unless it is a safe source: a regular file without
+/// setuid or setgid+group-exec that the caller can read and write. EPERM.
+pub fn may_link(n: &dyn Node) -> KResult<()> {
+    let s = n.stat();
+    let safe = n.kind() == Kind::File
+        && s.mode & S_ISUID == 0
+        && s.mode & (S_ISGID | 0o010) != (S_ISGID | 0o010)
+        && check(n, MAY_READ | MAY_WRITE).is_ok();
+    if safe || owner(n).is_ok() {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
 /// chown permission (Linux chown_ok/chgrp_ok): CAP_CHOWN, or the owner
 /// keeping the uid and choosing a group it belongs to.
 pub fn may_chown(s: &Stat, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {

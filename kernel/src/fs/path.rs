@@ -429,6 +429,10 @@ fn walk(
             if links > 40 {
                 return Err(ELOOP);
             }
+            // Only a trailing symlink is checked (as Linux).
+            if last {
+                super::perm::may_follow(&*cur, &*child)?;
+            }
             let target = child.readlink()?;
             let mut front: Vec<String> = split(&target).map(|s| s.to_string()).collect();
             while let Some(f) = front.pop() {

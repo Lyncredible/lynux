@@ -911,12 +911,41 @@ pub fn root() -> Arc<dyn Node> {
     })
 }
 
+const FS_SYSCTL: [(&str, &str); 4] = [
+    ("protected_fifos", "0\n"),
+    ("protected_hardlinks", "1\n"),
+    ("protected_regular", "0\n"),
+    ("protected_symlinks", "1\n"),
+];
+
 fn sys_dir() -> Arc<dyn Node> {
     Arc::new(Dir {
         ino: 100,
         parent: None,
-        list: Box::new(|| alloc::vec![("kernel".to_string(), Kind::Dir)]),
+        list: Box::new(|| {
+            alloc::vec![
+                ("fs".to_string(), Kind::Dir),
+                ("kernel".to_string(), Kind::Dir)
+            ]
+        }),
         get: Box::new(|name| match name {
+            // Link protections (see fs::perm), on as in distributions.
+            "fs" => Ok(Arc::new(Dir {
+                ino: 130,
+                parent: None,
+                list: Box::new(|| {
+                    FS_SYSCTL
+                        .iter()
+                        .map(|(n, _)| (n.to_string(), Kind::File))
+                        .collect()
+                }),
+                get: Box::new(|n| {
+                    let i = FS_SYSCTL.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
+                    Ok(genf(131 + i as u64, move || {
+                        FS_SYSCTL[i].1.as_bytes().to_vec()
+                    }))
+                }),
+            }) as Arc<dyn Node>),
             "kernel" => Ok(Arc::new(Dir {
                 ino: 110,
                 parent: None,
