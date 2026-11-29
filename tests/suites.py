@@ -9,7 +9,7 @@ def register(test):
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("tty", "init=/tests/tty", ["TEST PASS tty"], initrd="build/rootfs-base.cpio",
-         script=[("ready-vtime", "ab")])
+         script=[("ready-vtime", "ab"), ("ready-queued", "xy")])
     test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
          initrd="build/rootfs-base.cpio", script=[
              ("# ", "echo hi $((6*7))\r"),

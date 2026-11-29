@@ -354,14 +354,15 @@ impl Tty {
         let start = crate::arch::time::monotonic_ns();
         loop {
             // Noncanonical timers: VMIN=0 counts from the start of the read;
-            // VMIN>0 is an interbyte timer that starts with the first byte.
+            // VMIN>0 is an interbyte timer that starts with the first byte
+            // (input queued before the read counts as arriving at its start).
             let deadline = if canon || vtime == 0 {
                 None
             } else if vmin == 0 {
                 Some(start + vtime_ns)
             } else {
                 let s = self.st.lock();
-                (!s.ready.is_empty()).then(|| s.last_rx + vtime_ns)
+                (!s.ready.is_empty()).then(|| s.last_rx.max(start) + vtime_ns)
             };
             let r = wait_event(&[&self.wq], deadline, true, || {
                 let mut s = self.st.lock();
@@ -395,7 +396,7 @@ impl Tty {
                     && if vmin == 0 {
                         now >= start + vtime_ns
                     } else {
-                        now >= s.last_rx + vtime_ns
+                        now >= s.last_rx.max(start) + vtime_ns
                     };
                 let enough = s.ready.len() >= want || (vmin == 0 && !s.ready.is_empty());
                 if enough || (expired && !s.ready.is_empty()) {
