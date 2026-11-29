@@ -195,6 +195,11 @@ pub trait Node: Send + Sync {
     fn get_page(&self, idx: u64) -> KResult<u64> {
         Err(ENODEV)
     }
+    /// Positional writes (pwrite) are refused with ESPIPE, as for Linux
+    /// seq_files that take writes (/proc/<pid>/uid_map).
+    fn no_pwrite(&self) -> bool {
+        false
+    }
     /// True for stream-like nodes where the file offset is unused.
     fn is_stream(&self) -> bool {
         !matches!(

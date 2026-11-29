@@ -42,6 +42,7 @@ pub mod task;
 pub mod trap;
 pub mod tty;
 pub mod uaccess;
+pub mod userns;
 
 /// Base of the direct map of physical memory.
 pub const HHDM: u64 = 0xffff_8000_0000_0000;

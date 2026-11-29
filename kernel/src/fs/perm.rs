@@ -1,10 +1,12 @@
 //! Discretionary access control: mode bits checked against the caller's
 //! fs ids and groups, with capability overrides (Linux generic_permission).
+//! Inside a user namespace, capabilities apply to a node only if its owner
+//! and group are mapped there (Linux capable_wrt_inode_uidgid).
 
 /// Whether chmod may keep setgid on a non-directory outside the caller's
 /// group (CAP_FSETID).
-pub fn may_keep_sgid(gid: u32) -> bool {
-    in_group(gid) || capable(CAP_FSETID)
+pub fn may_keep_sgid(s: &Stat) -> bool {
+    in_group(s.gid) || cap_on(CAP_FSETID, s)
 }
 
 use super::{Kind, Node, Stat};
@@ -19,9 +21,7 @@ pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
 pub const S_ISVTX: u32 = 0o1000;
 
-use crate::task::cred::{
-    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, capable,
-};
+use crate::task::cred::{CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID};
 
 /// The caller's (fsuid, fsgid, effective caps); the kernel itself (no task
 /// yet) is root with every capability.
@@ -39,8 +39,9 @@ pub fn fs_ids() -> (u32, u32, u64) {
 /// Run `f` (walk and checks) as access(2)'s identity: the real ids, with
 /// capabilities only for real root (Linux access_override_creds).
 pub fn as_real_ids<R>(f: impl FnOnce() -> R) -> R {
+    let root = crate::userns::current().root();
     let c = *current().process.cred.lock();
-    let caps = if c.uid == 0 { c.prm } else { 0 };
+    let caps = if c.uid == root { c.prm } else { 0 };
     *current().access_cred.lock() = Some((c.uid, c.gid, caps));
     let r = f();
     *current().access_cred.lock() = None;
@@ -70,6 +71,29 @@ fn has(caps: u64, cap: u32) -> bool {
     caps & (1 << cap) != 0
 }
 
+/// Whether the caller is in the initial user namespace.
+fn in_init_ns() -> bool {
+    !crate::task::has_current() || crate::userns::current().is_init()
+}
+
+/// `caps` as usable on a node with these owner ids.
+fn inode_caps(caps: u64, s: &Stat) -> u64 {
+    if in_init_ns() {
+        return caps;
+    }
+    let ns = crate::userns::current();
+    if ns.up(s.uid, false).is_some() && ns.up(s.gid, true).is_some() {
+        caps
+    } else {
+        0
+    }
+}
+
+/// The caller has `cap` over a node with stat `s`.
+fn cap_on(cap: u32, s: &Stat) -> bool {
+    has(inode_caps(fs_ids().2, s), cap)
+}
+
 /// Capability overrides (Linux generic_permission): DAC_OVERRIDE allows
 /// anything but executing a file with no execute bit; DAC_READ_SEARCH
 /// allows reading files and reading/searching directories.
@@ -87,10 +111,12 @@ fn overridden(kind: Kind, mode: u32, mask: u32, caps: u64) -> bool {
 /// `mask` (MAY_*) access to `n` as `uid`/`gid` with capabilities `caps`.
 pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResult<()> {
     let kind = n.kind();
-    if has(caps, CAP_DAC_OVERRIDE) && (mask & MAY_EXEC == 0 || kind == Kind::Dir) {
+    let init = in_init_ns();
+    if init && has(caps, CAP_DAC_OVERRIDE) && (mask & MAY_EXEC == 0 || kind == Kind::Dir) {
         return Ok(()); // no stat needed
     }
     let s: Stat = n.stat();
+    let caps = if init { caps } else { inode_caps(caps, &s) };
     let bits = if s.uid == uid {
         s.mode >> 6
     } else if member(s.gid, gid) {
@@ -113,7 +139,8 @@ pub fn check(n: &dyn Node, mask: u32) -> KResult<()> {
 
 /// Owner or CAP_FOWNER (chmod, utimes with explicit times, ...): EPERM.
 pub fn owner(n: &dyn Node) -> KResult<()> {
-    if n.stat().uid == fs_ids().0 || capable(CAP_FOWNER) {
+    let s = n.stat();
+    if s.uid == fs_ids().0 || cap_on(CAP_FOWNER, &s) {
         Ok(())
     } else {
         Err(EPERM)
@@ -124,12 +151,10 @@ pub fn owner(n: &dyn Node) -> KResult<()> {
 /// a sticky directory only the file's or directory's owner may (EPERM).
 pub fn may_delete(dir: &dyn Node, victim: &dyn Node) -> KResult<()> {
     check(dir, MAY_WRITE | MAY_EXEC)?;
-    if capable(CAP_FOWNER) {
-        return Ok(());
-    }
     let u = fs_ids().0;
     let d = dir.stat();
-    if d.mode & S_ISVTX != 0 && d.uid != u && victim.stat().uid != u {
+    let v = victim.stat();
+    if d.mode & S_ISVTX != 0 && d.uid != u && v.uid != u && !cap_on(CAP_FOWNER, &v) {
         return Err(EPERM);
     }
     Ok(())
@@ -153,7 +178,7 @@ pub fn init_owner(dir: &dyn Node, n: &dyn Node) {
 /// chown permission (Linux chown_ok/chgrp_ok): CAP_CHOWN, or the owner
 /// keeping the uid and choosing a group it belongs to.
 pub fn may_chown(s: &Stat, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
-    if capable(CAP_CHOWN) {
+    if cap_on(CAP_CHOWN, s) {
         return Ok(());
     }
     let u = fs_ids().0;

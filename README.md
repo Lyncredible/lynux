@@ -14,6 +14,9 @@ make run CMDLINE=…  # boot interactively
 ```
 Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fsprogs.
 
+Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` runs a test as root on
+the host's (downloaded) Linux kernel under QEMU/KVM.
+
 Disk boot: `tools/qemu.sh KERNEL "" "root=/dev/vda init=/bin/sh" -drive file=disk.img,if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0,disable-modern=on`.
 
 ## Layout

@@ -492,7 +492,7 @@ pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
 
 pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     let f = file(fd)?;
-    if f.node.is_stream() {
+    if f.node.is_stream() || f.node.no_pwrite() {
         return Err(ESPIPE);
     }
     if off < 0 {
@@ -619,14 +619,21 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
 
 // ---- stat ----
 
+/// st_uid/st_gid as the caller's user namespace sees them.
+fn seen_ids(s: &Stat) -> (u32, u32) {
+    let ns = crate::userns::current();
+    (ns.munge(s.uid, false), ns.munge(s.gid, true))
+}
+
 pub fn stat_bytes(s: &Stat) -> [u8; 144] {
+    let (uid, gid) = seen_ids(s);
     let mut b = [0u8; 144];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
     put(0, s.dev);
     put(8, s.ino);
     put(16, s.nlink as u64);
-    put(24, s.mode as u64 | ((s.uid as u64) << 32));
-    put(32, s.gid as u64);
+    put(24, s.mode as u64 | ((uid as u64) << 32));
+    put(32, gid as u64);
     put(40, s.rdev);
     put(48, s.size);
     put(56, 4096);
@@ -661,8 +668,9 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, _mask: u32, buf: u64) -> KResul
     p32(&mut b, 0, 0x7ff); // STATX_BASIC_STATS
     p32(&mut b, 4, 4096);
     p32(&mut b, 16, s.nlink);
-    p32(&mut b, 20, s.uid);
-    p32(&mut b, 24, s.gid);
+    let (uid, gid) = seen_ids(&s);
+    p32(&mut b, 20, uid);
+    p32(&mut b, 24, gid);
     b[28..30].copy_from_slice(&(s.mode as u16).to_le_bytes());
     p64(&mut b, 32, s.ino);
     p64(&mut b, 40, s.size);
@@ -798,7 +806,7 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
 
 pub fn sys_chroot(p: u64) -> KResult<u64> {
     let s = user_path(p)?;
-    if !crate::task::cred::capable(crate::task::cred::CAP_SYS_CHROOT) {
+    if !crate::task::cred::own_capable(crate::task::cred::CAP_SYS_CHROOT) {
         return Err(EPERM);
     }
     let r = lookup_at(AT_FDCWD, &s, true)?;
@@ -969,16 +977,12 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
     Ok(0)
 }
 
-fn id(v: u32) -> Option<u32> {
-    if v == u32::MAX { None } else { Some(v) }
-}
-
 /// chmod: owner or privileged; an unprivileged caller outside the file's
 /// group can't set setgid on a non-directory (silently dropped, as Linux).
 fn chmod_mode(n: &dyn Node, mode: u32) -> KResult<u32> {
     perm::owner(n)?;
     let s = n.stat();
-    if n.kind() != Kind::Dir && !perm::may_keep_sgid(s.gid) {
+    if n.kind() != Kind::Dir && !perm::may_keep_sgid(&s) {
         return Ok(mode & !perm::S_ISGID);
     }
     Ok(mode)
@@ -987,7 +991,15 @@ fn chmod_mode(n: &dyn Node, mode: u32) -> KResult<u32> {
 /// chown with permission checks; a non-directory loses setuid (and
 /// setgid if group-executable) when an id is set.
 fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
-    let (u, g) = (id(uid), id(gid));
+    // -1 keeps an id; others must be mapped in the caller's namespace.
+    let id = |v: u32, gid: bool| -> KResult<Option<u32>> {
+        if v == u32::MAX {
+            Ok(None)
+        } else {
+            crate::userns::down(v, gid).map(Some).ok_or(EINVAL)
+        }
+    };
+    let (u, g) = (id(uid, false)?, id(gid, true)?);
     let s = n.stat();
     perm::may_chown(&s, u, g)?;
     n.set_owner(u, g)?;

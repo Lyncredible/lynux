@@ -75,7 +75,7 @@ fn do_clone(
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
     }
-    let child_ns = crate::ns::for_clone(flags)?;
+    let (child_ns, new_user) = crate::ns::for_clone(flags)?;
     let tid = alloc_tid();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         let i = me.inner.lock();
@@ -125,6 +125,9 @@ fn do_clone(
         p.nice
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         *p.cred.lock() = *me.process.cred.lock();
+        if new_user {
+            crate::task::cred::enter_ns(&mut p.cred.lock());
+        }
         *p.groups.lock() = me.process.groups.lock().clone();
         p.dumpable.store(
             me.process.dumpable.load(Ordering::Relaxed),
@@ -641,8 +644,8 @@ pub fn sys_unshare(flags: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     crate::ns::unshare(flags)?;
-    // A new mount namespace implies a private fs context.
-    if flags & (CLONE_FS | crate::ns::CLONE_NEWNS) != 0 {
+    // A new mount or user namespace implies a private fs context.
+    if flags & (CLONE_FS | crate::ns::CLONE_NEWNS | crate::ns::CLONE_NEWUSER) != 0 {
         let mut i = me.inner.lock();
         let copy = i.fs.lock().clone();
         i.fs = Arc::new(SpinLock::new(copy));

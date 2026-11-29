@@ -1,10 +1,14 @@
-//! Namespaces. UTS, mount and IPC namespaces are per process (unshare,
-//! clone CLONE_NEW*, setns). User, PID, network, cgroup and time namespaces
-//! exist only as the initial ones.
+//! Namespaces. User, UTS, mount and IPC namespaces are per process
+//! (unshare, clone CLONE_NEW*, setns); each non-user namespace is owned by
+//! the user namespace it was created in, which scopes CAP_SYS_ADMIN over
+//! it. PID, network, cgroup and time namespaces exist only as the initial
+//! ones.
 use crate::errno::*;
 use crate::fs::path::{self, MntNs};
 use crate::fs::{Kind, Node, Stat, Timespec};
 use crate::sync::SpinLock;
+use crate::task::cred::{self, ns_capable};
+use crate::userns::{self, UserNs};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,7 +23,9 @@ pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Namespaces that can be created.
-pub const SUPPORTED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC;
+pub const SUPPORTED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER;
+/// Namespaces owned by a user namespace (all supported but the user one).
+const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC;
 /// Every namespace flag.
 pub const ALL: u64 =
     SUPPORTED | CLONE_NEWTIME | CLONE_NEWCGROUP | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
@@ -28,7 +34,6 @@ pub const ALL: u64 =
 pub const INIT_MNT_ID: u64 = 0xF000_0000;
 const INIT_IPC_ID: u64 = 0xEFFF_FFFF;
 const INIT_UTS_ID: u64 = 0xEFFF_FFFE;
-const INIT_USER_ID: u64 = 0xEFFF_FFFD;
 const INIT_PID_ID: u64 = 0xEFFF_FFFC;
 const INIT_CGROUP_ID: u64 = 0xEFFF_FFFB;
 const INIT_TIME_ID: u64 = 0xEFFF_FFFA;
@@ -44,17 +49,20 @@ pub fn new_id() -> u64 {
 
 pub struct Uts {
     pub id: u64,
+    pub owner: Arc<UserNs>,
     /// (nodename, domainname): raw bytes, at most 64 each.
     pub names: SpinLock<(Vec<u8>, Vec<u8>)>,
 }
 
 pub struct Ipc {
     pub id: u64,
+    pub owner: Arc<UserNs>,
 }
 
 /// A process's namespaces.
 #[derive(Clone)]
 pub struct Namespaces {
+    pub user: Arc<UserNs>,
     pub uts: Arc<Uts>,
     pub mnt: Arc<MntNs>,
     pub ipc: Arc<Ipc>,
@@ -66,33 +74,60 @@ static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
 pub fn init() -> Namespaces {
     INIT.lock()
         .get_or_insert_with(|| Namespaces {
+            user: userns::init(),
             uts: Arc::new(Uts {
                 id: INIT_UTS_ID,
+                owner: userns::init(),
                 names: SpinLock::new((b"lynux".to_vec(), b"(none)".to_vec())),
             }),
             mnt: path::init_mnt(),
-            ipc: Arc::new(Ipc { id: INIT_IPC_ID }),
+            ipc: Arc::new(Ipc {
+                id: INIT_IPC_ID,
+                owner: userns::init(),
+            }),
         })
         .clone()
 }
 
 impl Namespaces {
-    /// New namespaces for the CLONE_NEW* bits in `flags`; others shared.
+    /// New UTS/mount/IPC namespaces for those bits in `flags`, owned by
+    /// this set's user namespace; others shared.
     pub fn copy(&self, flags: u64) -> Namespaces {
         let mut n = self.clone();
+        let owner = &self.user;
         if flags & CLONE_NEWUTS != 0 {
             n.uts = Arc::new(Uts {
                 id: new_id(),
+                owner: owner.clone(),
                 names: SpinLock::new(self.uts.names.lock().clone()),
             });
         }
         if flags & CLONE_NEWNS != 0 {
-            n.mnt = self.mnt.copy();
+            n.mnt = self.mnt.copy(owner.clone());
         }
         if flags & CLONE_NEWIPC != 0 {
-            n.ipc = Arc::new(Ipc { id: new_id() });
+            n.ipc = Arc::new(Ipc {
+                id: new_id(),
+                owner: owner.clone(),
+            });
         }
         n
+    }
+
+    /// The namespace set after creating the CLONE_NEW* namespaces in
+    /// `flags` for a process with credentials `c` in this set. A new user
+    /// namespace comes first and owns the others; creating those needs
+    /// CAP_SYS_ADMIN in the (new) user namespace. Returns whether a user
+    /// namespace was created (the credentials then enter it).
+    fn create(&self, flags: u64, c: &cred::Cred) -> KResult<(Namespaces, bool)> {
+        let mut n = self.clone();
+        let user = flags & CLONE_NEWUSER != 0;
+        if user {
+            n.user = self.user.create(c.euid, c.egid)?;
+        } else if flags & OWNED != 0 && !c.capable(CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        Ok((n.copy(flags & OWNED), user))
     }
 }
 
@@ -129,7 +164,7 @@ fn id_of(ns: &Namespaces, kind: &str) -> u64 {
         "net" => INIT_NET_ID,
         "pid" => INIT_PID_ID,
         "time" => INIT_TIME_ID,
-        "user" => INIT_USER_ID,
+        "user" => ns.user.id,
         _ => ns.uts.id,
     }
 }
@@ -186,37 +221,39 @@ fn single_threaded() -> bool {
     crate::task::current().process.threads.lock().len() == 1
 }
 
-fn admin() -> KResult<()> {
-    if crate::task::cred::capable(CAP_SYS_ADMIN) {
-        Ok(())
-    } else {
-        Err(EPERM)
-    }
-}
-
 pub const CAP_SYS_ADMIN: u32 = 21;
 
+/// The caller's root is not its mount namespace's root (Linux
+/// current_chrooted).
+fn chrooted() -> bool {
+    let root = crate::task::current().fs().lock().root.clone();
+    !Arc::ptr_eq(&root, &path::root())
+}
+
 /// clone(2): validate the namespace bits of `flags` and build the child's
-/// namespaces.
-pub fn for_clone(flags: u64) -> KResult<Namespaces> {
+/// namespaces; true if the child enters a new user namespace.
+pub fn for_clone(flags: u64) -> KResult<(Namespaces, bool)> {
     let me = current();
     let new = flags & ALL;
     if new == 0 {
-        return Ok(me);
+        return Ok((me, false));
     }
     if new & !SUPPORTED != 0 {
         return Err(EINVAL);
     }
-    // A new mount namespace can't share the fs context (root/cwd).
-    if new & CLONE_NEWNS != 0 && flags & 0x200 != 0 {
+    // A new mount or user namespace can't share the fs context (root/cwd).
+    if new & (CLONE_NEWNS | CLONE_NEWUSER) != 0 && flags & 0x200 != 0 {
         return Err(EINVAL);
     }
-    admin()?;
-    Ok(me.copy(new))
+    if new & CLONE_NEWUSER != 0 && chrooted() {
+        return Err(EPERM);
+    }
+    me.create(new, &crate::task::current().process.cred.lock())
 }
 
 /// unshare(2) for the namespace bits. Namespaces belong to the process, so
-/// the caller must be single-threaded.
+/// the caller must be single-threaded (the fs context is unshared by the
+/// caller for CLONE_NEWUSER and CLONE_NEWNS).
 pub fn unshare(flags: u64) -> KResult<()> {
     let new = flags & ALL;
     if new == 0 {
@@ -225,10 +262,17 @@ pub fn unshare(flags: u64) -> KResult<()> {
     if new & !SUPPORTED != 0 || !single_threaded() {
         return Err(EINVAL);
     }
-    admin()?;
+    if new & CLONE_NEWUSER != 0 && chrooted() {
+        return Err(EPERM);
+    }
     let p = &crate::task::current().process;
-    let copied = p.ns.lock().copy(new);
-    *p.ns.lock() = copied;
+    let c = *p.cred.lock();
+    let (n, user) = current().create(new, &c)?;
+    *p.ns.lock() = n;
+    if user {
+        let mut c = p.cred.lock();
+        cred::enter_ns(&mut c);
+    }
     Ok(())
 }
 
@@ -250,37 +294,65 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
     join(&ns, nstype)
 }
 
+/// Join the namespaces of `src` selected by `flags` (Linux setns with
+/// commit-or-nothing semantics). A user namespace is joined first: it must
+/// differ from the caller's, and the caller needs CAP_SYS_ADMIN in it; the
+/// credentials then hold every capability there. Each other namespace needs
+/// CAP_SYS_ADMIN in its owner and in the caller's (new) user namespace; a
+/// mount namespace also CAP_SYS_CHROOT.
 fn join(src: &Namespaces, flags: u64) -> KResult<()> {
-    admin()?;
     let cur = current();
-    // Only the initial user/pid/net/cgroup/time namespaces exist: joining
-    // them is a no-op (joining one's own user namespace is EINVAL).
-    if flags & CLONE_NEWUSER != 0 {
-        return Err(EINVAL);
-    }
-    if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC) != 0 && !single_threaded() {
-        return Err(EINVAL);
-    }
-    // Joining a mount namespace resets root/cwd: the fs context must not be
-    // shared with another task (clone(CLONE_FS) without CLONE_THREAD).
     let t = crate::task::current();
-    if flags & CLONE_NEWNS != 0 && Arc::strong_count(&t.inner.lock().fs) > 1 {
+    if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER) != 0
+        && !single_threaded()
+    {
+        return Err(EINVAL);
+    }
+    // Joining a mount or user namespace changes root/cwd or the credentials
+    // of the fs context: it must not be shared with another task
+    // (clone(CLONE_FS) without CLONE_THREAD).
+    if flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0 && Arc::strong_count(&t.inner.lock().fs) > 1 {
         return Err(EINVAL);
     }
     let mut n = cur.clone();
+    let mut c = *t.process.cred.lock();
+    let user = flags & CLONE_NEWUSER != 0 && !Arc::ptr_eq(&src.user, &cur.user);
+    if flags & CLONE_NEWUSER != 0 {
+        if !user {
+            return Err(EINVAL); // already a member
+        }
+        if !cred::cred_ns_capable(&c, &cur.user, &src.user, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        n.user = src.user.clone();
+        cred::enter_ns(&mut c);
+    }
+    // Checks against the (possibly new) credentials and user namespace.
+    let may = |owner: &UserNs, cap: u32| {
+        cred::cred_ns_capable(&c, &n.user, owner, cap) && c.capable(CAP_SYS_ADMIN)
+    };
     if flags & CLONE_NEWUTS != 0 {
+        if !may(&src.uts.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
         n.uts = src.uts.clone();
     }
     if flags & CLONE_NEWIPC != 0 {
+        if !may(&src.ipc.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
         n.ipc = src.ipc.clone();
     }
     if flags & CLONE_NEWNS != 0 {
-        if !crate::task::cred::capable(crate::task::cred::CAP_SYS_CHROOT) {
+        if !may(&src.mnt.owner, CAP_SYS_ADMIN) || !c.capable(cred::CAP_SYS_CHROOT) {
             return Err(EPERM);
         }
         n.mnt = src.mnt.clone();
     }
     *t.process.ns.lock() = n;
+    if user {
+        *t.process.cred.lock() = c;
+    }
     if flags & CLONE_NEWNS != 0 {
         // As Linux: root and cwd move to the namespace's root.
         let root = path::root();
@@ -297,11 +369,13 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
 
 /// sethostname / setdomainname.
 pub fn set_name(name: &[u8], domain: bool) -> KResult<()> {
-    admin()?;
+    let ns = current();
+    if !ns_capable(&ns.uts.owner, CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
     if name.len() > 64 {
         return Err(EINVAL);
     }
-    let ns = current();
     let mut n = ns.uts.names.lock();
     if domain {
         n.1 = name.to_vec()
