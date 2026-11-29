@@ -1,0 +1,142 @@
+//! Boot-time userspace setup: /dev nodes and the init process.
+use crate::fd::{FdTable, File, O_RDWR};
+use crate::fs::path::{self, Base};
+use crate::fs::{Kind, Node};
+use crate::kprintln;
+use crate::sync::SpinLock;
+use crate::task::switch::FpuState;
+use crate::task::*;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec;
+use alloc::vec::Vec;
+
+fn ensure_dir(parent: &Arc<dyn Node>, name: &str, mode: u32) -> Arc<dyn Node> {
+    parent
+        .lookup(name)
+        .unwrap_or_else(|_| parent.create(name, Kind::Dir, mode, 0).unwrap())
+}
+
+pub fn setup_dev() {
+    let root = path::root();
+    let dev = ensure_dir(&root, "dev", 0o755);
+    for (name, rdev, mode) in [
+        ("null", 0x103, 0o666),
+        ("zero", 0x105, 0o666),
+        ("full", 0x107, 0o666),
+        ("random", 0x108, 0o666),
+        ("urandom", 0x109, 0o666),
+        ("tty", 0x500, 0o666),
+        ("console", 0x501, 0o620),
+        ("ptmx", 0x502, 0o666),
+        ("ttyS0", 0x440, 0o660),
+    ] {
+        if dev.lookup(name).is_err() {
+            dev.create(name, Kind::CharDev, mode, rdev).unwrap();
+        }
+    }
+    let _ = dev.symlink("fd", "/proc/self/fd");
+    let _ = dev.symlink("stdin", "/proc/self/fd/0");
+    let _ = dev.symlink("stdout", "/proc/self/fd/1");
+    let _ = dev.symlink("stderr", "/proc/self/fd/2");
+    ensure_dir(&dev, "pts", 0o755);
+    ensure_dir(&dev, "shm", 0o1777);
+    ensure_dir(&root, "tmp", 0o1777);
+    ensure_dir(&root, "proc", 0o555);
+    ensure_dir(&root, "sys", 0o555);
+    ensure_dir(&root, "root", 0o700);
+}
+
+/// Start PID 1 from `init=PATH` (default /sbin/init), with extra args after `--`.
+pub fn start(cmdline: &str) {
+    let mut init = "/sbin/init".to_string();
+    let mut args: Vec<String> = Vec::new();
+    let mut env: Vec<String> = vec![
+        "HOME=/root".into(),
+        "TERM=linux".into(),
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+    ];
+    let mut after = false;
+    for a in cmdline.split(' ').filter(|a| !a.is_empty()) {
+        if after {
+            args.push(a.replace("\\x20", " "));
+        } else if a == "--" {
+            after = true;
+        } else if let Some(p) = a.strip_prefix("init=") {
+            init = p.to_string();
+        } else if let Some(e) = a.strip_prefix("env.") {
+            env.push(e.to_string());
+        }
+    }
+    let mut argv = vec![init.clone()];
+    argv.extend(args);
+    let root = path::root();
+    let base = Base {
+        node: root.clone(),
+        path: "/".into(),
+    };
+    let node = match path::resolve(&root, &base, &init, true) {
+        Ok(r) => r.node,
+        Err(e) => {
+            kprintln!("init {} not found ({:?})", init, e);
+            crate::qemu::exit(crate::qemu::EXIT_FAILURE);
+        }
+    };
+    let console = path::resolve(&root, &base, "/dev/console", true)
+        .unwrap()
+        .node
+        .open(O_RDWR)
+        .unwrap();
+    let cf = File::new(console, O_RDWR, "/dev/console".into());
+    let mut fds = FdTable::default();
+    for fd in 0..3 {
+        fds.set(fd, cf.clone(), false);
+    }
+    let p = Process::new(1, Weak::new(), 1, 1);
+    register_process(&p);
+    let tid = alloc_tid();
+    assert_eq!(tid, 1);
+    let (node, ipath, argv) =
+        crate::exec::resolve_script(node, init.clone(), argv).expect("init script");
+    let img = match crate::exec::load(&node, &ipath, &argv, &env) {
+        Ok(i) => i,
+        Err(e) => {
+            kprintln!("failed to load init {}: {:?}", init, e);
+            crate::qemu::exit(crate::qemu::EXIT_FAILURE);
+        }
+    };
+    *p.exe.lock() = init.clone();
+    let inner = TaskInner {
+        mm: img.mm,
+        files: Arc::new(SpinLock::new(fds)),
+        fs: Arc::new(SpinLock::new(FsCtx {
+            root: root.clone(),
+            cwd: Base {
+                node: root,
+                path: "/".into(),
+            },
+            umask: 0o022,
+        })),
+        sigmask: 0,
+        pending: 0,
+        saved_mask: None,
+        clear_child_tid: 0,
+        robust_list: 0,
+        fs_base: 0,
+        gs_base: 0,
+        altstack: Default::default(),
+        comm: "init".into(),
+    };
+    let tf = crate::arch::TrapFrame {
+        rip: img.entry,
+        rsp: img.sp,
+        rflags: 0x202,
+        cs: crate::arch::gdt::USER_CS as u64,
+        ss: crate::arch::gdt::USER_DS as u64,
+        ..Default::default()
+    };
+    let t = new_task(tid, p.clone(), inner, &tf, FpuState::new());
+    p.threads.lock().push(t.clone());
+    crate::tty::session_created(&p);
+    spawn(t);
+}

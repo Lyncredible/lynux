@@ -7,7 +7,14 @@ pub struct Console;
 
 impl Node for Console {
     fn stat(&self) -> Stat {
-        Stat { dev: 5, ino: 2000, mode: S_IFCHR | 0o620, nlink: 1, rdev: crate::dev::mkdev(5, 1), ..Default::default() }
+        Stat {
+            dev: 5,
+            ino: 2000,
+            mode: S_IFCHR | 0o620,
+            nlink: 1,
+            rdev: crate::dev::mkdev(5, 1),
+            ..Default::default()
+        }
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
@@ -38,3 +45,10 @@ pub fn open(rdev: u64, _flags: u32) -> KResult<Arc<dyn Node>> {
         _ => Err(ENXIO),
     }
 }
+
+use crate::task::Process;
+
+pub fn serial_input(_b: u8) {}
+pub fn process_exited(_p: &Arc<Process>) {}
+pub fn process_forked(_parent: &Arc<Process>, _child: &Arc<Process>) {}
+pub fn session_created(_p: &Arc<Process>) {}

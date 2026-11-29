@@ -27,8 +27,14 @@ struct Meta {
 }
 
 enum Data {
-    File { pages: Vec<u64>, size: u64 },
-    Dir { entries: BTreeMap<String, Arc<TmpNode>>, parent: Weak<TmpNode> },
+    File {
+        pages: Vec<u64>,
+        size: u64,
+    },
+    Dir {
+        entries: BTreeMap<String, Arc<TmpNode>>,
+        parent: Weak<TmpNode>,
+    },
     Symlink(String),
     Special,
 }
@@ -57,8 +63,14 @@ impl TmpNode {
     fn new(dev: u64, kind: Kind, mode: u32, rdev: u64, parent: Weak<TmpNode>) -> Arc<TmpNode> {
         let now = Timespec::now();
         let data = match kind {
-            Kind::File => Data::File { pages: Vec::new(), size: 0 },
-            Kind::Dir => Data::Dir { entries: BTreeMap::new(), parent },
+            Kind::File => Data::File {
+                pages: Vec::new(),
+                size: 0,
+            },
+            Kind::Dir => Data::Dir {
+                entries: BTreeMap::new(),
+                parent,
+            },
             Kind::Symlink => Data::Symlink(String::new()),
             _ => Data::Special,
         };
@@ -87,6 +99,11 @@ impl TmpNode {
             *parent = r.me.clone();
         }
         r
+    }
+
+    /// An unlinked regular file (backing for shared anonymous memory, memfd).
+    pub fn new_anon_file() -> Arc<TmpNode> {
+        TmpNode::new(1, Kind::File, 0o600, 0, Weak::new())
     }
 
     fn arc(&self) -> Arc<TmpNode> {
@@ -149,7 +166,11 @@ impl Node for TmpNode {
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         let d = self.data.lock();
         let Data::File { pages, size } = &*d else {
-            return Err(if matches!(&*d, Data::Dir { .. }) { EISDIR } else { EINVAL });
+            return Err(if matches!(&*d, Data::Dir { .. }) {
+                EISDIR
+            } else {
+                EINVAL
+            });
         };
         if off >= *size {
             return Ok(0);
@@ -175,7 +196,9 @@ impl Node for TmpNode {
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
         {
             let mut d = self.data.lock();
-            let Data::File { pages, size } = &mut *d else { return Err(EISDIR) };
+            let Data::File { pages, size } = &mut *d else {
+                return Err(EISDIR);
+            };
             let end = off as usize + buf.len();
             let need = end.div_ceil(PAGE_SIZE);
             if pages.len() < need {
@@ -189,7 +212,9 @@ impl Node for TmpNode {
                 if pages[pi] == 0 {
                     pages[pi] = frame::alloc().ok_or(ENOSPC)?;
                 }
-                let dst = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pages[pi]).add(po), chunk) };
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(phys_to_virt(pages[pi]).add(po), chunk)
+                };
                 dst.copy_from_slice(&buf[done..done + chunk]);
                 done += chunk;
             }
@@ -204,7 +229,9 @@ impl Node for TmpNode {
     fn truncate(&self, len: u64) -> KResult<()> {
         {
             let mut d = self.data.lock();
-            let Data::File { pages, size } = &mut *d else { return Err(EISDIR) };
+            let Data::File { pages, size } = &mut *d else {
+                return Err(EISDIR);
+            };
             let keep = (len as usize).div_ceil(PAGE_SIZE);
             while pages.len() > keep {
                 let p = pages.pop().unwrap();
@@ -213,11 +240,13 @@ impl Node for TmpNode {
                 }
             }
             // Zero the tail of the last partial page.
-            if len % PAGE_SIZE as u64 != 0 && len < *size {
+            if !len.is_multiple_of(PAGE_SIZE as u64) && len < *size {
                 if let Some(&p) = pages.get(keep - 1) {
                     if p != 0 {
                         let po = len as usize % PAGE_SIZE;
-                        unsafe { core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po) };
+                        unsafe {
+                            core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po)
+                        };
                     }
                 }
             }
@@ -229,7 +258,9 @@ impl Node for TmpNode {
 
     fn get_page(&self, idx: u64) -> KResult<u64> {
         let mut d = self.data.lock();
-        let Data::File { pages, .. } = &mut *d else { return Err(ENODEV) };
+        let Data::File { pages, .. } = &mut *d else {
+            return Err(ENODEV);
+        };
         let i = idx as usize;
         if pages.len() <= i {
             pages.resize(i + 1, 0);
@@ -242,18 +273,25 @@ impl Node for TmpNode {
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
         let d = self.data.lock();
-        let Data::Dir { entries, parent } = &*d else { return Err(ENOTDIR) };
+        let Data::Dir { entries, parent } = &*d else {
+            return Err(ENOTDIR);
+        };
         match name {
             "." | "" => Ok(self.arc()),
             ".." => Ok(parent.upgrade().unwrap_or_else(|| self.arc())),
-            _ => entries.get(name).map(|n| n.clone() as Arc<dyn Node>).ok_or(ENOENT),
+            _ => entries
+                .get(name)
+                .map(|n| n.clone() as Arc<dyn Node>)
+                .ok_or(ENOENT),
         }
     }
 
     fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
         let n = {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else { return Err(ENOTDIR) };
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
             if entries.contains_key(name) {
                 return Err(EEXIST);
             }
@@ -296,7 +334,9 @@ impl Node for TmpNode {
         }
         {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else { return Err(ENOTDIR) };
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
             if entries.contains_key(name) {
                 return Err(EEXIST);
             }
@@ -313,7 +353,9 @@ impl Node for TmpNode {
         }
         let victim = {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else { return Err(ENOTDIR) };
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
             let v = entries.get(name).ok_or(ENOENT)?.clone();
             let is_dir = v.kind() == Kind::Dir;
             if dir && !is_dir {
@@ -350,7 +392,9 @@ impl Node for TmpNode {
         }
         let src = {
             let d = self.data.lock();
-            let Data::Dir { entries, .. } = &*d else { return Err(ENOTDIR) };
+            let Data::Dir { entries, .. } = &*d else {
+                return Err(ENOTDIR);
+            };
             entries.get(name).ok_or(ENOENT)?.clone()
         };
         let src_dir = src.kind() == Kind::Dir;
@@ -412,10 +456,16 @@ impl Node for TmpNode {
 
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         let d = self.data.lock();
-        let Data::Dir { entries, .. } = &*d else { return Err(ENOTDIR) };
+        let Data::Dir { entries, .. } = &*d else {
+            return Err(ENOTDIR);
+        };
         Ok(entries
             .iter()
-            .map(|(k, v)| DirEntry { name: k.clone(), ino: v.ino, kind: v.kind() })
+            .map(|(k, v)| DirEntry {
+                name: k.clone(),
+                ino: v.ino,
+                kind: v.kind(),
+            })
             .collect())
     }
 

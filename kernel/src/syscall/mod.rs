@@ -1,0 +1,296 @@
+//! System call entry and dispatch (x86_64 Linux ABI).
+pub mod fs;
+pub mod futex;
+pub mod misc;
+pub mod mm;
+pub mod proc;
+pub mod sig;
+pub mod time;
+
+use crate::arch::{TrapFrame, gdt, msr};
+use crate::errno::*;
+
+/// TrapFrame.vector value marking a syscall (orig rax kept in `error`).
+pub const SYSCALL_VECTOR: u64 = 0x100;
+
+core::arch::global_asm!(
+    r#"
+.section .text
+.global syscall_entry
+syscall_entry:
+    swapgs
+    mov %rsp, %gs:0
+    mov %gs:8, %rsp
+    pushq $0x2b
+    pushq %gs:0
+    push %r11
+    pushq $0x33
+    push %rcx
+    push %rax
+    pushq $0x100
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    push %rbp
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    cld
+    mov %rsp, %rdi
+    call syscall_handler
+    jmp trap_return
+"#,
+    options(att_syntax)
+);
+
+unsafe extern "C" {
+    fn syscall_entry();
+}
+
+pub fn init() {
+    msr::wrmsr(msr::LSTAR, syscall_entry as *const () as u64);
+    // sysret base 0x23 (user CS = 0x33, SS = 0x2b); syscall CS = 0x10.
+    msr::wrmsr(
+        msr::STAR,
+        ((gdt::USER_CS32 as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32),
+    );
+    msr::wrmsr(msr::FMASK, 0x4_7700); // IF, TF, DF, AC, NT
+}
+
+static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn tracing() -> bool {
+    TRACE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_trace(on: bool) {
+    TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn syscall_handler(tf: &mut TrapFrame) {
+    crate::arch::enable_interrupts();
+    let nr = tf.rax;
+    let a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
+    let r = dispatch(tf, nr, a);
+    let v = match r {
+        Ok(v) => v,
+        Err(e) => (-(e.0 as i64)) as u64,
+    };
+    if TRACE.load(core::sync::atomic::Ordering::Relaxed) {
+        let t = crate::task::current();
+        crate::kprintln!(
+            "[{}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}",
+            t.tid,
+            name(nr),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            v
+        );
+    }
+    // rt_sigreturn/execve rewrite the whole frame.
+    if !(nr == 15 || (nr == 59 || nr == 322) && r.is_ok()) {
+        tf.rax = v;
+    }
+    crate::return_to_user(tf);
+}
+
+fn name(nr: u64) -> &'static str {
+    match nr {
+        0 => "read",
+        1 => "write",
+        2 => "open",
+        3 => "close",
+        4 => "stat",
+        5 => "fstat",
+        9 => "mmap",
+        12 => "brk",
+        16 => "ioctl",
+        56 => "clone",
+        59 => "execve",
+        61 => "wait4",
+        257 => "openat",
+        262 => "newfstatat",
+        _ => "sys",
+    }
+}
+
+fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
+    use fs::*;
+    let i = |x: u64| x as i32;
+    match nr {
+        0 => sys_read(i(a[0]), a[1], a[2]),
+        1 => sys_write(i(a[0]), a[1], a[2]),
+        2 => sys_openat(AT_FDCWD, a[0], a[1] as u32, a[2] as u32),
+        3 => sys_close(i(a[0])),
+        4 => sys_fstatat(AT_FDCWD, a[0], a[1], 0),
+        5 => sys_fstat(i(a[0]), a[1]),
+        6 => sys_fstatat(AT_FDCWD, a[0], a[1], AT_SYMLINK_NOFOLLOW),
+        7 => sys_poll(a[0], a[1], a[2] as i32 as i64),
+        8 => sys_lseek(i(a[0]), a[1] as i64, a[2] as u32),
+        9 => mm::sys_mmap(a[0], a[1], a[2] as u32, a[3] as u32, i(a[4]), a[5]),
+        10 => mm::sys_mprotect(a[0], a[1], a[2] as u32),
+        11 => mm::sys_munmap(a[0], a[1]),
+        12 => mm::sys_brk(a[0]),
+        13 => sig::sys_rt_sigaction(a[0] as u32, a[1], a[2], a[3]),
+        14 => sig::sys_rt_sigprocmask(a[0] as u32, a[1], a[2], a[3]),
+        15 => sig::sys_rt_sigreturn(tf),
+        16 => sys_ioctl(i(a[0]), a[1] as u32, a[2]),
+        17 => sys_pread(i(a[0]), a[1], a[2], a[3] as i64),
+        18 => sys_pwrite(i(a[0]), a[1], a[2], a[3] as i64),
+        19 => sys_readv(i(a[0]), a[1], a[2], None),
+        20 => sys_writev(i(a[0]), a[1], a[2], None),
+        21 => sys_faccessat(AT_FDCWD, a[0], a[1] as u32, 0),
+        22 => sys_pipe2(a[0], 0),
+        23 => sys_select(i(a[0]), a[1], a[2], a[3], a[4], false),
+        24 => {
+            crate::task::yield_now();
+            Ok(0)
+        }
+        25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
+        26 | 74 | 75 | 162 => Ok(0), // msync, fsync, fdatasync, sync
+        27 => mm::sys_mincore(a[0], a[1], a[2]),
+        28 => mm::sys_madvise(a[0], a[1], a[2] as u32),
+        32 => sys_dup(i(a[0])),
+        33 => sys_dup3(i(a[0]), i(a[1]), 0, true),
+        34 => sig::sys_pause(),
+        35 => time::sys_nanosleep(a[0], a[1]),
+        36 => time::sys_getitimer(i(a[0]), a[1]),
+        37 => time::sys_alarm(a[0] as u32),
+        38 => time::sys_setitimer(i(a[0]), a[1], a[2]),
+        39 => Ok(crate::task::current().pid() as u64),
+        40 => sys_sendfile(i(a[0]), i(a[1]), a[2], a[3]),
+        56 => proc::sys_clone(tf, a[0], a[1], a[2], a[3], a[4]),
+        57 => proc::sys_clone(tf, 17, 0, 0, 0, 0),
+        58 => proc::sys_clone(tf, 0x4111, 0, 0, 0, 0),
+        59 => proc::sys_execve(tf, AT_FDCWD, a[0], a[1], a[2], 0),
+        60 => proc::sys_exit(i(a[0])),
+        61 => proc::sys_wait4(i(a[0]), a[1], i(a[2]), a[3]),
+        62 => sig::sys_kill(i(a[0]), a[1] as u32),
+        63 => misc::sys_uname(a[0]),
+        72 => sys_fcntl(i(a[0]), i(a[1]), a[2]),
+        73 => sys_flock(i(a[0]), i(a[1])),
+        76 => sys_truncate(a[0], a[1] as i64),
+        77 => sys_ftruncate(i(a[0]), a[1] as i64),
+        78 => Err(ENOSYS),
+        79 => sys_getcwd(a[0], a[1]),
+        80 => sys_chdir(a[0]),
+        81 => sys_fchdir(i(a[0])),
+        82 => sys_renameat2(AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+        83 => sys_mkdirat(AT_FDCWD, a[0], a[1] as u32),
+        84 => sys_unlinkat(AT_FDCWD, a[0], AT_REMOVEDIR),
+        85 => sys_openat(AT_FDCWD, a[0], 0o1101, a[1] as u32),
+        86 => sys_linkat(AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+        87 => sys_unlinkat(AT_FDCWD, a[0], 0),
+        88 => sys_symlinkat(a[0], AT_FDCWD, a[1]),
+        89 => sys_readlinkat(AT_FDCWD, a[0], a[1], a[2]),
+        90 => sys_fchmodat(AT_FDCWD, a[0], a[1] as u32, 0),
+        91 => sys_fchmod(i(a[0]), a[1] as u32),
+        92 => sys_fchownat(AT_FDCWD, a[0], a[1] as u32, a[2] as u32, 0),
+        93 => sys_fchown(i(a[0]), a[1] as u32, a[2] as u32),
+        94 => sys_fchownat(
+            AT_FDCWD,
+            a[0],
+            a[1] as u32,
+            a[2] as u32,
+            AT_SYMLINK_NOFOLLOW,
+        ),
+        95 => sys_umask(a[0] as u32),
+        96 => time::sys_gettimeofday(a[0], a[1]),
+        97 => misc::sys_prlimit64(0, a[0] as u32, 0, a[1]),
+        98 => misc::sys_getrusage(i(a[0]), a[1]),
+        99 => misc::sys_sysinfo(a[0]),
+        100 => time::sys_times(a[0]),
+        102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid
+        105 | 106 | 113 | 114 | 117 | 119 | 116 => Ok(0), // set*id, setgroups
+        115 => misc::sys_getgroups(a[0] as i32, a[1]),
+        118 | 120 => misc::sys_getresid(a[0], a[1], a[2]),
+        109 => proc::sys_setpgid(i(a[0]), i(a[1])),
+        110 => proc::sys_getppid(),
+        111 => Ok(crate::task::current().process.pgid() as u64),
+        112 => proc::sys_setsid(),
+        121 => proc::sys_getpgid(i(a[0])),
+        124 => proc::sys_getsid(i(a[0])),
+        125 => misc::sys_capget(a[0], a[1]),
+        127 => sig::sys_rt_sigpending(a[0]),
+        128 => sig::sys_rt_sigtimedwait(a[0], a[1], a[2], a[3]),
+        130 => sig::sys_rt_sigsuspend(a[0], a[1]),
+        131 => sig::sys_sigaltstack(a[0], a[1]),
+        132 => sys_utime(a[0], a[1]),
+        133 => sys_mknodat(AT_FDCWD, a[0], a[1] as u32, a[2]),
+        137 => sys_statfs(a[1]),
+        138 => sys_statfs(a[1]),
+        157 => misc::sys_prctl(i(a[0]), a[1], a[2]),
+        158 => misc::sys_arch_prctl(i(a[0]), a[1]),
+        160 => misc::sys_prlimit64(0, a[0] as u32, a[1], 0),
+        161 => sys_chroot(a[0]),
+        186 => Ok(crate::task::current().tid as u64),
+        200 => sig::sys_tgkill(-1, i(a[0]), a[1] as u32),
+        201 => time::sys_time(a[0]),
+        202 => futex::sys_futex(a[0], i(a[1]), a[2] as u32, a[3], a[4], a[5] as u32),
+        203 => Ok(0), // sched_setaffinity
+        204 => misc::sys_sched_getaffinity(a[0], a[1], a[2]),
+        213 | 291 => Err(ENOSYS), // epoll
+        217 => sys_getdents64(i(a[0]), a[1], a[2]),
+        218 => proc::sys_set_tid_address(a[0]),
+        228 => time::sys_clock_gettime(i(a[0]), a[1]),
+        229 => time::sys_clock_getres(i(a[0]), a[1]),
+        230 => time::sys_clock_nanosleep(i(a[0]), i(a[1]), a[2], a[3]),
+        231 => proc::sys_exit_group(i(a[0])),
+        234 => sig::sys_tgkill(i(a[0]), i(a[1]), a[2] as u32),
+        235 => sys_utimes(AT_FDCWD, a[0], a[1]),
+        257 => sys_openat(i(a[0]), a[1], a[2] as u32, a[3] as u32),
+        258 => sys_mkdirat(i(a[0]), a[1], a[2] as u32),
+        259 => sys_mknodat(i(a[0]), a[1], a[2] as u32, a[3]),
+        260 => sys_fchownat(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4] as u32),
+        261 => sys_utimes(i(a[0]), a[1], a[2]),
+        262 => sys_fstatat(i(a[0]), a[1], a[2], a[3] as u32),
+        263 => sys_unlinkat(i(a[0]), a[1], a[2] as u32),
+        264 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], 0),
+        265 => sys_linkat(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
+        266 => sys_symlinkat(a[0], i(a[1]), a[2]),
+        267 => sys_readlinkat(i(a[0]), a[1], a[2], a[3]),
+        268 => sys_fchmodat(i(a[0]), a[1], a[2] as u32, 0),
+        269 => sys_faccessat(i(a[0]), a[1], a[2] as u32, 0),
+        270 => sys_pselect6(i(a[0]), a[1], a[2], a[3], a[4], a[5]),
+        271 => sys_ppoll(a[0], a[1], a[2], a[3]),
+        273 => proc::sys_set_robust_list(a[0], a[1]),
+        274 => Err(ENOSYS),
+        280 => sys_utimensat(i(a[0]), a[1], a[2], a[3] as u32),
+        285 => sys_fallocate(i(a[0]), i(a[1]), a[2] as i64, a[3] as i64),
+        292 => sys_dup3(i(a[0]), i(a[1]), a[2] as u32, false),
+        293 => sys_pipe2(a[0], a[1] as u32),
+        295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
+        296 => sys_writev(i(a[0]), a[1], a[2], Some(a[3] as i64)),
+        302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),
+        316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
+        318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
+        319 => sys_memfd_create(a[0], a[1] as u32),
+        322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
+        332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
+        334 => Err(ENOSYS), // rseq: glibc copes
+        435 => proc::sys_clone3(tf, a[0], a[1]),
+        436 => sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32),
+        439 => sys_faccessat(i(a[0]), a[1], a[2] as u32, a[3] as u32),
+        _ => {
+            crate::kprintln!(
+                "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",
+                nr,
+                a[0],
+                a[1],
+                a[2]
+            );
+            Err(ENOSYS)
+        }
+    }
+}

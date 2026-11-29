@@ -1,0 +1,385 @@
+//! execve: ELF loading (static, PIE, PT_INTERP) and initial stack setup.
+use crate::errno::*;
+use crate::fs::{Kind, Node};
+use crate::mm::vm::*;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+
+const PIE_BASE: u64 = 0x5555_5555_4000;
+
+#[derive(Clone, Copy)]
+struct Phdr {
+    ty: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+struct Elf {
+    ty: u16,
+    entry: u64,
+    phoff: u64,
+    phnum: u16,
+    phdrs: Vec<Phdr>,
+}
+
+fn read_full(node: &Arc<dyn Node>, off: u64, len: usize) -> KResult<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let n = node.read_at(off, &mut buf, false)?;
+    if n < len {
+        return Err(ENOEXEC);
+    }
+    Ok(buf)
+}
+
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+fn parse(node: &Arc<dyn Node>) -> KResult<Elf> {
+    let h = read_full(node, 0, 64)?;
+    if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 || u16_at(&h, 18) != 62 {
+        return Err(ENOEXEC);
+    }
+    let ty = u16_at(&h, 16);
+    if ty != ET_EXEC && ty != ET_DYN {
+        return Err(ENOEXEC);
+    }
+    let phoff = u64_at(&h, 32);
+    let phentsize = u16_at(&h, 54) as usize;
+    let phnum = u16_at(&h, 56);
+    if phentsize != 56 || phnum == 0 || phnum > 128 {
+        return Err(ENOEXEC);
+    }
+    let ph = read_full(node, phoff, phentsize * phnum as usize)?;
+    let phdrs = (0..phnum as usize)
+        .map(|i| {
+            let o = i * 56;
+            Phdr {
+                ty: u32_at(&ph, o),
+                flags: u32_at(&ph, o + 4),
+                offset: u64_at(&ph, o + 8),
+                vaddr: u64_at(&ph, o + 16),
+                filesz: u64_at(&ph, o + 32),
+                memsz: u64_at(&ph, o + 40),
+            }
+        })
+        .collect();
+    Ok(Elf {
+        ty,
+        entry: u64_at(&h, 24),
+        phoff,
+        phnum,
+        phdrs,
+    })
+}
+
+/// Map all PT_LOAD segments at `bias`. Returns the highest mapped address.
+fn load_segments(
+    m: &mut MmInner,
+    node: &Arc<dyn Node>,
+    elf: &Elf,
+    bias: u64,
+    name: &str,
+) -> KResult<u64> {
+    let mut top = 0;
+    for ph in elf.phdrs.iter().filter(|p| p.ty == PT_LOAD) {
+        let mut prot = 0;
+        if ph.flags & 4 != 0 {
+            prot |= PROT_READ;
+        }
+        if ph.flags & 2 != 0 {
+            prot |= PROT_WRITE;
+        }
+        if ph.flags & 1 != 0 {
+            prot |= PROT_EXEC;
+        }
+        let start = bias + ph.vaddr;
+        let map_start = page_down(start);
+        let file_end = start + ph.filesz;
+        let mem_end = start + ph.memsz;
+        if ph.filesz > 0 {
+            m.mmap(
+                map_start,
+                page_up(file_end) - map_start,
+                prot,
+                MAP_PRIVATE | MAP_FIXED,
+                Some(node.clone()),
+                page_down(ph.offset),
+                name.to_string(),
+            )?;
+        }
+        // Zero the tail of the last file page that belongs to bss.
+        if ph.memsz > ph.filesz && file_end & (PAGE - 1) != 0 {
+            let len = page_up(file_end) - file_end;
+            let was = prot;
+            if was & PROT_WRITE == 0 {
+                m.mprotect(page_down(file_end), page_up(file_end), was | PROT_WRITE)?;
+            }
+            m.prefault(file_end, len, true)?;
+            let pa = crate::mm::paging::translate(m.root, file_end).ok_or(EFAULT)?;
+            unsafe { core::ptr::write_bytes(crate::phys_to_virt(pa), 0, len as usize) };
+            if was & PROT_WRITE == 0 {
+                m.mprotect(page_down(file_end), page_up(file_end), was)?;
+            }
+        }
+        let bss_start = if ph.filesz > 0 {
+            page_up(file_end)
+        } else {
+            map_start
+        };
+        if page_up(mem_end) > bss_start {
+            m.mmap(
+                bss_start,
+                page_up(mem_end) - bss_start,
+                prot,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                None,
+                0,
+                String::new(),
+            )?;
+        }
+        top = top.max(page_up(mem_end));
+    }
+    Ok(top)
+}
+
+fn load_bias_span(elf: &Elf) -> (u64, u64) {
+    let lo = elf
+        .phdrs
+        .iter()
+        .filter(|p| p.ty == PT_LOAD)
+        .map(|p| page_down(p.vaddr))
+        .min()
+        .unwrap_or(0);
+    let hi = elf
+        .phdrs
+        .iter()
+        .filter(|p| p.ty == PT_LOAD)
+        .map(|p| page_up(p.vaddr + p.memsz))
+        .max()
+        .unwrap_or(0);
+    (lo, hi)
+}
+
+pub struct Image {
+    pub mm: Arc<Mm>,
+    pub entry: u64,
+    pub sp: u64,
+}
+
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_HWCAP2: u64 = 26;
+const AT_EXECFN: u64 = 31;
+const AT_MINSIGSTKSZ: u64 = 51;
+
+fn cpuid_edx1() -> u64 {
+    let edx: u32;
+    unsafe {
+        core::arch::asm!("push rbx", "cpuid", "pop rbx", inout("eax") 1u32 => _, out("ecx") _, out("edx") edx);
+    }
+    edx as u64
+}
+
+/// Build a new address space for `node` (already resolved; `path` for AT_EXECFN).
+pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) -> KResult<Image> {
+    if node.kind() != Kind::File {
+        return Err(EACCES);
+    }
+    let elf = parse(node)?;
+    let mm = Mm::new()?;
+    let mut m = mm.inner.lock();
+    let bias = if elf.ty == ET_DYN { PIE_BASE } else { 0 };
+    let top = load_segments(&mut m, node, &elf, bias, path)?;
+    m.brk_start = top;
+    m.brk = top;
+    m.exe = Some(path.to_string());
+    let (lo, _) = load_bias_span(&elf);
+    let phdr = elf
+        .phdrs
+        .iter()
+        .find(|p| p.ty == PT_PHDR)
+        .map(|p| bias + p.vaddr)
+        .unwrap_or(bias + lo + elf.phoff);
+    let mut entry = bias + elf.entry;
+    let mut interp_base = 0;
+    if let Some(ip) = elf.phdrs.iter().find(|p| p.ty == PT_INTERP) {
+        let raw = read_full(node, ip.offset, ip.filesz as usize)?;
+        let ipath = core::str::from_utf8(&raw)
+            .map_err(|_| ENOEXEC)?
+            .trim_end_matches('\0')
+            .to_string();
+        let t = crate::task::current();
+        let fsx = t.fs().lock().clone();
+        let inode = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?.node;
+        let ielf = parse(&inode)?;
+        let (ilo, ihi) = load_bias_span(&ielf);
+        let ibase = if ielf.ty == ET_DYN {
+            m.find_gap(ihi - ilo).ok_or(ENOMEM)? - ilo
+        } else {
+            0
+        };
+        load_segments(&mut m, &inode, &ielf, ibase, &ipath)?;
+        interp_base = ibase;
+        entry = ibase + ielf.entry;
+    }
+    // Stack
+    m.mmap(
+        STACK_TOP - STACK_SIZE,
+        STACK_SIZE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN,
+        None,
+        0,
+        "[stack]".into(),
+    )?;
+    // Build the initial stack image in a buffer, then copy it.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut add_str = |s: &[u8]| -> u64 {
+        let off = strings.len() as u64;
+        strings.extend_from_slice(s);
+        strings.push(0);
+        off
+    };
+    let execfn_off = add_str(path.as_bytes());
+    let argv_offs: Vec<u64> = argv.iter().map(|a| add_str(a.as_bytes())).collect();
+    let envp_offs: Vec<u64> = envp.iter().map(|e| add_str(e.as_bytes())).collect();
+    let plat_off = add_str(b"x86_64");
+    let mut rnd = [0u8; 16];
+    crate::dev::fill_random(&mut rnd);
+    let rand_off = strings.len() as u64;
+    strings.extend_from_slice(&rnd);
+    let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
+    let auxv: Vec<(u64, u64)> = vec![
+        (AT_PHDR, phdr),
+        (AT_PHENT, 56),
+        (AT_PHNUM, elf.phnum as u64),
+        (AT_PAGESZ, PAGE),
+        (AT_BASE, interp_base),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, bias + elf.entry),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        (AT_SECURE, 0),
+        (AT_RANDOM, str_base + rand_off),
+        (AT_HWCAP, cpuid_edx1()),
+        (AT_HWCAP2, 0),
+        (AT_CLKTCK, 100),
+        (AT_PLATFORM, str_base + plat_off),
+        (AT_EXECFN, str_base + execfn_off),
+        (AT_MINSIGSTKSZ, 2048),
+        (AT_NULL, 0),
+    ];
+    let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
+    let sp = (str_base - words as u64 * 8) & !15;
+    let mut w: Vec<u64> = Vec::with_capacity(words);
+    w.push(argv.len() as u64);
+    w.extend(argv_offs.iter().map(|o| str_base + o));
+    w.push(0);
+    w.extend(envp_offs.iter().map(|o| str_base + o));
+    w.push(0);
+    for (k, v) in auxv {
+        w.push(k);
+        w.push(v);
+    }
+    m.arg_start = str_base + argv_offs.first().copied().unwrap_or(0);
+    m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);
+    m.env_start = m.arg_end;
+    m.env_end = str_base + plat_off;
+    let total = (STACK_TOP - sp) as usize;
+    if total > (STACK_SIZE / 4) as usize {
+        return Err(E2BIG);
+    }
+    m.prefault(sp, total as u64, true)?;
+    let root = m.root;
+    let copy_out = |addr: u64, data: &[u8]| -> KResult<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let a = addr + done as u64;
+            let pa = crate::mm::paging::translate(root, a).ok_or(EFAULT)?;
+            let n = ((PAGE - (a & (PAGE - 1))) as usize).min(data.len() - done);
+            unsafe {
+                core::ptr::copy_nonoverlapping(data[done..].as_ptr(), crate::phys_to_virt(pa), n)
+            };
+            done += n;
+        }
+        Ok(())
+    };
+    copy_out(str_base, &strings)?;
+    let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    copy_out(sp, &wb)?;
+    drop(m);
+    Ok(Image { mm, entry, sp })
+}
+
+/// Resolve `#!` interpreters. Returns (node, path, argv) of the program to load.
+pub fn resolve_script(
+    mut node: Arc<dyn Node>,
+    mut path: String,
+    mut argv: Vec<String>,
+) -> KResult<(Arc<dyn Node>, String, Vec<String>)> {
+    for _ in 0..4 {
+        let mut head = [0u8; 256];
+        let n = node.read_at(0, &mut head, false)?;
+        if n < 2 || &head[..2] != b"#!" {
+            return Ok((node, path, argv));
+        }
+        let line_end = head[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+        let line = core::str::from_utf8(&head[2..line_end])
+            .map_err(|_| ENOEXEC)?
+            .trim();
+        let (interp, arg) = match line.find([' ', '\t']) {
+            Some(i) => (&line[..i], Some(line[i..].trim())),
+            None => (line, None),
+        };
+        if interp.is_empty() {
+            return Err(ENOEXEC);
+        }
+        let mut nargv = vec![interp.to_string()];
+        if let Some(a) = arg.filter(|a| !a.is_empty()) {
+            nargv.push(a.to_string());
+        }
+        nargv.push(path.clone());
+        nargv.extend(argv.into_iter().skip(1));
+        argv = nargv;
+        let t = crate::task::current();
+        let fsx = t.fs().lock().clone();
+        node = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?.node;
+        path = interp.to_string();
+    }
+    Err(ELOOP)
+}

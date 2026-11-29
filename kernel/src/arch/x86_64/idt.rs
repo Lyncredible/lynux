@@ -78,6 +78,7 @@ trap_common:
     call trap_handler
 .global trap_return
 trap_return:
+    cli
     pop %r15
     pop %r14
     pop %r13

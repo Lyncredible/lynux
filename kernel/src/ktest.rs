@@ -105,7 +105,10 @@ fn vfs() {
     use crate::fs::{Kind, Node};
     use alloc::sync::Arc;
     let root = path::root();
-    let base = Base { node: root.clone(), path: "/".into() };
+    let base = Base {
+        node: root.clone(),
+        path: "/".into(),
+    };
     let r = |p: &str, f: bool| path::resolve(&root, &base, p, f);
     // initramfs content (tests/data/vfs)
     let hello = r("/etc/hello.txt", true).expect("initramfs file");

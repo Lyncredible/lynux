@@ -133,3 +133,34 @@ pub fn free_root(root: u64) {
     }
     frame::decref(root);
 }
+
+/// Call `f(va, pte)` for every present leaf PTE with `start <= va < end` (user half),
+/// skipping absent upper-level tables.
+pub fn for_each_present(root: u64, start: u64, end: u64, f: &mut dyn FnMut(u64, &mut u64)) {
+    fn rec(t: u64, level: u32, base: u64, start: u64, end: u64, f: &mut dyn FnMut(u64, &mut u64)) {
+        let span = 1u64 << (12 + 9 * level);
+        for i in 0..512u64 {
+            let va = base + i * span;
+            if va + span <= start || va >= end {
+                continue;
+            }
+            let e = unsafe { &mut *table(t).add(i as usize) };
+            if *e & P == 0 {
+                continue;
+            }
+            if level == 0 {
+                f(va, e);
+            } else if *e & PS == 0 {
+                rec(*e & ADDR_MASK, level - 1, va, start, end, f);
+            }
+        }
+    }
+    rec(root, 3, 0, start, end.min(USER_TOP), f);
+}
+
+/// Exclusive upper bound of user addresses.
+pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+
+pub fn flush_all() {
+    write_cr3(read_cr3());
+}

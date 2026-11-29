@@ -22,7 +22,10 @@ pub fn root() -> Arc<dyn Node> {
 
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>) {
-    MOUNTS.lock().push(Mount { point, root: fs_root });
+    MOUNTS.lock().push(Mount {
+        point,
+        root: fs_root,
+    });
 }
 
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {
@@ -32,12 +35,22 @@ fn key(n: &Arc<dyn Node>) -> (u64, u64) {
 
 fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
     let k = key(n);
-    MOUNTS.lock().iter().rev().find(|m| key(&m.point) == k).map(|m| m.root.clone())
+    MOUNTS
+        .lock()
+        .iter()
+        .rev()
+        .find(|m| key(&m.point) == k)
+        .map(|m| m.root.clone())
 }
 
 fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
     let k = key(root);
-    MOUNTS.lock().iter().rev().find(|m| key(&m.root) == k).map(|m| m.point.clone())
+    MOUNTS
+        .lock()
+        .iter()
+        .rev()
+        .find(|m| key(&m.root) == k)
+        .map(|m| m.point.clone())
 }
 
 /// Where a relative lookup starts.
@@ -87,7 +100,10 @@ fn walk(
     let (mut cur, mut comps): (Arc<dyn Node>, Vec<String>) = if path.starts_with('/') {
         (root.clone(), Vec::new())
     } else {
-        (base.node.clone(), split(&base.path).map(|s| s.to_string()).collect())
+        (
+            base.node.clone(),
+            split(&base.path).map(|s| s.to_string()).collect(),
+        )
     };
     let trailing_slash = path.ends_with('/');
     let mut queue: VecDeque<String> = split(path).map(|s| s.to_string()).collect();
@@ -155,12 +171,19 @@ pub fn resolve(root: &Arc<dyn Node>, base: &Base, path: &str, follow: bool) -> K
     if path.ends_with('/') && n.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    Ok(Resolved { node: n, path: join(&comps) })
+    Ok(Resolved {
+        node: n,
+        path: join(&comps),
+    })
 }
 
 /// Resolve all but the last component. Returns (dir, dir_path, last_name).
 /// `last_name` is "." when the path names a directory itself (e.g. "/" or "a/..").
-pub fn resolve_parent(root: &Arc<dyn Node>, base: &Base, path: &str) -> KResult<(Arc<dyn Node>, String, String)> {
+pub fn resolve_parent(
+    root: &Arc<dyn Node>,
+    base: &Base,
+    path: &str,
+) -> KResult<(Arc<dyn Node>, String, String)> {
     let (dir, comps, last) = walk(root, base, path, true, true)?;
     if dir.kind() != Kind::Dir {
         return Err(ENOTDIR);
@@ -169,5 +192,9 @@ pub fn resolve_parent(root: &Arc<dyn Node>, base: &Base, path: &str) -> KResult<
 }
 
 pub fn path_join(dir: &str, name: &str) -> String {
-    if dir == "/" { alloc::format!("/{}", name) } else { alloc::format!("{}/{}", dir, name) }
+    if dir == "/" {
+        alloc::format!("/{}", name)
+    } else {
+        alloc::format!("{}/{}", dir, name)
+    }
 }

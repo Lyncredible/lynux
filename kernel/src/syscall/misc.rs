@@ -1,0 +1,153 @@
+//! Miscellaneous syscalls.
+use crate::arch::msr;
+use crate::errno::*;
+use crate::task::{current, find_process};
+use crate::uaccess;
+
+pub fn sys_uname(buf: u64) -> KResult<u64> {
+    let mut b = [0u8; 65 * 6];
+    let fields = [
+        "Linux",
+        "lynux",
+        "6.8.0-lynux",
+        "#1 SMP Lynux",
+        "x86_64",
+        "(none)",
+    ];
+    for (i, f) in fields.iter().enumerate() {
+        b[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
+    }
+    uaccess::write_bytes(buf, &b)?;
+    Ok(0)
+}
+
+pub fn sys_arch_prctl(code: i32, addr: u64) -> KResult<u64> {
+    let t = current();
+    match code {
+        0x1002 => {
+            t.inner.lock().fs_base = addr;
+            msr::wrmsr(msr::FS_BASE, addr);
+            Ok(0)
+        }
+        0x1003 => {
+            uaccess::write(addr, t.inner.lock().fs_base)?;
+            Ok(0)
+        }
+        0x1001 => {
+            t.inner.lock().gs_base = addr;
+            msr::wrmsr(msr::KERNEL_GS_BASE, addr);
+            Ok(0)
+        }
+        0x1004 => {
+            uaccess::write(addr, t.inner.lock().gs_base)?;
+            Ok(0)
+        }
+        0x3001 => Err(EINVAL), // ARCH_CET_STATUS
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
+    if res >= 16 {
+        return Err(EINVAL);
+    }
+    let p = if pid == 0 {
+        current().process.clone()
+    } else {
+        find_process(pid).ok_or(ESRCH)?
+    };
+    let cur = p.rlimits.lock()[res as usize];
+    if old != 0 {
+        uaccess::write::<[u64; 2]>(old, [cur.0, cur.1])?;
+    }
+    if new != 0 {
+        let [s, h]: [u64; 2] = uaccess::read(new)?;
+        if s > h {
+            return Err(EINVAL);
+        }
+        p.rlimits.lock()[res as usize] = (s, h);
+    }
+    Ok(0)
+}
+
+pub fn sys_getrusage(_who: i32, buf: u64) -> KResult<u64> {
+    let mut b = [0u8; 144];
+    let ns = crate::arch::time::monotonic_ns();
+    let us = ns / 1000;
+    b[0..8].copy_from_slice(&((us / 1_000_000) as i64).to_le_bytes());
+    b[8..16].copy_from_slice(&((us % 1_000_000) as i64).to_le_bytes());
+    uaccess::write_bytes(buf, &b)?;
+    Ok(0)
+}
+
+pub fn sys_sysinfo(buf: u64) -> KResult<u64> {
+    let (free, total) = crate::mm::frame::stats();
+    let mut b = [0u8; 112];
+    let up = crate::arch::time::monotonic_ns() / 1_000_000_000;
+    b[0..8].copy_from_slice(&up.to_le_bytes());
+    b[32..40].copy_from_slice(&(total as u64 * 4096).to_le_bytes());
+    b[40..48].copy_from_slice(&(free as u64 * 4096).to_le_bytes());
+    b[80..82].copy_from_slice(&(crate::task::all_processes().len() as u16).to_le_bytes());
+    b[104..108].copy_from_slice(&1u32.to_le_bytes());
+    uaccess::write_bytes(buf, &b)?;
+    Ok(0)
+}
+
+pub fn sys_getrandom(buf: u64, len: u64, _flags: u32) -> KResult<u64> {
+    let len = len.min(1 << 20) as usize;
+    let mut v = alloc::vec![0u8; len];
+    crate::dev::fill_random(&mut v);
+    uaccess::write_bytes(buf, &v)?;
+    Ok(len as u64)
+}
+
+pub fn sys_getgroups(size: i32, _list: u64) -> KResult<u64> {
+    if size < 0 {
+        return Err(EINVAL);
+    }
+    Ok(0)
+}
+
+pub fn sys_getresid(a: u64, b: u64, c: u64) -> KResult<u64> {
+    for p in [a, b, c] {
+        if p != 0 {
+            uaccess::write::<u32>(p, 0)?;
+        }
+    }
+    Ok(0)
+}
+
+pub fn sys_capget(_hdr: u64, data: u64) -> KResult<u64> {
+    if data != 0 {
+        uaccess::write_bytes(data, &[0xffu8; 24])?;
+    }
+    Ok(0)
+}
+
+pub fn sys_prctl(op: i32, a2: u64, _a3: u64) -> KResult<u64> {
+    let t = current();
+    match op {
+        15 => {
+            // PR_SET_NAME
+            let n = uaccess::read_cstr(a2, 16).unwrap_or_default();
+            t.inner.lock().comm = n;
+            Ok(0)
+        }
+        16 => {
+            let mut b = [0u8; 16];
+            let c = t.inner.lock().comm.clone();
+            b[..c.len().min(15)].copy_from_slice(&c.as_bytes()[..c.len().min(15)]);
+            uaccess::write_bytes(a2, &b)?;
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+
+pub fn sys_sched_getaffinity(_pid: u64, len: u64, mask: u64) -> KResult<u64> {
+    if len < 8 {
+        return Err(EINVAL);
+    }
+    uaccess::write::<u64>(mask, 1)?;
+    Ok(8)
+}

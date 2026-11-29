@@ -1,0 +1,416 @@
+//! POSIX signals with Linux x86_64 rt_sigframe layout.
+use super::{ChildEvent, Process, State, Task, current, find_process};
+use crate::arch::TrapFrame;
+use crate::errno::*;
+use crate::uaccess;
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+
+pub type SigSet = u64;
+
+pub const SIGHUP: u32 = 1;
+pub const SIGINT: u32 = 2;
+pub const SIGQUIT: u32 = 3;
+pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGABRT: u32 = 6;
+pub const SIGBUS: u32 = 7;
+pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9;
+pub const SIGUSR1: u32 = 10;
+pub const SIGSEGV: u32 = 11;
+pub const SIGUSR2: u32 = 12;
+pub const SIGPIPE: u32 = 13;
+pub const SIGALRM: u32 = 14;
+pub const SIGTERM: u32 = 15;
+pub const SIGCHLD: u32 = 17;
+pub const SIGCONT: u32 = 18;
+pub const SIGSTOP: u32 = 19;
+pub const SIGTSTP: u32 = 20;
+pub const SIGTTIN: u32 = 21;
+pub const SIGTTOU: u32 = 22;
+pub const SIGURG: u32 = 23;
+pub const SIGXCPU: u32 = 24;
+pub const SIGXFSZ: u32 = 25;
+pub const SIGVTALRM: u32 = 26;
+pub const SIGPROF: u32 = 27;
+pub const SIGWINCH: u32 = 28;
+pub const SIGIO: u32 = 29;
+pub const SIGPWR: u32 = 30;
+pub const SIGSYS: u32 = 31;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
+pub const SA_NOCLDSTOP: u64 = 1;
+pub const SA_NOCLDWAIT: u64 = 2;
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+
+pub const fn bit(sig: u32) -> SigSet {
+    1 << (sig - 1)
+}
+pub const UNBLOCKABLE: SigSet = bit(SIGKILL) | bit(SIGSTOP);
+const STOP_SET: SigSet = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
+
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: SigSet,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct AltStack {
+    pub sp: u64,
+    pub flags: i32,
+    pub size: u64,
+}
+
+#[derive(PartialEq, Eq)]
+enum Default_ {
+    Term,
+    Ign,
+    Core,
+    Stop,
+    Cont,
+}
+
+fn default_action(sig: u32) -> Default_ {
+    match sig {
+        SIGCHLD | SIGURG | SIGWINCH => Default_::Ign,
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default_::Stop,
+        SIGCONT => Default_::Cont,
+        SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGXFSZ
+        | SIGSYS => Default_::Core,
+        32..=64 => Default_::Term,
+        _ => Default_::Term,
+    }
+}
+
+/// True if a signal sent to `p` would be discarded immediately.
+fn ignored(p: &Process, sig: u32) -> bool {
+    let a = p.sig.lock().actions[sig as usize];
+    a.handler == SIG_IGN || (a.handler == SIG_DFL && default_action(sig) == Default_::Ign)
+}
+
+/// Send a signal to a whole process.
+pub fn send_process(p: &Arc<Process>, sig: u32) {
+    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
+        return;
+    }
+    if sig == SIGCONT || sig == SIGKILL {
+        // Resume a stopped process; drop pending stop signals.
+        if p.stopped.swap(false, Ordering::Relaxed) {
+            *p.event.lock() = ChildEvent::Continued;
+            notify_parent(p, SIGCHLD);
+        }
+        p.sig.lock().shared_pending &= !STOP_SET;
+        for t in p.threads.lock().iter() {
+            t.inner.lock().pending &= !STOP_SET;
+            if t.state() == State::Stopped {
+                t.set_state(State::Interruptible);
+                super::wake(t);
+            }
+        }
+    }
+    if STOP_SET & bit(sig) != 0 {
+        p.sig.lock().shared_pending &= !bit(SIGCONT);
+    }
+    if ignored(p, sig) {
+        return;
+    }
+    p.sig.lock().shared_pending |= bit(sig);
+    // Wake a thread that can take it.
+    let threads = p.threads.lock().clone();
+    let target = threads
+        .iter()
+        .find(|t| t.inner.lock().sigmask & bit(sig) == 0)
+        .or(threads.first());
+    if let Some(t) = target {
+        kick(t, sig);
+    }
+}
+
+/// Send to one thread.
+pub fn send_thread(t: &Arc<Task>, sig: u32) {
+    if sig == 0 || sig > 64 {
+        return;
+    }
+    if ignored(&t.process, sig) && sig != SIGKILL {
+        return;
+    }
+    t.inner.lock().pending |= bit(sig);
+    kick(t, sig);
+}
+
+fn kick(t: &Arc<Task>, sig: u32) {
+    if t.state() == State::Interruptible || (sig == SIGKILL && t.state() == State::Stopped) {
+        super::wake(t);
+    }
+}
+
+pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
+    let me = current();
+    let targets: alloc::vec::Vec<Arc<Process>> = if pid > 0 {
+        alloc::vec![find_process(pid as u32).ok_or(ESRCH)?]
+    } else {
+        let pg = if pid == 0 {
+            me.process.pgid()
+        } else if pid == -1 {
+            0
+        } else {
+            (-pid) as u32
+        };
+        super::all_processes()
+            .into_iter()
+            .filter(|p| p.pid > 1 && (pg == 0 || p.pgid() == pg) && p.zombie.lock().is_none())
+            .filter(|p| pid != -1 || p.pid != me.pid())
+            .collect()
+    };
+    if targets.is_empty() {
+        return Err(ESRCH);
+    }
+    if sig > 64 {
+        return Err(EINVAL);
+    }
+    for p in targets {
+        send_process(&p, sig);
+    }
+    Ok(())
+}
+
+pub fn notify_parent(p: &Arc<Process>, sig: u32) {
+    if let Some(parent) = p.parent() {
+        let a = parent.sig.lock().actions[SIGCHLD as usize];
+        let nocldstop = a.flags & SA_NOCLDSTOP != 0;
+        let is_exit = p.zombie.lock().is_some();
+        if is_exit || !nocldstop {
+            send_process(&parent, sig);
+        }
+        parent.child_wait.wake_all();
+    }
+}
+
+// ---- frame layout ----
+const UC_OFF: u64 = 8;
+const MCTX_OFF: u64 = UC_OFF + 40;
+const MASK_OFF: u64 = UC_OFF + 296;
+const INFO_OFF: u64 = UC_OFF + 304;
+const FRAME_SIZE: u64 = INFO_OFF + 128;
+
+/// Pick a pending deliverable signal and dequeue it.
+fn dequeue(t: &Task) -> Option<u32> {
+    let mut i = t.inner.lock();
+    let mut s = t.process.sig.lock();
+    let avail = (i.pending | s.shared_pending) & (!i.sigmask | UNBLOCKABLE);
+    if avail == 0 {
+        return None;
+    }
+    let sig = avail.trailing_zeros() + 1;
+    if i.pending & bit(sig) != 0 {
+        i.pending &= !bit(sig);
+    } else {
+        s.shared_pending &= !bit(sig);
+    }
+    Some(sig)
+}
+
+/// Deliver pending signals before returning to user mode.
+pub fn handle_signals(tf: &mut TrapFrame) {
+    let t = current();
+    if t.process.group_exiting.load(Ordering::Relaxed) {
+        super::exit::do_exit_thread();
+    }
+    while let Some(sig) = dequeue(t) {
+        let act = t.process.sig.lock().actions[sig as usize];
+        if sig == SIGKILL {
+            super::exit::exit_group(sig as i32);
+        }
+        match act.handler {
+            SIG_IGN => continue,
+            SIG_DFL => match default_action(sig) {
+                Default_::Ign | Default_::Cont => continue,
+                Default_::Stop => {
+                    stop_process(sig);
+                    continue;
+                }
+                Default_::Term => super::exit::exit_group(sig as i32),
+                Default_::Core => super::exit::exit_group(sig as i32 | 0x80),
+            },
+            _ => {
+                restart_syscall(tf, act.flags & SA_RESTART != 0);
+                if setup_frame(t, tf, sig, &act).is_err() {
+                    super::exit::exit_group(SIGSEGV as i32);
+                }
+                if act.flags & SA_RESETHAND != 0 {
+                    t.process.sig.lock().actions[sig as usize] = SigAction::default();
+                }
+                return;
+            }
+        }
+    }
+    // No handler ran: transparently restart interrupted syscalls.
+    restart_syscall(tf, true);
+    let mut i = t.inner.lock();
+    if let Some(m) = i.saved_mask.take() {
+        i.sigmask = m;
+    }
+}
+
+fn restart_syscall(tf: &mut TrapFrame, restart: bool) {
+    if tf.vector != crate::syscall::SYSCALL_VECTOR {
+        return;
+    }
+    if tf.rax as i64 == -(ERESTARTSYS.0 as i64) {
+        if restart {
+            tf.rax = tf.error; // original syscall number
+            tf.rip -= 2;
+        } else {
+            tf.rax = (-(EINTR.0 as i64)) as u64;
+        }
+        tf.vector = 0; // only once
+    }
+}
+
+fn stop_process(sig: u32) {
+    let t = current();
+    let p = t.process.clone();
+    if !p.stopped.swap(true, Ordering::Relaxed) {
+        *p.event.lock() = ChildEvent::Stopped(sig as i32);
+        notify_parent(&p, SIGCHLD);
+    }
+    while p.stopped.load(Ordering::Relaxed) {
+        let irq = crate::sync::irq_save();
+        t.set_state(State::Stopped);
+        super::schedule();
+        crate::sync::irq_restore(irq);
+        if t.inner.lock().pending & bit(SIGKILL) != 0
+            || p.sig.lock().shared_pending & bit(SIGKILL) != 0
+        {
+            break;
+        }
+    }
+}
+
+fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResult<()> {
+    let (mask, alt) = {
+        let i = t.inner.lock();
+        (i.saved_mask.unwrap_or(i.sigmask), i.altstack)
+    };
+    let mut sp = tf.rsp;
+    let on_alt = alt.size != 0 && (sp < alt.sp || sp >= alt.sp + alt.size);
+    if act.flags & SA_ONSTACK != 0 && alt.flags & 2 == 0 && alt.size != 0 && on_alt {
+        sp = alt.sp + alt.size;
+    } else {
+        sp -= 128; // red zone
+    }
+    // FPU state (512 bytes, 64-aligned)
+    sp = (sp - 512) & !63;
+    let fp = sp;
+    let mut fpu = super::switch::FpuState::new();
+    fpu.save();
+    uaccess::write_bytes(fp, &fpu.0)?;
+    sp = ((sp - FRAME_SIZE) & !15) - 8;
+    let frame = sp;
+    let mut buf = [0u8; FRAME_SIZE as usize];
+    let put = |b: &mut [u8], off: u64, v: u64| {
+        b[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes())
+    };
+    put(&mut buf, 0, act.restorer);
+    // ucontext: flags, link, stack
+    put(&mut buf, UC_OFF, 0);
+    put(&mut buf, UC_OFF + 16, alt.sp);
+    buf[(UC_OFF + 24) as usize..(UC_OFF + 28) as usize].copy_from_slice(&alt.flags.to_le_bytes());
+    put(&mut buf, UC_OFF + 32, alt.size);
+    let regs = [
+        tf.r8, tf.r9, tf.r10, tf.r11, tf.r12, tf.r13, tf.r14, tf.r15, tf.rdi, tf.rsi, tf.rbp,
+        tf.rbx, tf.rdx, tf.rax, tf.rcx, tf.rsp, tf.rip, tf.rflags,
+    ];
+    for (i, r) in regs.iter().enumerate() {
+        put(&mut buf, MCTX_OFF + i as u64 * 8, *r);
+    }
+    put(
+        &mut buf,
+        MCTX_OFF + 144,
+        (tf.cs & 0xffff) | ((tf.ss & 0xffff) << 48),
+    );
+    put(&mut buf, MCTX_OFF + 152, tf.error);
+    put(&mut buf, MCTX_OFF + 160, tf.vector);
+    put(&mut buf, MCTX_OFF + 168, mask);
+    put(&mut buf, MCTX_OFF + 176, 0);
+    put(&mut buf, MCTX_OFF + 184, fp);
+    put(&mut buf, MASK_OFF, mask);
+    // siginfo: signo, errno, code
+    buf[INFO_OFF as usize..INFO_OFF as usize + 4].copy_from_slice(&(sig as i32).to_le_bytes());
+    uaccess::write_bytes(frame, &buf)?;
+    {
+        let mut i = t.inner.lock();
+        i.saved_mask = None;
+        let mut m = i.sigmask | act.mask;
+        if act.flags & SA_NODEFER == 0 {
+            m |= bit(sig);
+        }
+        i.sigmask = m & !UNBLOCKABLE;
+    }
+    tf.rsp = frame;
+    tf.rip = act.handler;
+    tf.rdi = sig as u64;
+    tf.rsi = frame + INFO_OFF;
+    tf.rdx = frame + UC_OFF;
+    tf.rax = 0;
+    tf.rflags &= !(1 << 10 | 1 << 8); // DF, TF
+    tf.cs = crate::arch::gdt::USER_CS as u64;
+    tf.ss = crate::arch::gdt::USER_DS as u64;
+    Ok(())
+}
+
+/// rt_sigreturn: restore context saved by `setup_frame`.
+pub fn sigreturn(tf: &mut TrapFrame) -> KResult<()> {
+    let frame = tf.rsp - 8;
+    let mut buf = [0u8; FRAME_SIZE as usize];
+    uaccess::read_bytes(frame, &mut buf)?;
+    let get =
+        |off: u64| u64::from_le_bytes(buf[off as usize..off as usize + 8].try_into().unwrap());
+    let r = |i: u64| get(MCTX_OFF + i * 8);
+    tf.r8 = r(0);
+    tf.r9 = r(1);
+    tf.r10 = r(2);
+    tf.r11 = r(3);
+    tf.r12 = r(4);
+    tf.r13 = r(5);
+    tf.r14 = r(6);
+    tf.r15 = r(7);
+    tf.rdi = r(8);
+    tf.rsi = r(9);
+    tf.rbp = r(10);
+    tf.rbx = r(11);
+    tf.rdx = r(12);
+    tf.rax = r(13);
+    tf.rcx = r(14);
+    tf.rsp = r(15);
+    tf.rip = r(16);
+    // Only user-modifiable flags.
+    let mask = 0x0000_0000_0025_4dd5u64;
+    tf.rflags = (tf.rflags & !mask) | (r(17) & mask) | 0x202;
+    tf.cs = crate::arch::gdt::USER_CS as u64;
+    tf.ss = crate::arch::gdt::USER_DS as u64;
+    tf.vector = 0; // not restartable
+    let fp = get(MCTX_OFF + 184);
+    if fp != 0 {
+        let mut fpu = super::switch::FpuState::new();
+        uaccess::read_bytes(fp, &mut fpu.0)?;
+        // Sanitize MXCSR reserved bits.
+        let mx = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & 0xffff;
+        fpu.0[24..28].copy_from_slice(&mx.to_le_bytes());
+        fpu.restore();
+    }
+    current().inner.lock().sigmask = get(MASK_OFF) & !UNBLOCKABLE;
+    Ok(())
+}

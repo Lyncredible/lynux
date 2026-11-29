@@ -1,0 +1,91 @@
+//! Access to the current process's user memory. Pages are faulted in (and
+//! validated) before the kernel touches them.
+use crate::errno::*;
+use crate::task::current;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+fn prepare(addr: u64, len: usize, write: bool) -> KResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mm = current().mm();
+    mm.inner.lock().prefault(addr, len as u64, write)
+}
+
+pub fn read_bytes(addr: u64, buf: &mut [u8]) -> KResult<()> {
+    prepare(addr, buf.len(), false)?;
+    unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
+    Ok(())
+}
+
+pub fn write_bytes(addr: u64, buf: &[u8]) -> KResult<()> {
+    prepare(addr, buf.len(), true)?;
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), addr as *mut u8, buf.len()) };
+    Ok(())
+}
+
+pub fn read_vec(addr: u64, len: usize) -> KResult<Vec<u8>> {
+    let mut v = alloc::vec![0u8; len];
+    read_bytes(addr, &mut v)?;
+    Ok(v)
+}
+
+pub fn read<T: Copy>(addr: u64) -> KResult<T> {
+    prepare(addr, core::mem::size_of::<T>(), false)?;
+    Ok(unsafe { core::ptr::read_unaligned(addr as *const T) })
+}
+
+pub fn write<T: Copy>(addr: u64, v: T) -> KResult<()> {
+    prepare(addr, core::mem::size_of::<T>(), true)?;
+    unsafe { core::ptr::write_unaligned(addr as *mut T, v) };
+    Ok(())
+}
+
+/// Read a NUL-terminated string of at most `max` bytes.
+pub fn read_cstr(addr: u64, max: usize) -> KResult<String> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut out = Vec::new();
+    let mut a = addr;
+    loop {
+        // Validate one page at a time.
+        let page_end = (a | 0xfff) + 1;
+        prepare(a, (page_end - a) as usize, false)?;
+        while a < page_end {
+            let b = unsafe { *(a as *const u8) };
+            if b == 0 {
+                return String::from_utf8(out).map_err(|e| {
+                    // Non-UTF-8 paths are kept bytewise via lossless mapping is not
+                    // supported; reject.
+                    let _ = e;
+                    EINVAL
+                });
+            }
+            out.push(b);
+            if out.len() >= max {
+                return Err(ENAMETOOLONG);
+            }
+            a += 1;
+        }
+    }
+}
+
+/// Read a NULL-terminated array of string pointers (argv/envp).
+pub fn read_str_array(addr: u64) -> KResult<Vec<String>> {
+    let mut v = Vec::new();
+    if addr == 0 {
+        return Ok(v);
+    }
+    loop {
+        let p: u64 = read(addr + v.len() as u64 * 8)?;
+        if p == 0 {
+            return Ok(v);
+        }
+        v.push(read_cstr(p, 128 * 1024)?);
+        if v.len() > 65536 {
+            return Err(E2BIG);
+        }
+    }
+}

@@ -1,0 +1,221 @@
+// Broad syscall regression test. Prints "TEST PASS basic" on success.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <poll.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s (errno=%d)\n", __FILE__, __LINE__, #c, errno); failures++; } } while (0)
+
+static void t_files(void) {
+    mkdir("/tmp/t", 0755);
+    int fd = open("/tmp/t/a", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "hello world", 11) == 11);
+    CHECK(lseek(fd, 6, SEEK_SET) == 6);
+    char buf[32] = {0};
+    CHECK(read(fd, buf, sizeof buf) == 5 && !strcmp(buf, "world"));
+    CHECK(pread(fd, buf, 5, 0) == 5 && !memcmp(buf, "hello", 5));
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 11 && S_ISREG(st.st_mode));
+    close(fd);
+    CHECK(rename("/tmp/t/a", "/tmp/t/b") == 0);
+    CHECK(access("/tmp/t/a", F_OK) == -1 && errno == ENOENT);
+    CHECK(symlink("b", "/tmp/t/l") == 0);
+    CHECK(readlink("/tmp/t/l", buf, sizeof buf) == 1 && buf[0] == 'b');
+    CHECK(stat("/tmp/t/l", &st) == 0 && st.st_size == 11);
+    CHECK(link("/tmp/t/b", "/tmp/t/h") == 0);
+    CHECK(stat("/tmp/t/h", &st) == 0 && st.st_nlink == 2);
+    DIR *d = opendir("/tmp/t");
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) n++;
+    closedir(d);
+    CHECK(n == 5);
+    CHECK(chdir("/tmp/t") == 0);
+    CHECK(getcwd(buf, sizeof buf) && !strcmp(buf, "/tmp/t"));
+    CHECK(unlink("h") == 0 && unlink("l") == 0 && unlink("b") == 0);
+    CHECK(chdir("/") == 0 && rmdir("/tmp/t") == 0);
+    CHECK(open("/nonexistent", O_RDONLY) == -1 && errno == ENOENT);
+    fd = open("/tmp/x", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(open("/tmp/x", O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EEXIST);
+    FILE *f = fdopen(fd, "w");
+    fprintf(f, "%d\n", 42);
+    fclose(f);
+    f = fopen("/tmp/x", "r");
+    int v = 0;
+    CHECK(fscanf(f, "%d", &v) == 1 && v == 42);
+    fclose(f);
+    unlink("/tmp/x");
+}
+
+static void t_mmap(void) {
+    char *p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    p[0] = 1; p[(1 << 20) - 1] = 2;
+    CHECK(mprotect(p, 4096, PROT_READ) == 0);
+    CHECK(munmap(p, 1 << 20) == 0);
+    int fd = open("/tmp/m", O_CREAT | O_RDWR, 0644);
+    CHECK(ftruncate(fd, 8192) == 0);
+    char *s = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(s != MAP_FAILED);
+    strcpy(s + 4096, "shared");
+    char buf[8] = {0};
+    CHECK(pread(fd, buf, 6, 4096) == 6 && !strcmp(buf, "shared"));
+    munmap(s, 8192);
+    close(fd);
+    unlink("/tmp/m");
+    // shared anon across fork
+    int *sh = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    *sh = 0;
+    pid_t c = fork();
+    if (c == 0) { *sh = 1234; _exit(0); }
+    waitpid(c, 0, 0);
+    CHECK(*sh == 1234);
+    // COW: private memory diverges
+    int local = 5;
+    c = fork();
+    if (c == 0) { local = 6; _exit(local); }
+    int st;
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 6 && local == 5);
+}
+
+static void t_proc(void) {
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        execl("/bin/hello", "hello", "arg", (char *)0);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char buf[256] = {0};
+    int n = 0, r;
+    while ((r = read(pfd[0], buf + n, sizeof buf - 1 - n)) > 0) n += r;
+    close(pfd[0]);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(strstr(buf, "argc=2") != 0);
+    CHECK(waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    c = vfork();
+    if (c == 0) _exit(3);
+    CHECK(waitpid(c, &st, 0) == c && WEXITSTATUS(st) == 3);
+    CHECK(getppid() >= 0 && getpid() == 1);
+}
+
+static volatile int got;
+static void handler(int s) { got = s; }
+static sigjmp_buf jb;
+static void segv(int s) { (void)s; siglongjmp(jb, 1); }
+
+static void t_signals(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = handler;
+    sigaction(SIGUSR1, &sa, 0);
+    kill(getpid(), SIGUSR1);
+    CHECK(got == SIGUSR1);
+    sigset_t m, old;
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &m, &old);
+    got = 0;
+    raise(SIGUSR1);
+    CHECK(got == 0);
+    sigprocmask(SIG_SETMASK, &old, 0);
+    CHECK(got == SIGUSR1);
+    signal(SIGSEGV, segv);
+    if (!sigsetjmp(jb, 1)) { *(volatile int *)8 = 1; CHECK(0); }
+    pid_t c = fork();
+    if (c == 0) { pause(); _exit(0); }
+    kill(c, SIGTERM);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    // alarm interrupts a blocking read
+    signal(SIGALRM, handler);
+    int pfd[2];
+    pipe(pfd);
+    got = 0;
+    sa.sa_flags = 0;
+    sigaction(SIGALRM, &sa, 0);
+    alarm(1);
+    char b;
+    CHECK(read(pfd[0], &b, 1) == -1 && errno == EINTR && got == SIGALRM);
+    close(pfd[0]); close(pfd[1]);
+    signal(SIGPIPE, SIG_IGN);
+    pipe(pfd);
+    close(pfd[0]);
+    CHECK(write(pfd[1], "x", 1) == -1 && errno == EPIPE);
+    close(pfd[1]);
+}
+
+static int counter;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static void *worker(void *a) {
+    for (int i = 0; i < 10000; i++) { pthread_mutex_lock(&mu); counter++; pthread_mutex_unlock(&mu); }
+    return a;
+}
+
+static void t_threads(void) {
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) pthread_create(&th[i], 0, worker, (void *)(long)i);
+    for (int i = 0; i < 4; i++) { void *r; pthread_join(th[i], &r); CHECK((long)r == i); }
+    CHECK(counter == 40000);
+}
+
+static void t_misc(void) {
+    struct utsname u;
+    CHECK(uname(&u) == 0 && !strcmp(u.sysname, "Linux"));
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    struct timespec d = {0, 20 * 1000 * 1000};
+    nanosleep(&d, 0);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    CHECK(ms >= 19 && ms < 200);
+    struct timeval tv;
+    gettimeofday(&tv, 0);
+    CHECK(tv.tv_sec > 1700000000);
+    int pfd[2];
+    pipe(pfd);
+    struct pollfd p = {pfd[0], POLLIN, 0};
+    CHECK(poll(&p, 1, 10) == 0);
+    write(pfd[1], "x", 1);
+    CHECK(poll(&p, 1, 10) == 1 && (p.revents & POLLIN));
+    close(pfd[0]); close(pfd[1]);
+    int fd = open("/dev/urandom", O_RDONLY);
+    unsigned long r1 = 0, r2 = 0;
+    read(fd, &r1, 8); read(fd, &r2, 8);
+    CHECK(r1 != r2);
+    close(fd);
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    t_files();
+    t_mmap();
+    t_proc();
+    t_signals();
+    t_threads();
+    t_misc();
+    if (failures) { printf("%d failures\n", failures); return 1; }
+    printf("TEST PASS basic\n");
+    return 0;
+}
