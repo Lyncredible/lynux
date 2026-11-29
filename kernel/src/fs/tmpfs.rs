@@ -129,11 +129,14 @@ fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
 impl Node for TmpNode {
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
-        let size = match &*self.data.lock() {
-            Data::File { size, .. } => *size,
-            Data::Symlink(s) => s.len() as u64,
-            Data::Dir { entries, .. } => (entries.len() as u64 + 2) * 32,
-            Data::Special => 0,
+        let (size, blocks) = match &*self.data.lock() {
+            // Allocated pages only: holes in sparse files take no space.
+            Data::File { size, pages } => {
+                (*size, pages.iter().filter(|&&p| p != 0).count() as u64 * 8)
+            }
+            Data::Symlink(s) => (s.len() as u64, 0),
+            Data::Dir { entries, .. } => ((entries.len() as u64 + 2) * 32, 8),
+            Data::Special => (0, 0),
         };
         Stat {
             dev: self.dev,
@@ -144,7 +147,7 @@ impl Node for TmpNode {
             gid: m.gid,
             rdev: m.rdev,
             size,
-            blocks: size.div_ceil(512),
+            blocks,
             atime: m.atime,
             mtime: m.mtime,
             ctime: m.ctime,
@@ -161,7 +164,7 @@ impl Node for TmpNode {
                 let rdev = self.rdev();
                 crate::dev::open(self, rdev, flags)
             }
-            Kind::Fifo => crate::pipe::open_fifo(&self, flags),
+            Kind::Fifo => crate::pipe::open_fifo(&*self, flags),
             Kind::Socket => Err(ENXIO),
             _ => Ok(self),
         }

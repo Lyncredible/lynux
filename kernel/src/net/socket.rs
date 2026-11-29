@@ -181,6 +181,41 @@ fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) 
     }
 }
 
+/// Local endpoints claimed by bind/autobind: (stream, addr (None = any), port, reuse, owner ino).
+type Claim = (bool, Option<Ipv4Addr>, u16, bool, u64);
+static PORTS: SpinLock<Vec<Claim>> = SpinLock::new(Vec::new());
+
+/// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on overlap
+/// unless both sockets set SO_REUSEADDR/SO_REUSEPORT.
+fn reserve(stream: bool, addr: Option<Ipv4Addr>, port: u16, reuse: bool, ino: u64) -> KResult<u16> {
+    let mut t = PORTS.lock();
+    let clash = |p: u16, t: &[Claim]| {
+        t.iter().any(|&(s, a, q, r, o)| {
+            s == stream
+                && q == p
+                && o != ino
+                && (a.is_none() || addr.is_none() || a == addr)
+                && !(r && reuse)
+        })
+    };
+    let port = if port == 0 {
+        (0..16384)
+            .map(|_| ephemeral_port())
+            .find(|&p| !clash(p, &t))
+            .ok_or(EADDRINUSE)?
+    } else if clash(port, &t) {
+        return Err(EADDRINUSE);
+    } else {
+        port
+    };
+    t.push((stream, addr, port, reuse, ino));
+    Ok(port)
+}
+
+fn release(ino: u64) {
+    PORTS.lock().retain(|e| e.4 != ino);
+}
+
 pub(super) fn deadline(timeo: u64) -> Option<u64> {
     (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
 }
@@ -238,6 +273,7 @@ struct St {
     err: i32,
     shut_rd: bool,
     nodelay: bool,
+    reuse: bool,
     rcvtimeo: u64,
     sndtimeo: u64,
 }
@@ -280,7 +316,7 @@ impl InetSocket {
             return Ok(h);
         }
         if st.port == 0 {
-            st.port = ephemeral_port();
+            st.port = reserve(false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
         let ep = IpListenEndpoint {
@@ -398,8 +434,9 @@ impl SocketOps for InetSocket {
         if st.port != 0 {
             return Err(EINVAL);
         }
-        st.port = if port == 0 { ephemeral_port() } else { port };
-        st.bound = (!ip.is_unspecified()).then_some(ip);
+        let bound = (!ip.is_unspecified()).then_some(ip);
+        st.port = reserve(self.stream, bound, port, st.reuse, self.ino)?;
+        st.bound = bound;
         if !self.stream {
             // Receive from now on, as Linux does once bound.
             with(|s| self.udp_handle(s, &mut st))?;
@@ -435,12 +472,18 @@ impl SocketOps for InetSocket {
                 ip
             };
             if st.port == 0 {
-                st.port = ephemeral_port();
+                st.port = reserve(true, st.bound, 0, st.reuse, self.ino)?;
             }
-            let (lport, nodelay) = (st.port, st.nodelay);
+            let (nodelay, local) = (
+                st.nodelay,
+                IpListenEndpoint {
+                    addr: st.bound.map(IpAddress::Ipv4),
+                    port: st.port,
+                },
+            );
             let h = with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(nodelay);
-                t.connect(s.iface.context(), endpoint(ip, port), lport)
+                t.connect(s.iface.context(), endpoint(ip, port), local)
                     .map_err(|_| EINVAL)?;
                 Ok(s.sockets.add(t))
             })?;
@@ -477,7 +520,7 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         if st.port == 0 {
-            st.port = ephemeral_port();
+            st.port = reserve(true, None, 0, st.reuse, self.ino)?;
         }
         let want = backlog.clamp(1, 8);
         let (port, nodelay) = (st.port, st.nodelay);
@@ -706,7 +749,8 @@ impl SocketOps for InetSocket {
                     });
                 }
             }
-            _ => {} // accepted and ignored (SO_REUSEADDR, SO_KEEPALIVE, buffer sizes, ...)
+            (SOL_SOCKET, 2 | 15) => st.reuse = iv != 0, // SO_REUSEADDR / SO_REUSEPORT
+            _ => {} // accepted and ignored (SO_KEEPALIVE, buffer sizes, ...)
         }
         Ok(())
     }
@@ -831,6 +875,7 @@ impl Node for InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
+        release(self.ino);
         let st = self.st.get_mut();
         let backlog = core::mem::take(&mut st.backlog);
         let h = st.handle.take();

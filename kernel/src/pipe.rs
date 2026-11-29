@@ -1,7 +1,6 @@
 //! Pipes and FIFOs.
 use crate::errno::*;
 use crate::fd::{O_ACCMODE, O_NONBLOCK, O_RDONLY, O_WRONLY};
-use crate::fs::tmpfs::TmpNode;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
@@ -212,11 +211,14 @@ pub fn new_pair() -> (Arc<dyn Node>, Arc<dyn Node>) {
     (End::new(p.clone(), true, false), End::new(p, false, true))
 }
 
-static FIFOS: SpinLock<alloc::vec::Vec<(u64, Arc<Pipe>)>> = SpinLock::new(alloc::vec::Vec::new());
+/// Open named FIFOs by (dev, ino) of their inode.
+static FIFOS: SpinLock<alloc::vec::Vec<((u64, u64), Arc<Pipe>)>> =
+    SpinLock::new(alloc::vec::Vec::new());
 
 /// Open a named FIFO: blocks until the other side is opened (unless O_NONBLOCK).
-pub fn open_fifo(n: &Arc<TmpNode>, flags: u32) -> KResult<Arc<dyn Node>> {
-    let ino = n.stat().ino;
+pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
+    let st = n.stat();
+    let ino = (st.dev, st.ino);
     let pipe = {
         let mut f = FIFOS.lock();
         f.retain(|(_, p)| Arc::strong_count(p) > 1);

@@ -68,6 +68,7 @@ fn process_exit(p: &Arc<Process>) {
     let status = p.exit_code.load(Ordering::Relaxed);
     if p.pid == 1 {
         crate::kprintln!("init exited with status {:#x}", status);
+        crate::fs::ext2::shutdown();
         crate::qemu::exit(if status == 0 {
             crate::qemu::EXIT_SUCCESS
         } else {
