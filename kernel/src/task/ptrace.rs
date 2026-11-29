@@ -755,13 +755,14 @@ pub fn sys_process_vm(
         }
         let n = (local[li].1 - loff).min(remote[ri].1 - roff).min(buf.len());
         let (la, ra) = (local[li].0 + loff as u64, remote[ri].0 + roff as u64);
+        // Bytes count only once both sides were copied; a local fault ends
+        // the transfer like a remote one (error if nothing was moved yet).
         let got = if write {
-            uaccess::read_bytes(la, &mut buf[..n])?;
-            access_mm(&mm, ra, &mut buf[..n], true)
+            uaccess::read_bytes(la, &mut buf[..n])
+                .and_then(|_| access_mm(&mm, ra, &mut buf[..n], true))
         } else {
-            access_mm(&mm, ra, &mut buf[..n], false).inspect(|&g| {
-                let _ = uaccess::write_bytes(la, &buf[..g]);
-            })
+            access_mm(&mm, ra, &mut buf[..n], false)
+                .and_then(|g| uaccess::write_bytes(la, &buf[..g]).map(|_| g))
         };
         match got {
             Ok(g) => {

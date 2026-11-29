@@ -353,42 +353,31 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
         Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
         Err(_) => return Err(EINTR),
     };
-    let mut ru_done = false;
+    // Reap and account exactly once, then copy out (as Linux: a fault in the
+    // copies returns EFAULT, but the child is gone either way).
+    let mut ru = [0u8; 144];
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
-        // Reap (a traced thread's exit is only removed from the tracee list).
+        // A traced thread's exit is only removed from the tracee list.
         crate::task::ptrace::reaped(&me, cpid);
-        if !me.children.lock().iter().any(|c| c.pid == cpid) {
-            if rusage != 0 {
-                uaccess::write_bytes(rusage, &[0u8; 144])?;
-            }
-            if status != 0 {
-                uaccess::write::<i32>(status, st)?;
-            }
-            return Ok(cpid as u64);
+        let child = {
+            let mut ch = me.children.lock();
+            ch.iter().position(|c| c.pid == cpid).map(|i| ch.remove(i))
+        };
+        if let Some(c) = child {
+            crate::task::acct::reaped(&me, &c);
+            let t = crate::task::acct::process_times(&c);
+            let (cu, cs) = c.child_times.get();
+            let rss = c.maxrss_kb.load(Ordering::Relaxed);
+            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
+            unregister_process(cpid);
+            super::fs::release_all_locks(cpid);
         }
-        let child = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
-        if let Some(c) = &child {
-            crate::task::acct::reaped(&me, c);
-            if rusage != 0 {
-                let t = crate::task::acct::process_times(c);
-                let (cu, cs) = c.child_times.get();
-                let rss = c.maxrss_kb.load(Ordering::Relaxed);
-                uaccess::write_bytes(
-                    rusage,
-                    &crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss),
-                )?;
-                ru_done = true;
-            }
-        }
-        me.children.lock().retain(|c| c.pid != cpid);
-        unregister_process(cpid);
-        super::fs::release_all_locks(cpid);
     }
     if status != 0 && cpid != 0 {
         uaccess::write::<i32>(status, st)?;
     }
-    if rusage != 0 && !ru_done {
-        uaccess::write_bytes(rusage, &[0u8; 144])?;
+    if rusage != 0 {
+        uaccess::write_bytes(rusage, &ru)?;
     }
     Ok(cpid as u64)
 }

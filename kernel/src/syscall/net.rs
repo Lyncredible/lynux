@@ -209,9 +209,23 @@ fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
 }
 
 /// Store received ancillary data; returns (controllen used, MSG_CTRUNC if cut).
-fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32)> {
+/// Close descriptors installed for a receive that did not complete: the
+/// caller never learns their numbers.
+fn close_fds(fds: &[i32]) {
+    let files = crate::task::current().files();
+    let mut t = files.lock();
+    for &fd in fds {
+        let _ = t.close(fd);
+    }
+}
+
+/// Install received fds and copy the control buffer. Returns (controllen,
+/// MSG_CTRUNC bits, installed fds); the caller owns rollback of the fds if a
+/// later step of the receive fails.
+fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, Vec<i32>)> {
     let mut out: Vec<u8> = Vec::new();
     let mut trunc = 0;
+    let mut installed: Vec<i32> = Vec::new();
     let room = if h.control == 0 {
         0
     } else {
@@ -244,17 +258,30 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32)> 
         }
         let mut d = Vec::new();
         for f in anc.fds.into_iter().take(n) {
-            let fd = install_fd(f, flags & MSG_CMSG_CLOEXEC != 0)?;
-            d.extend_from_slice(&(fd as i32).to_le_bytes());
+            // As Linux: when the fd table is full, deliver what fits and
+            // report MSG_CTRUNC; the rest are dropped.
+            match install_fd(f, flags & MSG_CMSG_CLOEXEC != 0) {
+                Ok(fd) => {
+                    installed.push(fd as i32);
+                    d.extend_from_slice(&(fd as i32).to_le_bytes());
+                }
+                Err(_) => {
+                    trunc = MSG_CTRUNC;
+                    break;
+                }
+            }
         }
-        if n > 0 {
+        if !installed.is_empty() {
             push(&mut out, SCM_RIGHTS, &d);
         }
     }
     if !out.is_empty() {
-        uaccess::write_bytes(h.control, &out)?;
+        if let Err(e) = uaccess::write_bytes(h.control, &out) {
+            close_fds(&installed);
+            return Err(e);
+        }
     }
-    Ok((out.len() as u64, trunc))
+    Ok((out.len() as u64, trunc, installed))
 }
 
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
@@ -272,13 +299,33 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     send_anc(f, &data, flags, to, anc)
 }
 
-fn recvmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
+/// One recvmsg. `mmsg`: also store msg_len (recvmmsg). Received fds are kept
+/// only if every copy to userspace succeeds.
+fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
     let h = read_msghdr(m)?;
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
     let mut data = vec![0u8; (total as usize).min(1 << 20)];
     let (n, from, mut mflags, anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
-    let (clen, trunc) = write_control(&h, anc, flags)?;
+    let (clen, trunc, fds) = write_control(&h, anc, flags)?;
     mflags |= trunc;
+    let r = recvmsg_copyout(&h, m, n, &data, &from, clen, mflags, mmsg);
+    if r.is_err() {
+        close_fds(&fds);
+    }
+    r.map(|_| n as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recvmsg_copyout(
+    h: &MsgHdr,
+    m: u64,
+    n: usize,
+    data: &[u8],
+    from: &SockAddr,
+    clen: u64,
+    mflags: u32,
+    mmsg: bool,
+) -> KResult<()> {
     let mut off = 0;
     for (b, l) in &h.iov {
         let k = (*l as usize).min(n.min(data.len()) - off);
@@ -296,7 +343,10 @@ fn recvmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     }
     uaccess::write::<u64>(m + 40, clen)?; // msg_controllen
     uaccess::write::<i32>(m + 48, mflags as i32)?;
-    Ok(n as u64)
+    if mmsg {
+        uaccess::write::<u32>(m + 56, n as u32)?; // msg_len
+    }
+    Ok(())
 }
 
 pub fn sys_sendmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
@@ -306,7 +356,7 @@ pub fn sys_sendmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
 
 pub fn sys_recvmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
     let f = sock(fd)?;
-    recvmsg_one(&f, m, flags)
+    recvmsg_one(&f, m, flags, false)
 }
 
 pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
@@ -347,8 +397,8 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResul
     let mut fl = flags;
     while i < n.min(1024) {
         let m = v + i as u64 * 64;
-        match recvmsg_one(&f, m, fl) {
-            Ok(k) => uaccess::write::<u32>(m + 56, k as u32)?,
+        match recvmsg_one(&f, m, fl, true) {
+            Ok(_) => {}
             Err(e) if i == 0 => return Err(e),
             Err(_) => break,
         }
