@@ -38,3 +38,7 @@ def register(test):
              ("master", "(( $+functions[prompt_vcs] && GITSTATUS_DAEMON_PID_POWERLEVEL9K > 0 )) && echo DOTFILES-$((40+2))\r"),
              ("DOTFILES-42", "exit\r"),
          ])
+    # Phase 2 workloads (extra rootfs).
+    X = "build/rootfs-extra.cpio"
+    test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
+

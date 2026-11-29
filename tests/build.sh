@@ -41,10 +41,11 @@ rm -rf $F/src && git init -q -b main $F/src && cp tests/data/zsh-plugin/plugin.z
 cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
 
-# Extra workloads rootfs (large; only built when requested or missing).
-if [ -n "$LYNUX_EXTRA" ] || [ ! -f build/rootfs-extra.cpio ]; then
+# Extra workloads rootfs (large): tree rebuilt only when the manifests change.
+if [ -n "$LYNUX_EXTRA" ] || [ ! -d build/rootfs-extra ] || [ rootfs/extra.txt -nt build/rootfs-extra ] || [ rootfs/base.txt -nt build/rootfs-extra ]; then
   python3 tools/mkrootfs.py rootfs/extra.txt build/rootfs-extra rootfs/overlay
-  mkdir -p build/rootfs-extra/tests && cp tests/scripts/*.sh build/user/bin/* build/rootfs-extra/tests/
-  cp build/fixture/ca.pem build/rootfs-extra/tests/fixture-ca.pem
-  python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio
 fi
+rm -rf build/rootfs-extra/tests && mkdir -p build/rootfs-extra/tests
+cp tests/scripts/*.sh build/user/bin/* build/fixture/ca.pem build/rootfs-extra/tests/
+mv build/rootfs-extra/tests/ca.pem build/rootfs-extra/tests/fixture-ca.pem
+python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio

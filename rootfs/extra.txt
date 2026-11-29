@@ -2,8 +2,8 @@
 include:base.txt
 # Python
 cmd:python3
-tree:/usr/lib/python3.14
-# C toolchain (gcc 15, binutils, glibc headers/crt)
+tree:/usr/lib/python$PYVER
+# C toolchain (gcc, binutils, glibc headers/crt)
 cmd:gcc
 cmd:cc
 cmd:as
@@ -11,11 +11,11 @@ cmd:ld
 cmd:ar
 cmd:make
 cmd:objdump
-/usr/libexec/gcc/x86_64-linux-gnu/15/cc1
-/usr/libexec/gcc/x86_64-linux-gnu/15/collect2
-/usr/libexec/gcc/x86_64-linux-gnu/15/liblto_plugin.so
-/usr/libexec/gcc/x86_64-linux-gnu/15/lto-wrapper
-tree:/usr/lib/gcc/x86_64-linux-gnu/15
+/usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/cc1
+/usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/collect2
+/usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/liblto_plugin.so
+/usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/lto-wrapper
+tree:/usr/lib/gcc/x86_64-linux-gnu/$GCCVER
 glob:/usr/lib/x86_64-linux-gnu/*crt*.o
 /usr/lib/x86_64-linux-gnu/libc.so
 /usr/lib/x86_64-linux-gnu/libc_nonshared.a

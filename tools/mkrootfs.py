@@ -10,6 +10,7 @@ MANIFEST lines (comments with #):
   ?...                  optional entry (skipped if missing)
   include:other.txt     another manifest (relative to this one)
   glob:/usr/include/*.h shell-style pattern
+$PYVER / $GCCVER expand to the host's python3 (e.g. 3.12) and gcc major versions.
 """
 import glob, os, shutil, stat, subprocess, sys
 
@@ -107,9 +108,29 @@ def add_tree(root):
             add(os.path.join(dirpath, n))
 
 
+def host_vars():
+    v = {}
+    for k, cmd in (("PYVER", ["python3", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"]),
+                   ("GCCVER", ["gcc", "-dumpversion"])):
+        try:
+            v[k] = subprocess.run(cmd, capture_output=True, text=True).stdout.strip().split(".")[0] \
+                if k == "GCCVER" else subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+        except OSError:
+            pass
+    return v
+
+
+VARS = None
+
+
 def load(manifest):
+    global VARS
+    if VARS is None:
+        VARS = host_vars()
     for line in open(manifest):
         line = line.split("#")[0].strip()
+        for k, val in VARS.items():
+            line = line.replace("$" + k, val)
         if not line:
             continue
         if line.startswith("include:"):
