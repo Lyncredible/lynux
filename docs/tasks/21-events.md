@@ -13,9 +13,17 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   after every packet batch, within the free accept-queue room (backlog + 1,
   as Linux), so connect bursts queue instead of getting RST. A full queue
   resets new SYNs (Linux drops them and the client retries).
-- [ ] inotify (`tail -f`)
+- [x] inotify (253-255, 294): watches keyed by (dev, ino); events from VFS
+  syscalls (open/close/read/write/truncate, create/unlink/rename/link,
+  chmod/chown/utimes/xattr) to the inode and, with the name, to its parent
+  directory: the resolved entry, or for descriptors the entry they were
+  opened through (shared per (dir, name, inode), moved by rename). Rename cookies, ONESHOT, MASK_ADD,
+  MASK_CREATE, ONLYDIR, DONT_FOLLOW, event merging, queue overflow,
+  FIONREAD. IN_DELETE_SELF + IN_IGNORED once the last link and descriptor
+  are gone. Not reported: mmap writes, IN_UNMOUNT.
 - [ ] openat2 (tar), pidfd_open, /proc/self/mountinfo
 - [ ] python multiprocessing.Pool prints nothing
 
-Tests: `epoll` (checked against the host kernel), `events` (asyncio TCP echo
-with 16 concurrent clients, asyncio subprocess).
+Tests: `epoll`, `inotify` (both checked against the host kernel), `events`
+(asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
+`tail -F` across a log rotation).

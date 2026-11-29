@@ -31,4 +31,25 @@ async def main():
     print("asyncio ok")
 asyncio.run(main())
 PY
+# tail -f (inotify): appended lines show up; tail -F follows a rotated log.
+: > log
+tail -f log > out &
+tp=$!
+sleep 0.5
+echo line1 >> log
+echo line2 >> log
+for i in $(seq 50); do grep -q line2 out && break; sleep 0.1; done
+kill $tp
+[ "$(cat out)" = "$(printf 'line1\nline2')" ]
+: > rot
+tail -F rot > out2 2>/dev/null &
+tp=$!
+sleep 0.5
+echo before >> rot
+mv rot rot.1
+echo after > rot
+for i in $(seq 50); do grep -q after out2 && break; sleep 0.1; done
+kill $tp
+grep -q before out2 && grep -q after out2
+echo "tail ok"
 echo "TEST PASS events"
