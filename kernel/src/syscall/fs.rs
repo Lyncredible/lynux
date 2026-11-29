@@ -106,13 +106,14 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
                         Ok(r) => r,
                         Err(ENOENT) => {
                             // Dangling symlink: create its target.
+                            // Absolute targets resolve from the process root.
                             let t = n.readlink()?;
-                            return open_node(
-                                dirfd,
-                                &path::path_join(&dpath, &t),
-                                flags & !O_EXCL,
-                                mode,
-                            );
+                            let tp = if t.starts_with('/') {
+                                t
+                            } else {
+                                path::path_join(&dpath, &t)
+                            };
+                            return open_node(dirfd, &tp, flags & !O_EXCL, mode);
                         }
                         Err(e) => return Err(e),
                     }

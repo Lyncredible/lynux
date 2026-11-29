@@ -117,6 +117,8 @@ struct State {
     /// Number of complete lines (or EOF markers) in `ready` for canonical reads.
     eof_pending: usize,
     lnext: bool,
+    /// Time of the last received byte (VTIME interbyte timer).
+    last_rx: u64,
     session: u32,
     pgrp: u32,
 }
@@ -144,6 +146,7 @@ pub static CONSOLE: Tty = Tty {
         line: Vec::new(),
         eof_pending: 0,
         lnext: false,
+        last_rx: 0,
         session: 0,
         pgrp: 0,
     }),
@@ -200,6 +203,7 @@ pub fn serial_input(mut c: u8) {
     let mut sig = None;
     {
         let mut s = CONSOLE.st.lock();
+        s.last_rx = crate::arch::time::monotonic_ns();
         let t = s.termios;
         if t.iflag & ISTRIP != 0 {
             c &= 0x7f;
@@ -305,6 +309,16 @@ impl Tty {
 
     /// Job control check for background processes.
     fn job_check(&self, sig: u32) -> KResult<()> {
+        self.job_check_inner(sig, false)
+    }
+
+    /// Terminal-control operations (tcsetattr, tcsetpgrp, tcflush): SIGTTOU
+    /// for background callers regardless of TOSTOP.
+    fn ctl_check(&self) -> KResult<()> {
+        self.job_check_inner(SIGTTOU, true)
+    }
+
+    fn job_check_inner(&self, sig: u32, ctl: bool) -> KResult<()> {
         let p = &current().process;
         let (session, pgrp, tostop) = {
             let s = self.st.lock();
@@ -313,7 +327,7 @@ impl Tty {
         if session == 0 || p.sid() != session || pgrp == 0 || p.pgid() == pgrp {
             return Ok(());
         }
-        if sig == SIGTTOU && !tostop {
+        if sig == SIGTTOU && !tostop && !ctl {
             return Ok(());
         }
         // Ignored or blocked SIGTTOU: allow; SIGTTIN: EIO.
@@ -336,53 +350,76 @@ impl Tty {
                 s.termios.cc[VTIME] as u64,
             )
         };
-        let deadline = if !canon && vmin == 0 && vtime > 0 {
-            Some(crate::arch::time::monotonic_ns() + vtime * 100_000_000)
-        } else {
-            None
-        };
-        let r = wait_event(&[&self.wq], deadline, true, || {
-            let mut s = self.st.lock();
-            if canon {
-                if s.ready.is_empty() {
-                    if s.eof_pending > 0 {
-                        s.eof_pending -= 1;
-                        return Some(Ok(0));
-                    }
-                    return if nonblock { Some(Err(EAGAIN)) } else { None };
-                }
-                // Deliver up to and including one newline.
-                let mut n = 0;
-                while n < buf.len() {
-                    let Some(c) = s.ready.pop_front() else { break };
-                    buf[n] = c;
-                    n += 1;
-                    if c == b'\n' {
-                        break;
-                    }
-                }
-                Some(Ok(n))
+        let vtime_ns = vtime * 100_000_000;
+        let start = crate::arch::time::monotonic_ns();
+        loop {
+            // Noncanonical timers: VMIN=0 counts from the start of the read;
+            // VMIN>0 is an interbyte timer that starts with the first byte.
+            let deadline = if canon || vtime == 0 {
+                None
+            } else if vmin == 0 {
+                Some(start + vtime_ns)
             } else {
+                let s = self.st.lock();
+                (!s.ready.is_empty()).then(|| s.last_rx + vtime_ns)
+            };
+            let r = wait_event(&[&self.wq], deadline, true, || {
+                let mut s = self.st.lock();
+                if canon {
+                    if s.ready.is_empty() {
+                        if s.eof_pending > 0 {
+                            s.eof_pending -= 1;
+                            return Some(Some(Ok(0)));
+                        }
+                        return if nonblock {
+                            Some(Some(Err(EAGAIN)))
+                        } else {
+                            None
+                        };
+                    }
+                    // Deliver up to and including one newline.
+                    let mut n = 0;
+                    while n < buf.len() {
+                        let Some(c) = s.ready.pop_front() else { break };
+                        buf[n] = c;
+                        n += 1;
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                    return Some(Some(Ok(n)));
+                }
+                let now = crate::arch::time::monotonic_ns();
                 let want = vmin.max(1).min(buf.len());
-                if s.ready.len() >= want || (!s.ready.is_empty() && vmin == 0) {
+                let expired = vtime > 0
+                    && if vmin == 0 {
+                        now >= start + vtime_ns
+                    } else {
+                        now >= s.last_rx + vtime_ns
+                    };
+                let enough = s.ready.len() >= want || (vmin == 0 && !s.ready.is_empty());
+                if enough || (expired && !s.ready.is_empty()) {
                     let n = buf.len().min(s.ready.len());
                     for b in buf.iter_mut().take(n) {
                         *b = s.ready.pop_front().unwrap();
                     }
-                    Some(Ok(n))
-                } else if vmin == 0 && vtime == 0 {
-                    Some(Ok(0))
+                    Some(Some(Ok(n)))
+                } else if vmin == 0 && (vtime == 0 || expired) {
+                    Some(Some(Ok(0)))
                 } else if nonblock {
-                    Some(Err(EAGAIN))
+                    Some(Some(Err(EAGAIN)))
+                } else if vmin > 0 && vtime > 0 && !s.ready.is_empty() && deadline.is_none() {
+                    Some(None) // first byte arrived: start the interbyte timer
                 } else {
                     None
                 }
+            });
+            match r {
+                Ok(Some(v)) => return v,
+                Ok(None) => continue,
+                Err(WaitError::TimedOut) => continue, // re-evaluate with the new time
+                Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
             }
-        });
-        match r {
-            Ok(v) => v,
-            Err(WaitError::TimedOut) => Ok(0),
-            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
         }
     }
 
@@ -405,7 +442,7 @@ impl Tty {
                 let v2 = cmd > 0x5404;
                 let mut b = [0u8; 44];
                 uaccess::read_bytes(arg, &mut b[..if v2 { 44 } else { 36 }])?;
-                self.job_check(SIGTTOU)?;
+                self.ctl_check()?;
                 let mut s = self.st.lock();
                 let old_canon = s.termios.lflag & ICANON != 0;
                 s.termios = Termios::from_bytes(&b, v2);
@@ -454,7 +491,7 @@ impl Tty {
                 if self.st.lock().session != p.sid() {
                     return Err(ENOTTY);
                 }
-                self.job_check(SIGTTOU)?;
+                self.ctl_check()?;
                 if !crate::task::all_processes()
                     .iter()
                     .any(|q| q.pgid() == pg as u32 && q.sid() == p.sid())
@@ -506,6 +543,7 @@ impl Tty {
             } // TIOCOUTQ
             0x540b => {
                 // TCFLSH
+                self.ctl_check()?;
                 if arg != 1 {
                     let mut s = self.st.lock();
                     s.ready.clear();
