@@ -15,7 +15,7 @@ test: build
 	tests/build.sh
 	python3 tests/run.py $(if $(K),-k $(K))
 
-# Tests that need the Internet (GitHub); also run in CI.
+# Tests that need the Internet (GitHub); CI runs them in the separate Live workflow.
 test-live: build
 	tests/build.sh
 	python3 tests/run.py --live $(if $(K),-k $(K))
