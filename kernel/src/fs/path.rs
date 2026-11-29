@@ -135,6 +135,8 @@ pub struct Base {
 pub struct Resolved {
     pub node: Arc<dyn Node>,
     pub path: String,
+    /// Directory holding the final entry, when it has one (for inotify).
+    pub parent: Option<Arc<dyn Node>>,
 }
 
 fn split(p: &str) -> impl Iterator<Item = &str> {
@@ -155,14 +157,23 @@ fn join(comps: &[String]) -> String {
 
 /// Walk `path` from `base` (or `root` if absolute).
 /// Returns the parent directory, canonical components of the parent,
-/// and the final component (None if the path names the start dir or root).
+/// and the final component (None if the path names the start dir or root);
+/// when resolving fully, the node, its components and the directory holding
+/// its final entry (None for ".", "..", "/" and magic links).
+type Walked = (
+    Arc<dyn Node>,
+    Vec<String>,
+    Option<String>,
+    Option<Arc<dyn Node>>,
+);
+
 fn walk(
     root: &Arc<dyn Node>,
     base: &Base,
     path: &str,
     follow_last: bool,
     stop_before_last: bool,
-) -> KResult<(Arc<dyn Node>, Vec<String>, Option<String>)> {
+) -> KResult<Walked> {
     if path.is_empty() {
         return Err(ENOENT);
     }
@@ -186,7 +197,7 @@ fn walk(
             return Err(ENOTDIR);
         }
         if last && stop_before_last && c != "." && c != ".." {
-            return Ok((cur, comps, Some(c)));
+            return Ok((cur, comps, Some(c), None));
         }
         if c == "." {
             continue;
@@ -212,7 +223,7 @@ fn walk(
                 }
                 comps = split(&tpath).map(|s| s.to_string()).collect();
                 if queue.is_empty() {
-                    return Ok((target, comps, None));
+                    return Ok((target, comps, None, None));
                 }
                 cur = target;
                 continue;
@@ -241,23 +252,24 @@ fn walk(
         }
         if last && !stop_before_last {
             comps.push(c);
-            return Ok((child, comps, None));
+            return Ok((child, comps, None, Some(cur)));
         }
         comps.push(c);
         cur = child;
     }
-    Ok((cur, comps, None))
+    Ok((cur, comps, None, None))
 }
 
 /// Resolve a path to a node.
 pub fn resolve(root: &Arc<dyn Node>, base: &Base, path: &str, follow: bool) -> KResult<Resolved> {
-    let (n, comps, _) = walk(root, base, path, follow, false)?;
+    let (n, comps, _, parent) = walk(root, base, path, follow, false)?;
     if path.ends_with('/') && n.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
     Ok(Resolved {
         node: n,
         path: join(&comps),
+        parent,
     })
 }
 
@@ -268,7 +280,7 @@ pub fn resolve_parent(
     base: &Base,
     path: &str,
 ) -> KResult<(Arc<dyn Node>, String, String)> {
-    let (dir, comps, last) = walk(root, base, path, true, true)?;
+    let (dir, comps, last, _) = walk(root, base, path, true, true)?;
     if dir.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }

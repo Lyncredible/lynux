@@ -66,22 +66,29 @@ fn lookup_flags(dirfd: i32, p: u64, flags: u32) -> KResult<Arc<dyn Node>> {
     Ok(lookup_flags_path(dirfd, p, flags)?.0)
 }
 
-/// As lookup_flags, also returning the node's path (for inotify).
-fn lookup_flags_path(dirfd: i32, p: u64, flags: u32) -> KResult<(Arc<dyn Node>, String)> {
+/// As lookup_flags, also returning how the node was reached (for inotify):
+/// the resolved entry, or None when named by a descriptor / the cwd.
+fn lookup_flags_path(dirfd: i32, p: u64, flags: u32) -> KResult<(Arc<dyn Node>, Option<Resolved>)> {
     let s = user_path(p)?;
     if s.is_empty() {
         if flags & AT_EMPTY_PATH != 0 {
             if dirfd == AT_FDCWD {
-                let c = current().fs().lock().cwd.clone();
-                return Ok((c.node, c.path));
+                return Ok((current().fs().lock().cwd.node.clone(), None));
             }
-            let f = file(dirfd)?;
-            return Ok((f.node.clone(), f.path.clone()));
+            return Ok((file(dirfd)?.node.clone(), None));
         }
         return Err(ENOENT);
     }
     let r = lookup_at(dirfd, &s, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    Ok((r.node, r.path))
+    Ok((r.node.clone(), Some(r)))
+}
+
+/// inotify event on `n`, reached through entry `r` (path-based) or not.
+pub(crate) fn notify(n: &Arc<dyn Node>, r: &Option<Resolved>, mask: u32) {
+    match r {
+        Some(r) => crate::inotify::entry_event(r.parent.as_deref(), &r.path, &**n, mask),
+        None => crate::inotify::file_event(&**n, mask),
+    }
 }
 
 pub fn install_fd(f: Arc<File>, cloexec: bool) -> KResult<u64> {
@@ -129,6 +136,7 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
                     Resolved {
                         node: n,
                         path: path::path_join(&dpath, &name),
+                        parent: Some(dir.clone()),
                     }
                 }
             }
@@ -141,6 +149,7 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
                 Resolved {
                     node: n,
                     path: path::path_join(&dpath, &name),
+                    parent: Some(dir.clone()),
                 }
             }
             Err(e) => return Err(e),
@@ -160,14 +169,22 @@ pub fn open_node(dirfd: i32, p: &str, flags: u32, mode: u32) -> KResult<Arc<File
     }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
         r.node.truncate(0)?;
-        crate::inotify::file_event(&r.path, &*r.node, crate::inotify::IN_MODIFY);
+        crate::inotify::entry_event(
+            r.parent.as_deref(),
+            &r.path,
+            &*r.node,
+            crate::inotify::IN_MODIFY,
+        );
     }
     let node = if flags & O_PATH != 0 {
         r.node
     } else {
         r.node.open(flags)?
     };
-    Ok(File::new(node, flags, r.path))
+    let named = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
+    let f = File::new(node, flags, r.path);
+    f.named.store(named, core::sync::atomic::Ordering::Relaxed);
+    Ok(f)
 }
 
 pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
@@ -181,7 +198,7 @@ pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
     }
     let f = open_node(dirfd, &s, flags, mode)?;
     if flags & O_PATH == 0 {
-        crate::inotify::file_event(&f.path, &*f.node, crate::inotify::IN_OPEN);
+        crate::inotify::file_event(&*f.node, crate::inotify::IN_OPEN);
     }
     install_fd(f, flags & O_CLOEXEC != 0)
 }
@@ -296,7 +313,7 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
 /// inotify IN_MODIFY / IN_ACCESS after data I/O on a regular file.
 fn io_event(f: &File, r: &KResult<u64>, mask: u32) {
     if matches!(r, Ok(n) if *n > 0) && f.node.kind() == Kind::File {
-        crate::inotify::file_event(&f.path, &*f.node, mask);
+        crate::inotify::file_event(&*f.node, mask);
     }
 }
 
@@ -328,7 +345,9 @@ pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     if off < 0 {
         return Err(EINVAL);
     }
-    do_read(&f, buf, len, Some(off))
+    let r = do_read(&f, buf, len, Some(off));
+    io_event(&f, &r, crate::inotify::IN_ACCESS);
+    r
 }
 
 pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
@@ -358,6 +377,12 @@ pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
 
 pub fn sys_readv(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let f = file(fd)?;
+    let r = readv(&f, iov, cnt, off);
+    io_event(&f, &r, crate::inotify::IN_ACCESS);
+    r
+}
+
+fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0;
     for (b, l) in iovecs(iov, cnt)? {
         if l == 0 {
@@ -367,7 +392,7 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> 
         if total > 0 && f.node.is_stream() && f.node.poll() & crate::fs::POLLIN == 0 {
             break;
         }
-        let n = do_read(&f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64))?;
+        let n = do_read(f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64))?;
         total += n;
         if n < l {
             break;
@@ -613,6 +638,7 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
     set_cwd(Resolved {
         node: f.node.clone(),
         path: f.path.clone(),
+        parent: None,
     })
 }
 
@@ -677,15 +703,16 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     if flags & 1 != 0 && ndir.lookup(&nname).is_ok() {
         return Err(EEXIST); // RENAME_NOREPLACE
     }
-    let moved = odir.lookup(&oname)?;
-    let replaced = ndir.lookup(&nname).ok().filter(|r| !same_node(r, &moved));
+    let node = odir.lookup(&oname)?;
+    let replaced = ndir.lookup(&nname).ok().filter(|r| !same_node(r, &node));
     odir.rename(&oname, &ndir, &nname)?;
     {
         use crate::inotify::*;
         let c = cookie();
-        dir_event(&*odir, &oname, Some(&*moved), IN_MOVED_FROM, c);
-        dir_event(&*ndir, &nname, Some(&*moved), IN_MOVED_TO, c);
-        self_event(&*moved, IN_MOVE_SELF);
+        moved(&*node, &*ndir, &nname);
+        dir_event(&*odir, &oname, Some(&*node), IN_MOVED_FROM, c);
+        dir_event(&*ndir, &nname, Some(&*node), IN_MOVED_TO, c);
+        self_event(&*node, IN_MOVE_SELF);
         if let Some(r) = replaced {
             unlinked(&r, 1);
         }
@@ -737,16 +764,16 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
 }
 
 pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, _f: u32) -> KResult<u64> {
-    let (n, path) = lookup_flags_path(dirfd, p, 0)?;
+    let (n, r) = lookup_flags_path(dirfd, p, 0)?;
     n.set_mode(mode)?;
-    crate::inotify::file_event(&path, &*n, crate::inotify::IN_ATTRIB);
+    notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
 pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
     let f = file(fd)?;
     f.node.set_mode(mode)?;
-    crate::inotify::file_event(&f.path, &*f.node, crate::inotify::IN_ATTRIB);
+    crate::inotify::file_event(&*f.node, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
@@ -755,16 +782,16 @@ fn id(v: u32) -> Option<u32> {
 }
 
 pub fn sys_fchownat(dirfd: i32, p: u64, uid: u32, gid: u32, flags: u32) -> KResult<u64> {
-    let (n, path) = lookup_flags_path(dirfd, p, flags)?;
+    let (n, r) = lookup_flags_path(dirfd, p, flags)?;
     n.set_owner(id(uid), id(gid))?;
-    crate::inotify::file_event(&path, &*n, crate::inotify::IN_ATTRIB);
+    notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
 pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> KResult<u64> {
     let f = file(fd)?;
     f.node.set_owner(id(uid), id(gid))?;
-    crate::inotify::file_event(&f.path, &*f.node, crate::inotify::IN_ATTRIB);
+    crate::inotify::file_event(&*f.node, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
@@ -783,7 +810,12 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
     let s = user_path(p)?;
     let r = lookup_at(AT_FDCWD, &s, true)?;
     r.node.truncate(len as u64)?;
-    crate::inotify::file_event(&r.path, &*r.node, crate::inotify::IN_MODIFY);
+    crate::inotify::entry_event(
+        r.parent.as_deref(),
+        &r.path,
+        &*r.node,
+        crate::inotify::IN_MODIFY,
+    );
     Ok(0)
 }
 
@@ -796,7 +828,7 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
         return Err(EINVAL);
     }
     f.node.truncate(len as u64)?;
-    crate::inotify::file_event(&f.path, &*f.node, crate::inotify::IN_MODIFY);
+    crate::inotify::file_event(&*f.node, crate::inotify::IN_MODIFY);
     Ok(0)
 }
 
@@ -823,9 +855,8 @@ fn timespec_at(p: u64) -> KResult<Option<Timespec>> {
 }
 
 pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
-    let (n, path) = if p == 0 {
-        let f = file(dirfd)?;
-        (f.node.clone(), f.path.clone())
+    let (n, r) = if p == 0 {
+        (file(dirfd)?.node.clone(), None)
     } else {
         lookup_flags_path(dirfd, p, flags)?
     };
@@ -835,7 +866,7 @@ pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64>
         (timespec_at(times)?, timespec_at(times + 16)?)
     };
     n.set_times(a, m)?;
-    crate::inotify::file_event(&path, &*n, crate::inotify::IN_ATTRIB);
+    notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
@@ -1254,6 +1285,15 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
 }
 
 pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
+    let r = sendfile(out, inp, offp, count);
+    if let (Ok(fi), Ok(fo)) = (file(inp), file(out)) {
+        io_event(&fi, &r, crate::inotify::IN_ACCESS);
+        io_event(&fo, &r, crate::inotify::IN_MODIFY);
+    }
+    r
+}
+
+fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     let fi = file(inp)?;
     let fo = file(out)?;
     let mut off = if offp != 0 {

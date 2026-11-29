@@ -20,17 +20,15 @@ fn node(t: Target) -> KResult<Arc<dyn Node>> {
     Ok(node_path(t)?.0)
 }
 
-fn node_path(t: Target) -> KResult<(Arc<dyn Node>, alloc::string::String)> {
+/// The node and, for a path, the entry it was reached through (inotify).
+fn node_path(t: Target) -> KResult<(Arc<dyn Node>, Option<crate::fs::path::Resolved>)> {
     match t {
         Target::Path(p, follow) => {
             let s = uaccess::read_cstr(p, 4096)?;
             let r = lookup_at(AT_FDCWD, &s, follow)?;
-            Ok((r.node, r.path))
+            Ok((r.node.clone(), Some(r)))
         }
-        Target::Fd(fd) => {
-            let f = file(fd)?;
-            Ok((f.node.clone(), f.path.clone()))
-        }
+        Target::Fd(fd) => Ok((file(fd)?.node.clone(), None)),
     }
 }
 
@@ -61,13 +59,13 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
     }
     let mut v = alloc::vec![0u8; size as usize];
     uaccess::read_bytes(value, &mut v)?;
-    let (node, path) = node_path(t)?;
+    let (node, r) = node_path(t)?;
     // user.* only on regular files and directories (as Linux).
     if n.starts_with("user.") && !matches!(node.kind(), Kind::File | Kind::Dir) {
         return Err(EPERM);
     }
     node.xattr_set(&n, &v, flags)?;
-    crate::inotify::file_event(&path, &*node, crate::inotify::IN_ATTRIB);
+    super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
@@ -105,8 +103,8 @@ pub fn sys_listxattr(t: Target, list: u64, size: u64) -> KResult<u64> {
 
 pub fn sys_removexattr(t: Target, n: u64) -> KResult<u64> {
     let n = name(n)?;
-    let (node, path) = node_path(t)?;
+    let (node, r) = node_path(t)?;
     node.xattr_remove(&n)?;
-    crate::inotify::file_event(&path, &*node, crate::inotify::IN_ATTRIB);
+    super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }

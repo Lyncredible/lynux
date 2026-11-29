@@ -291,31 +291,83 @@ pub fn dir_event(dir: &dyn Node, name: &str, child: Option<&dyn Node>, mask: u32
     }
 }
 
-/// Event on an open file: its own watches and its parent directory's (found
-/// by the path it was opened with).
-pub fn file_event(path: &str, n: &dyn Node, mask: u32) {
+/// Where open inodes currently live: inode -> (directory, name, open count).
+/// Recorded at open, moved by rename, dropped with the last such open file;
+/// events on open files reach the directory through it (as Linux's dentry).
+struct Name {
+    dir: Key,
+    name: String,
+    opens: usize,
+}
+static NAMES: SpinLock<BTreeMap<Key, Name>> = SpinLock::new(BTreeMap::new());
+
+fn last_comp(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+
+/// File `n` opened through entry `path` of directory `dir`. Returns whether
+/// it was recorded (then `forget` must be called when the file closes).
+pub fn opened(n: &dyn Node, dir: Option<&dyn Node>, path: &str) -> bool {
+    let (Some(dir), name) = (dir, last_comp(path)) else {
+        return false;
+    };
+    if name.is_empty() || n.is_stream() {
+        return false;
+    }
+    let mut t = NAMES.lock();
+    let e = t.entry(key(n)).or_insert(Name {
+        dir: key(dir),
+        name: String::new(),
+        opens: 0,
+    });
+    e.dir = key(dir);
+    e.name = name.into();
+    e.opens += 1;
+    true
+}
+
+pub fn forget(n: &dyn Node) {
+    let k = key(n);
+    let mut t = NAMES.lock();
+    if let Some(e) = t.get_mut(&k) {
+        e.opens -= 1;
+        if e.opens == 0 {
+            t.remove(&k);
+        }
+    }
+}
+
+/// Entry for `n` moved to `dir/name` (rename).
+pub fn moved(n: &dyn Node, dir: &dyn Node, name: &str) {
+    if let Some(e) = NAMES.lock().get_mut(&key(n)) {
+        e.dir = key(dir);
+        e.name = name.into();
+    }
+}
+
+/// Event on an open file: its own watches and its directory's.
+pub fn file_event(n: &dyn Node, mask: u32) {
     if !active() {
         return;
     }
     let d = isdir(n);
     deliver(key(n), mask | d, 0, "");
-    let Some((dir, name)) = path.rsplit_once('/') else {
-        return;
-    };
-    if name.is_empty() {
+    let parent = NAMES.lock().get(&key(n)).map(|e| (e.dir, e.name.clone()));
+    if let Some((dir, name)) = parent {
+        deliver(dir, mask | d, 0, &name);
+    }
+}
+
+/// Event on `n`, reached as entry `path` of `dir` (path-based syscalls).
+pub fn entry_event(dir: Option<&dyn Node>, path: &str, n: &dyn Node, mask: u32) {
+    if !active() {
         return;
     }
-    let dir = if dir.is_empty() { "/" } else { dir };
-    let root = crate::fs::path::root();
-    let base = crate::fs::path::Base {
-        node: root.clone(),
-        path: "/".into(),
-    };
-    if let Ok(r) = crate::fs::path::resolve(&root, &base, dir, true) {
-        // Only if `name` still refers to this inode.
-        if r.node.lookup(name).is_ok_and(|c| key(&*c) == key(n)) {
-            deliver(key(&*r.node), mask | d, 0, name);
-        }
+    let d = isdir(n);
+    deliver(key(n), mask | d, 0, "");
+    let name = last_comp(path);
+    if let Some(dir) = dir.filter(|_| !name.is_empty()) {
+        deliver(key(dir), mask | d, 0, name);
     }
 }
 

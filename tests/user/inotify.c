@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/sendfile.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -201,6 +203,59 @@ int main(void) {
     chmod("one", 0600);
     drain(fd);
     NOT(wm, IN_ATTRIB, "");
+
+    // A descriptor held across a rename reports under the new entry.
+    mkdir("dst", 0755);
+    int wdst = inotify_add_watch(fd, "dst", IN_ALL_EVENTS);
+    t = open("ren", O_CREAT | O_WRONLY, 0644);
+    CHECK(rename("ren", "dst/ren2") == 0);
+    drain(fd);
+    CHECK(write(t, "r", 1) == 1);
+    close(t);
+    drain(fd);
+    HAS(wdst, IN_MODIFY, "ren2");
+    HAS(wdst, IN_CLOSE_WRITE, "ren2");
+    NOT(wd, IN_MODIFY, "ren");
+    NOT(wd, IN_CLOSE_WRITE, "ren");
+
+    // Read variants: pread, readv, preadv, sendfile (ACCESS in, MODIFY out).
+    t = open("rd", O_CREAT | O_RDWR, 0644);
+    CHECK(write(t, "abcdef", 6) == 6);
+    int wr = inotify_add_watch(fd, "rd", IN_ACCESS);
+    drain(fd);
+    char rb[4];
+    CHECK(pread(t, rb, 2, 0) == 2);
+    drain(fd);
+    HAS(wr, IN_ACCESS, "");
+    HAS(wd, IN_ACCESS, "rd");
+    struct iovec iv = {rb, 2};
+    CHECK(lseek(t, 0, SEEK_SET) == 0 && readv(t, &iv, 1) == 2);
+    drain(fd);
+    HAS(wr, IN_ACCESS, "");
+    CHECK(preadv(t, &iv, 1, 2) == 2);
+    drain(fd);
+    HAS(wr, IN_ACCESS, "");
+    int so = open("sf", O_CREAT | O_WRONLY, 0644);
+    off_t so_off = 0;
+    CHECK(sendfile(so, t, &so_off, 3) == 3);
+    drain(fd);
+    HAS(wr, IN_ACCESS, "");
+    HAS(wd, IN_MODIFY, "sf");
+    close(so);
+    close(t);
+
+    // An O_PATH descriptor as the last reference: DELETE_SELF at its close.
+    close(open("op", O_CREAT | O_WRONLY, 0644));
+    int op = open("op", O_PATH);
+    CHECK(op >= 0);
+    int wp = inotify_add_watch(fd, "op", IN_DELETE_SELF);
+    CHECK(unlink("op") == 0);
+    drain(fd);
+    NOT(wp, IN_DELETE_SELF, "");
+    close(op);
+    drain(fd);
+    HAS(wp, IN_DELETE_SELF, "");
+    HAS(wp, IN_IGNORED, "");
 
     // Blocking read wakes on an event from a child.
     int bfd = inotify_init();
