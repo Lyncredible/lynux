@@ -18,6 +18,31 @@ pub struct Stack {
     pub sockets: SocketSet<'static>,
     /// Closed-by-user TCP sockets finishing their shutdown.
     orphans: Vec<SocketHandle>,
+    /// TCP listeners by socket inode.
+    pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
+}
+
+/// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
+/// an unmatched SYN with RST) plus connections not yet accepted.
+pub struct ListenQ {
+    pub ep: smoltcp::wire::IpListenEndpoint,
+    pub nodelay: bool,
+    /// listen(2) backlog: connections queued before further SYNs are refused.
+    pub max: usize,
+    pub handles: Vec<SocketHandle>,
+}
+
+/// Listen-state sockets kept ready per listener, so bursts of SYNs queue.
+const SPARE: usize = 4;
+
+impl ListenQ {
+    /// Whether `h` holds a connection ready for accept.
+    pub fn ready(s: &SocketSet<'static>, h: SocketHandle) -> bool {
+        !matches!(
+            s.get::<smoltcp::socket::tcp::Socket>(h).state(),
+            smoltcp::socket::tcp::State::Listen | smoltcp::socket::tcp::State::SynReceived
+        )
+    }
 }
 
 pub static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
@@ -75,6 +100,7 @@ pub fn init() {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        listen_q: alloc::collections::BTreeMap::new(),
     });
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
@@ -85,10 +111,49 @@ pub fn is_up() -> bool {
 }
 
 impl Stack {
+    /// Keep listeners' Listen-state sockets in line with their backlog:
+    /// up to SPARE of them, but never more than the free accept-queue room,
+    /// so a full queue admits no new connection (queued ones are kept).
+    pub fn refill(&mut self) {
+        use smoltcp::socket::tcp;
+        let socks = &mut self.sockets;
+        for q in self.listen_q.values_mut() {
+            let idle = |s: &SocketSet<'static>, h: SocketHandle| {
+                s.get::<tcp::Socket>(h).state() == tcp::State::Listen
+            };
+            let listening = q.handles.iter().filter(|&&h| idle(socks, h)).count();
+            let queued = q.handles.len() - listening;
+            // Linux admits backlog + 1 connections (acceptq full: > backlog).
+            let want = SPARE.min((q.max + 1).saturating_sub(queued));
+            if listening > want {
+                let mut extra = listening - want;
+                q.handles.retain(|&h| {
+                    if extra > 0 && idle(socks, h) {
+                        extra -= 1;
+                        socks.remove(h);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            for _ in listening..want {
+                let mut t = socket::InetSocket::new_tcp(q.nodelay);
+                if t.listen(q.ep).is_err() {
+                    break;
+                }
+                q.handles.push(socks.add(t));
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        self.refill();
         for _ in 0..64 {
-            match self.iface.poll(now(), &mut self.dev, &mut self.sockets) {
+            let r = self.iface.poll(now(), &mut self.dev, &mut self.sockets);
+            self.refill();
+            match r {
                 PollResult::SocketStateChanged => changed = true,
                 PollResult::None if self.dev.looped_pending() => {}
                 PollResult::None => break,

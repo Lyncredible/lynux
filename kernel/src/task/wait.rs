@@ -38,8 +38,16 @@ impl WaitQueue {
 /// Woken whenever any pollable object changes state (poll/select re-check).
 pub static POLL_WAIT: WaitQueue = WaitQueue::new();
 
+static POLL_GEN: AtomicU64 = AtomicU64::new(0);
+
 pub fn poll_wake() {
+    POLL_GEN.fetch_add(1, Ordering::SeqCst);
     POLL_WAIT.wake_all();
+}
+
+/// Bumped by every poll_wake (epoll edge-triggered bookkeeping).
+pub fn poll_generation() -> u64 {
+    POLL_GEN.load(Ordering::SeqCst)
 }
 
 static TIMERS: SpinLock<BTreeMap<(u64, u64), Weak<Task>>> = SpinLock::new(BTreeMap::new());

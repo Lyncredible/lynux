@@ -1,0 +1,34 @@
+#!/bin/sh
+# Event-loop workloads: asyncio (epoll) servers/clients, subprocesses.
+set -e
+export HOME=/root LANG=C.UTF-8
+cd /tmp
+python3 - <<'PY'
+import asyncio, selectors
+assert selectors.DefaultSelector is selectors.EpollSelector, selectors.DefaultSelector
+async def handle(r, w):
+    while data := await r.readline():
+        w.write(data.upper())
+        await w.drain()
+    w.close()
+async def client(port, i):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    for k in range(20):
+        w.write(b"m%d-%d\n" % (i, k))
+        await w.drain()
+        assert await r.readline() == b"M%d-%d\n" % (i, k)
+    w.close()
+    await w.wait_closed()
+async def main():
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    await asyncio.wait_for(asyncio.gather(*(client(port, i) for i in range(16))), 30)
+    p = await asyncio.create_subprocess_exec("sh", "-c", "echo sub; exit 3", stdout=asyncio.subprocess.PIPE)
+    out, _ = await p.communicate()
+    assert out == b"sub\n" and p.returncode == 3, (out, p.returncode)
+    srv.close()
+    await srv.wait_closed()
+    print("asyncio ok")
+asyncio.run(main())
+PY
+echo "TEST PASS events"

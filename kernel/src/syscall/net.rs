@@ -93,7 +93,8 @@ pub fn sys_connect(fd: i32, addr: u64, len: u32) -> KResult<u64> {
 
 pub fn sys_listen(fd: i32, backlog: i32) -> KResult<u64> {
     let f = sock(fd)?;
-    ops(&f).listen(backlog.max(1) as usize)?;
+    // Negative means the system maximum, as on Linux.
+    ops(&f).listen(if backlog < 0 { 4096 } else { backlog as usize })?;
     Ok(0)
 }
 

@@ -345,8 +345,7 @@ struct St {
     bound: Option<IpAddress>,
     v6only: bool,
     remote: Option<IpEndpoint>,
-    /// TCP listen: one smoltcp socket per pending connection slot.
-    backlog: Vec<SocketHandle>,
+    /// TCP listen: sockets live in the stack's `listen_q` under our inode.
     listening: bool,
     connecting: bool,
     err: i32,
@@ -409,7 +408,7 @@ impl InetSocket {
         }
     }
 
-    fn new_tcp(nodelay: bool) -> tcp::Socket<'static> {
+    pub(super) fn new_tcp(nodelay: bool) -> tcp::Socket<'static> {
         let mut t = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_RX]),
             tcp::SocketBuffer::new(vec![0u8; TCP_TX]),
@@ -638,50 +637,59 @@ impl SocketOps for InetSocket {
         if !st.listening {
             claim_listen(self.ino)?;
         }
-        let want = backlog.clamp(1, 8);
-        let (port, nodelay) = (st.port, st.nodelay);
-        let addr = st.bound;
-        while st.backlog.len() < want {
-            let h = with(|s| -> KResult<SocketHandle> {
+        let max = backlog.min(128);
+        let ep = IpListenEndpoint {
+            addr: st.bound,
+            port: st.port,
+        };
+        let nodelay = st.nodelay;
+        let ino = self.ino;
+        with(|s| -> KResult<()> {
+            if let Some(q) = s.listen_q.get_mut(&ino) {
+                q.max = max; // listen() again just changes the backlog
+            } else {
                 let mut t = Self::new_tcp(nodelay);
-                t.listen(IpListenEndpoint { addr, port })
-                    .map_err(|_| EADDRINUSE)?;
-                Ok(s.sockets.add(t))
-            })?;
-            st.backlog.push(h);
-        }
+                t.listen(ep).map_err(|_| EADDRINUSE)?;
+                let h = s.sockets.add(t);
+                s.listen_q.insert(
+                    ino,
+                    super::ListenQ {
+                        ep,
+                        nodelay,
+                        max,
+                        handles: alloc::vec![h],
+                    },
+                );
+            }
+            s.refill();
+            Ok(())
+        })?;
         st.listening = true;
         Ok(())
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let (port, nodelay, addr) = {
+        let (port, nodelay) = {
             let st = self.st.lock();
             if !st.listening {
                 return Err(EINVAL);
             }
-            (st.port, st.nodelay, st.bound)
+            (st.port, st.nodelay)
         };
+        let ino = self.ino;
         let h = wait(None, || {
-            let mut st = self.st.lock();
             let found = with(|s| {
-                st.backlog.iter().position(|&h| {
-                    let t = s.sockets.get::<tcp::Socket>(h);
-                    !matches!(t.state(), tcp::State::Listen | tcp::State::SynReceived)
-                })
+                let q = s.listen_q.get_mut(&ino)?;
+                let i = q
+                    .handles
+                    .iter()
+                    .position(|&h| super::ListenQ::ready(&s.sockets, h))?;
+                let h = q.handles.remove(i);
+                s.refill();
+                Some(h)
             });
             match found {
-                Some(i) => {
-                    let h = st.backlog.remove(i);
-                    // Replace the consumed slot.
-                    let n = with(|s| {
-                        let mut t = Self::new_tcp(nodelay);
-                        let _ = t.listen(IpListenEndpoint { addr, port });
-                        s.sockets.add(t)
-                    });
-                    st.backlog.push(n);
-                    Some(Ok(h))
-                }
+                Some(h) => Some(Ok(h)),
                 None if nonblock => Some(Err(EAGAIN)),
                 None => None,
             }
@@ -938,12 +946,12 @@ impl Node for InetSocket {
     fn poll(&self) -> u16 {
         let mut st = self.st.lock();
         if st.listening {
+            let ino = self.ino;
             let ready = with(|s| {
-                st.backlog.iter().any(|&h| {
-                    !matches!(
-                        s.sockets.get::<tcp::Socket>(h).state(),
-                        tcp::State::Listen | tcp::State::SynReceived
-                    )
+                s.listen_q.get(&ino).is_some_and(|q| {
+                    q.handles
+                        .iter()
+                        .any(|&h| super::ListenQ::ready(&s.sockets, h))
                 })
             });
             return if ready { POLLIN } else { 0 };
@@ -1004,15 +1012,18 @@ impl Drop for InetSocket {
     fn drop(&mut self) {
         release(self.ino);
         let st = self.st.get_mut();
-        let backlog = core::mem::take(&mut st.backlog);
+        let listening = st.listening;
         let h = st.handle.take();
         let stream = self.stream;
-        if h.is_none() && backlog.is_empty() {
+        if h.is_none() && !listening {
             return;
         }
+        let ino = self.ino;
         with(|s| {
-            for b in backlog {
-                s.sockets.remove(b);
+            if let Some(q) = s.listen_q.remove(&ino) {
+                for b in q.handles {
+                    s.sockets.remove(b);
+                }
             }
             if let Some(h) = h {
                 if stream {

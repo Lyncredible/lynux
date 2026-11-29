@@ -314,7 +314,12 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         202 => futex::sys_futex(a[0], i(a[1]), a[2] as u32, a[3], a[4], a[5] as u32),
         203 => Ok(0), // sched_setaffinity
         204 => misc::sys_sched_getaffinity(a[0], a[1], a[2]),
-        213 | 291 => Err(ENOSYS), // epoll
+        213 => sys_epoll_create1(if (a[0] as i32) > 0 { 0 } else { u32::MAX }),
+        291 => sys_epoll_create1(a[0] as u32),
+        233 => sys_epoll_ctl(i(a[0]), i(a[1]), i(a[2]), a[3]),
+        232 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), 0),
+        281 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), a[4]),
+        441 => sys_epoll_pwait2(i(a[0]), a[1], i(a[2]), a[3], a[4]),
         217 => sys_getdents64(i(a[0]), a[1], a[2]),
         218 => proc::sys_set_tid_address(a[0]),
         222 => time::sys_timer_create(i(a[0]), a[1], a[2]),
