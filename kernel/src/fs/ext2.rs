@@ -656,10 +656,7 @@ impl Ext {
         p32(&mut blk, 4, 1);
         p32(&mut blk, 8, 1);
         p32(&mut blk, 12, if zero { 0 } else { bhash });
-        // Clear the in-inode area.
-        if let Some((st, end)) = self.xattr_ibody(ino)? {
-            self.raw(ino)?[st - 4..end].fill(0);
-        }
+        let ibody = self.xattr_ibody(ino)?;
         let old = g32(self.raw(ino)?, I_FILE_ACL);
         if list.is_empty() {
             if old != 0 {
@@ -669,25 +666,33 @@ impl Ext {
             }
         } else {
             let shared = old != 0 && g32(&self.bread(old)?, 4) > 1;
-            let b = if old != 0 && !shared {
-                old
+            if old != 0 && !shared {
+                self.bwrite(old, &blk)?;
             } else {
+                // New block (none yet, or copy-on-write of a shared one):
+                // write it before dropping the old reference.
                 let g = (ino - 1) / self.ipg;
                 let n = self.alloc_block(self.gd(g, 8))?;
+                if let Err(e) = self.bwrite(n, &blk) {
+                    let _ = self.free_block(n);
+                    return Err(e);
+                }
                 if old != 0 {
                     self.xattr_block_release(old)?;
                 } else {
                     self.blocks_add(ino, 1)?;
                 }
-                n
-            };
-            self.bwrite(b, &blk)?;
-            p32(self.raw(ino)?, I_FILE_ACL, b);
+                p32(self.raw(ino)?, I_FILE_ACL, n);
+            }
             if g32(&self.sb, S_COMPAT) & COMPAT_EXT_ATTR == 0 {
                 let v = g32(&self.sb, S_COMPAT) | COMPAT_EXT_ATTR;
                 p32(&mut self.sb, S_COMPAT, v);
                 self.sb_dirty = true;
             }
+        }
+        // Only now that the block is written: drop the in-inode copies.
+        if let Some((st, end)) = ibody {
+            self.raw(ino)?[st - 4..end].fill(0);
         }
         let t = now();
         p32(self.raw(ino)?, I_CTIME, t);
