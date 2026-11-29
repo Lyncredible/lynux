@@ -21,14 +21,17 @@ fn node(t: Target) -> KResult<Arc<dyn Node>> {
 }
 
 /// The node and, for a path, the entry it was reached through (inotify).
-fn node_path(t: Target) -> KResult<(Arc<dyn Node>, Option<crate::fs::path::Resolved>)> {
+fn node_path(t: Target) -> KResult<(Arc<dyn Node>, super::fs::Via)> {
     match t {
         Target::Path(p, follow) => {
             let s = uaccess::read_cstr(p, 4096)?;
             let r = lookup_at(AT_FDCWD, &s, follow)?;
-            Ok((r.node.clone(), Some(r)))
+            Ok((r.node.clone(), super::fs::Via::Entry(r)))
         }
-        Target::Fd(fd) => Ok((file(fd)?.node.clone(), None)),
+        Target::Fd(fd) => {
+            let f = file(fd)?;
+            Ok((f.node.clone(), super::fs::Via::Fd(f)))
+        }
     }
 }
 

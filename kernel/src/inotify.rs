@@ -291,69 +291,76 @@ pub fn dir_event(dir: &dyn Node, name: &str, child: Option<&dyn Node>, mask: u32
     }
 }
 
-/// Where open inodes currently live: inode -> (directory, name, open count).
-/// Recorded at open, moved by rename, dropped with the last such open file;
-/// events on open files reach the directory through it (as Linux's dentry).
-struct Name {
-    dir: Key,
-    name: String,
-    opens: usize,
+/// The directory entry an open file was opened through (Linux's dentry,
+/// reduced to what inotify needs). Opens of the same entry share one;
+/// rename moves it, so descriptors follow their own entry, and hard links
+/// stay distinct.
+pub struct Dentry {
+    /// (directory, name, inode).
+    at: SpinLock<(Key, String, Key)>,
 }
-static NAMES: SpinLock<BTreeMap<Key, Name>> = SpinLock::new(BTreeMap::new());
+
+/// Live entries by (directory, name, inode).
+static DENTRIES: SpinLock<BTreeMap<(Key, String, Key), Weak<Dentry>>> =
+    SpinLock::new(BTreeMap::new());
 
 fn last_comp(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
 }
 
-/// File `n` opened through entry `path` of directory `dir`. Returns whether
-/// it was recorded (then `forget` must be called when the file closes).
-pub fn opened(n: &dyn Node, dir: Option<&dyn Node>, path: &str) -> bool {
-    let (Some(dir), name) = (dir, last_comp(path)) else {
-        return false;
-    };
+/// File `n` opened through entry `path` of directory `dir`.
+pub fn opened(n: &dyn Node, dir: Option<&dyn Node>, path: &str) -> Option<Arc<Dentry>> {
+    let (dir, name) = (dir?, last_comp(path));
     if name.is_empty() || n.is_stream() {
-        return false;
+        return None;
     }
-    let mut t = NAMES.lock();
-    let e = t.entry(key(n)).or_insert(Name {
-        dir: key(dir),
-        name: String::new(),
-        opens: 0,
+    let k = (key(dir), String::from(name), key(n));
+    let mut t = DENTRIES.lock();
+    if let Some(d) = t.get(&k).and_then(Weak::upgrade) {
+        return Some(d);
+    }
+    let d = Arc::new(Dentry {
+        at: SpinLock::new(k.clone()),
     });
-    e.dir = key(dir);
-    e.name = name.into();
-    e.opens += 1;
-    true
+    t.insert(k, Arc::downgrade(&d));
+    Some(d)
 }
 
-pub fn forget(n: &dyn Node) {
-    let k = key(n);
-    let mut t = NAMES.lock();
-    if let Some(e) = t.get_mut(&k) {
-        e.opens -= 1;
-        if e.opens == 0 {
+/// An open file's reference to `d` is going away.
+pub fn release(d: Arc<Dentry>) {
+    let mut t = DENTRIES.lock();
+    if Arc::strong_count(&d) == 1 {
+        let k = d.at.lock().clone();
+        if t.get(&k)
+            .is_some_and(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(&d)))
+        {
             t.remove(&k);
         }
     }
 }
 
-/// Entry for `n` moved to `dir/name` (rename).
-pub fn moved(n: &dyn Node, dir: &dyn Node, name: &str) {
-    if let Some(e) = NAMES.lock().get_mut(&key(n)) {
-        e.dir = key(dir);
-        e.name = name.into();
+/// Entry `odir/oname` (inode `n`) was renamed to `ndir/nname`.
+pub fn moved(n: &dyn Node, odir: &dyn Node, oname: &str, ndir: &dyn Node, nname: &str) {
+    let ok = (key(odir), String::from(oname), key(n));
+    let mut t = DENTRIES.lock();
+    if let Some(d) = t.remove(&ok).and_then(|w| w.upgrade()) {
+        let nk = (key(ndir), String::from(nname), key(n));
+        *d.at.lock() = nk.clone();
+        t.insert(nk, Arc::downgrade(&d));
     }
 }
 
-/// Event on an open file: its own watches and its directory's.
-pub fn file_event(n: &dyn Node, mask: u32) {
+/// Event on an open file: its own watches and those of the directory it
+/// was opened through (wherever that entry has moved since).
+pub fn file_event(f: &crate::fd::File, mask: u32) {
     if !active() {
         return;
     }
+    let n = &*f.node;
     let d = isdir(n);
     deliver(key(n), mask | d, 0, "");
-    let parent = NAMES.lock().get(&key(n)).map(|e| (e.dir, e.name.clone()));
-    if let Some((dir, name)) = parent {
+    let entry = f.dentry.lock().as_ref().map(|e| e.at.lock().clone());
+    if let Some((dir, name, _)) = entry {
         deliver(dir, mask | d, 0, &name);
     }
 }

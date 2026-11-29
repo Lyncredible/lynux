@@ -36,8 +36,8 @@ pub struct File {
     pub path: String,
     /// Directory iteration cursor: last name returned by getdents.
     pub dir_cursor: SpinLock<Option<String>>,
-    /// Recorded in inotify's name table (`inotify::opened`).
-    pub named: core::sync::atomic::AtomicBool,
+    /// Directory entry it was opened through (inotify).
+    pub dentry: SpinLock<Option<Arc<crate::inotify::Dentry>>>,
 }
 
 impl Drop for File {
@@ -50,10 +50,10 @@ impl Drop for File {
                 } else {
                     IN_CLOSE_NOWRITE
                 };
-                file_event(&*self.node, m);
+                file_event(self, m);
             }
-            if *self.named.get_mut() {
-                forget(&*self.node);
+            if let Some(d) = self.dentry.get_mut().take() {
+                release(d);
             }
             // Last reference to an unlinked inode (O_PATH ones included).
             if self.node.stat().nlink == 0 && Arc::strong_count(&self.node) == 1 {
@@ -72,7 +72,7 @@ impl File {
             flags: AtomicU32::new(flags & !O_CLOEXEC),
             path,
             dir_cursor: SpinLock::new(None),
-            named: core::sync::atomic::AtomicBool::new(false),
+            dentry: SpinLock::new(None),
         })
     }
     pub fn flags(&self) -> u32 {

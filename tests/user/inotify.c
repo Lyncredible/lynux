@@ -218,6 +218,38 @@ int main(void) {
     NOT(wd, IN_MODIFY, "ren");
     NOT(wd, IN_CLOSE_WRITE, "ren");
 
+    // Hard links in two watched directories: each descriptor reports
+    // through its own entry, and renaming one alias moves only that one.
+    mkdir("h1", 0755);
+    mkdir("h2", 0755);
+    close(open("h1/x", O_CREAT | O_WRONLY, 0644));
+    CHECK(link("h1/x", "h2/y") == 0);
+    int w1 = inotify_add_watch(fd, "h1", IN_MODIFY | IN_CLOSE_WRITE);
+    int w2 = inotify_add_watch(fd, "h2", IN_MODIFY | IN_CLOSE_WRITE);
+    int fx = open("h1/x", O_WRONLY), fy = open("h2/y", O_WRONLY);
+    drain(fd);
+    CHECK(write(fx, "1", 1) == 1);
+    drain(fd);
+    HAS(w1, IN_MODIFY, "x");
+    NOT(w2, IN_MODIFY, "y");
+    CHECK(write(fy, "2", 1) == 1);
+    drain(fd);
+    HAS(w2, IN_MODIFY, "y");
+    NOT(w1, IN_MODIFY, "x");
+    CHECK(rename("h2/y", "h2/z") == 0);
+    drain(fd);
+    CHECK(write(fx, "3", 1) == 1);
+    CHECK(write(fy, "4", 1) == 1);
+    drain(fd);
+    HAS(w1, IN_MODIFY, "x");
+    HAS(w2, IN_MODIFY, "z");
+    NOT(w2, IN_MODIFY, "y");
+    close(fx);
+    close(fy);
+    drain(fd);
+    HAS(w1, IN_CLOSE_WRITE, "x");
+    HAS(w2, IN_CLOSE_WRITE, "z");
+
     // Read variants: pread, readv, preadv, sendfile (ACCESS in, MODIFY out).
     t = open("rd", O_CREAT | O_RDWR, 0644);
     CHECK(write(t, "abcdef", 6) == 6);

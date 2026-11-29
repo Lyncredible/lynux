@@ -16,7 +16,8 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] inotify (253-255, 294): watches keyed by (dev, ino); events from VFS
   syscalls (open/close/read/write/truncate, create/unlink/rename/link,
   chmod/chown/utimes/xattr) to the inode and, with the name, to its parent
-  directory (found from the open path). Rename cookies, ONESHOT, MASK_ADD,
+  directory: the resolved entry, or for descriptors the entry they were
+  opened through (shared per (dir, name, inode), moved by rename). Rename cookies, ONESHOT, MASK_ADD,
   MASK_CREATE, ONLYDIR, DONT_FOLLOW, event merging, queue overflow,
   FIONREAD. IN_DELETE_SELF + IN_IGNORED once the last link and descriptor
   are gone. Not reported: mmap writes, IN_UNMOUNT.
