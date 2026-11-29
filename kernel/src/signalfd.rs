@@ -82,7 +82,7 @@ impl Node for SignalFd {
         let first = if nb {
             self.take().ok_or(EAGAIN)?
         } else {
-            match wait_event(&[], None, false, || {
+            match wait_event(&[], None, true, || {
                 if let Some(s) = self.take() {
                     return Some(Ok(s));
                 }

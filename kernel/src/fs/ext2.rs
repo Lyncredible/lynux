@@ -170,6 +170,37 @@ fn now() -> u32 {
     Timespec::now().sec as u32
 }
 
+/// Offset of the nanosecond field for timestamp `off`, if the inode has one
+/// (large inodes: `(nsec << 2) | epoch bits`).
+fn time_extra(r: &[u8], off: usize) -> Option<usize> {
+    let x = match off {
+        I_CTIME => 132,
+        I_MTIME => 136,
+        I_ATIME => 140,
+        _ => return None,
+    };
+    (r.len() >= x + 4 && 128 + g16(r, I_EXTRA_ISIZE) as usize >= x + 4).then_some(x)
+}
+
+fn put_time(r: &mut [u8], off: usize, ts: Timespec) {
+    p32(r, off, ts.sec as u32);
+    if let Some(x) = time_extra(r, off) {
+        let epoch = ((ts.sec - (ts.sec as i32 as i64)) >> 32) as u32 & 3;
+        p32(r, x, (ts.nsec as u32) << 2 | epoch);
+    }
+}
+
+fn get_time(r: &[u8], off: usize) -> Timespec {
+    let mut sec = g32(r, off) as i32 as i64;
+    let mut nsec = 0;
+    if let Some(x) = time_extra(r, off) {
+        let e = g32(r, x);
+        sec += ((e & 3) as i64) << 32;
+        nsec = (e >> 2) as i64;
+    }
+    Timespec { sec, nsec }
+}
+
 fn ftype(k: Kind) -> u8 {
     match k {
         Kind::File => 1,
@@ -414,18 +445,17 @@ impl Ext {
         let r = self.raw(ino)?;
         let v = (g16(r, I_LINKS) as i32 + d).max(0) as u16;
         p16(r, I_LINKS, v);
-        let t = now();
-        p32(r, I_CTIME, t);
+        put_time(r, I_CTIME, Timespec::now());
         Ok(())
     }
     fn touch(&mut self, ino: u32, m: bool, c: bool) -> KResult<()> {
-        let t = now();
+        let t = Timespec::now();
         let r = self.raw(ino)?;
         if m {
-            p32(r, I_MTIME, t);
+            put_time(r, I_MTIME, t);
         }
         if c {
-            p32(r, I_CTIME, t);
+            put_time(r, I_CTIME, t);
         }
         Ok(())
     }
@@ -689,8 +719,7 @@ impl Ext {
                 self.sb_dirty = true;
             }
         }
-        let t = now();
-        p32(self.raw(ino)?, I_CTIME, t);
+        put_time(self.raw(ino)?, I_CTIME, Timespec::now());
         self.iwrite(ino)
     }
 
@@ -1236,7 +1265,7 @@ impl Ext {
     ) -> KResult<u32> {
         let ino = self.alloc_inode(kind == Kind::Dir, parent)?;
         let mut raw = vec![0u8; self.isz];
-        let t = now();
+        let t = Timespec::now();
         p16(
             &mut raw,
             I_MODE,
@@ -1246,11 +1275,11 @@ impl Ext {
         p16(&mut raw, I_UID_HIGH, (uid >> 16) as u16);
         p16(&mut raw, I_GID, gid as u16);
         p16(&mut raw, I_GID_HIGH, (gid >> 16) as u16);
-        p32(&mut raw, I_ATIME, t);
-        p32(&mut raw, I_CTIME, t);
-        p32(&mut raw, I_MTIME, t);
         if self.isz >= 160 {
             p16(&mut raw, I_EXTRA_ISIZE, 32);
+        }
+        for o in [I_ATIME, I_CTIME, I_MTIME] {
+            put_time(&mut raw, o, t);
         }
         // A reused inode keeps its generation incremented, as Linux does.
         let old = self.iread_disk(ino)?;
@@ -1744,10 +1773,7 @@ impl Node for Inode {
         } else {
             0
         };
-        let ts = |o: usize| Timespec {
-            sec: g32(&r, o) as i64,
-            nsec: 0,
-        };
+        let ts = |o: usize| get_time(&r, o);
         Stat {
             dev: self.fs.dev,
             ino: self.ino as u64,
@@ -2204,10 +2230,10 @@ impl Node for Inode {
         }
         let r = e.raw(self.ino)?;
         if let Some(a) = atime {
-            p32(r, I_ATIME, a.sec as u32);
+            put_time(r, I_ATIME, a);
         }
         if let Some(m) = mtime {
-            p32(r, I_MTIME, m.sec as u32);
+            put_time(r, I_MTIME, m);
         }
         e.touch(self.ino, false, true)?;
         e.iwrite(self.ino)

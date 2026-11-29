@@ -259,6 +259,7 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::mm::paging::write_cr3(img.mm.root());
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
+    crate::task::itimer::exec(&me.process);
     {
         let mut s = me.process.sig.lock();
         for a in s.actions.iter_mut() {

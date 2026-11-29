@@ -117,7 +117,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
         Some(sig)
     };
     // Temporarily unblock nothing: signals in `want` are normally blocked.
-    let r = wait_event(&[], deadline, false, || {
+    let r = wait_event(&[], deadline, true, || {
         if let Some(s) = take() {
             return Some(Ok(s));
         }
@@ -134,7 +134,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
     };
     if info != 0 {
         let mut b = [0u8; 128];
-        b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        crate::task::signal::fill_siginfo(&t.process, sig, &mut b);
         uaccess::write_bytes(info, &b)?;
     }
     Ok(sig as u64)

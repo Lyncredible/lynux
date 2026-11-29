@@ -14,9 +14,16 @@ basic)
     seq 1 100000 > /mnt/persist/big
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
+    touch -d '2020-01-02 03:04:05.123456789' /mnt/persist/ts
   else
     (cd /mnt/persist && md5sum -c sums) || fail sums
     /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
+    # Nanosecond timestamps persist on large-inode volumes (mkfs default 256 bytes).
+    case $(stat -c %y /mnt/persist/ts) in
+      "2020-01-02 03:04:05.123456789"*) ;;
+      *.000000000*) [ "$(dumpe2fs -h /dev/vda 2>/dev/null | grep 'Inode size' | grep -o '[0-9]*$')" = 128 ] || fail ts-nsec ;;
+      *) fail ts "$(stat -c %y /mnt/persist/ts)" ;;
+    esac
     [ "$(cat /mnt/names/b)" = AAA ] || fail names
     [ -L /mnt/names/sl ] || fail symlink
     echo again >> /mnt/persist/small

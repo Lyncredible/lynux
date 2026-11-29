@@ -10,6 +10,7 @@ def register(test):
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
+    test("timer", "init=/tests/timer", ["TEST PASS timer"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
@@ -90,3 +91,7 @@ def register(test):
          initrd=X, needs=X, timeout=120)
     test("strace", "init=/bin/sh -- /tests/strace.sh", ["TEST PASS strace"], initrd=X, needs=X, timeout=120)
     test("proctools", "init=/bin/sh -- /tests/proctools.sh", ["TEST PASS proctools"], initrd=X, needs=X, timeout=120)
+    test("fullscreen", "init=/bin/sh -- /tests/fullscreen.sh", ["vim ok", "nano ok", "less ok", "htop ok", "TEST PASS fullscreen"],
+         initrd=X, needs=X, timeout=120)
+    test("devflow", "init=/bin/sh -- /tests/devflow.sh", ["git+make ok", "python unittest ok", "TEST PASS devflow"],
+         initrd=X, needs=X, timeout=240, disks=[(256, "mkfs.ext3 -q -F $IMG", FSCK)])

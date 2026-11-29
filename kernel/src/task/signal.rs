@@ -138,12 +138,13 @@ pub fn send_process(p: &Arc<Process>, sig: u32) {
     super::wait::poll_wake();
     // Wake a thread that can take it.
     let threads = p.threads.lock().clone();
-    let target = threads
+    match threads
         .iter()
         .find(|t| t.inner.lock().sigmask & bit(sig) == 0)
-        .or(threads.first());
-    if let Some(t) = target {
-        kick(t, sig);
+    {
+        Some(t) => kick(t, sig),
+        // Blocked everywhere: any thread may be waiting for it (sigwait).
+        None => threads.iter().for_each(|t| kick(t, sig)),
     }
 }
 
@@ -159,6 +160,25 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
     t.inner.lock().pending |= bit(sig);
     super::wait::poll_wake();
     kick(t, sig);
+}
+
+/// Fill a 128-byte siginfo_t for `sig` being delivered (SIGCHLD and timer
+/// details; SI_USER otherwise).
+pub fn fill_siginfo(p: &Process, sig: u32, b: &mut [u8]) {
+    b[..128].fill(0);
+    b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    if sig == SIGCHLD {
+        if let Some((code, pid, status)) = sigchld_info(p) {
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[16..20].copy_from_slice(&pid.to_le_bytes());
+            b[24..28].copy_from_slice(&status.to_le_bytes());
+        }
+    } else if let Some((id, overrun, value)) = super::itimer::take_info(p, sig) {
+        b[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // SI_TIMER
+        b[16..20].copy_from_slice(&id.to_le_bytes());
+        b[20..24].copy_from_slice(&overrun.to_le_bytes());
+        b[24..32].copy_from_slice(&value.to_le_bytes());
+    }
 }
 
 fn kick(t: &Arc<Task>, sig: u32) {
@@ -399,16 +419,11 @@ fn setup_frame(t: &Task, tf: &mut TrapFrame, sig: u32, act: &SigAction) -> KResu
     put(&mut buf, MCTX_OFF + 176, 0);
     put(&mut buf, MCTX_OFF + 184, fp);
     put(&mut buf, MASK_OFF, mask);
-    // siginfo: signo, errno, code
-    buf[INFO_OFF as usize..INFO_OFF as usize + 4].copy_from_slice(&(sig as i32).to_le_bytes());
-    if sig == SIGCHLD {
-        if let Some((code, pid, status)) = sigchld_info(&t.process) {
-            let i = INFO_OFF as usize;
-            buf[i + 8..i + 12].copy_from_slice(&code.to_le_bytes());
-            buf[i + 16..i + 20].copy_from_slice(&pid.to_le_bytes());
-            buf[i + 24..i + 28].copy_from_slice(&status.to_le_bytes());
-        }
-    }
+    fill_siginfo(
+        &t.process,
+        sig,
+        &mut buf[INFO_OFF as usize..INFO_OFF as usize + 128],
+    );
     uaccess::write_bytes(frame, &buf)?;
     {
         let mut i = t.inner.lock();

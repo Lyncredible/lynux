@@ -199,3 +199,100 @@ pub fn sys_getitimer(which: i32, cur: u64) -> KResult<u64> {
     )?;
     Ok(0)
 }
+
+// ---- POSIX timers ----
+const SIGEV_SIGNAL: i32 = 0;
+const SIGEV_NONE: i32 = 1;
+const SIGEV_THREAD_ID: i32 = 4;
+const TIMER_ABSTIME: i32 = 1;
+
+fn timer_clock(clock: i32) -> KResult<i32> {
+    match clock {
+        0 | 1 | 7 | 8 | 9 | 11 => Ok(clock),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
+    timer_clock(clock)?;
+    let t = current();
+    let p = &t.process;
+    let (signo, thread, value) = if sevp == 0 {
+        (crate::task::signal::SIGALRM, None, None)
+    } else {
+        let b: [u8; 20] = uaccess::read(sevp)?;
+        let value = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let signo = i32::from_le_bytes(b[8..12].try_into().unwrap());
+        let notify = i32::from_le_bytes(b[12..16].try_into().unwrap());
+        let tid = i32::from_le_bytes(b[16..20].try_into().unwrap());
+        if notify != SIGEV_NONE && !(1..=64).contains(&signo) {
+            return Err(EINVAL);
+        }
+        match notify {
+            SIGEV_NONE => (0, None, Some(value)),
+            SIGEV_SIGNAL => (signo as u32, None, Some(value)),
+            n if n == SIGEV_THREAD_ID | SIGEV_SIGNAL || n == SIGEV_THREAD_ID => {
+                let th = crate::task::find_task(tid as u32)
+                    .filter(|x| alloc::sync::Arc::ptr_eq(&x.process, p))
+                    .ok_or(EINVAL)?;
+                (signo as u32, Some(th), Some(value))
+            }
+            _ => return Err(EINVAL),
+        }
+    };
+    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value);
+    if let Err(e) = uaccess::write::<i32>(idp, id) {
+        crate::task::itimer::delete(p, id);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+fn its_ns(b: [i64; 2]) -> KResult<u64> {
+    if b[0] < 0 || !(0..1_000_000_000).contains(&b[1]) {
+        return Err(EINVAL);
+    }
+    Ok(b[0] as u64 * 1_000_000_000 + b[1] as u64)
+}
+
+fn its_write(addr: u64, (value, interval): (u64, u64)) -> KResult<()> {
+    let s = |n: u64| [(n / 1_000_000_000) as i64, (n % 1_000_000_000) as i64];
+    let (i, v) = (s(interval), s(value));
+    uaccess::write::<[i64; 4]>(addr, [i[0], i[1], v[0], v[1]])
+}
+
+pub fn sys_timer_settime(id: i32, flags: i32, new: u64, old: u64) -> KResult<u64> {
+    let p = &current().process;
+    let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
+    let interval = its_ns([is, ins])?;
+    let mut value = its_ns([vs, vns])?;
+    if flags & TIMER_ABSTIME != 0 && value != 0 {
+        let clock = crate::task::itimer::clock(p, id).ok_or(EINVAL)?;
+        value = value.saturating_sub(clock_ns(clock)?).max(1);
+    }
+    let prev = crate::task::itimer::settime(p, id, value, interval).ok_or(EINVAL)?;
+    if old != 0 {
+        its_write(old, prev)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_timer_gettime(id: i32, cur: u64) -> KResult<u64> {
+    let v = crate::task::itimer::gettime(&current().process, id).ok_or(EINVAL)?;
+    its_write(cur, v)?;
+    Ok(0)
+}
+
+pub fn sys_timer_getoverrun(id: i32) -> KResult<u64> {
+    crate::task::itimer::overrun(&current().process, id)
+        .map(|n| n.min(i32::MAX as u32) as u64)
+        .ok_or(EINVAL)
+}
+
+pub fn sys_timer_delete(id: i32) -> KResult<u64> {
+    if crate::task::itimer::delete(&current().process, id) {
+        Ok(0)
+    } else {
+        Err(EINVAL)
+    }
+}
