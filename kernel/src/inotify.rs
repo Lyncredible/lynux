@@ -339,6 +339,15 @@ pub fn release(d: Arc<Dentry>) {
     }
 }
 
+/// Entry `dir/name` (inode `n`) was removed (unlink, or replaced by a
+/// rename): later opens of a new entry with that name get a fresh one;
+/// descriptors already holding it keep it.
+pub fn unhash(dir: &dyn Node, name: &str, n: &dyn Node) {
+    DENTRIES
+        .lock()
+        .remove(&(key(dir), String::from(name), key(n)));
+}
+
 /// Entry `odir/oname` (inode `n`) was renamed to `ndir/nname`.
 pub fn moved(n: &dyn Node, odir: &dyn Node, oname: &str, ndir: &dyn Node, nname: &str) {
     let ok = (key(odir), String::from(oname), key(n));

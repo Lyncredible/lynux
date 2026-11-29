@@ -250,6 +250,40 @@ int main(void) {
     HAS(w1, IN_CLOSE_WRITE, "x");
     HAS(w2, IN_CLOSE_WRITE, "z");
 
+    // rename between two names of one inode: a no-op, with no events.
+    close(open("s1", O_CREAT | O_WRONLY, 0644));
+    CHECK(link("s1", "s2") == 0);
+    int fs1 = open("s1", O_WRONLY);
+    drain(fd);
+    CHECK(rename("s1", "s2") == 0);
+    CHECK(access("s1", F_OK) == 0 && access("s2", F_OK) == 0);
+    drain(fd);
+    NOT(wd, IN_MOVED_FROM, "s1");
+    NOT(wd, IN_MOVED_TO, "s2");
+    CHECK(write(fs1, "s", 1) == 1);
+    drain(fd);
+    HAS(wd, IN_MODIFY, "s1");
+    NOT(wd, IN_MODIFY, "s2");
+    close(fs1);
+
+    // Unlink, then link the inode back under the same name: a new open gets
+    // a new entry; renaming it doesn't move the old descriptor's.
+    close(open("u1", O_CREAT | O_WRONLY, 0644));
+    int fu_old = open("u1", O_WRONLY);
+    CHECK(link("u1", "keep") == 0 && unlink("u1") == 0 && link("keep", "u1") == 0);
+    int fu_new = open("u1", O_WRONLY);
+    CHECK(rename("u1", "u2") == 0);
+    drain(fd);
+    CHECK(write(fu_new, "n", 1) == 1);
+    drain(fd);
+    HAS(wd, IN_MODIFY, "u2");
+    CHECK(write(fu_old, "o", 1) == 1);
+    drain(fd);
+    HAS(wd, IN_MODIFY, "u1");
+    NOT(wd, IN_MODIFY, "u2");
+    close(fu_old);
+    close(fu_new);
+
     // Read variants: pread, readv, preadv, sendfile (ACCESS in, MODIFY out).
     t = open("rd", O_CREAT | O_RDWR, 0644);
     CHECK(write(t, "abcdef", 6) == 6);

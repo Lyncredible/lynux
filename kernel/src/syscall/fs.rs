@@ -321,7 +321,7 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
 /// inotify IN_MODIFY / IN_ACCESS after data I/O on a regular file.
 fn io_event(f: &File, r: &KResult<u64>, mask: u32) {
     if matches!(r, Ok(n) if *n > 0) && f.node.kind() == Kind::File {
-        crate::inotify::file_event(&f, mask);
+        crate::inotify::file_event(f, mask);
     }
 }
 
@@ -695,6 +695,7 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
     let child = dir.lookup(&name).ok();
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     if let Some(c) = child {
+        crate::inotify::unhash(&*dir, &name, &*c);
         crate::inotify::dir_event(&*dir, &name, Some(&*c), crate::inotify::IN_DELETE, 0);
         crate::inotify::unlinked(&c, 1);
     }
@@ -712,17 +713,25 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
         return Err(EEXIST); // RENAME_NOREPLACE
     }
     let node = odir.lookup(&oname)?;
-    let replaced = ndir.lookup(&nname).ok().filter(|r| !same_node(r, &node));
+    let target = ndir.lookup(&nname).ok();
     odir.rename(&oname, &ndir, &nname)?;
+    // Both names already refer to the same inode: a successful no-op, with
+    // no events and no entry changes (as Linux).
+    if target.as_ref().is_some_and(|t| same_node(t, &node)) {
+        return Ok(0);
+    }
     {
         use crate::inotify::*;
+        if let Some(t) = &target {
+            unhash(&*ndir, &nname, &**t);
+        }
         let c = cookie();
         moved(&*node, &*odir, &oname, &*ndir, &nname);
         dir_event(&*odir, &oname, Some(&*node), IN_MOVED_FROM, c);
         dir_event(&*ndir, &nname, Some(&*node), IN_MOVED_TO, c);
         self_event(&*node, IN_MOVE_SELF);
-        if let Some(r) = replaced {
-            unlinked(&r, 1);
+        if let Some(t) = target {
+            unlinked(&t, 1);
         }
     }
     Ok(0)
