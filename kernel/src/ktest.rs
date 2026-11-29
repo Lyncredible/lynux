@@ -34,6 +34,18 @@ fn mm() {
         assert_eq!(m.len(), 10_000);
         let big = alloc::vec![7u8; 8 << 20];
         assert_eq!(big[(8 << 20) - 1], 7);
+        // Over-aligned layouts must honor their alignment.
+        for align in [8192usize, 1 << 16, 1 << 21] {
+            let l = core::alloc::Layout::from_size_align(100, align).unwrap();
+            let p = unsafe { alloc::alloc::alloc(l) };
+            assert!(
+                !p.is_null() && (p as usize).is_multiple_of(align),
+                "misaligned {:p} for {}",
+                p,
+                align
+            );
+            unsafe { alloc::alloc::dealloc(p, l) };
+        }
     }
     // Page mapping in a fresh address space.
     let root = paging::new_root().unwrap();

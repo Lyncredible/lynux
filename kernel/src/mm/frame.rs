@@ -113,28 +113,18 @@ impl FrameAlloc {
         }
         None
     }
-    fn alloc_contig(&mut self, n: usize) -> Option<usize> {
-        let mut run = 0;
-        let mut f = 256; // skip low memory
-        while f < self.nframes {
-            if self.bitmap[f / 64] == !0 && f % 64 == 0 {
-                run = 0;
-                f += 64;
-                continue;
+    /// `n` contiguous frames starting at a multiple of `align` frames.
+    fn alloc_contig(&mut self, n: usize, align: usize) -> Option<usize> {
+        let mut start = 256usize.next_multiple_of(align); // skip low memory
+        'search: while start + n <= self.nframes {
+            if let Some(f) = (start..start + n).find(|&f| self.is_used(f)) {
+                start = (f + 1).next_multiple_of(align);
+                continue 'search;
             }
-            if self.is_used(f) {
-                run = 0;
-            } else {
-                run += 1;
-                if run == n {
-                    let start = f + 1 - n;
-                    for g in start..=f {
-                        self.set_used(g);
-                    }
-                    return Some(start);
-                }
+            for f in start..start + n {
+                self.set_used(f);
             }
-            f += 1;
+            return Some(start);
         }
         None
     }
@@ -153,11 +143,12 @@ pub fn alloc() -> Option<u64> {
     Some(p)
 }
 
-/// Allocate `n` contiguous frames (not zeroed, refcount 1 each).
-pub fn alloc_contig(n: usize) -> Option<u64> {
+/// Allocate `n` contiguous frames aligned to `align` bytes (power of two,
+/// at least a page). Not zeroed; refcount 1 each.
+pub fn alloc_contig(n: usize, align: usize) -> Option<u64> {
     let mut g = FA.lock();
     let fa = g.as_mut().unwrap();
-    let f = fa.alloc_contig(n)?;
+    let f = fa.alloc_contig(n, (align / PAGE_SIZE).max(1))?;
     for g in f..f + n {
         fa.refcnt[g] = 1;
     }
