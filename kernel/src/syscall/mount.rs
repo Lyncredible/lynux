@@ -24,26 +24,33 @@ fn opt_str(p: u64) -> KResult<String> {
     }
 }
 
-fn admin() -> KResult<()> {
-    if crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN) {
-        Ok(())
+/// CAP_SYS_ADMIN in the user namespace owning the caller's mount
+/// namespace; returns whether that is the initial one.
+fn admin() -> KResult<bool> {
+    let owner = path::mnt_ns().owner.clone();
+    if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
+        Ok(owner.is_init())
     } else {
         Err(EPERM)
     }
 }
 
 pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> KResult<u64> {
-    admin()?;
+    let init = admin()?;
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let ro = flags & MS_RDONLY != 0;
     if flags & MS_REMOUNT != 0 {
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
         if let Some(fs) = ext2::fs_of(&t.node) {
+            // The superblock belongs to the initial user namespace.
+            if !init {
+                return Err(EPERM);
+            }
             fs.remount(ro)?;
         }
         if flags & MS_BIND == 0 || info.fstype != "none" {
-            path::set_mount_ro(&t.node, ro);
+            path::set_mount_ro(&t.node, ro)?;
         }
         return Ok(0);
     }
@@ -74,6 +81,12 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         return Ok(0);
     }
     let ty = opt_str(fstype)?;
+    // A user namespace may mount only filesystems without a backing device
+    // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
+    // owner, which is always the initial user namespace here.
+    if !init && !matches!(ty.as_str(), "tmpfs" | "devpts") {
+        return Err(EPERM);
+    }
     let (root, dev): (Arc<dyn Node>, u64) = match ty.as_str() {
         "ext2" | "ext3" | "ext4" => {
             let s = lookup_at(AT_FDCWD, &spath, true)?;
@@ -92,6 +105,11 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         }
         "tmpfs" => {
             let r = crate::fs::tmpfs::TmpNode::new_root();
+            // Owned by the mounter (Linux shmem: current fsuid/fsgid).
+            let (u, g, _) = crate::fs::perm::fs_ids();
+            if u != 0 || g != 0 {
+                r.set_owner(Some(u), Some(g))?;
+            }
             let dev = r.stat().dev;
             (r, dev)
         }

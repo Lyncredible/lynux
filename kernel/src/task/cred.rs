@@ -1,9 +1,13 @@
 //! Process credentials: real/effective/saved/filesystem uid and gid with
 //! the Linux set*id rules, and capability sets (effective, permitted,
 //! inheritable, bounding) that follow uid transitions and exec as Linux
-//! does without file capabilities. Privilege checks test capabilities.
+//! does without file capabilities. Privilege checks test capabilities,
+//! scoped by user namespace: ids are kernel ids, and "root" is the kernel
+//! uid that the process's user namespace maps 0 to.
 use super::Process;
 use crate::errno::*;
+use crate::userns::UserNs;
+use alloc::sync::Arc;
 
 pub const CAP_CHOWN: u32 = 0;
 pub const CAP_DAC_OVERRIDE: u32 = 1;
@@ -76,29 +80,85 @@ impl Cred {
     }
 }
 
-/// Whether the current process has `cap` (the kernel itself always does).
+/// The caller's credentials and user namespace.
+pub fn current_cred() -> (Cred, Arc<UserNs>) {
+    let p = &super::current().process;
+    let ns = p.ns.lock().user.clone();
+    (*p.cred.lock(), ns)
+}
+
+/// Whether `c`, living in `cns`, has `cap` in namespace `ns` (Linux
+/// cap_capable): it holds the capability and `cns` is `ns` or an ancestor,
+/// or it owns a namespace between them (the creator of a namespace has
+/// every capability in it).
+pub fn cred_ns_capable(c: &Cred, cns: &UserNs, ns: &UserNs, cap: u32) -> bool {
+    let mut n = ns;
+    loop {
+        if core::ptr::eq(n, cns) {
+            return c.capable(cap);
+        }
+        if n.level <= cns.level {
+            return false;
+        }
+        let Some(p) = n.parent.as_deref() else {
+            return false;
+        };
+        if core::ptr::eq(p, cns) && c.euid == n.owner {
+            return true;
+        }
+        n = p;
+    }
+}
+
+/// Whether the current process has `cap` in user namespace `ns` (the
+/// kernel itself always does).
+pub fn ns_capable(ns: &UserNs, cap: u32) -> bool {
+    if !super::has_current() {
+        return true;
+    }
+    let (c, cns) = current_cred();
+    cred_ns_capable(&c, &cns, ns, cap)
+}
+
+/// `cap` over the whole system: in the initial user namespace.
 pub fn capable(cap: u32) -> bool {
+    if !super::has_current() {
+        return true;
+    }
+    let (c, cns) = current_cred();
+    cns.is_init() && c.capable(cap)
+}
+
+/// `cap` in the caller's own user namespace (what it holds there).
+pub fn own_capable(cap: u32) -> bool {
     !super::has_current() || super::current().process.cred.lock().capable(cap)
 }
 
+/// Enter user namespace `ns` (unshare, clone, setns): every capability in
+/// it, none inheritable (Linux set_cred_user_ns).
+pub fn enter_ns(c: &mut Cred) {
+    (c.eff, c.prm, c.bset, c.inh) = (CAP_FULL, CAP_FULL, CAP_FULL, 0);
+    c.keepcaps = false;
+}
+
 /// Capability effects of a uid change (Linux cap_emulate_setxuid and the
-/// setfsuid fixup).
-fn fix_caps(old: &Cred, new: &mut Cred) {
-    let root = |c: &Cred| c.uid == 0 || c.euid == 0 || c.suid == 0;
-    if root(old) && !root(new) && !new.keepcaps {
+/// setfsuid fixup); `root` is the namespace's root uid.
+fn fix_caps(old: &Cred, new: &mut Cred, root: u32) {
+    let is_root = |c: &Cred| c.uid == root || c.euid == root || c.suid == root;
+    if is_root(old) && !is_root(new) && !new.keepcaps {
         new.prm = 0;
         new.eff = 0;
     }
-    if old.euid == 0 && new.euid != 0 {
+    if old.euid == root && new.euid != root {
         new.eff = 0;
     }
-    if old.euid != 0 && new.euid == 0 {
+    if old.euid != root && new.euid == root {
         new.eff = new.prm;
     }
-    if old.fsuid == 0 && new.fsuid != 0 {
+    if old.fsuid == root && new.fsuid != root {
         new.eff &= !CAP_FS_MASK;
     }
-    if old.fsuid != 0 && new.fsuid == 0 {
+    if old.fsuid != root && new.fsuid == root {
         new.eff |= new.prm & CAP_FS_MASK;
     }
 }
@@ -108,11 +168,12 @@ fn fix_caps(old: &Cred, new: &mut Cred) {
 /// permitted, effective if euid 0; anyone else ends up with none (and
 /// NO_NEW_PRIVS never adds). KEEPCAPS is reset.
 pub fn exec(p: &Process) {
+    let root = p.ns.lock().user.root();
     let mut c = p.cred.lock();
     // The saved and fs ids take the (final) effective ones.
     (c.suid, c.fsuid, c.sgid, c.fsgid) = (c.euid, c.euid, c.egid, c.egid);
     let old_prm = c.prm;
-    c.prm = if c.euid == 0 || c.uid == 0 {
+    c.prm = if c.euid == root || c.uid == root {
         c.bset | c.inh
     } else {
         0
@@ -121,7 +182,7 @@ pub fn exec(p: &Process) {
     if c.no_new_privs {
         c.prm &= old_prm;
     }
-    c.eff = if c.euid == 0 { c.prm } else { 0 };
+    c.eff = if c.euid == root { c.prm } else { 0 };
     c.keepcaps = false;
 }
 
@@ -153,11 +214,12 @@ pub fn modify<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResul
 /// edits a copy (or refuses); a change of effective or fs ids also makes
 /// the process non-dumpable (Linux commit_creds with suid_dumpable = 0).
 fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R> {
+    let root = p.ns.lock().user.root();
     let mut c = p.cred.lock();
     let mut new = *c;
     let r = f(&mut new)?;
     let old = *c;
-    fix_caps(&old, &mut new);
+    fix_caps(&old, &mut new, root);
     if (c.euid, c.egid, c.fsuid, c.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid) {
         p.dumpable
             .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -263,33 +325,43 @@ pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
 
 /// Whether `caller` may inspect or modify `target` (ptrace attach,
 /// process_vm_*, pidfd_getfd): Linux PTRACE_MODE_ATTACH_REALCREDS without
-/// an LSM. Same process, or privileged (CAP_SYS_PTRACE), or the caller's
-/// real ids match all of the target's ids, the target is dumpable and its
-/// permitted capabilities are a subset of the caller's.
+/// an LSM. Same process, or CAP_SYS_PTRACE in the target's user namespace,
+/// or the caller's real ids match all of the target's ids, the target is
+/// dumpable and, in the same user namespace, its permitted capabilities are
+/// a subset of the caller's.
 pub fn may_access(caller: &Process, target: &Process) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
     }
+    // One lock at a time (two processes may check each other).
+    let cns = caller.ns.lock().user.clone();
+    let tns = target.ns.lock().user.clone();
     let c = *caller.cred.lock();
-    if c.capable(CAP_SYS_PTRACE) {
+    if cred_ns_capable(&c, &cns, &tns, CAP_SYS_PTRACE) {
         return true;
     }
     let t = *target.cred.lock();
     let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
         && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
     // The target may not hold permitted capabilities the caller lacks.
-    ids && t.prm & !c.prm == 0 && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
+    ids && Arc::ptr_eq(&cns, &tns)
+        && t.prm & !c.prm == 0
+        && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `caller` may send `sig` to `target` (Linux kill_ok_by_cred):
-/// same process, privileged (CAP_KILL), the caller's real or effective uid
-/// matching the target's real or saved uid, or SIGCONT within a session.
+/// same process, CAP_KILL in the target's user namespace, the caller's
+/// real or effective uid matching the target's real or saved uid, or
+/// SIGCONT within a session.
 pub fn may_signal(caller: &Process, target: &Process, sig: u32) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
     }
+    // One lock at a time (two processes may check each other).
+    let cns = caller.ns.lock().user.clone();
+    let tns = target.ns.lock().user.clone();
     let c = *caller.cred.lock();
-    if c.capable(CAP_KILL) {
+    if cred_ns_capable(&c, &cns, &tns, CAP_KILL) {
         return true;
     }
     let t = *target.cred.lock();

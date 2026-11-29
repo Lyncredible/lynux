@@ -100,6 +100,83 @@ fn genf(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn No
     })
 }
 
+/// A writable control file (/proc/<pid>/uid_map, ...): reads generate the
+/// content, writes go to `put(offset, bytes)`. Owned by `owner()`.
+struct CtlFile {
+    ino: u64,
+    owner: Box<dyn Fn() -> (u32, u32) + Send + Sync>,
+    get: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
+    put: Box<dyn Fn(u64, &[u8]) -> KResult<usize> + Send + Sync>,
+}
+
+impl Node for CtlFile {
+    fn stat(&self) -> Stat {
+        let (uid, gid) = (self.owner)();
+        Stat {
+            uid,
+            gid,
+            ..stat_of(self.ino, S_IFREG | 0o644, 0)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(&(self.get)(), off, buf))
+    }
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        (self.put)(off, buf)
+    }
+    /// O_TRUNC is ignored, as on Linux.
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn no_pwrite(&self) -> bool {
+        true
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/<pid>/{uid_map,gid_map,setgroups} for `pid`'s user namespace.
+fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
+    let ns_of = move || {
+        task::find_process(pid)
+            .map(|p| p.ns.lock().user.clone())
+            .ok_or(ESRCH)
+    };
+    Arc::new(CtlFile {
+        ino,
+        // Owned by the process's effective ids, or by root while it is
+        // not dumpable (Linux task_dump_owner).
+        owner: Box::new(move || {
+            task::find_process(pid)
+                .filter(|p| p.dumpable.load(core::sync::atomic::Ordering::Relaxed))
+                .map(|p| {
+                    let c = *p.cred.lock();
+                    (c.euid, c.egid)
+                })
+                .unwrap_or((0, 0))
+        }),
+        get: Box::new(move || {
+            let Ok(ns) = ns_of() else {
+                return Vec::new();
+            };
+            match name {
+                "setgroups" => ns.show_setgroups().as_bytes().to_vec(),
+                _ => ns
+                    .show_map(name == "gid_map", &crate::userns::current())
+                    .into_bytes(),
+            }
+        }),
+        put: Box::new(move |off, buf| match name {
+            "setgroups" => ns_of()?.write_setgroups(off, buf),
+            _ => ns_of()?.write_map(name == "gid_map", off, buf),
+        }),
+    })
+}
+
 /// Symlink with computed target; optionally a magic link to an object.
 struct Link {
     ino: u64,
@@ -402,11 +479,14 @@ fn pid_status(p: &Arc<Process>) -> String {
         .unwrap_or(0);
     let (vsize, rss, _) = mem_of(p);
     let cr = *p.cred.lock();
+    // Ids as the reader's user namespace sees them.
+    let ns = crate::userns::current();
+    let (u, g) = (|v| ns.munge(v, false), |v| ns.munge(v, true));
     let groups = p
         .groups
         .lock()
         .iter()
-        .map(|g| format!("{} ", g))
+        .map(|&x| format!("{} ", g(x)))
         .collect::<String>();
     let peak = p
         .maxrss_kb
@@ -420,14 +500,14 @@ fn pid_status(p: &Arc<Process>) -> String {
         p.pid,
         p.parent().map(|x| x.pid).unwrap_or(0),
         tracer,
-        cr.uid,
-        cr.euid,
-        cr.suid,
-        cr.fsuid,
-        cr.gid,
-        cr.egid,
-        cr.sgid,
-        cr.fsgid,
+        u(cr.uid),
+        u(cr.euid),
+        u(cr.suid),
+        u(cr.fsuid),
+        g(cr.gid),
+        g(cr.egid),
+        g(cr.sgid),
+        g(cr.fsgid),
         groups,
         vsize / 1024,
         vsize / 1024,
@@ -477,7 +557,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 16] = [
+    const NAMES: [(&str, Kind); 19] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -494,6 +574,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("task", Kind::Dir),
         ("limits", Kind::File),
         ("ns", Kind::Dir),
+        ("uid_map", Kind::File),
+        ("gid_map", Kind::File),
+        ("setgroups", Kind::File),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -562,6 +645,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "mounts" => genf(ino, move || mounts(pid).into_bytes()),
                 "mountinfo" => genf(ino, move || mountinfo(pid).into_bytes()),
                 "ns" => ns_dir(pid),
+                "uid_map" => userns_file(pid, ino, "uid_map"),
+                "gid_map" => userns_file(pid, ino, "gid_map"),
+                "setgroups" => userns_file(pid, ino, "setgroups"),
                 "statm" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_statm(&p).into_bytes())

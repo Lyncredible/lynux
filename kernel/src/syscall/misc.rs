@@ -133,11 +133,15 @@ pub fn sys_getgroups(size: i32, list: u64) -> KResult<u64> {
     if (size as usize) < g.len() {
         return Err(EINVAL);
     }
+    let ns = crate::userns::current();
     for (i, v) in g.iter().enumerate() {
-        uaccess::write::<u32>(list + 4 * i as u64, *v)?;
+        uaccess::write::<u32>(list + 4 * i as u64, ns.munge(*v, true))?;
     }
     Ok(g.len() as u64)
 }
+
+// Credentials hold kernel ids; these syscalls take and return ids of the
+// caller's user namespace (unmapped ones read as the overflow id).
 
 pub fn sys_getresid(a: u64, b: u64, c: u64, gid: bool) -> KResult<u64> {
     let cr = *current().process.cred.lock();
@@ -146,8 +150,9 @@ pub fn sys_getresid(a: u64, b: u64, c: u64, gid: bool) -> KResult<u64> {
     } else {
         [cr.uid, cr.euid, cr.suid]
     };
+    let ns = crate::userns::current();
     for (p, v) in [a, b, c].into_iter().zip(ids) {
-        uaccess::write::<u32>(p, v)?;
+        uaccess::write::<u32>(p, ns.munge(v, gid))?;
     }
     Ok(0)
 }
@@ -155,36 +160,51 @@ pub fn sys_getresid(a: u64, b: u64, c: u64, gid: bool) -> KResult<u64> {
 /// getuid (102), getgid (104), geteuid (107), getegid (108).
 pub fn sys_getid(nr: u64) -> u64 {
     let c = *current().process.cred.lock();
-    (match nr {
-        102 => c.uid,
-        104 => c.gid,
-        107 => c.euid,
-        _ => c.egid,
-    }) as u64
+    let (v, gid) = match nr {
+        102 => (c.uid, false),
+        104 => (c.gid, true),
+        107 => (c.euid, false),
+        _ => (c.egid, true),
+    };
+    crate::userns::munge(v, gid) as u64
 }
 
+const KEEP: u32 = u32::MAX;
+
 pub fn sys_setid(v: u32, gid: bool) -> KResult<u64> {
-    crate::task::cred::setid(&current().process, v, gid)?;
+    let k = crate::userns::down(v, gid).ok_or(EINVAL)?;
+    crate::task::cred::setid(&current().process, k, gid)?;
     Ok(0)
 }
 
 pub fn sys_setreid(r: u32, e: u32, gid: bool) -> KResult<u64> {
+    let (r, e) = (
+        crate::userns::arg(r, gid, KEEP)?,
+        crate::userns::arg(e, gid, KEEP)?,
+    );
     crate::task::cred::setreid(&current().process, r, e, gid)?;
     Ok(0)
 }
 
 pub fn sys_setresid(r: u32, e: u32, s: u32, gid: bool) -> KResult<u64> {
+    let a = |v| crate::userns::arg(v, gid, KEEP);
+    let (r, e, s) = (a(r)?, a(e)?, a(s)?);
     crate::task::cred::setresid(&current().process, r, e, s, gid)?;
     Ok(0)
 }
 
+/// setfsuid/setfsgid: an unmapped id changes nothing; returns the old one.
 pub fn sys_setfsid(v: u32, gid: bool) -> KResult<u64> {
-    Ok(crate::task::cred::setfsid(&current().process, v, gid) as u64)
+    let k = crate::userns::down(v, gid).unwrap_or(KEEP);
+    let old = crate::task::cred::setfsid(&current().process, k, gid);
+    Ok(crate::userns::munge(old, gid) as u64)
 }
 
-/// setgroups: privileged; at most NGROUPS_MAX (65536) entries.
+/// setgroups: CAP_SETGID in the caller's user namespace, which must allow
+/// it (/proc/<pid>/setgroups); at most NGROUPS_MAX (65536) mapped groups.
 pub fn sys_setgroups(size: i32, list: u64) -> KResult<u64> {
-    if !crate::task::cred::capable(crate::task::cred::CAP_SETGID) {
+    let ns = crate::userns::current();
+    if !crate::task::cred::own_capable(crate::task::cred::CAP_SETGID) || !ns.may_setgroups() {
         return Err(EPERM);
     }
     if !(0..=65536).contains(&size) {
@@ -192,7 +212,8 @@ pub fn sys_setgroups(size: i32, list: u64) -> KResult<u64> {
     }
     let mut g = alloc::vec::Vec::with_capacity(size as usize);
     for i in 0..size as u64 {
-        g.push(uaccess::read::<u32>(list + 4 * i)?);
+        let v = uaccess::read::<u32>(list + 4 * i)?;
+        g.push(ns.down(v, true).ok_or(EINVAL)?);
     }
     g.sort_unstable();
     g.dedup();
@@ -297,7 +318,7 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
         27 => Ok(0), // PR_GET_SECUREBITS
         28 => {
             // PR_SET_SECUREBITS: only the default (none) is supported.
-            if !cred::capable(CAP_SETPCAP) {
+            if !cred::own_capable(CAP_SETPCAP) {
                 Err(EPERM)
             } else if a2 == 0 {
                 Ok(0)
@@ -382,7 +403,11 @@ fn prio_targets(
             all.filter(|p| p.pgid() == pg).collect()
         }
         2 => {
-            let uid = if who == 0 { me.cred.lock().uid } else { who };
+            let uid = if who == 0 {
+                me.cred.lock().uid
+            } else {
+                crate::userns::down(who, false).unwrap_or(crate::userns::INVALID)
+            };
             all.filter(|p| p.cred.lock().uid == uid).collect()
         }
         _ => return Err(EINVAL),
@@ -407,10 +432,12 @@ pub fn sys_getpriority(which: u32, who: u32) -> KResult<u64> {
 /// to match its real or effective uid, or CAP_SYS_NICE (Linux set_one_prio).
 fn may_renice(p: &crate::task::Process) -> KResult<()> {
     let me = &current().process;
-    if core::ptr::eq(me.as_ref(), p) || crate::task::cred::capable(CAP_SYS_NICE) {
+    let tns = p.ns.lock().user.clone();
+    if core::ptr::eq(me.as_ref(), p) || crate::task::cred::ns_capable(&tns, CAP_SYS_NICE) {
         return Ok(());
     }
-    let (c, t) = (*me.cred.lock(), *p.cred.lock());
+    let c = *me.cred.lock();
+    let t = *p.cred.lock();
     if c.euid == t.uid || c.euid == t.euid {
         Ok(())
     } else {

@@ -36,4 +36,28 @@ echo "sched ok"
 # An unprivileged user can't do any of it.
 if setpriv --reuid=1000 --regid=1000 --clear-groups unshare -u true 2>/dev/null; then exit 1; fi
 if setpriv --reuid=1000 --regid=1000 --clear-groups chrt -f 1 true 2>/dev/null; then exit 1; fi
+# ... except inside a user namespace of its own.
+U="setpriv --reuid=1000 --regid=1000 --clear-groups"
+mkdir -p /tmp/un && chown 1000:1000 /tmp/un
+[ "$($U unshare -r id -u)" = 0 ]
+[ "$($U unshare -r cat /proc/self/uid_map | tr -s ' ')" = " 0 1000 1" ]
+[ "$($U unshare --map-user=5 --map-group=6 sh -c 'echo $(id -u) $(id -g)')" = "5 6" ]
+[ "$($U unshare -ru sh -c 'hostname inner && hostname')" = inner ]
+[ "$(hostname)" != inner ]
+[ "$($U unshare -rm sh -c 'mount -t tmpfs none /tmp/un && touch /tmp/un/f && stat -c %u /tmp/un/f')" = 0 ]
+[ ! -e /tmp/un/f ]
+[ "$($U unshare -r stat -c %u /)" = 65534 ]
+if $U unshare -r touch /etc/userns 2>/dev/null; then exit 1; fi
+# nsenter -U into a held user namespace, as its owner.
+$U unshare -ru sh -c 'hostname uheld; exec sleep 30' &
+pid=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(cat /proc/$pid/comm 2>/dev/null)" = sleep ] && break
+    sleep 0.2
+done
+[ "$($U nsenter -t $pid -U -u --preserve-credentials hostname)" = uheld ]
+[ "$($U nsenter -t $pid -U --preserve-credentials id -u)" = 0 ]
+kill $pid
+wait $pid || true
+echo "userns ok"
 echo "TEST PASS ns-tools"

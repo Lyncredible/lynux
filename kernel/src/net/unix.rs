@@ -675,8 +675,8 @@ impl SocketOps for UnixSocket {
                     Conn::None => return Err(ENOTCONN),
                 };
                 let mut v = (c.pid as i32).to_le_bytes().to_vec();
-                v.extend_from_slice(&c.uid.to_le_bytes());
-                v.extend_from_slice(&c.gid.to_le_bytes());
+                v.extend_from_slice(&crate::userns::munge(c.uid, false).to_le_bytes());
+                v.extend_from_slice(&crate::userns::munge(c.gid, true).to_le_bytes());
                 v
             }
             (1, 20) => timeval_bytes(i.rcvtimeo),

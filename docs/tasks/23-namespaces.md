@@ -24,7 +24,35 @@ as on Linux.
   The scheduler stays round-robin for every policy.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
-  User, PID, network, cgroup and time namespaces exist only as the initial
-  ones (EINVAL to create). SCHED_DEADLINE is unsupported.
+  PID, network, cgroup and time namespaces exist only as the initial ones
+  (EINVAL to create). SCHED_DEADLINE is unsupported.
 
-Tests: `ns` (C), `ns-tools` (util-linux workload).
+## Part 2: user namespaces
+- [x] `userns.rs`: namespace tree (33 levels; ENOSPC beyond), owner ids,
+  uid/gid maps written once through `/proc/<pid>/{uid,gid}_map` (from the
+  namespace or its parent; unprivileged only the owner's own id, a gid
+  after `setgroups` "deny"; CAP_SET[UG]ID in the parent for more),
+  `/proc/<pid>/setgroups`. Map files are root-owned while their process
+  isn't dumpable, and refuse pwrite (ESPIPE), as Linux.
+- [x] Credentials hold kernel ids; syscalls translate (getuid & co, set*id
+  with EINVAL for unmapped ids, getgroups/setgroups, stat, chown, auxv,
+  SO_PEERCRED, SCM_CREDENTIALS, `/proc/<pid>/status`; unmapped reads as
+  65534).
+- [x] Capabilities are scoped: entering a namespace (unshare, clone, setns)
+  grants every capability in it; a namespace's creator has them all there.
+  Root for set*id/exec is the kernel uid mapped to 0. File overrides apply
+  only to files whose owner and group are mapped. Global operations (mknod
+  of devices, nice/RT, ext2, proc mounts) need the initial namespace.
+- [x] UTS/mount/IPC namespaces have an owning user namespace that governs
+  sethostname, mount/umount and setns. A user namespace may mount tmpfs
+  (owned by the mounter) and devpts. Mounts copied into a namespace owned
+  by another user namespace are locked: no umount (EINVAL), no clearing a
+  read-only flag (EPERM).
+- [x] Signals, ptrace access and renice check capabilities in the target's
+  user namespace.
+- Limits: no ambient capabilities or securebits; no idmapped mounts or
+  filesystem (superblock) user namespaces beyond tmpfs ownership.
+
+Tests: `ns`, `userns` (C; also pass as root on real Linux via
+`tools/linux-ref.sh`), `ns-tools` (util-linux workload including
+`unshare -r`, `--map-user`, `nsenter -U`).

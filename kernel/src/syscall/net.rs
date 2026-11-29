@@ -240,7 +240,10 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
         out.extend_from_slice(data);
         out.resize(out.len().next_multiple_of(8).min(room.max(out.len())), 0);
     };
-    if let Some(c) = anc.cred {
+    if let Some(mut c) = anc.cred {
+        // uid and gid as the receiver's user namespace sees them.
+        c[1] = crate::userns::munge(c[1], false);
+        c[2] = crate::userns::munge(c[2], true);
         if out.len() + 28 <= room {
             let mut d = Vec::new();
             for v in c {

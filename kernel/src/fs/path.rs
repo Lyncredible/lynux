@@ -20,12 +20,19 @@ struct Mount {
     point: Arc<dyn Node>,
     root: Arc<dyn Node>,
     info: MountInfo,
+    /// Inherited by a less privileged namespace (Linux MNT_LOCKED): it
+    /// can't be unmounted there, so nothing it covers is revealed.
+    locked: bool,
+    /// Read-only when locked: it can't be made writable (MNT_LOCK_READONLY).
+    lock_ro: bool,
 }
 
 /// A mount namespace: its own mount table (mounts are private; there is no
 /// propagation between namespaces). The root filesystem itself is global.
 pub struct MntNs {
     pub id: u64,
+    /// The user namespace whose CAP_SYS_ADMIN governs mounting here.
+    pub owner: Arc<crate::userns::UserNs>,
     mounts: SpinLock<Vec<Mount>>,
 }
 
@@ -34,9 +41,10 @@ static ALL_MNT: SpinLock<Vec<alloc::sync::Weak<MntNs>>> = SpinLock::new(Vec::new
 static INIT_MNT: SpinLock<Option<Arc<MntNs>>> = SpinLock::new(None);
 
 impl MntNs {
-    fn with(id: u64, mounts: Vec<Mount>) -> Arc<MntNs> {
+    fn with(id: u64, owner: Arc<crate::userns::UserNs>, mounts: Vec<Mount>) -> Arc<MntNs> {
         let ns = Arc::new(MntNs {
             id,
+            owner,
             mounts: SpinLock::new(mounts),
         });
         let mut all = ALL_MNT.lock();
@@ -44,10 +52,17 @@ impl MntNs {
         all.push(Arc::downgrade(&ns));
         ns
     }
-    /// A new namespace starting with a copy of this one's mounts.
-    pub fn copy(&self) -> Arc<MntNs> {
-        let m = self.mounts.lock().clone();
-        MntNs::with(crate::ns::new_id(), m)
+    /// A new namespace owned by `owner`, starting with a copy of this one's
+    /// mounts; copied into a different user namespace, they are locked.
+    pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MntNs> {
+        let mut m = self.mounts.lock().clone();
+        if !Arc::ptr_eq(&owner, &self.owner) {
+            for x in m.iter_mut() {
+                x.lock_ro |= !x.locked && x.info.ro;
+                x.locked = true;
+            }
+        }
+        MntNs::with(crate::ns::new_id(), owner, m)
     }
 }
 
@@ -55,7 +70,9 @@ impl MntNs {
 pub fn init_mnt() -> Arc<MntNs> {
     INIT_MNT
         .lock()
-        .get_or_insert_with(|| MntNs::with(crate::ns::INIT_MNT_ID, Vec::new()))
+        .get_or_insert_with(|| {
+            MntNs::with(crate::ns::INIT_MNT_ID, crate::userns::init(), Vec::new())
+        })
         .clone()
 }
 
@@ -103,6 +120,8 @@ pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
         point,
         root: fs_root,
         info,
+        locked: false,
+        lock_ro: false,
     });
 }
 
@@ -121,6 +140,9 @@ pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
 fn umount_index(m: &[Mount], root: &Arc<dyn Node>) -> KResult<usize> {
     let k = key(root);
     let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+    if m[i].locked {
+        return Err(EINVAL);
+    }
     let t = &m[i].info.target;
     let below = |x: &Mount| {
         x.info.target.len() > t.len()
@@ -146,7 +168,8 @@ pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
     Ok(m.remove(i).info)
 }
 
-pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) {
+/// Change a mount's read-only flag; a locked read-only mount stays so.
+pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) -> KResult<()> {
     let k = key(root);
     if let Some(x) = table()
         .mounts
@@ -155,8 +178,17 @@ pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) {
         .rev()
         .find(|x| key(&x.root) == k)
     {
+        if x.lock_ro && !ro {
+            return Err(EPERM);
+        }
         x.info.ro = ro;
     }
+    Ok(())
+}
+
+/// The caller's mount namespace.
+pub fn mnt_ns() -> Arc<MntNs> {
+    table()
 }
 
 pub fn mounts() -> Vec<MountInfo> {
