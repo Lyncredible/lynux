@@ -18,7 +18,8 @@ find /tmp/d -type f | sort | xargs echo
 date +%Y | grep -q '^20'
 x=$(echo sub)
 test "$x" = sub
-bash -c 'echo bash $BASH_VERSION' | cut -c1-9
+v=$(bash -c 'echo bash $BASH_VERSION')  # assignment: set -e checks bash's status
+echo "$v" | cut -c1-9
 zsh -c 'echo zsh $ZSH_VERSION; a=(1 2 3); print ${#a}'
 zsh -fc 'zmodload zsh/system && zsystem supports flock && echo flock-ok'
 sha256sum f | cut -c1-16

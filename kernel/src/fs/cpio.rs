@@ -40,7 +40,16 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
         if namesize == 0 || name_end > data.len() {
             return Err(EINVAL);
         }
-        let name = core::str::from_utf8(&data[name_start..name_end - 1]).map_err(|_| EINVAL)?;
+        // The name must be NUL-terminated; extra trailing NULs are padding.
+        let raw = &data[name_start..name_end];
+        if raw[namesize - 1] != 0 {
+            return Err(EINVAL);
+        }
+        let len = raw.iter().position(|&b| b == 0).unwrap();
+        if raw[len..].iter().any(|&b| b != 0) {
+            return Err(EINVAL);
+        }
+        let name = core::str::from_utf8(&raw[..len]).map_err(|_| EINVAL)?;
         let data_start = (name_end + 3) & !3;
         let data_end = data_start.checked_add(size).ok_or(EINVAL)?;
         if data_end > data.len() {
