@@ -40,3 +40,17 @@ rm -rf $F/src && git init -q -b main $F/src && cp tests/data/zsh-plugin/plugin.z
   git clone -q --bare $F/src $F/www/plugin.git && git -C $F/www/plugin.git update-server-info && rm -rf $F/src
 cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
+
+# Extra workloads rootfs (large): reused only if a previous build completed
+# with the same manifests and overlay (stamp: contents, modes, symlink targets).
+X=build/rootfs-extra
+stamp=$(python3 tools/fingerprint.py rootfs/extra.txt rootfs/base.txt rootfs/overlay)
+if [ -n "$LYNUX_EXTRA" ] || [ "$(cat $X.stamp 2>/dev/null)" != "$stamp" ] || [ ! -d $X ]; then
+  rm -f $X.stamp
+  python3 tools/mkrootfs.py rootfs/extra.txt $X rootfs/overlay
+  echo "$stamp" > $X.stamp
+fi
+rm -rf build/rootfs-extra/tests && mkdir -p build/rootfs-extra/tests
+cp tests/scripts/*.sh build/user/bin/* build/fixture/ca.pem build/rootfs-extra/tests/
+mv build/rootfs-extra/tests/ca.pem build/rootfs-extra/tests/fixture-ca.pem
+python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio
