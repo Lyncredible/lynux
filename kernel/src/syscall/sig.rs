@@ -3,7 +3,7 @@ use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::task::signal::*;
 use crate::task::wait::{WaitError, wait_event};
-use crate::task::{current, current_arc, find_task};
+use crate::task::{current, current_arc};
 use crate::uaccess;
 
 pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> KResult<u64> {
@@ -174,8 +174,8 @@ pub fn sys_kill(pid: i32, sig: u32) -> KResult<u64> {
 }
 
 pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
-    let t = find_task(tid as u32).ok_or(ESRCH)?;
-    if tgid > 0 && t.pid() != tgid as u32 {
+    let t = crate::pidns::find_task(tid as u32).ok_or(ESRCH)?;
+    if tgid > 0 && crate::pidns::vnr(t.pid()) != tgid as u32 {
         return Err(ESRCH);
     }
     if sig > 64 {
@@ -184,7 +184,7 @@ pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
     if !crate::task::cred::may_signal(&current_arc().process, &t.process, sig) {
         return Err(EPERM);
     }
-    if sig != 0 {
+    if sig != 0 && !crate::task::signal::init_drops(&t.process, sig) {
         send_thread(&t, sig);
     }
     Ok(0)

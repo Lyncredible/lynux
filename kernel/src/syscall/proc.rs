@@ -75,8 +75,25 @@ fn do_clone(
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
     }
-    let (child_ns, new_user) = crate::ns::for_clone(flags)?;
+    let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
+    let pidns = if flags & CLONE_THREAD != 0 {
+        // A thread joins its process: no switch of PID namespace.
+        let ns = me.process.ns.lock().clone();
+        if !Arc::ptr_eq(&ns.pid, &ns.pid_children) {
+            return Err(EINVAL);
+        }
+        ns.pid
+    } else {
+        // The init of a PID namespace can't create siblings.
+        if flags & CLONE_PARENT != 0 && is_ns_init(&me.process) {
+            return Err(EINVAL);
+        }
+        child_ns.pid = child_ns.pid_children.clone();
+        child_ns.pid.clone()
+    };
     let tid = alloc_tid();
+    crate::pidns::attach(&pidns, tid)?;
+    let numbered = Numbered(&pidns, tid, true);
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         let i = me.inner.lock();
         (
@@ -189,16 +206,19 @@ fn do_clone(
         *child.sched.lock() = sched;
     }
     process.threads.lock().push(child.clone());
+    numbered.keep();
+    // The parent sees the child's number in its namespace; the child its own.
+    let vtid = crate::pidns::vnr(tid);
     if flags & CLONE_PARENT_SETTID != 0 {
-        uaccess::write::<u32>(ptid, tid)?;
+        uaccess::write::<u32>(ptid, vtid)?;
     }
     if flags & CLONE_CHILD_SETTID != 0 {
-        write_u32_in(&mm, ctid, tid)?;
+        write_u32_in(&mm, ctid, pidns.nr(tid))?;
     }
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
-        crate::task::ptrace::event(tf, ev, tid as u64);
+        crate::task::ptrace::event(tf, ev, vtid as u64);
     }
     if flags & CLONE_VFORK != 0 {
         let _ = wait_event(&[&VFORK_WAIT], None, false, || {
@@ -209,7 +229,30 @@ fn do_clone(
             }
         });
     }
-    Ok(tid as u64)
+    Ok(vtid as u64)
+}
+
+/// The numbers of a task being created, released unless kept.
+struct Numbered<'a>(&'a crate::pidns::PidNs, u32, bool);
+
+impl Numbered<'_> {
+    fn keep(mut self) {
+        self.2 = false;
+    }
+}
+
+impl Drop for Numbered<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            crate::pidns::detach(self.0, self.1);
+        }
+    }
+}
+
+/// Whether `p` is the init (number 1) of a PID namespace, including the
+/// initial one.
+pub fn is_ns_init(p: &crate::task::Process) -> bool {
+    p.ns.lock().pid.nr(p.pid) == 1
 }
 
 pub fn sys_execve(
@@ -324,8 +367,18 @@ const WNOHANG: i32 = 1;
 const WUNTRACED: i32 = 2;
 const WCONTINUED: i32 = 8;
 
+/// A wait4-style selector from the caller's PID namespace to global ids
+/// (a pid or process group it can't see: ECHILD).
+fn sel_global(pid: i32) -> KResult<i32> {
+    Ok(match pid {
+        -1 | 0 => pid,
+        p if p > 0 => crate::pidns::current().global(p as u32).ok_or(ECHILD)? as i32,
+        p => -(crate::pidns::current().global((-p) as u32).ok_or(ECHILD)? as i32),
+    })
+}
+
 pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u64> {
-    let (cpid, st, ru) = wait_common(pid, options, true, false)?;
+    let (cpid, st, ru) = wait_common(sel_global(pid)?, options, true, false)?;
     if status != 0 && cpid != 0 {
         uaccess::write::<i32>(status, st)?;
     }
@@ -350,12 +403,12 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
     }
     let sel = match idtype {
         P_ALL => -1,
-        P_PID if id > 0 => id,
+        P_PID if id > 0 => sel_global(id)?,
         P_PGID if id >= 0 => {
             if id == 0 {
                 0
             } else {
-                -id
+                sel_global(-id)?
             }
         }
         P_PIDFD => crate::pidfd::pid_of(id)? as i32,
@@ -400,7 +453,7 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
     if flags & !(crate::fd::O_NONBLOCK | crate::fd::O_EXCL) != 0 || pid <= 0 {
         return Err(EINVAL);
     }
-    let p = find_process(pid as u32).ok_or(ESRCH)?;
+    let p = crate::pidns::find_process(pid as u32).ok_or(ESRCH)?;
     super::fs::install_fd(
         crate::fd::File::new(
             crate::pidfd::PidFd::new(&p),
@@ -422,7 +475,7 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
     if !crate::task::cred::may_signal(&current().process, &p, sig as u32) {
         return Err(EPERM);
     }
-    if sig != 0 {
+    if sig != 0 && !crate::task::signal::init_drops(&p, sig as u32) {
         crate::task::signal::send_process(&p, sig as u32);
     }
     Ok(0)
@@ -443,7 +496,8 @@ pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
 
 /// Wait for a child matching `pid` (wait4 encoding). `exited`: report
 /// terminated children; `nowait`: leave the child waitable (WNOWAIT).
-/// Returns (pid, wait status, rusage); pid 0 with WNOHANG and nothing ready.
+/// Returns (pid in the caller's PID namespace, wait status, rusage); pid 0
+/// with WNOHANG and nothing ready.
 fn wait_common(
     pid: i32,
     options: i32,
@@ -517,6 +571,8 @@ fn wait_common(
     // Reap and account exactly once, then copy out (as Linux: a fault in the
     // copies returns EFAULT, but the child is gone either way).
     let mut ru = [0u8; 144];
+    // The caller's number for the child, taken before reaping releases it.
+    let vpid = crate::pidns::vnr(cpid);
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
         // Usage of the exited child (and its reaped children), reported even
         // with WNOWAIT; reaping and accounting happen only without it.
@@ -541,11 +597,15 @@ fn wait_common(
             }
         }
     }
-    Ok((cpid, st, ru))
+    Ok((vpid, st, ru))
 }
 
+// Process ids below are global; the caller's numbers are translated
+// through its PID namespace (a parent or session outside it reads as 0).
+
 pub fn sys_getppid() -> KResult<u64> {
-    Ok(current().process.parent().map(|p| p.pid).unwrap_or(0) as u64)
+    let pp = current().process.parent().map(|p| p.pid).unwrap_or(0);
+    Ok(crate::pidns::vnr(pp) as u64)
 }
 
 pub fn sys_setpgid(pid: i32, pgid: i32) -> KResult<u64> {
@@ -553,7 +613,7 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> KResult<u64> {
     let target = if pid == 0 {
         me.clone()
     } else {
-        find_process(pid as u32).ok_or(ESRCH)?
+        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
     };
     if target.pid != me.pid && target.parent().is_none_or(|p| p.pid != me.pid) {
         return Err(ESRCH);
@@ -561,10 +621,14 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> KResult<u64> {
     if target.sid() == target.pid {
         return Err(EPERM);
     }
-    let pg = if pgid == 0 { target.pid } else { pgid as u32 };
     if pgid < 0 {
         return Err(EINVAL);
     }
+    let pg = if pgid == 0 {
+        target.pid
+    } else {
+        crate::pidns::current().global(pgid as u32).ok_or(EPERM)?
+    };
     if pg != target.pid
         && !all_processes()
             .iter()
@@ -580,18 +644,18 @@ pub fn sys_getpgid(pid: i32) -> KResult<u64> {
     let p = if pid == 0 {
         current().process.clone()
     } else {
-        find_process(pid as u32).ok_or(ESRCH)?
+        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
     };
-    Ok(p.pgid() as u64)
+    Ok(crate::pidns::vnr(p.pgid()) as u64)
 }
 
 pub fn sys_getsid(pid: i32) -> KResult<u64> {
     let p = if pid == 0 {
         current().process.clone()
     } else {
-        find_process(pid as u32).ok_or(ESRCH)?
+        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
     };
-    Ok(p.sid() as u64)
+    Ok(crate::pidns::vnr(p.sid()) as u64)
 }
 
 pub fn sys_setsid() -> KResult<u64> {
@@ -602,13 +666,13 @@ pub fn sys_setsid() -> KResult<u64> {
     p.sid.store(p.pid, Ordering::Relaxed);
     p.pgid.store(p.pid, Ordering::Relaxed);
     crate::tty::session_created(&p);
-    Ok(p.pid as u64)
+    Ok(crate::pidns::vnr(p.pid) as u64)
 }
 
 pub fn sys_set_tid_address(addr: u64) -> KResult<u64> {
     let t = current();
     t.inner.lock().clear_child_tid = addr;
-    Ok(t.tid as u64)
+    Ok(crate::pidns::vnr(t.tid) as u64)
 }
 
 pub fn sys_set_robust_list(head: u64, len: u64) -> KResult<u64> {

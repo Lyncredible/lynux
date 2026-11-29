@@ -86,10 +86,16 @@ fn process_exit(p: &Arc<Process>) {
     crate::tty::process_exited(p);
     super::ptrace::tracer_exited(p);
     super::acct::note_rss(p, &current().mm());
-    // Reparent children to init.
+    // The init of a PID namespace takes the namespace with it.
+    let pidns = p.ns.lock().pid.clone();
+    if !pidns.is_init() && pidns.nr(p.pid) == 1 {
+        crate::pidns::kill_all(&pidns);
+    }
+    // Reparent children to the nearest live namespace init (Linux
+    // child_reaper): this process's namespace's, else an ancestor's.
     let children = core::mem::take(&mut *p.children.lock());
     if !children.is_empty() {
-        let init = find_process(1).expect("init missing");
+        let init = reaper_for(&pidns, p.pid);
         for c in children.iter() {
             *c.parent.lock() = Arc::downgrade(&init);
         }
@@ -110,6 +116,18 @@ fn process_exit(p: &Arc<Process>) {
             signal::notify_parent(p, SIGCHLD);
         }
     }
+}
+
+/// The process that adopts orphans of `dying` in `ns`.
+fn reaper_for(ns: &Arc<crate::pidns::PidNs>, dying: u32) -> Arc<Process> {
+    let mut n = Some(ns.clone());
+    while let Some(x) = n {
+        if let Some(r) = x.reaper().filter(|r| r.pid != dying) {
+            return r;
+        }
+        n = x.parent.clone();
+    }
+    find_process(1).expect("init missing")
 }
 
 pub fn exit_status(code: i32) -> i32 {

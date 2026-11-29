@@ -1,7 +1,9 @@
 //! Miscellaneous syscalls.
 use crate::arch::msr;
 use crate::errno::*;
-use crate::task::{current, find_process};
+// User-supplied pids are numbers in the caller's PID namespace.
+use crate::pidns::find_process;
+use crate::task::current;
 use crate::uaccess;
 
 pub fn sys_uname(buf: u64) -> KResult<u64> {
@@ -247,7 +249,7 @@ pub fn sys_capget(hdr: u64, data: u64) -> KResult<u64> {
     if pid < 0 {
         return Err(EINVAL);
     }
-    let c = if pid == 0 || pid as u32 == current().pid() {
+    let c = if pid == 0 || pid as u32 == crate::pidns::vnr(current().pid()) {
         *current().process.cred.lock()
     } else {
         *find_process(pid as u32).ok_or(ESRCH)?.cred.lock()
@@ -269,7 +271,7 @@ pub fn sys_capset(hdr: u64, data: u64) -> KResult<u64> {
         return Err(EINVAL);
     };
     let pid = uaccess::read::<i32>(hdr + 4)?;
-    if pid != 0 && pid as u32 != current().pid() {
+    if pid != 0 && pid as u32 != crate::pidns::vnr(current().pid()) {
         return Err(EPERM);
     }
     let mut sets = [0u64; 3];
@@ -395,11 +397,18 @@ fn prio_targets(
         .filter(|p| p.pid > 0 && p.zombie.lock().is_none());
     let v: alloc::vec::Vec<_> = match which {
         0 => {
-            let pid = if who == 0 { me.pid } else { who };
-            find_process(pid).into_iter().collect()
+            if who == 0 {
+                alloc::vec![me.clone()]
+            } else {
+                find_process(who).into_iter().collect()
+            }
         }
         1 => {
-            let pg = if who == 0 { me.pgid() } else { who };
+            let pg = if who == 0 {
+                me.pgid()
+            } else {
+                crate::pidns::global_id(who)
+            };
             all.filter(|p| p.pgid() == pg).collect()
         }
         2 => {
@@ -520,7 +529,7 @@ fn sched_target(pid: u32) -> KResult<alloc::sync::Arc<crate::task::Task>> {
     if pid == 0 {
         return Ok(crate::task::current_arc());
     }
-    crate::task::find_task(pid)
+    crate::pidns::find_task(pid)
         .or_else(|| find_process(pid).and_then(|p| p.main_thread()))
         .ok_or(ESRCH)
 }

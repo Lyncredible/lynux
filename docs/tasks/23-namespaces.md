@@ -24,7 +24,7 @@ as on Linux.
   The scheduler stays round-robin for every policy.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
-  PID, network, cgroup and time namespaces exist only as the initial ones
+  Network, cgroup and time namespaces exist only as the initial ones
   (EINVAL to create). SCHED_DEADLINE is unsupported.
 
 ## Part 2: user namespaces
@@ -56,3 +56,20 @@ as on Linux.
 Tests: `ns`, `userns` (C; also pass as root on real Linux via
 `tools/linux-ref.sh`), `ns-tools` (util-linux workload including
 `unshare -r`, `--map-user`, `nsenter -U`).
+
+## Part 3: PID namespaces
+- [x] `pidns.rs`: nested namespaces (32 levels; ENOSPC beyond) numbering
+  their tasks from 1; ids stay global inside the kernel and are translated
+  at syscalls (getpid & co, clone/wait/waitid/siginfo, kill/tgkill/pidfd,
+  pgid/sid, ptrace, prlimit/priority/sched, CPU clocks, tty pgrp,
+  SO_PEERCRED, F_GETLK) and in /proc (listing, self, stat, status with
+  NSpid/NStgid/NSpgid/NSsid). Ids outside the caller's namespace read 0.
+- [x] unshare/setns change only `pid_for_children`; clone(CLONE_NEWPID).
+- [x] Namespace init: adopts orphans; drops signals it has no handler for
+  (SIGKILL/SIGSTOP still work from ancestors); its exit kills the
+  namespace, after which fork there fails with ENOMEM.
+- [x] proc mounted on proc (`--mount-proc`) no longer loops in lookup.
+- Limits: /proc numbers pids by the reader's namespace, not the mounter's.
+
+Tests: `pidns` (C; also passes on real Linux), `ns-tools` (`unshare -pf
+--mount-proc` with ps, `nsenter -p`).

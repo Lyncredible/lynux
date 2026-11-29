@@ -60,4 +60,29 @@ done
 kill $pid
 wait $pid || true
 echo "userns ok"
+# PID namespaces: a shell as pid 1 with its own /proc; ps sees only it.
+[ "$(unshare -pf --mount-proc sh -c 'echo $$')" = 1 ]
+[ "$(unshare -pf --mount-proc ps -e -o pid= | tr -d ' ')" = 1 ]
+[ "$(unshare -pf --mount-proc sh -c 'sleep 5 & ps -e -o pid=,comm=' | tr -s " " | sed "s/^ //")" = "1 sh
+2 sleep
+3 ps" ]
+[ "$(unshare -pf --mount-proc sh -c 'cat /proc/self/stat | cut -d" " -f1,4')" = "2 1" ]
+# nsenter -p joins a live namespace; its init ignores SIGTERM (no handler)
+# but SIGKILL from outside ends it.
+unshare -pf --mount-proc sleep 30 &
+pid=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    child=$(pgrep -P $pid sleep || true)
+    [ -n "$child" ] && break
+    sleep 0.2
+done
+[ "$(nsenter -t $child -p -m sh -c 'echo $$; ps -e -o pid= | tr -d " " | head -1')" = "2
+1" ]
+kill $child
+sleep 0.3
+[ -d /proc/$child ]
+kill -KILL $child
+wait $pid || true
+[ ! -d /proc/$child ]
+echo "pidns ok"
 echo "TEST PASS ns-tools"

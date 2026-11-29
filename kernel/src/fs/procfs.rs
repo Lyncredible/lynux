@@ -377,9 +377,14 @@ fn pid_stat(p: &Arc<Process>) -> String {
         .as_ref()
         .map(|t| t.inner.lock().comm.clone())
         .unwrap_or_default();
-    let ppid = p.parent().map(|x| x.pid).unwrap_or(0);
+    let ppid = vnr(p.parent().map(|x| x.pid).unwrap_or(0));
     let tty = crate::tty::ctty_nr(p.sid());
     let tpgid = crate::tty::ctty_pgrp(p.sid());
+    let tpgid = if tpgid > 0 {
+        vnr(tpgid as u32) as i32
+    } else {
+        tpgid
+    };
     let (u, st) = process_times(p);
     let (cu, cs) = p.child_times.get();
     let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
@@ -395,12 +400,12 @@ fn pid_stat(p: &Arc<Process>) -> String {
     let code = p.zombie.lock().unwrap_or(0);
     format!(
         "{} ({}) {} {} {} {} {} {} 4194560 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
-        p.pid,
+        vnr(p.pid),
         comm,
         state_char(p),
         ppid,
-        p.pgid(),
-        p.sid(),
+        vnr(p.pgid()),
+        vnr(p.sid()),
         tty,
         tpgid,
         clock_t(u),
@@ -475,7 +480,7 @@ fn pid_status(p: &Arc<Process>) -> String {
     let tracer = t
         .as_ref()
         .and_then(|t| t.ptrace.st.lock().tracer.upgrade())
-        .map(|x| x.pid)
+        .map(|x| vnr(x.pid))
         .unwrap_or(0);
     let (vsize, rss, _) = mem_of(p);
     let cr = *p.cred.lock();
@@ -493,12 +498,12 @@ fn pid_status(p: &Arc<Process>) -> String {
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nCpus_allowed_list:\t0\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nCpus_allowed_list:\t0\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
         comm,
         state_char(p),
-        p.pid,
-        p.pid,
-        p.parent().map(|x| x.pid).unwrap_or(0),
+        vnr(p.pid),
+        vnr(p.pid),
+        vnr(p.parent().map(|x| x.pid).unwrap_or(0)),
         tracer,
         u(cr.uid),
         u(cr.euid),
@@ -524,8 +529,34 @@ fn pid_status(p: &Arc<Process>) -> String {
         cr.prm,
         cr.eff,
         cr.bset,
-        cr.no_new_privs as u8
+        cr.no_new_privs as u8,
+        ns_ids(p, p.pid),
+        ns_ids(p, p.pid),
+        ns_ids(p, p.pgid()),
+        ns_ids(p, p.sid())
     )
+}
+
+/// Global id `g` as the caller sees it.
+fn vnr(g: u32) -> u32 {
+    crate::pidns::vnr(g)
+}
+
+/// The NSpid-style list: `g` numbered in the reader's PID namespace down
+/// to `p`'s.
+fn ns_ids(p: &Process, g: u32) -> String {
+    let reader = crate::pidns::current();
+    let mut v = Vec::new();
+    let mut n = Some(p.ns.lock().pid.clone());
+    while let Some(x) = n {
+        v.push(x.nr(g).to_string());
+        if Arc::ptr_eq(&x, &reader) {
+            break;
+        }
+        n = x.parent.clone();
+    }
+    v.reverse();
+    v.join("\t")
 }
 
 fn pid_maps(t: &task::Task) -> String {
@@ -667,14 +698,14 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                                     p.threads
                                         .lock()
                                         .iter()
-                                        .map(|t| (t.tid.to_string(), Kind::Dir))
+                                        .map(|t| (vnr(t.tid).to_string(), Kind::Dir))
                                         .collect()
                                 })
                                 .unwrap_or_default()
                         }),
                         get: Box::new(move |n| {
                             let tid: u32 = n.parse().map_err(|_| ENOENT)?;
-                            task::find_task(tid)
+                            crate::pidns::find_task(tid)
                                 .filter(|t| t.pid() == pid)
                                 .ok_or(ENOENT)?;
                             Ok(pid_dir(pid))
@@ -760,7 +791,7 @@ fn loadavg() -> String {
         .flat_map(|p| p.threads.lock().clone())
         .filter(|t| matches!(t.state(), task::State::Running | task::State::Runnable))
         .count();
-    let last = all.iter().map(|p| p.pid).max().unwrap_or(1);
+    let last = all.iter().map(|p| vnr(p.pid)).max().unwrap_or(1);
     format!(
         "{} {} {} {}/{} {}\n",
         f(0),
@@ -849,33 +880,35 @@ pub fn root() -> Arc<dyn Node> {
                     )
                 })
                 .collect();
+            // Processes as numbered in the reader's PID namespace (Linux
+            // uses the mounter's; they agree for `unshare -pf --mount-proc`).
             v.extend(
-                task::all_processes()
+                crate::pidns::visible_processes()
                     .iter()
                     .filter(|p| p.pid > 0)
-                    .map(|p| (p.pid.to_string(), Kind::Dir)),
+                    .map(|p| (vnr(p.pid).to_string(), Kind::Dir)),
             );
             v
         }),
         get: Box::new(|name| {
-            if let Ok(pid) = name.parse::<u32>() {
-                task::find_process(pid)
+            if let Ok(nr) = name.parse::<u32>() {
+                let p = crate::pidns::find_process(nr)
                     .filter(|p| p.pid > 0)
                     .ok_or(ENOENT)?;
-                return Ok(pid_dir(pid));
+                return Ok(pid_dir(p.pid));
             }
             let ino = 2 + STATIC.iter().position(|n| *n == name).unwrap_or(50) as u64;
             Ok(match name {
                 "self" => Arc::new(Link {
                     ino,
-                    target: Box::new(|| Ok(task::current().pid().to_string())),
+                    target: Box::new(|| Ok(vnr(task::current().pid()).to_string())),
                     magic: None,
                 }),
                 "thread-self" => Arc::new(Link {
                     ino,
                     target: Box::new(|| {
                         let t = task::current();
-                        Ok(format!("{}/task/{}", t.pid(), t.tid))
+                        Ok(format!("{}/task/{}", vnr(t.pid()), vnr(t.tid)))
                     }),
                     magic: None,
                 }),

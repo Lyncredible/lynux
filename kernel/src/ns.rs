@@ -1,8 +1,9 @@
-//! Namespaces. User, UTS, mount and IPC namespaces are per process
+//! Namespaces. User, UTS, mount, IPC and PID namespaces are per process
 //! (unshare, clone CLONE_NEW*, setns); each non-user namespace is owned by
 //! the user namespace it was created in, which scopes CAP_SYS_ADMIN over
-//! it. PID, network, cgroup and time namespaces exist only as the initial
-//! ones.
+//! it. A process's PID namespace is fixed; unshare/setns change the one
+//! its children are created in. Network, cgroup and time namespaces exist
+//! only as the initial ones.
 use crate::errno::*;
 use crate::fs::path::{self, MntNs};
 use crate::fs::{Kind, Node, Stat, Timespec};
@@ -23,9 +24,9 @@ pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Namespaces that can be created.
-pub const SUPPORTED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER;
+pub const SUPPORTED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID;
 /// Namespaces owned by a user namespace (all supported but the user one).
-const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC;
+const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID;
 /// Every namespace flag.
 pub const ALL: u64 =
     SUPPORTED | CLONE_NEWTIME | CLONE_NEWCGROUP | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
@@ -34,7 +35,6 @@ pub const ALL: u64 =
 pub const INIT_MNT_ID: u64 = 0xF000_0000;
 const INIT_IPC_ID: u64 = 0xEFFF_FFFF;
 const INIT_UTS_ID: u64 = 0xEFFF_FFFE;
-const INIT_PID_ID: u64 = 0xEFFF_FFFC;
 const INIT_CGROUP_ID: u64 = 0xEFFF_FFFB;
 const INIT_TIME_ID: u64 = 0xEFFF_FFFA;
 const INIT_NET_ID: u64 = 0xF000_0098;
@@ -66,6 +66,9 @@ pub struct Namespaces {
     pub uts: Arc<Uts>,
     pub mnt: Arc<MntNs>,
     pub ipc: Arc<Ipc>,
+    /// The process's own PID namespace, and the one for its children.
+    pub pid: Arc<crate::pidns::PidNs>,
+    pub pid_children: Arc<crate::pidns::PidNs>,
 }
 
 static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
@@ -85,6 +88,8 @@ pub fn init() -> Namespaces {
                 id: INIT_IPC_ID,
                 owner: userns::init(),
             }),
+            pid: crate::pidns::init(),
+            pid_children: crate::pidns::init(),
         })
         .clone()
 }
@@ -127,6 +132,13 @@ impl Namespaces {
         } else if flags & OWNED != 0 && !c.capable(CAP_SYS_ADMIN) {
             return Err(EPERM);
         }
+        if flags & CLONE_NEWPID != 0 {
+            // Once per process: its children's namespace must still be its own.
+            if !Arc::ptr_eq(&self.pid, &self.pid_children) {
+                return Err(EINVAL);
+            }
+            n.pid_children = self.pid_children.create(n.user.clone())?;
+        }
         Ok((n.copy(flags & OWNED), user))
     }
 }
@@ -141,7 +153,17 @@ pub fn current() -> Namespaces {
 }
 
 /// Namespace types, in /proc/<pid>/ns order.
-pub const KINDS: [&str; 8] = ["cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"];
+pub const KINDS: [&str; 9] = [
+    "cgroup",
+    "ipc",
+    "mnt",
+    "net",
+    "pid",
+    "pid_for_children",
+    "time",
+    "user",
+    "uts",
+];
 
 fn flag_of(kind: &str) -> u64 {
     match kind {
@@ -149,7 +171,7 @@ fn flag_of(kind: &str) -> u64 {
         "ipc" => CLONE_NEWIPC,
         "mnt" => CLONE_NEWNS,
         "net" => CLONE_NEWNET,
-        "pid" => CLONE_NEWPID,
+        "pid" | "pid_for_children" => CLONE_NEWPID,
         "time" => CLONE_NEWTIME,
         "user" => CLONE_NEWUSER,
         _ => CLONE_NEWUTS,
@@ -162,7 +184,8 @@ fn id_of(ns: &Namespaces, kind: &str) -> u64 {
         "ipc" => ns.ipc.id,
         "mnt" => ns.mnt.id,
         "net" => INIT_NET_ID,
-        "pid" => INIT_PID_ID,
+        "pid" => ns.pid.id,
+        "pid_for_children" => ns.pid_children.id,
         "time" => INIT_TIME_ID,
         "user" => ns.user.id,
         _ => ns.uts.id,
@@ -181,7 +204,12 @@ impl NsFile {
     }
     /// The readlink text, e.g. "uts:[4026531838]".
     pub fn name(kind: &str, ns: &Namespaces) -> String {
-        alloc::format!("{}:[{}]", kind, id_of(ns, kind))
+        let k = if kind == "pid_for_children" {
+            "pid"
+        } else {
+            kind
+        };
+        alloc::format!("{}:[{}]", k, id_of(ns, kind))
     }
 }
 
@@ -282,6 +310,11 @@ pub fn setns_file(f: &NsFile, nstype: u64) -> KResult<()> {
     if nstype != 0 && nstype != flag {
         return Err(EINVAL);
     }
+    if f.kind == "pid" {
+        let mut ns = f.ns.clone();
+        ns.pid_children = ns.pid.clone();
+        return join(&ns, flag);
+    }
     join(&f.ns, flag)
 }
 
@@ -290,7 +323,8 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
     if nstype == 0 || nstype & !ALL != 0 {
         return Err(EINVAL);
     }
-    let ns = target.ns.lock().clone();
+    let mut ns = target.ns.lock().clone();
+    ns.pid_children = ns.pid.clone(); // a pidfd names the process's own
     join(&ns, nstype)
 }
 
@@ -348,6 +382,17 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
             return Err(EPERM);
         }
         n.mnt = src.mnt.clone();
+    }
+    if flags & CLONE_NEWPID != 0 {
+        // Children may go into our own PID namespace or one below it.
+        let target = &src.pid_children;
+        if !cur.pid.covers(target) {
+            return Err(EINVAL);
+        }
+        if !may(&target.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        n.pid_children = target.clone();
     }
     *t.process.ns.lock() = n;
     if user {
