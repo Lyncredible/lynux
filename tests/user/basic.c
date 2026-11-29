@@ -91,6 +91,14 @@ static void t_shared_futex(void) {
 }
 
 // signalfd: blocked SIGCHLD (default-ignored) is queued and reported with details.
+static int sfd_reader;
+static void *sfd_thread(void *a) {
+    (void)a;
+    struct signalfd_siginfo si;
+    if (read(sfd_reader, &si, sizeof si) != sizeof si) return (void *)-1L;
+    return (void *)(long)si.ssi_signo;
+}
+
 static void t_signalfd(void) {
     sigset_t m;
     sigemptyset(&m);
@@ -112,6 +120,27 @@ static void t_signalfd(void) {
     kill(getpid(), SIGUSR1);
     CHECK(read(fd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1);
     close(fd);
+    // Blocking reads where the signal arrives after the read has started:
+    // from another process, and in a second thread (signal blocked in all).
+    int bfd = signalfd(-1, &m, SFD_CLOEXEC);
+    CHECK(bfd >= 0);
+    c = fork();
+    if (c == 0) {
+        usleep(50000);
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    CHECK(read(bfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1);
+    CHECK(read(bfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGCHLD); // the child's exit
+    CHECK(waitpid(c, &st, 0) == c);
+    pthread_t th;
+    sfd_reader = bfd;
+    CHECK(pthread_create(&th, NULL, sfd_thread, NULL) == 0);
+    usleep(50000);
+    kill(getpid(), SIGUSR1);
+    void *r;
+    CHECK(pthread_join(th, &r) == 0 && (long)r == SIGUSR1);
+    close(bfd);
     CHECK(sigprocmask(SIG_UNBLOCK, &m, NULL) == 0);
 }
 

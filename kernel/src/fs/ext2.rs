@@ -861,6 +861,19 @@ impl Ext {
         Ok(())
     }
 
+    /// Write everything back, then mark the volume clean. The clean bit is
+    /// only set once writeback succeeded.
+    fn finish(&mut self) -> KResult<()> {
+        if self.ro {
+            return Ok(());
+        }
+        self.sync_all()?;
+        let st = g16(&self.sb, S_STATE) | STATE_VALID;
+        p16(&mut self.sb, S_STATE, st);
+        self.write_super()?;
+        self.disk.flush()
+    }
+
     fn sync_all(&mut self) -> KResult<()> {
         let inos: Vec<u32> = self.idata.keys().copied().collect();
         for ino in inos {
@@ -1399,15 +1412,7 @@ impl Fs {
 
     /// Flush everything and mark the volume clean (umount, remount ro).
     pub fn unmount(&self) -> KResult<()> {
-        let mut e = self.e.lock();
-        if e.ro {
-            return Ok(());
-        }
-        e.sync_all()?;
-        let st = g16(&e.sb, S_STATE) | STATE_VALID;
-        p16(&mut e.sb, S_STATE, st);
-        e.write_super()?;
-        e.disk.flush()
+        self.e.lock().finish()
     }
 
     pub fn remount(&self, ro: bool) -> KResult<()> {
@@ -1982,13 +1987,13 @@ impl Node for Inode {
 impl Drop for Fs {
     /// Last reference gone (e.g. after a lazy umount): flush and mark clean.
     fn drop(&mut self) {
-        let e = self.e.get_mut();
-        if !e.ro {
-            let _ = e.sync_all();
-            let st = g16(&e.sb, S_STATE) | STATE_VALID;
-            p16(&mut e.sb, S_STATE, st);
-            let _ = e.write_super();
-            let _ = e.disk.flush();
+        // Deferred (lazy umount) path: nobody to return an error to, so log it;
+        // the volume stays marked not clean.
+        if let Err(err) = self.e.get_mut().finish() {
+            crate::kprintln!(
+                "ext2: final writeback failed ({:?}); volume left unclean",
+                err
+            );
         }
     }
 }
