@@ -1,0 +1,45 @@
+#!/bin/sh
+# procps and shell timing against real accounting: ps, top, uptime, free, bash time.
+export HOME=/root LANG=C TERM=xterm COLUMNS=200
+fail() { echo "PROCTOOLS-FAIL $*"; exit 1; }
+cd /tmp
+python3 -c 'import time
+t=time.time()
+while time.time()-t < 7: pass' &
+busy=$!
+sleep 6
+# ps: busy process is running, uses most of the CPU, has accumulated time.
+line=$(ps -o pid=,stat=,pcpu=,time=,comm= -p $busy)
+set -- $line
+[ "$1" = $busy ] || fail ps-pid "$line"
+case "$2" in R*) ;; *) fail ps-stat "$line" ;; esac
+[ "${3%.*}" -ge 50 ] || fail ps-pcpu "$line"
+[ "$4" = 00:00:05 ] || [ "$4" = 00:00:06 ] || fail ps-time "$line"
+ps aux | grep -q "^root  *$busy .* python3" || fail ps-aux "$(ps aux)"
+# Session/foreground flags: init is a session leader.
+ps -o stat= -p 1 | grep -q s || fail ps-session "$(ps -o stat= -p 1)"
+# Load average rises once sampled (every 5 s).
+load=$(cut -d' ' -f1 /proc/loadavg)
+# One 5 s sample of load 1: 1 - e^(-5/60) = 0.08.
+[ "${load%.*}${load#*.}" -ge 5 ] || fail loadavg "$(cat /proc/loadavg)"
+uptime | grep -q "load average: [0-9]" || fail uptime
+# top: CPU usage and the busy process.
+top -b -n2 -d0.5 > top.out || fail top-run
+tail -n +$(grep -n '^top -' top.out | tail -1 | cut -d: -f1) top.out > top2.out
+us=$(grep '^%Cpu' top2.out | sed 's/.*: *\([0-9.]*\) us.*/\1/')
+[ "${us%.*}" -ge 50 ] || fail top-cpu "$(grep '^%Cpu' top2.out)"
+grep -q "^ *$busy root .* R .* python3" top2.out || fail top-proc "$(head -12 top2.out)"
+grep -q "^MiB Mem" top2.out || fail top-mem
+free -m | grep -q "^Mem:" || fail free
+wait $busy
+# bash time: CPU time of a busy command (user+sys: time.time() is a syscall
+# here), ~0 for sleep.
+ms() { echo "$1" | sed -n "s/^$2\t0m\([0-9]*\)\.\([0-9]*\)s$/\1\2/p" | sed 's/^0*//;s/^$/0/'; }
+out=$( { bash -c 'time python3 -c "
+import time
+t = time.time()
+while time.time() - t < 0.5: pass"' ; } 2>&1 )
+[ $(( $(ms "$out" user) + $(ms "$out" sys) )) -ge 400 ] || fail time-busy "$out"
+out=$( { bash -c 'time sleep 0.3' ; } 2>&1 )
+[ "$(ms "$out" real)" -ge 290 ] && [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -le 50 ] || fail time-sleep "$out"
+echo "TEST PASS proctools"

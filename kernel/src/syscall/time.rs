@@ -9,10 +9,43 @@ fn clock_ns(id: i32) -> KResult<u64> {
     match id {
         0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE), BOOTTIME_ALARM, TAI
         1 | 4 | 6 | 7 => Ok(monotonic_ns()), // MONOTONIC(_RAW,_COARSE), BOOTTIME
-        2 | 3 => Ok(monotonic_ns()),         // process/thread CPU time (approx.)
-        id if id < 0 => Ok(monotonic_ns()),  // dynamic CPU clocks
+        2 => {
+            let (u, s) = crate::task::acct::process_times(&current().process);
+            Ok(u + s)
+        }
+        3 => {
+            let (u, s) = current().times.get();
+            Ok(u + s)
+        }
+        id if id < 0 => cpu_clock(id),
         _ => Err(EINVAL),
     }
+}
+
+/// Dynamic CPU clocks (clock_getcpuclockid / pthread_getcpuclockid):
+/// ~pid << 3 | type, with bit 2 set for a thread clock.
+fn cpu_clock(id: i32) -> KResult<u64> {
+    let pid = (!(id >> 3)) as u32;
+    let (u, s) = if id & 4 != 0 {
+        let t = if pid == 0 {
+            Some(crate::task::current_arc())
+        } else {
+            crate::task::find_task(pid)
+        };
+        t.ok_or(EINVAL)?.times.get()
+    } else {
+        let p = if pid == 0 {
+            Some(current().process.clone())
+        } else {
+            crate::task::find_process(pid)
+        };
+        crate::task::acct::process_times(&*p.ok_or(EINVAL)?)
+    };
+    Ok(match id & 3 {
+        0 => u + s, // CPUCLOCK_PROF
+        1 => u,     // CPUCLOCK_VIRT
+        _ => u + s, // CPUCLOCK_SCHED
+    })
 }
 
 fn put_ts(addr: u64, ns: u64) -> KResult<()> {
@@ -98,11 +131,14 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
 }
 
 pub fn sys_times(buf: u64) -> KResult<u64> {
-    let ticks = monotonic_ns() / 10_000_000;
+    use crate::task::acct::{clock_t, process_times};
+    let p = &current().process;
     if buf != 0 {
-        uaccess::write::<[i64; 4]>(buf, [ticks as i64 / 2, ticks as i64 / 2, 0, 0])?;
+        let (u, s) = process_times(p);
+        let (cu, cs) = p.child_times.get();
+        uaccess::write::<[i64; 4]>(buf, [u, s, cu, cs].map(|x| clock_t(x) as i64))?;
     }
-    Ok(ticks)
+    Ok(clock_t(monotonic_ns()))
 }
 
 // ITIMER_REAL via a per-process deadline checked by the timer tick.

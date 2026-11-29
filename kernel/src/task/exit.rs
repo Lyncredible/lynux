@@ -59,6 +59,7 @@ pub fn do_exit_thread() -> ! {
         th.is_empty()
     };
     unregister_task(t.tid);
+    super::acct::thread_exited(t);
     if last {
         process_exit(&p);
     }
@@ -84,6 +85,7 @@ fn process_exit(p: &Arc<Process>) {
     }
     crate::tty::process_exited(p);
     super::ptrace::tracer_exited(p);
+    super::acct::note_rss(p, &current().mm());
     // Reparent children to init.
     let children = core::mem::take(&mut *p.children.lock());
     if !children.is_empty() {

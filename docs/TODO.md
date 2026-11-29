@@ -30,7 +30,7 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 14 | [Named AF_UNIX sockets, SCM_RIGHTS](tasks/14-unix-sockets.md) | [x] |
 | 15 | [Pseudo-terminals (/dev/ptmx, /dev/pts)](tasks/15-pty.md) | [x] |
 | 16 | [ptrace (strace)](tasks/16-ptrace.md) | [x] |
-| 17 | [Accounting & /proc accuracy (top, ps)](tasks/17-accounting.md) | [ ] |
+| 17 | [Accounting & /proc accuracy (top, ps)](tasks/17-accounting.md) | [x] |
 | 18 | [Misc: xattr, IPv6 loopback](tasks/18-misc.md) | [ ] |
 | 19 | [Workload suite](tasks/19-workloads.md) | [~] |
 | 20 | [Block devices + ext2/ext3 filesystem](tasks/20-ext.md) | [x] |
