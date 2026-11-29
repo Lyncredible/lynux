@@ -534,7 +534,11 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     }
     let t = find_task(pid).ok_or(ESRCH)?;
     if req == ATTACH || req == SEIZE {
-        if Arc::ptr_eq(&t.process, &me.process) || traced(&t) || t.process.pid == 1 {
+        if Arc::ptr_eq(&t.process, &me.process)
+            || traced(&t)
+            || t.process.pid == 1
+            || !super::cred::may_access(&me.process, &t.process)
+        {
             return Err(EPERM);
         }
         if req == SEIZE && (addr != 0 || data as u32 & !O_MASK != 0) {
@@ -719,13 +723,16 @@ pub fn sys_process_vm(
         return Err(EINVAL);
     }
     // Any thread id works, as on Linux.
-    let mm = match find_task(pid) {
-        Some(t) => t.mm(),
+    let t = match find_task(pid) {
+        Some(t) => t,
         None => find_process(pid)
             .and_then(|p| p.main_thread())
-            .ok_or(ESRCH)?
-            .mm(),
+            .ok_or(ESRCH)?,
     };
+    if !super::cred::may_access(&current().process, &t.process) {
+        return Err(EPERM);
+    }
+    let mm = t.mm();
     let read_iov = |base: u64, n: u64| -> KResult<Vec<(u64, usize)>> {
         let mut v = Vec::new();
         for i in 0..n {

@@ -52,4 +52,21 @@ for i in $(seq 50); do grep -q after out2 && break; sleep 0.1; done
 kill $tp
 grep -q before out2 && grep -q after out2
 echo "tail ok"
+# tar (openat2): archive /etc and extract it back identically.
+tar czf etc.tgz -C / etc
+mkdir -p ex && tar xzf etc.tgz -C ex
+diff -r /etc ex/etc
+echo "tar ok"
+# pidfd + waitid from Python.
+python3 - <<'PY'
+import os, select, signal, subprocess
+p = subprocess.Popen(["sleep", "30"])
+fd = os.pidfd_open(p.pid)
+assert select.select([fd], [], [], 0)[0] == []
+signal.pidfd_send_signal(fd, signal.SIGTERM)
+assert select.select([fd], [], [], 5)[0] == [fd]
+r = os.waitid(os.P_PIDFD, fd, os.WEXITED)
+assert r.si_pid == p.pid and r.si_code == os.CLD_KILLED and r.si_status == signal.SIGTERM, r
+print("pidfd ok")
+PY
 echo "TEST PASS events"

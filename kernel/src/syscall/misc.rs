@@ -115,13 +115,56 @@ pub fn sys_getgroups(size: i32, _list: u64) -> KResult<u64> {
     Ok(0)
 }
 
-pub fn sys_getresid(a: u64, b: u64, c: u64) -> KResult<u64> {
-    for p in [a, b, c] {
-        if p != 0 {
-            uaccess::write::<u32>(p, 0)?;
-        }
+pub fn sys_getresid(a: u64, b: u64, c: u64, gid: bool) -> KResult<u64> {
+    let cr = *current().process.cred.lock();
+    let ids = if gid {
+        [cr.gid, cr.egid, cr.sgid]
+    } else {
+        [cr.uid, cr.euid, cr.suid]
+    };
+    for (p, v) in [a, b, c].into_iter().zip(ids) {
+        uaccess::write::<u32>(p, v)?;
     }
     Ok(0)
+}
+
+/// getuid (102), getgid (104), geteuid (107), getegid (108).
+pub fn sys_getid(nr: u64) -> u64 {
+    let c = *current().process.cred.lock();
+    (match nr {
+        102 => c.uid,
+        104 => c.gid,
+        107 => c.euid,
+        _ => c.egid,
+    }) as u64
+}
+
+pub fn sys_setid(v: u32, gid: bool) -> KResult<u64> {
+    crate::task::cred::setid(&current().process, v, gid)?;
+    Ok(0)
+}
+
+pub fn sys_setreid(r: u32, e: u32, gid: bool) -> KResult<u64> {
+    crate::task::cred::setreid(&current().process, r, e, gid)?;
+    Ok(0)
+}
+
+pub fn sys_setresid(r: u32, e: u32, s: u32, gid: bool) -> KResult<u64> {
+    crate::task::cred::setresid(&current().process, r, e, s, gid)?;
+    Ok(0)
+}
+
+pub fn sys_setfsid(v: u32, gid: bool) -> KResult<u64> {
+    Ok(crate::task::cred::setfsid(&current().process, v, gid) as u64)
+}
+
+/// Supplementary groups aren't kept; setting them needs privilege.
+pub fn sys_setgroups() -> KResult<u64> {
+    if current().process.cred.lock().privileged() {
+        Ok(0)
+    } else {
+        Err(EPERM)
+    }
 }
 
 pub fn sys_capget(_hdr: u64, data: u64) -> KResult<u64> {
@@ -138,6 +181,20 @@ pub fn sys_prctl(op: i32, a2: u64, _a3: u64) -> KResult<u64> {
             // PR_SET_NAME
             let n = uaccess::read_cstr(a2, 16).unwrap_or_default();
             t.inner.lock().comm = n;
+            Ok(0)
+        }
+        3 => Ok(t
+            .process
+            .dumpable
+            .load(core::sync::atomic::Ordering::Relaxed) as u64), // PR_GET_DUMPABLE
+        4 => {
+            // PR_SET_DUMPABLE
+            if a2 > 1 {
+                return Err(EINVAL);
+            }
+            t.process
+                .dumpable
+                .store(a2 == 1, core::sync::atomic::Ordering::Relaxed);
             Ok(0)
         }
         16 => {

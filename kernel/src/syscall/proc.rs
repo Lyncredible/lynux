@@ -119,6 +119,11 @@ fn do_clone(
         *p.exe.lock() = me.process.exe.lock().clone();
         p.nice
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+        *p.cred.lock() = *me.process.cred.lock();
+        p.dumpable.store(
+            me.process.dumpable.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -262,6 +267,8 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
+    // A new image is dumpable again (set-id binaries aren't honored).
+    me.process.dumpable.store(true, Ordering::Relaxed);
     {
         let mut s = me.process.sig.lock();
         for a in s.actions.iter_mut() {
@@ -301,6 +308,131 @@ const WUNTRACED: i32 = 2;
 const WCONTINUED: i32 = 8;
 
 pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u64> {
+    let (cpid, st, ru) = wait_common(pid, options, true, false)?;
+    if status != 0 && cpid != 0 {
+        uaccess::write::<i32>(status, st)?;
+    }
+    if rusage != 0 {
+        uaccess::write_bytes(rusage, &ru)?;
+    }
+    Ok(cpid as u64)
+}
+
+const WEXITED: i32 = 4;
+const WNOWAIT: i32 = 0x0100_0000;
+const P_ALL: i32 = 0;
+const P_PID: i32 = 1;
+const P_PGID: i32 = 2;
+const P_PIDFD: i32 = 3;
+
+pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -> KResult<u64> {
+    const VALID: i32 =
+        WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x2000_0000 | 0x4000_0000 | i32::MIN;
+    if options & !VALID != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        return Err(EINVAL);
+    }
+    let sel = match idtype {
+        P_ALL => -1,
+        P_PID if id > 0 => id,
+        P_PGID if id >= 0 => {
+            if id == 0 {
+                0
+            } else {
+                -id
+            }
+        }
+        P_PIDFD => crate::pidfd::pid_of(id)? as i32,
+        _ => return Err(EINVAL),
+    };
+    // A PIDFD_NONBLOCK pidfd never blocks: EAGAIN while the child runs.
+    let nb = idtype == P_PIDFD && options & WNOHANG == 0 && super::fs::file(id)?.nonblock();
+    let opts = if nb { options | WNOHANG } else { options };
+    let (cpid, st, ru) = wait_common(sel, opts, options & WEXITED != 0, options & WNOWAIT != 0)?;
+    if nb && cpid == 0 {
+        return Err(EAGAIN);
+    }
+    if infop != 0 {
+        let mut b = [0u8; 128];
+        if cpid != 0 {
+            let (code, status): (i32, i32) = if st == 0xffff {
+                (6, crate::task::signal::SIGCONT as i32) // CLD_CONTINUED
+            } else if st & 0xff == 0x7f {
+                (5, (st >> 8) & 0xff) // CLD_STOPPED
+            } else if st & 0x7f == 0 {
+                (1, (st >> 8) & 0xff) // CLD_EXITED
+            } else if st & 0x80 != 0 {
+                (3, st & 0x7f) // CLD_DUMPED
+            } else {
+                (2, st & 0x7f) // CLD_KILLED
+            };
+            b[0..4].copy_from_slice(&(crate::task::signal::SIGCHLD as i32).to_le_bytes());
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[16..20].copy_from_slice(&cpid.to_le_bytes());
+            b[24..28].copy_from_slice(&status.to_le_bytes());
+        }
+        uaccess::write_bytes(infop, &b)?;
+    }
+    if rusage != 0 {
+        uaccess::write_bytes(rusage, &ru)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
+    // PIDFD_NONBLOCK (O_NONBLOCK), PIDFD_THREAD (O_EXCL).
+    if flags & !(crate::fd::O_NONBLOCK | crate::fd::O_EXCL) != 0 || pid <= 0 {
+        return Err(EINVAL);
+    }
+    let p = find_process(pid as u32).ok_or(ESRCH)?;
+    super::fs::install_fd(
+        crate::fd::File::new(
+            crate::pidfd::PidFd::new(&p),
+            crate::fd::O_RDWR | (flags & crate::fd::O_NONBLOCK),
+            "anon_inode:[pidfd]".into(),
+        ),
+        true,
+    )
+}
+
+pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResult<u64> {
+    let _ = info; // siginfo contents are not forwarded
+    // PIDFD_SIGNAL_THREAD_GROUP (2) is the default scope; others unsupported.
+    if flags & !2 != 0 || !(0..=64).contains(&sig) {
+        return Err(EINVAL);
+    }
+    let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    // The signal-0 probe is permission-checked too.
+    if !crate::task::cred::may_signal(&current().process, &p, sig as u32) {
+        return Err(EPERM);
+    }
+    if sig != 0 {
+        crate::task::signal::send_process(&p, sig as u32);
+    }
+    Ok(0)
+}
+
+pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    if !crate::task::cred::may_access(&current().process, &p) {
+        return Err(EPERM);
+    }
+    let t = p.threads.lock().first().cloned().ok_or(ESRCH)?;
+    let f = t.files().lock().get(target)?;
+    super::fs::install_fd(f, true)
+}
+
+/// Wait for a child matching `pid` (wait4 encoding). `exited`: report
+/// terminated children; `nowait`: leave the child waitable (WNOWAIT).
+/// Returns (pid, wait status, rusage); pid 0 with WNOHANG and nothing ready.
+fn wait_common(
+    pid: i32,
+    options: i32,
+    exited: bool,
+    nowait: bool,
+) -> KResult<(u32, i32, [u8; 144])> {
     let me = current().process.clone();
     let matches = |c: &Process| -> bool {
         match pid {
@@ -316,8 +448,10 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
         true,
         || -> Option<KResult<(u32, i32)>> {
             let mut any = false;
-            if let Some(v) = crate::task::ptrace::wait_tracees(&me, pid, &mut any) {
-                return Some(Ok(v));
+            if !nowait {
+                if let Some(v) = crate::task::ptrace::wait_tracees(&me, pid, &mut any) {
+                    return Some(Ok(v));
+                }
             }
             let children = me.children.lock();
             for c in children.iter() {
@@ -326,16 +460,23 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
                 }
                 any = true;
                 if let Some(st) = *c.zombie.lock() {
-                    return Some(Ok((c.pid, st)));
+                    if exited {
+                        return Some(Ok((c.pid, st)));
+                    }
+                    continue;
                 }
                 let mut ev = c.event.lock();
                 match *ev {
                     ChildEvent::Stopped(sig) if options & WUNTRACED != 0 => {
-                        *ev = ChildEvent::None;
+                        if !nowait {
+                            *ev = ChildEvent::None;
+                        }
                         return Some(Ok((c.pid, (sig << 8) | 0x7f)));
                     }
                     ChildEvent::Continued if options & WCONTINUED != 0 => {
-                        *ev = ChildEvent::None;
+                        if !nowait {
+                            *ev = ChildEvent::None;
+                        }
                         return Some(Ok((c.pid, 0xffff)));
                     }
                     _ => {}
@@ -360,29 +501,30 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
     // copies returns EFAULT, but the child is gone either way).
     let mut ru = [0u8; 144];
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
-        // A traced thread's exit is only removed from the tracee list.
-        crate::task::ptrace::reaped(&me, cpid);
-        let child = {
-            let mut ch = me.children.lock();
-            ch.iter().position(|c| c.pid == cpid).map(|i| ch.remove(i))
-        };
-        if let Some(c) = child {
-            crate::task::acct::reaped(&me, &c);
-            let t = crate::task::acct::process_times(&c);
+        // Usage of the exited child (and its reaped children), reported even
+        // with WNOWAIT; reaping and accounting happen only without it.
+        let child = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
+        if let Some(c) = &child {
+            let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
             ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
-            unregister_process(cpid);
-            super::fs::release_all_locks(cpid);
+        }
+        if !nowait {
+            // A traced thread's exit is only removed from the tracee list.
+            crate::task::ptrace::reaped(&me, cpid);
+            let child = {
+                let mut ch = me.children.lock();
+                ch.iter().position(|c| c.pid == cpid).map(|i| ch.remove(i))
+            };
+            if let Some(c) = child {
+                crate::task::acct::reaped(&me, &c);
+                unregister_process(cpid);
+                super::fs::release_all_locks(cpid);
+            }
         }
     }
-    if status != 0 && cpid != 0 {
-        uaccess::write::<i32>(status, st)?;
-    }
-    if rusage != 0 {
-        uaccess::write_bytes(rusage, &ru)?;
-    }
-    Ok(cpid as u64)
+    Ok((cpid, st, ru))
 }
 
 pub fn sys_getppid() -> KResult<u64> {

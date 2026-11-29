@@ -1,5 +1,6 @@
 //! Tasks (threads), processes (thread groups) and the round-robin scheduler.
 pub mod acct;
+pub mod cred;
 pub mod exit;
 pub mod itimer;
 pub mod ptrace;
@@ -178,6 +179,9 @@ pub struct Process {
     pub cmaxrss_kb: AtomicU64,
     /// Monotonic time of creation.
     pub start_ns: u64,
+    pub cred: SpinLock<cred::Cred>,
+    /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
+    pub dumpable: AtomicBool,
 }
 
 impl Process {
@@ -216,6 +220,8 @@ impl Process {
             maxrss_kb: AtomicU64::new(0),
             cmaxrss_kb: AtomicU64::new(0),
             start_ns: crate::arch::time::monotonic_ns(),
+            cred: SpinLock::new(cred::Cred::default()),
+            dumpable: AtomicBool::new(true),
         })
     }
     pub fn pgid(&self) -> u32 {

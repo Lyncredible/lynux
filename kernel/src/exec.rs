@@ -282,6 +282,7 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
+    let cred = *crate::task::current().process.cred.lock();
     let auxv: Vec<(u64, u64)> = vec![
         (AT_PHDR, phdr),
         (AT_PHENT, 56),
@@ -290,10 +291,10 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
         (AT_BASE, interp_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, bias + elf.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
+        (AT_UID, cred.uid as u64),
+        (AT_EUID, cred.euid as u64),
+        (AT_GID, cred.gid as u64),
+        (AT_EGID, cred.egid as u64),
         (AT_SECURE, 0),
         (AT_RANDOM, str_base + rand_off),
         (AT_HWCAP, cpuid_edx1()),

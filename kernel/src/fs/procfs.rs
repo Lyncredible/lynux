@@ -401,18 +401,27 @@ fn pid_status(p: &Arc<Process>) -> String {
         .map(|x| x.pid)
         .unwrap_or(0);
     let (vsize, rss, _) = mem_of(p);
+    let cr = *p.cred.lock();
     let peak = p
         .maxrss_kb
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCpus_allowed_list:\t0\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCpus_allowed_list:\t0\n",
         comm,
         state_char(p),
         p.pid,
         p.pid,
         p.parent().map(|x| x.pid).unwrap_or(0),
         tracer,
+        cr.uid,
+        cr.euid,
+        cr.suid,
+        cr.fsuid,
+        cr.gid,
+        cr.egid,
+        cr.sgid,
+        cr.fsgid,
         vsize / 1024,
         vsize / 1024,
         peak,

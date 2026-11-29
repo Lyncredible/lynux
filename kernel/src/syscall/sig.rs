@@ -181,9 +181,11 @@ pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
     if sig > 64 {
         return Err(EINVAL);
     }
+    if !crate::task::cred::may_signal(&current_arc().process, &t.process, sig) {
+        return Err(EPERM);
+    }
     if sig != 0 {
         send_thread(&t, sig);
     }
-    let _ = current_arc;
     Ok(0)
 }
