@@ -3,10 +3,10 @@
 set -e
 fail() { echo "FAIL: $*"; exit 1; }
 [ "$(readlink /proc/self)" = "$$" ] || true
-[ "$(readlink /proc/$$/exe)" = /usr/bin/dash ] || fail "exe $(readlink /proc/$$/exe)"
+[ "$(readlink /proc/$$/exe)" = "$(readlink -f /bin/sh)" ] || fail "exe $(readlink /proc/$$/exe)"
 [ "$(readlink /proc/self/fd/0)" = /dev/console ] || fail fd0
 cat /proc/self/status | grep -q '^Name:	cat' || fail status
-cat /proc/self/maps | grep -q ' /usr/lib/cargo/bin/coreutils/cat$' || fail maps
+cat /proc/self/maps | grep -q " $(readlink -f "$(command -v cat)")\$" || fail maps
 [ "$(tr '\0' ' ' < /proc/$$/cmdline)" = "/bin/sh /tests/proc.sh " ] || fail cmdline
 grep -q MemTotal /proc/meminfo || fail meminfo
 [ "$(cat /proc/sys/kernel/osrelease)" = 6.8.0-lynux ] || fail osrelease
