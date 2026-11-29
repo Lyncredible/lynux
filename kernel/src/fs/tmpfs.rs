@@ -1,0 +1,505 @@
+//! In-memory filesystem. File data lives in page frames so it can be mmapped.
+use super::*;
+use crate::mm::frame::{self, PAGE_SIZE};
+use crate::phys_to_virt;
+use crate::sync::SpinLock;
+use alloc::collections::BTreeMap;
+use alloc::string::ToString;
+use alloc::sync::Weak;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_INO: AtomicU64 = AtomicU64::new(2);
+static NEXT_DEV: AtomicU64 = AtomicU64::new(0x10);
+
+pub fn new_dev() -> u64 {
+    NEXT_DEV.fetch_add(1, Ordering::Relaxed)
+}
+
+struct Meta {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    rdev: u64,
+    atime: Timespec,
+    mtime: Timespec,
+    ctime: Timespec,
+}
+
+enum Data {
+    File {
+        pages: Vec<u64>,
+        size: u64,
+    },
+    Dir {
+        entries: BTreeMap<String, Arc<TmpNode>>,
+        parent: Weak<TmpNode>,
+    },
+    Symlink(String),
+    Special,
+}
+
+pub struct TmpNode {
+    ino: u64,
+    dev: u64,
+    meta: SpinLock<Meta>,
+    data: SpinLock<Data>,
+    me: Weak<TmpNode>,
+    /// Pipe backing a FIFO node, created on first open.
+    pub fifo: SpinLock<Option<Arc<dyn Node>>>,
+}
+
+impl Drop for TmpNode {
+    fn drop(&mut self) {
+        if let Data::File { pages, .. } = &*self.data.lock() {
+            for &p in pages.iter().filter(|&&p| p != 0) {
+                frame::decref(p);
+            }
+        }
+    }
+}
+
+impl TmpNode {
+    fn new(dev: u64, kind: Kind, mode: u32, rdev: u64, parent: Weak<TmpNode>) -> Arc<TmpNode> {
+        let now = Timespec::now();
+        let data = match kind {
+            Kind::File => Data::File {
+                pages: Vec::new(),
+                size: 0,
+            },
+            Kind::Dir => Data::Dir {
+                entries: BTreeMap::new(),
+                parent,
+            },
+            Kind::Symlink => Data::Symlink(String::new()),
+            _ => Data::Special,
+        };
+        Arc::new_cyclic(|me| TmpNode {
+            ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            dev,
+            meta: SpinLock::new(Meta {
+                mode: kind.mode_bits() | (mode & 0o7777),
+                uid: 0,
+                gid: 0,
+                nlink: if kind == Kind::Dir { 2 } else { 1 },
+                rdev,
+                atime: now,
+                mtime: now,
+                ctime: now,
+            }),
+            data: SpinLock::new(data),
+            me: me.clone(),
+            fifo: SpinLock::new(None),
+        })
+    }
+
+    pub fn new_root() -> Arc<TmpNode> {
+        let r = TmpNode::new(new_dev(), Kind::Dir, 0o755, 0, Weak::new());
+        if let Data::Dir { parent, .. } = &mut *r.data.lock() {
+            *parent = r.me.clone();
+        }
+        r
+    }
+
+    fn arc(&self) -> Arc<TmpNode> {
+        self.me.upgrade().unwrap()
+    }
+
+    fn touch_mtime(&self) {
+        let now = Timespec::now();
+        let mut m = self.meta.lock();
+        m.mtime = now;
+        m.ctime = now;
+    }
+
+    pub fn rdev(&self) -> u64 {
+        self.meta.lock().rdev
+    }
+}
+
+fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
+    n.as_any().downcast_ref::<TmpNode>()
+}
+
+impl Node for TmpNode {
+    fn stat(&self) -> Stat {
+        let m = self.meta.lock();
+        let size = match &*self.data.lock() {
+            Data::File { size, .. } => *size,
+            Data::Symlink(s) => s.len() as u64,
+            Data::Dir { entries, .. } => (entries.len() as u64 + 2) * 32,
+            Data::Special => 0,
+        };
+        Stat {
+            dev: self.dev,
+            ino: self.ino,
+            mode: m.mode,
+            nlink: m.nlink,
+            uid: m.uid,
+            gid: m.gid,
+            rdev: m.rdev,
+            size,
+            blocks: size.div_ceil(512),
+            atime: m.atime,
+            mtime: m.mtime,
+            ctime: m.ctime,
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::from_mode(self.meta.lock().mode)
+    }
+
+    fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
+        match self.kind() {
+            Kind::CharDev | Kind::BlockDev => crate::dev::open(self.rdev(), flags),
+            Kind::Fifo => crate::pipe::open_fifo(&self, flags),
+            _ => Ok(self),
+        }
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let d = self.data.lock();
+        let Data::File { pages, size } = &*d else {
+            return Err(if matches!(&*d, Data::Dir { .. }) {
+                EISDIR
+            } else {
+                EINVAL
+            });
+        };
+        if off >= *size {
+            return Ok(0);
+        }
+        let n = buf.len().min((*size - off) as usize);
+        let mut done = 0;
+        while done < n {
+            let pos = off as usize + done;
+            let (pi, po) = (pos / PAGE_SIZE, pos % PAGE_SIZE);
+            let chunk = (PAGE_SIZE - po).min(n - done);
+            let p = pages.get(pi).copied().unwrap_or(0);
+            if p == 0 {
+                buf[done..done + chunk].fill(0);
+            } else {
+                let src = unsafe { core::slice::from_raw_parts(phys_to_virt(p).add(po), chunk) };
+                buf[done..done + chunk].copy_from_slice(src);
+            }
+            done += chunk;
+        }
+        Ok(n)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        {
+            let mut d = self.data.lock();
+            let Data::File { pages, size } = &mut *d else {
+                return Err(EISDIR);
+            };
+            let end = off as usize + buf.len();
+            let need = end.div_ceil(PAGE_SIZE);
+            if pages.len() < need {
+                pages.resize(need, 0);
+            }
+            let mut done = 0;
+            while done < buf.len() {
+                let pos = off as usize + done;
+                let (pi, po) = (pos / PAGE_SIZE, pos % PAGE_SIZE);
+                let chunk = (PAGE_SIZE - po).min(buf.len() - done);
+                if pages[pi] == 0 {
+                    pages[pi] = frame::alloc().ok_or(ENOSPC)?;
+                }
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(phys_to_virt(pages[pi]).add(po), chunk)
+                };
+                dst.copy_from_slice(&buf[done..done + chunk]);
+                done += chunk;
+            }
+            if end as u64 > *size {
+                *size = end as u64;
+            }
+        }
+        self.touch_mtime();
+        Ok(buf.len())
+    }
+
+    fn truncate(&self, len: u64) -> KResult<()> {
+        {
+            let mut d = self.data.lock();
+            let Data::File { pages, size } = &mut *d else {
+                return Err(EISDIR);
+            };
+            let keep = (len as usize).div_ceil(PAGE_SIZE);
+            while pages.len() > keep {
+                let p = pages.pop().unwrap();
+                if p != 0 {
+                    frame::decref(p);
+                }
+            }
+            // Zero the tail of the last partial page.
+            if !len.is_multiple_of(PAGE_SIZE as u64)
+                && len < *size
+                && let Some(&p) = pages.get(keep - 1)
+                && p != 0
+            {
+                let po = len as usize % PAGE_SIZE;
+                unsafe { core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po) };
+            }
+            *size = len;
+        }
+        self.touch_mtime();
+        Ok(())
+    }
+
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        let mut d = self.data.lock();
+        let Data::File { pages, .. } = &mut *d else {
+            return Err(ENODEV);
+        };
+        let i = idx as usize;
+        if pages.len() <= i {
+            pages.resize(i + 1, 0);
+        }
+        if pages[i] == 0 {
+            pages[i] = frame::alloc().ok_or(ENOMEM)?;
+        }
+        Ok(pages[i])
+    }
+
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
+        let d = self.data.lock();
+        let Data::Dir { entries, parent } = &*d else {
+            return Err(ENOTDIR);
+        };
+        match name {
+            "." | "" => Ok(self.arc()),
+            ".." => Ok(parent.upgrade().unwrap_or_else(|| self.arc())),
+            _ => entries
+                .get(name)
+                .map(|n| n.clone() as Arc<dyn Node>)
+                .ok_or(ENOENT),
+        }
+    }
+
+    fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
+        let n = {
+            let mut d = self.data.lock();
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
+            if entries.contains_key(name) {
+                return Err(EEXIST);
+            }
+            if name.len() > 255 {
+                return Err(ENAMETOOLONG);
+            }
+            let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone());
+            entries.insert(name.to_string(), n.clone());
+            n
+        };
+        if kind == Kind::Dir {
+            self.meta.lock().nlink += 1;
+        }
+        self.touch_mtime();
+        Ok(n)
+    }
+
+    fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
+        let n = self.create(name, Kind::Symlink, 0o777, 0)?;
+        if let Some(t) = downcast(&n) {
+            *t.data.lock() = Data::Symlink(target.to_string());
+        }
+        Ok(n)
+    }
+
+    fn readlink(&self) -> KResult<String> {
+        match &*self.data.lock() {
+            Data::Symlink(s) => Ok(s.clone()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn link(&self, name: &str, target: &Arc<dyn Node>) -> KResult<()> {
+        let t = downcast(target).ok_or(EXDEV)?;
+        if t.dev != self.dev {
+            return Err(EXDEV);
+        }
+        if t.kind() == Kind::Dir {
+            return Err(EPERM);
+        }
+        {
+            let mut d = self.data.lock();
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
+            if entries.contains_key(name) {
+                return Err(EEXIST);
+            }
+            entries.insert(name.to_string(), t.arc());
+        }
+        t.meta.lock().nlink += 1;
+        self.touch_mtime();
+        Ok(())
+    }
+
+    fn unlink(&self, name: &str, dir: bool) -> KResult<()> {
+        if name == "." || name == ".." {
+            return Err(if dir { EINVAL } else { EISDIR });
+        }
+        let victim = {
+            let mut d = self.data.lock();
+            let Data::Dir { entries, .. } = &mut *d else {
+                return Err(ENOTDIR);
+            };
+            let v = entries.get(name).ok_or(ENOENT)?.clone();
+            let is_dir = v.kind() == Kind::Dir;
+            if dir && !is_dir {
+                return Err(ENOTDIR);
+            }
+            if !dir && is_dir {
+                return Err(EISDIR);
+            }
+            if is_dir
+                && let Data::Dir { entries: e, .. } = &*v.data.lock()
+                && !e.is_empty()
+            {
+                return Err(ENOTEMPTY);
+            }
+            entries.remove(name);
+            v
+        };
+        if dir {
+            self.meta.lock().nlink -= 1;
+            victim.meta.lock().nlink = 0;
+        } else {
+            let mut m = victim.meta.lock();
+            m.nlink = m.nlink.saturating_sub(1);
+        }
+        self.touch_mtime();
+        Ok(())
+    }
+
+    fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        let nd = downcast(newdir).ok_or(EXDEV)?;
+        if nd.dev != self.dev {
+            return Err(EXDEV);
+        }
+        if nd.kind() != Kind::Dir {
+            return Err(ENOTDIR);
+        }
+        let src = {
+            let d = self.data.lock();
+            let Data::Dir { entries, .. } = &*d else {
+                return Err(ENOTDIR);
+            };
+            entries.get(name).ok_or(ENOENT)?.clone()
+        };
+        let src_dir = src.kind() == Kind::Dir;
+        // Refuse moving a directory into its own subtree.
+        if src_dir {
+            let mut cur = nd.arc();
+            loop {
+                if Arc::ptr_eq(&cur, &src) {
+                    return Err(EINVAL);
+                }
+                let p = match &*cur.data.lock() {
+                    Data::Dir { parent, .. } => parent.upgrade(),
+                    _ => None,
+                };
+                match p {
+                    Some(p) if !Arc::ptr_eq(&p, &cur) => cur = p,
+                    _ => break,
+                }
+            }
+        }
+        let existing = match nd.lookup(newname) {
+            Ok(e) => Some(e),
+            Err(ENOENT) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(existing) = existing {
+            if let Some(e) = downcast(&existing)
+                && core::ptr::eq(e, &*src)
+            {
+                return Ok(());
+            }
+            let ex_dir = existing.kind() == Kind::Dir;
+            if src_dir && !ex_dir {
+                return Err(ENOTDIR);
+            }
+            if !src_dir && ex_dir {
+                return Err(EISDIR);
+            }
+            nd.unlink(newname, ex_dir)?;
+        }
+        {
+            let mut d = self.data.lock();
+            if let Data::Dir { entries, .. } = &mut *d {
+                entries.remove(name);
+            }
+        }
+        {
+            let mut d = nd.data.lock();
+            if let Data::Dir { entries, .. } = &mut *d {
+                entries.insert(newname.to_string(), src.clone());
+            }
+        }
+        if src_dir {
+            if let Data::Dir { parent, .. } = &mut *src.data.lock() {
+                *parent = nd.me.clone();
+            }
+            self.meta.lock().nlink -= 1;
+            nd.meta.lock().nlink += 1;
+        }
+        self.touch_mtime();
+        nd.touch_mtime();
+        Ok(())
+    }
+
+    fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        let d = self.data.lock();
+        let Data::Dir { entries, .. } = &*d else {
+            return Err(ENOTDIR);
+        };
+        Ok(entries
+            .iter()
+            .map(|(k, v)| DirEntry {
+                name: k.clone(),
+                ino: v.ino,
+                kind: v.kind(),
+            })
+            .collect())
+    }
+
+    fn set_mode(&self, mode: u32) -> KResult<()> {
+        let mut m = self.meta.lock();
+        m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
+        m.ctime = Timespec::now();
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        let mut m = self.meta.lock();
+        if let Some(u) = uid {
+            m.uid = u;
+        }
+        if let Some(g) = gid {
+            m.gid = g;
+        }
+        Ok(())
+    }
+
+    fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
+        let mut m = self.meta.lock();
+        if let Some(a) = atime {
+            m.atime = a;
+        }
+        if let Some(t) = mtime {
+            m.mtime = t;
+        }
+        m.ctime = Timespec::now();
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

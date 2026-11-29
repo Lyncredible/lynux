@@ -1,0 +1,7 @@
+#!/bin/sh
+# Build test artifacts into build/.
+set -e
+cd "$(dirname "$0")/.."
+mkdir -p build
+rm -rf build/vfs && cp -a tests/data/vfs build/vfs && ln -f build/vfs/etc/hello.txt build/vfs/etc/hard
+python3 tools/mkcpio.py build/vfs build/vfs.cpio

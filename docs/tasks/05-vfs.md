@@ -1,7 +1,8 @@
 # 05 VFS, tmpfs, initramfs
 
-- [ ] VFS: inodes, dentries, path lookup, symlinks
-- [ ] tmpfs (page-backed file data)
-- [ ] cpio newc initramfs unpacking
-- [ ] /dev (null, zero, urandom, tty, console), /proc minimal
-- [ ] File syscalls: openat, read, write, lseek, stat family, getdents64, fcntl, dup, ...
+- [x] `Node` trait (files, dirs, devices, streams); errno values.
+- [x] Path resolution: mounts, `..` across mounts, symlinks (ELOOP at 40), canonical paths.
+- [x] tmpfs with page-frame file data (mmap-ready), hard links, rename, unlink.
+- [x] cpio newc unpack (hard links via ino); `tools/mkcpio.py`.
+- [x] /dev null, zero, full, random, urandom; console stub.
+- [ ] /proc, /dev/pts, file syscalls (with task 04/06).

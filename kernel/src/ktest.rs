@@ -9,6 +9,7 @@ pub fn run(name: &str) -> ! {
         "boot" => {}
         "mm" => mm(),
         "irq" => irq(),
+        "vfs" => vfs(),
         _ => {
             kprintln!("unknown test {}", name);
             qemu::exit(qemu::EXIT_FAILURE);
@@ -97,4 +98,119 @@ fn irq() {
     // Binary, 24-hour mode.
     let bin = time::rtc_to_epoch([59, 59, 23, 2, 1, 26], 0x06);
     assert_eq!(bin, day + 86399);
+}
+
+fn vfs() {
+    use crate::fs::path::{self, Base};
+    use crate::fs::{Kind, Node};
+    use alloc::sync::Arc;
+    let root = path::root();
+    let base = Base {
+        node: root.clone(),
+        path: "/".into(),
+    };
+    let r = |p: &str, f: bool| path::resolve(&root, &base, p, f);
+    // initramfs content (tests/data/vfs)
+    let hello = r("/etc/hello.txt", true).expect("initramfs file");
+    let mut buf = [0u8; 64];
+    let n = hello.node.read_at(0, &mut buf, false).unwrap();
+    assert_eq!(&buf[..n], b"hello from initramfs\n");
+    let l = r("/etc/link", true).unwrap();
+    assert_eq!(l.path, "/etc/hello.txt");
+    let h2 = r("/etc/hard", true).unwrap();
+    assert_eq!(h2.node.stat().ino, hello.node.stat().ino);
+    assert_eq!(hello.node.stat().nlink, 2);
+    // mutations
+    let etc = r("/etc", true).unwrap().node;
+    let d = etc.create("d", Kind::Dir, 0o755, 0).unwrap();
+    let f = d.create("f", Kind::File, 0o644, 0).unwrap();
+    f.write_at(5000, b"xyz", false).unwrap();
+    assert_eq!(f.stat().size, 5003);
+    let mut b2 = [1u8; 8];
+    f.read_at(4998, &mut b2, false).unwrap();
+    assert_eq!(&b2[..5], b"\0\0xyz");
+    assert_eq!(r("/etc/d/../d/./f", true).unwrap().path, "/etc/d/f");
+    etc.symlink("dl", "d").unwrap();
+    assert_eq!(r("/etc/dl/f", true).unwrap().path, "/etc/d/f");
+    assert_eq!(r("/etc/dl", false).unwrap().node.kind(), Kind::Symlink);
+    let etc2: Arc<dyn Node> = etc.clone();
+    d.rename("f", &etc2, "g").unwrap();
+    assert!(r("/etc/d/f", true).is_err());
+    assert_eq!(r("/etc/g", true).unwrap().node.stat().size, 5003);
+    assert_eq!(etc.unlink("d", true), Ok(()));
+    let (dir, dp, last) = path::resolve_parent(&root, &base, "/etc/new").unwrap();
+    assert_eq!((dp.as_str(), last.as_str()), ("/etc", "new"));
+    assert_eq!(dir.stat().ino, etc.stat().ino);
+    assert!(r("/etc/hello.txt/x", true).is_err());
+    // Renaming into a non-directory must fail and leave the source intact.
+    let file_node = r("/etc/g", true).unwrap().node;
+    assert_eq!(etc.rename("g", &file_node, "x"), Err(crate::errno::ENOTDIR));
+    assert!(r("/etc/g", true).is_ok());
+    // Truncated archives are rejected, not a panic.
+    let mut bad = alloc::vec::Vec::new();
+    bad.extend_from_slice(b"070701");
+    bad.extend_from_slice(&[b'0'; 104]);
+    bad[6 + 6 * 8..6 + 7 * 8].copy_from_slice(b"00100000"); // filesize 1 MiB
+    bad[6 + 11 * 8..6 + 12 * 8].copy_from_slice(b"00000002"); // namesize
+    bad.extend_from_slice(b"a\0\0\0xx");
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad, &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad[..50], &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert_eq!(crate::fs::cpio::unpack(&[0u8; 64], &root), Ok(0));
+    // Concatenated archives (zero padding between) are all unpacked.
+    fn entry(out: &mut alloc::vec::Vec<u8>, name: &str, mode: u32, body: &[u8]) {
+        out.extend_from_slice(b"070701");
+        let fields = [
+            1,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            body.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ];
+        for v in fields {
+            out.extend_from_slice(alloc::format!("{:08x}", v).as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let mut two = alloc::vec::Vec::new();
+    for (name, body) in [("cat1", b"1"), ("cat2", b"2")] {
+        entry(&mut two, name, 0o100644, body);
+        entry(&mut two, "TRAILER!!!", 0, b"");
+        two.resize(two.len().next_multiple_of(512), 0);
+    }
+    assert_eq!(crate::fs::cpio::unpack(&two, &root), Ok(2));
+    // Names must be NUL-terminated; extra NULs are allowed and stripped.
+    let mut bad = alloc::vec::Vec::new();
+    entry(&mut bad, "unterminated", 0o100644, b"");
+    let nul = 110 + "unterminated".len();
+    bad[nul] = b'x';
+    assert_eq!(
+        crate::fs::cpio::unpack(&bad, &root),
+        Err(crate::errno::EINVAL)
+    );
+    assert!(root.lookup("unterminatedx").is_err());
+    let mut padded = alloc::vec::Vec::new();
+    entry(&mut padded, "pad\0\0", 0o100644, b"p");
+    assert_eq!(crate::fs::cpio::unpack(&padded, &root), Ok(1));
+    assert!(root.lookup("pad").is_ok());
+    assert!(root.lookup("cat1").is_ok() && root.lookup("cat2").is_ok());
+    let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
+    kprintln!("/etc: {:?}", names);
 }
