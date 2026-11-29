@@ -46,7 +46,7 @@ unsafe impl GlobalAlloc for KHeap {
             }
             None => {
                 let n = l.size().div_ceil(PAGE_SIZE);
-                match frame::alloc_contig(n) {
+                match frame::alloc_contig(n, l.align()) {
                     Some(p) => phys_to_virt(p),
                     None => core::ptr::null_mut(),
                 }
