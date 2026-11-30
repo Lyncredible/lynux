@@ -706,15 +706,22 @@ pub fn sys_syslog(ty: i32, buf: u64, len: i32) -> KResult<u64> {
             if len == 0 {
                 return Ok(0);
             }
-            let mut log = crate::console::log();
-            let v = match ty {
-                2 => log.take(len as usize), // READ: consume unread bytes
-                _ => log.tail(len as usize), // READ_ALL, READ_CLEAR
+            let v = if ty == 2 {
+                // READ: wait for unread bytes, then consume them.
+                let r =
+                    crate::task::wait::wait_event(&[&crate::console::READERS], None, true, || {
+                        let mut log = crate::console::log();
+                        (log.unread() > 0).then(|| log.take(len as usize))
+                    });
+                r.map_err(|_| ERESTARTSYS)?
+            } else {
+                let mut log = crate::console::log();
+                let v = log.tail(len as usize);
+                if ty == 4 {
+                    log.clear();
+                }
+                v
             };
-            if ty == 4 {
-                log.clear();
-            }
-            drop(log);
             copy(&v)
         }
         5 => {

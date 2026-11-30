@@ -55,6 +55,7 @@ static TIMER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Wake tasks whose deadline passed (called from the timer interrupt).
 pub fn run_timers(now: u64) {
+    crate::console::wake_readers();
     let mut expired = Vec::new();
     {
         let mut t = TIMERS.lock();

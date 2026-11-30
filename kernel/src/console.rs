@@ -5,68 +5,99 @@ use core::fmt::{self, Write};
 
 pub const LOG_SIZE: usize = 64 * 1024;
 
-/// The log ring: `buf[(start + i) % LOG_SIZE]` for i < len; `unread` bytes
-/// at its end are not yet taken by SYSLOG_ACTION_READ.
+/// The log ring. Positions are absolute byte counts since boot: `head`
+/// bytes were written, and the last `LOG_SIZE` of them are kept, at
+/// `buf[pos % LOG_SIZE]`. As Linux's syslog_seq and clear_seq, the READ
+/// cursor (`read`) and the CLEAR boundary (`clear`) are independent.
 pub struct Log {
     buf: [u8; LOG_SIZE],
-    start: usize,
-    len: usize,
-    unread: usize,
+    head: u64,
+    read: u64,
+    clear: u64,
     at_line_start: bool,
 }
 
 static LOCK: SpinLock<Log> = SpinLock::new(Log {
     buf: [0; LOG_SIZE],
-    start: 0,
-    len: 0,
-    unread: 0,
+    head: 0,
+    read: 0,
+    clear: 0,
     at_line_start: true,
 });
 
+/// Readers blocked in SYSLOG_ACTION_READ; `WRITTEN` says to wake them. The
+/// wake is left to the timer interrupt, as printing may happen anywhere
+/// (scheduler, interrupt handlers).
+pub static READERS: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+static WRITTEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Called from the timer interrupt.
+pub fn wake_readers() {
+    if WRITTEN.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        READERS.wake_all();
+    }
+}
+
 impl Log {
     fn push(&mut self, b: u8) {
-        let end = (self.start + self.len) % LOG_SIZE;
-        self.buf[end] = b;
-        if self.len == LOG_SIZE {
-            self.start = (self.start + 1) % LOG_SIZE;
-        } else {
-            self.len += 1;
-        }
-        self.unread = (self.unread + 1).min(self.len);
+        self.buf[(self.head % LOG_SIZE as u64) as usize] = b;
+        self.head += 1;
     }
 
-    /// The last `n` bytes (at most), starting at a line boundary when cut.
-    pub fn tail(&self, n: usize) -> alloc::vec::Vec<u8> {
-        let n = n.min(self.len);
-        let mut v: alloc::vec::Vec<u8> = (self.len - n..self.len)
-            .map(|i| self.buf[(self.start + i) % LOG_SIZE])
-            .collect();
-        if n < self.len {
-            if let Some(p) = v.iter().position(|&c| c == b'\n') {
-                v.drain(..=p);
-            }
+    /// The oldest position still kept.
+    fn first(&self) -> u64 {
+        self.head.saturating_sub(LOG_SIZE as u64)
+    }
+
+    fn bytes(&self, from: u64, to: u64) -> alloc::vec::Vec<u8> {
+        (from..to)
+            .map(|p| self.buf[(p % LOG_SIZE as u64) as usize])
+            .collect()
+    }
+
+    /// Drop a partial first line from `v`, when `v` was cut at its start.
+    fn whole_lines(mut v: alloc::vec::Vec<u8>) -> alloc::vec::Vec<u8> {
+        if let Some(p) = v.iter().position(|&c| c == b'\n') {
+            v.drain(..=p);
         }
         v
     }
 
-    /// Take up to `n` unread bytes.
-    pub fn take(&mut self, n: usize) -> alloc::vec::Vec<u8> {
-        let n = n.min(self.unread);
-        let from = self.len - self.unread;
-        self.unread -= n;
-        (from..from + n)
-            .map(|i| self.buf[(self.start + i) % LOG_SIZE])
-            .collect()
+    /// The last `n` bytes (at most) since the CLEAR boundary, starting at a
+    /// line boundary (READ_ALL, READ_CLEAR).
+    pub fn tail(&self, n: usize) -> alloc::vec::Vec<u8> {
+        let start = self.clear.max(self.first());
+        let from = self.head.saturating_sub(n as u64).max(start);
+        let v = self.bytes(from, self.head);
+        if from > start || (from == self.first() && from > 0) {
+            Self::whole_lines(v)
+        } else {
+            v
+        }
     }
 
+    /// Take up to `n` unread bytes (READ), whole lines when the reader fell
+    /// behind the ring.
+    pub fn take(&mut self, n: usize) -> alloc::vec::Vec<u8> {
+        let lost = self.read < self.first();
+        let from = self.read.max(self.first());
+        let to = (from + n as u64).min(self.head);
+        self.read = to;
+        let v = self.bytes(from, to);
+        if lost && from > 0 {
+            Self::whole_lines(v)
+        } else {
+            v
+        }
+    }
+
+    /// CLEAR: later READ_ALLs start here. Unread data stays for READ.
     pub fn clear(&mut self) {
-        self.start = (self.start + self.len) % LOG_SIZE;
-        self.len = 0;
-        self.unread = 0;
+        self.clear = self.head;
     }
 
     pub fn unread(&self) -> usize {
-        self.unread
+        (self.head - self.read.max(self.first())) as usize
     }
 }
 
@@ -123,6 +154,7 @@ impl Write for Prefix {
 pub fn _print(args: fmt::Arguments) {
     let mut g = LOCK.lock();
     let _ = Out(Some(&mut g)).write_fmt(args);
+    WRITTEN.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Used by the panic handler: bypass the lock.
