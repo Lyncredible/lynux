@@ -1,7 +1,7 @@
 #!/bin/sh
 # sysfs: CPU topology and block devices, through lscpu, lsblk, nproc.
 set -e
-export LANG=C.UTF-8 PATH=/usr/bin:/usr/sbin:/bin:/sbin
+export LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 grep -q "^sysfs /sys sysfs " /proc/mounts
 [ "$(cat /sys/devices/system/cpu/online)" = 0 ]
 [ "$(nproc)" = 1 ] && [ "$(getconf _NPROCESSORS_CONF)" = 1 ]
