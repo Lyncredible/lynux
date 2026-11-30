@@ -9,7 +9,7 @@ dmesg, sysctl.
 - [x] `/proc/vmstat` (nr_free_pages; other counters 0).
 - [x] membarrier: QUERY and the barrier commands (single CPU: no-ops).
 - [x] landlock (444-446): EOPNOTSUPP, as a kernel without it.
-- [ ] Minimal sysfs (lscpu, lsblk, nproc files).
+- [x] Minimal sysfs (lscpu, lsblk, nproc files): see [25](25-sysfs.md).
 - [ ] /dev/kmsg.
 
 Tests: `klog` (also passes on reference Linux), `tools`.
