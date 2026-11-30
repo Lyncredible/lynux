@@ -40,6 +40,9 @@ cmd:script
 cmd:strace
 cmd:top
 cmd:htop
+cmd:lscpu
+cmd:lsblk
+cmd:blkid
 cmd:sqlite3
 cmd:perl
 tree:/usr/share/perl
@@ -100,3 +103,7 @@ cmd:vmstat
 cmd:dmesg
 cmd:sysctl
 cmd:patch
+# Debugger (absent hosts skip the gdb test)
+?cmd:gdb
+?tree:/usr/share/gdb
+?glob:/usr/lib/x86_64-linux-gnu/libthread_db.so*

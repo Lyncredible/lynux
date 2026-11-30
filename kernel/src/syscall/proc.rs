@@ -163,6 +163,10 @@ fn do_clone(
         }
         p.ioprio
             .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.personality.store(
+            me.process.personality.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -196,6 +200,7 @@ fn do_clone(
             me.inner.lock().altstack
         },
         comm,
+        fault: None,
     };
     let mut ctf = *tf;
     ctf.rax = 0;

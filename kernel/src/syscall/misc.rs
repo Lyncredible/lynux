@@ -752,3 +752,12 @@ pub fn sys_membarrier(cmd: i32, flags: u32, _cpu: i32) -> KResult<u64> {
         _ => Err(EINVAL),
     }
 }
+
+/// personality(2): 0xffffffff queries; only PER_LINUX (0) with flags.
+pub fn sys_personality(v: u32) -> KResult<u64> {
+    let p = &current().process.personality;
+    if v == 0xffff_ffff {
+        return Ok(p.load(core::sync::atomic::Ordering::Relaxed) as u64);
+    }
+    Ok(p.swap(v, core::sync::atomic::Ordering::Relaxed) as u64)
+}
