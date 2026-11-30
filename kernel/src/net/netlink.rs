@@ -583,17 +583,17 @@ fn addr_body(l: &Link, c: &IpCidr) -> Vec<u8> {
     b
 }
 
-struct Route {
-    family: u8,
-    table: u8,
-    proto: u8,
-    scope: u8,
-    ty: u8,
-    flags: u32,
-    dst: Option<IpCidr>,
-    gw: Option<IpAddress>,
-    src: Option<IpAddress>,
-    oif: u32,
+pub(crate) struct Route {
+    pub(crate) family: u8,
+    pub(crate) table: u8,
+    pub(crate) proto: u8,
+    pub(crate) scope: u8,
+    pub(crate) ty: u8,
+    pub(crate) flags: u32,
+    pub(crate) dst: Option<IpCidr>,
+    pub(crate) gw: Option<IpAddress>,
+    pub(crate) src: Option<IpAddress>,
+    pub(crate) oif: u32,
 }
 
 fn default_gw(ns: &NetNs) -> Option<Ipv4Addr> {
@@ -611,7 +611,7 @@ fn default_gw(ns: &NetNs) -> Option<Ipv4Addr> {
 
 /// The main table: a subnet route per address of an up interface (127/8
 /// and ::1 are local-table only), the default route, and ::1 on lo.
-fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
+pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
     let mut v = Vec::new();
     for l in links.iter().filter(|l| l.up) {
         for c in &l.addrs {

@@ -5,6 +5,7 @@
 //! are on the stack.
 pub mod iface;
 pub mod netlink;
+pub mod procnet;
 pub mod socket;
 pub mod unix;
 pub mod virtio;
@@ -82,6 +83,8 @@ pub struct NetNs {
     stack: SpinLock<Stack>,
     pub(crate) ports: SpinLock<Vec<socket::Claim>>,
     pub links: SpinLock<Vec<Link>>,
+    /// Its inet sockets, for /proc/net.
+    pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -137,6 +140,7 @@ impl NetNs {
             stack: SpinLock::new(new_stack(dev)),
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
+            inet: SpinLock::new(Vec::new()),
         });
         n.sync_addrs();
         let old: Vec<_> = {

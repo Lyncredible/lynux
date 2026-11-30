@@ -388,6 +388,8 @@ pub struct InetSocket {
     ino: u64,
     /// The network namespace it was created in.
     ns: Arc<NetNs>,
+    /// The creator's fsuid (kernel id), shown in /proc/net.
+    uid: u32,
 }
 
 impl InetSocket {
@@ -397,13 +399,105 @@ impl InetSocket {
     }
 
     fn new_in(ns: Arc<NetNs>, stream: bool, v6: bool) -> Arc<InetSocket> {
-        Arc::new(InetSocket {
+        let uid = if crate::task::has_current() {
+            crate::task::cred::current_cred().0.fsuid
+        } else {
+            0
+        };
+        let s = Arc::new(InetSocket {
             stream,
             v6,
             st: SpinLock::new(St::default()),
             ino: crate::fs::procfs_ino(),
-            ns,
-        })
+            ns: ns.clone(),
+            uid,
+        });
+        let mut all = ns.inet.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        s
+    }
+
+    /// A /proc/net row: (local, remote, TCP state code, tx and rx queue),
+    /// or None for a socket Linux would not list (unbound, closed).
+    pub(super) fn proc_row(&self) -> Option<super::procnet::Row> {
+        use super::procnet::Row;
+        let (h, port, bound, remote, listening) = {
+            let st = self.st.lock();
+            (st.handle, st.port, st.bound, st.remote, st.listening)
+        };
+        let any = || {
+            if self.v6 {
+                IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED)
+            }
+        };
+        let unspec = IpEndpoint::new(any(), 0);
+        if listening {
+            let rx = self.ns.with(|s| {
+                s.listen_q.get(&self.ino).map_or(0, |q| {
+                    q.handles
+                        .iter()
+                        .filter(|&&h| super::ListenQ::ready(&s.sockets, h))
+                        .count()
+                })
+            });
+            let local = IpEndpoint::new(bound.unwrap_or_else(any), port);
+            return Some(Row::new(self, local, unspec, 0x0a, 0, rx));
+        }
+        let h = h?;
+        if self.stream {
+            let (l, r, st, tx, rx) = self.ns.with(|s| {
+                let t = s.sockets.get::<tcp::Socket>(h);
+                (
+                    t.local_endpoint(),
+                    t.remote_endpoint(),
+                    t.state(),
+                    t.send_queue(),
+                    t.recv_queue(),
+                )
+            });
+            use tcp::State::*;
+            let code = match st {
+                Established => 1,
+                SynSent => 2,
+                SynReceived => 3,
+                FinWait1 => 4,
+                FinWait2 => 5,
+                TimeWait => 6,
+                CloseWait => 8,
+                LastAck => 9,
+                Listen => 0x0a,
+                Closing => 0x0b,
+                Closed => return None,
+            };
+            Some(Row::new(self, l?, r.unwrap_or(unspec), code, tx, rx))
+        } else {
+            let (ep, tx, rx) = self.ns.with(|s| {
+                let u = s.sockets.get::<udp::Socket>(h);
+                (u.endpoint(), u.send_queue(), u.recv_queue())
+            });
+            let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or_else(any), ep.port);
+            // A connected UDP socket is ESTABLISHED, else CLOSE.
+            let code = if remote.is_some() { 1 } else { 7 };
+            Some(Row::new(
+                self,
+                local,
+                remote.unwrap_or(unspec),
+                code,
+                tx,
+                rx,
+            ))
+        }
+    }
+
+    pub(super) fn kind(&self) -> (bool, bool) {
+        (self.stream, self.v6)
+    }
+
+    pub(super) fn proc_ids(&self) -> (u32, u64) {
+        (self.uid, self.ino)
     }
 
     /// A user address for this socket's family; v4-mapped becomes IPv4.

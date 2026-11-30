@@ -116,6 +116,44 @@ pub struct UnixSocket {
 /// socket inodes.
 static NAMES: SpinLock<BTreeMap<String, Weak<UnixSocket>>> = SpinLock::new(BTreeMap::new());
 
+/// Every socket, for /proc/net/unix.
+static ALL: SpinLock<Vec<Weak<UnixSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/unix: the sockets of network namespace `net_id`, as Linux
+/// (flags __SO_ACCEPTCON when listening; state 01 unconnected, 03 connected).
+pub fn proc_net(net_id: u64) -> String {
+    let socks: Vec<Arc<UnixSocket>> = ALL
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.net.id == net_id)
+        .collect();
+    let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    for s in &socks {
+        let (flags, st, name) = {
+            let i = s.inner.lock();
+            let (f, st) = match &i.conn {
+                Conn::Listening { .. } => (0x10000, 1),
+                Conn::Connected { .. } => (0, 3),
+                Conn::None if i.dgram_peer.is_some() => (0, 3),
+                Conn::None => (0, 1),
+            };
+            (f, st, i.name.clone())
+        };
+        out.push_str(&alloc::format!(
+            "0000000000000000: 00000002 00000000 {:08X} {:04X} {:02X} {:5}{}{}\n",
+            flags,
+            s.ty,
+            st,
+            s.ino,
+            if name.is_empty() { "" } else { " " },
+            name
+        ));
+    }
+    drop(socks);
+    out
+}
+
 fn inode_key(st: &Stat) -> String {
     alloc::format!("#{}:{}", st.dev, st.ino)
 }
@@ -135,6 +173,14 @@ impl UnixSocket {
 
     /// A socket in network namespace `net`.
     fn new_in(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
+        let s = Self::make(ty, net);
+        let mut all = ALL.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        s
+    }
+
+    fn make(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
             ty,
             rx: Queue::new(),

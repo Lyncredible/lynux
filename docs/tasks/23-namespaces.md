@@ -87,7 +87,7 @@ Tests: `pidns` (C; also passes on real Linux), `ns-tools` (`unshare -pf
   ENETUNREACH. A resolver in a new namespace no longer waits out its timeout.
 - [x] Down links keep their addresses. lo gets 127.0.0.1 and ::1 when first
   brought up.
-- Limits: no veth, or /proc/net.
+- Limits: no veth.
 
 Tests: `netns` (C; also passes on real Linux), `ns-tools` (HTTP server and
 curl inside `unshare -n` and unprivileged `unshare -rn`, beside one on the
@@ -111,3 +111,18 @@ same port outside).
 Tests: `netlink` (C; also passes on real Linux), `ns-tools` (`ip` reads the
 initial namespace, then configures uid 1000's new one and serves HTTP on
 the added address).
+
+## Part 6: /proc/net
+- [x] `/proc/<pid>/net` reads that process's network namespace;
+  `/proc/net` links to `self/net`.
+- [x] tcp, tcp6, udp, udp6: listening, connected and bound sockets with
+  state, queues, uid and inode, formatted as Linux.
+- [x] unix: every socket of the namespace (listening flag, state, path).
+- [x] dev (zero counters), route (the IPv4 main table), if_inet6.
+- [x] `ss` falls back to these files (no NETLINK_SOCK_DIAG); `-p` finds
+  processes through the socket inodes.
+- Limits: connections waiting in a listen backlog are not listed; no
+  sockstat or snmp (`ss -s`).
+
+Tests: `procnet` (C; also passes on real Linux), `ns-tools` (`ss -tlnp`
+outside and in new namespaces).
