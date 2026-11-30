@@ -1,0 +1,174 @@
+//! A minimal sysfs: a read-only snapshot, built when mounted, of CPU and
+//! NUMA topology (one CPU, node 0) and the block devices, laid out as
+//! Linux's (devices/, plus the block/, class/block/, dev/block/ and
+//! bus/cpu/ links). Enough for lscpu, lsblk and nproc-style readers.
+use super::{Kind, Node};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+
+/// Directory `path` under `root`, created with its parents.
+fn dir(root: &Arc<dyn Node>, path: &str) -> Arc<dyn Node> {
+    let mut d = root.clone();
+    for c in path.split('/').filter(|c| !c.is_empty()) {
+        d = d
+            .lookup(c)
+            .or_else(|_| d.create(c, Kind::Dir, 0o555, 0))
+            .expect("sysfs dir");
+    }
+    d
+}
+
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn file(root: &Arc<dyn Node>, path: &str, content: &str) {
+    let (d, name) = split(path);
+    let f = dir(root, d)
+        .create(name, Kind::File, 0o444, 0)
+        .expect("sysfs file");
+    let _ = f.write_at(0, content.as_bytes(), false);
+}
+
+fn link(root: &Arc<dyn Node>, path: &str, target: &str) {
+    let (d, name) = split(path);
+    let _ = dir(root, d).symlink(name, target);
+}
+
+/// A new sysfs tree.
+pub fn build() -> Arc<dyn Node> {
+    let root: Arc<dyn Node> = super::tmpfs::TmpNode::new_root();
+    let r = &root;
+    for d in [
+        "kernel",
+        "fs/cgroup",
+        "firmware",
+        "module",
+        "power",
+        "class/net",
+    ] {
+        dir(r, d);
+    }
+    // CPUs: one online CPU, cpu0, in node 0.
+    let cpu = "devices/system/cpu";
+    for f in ["possible", "present", "online"] {
+        file(r, &format!("{cpu}/{f}"), "0\n");
+    }
+    file(r, &format!("{cpu}/offline"), "\n");
+    file(r, &format!("{cpu}/kernel_max"), "0\n");
+    for (f, v) in [
+        ("core_id", "0"),
+        ("physical_package_id", "0"),
+        ("die_id", "0"),
+        ("cluster_id", "0"),
+        ("core_cpus_list", "0"),
+        ("thread_siblings_list", "0"),
+        ("core_siblings_list", "0"),
+        ("package_cpus_list", "0"),
+        ("die_cpus_list", "0"),
+        ("cluster_cpus_list", "0"),
+        ("core_cpus", "1"),
+        ("thread_siblings", "1"),
+        ("core_siblings", "1"),
+        ("package_cpus", "1"),
+        ("die_cpus", "1"),
+        ("cluster_cpus", "1"),
+    ] {
+        file(r, &format!("{cpu}/cpu0/topology/{f}"), &format!("{v}\n"));
+    }
+    link(r, &format!("{cpu}/cpu0/node0"), "../../node/node0");
+    link(
+        r,
+        "bus/cpu/devices/cpu0",
+        "../../../devices/system/cpu/cpu0",
+    );
+    let node = "devices/system/node";
+    for f in [
+        "possible",
+        "online",
+        "has_cpu",
+        "has_memory",
+        "has_normal_memory",
+    ] {
+        file(r, &format!("{node}/{f}"), "0\n");
+    }
+    file(r, &format!("{node}/node0/cpulist"), "0\n");
+    file(r, &format!("{node}/node0/cpumap"), "1\n");
+    link(r, &format!("{node}/node0/cpu0"), "../../cpu/cpu0");
+    // Block devices (whole disks; no partitions).
+    dir(r, "class/block");
+    dir(r, "dev/char");
+    for (i, d) in crate::blk::disks().iter().enumerate() {
+        let (maj, min) = (crate::blk::MAJOR, 16 * i as u64);
+        let p = format!("devices/virtual/block/{}", d.name);
+        let attrs: [(&str, String); 13] = [
+            ("dev", format!("{maj}:{min}")),
+            ("size", format!("{}", d.sectors)),
+            ("ro", format!("{}", d.read_only as u8)),
+            ("removable", "0".into()),
+            ("hidden", "0".into()),
+            ("range", "16".into()),
+            ("ext_range", "16".into()),
+            ("capability", "0".into()),
+            ("alignment_offset", "0".into()),
+            ("discard_alignment", "0".into()),
+            ("events", "".into()),
+            ("stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0".into()),
+            (
+                "uevent",
+                format!("MAJOR={maj}\nMINOR={min}\nDEVNAME={}\nDEVTYPE=disk", d.name),
+            ),
+        ];
+        for (f, v) in attrs {
+            file(r, &format!("{p}/{f}"), &format!("{v}\n"));
+        }
+        for (f, v) in [
+            ("logical_block_size", "512"),
+            ("physical_block_size", "512"),
+            ("hw_sector_size", "512"),
+            ("minimum_io_size", "512"),
+            ("optimal_io_size", "0"),
+            ("rotational", "0"),
+            ("read_ahead_kb", "128"),
+            ("discard_granularity", "0"),
+            ("discard_max_bytes", "0"),
+            ("nr_requests", "256"),
+            ("scheduler", "[none]"),
+            ("zoned", "none"),
+            ("dax", "0"),
+        ] {
+            file(r, &format!("{p}/queue/{f}"), &format!("{v}\n"));
+        }
+        dir(r, &format!("{p}/holders"));
+        dir(r, &format!("{p}/slaves"));
+        link(r, &format!("{p}/subsystem"), "../../../../class/block");
+        let up = format!("devices/virtual/block/{}", d.name);
+        link(r, &format!("block/{}", d.name), &format!("../{up}"));
+        link(
+            r,
+            &format!("class/block/{}", d.name),
+            &format!("../../{up}"),
+        );
+        link(r, &format!("dev/block/{maj}:{min}"), &format!("../../{up}"));
+    }
+    root
+}
+
+/// Mount a fresh sysfs on /sys at boot.
+pub fn mount_sys() {
+    let r = super::path::root();
+    if let Ok(dir) = r.lookup("sys") {
+        super::path::mount(
+            dir,
+            build(),
+            super::path::MountInfo {
+                source: "sysfs".into(),
+                target: "/sys".into(),
+                fstype: "sysfs".into(),
+                ro: false,
+                dev: 0,
+            },
+        );
+    }
+}
