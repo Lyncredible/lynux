@@ -40,6 +40,9 @@ cmd:script
 cmd:strace
 cmd:top
 cmd:htop
+cmd:lscpu
+cmd:lsblk
+cmd:blkid
 cmd:ipcs
 cmd:ipcmk
 cmd:ipcrm
