@@ -329,9 +329,15 @@ impl MmInner {
 
     /// Handle a page fault at `addr`. Returns Err(EFAULT) for SIGSEGV.
     pub fn fault(&mut self, addr: u64, write: bool) -> KResult<()> {
+        self.fault_as(addr, write, false)
+    }
+
+    /// A fault; with `force`, a read one even on PROT_NONE (the page then
+    /// stays inaccessible to the process, as mprotect leaves such pages).
+    fn fault_as(&mut self, addr: u64, write: bool, force: bool) -> KResult<()> {
         let page = page_down(addr);
         let v = self.find(addr).ok_or(EFAULT)?.clone();
-        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
+        if (v.prot == 0 && !force) || (write && v.prot & PROT_WRITE == 0) {
             return Err(EFAULT);
         }
         let root = self.root;
@@ -379,6 +385,11 @@ impl MmInner {
                 }
             }
         }
+        if v.prot == 0 {
+            if let Some(e) = paging::walk(root, page, false) {
+                unsafe { *e &= !U };
+            }
+        }
         paging::invlpg(page);
         Ok(())
     }
@@ -407,28 +418,42 @@ impl MmInner {
         Ok(())
     }
 
-    /// A forced (ptrace) write to the page at `addr`: like a write fault, but
-    /// a private mapping without PROT_WRITE gets a page of its own instead.
-    pub fn force_write(&mut self, addr: u64) -> KResult<()> {
-        let v = self.find(addr).ok_or(EFAULT)?;
-        if v.prot & PROT_WRITE != 0 || v.prot == 0 {
-            return self.prefault(addr, 1, true);
-        }
-        if v.shared() {
+    /// Forced (debugger) access to the page at `addr`, whatever its
+    /// protection (ptrace, /proc/<pid>/mem): its frame. For a write, a
+    /// private mapping's page is made the process's own first (copy on
+    /// write); a shared mapping must be writable.
+    pub fn force_page(&mut self, addr: u64, write: bool) -> KResult<u64> {
+        let v = self.find(addr).ok_or(EFAULT)?.clone();
+        if write && v.shared() && v.prot & PROT_WRITE == 0 {
             return Err(EFAULT);
         }
-        self.prefault(addr, 1, false)?;
         let page = page_down(addr);
+        if write && v.prot & PROT_WRITE != 0 {
+            // An ordinary write fault does it (CoW included).
+            self.prefault_as(page, write, true)?;
+        } else if paging::get_pte(self.root, page).is_none() {
+            self.fault_as(page, false, true)?;
+        }
         let e = paging::get_pte(self.root, page).ok_or(EFAULT)?;
         let old = e & paging::ADDR_MASK;
-        if frame::refcount(old) > 1 {
+        if write && !v.shared() && frame::refcount(old) > 1 {
+            // Still shared (file page, fork): copy, keeping the protection.
             let n = frame::alloc().ok_or(ENOMEM)?;
             copy_page(n, old);
             paging::map(self.root, page, n, e & !(paging::ADDR_MASK | COW));
             frame::decref(old);
             paging::invlpg(page);
+            return Ok(n);
         }
-        Ok(())
+        Ok(old)
+    }
+
+    /// prefault of one page; `force` also on PROT_NONE.
+    fn prefault_as(&mut self, page: u64, write: bool, force: bool) -> KResult<()> {
+        match paging::get_pte(self.root, page) {
+            Some(e) if !write || e & W != 0 => Ok(()),
+            _ => self.fault_as(page, write, force),
+        }
     }
 
     pub fn set_brk(&mut self, new: u64) -> u64 {

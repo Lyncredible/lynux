@@ -179,10 +179,13 @@ fn dump_owner(pid: u32) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
-/// /proc/<pid>/mem: the address space as a file (ptrace access required).
+/// /proc/<pid>/mem: the address space as a file; /proc/<pid>/auxv: its
+/// auxiliary vector. Both need ptrace read access, checked at open; the
+/// address space is the one at open time.
 struct MemFile {
     ino: u64,
     pid: u32,
+    auxv: bool,
     mm: Option<Arc<crate::mm::vm::Mm>>,
 }
 
@@ -192,7 +195,7 @@ impl Node for MemFile {
         Stat {
             uid,
             gid,
-            ..stat_of(self.ino, S_IFREG | 0o600, 0)
+            ..stat_of(self.ino, S_IFREG | if self.auxv { 0o400 } else { 0o600 }, 0)
         }
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
@@ -203,13 +206,25 @@ impl Node for MemFile {
         Ok(Arc::new(MemFile {
             ino: self.ino,
             pid: self.pid,
+            auxv: self.auxv,
             mm: Some(thread_of(self.pid)?.mm()),
         }))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        self.access(off, buf, task::ptrace::Access::Read)
+        if self.auxv {
+            let mm = self.mm.as_ref().ok_or(EIO)?;
+            let v = mm.inner.lock().auxv.clone();
+            let s = (off as usize).min(v.len());
+            let n = buf.len().min(v.len() - s);
+            buf[..n].copy_from_slice(&v[s..s + n]);
+            return Ok(n);
+        }
+        self.access(off, buf, task::ptrace::Access::ForceRead)
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if self.auxv {
+            return Err(EINVAL);
+        }
         let mut b = buf.to_vec();
         self.access(off, &mut b, task::ptrace::Access::Force)
     }
@@ -731,11 +746,17 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "mountinfo" => genf(ino, move || mountinfo(pid).into_bytes()),
                 "ns" => ns_dir(pid),
                 "net" => net_dir(pid),
-                "mem" => Arc::new(MemFile { ino, pid, mm: None }),
-                "auxv" => genf(ino, move || {
-                    thread_of(pid)
-                        .map(|t| t.mm().inner.lock().auxv.clone())
-                        .unwrap_or_default()
+                "mem" => Arc::new(MemFile {
+                    ino,
+                    pid,
+                    auxv: false,
+                    mm: None,
+                }),
+                "auxv" => Arc::new(MemFile {
+                    ino,
+                    pid,
+                    auxv: true,
+                    mm: None,
                 }),
                 "uid_map" => userns_file(pid, ino, "uid_map"),
                 "gid_map" => userns_file(pid, ino, "gid_map"),

@@ -467,28 +467,33 @@ pub fn reaped(me: &Process, pid: u32) {
 pub enum Access {
     Read,
     Write,
-    /// Write even to read-only private mappings (ptrace, /proc/<pid>/mem).
+    /// Debugger access whatever the protection (ptrace, /proc/<pid>/mem):
+    /// read, or write (private mappings copied on write).
+    ForceRead,
     Force,
 }
 
 /// Copy to/from another address space; returns bytes done (Err if none).
 pub fn access_mm(mm: &Mm, addr: u64, buf: &mut [u8], how: Access) -> KResult<usize> {
-    let write = how != Access::Read;
+    let write = matches!(how, Access::Write | Access::Force);
     let mut done = 0;
     let mut m = mm.inner.lock();
     while done < buf.len() {
         let a = addr.checked_add(done as u64).ok_or(EFAULT)?;
         let n = (4096 - (a & 0xfff) as usize).min(buf.len() - done);
-        let r = if how == Access::Force {
-            m.force_write(a)
+        let pa = if matches!(how, Access::Force | Access::ForceRead) {
+            match m.force_page(a, write) {
+                Ok(f) => f + (a & 0xfff),
+                Err(_) => break,
+            }
         } else {
-            m.prefault(a, n as u64, write)
-        };
-        if r.is_err() {
-            break;
-        }
-        let Some(pa) = crate::mm::paging::translate(m.root, a) else {
-            break;
+            if m.prefault(a, n as u64, write).is_err() {
+                break;
+            }
+            match crate::mm::paging::translate(m.root, a) {
+                Some(pa) => pa,
+                None => break,
+            }
         };
         let p = crate::phys_to_virt(pa);
         unsafe {
@@ -847,7 +852,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     match req {
         PEEKTEXT | PEEKDATA => {
             let mut b = [0u8; 8];
-            access_mm(&t.mm(), addr, &mut b, Access::Read).map_err(|_| EIO)?;
+            access_mm(&t.mm(), addr, &mut b, Access::ForceRead).map_err(|_| EIO)?;
             uaccess::write::<u64>(data, u64::from_le_bytes(b))?;
             Ok(0)
         }

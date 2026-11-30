@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/stat.h>
+#include <sys/prctl.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/ptrace.h>
@@ -322,6 +324,100 @@ static void t_auxv(void) {
     CHECK(seen == 3 && a[n / 8 - 2] == AT_NULL);
 }
 
+// Forced access ignores protection (PROT_NONE included) but keeps
+// copy-on-write; process_vm_readv keeps the normal checks.
+static void t_prot_none(void) {
+    char *pg = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pg != MAP_FAILED);
+    pg[0] = 'A';
+    CHECK(mprotect(pg, 8192, PROT_NONE) == 0);
+    int fd = open("/proc/self/mem", O_RDWR);
+    char b = 0;
+    CHECK(pread(fd, &b, 1, (uintptr_t)pg) == 1 && b == 'A');
+    CHECK(pwrite(fd, "B", 1, (uintptr_t)pg) == 1);
+    CHECK(pread(fd, &b, 1, (uintptr_t)pg + 4096) == 1 && b == 0); // never touched
+    struct iovec l = {&b, 1}, r = {pg, 1};
+    CHECK(process_vm_readv(getpid(), &l, 1, &r, 1, 0) == -1 && errno == EFAULT);
+    int ready[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(done) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        char x;
+        if (write(ready[1], "r", 1) != 1 || read(done[0], &x, 1) != 1)
+            _exit(1);
+        if (mprotect(pg, 4096, PROT_READ) != 0)
+            _exit(2);
+        _exit(pg[0] == 'C' ? 0 : 3);
+    }
+    char x;
+    CHECK(read(ready[0], &x, 1) == 1);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/mem", c);
+    int cf = open(path, O_RDWR);
+    CHECK(cf >= 0 && pwrite(cf, "C", 1, (uintptr_t)pg) == 1);
+    close(cf);
+    CHECK(write(done[1], "d", 1) == 1);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(pread(fd, &b, 1, (uintptr_t)pg) == 1 && b == 'B'); // ours unchanged
+    close(fd);
+    CHECK(mprotect(pg, 8192, PROT_READ) == 0 && pg[0] == 'B');
+    munmap(pg, 8192);
+}
+
+// auxv: 0400, owned like the process, ptrace read access needed to open.
+static void t_auxv_perm(void) {
+    struct stat s;
+    CHECK(stat("/proc/self/auxv", &s) == 0 && (s.st_mode & 0777) == 0400 && s.st_uid == 0);
+    int ready[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(done) == 0);
+    pid_t a = fork();
+    if (a == 0) {
+        char x;
+        if (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 0) != 0)
+            _exit(1);
+        if (write(ready[1], "r", 1) != 1 || read(done[0], &x, 1) != 1)
+            _exit(2);
+        _exit(0);
+    }
+    char x, path[64];
+    CHECK(read(ready[0], &x, 1) == 1);
+    snprintf(path, sizeof path, "/proc/%d/auxv", a);
+    // Not dumpable: owned by root; root (CAP_SYS_PTRACE) may still read it.
+    CHECK(stat(path, &s) == 0 && s.st_uid == 0);
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    pid_t parent = getpid();
+    pid_t b = fork();
+    if (b == 0) {
+        char p2[64];
+        if (setgid(1000) || setuid(1000))
+            _exit(1);
+        if (open(path, O_RDONLY) != -1 || errno != EACCES)
+            _exit(2); // same uid, but not dumpable
+        snprintf(p2, sizeof p2, "/proc/%d/auxv", parent);
+        if (open(p2, O_RDONLY) != -1 || errno != EACCES)
+            _exit(3); // another uid
+        // setuid cleared dumpable (the file became root's); our own is
+        // readable once dumpable again.
+        if (prctl(PR_SET_DUMPABLE, 1) != 0)
+            _exit(5);
+        int f = open("/proc/self/auxv", O_RDONLY);
+        unsigned long v[2];
+        if (f < 0 || read(f, v, sizeof v) != sizeof v)
+            _exit(4);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(b, &st, 0) == b);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        printf("auxv child status %#x\n", st);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(write(done[1], "d", 1) == 1);
+    CHECK(waitpid(a, &st, 0) == a && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 static void t_personality(void) {
     CHECK(personality(0xffffffff) == 0);
     CHECK(personality(ADDR_NO_RANDOMIZE) == 0);
@@ -349,6 +445,8 @@ int main(void) {
     puts("syscall info ok");
     t_proc_mem();
     t_auxv();
+    t_prot_none();
+    t_auxv_perm();
     t_personality();
     puts("TEST PASS debug");
     return 0;
