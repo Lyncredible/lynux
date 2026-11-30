@@ -177,6 +177,33 @@ fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/<pid>/timens_offsets: the process's time namespace for children.
+fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
+    let ns_of = move || {
+        task::find_process(pid)
+            .map(|p| p.ns.lock().time_children.clone())
+            .ok_or(ESRCH)
+    };
+    Arc::new(CtlFile {
+        ino,
+        owner: Box::new(move || {
+            task::find_process(pid)
+                .filter(|p| p.dumpable.load(core::sync::atomic::Ordering::Relaxed))
+                .map(|p| {
+                    let c = *p.cred.lock();
+                    (c.euid, c.egid)
+                })
+                .unwrap_or((0, 0))
+        }),
+        get: Box::new(move || {
+            ns_of()
+                .map(|n| n.show_offsets().into_bytes())
+                .unwrap_or_default()
+        }),
+        put: Box::new(move |off, buf| ns_of()?.write_offsets(off, buf)),
+    })
+}
+
 /// Symlink with computed target; optionally a magic link to an object.
 struct Link {
     ino: u64,
@@ -415,7 +442,7 @@ fn pid_stat(p: &Arc<Process>) -> String {
         20 + nice,
         nice,
         p.threads.lock().len(),
-        clock_t(p.start_ns),
+        clock_t(crate::ns::clock_to_ns(7, p.start_ns)),
         vsize,
         rss,
         u64::MAX,
@@ -588,7 +615,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 20] = [
+    const NAMES: [(&str, Kind); 21] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -609,6 +636,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("gid_map", Kind::File),
         ("setgroups", Kind::File),
         ("net", Kind::Dir),
+        ("timens_offsets", Kind::File),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -681,6 +709,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "uid_map" => userns_file(pid, ino, "uid_map"),
                 "gid_map" => userns_file(pid, ino, "gid_map"),
                 "setgroups" => userns_file(pid, ino, "setgroups"),
+                "timens_offsets" => timens_file(pid, ino),
                 "statm" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_statm(&p).into_bytes())
@@ -815,8 +844,8 @@ fn proc_stat() -> String {
         CPU_SYS.load(Relaxed) / d,
         CPU_IDLE.load(Relaxed) / d,
     );
-    let btime =
-        (crate::arch::time::realtime_ns() - crate::arch::time::monotonic_ns()) / 1_000_000_000;
+    let boot = crate::ns::clock_to_ns(7, crate::arch::time::monotonic_ns());
+    let btime = crate::arch::time::realtime_ns().saturating_sub(boot) / 1_000_000_000;
     let threads: Vec<_> = task::all_processes()
         .iter()
         .flat_map(|p| p.threads.lock().clone())
@@ -1037,7 +1066,7 @@ pub fn root() -> Arc<dyn Node> {
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
                 "vmstat" => genf(ino, || vmstat().into_bytes()),
                 "uptime" => genf(ino, || {
-                    let ns = crate::arch::time::monotonic_ns();
+                    let ns = crate::ns::clock_to_ns(7, crate::arch::time::monotonic_ns());
                     let idle = task::acct::CPU_IDLE.load(core::sync::atomic::Ordering::Relaxed)
                         * (1_000_000_000 / crate::arch::time::HZ);
                     format!(

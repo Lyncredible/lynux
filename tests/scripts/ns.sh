@@ -129,4 +129,19 @@ ip addr del 10.9.0.1/24 dev lo
 ! ip -4 addr show lo | grep -q 10.9.0.1
 '
 echo "ip ok"
+# Time namespaces: a shifted boot clock for uptime, entered with nsenter.
+up=$(cut -d. -f1 /proc/uptime)
+u2=$(unshare -T --boottime 86400 -f cut -d. -f1 /proc/uptime)
+[ $((u2 - up)) -ge 86400 ] && [ $((u2 - up)) -le 86410 ] || { echo "FAIL boottime $up $u2"; exit 1; }
+unshare -T --boottime 172800 -f uptime | grep -q "up 2 days" || { unshare -T --boottime 172800 -f uptime; echo "FAIL uptime"; exit 1; }
+unshare -T --monotonic 1000 -f sleep 5 &
+sleep 1
+p=$(pgrep -n -x sleep)
+[ "$(readlink /proc/$p/ns/time)" != "$(readlink /proc/self/ns/time)" ] || { echo "FAIL time ns"; exit 1; }
+grep -q "monotonic *1000 *0" /proc/$p/timens_offsets || { cat /proc/$p/timens_offsets; echo "FAIL offsets"; exit 1; }
+m=$(nsenter -t "$p" -T python3 -c 'import time; print(int(time.monotonic()))')
+[ "$m" -ge 1000 ] || { echo "FAIL nsenter $m"; exit 1; }
+lsns -t time | grep -q "unshare\|sleep" || { lsns -t time; echo "FAIL lsns"; exit 1; }
+kill $p; wait
+echo "timens ok"
 echo "TEST PASS ns-tools"

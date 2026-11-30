@@ -24,8 +24,8 @@ as on Linux.
   The scheduler stays round-robin for every policy.
 - Limits: namespaces belong to the process, so a multithreaded process
   can't unshare or join them (EINVAL), and CLONE_THREAD can't create them.
-  Cgroup and time namespaces exist only as the initial ones (EINVAL to
-  create). SCHED_DEADLINE is unsupported.
+  Cgroup namespaces exist only as the initial one (EINVAL to create).
+  SCHED_DEADLINE is unsupported.
 
 ## Part 2: user namespaces
 - [x] `userns.rs`: namespace tree (33 levels; ENOSPC beyond), owner ids,
@@ -126,3 +126,19 @@ the added address).
 
 Tests: `procnet` (C; also passes on real Linux), `ns-tools` (`ss -tlnp`
 outside and in new namespaces).
+
+## Part 7: time namespaces
+
+- [x] CLONE_NEWTIME (unshare, clone, setns): offsets of CLOCK_MONOTONIC
+  (_RAW, _COARSE) and CLOCK_BOOTTIME (_ALARM), set through
+  `/proc/<pid>/timens_offsets` (CAP_SYS_TIME; EACCES once a process has
+  entered, ERANGE below zero). unshare changes `time_for_children`; children
+  enter it (not CLONE_VM ones without new namespaces, as Linux).
+- [x] Offsets apply to clock_gettime/getres, absolute clock_nanosleep and
+  FUTEX_WAIT_BITSET, `/proc/uptime`, sysinfo, `/proc/stat` btime and
+  process start times.
+- [x] nsfs ioctls: NS_GET_USERNS, NS_GET_PARENT, NS_GET_NSTYPE,
+  NS_GET_OWNER_UID (`lsns`).
+
+Tests: `timens` (C; also passes on real Linux), `ns-tools` (`unshare -T
+--boottime` with `uptime`, `nsenter -T`, `lsns -t time`).
