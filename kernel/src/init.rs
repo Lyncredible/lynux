@@ -87,6 +87,7 @@ pub fn setup_dev() {
     ensure_dir(&root, "sys", 0o555);
     ensure_dir(&root, "root", 0o700);
     crate::fs::procfs::mount_proc();
+    crate::fs::sysfs::mount_sys();
     crate::pty::mount_devpts();
 }
 
