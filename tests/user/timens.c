@@ -167,6 +167,46 @@ int main(void) {
     CHECK(ioctl(tf, 0xb704, &owner) == -1 && errno == EINVAL);
     close(uf);
     close(tf);
+
+    // Owners across nested user namespaces: visible downward only.
+    int up[2], down[2];
+    CHECK(pipe(up) == 0 && pipe(down) == 0);
+    struct stat init_user;
+    CHECK(stat("/proc/self/ns/user", &init_user) == 0);
+    pid_t k = fork();
+    if (k == 0) {
+        if (unshare(CLONE_NEWUSER) != 0 || unshare(CLONE_NEWUTS) != 0)
+            _exit(2);
+        int f = open("/proc/self/ns/uts", O_RDONLY);
+        int u = ioctl(f, 0xb701);
+        struct stat s1, s2;
+        if (u < 0 || fstat(u, &s1) != 0 || stat("/proc/self/ns/user", &s2) != 0 || s1.st_ino != s2.st_ino)
+            _exit(3);
+        // Our user namespace's parent and owner are above us.
+        int me = open("/proc/self/ns/user", O_RDONLY);
+        if (ioctl(me, 0xb702) != -1 || errno != EPERM)
+            _exit(4);
+        if (ioctl(me, 0xb701) != -1 || errno != EPERM)
+            _exit(5);
+        char x;
+        if (write(up[1], "r", 1) != 1 || read(down[0], &x, 1) != 1)
+            _exit(6);
+        _exit(0);
+    }
+    char x;
+    CHECK(read(up[0], &x, 1) == 1);
+    snprintf(path, sizeof path, "/proc/%d/ns/uts", k);
+    int kf = open(path, O_RDONLY);
+    int ku = ioctl(kf, 0xb701);
+    CHECK(ku >= 0);
+    snprintf(path, sizeof path, "/proc/%d/ns/user", k);
+    struct stat ks, kus;
+    CHECK(stat(path, &ks) == 0 && fstat(ku, &kus) == 0 && ks.st_ino == kus.st_ino);
+    int kn = open(path, O_RDONLY);
+    int kp = ioctl(kn, 0xb702);
+    CHECK(kp >= 0 && fstat(kp, &kus) == 0 && kus.st_ino == init_user.st_ino);
+    CHECK(write(down[1], "x", 1) == 1);
+    CHECK(status(k) == 0);
     printf("TEST PASS timens\n");
     return 0;
 }

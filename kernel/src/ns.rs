@@ -402,16 +402,21 @@ impl Node for NsFile {
         const NS_GET_PARENT: u32 = 0xb702;
         const NS_GET_NSTYPE: u32 = 0xb703;
         const NS_GET_OWNER_UID: u32 = 0xb704;
-        // A namespace file for `kind`/`ns`, if visible from the caller's
-        // user namespace (as Linux: else EPERM).
-        let open = |kind: &'static str, ns: Namespaces, owner: &Arc<UserNs>| -> KResult<u64> {
-            if !owner.covers(&userns::current()) {
-                return Err(EPERM);
-            }
+        let n = &self.ns;
+        let install = |kind: &'static str, ns: Namespaces| -> KResult<u64> {
             let f = crate::fd::File::new(NsFile::node(kind, ns), 0, String::new());
             crate::syscall::fs::install_fd(f, true)
         };
-        let n = &self.ns;
+        // A user namespace file, if it is the caller's user namespace or one
+        // below it (as Linux ns_get_owner: else EPERM).
+        let open_user = |owner: Arc<UserNs>| -> KResult<u64> {
+            if !userns::current().covers(&owner) {
+                return Err(EPERM);
+            }
+            let mut ns = n.clone();
+            ns.user = owner;
+            install("user", ns)
+        };
         match cmd {
             NS_GET_NSTYPE => Ok(flag_of(self.kind)),
             NS_GET_USERNS => {
@@ -427,17 +432,10 @@ impl Node for NsFile {
                     "time_for_children" => n.time_children.owner.clone(),
                     _ => userns::init(),
                 };
-                let mut ns = n.clone();
-                ns.user = owner.clone();
-                open("user", ns, &owner)
+                open_user(owner)
             }
             NS_GET_PARENT => match self.kind {
-                "user" => {
-                    let p = n.user.parent.clone().ok_or(EPERM)?;
-                    let mut ns = n.clone();
-                    ns.user = p.clone();
-                    open("user", ns, &p)
-                }
+                "user" => open_user(n.user.parent.clone().ok_or(EPERM)?),
                 "pid" | "pid_for_children" => {
                     let me = if self.kind == "pid" {
                         &n.pid
@@ -451,8 +449,7 @@ impl Node for NsFile {
                     }
                     let mut ns = n.clone();
                     ns.pid = p;
-                    let owner = ns.pid.owner.clone();
-                    open("pid", ns, &owner)
+                    install("pid", ns)
                 }
                 _ => Err(EINVAL),
             },
