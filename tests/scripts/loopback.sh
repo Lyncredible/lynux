@@ -30,4 +30,10 @@ import socket
 s = socket.create_server(("::1", 0), family=socket.AF_INET6)
 c = socket.create_connection(("::1", s.getsockname()[1])); a, peer = s.accept()
 c.sendall(b"v6"); print("py6", a.recv(10).decode(), peer[0])'
+# ping (ICMP datagram sockets): loopback, the host, IPv6, and as uid 1000.
+ping -c2 -i0.2 -W2 127.0.0.1 | grep -q "2 received"
+ping -c1 -W2 10.0.2.2 | grep -q "1 received"
+ping -6 -c1 -W2 ::1 | grep -q "1 received"
+setpriv --reuid=1000 --regid=1000 --clear-groups ping -c1 -W2 localhost | grep -q "1 received"
+echo "ping ok"
 echo "TEST PASS loopback"

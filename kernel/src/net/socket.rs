@@ -165,6 +165,8 @@ pub struct Ancillary {
     pub fds: Vec<Arc<crate::fd::File>>,
     /// SCM_CREDENTIALS (pid, uid, gid), delivered when SO_PASSCRED is set.
     pub cred: Option<[u32; 3]>,
+    /// Other control messages received: (level, type, data).
+    pub extra: Vec<(i32, i32, Vec<u8>)>,
 }
 
 /// Operations shared by all socket families.

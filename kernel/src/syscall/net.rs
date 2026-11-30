@@ -53,7 +53,9 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
             match (kind, proto) {
                 (SOCK_STREAM, 0 | 6) => InetSocket::new(true, v6),
                 (SOCK_DGRAM, 0 | 17) => InetSocket::new(false, v6),
-                (SOCK_DGRAM, 1) | (3, _) => return Err(EACCES), // ICMP/raw
+                (SOCK_DGRAM, 1) if !v6 => crate::net::icmp::IcmpSocket::new(false),
+                (SOCK_DGRAM, 58) if v6 => crate::net::icmp::IcmpSocket::new(true),
+                (3, _) => return Err(EPERM), // raw: no CAP_NET_RAW sockets
                 _ => return Err(EPROTONOSUPPORT),
             }
         }
@@ -233,14 +235,22 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
     } else {
         h.controllen as usize
     };
-    let push = |out: &mut Vec<u8>, ty: i32, data: &[u8]| {
+    let push_at = |out: &mut Vec<u8>, level: i32, ty: i32, data: &[u8]| {
         let clen = 16 + data.len();
         out.extend_from_slice(&(clen as u64).to_le_bytes());
-        out.extend_from_slice(&SOL_SOCKET.to_le_bytes());
+        out.extend_from_slice(&level.to_le_bytes());
         out.extend_from_slice(&ty.to_le_bytes());
         out.extend_from_slice(data);
         out.resize(out.len().next_multiple_of(8).min(room.max(out.len())), 0);
     };
+    let push = |out: &mut Vec<u8>, ty: i32, data: &[u8]| push_at(out, SOL_SOCKET, ty, data);
+    for (level, ty, d) in &anc.extra {
+        if out.len() + (16 + d.len()).next_multiple_of(8) <= room {
+            push_at(&mut out, *level, *ty, d);
+        } else {
+            trunc = MSG_CTRUNC;
+        }
+    }
     if let Some(mut c) = anc.cred {
         // As the receiver's PID and user namespaces see them.
         c[0] = crate::pidns::vnr(c[0]);

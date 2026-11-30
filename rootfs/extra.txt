@@ -68,6 +68,7 @@ cmd:ionice
 cmd:unshare
 cmd:nsenter
 cmd:ip
+cmd:ping
 cmd:ss
 cmd:prlimit
 cmd:xxd
