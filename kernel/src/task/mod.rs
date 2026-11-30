@@ -1,5 +1,6 @@
 //! Tasks (threads), processes (thread groups) and the round-robin scheduler.
 pub mod acct;
+pub mod coredump;
 pub mod cred;
 pub mod exit;
 pub mod itimer;
