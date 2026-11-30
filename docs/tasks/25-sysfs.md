@@ -13,5 +13,5 @@
 - [x] name_to_handle_at (303): EOPNOTSUPP. cpuinfo flags include `lm`.
 - [ ] `class/net` (per network namespace), writable attributes, partitions.
 
-Tests: `sysfs` (lscpu, lsblk with FSTYPE, nproc, sysfs mount), `sysfs-ro`
+Tests: `sysfs` (lscpu, lsblk, blkid, nproc, sysfs mount), `sysfs-ro`
 (also passes on reference Linux).

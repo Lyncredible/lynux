@@ -17,12 +17,9 @@ want() {
 want "readlink -f /sys/dev/block/254:0" /sys/devices/virtual/block/vda
 want "cat /sys/block/vda/size" $((64 * 2048))
 want "lsblk -dnb -o NAME,MAJ:MIN,SIZE,TYPE | tr -s ' '" "vda 254:0 67108864 disk"
-if [ "$(lsblk -dn -o FSTYPE /dev/vda)" != ext3 ]; then
-    # Diagnose: lsblk and libblkid debug logs.
-    LSBLK_DEBUG=all LIBBLKID_DEBUG=all lsblk -dn -o FSTYPE /dev/vda 2>&1 | grep -v "^$" | head -150
-    echo "FAIL: lsblk FSTYPE"
-    exit 1
-fi
+# lsblk takes FSTYPE from udev when libudev accepts /sys, and there is no
+# udevd here (as on Linux without it); blkid probes the device itself.
+want "blkid -o value -s TYPE /dev/vda" ext3
 echo "block ok"
 mkdir -p /mnt/s
 mount -t sysfs sysfs /mnt/s
