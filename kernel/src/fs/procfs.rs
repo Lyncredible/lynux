@@ -854,9 +854,48 @@ fn cpuinfo() -> String {
     )
 }
 
-/// /proc/<pid>/net: the process's network namespace, read when opened.
+/// A /proc/<pid>/net file. Opening it pins the process's network namespace
+/// for that open file (Linux seq_open_net); rereads refresh from it.
+struct NetFile {
+    ino: u64,
+    pid: u32,
+    name: &'static str,
+}
+
+impl NetFile {
+    fn pinned(&self) -> KResult<Arc<GenFile>> {
+        let p = task::find_process(self.pid).ok_or(ENOENT)?;
+        let ns = p.ns.lock().net.clone();
+        let name = self.name;
+        Ok(Arc::new(GenFile {
+            ino: self.ino,
+            genf: Box::new(move || {
+                crate::net::procnet::file(&ns, name)
+                    .unwrap_or_default()
+                    .into_bytes()
+            }),
+        }))
+    }
+}
+
+impl Node for NetFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o444, 0)
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.pinned()?.open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.pinned()?.read_at(off, buf, nb)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/<pid>/net: the process's network namespace.
 fn net_dir(pid: u32) -> Arc<dyn Node> {
-    use crate::net::procnet::{FILES, file};
+    use crate::net::procnet::FILES;
     Arc::new(Dir {
         ino: ino_for(pid, 6, 0),
         parent: Some(Box::new(move || pid_dir(pid))),
@@ -864,14 +903,10 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
         get: Box::new(move |name| {
             let i = FILES.iter().position(|n| *n == name).ok_or(ENOENT)?;
             task::find_process(pid).ok_or(ENOENT)?;
-            Ok(genf(ino_for(pid, 6, 1 + i as u32), move || {
-                task::find_process(pid)
-                    .and_then(|p| {
-                        let ns = p.ns.lock().net.clone();
-                        file(&ns, FILES[i])
-                    })
-                    .unwrap_or_default()
-                    .into_bytes()
+            Ok(Arc::new(NetFile {
+                ino: ino_for(pid, 6, 1 + i as u32),
+                pid,
+                name: FILES[i],
             }))
         }),
     })

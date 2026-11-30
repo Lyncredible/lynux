@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -71,6 +72,20 @@ static int unix_row(unsigned long want, unsigned flags, const char *path) {
     return found;
 }
 
+// Whether open /proc/net file `fd`, reread from offset 0, lists `want`.
+static int fd_has(int fd, unsigned long want) {
+    static char buf[65536];
+    int n = pread(fd, buf, sizeof buf - 1, 0);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    for (char *line = strchr(buf, '\n'); line && line[1]; line = strchr(line + 1, '\n')) {
+        unsigned long i;
+        if (sscanf(line + 1, "%*d: %*s %*s %*x %*s %*s %*s %*d %*d %lu", &i) == 1 && i == want)
+            return 1;
+    }
+    return 0;
+}
+
 static int lo_up(void) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq r = {0};
@@ -112,6 +127,16 @@ int main(void) {
     CHECK(connect(u, (void *)&a, sizeof a) == 0);
     CHECK(row("/proc/net/udp", ino(u), l, r, &st) && strcmp(r, "0100007F:1E83") == 0 && st == 1);
 
+    // A fresh socket connected without bind is autobound and listed.
+    int uc = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(connect(uc, (void *)&a, sizeof a) == 0);
+    CHECK(row("/proc/net/udp", ino(uc), l, r, &st) && strcmp(r, "0100007F:1E83") == 0 && st == 1);
+    int uc6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 d6 = {.sin6_family = AF_INET6, .sin6_port = htons(7813)};
+    d6.sin6_addr = in6addr_loopback;
+    CHECK(connect(uc6, (void *)&d6, sizeof d6) == 0);
+    CHECK(row("/proc/net/udp6", ino(uc6), l, r, &st) && st == 1);
+
     int l6 = socket(AF_INET6, SOCK_STREAM, 0);
     struct sockaddr_in6 a6 = {.sin6_family = AF_INET6, .sin6_port = htons(7813)};
     a6.sin6_addr = in6addr_loopback;
@@ -140,11 +165,22 @@ int main(void) {
     pid_t k = fork();
     if (k == 0) {
         char ch;
+        close(p[1]);
         read(p[0], &ch, 1);
         _exit(0);
     }
     char outer[32];
     snprintf(outer, sizeof outer, "/proc/%d/net/tcp", k);
+    // Files opened now keep this namespace: one of ours, one of the child's.
+    int self_fd = open("/proc/self/net/tcp", O_RDONLY);
+    int kid_fd = open(outer, O_RDONLY);
+    CHECK(self_fd >= 0 && kid_fd >= 0 && fd_has(self_fd, ino(ls)));
+    // Rereads refresh: a listener made after the open shows up.
+    int late = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la = a;
+    la.sin_port = htons(7814);
+    CHECK(bind(late, (void *)&la, sizeof la) == 0 && listen(late, 1) == 0);
+    CHECK(fd_has(self_fd, ino(late)));
     CHECK(unshare(CLONE_NEWNET) == 0 && lo_up());
     CHECK(row(outer, ino(ls), l, r, &st) && st == 0x0a);
     CHECK(!row("/proc/net/tcp", ino(ls), l, r, &st));
@@ -153,7 +189,13 @@ int main(void) {
     CHECK(bind(ls2, (void *)&a, sizeof a) == 0 && listen(ls2, 1) == 0);
     CHECK(row("/proc/net/tcp", ino(ls2), l, r, &st) && st == 0x0a);
     CHECK(!row(outer, ino(ls2), l, r, &st));
+    // The fd opened before unshare still reads the old namespace.
+    CHECK(fd_has(self_fd, ino(ls)) && fd_has(self_fd, ino(late)) && !fd_has(self_fd, ino(ls2)));
+    // ... and the child's, after the child has exited.
     close(p[1]);
+    int ws;
+    CHECK(waitpid(k, &ws, 0) == k);
+    CHECK(fd_has(kid_fd, ino(ls)));
     unlink(xa.sun_path);
     if (fails == 0) printf("TEST PASS procnet\n");
     return fails != 0;

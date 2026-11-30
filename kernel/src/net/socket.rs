@@ -701,7 +701,12 @@ impl SocketOps for InetSocket {
                     Some(ep)
                 }
             };
-            self.st.lock().remote = remote;
+            let mut st = self.st.lock();
+            if remote.is_some() {
+                // connect autobinds a local port, as Linux.
+                self.ns.with(|s| self.udp_handle(s, &mut st))?;
+            }
+            st.remote = remote;
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
