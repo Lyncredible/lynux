@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/icmp6.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
 #include <poll.h>
@@ -47,6 +49,37 @@ static void lo_up(void) {
     close(s);
 }
 
+// Add address `ip`/`plen` to lo through netlink (no DAD for IPv6).
+static int add_addr(int fam, const char *ip, int plen) {
+    struct {
+        struct nlmsghdr h;
+        struct ifaddrmsg a;
+        char attrs[64];
+    } r = {0};
+    unsigned char in[16];
+    int alen = fam == AF_INET ? 4 : 16;
+    inet_pton(fam, ip, in);
+    r.h.nlmsg_type = RTM_NEWADDR;
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+    r.a = (struct ifaddrmsg){.ifa_family = fam, .ifa_prefixlen = plen, .ifa_index = 1,
+                             .ifa_flags = IFA_F_NODAD};
+    int off = NLMSG_LENGTH(sizeof r.a);
+    for (int t = IFA_ADDRESS; t <= IFA_LOCAL; t++) {
+        struct rtattr *at = (void *)((char *)&r + off);
+        at->rta_type = t;
+        at->rta_len = RTA_LENGTH(alen);
+        memcpy(RTA_DATA(at), in, alen);
+        off += RTA_ALIGN(at->rta_len);
+    }
+    r.h.nlmsg_len = off;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    char buf[512];
+    int ok = send(s, &r, off, 0) == off && recv(s, buf, sizeof buf, 0) > 0 &&
+             ((struct nlmsgerr *)NLMSG_DATA((struct nlmsghdr *)buf))->error == 0;
+    close(s);
+    return ok;
+}
+
 // An echo request: type, code 0, id, seq, payload.
 static int echo(unsigned char *b, int type, int id, int seq, const char *data) {
     memset(b, 0, 8);
@@ -57,6 +90,42 @@ static int echo(unsigned char *b, int type, int id, int seq, const char *data) {
     b[7] = seq;
     strcpy((char *)b + 8, data);
     return 8 + strlen(data);
+}
+
+// A ping socket of family `fam` bound to `ip` with identifier `id`.
+static int bound_sock(int fam, const char *ip, int id) {
+    int s = socket(fam, SOCK_DGRAM, fam == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6);
+    struct sockaddr_in6 a6 = {.sin6_family = AF_INET6, .sin6_port = htons(id)};
+    struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons(id)};
+    int r;
+    if (fam == AF_INET) {
+        inet_pton(AF_INET, ip, &a4.sin_addr);
+        r = bind(s, (void *)&a4, sizeof a4);
+    } else {
+        inet_pton(AF_INET6, ip, &a6.sin6_addr);
+        r = bind(s, (void *)&a6, sizeof a6);
+    }
+    return r == 0 ? s : -1;
+}
+
+// Send an echo from `s` to `ip`; whether `s` gets the reply and `other`
+// (sharing the identifier, bound elsewhere) gets nothing.
+static int only_mine(int fam, int s, int other, const char *ip) {
+    unsigned char b[64], rb[64];
+    int n = echo(b, fam == AF_INET ? ICMP_ECHO : ICMP6_ECHO_REQUEST, 0, 5, "mine");
+    struct sockaddr_in6 a6 = {.sin6_family = AF_INET6};
+    struct sockaddr_in a4 = {.sin_family = AF_INET};
+    int r;
+    if (fam == AF_INET) {
+        inet_pton(AF_INET, ip, &a4.sin_addr);
+        r = sendto(s, b, n, 0, (void *)&a4, sizeof a4);
+    } else {
+        inet_pton(AF_INET6, ip, &a6.sin6_addr);
+        r = sendto(s, b, n, 0, (void *)&a6, sizeof a6);
+    }
+    struct pollfd p = {s, POLLIN, 0};
+    return r == n && poll(&p, 1, 2000) == 1 && recv(s, rb, sizeof rb, 0) == n &&
+           recv(other, rb, sizeof rb, MSG_DONTWAIT) == -1 && errno == EAGAIN;
 }
 
 static int ident(int s) {
@@ -145,6 +214,23 @@ int main(void) {
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
     n = echo(b, ICMP_ECHO, 0, 4, "ns");
     CHECK(s >= 0 && sendto(s, b, n, 0, (void *)&lo, sizeof lo) == -1 && errno == ENETUNREACH);
+
+    // Two local addresses per family; sockets sharing an identifier but
+    // bound to different ones: the source is the bound address, and each
+    // gets only the replies to it.
+    CHECK(unshare(CLONE_NEWNET) == 0);
+    allow_ping();
+    lo_up();
+    CHECK(add_addr(AF_INET, "10.9.0.1", 24) && add_addr(AF_INET, "10.9.0.2", 24));
+    CHECK(add_addr(AF_INET6, "fd00::1", 64) && add_addr(AF_INET6, "fd00::2", 64));
+    int a = bound_sock(AF_INET, "10.9.0.2", 5000), b2 = bound_sock(AF_INET, "10.9.0.1", 5000);
+    CHECK(a >= 0 && b2 >= 0);
+    CHECK(only_mine(AF_INET, a, b2, "10.9.0.1"));
+    CHECK(only_mine(AF_INET, b2, a, "10.9.0.2"));
+    int a6 = bound_sock(AF_INET6, "fd00::2", 5001), b6 = bound_sock(AF_INET6, "fd00::1", 5001);
+    CHECK(a6 >= 0 && b6 >= 0);
+    CHECK(only_mine(AF_INET6, a6, b6, "fd00::1"));
+    CHECK(only_mine(AF_INET6, b6, a6, "fd00::2"));
     if (fails == 0) printf("TEST PASS ping\n");
     return fails != 0;
 }

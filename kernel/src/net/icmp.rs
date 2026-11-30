@@ -1,8 +1,10 @@
 //! ICMP datagram ("ping") sockets: socket(AF_INET[6], SOCK_DGRAM,
 //! IPPROTO_ICMP[V6]), as Linux net/ipv4/ping.c. Only echo requests may be
 //! sent; the kernel sets their identifier to the socket's. Only echo replies
-//! to that identifier are received, ICMP header included. IP_RECVTTL /
-//! IPV6_RECVHOPLIMIT give the hop limit as a control message.
+//! to that identifier (and to the bound address, if any) are received, ICMP
+//! header included. IP_RECVTTL / IPV6_RECVHOPLIMIT give the hop limit as a
+//! control message. Built on raw IP sockets of the stack, so the source
+//! address and the received destination and hop limit are ours to see.
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, deadline, int_opt,
     timeval_ns,
@@ -18,20 +20,22 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::icmp;
-use smoltcp::wire::IpAddress;
+use smoltcp::socket::raw;
+use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
 
 const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
 const ECHO_REQUEST6: u8 = 128;
 const ECHO_REPLY6: u8 = 129;
-/// The hop limit reported for received packets (smoltcp does not keep it).
-const TTL: i32 = 64;
+/// The hop limit of sent packets.
+const TTL: u8 = 64;
 
 /// Identifiers in use, with their socket counts: (namespace, IPv6,
 /// identifier). Autobind avoids them; an explicit bind may share one, as
 /// Linux allows.
 static IDENTS: SpinLock<BTreeMap<(u64, bool, u16), u32>> = SpinLock::new(BTreeMap::new());
+
+type Reply = (Vec<u8>, IpAddress, u8);
 
 #[derive(Default)]
 struct St {
@@ -49,8 +53,9 @@ pub struct IcmpSocket {
     ns: Arc<NetNs>,
     ino: u64,
     st: SpinLock<St>,
-    /// Echo replies taken from the stack, not yet read.
-    pending: SpinLock<VecDeque<(Vec<u8>, IpAddress)>>,
+    /// Echo replies taken from the stack, not yet read: ICMP message,
+    /// source, hop limit.
+    pending: SpinLock<VecDeque<Reply>>,
 }
 
 impl IcmpSocket {
@@ -103,20 +108,17 @@ impl IcmpSocket {
             }
             *ids.entry(key(st.ident)).or_insert(0) += 1;
         }
-        let ident = st.ident;
+        let (ver, proto) = if self.v6 {
+            (IpVersion::Ipv6, IpProtocol::Icmpv6)
+        } else {
+            (IpVersion::Ipv4, IpProtocol::Icmp)
+        };
         let h = self.ns.with(|s| {
-            let mut u = icmp::Socket::new(
-                icmp::PacketBuffer::new(
-                    vec![icmp::PacketMetadata::EMPTY; 32],
-                    vec![0u8; 64 * 1024],
-                ),
-                icmp::PacketBuffer::new(
-                    vec![icmp::PacketMetadata::EMPTY; 32],
-                    vec![0u8; 64 * 1024],
-                ),
-            );
-            let _ = u.bind(icmp::Endpoint::Ident(ident));
-            s.sockets.add(u)
+            let buf = || {
+                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 64 * 1024])
+            };
+            s.sockets
+                .add(raw::Socket::new(Some(ver), Some(proto), buf(), buf()))
         });
         st.handle = Some(h);
         Ok(h)
@@ -126,17 +128,30 @@ impl IcmpSocket {
         if self.v6 { ECHO_REPLY6 } else { ECHO_REPLY }
     }
 
-    /// Take (or with `peek`, look at) the next echo reply. Anything else the
-    /// identifier matched (our own requests, looped back) is dropped.
-    fn next(&self, h: SocketHandle, peek: bool) -> Option<(Vec<u8>, IpAddress)> {
+    /// Take (or with `peek`, look at) the next echo reply to our identifier
+    /// and bound address. Anything else (our own requests looped back,
+    /// other sockets' replies) is dropped.
+    fn next(&self, h: SocketHandle, peek: bool) -> Option<Reply> {
         let want = self.reply_type();
+        let (ident, bound) = {
+            let st = self.st.lock();
+            (st.ident, st.bound)
+        };
         let mut q = self.pending.lock();
         if q.is_empty() {
             self.ns.with(|s| {
-                let u = s.sockets.get_mut::<icmp::Socket>(h);
-                while let Ok((b, from)) = u.recv() {
-                    if b.len() >= 8 && b[0] == want {
-                        q.push_back((b.to_vec(), from));
+                let u = s.sockets.get_mut::<raw::Socket>(h);
+                while let Ok(b) = u.recv() {
+                    let Some((src, dst, hops, icmp)) = parse_ip(b) else {
+                        continue;
+                    };
+                    let id = icmp.get(4..6).map(|x| u16::from_be_bytes([x[0], x[1]]));
+                    if icmp.len() >= 8
+                        && icmp[0] == want
+                        && id == Some(ident)
+                        && bound.is_none_or(|a| a == dst)
+                    {
+                        q.push_back((icmp.to_vec(), src, hops));
                     }
                 }
             });
@@ -147,6 +162,74 @@ impl IcmpSocket {
             q.pop_front()
         }
     }
+}
+
+/// An IP packet's (source, destination, hop limit, payload).
+fn parse_ip(b: &[u8]) -> Option<(IpAddress, IpAddress, u8, &[u8])> {
+    match b.first()? >> 4 {
+        4 => {
+            let ihl = ((b[0] & 15) as usize) * 4;
+            if b.len() < ihl.max(20) {
+                return None;
+            }
+            let a = |o: usize| IpAddress::Ipv4(Ipv4Addr::new(b[o], b[o + 1], b[o + 2], b[o + 3]));
+            Some((a(12), a(16), b[8], &b[ihl..]))
+        }
+        6 if b.len() >= 40 => {
+            let a = |o: usize| {
+                IpAddress::Ipv6(Ipv6Addr::from(<[u8; 16]>::try_from(&b[o..o + 16]).unwrap()))
+            };
+            Some((a(8), a(24), b[7], &b[40..]))
+        }
+        _ => None,
+    }
+}
+
+/// The Internet checksum of `parts`, concatenated.
+fn checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum: u32 = 0;
+    for p in parts {
+        for c in p.chunks(2) {
+            sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// An IP packet from `src` to `dst` carrying ICMP message `icmp` (its
+/// checksum filled in here).
+fn packet(src: IpAddress, dst: IpAddress, icmp: &mut [u8]) -> Vec<u8> {
+    icmp[2..4].fill(0);
+    let mut p = Vec::with_capacity(40 + icmp.len());
+    match (src, dst) {
+        (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => {
+            let c = checksum(&[icmp]);
+            icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            p.extend_from_slice(&[0x45, 0]);
+            p.extend_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0x40, 0, TTL, 1, 0, 0]);
+            p.extend_from_slice(&s.octets());
+            p.extend_from_slice(&d.octets());
+            let c = checksum(&[&p]);
+            p[10..12].copy_from_slice(&c.to_be_bytes());
+        }
+        (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) => {
+            let len = (icmp.len() as u32).to_be_bytes();
+            let c = checksum(&[&s.octets(), &d.octets(), &len, &[0, 0, 0, 58], icmp]);
+            icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            p.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+            p.extend_from_slice(&[58, TTL]);
+            p.extend_from_slice(&s.octets());
+            p.extend_from_slice(&d.octets());
+        }
+        _ => unreachable!("mixed address families"),
+    }
+    p.extend_from_slice(icmp);
+    p
 }
 
 impl Drop for IcmpSocket {
@@ -236,17 +319,30 @@ impl SocketOps for IcmpSocket {
             let mut st = self.st.lock();
             (self.handle(&mut st)?, st.sndtimeo)
         };
-        let ident = self.st.lock().ident;
-        let mut pkt = buf.to_vec();
-        pkt[4..6].copy_from_slice(&ident.to_be_bytes());
+        let (ident, bound) = {
+            let st = self.st.lock();
+            (st.ident, st.bound)
+        };
+        // The bound address, else the route's preferred source.
+        let src = match bound {
+            Some(a) => a,
+            None => {
+                let links = self.ns.links.lock().clone();
+                super::netlink::lookup_route(&self.ns, &links, dest)
+                    .and_then(|r| r.src)
+                    .ok_or(ENETUNREACH)?
+            }
+        };
+        let mut icmp = buf.to_vec();
+        icmp[4..6].copy_from_slice(&ident.to_be_bytes());
+        let pkt = packet(src, dest, &mut icmp);
         let r = wait_event(&[&NET_WQ], deadline(timeo), true, || {
             self.ns.with(|s| {
-                let u = s.sockets.get_mut::<icmp::Socket>(h);
-                match u.send_slice(&pkt, dest) {
+                let u = s.sockets.get_mut::<raw::Socket>(h);
+                match u.send_slice(&pkt) {
                     Ok(()) => Some(Ok(buf.len())),
-                    Err(icmp::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
-                    Err(icmp::SendError::BufferFull) => None,
-                    Err(_) => Some(Err(ENETUNREACH)),
+                    Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
+                    Err(raw::SendError::BufferFull) => None,
                 }
             })
         });
@@ -279,7 +375,7 @@ impl SocketOps for IcmpSocket {
                 None => None,
             }
         });
-        let (pkt, from) = match r {
+        let (pkt, from, hops) = match r {
             Ok(r) => r?,
             Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
             Err(WaitError::TimedOut) => return Err(EAGAIN),
@@ -296,7 +392,8 @@ impl SocketOps for IcmpSocket {
         if recvttl {
             // IP_TTL (SOL_IP) or IPV6_HOPLIMIT (SOL_IPV6).
             let (level, ty) = if self.v6 { (41, 52) } else { (0, 2) };
-            anc.extra.push((level, ty, TTL.to_le_bytes().to_vec()));
+            anc.extra
+                .push((level, ty, (hops as i32).to_le_bytes().to_vec()));
         }
         Ok((ret, addr, mf, anc))
     }
@@ -340,7 +437,7 @@ impl SocketOps for IcmpSocket {
             (1, 38) => int_opt(if self.v6 { 58 } else { 1 }), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }), // SO_DOMAIN
             (0, 12) | (41, 51) => int_opt(st.recvttl as i32),
-            (0, 2) | (41, 16) => int_opt(TTL), // IP_TTL, IPV6_UNICAST_HOPS
+            (0, 2) | (41, 16) => int_opt(TTL as i32), // IP_TTL, IPV6_UNICAST_HOPS
             _ => int_opt(0),
         })
     }

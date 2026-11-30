@@ -681,7 +681,7 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
 }
 
 /// `ip route get`: the route a packet to `dst` takes.
-fn lookup_route(ns: &NetNs, links: &[Link], dst: IpAddress) -> Option<Route> {
+pub(crate) fn lookup_route(ns: &NetNs, links: &[Link], dst: IpAddress) -> Option<Route> {
     let host = IpCidr::new(dst, if family(&dst) == 2 { 32 } else { 128 });
     let mut r = Route {
         family: family(&dst),
