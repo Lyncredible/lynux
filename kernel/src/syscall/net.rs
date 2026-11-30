@@ -57,6 +57,7 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
                 _ => return Err(EPROTONOSUPPORT),
             }
         }
+        crate::net::netlink::AF_NETLINK => crate::net::netlink::NetlinkSocket::new(kind, proto)?,
         _ => return Err(EAFNOSUPPORT),
     };
     install(node, ty)

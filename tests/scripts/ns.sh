@@ -102,4 +102,26 @@ $U unshare -rn python3 /tests/netns.py /tmp/web/inner
 [ "$(readlink /proc/self/ns/net)" != "$(unshare -n readlink /proc/self/ns/net)" ]
 kill $web
 echo "netns ok"
+# iproute2 over netlink: the initial namespace's address and routes; a new
+# namespace (uid 1000's) configured with ip, serving HTTP on its own address.
+ip -br addr show eth0 | grep -q " 10.0.2.15/24"
+ip route | grep -q "^default via 10.0.2.2 dev eth0"
+ip route get 1.1.1.1 | grep -q "via 10.0.2.2 dev eth0 src 10.0.2.15"
+$U unshare -rn sh -ec '
+ip -br link | grep -q "^lo .*DOWN"
+ip link set lo up
+ip addr add 10.9.0.1/24 dev lo
+ip -4 -br addr show lo | grep -q " 10.9.0.1/24"
+ip route | grep -q "^10.9.0.0/24 dev lo proto kernel scope link src 10.9.0.1"
+(cd /tmp/web/inner && exec python3 -m http.server -b 10.9.0.1 8001 >/dev/null 2>&1) &
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    r=$(curl -s http://10.9.0.1:8001/who) && break
+    sleep 0.3
+done
+kill $!
+[ "$r" = inner ]
+ip addr del 10.9.0.1/24 dev lo
+! ip -4 addr show lo | grep -q 10.9.0.1
+'
+echo "ip ok"
 echo "TEST PASS ns-tools"

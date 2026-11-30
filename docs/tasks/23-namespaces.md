@@ -83,9 +83,31 @@ Tests: `pidns` (C; also passes on real Linux), `ns-tools` (`unshare -pf
 - [x] Interface ioctls: SIOCGIFCONF, SIOCGIFINDEX/NAME, SIOCG/SIFFLAGS,
   SIOCGIFADDR/NETMASK/BRDADDR/MTU/HWADDR.
 - [x] Abstract unix names are per namespace; path sockets are shared.
-- [x] connect to an unrouted destination fails with ENETUNREACH.
-- Limits: no netlink (so no `ip`/getifaddrs), veth, or /proc/net.
+- [x] connect (TCP or UDP) or sendto to an unrouted destination fails with
+  ENETUNREACH. A resolver in a new namespace no longer waits out its timeout.
+- [x] Down links keep their addresses. lo gets 127.0.0.1 and ::1 when first
+  brought up.
+- Limits: no veth, or /proc/net.
 
 Tests: `netns` (C; also passes on real Linux), `ns-tools` (HTTP server and
 curl inside `unshare -n` and unprivileged `unshare -rn`, beside one on the
 same port outside).
+
+## Part 5: netlink
+- [x] NETLINK_ROUTE sockets in the socket's network namespace. Port ids are
+  the pid first, then unique negative ones. Dumps arrive in datagrams of up
+  to 4 KiB; MSG_PEEK|MSG_TRUNC report the size.
+- [x] Links: dump, get by index or name, and set up/down or MTU.
+- [x] Addresses: dump, add and delete.
+- [x] Routes: the main table dump, `ip route get`, and the IPv4 default
+  route added or deleted.
+- [x] Changes need CAP_NET_ADMIN in the namespace's owner.
+- [x] getifaddrs and if_nameindex work through glibc. `ip` and `ss` are in
+  the rootfs.
+- [x] The NIC loops back ARP for every address the namespace has.
+- Limits: no multicast notifications (`ip monitor`), NETLINK_SOCK_DIAG, or
+  new devices.
+
+Tests: `netlink` (C; also passes on real Linux), `ns-tools` (`ip` reads the
+initial namespace, then configures uid 1000's new one and serves HTTP on
+the added address).

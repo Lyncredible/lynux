@@ -88,7 +88,7 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
             return Ok(0);
         }
         SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFBRDADDR => {
-            let (a, p) = v4(l).filter(|_| l.up).ok_or(EADDRNOTAVAIL)?;
+            let (a, p) = v4(l).ok_or(EADDRNOTAVAIL)?;
             let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
             let v = match cmd {
                 SIOCGIFADDR => a,
@@ -121,7 +121,7 @@ fn ifconf(ns: &NetNs, arg: u64) -> KResult<u64> {
     let len: i32 = uaccess::read(arg)?;
     let buf: u64 = uaccess::read(arg + 8)?;
     let mut out: Vec<[u8; IFREQ]> = Vec::new();
-    for l in ns.links.lock().iter().filter(|l| l.up) {
+    for l in ns.links.lock().iter() {
         if let Some((a, _)) = v4(l) {
             let mut r = [0u8; IFREQ];
             r[..l.name.len()].copy_from_slice(l.name.as_bytes());

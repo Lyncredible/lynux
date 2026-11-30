@@ -49,6 +49,8 @@ pub enum SockAddr {
     /// Address, port, scope id.
     Inet6(Ipv6Addr, u16, u32),
     Unix(alloc::string::String),
+    /// Port id, multicast groups.
+    Netlink(u32, u32),
 }
 
 impl SockAddr {
@@ -95,6 +97,13 @@ impl SockAddr {
                     scope,
                 ))
             }
+            super::netlink::AF_NETLINK => {
+                if b.len() < 12 {
+                    return Err(EINVAL);
+                }
+                let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+                Ok(SockAddr::Netlink(w(4), w(8)))
+            }
             _ => Err(EAFNOSUPPORT),
         }
     }
@@ -114,6 +123,13 @@ impl SockAddr {
                 v[2..4].copy_from_slice(&port.to_be_bytes());
                 v[8..24].copy_from_slice(&ip.octets());
                 v[24..28].copy_from_slice(&scope.to_le_bytes());
+                v
+            }
+            SockAddr::Netlink(pid, groups) => {
+                let mut v = vec![0u8; 12];
+                v[..2].copy_from_slice(&super::netlink::AF_NETLINK.to_le_bytes());
+                v[4..8].copy_from_slice(&pid.to_le_bytes());
+                v[8..12].copy_from_slice(&groups.to_le_bytes());
                 v
             }
             SockAddr::Unix(p) => {
@@ -580,14 +596,18 @@ impl SocketOps for InetSocket {
 
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
         if !self.stream {
-            let mut st = self.st.lock();
-            match addr {
-                SockAddr::Unspec => st.remote = None,
+            let remote = match addr {
+                SockAddr::Unspec => None,
                 a => {
                     let (ip, port) = self.ip_of(a)?;
-                    st.remote = Some(dest_ep(ip, port));
+                    let ep = dest_ep(ip, port);
+                    if !self.ns.routable(ep.addr) {
+                        return Err(ENETUNREACH);
+                    }
+                    Some(ep)
                 }
-            }
+            };
+            self.st.lock().remote = remote;
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
@@ -753,6 +773,9 @@ impl SocketOps for InetSocket {
         };
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
+        }
+        if !self.ns.routable(dest.addr) {
+            return Err(ENETUNREACH);
         }
         let timeo = self.st.lock().sndtimeo;
         wait(deadline(timeo), || {
