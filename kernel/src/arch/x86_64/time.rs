@@ -43,8 +43,11 @@ pub fn tsc_hz() -> u64 {
 
 /// Nanoseconds since boot.
 pub fn monotonic_ns() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return 0; // not calibrated yet (early boot)
+    }
     let d = rdtsc() - TSC_BOOT.load(Ordering::Relaxed);
-    let hz = TSC_HZ.load(Ordering::Relaxed).max(1);
     ((d as u128 * 1_000_000_000) / hz as u128) as u64
 }
 

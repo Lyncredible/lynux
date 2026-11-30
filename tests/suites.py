@@ -4,6 +4,7 @@
 def register(test):
     test("vfs", "test=vfs", ["TEST PASS vfs"], initrd="build/vfs.cpio")
     test("icmp-validate", "test=icmp", ["TEST PASS icmp"])
+    test("klog-ring", "test=klog", ["TEST PASS klog"])
     test("hello", "init=/bin/hello", ["TEST PASS hello"], initrd="build/user.cpio")
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
@@ -23,6 +24,7 @@ def register(test):
     test("ping", "init=/tests/ping", ["TEST PASS ping"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("netlink", "init=/tests/netlink", ["TEST PASS netlink"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procnet", "init=/tests/procnet", ["TEST PASS procnet"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
@@ -65,6 +67,7 @@ def register(test):
     test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "tail ok", "tar ok", "pidfd ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)
     test("users", "init=/bin/sh -- /tests/users.sh", ["dac ok", "git ok", "cc ok", "python ok", "TEST PASS users"], initrd=X, needs=X, timeout=180)
     test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
+    test("tools", "init=/bin/sh -- /tests/tools.sh", ["files ok", "kernel ok", "procs ok", "net ok", "TEST PASS tools"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"

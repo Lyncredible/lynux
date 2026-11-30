@@ -845,6 +845,60 @@ fn meminfo() -> String {
     )
 }
 
+/// /proc/vmstat: free pages from the frame allocator; the other counters
+/// (paging, swap, reclaim) are not kept and read 0.
+fn vmstat() -> String {
+    let (free, _) = crate::mm::frame::stats();
+    let mut out = format!("nr_free_pages {}\n", free);
+    for k in [
+        "nr_zone_inactive_anon",
+        "nr_zone_active_anon",
+        "nr_zone_inactive_file",
+        "nr_zone_active_file",
+        "nr_zone_unevictable",
+        "nr_zone_write_pending",
+        "nr_mlock",
+        "nr_inactive_anon",
+        "nr_active_anon",
+        "nr_inactive_file",
+        "nr_active_file",
+        "nr_unevictable",
+        "nr_slab_reclaimable",
+        "nr_slab_unreclaimable",
+        "nr_anon_pages",
+        "nr_mapped",
+        "nr_file_pages",
+        "nr_dirty",
+        "nr_writeback",
+        "nr_shmem",
+        "nr_kernel_stack",
+        "nr_page_table_pages",
+        "pgpgin",
+        "pgpgout",
+        "pswpin",
+        "pswpout",
+        "pgalloc_normal",
+        "pgfree",
+        "pgactivate",
+        "pgdeactivate",
+        "pgfault",
+        "pgmajfault",
+        "pgsteal_kswapd",
+        "pgsteal_direct",
+        "pgscan_kswapd",
+        "pgscan_direct",
+        "pginodesteal",
+        "slabs_scanned",
+        "kswapd_inodesteal",
+        "pageoutrun",
+        "allocstall_normal",
+    ] {
+        out.push_str(k);
+        out.push_str(" 0\n");
+    }
+    out
+}
+
 fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     format!(
@@ -913,7 +967,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 13] = [
+    const STATIC: [&str; 14] = [
         "self",
         "thread-self",
         "version",
@@ -927,6 +981,7 @@ pub fn root() -> Arc<dyn Node> {
         "sys",
         "cmdline",
         "net",
+        "vmstat",
     ];
     Arc::new(Dir {
         ino: 1,
@@ -980,6 +1035,7 @@ pub fn root() -> Arc<dyn Node> {
                 }),
                 "cpuinfo" => genf(ino, || cpuinfo().into_bytes()),
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
+                "vmstat" => genf(ino, || vmstat().into_bytes()),
                 "uptime" => genf(ino, || {
                     let ns = crate::arch::time::monotonic_ns();
                     let idle = task::acct::CPU_IDLE.load(core::sync::atomic::Ordering::Relaxed)

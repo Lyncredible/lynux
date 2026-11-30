@@ -37,4 +37,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 21 | [Event APIs: epoll, inotify, openat2, pidfd](tasks/21-events.md) | [x] |
 | 22 | [File permissions, capabilities](tasks/22-perms.md) | [x] |
 | 23 | [Namespaces, scheduling attributes](tasks/23-namespaces.md) | [~] |
+| 24 | [Everyday tools: dmesg, vmstat, archivers](tasks/24-tools.md) | [~] |
 

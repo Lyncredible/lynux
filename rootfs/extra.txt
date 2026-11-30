@@ -75,3 +75,27 @@ cmd:xxd
 tree:/usr/share/terminfo
 ?tree:/etc/terminfo
 ?tree:/usr/lib/terminfo
+# More everyday tools (verification use cases)
+cmd:lsof
+cmd:nc
+cmd:xz
+cmd:bzip2
+cmd:zstd
+cmd:rsync
+cmd:w
+cmd:who
+cmd:bc
+cmd:column
+cmd:unzip
+cmd:zip
+cmd:cpio
+cmd:fuser
+cmd:pstree
+cmd:lscpu
+cmd:lsblk
+cmd:dig
+cmd:socat
+cmd:vmstat
+cmd:dmesg
+cmd:sysctl
+cmd:patch

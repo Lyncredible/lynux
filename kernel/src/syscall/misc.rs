@@ -678,3 +678,77 @@ pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
     uaccess::write::<[i64; 2]>(ts, [0, 10_000_000])?;
     Ok(0)
 }
+
+/// syslog(2) (klogctl): the kernel log ring. As Linux with dmesg_restrict
+/// set (Ubuntu's default), every action needs CAP_SYSLOG.
+pub fn sys_syslog(ty: i32, buf: u64, len: i32) -> KResult<u64> {
+    const CAP_SYSLOG: u32 = 34;
+    if !crate::task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG) {
+        return Err(EPERM);
+    }
+    let copy = |v: &[u8]| -> KResult<u64> {
+        uaccess::write_bytes(buf, v)?;
+        Ok(v.len() as u64)
+    };
+    match ty {
+        0 | 1 | 6 | 7 => Ok(0), // CLOSE, OPEN, CONSOLE_OFF/ON
+        8 => {
+            // CONSOLE_LEVEL
+            if !(1..=8).contains(&len) {
+                return Err(EINVAL);
+            }
+            Ok(0)
+        }
+        2..=4 => {
+            if buf == 0 || len < 0 {
+                return Err(EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            let v = if ty == 2 {
+                // READ: wait for unread bytes, then consume them.
+                let r =
+                    crate::task::wait::wait_event(&[&crate::console::READERS], None, true, || {
+                        let mut log = crate::console::log();
+                        (log.unread() > 0).then(|| log.take(len as usize))
+                    });
+                r.map_err(|_| ERESTARTSYS)?
+            } else {
+                let mut log = crate::console::log();
+                let v = log.tail(len as usize);
+                if ty == 4 {
+                    log.clear();
+                }
+                v
+            };
+            copy(&v)
+        }
+        5 => {
+            crate::console::log().clear();
+            Ok(0)
+        }
+        9 => Ok(crate::console::log().unread() as u64), // SIZE_UNREAD
+        10 => Ok(crate::console::LOG_SIZE as u64),      // SIZE_BUFFER
+        _ => Err(EINVAL),
+    }
+}
+
+/// membarrier(2). One CPU: every barrier is already satisfied, so the
+/// commands only validate their arguments.
+pub fn sys_membarrier(cmd: i32, flags: u32, _cpu: i32) -> KResult<u64> {
+    // GLOBAL, GLOBAL_EXPEDITED (+REGISTER), PRIVATE_EXPEDITED (+REGISTER),
+    // the SYNC_CORE and RSEQ variants.
+    const SUPPORTED: i32 = 0x1ff;
+    const FLAG_CPU: u32 = 1;
+    match cmd {
+        0 if flags == 0 => Ok(SUPPORTED as u64), // QUERY
+        c if c > 0 && c & (c - 1) == 0 && c & SUPPORTED != 0 => {
+            if flags & !FLAG_CPU != 0 || (flags != 0 && c != 0x80) {
+                return Err(EINVAL);
+            }
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}

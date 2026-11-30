@@ -399,6 +399,10 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         438 => proc::sys_pidfd_getfd(i(a[0]), i(a[1]), a[2] as u32),
         247 => proc::sys_waitid(i(a[0]), i(a[1]), a[2], i(a[3]), a[4]),
         439 => sys_faccessat(i(a[0]), a[1], a[2] as u32, a[3] as u32),
+        103 => misc::sys_syslog(i(a[0]), a[1], i(a[2])),
+        324 => misc::sys_membarrier(i(a[0]), a[1] as u32, i(a[2])),
+        // landlock: not enabled, as a kernel booted without it.
+        444..=446 => Err(EOPNOTSUPP),
         _ => {
             crate::kprintln!(
                 "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",

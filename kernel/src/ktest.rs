@@ -10,6 +10,7 @@ pub fn run(name: &str) -> ! {
         "mm" => mm(),
         "irq" => irq(),
         "vfs" => vfs(),
+        "klog" => crate::console::ktest(),
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()
