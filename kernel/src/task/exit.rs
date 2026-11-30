@@ -84,6 +84,7 @@ fn process_exit(p: &Arc<Process>) {
         });
     }
     crate::tty::process_exited(p);
+    crate::ipc::exit(p);
     super::ptrace::tracer_exited(p);
     super::acct::note_rss(p, &current().mm());
     // The init of a PID namespace takes the namespace with it.

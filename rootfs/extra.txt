@@ -40,6 +40,9 @@ cmd:script
 cmd:strace
 cmd:top
 cmd:htop
+cmd:ipcs
+cmd:ipcmk
+cmd:ipcrm
 cmd:sqlite3
 cmd:perl
 tree:/usr/share/perl

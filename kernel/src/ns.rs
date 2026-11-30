@@ -58,6 +58,8 @@ pub struct Uts {
 pub struct Ipc {
     pub id: u64,
     pub owner: Arc<UserNs>,
+    /// System V objects.
+    pub sysv: crate::ipc::State,
 }
 
 /// A process's namespaces.
@@ -89,6 +91,7 @@ pub fn init() -> Namespaces {
             ipc: Arc::new(Ipc {
                 id: INIT_IPC_ID,
                 owner: userns::init(),
+                sysv: crate::ipc::State::new(),
             }),
             pid: crate::pidns::init(),
             pid_children: crate::pidns::init(),
@@ -117,6 +120,7 @@ impl Namespaces {
             n.ipc = Arc::new(Ipc {
                 id: new_id(),
                 owner: owner.clone(),
+                sysv: crate::ipc::State::new(),
             });
         }
         if flags & CLONE_NEWNET != 0 {
