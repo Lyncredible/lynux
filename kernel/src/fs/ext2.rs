@@ -1337,10 +1337,11 @@ impl Ext {
         if lb == u32::MAX {
             return Err(EFBIG);
         }
-        // Common case (appending): the block extends the extent before it
-        // and joins no other, so only that entry changes.
+        // Common case (appending): `lb` is a hole, and its block extends the
+        // extent before it and joins no other, so only that entry changes.
+        // (An unwritten extent at `lb` takes the split path below.)
         let mut pre = None;
-        if lb > 0 {
+        if lb > 0 && self.ext_find(ino, lb)?.is_none() {
             if let Some(p) = self.ext_find(ino, lb - 1)? {
                 let end = p.start + p.len;
                 if !p.uninit
@@ -1361,8 +1362,16 @@ impl Ext {
         let (mut exts, tree) = self.ext_load(ino)?;
         let pos = exts.partition_point(|e| e.first <= lb);
         let b;
+        // A data block allocated here, to give back if the tree can't take it.
+        let mut fresh = pre;
         if pos > 0 && lb < exts[pos - 1].first + exts[pos - 1].len {
             // Inside an extent: an unwritten one (written ones map directly).
+            if let Some(x) = pre.take() {
+                // Not reached (lb is checked above); never leak it.
+                self.free_block(x)?;
+                self.blocks_add(ino, -1)?;
+                fresh = None;
+            }
             let e = exts.remove(pos - 1);
             b = e.start + (lb - e.first);
             let x = |first, len, uninit, start| Extent {
@@ -1392,6 +1401,7 @@ impl Ext {
                 None => {
                     let b = self.alloc_block(goal)?;
                     self.blocks_add(ino, 1)?;
+                    fresh = Some(b);
                     b
                 }
             };
@@ -1408,7 +1418,11 @@ impl Ext {
         }
         ext_merge(&mut exts);
         if let Err(e) = self.ext_store(ino, &exts, tree) {
-            crate::kprintln!("ext4: inode {} extent tree update failed", ino);
+            // The tree on disk is unchanged: release the data block.
+            if let Some(x) = fresh {
+                self.free_block(x)?;
+                self.blocks_add(ino, -1)?;
+            }
             return Err(e);
         }
         Ok(b)

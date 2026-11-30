@@ -95,6 +95,35 @@ mkfs)
   umount /mnt
   e2fsck -fn /dev/vda || fail e2fsck
   ;;
+ext4edge)
+  # Extent transitions: an unwritten block right after a written one, and a
+  # tree that can't grow on a full disk.
+  mount -t ext4 /dev/vda /mnt
+  blk() { head -c 4096 /dev/zero | tr '\0' "$1"; }
+  if [ "${BOOT:-1}" = 1 ]; then
+    blk B | dd of=/mnt/pre bs=4096 seek=1 conv=notrunc 2>/dev/null
+    # Four extents (logical gaps), then fill the disk but one block.
+    for i in 0 2 4 6; do blk F | dd of=/mnt/frag bs=4096 seek=$i conv=notrunc 2>/dev/null; done
+    blk o > /mnt/one
+    sync
+    free0=$(stat -f -c %f /mnt)
+    dd if=/dev/zero of=/mnt/fill bs=4096 2>/dev/null || true
+    rm /mnt/one
+    sync
+    [ "$(stat -f -c %f /mnt)" = 1 ] || fail "free $(stat -f -c %f /mnt)"
+    # A fifth extent needs a tree block too: ENOSPC, and nothing leaks.
+    if blk F | dd of=/mnt/frag bs=4096 seek=8 conv=notrunc 2>/dev/null; then fail grew; fi
+    sync
+    [ "$(stat -f -c %f /mnt)" = 1 ] || fail "leak $(stat -f -c %f /mnt)"
+    rm /mnt/fill /mnt/frag
+    sync
+    [ "$(stat -f -c %f /mnt)" -ge $((free0 + 4)) ] || fail "recovered $free0 $(stat -f -c %f /mnt)"
+  fi
+  [ "$(head -c 4096 /mnt/pre | tr -d A | wc -c)" = 0 ] || fail pre-a
+  [ "$(tail -c 4096 /mnt/pre | tr -d B | wc -c)" = 0 ] || fail pre-b
+  [ "$(stat -c %s /mnt/pre)" = 8192 ] || fail pre-size
+  umount /mnt
+  ;;
 ext4ro)
   # A feature this driver cannot write (bigalloc): read-only.
   mount -t ext4 /dev/vda /mnt

@@ -102,6 +102,11 @@ def register(test):
     E4 = FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA
     ext("ext4", "basic", "mkfs.ext4 -q -F $IMG", ty="ext4", boots=2, check=E4)
     ext("ext4-1k", "basic", "mkfs.ext4 -q -F -b 1024 $IMG", ty="ext4", boots=2, check=E4)
+    ext("ext4-edge", "ext4edge",
+        "mkfs.ext4 -q -F $IMG && d=$(mktemp -d) && head -c 4096 /dev/zero | tr '\\0' A > $d/a"
+        " && debugfs -w -R \"write $d/a pre\" $IMG && debugfs -w -R 'fallocate /pre 1 1' $IMG && rm -rf $d",
+        size=64, ty="ext4", boots=2,
+        check=FSCK + " && ! debugfs -R 'ex /pre' $IMG 2>/dev/null | grep -q Uninit")
     ext("ext4-host", "host", POP + " && mkfs.ext4 -q -F -d $d $IMG" + HX + " && rm -rf $d", ty="ext4",
         check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
         " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux")
