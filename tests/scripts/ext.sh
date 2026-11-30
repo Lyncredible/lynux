@@ -15,8 +15,27 @@ basic)
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
     touch -d '2020-01-02 03:04:05.123456789' /mnt/persist/ts
+    if [ "$ty" = ext4 ]; then
+      # A fragmented file: one extent per write, a multi-level extent tree.
+      i=0
+      while [ $i -lt 1500 ]; do
+        dd if=/dev/urandom of=/mnt/persist/frag bs=4096 count=1 seek=$((i * 2)) conv=notrunc 2>/dev/null
+        i=$((i + 1))
+      done
+      (cd /mnt/persist && md5sum frag > fragsum)
+    fi
   else
     (cd /mnt/persist && md5sum -c sums) || fail sums
+    if [ "$ty" = ext4 ]; then
+      (cd /mnt/persist && md5sum -c fragsum) || fail frag
+      # Shrink the tree, fill a hole, then check the result.
+      head -c 2000000 /mnt/persist/frag > /tmp/f2
+      dd of=/mnt/persist/frag bs=1 seek=2000000 count=0 2>/dev/null
+      cmp /tmp/f2 /mnt/persist/frag || fail frag-trunc
+      printf hole | dd of=/mnt/persist/frag bs=1 seek=4096 conv=notrunc 2>/dev/null
+      [ "$(dd if=/mnt/persist/frag bs=1 skip=4096 count=4 2>/dev/null)" = hole ] || fail frag-hole
+      sync
+    fi
     /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
     # Nanosecond timestamps persist on large-inode volumes (mkfs default 256 bytes).
     case $(stat -c %y /mnt/persist/ts) in
@@ -77,6 +96,7 @@ mkfs)
   e2fsck -fn /dev/vda || fail e2fsck
   ;;
 ext4ro)
+  # A feature this driver cannot write (bigalloc): read-only.
   mount -t ext4 /dev/vda /mnt
   grep -q "/dev/vda /mnt ext4 ro" /proc/mounts || fail not-ro
   (cd /mnt && md5sum -c --quiet sums) || fail sums

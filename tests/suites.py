@@ -97,8 +97,14 @@ def register(test):
         " && printf 'jo\\njw -b %s %s\\njc\\n' $b $d/n | debugfs -w -f - $IMG && rm -rf $d"
         " && dumpe2fs -h $IMG | grep -q needs_recovery", size=64)
     ext("ext3-mkfs", "mkfs", None)
-    ext("ext4-ro", "ext4ro", POP + " && mkfs.ext4 -q -F -O ^64bit,^metadata_csum -d $d $IMG && rm -rf $d",
-        ty="ext4")
+    ext("ext4-ro", "ext4ro", POP + " && mkfs.ext4 -q -F -O bigalloc -d $d $IMG && rm -rf $d", ty="ext4")
+    # ext4 read-write: default features (extents, 64bit, flex_bg, metadata_csum).
+    E4 = FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA
+    ext("ext4", "basic", "mkfs.ext4 -q -F $IMG", ty="ext4", boots=2, check=E4)
+    ext("ext4-1k", "basic", "mkfs.ext4 -q -F -b 1024 $IMG", ty="ext4", boots=2, check=E4)
+    ext("ext4-host", "host", POP + " && mkfs.ext4 -q -F -d $d $IMG" + HX + " && rm -rf $d", ty="ext4",
+        check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
+        " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux")
 
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
@@ -114,4 +120,4 @@ def register(test):
     test("fullscreen", "init=/bin/sh -- /tests/fullscreen.sh", ["vim ok", "nano ok", "less ok", "htop ok", "TEST PASS fullscreen"],
          initrd=X, needs=X, timeout=120)
     test("devflow", "init=/bin/sh -- /tests/devflow.sh", ["git+make ok", "python unittest ok", "TEST PASS devflow"],
-         initrd=X, needs=X, timeout=240, disks=[(256, "mkfs.ext3 -q -F $IMG", FSCK)])
+         initrd=X, needs=X, timeout=240, disks=[(256, "mkfs.ext4 -q -F $IMG", FSCK)])
