@@ -10,6 +10,10 @@ pub fn run(name: &str) -> ! {
         "mm" => mm(),
         "irq" => irq(),
         "vfs" => vfs(),
+        "icmp" => {
+            crate::net::init();
+            crate::net::icmp::ktest()
+        }
         _ => {
             kprintln!("unknown test {}", name);
             qemu::exit(qemu::EXIT_FAILURE);

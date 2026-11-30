@@ -3,6 +3,7 @@
 //! one has `lo` and `eth0` (the NIC); a new one only `lo`, down and without
 //! addresses until first brought up, as Linux. Only up interfaces' addresses
 //! are on the stack.
+pub mod icmp;
 pub mod iface;
 pub mod netlink;
 pub mod procnet;
@@ -27,6 +28,8 @@ pub struct Stack {
     orphans: Vec<SocketHandle>,
     /// TCP listeners by socket inode.
     pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
+    /// When local addresses were last announced (see VirtioNet::announce).
+    announced: Instant,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
@@ -124,6 +127,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
         listen_q: alloc::collections::BTreeMap::new(),
+        announced: now(),
     }
 }
 
@@ -180,8 +184,19 @@ impl NetNs {
                 _ => None,
             })
             .collect();
+        let v6 = links
+            .iter()
+            .filter(|l| l.up)
+            .flat_map(|l| l.addrs.iter())
+            .filter_map(|c| match c {
+                IpCidr::Ipv6(c) if IpAddress::Ipv6(c.address()).is_unicast() => {
+                    Some(c.address().octets())
+                }
+                _ => None,
+            })
+            .collect();
         self.with(|s| {
-            s.dev.set_local(v4);
+            s.dev.set_local(v4, v6);
             s.iface.update_ip_addrs(|a| {
                 a.clear();
                 // smoltcp holds unicast addresses only (it panics on others).
@@ -377,6 +392,11 @@ impl Stack {
 
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        // Neighbor entries last 60 s; refresh our own well before.
+        if now() - self.announced > smoltcp::time::Duration::from_secs(30) {
+            self.announced = now();
+            self.dev.announce();
+        }
         self.refill();
         for _ in 0..64 {
             let r = self.iface.poll(now(), &mut self.dev, &mut self.sockets);

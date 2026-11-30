@@ -149,6 +149,28 @@ pub struct TxQueue {
     pub looped: VecDeque<Vec<u8>>,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
+    /// IPv6 addresses on the stack.
+    local6: Vec<[u8; 16]>,
+}
+
+/// Fill in the ICMPv6 checksum of an Ethernet+IPv6 frame with payload
+/// length `plen`: pseudo-header (src, dst, length, next header) + payload.
+fn icmp6_checksum(f: &mut [u8], plen: usize) {
+    f[56..58].fill(0);
+    let mut sum: u32 = 0;
+    let mut add = |b: &[u8]| {
+        for c in b.chunks(2) {
+            sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+        }
+    };
+    add(&f[22..54]);
+    add(&(plen as u32).to_be_bytes());
+    add(&[0, 0, 0, 58]);
+    add(&f[54..54 + plen]);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    f[56..58].copy_from_slice(&(!(sum as u16)).to_be_bytes());
 }
 
 /// A neighbor solicitation for ::1 (smoltcp never answers those): retarget it
@@ -165,22 +187,7 @@ fn ndp_loop(f: &mut [u8]) -> bool {
     if 54 + plen > f.len() {
         return false;
     }
-    f[56..58].fill(0);
-    // ICMPv6 checksum: pseudo-header (src, dst, length, next header) + payload.
-    let mut sum: u32 = 0;
-    let mut add = |b: &[u8]| {
-        for c in b.chunks(2) {
-            sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
-        }
-    };
-    add(&f[22..54]);
-    add(&(plen as u32).to_be_bytes());
-    add(&[0, 0, 0, 58]);
-    add(&f[54..54 + plen]);
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    f[56..58].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    icmp6_checksum(f, plen);
     true
 }
 
@@ -211,9 +218,59 @@ impl TxQueue {
 }
 
 impl VirtioNet {
-    /// Set the IPv4 addresses whose ARP requests are answered locally.
-    pub fn set_local(&mut self, v: Vec<[u8; 4]>) {
+    /// Set the IPv4 addresses whose ARP requests are answered locally, and
+    /// announce them.
+    pub fn set_local(&mut self, v: Vec<[u8; 4]>, v6: Vec<[u8; 16]>) {
         self.tx.local = v;
+        self.tx.local6 = v6;
+        self.announce();
+    }
+
+    /// Loop back an ARP reply from ourselves for each local address, so the
+    /// stack's neighbor cache knows them without asking: smoltcp sends one
+    /// ARP request per second at most, which would stall the next lookup.
+    pub fn announce(&mut self) {
+        let m = self.tx.mac;
+        for ip in self.tx.local.clone() {
+            let mut f = Vec::with_capacity(42);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2]);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&ip);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&ip);
+            self.tx.looped.push_back(f);
+        }
+        // IPv6: a neighbor advertisement (solicited, override) from each.
+        for ip in self.tx.local6.clone() {
+            let mut f = Vec::with_capacity(86);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&m);
+            f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 32, 58, 255]);
+            f.extend_from_slice(&ip);
+            f.extend_from_slice(&ip);
+            f.extend_from_slice(&[136, 0, 0, 0, 0x60, 0, 0, 0]);
+            f.extend_from_slice(&ip);
+            f.extend_from_slice(&[2, 1]);
+            f.extend_from_slice(&m);
+            icmp6_checksum(&mut f, 32);
+            self.tx.looped.push_back(f);
+        }
+    }
+
+    /// Test hook: deliver IP packet `p` to the stack as if it had arrived.
+    pub fn inject_ip(&mut self, p: &[u8]) {
+        let mut f = Vec::with_capacity(14 + p.len());
+        f.extend_from_slice(&self.tx.mac);
+        f.extend_from_slice(&self.tx.mac);
+        f.extend_from_slice(if p[0] >> 4 == 6 {
+            &[0x86, 0xdd]
+        } else {
+            &[0x08, 0x00]
+        });
+        f.extend_from_slice(p);
+        self.tx.looped.push_back(f);
     }
 
     pub fn looped_pending(&self) -> bool {
@@ -232,6 +289,7 @@ impl VirtioNet {
                 mac,
                 looped: VecDeque::new(),
                 local: Vec::new(),
+                local6: Vec::new(),
             },
         }
     }
@@ -282,6 +340,7 @@ impl VirtioNet {
                     mac,
                     looped: VecDeque::new(),
                     local: Vec::new(),
+                    local6: Vec::new(),
                 },
             })
         }
