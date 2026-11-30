@@ -76,19 +76,22 @@ impl Log {
         }
     }
 
-    /// Take up to `n` unread bytes (READ), whole lines when the reader fell
-    /// behind the ring.
+    /// Take up to `n` unread bytes (READ). When the reader fell behind the
+    /// ring, it resumes at the first whole line still kept.
     pub fn take(&mut self, n: usize) -> alloc::vec::Vec<u8> {
-        let lost = self.read < self.first();
-        let from = self.read.max(self.first());
+        let mut from = self.read.max(self.first());
+        if self.read < self.first() {
+            if let Some(nl) =
+                (from..self.head).find(|&p| self.buf[(p % LOG_SIZE as u64) as usize] == b'\n')
+            {
+                if nl + 1 < self.head {
+                    from = nl + 1;
+                }
+            }
+        }
         let to = (from + n as u64).min(self.head);
         self.read = to;
-        let v = self.bytes(from, to);
-        if lost && from > 0 {
-            Self::whole_lines(v)
-        } else {
-            v
-        }
+        self.bytes(from, to)
     }
 
     /// CLEAR: later READ_ALLs start here. Unread data stays for READ.
@@ -171,4 +174,51 @@ macro_rules! kprint {
 macro_rules! kprintln {
     () => ($crate::kprint!("\n"));
     ($($arg:tt)*) => ($crate::kprint!("{}\n", format_args!($($arg)*)));
+}
+
+/// In-kernel test (`test=klog`): after the ring wraps, short READs never
+/// come back empty while bytes are unread, and resume on a line boundary.
+pub fn ktest() {
+    let mut i = 0;
+    while log().head < 2 * LOG_SIZE as u64 + 1000 {
+        crate::kprintln!("klog fill line {}", i);
+        i += 1;
+    }
+    let mut g = log();
+    assert!(g.read < g.first());
+    // The first byte READ returns starts a record.
+    let v = g.take(1);
+    assert_eq!(v, b"<");
+    let mut total = 1;
+    for n in [1usize, 16, 7, 100].iter().cycle() {
+        if g.unread() == 0 {
+            break;
+        }
+        let v = g.take(*n);
+        assert!(!v.is_empty(), "empty READ with {} unread", g.unread());
+        total += v.len();
+    }
+    assert!(total > LOG_SIZE - 200 && total <= LOG_SIZE);
+    // Fall behind again, then advance byte by byte until the oldest kept
+    // byte is a newline: a one-byte READ must skip it, not return nothing.
+    drop(g);
+    while {
+        let g = log();
+        g.read >= g.first()
+    } {
+        crate::kprintln!("klog fill line {}", i);
+        i += 1;
+    }
+    loop {
+        let g = log();
+        if g.buf[(g.first() % LOG_SIZE as u64) as usize] == b'\n' {
+            break;
+        }
+        drop(g);
+        crate::kprint!("x");
+    }
+    let mut g = log();
+    assert!(g.read < g.first());
+    let v = g.take(1);
+    assert_eq!(v, b"<");
 }
