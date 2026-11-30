@@ -902,7 +902,7 @@ fn vmstat() -> String {
 fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     format!(
-        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov sse sse2 fxsr\nbogomips\t: {}\n\n",
+        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov pae sse sse2 fxsr syscall lm\nbogomips\t: {}\n\n",
         mhz,
         mhz * 2
     )
