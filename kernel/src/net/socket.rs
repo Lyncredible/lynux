@@ -746,6 +746,7 @@ impl SocketOps for InetSocket {
             st.handle = Some(h);
             st.remote = Some(remote);
             st.connecting = true;
+            super::bump(&self.ns.stats.tcp_active);
             h
         };
         if nonblock {
@@ -842,6 +843,7 @@ impl SocketOps for InetSocket {
         let remote = self
             .ns
             .with(|s| s.sockets.get::<tcp::Socket>(h).remote_endpoint());
+        super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
         {
             let mut st = c.st.lock();
@@ -888,7 +890,10 @@ impl SocketOps for InetSocket {
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 match u.send_slice(buf, dest) {
-                    Ok(()) => Some(Ok(buf.len())),
+                    Ok(()) => {
+                        super::bump(&self.ns.stats.udp_out);
+                        Some(Ok(buf.len()))
+                    }
                     Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
                     Err(udp::SendError::BufferFull) => None,
                     Err(_) => Some(Err(ENETUNREACH)),
@@ -939,6 +944,9 @@ impl SocketOps for InetSocket {
                     };
                     match r {
                         Ok((d, from)) => {
+                            if flags & MSG_PEEK == 0 {
+                                super::bump(&self.ns.stats.udp_in);
+                            }
                             let n = d.len().min(buf.len());
                             buf[..n].copy_from_slice(&d[..n]);
                             let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };

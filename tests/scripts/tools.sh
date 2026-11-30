@@ -42,5 +42,10 @@ sleep 0.5
 socat -u TCP:127.0.0.1:7071 CREATE:b.txt
 wait $sp
 cmp a.txt b.txt
+# Statistics: ss -s, ip -s link, nstat, after loopback traffic and a ping.
+ss -s | grep -Eq '^TCP: +[0-9]+ \(estab'
+ping -c 1 -W 2 127.0.0.1 > /dev/null
+nstat -az IcmpOutEchos TcpActiveOpens | awk '$2 > 0 {n++} END {exit n != 2}'
+ip -s link show lo | awk '/RX:/ {getline; exit !($2 > 0)}'
 echo "net ok"
 echo "TEST PASS tools"

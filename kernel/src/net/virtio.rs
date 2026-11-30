@@ -3,6 +3,7 @@ use crate::arch::io::*;
 use crate::mm::frame;
 use crate::phys_to_virt;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
@@ -138,7 +139,7 @@ impl Queue {
 pub struct VirtioNet {
     pub mac: [u8; 6],
     rx: Option<Queue>,
-    tx: TxQueue,
+    pub(super) tx: TxQueue,
 }
 
 pub struct TxQueue {
@@ -151,6 +152,20 @@ pub struct TxQueue {
     local: Vec<[u8; 4]>,
     /// IPv6 addresses on the stack.
     local6: Vec<[u8; 16]>,
+    pub stats: Arc<super::Stats>,
+}
+
+/// An IPv4 frame?
+fn is_ip4(f: &[u8]) -> bool {
+    f.len() >= 14 && f[12..14] == [0x08, 0x00]
+}
+
+/// Count a frame looped back to the stack (lo, as Linux: both directions).
+fn count_loop(s: &super::Stats, f: &[u8]) {
+    if is_ip4(f) || (f.len() >= 14 && f[12..14] == [0x86, 0xdd]) {
+        s.link[0].tx(f.len());
+        s.link[0].rx(f.len());
+    }
 }
 
 /// Fill in the ICMPv6 checksum of an Ethernet+IPv6 frame with payload
@@ -290,6 +305,7 @@ impl VirtioNet {
                 looped: VecDeque::new(),
                 local: Vec::new(),
                 local6: Vec::new(),
+                stats: Arc::default(),
             },
         }
     }
@@ -341,6 +357,7 @@ impl VirtioNet {
                     looped: VecDeque::new(),
                     local: Vec::new(),
                     local6: Vec::new(),
+                    stats: Arc::default(),
                 },
             })
         }
@@ -363,11 +380,11 @@ impl phy::TxToken for TxToken<'_> {
         let len = len.min(BUF - HDR);
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
-        if t.is_loop(&frame) {
-            t.looped.push_back(frame);
-            return r;
+        if is_ip4(&frame) {
+            super::bump(&t.stats.ip_out);
         }
-        if ndp_loop(&mut frame) {
+        if t.is_loop(&frame) || ndp_loop(&mut frame) {
+            count_loop(&t.stats, &frame);
             t.looped.push_back(frame);
             return r;
         }
@@ -375,8 +392,11 @@ impl phy::TxToken for TxToken<'_> {
             return r; // loopback-only: nowhere else to go
         };
         let Some(i) = t.free.pop() else {
-            return r; // ring full: drop (TCP retransmits)
+            // Ring full: drop (TCP retransmits).
+            super::bump(&t.stats.link[1].tx_dropped);
+            return r;
         };
+        t.stats.link[1].tx(len);
         let b = q.buf(i);
         unsafe {
             core::ptr::write_bytes(b, 0, HDR);
@@ -394,6 +414,9 @@ impl phy::Device for VirtioNet {
 
     fn receive(&mut self, _ts: Instant) -> Option<(RxToken, TxToken<'_>)> {
         if let Some(f) = self.tx.looped.pop_front() {
+            if is_ip4(&f) {
+                super::bump(&self.tx.stats.ip_in);
+            }
             return Some((RxToken(f), TxToken(&mut self.tx)));
         }
         let rx = self.rx.as_mut()?;
@@ -402,6 +425,10 @@ impl phy::Device for VirtioNet {
         let data = unsafe { core::slice::from_raw_parts(rx.buf(id).add(HDR), n - HDR) }.to_vec();
         rx.push(id, BUF as u32, DESC_F_WRITE);
         rx.notify();
+        self.tx.stats.link[1].rx(data.len());
+        if is_ip4(&data) {
+            super::bump(&self.tx.stats.ip_in);
+        }
         Some((RxToken(data), TxToken(&mut self.tx)))
     }
 
