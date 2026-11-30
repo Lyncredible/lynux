@@ -88,7 +88,7 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         // Syscall-entry stop: the tracer may rewrite the number and arguments.
         tf.error = nr;
         tf.rax = (-(ENOSYS.0 as i64)) as u64;
-        crate::task::ptrace::syscall_stop(tf);
+        crate::task::ptrace::syscall_stop(tf, true);
         nr = tf.error;
         a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
     }
@@ -124,11 +124,13 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         let (vec, orig) = (tf.vector, tf.error);
         tf.vector = SYSCALL_VECTOR;
         tf.error = nr;
-        crate::task::ptrace::syscall_stop(tf);
+        crate::task::ptrace::syscall_stop(tf, false);
         if vec != SYSCALL_VECTOR {
             tf.vector = vec;
             tf.error = orig;
         }
+    } else {
+        crate::task::ptrace::syscall_step(tf);
     }
     crate::return_to_user(tf);
 }
@@ -314,6 +316,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         131 => sig::sys_sigaltstack(a[0], a[1]),
         132 => sys_utime(a[0], a[1]),
         133 => sys_mknodat(AT_FDCWD, a[0], a[1] as u32, a[2]),
+        135 => misc::sys_personality(a[0] as u32),
         29 => crate::ipc::sys_shmget(a[0] as i32, a[1], a[2] as u32),
         30 => crate::ipc::sys_shmat(a[0] as i32, a[1], a[2] as u32),
         31 => crate::ipc::sys_shmctl(a[0] as i32, a[1] as u32, a[2]),

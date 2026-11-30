@@ -105,3 +105,7 @@ cmd:vmstat
 cmd:dmesg
 cmd:sysctl
 cmd:patch
+# Debugger (absent hosts skip the gdb test)
+?cmd:gdb
+?tree:/usr/share/gdb
+?glob:/usr/lib/x86_64-linux-gnu/libthread_db.so*
