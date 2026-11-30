@@ -2,7 +2,7 @@
 # Everyday tools: compressors and archivers, text tools, dmesg, vmstat,
 # process and file inspectors.
 set -e
-export LANG=C.UTF-8 PATH=/usr/bin:/usr/sbin:/bin:/sbin
+export LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /tmp
 seq 1 5000 > a.txt
 for c in xz bzip2 zstd; do
