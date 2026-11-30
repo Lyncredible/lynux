@@ -146,10 +146,14 @@ impl IcmpSocket {
                         continue;
                     };
                     let id = icmp.get(4..6).map(|x| u16::from_be_bytes([x[0], x[1]]));
+                    // Raw sockets see packets before smoltcp validates the
+                    // ICMP message: check it here (code 0, checksum).
                     if icmp.len() >= 8
                         && icmp[0] == want
+                        && icmp[1] == 0
                         && id == Some(ident)
                         && bound.is_none_or(|a| a == dst)
+                        && icmp_valid(src, dst, icmp)
                     {
                         q.push_back((icmp.to_vec(), src, hops));
                     }
@@ -182,6 +186,19 @@ fn parse_ip(b: &[u8]) -> Option<(IpAddress, IpAddress, u8, &[u8])> {
             Some((a(8), a(24), b[7], &b[40..]))
         }
         _ => None,
+    }
+}
+
+/// Whether ICMP message `icmp` from `src` to `dst` has a correct checksum
+/// (over the pseudo-header too for ICMPv6).
+fn icmp_valid(src: IpAddress, dst: IpAddress, icmp: &[u8]) -> bool {
+    match (src, dst) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => checksum(&[icmp]) == 0,
+        (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) => {
+            let len = (icmp.len() as u32).to_be_bytes();
+            checksum(&[&s.octets(), &d.octets(), &len, &[0, 0, 0, 58], icmp]) == 0
+        }
+        _ => false,
     }
 }
 
@@ -475,5 +492,55 @@ impl Node for IcmpSocket {
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+/// In-kernel test (`test=icmp`): echo replies injected into the stack are
+/// delivered only when their ICMP code and checksum are valid.
+pub fn ktest() {
+    let ns = super::init_ns();
+    for v6 in [false, true] {
+        let sock = IcmpSocket::new(v6);
+        let h = {
+            let mut st = sock.st.lock();
+            st.ident = 777;
+            sock.handle(&mut st).unwrap()
+        };
+        let lo = if v6 {
+            IpAddress::Ipv6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddress::Ipv4(Ipv4Addr::LOCALHOST)
+        };
+        let reply = |code: u8, corrupt: bool| {
+            let mut icmp = alloc::vec![if v6 { ECHO_REPLY6 } else { ECHO_REPLY }, code, 0, 0];
+            icmp.extend_from_slice(&777u16.to_be_bytes());
+            icmp.extend_from_slice(&[0, 1]);
+            icmp.extend_from_slice(b"ktest");
+            let mut p = packet(lo, lo, &mut icmp);
+            if corrupt {
+                let n = p.len();
+                p[n - 1] ^= 0xff;
+            }
+            ns.with(|s| s.dev.inject_ip(&p));
+            ns.with(|_| {}); // poll the stack
+        };
+        reply(0, true);
+        assert!(
+            sock.poll() & POLLIN == 0,
+            "bad checksum delivered (v6={v6})"
+        );
+        reply(3, false);
+        assert!(
+            sock.poll() & POLLIN == 0,
+            "nonzero code delivered (v6={v6})"
+        );
+        reply(0, false);
+        assert!(
+            sock.poll() & POLLIN != 0,
+            "valid reply not delivered (v6={v6})"
+        );
+        let (m, from, _) = sock.next(h, false).unwrap();
+        assert!(from == lo && &m[8..] == b"ktest");
+        assert!(sock.next(h, false).is_none());
     }
 }

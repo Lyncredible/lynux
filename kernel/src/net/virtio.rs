@@ -259,6 +259,20 @@ impl VirtioNet {
         }
     }
 
+    /// Test hook: deliver IP packet `p` to the stack as if it had arrived.
+    pub fn inject_ip(&mut self, p: &[u8]) {
+        let mut f = Vec::with_capacity(14 + p.len());
+        f.extend_from_slice(&self.tx.mac);
+        f.extend_from_slice(&self.tx.mac);
+        f.extend_from_slice(if p[0] >> 4 == 6 {
+            &[0x86, 0xdd]
+        } else {
+            &[0x08, 0x00]
+        });
+        f.extend_from_slice(p);
+        self.tx.looped.push_back(f);
+    }
+
     pub fn looped_pending(&self) -> bool {
         !self.tx.looped.is_empty()
     }
