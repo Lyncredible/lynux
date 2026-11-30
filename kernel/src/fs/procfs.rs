@@ -588,7 +588,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 19] = [
+    const NAMES: [(&str, Kind); 20] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -608,6 +608,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("uid_map", Kind::File),
         ("gid_map", Kind::File),
         ("setgroups", Kind::File),
+        ("net", Kind::Dir),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -676,6 +677,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "mounts" => genf(ino, move || mounts(pid).into_bytes()),
                 "mountinfo" => genf(ino, move || mountinfo(pid).into_bytes()),
                 "ns" => ns_dir(pid),
+                "net" => net_dir(pid),
                 "uid_map" => userns_file(pid, ino, "uid_map"),
                 "gid_map" => userns_file(pid, ino, "gid_map"),
                 "setgroups" => userns_file(pid, ino, "setgroups"),
@@ -852,8 +854,66 @@ fn cpuinfo() -> String {
     )
 }
 
+/// A /proc/<pid>/net file. Opening it pins the process's network namespace
+/// for that open file (Linux seq_open_net); rereads refresh from it.
+struct NetFile {
+    ino: u64,
+    pid: u32,
+    name: &'static str,
+}
+
+impl NetFile {
+    fn pinned(&self) -> KResult<Arc<GenFile>> {
+        let p = task::find_process(self.pid).ok_or(ENOENT)?;
+        let ns = p.ns.lock().net.clone();
+        let name = self.name;
+        Ok(Arc::new(GenFile {
+            ino: self.ino,
+            genf: Box::new(move || {
+                crate::net::procnet::file(&ns, name)
+                    .unwrap_or_default()
+                    .into_bytes()
+            }),
+        }))
+    }
+}
+
+impl Node for NetFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o444, 0)
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.pinned()?.open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.pinned()?.read_at(off, buf, nb)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/<pid>/net: the process's network namespace.
+fn net_dir(pid: u32) -> Arc<dyn Node> {
+    use crate::net::procnet::FILES;
+    Arc::new(Dir {
+        ino: ino_for(pid, 6, 0),
+        parent: Some(Box::new(move || pid_dir(pid))),
+        list: Box::new(|| FILES.iter().map(|n| (n.to_string(), Kind::File)).collect()),
+        get: Box::new(move |name| {
+            let i = FILES.iter().position(|n| *n == name).ok_or(ENOENT)?;
+            task::find_process(pid).ok_or(ENOENT)?;
+            Ok(Arc::new(NetFile {
+                ino: ino_for(pid, 6, 1 + i as u32),
+                pid,
+                name: FILES[i],
+            }))
+        }),
+    })
+}
+
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 12] = [
+    const STATIC: [&str; 13] = [
         "self",
         "thread-self",
         "version",
@@ -866,6 +926,7 @@ pub fn root() -> Arc<dyn Node> {
         "stat",
         "sys",
         "cmdline",
+        "net",
     ];
     Arc::new(Dir {
         ino: 1,
@@ -874,10 +935,12 @@ pub fn root() -> Arc<dyn Node> {
             let mut v: Vec<(String, Kind)> = STATIC
                 .iter()
                 .map(|n| {
-                    (
-                        n.to_string(),
-                        if *n == "sys" { Kind::Dir } else { Kind::File },
-                    )
+                    let k = match *n {
+                        "sys" => Kind::Dir,
+                        "self" | "thread-self" | "net" => Kind::Symlink,
+                        _ => Kind::File,
+                    };
+                    (n.to_string(), k)
                 })
                 .collect();
             // Processes as numbered in the reader's PID namespace (Linux
@@ -938,6 +1001,11 @@ pub fn root() -> Arc<dyn Node> {
                 "stat" => genf(ino, || proc_stat().into_bytes()),
                 "cmdline" => genf(ino, || b"lynux\n".to_vec()),
                 "sys" => sys_dir(),
+                "net" => Arc::new(Link {
+                    ino,
+                    target: Box::new(|| Ok("self/net".into())),
+                    magic: None,
+                }),
                 _ => return Err(ENOENT),
             })
         }),

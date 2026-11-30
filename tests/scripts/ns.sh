@@ -99,6 +99,9 @@ done
 unshare -n python3 /tests/netns.py /tmp/web/inner
 $U unshare -rn python3 /tests/netns.py /tmp/web/inner
 [ "$(curl -s http://127.0.0.1:8000/who)" = outer ]
+# ss (through /proc/net): the outer server and its process; none inside.
+ss -tlnpH 2>/dev/null | grep -q "127.0.0.1:8000 .*python3"
+[ -z "$(unshare -n ss -tlnH 2>/dev/null)" ]
 [ "$(readlink /proc/self/ns/net)" != "$(unshare -n readlink /proc/self/ns/net)" ]
 kill $web
 echo "netns ok"
@@ -118,6 +121,8 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     r=$(curl -s http://10.9.0.1:8001/who) && break
     sleep 0.3
 done
+ss -tlnH 2>/dev/null | grep -q "^LISTEN .* 10.9.0.1:8001 "
+! ss -tlnH 2>/dev/null | grep -q ":8000 "
 kill $!
 [ "$r" = inner ]
 ip addr del 10.9.0.1/24 dev lo
