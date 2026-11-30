@@ -967,8 +967,15 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
     Ok(b.len() as u64)
 }
 
-pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, _f: u32) -> KResult<u64> {
-    let (n, r) = lookup_flags_path(dirfd, p, 0)?;
+/// fchmodat (flags 0) and fchmodat2.
+pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
+    let (n, r) = lookup_flags_path(dirfd, p, flags)?;
+    if n.kind() == Kind::Symlink {
+        return Err(EOPNOTSUPP);
+    }
     n.set_mode(chmod_mode(&*n, mode)?)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)

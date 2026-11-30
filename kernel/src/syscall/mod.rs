@@ -361,6 +361,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         266 => sys_symlinkat(a[0], i(a[1]), a[2]),
         267 => sys_readlinkat(i(a[0]), a[1], a[2], a[3]),
         268 => sys_fchmodat(i(a[0]), a[1], a[2] as u32, 0),
+        452 => sys_fchmodat(i(a[0]), a[1], a[2] as u32, a[3] as u32),
         269 => sys_faccessat(i(a[0]), a[1], a[2] as u32, 0),
         270 => sys_pselect6(i(a[0]), a[1], a[2], a[3], a[4], a[5]),
         271 => sys_ppoll(a[0], a[1], a[2], a[3]),
