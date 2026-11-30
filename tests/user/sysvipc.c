@@ -113,6 +113,20 @@ static void t_shm(void) {
     CHECK(shmdt(p) == 0);
     CHECK(shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
 
+    // shmdt after the attachment's first page was unmapped (Linux finds
+    // the rest by its offset from addr).
+    id = shmget(IPC_PRIVATE, 3 * 4096, IPC_CREAT | 0600);
+    CHECK(id >= 0);
+    char *a3 = shmat(id, 0, 0);
+    CHECK(a3 != (void *)-1);
+    CHECK(munmap(a3, 4096) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    CHECK(shmdt(a3 + 1) == -1 && errno == EINVAL);
+    CHECK(shmdt(a3) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(shmdt(a3) == -1 && errno == EINVAL);
+    CHECK(shmctl(id, IPC_RMID, 0) == 0);
+
     struct shminfo si;
     CHECK(shmctl(0, IPC_INFO, (void *)&si) >= 0 && si.shmmni == 4096 && si.shmmin == 1);
     struct shm_info sinfo;
@@ -199,6 +213,27 @@ static void t_sem(void) {
         _exit(semop(id, &u, 1) == 0 && semctl(id, 2, GETVAL) == 7 ? 0 : 1);
     }
     CHECK(status(c) == 0 && semctl(id, 2, GETVAL) == 3 && semctl(id, 2, GETPID) == c);
+
+    // Leaving the IPC namespace applies SEM_UNDO there (Linux exit_sem).
+    CHECK(semctl(id, 1, SETVAL, (union semun){.val = 0}) == 0);
+    int up[2], down[2];
+    CHECK(pipe(up) == 0 && pipe(down) == 0);
+    c = fork();
+    if (c == 0) {
+        struct sembuf u = {1, 2, SEM_UNDO};
+        char x;
+        if (semop(id, &u, 1) != 0 || write(up[1], "a", 1) != 1 || read(down[0], &x, 1) != 1)
+            _exit(1);
+        if (unshare(CLONE_NEWIPC) != 0 || write(up[1], "b", 1) != 1 || read(down[0], &x, 1) != 1)
+            _exit(2);
+        _exit(0);
+    }
+    char x;
+    CHECK(read(up[0], &x, 1) == 1 && semctl(id, 1, GETVAL) == 2);
+    CHECK(write(down[1], "x", 1) == 1);
+    CHECK(read(up[0], &x, 1) == 1 && semctl(id, 1, GETVAL) == 0);
+    CHECK(write(down[1], "x", 1) == 1);
+    CHECK(status(c) == 0 && semctl(id, 1, GETVAL) == 0);
 
     // Removal wakes waiters with EIDRM.
     c = fork();

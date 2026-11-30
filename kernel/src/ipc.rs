@@ -439,20 +439,33 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
 }
 
 pub fn sys_shmdt(addr: u64) -> KResult<u64> {
+    if addr & 0xfff != 0 {
+        return Err(EINVAL);
+    }
     let mm = current().mm();
     let node = {
         let mut m = mm.inner.lock();
-        let v = m
-            .find(addr)
-            .filter(|v| v.start == addr && v.offset == 0 && v.name.starts_with("/SYSV"))
+        // As Linux do_shmdt: the first segment mapping at or after `addr`
+        // placed as if attached at `addr` (its offset is its distance from
+        // it), even if the attachment's start was unmapped since.
+        let attached_at = |v: &crate::mm::vm::Vma| {
+            v.name.starts_with("/SYSV") && v.file.is_some() && v.offset == v.start - addr
+        };
+        let node = m
+            .vmas
+            .range(addr..)
+            .map(|(_, v)| v)
+            .find(|v| attached_at(v))
+            .and_then(|v| v.file.clone())
             .ok_or(EINVAL)?;
-        let node = v.file.clone().ok_or(EINVAL)?;
-        let end = addr + ((node.stat().size + 0xfff) & !0xfff);
+        let end = addr.saturating_add((node.stat().size + 0xfff) & !0xfff);
         let parts: Vec<(u64, u64)> = m
             .vmas
             .range(addr..end)
-            .filter(|(_, v)| v.file.as_ref().is_some_and(|f| Arc::ptr_eq(f, &node)))
-            .map(|(_, v)| (v.start, v.end.min(end)))
+            .map(|(_, v)| v)
+            .filter(|v| attached_at(v) && v.end <= end)
+            .filter(|v| v.file.as_ref().is_some_and(|f| Arc::ptr_eq(f, &node)))
+            .map(|v| (v.start, v.end))
             .collect();
         for (s, e) in parts {
             m.unmap(s, e);
@@ -906,19 +919,25 @@ pub fn sys_semctl(id: i32, num: i32, cmd: u32, arg: u64) -> KResult<u64> {
 /// Process exit: apply its SEM_UNDO adjustments.
 pub fn exit(p: &task::Process) {
     let ns = p.ns.lock().ipc.clone();
+    leave(p.pid, &ns);
+}
+
+/// Process `pid` leaves IPC namespace `ns` (exit, unshare, setns): apply
+/// its SEM_UNDO adjustments there, as Linux exit_sem.
+pub fn leave(pid: u32, ns: &Ipc) {
     let mut ids = ns.sysv.sem.lock();
     let mut any = false;
     for s in ids.map.values_mut() {
         let mine: Vec<(u16, i32)> = s
             .undo
             .iter()
-            .filter(|(k, _)| k.0 == p.pid)
+            .filter(|(k, _)| k.0 == pid)
             .map(|(k, a)| (k.1, *a))
             .collect();
         for (n, adj) in mine {
-            s.undo.remove(&(p.pid, n));
+            s.undo.remove(&(pid, n));
             let v = &mut s.vals[n as usize];
-            *v = ((v.0 + adj).clamp(0, SEMVMX), p.pid);
+            *v = ((v.0 + adj).clamp(0, SEMVMX), pid);
             any = true;
         }
     }
