@@ -39,4 +39,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 23 | [Namespaces, scheduling attributes](tasks/23-namespaces.md) | [~] |
 | 24 | [Everyday tools: dmesg, vmstat, archivers](tasks/24-tools.md) | [~] |
 | 25 | [Minimal sysfs (lscpu, lsblk)](tasks/25-sysfs.md) | [~] |
+| 26 | [Debugging: gdb](tasks/26-debugging.md) | [x] |
 

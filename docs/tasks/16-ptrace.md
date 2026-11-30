@@ -5,4 +5,4 @@
 - [x] wait4 reports ptrace stops and non-child tracee exits by tid (__WALL); tracer exit detaches or kills.
 - [x] process_vm_readv/writev (any tid).
 - [x] Tests: `ptrace` (C; also passes on host Linux), `strace` (plain, -f with pipes/exec, -e, signals, -c, threads, -p).
-- [ ] Not done: PTRACE_GET_SYSCALL_INFO (strace falls back to GETREGSET), FP register contents, single-step.
+- [x] GET_SYSCALL_INFO, FP registers, single-step, debug registers: see [26](26-debugging.md).

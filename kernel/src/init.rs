@@ -175,6 +175,7 @@ pub fn start(cmdline: &str) {
             c.truncate(15);
             c
         },
+        fault: None,
     };
     let tf = crate::arch::TrapFrame {
         rip: img.entry,
