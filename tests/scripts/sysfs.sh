@@ -17,7 +17,12 @@ want() {
 want "readlink -f /sys/dev/block/254:0" /sys/devices/virtual/block/vda
 want "cat /sys/block/vda/size" $((64 * 2048))
 want "lsblk -dnb -o NAME,MAJ:MIN,SIZE,TYPE | tr -s ' '" "vda 254:0 67108864 disk"
-want "lsblk -dn -o FSTYPE /dev/vda" ext3
+if [ "$(lsblk -dn -o FSTYPE /dev/vda)" != ext3 ]; then
+    # Diagnose: lsblk and libblkid debug logs.
+    LSBLK_DEBUG=all LIBBLKID_DEBUG=all lsblk -dn -o FSTYPE /dev/vda 2>&1 | grep -v "^$" | head -150
+    echo "FAIL: lsblk FSTYPE"
+    exit 1
+fi
 echo "block ok"
 mkdir -p /mnt/s
 mount -t sysfs sysfs /mnt/s
