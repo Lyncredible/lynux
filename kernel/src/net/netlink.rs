@@ -396,10 +396,7 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                     .or(find(&a, IFA_ADDRESS))
                     .ok_or(EINVAL)?,
             )?;
-            let cidr = IpCidr::new(ip, plen);
-            if plen > if fam == 2 { 32 } else { 128 } {
-                return Err(EINVAL);
-            }
+            let max = if fam == 2 { 32 } else { 128 };
             if !links.iter().any(|l| l.index == index) {
                 return Err(ENODEV);
             }
@@ -408,15 +405,28 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 let total: usize = ls.iter().map(|l| l.addrs.len()).sum();
                 let l = ls.iter_mut().find(|l| l.index == index).unwrap();
                 let pos = l.addrs.iter().position(|c| c.address() == ip);
-                if h.ty == RTM_NEWADDR {
+                if h.ty == RTM_DELADDR {
+                    // Matched by address and prefix length.
+                    let pos = pos.filter(|&p| l.addrs[p].prefix_len() == plen);
+                    l.addrs.remove(pos.ok_or(EADDRNOTAVAIL)?);
+                } else {
+                    if plen > max {
+                        return Err(EINVAL);
+                    }
+                    // IPv6 refuses multicast and ::, as Linux. IPv4 takes
+                    // any address; only unicast ones go on the stack.
+                    if let IpAddress::Ipv6(x) = ip {
+                        if x.is_multicast() || x.is_unspecified() {
+                            return Err(EADDRNOTAVAIL);
+                        }
+                    }
+                    let cidr = IpCidr::new(ip, plen);
                     match pos {
                         Some(_) if h.flags & NLM_F_EXCL != 0 => return Err(EEXIST),
                         Some(p) => l.addrs[p] = cidr,
                         None if total >= 8 => return Err(ENOSPC),
                         None => l.addrs.push(cidr),
                     }
-                } else {
-                    l.addrs.remove(pos.ok_or(EADDRNOTAVAIL)?);
                 }
             }
             ns.sync_addrs();
@@ -453,6 +463,9 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
             let IpAddress::Ipv4(gw) = ip_of(2, gw)? else {
                 unreachable!()
             };
+            if !IpAddress::Ipv4(gw).is_unicast() {
+                return Err(EINVAL);
+            }
             let reachable = links.iter().any(|l| {
                 l.up && l.index != 1 && l.addrs.iter().any(|c| c.contains_addr(&gw.into()))
             });

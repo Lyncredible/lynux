@@ -16,7 +16,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
 pub struct Stack {
     pub iface: Interface,
@@ -170,7 +170,9 @@ impl NetNs {
             .filter(|l| l.up)
             .flat_map(|l| l.addrs.iter())
             .filter_map(|c| match c {
-                IpCidr::Ipv4(c) => Some(c.address().octets()),
+                IpCidr::Ipv4(c) if IpAddress::Ipv4(c.address()).is_unicast() => {
+                    Some(c.address().octets())
+                }
                 _ => None,
             })
             .collect();
@@ -178,8 +180,9 @@ impl NetNs {
             s.dev.set_local(v4);
             s.iface.update_ip_addrs(|a| {
                 a.clear();
+                // smoltcp holds unicast addresses only (it panics on others).
                 for l in links.iter().filter(|l| l.up) {
-                    for c in &l.addrs {
+                    for c in l.addrs.iter().filter(|c| c.address().is_unicast()) {
                         let _ = a.push(*c);
                     }
                 }

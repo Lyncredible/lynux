@@ -138,6 +138,18 @@ static int addr(int s, int ty, int flags, int index, const char *ip, int plen) {
     return talk(s, &r, &len);
 }
 
+static int addr6(int s, int index, const char *ip, int plen) {
+    struct req r;
+    struct ifaddrmsg a = {.ifa_family = AF_INET6, .ifa_prefixlen = plen, .ifa_index = index};
+    start(&r, RTM_NEWADDR, NLM_F_ACK | NLM_F_CREATE, &a, sizeof a);
+    struct in6_addr in;
+    inet_pton(AF_INET6, ip, &in);
+    add_attr(&r, IFA_LOCAL, &in, 16);
+    add_attr(&r, IFA_ADDRESS, &in, 16);
+    int len;
+    return talk(s, &r, &len);
+}
+
 // Whether getifaddrs lists `name` with family `fam` (and IPv4 `ip` if set).
 static int has_ifaddr(const char *name, int fam, const char *ip) {
     struct ifaddrs *l, *p;
@@ -240,6 +252,23 @@ int main(void) {
     n = links(t, ls, 8);
     CHECK(n == 1 && (ls[0].flags & IFF_UP));
     CHECK(has_ifaddr("lo", AF_INET, "127.0.0.1") == 1);
+    // Invalid addresses are refused and change nothing.
+    int n0 = count_ifaddrs();
+    CHECK(addr(t, RTM_NEWADDR, NLM_F_CREATE, 1, "10.1.0.1", 33) == -EINVAL);
+    CHECK(addr(t, RTM_DELADDR, 0, 1, "127.0.0.1", 33) == -EADDRNOTAVAIL);
+    CHECK(addr(t, RTM_DELADDR, 0, 1, "127.0.0.1", 24) == -EADDRNOTAVAIL);
+    CHECK(addr6(t, 1, "fd00::1", 129) == -EINVAL);
+    CHECK(addr6(t, 1, "ff02::1", 128) == -EADDRNOTAVAIL);
+    CHECK(addr6(t, 1, "::", 128) == -EADDRNOTAVAIL);
+    CHECK(count_ifaddrs() == n0);
+    // IPv4 takes multicast and broadcast addresses, kept across down/up.
+    CHECK(addr(t, RTM_NEWADDR, NLM_F_CREATE, 1, "224.0.0.1", 24) == 0);
+    CHECK(addr(t, RTM_NEWADDR, NLM_F_CREATE, 1, "255.255.255.255", 32) == 0);
+    CHECK(set_up(t, 1, 0) == 0 && set_up(t, 1, 1) == 0);
+    CHECK(has_ifaddr("lo", AF_INET, "224.0.0.1") == 1);
+    CHECK(addr(t, RTM_DELADDR, 0, 1, "224.0.0.1", 24) == 0);
+    CHECK(addr(t, RTM_DELADDR, 0, 1, "255.255.255.255", 32) == 0);
+    CHECK(count_ifaddrs() == n0);
     // Add an address and use it; duplicates; remove it.
     CHECK(addr(t, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, 1, "10.9.0.1", 24) == 0);
     CHECK(addr(t, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, 1, "10.9.0.1", 24) == -EEXIST);
