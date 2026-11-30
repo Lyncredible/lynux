@@ -20,6 +20,11 @@ echo "files ok"
 dmesg | grep -q "Lynux"
 dmesg | head -1 | grep -Eq '^\[ *[0-9]+\.[0-9]{6}\] '
 ! setpriv --reuid=1000 --regid=1000 --clear-groups dmesg 2>/dev/null
+# dmesg reads /dev/kmsg: user records, levels, follow mode.
+echo "<5>tools marker" > /dev/kmsg
+dmesg -x | grep -q "^user  :notice: .*tools marker$"
+(sleep 1; echo "tools follow" > /dev/kmsg) &
+timeout 5 dmesg -w | grep -m1 -q "tools follow"
 vmstat 1 2 | tail -1 | awk '{exit !($4 > 0)}'
 sysctl -n kernel.ostype | grep -q Linux
 echo "kernel ok"
