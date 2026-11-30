@@ -213,6 +213,57 @@ int main(void) {
     CHECK(write(kw, "<6>after-clear\n", 15) == 15);
     CHECK(lseek(km, 0, SEEK_DATA) == 0);
     CHECK(find_record(km, "after-clear") == (1 << 3 | 6));
+    // Records keep their bytes; reads escape them once (\xNN for
+    // non-printables and backslash).
+    static const struct {
+        const char *in, *out;
+    } esc[] = {
+        {"<6>a\nb\n", "a\\x0ab"},
+        {"<6>back\\slash\n", "back\\x5cslash"},
+        {"<6>t\tbel\a\n", "t\\x09bel\\x07"},
+        {"<6>bad\xff\xc3utf\n", "bad\\xff\\xc3utf"},
+        {"<6>nul\0gone\n", "nul"},
+    };
+    for (unsigned i = 0; i < sizeof esc / sizeof *esc; i++) {
+        size_t n = strlen(esc[i].in);
+        if (i == 4) n = 12; // past the NUL
+        CHECK(lseek(km, 0, SEEK_END) == 0);
+        CHECK(write(kw, esc[i].in, n) == (ssize_t)n);
+        // Linux keeps "nul" (no newline left) open until the next record.
+        if (i == 4) CHECK(write(kw, "<6>flush\n", 9) == 9);
+        CHECK(poll(&kp, 1, 3000) == 1);
+        int r = find_record(km, esc[i].out);
+        if (r != (1 << 3 | 6)) printf("escape case %u: %d\n", i, r);
+        CHECK(r == (1 << 3 | 6));
+    }
+    // A reader blocked on a shared O_RDWR file (dup) holds nothing the
+    // others need: writes, lseek and reads on the same file go on.
+    int rw = open("/dev/kmsg", O_RDWR);
+    CHECK(rw >= 0 && lseek(rw, 0, SEEK_END) == 0);
+    int rw2 = dup(rw);
+    pid_t kr = fork();
+    if (kr == 0) {
+        char rb[512];
+        int n = read(rw, rb, sizeof rb - 1); // blocks
+        if (n <= 0) _exit(1);
+        rb[n] = 0;
+        _exit(strstr(rb, ";kmsg-unblock\n") ? 0 : 2);
+    }
+    usleep(200000);
+    CHECK(lseek(rw2, 0, SEEK_END) == 0);
+    struct pollfd rp = {rw2, POLLIN, 0};
+    CHECK(poll(&rp, 1, 0) == 0);
+    CHECK(write(rw2, "<6>kmsg-unblock\n", 16) == 16);
+    CHECK(waitpid(kr, &st, 0) == kr && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // Positional I/O works and ignores the offset, as Linux; only the
+    // supported seeks move the cursor.
+    CHECK(pwrite(rw, "<6>kmsg-pwrite\n", 15, 12345) == 15);
+    int pn = pread(rw2, b, size, 777);
+    CHECK(pn > 0 && memmem(b, pn, ";kmsg-pwrite\n", 13));
+    CHECK(lseek(rw, 0, SEEK_CUR) == -1 && errno == EINVAL);
+    CHECK(lseek(rw, 0, SEEK_SET) == 0 && read(rw2, b, size) > 0);
+    close(rw);
+    close(rw2);
     // Unprivileged readers are refused (dmesg_restrict).
     pid_t ku = fork();
     if (ku == 0) {

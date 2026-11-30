@@ -201,6 +201,11 @@ pub trait Node: Send + Sync {
     fn no_pwrite(&self) -> bool {
         false
     }
+    /// A stream that still takes pread/pwrite, ignoring the offset
+    /// (/dev/kmsg, as Linux char devices without nonseekable_open).
+    fn pread_ok(&self) -> bool {
+        false
+    }
     /// True for stream-like nodes where the file offset is unused.
     fn is_stream(&self) -> bool {
         !matches!(

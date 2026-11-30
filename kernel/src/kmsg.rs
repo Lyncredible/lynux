@@ -40,7 +40,12 @@ pub fn open(inode: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
 /// "PRI,SEQ,USEC,-;TEXT\n" from a ring line "<PRI>[SECS.USECS] TEXT".
 fn format(line: &[u8], seq: u64) -> Vec<u8> {
     let (mut pri, mut usec, mut text) = (6u32, 0u64, line);
-    let s = core::str::from_utf8(line).unwrap_or("");
+    // The ASCII prefix only: the text may be any bytes.
+    let head = line
+        .windows(2)
+        .position(|w| w == b"] ")
+        .map_or(&line[..0], |e| &line[..e + 2]);
+    let s = core::str::from_utf8(head).unwrap_or("");
     if let Some(rest) = s.strip_prefix('<')
         && let Some((p, rest)) = rest.split_once('>')
         && let Some(rest) = rest.strip_prefix('[')
@@ -49,7 +54,7 @@ fn format(line: &[u8], seq: u64) -> Vec<u8> {
     {
         pri = p.parse().unwrap_or(6);
         usec = secs.parse::<u64>().unwrap_or(0) * 1_000_000 + us.parse::<u64>().unwrap_or(0);
-        text = &line[line.len() - rest.len()..];
+        text = &line[head.len() - rest.len()..];
     }
     let mut out = format!("{pri},{seq},{usec},-;").into_bytes();
     for &c in text {
@@ -91,6 +96,14 @@ impl Node for Kmsg {
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
+    }
+    /// Unpositioned (the cursor is ours): a blocking read holds no file
+    /// position lock.
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn pread_ok(&self) -> bool {
+        true
     }
     fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
         let r = wait_event(&[&console::READERS], None, true, || {
@@ -134,17 +147,10 @@ impl Node for Kmsg {
             }
             text = &buf[end + 1..];
         }
+        // As Linux (printk "%s"), the text ends at a NUL.
+        let text = &text[..text.iter().position(|&c| c == 0).unwrap_or(text.len())];
         let text = text.strip_suffix(b"\n").unwrap_or(text);
-        // One record: inner newlines are kept escaped.
-        let mut t = Vec::with_capacity(text.len());
-        for &c in text {
-            if c == b'\n' {
-                t.extend_from_slice(b"\\x0a");
-            } else {
-                t.push(c);
-            }
-        }
-        console::log_record(fac << 3 | level, &t);
+        console::log_record(fac << 3 | level, text);
         Ok(buf.len())
     }
     fn poll(&self) -> u16 {

@@ -110,7 +110,10 @@ impl Log {
 
     fn bytes(&self, from: u64, to: u64) -> alloc::vec::Vec<u8> {
         (from..to)
-            .map(|p| self.buf[(p % LOG_SIZE as u64) as usize])
+            .map(|p| match self.buf[(p % LOG_SIZE as u64) as usize] {
+                NL_IN_RECORD => b'\n',
+                c => c,
+            })
             .collect()
     }
 
@@ -164,17 +167,24 @@ impl Log {
 }
 
 /// Add a record from userspace (/dev/kmsg) with syslog priority `pri`, on
-/// a line of its own; it goes to the console too.
+/// a line of its own; it goes to the console too. The bytes are kept as
+/// given (no NULs); inner newlines are stored as NUL (`NL_IN_RECORD`) so
+/// the record stays one ring line.
 pub fn log_record(pri: u32, text: &[u8]) {
     let mut g = LOCK.lock();
-    if !g.at_line_start {
-        let _ = Out(Some(&mut g), None).write_str("\n");
-    }
-    let s = core::str::from_utf8(text).unwrap_or("?");
     let mut out = Out(Some(&mut g), Some(pri));
-    let _ = writeln!(out, "{s}");
+    if !out.0.as_ref().unwrap().at_line_start {
+        out.put(b'\n', b'\n');
+    }
+    for &c in text {
+        out.put(c, if c == b'\n' { NL_IN_RECORD } else { c });
+    }
+    out.put(b'\n', b'\n');
     WRITTEN.store(true, core::sync::atomic::Ordering::Relaxed);
 }
+
+/// A newline inside a record, in the ring; read back as '\n'.
+const NL_IN_RECORD: u8 = 0;
 
 /// The kernel log, for syslog(2).
 pub fn log() -> crate::sync::SpinLockGuard<'static, Log> {
@@ -187,33 +197,40 @@ struct Out<'a>(Option<&'a mut Log>, Option<u32>);
 impl Write for Out<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
-            if b == b'\n' {
-                crate::serial::write_byte(b'\r');
-            }
-            crate::serial::write_byte(b);
-            if let Some(log) = self.0.as_deref_mut() {
-                if log.at_line_start {
-                    log.at_line_start = false;
-                    let ns = crate::arch::time::monotonic_ns();
-                    let mut p = Prefix([0; 32], 0);
-                    let _ = write!(
-                        p,
-                        "<{}>[{:5}.{:06}] ",
-                        self.1.unwrap_or(6),
-                        ns / 1_000_000_000,
-                        ns / 1000 % 1_000_000
-                    );
-                    for &c in &p.0[..p.1] {
-                        log.push(c);
-                    }
-                }
-                log.push(b);
-                if b == b'\n' {
-                    log.at_line_start = true;
-                }
-            }
+            self.put(b, if b == 0 { b' ' } else { b });
         }
         Ok(())
+    }
+}
+
+impl Out<'_> {
+    /// `b` to the console, `r` to the ring.
+    fn put(&mut self, b: u8, r: u8) {
+        if b == b'\n' {
+            crate::serial::write_byte(b'\r');
+        }
+        crate::serial::write_byte(b);
+        if let Some(log) = self.0.as_deref_mut() {
+            if log.at_line_start {
+                log.at_line_start = false;
+                let ns = crate::arch::time::monotonic_ns();
+                let mut p = Prefix([0; 32], 0);
+                let _ = write!(
+                    p,
+                    "<{}>[{:5}.{:06}] ",
+                    self.1.unwrap_or(6),
+                    ns / 1_000_000_000,
+                    ns / 1000 % 1_000_000
+                );
+                for &c in &p.0[..p.1] {
+                    log.push(c);
+                }
+            }
+            log.push(r);
+            if r == b'\n' {
+                log.at_line_start = true;
+            }
+        }
     }
 }
 
