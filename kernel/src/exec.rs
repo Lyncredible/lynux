@@ -314,10 +314,14 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
     w.push(0);
     w.extend(envp_offs.iter().map(|o| str_base + o));
     w.push(0);
-    for (k, v) in auxv {
+    for &(k, v) in &auxv {
         w.push(k);
         w.push(v);
     }
+    m.auxv = auxv
+        .iter()
+        .flat_map(|&(k, v)| k.to_le_bytes().into_iter().chain(v.to_le_bytes()))
+        .collect();
     m.arg_start = str_base + argv_offs.first().copied().unwrap_or(0);
     m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);
     m.env_start = m.arg_end;

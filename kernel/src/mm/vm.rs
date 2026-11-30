@@ -81,6 +81,8 @@ pub struct MmInner {
     pub arg_end: u64,
     pub env_start: u64,
     pub env_end: u64,
+    /// The auxiliary vector given at exec (/proc/<pid>/auxv).
+    pub auxv: Vec<u8>,
 }
 
 pub struct Mm {
@@ -112,6 +114,7 @@ impl Mm {
                 arg_end: 0,
                 env_start: 0,
                 env_end: 0,
+                auxv: Vec::new(),
             }),
         }))
     }
@@ -134,6 +137,7 @@ impl Mm {
             dst.arg_end = src.arg_end;
             dst.env_start = src.env_start;
             dst.env_end = src.env_end;
+            dst.auxv = src.auxv.clone();
             let droot = dst.root;
             let mut oom = false;
             paging::for_each_present(src.root, 0, USER_TOP, &mut |va, e| {
@@ -399,6 +403,30 @@ impl MmInner {
                 _ => self.fault(p, write)?,
             }
             p += PAGE;
+        }
+        Ok(())
+    }
+
+    /// A forced (ptrace) write to the page at `addr`: like a write fault, but
+    /// a private mapping without PROT_WRITE gets a page of its own instead.
+    pub fn force_write(&mut self, addr: u64) -> KResult<()> {
+        let v = self.find(addr).ok_or(EFAULT)?;
+        if v.prot & PROT_WRITE != 0 || v.prot == 0 {
+            return self.prefault(addr, 1, true);
+        }
+        if v.shared() {
+            return Err(EFAULT);
+        }
+        self.prefault(addr, 1, false)?;
+        let page = page_down(addr);
+        let e = paging::get_pte(self.root, page).ok_or(EFAULT)?;
+        let old = e & paging::ADDR_MASK;
+        if frame::refcount(old) > 1 {
+            let n = frame::alloc().ok_or(ENOMEM)?;
+            copy_page(n, old);
+            paging::map(self.root, page, n, e & !(paging::ADDR_MASK | COW));
+            frame::decref(old);
+            paging::invlpg(page);
         }
         Ok(())
     }

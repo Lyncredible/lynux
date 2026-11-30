@@ -131,7 +131,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
     };
     if info != 0 {
         let mut b = [0u8; 128];
-        crate::task::signal::fill_siginfo(&t.process, sig, timer, &mut b);
+        crate::task::signal::fill_siginfo(&t.process, sig, timer, None, &mut b);
         uaccess::write_bytes(info, &b)?;
     }
     Ok(sig as u64)

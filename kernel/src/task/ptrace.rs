@@ -44,6 +44,9 @@ pub struct St {
     pub event_msg: u64,
     pub si_signo: u32,
     pub si_code: i32,
+    pub si_addr: u64,
+    /// PTRACE_GET_SYSCALL_INFO op: 1 at syscall entry, 2 at exit, else 0.
+    pub sys_op: u8,
     /// Exit status not yet collected by the tracer (non-child tracees).
     pub exit: Option<i32>,
     /// Stop with PTRACE_EVENT_STOP before running (auto-attached, seized).
@@ -56,6 +59,11 @@ pub struct PtraceTask {
     pub sys: AtomicBool,
     /// PTRACE_INTERRUPT requested.
     pub interrupt: AtomicBool,
+    /// PTRACE_SINGLESTEP requested; `forced_tf` if we set TF for it.
+    pub step: AtomicBool,
+    pub forced_tf: AtomicBool,
+    /// Debug registers DR0-DR7 (DR6 virtual: hits reported to the tracer).
+    pub dr: [AtomicU64; 8],
     pub st: SpinLock<St>,
 }
 
@@ -65,6 +73,9 @@ impl PtraceTask {
             traced: AtomicBool::new(false),
             sys: AtomicBool::new(false),
             interrupt: AtomicBool::new(false),
+            step: AtomicBool::new(false),
+            forced_tf: AtomicBool::new(false),
+            dr: Default::default(),
             st: SpinLock::new(St {
                 tracer: Weak::new(),
                 seized: false,
@@ -77,6 +88,8 @@ impl PtraceTask {
                 event_msg: 0,
                 si_signo: 0,
                 si_code: 0,
+                si_addr: 0,
+                sys_op: 0,
                 exit: None,
                 start_stop: false,
             }),
@@ -97,14 +110,48 @@ fn sigkill_pending(t: &Task) -> bool {
 /// tracer resumed us. The tracer reads and writes `tf` (the user registers)
 /// meanwhile, through another pointer: `black_box` makes the compiler flush
 /// stores before the stop and reload after it.
-fn stop(tf: &mut TrapFrame, status: i32, signo: u32, code: i32, group: bool) -> Resume {
+fn stop(tf: &mut TrapFrame, status: i32, info: Info, group: bool) -> Resume {
     core::hint::black_box(&mut *tf);
-    let r = stop_inner(status, signo, code, group);
+    let r = stop_inner(status, info, group);
     core::hint::black_box(&mut *tf);
+    apply_step(tf);
     r
 }
 
-fn stop_inner(status: i32, signo: u32, code: i32, group: bool) -> Resume {
+/// What GETSIGINFO and GET_SYSCALL_INFO report for a stop.
+#[derive(Clone, Copy, Default)]
+struct Info {
+    signo: u32,
+    code: i32,
+    addr: u64,
+    sys_op: u8,
+}
+
+fn info(signo: u32, code: i32) -> Info {
+    Info {
+        signo,
+        code,
+        ..Default::default()
+    }
+}
+
+const TF: u64 = 1 << 8;
+
+/// Set or clear the trap flag as the tracer's last resume asked.
+fn apply_step(tf: &mut TrapFrame) {
+    let p = &current().ptrace;
+    if p.step.load(Ordering::Relaxed) {
+        if tf.rflags & TF == 0 {
+            tf.rflags |= TF;
+            p.forced_tf.store(true, Ordering::Relaxed);
+        }
+    } else if p.forced_tf.swap(false, Ordering::Relaxed) {
+        tf.rflags &= !TF;
+    }
+}
+
+fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
+    let signo = info.signo;
     let t = current_arc();
     let tracer = {
         let mut s = t.ptrace.st.lock();
@@ -117,7 +164,9 @@ fn stop_inner(status: i32, signo: u32, code: i32, group: bool) -> Resume {
         s.group_stop = group;
         s.resume = None;
         s.si_signo = signo;
-        s.si_code = code;
+        s.si_code = info.code;
+        s.si_addr = info.addr;
+        s.sys_op = info.sys_op;
         tr
     };
     tracer.child_wait.wake_all();
@@ -157,16 +206,34 @@ fn deliver(r: Resume) {
 }
 
 /// Syscall-entry/exit stop (PTRACE_SYSCALL).
-pub fn syscall_stop(tf: &mut TrapFrame) {
-    let opts = current().ptrace.st.lock().options;
-    let sig = SIGTRAP | if opts & O_TRACESYSGOOD != 0 { 0x80 } else { 0 };
-    deliver(stop(
-        tf,
-        ((sig as i32) << 8) | 0x7f,
-        SIGTRAP,
-        sig as i32,
-        false,
-    ));
+pub fn syscall_stop(tf: &mut TrapFrame, entry: bool) {
+    let opts = {
+        let mut s = current().ptrace.st.lock();
+        s.event_msg = if entry { 1 } else { 2 }; // PTRACE_EVENTMSG_SYSCALL_*
+        s.options
+    };
+    let good = opts & O_TRACESYSGOOD != 0;
+    let sig = SIGTRAP | if good { 0x80 } else { 0 };
+    // Linux identifies syscall stops by si_code SIGTRAP|0x80.
+    let i = Info {
+        sys_op: if !good {
+            0
+        } else if entry {
+            1
+        } else {
+            2
+        },
+        ..info(SIGTRAP, sig as i32)
+    };
+    deliver(stop(tf, ((sig as i32) << 8) | 0x7f, i, false));
+}
+
+/// Syscall exit while single-stepping: report the step (as Linux, TRAP_BRKPT).
+pub fn syscall_step(tf: &mut TrapFrame) {
+    let t = current_arc();
+    if traced(&t) && t.ptrace.step.load(Ordering::Relaxed) {
+        crate::force_signal(&t, SIGTRAP, 1, tf.rip);
+    }
 }
 
 /// Whether syscalls of the current task stop for the tracer.
@@ -175,11 +242,15 @@ pub fn tracing_syscalls() -> bool {
 }
 
 /// Signal-delivery-stop: returns the signal to deliver instead (0: none).
-pub fn signal_stop(tf: &mut TrapFrame, sig: u32) -> u32 {
+pub fn signal_stop(tf: &mut TrapFrame, sig: u32, fault: Option<signal::Fault>) -> u32 {
     if !traced(current()) {
         return sig;
     }
-    match stop(tf, ((sig as i32) << 8) | 0x7f, sig, 0, false) {
+    let i = Info {
+        addr: fault.map_or(0, |f| f.addr),
+        ..info(sig, fault.map_or(0, |f| f.code))
+    };
+    match stop(tf, ((sig as i32) << 8) | 0x7f, i, false) {
         Resume::Cont(s) => s,
         Resume::Listen => 0,
     }
@@ -194,7 +265,7 @@ pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
     let seized = current().ptrace.st.lock().seized;
     let ev = if seized { (EVENT_STOP as i32) << 16 } else { 0 };
     matches!(
-        stop(tf, ((sig as i32) << 8) | 0x7f | ev, sig, 0, true),
+        stop(tf, ((sig as i32) << 8) | 0x7f | ev, info(sig, 0), true),
         Resume::Listen
     )
 }
@@ -209,7 +280,7 @@ pub fn pending_traps(tf: &mut TrapFrame) {
     let start = core::mem::take(&mut t.ptrace.st.lock().start_stop);
     if start | t.ptrace.interrupt.swap(false, Ordering::Relaxed) {
         let st = ((((EVENT_STOP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-        deliver(stop(tf, st, SIGTRAP, 0, false));
+        deliver(stop(tf, st, info(SIGTRAP, 0), false));
     }
 }
 
@@ -217,7 +288,7 @@ pub fn pending_traps(tf: &mut TrapFrame) {
 pub fn event(tf: &mut TrapFrame, ev: u32, msg: u64) {
     current().ptrace.st.lock().event_msg = msg;
     let st = ((((ev << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-    deliver(stop(tf, st, SIGTRAP, 0, false));
+    deliver(stop(tf, st, info(SIGTRAP, 0), false));
 }
 
 fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
@@ -251,6 +322,8 @@ fn detach(t: &Arc<Task>, sig: u32) {
     };
     t.ptrace.traced.store(false, Ordering::Relaxed);
     t.ptrace.sys.store(false, Ordering::Relaxed);
+    t.ptrace.step.store(false, Ordering::Relaxed);
+    clear_debugregs(t);
     if let Some(tr) = tracer {
         tr.tracees.lock().retain(|x| x.tid != t.tid);
     }
@@ -291,6 +364,7 @@ pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
 /// Successful execve.
 pub fn on_exec(tf: &mut TrapFrame) {
     let t = current();
+    clear_debugregs(t);
     if !traced(t) {
         return;
     }
@@ -389,14 +463,28 @@ pub fn reaped(me: &Process, pid: u32) {
 
 // ---- memory and registers ----
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Access {
+    Read,
+    Write,
+    /// Write even to read-only private mappings (ptrace, /proc/<pid>/mem).
+    Force,
+}
+
 /// Copy to/from another address space; returns bytes done (Err if none).
-pub fn access_mm(mm: &Mm, addr: u64, buf: &mut [u8], write: bool) -> KResult<usize> {
+pub fn access_mm(mm: &Mm, addr: u64, buf: &mut [u8], how: Access) -> KResult<usize> {
+    let write = how != Access::Read;
     let mut done = 0;
     let mut m = mm.inner.lock();
     while done < buf.len() {
         let a = addr.checked_add(done as u64).ok_or(EFAULT)?;
         let n = (4096 - (a & 0xfff) as usize).min(buf.len() - done);
-        if m.prefault(a, n as u64, write).is_err() {
+        let r = if how == Access::Force {
+            m.force_write(a)
+        } else {
+            m.prefault(a, n as u64, write)
+        };
+        if r.is_err() {
             break;
         }
         let Some(pa) = crate::mm::paging::translate(m.root, a) else {
@@ -427,10 +515,15 @@ fn get_regs(t: &Task) -> [u64; NREGS] {
     } else {
         u64::MAX
     };
+    let flags = if t.ptrace.forced_tf.load(Ordering::Relaxed) {
+        f.rflags & !TF
+    } else {
+        f.rflags
+    };
     let i = t.inner.lock();
     [
         f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx, f.r11, f.r10, f.r9, f.r8, f.rax, f.rcx, f.rdx,
-        f.rsi, f.rdi, orig, f.rip, f.cs, f.rflags, f.rsp, f.ss, i.fs_base, i.gs_base, 0, 0, 0, 0,
+        f.rsi, f.rdi, orig, f.rip, f.cs, flags, f.rsp, f.ss, i.fs_base, i.gs_base, 0, 0, 0, 0,
     ]
 }
 
@@ -486,6 +579,7 @@ fn siginfo(t: &Task) -> [u8; 128] {
     let mut b = [0u8; 128];
     b[0..4].copy_from_slice(&(s.si_signo as i32).to_le_bytes());
     b[8..12].copy_from_slice(&s.si_code.to_le_bytes());
+    b[16..24].copy_from_slice(&s.si_addr.to_le_bytes());
     if s.si_signo == SIGCHLD {
         if let Some((code, pid, status)) = signal::sigchld_info(&t.process) {
             b[8..12].copy_from_slice(&code.to_le_bytes());
@@ -494,6 +588,156 @@ fn siginfo(t: &Task) -> [u8; 128] {
         }
     }
     b
+}
+
+fn set_fpregs(t: &Task, b: &[u8; 512]) {
+    let f = t.fpu_state();
+    // Reserved MXCSR bits would fault in FXRSTOR.
+    let mask = match u32::from_le_bytes(f.0[28..32].try_into().unwrap()) {
+        0 => 0xffbf,
+        m => m,
+    };
+    f.0 = *b;
+    f.0[28..32].copy_from_slice(&mask.to_le_bytes());
+    let mx = u32::from_le_bytes(b[24..28].try_into().unwrap()) & mask;
+    f.0[24..28].copy_from_slice(&mx.to_le_bytes());
+}
+
+/// struct ptrace_syscall_info for the current stop.
+fn syscall_info(t: &Task) -> alloc::vec::Vec<u8> {
+    let op = t.ptrace.st.lock().sys_op;
+    let f = t.trap_frame();
+    let mut b = alloc::vec::Vec::with_capacity(80);
+    b.push(op);
+    b.extend_from_slice(&[0; 3]);
+    b.extend_from_slice(&0xc000_003eu32.to_le_bytes()); // AUDIT_ARCH_X86_64
+    b.extend_from_slice(&f.rip.to_le_bytes());
+    b.extend_from_slice(&f.rsp.to_le_bytes());
+    match op {
+        1 => {
+            for v in [f.error, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        2 => {
+            b.extend_from_slice(&f.rax.to_le_bytes());
+            b.push((f.rax as i64 >= -4095 && (f.rax as i64) < 0) as u8);
+        }
+        _ => {}
+    }
+    b
+}
+
+// ---- debug registers ----
+
+const DR6_RESERVED: u64 = 0xffff_0ff0;
+const DR_STEP: u64 = 1 << 14;
+const RF: u64 = 1 << 16;
+
+fn get_debugreg(t: &Task, n: usize) -> u64 {
+    match n {
+        6 => t.ptrace.dr[6].load(Ordering::Relaxed) ^ DR6_RESERVED,
+        4 | 5 => 0,
+        _ => t.ptrace.dr[n].load(Ordering::Relaxed),
+    }
+}
+
+fn set_debugreg(t: &Task, n: usize, v: u64) -> KResult<()> {
+    match n {
+        0..4 => {
+            if v >= crate::mm::paging::USER_TOP {
+                return Err(EIO);
+            }
+        }
+        6 => {
+            t.ptrace.dr[6].store(v ^ DR6_RESERVED, Ordering::Relaxed);
+            return Ok(());
+        }
+        7 => {
+            for i in 0..4 {
+                if v >> (2 * i) & 3 == 0 {
+                    continue;
+                }
+                let rw = v >> (16 + 4 * i) & 3;
+                let len = v >> (18 + 4 * i) & 3;
+                // No I/O breakpoints; execute breakpoints are one byte.
+                if rw == 2 || (rw == 0 && len != 0) {
+                    return Err(EINVAL);
+                }
+            }
+        }
+        _ => return Err(EIO),
+    }
+    t.ptrace.dr[n].store(v, Ordering::Relaxed);
+    Ok(())
+}
+
+fn clear_debugregs(t: &Task) {
+    for d in &t.ptrace.dr {
+        d.store(0, Ordering::Relaxed);
+    }
+    if core::ptr::eq(t, current()) {
+        unsafe { core::arch::asm!("mov dr7, {}", in(reg) 0u64) };
+    }
+}
+
+/// Context switch: load the next task's breakpoints, or disable ours.
+pub fn switch_debugregs(prev: &Task, next: &Task) {
+    let n7 = next.ptrace.dr[7].load(Ordering::Relaxed) & 0xffff_00ff;
+    if n7 != 0 {
+        let d = |i: usize| next.ptrace.dr[i].load(Ordering::Relaxed);
+        unsafe {
+            core::arch::asm!("mov dr0, {}", in(reg) d(0));
+            core::arch::asm!("mov dr1, {}", in(reg) d(1));
+            core::arch::asm!("mov dr2, {}", in(reg) d(2));
+            core::arch::asm!("mov dr3, {}", in(reg) d(3));
+            core::arch::asm!("mov dr7, {}", in(reg) n7);
+        }
+    } else if prev.ptrace.dr[7].load(Ordering::Relaxed) != 0 {
+        unsafe { core::arch::asm!("mov dr7, {}", in(reg) 0u64) };
+    }
+}
+
+fn take_dr6() -> u64 {
+    let v: u64;
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) v);
+        core::arch::asm!("mov dr6, {}", in(reg) DR6_RESERVED);
+    }
+    v ^ DR6_RESERVED
+}
+
+/// #DB from user mode: single-step or hardware breakpoint.
+pub fn debug_trap(tf: &mut TrapFrame) {
+    let dr6 = take_dr6();
+    let t = current_arc();
+    let dr7 = t.ptrace.dr[7].load(Ordering::Relaxed);
+    let hits = dr6 & 0xf & (0..4).fold(0, |m, i| m | ((dr7 >> (2 * i) & 3 != 0) as u64) << i);
+    t.ptrace.dr[6].store((dr6 & DR_STEP) | hits, Ordering::Relaxed);
+    // Execute breakpoints fault before the instruction: resume past them.
+    if (0..4).any(|i| hits >> i & 1 != 0 && dr7 >> (16 + 4 * i) & 3 == 0) {
+        tf.rflags |= RF;
+    }
+    let code = if dr6 & DR_STEP != 0 {
+        2 // TRAP_TRACE
+    } else if hits != 0 {
+        4 // TRAP_HWBKPT
+    } else if dr6 == 0 {
+        1 // TRAP_BRKPT (int1)
+    } else {
+        return;
+    };
+    crate::force_signal(&t, SIGTRAP, code, tf.rip);
+}
+
+/// #DB in kernel mode (a user watchpoint hit while copying user memory, or
+/// a stray trap flag): note the hit and carry on.
+pub fn debug_kernel(tf: &mut TrapFrame) {
+    let dr6 = take_dr6();
+    if crate::task::has_current() {
+        current().ptrace.dr[6].fetch_or(dr6 & 0xf, Ordering::Relaxed);
+    }
+    tf.rflags &= !TF;
 }
 
 // ---- the syscall ----
@@ -524,6 +768,11 @@ const SETREGSET: u64 = 0x4205;
 const SEIZE: u64 = 0x4206;
 const INTERRUPT: u64 = 0x4207;
 const LISTEN: u64 = 0x4208;
+const GET_SYSCALL_INFO: u64 = 0x420e;
+
+/// offsetof(struct user, u_debugreg) and sizeof(struct user).
+const USER_DR: u64 = 848;
+const USER_SIZE: u64 = 912;
 
 pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     let me = current_arc();
@@ -598,26 +847,32 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     match req {
         PEEKTEXT | PEEKDATA => {
             let mut b = [0u8; 8];
-            access_mm(&t.mm(), addr, &mut b, false).map_err(|_| EIO)?;
+            access_mm(&t.mm(), addr, &mut b, Access::Read).map_err(|_| EIO)?;
             uaccess::write::<u64>(data, u64::from_le_bytes(b))?;
             Ok(0)
         }
         POKETEXT | POKEDATA => {
             let mut b = data.to_le_bytes();
-            access_mm(&t.mm(), addr, &mut b, true).map_err(|_| EIO)?;
+            access_mm(&t.mm(), addr, &mut b, Access::Force).map_err(|_| EIO)?;
             Ok(0)
         }
         PEEKUSER => {
-            if addr & 7 != 0 || addr >= 1024 {
+            if addr & 7 != 0 || addr >= USER_SIZE {
                 return Err(EIO);
             }
             let i = (addr / 8) as usize;
-            let v = if i < NREGS { get_regs(&t)[i] } else { 0 };
+            let v = if i < NREGS {
+                get_regs(&t)[i]
+            } else if addr >= USER_DR {
+                get_debugreg(&t, ((addr - USER_DR) / 8) as usize)
+            } else {
+                0
+            };
             uaccess::write::<u64>(data, v)?;
             Ok(0)
         }
         POKEUSER => {
-            if addr & 7 != 0 || addr >= 1024 {
+            if addr & 7 != 0 || addr >= USER_SIZE {
                 return Err(EIO);
             }
             let i = (addr / 8) as usize;
@@ -625,8 +880,13 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
                 let mut r = get_regs(&t);
                 r[i] = data;
                 set_regs(&t, &r);
+                Ok(0)
+            } else if addr >= USER_DR {
+                set_debugreg(&t, ((addr - USER_DR) / 8) as usize, data)?;
+                Ok(0)
+            } else {
+                Err(EIO)
             }
-            Ok(0)
         }
         GETREGS => {
             uaccess::write_bytes(data, &regs_bytes(&get_regs(&t)))?;
@@ -639,10 +899,22 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             Ok(0)
         }
         GETFPREGS => {
-            uaccess::write_bytes(data, &[0u8; 512])?;
+            uaccess::write_bytes(data, &t.fpu_state().0)?;
             Ok(0)
         }
-        SETFPREGS | SETSIGINFO => Ok(0),
+        SETFPREGS => {
+            let mut b = [0u8; 512];
+            uaccess::read_bytes(data, &mut b)?;
+            set_fpregs(&t, &b);
+            Ok(0)
+        }
+        SETSIGINFO => Ok(0),
+        GET_SYSCALL_INFO => {
+            let b = syscall_info(&t);
+            let n = (addr as usize).min(b.len());
+            uaccess::write_bytes(data, &b[..n])?;
+            Ok(b.len() as u64)
+        }
         GETREGSET | SETREGSET => {
             let [base, len]: [u64; 2] = uaccess::read(data)?;
             match addr {
@@ -662,8 +934,12 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
                 2 => {
                     // NT_PRFPREG
                     let n = (len as usize).min(512);
+                    let mut b = t.fpu_state().0;
                     if req == GETREGSET {
-                        uaccess::write_bytes(base, &[0u8; 512][..n])?;
+                        uaccess::write_bytes(base, &b[..n])?;
+                    } else {
+                        uaccess::read_bytes(base, &mut b[..n])?;
+                        set_fpregs(&t, &b);
                     }
                     uaccess::write::<u64>(data + 8, n as u64)?;
                     Ok(0)
@@ -691,6 +967,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
                 return Err(EIO);
             }
             t.ptrace.sys.store(req == SYSCALL, Ordering::Relaxed);
+            t.ptrace.step.store(req == SINGLESTEP, Ordering::Relaxed);
             resume(&t, Resume::Cont(data as u32));
             Ok(0)
         }
@@ -769,9 +1046,9 @@ pub fn sys_process_vm(
         // the transfer like a remote one (error if nothing was moved yet).
         let got = if write {
             uaccess::read_bytes(la, &mut buf[..n])
-                .and_then(|_| access_mm(&mm, ra, &mut buf[..n], true))
+                .and_then(|_| access_mm(&mm, ra, &mut buf[..n], Access::Write))
         } else {
-            access_mm(&mm, ra, &mut buf[..n], false)
+            access_mm(&mm, ra, &mut buf[..n], Access::Read)
                 .and_then(|g| uaccess::write_bytes(la, &buf[..g]).map(|_| g))
         };
         match got {
