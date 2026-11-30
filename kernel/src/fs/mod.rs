@@ -281,6 +281,10 @@ pub trait Node: Send + Sync {
         None
     }
     /// For downcasting (e.g. directories implemented by tmpfs).
+    /// lseek handled by the node itself (Some), as /dev/kmsg.
+    fn seek(&self, _off: i64, _whence: u32) -> Option<KResult<u64>> {
+        None
+    }
     fn as_any(&self) -> &dyn core::any::Any;
 }
 

@@ -12,6 +12,8 @@ pub const LOG_SIZE: usize = 64 * 1024;
 pub struct Log {
     buf: [u8; LOG_SIZE],
     head: u64,
+    /// Newlines written: the sequence number of the next record.
+    lines: u64,
     read: u64,
     clear: u64,
     at_line_start: bool,
@@ -20,6 +22,7 @@ pub struct Log {
 static LOCK: SpinLock<Log> = SpinLock::new(Log {
     buf: [0; LOG_SIZE],
     head: 0,
+    lines: 0,
     read: 0,
     clear: 0,
     at_line_start: true,
@@ -35,6 +38,7 @@ static WRITTEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 pub fn wake_readers() {
     if WRITTEN.swap(false, core::sync::atomic::Ordering::Relaxed) {
         READERS.wake_all();
+        crate::task::wait::poll_wake(); // poll/epoll on /dev/kmsg
     }
 }
 
@@ -42,6 +46,61 @@ impl Log {
     fn push(&mut self, b: u8) {
         self.buf[(self.head % LOG_SIZE as u64) as usize] = b;
         self.head += 1;
+        self.lines += (b == b'\n') as u64;
+    }
+
+    fn at(&self, p: u64) -> u8 {
+        self.buf[(p % LOG_SIZE as u64) as usize]
+    }
+
+    /// The start of the first whole record at or after `p`.
+    fn line_start(&self, p: u64) -> u64 {
+        let p = p.max(self.first());
+        if p == 0 || (p > self.first() && self.at(p - 1) == b'\n') {
+            return p;
+        }
+        (p..self.head)
+            .find(|&q| self.at(q) == b'\n')
+            .map_or(self.head, |q| q + 1)
+    }
+
+    /// Where /dev/kmsg readers start: the oldest record kept (SEEK_SET),
+    /// the first after the last CLEAR (SEEK_DATA), or the next one to be
+    /// written (SEEK_END).
+    pub fn kmsg_start(&self) -> u64 {
+        self.line_start(0)
+    }
+    pub fn kmsg_clear(&self) -> u64 {
+        self.line_start(self.clear)
+    }
+    pub fn kmsg_end(&self) -> u64 {
+        if self.at_line_start {
+            return self.head;
+        }
+        (self.first()..self.head)
+            .rev()
+            .find(|&q| self.at(q) == b'\n')
+            .map_or(self.head, |q| q + 1)
+    }
+
+    /// The sequence number of the record starting at `pos`.
+    pub fn seq_of(&self, pos: u64) -> u64 {
+        self.lines - (pos..self.head).filter(|&q| self.at(q) == b'\n').count() as u64
+    }
+
+    /// Whether `pos` was overwritten.
+    pub fn lost(&self, pos: u64) -> bool {
+        pos < self.first()
+    }
+
+    /// The complete record at `pos` (without its newline) and the next
+    /// record's position.
+    pub fn record(&self, pos: u64) -> Option<(alloc::vec::Vec<u8>, u64)> {
+        if self.lost(pos) {
+            return None;
+        }
+        let end = (pos..self.head).find(|&q| self.at(q) == b'\n')?;
+        Some((self.bytes(pos, end), end + 1))
     }
 
     /// The oldest position still kept.
@@ -104,12 +163,27 @@ impl Log {
     }
 }
 
+/// Add a record from userspace (/dev/kmsg) with syslog priority `pri`, on
+/// a line of its own; it goes to the console too.
+pub fn log_record(pri: u32, text: &[u8]) {
+    let mut g = LOCK.lock();
+    if !g.at_line_start {
+        let _ = Out(Some(&mut g), None).write_str("\n");
+    }
+    let s = core::str::from_utf8(text).unwrap_or("?");
+    let mut out = Out(Some(&mut g), Some(pri));
+    let _ = writeln!(out, "{s}");
+    WRITTEN.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The kernel log, for syslog(2).
 pub fn log() -> crate::sync::SpinLockGuard<'static, Log> {
     LOCK.lock()
 }
 
-struct Out<'a>(Option<&'a mut Log>);
+/// Console output, also logged unless the log is None; `.1` is the syslog
+/// priority of the lines written (default 6, kernel info).
+struct Out<'a>(Option<&'a mut Log>, Option<u32>);
 impl Write for Out<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
@@ -124,7 +198,8 @@ impl Write for Out<'_> {
                     let mut p = Prefix([0; 32], 0);
                     let _ = write!(
                         p,
-                        "<6>[{:5}.{:06}] ",
+                        "<{}>[{:5}.{:06}] ",
+                        self.1.unwrap_or(6),
                         ns / 1_000_000_000,
                         ns / 1000 % 1_000_000
                     );
@@ -156,13 +231,13 @@ impl Write for Prefix {
 
 pub fn _print(args: fmt::Arguments) {
     let mut g = LOCK.lock();
-    let _ = Out(Some(&mut g)).write_fmt(args);
+    let _ = Out(Some(&mut g), None).write_fmt(args);
     WRITTEN.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Used by the panic handler: bypass the lock.
 pub fn _print_nolock(args: fmt::Arguments) {
-    let _ = Out(None).write_fmt(args);
+    let _ = Out(None, None).write_fmt(args);
 }
 
 #[macro_export]

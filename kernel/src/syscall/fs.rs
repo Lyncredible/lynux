@@ -584,6 +584,9 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
 
 pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
     let f = file(fd)?;
+    if let Some(r) = f.node.seek(off, whence) {
+        return r;
+    }
     if f.node.is_stream() {
         return Err(ESPIPE);
     }

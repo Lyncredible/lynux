@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -47,6 +48,29 @@ static void drain(void) {
     int u;
     while ((u = klogctl(9, 0, 0)) > 0)
         klogctl(2, b, u < (int)sizeof b ? u : (int)sizeof b);
+}
+
+// Read kmsg records from `fd` until one whose text is `text`; its
+// priority, or -1 (none before EAGAIN).
+static int find_record(int fd, const char *text) {
+    char r[2048];
+    long last = -1;
+    for (;;) {
+        int n = read(fd, r, sizeof r - 1);
+        if (n < 0 && errno == EPIPE) continue;
+        if (n <= 0) return -1;
+        r[n] = 0;
+        unsigned pri;
+        long seq;
+        unsigned long long us;
+        int off = 0;
+        if (sscanf(r, "%u,%ld,%llu,%*[^;];%n", &pri, &seq, &us, &off) < 3 || off == 0 ||
+            r[n - 1] != '\n' || (last >= 0 && seq != last + 1))
+            return -2;
+        last = seq;
+        r[n - 1] = 0;
+        if (strcmp(r + off, text) == 0) return pri;
+    }
 }
 
 int main(void) {
@@ -160,6 +184,56 @@ int main(void) {
         sscanf(line, "nr_free_pages %ld", &freep);
     if (f) fclose(f);
     CHECK(freep > 0);
+    // /dev/kmsg: one record per read, consecutive sequence numbers.
+    int km = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    CHECK(km >= 0);
+    int kw = open("/dev/kmsg", O_WRONLY);
+    CHECK(kw >= 0 && write(kw, "<5>kmsg-marker\n", 15) == 15);
+    CHECK(find_record(km, "kmsg-marker") == (1 << 3 | 5)); // user.notice
+    while (read(km, b, size) > 0) {
+    }
+    CHECK(errno == EAGAIN);
+    struct pollfd kp = {km, POLLIN, 0};
+    CHECK(poll(&kp, 1, 0) == 0);
+    CHECK(write(kw, "kmsg-default\n", 13) == 13);
+    CHECK(poll(&kp, 1, 3000) == 1 && (kp.revents & POLLIN));
+    CHECK(find_record(km, "kmsg-default") == (1 << 3 | 4)); // user.warning
+    // Too small a buffer: EINVAL, and (as Linux) the record is consumed.
+    CHECK(write(kw, "<6>kmsg-small\n", 14) == 14);
+    CHECK(poll(&kp, 1, 3000) == 1);
+    char tiny[4];
+    CHECK(read(km, tiny, sizeof tiny) == -1 && errno == EINVAL);
+    CHECK(read(km, b, size) == -1 && errno == EAGAIN);
+    // Seeking: start, end, and after the last CLEAR.
+    CHECK(lseek(km, 0, SEEK_SET) == 0 && read(km, b, size) > 0);
+    CHECK(lseek(km, 0, SEEK_END) == 0);
+    CHECK(read(km, b, size) == -1 && errno == EAGAIN);
+    CHECK(lseek(km, 1, SEEK_SET) == -1 && errno == ESPIPE);
+    CHECK(klogctl(5, 0, 0) == 0);
+    CHECK(write(kw, "<6>after-clear\n", 15) == 15);
+    CHECK(lseek(km, 0, SEEK_DATA) == 0);
+    CHECK(find_record(km, "after-clear") == (1 << 3 | 6));
+    // Unprivileged readers are refused (dmesg_restrict).
+    pid_t ku = fork();
+    if (ku == 0) {
+        if (setuid(65534) != 0) _exit(2);
+        _exit(open("/dev/kmsg", O_RDONLY) == -1 && errno == EPERM ? 0 : 1);
+    }
+    CHECK(waitpid(ku, &st, 0) == ku && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // Overtaken by the ring (Lynux's is 64 KiB): EPIPE once, then records.
+    struct utsname un;
+    uname(&un);
+    if (strstr(un.release, "lynux")) {
+        CHECK(lseek(km, 0, SEEK_SET) == 0);
+        char line[200];
+        memset(line, 'k', sizeof line);
+        for (int i = 0; i < 400; i++) write(kw, line, sizeof line);
+        CHECK(read(km, b, size) == -1 && errno == EPIPE);
+        CHECK(read(km, b, size) > 0);
+    }
+    close(kw);
+    close(km);
+
     if (fails == 0) printf("TEST PASS klog\n");
     return fails != 0;
 }
