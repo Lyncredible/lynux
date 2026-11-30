@@ -159,6 +159,30 @@ int main(void) {
     CHECK(rxp > 0 && txp == rxp && rxb > rxp * 20);
     CHECK(nl_lo_rx() >= (unsigned long long)rxp);
 
+    // Exact deltas for one 1-byte datagram: lo counts the IP packet (20 + 8
+    // + 1 bytes); IPv6 (40 + 8 + 1) stays out of the IPv4 Udp and Ip rows.
+    long rxp0, txp0, rxb0;
+    dev_lo(&rxp0, &txp0, &rxb0);
+    CHECK(sendto(u2, "y", 1, 0, (void *)&ua, sizeof ua) == 1 && recv(u1, buf, sizeof buf, 0) == 1);
+    dev_lo(&rxp, &txp, &rxb);
+    CHECK(rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 29);
+    CHECK(snmp("Udp", "InDatagrams") == 2 && snmp("Udp", "OutDatagrams") == 2);
+    int v1 = socket(AF_INET6, SOCK_DGRAM, 0), v2 = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 va = a6;
+    va.sin6_port = htons(7904);
+    CHECK(bind(v1, (void *)&va, sizeof va) == 0);
+    for (int i = 0; i < 2; i++) {
+        long ipin = snmp("Ip", "InReceives"), ipout = snmp("Ip", "OutRequests");
+        dev_lo(&rxp0, &txp0, &rxb0);
+        CHECK(sendto(v2, "z", 1, 0, (void *)&va, sizeof va) == 1 && recv(v1, buf, sizeof buf, 0) == 1);
+        dev_lo(&rxp, &txp, &rxb);
+        CHECK(snmp("Udp", "InDatagrams") == 2 && snmp("Udp", "OutDatagrams") == 2);
+        CHECK(snmp("Ip", "InReceives") == ipin && snmp("Ip", "OutRequests") == ipout);
+        // The first send may resolve the neighbor; the second is exact.
+        if (i == 1)
+            CHECK(rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 49);
+    }
+
     close(c);
     close(ac);
     close(ls);

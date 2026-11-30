@@ -160,11 +160,12 @@ fn is_ip4(f: &[u8]) -> bool {
     f.len() >= 14 && f[12..14] == [0x08, 0x00]
 }
 
-/// Count a frame looped back to the stack (lo, as Linux: both directions).
+/// Count a frame looped back to the stack (lo, as Linux: both directions,
+/// the network-layer packet without our Ethernet header).
 fn count_loop(s: &super::Stats, f: &[u8]) {
     if is_ip4(f) || (f.len() >= 14 && f[12..14] == [0x86, 0xdd]) {
-        s.link[0].tx(f.len());
-        s.link[0].rx(f.len());
+        s.link[0].tx(f.len() - 14);
+        s.link[0].rx(f.len() - 14);
     }
 }
 
@@ -383,8 +384,13 @@ impl phy::TxToken for TxToken<'_> {
         if is_ip4(&frame) {
             super::bump(&t.stats.ip_out);
         }
-        if t.is_loop(&frame) || ndp_loop(&mut frame) {
+        if t.is_loop(&frame) {
             count_loop(&t.stats, &frame);
+            t.looped.push_back(frame);
+            return r;
+        }
+        // Our own neighbor solicitation for ::1 (Linux sends none on lo).
+        if ndp_loop(&mut frame) {
             t.looped.push_back(frame);
             return r;
         }

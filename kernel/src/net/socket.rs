@@ -891,7 +891,10 @@ impl SocketOps for InetSocket {
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 match u.send_slice(buf, dest) {
                     Ok(()) => {
-                        super::bump(&self.ns.stats.udp_out);
+                        // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
+                        if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
+                            super::bump(&self.ns.stats.udp_out);
+                        }
                         Some(Ok(buf.len()))
                     }
                     Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
@@ -944,7 +947,9 @@ impl SocketOps for InetSocket {
                     };
                     match r {
                         Ok((d, from)) => {
-                            if flags & MSG_PEEK == 0 {
+                            if flags & MSG_PEEK == 0
+                                && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
+                            {
                                 super::bump(&self.ns.stats.udp_in);
                             }
                             let n = d.len().min(buf.len());
