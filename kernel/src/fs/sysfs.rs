@@ -1,7 +1,8 @@
 //! A minimal sysfs: a read-only snapshot, built when mounted, of CPU and
 //! NUMA topology (one CPU, node 0) and the block devices, laid out as
 //! Linux's (devices/, plus the block/, class/block/, dev/block/ and
-//! bus/cpu/ links). Enough for lscpu, lsblk and nproc-style readers.
+//! bus/cpu/ links). Enough for lscpu, lsblk and nproc-style readers. The
+//! tmpfs instance is sealed once built: see `tmpfs::seal`.
 use super::{Kind, Node};
 use alloc::format;
 use alloc::string::String;
@@ -13,7 +14,7 @@ fn dir(root: &Arc<dyn Node>, path: &str) -> Arc<dyn Node> {
     for c in path.split('/').filter(|c| !c.is_empty()) {
         d = d
             .lookup(c)
-            .or_else(|_| d.create(c, Kind::Dir, 0o555, 0))
+            .or_else(|_| d.create(c, Kind::Dir, 0o755, 0))
             .expect("sysfs dir");
     }
     d
@@ -152,6 +153,21 @@ pub fn build() -> Arc<dyn Node> {
         );
         link(r, &format!("dev/block/{maj}:{min}"), &format!("../../{up}"));
     }
+    let _ = root.set_mode(0o555);
+    super::tmpfs::seal(
+        root.stat().dev,
+        super::StatFs {
+            magic: 0x6265_6572, // SYSFS_MAGIC
+            bsize: 4096,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: 255,
+            flags: 0,
+        },
+    );
     root
 }
 

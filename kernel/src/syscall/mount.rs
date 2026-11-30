@@ -198,7 +198,7 @@ fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
     put(56, node.stat().dev); // f_fsid
     put(64, s.namelen);
     put(72, s.bsize); // f_frsize
-    put(80, s.flags | 0x400); // ST_RELATIME
+    put(80, s.flags | 0x1020); // ST_RELATIME | ST_VALID
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }
