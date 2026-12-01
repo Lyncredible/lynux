@@ -1,11 +1,11 @@
 #!/bin/sh
 # Developer workflow: git (branch/merge/rebase), parallel make of a C project,
-# python unittest, all on an ext3 disk when one is attached.
+# python unittest, all on an ext4 disk when one is attached.
 set -e
 export HOME=/root LANG=C.UTF-8
 fail() { echo "DEV-FAIL $*"; exit 1; }
 W=/tmp/dev
-if [ -b /dev/vda ]; then mkdir -p /mnt && mount -t ext3 /dev/vda /mnt && W=/mnt/dev; fi
+if [ -b /dev/vda ]; then mkdir -p /mnt && mount -t ext4 /dev/vda /mnt && W=/mnt/dev; fi
 mkdir -p $W && cd $W
 git config --global user.name lynux && git config --global user.email lynux@localhost
 git config --global init.defaultBranch main

@@ -32,6 +32,18 @@ fn file(root: &Arc<dyn Node>, path: &str, content: &str) {
     let _ = f.write_at(0, content.as_bytes(), false);
 }
 
+/// A writable attribute (mode 0644): `store` gets what is written.
+fn attr_rw(root: &Arc<dyn Node>, path: &str, content: &str, store: super::tmpfs::Store) {
+    let (d, name) = split(path);
+    let f = dir(root, d)
+        .create(name, Kind::File, 0o644, 0)
+        .expect("sysfs file");
+    let _ = f.write_at(0, content.as_bytes(), false);
+    if let Some(t) = f.as_any().downcast_ref::<super::tmpfs::TmpNode>() {
+        *t.store.lock() = Some(store);
+    }
+}
+
 fn link(root: &Arc<dyn Node>, path: &str, target: &str) {
     let (d, name) = split(path);
     let _ = dir(root, d).symlink(name, target);
@@ -124,6 +136,21 @@ pub fn build() -> Arc<dyn Node> {
         for (f, v) in attrs {
             file(r, &format!("{p}/{f}"), &format!("{v}\n"));
         }
+        // Test hook (Lynux): successful writes before one write fails with
+        // EIO (a transient error); -1 (the default) is off.
+        let disk = d.clone();
+        attr_rw(
+            r,
+            &format!("{p}/lynux_fail_after"),
+            "-1\n",
+            Arc::new(move |b: &[u8]| {
+                let s = core::str::from_utf8(b).map_err(|_| crate::errno::EINVAL)?;
+                let n: i64 = s.trim().parse().map_err(|_| crate::errno::EINVAL)?;
+                disk.fail_after
+                    .store(n.max(-1), core::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }),
+        );
         for (f, v) in [
             ("logical_block_size", "512"),
             ("physical_block_size", "512"),
