@@ -1053,7 +1053,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 15] = [
+    const STATIC: [&str; 16] = [
         "self",
         "thread-self",
         "version",
