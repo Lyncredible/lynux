@@ -15,8 +15,27 @@ basic)
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
     touch -d '2020-01-02 03:04:05.123456789' /mnt/persist/ts
+    if [ "$ty" = ext4 ]; then
+      # A fragmented file: one extent per write, a multi-level extent tree.
+      i=0
+      while [ $i -lt 1500 ]; do
+        dd if=/dev/urandom of=/mnt/persist/frag bs=4096 count=1 seek=$((i * 2)) conv=notrunc 2>/dev/null
+        i=$((i + 1))
+      done
+      (cd /mnt/persist && md5sum frag > fragsum)
+    fi
   else
     (cd /mnt/persist && md5sum -c sums) || fail sums
+    if [ "$ty" = ext4 ]; then
+      (cd /mnt/persist && md5sum -c fragsum) || fail frag
+      # Shrink the tree, fill a hole, then check the result.
+      head -c 2000000 /mnt/persist/frag > /tmp/f2
+      dd of=/mnt/persist/frag bs=1 seek=2000000 count=0 2>/dev/null
+      cmp /tmp/f2 /mnt/persist/frag || fail frag-trunc
+      printf hole | dd of=/mnt/persist/frag bs=1 seek=4096 conv=notrunc 2>/dev/null
+      [ "$(dd if=/mnt/persist/frag bs=1 skip=4096 count=4 2>/dev/null)" = hole ] || fail frag-hole
+      sync
+    fi
     /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
     # Nanosecond timestamps persist on large-inode volumes (mkfs default 256 bytes).
     case $(stat -c %y /mnt/persist/ts) in
@@ -76,7 +95,73 @@ mkfs)
   umount /mnt
   e2fsck -fn /dev/vda || fail e2fsck
   ;;
+ext4edge)
+  # Extent transitions: an unwritten block right after a written one, and a
+  # tree that can't grow on a full disk.
+  mount -t ext4 /dev/vda /mnt
+  blk() { head -c 4096 /dev/zero | tr '\0' "$1"; }
+  if [ "${BOOT:-1}" = 1 ]; then
+    blk B | dd of=/mnt/pre bs=4096 seek=1 conv=notrunc 2>/dev/null
+    # Four extents (logical gaps), then fill the disk but one block.
+    for i in 0 2 4 6; do blk F | dd of=/mnt/frag bs=4096 seek=$i conv=notrunc 2>/dev/null; done
+    blk o > /mnt/one
+    sync
+    free0=$(stat -f -c %f /mnt)
+    dd if=/dev/zero of=/mnt/fill bs=4096 2>/dev/null || true
+    rm /mnt/one
+    sync
+    [ "$(stat -f -c %f /mnt)" = 1 ] || fail "free $(stat -f -c %f /mnt)"
+    # A fifth extent needs a tree block too: ENOSPC, and nothing leaks.
+    if blk F | dd of=/mnt/frag bs=4096 seek=8 conv=notrunc 2>/dev/null; then fail grew; fi
+    sync
+    [ "$(stat -f -c %f /mnt)" = 1 ] || fail "leak $(stat -f -c %f /mnt)"
+    rm /mnt/fill /mnt/frag
+    sync
+    [ "$(stat -f -c %f /mnt)" -ge $((free0 + 4)) ] || fail "recovered $free0 $(stat -f -c %f /mnt)"
+  fi
+  [ "$(head -c 4096 /mnt/pre | tr -d A | wc -c)" = 0 ] || fail pre-a
+  [ "$(tail -c 4096 /mnt/pre | tr -d B | wc -c)" = 0 ] || fail pre-b
+  [ "$(stat -c %s /mnt/pre)" = 8192 ] || fail pre-size
+  umount /mnt
+  ;;
+ext4fail)
+  # A write error (lynux_fail_after) at each point while a fifth extent
+  # grows the tree: afterwards no block the (open) inode maps goes to
+  # another file.
+  mount -t ext4 /dev/vda /mnt
+  F=/sys/block/vda/lynux_fail_after
+  [ "$(cat $F)" = -1 ] || fail hook
+  blk() { head -c 4096 /dev/zero | tr '\0' "$1"; }
+  n=0 ok= fails=0
+  while [ $n -lt 80 ] && [ -z "$ok" ]; do
+    rm -f /mnt/g /mnt/o
+    for i in 0 2 4 6; do blk G | dd of=/mnt/g bs=4096 seek=$i conv=notrunc 2>/dev/null; done
+    dd if=/dev/null of=/mnt/g bs=4096 seek=10 2>/dev/null
+    [ "$(stat -c %s /mnt/g)" = 40960 ] || fail size
+    sync
+    # Held open: the cached inode (what a failed write left) stays live.
+    exec 3< /mnt/g
+    echo $n > $F
+    if blk V | dd of=/mnt/g bs=4096 seek=8 conv=notrunc 2>/dev/null; then ok=1; else fails=$((fails + 1)); fi
+    echo -1 > $F
+    b=$(/tests/fibmap /mnt/g 8) || fail fibmap
+    echo "n=$n ok=$ok mapped=$b free=$(stat -f -c %f /mnt)"
+    # Another file takes every free block.
+    dd if=/dev/zero of=/mnt/o bs=4096 2>/dev/null || true
+    if [ "$b" != 0 ] && /tests/fibmap /mnt/o all | grep -qx "$b"; then
+      fail "n=$n: block $b of g given to o"
+    fi
+    exec 3<&-
+    n=$((n + 1))
+  done
+  [ -n "$ok" ] && [ $fails -gt 2 ] || fail "ok=$ok fails=$fails"
+  echo "failures $fails"
+  [ "$(/tests/fibmap /mnt/g 8)" != 0 ] || fail mapped
+  [ "$(dd if=/mnt/g bs=4096 skip=8 count=1 2>/dev/null | tr -d V | wc -c)" = 0 ] || fail content
+  umount /mnt
+  ;;
 ext4ro)
+  # A feature this driver cannot write (bigalloc): read-only.
   mount -t ext4 /dev/vda /mnt
   grep -q "/dev/vda /mnt ext4 ro" /proc/mounts || fail not-ro
   (cd /mnt && md5sum -c --quiet sums) || fail sums

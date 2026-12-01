@@ -56,7 +56,7 @@ pub struct TaskInner {
     /// Ordinary (non-timer) pending signals.
     pub plain: SigSet,
     /// Queued POSIX timer notifications directed at this thread.
-    pub notes: alloc::vec::Vec<signal::TimerNote>,
+    pub notes: alloc::vec::Vec<signal::Note>,
     /// Mask to restore after a signal handler runs (sigsuspend/pselect).
     pub saved_mask: Option<SigSet>,
     pub clear_child_tid: u64,
@@ -152,7 +152,7 @@ pub struct SigState {
     pub actions: [SigAction; 65],
     pub shared_pending: SigSet,
     pub shared_plain: SigSet,
-    pub shared_notes: alloc::vec::Vec<signal::TimerNote>,
+    pub shared_notes: alloc::vec::Vec<signal::Note>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +215,7 @@ impl Process {
         rl[7] = (1024, 4096); // RLIMIT_NOFILE
         rl[6] = (4096, 4096); // RLIMIT_NPROC
         rl[4] = (0, inf); // RLIMIT_CORE
+        rl[11] = (15_000, 15_000); // RLIMIT_SIGPENDING
         Arc::new(Process {
             pid,
             parent: SpinLock::new(parent),

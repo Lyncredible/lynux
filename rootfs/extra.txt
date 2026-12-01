@@ -73,6 +73,7 @@ cmd:taskset
 cmd:ionice
 cmd:unshare
 cmd:nsenter
+cmd:lsns
 cmd:ip
 cmd:ping
 cmd:ss

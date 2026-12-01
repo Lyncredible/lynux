@@ -2,8 +2,9 @@
 //! (unshare, clone CLONE_NEW*, setns); each non-user namespace is owned by
 //! the user namespace it was created in, which scopes CAP_SYS_ADMIN over
 //! it. A process's PID namespace is fixed; unshare/setns change the one
-//! its children are created in. Cgroup and time namespaces exist only as
-//! the initial ones.
+//! its children are created in; likewise for time namespaces, which offset
+//! CLOCK_MONOTONIC and CLOCK_BOOTTIME. Cgroup namespaces exist only as the
+//! initial one.
 use crate::errno::*;
 use crate::fs::path::{self, MntNs};
 use crate::fs::{Kind, Node, Stat, Timespec};
@@ -13,7 +14,7 @@ use crate::userns::{self, UserNs};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 pub const CLONE_NEWTIME: u64 = 0x80;
 pub const CLONE_NEWNS: u64 = 0x2_0000;
@@ -24,10 +25,16 @@ pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Namespaces that can be created.
-pub const SUPPORTED: u64 =
-    CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
+pub const SUPPORTED: u64 = CLONE_NEWNS
+    | CLONE_NEWUTS
+    | CLONE_NEWIPC
+    | CLONE_NEWUSER
+    | CLONE_NEWPID
+    | CLONE_NEWNET
+    | CLONE_NEWTIME;
 /// Namespaces owned by a user namespace (all supported but the user one).
-const OWNED: u64 = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET;
+const OWNED: u64 =
+    CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWTIME;
 /// Every namespace flag.
 pub const ALL: u64 =
     SUPPORTED | CLONE_NEWTIME | CLONE_NEWCGROUP | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
@@ -55,6 +62,121 @@ pub struct Uts {
     pub names: SpinLock<(Vec<u8>, Vec<u8>)>,
 }
 
+/// A time namespace: offsets of CLOCK_MONOTONIC and CLOCK_BOOTTIME, settable
+/// through /proc/<pid>/timens_offsets until a process enters it.
+pub struct TimeNs {
+    pub id: u64,
+    pub owner: Arc<UserNs>,
+    /// Nanoseconds added to the clocks.
+    pub monotonic: AtomicI64,
+    pub boottime: AtomicI64,
+    frozen: AtomicBool,
+}
+
+const CAP_SYS_TIME: u32 = 25;
+
+impl TimeNs {
+    /// /proc/<pid>/timens_offsets.
+    pub fn show_offsets(&self) -> String {
+        let f = |name: &str, v: i64| {
+            alloc::format!(
+                "{:<10} {:>10} {:>9}\n",
+                name,
+                v.div_euclid(1_000_000_000),
+                v.rem_euclid(1_000_000_000)
+            )
+        };
+        f("monotonic", self.monotonic.load(Ordering::Relaxed))
+            + &f("boottime", self.boottime.load(Ordering::Relaxed))
+    }
+
+    /// Lines "<clock> <secs> <nsecs>", the clock by name or id (1, 7).
+    pub fn write_offsets(&self, off: u64, text: &[u8]) -> KResult<usize> {
+        if off != 0 {
+            return Err(EINVAL);
+        }
+        if !ns_capable(&self.owner, CAP_SYS_TIME) {
+            return Err(EPERM);
+        }
+        let s = core::str::from_utf8(text).map_err(|_| EINVAL)?;
+        let mut set = Vec::new();
+        for line in s.lines().filter(|l| !l.trim().is_empty()) {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let [clock, secs, nsecs] = w[..] else {
+                return Err(EINVAL);
+            };
+            let boot = match clock {
+                "monotonic" | "1" => false,
+                "boottime" | "7" => true,
+                _ => return Err(EINVAL),
+            };
+            let secs: i64 = secs.parse().map_err(|_| EINVAL)?;
+            let nsecs: i64 = nsecs.parse().map_err(|_| EINVAL)?;
+            if !(0..1_000_000_000).contains(&nsecs) {
+                return Err(EINVAL);
+            }
+            let v = secs
+                .checked_mul(1_000_000_000)
+                .and_then(|x| x.checked_add(nsecs))
+                .ok_or(ERANGE)?;
+            // The clock must stay non-negative (and well within range).
+            let now = crate::arch::time::monotonic_ns() as i64;
+            if v < -now || v > i64::MAX / 2 {
+                return Err(ERANGE);
+            }
+            set.push((boot, v));
+        }
+        if self.frozen.load(Ordering::Relaxed) {
+            return Err(EACCES);
+        }
+        for (boot, v) in set {
+            let a = if boot {
+                &self.boottime
+            } else {
+                &self.monotonic
+            };
+            a.store(v, Ordering::Relaxed);
+        }
+        Ok(text.len())
+    }
+
+    /// A process entered: offsets are fixed from now on.
+    fn freeze(&self) {
+        self.frozen.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `ns` plus the clock offset of the caller's time namespace for clock `id`
+/// (MONOTONIC, _RAW, _COARSE; BOOTTIME, _ALARM), at least 0.
+pub fn clock_to_ns(id: i32, ns: u64) -> u64 {
+    let off = match id {
+        1 | 4 | 6 => current_time().monotonic.load(Ordering::Relaxed),
+        7 | 9 => current_time().boottime.load(Ordering::Relaxed),
+        _ => 0,
+    };
+    (ns as i64).saturating_add(off).max(0) as u64
+}
+
+/// A time read from clock `id` in the caller's namespace, back on the
+/// kernel's monotonic clock.
+pub fn clock_from_ns(id: i32, ns: u64) -> u64 {
+    let off = match id {
+        1 | 4 | 6 => current_time().monotonic.load(Ordering::Relaxed),
+        7 | 9 => current_time().boottime.load(Ordering::Relaxed),
+        _ => 0,
+    };
+    (ns as i64).saturating_sub(off).max(0) as u64
+}
+
+/// The caller's time namespace.
+pub fn current_time() -> Arc<TimeNs> {
+    if crate::task::has_current() {
+        crate::task::current().process.ns.lock().time.clone()
+    } else {
+        init().time
+    }
+}
+
 pub struct Ipc {
     pub id: u64,
     pub owner: Arc<UserNs>,
@@ -73,6 +195,9 @@ pub struct Namespaces {
     pub pid: Arc<crate::pidns::PidNs>,
     pub pid_children: Arc<crate::pidns::PidNs>,
     pub net: Arc<crate::net::NetNs>,
+    /// The process's time namespace, and the one for its children.
+    pub time: Arc<TimeNs>,
+    pub time_children: Arc<TimeNs>,
 }
 
 static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
@@ -80,22 +205,33 @@ static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
 /// The initial namespaces.
 pub fn init() -> Namespaces {
     INIT.lock()
-        .get_or_insert_with(|| Namespaces {
-            user: userns::init(),
-            uts: Arc::new(Uts {
-                id: INIT_UTS_ID,
+        .get_or_insert_with(|| {
+            let time = Arc::new(TimeNs {
+                id: INIT_TIME_ID,
                 owner: userns::init(),
-                names: SpinLock::new((b"lynux".to_vec(), b"(none)".to_vec())),
-            }),
-            mnt: path::init_mnt(),
-            ipc: Arc::new(Ipc {
-                id: INIT_IPC_ID,
-                owner: userns::init(),
-                sysv: crate::ipc::State::new(),
-            }),
-            pid: crate::pidns::init(),
-            pid_children: crate::pidns::init(),
-            net: crate::net::init_ns(),
+                monotonic: AtomicI64::new(0),
+                boottime: AtomicI64::new(0),
+                frozen: AtomicBool::new(true),
+            });
+            Namespaces {
+                user: userns::init(),
+                uts: Arc::new(Uts {
+                    id: INIT_UTS_ID,
+                    owner: userns::init(),
+                    names: SpinLock::new((b"lynux".to_vec(), b"(none)".to_vec())),
+                }),
+                mnt: path::init_mnt(),
+                ipc: Arc::new(Ipc {
+                    id: INIT_IPC_ID,
+                    owner: userns::init(),
+                    sysv: crate::ipc::State::new(),
+                }),
+                pid: crate::pidns::init(),
+                pid_children: crate::pidns::init(),
+                net: crate::net::init_ns(),
+                time: time.clone(),
+                time_children: time,
+            }
         })
         .clone()
 }
@@ -125,6 +261,17 @@ impl Namespaces {
         }
         if flags & CLONE_NEWNET != 0 {
             n.net = crate::net::NetNs::create(owner.clone());
+        }
+        if flags & CLONE_NEWTIME != 0 {
+            // Offsets start as the parent's.
+            let t = &self.time_children;
+            n.time_children = Arc::new(TimeNs {
+                id: new_id(),
+                owner: owner.clone(),
+                monotonic: AtomicI64::new(t.monotonic.load(Ordering::Relaxed)),
+                boottime: AtomicI64::new(t.boottime.load(Ordering::Relaxed)),
+                frozen: AtomicBool::new(false),
+            });
         }
         n
     }
@@ -163,7 +310,7 @@ pub fn current() -> Namespaces {
 }
 
 /// Namespace types, in /proc/<pid>/ns order.
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 10] = [
     "cgroup",
     "ipc",
     "mnt",
@@ -171,6 +318,7 @@ pub const KINDS: [&str; 9] = [
     "pid",
     "pid_for_children",
     "time",
+    "time_for_children",
     "user",
     "uts",
 ];
@@ -182,7 +330,7 @@ fn flag_of(kind: &str) -> u64 {
         "mnt" => CLONE_NEWNS,
         "net" => CLONE_NEWNET,
         "pid" | "pid_for_children" => CLONE_NEWPID,
-        "time" => CLONE_NEWTIME,
+        "time" | "time_for_children" => CLONE_NEWTIME,
         "user" => CLONE_NEWUSER,
         _ => CLONE_NEWUTS,
     }
@@ -196,7 +344,8 @@ fn id_of(ns: &Namespaces, kind: &str) -> u64 {
         "net" => ns.net.id,
         "pid" => ns.pid.id,
         "pid_for_children" => ns.pid_children.id,
-        "time" => INIT_TIME_ID,
+        "time" => ns.time.id,
+        "time_for_children" => ns.time_children.id,
         "user" => ns.user.id,
         _ => ns.uts.id,
     }
@@ -214,10 +363,10 @@ impl NsFile {
     }
     /// The readlink text, e.g. "uts:[4026531838]".
     pub fn name(kind: &str, ns: &Namespaces) -> String {
-        let k = if kind == "pid_for_children" {
-            "pid"
-        } else {
-            kind
+        let k = match kind {
+            "pid_for_children" => "pid",
+            "time_for_children" => "time",
+            _ => kind,
         };
         alloc::format!("{}:[{}]", k, id_of(ns, kind))
     }
@@ -250,6 +399,74 @@ impl Node for NsFile {
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
+    /// nsfs ioctls: NS_GET_USERNS, NS_GET_PARENT, NS_GET_NSTYPE,
+    /// NS_GET_OWNER_UID.
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        const NS_GET_USERNS: u32 = 0xb701;
+        const NS_GET_PARENT: u32 = 0xb702;
+        const NS_GET_NSTYPE: u32 = 0xb703;
+        const NS_GET_OWNER_UID: u32 = 0xb704;
+        let n = &self.ns;
+        let install = |kind: &'static str, ns: Namespaces| -> KResult<u64> {
+            let f = crate::fd::File::new(NsFile::node(kind, ns), 0, String::new());
+            crate::syscall::fs::install_fd(f, true)
+        };
+        // A user namespace file, if it is the caller's user namespace or one
+        // below it (as Linux ns_get_owner: else EPERM).
+        let open_user = |owner: Arc<UserNs>| -> KResult<u64> {
+            if !userns::current().covers(&owner) {
+                return Err(EPERM);
+            }
+            let mut ns = n.clone();
+            ns.user = owner;
+            install("user", ns)
+        };
+        match cmd {
+            NS_GET_NSTYPE => Ok(flag_of(self.kind)),
+            NS_GET_USERNS => {
+                let owner = match self.kind {
+                    "user" => n.user.parent.clone().ok_or(EPERM)?,
+                    "uts" => n.uts.owner.clone(),
+                    "ipc" => n.ipc.owner.clone(),
+                    "mnt" => n.mnt.owner.clone(),
+                    "net" => n.net.owner.clone(),
+                    "pid" => n.pid.owner.clone(),
+                    "pid_for_children" => n.pid_children.owner.clone(),
+                    "time" => n.time.owner.clone(),
+                    "time_for_children" => n.time_children.owner.clone(),
+                    _ => userns::init(),
+                };
+                open_user(owner)
+            }
+            NS_GET_PARENT => match self.kind {
+                "user" => open_user(n.user.parent.clone().ok_or(EPERM)?),
+                "pid" | "pid_for_children" => {
+                    let me = if self.kind == "pid" {
+                        &n.pid
+                    } else {
+                        &n.pid_children
+                    };
+                    let p = me.parent.clone().ok_or(EPERM)?;
+                    // Only namespaces at or below the caller's own.
+                    if !current().pid.covers(&p) {
+                        return Err(EPERM);
+                    }
+                    let mut ns = n.clone();
+                    ns.pid = p;
+                    install("pid", ns)
+                }
+                _ => Err(EINVAL),
+            },
+            NS_GET_OWNER_UID => {
+                if self.kind != "user" {
+                    return Err(EINVAL);
+                }
+                crate::uaccess::write::<u32>(arg, userns::munge(n.user.owner, false))?;
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
+        }
+    }
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -271,6 +488,18 @@ fn chrooted() -> bool {
 /// clone(2): validate the namespace bits of `flags` and build the child's
 /// namespaces; true if the child enters a new user namespace.
 pub fn for_clone(flags: u64) -> KResult<(Namespaces, bool)> {
+    let (mut n, user) = clone_ns(flags)?;
+    // The child enters the time namespace for children (Linux
+    // timens_on_fork), unless it shares our memory and nsproxy.
+    if flags & 0x100 != 0 && flags & ALL == 0 {
+        return Ok((n, user));
+    }
+    n.time = n.time_children.clone();
+    n.time.freeze();
+    Ok((n, user))
+}
+
+fn clone_ns(flags: u64) -> KResult<(Namespaces, bool)> {
     let me = current();
     let new = flags & ALL;
     if new == 0 {
@@ -324,12 +553,14 @@ pub fn setns_file(f: &NsFile, nstype: u64) -> KResult<()> {
     if nstype != 0 && nstype != flag {
         return Err(EINVAL);
     }
-    if f.kind == "pid" {
-        let mut ns = f.ns.clone();
-        ns.pid_children = ns.pid.clone();
-        return join(&ns, flag);
+    let mut ns = f.ns.clone();
+    match f.kind {
+        "pid" => ns.pid_children = ns.pid.clone(),
+        "time" => ns.time_children = ns.time.clone(),
+        "time_for_children" => ns.time = ns.time_children.clone(),
+        _ => {}
     }
-    join(&f.ns, flag)
+    join(&ns, flag)
 }
 
 /// setns(2) with a pidfd: join the given namespaces of that process.
@@ -338,7 +569,9 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
         return Err(EINVAL);
     }
     let mut ns = target.ns.lock().clone();
-    ns.pid_children = ns.pid.clone(); // a pidfd names the process's own
+    // A pidfd names the process's own.
+    ns.pid_children = ns.pid.clone();
+    ns.time_children = ns.time.clone();
     join(&ns, nstype)
 }
 
@@ -351,7 +584,9 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
 fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     let cur = current();
     let t = crate::task::current();
-    if flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWNET) != 0
+    if flags
+        & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWTIME)
+        != 0
         && !single_threaded()
     {
         return Err(EINVAL);
@@ -413,6 +648,14 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
             return Err(EPERM);
         }
         n.pid_children = target.clone();
+    }
+    if flags & CLONE_NEWTIME != 0 {
+        if !may(&src.time.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        n.time = src.time.clone();
+        n.time_children = src.time.clone();
+        n.time.freeze();
     }
     let left_ipc = !Arc::ptr_eq(&cur.ipc, &n.ipc);
     *t.process.ns.lock() = n;
