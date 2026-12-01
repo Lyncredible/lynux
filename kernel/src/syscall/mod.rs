@@ -383,6 +383,27 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         311 => crate::task::ptrace::sys_process_vm(a[0] as u32, a[1], a[2], a[3], a[4], a[5], true),
         282 => sys_signalfd4(a[0] as i32, a[1], a[2], 0),
         289 => sys_signalfd4(a[0] as i32, a[1], a[2], a[3] as u32),
+        283 => time::sys_timerfd_create(i(a[0]), a[1] as u32),
+        286 => time::sys_timerfd_settime(i(a[0]), i(a[1]), a[2], a[3]),
+        287 => time::sys_timerfd_gettime(i(a[0]), a[1]),
+        327 => sys_preadv2(i(a[0]), a[1], a[2], a[3] as i64, a[5] as u32),
+        328 => sys_pwritev2(i(a[0]), a[1], a[2], a[3] as i64, a[5] as u32),
+        149 => mm::sys_mlock(a[0], a[1], 0, true),
+        325 => mm::sys_mlock(a[0], a[1], a[2] as u32, true),
+        150 => mm::sys_mlock(a[0], a[1], 0, false),
+        151 => mm::sys_mlockall(a[0] as u32),
+        152 => Ok(0), // munlockall
+        187 => sys_readahead(i(a[0])),
+        277 => sys_sync_file_range(i(a[0]), a[1] as i64, a[2] as i64, a[3] as u32),
+        309 => {
+            // getcpu: one CPU, one node.
+            for p in [a[0], a[1]] {
+                if p != 0 {
+                    crate::uaccess::write::<u32>(p, 0)?;
+                }
+            }
+            Ok(0)
+        }
         295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
         296 => sys_writev(i(a[0]), a[1], a[2], Some(a[3] as i64)),
         302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),

@@ -17,4 +17,20 @@ vim -Nes -c '%s/a/A/' -c wq f.txt
 file /bin/sh | grep -q 'symbolic link'
 ssh-keygen -q -t ed25519 -N '' -f /tmp/k
 [ -s /tmp/k.pub ]
+# Timers: python's timerfd with selectors (epoll), plus coreutils timeout.
+python3 - <<'EOF'
+import os, selectors, time
+fd = os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_NONBLOCK)
+os.timerfd_settime_ns(fd, initial=30_000_000, interval=30_000_000)
+sel = selectors.DefaultSelector()
+sel.register(fd, selectors.EVENT_READ)
+n, t = 0, time.monotonic()
+while n < 5:
+    for _ in sel.select(1):
+        n += int.from_bytes(os.read(fd, 8), "little")
+assert 0.12 < time.monotonic() - t < 0.5, time.monotonic() - t
+print("timerfd", n >= 5)
+EOF
+st=0; timeout 0.3 sleep 5 || st=$?
+[ "$st" = 124 ]
 echo "TEST PASS workloads"

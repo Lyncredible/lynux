@@ -296,3 +296,63 @@ pub fn sys_timer_delete(id: i32) -> KResult<u64> {
         Err(EINVAL)
     }
 }
+
+/// timerfd_create: CLOCK_REALTIME, MONOTONIC, BOOTTIME and the _ALARM ones.
+pub fn sys_timerfd_create(clock: i32, flags: u32) -> KResult<u64> {
+    use crate::fd::{File, O_CLOEXEC, O_NONBLOCK, O_RDWR};
+    if !matches!(clock, 0 | 1 | 7 | 8 | 9) || flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    if matches!(clock, 8 | 9) && !crate::task::cred::capable(crate::task::cred::CAP_WAKE_ALARM) {
+        return Err(EPERM);
+    }
+    let f = File::new(
+        crate::timerfd::TimerFd::new(clock),
+        O_RDWR | (flags & O_NONBLOCK),
+        "anon_inode:[timerfd]".into(),
+    );
+    super::fs::install_fd(f, flags & O_CLOEXEC != 0)
+}
+
+fn timerfd(fd: i32) -> KResult<alloc::sync::Arc<crate::timerfd::TimerFd>> {
+    let n = super::fs::file(fd)?.node.clone();
+    if n.as_any()
+        .downcast_ref::<crate::timerfd::TimerFd>()
+        .is_none()
+    {
+        return Err(EINVAL);
+    }
+    // SAFETY: the concrete type was checked just above.
+    Ok(unsafe {
+        alloc::sync::Arc::from_raw(alloc::sync::Arc::into_raw(n) as *const crate::timerfd::TimerFd)
+    })
+}
+
+pub fn sys_timerfd_settime(fd: i32, flags: i32, new: u64, old: u64) -> KResult<u64> {
+    use crate::timerfd::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET};
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+        return Err(EINVAL);
+    }
+    let t = timerfd(fd)?;
+    let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
+    let interval = its_ns([is, ins])?;
+    let mut value = its_ns([vs, vns])?;
+    if flags & TFD_TIMER_ABSTIME != 0 && value != 0 {
+        let clock = match t.clock {
+            8 => 0, // REALTIME_ALARM
+            9 => 7, // BOOTTIME_ALARM
+            c => c,
+        };
+        value = value.saturating_sub(clock_ns(clock)?).max(1);
+    }
+    let prev = t.set(value, interval);
+    if old != 0 {
+        its_write(old, prev)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_timerfd_gettime(fd: i32, cur: u64) -> KResult<u64> {
+    its_write(cur, timerfd(fd)?.get())?;
+    Ok(0)
+}

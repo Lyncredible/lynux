@@ -42,6 +42,7 @@ pub mod signalfd;
 pub mod sync;
 pub mod syscall;
 pub mod task;
+pub mod timerfd;
 pub mod trap;
 pub mod tty;
 pub mod uaccess;
@@ -188,6 +189,7 @@ pub fn timer_tick(tf: &mut arch::TrapFrame) {
         task::tick(ticks);
         task::acct::tick(tf.from_user(), ticks);
         task::itimer::tick(arch::time::monotonic_ns());
+        timerfd::tick(arch::time::monotonic_ns());
         net::tick();
     }
 }
