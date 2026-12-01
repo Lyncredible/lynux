@@ -425,6 +425,10 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
         319 => sys_memfd_create(a[0], a[1] as u32),
+        159 => time::sys_adjtimex(a[0]),
+        164 => time::sys_settimeofday(a[0], a[1]),
+        227 => time::sys_clock_settime(i(a[0]), a[1]),
+        305 => time::sys_clock_adjtime(i(a[0]), a[1]),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS),                   // rseq: glibc copes

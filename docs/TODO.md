@@ -47,3 +47,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |
 | 31 | [Missing everyday syscalls](tasks/31-syscalls.md) | [x] |
 | 32 | [Queued signals with siginfo](tasks/32-siginfo.md) | [x] |
+| 36 | [Setting the clock, RTC](tasks/36-clock.md) | [x] |

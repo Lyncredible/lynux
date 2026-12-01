@@ -65,6 +65,7 @@ pub fn setup_dev() {
         ("console", 0x501, 0o620),
         ("ptmx", 0x502, 0o666),
         ("ttyS0", 0x440, 0o660),
+        ("rtc0", crate::rtc::RDEV, 0o600),
     ] {
         if dev.lookup(name).is_err() {
             dev.create(name, Kind::CharDev, mode, rdev).unwrap();
@@ -77,6 +78,7 @@ pub fn setup_dev() {
         }
     }
     let _ = dev.symlink("fd", "/proc/self/fd");
+    let _ = dev.symlink("rtc", "rtc0");
     let _ = dev.symlink("stdin", "/proc/self/fd/0");
     let _ = dev.symlink("stdout", "/proc/self/fd/1");
     let _ = dev.symlink("stderr", "/proc/self/fd/2");
