@@ -6,7 +6,8 @@ as on Linux.
 ## Part 1
 - [x] Namespace set per process (`ns.rs`): UTS (hostname, domainname),
   mount (`path::MntNs`, own copy of the mount table; mounts are private,
-  with no propagation), and IPC (identity only; no SysV IPC exists).
+  with no propagation), and IPC (its System V objects, see
+  [27](27-sysvipc.md)).
 - [x] unshare(2): CLONE_NEWNS/NEWUTS/NEWIPC, CLONE_FS, CLONE_FILES,
   CLONE_SYSVSEM. clone with CLONE_NEW* flags. setns(2) with a namespace
   file or a pidfd; joining a mount namespace moves root and cwd to its
@@ -118,11 +119,15 @@ the added address).
 - [x] tcp, tcp6, udp, udp6: listening, connected and bound sockets with
   state, queues, uid and inode, formatted as Linux.
 - [x] unix: every socket of the namespace (listening flag, state, path).
-- [x] dev (zero counters), route (the IPv4 main table), if_inet6.
+- [x] dev, route (the IPv4 main table), if_inet6.
+- [x] Counters per namespace: lo and eth0 packets and bytes (`/proc/net/dev`,
+  IFLA_STATS/STATS64 for `ip -s link`); sockstat, sockstat6 and snmp (IPv4
+  packets, TCP opens and CurrEstab, UDP datagrams, ping echoes) for `ss -s`
+  and `nstat`. Other counters (errors, segments, retransmits) read 0.
 - [x] `ss` falls back to these files (no NETLINK_SOCK_DIAG); `-p` finds
   processes through the socket inodes.
 - Limits: connections waiting in a listen backlog are not listed; no
-  sockstat or snmp (`ss -s`).
+  /proc/net/netstat or snmp6.
 
-Tests: `procnet` (C; also passes on real Linux), `ns-tools` (`ss -tlnp`
+Tests: `procnet`, `netstat` (C; also pass on real Linux), `ns-tools` (`ss -tlnp`
 outside and in new namespaces).

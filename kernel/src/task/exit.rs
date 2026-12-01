@@ -8,11 +8,18 @@ pub static VFORK_WAIT: WaitQueue = WaitQueue::new();
 
 /// Terminate the whole thread group. `status` is a wait(2) status word.
 pub fn exit_group(status: i32) -> ! {
-    let t = current();
-    let p = t.process.clone();
+    let p = current().process.clone();
     if !p.group_exiting.swap(true, Ordering::Relaxed) {
         p.exit_code.store(status, Ordering::Relaxed);
     }
+    kill_others();
+    do_exit_thread()
+}
+
+/// SIGKILL the process's other threads.
+pub fn kill_others() {
+    let t = current();
+    let p = t.process.clone();
     let others: Vec<Arc<Task>> = p
         .threads
         .lock()
@@ -23,7 +30,6 @@ pub fn exit_group(status: i32) -> ! {
     for o in others {
         signal::send_thread(&o, SIGKILL);
     }
-    do_exit_thread()
 }
 
 pub fn release_vfork(t: &Task) {
@@ -84,6 +90,7 @@ fn process_exit(p: &Arc<Process>) {
         });
     }
     crate::tty::process_exited(p);
+    crate::ipc::exit(p);
     super::ptrace::tracer_exited(p);
     super::acct::note_rss(p, &current().mm());
     // The init of a PID namespace takes the namespace with it.

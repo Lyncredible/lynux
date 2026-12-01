@@ -72,6 +72,10 @@ fn exception(tf: &mut TrapFrame) {
         kprintln!("breakpoint at {:#x}", tf.rip);
         return;
     }
+    if tf.vector == 1 {
+        crate::task::ptrace::debug_kernel(tf);
+        return;
+    }
     let cr2 = read_cr2();
     if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
         return;

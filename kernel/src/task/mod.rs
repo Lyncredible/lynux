@@ -1,5 +1,6 @@
 //! Tasks (threads), processes (thread groups) and the round-robin scheduler.
 pub mod acct;
+pub mod coredump;
 pub mod cred;
 pub mod exit;
 pub mod itimer;
@@ -64,6 +65,8 @@ pub struct TaskInner {
     pub gs_base: u64,
     pub altstack: signal::AltStack,
     pub comm: String,
+    /// Details of a pending synchronous fault signal (si_code, si_addr).
+    pub fault: Option<signal::Fault>,
 }
 
 pub struct Task {
@@ -117,6 +120,12 @@ impl Task {
             &mut *((self.kstack_top() as usize - core::mem::size_of::<TrapFrame>())
                 as *mut TrapFrame)
         }
+    }
+    /// Saved FPU state (only touched by the task itself or while it is not
+    /// running).
+    #[allow(clippy::mut_from_ref)]
+    pub fn fpu_state(&self) -> &mut FpuState {
+        unsafe { &mut *self.fpu.get() }
     }
     pub fn mm(&self) -> Arc<Mm> {
         self.inner.lock().mm.clone()
@@ -187,11 +196,15 @@ pub struct Process {
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
+    /// cgroup v2 membership (inherited from the forking process).
+    pub cgroup: SpinLock<Arc<crate::cgroup::Cgroup>>,
     /// Supplementary groups (setgroups).
     pub groups: SpinLock<Vec<u32>>,
     pub ns: SpinLock<crate::ns::Namespaces>,
     /// ioprio_set value (class << 13 | level).
     pub ioprio: core::sync::atomic::AtomicU32,
+    /// personality(2) value; recorded only (no ASLR to disable).
+    pub personality: core::sync::atomic::AtomicU32,
 }
 
 impl Process {
@@ -232,9 +245,11 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
+            cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
             ioprio: core::sync::atomic::AtomicU32::new(0),
+            personality: core::sync::atomic::AtomicU32::new(0),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -404,6 +419,7 @@ pub fn init_idle() {
         gs_base: 0,
         altstack: Default::default(),
         comm: "idle".into(),
+        fault: None,
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
@@ -466,6 +482,7 @@ pub fn schedule() {
     unsafe {
         (*prev.fpu.get()).save();
         (*next.fpu.get()).restore();
+        ptrace::switch_debugregs(&prev, &next);
         PERCPU.kstack_top = next.kstack_top();
         gdt::set_kernel_stack(next.kstack_top());
         let (nroot, fs_base, gs_base) = {

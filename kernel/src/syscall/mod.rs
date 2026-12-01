@@ -88,7 +88,7 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         // Syscall-entry stop: the tracer may rewrite the number and arguments.
         tf.error = nr;
         tf.rax = (-(ENOSYS.0 as i64)) as u64;
-        crate::task::ptrace::syscall_stop(tf);
+        crate::task::ptrace::syscall_stop(tf, true);
         nr = tf.error;
         a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
     }
@@ -124,11 +124,13 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         let (vec, orig) = (tf.vector, tf.error);
         tf.vector = SYSCALL_VECTOR;
         tf.error = nr;
-        crate::task::ptrace::syscall_stop(tf);
+        crate::task::ptrace::syscall_stop(tf, false);
         if vec != SYSCALL_VECTOR {
             tf.vector = vec;
             tf.error = orig;
         }
+    } else {
+        crate::task::ptrace::syscall_step(tf);
     }
     crate::return_to_user(tf);
 }
@@ -314,6 +316,19 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         131 => sig::sys_sigaltstack(a[0], a[1]),
         132 => sys_utime(a[0], a[1]),
         133 => sys_mknodat(AT_FDCWD, a[0], a[1] as u32, a[2]),
+        135 => misc::sys_personality(a[0] as u32),
+        29 => crate::ipc::sys_shmget(a[0] as i32, a[1], a[2] as u32),
+        30 => crate::ipc::sys_shmat(a[0] as i32, a[1], a[2] as u32),
+        31 => crate::ipc::sys_shmctl(a[0] as i32, a[1] as u32, a[2]),
+        67 => crate::ipc::sys_shmdt(a[0]),
+        64 => crate::ipc::sys_semget(a[0] as i32, a[1] as i32, a[2] as u32),
+        65 => crate::ipc::sys_semtimedop(a[0] as i32, a[1], a[2], 0),
+        66 => crate::ipc::sys_semctl(a[0] as i32, a[1] as i32, a[2] as u32, a[3]),
+        220 => crate::ipc::sys_semtimedop(a[0] as i32, a[1], a[2], a[3]),
+        68 => crate::ipc::sys_msgget(a[0] as i32, a[1] as u32),
+        69 => crate::ipc::sys_msgsnd(a[0] as i32, a[1], a[2], a[3] as u32),
+        70 => crate::ipc::sys_msgrcv(a[0] as i32, a[1], a[2], a[3] as i64, a[4] as u32),
+        71 => crate::ipc::sys_msgctl(a[0] as i32, a[1] as u32, a[2]),
         137 => mount::sys_statfs(a[0], a[1]),
         138 => mount::sys_fstatfs(a[0] as i32, a[1]),
         157 => misc::sys_prctl(i(a[0]), a[1], a[2]),
@@ -403,6 +418,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         324 => misc::sys_membarrier(i(a[0]), a[1] as u32, i(a[2])),
         // landlock: not enabled, as a kernel booted without it.
         444..=446 => Err(EOPNOTSUPP),
+        // name_to_handle_at: no filesystem here exports file handles.
+        303 => Err(EOPNOTSUPP),
         _ => {
             crate::kprintln!(
                 "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",

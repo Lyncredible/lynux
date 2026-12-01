@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod arch;
 pub mod blk;
+pub mod cgroup;
 pub mod console;
 pub mod dev;
 pub mod epoll;
@@ -24,6 +25,8 @@ pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
+pub mod ipc;
+pub mod kmsg;
 pub mod ktest;
 pub mod mm;
 pub mod net;
@@ -219,7 +222,15 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         let addr = arch::read_cr2();
         let write = tf.error & 2 != 0;
         let mm = t.mm();
-        let r = mm.inner.lock().fault(addr, write);
+        let r = {
+            let mut m = mm.inner.lock();
+            // Instruction fetch from a mapping without PROT_EXEC.
+            if tf.error & 0x10 != 0 && m.find(addr).is_some_and(|v| v.prot & 4 == 0) {
+                Err(errno::EFAULT)
+            } else {
+                m.fault(addr, write)
+            }
+        };
         match r {
             Ok(()) => return true,
             Err(errno::ENOMEM) => {
@@ -238,14 +249,26 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             );
         }
     }
-    let sig = match tf.vector {
-        0 | 16 | 19 => SIGFPE,
-        1 | 3 => SIGTRAP,
-        6 => SIGILL,
-        17 => SIGBUS,
-        _ => SIGSEGV,
+    if tf.vector == 1 {
+        task::ptrace::debug_trap(tf);
+        return true;
+    }
+    // si_code and si_addr as Linux reports them.
+    const SI_KERNEL: i32 = 0x80;
+    let (sig, code, addr) = match tf.vector {
+        0 => (SIGFPE, 1, tf.rip), // FPE_INTDIV
+        16 | 19 => (SIGFPE, 0, tf.rip),
+        3 => (SIGTRAP, SI_KERNEL, 0),
+        6 => (SIGILL, 2, tf.rip), // ILL_ILLOPN
+        17 => (SIGBUS, 1, 0),     // BUS_ADRALN
+        14 => {
+            let addr = arch::read_cr2();
+            let mapped = t.mm().inner.lock().find(addr).is_some();
+            (SIGSEGV, if mapped { 2 } else { 1 }, addr) // SEGV_ACCERR / MAPERR
+        }
+        _ => (SIGSEGV, SI_KERNEL, 0),
     };
-    force_signal(&t, sig);
+    force_signal(&t, sig, code, addr);
     true
 }
 
@@ -254,7 +277,7 @@ fn syscall_trace_faults() -> bool {
 }
 
 /// Synchronous signal: cannot be blocked or ignored.
-fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32) {
+pub fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32, code: i32, addr: u64) {
     use task::signal::*;
     {
         let mut s = t.process.sig.lock();
@@ -268,6 +291,7 @@ fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32) {
         i.sigmask &= !bit(sig);
         t.process.sig.lock().actions[sig as usize].handler = SIG_DFL;
     }
+    i.fault = Some(task::signal::Fault { sig, code, addr });
     task::signal::raise_thread(&mut i, sig);
 }
 

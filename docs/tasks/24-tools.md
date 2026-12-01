@@ -9,7 +9,11 @@ dmesg, sysctl.
 - [x] `/proc/vmstat` (nr_free_pages; other counters 0).
 - [x] membarrier: QUERY and the barrier commands (single CPU: no-ops).
 - [x] landlock (444-446): EOPNOTSUPP, as a kernel without it.
-- [ ] Minimal sysfs (lscpu, lsblk, nproc files).
-- [ ] /dev/kmsg.
+- [x] Minimal sysfs (lscpu, lsblk, nproc files): see [25](25-sysfs.md).
+- [x] /dev/kmsg: one "PRI,SEQ,USEC,-;TEXT" record per read, cursor per
+  open file (EPIPE once when overtaken; EINVAL, consuming the record, when
+  the buffer is too small), poll, SEEK_SET/SEEK_DATA/SEEK_END. Writes add
+  a record ("<N>" level, user facility). Reading needs CAP_SYSLOG.
 
-Tests: `klog` (also passes on reference Linux), `tools`.
+Tests: `klog` (also passes on reference Linux), `klog-ring`, `tools`
+(dmesg via /dev/kmsg, `dmesg -w`).

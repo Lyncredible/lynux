@@ -104,8 +104,11 @@ impl TmpNode {
     }
 
     /// An unlinked regular file (backing for shared anonymous memory, memfd).
+    /// Its link count is 0, as Linux's shmem_file_setup.
     pub fn new_anon_file() -> Arc<TmpNode> {
-        TmpNode::new(1, Kind::File, 0o600, 0, Weak::new())
+        let n = TmpNode::new(1, Kind::File, 0o600, 0, Weak::new());
+        n.meta.lock().nlink = 0;
+        n
     }
 
     fn arc(&self) -> Arc<TmpNode> {
@@ -128,11 +131,38 @@ fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
     n.as_any().downcast_ref::<TmpNode>()
 }
 
+/// Sealed tmpfs instances (by device): read-only pseudo filesystems built
+/// from tmpfs nodes (sysfs). Mutations fail as on Linux sysfs for root:
+/// write opens and creating files EACCES; other namespace changes EPERM;
+/// truncation is a no-op; chmod, chown and utimes still work.
+static SEALED: SpinLock<BTreeMap<u64, StatFs>> = SpinLock::new(BTreeMap::new());
+
+/// Seal the tmpfs instance `dev`, reporting `fs` from statfs.
+pub fn seal(dev: u64, fs: StatFs) {
+    SEALED.lock().insert(dev, fs);
+}
+
+impl TmpNode {
+    fn sealed(&self) -> bool {
+        SEALED.lock().contains_key(&self.dev)
+    }
+
+    fn check_mutable(&self) -> KResult<()> {
+        if self.sealed() { Err(EPERM) } else { Ok(()) }
+    }
+}
+
 impl Node for TmpNode {
+    fn statfs(&self) -> Option<StatFs> {
+        SEALED.lock().get(&self.dev).cloned()
+    }
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
         self.xattrs.lock().get(name).cloned().ok_or(ENODATA)
     }
     fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
+        if self.sealed() && name.starts_with("user.") {
+            return Err(EOPNOTSUPP);
+        }
         xattr_map_set(&mut self.xattrs.lock(), name, value, flags)?;
         self.meta.lock().ctime = Timespec::now();
         Ok(())
@@ -149,6 +179,7 @@ impl Node for TmpNode {
         let m = self.meta.lock();
         let (size, blocks) = match &*self.data.lock() {
             // Allocated pages only: holes in sparse files take no space.
+            Data::File { .. } if self.sealed() => (4096, 0), // sysfs attribute
             Data::File { size, pages } => {
                 (*size, pages.iter().filter(|&&p| p != 0).count() as u64 * 8)
             }
@@ -177,6 +208,9 @@ impl Node for TmpNode {
     }
 
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
+        if self.sealed() && flags & 3 != 0 && self.kind() == Kind::File {
+            return Err(EACCES); // no writable attributes
+        }
         match self.kind() {
             Kind::CharDev | Kind::BlockDev => {
                 let rdev = self.rdev();
@@ -219,6 +253,7 @@ impl Node for TmpNode {
     }
 
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        self.check_mutable()?;
         {
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {
@@ -252,6 +287,9 @@ impl Node for TmpNode {
     }
 
     fn truncate(&self, len: u64) -> KResult<()> {
+        if self.sealed() {
+            return Ok(()); // as sysfs: accepted, nothing changes
+        }
         {
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {
@@ -310,6 +348,9 @@ impl Node for TmpNode {
     }
 
     fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
+        if self.sealed() {
+            return Err(if kind == Kind::File { EACCES } else { EPERM });
+        }
         let n = {
             let mut d = self.data.lock();
             let Data::Dir { entries, .. } = &mut *d else {
@@ -333,6 +374,7 @@ impl Node for TmpNode {
     }
 
     fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
+        self.check_mutable()?;
         let n = self.create(name, Kind::Symlink, 0o777, 0)?;
         if let Some(t) = downcast(&n) {
             *t.data.lock() = Data::Symlink(target.to_string());
@@ -348,6 +390,7 @@ impl Node for TmpNode {
     }
 
     fn link(&self, name: &str, target: &Arc<dyn Node>) -> KResult<()> {
+        self.check_mutable()?;
         let t = downcast(target).ok_or(EXDEV)?;
         if t.dev != self.dev {
             return Err(EXDEV);
@@ -371,6 +414,7 @@ impl Node for TmpNode {
     }
 
     fn unlink(&self, name: &str, dir: bool) -> KResult<()> {
+        self.check_mutable()?;
         if name == "." || name == ".." {
             return Err(if dir { EINVAL } else { EISDIR });
         }
@@ -408,6 +452,7 @@ impl Node for TmpNode {
     }
 
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        self.check_mutable()?;
         let nd = downcast(newdir).ok_or(EXDEV)?;
         if nd.dev != self.dev {
             return Err(EXDEV);

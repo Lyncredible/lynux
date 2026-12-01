@@ -79,6 +79,7 @@ fn do_clone(
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
     }
+    crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
     let pidns = if flags & CLONE_THREAD != 0 {
         // A thread joins its process: no switch of PID namespace.
@@ -143,6 +144,7 @@ fn do_clone(
             me.process.sid(),
         );
         p.sig.lock().actions = me.process.sig.lock().actions;
+        *p.cgroup.lock() = me.process.cgroup.lock().clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
         p.nice
@@ -163,6 +165,10 @@ fn do_clone(
         }
         p.ioprio
             .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.personality.store(
+            me.process.personality.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -196,6 +202,7 @@ fn do_clone(
             me.inner.lock().altstack
         },
         comm,
+        fault: None,
     };
     let mut ctf = *tf;
     ctf.rax = 0;

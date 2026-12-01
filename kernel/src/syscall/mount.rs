@@ -114,6 +114,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
             (r, dev)
         }
         "proc" => (crate::fs::procfs::root(), 0),
+        "sysfs" => (crate::fs::sysfs::build(), 0),
+        "cgroup2" => (crate::cgroup::mount_root(), 0),
         "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
         _ => return Err(ENODEV),
     };
@@ -197,7 +199,7 @@ fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
     put(56, node.stat().dev); // f_fsid
     put(64, s.namelen);
     put(72, s.bsize); // f_frsize
-    put(80, s.flags | 0x400); // ST_RELATIME
+    put(80, s.flags | 0x1020); // ST_RELATIME | ST_VALID
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }

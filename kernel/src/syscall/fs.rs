@@ -479,7 +479,7 @@ pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
 
 pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     let f = file(fd)?;
-    if f.node.is_stream() {
+    if f.node.is_stream() && !f.node.pread_ok() {
         return Err(ESPIPE);
     }
     if off < 0 {
@@ -492,7 +492,7 @@ pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
 
 pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     let f = file(fd)?;
-    if f.node.is_stream() || f.node.no_pwrite() {
+    if (f.node.is_stream() && !f.node.pread_ok()) || f.node.no_pwrite() {
         return Err(ESPIPE);
     }
     if off < 0 {
@@ -584,6 +584,9 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
 
 pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
     let f = file(fd)?;
+    if let Some(r) = f.node.seek(off, whence) {
+        return r;
+    }
     if f.node.is_stream() {
         return Err(ESPIPE);
     }

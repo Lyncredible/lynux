@@ -148,17 +148,7 @@ fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
     };
     Arc::new(CtlFile {
         ino,
-        // Owned by the process's effective ids, or by root while it is
-        // not dumpable (Linux task_dump_owner).
-        owner: Box::new(move || {
-            task::find_process(pid)
-                .filter(|p| p.dumpable.load(core::sync::atomic::Ordering::Relaxed))
-                .map(|p| {
-                    let c = *p.cred.lock();
-                    (c.euid, c.egid)
-                })
-                .unwrap_or((0, 0))
-        }),
+        owner: Box::new(move || dump_owner(pid)),
         get: Box::new(move || {
             let Ok(ns) = ns_of() else {
                 return Vec::new();
@@ -175,6 +165,82 @@ fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
             _ => ns_of()?.write_map(name == "gid_map", off, buf),
         }),
     })
+}
+
+/// Owner of a process's sensitive files: its effective ids, or root while it
+/// is not dumpable (Linux task_dump_owner).
+fn dump_owner(pid: u32) -> (u32, u32) {
+    task::find_process(pid)
+        .filter(|p| p.dumpable.load(core::sync::atomic::Ordering::Relaxed))
+        .map(|p| {
+            let c = *p.cred.lock();
+            (c.euid, c.egid)
+        })
+        .unwrap_or((0, 0))
+}
+
+/// /proc/<pid>/mem: the address space as a file; /proc/<pid>/auxv: its
+/// auxiliary vector. Both need ptrace read access, checked at open; the
+/// address space is the one at open time.
+struct MemFile {
+    ino: u64,
+    pid: u32,
+    auxv: bool,
+    mm: Option<Arc<crate::mm::vm::Mm>>,
+}
+
+impl Node for MemFile {
+    fn stat(&self) -> Stat {
+        let (uid, gid) = dump_owner(self.pid);
+        Stat {
+            uid,
+            gid,
+            ..stat_of(self.ino, S_IFREG | if self.auxv { 0o400 } else { 0o600 }, 0)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let p = task::find_process(self.pid).ok_or(ESRCH)?;
+        if !task::cred::may_access(&task::current().process, &p) {
+            return Err(EACCES);
+        }
+        Ok(Arc::new(MemFile {
+            ino: self.ino,
+            pid: self.pid,
+            auxv: self.auxv,
+            mm: Some(thread_of(self.pid)?.mm()),
+        }))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if self.auxv {
+            let mm = self.mm.as_ref().ok_or(EIO)?;
+            let v = mm.inner.lock().auxv.clone();
+            let s = (off as usize).min(v.len());
+            let n = buf.len().min(v.len() - s);
+            buf[..n].copy_from_slice(&v[s..s + n]);
+            return Ok(n);
+        }
+        self.access(off, buf, task::ptrace::Access::ForceRead)
+    }
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if self.auxv {
+            return Err(EINVAL);
+        }
+        let mut b = buf.to_vec();
+        self.access(off, &mut b, task::ptrace::Access::Force)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl MemFile {
+    fn access(&self, off: u64, buf: &mut [u8], how: task::ptrace::Access) -> KResult<usize> {
+        let mm = self.mm.as_ref().ok_or(EIO)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        task::ptrace::access_mm(mm, off, buf, how).map_err(|_| EIO)
+    }
 }
 
 /// Symlink with computed target; optionally a magic link to an object.
@@ -588,7 +654,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 20] = [
+    const NAMES: [(&str, Kind); 23] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -609,6 +675,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("gid_map", Kind::File),
         ("setgroups", Kind::File),
         ("net", Kind::Dir),
+        ("mem", Kind::File),
+        ("auxv", Kind::File),
+        ("cgroup", Kind::File),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -678,6 +747,23 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "mountinfo" => genf(ino, move || mountinfo(pid).into_bytes()),
                 "ns" => ns_dir(pid),
                 "net" => net_dir(pid),
+                "mem" => Arc::new(MemFile {
+                    ino,
+                    pid,
+                    auxv: false,
+                    mm: None,
+                }),
+                "cgroup" => genf(ino, move || {
+                    task::find_process(pid)
+                        .map(|p| crate::cgroup::proc_cgroup(&p).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "auxv" => Arc::new(MemFile {
+                    ino,
+                    pid,
+                    auxv: true,
+                    mm: None,
+                }),
                 "uid_map" => userns_file(pid, ino, "uid_map"),
                 "gid_map" => userns_file(pid, ino, "gid_map"),
                 "setgroups" => userns_file(pid, ino, "setgroups"),
@@ -902,7 +988,7 @@ fn vmstat() -> String {
 fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     format!(
-        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov sse sse2 fxsr\nbogomips\t: {}\n\n",
+        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov pae sse sse2 fxsr syscall lm\nbogomips\t: {}\n\n",
         mhz,
         mhz * 2
     )
@@ -967,7 +1053,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 14] = [
+    const STATIC: [&str; 16] = [
         "self",
         "thread-self",
         "version",
@@ -975,6 +1061,7 @@ pub fn root() -> Arc<dyn Node> {
         "meminfo",
         "uptime",
         "mounts",
+        "cgroups",
         "filesystems",
         "loadavg",
         "stat",
@@ -982,6 +1069,7 @@ pub fn root() -> Arc<dyn Node> {
         "cmdline",
         "net",
         "vmstat",
+        "sysvipc",
     ];
     Arc::new(Dir {
         ino: 1,
@@ -991,7 +1079,7 @@ pub fn root() -> Arc<dyn Node> {
                 .iter()
                 .map(|n| {
                     let k = match *n {
-                        "sys" => Kind::Dir,
+                        "sys" | "sysvipc" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -1036,6 +1124,29 @@ pub fn root() -> Arc<dyn Node> {
                 "cpuinfo" => genf(ino, || cpuinfo().into_bytes()),
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
                 "vmstat" => genf(ino, || vmstat().into_bytes()),
+                "sysvipc" => Arc::new(Dir {
+                    ino,
+                    parent: None,
+                    list: Box::new(|| {
+                        ["msg", "sem", "shm"]
+                            .iter()
+                            .map(|n| (n.to_string(), Kind::File))
+                            .collect()
+                    }),
+                    get: Box::new(|n| {
+                        crate::ipc::proc_file(n).ok_or(ENOENT)?;
+                        let ino = 140
+                            + ["msg", "sem", "shm"].iter().position(|x| *x == n).unwrap() as u64;
+                        let n: &'static str = match n {
+                            "msg" => "msg",
+                            "sem" => "sem",
+                            _ => "shm",
+                        };
+                        Ok(genf(ino, move || {
+                            crate::ipc::proc_file(n).unwrap_or_default().into_bytes()
+                        }))
+                    }),
+                }),
                 "uptime" => genf(ino, || {
                     let ns = crate::arch::time::monotonic_ns();
                     let idle = task::acct::CPU_IDLE.load(core::sync::atomic::Ordering::Relaxed)
@@ -1050,8 +1161,9 @@ pub fn root() -> Arc<dyn Node> {
                     .into_bytes()
                 }),
                 "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
+                "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
-                    b"nodev\ttmpfs\nnodev\tproc\n\text2\n\text3\n\text4\n".to_vec()
+                    b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tdevpts\n\text2\n\text3\n\text4\n".to_vec()
                 }),
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
@@ -1115,9 +1227,12 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ngroups_max",
                         "pid_max",
                         "cap_last_cap",
+                        "core_pattern",
+                        "core_uses_pid",
                         "random",
                     ]
                     .iter()
+                    .chain(crate::ipc::SYSCTLS.iter())
                     .map(|n| {
                         (
                             n.to_string(),
@@ -1147,6 +1262,38 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
+                        "core_pattern" => Arc::new(CtlFile {
+                            ino: 118,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(|| {
+                                format!("{}\n", task::coredump::pattern()).into_bytes()
+                            }),
+                            put: Box::new(|_, b| task::coredump::set_pattern(b)),
+                        }),
+                        "core_uses_pid" => Arc::new(CtlFile {
+                            ino: 119,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(|| {
+                                let on = task::coredump::USES_PID
+                                    .load(core::sync::atomic::Ordering::Relaxed);
+                                format!("{}\n", on as u8).into_bytes()
+                            }),
+                            put: Box::new(|_, b| {
+                                let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+                                let v: u32 = s.trim().parse().map_err(|_| EINVAL)?;
+                                task::coredump::USES_PID
+                                    .store(v != 0, core::sync::atomic::Ordering::Relaxed);
+                                Ok(b.len())
+                            }),
+                        }),
+                        n if crate::ipc::sysctl(n).is_some() => {
+                            let i = crate::ipc::SYSCTLS.iter().position(|x| *x == n).unwrap();
+                            genf(150 + i as u64, move || {
+                                crate::ipc::sysctl(crate::ipc::SYSCTLS[i])
+                                    .unwrap_or_default()
+                                    .into_bytes()
+                            })
+                        }
                         "random" => {
                             let d: Arc<dyn Node> = Arc::new(Dir {
                                 ino: 120,

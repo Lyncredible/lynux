@@ -60,6 +60,7 @@ pub fn setup_dev() {
         ("full", 0x107, 0o666),
         ("random", 0x108, 0o666),
         ("urandom", 0x109, 0o666),
+        ("kmsg", 0x10b, 0o644),
         ("tty", 0x500, 0o666),
         ("console", 0x501, 0o620),
         ("ptmx", 0x502, 0o666),
@@ -86,6 +87,7 @@ pub fn setup_dev() {
     ensure_dir(&root, "sys", 0o555);
     ensure_dir(&root, "root", 0o700);
     crate::fs::procfs::mount_proc();
+    crate::fs::sysfs::mount_sys();
     crate::pty::mount_devpts();
 }
 
@@ -174,6 +176,7 @@ pub fn start(cmdline: &str) {
             c.truncate(15);
             c
         },
+        fault: None,
     };
     let tf = crate::arch::TrapFrame {
         rip: img.entry,
