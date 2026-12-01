@@ -67,6 +67,7 @@ pub struct TaskInner {
     pub comm: String,
     /// Details of a pending synchronous fault signal (si_code, si_addr).
     pub fault: Option<signal::Fault>,
+    pub seccomp: crate::seccomp::State,
 }
 
 pub struct Task {
@@ -421,6 +422,7 @@ pub fn init_idle() {
         altstack: Default::default(),
         comm: "idle".into(),
         fault: None,
+        seccomp: Default::default(),
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);

@@ -21,6 +21,8 @@ pub const EVENT_VFORK: u32 = 2;
 pub const EVENT_CLONE: u32 = 3;
 pub const EVENT_EXEC: u32 = 4;
 pub const EVENT_EXIT: u32 = 6;
+pub const EVENT_SECCOMP: u32 = 7;
+pub const O_TRACESECCOMP: u32 = 0x80;
 pub const EVENT_STOP: u32 = 128;
 
 #[derive(Clone, Copy)]
@@ -299,6 +301,26 @@ pub fn pending_traps(tf: &mut TrapFrame) {
         let st = ((((EVENT_STOP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
         deliver(stop(tf, st, info(SIGTRAP, 0), false));
     }
+}
+
+/// SECCOMP_RET_TRACE: a PTRACE_EVENT_SECCOMP stop with the filter's data,
+/// where the tracer may change or skip (number -1) the syscall. False if
+/// no tracer asked for these (the syscall then fails with ENOSYS).
+pub fn seccomp_stop(tf: &mut TrapFrame, nr: u64, data: u64) -> bool {
+    let t = current_arc();
+    if !traced(&t) || t.ptrace.st.lock().options & O_TRACESECCOMP == 0 {
+        return false;
+    }
+    t.ptrace.st.lock().event_msg = data;
+    tf.error = nr;
+    tf.rax = (-(crate::errno::ENOSYS.0 as i64)) as u64;
+    let st = ((((EVENT_SECCOMP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
+    let i = Info {
+        sys_op: 3, // PTRACE_SYSCALL_INFO_SECCOMP
+        ..info(SIGTRAP, 0)
+    };
+    deliver(stop(tf, st, i, false));
+    true
 }
 
 /// PTRACE_EVENT_* stop with event message `msg`.
@@ -642,6 +664,13 @@ fn syscall_info(t: &Task) -> alloc::vec::Vec<u8> {
             for v in [f.error, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
+        }
+        3 => {
+            for v in [f.error, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&(t.ptrace.st.lock().event_msg as u32).to_le_bytes());
+            b.extend_from_slice(&[0; 4]);
         }
         2 => {
             b.extend_from_slice(&f.rax.to_le_bytes());
