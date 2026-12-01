@@ -262,6 +262,55 @@ fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/<pid>/oom_score_adj (and the legacy oom_adj, -17..15): lowering
+/// it below the floor needs CAP_SYS_RESOURCE, which also lowers the floor.
+fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
+    use crate::oom::{OOM_SCORE_ADJ_MAX as MAX, OOM_SCORE_ADJ_MIN as MIN};
+    use core::sync::atomic::Ordering::Relaxed;
+    Arc::new(CtlFile {
+        ino,
+        owner: Box::new(move || dump_owner(pid)),
+        get: Box::new(move || {
+            let Some(p) = task::find_process(pid) else {
+                return Vec::new();
+            };
+            let a = p.oom_score_adj.load(Relaxed);
+            let v = match (legacy, a) {
+                (false, _) => a,
+                (true, MAX) => 15,
+                (true, _) => a * 17 / 1000,
+            };
+            format!("{v}\n").into_bytes()
+        }),
+        put: Box::new(move |_off, buf| {
+            let p = task::find_process(pid).ok_or(ESRCH)?;
+            let s = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
+            let v: i32 = s.trim().parse().map_err(|_| EINVAL)?;
+            let v = if legacy {
+                match v {
+                    -17 => MIN,
+                    15 => MAX,
+                    -16..=14 => v * 1000 / 17,
+                    _ => return Err(EINVAL),
+                }
+            } else if (MIN..=MAX).contains(&v) {
+                v
+            } else {
+                return Err(EINVAL);
+            };
+            let privileged = crate::task::cred::capable(24); // CAP_SYS_RESOURCE
+            if v < p.oom_score_adj_min.load(Relaxed) && !privileged {
+                return Err(EACCES);
+            }
+            p.oom_score_adj.store(v, Relaxed);
+            if privileged && !legacy {
+                p.oom_score_adj_min.store(v, Relaxed);
+            }
+            Ok(buf.len())
+        }),
+    })
+}
+
 /// Symlink with computed target; optionally a magic link to an object.
 struct Link {
     ino: u64,
@@ -673,7 +722,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 24] = [
+    const NAMES: [(&str, Kind); 27] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -698,6 +747,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("auxv", Kind::File),
         ("cgroup", Kind::File),
         ("timens_offsets", Kind::File),
+        ("oom_score", Kind::File),
+        ("oom_score_adj", Kind::File),
+        ("oom_adj", Kind::File),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -788,6 +840,12 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "gid_map" => userns_file(pid, ino, "gid_map"),
                 "setgroups" => userns_file(pid, ino, "setgroups"),
                 "timens_offsets" => timens_file(pid, ino),
+                "oom_score_adj" | "oom_adj" => oom_adj_file(pid, ino, name == "oom_adj"),
+                "oom_score" => genf(ino, move || {
+                    task::find_process(pid)
+                        .map(|p| format!("{}\n", crate::oom::score(&p)).into_bytes())
+                        .unwrap_or_default()
+                }),
                 "statm" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_statm(&p).into_bytes())
@@ -1003,6 +1061,10 @@ fn vmstat() -> String {
         out.push_str(k);
         out.push_str(" 0\n");
     }
+    out += &format!(
+        "oom_kill {}\n",
+        crate::oom::KILLS.load(core::sync::atomic::Ordering::Relaxed)
+    );
     out
 }
 

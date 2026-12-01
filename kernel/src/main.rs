@@ -31,6 +31,7 @@ pub mod ktest;
 pub mod mm;
 pub mod net;
 pub mod ns;
+pub mod oom;
 pub mod pci;
 pub mod pidfd;
 pub mod pidns;
@@ -234,10 +235,14 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             }
         };
         match r {
-            Ok(()) => return true,
+            Ok(()) => {
+                oom::after_fault();
+                return true;
+            }
+            // Free memory by killing a process; the fault then retries.
             Err(errno::ENOMEM) => {
-                kprintln!("lynux: out of memory, killing pid {}", t.pid());
-                task::exit::exit_group(SIGKILL as i32);
+                oom::global();
+                return true;
             }
             Err(_) => {}
         }
