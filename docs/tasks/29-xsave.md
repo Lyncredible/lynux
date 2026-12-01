@@ -15,6 +15,9 @@ paths), with the vector state kept as Linux keeps it.
   FP register writes keep the AVX state.
 - [x] /proc/cpuinfo flags from CPUID (vector extensions only when their
   state is enabled).
+- [x] Alternate stacks: AT_MINSIGSTKSZ is the largest frame (XSAVE area, magic, frame,
+  alignment); a frame that does not fit on the alternate stack kills with
+  SIGSEGV (as Linux get_sigframe); sigaltstack ENOMEM/EINVAL/EPERM.
 - Tests: `xsave` (C, matches Linux: context switches, fork, signal frames,
   ptrace) and `avx` (`ld.so` reports x86-64-v3 supported, `-march=x86-64-v3`
   programs run side by side, lscpu flags, gdb reads and writes `$ymm3`).
