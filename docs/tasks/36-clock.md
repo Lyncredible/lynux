@@ -13,3 +13,5 @@
   frequency adjustments are recorded only.
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
+- [x] Review fix: a forward step past a periodic absolute realtime timer's
+  deadlines counts every elapsed period and keeps its phase.

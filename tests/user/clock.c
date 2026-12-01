@@ -158,6 +158,22 @@ int main(void) {
     CHECK(read(fc, &n, 8) == -1 && errno == ECANCELED);
     CHECK(read(fc, &n, 8) == -1 && errno == EAGAIN); // once
     CHECK(RESTORE() == 0);
+    // A periodic one (1s, due in 1s) stepped 5.5s forward: 5 expirations,
+    // the next 0.5s away (its phase kept).
+    struct itimerspec pi = {{1, 0}, {time(0) + 1, 0}};
+    int64_t t0 = now_ns(CLOCK_REALTIME);
+    pi.it_value.tv_sec = t0 / 1000000000 + 1;
+    pi.it_value.tv_nsec = t0 % 1000000000;
+    CHECK(timerfd_settime(fa, TFD_TIMER_ABSTIME, &pi, 0) == 0);
+    CHECK(set_ns(t0 + 5500000000LL) == 0);
+    usleep(20000);
+    CHECK(read(fa, &n, 8) == 8 && n == 5);
+    struct itimerspec cur;
+    CHECK(timerfd_gettime(fa, &cur) == 0 && cur.it_interval.tv_sec == 1);
+    int64_t nleft = cur.it_value.tv_sec * 1000000000LL + cur.it_value.tv_nsec;
+    if (nleft < 300000000 || nleft > 500000000) printf("next in %lld ns\n", (long long)nleft);
+    CHECK(nleft >= 300000000 && nleft <= 500000000);
+    CHECK(RESTORE() == 0);
     close(fa);
     close(fc);
     puts("steps ok");

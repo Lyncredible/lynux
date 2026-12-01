@@ -157,7 +157,22 @@ pub fn clock_was_set(delta: i64) {
         {
             let mut s = t.st.lock();
             if s.deadline != 0 {
-                s.deadline = (s.deadline as i128 - delta as i128).max(now as i128) as u64;
+                // In monotonic terms the deadline moves by -delta. Past
+                // now, count every period elapsed since it and keep the
+                // phase (as expire, in i128: it may be before boot).
+                let d = s.deadline as i128 - delta as i128;
+                let now = now as i128;
+                if d > now {
+                    s.deadline = d as u64;
+                } else if s.interval == 0 {
+                    s.ticks = s.ticks.saturating_add(1);
+                    s.deadline = 0;
+                } else {
+                    let iv = s.interval as i128;
+                    let m = (now - d) / iv + 1;
+                    s.ticks = s.ticks.saturating_add(m.min(u64::MAX as i128) as u64);
+                    s.deadline = (d + m * iv).max(1) as u64;
+                }
             }
             if s.cancel {
                 s.canceled = true;
