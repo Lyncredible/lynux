@@ -15,7 +15,7 @@ use crate::sync::SpinLock;
 use crate::task::wait::{WaitQueue, poll_wake};
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
@@ -55,6 +55,46 @@ impl ListenQ {
     }
 }
 
+/// Counters of a namespace: per link (`lo`, then the NIC) for
+/// /proc/net/dev and netlink, protocol ones for /proc/net/snmp.
+#[derive(Default)]
+pub struct Stats {
+    pub link: [LinkStats; 2],
+    pub ip_in: AtomicU64,
+    pub ip_out: AtomicU64,
+    pub tcp_active: AtomicU64,
+    pub tcp_passive: AtomicU64,
+    pub udp_in: AtomicU64,
+    pub udp_out: AtomicU64,
+    /// IPv4 echo requests sent and replies received by ping sockets.
+    pub icmp_out_echo: AtomicU64,
+    pub icmp_in_echorep: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct LinkStats {
+    pub rx_packets: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub tx_bytes: AtomicU64,
+    pub tx_dropped: AtomicU64,
+}
+
+impl LinkStats {
+    pub fn rx(&self, len: usize) {
+        self.rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+    pub fn tx(&self, len: usize) {
+        self.tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+}
+
+pub fn bump(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Woken whenever socket state may have changed.
 pub static NET_WQ: WaitQueue = WaitQueue::new();
 static UP: AtomicBool = AtomicBool::new(false);
@@ -88,6 +128,7 @@ pub struct NetNs {
     pub links: SpinLock<Vec<Link>>,
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
+    pub stats: alloc::sync::Arc<Stats>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -132,15 +173,22 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
 }
 
 impl NetNs {
+    /// The counters of link `l`.
+    pub fn link_stats(&self, l: &Link) -> &LinkStats {
+        &self.stats.link[(l.flags & IFF_LOOPBACK == 0) as usize]
+    }
+
     fn new(
         id: u64,
         owner: alloc::sync::Arc<crate::userns::UserNs>,
         dev: virtio::VirtioNet,
         links: Vec<Link>,
     ) -> alloc::sync::Arc<NetNs> {
+        let stats = dev.tx.stats.clone();
         let n = alloc::sync::Arc::new(NetNs {
             id,
             owner,
+            stats,
             stack: SpinLock::new(new_stack(dev)),
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
