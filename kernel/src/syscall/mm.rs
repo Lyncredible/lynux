@@ -186,3 +186,49 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
     }
     Ok(0)
 }
+
+/// mlock/munlock/mlock2: every page of the range must be mapped (ENOMEM).
+/// Memory is never swapped, so locking only populates the range (unless
+/// MLOCK_ONFAULT).
+pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
+    const MLOCK_ONFAULT: u32 = 1;
+    if flags & !MLOCK_ONFAULT != 0 {
+        return Err(EINVAL);
+    }
+    let start = addr & !(PAGE - 1);
+    let end = addr.checked_add(len).ok_or(ENOMEM)?;
+    let end = end.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
+    if end > crate::mm::paging::USER_TOP {
+        return Err(ENOMEM);
+    }
+    let mm = current().mm();
+    let mut m = mm.inner.lock();
+    let mut ranges = alloc::vec::Vec::new();
+    let mut a = start;
+    while a < end {
+        let v = m.find(a).ok_or(ENOMEM)?;
+        let vend = v.end.min(end);
+        if v.prot & PROT_READ != 0 {
+            ranges.push((a, vend));
+        }
+        a = vend;
+    }
+    if lock && flags & MLOCK_ONFAULT == 0 {
+        for (a, e) in ranges {
+            // As Linux, pages that cannot be populated (past EOF) are skipped.
+            let _ = m.prefault(a, e - a, false);
+        }
+    }
+    Ok(0)
+}
+
+pub fn sys_mlockall(flags: u32) -> KResult<u64> {
+    const MCL_CURRENT: u32 = 1;
+    const MCL_FUTURE: u32 = 2;
+    const MCL_ONFAULT: u32 = 4;
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT
+    {
+        return Err(EINVAL);
+    }
+    Ok(0)
+}

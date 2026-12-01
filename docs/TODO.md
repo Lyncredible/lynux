@@ -45,4 +45,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 28 | [Core dumps](tasks/28-coredump.md) | [x] |
 | 29 | [XSAVE state (AVX)](tasks/29-xsave.md) | [x] |
 | 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |
+| 31 | [Missing everyday syscalls](tasks/31-syscalls.md) | [x] |
 | 32 | [Queued signals with siginfo](tasks/32-siginfo.md) | [x] |

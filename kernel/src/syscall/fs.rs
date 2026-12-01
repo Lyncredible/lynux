@@ -498,6 +498,12 @@ pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     if off < 0 {
         return Err(EINVAL);
     }
+    // O_APPEND wins over the offset (Linux pwrite).
+    let off = if f.flags() & O_APPEND != 0 {
+        f.node.stat().size as i64
+    } else {
+        off
+    };
     modified(&f, do_write(&f, buf, len, Some(off)))
 }
 
@@ -548,6 +554,9 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64>
 }
 
 fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
+    if !f.writable() {
+        return Err(EBADF);
+    }
     let v = iovecs(iov, cnt)?;
     // Gather into one write so pipes/sockets see it atomically.
     let total_len: u64 = v.iter().map(|x| x.1).sum();
@@ -1795,4 +1804,97 @@ pub fn sys_pselect6(nfds: i32, r: u64, w: u64, e: u64, ts: u64, sig: u64) -> KRe
 
 pub fn to_string(s: &str) -> String {
     s.to_string()
+}
+
+/// readahead: a hint for regular files.
+pub fn sys_readahead(fd: i32) -> KResult<u64> {
+    let f = file(fd)?;
+    if !f.readable() || f.node.kind() != Kind::File {
+        return Err(if f.readable() { EINVAL } else { EBADF });
+    }
+    Ok(0)
+}
+
+/// sync_file_range: data is written through, so only the checks remain.
+pub fn sys_sync_file_range(fd: i32, off: i64, n: i64, flags: u32) -> KResult<u64> {
+    if flags & !7 != 0 || off < 0 || n < 0 || off.checked_add(n).is_none() {
+        return Err(EINVAL);
+    }
+    let f = file(fd)?;
+    if !matches!(
+        f.node.kind(),
+        Kind::File | Kind::Dir | Kind::BlockDev | Kind::Symlink
+    ) {
+        return Err(ESPIPE);
+    }
+    Ok(0)
+}
+
+const RWF_HIPRI: u32 = 1;
+const RWF_DSYNC: u32 = 2;
+const RWF_SYNC: u32 = 4;
+const RWF_NOWAIT: u32 = 8;
+const RWF_APPEND: u32 = 0x10;
+const RWF_NOAPPEND: u32 = 0x20;
+
+fn rwf_check(flags: u32) -> KResult<()> {
+    let all = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
+    if flags & !all != 0 {
+        Err(EOPNOTSUPP)
+    } else {
+        Ok(())
+    }
+}
+
+/// preadv2: offset -1 reads at (and advances) the file position.
+pub fn sys_preadv2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
+    rwf_check(flags)?;
+    if off < -1 {
+        return Err(EINVAL);
+    }
+    if off >= 0 {
+        let f = file(fd)?;
+        if f.node.is_stream() && !f.node.pread_ok() {
+            return Err(ESPIPE);
+        }
+    }
+    sys_readv(fd, iov, cnt, if off == -1 { None } else { Some(off) })
+}
+
+/// pwritev2. RWF_APPEND writes at the end of the file, RWF_NOAPPEND at the
+/// position despite O_APPEND; with offset -1 the position then follows
+/// the data, else it is left alone.
+pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
+    rwf_check(flags)?;
+    if off < -1 {
+        return Err(EINVAL);
+    }
+    let f = file(fd)?;
+    if !f.writable() {
+        return Err(EBADF);
+    }
+    let stream = f.node.is_stream() && !f.node.pread_ok();
+    if off >= 0 && (stream || f.node.no_pwrite()) {
+        return Err(ESPIPE);
+    }
+    // Append unless RWF_NOAPPEND: by O_APPEND (even at an explicit offset,
+    // as Linux pwrite), or by RWF_APPEND.
+    let o_append = f.flags() & O_APPEND != 0;
+    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
+    let r = match off {
+        _ if stream => writev(&f, iov, cnt, None),
+        -1 if append != o_append => {
+            // At the end, or at the position despite O_APPEND; then move
+            // the position past the data.
+            let mut pos = f.pos.lock();
+            let at = if append { f.node.stat().size } else { *pos };
+            let n = writev(&f, iov, cnt, Some(at as i64))?;
+            *pos = at + n;
+            Ok(n)
+        }
+        -1 => writev(&f, iov, cnt, None),
+        _ if append => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
+        o => writev(&f, iov, cnt, Some(o)),
+    };
+    modified(&f, r)
 }
