@@ -115,6 +115,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         }
         "proc" => (crate::fs::procfs::root(), 0),
         "sysfs" => (crate::fs::sysfs::build(), 0),
+        "cgroup2" => (crate::cgroup::mount_root(), 0),
         "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
         _ => return Err(ENODEV),
     };

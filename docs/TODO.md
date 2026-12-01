@@ -41,3 +41,5 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 25 | [Minimal sysfs (lscpu, lsblk)](tasks/25-sysfs.md) | [~] |
 | 26 | [Debugging: gdb](tasks/26-debugging.md) | [x] |
 
+| 28 | [Core dumps](tasks/28-coredump.md) | [x] |
+| 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |

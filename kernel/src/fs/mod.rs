@@ -201,6 +201,11 @@ pub trait Node: Send + Sync {
     fn no_pwrite(&self) -> bool {
         false
     }
+    /// A stream that still takes pread/pwrite, ignoring the offset
+    /// (/dev/kmsg, as Linux char devices without nonseekable_open).
+    fn pread_ok(&self) -> bool {
+        false
+    }
     /// True for stream-like nodes where the file offset is unused.
     fn is_stream(&self) -> bool {
         !matches!(
@@ -282,6 +287,10 @@ pub trait Node: Send + Sync {
         None
     }
     /// For downcasting (e.g. directories implemented by tmpfs).
+    /// lseek handled by the node itself (Some), as /dev/kmsg.
+    fn seek(&self, _off: i64, _whence: u32) -> Option<KResult<u64>> {
+        None
+    }
     fn as_any(&self) -> &dyn core::any::Any;
 }
 

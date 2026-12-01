@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod arch;
 pub mod blk;
+pub mod cgroup;
 pub mod console;
 pub mod dev;
 pub mod epoll;
@@ -24,6 +25,7 @@ pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
+pub mod kmsg;
 pub mod ktest;
 pub mod mm;
 pub mod net;

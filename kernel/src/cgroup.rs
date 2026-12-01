@@ -1,0 +1,650 @@
+//! cgroup v2: one hierarchy (the `cgroup2` filesystem) with the cpu, memory
+//! and pids controllers. Processes belong to one cgroup each, inherited at
+//! fork and changed by writing cgroup.procs. pids.max is enforced at fork
+//! and clone (EAGAIN); cpu and memory report usage (cpu.stat,
+//! memory.current) and keep their limits without enforcing them.
+use crate::errno::*;
+use crate::fs::{DirEntry, Kind, Node, Stat, StatFs, Timespec};
+use crate::sync::SpinLock;
+use crate::task::{self, Process};
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+const DEV: u64 = 0x1e;
+const MAX: u64 = u64::MAX;
+
+/// Controllers, as bits of `subtree`.
+const CTRL: [&str; 3] = ["cpu", "memory", "pids"];
+const CPU: u32 = 1;
+const MEMORY: u32 = 2;
+const PIDS: u32 = 4;
+/// Domain controllers (subject to "no internal processes").
+const DOMAIN: u32 = MEMORY;
+
+pub struct Cgroup {
+    pub id: u64,
+    name: String,
+    parent: Weak<Cgroup>,
+    me: Weak<Cgroup>,
+    children: SpinLock<BTreeMap<String, Arc<Cgroup>>>,
+    /// Controllers enabled for the children (cgroup.subtree_control).
+    subtree: AtomicU32,
+    removed: AtomicBool,
+    max_depth: AtomicU64,
+    max_descendants: AtomicU64,
+    pids_max: AtomicU64,
+    /// Forks refused by this cgroup's pids.max.
+    pids_hits: AtomicU64,
+    mem: [AtomicU64; 4], // max, high, low, min
+    cpu_max: SpinLock<(u64, u64)>,
+    cpu_weight: AtomicU64,
+    /// CPU time (user, system ns) of everything that ran here or below,
+    /// charged as it is used: kept across exits, migrations and removed
+    /// children.
+    cpu_ns: [AtomicU64; 2],
+    born: Timespec,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static ROOT: SpinLock<Option<Arc<Cgroup>>> = SpinLock::new(None);
+
+impl Cgroup {
+    fn new(name: &str, parent: Weak<Cgroup>) -> Arc<Cgroup> {
+        Arc::new_cyclic(|me| Cgroup {
+            id: NEXT_ID.fetch_add(1, Relaxed),
+            name: name.into(),
+            parent,
+            me: me.clone(),
+            children: SpinLock::new(BTreeMap::new()),
+            subtree: AtomicU32::new(0),
+            removed: AtomicBool::new(false),
+            max_depth: AtomicU64::new(MAX),
+            max_descendants: AtomicU64::new(MAX),
+            pids_max: AtomicU64::new(MAX),
+            pids_hits: AtomicU64::new(0),
+            mem: [
+                AtomicU64::new(MAX),
+                AtomicU64::new(MAX),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            cpu_max: SpinLock::new((MAX, 100_000)),
+            cpu_weight: AtomicU64::new(100),
+            cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
+            born: Timespec::now(),
+        })
+    }
+
+    fn arc(&self) -> Arc<Cgroup> {
+        self.me.upgrade().unwrap()
+    }
+
+    fn parent(&self) -> Option<Arc<Cgroup>> {
+        self.parent.upgrade()
+    }
+
+    fn is_root(&self) -> bool {
+        self.parent().is_none()
+    }
+
+    /// Path from the root: "/" or "/a/b".
+    pub fn path(&self) -> String {
+        let mut parts = Vec::new();
+        let mut c = Some(self.arc());
+        while let Some(g) = c {
+            if g.is_root() {
+                break;
+            }
+            parts.push(g.name.clone());
+            c = g.parent();
+        }
+        parts.reverse();
+        format!("/{}", parts.join("/"))
+    }
+
+    /// Whether `self` is `other` or below it.
+    fn within(&self, other: &Cgroup) -> bool {
+        let mut c = Some(self.arc());
+        while let Some(g) = c {
+            if g.id == other.id {
+                return true;
+            }
+            c = g.parent();
+        }
+        false
+    }
+
+    /// Controllers available here: all at the root, else the parent's
+    /// subtree_control.
+    fn controllers(&self) -> u32 {
+        self.parent()
+            .map_or(CPU | MEMORY | PIDS, |p| p.subtree.load(Relaxed))
+    }
+
+    fn descendants(&self) -> u64 {
+        self.children
+            .lock()
+            .values()
+            .map(|c| 1 + c.descendants())
+            .sum()
+    }
+
+    /// Processes in this cgroup only (`all`: or below).
+    fn procs(&self, all: bool) -> Vec<Arc<Process>> {
+        task::all_processes()
+            .into_iter()
+            .filter(|p| !p.threads.lock().is_empty())
+            .filter(|p| {
+                let g = p.cgroup.lock().clone();
+                if all { g.within(self) } else { g.id == self.id }
+            })
+            .collect()
+    }
+
+    fn tasks(&self) -> u64 {
+        self.procs(true)
+            .iter()
+            .map(|p| p.threads.lock().len() as u64)
+            .sum()
+    }
+}
+
+pub fn root() -> Arc<Cgroup> {
+    ROOT.lock()
+        .get_or_insert_with(|| Cgroup::new("", Weak::new()))
+        .clone()
+}
+
+/// Before creating a task in `p`'s cgroup: EAGAIN when that would pass a
+/// pids.max on the way up (counted where the pids controller is on).
+pub fn charge_fork(p: &Process) -> KResult<()> {
+    let mut c = Some(p.cgroup.lock().clone());
+    while let Some(g) = c {
+        let max = g.pids_max.load(Relaxed);
+        if max != MAX && g.controllers() & PIDS != 0 && g.tasks() + 1 > max {
+            g.pids_hits.fetch_add(1, Relaxed);
+            return Err(EAGAIN);
+        }
+        c = g.parent();
+    }
+    Ok(())
+}
+
+/// A tick of CPU time used by `p` (timer interrupt): charged to its cgroup
+/// and every ancestor. Skipped if the membership is being changed.
+pub fn charge_cpu(p: &Process, user: bool, ns: u64) {
+    let Some(g) = p.cgroup.try_lock().map(|g| g.clone()) else {
+        return;
+    };
+    let i = if user { 0 } else { 1 };
+    let mut c = Some(g);
+    while let Some(g) = c {
+        g.cpu_ns[i].fetch_add(ns, Relaxed);
+        c = g.parent();
+    }
+}
+
+/// /proc/<pid>/cgroup.
+pub fn proc_cgroup(p: &Process) -> String {
+    format!("0::{}\n", p.cgroup.lock().path())
+}
+
+/// /proc/cgroups (the v1 table: every controller on hierarchy 0).
+pub fn proc_cgroups() -> String {
+    let n = 1 + root().descendants();
+    let mut s = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    for c in CTRL {
+        s += &format!("{c}\t0\t{n}\t1\n");
+    }
+    s
+}
+
+/// The filesystem root (every mount shows the one hierarchy).
+pub fn mount_root() -> Arc<dyn Node> {
+    Arc::new(Dir { cg: root() })
+}
+
+fn names(bits: u32) -> String {
+    CTRL.iter()
+        .enumerate()
+        .filter(|(i, _)| bits & (1 << i) != 0)
+        .map(|(_, n)| *n)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn max_str(v: u64) -> String {
+    if v == MAX {
+        "max".into()
+    } else {
+        v.to_string()
+    }
+}
+
+/// "max" or a number (with a K/M/G/T suffix when `mem`).
+fn parse_max(s: &str, mem: bool) -> KResult<u64> {
+    let s = s.trim();
+    if s == "max" {
+        return Ok(MAX);
+    }
+    let (num, mul) = match s.as_bytes().last() {
+        Some(b'k' | b'K') if mem => (&s[..s.len() - 1], 1u64 << 10),
+        Some(b'm' | b'M') if mem => (&s[..s.len() - 1], 1 << 20),
+        Some(b'g' | b'G') if mem => (&s[..s.len() - 1], 1 << 30),
+        Some(b't' | b'T') if mem => (&s[..s.len() - 1], 1 << 40),
+        _ => (s, 1),
+    };
+    let v: u64 = num.parse().map_err(|_| EINVAL)?;
+    let v = v.checked_mul(mul).ok_or(EINVAL)?;
+    // Memory limits are kept in whole pages.
+    Ok(if mem { v & !0xfff } else { v })
+}
+
+/// The interface files of `cg`: (name, writable).
+fn files(cg: &Cgroup) -> Vec<(&'static str, bool)> {
+    let mut v = alloc::vec![
+        ("cgroup.controllers", false),
+        ("cgroup.max.depth", true),
+        ("cgroup.max.descendants", true),
+        ("cgroup.procs", true),
+        ("cgroup.stat", false),
+        ("cgroup.subtree_control", true),
+        ("cgroup.threads", false),
+        ("cpu.stat", false),
+    ];
+    if !cg.is_root() {
+        v.push(("cgroup.events", false));
+        v.push(("cgroup.type", false));
+        let c = cg.controllers();
+        if c & CPU != 0 {
+            v.extend([("cpu.max", true), ("cpu.weight", true)]);
+        }
+        if c & MEMORY != 0 {
+            v.extend([
+                ("memory.current", false),
+                ("memory.events", false),
+                ("memory.high", true),
+                ("memory.low", true),
+                ("memory.max", true),
+                ("memory.min", true),
+                ("memory.stat", false),
+                ("memory.swap.current", false),
+                ("memory.swap.max", true),
+            ]);
+        }
+        if c & PIDS != 0 {
+            v.extend([
+                ("pids.current", false),
+                ("pids.events", false),
+                ("pids.max", true),
+            ]);
+        }
+    }
+    v
+}
+
+fn read(cg: &Cgroup, name: &str) -> String {
+    let mem_idx = |n: &str| {
+        ["memory.max", "memory.high", "memory.low", "memory.min"]
+            .iter()
+            .position(|x| *x == n)
+    };
+    match name {
+        "cgroup.controllers" => format!("{}\n", names(cg.controllers())),
+        "cgroup.subtree_control" => format!("{}\n", names(cg.subtree.load(Relaxed))),
+        "cgroup.max.depth" => format!("{}\n", max_str(cg.max_depth.load(Relaxed))),
+        "cgroup.max.descendants" => format!("{}\n", max_str(cg.max_descendants.load(Relaxed))),
+        "cgroup.procs" | "cgroup.threads" => {
+            let mut ids: Vec<u32> = Vec::new();
+            for p in cg.procs(false) {
+                if name == "cgroup.procs" {
+                    ids.push(crate::pidns::vnr(p.pid));
+                } else {
+                    ids.extend(p.threads.lock().iter().map(|t| crate::pidns::vnr(t.tid)));
+                }
+            }
+            ids.retain(|&i| i != 0); // not visible from here
+            ids.iter().map(|i| format!("{i}\n")).collect()
+        }
+        "cgroup.stat" => format!(
+            "nr_descendants {}\nnr_dying_descendants 0\n",
+            cg.descendants()
+        ),
+        "cgroup.events" => format!("populated {}\nfrozen 0\n", !cg.procs(true).is_empty() as u8),
+        "cgroup.type" => "domain\n".into(),
+        "cpu.stat" => {
+            let u = cg.cpu_ns[0].load(Relaxed) / 1000;
+            let s = cg.cpu_ns[1].load(Relaxed) / 1000;
+            let mut out = format!("usage_usec {}\nuser_usec {u}\nsystem_usec {s}\n", u + s);
+            if cg.subtree.load(Relaxed) & CPU != 0 || cg.controllers() & CPU != 0 {
+                out +=
+                    "nr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n";
+            }
+            out
+        }
+        "cpu.max" => {
+            let (q, p) = *cg.cpu_max.lock();
+            format!("{} {p}\n", max_str(q))
+        }
+        "cpu.weight" => format!("{}\n", cg.cpu_weight.load(Relaxed)),
+        "memory.current" => format!("{}\n", mem_current(cg)),
+        "memory.stat" => format!("anon {}\nfile 0\nkernel 0\nshmem 0\n", mem_current(cg)),
+        "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
+        "memory.swap.current" => "0\n".into(),
+        "memory.swap.max" => "max\n".into(),
+        n if mem_idx(n).is_some() => {
+            format!("{}\n", max_str(cg.mem[mem_idx(n).unwrap()].load(Relaxed)))
+        }
+        "pids.current" => format!("{}\n", cg.tasks()),
+        "pids.events" => format!("max {}\n", cg.pids_hits.load(Relaxed)),
+        "pids.max" => format!("{}\n", max_str(cg.pids_max.load(Relaxed))),
+        _ => String::new(),
+    }
+}
+
+/// Resident memory of the processes below `cg` (each address space once).
+fn mem_current(cg: &Cgroup) -> u64 {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut pages = 0;
+    for p in cg.procs(true) {
+        if let Some(t) = p.main_thread() {
+            let mm = t.mm();
+            let k = Arc::as_ptr(&mm) as usize;
+            if !seen.contains(&k) {
+                seen.push(k);
+                pages += task::acct::rss_pages(&mm);
+            }
+        }
+    }
+    pages * 4096
+}
+
+fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
+    let s = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
+    match name {
+        "cgroup.procs" => {
+            let n: u32 = s.trim().parse().map_err(|_| EINVAL)?;
+            let p = if n == 0 {
+                task::current().process.clone()
+            } else {
+                crate::pidns::find_process(n).ok_or(ESRCH)?
+            };
+            if cg.removed.load(Relaxed) {
+                return Err(ENOENT);
+            }
+            // No internal processes: a non-root cgroup that hands domain
+            // controllers (memory; cpu and pids are threaded) to its
+            // children holds none itself.
+            if !cg.is_root() && cg.subtree.load(Relaxed) & DOMAIN != 0 {
+                return Err(EBUSY);
+            }
+            let me = task::current().process.clone();
+            let c = *me.cred.lock();
+            let o = *p.cred.lock();
+            if c.euid != 0 && c.euid != o.uid && c.euid != o.suid {
+                return Err(EACCES);
+            }
+            *p.cgroup.lock() = cg.arc();
+            Ok(())
+        }
+        "cgroup.subtree_control" => {
+            let have = cg.controllers();
+            let mut bits = cg.subtree.load(Relaxed);
+            for tok in s.split_whitespace() {
+                let (on, n) = match tok.as_bytes()[0] {
+                    b'+' => (true, &tok[1..]),
+                    b'-' => (false, &tok[1..]),
+                    _ => return Err(EINVAL),
+                };
+                let i = CTRL.iter().position(|c| *c == n).ok_or(EINVAL)?;
+                let b = 1 << i;
+                if on {
+                    if have & b == 0 {
+                        return Err(ENOENT);
+                    }
+                    bits |= b;
+                } else {
+                    // Still handed further down by a child.
+                    if cg
+                        .children
+                        .lock()
+                        .values()
+                        .any(|c| c.subtree.load(Relaxed) & b != 0)
+                    {
+                        return Err(EBUSY);
+                    }
+                    bits &= !b;
+                }
+            }
+            if bits & !cg.subtree.load(Relaxed) & DOMAIN != 0
+                && !cg.is_root()
+                && !cg.procs(false).is_empty()
+            {
+                return Err(EBUSY);
+            }
+            cg.subtree.store(bits, Relaxed);
+            Ok(())
+        }
+        "cgroup.max.depth" => {
+            cg.max_depth.store(parse_max(s, false)?, Relaxed);
+            Ok(())
+        }
+        "cgroup.max.descendants" => {
+            cg.max_descendants.store(parse_max(s, false)?, Relaxed);
+            Ok(())
+        }
+        "pids.max" => {
+            cg.pids_max.store(parse_max(s, false)?, Relaxed);
+            Ok(())
+        }
+        "memory.max" | "memory.high" | "memory.low" | "memory.min" => {
+            let i = ["memory.max", "memory.high", "memory.low", "memory.min"]
+                .iter()
+                .position(|x| *x == name)
+                .unwrap();
+            let v = parse_max(s, true)?;
+            if i >= 2 && v == MAX {
+                return Err(EINVAL);
+            }
+            cg.mem[i].store(v, Relaxed);
+            Ok(())
+        }
+        "memory.swap.max" => parse_max(s, true).map(|_| ()),
+        "cpu.max" => {
+            let mut it = s.split_whitespace();
+            let q = parse_max(it.next().ok_or(EINVAL)?, false)?;
+            let mut m = cg.cpu_max.lock();
+            let p = match it.next() {
+                Some(p) => p.parse().map_err(|_| EINVAL)?,
+                None => m.1,
+            };
+            if !(1000..=1_000_000).contains(&p) || (q != MAX && q < 1000) {
+                return Err(EINVAL);
+            }
+            *m = (q, p);
+            Ok(())
+        }
+        "cpu.weight" => {
+            let w: u64 = s.trim().parse().map_err(|_| EINVAL)?;
+            if !(1..=10000).contains(&w) {
+                return Err(ERANGE);
+            }
+            cg.cpu_weight.store(w, Relaxed);
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+fn stat(ino: u64, mode: u32, t: Timespec) -> Stat {
+    Stat {
+        dev: DEV,
+        ino,
+        mode,
+        nlink: 1,
+        atime: t,
+        mtime: t,
+        ctime: t,
+        ..Default::default()
+    }
+}
+
+fn file_ino(cg: &Cgroup, name: &str) -> u64 {
+    let i = files(cg).iter().position(|(n, _)| *n == name).unwrap_or(63) as u64;
+    (cg.id << 6) | (i + 1)
+}
+
+struct Dir {
+    cg: Arc<Cgroup>,
+}
+
+impl Node for Dir {
+    fn stat(&self) -> Stat {
+        Stat {
+            nlink: 2 + self.cg.children.lock().len() as u32,
+            ..stat(self.cg.id << 6, 0o40755, self.cg.born)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn statfs(&self) -> Option<StatFs> {
+        Some(StatFs {
+            magic: CGROUP2_SUPER_MAGIC,
+            bsize: 4096,
+            namelen: 255,
+            ..Default::default()
+        })
+    }
+    fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
+        if let Some(c) = self.cg.children.lock().get(name) {
+            return Ok(Arc::new(Dir { cg: c.clone() }));
+        }
+        let (n, w) = *files(&self.cg)
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or(ENOENT)?;
+        Ok(Arc::new(File {
+            cg: self.cg.clone(),
+            name: n,
+            writable: w,
+        }))
+    }
+    fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        let mut v: Vec<DirEntry> = files(&self.cg)
+            .iter()
+            .map(|(n, _)| DirEntry {
+                name: n.to_string(),
+                ino: file_ino(&self.cg, n),
+                kind: Kind::File,
+            })
+            .collect();
+        for (n, c) in self.cg.children.lock().iter() {
+            v.push(DirEntry {
+                name: n.clone(),
+                ino: c.id << 6,
+                kind: Kind::Dir,
+            });
+        }
+        Ok(v)
+    }
+    fn create(&self, name: &str, kind: Kind, _mode: u32, _rdev: u64) -> KResult<Arc<dyn Node>> {
+        if kind != Kind::Dir {
+            return Err(EPERM);
+        }
+        if self.cg.removed.load(Relaxed) {
+            return Err(ENOENT);
+        }
+        if name.contains('/') || files(&self.cg).iter().any(|(n, _)| *n == name) {
+            return Err(EEXIST);
+        }
+        // cgroup.max.depth / max.descendants on the way up.
+        let mut c = Some(self.cg.clone());
+        let mut below = 1;
+        while let Some(g) = c {
+            if below > g.max_depth.load(Relaxed)
+                || g.descendants() + 1 > g.max_descendants.load(Relaxed)
+            {
+                return Err(EAGAIN);
+            }
+            below += 1;
+            c = g.parent();
+        }
+        let mut ch = self.cg.children.lock();
+        if ch.contains_key(name) {
+            return Err(EEXIST);
+        }
+        let g = Cgroup::new(name, Arc::downgrade(&self.cg));
+        ch.insert(name.into(), g.clone());
+        Ok(Arc::new(Dir { cg: g }))
+    }
+    fn unlink(&self, name: &str, dir: bool) -> KResult<()> {
+        let c = match self.cg.children.lock().get(name) {
+            Some(c) => c.clone(),
+            None if files(&self.cg).iter().any(|(n, _)| *n == name) => return Err(EPERM),
+            None => return Err(ENOENT),
+        };
+        if !dir {
+            return Err(EISDIR);
+        }
+        if !c.children.lock().is_empty() || !c.procs(true).is_empty() {
+            return Err(EBUSY);
+        }
+        c.removed.store(true, Relaxed);
+        self.cg.children.lock().remove(name);
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+struct File {
+    cg: Arc<Cgroup>,
+    name: &'static str,
+    writable: bool,
+}
+
+impl Node for File {
+    fn stat(&self) -> Stat {
+        let mode = if self.writable { 0o100644 } else { 0o100444 };
+        stat(file_ino(&self.cg, self.name), mode, self.cg.born)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let s = read(&self.cg, self.name);
+        let b = s.as_bytes();
+        let o = (off as usize).min(b.len());
+        let n = buf.len().min(b.len() - o);
+        buf[..n].copy_from_slice(&b[o..o + n]);
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if !self.writable {
+            return Err(EACCES);
+        }
+        write(&self.cg, self.name, buf)?;
+        Ok(buf.len())
+    }
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn statfs(&self) -> Option<StatFs> {
+        Some(StatFs {
+            magic: CGROUP2_SUPER_MAGIC,
+            bsize: 4096,
+            namelen: 255,
+            ..Default::default()
+        })
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

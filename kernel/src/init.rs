@@ -60,6 +60,7 @@ pub fn setup_dev() {
         ("full", 0x107, 0o666),
         ("random", 0x108, 0o666),
         ("urandom", 0x109, 0o666),
+        ("kmsg", 0x10b, 0o644),
         ("tty", 0x500, 0o666),
         ("console", 0x501, 0o620),
         ("ptmx", 0x502, 0o666),
