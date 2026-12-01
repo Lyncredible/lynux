@@ -143,6 +143,20 @@ pub fn alloc() -> Option<u64> {
     Some(p)
 }
 
+/// A frame for a user page fault: fails while free memory is below the
+/// reserve kept for the kernel (heap, page tables), so the OOM killer runs
+/// before the kernel itself starves.
+pub fn alloc_user() -> Option<u64> {
+    {
+        let g = FA.lock();
+        let fa = g.as_ref().unwrap();
+        if fa.free < (fa.nframes / 64).max(256) {
+            return None;
+        }
+    }
+    alloc()
+}
+
 /// Allocate `n` contiguous frames aligned to `align` bytes (power of two,
 /// at least a page). Not zeroed; refcount 1 each.
 pub fn alloc_contig(n: usize, align: usize) -> Option<u64> {

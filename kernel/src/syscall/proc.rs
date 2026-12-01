@@ -165,6 +165,14 @@ fn do_clone(
         }
         p.ioprio
             .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.oom_score_adj.store(
+            me.process.oom_score_adj.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        p.oom_score_adj_min.store(
+            me.process.oom_score_adj_min.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         p.personality.store(
             me.process.personality.load(Ordering::Relaxed),
             Ordering::Relaxed,
