@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
@@ -68,7 +69,10 @@ static void on_note(int s, siginfo_t *si, void *u) {
     note = *si;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // Re-executed: is descriptor argv[2] gone?
+    if (argc > 2 && strcmp(argv[1], "probe") == 0)
+        return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF ? 0 : 1;
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(60);
     mkdir("/dev/mqueue", 01777);
@@ -183,6 +187,58 @@ int main(void) {
     CHECK(mq_notify(q, &ev) == 0);
     close(open("/dev/mqueue/t", O_RDONLY));
     CHECK(strstr(status(q), "NOTIFY_PID:0 ") != 0);
+    while (mq_receive(nb, m, 64, 0) > 0) {
+    }
+    // So does closing a dup of it.
+    CHECK(mq_notify(q, &ev) == 0);
+    int dd = dup(q);
+    CHECK(dd >= 0 && close(dd) == 0);
+    CHECK(mq_notify(q, &ev) == 0);
+    // Not another process closing its inherited copy, or exiting with it.
+    c = fork();
+    if (c == 0) {
+        close(q);
+        _exit(0);
+    }
+    while ((w = waitpid(c, &ws, 0)) == -1 && errno == EINTR) {
+    }
+    c = fork();
+    if (c == 0) _exit(0);
+    while ((w = waitpid(c, &ws, 0)) == -1 && errno == EINTR) {
+    }
+    CHECK(mq_notify(q, &ev) == -1 && errno == EBUSY);
+    CHECK(mq_notify(q, 0) == 0);
+    // Descriptors are close-on-exec whether asked for or not.
+    CHECK(fcntl(q, F_GETFD) == FD_CLOEXEC);
+    c = fork();
+    if (c == 0) {
+        char n[16];
+        snprintf(n, sizeof n, "%d", (int)q);
+        execl("/proc/self/exe", "mqueue", "probe", n, (char *)0);
+        _exit(9);
+    }
+    while ((w = waitpid(c, &ws, 0)) == -1 && errno == EINTR) {
+    }
+    CHECK(w == c && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    // A real-time notification that cannot be queued (RLIMIT_SIGPENDING):
+    // the send still succeeds, the registration is used up.
+    sigset_t rt, pend;
+    sigemptyset(&rt);
+    sigaddset(&rt, SIGRTMIN);
+    sigprocmask(SIG_BLOCK, &rt, 0);
+    struct rlimit ol, zl;
+    getrlimit(RLIMIT_SIGPENDING, &ol);
+    zl = (struct rlimit){0, ol.rlim_max};
+    CHECK(setrlimit(RLIMIT_SIGPENDING, &zl) == 0);
+    struct sigevent rev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGRTMIN};
+    CHECK(mq_notify(q, &rev) == 0);
+    CHECK(mq_send(q, "r", 1, 0) == 0);
+    CHECK(mq_getattr(q, &g) == 0 && g.mq_curmsgs == 1);
+    CHECK(strstr(status(q), "NOTIFY_PID:0 ") != 0);
+    CHECK(setrlimit(RLIMIT_SIGPENDING, &ol) == 0);
+    sigpending(&pend);
+    CHECK(!sigismember(&pend, SIGRTMIN));
+    sigprocmask(SIG_UNBLOCK, &rt, 0);
     while (mq_receive(nb, m, 64, 0) > 0) {
     }
     puts("notify ok");

@@ -192,9 +192,9 @@ impl Node for Queue {
             0
         }
     }
-    fn release(&self) {
-        // Closing the registering process's descriptor drops its
-        // registration (as Linux mqueue_flush_file, on last close here).
+    fn flush(&self) {
+        // Any close of a descriptor by the registering process drops its
+        // registration (Linux mqueue_flush_file).
         if !crate::task::has_current() {
             return;
         }
@@ -419,12 +419,8 @@ pub fn sys_mq_open(name: u64, oflag: u32, mode: u32, attr: u64) -> KResult<u64> 
         }
     };
     let node: Arc<dyn Node> = q;
-    install_fd_q(
-        node,
-        acc | (oflag & O_NONBLOCK),
-        &name,
-        oflag & O_CLOEXEC != 0,
-    )
+    // Always close-on-exec, as Linux.
+    install_fd_q(node, acc | (oflag & O_NONBLOCK), &name, true)
 }
 
 fn install_fd_q(node: Arc<dyn Node>, flags: u32, name: &str, cloexec: bool) -> KResult<u64> {
@@ -508,7 +504,9 @@ pub fn sys_mq_timedsend(fd: i32, ptr: u64, len: u64, prio: u32, ts: u64) -> KRes
             if let Some(p) = nt.owner.upgrade() {
                 let mut s = crate::task::signal::sender(&p, SI_MESGQ);
                 s.value = nt.value;
-                crate::task::signal::send_process_info(&p, nt.signo, Some(s))?;
+                // The message is queued: a signal that cannot be queued
+                // (RLIMIT_SIGPENDING) is dropped, not a send failure.
+                let _ = crate::task::signal::send_process_info(&p, nt.signo, Some(s));
             }
         }
     }

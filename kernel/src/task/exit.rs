@@ -58,6 +58,13 @@ pub fn do_exit_thread() -> ! {
     super::ptrace::on_exit(t, code);
     // Close files now so pipe readers see EOF.
     let files = core::mem::take(&mut t.inner.lock().files);
+    // The process's own table going away closes each descriptor (not a
+    // table still shared, or left behind by a sibling's exec).
+    if Arc::strong_count(&files) == 1 && p.threads.lock().len() == 1 {
+        for e in files.lock().fds.iter().flatten() {
+            e.file.node.flush();
+        }
+    }
     drop(files);
     let last = {
         let mut th = p.threads.lock();

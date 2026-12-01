@@ -223,6 +223,9 @@ pub trait Node: Send + Sync {
     }
     /// Called when an open file referencing this node is closed for the last time.
     fn release(&self) {}
+    /// Called on every close of a descriptor for it (Linux f_op->flush),
+    /// in the closing task's context.
+    fn flush(&self) {}
     /// Called when opened (devices can return a different node, e.g. /dev/tty).
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>>;
 
