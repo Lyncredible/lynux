@@ -15,7 +15,6 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -181,8 +180,27 @@ static void check_core(const char *path, pid_t pid) {
     free(b);
 }
 
+// Whether the core at `path` holds the stack marker at `addr`: 1 if its
+// value is there, 0 if the address is dumped otherwise, -1 if not dumped.
+static int core_word(const char *path, uint64_t addr) {
+    size_t len;
+    char *b = slurp(path, &len);
+    if (!b || len < sizeof(Elf64_Ehdr)) return -1;
+    Elf64_Ehdr *e = (void *)b;
+    Elf64_Phdr *ph = (void *)(b + e->e_phoff);
+    int r = -1;
+    for (int i = 0; i < e->e_phnum && (char *)&ph[i + 1] <= b + len; i++)
+        if (ph[i].p_type == PT_LOAD && addr >= ph[i].p_vaddr &&
+            addr + 8 <= ph[i].p_vaddr + ph[i].p_filesz &&
+            ph[i].p_offset + (addr - ph[i].p_vaddr) + 8 <= len)
+            r = *(uint64_t *)(b + ph[i].p_offset + (addr - ph[i].p_vaddr)) == 0xfeedfacecafebeef;
+    free(b);
+    return r;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
+    volatile uint64_t stackmark = 0xfeedfacecafebeef;
     setvbuf(stdout, 0, _IONBF, 0);
     snprintf(exe, sizeof exe, "%s", argv[0]);
     int cf = open("/proc/self/comm", O_RDONLY);
@@ -261,40 +279,26 @@ int main(int argc, char **argv) {
     CHECK(WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
     CHECK(stat("core", &s) == 0 && s.st_size <= 8192);
     unlink("core");
-    // A large untouched mapping past the limit adds nothing (file size
-    // within the limit, no walk through it).
+    // RLIMIT_CORE charges bytes written, not offsets (Linux): with a large
+    // untouched mapping below the stack, a 32 MiB limit still has room for
+    // the stack; 8 KiB does not.
     void *big = mmap(0, 1UL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    CHECK(big != MAP_FAILED);
-    rl.rlim_cur = 32 << 20; // more than the data, less than the mapping
+    CHECK(big != MAP_FAILED && (uintptr_t)big < (uintptr_t)&stackmark);
+    rl.rlim_cur = 32 << 20;
     CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
     st = die(0);
     CHECK(WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
-    // Linux counts only the bytes written (holes are skipped), so its file
-    // may extend past the limit; Lynux keeps the whole file within it.
     CHECK(stat("core", &s) == 0 && s.st_blocks * 512 <= (16 << 20));
-    struct utsname un;
-    uname(&un);
-    if (strstr(un.release, "lynux")) CHECK(s.st_size <= (32 << 20));
+    CHECK(core_word("core", (uintptr_t)&stackmark) == 1);
+    unlink("core");
+    rl.rlim_cur = 8192;
+    CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
+    st = die(0);
+    CHECK(WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
+    CHECK(stat("core", &s) == 0 && s.st_blocks * 512 <= 16384);
+    CHECK(core_word("core", (uintptr_t)&stackmark) != 1);
     unlink("core");
     munmap(big, 1UL << 30);
-    // Lynux: an untouched page above the stack ends the core with a hole.
-    // Limit the dump to just before it: the file stays within the limit.
-    void *top = (void *)0x7ffffffff000;
-    if (strstr(un.release, "lynux") &&
-        mmap(top, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-             -1, 0) == top) {
-        rl.rlim_cur = RLIM_INFINITY;
-        CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
-        st = die(0);
-        CHECK(stat("core", &s) == 0 && WCOREDUMP(st));
-        unlink("core");
-        rl.rlim_cur = s.st_size - 4096;
-        CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
-        st = die(0);
-        CHECK(stat("core", &s) == 0 && WCOREDUMP(st) && (rlim_t)s.st_size <= rl.rlim_cur);
-        unlink("core");
-        munmap(top, 4096);
-    }
     puts("limits ok");
 
     if (fails == 0) puts("TEST PASS coredump");

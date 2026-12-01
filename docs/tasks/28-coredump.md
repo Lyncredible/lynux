@@ -18,7 +18,7 @@ Goal: a crashed program leaves a core file that `gdb prog core` reads.
   0600, O_EXCL, without following symlinks.
 - Tests: `coredump` (C, matches Linux) and the `core ok` part of `gdb.sh`
   (backtraces of both threads, globals, locals, shared libraries).
-- The file never exceeds RLIMIT_CORE (Linux counts only written bytes, so its
-  sparse cores may).
+- [x] RLIMIT_CORE charges the bytes written, chunk by chunk (holes are free),
+  as Linux; the walk visits only present pages of private anonymous memory.
 - Limits: pipe patterns (`|program`) are not supported (no dump);
   `coredump_filter` is fixed; no NT_X86_XSTATE.

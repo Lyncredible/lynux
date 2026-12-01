@@ -341,6 +341,7 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let mut w = Writer {
         f,
         limit,
+        written: 0,
         ok: true,
         cut: false,
     };
@@ -350,44 +351,43 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let mut page = vec![0u8; PAGE as usize];
     for s in &segs {
         let n = s.filesz();
-        let mut a = s.start;
-        while a < s.start + n && w.ok && !w.cut {
-            // Nothing past RLIMIT_CORE, holes included.
-            if off + (a - s.start) >= limit {
-                w.cut = true;
-                break;
+        if !w.ok || w.cut {
+            break;
+        }
+        if s.fill == Fill::Present {
+            // Only the pages present; holes are skipped (not charged).
+            let mut pages = Vec::new();
+            {
+                let m = mm.inner.lock();
+                crate::mm::paging::for_each_present(m.root, s.start, s.end, &mut |va, e| {
+                    pages.push((va, *e & crate::mm::paging::ADDR_MASK));
+                });
             }
-            let got = match s.fill {
-                Fill::Present => {
-                    let m = mm.inner.lock();
-                    match crate::mm::paging::translate(m.root, a) {
-                        Some(pa) => {
-                            let src = crate::phys_to_virt(pa);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    src,
-                                    page.as_mut_ptr(),
-                                    PAGE as usize,
-                                )
-                            };
-                            true
-                        }
-                        None => false,
-                    }
+            for (va, pa) in pages {
+                if !w.ok || w.cut {
+                    break;
                 }
-                _ => access_mm(&mm, a, &mut page, Access::ForceRead)
-                    .is_ok_and(|n| n == PAGE as usize),
-            };
-            if got {
-                w.at(off + (a - s.start), &page);
+                // The other threads are gone and this one is here: the
+                // frames stay mapped.
+                let src = crate::phys_to_virt(pa);
+                unsafe { core::ptr::copy_nonoverlapping(src, page.as_mut_ptr(), PAGE as usize) };
+                w.at(off + (va - s.start), &page);
             }
-            a += PAGE;
+        } else {
+            let mut a = s.start;
+            while a < s.start + n && w.ok && !w.cut {
+                if access_mm(&mm, a, &mut page, Access::ForceRead).is_ok_and(|n| n == PAGE as usize)
+                {
+                    w.at(off + (a - s.start), &page);
+                }
+                a += PAGE;
+            }
         }
         off += n;
     }
-    // Holes at the end still count: size the file (within the limit).
-    if w.ok {
-        let _ = w.f.node.truncate(total.min(limit));
+    // Holes at the end still count: size the file (unless cut short).
+    if w.ok && !w.cut {
+        let _ = w.f.node.truncate(total);
     }
     true
 }
@@ -456,9 +456,12 @@ fn create(name: &str) -> Option<Arc<crate::fd::File>> {
     (st.mode & 0o170000 == 0o100000 && st.nlink == 1 && st.uid == fsuid).then_some(f)
 }
 
+/// RLIMIT_CORE charges the bytes written, not file offsets (holes are
+/// free), as Linux's dump_emit.
 struct Writer {
     f: Arc<crate::fd::File>,
     limit: u64,
+    written: u64,
     /// No write error.
     ok: bool,
     /// RLIMIT_CORE reached: the rest is left out.
@@ -470,7 +473,12 @@ impl Writer {
         if !self.ok || self.cut {
             return;
         }
-        let n = (b.len() as u64).min(self.limit.saturating_sub(off)) as usize;
+        // Whole or not at all: a chunk past the budget ends the dump.
+        if self.written + b.len() as u64 > self.limit {
+            self.cut = true;
+            return;
+        }
+        let n = b.len();
         let mut done = 0;
         while done < n {
             match self.f.node.write_at(off + done as u64, &b[done..n], false) {
@@ -481,8 +489,6 @@ impl Writer {
                 Ok(k) => done += k,
             }
         }
-        if n < b.len() {
-            self.cut = true;
-        }
+        self.written += n as u64;
     }
 }
