@@ -32,6 +32,8 @@ def register(test):
     test("timerfd", "init=/tests/timerfd", ["timerfd ok", "misc ok", "TEST PASS timerfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("siginfo", "init=/tests/siginfo", ["sender ok", "queue ok", "wait ok", "sigqueueinfo ok", "limit ok", "TEST PASS siginfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("coredump", "init=/tests/coredump", ["core ok", "limits ok", "TEST PASS coredump"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("xsave", "init=/tests/xsave", ["switch ok", "signal ok", "ptrace ok", "TEST PASS xsave"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("altstack", "init=/tests/altstack", ["fits ok", "overflow ok", "TEST PASS altstack"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sysfs-ro", "init=/tests/sysfs", ["TEST PASS sysfs-ro"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("debug", "init=/tests/debug", ["TEST PASS debug"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -70,6 +72,8 @@ def register(test):
          ])
     # Phase 2 workloads (extra rootfs).
     X = "build/rootfs-extra.cpio"
+    test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
+    test("avx", "init=/bin/sh -- /tests/avx.sh", ["vector ok", "TEST PASS avx"], initrd=X, needs=X, timeout=180)
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["timerfd True", "TEST PASS workloads"], initrd=X, needs=X, timeout=120)
     test("cgroup-tools", "init=/bin/sh -- /tests/cgroup.sh", ["pids ok", "membership ok", "accounting ok", "TEST PASS cgroup-tools"], initrd=X, needs=X, timeout=120)
 

@@ -19,7 +19,31 @@ pub fn enable_interrupts() {
     unsafe { core::arch::asm!("sti") };
 }
 
-/// Enable SSE for user mode (FXSAVE-managed state).
+/// CPUID leaf `leaf`, subleaf `sub`: (eax, ebx, ecx, edx).
+pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+    (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+/// User FPU state components enabled in XCR0 (0: FXSAVE only), and the
+/// size of their XSAVE area (standard format).
+pub static XCR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static XSIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(512);
+
+/// Largest XSAVE area we manage: x87, SSE, AVX and AVX-512 (no AMX).
+pub const XSAVE_MAX: usize = 2752;
+
+/// The CPU's MXCSR_MASK (valid MXCSR bits).
+pub static MXCSR_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0xffbf);
+
+fn xsetbv(v: u64) {
+    unsafe {
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") v as u32, in("edx") (v >> 32) as u32)
+    };
+}
+
+/// Enable SSE for user mode, and with XSAVE, AVX (and AVX-512): the
+/// state is then managed by XSAVE/XRSTOR.
 pub fn init_fpu() {
     unsafe {
         let mut cr0: u64;
@@ -31,8 +55,41 @@ pub fn init_fpu() {
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
         cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
+        let xsave = cpuid(1, 0).2 & (1 << 26) != 0;
+        if xsave {
+            cr4 |= 1 << 18; // OSXSAVE
+        }
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
         core::arch::asm!("fninit");
+        #[repr(align(16))]
+        struct Fx([u8; 512]);
+        let mut fx = Fx([0; 512]);
+        core::arch::asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr());
+        let m = u32::from_le_bytes(fx.0[28..32].try_into().unwrap());
+        if m != 0 {
+            MXCSR_MASK.store(m, core::sync::atomic::Ordering::Relaxed);
+        }
+        if xsave {
+            let (lo, _, _, hi) = cpuid(0xd, 0);
+            let have = lo as u64 | (hi as u64) << 32;
+            // x87 | SSE, AVX if present, AVX-512 (opmask, ZMM_Hi256,
+            // Hi16_ZMM) only as a whole and with AVX.
+            let mut x = have & 0x7;
+            if x & 4 != 0 && have & 0xe0 == 0xe0 {
+                x |= 0xe0;
+            }
+            xsetbv(x);
+            let size = cpuid(0xd, 0).1 as usize;
+            if size > XSAVE_MAX {
+                x &= 0x7;
+                xsetbv(x);
+            }
+            XCR0.store(x, core::sync::atomic::Ordering::Relaxed);
+            XSIZE.store(
+                cpuid(0xd, 0).1 as usize,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
 }
 

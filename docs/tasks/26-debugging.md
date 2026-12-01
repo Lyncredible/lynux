@@ -15,7 +15,7 @@ Goal: distro `gdb` debugs programs built in the guest.
 - [x] `/proc/<pid>/mem` (ptrace access check at open), `/proc/<pid>/auxv`,
   personality(2) (recorded; there is no ASLR to disable).
 - [x] SIGKILL ends a ptrace-stop or job-control stop.
-- Limits: no XSAVE state (AVX registers); hardware breakpoints are not
+- Limits: hardware breakpoints are not
   triggered by kernel accesses to user memory.
 
 Tests: `debug` (C; also passes on real Linux), `gdb` (breakpoints, finish,

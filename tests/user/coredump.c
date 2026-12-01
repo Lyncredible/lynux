@@ -2,6 +2,7 @@
 // the ELF core's notes (threads' registers, siginfo, auxv, files) and
 // memory.
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,7 +43,11 @@ static void *idle(void *a) {
 static volatile uint64_t *marker, *shanon, *shfile;
 static char comm[32], exe[256];
 
+static unsigned xsize; // XSAVE area size when AVX is enabled, else 0
+
 __attribute__((noinline)) static void crash(void) {
+    // ymm7 all ones: the core's NT_X86_XSTATE shows it.
+    if (xsize) __asm__ volatile("vpcmpeqd %%ymm7, %%ymm7, %%ymm7" ::: "xmm7");
     volatile int *volatile p = (int *)0x10;
     *p = 1;
 }
@@ -97,6 +102,7 @@ static void check_core(const char *path, pid_t pid) {
     Elf64_Ehdr *e = (void *)b;
     CHECK(memcmp(e->e_ident, ELFMAG, 4) == 0 && e->e_type == ET_CORE && e->e_machine == EM_X86_64);
     Elf64_Phdr *ph = (void *)(b + e->e_phoff);
+    int xstate = 0;
     int prstatus = 0, fp = 0, psinfo = 0, sinfo = 0, auxv = 0, files = 0, found = 0;
     for (int i = 0; i < e->e_phnum; i++) {
         CHECK(ph[i].p_offset + ph[i].p_filesz <= len);
@@ -151,6 +157,16 @@ static void check_core(const char *path, pid_t pid) {
                     // The executable is among the names.
                     CHECK(memmem(d, h->n_descsz, exe, strlen(exe)) != 0);
                 }
+                if (h->n_type == NT_X86_XSTATE) {
+                    // Per thread, named LINUX, XCR0 at byte 464; the
+                    // faulting thread's ymm7 upper half (AVX area at 576).
+                    CHECK(strcmp(n + sizeof *h, "LINUX") == 0 && h->n_descsz == xsize);
+                    uint64_t xcr0;
+                    memcpy(&xcr0, d + 464, 8);
+                    CHECK((xcr0 & 7) == 7);
+                    if (xstate++ == 0)
+                        for (int k = 0; k < 16; k++) CHECK((uint8_t)d[576 + 7 * 16 + k] == 0xff);
+                }
                 if (h->n_type == NT_FPREGSET) {
                     fp++;
                     CHECK(h->n_descsz == 512);
@@ -176,6 +192,7 @@ static void check_core(const char *path, pid_t pid) {
         }
     }
     CHECK(prstatus == 2 && fp == 2 && psinfo == 1 && sinfo == 1 && auxv == 1 && files == 1);
+    CHECK(xstate == (xsize ? 2 : 0));
     CHECK(found == 7);
     free(b);
 }
@@ -201,6 +218,12 @@ static int core_word(const char *path, uint64_t addr) {
 int main(int argc, char **argv) {
     (void)argc;
     volatile uint64_t stackmark = 0xfeedfacecafebeef;
+    unsigned ca, cb, cc, cd;
+    __cpuid(1, ca, cb, cc, cd);
+    if ((cc & (1 << 28)) && (cc & (1 << 27))) {
+        __cpuid_count(0xd, 0, ca, cb, cc, cd);
+        xsize = cb;
+    }
     setvbuf(stdout, 0, _IONBF, 0);
     snprintf(exe, sizeof exe, "%s", argv[0]);
     int cf = open("/proc/self/comm", O_RDONLY);

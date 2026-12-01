@@ -91,10 +91,16 @@ fn core_name(sig: u32) -> Option<String> {
 }
 
 fn note(out: &mut Vec<u8>, ty: u32, desc: &[u8]) {
-    out.extend_from_slice(&5u32.to_le_bytes());
+    note_named(out, b"CORE\0\0\0\0", ty, desc);
+}
+
+/// A note; `name` is NUL-terminated and padded to 4 bytes.
+fn note_named(out: &mut Vec<u8>, name: &[u8], ty: u32, desc: &[u8]) {
+    let len = name.iter().position(|&c| c == 0).unwrap() + 1;
+    out.extend_from_slice(&(len as u32).to_le_bytes());
     out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
     out.extend_from_slice(&ty.to_le_bytes());
-    out.extend_from_slice(b"CORE\0\0\0\0");
+    out.extend_from_slice(name);
     out.extend_from_slice(desc);
     out.resize((out.len() + 3) & !3, 0);
 }
@@ -254,7 +260,16 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
             note(&mut notes, 6, &auxv); // NT_AUXV
             note(&mut notes, 0x4649_4c45, &nt_file(&mm)); // NT_FILE
         }
-        note(&mut notes, 2, &th.fpu_state().0); // NT_FPREGSET
+        note(&mut notes, 2, th.fpu_state().legacy()); // NT_FPREGSET
+        if super::switch::xcr0() != 0 {
+            // NT_X86_XSTATE, as Linux: named "LINUX".
+            note_named(
+                &mut notes,
+                b"LINUX\0\0\0",
+                0x202,
+                &super::ptrace::xstate(th),
+            );
+        }
     }
     super::exit::kill_others();
 

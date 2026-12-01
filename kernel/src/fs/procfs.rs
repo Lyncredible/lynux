@@ -1006,11 +1006,105 @@ fn vmstat() -> String {
     out
 }
 
+/// /proc/cpuinfo flags from CPUID: (leaf, subleaf, register (0-3 =
+/// eax..edx), bit, name). Vector extensions need their XSAVE state enabled.
+const CPU_FLAGS: &[(u32, u32, u8, u8, &str)] = &[
+    (1, 0, 3, 0, "fpu"),
+    (1, 0, 3, 1, "vme"),
+    (1, 0, 3, 2, "de"),
+    (1, 0, 3, 3, "pse"),
+    (1, 0, 3, 4, "tsc"),
+    (1, 0, 3, 5, "msr"),
+    (1, 0, 3, 6, "pae"),
+    (1, 0, 3, 7, "mce"),
+    (1, 0, 3, 8, "cx8"),
+    (1, 0, 3, 9, "apic"),
+    (1, 0, 3, 11, "sep"),
+    (1, 0, 3, 12, "mtrr"),
+    (1, 0, 3, 13, "pge"),
+    (1, 0, 3, 14, "mca"),
+    (1, 0, 3, 15, "cmov"),
+    (1, 0, 3, 16, "pat"),
+    (1, 0, 3, 17, "pse36"),
+    (1, 0, 3, 19, "clflush"),
+    (1, 0, 3, 23, "mmx"),
+    (1, 0, 3, 24, "fxsr"),
+    (1, 0, 3, 25, "sse"),
+    (1, 0, 3, 26, "sse2"),
+    (0x8000_0001, 0, 3, 11, "syscall"),
+    (0x8000_0001, 0, 3, 20, "nx"),
+    (0x8000_0001, 0, 3, 26, "pdpe1gb"),
+    (0x8000_0001, 0, 3, 27, "rdtscp"),
+    (0x8000_0001, 0, 3, 29, "lm"),
+    (1, 0, 2, 0, "pni"),
+    (1, 0, 2, 1, "pclmulqdq"),
+    (1, 0, 2, 9, "ssse3"),
+    (1, 0, 2, 12, "fma"),
+    (1, 0, 2, 13, "cx16"),
+    (1, 0, 2, 19, "sse4_1"),
+    (1, 0, 2, 20, "sse4_2"),
+    (1, 0, 2, 22, "movbe"),
+    (1, 0, 2, 23, "popcnt"),
+    (1, 0, 2, 25, "aes"),
+    (1, 0, 2, 26, "xsave"),
+    (1, 0, 2, 28, "avx"),
+    (1, 0, 2, 29, "f16c"),
+    (1, 0, 2, 30, "rdrand"),
+    (1, 0, 2, 31, "hypervisor"),
+    (0x8000_0001, 0, 2, 0, "lahf_lm"),
+    (0x8000_0001, 0, 2, 5, "abm"),
+    (7, 0, 1, 3, "bmi1"),
+    (7, 0, 1, 5, "avx2"),
+    (7, 0, 1, 8, "bmi2"),
+    (7, 0, 1, 9, "erms"),
+    (7, 0, 1, 16, "avx512f"),
+    (7, 0, 1, 17, "avx512dq"),
+    (7, 0, 1, 18, "rdseed"),
+    (7, 0, 1, 19, "adx"),
+    (7, 0, 1, 28, "avx512cd"),
+    (7, 0, 1, 29, "sha_ni"),
+    (7, 0, 1, 30, "avx512bw"),
+    (7, 0, 1, 31, "avx512vl"),
+    (0xd, 1, 0, 0, "xsaveopt"),
+    (0xd, 1, 0, 1, "xsavec"),
+];
+
+fn cpu_flags() -> String {
+    let xcr0 = crate::task::switch::xcr0();
+    let max = crate::arch::cpuid(0, 0).0;
+    let ext = crate::arch::cpuid(0x8000_0000, 0).0;
+    let mut out = String::new();
+    for &(leaf, sub, reg, bit, name) in CPU_FLAGS {
+        if (leaf < 0x8000_0000 && leaf > max) || (leaf >= 0x8000_0000 && leaf > ext) {
+            continue;
+        }
+        let r = crate::arch::cpuid(leaf, sub);
+        let v = [r.0, r.1, r.2, r.3][reg as usize];
+        let needs = if name.starts_with("avx512") {
+            0xe0
+        } else if matches!(name, "avx" | "avx2" | "fma" | "f16c") {
+            4
+        } else if name.starts_with("xsave") {
+            1
+        } else {
+            0
+        };
+        if v & (1 << bit) != 0 && xcr0 & needs == needs {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(name);
+        }
+    }
+    out
+}
+
 fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     format!(
-        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov pae sse sse2 fxsr syscall lm\nbogomips\t: {}\n\n",
+        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: {}\nbogomips\t: {}\n\n",
         mhz,
+        cpu_flags(),
         mhz * 2
     )
 }
