@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::net::Ipv6Addr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint};
 
 pub struct Row {
@@ -130,12 +131,234 @@ pub fn dev(ns: &NetNs) -> String {
         "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     );
     for l in ns.links.lock().iter() {
+        let s = ns.link_stats(l);
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let v = [
+            g(&s.rx_bytes),
+            g(&s.rx_packets),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            g(&s.tx_bytes),
+            g(&s.tx_packets),
+            0,
+            g(&s.tx_dropped),
+            0,
+            0,
+            0,
+            0,
+        ];
         let _ = write!(out, "{:>6}:", l.name);
-        for w in [7, 7, 4, 4, 4, 5, 10, 9, 8, 7, 4, 4, 4, 5, 7, 10] {
-            let _ = write!(out, " {:>w$}", 0);
+        for (w, v) in [7, 7, 4, 4, 4, 5, 10, 9, 8, 7, 4, 4, 4, 5, 7, 10]
+            .iter()
+            .zip(v)
+        {
+            let _ = write!(out, " {:>w$}", v, w = *w);
         }
         out.push('\n');
     }
+    out
+}
+
+/// TCP state codes as /proc/net/tcp prints them.
+const TCP_ESTABLISHED: u8 = 1;
+const TCP_TIME_WAIT: u8 = 6;
+
+/// (in use, time-wait) sockets of a kind: those /proc/net lists.
+fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize) {
+    let rows = rows(ns, stream, v6);
+    let tw = rows.iter().filter(|r| r.state == TCP_TIME_WAIT).count();
+    (rows.len(), tw)
+}
+
+fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
+    let socks: Vec<Arc<InetSocket>> = ns
+        .inet
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.kind() == (stream, v6))
+        .collect();
+    socks.iter().filter_map(|s| s.proc_row()).collect()
+}
+
+/// sockstat: sockets of the namespace; TCP "alloc" counts every TCP socket.
+pub fn sockstat(ns: &NetNs) -> String {
+    let inet = ns
+        .inet
+        .lock()
+        .iter()
+        .filter(|w| w.strong_count() > 0)
+        .count();
+    let used = inet + super::unix::count(ns.id) + netlink::count(ns.id);
+    let alloc: usize = super::ALL
+        .lock()
+        .iter()
+        .map(|n| {
+            n.inet
+                .lock()
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .filter(|s| s.kind().0)
+                .count()
+        })
+        .sum();
+    let (tcp, tw) = inuse(ns, true, false);
+    let (tw6, udp) = (inuse(ns, true, true).1, inuse(ns, false, false).0);
+    format!(
+        "sockets: used {used}\nTCP: inuse {} orphan 0 tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+        tcp - tw,
+        tw + tw6,
+    )
+}
+
+pub fn sockstat6(ns: &NetNs) -> String {
+    let (tcp, tw) = inuse(ns, true, true);
+    format!(
+        "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n",
+        tcp - tw,
+        inuse(ns, false, true).0
+    )
+}
+
+/// Header and value lines for each protocol, as Linux.
+fn table(out: &mut String, proto: &str, fields: &[(&str, i64)]) {
+    let _ = write!(out, "{proto}:");
+    for (n, _) in fields {
+        let _ = write!(out, " {n}");
+    }
+    let _ = write!(out, "\n{proto}:");
+    for (_, v) in fields {
+        let _ = write!(out, " {v}");
+    }
+    out.push('\n');
+}
+
+pub fn snmp(ns: &NetNs) -> String {
+    let s = &ns.stats;
+    let g = |c: &AtomicU64| c.load(Ordering::Relaxed) as i64;
+    let estab = [false, true]
+        .iter()
+        .flat_map(|&v6| rows(ns, true, v6))
+        .filter(|r| r.state == TCP_ESTABLISHED)
+        .count() as i64;
+    let mut out = String::new();
+    let mut ip: Vec<(&str, i64)> = [
+        "Forwarding",
+        "DefaultTTL",
+        "InReceives",
+        "InHdrErrors",
+        "InAddrErrors",
+        "ForwDatagrams",
+        "InUnknownProtos",
+        "InDiscards",
+        "InDelivers",
+        "OutRequests",
+        "OutDiscards",
+        "OutNoRoutes",
+        "ReasmTimeout",
+        "ReasmReqds",
+        "ReasmOKs",
+        "ReasmFails",
+        "FragOKs",
+        "FragFails",
+        "FragCreates",
+        "OutTransmits",
+    ]
+    .iter()
+    .map(|&n| (n, 0))
+    .collect();
+    ip[0].1 = 2; // not forwarding
+    ip[1].1 = 64;
+    ip[2].1 = g(&s.ip_in);
+    ip[8].1 = g(&s.ip_in);
+    ip[9].1 = g(&s.ip_out);
+    ip[19].1 = g(&s.ip_out);
+    table(&mut out, "Ip", &ip);
+    let icmp = [
+        "InMsgs",
+        "InErrors",
+        "InCsumErrors",
+        "InDestUnreachs",
+        "InTimeExcds",
+        "InParmProbs",
+        "InSrcQuenchs",
+        "InRedirects",
+        "InEchos",
+        "InEchoReps",
+        "InTimestamps",
+        "InTimestampReps",
+        "InAddrMasks",
+        "InAddrMaskReps",
+        "OutMsgs",
+        "OutErrors",
+        "OutRateLimitGlobal",
+        "OutRateLimitHost",
+        "OutDestUnreachs",
+        "OutTimeExcds",
+        "OutParmProbs",
+        "OutSrcQuenchs",
+        "OutRedirects",
+        "OutEchos",
+        "OutEchoReps",
+        "OutTimestamps",
+        "OutTimestampReps",
+        "OutAddrMasks",
+        "OutAddrMaskReps",
+    ];
+    let (inr, outr) = (g(&s.icmp_in_echorep), g(&s.icmp_out_echo));
+    let mut icmp = icmp.map(|n| (n, 0));
+    for (i, v) in [(0, inr), (9, inr), (14, outr), (23, outr)] {
+        icmp[i].1 = v;
+    }
+    table(&mut out, "Icmp", &icmp);
+    // Per-type counts, listed only when some are non-zero.
+    let msg: Vec<(&str, i64)> = [("InType0", inr), ("OutType8", outr)]
+        .into_iter()
+        .filter(|m| m.1 != 0)
+        .collect();
+    if !msg.is_empty() {
+        table(&mut out, "IcmpMsg", &msg);
+    }
+    table(
+        &mut out,
+        "Tcp",
+        &[
+            ("RtoAlgorithm", 1),
+            ("RtoMin", 200),
+            ("RtoMax", 120000),
+            ("MaxConn", -1),
+            ("ActiveOpens", g(&s.tcp_active)),
+            ("PassiveOpens", g(&s.tcp_passive)),
+            ("AttemptFails", 0),
+            ("EstabResets", 0),
+            ("CurrEstab", estab),
+            ("InSegs", 0),
+            ("OutSegs", 0),
+            ("RetransSegs", 0),
+            ("InErrs", 0),
+            ("OutRsts", 0),
+            ("InCsumErrors", 0),
+        ],
+    );
+    let udp = |i, o| {
+        [
+            ("InDatagrams", i),
+            ("NoPorts", 0),
+            ("InErrors", 0),
+            ("OutDatagrams", o),
+            ("RcvbufErrors", 0),
+            ("SndbufErrors", 0),
+            ("InCsumErrors", 0),
+            ("IgnoredMulti", 0),
+            ("MemErrors", 0),
+        ]
+    };
+    table(&mut out, "Udp", &udp(g(&s.udp_in), g(&s.udp_out)));
+    table(&mut out, "UdpLite", &udp(0, 0));
     out
 }
 
@@ -216,10 +439,23 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "dev" => dev(ns),
         "route" => route(ns),
         "if_inet6" => if_inet6(ns),
+        "sockstat" => sockstat(ns),
+        "sockstat6" => sockstat6(ns),
+        "snmp" => snmp(ns),
         _ => return None,
     })
 }
 
-pub const FILES: [&str; 8] = [
-    "tcp", "tcp6", "udp", "udp6", "unix", "dev", "route", "if_inet6",
+pub const FILES: [&str; 11] = [
+    "tcp",
+    "tcp6",
+    "udp",
+    "udp6",
+    "unix",
+    "dev",
+    "route",
+    "if_inet6",
+    "sockstat",
+    "sockstat6",
+    "snmp",
 ];

@@ -155,6 +155,9 @@ impl IcmpSocket {
                         && bound.is_none_or(|a| a == dst)
                         && icmp_valid(src, dst, icmp)
                     {
+                        if !self.v6 {
+                            super::bump(&self.ns.stats.icmp_in_echorep);
+                        }
                         q.push_back((icmp.to_vec(), src, hops));
                     }
                 }
@@ -357,7 +360,12 @@ impl SocketOps for IcmpSocket {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
                 match u.send_slice(&pkt) {
-                    Ok(()) => Some(Ok(buf.len())),
+                    Ok(()) => {
+                        if !self.v6 {
+                            super::bump(&self.ns.stats.icmp_out_echo);
+                        }
+                        Some(Ok(buf.len()))
+                    }
                     Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
                     Err(raw::SendError::BufferFull) => None,
                 }
