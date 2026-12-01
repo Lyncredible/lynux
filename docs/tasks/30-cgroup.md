@@ -12,7 +12,9 @@ Goal: the `cgroup2` filesystem as container tools and scripts use it.
   internal processes" rule for domain controllers (memory) as Linux.
 - [x] pids: `pids.max` enforced at fork/clone (EAGAIN, counted in
   `pids.events`), `pids.current` (tasks).
-- [x] cpu: `cpu.stat` usage; memory: `memory.current` (resident pages).
+- [x] cpu: `cpu.stat` usage, charged per tick to the cgroup and its ancestors
+  (kept across exit, migration and rmdir of children); memory:
+  `memory.current` (resident pages).
   `cpu.max`, `cpu.weight`, `memory.max/high/low/min` are validated and kept
   but not enforced.
 - Tests: `cgroup` (C, matches Linux) and `cgroup-tools` (a dash "jail"

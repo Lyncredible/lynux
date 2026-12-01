@@ -43,6 +43,10 @@ pub struct Cgroup {
     mem: [AtomicU64; 4], // max, high, low, min
     cpu_max: SpinLock<(u64, u64)>,
     cpu_weight: AtomicU64,
+    /// CPU time (user, system ns) of everything that ran here or below,
+    /// charged as it is used: kept across exits, migrations and removed
+    /// children.
+    cpu_ns: [AtomicU64; 2],
     born: Timespec,
 }
 
@@ -71,6 +75,7 @@ impl Cgroup {
             ],
             cpu_max: SpinLock::new((MAX, 100_000)),
             cpu_weight: AtomicU64::new(100),
+            cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             born: Timespec::now(),
         })
     }
@@ -168,6 +173,20 @@ pub fn charge_fork(p: &Process) -> KResult<()> {
         c = g.parent();
     }
     Ok(())
+}
+
+/// A tick of CPU time used by `p` (timer interrupt): charged to its cgroup
+/// and every ancestor. Skipped if the membership is being changed.
+pub fn charge_cpu(p: &Process, user: bool, ns: u64) {
+    let Some(g) = p.cgroup.try_lock().map(|g| g.clone()) else {
+        return;
+    };
+    let i = if user { 0 } else { 1 };
+    let mut c = Some(g);
+    while let Some(g) = c {
+        g.cpu_ns[i].fetch_add(ns, Relaxed);
+        c = g.parent();
+    }
 }
 
 /// /proc/<pid>/cgroup.
@@ -299,12 +318,8 @@ fn read(cg: &Cgroup, name: &str) -> String {
         "cgroup.events" => format!("populated {}\nfrozen 0\n", !cg.procs(true).is_empty() as u8),
         "cgroup.type" => "domain\n".into(),
         "cpu.stat" => {
-            let (mut u, mut s) = (0, 0);
-            for p in cg.procs(true) {
-                let (a, b) = task::acct::process_times(&p);
-                u += a / 1000;
-                s += b / 1000;
-            }
+            let u = cg.cpu_ns[0].load(Relaxed) / 1000;
+            let s = cg.cpu_ns[1].load(Relaxed) / 1000;
             let mut out = format!("usage_usec {}\nuser_usec {u}\nsystem_usec {s}\n", u + s);
             if cg.subtree.load(Relaxed) & CPU != 0 || cg.controllers() & CPU != 0 {
                 out +=

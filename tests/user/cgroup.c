@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -46,6 +47,22 @@ static int put(const char *path, const char *s) {
 }
 
 static long num(const char *path) { return atol(get(path)); }
+
+// cpu.stat usage_usec of cgroup directory `dir`.
+static long usage(const char *dir) {
+    char p[128];
+    snprintf(p, sizeof p, "%s/cpu.stat", dir);
+    const char *s = strstr(get(p), "usage_usec ");
+    return s ? atol(s + 11) : -1;
+}
+
+// Spin for `ms` milliseconds of wall time.
+static void burn(int ms) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do clock_gettime(CLOCK_MONOTONIC, &b);
+    while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
+}
 
 static int has_word(const char *s, const char *w) {
     size_t n = strlen(w);
@@ -191,6 +208,37 @@ int main(void) {
     CHECK(rmdir(CG "/t/x") == 0 && rmdir(CG "/t") == 0);
     CHECK(stat(CG "/t", &st) == -1 && errno == ENOENT);
     puts("limits ok");
+
+    // cpu.stat accumulates where the time was used: kept after a move and
+    // after exit; a parent keeps its removed children's time.
+    CHECK(mkdir(CG "/p", 0755) == 0 && mkdir(CG "/p/a", 0755) == 0 && mkdir(CG "/p/b", 0755) == 0);
+    int go[2], done[2];
+    CHECK(pipe(go) == 0 && pipe(done) == 0);
+    c = fork();
+    if (c == 0) {
+        char x;
+        if (put(CG "/p/a/cgroup.procs", "0")) _exit(1);
+        burn(300);
+        write(done[1], "a", 1);
+        read(go[0], &x, 1);
+        if (put(CG "/p/b/cgroup.procs", "0")) _exit(2);
+        burn(300);
+        _exit(0);
+    }
+    char x;
+    CHECK(read(done[0], &x, 1) == 1);
+    long a1 = usage(CG "/p/a"), b1 = usage(CG "/p/b");
+    CHECK(a1 >= 200000 && b1 == 0);
+    CHECK(write(go[1], "g", 1) == 1);
+    CHECK(waitpid(c, &ws, 0) == c && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    long a2 = usage(CG "/p/a"), b2 = usage(CG "/p/b"), p2 = usage(CG "/p");
+    CHECK(a2 >= a1 && a2 < a1 + 100000);
+    CHECK(b2 >= 200000 && b2 < 450000);
+    CHECK(p2 >= a2 + b2 - 20000);
+    CHECK(rmdir(CG "/p/a") == 0 && rmdir(CG "/p/b") == 0);
+    CHECK(usage(CG "/p") >= p2);
+    CHECK(rmdir(CG "/p") == 0);
+    puts("cpu ok");
 
     if (fails == 0) puts("TEST PASS cgroup");
     return fails != 0;
