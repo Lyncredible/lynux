@@ -15,3 +15,8 @@
 - [ ] USER_NOTIF / NEW_LISTENER (EINVAL), SPEC_ALLOW is accepted as a no-op.
 - Tests: `seccomp` (every action and mode, vs reference Linux); `strace`
   `--seccomp-bpf` across fork/exec, checking the tracee runs filtered.
+- [x] Review fixes: after a seccomp ptrace stop the syscall is rechecked
+  under the thread's current filters (a sibling may TSYNC more in); BPF
+  variable shifts use X's low five bits; scratch loads must follow a
+  store on every path (check_load_and_stores); strict mode kills only the
+  offending thread.

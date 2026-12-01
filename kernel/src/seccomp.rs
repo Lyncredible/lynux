@@ -159,6 +159,38 @@ fn check(prog: &mut [Insn]) -> KResult<()> {
     if prog[n - 1].code & 0x07 != RET {
         return Err(EINVAL);
     }
+    check_mem(prog)
+}
+
+/// Every scratch load reads a cell stored on all paths to it (Linux
+/// check_load_and_stores): a mask of valid cells flows forward; a jump
+/// target keeps the intersection of what reaches it.
+fn check_mem(prog: &[Insn]) -> KResult<()> {
+    let n = prog.len();
+    let mut masks = alloc::vec![0xffffu16; n];
+    let mut valid = 0u16;
+    for pc in 0..n {
+        let i = prog[pc];
+        valid &= masks[pc];
+        match i.code {
+            c if c == ST || c == STX => valid |= 1 << i.k,
+            c if c == LD | MEM || c == LDX | MEM => {
+                if valid & (1 << i.k) == 0 {
+                    return Err(EINVAL);
+                }
+            }
+            c if c == JMP => {
+                masks[pc + 1 + i.k as usize] &= valid;
+                valid = 0xffff;
+            }
+            c if c & 0x07 == JMP => {
+                masks[pc + 1 + i.jt as usize] &= valid;
+                masks[pc + 1 + i.jf as usize] &= valid;
+                valid = 0xffff;
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -202,8 +234,10 @@ fn run(prog: &[Insn], data: &[u8; DATA_SIZE as usize]) -> u32 {
                     },
                     0x40 => a | src,
                     0x50 => a & src,
-                    0x60 => a.checked_shl(src).unwrap_or(0),
-                    0x70 => a.checked_shr(src).unwrap_or(0),
+                    // 32-bit shifts by X use its low five bits (K < 32
+                    // is checked).
+                    0x60 => a.wrapping_shl(src),
+                    0x70 => a.wrapping_shr(src),
                     0x80 => a.wrapping_neg(),
                     _ => a ^ src,
                 }
@@ -315,7 +349,14 @@ pub fn check_syscall(tf: &mut TrapFrame, nr: &mut u64, a: &mut [u64; 6]) -> Verd
             if matches!(*nr, 0 | 1 | 60 | 15) {
                 Verdict::Run
             } else {
-                crate::task::exit::exit_group(crate::task::signal::SIGKILL as i32)
+                // Only this thread (Linux do_exit(SIGKILL)); the process's
+                // status says SIGKILL when it is the last.
+                drop(st);
+                let t = current();
+                if t.process.threads.lock().len() <= 1 {
+                    crate::task::exit::exit_group(crate::task::signal::SIGKILL as i32)
+                }
+                crate::task::exit::do_exit_thread()
             }
         }
         _ => {
@@ -362,7 +403,10 @@ fn filter(
             if *nr == u64::MAX {
                 return Verdict::Skip(tf.rax);
             }
-            filter(tf, f, nr, a, true)
+            // Recheck under the thread's filters as they are now: a sibling
+            // may have installed more (TSYNC) during the stop.
+            let now = current().inner.lock().seccomp.filter.clone();
+            filter(tf, &now.unwrap_or_else(|| f.clone()), nr, a, true)
         }
         RET_USER_NOTIF => Verdict::Skip(errno_ret(ENOSYS.0 as u32)), // no listener
         RET_KILL_THREAD => {
