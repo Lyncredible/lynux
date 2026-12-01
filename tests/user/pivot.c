@@ -155,12 +155,67 @@ static void move_test(void) {
     puts("move ok");
 }
 
+// Working directories after pivot_root: the caller's in a subdirectory of
+// the new root, and two other processes in the namespace, one under the new
+// root and one under the old (now at put_old).
+static void cwd_test(void) {
+    mkdir("/c", 0755);
+    CHECK(mount("tmpfs", "/c", "tmpfs", 0, 0) == 0);
+    mkdir("/c/new", 0755);
+    CHECK(mount("tmpfs", "/c/new", "tmpfs", 0, 0) == 0);
+    mkdir("/c/new/sub", 0755);
+    mkdir("/c/new/old", 0755);
+    mkdir("/c/new/proc", 0755);
+    mkdir("/c/etcdir", 0755);
+    CHECK(mount("proc", "/c/new/proc", "proc", 0, 0) == 0);
+    CHECK(chroot("/c") == 0);
+    int go[2], back[2], ready[2];
+    CHECK(pipe(go) == 0 && pipe(back) == 0 && pipe(ready) == 0);
+    const char *dirs[2] = {"/new/sub", "/etcdir"};
+    pid_t sib[2];
+    for (int i = 0; i < 2; i++) {
+        sib[i] = fork();
+        if (sib[i] == 0) {
+            char c, w[128] = {0};
+            if (chdir(dirs[i]) || write(ready[1], "r", 1) != 1 || read(go[0], &c, 1) != 1)
+                _exit(1);
+            if (!getcwd(w, sizeof w)) strcpy(w, "?");
+            write(back[1], w, sizeof w);
+            _exit(0);
+        }
+    }
+    char r2[2];
+    CHECK(read(ready[0], r2, 1) == 1 && read(ready[0], r2, 1) == 1);
+    CHECK(chdir("/new/sub") == 0);
+    CHECK(pivot("/new", "/new/old") == 0);
+    char cwd[256];
+    CHECK(getcwd(cwd, sizeof cwd) && strcmp(cwd, "/sub") == 0);
+    printf("cwd: %s\n", cwd);
+    // A mount relative to the cwd lands there.
+    mkdir("here", 0755);
+    CHECK(mount("tmpfs", "here", "tmpfs", 0, 0) == 0);
+    CHECK(strstr(points(), " /sub/here ") != 0);
+    CHECK(write(go[1], "gg", 2) == 2);
+    int sub = 0, old = 0;
+    for (int i = 0; i < 2; i++) {
+        char w[128] = {0};
+        CHECK(read(back[0], w, sizeof w) == sizeof w);
+        printf("sibling cwd: %s\n", w);
+        sub += strcmp(w, "/sub") == 0;
+        old += strcmp(w, "/old/etcdir") == 0;
+    }
+    CHECK(sub == 1 && old == 1);
+    for (int i = 0; i < 2; i++) waitpid(sib[i], 0, 0);
+    puts("cwd ok");
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     mkdir("/proc", 0755);
     mount("proc", "/proc", "proc", 0, 0);
     CHECK(run(pivot_test) == 0);
     CHECK(run(move_test) == 0);
+    CHECK(run(cwd_test) == 0);
     // The parent's namespace is untouched.
     CHECK(access("/a/b", F_OK) == -1 || strstr(points(), "/a") == 0);
     if (!fails) puts("TEST PASS pivot");
