@@ -1,0 +1,494 @@
+//! Core dumps: an ELF core file for a process killed by a signal whose
+//! default action dumps core, as Linux's binfmt_elf (default
+//! coredump_filter): register notes per thread, then the memory of
+//! anonymous and written private mappings (and the first page of mapped
+//! ELF files). Named by /proc/sys/kernel/core_pattern; limited by
+//! RLIMIT_CORE (no dump below one page).
+use super::ptrace::{Access, access_mm, regs_bytes};
+use super::{Task, current};
+use crate::errno::*;
+use crate::mm::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::sync::SpinLock;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+const PAGE: u64 = 4096;
+
+pub static PATTERN: SpinLock<String> = SpinLock::new(String::new());
+pub static USES_PID: AtomicBool = AtomicBool::new(false);
+
+/// core_pattern as read from /proc ("core" until set).
+pub fn pattern() -> String {
+    let p = PATTERN.lock();
+    if p.is_empty() {
+        "core".into()
+    } else {
+        p.clone()
+    }
+}
+
+pub fn set_pattern(b: &[u8]) -> KResult<usize> {
+    let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s.len() >= 128 {
+        return Err(EINVAL);
+    }
+    *PATTERN.lock() = s.into();
+    Ok(b.len())
+}
+
+/// The file name for this dump, or None for a pipe pattern (unsupported).
+fn core_name(sig: u32) -> Option<String> {
+    let pat = pattern();
+    if pat.starts_with('|') {
+        return None;
+    }
+    let t = current();
+    let p = &t.process;
+    let c = *p.cred.lock();
+    let mut out = String::new();
+    let mut has_pid = false;
+    let mut it = pat.chars();
+    while let Some(ch) = it.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        use core::fmt::Write;
+        let _ = match it.next() {
+            Some('%') => write!(out, "%"),
+            Some('p') => {
+                has_pid = true;
+                write!(out, "{}", crate::pidns::vnr(p.pid))
+            }
+            Some('P') => {
+                has_pid = true;
+                write!(out, "{}", p.pid)
+            }
+            Some('i') => write!(out, "{}", crate::pidns::vnr(t.tid)),
+            Some('I') => write!(out, "{}", t.tid),
+            Some('u') => write!(out, "{}", c.uid),
+            Some('g') => write!(out, "{}", c.gid),
+            Some('s') => write!(out, "{sig}"),
+            Some('t') => write!(out, "{}", crate::arch::time::realtime_ns() / 1_000_000_000),
+            Some('h') => {
+                let h = crate::ns::current().uts.names.lock().0.clone();
+                write!(out, "{}", String::from_utf8_lossy(&h))
+            }
+            Some('e') => write!(out, "{}", t.inner.lock().comm.replace('/', "!")),
+            Some('E') => write!(out, "{}", p.exe.lock().replace('/', "!")),
+            _ => Ok(()), // unknown specifiers are dropped
+        };
+    }
+    if USES_PID.load(Ordering::Relaxed) && !has_pid {
+        use core::fmt::Write;
+        let _ = write!(out, ".{}", crate::pidns::vnr(p.pid));
+    }
+    Some(out)
+}
+
+fn note(out: &mut Vec<u8>, ty: u32, desc: &[u8]) {
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(b"CORE\0\0\0\0");
+    out.extend_from_slice(desc);
+    out.resize((out.len() + 3) & !3, 0);
+}
+
+fn put(b: &mut [u8], off: usize, v: &[u8]) {
+    b[off..off + v.len()].copy_from_slice(v);
+}
+
+/// struct elf_prstatus (x86_64).
+fn prstatus(t: &Task, sig: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 336];
+    put(&mut b, 0, &(sig as i32).to_le_bytes());
+    put(&mut b, 12, &(sig as u16).to_le_bytes());
+    let (pend, mask) = {
+        let i = t.inner.lock();
+        (i.plain, i.sigmask)
+    };
+    put(&mut b, 16, &pend.to_le_bytes());
+    put(&mut b, 24, &mask.to_le_bytes());
+    let p = &t.process;
+    let vnr = crate::pidns::vnr;
+    put(&mut b, 32, &vnr(t.tid).to_le_bytes());
+    let ppid = p.parent.lock().upgrade().map_or(0, |q| q.pid);
+    put(&mut b, 36, &vnr(ppid).to_le_bytes());
+    put(
+        &mut b,
+        40,
+        &vnr(p.pgid.load(Ordering::Relaxed)).to_le_bytes(),
+    );
+    put(
+        &mut b,
+        44,
+        &vnr(p.sid.load(Ordering::Relaxed)).to_le_bytes(),
+    );
+    put(&mut b, 112, &regs_bytes(&super::ptrace::get_regs(t)));
+    put(&mut b, 328, &1i32.to_le_bytes()); // pr_fpvalid
+    b
+}
+
+/// struct elf_prpsinfo (x86_64).
+fn prpsinfo(t: &Task) -> Vec<u8> {
+    let mut b = vec![0u8; 136];
+    b[1] = b'R';
+    let p = &t.process;
+    let c = *p.cred.lock();
+    put(&mut b, 3, &[p.nice.load(Ordering::Relaxed) as i8 as u8]);
+    put(&mut b, 16, &c.uid.to_le_bytes());
+    put(&mut b, 20, &c.gid.to_le_bytes());
+    let vnr = crate::pidns::vnr;
+    put(&mut b, 24, &vnr(p.pid).to_le_bytes());
+    let ppid = p.parent.lock().upgrade().map_or(0, |q| q.pid);
+    put(&mut b, 28, &vnr(ppid).to_le_bytes());
+    put(
+        &mut b,
+        32,
+        &vnr(p.pgid.load(Ordering::Relaxed)).to_le_bytes(),
+    );
+    put(
+        &mut b,
+        36,
+        &vnr(p.sid.load(Ordering::Relaxed)).to_le_bytes(),
+    );
+    let comm = t.inner.lock().comm.clone();
+    let n = comm.len().min(15);
+    put(&mut b, 40, &comm.as_bytes()[..n]);
+    let mm = t.mm();
+    let (a, e) = {
+        let m = mm.inner.lock();
+        (m.arg_start, m.arg_end)
+    };
+    let mut args = vec![0u8; (e.saturating_sub(a) as usize).min(79)];
+    if !args.is_empty() && access_mm(&mm, a, &mut args, Access::Read).is_ok() {
+        for c in args.iter_mut() {
+            if *c == 0 {
+                *c = b' ';
+            }
+        }
+        let s = args.len();
+        put(&mut b, 56, &args[..s]);
+        // Trailing separator from the last argument's NUL.
+        if b[56 + s - 1] == b' ' {
+            b[56 + s - 1] = 0;
+        }
+    }
+    b
+}
+
+/// siginfo_t for the fatal signal.
+fn siginfo(sig: u32, fault: Option<super::signal::Fault>) -> Vec<u8> {
+    let mut b = vec![0u8; 128];
+    put(&mut b, 0, &(sig as i32).to_le_bytes());
+    if let Some(f) = fault.filter(|f| f.sig == sig) {
+        put(&mut b, 8, &f.code.to_le_bytes());
+        put(&mut b, 16, &f.addr.to_le_bytes());
+    }
+    b
+}
+
+/// What a mapping contributes to the dump.
+#[derive(Clone, Copy, PartialEq)]
+enum Fill {
+    /// Pages present in memory; holes read as zeros.
+    Present,
+    /// Every page, faulting file pages in.
+    All,
+    /// Only the first page (an ELF header).
+    Header,
+    None,
+    /// To be decided: All if written, else Header (if true) or None.
+    Unless(bool),
+}
+
+struct Seg {
+    start: u64,
+    end: u64,
+    prot: u32,
+    fill: Fill,
+}
+
+impl Seg {
+    fn filesz(&self) -> u64 {
+        match self.fill {
+            Fill::None | Fill::Unless(_) => 0,
+            Fill::Header => PAGE,
+            _ => self.end - self.start,
+        }
+    }
+}
+
+/// Write a core dump for the current process dying of `sig`; whether a
+/// core file was made (as Linux, even one cut short by RLIMIT_CORE).
+pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
+    let t = current();
+    let p = t.process.clone();
+    let limit = p.rlimits.lock()[4].0;
+    if limit < PAGE || !p.dumpable.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(name) = core_name(sig) else {
+        return false;
+    };
+    // Registers of every thread (the others are off the CPU), then stop them.
+    let mut threads: Vec<Arc<Task>> = p.threads.lock().clone();
+    if let Some(i) = threads.iter().position(|x| x.tid == t.tid) {
+        let me = threads.remove(i);
+        threads.insert(0, me);
+    }
+    t.fpu_state().save();
+    let mut notes = Vec::new();
+    for (i, th) in threads.iter().enumerate() {
+        note(&mut notes, 1, &prstatus(th, sig)); // NT_PRSTATUS
+        if i == 0 {
+            note(&mut notes, 3, &prpsinfo(th)); // NT_PRPSINFO
+            note(&mut notes, 0x5349_4749, &siginfo(sig, fault)); // NT_SIGINFO
+            let mm = th.mm();
+            let auxv = mm.inner.lock().auxv.clone();
+            note(&mut notes, 6, &auxv); // NT_AUXV
+            note(&mut notes, 0x4649_4c45, &nt_file(&mm)); // NT_FILE
+        }
+        note(&mut notes, 2, &th.fpu_state().0); // NT_FPREGSET
+    }
+    super::exit::kill_others();
+
+    let mm = t.mm();
+    let mut segs: Vec<Seg> = {
+        let m = mm.inner.lock();
+        m.vmas
+            .values()
+            .map(|v| {
+                let fill = if v.prot & PROT_READ == 0 {
+                    Fill::None
+                } else if v.file.is_none() {
+                    Fill::Present
+                } else if v.shared() && v.file.as_ref().is_some_and(|f| f.stat().nlink == 0) {
+                    // Shared anonymous memory (an unlinked backing file:
+                    // MAP_SHARED|MAP_ANONYMOUS, memfd, SysV shm), as Linux's
+                    // vma_dump_size; read through its file.
+                    Fill::All
+                } else if v.shared() {
+                    Fill::None
+                } else if v.prot & PROT_WRITE != 0 {
+                    Fill::All
+                } else {
+                    Fill::Unless(v.offset == 0)
+                };
+                Seg {
+                    start: v.start,
+                    end: v.end,
+                    prot: v.prot,
+                    fill,
+                }
+            })
+            .collect()
+    };
+    // A read-only private file mapping written before (RELRO) is dumped
+    // whole, as Linux does one with anonymous pages.
+    for s in segs.iter_mut() {
+        if let Fill::Unless(header) = s.fill {
+            s.fill = if written(&mm, s.start, s.end) {
+                Fill::All
+            } else if header {
+                Fill::Header
+            } else {
+                Fill::None
+            };
+        }
+    }
+    let phnum = 1 + segs.len();
+    let notes_off = 64 + 56 * phnum as u64;
+    let mut off = (notes_off + notes.len() as u64 + PAGE - 1) & !(PAGE - 1);
+    let mut head = Vec::with_capacity(notes_off as usize);
+    // ELF header.
+    head.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    head.extend_from_slice(&4u16.to_le_bytes()); // ET_CORE
+    head.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.extend_from_slice(&0u64.to_le_bytes()); // entry
+    head.extend_from_slice(&64u64.to_le_bytes()); // phoff
+    head.extend_from_slice(&0u64.to_le_bytes()); // shoff
+    head.extend_from_slice(&0u32.to_le_bytes()); // flags
+    for v in [64u16, 56, phnum as u16, 0, 0, 0] {
+        head.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut ph = |ty: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64, align: u64| {
+        head.extend_from_slice(&ty.to_le_bytes());
+        head.extend_from_slice(&flags.to_le_bytes());
+        for v in [off, va, 0, filesz, memsz, align] {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    ph(4, 0, notes_off, 0, notes.len() as u64, 0, 0); // PT_NOTE
+    for s in &segs {
+        let flags = ((s.prot & PROT_READ != 0) as u32 * 4)
+            | ((s.prot & PROT_WRITE != 0) as u32 * 2)
+            | (s.prot & PROT_EXEC != 0) as u32;
+        ph(1, flags, off, s.start, s.filesz(), s.end - s.start, PAGE);
+        off += s.filesz();
+    }
+    let total = off;
+
+    let Some(f) = create(&name) else {
+        return false;
+    };
+    let mut w = Writer {
+        f,
+        limit,
+        written: 0,
+        ok: true,
+        cut: false,
+    };
+    w.at(0, &head);
+    w.at(notes_off, &notes);
+    let mut off = (notes_off + notes.len() as u64 + PAGE - 1) & !(PAGE - 1);
+    let mut page = vec![0u8; PAGE as usize];
+    for s in &segs {
+        let n = s.filesz();
+        if !w.ok || w.cut {
+            break;
+        }
+        if s.fill == Fill::Present {
+            // Only the pages present; holes are skipped (not charged).
+            let mut pages = Vec::new();
+            {
+                let m = mm.inner.lock();
+                crate::mm::paging::for_each_present(m.root, s.start, s.end, &mut |va, e| {
+                    pages.push((va, *e & crate::mm::paging::ADDR_MASK));
+                });
+            }
+            for (va, pa) in pages {
+                if !w.ok || w.cut {
+                    break;
+                }
+                // The other threads are gone and this one is here: the
+                // frames stay mapped.
+                let src = crate::phys_to_virt(pa);
+                unsafe { core::ptr::copy_nonoverlapping(src, page.as_mut_ptr(), PAGE as usize) };
+                w.at(off + (va - s.start), &page);
+            }
+        } else {
+            let mut a = s.start;
+            while a < s.start + n && w.ok && !w.cut {
+                if access_mm(&mm, a, &mut page, Access::ForceRead).is_ok_and(|n| n == PAGE as usize)
+                {
+                    w.at(off + (a - s.start), &page);
+                }
+                a += PAGE;
+            }
+        }
+        off += n;
+    }
+    // Holes at the end still count: size the file (unless cut short).
+    if w.ok && !w.cut {
+        let _ = w.f.node.truncate(total);
+    }
+    true
+}
+
+/// Whether a private file mapping has a page of its own (copied on write).
+fn written(mm: &crate::mm::vm::Mm, start: u64, end: u64) -> bool {
+    let mut a = start;
+    while a < end {
+        let (frame, file, idx) = {
+            let m = mm.inner.lock();
+            let Some(v) = m.find(a) else { return false };
+            let idx = (v.offset + (a - v.start)) / PAGE;
+            let frame = crate::mm::paging::translate(m.root, a);
+            (frame, v.file.clone(), idx)
+        };
+        if let (Some(pa), Some(f)) = (frame, file) {
+            if f.get_page(idx) != Ok(pa) {
+                return true;
+            }
+        }
+        a += PAGE;
+    }
+    false
+}
+
+/// NT_FILE: the file-backed mappings.
+fn nt_file(mm: &crate::mm::vm::Mm) -> Vec<u8> {
+    let m = mm.inner.lock();
+    let files: Vec<_> = m.vmas.values().filter(|v| v.file.is_some()).collect();
+    let mut b = Vec::new();
+    b.extend_from_slice(&(files.len() as u64).to_le_bytes());
+    b.extend_from_slice(&PAGE.to_le_bytes());
+    for v in &files {
+        for x in [v.start, v.end, v.offset / PAGE] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    for v in &files {
+        b.extend_from_slice(v.name.as_bytes());
+        b.push(0);
+    }
+    b
+}
+
+/// As Linux: remove an old file of that name, then create it afresh
+/// (O_EXCL, no symlinks), 0600; it must be a regular file we own.
+fn create(name: &str) -> Option<Arc<crate::fd::File>> {
+    use crate::fd::*;
+    use crate::syscall::fs::{self as sfs, AT_FDCWD};
+    if let Ok((dir, _, n)) = sfs::lookup_parent_at(AT_FDCWD, name) {
+        if let Ok(c) = dir.lookup(&n) {
+            if crate::fs::perm::may_delete(&*dir, &*c).is_ok() {
+                let _ = dir.unlink(&n, false);
+            }
+        }
+    }
+    let f = sfs::open_node(
+        AT_FDCWD,
+        name,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+        0o600,
+    )
+    .ok()?;
+    let st = f.node.stat();
+    let fsuid = current().process.cred.lock().fsuid;
+    (st.mode & 0o170000 == 0o100000 && st.nlink == 1 && st.uid == fsuid).then_some(f)
+}
+
+/// RLIMIT_CORE charges the bytes written, not file offsets (holes are
+/// free), as Linux's dump_emit.
+struct Writer {
+    f: Arc<crate::fd::File>,
+    limit: u64,
+    written: u64,
+    /// No write error.
+    ok: bool,
+    /// RLIMIT_CORE reached: the rest is left out.
+    cut: bool,
+}
+
+impl Writer {
+    fn at(&mut self, off: u64, b: &[u8]) {
+        if !self.ok || self.cut {
+            return;
+        }
+        // Whole or not at all: a chunk past the budget ends the dump.
+        if self.written + b.len() as u64 > self.limit {
+            self.cut = true;
+            return;
+        }
+        let n = b.len();
+        let mut done = 0;
+        while done < n {
+            match self.f.node.write_at(off + done as u64, &b[done..n], false) {
+                Ok(0) | Err(_) => {
+                    self.ok = false;
+                    return;
+                }
+                Ok(k) => done += k,
+            }
+        }
+        self.written += n as u64;
+    }
+}

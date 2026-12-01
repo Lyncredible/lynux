@@ -104,8 +104,11 @@ impl TmpNode {
     }
 
     /// An unlinked regular file (backing for shared anonymous memory, memfd).
+    /// Its link count is 0, as Linux's shmem_file_setup.
     pub fn new_anon_file() -> Arc<TmpNode> {
-        TmpNode::new(1, Kind::File, 0o600, 0, Weak::new())
+        let n = TmpNode::new(1, Kind::File, 0o600, 0, Weak::new());
+        n.meta.lock().nlink = 0;
+        n
     }
 
     fn arc(&self) -> Arc<TmpNode> {
