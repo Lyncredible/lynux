@@ -43,6 +43,9 @@ cmd:htop
 cmd:lscpu
 cmd:lsblk
 cmd:blkid
+cmd:ipcs
+cmd:ipcmk
+cmd:ipcrm
 cmd:sqlite3
 cmd:perl
 tree:/usr/share/perl
@@ -70,9 +73,11 @@ cmd:taskset
 cmd:ionice
 cmd:unshare
 cmd:nsenter
+cmd:lsns
 cmd:ip
 cmd:ping
 cmd:ss
+cmd:nstat
 cmd:prlimit
 cmd:xxd
 tree:/usr/share/terminfo

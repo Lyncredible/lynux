@@ -24,8 +24,12 @@ def register(test):
     test("ping", "init=/tests/ping", ["TEST PASS ping"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("netlink", "init=/tests/netlink", ["TEST PASS netlink"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procnet", "init=/tests/procnet", ["TEST PASS procnet"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("netstat", "init=/tests/netstat", ["TEST PASS netstat"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("sysvipc", "init=/tests/sysvipc", ["shm ok", "sem ok", "msg ok", "TEST PASS sysvipc"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("timens", "init=/tests/timens", ["offsets ok", "child ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cgroup", "init=/tests/cgroup", ["membership ok", "pids ok", "limits ok", "cpu ok", "TEST PASS cgroup"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("siginfo", "init=/tests/siginfo", ["sender ok", "queue ok", "wait ok", "sigqueueinfo ok", "limit ok", "TEST PASS siginfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("coredump", "init=/tests/coredump", ["core ok", "limits ok", "TEST PASS coredump"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("xsave", "init=/tests/xsave", ["switch ok", "signal ok", "ptrace ok", "TEST PASS xsave"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("altstack", "init=/tests/altstack", ["fits ok", "overflow ok", "TEST PASS altstack"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -74,11 +78,12 @@ def register(test):
     test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "served-ok", "py6 v6 ::1", "ping ok", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
     test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "tail ok", "tar ok", "pidfd ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)
     test("users", "init=/bin/sh -- /tests/users.sh", ["dac ok", "git ok", "cc ok", "python ok", "TEST PASS users"], initrd=X, needs=X, timeout=180)
-    test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
+    test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "timens ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
     test("tools", "init=/bin/sh -- /tests/tools.sh", ["files ok", "kernel ok", "procs ok", "net ok", "TEST PASS tools"], initrd=X, needs=X, timeout=120)
     test("sysfs", "init=/bin/sh -- /tests/sysfs.sh", ["cpu ok", "block ok", "TEST PASS sysfs"], initrd=X, needs=X, timeout=120, disks=[(64, "mkfs.ext3 -q -F $IMG", None)])
     # Skipped where the host has no gdb to put in the rootfs.
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
+    test("ipc", "init=/bin/sh -- /tests/ipc.sh", ["ipcs ok", "ipcrm ok", "python shm ok", "TEST PASS ipc"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"
@@ -108,8 +113,21 @@ def register(test):
         " && printf 'jo\\njw -b %s %s\\njc\\n' $b $d/n | debugfs -w -f - $IMG && rm -rf $d"
         " && dumpe2fs -h $IMG | grep -q needs_recovery", size=64)
     ext("ext3-mkfs", "mkfs", None)
-    ext("ext4-ro", "ext4ro", POP + " && mkfs.ext4 -q -F -O ^64bit,^metadata_csum -d $d $IMG && rm -rf $d",
-        ty="ext4")
+    ext("ext4-ro", "ext4ro", POP + " && mkfs.ext4 -q -F -O bigalloc -d $d $IMG && rm -rf $d", ty="ext4")
+    # ext4 read-write: default features (extents, 64bit, flex_bg, metadata_csum).
+    E4 = FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA
+    ext("ext4", "basic", "mkfs.ext4 -q -F $IMG", ty="ext4", boots=2, check=E4)
+    ext("ext4-1k", "basic", "mkfs.ext4 -q -F -b 1024 $IMG", ty="ext4", boots=2, check=E4)
+    ext("ext4-edge", "ext4edge",
+        "mkfs.ext4 -q -F $IMG && d=$(mktemp -d) && head -c 4096 /dev/zero | tr '\\0' A > $d/a"
+        " && debugfs -w -R \"write $d/a pre\" $IMG && debugfs -w -R 'fallocate /pre 1 1' $IMG && rm -rf $d",
+        size=64, ty="ext4", boots=2,
+        check=FSCK + " && ! debugfs -R 'ex /pre' $IMG 2>/dev/null | grep -q Uninit")
+    # I/O errors injected mid-operation leave the image inconsistent: no fsck.
+    ext("ext4-fail", "ext4fail", "mkfs.ext4 -q -F $IMG", size=16, ty="ext4", check="true")
+    ext("ext4-host", "host", POP + " && mkfs.ext4 -q -F -d $d $IMG" + HX + " && rm -rf $d", ty="ext4",
+        check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
+        " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux")
 
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
@@ -125,4 +143,4 @@ def register(test):
     test("fullscreen", "init=/bin/sh -- /tests/fullscreen.sh", ["vim ok", "nano ok", "less ok", "htop ok", "TEST PASS fullscreen"],
          initrd=X, needs=X, timeout=120)
     test("devflow", "init=/bin/sh -- /tests/devflow.sh", ["git+make ok", "python unittest ok", "TEST PASS devflow"],
-         initrd=X, needs=X, timeout=240, disks=[(256, "mkfs.ext3 -q -F $IMG", FSCK)])
+         initrd=X, needs=X, timeout=240, disks=[(256, "mkfs.ext4 -q -F $IMG", FSCK)])

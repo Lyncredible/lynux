@@ -139,7 +139,7 @@ fn timeout(op: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
         if realtime {
             now + t.saturating_sub(crate::arch::time::realtime_ns())
         } else {
-            t
+            crate::ns::clock_from_ns(1, t)
         }
     } else {
         now + t

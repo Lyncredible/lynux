@@ -102,7 +102,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
     };
     let t = current();
     // Consumes the timer notification too, even when `info` is NULL.
-    let take = || -> Option<(u32, Option<crate::task::itimer::TimerInfo>)> {
+    let take = || -> Option<(u32, Option<crate::task::signal::Info>)> {
         let mut i = t.inner.lock();
         let mut s = t.process.sig.lock();
         let avail = (i.pending | s.shared_pending) & want;
@@ -200,7 +200,58 @@ pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
         return Err(EPERM);
     }
     if sig != 0 && !crate::task::signal::init_drops(&t.process, sig) {
-        send_thread(&t, sig);
+        let s = crate::task::signal::sender(&t.process, crate::task::signal::SI_TKILL);
+        crate::task::signal::send_thread_info(&t, sig, Some(s))?;
+    }
+    Ok(0)
+}
+
+/// rt_sigqueueinfo / rt_tgsigqueueinfo (`tid` Some): queue `sig` with the
+/// caller's siginfo (si_code, si_pid, si_uid, si_value). Only kernel-like
+/// codes (>= 0, SI_TKILL) are refused, and only toward others (as Linux).
+pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KResult<u64> {
+    use crate::task::signal::{SI_TKILL, Sender, init_drops, send_process_info, send_thread_info};
+    let b: [u8; 32] = uaccess::read(uinfo)?;
+    let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let info = Sender {
+        code: w(8) as i32,
+        pid: w(16),
+        uid: w(20),
+        value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+    };
+    if sig > 64 {
+        return Err(EINVAL);
+    }
+    let me = current_arc();
+    let (proc_, thread) = match tid {
+        Some(tid) => {
+            let t = crate::pidns::find_task(tid as u32).ok_or(ESRCH)?;
+            if tgid <= 0 || tid <= 0 {
+                return Err(EINVAL);
+            }
+            if crate::pidns::vnr(t.pid()) != tgid as u32 {
+                return Err(ESRCH);
+            }
+            (t.process.clone(), Some(t))
+        }
+        None => (crate::pidns::find_process(tgid as u32).ok_or(ESRCH)?, None),
+    };
+    let to_self = match &thread {
+        Some(t) => alloc::sync::Arc::ptr_eq(t, &me),
+        None => alloc::sync::Arc::ptr_eq(&proc_, &me.process),
+    };
+    if (info.code >= 0 || info.code == SI_TKILL) && !to_self {
+        return Err(EPERM);
+    }
+    if !crate::task::cred::may_signal(&me.process, &proc_, sig) {
+        return Err(EPERM);
+    }
+    if sig == 0 || init_drops(&proc_, sig) {
+        return Ok(0);
+    }
+    match thread {
+        Some(t) => send_thread_info(&t, sig, Some(info))?,
+        None => send_process_info(&proc_, sig, Some(info))?,
     }
     Ok(0)
 }

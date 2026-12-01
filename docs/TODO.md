@@ -40,7 +40,9 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 24 | [Everyday tools: dmesg, vmstat, archivers](tasks/24-tools.md) | [~] |
 | 25 | [Minimal sysfs (lscpu, lsblk)](tasks/25-sysfs.md) | [~] |
 | 26 | [Debugging: gdb](tasks/26-debugging.md) | [x] |
+| 27 | [System V IPC](tasks/27-sysvipc.md) | [x] |
 
 | 28 | [Core dumps](tasks/28-coredump.md) | [x] |
 | 29 | [XSAVE state (AVX)](tasks/29-xsave.md) | [x] |
 | 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |
+| 32 | [Queued signals with siginfo](tasks/32-siginfo.md) | [x] |
