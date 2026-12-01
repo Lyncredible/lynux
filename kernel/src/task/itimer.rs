@@ -1,7 +1,7 @@
 //! ITIMER_REAL / alarm and POSIX timers (timer_create): deadlines checked by
 //! the timer tick, delivering a signal to the process or one thread.
 //!
-//! A POSIX timer expiry queues a `TimerNote` in its target's pending set
+//! A POSIX timer expiry queues a `Note` in its target's pending set
 //! (signal::send_timer), where dequeue consumes it (`consumed`). A timer has
 //! at most one notification queued; expirations meanwhile count as overruns.
 use super::{Process, Task};
@@ -162,14 +162,14 @@ pub fn exec(p: &Process) {
 
 /// A queued notification of timer `id` was dequeued: returns siginfo details
 /// and records its overrun for timer_getoverrun.
-pub fn consumed(p: &Process, n: super::signal::TimerNote) -> TimerInfo {
+pub fn consumed(p: &Process, id: i32, value: u64) -> TimerInfo {
     let mut st = STATE.lock();
-    let overrun = st.timers.get_mut(&(p.pid, n.id)).map_or(0, |x| {
+    let overrun = st.timers.get_mut(&(p.pid, id)).map_or(0, |x| {
         x.queued = false;
         x.last_overrun = core::mem::take(&mut x.overrun);
         x.last_overrun
     });
-    (n.id, overrun, n.value)
+    (id, overrun, value)
 }
 
 /// A notification of timer `id` was discarded or flushed unconsumed.
@@ -183,7 +183,7 @@ pub fn unqueue(p: &Process, id: i32) {
 pub fn tick(now: u64) {
     enum Fire {
         Alarm(Arc<Process>, u32),
-        Timer(Arc<Process>, Option<Arc<Task>>, super::signal::TimerNote),
+        Timer(Arc<Process>, Option<Arc<Task>>, super::signal::Note, i32),
     }
     let mut fire = Vec::new();
     {
@@ -232,21 +232,23 @@ pub fn tick(now: u64) {
             // Tentatively queued; undone below if delivery queues nothing.
             x.queued = true;
             x.overrun = missed as u32;
-            let note = super::signal::TimerNote {
+            let note = super::signal::Note {
                 signo: x.signo,
-                id: k.1,
-                value: x.value,
+                kind: super::signal::NoteKind::Timer {
+                    id: k.1,
+                    value: x.value,
+                },
             };
-            fire.push(Fire::Timer(p, thread, note));
+            fire.push(Fire::Timer(p, thread, note, k.1));
             true
         });
     }
     for f in fire {
         match f {
             Fire::Alarm(p, sig) => super::signal::send_process(&p, sig),
-            Fire::Timer(p, t, note) => {
+            Fire::Timer(p, t, note, id) => {
                 if !super::signal::send_timer(&p, t.as_ref(), note) {
-                    unqueue(&p, note.id);
+                    unqueue(&p, id);
                 }
             }
         }

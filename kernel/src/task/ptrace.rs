@@ -45,6 +45,7 @@ pub struct St {
     pub si_signo: u32,
     pub si_code: i32,
     pub si_addr: u64,
+    pub si_value: u64,
     /// PTRACE_GET_SYSCALL_INFO op: 1 at syscall entry, 2 at exit, else 0.
     pub sys_op: u8,
     /// Exit status not yet collected by the tracer (non-child tracees).
@@ -89,6 +90,7 @@ impl PtraceTask {
                 si_signo: 0,
                 si_code: 0,
                 si_addr: 0,
+                si_value: 0,
                 sys_op: 0,
                 exit: None,
                 start_stop: false,
@@ -124,6 +126,8 @@ struct Info {
     signo: u32,
     code: i32,
     addr: u64,
+    /// si_value (sigqueue, timers).
+    value: u64,
     sys_op: u8,
 }
 
@@ -166,6 +170,7 @@ fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
         s.si_signo = signo;
         s.si_code = info.code;
         s.si_addr = info.addr;
+        s.si_value = info.value;
         s.sys_op = info.sys_op;
         tr
     };
@@ -242,14 +247,26 @@ pub fn tracing_syscalls() -> bool {
 }
 
 /// Signal-delivery-stop: returns the signal to deliver instead (0: none).
-pub fn signal_stop(tf: &mut TrapFrame, sig: u32, fault: Option<signal::Fault>) -> u32 {
+pub fn signal_stop(
+    tf: &mut TrapFrame,
+    sig: u32,
+    queued: Option<signal::Info>,
+    fault: Option<signal::Fault>,
+) -> u32 {
     if !traced(current()) {
         return sig;
     }
-    let i = Info {
+    let mut i = Info {
         addr: fault.map_or(0, |f| f.addr),
         ..info(sig, fault.map_or(0, |f| f.code))
     };
+    if let (None, Some(q)) = (fault, queued) {
+        // si_pid/si_uid (or si_tid/si_overrun) share si_addr's 8 bytes.
+        let (code, a, b, value) = signal::info_fields(q);
+        i.code = code;
+        i.addr = a as u64 | (b as u64) << 32;
+        i.value = value;
+    }
     match stop(tf, ((sig as i32) << 8) | 0x7f, i, false) {
         Resume::Cont(s) => s,
         Resume::Listen => 0,
@@ -585,7 +602,9 @@ fn siginfo(t: &Task) -> [u8; 128] {
     b[0..4].copy_from_slice(&(s.si_signo as i32).to_le_bytes());
     b[8..12].copy_from_slice(&s.si_code.to_le_bytes());
     b[16..24].copy_from_slice(&s.si_addr.to_le_bytes());
-    if s.si_signo == SIGCHLD {
+    b[24..32].copy_from_slice(&s.si_value.to_le_bytes());
+    // A kernel SIGCHLD (no queued sender details).
+    if s.si_signo == SIGCHLD && s.si_code == 0 && s.si_addr == 0 {
         if let Some((code, pid, status)) = signal::sigchld_info(&t.process) {
             b[8..12].copy_from_slice(&code.to_le_bytes());
             b[16..20].copy_from_slice(&pid.to_le_bytes());
