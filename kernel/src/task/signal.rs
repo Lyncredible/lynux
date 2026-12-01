@@ -377,16 +377,16 @@ fn queue(
     notes: &mut alloc::vec::Vec<Note>,
     sig: u32,
     info: Option<Sender>,
+    max: u64,
 ) -> KResult<bool> {
     if coalesces(*bits, sig) {
         return Ok(false);
     }
-    // The sender's RLIMIT_SIGPENDING (per queue here, per user on Linux);
-    // standard signals from kill/tgkill ignore it. Past it, a real-time
-    // signal fails unless from kill (then queued without details).
-    let room = |s: &Sender| {
-        (sig < 32 && s.code >= 0) || (notes.len() as u64) < current().process.rlimits.lock()[11].0
-    };
+    // `max`: the recipient's RLIMIT_SIGPENDING (counted per queue here, per
+    // user on Linux); standard signals from kill/tgkill ignore it. Past it,
+    // a real-time signal fails unless from kill (then queued without
+    // details).
+    let room = |s: &Sender| (sig < 32 && s.code >= 0) || (notes.len() as u64) < max;
     match info {
         Some(s) if room(&s) => notes.push(Note {
             signo: sig,
@@ -411,11 +411,19 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KR
     if ignored(p, sig) && !blocked_anywhere(p, sig) {
         return Ok(());
     }
+    let max = p.rlimits.lock()[11].0;
     {
         let mut s = p.sig.lock();
         let s = &mut *s;
         let n = &mut s.shared_notes;
-        if !queue(&mut s.shared_pending, &mut s.shared_plain, n, sig, info)? {
+        if !queue(
+            &mut s.shared_pending,
+            &mut s.shared_plain,
+            n,
+            sig,
+            info,
+            max,
+        )? {
             return Ok(());
         }
     }
@@ -439,10 +447,11 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
     if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
         return Ok(());
     }
+    let max = t.process.rlimits.lock()[11].0;
     {
         let mut i = t.inner.lock();
         let i = &mut *i;
-        if !queue(&mut i.pending, &mut i.plain, &mut i.notes, sig, info)? {
+        if !queue(&mut i.pending, &mut i.plain, &mut i.notes, sig, info, max)? {
             return Ok(());
         }
     }

@@ -10,7 +10,7 @@ and real-time signals queue as on Linux.
 - [x] rt_sigqueueinfo / rt_tgsigqueueinfo (sigqueue, pthread_sigqueue):
   the caller's si_code/pid/uid/value kept; codes >= 0 and SI_TKILL only
   toward oneself (EPERM).
-- [x] RLIMIT_SIGPENDING (per queue): past it, sigqueue fails with EAGAIN;
+- [x] The recipient's RLIMIT_SIGPENDING (per queue): past it, sigqueue fails with EAGAIN;
   kill still delivers without details.
 - [x] The details in signal frames, sigwaitinfo/sigtimedwait, signalfd
   (ssi_pid, ssi_uid, ssi_int/ptr) and PTRACE_GETSIGINFO.

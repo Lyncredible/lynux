@@ -166,6 +166,33 @@ int main(void) {
     CHECK(sigwaitinfo(&all, &si) == SIGRTMIN + 1);
     struct timespec z = {0, 0};
     CHECK(sigtimedwait(&all, &si, &z) == -1 && errno == EAGAIN);
+    // The recipient's limit counts, not the sender's (ours is 2, queue empty).
+    int ready[2], go[2], ws;
+    CHECK(pipe(ready) == 0 && pipe(go) == 0);
+    c = fork();
+    if (c == 0) {
+        // Receiver: limit 0, the signal blocked (inherited mask).
+        struct rlimit z0 = {0, 0};
+        setrlimit(RLIMIT_SIGPENDING, &z0);
+        write(ready[1], "r", 1);
+        char x;
+        read(go[0], &x, 1);
+        _exit(0);
+    }
+    char x;
+    CHECK(read(ready[0], &x, 1) == 1);
+    CHECK(sigqueue(c, SIGRTMIN, (union sigval){1}) == -1 && errno == EAGAIN);
+    CHECK(write(go[1], "g", 1) == 1);
+    waitpid(c, 0, 0);
+    c = fork();
+    if (c == 0) {
+        // Sender with limit 0 to a parent with room.
+        struct rlimit z0 = {0, 0};
+        setrlimit(RLIMIT_SIGPENDING, &z0);
+        _exit(sigqueue(getppid(), SIGRTMIN, (union sigval){9}) == 0 ? 0 : 1);
+    }
+    CHECK(waitpid(c, &ws, 0) == c && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    CHECK(sigwaitinfo(&all, &si) == SIGRTMIN && si.si_value.sival_int == 9 && si.si_pid == c);
     puts("limit ok");
 
     if (!fails) puts("TEST PASS siginfo");
