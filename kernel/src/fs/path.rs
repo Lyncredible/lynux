@@ -629,19 +629,23 @@ fn contexts(ns: &Arc<MntNs>) -> Vec<Arc<SpinLock<crate::task::FsCtx>>> {
 
 /// Re-express every root and cwd path in `ns` through `map` (absolute
 /// paths); `fix` may also replace the nodes (pivot_root).
+/// Mount targets moved (`map`: old namespace path to new): update every
+/// fs context in `ns`. `fix` then swaps root/cwd nodes (pivot_root) and
+/// says whether it replaced the cwd; otherwise the cwd's path is recomputed
+/// against the root the context ends up with.
 fn rebase(
     ns: &Arc<MntNs>,
     map: &dyn Fn(&str) -> Option<String>,
-    fix: &dyn Fn(&mut crate::task::FsCtx),
+    fix: &dyn Fn(&mut crate::task::FsCtx) -> bool,
 ) {
     for f in contexts(ns) {
         let mut c = f.lock();
         let cwd_abs = abs_path(&c.root_path, &c.cwd.path);
-        let root = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
         let cwd = map(&cwd_abs).unwrap_or(cwd_abs);
-        c.cwd.path = beneath(&cwd, &root).unwrap_or_else(|| "/".into());
-        c.root_path = root;
-        fix(&mut c);
+        c.root_path = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
+        if !fix(&mut c) {
+            c.cwd.path = beneath(&cwd, &c.root_path).unwrap_or_else(|| "/".into());
+        }
     }
 }
 
@@ -683,7 +687,7 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
     rebase(
         &ns,
         &|p| beneath(p, &from).map(|r| abs_path(&to, &r)),
-        &|_| {},
+        &|_| false,
     );
     Ok(())
 }
@@ -780,7 +784,9 @@ pub fn pivot_root(
                     node: nr.clone(),
                     path: "/".into(),
                 };
+                return true;
             }
+            false
         },
     );
     Ok(())
