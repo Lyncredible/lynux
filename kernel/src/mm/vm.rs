@@ -351,6 +351,7 @@ impl MmInner {
                     paging::map(root, page, old, (e & !(paging::ADDR_MASK | COW)) | W);
                 } else {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
+                    crate::oom::charged();
                     copy_page(n, old);
                     paging::map(root, page, n, (e & !(paging::ADDR_MASK | COW)) | W);
                     frame::decref(old);
@@ -369,6 +370,7 @@ impl MmInner {
                     paging::map(root, page, fp, v.pte_flags(writable));
                 } else if write {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
+                    crate::oom::charged();
                     copy_page(n, fp);
                     paging::map(root, page, n, v.pte_flags(true));
                 } else {
@@ -379,6 +381,7 @@ impl MmInner {
             }
             None => {
                 let n = frame::alloc_user().ok_or(ENOMEM)?;
+                crate::oom::charged();
                 if !paging::map(root, page, n, v.pte_flags(writable)) {
                     frame::decref(n);
                     return Err(ENOMEM);

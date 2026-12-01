@@ -181,6 +181,61 @@ static void memcg_tests(void) {
     printf("memcg ok\n");
 }
 
+// Pages the kernel populates count too: MAP_POPULATE, mlock, a read()
+// into untouched memory; and a limited group is checked on its own
+// allocations even while an unlimited process faults all the time.
+static void hog(int how) {
+    long len = 128L << 20;
+    int pop = how == 0 ? MAP_POPULATE : 0;
+    char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | pop, -1, 0);
+    if (p == MAP_FAILED) _exit(2);
+    if (how == 1 && mlock(p, len)) _exit(3);
+    if (how == 2) {
+        int z = open("/dev/zero", O_RDONLY);
+        for (long o = 0; o < len;) {
+            long n = read(z, p + o, len - o);
+            if (n <= 0) _exit(4);
+            o += n;
+        }
+    }
+    if (how == 3) touch(128);
+    _exit(0);
+}
+
+static void populate_tests(void) {
+    CHECK(mkdir(CG "/oomp", 0755) == 0);
+    CHECK(put(CG "/oomp/memory.max", "32M") == 0);
+    // An unlimited process faulting pages in constantly.
+    pid_t busy = fork();
+    if (busy == 0) {
+        for (;;) {
+            char *p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            for (int i = 0; i < 1 << 20; i += 4096) p[i] = 1;
+            munmap(p, 1 << 20);
+        }
+    }
+    for (int how = 0; how < 4; how++) {
+        long before = field(CG "/oomp/memory.events", "oom_kill");
+        pid_t c = fork();
+        if (c == 0) {
+            join(CG "/oomp/cgroup.procs");
+            hog(how);
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        // A read() past the limit: Linux fails the copy (exit 4), Lynux
+        // (checking in batches) kills; either way it does not get 128M.
+        if (how == 2 && WIFEXITED(st) && WEXITSTATUS(st) == 4) continue;
+        if (!WIFSIGNALED(st)) printf("hog %d: status %#x\n", how, st);
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+        CHECK(field(CG "/oomp/memory.events", "oom_kill") > before);
+    }
+    kill(busy, SIGKILL);
+    waitpid(busy, 0, 0);
+    CHECK(rmdir(CG "/oomp") == 0);
+    printf("populate ok\n");
+}
+
 static void global_tests(void) {
     long before = field("/proc/vmstat", "oom_kill");
     pid_t hog = fork();
@@ -211,6 +266,7 @@ int main(void) {
     comm[strcspn(comm, "\n")] = 0;
     adj_tests();
     memcg_tests();
+    populate_tests();
     global_tests();
     if (fails) return 1;
     printf("TEST PASS oom\n");

@@ -79,6 +79,9 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// A limited cgroup crossed a charge batch: check memory.max before
+    /// returning to user mode.
+    pub oom_check: AtomicBool,
     /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority, per
     /// thread. The scheduler itself is round-robin; these are bookkeeping.
     pub sched: SpinLock<(u32, u32)>,
@@ -372,6 +375,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),
         ptrace: ptrace::PtraceTask::new(),

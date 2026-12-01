@@ -128,19 +128,28 @@ fn run(cands: Vec<Arc<Process>>, total: u64, memcg: Option<&Arc<Cgroup>>) {
     }
 }
 
-/// User faults since the last memory.max check.
-static FAULTS: AtomicU64 = AtomicU64::new(0);
+/// A user page was allocated for the current process (any path: a fault,
+/// MAP_POPULATE, mlock, a kernel copy to user memory). Called under the mm
+/// lock, so it only notes that a check is due.
+pub fn charged() {
+    if !task::has_current() {
+        return;
+    }
+    let t = task::current();
+    let cg = t.process.cgroup.lock().clone();
+    if cg.charge_page() {
+        t.oom_check.store(true, Relaxed);
+    }
+}
 
-/// After a user fault: every 16 faults in a cgroup with a memory.max,
-/// enforce it (measuring usage walks page tables, so not every page).
-pub fn after_fault() {
-    if !FAULTS.fetch_add(1, Relaxed).is_multiple_of(16) {
+/// On the way back to user mode: enforce memory.max if a batch completed
+/// (measuring usage walks page tables, so not after every page).
+pub fn check_pending() {
+    let t = task::current();
+    if !t.oom_check.swap(false, Relaxed) {
         return;
     }
-    let cg = task::current().process.cgroup.lock().clone();
-    if !cg.mem_limited() {
-        return;
-    }
+    let cg = t.process.cgroup.lock().clone();
     if let Some(over) = cg.over_mem_max() {
         memcg(&over);
     }

@@ -43,6 +43,9 @@ pub struct Cgroup {
     mem: [AtomicU64; 4], // max, high, low, min
     /// memory.events: max, oom, oom_kill (this cgroup and below).
     mem_events: [AtomicU64; 3],
+    /// User pages allocated here or below since creation (when limited):
+    /// memory.max is checked every CHARGE_BATCH of them.
+    mem_charge: AtomicU64,
     cpu_max: SpinLock<(u64, u64)>,
     cpu_weight: AtomicU64,
     /// CPU time (user, system ns) of everything that ran here or below,
@@ -76,6 +79,7 @@ impl Cgroup {
                 AtomicU64::new(0),
             ],
             mem_events: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            mem_charge: AtomicU64::new(0),
             cpu_max: SpinLock::new((MAX, 100_000)),
             cpu_weight: AtomicU64::new(100),
             cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -152,6 +156,21 @@ impl Cgroup {
             cg = c.parent.upgrade();
         }
         None
+    }
+
+    /// A user page allocated by a process here: counted in each limited
+    /// cgroup from here up; true if one of them completed a batch of 16
+    /// (bounding each limited group's overshoot by its own allocations).
+    pub fn charge_page(&self) -> bool {
+        let mut due = false;
+        let mut cg = self.me.upgrade();
+        while let Some(c) = cg {
+            if c.mem_max() != MAX && c.mem_charge.fetch_add(1, Relaxed) % 16 == 15 {
+                due = true;
+            }
+            cg = c.parent.upgrade();
+        }
+        due
     }
 
     /// Whether any memory.max applies here (a cheap check before
