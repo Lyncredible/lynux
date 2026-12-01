@@ -11,6 +11,8 @@ def srv():
     c, a = s.accept(); c.sendall(c.recv(100).upper()); c.close()
 threading.Thread(target=srv).start()
 c = socket.create_connection(("localhost", p)); c.sendall(b"lo-ok")
+# No IP options on a plain connection (sshd drops ones that have any).
+assert c.getsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, 40) == b"", "IP_OPTIONS"
 print("py", c.recv(100).decode())'
 mkdir -p www && echo served-ok > www/x.txt
 python3 -m http.server 8000 -b 127.0.0.1 -d www >/dev/null 2>&1 &
