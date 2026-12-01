@@ -569,6 +569,12 @@ fn pid_status(p: &Arc<Process>) -> String {
         .unwrap_or(0);
     let (vsize, rss, _) = mem_of(p);
     let cr = *p.cred.lock();
+    let sc = p
+        .threads
+        .lock()
+        .first()
+        .map(|t| t.inner.lock().seccomp.clone())
+        .unwrap_or_default();
     // Ids as the reader's user namespace sees them.
     let ns = crate::userns::current();
     let (u, g) = (|v| ns.munge(v, false), |v| ns.munge(v, true));
@@ -583,7 +589,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nCpus_allowed_list:\t0\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
         comm,
         state_char(p),
         vnr(p.pid),
@@ -615,6 +621,8 @@ fn pid_status(p: &Arc<Process>) -> String {
         cr.eff,
         cr.bset,
         cr.no_new_privs as u8,
+        sc.mode,
+        sc.count(),
         ns_ids(p, p.pid),
         ns_ids(p, p.pid),
         ns_ids(p, p.pgid()),

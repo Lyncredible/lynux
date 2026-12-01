@@ -177,6 +177,7 @@ pub fn start(cmdline: &str) {
             c
         },
         fault: None,
+        seccomp: Default::default(),
     };
     let tf = crate::arch::TrapFrame {
         rip: img.entry,

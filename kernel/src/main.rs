@@ -38,6 +38,7 @@ pub mod pipe;
 pub mod pty;
 pub mod pvh;
 pub mod qemu;
+pub mod seccomp;
 pub mod serial;
 pub mod signalfd;
 pub mod sync;
@@ -280,7 +281,21 @@ fn syscall_trace_faults() -> bool {
 
 /// Synchronous signal: cannot be blocked or ignored.
 pub fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32, code: i32, addr: u64) {
+    force_signal_info(
+        t,
+        task::signal::Fault {
+            sig,
+            code,
+            addr,
+            seccomp: None,
+        },
+    )
+}
+
+/// Synchronous signal with full fault details.
+pub fn force_signal_info(t: &alloc::sync::Arc<task::Task>, f: task::signal::Fault) {
     use task::signal::*;
+    let sig = f.sig;
     {
         let mut s = t.process.sig.lock();
         let a = &mut s.actions[sig as usize];
@@ -293,7 +308,7 @@ pub fn force_signal(t: &alloc::sync::Arc<task::Task>, sig: u32, code: i32, addr:
         i.sigmask &= !bit(sig);
         t.process.sig.lock().actions[sig as usize].handler = SIG_DFL;
     }
-    i.fault = Some(task::signal::Fault { sig, code, addr });
+    i.fault = Some(f);
     task::signal::raise_thread(&mut i, sig);
 }
 

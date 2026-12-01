@@ -95,7 +95,10 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     let r = if ptraced && nr == u64::MAX {
         Ok(tf.rax) // skipped by the tracer
     } else {
-        dispatch(tf, nr, a)
+        match crate::seccomp::check_syscall(tf, &mut nr, &mut a) {
+            crate::seccomp::Verdict::Run => dispatch(tf, nr, a),
+            crate::seccomp::Verdict::Skip(v) => Ok(v),
+        }
     };
     let v = match r {
         Ok(v) => v,
@@ -425,6 +428,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
         319 => sys_memfd_create(a[0], a[1] as u32),
+        317 => crate::seccomp::sys_seccomp(a[0] as u32, a[1] as u32, a[2]),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS),                   // rseq: glibc copes

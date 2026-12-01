@@ -49,4 +49,16 @@ wait $bg
 wait $sp
 [ "$(cat p.out)" = attached-ok ] || fail attach-run
 grep -q 'wait4\|+++ exited with 0 +++' p.txt || fail attach "$(cat p.txt)"
+# --seccomp-bpf: a BPF filter stops only the traced syscalls (via
+# PTRACE_EVENT_SECCOMP), across fork and exec.
+strace -f --seccomp-bpf -e trace=openat,execve -o b.txt sh -c 'cat /etc/passwd | head -1 > b.out; exit 4'
+[ $? = 4 ] || fail bpf-status
+[ "$(cat b.out)" = "$(head -1 /etc/passwd)" ] || fail bpf-output
+grep -q 'openat(AT_FDCWD, "/etc/passwd", O_RDONLY' b.txt || fail bpf-openat "$(cat b.txt)"
+grep -q 'execve("/usr/bin/cat"' b.txt || fail bpf-exec "$(cat b.txt)"
+grep -Ev 'openat|execve|\+\+\+|---|resumed' b.txt && fail bpf-filter
+grep -q 'Seccomp:.2' /proc/self/status && fail bpf-leak
+# The tracee really ran under the filter (no silent fallback).
+strace -f --seccomp-bpf -e trace=openat -o /dev/null grep Seccomp: /proc/self/status > bpf.st
+grep -q '^Seccomp:.2' bpf.st || fail bpf-mode "$(cat bpf.st)"
 echo "TEST PASS strace"
