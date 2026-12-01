@@ -73,6 +73,8 @@ cmd:taskset
 cmd:ionice
 cmd:unshare
 cmd:nsenter
+cmd:pivot_root
+cmd:chroot
 cmd:lsns
 cmd:ip
 cmd:ping
