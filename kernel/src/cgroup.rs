@@ -41,6 +41,8 @@ pub struct Cgroup {
     /// Forks refused by this cgroup's pids.max.
     pids_hits: AtomicU64,
     mem: [AtomicU64; 4], // max, high, low, min
+    /// memory.events: max, oom, oom_kill (this cgroup and below).
+    mem_events: [AtomicU64; 3],
     cpu_max: SpinLock<(u64, u64)>,
     cpu_weight: AtomicU64,
     /// CPU time (user, system ns) of everything that ran here or below,
@@ -73,6 +75,7 @@ impl Cgroup {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            mem_events: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             cpu_max: SpinLock::new((MAX, 100_000)),
             cpu_weight: AtomicU64::new(100),
             cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -134,8 +137,52 @@ impl Cgroup {
             .sum()
     }
 
+    pub fn mem_max(&self) -> u64 {
+        self.mem[0].load(Relaxed)
+    }
+
+    /// The innermost cgroup from here up whose memory.max is exceeded.
+    pub fn over_mem_max(&self) -> Option<Arc<Cgroup>> {
+        let mut cg = self.me.upgrade();
+        while let Some(c) = cg {
+            let max = c.mem_max();
+            if max != MAX && !c.is_root() && mem_current(&c) > max {
+                return Some(c);
+            }
+            cg = c.parent.upgrade();
+        }
+        None
+    }
+
+    /// Whether any memory.max applies here (a cheap check before
+    /// measuring usage).
+    pub fn mem_limited(&self) -> bool {
+        let mut cg = self.me.upgrade();
+        while let Some(c) = cg {
+            if c.mem_max() != MAX {
+                return true;
+            }
+            cg = c.parent.upgrade();
+        }
+        false
+    }
+
+    /// An OOM in this cgroup (`kill`: and a process was killed), counted
+    /// here and in every ancestor.
+    pub fn oom_event(&self, kill: bool) {
+        let mut cg = self.me.upgrade();
+        while let Some(c) = cg {
+            c.mem_events[0].fetch_add(1, Relaxed);
+            c.mem_events[1].fetch_add(1, Relaxed);
+            if kill {
+                c.mem_events[2].fetch_add(1, Relaxed);
+            }
+            cg = c.parent.upgrade();
+        }
+    }
+
     /// Processes in this cgroup only (`all`: or below).
-    fn procs(&self, all: bool) -> Vec<Arc<Process>> {
+    pub fn procs(&self, all: bool) -> Vec<Arc<Process>> {
         task::all_processes()
             .into_iter()
             .filter(|p| !p.threads.lock().is_empty())
@@ -334,7 +381,15 @@ fn read(cg: &Cgroup, name: &str) -> String {
         "cpu.weight" => format!("{}\n", cg.cpu_weight.load(Relaxed)),
         "memory.current" => format!("{}\n", mem_current(cg)),
         "memory.stat" => format!("anon {}\nfile 0\nkernel 0\nshmem 0\n", mem_current(cg)),
-        "memory.events" => "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n".into(),
+        "memory.events" => {
+            let e = |i: usize| cg.mem_events[i].load(Relaxed);
+            format!(
+                "low 0\nhigh 0\nmax {}\noom {}\noom_kill {}\noom_group_kill 0\n",
+                e(0),
+                e(1),
+                e(2)
+            )
+        }
         "memory.swap.current" => "0\n".into(),
         "memory.swap.max" => "max\n".into(),
         n if mem_idx(n).is_some() => {
