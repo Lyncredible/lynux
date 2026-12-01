@@ -54,6 +54,15 @@ EOF
     timeout 60 gdb -nx -q -batch -ex 'break 4' -ex run -ex 'p $ymm3.v8_int32' -ex 'set var $ymm3.v8_int32[7] = 5' -ex 'p $ymm3.v8_int32[7]' ./y > out.txt 2>&1
     grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt || { cat out.txt; exit 1; }
     grep -q '^\$2 = 5$' out.txt || { cat out.txt; exit 1; }
+    # From a core dump too (NT_X86_XSTATE).
+    printf 'int main(void){__asm__ volatile("vpcmpeqd %%%%ymm3,%%%%ymm3,%%%%ymm3":::"xmm3");*(volatile int*)0=0;}\n' > yc.c
+    gcc -g -o yc yc.c
+    ulimit -c unlimited
+    echo core > /proc/sys/kernel/core_pattern
+    rm -f core
+    ./yc || true
+    timeout 60 gdb -nx -q -batch -ex 'p $ymm3.v8_int32' ./yc core > out.txt 2>&1
+    grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt || { cat out.txt; exit 1; }
     echo "gdb ymm ok"
 fi
 echo "TEST PASS avx"

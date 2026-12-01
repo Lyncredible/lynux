@@ -513,7 +513,7 @@ pub fn access_mm(mm: &Mm, addr: u64, buf: &mut [u8], how: Access) -> KResult<usi
 
 const NREGS: usize = 27;
 
-fn get_regs(t: &Task) -> [u64; NREGS] {
+pub(crate) fn get_regs(t: &Task) -> [u64; NREGS] {
     let f = t.trap_frame();
     let orig = if f.vector == crate::syscall::SYSCALL_VECTOR {
         f.error
@@ -563,7 +563,7 @@ fn set_regs(t: &Task, r: &[u64; NREGS]) {
     }
 }
 
-fn regs_bytes(r: &[u64; NREGS]) -> [u8; NREGS * 8] {
+pub(crate) fn regs_bytes(r: &[u64; NREGS]) -> [u8; NREGS * 8] {
     let mut b = [0u8; NREGS * 8];
     for (i, v) in r.iter().enumerate() {
         b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());

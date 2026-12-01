@@ -18,4 +18,5 @@ paths), with the vector state kept as Linux keeps it.
 - Tests: `xsave` (C, matches Linux: context switches, fork, signal frames,
   ptrace) and `avx` (`ld.so` reports x86-64-v3 supported, `-march=x86-64-v3`
   programs run side by side, lscpu flags, gdb reads and writes `$ymm3`).
-- Limits: no NT_X86_XSTATE in core dumps yet; no XSAVES/compacted format.
+- [x] Core dumps carry NT_X86_XSTATE per thread (gdb shows ymm from a core).
+- Limits: no XSAVES/compacted format.
