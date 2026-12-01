@@ -86,6 +86,7 @@ def register(test):
     # Skipped where the host has no gdb to put in the rootfs.
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
     test("ipc", "init=/bin/sh -- /tests/ipc.sh", ["ipcs ok", "ipcrm ok", "python shm ok", "TEST PASS ipc"], initrd=X, needs=X, timeout=120)
+    test("sshd", "init=/bin/sh -- /tests/sshd.sh", ["ssh ok", "pty ok", "scp ok", "TEST PASS sshd"], initrd=X, needs="/usr/sbin/sshd", timeout=180)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"

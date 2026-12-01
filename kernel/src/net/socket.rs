@@ -1080,6 +1080,8 @@ impl SocketOps for InetSocket {
             (SOL_SOCKET, SO_RCVTIMEO) => timeval_bytes(st.rcvtimeo),
             (SOL_SOCKET, SO_SNDTIMEO) => timeval_bytes(st.sndtimeo),
             (IPPROTO_TCP, TCP_NODELAY) => int_opt(st.nodelay as i32),
+            // IP_OPTIONS: none (sshd refuses connections carrying any).
+            (0, 4) => Vec::new(),
             _ => int_opt(0),
         })
     }

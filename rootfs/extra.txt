@@ -111,3 +111,10 @@ cmd:patch
 ?cmd:gdb
 ?tree:/usr/share/gdb
 ?glob:/usr/lib/x86_64-linux-gnu/libthread_db.so*
+# OpenSSH server (optional: older hosts lack sshd-session/sshd-auth).
+?/usr/sbin/sshd
+?/usr/lib/openssh/sshd-session
+?/usr/lib/openssh/sshd-auth
+?/usr/lib/openssh/sftp-server
+?cmd:scp
+?cmd:sftp
