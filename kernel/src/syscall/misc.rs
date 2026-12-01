@@ -106,7 +106,7 @@ pub fn sys_getrusage(who: i32, buf: u64) -> KResult<u64> {
 pub fn sys_sysinfo(buf: u64) -> KResult<u64> {
     let (free, total) = crate::mm::frame::stats();
     let mut b = [0u8; 112];
-    let up = crate::arch::time::monotonic_ns() / 1_000_000_000;
+    let up = crate::ns::clock_to_ns(7, crate::arch::time::monotonic_ns()) / 1_000_000_000;
     b[0..8].copy_from_slice(&up.to_le_bytes());
     b[32..40].copy_from_slice(&(total as u64 * 4096).to_le_bytes());
     b[40..48].copy_from_slice(&(free as u64 * 4096).to_le_bytes());

@@ -26,6 +26,7 @@ def register(test):
     test("procnet", "init=/tests/procnet", ["TEST PASS procnet"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("netstat", "init=/tests/netstat", ["TEST PASS netstat"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sysvipc", "init=/tests/sysvipc", ["shm ok", "sem ok", "msg ok", "TEST PASS sysvipc"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("timens", "init=/tests/timens", ["offsets ok", "child ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cgroup", "init=/tests/cgroup", ["membership ok", "pids ok", "limits ok", "cpu ok", "TEST PASS cgroup"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("coredump", "init=/tests/coredump", ["core ok", "limits ok", "TEST PASS coredump"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -73,7 +74,7 @@ def register(test):
     test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "served-ok", "py6 v6 ::1", "ping ok", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
     test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "tail ok", "tar ok", "pidfd ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)
     test("users", "init=/bin/sh -- /tests/users.sh", ["dac ok", "git ok", "cc ok", "python ok", "TEST PASS users"], initrd=X, needs=X, timeout=180)
-    test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
+    test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "timens ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
     test("tools", "init=/bin/sh -- /tests/tools.sh", ["files ok", "kernel ok", "procs ok", "net ok", "TEST PASS tools"], initrd=X, needs=X, timeout=120)
     test("sysfs", "init=/bin/sh -- /tests/sysfs.sh", ["cpu ok", "block ok", "TEST PASS sysfs"], initrd=X, needs=X, timeout=120, disks=[(64, "mkfs.ext3 -q -F $IMG", None)])
     # Skipped where the host has no gdb to put in the rootfs.

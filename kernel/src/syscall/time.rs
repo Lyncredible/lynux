@@ -7,8 +7,9 @@ use crate::uaccess;
 
 fn clock_ns(id: i32) -> KResult<u64> {
     match id {
-        0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE), BOOTTIME_ALARM, TAI
-        1 | 4 | 6 | 7 => Ok(monotonic_ns()), // MONOTONIC(_RAW,_COARSE), BOOTTIME
+        0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE,_ALARM), TAI
+        // MONOTONIC(_RAW,_COARSE), BOOTTIME(_ALARM): offset by the time namespace.
+        1 | 4 | 6 | 7 | 9 => Ok(crate::ns::clock_to_ns(id, monotonic_ns())),
         2 => {
             let (u, s) = crate::task::acct::process_times(&current().process);
             Ok(u + s)
