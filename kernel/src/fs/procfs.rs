@@ -1184,7 +1184,7 @@ pub fn root() -> Arc<dyn Node> {
                 "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
                 "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
-                    b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tdevpts\n\text2\n\text3\n\text4\n".to_vec()
+                    b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tmqueue\nnodev\tdevpts\n\text2\n\text3\n\text4\n".to_vec()
                 }),
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
@@ -1224,12 +1224,33 @@ fn sys_dir() -> Arc<dyn Node> {
                 ino: 130,
                 parent: None,
                 list: Box::new(|| {
-                    FS_SYSCTL
+                    let mut v: Vec<(String, Kind)> = FS_SYSCTL
                         .iter()
                         .map(|(n, _)| (n.to_string(), Kind::File))
-                        .collect()
+                        .collect();
+                    v.push(("mqueue".to_string(), Kind::Dir));
+                    v
                 }),
                 get: Box::new(|n| {
+                    if n == "mqueue" {
+                        use crate::mqueue::SYSCTLS;
+                        return Ok(Arc::new(Dir {
+                            ino: 170,
+                            parent: None,
+                            list: Box::new(|| {
+                                SYSCTLS
+                                    .iter()
+                                    .map(|(n, _)| (n.to_string(), Kind::File))
+                                    .collect()
+                            }),
+                            get: Box::new(|n| {
+                                let i = SYSCTLS.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
+                                Ok(genf(171 + i as u64, move || {
+                                    format!("{}\n", SYSCTLS[i].1).into_bytes()
+                                }))
+                            }),
+                        }) as Arc<dyn Node>);
+                    }
                     let i = FS_SYSCTL.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
                     Ok(genf(131 + i as u64, move || {
                         FS_SYSCTL[i].1.as_bytes().to_vec()
