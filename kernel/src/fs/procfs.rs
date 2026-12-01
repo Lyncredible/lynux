@@ -853,7 +853,11 @@ fn mounts(pid: u32) -> String {
             m.source,
             m.target,
             m.fstype,
-            if m.ro { "ro" } else { "rw" }
+            if m.ro || path::sb_ro(m.dev) {
+                "ro"
+            } else {
+                "rw"
+            }
         );
     }
     s
@@ -862,7 +866,11 @@ fn mounts(pid: u32) -> String {
 fn mountinfo(pid: u32) -> String {
     let mut s = String::new();
     for (i, m) in ns_mounts(pid).into_iter().enumerate() {
-        let o = if m.ro { "ro" } else { "rw" };
+        // Mount options: the mount's or its superblock's read-only flag;
+        // superblock options: the superblock's.
+        let sb = path::sb_ro(m.dev);
+        let o = if m.ro || sb { "ro" } else { "rw" };
+        let so = if sb { "ro" } else { "rw" };
         s += &format!(
             "{} 1 {}:{} / {} {},relatime - {} {} {}\n",
             i + 1,
@@ -872,7 +880,7 @@ fn mountinfo(pid: u32) -> String {
             o,
             m.fstype,
             m.source,
-            o
+            so
         );
     }
     s

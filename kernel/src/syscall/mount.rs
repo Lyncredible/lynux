@@ -26,7 +26,7 @@ fn opt_str(p: u64) -> KResult<String> {
 
 /// CAP_SYS_ADMIN in the user namespace owning the caller's mount
 /// namespace; returns whether that is the initial one.
-fn admin() -> KResult<bool> {
+pub(super) fn admin() -> KResult<bool> {
     let owner = path::mnt_ns().owner.clone();
     if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
         Ok(owner.is_init())
@@ -42,16 +42,19 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
     let ro = flags & MS_RDONLY != 0;
     if flags & MS_REMOUNT != 0 {
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
-        if let Some(fs) = ext2::fs_of(&t.node) {
-            // The superblock belongs to the initial user namespace.
-            if !init {
-                return Err(EPERM);
+        let target = path::abs_path(&path::root_path(), &t.path);
+        // MS_BIND: this mount's flag only. Otherwise the superblock too.
+        if flags & MS_BIND == 0 {
+            if let Some(fs) = ext2::fs_of(&t.node) {
+                // The superblock belongs to the initial user namespace.
+                if !init {
+                    return Err(EPERM);
+                }
+                fs.remount(ro)?;
             }
-            fs.remount(ro)?;
+            path::set_sb_ro(info.dev, ro);
         }
-        if flags & MS_BIND == 0 || info.fstype != "none" {
-            path::set_mount_ro(&t.node, ro)?;
-        }
+        path::set_mount_ro_at(&target, ro)?;
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
@@ -86,15 +89,40 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         return Ok(0);
     }
     let ty = opt_str(fstype)?;
+    let (root, dev, ro) = new_fs(&ty, &spath, ro, init)?;
+    let source = if spath.is_empty() { ty.clone() } else { spath };
+    path::mount(
+        t.node,
+        root,
+        MountInfo {
+            source,
+            target: path::abs_path(&rp, &t.path),
+            fstype: ty,
+            ro,
+            dev,
+        },
+    );
+    Ok(0)
+}
+
+/// A new instance of filesystem `ty` from `spath` (a block device for
+/// ext*): its root, st_dev and whether it is read-only. `init`: the caller
+/// is admin in the initial user namespace.
+pub(super) fn new_fs(
+    ty: &str,
+    spath: &str,
+    ro: bool,
+    init: bool,
+) -> KResult<(Arc<dyn Node>, u64, bool)> {
     // A user namespace may mount only filesystems without a backing device
     // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
     // owner, which is always the initial user namespace here.
-    if !init && !matches!(ty.as_str(), "tmpfs" | "devpts") {
+    if !init && !matches!(ty, "tmpfs" | "devpts") {
         return Err(EPERM);
     }
-    let (root, dev): (Arc<dyn Node>, u64) = match ty.as_str() {
+    let (root, dev): (Arc<dyn Node>, u64) = match ty {
         "ext2" | "ext3" | "ext4" => {
-            let s = lookup_at(AT_FDCWD, &spath, true)?;
+            let s = lookup_at(AT_FDCWD, spath, true)?;
             let st = s.node.stat();
             if Kind::from_mode(st.mode) != Kind::BlockDev {
                 return Err(ENOTBLK);
@@ -125,19 +153,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         _ => return Err(ENODEV),
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
-    let source = if spath.is_empty() { ty.clone() } else { spath };
-    path::mount(
-        t.node,
-        root,
-        MountInfo {
-            source,
-            target: path::abs_path(&rp, &t.path),
-            fstype: ty,
-            ro,
-            dev,
-        },
-    );
-    Ok(0)
+    Ok((root, dev, ro))
 }
 
 pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {

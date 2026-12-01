@@ -4,6 +4,7 @@ pub mod futex;
 pub mod misc;
 pub mod mm;
 pub mod mount;
+pub mod mountapi;
 pub mod net;
 pub mod proc;
 pub mod sig;
@@ -426,6 +427,13 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
         319 => sys_memfd_create(a[0], a[1] as u32),
         155 => mount::sys_pivot_root(a[0], a[1]),
+        428 => mountapi::sys_open_tree(a[0] as i32, a[1], a[2] as u32),
+        429 => mountapi::sys_move_mount(a[0] as i32, a[1], a[2] as i32, a[3], a[4] as u32),
+        430 => mountapi::sys_fsopen(a[0], a[1] as u32),
+        431 => mountapi::sys_fsconfig(a[0] as i32, a[1] as u32, a[2], a[3], a[4] as i32),
+        432 => mountapi::sys_fsmount(a[0] as i32, a[1] as u32, a[2]),
+        433 => mountapi::sys_fspick(a[0] as i32, a[1], a[2] as u32),
+        442 => mountapi::sys_mount_setattr(a[0] as i32, a[1], a[2] as u32, a[3], a[4] as usize),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS),                   // rseq: glibc copes
