@@ -216,6 +216,7 @@ impl Process {
         rl[6] = (4096, 4096); // RLIMIT_NPROC
         rl[4] = (0, inf); // RLIMIT_CORE
         rl[11] = (15_000, 15_000); // RLIMIT_SIGPENDING
+        rl[12] = (819_200, 819_200); // RLIMIT_MSGQUEUE
         Arc::new(Process {
             pid,
             parent: SpinLock::new(parent),

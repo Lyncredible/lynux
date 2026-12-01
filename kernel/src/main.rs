@@ -29,6 +29,7 @@ pub mod ipc;
 pub mod kmsg;
 pub mod ktest;
 pub mod mm;
+pub mod mqueue;
 pub mod net;
 pub mod ns;
 pub mod pci;
