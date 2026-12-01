@@ -36,7 +36,8 @@ unshare -m sh -c '
   mkdir -p /tmp/m1 /tmp/m2
   mount -t tmpfs a /tmp/m1 && mkdir /tmp/m1/s && mount -t tmpfs b /tmp/m1/s || step setup
   touch /tmp/m1/s/f
-  mount --move /tmp/m1 /tmp/m2 || step "mount --move"
+  # -n: no utab update (libmount 2.39 fails without /run/mount/utab).
+  mount -n --move /tmp/m1 /tmp/m2 || step "mount --move"
   [ -e /tmp/m2/s/f ] && [ ! -e /tmp/m1/s ] || step moved
   findmnt -rn -o TARGET /tmp/m2/s | grep -qx /tmp/m2/s || step "findmnt $(findmnt -rn -o TARGET /tmp/m2/s)"
   mkdir -p /tmp/m2/usr && mount --bind /usr /tmp/m2/usr || step bind
