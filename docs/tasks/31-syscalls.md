@@ -6,7 +6,8 @@ Goal: syscalls programs use routinely that returned ENOSYS.
   _ALARM with CAP_WAKE_ALARM); one-shot, periodic (missed periods
   counted), TFD_TIMER_ABSTIME; read/poll/epoll; TFD_IOC_SET_TICKS. Expired
   by the timer tick.
-- [x] preadv2/pwritev2 (offset -1 = file position, RWF_* flags, RWF_APPEND).
+- [x] preadv2/pwritev2 (offset -1 = file position, RWF_* flags; RWF_APPEND/
+  NOAPPEND placement, with the position following for offset -1).
 - [x] mlock/mlock2/munlock/mlockall/munlockall: range checks; mlock
   populates (no swap, so nothing else to do).
 - [x] getcpu, readahead, sync_file_range (validation; data is written

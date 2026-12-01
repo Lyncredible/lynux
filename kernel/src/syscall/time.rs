@@ -336,16 +336,22 @@ pub fn sys_timerfd_settime(fd: i32, flags: i32, new: u64, old: u64) -> KResult<u
     let t = timerfd(fd)?;
     let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
     let interval = its_ns([is, ins])?;
-    let mut value = its_ns([vs, vns])?;
-    if flags & TFD_TIMER_ABSTIME != 0 && value != 0 {
+    let value = its_ns([vs, vns])?;
+    let delay = if value == 0 {
+        None
+    } else if flags & TFD_TIMER_ABSTIME != 0 {
         let clock = match t.clock {
             8 => 0, // REALTIME_ALARM
             9 => 7, // BOOTTIME_ALARM
             c => c,
         };
-        value = value.saturating_sub(clock_ns(clock)?).max(1);
-    }
-    let prev = t.set(value, interval);
+        // Relative to now; zero or less = already due.
+        let d = value as i128 - clock_ns(clock)? as i128;
+        Some(d.clamp(i64::MIN as i128 + 1, i64::MAX as i128) as i64)
+    } else {
+        Some(value.min(i64::MAX as u64) as i64)
+    };
+    let prev = t.set(delay, interval);
     if old != 0 {
         its_write(old, prev)?;
     }

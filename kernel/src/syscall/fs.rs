@@ -548,6 +548,9 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64>
 }
 
 fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
+    if !f.writable() {
+        return Err(EBADF);
+    }
     let v = iovecs(iov, cnt)?;
     // Gather into one write so pipes/sockets see it atomically.
     let total_len: u64 = v.iter().map(|x| x.1).sum();
@@ -1843,21 +1846,52 @@ pub fn sys_preadv2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult
     if off < -1 {
         return Err(EINVAL);
     }
+    if off >= 0 {
+        let f = file(fd)?;
+        if f.node.is_stream() && !f.node.pread_ok() {
+            return Err(ESPIPE);
+        }
+    }
     sys_readv(fd, iov, cnt, if off == -1 { None } else { Some(off) })
 }
 
-/// pwritev2: RWF_APPEND writes at the end of the file.
+/// pwritev2. RWF_APPEND writes at the end of the file, RWF_NOAPPEND at the
+/// position despite O_APPEND; with offset -1 the position then follows
+/// the data, else it is left alone.
 pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
     rwf_check(flags)?;
     if off < -1 {
         return Err(EINVAL);
     }
-    let off = if flags & RWF_APPEND != 0 && off != -1 {
-        Some(file(fd)?.node.stat().size as i64)
-    } else if off == -1 {
-        None
+    let f = file(fd)?;
+    if !f.writable() {
+        return Err(EBADF);
+    }
+    let stream = f.node.is_stream() && !f.node.pread_ok();
+    if off >= 0 && (stream || f.node.no_pwrite()) {
+        return Err(ESPIPE);
+    }
+    let append = if flags & RWF_APPEND != 0 {
+        Some(true)
+    } else if flags & RWF_NOAPPEND != 0 {
+        Some(false)
     } else {
-        Some(off)
+        None
     };
-    sys_writev(fd, iov, cnt, off)
+    let r = match (off, append) {
+        (_, Some(_)) if stream => writev(&f, iov, cnt, None),
+        (-1, Some(a)) if a != (f.flags() & O_APPEND != 0) => {
+            // At the end, or at the position despite O_APPEND; then move
+            // the position past the data.
+            let mut pos = f.pos.lock();
+            let at = if a { f.node.stat().size } else { *pos };
+            let n = writev(&f, iov, cnt, Some(at as i64))?;
+            *pos = at + n;
+            Ok(n)
+        }
+        (-1, _) => writev(&f, iov, cnt, None),
+        (_, Some(true)) => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
+        (o, _) => writev(&f, iov, cnt, Some(o)),
+    };
+    modified(&f, r)
 }

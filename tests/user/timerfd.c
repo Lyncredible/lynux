@@ -103,6 +103,21 @@ static void t_timerfd(void) {
     s.it_value = (struct timespec){1, 0};
     CHECK(timerfd_settime(rf, TFD_TIMER_ABSTIME, &s, 0) == 0);
     CHECK(read(rf, &n, 8) == 8 && n == 1);
+    // A periodic absolute timer whose first expiry is 1 s past: the missed
+    // periods count from it, keeping its phase.
+    int mf = timerfd_create(CLOCK_MONOTONIC, 0);
+    // (Times are never negative: wait for an uptime above 1 s.)
+    while (clock_gettime(CLOCK_MONOTONIC, &now), now.tv_sec < 2) usleep(100000);
+    s.it_value = now;
+    s.it_value.tv_sec -= 1;
+    s.it_interval = (struct timespec){0, 100000000};
+    CHECK(timerfd_settime(mf, TFD_TIMER_ABSTIME, &s, 0) == 0);
+    CHECK(read(mf, &n, 8) == 8 && n >= 10 && n <= 12);
+    CHECK(timerfd_gettime(mf, &cur) == 0 && cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec > 0 &&
+          cur.it_value.tv_nsec <= 100000000 && cur.it_interval.tv_nsec == 100000000);
+    t0 = ms_now();
+    CHECK(read(mf, &n, 8) == 8 && n == 1 && ms_now() - t0 <= 150);
+    close(mf);
     // TFD_IOC_SET_TICKS.
     n = 5;
     CHECK(ioctl(fd, TFD_IOC_SET_TICKS, &n) == 0);
@@ -138,6 +153,19 @@ static void t_misc(void) {
     char all[16] = {0};
     CHECK(pread(fd, all, sizeof all, 0) == 12 && memcmp(all, "ab23456789ab", 12) == 0);
     CHECK(lseek(fd, 0, SEEK_CUR) == 4);
+    // RWF_APPEND with offset -1: at the end, and the position follows.
+    lseek(fd, 2, SEEK_SET);
+    struct iovec xy = {"XY", 2};
+    CHECK(pwritev2(fd, &xy, 1, -1, RWF_APPEND) == 2);
+    CHECK(lseek(fd, 0, SEEK_CUR) == 14);
+    CHECK(pread(fd, all, sizeof all, 0) == 14 && memcmp(all, "ab23456789abXY", 14) == 0);
+    // A read-only descriptor cannot write, positional or not.
+    int ro = open("/tmp/rw", O_RDONLY);
+    CHECK(pwritev2(ro, &w, 1, 0, 0) == -1 && errno == EBADF);
+    CHECK(pwritev2(ro, &w, 1, -1, RWF_APPEND) == -1 && errno == EBADF);
+    CHECK(pwritev(ro, &w, 1, 0) == -1 && errno == EBADF);
+    CHECK(pread(ro, all, sizeof all, 0) == 14 && memcmp(all, "ab23456789abXY", 14) == 0);
+    close(ro);
     // readahead, sync_file_range.
     CHECK(readahead(fd, 0, 4096) == 0);
     int pp[2];

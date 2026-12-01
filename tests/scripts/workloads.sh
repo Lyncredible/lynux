@@ -19,9 +19,12 @@ ssh-keygen -q -t ed25519 -N '' -f /tmp/k
 [ -s /tmp/k.pub ]
 # Timers: python's timerfd with selectors (epoll), plus coreutils timeout.
 python3 - <<'EOF'
-import os, selectors, time
-fd = os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_NONBLOCK)
-os.timerfd_settime_ns(fd, initial=30_000_000, interval=30_000_000)
+import ctypes, os, selectors, time
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.timerfd_create(time.CLOCK_MONOTONIC, os.O_NONBLOCK)
+assert fd >= 0, ctypes.get_errno()
+its = (ctypes.c_long * 4)(0, 30_000_000, 0, 30_000_000)  # interval, value
+assert libc.timerfd_settime(fd, 0, its, None) == 0, ctypes.get_errno()
 sel = selectors.DefaultSelector()
 sel.register(fd, selectors.EVENT_READ)
 n, t = 0, time.monotonic()

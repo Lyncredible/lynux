@@ -39,20 +39,42 @@ impl TimerFd {
         })
     }
 
-    /// Arm (`value` ns from now; 0 disarms); returns the old (remaining,
-    /// interval). Unread expirations are discarded.
-    pub fn set(self: &Arc<Self>, value: u64, interval: u64) -> (u64, u64) {
+    /// Arm with the first expiry `delay` ns from now (None disarms). A
+    /// first expiry already past counts the periods since then, keeping
+    /// the phase. Returns the old (remaining, interval); unread
+    /// expirations are discarded.
+    pub fn set(self: &Arc<Self>, delay: Option<i64>, interval: u64) -> (u64, u64) {
         let now = crate::arch::time::monotonic_ns();
-        let old = {
+        let (old, armed, fired) = {
             let mut s = self.st.lock();
             expire(&mut s, now);
             let old = remaining(&s, now);
             s.ticks = 0;
-            s.deadline = if value == 0 { 0 } else { now + value };
             s.interval = interval;
-            old
+            s.deadline = match delay {
+                None => 0,
+                Some(d) if d > 0 => now + d as u64,
+                Some(d) => {
+                    let ago = d.unsigned_abs();
+                    match ago.checked_div(interval) {
+                        Some(m) => {
+                            s.ticks = m + 1;
+                            now + interval - ago % interval
+                        }
+                        None => {
+                            s.ticks = 1;
+                            0
+                        }
+                    }
+                }
+            };
+            (old, s.deadline != 0, s.ticks > 0)
         };
-        if value != 0 {
+        if fired {
+            self.wq.wake_all();
+            poll_wake();
+        }
+        if armed {
             let mut a = ARMED.lock();
             a.retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)));
             a.push(Arc::downgrade(self));
