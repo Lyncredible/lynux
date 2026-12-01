@@ -41,9 +41,11 @@ const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_QDISC: u16 = 6;
+const IFLA_STATS: u16 = 7;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
+const IFLA_STATS64: u16 = 23;
 const IFLA_GROUP: u16 = 27;
 
 const IFA_ADDRESS: u16 = 1;
@@ -80,6 +82,11 @@ const RCVBUF: usize = 212992;
 
 /// Port ids in use: (namespace, protocol, port id).
 static PORTS: SpinLock<BTreeSet<(u64, u32, u32)>> = SpinLock::new(BTreeSet::new());
+
+/// How many netlink sockets namespace `net_id` has (bound ones).
+pub fn count(net_id: u64) -> usize {
+    PORTS.lock().iter().filter(|p| p.0 == net_id).count()
+}
 
 struct Inner {
     pid: u32,
@@ -329,11 +336,11 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
         RTM_GETLINK => {
             if dump {
                 for l in &links {
-                    out.push(msg(RTM_NEWLINK, multi, h, &link_body(l)));
+                    out.push(msg(RTM_NEWLINK, multi, h, &link_body(ns, l)));
                 }
             } else {
                 let l = lookup(&links, b)?;
-                out.push(msg(RTM_NEWLINK, 0, h, &link_body(l)));
+                out.push(msg(RTM_NEWLINK, 0, h, &link_body(ns, l)));
             }
             Ok(dump)
         }
@@ -516,7 +523,7 @@ fn lookup<'a>(links: &'a [Link], b: &[u8]) -> KResult<&'a Link> {
         .ok_or(ENODEV)
 }
 
-fn link_body(l: &Link) -> Vec<u8> {
+fn link_body(ns: &NetNs, l: &Link) -> Vec<u8> {
     let lo = l.flags & IFF_LOOPBACK != 0;
     let mut b = Vec::new();
     b.extend_from_slice(&[0, 0]); // family, pad
@@ -548,6 +555,23 @@ fn link_body(l: &Link) -> Vec<u8> {
     attr(&mut b, IFLA_ADDRESS, &l.mac);
     let bc = if lo { [0; 6] } else { [0xff; 6] };
     attr(&mut b, IFLA_BROADCAST, &bc);
+    // rtnl_link_stats (u32) and rtnl_link_stats64: rx/tx packets, rx/tx
+    // bytes, rx/tx errors, rx/tx dropped, then error details (all zero).
+    let s = ns.link_stats(l);
+    let g = |c: &core::sync::atomic::AtomicU64| c.load(core::sync::atomic::Ordering::Relaxed);
+    let mut v = [0u64; 25];
+    v[0] = g(&s.rx_packets);
+    v[1] = g(&s.tx_packets);
+    v[2] = g(&s.rx_bytes);
+    v[3] = g(&s.tx_bytes);
+    v[7] = g(&s.tx_dropped);
+    let s32: Vec<u8> = v[..24]
+        .iter()
+        .flat_map(|&x| (x as u32).to_le_bytes())
+        .collect();
+    attr(&mut b, IFLA_STATS, &s32);
+    let s64: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    attr(&mut b, IFLA_STATS64, &s64);
     b
 }
 

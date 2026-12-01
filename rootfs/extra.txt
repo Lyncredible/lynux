@@ -74,6 +74,7 @@ cmd:lsns
 cmd:ip
 cmd:ping
 cmd:ss
+cmd:nstat
 cmd:prlimit
 cmd:xxd
 tree:/usr/share/terminfo

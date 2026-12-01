@@ -121,6 +121,15 @@ static ALL: SpinLock<Vec<Weak<UnixSocket>>> = SpinLock::new(Vec::new());
 
 /// /proc/net/unix: the sockets of network namespace `net_id`, as Linux
 /// (flags __SO_ACCEPTCON when listening; state 01 unconnected, 03 connected).
+/// How many unix sockets namespace `net_id` has.
+pub fn count(net_id: u64) -> usize {
+    ALL.lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.net.id == net_id)
+        .count()
+}
+
 pub fn proc_net(net_id: u64) -> String {
     let socks: Vec<Arc<UnixSocket>> = ALL
         .lock()
