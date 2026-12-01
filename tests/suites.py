@@ -28,6 +28,7 @@ def register(test):
     test("sysvipc", "init=/tests/sysvipc", ["shm ok", "sem ok", "msg ok", "TEST PASS sysvipc"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("timens", "init=/tests/timens", ["offsets ok", "child ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("mountapi", "init=/tests/mountapi", ["fsmount ok", "setattr ok", "open_tree ok", "fspick ok", "TEST PASS mountapi"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cgroup", "init=/tests/cgroup", ["membership ok", "pids ok", "limits ok", "cpu ok", "TEST PASS cgroup"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("timerfd", "init=/tests/timerfd", ["timerfd ok", "misc ok", "TEST PASS timerfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("siginfo", "init=/tests/siginfo", ["sender ok", "queue ok", "wait ok", "sigqueueinfo ok", "limit ok", "TEST PASS siginfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -87,6 +88,7 @@ def register(test):
     # Skipped where the host has no gdb to put in the rootfs.
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
     test("ipc", "init=/bin/sh -- /tests/ipc.sh", ["ipcs ok", "ipcrm ok", "python shm ok", "TEST PASS ipc"], initrd=X, needs=X, timeout=120)
+    test("mountcli", "init=/bin/sh -- /tests/mountcli.sh", ["fsmount ok", "bind ok", "move ok", "remount ok", "TEST PASS mountcli"], initrd=X, needs=X, timeout=120)
     test("container", "init=/bin/sh -- /tests/container.sh", ["pivot_root ok", "move ok", "TEST PASS container"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"

@@ -193,6 +193,50 @@ pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
 }
 
 /// Change a mount's read-only flag; a locked read-only mount stays so.
+/// Whether the mount holding namespace path `abs` (the topmost of those
+/// with the longest target above it) is read-only.
+pub fn ro_at(abs: &str) -> bool {
+    let ns = table();
+    let m = ns.mounts.lock();
+    m.iter()
+        .filter(|x| beneath(abs, &x.info.target).is_some())
+        .max_by_key(|x| x.info.target.len())
+        .is_some_and(|x| x.info.ro || sb_ro(x.info.dev))
+}
+
+/// Set the mount at namespace path `target` read-only or writable; EINVAL
+/// if nothing is mounted there.
+pub fn set_mount_ro_at(target: &str, ro: bool) -> KResult<()> {
+    let ns = table();
+    let mut m = ns.mounts.lock();
+    let x = m
+        .iter_mut()
+        .rev()
+        .find(|x| x.info.target == target)
+        .ok_or(EINVAL)?;
+    if x.lock_ro && !ro {
+        return Err(EPERM);
+    }
+    x.info.ro = ro;
+    Ok(())
+}
+
+/// Devices whose superblock is read-only (remount ro, fspick): every
+/// mount of them is, whatever its own flag.
+static SB_RO: crate::sync::SpinLock<Vec<u64>> = crate::sync::SpinLock::new(Vec::new());
+
+pub fn sb_ro(dev: u64) -> bool {
+    SB_RO.lock().contains(&dev)
+}
+
+pub fn set_sb_ro(dev: u64, ro: bool) {
+    let mut s = SB_RO.lock();
+    s.retain(|&d| d != dev);
+    if ro {
+        s.push(dev);
+    }
+}
+
 pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) -> KResult<()> {
     let k = key(root);
     if let Some(x) = table()
@@ -656,7 +700,12 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
     {
         let mut m = ns.mounts.lock();
         let k = key(src);
-        let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+        // The mount at `from` (clones share their root node).
+        let i = m
+            .iter()
+            .rposition(|x| key(&x.root) == k && x.info.target == from)
+            .or_else(|| m.iter().rposition(|x| key(&x.root) == k))
+            .ok_or(EINVAL)?;
         if m[i].locked {
             return Err(EINVAL);
         }
