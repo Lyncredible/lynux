@@ -1219,6 +1219,8 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ngroups_max",
                         "pid_max",
                         "cap_last_cap",
+                        "core_pattern",
+                        "core_uses_pid",
                         "random",
                     ]
                     .iter()
@@ -1252,6 +1254,30 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
+                        "core_pattern" => Arc::new(CtlFile {
+                            ino: 118,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(|| {
+                                format!("{}\n", task::coredump::pattern()).into_bytes()
+                            }),
+                            put: Box::new(|_, b| task::coredump::set_pattern(b)),
+                        }),
+                        "core_uses_pid" => Arc::new(CtlFile {
+                            ino: 119,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(|| {
+                                let on = task::coredump::USES_PID
+                                    .load(core::sync::atomic::Ordering::Relaxed);
+                                format!("{}\n", on as u8).into_bytes()
+                            }),
+                            put: Box::new(|_, b| {
+                                let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+                                let v: u32 = s.trim().parse().map_err(|_| EINVAL)?;
+                                task::coredump::USES_PID
+                                    .store(v != 0, core::sync::atomic::Ordering::Relaxed);
+                                Ok(b.len())
+                            }),
+                        }),
                         n if crate::ipc::sysctl(n).is_some() => {
                             let i = crate::ipc::SYSCTLS.iter().position(|x| *x == n).unwrap();
                             genf(150 + i as u64, move || {

@@ -568,7 +568,11 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                     continue;
                 }
                 Default_::Term => super::exit::exit_group(sig as i32),
-                Default_::Core => super::exit::exit_group(sig as i32 | 0x80),
+                Default_::Core => {
+                    // 0x80 (WCOREDUMP) only when a core file was written.
+                    let core = super::coredump::dump(sig, fault);
+                    super::exit::exit_group(sig as i32 | if core { 0x80 } else { 0 })
+                }
             },
             _ => {
                 restart_syscall(tf, act.flags & SA_RESTART != 0);

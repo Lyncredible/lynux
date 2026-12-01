@@ -80,4 +80,35 @@ kill $pid
 expect attach "in main \(argc=3, argv=.*\) at dbg.c:[0-9]+"
 expect detach "Inferior 1 \(process $pid\) detached"
 echo "attach ok"
+# Post-mortem: a core dump of a crashed two-thread program.
+cat > crash.c <<'EOF'
+#include <pthread.h>
+#include <unistd.h>
+long total = 1234;
+void *idle(void *a) { for (;;) pause(); }
+int deep(int *p, int v) { return *p + v; }
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, idle, 0);
+    usleep(10000);
+    return deep(0, 42);
+}
+EOF
+gcc -g -O0 -pthread -o crash crash.c
+ulimit -c unlimited
+echo core > /proc/sys/kernel/core_pattern
+rm -f core
+st=0
+./crash || st=$?
+[ "$st" = 139 ] && [ -s core ] || { echo "FAIL: crash status $st"; ls -l; exit 1; }
+$G -ex bt -ex 'info threads' -ex 'p total' -ex 'p v' -ex 'info sharedlibrary' -ex 'thread 2' -ex bt ./crash core > out.txt 2>&1
+expect signal "terminated with signal SIGSEGV, Segmentation fault"
+expect frame "^#0 .*deep \(p=0x0, v=42\) at crash.c:5"
+expect caller "^#1 .* in main \(\) at crash.c:10"
+expect threads "^  2 +Thread 0x[0-9a-f]+ \(LWP [0-9]+\)"
+expect libs "Yes.*libc.so.6"
+expect thread2 "in idle \(a=0x0\) at crash.c:4"
+expect global '\$1 = 1234$'
+expect local '\$2 = 42$'
+echo "core ok"
 echo "TEST PASS gdb"
