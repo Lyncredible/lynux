@@ -527,6 +527,9 @@ fn dequeue(t: &Task) -> Option<Dequeued> {
 }
 
 /// Deliver pending signals before returning to user mode.
+const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
+
 pub fn handle_signals(tf: &mut TrapFrame) {
     let t = current();
     if t.process.group_exiting.load(Ordering::Relaxed) {
@@ -644,12 +647,27 @@ fn setup_frame(
     } else {
         sp -= 128; // red zone
     }
-    // FPU state (512 bytes, 64-aligned)
-    sp = (sp - 512) & !63;
+    // FPU state, 64-aligned: with XSAVE, as Linux, the XSAVE area marked
+    // by FP_XSTATE_MAGIC1 (software-reserved bytes) and MAGIC2 (after it).
+    let xs = super::switch::xsize();
+    let xsave = super::switch::xcr0() != 0;
+    let fsize = if xsave { xs + 4 } else { 512 };
+    sp = (sp - fsize as u64) & !63;
     let fp = sp;
     let mut fpu = super::switch::FpuState::new();
     fpu.save();
-    uaccess::write_bytes(fp, &fpu.0)?;
+    if xsave {
+        let sw = &mut fpu.0[464..512];
+        sw.fill(0);
+        sw[0..4].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+        sw[4..8].copy_from_slice(&(xs as u32 + 4).to_le_bytes());
+        sw[8..16].copy_from_slice(&super::switch::xcr0().to_le_bytes());
+        sw[16..20].copy_from_slice(&(xs as u32).to_le_bytes());
+        uaccess::write_bytes(fp, &fpu.0[..xs])?;
+        uaccess::write_bytes(fp + xs as u64, &FP_XSTATE_MAGIC2.to_le_bytes())?;
+    } else {
+        uaccess::write_bytes(fp, fpu.legacy())?;
+    }
     sp = ((sp - FRAME_SIZE) & !15) - 8;
     let frame = sp;
     let mut buf = [0u8; FRAME_SIZE as usize];
@@ -657,8 +675,9 @@ fn setup_frame(
         b[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes())
     };
     put(&mut buf, 0, act.restorer);
-    // ucontext: flags, link, stack
-    put(&mut buf, UC_OFF, 0);
+    // ucontext: flags (UC_FP_XSTATE, UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS
+    // as Linux), link, stack
+    put(&mut buf, UC_OFF, if xsave { 7 } else { 6 });
     put(&mut buf, UC_OFF + 16, alt.sp);
     buf[(UC_OFF + 24) as usize..(UC_OFF + 28) as usize].copy_from_slice(&alt.flags.to_le_bytes());
     put(&mut buf, UC_OFF + 32, alt.size);
@@ -746,11 +765,33 @@ pub fn sigreturn(tf: &mut TrapFrame) -> KResult<()> {
     tf.vector = 0; // not restartable
     let fp = get(MCTX_OFF + 184);
     if fp != 0 {
+        // The XSAVE area if marked as such (both magics, our sizes), else
+        // the legacy part with the rest in its initial state.
         let mut fpu = super::switch::FpuState::new();
-        uaccess::read_bytes(fp, &mut fpu.0)?;
-        // Sanitize MXCSR reserved bits.
-        let mx = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & 0xffff;
-        fpu.0[24..28].copy_from_slice(&mx.to_le_bytes());
+        uaccess::read_bytes(fp, &mut fpu.0[..512])?;
+        let xs = super::switch::xsize();
+        let w = |o: usize| u32::from_le_bytes(fpu.0[o..o + 4].try_into().unwrap());
+        let mut full = super::switch::xcr0() != 0
+            && w(464) == FP_XSTATE_MAGIC1
+            && w(468) as usize == xs + 4
+            && w(480) as usize == xs;
+        if full {
+            let xf = u64::from_le_bytes(fpu.0[472..480].try_into().unwrap());
+            let mut m2 = [0u8; 4];
+            uaccess::read_bytes(fp + xs as u64, &mut m2)?;
+            full = u32::from_le_bytes(m2) == FP_XSTATE_MAGIC2;
+            if full {
+                uaccess::read_bytes(fp + 512, &mut fpu.0[512..xs])?;
+                // Only the features the frame says it holds.
+                let bv = u64::from_le_bytes(fpu.0[512..520].try_into().unwrap()) & xf;
+                fpu.0[512..520].copy_from_slice(&bv.to_le_bytes());
+            }
+        }
+        if !full {
+            fpu.0[512..].fill(0);
+        }
+        fpu.0[464..512].fill(0);
+        fpu.sanitize(full);
         fpu.restore();
     }
     current().inner.lock().sigmask = get(MASK_OFF) & !UNBLOCKABLE;

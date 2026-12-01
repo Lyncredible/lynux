@@ -25,6 +25,7 @@ def register(test):
     test("netlink", "init=/tests/netlink", ["TEST PASS netlink"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procnet", "init=/tests/procnet", ["TEST PASS procnet"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("xsave", "init=/tests/xsave", ["switch ok", "signal ok", "ptrace ok", "TEST PASS xsave"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sysfs-ro", "init=/tests/sysfs", ["TEST PASS sysfs-ro"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("debug", "init=/tests/debug", ["TEST PASS debug"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -64,6 +65,7 @@ def register(test):
     # Phase 2 workloads (extra rootfs).
     X = "build/rootfs-extra.cpio"
     test("workloads", "init=/bin/sh -- /tests/workloads.sh", ["TEST PASS workloads"], initrd=X, needs=X, timeout=120)
+    test("avx", "init=/bin/sh -- /tests/avx.sh", ["vector ok", "TEST PASS avx"], initrd=X, needs=X, timeout=180)
 
     test("loopback", "init=/bin/sh -- /tests/loopback.sh", ["py LO-OK", "served-ok", "py6 v6 ::1", "ping ok", "TEST PASS loopback"], initrd=X, needs=X, timeout=120)
     test("events", "init=/bin/sh -- /tests/events.sh", ["asyncio ok", "tail ok", "tar ok", "pidfd ok", "TEST PASS events"], initrd=X, needs=X, timeout=120)

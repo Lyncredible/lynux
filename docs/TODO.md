@@ -41,3 +41,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 25 | [Minimal sysfs (lscpu, lsblk)](tasks/25-sysfs.md) | [~] |
 | 26 | [Debugging: gdb](tasks/26-debugging.md) | [x] |
 
+| 29 | [XSAVE state (AVX)](tasks/29-xsave.md) | [x] |

@@ -597,15 +597,16 @@ fn siginfo(t: &Task) -> [u8; 128] {
 
 fn set_fpregs(t: &Task, b: &[u8; 512]) {
     let f = t.fpu_state();
-    // Reserved MXCSR bits would fault in FXRSTOR.
-    let mask = match u32::from_le_bytes(f.0[28..32].try_into().unwrap()) {
-        0 => 0xffbf,
-        m => m,
-    };
-    f.0 = *b;
-    f.0[28..32].copy_from_slice(&mask.to_le_bytes());
-    let mx = u32::from_le_bytes(b[24..28].try_into().unwrap()) & mask;
-    f.0[24..28].copy_from_slice(&mx.to_le_bytes());
+    f.0[..512].copy_from_slice(b);
+    f.sanitize(false);
+}
+
+/// NT_X86_XSTATE as Linux's ptrace and core files show it: the XSAVE area
+/// with XCR0 in the software-reserved bytes.
+pub(crate) fn xstate(t: &Task) -> alloc::vec::Vec<u8> {
+    let mut b = t.fpu_state().0[..super::switch::xsize()].to_vec();
+    b[464..472].copy_from_slice(&super::switch::xcr0().to_le_bytes());
+    b
 }
 
 /// struct ptrace_syscall_info for the current stop.
@@ -904,7 +905,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             Ok(0)
         }
         GETFPREGS => {
-            uaccess::write_bytes(data, &t.fpu_state().0)?;
+            uaccess::write_bytes(data, t.fpu_state().legacy())?;
             Ok(0)
         }
         SETFPREGS => {
@@ -939,12 +940,32 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
                 2 => {
                     // NT_PRFPREG
                     let n = (len as usize).min(512);
-                    let mut b = t.fpu_state().0;
+                    let mut b = *t.fpu_state().legacy();
                     if req == GETREGSET {
                         uaccess::write_bytes(base, &b[..n])?;
                     } else {
                         uaccess::read_bytes(base, &mut b[..n])?;
                         set_fpregs(&t, &b);
+                    }
+                    uaccess::write::<u64>(data + 8, n as u64)?;
+                    Ok(0)
+                }
+                0x202 if super::switch::xcr0() != 0 => {
+                    // NT_X86_XSTATE
+                    let mut b = xstate(&t);
+                    let n = (len as usize).min(b.len());
+                    if req == GETREGSET {
+                        uaccess::write_bytes(base, &b[..n])?;
+                    } else {
+                        // As Linux: the whole area, with a valid header.
+                        if n < b.len() {
+                            return Err(EFAULT);
+                        }
+                        uaccess::read_bytes(base, &mut b)?;
+                        let f = t.fpu_state();
+                        f.0[..b.len()].copy_from_slice(&b);
+                        f.0[464..512].fill(0);
+                        f.sanitize(true);
                     }
                     uaccess::write::<u64>(data + 8, n as u64)?;
                     Ok(0)
