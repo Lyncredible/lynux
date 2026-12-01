@@ -52,6 +52,7 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
     match rdev {
         0x103 | 0x105 | 0x107 | 0x108 | 0x109 => Ok(Arc::new(Simple { rdev, inode })),
         crate::kmsg::RDEV => crate::kmsg::open(inode, flags),
+        crate::rtc::RDEV => crate::rtc::open(inode),
         r if r >> 8 == crate::blk::MAJOR => crate::blk::open(inode, rdev),
         _ => crate::tty::open(inode, rdev, flags),
     }
