@@ -1074,7 +1074,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 15] = [
+    const STATIC: [&str; 16] = [
         "self",
         "thread-self",
         "version",
@@ -1090,6 +1090,7 @@ pub fn root() -> Arc<dyn Node> {
         "cmdline",
         "net",
         "vmstat",
+        "sysvipc",
     ];
     Arc::new(Dir {
         ino: 1,
@@ -1099,7 +1100,7 @@ pub fn root() -> Arc<dyn Node> {
                 .iter()
                 .map(|n| {
                     let k = match *n {
-                        "sys" => Kind::Dir,
+                        "sys" | "sysvipc" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -1144,6 +1145,29 @@ pub fn root() -> Arc<dyn Node> {
                 "cpuinfo" => genf(ino, || cpuinfo().into_bytes()),
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
                 "vmstat" => genf(ino, || vmstat().into_bytes()),
+                "sysvipc" => Arc::new(Dir {
+                    ino,
+                    parent: None,
+                    list: Box::new(|| {
+                        ["msg", "sem", "shm"]
+                            .iter()
+                            .map(|n| (n.to_string(), Kind::File))
+                            .collect()
+                    }),
+                    get: Box::new(|n| {
+                        crate::ipc::proc_file(n).ok_or(ENOENT)?;
+                        let ino = 140
+                            + ["msg", "sem", "shm"].iter().position(|x| *x == n).unwrap() as u64;
+                        let n: &'static str = match n {
+                            "msg" => "msg",
+                            "sem" => "sem",
+                            _ => "shm",
+                        };
+                        Ok(genf(ino, move || {
+                            crate::ipc::proc_file(n).unwrap_or_default().into_bytes()
+                        }))
+                    }),
+                }),
                 "uptime" => genf(ino, || {
                     let ns = crate::ns::clock_to_ns(7, crate::arch::time::monotonic_ns());
                     let idle = task::acct::CPU_IDLE.load(core::sync::atomic::Ordering::Relaxed)
@@ -1229,6 +1253,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "random",
                     ]
                     .iter()
+                    .chain(crate::ipc::SYSCTLS.iter())
                     .map(|n| {
                         (
                             n.to_string(),
@@ -1282,6 +1307,14 @@ fn sys_dir() -> Arc<dyn Node> {
                                 Ok(b.len())
                             }),
                         }),
+                        n if crate::ipc::sysctl(n).is_some() => {
+                            let i = crate::ipc::SYSCTLS.iter().position(|x| *x == n).unwrap();
+                            genf(150 + i as u64, move || {
+                                crate::ipc::sysctl(crate::ipc::SYSCTLS[i])
+                                    .unwrap_or_default()
+                                    .into_bytes()
+                            })
+                        }
                         "random" => {
                             let d: Arc<dyn Node> = Arc::new(Dir {
                                 ino: 120,

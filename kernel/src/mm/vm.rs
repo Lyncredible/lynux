@@ -202,7 +202,7 @@ impl MmInner {
         });
     }
 
-    fn range_free(&self, start: u64, end: u64) -> bool {
+    pub fn range_free(&self, start: u64, end: u64) -> bool {
         if let Some(v) = self.vmas.range(..end).next_back().map(|(_, v)| v) {
             if v.end > start {
                 return false;

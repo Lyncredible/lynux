@@ -43,6 +43,9 @@ cmd:htop
 cmd:lscpu
 cmd:lsblk
 cmd:blkid
+cmd:ipcs
+cmd:ipcmk
+cmd:ipcrm
 cmd:sqlite3
 cmd:perl
 tree:/usr/share/perl

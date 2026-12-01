@@ -6,7 +6,8 @@ as on Linux.
 ## Part 1
 - [x] Namespace set per process (`ns.rs`): UTS (hostname, domainname),
   mount (`path::MntNs`, own copy of the mount table; mounts are private,
-  with no propagation), and IPC (identity only; no SysV IPC exists).
+  with no propagation), and IPC (its System V objects, see
+  [27](27-sysvipc.md)).
 - [x] unshare(2): CLONE_NEWNS/NEWUTS/NEWIPC, CLONE_FS, CLONE_FILES,
   CLONE_SYSVSEM. clone with CLONE_NEW* flags. setns(2) with a namespace
   file or a pidfd; joining a mount namespace moves root and cwd to its

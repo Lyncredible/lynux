@@ -25,6 +25,7 @@ pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
+pub mod ipc;
 pub mod kmsg;
 pub mod ktest;
 pub mod mm;
