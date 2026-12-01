@@ -10,7 +10,7 @@ out=$(unshare -m sh -c '
   mount -t tmpfs ctr /tmp/c
   mkdir /tmp/c/usr /tmp/c/old /tmp/c/proc /tmp/c/etc /tmp/c/tmp
   mount --bind /usr /tmp/c/usr
-  for l in bin lib lib64 sbin; do [ -L /$l ] && cp -P /$l /tmp/c/$l; done
+  for l in bin lib lib64 sbin; do if [ -L /$l ]; then cp -P /$l /tmp/c/$l; fi; done
   echo inside > /tmp/c/etc/hostname
   cd /tmp/c
   pivot_root . old
@@ -32,16 +32,16 @@ echo "$out"
 echo "pivot_root ok"
 # mount --move carries submounts; chroot into a mount sees it as /.
 unshare -m sh -c '
-  set -e
+  step() { echo "move: $1 failed"; cat /proc/self/mounts; exit 1; }
   mkdir -p /tmp/m1 /tmp/m2
-  mount -t tmpfs a /tmp/m1 && mkdir /tmp/m1/s && mount -t tmpfs b /tmp/m1/s
+  mount -t tmpfs a /tmp/m1 && mkdir /tmp/m1/s && mount -t tmpfs b /tmp/m1/s || step setup
   touch /tmp/m1/s/f
-  mount --move /tmp/m1 /tmp/m2
-  [ -e /tmp/m2/s/f ] && [ ! -e /tmp/m1/s ]
-  findmnt -rn -o TARGET /tmp/m2/s | grep -qx /tmp/m2/s
-  mkdir -p /tmp/m2/usr && mount --bind /usr /tmp/m2/usr
-  for l in bin lib lib64; do [ -L /$l ] && cp -P /$l /tmp/m2/$l; done
-  chroot /tmp/m2 /usr/bin/sh -c "[ -e /s/f ] && [ ! -e /tests ]"
-' || fail "move/chroot"
+  mount --move /tmp/m1 /tmp/m2 || step "mount --move"
+  [ -e /tmp/m2/s/f ] && [ ! -e /tmp/m1/s ] || step moved
+  findmnt -rn -o TARGET /tmp/m2/s | grep -qx /tmp/m2/s || step "findmnt $(findmnt -rn -o TARGET /tmp/m2/s)"
+  mkdir -p /tmp/m2/usr && mount --bind /usr /tmp/m2/usr || step bind
+  for l in bin lib lib64; do if [ -L /$l ]; then cp -P /$l /tmp/m2/$l; fi; done
+  chroot /tmp/m2 /usr/bin/sh -c "[ -e /s/f ] && [ ! -e /tests ]" || step chroot
+' || fail "move/chroot ($(mount --version))"
 echo "move ok"
 echo "TEST PASS container"
