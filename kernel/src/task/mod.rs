@@ -196,6 +196,8 @@ pub struct Process {
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
+    /// cgroup v2 membership (inherited from the forking process).
+    pub cgroup: SpinLock<Arc<crate::cgroup::Cgroup>>,
     /// Supplementary groups (setgroups).
     pub groups: SpinLock<Vec<u32>>,
     pub ns: SpinLock<crate::ns::Namespaces>,
@@ -243,6 +245,7 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
+            cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
             ioprio: core::sync::atomic::AtomicU32::new(0),
