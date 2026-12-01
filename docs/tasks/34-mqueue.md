@@ -14,3 +14,7 @@
   read-only.
 - Tests: `mqueue` (vs reference Linux); `ipc` (util-linux `ipcmk -q`,
   `ipcrm --posix-mqueue`, Python producer/consumer).
+- [x] Review fixes: descriptors always close-on-exec; the registration is
+  dropped on every close by the registering process (new `Node::flush`,
+  called by close/dup2/close-on-exec/exit), not only on the last one; an RT
+  notification that cannot be queued no longer fails the send.

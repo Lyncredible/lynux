@@ -177,24 +177,33 @@ impl FdTable {
         if self.fds.len() <= i {
             self.fds.resize(i + 1, None);
         }
-        self.fds[i].replace(FdEntry { file, cloexec })
+        let old = self.fds[i].replace(FdEntry { file, cloexec });
+        if let Some(e) = &old {
+            e.file.node.flush();
+        }
+        old
     }
 
     pub fn close(&mut self, fd: i32) -> KResult<FdEntry> {
         if fd < 0 {
             return Err(EBADF);
         }
-        self.fds
+        let e = self
+            .fds
             .get_mut(fd as usize)
             .and_then(|e| e.take())
-            .ok_or(EBADF)
+            .ok_or(EBADF)?;
+        e.file.node.flush();
+        Ok(e)
     }
 
     pub fn close_on_exec(&mut self) -> Vec<FdEntry> {
         let mut closed = Vec::new();
         for e in self.fds.iter_mut() {
             if e.as_ref().is_some_and(|e| e.cloexec) {
-                closed.push(e.take().unwrap());
+                let e = e.take().unwrap();
+                e.file.node.flush();
+                closed.push(e);
             }
         }
         closed
