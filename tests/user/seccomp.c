@@ -266,6 +266,109 @@ static void untraced(void) {
     _exit(0);
 }
 
+// Variable shifts use the low five bits of X, as Linux: syscall `nr` is
+// allowed only if (a SHIFT x) == 0, which these never are.
+static long shift_filter(int nr, unsigned a, unsigned code, unsigned x) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, NR),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_LD | BPF_IMM, a),
+        BPF_STMT(BPF_LDX | BPF_IMM, x),
+        BPF_STMT(BPF_ALU | code | BPF_X, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 77),
+    };
+    struct sock_fprog p = {sizeof f / sizeof f[0], f};
+    return sc(SECCOMP_SET_MODE_FILTER, 0, &p);
+}
+
+static void shifts(void) {
+    nnp();
+    if (shift_filter(SYS_getppid, 1, BPF_LSH, 32)) _exit(1);
+    if (shift_filter(SYS_getuid, 2, BPF_RSH, 33)) _exit(2);
+    if (shift_filter(SYS_getgid, 1, BPF_LSH, 64)) _exit(3);
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || errno != 77) _exit(4);
+    errno = 0;
+    if (syscall(SYS_getuid) != -1 || errno != 77) _exit(5);
+    errno = 0;
+    if (syscall(SYS_getgid) != -1 || errno != 77) _exit(6);
+    _exit(0);
+}
+
+// A scratch cell stored before it is loaded is fine.
+static void scratch_ok(void) {
+    nnp();
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_IMM, 5),
+        BPF_STMT(BPF_ST, 0),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, NR),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_LDX | BPF_MEM, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {sizeof f / sizeof f[0], f};
+    _exit(sc(SECCOMP_SET_MODE_FILTER, 0, &p) == 0 ? 0 : 1);
+}
+
+// Strict mode kills only the thread that broke it.
+static void *strict_worker(void *a) {
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) == 0) syscall(SYS_getpid);
+    return a;
+}
+
+static void strict_threads(void) {
+    pthread_t t;
+    pthread_create(&t, 0, strict_worker, 0);
+    pthread_join(t, 0);
+    _exit(42);
+}
+
+// After a seccomp stop the syscall is rechecked under the thread's current
+// filters: here one a sibling TSYNC-installed while it was stopped.
+static int go[2], done[2];
+static void *installer(void *a) {
+    char c;
+    if (read(go[0], &c, 1) != 1) return a;
+    long r = install(SECCOMP_FILTER_FLAG_TSYNC, SYS_getpid, SECCOMP_RET_ERRNO | 55,
+                     SECCOMP_RET_ALLOW);
+    write(done[1], r == 0 ? "y" : "n", 1);
+    return a;
+}
+
+static int tsync_trace_test(void) {
+    if (pipe(go) || pipe(done)) return 0;
+    pid_t p = fork();
+    if (p == 0) {
+        alarm(10);
+        nnp();
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        if (install(0, SYS_getppid, SECCOMP_RET_TRACE, SECCOMP_RET_ALLOW)) _exit(1);
+        pthread_t t;
+        pthread_create(&t, 0, installer, 0);
+        errno = 0;
+        long r = syscall(SYS_getppid); // becomes getpid, now denied
+        _exit(r == -1 && errno == 55 ? 0 : 2);
+    }
+    int ws, ok = 0;
+    waitpid(p, &ws, 0);
+    ptrace(PTRACE_SETOPTIONS, p, 0, PTRACE_O_TRACESECCOMP);
+    ptrace(PTRACE_CONT, p, 0, 0);
+    waitpid(p, &ws, 0);
+    if (WIFSTOPPED(ws) && ws >> 8 == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8))) {
+        char c = 0;
+        write(go[1], "g", 1);
+        ok = read(done[0], &c, 1) == 1 && c == 'y';
+        ptrace(PTRACE_POKEUSER, p, offsetof(struct user_regs_struct, orig_rax), SYS_getpid);
+        ptrace(PTRACE_CONT, p, 0, 0);
+        waitpid(p, &ws, 0);
+    }
+    return ok && WIFEXITED(ws) && WEXITSTATUS(ws) == 0;
+}
+
 #ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
 #define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4)
 #endif
@@ -295,16 +398,33 @@ int main(int argc, char **argv) {
     struct sock_filter oob[] = {BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 64), BPF_STMT(BPF_RET | BPF_K, 0)};
     struct sock_filter jmp[] = {BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 5, 0), BPF_STMT(BPF_RET | BPF_K, 0)};
     struct sock_filter div0[] = {BPF_STMT(BPF_ALU | BPF_DIV | BPF_K, 0), BPF_STMT(BPF_RET | BPF_K, 0)};
-    struct sock_fprog bad[] = {{1, noret}, {2, oob}, {2, jmp}, {2, div0}, {0, noret}};
-    for (int i = 0; i < 5; i++) {
+    // Immediate shift >= 32; scratch loads not stored first (directly, or
+    // on one branch only).
+    struct sock_filter shk[] = {BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 32), BPF_STMT(BPF_RET | BPF_K, 0)};
+    struct sock_filter uninit[] = {BPF_STMT(BPF_LD | BPF_MEM, 0),
+                                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_filter partial[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, NR),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+        BPF_STMT(BPF_ST, 0),
+        BPF_STMT(BPF_LD | BPF_MEM, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog bad[] = {{1, noret}, {2, oob},    {2, jmp},     {2, div0},
+                               {0, noret}, {2, shk},    {2, uninit},  {5, partial}};
+    for (int i = 0; i < 8; i++) {
         errno = 0;
         CHECK(sc(SECCOMP_SET_MODE_FILTER, 0, &bad[i]) == -1 && errno == EINVAL);
     }
     CHECK(sc(SECCOMP_SET_MODE_FILTER, 0x400, &bad[0]) == -1 && errno == EINVAL);
     CHECK(prctl(PR_GET_SECCOMP) == 0);
+    int ws = child(scratch_ok);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    ws = child(shifts);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     puts("validate ok");
 
-    int ws = child(errno_action);
+    ws = child(errno_action);
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     ws = child(trap_action);
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
@@ -317,10 +437,13 @@ int main(int argc, char **argv) {
     ws = child(untraced);
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     CHECK(trace_test());
+    CHECK(tsync_trace_test());
     puts("actions ok");
 
     ws = child(strict);
     CHECK(WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL);
+    ws = child(strict_threads);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 42);
     ws = child(inherit);
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     ws = child(tsync);
