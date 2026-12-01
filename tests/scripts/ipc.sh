@@ -41,7 +41,14 @@ echo "python shm ok"
 # producer/consumer over libc's mq_* calls.
 mkdir -p /dev/mqueue
 mount -t mqueue mqueue /dev/mqueue
-ipcmk -q -n /work -p 0600 >/dev/null || fail "ipcmk -q"
+# util-linux before 2.40 has no POSIX IPC in ipcmk/ipcrm: create through
+# the filesystem instead.
+posix=$(ipcmk --help 2>&1 | grep -c posix-mqueue)
+if [ "$posix" -gt 0 ]; then
+  ipcmk -q -n /work -p 0600 >/dev/null || fail "ipcmk -q"
+else
+  : > /dev/mqueue/work || fail "create via mqueue fs"
+fi
 [ -f /dev/mqueue/work ] || fail "mqueue fs"
 grep -q '^QSIZE:0 ' /dev/mqueue/work || fail "QSIZE $(cat /dev/mqueue/work)"
 grep -q ' /dev/mqueue mqueue ' /proc/mounts || fail "mounts"
@@ -67,7 +74,11 @@ for _ in range(3):
 sys.exit(0 if got == [("job2", 5), ("job3", 3), ("job1", 1)] else print(got) or 1)
 PY
 python3 /tmp/mq.py || fail "python mq"
-ipcrm --posix-mqueue /work || fail "ipcrm --posix-mqueue"
+if [ "$posix" -gt 0 ]; then
+  ipcrm --posix-mqueue /work || fail "ipcrm --posix-mqueue"
+else
+  rm /dev/mqueue/work || fail "rm via mqueue fs"
+fi
 [ ! -e /dev/mqueue/work ] || fail "ipcrm mq"
 echo "mqueue ok"
 echo "TEST PASS ipc"
