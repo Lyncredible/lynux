@@ -23,6 +23,7 @@ pub const CAP_SYS_RAWIO: u32 = 17;
 pub const CAP_SYS_CHROOT: u32 = 18;
 pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_MKNOD: u32 = 27;
+pub const CAP_WAKE_ALARM: u32 = 35;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_FULL: u64 = (1 << (CAP_LAST_CAP + 1)) - 1;
 /// Capabilities tied to fsuid 0 (Linux CAP_FS_SET).
