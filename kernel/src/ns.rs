@@ -58,6 +58,8 @@ pub struct Uts {
 pub struct Ipc {
     pub id: u64,
     pub owner: Arc<UserNs>,
+    /// System V objects.
+    pub sysv: crate::ipc::State,
 }
 
 /// A process's namespaces.
@@ -89,6 +91,7 @@ pub fn init() -> Namespaces {
             ipc: Arc::new(Ipc {
                 id: INIT_IPC_ID,
                 owner: userns::init(),
+                sysv: crate::ipc::State::new(),
             }),
             pid: crate::pidns::init(),
             pid_children: crate::pidns::init(),
@@ -117,6 +120,7 @@ impl Namespaces {
             n.ipc = Arc::new(Ipc {
                 id: new_id(),
                 owner: owner.clone(),
+                sysv: crate::ipc::State::new(),
             });
         }
         if flags & CLONE_NEWNET != 0 {
@@ -301,8 +305,12 @@ pub fn unshare(flags: u64) -> KResult<()> {
     }
     let p = &crate::task::current().process;
     let c = *p.cred.lock();
-    let (n, user) = current().create(new, &c)?;
+    let old = current();
+    let (n, user) = old.create(new, &c)?;
     *p.ns.lock() = n;
+    if new & CLONE_NEWIPC != 0 {
+        crate::ipc::leave(p.pid, &old.ipc);
+    }
     if user {
         let mut c = p.cred.lock();
         cred::enter_ns(&mut c);
@@ -406,7 +414,11 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
         }
         n.pid_children = target.clone();
     }
+    let left_ipc = !Arc::ptr_eq(&cur.ipc, &n.ipc);
     *t.process.ns.lock() = n;
+    if left_ipc {
+        crate::ipc::leave(t.process.pid, &cur.ipc);
+    }
     if user {
         *t.process.cred.lock() = c;
     }
