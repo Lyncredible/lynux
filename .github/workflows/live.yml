@@ -19,7 +19,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y qemu-system-x86 cpio zsh bash gawk git curl ncurses-bin ca-certificates jq fzf less wget e2fsprogs util-linux python3 gcc make vim nano tmux strace sqlite3 perl procps htop file openssh-client bsdutils xxd lsof netcat-openbsd xz-utils bzip2 zstd rsync bc bsdextrautils unzip zip psmisc bind9-dnsutils socat patch gdb
+          sudo apt-get -o Acquire::Retries=5 install -y qemu-system-x86 cpio zsh bash gawk git curl ncurses-bin ca-certificates jq fzf less wget e2fsprogs util-linux python3 gcc make vim nano tmux strace sqlite3 perl procps htop file openssh-client bsdutils xxd lsof netcat-openbsd xz-utils bzip2 zstd rsync bc bsdextrautils unzip zip psmisc bind9-dnsutils socat patch gdb openssh-server
       - name: Toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@v2
