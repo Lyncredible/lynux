@@ -11,9 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,7 +40,7 @@ static void *idle(void *a) {
     return 0;
 }
 
-static volatile uint64_t *marker;
+static volatile uint64_t *marker, *shanon, *shfile;
 static char comm[32], exe[256];
 
 __attribute__((noinline)) static void crash(void) {
@@ -157,14 +159,25 @@ static void check_core(const char *path, pid_t pid) {
                 n = d + ((h->n_descsz + 3) & ~3);
             }
         }
-        uint64_t a = (uintptr_t)marker;
-        if (ph[i].p_type == PT_LOAD && a >= ph[i].p_vaddr && a + 8 <= ph[i].p_vaddr + ph[i].p_filesz) {
-            found = 1;
+        if (ph[i].p_type != PT_LOAD) continue;
+        // Private and shared anonymous memory is dumped; a shared file
+        // mapping is not.
+        uint64_t a = (uintptr_t)marker, sa = (uintptr_t)shanon, sf = (uintptr_t)shfile;
+        if (a >= ph[i].p_vaddr && a + 8 <= ph[i].p_vaddr + ph[i].p_filesz) {
+            found |= 1;
             CHECK(*(uint64_t *)(b + ph[i].p_offset + (a - ph[i].p_vaddr)) == 0x1122334455667788);
+        }
+        if (sa >= ph[i].p_vaddr && sa + 8 <= ph[i].p_vaddr + ph[i].p_filesz) {
+            found |= 2;
+            CHECK(*(uint64_t *)(b + ph[i].p_offset + (sa - ph[i].p_vaddr)) == 0x99aabbccddeeff00);
+        }
+        if (sf >= ph[i].p_vaddr && sf < ph[i].p_vaddr + ph[i].p_memsz) {
+            found |= 4;
+            CHECK(ph[i].p_filesz == 0);
         }
     }
     CHECK(prstatus == 2 && fp == 2 && psinfo == 1 && sinfo == 1 && auxv == 1 && files == 1);
-    CHECK(found);
+    CHECK(found == 7);
     free(b);
 }
 
@@ -180,6 +193,15 @@ int main(int argc, char **argv) {
     CHECK(chdir("/tmp") == 0);
     marker = malloc(8);
     *marker = 0x1122334455667788;
+    shanon = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(shanon != MAP_FAILED);
+    *shanon = 0x99aabbccddeeff00;
+    int sfd = open("/tmp/shared.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(sfd >= 0 && ftruncate(sfd, 4096) == 0);
+    shfile = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    CHECK(shfile != MAP_FAILED);
+    *shfile = 0x77;
+    close(sfd);
     char name[64];
 
     // RLIMIT_CORE 0 (the default): no core.
@@ -239,6 +261,40 @@ int main(int argc, char **argv) {
     CHECK(WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
     CHECK(stat("core", &s) == 0 && s.st_size <= 8192);
     unlink("core");
+    // A large untouched mapping past the limit adds nothing (file size
+    // within the limit, no walk through it).
+    void *big = mmap(0, 1UL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(big != MAP_FAILED);
+    rl.rlim_cur = 32 << 20; // more than the data, less than the mapping
+    CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
+    st = die(0);
+    CHECK(WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
+    // Linux counts only the bytes written (holes are skipped), so its file
+    // may extend past the limit; Lynux keeps the whole file within it.
+    CHECK(stat("core", &s) == 0 && s.st_blocks * 512 <= (16 << 20));
+    struct utsname un;
+    uname(&un);
+    if (strstr(un.release, "lynux")) CHECK(s.st_size <= (32 << 20));
+    unlink("core");
+    munmap(big, 1UL << 30);
+    // Lynux: an untouched page above the stack ends the core with a hole.
+    // Limit the dump to just before it: the file stays within the limit.
+    void *top = (void *)0x7ffffffff000;
+    if (strstr(un.release, "lynux") &&
+        mmap(top, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == top) {
+        rl.rlim_cur = RLIM_INFINITY;
+        CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
+        st = die(0);
+        CHECK(stat("core", &s) == 0 && WCOREDUMP(st));
+        unlink("core");
+        rl.rlim_cur = s.st_size - 4096;
+        CHECK(setrlimit(RLIMIT_CORE, &rl) == 0);
+        st = die(0);
+        CHECK(stat("core", &s) == 0 && WCOREDUMP(st) && (rlim_t)s.st_size <= rl.rlim_cur);
+        unlink("core");
+        munmap(top, 4096);
+    }
     puts("limits ok");
 
     if (fails == 0) puts("TEST PASS coredump");

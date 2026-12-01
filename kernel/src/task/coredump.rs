@@ -266,8 +266,13 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
             .map(|v| {
                 let fill = if v.prot & PROT_READ == 0 {
                     Fill::None
-                } else if v.file.is_none() || v.name.starts_with("/SYSV") {
+                } else if v.file.is_none() {
                     Fill::Present
+                } else if v.shared() && v.file.as_ref().is_some_and(|f| f.stat().nlink == 0) {
+                    // Shared anonymous memory (an unlinked backing file:
+                    // MAP_SHARED|MAP_ANONYMOUS, memfd, SysV shm), as Linux's
+                    // vma_dump_size; read through its file.
+                    Fill::All
                 } else if v.shared() {
                     Fill::None
                 } else if v.prot & PROT_WRITE != 0 {
@@ -333,7 +338,12 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let Some(f) = create(&name) else {
         return false;
     };
-    let mut w = Writer { f, limit, ok: true };
+    let mut w = Writer {
+        f,
+        limit,
+        ok: true,
+        cut: false,
+    };
     w.at(0, &head);
     w.at(notes_off, &notes);
     let mut off = (notes_off + notes.len() as u64 + PAGE - 1) & !(PAGE - 1);
@@ -341,7 +351,12 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     for s in &segs {
         let n = s.filesz();
         let mut a = s.start;
-        while a < s.start + n && w.ok {
+        while a < s.start + n && w.ok && !w.cut {
+            // Nothing past RLIMIT_CORE, holes included.
+            if off + (a - s.start) >= limit {
+                w.cut = true;
+                break;
+            }
             let got = match s.fill {
                 Fill::Present => {
                     let m = mm.inner.lock();
@@ -370,9 +385,9 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
         }
         off += n;
     }
-    // Holes at the end still count: size the file.
+    // Holes at the end still count: size the file (within the limit).
     if w.ok {
-        let _ = w.f.node.truncate(total);
+        let _ = w.f.node.truncate(total.min(limit));
     }
     true
 }
@@ -444,12 +459,15 @@ fn create(name: &str) -> Option<Arc<crate::fd::File>> {
 struct Writer {
     f: Arc<crate::fd::File>,
     limit: u64,
+    /// No write error.
     ok: bool,
+    /// RLIMIT_CORE reached: the rest is left out.
+    cut: bool,
 }
 
 impl Writer {
     fn at(&mut self, off: u64, b: &[u8]) {
-        if !self.ok {
+        if !self.ok || self.cut {
             return;
         }
         let n = (b.len() as u64).min(self.limit.saturating_sub(off)) as usize;
@@ -464,7 +482,7 @@ impl Writer {
             }
         }
         if n < b.len() {
-            self.ok = false; // RLIMIT_CORE reached
+            self.cut = true;
         }
     }
 }
