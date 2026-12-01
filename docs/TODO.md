@@ -43,3 +43,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 27 | [System V IPC](tasks/27-sysvipc.md) | [x] |
 
 | 28 | [Core dumps](tasks/28-coredump.md) | [x] |
+| 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |

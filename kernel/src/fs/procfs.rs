@@ -654,7 +654,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 22] = [
+    const NAMES: [(&str, Kind); 23] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -677,6 +677,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("net", Kind::Dir),
         ("mem", Kind::File),
         ("auxv", Kind::File),
+        ("cgroup", Kind::File),
     ];
     Arc::new(Dir {
         ino: ino_for(pid, 0, 0),
@@ -751,6 +752,11 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                     pid,
                     auxv: false,
                     mm: None,
+                }),
+                "cgroup" => genf(ino, move || {
+                    task::find_process(pid)
+                        .map(|p| crate::cgroup::proc_cgroup(&p).into_bytes())
+                        .unwrap_or_default()
                 }),
                 "auxv" => Arc::new(MemFile {
                     ino,
@@ -1055,6 +1061,7 @@ pub fn root() -> Arc<dyn Node> {
         "meminfo",
         "uptime",
         "mounts",
+        "cgroups",
         "filesystems",
         "loadavg",
         "stat",
@@ -1154,8 +1161,9 @@ pub fn root() -> Arc<dyn Node> {
                     .into_bytes()
                 }),
                 "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
+                "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
-                    b"nodev\ttmpfs\nnodev\tproc\n\text2\n\text3\n\text4\n".to_vec()
+                    b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tdevpts\n\text2\n\text3\n\text4\n".to_vec()
                 }),
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
