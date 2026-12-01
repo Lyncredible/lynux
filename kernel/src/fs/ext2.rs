@@ -1186,7 +1186,19 @@ impl Ext {
     }
 
     /// Write `exts` (sorted) as `ino`'s tree, reusing the `old` tree blocks.
-    fn ext_store(&mut self, ino: u32, exts: &[Extent], mut old: Vec<u32>) -> KResult<()> {
+    fn ext_store(&mut self, ino: u32, exts: &[Extent], old: Vec<u32>) -> KResult<()> {
+        self.ext_store_inner(ino, exts, old).map_err(|(e, _)| e)
+    }
+
+    /// ext_store; an error says whether the live tree (old tree blocks or
+    /// the cached inode) may already have changed. If not, nothing of the
+    /// new tree is referenced and its fresh blocks are given back.
+    fn ext_store_inner(
+        &mut self,
+        ino: u32,
+        exts: &[Extent],
+        mut old: Vec<u32>,
+    ) -> Result<(), (Errno, bool)> {
         let cap = (self.bs - 12) / 12;
         // Tree blocks needed, level by level, until the root (4 slots) holds the rest.
         let mut need = 0;
@@ -1201,19 +1213,26 @@ impl Ext {
             .copied()
             .unwrap_or((ino - 1) / self.ipg * self.bpg + self.first_data);
         let mut fresh = Vec::new();
+        let give_back = |s: &mut Self, fresh: &[u32], e: Errno| {
+            for &b in fresh {
+                let _ = s.free_block(b);
+            }
+            (e, false)
+        };
         while old.len() + fresh.len() < need {
             match self.alloc_block(goal) {
                 Ok(b) => fresh.push(b),
-                Err(e) => {
-                    for b in fresh {
-                        let _ = self.free_block(b);
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(give_back(self, &fresh, e)),
             }
         }
-        let mut pool: Vec<u32> = fresh.into_iter().chain(old.drain(..)).collect();
-        let seed = self.iseed(ino)?;
+        // Fresh blocks are used first (popped from the end): until an old
+        // block is rewritten, a failure leaves the live tree untouched.
+        let mut pool: Vec<u32> = old.drain(..).chain(fresh.iter().copied()).collect();
+        let seed = match self.iseed(ino) {
+            Ok(s) => s,
+            Err(e) => return Err(give_back(self, &fresh, e)),
+        };
+        let mut touched = false;
         let mut items: Vec<(u32, [u8; 12])> = exts
             .iter()
             .map(|e| {
@@ -1246,7 +1265,14 @@ impl Ext {
                     let c = crc32c(seed, &blk[..t]);
                     p32(&mut blk, t, c);
                 }
-                self.bwrite(b, &blk)?;
+                touched |= !fresh.contains(&b);
+                if let Err(e) = self.bwrite(b, &blk) {
+                    return Err(if touched {
+                        (e, true)
+                    } else {
+                        give_back(self, &fresh, e)
+                    });
+                }
                 self.cache.insert(b, blk);
                 let mut ie = [0u8; 12];
                 p32(&mut ie, 0, chunk[0].0);
@@ -1256,11 +1282,13 @@ impl Ext {
             items = next;
             depth += 1;
         }
+        // From here the live tree changes.
+        let t = |e| (e, true);
         // Blocks left over: the tree shrank.
         for b in pool {
-            self.free_block(b)?;
+            self.free_block(b).map_err(t)?;
         }
-        let r = self.raw(ino)?;
+        let r = self.raw(ino).map_err(t)?;
         r[I_BLOCK..I_BLOCK + 60].fill(0);
         p16(r, I_BLOCK, EXT_MAGIC);
         p16(r, I_BLOCK + 2, items.len() as u16);
@@ -1270,8 +1298,8 @@ impl Ext {
             let o = I_BLOCK + 12 + 12 * i;
             r[o..o + 12].copy_from_slice(&it.1);
         }
-        self.blocks_add(ino, need as i64 - old_count)?;
-        self.iwrite(ino)
+        self.blocks_add(ino, need as i64 - old_count).map_err(t)?;
+        self.iwrite(ino).map_err(t)
     }
 
     /// The extent containing logical block `lb`, following one path.
@@ -1417,9 +1445,11 @@ impl Ext {
             );
         }
         ext_merge(&mut exts);
-        if let Err(e) = self.ext_store(ino, &exts, tree) {
-            // The tree on disk is unchanged: release the data block.
-            if let Some(x) = fresh {
+        if let Err((e, touched)) = self.ext_store_inner(ino, &exts, tree) {
+            // Release the data block only if no tree can reference it; once
+            // the live tree changed it may, so it stays allocated (as an
+            // I/O error leaves it).
+            if let Some(x) = fresh.filter(|_| !touched) {
                 self.free_block(x)?;
                 self.blocks_add(ino, -1)?;
             }
@@ -2558,6 +2588,36 @@ impl Node for Inode {
             Kind::Fifo => crate::pipe::open_fifo(&*self, flags),
             Kind::Socket => Err(ENXIO),
             _ => Ok(self),
+        }
+    }
+
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        const FIBMAP: u32 = 1;
+        const FIGETBSZ: u32 = 2;
+        match cmd {
+            FIBMAP => {
+                // The physical block of a logical block (0 for a hole).
+                if !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO) {
+                    return Err(EPERM);
+                }
+                let lb: i32 = crate::uaccess::read(arg)?;
+                if lb < 0 {
+                    return Err(EINVAL);
+                }
+                let mut e = self.ext();
+                if e.kind(self.ino)? != Kind::File {
+                    return Err(EINVAL);
+                }
+                let b = e.bmap(self.ino, lb as u64, false)?;
+                crate::uaccess::write::<i32>(arg, b as i32)?;
+                Ok(0)
+            }
+            FIGETBSZ => {
+                let bs = self.ext().bs as i32;
+                crate::uaccess::write::<i32>(arg, bs)?;
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
         }
     }
 

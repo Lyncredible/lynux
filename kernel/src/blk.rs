@@ -132,6 +132,9 @@ pub struct Disk {
     pub read_only: bool,
     flush: bool,
     vq: SpinLock<Vq>,
+    /// Test hook (sysfs lynux_fail_after): successful writes left before
+    /// one write fails with EIO; -1 = off.
+    pub fail_after: core::sync::atomic::AtomicI64,
 }
 
 impl Disk {
@@ -163,6 +166,16 @@ impl Disk {
     pub fn write(&self, mut sector: u64, buf: &[u8]) -> KResult<()> {
         if self.read_only {
             return Err(EROFS);
+        }
+        use core::sync::atomic::Ordering::Relaxed;
+        match self.fail_after.load(Relaxed) {
+            0 => {
+                // One transient error, then writes work again.
+                self.fail_after.store(-1, Relaxed);
+                return Err(EIO);
+            }
+            n if n > 0 => self.fail_after.store(n - 1, Relaxed),
+            _ => {}
         }
         if !buf.len().is_multiple_of(SECTOR) || sector + (buf.len() / SECTOR) as u64 > self.sectors
         {
@@ -266,6 +279,7 @@ fn probe_one(d: &crate::pci::Dev, idx: usize) -> Option<Disk> {
             sectors,
             read_only: f & F_RO != 0,
             flush: f & F_FLUSH != 0,
+            fail_after: core::sync::atomic::AtomicI64::new(-1),
             vq: SpinLock::new(Vq {
                 io,
                 size,

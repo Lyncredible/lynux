@@ -118,6 +118,8 @@ def register(test):
         " && debugfs -w -R \"write $d/a pre\" $IMG && debugfs -w -R 'fallocate /pre 1 1' $IMG && rm -rf $d",
         size=64, ty="ext4", boots=2,
         check=FSCK + " && ! debugfs -R 'ex /pre' $IMG 2>/dev/null | grep -q Uninit")
+    # I/O errors injected mid-operation leave the image inconsistent: no fsck.
+    ext("ext4-fail", "ext4fail", "mkfs.ext4 -q -F $IMG", size=16, ty="ext4", check="true")
     ext("ext4-host", "host", POP + " && mkfs.ext4 -q -F -d $d $IMG" + HX + " && rm -rf $d", ty="ext4",
         check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
         " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux")

@@ -48,7 +48,12 @@ pub struct TmpNode {
     /// Pipe backing a FIFO node, created on first open.
     pub fifo: SpinLock<Option<Arc<dyn Node>>>,
     xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
+    /// A writable attribute of a sealed instance (sysfs): called with what
+    /// is written, which then replaces the contents.
+    pub store: SpinLock<Option<Store>>,
 }
+
+pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
 
 impl Drop for TmpNode {
     fn drop(&mut self) {
@@ -92,6 +97,7 @@ impl TmpNode {
             me: me.clone(),
             fifo: SpinLock::new(None),
             xattrs: SpinLock::new(BTreeMap::new()),
+            store: SpinLock::new(None),
         })
     }
 
@@ -208,8 +214,12 @@ impl Node for TmpNode {
     }
 
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
-        if self.sealed() && flags & 3 != 0 && self.kind() == Kind::File {
-            return Err(EACCES); // no writable attributes
+        if self.sealed()
+            && flags & 3 != 0
+            && self.kind() == Kind::File
+            && self.store.lock().is_none()
+        {
+            return Err(EACCES); // a read-only attribute
         }
         match self.kind() {
             Kind::CharDev | Kind::BlockDev => {
@@ -252,8 +262,15 @@ impl Node for TmpNode {
         Ok(n)
     }
 
-    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        self.check_mutable()?;
+    fn write_at(&self, mut off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if self.sealed() {
+            let store = self.store.lock().clone().ok_or(EPERM)?;
+            store(buf)?;
+            if let Data::File { size, .. } = &mut *self.data.lock() {
+                *size = 0;
+            }
+            off = 0;
+        }
         {
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {

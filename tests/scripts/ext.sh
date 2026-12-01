@@ -124,6 +124,42 @@ ext4edge)
   [ "$(stat -c %s /mnt/pre)" = 8192 ] || fail pre-size
   umount /mnt
   ;;
+ext4fail)
+  # A write error (lynux_fail_after) at each point while a fifth extent
+  # grows the tree: afterwards no block the (open) inode maps goes to
+  # another file.
+  mount -t ext4 /dev/vda /mnt
+  F=/sys/block/vda/lynux_fail_after
+  [ "$(cat $F)" = -1 ] || fail hook
+  blk() { head -c 4096 /dev/zero | tr '\0' "$1"; }
+  n=0 ok= fails=0
+  while [ $n -lt 80 ] && [ -z "$ok" ]; do
+    rm -f /mnt/g /mnt/o
+    for i in 0 2 4 6; do blk G | dd of=/mnt/g bs=4096 seek=$i conv=notrunc 2>/dev/null; done
+    dd if=/dev/null of=/mnt/g bs=4096 seek=10 2>/dev/null
+    [ "$(stat -c %s /mnt/g)" = 40960 ] || fail size
+    sync
+    # Held open: the cached inode (what a failed write left) stays live.
+    exec 3< /mnt/g
+    echo $n > $F
+    if blk V | dd of=/mnt/g bs=4096 seek=8 conv=notrunc 2>/dev/null; then ok=1; else fails=$((fails + 1)); fi
+    echo -1 > $F
+    b=$(/tests/fibmap /mnt/g 8) || fail fibmap
+    echo "n=$n ok=$ok mapped=$b free=$(stat -f -c %f /mnt)"
+    # Another file takes every free block.
+    dd if=/dev/zero of=/mnt/o bs=4096 2>/dev/null || true
+    if [ "$b" != 0 ] && /tests/fibmap /mnt/o all | grep -qx "$b"; then
+      fail "n=$n: block $b of g given to o"
+    fi
+    exec 3<&-
+    n=$((n + 1))
+  done
+  [ -n "$ok" ] && [ $fails -gt 2 ] || fail "ok=$ok fails=$fails"
+  echo "failures $fails"
+  [ "$(/tests/fibmap /mnt/g 8)" != 0 ] || fail mapped
+  [ "$(dd if=/mnt/g bs=4096 skip=8 count=1 2>/dev/null | tr -d V | wc -c)" = 0 ] || fail content
+  umount /mnt
+  ;;
 ext4ro)
   # A feature this driver cannot write (bigalloc): read-only.
   mount -t ext4 /dev/vda /mnt
