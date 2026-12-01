@@ -34,6 +34,8 @@ pub struct MntNs {
     /// The user namespace whose CAP_SYS_ADMIN governs mounting here.
     pub owner: Arc<crate::userns::UserNs>,
     mounts: SpinLock<Vec<Mount>>,
+    /// The namespace's root after pivot_root (None: the global root).
+    root: SpinLock<Option<(Arc<dyn Node>, MountInfo)>>,
 }
 
 /// Every live mount namespace (for "still mounted elsewhere" checks).
@@ -46,6 +48,7 @@ impl MntNs {
             id,
             owner,
             mounts: SpinLock::new(mounts),
+            root: SpinLock::new(None),
         });
         let mut all = ALL_MNT.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -62,7 +65,28 @@ impl MntNs {
                 x.locked = true;
             }
         }
-        MntNs::with(crate::ns::new_id(), owner, m)
+        let ns = MntNs::with(crate::ns::new_id(), owner, m);
+        *ns.root.lock() = self.root.lock().clone();
+        ns
+    }
+    /// The namespace's root directory.
+    pub fn root_node(&self) -> Arc<dyn Node> {
+        self.root.lock().as_ref().map_or_else(root, |r| r.0.clone())
+    }
+    /// The root's /proc/mounts entry.
+    pub fn root_info(&self) -> MountInfo {
+        self.root.lock().as_ref().map_or_else(
+            || {
+                root_info().unwrap_or(MountInfo {
+                    source: "rootfs".into(),
+                    target: "/".into(),
+                    fstype: "rootfs".into(),
+                    ro: false,
+                    dev: 0,
+                })
+            },
+            |r| r.1.clone(),
+        )
     }
 }
 
@@ -232,7 +256,7 @@ fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
 /// Root directory of the mount containing directory `n`: climb ".." until
 /// a mounted filesystem's root or the global root.
 fn mount_root(n: &Arc<dyn Node>) -> (u64, u64) {
-    let top = key(&root());
+    let top = key(&table().root_node());
     let mut n = n.clone();
     for _ in 0..4096 {
         if key(&n) == top || mount_point_of(&n).is_some() {
@@ -526,4 +550,260 @@ pub fn path_join(dir: &str, name: &str) -> String {
     } else {
         alloc::format!("{}/{}", dir, name)
     }
+}
+
+/// `rel` (relative to a root at `root_path`) in namespace path space.
+pub fn abs_path(root_path: &str, rel: &str) -> String {
+    if root_path == "/" {
+        rel.to_string()
+    } else if rel == "/" {
+        root_path.to_string()
+    } else {
+        alloc::format!("{root_path}{rel}")
+    }
+}
+
+/// `p` relative to `base` ("/" when equal), or None when not beneath it.
+pub fn beneath(p: &str, base: &str) -> Option<String> {
+    if base == "/" {
+        return Some(p.to_string());
+    }
+    if p == base {
+        return Some("/".to_string());
+    }
+    p.strip_prefix(base)
+        .filter(|r| r.starts_with('/'))
+        .map(|r| r.to_string())
+}
+
+/// The caller's root in namespace path space.
+pub fn root_path() -> String {
+    crate::task::current().fs().lock().root_path.clone()
+}
+
+/// The mounts (and namespace root entry) visible from the caller's root,
+/// with targets relative to it, as Linux /proc/<pid>/mounts.
+pub fn visible_mounts(ns: &MntNs, root_path: &str) -> Vec<MountInfo> {
+    let mut v = Vec::new();
+    if root_path == "/" {
+        v.push(ns.root_info());
+    }
+    for m in ns.mounts.lock().iter() {
+        if let Some(t) = beneath(&m.info.target, root_path) {
+            let mut i = m.info.clone();
+            i.target = t;
+            v.push(i);
+        }
+    }
+    v
+}
+
+/// The topmost mount stacked on `n` (umount's LOOKUP_MOUNTPOINT).
+pub fn topmost(n: Arc<dyn Node>) -> Arc<dyn Node> {
+    let mut n = n;
+    for _ in 0..64 {
+        match mounted_on(&n) {
+            Some(r) if key(&r) != key(&n) => n = r,
+            _ => break,
+        }
+    }
+    n
+}
+
+/// Every filesystem context of processes in mount namespace `ns`.
+fn contexts(ns: &Arc<MntNs>) -> Vec<Arc<SpinLock<crate::task::FsCtx>>> {
+    let mut v: Vec<Arc<SpinLock<crate::task::FsCtx>>> = Vec::new();
+    for p in crate::task::all_processes() {
+        if !Arc::ptr_eq(&p.ns.lock().mnt, ns) {
+            continue;
+        }
+        for t in p.threads.lock().iter() {
+            let f = t.fs();
+            if !v.iter().any(|x| Arc::ptr_eq(x, &f)) {
+                v.push(f);
+            }
+        }
+    }
+    v
+}
+
+/// Re-express every root and cwd path in `ns` through `map` (absolute
+/// paths); `fix` may also replace the nodes (pivot_root).
+fn rebase(
+    ns: &Arc<MntNs>,
+    map: &dyn Fn(&str) -> Option<String>,
+    fix: &dyn Fn(&mut crate::task::FsCtx),
+) {
+    for f in contexts(ns) {
+        let mut c = f.lock();
+        let cwd_abs = abs_path(&c.root_path, &c.cwd.path);
+        let root = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
+        let cwd = map(&cwd_abs).unwrap_or(cwd_abs);
+        c.cwd.path = beneath(&cwd, &root).unwrap_or_else(|| "/".into());
+        c.root_path = root;
+        fix(&mut c);
+    }
+}
+
+/// mount(MS_MOVE): move the mount rooted at `src` (at absolute `from`)
+/// onto `point` (absolute `to`), with everything mounted below it.
+pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &str) -> KResult<()> {
+    let ns = table();
+    {
+        let mut m = ns.mounts.lock();
+        let k = key(src);
+        let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+        if m[i].locked {
+            return Err(EINVAL);
+        }
+        if beneath(to, from).is_some() {
+            return Err(ELOOP); // into itself
+        }
+        let t = m[i].info.target.clone();
+        // The moved subtree goes last, keeping submounts after their parents.
+        let mut moved = Vec::new();
+        let mut j = i;
+        while j < m.len() {
+            if j == i || beneath(&m[j].info.target, &t).is_some() {
+                moved.push(m.remove(j));
+            } else {
+                j += 1;
+            }
+        }
+        for (n, mut x) in moved.into_iter().enumerate() {
+            let rest = beneath(&x.info.target, &t).unwrap();
+            x.info.target = abs_path(to, &rest);
+            if n == 0 {
+                x.point = point.clone();
+            }
+            m.push(x);
+        }
+    }
+    let (from, to) = (from.to_string(), to.to_string());
+    rebase(
+        &ns,
+        &|p| beneath(p, &from).map(|r| abs_path(&to, &r)),
+        &|_| {},
+    );
+    Ok(())
+}
+
+/// pivot_root(2): `new_root` (a mount root at absolute `new_abs`) becomes
+/// the root of the caller's namespace and the old root (the caller's root,
+/// at `old_abs`) is mounted on `put_old` (absolute `put_abs`). Processes
+/// whose root or cwd was the old root move to the new one.
+pub fn pivot_root(
+    old_root: &Arc<dyn Node>,
+    old_abs: &str,
+    new_root: &Arc<dyn Node>,
+    new_abs: &str,
+    put_old: Arc<dyn Node>,
+    put_abs: &str,
+) -> KResult<()> {
+    let ns = table();
+    let ok = key(old_root);
+    let nk = key(new_root);
+    // Neither may be on the current root's mount.
+    if ok == nk || mount_root(new_root) == ok || mount_root(&put_old) == ok {
+        return Err(EBUSY);
+    }
+    let put_rel = beneath(put_abs, new_abs).ok_or(EINVAL)?;
+    {
+        let mut m = ns.mounts.lock();
+        let ni = m
+            .iter()
+            .rposition(|x| key(&x.root) == nk && x.info.target == new_abs)
+            .ok_or(EINVAL)?;
+        if m[ni].locked {
+            return Err(EINVAL);
+        }
+        // The old root must be a mount: the namespace root (the initramfs
+        // too, as Linux since rootfs sits on nullfs) or one chrooted into.
+        let old_info = if old_abs == "/" && key(&ns.root_node()) == ok {
+            ns.root_info()
+        } else {
+            let oi = m
+                .iter()
+                .rposition(|x| key(&x.root) == ok && x.info.target == old_abs)
+                .ok_or(EINVAL)?;
+            m[oi].info.clone()
+        };
+        let mut new_info = m[ni].info.clone();
+        new_info.target = "/".into();
+        let mut out = Vec::new();
+        out.push(Mount {
+            point: put_old,
+            root: old_root.clone(),
+            info: MountInfo {
+                target: put_rel.clone(),
+                ..old_info
+            },
+            locked: false,
+            lock_ro: false,
+        });
+        for (i, mut x) in m.drain(..).enumerate() {
+            if i == ni || (key(&x.root) == ok && x.info.target == old_abs) {
+                continue;
+            }
+            if let Some(r) = beneath(&x.info.target, new_abs) {
+                x.info.target = r;
+            } else if let Some(r) = beneath(&x.info.target, old_abs) {
+                x.info.target = abs_path(&put_rel, &r);
+            } else {
+                continue; // unreachable from the new root
+            }
+            out.push(x);
+        }
+        // Submounts of the new root before those of the old one at put_old.
+        let (under_old, rest): (Vec<Mount>, Vec<Mount>) = out
+            .into_iter()
+            .partition(|x| beneath(&x.info.target, &put_rel).is_some());
+        *m = rest;
+        let (first, others): (Vec<Mount>, Vec<Mount>) =
+            under_old.into_iter().partition(|x| key(&x.root) == ok);
+        m.extend(first);
+        m.extend(others);
+        *ns.root.lock() = Some((new_root.clone(), new_info));
+    }
+    let (o, n, pr) = (old_abs.to_string(), new_abs.to_string(), put_rel.clone());
+    let nr = new_root.clone();
+    rebase(
+        &ns,
+        &|p| beneath(p, &n).or_else(|| beneath(p, &o).map(|r| abs_path(&pr, &r))),
+        &|c| {
+            if key(&c.root) == ok {
+                c.root = nr.clone();
+                c.root_path = "/".into();
+            }
+            if key(&c.cwd.node) == ok {
+                c.cwd = Base {
+                    node: nr.clone(),
+                    path: "/".into(),
+                };
+            }
+        },
+    );
+    Ok(())
+}
+
+/// umount2(MNT_DETACH): the mount rooted at `root` and everything below it.
+pub fn umount_tree(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+    let t = table();
+    let mut m = t.mounts.lock();
+    let k = key(root);
+    let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+    if m[i].locked {
+        return Err(EINVAL);
+    }
+    let target = m[i].info.target.clone();
+    let info = m.remove(i).info;
+    let mut j = i;
+    while j < m.len() {
+        if beneath(&m[j].info.target, &target).is_some() && !m[j].locked {
+            m.remove(j);
+        } else {
+            j += 1;
+        }
+    }
+    Ok(info)
 }

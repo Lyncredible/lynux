@@ -57,13 +57,18 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
         return Ok(0);
     }
-    if flags & MS_MOVE != 0 {
-        return Err(EINVAL);
-    }
     if t.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
     let spath = opt_str(src)?;
+    let rp = path::root_path();
+    if flags & MS_MOVE != 0 {
+        let s = lookup_at(AT_FDCWD, &spath, true)?;
+        path::mount_of(&s.node).ok_or(EINVAL)?;
+        let (from, to) = (path::abs_path(&rp, &s.path), path::abs_path(&rp, &t.path));
+        path::move_mount(&s.node, t.node, &from, &to)?;
+        return Ok(0);
+    }
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
@@ -71,8 +76,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
             t.node,
             s.node,
             MountInfo {
-                source: s.path,
-                target: t.path,
+                source: path::abs_path(&rp, &s.path),
+                target: path::abs_path(&rp, &t.path),
                 fstype: "none".into(),
                 ro,
                 dev,
@@ -126,7 +131,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         root,
         MountInfo {
             source,
-            target: t.path,
+            target: path::abs_path(&rp, &t.path),
             fstype: ty,
             ro,
             dev,
@@ -141,9 +146,14 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     }
     admin()?;
     let tpath = uaccess::read_cstr(target, 4096)?;
-    let t = lookup_at(AT_FDCWD, &tpath, true)?;
+    let mut t = lookup_at(AT_FDCWD, &tpath, true)?;
+    // The topmost mount there (pivot_root(".", ".") stacks the old root).
+    t.node = path::topmost(t.node);
     path::mount_of(&t.node).ok_or(EINVAL)?;
-    path::umount_check(&t.node)?;
+    let detach = flags & MNT_DETACH != 0;
+    if !detach {
+        path::umount_check(&t.node)?;
+    }
     // Still mounted in another namespace: only this one's entry goes.
     let elsewhere = path::mounted_elsewhere(&t.node);
     if let Some(fs) = ext2::fs_of(&t.node).filter(|_| !elsewhere) {
@@ -158,7 +168,29 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
         // A lazily detached volume is flushed when its last reference goes
         // (Fs::drop); until then the disk cannot be mounted again.
     }
-    path::umount(&t.node)?;
+    if detach {
+        path::umount_tree(&t.node)?;
+    } else {
+        path::umount(&t.node)?;
+    }
+    Ok(0)
+}
+
+/// pivot_root(2).
+pub fn sys_pivot_root(new: u64, old: u64) -> KResult<u64> {
+    admin()?;
+    let n = lookup_at(AT_FDCWD, &uaccess::read_cstr(new, 4096)?, true)?;
+    let o = lookup_at(AT_FDCWD, &uaccess::read_cstr(old, 4096)?, true)?;
+    if n.node.kind() != Kind::Dir || o.node.kind() != Kind::Dir {
+        return Err(ENOTDIR);
+    }
+    let (root, rp) = {
+        let f = crate::task::current().fs();
+        let c = f.lock();
+        (c.root.clone(), c.root_path.clone())
+    };
+    let (na, oa) = (path::abs_path(&rp, &n.path), path::abs_path(&rp, &o.path));
+    path::pivot_root(&root, &rp, &n.node, &na, o.node, &oa)?;
     Ok(0)
 }
 

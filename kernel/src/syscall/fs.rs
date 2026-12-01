@@ -826,7 +826,10 @@ pub fn sys_chroot(p: u64) -> KResult<u64> {
         return Err(ENOTDIR);
     }
     perm::check(&*r.node, MAY_EXEC)?;
-    current().fs().lock().root = r.node;
+    let f = current().fs();
+    let mut c = f.lock();
+    c.root_path = crate::fs::path::abs_path(&c.root_path, &r.path);
+    c.root = r.node;
     Ok(0)
 }
 
