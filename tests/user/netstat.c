@@ -172,12 +172,20 @@ int main(void) {
     va.sin6_port = htons(7904);
     CHECK(bind(v1, (void *)&va, sizeof va) == 0);
     for (int i = 0; i < 2; i++) {
-        long ipin = snmp("Ip", "InReceives"), ipout = snmp("Ip", "OutRequests");
-        dev_lo(&rxp0, &txp0, &rxb0);
-        CHECK(sendto(v2, "z", 1, 0, (void *)&va, sizeof va) == 1 && recv(v1, buf, sizeof buf, 0) == 1);
-        dev_lo(&rxp, &txp, &rxb);
+        // Ip counts every interface: unrelated IPv4 traffic on the other
+        // NIC may land in the window, so retry; an IPv6 datagram counted as
+        // IPv4 would fail every attempt.
+        int same = 0;
+        for (int try = 0; try < 5 && !same; try++) {
+            long ipin = snmp("Ip", "InReceives"), ipout = snmp("Ip", "OutRequests");
+            dev_lo(&rxp0, &txp0, &rxb0);
+            CHECK(sendto(v2, "z", 1, 0, (void *)&va, sizeof va) == 1 &&
+                  recv(v1, buf, sizeof buf, 0) == 1);
+            dev_lo(&rxp, &txp, &rxb);
+            same = snmp("Ip", "InReceives") == ipin && snmp("Ip", "OutRequests") == ipout;
+        }
+        CHECK(same);
         CHECK(snmp("Udp", "InDatagrams") == 2 && snmp("Udp", "OutDatagrams") == 2);
-        CHECK(snmp("Ip", "InReceives") == ipin && snmp("Ip", "OutRequests") == ipout);
         // The first send may resolve the neighbor; the second is exact.
         if (i == 1)
             CHECK(rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 49);
