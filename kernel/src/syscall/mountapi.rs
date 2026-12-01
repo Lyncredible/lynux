@@ -47,7 +47,12 @@ fn set_detached(f: &Arc<File>, info: Option<MountInfo>) {
 
 /// A path argument, or with `empty` and "" the file `dfd`: the node, its
 /// absolute path, and the file when it came from one.
-fn resolve(dfd: i32, p: u64, empty: bool, follow: bool) -> KResult<(Arc<dyn Node>, String, Option<Arc<File>>)> {
+fn resolve(
+    dfd: i32,
+    p: u64,
+    empty: bool,
+    follow: bool,
+) -> KResult<(Arc<dyn Node>, String, Option<Arc<File>>)> {
     let s = uaccess::read_cstr(p, 4096)?;
     if s.is_empty() {
         if !empty {
@@ -138,16 +143,39 @@ fn new_ctx(c: Ctx, cloexec: bool) -> KResult<u64> {
 /// superblock flags every filesystem takes.
 fn known_param(ty: &str, key: &str) -> bool {
     const SB: &[&str] = &[
-        "source", "ro", "rw", "sync", "async", "dirsync", "lazytime", "nolazytime", "mand",
-        "nomand", "silent", "posixacl", "noposixacl",
+        "source",
+        "ro",
+        "rw",
+        "sync",
+        "async",
+        "dirsync",
+        "lazytime",
+        "nolazytime",
+        "mand",
+        "nomand",
+        "silent",
+        "posixacl",
+        "noposixacl",
     ];
     if SB.contains(&key) {
         return true;
     }
     let own: &[&str] = match ty {
         "tmpfs" => &[
-            "size", "nr_blocks", "nr_inodes", "mode", "uid", "gid", "huge", "mpol", "inode32",
-            "inode64", "noswap", "quota", "usrquota", "grpquota",
+            "size",
+            "nr_blocks",
+            "nr_inodes",
+            "mode",
+            "uid",
+            "gid",
+            "huge",
+            "mpol",
+            "inode32",
+            "inode64",
+            "noswap",
+            "quota",
+            "usrquota",
+            "grpquota",
         ],
         "proc" => &["hidepid", "gid", "subset", "pidns"],
         "devpts" => &["uid", "gid", "mode", "ptmxmode", "newinstance", "max"],
@@ -165,7 +193,9 @@ fn known_param(ty: &str, key: &str) -> bool {
     own.contains(&key)
 }
 
-const FS_TYPES: &[&str] = &["ext2", "ext3", "ext4", "tmpfs", "proc", "sysfs", "cgroup2", "devpts"];
+const FS_TYPES: &[&str] = &[
+    "ext2", "ext3", "ext4", "tmpfs", "proc", "sysfs", "cgroup2", "devpts",
+];
 
 /// fsopen(2).
 pub fn sys_fsopen(name: u64, flags: u32) -> KResult<u64> {
@@ -339,14 +369,20 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
 /// the mount there (submounts are not copied).
 pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     const CLONE: u32 = 1;
-    let known = CLONE | O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW;
+    let known =
+        CLONE | O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW;
     if flags & !known != 0 || (flags & AT_RECURSIVE != 0 && flags & CLONE == 0) {
         return Err(EINVAL);
     }
     if flags & CLONE != 0 {
         admin()?;
     }
-    let (node, abs, src) = resolve(dfd, p, flags & AT_EMPTY_PATH != 0, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let (node, abs, src) = resolve(
+        dfd,
+        p,
+        flags & AT_EMPTY_PATH != 0,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+    )?;
     let cloexec = flags & O_CLOEXEC != 0;
     if flags & CLONE == 0 {
         return install_fd(File::new(node, O_PATH, abs), cloexec);
@@ -385,7 +421,8 @@ pub fn sys_move_mount(fdfd: i32, fp: u64, tdfd: i32, tp: u64, flags: u32) -> KRe
         return Err(EINVAL); // not supported
     }
     admin()?;
-    let (snode, sabs, sfile) = resolve(fdfd, fp, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
+    let (snode, sabs, sfile) =
+        resolve(fdfd, fp, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
     let (tnode, tabs, _) = resolve(tdfd, tp, flags & T_EMPTY_PATH != 0, flags & T_SYMLINKS != 0)?;
     if tnode.kind() != Kind::Dir {
         return Err(ENOTDIR);
@@ -430,7 +467,12 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         return Err(EINVAL);
     }
     admin()?;
-    let (node, abs, f) = resolve(dfd, p, flags & AT_EMPTY_PATH != 0, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let (node, abs, f) = resolve(
+        dfd,
+        p,
+        flags & AT_EMPTY_PATH != 0,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+    )?;
     // Cleared, then set (both: set).
     let ro = if set & MOUNT_ATTR_RDONLY != 0 {
         Some(true)
