@@ -43,7 +43,7 @@ mkdir -p /dev/mqueue
 mount -t mqueue mqueue /dev/mqueue
 # util-linux before 2.40 has no POSIX IPC in ipcmk/ipcrm: create through
 # the filesystem instead.
-posix=$(ipcmk --help 2>&1 | grep -c posix-mqueue)
+posix=$(ipcmk --help 2>&1 | grep -c posix-mqueue || true)
 if [ "$posix" -gt 0 ]; then
   ipcmk -q -n /work -p 0600 >/dev/null || fail "ipcmk -q"
 else
