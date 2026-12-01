@@ -14,3 +14,6 @@
   of `/` cannot be the new root); no propagation.
 - Tests: `pivot` (vs reference Linux); `container` (util-linux `unshare`,
   `pivot_root`, `umount -l`, `mount --move`, `findmnt`, `chroot`).
+- [x] Review fix: after pivot_root, working directories are recomputed
+  against the root each process ends up with (cwd under the new root of a
+  process whose root was the old one).
