@@ -43,3 +43,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 
 | 28 | [Core dumps](tasks/28-coredump.md) | [x] |
 | 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |
+| 32 | [Queued signals with siginfo](tasks/32-siginfo.md) | [x] |

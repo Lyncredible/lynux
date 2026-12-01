@@ -20,7 +20,18 @@ grep -q 'openat(AT_FDCWD, "/nonexistent", O_RDONLY) = -1 ENOENT (No such file or
 grep -q 'mmap' e.txt && fail filter
 # Signals are shown and delivered.
 strace -o s.txt sh -c 'trap "echo got" USR1; kill -USR1 $$' > sig.out
-grep -q 'SIGUSR1 {si_signo=SIGUSR1' s.txt || fail signal "$(grep -- --- s.txt)"
+grep -q 'SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=[1-9][0-9]*, si_uid=0}' s.txt || fail signal "$(grep -- --- s.txt)"
+# sigqueue's value reaches the handler (python's signal.sigwaitinfo too).
+python3 -c '
+import os, signal, ctypes
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGRTMIN})
+libc = ctypes.CDLL(None)
+for v in (5, 6):
+    assert libc.sigqueue(os.getpid(), signal.SIGRTMIN, ctypes.c_void_p(v)) == 0
+a = signal.sigwaitinfo({signal.SIGRTMIN}); b = signal.sigwaitinfo({signal.SIGRTMIN})
+assert (a.si_code, a.si_pid, a.si_status, b.si_status) == (-1, os.getpid(), 5, 6), (a, b)
+print("sigqueue ok")' > q.out 2>&1
+grep -q "sigqueue ok" q.out || fail sigqueue "$(cat q.out)"
 [ "$(cat sig.out)" = got ] || fail signal-delivery
 # -c summary.
 strace -c -o c.txt ls / > /dev/null || fail summary-run
