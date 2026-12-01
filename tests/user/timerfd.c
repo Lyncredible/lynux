@@ -159,6 +159,22 @@ static void t_misc(void) {
     CHECK(pwritev2(fd, &xy, 1, -1, RWF_APPEND) == 2);
     CHECK(lseek(fd, 0, SEEK_CUR) == 14);
     CHECK(pread(fd, all, sizeof all, 0) == 14 && memcmp(all, "ab23456789abXY", 14) == 0);
+    // O_APPEND: positional writes still append, position unchanged, unless
+    // RWF_NOAPPEND.
+    int ap = open("/tmp/ap", O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    CHECK(write(ap, "0123456789", 10) == 10);
+    lseek(ap, 2, SEEK_SET);
+    CHECK(pwritev2(ap, &xy, 1, 0, 0) == 2);
+    CHECK(lseek(ap, 0, SEEK_CUR) == 2);
+    CHECK(pread(ap, all, sizeof all, 0) == 12 && memcmp(all, "0123456789XY", 12) == 0);
+    CHECK(pwrite(ap, "P", 1, 0) == 1 && pwritev(ap, &xy, 1, 0) == 2);
+    CHECK(pread(ap, all, sizeof all, 0) == 15 && memcmp(all, "0123456789XYPXY", 15) == 0);
+    CHECK(pwritev2(ap, &xy, 1, 0, RWF_NOAPPEND) == 2);
+    CHECK(pread(ap, all, sizeof all, 0) == 15 && memcmp(all, "XY23456789XYPXY", 15) == 0);
+    CHECK(lseek(ap, 0, SEEK_CUR) == 2);
+    CHECK(pwritev2(ap, &xy, 1, -1, RWF_NOAPPEND) == 2 && lseek(ap, 0, SEEK_CUR) == 4);
+    CHECK(pread(ap, all, 4, 0) == 4 && memcmp(all, "XYXY", 4) == 0);
+    close(ap);
     // A read-only descriptor cannot write, positional or not.
     int ro = open("/tmp/rw", O_RDONLY);
     CHECK(pwritev2(ro, &w, 1, 0, 0) == -1 && errno == EBADF);

@@ -498,6 +498,12 @@ pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     if off < 0 {
         return Err(EINVAL);
     }
+    // O_APPEND wins over the offset (Linux pwrite).
+    let off = if f.flags() & O_APPEND != 0 {
+        f.node.stat().size as i64
+    } else {
+        off
+    };
     modified(&f, do_write(&f, buf, len, Some(off)))
 }
 
@@ -1871,27 +1877,24 @@ pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResul
     if off >= 0 && (stream || f.node.no_pwrite()) {
         return Err(ESPIPE);
     }
-    let append = if flags & RWF_APPEND != 0 {
-        Some(true)
-    } else if flags & RWF_NOAPPEND != 0 {
-        Some(false)
-    } else {
-        None
-    };
-    let r = match (off, append) {
-        (_, Some(_)) if stream => writev(&f, iov, cnt, None),
-        (-1, Some(a)) if a != (f.flags() & O_APPEND != 0) => {
+    // Append unless RWF_NOAPPEND: by O_APPEND (even at an explicit offset,
+    // as Linux pwrite), or by RWF_APPEND.
+    let o_append = f.flags() & O_APPEND != 0;
+    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
+    let r = match off {
+        _ if stream => writev(&f, iov, cnt, None),
+        -1 if append != o_append => {
             // At the end, or at the position despite O_APPEND; then move
             // the position past the data.
             let mut pos = f.pos.lock();
-            let at = if a { f.node.stat().size } else { *pos };
+            let at = if append { f.node.stat().size } else { *pos };
             let n = writev(&f, iov, cnt, Some(at as i64))?;
             *pos = at + n;
             Ok(n)
         }
-        (-1, _) => writev(&f, iov, cnt, None),
-        (_, Some(true)) => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
-        (o, _) => writev(&f, iov, cnt, Some(o)),
+        -1 => writev(&f, iov, cnt, None),
+        _ if append => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
+        o => writev(&f, iov, cnt, Some(o)),
     };
     modified(&f, r)
 }

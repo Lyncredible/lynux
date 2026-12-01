@@ -405,7 +405,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Ok(0)
         }
         295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
-        296 => sys_writev(i(a[0]), a[1], a[2], Some(a[3] as i64)),
+        296 if (a[3] as i64) < 0 => Err(EINVAL),
+        296 => sys_pwritev2(i(a[0]), a[1], a[2], a[3] as i64, 0),
         302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),
         316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
