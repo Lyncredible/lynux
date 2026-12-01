@@ -47,6 +47,7 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 30 | [cgroup v2](tasks/30-cgroup.md) | [x] |
 | 31 | [Missing everyday syscalls](tasks/31-syscalls.md) | [x] |
 | 32 | [Queued signals with siginfo](tasks/32-siginfo.md) | [x] |
+| 34 | [POSIX message queues](tasks/34-mqueue.md) | [x] |
 | 35 | [pivot_root and mount moves](tasks/35-pivot.md) | [x] |
 | 36 | [Setting the clock, RTC](tasks/36-clock.md) | [x] |
 | 37 | [OpenSSH server](tasks/37-sshd.md) | [x] |
