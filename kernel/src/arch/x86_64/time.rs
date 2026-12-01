@@ -1,13 +1,19 @@
 //! PIT tick, TSC-based monotonic clock and CMOS RTC wall time.
 use super::io::{inb, outb};
 use super::msr::rdtsc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub const HZ: u64 = 1000;
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Wall clock adjustment (clock_settime, adjtimex), ns.
+static RT_OFFSET: AtomicI64 = AtomicI64::new(0);
+/// adjtime(3) offset still to slew in, ns.
+static SLEW_LEFT: AtomicI64 = AtomicI64::new(0);
+/// Slew rate: 500 ppm, as Linux (ns per tick).
+const SLEW_PER_TICK: i64 = 500_000 / HZ as i64;
 
 pub fn init_pit() {
     let div = (1_193_182 / HZ) as u16;
@@ -53,7 +59,95 @@ pub fn monotonic_ns() -> u64 {
 
 /// Nanoseconds since the Unix epoch.
 pub fn realtime_ns() -> u64 {
-    BOOT_EPOCH.load(Ordering::Relaxed) * 1_000_000_000 + monotonic_ns()
+    let base = BOOT_EPOCH.load(Ordering::Relaxed) as i128 * 1_000_000_000 + monotonic_ns() as i128;
+    (base + RT_OFFSET.load(Ordering::Relaxed) as i128).max(0) as u64
+}
+
+/// Step the wall clock to `ns`; returns how far it moved.
+pub fn set_realtime(ns: u64) -> i64 {
+    let delta = ns as i128 - realtime_ns() as i128;
+    let d = delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    RT_OFFSET.fetch_add(d, Ordering::Relaxed);
+    SLEW_LEFT.store(0, Ordering::Relaxed);
+    d
+}
+
+/// adjtime(3): slew the wall clock by `ns` (replacing what is left);
+/// returns the old remainder.
+pub fn set_slew(ns: i64) -> i64 {
+    SLEW_LEFT.swap(ns, Ordering::Relaxed)
+}
+
+pub fn slew_left() -> i64 {
+    SLEW_LEFT.load(Ordering::Relaxed)
+}
+
+/// Per tick: move the wall clock toward the adjtime target.
+pub fn slew_tick() {
+    let left = SLEW_LEFT.load(Ordering::Relaxed);
+    if left != 0 {
+        let step = left.clamp(-SLEW_PER_TICK, SLEW_PER_TICK);
+        RT_OFFSET.fetch_add(step, Ordering::Relaxed);
+        SLEW_LEFT.fetch_sub(step, Ordering::Relaxed);
+    }
+}
+
+/// The CMOS clock, Unix seconds (UTC).
+pub fn rtc_read() -> u64 {
+    read_rtc()
+}
+
+/// Set the CMOS clock to Unix seconds `t` (UTC), in its register format.
+pub fn rtc_write(t: u64) {
+    let (y, mo, d) = civil_from_days((t / 86400) as i64);
+    let s = t % 86400;
+    let b = cmos(0x0b);
+    let enc = |v: u64| -> u8 {
+        if b & 0x04 == 0 {
+            (((v / 10) << 4) | (v % 10)) as u8
+        } else {
+            v as u8
+        }
+    };
+    let mut h = enc(s / 3600);
+    if b & 0x02 == 0 {
+        // 12-hour mode.
+        let hh = s / 3600;
+        h = enc(if hh.is_multiple_of(12) { 12 } else { hh % 12 }) | if hh >= 12 { 0x80 } else { 0 };
+    }
+    let regs = [
+        (0, enc(s % 60)),
+        (2, enc(s / 60 % 60)),
+        (4, h),
+        (7, enc(d as u64)),
+        (8, enc(mo as u64)),
+        (9, enc((y.rem_euclid(100)) as u64)),
+        (0x32, enc((y / 100) as u64)), // century
+    ];
+    unsafe {
+        outb(0x70, 0x0b);
+        outb(0x71, b | 0x80); // SET: hold updates
+        for (r, v) in regs {
+            outb(0x70, r);
+            outb(0x71, v);
+        }
+        outb(0x70, 0x0b);
+        outb(0x71, b & !0x80);
+    }
+}
+
+/// Year, month (1-12), day of Unix day `z` (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn cmos(reg: u8) -> u8 {
