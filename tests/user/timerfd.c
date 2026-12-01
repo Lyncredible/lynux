@@ -18,6 +18,13 @@
 #include <time.h>
 #include <unistd.h>
 
+// Linux UAPI flags newer than some installed headers.
+#ifndef RWF_APPEND
+#define RWF_APPEND 0x10
+#endif
+#ifndef RWF_NOAPPEND
+#define RWF_NOAPPEND 0x20
+#endif
 #ifndef TFD_IOC_SET_TICKS
 #define TFD_IOC_SET_TICKS _IOW(0x54, 0, uint64_t)
 #endif
