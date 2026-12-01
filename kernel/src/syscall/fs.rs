@@ -60,8 +60,34 @@ fn lookup_at_r(dirfd: i32, p: &str, follow: bool, r: Option<path::Restrict>) -> 
     path::resolve_with(&root, &base, p, follow, r)
 }
 
+/// The parent of an entry to create, remove or rename: EROFS on a
+/// read-only mount.
 pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, String)> {
-    lookup_parent_at_r(dirfd, p, None)
+    let r = lookup_parent_at_r(dirfd, p, None)?;
+    deny_ro(&r.1)?;
+    Ok(r)
+}
+
+/// EROFS if resolved path `p` is on a read-only mount.
+fn deny_ro(p: &str) -> KResult<()> {
+    if path::ro_at(&path::abs_path(&path::root_path(), p)) {
+        Err(EROFS)
+    } else {
+        Ok(())
+    }
+}
+
+/// deny_ro for a node reached via `v`; device, FIFO and socket nodes stay
+/// usable, as on Linux.
+fn deny_ro_via(n: &Arc<dyn Node>, v: &Via) -> KResult<()> {
+    if !matches!(n.kind(), Kind::File | Kind::Dir | Kind::Symlink) {
+        return Ok(());
+    }
+    match v {
+        Via::Entry(r) => deny_ro(&r.path),
+        Via::Fd(f) => deny_ro(&f.path),
+        Via::Cwd => deny_ro(&current().fs().lock().cwd.path.clone()),
+    }
 }
 
 fn lookup_parent_at_r(
@@ -185,6 +211,7 @@ fn open_node_r(
                     return Err(EISDIR);
                 }
                 perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
+                deny_ro(&dpath)?;
                 let n = dir.create(&name, Kind::File, mode & !umask, 0)?;
                 perm::init_owner(&*dir, &*n);
                 created = true;
@@ -221,6 +248,9 @@ fn open_node_r(
             mask |= MAY_WRITE;
         }
         perm::check(&*r.node, mask)?;
+        if mask & MAY_WRITE != 0 && matches!(kind, Kind::File | Kind::Dir) {
+            deny_ro(&r.path)?;
+        }
     }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
         r.node.truncate(0)?;
@@ -988,6 +1018,7 @@ pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     let (n, r) = lookup_flags_path(dirfd, p, flags)?;
+    deny_ro_via(&n, &r)?;
     if n.kind() == Kind::Symlink {
         return Err(EOPNOTSUPP);
     }
@@ -1043,6 +1074,7 @@ fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
 
 pub fn sys_fchownat(dirfd: i32, p: u64, uid: u32, gid: u32, flags: u32) -> KResult<u64> {
     let (n, r) = lookup_flags_path(dirfd, p, flags)?;
+    deny_ro_via(&n, &r)?;
     chown(&*n, uid, gid)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
@@ -1071,6 +1103,9 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
     let r = lookup_at(AT_FDCWD, &s, true)?;
     if r.node.kind() == Kind::Dir {
         return Err(EISDIR);
+    }
+    if r.node.kind() == Kind::File {
+        deny_ro(&r.path)?;
     }
     perm::check(&*r.node, MAY_WRITE)?;
     r.node.truncate(len as u64)?;
@@ -1136,6 +1171,7 @@ pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64>
     } else {
         lookup_flags_path(dirfd, p, flags)?
     };
+    deny_ro_via(&n, &r)?;
     let (a, m) = if times == 0 {
         (Some(Timespec::now()), Some(Timespec::now()))
     } else {
