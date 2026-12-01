@@ -827,30 +827,23 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
     })
 }
 
-fn root_entry() -> super::path::MountInfo {
-    super::path::root_info().unwrap_or(super::path::MountInfo {
-        source: "rootfs".into(),
-        target: "/".into(),
-        fstype: "rootfs".into(),
-        ro: false,
-        dev: 0,
-    })
-}
-
-/// The mounts of `pid`'s mount namespace.
+/// The mounts of `pid`'s mount namespace that `pid` can reach from its
+/// root, relative to it (its root entry first).
 fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
-    match task::find_process(pid) {
-        Some(p) => {
-            let ns = p.ns.lock().mnt.clone();
-            super::path::mounts_in(&ns)
-        }
-        None => super::path::mounts(),
-    }
+    let p = task::find_process(pid).unwrap_or_else(|| task::current().process.clone());
+    let ns = p.ns.lock().mnt.clone();
+    let rp = p
+        .threads
+        .lock()
+        .first()
+        .map(|t| t.fs().lock().root_path.clone())
+        .unwrap_or_else(|| "/".into());
+    super::path::visible_mounts(&ns, &rp)
 }
 
 fn mounts(pid: u32) -> String {
     let mut s = String::new();
-    for m in core::iter::once(root_entry()).chain(ns_mounts(pid)) {
+    for m in ns_mounts(pid) {
         if m.target == "/" && m.fstype == "rootfs" {
             s += "rootfs / rootfs rw 0 0\n";
             continue;
@@ -868,10 +861,7 @@ fn mounts(pid: u32) -> String {
 
 fn mountinfo(pid: u32) -> String {
     let mut s = String::new();
-    for (i, m) in core::iter::once(root_entry())
-        .chain(ns_mounts(pid))
-        .enumerate()
-    {
+    for (i, m) in ns_mounts(pid).into_iter().enumerate() {
         let o = if m.ro { "ro" } else { "rw" };
         s += &format!(
             "{} 1 {}:{} / {} {},relatime - {} {} {}\n",

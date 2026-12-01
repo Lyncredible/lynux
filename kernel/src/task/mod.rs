@@ -41,6 +41,9 @@ pub enum State {
 #[derive(Clone)]
 pub struct FsCtx {
     pub root: Arc<dyn crate::fs::Node>,
+    /// Where `root` is in the mount namespace's path space ("/" unless
+    /// chrooted): mount targets are kept in that space.
+    pub root_path: alloc::string::String,
     pub cwd: Base,
     pub umask: u32,
 }
@@ -403,6 +406,7 @@ pub fn init_idle() {
         files: Arc::new(SpinLock::new(FdTable::default())),
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
+            root_path: "/".into(),
             cwd: Base {
                 node: root,
                 path: "/".into(),
