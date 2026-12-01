@@ -503,6 +503,17 @@ pub fn sigchld_info(p: &Process) -> Option<(i32, u32, i32)> {
     None
 }
 
+/// The largest signal frame (AT_MINSIGSTKSZ): FPU/XSAVE state with its
+/// magic and alignment, the frame, and its alignment.
+pub fn frame_max() -> u64 {
+    let fsize = if super::switch::xcr0() != 0 {
+        super::switch::xsize() + 4
+    } else {
+        512
+    };
+    fsize as u64 + 63 + FRAME_SIZE + 15 + 8
+}
+
 // ---- frame layout ----
 const UC_OFF: u64 = 8;
 const MCTX_OFF: u64 = UC_OFF + 40;
@@ -580,7 +591,9 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             _ => {
                 restart_syscall(tf, act.flags & SA_RESTART != 0);
                 if setup_frame(t, tf, sig, timer, fault, &act).is_err() {
-                    super::exit::exit_group(SIGSEGV as i32);
+                    // As Linux force_sigsegv: killed by SIGSEGV (with core).
+                    let core = super::coredump::dump(SIGSEGV, None);
+                    super::exit::exit_group(SIGSEGV as i32 | if core { 0x80 } else { 0 });
                 }
                 if act.flags & SA_RESETHAND != 0 {
                     t.process.sig.lock().actions[sig as usize] = SigAction::default();
@@ -644,13 +657,17 @@ fn setup_frame(
         let i = t.inner.lock();
         (i.saved_mask.unwrap_or(i.sigmask), i.altstack)
     };
-    let mut sp = tf.rsp;
-    let on_alt = alt.size != 0 && (sp < alt.sp || sp >= alt.sp + alt.size);
-    if act.flags & SA_ONSTACK != 0 && alt.flags & 2 == 0 && alt.size != 0 && on_alt {
-        sp = alt.sp + alt.size;
+    // As Linux get_sigframe: on the alternate stack (already, or entering
+    // it for SA_ONSTACK), a frame that would not fit is never written below
+    // it; the caller kills the process with SIGSEGV instead.
+    let within = |sp: u64| alt.size != 0 && sp > alt.sp && sp - alt.sp <= alt.size;
+    let nested = within(tf.rsp);
+    let entering = act.flags & SA_ONSTACK != 0 && alt.flags & 2 == 0 && alt.size != 0 && !nested;
+    let mut sp = if entering {
+        alt.sp + alt.size
     } else {
-        sp -= 128; // red zone
-    }
+        tf.rsp - 128 // red zone
+    };
     // FPU state, 64-aligned: with XSAVE, as Linux, the XSAVE area marked
     // by FP_XSTATE_MAGIC1 (software-reserved bytes) and MAGIC2 (after it).
     let xs = super::switch::xsize();
@@ -658,6 +675,9 @@ fn setup_frame(
     let fsize = if xsave { xs + 4 } else { 512 };
     sp = (sp - fsize as u64) & !63;
     let fp = sp;
+    if (nested || entering) && !within(((fp - FRAME_SIZE) & !15) - 8) {
+        return Err(EFAULT);
+    }
     let mut fpu = super::switch::FpuState::new();
     fpu.save();
     if xsave {

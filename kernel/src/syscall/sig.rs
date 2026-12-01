@@ -155,11 +155,26 @@ pub fn sys_sigaltstack(ss: u64, old: u64) -> KResult<u64> {
         uaccess::write::<u64>(old + 16, cur.size)?;
     }
     if ss != 0 {
+        const SS_ONSTACK: i32 = 1;
+        const SS_DISABLE: i32 = 2;
+        const SS_AUTODISARM: i32 = 1 << 31;
+        const MINSIGSTKSZ: u64 = 2048;
         let sp: u64 = uaccess::read(ss)?;
         let flags: i32 = uaccess::read(ss + 8)?;
         let size: u64 = uaccess::read(ss + 16)?;
-        let n = if flags & 2 != 0 {
+        // Not while running on it (as Linux do_sigaltstack).
+        let rsp = t.trap_frame().rsp;
+        if cur.size != 0 && rsp > cur.sp && rsp - cur.sp <= cur.size {
+            return Err(EPERM);
+        }
+        let mode = flags & !SS_AUTODISARM;
+        if !matches!(mode, 0 | SS_ONSTACK | SS_DISABLE) {
+            return Err(EINVAL);
+        }
+        let n = if mode == SS_DISABLE {
             AltStack::default()
+        } else if size < MINSIGSTKSZ {
+            return Err(ENOMEM);
         } else {
             AltStack { sp, flags, size }
         };

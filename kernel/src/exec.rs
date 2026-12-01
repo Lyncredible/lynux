@@ -303,7 +303,7 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
         (AT_CLKTCK, 100),
         (AT_PLATFORM, str_base + plat_off),
         (AT_EXECFN, str_base + execfn_off),
-        (AT_MINSIGSTKSZ, 2048),
+        (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
         (AT_NULL, 0),
     ];
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
