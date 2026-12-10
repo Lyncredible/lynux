@@ -51,3 +51,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 35 | [pivot_root and mount moves](tasks/35-pivot.md) | [x] |
 | 36 | [Setting the clock, RTC](tasks/36-clock.md) | [x] |
 | 37 | [OpenSSH server](tasks/37-sshd.md) | [x] |
+| 38 | [OOM killer](tasks/38-oom.md) | [x] |

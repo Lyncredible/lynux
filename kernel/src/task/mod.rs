@@ -82,6 +82,9 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// A limited cgroup crossed a charge batch: check memory.max before
+    /// returning to user mode.
+    pub oom_check: AtomicBool,
     /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority, per
     /// thread. The scheduler itself is round-robin; these are bookkeeping.
     pub sched: SpinLock<(u32, u32)>,
@@ -208,6 +211,12 @@ pub struct Process {
     pub ioprio: core::sync::atomic::AtomicU32,
     /// personality(2) value; recorded only (no ASLR to disable).
     pub personality: core::sync::atomic::AtomicU32,
+    /// /proc/<pid>/oom_score_adj and the floor an unprivileged write may
+    /// not go below.
+    pub oom_score_adj: core::sync::atomic::AtomicI32,
+    pub oom_score_adj_min: core::sync::atomic::AtomicI32,
+    /// Chosen by the OOM killer and not yet gone.
+    pub oom_victim: core::sync::atomic::AtomicBool,
 }
 
 impl Process {
@@ -255,6 +264,9 @@ impl Process {
             ns: SpinLock::new(crate::ns::init()),
             ioprio: core::sync::atomic::AtomicU32::new(0),
             personality: core::sync::atomic::AtomicU32::new(0),
+            oom_score_adj: core::sync::atomic::AtomicI32::new(0),
+            oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
+            oom_victim: core::sync::atomic::AtomicBool::new(false),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -367,6 +379,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),
         ptrace: ptrace::PtraceTask::new(),

@@ -32,6 +32,7 @@ pub mod mm;
 pub mod mqueue;
 pub mod net;
 pub mod ns;
+pub mod oom;
 pub mod pci;
 pub mod pidfd;
 pub mod pidns;
@@ -208,6 +209,7 @@ pub fn serial_rx(b: u8) {
 
 /// Deliver signals and honor preemption before returning to user mode.
 pub fn return_to_user(tf: &mut arch::TrapFrame) {
+    oom::check_pending();
     loop {
         if task::NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) {
             task::schedule();
@@ -238,9 +240,10 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         };
         match r {
             Ok(()) => return true,
+            // Free memory by killing a process; the fault then retries.
             Err(errno::ENOMEM) => {
-                kprintln!("lynux: out of memory, killing pid {}", t.pid());
-                task::exit::exit_group(SIGKILL as i32);
+                oom::global();
+                return true;
             }
             Err(_) => {}
         }
