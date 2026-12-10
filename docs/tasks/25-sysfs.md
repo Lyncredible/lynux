@@ -14,7 +14,11 @@
 - [x] Partitions: `devices/virtual/block/<disk>/<part>` (`partition`,
   `start`, `size`, ...) and their links; updated on BLKRRPART
   ([43](43-partitions.md)).
-- [ ] `class/net` (per network namespace).
+- [x] `class/net`: the mounting process's network namespace (lo under
+  `devices/virtual/net`, eth0 under its PCI device); `address`, `mtu`,
+  `type`, `ifindex`...; `flags`, `operstate`, `carrier` and `statistics/*`
+  are live (read hook: `TmpNode::show`).
 
-Tests: `sysfs` (lscpu, lsblk, blkid, nproc, sysfs mount), `sysfs-ro`
+Tests: `sysfs` (lscpu, lsblk, blkid, nproc, class/net with live state and
+counters, a new netns's sysfs, sysfs mount), `sysfs-ro`
 (also passes on reference Linux).

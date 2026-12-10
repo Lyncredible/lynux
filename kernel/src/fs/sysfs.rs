@@ -1,7 +1,8 @@
 //! A minimal sysfs: a read-only snapshot, built when mounted, of CPU and
-//! NUMA topology (one CPU, node 0) and the block devices, laid out as
-//! Linux's (devices/, plus the block/, class/block/, dev/block/ and
-//! bus/cpu/ links). Enough for lscpu, lsblk and nproc-style readers. The
+//! NUMA topology (one CPU, node 0), the block devices and the network
+//! interfaces (live state and counters), laid out as Linux's (devices/,
+//! plus the block/, class/block/, class/net/, dev/block/ and bus/cpu/
+//! links). Enough for lscpu, lsblk and nproc-style readers. The
 //! tmpfs instance is sealed once built: see `tmpfs::seal`.
 use super::{Kind, Node};
 use alloc::format;
@@ -41,6 +42,164 @@ fn attr_rw(root: &Arc<dyn Node>, path: &str, content: &str, store: super::tmpfs:
     let _ = f.write_at(0, content.as_bytes(), false);
     if let Some(t) = f.as_any().downcast_ref::<super::tmpfs::TmpNode>() {
         *t.store.lock() = Some(store);
+    }
+}
+
+/// A live attribute (0444): each read shows what `show` makes.
+fn attr_live(root: &Arc<dyn Node>, path: &str, show: super::tmpfs::Show) {
+    let (d, name) = split(path);
+    let f = dir(root, d)
+        .create(name, Kind::File, 0o444, 0)
+        .expect("sysfs file");
+    let _ = f.write_at(0, &[b'\n'; 4096], false); // st_size 4096, as sysfs
+    if let Some(t) = f.as_any().downcast_ref::<super::tmpfs::TmpNode>() {
+        *t.show.lock() = Some(show);
+    }
+}
+
+/// Network interfaces of the mounting process's namespace: as Linux,
+/// `devices/virtual/net/<if>` (lo) or under the PCI device (others), with
+/// `class/net/<if>` links; flags, operstate and statistics are live.
+fn net(r: &Arc<dyn Node>) {
+    use crate::net::{IFF_LOOPBACK, IFF_RUNNING, IFF_UP};
+    let ns = crate::net::current();
+    let links = ns.links.lock().clone();
+    for l in links {
+        let lo = l.flags & IFF_LOOPBACK != 0;
+        let p = if lo {
+            format!("devices/virtual/net/{}", l.name)
+        } else {
+            let d = crate::pci::scan()
+                .into_iter()
+                .find(|d| d.vendor == 0x1af4 && d.device == 0x1000);
+            let (b, sl, f) = d.map_or((0, 2, 0), |d| (d.bus, d.slot, d.func));
+            format!(
+                "devices/pci0000:00/0000:{b:02x}:{sl:02x}.{f}/virtio0/net/{}",
+                l.name
+            )
+        };
+        let mac = l
+            .mac
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<alloc::vec::Vec<_>>()
+            .join(":");
+        let fixed: [(&str, String); 13] = [
+            ("address", mac),
+            ("addr_len", "6".into()),
+            (
+                "broadcast",
+                if lo {
+                    "00:00:00:00:00:00"
+                } else {
+                    "ff:ff:ff:ff:ff:ff"
+                }
+                .into(),
+            ),
+            ("ifindex", format!("{}", l.index)),
+            ("iflink", format!("{}", l.index)),
+            ("type", if lo { "772" } else { "1" }.into()),
+            ("mtu", format!("{}", l.mtu)),
+            ("tx_queue_len", "1000".into()),
+            ("dev_id", "0x0".into()),
+            ("dev_port", "0".into()),
+            ("addr_assign_type", "0".into()),
+            ("name_assign_type", "4".into()),
+            (
+                "uevent",
+                format!("INTERFACE={}\nIFINDEX={}", l.name, l.index),
+            ),
+        ];
+        for (f, v) in fixed {
+            file(r, &format!("{p}/{f}"), &format!("{v}\n"));
+        }
+        // Live: the link's current state in its namespace.
+        let state = |f: fn(&crate::net::Link) -> String| -> super::tmpfs::Show {
+            let (w, idx) = (Arc::downgrade(&ns), l.index);
+            Arc::new(move || {
+                w.upgrade()
+                    .and_then(|ns| ns.links.lock().iter().find(|x| x.index == idx).map(f))
+                    .unwrap_or_default()
+            })
+        };
+        attr_live(
+            r,
+            &format!("{p}/flags"),
+            state(|l| format!("{:#x}\n", l.flags)),
+        );
+        attr_live(
+            r,
+            &format!("{p}/operstate"),
+            state(|l| {
+                if l.flags & IFF_LOOPBACK != 0 {
+                    "unknown\n".into()
+                } else if l.flags & IFF_UP != 0 {
+                    "up\n".into()
+                } else {
+                    "down\n".into()
+                }
+            }),
+        );
+        attr_live(
+            r,
+            &format!("{p}/carrier"),
+            state(|l| format!("{}\n", (l.flags & (IFF_UP | IFF_RUNNING) != 0) as u8)),
+        );
+        let stats: [(&str, fn(&crate::net::LinkStats) -> u64); 5] = [
+            ("rx_bytes", |s| {
+                s.rx_bytes.load(core::sync::atomic::Ordering::Relaxed)
+            }),
+            ("rx_packets", |s| {
+                s.rx_packets.load(core::sync::atomic::Ordering::Relaxed)
+            }),
+            ("tx_bytes", |s| {
+                s.tx_bytes.load(core::sync::atomic::Ordering::Relaxed)
+            }),
+            ("tx_packets", |s| {
+                s.tx_packets.load(core::sync::atomic::Ordering::Relaxed)
+            }),
+            ("tx_dropped", |s| {
+                s.tx_dropped.load(core::sync::atomic::Ordering::Relaxed)
+            }),
+        ];
+        for (f, get) in stats {
+            let (w, link) = (Arc::downgrade(&ns), l.clone());
+            attr_live(
+                r,
+                &format!("{p}/statistics/{f}"),
+                Arc::new(move || {
+                    w.upgrade()
+                        .map(|ns| format!("{}\n", get(ns.link_stats(&link))))
+                        .unwrap_or_default()
+                }),
+            );
+        }
+        for f in [
+            "rx_errors",
+            "tx_errors",
+            "rx_dropped",
+            "multicast",
+            "collisions",
+            "rx_crc_errors",
+            "rx_frame_errors",
+            "rx_fifo_errors",
+            "rx_missed_errors",
+            "tx_aborted_errors",
+            "tx_carrier_errors",
+            "tx_fifo_errors",
+        ] {
+            file(r, &format!("{p}/statistics/{f}"), "0\n");
+        }
+        link(
+            r,
+            &format!("{p}/subsystem"),
+            if lo {
+                "../../../../class/net"
+            } else {
+                "../../../../../../class/net"
+            },
+        );
+        link(r, &format!("class/net/{}", l.name), &format!("../../{p}"));
     }
 }
 
@@ -294,6 +453,7 @@ pub fn build() -> Arc<dyn Node> {
     file(r, &format!("{node}/node0/cpulist"), &format!("{list}\n"));
     file(r, &format!("{node}/node0/cpumap"), &format!("{mask}\n"));
     link(r, &format!("{node}/node0/cpu0"), "../../cpu/cpu0");
+    net(r);
     block(r);
     let _ = root.set_mode(0o555);
     ROOTS.lock().push(Arc::downgrade(&root));
