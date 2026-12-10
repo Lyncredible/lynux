@@ -397,7 +397,7 @@ pub fn sys_sched_getaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
 /// sched_setaffinity(2): the CPUs (of those online) a thread may run on.
 /// Takes effect at its next scheduling point.
 pub fn sys_sched_setaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
-    use core::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::SeqCst;
     let mut b = [0u8; 8];
     let n = (len as usize).min(8);
     uaccess::read_bytes(mask, &mut b[..n])?;
@@ -413,8 +413,27 @@ pub fn sys_sched_setaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
             return Err(EPERM);
         }
     }
-    t.affinity.store(m, Relaxed);
-    if core::ptr::eq(&*t, current()) && m & (1 << crate::smp::cpu_id()) == 0 {
+    t.affinity.store(m, SeqCst);
+    if core::ptr::eq(&*t, current()) {
+        if m & (1 << crate::smp::cpu_id()) == 0 {
+            crate::task::yield_now();
+        }
+        return Ok(0);
+    }
+    // Another thread running on an excluded CPU: have it reschedule and
+    // wait until it is off that CPU (the scheduler then honours the mask).
+    let mut kicked = u32::MAX;
+    let mut spins = 0u32;
+    while t.on_cpu.load(SeqCst) {
+        let c = t.cpu.load(SeqCst);
+        if m & (1 << c) != 0 {
+            break;
+        }
+        if c != kicked || spins >= 100_000 {
+            crate::smp::send_resched(c);
+            (kicked, spins) = (c, 0);
+        }
+        spins += 1;
         crate::task::yield_now();
     }
     Ok(0)

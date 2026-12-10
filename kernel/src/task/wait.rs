@@ -99,8 +99,15 @@ pub fn wait_event<T>(
     let me = current_arc();
     loop {
         let irq = irq_save();
-        // Queue up and mark ourselves asleep before checking, so that a
-        // wakeup racing with the check (from another CPU) is not lost.
+        // Mark ourselves asleep, then queue up, then check, so that a wakeup
+        // racing with the check (from another CPU) is not lost. Asleep
+        // first: wake_all empties a queue and wakes only sleeping tasks, so
+        // one queued while still Running would be dropped unwoken.
+        me.set_state(if interruptible {
+            State::Interruptible
+        } else {
+            State::Uninterruptible
+        });
         for q in queues {
             q.add(&me);
         }
@@ -108,11 +115,6 @@ pub fn wait_event<T>(
             let k = (d, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
             TIMERS.lock().insert(k, Arc::downgrade(&me));
             k
-        });
-        me.set_state(if interruptible {
-            State::Interruptible
-        } else {
-            State::Uninterruptible
         });
         let r = if let Some(v) = cond() {
             Some(Ok(v))

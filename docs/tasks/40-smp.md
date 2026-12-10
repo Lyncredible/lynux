@@ -1,4 +1,4 @@
-# 39 — Multiprocessor (SMP)
+# 40 — Multiprocessor (SMP)
 
 - [x] CPUs from the ACPI MADT (PVH RSDP); APs started with INIT/SIPI
   through a real-mode trampoline at 0x8000 (`smp.rs`). `nr_cpus=` limits
@@ -27,8 +27,19 @@
   topology and lists, `Cpus_allowed_list`, load average over all CPUs.
 - [x] Core dumps and ptrace read registers only once the threads are off
   their CPUs.
+- [x] One core dumper: a thread that loses the election just exits.
+- [x] sched_setaffinity on another thread returns once it is off an
+  excluded CPU (reschedule IPI, then wait).
+- [x] xAPIC IPIs: ICR high/low written with interrupts off; `nox2apic`
+  boot option forces xAPIC.
+- [x] wait_event marks the task asleep before queueing: wake_all empties a
+  queue and skips running tasks, so a task queued while still running lost
+  later wakeups (sshd/scp hung in poll).
+- [x] `taskdump=SECS` boot option: prints every task's state, CPU and
+  kernel stack return addresses (addr2line) after SECS seconds.
 - Limits: the kernel isn't preemptible; device interrupts go to the BSP;
   no CPU hotplug, NUMA, or per-CPU run queues (no load balancing needed).
-- Tests: `smp` (4 CPUs) and `smp2`: spread, affinity, contended futexes,
-  mprotect shootdown, parallel forks. The suite runs on 2 CPUs by default
+- Tests: `smp` (4 CPUs), `smp-xapic` and `smp2`: spread, affinity,
+  contended futexes, mprotect shootdown, parallel forks, remote affinity,
+  simultaneous faults with core dumps, poll wakeups under load. The suite runs on 2 CPUs by default
   (`LYNUX_SMP`).

@@ -52,9 +52,13 @@ fn write(reg: u32, v: u32) {
 
 /// Enable this CPU's local APIC. On the BSP, LINT0 passes the 8259's
 /// interrupts through (virtual wire mode).
-pub fn init_cpu(bsp: bool) {
+/// `nox2apic` boot option: use xAPIC MMIO even where x2APIC is available
+/// (unless firmware already enabled x2APIC).
+pub fn init_cpu(bsp: bool, nox2apic: bool) {
     if bsp {
-        X2APIC.store(super::cpuid(1, 0).2 & (1 << 21) != 0, Ordering::Relaxed);
+        let on = rdmsr(APIC_BASE_MSR) & (1 << 10) != 0;
+        let have = super::cpuid(1, 0).2 & (1 << 21) != 0;
+        X2APIC.store(on || (have && !nox2apic), Ordering::Relaxed);
     }
     let mut base = rdmsr(APIC_BASE_MSR) | (1 << 11);
     if X2APIC.load(Ordering::Relaxed) {
@@ -99,10 +103,14 @@ fn send(dest: u32, lo: u32) {
     if is_x2apic() {
         wrmsr(0x830, (dest as u64) << 32 | lo as u64);
     } else {
+        // The destination and command are two writes: an interrupt between
+        // them sending its own IPI would retarget this one.
+        let irq = crate::sync::irq_save();
         wait_icr();
         write(ICR_HI, dest << 24);
         write(ICR_LO, lo);
         wait_icr();
+        crate::sync::irq_restore(irq);
     }
 }
 

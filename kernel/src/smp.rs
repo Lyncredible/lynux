@@ -433,7 +433,7 @@ extern "C" fn ap_entry(cpu: u32) -> ! {
     crate::arch::idt::load();
     crate::arch::init_fpu();
     crate::syscall::init();
-    apic::init_cpu(false);
+    apic::init_cpu(false, false);
     crate::task::init_idle_ap();
     apic::start_timer();
     c.online.store(true, Ordering::SeqCst);

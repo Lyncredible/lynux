@@ -643,9 +643,57 @@ pub fn idle_loop() -> ! {
 
 /// Scheduler tick on this CPU: request preemption every 10ms. The BSP's
 /// tick also runs the timers.
+/// `taskdump=SECS` boot option: when (in seconds of uptime) to print every
+/// task (dump_tasks), for debugging hangs. 0: never.
+pub static TASKDUMP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Print each task's state, CPU, user rip and the kernel text addresses on
+/// its kernel stack (symbolize with addr2line -e the kernel ELF).
+pub fn dump_tasks() {
+    unsafe extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    let (lo, hi) = (&raw const __text_start as u64, &raw const __text_end as u64);
+    let tasks: Vec<Arc<Task>> = TASKS.lock().values().filter_map(|w| w.upgrade()).collect();
+    for t in tasks {
+        let comm = t
+            .inner
+            .try_lock()
+            .map(|i| i.comm.clone())
+            .unwrap_or_default();
+        crate::kprintln!(
+            "task {} pid {} {:?} {} on_cpu={} cpu={} rip={:#x}",
+            t.tid,
+            t.process.pid,
+            t.state(),
+            comm,
+            t.on_cpu.load(Ordering::Relaxed),
+            t.cpu.load(Ordering::Relaxed),
+            t.trap_frame().rip
+        );
+        let mut sp = unsafe { *t.ctx_rsp.get() };
+        let top = t.kstack_top();
+        let mut line = String::new();
+        while sp >= t.kstack as u64 && sp + 8 <= top && line.len() < 400 {
+            let v = unsafe { *(sp as *const u64) };
+            if (lo..hi).contains(&v) {
+                line += &alloc::format!(" {v:x}");
+            }
+            sp += 8;
+        }
+        crate::kprintln!("  stack:{}", line);
+    }
+}
+
 pub fn tick(bsp: bool) {
     if bsp {
         wait::run_timers(crate::arch::time::monotonic_ns());
+        let at = TASKDUMP_AT.load(Ordering::Relaxed);
+        if at != 0 && crate::arch::time::monotonic_ns() >= at * 1_000_000_000 {
+            TASKDUMP_AT.store(0, Ordering::Relaxed);
+            dump_tasks();
+        }
     }
     let c = crate::smp::this_cpu();
     let n = c.ticks.fetch_add(1, Ordering::Relaxed) + 1;

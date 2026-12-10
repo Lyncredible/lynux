@@ -1,7 +1,9 @@
 // Multiprocessor: CPUs reported consistently, threads spread over them,
 // affinity pins, contended futexes and atomics stay correct, and TLB
 // shootdown: once mprotect/munmap returns, no other CPU still writes
-// through a stale mapping. Run with argv[1] = expected CPU count.
+// through a stale mapping; another thread's affinity change has moved it
+// off an excluded CPU by the time it returns; threads faulting at once
+// produce one core dump. Run with argv[1] = expected CPU count.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -12,8 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -173,6 +178,141 @@ static void shootdown(void) {
     printf("shootdown ok\n");
 }
 
+// ---- remote affinity: the setter returns once the target is off CPU 1
+static atomic_int round_go, round_ready, round_cpu, target_tid;
+static void *pinned(void *a) {
+    (void)a;
+    atomic_store(&target_tid, syscall(SYS_gettid));
+    for (int r = 1; r <= 50; r++) {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        CPU_SET(1, &s);
+        CHECK(sched_setaffinity(0, sizeof s, &s) == 0);
+        CHECK(sched_getcpu() == 1);
+        atomic_store(&round_ready, r);
+        while (atomic_load(&round_go) != r)
+            ;
+        atomic_store(&round_cpu, sched_getcpu() + 1);
+    }
+    return NULL;
+}
+
+static void remote_affinity(void) {
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, pinned, NULL) == 0);
+    for (int r = 1; r <= 50; r++) {
+        while (atomic_load(&round_ready) != r)
+            ;
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        CPU_SET(0, &s);
+        CHECK(sched_setaffinity(atomic_load(&target_tid), sizeof s, &s) == 0);
+        atomic_store(&round_cpu, 0);
+        atomic_store(&round_go, r);
+        while (atomic_load(&round_cpu) == 0)
+            ;
+        if (atomic_load(&round_cpu) != 1) printf("round %d: on cpu %d\n", r, round_cpu - 1);
+        CHECK(atomic_load(&round_cpu) == 1);
+    }
+    pthread_join(th, NULL);
+    printf("remote affinity ok\n");
+}
+
+// ---- threads on different CPUs faulting at once: one dumps, all die
+static pthread_barrier_t fault_bar;
+static void *fault_now(void *a) {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET((long)a % ncpu, &s);
+    sched_setaffinity(0, sizeof s, &s);
+    pthread_barrier_wait(&fault_bar);
+    *(volatile int *)0 = 1;
+    return NULL;
+}
+
+static void corerace(void) {
+    mkdir("/cores", 0755);
+    CHECK(chdir("/cores") == 0);
+    for (int r = 0; r < 20; r++) {
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            struct rlimit rl = {RLIM_INFINITY, RLIM_INFINITY};
+            setrlimit(RLIMIT_CORE, &rl);
+            int n = ncpu < 4 ? ncpu : 4;
+            pthread_barrier_init(&fault_bar, NULL, n);
+            pthread_t th[4];
+            for (long i = 1; i < n; i++)
+                pthread_create(&th[i], NULL, fault_now, (void *)i);
+            fault_now(0);
+        }
+        int st = 0;
+        double end = now() + 10;
+        pid_t w;
+        while ((w = waitpid(pid, &st, WNOHANG)) == 0 && now() < end)
+            usleep(1000);
+        if (w == 0) {
+            printf("round %d: dumping process hung\n", r);
+            kill(pid, SIGKILL);
+        }
+        CHECK(w == pid);
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV && WCOREDUMP(st));
+    }
+    CHECK(chdir("/") == 0);
+    printf("corerace ok\n");
+}
+
+// ---- poll ping-pong across CPUs while unrelated pipes keep waking every
+// poller: no wakeup is lost (each round trip must complete)
+static int pp[4][2][2];
+static atomic_int noise_stop;
+static void *pong(void *a) {
+    long i = (long)a;
+    char c;
+    for (int r = 0; r < 3000; r++) {
+        struct pollfd p = {pp[i][0][0], POLLIN, 0};
+        CHECK(poll(&p, 1, -1) == 1);
+        CHECK(read(pp[i][0][0], &c, 1) == 1 && write(pp[i][1][1], &c, 1) == 1);
+    }
+    return NULL;
+}
+static void *noise(void *a) {
+    int *fd = a;
+    char c = 0;
+    while (!atomic_load(&noise_stop)) {
+        CHECK(write(fd[1], &c, 1) == 1 && read(fd[0], &c, 1) == 1);
+    }
+    return NULL;
+}
+static void pollwake(void) {
+    pthread_t th[4], nz[2];
+    int nfd[2][2];
+    for (int i = 0; i < 2; i++) {
+        CHECK(pipe(nfd[i]) == 0);
+        CHECK(pthread_create(&nz[i], NULL, noise, nfd[i]) == 0);
+    }
+    for (long i = 0; i < 4; i++) {
+        CHECK(pipe(pp[i][0]) == 0 && pipe(pp[i][1]) == 0);
+        CHECK(pthread_create(&th[i], NULL, pong, (void *)i) == 0);
+    }
+    char c = 'x';
+    for (int r = 0; r < 3000; r++) {
+        for (int i = 0; i < 4; i++)
+            CHECK(write(pp[i][0][1], &c, 1) == 1);
+        for (int i = 0; i < 4; i++) {
+            struct pollfd p = {pp[i][1][0], POLLIN, 0};
+            CHECK(poll(&p, 1, -1) == 1);
+            CHECK(read(pp[i][1][0], &c, 1) == 1);
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        pthread_join(th[i], NULL);
+    atomic_store(&noise_stop, 1);
+    for (int i = 0; i < 2; i++)
+        pthread_join(nz[i], NULL);
+    printf("pollwake ok\n");
+}
+
 // ---- many processes at once
 static void forks(void) {
     pid_t ps[32];
@@ -216,6 +356,9 @@ int main(int argc, char **argv) {
     contention();
     shootdown();
     forks();
+    remote_affinity();
+    corerace();
+    pollwake();
     printf("TEST PASS smp\n");
     return 0;
 }

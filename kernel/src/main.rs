@@ -130,7 +130,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     arch::pic::unmask(4);
     let (free, total) = mm::frame::stats();
     kprintln!("memory: {} MiB free of {} MiB", free / 256, total / 256);
-    arch::apic::init_cpu(true);
+    arch::apic::init_cpu(true, cmdline.split(' ').any(|a| a == "nox2apic"));
     let boot = BootInfo {
         cmdline,
         initrd: mods.first().map(|m| (m.paddr, m.size)),
@@ -369,6 +369,14 @@ fn main(boot: BootInfo) -> ! {
         .find_map(|a| a.strip_prefix("nr_cpus="))
         .and_then(|v| v.parse().ok())
         .unwrap_or(smp::MAX_CPUS);
+    if let Some(t) = boot
+        .cmdline
+        .split(' ')
+        .find_map(|a| a.strip_prefix("taskdump="))
+        .and_then(|v| v.parse().ok())
+    {
+        task::TASKDUMP_AT.store(t, core::sync::atomic::Ordering::Relaxed);
+    }
     smp::start_aps(boot.rsdp, max_cpus);
     init::start(boot.cmdline);
     task::idle_loop()

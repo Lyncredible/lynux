@@ -246,9 +246,13 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     // dies of `sig` anyway) and their state read once they are off their CPU.
     let mut threads: Vec<Arc<Task>> = p.threads.lock().clone();
     if threads.len() > 1 {
-        if !p.group_exiting.swap(true, Ordering::SeqCst) {
-            p.exit_code.store(sig as i32, Ordering::SeqCst);
+        // One dumper: a thread that loses the election (another is already
+        // dumping, or the group is exiting) just exits, as Linux's
+        // zap_threads. Two dumpers would each wait for the other to die.
+        if p.group_exiting.swap(true, Ordering::SeqCst) {
+            super::exit::do_exit_thread();
         }
+        p.exit_code.store(sig as i32, Ordering::SeqCst);
         super::exit::kill_others();
         for th in threads.iter().filter(|x| x.tid != t.tid) {
             while th.state() != super::State::Dead {
