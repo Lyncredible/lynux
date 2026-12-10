@@ -361,9 +361,13 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
 
 pub fn sys_exit(code: i32) -> KResult<u64> {
     let p = &current().process;
-    if p.threads.lock().len() == 1 {
+    // The last thread's code is the process's, unless a group exit (which
+    // set its own code before its thread left the list) is under way.
+    let th = p.threads.lock();
+    if th.len() == 1 && !p.group_exiting.load(Ordering::SeqCst) {
         p.exit_code.store(exit_status(code), Ordering::Relaxed);
     }
+    drop(th);
     crate::task::exit::do_exit_thread()
 }
 

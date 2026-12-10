@@ -442,6 +442,8 @@ static int traced_kill(void) {
             ptrace(PTRACE_CONT, p, 0, 0);
     }
     close(go[0]), close(go[1]), close(done[0]), close(done[1]);
+    if (!(ok && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGSYS))
+        printf("traced_kill: ok=%d ws=%#x\n", ok, ws);
     return ok && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGSYS;
 }
 
@@ -464,10 +466,19 @@ static int kills_reclaim(void) {
     long before = mem_free_kb();
     for (int i = 0; i < 100; i++) {
         int ws = child(big_kill_process);
-        if (!WIFSIGNALED(ws) || WTERMSIG(ws) != SIGSYS) return 0;
+        if (!WIFSIGNALED(ws) || WTERMSIG(ws) != SIGSYS) {
+            printf("round %d: kill_process status %#x\n", i, ws);
+            return 0;
+        }
         ws = child(big_kill_thread);
-        if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return 0;
-        if (!traced_kill()) return 0;
+        if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) {
+            printf("round %d: kill_thread status %#x\n", i, ws);
+            return 0;
+        }
+        if (!traced_kill()) {
+            printf("round %d: traced kill\n", i);
+            return 0;
+        }
     }
     long after = mem_free_kb();
     if (before - after > 3 * 1024) {
