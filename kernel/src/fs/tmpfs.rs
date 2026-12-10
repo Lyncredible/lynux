@@ -51,9 +51,13 @@ pub struct TmpNode {
     /// A writable attribute of a sealed instance (sysfs): called with what
     /// is written, which then replaces the contents.
     pub store: SpinLock<Option<Store>>,
+    /// A live attribute (sysfs): read returns what this makes, not the
+    /// stored contents.
+    pub show: SpinLock<Option<Show>>,
 }
 
 pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
+pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 
 impl Drop for TmpNode {
     fn drop(&mut self) {
@@ -101,6 +105,7 @@ impl TmpNode {
             fifo: SpinLock::new(None),
             xattrs: SpinLock::new(BTreeMap::new()),
             store: SpinLock::new(None),
+            show: SpinLock::new(None),
         })
     }
 
@@ -296,6 +301,15 @@ impl Node for TmpNode {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let show = self.show.lock().clone();
+        if let Some(show) = show {
+            let s = show();
+            let b = s.as_bytes();
+            let off = (off as usize).min(b.len());
+            let n = buf.len().min(b.len() - off);
+            buf[..n].copy_from_slice(&b[off..off + n]);
+            return Ok(n);
+        }
         let d = self.data.lock();
         let Data::File { pages, size } = &*d else {
             return Err(if matches!(&*d, Data::Dir { .. }) {

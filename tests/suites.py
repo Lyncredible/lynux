@@ -96,7 +96,7 @@ def register(test):
     test("users", "init=/bin/sh -- /tests/users.sh", ["dac ok", "git ok", "cc ok", "python ok", "TEST PASS users"], initrd=X, needs=X, timeout=180)
     test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "timens ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
     test("tools", "init=/bin/sh -- /tests/tools.sh", ["files ok", "kernel ok", "procs ok", "net ok", "TEST PASS tools"], initrd=X, needs=X, timeout=120)
-    test("sysfs", "init=/bin/sh -- /tests/sysfs.sh", ["cpu ok", "block ok", "TEST PASS sysfs"], initrd=X, needs=X, timeout=120, disks=[(64, "mkfs.ext3 -q -F $IMG", None)])
+    test("sysfs", "init=/bin/sh -- /tests/sysfs.sh", ["cpu ok", "block ok", "net ok", "TEST PASS sysfs"], initrd=X, needs=X, timeout=120, disks=[(64, "mkfs.ext3 -q -F $IMG", None)])
     # Skipped where the host has no gdb to put in the rootfs.
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
     test("sshd", "init=/bin/sh -- /tests/sshd.sh", ["ssh ok", "pty ok", "scp ok", "TEST PASS sshd"], initrd=X, needs="/usr/sbin/sshd", timeout=180)

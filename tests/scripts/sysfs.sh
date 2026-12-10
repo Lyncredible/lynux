@@ -21,6 +21,30 @@ want "lsblk -dnb -o NAME,MAJ:MIN,SIZE,TYPE | tr -s ' '" "vda 254:0 67108864 disk
 # udevd here (as on Linux without it); blkid probes the device itself.
 want "blkid -o value -s TYPE /dev/vda" ext3
 echo "block ok"
+# Network interfaces (class/net), of the mounting namespace.
+want "ls /sys/class/net | tr '\\n' ' '" "eth0 lo "
+want "cat /sys/class/net/eth0/address" 52:54:00:12:34:56
+want "cat /sys/class/net/lo/type /sys/class/net/eth0/type | tr '\\n' ' '" "772 1 "
+want "cat /sys/class/net/eth0/mtu" 1500
+want "cat /sys/class/net/eth0/ifindex" "$(ip -o link show eth0 | cut -d: -f1)"
+want "cat /sys/class/net/eth0/operstate" up
+want "cat /sys/class/net/lo/operstate" unknown
+want "readlink -f /sys/class/net/lo" /sys/devices/virtual/net/lo
+want "readlink -f /sys/class/net/eth0/subsystem" /sys/class/net
+# Live: state and counters follow the interface.
+ip link set eth0 down
+want "cat /sys/class/net/eth0/operstate" down
+want "cat /sys/class/net/eth0/carrier" 0
+ip link set eth0 up
+want "cat /sys/class/net/eth0/operstate" up
+tx=$(cat /sys/class/net/eth0/statistics/tx_packets)
+ping -c 1 -W 2 10.0.2.2 > /dev/null 2>&1 || true
+[ "$(cat /sys/class/net/eth0/statistics/tx_packets)" -gt "$tx" ] || { echo "FAIL: tx_packets $tx"; exit 1; }
+mkdir -p /mnt/s
+if command -v unshare > /dev/null; then
+    want "unshare -n sh -c 'mount -t sysfs sysfs /mnt/s && ls /mnt/s/class/net; umount /mnt/s'" lo
+fi
+echo "net ok"
 mkdir -p /mnt/s
 mount -t sysfs sysfs /mnt/s
 [ "$(cat /mnt/s/block/vda/dev)" = 254:0 ]
