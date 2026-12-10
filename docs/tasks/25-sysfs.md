@@ -11,7 +11,10 @@
   `class/block/`, `dev/block/MAJ:MIN` links; `size`, `ro`, `dev`, `uevent`,
   `queue/*`.
 - [x] name_to_handle_at (303): EOPNOTSUPP. cpuinfo flags include `lm`.
-- [ ] `class/net` (per network namespace), writable attributes, partitions.
+- [x] Partitions: `devices/virtual/block/<disk>/<part>` (`partition`,
+  `start`, `size`, ...) and their links; updated on BLKRRPART
+  ([43](43-partitions.md)).
+- [ ] `class/net` (per network namespace).
 
 Tests: `sysfs` (lscpu, lsblk, blkid, nproc, sysfs mount), `sysfs-ro`
 (also passes on reference Linux).

@@ -166,15 +166,14 @@ fn mount_disk_root(cmdline: &str) {
         return;
     };
     let ro = cmdline.split(' ').any(|a| a == "ro");
-    let Some(i) = blk::disks()
-        .iter()
-        .position(|d| dev == alloc::format!("/dev/{}", d.name))
+    let Some(disk) = blk::all()
+        .into_iter()
+        .find(|d| dev == alloc::format!("/dev/{}", d.name))
     else {
         kprintln!("root: {} not found", dev);
         return;
     };
-    let disk = blk::disks()[i].clone();
-    let rdev = dev::mkdev(blk::MAJOR, 16 * i as u64);
+    let rdev = disk.rdev;
     match fs::ext2::Fs::mount(disk, rdev, ro) {
         Ok(f) => {
             fs::ext2::register(&f);

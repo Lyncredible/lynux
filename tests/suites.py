@@ -158,6 +158,18 @@ def register(test):
     test("server-claude", "root=/dev/vda init=/sbin/lynux-init", ["lynux server ready", "ssh dev ok", "claude ok", "TEST PASS server"],
          timeout=240, needs=shutil.which("claude") or "/nonexistent/claude", fixture="anthropic",
          disks=[(2048, "HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
+    # Partitions: a GPT disk made on the host (vda2: ext4 at sector 67584),
+    # and a blank one partitioned in the guest (MBR, logical, BLKRRPART).
+    GPT = ("printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584,size=131072\\n' | sfdisk -q $IMG"
+           " && d=$(mktemp -d) && echo on-vda2 > $d/marker"
+           " && mkfs.ext4 -q -F -E offset=34603008 -d $d $IMG 65536; r=$?; rm -rf $d; exit $r")
+    test("parts", "init=/bin/sh -- /tests/parts.sh", ["gpt ok", "mbr ok", "TEST PASS parts"],
+         initrd=X, needs=X, timeout=120, disks=[(128, GPT, None), (64, None, None)])
+    # Root filesystem on a GPT partition.
+    test("partroot", "root=/dev/vda2 init=/bin/sh -- /tests/parts.sh root", ["TEST PASS partroot"],
+         timeout=120, needs=B,
+         disks=[(512, "printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584\\n' | sfdisk -q $IMG"
+                      " && mkfs.ext4 -q -F -E offset=34603008 -d build/rootfs-base $IMG 480000", None)])
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
          timeout=120, needs=B, boots=2,
