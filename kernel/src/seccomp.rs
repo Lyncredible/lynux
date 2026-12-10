@@ -309,6 +309,14 @@ pub enum Verdict {
     Skip(u64),
 }
 
+/// A filter's decision; a kill is carried out by check_syscall once every
+/// filter snapshot is dropped (the exit paths don't return or unwind).
+enum Decision {
+    Do(Verdict),
+    /// The filter's data; the whole process (else only this thread).
+    Kill(u32, bool),
+}
+
 fn errno_ret(e: u32) -> u64 {
     (-(e.min(4095) as i64)) as u64
 }
@@ -341,13 +349,20 @@ fn sigsys(tf: &TrapFrame, nr: u64, data: u32) -> crate::task::signal::Fault {
 
 /// Check syscall `nr` of the current thread before it runs.
 pub fn check_syscall(tf: &mut TrapFrame, nr: &mut u64, a: &mut [u64; 6]) -> Verdict {
+    match decide(tf, nr, a) {
+        Decision::Do(v) => v,
+        Decision::Kill(data, process) => kill(tf, *nr, data, process),
+    }
+}
+
+fn decide(tf: &mut TrapFrame, nr: &mut u64, a: &mut [u64; 6]) -> Decision {
     let st = current().inner.lock().seccomp.clone();
     match st.mode {
-        MODE_DISABLED => Verdict::Run,
+        MODE_DISABLED => Decision::Do(Verdict::Run),
         MODE_STRICT => {
             // read, write, exit, rt_sigreturn.
             if matches!(*nr, 0 | 1 | 60 | 15) {
-                Verdict::Run
+                Decision::Do(Verdict::Run)
             } else {
                 // Only this thread (Linux do_exit(SIGKILL)); the process's
                 // status says SIGKILL when it is the last.
@@ -372,10 +387,10 @@ fn filter(
     nr: &mut u64,
     a: &mut [u64; 6],
     retraced: bool,
-) -> Verdict {
+) -> Decision {
     let (r, log) = evaluate(f, &seccomp_data(*nr, a, tf.rip));
     let data = r & DATA;
-    match r & ACTION_FULL {
+    let v = match r & ACTION_FULL {
         RET_ALLOW => Verdict::Run,
         RET_LOG => {
             crate::kprintln!("audit: seccomp syscall={} (logged)", *nr);
@@ -392,31 +407,32 @@ fn filter(
         RET_TRACE => {
             // Rechecked after the tracer had its turn: TRACE again allows.
             if retraced {
-                return Verdict::Run;
+                return Decision::Do(Verdict::Run);
             }
             if !crate::task::ptrace::seccomp_stop(tf, *nr, data as u64) {
-                return Verdict::Skip(errno_ret(ENOSYS.0 as u32));
+                return Decision::Do(Verdict::Skip(errno_ret(ENOSYS.0 as u32)));
             }
             // The tracer may have changed the syscall (or skipped it: -1).
             *nr = tf.error;
             *a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
             if *nr == u64::MAX {
-                return Verdict::Skip(tf.rax);
+                return Decision::Do(Verdict::Skip(tf.rax));
             }
             // Recheck under the thread's filters as they are now: a sibling
             // may have installed more (TSYNC) during the stop.
             let now = current().inner.lock().seccomp.filter.clone();
-            filter(tf, &now.unwrap_or_else(|| f.clone()), nr, a, true)
+            return filter(tf, &now.unwrap_or_else(|| f.clone()), nr, a, true);
         }
         RET_USER_NOTIF => Verdict::Skip(errno_ret(ENOSYS.0 as u32)), // no listener
         RET_KILL_THREAD => {
             if log {
                 crate::kprintln!("audit: seccomp syscall={} killed", *nr);
             }
-            kill(tf, *nr, data, false)
+            return Decision::Kill(data, false);
         }
-        _ => kill(tf, *nr, data, true), // KILL_PROCESS and unknown actions
-    }
+        _ => return Decision::Kill(data, true), // KILL_PROCESS and unknown actions
+    };
+    Decision::Do(v)
 }
 
 static TSYNC: SpinLock<()> = SpinLock::new(());

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -369,6 +370,113 @@ static int tsync_trace_test(void) {
     return ok && WIFEXITED(ws) && WEXITSTATUS(ws) == 0;
 }
 
+// A maximal filter (32 KiB of instructions): `nr` gets `act`.
+static long install_big(unsigned flags, int nr, unsigned act) {
+    static struct sock_filter f[4096];
+    int n = sizeof f / sizeof f[0];
+    for (int i = 0; i < n - 4; i++)
+        f[i] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, NR);
+    f[n - 4] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
+    f[n - 3] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, act);
+    f[n - 2] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[n - 1] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog p = {n, f};
+    return sc(SECCOMP_SET_MODE_FILTER, flags, &p);
+}
+
+static void big_kill_process(void) {
+    nnp();
+    if (install_big(0, SYS_getppid, SECCOMP_RET_KILL_PROCESS)) _exit(1);
+    syscall(SYS_getppid);
+    _exit(2);
+}
+
+static void big_kill_thread(void) {
+    nnp();
+    if (install_big(0, SYS_getppid, SECCOMP_RET_KILL_THREAD)) _exit(1);
+    pthread_t t;
+    pthread_create(&t, 0, thread_dies, 0);
+    for (int i = 0; i < 200; i++) {
+        usleep(5000);
+        if (atoi(status_field("Threads:")) == 1) _exit(0);
+    }
+    _exit(3);
+}
+
+// The recheck after a TRACE stop kills: a TSYNC sibling installed a big
+// KILL_PROCESS filter for getpid meanwhile.
+static void *big_installer(void *a) {
+    char c;
+    if (read(go[0], &c, 1) != 1) return a;
+    long r = install_big(SECCOMP_FILTER_FLAG_TSYNC, SYS_getpid, SECCOMP_RET_KILL_PROCESS);
+    write(done[1], r == 0 ? "y" : "n", 1);
+    return a;
+}
+
+static int traced_kill(void) {
+    if (pipe(go) || pipe(done)) return 0;
+    pid_t p = fork();
+    if (p == 0) {
+        alarm(10);
+        nnp();
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        if (install(0, SYS_getppid, SECCOMP_RET_TRACE, SECCOMP_RET_ALLOW)) _exit(1);
+        pthread_t t;
+        pthread_create(&t, 0, big_installer, 0);
+        syscall(SYS_getppid); // becomes getpid, now killed
+        _exit(2);
+    }
+    int ws, ok = 0;
+    waitpid(p, &ws, 0);
+    ptrace(PTRACE_SETOPTIONS, p, 0, PTRACE_O_TRACESECCOMP);
+    ptrace(PTRACE_CONT, p, 0, 0);
+    waitpid(p, &ws, 0);
+    if (WIFSTOPPED(ws) && ws >> 8 == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8))) {
+        char c = 0;
+        write(go[1], "g", 1);
+        ok = read(done[0], &c, 1) == 1 && c == 'y';
+        ptrace(PTRACE_POKEUSER, p, offsetof(struct user_regs_struct, orig_rax), SYS_getpid);
+        ptrace(PTRACE_CONT, p, 0, 0);
+        while (waitpid(p, &ws, 0) == p && WIFSTOPPED(ws))
+            ptrace(PTRACE_CONT, p, 0, 0);
+    }
+    close(go[0]), close(go[1]), close(done[0]), close(done[1]);
+    return ok && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGSYS;
+}
+
+static long mem_free_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long v = -1;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "MemFree: %ld kB", &v) == 1) break;
+    if (f) fclose(f);
+    return v;
+}
+
+// Kills leave no filter behind: 3 x 100 kills of 32 KiB filters would
+// keep ~10 MiB.
+static int kills_reclaim(void) {
+    struct rlimit no = {0, 0};
+    setrlimit(RLIMIT_CORE, &no);
+    for (int warm = 0; warm < 5; warm++) child(big_kill_process);
+    long before = mem_free_kb();
+    for (int i = 0; i < 100; i++) {
+        int ws = child(big_kill_process);
+        if (!WIFSIGNALED(ws) || WTERMSIG(ws) != SIGSYS) return 0;
+        ws = child(big_kill_thread);
+        if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return 0;
+        if (!traced_kill()) return 0;
+    }
+    long after = mem_free_kb();
+    if (before - after > 3 * 1024) {
+        printf("leaked %ld kB\n", before - after);
+        return 0;
+    }
+    return 1;
+}
+
 #ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
 #define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4)
 #endif
@@ -438,6 +546,7 @@ int main(int argc, char **argv) {
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     CHECK(trace_test());
     CHECK(tsync_trace_test());
+    CHECK(kills_reclaim());
     puts("actions ok");
 
     ws = child(strict);
