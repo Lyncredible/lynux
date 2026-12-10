@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -332,6 +333,56 @@ static void *unix_end(void *a) {
     return 0;
 }
 
+// ---- futexfifo: a wake goes to a waiter queued before it (not to one
+// arriving after), and only to waiters whose bitset matches.
+static _Atomic unsigned fword;
+static atomic_int fdone[2];
+struct fw { int i; unsigned bits; };
+static long futex(void *a, int op, unsigned v, struct timespec *t, unsigned v3) {
+    return syscall(SYS_futex, a, op, v, t, NULL, v3);
+}
+static void *fwaiter(void *a) {
+    struct fw *w = a;
+    long r = futex(&fword, FUTEX_WAIT_BITSET_PRIVATE, 0, NULL, w->bits);
+    atomic_store(&fdone[w->i], r == 0 ? 1 : -1);
+    return NULL;
+}
+static void waitdone(int i) {
+    for (int n = 0; n < 200 && !atomic_load(&fdone[i]); n++)
+        usleep(5000);
+    CHECK(atomic_load(&fdone[i]) == 1);
+}
+static void futexfifo(void) {
+    cpu_set_t one, all;
+    CHECK(sched_getaffinity(0, sizeof all, &all) == 0);
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    // One CPU: the waiter can't run between our wake and our wait.
+    CHECK(sched_setaffinity(0, sizeof one, &one) == 0);
+    pthread_t t[2];
+    struct fw w[2] = {{0, 1}, {1, 2}};
+    CHECK(pthread_create(&t[0], NULL, fwaiter, &w[0]) == 0);
+    usleep(50000);
+    CHECK(futex(&fword, FUTEX_WAKE_PRIVATE, 1, NULL, 0) == 1);
+    struct timespec to = {0, 100000000};
+    CHECK(futex(&fword, FUTEX_WAIT_PRIVATE, 0, &to, 0) == -1 && errno == ETIMEDOUT);
+    waitdone(0);
+    pthread_join(t[0], NULL);
+    atomic_store(&fdone[0], 0);
+    CHECK(pthread_create(&t[0], NULL, fwaiter, &w[0]) == 0);
+    CHECK(pthread_create(&t[1], NULL, fwaiter, &w[1]) == 0);
+    usleep(50000);
+    CHECK(futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 2) == 1);
+    waitdone(1);
+    CHECK(atomic_load(&fdone[0]) == 0);
+    CHECK(futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 1) == 1);
+    waitdone(0);
+    pthread_join(t[0], NULL);
+    pthread_join(t[1], NULL);
+    CHECK(sched_setaffinity(0, sizeof all, &all) == 0);
+    printf("futexfifo ok\n");
+}
+
 static void unixpoll(void) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, up) == 0);
     pthread_t t[2];
@@ -389,6 +440,7 @@ int main(int argc, char **argv) {
     corerace();
     pollwake();
     unixpoll();
+    futexfifo();
     printf("TEST PASS smp\n");
     return 0;
 }
