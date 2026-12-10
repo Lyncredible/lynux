@@ -161,9 +161,18 @@ pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
         .map(|m| m.info.clone())
 }
 
-fn umount_index(m: &[Mount], root: &Arc<dyn Node>) -> KResult<usize> {
+/// The mount rooted at `root`: the one at namespace path `at` if there is
+/// one (binds share their root node), else the topmost.
+fn find_mount(m: &[Mount], root: &Arc<dyn Node>, at: &str) -> KResult<usize> {
     let k = key(root);
-    let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+    m.iter()
+        .rposition(|x| key(&x.root) == k && x.info.target == at)
+        .or_else(|| m.iter().rposition(|x| key(&x.root) == k))
+        .ok_or(EINVAL)
+}
+
+fn umount_index(m: &[Mount], root: &Arc<dyn Node>, at: &str) -> KResult<usize> {
+    let i = find_mount(m, root, at)?;
     if m[i].locked {
         return Err(EINVAL);
     }
@@ -180,28 +189,140 @@ fn umount_index(m: &[Mount], root: &Arc<dyn Node>) -> KResult<usize> {
 }
 
 /// EBUSY if something is mounted below the mount whose root is `root`.
-pub fn umount_check(root: &Arc<dyn Node>) -> KResult<()> {
-    umount_index(&table().mounts.lock(), root).map(|_| ())
+pub fn umount_check(root: &Arc<dyn Node>, at: &str) -> KResult<()> {
+    umount_index(&table().mounts.lock(), root, at).map(|_| ())
 }
 
 /// Detach the topmost mount whose root is `root`.
-pub fn umount(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+pub fn umount(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
     let t = table();
     let mut m = t.mounts.lock();
-    let i = umount_index(&m, root)?;
+    let i = umount_index(&m, root, at)?;
     Ok(m.remove(i).info)
 }
 
-/// Change a mount's read-only flag; a locked read-only mount stays so.
 /// Whether the mount holding namespace path `abs` (the topmost of those
-/// with the longest target above it) is read-only.
+/// with the longest target above it, else the namespace's root) is
+/// read-only. A path under a mount made by the new mount API carries that
+/// mount instead (see `detached_path`).
 pub fn ro_at(abs: &str) -> bool {
+    if let Some((id, rest)) = detached_id(abs) {
+        return match mnt_ref(id) {
+            Some(MntRef::Detached { ro, dev }) => ro || sb_ro(dev),
+            Some(MntRef::Attached(t)) => ro_at(&abs_path(&t, &rest)),
+            None => false,
+        };
+    }
     let ns = table();
-    let m = ns.mounts.lock();
-    m.iter()
-        .filter(|x| beneath(abs, &x.info.target).is_some())
-        .max_by_key(|x| x.info.target.len())
-        .is_some_and(|x| x.info.ro || sb_ro(x.info.dev))
+    let best = {
+        let m = ns.mounts.lock();
+        m.iter()
+            .filter(|x| beneath(abs, &x.info.target).is_some())
+            .max_by_key(|x| x.info.target.len())
+            .map(|x| x.info.ro || sb_ro(x.info.dev))
+    };
+    best.unwrap_or_else(|| {
+        let r = ns.root_info();
+        r.ro || sb_ro(r.dev)
+    })
+}
+
+/// A mount made by fsmount or open_tree(OPEN_TREE_CLONE): paths under it
+/// start with `detached_path(id)` (it has no place in the namespace), so
+/// lookups through it still know which mount they are in.
+#[derive(Clone)]
+pub enum MntRef {
+    Detached {
+        ro: bool,
+        dev: u64,
+    },
+    /// Attached since (move_mount) at this namespace path.
+    Attached(String),
+}
+
+static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, MntRef>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+static NEXT_MNT_REF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A new detached mount reference.
+pub fn new_mnt_ref(ro: bool, dev: u64) -> u64 {
+    let id = NEXT_MNT_REF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    MNT_REFS.lock().insert(id, MntRef::Detached { ro, dev });
+    id
+}
+
+pub fn set_mnt_ref(id: u64, r: MntRef) {
+    MNT_REFS.lock().insert(id, r);
+}
+
+pub fn mnt_ref(id: u64) -> Option<MntRef> {
+    MNT_REFS.lock().get(&id).cloned()
+}
+
+const DETACHED_PREFIX: &str = "/\u{1}mnt";
+
+/// The path of a detached mount's root.
+pub fn detached_path(id: u64) -> String {
+    alloc::format!("{DETACHED_PREFIX}{id}")
+}
+
+/// (id, path below the mount's root) of a path under a detached mount.
+pub fn detached_id(p: &str) -> Option<(u64, String)> {
+    let r = p.strip_prefix(DETACHED_PREFIX)?;
+    let end = r.find('/').unwrap_or(r.len());
+    let id = r[..end].parse().ok()?;
+    let rest = if end == r.len() { "/" } else { &r[end..] };
+    Some((id, rest.into()))
+}
+
+/// The namespace path a (possibly detached-mount) path now stands for:
+/// None while the mount is still detached.
+pub fn attached_path(p: &str) -> Option<String> {
+    match detached_id(p) {
+        None => Some(p.into()),
+        Some((id, rest)) => match mnt_ref(id)? {
+            MntRef::Attached(t) => Some(abs_path(&t, &rest)),
+            MntRef::Detached { .. } => None,
+        },
+    }
+}
+
+/// How a path is shown (/proc/<pid>/fd): under a detached mount, relative
+/// to its root.
+pub fn display_path(p: &str) -> String {
+    match detached_id(p) {
+        Some((_, rest)) => attached_path(p).unwrap_or(rest),
+        None => p.into(),
+    }
+}
+
+/// The user namespace owning each filesystem instance created in a user
+/// namespace (tmpfs); others belong to the initial one.
+static SB_OWNER: SpinLock<Vec<(u64, alloc::sync::Weak<crate::userns::UserNs>)>> =
+    SpinLock::new(Vec::new());
+
+pub fn set_sb_owner(dev: u64, owner: &Arc<crate::userns::UserNs>) {
+    let mut o = SB_OWNER.lock();
+    o.retain(|(d, w)| *d != dev && w.strong_count() > 0);
+    if !owner.is_init() {
+        o.push((dev, Arc::downgrade(owner)));
+    }
+}
+
+/// Superblock-wide changes (remount, reconfigure) need CAP_SYS_ADMIN in
+/// the user namespace owning the filesystem, not only the mount namespace.
+pub fn sb_admin(dev: u64) -> KResult<()> {
+    let owner = SB_OWNER
+        .lock()
+        .iter()
+        .find(|(d, _)| *d == dev)
+        .and_then(|(_, w)| w.upgrade())
+        .unwrap_or_else(crate::userns::init);
+    if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
 }
 
 /// Set the mount at namespace path `target` read-only or writable; EINVAL
@@ -459,6 +580,12 @@ fn walk(
                 }
                 continue;
             }
+            // A detached mount's root has nothing above it.
+            if comps.len() == 1
+                && detached_id(&alloc::format!("/{}", comps[0])).is_some_and(|(_, r)| r == "/")
+            {
+                continue;
+            }
             if no_xdev && mount_point_of(&cur).is_some() {
                 return Err(EXDEV); // ".." out of a mount's root
             }
@@ -699,13 +826,8 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
     let ns = table();
     {
         let mut m = ns.mounts.lock();
-        let k = key(src);
         // The mount at `from` (clones share their root node).
-        let i = m
-            .iter()
-            .rposition(|x| key(&x.root) == k && x.info.target == from)
-            .or_else(|| m.iter().rposition(|x| key(&x.root) == k))
-            .ok_or(EINVAL)?;
+        let i = find_mount(&m, src, from)?;
         if m[i].locked {
             return Err(EINVAL);
         }
@@ -714,10 +836,10 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
         }
         let t = m[i].info.target.clone();
         // The moved subtree goes last, keeping submounts after their parents.
-        let mut moved = Vec::new();
+        let mut moved = alloc::vec![m.remove(i)];
         let mut j = i;
         while j < m.len() {
-            if j == i || beneath(&m[j].info.target, &t).is_some() {
+            if beneath(&m[j].info.target, &t).is_some() {
                 moved.push(m.remove(j));
             } else {
                 j += 1;
@@ -842,11 +964,10 @@ pub fn pivot_root(
 }
 
 /// umount2(MNT_DETACH): the mount rooted at `root` and everything below it.
-pub fn umount_tree(root: &Arc<dyn Node>) -> KResult<MountInfo> {
+pub fn umount_tree(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
     let t = table();
     let mut m = t.mounts.lock();
-    let k = key(root);
-    let i = m.iter().rposition(|x| key(&x.root) == k).ok_or(EINVAL)?;
+    let i = find_mount(&m, root, at)?;
     if m[i].locked {
         return Err(EINVAL);
     }

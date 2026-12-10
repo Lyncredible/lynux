@@ -58,9 +58,12 @@ pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
 impl Drop for TmpNode {
     fn drop(&mut self) {
         if let Data::File { pages, .. } = &*self.data.lock() {
+            let mut n = 0;
             for &p in pages.iter().filter(|&&p| p != 0) {
                 frame::decref(p);
+                n += 1;
             }
+            uncharge(self.dev, n);
         }
     }
 }
@@ -148,6 +151,43 @@ pub fn seal(dev: u64, fs: StatFs) {
     SEALED.lock().insert(dev, fs);
 }
 
+/// Size limits of tmpfs instances (by device): (pages allowed, pages used).
+static LIMITS: SpinLock<BTreeMap<u64, (u64, u64)>> = SpinLock::new(BTreeMap::new());
+
+/// Limit instance `dev` to `pages` data pages (size=, nr_blocks=).
+pub fn set_limit(dev: u64, pages: u64) {
+    LIMITS.lock().entry(dev).or_insert((0, 0)).0 = pages;
+}
+
+/// Charge one page to `dev`'s limit (false: full).
+fn charge(dev: u64) -> bool {
+    match LIMITS.lock().get_mut(&dev) {
+        Some((max, used)) if *used >= *max => false,
+        Some((_, used)) => {
+            *used += 1;
+            true
+        }
+        None => true,
+    }
+}
+
+fn uncharge(dev: u64, n: u64) {
+    if let Some((_, used)) = LIMITS.lock().get_mut(&dev) {
+        *used = used.saturating_sub(n);
+    }
+}
+
+/// A page for instance `dev` (ENOSPC past its size limit or out of memory).
+fn alloc_page(dev: u64) -> KResult<u64> {
+    if !charge(dev) {
+        return Err(ENOSPC);
+    }
+    frame::alloc().ok_or_else(|| {
+        uncharge(dev, 1);
+        ENOSPC
+    })
+}
+
 impl TmpNode {
     fn sealed(&self) -> bool {
         SEALED.lock().contains_key(&self.dev)
@@ -160,6 +200,20 @@ impl TmpNode {
 
 impl Node for TmpNode {
     fn statfs(&self) -> Option<StatFs> {
+        if let Some(&(max, used)) = LIMITS.lock().get(&self.dev) {
+            let free = max.saturating_sub(used);
+            return Some(StatFs {
+                magic: 0x0102_1994,
+                bsize: PAGE_SIZE as u64,
+                blocks: max,
+                bfree: free,
+                bavail: free,
+                files: 0,
+                ffree: 0,
+                namelen: 255,
+                flags: 0,
+            });
+        }
         SEALED.lock().get(&self.dev).cloned()
     }
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
@@ -287,7 +341,7 @@ impl Node for TmpNode {
                 let (pi, po) = (pos / PAGE_SIZE, pos % PAGE_SIZE);
                 let chunk = (PAGE_SIZE - po).min(buf.len() - done);
                 if pages[pi] == 0 {
-                    pages[pi] = frame::alloc().ok_or(ENOSPC)?;
+                    pages[pi] = alloc_page(self.dev)?;
                 }
                 let dst = unsafe {
                     core::slice::from_raw_parts_mut(phys_to_virt(pages[pi]).add(po), chunk)
@@ -317,6 +371,7 @@ impl Node for TmpNode {
                 let p = pages.pop().unwrap();
                 if p != 0 {
                     frame::decref(p);
+                    uncharge(self.dev, 1);
                 }
             }
             // Zero the tail of the last partial page.
@@ -344,7 +399,7 @@ impl Node for TmpNode {
             pages.resize(i + 1, 0);
         }
         if pages[i] == 0 {
-            pages[i] = frame::alloc().ok_or(ENOMEM)?;
+            pages[i] = alloc_page(self.dev)?;
         }
         Ok(pages[i])
     }

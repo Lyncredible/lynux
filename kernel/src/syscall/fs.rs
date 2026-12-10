@@ -70,7 +70,16 @@ pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, 
 
 /// EROFS if resolved path `p` is on a read-only mount.
 fn deny_ro(p: &str) -> KResult<()> {
-    if path::ro_at(&path::abs_path(&path::root_path(), p)) {
+    if p.is_empty() {
+        return Ok(()); // anonymous (memfd, pipes): in no mount
+    }
+    // A path under a detached mount names that mount itself.
+    let abs = if path::detached_id(p).is_some() {
+        p.into()
+    } else {
+        path::abs_path(&path::root_path(), p)
+    };
+    if path::ro_at(&abs) {
         Err(EROFS)
     } else {
         Ok(())
@@ -1029,6 +1038,7 @@ pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
 
 pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
     let f = file(fd)?;
+    deny_ro_via(&f.node, &Via::Fd(f.clone()))?;
     f.node.set_mode(chmod_mode(&*f.node, mode)?)?;
     crate::inotify::file_event(&f, crate::inotify::IN_ATTRIB);
     Ok(0)
@@ -1082,6 +1092,7 @@ pub fn sys_fchownat(dirfd: i32, p: u64, uid: u32, gid: u32, flags: u32) -> KResu
 
 pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> KResult<u64> {
     let f = file(fd)?;
+    deny_ro_via(&f.node, &Via::Fd(f.clone()))?;
     chown(&*f.node, uid, gid)?;
     crate::inotify::file_event(&f, crate::inotify::IN_ATTRIB);
     Ok(0)

@@ -385,7 +385,7 @@ impl Node for Dir {
 
 fn file_desc(f: &crate::fd::File) -> String {
     if !f.path.is_empty() {
-        return f.path.clone();
+        return path::display_path(&f.path);
     }
     let st = f.node.stat();
     match f.node.kind() {
