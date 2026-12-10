@@ -200,6 +200,10 @@ pub struct Process {
     pub child_wait: WaitQueue,
     pub exit_code: AtomicI32,
     pub group_exiting: AtomicBool,
+    /// Tid of the thread running exec; while set, the process's other
+    /// threads exit thread-only at their next signal check (Linux:
+    /// signal->group_exec_task).
+    pub exec_task: AtomicU32,
     pub stopped: AtomicBool,
     pub exe: SpinLock<String>,
     pub rlimits: SpinLock<[(u64, u64); 16]>,
@@ -263,6 +267,7 @@ impl Process {
             nice: AtomicI32::new(0),
             exit_code: AtomicI32::new(0),
             group_exiting: AtomicBool::new(false),
+            exec_task: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
             exe: SpinLock::new(String::new()),
             rlimits: SpinLock::new(rl),

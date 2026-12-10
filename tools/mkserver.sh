@@ -6,6 +6,11 @@
 #      KEYS   file with SSH public keys for root and dev (default: ~/.ssh/*.pub)
 #      NODE   node binary (default: node on PATH; "none" to skip)
 #      CLAUDE claude binary (default: claude on PATH; "none" to skip)
+#      RUST   rustup on PATH (default: rustup on PATH; "none" to skip). With a
+#             toolchain: the host's rust-toolchain.toml toolchain (minus docs)
+#             goes to /usr/local/rustup, /usr/local/bin wraps the proxies, and
+#             the source (tracked files) with vendored crates lands in
+#             /home/dev/lynux, so Lynux builds in the VM without a network.
 #      HOOKS  directory of extra startup scripts for /etc/lynux/rc.d
 set -e
 IMG=${1:-build/server.img}
@@ -45,6 +50,85 @@ if [ -n "$NODE" ]; then
   fi
 fi
 [ -n "$CLAUDE" ] && cp "$CLAUDE" $R/usr/local/bin/claude
+
+# The Rust toolchain and the Lynux source, so Lynux builds inside the VM.
+[ -n "$RUST" ] || RUST=$(command -v rustup 2>/dev/null || true)
+[ "$RUST" = none ] && RUST=
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+if [ -n "$RUST" ]; then
+  CH=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$REPO/rust-toolchain.toml")
+  TC=$(cd "$REPO" && rustup show active-toolchain 2>/dev/null | awk '{print $1}')
+  RH=${RUSTUP_HOME:-$HOME/.rustup}
+  if [ -z "$TC" ] || [ ! -d "$RH/toolchains/$TC/lib/rustlib/x86_64-unknown-none" ]; then
+    echo "mkserver: no $CH toolchain with x86_64-unknown-none in $RH; skipping Rust" >&2
+    RUST=
+  fi
+fi
+if [ -n "$RUST" ]; then
+  # The toolchain without its docs, as a system-wide rustup home.
+  mkdir -p $R/usr/local/rustup/toolchains
+  tar -cf - -C "$RH/toolchains" --exclude="$TC/share/doc" "$TC" |
+    tar -xf - -C $R/usr/local/rustup/toolchains
+  {
+    echo 'version = "12"'
+    echo "default_toolchain = \"$TC\""
+    echo 'profile = "default"'
+    echo 'enable_update_check = false'
+    echo
+    echo '[overrides]'
+  } > $R/usr/local/rustup/settings.toml
+  # rustup and its proxies, with wrappers on the default PATH: a plain
+  # `ssh dev@vm 'cargo ...'` is a non-login shell, so it gets neither the
+  # profile nor RUSTUP_HOME/CARGO_HOME from it.
+  mkdir -p $R/usr/local/cargo/bin
+  cp -a "${CARGO_HOME:-$HOME/.cargo}/bin/." $R/usr/local/cargo/bin/
+  # rustup and cargo write small state files to their homes as the building
+  # user (update-hashes/, .package-cache, .rustc_info.json); the trees below
+  # stay root-owned, the top levels are sticky-writable like /tmp.
+  chmod 1777 $R/usr/local/rustup $R/usr/local/cargo
+  # The toolchain binaries are dynamically linked, and the base rootfs only
+  # follows the dependencies of its own binaries: copy whatever ldd resolves
+  # from them that the staging lacks (librt.so.1, say, arrives only with
+  # Claude Code's deps). And rustc's host-target links (build scripts, proc
+  # macros) ask for -lrt -ldl -lutil -lpthread: glibc 2.34 merged those into
+  # libc, where they resolve to empty libc6-dev archives -- copy the stubs
+  # the staging lacks from the host's multiarch dir.
+  DL=$R/usr/lib/x86_64-linux-gnu
+  {
+    ldd "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" 2>/dev/null
+    for b in rustc cargo rustfmt rustdoc clippy-driver; do
+      ldd "$RH/toolchains/$TC/bin/$b" 2>/dev/null
+    done
+  } | sed -n 's@.*=> \(\/[^ ]*\) (0x.*@\1@p' | sort -u |
+    while read -r lib; do
+      case $lib in "$RH"/*) continue ;; esac # the toolchain's own libs travel with it
+      [ -e "$DL/$(basename "$lib")" ] || cp "$lib" "$DL/"
+    done
+  for f in librt.a libdl.a libutil.a libpthread.a; do
+    [ -e "$DL/$f" ] || cp "/usr/lib/x86_64-linux-gnu/$f" "$DL/" 2>/dev/null || true
+  done
+  for p in cargo rustc rustfmt cargo-clippy cargo-fmt clippy-driver rustdoc rustup; do
+    [ -e $R/usr/local/cargo/bin/$p ] || continue
+    printf '#!/bin/sh\nexport RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo\nexec /usr/local/cargo/bin/%s "$@"\n' "$p" \
+      > $R/usr/local/bin/$p
+    chmod 755 $R/usr/local/bin/$p
+  done
+  # The source to build, with its crates vendored: no network in the VM.
+  mkdir -p $R/home/dev/lynux
+  (cd "$REPO" && git ls-files -z) | tar --null -C "$REPO" -cf - -T - |
+    tar -xf - -C $R/home/dev/lynux
+  (cd $R/home/dev/lynux && cargo vendor vendor >/dev/null)
+  # cargo resolves the vendor directory relative to the .cargo directory's
+  # parent, i.e. the project root.
+  cat >> $R/home/dev/lynux/.cargo/config.toml <<EOF
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+EOF
+fi
 
 # Users: root and dev (uid 1000), keyed by $KEYS.
 cat >> $R/etc/passwd <<P
