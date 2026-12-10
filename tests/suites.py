@@ -36,6 +36,7 @@ def register(test):
     test("altstack", "init=/tests/altstack", ["fits ok", "overflow ok", "TEST PASS altstack"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sysfs-ro", "init=/tests/sysfs", ["TEST PASS sysfs-ro"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("pivot", "init=/tests/pivot", ["pivot ok", "dotdot ok", "move ok", "cwd ok", "TEST PASS pivot"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("debug", "init=/tests/debug", ["TEST PASS debug"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
@@ -87,6 +88,7 @@ def register(test):
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
     test("ipc", "init=/bin/sh -- /tests/ipc.sh", ["ipcs ok", "ipcrm ok", "python shm ok", "TEST PASS ipc"], initrd=X, needs=X, timeout=120)
     test("sshd", "init=/bin/sh -- /tests/sshd.sh", ["ssh ok", "pty ok", "scp ok", "TEST PASS sshd"], initrd=X, needs="/usr/sbin/sshd", timeout=180)
+    test("container", "init=/bin/sh -- /tests/container.sh", ["pivot_root ok", "move ok", "TEST PASS container"], initrd=X, needs=X, timeout=120)
     # ext2/3 on virtio-blk; the host checks every image with e2fsck afterwards.
     B = "build/rootfs-base.cpio"
     FSCK = "e2fsck -fn $IMG"

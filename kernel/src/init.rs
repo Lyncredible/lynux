@@ -155,6 +155,7 @@ pub fn start(cmdline: &str) {
         files: Arc::new(SpinLock::new(fds)),
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
+            root_path: "/".into(),
             cwd: Base {
                 node: root,
                 path: "/".into(),
