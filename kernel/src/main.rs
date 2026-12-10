@@ -26,6 +26,7 @@ pub mod fs;
 pub mod init;
 pub mod inotify;
 pub mod ipc;
+pub mod kbd;
 pub mod kmsg;
 pub mod ktest;
 pub mod mm;
@@ -53,6 +54,7 @@ pub mod trap;
 pub mod tty;
 pub mod uaccess;
 pub mod userns;
+pub mod vt;
 
 /// Base of the direct map of physical memory.
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
@@ -360,6 +362,8 @@ fn main(boot: BootInfo) -> ! {
     blk::init();
     mount_disk_root(boot.cmdline);
     tty::init(boot.cmdline);
+    vt::init(boot.cmdline);
+    kbd::init();
     init::setup_dev();
     task::init_idle();
     let max_cpus = boot

@@ -1,4 +1,5 @@
-//! TTYs (serial console, pty slaves) with a Linux-compatible line discipline.
+//! TTYs (serial console, virtual terminals, pty slaves) with a
+//! Linux-compatible line discipline.
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -147,33 +148,58 @@ pub struct Tty {
     /// Woken on any state change (input, output, open/close).
     pub wq: WaitQueue,
     pub pty: Option<Pty>,
+    /// A virtual terminal: its number (1-based); 0: not one.
+    pub vt: u8,
 }
 
-pub static CONSOLE: Tty = Tty {
-    st: SpinLock::new(State {
-        termios: Termios {
-            iflag: 0,
-            oflag: 0,
-            cflag: 0,
-            lflag: 0,
-            line: 0,
-            cc: [0; 19],
-            ispeed: 0,
-            ospeed: 0,
-        },
-        rows: 24,
-        cols: 80,
-        ready: VecDeque::new(),
-        line: Vec::new(),
-        eof_pending: 0,
-        lnext: false,
-        last_rx: 0,
-        session: 0,
-        pgrp: 0,
-    }),
-    wq: WaitQueue::new(),
-    pty: None,
-};
+/// A terminal (not a pty) with zeroed settings (`init` sets them).
+const fn fixed_tty(vt: u8, rows: u16) -> Tty {
+    Tty {
+        st: SpinLock::new(State {
+            termios: Termios {
+                iflag: 0,
+                oflag: 0,
+                cflag: 0,
+                lflag: 0,
+                line: 0,
+                cc: [0; 19],
+                ispeed: 0,
+                ospeed: 0,
+            },
+            rows,
+            cols: 80,
+            ready: VecDeque::new(),
+            line: Vec::new(),
+            eof_pending: 0,
+            lnext: false,
+            last_rx: 0,
+            session: 0,
+            pgrp: 0,
+        }),
+        wq: WaitQueue::new(),
+        pty: None,
+        vt,
+    }
+}
+
+pub static CONSOLE: Tty = fixed_tty(0, 24);
+
+/// Virtual terminals tty1..tty6 (vt.rs draws them).
+pub static VTS: [Tty; crate::vt::NVT] = [
+    fixed_tty(1, 25),
+    fixed_tty(2, 25),
+    fixed_tty(3, 25),
+    fixed_tty(4, 25),
+    fixed_tty(5, 25),
+    fixed_tty(6, 25),
+];
+
+/// Keyboard input for VT `n`.
+pub fn vt_input(n: usize, b: &[u8]) {
+    for &c in b {
+        VTS[n - 1].input(c);
+    }
+}
 
 /// Live pseudo-terminals.
 static PTYS: SpinLock<Vec<Weak<Tty>>> = SpinLock::new(Vec::new());
@@ -214,6 +240,7 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
             slave_opened: AtomicBool::new(false),
             owner: SpinLock::new((crate::fs::perm::fs_ids().0, 5, 0o620)),
         }),
+        vt: 0,
     });
     v.push(Arc::downgrade(&t));
     Ok(t)
@@ -233,6 +260,9 @@ pub fn ptys() -> Vec<Arc<Tty>> {
 }
 
 pub fn init(cmdline: &str) {
+    for v in VTS.iter() {
+        v.st.lock().termios = Termios::default();
+    }
     let mut s = CONSOLE.st.lock();
     s.termios = Termios::default();
     for a in cmdline.split(' ') {
@@ -247,6 +277,10 @@ pub fn init(cmdline: &str) {
 
 impl Tty {
     fn out_raw(&self, b: &[u8]) {
+        if self.vt != 0 {
+            crate::vt::write(self.vt as usize, b);
+            return;
+        }
         match &self.pty {
             Some(p) => p.out.lock().extend(b),
             None => {
@@ -759,10 +793,57 @@ impl Tty {
     }
 }
 
-/// A terminal: the serial console or a pty.
+/// Console and VT ioctls (KD*, VT_*) on VT `n`; None: not one of them.
+fn vt_ioctl(n: usize, cmd: u32, arg: u64) -> Option<KResult<u64>> {
+    use crate::vt;
+    const CMDS: [u32; 18] = [
+        0x4b33, 0x4b3a, 0x4b3b, 0x4b44, 0x4b45, 0x4b31, 0x4b64, 0x4b32, 0x4b65, 0x5600, 0x5601,
+        0x5602, 0x5603, 0x5606, 0x5607, 0x5608, 0x5605, 0x4b46,
+    ];
+    if !CMDS.contains(&cmd) {
+        return None;
+    }
+    Some((|| -> KResult<u64> {
+        match cmd {
+            0x4b33 => uaccess::write::<u8>(arg, 2)?, // KDGKBTYPE: KB_101
+            0x4b3a => vt::set_kd_mode(n, arg as i32), // KDSETMODE
+            0x4b3b => uaccess::write::<i32>(arg, vt::kd_mode(n))?, // KDGETMODE
+            0x4b44 => uaccess::write::<i32>(arg, vt::kb_mode(n))?, // KDGKBMODE
+            0x4b45 => vt::set_kb_mode(n, arg as i32), // KDSKBMODE
+            0x4b31 | 0x4b64 => uaccess::write::<u8>(arg, 0)?, // KDGETLED, KDGKBLED
+            0x4b32 | 0x4b65 => {}                    // KDSETLED, KDSKBLED
+            0x5600 => {
+                // VT_OPENQRY: the first VT without a session.
+                let free = VTS.iter().position(|v| v.session() == 0).ok_or(ENOSPC)?;
+                uaccess::write::<i32>(arg, free as i32 + 1)?;
+            }
+            0x5601 => uaccess::write::<[u8; 8]>(arg, [0; 8])?, // VT_GETMODE: VT_AUTO
+            0x5602 => {}                                       // VT_SETMODE
+            0x5603 => {
+                // VT_GETSTATE: v_active, v_signal, v_state (VTs in use).
+                let mut used = 1u16;
+                for (i, v) in VTS.iter().enumerate() {
+                    if v.session() != 0 {
+                        used |= 1 << (i + 1);
+                    }
+                }
+                let a = vt::active() as u16;
+                uaccess::write::<[u16; 3]>(arg, [a, 0, used | 1 << a])?;
+            }
+            0x5606 => vt::activate(arg as usize)?, // VT_ACTIVATE
+            0x5607 => vt::wait_active(arg as usize)?, // VT_WAITACTIVE
+            0x5608 | 0x5605 => {}                  // VT_DISALLOCATE, VT_RELDISP
+            _ => return Err(ENOTTY),
+        }
+        Ok(0)
+    })())
+}
+
+/// A terminal: the serial console, a virtual terminal (1-based) or a pty.
 #[derive(Clone)]
 pub enum TtyRef {
     Console,
+    Vt(usize),
     Pty(Arc<Tty>),
 }
 
@@ -770,6 +851,7 @@ impl TtyRef {
     pub fn get(&self) -> &Tty {
         match self {
             TtyRef::Console => &CONSOLE,
+            TtyRef::Vt(n) => &VTS[n - 1],
             TtyRef::Pty(t) => t,
         }
     }
@@ -782,6 +864,9 @@ pub fn ctty(sid: u32) -> Option<TtyRef> {
     }
     if CONSOLE.session() == sid {
         return Some(TtyRef::Console);
+    }
+    if let Some(i) = VTS.iter().position(|v| v.session() == sid) {
+        return Some(TtyRef::Vt(i + 1));
     }
     ptys()
         .into_iter()
@@ -798,6 +883,7 @@ pub fn ctty_pgrp(sid: u32) -> i32 {
 pub fn ctty_nr(sid: u32) -> u32 {
     match ctty(sid) {
         Some(TtyRef::Console) => 0x501,
+        Some(TtyRef::Vt(n)) => 0x400 | n as u32,
         Some(TtyRef::Pty(t)) => (136 << 8) | t.pty.as_ref().unwrap().index,
         None => 0,
     }
@@ -848,7 +934,13 @@ impl Node for TtyNode {
         self.tty.get().read(buf, nb)
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
-        self.tty.get().write(buf, nb)
+        let r = self.tty.get().write(buf, nb);
+        if let TtyRef::Vt(n) = self.tty {
+            // Answers to queries (cursor position, device attributes).
+            let reply = crate::vt::take_replies(n);
+            vt_input(n, &reply);
+        }
+        r
     }
     fn poll(&self) -> u16 {
         let t = self.tty.get();
@@ -872,6 +964,11 @@ impl Node for TtyNode {
         let t = self.tty.get();
         if t.hung_up() && cmd != 0x5401 && cmd != 0x5413 {
             return Err(EIO);
+        }
+        if let TtyRef::Vt(n) = self.tty
+            && let Some(r) = vt_ioctl(n, cmd, arg)
+        {
+            return r;
         }
         match cmd {
             0x5430 if t.pty.is_none() => Err(ENOTTY), // TIOCGPTN
@@ -905,9 +1002,22 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
             let t = ctty(current().process.sid()).ok_or(ENXIO)?;
             Ok(TtyNode::new(t, inode))
         }
+        0x501 if crate::vt::CONSOLE_VT.load(Ordering::Relaxed) != 0 => {
+            let n = crate::vt::CONSOLE_VT.load(Ordering::Relaxed);
+            VTS[n - 1].acquire_on_open(flags);
+            Ok(TtyNode::new(TtyRef::Vt(n), inode))
+        }
         0x501 | 0x440 => {
             CONSOLE.acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Console, inode))
+        }
+        0x400..=0x406 => {
+            let n = match (rdev & 0xff) as usize {
+                0 => crate::vt::active(),
+                n => n,
+            };
+            VTS[n - 1].acquire_on_open(flags);
+            Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
         0x502 => crate::pty::open_master(inode),
         r if (136..144).contains(&(r >> 8)) => {
@@ -931,6 +1041,7 @@ pub fn console_session() -> u32 {
 pub fn process_exited(p: &Arc<Process>) {
     let mut all: Vec<TtyRef> = ptys().into_iter().map(TtyRef::Pty).collect();
     all.push(TtyRef::Console);
+    all.extend((1..=crate::vt::NVT).map(TtyRef::Vt));
     for t in all {
         let mut s = t.get().st.lock();
         if s.session == p.pid {

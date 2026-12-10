@@ -21,6 +21,9 @@ Server: `make server-image` builds `build/server.img` (ext4: sshd, git, gcc, pyt
 Claude Code from the host, your `~/.ssh/*.pub` authorized for `root` and `dev`); `make server` boots
 it with SSH forwarded: `ssh -p 2222 dev@localhost`. Options in `tools/mkserver.sh`.
 
+Screen and keyboard: `LYNUX_DISPLAY=gtk` (or `vnc=:1`) with `make run`/`make server` shows the VGA
+console (tty1-tty6, Alt+F1..F6); `console=tty0` puts kernel messages there.
+
 Disk boot: `tools/qemu.sh KERNEL "" "root=/dev/vda init=/bin/sh" -drive file=disk.img,if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0,disable-modern=on`.
 
 ## Layout

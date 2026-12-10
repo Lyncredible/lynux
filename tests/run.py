@@ -18,7 +18,8 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
          fixture=None, live=False, disks=(), boots=1, mem=None, cpus=None):
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
-    `send` is typed. `fixture="https"` starts the local HTTPS server and passes
+    `send` is typed: on the serial console, or for ("keys", text) on the
+    PS/2 keyboard (through QMP; "<ctrl-c>", "<alt-f2>", "<up>"... are keys). `fixture="https"` starts the local HTTPS server and passes
     its URL as $FIXTURE; `fixture="anthropic"` the mock Messages API
     (tests/fixture_anthropic.py) as $ANTHROPIC_MOCK. `live` tests reach the Internet and run only with
     LYNUX_LIVE=1.
@@ -99,7 +100,8 @@ def run_one(name, t, verbose):
                 env["LYNUX_MEM"] = t["mem"]
             if t["cpus"]:
                 env["LYNUX_SMP"] = str(t["cpus"])
-            o, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [], env)
+            o, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [], env,
+                               name)
             out += o
             if code != QEMU_PASS or "KERNEL PANIC" in o:
                 ok = False
@@ -125,9 +127,64 @@ def run_one(name, t, verbose):
     return ok, msg
 
 
-def run_qemu(cmd, timeout, script, env=None):
+class Qmp:
+    """QEMU's QMP socket, to type on the emulated keyboard."""
+    SHIFTED = {'!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8',
+               '(': '9', ')': '0', '_': 'minus', '+': 'equal', '{': 'bracket_left',
+               '}': 'bracket_right', ':': 'semicolon', '"': 'apostrophe', '~': 'grave_accent',
+               '|': 'backslash', '<': 'comma', '>': 'dot', '?': 'slash'}
+    PLAIN = {' ': 'spc', '\n': 'ret', '\t': 'tab', '-': 'minus', '=': 'equal', '[': 'bracket_left',
+             ']': 'bracket_right', ';': 'semicolon', "'": 'apostrophe', '`': 'grave_accent',
+             '\\': 'backslash', ',': 'comma', '.': 'dot', '/': 'slash'}
+
+    def __init__(self, path):
+        import json
+        import socket
+        self.json = json
+        for _ in range(100):
+            try:
+                self.s = socket.socket(socket.AF_UNIX)
+                self.s.connect(path)
+                break
+            except OSError:
+                time.sleep(0.05)
+        self.f = self.s.makefile("rwb")
+        self.f.readline()  # greeting
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, name, **args):
+        self.f.write(self.json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
+        self.f.flush()
+        while True:
+            r = self.json.loads(self.f.readline())
+            if "return" in r or "error" in r:
+                return r
+
+    def keys(self, text):
+        import re
+        for tok in re.findall(r"<[a-z0-9_-]+>|.", text, re.S):
+            if len(tok) > 1:
+                names = tok[1:-1].split("-")
+            elif tok in self.SHIFTED:
+                names = ["shift", self.SHIFTED[tok]]
+            elif tok.isupper():
+                names = ["shift", tok.lower()]
+            else:
+                names = [self.PLAIN.get(tok, tok)]
+            self.cmd("send-key", keys=[{"type": "qcode", "data": n} for n in names], **{"hold-time": 10})
+            time.sleep(0.02)
+
+
+def run_qemu(cmd, timeout, script, env=None, name="qemu"):
     """Run QEMU, feeding `script` interactively. Returns (output, exit code)."""
     import threading
+    qmp_path = None
+    if any(isinstance(s, tuple) for _, s in script):
+        qmp_path = os.path.join(ROOT, "build/qmp-%s.sock" % name)
+        if os.path.exists(qmp_path):
+            os.unlink(qmp_path)
+        cmd = cmd + ["-qmp", "unix:%s,server=on,wait=off" % qmp_path]
+    qmp = None
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
     buf = bytearray()
     cond = threading.Condition()
@@ -162,6 +219,10 @@ def run_qemu(cmd, timeout, script, env=None):
                         raise TimeoutError(want)
                     cond.wait(min(left, 0.5))
             time.sleep(0.05)
+            if isinstance(send, tuple):
+                qmp = qmp or Qmp(qmp_path)
+                qmp.keys(send[1])
+                continue
             p.stdin.write(send.encode())
             p.stdin.flush()
         code = p.wait(timeout=max(1, deadline - time.time()))
