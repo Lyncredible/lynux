@@ -155,7 +155,7 @@ def register(test):
          timeout=180, needs=X,
          disks=[(2048, "CLAUDE=none HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
     # The same with the host's Claude Code, run against a mock API.
-    test("server-claude", "root=/dev/vda init=/sbin/lynux-init", ["lynux server ready", "ssh dev ok", "claude ok", "TEST PASS server"],
+    test("server-claude", "root=/dev/vda init=/sbin/lynux-init", ["lynux server ready", "ssh dev ok", "claude ok", "claude tui ok", "TEST PASS server"],
          timeout=240, needs=shutil.which("claude") or "/nonexistent/claude", fixture="anthropic",
          disks=[(2048, "HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
     # Partitions: a GPT disk made on the host (vda2: ext4 at sector 67584),

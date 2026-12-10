@@ -189,15 +189,24 @@ struct PtsInode {
     index: u32,
 }
 
+impl PtsInode {
+    fn owner(&self) -> (u32, u32, u32) {
+        crate::tty::pty(self.index)
+            .map(|t| *t.pty.as_ref().unwrap().owner.lock())
+            .unwrap_or((0, 5, 0o620))
+    }
+}
+
 impl Node for PtsInode {
     fn stat(&self) -> Stat {
+        let (uid, gid, mode) = self.owner();
         Stat {
             dev: DEVPTS_DEV,
             ino: self.index as u64 + 3,
-            mode: Kind::CharDev.mode_bits() | 0o620,
+            mode: Kind::CharDev.mode_bits() | mode,
             nlink: 1,
-            uid: 0,
-            gid: 5,
+            uid,
+            gid,
             rdev: slave_rdev(self.index),
             size: 0,
             blocks: 0,
@@ -210,10 +219,20 @@ impl Node for PtsInode {
         let rdev = slave_rdev(self.index);
         crate::tty::open(self, rdev, flags)
     }
-    fn set_mode(&self, _mode: u32) -> KResult<()> {
+    fn set_mode(&self, mode: u32) -> KResult<()> {
+        let t = crate::tty::pty(self.index).ok_or(EIO)?;
+        t.pty.as_ref().unwrap().owner.lock().2 = mode & 0o7777;
         Ok(())
     }
-    fn set_owner(&self, _uid: Option<u32>, _gid: Option<u32>) -> KResult<()> {
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        let t = crate::tty::pty(self.index).ok_or(EIO)?;
+        let mut o = t.pty.as_ref().unwrap().owner.lock();
+        if let Some(u) = uid {
+            o.0 = u;
+        }
+        if let Some(g) = gid {
+            o.1 = g;
+        }
         Ok(())
     }
     fn as_any(&self) -> &dyn core::any::Any {
