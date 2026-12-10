@@ -78,10 +78,14 @@ pub fn init_fpu() {
             if x & 4 != 0 && have & 0xe0 == 0xe0 {
                 x |= 0xe0;
             }
+            // PKRU too, as Linux: the area then has the size (and layout)
+            // debuggers expect (gdb guesses a core's layout from it; AMD's
+            // AVX-512 area without PKRU matches none of its layouts).
+            x |= have & 0x200;
             xsetbv(x);
             let size = cpuid(0xd, 0).1 as usize;
             if size > XSAVE_MAX {
-                x &= 0x7;
+                x &= 0x7 | 0x200;
                 xsetbv(x);
             }
             XCR0.store(x, core::sync::atomic::Ordering::Relaxed);

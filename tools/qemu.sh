@@ -3,7 +3,7 @@
 set -e
 KERNEL=$1; INITRD=$2; CMDLINE=$3
 shift 3 2>/dev/null || shift $#
-ACCEL=kvm
+ACCEL=${LYNUX_ACCEL:-kvm}
 [ -w /dev/kvm ] || ACCEL=tcg
 CPU=host
 [ "$ACCEL" = kvm ] || CPU=max
