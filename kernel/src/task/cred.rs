@@ -21,6 +21,7 @@ pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_SYS_RAWIO: u32 = 17;
 pub const CAP_SYS_CHROOT: u32 = 18;
+pub const CAP_SYS_TIME: u32 = 25;
 pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_MKNOD: u32 = 27;
 pub const CAP_WAKE_ALARM: u32 = 35;

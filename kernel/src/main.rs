@@ -38,6 +38,7 @@ pub mod pipe;
 pub mod pty;
 pub mod pvh;
 pub mod qemu;
+pub mod rtc;
 pub mod serial;
 pub mod signalfd;
 pub mod sync;
@@ -191,6 +192,7 @@ pub fn timer_tick(tf: &mut arch::TrapFrame) {
         task::acct::tick(tf.from_user(), ticks);
         task::itimer::tick(arch::time::monotonic_ns());
         timerfd::tick(arch::time::monotonic_ns());
+        arch::time::slew_tick();
         net::tick();
     }
 }

@@ -18,6 +18,11 @@ struct State {
     interval: u64,
     /// Expirations not yet read.
     ticks: u64,
+    /// Armed with an absolute wall-clock time: follows clock steps.
+    wall: bool,
+    /// TFD_TIMER_CANCEL_ON_SET, and a step happened since (ECANCELED).
+    cancel: bool,
+    canceled: bool,
 }
 
 pub struct TimerFd {
@@ -28,6 +33,8 @@ pub struct TimerFd {
 }
 
 static ARMED: SpinLock<Vec<Weak<TimerFd>>> = SpinLock::new(Vec::new());
+/// Timers armed with an absolute wall-clock time.
+static WALL: SpinLock<Vec<Weak<TimerFd>>> = SpinLock::new(Vec::new());
 
 impl TimerFd {
     pub fn new(clock: i32) -> Arc<TimerFd> {
@@ -43,7 +50,15 @@ impl TimerFd {
     /// first expiry already past counts the periods since then, keeping
     /// the phase. Returns the old (remaining, interval); unread
     /// expirations are discarded.
-    pub fn set(self: &Arc<Self>, delay: Option<i64>, interval: u64) -> (u64, u64) {
+    /// `wall`: an absolute CLOCK_REALTIME time, with `cancel` for
+    /// TFD_TIMER_CANCEL_ON_SET.
+    pub fn set(
+        self: &Arc<Self>,
+        delay: Option<i64>,
+        interval: u64,
+        wall: bool,
+        cancel: bool,
+    ) -> (u64, u64) {
         let now = crate::arch::time::monotonic_ns();
         let (old, armed, fired) = {
             let mut s = self.st.lock();
@@ -51,6 +66,9 @@ impl TimerFd {
             let old = remaining(&s, now);
             s.ticks = 0;
             s.interval = interval;
+            s.wall = wall && delay.is_some();
+            s.cancel = s.wall && cancel;
+            s.canceled = false;
             s.deadline = match delay {
                 None => 0,
                 Some(d) if d > 0 => now + d as u64,
@@ -74,10 +92,16 @@ impl TimerFd {
             self.wq.wake_all();
             poll_wake();
         }
+        let me = |w: &Weak<TimerFd>| core::ptr::eq(w.as_ptr(), Arc::as_ptr(self));
         if armed {
             let mut a = ARMED.lock();
-            a.retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)));
+            a.retain(|w| w.strong_count() > 0 && !me(w));
             a.push(Arc::downgrade(self));
+        }
+        let mut w = WALL.lock();
+        w.retain(|x| x.strong_count() > 0 && !me(x));
+        if self.st.lock().wall {
+            w.push(Arc::downgrade(self));
         }
         old
     }
@@ -124,6 +148,41 @@ fn expire(s: &mut State, now: u64) -> bool {
     true
 }
 
+/// The wall clock was stepped by `delta` ns: absolute wall-clock timers
+/// move with it (in monotonic terms), and CANCEL_ON_SET ones are canceled.
+pub fn clock_was_set(delta: i64) {
+    let now = crate::arch::time::monotonic_ns();
+    let timers: Vec<Arc<TimerFd>> = WALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for t in timers {
+        {
+            let mut s = t.st.lock();
+            if s.deadline != 0 {
+                // In monotonic terms the deadline moves by -delta. Past
+                // now, count every period elapsed since it and keep the
+                // phase (as expire, in i128: it may be before boot).
+                let d = s.deadline as i128 - delta as i128;
+                let now = now as i128;
+                if d > now {
+                    s.deadline = d as u64;
+                } else if s.interval == 0 {
+                    s.ticks = s.ticks.saturating_add(1);
+                    s.deadline = 0;
+                } else {
+                    let iv = s.interval as i128;
+                    let m = (now - d) / iv + 1;
+                    s.ticks = s.ticks.saturating_add(m.min(u64::MAX as i128) as u64);
+                    s.deadline = (d + m * iv).max(1) as u64;
+                }
+            }
+            if s.cancel {
+                s.canceled = true;
+            }
+        }
+        t.wq.wake_all();
+    }
+    poll_wake();
+}
+
 /// Timer tick: expire armed timerfds and wake their waiters.
 pub fn tick(now: u64) {
     let mut fired = Vec::new();
@@ -167,6 +226,10 @@ impl Node for TimerFd {
         }
         let r = wait_event(&[&self.wq], None, true, || {
             let mut s = self.st.lock();
+            if core::mem::take(&mut s.canceled) {
+                s.ticks = 0;
+                return Some(Err(ECANCELED));
+            }
             expire(&mut s, crate::arch::time::monotonic_ns());
             if s.ticks == 0 {
                 return if nb { Some(Err(EAGAIN)) } else { None };
@@ -194,7 +257,7 @@ impl Node for TimerFd {
     fn poll(&self) -> u16 {
         let mut s = self.st.lock();
         expire(&mut s, crate::arch::time::monotonic_ns());
-        if s.ticks > 0 { POLLIN } else { 0 }
+        if s.ticks > 0 || s.canceled { POLLIN } else { 0 }
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
