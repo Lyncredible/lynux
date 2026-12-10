@@ -59,4 +59,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 42 | [RAM above 4 GiB](tasks/42-highmem.md) | [x] |
 | 43 | [Disk partitions](tasks/43-partitions.md) | [x] |
 | 44 | [Virtual terminals and keyboard](tasks/44-vt.md) | [x] |
-| 45 | [Build Lynux in the VM](tasks/45-rust-vm.md) | [~] |
+| 45 | [Build Lynux in the VM](tasks/45-rust-vm.md) | [x] |
