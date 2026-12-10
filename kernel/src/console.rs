@@ -70,6 +70,27 @@ impl Log {
     pub fn kmsg_start(&self) -> u64 {
         self.line_start(0)
     }
+
+    /// The messages kept, as shown on a console (no `<pri>` prefixes).
+    pub fn text(&self) -> alloc::vec::Vec<u8> {
+        let mut v = alloc::vec::Vec::new();
+        let mut start = true;
+        let mut skip = false;
+        for p in self.line_start(0)..self.head {
+            let c = self.at(p);
+            if start && c == b'<' {
+                skip = true;
+            }
+            start = false;
+            if skip {
+                skip = c != b'>';
+                continue;
+            }
+            v.push(c);
+            start = c == b'\n';
+        }
+        v
+    }
     pub fn kmsg_clear(&self) -> u64 {
         self.line_start(self.clear)
     }
@@ -199,6 +220,7 @@ impl Write for Out<'_> {
         for b in s.bytes() {
             self.put(b, if b == 0 { b' ' } else { b });
         }
+        crate::vt::kwrite(s.as_bytes());
         Ok(())
     }
 }

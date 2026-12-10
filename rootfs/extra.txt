@@ -46,6 +46,7 @@ cmd:blkid
 ?cmd:sfdisk
 ?cmd:fdisk
 ?cmd:partx
+cmd:setsid
 cmd:ipcs
 cmd:ipcmk
 cmd:ipcrm

@@ -7,8 +7,8 @@ Goal: a headless server to SSH into for software development (git, compilers, no
   `$KEYS` (default `~/.ssh/*.pub`). `mke2fs -d` keeps the builder's ownership, so `debugfs`
   resets it (root's, except `/home/dev`).
 - `tools/server-init.c` is PID 1: mounts proc/sys/devpts/run/tmp/cgroup2, sets the hostname, runs
-  `/etc/lynux/rc` (host key, sshd, `/etc/lynux/rc.d/*` hooks), keeps a root shell on the console
-  and reaps orphans. As `poweroff`/`reboot`, or on SIGTERM to PID 1, it syncs and powers off.
+  `/etc/lynux/rc` (host key, sshd, `/etc/lynux/rc.d/*` hooks), keeps root shells on the console
+  and tty1 (keyboard and screen, [44](44-vt.md)) and reaps orphans. As `poweroff`/`reboot`, or on SIGTERM to PID 1, it syncs and powers off.
 - `tools/server.sh` boots it: `LYNUX_HOSTFWD` in `tools/qemu.sh` forwards host port 2222 to 22.
 
 Kernel fixes found on the way:

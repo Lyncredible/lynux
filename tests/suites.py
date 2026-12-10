@@ -96,6 +96,14 @@ def register(test):
     test("users", "init=/bin/sh -- /tests/users.sh", ["dac ok", "git ok", "cc ok", "python ok", "TEST PASS users"], initrd=X, needs=X, timeout=180)
     test("ns-tools", "init=/bin/sh -- /tests/ns.sh", ["unshare ok", "nsenter ok", "sched ok", "userns ok", "pidns ok", "netns ok", "ip ok", "timens ok", "TEST PASS ns-tools"], initrd=X, needs=X, timeout=120)
     test("tools", "init=/bin/sh -- /tests/tools.sh", ["files ok", "kernel ok", "procs ok", "net ok", "TEST PASS tools"], initrd=X, needs=X, timeout=120)
+    # Virtual terminals on the VGA text screen, typed on the PS/2 keyboard.
+    test("vt", "console=tty0 console=ttyS0 init=/bin/sh -- /tests/vt.sh",
+         ["escapes ok", "vim ok", "typed ok", "ctrl-c ok", "switch ok", "TEST PASS vt"], initrd=X, needs=X, timeout=90,
+         script=[("vt ready", ("keys", "echo kb$((6*7))\n")),
+                 ("typed ok", ("keys", "sleep 31\n")),
+                 ("sleeping", ("keys", "<ctrl-c>")),
+                 ("interrupted", ("keys", "echo int$?\n")),
+                 ("ctrl-c ok", ("keys", "<alt-f2>"))])
     test("sysfs", "init=/bin/sh -- /tests/sysfs.sh", ["cpu ok", "block ok", "net ok", "TEST PASS sysfs"], initrd=X, needs=X, timeout=120, disks=[(64, "mkfs.ext3 -q -F $IMG", None)])
     # Skipped where the host has no gdb to put in the rootfs.
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)

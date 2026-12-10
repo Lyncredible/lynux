@@ -63,6 +63,10 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
         }
         v if v == apic::VEC_STOP as u64 => crate::arch::halt_forever(),
         v if v == apic::VEC_SPURIOUS as u64 => {}
+        0x21 => {
+            crate::kbd::irq();
+            pic::eoi(1);
+        }
         IRQ_COM1 => {
             while let Some(b) = crate::serial::try_read_byte() {
                 crate::serial_rx(b);
