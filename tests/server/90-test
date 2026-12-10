@@ -10,7 +10,7 @@ out=$($SSH dev@127.0.0.1 'echo $(id -un) $HOME $(pwd)' </dev/null) || fail "ssh"
 echo "ssh dev ok"
 out=$($SSH dev@127.0.0.1 'node -e "console.log(6 * 7, require(\"os\").userInfo().username)"' </dev/null)
 [ "$out" = "42 dev" ] || fail "node: $out"
-out=$($SSH dev@127.0.0.1 'npm --version' </dev/null) || fail "npm: $out"
+out=$($SSH dev@127.0.0.1 'npm --version --no-update-notifier' </dev/null) || fail "npm: $out"
 echo "node ok"
 out=$($SSH dev@127.0.0.1 'mkdir -p proj && cd proj && git init -q && git config user.email dev@lynux && git config user.name dev &&
   echo hi > f && git add f && git commit -qm init && git log --oneline | wc -l' </dev/null)
