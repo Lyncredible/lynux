@@ -363,10 +363,17 @@ impl MmInner {
         let writable = v.prot & PROT_WRITE != 0;
         match &v.file {
             Some(f) => {
+                // get_page may allocate (shmem, shared anonymous memory,
+                // the page cache): keep the reserve for the OOM killer.
+                if !frame::user_reserve_ok() {
+                    return Err(ENOMEM);
+                }
                 let idx = (v.offset + (page - v.start)) / PAGE;
                 let fp = f.get_page(idx).map_err(|_| EFAULT)?;
                 if v.shared() {
                     frame::incref(fp);
+                    // Resident in the process (memory.current counts it).
+                    crate::oom::charged();
                     paging::map(root, page, fp, v.pte_flags(writable));
                 } else if write {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
@@ -375,6 +382,7 @@ impl MmInner {
                     paging::map(root, page, n, v.pte_flags(true));
                 } else {
                     frame::incref(fp);
+                    crate::oom::charged();
                     let cow = if writable { COW } else { 0 };
                     paging::map(root, page, fp, v.pte_flags(false) | cow);
                 }

@@ -184,6 +184,7 @@ static void memcg_tests(void) {
 // Pages the kernel populates count too: MAP_POPULATE, mlock, a read()
 // into untouched memory; and a limited group is checked on its own
 // allocations even while an unlimited process faults all the time.
+// Shared anonymous and memfd pages count as well.
 static void hog(int how) {
     long len = 128L << 20;
     int pop = how == 0 ? MAP_POPULATE : 0;
@@ -199,6 +200,19 @@ static void hog(int how) {
         }
     }
     if (how == 3) touch(128);
+    if (how >= 4) {
+        // Shared anonymous memory, then a memfd (shmem), touched.
+        char *q;
+        if (how == 4) {
+            q = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        } else {
+            int fd = memfd_create("hog", 0);
+            if (fd < 0 || ftruncate(fd, len)) _exit(5);
+            q = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        }
+        if (q == MAP_FAILED) _exit(6);
+        for (long o = 0; o < len; o += 4096) q[o] = 1;
+    }
     _exit(0);
 }
 
@@ -214,7 +228,7 @@ static void populate_tests(void) {
             munmap(p, 1 << 20);
         }
     }
-    for (int how = 0; how < 4; how++) {
+    for (int how = 0; how < 6; how++) {
         long before = field(CG "/oomp/memory.events", "oom_kill");
         pid_t c = fork();
         if (c == 0) {
