@@ -43,6 +43,14 @@ for i in 1 2 3 4; do [ "$(./vec0 $i)" = "$(cat v3.$i)" ]; done
 grep -qw avx2 /proc/cpuinfo
 lscpu | grep -q "Flags:.* avx2"
 echo "vector ok"
+# On failure: what gdb said, the core's notes, and the CPU (the XSAVE
+# layout differs between CPU models).
+diag() {
+    cat out.txt; ls -l core
+    readelf -n core 2>&1 | grep -iE "NT_|xstate" | sort | uniq -c
+    grep -m1 "model name" /proc/cpuinfo
+    grep -m1 -owE "avx512f|pku|ospke|xsaves" /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+}
 if command -v gdb > /dev/null; then
     cat > y.c <<'EOF'
 int main(void) {
@@ -61,8 +69,8 @@ EOF
     echo core > /proc/sys/kernel/core_pattern
     rm -f core
     ./yc || true
-    timeout 60 gdb -nx -q -batch -ex 'p $ymm3.v8_int32' ./yc core > out.txt 2>&1
-    grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt || { cat out.txt; exit 1; }
+    timeout 60 gdb -nx -q -batch -ex 'p $ymm3.v8_int32' ./yc core > out.txt 2>&1 || { echo "gdb core: $?"; diag; exit 1; }
+    grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt || { diag; exit 1; }
     echo "gdb ymm ok"
 fi
 echo "TEST PASS avx"
