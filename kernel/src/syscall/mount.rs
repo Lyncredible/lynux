@@ -239,10 +239,11 @@ pub(super) fn new_fs(
             }
             let dev = r.stat().dev;
             if let Some(p) = opts.pages.filter(|&p| p != 0) {
-                crate::fs::tmpfs::set_limit(dev, p);
+                crate::fs::tmpfs::set_limit(&r, p);
             }
             // Superblock owned by the mounter's user namespace.
-            path::set_sb_owner(dev, &crate::userns::current());
+            let root: Arc<dyn Node> = r.clone();
+            path::set_sb_owner(dev, &root, &crate::userns::current());
             (r, dev)
         }
         "proc" => (crate::fs::procfs::root(), 0),

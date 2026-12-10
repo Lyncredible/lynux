@@ -31,7 +31,7 @@ def register(test):
     test("timens", "init=/tests/timens", ["offsets ok", "child ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("oom", "init=/tests/oom", ["adj ok", "memcg ok", "populate ok", "global ok", "TEST PASS oom"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
-    test("mountapi", "init=/tests/mountapi", ["fsmount ok", "setattr ok", "open_tree ok", "fspick ok", "held ok", "params ok", "detached ro ok", "pivot ro ok", "sb owner ok", "TEST PASS mountapi"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("mountapi", "init=/tests/mountapi", ["fsmount ok", "setattr ok", "open_tree ok", "fspick ok", "held ok", "params ok", "detached ro ok", "pivot ro ok", "sb owner ok", "no leak ok", "TEST PASS mountapi"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cgroup", "init=/tests/cgroup", ["membership ok", "pids ok", "limits ok", "cpu ok", "TEST PASS cgroup"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("timerfd", "init=/tests/timerfd", ["timerfd ok", "misc ok", "TEST PASS timerfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("siginfo", "init=/tests/siginfo", ["sender ok", "queue ok", "wait ok", "sigqueueinfo ok", "limit ok", "TEST PASS siginfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

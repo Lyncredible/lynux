@@ -151,19 +151,23 @@ pub fn seal(dev: u64, fs: StatFs) {
     SEALED.lock().insert(dev, fs);
 }
 
-/// Size limits of tmpfs instances (by device): (pages allowed, pages used).
-static LIMITS: SpinLock<BTreeMap<u64, (u64, u64)>> = SpinLock::new(BTreeMap::new());
+/// Size limits of tmpfs instances (by device): (pages allowed, pages used,
+/// root). An entry goes once its root is gone.
+static LIMITS: SpinLock<BTreeMap<u64, (u64, u64, Weak<TmpNode>)>> = SpinLock::new(BTreeMap::new());
 
-/// Limit instance `dev` to `pages` data pages (size=, nr_blocks=).
-pub fn set_limit(dev: u64, pages: u64) {
-    LIMITS.lock().entry(dev).or_insert((0, 0)).0 = pages;
+/// Limit the instance rooted at `root` to `pages` data pages (size=,
+/// nr_blocks=).
+pub fn set_limit(root: &Arc<TmpNode>, pages: u64) {
+    let mut l = LIMITS.lock();
+    l.retain(|_, e| e.2.strong_count() > 0);
+    l.insert(root.dev, (pages, 0, Arc::downgrade(root)));
 }
 
 /// Charge one page to `dev`'s limit (false: full).
 fn charge(dev: u64) -> bool {
     match LIMITS.lock().get_mut(&dev) {
-        Some((max, used)) if *used >= *max => false,
-        Some((_, used)) => {
+        Some((max, used, _)) if *used >= *max => false,
+        Some((_, used, _)) => {
             *used += 1;
             true
         }
@@ -172,7 +176,7 @@ fn charge(dev: u64) -> bool {
 }
 
 fn uncharge(dev: u64, n: u64) {
-    if let Some((_, used)) = LIMITS.lock().get_mut(&dev) {
+    if let Some((_, used, _)) = LIMITS.lock().get_mut(&dev) {
         *used = used.saturating_sub(n);
     }
 }
@@ -200,7 +204,7 @@ impl TmpNode {
 
 impl Node for TmpNode {
     fn statfs(&self) -> Option<StatFs> {
-        if let Some(&(max, used)) = LIMITS.lock().get(&self.dev) {
+        if let Some(&(max, used, _)) = LIMITS.lock().get(&self.dev) {
             let free = max.saturating_sub(used);
             return Some(StatFs {
                 magic: 0x0102_1994,

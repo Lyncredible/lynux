@@ -97,6 +97,47 @@ static int userns_child(void) {
     return fails;
 }
 
+static long memfree_kb(void) {
+    int fd = open("/proc/meminfo", O_RDONLY);
+    char m[512];
+    int n = read(fd, m, sizeof m - 1);
+    close(fd);
+    m[n > 0 ? n : 0] = 0;
+    char *p = strstr(m, "MemFree:");
+    return p ? atol(p + 8) : -1;
+}
+
+static void detached_rounds(int n) {
+    for (int i = 0; i < n; i++) {
+        int fs = fsopen("tmpfs", 1);
+        CHECK(fs >= 0 && fsconfig(fs, SET_STRING, "size", "1m", 0) == 0);
+        CHECK(fsconfig(fs, CMD_CREATE, 0, 0, 0) == 0);
+        int mfd = fsmount(fs, 1, 0);
+        CHECK(mfd >= 0);
+        int f = openat(mfd, "f", O_CREAT | O_WRONLY, 0644);
+        CHECK(f >= 0);
+        close(f);
+        close(mfd);
+        close(fs);
+    }
+}
+
+// Detached mounts made and dropped in a loop from a user namespace leave
+// nothing behind (bookkeeping per detached mount and per tmpfs instance).
+static int leak_child(void) {
+    CHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    put("/proc/self/setgroups", "deny");
+    put("/proc/self/uid_map", "0 0 1");
+    put("/proc/self/gid_map", "0 0 1");
+    detached_rounds(3000);
+    long before = memfree_kb();
+    detached_rounds(30000);
+    long after = memfree_kb();
+    if (before - after > 512) printf("leak: %ld kB\n", before - after);
+    CHECK(before - after <= 512);
+    return fails;
+}
+
 // After pivot_root into a read-only mount, the new root is read-only.
 static int pivot_child(void) {
     CHECK(unshare(CLONE_NEWNS) == 0);
@@ -302,6 +343,8 @@ int main(void) {
     printf("pivot ro ok\n");
     in_child(userns_child);
     printf("sb owner ok\n");
+    in_child(leak_child);
+    printf("no leak ok\n");
 
     CHECK(umount("/m4") == 0);
     if (fails) return 1;

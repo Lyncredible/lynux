@@ -240,23 +240,54 @@ pub enum MntRef {
     Attached(String),
 }
 
-static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, MntRef>> =
+/// Each detached mount reference and how many open files are under it
+/// (it goes when the last does: fsmount + close in a loop must not grow
+/// the map).
+static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, (MntRef, usize)>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
 static NEXT_MNT_REF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// A new detached mount reference.
 pub fn new_mnt_ref(ro: bool, dev: u64) -> u64 {
     let id = NEXT_MNT_REF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    MNT_REFS.lock().insert(id, MntRef::Detached { ro, dev });
+    MNT_REFS
+        .lock()
+        .insert(id, (MntRef::Detached { ro, dev }, 0));
     id
 }
 
 pub fn set_mnt_ref(id: u64, r: MntRef) {
-    MNT_REFS.lock().insert(id, r);
+    if let Some(e) = MNT_REFS.lock().get_mut(&id) {
+        e.0 = r;
+    }
 }
 
 pub fn mnt_ref(id: u64) -> Option<MntRef> {
-    MNT_REFS.lock().get(&id).cloned()
+    MNT_REFS.lock().get(&id).map(|e| e.0.clone())
+}
+
+/// A file opened at `path` (File::new): it keeps its detached mount's
+/// reference alive.
+pub fn mnt_ref_hold(path: &str) {
+    if let Some((id, _)) = detached_id(path)
+        && let Some(e) = MNT_REFS.lock().get_mut(&id)
+    {
+        e.1 += 1;
+    }
+}
+
+/// The file at `path` is gone; the last one under a detached mount
+/// drops its reference.
+pub fn mnt_ref_release(path: &str) {
+    if let Some((id, _)) = detached_id(path) {
+        let mut m = MNT_REFS.lock();
+        if let Some(e) = m.get_mut(&id) {
+            e.1 = e.1.saturating_sub(1);
+            if e.1 == 0 {
+                m.remove(&id);
+            }
+        }
+    }
 }
 
 const DETACHED_PREFIX: &str = "/\u{1}mnt";
@@ -298,14 +329,19 @@ pub fn display_path(p: &str) -> String {
 
 /// The user namespace owning each filesystem instance created in a user
 /// namespace (tmpfs); others belong to the initial one.
-static SB_OWNER: SpinLock<Vec<(u64, alloc::sync::Weak<crate::userns::UserNs>)>> =
-    SpinLock::new(Vec::new());
+/// Entries go once the filesystem's root node or the namespace is gone.
+type SbOwner = (
+    u64,
+    alloc::sync::Weak<dyn Node>,
+    alloc::sync::Weak<crate::userns::UserNs>,
+);
+static SB_OWNER: SpinLock<Vec<SbOwner>> = SpinLock::new(Vec::new());
 
-pub fn set_sb_owner(dev: u64, owner: &Arc<crate::userns::UserNs>) {
+pub fn set_sb_owner(dev: u64, root: &Arc<dyn Node>, owner: &Arc<crate::userns::UserNs>) {
     let mut o = SB_OWNER.lock();
-    o.retain(|(d, w)| *d != dev && w.strong_count() > 0);
+    o.retain(|(d, r, w)| *d != dev && r.strong_count() > 0 && w.strong_count() > 0);
     if !owner.is_init() {
-        o.push((dev, Arc::downgrade(owner)));
+        o.push((dev, Arc::downgrade(root), Arc::downgrade(owner)));
     }
 }
 
@@ -315,8 +351,8 @@ pub fn sb_admin(dev: u64) -> KResult<()> {
     let owner = SB_OWNER
         .lock()
         .iter()
-        .find(|(d, _)| *d == dev)
-        .and_then(|(_, w)| w.upgrade())
+        .find(|(d, r, _)| *d == dev && r.strong_count() > 0)
+        .and_then(|(_, _, w)| w.upgrade())
         .unwrap_or_else(crate::userns::init);
     if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
         Ok(())
