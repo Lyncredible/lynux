@@ -20,7 +20,8 @@ echo x > /mnt/a/g || fail "a not writable"
 [ "$(cat /mnt/b/f)" = hi ] || fail "bind content"
 echo "bind ok"
 
-mount --move /mnt/b /mnt/c || fail "move"
+# -n: util-linux 2.39's libmount fails a move it can't record in utab.
+mount -n --move /mnt/b /mnt/c || fail "move"
 grep -q ' /mnt/b ' /proc/mounts && fail "b still mounted"
 grep -q ' /mnt/c .* ro' /proc/mounts || fail "c not ro"
 echo "move ok"
