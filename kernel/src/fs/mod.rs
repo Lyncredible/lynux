@@ -155,6 +155,8 @@ pub const POLLOUT: u16 = 0x4;
 pub const POLLERR: u16 = 0x8;
 pub const POLLHUP: u16 = 0x10;
 pub const POLLNVAL: u16 = 0x20;
+pub const POLLRDNORM: u16 = 0x40;
+pub const POLLWRNORM: u16 = 0x100;
 pub const POLLRDHUP: u16 = 0x2000;
 
 /// A filesystem object: regular file, directory, device, pipe, socket...
@@ -221,6 +223,9 @@ pub trait Node: Send + Sync {
     }
     /// Called when an open file referencing this node is closed for the last time.
     fn release(&self) {}
+    /// Called on every close of a descriptor for it (Linux f_op->flush),
+    /// in the closing task's context.
+    fn flush(&self) {}
     /// Called when opened (devices can return a different node, e.g. /dev/tty).
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>>;
 

@@ -121,6 +121,10 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         "proc" => (crate::fs::procfs::root(), 0),
         "sysfs" => (crate::fs::sysfs::build(), 0),
         "cgroup2" => (crate::cgroup::mount_root(), 0),
+        "mqueue" => {
+            let fs = t_ipc_mq();
+            (crate::mqueue::root(&fs), 0)
+        }
         "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
         _ => return Err(ENODEV),
     };
@@ -267,4 +271,9 @@ pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> KResult<u64> {
         0x89ab_cdef | 0 => Ok(0), // Ctrl-Alt-Del on/off
         _ => Err(EINVAL),
     }
+}
+
+/// The caller's IPC namespace's queues (mqueue is per IPC namespace).
+fn t_ipc_mq() -> alloc::sync::Arc<crate::mqueue::Fs> {
+    crate::task::current().process.ns.lock().ipc.mq.clone()
 }

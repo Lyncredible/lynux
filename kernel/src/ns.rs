@@ -182,6 +182,8 @@ pub struct Ipc {
     pub owner: Arc<UserNs>,
     /// System V objects.
     pub sysv: crate::ipc::State,
+    /// POSIX message queues.
+    pub mq: Arc<crate::mqueue::Fs>,
 }
 
 /// A process's namespaces.
@@ -225,6 +227,7 @@ pub fn init() -> Namespaces {
                     id: INIT_IPC_ID,
                     owner: userns::init(),
                     sysv: crate::ipc::State::new(),
+                    mq: crate::mqueue::Fs::new(),
                 }),
                 pid: crate::pidns::init(),
                 pid_children: crate::pidns::init(),
@@ -257,6 +260,7 @@ impl Namespaces {
                 id: new_id(),
                 owner: owner.clone(),
                 sysv: crate::ipc::State::new(),
+                mq: crate::mqueue::Fs::new(),
             });
         }
         if flags & CLONE_NEWNET != 0 {

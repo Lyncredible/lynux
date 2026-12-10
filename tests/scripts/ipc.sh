@@ -37,4 +37,48 @@ if __name__ == "__main__":
 PY
 python3 /tmp/shm.py
 echo "python shm ok"
+# POSIX message queues: util-linux, the mqueue filesystem, and a python
+# producer/consumer over libc's mq_* calls.
+mkdir -p /dev/mqueue
+mount -t mqueue mqueue /dev/mqueue
+# util-linux before 2.40 has no POSIX IPC in ipcmk/ipcrm: create through
+# the filesystem instead.
+posix=$(ipcmk --help 2>&1 | grep -c posix-mqueue || true)
+if [ "$posix" -gt 0 ]; then
+  ipcmk -q -n /work -p 0600 >/dev/null || fail "ipcmk -q"
+else
+  : > /dev/mqueue/work || fail "create via mqueue fs"
+fi
+[ -f /dev/mqueue/work ] || fail "mqueue fs"
+grep -q '^QSIZE:0 ' /dev/mqueue/work || fail "QSIZE $(cat /dev/mqueue/work)"
+grep -q ' /dev/mqueue mqueue ' /proc/mounts || fail "mounts"
+cat > /tmp/mq.py <<'PY'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mq_open.restype = ctypes.c_int
+libc.mq_receive.restype = ctypes.c_ssize_t
+q = libc.mq_open(b"/work", os.O_RDWR)
+assert q >= 0, os.strerror(ctypes.get_errno())
+pid = os.fork()
+if pid == 0:
+    for i, p in ((1, 1), (2, 5), (3, 3)):
+        assert libc.mq_send(q, b"job%d" % i, 4, p) == 0
+    os._exit(0)
+os.waitpid(pid, 0)
+got = []
+buf = ctypes.create_string_buffer(8192)
+prio = ctypes.c_uint()
+for _ in range(3):
+    n = libc.mq_receive(q, buf, 8192, ctypes.byref(prio))
+    got.append((buf.raw[:n].decode(), prio.value))
+sys.exit(0 if got == [("job2", 5), ("job3", 3), ("job1", 1)] else print(got) or 1)
+PY
+python3 /tmp/mq.py || fail "python mq"
+if [ "$posix" -gt 0 ]; then
+  ipcrm --posix-mqueue /work || fail "ipcrm --posix-mqueue"
+else
+  rm /dev/mqueue/work || fail "rm via mqueue fs"
+fi
+[ ! -e /dev/mqueue/work ] || fail "ipcrm mq"
+echo "mqueue ok"
 echo "TEST PASS ipc"

@@ -430,6 +430,12 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         164 => time::sys_settimeofday(a[0], a[1]),
         227 => time::sys_clock_settime(i(a[0]), a[1]),
         305 => time::sys_clock_adjtime(i(a[0]), a[1]),
+        240 => crate::mqueue::sys_mq_open(a[0], a[1] as u32, a[2] as u32, a[3]),
+        241 => crate::mqueue::sys_mq_unlink(a[0]),
+        242 => crate::mqueue::sys_mq_timedsend(i(a[0]), a[1], a[2], a[3] as u32, a[4]),
+        243 => crate::mqueue::sys_mq_timedreceive(i(a[0]), a[1], a[2], a[3], a[4]),
+        244 => crate::mqueue::sys_mq_notify(i(a[0]), a[1]),
+        245 => crate::mqueue::sys_mq_getsetattr(i(a[0]), a[1], a[2]),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS),                   // rseq: glibc copes
