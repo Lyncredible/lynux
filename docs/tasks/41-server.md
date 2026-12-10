@@ -17,5 +17,7 @@ Kernel fixes found on the way:
 - lseek on `/dev/null`, `/dev/zero`, `/dev/random`... succeeds at 0 (appending to `/dev/null`).
 - io_uring_setup/enter/register: ENOSYS without the "unimplemented" log (libuv probes it).
 
-Test `server`: boots the image (without Claude Code), logs in as dev over SSH, runs node and npm,
-commits with git, powers off.
+Tests: `server` boots the image (without Claude Code), logs in as dev over SSH, runs node and
+npm, commits with git, powers off. `server-claude` (needs `claude` on the host) adds Claude Code
+and runs it against `tests/fixture_anthropic.py`, a scripted Messages API: a reply, then a Bash
+tool call it runs and reports back.

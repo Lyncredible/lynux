@@ -85,6 +85,7 @@ int main(int argc, char **argv) {
     mnt("devpts", "/dev/pts", "devpts", NULL);
     mnt("tmpfs", "/run", "tmpfs", "mode=0755");
     mnt("tmpfs", "/tmp", "tmpfs", "mode=1777");
+    chmod("/tmp", 01777);
     mnt("cgroup2", "/sys/fs/cgroup", "cgroup2", NULL);
     char host[64] = "lynux";
     int hf = open("/etc/hostname", O_RDONLY);

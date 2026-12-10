@@ -20,5 +20,16 @@ if [ -x /usr/local/bin/claude ]; then
   out=$($SSH dev@127.0.0.1 'claude --version' </dev/null) || fail "claude: $out"
   echo "claude: $out"
 fi
+# Claude Code against the mock API (fixture "anthropic"): a reply, then a
+# Bash tool call it runs and reports back.
+if [ -x /usr/local/bin/claude ] && [ -n "$ANTHROPIC_MOCK" ]; then
+  CC="ANTHROPIC_BASE_URL=$ANTHROPIC_MOCK ANTHROPIC_API_KEY=sk-mock CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude"
+  out=$($SSH dev@127.0.0.1 "$CC -p 'say hi'" </dev/null 2>&1)
+  [ "$out" = "Hello from the mock" ] || fail "claude reply: $out"
+  out=$($SSH dev@127.0.0.1 "cd proj && $CC -p 'RUN_TOOL now' --allowedTools Bash" </dev/null 2>&1)
+  case $out in "Tool said: Linux "*) ;; *) fail "claude tool: $out" ;; esac
+  [ "$(cat /home/dev/claude-made)" = made-by-claude ] || fail "claude tool output"
+  echo "claude ok"
+fi
 echo "TEST PASS server"
 poweroff

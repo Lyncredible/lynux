@@ -19,7 +19,8 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
     `send` is typed. `fixture="https"` starts the local HTTPS server and passes
-    its URL as $FIXTURE. `live` tests reach the Internet and run only with
+    its URL as $FIXTURE; `fixture="anthropic"` the mock Messages API
+    (tests/fixture_anthropic.py) as $ANTHROPIC_MOCK. `live` tests reach the Internet and run only with
     LYNUX_LIVE=1.
 
     `disks`: list of (size_mib, prepare, check) for virtio-blk disks vda, vdb...
@@ -63,6 +64,13 @@ def run_one(name, t, verbose):
         port = server.stdout.readline().decode().strip()
         kv = "env.FIXTURE=https://10.0.2.2:%s" % port
         head, sep, rest = cmdline.partition(" -- ")  # kernel args go before init's "--"
+        cmdline = "%s %s%s%s" % (head, kv, sep, rest)
+    elif t["fixture"] == "anthropic":
+        server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/fixture_anthropic.py"), "0"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        port = server.stdout.readline().decode().strip()
+        kv = "env.ANTHROPIC_MOCK=http://10.0.2.2:%s" % port
+        head, sep, rest = cmdline.partition(" -- ")
         cmdline = "%s %s%s%s" % (head, kv, sep, rest)
     extra, imgs = [], []
     for i, (size, prep, _) in enumerate(t["disks"]):
