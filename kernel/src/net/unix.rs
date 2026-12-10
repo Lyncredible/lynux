@@ -596,9 +596,11 @@ impl SocketOps for UnixSocket {
         let mut anc = Ancillary::default();
         if self.ty != STREAM {
             let r = wait(&[&q.wq], timeo, || {
+                // `inner` before the queue, as poll (lock order).
+                let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
                 if s.msgs.is_empty() {
-                    if s.eof || self.inner.lock().shut_rd {
+                    if s.eof || shut_rd {
                         return Some(Ok((0, SockAddr::Unix(String::new()), 0)));
                     }
                     return if nb { Some(Err(EAGAIN)) } else { None };
@@ -630,9 +632,10 @@ impl SocketOps for UnixSocket {
         let mut done = 0;
         loop {
             let r = wait(&[&q.wq], timeo, || {
+                let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
                 if s.msgs.is_empty() {
-                    if s.eof || self.inner.lock().shut_rd || done > 0 && !waitall {
+                    if s.eof || shut_rd || done > 0 && !waitall {
                         return Some(Ok(true));
                     }
                     return if nb { Some(Err(EAGAIN)) } else { None };
@@ -787,8 +790,12 @@ impl Node for UnixSocket {
     }
     fn poll(&self) -> u16 {
         let i = self.inner.lock();
-        let rx = self.rx.st.lock();
-        let readable = !rx.msgs.is_empty() || rx.eof || i.shut_rd;
+        // Our receive queue is the peer's send queue (`tx` there): never hold
+        // both, or two ends polling at once on two CPUs deadlock.
+        let (readable, rx_eof) = {
+            let rx = self.rx.st.lock();
+            (!rx.msgs.is_empty() || rx.eof || i.shut_rd, rx.eof)
+        };
         let mut ev = 0;
         match &i.conn {
             Conn::Listening { backlog, .. } => {
@@ -800,7 +807,7 @@ impl Node for UnixSocket {
                 if readable {
                     ev |= POLLIN;
                 }
-                if rx.eof {
+                if rx_eof {
                     ev |= POLLRDHUP;
                 }
                 let t = tx.st.lock();
@@ -809,7 +816,7 @@ impl Node for UnixSocket {
                 } else if t.bytes < CAP && !i.shut_wr {
                     ev |= POLLOUT;
                 }
-                if rx.eof && i.shut_wr {
+                if rx_eof && i.shut_wr {
                     ev |= POLLHUP;
                 }
             }

@@ -77,6 +77,12 @@ pub struct Task {
     pub tid: u32,
     pub process: Arc<Process>,
     state: AtomicU8,
+    /// On a CPU (running, or still switching away): not to be picked.
+    pub on_cpu: AtomicBool,
+    /// CPUs it may run on (sched_setaffinity).
+    pub affinity: AtomicU64,
+    /// The CPU it last ran on.
+    pub cpu: AtomicU32,
     kstack: usize,
     ctx_rsp: UnsafeCell<u64>,
     fpu: UnsafeCell<FpuState>,
@@ -114,7 +120,15 @@ impl Task {
         unsafe { core::mem::transmute(self.state.load(Ordering::Relaxed)) }
     }
     pub fn set_state(&self, s: State) {
-        self.state.store(s as u8, Ordering::Relaxed);
+        self.state.store(s as u8, Ordering::SeqCst);
+    }
+    /// Spin until the task is off every CPU (its registers and FPU state
+    /// saved), e.g. before a tracer reads them.
+    pub fn wait_inactive(&self) {
+        while self.on_cpu.load(Ordering::Acquire) && !core::ptr::eq(self, current()) {
+            crate::smp::handle_tlb();
+            core::hint::spin_loop();
+        }
     }
     pub fn kstack_top(&self) -> u64 {
         (self.kstack + KSTACK_SIZE) as u64
@@ -286,47 +300,43 @@ impl Process {
 
 // ---------------------------------------------------------------- scheduler
 
+/// The run queue, shared by all CPUs.
 struct Sched {
     runq: VecDeque<Arc<Task>>,
-    idle: Option<Arc<Task>>,
-    dead: Option<Arc<Task>>,
 }
 
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     runq: VecDeque::new(),
-    idle: None,
-    dead: None,
 });
-static mut CURRENT: *const Task = core::ptr::null();
-pub static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 static TASKS: SpinLock<BTreeMap<u32, Weak<Task>>> = SpinLock::new(BTreeMap::new());
 static PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
 static NEXT_TID: AtomicU32 = AtomicU32::new(1);
 
-/// Per-CPU block addressed through GS in kernel mode.
-#[repr(C)]
-pub struct PerCpu {
-    pub user_rsp: u64,
-    pub kstack_top: u64,
+/// This CPU's preemption request.
+pub fn need_resched() -> bool {
+    crate::smp::this_cpu().need_resched.load(Ordering::Relaxed)
 }
-pub static mut PERCPU: PerCpu = PerCpu {
-    user_rsp: 0,
-    kstack_top: 0,
-};
+
+pub fn set_need_resched() {
+    crate::smp::this_cpu()
+        .need_resched
+        .store(true, Ordering::Relaxed);
+}
 
 pub fn current() -> &'static Task {
-    unsafe { &*CURRENT }
+    unsafe { &*crate::smp::this_cpu().current.get() }
 }
 
 pub fn current_arc() -> Arc<Task> {
+    let p = crate::smp::this_cpu().current.get();
     unsafe {
-        Arc::increment_strong_count(CURRENT);
-        Arc::from_raw(CURRENT)
+        Arc::increment_strong_count(p);
+        Arc::from_raw(p)
     }
 }
 
 pub fn has_current() -> bool {
-    unsafe { !CURRENT.is_null() }
+    !crate::smp::this_cpu().current.get().is_null()
 }
 
 pub fn alloc_tid() -> u32 {
@@ -375,6 +385,9 @@ pub fn new_task(
         tid,
         process,
         state: AtomicU8::new(State::Runnable as u8),
+        on_cpu: AtomicBool::new(false),
+        affinity: AtomicU64::new(u64::MAX),
+        cpu: AtomicU32::new(0),
         kstack,
         ctx_rsp: UnsafeCell::new(0),
         fpu: UnsafeCell::new(fpu),
@@ -412,8 +425,8 @@ pub fn unregister_task(tid: u32) {
     }
 }
 
-/// Make the boot context the idle task.
-pub fn init_idle() {
+/// An idle task for this CPU, made current.
+fn make_idle() {
     let p = Process::new(0, Weak::new(), 0, 0);
     let root = crate::fs::path::root();
     let inner = TaskInner {
@@ -444,23 +457,52 @@ pub fn init_idle() {
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
-    unsafe {
-        CURRENT = Arc::into_raw(t.clone());
-        PERCPU.kstack_top = t.kstack_top();
-        msr::wrmsr(msr::GS_BASE, (&raw const PERCPU) as u64);
-        msr::wrmsr(msr::KERNEL_GS_BASE, 0);
-    }
-    SCHED.lock().idle = Some(t);
+    t.on_cpu.store(true, Ordering::Relaxed);
+    let c = crate::smp::this_cpu();
+    c.kstack_top.set(t.kstack_top());
+    gdt::set_kernel_stack(t.kstack_top());
+    crate::mm::vm::activate(&t.inner.lock().mm);
+    c.current.set(Arc::into_raw(t.clone()));
+    c.idle_now.store(true, Ordering::Relaxed);
+    c.sched().idle = Some(t);
+}
+
+/// Make the boot context the idle task.
+pub fn init_idle() {
+    make_idle();
+}
+
+/// The idle task of an application processor.
+pub fn init_idle_ap() {
+    make_idle();
 }
 
 pub fn wake(t: &Arc<Task>) {
-    let mut s = SCHED.lock();
-    match t.state() {
-        State::Interruptible | State::Uninterruptible => {
-            t.set_state(State::Runnable);
-            s.runq.push_back(t.clone());
+    {
+        let mut s = SCHED.lock();
+        match t.state() {
+            State::Interruptible | State::Uninterruptible => {
+                t.set_state(State::Runnable);
+                // Still on its CPU (checking its wait condition, or switching
+                // away): schedule() keeps it, or finish_switch() queues it.
+                // Queueing it here too would pile up an entry per wakeup.
+                if !t.on_cpu.load(Ordering::Acquire) {
+                    s.runq.push_back(t.clone());
+                }
+            }
+            _ => return,
         }
-        _ => {}
+    }
+    crate::smp::kick_idle();
+}
+
+/// Make a task running on another CPU enter the kernel soon (to notice a
+/// signal): a reschedule IPI to its CPU.
+pub fn kick_running(t: &Task) {
+    let c = t.cpu.load(Ordering::Relaxed);
+    if t.state() == State::Running && t.on_cpu.load(Ordering::Relaxed) && c != crate::smp::cpu_id()
+    {
+        crate::smp::send_resched(c);
     }
 }
 
@@ -468,63 +510,95 @@ pub fn wake(t: &Arc<Task>) {
 pub fn spawn(t: Arc<Task>) {
     t.set_state(State::Runnable);
     SCHED.lock().runq.push_back(t);
+    crate::smp::kick_idle();
+}
+
+/// The current task stays on the CPU after deciding not to sleep (its
+/// state was set to a sleeping one first, so that wakeups aren't lost). A
+/// wakeup that came in meanwhile may have queued it: that entry is
+/// dropped when it is reached.
+pub fn set_running() {
+    let _s = SCHED.lock();
+    current().set_state(State::Running);
 }
 
 /// Pick the next task and switch to it. May be called with interrupts disabled.
 pub fn schedule() {
     let irq = crate::sync::irq_save();
-    NEED_RESCHED.store(false, Ordering::Relaxed);
+    let cpu = crate::smp::this_cpu();
+    cpu.need_resched.store(false, Ordering::Relaxed);
     let prev = current_arc();
-    let next = {
+    let is_idle = prev.tid == 0;
+    let (next, requeue) = {
         let mut s = SCHED.lock();
-        let is_idle = prev.tid == 0;
-        if prev.state() == State::Running && !is_idle {
+        // Running (preempted), or Runnable: woken on this CPU before it
+        // could sleep (not queued then, see wake()).
+        let requeue = matches!(prev.state(), State::Running | State::Runnable) && !is_idle;
+        if requeue {
             prev.set_state(State::Runnable);
-            s.runq.push_back(prev.clone());
         }
-        // Skip entries for tasks that were woken twice or died.
+        let bit = 1u64 << cpu.id;
+        // Skip entries for tasks that were woken twice or died, and leave
+        // ones still switching away on another CPU.
         let mut n = None;
-        while let Some(t) = s.runq.pop_front() {
-            if t.state() == State::Runnable {
-                n = Some(t);
-                break;
+        let mut i = 0;
+        while i < s.runq.len() {
+            let t = &s.runq[i];
+            if t.state() != State::Runnable {
+                s.runq.remove(i);
+                continue;
             }
+            if (t.on_cpu.load(Ordering::Acquire) && !Arc::ptr_eq(t, &prev))
+                || t.affinity.load(Ordering::Relaxed) & bit == 0
+            {
+                i += 1;
+                continue;
+            }
+            n = s.runq.remove(i);
+            break;
         }
-        n.unwrap_or_else(|| s.idle.clone().unwrap())
+        let n = match n {
+            Some(t) => t,
+            None if requeue && prev.affinity.load(Ordering::Relaxed) & bit != 0 => prev.clone(),
+            None => cpu.sched().idle.clone().unwrap(),
+        };
+        n.set_state(State::Running);
+        n.on_cpu.store(true, Ordering::Relaxed);
+        n.cpu.store(cpu.id, Ordering::Relaxed);
+        cpu.idle_now.store(n.tid == 0, Ordering::SeqCst);
+        let requeue = requeue && !Arc::ptr_eq(&n, &prev);
+        (n, requeue)
     };
     if Arc::ptr_eq(&prev, &next) {
-        next.set_state(State::Running);
         drop(prev);
+        drop(next);
         crate::sync::irq_restore(irq);
         return;
     }
-    next.set_state(State::Running);
     acct::CTXT.fetch_add(1, Ordering::Relaxed);
     unsafe {
         (*prev.fpu.get()).save();
         (*next.fpu.get()).restore();
         ptrace::switch_debugregs(&prev, &next);
-        PERCPU.kstack_top = next.kstack_top();
+        cpu.kstack_top.set(next.kstack_top());
         gdt::set_kernel_stack(next.kstack_top());
-        let (nroot, fs_base, gs_base) = {
+        let (nmm, fs_base, gs_base) = {
             let i = next.inner.lock();
-            (i.mm.root(), i.fs_base, i.gs_base)
+            (i.mm.clone(), i.fs_base, i.gs_base)
         };
-        if crate::mm::paging::read_cr3() != nroot && next.tid != 0 {
-            crate::mm::paging::write_cr3(nroot);
-        }
+        crate::mm::vm::activate(&nmm);
+        drop(nmm);
         msr::wrmsr(msr::FS_BASE, fs_base);
         msr::wrmsr(msr::KERNEL_GS_BASE, gs_base);
         let prev_rsp = prev.ctx_rsp.get();
         let next_rsp = *next.ctx_rsp.get();
-        // Transfer the CURRENT reference.
-        let old = CURRENT;
-        CURRENT = Arc::into_raw(next);
-        if prev.state() == State::Dead {
-            SCHED.lock().dead = Some(Arc::from_raw(old));
-        } else {
-            drop(Arc::from_raw(old));
-        }
+        // Transfer the current reference; the old one is released on the
+        // next task's stack (finish_switch).
+        let old = cpu.current.get();
+        cpu.current.set(Arc::into_raw(next));
+        let sc = cpu.sched();
+        sc.prev = Some(Arc::from_raw(old));
+        sc.requeue = requeue;
         drop(prev);
         switch::switch_context(prev_rsp, next_rsp);
     }
@@ -532,9 +606,23 @@ pub fn schedule() {
     crate::sync::irq_restore(irq);
 }
 
+/// On the new task's stack: the previous task is off the CPU now.
 fn finish_switch() {
-    let dead = SCHED.lock().dead.take();
-    drop(dead);
+    let sc = crate::smp::this_cpu().sched();
+    let Some(prev) = sc.prev.take() else {
+        return;
+    };
+    let requeue = core::mem::take(&mut sc.requeue);
+    let mut s = SCHED.lock();
+    // Off the CPU and queued (if runnable) under the lock, so a concurrent
+    // wake() queues it itself or sees it queued here, never neither.
+    prev.on_cpu.store(false, Ordering::Release);
+    if requeue || prev.state() == State::Runnable {
+        // Preempted, or woken while switching away.
+        s.runq.push_back(prev);
+        drop(s);
+        crate::smp::kick_idle();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -553,7 +641,7 @@ pub fn yield_now() {
     schedule();
 }
 
-/// Idle loop run by the boot context.
+/// Idle loop of each CPU.
 pub fn idle_loop() -> ! {
     loop {
         schedule();
@@ -561,11 +649,67 @@ pub fn idle_loop() -> ! {
     }
 }
 
-/// Timer tick: request preemption every 10ms.
-pub fn tick(ticks: u64) {
-    wait::run_timers(crate::arch::time::monotonic_ns());
-    if ticks.is_multiple_of(10) {
-        NEED_RESCHED.store(true, Ordering::Relaxed);
+/// Scheduler tick on this CPU: request preemption every 10ms. The BSP's
+/// tick also runs the timers.
+/// `taskdump=SECS` boot option: when (in seconds of uptime) to print every
+/// task (dump_tasks), for debugging hangs. 0: never.
+pub static TASKDUMP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Print each task's state, CPU, user rip and the kernel text addresses on
+/// its kernel stack (symbolize with addr2line -e the kernel ELF).
+pub fn dump_tasks() {
+    unsafe extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    let (lo, hi) = (&raw const __text_start as u64, &raw const __text_end as u64);
+    let tasks: Vec<Arc<Task>> = TASKS.lock().values().filter_map(|w| w.upgrade()).collect();
+    let queued: Vec<Arc<Task>> = SCHED.lock().runq.iter().cloned().collect();
+    for t in tasks {
+        let comm = t
+            .inner
+            .try_lock()
+            .map(|i| i.comm.clone())
+            .unwrap_or_default();
+        crate::kprintln!(
+            "task {} pid {} {:?} {} on_cpu={} cpu={} affinity={:#x} queued={} rip={:#x}",
+            t.tid,
+            t.process.pid,
+            t.state(),
+            comm,
+            t.on_cpu.load(Ordering::Relaxed),
+            t.cpu.load(Ordering::Relaxed),
+            t.affinity.load(Ordering::Relaxed),
+            queued.iter().filter(|q| q.tid == t.tid).count(),
+            t.trap_frame().rip
+        );
+        let mut sp = unsafe { *t.ctx_rsp.get() };
+        let top = t.kstack_top();
+        let mut line = String::new();
+        while sp >= t.kstack as u64 && sp + 8 <= top && line.len() < 400 {
+            let v = unsafe { *(sp as *const u64) };
+            if (lo..hi).contains(&v) {
+                line += &alloc::format!(" {v:x}");
+            }
+            sp += 8;
+        }
+        crate::kprintln!("  stack:{}", line);
+    }
+}
+
+pub fn tick(bsp: bool) {
+    if bsp {
+        wait::run_timers(crate::arch::time::monotonic_ns());
+        let at = TASKDUMP_AT.load(Ordering::Relaxed);
+        if at != 0 && crate::arch::time::monotonic_ns() >= at * 1_000_000_000 {
+            TASKDUMP_AT.store(0, Ordering::Relaxed);
+            dump_tasks();
+        }
+    }
+    let c = crate::smp::this_cpu();
+    let n = c.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_multiple_of(10) {
+        c.need_resched.store(true, Ordering::Relaxed);
     }
 }
 

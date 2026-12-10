@@ -131,9 +131,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
                 e & !crate::mm::paging::ADDR_MASK,
             );
         } else {
-            crate::mm::frame::decref(e & crate::mm::paging::ADDR_MASK);
+            m.release(alloc::vec![e & crate::mm::paging::ADDR_MASK]);
         }
     }
+    m.mark_stale();
     Ok(dst)
 }
 
@@ -142,7 +143,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
     const MADV_FREE: u32 = 8;
     if advice == MADV_DONTNEED || advice == MADV_FREE {
         let mm = current().mm();
-        let m = mm.inner.lock();
+        let mut m = mm.inner.lock();
         // Drop private anonymous pages so they read back as zero.
         let mut a = addr;
         let end = addr + page_up(len);
@@ -153,11 +154,13 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
             };
             let vend = v.end.min(end);
             if v.file.is_none() || v.flags & MAP_PRIVATE != 0 {
+                let mut freed = alloc::vec::Vec::new();
                 crate::mm::paging::for_each_present(m.root, a, vend, &mut |va, e| {
-                    crate::mm::frame::decref(*e & crate::mm::paging::ADDR_MASK);
+                    freed.push(*e & crate::mm::paging::ADDR_MASK);
                     *e = 0;
                     crate::mm::paging::invlpg(va);
                 });
+                m.release(freed);
             }
             a = vend;
         }

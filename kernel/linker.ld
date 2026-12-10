@@ -19,7 +19,9 @@ SECTIONS {
 
   . += KERNEL_VMA;
   __kernel_start = .;
-  .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) { *(.text .text.*) } :text
+  .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) {
+    __text_start = .; *(.text .text.*) __text_end = .;
+  } :text
   .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
     *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got .got.*)
   } :rodata

@@ -63,39 +63,53 @@ pub fn build() -> Arc<dyn Node> {
     ] {
         dir(r, d);
     }
-    // CPUs: one online CPU, cpu0, in node 0.
+    // CPUs: cores of one package, in node 0.
     let cpu = "devices/system/cpu";
+    let n = crate::smp::ncpus();
+    let list = crate::smp::cpu_list();
+    let mask = format!("{:x}", crate::smp::online_mask());
     for f in ["possible", "present", "online"] {
-        file(r, &format!("{cpu}/{f}"), "0\n");
+        file(r, &format!("{cpu}/{f}"), &format!("{list}\n"));
     }
     file(r, &format!("{cpu}/offline"), "\n");
-    file(r, &format!("{cpu}/kernel_max"), "0\n");
-    for (f, v) in [
-        ("core_id", "0"),
-        ("physical_package_id", "0"),
-        ("die_id", "0"),
-        ("cluster_id", "0"),
-        ("core_cpus_list", "0"),
-        ("thread_siblings_list", "0"),
-        ("core_siblings_list", "0"),
-        ("package_cpus_list", "0"),
-        ("die_cpus_list", "0"),
-        ("cluster_cpus_list", "0"),
-        ("core_cpus", "1"),
-        ("thread_siblings", "1"),
-        ("core_siblings", "1"),
-        ("package_cpus", "1"),
-        ("die_cpus", "1"),
-        ("cluster_cpus", "1"),
-    ] {
-        file(r, &format!("{cpu}/cpu0/topology/{f}"), &format!("{v}\n"));
-    }
-    link(r, &format!("{cpu}/cpu0/node0"), "../../node/node0");
-    link(
+    file(
         r,
-        "bus/cpu/devices/cpu0",
-        "../../../devices/system/cpu/cpu0",
+        &format!("{cpu}/kernel_max"),
+        &format!("{}\n", crate::smp::MAX_CPUS - 1),
     );
+    for c in 0..n {
+        let me = format!("{c}");
+        let bit = format!("{:x}", 1u64 << c);
+        for (f, v) in [
+            ("core_id", me.as_str()),
+            ("physical_package_id", "0"),
+            ("die_id", "0"),
+            ("cluster_id", "0"),
+            ("core_cpus_list", me.as_str()),
+            ("thread_siblings_list", me.as_str()),
+            ("core_siblings_list", list.as_str()),
+            ("package_cpus_list", list.as_str()),
+            ("die_cpus_list", list.as_str()),
+            ("cluster_cpus_list", me.as_str()),
+            ("core_cpus", bit.as_str()),
+            ("thread_siblings", bit.as_str()),
+            ("core_siblings", mask.as_str()),
+            ("package_cpus", mask.as_str()),
+            ("die_cpus", mask.as_str()),
+            ("cluster_cpus", bit.as_str()),
+        ] {
+            file(r, &format!("{cpu}/cpu{c}/topology/{f}"), &format!("{v}\n"));
+        }
+        if c > 0 {
+            file(r, &format!("{cpu}/cpu{c}/online"), "1\n");
+        }
+        link(r, &format!("{cpu}/cpu{c}/node0"), "../../node/node0");
+        link(
+            r,
+            &format!("bus/cpu/devices/cpu{c}"),
+            &format!("../../../devices/system/cpu/cpu{c}"),
+        );
+    }
     let node = "devices/system/node";
     for f in [
         "possible",
@@ -106,8 +120,8 @@ pub fn build() -> Arc<dyn Node> {
     ] {
         file(r, &format!("{node}/{f}"), "0\n");
     }
-    file(r, &format!("{node}/node0/cpulist"), "0\n");
-    file(r, &format!("{node}/node0/cpumap"), "1\n");
+    file(r, &format!("{node}/node0/cpulist"), &format!("{list}\n"));
+    file(r, &format!("{node}/node0/cpumap"), &format!("{mask}\n"));
     link(r, &format!("{node}/node0/cpu0"), "../../cpu/cpu0");
     // Block devices (whole disks; no partitions).
     dir(r, "class/block");

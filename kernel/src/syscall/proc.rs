@@ -222,6 +222,9 @@ fn do_clone(
     let mut fpu = switch::FpuState::new();
     fpu.save();
     let child = new_task(tid, process.clone(), inner, &ctf, fpu);
+    child
+        .affinity
+        .store(me.affinity.load(Ordering::Relaxed), Ordering::Relaxed);
     // The new thread inherits the creator's policy unless RESET_ON_FORK.
     let sched = *me.sched.lock();
     if sched.0 & 0x4000_0000 == 0 {
@@ -311,6 +314,7 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     for o in others {
         crate::task::signal::send_thread(&o, crate::task::signal::SIGKILL);
     }
+    crate::mm::vm::activate(&img.mm);
     let old_files = {
         let mut i = me.inner.lock();
         i.mm = img.mm.clone();
@@ -327,7 +331,6 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
         (old, closed)
     };
     drop(old_files);
-    crate::mm::paging::write_cr3(img.mm.root());
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
@@ -358,9 +361,13 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
 
 pub fn sys_exit(code: i32) -> KResult<u64> {
     let p = &current().process;
-    if p.threads.lock().len() == 1 {
+    // The last thread's code is the process's, unless a group exit (which
+    // set its own code before its thread left the list) is under way.
+    let th = p.threads.lock();
+    if th.len() == 1 && !p.group_exiting.load(Ordering::SeqCst) {
         p.exit_code.store(exit_status(code), Ordering::Relaxed);
     }
+    drop(th);
     crate::task::exit::do_exit_thread()
 }
 

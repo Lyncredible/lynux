@@ -898,6 +898,8 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     if !stopped {
         return Err(ESRCH);
     }
+    // Its registers and FPU state are saved once it is off its CPU.
+    t.wait_inactive();
     match req {
         PEEKTEXT | PEEKDATA => {
             let mut b = [0u8; 8];

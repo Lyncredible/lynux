@@ -15,7 +15,7 @@ TESTS = {}
 
 
 def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None,
-         fixture=None, live=False, disks=(), boots=1, mem=None):
+         fixture=None, live=False, disks=(), boots=1, mem=None, cpus=None):
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
     `send` is typed. `fixture="https"` starts the local HTTPS server and passes
@@ -28,10 +28,10 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     as $IMG, or None) runs before boot and `check` after the last boot (non-zero
     exit fails the test). `boots`: boot count; each boot must pass (persistence),
     with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT. `mem`: QEMU memory size
-    (default 2G)."""
+    (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2)."""
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
                        timeout=timeout, needs=needs, script=script, fixture=fixture, live=live,
-                       disks=list(disks), boots=boots, mem=mem)
+                       disks=list(disks), boots=boots, mem=mem, cpus=cpus)
 
 
 test("boot", "test=boot", ["TEST PASS boot"])
@@ -94,7 +94,11 @@ def run_one(name, t, verbose):
             if t["boots"] > 1:
                 head, sep, rest = cl.partition(" -- ")
                 cl = "%s env.BOOT=%d%s%s" % (head, boot, sep, rest)
-            env = dict(os.environ, LYNUX_MEM=t["mem"]) if t["mem"] else None
+            env = dict(os.environ)
+            if t["mem"]:
+                env["LYNUX_MEM"] = t["mem"]
+            if t["cpus"]:
+                env["LYNUX_SMP"] = str(t["cpus"])
             o, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [], env)
             out += o
             if code != QEMU_PASS or "KERNEL PANIC" in o:

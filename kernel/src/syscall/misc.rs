@@ -384,12 +384,59 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
     }
 }
 
-pub fn sys_sched_getaffinity(_pid: u64, len: u64, mask: u64) -> KResult<u64> {
-    if len < 8 {
+pub fn sys_sched_getaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
+    if len < 8 || !len.is_multiple_of(8) {
         return Err(EINVAL);
     }
-    uaccess::write::<u64>(mask, 1)?;
+    let t = sched_target(pid as u32)?;
+    let m = t.affinity.load(core::sync::atomic::Ordering::Relaxed) & crate::smp::online_mask();
+    uaccess::write::<u64>(mask, m)?;
     Ok(8)
+}
+
+/// sched_setaffinity(2): the CPUs (of those online) a thread may run on.
+/// Takes effect at its next scheduling point.
+pub fn sys_sched_setaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
+    use core::sync::atomic::Ordering::SeqCst;
+    let mut b = [0u8; 8];
+    let n = (len as usize).min(8);
+    uaccess::read_bytes(mask, &mut b[..n])?;
+    let m = u64::from_le_bytes(b) & crate::smp::online_mask();
+    if m == 0 {
+        return Err(EINVAL);
+    }
+    let t = sched_target(pid as u32)?;
+    if !core::ptr::eq(&*t, current()) {
+        let me = *current().process.cred.lock();
+        let them = *t.process.cred.lock();
+        if me.euid != 0 && me.euid != them.uid && me.euid != them.euid {
+            return Err(EPERM);
+        }
+    }
+    t.affinity.store(m, SeqCst);
+    if core::ptr::eq(&*t, current()) {
+        if m & (1 << crate::smp::cpu_id()) == 0 {
+            crate::task::yield_now();
+        }
+        return Ok(0);
+    }
+    // Another thread running on an excluded CPU: have it reschedule and
+    // wait until it is off that CPU (the scheduler then honours the mask).
+    let mut kicked = u32::MAX;
+    let mut spins = 0u32;
+    while t.on_cpu.load(SeqCst) {
+        let c = t.cpu.load(SeqCst);
+        if m & (1 << c) != 0 {
+            break;
+        }
+        if c != kicked || spins >= 100_000 {
+            crate::smp::send_resched(c);
+            (kicked, spins) = (c, 0);
+        }
+        spins += 1;
+        crate::task::yield_now();
+    }
+    Ok(0)
 }
 
 // Scheduling priority: nice values are recorded per process but don't affect scheduling.
