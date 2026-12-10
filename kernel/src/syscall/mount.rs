@@ -26,7 +26,7 @@ fn opt_str(p: u64) -> KResult<String> {
 
 /// CAP_SYS_ADMIN in the user namespace owning the caller's mount
 /// namespace; returns whether that is the initial one.
-fn admin() -> KResult<bool> {
+pub(super) fn admin() -> KResult<bool> {
     let owner = path::mnt_ns().owner.clone();
     if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
         Ok(owner.is_init())
@@ -35,23 +35,116 @@ fn admin() -> KResult<bool> {
     }
 }
 
-pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> KResult<u64> {
+/// Filesystem parameters that change what is created (fsconfig, or
+/// mount(2)'s data string).
+#[derive(Default, Clone)]
+pub(super) struct FsOpts {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    /// tmpfs size limit in pages (0: unlimited).
+    pages: Option<u64>,
+}
+
+fn octal(v: &str) -> Option<u32> {
+    u32::from_str_radix(v, 8).ok().filter(|&m| m <= 0o7777)
+}
+
+/// A size with an optional k/m/g/t suffix.
+fn size(v: &str) -> Option<u64> {
+    let (n, shift) = match v.as_bytes().last()? {
+        b'k' | b'K' => (&v[..v.len() - 1], 10),
+        b'm' | b'M' => (&v[..v.len() - 1], 20),
+        b'g' | b'G' => (&v[..v.len() - 1], 30),
+        b't' | b'T' => (&v[..v.len() - 1], 40),
+        _ => (v, 0),
+    };
+    n.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// Validate and record parameter `key` (`val`: its value) for a new `ty`
+/// filesystem: Err(message) for a bad value or an unsupported parameter.
+/// Parameters that change nothing here are accepted.
+pub(super) fn fs_param(
+    ty: &str,
+    key: &str,
+    val: Option<&str>,
+    o: &mut FsOpts,
+) -> Result<(), String> {
+    use alloc::format;
+    let bad = || format!("{ty}: Bad value for '{key}'");
+    let v = || val.ok_or_else(bad);
+    match (ty, key) {
+        ("tmpfs", "mode") => o.mode = Some(octal(v()?).ok_or_else(bad)?),
+        ("tmpfs", "uid" | "gid") => {
+            let gid = key == "gid";
+            let id = v()?.parse::<u32>().map_err(|_| bad())?;
+            let k = crate::userns::down(id, gid).ok_or_else(bad)?;
+            *(if gid { &mut o.gid } else { &mut o.uid }) = Some(k);
+        }
+        ("tmpfs", "size") => {
+            let v = v()?;
+            let bytes = if let Some(pct) = v.strip_suffix('%') {
+                let pct = pct.parse::<u64>().map_err(|_| bad())?;
+                let total = crate::mm::frame::stats().1 as u64 * 4096;
+                total / 100 * pct
+            } else {
+                size(v).ok_or_else(bad)?
+            };
+            o.pages = Some(bytes.div_ceil(4096));
+        }
+        ("tmpfs", "nr_blocks") => o.pages = Some(size(v()?).ok_or_else(bad)?),
+        ("tmpfs", "huge") if val == Some("never") => {}
+        ("tmpfs", "nr_inodes" | "huge" | "mpol" | "quota" | "usrquota" | "grpquota") => {
+            return Err(format!("{ty}: '{key}' not supported"));
+        }
+        // One devpts instance, whose nodes have these fixed modes.
+        ("devpts", "mode") if val.and_then(octal) == Some(0o620) => {}
+        ("devpts", "ptmxmode") if val.and_then(octal) == Some(0o666) => {}
+        ("devpts", "mode" | "ptmxmode") => {
+            return Err(format!(
+                "{ty}: '{key}' other than the default not supported"
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// mount(2)'s data string for `ty` ("key=value,flag,...").
+fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
+    let mut o = FsOpts::default();
+    if data == 0 || !matches!(ty, "tmpfs" | "devpts") {
+        return Ok(o);
+    }
+    let d = uaccess::read_cstr(data, 4096)?;
+    for item in d.split(',').filter(|x| !x.is_empty()) {
+        let (k, v) = match item.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (item, None),
+        };
+        fs_param(ty, k, v, &mut o).map_err(|_| EINVAL)?;
+    }
+    Ok(o)
+}
+
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> KResult<u64> {
     let init = admin()?;
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let ro = flags & MS_RDONLY != 0;
     if flags & MS_REMOUNT != 0 {
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
-        if let Some(fs) = ext2::fs_of(&t.node) {
-            // The superblock belongs to the initial user namespace.
-            if !init {
-                return Err(EPERM);
+        let target = path::abs_path(&path::root_path(), &t.path);
+        // MS_BIND: this mount's flag only. Otherwise the superblock too.
+        if flags & MS_BIND == 0 {
+            path::sb_admin(info.dev)?;
+            if let Some(fs) = ext2::fs_of(&t.node) {
+                fs.remount(ro)?;
             }
-            fs.remount(ro)?;
+            path::set_sb_ro(info.dev, ro);
         }
-        if flags & MS_BIND == 0 || info.fstype != "none" {
-            path::set_mount_ro(&t.node, ro)?;
-        }
+        path::set_mount_ro_at(&target, ro)?;
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
@@ -86,49 +179,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
         return Ok(0);
     }
     let ty = opt_str(fstype)?;
-    // A user namespace may mount only filesystems without a backing device
-    // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
-    // owner, which is always the initial user namespace here.
-    if !init && !matches!(ty.as_str(), "tmpfs" | "devpts") {
-        return Err(EPERM);
-    }
-    let (root, dev): (Arc<dyn Node>, u64) = match ty.as_str() {
-        "ext2" | "ext3" | "ext4" => {
-            let s = lookup_at(AT_FDCWD, &spath, true)?;
-            let st = s.node.stat();
-            if Kind::from_mode(st.mode) != Kind::BlockDev {
-                return Err(ENOTBLK);
-            }
-            let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
-            // One live filesystem per disk, including lazily detached ones.
-            if ext2::disk_in_use(&disk) {
-                return Err(EBUSY);
-            }
-            let fs = ext2::Fs::mount(disk, st.rdev, ro)?;
-            ext2::register(&fs);
-            (fs.root(), st.rdev)
-        }
-        "tmpfs" => {
-            let r = crate::fs::tmpfs::TmpNode::new_root();
-            // Owned by the mounter (Linux shmem: current fsuid/fsgid).
-            let (u, g, _) = crate::fs::perm::fs_ids();
-            if u != 0 || g != 0 {
-                r.set_owner(Some(u), Some(g))?;
-            }
-            let dev = r.stat().dev;
-            (r, dev)
-        }
-        "proc" => (crate::fs::procfs::root(), 0),
-        "sysfs" => (crate::fs::sysfs::build(), 0),
-        "cgroup2" => (crate::cgroup::mount_root(), 0),
-        "mqueue" => {
-            let fs = t_ipc_mq();
-            (crate::mqueue::root(&fs), 0)
-        }
-        "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
-        _ => return Err(ENODEV),
-    };
-    let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
+    let opts = data_opts(&ty, data)?;
+    let (root, dev, ro) = new_fs(&ty, &spath, ro, init, &opts)?;
     let source = if spath.is_empty() { ty.clone() } else { spath };
     path::mount(
         t.node,
@@ -144,6 +196,70 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
     Ok(0)
 }
 
+/// A new instance of filesystem `ty` from `spath` (a block device for
+/// ext*): its root, st_dev and whether it is read-only. `init`: the caller
+/// is admin in the initial user namespace.
+pub(super) fn new_fs(
+    ty: &str,
+    spath: &str,
+    ro: bool,
+    init: bool,
+    opts: &FsOpts,
+) -> KResult<(Arc<dyn Node>, u64, bool)> {
+    // A user namespace may mount only filesystems without a backing device
+    // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
+    // owner, which is always the initial user namespace here.
+    if !init && !matches!(ty, "tmpfs" | "devpts") {
+        return Err(EPERM);
+    }
+    let (root, dev): (Arc<dyn Node>, u64) = match ty {
+        "ext2" | "ext3" | "ext4" => {
+            let s = lookup_at(AT_FDCWD, spath, true)?;
+            let st = s.node.stat();
+            if Kind::from_mode(st.mode) != Kind::BlockDev {
+                return Err(ENOTBLK);
+            }
+            let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
+            // One live filesystem per disk, including lazily detached ones.
+            if ext2::disk_in_use(&disk) {
+                return Err(EBUSY);
+            }
+            let fs = ext2::Fs::mount(disk, st.rdev, ro)?;
+            ext2::register(&fs);
+            (fs.root(), st.rdev)
+        }
+        "tmpfs" => {
+            let r = crate::fs::tmpfs::TmpNode::new_root();
+            // Owned by the mounter (Linux shmem: current fsuid/fsgid)
+            // unless uid=/gid= say otherwise.
+            let (u, g, _) = crate::fs::perm::fs_ids();
+            r.set_owner(Some(opts.uid.unwrap_or(u)), Some(opts.gid.unwrap_or(g)))?;
+            if let Some(m) = opts.mode {
+                r.set_mode(m)?;
+            }
+            let dev = r.stat().dev;
+            if let Some(p) = opts.pages.filter(|&p| p != 0) {
+                crate::fs::tmpfs::set_limit(&r, p);
+            }
+            // Superblock owned by the mounter's user namespace.
+            let root: Arc<dyn Node> = r.clone();
+            path::set_sb_owner(dev, &root, &crate::userns::current());
+            (r, dev)
+        }
+        "proc" => (crate::fs::procfs::root(), 0),
+        "sysfs" => (crate::fs::sysfs::build(), 0),
+        "cgroup2" => (crate::cgroup::mount_root(), 0),
+        "mqueue" => {
+            let fs = t_ipc_mq();
+            (crate::mqueue::root(&fs), 0)
+        }
+        "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
+        _ => return Err(ENODEV),
+    };
+    let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
+    Ok((root, dev, ro))
+}
+
 pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     if flags & !(MNT_DETACH | 1 | 4 | 8) != 0 {
         return Err(EINVAL);
@@ -154,9 +270,10 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     // The topmost mount there (pivot_root(".", ".") stacks the old root).
     t.node = path::topmost(t.node);
     path::mount_of(&t.node).ok_or(EINVAL)?;
+    let at = path::abs_path(&path::root_path(), &t.path);
     let detach = flags & MNT_DETACH != 0;
     if !detach {
-        path::umount_check(&t.node)?;
+        path::umount_check(&t.node, &at)?;
     }
     // Still mounted in another namespace: only this one's entry goes.
     let elsewhere = path::mounted_elsewhere(&t.node);
@@ -173,9 +290,9 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
         // (Fs::drop); until then the disk cannot be mounted again.
     }
     if detach {
-        path::umount_tree(&t.node)?;
+        path::umount_tree(&t.node, &at)?;
     } else {
-        path::umount(&t.node)?;
+        path::umount(&t.node, &at)?;
     }
     Ok(0)
 }

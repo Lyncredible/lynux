@@ -42,6 +42,7 @@ pub struct File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        crate::fs::path::mnt_ref_release(&self.path);
         use crate::inotify::*;
         if !self.node.is_stream() {
             if self.flags() & O_PATH == 0 {
@@ -66,6 +67,7 @@ impl Drop for File {
 
 impl File {
     pub fn new(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
+        crate::fs::path::mnt_ref_hold(&path);
         Arc::new(File {
             node,
             pos: SpinLock::new(0),
