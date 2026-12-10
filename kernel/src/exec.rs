@@ -352,17 +352,23 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
     Ok(Image { mm, entry, sp })
 }
 
-/// Resolve `#!` interpreters. Returns (node, path, argv) of the program to load.
+/// What resolve_script found: the program to load, the path it was
+/// named by, its argv, and for a script, the interpreter's canonical path
+/// (/proc/self/exe; None: the file itself).
+pub type Script = (Arc<dyn Node>, String, Vec<String>, Option<String>);
+
+/// Resolve `#!` interpreters.
 pub fn resolve_script(
     mut node: Arc<dyn Node>,
     mut path: String,
     mut argv: Vec<String>,
-) -> KResult<(Arc<dyn Node>, String, Vec<String>)> {
+) -> KResult<Script> {
+    let mut exe = None;
     for _ in 0..4 {
         let mut head = [0u8; 256];
         let n = node.read_at(0, &mut head, false)?;
         if n < 2 || &head[..2] != b"#!" {
-            return Ok((node, path, argv));
+            return Ok((node, path, argv, exe));
         }
         let line_end = head[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
         let line = core::str::from_utf8(&head[2..line_end])
@@ -384,7 +390,9 @@ pub fn resolve_script(
         argv = nargv;
         let t = crate::task::current();
         let fsx = t.fs().lock().clone();
-        node = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?.node;
+        let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?;
+        node = r.node;
+        exe = Some(r.path);
         crate::fs::perm::may_exec(&*node)?;
         path = interp.to_string();
     }

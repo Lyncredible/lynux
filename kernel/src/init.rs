@@ -142,7 +142,7 @@ pub fn start(cmdline: &str) {
     register_process(&p);
     let tid = alloc_tid();
     assert_eq!(tid, 1);
-    let (node, ipath, argv) =
+    let (node, ipath, argv, exe) =
         crate::exec::resolve_script(node, init.clone(), argv).expect("init script");
     let img = match crate::exec::load(&node, &ipath, &argv, &env) {
         Ok(i) => i,
@@ -151,7 +151,7 @@ pub fn start(cmdline: &str) {
             crate::qemu::exit(crate::qemu::EXIT_FAILURE);
         }
     };
-    *p.exe.lock() = canon;
+    *p.exe.lock() = exe.unwrap_or(canon);
     let inner = TaskInner {
         mm: img.mm,
         files: Arc::new(SpinLock::new(fds)),

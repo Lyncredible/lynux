@@ -10,7 +10,7 @@ CPU=host
 set -- -machine q35,accel=$ACCEL -cpu $CPU -m ${LYNUX_MEM:-2G} \
   -nographic -no-reboot -serial stdio -monitor none \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-  -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on \
+  -netdev user,id=n0${LYNUX_HOSTFWD:+,hostfwd=$LYNUX_HOSTFWD} -device virtio-net-pci,netdev=n0,disable-modern=on \
   -kernel "$KERNEL" -append "$CMDLINE" "$@"
 [ -n "$INITRD" ] && set -- "$@" -initrd "$INITRD"
 exec qemu-system-x86_64 "$@"
