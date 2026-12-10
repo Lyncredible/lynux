@@ -46,6 +46,8 @@ def register(test):
     test("clock", "init=/tests/clock", ["settime ok", "adjtimex ok", "steps ok", "rtc ok", "TEST PASS clock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("mqueue", "init=/tests/mqueue", ["open ok", "order ok", "block ok", "notify ok", "fs ok", "ns ok", "TEST PASS mqueue"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("seccomp", "init=/tests/seccomp", ["validate ok", "actions ok", "modes ok", "TEST PASS seccomp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("smp", "init=/tests/smp -- 4", ["cpus ok", "spread ok", "affinity ok", "contention ok", "shootdown ok", "forks ok", "TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
+    test("smp2", "init=/tests/smp -- 2", ["TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=2)
     test("debug", "init=/tests/debug", ["TEST PASS debug"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")

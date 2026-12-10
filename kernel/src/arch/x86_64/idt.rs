@@ -146,15 +146,20 @@ pub fn init() {
                 _r: 0,
             };
         }
-        #[repr(C, packed)]
-        struct Dtr {
-            limit: u16,
-            base: u64,
-        }
-        let d = Dtr {
-            limit: (256 * 16 - 1) as u16,
-            base: (&raw const IDT) as u64,
-        };
-        core::arch::asm!("lidt [{}]", in(reg) &d);
     }
+    load();
+}
+
+/// Load the (shared) IDT on this CPU.
+pub fn load() {
+    #[repr(C, packed)]
+    struct Dtr {
+        limit: u16,
+        base: u64,
+    }
+    let d = Dtr {
+        limit: (256 * 16 - 1) as u16,
+        base: (&raw const IDT) as u64,
+    };
+    unsafe { core::arch::asm!("lidt [{}]", in(reg) &d) };
 }

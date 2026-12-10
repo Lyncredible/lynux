@@ -44,6 +44,7 @@ pub mod rtc;
 pub mod seccomp;
 pub mod serial;
 pub mod signalfd;
+pub mod smp;
 pub mod sync;
 pub mod syscall;
 pub mod task;
@@ -80,10 +81,12 @@ const KERNEL_VMA: u64 = 0xffff_ffff_8000_0000;
 pub struct BootInfo {
     pub cmdline: &'static str,
     pub initrd: Option<(u64, u64)>,
+    pub rsdp: u64,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_entry(start_info: u32) -> ! {
+    smp::init_bsp_early();
     serial::init();
     kprintln!("Lynux {} booting", env!("CARGO_PKG_VERSION"));
     let si = unsafe { &*(phys_to_virt(start_info as u64) as *const pvh::StartInfo) };
@@ -110,12 +113,13 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     let kend = unsafe { &__kernel_end as *const u8 as u64 } - KERNEL_VMA;
     let mut reserved = [(0u64, 0u64); 8];
     reserved[0] = (0x100000, kend);
+    reserved[5] = (smp::TRAMPOLINE, smp::TRAMPOLINE + 0x2000);
     for (i, m) in mods.iter().take(4).enumerate() {
         reserved[1 + i] = (m.paddr, m.paddr + m.size);
     }
     mm::frame::init(mm, &reserved);
     mm::paging::init();
-    arch::gdt::init();
+    smp::init_bsp_gdt();
     arch::idt::init();
     arch::pic::init();
     arch::init_fpu();
@@ -126,9 +130,11 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     arch::pic::unmask(4);
     let (free, total) = mm::frame::stats();
     kprintln!("memory: {} MiB free of {} MiB", free / 256, total / 256);
+    arch::apic::init_cpu(true);
     let boot = BootInfo {
         cmdline,
         initrd: mods.first().map(|m| (m.paddr, m.size)),
+        rsdp: si.rsdp_paddr,
     };
     main(boot)
 }
@@ -187,12 +193,20 @@ fn mount_disk_root(cmdline: &str) {
     }
 }
 
-/// Called on every timer interrupt.
-pub fn timer_tick(tf: &mut arch::TrapFrame) {
+/// Called on every timer interrupt: the BSP's PIT (`bsp`), or an AP's
+/// LAPIC timer.
+pub fn timer_tick(tf: &mut arch::TrapFrame, bsp: bool) {
     let ticks = arch::time::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    if !bsp {
+        if task::has_current() {
+            task::tick(false);
+            task::acct::tick(tf.from_user(), None);
+        }
+        return;
+    }
     if task::has_current() {
-        task::tick(ticks);
-        task::acct::tick(tf.from_user(), ticks);
+        task::tick(true);
+        task::acct::tick(tf.from_user(), Some(ticks));
         task::itimer::tick(arch::time::monotonic_ns());
         timerfd::tick(arch::time::monotonic_ns());
         arch::time::slew_tick();
@@ -212,11 +226,11 @@ pub fn serial_rx(b: u8) {
 pub fn return_to_user(tf: &mut arch::TrapFrame) {
     oom::check_pending();
     loop {
-        if task::NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) {
+        if task::need_resched() {
             task::schedule();
         }
         task::signal::handle_signals(tf);
-        if !task::NEED_RESCHED.load(core::sync::atomic::Ordering::Relaxed) {
+        if !task::need_resched() {
             break;
         }
     }
@@ -324,7 +338,7 @@ pub fn kernel_page_fault(tf: &mut arch::TrapFrame, addr: u64) -> bool {
         return false;
     }
     let mm = task::current().mm();
-    let Some(mut g) = mm.inner.try_lock() else {
+    let Some(mut g) = mm.inner.lock_unless_held() else {
         return false;
     };
     let _ = tf;
@@ -349,12 +363,20 @@ fn main(boot: BootInfo) -> ! {
     tty::init(boot.cmdline);
     init::setup_dev();
     task::init_idle();
+    let max_cpus = boot
+        .cmdline
+        .split(' ')
+        .find_map(|a| a.strip_prefix("nr_cpus="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(smp::MAX_CPUS);
+    smp::start_aps(boot.rsdp, max_cpus);
     init::start(boot.cmdline);
     task::idle_loop()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    smp::stop_others();
     console::_print_nolock(format_args!("\nKERNEL PANIC: {}\n", info));
     qemu::exit(qemu::EXIT_FAILURE)
 }

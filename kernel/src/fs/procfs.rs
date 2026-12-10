@@ -596,6 +596,34 @@ fn pid_statm(p: &Process) -> String {
     )
 }
 
+/// A thread's allowed CPUs as a list ("0-3", "1,3").
+fn cpus_allowed(t: Option<&Arc<task::Task>>) -> String {
+    let m = t.map_or(u64::MAX, |t| {
+        t.affinity.load(core::sync::atomic::Ordering::Relaxed)
+    }) & crate::smp::online_mask();
+    let mut out = String::new();
+    let mut c = 0;
+    while c < 64 {
+        if m & (1 << c) == 0 {
+            c += 1;
+            continue;
+        }
+        let start = c;
+        while c < 64 && m & (1 << c) != 0 {
+            c += 1;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if c - 1 == start {
+            out += &format!("{start}");
+        } else {
+            out += &format!("{}-{}", start, c - 1);
+        }
+    }
+    out
+}
+
 fn pid_status(p: &Arc<Process>) -> String {
     let t = p.main_thread();
     let comm = t
@@ -610,7 +638,8 @@ fn pid_status(p: &Arc<Process>) -> String {
         })
         .unwrap_or((0, 0));
     let (ign, caught) = sig_sets(p);
-    let s = p.sig.lock();
+    // Not held across the rest: the lock order is task inner, then sig.
+    let shd = p.sig.lock().shared_pending;
     let tracer = t
         .as_ref()
         .and_then(|t| t.ptrace.st.lock().tracer.upgrade())
@@ -638,7 +667,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
         comm,
         state_char(p),
         vnr(p.pid),
@@ -661,7 +690,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         rss * 4,
         p.threads.lock().len(),
         pend,
-        s.shared_pending,
+        shd,
         mask,
         ign,
         caught,
@@ -672,6 +701,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         cr.no_new_privs as u8,
         sc.mode,
         sc.count(),
+        cpus_allowed(t.as_ref()),
         ns_ids(p, p.pid),
         ns_ids(p, p.pid),
         ns_ids(p, p.pgid()),
@@ -1000,10 +1030,17 @@ fn proc_stat() -> String {
         .iter()
         .filter(|t| t.state() == task::State::Uninterruptible)
         .count();
-    format!(
-        "cpu  {u} 0 {s} {i} 0 0 0 0 0 0\ncpu0 {u} 0 {s} {i} 0 0 0 0 0 0\nintr 0\nctxt {}\nbtime {btime}\nprocesses {}\nprocs_running {running}\nprocs_blocked {blocked}\nsoftirq 0\n",
+    let mut out = format!("cpu  {u} 0 {s} {i} 0 0 0 0 0 0\n");
+    for c in 0..crate::smp::ncpus() {
+        let st = &crate::smp::cpu(c).stat;
+        let [u, s, i] = [0, 1, 2].map(|k| st[k].load(Relaxed) / d);
+        out += &format!("cpu{c} {u} 0 {s} {i} 0 0 0 0 0 0\n");
+    }
+    out + &format!(
+        "intr 0\nctxt {}\nbtime {btime}\nprocesses {}\nprocs_running {}\nprocs_blocked {blocked}\nsoftirq 0\n",
         CTXT.load(Relaxed),
         FORKS.load(Relaxed) + 1,
+        running,
     )
 }
 
@@ -1169,12 +1206,19 @@ fn cpu_flags() -> String {
 
 fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
-    format!(
-        "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: {}\nbogomips\t: {}\n\n",
-        mhz,
-        cpu_flags(),
-        mhz * 2
-    )
+    let n = crate::smp::ncpus();
+    let flags = cpu_flags();
+    let mut out = String::new();
+    for c in 0..n {
+        let apic = crate::smp::cpu(c)
+            .apic_id
+            .load(core::sync::atomic::Ordering::Relaxed);
+        out += &format!(
+            "processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {mhz}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\nflags\t\t: {flags}\nbogomips\t: {}\n\n",
+            mhz * 2
+        );
+    }
+    out
 }
 
 /// A /proc/<pid>/net file. Opening it pins the process's network namespace

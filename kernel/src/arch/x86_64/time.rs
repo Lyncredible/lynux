@@ -43,6 +43,15 @@ pub fn calibrate_tsc() {
     BOOT_EPOCH.store(read_rtc(), Ordering::Relaxed);
 }
 
+/// Busy-wait `us` microseconds (after TSC calibration).
+pub fn delay_us(us: u64) {
+    let t0 = rdtsc();
+    let n = tsc_hz() * us / 1_000_000;
+    while rdtsc() - t0 < n {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn tsc_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
 }

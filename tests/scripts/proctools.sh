@@ -28,10 +28,12 @@ top -b -n2 -d0.5 > top.out || fail top-run
 tail -n +$(grep -n '^top -' top.out | tail -1 | cut -d: -f1) top.out > top2.out
 # The busy loop calls time.time(): a real clock_gettime syscall each time
 # (no vDSO), so system time can be large where reading the clock is slow
-# (nested virtualization on CI). Require a busy CPU with a clear user share.
+# (nested virtualization on CI). Require a busy CPU with a clear user share
+# (of all CPUs: one of n is busy).
+n=$(nproc)
 us=$(grep '^%Cpu' top2.out | sed 's/.*: *\([0-9.]*\) us.*/\1/')
 id=$(grep '^%Cpu' top2.out | sed 's/.* \([0-9.]*\) id.*/\1/')
-[ "${us%.*}" -ge 25 ] && [ "${id%.*}" -le 10 ] || fail top-cpu "$(grep '^%Cpu' top2.out)"
+[ $(( ${us%.*} * n )) -ge 25 ] && [ $(( (100 - ${id%.*}) * n )) -ge 90 ] || fail top-cpu "$(grep '^%Cpu' top2.out)"
 grep -q "^ *$busy root .* R .* python3" top2.out || fail top-proc "$(head -12 top2.out)"
 grep -q "^MiB Mem" top2.out || fail top-mem
 free -m | grep -q "^Mem:" || fail free

@@ -19,16 +19,22 @@ pub struct Tss {
     iomap: u16,
 }
 
-pub static mut TSS: Tss = Tss {
-    _r0: 0,
-    rsp: [0; 3],
-    _r1: 0,
-    ist: [0; 7],
-    _r2: 0,
-    _r3: 0,
-    iomap: 104,
-};
-static mut GDT: [u64; 10] = [
+impl Tss {
+    pub const fn new() -> Tss {
+        Tss {
+            _r0: 0,
+            rsp: [0; 3],
+            _r1: 0,
+            ist: [0; 7],
+            _r2: 0,
+            _r3: 0,
+            iomap: 104,
+        }
+    }
+}
+
+/// Initial GDT contents (the TSS descriptor is filled in per CPU).
+pub const GDT_INIT: [u64; 10] = [
     0,
     0x00cf9a000000ffff, // 0x08 kernel code32
     0x00af9a000000ffff, // 0x10 kernel code64
@@ -41,31 +47,31 @@ static mut GDT: [u64; 10] = [
     0,
 ];
 
-#[repr(C, align(16))]
-struct IstStack([u8; 16384]);
-static mut DF_STACK: IstStack = IstStack([0; 16384]);
-
 #[repr(C, packed)]
 struct Dtr {
     limit: u16,
     base: u64,
 }
 
-pub fn init() {
+/// Load this CPU's GDT and TSS (in its per-CPU block); `df_top` is the
+/// double-fault IST stack.
+///
+/// # Safety
+/// `gdt` and `tss` must point to this CPU's (static) GDT and TSS.
+pub unsafe fn init(gdt: *mut [u64; 10], tss: *mut Tss, df_top: u64) {
     unsafe {
-        let df_top = (&raw const DF_STACK) as u64 + size_of::<IstStack>() as u64;
-        TSS.ist[0] = df_top;
-        let base = (&raw const TSS) as u64;
+        (*tss).ist[0] = df_top;
+        let base = tss as u64;
         let limit = (size_of::<Tss>() - 1) as u64;
-        GDT[8] = (limit & 0xffff)
+        (*gdt)[8] = (limit & 0xffff)
             | ((base & 0xffffff) << 16)
             | (0x89 << 40)
             | (((limit >> 16) & 0xf) << 48)
             | (((base >> 24) & 0xff) << 56);
-        GDT[9] = base >> 32;
+        (*gdt)[9] = base >> 32;
         let d = Dtr {
             limit: (size_of::<[u64; 10]>() - 1) as u16,
-            base: (&raw const GDT) as u64,
+            base: gdt as u64,
         };
         core::arch::asm!(
             "lgdt [{d}]",
@@ -89,5 +95,5 @@ pub fn init() {
 
 /// Kernel stack used when entering ring 0 from user mode.
 pub fn set_kernel_stack(top: u64) {
-    unsafe { TSS.rsp[0] = top };
+    unsafe { (*crate::smp::this_cpu().tss.get()).rsp[0] = top };
 }

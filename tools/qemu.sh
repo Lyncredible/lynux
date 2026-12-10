@@ -7,7 +7,7 @@ ACCEL=${LYNUX_ACCEL:-kvm}
 [ -w /dev/kvm ] || ACCEL=tcg
 CPU=host
 [ "$ACCEL" = kvm ] || CPU=max
-set -- -machine q35,accel=$ACCEL -cpu $CPU -m ${LYNUX_MEM:-2G} \
+set -- -machine q35,accel=$ACCEL -cpu $CPU -m ${LYNUX_MEM:-2G} -smp ${LYNUX_SMP:-2} \
   -nographic -no-reboot -serial stdio -monitor none \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -netdev user,id=n0${LYNUX_HOSTFWD:+,hostfwd=$LYNUX_HOSTFWD} -device virtio-net-pci,netdev=n0,disable-modern=on \

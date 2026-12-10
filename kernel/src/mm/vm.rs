@@ -81,12 +81,106 @@ pub struct MmInner {
     pub arg_end: u64,
     pub env_start: u64,
     pub env_end: u64,
+    /// TLB entries of other CPUs may be stale (flushed on unlock).
+    stale: bool,
+    /// Frames to release once no TLB can still reach them.
+    deferred: Vec<u64>,
     /// The auxiliary vector given at exec (/proc/<pid>/auxv).
     pub auxv: Vec<u8>,
 }
 
+/// The lock of an address space. Changes that leave other CPUs' TLB
+/// entries stale (unmap, protection downgrade, copy on write) are flushed
+/// there when the lock is released, before the frames they freed go back.
+pub struct MmLock {
+    lock: SpinLock<MmInner>,
+    /// CPUs with this address space in CR3.
+    active: core::sync::atomic::AtomicU64,
+}
+
+pub struct MmGuard<'a> {
+    g: Option<crate::sync::SpinLockGuard<'a, MmInner>>,
+    active: &'a core::sync::atomic::AtomicU64,
+}
+
+impl MmLock {
+    fn new(m: MmInner) -> MmLock {
+        MmLock {
+            lock: SpinLock::new(m),
+            active: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    pub fn lock(&self) -> MmGuard<'_> {
+        MmGuard {
+            g: Some(self.lock.lock()),
+            active: &self.active,
+        }
+    }
+    /// None if this CPU already holds it (a fault while the lock is held).
+    pub fn lock_unless_held(&self) -> Option<MmGuard<'_>> {
+        Some(MmGuard {
+            g: Some(self.lock.lock_unless_held()?),
+            active: &self.active,
+        })
+    }
+    pub fn get_mut(&mut self) -> &mut MmInner {
+        self.lock.get_mut()
+    }
+}
+
+impl core::ops::Deref for MmGuard<'_> {
+    type Target = MmInner;
+    fn deref(&self) -> &MmInner {
+        self.g.as_ref().unwrap()
+    }
+}
+impl core::ops::DerefMut for MmGuard<'_> {
+    fn deref_mut(&mut self) -> &mut MmInner {
+        self.g.as_mut().unwrap()
+    }
+}
+
+impl Drop for MmGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.g.take().unwrap();
+        if !g.stale {
+            return;
+        }
+        g.stale = false;
+        let frames = core::mem::take(&mut g.deferred);
+        drop(g);
+        let me = 1u64 << crate::smp::cpu_id();
+        let others = self.active.load(core::sync::atomic::Ordering::SeqCst) & !me;
+        if others != 0 {
+            crate::smp::flush_tlb_others(others);
+        }
+        for f in frames {
+            frame::decref(f);
+        }
+    }
+}
+
+/// Load `mm` into CR3 on this CPU (if it isn't already).
+pub fn activate(mm: &Mm) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let c = crate::smp::this_cpu();
+    let old = c.mm.get();
+    if core::ptr::eq(old, mm) {
+        return;
+    }
+    let bit = 1u64 << c.id;
+    mm.inner.active.fetch_or(bit, SeqCst);
+    paging::write_cr3(mm.root);
+    if !old.is_null() {
+        unsafe { (*old).inner.active.fetch_and(!bit, SeqCst) };
+    }
+    c.mm.set(mm);
+}
+
 pub struct Mm {
-    pub inner: SpinLock<MmInner>,
+    pub inner: MmLock,
+    /// Page table root (fixed for the Mm's life).
+    root: u64,
 }
 
 impl Drop for Mm {
@@ -104,7 +198,10 @@ impl Mm {
     pub fn new() -> KResult<Arc<Mm>> {
         let root = paging::new_root().ok_or(ENOMEM)?;
         Ok(Arc::new(Mm {
-            inner: SpinLock::new(MmInner {
+            root,
+            inner: MmLock::new(MmInner {
+                stale: false,
+                deferred: Vec::new(),
                 root,
                 vmas: BTreeMap::new(),
                 brk_start: 0,
@@ -120,7 +217,7 @@ impl Mm {
     }
 
     pub fn root(&self) -> u64 {
-        self.inner.lock().root
+        self.root
     }
 
     /// Duplicate for fork: private writable pages become COW in both.
@@ -150,8 +247,8 @@ impl Mm {
                     oom = true;
                 }
             });
-            let _ = &mut src;
             paging::flush_all();
+            src.stale = true;
             if oom {
                 return Err(ENOMEM);
             }
@@ -195,11 +292,26 @@ impl MmInner {
         for k in keys {
             self.vmas.remove(&k);
         }
+        let mut freed = Vec::new();
         paging::for_each_present(self.root, start, end, &mut |va, e| {
-            frame::decref(*e & paging::ADDR_MASK);
+            freed.push(*e & paging::ADDR_MASK);
             *e = 0;
             paging::invlpg(va);
         });
+        self.release(freed);
+    }
+
+    /// Frames just unmapped: freed once other CPUs' TLBs are flushed.
+    pub fn release(&mut self, frames: Vec<u64>) {
+        if !frames.is_empty() {
+            self.stale = true;
+            self.deferred.extend(frames);
+        }
+    }
+
+    /// PTEs were downgraded: flush other CPUs' TLBs on unlock.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
     }
 
     pub fn range_free(&self, start: u64, end: u64) -> bool {
@@ -324,6 +436,7 @@ impl MmInner {
             *e = ne;
             paging::invlpg(va);
         });
+        self.stale = true;
         Ok(())
     }
 
@@ -354,7 +467,9 @@ impl MmInner {
                     crate::oom::charged();
                     copy_page(n, old);
                     paging::map(root, page, n, (e & !(paging::ADDR_MASK | COW)) | W);
-                    frame::decref(old);
+                    // Other CPUs may still read the old copy.
+                    paging::invlpg(page);
+                    self.release(alloc::vec![old]);
                 }
             }
             paging::invlpg(page);
@@ -452,8 +567,8 @@ impl MmInner {
             let n = frame::alloc().ok_or(ENOMEM)?;
             copy_page(n, old);
             paging::map(self.root, page, n, e & !(paging::ADDR_MASK | COW));
-            frame::decref(old);
             paging::invlpg(page);
+            self.release(alloc::vec![old]);
             return Ok(n);
         }
         Ok(old)

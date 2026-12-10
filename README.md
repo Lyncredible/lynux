@@ -4,7 +4,7 @@ A Linux-ABI-compatible x86_64 kernel written in Rust. Runs unmodified distro bin
 
 Status: boots under QEMU/KVM, runs Ubuntu's zsh/bash/coreutils/git/curl, clones over HTTPS and
 runs the [dotfiles](https://github.com/Lyncredible/dotfiles) end to end (`make test-live K=dotfiles`).
-Mounts and boots from ext2/ext3 on virtio-blk (`root=/dev/vda`).
+Mounts and boots from ext2/ext3 on virtio-blk (`root=/dev/vda`). SMP (`LYNUX_SMP=N`, default 2).
 
 ## Quick start
 ```

@@ -35,23 +35,28 @@ impl Times {
 }
 
 /// Charge the tick to the running task (timer interrupt).
-pub fn tick(user: bool, ticks: u64) {
+/// A scheduler tick on this CPU; `ticks`: the BSP's global tick count.
+pub fn tick(user: bool, ticks: Option<u64>) {
     let t = current();
+    let st = &crate::smp::this_cpu().stat;
     if t.tid == 0 {
         CPU_IDLE.fetch_add(1, Ordering::Relaxed);
+        st[2].fetch_add(1, Ordering::Relaxed);
     } else {
         if user {
             t.times.user.fetch_add(TICK_NS, Ordering::Relaxed);
             CPU_USER.fetch_add(1, Ordering::Relaxed);
+            st[0].fetch_add(1, Ordering::Relaxed);
         } else {
             t.times.sys.fetch_add(TICK_NS, Ordering::Relaxed);
             CPU_SYS.fetch_add(1, Ordering::Relaxed);
+            st[1].fetch_add(1, Ordering::Relaxed);
         }
         crate::cgroup::charge_cpu(&t.process, user, TICK_NS);
     }
-    if ticks.is_multiple_of(5 * crate::arch::time::HZ) {
+    if ticks.is_some_and(|t| t.is_multiple_of(5 * crate::arch::time::HZ)) {
         // Every 5 s, as Linux: load = load*e + n*(1-e).
-        let n = (runnable_count() as u64 + (t.tid != 0) as u64) << 11;
+        let n = (runnable_count() + crate::smp::busy_cpus()) as u64 * 2048;
         for (l, e) in LOADAVG.iter().zip([1884u64, 2014, 2037]) {
             let v = l.load(Ordering::Relaxed);
             l.store((v * e + n * (2048 - e)) >> 11, Ordering::Relaxed);

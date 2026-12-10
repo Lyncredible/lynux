@@ -348,7 +348,7 @@ fn wake_taker(p: &Process, sig: u32) {
 fn job_control(p: &Arc<Process>, sig: u32) {
     if sig == SIGCONT || sig == SIGKILL {
         // Resume a stopped process; drop pending stop signals.
-        if p.stopped.swap(false, Ordering::Relaxed) {
+        if p.stopped.swap(false, Ordering::SeqCst) {
             *p.event.lock() = ChildEvent::Continued;
             notify_parent(p, SIGCHLD);
         }
@@ -522,6 +522,8 @@ fn kick(t: &Arc<Task>, sig: u32) {
     }
     if t.state() == State::Interruptible {
         super::wake(t);
+    } else {
+        super::kick_running(t);
     }
 }
 
@@ -699,7 +701,9 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 Default_::Core => {
                     // 0x80 (WCOREDUMP) only when a core file was written.
                     let core = super::coredump::dump(sig, fault);
-                    super::exit::exit_group(sig as i32 | if core { 0x80 } else { 0 })
+                    let st = sig as i32 | if core { 0x80 } else { 0 };
+                    t.process.exit_code.store(st, Ordering::SeqCst);
+                    super::exit::exit_group(st)
                 }
             },
             _ => {
@@ -707,7 +711,9 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 if setup_frame(t, tf, sig, timer, fault, &act).is_err() {
                     // As Linux force_sigsegv: killed by SIGSEGV (with core).
                     let core = super::coredump::dump(SIGSEGV, None);
-                    super::exit::exit_group(SIGSEGV as i32 | if core { 0x80 } else { 0 });
+                    let st = SIGSEGV as i32 | if core { 0x80 } else { 0 };
+                    t.process.exit_code.store(st, Ordering::SeqCst);
+                    super::exit::exit_group(st);
                 }
                 if act.flags & SA_RESETHAND != 0 {
                     t.process.sig.lock().actions[sig as usize] = SigAction::default();
@@ -746,10 +752,15 @@ fn stop_process(sig: u32) {
         *p.event.lock() = ChildEvent::Stopped(sig as i32);
         notify_parent(&p, SIGCHLD);
     }
-    while p.stopped.load(Ordering::Relaxed) {
+    while p.stopped.load(Ordering::SeqCst) {
         let irq = crate::sync::irq_save();
         t.set_state(State::Stopped);
-        super::schedule();
+        // A SIGCONT may have come in before the state was set.
+        if p.stopped.load(Ordering::SeqCst) {
+            super::schedule();
+        } else {
+            super::set_running();
+        }
         crate::sync::irq_restore(irq);
         if t.inner.lock().pending & bit(SIGKILL) != 0
             || p.sig.lock().shared_pending & bit(SIGKILL) != 0

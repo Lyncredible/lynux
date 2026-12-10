@@ -99,19 +99,8 @@ pub fn wait_event<T>(
     let me = current_arc();
     loop {
         let irq = irq_save();
-        if let Some(v) = cond() {
-            irq_restore(irq);
-            return Ok(v);
-        }
-        if interruptible && current().signal_pending() {
-            irq_restore(irq);
-            return Err(WaitError::Interrupted);
-        }
-        let now = crate::arch::time::monotonic_ns();
-        if deadline.is_some_and(|d| now >= d) {
-            irq_restore(irq);
-            return Err(WaitError::TimedOut);
-        }
+        // Queue up and mark ourselves asleep before checking, so that a
+        // wakeup racing with the check (from another CPU) is not lost.
         for q in queues {
             q.add(&me);
         }
@@ -125,7 +114,20 @@ pub fn wait_event<T>(
         } else {
             State::Uninterruptible
         });
-        super::schedule();
+        let r = if let Some(v) = cond() {
+            Some(Ok(v))
+        } else if interruptible && current().signal_pending() {
+            Some(Err(WaitError::Interrupted))
+        } else if deadline.is_some_and(|d| crate::arch::time::monotonic_ns() >= d) {
+            Some(Err(WaitError::TimedOut))
+        } else {
+            None
+        };
+        if r.is_some() {
+            super::set_running();
+        } else {
+            super::schedule();
+        }
         if let Some(k) = tkey {
             TIMERS.lock().remove(&k);
         }
@@ -133,6 +135,9 @@ pub fn wait_event<T>(
             q.remove(&me);
         }
         irq_restore(irq);
+        if let Some(r) = r {
+            return r;
+        }
     }
 }
 

@@ -345,7 +345,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         200 => sig::sys_tgkill(-1, i(a[0]), a[1] as u32),
         201 => time::sys_time(a[0]),
         202 => futex::sys_futex(a[0], i(a[1]), a[2] as u32, a[3], a[4], a[5] as u32),
-        203 => Ok(0), // sched_setaffinity
+        203 => misc::sys_sched_setaffinity(a[0], a[1], a[2]),
         204 => misc::sys_sched_getaffinity(a[0], a[1], a[2]),
         213 => sys_epoll_create1(if (a[0] as i32) > 0 { 0 } else { u32::MAX }),
         291 => sys_epoll_create1(a[0] as u32),
@@ -414,10 +414,10 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         187 => sys_readahead(i(a[0])),
         277 => sys_sync_file_range(i(a[0]), a[1] as i64, a[2] as i64, a[3] as u32),
         309 => {
-            // getcpu: one CPU, one node.
-            for p in [a[0], a[1]] {
+            // getcpu: this CPU, node 0.
+            for (p, v) in [(a[0], crate::smp::cpu_id()), (a[1], 0)] {
                 if p != 0 {
-                    crate::uaccess::write::<u32>(p, 0)?;
+                    crate::uaccess::write::<u32>(p, v)?;
                 }
             }
             Ok(0)

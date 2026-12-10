@@ -1,5 +1,5 @@
 //! Trap dispatch.
-use crate::arch::{TrapFrame, pic, read_cr2, time};
+use crate::arch::{TrapFrame, apic, pic, read_cr2, time};
 use crate::kprintln;
 use core::sync::atomic::Ordering;
 
@@ -47,8 +47,22 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
         IRQ_TIMER => {
             time::TICKS.fetch_add(1, Ordering::Relaxed);
             pic::eoi(0);
-            crate::timer_tick(tf);
+            crate::timer_tick(tf, true);
         }
+        v if v == apic::VEC_TIMER as u64 => {
+            apic::eoi();
+            crate::timer_tick(tf, false);
+        }
+        v if v == apic::VEC_RESCHED as u64 => {
+            apic::eoi();
+            crate::task::set_need_resched();
+        }
+        v if v == apic::VEC_TLB as u64 => {
+            crate::smp::handle_tlb();
+            apic::eoi();
+        }
+        v if v == apic::VEC_STOP as u64 => crate::arch::halt_forever(),
+        v if v == apic::VEC_SPURIOUS as u64 => {}
         IRQ_COM1 => {
             while let Some(b) = crate::serial::try_read_byte() {
                 crate::serial_rx(b);

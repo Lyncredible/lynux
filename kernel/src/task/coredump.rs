@@ -242,8 +242,21 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let Some(name) = core_name(sig) else {
         return false;
     };
-    // Registers of every thread (the others are off the CPU), then stop them.
+    // Registers of every thread: the others are killed first (the process
+    // dies of `sig` anyway) and their state read once they are off their CPU.
     let mut threads: Vec<Arc<Task>> = p.threads.lock().clone();
+    if threads.len() > 1 {
+        if !p.group_exiting.swap(true, Ordering::SeqCst) {
+            p.exit_code.store(sig as i32, Ordering::SeqCst);
+        }
+        super::exit::kill_others();
+        for th in threads.iter().filter(|x| x.tid != t.tid) {
+            while th.state() != super::State::Dead {
+                super::yield_now();
+            }
+            th.wait_inactive();
+        }
+    }
     if let Some(i) = threads.iter().position(|x| x.tid == t.tid) {
         let me = threads.remove(i);
         threads.insert(0, me);
