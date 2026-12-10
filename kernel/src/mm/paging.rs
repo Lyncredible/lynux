@@ -33,6 +33,24 @@ pub fn invlpg(va: u64) {
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va) };
 }
 
+/// Extend the boot HHDM (0..4 GiB, 2 MiB pages) with 1 GiB pages up to
+/// `top` (at most 512 GiB, one PDPT). Returns the end of what the HHDM
+/// now covers: 4 GiB without 1 GiB page support.
+pub fn extend_hhdm(top: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let pdpe1gb = crate::arch::cpuid(0x8000_0001, 0).3 & (1 << 26) != 0;
+    if top <= 4 * GIB || !pdpe1gb {
+        return top.min(4 * GIB);
+    }
+    let top = top.div_ceil(GIB).min(512) * GIB;
+    let pdpt = unsafe { *table(read_cr3()).add(256) } & ADDR_MASK;
+    for g in 4..top / GIB {
+        unsafe { *table(pdpt).add(g as usize) = (g * GIB) | P | W | PS | NX };
+    }
+    write_cr3(read_cr3());
+    top
+}
+
 /// Adopt the boot page tables and drop the low identity map.
 pub fn init() {
     let root = read_cr3();
