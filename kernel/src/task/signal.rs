@@ -106,6 +106,8 @@ pub struct Fault {
     pub sig: u32,
     pub code: i32,
     pub addr: u64,
+    /// SIGSYS from seccomp: si_syscall, si_arch, si_errno.
+    pub seccomp: Option<(i32, u32, i32)>,
 }
 
 pub const SI_USER: i32 = 0;
@@ -480,6 +482,11 @@ pub fn fill_siginfo(p: &Process, sig: u32, info: Option<Info>, fault: Option<Fau
     if let Some(f) = fault {
         b[8..12].copy_from_slice(&f.code.to_le_bytes());
         b[16..24].copy_from_slice(&f.addr.to_le_bytes());
+        if let Some((nr, arch, err)) = f.seccomp {
+            b[4..8].copy_from_slice(&err.to_le_bytes());
+            b[24..28].copy_from_slice(&nr.to_le_bytes());
+            b[28..32].copy_from_slice(&arch.to_le_bytes());
+        }
         return;
     }
     // Queued details win, whatever the signal number.

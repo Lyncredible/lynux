@@ -211,6 +211,7 @@ fn do_clone(
         },
         comm,
         fault: None,
+        seccomp: me.inner.lock().seccomp.clone(),
     };
     let mut ctf = *tf;
     ctf.rax = 0;
