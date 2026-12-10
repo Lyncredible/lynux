@@ -133,7 +133,10 @@ pub struct Pty {
     pub master_open: AtomicBool,
     pub slaves: AtomicUsize,
     pub slave_opened: AtomicBool,
-    pub uid: u32,
+    /// Owner and permissions of /dev/pts/N: (uid, gid, mode bits). As
+    /// Linux devpts (mounted gid=5,mode=620): the ptmx opener's fsuid,
+    /// group tty, 0620; chown/chmod change them (sshd, login).
+    pub owner: SpinLock<(u32, u32, u32)>,
 }
 
 /// Queue limit for pty output and input.
@@ -209,7 +212,7 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
             master_open: AtomicBool::new(true),
             slaves: AtomicUsize::new(0),
             slave_opened: AtomicBool::new(false),
-            uid: 0,
+            owner: SpinLock::new((crate::fs::perm::fs_ids().0, 5, 0o620)),
         }),
     });
     v.push(Arc::downgrade(&t));

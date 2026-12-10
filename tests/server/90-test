@@ -30,6 +30,62 @@ if [ -x /usr/local/bin/claude ] && [ -n "$ANTHROPIC_MOCK" ]; then
   case $out in "Tool said: Linux "*) ;; *) fail "claude tool: $out" ;; esac
   [ "$(cat /home/dev/claude-made)" = made-by-claude ] || fail "claude tool output"
   echo "claude ok"
+  # Interactive (the TUI on an SSH pty): first-run questions answered in
+  # ~/.claude.json; type a prompt, wait for the reply, exit.
+  cat > /home/dev/.claude.json <<EOF2
+{"hasCompletedOnboarding": true, "theme": "dark", "numStartups": 5,
+ "customApiKeyResponses": {"approved": ["sk-mock"], "rejected": []},
+ "projects": {"/home/dev/proj": {"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true}}}
+EOF2
+  chown 1000:1000 /home/dev/.claude.json
+  SSHT="$SSH -tt dev@127.0.0.1 'cd proj && TERM=xterm-256color $CC'" \
+  python3 - <<'EOF2' || fail "claude tui"
+import os, pty, re, select, sys, time
+import fcntl, struct, termios
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    os.execvp("sh", ["sh", "-c", "exec " + os.environ["SSHT"]])
+buf = b""
+def text():
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]|\x1b\][^\x07]*\x07", "", buf.decode("utf-8", "replace"))
+def wait(pat, secs):
+    global buf
+    end = time.time() + secs
+    while time.time() < end:
+        if re.search(pat, text()):
+            return True
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                buf += os.read(fd, 65536)
+            except OSError:
+                break
+    return False
+def fail(why):
+    sys.stdout.write("claude tui: %s\n--- screen tail ---\n%s\n" % (why, text()[-1500:]))
+    sys.exit(1)
+if not wait("\u276f", 60):
+    fail("no prompt")
+time.sleep(1)
+os.write(fd, b"say hi")
+time.sleep(0.5)
+os.write(fd, b"\r")
+if not wait(r"Hello from the mock", 60):
+    fail("no reply")
+os.write(fd, b"/exit")
+time.sleep(0.5)
+os.write(fd, b"\r")
+end = time.time() + 30
+while time.time() < end:
+    p, st = os.waitpid(pid, os.WNOHANG)
+    if p:
+        break
+    wait(r"$^", 0.5)
+else:
+    fail("did not exit")
+print("claude tui ok")
+EOF2
 fi
 echo "TEST PASS server"
 poweroff
