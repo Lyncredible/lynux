@@ -40,6 +40,31 @@ fn mount_tmpfs(at: &Arc<dyn Node>, target: &str, mode: u32) -> Arc<dyn Node> {
     t
 }
 
+/// The /dev directory made at boot (for block nodes after BLKRRPART).
+static DEV: crate::sync::SpinLock<Option<Arc<dyn Node>>> = crate::sync::SpinLock::new(None);
+
+/// Block device nodes in /dev: one per disk and partition; nodes of
+/// partitions that are gone are removed.
+pub fn sync_block_nodes() {
+    let Some(dev) = DEV.lock().clone() else {
+        return;
+    };
+    let all = crate::blk::all();
+    for d in &all {
+        if dev.lookup(&d.name).is_err() {
+            let _ = dev.create(&d.name, Kind::BlockDev, 0o660, d.rdev);
+        }
+    }
+    for disk in crate::blk::disks() {
+        for n in 1..16 {
+            let name = alloc::format!("{}{}", disk.name, n);
+            if !all.iter().any(|d| d.name == name) && dev.lookup(&name).is_ok() {
+                let _ = dev.unlink(&name, false);
+            }
+        }
+    }
+}
+
 pub fn setup_dev() {
     let root = path::root();
     let disk_root = path::root_info().is_some();
@@ -71,12 +96,8 @@ pub fn setup_dev() {
             dev.create(name, Kind::CharDev, mode, rdev).unwrap();
         }
     }
-    for (i, d) in crate::blk::disks().iter().enumerate() {
-        let rdev = crate::dev::mkdev(crate::blk::MAJOR, 16 * i as u64);
-        if dev.lookup(&d.name).is_err() {
-            dev.create(&d.name, Kind::BlockDev, 0o660, rdev).unwrap();
-        }
-    }
+    *DEV.lock() = Some(dev.clone());
+    sync_block_nodes();
     let _ = dev.symlink("fd", "/proc/self/fd");
     let _ = dev.symlink("rtc", "rtc0");
     let _ = dev.symlink("stdin", "/proc/self/fd/0");

@@ -192,6 +192,11 @@ fn alloc_page(dev: u64) -> KResult<u64> {
     })
 }
 
+/// Unseal `dev` (to update it; seal again with what this returns).
+pub fn unseal(dev: u64) -> Option<StatFs> {
+    SEALED.lock().remove(&dev)
+}
+
 impl TmpNode {
     fn sealed(&self) -> bool {
         SEALED.lock().contains_key(&self.dev)

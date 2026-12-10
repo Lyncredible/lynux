@@ -1,5 +1,6 @@
 //! Block devices: legacy (0.9.5) virtio-blk over the PCI I/O BAR, synchronous
-//! polled requests; exposed as /dev/vdX (major 254) and to filesystems.
+//! polled requests; exposed as /dev/vdX (major 254, 16 minors per disk) and
+//! to filesystems. MBR and GPT partitions appear as /dev/vdXN (N <= 15).
 use crate::arch::io::*;
 use crate::errno::*;
 use crate::fs::*;
@@ -130,8 +131,13 @@ pub struct Disk {
     pub name: String,
     pub sectors: u64,
     pub read_only: bool,
+    /// Device number (MAJOR, 16 * disk + partition number).
+    pub rdev: u64,
     flush: bool,
-    vq: SpinLock<Vq>,
+    /// The queue of a whole disk (None: a partition).
+    vq: Option<SpinLock<Vq>>,
+    /// A partition: its disk, first sector and number.
+    pub part: Option<(Arc<Disk>, u64, u32)>,
     /// Test hook (sysfs lynux_fail_after): successful writes left before
     /// one write fails with EIO; -1 = off.
     pub fail_after: core::sync::atomic::AtomicI64,
@@ -148,7 +154,12 @@ impl Disk {
         {
             return Err(EIO);
         }
-        let mut vq = self.vq.lock();
+        let vq = match (&self.vq, &self.part) {
+            (Some(vq), _) => vq,
+            (None, Some((d, start, _))) => return d.read(start + sector, buf),
+            _ => return Err(EIO),
+        };
+        let mut vq = vq.lock();
         for chunk in buf.chunks_mut(MAX_IO) {
             vq.request(T_IN, sector, chunk.len(), true)?;
             unsafe {
@@ -181,7 +192,12 @@ impl Disk {
         {
             return Err(EIO);
         }
-        let mut vq = self.vq.lock();
+        let vq = match (&self.vq, &self.part) {
+            (Some(vq), _) => vq,
+            (None, Some((d, start, _))) => return d.write(start + sector, buf),
+            _ => return Err(EIO),
+        };
+        let mut vq = vq.lock();
         for chunk in buf.chunks(MAX_IO) {
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -197,10 +213,22 @@ impl Disk {
     }
 
     pub fn flush(&self) -> KResult<()> {
-        if self.flush {
-            self.vq.lock().request(T_FLUSH, 0, 0, false)?;
+        if let Some((d, _, _)) = &self.part {
+            return d.flush();
+        }
+        if self.flush
+            && let Some(vq) = &self.vq
+        {
+            vq.lock().request(T_FLUSH, 0, 0, false)?;
         }
         Ok(())
+    }
+
+    /// The whole disk this is (or is a partition of).
+    pub fn whole(self: &Arc<Self>) -> Arc<Disk> {
+        self.part
+            .as_ref()
+            .map_or_else(|| self.clone(), |p| p.0.clone())
     }
 
     /// Byte-granular read (read-modify on partial sectors).
@@ -230,16 +258,163 @@ impl Disk {
 }
 
 static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
+/// Partitions of every disk, in disk then partition order.
+static PARTS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
 
+/// Whole disks.
 pub fn disks() -> Vec<Arc<Disk>> {
     DISKS.lock().clone()
 }
 
+/// Whole disks, each followed by its partitions.
+pub fn all() -> Vec<Arc<Disk>> {
+    let parts = PARTS.lock().clone();
+    let mut v = Vec::new();
+    for d in disks() {
+        v.push(d.clone());
+        v.extend(parts.iter().filter(|p| p.rdev & !15 == d.rdev).cloned());
+    }
+    v
+}
+
 pub fn by_rdev(rdev: u64) -> Option<Arc<Disk>> {
-    if rdev >> 8 != MAJOR || !(rdev & 0xff).is_multiple_of(16) {
+    if rdev >> 8 != MAJOR {
         return None;
     }
-    DISKS.lock().get(((rdev & 0xff) / 16) as usize).cloned()
+    if (rdev & 0xff).is_multiple_of(16) {
+        return DISKS.lock().get(((rdev & 0xff) / 16) as usize).cloned();
+    }
+    PARTS.lock().iter().find(|p| p.rdev == rdev).cloned()
+}
+
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn le64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// The partition table of `d`: (number, first sector, sectors). GPT
+/// (behind a protective MBR) or MBR primaries 1-4 and logical partitions
+/// from 5 (extended containers themselves are not listed).
+fn read_table(d: &Disk) -> KResult<Vec<(u32, u64, u64)>> {
+    let mut mbr = [0u8; SECTOR];
+    d.read(0, &mut mbr)?;
+    let mut v = Vec::new();
+    if mbr[510] != 0x55 || mbr[511] != 0xaa {
+        return Ok(v);
+    }
+    let entry = |b: &[u8], k: usize| {
+        let e = &b[446 + 16 * k..462 + 16 * k];
+        (e[4], le32(e, 8) as u64, le32(e, 12) as u64)
+    };
+    if (0..4).any(|k| entry(&mbr, k).0 == 0xee) {
+        let mut h = [0u8; SECTOR];
+        d.read(1, &mut h)?;
+        if &h[..8] != b"EFI PART" {
+            return Ok(v);
+        }
+        let (lba, n, esz) = (le64(&h, 72), le32(&h, 80) as usize, le32(&h, 84) as usize);
+        if !(128..=4096).contains(&esz) || n == 0 {
+            return Ok(v);
+        }
+        let n = n.min(128);
+        let mut t = alloc::vec![0u8; (n * esz).next_multiple_of(SECTOR)];
+        d.read(lba, &mut t)?;
+        for i in 0..n {
+            let e = &t[i * esz..(i + 1) * esz];
+            let (first, last) = (le64(e, 32), le64(e, 40));
+            if e[..16].iter().all(|&x| x == 0) || last < first || i >= 15 {
+                continue;
+            }
+            v.push((i as u32 + 1, first, last - first + 1));
+        }
+        return Ok(v);
+    }
+    let mut next = 5;
+    for k in 0..4 {
+        let (ty, start, count) = entry(&mbr, k);
+        if ty == 0 || count == 0 {
+            continue;
+        }
+        if !matches!(ty, 0x05 | 0x0f | 0x85) {
+            v.push((k as u32 + 1, start, count));
+            continue;
+        }
+        // Extended: a chain of EBRs, each with a logical partition (relative
+        // to the EBR) and the next EBR (relative to the extended start).
+        let mut ebr = start;
+        for _ in 0..11 {
+            let mut b = [0u8; SECTOR];
+            d.read(ebr, &mut b)?;
+            if b[510] != 0x55 || b[511] != 0xaa {
+                break;
+            }
+            let (lty, ls, lc) = entry(&b, 0);
+            if lty != 0 && lc != 0 && next <= 15 {
+                v.push((next, ebr + ls, lc));
+                next += 1;
+            }
+            let (nty, ns, _) = entry(&b, 1);
+            if nty == 0 || ns == 0 {
+                break;
+            }
+            ebr = start + ns;
+        }
+    }
+    Ok(v)
+}
+
+/// Whether a filesystem uses `d`, the disk it is part of, or one of its
+/// partitions.
+pub fn busy(d: &Arc<Disk>) -> bool {
+    use crate::fs::ext2::disk_in_use;
+    let whole = d.whole();
+    disk_in_use(d)
+        || disk_in_use(&whole)
+        || (d.part.is_none()
+            && PARTS
+                .lock()
+                .clone()
+                .iter()
+                .any(|p| p.rdev & !15 == whole.rdev && disk_in_use(p)))
+}
+
+/// (Re)read `disk`'s partition table. EBUSY if a current partition is in
+/// use by a filesystem.
+pub fn rescan(disk: &Arc<Disk>) -> KResult<()> {
+    let old: Vec<Arc<Disk>> = PARTS
+        .lock()
+        .iter()
+        .filter(|p| p.rdev & !15 == disk.rdev)
+        .cloned()
+        .collect();
+    if old.iter().any(crate::fs::ext2::disk_in_use) {
+        return Err(EBUSY);
+    }
+    let table = read_table(disk)?;
+    let parts: Vec<Arc<Disk>> = table
+        .into_iter()
+        .filter(|&(_, start, count)| start > 0 && start + count <= disk.sectors)
+        .map(|(n, start, count)| {
+            Arc::new(Disk {
+                name: alloc::format!("{}{}", disk.name, n),
+                sectors: count,
+                read_only: disk.read_only,
+                rdev: disk.rdev + n as u64,
+                flush: disk.flush,
+                vq: None,
+                part: Some((disk.clone(), start, n)),
+                fail_after: core::sync::atomic::AtomicI64::new(-1),
+            })
+        })
+        .collect();
+    let mut all = PARTS.lock();
+    all.retain(|p| p.rdev & !15 != disk.rdev);
+    all.extend(parts);
+    all.sort_by_key(|p| p.rdev);
+    Ok(())
 }
 
 fn probe_one(d: &crate::pci::Dev, idx: usize) -> Option<Disk> {
@@ -278,16 +453,18 @@ fn probe_one(d: &crate::pci::Dev, idx: usize) -> Option<Disk> {
             name,
             sectors,
             read_only: f & F_RO != 0,
+            rdev: crate::dev::mkdev(MAJOR, 16 * idx as u64),
+            part: None,
             flush: f & F_FLUSH != 0,
             fail_after: core::sync::atomic::AtomicI64::new(-1),
-            vq: SpinLock::new(Vq {
+            vq: Some(SpinLock::new(Vq {
                 io,
                 size,
                 base: phys_to_virt(pa),
                 used_off,
                 last_used: 0,
                 buf,
-            }),
+            })),
         })
     }
 }
@@ -302,6 +479,16 @@ pub fn init() {
         let idx = v.len();
         if let Some(disk) = probe_one(&d, idx) {
             v.push(Arc::new(disk));
+        }
+    }
+    let found = v.clone();
+    drop(v);
+    for d in found {
+        if let Err(e) = rescan(&d) {
+            crate::kprintln!("virtio-blk: {}: partition table: {:?}", d.name, e);
+        }
+        for p in PARTS.lock().iter().filter(|p| p.rdev & !15 == d.rdev) {
+            crate::kprintln!("virtio-blk: {} {} MiB", p.name, p.sectors / 2048);
         }
     }
 }
@@ -357,6 +544,19 @@ impl Node for BlkNode {
             0x1261 => Ok(0), // BLKFLSBUF
             0x125d => {
                 crate::uaccess::write::<i32>(arg, self.disk.read_only as i32)?; // BLKROGET
+                Ok(0)
+            }
+            0x125f => {
+                // BLKRRPART: whole disks only; then /dev and /sys follow.
+                if self.disk.part.is_some() {
+                    return Err(EINVAL);
+                }
+                if !crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN) {
+                    return Err(EACCES);
+                }
+                rescan(&self.disk)?;
+                crate::init::sync_block_nodes();
+                crate::fs::sysfs::sync_block();
                 Ok(0)
             }
             _ => Err(ENOTTY),

@@ -43,6 +43,9 @@ cmd:htop
 cmd:lscpu
 cmd:lsblk
 cmd:blkid
+?cmd:sfdisk
+?cmd:fdisk
+?cmd:partx
 cmd:ipcs
 cmd:ipcmk
 cmd:ipcrm

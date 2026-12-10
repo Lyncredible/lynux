@@ -57,3 +57,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 40 | [Multiprocessor (SMP)](tasks/40-smp.md) | [x] |
 | 41 | [Server image](tasks/41-server.md) | [x] |
 | 42 | [RAM above 4 GiB](tasks/42-highmem.md) | [x] |
+| 43 | [Disk partitions](tasks/43-partitions.md) | [x] |

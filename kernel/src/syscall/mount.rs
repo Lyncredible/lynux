@@ -221,7 +221,7 @@ pub(super) fn new_fs(
             }
             let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
             // One live filesystem per disk, including lazily detached ones.
-            if ext2::disk_in_use(&disk) {
+            if crate::blk::busy(&disk) {
                 return Err(EBUSY);
             }
             let fs = ext2::Fs::mount(disk, st.rdev, ro)?;
