@@ -21,3 +21,7 @@ Tests: `server` boots the image (without Claude Code), logs in as dev over SSH, 
 npm, commits with git, powers off. `server-claude` (needs `claude` on the host) adds Claude Code
 and runs it against `tests/fixture_anthropic.py`, a scripted Messages API: a reply, then a Bash
 tool call it runs and reports back.
+
+The image also carries a Rust toolchain and the Lynux source ([45](45-rust-vm.md)): as dev over
+SSH, `cd lynux && cargo build --release` builds the kernel offline (vendored crates). The
+`server` suite checks it (`rust build ok`).

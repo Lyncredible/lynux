@@ -16,6 +16,19 @@ out=$($SSH dev@127.0.0.1 'mkdir -p proj && cd proj && git init -q && git config 
   echo hi > f && git add f && git commit -qm init && git log --oneline | wc -l' </dev/null)
 [ "$out" = 1 ] || fail "git: $out"
 echo "git ok"
+# Build Lynux inside the VM: the image carries the Rust toolchain (a system
+# rustup home with the host's toolchain), the source in ~/lynux and the
+# crates vendored into it, so this needs no network.
+if $SSH dev@127.0.0.1 'command -v cargo' </dev/null >/dev/null 2>&1; then
+  $SSH dev@127.0.0.1 'cargo --version; rustc --version' </dev/null 2>&1 | sed 's/^/rust: /'
+  out=$($SSH dev@127.0.0.1 'cd lynux && cargo build --release --offline 2>&1' </dev/null)
+  case $out in *Finished*) ;; *) echo "$out" | tail -15; fail "cargo build" ;; esac
+  out=$($SSH dev@127.0.0.1 'file -b lynux/target/x86_64-unknown-none/release/lynux' </dev/null)
+  case $out in ELF*) ;; *) fail "kernel: $out" ;; esac
+  echo "rust build ok"
+else
+  echo "rust build skipped"
+fi
 if [ -x /usr/local/bin/claude ]; then
   out=$($SSH dev@127.0.0.1 'claude --version' </dev/null) || fail "claude: $out"
   echo "claude: $out"

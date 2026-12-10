@@ -18,7 +18,8 @@ Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` run
 the host's (downloaded) Linux kernel under QEMU/KVM.
 
 Server: `make server-image` builds `build/server.img` (ext4: sshd, git, gcc, python, node/npm and
-Claude Code from the host, your `~/.ssh/*.pub` authorized for `root` and `dev`); `make server` boots
+Claude Code from the host, the host's Rust toolchain and the Lynux source in `/home/dev/lynux` so
+Lynux builds inside the VM, your `~/.ssh/*.pub` authorized for `root` and `dev`); `make server` boots
 it with SSH forwarded: `ssh -p 2222 dev@localhost`. Options in `tools/mkserver.sh`.
 
 Screen and keyboard: `LYNUX_DISPLAY=gtk` (or `vnc=:1`) with `make run`/`make server` shows the VGA
