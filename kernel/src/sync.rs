@@ -1,11 +1,15 @@
-//! Spinlock that disables interrupts while held. A CPU spinning on it
-//! still answers TLB shootdown requests.
+//! Spinlock that disables interrupts while held: a ticket lock, so CPUs
+//! get it in arrival order (a CPU looping on lock/unlock cannot starve
+//! another spinning with interrupts off). A CPU spinning on it still
+//! answers TLB shootdown requests.
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub struct SpinLock<T: ?Sized> {
-    locked: AtomicBool,
+    /// Next ticket to hand out, and the ticket being served (free when equal).
+    next: AtomicU32,
+    serving: AtomicU32,
     /// Holding CPU + 1 (0: free).
     holder: AtomicU32,
     /// Where the holder locked it (reported if a CPU spins too long).
@@ -38,7 +42,8 @@ pub fn irq_restore(enabled: bool) {
 impl<T> SpinLock<T> {
     pub const fn new(v: T) -> Self {
         SpinLock {
-            locked: AtomicBool::new(false),
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
             holder: AtomicU32::new(0),
             site: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             data: UnsafeCell::new(v),
@@ -52,21 +57,18 @@ impl<T: ?Sized> SpinLock<T> {
         let irq = irq_save();
         let me = crate::smp::cpu_id() + 1;
         let mut spins = 0u64;
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        if self.serving.load(Ordering::Acquire) != ticket
+            && self.holder.load(Ordering::Relaxed) == me
         {
-            if self.holder.load(Ordering::Relaxed) == me {
-                self.stuck("recursive lock");
-            }
-            while self.locked.load(Ordering::Relaxed) {
-                crate::smp::handle_tlb();
-                core::hint::spin_loop();
-                spins += 1;
-                if spins == 1 << 31 {
-                    self.stuck("lock held too long");
-                }
+            self.stuck("recursive lock");
+        }
+        while self.serving.load(Ordering::Acquire) != ticket {
+            crate::smp::handle_tlb();
+            core::hint::spin_loop();
+            spins += 1;
+            if spins == 1 << 31 {
+                self.stuck("lock held too long");
             }
         }
         self.holder.store(me, Ordering::Relaxed);
@@ -103,9 +105,7 @@ impl<T: ?Sized> SpinLock<T> {
     #[track_caller]
     pub fn lock_unless_held(&self) -> Option<SpinLockGuard<'_, T>> {
         let irq = irq_save();
-        if self.locked.load(Ordering::Relaxed)
-            && self.holder.load(Ordering::Relaxed) == crate::smp::cpu_id() + 1
-        {
+        if self.is_locked() && self.holder.load(Ordering::Relaxed) == crate::smp::cpu_id() + 1 {
             irq_restore(irq);
             return None;
         }
@@ -116,9 +116,10 @@ impl<T: ?Sized> SpinLock<T> {
     #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let irq = irq_save();
+        let t = self.serving.load(Ordering::Relaxed);
         if self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .next
+            .compare_exchange(t, t.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
             self.holder
@@ -137,6 +138,10 @@ impl<T: ?Sized> SpinLock<T> {
         }
     }
 
+    fn is_locked(&self) -> bool {
+        self.next.load(Ordering::Relaxed) != self.serving.load(Ordering::Relaxed)
+    }
+
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
@@ -144,7 +149,8 @@ impl<T: ?Sized> SpinLock<T> {
     /// Force unlock (used by panic path only).
     pub unsafe fn force_unlock(&self) {
         self.holder.store(0, Ordering::Relaxed);
-        self.locked.store(false, Ordering::Release);
+        let n = self.next.load(Ordering::Relaxed);
+        self.serving.store(n, Ordering::Release);
     }
 }
 
@@ -162,7 +168,7 @@ impl<T: ?Sized> DerefMut for SpinLockGuard<'_, T> {
 impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.holder.store(0, Ordering::Relaxed);
-        self.lock.locked.store(false, Ordering::Release);
+        self.lock.serving.fetch_add(1, Ordering::Release);
         irq_restore(self.irq_was_enabled);
     }
 }

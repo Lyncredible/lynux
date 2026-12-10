@@ -483,7 +483,12 @@ pub fn wake(t: &Arc<Task>) {
         match t.state() {
             State::Interruptible | State::Uninterruptible => {
                 t.set_state(State::Runnable);
-                s.runq.push_back(t.clone());
+                // Still on its CPU (checking its wait condition, or switching
+                // away): schedule() keeps it, or finish_switch() queues it.
+                // Queueing it here too would pile up an entry per wakeup.
+                if !t.on_cpu.load(Ordering::Acquire) {
+                    s.runq.push_back(t.clone());
+                }
             }
             _ => return,
         }
@@ -526,7 +531,9 @@ pub fn schedule() {
     let is_idle = prev.tid == 0;
     let (next, requeue) = {
         let mut s = SCHED.lock();
-        let requeue = prev.state() == State::Running && !is_idle;
+        // Running (preempted), or Runnable: woken on this CPU before it
+        // could sleep (not queued then, see wake()).
+        let requeue = matches!(prev.state(), State::Running | State::Runnable) && !is_idle;
         if requeue {
             prev.set_state(State::Runnable);
         }
@@ -606,13 +613,14 @@ fn finish_switch() {
         return;
     };
     let requeue = core::mem::take(&mut sc.requeue);
+    let mut s = SCHED.lock();
+    // Off the CPU and queued (if runnable) under the lock, so a concurrent
+    // wake() queues it itself or sees it queued here, never neither.
     prev.on_cpu.store(false, Ordering::Release);
-    if requeue {
-        SCHED.lock().runq.push_back(prev);
-        crate::smp::kick_idle();
-    } else if prev.state() == State::Runnable {
-        // Woken while switching away: queued, but skipped until now.
-        drop(prev);
+    if requeue || prev.state() == State::Runnable {
+        // Preempted, or woken while switching away.
+        s.runq.push_back(prev);
+        drop(s);
         crate::smp::kick_idle();
     }
 }
@@ -656,6 +664,7 @@ pub fn dump_tasks() {
     }
     let (lo, hi) = (&raw const __text_start as u64, &raw const __text_end as u64);
     let tasks: Vec<Arc<Task>> = TASKS.lock().values().filter_map(|w| w.upgrade()).collect();
+    let queued: Vec<Arc<Task>> = SCHED.lock().runq.iter().cloned().collect();
     for t in tasks {
         let comm = t
             .inner
@@ -663,13 +672,15 @@ pub fn dump_tasks() {
             .map(|i| i.comm.clone())
             .unwrap_or_default();
         crate::kprintln!(
-            "task {} pid {} {:?} {} on_cpu={} cpu={} rip={:#x}",
+            "task {} pid {} {:?} {} on_cpu={} cpu={} affinity={:#x} queued={} rip={:#x}",
             t.tid,
             t.process.pid,
             t.state(),
             comm,
             t.on_cpu.load(Ordering::Relaxed),
             t.cpu.load(Ordering::Relaxed),
+            t.affinity.load(Ordering::Relaxed),
+            queued.iter().filter(|q| q.tid == t.tid).count(),
             t.trap_frame().rip
         );
         let mut sp = unsafe { *t.ctx_rsp.get() };

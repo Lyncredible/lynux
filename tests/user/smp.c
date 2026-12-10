@@ -16,6 +16,7 @@
 #include <string.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -314,6 +315,34 @@ static void pollwake(void) {
 }
 
 // ---- many processes at once
+// Both ends of a unix socketpair polled at once on two CPUs while bytes
+// flow both ways (poll once held its queue's lock while taking the peer's:
+// an ABBA deadlock between the ends).
+static int up[2];
+static atomic_int up_stop;
+static void *unix_end(void *a) {
+    int fd = up[(long)a];
+    char b[64];
+    while (!atomic_load(&up_stop)) {
+        struct pollfd p = {fd, POLLIN | POLLOUT, 0};
+        poll(&p, 1, 0);
+        if (p.revents & POLLOUT) write(fd, b, sizeof b);
+        if (p.revents & POLLIN) read(fd, b, sizeof b);
+    }
+    return 0;
+}
+
+static void unixpoll(void) {
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, up) == 0);
+    pthread_t t[2];
+    for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, unix_end, (void *)i);
+    usleep(1500 * 1000);
+    atomic_store(&up_stop, 1);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+    close(up[0]), close(up[1]);
+    printf("unixpoll ok\n");
+}
+
 static void forks(void) {
     pid_t ps[32];
     for (int i = 0; i < 32; i++) {
@@ -359,6 +388,7 @@ int main(int argc, char **argv) {
     remote_affinity();
     corerace();
     pollwake();
+    unixpoll();
     printf("TEST PASS smp\n");
     return 0;
 }
