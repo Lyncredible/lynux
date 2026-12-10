@@ -327,7 +327,8 @@ fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KRes
         return Err(ENOSPC);
     }
     let (uid, gid, _) = crate::fs::perm::fs_ids();
-    // RLIMIT_MSGQUEUE against the creator's real uid.
+    // RLIMIT_MSGQUEUE against the creator's real uid (no capability
+    // exempts this, as Linux: a privileged caller raises its rlimit).
     let ruid = current().process.cred.lock().uid;
     let cost = maxmsg as u64 * MSG_OVERHEAD
         + (maxmsg.min(HARD_MSGMAX) as u64) * TREE_NODE
@@ -336,7 +337,7 @@ fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KRes
         let lim = current().process.rlimits.lock()[RLIMIT_MSGQUEUE].0;
         let mut u = USAGE.lock();
         let have = u.get(&ruid).copied().unwrap_or(0);
-        if have + cost > lim && !privileged {
+        if have + cost > lim {
             return Err(EMFILE);
         }
         u.insert(ruid, have + cost);

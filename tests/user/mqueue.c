@@ -98,6 +98,18 @@ int main(int argc, char **argv) {
     CHECK(d != (mqd_t)-1 && mq_getattr(d, &g) == 0 && g.mq_maxmsg == 10 && g.mq_msgsize == 8192);
     CHECK(strcmp(slurp("/proc/sys/fs/mqueue/msg_max"), "10\n") == 0);
     CHECK(strcmp(slurp("/proc/sys/fs/mqueue/msgsize_max"), "8192\n") == 0);
+    // RLIMIT_MSGQUEUE applies even with CAP_SYS_RESOURCE (we are root).
+    {
+        struct rlimit ol, zl;
+        getrlimit(RLIMIT_MSGQUEUE, &ol);
+        zl = (struct rlimit){0, ol.rlim_max};
+        CHECK(setrlimit(RLIMIT_MSGQUEUE, &zl) == 0);
+        struct mq_attr tiny = {.mq_maxmsg = 1, .mq_msgsize = 1};
+        CHECK(mq_open("/r", O_RDWR | O_CREAT | O_EXCL, 0600, &tiny) == (mqd_t)-1 && errno == EMFILE);
+        CHECK(setrlimit(RLIMIT_MSGQUEUE, &ol) == 0);
+        mqd_t r = mq_open("/r", O_RDWR | O_CREAT | O_EXCL, 0600, &tiny);
+        CHECK(r != (mqd_t)-1 && mq_close(r) == 0 && mq_unlink("/r") == 0);
+    }
     puts("open ok");
 
     // Priority order, FIFO within a priority; sizes.
