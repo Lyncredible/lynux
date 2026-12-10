@@ -71,7 +71,7 @@ time.sleep(1)
 os.write(fd, b"say hi")
 time.sleep(0.5)
 os.write(fd, b"\r")
-if not wait(r"Hello from the mock", 60):
+if not wait(r"Hello\s*from\s*the\s*mock", 60):
     fail("no reply")
 os.write(fd, b"/exit")
 time.sleep(0.5)
