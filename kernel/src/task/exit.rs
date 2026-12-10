@@ -6,6 +6,10 @@ use super::*;
 /// Woken when any vfork child execs or exits.
 pub static VFORK_WAIT: WaitQueue = WaitQueue::new();
 
+/// Woken when a thread exits: an execing thread waits for the group's
+/// other threads to go (Linux de_thread's notify_count).
+pub static GROUP_EXEC_WAIT: WaitQueue = WaitQueue::new();
+
 /// Terminate the whole thread group. `status` is a wait(2) status word.
 pub fn exit_group(status: i32) -> ! {
     let p = current().process.clone();
@@ -71,6 +75,8 @@ pub fn do_exit_thread() -> ! {
         th.retain(|x| x.tid != t.tid);
         th.is_empty()
     };
+    // An execing thread awaits the group's other threads here.
+    GROUP_EXEC_WAIT.wake_all();
     unregister_task(t.tid);
     super::acct::thread_exited(t);
     if last {

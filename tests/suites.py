@@ -42,6 +42,7 @@ def register(test):
     test("altstack", "init=/tests/altstack", ["fits ok", "overflow ok", "TEST PASS altstack"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sysfs-ro", "init=/tests/sysfs", ["TEST PASS sysfs-ro"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("execmt", "init=/tests/execmt", ["execmt ok", "TEST PASS execmt"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pivot", "init=/tests/pivot", ["pivot ok", "dotdot ok", "move ok", "cwd ok", "TEST PASS pivot"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("clock", "init=/tests/clock", ["settime ok", "adjtimex ok", "steps ok", "rtc ok", "TEST PASS clock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("mqueue", "init=/tests/mqueue", ["open ok", "order ok", "block ok", "notify ok", "fs ok", "ns ok", "TEST PASS mqueue"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

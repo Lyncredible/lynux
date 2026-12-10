@@ -662,6 +662,13 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     if t.process.group_exiting.load(Ordering::Relaxed) {
         super::exit::do_exit_thread();
     }
+    // Linux de_thread(): while a group exec is in progress, the other
+    // threads are marked for death — at their next signal check they
+    // exit thread-only, and the group lives on through the execing one.
+    let exec_tid = t.process.exec_task.load(Ordering::Acquire);
+    if exec_tid != 0 && t.tid != exec_tid {
+        super::exit::do_exit_thread();
+    }
     super::ptrace::pending_traps(tf);
     while let Some((mut sig, mut timer, mut fault)) = dequeue(t) {
         if sig == SIGKILL {

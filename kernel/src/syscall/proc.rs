@@ -4,7 +4,7 @@ use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::sync::SpinLock;
-use crate::task::exit::{VFORK_WAIT, exit_group, exit_status, release_vfork};
+use crate::task::exit::{GROUP_EXEC_WAIT, VFORK_WAIT, exit_group, exit_status, release_vfork};
 use crate::task::signal::SigAction;
 use crate::task::wait::{WaitError, wait_event};
 use crate::task::*;
@@ -295,14 +295,20 @@ pub fn sys_execve(
     } else {
         p.clone()
     };
-    exec_commit(tf, img, &exe.unwrap_or(canon), &comm);
+    exec_commit(tf, img, &exe.unwrap_or(canon), &comm)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
 
-fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &str) {
+fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &str) -> KResult<()> {
     let me = current();
-    // Other threads die on exec.
+    // Linux de_thread(): kill the process's other threads and wait for
+    // them to go; the group lives on through the execing thread. A
+    // second exec of the same process fails while the first is under
+    // way, like Linux's -EAGAIN.
+    if me.process.exec_task.load(Ordering::Acquire) != 0 {
+        return Err(EAGAIN);
+    }
     let others: alloc::vec::Vec<_> = me
         .process
         .threads
@@ -311,8 +317,20 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
         .filter(|t| t.tid != me.tid)
         .cloned()
         .collect();
-    for o in others {
-        crate::task::signal::send_thread(&o, crate::task::signal::SIGKILL);
+    if !others.is_empty() {
+        // While the group exec is in progress, their SIGKILL is a
+        // thread-only death (handle_signals checks exec_task).
+        let p = me.process.clone();
+        let tid = me.tid;
+        p.exec_task.store(tid, Ordering::Release);
+        for o in others {
+            crate::task::signal::send_thread(&o, crate::task::signal::SIGKILL);
+        }
+        let _ = wait_event(&[&GROUP_EXEC_WAIT], None, false, || {
+            let th = p.threads.lock();
+            (th.len() == 1 && th[0].tid == tid).then_some(())
+        });
+        p.exec_task.store(0, Ordering::Release);
     }
     crate::mm::vm::activate(&img.mm);
     let old_files = {
@@ -357,6 +375,7 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     let mut f = switch::FpuState::new();
     f.restore();
     let _ = &mut f;
+    Ok(())
 }
 
 pub fn sys_exit(code: i32) -> KResult<u64> {
