@@ -3,13 +3,13 @@ use crate::sync::SpinLock;
 use crate::{phys_to_virt, pvh};
 
 pub const PAGE_SIZE: usize = 4096;
-/// Only RAM below this address is managed (covered by the boot HHDM).
-const MAX_PHYS: u64 = 4 << 30;
 
 struct FrameAlloc {
     bitmap: &'static mut [u64],
     refcnt: &'static mut [u16],
     nframes: usize,
+    /// RAM frames (nframes less holes): the total memory reported.
+    ram: usize,
     next: usize,
     free: usize,
 }
@@ -22,12 +22,15 @@ fn align_up(x: u64, a: u64) -> u64 {
 
 /// `reserved`: physical ranges (start, end) that must not be handed out.
 pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
-    let top = mm
+    let ram_top = mm
         .iter()
         .filter(|e| e.ty == pvh::MEM_RAM)
-        .map(|e| (e.addr + e.size).min(MAX_PHYS))
+        .map(|e| e.addr + e.size)
         .max()
         .unwrap_or(0);
+    // Only RAM the HHDM covers is managed.
+    let max_phys = super::paging::extend_hhdm(ram_top);
+    let top = ram_top.min(max_phys);
     let nframes = (top / PAGE_SIZE as u64) as usize;
     let words = nframes.div_ceil(64);
     let meta_bytes = align_up((words * 8 + nframes * 2) as u64, PAGE_SIZE as u64);
@@ -36,7 +39,7 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
     let mut meta = None;
     'outer: for e in mm.iter().filter(|e| e.ty == pvh::MEM_RAM) {
         let mut s = align_up(e.addr.max(1 << 20), PAGE_SIZE as u64);
-        let end = (e.addr + e.size).min(MAX_PHYS);
+        let end = (e.addr + e.size).min(max_phys);
         while s + meta_bytes <= end {
             if !overlaps(s, s + meta_bytes) {
                 meta = Some(s);
@@ -56,16 +59,18 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
         bitmap,
         refcnt,
         nframes,
+        ram: 0,
         next: 0,
         free: 0,
     };
     for e in mm.iter().filter(|e| e.ty == pvh::MEM_RAM) {
         let s = align_up(e.addr, PAGE_SIZE as u64) / PAGE_SIZE as u64;
-        let end = (e.addr + e.size).min(MAX_PHYS) / PAGE_SIZE as u64;
+        let end = (e.addr + e.size).min(max_phys) / PAGE_SIZE as u64;
         for f in s..end {
             fa.set_free(f as usize);
         }
     }
+    fa.ram = fa.free;
     let mut reserve = |s: u64, e: u64| {
         for f in s / PAGE_SIZE as u64..align_up(e, PAGE_SIZE as u64) / PAGE_SIZE as u64 {
             if (f as usize) < nframes {
@@ -210,5 +215,5 @@ pub fn free_range(s: u64, e: u64) {
 pub fn stats() -> (usize, usize) {
     let g = FA.lock();
     let fa = g.as_ref().unwrap();
-    (fa.free, fa.nframes)
+    (fa.free, fa.ram)
 }

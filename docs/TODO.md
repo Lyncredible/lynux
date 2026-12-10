@@ -52,3 +52,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 36 | [Setting the clock, RTC](tasks/36-clock.md) | [x] |
 | 37 | [OpenSSH server](tasks/37-sshd.md) | [x] |
 | 38 | [OOM killer](tasks/38-oom.md) | [x] |
+| 42 | [RAM above 4 GiB](tasks/42-highmem.md) | [x] |
