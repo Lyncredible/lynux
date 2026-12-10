@@ -5,8 +5,10 @@ use crate::sync::SpinLock;
 use crate::task::current;
 use crate::task::wait::{WaitError, WaitQueue, wait_event};
 use crate::uaccess;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAKE: i32 = 1;
@@ -20,11 +22,16 @@ const FUTEX_CLOCK_REALTIME: i32 = 256;
 /// Key space for shared futexes: (SHARED, physical address).
 const SHARED: u64 = u64::MAX;
 
-struct Futex {
+/// One waiter, queued in arrival order. A wake dequeues it and sets `woken`,
+/// so each wake reaches exactly one waiter that was queued before it.
+struct Waiter {
+    woken: AtomicBool,
+    bitset: u32,
     wq: WaitQueue,
-    /// Number of tokens handed out by wake (consumed by waiters).
-    wakeups: SpinLock<u32>,
-    waiters: SpinLock<u32>,
+}
+
+struct Futex {
+    queue: SpinLock<VecDeque<Arc<Waiter>>>,
 }
 
 static FUTEXES: SpinLock<BTreeMap<(u64, u64), Arc<Futex>>> = SpinLock::new(BTreeMap::new());
@@ -48,9 +55,7 @@ fn get(k: (u64, u64)) -> Arc<Futex> {
         .entry(k)
         .or_insert_with(|| {
             Arc::new(Futex {
-                wq: WaitQueue::new(),
-                wakeups: SpinLock::new(0),
-                waiters: SpinLock::new(0),
+                queue: SpinLock::new(VecDeque::new()),
             })
         })
         .clone()
@@ -59,72 +64,103 @@ fn get(k: (u64, u64)) -> Arc<Futex> {
 fn gc(k: (u64, u64)) {
     let mut m = FUTEXES.lock();
     if let Some(f) = m.get(&k) {
-        if *f.waiters.lock() == 0 && Arc::strong_count(f) == 1 {
+        if f.queue.lock().is_empty() && Arc::strong_count(f) == 1 {
             m.remove(&k);
         }
     }
 }
 
-fn wake_key(k: (u64, u64), n: u32) -> u32 {
+/// Wake up to `n` waiters whose bitset intersects `bitset`, oldest first.
+fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> u32 {
     let f = match FUTEXES.lock().get(&k) {
         Some(f) => f.clone(),
         None => return 0,
     };
-    let w = *f.waiters.lock();
-    let mut tokens = f.wakeups.lock();
-    let n = n.min(w.saturating_sub(*tokens));
-    *tokens += n;
-    drop(tokens);
-    if n > 0 {
-        f.wq.wake_all();
+    let mut woken = Vec::new();
+    {
+        let mut q = f.queue.lock();
+        let mut i = 0;
+        while i < q.len() && (woken.len() as u32) < n {
+            if q[i].bitset & bitset != 0 {
+                let w = q.remove(i).unwrap();
+                w.woken.store(true, Ordering::Release);
+                woken.push(w);
+            } else {
+                i += 1;
+            }
+        }
     }
-    n
+    for w in &woken {
+        w.wq.wake_all();
+    }
+    drop(f);
+    gc(k);
+    woken.len() as u32
 }
 
 /// Wake from kernel context (clear_child_tid).
 pub fn wake(addr: u64, n: u32) -> u32 {
-    wake_key(key(addr, true), n)
+    wake_key(key(addr, true), n, u32::MAX)
 }
 
-fn wake_sh(addr: u64, n: u32, shared: bool) -> u32 {
-    wake_key(key(addr, shared), n)
-}
-
-fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool) -> KResult<u64> {
+fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool, bitset: u32) -> KResult<u64> {
+    if bitset == 0 {
+        return Err(EINVAL);
+    }
     let k = key(addr, shared);
     let f = get(k);
-    // Check the value after registering as a waiter so no wake is lost.
-    *f.waiters.lock() += 1;
+    let me = Arc::new(Waiter {
+        woken: AtomicBool::new(false),
+        bitset,
+        wq: WaitQueue::new(),
+    });
+    // Queue before checking the value, so a wake after the change finds us.
+    f.queue.lock().push_back(me.clone());
     let cur: KResult<u32> = uaccess::read(addr);
     let r = match cur {
         Err(e) => Err(e),
         Ok(v) if v != val => Err(EAGAIN),
-        Ok(_) => match wait_event(&[&f.wq], deadline, true, || {
-            let mut t = f.wakeups.lock();
-            if *t > 0 {
-                *t -= 1;
-                Some(())
-            } else {
-                None
-            }
+        Ok(_) => match wait_event(&[&me.wq], deadline, true, || {
+            me.woken.load(Ordering::Acquire).then_some(())
         }) {
             Ok(()) => Ok(0),
             Err(WaitError::TimedOut) => Err(ETIMEDOUT),
             Err(WaitError::Interrupted) => Err(EINTR),
         },
     };
-    *f.waiters.lock() -= 1;
-    {
-        // Don't leave tokens for waiters that left.
-        let w = *f.waiters.lock();
-        let mut t = f.wakeups.lock();
-        if *t > w {
-            *t = w;
-        }
-    }
+    // Still queued unless a wake took us; a wake that raced with a timeout
+    // or signal counts (it was spent on us).
+    let queued = {
+        let mut q = f.queue.lock();
+        let before = q.len();
+        q.retain(|w| !Arc::ptr_eq(w, &me));
+        q.len() != before
+    };
     drop(f);
     gc(k);
+    if !queued && me.woken.load(Ordering::Acquire) {
+        return Ok(0);
+    }
     r
+}
+
+/// Atomically apply `f` to the u32 at user address `addr`; the old value.
+fn user_rmw(addr: u64, f: impl Fn(u32) -> u32) -> KResult<u32> {
+    if addr & 3 != 0 {
+        return Err(EINVAL);
+    }
+    let mm = current().mm();
+    // The page stays mapped while the address space lock is held.
+    let mut m = mm.inner.lock();
+    m.prefault(addr, 4, true)?;
+    let a = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
+    let mut old = a.load(Ordering::Relaxed);
+    loop {
+        match a.compare_exchange_weak(old, f(old), Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return Ok(old),
+            Err(v) => old = v,
+        }
+    }
 }
 
 fn timeout(op: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
@@ -150,10 +186,17 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
     let realtime = op & FUTEX_CLOCK_REALTIME != 0;
     let sh = op & FUTEX_PRIVATE_FLAG == 0;
     let cmd = op & 0x7f;
-    let wake = |a: u64, n: u32| wake_sh(a, n, sh);
+    let wake = |a: u64, n: u32| wake_key(key(a, sh), n, u32::MAX);
     match cmd {
-        FUTEX_WAIT | FUTEX_WAIT_BITSET => wait(addr, val, timeout(cmd, utime, realtime)?, sh),
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => Ok(wake(addr, val) as u64),
+        FUTEX_WAIT => wait(addr, val, timeout(cmd, utime, realtime)?, sh, u32::MAX),
+        FUTEX_WAIT_BITSET => wait(addr, val, timeout(cmd, utime, realtime)?, sh, val3),
+        FUTEX_WAKE => Ok(wake(addr, val) as u64),
+        FUTEX_WAKE_BITSET => {
+            if val3 == 0 {
+                return Err(EINVAL);
+            }
+            Ok(wake_key(key(addr, sh), val, val3) as u64)
+        }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             if cmd == FUTEX_CMP_REQUEUE {
                 let cur: u32 = uaccess::read(addr)?;
@@ -174,16 +217,16 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
             if (val3 >> 28) & 8 != 0 {
                 oparg = 1 << oparg;
             }
-            let old: u32 = uaccess::read(addr2)?;
-            let new = match op_ {
+            if op_ > 4 {
+                return Err(ENOSYS);
+            }
+            let old = user_rmw(addr2, |old| match op_ {
                 0 => oparg,
                 1 => old.wrapping_add(oparg),
                 2 => old | oparg,
                 3 => old & !oparg,
-                4 => old ^ oparg,
-                _ => return Err(ENOSYS),
-            };
-            uaccess::write(addr2, new)?;
+                _ => old ^ oparg,
+            })?;
             let mut n = wake(addr, val);
             let c = match cmp {
                 0 => old == cmparg,
