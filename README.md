@@ -17,6 +17,10 @@ Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fspro
 Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` runs a test as root on
 the host's (downloaded) Linux kernel under QEMU/KVM.
 
+Server: `make server-image` builds `build/server.img` (ext4: sshd, git, gcc, python, node/npm and
+Claude Code from the host, your `~/.ssh/*.pub` authorized for `root` and `dev`); `make server` boots
+it with SSH forwarded: `ssh -p 2222 dev@localhost`. Options in `tools/mkserver.sh`.
+
 Disk boot: `tools/qemu.sh KERNEL "" "root=/dev/vda init=/bin/sh" -drive file=disk.img,if=none,id=d0,format=raw -device virtio-blk-pci,drive=d0,disable-modern=on`.
 
 ## Layout

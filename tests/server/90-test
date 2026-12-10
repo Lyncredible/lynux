@@ -1,0 +1,24 @@
+#!/bin/sh
+# Server image check (tests/suites.py "server"): log in over SSH as dev and
+# do development work: node, npm, git; Claude Code if installed.
+fail() { echo "FAIL: $*"; cat /var/log/sshd.log; poweroff; exit 1; }
+ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519 || fail keygen
+cat /root/.ssh/id_ed25519.pub >> /home/dev/.ssh/authorized_keys
+SSH="ssh -i /root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR"
+out=$($SSH dev@127.0.0.1 'echo $(id -un) $HOME $(pwd)' </dev/null) || fail "ssh"
+[ "$out" = "dev /home/dev /home/dev" ] || fail "ssh: $out"
+echo "ssh dev ok"
+out=$($SSH dev@127.0.0.1 'node -e "console.log(6 * 7, require(\"os\").userInfo().username)"' </dev/null)
+[ "$out" = "42 dev" ] || fail "node: $out"
+out=$($SSH dev@127.0.0.1 'npm --version' </dev/null) || fail "npm: $out"
+echo "node ok"
+out=$($SSH dev@127.0.0.1 'mkdir -p proj && cd proj && git init -q && git config user.email dev@lynux && git config user.name dev &&
+  echo hi > f && git add f && git commit -qm init && git log --oneline | wc -l' </dev/null)
+[ "$out" = 1 ] || fail "git: $out"
+echo "git ok"
+if [ -x /usr/local/bin/claude ]; then
+  out=$($SSH dev@127.0.0.1 'claude --version' </dev/null) || fail "claude: $out"
+  echo "claude: $out"
+fi
+echo "TEST PASS server"
+poweroff

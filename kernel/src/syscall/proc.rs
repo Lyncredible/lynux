@@ -284,7 +284,7 @@ pub fn sys_execve(
     } else {
         p.clone()
     };
-    let (node, ipath, argv) = crate::exec::resolve_script(node, shown, argv)?;
+    let (node, ipath, argv, exe) = crate::exec::resolve_script(node, shown, argv)?;
     let img = crate::exec::load(&node, &ipath, &argv, &envp)?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
@@ -292,7 +292,7 @@ pub fn sys_execve(
     } else {
         p.clone()
     };
-    exec_commit(tf, img, &canon, &comm);
+    exec_commit(tf, img, &exe.unwrap_or(canon), &comm);
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }

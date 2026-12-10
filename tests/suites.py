@@ -141,6 +141,11 @@ def register(test):
         check=FSCK + " && [ $(debugfs -R 'ls /bigdir' $IMG 2>/dev/null | grep -o 'new[0-9]*' | wc -l) = 500 ]"
         " && debugfs -R 'ea_get -V /hx user.added' $IMG 2>/dev/null | grep -qx lynux")
 
+    # The server image (tools/mkserver.sh) on ext4: its init, sshd, and
+    # development work over SSH as the dev user.
+    test("server", "root=/dev/vda init=/sbin/lynux-init", ["lynux server ready", "ssh dev ok", "node ok", "git ok", "TEST PASS server"],
+         timeout=180, needs=X,
+         disks=[(2048, "CLAUDE=none HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
          timeout=120, needs=B, boots=2,

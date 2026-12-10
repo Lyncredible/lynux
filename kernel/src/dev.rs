@@ -22,6 +22,11 @@ impl Node for Simple {
     fn is_stream(&self) -> bool {
         true
     }
+    /// lseek succeeds and stays at 0 (Linux null_lseek/noop_llseek), so
+    /// appending to /dev/null works.
+    fn seek(&self, _off: i64, _whence: u32) -> Option<KResult<u64>> {
+        Some(Ok(0))
+    }
     fn read_at(&self, _off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         match self.rdev {
             0x103 => Ok(0),

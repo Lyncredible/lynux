@@ -2,7 +2,7 @@ KERNEL := target/x86_64-unknown-none/release/lynux
 INITRD ?=
 CMDLINE ?=
 
-.PHONY: test-live build run test lint clean
+.PHONY: test-live build run test lint clean server-image server
 
 build:
 	cargo build --release
@@ -19,6 +19,15 @@ test: build
 test-live: build
 	tests/build.sh
 	python3 tests/run.py --live $(if $(K),-k $(K))
+
+# A bootable server image (sshd, node, Claude Code) and booting it with
+# SSH on localhost:2222 (tools/mkserver.sh, tools/server.sh).
+server-image: build
+	tests/build.sh
+	tools/mkserver.sh build/server.img
+
+server: build
+	tools/server.sh build/server.img
 
 lint:
 	cargo fmt --check
