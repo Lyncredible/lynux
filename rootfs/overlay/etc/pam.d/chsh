@@ -1,0 +1,18 @@
+#
+# The PAM configuration file for the `chsh' service (Debian/Ubuntu layout).
+#
+# Mirrors the stock config's shell and root checks:
+#   - pam_shells: the user's current shell must be listed in /etc/shells.
+#   - pam_rootok: root needs no password.
+#
+# Deviation from a stock system: there is no password infrastructure in the
+# image (no /etc/shadow, no common-auth), so instead of pam_unix a plain
+# pam_permit stands in for it. `chsh' still needs root to rewrite
+# /etc/passwd; that comes from the setuid bit on the binary (the kernel
+# raises the effective id on exec), not from PAM. A stock system would use
+# @include common-auth / common-account / common-session here.
+auth       required    pam_shells.so
+auth       sufficient  pam_rootok.so
+auth       required    pam_permit.so
+account    required    pam_permit.so
+session    required    pam_permit.so
