@@ -672,6 +672,12 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     super::ptrace::pending_traps(tf);
     while let Some((mut sig, mut timer, mut fault)) = dequeue(t) {
         if sig == SIGKILL {
+            // de_thread(): a sibling already inside this loop must still
+            // die thread-only — the execing thread waits for the last one.
+            let et = t.process.exec_task.load(Ordering::Acquire);
+            if et != 0 && t.tid != et {
+                super::exit::do_exit_thread();
+            }
             super::exit::exit_group(sig as i32);
         }
         if super::ptrace::is_traced() {
@@ -685,6 +691,11 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 continue;
             }
             if sig == SIGKILL {
+                // Same de_thread() re-check as above, post-ptrace-stop.
+                let et = t.process.exec_task.load(Ordering::Acquire);
+                if et != 0 && t.tid != et {
+                    super::exit::do_exit_thread();
+                }
                 super::exit::exit_group(sig as i32);
             }
             let mut i = t.inner.lock();
