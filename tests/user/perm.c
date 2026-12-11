@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/capability.h>
+#include <sys/auxv.h>
 #include <sys/fsuid.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -450,6 +451,103 @@ static int after_exec(const char *want) {
     return cap_eff == b && cap_prm == b ? 0 : 22;
 }
 
+// Re-exec'd after a set-id exec: report the ids and AT_SECURE.
+static int su_after_exec(const char *want) {
+    uid_t r, e, sv;
+    gid_t gr, ge, gs;
+    if (getresuid(&r, &e, &sv) || getresgid(&gr, &ge, &gs)) return 20;
+    int secure = getauxval(AT_SECURE) == 1;
+    if (!strcmp(want, "uid")) {
+        // setuid only: euid/suid/fsuid come from the file, the real id and
+        // the gids stay.
+        return r == 1000 && e == 0 && sv == 0 && gr == 1000 && ge == 1000 && gs == 1000
+                       && setfsuid(-1) == 0 && setfsgid(-1) == 1000 && secure
+               ? 0
+               : 21;
+    }
+    if (!strcmp(want, "gid")) {
+        // setgid only (with group execute): egid/saved/fs come from the file.
+        return r == 1000 && e == 1000 && sv == 1000 && gr == 1000 && ge == 0 && gs == 0
+                       && setfsuid(-1) == 1000 && setfsgid(-1) == 0 && secure
+               ? 0
+               : 22;
+    }
+    if (!strcmp(want, "both")) {
+        return r == 1000 && e == 0 && sv == 0 && gr == 1000 && ge == 0 && gs == 0
+                       && setfsuid(-1) == 0 && setfsgid(-1) == 0 && secure
+               ? 0
+               : 23;
+    }
+    // plain, nnp and script: no elevation, not a secure exec.
+    if (r != 1000 || e != 1000 || sv != 1000 || gr != 1000 || ge != 1000 || gs != 1000 ||
+        secure)
+        return 24;
+    return 0;
+}
+
+// setuid/setgid on exec: the final image's bits decide (a script's own bits
+// are ignored -- Linux re-execs the interpreter), NO_NEW_PRIVS suppresses the
+// elevation, and the raised ids show up in getresuid/getresgid and AT_SECURE.
+static void setid_checks(void) {
+    // Root-owned copies of ourselves at various modes (the initrd makes
+    // everything uid 0; root's chmod keeps the set-id bits).
+    char exe[128];
+    ssize_t l = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    CHECK(l > 0 && (size_t)l < sizeof exe - 1);
+    exe[l] = 0;
+    static const char *names[] = {"/tmp/pm/su", "/tmp/pm/sg", "/tmp/pm/both", "/tmp/pm/plain"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int in = open(exe, O_RDONLY);
+        CHECK(in >= 0);
+        int out = open(names[i], O_CREAT | O_WRONLY | O_TRUNC, 0711);
+        CHECK(out >= 0);
+        char buf[1 << 16];
+        ssize_t n;
+        while ((n = read(in, buf, sizeof buf)) > 0) CHECK(write(out, buf, (size_t)n) == n);
+        CHECK(n == 0);
+        close(in);
+        close(out);
+    }
+    CHECK(chmod("/tmp/pm/su", 04711) == 0);
+    CHECK(chmod("/tmp/pm/sg", 02711) == 0);
+    CHECK(chmod("/tmp/pm/both", 06711) == 0);
+    // A script carrying the setuid bit: ignored, like Linux. The interpreter
+    // reads it unprivileged, so it stays world-readable.
+    int fd = open("/tmp/pm/script", O_CREAT | O_WRONLY | O_TRUNC, 0711);
+    CHECK(fd >= 0);
+    static const char script[] = "#!/bin/sh\nexec /tmp/pm/plain --su script\n";
+    CHECK(write(fd, script, sizeof script - 1) == (ssize_t)(sizeof script - 1));
+    close(fd);
+    CHECK(chmod("/tmp/pm/script", 04755) == 0);
+
+    struct {
+        const char *prog;
+        const char *want;
+        int nnp;
+    } cases[] = {
+        {"/tmp/pm/su", "uid", 0},
+        {"/tmp/pm/sg", "gid", 0},
+        {"/tmp/pm/both", "both", 0},
+        {"/tmp/pm/plain", "plain", 0},
+        {"/tmp/pm/su", "nnp", 1},
+        {"/tmp/pm/script", "script", 0},
+    };
+    int ws;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        pid_t k = fork();
+        CHECK(k >= 0);
+        if (k == 0) {
+            if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+            if (cases[i].nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(3);
+            execl(cases[i].prog, "perm", "--su", cases[i].want, (char *)NULL);
+            _exit(4);
+        }
+        CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws));
+        if (WEXITSTATUS(ws)) printf("setid %s child %d\n", cases[i].want, WEXITSTATUS(ws));
+        CHECK(WEXITSTATUS(ws) == 0);
+    }
+}
+
 // Unprivileged run on a Linux host: the same rules against root-owned
 // system files (the root fixtures need privilege).
 static void host_checks(void) {
@@ -517,6 +615,7 @@ static void host_checks(void) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--caps")) return after_exec(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--su")) return su_after_exec(argv[2]);
     cap_common();
     if (geteuid() != 0) {
         host_checks();
@@ -581,6 +680,7 @@ int main(int argc, char **argv) {
     if (WEXITSTATUS(ws)) printf("child exit %d\n", WEXITSTATUS(ws));
     CHECK(WEXITSTATUS(ws) == 0);
     cap_root();
+    setid_checks();
     if (fails == 0) printf("TEST PASS perm\n");
     return fails != 0;
 }

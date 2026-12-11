@@ -288,14 +288,68 @@ pub fn sys_execve(
         p.clone()
     };
     let (node, ipath, argv, exe) = crate::exec::resolve_script(node, shown, argv)?;
-    let img = crate::exec::load(&node, &ipath, &argv, &envp)?;
+    // setuid/setgid on exec (Linux bprm_fill_uid + cap_bprm_creds_from_file):
+    // the final image's bits decide -- a script's own bits are ignored
+    // because Linux re-execs the interpreter. NO_NEW_PRIVS suppresses the
+    // elevation and, like Linux's downgrade, pulls any ids above the real
+    // ones back down. A post-elevation mismatch of euid/egid with uid/gid
+    // marks the exec secure (AT_SECURE=1). The cred is fixed before the
+    // image is loaded so the auxv sees it; on failure the old ids are
+    // restored.
+    let st = node.stat();
+    let mode = st.mode;
+    // Linux ignores the set-id bits when the file's owner ids have no
+    // mapping in the caller's namespace (bprm_fill_uid); the init ns
+    // maps everything. Resolved before the cred lock (ns lock first).
+    let setuid_ok = mode & crate::fs::perm::S_ISUID != 0
+        && crate::userns::current().up(st.uid, false).is_some();
+    let setgid_ok = mode & (crate::fs::perm::S_ISGID | 0o010) == (crate::fs::perm::S_ISGID | 0o010)
+        && crate::userns::current().up(st.gid, true).is_some();
+    let mut secure = false;
+    let mut saved: Option<(u32, u32)> = None;
+    {
+        let mut c = current().process.cred.lock();
+        if setuid_ok || setgid_ok || c.euid != c.uid || c.egid != c.gid {
+            saved = Some((c.euid, c.egid));
+            if !c.no_new_privs {
+                if setuid_ok {
+                    c.euid = st.uid;
+                }
+                // Linux raises egid only with the setgid bit and the group
+                // execute bit together.
+                if setgid_ok {
+                    c.egid = st.gid;
+                }
+            }
+            secure = c.euid != c.uid || c.egid != c.gid;
+            if c.no_new_privs {
+                (c.euid, c.egid) = (c.uid, c.gid);
+            }
+        }
+    }
+    let img = match crate::exec::load(&node, &ipath, &argv, &envp, secure) {
+        Ok(img) => img,
+        Err(e) => {
+            if let Some((eu, gi)) = saved {
+                let mut c = current().process.cred.lock();
+                (c.euid, c.egid) = (eu, gi);
+            }
+            return Err(e);
+        }
+    };
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
     } else {
         p.clone()
     };
-    exec_commit(tf, img, &exe.unwrap_or(canon), &comm)?;
+    if let Err(e) = exec_commit(tf, img, &exe.unwrap_or(canon), &comm) {
+        if let Some((eu, gi)) = saved {
+            let mut c = current().process.cred.lock();
+            (c.euid, c.egid) = (eu, gi);
+        }
+        return Err(e);
+    }
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
@@ -352,8 +406,14 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
-    // A new image is dumpable again (set-id binaries aren't honored).
-    me.process.dumpable.store(true, Ordering::Relaxed);
+    // Linux: dumpable clears when the ids don't match after exec (set-id
+    // elevation, or a mismatch the process carried in; suid_dumpable
+    // defaults to 0), else the new image is dumpable again.
+    let dumpable = {
+        let c = me.process.cred.lock();
+        c.euid == c.uid && c.egid == c.gid
+    };
+    me.process.dumpable.store(dumpable, Ordering::Relaxed);
     crate::task::cred::exec(&me.process);
     {
         let mut s = me.process.sig.lock();

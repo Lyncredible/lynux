@@ -213,8 +213,15 @@ fn cpuid_edx1() -> u64 {
     edx as u64
 }
 
-/// Build a new address space for `node` (already resolved; `path` for AT_EXECFN).
-pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) -> KResult<Image> {
+/// Build a new address space for `node` (already resolved; `path` for AT_EXECFN;
+/// `secure` marks a set-id/privilege-raising exec for AT_SECURE).
+pub fn load(
+    node: &Arc<dyn Node>,
+    path: &str,
+    argv: &[String],
+    envp: &[String],
+    secure: bool,
+) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
     }
@@ -296,7 +303,7 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
         (AT_EUID, crate::userns::munge(cred.euid, false) as u64),
         (AT_GID, crate::userns::munge(cred.gid, true) as u64),
         (AT_EGID, crate::userns::munge(cred.egid, true) as u64),
-        (AT_SECURE, 0),
+        (AT_SECURE, secure as u64),
         (AT_RANDOM, str_base + rand_off),
         (AT_HWCAP, cpuid_edx1()),
         (AT_HWCAP2, 0),
