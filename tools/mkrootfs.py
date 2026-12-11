@@ -85,6 +85,10 @@ def add(p):
         return
     if stat.S_ISDIR(st.st_mode):
         os.makedirs(d, exist_ok=True)
+        # makedirs would leave the umask's mode on the directory; carry the
+        # source's instead, or system trees land group-writable in the image
+        # (zsh's compaudit then strips them from fpath, breaking completions).
+        os.chmod(d, stat.S_IMODE(st.st_mode))
         return
     if not stat.S_ISREG(st.st_mode):
         return
@@ -170,7 +174,10 @@ def main():
     for ov in overlays:
         for dirpath, dirnames, filenames in os.walk(ov):
             rel = os.path.relpath(dirpath, ov)
-            os.makedirs(os.path.dirname(dest(os.path.join("/", rel, "x"))), exist_ok=True)
+            d = dest(os.path.join("/", rel))
+            os.makedirs(d, exist_ok=True)
+            # As in add(): carry the source directory's mode, not the umask's.
+            os.chmod(d, stat.S_IMODE(os.stat(dirpath).st_mode))
             for f in filenames:
                 s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
                 if os.path.lexists(d):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """mkrootfs must never write through symlinks into the host."""
-import os, subprocess, sys, tempfile
+import os, stat, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,4 +47,25 @@ with tempfile.TemporaryDirectory() as t:
     os.symlink("b", os.path.join(d, "l"))
     k2 = fp(d)
     assert len({k0, k1, k2}) == 3, "fingerprint ignores mode or link target"
+
+# Source directory modes carry into the image, whatever the builder's umask
+# is: group-writable system trees make zsh's compaudit strip them from fpath.
+with tempfile.TemporaryDirectory() as t:
+    host = os.path.join(t, "host")
+    top = os.path.join(host, "tree")
+    sub = os.path.join(top, "sub")
+    os.makedirs(sub)
+    os.chmod(top, 0o750)
+    os.chmod(sub, 0o1777)
+    open(os.path.join(sub, "f"), "w").write("x")
+    man = os.path.join(t, "manifest")
+    open(man, "w").write("tree:%s/tree\n" % host)
+    out = os.path.join(t, "out")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/mkrootfs.py"), man, out],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    o = os.path.join(out, host.lstrip("/"), "tree")
+    assert stat.S_IMODE(os.stat(o).st_mode) == 0o750, oct(os.stat(o).st_mode)
+    assert stat.S_IMODE(os.stat(os.path.join(o, "sub")).st_mode) == 0o1777, \
+        oct(os.stat(os.path.join(o, "sub")).st_mode)
 print("mkrootfs ok")
