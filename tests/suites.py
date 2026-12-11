@@ -78,6 +78,9 @@ def register(test):
              ("git:main ?1", "echo Z-$((40+2))\r"),
              ("Z-42", "exit\r"),
          ])
+    # chsh (image side of the login-shell goal): binary + PAM stack + setuid bit.
+    test("chsh", "init=/bin/sh -- /tests/chsh.sh", ["TEST PASS chsh"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Stop condition (live): the user's dotfiles under zsh (antigen, oh-my-zsh, powerlevel10k + gitstatusd).
     test("dotfiles", "init=/bin/sh -- /tests/dotfiles.sh", ["install done", "DOTFILES-42", "master"],
          initrd="build/rootfs-base.cpio", timeout=400, live=True, script=[
