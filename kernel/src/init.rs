@@ -186,7 +186,9 @@ pub fn start(cmdline: &str) {
     assert_eq!(tid, 1);
     let (node, ipath, argv, exe) =
         crate::exec::resolve_script(node, init.clone(), argv).expect("init script");
-    let img = match crate::exec::load(&node, &ipath, &argv, &env) {
+    // PID 1 is spawned with the kernel's (root) credentials; set-id bits on
+    // the init binary are not honored, so no secure exec.
+    let img = match crate::exec::load(&node, &ipath, &argv, &env, false) {
         Ok(i) => i,
         Err(e) => {
             kprintln!("failed to load init {}: {:?}", init, e);
