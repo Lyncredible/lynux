@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
+#include <sys/epoll.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s errno=%d\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -19,6 +23,12 @@ static void invalid(int fd) {
     ERR(fsync(fd), EBADF);
     ERR(fdatasync(fd), EBADF);
     ERR(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE), EBADF);
+}
+
+static void unsupported(int fd) {
+    CHECK(fd >= 0);
+    ERR(fsync(fd), EINVAL);
+    ERR(fdatasync(fd), EINVAL);
 }
 
 int main(void) {
@@ -52,7 +62,14 @@ int main(void) {
     CHECK(posix_fadvise(p[1], 0, -1, 99) == ESPIPE);
     CHECK(posix_fadvise(s, 0, 0, POSIX_FADV_NORMAL) == 0);
     CHECK(!syncfs(p[0]) && !syncfs(s));
-    ERR(fsync(p[0]), EINVAL);
-    ERR(fdatasync(s), EINVAL);
+    unsupported(p[0]);
+    unsupported(s);
+    CHECK(mknod("null", S_IFCHR | 0600, makedev(1, 3)) == 0);
+    unsupported(open("null", O_RDWR));
+    unsupported(STDOUT_FILENO);
+    unsupported(eventfd(0, 0));
+    unsupported(epoll_create1(0));
+    unsupported(open("/proc/self/status", O_RDONLY));
+    CHECK(!fsync(f) && !fdatasync(f) && !fsync(dir));
     puts("TEST PASS fileadvice");
 }

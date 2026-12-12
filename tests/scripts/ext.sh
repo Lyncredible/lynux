@@ -8,7 +8,7 @@ case $mode in
 basic)
   mount -t "$ty" /dev/vda /mnt
   if [ "${BOOT:-1}" = 1 ]; then
-    /tests/fstest /mnt
+    /tests/fstest /mnt /dev/vda
     /tests/xattr /mnt
     mkdir /mnt/persist
     seq 1 100000 > /mnt/persist/big

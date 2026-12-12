@@ -19,3 +19,14 @@ Their second boot and host e2fsck checks cover persistence and consistency.
 
 Run `python3 tests/run.py -k fileadvice` after building the test image.
 Compare with `tools/linux-ref.sh build/user/bin/fileadvice build/rootfs-base.cpio`.
+
+## Node-specific fsync support
+
+The reference kernel returned EINVAL for fsync and fdatasync on a
+character device with major 1 and minor 3 (/dev/null), the console,
+eventfd, epoll and /proc/self/status. The expanded fileadvice test
+failed on Lynux at 69fafd9. Unsupported node types now default to EINVAL.
+Ordinary tmpfs files and directories succeed without disk I/O. The ext
+implementation flushes inode state and metadata. Block device descriptors
+flush the underlying disk, including when opened read-only. The basic
+ext guest tests exercise this path on /dev/vda.

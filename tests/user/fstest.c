@@ -1,5 +1,5 @@
 // Filesystem semantics test, run on a directory (tmpfs or a mounted ext2/3).
-// Usage: fstest DIR
+// Usage: fstest DIR [BLOCK_DEVICE]
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -268,6 +268,12 @@ int main(int argc, char **argv) {
     t_unlinked_open(d, ext);
     t_mmap(d);
     t_concurrent(d);
+    if (argc > 2) {
+        int disk = open(argv[2], O_RDONLY);
+        CHECK(disk >= 0);
+        CHECK(fsync(disk) == 0 && fdatasync(disk) == 0);
+        close(disk);
+    }
     printf("TEST PASS fstest %s\n", ext ? "ext" : "other");
     return 0;
 }

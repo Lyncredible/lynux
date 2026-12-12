@@ -184,7 +184,7 @@ pub trait Node: Send + Sync {
     fn map_shared_writable(&self) {}
     /// Write cached data and metadata to stable storage (fsync/msync).
     fn fsync(&self) -> KResult<()> {
-        Ok(())
+        Err(EINVAL)
     }
     /// Flush the filesystem containing this node.
     fn syncfs(&self) -> KResult<()> {
