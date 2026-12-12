@@ -1,6 +1,6 @@
 # Lynux roadmap
 
-Goal: unmodified distro `zsh` runs the [dotfiles](https://github.com/Lyncredible/dotfiles)
+Goal: Linux ABI parity and no open pull requests. The development server runs unmodified distro `zsh` with the [dotfiles](https://github.com/Lyncredible/dotfiles)
 (including `git clone` over HTTPS) on Lynux under QEMU/KVM.
 
 Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`.
@@ -69,5 +69,5 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 
 | # | Task | Status |
 |---|------|--------|
-| 47 | [Set-ID exec and chsh](tasks/47-setid.md) | [~] |
+| 47 | [Set-ID exec and chsh](tasks/47-setid.md) | [x] |
 | 48 | [Linux ABI comparison](tasks/48-abi.md) | [~] |
