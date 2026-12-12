@@ -1,7 +1,7 @@
-//! Extended attribute syscalls (setxattr .. fremovexattr, 188-199).
-use super::fs::{AT_FDCWD, file, lookup_at};
+//! Extended attribute syscalls (setxattr .. fremovexattr, 188-199, and the *at family, 463-466).
+use super::fs::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, file, lookup_at};
 use crate::errno::*;
-use crate::fs::{Kind, Node};
+use crate::fs::{Kind, Node, perm};
 use crate::uaccess;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -14,6 +14,7 @@ const SIZE_MAX: usize = 65536;
 pub enum Target {
     Path(u64, bool),
     Fd(i32),
+    At(i32, u64, u32),
 }
 
 fn node(t: Target) -> KResult<Arc<dyn Node>> {
@@ -23,13 +24,32 @@ fn node(t: Target) -> KResult<Arc<dyn Node>> {
 /// The node and, for a path, the entry it was reached through (inotify).
 fn node_path(t: Target) -> KResult<(Arc<dyn Node>, super::fs::Via)> {
     match t {
-        Target::Path(p, follow) => {
+        Target::Path(p, follow) => node_path(Target::At(
+            AT_FDCWD,
+            p,
+            if follow { 0 } else { AT_SYMLINK_NOFOLLOW },
+        )),
+        Target::At(fd, p, flags) => {
+            let empty = flags & AT_EMPTY_PATH != 0;
+            if empty && p == 0 {
+                return node_path(Target::Fd(fd));
+            }
             let s = uaccess::read_cstr(p, 4096)?;
-            let r = lookup_at(AT_FDCWD, &s, follow)?;
+            if s.is_empty() {
+                return if empty {
+                    node_path(Target::Fd(fd))
+                } else {
+                    Err(ENOENT)
+                };
+            }
+            let r = lookup_at(fd, &s, flags & AT_SYMLINK_NOFOLLOW == 0)?;
             Ok((r.node.clone(), super::fs::Via::Entry(r)))
         }
         Target::Fd(fd) => {
             let f = file(fd)?;
+            if f.flags() & crate::fd::O_PATH != 0 {
+                return Err(EBADF);
+            }
             Ok((f.node.clone(), super::fs::Via::Fd(f)))
         }
     }
@@ -52,6 +72,32 @@ fn name(p: u64) -> KResult<String> {
     Ok(n)
 }
 
+fn trusted_visible() -> bool {
+    crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN)
+}
+
+/// Linux hides trusted attributes from unprivileged readers. The user
+/// namespace of attributes is limited to ordinary files and directories.
+fn check_access(node: &dyn Node, name: &str, mask: u32) -> KResult<()> {
+    let writing = mask == perm::MAY_WRITE;
+    if name.starts_with("trusted.") && !trusted_visible() {
+        return Err(if writing { EPERM } else { ENODATA });
+    }
+    if !name.starts_with("user.") {
+        return Ok(());
+    }
+    match node.kind() {
+        Kind::File => (),
+        Kind::Dir => {
+            if writing && node.stat().mode & perm::S_ISVTX != 0 {
+                perm::owner(node)?;
+            }
+        }
+        _ => return Err(if writing { EPERM } else { ENODATA }),
+    }
+    perm::check(node, mask)
+}
+
 pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KResult<u64> {
     if flags & !3 != 0 {
         return Err(EINVAL);
@@ -63,10 +109,8 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
     let mut v = alloc::vec![0u8; size as usize];
     uaccess::read_bytes(value, &mut v)?;
     let (node, r) = node_path(t)?;
-    // user.* only on regular files and directories (as Linux).
-    if n.starts_with("user.") && !matches!(node.kind(), Kind::File | Kind::Dir) {
-        return Err(EPERM);
-    }
+    super::fs::deny_ro_via(&node, &r)?;
+    check_access(&*node, &n, perm::MAY_WRITE)?;
     node.xattr_set(&n, &v, flags)?;
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
@@ -74,7 +118,9 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
 
 pub fn sys_getxattr(t: Target, n: u64, value: u64, size: u64) -> KResult<u64> {
     let n = name(n)?;
-    let v = node(t)?.xattr_get(&n)?;
+    let node = node(t)?;
+    check_access(&*node, &n, perm::MAY_READ)?;
+    let v = node.xattr_get(&n)?;
     if size != 0 {
         if (size as usize) < v.len() {
             return Err(ERANGE);
@@ -91,7 +137,11 @@ pub fn sys_listxattr(t: Target, list: u64, size: u64) -> KResult<u64> {
         Err(e) => return Err(e),
     };
     let mut b = Vec::new();
+    let trusted = trusted_visible();
     for n in names {
+        if !trusted && n.starts_with("trusted.") {
+            continue;
+        }
         b.extend_from_slice(n.as_bytes());
         b.push(0);
     }
@@ -107,7 +157,53 @@ pub fn sys_listxattr(t: Target, list: u64, size: u64) -> KResult<u64> {
 pub fn sys_removexattr(t: Target, n: u64) -> KResult<u64> {
     let n = name(n)?;
     let (node, r) = node_path(t)?;
+    super::fs::deny_ro_via(&node, &r)?;
+    check_access(&*node, &n, perm::MAY_WRITE)?;
     node.xattr_remove(&n)?;
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
+}
+
+/// Native struct xattr_args has a 64-bit pointer and two 32-bit fields.
+/// As with copy_struct_from_user, only zero-filled extensions are valid.
+fn xattr_args(addr: u64, size: u64) -> KResult<(u64, u64, u32)> {
+    if size < 16 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    let bytes = uaccess::read_vec(addr, size as usize)?;
+    if bytes[16..].iter().any(|&v| v != 0) {
+        return Err(E2BIG);
+    }
+    Ok((
+        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as u64,
+        u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+    ))
+}
+
+pub fn sys_xattrat(nr: u64, a: [u64; 6]) -> KResult<u64> {
+    let flags = a[2] as u32;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(EINVAL);
+    }
+    let target = Target::At(a[0] as i32, a[1], flags);
+    match nr {
+        463 => {
+            let (value, size, opts) = xattr_args(a[4], a[5])?;
+            sys_setxattr(target, a[3], value, size, opts)
+        }
+        464 => {
+            let (value, size, opts) = xattr_args(a[4], a[5])?;
+            if opts != 0 {
+                return Err(EINVAL);
+            }
+            sys_getxattr(target, a[3], value, size)
+        }
+        465 => sys_listxattr(target, a[3], a[4]),
+        466 => sys_removexattr(target, a[3]),
+        _ => Err(ENOSYS),
+    }
 }

@@ -221,6 +221,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
         26 | 162 | 306 => mount::sys_sync(), // msync, sync, syncfs
         // xattrs (not stored yet): no attributes exist, setting is unsupported.
+        463..=466 => xattr::sys_xattrat(nr, a),
         188..=199 => {
             use xattr::Target::*;
             let t = match nr {

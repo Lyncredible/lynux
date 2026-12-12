@@ -88,7 +88,7 @@ fn deny_ro(p: &str) -> KResult<()> {
 
 /// deny_ro for a node reached via `v`; device, FIFO and socket nodes stay
 /// usable, as on Linux.
-fn deny_ro_via(n: &Arc<dyn Node>, v: &Via) -> KResult<()> {
+pub(super) fn deny_ro_via(n: &Arc<dyn Node>, v: &Via) -> KResult<()> {
     if !matches!(n.kind(), Kind::File | Kind::Dir | Kind::Symlink) {
         return Ok(());
     }
