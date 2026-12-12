@@ -54,6 +54,15 @@ def deps(p):
     return res
 
 
+def directory_mode(path, mode):
+    mode = stat.S_IMODE(mode)
+    # Some build hosts allow a shared group to install zsh completions.
+    # Guest system completions are root-managed and must pass compaudit.
+    if path == "/usr/share/zsh" or path.startswith("/usr/share/zsh/"):
+        mode &= ~0o022
+    return mode
+
+
 def add(p):
     p = os.path.normpath(p)
     if p in done:
@@ -88,7 +97,7 @@ def add(p):
         # makedirs would leave the umask's mode on the directory; carry the
         # source's instead, or system trees land group-writable in the image
         # (zsh's compaudit then strips them from fpath, breaking completions).
-        os.chmod(d, stat.S_IMODE(st.st_mode))
+        os.chmod(d, directory_mode(p, st.st_mode))
         return
     if not stat.S_ISREG(st.st_mode):
         return
@@ -177,7 +186,7 @@ def main():
             d = dest(os.path.join("/", rel))
             os.makedirs(d, exist_ok=True)
             # As in add(): carry the source directory's mode, not the umask's.
-            os.chmod(d, stat.S_IMODE(os.stat(dirpath).st_mode))
+            os.chmod(d, directory_mode(os.path.join("/", rel), os.stat(dirpath).st_mode))
             for f in filenames:
                 s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
                 if os.path.lexists(d):

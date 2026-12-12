@@ -68,4 +68,19 @@ with tempfile.TemporaryDirectory() as t:
     assert stat.S_IMODE(os.stat(o).st_mode) == 0o750, oct(os.stat(o).st_mode)
     assert stat.S_IMODE(os.stat(os.path.join(o, "sub")).st_mode) == 0o1777, \
         oct(os.stat(os.path.join(o, "sub")).st_mode)
+# GitHub runners can have writable vendor completion directories.
+with tempfile.TemporaryDirectory() as t:
+    ov = os.path.join(t, "overlay")
+    man = os.path.join(t, "manifest")
+    open(man, "w").close()
+    out = os.path.join(t, "out")
+    paths = ["usr/share/zsh", "usr/share/zsh/vendor-completions", "usr/share/zsh-other"]
+    for path in paths:
+        d = os.path.join(ov, path)
+        os.makedirs(d)
+        os.chmod(d, 0o777)
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools/mkrootfs.py"), man, out, ov], check=True)
+    for path, expected in zip(paths, [0o755, 0o755, 0o777]):
+        assert stat.S_IMODE(os.stat(os.path.join(out, path)).st_mode) == expected
+        assert stat.S_IMODE(os.stat(os.path.join(ov, path)).st_mode) == 0o777
 print("mkrootfs ok")
