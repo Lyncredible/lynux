@@ -54,6 +54,15 @@ def deps(p):
     return res
 
 
+def directory_mode(path, mode):
+    mode = stat.S_IMODE(mode)
+    # Some build hosts allow a shared group to install zsh completions.
+    # Guest system completions are root-managed and must pass compaudit.
+    if path == "/usr/share/zsh" or path.startswith("/usr/share/zsh/"):
+        mode &= ~0o022
+    return mode
+
+
 def add(p):
     p = os.path.normpath(p)
     if p in done:
@@ -85,6 +94,10 @@ def add(p):
         return
     if stat.S_ISDIR(st.st_mode):
         os.makedirs(d, exist_ok=True)
+        # makedirs would leave the umask's mode on the directory; carry the
+        # source's instead, or system trees land group-writable in the image
+        # (zsh's compaudit then strips them from fpath, breaking completions).
+        os.chmod(d, directory_mode(p, st.st_mode))
         return
     if not stat.S_ISREG(st.st_mode):
         return
@@ -161,6 +174,7 @@ def load(manifest):
 
 def main():
     global out
+    os.umask(0o022)  # deterministic implicit parents and image root
     manifest, out = sys.argv[1], sys.argv[2]
     overlays = sys.argv[3:]
     if os.path.exists(out):
@@ -170,7 +184,14 @@ def main():
     for ov in overlays:
         for dirpath, dirnames, filenames in os.walk(ov):
             rel = os.path.relpath(dirpath, ov)
-            os.makedirs(os.path.dirname(dest(os.path.join("/", rel, "x"))), exist_ok=True)
+            d = dest(os.path.join("/", rel))
+            if os.path.islink(d):
+                sys.exit("refusing to overlay a symlink: %s" % d)
+            # Git does not track directory modes. Keep manifest modes and
+            # use the image default for new directories, independent of checkout.
+            os.makedirs(d, exist_ok=True)
+            if rel == "root":
+                os.chmod(d, 0o700)
             for f in filenames:
                 s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
                 if os.path.lexists(d):
