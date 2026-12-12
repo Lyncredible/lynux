@@ -34,6 +34,8 @@ MPX components and reports XCR0 0x1f, a 1088-byte area and a 48-byte
 layout. Lynux initially reported 0x7 and 832 bytes. Both now agree.
 
 - [x] Include BNDREGS and BNDCSR together when supported and emit one layout per core.
-- [ ] Check the CI failure on an AVX-512 runner. The local host lacks
-  AVX-512. The extra image includes readelf for the existing failure
-  diagnostics. Older GDB versions may infer offsets from the note size.
+- [x] Check the CI failure on an AVX-512 runner. That runner exposes
+  AVX-512 without PKU: the area is 2432 bytes (AMD offsets, no PKRU).
+  GDB 17 still picks a Linux core's layout by size (832, 1088, 2688, 2696
+  or 2440 bytes) and ignores NT_X86_XSAVE_LAYOUT, so a Linux core fails
+  there too. The avx test skips the core check for other sizes.
