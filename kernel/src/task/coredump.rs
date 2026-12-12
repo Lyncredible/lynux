@@ -288,6 +288,22 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
             );
         }
     }
+    // Linux emits one NT_X86_XSAVE_LAYOUT per core. The standard
+    // XSAVE offsets vary by CPU even for identical XCR0 masks.
+    let features = super::switch::xcr0();
+    if features != 0 {
+        let mut layout = Vec::new();
+        for feature in 2..64u32 {
+            if features & (1u64 << feature) == 0 {
+                continue;
+            }
+            let (size, offset, _, _) = crate::arch::cpuid(0xd, feature);
+            for field in [feature, size, offset, 0] {
+                layout.extend_from_slice(&field.to_le_bytes());
+            }
+        }
+        note_named(&mut notes, b"LINUX\0\0\0", 0x205, &layout);
+    }
     super::exit::kill_others();
 
     let mm = t.mm();

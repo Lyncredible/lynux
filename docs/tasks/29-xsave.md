@@ -23,3 +23,17 @@ paths), with the vector state kept as Linux keeps it.
   programs run side by side, lscpu flags, gdb reads and writes `$ymm3`).
 - [x] Core dumps carry NT_X86_XSTATE per thread (gdb shows ymm from a core).
 - Limits: no XSAVES/compacted format.
+
+## Core layout comparison
+
+Linux emits one [NT_X86_XSAVE_LAYOUT note](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/fpu/xstate.c)
+describing the standard-format components, in addition to each thread's
+register data. The coredump test checks each 16-byte record against
+CPUID leaf 0xd and XCR0. On this KVM host Linux 7.0.0-48 enables both
+MPX components and reports XCR0 0x1f, a 1088-byte area and a 48-byte
+layout. Lynux initially reported 0x7 and 832 bytes. Both now agree.
+
+- [x] Include BNDREGS and BNDCSR together when supported and emit one layout per core.
+- [ ] Check the CI failure on an AVX-512 runner. The local host lacks
+  AVX-512. The extra image includes readelf for the existing failure
+  diagnostics. Older GDB versions may infer offsets from the note size.

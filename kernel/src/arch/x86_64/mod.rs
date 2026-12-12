@@ -77,6 +77,11 @@ pub fn init_fpu() {
             // x87 | SSE, AVX if present, AVX-512 (opmask, ZMM_Hi256,
             // Hi16_ZMM) only as a whole and with AVX.
             let mut x = have & 0x7;
+            // BNDREGS and BNDCSR are a pair. Linux still exposes both
+            // XSAVE components on CPUs advertising MPX in CPUID.7.
+            if have & 0x18 == 0x18 && cpuid(7, 0).1 & (1 << 14) != 0 {
+                x |= 0x18;
+            }
             if x & 4 != 0 && have & 0xe0 == 0xe0 {
                 x |= 0xe0;
             }

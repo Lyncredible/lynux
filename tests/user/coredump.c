@@ -102,7 +102,7 @@ static void check_core(const char *path, pid_t pid) {
     Elf64_Ehdr *e = (void *)b;
     CHECK(memcmp(e->e_ident, ELFMAG, 4) == 0 && e->e_type == ET_CORE && e->e_machine == EM_X86_64);
     Elf64_Phdr *ph = (void *)(b + e->e_phoff);
-    int xstate = 0;
+    int xstate = 0, layouts = 0;
     int prstatus = 0, fp = 0, psinfo = 0, sinfo = 0, auxv = 0, files = 0, found = 0;
     for (int i = 0; i < e->e_phnum; i++) {
         CHECK(ph[i].p_offset + ph[i].p_filesz <= len);
@@ -157,6 +157,30 @@ static void check_core(const char *path, pid_t pid) {
                     // The executable is among the names.
                     CHECK(memmem(d, h->n_descsz, exe, strlen(exe)) != 0);
                 }
+                // NT_X86_XSAVE_LAYOUT, including on older libc headers.
+                if (h->n_type == 0x205) {
+                    layouts++;
+                    CHECK(h->n_namesz == 6 && !memcmp(n + sizeof *h, "LINUX", 6));
+                    uint32_t lo, hi;
+                    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+                    uint64_t mask = lo | ((uint64_t)hi << 32);
+                    unsigned a7,b7,c7,d7;
+                    __cpuid_count(7, 0, a7, b7, c7, d7);
+                    if (b7 & (1u << 14)) CHECK((mask & 0x18) == 0x18);
+                    unsigned off = 0;
+                    for (unsigned bit = 2; bit < 64; bit++) {
+                        if (!(mask & (1ULL << bit))) continue;
+                        unsigned size, offset, c, unused;
+                        __cpuid_count(0xd, bit, size, offset, c, unused);
+                        uint32_t record[4] = {bit, size, offset, 0};
+                        CHECK(off + sizeof record <= h->n_descsz &&
+                              !memcmp(d + off, record, sizeof record));
+                        off += sizeof record;
+                    }
+                    CHECK(off == h->n_descsz);
+                    printf("xsave layout %u bytes, area %u, mask %#llx\n",
+                           off, xsize, (unsigned long long)mask);
+                }
                 if (h->n_type == NT_X86_XSTATE) {
                     // Per thread, named LINUX, XCR0 at byte 464; the
                     // faulting thread's ymm7 upper half (AVX area at 576).
@@ -193,6 +217,7 @@ static void check_core(const char *path, pid_t pid) {
     }
     CHECK(prstatus == 2 && fp == 2 && psinfo == 1 && sinfo == 1 && auxv == 1 && files == 1);
     CHECK(xstate == (xsize ? 2 : 0));
+    if (xsize) CHECK(layouts == 1);
     CHECK(found == 7);
     free(b);
 }

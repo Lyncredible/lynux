@@ -12,6 +12,7 @@ cmd:ld
 cmd:ar
 cmd:make
 cmd:objdump
+cmd:readelf
 /usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/cc1
 /usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/collect2
 /usr/libexec/gcc/x86_64-linux-gnu/$GCCVER/liblto_plugin.so
