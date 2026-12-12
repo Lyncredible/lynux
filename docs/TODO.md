@@ -60,3 +60,4 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 43 | [Disk partitions](tasks/43-partitions.md) | [x] |
 | 44 | [Virtual terminals and keyboard](tasks/44-vt.md) | [x] |
 | 45 | [Build Lynux in the VM](tasks/45-rust-vm.md) | [x] |
+| 46 | [Non-root zsh process substitution over SSH](tasks/46-zsh-pipes.md) | [x] |
