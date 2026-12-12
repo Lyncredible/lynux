@@ -174,6 +174,7 @@ def load(manifest):
 
 def main():
     global out
+    os.umask(0o022)  # deterministic implicit parents and image root
     manifest, out = sys.argv[1], sys.argv[2]
     overlays = sys.argv[3:]
     if os.path.exists(out):
@@ -184,9 +185,13 @@ def main():
         for dirpath, dirnames, filenames in os.walk(ov):
             rel = os.path.relpath(dirpath, ov)
             d = dest(os.path.join("/", rel))
+            if os.path.islink(d):
+                sys.exit("refusing to overlay a symlink: %s" % d)
+            # Git does not track directory modes. Keep manifest modes and
+            # use the image default for new directories, independent of checkout.
             os.makedirs(d, exist_ok=True)
-            # As in add(): carry the source directory's mode, not the umask's.
-            os.chmod(d, directory_mode(os.path.join("/", rel), os.stat(dirpath).st_mode))
+            if rel == "root":
+                os.chmod(d, 0o700)
             for f in filenames:
                 s, d = os.path.join(dirpath, f), dest(os.path.join("/", rel, f))
                 if os.path.lexists(d):
