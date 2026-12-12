@@ -333,6 +333,12 @@ fn timeout(cmd: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
     }))
 }
 
+/// A legacy wake count: a signed int, and as Linux checks it only after
+/// each wake, zero or negative still wakes one.
+fn nr(v: u32) -> u32 {
+    (v as i32).max(1) as u32
+}
+
 /// Sign-extend a 12-bit FUTEX_WAKE_OP field.
 fn sext12(v: u32) -> i32 {
     ((v << 20) as i32) >> 20
@@ -359,12 +365,12 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
     match cmd {
         FUTEX_WAIT => wait(addr, val, deadline, sh, u32::MAX),
         FUTEX_WAIT_BITSET => wait(addr, val, deadline, sh, val3),
-        FUTEX_WAKE => Ok(wake_key(key(addr, sh)?, val, u32::MAX) as u64),
+        FUTEX_WAKE => Ok(wake_key(key(addr, sh)?, nr(val), u32::MAX) as u64),
         FUTEX_WAKE_BITSET => {
             if val3 == 0 {
                 return Err(EINVAL);
             }
-            Ok(wake_key(key(addr, sh)?, val, val3) as u64)
+            Ok(wake_key(key(addr, sh)?, nr(val), val3) as u64)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             let nr_requeue = utime as u32;
@@ -414,9 +420,9 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
                 5 => old >= cmparg,
                 _ => return Err(ENOSYS),
             };
-            let mut n = wake_key(k1, val, u32::MAX);
+            let mut n = wake_key(k1, nr(val), u32::MAX);
             if c {
-                n += wake_key(k2, utime as u32, u32::MAX);
+                n += wake_key(k2, nr(utime as u32), u32::MAX);
             }
             Ok(n as u64)
         }

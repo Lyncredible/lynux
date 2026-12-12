@@ -141,6 +141,18 @@ int main(void) {
         CHECK(pthread_join(t[i], 0) == 0);
     CHECK(done == 4);
 
+    // Wake counts are ints, checked after each wake: 0 and -1 wake one.
+    done = 0;
+    for (int i = 0; i < 3; i++)
+        CHECK(pthread_create(&t[i], 0, waiter, 0) == 0);
+    settle();
+    CHECK(futex(&f1, FUTEX_WAKE_PRIVATE, 0, 0, 0, 0) == 1);
+    CHECK(futex(&f1, FUTEX_WAKE_PRIVATE, -1, 0, 0, 0) == 1);
+    CHECK(futex(&f1, FUTEX_WAKE_OP_PRIVATE, 0, 0, w + 3, FUTEX_OP(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 0)) == 1);
+    for (int i = 0; i < 3; i++)
+        CHECK(pthread_join(t[i], 0) == 0);
+    CHECK(done == 3);
+
     // Requeue onto the same futex counts but wakes only nr_wake.
     done = 0;
     for (int i = 0; i < 3; i++)
