@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum { SET = 463, GET, LIST, REMOVE };
@@ -51,6 +52,13 @@ int main(void) {
     CHECK(syscall(LIST, d, "xa", 0, NULL, 0UL) == sizeof key);
     CHECK(syscall(LIST, fd, "", AT_EMPTY_PATH, buf, sizeof buf) == sizeof key);
     CHECK(!memcmp(buf, key, sizeof key));
+    CHECK(!mkdirat(d, "sticky", 0700) && !fchmodat(d, "sticky", 01777, 0));
+    CHECK(!mkfifoat(d, "fifo", 0600));
+    ERR(syscall(GET, d, "fifo", 0, key, &get, sizeof get), ENODATA);
+    ERR(syscall(SET, d, "fifo", 0, key, &set, sizeof set), EPERM);
+    ERR(syscall(REMOVE, d, "fifo", 0, key), EPERM);
+    CHECK(!setxattr("/tmp/sticky", key, value, sizeof value, 0));
+    CHECK(!fsetxattr(fd, "trusted.hidden", value, sizeof value, 0));
     // Descriptor inheritance does not grant xattr access after dropping IDs.
     pid_t child = fork();
     CHECK(child >= 0);
@@ -59,10 +67,18 @@ int main(void) {
         ERR(syscall(GET, fd, "", AT_EMPTY_PATH, key, &get, 16UL), EACCES);
         ERR(syscall(SET, fd, "", AT_EMPTY_PATH, key, &set, 16UL), EACCES);
         ERR(syscall(REMOVE, fd, "", AT_EMPTY_PATH, key), EACCES);
+        ERR(syscall(SET, d, "sticky", 0, key, &set, sizeof set), EPERM);
+        ERR(removexattr("/tmp/sticky", key), EPERM);
+        CHECK(getxattr("/tmp/sticky", key, buf, sizeof buf) == sizeof value);
+        ERR(fgetxattr(fd, "trusted.hidden", buf, sizeof buf), ENODATA);
+        ERR(fsetxattr(fd, "trusted.hidden", value, sizeof value, 0), EPERM);
+        ERR(fremovexattr(fd, "trusted.hidden"), EPERM);
+        CHECK(flistxattr(fd, buf, sizeof buf) == sizeof key && !memcmp(buf, key, sizeof key));
         _exit(0);
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!fremovexattr(fd, "trusted.hidden"));
     CHECK(!syscall(REMOVE, d, "sl", 0, key));
     ERR(syscall(REMOVE, fd, "", AT_EMPTY_PATH, key), ENODATA);
     CHECK(syscall(LIST, fd, "", AT_EMPTY_PATH, NULL, 0UL) == 0);

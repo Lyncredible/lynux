@@ -10,3 +10,8 @@ tests check relative paths, symlinks, empty and null paths, O_PATH,
 binary values, buffer sizing, argument extensions, and dropping IDs
 after opening a descriptor. Other filesystems and namespace-specific
 attribute policies need additional differential tests.
+
+Follow-up comparison with the same Linux guest covers sticky directory
+ownership, FIFO errors, and hiding trusted attributes from callers
+without CAP_SYS_ADMIN. The cases mix the fd, pathname and *at interfaces
+to check that the same policy applies across them.

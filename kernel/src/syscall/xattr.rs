@@ -72,6 +72,32 @@ fn name(p: u64) -> KResult<String> {
     Ok(n)
 }
 
+fn trusted_visible() -> bool {
+    crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN)
+}
+
+/// Linux hides trusted attributes from unprivileged readers. The user
+/// namespace of attributes is limited to ordinary files and directories.
+fn check_access(node: &dyn Node, name: &str, mask: u32) -> KResult<()> {
+    let writing = mask == perm::MAY_WRITE;
+    if name.starts_with("trusted.") && !trusted_visible() {
+        return Err(if writing { EPERM } else { ENODATA });
+    }
+    if !name.starts_with("user.") {
+        return Ok(());
+    }
+    match node.kind() {
+        Kind::File => (),
+        Kind::Dir => {
+            if writing && node.stat().mode & perm::S_ISVTX != 0 {
+                perm::owner(node)?;
+            }
+        }
+        _ => return Err(if writing { EPERM } else { ENODATA }),
+    }
+    perm::check(node, mask)
+}
+
 pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KResult<u64> {
     if flags & !3 != 0 {
         return Err(EINVAL);
@@ -84,13 +110,7 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
     uaccess::read_bytes(value, &mut v)?;
     let (node, r) = node_path(t)?;
     super::fs::deny_ro_via(&node, &r)?;
-    // user.* only on regular files and directories (as Linux).
-    if n.starts_with("user.") && !matches!(node.kind(), Kind::File | Kind::Dir) {
-        return Err(EPERM);
-    }
-    if n.starts_with("user.") {
-        perm::check(&*node, perm::MAY_WRITE)?;
-    }
+    check_access(&*node, &n, perm::MAY_WRITE)?;
     node.xattr_set(&n, &v, flags)?;
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
@@ -99,9 +119,7 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
 pub fn sys_getxattr(t: Target, n: u64, value: u64, size: u64) -> KResult<u64> {
     let n = name(n)?;
     let node = node(t)?;
-    if n.starts_with("user.") {
-        perm::check(&*node, perm::MAY_READ)?;
-    }
+    check_access(&*node, &n, perm::MAY_READ)?;
     let v = node.xattr_get(&n)?;
     if size != 0 {
         if (size as usize) < v.len() {
@@ -119,7 +137,11 @@ pub fn sys_listxattr(t: Target, list: u64, size: u64) -> KResult<u64> {
         Err(e) => return Err(e),
     };
     let mut b = Vec::new();
+    let trusted = trusted_visible();
     for n in names {
+        if !trusted && n.starts_with("trusted.") {
+            continue;
+        }
         b.extend_from_slice(n.as_bytes());
         b.push(0);
     }
@@ -136,9 +158,7 @@ pub fn sys_removexattr(t: Target, n: u64) -> KResult<u64> {
     let n = name(n)?;
     let (node, r) = node_path(t)?;
     super::fs::deny_ro_via(&node, &r)?;
-    if n.starts_with("user.") {
-        perm::check(&*node, perm::MAY_WRITE)?;
-    }
+    check_access(&*node, &n, perm::MAY_WRITE)?;
     node.xattr_remove(&n)?;
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
