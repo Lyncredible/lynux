@@ -666,6 +666,10 @@ fn try_ops(s: &mut SemSet, ops: &[SemBuf]) -> KResult<Option<(usize, bool)>> {
         let i = n as usize;
         s.vals[i] = (v[i], me);
         if flg & SEM_UNDO != 0 && op != 0 {
+            crate::task::current()
+                .process
+                .sem_undo
+                .store(true, core::sync::atomic::Ordering::Relaxed);
             *s.undo.entry((me, n)).or_insert(0) -= op as i32;
         }
     }

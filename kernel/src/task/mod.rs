@@ -230,6 +230,8 @@ pub struct Process {
     pub ns: SpinLock<crate::ns::Namespaces>,
     /// ioprio_set value (class << 13 | level).
     pub ioprio: core::sync::atomic::AtomicU32,
+    /// Used SEM_UNDO: Linux then allocates its undo list (kcmp KCMP_SYSVSEM).
+    pub sem_undo: AtomicBool,
     /// personality(2) value; recorded only (no ASLR to disable).
     pub personality: core::sync::atomic::AtomicU32,
     /// /proc/<pid>/oom_score_adj and the floor an unprivileged write may
@@ -286,6 +288,7 @@ impl Process {
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
             ioprio: core::sync::atomic::AtomicU32::new(0),
+            sem_undo: AtomicBool::new(false),
             personality: core::sync::atomic::AtomicU32::new(0),
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
