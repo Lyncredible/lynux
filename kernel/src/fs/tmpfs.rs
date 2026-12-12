@@ -356,6 +356,8 @@ impl Node for TmpNode {
             let end = off as usize + buf.len();
             let need = end.div_ceil(PAGE_SIZE);
             if pages.len() < need {
+                let extra = need - pages.len();
+                pages.try_reserve(extra).map_err(|_| ENOMEM)?;
                 pages.resize(need, 0);
             }
             let mut done = 0;
