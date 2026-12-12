@@ -71,7 +71,11 @@ def register(test):
              # The completion stack: group-writable system directories make
              # compaudit flag them and compinit strip them from fpath, so
              # compdump goes "missing" and dotfile flows die half-loaded.
-             ("# ", "autoload -Uz compaudit; compaudit >/dev/null 2>&1; echo AUDIT-RC-$?\r"),
+             # On a non-zero RC the audit's own output is printed: runner
+             # environments differ in what lands in fpath (e.g. systemd/curl
+             # populate vendor-completions), and a silent timeout would hide
+             # which directory compaudit actually flagged.
+             ("# ", "autoload -Uz compaudit; out=$(compaudit 2>&1); r=$?; echo AUDIT-RC-$r; [ $r -eq 0 ] || { echo AUDIT-DETAIL; print -r -- \"$out\"; print -r -- \"FPATH-COUNT-$#fpath\"; }\r"),
              ("AUDIT-RC-0", "autoload -Uz compinit; compinit -d /tmp/.zd >/dev/null 2>&1; r=STRIPPED; [[ ${fpath[(r)/usr/share/zsh/functions/Completion]} == /usr/share/zsh/functions/Completion ]] && r=INTACT; echo FPATH-$r\r"),
              ("FPATH-INTACT", "exit 0\r"),
          ])
