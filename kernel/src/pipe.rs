@@ -26,11 +26,17 @@ pub struct Pipe {
     rq: WaitQueue,
     wq: WaitQueue,
     ino: u64,
+    uid: u32,
+    gid: u32,
 }
 
 impl Pipe {
     fn new() -> Arc<Pipe> {
+        // Reopening /proc/self/fd/N checks the original pipe owner's permissions.
+        let cred = *crate::task::current().process.cred.lock();
         Arc::new(Pipe {
+            uid: cred.fsuid,
+            gid: cred.fsgid,
             st: SpinLock::new(State {
                 buf: VecDeque::new(),
                 readers: 0,
@@ -76,6 +82,8 @@ impl Node for End {
         Stat {
             dev: 9,
             ino: self.pipe.ino,
+            uid: self.pipe.uid,
+            gid: self.pipe.gid,
             mode: S_IFIFO | 0o600,
             nlink: 1,
             size: self.pipe.st.lock().buf.len() as u64,
