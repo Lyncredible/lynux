@@ -161,12 +161,18 @@ int main(void) {
 
     // Exact deltas for one 1-byte datagram: lo counts the IP packet (20 + 8
     // + 1 bytes); IPv6 (40 + 8 + 1) stays out of the IPv4 Udp and Ip rows.
-    long rxp0, txp0, rxb0;
-    dev_lo(&rxp0, &txp0, &rxb0);
-    CHECK(sendto(u2, "y", 1, 0, (void *)&ua, sizeof ua) == 1 && recv(u1, buf, sizeof buf, 0) == 1);
-    dev_lo(&rxp, &txp, &rxb);
-    CHECK(rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 29);
-    CHECK(snmp("Udp", "InDatagrams") == 2 && snmp("Udp", "OutDatagrams") == 2);
+    // A delayed ACK from the TCP pair above may land in the window; retry.
+    long rxp0, txp0, rxb0, udp = 1;
+    int exact = 0;
+    for (int i = 0; i < 5 && !exact; i++, udp++) {
+        dev_lo(&rxp0, &txp0, &rxb0);
+        CHECK(sendto(u2, "y", 1, 0, (void *)&ua, sizeof ua) == 1 && recv(u1, buf, sizeof buf, 0) == 1);
+        dev_lo(&rxp, &txp, &rxb);
+        exact = rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 29;
+        if (!exact) usleep(250000);
+    }
+    CHECK(exact);
+    CHECK(snmp("Udp", "InDatagrams") == udp && snmp("Udp", "OutDatagrams") == udp);
     int v1 = socket(AF_INET6, SOCK_DGRAM, 0), v2 = socket(AF_INET6, SOCK_DGRAM, 0);
     struct sockaddr_in6 va = a6;
     va.sin6_port = htons(7904);
@@ -183,12 +189,12 @@ int main(void) {
                   recv(v1, buf, sizeof buf, 0) == 1);
             dev_lo(&rxp, &txp, &rxb);
             same = snmp("Ip", "InReceives") == ipin && snmp("Ip", "OutRequests") == ipout;
+            // The first send may resolve the neighbor; the second is exact.
+            if (i == 1)
+                same = same && rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 49;
         }
         CHECK(same);
-        CHECK(snmp("Udp", "InDatagrams") == 2 && snmp("Udp", "OutDatagrams") == 2);
-        // The first send may resolve the neighbor; the second is exact.
-        if (i == 1)
-            CHECK(rxp == rxp0 + 1 && txp == txp0 + 1 && rxb == rxb0 + 49);
+        CHECK(snmp("Udp", "InDatagrams") == udp && snmp("Udp", "OutDatagrams") == udp);
     }
 
     close(c);
