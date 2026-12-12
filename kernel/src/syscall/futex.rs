@@ -163,6 +163,60 @@ fn user_rmw(addr: u64, f: impl Fn(u32) -> u32) -> KResult<u32> {
     }
 }
 
+/// A non-PI robust mutex stores the owning TID in its low 30 bits.
+/// The pointer's low bit marks PI entries, which have a different protocol.
+fn owner_died(entry: u64, offset: u64, tid: u32, pending: bool) -> KResult<()> {
+    const WAITERS: u32 = 1 << 31;
+    const OWNER_DIED: u32 = 1 << 30;
+    const TID: u32 = OWNER_DIED - 1;
+    if entry & 1 != 0 {
+        return Ok(());
+    }
+    let addr = entry.wrapping_add(offset);
+    let old = user_rmw(addr, |v| {
+        if v & TID == tid {
+            (v & WAITERS) | OWNER_DIED
+        } else {
+            v
+        }
+    })?;
+    // Death during unlock can leave the word cleared but a wake pending.
+    if (pending && old & TID == 0) || (old & TID == tid && old & WAITERS != 0) {
+        wake(addr, 1);
+    }
+    Ok(())
+}
+
+/// Called while the outgoing address space is still current, on both
+/// exit and exec. The list is untrusted and can be circular or fault.
+pub fn exit_robust_list() {
+    let head = core::mem::take(&mut current().inner.lock().robust_list);
+    if head == 0 {
+        return;
+    }
+    let Ok([mut entry, offset, pending]) = uaccess::read::<[u64; 3]>(head) else {
+        return;
+    };
+    let tid = crate::pidns::vnr(current().tid);
+    for _ in 0..2048 {
+        let ptr = entry & !1;
+        if ptr == head {
+            break;
+        }
+        let next = uaccess::read::<u64>(ptr);
+        if ptr != pending & !1 && owner_died(entry, offset, tid, false).is_err() {
+            return;
+        }
+        let Ok(link) = next else {
+            return;
+        };
+        entry = link;
+    }
+    if pending & !1 != 0 {
+        let _ = owner_died(pending, offset, tid, true);
+    }
+}
+
 fn timeout(op: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
     if utime == 0 {
         return Ok(None);

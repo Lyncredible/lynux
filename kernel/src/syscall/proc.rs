@@ -406,6 +406,7 @@ fn exec_commit(
         me.process.exec_task.store(0, Ordering::Release);
         return Err(EAGAIN);
     }
+    super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);
     let old_files = {
         let mut i = me.inner.lock();
@@ -782,8 +783,25 @@ pub fn sys_set_tid_address(addr: u64) -> KResult<u64> {
     Ok(crate::pidns::vnr(t.tid) as u64)
 }
 
+const ROBUST_HEAD_SIZE: u64 = 24;
+
+pub fn sys_get_robust_list(tid: u32, head: u64, len: u64) -> KResult<u64> {
+    let target = if tid == 0 {
+        current_arc()
+    } else {
+        crate::pidns::find_task(tid).ok_or(ESRCH)?
+    };
+    if !cred::may_access(&current().process, &target.process) {
+        return Err(EPERM);
+    }
+    let ptr = target.inner.lock().robust_list;
+    uaccess::write(len, ROBUST_HEAD_SIZE)?;
+    uaccess::write(head, ptr)?;
+    Ok(0)
+}
+
 pub fn sys_set_robust_list(head: u64, len: u64) -> KResult<u64> {
-    if len != 24 {
+    if len != ROBUST_HEAD_SIZE {
         return Err(EINVAL);
     }
     current().inner.lock().robust_list = head;
