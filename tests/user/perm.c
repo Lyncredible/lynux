@@ -508,6 +508,25 @@ static void drop_ids(void) {
     if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
 }
 
+static atomic_int start_drop;
+
+static void *drop_during_exec(void *unused) {
+    while (!atomic_load(&start_drop)) sched_yield();
+    // Use the raw syscall to avoid libc's cross-thread signal rendezvous.
+    if (syscall(SYS_setresuid, 1000, 1000, 1000)) _exit(50);
+    return NULL;
+}
+
+static void check_plain_exec(void) {
+    pthread_t sibling;
+    if (pthread_create(&sibling, NULL, drop_during_exec, NULL)) _exit(51);
+    atomic_store(&start_drop, 1);
+    for (;;) {
+        execl("/tmp/pm/plain", "perm", "--plain-race", (char *)NULL);
+        if (errno != EAGAIN) _exit(52);
+    }
+}
+
 static void check_traced_exec(void) {
     // The tracer and tracee both lack CAP_SYS_PTRACE.
     drop_ids();
@@ -615,6 +634,12 @@ static void setid_checks(void) {
         _exit(42);
     }
     CHECK(waitpid(threaded, &ws, 0) == threaded && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        pid_t plain = fork();
+        CHECK(plain >= 0);
+        if (!plain) check_plain_exec();
+        CHECK(waitpid(plain, &ws, 0) == plain && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    }
     pid_t shared = syscall(SYS_clone, CLONE_FS | SIGCHLD, NULL, NULL, NULL, 0);
     CHECK(shared >= 0);
     if (!shared) {
@@ -705,6 +730,14 @@ static void host_checks(void) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--caps")) return after_exec(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--plain-race")) {
+        // Either exec wins, or the drop wins. Never mix the old effective
+        // ID with a new real ID or report stale IDs to the dynamic loader.
+        uid_t r, e, saved;
+        if (getresuid(&r, &e, &saved)) return 53;
+        return r == e && r == saved && getauxval(AT_UID) == r &&
+               getauxval(AT_EUID) == e && !getauxval(AT_SECURE) ? 0 : 54;
+    }
     if (argc == 3 && !strcmp(argv[1], "--su")) return su_after_exec(argv[2]);
     cap_common();
     if (geteuid() != 0) {

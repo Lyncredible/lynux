@@ -306,7 +306,7 @@ pub fn sys_execve(
     // them privately for the ELF auxv, including on load failure.
     let st = node.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
-    let old = (next.euid, next.egid);
+    let old = next;
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0
@@ -336,15 +336,7 @@ pub fn sys_execve(
     } else {
         p.clone()
     };
-    exec_commit(
-        tf,
-        img,
-        &exe.unwrap_or(canon),
-        &comm,
-        &next,
-        readable,
-        old != (next.euid, next.egid) && !next.no_new_privs,
-    )?;
+    exec_commit(tf, img, &exe.unwrap_or(canon), &comm, &next, readable, &old)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
@@ -362,6 +354,7 @@ fn restricted_exec() -> bool {
         .iter()
         .filter(|t| Arc::ptr_eq(&t.inner.lock().fs, &fs))
         .count();
+    // Conservative for transient references, e.g. a procfs cwd reader.
     Arc::strong_count(&fs) > local + 1
 }
 
@@ -372,12 +365,15 @@ fn exec_commit(
     name: &str,
     next: &crate::task::cred::Cred,
     readable: bool,
-    changing: bool,
+    old: &crate::task::cred::Cred,
 ) -> KResult<()> {
     let me = current();
     let others: alloc::vec::Vec<_> = {
         let _guard = me.process.exec_guard.lock();
-        if changing && (restricted_exec() || me.process.cred.lock().no_new_privs) {
+        // A new tracer or fs sharer would invalidate the staged auxv.
+        // Retry rather than installing a stack with the wrong IDs.
+        let changing = (old.euid, old.egid) != (next.euid, next.egid) && !next.no_new_privs;
+        if (changing && restricted_exec()) || *me.process.cred.lock() != *old {
             return Err(EAGAIN);
         }
         let threads = me.process.threads.lock();
@@ -403,6 +399,12 @@ fn exec_commit(
             let th = p.threads.lock();
             (th.len() == 1 && th[0].tid == tid).then_some(())
         });
+    }
+    // A sibling may have been inside setresuid when we sent SIGKILL.
+    // Now that all siblings are gone no writer can race this final check.
+    if *me.process.cred.lock() != *old {
+        me.process.exec_task.store(0, Ordering::Release);
+        return Err(EAGAIN);
     }
     crate::mm::vm::activate(&img.mm);
     let old_files = {
