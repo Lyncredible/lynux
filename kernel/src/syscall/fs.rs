@@ -25,6 +25,15 @@ pub fn file(fd: i32) -> KResult<Arc<File>> {
     current().files().lock().get(fd)
 }
 
+/// Like Linux fdget, exclude descriptors opened solely for path operations.
+pub(super) fn io_file(fd: i32) -> KResult<Arc<File>> {
+    let f = file(fd)?;
+    if f.flags() & O_PATH != 0 {
+        return Err(EBADF);
+    }
+    Ok(f)
+}
+
 /// Root and starting directory for resolving `p` relative to `dirfd`.
 /// Absolute paths ignore `dirfd` entirely (as on Linux), unless resolution
 /// is anchored at it (openat2 RESOLVE_BENEATH / RESOLVE_IN_ROOT).
@@ -1961,6 +1970,19 @@ pub fn to_string(s: &str) -> String {
     s.to_string()
 }
 
+/// Linux accepts negative offsets and ranges extending past EOF. The
+/// six standard hints are advisory. We have no adaptive readahead policy.
+pub fn sys_fadvise64(fd: i32, _off: i64, len: i64, advice: i32) -> KResult<u64> {
+    let f = io_file(fd)?;
+    if f.node.kind() == Kind::Fifo {
+        return Err(ESPIPE);
+    }
+    if len < 0 || !(0..=5).contains(&advice) {
+        return Err(EINVAL);
+    }
+    Ok(0)
+}
+
 /// readahead: a hint for regular files.
 pub fn sys_readahead(fd: i32) -> KResult<u64> {
     let f = file(fd)?;
@@ -1975,7 +1997,7 @@ pub fn sys_sync_file_range(fd: i32, off: i64, n: i64, flags: u32) -> KResult<u64
     if flags & !7 != 0 || off < 0 || n < 0 || off.checked_add(n).is_none() {
         return Err(EINVAL);
     }
-    let f = file(fd)?;
+    let f = io_file(fd)?;
     if !matches!(
         f.node.kind(),
         Kind::File | Kind::Dir | Kind::BlockDev | Kind::Symlink

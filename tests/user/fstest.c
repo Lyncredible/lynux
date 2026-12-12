@@ -53,6 +53,7 @@ static void t_model(const char *d) {
         }
     }
     struct stat st;
+    CHECK(syncfs(fd) == 0);
     CHECK(fstat(fd, &st) == 0 && (size_t)st.st_size == size);
     CHECK(pread(fd, got, MAX, 0) == (ssize_t)size && memcmp(got, model, size) == 0);
     close(fd);

@@ -50,6 +50,7 @@ def register(test):
     test("mqueue", "init=/tests/mqueue", ["open ok", "order ok", "block ok", "notify ok", "fs ok", "ns ok", "TEST PASS mqueue"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("seccomp", "init=/tests/seccomp", ["validate ok", "actions ok", "modes ok", "TEST PASS seccomp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
+    test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("robust", "init=/tests/robust", ["TEST PASS robust"], initrd="build/rootfs-base.cpio")
     test("smp", "init=/tests/smp -- 4", ["cpus ok", "spread ok", "affinity ok", "contention ok", "shootdown ok", "forks ok", "remote affinity ok", "corerace ok", "pollwake ok", "unixpoll ok", "futexfifo ok", "TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
     # xAPIC (MMIO ICR) IPIs instead of x2APIC.

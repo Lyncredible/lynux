@@ -1,5 +1,5 @@
 //! mount(2), umount2(2), sync, statfs.
-use super::fs::{AT_FDCWD, file, lookup_at};
+use super::fs::{AT_FDCWD, file, io_file, lookup_at};
 use crate::errno::*;
 use crate::fs::ext2;
 use crate::fs::path::{self, MountInfo};
@@ -325,8 +325,17 @@ pub fn sys_sync() -> KResult<u64> {
     Ok(0)
 }
 
+pub fn sys_syncfs(fd: i32) -> KResult<u64> {
+    io_file(fd)?.node.syncfs()?;
+    Ok(0)
+}
+
 pub fn sys_fsync(fd: i32) -> KResult<u64> {
-    file(fd)?.node.fsync()?;
+    let f = io_file(fd)?;
+    if matches!(f.node.kind(), Kind::Fifo | Kind::Socket) {
+        return Err(EINVAL);
+    }
+    f.node.fsync()?;
     Ok(0)
 }
 

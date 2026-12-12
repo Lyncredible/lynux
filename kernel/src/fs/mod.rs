@@ -186,6 +186,10 @@ pub trait Node: Send + Sync {
     fn fsync(&self) -> KResult<()> {
         Ok(())
     }
+    /// Flush the filesystem containing this node.
+    fn syncfs(&self) -> KResult<()> {
+        Ok(())
+    }
     /// statfs(2) for the filesystem containing this node (None: tmpfs-like defaults).
     fn statfs(&self) -> Option<StatFs> {
         None
