@@ -286,6 +286,9 @@ fn live() -> Vec<u32> {
 }
 
 impl Node for PtsDir {
+    fn fsync(&self) -> KResult<()> {
+        Ok(())
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: DEVPTS_DEV,

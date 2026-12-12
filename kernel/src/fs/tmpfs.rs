@@ -42,6 +42,8 @@ enum Data {
 pub struct TmpNode {
     ino: u64,
     dev: u64,
+    // The sysfs tree can temporarily be unsealed during partition updates.
+    sysfs: bool,
     meta: SpinLock<Meta>,
     data: SpinLock<Data>,
     me: Weak<TmpNode>,
@@ -73,7 +75,14 @@ impl Drop for TmpNode {
 }
 
 impl TmpNode {
-    fn new(dev: u64, kind: Kind, mode: u32, rdev: u64, parent: Weak<TmpNode>) -> Arc<TmpNode> {
+    fn new(
+        dev: u64,
+        kind: Kind,
+        mode: u32,
+        rdev: u64,
+        parent: Weak<TmpNode>,
+        sysfs: bool,
+    ) -> Arc<TmpNode> {
         let now = Timespec::now();
         let data = match kind {
             Kind::File => Data::File {
@@ -90,6 +99,7 @@ impl TmpNode {
         Arc::new_cyclic(|me| TmpNode {
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
             dev,
+            sysfs,
             meta: SpinLock::new(Meta {
                 mode: kind.mode_bits() | (mode & 0o7777),
                 uid: 0,
@@ -110,7 +120,15 @@ impl TmpNode {
     }
 
     pub fn new_root() -> Arc<TmpNode> {
-        let r = TmpNode::new(new_dev(), Kind::Dir, 0o755, 0, Weak::new());
+        Self::root(false)
+    }
+
+    pub(super) fn new_sysfs_root() -> Arc<TmpNode> {
+        Self::root(true)
+    }
+
+    fn root(sysfs: bool) -> Arc<TmpNode> {
+        let r = TmpNode::new(new_dev(), Kind::Dir, 0o755, 0, Weak::new(), sysfs);
         if let Data::Dir { parent, .. } = &mut *r.data.lock() {
             *parent = r.me.clone();
         }
@@ -120,7 +138,7 @@ impl TmpNode {
     /// An unlinked regular file (backing for shared anonymous memory, memfd).
     /// Its link count is 0, as Linux's shmem_file_setup.
     pub fn new_anon_file() -> Arc<TmpNode> {
-        let n = TmpNode::new(1, Kind::File, 0o600, 0, Weak::new());
+        let n = TmpNode::new(1, Kind::File, 0o600, 0, Weak::new(), false);
         n.meta.lock().nlink = 0;
         n
     }
@@ -214,7 +232,10 @@ impl TmpNode {
 
 impl Node for TmpNode {
     fn fsync(&self) -> KResult<()> {
-        // tmpfs data and metadata are already in memory.
+        // Linux kernfs attributes support fsync, but its directories do not.
+        if self.sysfs && self.kind() == Kind::Dir {
+            return Err(EINVAL);
+        }
         Ok(())
     }
     fn statfs(&self) -> Option<StatFs> {
@@ -463,7 +484,7 @@ impl Node for TmpNode {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
-            let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone());
+            let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone(), self.sysfs);
             entries.insert(name.to_string(), n.clone());
             n
         };
