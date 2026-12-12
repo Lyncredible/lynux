@@ -18,6 +18,7 @@ def register(test):
     test("epoll", "init=/tests/epoll", ["TEST PASS epoll"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inotify", "init=/tests/inotify", ["TEST PASS inotify"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procfd", "init=/tests/procfd", ["TEST PASS procfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("dirents", "init=/tests/dirents", ["TEST PASS dirents"], initrd="build/rootfs-base.cpio")
     test("perm", "init=/tests/perm", ["TEST PASS perm"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("ns", "init=/tests/ns", ["TEST PASS ns"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("userns", "init=/tests/userns", ["TEST PASS userns"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

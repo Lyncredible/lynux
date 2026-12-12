@@ -11,7 +11,7 @@ Status: `[ ]` todo, `[~]` in progress, `[x]` done. Details live in `docs/tasks/`
 | 02 | [Memory management](tasks/02-memory.md) | [x] |
 | 03 | [Interrupts & timer](tasks/03-interrupts.md) | [x] |
 | 04 | [User mode & syscalls](tasks/04-usermode.md) | [x] |
-| 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) | [x] |
+| 05 | [VFS, tmpfs, initramfs](tasks/05-vfs.md) and [directory ABI (49)](tasks/49-dirents.md) | [x] |
 | 06 | [Processes: fork/exec/wait, signals, pipes](tasks/06-processes.md) | [x] |
 | 07 | [Dynamic linking (glibc)](tasks/07-dynamic.md) | [x] |
 | 08 | [TTY & job control](tasks/08-tty.md) | [x] |
