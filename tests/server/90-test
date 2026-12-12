@@ -8,6 +8,19 @@ SSH="ssh -i /root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsF
 out=$($SSH dev@127.0.0.1 'echo $(id -un) $HOME $(pwd)' </dev/null) || fail "ssh"
 [ "$out" = "dev /home/dev /home/dev" ] || fail "ssh: $out"
 echo "ssh dev ok"
+# A non-root login can change its own shell only. Require sshd to use
+# each new value in a fresh session before continuing the workload.
+if $SSH dev@127.0.0.1 'chsh -s /bin/bash root' </dev/null; then
+  fail "dev changed root shell"
+fi
+grep -q '^root:.*:/bin/zsh$' /etc/passwd || fail "unexpected root shell"
+$SSH dev@127.0.0.1 'chsh -s /bin/zsh' </dev/null || fail "chsh to zsh"
+out=$($SSH dev@127.0.0.1 'test -n "$ZSH_VERSION" && echo "$SHELL"' </dev/null) || fail "login after chsh"
+[ "$out" = /bin/zsh ] || fail "zsh login: $out"
+$SSH dev@127.0.0.1 'chsh -s /bin/bash' </dev/null || fail "chsh to bash"
+out=$($SSH dev@127.0.0.1 'test -n "$BASH_VERSION" && echo "$SHELL"' </dev/null) || fail "restored login"
+[ "$out" = /bin/bash ] || fail "bash login: $out"
+echo "chsh dev ok"
 # zsh process substitution reopens the creator's pipe through /proc/self/fd.
 out=$($SSH dev@127.0.0.1 'zsh -fc "source <(echo echo pipe-ok)"' </dev/null) || fail "zsh process substitution"
 [ "$out" = pipe-ok ] || fail "zsh pipe: $out"
