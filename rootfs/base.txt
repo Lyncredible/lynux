@@ -106,6 +106,14 @@ tree:/usr/lib/x86_64-linux-gnu/gconv
 tree:/usr/lib/locale/C.utf8
 cmd:mkfifo
 ?cmd:wget
+# chsh (the dotfiles setup.sh sets the login shell with it) and the PAM
+# modules its /etc/pam.d/chsh loads (rootfs/overlay/etc/pam.d/chsh). The
+# VM has no password infrastructure, so that config permits non-root
+# users; privilege for the passwd write comes from chsh's setuid bit.
+cmd:chsh
+/usr/lib/x86_64-linux-gnu/security/pam_shells.so
+/usr/lib/x86_64-linux-gnu/security/pam_rootok.so
+/usr/lib/x86_64-linux-gnu/security/pam_permit.so
 # Block devices and ext filesystems
 cmd:dd
 cmd:sync
