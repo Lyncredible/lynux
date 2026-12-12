@@ -451,10 +451,11 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         442 => mountapi::sys_mount_setattr(a[0] as i32, a[1], a[2] as u32, a[3], a[4] as usize),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
-        334 => Err(ENOSYS),                   // rseq: glibc copes
-        425..=427 => Err(ENOSYS),             // io_uring: libuv and others fall back
-        221 => Ok(0),                         // fadvise64
-        275 | 276 | 278 | 326 => Err(ENOSYS), // splice, tee, vmsplice, copy_file_range: callers fall back
+        334 => Err(ENOSYS),       // rseq: glibc copes
+        425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
+        221 => Ok(0),             // fadvise64
+        326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
+        275 | 276 | 278 => Err(ENOSYS), // splice, tee, vmsplice: callers fall back
         435 => proc::sys_clone3(tf, a[0], a[1]),
         436 => sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32),
         437 => sys_openat2(i(a[0]), a[1], a[2], a[3]),

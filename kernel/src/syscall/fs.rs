@@ -1653,6 +1653,85 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     )
 }
 
+pub fn sys_copy_file_range(
+    inp: i32,
+    ip: u64,
+    out: i32,
+    op: u64,
+    count: u64,
+    flags: u32,
+) -> KResult<u64> {
+    let src = file(inp)?;
+    let dst = file(out)?;
+    let offset = |f: &File, p| {
+        if p == 0 {
+            Ok(*f.pos.lock())
+        } else {
+            uaccess::read::<u64>(p)
+        }
+    };
+    let x = offset(&src, ip)?;
+    let y = offset(&dst, op)?;
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    for f in [&src, &dst] {
+        match f.node.kind() {
+            Kind::Dir => return Err(EISDIR),
+            Kind::File => {}
+            _ => return Err(EINVAL),
+        }
+    }
+    if !src.readable() || !dst.writable() || dst.flags() & O_APPEND != 0 {
+        return Err(EBADF);
+    }
+    let a = src.node.stat();
+    let b = dst.node.stat();
+    if a.dev != b.dev {
+        return Err(EXDEV);
+    }
+    if x.checked_add(count).is_none() || y.checked_add(count).is_none() {
+        return Err(EOVERFLOW);
+    }
+    if x > i64::MAX as u64 || y > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
+    deny_ro(&dst.path)?;
+    let mut len = count.min(a.size.saturating_sub(x));
+    if len == 0 {
+        return Ok(0);
+    }
+    let limit = current().process.rlimits.lock()[1].0;
+    if y >= limit {
+        crate::task::signal::send_thread(&crate::task::current_arc(), crate::task::signal::SIGXFSZ);
+        return Err(EFBIG);
+    }
+    if y == i64::MAX as u64 {
+        return Err(EFBIG);
+    }
+    len = len.min(limit - y).min(i64::MAX as u64 - y);
+    // Check the whole requested range before allowing a short transfer.
+    if a.ino == b.ino && x.abs_diff(y) < len {
+        return Err(EINVAL);
+    }
+    let mut buf = vec![0; len.min(CHUNK as u64) as usize];
+    let n = src.node.read_at(x, &mut buf, false)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    let copied = dst.node.write_at(y, &buf[..n], false)? as u64;
+    io_event(&src, &Ok(copied), crate::inotify::IN_ACCESS);
+    io_event(&dst, &Ok(copied), crate::inotify::IN_MODIFY);
+    for (f, p, pos) in [(&src, ip, x), (&dst, op, y)] {
+        if p == 0 {
+            *f.pos.lock() = pos + copied;
+        } else {
+            uaccess::write(p, pos + copied)?;
+        }
+    }
+    Ok(copied)
+}
+
 pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     let r = sendfile(out, inp, offp, count);
     if let (Ok(fi), Ok(fo)) = (file(inp), file(out)) {

@@ -71,3 +71,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 |---|------|--------|
 | 47 | [Set-ID exec and chsh](tasks/47-setid.md) | [x] |
 | 48 | [Linux ABI comparison](tasks/48-abi.md) | [~] |
+| 53 | [Regular file range copies](tasks/53-copy-range.md) | [x] |
