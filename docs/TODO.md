@@ -34,7 +34,7 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 18 | [Misc: xattr, IPv6 loopback](tasks/18-misc.md) | [x] |
 | 19 | [Workload suite](tasks/19-workloads.md) | [x] |
 | 20 | [Block devices + ext2/ext3 filesystem](tasks/20-ext.md) | [x] |
-| 21 | [Event APIs: epoll, inotify, openat2, pidfd](tasks/21-events.md) | [x] |
+| 21 | [Event APIs: epoll, inotify, openat2, pidfd](tasks/21-events.md) and [waitid (52)](tasks/52-waitid.md) | [x] |
 | 22 | [File permissions, capabilities](tasks/22-perms.md) | [x] |
 | 23 | [Namespaces, scheduling attributes](tasks/23-namespaces.md) | [~] |
 | 24 | [Everyday tools: dmesg, vmstat, archivers](tasks/24-tools.md) | [~] |

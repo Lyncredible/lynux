@@ -637,13 +637,15 @@ fn wait_common(
                 if !matches(c) {
                     continue;
                 }
-                any = true;
+                // A zombie can only report exit. Counting it for a stop
+                // or continue wait would sleep for an impossible event.
                 if let Some(st) = *c.zombie.lock() {
                     if exited {
                         return Some(Ok((c.pid, st)));
                     }
                     continue;
                 }
+                any = true;
                 let mut ev = c.event.lock();
                 match *ev {
                     ChildEvent::Stopped(sig) if options & WUNTRACED != 0 => {
