@@ -662,7 +662,7 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     *pos = new as u64;
-    if new == 0 {
+    if new == 0 || f.node.kind() == Kind::Dir {
         *f.dir_cursor.lock() = None;
     }
     Ok(new as u64)
@@ -762,8 +762,13 @@ pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> 
 
 // ---- directories ----
 
-pub fn sys_getdents64(fd: i32, buf: u64, len: u64) -> KResult<u64> {
+/// Both native x86-64 dirent formats use 8-byte alignment. The legacy
+/// ABI puts d_type in the last byte instead of before d_name.
+pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     let f = file(fd)?;
+    if f.flags() & O_PATH != 0 {
+        return Err(EBADF);
+    }
     let node = &f.node;
     if node.kind() != Kind::Dir {
         return Err(ENOTDIR);
@@ -782,7 +787,14 @@ pub fn sys_getdents64(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     let mut list = node.readdir()?;
     list.retain(|e| e.name != "." && e.name != "..");
     list.sort_by(|a, b| a.name.cmp(&b.name));
-    for e in list {
+    // Explicit seeks clear the name cursor. Resume at the requested
+    // cookie, counting the two synthetic dot entries.
+    let skip = if cursor.is_none() {
+        pos.saturating_sub(2) as usize
+    } else {
+        0
+    };
+    for e in list.into_iter().skip(skip) {
         if cursor
             .as_ref()
             .is_some_and(|c| e.name.as_str() <= c.as_str())
@@ -791,29 +803,43 @@ pub fn sys_getdents64(fd: i32, buf: u64, len: u64) -> KResult<u64> {
         }
         entries.push((e.name, e.ino, e.kind.dtype()));
     }
-    let mut out = Vec::new();
+    let mut written = 0usize;
+    let mut record = Vec::new();
     for (name, ino, ty) in entries {
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
-        if out.len() + reclen > len as usize {
-            if out.is_empty() {
+        if written + reclen > len as usize {
+            if written == 0 {
                 return Err(EINVAL);
             }
             break;
         }
-        let start = out.len();
-        out.extend_from_slice(&ino.to_le_bytes());
-        out.extend_from_slice(&((*pos + 1) as i64).to_le_bytes());
-        out.extend_from_slice(&(reclen as u16).to_le_bytes());
-        out.push(ty);
-        out.extend_from_slice(name.as_bytes());
-        out.resize(start + reclen, 0);
+        record.clear();
+        record.extend_from_slice(&ino.to_le_bytes());
+        record.extend_from_slice(&(*pos + 1).to_le_bytes());
+        record.extend_from_slice(&(reclen as u16).to_le_bytes());
+        if !legacy {
+            record.push(ty);
+        }
+        record.extend_from_slice(name.as_bytes());
+        record.resize(reclen, 0);
+        if legacy {
+            record[reclen - 1] = ty;
+        }
+        // A fault after complete records is a short read. Do not lose
+        // the first entry that didn't reach userspace.
+        if let Err(err) = uaccess::write_bytes(buf.wrapping_add(written as u64), &record) {
+            if written == 0 {
+                return Err(err);
+            }
+            break;
+        }
+        written += reclen;
         *pos += 1;
         if *pos > 2 {
             *cursor = Some(name);
         }
     }
-    uaccess::write_bytes(buf, &out)?;
-    Ok(out.len() as u64)
+    Ok(written as u64)
 }
 
 pub fn sys_getcwd(buf: u64, size: u64) -> KResult<u64> {
