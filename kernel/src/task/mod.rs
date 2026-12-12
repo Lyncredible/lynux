@@ -71,7 +71,11 @@ pub struct TaskInner {
     /// Details of a pending synchronous fault signal (si_code, si_addr).
     pub fault: Option<signal::Fault>,
     pub seccomp: crate::seccomp::State,
+    /// What restart_syscall(2) resumes after ERESTART_RESTARTBLOCK.
+    pub restart: Option<Restart>,
 }
+
+pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
 
 pub struct Task {
     pub tid: u32,
@@ -465,6 +469,7 @@ fn make_idle() {
         comm: "idle".into(),
         fault: None,
         seccomp: Default::default(),
+        restart: None,
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
