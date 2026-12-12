@@ -381,7 +381,7 @@ pub fn sync_block() {
 
 /// A new sysfs tree.
 pub fn build() -> Arc<dyn Node> {
-    let root: Arc<dyn Node> = super::tmpfs::TmpNode::new_root();
+    let root: Arc<dyn Node> = super::tmpfs::TmpNode::new_sysfs_root();
     let r = &root;
     for d in [
         "kernel",

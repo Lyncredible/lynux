@@ -30,3 +30,22 @@ Ordinary tmpfs files and directories succeed without disk I/O. The ext
 implementation flushes inode state and metadata. Block device descriptors
 flush the underlying disk, including when opened read-only. The basic
 ext guest tests exercise this path on /dev/vda.
+
+## Pseudo-filesystems
+
+The pseudofsync regression mounts fresh devpts, mqueue and sysfs trees.
+The same binary on Linux 7.0.0-48 returned the following results for
+both fsync and fdatasync. All descriptors accepted syncfs.
+
+| Descriptor | Result |
+| --- | --- |
+| devpts root | Success |
+| mqueue root | Success |
+| POSIX message queue | EINVAL |
+| sysfs root and CPU directory | EINVAL |
+| CPU online attribute | Success |
+
+Lynux d6208c9 failed on the first devpts check. Sysfs nodes now retain
+their filesystem identity while the tree is unsealed for disk updates.
+Run `python3 tests/run.py -k pseudofsync` and compare with
+`tools/linux-ref.sh build/user/bin/pseudofsync build/rootfs-base.cpio`.

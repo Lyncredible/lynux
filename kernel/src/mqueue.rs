@@ -240,6 +240,9 @@ impl Node for Queue {
 struct Root(Arc<Fs>);
 
 impl Node for Root {
+    fn fsync(&self) -> KResult<()> {
+        Ok(())
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: DEV,
