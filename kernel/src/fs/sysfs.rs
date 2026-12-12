@@ -486,6 +486,7 @@ pub fn mount_sys() {
                 target: "/sys".into(),
                 fstype: "sysfs".into(),
                 ro: false,
+                nosuid: false,
                 dev: 0,
             },
         );

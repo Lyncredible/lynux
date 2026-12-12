@@ -945,7 +945,7 @@ fn mounts(pid: u32) -> String {
             continue;
         }
         s += &format!(
-            "{} {} {} {},relatime 0 0\n",
+            "{} {} {} {}{},relatime 0 0\n",
             m.source,
             m.target,
             m.fstype,
@@ -953,7 +953,8 @@ fn mounts(pid: u32) -> String {
                 "ro"
             } else {
                 "rw"
-            }
+            },
+            if m.nosuid { ",nosuid" } else { "" }
         );
     }
     s
@@ -968,12 +969,13 @@ fn mountinfo(pid: u32) -> String {
         let o = if m.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         s += &format!(
-            "{} 1 {}:{} / {} {},relatime - {} {} {}\n",
+            "{} 1 {}:{} / {} {}{},relatime - {} {} {}\n",
             i + 1,
             m.dev >> 8,
             m.dev & 0xff,
             m.target,
             o,
+            if m.nosuid { ",nosuid" } else { "" },
             m.fstype,
             m.source,
             so
@@ -1596,6 +1598,7 @@ pub fn mount_proc() {
                 target: "/proc".into(),
                 fstype: "proc".into(),
                 ro: false,
+                nosuid: false,
                 dev: 0,
             },
         );

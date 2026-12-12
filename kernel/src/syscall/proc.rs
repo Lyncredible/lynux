@@ -98,6 +98,12 @@ fn do_clone(
     };
     let tid = alloc_tid();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
+        // Keep CLONE_FS from acquiring a new external reference between
+        // exec's last shared-context check and its thread-group teardown.
+        let _guard = me.process.exec_guard.lock();
+        if me.process.exec_task.load(Ordering::Acquire) != 0 {
+            return Err(EAGAIN);
+        }
         let i = me.inner.lock();
         (
             i.mm.clone(),
@@ -306,6 +312,7 @@ pub fn sys_execve(
     } else if st.mode & 0o6000 != 0
         && ns.up(st.uid, false).is_some()
         && ns.up(st.gid, true).is_some()
+        && !crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon))
         && !restricted_exec()
     {
         if st.mode & crate::fs::perm::S_ISUID != 0 {

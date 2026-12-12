@@ -22,8 +22,9 @@ const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_RECURSIVE: u32 = 0x8000;
 const MOUNT_ATTR_RDONLY: u64 = 1;
+const MOUNT_ATTR_NOSUID: u64 = 2;
 /// RDONLY, NOSUID, NODEV, NOEXEC, the atime field, NODIRATIME,
-/// NOSYMFOLLOW (accepted; only RDONLY is enforced).
+/// NOSYMFOLLOW (accepted; RDONLY and NOSUID are enforced).
 const MOUNT_ATTR_KNOWN: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x70 | 0x80 | 0x20_0000;
 
 /// Mounts made by fsmount/open_tree(OPEN_TREE_CLONE), not yet attached.
@@ -49,7 +50,7 @@ fn set_detached(f: &Arc<File>, info: Option<MountInfo>) {
 /// under no mount point (path::detached_path), so that what is opened
 /// through it is known to be in that mount.
 fn detached_file(root: Arc<dyn Node>, info: MountInfo) -> Arc<File> {
-    let id = path::new_mnt_ref(info.ro, info.dev);
+    let id = path::new_mnt_ref(info.ro, info.nosuid, info.dev);
     let f = File::new(root, O_PATH, path::detached_path(id));
     set_detached(&f, Some(info));
     f
@@ -402,6 +403,7 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
         target: String::new(),
         fstype: s.fstype.clone(),
         ro: ro || attrs & MOUNT_ATTR_RDONLY != 0,
+        nosuid: attrs & MOUNT_ATTR_NOSUID != 0,
         dev,
     };
     drop(s);
@@ -439,6 +441,7 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     };
     let dev = node.stat().dev;
     let info = MountInfo {
+        nosuid: path::nosuid_at(&rel),
         source: path::display_path(&ns_path(&rel).unwrap_or(rel)),
         target: String::new(),
         fstype,
@@ -531,9 +534,11 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     } else {
         None
     };
+    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
     if let Some(f) = f.as_ref()
         && let Some(mut info) = detached_info(f)
     {
+        info.nosuid = nosuid(info.nosuid);
         if let Some(ro) = ro {
             info.ro = ro;
         }
@@ -542,6 +547,7 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
                 id,
                 path::MntRef::Detached {
                     ro: info.ro,
+                    nosuid: info.nosuid,
                     dev: info.dev,
                 },
             );
@@ -557,6 +563,6 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         .rev()
         .find(|m| m.target == target)
         .ok_or(EINVAL)?;
-    path::set_mount_ro_at(&target, ro.unwrap_or(cur.ro))?;
+    path::set_mount_flags_at(&target, ro.unwrap_or(cur.ro), nosuid(cur.nosuid))?;
     Ok(0)
 }

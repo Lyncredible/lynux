@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include <sched.h>
 #include <sys/ptrace.h>
+#include <sys/mount.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -522,6 +523,18 @@ static void check_traced_exec(void) {
     _exit(WEXITSTATUS(status));
 }
 
+static void check_bind_exec(const char *want) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        drop_ids();
+        execl("/tmp/pm-bind/both", "perm", "--su", want, (char *)NULL);
+        _exit(44);
+    }
+    int ws;
+    CHECK(waitpid(child, &ws, 0) == child && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+}
+
 // setuid/setgid on exec: the final image's bits decide (a script's own bits
 // are ignored -- Linux re-execs the interpreter), NO_NEW_PRIVS suppresses the
 // elevation, and the raised ids show up in getresuid/getresgid and AT_SECURE.
@@ -548,6 +561,20 @@ static void setid_checks(void) {
     CHECK(chmod("/tmp/pm/su", 04711) == 0);
     CHECK(chmod("/tmp/pm/sg", 02711) == 0);
     CHECK(chmod("/tmp/pm/both", 06711) == 0);
+    // The same inode reached through a different mount follows that
+    // mount's flags. Exercise both old and new mount interfaces.
+    CHECK(mkdir("/tmp/pm-bind", 0755) == 0);
+    CHECK(mount("/tmp/pm", "/tmp/pm-bind", NULL, MS_BIND, NULL) == 0);
+    CHECK(mount(NULL, "/tmp/pm-bind", NULL, MS_BIND | MS_REMOUNT | MS_NOSUID, NULL) == 0);
+    check_bind_exec("nosuid");
+    unsigned long long attrs[4] = {0, MS_NOSUID, 0, 0};
+    CHECK(syscall(SYS_mount_setattr, AT_FDCWD, "/tmp/pm-bind", 0, attrs, sizeof attrs) == 0);
+    check_bind_exec("both");
+    attrs[0] = MS_NOSUID;
+    attrs[1] = 0;
+    CHECK(syscall(SYS_mount_setattr, AT_FDCWD, "/tmp/pm-bind", 0, attrs, sizeof attrs) == 0);
+    check_bind_exec("nosuid");
+    CHECK(umount("/tmp/pm-bind") == 0);
     // A script carrying the setuid bit: ignored, like Linux. The interpreter
     // reads it unprivileged, so it stays world-readable.
     int fd = open("/tmp/pm/script", O_CREAT | O_WRONLY | O_TRUNC, 0711);
