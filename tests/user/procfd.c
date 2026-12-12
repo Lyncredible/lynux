@@ -301,15 +301,39 @@ static void pidfd_tests(void) {
     k = fork();
     if (k == 0) _exit(7);
     CHECK(waitid(P_PID, k, &si, WEXITED) == 0 && si.si_code == CLD_EXITED && si.si_status == 7 && si.si_pid == k);
+    // Keep the resumed child alive until its continuation is consumed.
+    int gate[2];
+    CHECK(pipe(gate) == 0);
     k = fork();
     if (k == 0) {
+        close(gate[1]);
         raise(SIGSTOP);
+        if (read(gate[0], &c, 1) != 1) _exit(4);
         _exit(3);
     }
     CHECK(waitid(P_PID, k, &si, WSTOPPED) == 0 && si.si_code == CLD_STOPPED && si.si_status == SIGSTOP);
     kill(k, SIGCONT);
     CHECK(waitid(P_PID, k, &si, WCONTINUED) == 0 && si.si_code == CLD_CONTINUED && si.si_status == SIGCONT);
+    close(gate[0]);
+    CHECK(write(gate[1], "x", 1) == 1);
+    close(gate[1]);
     CHECK(waitid(P_ALL, 0, &si, WEXITED) == 0 && si.si_pid == k && si.si_status == 3);
+
+    // Force the other ordering. A zombie left by WNOWAIT cannot
+    // generate another job-control event, even with WNOHANG.
+    k = fork();
+    CHECK(k >= 0);
+    if (!k) {
+        raise(SIGSTOP);
+        _exit(5);
+    }
+    CHECK(waitid(P_PID, k, &si, WSTOPPED) == 0 && si.si_code == CLD_STOPPED);
+    CHECK(kill(k, SIGCONT) == 0);
+    CHECK(waitid(P_PID, k, &si, WEXITED | WNOWAIT) == 0 && si.si_status == 5);
+    CHECK(waitid(P_PID, k, &si, WCONTINUED | WNOHANG) == -1 && errno == ECHILD);
+    CHECK(waitid(P_PID, k, &si, WSTOPPED | WNOHANG) == -1 && errno == ECHILD);
+    CHECK(waitid(P_PID, k, &si, WCONTINUED) == -1 && errno == ECHILD);
+    CHECK(waitid(P_PID, k, &si, WEXITED) == 0 && si.si_status == 5);
     // WNOWAIT still reports the child's resource usage.
     k = fork();
     if (k == 0) {
