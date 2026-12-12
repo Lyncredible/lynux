@@ -8,10 +8,16 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include <sys/ptrace.h>
+#include <sys/mount.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <linux/capability.h>
+#include <sys/auxv.h>
 #include <sys/fsuid.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -450,6 +456,213 @@ static int after_exec(const char *want) {
     return cap_eff == b && cap_prm == b ? 0 : 22;
 }
 
+// Re-exec'd after a set-id exec: report the ids and AT_SECURE.
+static int su_after_exec(const char *want) {
+    uid_t r, e, sv;
+    gid_t gr, ge, gs;
+    if (getresuid(&r, &e, &sv) || getresgid(&gr, &ge, &gs)) return 20;
+    if (getauxval(AT_EUID) != e || getauxval(AT_EGID) != ge) return 26;
+    // All these copies are execute-only for uid 1000.
+    if (prctl(PR_GET_DUMPABLE) != 0) return 27;
+    int secure = getauxval(AT_SECURE) == 1;
+    if (!strcmp(want, "uid")) {
+        // setuid only: euid/suid/fsuid come from the file, the real id and
+        // the gids stay.
+        return r == 1000 && e == 0 && sv == 0 && gr == 1000 && ge == 1000 && gs == 1000
+                       && setfsuid(-1) == 0 && setfsgid(-1) == 1000 && secure
+               ? 0
+               : 21;
+    }
+    if (!strcmp(want, "gid")) {
+        // setgid only (with group execute): egid/saved/fs come from the file.
+        return r == 1000 && e == 1000 && sv == 1000 && gr == 1000 && ge == 0 && gs == 0
+                       && setfsuid(-1) == 1000 && setfsgid(-1) == 0 && secure
+               ? 0
+               : 22;
+    }
+    if (!strcmp(want, "both")) {
+        return r == 1000 && e == 0 && sv == 0 && gr == 1000 && ge == 0 && gs == 0
+                       && setfsuid(-1) == 0 && setfsgid(-1) == 0 && secure
+               ? 0
+               : 23;
+    }
+    // Tracing and sharing suppress elevation after the AT_SECURE decision.
+    int downgraded = !strcmp(want, "traced") || !strcmp(want, "shared");
+    if (r != 1000 || e != 1000 || sv != 1000 || gr != 1000 || ge != 1000 || gs != 1000 ||
+        secure != downgraded)
+        return 24;
+    return 0;
+}
+
+// The old image must never observe the new program's credentials.
+static atomic_int observing;
+static void *observe_ids(void *arg) {
+    atomic_store(&observing, 1);
+    for (;;) {
+        if (geteuid() != 1000 || getegid() != 1000) _exit(40);
+    }
+    return NULL;
+}
+
+static void drop_ids(void) {
+    if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+}
+
+static atomic_int start_drop;
+
+static void *drop_during_exec(void *unused) {
+    while (!atomic_load(&start_drop)) sched_yield();
+    // Use the raw syscall to avoid libc's cross-thread signal rendezvous.
+    if (syscall(SYS_setresuid, 1000, 1000, 1000)) _exit(50);
+    return NULL;
+}
+
+static void check_plain_exec(void) {
+    pthread_t sibling;
+    if (pthread_create(&sibling, NULL, drop_during_exec, NULL)) _exit(51);
+    atomic_store(&start_drop, 1);
+    for (;;) {
+        execl("/tmp/pm/plain", "perm", "--plain-race", (char *)NULL);
+        if (errno != EAGAIN) _exit(52);
+    }
+}
+
+static void check_traced_exec(void) {
+    // The tracer and tracee both lack CAP_SYS_PTRACE.
+    drop_ids();
+    pid_t child = fork();
+    if (child < 0) _exit(30);
+    if (!child) {
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL)) _exit(31);
+        execl("/tmp/pm/both", "perm", "--su", "traced", (char *)NULL);
+        _exit(32);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFSTOPPED(status) ||
+        WSTOPSIG(status) != SIGTRAP) _exit(33);
+    if (ptrace(PTRACE_CONT, child, NULL, NULL)) _exit(34);
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) _exit(35);
+    _exit(WEXITSTATUS(status));
+}
+
+static void check_bind_exec(const char *want) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        drop_ids();
+        execl("/tmp/pm-bind/both", "perm", "--su", want, (char *)NULL);
+        _exit(44);
+    }
+    int ws;
+    CHECK(waitpid(child, &ws, 0) == child && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+}
+
+// setuid/setgid on exec: the final image's bits decide (a script's own bits
+// are ignored -- Linux re-execs the interpreter), NO_NEW_PRIVS suppresses the
+// elevation, and the raised ids show up in getresuid/getresgid and AT_SECURE.
+static void setid_checks(void) {
+    // Root-owned copies of ourselves at various modes (the initrd makes
+    // everything uid 0; root's chmod keeps the set-id bits).
+    char exe[128];
+    ssize_t l = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    CHECK(l > 0 && (size_t)l < sizeof exe - 1);
+    exe[l] = 0;
+    static const char *names[] = {"/tmp/pm/su", "/tmp/pm/sg", "/tmp/pm/both", "/tmp/pm/plain"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int in = open(exe, O_RDONLY);
+        CHECK(in >= 0);
+        int out = open(names[i], O_CREAT | O_WRONLY | O_TRUNC, 0711);
+        CHECK(out >= 0);
+        char buf[1 << 16];
+        ssize_t n;
+        while ((n = read(in, buf, sizeof buf)) > 0) CHECK(write(out, buf, (size_t)n) == n);
+        CHECK(n == 0);
+        close(in);
+        close(out);
+    }
+    CHECK(chmod("/tmp/pm/su", 04711) == 0);
+    CHECK(chmod("/tmp/pm/sg", 02711) == 0);
+    CHECK(chmod("/tmp/pm/both", 06711) == 0);
+    // The same inode reached through a different mount follows that
+    // mount's flags. Exercise both old and new mount interfaces.
+    CHECK(mkdir("/tmp/pm-bind", 0755) == 0);
+    CHECK(mount("/tmp/pm", "/tmp/pm-bind", NULL, MS_BIND, NULL) == 0);
+    CHECK(mount(NULL, "/tmp/pm-bind", NULL, MS_BIND | MS_REMOUNT | MS_NOSUID, NULL) == 0);
+    check_bind_exec("nosuid");
+    unsigned long long attrs[4] = {0, MS_NOSUID, 0, 0};
+    CHECK(syscall(SYS_mount_setattr, AT_FDCWD, "/tmp/pm-bind", 0, attrs, sizeof attrs) == 0);
+    check_bind_exec("both");
+    attrs[0] = MS_NOSUID;
+    attrs[1] = 0;
+    CHECK(syscall(SYS_mount_setattr, AT_FDCWD, "/tmp/pm-bind", 0, attrs, sizeof attrs) == 0);
+    check_bind_exec("nosuid");
+    CHECK(umount("/tmp/pm-bind") == 0);
+    // A script carrying the setuid bit: ignored, like Linux. The interpreter
+    // reads it unprivileged, so it stays world-readable.
+    int fd = open("/tmp/pm/script", O_CREAT | O_WRONLY | O_TRUNC, 0711);
+    CHECK(fd >= 0);
+    static const char script[] = "#!/bin/sh\nexec /tmp/pm/plain --su script\n";
+    CHECK(write(fd, script, sizeof script - 1) == (ssize_t)(sizeof script - 1));
+    close(fd);
+    CHECK(chmod("/tmp/pm/script", 04755) == 0);
+
+    struct {
+        const char *prog;
+        const char *want;
+        int nnp;
+    } cases[] = {
+        {"/tmp/pm/su", "uid", 0},
+        {"/tmp/pm/sg", "gid", 0},
+        {"/tmp/pm/both", "both", 0},
+        {"/tmp/pm/plain", "plain", 0},
+        {"/tmp/pm/su", "nnp", 1},
+        {"/tmp/pm/script", "script", 0},
+    };
+    int ws;
+    pid_t traced = fork();
+    CHECK(traced >= 0);
+    if (!traced) check_traced_exec();
+    CHECK(waitpid(traced, &ws, 0) == traced && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    pid_t threaded = fork();
+    CHECK(threaded >= 0);
+    if (!threaded) {
+        drop_ids();
+        pthread_t sibling;
+        if (pthread_create(&sibling, NULL, observe_ids, NULL)) _exit(41);
+        while (!atomic_load(&observing)) sched_yield();
+        execl("/tmp/pm/both", "perm", "--su", "both", (char *)NULL);
+        _exit(42);
+    }
+    CHECK(waitpid(threaded, &ws, 0) == threaded && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        pid_t plain = fork();
+        CHECK(plain >= 0);
+        if (!plain) check_plain_exec();
+        CHECK(waitpid(plain, &ws, 0) == plain && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    }
+    pid_t shared = syscall(SYS_clone, CLONE_FS | SIGCHLD, NULL, NULL, NULL, 0);
+    CHECK(shared >= 0);
+    if (!shared) {
+        drop_ids();
+        execl("/tmp/pm/both", "perm", "--su", "shared", (char *)NULL);
+        _exit(43);
+    }
+    CHECK(waitpid(shared, &ws, 0) == shared && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        pid_t k = fork();
+        CHECK(k >= 0);
+        if (k == 0) {
+            if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+            if (cases[i].nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(3);
+            execl(cases[i].prog, "perm", "--su", cases[i].want, (char *)NULL);
+            _exit(4);
+        }
+        CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws));
+        if (WEXITSTATUS(ws)) printf("setid %s child %d\n", cases[i].want, WEXITSTATUS(ws));
+        CHECK(WEXITSTATUS(ws) == 0);
+    }
+}
+
 // Unprivileged run on a Linux host: the same rules against root-owned
 // system files (the root fixtures need privilege).
 static void host_checks(void) {
@@ -517,6 +730,15 @@ static void host_checks(void) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--caps")) return after_exec(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--plain-race")) {
+        // Either exec wins, or the drop wins. Never mix the old effective
+        // ID with a new real ID or report stale IDs to the dynamic loader.
+        uid_t r, e, saved;
+        if (getresuid(&r, &e, &saved)) return 53;
+        return r == e && r == saved && getauxval(AT_UID) == r &&
+               getauxval(AT_EUID) == e && !getauxval(AT_SECURE) ? 0 : 54;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--su")) return su_after_exec(argv[2]);
     cap_common();
     if (geteuid() != 0) {
         host_checks();
@@ -581,6 +803,7 @@ int main(int argc, char **argv) {
     if (WEXITSTATUS(ws)) printf("child exit %d\n", WEXITSTATUS(ws));
     CHECK(WEXITSTATUS(ws) == 0);
     cap_root();
+    setid_checks();
     if (fails == 0) printf("TEST PASS perm\n");
     return fails != 0;
 }

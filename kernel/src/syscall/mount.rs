@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
@@ -133,6 +134,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let ro = flags & MS_RDONLY != 0;
+    let nosuid = flags & MS_NOSUID != 0;
     if flags & MS_REMOUNT != 0 {
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
         let target = path::abs_path(&path::root_path(), &t.path);
@@ -144,7 +146,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(info.dev, ro);
         }
-        path::set_mount_ro_at(&target, ro)?;
+        path::set_mount_flags_at(&target, ro, nosuid)?;
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
@@ -165,6 +167,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
+        let nosuid = path::nosuid_at(&s.path);
         path::mount(
             t.node,
             s.node,
@@ -173,6 +176,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
                 target: path::abs_path(&rp, &t.path),
                 fstype: "none".into(),
                 ro,
+                nosuid,
                 dev,
             },
         );
@@ -189,6 +193,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             source,
             target: path::abs_path(&rp, &t.path),
             fstype: ty,
+            nosuid,
             ro,
             dev,
         },

@@ -171,9 +171,10 @@ fn fix_caps(old: &Cred, new: &mut Cred, root: u32) {
 /// root (real or effective) gets the bounding set (plus inheritable) as
 /// permitted, effective if euid 0; anyone else ends up with none (and
 /// NO_NEW_PRIVS never adds). KEEPCAPS is reset.
-pub fn exec(p: &Process) {
+pub fn exec(p: &Process, euid: u32, egid: u32) {
     let root = p.ns.lock().user.root();
     let mut c = p.cred.lock();
+    (c.euid, c.egid) = (euid, egid);
     // The saved and fs ids take the (final) effective ones.
     (c.suid, c.fsuid, c.sgid, c.fsgid) = (c.euid, c.euid, c.egid, c.egid);
     let old_prm = c.prm;

@@ -213,8 +213,16 @@ fn cpuid_edx1() -> u64 {
     edx as u64
 }
 
-/// Build a new address space for `node` (already resolved; `path` for AT_EXECFN).
-pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) -> KResult<Image> {
+/// Build a new address space for `node` (already resolved; `path` for AT_EXECFN;
+/// proposed credentials are private until the old threads have exited).
+pub fn load(
+    node: &Arc<dyn Node>,
+    path: &str,
+    argv: &[String],
+    envp: &[String],
+    cred: &crate::task::cred::Cred,
+    secure: bool,
+) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
     }
@@ -283,7 +291,6 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
-    let cred = *crate::task::current().process.cred.lock();
     let auxv: Vec<(u64, u64)> = vec![
         (AT_PHDR, phdr),
         (AT_PHENT, 56),
@@ -296,7 +303,7 @@ pub fn load(node: &Arc<dyn Node>, path: &str, argv: &[String], envp: &[String]) 
         (AT_EUID, crate::userns::munge(cred.euid, false) as u64),
         (AT_GID, crate::userns::munge(cred.gid, true) as u64),
         (AT_EGID, crate::userns::munge(cred.egid, true) as u64),
-        (AT_SECURE, 0),
+        (AT_SECURE, secure as u64),
         (AT_RANDOM, str_base + rand_off),
         (AT_HWCAP, cpuid_edx1()),
         (AT_HWCAP2, 0),

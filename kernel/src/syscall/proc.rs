@@ -98,6 +98,12 @@ fn do_clone(
     };
     let tid = alloc_tid();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
+        // Keep CLONE_FS from acquiring a new external reference between
+        // exec's last shared-context check and its thread-group teardown.
+        let _guard = me.process.exec_guard.lock();
+        if me.process.exec_task.load(Ordering::Acquire) != 0 {
+            return Err(EAGAIN);
+        }
         let i = me.inner.lock();
         (
             i.mm.clone(),
@@ -230,7 +236,15 @@ fn do_clone(
     if sched.0 & 0x4000_0000 == 0 {
         *child.sched.lock() = sched;
     }
-    process.threads.lock().push(child.clone());
+    {
+        let mut threads = process.threads.lock();
+        if process.exec_task.load(Ordering::Acquire) != 0 {
+            drop(threads);
+            crate::task::unregister_task(tid);
+            return Err(EAGAIN);
+        }
+        threads.push(child.clone());
+    }
     // The parent sees the child's number in its namespace; the child its own.
     // The child exists now: a fault in these stores is ignored, as Linux.
     let vtid = crate::pidns::vnr(tid);
@@ -288,41 +302,96 @@ pub fn sys_execve(
         p.clone()
     };
     let (node, ipath, argv, exe) = crate::exec::resolve_script(node, shown, argv)?;
-    let img = crate::exec::load(&node, &ipath, &argv, &envp)?;
+    // Only the final interpreter can confer set-ID credentials. Stage
+    // them privately for the ELF auxv, including on load failure.
+    let st = node.stat();
+    let (mut next, ns) = crate::task::cred::current_cred();
+    let old = next;
+    if next.no_new_privs {
+        (next.euid, next.egid) = (next.uid, next.gid);
+    } else if st.mode & 0o6000 != 0
+        && ns.up(st.uid, false).is_some()
+        && ns.up(st.gid, true).is_some()
+        && !crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon))
+    {
+        if st.mode & crate::fs::perm::S_ISUID != 0 {
+            next.euid = st.uid;
+        }
+        if st.mode & (crate::fs::perm::S_ISGID | 0o010) == (crate::fs::perm::S_ISGID | 0o010) {
+            next.egid = st.gid;
+        }
+    }
+    // Linux records secure execution before the unsafe-exec downgrade.
+    // The dynamic linker still needs AT_SECURE when tracing or CLONE_FS
+    // prevents a file from granting the requested effective IDs.
+    let secure = next.euid != next.uid || next.egid != next.gid;
+    if secure && restricted_exec() {
+        (next.euid, next.egid) = (next.uid, next.gid);
+    }
+    let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok();
+    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure)?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
     } else {
         p.clone()
     };
-    exec_commit(tf, img, &exe.unwrap_or(canon), &comm)?;
+    exec_commit(tf, img, &exe.unwrap_or(canon), &comm, &next, readable, &old)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
 
-fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &str) -> KResult<()> {
+fn restricted_exec() -> bool {
     let me = current();
-    // Linux de_thread(): kill the process's other threads and wait for
-    // them to go; the group lives on through the execing thread. A
-    // second exec of the same process fails while the first is under
-    // way, like Linux's -EAGAIN.
-    if me.process.exec_task.load(Ordering::Acquire) != 0 {
-        return Err(EAGAIN);
+    if crate::task::ptrace::restrict_exec(me) {
+        return true;
     }
-    let others: alloc::vec::Vec<_> = me
-        .process
-        .threads
-        .lock()
+    // CLONE_FS is safe within this thread group: de_thread removes
+    // siblings before the new credentials become visible.
+    let fs = me.fs();
+    let threads = me.process.threads.lock();
+    let local = threads
         .iter()
-        .filter(|t| t.tid != me.tid)
-        .cloned()
-        .collect();
+        .filter(|t| Arc::ptr_eq(&t.inner.lock().fs, &fs))
+        .count();
+    // Conservative for transient references, e.g. a procfs cwd reader.
+    Arc::strong_count(&fs) > local + 1
+}
+
+fn exec_commit(
+    tf: &mut TrapFrame,
+    img: crate::exec::Image,
+    path: &str,
+    name: &str,
+    next: &crate::task::cred::Cred,
+    readable: bool,
+    old: &crate::task::cred::Cred,
+) -> KResult<()> {
+    let me = current();
+    let others: alloc::vec::Vec<_> = {
+        let _guard = me.process.exec_guard.lock();
+        // A new tracer or fs sharer would invalidate the staged auxv.
+        // Retry rather than installing a stack with the wrong IDs.
+        let changing = (old.euid, old.egid) != (next.euid, next.egid) && !next.no_new_privs;
+        if (changing && restricted_exec()) || *me.process.cred.lock() != *old {
+            return Err(EAGAIN);
+        }
+        let threads = me.process.threads.lock();
+        me.process
+            .exec_task
+            .compare_exchange(0, me.tid, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| EAGAIN)?;
+        threads
+            .iter()
+            .filter(|t| t.tid != me.tid)
+            .cloned()
+            .collect()
+    };
     if !others.is_empty() {
         // While the group exec is in progress, their SIGKILL is a
         // thread-only death (handle_signals checks exec_task).
         let p = me.process.clone();
         let tid = me.tid;
-        p.exec_task.store(tid, Ordering::Release);
         for o in others {
             crate::task::signal::send_thread(&o, crate::task::signal::SIGKILL);
         }
@@ -330,7 +399,12 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
             let th = p.threads.lock();
             (th.len() == 1 && th[0].tid == tid).then_some(())
         });
-        p.exec_task.store(0, Ordering::Release);
+    }
+    // A sibling may have been inside setresuid when we sent SIGKILL.
+    // Now that all siblings are gone no writer can race this final check.
+    if *me.process.cred.lock() != *old {
+        me.process.exec_task.store(0, Ordering::Release);
+        return Err(EAGAIN);
     }
     crate::mm::vm::activate(&img.mm);
     let old_files = {
@@ -352,9 +426,11 @@ fn exec_commit(tf: &mut TrapFrame, img: crate::exec::Image, path: &str, name: &s
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
-    // A new image is dumpable again (set-id binaries aren't honored).
-    me.process.dumpable.store(true, Ordering::Relaxed);
-    crate::task::cred::exec(&me.process);
+    // An execute-only image must not be exposed through a core dump.
+    let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
+    me.process.dumpable.store(dumpable, Ordering::Relaxed);
+    crate::task::cred::exec(&me.process, next.euid, next.egid);
+    me.process.exec_task.store(0, Ordering::Release);
     {
         let mut s = me.process.sig.lock();
         for a in s.actions.iter_mut() {

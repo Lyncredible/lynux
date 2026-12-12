@@ -11,6 +11,7 @@ pub struct MountInfo {
     pub target: String,
     pub fstype: String,
     pub ro: bool,
+    pub nosuid: bool,
     /// st_dev of the mounted filesystem.
     pub dev: u64,
 }
@@ -82,6 +83,7 @@ impl MntNs {
                     target: "/".into(),
                     fstype: "rootfs".into(),
                     ro: false,
+                    nosuid: false,
                     dev: 0,
                 })
             },
@@ -208,7 +210,7 @@ pub fn umount(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
 pub fn ro_at(abs: &str) -> bool {
     if let Some((id, rest)) = detached_id(abs) {
         return match mnt_ref(id) {
-            Some(MntRef::Detached { ro, dev }) => ro || sb_ro(dev),
+            Some(MntRef::Detached { ro, dev, .. }) => ro || sb_ro(dev),
             Some(MntRef::Attached(t)) => ro_at(&abs_path(&t, &rest)),
             None => false,
         };
@@ -227,6 +229,28 @@ pub fn ro_at(abs: &str) -> bool {
     })
 }
 
+/// Look up the final executable's mount, including detached mount FDs.
+pub fn nosuid_at(rel: &str) -> bool {
+    let abs = if let Some((id, rest)) = detached_id(rel) {
+        match mnt_ref(id) {
+            Some(MntRef::Detached { nosuid, .. }) => return nosuid,
+            Some(MntRef::Attached(t)) => abs_path(&t, &rest),
+            None => return true,
+        }
+    } else {
+        abs_path(&root_path(), rel)
+    };
+    let ns = table();
+    let best = ns
+        .mounts
+        .lock()
+        .iter()
+        .filter(|x| beneath(&abs, &x.info.target).is_some())
+        .max_by_key(|x| x.info.target.len())
+        .map(|x| x.info.nosuid);
+    best.unwrap_or_else(|| ns.root_info().nosuid)
+}
+
 /// A mount made by fsmount or open_tree(OPEN_TREE_CLONE): paths under it
 /// start with `detached_path(id)` (it has no place in the namespace), so
 /// lookups through it still know which mount they are in.
@@ -234,6 +258,7 @@ pub fn ro_at(abs: &str) -> bool {
 pub enum MntRef {
     Detached {
         ro: bool,
+        nosuid: bool,
         dev: u64,
     },
     /// Attached since (move_mount) at this namespace path.
@@ -248,11 +273,11 @@ static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, (MntRef, usize)>> =
 static NEXT_MNT_REF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// A new detached mount reference.
-pub fn new_mnt_ref(ro: bool, dev: u64) -> u64 {
+pub fn new_mnt_ref(ro: bool, nosuid: bool, dev: u64) -> u64 {
     let id = NEXT_MNT_REF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     MNT_REFS
         .lock()
-        .insert(id, (MntRef::Detached { ro, dev }, 0));
+        .insert(id, (MntRef::Detached { ro, nosuid, dev }, 0));
     id
 }
 
@@ -363,7 +388,7 @@ pub fn sb_admin(dev: u64) -> KResult<()> {
 
 /// Set the mount at namespace path `target` read-only or writable; EINVAL
 /// if nothing is mounted there.
-pub fn set_mount_ro_at(target: &str, ro: bool) -> KResult<()> {
+pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
     let ns = table();
     let mut m = ns.mounts.lock();
     let x = m
@@ -371,10 +396,11 @@ pub fn set_mount_ro_at(target: &str, ro: bool) -> KResult<()> {
         .rev()
         .find(|x| x.info.target == target)
         .ok_or(EINVAL)?;
-    if x.lock_ro && !ro {
+    if (x.lock_ro && !ro) || (x.locked && x.info.nosuid && !nosuid) {
         return Err(EPERM);
     }
     x.info.ro = ro;
+    x.info.nosuid = nosuid;
     Ok(())
 }
 

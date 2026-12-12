@@ -61,3 +61,13 @@ Verified by terminal workloads from `rootfs/extra.txt` (python3, gcc/make, vim, 
 | 44 | [Virtual terminals and keyboard](tasks/44-vt.md) | [x] |
 | 45 | [Build Lynux in the VM](tasks/45-rust-vm.md) | [x] |
 | 46 | [Non-root zsh process substitution over SSH](tasks/46-zsh-pipes.md) | [x] |
+
+## Linux ABI parity
+
+The completion criterion is parity with standard Linux across the ABI and zero open PRs.
+The SSH development workflow is one regression target. Unchecked interfaces remain open.
+
+| # | Task | Status |
+|---|------|--------|
+| 47 | [Set-ID exec and chsh](tasks/47-setid.md) | [~] |
+| 48 | [Linux ABI comparison](tasks/48-abi.md) | [~] |

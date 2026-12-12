@@ -186,6 +186,7 @@ fn mount_disk_root(cmdline: &str) {
                 target: "/".into(),
                 fstype: "ext3".into(),
                 ro,
+                nosuid: false,
                 dev: rdev,
             });
             kprintln!("root: {} ({})", dev, if ro { "ro" } else { "rw" });
