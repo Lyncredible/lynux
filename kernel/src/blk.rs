@@ -500,6 +500,9 @@ struct BlkNode {
 }
 
 impl Node for BlkNode {
+    fn fsync(&self) -> KResult<()> {
+        self.disk.flush()
+    }
     fn stat(&self) -> Stat {
         self.inode.stat()
     }

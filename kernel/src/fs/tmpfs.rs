@@ -213,6 +213,10 @@ impl TmpNode {
 }
 
 impl Node for TmpNode {
+    fn fsync(&self) -> KResult<()> {
+        // tmpfs data and metadata are already in memory.
+        Ok(())
+    }
     fn statfs(&self) -> Option<StatFs> {
         if let Some(&(max, used, _)) = LIMITS.lock().get(&self.dev) {
             let free = max.saturating_sub(used);

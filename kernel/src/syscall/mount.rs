@@ -331,11 +331,7 @@ pub fn sys_syncfs(fd: i32) -> KResult<u64> {
 }
 
 pub fn sys_fsync(fd: i32) -> KResult<u64> {
-    let f = io_file(fd)?;
-    if matches!(f.node.kind(), Kind::Fifo | Kind::Socket) {
-        return Err(EINVAL);
-    }
-    f.node.fsync()?;
+    io_file(fd)?.node.fsync()?;
     Ok(0)
 }
 
