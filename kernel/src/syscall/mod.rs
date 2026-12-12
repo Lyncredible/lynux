@@ -219,7 +219,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Ok(0)
         }
         25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
-        26 | 162 | 306 => mount::sys_sync(), // msync, sync, syncfs
+        26 | 162 => mount::sys_sync(), // msync, sync
+        306 => mount::sys_syncfs(i(a[0])),
         // xattrs (not stored yet): no attributes exist, setting is unsupported.
         463..=466 => xattr::sys_xattrat(nr, a),
         188..=199 => {
@@ -453,7 +454,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS),       // rseq: glibc copes
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
-        221 => Ok(0),             // fadvise64
+        221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
         275 | 276 | 278 => Err(ENOSYS), // splice, tee, vmsplice: callers fall back
         435 => proc::sys_clone3(tf, a[0], a[1]),

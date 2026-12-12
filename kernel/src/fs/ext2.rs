@@ -2696,6 +2696,10 @@ impl Node for Inode {
         e.disk.flush()
     }
 
+    /// Flush the filesystem containing this node.
+    fn syncfs(&self) -> KResult<()> {
+        self.fs.sync()
+    }
     fn statfs(&self) -> Option<StatFs> {
         Some(self.fs.statfs())
     }
