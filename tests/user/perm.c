@@ -8,6 +8,10 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include <sys/ptrace.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -456,6 +460,7 @@ static int su_after_exec(const char *want) {
     uid_t r, e, sv;
     gid_t gr, ge, gs;
     if (getresuid(&r, &e, &sv) || getresgid(&gr, &ge, &gs)) return 20;
+    if (getauxval(AT_EUID) != e || getauxval(AT_EGID) != ge) return 26;
     int secure = getauxval(AT_SECURE) == 1;
     if (!strcmp(want, "uid")) {
         // setuid only: euid/suid/fsuid come from the file, the real id and
@@ -483,6 +488,38 @@ static int su_after_exec(const char *want) {
         secure)
         return 24;
     return 0;
+}
+
+// The old image must never observe the new program's credentials.
+static atomic_int observing;
+static void *observe_ids(void *arg) {
+    atomic_store(&observing, 1);
+    for (;;) {
+        if (geteuid() != 1000 || getegid() != 1000) _exit(40);
+    }
+    return NULL;
+}
+
+static void drop_ids(void) {
+    if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+}
+
+static void check_traced_exec(void) {
+    // The tracer and tracee both lack CAP_SYS_PTRACE.
+    drop_ids();
+    pid_t child = fork();
+    if (child < 0) _exit(30);
+    if (!child) {
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL)) _exit(31);
+        execl("/tmp/pm/both", "perm", "--su", "traced", (char *)NULL);
+        _exit(32);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFSTOPPED(status) ||
+        WSTOPSIG(status) != SIGTRAP) _exit(33);
+    if (ptrace(PTRACE_CONT, child, NULL, NULL)) _exit(34);
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) _exit(35);
+    _exit(WEXITSTATUS(status));
 }
 
 // setuid/setgid on exec: the final image's bits decide (a script's own bits
@@ -533,6 +570,29 @@ static void setid_checks(void) {
         {"/tmp/pm/script", "script", 0},
     };
     int ws;
+    pid_t traced = fork();
+    CHECK(traced >= 0);
+    if (!traced) check_traced_exec();
+    CHECK(waitpid(traced, &ws, 0) == traced && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    pid_t threaded = fork();
+    CHECK(threaded >= 0);
+    if (!threaded) {
+        drop_ids();
+        pthread_t sibling;
+        if (pthread_create(&sibling, NULL, observe_ids, NULL)) _exit(41);
+        while (!atomic_load(&observing)) sched_yield();
+        execl("/tmp/pm/both", "perm", "--su", "both", (char *)NULL);
+        _exit(42);
+    }
+    CHECK(waitpid(threaded, &ws, 0) == threaded && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+    pid_t shared = syscall(SYS_clone, CLONE_FS | SIGCHLD, NULL, NULL, NULL, 0);
+    CHECK(shared >= 0);
+    if (!shared) {
+        drop_ids();
+        execl("/tmp/pm/both", "perm", "--su", "shared", (char *)NULL);
+        _exit(43);
+    }
+    CHECK(waitpid(shared, &ws, 0) == shared && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         pid_t k = fork();
         CHECK(k >= 0);

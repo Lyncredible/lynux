@@ -204,6 +204,8 @@ pub struct Process {
     /// threads exit thread-only at their next signal check (Linux:
     /// signal->group_exec_task).
     pub exec_task: AtomicU32,
+    /// Serialize ptrace attach with the final exec authorization check.
+    pub exec_guard: SpinLock<()>,
     pub stopped: AtomicBool,
     pub exe: SpinLock<String>,
     pub rlimits: SpinLock<[(u64, u64); 16]>,
@@ -268,6 +270,7 @@ impl Process {
             exit_code: AtomicI32::new(0),
             group_exiting: AtomicBool::new(false),
             exec_task: AtomicU32::new(0),
+            exec_guard: SpinLock::new(()),
             stopped: AtomicBool::new(false),
             exe: SpinLock::new(String::new()),
             rlimits: SpinLock::new(rl),

@@ -101,6 +101,19 @@ impl PtraceTask {
     }
 }
 
+pub fn restrict_exec(t: &Task) -> bool {
+    if !traced(t) {
+        return false;
+    }
+    let Some(tracer) = t.ptrace.st.lock().tracer.upgrade() else {
+        return true;
+    };
+    let ns = tracer.ns.lock().user.clone();
+    let c = *tracer.cred.lock();
+    let target = t.process.ns.lock().user.clone();
+    !super::cred::cred_ns_capable(&c, &ns, &target, super::cred::CAP_SYS_PTRACE)
+}
+
 fn traced(t: &Task) -> bool {
     t.ptrace.traced.load(Ordering::Relaxed)
 }
@@ -840,6 +853,10 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     }
     let t = crate::pidns::find_task(pid).ok_or(ESRCH)?;
     if req == ATTACH || req == SEIZE {
+        let _guard = t.process.exec_guard.lock();
+        if t.process.exec_task.load(Ordering::Acquire) != 0 {
+            return Err(EBUSY);
+        }
         if Arc::ptr_eq(&t.process, &me.process)
             || traced(&t)
             || t.process.pid == 1

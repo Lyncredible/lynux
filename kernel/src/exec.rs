@@ -214,13 +214,13 @@ fn cpuid_edx1() -> u64 {
 }
 
 /// Build a new address space for `node` (already resolved; `path` for AT_EXECFN;
-/// `secure` marks a set-id/privilege-raising exec for AT_SECURE).
+/// proposed credentials are private until the old threads have exited).
 pub fn load(
     node: &Arc<dyn Node>,
     path: &str,
     argv: &[String],
     envp: &[String],
-    secure: bool,
+    cred: &crate::task::cred::Cred,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
@@ -290,7 +290,7 @@ pub fn load(
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
-    let cred = *crate::task::current().process.cred.lock();
+    let secure = cred.euid != cred.uid || cred.egid != cred.gid;
     let auxv: Vec<(u64, u64)> = vec![
         (AT_PHDR, phdr),
         (AT_PHENT, 56),
