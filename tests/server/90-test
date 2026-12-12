@@ -8,6 +8,9 @@ SSH="ssh -i /root/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsF
 out=$($SSH dev@127.0.0.1 'echo $(id -un) $HOME $(pwd)' </dev/null) || fail "ssh"
 [ "$out" = "dev /home/dev /home/dev" ] || fail "ssh: $out"
 echo "ssh dev ok"
+# zsh process substitution reopens the creator's pipe through /proc/self/fd.
+out=$($SSH dev@127.0.0.1 'zsh -fc "source <(echo echo pipe-ok)"' </dev/null) || fail "zsh process substitution"
+[ "$out" = pipe-ok ] || fail "zsh pipe: $out"
 out=$($SSH dev@127.0.0.1 'node -e "console.log(6 * 7, require(\"os\").userInfo().username)"' </dev/null)
 [ "$out" = "42 dev" ] || fail "node: $out"
 out=$($SSH dev@127.0.0.1 'npm --version --no-update-notifier' </dev/null) || fail "npm: $out"
