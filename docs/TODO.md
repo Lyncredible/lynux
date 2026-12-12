@@ -73,3 +73,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 48 | [Linux ABI comparison](tasks/48-abi.md) | [~] |
 | 53 | [Regular file range copies](tasks/53-copy-range.md) | [x] |
 | 54 | [File advice and synchronization on disks and pseudo-filesystems](tasks/54-file-advice.md) | [x] |
+| 56 | [Process object comparison: kcmp](tasks/56-kcmp.md) | [x] |
