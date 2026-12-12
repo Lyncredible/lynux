@@ -77,6 +77,49 @@ impl End {
     }
 }
 
+/// Duplicate a prefix without advancing the source. Acquire both locks in
+/// inode order so two simultaneous transfers in opposite directions are safe.
+pub fn tee(input: &dyn Node, output: &dyn Node, len: usize, nonblock: bool) -> KResult<usize> {
+    let from = input.as_any().downcast_ref::<End>().ok_or(EINVAL)?;
+    let to = output.as_any().downcast_ref::<End>().ok_or(EINVAL)?;
+    if !from.read || !to.write {
+        return Err(EBADF);
+    }
+    let (src, dst) = (&from.pipe, &to.pipe);
+    if Arc::ptr_eq(src, dst) {
+        return Err(EINVAL);
+    }
+    let result = wait_event(&[&src.rq, &dst.wq], None, true, || {
+        let (a, mut b) = if src.ino < dst.ino {
+            (src.st.lock(), dst.st.lock())
+        } else {
+            let b = dst.st.lock();
+            (src.st.lock(), b)
+        };
+        if a.buf.is_empty() && a.writers != 0 {
+            return nonblock.then_some(Err(EAGAIN));
+        }
+        if b.readers == 0 {
+            return Some(Err(EPIPE));
+        }
+        let space = PIPE_BUF_SIZE - b.buf.len();
+        if space == 0 {
+            return nonblock.then_some(Err(EAGAIN));
+        }
+        let n = len.min(a.buf.len()).min(space);
+        if b.buf.try_reserve(n).is_err() {
+            return Some(Err(ENOMEM));
+        }
+        b.buf.extend(a.buf.iter().take(n).copied());
+        Some(Ok(n))
+    })
+    .map_err(|_| ERESTARTSYS)?;
+    if matches!(result, Ok(n) if n > 0) {
+        dst.changed();
+    }
+    result
+}
+
 impl Node for End {
     fn stat(&self) -> Stat {
         Stat {
