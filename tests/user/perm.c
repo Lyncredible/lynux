@@ -462,6 +462,8 @@ static int su_after_exec(const char *want) {
     gid_t gr, ge, gs;
     if (getresuid(&r, &e, &sv) || getresgid(&gr, &ge, &gs)) return 20;
     if (getauxval(AT_EUID) != e || getauxval(AT_EGID) != ge) return 26;
+    // All these copies are execute-only for uid 1000.
+    if (prctl(PR_GET_DUMPABLE) != 0) return 27;
     int secure = getauxval(AT_SECURE) == 1;
     if (!strcmp(want, "uid")) {
         // setuid only: euid/suid/fsuid come from the file, the real id and
@@ -484,9 +486,10 @@ static int su_after_exec(const char *want) {
                ? 0
                : 23;
     }
-    // plain, nnp and script: no elevation, not a secure exec.
+    // Tracing and sharing suppress elevation after the AT_SECURE decision.
+    int downgraded = !strcmp(want, "traced") || !strcmp(want, "shared");
     if (r != 1000 || e != 1000 || sv != 1000 || gr != 1000 || ge != 1000 || gs != 1000 ||
-        secure)
+        secure != downgraded)
         return 24;
     return 0;
 }

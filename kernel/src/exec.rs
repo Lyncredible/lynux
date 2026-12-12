@@ -221,6 +221,7 @@ pub fn load(
     argv: &[String],
     envp: &[String],
     cred: &crate::task::cred::Cred,
+    secure: bool,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
@@ -290,7 +291,6 @@ pub fn load(
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
-    let secure = cred.euid != cred.uid || cred.egid != cred.gid;
     let auxv: Vec<(u64, u64)> = vec![
         (AT_PHDR, phdr),
         (AT_PHENT, 56),

@@ -313,7 +313,6 @@ pub fn sys_execve(
         && ns.up(st.uid, false).is_some()
         && ns.up(st.gid, true).is_some()
         && !crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon))
-        && !restricted_exec()
     {
         if st.mode & crate::fs::perm::S_ISUID != 0 {
             next.euid = st.uid;
@@ -322,7 +321,15 @@ pub fn sys_execve(
             next.egid = st.gid;
         }
     }
-    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next)?;
+    // Linux records secure execution before the unsafe-exec downgrade.
+    // The dynamic linker still needs AT_SECURE when tracing or CLONE_FS
+    // prevents a file from granting the requested effective IDs.
+    let secure = next.euid != next.uid || next.egid != next.gid;
+    if secure && restricted_exec() {
+        (next.euid, next.egid) = (next.uid, next.gid);
+    }
+    let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok();
+    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure)?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
@@ -335,6 +342,7 @@ pub fn sys_execve(
         &exe.unwrap_or(canon),
         &comm,
         &next,
+        readable,
         old != (next.euid, next.egid) && !next.no_new_privs,
     )?;
     crate::task::ptrace::on_exec(tf);
@@ -363,6 +371,7 @@ fn exec_commit(
     path: &str,
     name: &str,
     next: &crate::task::cred::Cred,
+    readable: bool,
     changing: bool,
 ) -> KResult<()> {
     let me = current();
@@ -415,10 +424,8 @@ fn exec_commit(
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
-    // Linux: dumpable clears when the ids don't match after exec (set-id
-    // elevation, or a mismatch the process carried in; suid_dumpable
-    // defaults to 0), else the new image is dumpable again.
-    let dumpable = next.euid == next.uid && next.egid == next.gid;
+    // An execute-only image must not be exposed through a core dump.
+    let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
     crate::task::cred::exec(&me.process, next.euid, next.egid);
     me.process.exec_task.store(0, Ordering::Release);
