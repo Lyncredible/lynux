@@ -61,14 +61,23 @@ def register(test):
          initrd="build/rootfs-base.cpio", timeout=120, live=True)
     test("tty", "init=/tests/tty", ["TEST PASS tty"], initrd="build/rootfs-base.cpio",
          script=[("ready-vtime", "ab"), ("ready-queued", "xy")])
-    test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2"],
+    test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2", "AUDIT-RC-0", "FPATH-INTACT"],
          initrd="build/rootfs-base.cpio", script=[
              ("# ", "echo hi $((6*7))\r"),
              ("hi 42", "print -P '%n@%m'\r"),
              ("root@lynux", "stty -a | grep -q icanon && tty && echo tty-$((1+1))\r"),
              ("tty-2", "sleep 10\r"),
              ("sleep 10", "\x03"),
-             ("# ", "exit 0\r"),
+             # The completion stack: group-writable system directories make
+             # compaudit flag them and compinit strip them from fpath, so
+             # compdump goes "missing" and dotfile flows die half-loaded.
+             # On a non-zero RC the audit's own output is printed: runner
+             # environments differ in what lands in fpath (e.g. systemd/curl
+             # populate vendor-completions), and a silent timeout would hide
+             # which directory compaudit actually flagged.
+             ("# ", "autoload -Uz compaudit; out=$(compaudit 2>&1); r=$?; echo AUDIT-RC-$r; [ $r -eq 0 ] || { echo AUDIT-DETAIL; print -r -- \"$out\"; print -r -- \"FPATH-COUNT-$#fpath\"; }\r"),
+             ("AUDIT-RC-0", "autoload -Uz compinit; compinit -d /tmp/.zd >/dev/null 2>&1; r=STRIPPED; [[ ${fpath[(r)/usr/share/zsh/functions/Completion]} == /usr/share/zsh/functions/Completion ]] && r=INTACT; echo FPATH-$r\r"),
+             ("FPATH-INTACT", "exit 0\r"),
          ])
     # Hermetic version of the dotfiles flow (local HTTPS fixture, pinned inputs).
     test("zsh-plugins", "init=/bin/sh -- /tests/zsh-plugins.sh", ["setup done", "PLUGIN-LOADED", "git:main ?0", "git:main ?1", "Z-42"],
