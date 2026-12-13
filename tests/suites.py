@@ -93,6 +93,7 @@ def register(test):
     test("landlock", "init=/tests/landlock", ["args ok", "rules ok", "enforce ok", "TEST PASS landlock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("fdinfo", "init=/tests/fdinfo", ["epoll eventfd target == fstat", "inotify watch == stat, name_to_handle_at", "pidfd Pid == child", "statx / mnt_id == mountinfo: 1", "TEST PASS fdinfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("procthread", "init=/tests/procthread", ["Tgid == Pid == getpid: 1", "statm: size 1 resident 1 shared 1 text 1 lib 0 data 1 dt 0", "thread stat: pid == tid 1 comm (worker) state S flags 4194368 wchan 1 exit_signal -1", "thread children has child: 1", "TEST PASS procthread"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
     test("https", "init=/bin/sh -- /tests/https.sh", ["TEST PASS https"], initrd="build/rootfs-base.cpio",

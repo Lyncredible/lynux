@@ -90,9 +90,22 @@ impl Vma {
     }
 }
 
+/// Executable layout recorded at exec (/proc/PID/stat), as Linux's ELF
+/// loader: code from the executable PT_LOAD segments, data from the last.
+#[derive(Clone, Copy, Default)]
+pub struct Layout {
+    pub start_code: u64,
+    pub end_code: u64,
+    pub start_data: u64,
+    pub end_data: u64,
+    /// Initial stack pointer (argc).
+    pub start_stack: u64,
+}
+
 pub struct MmInner {
     pub root: u64,
     pub vmas: BTreeMap<u64, Vma>,
+    pub layout: Layout,
     pub brk_start: u64,
     pub brk: u64,
     pub exe: Option<String>,
@@ -264,6 +277,7 @@ impl Mm {
                 deferred: Vec::new(),
                 root,
                 vmas: BTreeMap::new(),
+                layout: Layout::default(),
                 brk_start: 0,
                 brk: 0,
                 exe: None,
@@ -287,6 +301,7 @@ impl Mm {
             let mut src = self.inner.lock();
             let mut dst = child.inner.lock();
             dst.vmas = src.vmas.clone();
+            dst.layout = src.layout;
             dst.brk_start = src.brk_start;
             dst.brk = src.brk;
             dst.exe = src.exe.clone();

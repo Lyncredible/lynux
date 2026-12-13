@@ -234,6 +234,25 @@ pub fn load(
     let mut m = mm.inner.lock();
     let bias = if elf.ty == ET_DYN { PIE_BASE } else { 0 };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
+    {
+        let (mut sc, mut ec, mut sd, mut ed) = (u64::MAX, 0, 0, 0);
+        for p in elf.phdrs.iter().filter(|p| p.ty == PT_LOAD) {
+            let exec = p.flags & 1 != 0;
+            if exec {
+                sc = sc.min(p.vaddr);
+                ec = ec.max(p.vaddr + p.filesz);
+            }
+            sd = sd.max(p.vaddr);
+            ed = ed.max(p.vaddr + p.filesz);
+        }
+        m.layout = crate::mm::vm::Layout {
+            start_code: sc.wrapping_add(bias),
+            end_code: ec + bias,
+            start_data: sd + bias,
+            end_data: ed + bias,
+            start_stack: 0,
+        };
+    }
     m.brk_start = top;
     m.brk = top;
     m.exe = Some(path.to_string());
@@ -346,6 +365,7 @@ pub fn load(
         .iter()
         .flat_map(|&(k, v)| k.to_le_bytes().into_iter().chain(v.to_le_bytes()))
         .collect();
+    m.layout.start_stack = sp;
     m.arg_start = str_base + argv_offs.first().copied().unwrap_or(0);
     m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);
     m.env_start = m.arg_end;

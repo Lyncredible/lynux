@@ -426,12 +426,41 @@ fn thread_of(pid: u32) -> KResult<Arc<task::Task>> {
         .ok_or(ENOENT)
 }
 
-fn fd_dir(pid: u32) -> Arc<dyn Node> {
+/// What a per-process directory shows: /proc/PID (`tid` None: the process,
+/// through its main thread) or /proc/PID/task/TID (that thread).
+#[derive(Clone, Copy)]
+struct Sel {
+    pid: u32,
+    tid: Option<u32>,
+}
+
+impl Sel {
+    fn thread(&self) -> KResult<Arc<task::Task>> {
+        match self.tid {
+            None => thread_of(self.pid),
+            Some(tid) => task::find_process(self.pid)
+                .and_then(|p| p.threads.lock().iter().find(|t| t.tid == tid).cloned())
+                .ok_or(ENOENT),
+        }
+    }
+    /// Thread directories number their entries apart from the process's.
+    fn ino(&self, kind: u32, extra: u32) -> u64 {
+        match self.tid {
+            None => ino_for(self.pid, kind, extra),
+            Some(tid) => ino_for(tid, kind + 16, extra),
+        }
+    }
+    fn dir(&self) -> Arc<dyn Node> {
+        task_dir(*self)
+    }
+}
+
+fn fd_dir(sel: Sel) -> Arc<dyn Node> {
     Arc::new(Dir {
-        ino: ino_for(pid, 1, 0),
-        parent: Some(Box::new(move || pid_dir(pid))),
+        ino: sel.ino(1, 0),
+        parent: Some(Box::new(move || sel.dir())),
         list: Box::new(move || {
-            let Ok(t) = thread_of(pid) else {
+            let Ok(t) = sel.thread() else {
                 return Vec::new();
             };
             let files = t.files();
@@ -445,11 +474,11 @@ fn fd_dir(pid: u32) -> Arc<dyn Node> {
         }),
         get: Box::new(move |name| {
             let fd: i32 = name.parse().map_err(|_| ENOENT)?;
-            let t = thread_of(pid)?;
+            let t = sel.thread()?;
             let f = t.files().lock().get(fd).map_err(|_| ENOENT)?;
             let f2 = f.clone();
             Ok(Arc::new(Link {
-                ino: ino_for(pid, 2, fd as u32),
+                ino: sel.ino(2, fd as u32),
                 target: Box::new(move || Ok(file_desc(&f))),
                 magic: Some(Box::new(move || Some((f2.node.clone(), f2.path.clone())))),
             }) as Arc<dyn Node>)
@@ -459,12 +488,12 @@ fn fd_dir(pid: u32) -> Arc<dyn Node> {
 
 /// /proc/PID/fdinfo: per descriptor, its position, open flags (with
 /// O_CLOEXEC from the descriptor), mount, inode and type-specific lines.
-fn fdinfo_dir(pid: u32) -> Arc<dyn Node> {
+fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
     Arc::new(Dir {
-        ino: ino_for(pid, 1, 1),
-        parent: Some(Box::new(move || pid_dir(pid))),
+        ino: sel.ino(1, 1),
+        parent: Some(Box::new(move || sel.dir())),
         list: Box::new(move || {
-            let Ok(t) = thread_of(pid) else {
+            let Ok(t) = sel.thread() else {
                 return Vec::new();
             };
             let files = t.files();
@@ -479,13 +508,13 @@ fn fdinfo_dir(pid: u32) -> Arc<dyn Node> {
         get: Box::new(move |name| {
             let fd: usize = name.parse().map_err(|_| ENOENT)?;
             // Exists while the descriptor does (looked up again on read).
-            let t = thread_of(pid)?;
+            let t = sel.thread()?;
             let present = t.files().lock().fds.get(fd).is_some_and(|e| e.is_some());
             if !present {
                 return Err(ENOENT);
             }
-            Ok(genf(ino_for(pid, 7, fd as u32), move || {
-                let Ok(t) = thread_of(pid) else {
+            Ok(genf(sel.ino(7, fd as u32), move || {
+                let Ok(t) = sel.thread() else {
                     return Vec::new();
                 };
                 let entry = t.files().lock().fds.get(fd).cloned().flatten();
@@ -533,13 +562,14 @@ fn cmdline_of(t: &task::Task, env: bool) -> Vec<u8> {
     out
 }
 
-fn state_char(p: &Process) -> char {
+/// State letter of thread `t` of `p` (the main thread for the process).
+fn thread_state(p: &Process, t: Option<&Arc<task::Task>>) -> char {
     if p.zombie.lock().is_some() {
         'Z'
     } else if p.stopped.load(core::sync::atomic::Ordering::Relaxed) {
         'T'
     } else {
-        match p.main_thread() {
+        match t {
             Some(t) if t.ptrace.st.lock().stopped => 't',
             Some(t) => match t.state() {
                 task::State::Running | task::State::Runnable => 'R',
@@ -552,44 +582,105 @@ fn state_char(p: &Process) -> char {
     }
 }
 
-/// Memory figures of a process: (vsize bytes, rss pages, mm layout).
-fn mem_of(p: &Process) -> (u64, u64, [u64; 7]) {
-    match p.main_thread() {
-        Some(t) => {
-            let mm = t.mm();
-            let (vs, rss) = (task::acct::vsize(&mm), task::acct::rss_pages(&mm));
-            let i = mm.inner.lock();
-            let (code_start, code_end) = i
-                .vmas
-                .values()
-                .find(|v| v.prot & 4 != 0 && v.file.is_some())
-                .map(|v| (v.start, v.end))
-                .unwrap_or((0, 0));
-            (
-                vs,
-                rss,
-                [
-                    code_start,
-                    code_end,
-                    i.brk_start,
-                    i.arg_start,
-                    i.arg_end,
-                    i.env_start,
-                    i.env_end,
-                ],
-            )
-        }
-        None => (0, 0, [0; 7]),
+fn state_name(c: char) -> &'static str {
+    match c {
+        'R' => "R (running)",
+        'S' => "S (sleeping)",
+        'D' => "D (disk sleep)",
+        'T' => "T (stopped)",
+        't' => "t (tracing stop)",
+        'X' => "X (dead)",
+        _ => "Z (zombie)",
     }
 }
 
-fn pid_stat(p: &Arc<Process>) -> String {
-    use task::acct::{clock_t, process_times};
-    let t = p.main_thread();
-    let comm = t
-        .as_ref()
-        .map(|t| t.inner.lock().comm.clone())
-        .unwrap_or_default();
+/// Memory figures of an address space, as /proc/PID/{status,statm,stat}
+/// report them (pages unless noted).
+#[derive(Default)]
+struct MemInfo {
+    vsize: u64,
+    rss_anon: u64,
+    rss_file: u64,
+    rss_shmem: u64,
+    data: u64,
+    stack: u64,
+    exec: u64,
+    pte_kb: u64,
+    layout: crate::mm::vm::Layout,
+    /// start_brk, arg_start, arg_end, env_start, env_end
+    l: [u64; 5],
+}
+
+impl MemInfo {
+    fn rss(&self) -> u64 {
+        self.rss_anon + self.rss_file + self.rss_shmem
+    }
+    /// VmExe pages: the code range, page-aligned outward.
+    fn text(&self) -> u64 {
+        let l = &self.layout;
+        if l.end_code <= l.start_code {
+            return 0;
+        }
+        ((l.end_code + 4095) & !4095).saturating_sub(l.start_code & !4095) / 4096
+    }
+}
+
+fn mem_info(p: &Process) -> MemInfo {
+    let Some(t) = p.main_thread() else {
+        return MemInfo::default();
+    };
+    let mm = t.mm();
+    let i = mm.inner.lock();
+    let mut m = MemInfo {
+        layout: i.layout,
+        l: [i.brk_start, i.arg_start, i.arg_end, i.env_start, i.env_end],
+        pte_kb: crate::mm::paging::count_user_tables(i.root) * 4,
+        ..Default::default()
+    };
+    for v in i.vmas.values() {
+        let pages = (v.end - v.start) / 4096;
+        m.vsize += v.end - v.start;
+        let stack = v.flags & crate::mm::vm::MAP_GROWSDOWN != 0 || v.name == "[stack]";
+        let write = v.prot & 2 != 0;
+        if stack {
+            m.stack += pages;
+        } else if write && !v.shared() {
+            m.data += pages;
+        } else if v.prot & 4 != 0 && !write {
+            m.exec += pages;
+        }
+        let st = vma_stats(i.root, v);
+        // tmpfs and MAP_SHARED anonymous memory is shmem; private copies
+        // of file pages are anonymous.
+        let shmem = v.file.as_ref().map_or(v.shared(), |f| {
+            f.as_any().downcast_ref::<super::tmpfs::TmpNode>().is_some()
+        });
+        let cow = if v.file.is_some() && !v.shared() {
+            st.private_dirty_kb / 4
+        } else {
+            0
+        };
+        if v.file.is_none() && !v.shared() {
+            m.rss_anon += st.pages;
+        } else if shmem {
+            m.rss_shmem += st.pages - cow;
+            m.rss_anon += cow;
+        } else {
+            m.rss_file += st.pages - cow;
+            m.rss_anon += cow;
+        }
+    }
+    m
+}
+
+/// /proc/PID/stat, or with `thread` /proc/PID/task/TID/stat: that
+/// thread's identity, state, counters and times.
+fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    use task::acct::{clock_t, process_counters, process_times};
+    let main = p.main_thread();
+    let t = thread.or(main.as_ref());
+    let comm = t.map(|t| t.inner.lock().comm.clone()).unwrap_or_default();
     let ppid = vnr(p.parent().map(|x| x.pid).unwrap_or(0));
     let tty = crate::tty::ctty_nr(p.sid());
     let tpgid = crate::tty::ctty_pgrp(p.sid());
@@ -598,14 +689,18 @@ fn pid_stat(p: &Arc<Process>) -> String {
     } else {
         tpgid
     };
-    let (u, st) = process_times(p);
-    let (cu, cs) = p.child_times.get();
-    let ctr = task::acct::process_counters(p);
-    let cctr = p.child_ctr.get();
-    let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
-    let (vsize, rss, l) = mem_of(p);
+    let ((u, st), ctr, (cu, cs), cctr) = match thread {
+        Some(t) => (t.times.get(), t.ctr.get(), (0, 0), [0; 6]),
+        None => (
+            process_times(p),
+            process_counters(p),
+            p.child_times.get(),
+            p.child_ctr.get(),
+        ),
+    };
+    let nice = p.nice.load(Relaxed);
+    let m = mem_info(p);
     let (mask, pend) = t
-        .as_ref()
         .map(|t| {
             let i = t.inner.lock();
             (i.sigmask, i.pending)
@@ -613,16 +708,31 @@ fn pid_stat(p: &Arc<Process>) -> String {
         .unwrap_or((0, 0));
     let (ign, caught) = sig_sets(p);
     let code = p.zombie.lock().unwrap_or(0);
+    let state = thread_state(p, t);
+    let id = t.map_or(p.pid, |t| t.tid);
+    let is_main = t.is_none_or(|t| t.tid == p.pid);
+    let flags = 0x40_0000
+        | if t.is_some_and(|t| t.forked.load(Relaxed)) {
+            0x40
+        } else {
+            0
+        };
+    let blocked = (state != 'R') as u8;
+    let (policy, rtprio) = t.map_or((0, 0), |t| *t.sched.lock());
+    let cpu = t.map_or(0, |t| t.cpu.load(Relaxed));
+    // Obsolete signal fields show only the first 31 signals, as Linux.
+    let low = |v: u64| v & 0x7fff_ffff;
     format!(
-        "{} ({}) {} {} {} {} {} {} 4194560 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
-        vnr(p.pid),
+        "{} ({}) {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 {} {} {} {} {} {} {} {}\n",
+        vnr(id),
         comm,
-        state_char(p),
+        state,
         ppid,
         vnr(p.pgid()),
         vnr(p.sid()),
         tty,
         tpgid,
+        flags,
         ctr[task::acct::MINFLT],
         cctr[task::acct::MINFLT],
         ctr[task::acct::MAJFLT],
@@ -635,23 +745,28 @@ fn pid_stat(p: &Arc<Process>) -> String {
         nice,
         p.threads.lock().len(),
         clock_t(crate::ns::clock_to_ns(7, p.start_ns)),
-        vsize,
-        rss,
-        u64::MAX,
-        l[0],
-        l[1],
-        l[3], // startstack (approx.: argv)
-        pend | p.sig.lock().shared_pending,
-        mask,
-        ign,
-        caught,
-        0, // start_data
-        0, // end_data
-        l[2],
-        l[3],
-        l[4],
-        l[5],
-        l[6],
+        m.vsize,
+        m.rss(),
+        p.rlimits.lock()[5].0,
+        m.layout.start_code,
+        m.layout.end_code,
+        m.layout.start_stack,
+        low(pend),
+        low(mask),
+        low(ign),
+        low(caught),
+        blocked,
+        if is_main { 17 } else { -1 },
+        cpu,
+        if policy & 3 != 0 { rtprio } else { 0 },
+        policy & !0x4000_0000,
+        m.layout.start_data,
+        m.layout.end_data,
+        m.l[0],
+        m.l[1],
+        m.l[2],
+        m.l[3],
+        m.l[4],
         code
     )
 }
@@ -670,14 +785,14 @@ fn sig_sets(p: &Process) -> (u64, u64) {
 }
 
 fn pid_statm(p: &Process) -> String {
-    let (vsize, rss, l) = mem_of(p);
-    let text = (l[1] - l[0]) / 4096;
+    let m = mem_info(p);
     format!(
-        "{} {} 0 {} 0 {} 0\n",
-        vsize / 4096,
-        rss,
-        text,
-        (vsize / 4096).saturating_sub(text)
+        "{} {} {} {} 0 {} 0\n",
+        m.vsize / 4096,
+        m.rss(),
+        m.rss_file + m.rss_shmem,
+        m.text(),
+        m.data + m.stack
     )
 }
 
@@ -709,15 +824,31 @@ fn cpus_allowed(t: Option<&Arc<task::Task>>) -> String {
     out
 }
 
-fn pid_status(p: &Arc<Process>) -> String {
-    let t = p.main_thread();
-    let csw = t.as_ref().map(|t| t.ctr.get()).unwrap_or_default();
-    let comm = t
-        .as_ref()
-        .map(|t| t.inner.lock().comm.clone())
-        .unwrap_or_default();
+/// A CPU mask in Linux's `%*pb` form: hex, `bits` wide, 32-bit groups
+/// separated by commas.
+fn mask_hex(mask: u64, bits: u32) -> String {
+    let digits = bits.div_ceil(4).max(1) as usize;
+    let hex = format!("{mask:0digits$x}");
+    let mut out = String::new();
+    for (k, c) in hex.chars().enumerate() {
+        if k > 0 && (digits - k).is_multiple_of(8) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// /proc/PID/status, or with `thread` /proc/PID/task/TID/status. Fields
+/// and order as Linux 7.0.
+fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let main = p.main_thread();
+    let t = thread.or(main.as_ref());
+    let csw = t.map(|t| t.ctr.get()).unwrap_or_default();
+    let comm = t.map(|t| t.inner.lock().comm.clone()).unwrap_or_default();
     let (mask, pend) = t
-        .as_ref()
         .map(|t| {
             let i = t.inner.lock();
             (i.sigmask, i.pending)
@@ -727,39 +858,46 @@ fn pid_status(p: &Arc<Process>) -> String {
     // Not held across the rest: the lock order is task inner, then sig.
     let shd = p.sig.lock().shared_pending;
     let tracer = t
-        .as_ref()
         .and_then(|t| t.ptrace.st.lock().tracer.upgrade())
         .map(|x| vnr(x.pid))
         .unwrap_or(0);
-    let (vsize, rss, _) = mem_of(p);
+    let umask = t.map_or(0o022, |t| t.fs().lock().umask);
+    let fdsize = t.map_or(64, |t| {
+        let n = t.files().lock().fds.len();
+        if n <= 64 {
+            64
+        } else {
+            (n.div_ceil(128)).next_power_of_two() * 128
+        }
+    });
+    let m = mem_info(p);
     let cr = *p.cred.lock();
-    let sc = p
-        .threads
-        .lock()
-        .first()
+    let sc = t
         .map(|t| t.inner.lock().seccomp.clone())
         .unwrap_or_default();
     // Ids as the reader's user namespace sees them.
     let ns = crate::userns::current();
     let (u, g) = (|v| ns.munge(v, false), |v| ns.munge(v, true));
-    let groups = p
-        .groups
-        .lock()
-        .iter()
-        .map(|&x| format!("{} ", g(x)))
-        .collect::<String>();
-    let peak = p
-        .maxrss_kb
-        .load(core::sync::atomic::Ordering::Relaxed)
-        .max(rss * 4);
-    format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
-        comm,
-        state_char(p),
+    let groups: Vec<String> = p.groups.lock().iter().map(|&x| g(x).to_string()).collect();
+    let rss_kb = m.rss() * 4;
+    let peak = p.maxrss_kb.load(Relaxed).max(rss_kb);
+    let ncpu = crate::smp::ncpus() as u32;
+    let aff = t.map_or(u64::MAX, |t| t.affinity.load(Relaxed)) & crate::smp::online_mask();
+    let id = t.map_or(p.pid, |t| t.tid);
+    let state = thread_state(p, t);
+    let queued = (pend | shd).count_ones();
+    let mut o = String::new();
+    let _ = write!(
+        o,
+        "Name:\t{comm}\nUmask:\t{umask:04o}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{tracer}\n",
+        state_name(state),
         vnr(p.pid),
-        vnr(p.pid),
+        vnr(id),
         vnr(p.parent().map(|x| x.pid).unwrap_or(0)),
-        tracer,
+    );
+    let _ = write!(
+        o,
+        "Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{fdsize}\nGroups:\t{} \n",
         u(cr.uid),
         u(cr.euid),
         u(cr.suid),
@@ -768,33 +906,74 @@ fn pid_status(p: &Arc<Process>) -> String {
         g(cr.egid),
         g(cr.sgid),
         g(cr.fsgid),
-        groups,
-        vsize / 1024,
-        vsize / 1024,
-        peak,
-        rss * 4,
-        rss * 4,
+        groups.join(" "),
+    );
+    let _ = write!(
+        o,
+        "NStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nKthread:\t0\n",
+        ns_ids(p, p.pid),
+        ns_ids(p, id),
+        ns_ids(p, p.pgid()),
+        ns_ids(p, p.sid()),
+    );
+    let kb = |pages: u64| pages * 4;
+    let lib = m.exec.saturating_sub(m.text());
+    for (name, v) in [
+        ("VmPeak", m.vsize / 1024),
+        ("VmSize", m.vsize / 1024),
+        ("VmLck", 0),
+        ("VmPin", 0),
+        ("VmHWM", peak),
+        ("VmRSS", rss_kb),
+        ("RssAnon", kb(m.rss_anon)),
+        ("RssFile", kb(m.rss_file)),
+        ("RssShmem", kb(m.rss_shmem)),
+        ("VmData", kb(m.data)),
+        ("VmStk", kb(m.stack)),
+        ("VmExe", kb(m.text())),
+        ("VmLib", kb(lib)),
+        ("VmPTE", m.pte_kb),
+        ("VmSwap", 0),
+        ("HugetlbPages", 0),
+    ] {
+        let _ = writeln!(o, "{name}:\t{v:8} kB");
+    }
+    let _ = write!(
+        o,
+        "CoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffffff\nThreads:\t{}\nSigQ:\t{queued}/{}\n",
         p.threads.lock().len(),
-        pend,
-        shd,
-        mask,
-        ign,
-        caught,
-        cr.inh,
-        cr.prm,
-        cr.eff,
-        cr.bset,
+        p.rlimits.lock()[11].0,
+    );
+    let _ = write!(
+        o,
+        "SigPnd:\t{pend:016x}\nShdPnd:\t{shd:016x}\nSigBlk:\t{mask:016x}\nSigIgn:\t{ign:016x}\nSigCgt:\t{caught:016x}\n"
+    );
+    let _ = write!(
+        o,
+        "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n",
+        cr.inh, cr.prm, cr.eff, cr.bset
+    );
+    let _ = write!(
+        o,
+        "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nSpeculation_Store_Bypass:\tthread vulnerable\nSpeculationIndirectBranch:\tconditional enabled\n",
         cr.no_new_privs as u8,
         sc.mode,
         sc.count(),
-        cpus_allowed(t.as_ref()),
-        ns_ids(p, p.pid),
-        ns_ids(p, p.pid),
-        ns_ids(p, p.pgid()),
-        ns_ids(p, p.sid()),
+    );
+    let mems = format!("{}00000001", "00000000,".repeat(31));
+    let _ = write!(
+        o,
+        "Cpus_allowed:\t{}\nCpus_allowed_list:\t{}\nMems_allowed:\t{mems}\nMems_allowed_list:\t0\n",
+        mask_hex(aff, ncpu),
+        cpus_allowed(t),
+    );
+    let _ = write!(
+        o,
+        "voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\nx86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
         csw[task::acct::NVCSW],
         csw[task::acct::NIVCSW]
-    )
+    );
+    o
 }
 
 /// Global id `g` as the caller sees it.
@@ -1157,54 +1336,85 @@ fn pid_numa_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 32] = [
-        ("fd", Kind::Dir),
-        ("fdinfo", Kind::Dir),
-        ("exe", Kind::Symlink),
-        ("cwd", Kind::Symlink),
-        ("root", Kind::Symlink),
-        ("cmdline", Kind::File),
-        ("environ", Kind::File),
-        ("stat", Kind::File),
-        ("status", Kind::File),
-        ("comm", Kind::File),
-        ("maps", Kind::File),
-        ("smaps", Kind::File),
-        ("smaps_rollup", Kind::File),
-        ("numa_maps", Kind::File),
-        ("mounts", Kind::File),
-        ("mountinfo", Kind::File),
-        ("statm", Kind::File),
-        ("schedstat", Kind::File),
-        ("task", Kind::Dir),
-        ("limits", Kind::File),
-        ("ns", Kind::Dir),
-        ("uid_map", Kind::File),
-        ("gid_map", Kind::File),
-        ("setgroups", Kind::File),
-        ("net", Kind::Dir),
-        ("mem", Kind::File),
-        ("auxv", Kind::File),
-        ("cgroup", Kind::File),
-        ("timens_offsets", Kind::File),
-        ("oom_score", Kind::File),
-        ("oom_score_adj", Kind::File),
-        ("oom_adj", Kind::File),
-    ];
+    task_dir(Sel { pid, tid: None })
+}
+
+/// Entries of /proc/PID (process) and /proc/PID/task/TID (thread): the
+/// thread directory has `children` and lacks `task` and `timens_offsets`.
+const NAMES: [(&str, Kind); 33] = [
+    ("fd", Kind::Dir),
+    ("fdinfo", Kind::Dir),
+    ("exe", Kind::Symlink),
+    ("cwd", Kind::Symlink),
+    ("root", Kind::Symlink),
+    ("cmdline", Kind::File),
+    ("environ", Kind::File),
+    ("stat", Kind::File),
+    ("status", Kind::File),
+    ("comm", Kind::File),
+    ("maps", Kind::File),
+    ("smaps", Kind::File),
+    ("smaps_rollup", Kind::File),
+    ("numa_maps", Kind::File),
+    ("mounts", Kind::File),
+    ("mountinfo", Kind::File),
+    ("statm", Kind::File),
+    ("schedstat", Kind::File),
+    ("task", Kind::Dir),
+    ("children", Kind::File),
+    ("limits", Kind::File),
+    ("ns", Kind::Dir),
+    ("uid_map", Kind::File),
+    ("gid_map", Kind::File),
+    ("setgroups", Kind::File),
+    ("net", Kind::Dir),
+    ("mem", Kind::File),
+    ("auxv", Kind::File),
+    ("cgroup", Kind::File),
+    ("timens_offsets", Kind::File),
+    ("oom_score", Kind::File),
+    ("oom_score_adj", Kind::File),
+    ("oom_adj", Kind::File),
+];
+
+fn has_entry(sel: Sel, name: &str) -> bool {
+    match name {
+        "task" | "timens_offsets" => sel.tid.is_none(),
+        "children" => sel.tid.is_some(),
+        _ => NAMES.iter().any(|(n, _)| *n == name),
+    }
+}
+
+fn task_dir(sel: Sel) -> Arc<dyn Node> {
+    let pid = sel.pid;
     Arc::new(Dir {
-        ino: ino_for(pid, 0, 0),
-        parent: None,
-        list: Box::new(|| NAMES.iter().map(|(n, k)| (n.to_string(), *k)).collect()),
+        ino: sel.ino(0, 0),
+        parent: sel.tid.map(|_| {
+            Box::new(move || task_list_dir(pid)) as Box<dyn Fn() -> Arc<dyn Node> + Send + Sync>
+        }),
+        list: Box::new(move || {
+            NAMES
+                .iter()
+                .filter(|(n, _)| has_entry(sel, n))
+                .map(|(n, k)| (n.to_string(), *k))
+                .collect()
+        }),
         get: Box::new(move |name| {
             let p = task::find_process(pid).ok_or(ENOENT)?;
-            let ino = ino_for(
-                pid,
+            // A zombie keeps its /proc/PID entries; a gone thread does not.
+            if sel.tid.is_some() {
+                sel.thread()?;
+            }
+            if !has_entry(sel, name) {
+                return Err(ENOENT);
+            }
+            let ino = sel.ino(
                 3,
                 NAMES.iter().position(|(n, _)| *n == name).unwrap_or(99) as u32,
             );
             Ok(match name {
-                "fd" => fd_dir(pid),
-                "fdinfo" => fdinfo_dir(pid),
+                "fd" => fd_dir(sel),
+                "fdinfo" => fdinfo_dir(sel),
                 "exe" => Arc::new(Link {
                     ino,
                     target: Box::new(move || {
@@ -1218,7 +1428,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                     Arc::new(Link {
                         ino,
                         target: Box::new(move || {
-                            let t = thread_of(pid)?;
+                            let t = sel.thread()?;
                             Ok(if is_cwd {
                                 t.fs().lock().cwd.path.clone()
                             } else {
@@ -1237,12 +1447,13 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                     })
                 }
                 "stat" => genf(ino, move || {
+                    let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
-                        .map(|p| pid_stat(&p).into_bytes())
+                        .map(|p| pid_stat(&p, t.as_ref()).into_bytes())
                         .unwrap_or_default()
                 }),
                 "schedstat" => genf(ino, move || {
-                    thread_of(pid)
+                    sel.thread()
                         .map(|t| {
                             let s = &t.sched_stat;
                             let r = |a: &core::sync::atomic::AtomicU64| {
@@ -1254,15 +1465,13 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                         .unwrap_or_default()
                 }),
                 "status" => genf(ino, move || {
+                    let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
-                        .map(|p| pid_status(&p).into_bytes())
+                        .map(|p| pid_status(&p, t.as_ref()).into_bytes())
                         .unwrap_or_default()
                 }),
-                "comm" => genf(ino, move || {
-                    thread_of(pid)
-                        .map(|t| format!("{}\n", t.inner.lock().comm).into_bytes())
-                        .unwrap_or_default()
-                }),
+                "comm" => comm_file(sel, ino),
+                "children" => genf(ino, move || children_of(sel).into_bytes()),
                 "maps" => genf(ino, move || {
                     thread_of(pid)
                         .map(|t| pid_maps(&t).into_bytes())
@@ -1319,38 +1528,136 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                         .map(|p| pid_statm(&p).into_bytes())
                         .unwrap_or_default()
                 }),
-                "limits" => genf(ino, || {
-                    b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 4096                 files\n".to_vec()
+                "limits" => genf(ino, move || {
+                    task::find_process(pid)
+                        .map(|p| limits_text(&p).into_bytes())
+                        .unwrap_or_default()
                 }),
                 "task" => {
                     let _ = &p;
-                    Arc::new(Dir {
-                        ino: ino_for(pid, 4, 0),
-                        parent: Some(Box::new(move || pid_dir(pid))),
-                        list: Box::new(move || {
-                            task::find_process(pid)
-                                .map(|p| {
-                                    p.threads
-                                        .lock()
-                                        .iter()
-                                        .map(|t| (vnr(t.tid).to_string(), Kind::Dir))
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        }),
-                        get: Box::new(move |n| {
-                            let tid: u32 = n.parse().map_err(|_| ENOENT)?;
-                            crate::pidns::find_task(tid)
-                                .filter(|t| t.pid() == pid)
-                                .ok_or(ENOENT)?;
-                            Ok(pid_dir(pid))
-                        }),
-                    })
+                    task_list_dir(pid)
                 }
                 _ => return Err(ENOENT),
             })
         }),
     })
+}
+
+/// /proc/PID/task: one directory per thread.
+fn task_list_dir(pid: u32) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        ino: ino_for(pid, 4, 0),
+        parent: Some(Box::new(move || pid_dir(pid))),
+        list: Box::new(move || {
+            task::find_process(pid)
+                .map(|p| {
+                    p.threads
+                        .lock()
+                        .iter()
+                        .map(|t| (vnr(t.tid).to_string(), Kind::Dir))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }),
+        get: Box::new(move |n| {
+            let tid: u32 = n.parse().map_err(|_| ENOENT)?;
+            let t = crate::pidns::find_task(tid)
+                .filter(|t| t.pid() == pid)
+                .ok_or(ENOENT)?;
+            Ok(task_dir(Sel {
+                pid,
+                tid: Some(t.tid),
+            }))
+        }),
+    })
+}
+
+/// /proc/PID/comm: the thread's name; writable within its thread group
+/// (the first 15 bytes, up to a NUL), else EINVAL, as Linux.
+fn comm_file(sel: Sel, ino: u64) -> Arc<dyn Node> {
+    Arc::new(CtlFile {
+        ino,
+        owner: Box::new(move || dump_owner(sel.pid)),
+        get: Box::new(move || {
+            sel.thread()
+                .map(|t| format!("{}\n", t.inner.lock().comm).into_bytes())
+                .unwrap_or_default()
+        }),
+        put: Box::new(move |_off, buf| {
+            let t = sel.thread().map_err(|_| ESRCH)?;
+            if t.pid() != task::current().pid() {
+                return Err(EINVAL);
+            }
+            let b = &buf[..buf.len().min(15)];
+            let mut b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+            if let Some(x) = b.strip_suffix(b"\n") {
+                b = x;
+            }
+            t.inner.lock().comm = String::from_utf8_lossy(b).into_owned();
+            Ok(buf.len())
+        }),
+    })
+}
+
+/// /proc/PID/task/TID/children: pids of the children that thread created
+/// (a dead creator's children count as the main thread's).
+fn children_of(sel: Sel) -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (Some(p), Some(tid)) = (task::find_process(sel.pid), sel.tid) else {
+        return String::new();
+    };
+    let threads: Vec<u32> = p.threads.lock().iter().map(|t| t.tid).collect();
+    let mut out = String::new();
+    for c in p.children.lock().iter() {
+        let by = c.parent_tid.load(Relaxed);
+        let owner = if threads.contains(&by) { by } else { p.pid };
+        if owner == tid {
+            out += &format!("{} ", vnr(c.pid));
+        }
+    }
+    out
+}
+
+/// /proc/PID/limits.
+fn limits_text(p: &Process) -> String {
+    const ROWS: [(&str, &str); 16] = [
+        ("Max cpu time", "seconds"),
+        ("Max file size", "bytes"),
+        ("Max data size", "bytes"),
+        ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"),
+        ("Max resident set", "bytes"),
+        ("Max processes", "processes"),
+        ("Max open files", "files"),
+        ("Max locked memory", "bytes"),
+        ("Max address space", "bytes"),
+        ("Max file locks", "locks"),
+        ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"),
+        ("Max nice priority", ""),
+        ("Max realtime priority", ""),
+        ("Max realtime timeout", "us"),
+    ];
+    let rl = *p.rlimits.lock();
+    let v = |x: u64| {
+        if x == u64::MAX {
+            "unlimited".to_string()
+        } else {
+            x.to_string()
+        }
+    };
+    let mut s = format!(
+        "{:<25} {:<20} {:<20} {:<10}\n",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    for (i, (name, unit)) in ROWS.iter().enumerate() {
+        s += &format!("{:<25} {:<20} {:<20} ", name, v(rl[i].0), v(rl[i].1));
+        if !unit.is_empty() {
+            s += &format!("{unit:<10}");
+        }
+        s.push('\n');
+    }
+    s
 }
 
 /// The mounts of `pid`'s mount namespace that `pid` can reach from its
