@@ -91,6 +91,7 @@ def register(test):
     test("stackgrow", "init=/tests/stackgrow", ["after 1 MiB: grew 1, end same 1, size >= 1 MiB: 1", "read into deep stack buffer: 1", "guard mapping: 1", "MAP_GROWSDOWN grew one page: 1", "TEST PASS stackgrow"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("archprctl", "init=/tests/archprctl", ["cpuid traps 1 code 128", "child: GET_CPUID 0 traps 1", "after exec: GET_CPUID 1", "TEST PASS archprctl"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("landlock", "init=/tests/landlock", ["args ok", "rules ok", "enforce ok", "TEST PASS landlock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("fdinfo", "init=/tests/fdinfo", ["epoll eventfd target == fstat", "inotify watch == stat, name_to_handle_at", "pidfd Pid == child", "statx / mnt_id == mountinfo: 1", "TEST PASS fdinfo"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")

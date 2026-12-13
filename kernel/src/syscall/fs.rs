@@ -298,7 +298,7 @@ fn open_node_r(
         r.node.open(flags)?
     };
     let d = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
-    let f = File::new(node, flags, r.path);
+    let f = File::new(node, file_flags(flags), r.path);
     *f.dentry.lock() = d;
     f.landlock_denied
         .store(denied, core::sync::atomic::Ordering::Relaxed);
@@ -389,6 +389,17 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     install_fd(f, flags & O_CLOEXEC != 0)
 }
 
+/// The open file's flags (F_GETFL, fdinfo) as Linux keeps them: without
+/// the open-time-only O_CREAT, O_EXCL, O_NOCTTY and O_TRUNC, and with
+/// O_LARGEFILE (always on 64-bit); O_PATH files keep only their O_PATH flags.
+fn file_flags(flags: u32) -> u32 {
+    if flags & O_PATH != 0 {
+        flags
+    } else {
+        flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC) | O_LARGEFILE
+    }
+}
+
 /// O_TMPFILE in the already resolved directory `dir`: an unnamed file
 /// (anonymous tmpfs storage, whatever filesystem `dir` is on).
 fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
@@ -401,7 +412,7 @@ fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
     }
     let n: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
     install_fd(
-        File::new(n, flags & !O_TMPFILE, String::new()),
+        File::new(n, file_flags(flags), String::new()),
         flags & O_CLOEXEC != 0,
     )
 }
@@ -734,14 +745,48 @@ pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
     Ok(0)
 }
 
-pub fn sys_statx(dirfd: i32, p: u64, flags: u32, _mask: u32, buf: u64) -> KResult<u64> {
-    let n = lookup_flags(dirfd, p, flags)?;
+const STATX_MTIME: u32 = 0x40;
+const STATX_CTIME: u32 = 0x80;
+const STATX_MNT_ID: u32 = 0x1000;
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+/// Attributes every filesystem can report: AUTOMOUNT, MOUNT_ROOT, VERITY, DAX.
+const STATX_ATTR_GENERIC: u64 = 0x30_3000;
+
+pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult<u64> {
+    let (n, via) = lookup_flags_path(dirfd, p, flags)?;
+    let path = match &via {
+        Via::Entry(r) => r.path.clone(),
+        Via::Fd(f) => f.path.clone(),
+        Via::Cwd => current().fs().lock().cwd.path.clone(),
+    };
+    let m = crate::fs::path::file_mount(&path, &n);
     let s = n.stat();
     let mut b = [0u8; 256];
     let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
     let p64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    p32(&mut b, 0, 0x7ff); // STATX_BASIC_STATS
+    let mut got = 0x7ff; // STATX_BASIC_STATS
+    let (fs_attrs, multigrain) = match m.fstype.as_str() {
+        // IMMUTABLE, APPEND, NODUMP
+        "tmpfs" | "rootfs" => (0x70, true),
+        // ext4's: also COMPRESSED, ENCRYPTED, VERITY
+        "ext2" | "ext3" | "ext4" => (0x10_0874, false),
+        _ => (0, false),
+    };
+    // Multigrain-timestamp filesystems fill mtime/ctime only on request.
+    if multigrain && mask & (STATX_MTIME | STATX_CTIME) == 0 {
+        got &= !(STATX_MTIME | STATX_CTIME);
+    }
+    got |= if mask & STATX_MNT_ID_UNIQUE != 0 {
+        STATX_MNT_ID_UNIQUE
+    } else {
+        STATX_MNT_ID
+    };
+    p32(&mut b, 0, got);
     p32(&mut b, 4, 4096);
+    p64(&mut b, 8, if m.root { STATX_ATTR_MOUNT_ROOT } else { 0 });
+    p64(&mut b, 56, STATX_ATTR_GENERIC | fs_attrs);
+    p64(&mut b, 144, m.id);
     p32(&mut b, 16, s.nlink);
     let (uid, gid) = seen_ids(&s);
     p32(&mut b, 20, uid);
@@ -750,7 +795,11 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, _mask: u32, buf: u64) -> KResul
     p64(&mut b, 32, s.ino);
     p64(&mut b, 40, s.size);
     p64(&mut b, 48, s.blocks);
-    for (o, t) in [(64, s.atime), (80, s.ctime), (96, s.ctime), (112, s.mtime)] {
+    let cm = got & STATX_CTIME != 0;
+    for (o, t) in [(64, s.atime), (96, s.ctime), (112, s.mtime)] {
+        if o != 64 && !cm {
+            continue;
+        }
         p64(&mut b, o, t.sec as u64);
         p32(&mut b, o + 8, t.nsec as u32);
     }
@@ -1943,7 +1992,7 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     let n = uaccess::read_cstr(name, 249)?;
     let node: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
     install_fd(
-        File::new(node, O_RDWR, alloc::format!("/memfd:{}", n)),
+        File::new(node, O_RDWR | O_LARGEFILE, alloc::format!("/memfd:{}", n)),
         flags & 1 != 0,
     )
 }

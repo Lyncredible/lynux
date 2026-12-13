@@ -310,6 +310,10 @@ pub trait Node: Send + Sync {
     fn io_min(&self) -> usize {
         0
     }
+    /// Type-specific lines of /proc/PID/fdinfo/N.
+    fn fdinfo(&self) -> String {
+        String::new()
+    }
     /// Socket operations, for socket nodes.
     fn as_socket(&self) -> Option<&dyn crate::net::socket::SocketOps> {
         None
@@ -329,4 +333,12 @@ pub trait Node: Send + Sync {
 pub fn same_node(a: &Arc<dyn Node>, b: &Arc<dyn Node>) -> bool {
     let (sa, sb) = (a.stat(), b.stat());
     sa.dev == sb.dev && sa.ino == sb.ino
+}
+
+/// A user st_dev as the kernel's internal dev_t (major << 20 | minor), the
+/// form fdinfo's `sdev:` shows.
+pub fn kdev(dev: u64) -> u64 {
+    let major = (dev >> 8) & 0xfff | (dev >> 32) & !0xfff;
+    let minor = dev & 0xff | (dev >> 12) & !0xff;
+    major << 20 | minor
 }

@@ -13,6 +13,24 @@ pub struct EventFd {
     semaphore: bool,
     wq: WaitQueue,
     ino: u64,
+    /// fdinfo eventfd-id: the smallest unused, as Linux's IDA.
+    id: u32,
+}
+
+static IDS: SpinLock<alloc::collections::BTreeSet<u32>> =
+    SpinLock::new(alloc::collections::BTreeSet::new());
+
+fn alloc_id() -> u32 {
+    let mut s = IDS.lock();
+    let id = (0..).find(|i| !s.contains(i)).unwrap();
+    s.insert(id);
+    id
+}
+
+impl Drop for EventFd {
+    fn drop(&mut self) {
+        IDS.lock().remove(&self.id);
+    }
 }
 
 impl EventFd {
@@ -22,6 +40,7 @@ impl EventFd {
             semaphore: flags & EFD_SEMAPHORE != 0,
             wq: WaitQueue::new(),
             ino: procfs_ino(),
+            id: alloc_id(),
         })
     }
     fn changed(&self) {
@@ -48,6 +67,14 @@ fn map(r: Result<KResult<usize>, WaitError>) -> KResult<usize> {
 }
 
 impl Node for EventFd {
+    fn fdinfo(&self) -> alloc::string::String {
+        alloc::format!(
+            "eventfd-count: {:16x}\neventfd-id: {}\neventfd-semaphore: {}\n",
+            *self.count.lock(),
+            self.id,
+            self.semaphore as u8
+        )
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

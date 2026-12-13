@@ -532,6 +532,56 @@ pub fn mount_entry_at(abs: &str) -> MountEntry {
     all.swap_remove(best)
 }
 
+/// The mount a file is on, as statx and fdinfo report it.
+pub struct FileMount {
+    pub id: u64,
+    pub fstype: String,
+    /// The file is that mount's root (STATX_ATTR_MOUNT_ROOT).
+    pub root: bool,
+}
+
+/// Kernel-internal mounts (pipefs, sockfs, anon_inodefs...): one ID per
+/// st_dev, never in any mount table.
+static INTERNAL: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
+
+/// The mount of the file `node` reached at (namespace or detached) `path`;
+/// files without a path are on an internal mount of their st_dev.
+pub fn file_mount(path: &str, node: &Arc<dyn Node>) -> FileMount {
+    if let Some((id, rest)) = detached_id(path) {
+        let fstype = mount_entries_in(&table())
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.info.fstype)
+            .unwrap_or_default();
+        let root = rest.is_empty() || rest == "/";
+        return FileMount { id, fstype, root };
+    }
+    if !path.starts_with('/') || path.starts_with("/memfd:") {
+        let dev = node.stat().dev;
+        let mut t = INTERNAL.lock();
+        let id = match t.iter().find(|(d, _)| *d == dev) {
+            Some(&(_, id)) => id,
+            None => {
+                let id = next_mnt_id();
+                t.push((dev, id));
+                id
+            }
+        };
+        return FileMount {
+            id,
+            fstype: String::new(),
+            root: false,
+        };
+    }
+    let e = mount_entry_at(path);
+    let root = key(&e.root) == key(node);
+    FileMount {
+        id: e.id,
+        fstype: e.info.fstype,
+        root,
+    }
+}
+
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {
     let s = n.stat();
     (s.dev, s.ino)

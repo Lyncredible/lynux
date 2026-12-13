@@ -457,6 +457,60 @@ fn fd_dir(pid: u32) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/PID/fdinfo: per descriptor, its position, open flags (with
+/// O_CLOEXEC from the descriptor), mount, inode and type-specific lines.
+fn fdinfo_dir(pid: u32) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        ino: ino_for(pid, 1, 1),
+        parent: Some(Box::new(move || pid_dir(pid))),
+        list: Box::new(move || {
+            let Ok(t) = thread_of(pid) else {
+                return Vec::new();
+            };
+            let files = t.files();
+            let tbl = files.lock();
+            tbl.fds
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_some())
+                .map(|(i, _)| (i.to_string(), Kind::File))
+                .collect()
+        }),
+        get: Box::new(move |name| {
+            let fd: usize = name.parse().map_err(|_| ENOENT)?;
+            // Exists while the descriptor does (looked up again on read).
+            let t = thread_of(pid)?;
+            let present = t.files().lock().fds.get(fd).is_some_and(|e| e.is_some());
+            if !present {
+                return Err(ENOENT);
+            }
+            Ok(genf(ino_for(pid, 7, fd as u32), move || {
+                let Ok(t) = thread_of(pid) else {
+                    return Vec::new();
+                };
+                let entry = t.files().lock().fds.get(fd).cloned().flatten();
+                let Some(e) = entry else {
+                    return Vec::new();
+                };
+                fdinfo_text(&e.file, e.cloexec).into_bytes()
+            }))
+        }),
+    })
+}
+
+fn fdinfo_text(f: &crate::fd::File, cloexec: bool) -> String {
+    let flags = f.flags() | if cloexec { crate::fd::O_CLOEXEC } else { 0 };
+    let m = crate::fs::path::file_mount(&f.path, &f.node);
+    alloc::format!(
+        "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n{}",
+        *f.pos.lock(),
+        flags,
+        m.id,
+        f.node.stat().ino,
+        f.node.fdinfo()
+    )
+}
+
 fn cmdline_of(t: &task::Task, env: bool) -> Vec<u8> {
     let mm = t.mm();
     let (s, e, root) = {
@@ -750,7 +804,7 @@ fn vnr(g: u32) -> u32 {
 
 /// The NSpid-style list: `g` numbered in the reader's PID namespace down
 /// to `p`'s.
-fn ns_ids(p: &Process, g: u32) -> String {
+pub fn ns_ids(p: &Process, g: u32) -> String {
     let reader = crate::pidns::current();
     let mut v = Vec::new();
     let mut n = Some(p.ns.lock().pid.clone());
@@ -1103,8 +1157,9 @@ fn pid_numa_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 31] = [
+    const NAMES: [(&str, Kind); 32] = [
         ("fd", Kind::Dir),
+        ("fdinfo", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
         ("root", Kind::Symlink),
@@ -1149,6 +1204,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
             );
             Ok(match name {
                 "fd" => fd_dir(pid),
+                "fdinfo" => fdinfo_dir(pid),
                 "exe" => Arc::new(Link {
                     ino,
                     target: Box::new(move || {

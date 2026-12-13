@@ -53,6 +53,8 @@ static COOKIE: AtomicU32 = AtomicU32::new(1);
 struct Watch {
     key: Key,
     mask: u32,
+    /// The inode's file handle (type, bytes), for fdinfo.
+    handle: Option<(i32, Vec<u8>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -151,6 +153,7 @@ impl Inotify {
             Watch {
                 key: k,
                 mask: mask & keep,
+                handle: node.file_handle(),
             },
         );
         w.entry(k).or_default().push((Arc::downgrade(self), wd));
@@ -414,6 +417,31 @@ pub fn cookie() -> u32 {
 }
 
 impl Node for Inotify {
+    fn fdinfo(&self) -> String {
+        let st = self.st.lock();
+        let mut out = String::new();
+        for (wd, w) in &st.watches {
+            out += &alloc::format!(
+                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0",
+                wd,
+                w.key.1,
+                crate::fs::kdev(w.key.0),
+                w.mask & (IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT)
+            );
+            if let Some((ty, h)) = &w.handle {
+                out += &alloc::format!(
+                    " fhandle-bytes:{:x} fhandle-type:{:x} f_handle:",
+                    h.len(),
+                    ty
+                );
+                for b in h {
+                    out += &alloc::format!("{b:02x}");
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

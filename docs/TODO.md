@@ -94,3 +94,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 73 | [File handles: name_to_handle_at, open_by_handle_at](tasks/73-file-handles.md) | [x] |
 | 74 | [Performance events: perf_event_open](tasks/74-perf-events.md) | [~] |
 | 75 | [Landlock](tasks/75-landlock.md) | [x] |
+| 76 | [/proc/PID/fdinfo, statx mount fields, open flags](tasks/76-fdinfo.md) | [x] |
