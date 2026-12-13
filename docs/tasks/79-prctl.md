@@ -25,8 +25,13 @@ Linux 7.0 (`tools/linux-ref.sh build/user/bin/prctl`).
   slots (recorded), GET_AUXV, GET_TID_ADDRESS, PR_SET_NAME EFAULT.
 - [x] auxv in Linux's order.
 
+- [x] PR_SET_VMA anonymous names: task 81.
+- [x] PR_SET_MM: single fields (CAP_SYS_RESOURCE), MAP/MAP_SIZE
+  (unprivileged; exe_fd needs CAP_CHECKPOINT_RESTORE), AUXV (partial
+  replace), EXE_FILE (EBUSY while the old exe is mapped); Linux's
+  validate_prctl_map_addr. saved auxv is 448 bytes (PR_GET_AUXV);
+  cmdline follows setproctitle() past arg_end. Test `setmm`.
+
 ## Remaining
 
-- [x] PR_SET_VMA anonymous names: task 81.
-- [ ] PR_SET_MM (EINVAL for now).
 - [ ] Securebits beyond the default; ambient capabilities.

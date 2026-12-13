@@ -575,15 +575,192 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             if n > 0 {
                 uaccess::write_bytes(a2, &auxv[..n])?;
             }
-            Ok(auxv.len() as u64)
+            Ok(SAVED_AUXV as u64)
         }
         0x5356_4d41 => set_vma(a2, a3, a4, a5),
+        35 => set_mm(a2, a3, a4, a5),
         // Not on x86-64 (unaligned access, FP emulation/exceptions, endian,
         // MPX, FP mode, SVE/SME, pointer auth, tagged addresses, RISC-V,
-        // PowerPC DEXCR, prctl shadow stacks), PR_SET_MM (not yet), Yama's
-        // PR_SET_PTRACER (not built in), and unknown options.
+        // PowerPC DEXCR, prctl shadow stacks), Yama's PR_SET_PTRACER (not
+        // built in), and unknown options.
         _ => Err(EINVAL),
     }
+}
+
+/// struct prctl_mm_map: the mm's boundaries as checkpoint/restore sets them.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct MmMap {
+    /// start_code, end_code, start_data, end_data, start_brk, brk,
+    /// start_stack, arg_start, arg_end, env_start, env_end
+    f: [u64; 11],
+    auxv: u64,
+    auxv_size: u32,
+    exe_fd: u32,
+}
+
+/// Linux's validate_prctl_map_addr: every address in [mmap_min_addr,
+/// TASK_SIZE), the pairs ordered, the data within RLIMIT_DATA.
+fn validate_mm(m: &MmMap) -> KResult<()> {
+    const TASK_SIZE: u64 = (1 << 47) - 4096;
+    let f = &m.f;
+    if f.iter().any(|&v| !(MMAP_MIN_ADDR..TASK_SIZE).contains(&v)) {
+        return Err(EINVAL);
+    }
+    if !(f[0] < f[1] && f[2] <= f[3] && f[4] <= f[5] && f[7] <= f[8] && f[9] <= f[10]) {
+        return Err(EINVAL);
+    }
+    let rlim = current().process.rlimits.lock()[2].0;
+    if rlim != u64::MAX && (f[5] - f[4]) + (f[3] - f[2]) > rlim {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+const MMAP_MIN_ADDR: u64 = 65536;
+/// Linux's mm->saved_auxv: AT_VECTOR_SIZE (56) words.
+pub const SAVED_AUXV: usize = 56 * 8;
+
+fn mm_fields(m: &crate::mm::vm::MmInner) -> [u64; 11] {
+    let l = &m.layout;
+    [
+        l.start_code,
+        l.end_code,
+        l.start_data,
+        l.end_data,
+        m.brk_start,
+        m.brk,
+        l.start_stack,
+        m.arg_start,
+        m.arg_end,
+        m.env_start,
+        m.env_end,
+    ]
+}
+
+fn set_mm_fields(m: &mut crate::mm::vm::MmInner, f: &[u64; 11]) {
+    let l = &mut m.layout;
+    (l.start_code, l.end_code, l.start_data, l.end_data) = (f[0], f[1], f[2], f[3]);
+    (m.brk_start, m.brk, l.start_stack) = (f[4], f[5], f[6]);
+    (m.arg_start, m.arg_end, m.env_start, m.env_end) = (f[7], f[8], f[9], f[10]);
+}
+
+/// Replace the saved auxv's first bytes (the rest kept), its last entry
+/// forced to AT_NULL.
+fn store_auxv(m: &mut crate::mm::vm::MmInner, b: &[u8], whole: bool) {
+    m.auxv.resize(SAVED_AUXV, 0);
+    if whole {
+        m.auxv.fill(0);
+    }
+    m.auxv[..b.len()].copy_from_slice(b);
+    m.auxv[SAVED_AUXV - 16..].fill(0);
+}
+
+/// PR_SET_MM_EXE_FILE: a regular executable file, not while the old one
+/// is still mapped.
+fn set_exe_file(fd: u32) -> KResult<()> {
+    let t = current();
+    let f = t.files().lock().get(fd as i32).map_err(|_| EBADF)?;
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EACCES);
+    }
+    crate::fs::perm::check(&*f.node, crate::fs::perm::MAY_EXEC)?;
+    let mm = t.mm();
+    let mut m = mm.inner.lock();
+    let old = t.process.exe.lock().clone();
+    if m.vmas.values().any(|v| v.file.is_some() && v.name == old) {
+        return Err(EBUSY);
+    }
+    *t.process.exe.lock() = f.path.clone();
+    m.exe = Some(f.path.clone());
+    Ok(())
+}
+
+/// PR_SET_MM: the mm's code/data/brk/stack/arg/env boundaries, auxv and
+/// exe file (CAP_SYS_RESOURCE), or all at once with PR_SET_MM_MAP.
+fn set_mm(opt: u64, addr: u64, a4: u64, a5: u64) -> KResult<u64> {
+    use crate::task::cred::capable;
+    const CAP_SYS_RESOURCE: u32 = 24;
+    const CAP_SYS_ADMIN: u32 = 21;
+    const CAP_CHECKPOINT_RESTORE: u32 = 40;
+    const AUXV: u64 = 12;
+    const EXE_FILE: u64 = 13;
+    const MAP: u64 = 14;
+    const MAP_SIZE: u64 = 15;
+    if a5 != 0 || (a4 != 0 && !matches!(opt, AUXV | MAP | MAP_SIZE)) {
+        return Err(EINVAL);
+    }
+    let size = core::mem::size_of::<MmMap>();
+    if opt == MAP_SIZE {
+        uaccess::write(addr, size as u32)?;
+        return Ok(0);
+    }
+    let mm = current().mm();
+    if opt == MAP {
+        if a4 as usize != size {
+            return Err(EINVAL);
+        }
+        let map: MmMap = uaccess::read(addr)?;
+        validate_mm(&map)?;
+        let mut auxv = alloc::vec![0u8; SAVED_AUXV];
+        if map.auxv_size != 0 {
+            if map.auxv == 0 || map.auxv_size as usize > SAVED_AUXV {
+                return Err(EINVAL);
+            }
+            uaccess::read_bytes(map.auxv, &mut auxv[..map.auxv_size as usize])?;
+        }
+        if map.exe_fd != u32::MAX {
+            if !capable(CAP_SYS_ADMIN) && !capable(CAP_CHECKPOINT_RESTORE) {
+                return Err(EPERM);
+            }
+            set_exe_file(map.exe_fd)?;
+        }
+        let mut m = mm.inner.lock();
+        set_mm_fields(&mut m, &map.f);
+        if map.auxv_size != 0 {
+            store_auxv(&mut m, &auxv, true);
+        }
+        return Ok(0);
+    }
+    if !capable(CAP_SYS_RESOURCE) {
+        return Err(EPERM);
+    }
+    match opt {
+        EXE_FILE => return set_exe_file(addr as u32).map(|_| 0),
+        AUXV => {
+            if a4 as usize > SAVED_AUXV {
+                return Err(EINVAL);
+            }
+            let b = uaccess::read_vec(addr, a4 as usize)?;
+            store_auxv(&mut mm.inner.lock(), &b, false);
+            return Ok(0);
+        }
+        1..=11 => {}
+        _ => return Err(EINVAL),
+    }
+    const TASK_SIZE: u64 = (1 << 47) - 4096;
+    if !(MMAP_MIN_ADDR..TASK_SIZE).contains(&addr) {
+        return Err(EINVAL);
+    }
+    let mut m = mm.inner.lock();
+    let mut map = MmMap {
+        f: mm_fields(&m),
+        ..Default::default()
+    };
+    // Option numbers to struct prctl_mm_map order (stack comes later).
+    let i = match opt {
+        5 => 6,
+        6 | 7 => opt as usize - 2,
+        _ => opt as usize - 1,
+    };
+    map.f[i] = addr;
+    validate_mm(&map)?;
+    // Stack, arguments and environment must lie below some mapping.
+    if matches!(opt, 5 | 8..=11) && !m.vmas.values().any(|v| v.end > addr) {
+        return Err(EFAULT);
+    }
+    set_mm_fields(&mut m, &map.f);
+    Ok(0)
 }
 
 /// PR_SET_VMA, PR_SET_VMA_ANON_NAME: name anonymous memory ("[anon:N]",
