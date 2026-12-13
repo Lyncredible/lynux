@@ -684,6 +684,8 @@ struct MemInfo {
     stack: u64,
     exec: u64,
     pte_kb: u64,
+    /// VM_LOCKED bytes (VmLck).
+    locked: u64,
     layout: crate::mm::vm::Layout,
     /// start_brk, arg_start, arg_end, env_start, env_end
     l: [u64; 5],
@@ -713,6 +715,7 @@ fn mem_info(p: &Process) -> MemInfo {
         layout: i.layout,
         l: [i.brk_start, i.arg_start, i.arg_end, i.env_start, i.env_end],
         pte_kb: crate::mm::paging::count_user_tables(i.root) * 4,
+        locked: i.locked_bytes(),
         ..Default::default()
     };
     for v in i.vmas.values() {
@@ -999,10 +1002,11 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     );
     let kb = |pages: u64| pages * 4;
     let lib = m.exec.saturating_sub(m.text());
+    let locked_kb = m.locked / 1024;
     for (name, v) in [
         ("VmPeak", m.vsize / 1024),
         ("VmSize", m.vsize / 1024),
-        ("VmLck", 0),
+        ("VmLck", locked_kb),
         ("VmPin", 0),
         ("VmHWM", peak),
         ("VmRSS", rss_kb),
@@ -1160,9 +1164,17 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
     let is_shared = v.shared();
     let mut pss_bytes = 0u64;
     let mut pss_dirty_bytes = 0u64;
-    crate::mm::paging::for_each_present(root, v.start, v.end, &mut |_, e| {
+    crate::mm::paging::for_each_present(root, v.start, v.end, &mut |va, e| {
         let fp = *e & crate::mm::paging::ADDR_MASK;
-        let rc = crate::mm::frame::refcount(fp).max(1) as u64;
+        // Mappings of the page (Linux's mapcount): the page cache's own
+        // reference to a file page doesn't count.
+        let cached = v
+            .file
+            .as_ref()
+            .is_some_and(|f| f.get_page((v.offset + (va - v.start)) / 4096) == Ok(fp));
+        let rc = (crate::mm::frame::refcount(fp) as u64)
+            .saturating_sub(cached as u64)
+            .max(1);
         st.pages += 1;
         st.rss_kb += 4;
         let share = 4096 / rc;
@@ -1202,35 +1214,46 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
     st
 }
 
+/// smaps VmFlags, in Linux's order (soft-dirty tracking is on: every
+/// mapping is "sd").
 fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
+    use crate::mm::vm::*;
+    let vm = v.vm;
+    let shared = v.shared();
+    let maywrite = vm & VM_NOMAYWRITE == 0;
+    let special = vm & VM_SPECIAL != 0;
+    let flags: [(bool, &str); 24] = [
+        (v.prot & PROT_READ != 0, "rd"),
+        (v.prot & PROT_WRITE != 0, "wr"),
+        (v.prot & PROT_EXEC != 0, "ex"),
+        (shared && maywrite, "sh"),
+        (true, "mr"),
+        (maywrite, "mw"),
+        (true, "me"),
+        (shared, "ms"),
+        (v.flags & MAP_GROWSDOWN != 0, "gd"),
+        (vm & VM_LOCKED != 0, "lo"),
+        (vm & VM_SEQ_READ != 0, "sr"),
+        (vm & VM_RAND_READ != 0, "rr"),
+        (vm & VM_DONTCOPY != 0, "dc"),
+        (special, "de"),
+        (vm & VM_LOCKONFAULT != 0, "lf"),
+        (vm & VM_ACCOUNT != 0, "ac"),
+        (v.flags & MAP_NORESERVE != 0, "nr"),
+        (vm & VM_WIPEONFORK != 0, "wf"),
+        (vm & VM_DONTDUMP != 0, "dd"),
+        (true, "sd"),
+        (vm & VM_HUGEPAGE != 0, "hg"),
+        (vm & VM_NOHUGEPAGE != 0, "nh"),
+        (vm & VM_MERGEABLE != 0, "mg"),
+        (v.sealed, "sl"),
+    ];
     let mut f = String::new();
-    let mut add = |s: &str| {
-        f.push_str(s);
-        f.push(' ');
-    };
-    if v.prot & crate::mm::vm::PROT_READ != 0 {
-        add("rd");
-    }
-    if v.prot & crate::mm::vm::PROT_WRITE != 0 {
-        add("wr");
-    }
-    if v.prot & crate::mm::vm::PROT_EXEC != 0 {
-        add("ex");
-    }
-    if v.shared() {
-        add("sh");
-    }
-    add("mr");
-    add("mw");
-    add("me");
-    if v.shared() {
-        add("ms");
-    }
-    if v.flags & crate::mm::vm::MAP_GROWSDOWN != 0 {
-        add("gd");
-    }
-    if v.sealed {
-        add("sl");
+    for (on, s) in flags {
+        if on {
+            f.push_str(s);
+            f.push(' ');
+        }
     }
     f
 }
@@ -1290,7 +1313,11 @@ fn pid_smaps(t: &task::Task) -> String {
             0,
             0,
             0,
-            0,
+            if v.vm & crate::mm::vm::VM_LOCKED != 0 {
+                st.pss_kb
+            } else {
+                0
+            },
             0,
             flags,
         );

@@ -26,6 +26,41 @@ pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
 pub const MAP_STACK: u32 = 0x20000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+pub const MAP_LOCKED: u32 = 0x2000;
+/// Internal: a shared file mapping whose descriptor isn't writable (no
+/// VM_MAYWRITE). Never given by user space (bit 31 is not a MAP_ flag).
+pub const MAP_NOMAYWRITE: u32 = 1 << 31;
+
+// Vma::vm: Linux VM_ flags beyond protection and mmap flags.
+pub const VM_LOCKED: u32 = 1;
+pub const VM_LOCKONFAULT: u32 = 2;
+/// MADV_DONTFORK: not in a forked child.
+pub const VM_DONTCOPY: u32 = 4;
+/// MADV_WIPEONFORK: zero-filled in a forked child.
+pub const VM_WIPEONFORK: u32 = 8;
+pub const VM_DONTDUMP: u32 = 16;
+pub const VM_HUGEPAGE: u32 = 32;
+pub const VM_NOHUGEPAGE: u32 = 64;
+pub const VM_SEQ_READ: u32 = 128;
+pub const VM_RAND_READ: u32 = 256;
+pub const VM_MERGEABLE: u32 = 512;
+/// A shared mapping of a read-only descriptor: can never be writable.
+pub const VM_NOMAYWRITE: u32 = 1024;
+/// Special mappings ([vdso], [vvar]) are never locked.
+pub const VM_SPECIAL: u32 = 2048;
+/// Committed memory (private writable, not MAP_NORESERVE); kept once set.
+pub const VM_ACCOUNT: u32 = 4096;
+
+/// Linux's accountable_mapping: private, writable, not MAP_NORESERVE.
+fn accountable(prot: u32, flags: u32) -> bool {
+    prot & PROT_WRITE != 0 && flags & MAP_SHARED == 0 && flags & MAP_NORESERVE == 0
+}
+
+static ANON_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn new_anon_id() -> u64 {
+    ANON_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Software PTE bit: page belongs to a MAP_SHARED mapping.
 const SHARED: u64 = 1 << 10;
@@ -58,6 +93,12 @@ pub struct Vma {
     pub sealed: bool,
     /// NUMA policy set by mbind(2).
     pub policy: MemPolicy,
+    /// VM_* flags (locked, madvise advice, ...).
+    pub vm: u32,
+    /// Identity of the anonymous memory (Linux's anon_vma): given at the
+    /// first private page; split pieces share it; 0 = none yet. Mappings
+    /// with different ones never merge.
+    pub anon: u64,
 }
 
 /// A NUMA memory policy (mode MPOL_DEFAULT: none). There is one node, so
@@ -119,6 +160,8 @@ pub struct MmInner {
     deferred: Vec<u64>,
     /// The auxiliary vector given at exec (/proc/<pid>/auxv).
     pub auxv: Vec<u8>,
+    /// VM_ flags every new mapping gets (mlockall MCL_FUTURE).
+    pub def_vm: u32,
 }
 
 /// The lock of an address space. Changes that leave other CPUs' TLB
@@ -278,6 +321,7 @@ impl Mm {
                 root,
                 vmas: BTreeMap::new(),
                 layout: Layout::default(),
+                def_vm: 0,
                 brk_start: 0,
                 brk: 0,
                 exe: None,
@@ -300,7 +344,31 @@ impl Mm {
         {
             let mut src = self.inner.lock();
             let mut dst = child.inner.lock();
-            dst.vmas = src.vmas.clone();
+            // As Linux's dup_mmap: MADV_DONTFORK mappings are left out,
+            // locks are not inherited, and anonymous memory identities are
+            // the child's own.
+            dst.vmas = src
+                .vmas
+                .iter()
+                .filter(|(_, v)| v.vm & VM_DONTCOPY == 0)
+                .map(|(&k, v)| {
+                    let mut c = v.clone();
+                    c.vm &= !(VM_LOCKED | VM_LOCKONFAULT);
+                    // Each child mapping gets its own (Linux's anon_vma_fork).
+                    if c.anon != 0 {
+                        c.anon = new_anon_id();
+                    }
+                    (k, c)
+                })
+                .collect();
+            // Pages not copied: MADV_DONTFORK (no mapping) and
+            // MADV_WIPEONFORK (zero-filled on fault).
+            let skip: Vec<(u64, u64)> = src
+                .vmas
+                .values()
+                .filter(|v| v.vm & (VM_DONTCOPY | VM_WIPEONFORK) != 0)
+                .map(|v| (v.start, v.end))
+                .collect();
             dst.layout = src.layout;
             dst.brk_start = src.brk_start;
             dst.brk = src.brk;
@@ -319,6 +387,9 @@ impl Mm {
             let droot = dst.root;
             let mut oom = false;
             paging::for_each_present(src.root, 0, USER_TOP, &mut |va, e| {
+                if skip.iter().any(|&(a, b)| va >= a && va < b) {
+                    return;
+                }
                 let pa = *e & paging::ADDR_MASK;
                 if *e & SHARED == 0 && *e & (W | COW) != 0 {
                     *e = (*e & !W) | COW;
@@ -383,6 +454,119 @@ impl MmInner {
             .next_back()
             .map(|(_, v)| v)
             .filter(|v| addr < v.end)
+    }
+
+    /// Whether `a` and `b` (adjacent, `a` below) could be one mapping:
+    /// same protection, flags, file (at contiguous offsets), name, policy,
+    /// seal, and anonymous memory identity (unless `any_anon`).
+    fn mergeable(a: &Vma, b: &Vma, any_anon: bool) -> bool {
+        const KEEP: u32 = 0xf | MAP_GROWSDOWN | MAP_NORESERVE;
+        let file_ok = match (&a.file, &b.file) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) && a.offset + (a.end - a.start) == b.offset,
+            _ => false,
+        };
+        a.end == b.start
+            && file_ok
+            && a.prot == b.prot
+            && a.flags & KEEP == b.flags & KEEP
+            && a.vm == b.vm
+            && a.vm & VM_SPECIAL == 0
+            && a.name == b.name
+            && a.policy == b.policy
+            && a.sealed == b.sealed
+            && (any_anon || a.anon == 0 || b.anon == 0 || a.anon == b.anon)
+    }
+
+    /// Merge compatible neighbouring mappings around [start, end), as
+    /// Linux's vma_merge after mmap, mprotect, madvise, mlock.
+    pub fn merge(&mut self, start: u64, end: u64) {
+        let first = self
+            .vmas
+            .range(..start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        let keys: Vec<u64> = self.vmas.range(first..=end).map(|(&k, _)| k).collect();
+        let mut cur = match keys.first() {
+            Some(&k) => k,
+            None => return,
+        };
+        for &k in &keys[1..] {
+            let (a, b) = (&self.vmas[&cur], &self.vmas[&k]);
+            if Self::mergeable(a, b, false) {
+                let b = self.vmas.remove(&k).unwrap();
+                let a = self.vmas.get_mut(&cur).unwrap();
+                a.end = b.end;
+                a.anon = a.anon.max(b.anon);
+            } else {
+                cur = k;
+            }
+        }
+    }
+
+    /// Give the mapping at `start` an anonymous memory identity if it has
+    /// none: a compatible neighbour's (Linux's find_mergeable_anon_vma),
+    /// else a new one.
+    fn anon_prepare(&mut self, start: u64) {
+        let Some(v) = self.vmas.get(&start) else {
+            return;
+        };
+        if v.anon != 0 || v.shared() {
+            return;
+        }
+        let prev = self.vmas.range(..start).next_back().map(|(_, p)| p);
+        let next = self.vmas.range(v.end..).next().map(|(_, n)| n);
+        let id = prev
+            .filter(|p| p.anon != 0 && Self::mergeable(p, v, true))
+            .or(next.filter(|n| n.anon != 0 && Self::mergeable(v, n, true)))
+            .map_or_else(new_anon_id, |x| x.anon);
+        self.vmas.get_mut(&start).unwrap().anon = id;
+    }
+
+    /// Set `set` and clear `clear` VM_ flags on [start, end) (which must be
+    /// mapped), splitting and merging mappings as needed.
+    pub fn set_vm(&mut self, start: u64, end: u64, set: u32, clear: u32) {
+        self.split_at(start);
+        self.split_at(end);
+        for (_, v) in self.vmas.range_mut(start..end) {
+            v.vm = (v.vm | set) & !clear;
+        }
+        self.merge(start, end);
+    }
+
+    /// Fault in [start, end) as Linux's populate: written for private
+    /// writable mappings, read otherwise; inaccessible ones skipped.
+    pub fn populate(&mut self, start: u64, end: u64) {
+        let mut a = start;
+        while a < end {
+            let Some(v) = self.find(a) else {
+                a += PAGE;
+                continue;
+            };
+            let (vend, prot, private) = (v.end.min(end), v.prot, !v.shared());
+            // Read-only private anonymous memory would be Linux's shared
+            // zero page (not resident): left to fault.
+            let zero = private && v.file.is_none() && prot & PROT_WRITE == 0;
+            if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 && !zero {
+                let write = private && prot & PROT_WRITE != 0;
+                while a < vend {
+                    if self.fault(a, write).is_err() {
+                        break;
+                    }
+                    a += PAGE;
+                }
+            }
+            a = vend;
+        }
+    }
+
+    /// Locked memory in bytes (VmLck).
+    pub fn locked_bytes(&self) -> u64 {
+        self.vmas
+            .values()
+            .filter(|v| v.vm & VM_LOCKED != 0)
+            .map(|v| v.end - v.start)
+            .sum()
     }
 
     /// Split VMAs so that `addr` is a boundary.
@@ -530,6 +714,24 @@ impl MmInner {
             }
             (f, _) => (f, offset),
         };
+        let mut vm = self.def_vm;
+        if flags & MAP_LOCKED != 0 {
+            vm |= VM_LOCKED;
+        }
+        // Linux maps MAP_STACK to VM_NOHUGEPAGE.
+        if flags & MAP_STACK != 0 {
+            vm |= VM_NOHUGEPAGE;
+        }
+        if flags & MAP_NOMAYWRITE != 0 {
+            vm |= VM_NOMAYWRITE;
+        }
+        if accountable(prot, flags) {
+            vm |= VM_ACCOUNT;
+        }
+        if name == "[vdso]" || name == "[vvar]" {
+            vm = VM_SPECIAL;
+        }
+        let flags = flags & !MAP_NOMAYWRITE;
         self.insert(Vma {
             start,
             end: start + len,
@@ -540,11 +742,14 @@ impl MmInner {
             name,
             sealed: false,
             policy: MemPolicy::default(),
+            vm,
+            anon: 0,
         });
-        if flags & MAP_POPULATE != 0 {
-            for a in (start..start + len).step_by(PAGE_SIZE) {
-                let _ = self.fault(a, false);
-            }
+        self.merge(start, start + len);
+        // MAP_POPULATE, and locked memory (not just on fault), is faulted
+        // in: written for private writable mappings, as Linux's populate.
+        if flags & MAP_POPULATE != 0 || vm & (VM_LOCKED | VM_LOCKONFAULT) == VM_LOCKED {
+            self.populate(start, start + len);
         }
         Ok(start)
     }
@@ -621,8 +826,12 @@ impl MmInner {
         self.split_at(start);
         self.split_at(end);
         for (_, v) in self.vmas.range_mut(start..end) {
+            if accountable(prot, v.flags) && v.vm & VM_SPECIAL == 0 {
+                v.vm |= VM_ACCOUNT;
+            }
             v.prot = prot;
         }
+        self.merge(start, end);
         let vmas = &self.vmas;
         paging::for_each_present(self.root, start, end, &mut |va, e| {
             let v = vmas.range(..=va).next_back().unwrap().1;
@@ -666,6 +875,13 @@ impl MmInner {
             return Err(EFAULT);
         }
         let root = self.root;
+        // A private page of its own: the mapping gets an anonymous identity.
+        let private_page = !v.shared()
+            && (v.file.is_none()
+                || (write && paging::get_pte(root, page).is_none_or(|e| e & COW != 0)));
+        if private_page && v.anon == 0 {
+            self.anon_prepare(v.start);
+        }
         if let Some(e) = paging::get_pte(root, page) {
             if write && e & W == 0 {
                 if e & COW == 0 {
@@ -816,17 +1032,22 @@ impl MmInner {
                 .filter(|v| v.end == old_end && v.name == "[heap]" && v.policy.mode == 0);
             match heap {
                 Some(v) => v.end = new_end,
-                None => self.insert(Vma {
-                    start: old_end,
-                    end: new_end,
-                    prot: PROT_READ | PROT_WRITE,
-                    flags: MAP_PRIVATE | MAP_ANONYMOUS,
-                    file: None,
-                    offset: 0,
-                    name: "[heap]".into(),
-                    sealed: false,
-                    policy: MemPolicy::default(),
-                }),
+                None => {
+                    let vm = self.def_vm | VM_ACCOUNT;
+                    self.insert(Vma {
+                        start: old_end,
+                        end: new_end,
+                        prot: PROT_READ | PROT_WRITE,
+                        flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                        file: None,
+                        offset: 0,
+                        name: "[heap]".into(),
+                        sealed: false,
+                        policy: MemPolicy::default(),
+                        vm,
+                        anon: 0,
+                    })
+                }
             }
         } else if new_end < old_end {
             self.unmap(new_end, old_end);
