@@ -73,7 +73,7 @@ const A: u16 = 0x10;
 
 fn ancillary(k: u32) -> bool {
     let off = k.wrapping_sub(SKF_AD_OFF as u32);
-    off <= AD_VLAN_TPID && off % 4 == 0
+    off <= AD_VLAN_TPID && off.is_multiple_of(4)
 }
 
 /// Linux bpf_check_classic.
