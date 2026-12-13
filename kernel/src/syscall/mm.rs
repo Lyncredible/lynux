@@ -28,6 +28,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             // /dev/zero: anonymous memory.
             (None, String::new())
         } else {
+            if f.node.as_any().downcast_ref::<SecretMemNode>().is_some() && ty != MAP_SHARED {
+                return Err(EINVAL);
+            }
             if ty == MAP_SHARED && f.writable() {
                 f.node.map_shared_writable();
             }
@@ -213,14 +216,47 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
 }
 
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
+    let mm = current().mm();
+    madvise_mm(&mm, addr, len, advice, false)?;
+    Ok(0)
+}
+
+fn madvise_valid(advice: u32) -> bool {
+    matches!(advice, 0..=25 | 100..=103)
+}
+
+fn madvise_mm(
+    mm: &alloc::sync::Arc<Mm>,
+    addr: u64,
+    len: u64,
+    advice: u32,
+    check_mapped: bool,
+) -> KResult<()> {
     const MADV_DONTNEED: u32 = 4;
     const MADV_FREE: u32 = 8;
+    const MADV_POPULATE_READ: u32 = 22;
+    const MADV_POPULATE_WRITE: u32 = 23;
+    if check_mapped && !madvise_valid(advice) {
+        return Err(EINVAL);
+    }
+    if addr & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    let end = len
+        .checked_add(PAGE - 1)
+        .map(|l| l & !(PAGE - 1))
+        .and_then(|l| addr.checked_add(l))
+        .ok_or(EINVAL)?;
+    if end == addr {
+        return Ok(());
+    }
+    let mut m = mm.inner.lock();
+    if check_mapped && !m.covered(addr, end) {
+        return Err(ENOMEM);
+    }
     // Advice that discards data may not touch sealed read-only private
     // anonymous memory.
     if [4, 8, 9, 10, 18, 24, 102].contains(&advice) {
-        let mm = current().mm();
-        let m = mm.inner.lock();
-        let end = addr.saturating_add(page_up(len));
         let first = m.find(addr).map_or(addr, |v| v.start);
         let ro_anon = |v: &Vma| v.file.is_none() && !v.shared() && v.prot & PROT_WRITE == 0;
         if m.vmas
@@ -231,11 +267,8 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
         }
     }
     if advice == MADV_DONTNEED || advice == MADV_FREE {
-        let mm = current().mm();
-        let mut m = mm.inner.lock();
         // Drop private anonymous pages so they read back as zero.
         let mut a = addr;
-        let end = addr + page_up(len);
         while a < end {
             let Some(v) = m.find(a) else {
                 a += PAGE;
@@ -253,8 +286,196 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
             }
             a = vend;
         }
+        m.mark_stale();
+    } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
+        let write = advice == MADV_POPULATE_WRITE;
+        let mut a = addr;
+        while a < end {
+            m.fault(a, write)?;
+            a += PAGE;
+        }
+        m.mark_stale();
     }
+    Ok(())
+}
+
+/// process_madvise(2): apply madvise behavior to ranges of a process named by pidfd.
+pub fn sys_process_madvise(
+    pidfd: i32,
+    iov: u64,
+    vlen: u64,
+    advice: u32,
+    flags: u32,
+) -> KResult<u64> {
+    if flags != 0 || !madvise_valid(advice) {
+        return Err(EINVAL);
+    }
+    let vecs = super::fs::iovecs(iov, vlen)?;
+    let p = crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?;
+    let me = current();
+    if !alloc::sync::Arc::ptr_eq(&p, &me.process) && !crate::task::cred::may_access(&me.process, &p)
+    {
+        return Err(EPERM);
+    }
+    let mm = p.main_thread().ok_or(ESRCH)?.mm();
+    let mut total = 0u64;
+    for (base, len) in vecs {
+        if len == 0 {
+            continue;
+        }
+        if let Err(e) = madvise_mm(&mm, base, len, advice, true) {
+            return if total > 0 { Ok(total) } else { Err(e) };
+        }
+        total = total.saturating_add(len);
+    }
+    Ok(total)
+}
+
+/// remap_file_pages(2): emulated as a MAP_FIXED|MAP_SHARED remap of the same file.
+pub fn sys_remap_file_pages(
+    addr: u64,
+    size: u64,
+    prot: u32,
+    pgoff: u64,
+    _flags: u32,
+) -> KResult<u64> {
+    if prot != 0 || addr & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    let off = pgoff.checked_mul(PAGE).ok_or(EINVAL)?;
+    let mm = current().mm();
+    let mut m = mm.inner.lock();
+    let v = m.find(addr).ok_or(EINVAL)?.clone();
+    if !v.shared() || v.file.is_none() {
+        return Err(EINVAL);
+    }
+    let len = if size == 0 {
+        v.end - addr
+    } else {
+        size.checked_add(PAGE - 1).ok_or(EINVAL)? & !(PAGE - 1)
+    };
+    let end = addr.checked_add(len).ok_or(EINVAL)?;
+    if end > v.end {
+        return Err(EINVAL);
+    }
+    if m.sealed(addr, end) {
+        return Err(EPERM);
+    }
+    let flags = (v.flags & !MAP_FIXED_NOREPLACE) | MAP_FIXED;
+    m.mmap(addr, len, v.prot, flags, v.file, off, v.name)?;
     Ok(0)
+}
+
+/// Backing node for memfd_secret(2): only MAP_SHARED mmap and a single
+/// ftruncate from size 0 are allowed; read/write fail with EINVAL and frames
+/// are zeroed on drop.
+struct SecretMemState {
+    size: u64,
+    pages: alloc::vec::Vec<u64>,
+}
+
+struct SecretMemNode {
+    ino: u64,
+    state: crate::sync::SpinLock<SecretMemState>,
+}
+
+impl Drop for SecretMemNode {
+    fn drop(&mut self) {
+        let st = self.state.get_mut();
+        for &p in st.pages.iter().filter(|&&p| p != 0) {
+            // SAFETY: HHDM maps every managed physical frame; zero secrets before freeing.
+            unsafe {
+                core::ptr::write_bytes((p + crate::HHDM) as *mut u8, 0, PAGE as usize);
+            }
+            crate::mm::frame::decref(p);
+        }
+    }
+}
+
+impl crate::fs::Node for SecretMemNode {
+    fn kind(&self) -> Kind {
+        Kind::File
+    }
+    fn stat(&self) -> crate::fs::Stat {
+        let size = self.state.lock().size;
+        crate::fs::Stat {
+            dev: 11,
+            ino: self.ino,
+            mode: 0o600,
+            nlink: 1,
+            size,
+            blocks: size.div_ceil(512),
+            ..Default::default()
+        }
+    }
+    fn statfs(&self) -> Option<crate::fs::StatFs> {
+        Some(crate::fs::StatFs {
+            magic: 0x5345_434d, // SECRETMEM_MAGIC
+            bsize: PAGE,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: 255,
+            flags: 0,
+        })
+    }
+    fn open(
+        self: alloc::sync::Arc<Self>,
+        _flags: u32,
+    ) -> KResult<alloc::sync::Arc<dyn crate::fs::Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, _off: u64, _buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8], _nb: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn truncate(&self, size: u64) -> KResult<()> {
+        let mut st = self.state.lock();
+        if st.size != 0 {
+            return Err(EINVAL);
+        }
+        st.size = size;
+        Ok(())
+    }
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        let mut st = self.state.lock();
+        let npages = st.size.div_ceil(PAGE);
+        if idx >= npages {
+            return Err(EFAULT);
+        }
+        let i = idx as usize;
+        if st.pages.len() <= i {
+            st.pages.resize(i + 1, 0);
+        }
+        if st.pages[i] == 0 {
+            let p = crate::mm::frame::alloc_user().ok_or(ENOMEM)?;
+            st.pages[i] = p;
+        }
+        Ok(st.pages[i])
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// memfd_secret(2): create an anonymous secret memory file descriptor.
+pub fn sys_memfd_secret(flags: u32) -> KResult<u64> {
+    if flags & !crate::fd::O_CLOEXEC != 0 {
+        return Err(EINVAL);
+    }
+    let node: alloc::sync::Arc<dyn crate::fs::Node> = alloc::sync::Arc::new(SecretMemNode {
+        ino: crate::fs::procfs_ino(),
+        state: crate::sync::SpinLock::new(SecretMemState {
+            size: 0,
+            pages: alloc::vec::Vec::new(),
+        }),
+    });
+    let file = crate::fd::File::new(node, crate::fd::O_RDWR, "anon_inode:secretmem".into());
+    super::fs::install_fd(file, flags & crate::fd::O_CLOEXEC != 0)
 }
 
 pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
