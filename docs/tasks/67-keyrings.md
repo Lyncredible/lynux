@@ -12,6 +12,17 @@
   `EDEADLK`), `UNLINK`, `SEARCH`, `READ`, `SET_REQKEY_KEYRING`, `SET_TIMEOUT`
   (`EKEYEXPIRED`), `SESSION_TO_PARENT`, `INVALIDATE`, `MOVE` (`KEYCTL_MOVE_EXCL`),
   and `CAPABILITIES`.
+- [x] Permission model (`key_task_permission`): possessor/user/group/other
+  masks with per-operation needs and lookup flags as in `keyctl.c`;
+  possession by search (SEARCH-gated, 6 levels deep) from the thread,
+  process and session keyrings; possessed keys readable without READ;
+  `SETPERM` by owner or `CAP_SYS_ADMIN`, `CHOWN` to another uid/foreign
+  group needs `CAP_SYS_ADMIN`; Linux default masks per keyring kind (user
+  keyrings `1f3f0000` with no group); random serials; named session
+  keyrings shared by name, gated by SEARCH; `ELOOP` for too-deep links;
+  `CAPABILITIES` = `ff 07`.
+- [ ] No `/sbin/request-key` upcall: `request_key` with callout info returns
+  `ENOKEY` without creating a negative key in the default reqkey keyring.
 - [x] `fork` inherits session keyring and default reqkey keyring, not
   process/thread keyrings; `execve` clears thread keyring.
 

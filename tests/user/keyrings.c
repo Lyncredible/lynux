@@ -13,6 +13,114 @@
 #define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s errno=%d\n", __LINE__, #c, errno); exit(1); } } while (0)
 #define ERR(c, e) CHECK((c) == -1 && errno == (e))
 
+static void described(long id, const char *want) {
+    char b[256] = {0};
+    long n = syscall(SYS_keyctl, KEYCTL_DESCRIBE, id, b, sizeof b);
+    if (n <= 0 || strcmp(b, want) != 0) {
+        printf("describe %ld: %ld '%s' want '%s'\n", id, n, b, want);
+        exit(1);
+    }
+}
+
+// Permission model: default masks, possession, depth, ownership and users.
+static void perm_tests(void) {
+    long sr = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, NULL);
+    CHECK(sr > 0);
+    described(sr, "keyring;0;0;3f030000;_ses");
+    described(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, KEY_SPEC_USER_KEYRING, 0), "keyring;0;65534;1f3f0000;_uid.0");
+    described(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, KEY_SPEC_USER_SESSION_KEYRING, 0), "keyring;0;65534;1f3f0000;_uid_ses.0");
+    described(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, KEY_SPEC_PROCESS_KEYRING, 1), "keyring;0;0;3f010000;_pid");
+    long named = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, "perm_sess");
+    CHECK(named > 0);
+    described(named, "keyring;0;0;3f130000;perm_sess");
+    long lk = syscall(SYS_add_key, "logon", "p:q", "x", 1, KEY_SPEC_SESSION_KEYRING);
+    described(lk, "logon;0;0;3d010000;p:q");
+
+    // Keyrings are created anew, displacing the old link; serials are not sequential.
+    long r1 = syscall(SYS_add_key, "keyring", "dup", NULL, 0, KEY_SPEC_SESSION_KEYRING);
+    long r2 = syscall(SYS_add_key, "keyring", "dup", NULL, 0, KEY_SPEC_SESSION_KEYRING);
+    CHECK(r1 > 0 && r2 > 0 && r1 != r2);
+
+    unsigned char caps[4] = {0};
+    CHECK(syscall(SYS_keyctl, KEYCTL_CAPABILITIES, caps, sizeof caps) == 2 && caps[0] == 0xff && caps[1] == 0x07);
+    CHECK(syscall(SYS_keyctl, KEYCTL_CAPABILITIES, NULL, 0) == 2);
+
+    // Possession reaches 6 keyrings below the session keyring: a keyring at
+    // depth 8 is not possessed, so adding to it needs user WRITE.
+    long prev = r2;
+    int depth = 0;
+    for (; depth < 10; depth++) {
+        char n[8];
+        sprintf(n, "d%d", depth);
+        long r = syscall(SYS_add_key, "keyring", n, NULL, 0, prev);
+        if (r < 0)
+            break;
+        prev = r;
+    }
+    CHECK(depth == 7 && errno == EACCES);
+    // The deepest one is still possessed (at depth 7), so it is visible.
+    CHECK(syscall(SYS_keyctl, KEYCTL_DESCRIBE, prev, NULL, 0) > 0);
+
+    // Permission 0: everything is refused, even for the owner.
+    long k = syscall(SYS_add_key, "user", "pk", "data", 4, KEY_SPEC_SESSION_KEYRING);
+    described(k, "user;0;0;3f010000;pk");
+    ERR(syscall(SYS_keyctl, KEYCTL_SETPERM, k, 0x40000000), EINVAL);
+    ERR(syscall(SYS_keyctl, KEYCTL_SETPERM, k, 0x40), EINVAL);
+    CHECK(syscall(SYS_keyctl, KEYCTL_SETPERM, k, 0) == 0);
+    ERR(syscall(SYS_keyctl, KEYCTL_READ, k, NULL, 0), EACCES);
+    ERR(syscall(SYS_keyctl, KEYCTL_DESCRIBE, k, NULL, 0), EACCES);
+    ERR(syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_SESSION_KEYRING, "user", "pk", 0), EACCES);
+    ERR(syscall(SYS_keyctl, KEYCTL_UPDATE, k, "x", 1), EACCES);
+    ERR(syscall(SYS_keyctl, KEYCTL_SET_TIMEOUT, k, 100), EACCES);
+    ERR(syscall(SYS_keyctl, KEYCTL_SETPERM, k, 0x3f000000), EACCES);
+
+    // Possessor SEARCH alone: possessed, so readable without READ.
+    long k2 = syscall(SYS_add_key, "user", "pk2", "data", 4, KEY_SPEC_SESSION_KEYRING);
+    CHECK(syscall(SYS_keyctl, KEYCTL_SETPERM, k2, 0x08010000) == 0);
+    CHECK(syscall(SYS_keyctl, KEYCTL_READ, k2, NULL, 0) == 4);
+    described(k2, "user;0;0;08010000;pk2");
+    ERR(syscall(SYS_keyctl, KEYCTL_UPDATE, k2, "x", 1), EACCES);
+    CHECK(syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_SESSION_KEYRING, "user", "pk2", 0) == k2);
+
+    // Root (CAP_SYS_ADMIN) may give a key away; it stays possessed.
+    long k3 = syscall(SYS_add_key, "user", "pk3", "data", 4, KEY_SPEC_SESSION_KEYRING);
+    CHECK(syscall(SYS_keyctl, KEYCTL_CHOWN, k3, -1, -1) == 0);
+    CHECK(syscall(SYS_keyctl, KEYCTL_CHOWN, k3, 1000, 5) == 0);
+    described(k3, "user;1000;5;3f010000;pk3");
+    CHECK(syscall(SYS_keyctl, KEYCTL_READ, k3, NULL, 0) == 4);
+
+    // Another user: root's user-keyring key is neither possessed nor
+    // granted to others.
+    long uk = syscall(SYS_add_key, "user", "other", "data", 4, KEY_SPEC_USER_KEYRING);
+    CHECK(uk > 0);
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(setresgid(1000, 1000, 1000) == 0 && setresuid(1000, 1000, 1000) == 0);
+        ERR(syscall(SYS_keyctl, KEYCTL_READ, uk, NULL, 0), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_DESCRIBE, uk, NULL, 0), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_REVOKE, uk), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_CHOWN, uk, 1000, -1), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_SETPERM, uk, 0x3f3f3f3f), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_LINK, uk, KEY_SPEC_USER_KEYRING), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_UNLINK, uk, KEY_SPEC_USER_KEYRING), ENOENT);
+        ERR(syscall(SYS_keyctl, KEYCTL_INVALIDATE, uk), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_SET_TIMEOUT, uk, 5), EACCES);
+        ERR(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, uk, 0), EACCES);
+        described(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, KEY_SPEC_USER_KEYRING, 0), "keyring;1000;65534;1f3f0000;_uid.1000");
+        // The inherited session keyring is possessed: its keys are usable.
+        CHECK(syscall(SYS_keyctl, KEYCTL_READ, k3, NULL, 0) == 4);
+        // perm_sess grants user 0 no SEARCH, so joining it creates a new one.
+        long j = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, "perm_sess");
+        CHECK(j > 0 && j != named);
+        described(j, "keyring;1000;1000;3f130000;perm_sess");
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    puts("perm ok");
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
@@ -138,6 +246,7 @@ int main(void) {
           (errno == ENOKEY || errno == EKEYREVOKED));
     puts("lifecycle ok");
 
+    perm_tests();
     puts("TEST PASS keyrings");
     return 0;
 }
