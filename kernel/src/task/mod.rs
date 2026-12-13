@@ -156,6 +156,8 @@ pub struct Task {
     pub access_cred: SpinLock<Option<(u32, u32, u64)>>,
     pub ptrace: ptrace::PtraceTask,
     pub times: acct::Times,
+    /// Landlock domain (inherited by clone, kept across execve).
+    pub landlock: SpinLock<Option<Arc<crate::landlock::Domain>>>,
 }
 
 unsafe impl Sync for Task {}
@@ -468,6 +470,7 @@ pub fn new_task(
         sched: SpinLock::new((0, 0)),
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
+        landlock: SpinLock::new(None),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

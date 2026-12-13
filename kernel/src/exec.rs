@@ -418,8 +418,13 @@ pub fn resolve_script(
         let fsx = t.fs().lock().clone();
         let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?;
         node = r.node;
-        exe = Some(r.path);
         crate::fs::perm::may_exec(&*node)?;
+        crate::landlock::check_path(
+            &r.path,
+            Some(&node),
+            crate::landlock::FS_EXECUTE | crate::landlock::FS_READ_FILE,
+        )?;
+        exe = Some(r.path);
         path = interp.to_string();
     }
     Err(ELOOP)

@@ -38,6 +38,8 @@ pub struct File {
     pub dir_cursor: SpinLock<Option<String>>,
     /// Directory entry it was opened through (inotify).
     pub dentry: SpinLock<Option<Arc<crate::inotify::Dentry>>>,
+    /// Landlock rights denied when it was opened (truncate, device ioctls).
+    pub landlock_denied: core::sync::atomic::AtomicU64,
 }
 
 impl Drop for File {
@@ -75,6 +77,7 @@ impl File {
             path,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
+            landlock_denied: core::sync::atomic::AtomicU64::new(0),
         })
     }
     pub fn flags(&self) -> u32 {

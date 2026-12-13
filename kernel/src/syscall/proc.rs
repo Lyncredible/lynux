@@ -267,6 +267,7 @@ fn do_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = write_u32_in(&mm, ctid, pidns.nr(tid));
     }
+    *child.landlock.lock() = current().landlock.lock().clone();
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
@@ -309,6 +310,11 @@ pub fn sys_execve(
         (r.node, r.path)
     };
     crate::fs::perm::may_exec(&*node)?;
+    crate::landlock::check_path(
+        &canon,
+        Some(&node),
+        crate::landlock::FS_EXECUTE | crate::landlock::FS_READ_FILE,
+    )?;
     let shown = if p.starts_with('/') || dirfd != AT_FDCWD {
         canon.clone()
     } else {

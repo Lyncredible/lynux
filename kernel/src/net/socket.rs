@@ -672,6 +672,9 @@ impl SocketOps for InetSocket {
 
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let (ip, port) = self.ip_of(addr)?;
+        if self.stream {
+            crate::landlock::check_port(port, crate::landlock::NET_BIND_TCP)?;
+        }
         let local = self.ns.is_local(ip);
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
@@ -712,6 +715,7 @@ impl SocketOps for InetSocket {
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
+        crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
         let h = {
             let mut st = self.st.lock();
             if st.connecting {

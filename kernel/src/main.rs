@@ -30,6 +30,7 @@ pub mod ipc;
 pub mod kbd;
 pub mod kmsg;
 pub mod ktest;
+pub mod landlock;
 pub mod mm;
 pub mod mqueue;
 pub mod net;
