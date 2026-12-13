@@ -34,6 +34,77 @@ impl Times {
     }
 }
 
+/// Event counts of a task (getrusage, /proc/pid/stat): page faults
+/// without and with I/O, voluntary and involuntary context switches,
+/// 512-byte blocks read and written.
+#[derive(Default)]
+pub struct Counters {
+    pub c: [AtomicU64; 6],
+}
+
+pub const MINFLT: usize = 0;
+pub const MAJFLT: usize = 1;
+pub const NVCSW: usize = 2;
+pub const NIVCSW: usize = 3;
+pub const INBLOCK: usize = 4;
+pub const OUBLOCK: usize = 5;
+
+impl Counters {
+    pub fn get(&self) -> [u64; 6] {
+        core::array::from_fn(|i| self.c[i].load(Ordering::Relaxed))
+    }
+    pub fn add(&self, v: [u64; 6]) {
+        for (c, v) in self.c.iter().zip(v) {
+            c.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+    pub fn inc(&self, i: usize, n: u64) {
+        self.c[i].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+fn sum(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    core::array::from_fn(|i| a[i] + b[i])
+}
+
+/// Counts of all live and exited threads of `p`.
+pub fn process_counters(p: &Process) -> [u64; 6] {
+    let mut v = p.dead_ctr.get();
+    for t in p.threads.lock().iter() {
+        v = sum(v, t.ctr.get());
+    }
+    v
+}
+
+/// Counts of an exited child and its reaped children (wait4 rusage).
+pub fn reaped_counters(c: &Process) -> [u64; 6] {
+    sum(process_counters(c), c.child_ctr.get())
+}
+
+/// Blocks moved by the block layer on behalf of the current task.
+pub fn block_io(write: bool, bytes: usize) {
+    if has_current() {
+        let t = current();
+        if t.tid != 0 {
+            t.ctr
+                .inc(if write { OUBLOCK } else { INBLOCK }, bytes as u64 / 512);
+        }
+    }
+}
+
+/// A page fault on a user address was resolved; `blocks_before`: the
+/// task's INBLOCK count when it started (a fault that read the disk is major).
+pub fn fault_done(t: &Task, blocks_before: u64) {
+    let major = t.ctr.c[INBLOCK].load(Ordering::Relaxed) != blocks_before;
+    t.ctr.inc(if major { MAJFLT } else { MINFLT }, 1);
+    let ev = if major {
+        crate::smp::EV_MAJFLT
+    } else {
+        crate::smp::EV_MINFLT
+    };
+    crate::smp::this_cpu().ev[ev].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Charge the tick to the running task (timer interrupt).
 /// A scheduler tick on this CPU; `ticks`: the BSP's global tick count.
 pub fn tick(user: bool, ticks: Option<u64>) {
@@ -78,6 +149,7 @@ pub fn process_times(p: &Process) -> (u64, u64) {
 /// A thread exits: fold its time into the process.
 pub fn thread_exited(t: &Task) {
     t.process.dead_times.add(t.times.get());
+    t.process.dead_ctr.add(t.ctr.get());
 }
 
 /// A child is reaped: its time (and its children's) goes to the parent.
@@ -85,6 +157,7 @@ pub fn reaped(parent: &Process, child: &Process) {
     let (u, s) = process_times(child);
     let (cu, cs) = child.child_times.get();
     parent.child_times.add((u + cu, s + cs));
+    parent.child_ctr.add(reaped_counters(child));
     let m = child
         .maxrss_kb
         .load(Ordering::Relaxed)
@@ -110,7 +183,7 @@ pub fn note_rss(p: &Process, mm: &crate::mm::vm::Mm) -> u64 {
 }
 
 /// Fill a struct rusage.
-pub fn rusage(times: (u64, u64), maxrss_kb: u64) -> [u8; 144] {
+pub fn rusage(times: (u64, u64), maxrss_kb: u64, ctr: [u64; 6]) -> [u8; 144] {
     let mut b = [0u8; 144];
     let tv = |ns: u64| -> [u8; 16] {
         let mut x = [0u8; 16];
@@ -121,6 +194,17 @@ pub fn rusage(times: (u64, u64), maxrss_kb: u64) -> [u8; 144] {
     b[0..16].copy_from_slice(&tv(times.0));
     b[16..32].copy_from_slice(&tv(times.1));
     b[32..40].copy_from_slice(&(maxrss_kb as i64).to_le_bytes());
+    // ru_minflt, ru_majflt; ru_inblock, ru_oublock; ru_nvcsw, ru_nivcsw.
+    for (off, i) in [
+        (64, MINFLT),
+        (72, MAJFLT),
+        (88, INBLOCK),
+        (96, OUBLOCK),
+        (128, NVCSW),
+        (136, NIVCSW),
+    ] {
+        b[off..off + 8].copy_from_slice(&ctr[i].to_le_bytes());
+    }
     b
 }
 
