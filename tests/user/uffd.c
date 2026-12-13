@@ -138,8 +138,9 @@ int main(void) {
     CHECK(pthread_create(&th, NULL, handler_thread, NULL) == 0);
 
     CHECK(memcmp(g_area + 123, "HELLO-UFFD", 10) == 0);
-    g_area[P + 7] = 0x42;
-    CHECK(g_area[P] == 0 && g_area[P + 7] == 0x42);
+    *(volatile char *)(g_area + P + 7) = 0x42;
+    asm volatile("" ::: "memory");
+    CHECK(*(volatile char *)(g_area + P) == 0 && *(volatile char *)(g_area + P + 7) == 0x42);
     CHECK(memcmp(g_area + 2 * P + 123, "HELLO-UFFD", 10) == 0);
     CHECK(pthread_join(th, NULL) == 0);
 
