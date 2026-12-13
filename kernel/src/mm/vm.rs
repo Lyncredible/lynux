@@ -52,6 +52,19 @@ pub struct Vma {
     pub name: String,
     /// mseal(2): the mapping can no longer be unmapped, moved or changed.
     pub sealed: bool,
+    /// NUMA policy set by mbind(2).
+    pub policy: MemPolicy,
+}
+
+/// A NUMA memory policy (mode MPOL_DEFAULT: none). There is one node, so
+/// only what get_mempolicy(2) reports is kept: the mode, its flags and the
+/// first word of the node mask (the user's mask for static or relative
+/// policies, else the nodes in effect).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct MemPolicy {
+    pub mode: u16,
+    pub flags: u16,
+    pub nodes: u64,
 }
 
 impl Vma {
@@ -399,6 +412,7 @@ impl MmInner {
             offset,
             name,
             sealed: false,
+            policy: MemPolicy::default(),
         });
         if flags & MAP_POPULATE != 0 {
             for a in (start..start + len).step_by(PAGE_SIZE) {
@@ -441,6 +455,33 @@ impl MmInner {
             }
         }
         (end, Ok(()))
+    }
+
+    /// Whether [start, end) is mapped without holes.
+    pub fn covered(&self, start: u64, end: u64) -> bool {
+        let mut a = start;
+        while a < end {
+            match self.find(a) {
+                Some(v) => a = v.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// mbind(2): give [start, end) (fully mapped) the policy `p`.
+    pub fn set_policy(&mut self, start: u64, end: u64, p: MemPolicy) {
+        self.split_at(start);
+        self.split_at(end);
+        for (_, v) in self.vmas.range_mut(start..end) {
+            v.policy = p;
+        }
+    }
+
+    /// The VMAs overlapping [start, end) (set_mempolicy_home_node).
+    pub fn policies(&self, start: u64, end: u64) -> Vec<MemPolicy> {
+        let first = self.find(start).map_or(start, |v| v.start);
+        self.vmas.range(first..end).map(|(_, v)| v.policy).collect()
     }
 
     pub fn mprotect(&mut self, start: u64, end: u64, prot: u32) -> KResult<()> {
@@ -642,7 +683,7 @@ impl MmInner {
                 .range_mut(..old_end)
                 .next_back()
                 .map(|(_, v)| v)
-                .filter(|v| v.end == old_end && v.name == "[heap]");
+                .filter(|v| v.end == old_end && v.name == "[heap]" && v.policy.mode == 0);
             match heap {
                 Some(v) => v.end = new_end,
                 None => self.insert(Vma {
@@ -654,6 +695,7 @@ impl MmInner {
                     offset: 0,
                     name: "[heap]".into(),
                     sealed: false,
+                    policy: MemPolicy::default(),
                 }),
             }
         } else if new_end < old_end {

@@ -190,50 +190,94 @@ fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> u32
     woken.len() as u32 + moved
 }
 
+/// One futex of a wait: its key, address and expected value.
+struct Want {
+    key: (u64, u64),
+    addr: u64,
+    val: u32,
+    bitset: u32,
+}
+
+/// Queue on every futex, then check the values, then sleep until one is
+/// woken. The index of the last one woken; otherwise EFAULT, EAGAIN,
+/// ETIMEDOUT, or EINTR when a signal interrupted the sleep.
+fn wait_multi(wants: &[Want], deadline: Option<u64>) -> KResult<usize> {
+    let ws: Vec<Arc<Waiter>> = wants
+        .iter()
+        .map(|w| {
+            Arc::new(Waiter {
+                woken: AtomicBool::new(false),
+                bitset: w.bitset,
+                wq: WaitQueue::new(),
+                key: SpinLock::new(w.key),
+            })
+        })
+        .collect();
+    // Queue before checking the values, so a wake after a change finds us.
+    for (w, a) in ws.iter().zip(wants) {
+        get(a.key).queue.lock().push_back(w.clone());
+    }
+    let check = wants
+        .iter()
+        .try_for_each(|a| match uaccess::read::<u32>(a.addr) {
+            Ok(v) if v != a.val => Err(EAGAIN),
+            r => r.map(|_| ()),
+        });
+    let r = check.and_then(|_| {
+        let qs: Vec<&WaitQueue> = ws.iter().map(|w| &w.wq).collect();
+        wait_event(&qs, deadline, true, || {
+            ws.iter()
+                .any(|w| w.woken.load(Ordering::Acquire))
+                .then_some(())
+        })
+        .map_err(|e| match e {
+            WaitError::TimedOut => ETIMEDOUT,
+            _ => EINTR,
+        })
+    });
+    // Still queued unless a wake took us; a wake that raced with a timeout
+    // or signal counts (it was spent on us).
+    let mut last = None;
+    for (i, w) in ws.iter().enumerate() {
+        if !dequeue(w) && w.woken.load(Ordering::Acquire) {
+            last = Some(i);
+        }
+    }
+    match (last, r) {
+        (Some(i), _) => Ok(i),
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Err(EAGAIN),
+    }
+}
+
 fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool, bitset: u32) -> KResult<u64> {
     if bitset == 0 {
         return Err(EINVAL);
     }
-    let k = key(addr, shared)?;
-    let f = get(k);
-    let me = Arc::new(Waiter {
-        woken: AtomicBool::new(false),
-        bitset,
-        wq: WaitQueue::new(),
-        key: SpinLock::new(k),
-    });
-    // Queue before checking the value, so a wake after the change finds us.
-    f.queue.lock().push_back(me.clone());
-    let cur: KResult<u32> = uaccess::read(addr);
-    let r = match cur {
-        Err(e) => Err(e),
-        Ok(v) if v != val => Err(EAGAIN),
-        Ok(_) => match wait_event(&[&me.wq], deadline, true, || {
-            me.woken.load(Ordering::Acquire).then_some(())
-        }) {
-            Ok(()) => Ok(0),
-            Err(WaitError::TimedOut) => Err(ETIMEDOUT),
-            // As Linux: untimed waits restart under SA_RESTART; timed ones
-            // resume with the same deadline only when no handler runs.
-            Err(WaitError::Interrupted) => match deadline {
-                None => Err(ERESTARTSYS),
-                Some(d) => {
-                    current().inner.lock().restart = Some(alloc::boxed::Box::new(move || {
-                        wait(addr, val, Some(d), shared, bitset)
-                    }));
-                    Err(ERESTART_RESTARTBLOCK)
-                }
-            },
+    let key = key(addr, shared)?;
+    match wait_multi(
+        &[Want {
+            key,
+            addr,
+            val,
+            bitset,
+        }],
+        deadline,
+    ) {
+        Ok(_) => Ok(0),
+        // As Linux: untimed waits restart under SA_RESTART; timed ones
+        // resume with the same deadline only when no handler runs.
+        Err(EINTR) => match deadline {
+            None => Err(ERESTARTSYS),
+            Some(d) => {
+                current().inner.lock().restart = Some(alloc::boxed::Box::new(move || {
+                    wait(addr, val, Some(d), shared, bitset)
+                }));
+                Err(ERESTART_RESTARTBLOCK)
+            }
         },
-    };
-    // Still queued unless a wake took us; a wake that raced with a timeout
-    // or signal counts (it was spent on us).
-    drop(f);
-    let queued = dequeue(&me);
-    if !queued && me.woken.load(Ordering::Acquire) {
-        return Ok(0);
+        Err(e) => Err(e),
     }
-    r
 }
 
 /// Atomically apply `f` to the u32 at user address `addr`; the old value.
@@ -428,4 +472,154 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
         }
         _ => Err(ENOSYS),
     }
+}
+
+// ---- futex2: futex_wake, futex_wait, futex_requeue, futex_waitv ----
+
+const FUTEX2_SIZE_MASK: u32 = 3;
+const FUTEX2_SIZE_U32: u32 = 2;
+const FUTEX2_NUMA: u32 = 4;
+/// SIZE, NUMA, MPOL and PRIVATE.
+const FUTEX2_VALID: u32 = 0x8f;
+const FUTEX_WAITV_MAX: u32 = 128;
+
+/// futex2 flags: (shared, numa). Only 32-bit futexes exist.
+fn flags2(f: u32) -> KResult<(bool, bool)> {
+    if f & !FUTEX2_VALID != 0 || f & FUTEX2_SIZE_MASK != FUTEX2_SIZE_U32 {
+        return Err(EINVAL);
+    }
+    Ok((f & FUTEX_PRIVATE_FLAG as u32 == 0, f & FUTEX2_NUMA != 0))
+}
+
+/// A value or mask must fit the futex size.
+fn fits(v: u64) -> KResult<u32> {
+    u32::try_from(v).map_err(|_| EINVAL)
+}
+
+/// With FUTEX2_NUMA a node id follows the value: one node here, and "any"
+/// (-1) is filled in as node 0, as Linux does.
+fn key2(addr: u64, shared: bool, numa: bool) -> KResult<(u64, u64)> {
+    if numa {
+        if addr & 7 != 0 {
+            return Err(EINVAL);
+        }
+        match uaccess::read::<u32>(addr + 4)? {
+            0 => {}
+            u32::MAX => uaccess::write::<u32>(addr + 4, 0)?,
+            _ => return Err(EINVAL),
+        }
+    }
+    key(addr, shared)
+}
+
+/// An absolute futex2 timeout on CLOCK_MONOTONIC or CLOCK_REALTIME.
+fn timeout2(ts: u64, clockid: i32) -> KResult<Option<u64>> {
+    if ts == 0 {
+        return Ok(None);
+    }
+    let realtime = match clockid {
+        0 => true,
+        1 => false,
+        _ => return Err(EINVAL),
+    };
+    timeout(FUTEX_WAIT_BITSET, ts, realtime)
+}
+
+/// struct futex_waitv entries: (address, value, shared, numa).
+fn parse_waitv(p: u64, n: u32) -> KResult<Vec<(u64, u32, bool, bool)>> {
+    (0..n as u64)
+        .map(|i| {
+            let [val, uaddr, fl]: [u64; 3] = uaccess::read(p + i * 24)?;
+            if fl >> 32 != 0 {
+                return Err(EINVAL);
+            }
+            let (sh, numa) = flags2(fl as u32)?;
+            Ok((uaddr, fits(val)?, sh, numa))
+        })
+        .collect()
+}
+
+pub fn sys_futex_wake(addr: u64, mask: u64, nr: i32, flags: u32) -> KResult<u64> {
+    let (sh, numa) = flags2(flags)?;
+    let mask = fits(mask)?;
+    if mask == 0 {
+        return Err(EINVAL);
+    }
+    let k = key2(addr, sh, numa)?;
+    if nr == 0 {
+        return Ok(0);
+    }
+    Ok(wake_key(k, nr.max(1) as u32, mask) as u64)
+}
+
+pub fn sys_futex_wait(
+    addr: u64,
+    val: u64,
+    mask: u64,
+    flags: u32,
+    ts: u64,
+    clockid: i32,
+) -> KResult<u64> {
+    let (sh, numa) = flags2(flags)?;
+    let (val, mask) = (fits(val)?, fits(mask)?);
+    let deadline = timeout2(ts, clockid)?;
+    if mask == 0 {
+        return Err(EINVAL);
+    }
+    let key = key2(addr, sh, numa)?;
+    match wait_multi(
+        &[Want {
+            key,
+            addr,
+            val,
+            bitset: mask,
+        }],
+        deadline,
+    ) {
+        Ok(_) => Ok(0),
+        Err(EINTR) => Err(ERESTARTSYS),
+        Err(e) => Err(e),
+    }
+}
+
+/// Wait on up to 128 futexes; the index of the one woken.
+pub fn sys_futex_waitv(waiters: u64, nr: u32, flags: u32, ts: u64, clockid: i32) -> KResult<u64> {
+    if flags != 0 || nr == 0 || nr > FUTEX_WAITV_MAX || waiters == 0 {
+        return Err(EINVAL);
+    }
+    let deadline = timeout2(ts, clockid)?;
+    let wants = parse_waitv(waiters, nr)?
+        .into_iter()
+        .map(|(addr, val, sh, numa)| {
+            Ok(Want {
+                key: key2(addr, sh, numa)?,
+                addr,
+                val,
+                bitset: u32::MAX,
+            })
+        })
+        .collect::<KResult<Vec<_>>>()?;
+    match wait_multi(&wants, deadline) {
+        Ok(i) => Ok(i as u64),
+        Err(EINTR) => Err(ERESTARTSYS),
+        Err(e) => Err(e),
+    }
+}
+
+/// Requeue from waiters[0] to waiters[1] if waiters[0] still holds its value.
+pub fn sys_futex_requeue(waiters: u64, flags: u32, nr_wake: i32, nr_requeue: i32) -> KResult<u64> {
+    if flags != 0 || waiters == 0 {
+        return Err(EINVAL);
+    }
+    let v = parse_waitv(waiters, 2)?;
+    let ((a1, val, sh1, numa1), (a2, _, sh2, numa2)) = (v[0], v[1]);
+    if sh1 != sh2 || nr_wake < 0 || nr_requeue < 0 {
+        return Err(EINVAL);
+    }
+    let k1 = key2(a1, sh1, numa1)?;
+    let k2 = key2(a2, sh2, numa2)?;
+    if uaccess::read::<u32>(a1)? != val {
+        return Err(EAGAIN);
+    }
+    Ok(requeue(k1, k2, nr_wake as u32, nr_requeue as u32) as u64)
 }
