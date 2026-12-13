@@ -83,4 +83,5 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 62 | [x86-64 I/O port permissions: ioperm, iopl](tasks/62-ioperm.md) | [x] |
 | 63 | [Linux asynchronous I/O (AIO)](tasks/63-aio.md) | [x] |
 | 64 | [Process and secret memory syscalls](tasks/64-mm-syscalls.md) | [x] |
+| 65 | [System administration syscalls](tasks/65-sysadmin.md) | [x] |
 | 69 | [Mount inspection: statmount and listmount](tasks/69-statmount.md) | [x] |

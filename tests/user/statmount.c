@@ -143,8 +143,18 @@ int main(void) {
     memset(&req, 0, sizeof req);
     req.size = 16;
     ERR(syscall(458, &req, ids, 64, 0), EINVAL);
+    req.size = 8192;
+    ERR(syscall(458, &req, ids, 64, 0), E2BIG);
+    ERR(syscall(457, &req, buf, sizeof buf, 0), E2BIG);
+    memset(&req, 0, sizeof req);
     req.size = T_MNT_ID_REQ_SIZE_VER0;
     req.mnt_id = T_LSMT_ROOT;
+    req.mnt_fd = 1;
+    ERR(syscall(458, &req, ids, 64, 0), EINVAL);
+    req.mnt_fd = 0;
+    req.param = 99999999;
+    ERR(syscall(458, &req, ids, 64, 0), EINVAL);
+    req.param = 0;
     ERR(syscall(458, &req, ids, 64, 2), EINVAL);
     req.mnt_id = 99999999;
     ERR(syscall(458, &req, ids, 64, 0), EINVAL);
@@ -155,6 +165,27 @@ int main(void) {
     ERR(syscall(457, &req, buf, sizeof buf, 4), EINVAL);
     req.mnt_id = 99999999;
     ERR(syscall(457, &req, buf, sizeof buf, 0), EINVAL);
+
+    // STATMOUNT_BY_FD: works on /mnt fd, fails EINVAL on pipe fd.
+    int mfd = open("/mnt", O_RDONLY);
+    CHECK(mfd >= 0);
+    memset(&req, 0, sizeof req);
+    req.size = T_MNT_ID_REQ_SIZE_VER0;
+    req.mnt_fd = (uint32_t)mfd;
+    req.param = T_STATMOUNT_MNT_POINT | T_STATMOUNT_FS_TYPE;
+    memset(buf, 0, sizeof buf);
+    CHECK(syscall(457, &req, buf, sizeof buf, 1 /* STATMOUNT_BY_FD */) == 0);
+    struct t_statmount *bsm = (struct t_statmount *)buf;
+    CHECK(strcmp(bsm->str + bsm->mnt_point, "/mnt") == 0);
+    CHECK(strcmp(bsm->str + bsm->fs_type, "tmpfs") == 0);
+    close(mfd);
+
+    int pfds[2];
+    CHECK(pipe(pfds) == 0);
+    req.mnt_fd = (uint32_t)pfds[0];
+    ERR(syscall(457, &req, buf, sizeof buf, 1 /* STATMOUNT_BY_FD */), EINVAL);
+    close(pfds[0]);
+    close(pfds[1]);
     puts("statmount ok");
 
     puts("TEST PASS statmount");

@@ -9,7 +9,10 @@
   NUL-terminated `str[]` table for `STATMOUNT_SB_BASIC`, `STATMOUNT_MNT_BASIC`,
   `STATMOUNT_MNT_ROOT`, `STATMOUNT_MNT_POINT`, `STATMOUNT_FS_TYPE`,
   `STATMOUNT_MNT_NS_ID`, `STATMOUNT_SB_SOURCE`, `STATMOUNT_SUPPORTED_MASK`,
-  `STATMOUNT_BY_FD`, and returns `EOVERFLOW` when `bufsize` is too small.
+  `STATMOUNT_BY_FD` (`EINVAL` on non-mounted fds like pipes), and returns
+  `EOVERFLOW` when `bufsize` is too small.
+- [ ] Listing or stating mounts in a foreign mount namespace via `mnt_ns_id`
+  (currently scoped to the caller's mount namespace; foreign `mnt_ns_id` returns `ENOENT`).
 
 Compare `tools/linux-ref.sh build/user/bin/statmount build/rootfs-base.cpio`
 with `python3 tests/run.py -k statmount`.

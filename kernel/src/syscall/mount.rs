@@ -441,8 +441,11 @@ struct MntIdReq {
 
 fn read_mnt_id_req(ptr: u64) -> KResult<MntIdReq> {
     let size: u32 = uaccess::read(ptr)?;
-    if !(MNT_ID_REQ_SIZE_VER0..=4096).contains(&size) {
+    if size < MNT_ID_REQ_SIZE_VER0 {
         return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
     }
     let raw = uaccess::read_vec(ptr, size as usize)?;
     if raw.len() > MNT_ID_REQ_SIZE_VER1 as usize
@@ -470,7 +473,7 @@ pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) 
         return Err(EINVAL);
     }
     let req = read_mnt_id_req(req_ptr)?;
-    if req.mnt_fd != 0 && req.mnt_ns_id != 0 {
+    if req.mnt_fd != 0 {
         return Err(EINVAL);
     }
     let entries = path::mount_entries();
@@ -503,7 +506,7 @@ pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) 
     } else {
         match ids.iter().position(|&id| id == req.param) {
             Some(pos) => pos + 1,
-            None => ids.len(),
+            None => return Err(EINVAL),
         }
     };
     let slice = &ids[start..];
@@ -529,19 +532,20 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
             return Err(EINVAL);
         }
         let f = file(req.mnt_fd as i32)?;
+        if f.node.is_stream() || f.path.is_empty() {
+            return Err(EINVAL);
+        }
         let fdev = f.node.stat().dev;
         entries
             .iter()
             .rev()
             .find(|e| {
                 e.info.dev == fdev
-                    || (!f.path.is_empty()
-                        && (e.info.target == "/"
-                            || f.path == e.info.target
-                            || (f.path.starts_with(e.info.target.as_str())
-                                && f.path.as_bytes().get(e.info.target.len()) == Some(&b'/'))))
+                    || e.info.target == "/"
+                    || f.path == e.info.target
+                    || (f.path.starts_with(e.info.target.as_str())
+                        && f.path.as_bytes().get(e.info.target.len()) == Some(&b'/'))
             })
-            .or_else(|| entries.first())
             .ok_or(EINVAL)?
     } else if req.mnt_id == LSMT_ROOT {
         entries.first().ok_or(EINVAL)?
