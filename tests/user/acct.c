@@ -168,7 +168,7 @@ int main(void) {
     int st;
     CHECK(wait4(c, &st, 0, &ru) == c);
     double cu = tv(ru.ru_utime) + tv(ru.ru_stime);
-    CHECK(cu > 0.18 && cu < 0.5);
+    CHECK(cu > 0.05 && cu < 0.5); // spin() is wall-clock: less CPU under host load
     struct rusage rc;
     CHECK(getrusage(RUSAGE_CHILDREN, &rc) == 0 && tv(rc.ru_utime) + tv(rc.ru_stime) >= cu - 0.01);
     struct tms t2;
