@@ -99,3 +99,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 78 | [More /proc/PID entries: sched, attr, loginuid, timers, timerslack, ...](tasks/78-proc-entries.md) | [~] |
 | 79 | [prctl parity](tasks/79-prctl.md) | [~] |
 | 80 | [VMA flags (mlock, madvise) and merging](tasks/80-vma-flags.md) | [x] |
+| 81 | [Anonymous VMA names (PR_SET_VMA)](tasks/81-vma-names.md) | [x] |

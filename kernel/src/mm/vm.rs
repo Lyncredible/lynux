@@ -95,6 +95,8 @@ pub struct Vma {
     pub policy: MemPolicy,
     /// VM_* flags (locked, madvise advice, ...).
     pub vm: u32,
+    /// prctl(PR_SET_VMA_ANON_NAME) name of anonymous memory.
+    pub anon_name: Option<String>,
     /// Identity of the anonymous memory (Linux's anon_vma): given at the
     /// first private page; split pieces share it; 0 = none yet. Mappings
     /// with different ones never merge.
@@ -473,6 +475,7 @@ impl MmInner {
             && a.vm == b.vm
             && a.vm & VM_SPECIAL == 0
             && a.name == b.name
+            && a.anon_name == b.anon_name
             && a.policy == b.policy
             && a.sealed == b.sealed
             && (any_anon || a.anon == 0 || b.anon == 0 || a.anon == b.anon)
@@ -532,6 +535,40 @@ impl MmInner {
             v.vm = (v.vm | set) & !clear;
         }
         self.merge(start, end);
+    }
+
+    /// prctl(PR_SET_VMA_ANON_NAME) over [start, end): EBADF at a file
+    /// mapping (stopping there), ENOMEM if part is unmapped (after naming
+    /// the rest), as Linux's madvise_walk_vmas.
+    pub fn set_anon_name(&mut self, start: u64, end: u64, name: Option<String>) -> KResult<()> {
+        let mut a = start;
+        let mut hole = false;
+        while a < end {
+            let Some(v) = self.find(a) else {
+                hole = true;
+                a = self
+                    .vmas
+                    .range(a..)
+                    .next()
+                    .map_or(end, |(&k, _)| k.min(end));
+                continue;
+            };
+            let vend = v.end.min(end);
+            // Files other than shared anonymous memory can't be named.
+            if v.file.is_some() && !(v.shared() && v.name.is_empty()) {
+                return Err(EBADF);
+            }
+            if v.anon_name != name {
+                self.split_at(a);
+                self.split_at(vend);
+                for (_, v) in self.vmas.range_mut(a..vend) {
+                    v.anon_name = name.clone();
+                }
+                self.merge(a, vend);
+            }
+            a = vend;
+        }
+        if hole { Err(ENOMEM) } else { Ok(()) }
     }
 
     /// Fault in [start, end) as Linux's populate: written for private
@@ -744,6 +781,7 @@ impl MmInner {
             policy: MemPolicy::default(),
             vm,
             anon: 0,
+            anon_name: None,
         });
         self.merge(start, start + len);
         // MAP_POPULATE, and locked memory (not just on fault), is faulted
@@ -1046,6 +1084,7 @@ impl MmInner {
                         policy: MemPolicy::default(),
                         vm,
                         anon: 0,
+                        anon_name: None,
                     })
                 }
             }
