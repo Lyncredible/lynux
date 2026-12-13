@@ -1472,6 +1472,27 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
     }
 }
 
+pub fn sys_tee(inp: i32, out: i32, len: usize, flags: u32) -> KResult<u64> {
+    // MOVE, NONBLOCK, MORE and GIFT are accepted. Only NONBLOCK affects tee.
+    if flags & !0xf != 0 {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let src = io_file(inp)?;
+    let dst = io_file(out)?;
+    if !src.readable() || !dst.writable() {
+        return Err(EBADF);
+    }
+    let nonblock = flags & 2 != 0 || src.nonblock() || dst.nonblock();
+    let result = crate::pipe::tee(&*src.node, &*dst.node, len, nonblock);
+    if result == Err(EPIPE) {
+        crate::task::signal::send_thread(&crate::task::current_arc(), crate::task::signal::SIGPIPE);
+    }
+    result.map(|n| n as u64)
+}
+
 pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     let (r, w) = crate::pipe::new_pair();
     let rf = File::new(r, O_RDONLY | (flags & O_NONBLOCK), String::new());
