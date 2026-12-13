@@ -189,13 +189,14 @@ fn do_clone(
         crate::tty::process_forked(&me.process, &p);
         p
     };
-    let (seccomp, io, mempolicy, rseq) = {
+    let (seccomp, io, mempolicy, rseq, arch) = {
         let i = me.inner.lock();
         (
             i.seccomp.clone(),
             i.io.clone(),
             i.mempolicy,
             if flags & CLONE_VM != 0 { None } else { i.rseq },
+            i.arch,
         )
     };
     let inner = TaskInner {
@@ -231,6 +232,7 @@ fn do_clone(
         restart: None,
         mempolicy,
         rseq,
+        arch,
     };
     let mut ctf = *tf;
     ctf.rax = 0;
@@ -430,6 +432,10 @@ fn exec_commit(
         i.clear_child_tid = 0;
         i.robust_list = 0;
         i.rseq = None;
+        if i.arch.nocpuid {
+            crate::arch::set_cpuid_fault(false);
+        }
+        i.arch = Default::default();
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();

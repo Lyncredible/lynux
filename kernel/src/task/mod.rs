@@ -80,6 +80,16 @@ pub struct TaskInner {
     pub mempolicy: crate::mm::vm::MemPolicy,
     /// Restartable sequence area (rseq(2)), per thread.
     pub rseq: Option<crate::syscall::rseq::Rseq>,
+    /// arch_prctl state: inherited by clone, reset by exec.
+    pub arch: ArchState,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ArchState {
+    /// ARCH_SET_CPUID 0: CPUID faults (#GP, SIGSEGV).
+    pub nocpuid: bool,
+    /// ARCH_SHSTK_LOCK'ed shadow-stack features.
+    pub shstk_locked: u64,
 }
 
 pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
@@ -528,6 +538,7 @@ fn make_idle() {
         restart: None,
         mempolicy: Default::default(),
         rseq: None,
+        arch: Default::default(),
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
@@ -657,11 +668,15 @@ pub fn schedule() {
         ptrace::switch_debugregs(&prev, &next);
         cpu.kstack_top.set(next.kstack_top());
         gdt::set_kernel_stack(next.kstack_top());
-        let (nmm, fs_base, gs_base) = {
+        let (nmm, fs_base, gs_base, nocpuid) = {
             let i = next.inner.lock();
             gdt::set_io_bitmap(i.io.active.as_ref());
-            (i.mm.clone(), i.fs_base, i.gs_base)
+            (i.mm.clone(), i.fs_base, i.gs_base, i.arch.nocpuid)
         };
+        // The CPU's CPUID-faulting bit follows the running task.
+        if nocpuid != prev.inner.lock().arch.nocpuid {
+            crate::arch::set_cpuid_fault(nocpuid);
+        }
         crate::mm::vm::activate(&nmm);
         drop(nmm);
         msr::wrmsr(msr::FS_BASE, fs_base);
