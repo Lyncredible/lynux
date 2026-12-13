@@ -382,6 +382,8 @@ pub struct Process {
     pub dead_ctr: acct::Counters,
     pub child_ctr: acct::Counters,
     pub maxrss_kb: AtomicU64,
+    /// VmHWM (Linux's mm hiwater_rss; clear_refs 5 resets it).
+    pub hwm_kb: AtomicU64,
     pub cmaxrss_kb: AtomicU64,
     /// Monotonic time of creation.
     pub start_ns: u64,
@@ -469,6 +471,7 @@ impl Process {
             dead_ctr: acct::Counters::default(),
             child_ctr: acct::Counters::default(),
             maxrss_kb: AtomicU64::new(0),
+            hwm_kb: AtomicU64::new(0),
             cmaxrss_kb: AtomicU64::new(0),
             start_ns: crate::arch::time::monotonic_ns(),
             parent_tid: AtomicU32::new(0),

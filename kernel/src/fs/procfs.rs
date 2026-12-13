@@ -322,6 +322,248 @@ impl MemFile {
     }
 }
 
+/// /proc/PID/pagemap: a 64-bit entry per virtual page (Linux's layout:
+/// present 63, file or shared-anonymous 61, exclusively mapped 56,
+/// soft-dirty 55, PFN 0-54 for CAP_SYS_ADMIN openers).
+struct Pagemap {
+    ino: u64,
+    pid: u32,
+    mm: Option<Arc<crate::mm::vm::Mm>>,
+    show_pfn: bool,
+}
+
+/// Linux's x86-64 TASK_SIZE: pagemap ends there.
+const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+
+impl Node for Pagemap {
+    fn stat(&self) -> Stat {
+        let (uid, gid) = dump_owner(self.pid);
+        Stat {
+            uid,
+            gid,
+            ..stat_of(self.ino, S_IFREG | 0o400, 0)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let p = task::find_process(self.pid).ok_or(ESRCH)?;
+        if !task::cred::may_access(&task::current().process, &p) {
+            return Err(EACCES);
+        }
+        Ok(Arc::new(Pagemap {
+            ino: self.ino,
+            pid: self.pid,
+            mm: Some(thread_of(self.pid)?.mm()),
+            show_pfn: task::cred::capable(task::cred::CAP_SYS_ADMIN),
+        }))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if !off.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
+            return Err(EINVAL);
+        }
+        let mm = self.mm.as_ref().ok_or(EIO)?;
+        let start = (off / 8).saturating_mul(4096).min(TASK_SIZE);
+        let n = (buf.len() / 8).min(((TASK_SIZE - start) / 4096) as usize);
+        let m = mm.inner.lock();
+        for k in 0..n {
+            let va = start + k as u64 * 4096;
+            let e = pagemap_entry(&m, va, self.show_pfn);
+            buf[k * 8..k * 8 + 8].copy_from_slice(&e.to_le_bytes());
+        }
+        Ok(n * 8)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn pagemap_entry(m: &crate::mm::vm::MmInner, va: u64, show_pfn: bool) -> u64 {
+    use crate::mm::{frame, paging, vm};
+    const PRESENT: u64 = 1 << 63;
+    const FILE: u64 = 1 << 61;
+    const EXCLUSIVE: u64 = 1 << 56;
+    const SOFT_DIRTY: u64 = 1 << 55;
+    let Some(v) = m.find(va) else {
+        return 0;
+    };
+    let vma_sd = if v.vm & vm::VM_SOFTDIRTY != 0 {
+        SOFT_DIRTY
+    } else {
+        0
+    };
+    let Some(e) = paging::get_pte(m.root, va) else {
+        return vma_sd;
+    };
+    let fp = e & paging::ADDR_MASK;
+    let mut r = PRESENT | vma_sd;
+    if e & vm::SD != 0 {
+        r |= SOFT_DIRTY;
+    }
+    if show_pfn {
+        r |= fp >> 12;
+    }
+    // The zero page is no one's page (vm_normal_page is NULL).
+    if frame::is_zero(fp) {
+        return r;
+    }
+    // A page of the file (or shared anonymous memory), not a private copy;
+    // the page cache's own reference isn't a mapping.
+    let cached = v
+        .file
+        .as_ref()
+        .is_some_and(|f| f.get_page((v.offset + (va - v.start)) / 4096) == Ok(fp));
+    if cached || (v.file.is_none() && v.shared()) {
+        r |= FILE;
+    }
+    if (frame::refcount(fp) as u64).saturating_sub(cached as u64) == 1 {
+        r |= EXCLUSIVE;
+    }
+    r
+}
+
+/// /proc/PID/clear_refs: 1-3 clear accessed bits, 4 soft-dirty state,
+/// 5 resets VmHWM.
+fn clear_refs_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
+    ctl(
+        pid,
+        ino,
+        mode,
+        || Err(EINVAL),
+        move |_off, buf| {
+            let what = kstrtou32(buf, 10)?;
+            if !(1..=5).contains(&what) {
+                return Err(EINVAL);
+            }
+            let t = thread_of(pid)?;
+            let mm = t.mm();
+            if what == 5 {
+                let kb = task::acct::rss_pages(&mm) * 4;
+                t.process
+                    .hwm_kb
+                    .store(kb, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                mm.inner.lock().clear_refs(what);
+            }
+            Ok(buf.len())
+        },
+    )
+}
+
+/// map_files entry names: "start-end" in hex without leading zeros.
+fn parse_range(name: &str) -> Option<(u64, u64)> {
+    let (a, b) = name.split_once('-')?;
+    let hex = |s: &str| {
+        if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        u64::from_str_radix(s, 16).ok()
+    };
+    Some((hex(a)?, hex(b)?))
+}
+
+/// /proc/PID/map_files: a link per file-backed mapping, named by its
+/// range, to the mapped file.
+fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
+    let access = move || -> KResult<()> {
+        let p = task::find_process(sel.pid).ok_or(ENOENT)?;
+        if !task::cred::may_access(&task::current().process, &p) {
+            return Err(EACCES);
+        }
+        Ok(())
+    };
+    Arc::new(Dir {
+        ino: sel.ino(9, 0),
+        mode: 0o500,
+        owner: Some(sel.pid),
+
+        count_subdirs: false,
+        self_access: false,
+        parent: Some(Box::new(move || sel.dir())),
+        list: Box::new(move || {
+            if access().is_err() {
+                return Vec::new();
+            }
+            let Ok(t) = thread_of(sel.pid) else {
+                return Vec::new();
+            };
+            let mm = t.mm();
+            let m = mm.inner.lock();
+            m.vmas
+                .values()
+                .filter(|v| v.file.is_some())
+                .map(|v| (format!("{:x}-{:x}", v.start, v.end), Kind::Symlink))
+                .collect()
+        }),
+        get: Box::new(move |name| {
+            access()?;
+            let (start, end) = parse_range(name).ok_or(ENOENT)?;
+            let t = thread_of(sel.pid).map_err(|_| ENOENT)?;
+            let mm = t.mm();
+            let m = mm.inner.lock();
+            let v = m
+                .vmas
+                .get(&start)
+                .filter(|v| v.end == end && v.file.is_some())
+                .ok_or(ENOENT)?;
+            let node = v.file.clone().unwrap();
+            let mut target = if v.name.is_empty() {
+                String::from("/dev/zero")
+            } else {
+                v.name.clone()
+            };
+            if node.stat().nlink == 0 && !target.ends_with(" (deleted)") {
+                target += " (deleted)";
+            }
+            let mode = (if v.fmode & 1 != 0 { 0o400 } else { 0 })
+                | if v.fmode & 2 != 0 { 0o200 } else { 0 };
+            Ok(Arc::new(MapFileLink {
+                ino: sel.ino(10, (start >> 12) as u32),
+                pid: sel.pid,
+                mode,
+                target,
+                node,
+            }) as Arc<dyn Node>)
+        }),
+    })
+}
+
+struct MapFileLink {
+    ino: u64,
+    pid: u32,
+    mode: u32,
+    target: String,
+    node: Arc<dyn Node>,
+}
+
+impl Node for MapFileLink {
+    fn stat(&self) -> Stat {
+        let (uid, gid) = dump_owner(self.pid);
+        Stat {
+            uid,
+            gid,
+            ..stat_of(self.ino, S_IFLNK | self.mode, 0)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn readlink(&self) -> KResult<String> {
+        Ok(self.target.clone())
+    }
+    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+        Some((self.node.clone(), self.target.clone()))
+    }
+    /// Following the link (proc_map_files_get_link) needs CAP_SYS_ADMIN
+    /// or CAP_CHECKPOINT_RESTORE.
+    fn follow_error(&self) -> Option<Errno> {
+        let ok = task::cred::capable(task::cred::CAP_SYS_ADMIN)
+            || task::cred::capable(task::cred::CAP_CHECKPOINT_RESTORE);
+        (!ok).then_some(EPERM)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// /proc/<pid>/timens_offsets: the process's time namespace for children.
 fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
     let ns_of = move || {
@@ -1011,7 +1253,7 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     let (u, g) = (|v| ns.munge(v, false), |v| ns.munge(v, true));
     let groups: Vec<String> = p.groups.lock().iter().map(|&x| g(x).to_string()).collect();
     let rss_kb = m.rss() * 4;
-    let peak = p.maxrss_kb.load(Relaxed).max(rss_kb);
+    let peak = p.hwm_kb.load(Relaxed).max(rss_kb);
     let ncpu = crate::smp::ncpus() as u32;
     let aff = t.map_or(u64::MAX, |t| t.affinity.load(Relaxed)) & crate::smp::online_mask();
     let id = t.map_or(p.pid, |t| t.tid);
@@ -1215,6 +1457,10 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
     let mut pss_dirty_bytes = 0u64;
     crate::mm::paging::for_each_present(root, v.start, v.end, &mut |va, e| {
         let fp = *e & crate::mm::paging::ADDR_MASK;
+        // The zero page is not part of anyone's RSS.
+        if crate::mm::frame::is_zero(fp) {
+            return;
+        }
         // Mappings of the page (Linux's mapcount): the page cache's own
         // reference to a file page doesn't count.
         let cached = v
@@ -1242,7 +1488,7 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
             } else {
                 st.private_clean_kb += 4;
             }
-        } else if *e & crate::mm::paging::W != 0 {
+        } else if *e & (crate::mm::paging::W | crate::mm::vm::SDWP) != 0 {
             st.private_dirty_kb += 4;
             pss_dirty_bytes += share;
         } else if rc > 1 {
@@ -1263,8 +1509,7 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
     st
 }
 
-/// smaps VmFlags, in Linux's order (soft-dirty tracking is on: every
-/// mapping is "sd").
+/// smaps VmFlags, in Linux's order.
 fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
     use crate::mm::vm::*;
     let vm = v.vm;
@@ -1291,7 +1536,7 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
         (v.flags & MAP_NORESERVE != 0, "nr"),
         (vm & VM_WIPEONFORK != 0, "wf"),
         (vm & VM_DONTDUMP != 0, "dd"),
-        (true, "sd"),
+        (vm & VM_SOFTDIRTY != 0, "sd"),
         (vm & VM_HUGEPAGE != 0, "hg"),
         (vm & VM_NOHUGEPAGE != 0, "nh"),
         (vm & VM_MERGEABLE != 0, "mg"),
@@ -1652,7 +1897,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
 
 /// Entries of /proc/PID (process) and /proc/PID/task/TID (thread), in
 /// Linux's order, with Linux's permission bits.
-const NAMES: [(&str, Kind, u32); 54] = [
+const NAMES: [(&str, Kind, u32); 57] = [
     ("task", Kind::Dir, 0o555),
     ("fd", Kind::Dir, 0o500),
     ("fdinfo", Kind::Dir, 0o555),
@@ -1707,6 +1952,9 @@ const NAMES: [(&str, Kind, u32); 54] = [
     ("arch_status", Kind::File, 0o444),
     ("ksm_merging_pages", Kind::File, 0o400),
     ("ksm_stat", Kind::File, 0o400),
+    ("pagemap", Kind::File, 0o400),
+    ("clear_refs", Kind::File, 0o200),
+    ("map_files", Kind::Dir, 0o500),
 ];
 
 fn has_entry(sel: Sel, name: &str) -> bool {
@@ -2167,6 +2415,14 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "mountinfo" => pidf(pid, ino, mode, move || mountinfo(pid).into_bytes()),
                 "ns" => ns_dir(pid),
                 "net" => net_dir(pid),
+                "pagemap" => Arc::new(Pagemap {
+                    ino,
+                    pid,
+                    mm: None,
+                    show_pfn: false,
+                }),
+                "clear_refs" => clear_refs_file(pid, ino, mode),
+                "map_files" => map_files_dir(sel),
                 "mem" => Arc::new(MemFile {
                     ino,
                     pid,

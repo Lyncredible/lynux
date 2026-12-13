@@ -398,6 +398,10 @@ pub trait Node: Send + Sync {
     fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
         None
     }
+    /// A symlink that refuses to be followed (get_link's error).
+    fn follow_error(&self) -> Option<Errno> {
+        None
+    }
     /// For downcasting (e.g. directories implemented by tmpfs).
     /// lseek handled by the node itself (Some), as /dev/kmsg.
     fn seek(&self, _off: i64, _whence: u32) -> Option<KResult<u64>> {
