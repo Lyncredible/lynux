@@ -416,6 +416,13 @@ static void forks(void) {
 
 int main(int argc, char **argv) {
     ncpu = argc > 1 ? atoi(argv[1]) : 2;
+    // The /sys mounted at boot lists every CPU.
+    char want[32], got[32] = {0};
+    snprintf(want, sizeof want, "0-%d\n", ncpu - 1);
+    FILE *on = fopen("/sys/devices/system/cpu/online", "r");
+    CHECK(on && fgets(got, sizeof got, on));
+    fclose(on);
+    CHECK(strcmp(got, want) == 0);
     mkdir("/proc", 0755);
     mkdir("/sys", 0755);
     mount("proc", "/proc", "proc", 0, NULL);

@@ -3,7 +3,7 @@
 //! Each CPU's GS base points at its `PerCpu` block in kernel mode. The BSP
 //! keeps the 8259 PIC (PIT tick, serial); every CPU has a local APIC for
 //! IPIs, and the APs take their scheduler tick from the LAPIC timer.
-use crate::arch::gdt::{GDT_INIT, Tss};
+use crate::arch::gdt::{GDT_INIT, GDT_LEN, Tss};
 use crate::arch::{apic, msr};
 use crate::mm::paging;
 use crate::task::Task;
@@ -21,6 +21,11 @@ pub struct CpuSched {
     /// `prev` was preempted while runnable: put it back on the run queue.
     pub requeue: bool,
 }
+
+pub const EV_MINFLT: usize = 0;
+pub const EV_MAJFLT: usize = 1;
+pub const EV_CSW: usize = 2;
+pub const EV_MIGRATIONS: usize = 3;
 
 #[repr(C)]
 pub struct PerCpu {
@@ -40,6 +45,8 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
     pub stat: [AtomicU64; 3],
+    /// Software event counts on this CPU (perf CPU-wide events): EV_*.
+    pub ev: [AtomicU64; 4],
     /// TLB shootdown: requests posted and handled (generations).
     pub tlb_req: AtomicU64,
     pub tlb_done: AtomicU64,
@@ -50,7 +57,9 @@ pub struct PerCpu {
     pub tss: UnsafeCell<Tss>,
     /// The I/O bitmap in the TSS (gdt::set_io_bitmap).
     pub io_bitmap: UnsafeCell<Option<alloc::sync::Arc<crate::arch::gdt::IoBitmap>>>,
-    pub gdt: UnsafeCell<[u64; 10]>,
+    pub gdt: UnsafeCell<[u64; GDT_LEN]>,
+    /// Base of the LDT in LDTR (gdt::load_ldt), 0 for none.
+    pub ldt: Cell<u64>,
 }
 
 unsafe impl Sync for PerCpu {}
@@ -68,6 +77,7 @@ impl PerCpu {
             idle_now: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             stat: [const { AtomicU64::new(0) }; 3],
+            ev: [const { AtomicU64::new(0) }; 4],
             tlb_req: AtomicU64::new(0),
             tlb_done: AtomicU64::new(0),
             current: Cell::new(core::ptr::null()),
@@ -80,6 +90,7 @@ impl PerCpu {
             tss: UnsafeCell::new(Tss::new()),
             io_bitmap: UnsafeCell::new(None),
             gdt: UnsafeCell::new(GDT_INIT),
+            ldt: Cell::new(0),
         }
     }
 
@@ -212,6 +223,11 @@ pub fn handle_tlb() {
     let r = c.tlb_req.load(Ordering::Acquire);
     if c.tlb_done.load(Ordering::Relaxed) < r {
         paging::flush_all();
+        // install_ldt piggybacks on the flush to reach CPUs running the mm.
+        let mm = c.mm.get();
+        if !mm.is_null() {
+            crate::mm::vm::load_ldt(unsafe { &*mm });
+        }
         c.tlb_done.fetch_max(r, Ordering::Release);
     }
 }

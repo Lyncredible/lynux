@@ -452,7 +452,13 @@ pub fn build() -> Arc<dyn Node> {
     }
     file(r, &format!("{node}/node0/cpulist"), &format!("{list}\n"));
     file(r, &format!("{node}/node0/cpumap"), &format!("{mask}\n"));
-    link(r, &format!("{node}/node0/cpu0"), "../../cpu/cpu0");
+    for c in 0..n {
+        link(
+            r,
+            &format!("{node}/node0/cpu{c}"),
+            &format!("../../cpu/cpu{c}"),
+        );
+    }
     net(r);
     block(r);
     let _ = root.set_mode(0o555);

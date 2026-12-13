@@ -21,6 +21,6 @@ cp "$1" $R/root/test
 python3 tools/mkcpio.py $R/root $R/test.cpio >/dev/null
 cat ${2:-} $R/test.cpio > $R/ref.cpio
 timeout 300 qemu-system-x86_64 -enable-kvm -cpu host -m 2G -kernel $K -initrd $R/ref.cpio \
-    -append "console=ttyS0 rdinit=/refinit quiet panic=-1 loglevel=1 lsm=capability" \
+    -append "console=ttyS0 rdinit=/refinit quiet panic=-1 loglevel=1 lsm=capability,landlock" \
     -nographic -no-reboot | tr -d '\r' | sed 's/.*\x1b\[2J//' |
     grep -av "SeaBIOS\|iPXE\|Booting from\|reboot: Power down\|^\s*$"
