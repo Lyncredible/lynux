@@ -459,7 +459,7 @@ fn fdinfo_dir(pid: u32) -> Arc<dyn Node> {
             if !present {
                 return Err(ENOENT);
             }
-            Ok(genf(ino_for(pid, 3, fd as u32), move || {
+            Ok(genf(ino_for(pid, 7, fd as u32), move || {
                 let Ok(t) = thread_of(pid) else {
                     return Vec::new();
                 };
