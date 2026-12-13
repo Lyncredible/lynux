@@ -490,6 +490,11 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         329 => mm::sys_pkey_mprotect(a[0], a[1], a[2] as u32, i(a[3])),
         330 => mm::sys_pkey_alloc(a[0], a[1]),
         331 => mm::sys_pkey_free(i(a[0])),
+        216 => mm::sys_remap_file_pages(a[0], a[1], a[2] as u32, a[3], a[4] as u32),
+        440 => mm::sys_process_madvise(i(a[0]), a[1], a[2], a[3] as u32, a[4] as u32),
+        447 => mm::sys_memfd_secret(a[0] as u32),
+        // No Intel CET shadow stack support on this CPU.
+        453 => Err(EOPNOTSUPP),
         462 => mm::sys_mseal(a[0], a[1], a[2]),
         237 => mempolicy::sys_mbind(a[0], a[1], a[2], a[3], a[4], a[5]),
         238 => mempolicy::sys_set_mempolicy(a[0], a[1], a[2]),

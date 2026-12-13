@@ -81,3 +81,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 60 | [Memory sealing and protection keys](tasks/60-mseal.md) | [x] |
 | 61 | [/proc/pid/maps and address space layout](tasks/61-proc-maps.md) | [~] |
 | 63 | [Linux asynchronous I/O (AIO)](tasks/63-aio.md) | [x] |
+| 64 | [Process and secret memory syscalls](tasks/64-mm-syscalls.md) | [x] |
