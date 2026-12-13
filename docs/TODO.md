@@ -108,4 +108,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 87 | [File leases (F_SETLEASE), dnotify (F_NOTIFY)](tasks/87-leases.md) | [x] |
 | 88 | [/proc/PID/pagemap, clear_refs, map_files; zero page, soft-dirty](tasks/88-pagemap.md) | [x] |
 | 89 | [Directory listing order (getdents)](tasks/89-dirorder.md) | [x] |
-| 90 | [Address-space layout: mmap base, [vvar]/[vdso], [vsyscall]](tasks/90-layout.md) | [x] |
+| 90 | [Address-space layout: mmap base, [vvar]/[vdso], [vsyscall], ASLR](tasks/90-layout.md) | [x] |

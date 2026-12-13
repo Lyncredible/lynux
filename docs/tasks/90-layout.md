@@ -14,5 +14,10 @@ split mappings.
   entries raise SIGSEGV (MAPERR, or SI_KERNEL as Linux).
 - [x] mprotect to read-only drops VM_ACCOUNT from unfaulted private
   anonymous memory, so it merges again.
-- [ ] Randomization (ASLR) of the mmap base, stack and vdso.
-- Tests: `layout`, `vsyscall` (Linux output).
+- [x] Randomization unless ADDR_NO_RANDOMIZE or randomize_va_space 0:
+  mmap base (32 bits of pages, as mmap_rnd_bits), stack top (22 bits of
+  pages) plus up to 8 KiB below it, PIE base; brk (a page, then up to 1 GiB)
+  when randomize_va_space > 1. /proc/sys/kernel/randomize_va_space.
+- [ ] Static PIE without an interpreter is loaded at the PIE base; Linux
+  maps it in the mmap area.
+- Tests: `layout`, `vsyscall`, `aslr` (Linux output).
