@@ -54,6 +54,8 @@ pub fn do_exit_thread() -> ! {
     };
     super::ptrace::exit_event(code);
     crate::syscall::futex::exit_robust_list();
+    t.exiting.store(true, Ordering::SeqCst);
+    crate::syscall::futex::exit_pi(t.tid);
     let ctid = t.inner.lock().clear_child_tid;
     if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
         let _ = crate::uaccess::write::<u32>(ctid, 0);

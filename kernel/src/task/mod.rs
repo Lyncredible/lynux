@@ -93,6 +93,8 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Set once the thread enters exit and will never run user code again.
+    pub exiting: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
     /// returning to user mode.
     pub oom_check: AtomicBool,
@@ -408,6 +410,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        exiting: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),

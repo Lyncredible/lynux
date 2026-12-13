@@ -18,6 +18,9 @@ const FUTEX_WAKE_OP: i32 = 5;
 const FUTEX_WAIT_BITSET: i32 = 9;
 const FUTEX_WAKE_BITSET: i32 = 10;
 const FUTEX_LOCK_PI: i32 = 6;
+const FUTEX_UNLOCK_PI: i32 = 7;
+const FUTEX_TRYLOCK_PI: i32 = 8;
+const FUTEX_CMP_REQUEUE_PI: i32 = 12;
 const FUTEX_WAIT_REQUEUE_PI: i32 = 11;
 const FUTEX_LOCK_PI2: i32 = 13;
 const FUTEX_PRIVATE_FLAG: i32 = 128;
@@ -31,6 +34,13 @@ struct Waiter {
     woken: AtomicBool,
     bitset: u32,
     wq: WaitQueue,
+    /// PI: waiting for the lock (handed over on unlock), and its global tid.
+    pi: AtomicBool,
+    tid: u32,
+    /// FUTEX_WAIT_REQUEUE_PI: the PI futex it may be requeued to.
+    target: Option<(u64, u64)>,
+    /// Handed the lock by a dying owner: the new owner marks OWNER_DIED.
+    died: AtomicBool,
     /// The futex it is queued on; a requeue changes it while holding both
     /// queue locks.
     key: SpinLock<(u64, u64)>,
@@ -38,6 +48,8 @@ struct Waiter {
 
 struct Futex {
     queue: SpinLock<VecDeque<Arc<Waiter>>>,
+    /// PI: the global tid of the owner its waiters wait for (0: none).
+    pi_owner: AtomicU32,
 }
 
 static FUTEXES: SpinLock<BTreeMap<(u64, u64), Arc<Futex>>> = SpinLock::new(BTreeMap::new());
@@ -73,6 +85,7 @@ fn get(k: (u64, u64)) -> Arc<Futex> {
         .or_insert_with(|| {
             Arc::new(Futex {
                 queue: SpinLock::new(VecDeque::new()),
+                pi_owner: AtomicU32::new(0),
             })
         })
         .clone()
@@ -88,14 +101,20 @@ fn gc(k: (u64, u64)) {
 }
 
 /// Wake up to `n` waiters whose bitset intersects `bitset`, oldest first.
-fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> u32 {
+fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> KResult<u32> {
     let f = match FUTEXES.lock().get(&k) {
         Some(f) => f.clone(),
-        None => return 0,
+        None => return Ok(0),
     };
     let mut woken = Vec::new();
     {
         let mut q = f.queue.lock();
+        // PI waiters are woken only by unlock or requeue: Linux refuses.
+        if q.iter()
+            .any(|w| w.pi.load(Ordering::Relaxed) || w.target.is_some())
+        {
+            return Err(EINVAL);
+        }
         let mut i = 0;
         while i < q.len() && (woken.len() as u32) < n {
             if q[i].bitset & bitset != 0 {
@@ -112,12 +131,12 @@ fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> u32 {
     }
     drop(f);
     gc(k);
-    woken.len() as u32
+    Ok(woken.len() as u32)
 }
 
 /// Wake from kernel context (clear_child_tid).
 pub fn wake(addr: u64, n: u32) -> u32 {
-    key(addr, true).map_or(0, |k| wake_key(k, n, u32::MAX))
+    key(addr, true).map_or(0, |k| wake_key(k, n, u32::MAX).unwrap_or(0))
 }
 
 /// Remove `me` from whichever queue it is on; whether it was still queued.
@@ -143,9 +162,9 @@ fn dequeue(me: &Arc<Waiter>) -> bool {
 
 /// Wake up to `nr_wake` waiters on `k1` and move up to `nr_requeue` more
 /// to `k2`; the number woken plus moved.
-fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> u32 {
+fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> KResult<u32> {
     let Some(f1) = FUTEXES.lock().get(&k1).cloned() else {
-        return 0;
+        return Ok(0);
     };
     let f2 = get(k2);
     let mut woken = Vec::new();
@@ -162,6 +181,13 @@ fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> u32
             let b = f2.queue.lock();
             (f1.queue.lock(), Some(b))
         };
+        // Waiters for FUTEX_CMP_REQUEUE_PI: Linux refuses.
+        if q1
+            .iter()
+            .any(|w| w.target.is_some() || w.pi.load(Ordering::Relaxed))
+        {
+            return Err(EINVAL);
+        }
         while woken.len() < nr_wake as usize {
             let Some(w) = q1.pop_front() else { break };
             w.woken.store(true, Ordering::Release);
@@ -187,7 +213,20 @@ fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> u32
     drop((f1, f2));
     gc(k1);
     gc(k2);
-    woken.len() as u32 + moved
+    Ok(woken.len() as u32 + moved)
+}
+
+fn waiter(key: (u64, u64), bitset: u32, target: Option<(u64, u64)>) -> Arc<Waiter> {
+    Arc::new(Waiter {
+        woken: AtomicBool::new(false),
+        bitset,
+        wq: WaitQueue::new(),
+        key: SpinLock::new(key),
+        pi: AtomicBool::new(false),
+        tid: current().tid,
+        target,
+        died: AtomicBool::new(false),
+    })
 }
 
 /// One futex of a wait: its key, address and expected value.
@@ -196,6 +235,7 @@ struct Want {
     addr: u64,
     val: u32,
     bitset: u32,
+    target: Option<(u64, u64)>,
 }
 
 /// Queue on every futex, then check the values, then sleep until one is
@@ -204,14 +244,7 @@ struct Want {
 fn wait_multi(wants: &[Want], deadline: Option<u64>) -> KResult<usize> {
     let ws: Vec<Arc<Waiter>> = wants
         .iter()
-        .map(|w| {
-            Arc::new(Waiter {
-                woken: AtomicBool::new(false),
-                bitset: w.bitset,
-                wq: WaitQueue::new(),
-                key: SpinLock::new(w.key),
-            })
-        })
+        .map(|w| waiter(w.key, w.bitset, w.target))
         .collect();
     // Queue before checking the values, so a wake after a change finds us.
     for (w, a) in ws.iter().zip(wants) {
@@ -261,6 +294,7 @@ fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool, bitset: u32) -
             addr,
             val,
             bitset,
+            target: None,
         }],
         deadline,
     ) {
@@ -305,10 +339,8 @@ fn owner_died(entry: u64, offset: u64, tid: u32, pending: bool) -> KResult<()> {
     const WAITERS: u32 = 1 << 31;
     const OWNER_DIED: u32 = 1 << 30;
     const TID: u32 = OWNER_DIED - 1;
-    if entry & 1 != 0 {
-        return Ok(());
-    }
-    let addr = entry.wrapping_add(offset);
+    let pi = entry & 1 != 0;
+    let addr = (entry & !1).wrapping_add(offset);
     let old = user_rmw(addr, |v| {
         if v & TID == tid {
             (v & WAITERS) | OWNER_DIED
@@ -317,7 +349,8 @@ fn owner_died(entry: u64, offset: u64, tid: u32, pending: bool) -> KResult<()> {
         }
     })?;
     // Death during unlock can leave the word cleared but a wake pending.
-    if (pending && old & TID == 0) || (old & TID == tid && old & WAITERS != 0) {
+    // PI waiters get the lock from exit_pi instead.
+    if !pi && ((pending && old & TID == 0) || (old & TID == tid && old & WAITERS != 0)) {
         wake(addr, 1);
     }
     Ok(())
@@ -409,12 +442,12 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
     match cmd {
         FUTEX_WAIT => wait(addr, val, deadline, sh, u32::MAX),
         FUTEX_WAIT_BITSET => wait(addr, val, deadline, sh, val3),
-        FUTEX_WAKE => Ok(wake_key(key(addr, sh)?, nr(val), u32::MAX) as u64),
+        FUTEX_WAKE => Ok(wake_key(key(addr, sh)?, nr(val), u32::MAX)? as u64),
         FUTEX_WAKE_BITSET => {
             if val3 == 0 {
                 return Err(EINVAL);
             }
-            Ok(wake_key(key(addr, sh)?, nr(val), val3) as u64)
+            Ok(wake_key(key(addr, sh)?, nr(val), val3)? as u64)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             let nr_requeue = utime as u32;
@@ -429,7 +462,7 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
                     return Err(EAGAIN);
                 }
             }
-            Ok(requeue(k1, k2, val, nr_requeue) as u64)
+            Ok(requeue(k1, k2, val, nr_requeue)? as u64)
         }
         FUTEX_WAKE_OP => {
             let k1 = key(addr, sh)?;
@@ -464,11 +497,22 @@ pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32
                 5 => old >= cmparg,
                 _ => return Err(ENOSYS),
             };
-            let mut n = wake_key(k1, nr(val), u32::MAX);
+            let mut n = wake_key(k1, nr(val), u32::MAX)?;
             if c {
-                n += wake_key(k2, nr(utime as u32), u32::MAX);
+                n += wake_key(k2, nr(utime as u32), u32::MAX)?;
             }
             Ok(n as u64)
+        }
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => lock_pi(addr, sh, deadline, false),
+        FUTEX_TRYLOCK_PI => lock_pi(addr, sh, None, true),
+        FUTEX_UNLOCK_PI => unlock_pi(addr, sh),
+        FUTEX_WAIT_REQUEUE_PI => wait_requeue_pi(addr, val, deadline, addr2, sh),
+        FUTEX_CMP_REQUEUE_PI => {
+            let nr_requeue = utime as u32;
+            if val != 1 || (nr_requeue as i32) < 0 {
+                return Err(EINVAL);
+            }
+            cmp_requeue_pi(addr, nr_requeue, addr2, val3, sh)
         }
         _ => Err(ENOSYS),
     }
@@ -549,7 +593,7 @@ pub fn sys_futex_wake(addr: u64, mask: u64, nr: i32, flags: u32) -> KResult<u64>
     if nr == 0 {
         return Ok(0);
     }
-    Ok(wake_key(k, nr.max(1) as u32, mask) as u64)
+    Ok(wake_key(k, nr.max(1) as u32, mask)? as u64)
 }
 
 pub fn sys_futex_wait(
@@ -573,6 +617,7 @@ pub fn sys_futex_wait(
             addr,
             val,
             bitset: mask,
+            target: None,
         }],
         deadline,
     ) {
@@ -596,6 +641,7 @@ pub fn sys_futex_waitv(waiters: u64, nr: u32, flags: u32, ts: u64, clockid: i32)
                 addr,
                 val,
                 bitset: u32::MAX,
+                target: None,
             })
         })
         .collect::<KResult<Vec<_>>>()?;
@@ -621,5 +667,267 @@ pub fn sys_futex_requeue(waiters: u64, flags: u32, nr_wake: i32, nr_requeue: i32
     if uaccess::read::<u32>(a1)? != val {
         return Err(EAGAIN);
     }
-    Ok(requeue(k1, k2, nr_wake as u32, nr_requeue as u32) as u64)
+    Ok(requeue(k1, k2, nr_wake as u32, nr_requeue as u32)? as u64)
+}
+
+// ---- priority-inheritance futexes ----
+//
+// The word holds the owner's tid, FUTEX_WAITERS while the kernel has
+// waiters, and FUTEX_OWNER_DIED. Unlock hands the lock to the oldest
+// waiter. Lynux has no real-time priorities, so nothing is boosted.
+
+const FUTEX_WAITERS: u32 = 1 << 31;
+const FUTEX_OWNER_DIED: u32 = 1 << 30;
+const FUTEX_TID_MASK: u32 = FUTEX_OWNER_DIED - 1;
+
+/// Compare and exchange the user word; whether it held `old`.
+fn user_cmpxchg(addr: u64, old: u32, new: u32) -> KResult<bool> {
+    Ok(user_rmw(addr, |v| if v == old { new } else { v })? == old)
+}
+
+fn me_vtid() -> u32 {
+    crate::pidns::vnr(current().tid)
+}
+
+/// A waiter handed the lock: when its owner died, record that, as Linux.
+fn took_over(addr: u64, w: &Waiter) -> KResult<u64> {
+    if w.died.load(Ordering::Acquire) {
+        let me = me_vtid();
+        loop {
+            let v: u32 = uaccess::read(addr)?;
+            if user_cmpxchg(addr, v, me | FUTEX_OWNER_DIED | FUTEX_WAITERS)? {
+                break;
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Sleep as a PI waiter until handed the lock.
+fn pi_sleep(addr: u64, w: &Arc<Waiter>, deadline: Option<u64>) -> Result<u64, WaitError> {
+    let r = wait_event(&[&w.wq], deadline, true, || {
+        w.woken.load(Ordering::Acquire).then_some(())
+    });
+    if !dequeue(w) && w.woken.load(Ordering::Acquire) {
+        return Ok(took_over(addr, w).unwrap_or(0));
+    }
+    r.map(|_| 0)
+}
+
+fn lock_pi(addr: u64, sh: bool, deadline: Option<u64>, trylock: bool) -> KResult<u64> {
+    let k = key(addr, sh)?;
+    let me = me_vtid();
+    loop {
+        let f = get(k);
+        let mut q = f.queue.lock();
+        let uval: u32 = uaccess::read(addr)?;
+        let owner = uval & FUTEX_TID_MASK;
+        if owner == me {
+            return Err(EDEADLK);
+        }
+        if owner == 0 {
+            let waiting = q.iter().any(|w| w.pi.load(Ordering::Relaxed));
+            let new = me | (uval & FUTEX_OWNER_DIED) | if waiting { FUTEX_WAITERS } else { 0 };
+            if user_cmpxchg(addr, uval, new)? {
+                return Ok(0);
+            }
+            continue;
+        }
+        // Linux marks the word before looking for the owner.
+        if uval & FUTEX_WAITERS == 0 && !user_cmpxchg(addr, uval, uval | FUTEX_WAITERS)? {
+            continue;
+        }
+        let Some(ot) = crate::pidns::find_task(owner) else {
+            return Err(ESRCH);
+        };
+        if ot.exiting.load(Ordering::SeqCst) {
+            return Err(ESRCH);
+        }
+        if trylock {
+            return Err(EAGAIN);
+        }
+        f.pi_owner.store(ot.tid, Ordering::SeqCst);
+        if ot.exiting.load(Ordering::SeqCst) {
+            if !q.iter().any(|w| w.pi.load(Ordering::Relaxed)) {
+                f.pi_owner.store(0, Ordering::Relaxed);
+            }
+            return Err(ESRCH);
+        }
+        let w = waiter(k, 0, None);
+        w.pi.store(true, Ordering::Relaxed);
+        q.push_back(w.clone());
+        drop(q);
+        drop(f);
+        return match pi_sleep(addr, &w, deadline) {
+            Ok(r) => Ok(r),
+            Err(WaitError::TimedOut) => Err(ETIMEDOUT),
+            // As Linux, a signal restarts the lock (the deadline is absolute).
+            Err(_) => Err(ERESTARTNOINTR),
+        };
+    }
+}
+
+fn unlock_pi(addr: u64, sh: bool) -> KResult<u64> {
+    let k = key(addr, sh)?;
+    let me = me_vtid();
+    loop {
+        let f = get(k);
+        let mut q = f.queue.lock();
+        let uval: u32 = uaccess::read(addr)?;
+        if uval & FUTEX_TID_MASK != me {
+            return Err(EPERM);
+        }
+        if let Some(i) = q.iter().position(|w| w.pi.load(Ordering::Relaxed)) {
+            let w = q[i].clone();
+            let new = FUTEX_WAITERS | crate::pidns::vnr(w.tid);
+            if !user_cmpxchg(addr, uval, new)? {
+                continue;
+            }
+            q.remove(i);
+            f.pi_owner.store(w.tid, Ordering::Relaxed);
+            w.woken.store(true, Ordering::Release);
+            drop(q);
+            w.wq.wake_all();
+            return Ok(0);
+        }
+        if user_cmpxchg(addr, uval, 0)? {
+            f.pi_owner.store(0, Ordering::Relaxed);
+            drop(q);
+            drop(f);
+            gc(k);
+            return Ok(0);
+        }
+    }
+}
+
+/// A thread exits: hand each PI lock it held with waiters to the oldest,
+/// who marks it FUTEX_OWNER_DIED. Called after `exiting` is set (SeqCst),
+/// so no new waiter can start waiting for it.
+pub fn exit_pi(tid: u32) {
+    let held: Vec<Arc<Futex>> = FUTEXES
+        .lock()
+        .values()
+        .filter(|f| f.pi_owner.load(Ordering::SeqCst) == tid)
+        .cloned()
+        .collect();
+    for f in held {
+        let mut q = f.queue.lock();
+        if f.pi_owner.load(Ordering::SeqCst) != tid {
+            continue;
+        }
+        let Some(i) = q.iter().position(|w| w.pi.load(Ordering::Relaxed)) else {
+            f.pi_owner.store(0, Ordering::Relaxed);
+            continue;
+        };
+        let w = q.remove(i).unwrap();
+        f.pi_owner.store(w.tid, Ordering::Relaxed);
+        w.died.store(true, Ordering::Release);
+        w.woken.store(true, Ordering::Release);
+        drop(q);
+        w.wq.wake_all();
+    }
+}
+
+/// FUTEX_WAIT_REQUEUE_PI: wait on `addr` until FUTEX_CMP_REQUEUE_PI moves
+/// us to the PI futex `addr2`, and return owning it.
+fn wait_requeue_pi(
+    addr: u64,
+    val: u32,
+    deadline: Option<u64>,
+    addr2: u64,
+    sh: bool,
+) -> KResult<u64> {
+    let k1 = key(addr, sh)?;
+    let k2 = key(addr2, sh)?;
+    if k1 == k2 {
+        return Err(EINVAL);
+    }
+    let w = waiter(k1, 0, Some(k2));
+    get(k1).queue.lock().push_back(w.clone());
+    match uaccess::read::<u32>(addr) {
+        Ok(v) if v == val => {}
+        r => {
+            dequeue(&w);
+            return Err(r.err().unwrap_or(EAGAIN));
+        }
+    }
+    match pi_sleep(addr2, &w, deadline) {
+        Ok(r) => Ok(r),
+        Err(WaitError::TimedOut) => Err(ETIMEDOUT),
+        // Already requeued: the value has changed, as Linux reports.
+        Err(_) if w.pi.load(Ordering::Relaxed) => Err(EAGAIN),
+        Err(_) => Err(ERESTARTNOINTR),
+    }
+}
+
+/// FUTEX_CMP_REQUEUE_PI: take `addr2` for the oldest waiter if it is free,
+/// and requeue up to `nr_requeue` more to wait for it.
+fn cmp_requeue_pi(addr: u64, nr_requeue: u32, addr2: u64, cmpval: u32, sh: bool) -> KResult<u64> {
+    let k1 = key(addr, sh)?;
+    let k2 = key(addr2, sh)?;
+    if k1 == k2 {
+        return Err(EINVAL);
+    }
+    if uaccess::read::<u32>(addr)? != cmpval {
+        return Err(EAGAIN);
+    }
+    let (f1, f2) = (get(k1), get(k2));
+    let (mut q1, mut q2) = if k1 < k2 {
+        let a = f1.queue.lock();
+        (a, f2.queue.lock())
+    } else {
+        let b = f2.queue.lock();
+        (f1.queue.lock(), b)
+    };
+    if q1.iter().any(|w| w.target != Some(k2)) {
+        return Err(EINVAL);
+    }
+    let mut count = 0;
+    let mut handed = None;
+    if let Some(top) = q1.front().cloned() {
+        let uval: u32 = uaccess::read(addr2)?;
+        let owner = uval & FUTEX_TID_MASK;
+        let more =
+            (q1.len() > 1 && nr_requeue > 0) || q2.iter().any(|w| w.pi.load(Ordering::Relaxed));
+        if owner == 0 {
+            let new = crate::pidns::vnr(top.tid)
+                | (uval & FUTEX_OWNER_DIED)
+                | if more { FUTEX_WAITERS } else { 0 };
+            if !user_cmpxchg(addr2, uval, new)? {
+                return Err(EAGAIN);
+            }
+            q1.pop_front();
+            f2.pi_owner.store(top.tid, Ordering::Relaxed);
+            top.woken.store(true, Ordering::Release);
+            handed = Some(top);
+            count += 1;
+        } else if nr_requeue > 0 {
+            let ot = crate::pidns::find_task(owner).ok_or(ESRCH)?;
+            if uval & FUTEX_WAITERS == 0 && !user_cmpxchg(addr2, uval, uval | FUTEX_WAITERS)? {
+                return Err(EAGAIN);
+            }
+            f2.pi_owner.store(ot.tid, Ordering::SeqCst);
+            if ot.exiting.load(Ordering::SeqCst) {
+                if !q2.iter().any(|w| w.pi.load(Ordering::Relaxed)) {
+                    f2.pi_owner.store(0, Ordering::Relaxed);
+                }
+                return Err(ESRCH);
+            }
+        }
+    }
+    let mut moved = 0;
+    while moved < nr_requeue {
+        let Some(w) = q1.pop_front() else { break };
+        *w.key.lock() = k2;
+        w.pi.store(true, Ordering::Relaxed);
+        q2.push_back(w);
+        moved += 1;
+    }
+    drop((q1, q2));
+    if let Some(w) = handed {
+        w.wq.wake_all();
+    }
+    drop((f1, f2));
+    gc(k1);
+    Ok((count + moved) as u64)
 }

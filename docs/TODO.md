@@ -75,4 +75,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 54 | [File advice and synchronization on disks and pseudo-filesystems](tasks/54-file-advice.md) | [x] |
 | 55 | [Pipe transfers: tee, splice, vmsplice](tasks/55-pipe-transfers.md) | [~] |
 | 56 | [Process object comparison: kcmp](tasks/56-kcmp.md) | [x] |
-| 57 | [Futex ABI: validation, requeue, PI, futex2](tasks/57-futex.md) | [~] |
+| 57 | [Futex ABI: validation, requeue, PI, futex2](tasks/57-futex.md) | [x] |
