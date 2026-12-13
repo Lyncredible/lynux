@@ -354,6 +354,14 @@ pub fn load(
     if total > (STACK_SIZE / 4) as usize {
         return Err(E2BIG);
     }
+    // As Linux's setup_arg_pages: the stack starts as the pages in use
+    // plus 128 KiB, and grows on faults below (MmInner::grow_stack).
+    m.set_start(
+        STACK_TOP - STACK_SIZE,
+        page_down(sp)
+            .saturating_sub(128 << 10)
+            .max(STACK_TOP - STACK_SIZE),
+    );
     m.prefault(sp, total as u64, true)?;
     let root = m.root;
     let copy_out = |addr: u64, data: &[u8]| -> KResult<()> {

@@ -88,4 +88,7 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 71 | [Extended mount/file/namespace and quota syscalls](tasks/71-fs-ns-quota.md) | [x] |
 | 69 | [Mount inspection: statmount and listmount](tasks/69-statmount.md) | [x] |
 | 68 | [Userspace page fault handling (userfaultfd)](tasks/68-userfaultfd.md) | [x] |
+| 67 | [Linux keyrings: add_key, request_key, keyctl](tasks/67-keyrings.md) | [x] |
+| 70 | [Filesystem event notification (fanotify)](tasks/70-fanotify.md) | [x] |
+| 74 | [Performance events: perf_event_open](tasks/74-perf-events.md) | [~] |
 | 75 | [Landlock](tasks/75-landlock.md) | [x] |

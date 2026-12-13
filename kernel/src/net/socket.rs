@@ -541,7 +541,7 @@ impl InetSocket {
             tcp::SocketBuffer::new(vec![0u8; TCP_TX]),
         );
         t.set_nagle_enabled(!nodelay);
-        t.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+        // Timeouts follow the connection state (Stack::tcp_timeouts).
         t
     }
 

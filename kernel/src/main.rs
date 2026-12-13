@@ -22,12 +22,14 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod exec;
+pub mod fanotify;
 pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
 pub mod ipc;
 pub mod kbd;
+pub mod keys;
 pub mod kmsg;
 pub mod ktest;
 pub mod landlock;
@@ -37,6 +39,7 @@ pub mod net;
 pub mod ns;
 pub mod oom;
 pub mod pci;
+pub mod perf;
 pub mod pidfd;
 pub mod pidns;
 pub mod pipe;
@@ -129,6 +132,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     arch::idt::init();
     arch::pic::init();
     arch::init_fpu();
+    arch::detect_cpuid_fault();
     arch::time::calibrate_tsc();
     arch::time::init_pit();
     arch::pic::unmask(0);
@@ -270,6 +274,7 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
                 userfaultfd::FaultAction::None => {}
             }
         }
+        let blocks = t.ctr.c[task::acct::INBLOCK].load(core::sync::atomic::Ordering::Relaxed);
         let r = {
             let mut m = mm.inner.lock();
             // Instruction fetch from a mapping without PROT_EXEC.
@@ -280,7 +285,10 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             }
         };
         match r {
-            Ok(()) => return true,
+            Ok(()) => {
+                task::acct::fault_done(&t, blocks);
+                return true;
+            }
             // Free memory by killing a process; the fault then retries.
             Err(errno::ENOMEM) => {
                 oom::global();
@@ -373,12 +381,17 @@ pub fn kernel_page_fault(tf: &mut arch::TrapFrame, addr: u64) -> bool {
     if addr >= mm::paging::USER_TOP || !task::has_current() {
         return false;
     }
-    let mm = task::current().mm();
+    let t = task::current();
+    let mm = t.mm();
     let Some(mut g) = mm.inner.lock_unless_held() else {
         return false;
     };
-    let _ = tf;
-    g.fault(addr, tf.error & 2 != 0).is_ok()
+    let blocks = t.ctr.c[task::acct::INBLOCK].load(core::sync::atomic::Ordering::Relaxed);
+    let ok = g.fault(addr, tf.error & 2 != 0).is_ok();
+    if ok {
+        task::acct::fault_done(t, blocks);
+    }
+    ok
 }
 
 fn main(boot: BootInfo) -> ! {
@@ -399,7 +412,6 @@ fn main(boot: BootInfo) -> ! {
     tty::init(boot.cmdline);
     vt::init(boot.cmdline);
     kbd::init();
-    init::setup_dev();
     task::init_idle();
     let max_cpus = boot
         .cmdline
@@ -416,6 +428,8 @@ fn main(boot: BootInfo) -> ! {
         task::TASKDUMP_AT.store(t, core::sync::atomic::Ordering::Relaxed);
     }
     smp::start_aps(boot.rsdp, max_cpus);
+    // After the APs: sysfs lists the CPUs online.
+    init::setup_dev();
     init::start(boot.cmdline);
     task::idle_loop()
 }
