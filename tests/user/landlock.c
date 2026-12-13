@@ -4,7 +4,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/landlock.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,15 +19,56 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <linux/types.h>
+
+// Landlock UAPI (ABI 8), defined here: build hosts' headers may be older.
+struct landlock_ruleset_attr {
+    __u64 handled_access_fs, handled_access_net, scoped;
+};
+struct landlock_path_beneath_attr {
+    __u64 allowed_access;
+    __s32 parent_fd;
+} __attribute__((packed));
+struct landlock_net_port_attr {
+    __u64 allowed_access, port;
+};
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#define LANDLOCK_CREATE_RULESET_ERRATA (1U << 1)
+#define LANDLOCK_RULE_PATH_BENEATH 1
+#define LANDLOCK_RULE_NET_PORT 2
+#define LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF (1U << 0)
+#define LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON (1U << 1)
+#define LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF (1U << 2)
+#define LANDLOCK_RESTRICT_SELF_TSYNC (1U << 3)
+#define LANDLOCK_ACCESS_FS_EXECUTE (1ULL << 0)
+#define LANDLOCK_ACCESS_FS_WRITE_FILE (1ULL << 1)
+#define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)
+#define LANDLOCK_ACCESS_FS_READ_DIR (1ULL << 3)
+#define LANDLOCK_ACCESS_FS_REMOVE_DIR (1ULL << 4)
+#define LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)
+#define LANDLOCK_ACCESS_FS_MAKE_CHAR (1ULL << 6)
+#define LANDLOCK_ACCESS_FS_MAKE_DIR (1ULL << 7)
+#define LANDLOCK_ACCESS_FS_MAKE_REG (1ULL << 8)
+#define LANDLOCK_ACCESS_FS_MAKE_SOCK (1ULL << 9)
+#define LANDLOCK_ACCESS_FS_MAKE_FIFO (1ULL << 10)
+#define LANDLOCK_ACCESS_FS_MAKE_BLOCK (1ULL << 11)
+#define LANDLOCK_ACCESS_FS_MAKE_SYM (1ULL << 12)
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
+#define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
 
 // Result of a call: 0/1/2 as is, other successes as "fd", or the errno.
 #define R(x) do { errno = 0; long _r = (x); if (_r < 0) printf("%-64s errno %d\n", #x, errno); \
     else printf("%-64s ok%s\n", #x, _r > 2 ? " fd" : ""); } while (0)
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s errno=%d\n", __LINE__, #c, errno); exit(1); } } while (0)
 
-static long cr(void *a, size_t s, unsigned f) { return syscall(SYS_landlock_create_ruleset, a, s, f); }
-static long ar(int fd, int t, void *a, unsigned f) { return syscall(SYS_landlock_add_rule, fd, t, a, f); }
-static long rs(int fd, unsigned f) { return syscall(SYS_landlock_restrict_self, fd, f); }
+static long cr(void *a, size_t s, unsigned f) { return syscall(444, a, s, f); }
+static long ar(int fd, int t, void *a, unsigned f) { return syscall(445, fd, t, a, f); }
+static long rs(int fd, unsigned f) { return syscall(446, fd, f); }
 
 static int path_rule(int rfd, const char *p, __u64 access) {
     struct landlock_path_beneath_attr pb = {.allowed_access = access, .parent_fd = open(p, O_PATH)};
