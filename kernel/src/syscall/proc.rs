@@ -189,10 +189,11 @@ fn do_clone(
         crate::tty::process_forked(&me.process, &p);
         p
     };
-    let (seccomp, mempolicy, rseq) = {
+    let (seccomp, io, mempolicy, rseq) = {
         let i = me.inner.lock();
         (
             i.seccomp.clone(),
+            i.io.clone(),
             i.mempolicy,
             if flags & CLONE_VM != 0 { None } else { i.rseq },
         )
@@ -226,6 +227,7 @@ fn do_clone(
         comm,
         fault: None,
         seccomp,
+        io,
         restart: None,
         mempolicy,
         rseq,

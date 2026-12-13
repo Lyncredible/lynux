@@ -227,6 +227,7 @@ pub fn start(cmdline: &str) {
         },
         fault: None,
         seccomp: Default::default(),
+        io: Default::default(),
         restart: None,
         mempolicy: Default::default(),
         rseq: None,
