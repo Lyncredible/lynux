@@ -28,6 +28,7 @@ pub mod init;
 pub mod inotify;
 pub mod ipc;
 pub mod kbd;
+pub mod keys;
 pub mod kmsg;
 pub mod ktest;
 pub mod mm;

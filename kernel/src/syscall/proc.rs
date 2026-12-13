@@ -179,6 +179,12 @@ fn do_clone(
             me.process.oom_score_adj_min.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        {
+            let pk = *me.process.keys.lock();
+            let mut ck = p.keys.lock();
+            ck.session = pk.session;
+            ck.jit = pk.jit;
+        }
         p.personality.store(
             me.process.personality.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -231,6 +237,7 @@ fn do_clone(
         restart: None,
         mempolicy,
         rseq,
+        thread_keyring: None,
     };
     let mut ctf = *tf;
     ctf.rax = 0;
@@ -430,6 +437,7 @@ fn exec_commit(
         i.clear_child_tid = 0;
         i.robust_list = 0;
         i.rseq = None;
+        i.thread_keyring = None;
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
