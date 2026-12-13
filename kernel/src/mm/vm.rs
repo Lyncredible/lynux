@@ -189,14 +189,29 @@ pub struct Layout {
     pub mmap_base: u64,
 }
 
-/// Linux's mmap_base without randomization: below the stack's rlimit plus
-/// the guard gap, kept between 128 MiB and 5/6 of the address space.
-pub fn mmap_base(stack_rlimit: u64) -> u64 {
+/// /proc/sys/kernel/randomize_va_space: 0 none, 1 stack/mmap/vdso/PIE,
+/// 2 also brk.
+pub static RANDOMIZE_VA_SPACE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(2);
+
+/// Most the stack top is moved down (STACK_RND_MASK pages).
+pub const STACK_RND_MAX: u64 = 0x3f_ffff << 12;
+
+/// arch_mmap_rnd: mmap_rnd_bits (32, as /proc/sys/vm reports) of pages.
+pub fn mmap_rnd() -> u64 {
+    (crate::dev::random_u64() & ((1 << 32) - 1)) << 12
+}
+
+/// Linux's mmap_base: below the stack's rlimit plus the guard gap (and the
+/// stack's random range), kept between 128 MiB and 5/6 of the address
+/// space, then `rnd` lower.
+pub fn mmap_base(stack_rlimit: u64, random: bool, rnd: u64) -> u64 {
     const GUARD: u64 = 256 * PAGE;
-    let gap = stack_rlimit
-        .saturating_add(GUARD)
-        .clamp(128 << 20, STACK_TOP / 6 * 5);
-    page_up(STACK_TOP - gap)
+    let pad = GUARD + if random { STACK_RND_MAX } else { 0 };
+    // Values close to RLIM_INFINITY would overflow: kept as they are.
+    let gap = stack_rlimit.checked_add(pad).unwrap_or(stack_rlimit);
+    let gap = gap.clamp(128 << 20, STACK_TOP / 6 * 5);
+    page_up(STACK_TOP - gap - rnd)
 }
 
 pub struct MmInner {
@@ -719,7 +734,7 @@ impl MmInner {
     /// Top of the mmap area.
     pub fn mmap_top(&self) -> u64 {
         match self.layout.mmap_base {
-            0 => mmap_base(STACK_SIZE),
+            0 => mmap_base(STACK_SIZE, false, 0),
             b => b,
         }
     }

@@ -3582,6 +3582,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "perf_event_mlock_kb",
                         "perf_event_max_contexts_per_stack",
                         "perf_cpu_time_max_percent",
+                        "randomize_va_space",
                     ]
                     .iter()
                     .chain(crate::ipc::SYSCTLS.iter())
@@ -3637,6 +3638,17 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         "perf_event_max_contexts_per_stack" => genf(126, || b"8\n".to_vec()),
                         "perf_cpu_time_max_percent" => genf(127, || b"25\n".to_vec()),
+                        "randomize_va_space" => perf_ctl(128, |v| {
+                            use core::sync::atomic::Ordering::Relaxed;
+                            let r = &crate::mm::vm::RANDOMIZE_VA_SPACE;
+                            // proc_dointvec: any int; nonzero randomizes,
+                            // above 1 also brk.
+                            if let Some(v) = v {
+                                let v = i32::try_from(v).map_err(|_| EINVAL)?;
+                                r.store(v as u32, Relaxed);
+                            }
+                            Ok(r.load(Relaxed) as i32 as i64)
+                        }),
                         "core_pattern" => Arc::new(CtlFile {
                             ino: 118,
                             mode: 0o644,

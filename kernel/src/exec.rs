@@ -14,6 +14,8 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
 const PIE_BASE: u64 = 0x5555_5555_4000;
+/// personality(2) flag: no address-space randomization.
+const ADDR_NO_RANDOMIZE: u32 = 0x0040000;
 
 #[derive(Clone, Copy)]
 struct Phdr {
@@ -234,8 +236,24 @@ pub fn load(
     let mut m = mm.inner.lock();
     // setup_new_exec: the mmap area ends below the stack's rlimit.
     let stack_rlimit = crate::task::current().process.rlimits.lock()[3].0;
-    m.layout.mmap_base = crate::mm::vm::mmap_base(stack_rlimit);
-    let bias = if elf.ty == ET_DYN { PIE_BASE } else { 0 };
+    // PF_RANDOMIZE: randomize_va_space on and no ADDR_NO_RANDOMIZE.
+    let rva = crate::mm::vm::RANDOMIZE_VA_SPACE.load(core::sync::atomic::Ordering::Relaxed) as i32;
+    let personality = crate::task::current()
+        .process
+        .personality
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let random = rva != 0 && personality & ADDR_NO_RANDOMIZE == 0;
+    let rnd_if = |r: u64| if random { r } else { 0 };
+    m.layout.mmap_base =
+        crate::mm::vm::mmap_base(stack_rlimit, random, rnd_if(crate::mm::vm::mmap_rnd()));
+    // randomize_stack_top.
+    let stack_top =
+        STACK_TOP - rnd_if(crate::dev::random_u64() << 12 & crate::mm::vm::STACK_RND_MAX);
+    let bias = if elf.ty == ET_DYN {
+        PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())
+    } else {
+        0
+    };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     {
         let (mut sc, mut ec, mut sd, mut ed) = (u64::MAX, 0, 0, 0);
@@ -257,6 +275,13 @@ pub fn load(
             mmap_base: m.layout.mmap_base,
         };
     }
+    // arch_randomize_brk: a page's gap, then up to 1 GiB higher.
+    let top = if random && rva > 1 {
+        let start = page_up(top) + PAGE;
+        start + (crate::dev::random_u64() % ((1 << 30) / PAGE)) * PAGE
+    } else {
+        top
+    };
     m.brk_start = top;
     m.brk = top;
     m.exe = Some(path.to_string());
@@ -313,7 +338,7 @@ pub fn load(
     m.install_page(vdso, &crate::vdso::image())?;
     // Stack
     m.mmap(
-        STACK_TOP - STACK_SIZE,
+        stack_top - STACK_SIZE,
         STACK_SIZE,
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN,
@@ -337,7 +362,9 @@ pub fn load(
     crate::dev::fill_random(&mut rnd);
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
-    let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
+    // arch_align_stack: up to 8 KiB lower when randomizing.
+    let str_base =
+        (stack_top - 16 - strings.len() as u64 - rnd_if(crate::dev::random_u64() % 8192)) & !15;
     // In Linux's order (create_elf_tables, with x86's ARCH_DLINFO first).
     let auxv: Vec<(u64, u64)> = vec![
         (AT_SYSINFO_EHDR, vdso),
@@ -387,17 +414,17 @@ pub fn load(
     m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);
     m.env_start = m.arg_end;
     m.env_end = str_base + plat_off;
-    let total = (STACK_TOP - sp) as usize;
+    let total = (stack_top - sp) as usize;
     if total > (STACK_SIZE / 4) as usize {
         return Err(E2BIG);
     }
     // As Linux's setup_arg_pages: the stack starts as the pages in use
     // plus 128 KiB, and grows on faults below (MmInner::grow_stack).
     m.set_start(
-        STACK_TOP - STACK_SIZE,
+        stack_top - STACK_SIZE,
         page_down(sp)
             .saturating_sub(128 << 10)
-            .max(STACK_TOP - STACK_SIZE),
+            .max(stack_top - STACK_SIZE),
     );
     m.prefault(sp, total as u64, true)?;
     let root = m.root;
