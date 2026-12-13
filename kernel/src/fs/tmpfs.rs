@@ -34,6 +34,9 @@ enum Data {
     Dir {
         entries: BTreeMap<String, Arc<TmpNode>>,
         parent: Weak<TmpNode>,
+        /// When each entry was linked here (`link_seq`): listed newest
+        /// first, as Linux's d_children.
+        order: BTreeMap<String, u64>,
     },
     Symlink(String),
     Special,
@@ -102,6 +105,7 @@ impl TmpNode {
             Kind::Dir => Data::Dir {
                 entries: BTreeMap::new(),
                 parent,
+                order: BTreeMap::new(),
             },
             Kind::Symlink => Data::Symlink(String::new()),
             _ => Data::Special,
@@ -639,7 +643,10 @@ impl Node for TmpNode {
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
         let d = self.data.lock();
-        let Data::Dir { entries, parent } = &*d else {
+        let Data::Dir {
+            entries, parent, ..
+        } = &*d
+        else {
             return Err(ENOTDIR);
         };
         match name {
@@ -658,7 +665,7 @@ impl Node for TmpNode {
         }
         let n = {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else {
+            let Data::Dir { entries, order, .. } = &mut *d else {
                 return Err(ENOTDIR);
             };
             if entries.contains_key(name) {
@@ -669,6 +676,7 @@ impl Node for TmpNode {
             }
             let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone(), self.sysfs);
             entries.insert(name.to_string(), n.clone());
+            order.insert(name.to_string(), link_seq());
             n
         };
         if kind == Kind::Dir {
@@ -717,13 +725,14 @@ impl Node for TmpNode {
         }
         {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else {
+            let Data::Dir { entries, order, .. } = &mut *d else {
                 return Err(ENOTDIR);
             };
             if entries.contains_key(name) {
                 return Err(EEXIST);
             }
             entries.insert(name.to_string(), t.arc());
+            order.insert(name.to_string(), link_seq());
         }
         t.meta.lock().nlink += 1;
         self.touch_mtime();
@@ -737,7 +746,7 @@ impl Node for TmpNode {
         }
         let victim = {
             let mut d = self.data.lock();
-            let Data::Dir { entries, .. } = &mut *d else {
+            let Data::Dir { entries, order, .. } = &mut *d else {
                 return Err(ENOTDIR);
             };
             let v = entries.get(name).ok_or(ENOENT)?.clone();
@@ -755,6 +764,7 @@ impl Node for TmpNode {
                 return Err(ENOTEMPTY);
             }
             entries.remove(name);
+            order.remove(name);
             v
         };
         if dir {
@@ -824,14 +834,16 @@ impl Node for TmpNode {
         }
         {
             let mut d = self.data.lock();
-            if let Data::Dir { entries, .. } = &mut *d {
+            if let Data::Dir { entries, order, .. } = &mut *d {
                 entries.remove(name);
+                order.remove(name);
             }
         }
         {
             let mut d = nd.data.lock();
-            if let Data::Dir { entries, .. } = &mut *d {
+            if let Data::Dir { entries, order, .. } = &mut *d {
                 entries.insert(newname.to_string(), src.clone());
+                order.insert(newname.to_string(), link_seq());
             }
         }
         if src_dir {
@@ -846,9 +858,10 @@ impl Node for TmpNode {
         Ok(())
     }
 
+    /// tmpfs lists newest entries first; sysfs (kernfs) by name hash.
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         let d = self.data.lock();
-        let Data::Dir { entries, .. } = &*d else {
+        let Data::Dir { entries, order, .. } = &*d else {
             return Err(ENOTDIR);
         };
         Ok(entries
@@ -857,6 +870,11 @@ impl Node for TmpNode {
                 name: k.clone(),
                 ino: v.ino,
                 kind: v.kind(),
+                cookie: if self.sysfs {
+                    kernfs_name_hash(k)
+                } else {
+                    u64::MAX - order.get(k).copied().unwrap_or(0)
+                },
             })
             .collect())
     }
@@ -895,4 +913,29 @@ impl Node for TmpNode {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
+}
+
+static LINK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn link_seq() -> u64 {
+    LINK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// kernfs_name_hash (no namespace): sysfs directories list in its order.
+fn kernfs_name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0;
+    for &c in name.as_bytes() {
+        h = h
+            .wrapping_add((c as u64) << 4)
+            .wrapping_add((c as u64) >> 4)
+            .wrapping_mul(11);
+    }
+    let mut h = (h.wrapping_mul(0x61C8_8646_80B5_83EB) >> 32) & 0x7fff_ffff;
+    if h < 2 {
+        h += 2;
+    }
+    if h >= 0x7fff_ffff {
+        h = 0x7fff_fffe;
+    }
+    h
 }

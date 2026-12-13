@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub const P: u64 = 1 << 0;
 pub const W: u64 = 1 << 1;
 pub const U: u64 = 1 << 2;
+/// Accessed.
+pub const A: u64 = 1 << 5;
 pub const PS: u64 = 1 << 7;
 pub const G: u64 = 1 << 8;
 /// Software bit: page is copy-on-write.
@@ -173,7 +175,9 @@ pub fn count_user_tables(root: u64) -> u64 {
 
 pub fn count_user_pages(root: u64) -> u64 {
     let mut n = 0;
-    for_each_present(root, 0, USER_TOP, &mut |_, _| n += 1);
+    for_each_present(root, 0, USER_TOP, &mut |_, e| {
+        n += !crate::mm::frame::is_zero(*e & ADDR_MASK) as u64
+    });
     n
 }
 

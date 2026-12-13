@@ -34,7 +34,7 @@ Remaining. Test: `procent`, identical to Linux 7.0
 
 - [ ] Block I/O counts (read_bytes, write_bytes) come from the block
   layer, not page-cache dirtying; cancelled_write_bytes is 0.
-- [ ] pagemap, clear_refs, map_files.
+- [x] pagemap, clear_refs, map_files: see [88](88-pagemap.md).
 - [x] coredump honours coredump_filter (task 28).
 - [ ] Directory order: getdents lists by name (Linux: table order for
   procfs, newest first on tmpfs).

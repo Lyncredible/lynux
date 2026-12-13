@@ -342,12 +342,14 @@ impl Node for PtsDir {
             name: "ptmx".into(),
             ino: 2,
             kind: Kind::CharDev,
+            cookie: 0,
         }];
         for i in live() {
             v.push(DirEntry {
                 name: format!("{}", i),
                 ino: i as u64 + 3,
                 kind: Kind::CharDev,
+                cookie: 0,
             });
         }
         Ok(v)

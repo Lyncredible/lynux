@@ -6,7 +6,7 @@ use crate::task::current;
 use alloc::string::String;
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
-    let mut flags = flags & !MAP_NOMAYWRITE;
+    let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
     if off & (PAGE - 1) != 0 || len == 0 {
         return Err(EINVAL);
     }
@@ -52,6 +52,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             }
             if ty == MAP_SHARED && (!f.writable() || write_sealed) {
                 flags |= MAP_NOMAYWRITE;
+            }
+            if f.readable() {
+                flags |= crate::mm::vm::MAP_FREAD;
+            }
+            if f.writable() {
+                flags |= crate::mm::vm::MAP_FWRITE;
             }
             (Some(f.node.clone()), f.path.clone())
         }
@@ -242,11 +248,12 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     m.insert(nv);
     for (off, e) in moves {
         if off < new_len {
+            // Moved PTEs are soft-dirty (move_soft_dirty_pte).
             crate::mm::paging::map(
                 root,
                 dst + off,
                 e & crate::mm::paging::ADDR_MASK,
-                e & !crate::mm::paging::ADDR_MASK,
+                (e & !crate::mm::paging::ADDR_MASK) | SD,
             );
         } else {
             m.release(alloc::vec![e & crate::mm::paging::ADDR_MASK]);

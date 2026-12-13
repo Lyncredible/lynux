@@ -616,6 +616,7 @@ impl Node for Dir {
                 name: n.to_string(),
                 ino: file_ino(&self.cg, n),
                 kind: Kind::File,
+                cookie: 0,
             })
             .collect();
         for (n, c) in self.cg.children.lock().iter() {
@@ -623,6 +624,7 @@ impl Node for Dir {
                 name: n.clone(),
                 ino: c.id << 6,
                 kind: Kind::Dir,
+                cookie: 0,
             });
         }
         Ok(v)
