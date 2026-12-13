@@ -21,5 +21,9 @@ Goal: shmget/semop/msgsnd and friends as Linux, per IPC namespace;
 - Limits: undo lists are per process (not shared by CLONE_SYSVSEM between
   processes); limits are fixed.
 
-Tests: `sysvipc` (C; also passes on real Linux), `ipc` (ipcmk, ipcs -m/-s/
+Exit releases a thread's address space before the parent is notified
+(Linux exit_mm), so a zombie, even one a tracer holds, has no attachments
+or mappings. Before this, `sysvipc` could see shm_nattch 2 after waitpid.
+
+Tests: `sysvipc` (C; also passes on real Linux), `exitmm`, `ipc` (ipcmk, ipcs -m/-s/
 -q/-i/-l/-u, ipcrm, python multiprocessing shared memory).

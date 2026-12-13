@@ -51,6 +51,7 @@ def register(test):
     test("seccomp", "init=/tests/seccomp", ["validate ok", "actions ok", "modes ok", "TEST PASS seccomp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pipetee", "init=/tests/pipetee", ["TEST PASS pipetee"], initrd="build/rootfs-base.cpio")
     test("kcmp", "init=/tests/kcmp", ["self ok", "epoll ok", "tasks ok", "TEST PASS kcmp"], initrd="build/rootfs-base.cpio")
+    test("exitmm", "init=/tests/exitmm", ["child ok", "traced ok", "TEST PASS exitmm"], initrd="build/rootfs-base.cpio")
     test("futex", "init=/tests/futex", ["args ok", "wakeop ok", "requeue ok", "restart ok", "TEST PASS futex"], initrd="build/rootfs-base.cpio")
     test("splice", "init=/tests/splice", ["pipes ok", "files ok", "capacity ok", "sockets ok", "TEST PASS splice"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
