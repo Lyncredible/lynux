@@ -154,6 +154,9 @@ pub struct Tty {
     /// at the end (Linux flushes echoes per receive).
     batch: core::sync::atomic::AtomicU32,
     echoed: core::sync::atomic::AtomicBool,
+    /// atomic_write_lock: one write(2) at a time reaches the terminal.
+    writing: core::sync::atomic::AtomicBool,
+    write_wq: WaitQueue,
 }
 
 /// A terminal (not a pty) with zeroed settings (`init` sets them).
@@ -185,6 +188,8 @@ const fn fixed_tty(vt: u8, rows: u16) -> Tty {
         vt,
         batch: core::sync::atomic::AtomicU32::new(0),
         echoed: core::sync::atomic::AtomicBool::new(false),
+        writing: core::sync::atomic::AtomicBool::new(false),
+        write_wq: WaitQueue::new(),
     }
 }
 
@@ -249,6 +254,8 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
         vt: 0,
         batch: core::sync::atomic::AtomicU32::new(0),
         echoed: core::sync::atomic::AtomicBool::new(false),
+        writing: core::sync::atomic::AtomicBool::new(false),
+        write_wq: WaitQueue::new(),
     });
     v.push(Arc::downgrade(&t));
     Ok(t)
@@ -675,6 +682,29 @@ impl Tty {
 
     pub fn write(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
         self.job_check(SIGTTOU)?;
+        // tty_write_lock: EAGAIN if busy and O_NONBLOCK, else wait.
+        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let take = || {
+            self.writing
+                .compare_exchange(false, true, Acquire, Relaxed)
+                .ok()
+                .map(|_| ())
+        };
+        if take().is_none() {
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if wait_event(&[&self.write_wq], None, true, take).is_err() {
+                return Err(ERESTARTSYS);
+            }
+        }
+        let r = self.write_locked(buf, nonblock);
+        self.writing.store(false, Release);
+        self.write_wq.wake_all();
+        r
+    }
+
+    fn write_locked(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
         let Some(p) = &self.pty else {
             let t = self.st.lock().termios;
             self.out_post(&t, buf);

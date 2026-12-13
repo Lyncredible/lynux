@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 pub const POLL_IN: i32 = 1;
 pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
 pub const POLL_HUP: i32 = 6;
 
 /// si_band for each POLL_* reason (Linux band_table).
@@ -107,6 +108,26 @@ pub fn setown(f: &File, ty: OwnerType, nr: i32) -> KResult<()> {
     o.uid = c.uid;
     o.euid = c.euid;
     Ok(())
+}
+
+/// f_modown without force (leases, dnotify): the caller's process becomes
+/// the owner unless one is set.
+pub fn own_default(f: &File) {
+    let c = *crate::task::current().process.cred.lock();
+    let mut o = f.fown.lock();
+    if o.id == 0 {
+        o.ty = OwnerType::Pid;
+        o.id = crate::task::current().pid();
+        o.uid = c.uid;
+        o.euid = c.euid;
+    }
+}
+
+/// f_delown, and F_SETSIG back to SIGIO (a lease going away).
+pub fn delown(f: &File) {
+    let mut o = f.fown.lock();
+    o.id = 0;
+    o.sig = 0;
 }
 
 /// An O_ASYNC registration: the file, on the list `key`, with the
@@ -249,7 +270,7 @@ fn permitted(o: &Fown, p: &crate::task::Process) -> bool {
 
 /// send_sigio: plain SIGIO (SI_KERNEL), or the F_SETSIG signal with
 /// si_code `reason`, its band and the descriptor.
-fn send_sigio(f: &File, fd: i32, reason: i32) {
+pub fn send_sigio(f: &File, fd: i32, reason: i32) {
     let o = *f.fown.lock();
     if o.id == 0 {
         return;

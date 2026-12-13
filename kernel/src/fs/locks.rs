@@ -1,7 +1,7 @@
 //! Advisory file locks, as Linux fs/locks.c: POSIX byte-range locks owned
 //! by an fd table (released when it closes any descriptor of the file),
 //! OFD locks and flock locks owned by an open file (released at its last
-//! close); /proc/locks and fdinfo "lock:" lines.
+//! close); file leases (F_SETLEASE); /proc/locks and fdinfo "lock:" lines.
 use crate::errno::*;
 use crate::fd::File;
 use crate::sync::SpinLock;
@@ -9,6 +9,7 @@ use crate::task::wait::{WaitQueue, wait_event};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,6 +59,64 @@ struct Inode {
     /// first lock), by start within an owner.
     posix: Vec<Lock>,
     flock: Vec<Lock>,
+    leases: Vec<Lease>,
+}
+
+/// /proc/sys/fs/leases-enable, lease-break-time (seconds).
+pub static LEASES_ENABLE: AtomicU64 = AtomicU64::new(1);
+pub static LEASE_BREAK_TIME: AtomicU64 = AtomicU64::new(45);
+
+/// A lease is being broken: to be removed, or downgraded to F_RDLCK.
+const UNLOCK_PENDING: u8 = 1;
+const DOWNGRADE_PENDING: u8 = 2;
+
+/// A lease, owned by an open file.
+struct Lease {
+    file: usize,
+    fref: Weak<File>,
+    /// The descriptor it was set through (si_fd of the break signal).
+    fd: i32,
+    ty: i16,
+    pending: u8,
+    /// When a pending removal / downgrade happens anyway (ns; 0: none).
+    break_time: u64,
+    downgrade_time: u64,
+    pid: u32,
+    seq: u64,
+}
+
+impl Lease {
+    /// target_leasetype: what F_GETLEASE and /proc/locks show.
+    fn target(&self) -> i16 {
+        if self.pending & UNLOCK_PENDING != 0 {
+            F_UNLCK
+        } else if self.pending & DOWNGRADE_PENDING != 0 {
+            F_RDLCK
+        } else {
+            self.ty
+        }
+    }
+}
+
+/// Regular-file opens by node: (read-only, writable), as Linux's
+/// i_readcount and i_writecount (lease conflicts).
+static OPENS: SpinLock<BTreeMap<usize, (u32, u32)>> = SpinLock::new(BTreeMap::new());
+
+fn counted(f: &File) -> bool {
+    f.flags() & crate::fd::O_PATH == 0 && f.node.kind() == crate::fs::Kind::File
+}
+
+/// A regular file was opened (File constructors).
+pub fn file_opened(f: &File) {
+    if counted(f) {
+        let mut o = OPENS.lock();
+        let e = o.entry(node_key(f)).or_default();
+        if f.writable() {
+            e.1 += 1;
+        } else {
+            e.0 += 1;
+        }
+    }
 }
 
 /// A task waiting for a lock: its request, what it waits on, and where.
@@ -181,13 +240,14 @@ fn entry<'a>(l: &'a mut BTreeMap<usize, Inode>, node: usize, f: &File) -> &'a mu
             ino: st.ino,
             posix: Vec::new(),
             flock: Vec::new(),
+            leases: Vec::new(),
         }
     })
 }
 
 fn tidy(l: &mut BTreeMap<usize, Inode>, node: usize) {
     if l.get(&node)
-        .is_some_and(|i| i.posix.is_empty() && i.flock.is_empty())
+        .is_some_and(|i| i.posix.is_empty() && i.flock.is_empty() && i.leases.is_empty())
     {
         l.remove(&node);
     }
@@ -428,6 +488,8 @@ pub fn flock(f: &File, op: i32) -> KResult<u64> {
 /// fd table `owner` closed a descriptor of `f`'s file: its POSIX locks on
 /// the file go (Linux locks_remove_posix).
 pub fn posix_close(owner: usize, f: &File) {
+    // filp_close also drops the table's dnotify watch on the file.
+    crate::inotify::dnotify_flush(owner, f);
     let node = node_key(f);
     let mut l = LOCKS.lock();
     let Some(i) = l.get_mut(&node) else {
@@ -447,17 +509,285 @@ pub fn posix_close(owner: usize, f: &File) {
 pub fn file_closed(f: &File) {
     let node = node_key(f);
     let owner = file_key(f);
+    if counted(f) {
+        let mut o = OPENS.lock();
+        if let Some(e) = o.get_mut(&node) {
+            if f.writable() {
+                e.1 -= 1;
+            } else {
+                e.0 -= 1;
+            }
+            if *e == (0, 0) {
+                o.remove(&node);
+            }
+        }
+    }
     let mut l = LOCKS.lock();
     let Some(i) = l.get_mut(&node) else {
         return;
     };
-    let n = i.posix.len() + i.flock.len();
+    let n = i.posix.len() + i.flock.len() + i.leases.len();
     i.posix.retain(|x| x.owner != owner);
     i.flock.retain(|x| x.owner != owner);
-    if i.posix.len() + i.flock.len() != n {
+    i.leases.retain(|x| x.file != owner);
+    if i.posix.len() + i.flock.len() + i.leases.len() != n {
         tidy(&mut l, node);
         drop(l);
         changed();
+    }
+}
+
+fn now() -> u64 {
+    crate::arch::time::monotonic_ns()
+}
+
+/// Leases removed (their files lose the owner the lease set).
+type Gone = Vec<Weak<File>>;
+
+/// lease_modify: change `x` to `arg`, clearing the pending states it
+/// satisfies; false when F_UNLCK removed it (the caller drops it).
+fn lease_modify(x: &mut Lease, arg: i16) -> bool {
+    x.ty = arg;
+    match arg {
+        F_UNLCK => x.pending = 0,
+        F_RDLCK => x.pending &= !DOWNGRADE_PENDING,
+        _ => {}
+    }
+    arg != F_UNLCK
+}
+
+/// time_out_leases: apply downgrades and removals whose time has come.
+fn time_out(i: &mut Inode, gone: &mut Gone) {
+    let t = now();
+    let past = |d: u64| d != 0 && t >= d;
+    i.leases.retain_mut(|x| {
+        if past(x.downgrade_time) {
+            lease_modify(x, F_RDLCK);
+        }
+        if past(x.break_time) && !lease_modify(x, F_UNLCK) {
+            gone.push(x.fref.clone());
+            return false;
+        }
+        true
+    });
+}
+
+/// After leases went away: their files' owners are cleared (f_delown).
+fn finish(gone: Gone) {
+    let any = !gone.is_empty();
+    for f in gone.iter().filter_map(Weak::upgrade) {
+        crate::fasync::delown(&f);
+    }
+    if any {
+        changed();
+    }
+}
+
+/// check_conflicting_open: other opens that rule out lease `arg` on `f`.
+fn conflicting_open(f: &File, arg: i16) -> bool {
+    let (r, w) = OPENS.lock().get(&node_key(f)).copied().unwrap_or((0, 0));
+    match arg {
+        F_RDLCK => w > 0,
+        F_WRLCK => {
+            let me = if f.writable() { (0, 1) } else { (1, 0) };
+            (r, w) != me
+        }
+        _ => false,
+    }
+}
+
+/// F_SETLEASE through descriptor `fd`.
+pub fn setlease(f: &Arc<File>, fd: i32, arg: u64) -> KResult<u64> {
+    let arg = arg as i32;
+    // vfs_setlease: only the owner (or CAP_LEASE) takes leases.
+    if arg == F_RDLCK as i32 || arg == F_WRLCK as i32 {
+        let fsuid = crate::task::cred::current_cred().0.fsuid;
+        if fsuid != f.node.stat().uid && !crate::task::cred::capable(crate::task::cred::CAP_LEASE) {
+            return Err(EACCES);
+        }
+    }
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EINVAL);
+    }
+    let arg = match arg {
+        0..=2 => arg as i16,
+        _ => return Err(EINVAL),
+    };
+    let node = node_key(f);
+    let me = file_key(f);
+    let mut gone = Gone::new();
+    let r = (|| {
+        let mut l = LOCKS.lock();
+        let i = entry(&mut l, node, f);
+        time_out(i, &mut gone);
+        if arg == F_UNLCK {
+            // generic_delete_lease.
+            let k = i.leases.iter().position(|x| x.file == me).ok_or(EAGAIN)?;
+            lease_modify(&mut i.leases[k], F_UNLCK);
+            gone.push(i.leases.remove(k).fref);
+            tidy(&mut l, node);
+            return Ok(());
+        }
+        // generic_add_lease.
+        let r = (|| {
+            if conflicting_open(f, arg) {
+                return Err(EAGAIN);
+            }
+            let mut mine = None;
+            for (k, x) in i.leases.iter().enumerate() {
+                if x.file == me {
+                    mine = Some(k);
+                } else if arg == F_WRLCK || x.pending & UNLOCK_PENDING != 0 {
+                    // No exclusive lease beside others, and none at all
+                    // while a writer is breaking them.
+                    return Err(EAGAIN);
+                }
+            }
+            match mine {
+                Some(k) => {
+                    lease_modify(&mut i.leases[k], arg);
+                    i.leases[k].fd = fd;
+                }
+                None => {
+                    if LEASES_ENABLE.load(Ordering::Relaxed) == 0 {
+                        return Err(EINVAL);
+                    }
+                    i.leases.push(Lease {
+                        file: me,
+                        fref: Arc::downgrade(f),
+                        fd,
+                        ty: arg,
+                        pending: 0,
+                        break_time: 0,
+                        downgrade_time: 0,
+                        pid: tgid(),
+                        seq: SEQ.fetch_add(1, Ordering::Relaxed),
+                    });
+                }
+            }
+            Ok(())
+        })();
+        tidy(&mut l, node);
+        r
+    })();
+    finish(gone);
+    r?;
+    if arg != F_UNLCK {
+        // lease_setup: the setter owns the file unless someone does.
+        crate::fasync::own_default(f);
+    }
+    Ok(0)
+}
+
+/// F_GETLEASE: the lease of `f` (what it is becoming, while broken).
+pub fn getlease(f: &File) -> u64 {
+    let node = node_key(f);
+    let me = file_key(f);
+    let mut gone = Gone::new();
+    let t = {
+        let mut l = LOCKS.lock();
+        let t = l.get_mut(&node).and_then(|i| {
+            time_out(i, &mut gone);
+            i.leases.iter().find(|x| x.file == me).map(Lease::target)
+        });
+        tidy(&mut l, node);
+        t
+    };
+    finish(gone);
+    t.unwrap_or(F_UNLCK) as u64
+}
+
+/// leases_conflict: a breaker (writer or reader) against a lease.
+fn lease_conflicts(x: &Lease, want_write: bool) -> bool {
+    want_write || x.ty == F_WRLCK
+}
+
+/// break_lease: an open with `flags` (or a truncate, O_WRONLY) of `node`
+/// breaks the leases it conflicts with, signalling their holders, then
+/// waits until they are gone or downgraded (EWOULDBLOCK if O_NONBLOCK).
+pub fn break_lease(node: &Arc<dyn crate::fs::Node>, flags: u32) -> KResult<()> {
+    let key = Arc::as_ptr(node) as *const u8 as usize;
+    let want_write = flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY;
+    let mut gone = Gone::new();
+    let mut signals = Vec::new();
+    let any = {
+        let mut l = LOCKS.lock();
+        let Some(i) = l.get_mut(&key) else {
+            return Ok(());
+        };
+        if i.leases.is_empty() {
+            return Ok(());
+        }
+        time_out(i, &mut gone);
+        let secs = LEASE_BREAK_TIME.load(Ordering::Relaxed);
+        let deadline = now() + secs.saturating_mul(1_000_000_000);
+        for x in i.leases.iter_mut() {
+            if !lease_conflicts(x, want_write) {
+                continue;
+            }
+            if want_write {
+                if x.pending & UNLOCK_PENDING != 0 {
+                    continue;
+                }
+                x.pending |= UNLOCK_PENDING;
+                x.break_time = deadline;
+            } else {
+                if x.pending != 0 {
+                    continue;
+                }
+                x.pending |= DOWNGRADE_PENDING;
+                x.downgrade_time = deadline;
+            }
+            signals.push((x.fref.clone(), x.fd));
+        }
+        let any = i.leases.iter().any(|x| lease_conflicts(x, want_write));
+        tidy(&mut l, key);
+        any
+    };
+    finish(gone);
+    // lease_break_callback: kill_fasync(SIGIO, POLL_MSG).
+    for (f, fd) in signals {
+        if let Some(f) = f.upgrade() {
+            crate::fasync::send_sigio(&f, fd, crate::fasync::POLL_MSG);
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    if flags & crate::fd::O_NONBLOCK != 0 {
+        return Err(EAGAIN);
+    }
+    loop {
+        // Wait for a change, or until the first lease's break time (a
+        // tick at a time when it has none, as Linux).
+        let mut gone = Gone::new();
+        let wake_at = {
+            let mut l = LOCKS.lock();
+            let Some(i) = l.get_mut(&key) else {
+                return Ok(());
+            };
+            time_out(i, &mut gone);
+            let conflict = i.leases.iter().any(|x| lease_conflicts(x, want_write));
+            let first = i.leases.first().map_or(0, |x| x.break_time);
+            tidy(&mut l, key);
+            conflict.then_some(first.max(now() + 10_000_000))
+        };
+        finish(gone);
+        let Some(wake_at) = wake_at else {
+            return Ok(());
+        };
+        let r = wait_event(&[&WAIT], Some(wake_at), true, || {
+            let l = LOCKS.lock();
+            let conflict = l
+                .get(&key)
+                .is_some_and(|i| i.leases.iter().any(|x| lease_conflicts(x, want_write)));
+            (!conflict).then_some(())
+        });
+        match r {
+            Ok(()) => return Ok(()),
+            Err(crate::task::wait::WaitError::Interrupted) => return Err(ERESTARTSYS),
+            Err(_) => {}
+        }
     }
 }
 
@@ -496,6 +826,28 @@ fn status(x: &Lock, dev: u64, ino: u64, pid: i32) -> String {
     )
 }
 
+/// lock_get_status for a lease: "LEASE  ACTIVE    READ pid dev:ino 0 EOF".
+fn lease_status(x: &Lease, dev: u64, ino: u64) -> String {
+    let st = if x.pending != 0 {
+        "BREAKING  "
+    } else {
+        "ACTIVE    "
+    };
+    let ty = match x.target() {
+        F_WRLCK => "WRITE",
+        F_RDLCK => "READ",
+        _ => "UNLCK",
+    };
+    format!(
+        "LEASE  {}{} {} {}:{} 0 EOF\n",
+        st,
+        ty,
+        crate::pidns::vnr(x.pid),
+        dev_str(dev),
+        ino
+    )
+}
+
 /// The pid shown for a lock in the reader's PID namespace (OFD: -1; 0:
 /// not visible there).
 fn shown_pid(x: &Lock) -> i32 {
@@ -511,27 +863,39 @@ fn shown_pid(x: &Lock) -> i32 {
 pub fn proc_locks() -> String {
     let l = LOCKS.lock();
     let bl = BLOCKED.lock();
-    let mut all: Vec<(&Lock, u64, u64)> = l
-        .values()
-        .flat_map(|i| {
-            i.flock
-                .iter()
-                .chain(i.posix.iter())
-                .map(move |x| (x, i.dev, i.ino))
-        })
-        .collect();
-    all.sort_by_key(|(x, _, _)| core::cmp::Reverse(x.seq));
+    // (creation order, the lock or lease, dev, ino); newest first.
+    let mut all: Vec<(u64, Result<&Lock, &Lease>, u64, u64)> = Vec::new();
+    for i in l.values() {
+        for x in i.flock.iter().chain(i.posix.iter()) {
+            all.push((x.seq, Ok(x), i.dev, i.ino));
+        }
+        for x in &i.leases {
+            all.push((x.seq, Err(x), i.dev, i.ino));
+        }
+    }
+    all.sort_by_key(|r| core::cmp::Reverse(r.0));
     let mut s = String::new();
     let mut id = 0;
-    for (x, dev, ino) in all {
-        let pid = shown_pid(x);
-        if pid == 0 {
-            continue;
-        }
-        id += 1;
-        s += &format!("{}: {}", id, status(x, dev, ino, pid));
-        for b in bl.values().filter(|b| b.blocker.seq == x.seq) {
-            s += &format!("{}: -> {}", id, status(&b.req, dev, ino, shown_pid(&b.req)));
+    for (_, x, dev, ino) in all {
+        match x {
+            Ok(x) => {
+                let pid = shown_pid(x);
+                if pid == 0 {
+                    continue;
+                }
+                id += 1;
+                s += &format!("{}: {}", id, status(x, dev, ino, pid));
+                for b in bl.values().filter(|b| b.blocker.seq == x.seq) {
+                    s += &format!("{}: -> {}", id, status(&b.req, dev, ino, shown_pid(&b.req)));
+                }
+            }
+            Err(x) => {
+                if crate::pidns::vnr(x.pid) == 0 {
+                    continue;
+                }
+                id += 1;
+                s += &format!("{}: {}", id, lease_status(x, dev, ino));
+            }
         }
     }
     s
@@ -553,6 +917,10 @@ pub fn fdinfo(f: &File, table: usize) -> String {
         }
         id += 1;
         s += &format!("lock:\t{}: {}", id, status(x, i.dev, i.ino, shown_pid(x)));
+    }
+    for x in i.leases.iter().filter(|x| x.file == me) {
+        id += 1;
+        s += &format!("lock:\t{}: {}", id, lease_status(x, i.dev, i.ino));
     }
     s
 }

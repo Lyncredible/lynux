@@ -77,7 +77,7 @@ impl Drop for File {
 impl File {
     pub fn new(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
         crate::fs::path::mnt_ref_hold(&path);
-        Arc::new(File {
+        let f = Arc::new(File {
             node,
             pos: SpinLock::new(0),
             flags: AtomicU32::new(flags & !O_CLOEXEC),
@@ -88,11 +88,13 @@ impl File {
             fown: SpinLock::new(crate::fasync::Fown::default()),
             created: core::sync::atomic::AtomicBool::new(false),
             nonotify: false,
-        })
+        });
+        crate::fs::locks::file_opened(&f);
+        f
     }
     pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
         crate::fs::path::mnt_ref_hold(&path);
-        Arc::new(File {
+        let f = Arc::new(File {
             node,
             pos: SpinLock::new(0),
             flags: AtomicU32::new(flags & !O_CLOEXEC),
@@ -103,7 +105,9 @@ impl File {
             fown: SpinLock::new(crate::fasync::Fown::default()),
             created: core::sync::atomic::AtomicBool::new(false),
             nonotify: true,
-        })
+        });
+        crate::fs::locks::file_opened(&f);
+        f
     }
     pub fn flags(&self) -> u32 {
         self.flags.load(Ordering::Relaxed)
