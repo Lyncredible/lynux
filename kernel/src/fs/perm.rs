@@ -134,6 +134,22 @@ fn overridden(kind: Kind, mode: u32, mask: u32, caps: u64) -> bool {
 
 /// `mask` (MAY_*) access to `n` as `uid`/`gid` with capabilities `caps`.
 pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResult<()> {
+    if n.sysctl_perm() {
+        let m = n.stat().mode;
+        let bits = if uid == 0 {
+            m >> 6
+        } else if member(0, gid) {
+            m >> 3
+        } else {
+            m
+        };
+        let mask = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
+        return if bits & mask == mask {
+            Ok(())
+        } else {
+            Err(EACCES)
+        };
+    }
     let kind = n.kind();
     let init = in_init_ns();
     if init && has(caps, CAP_DAC_OVERRIDE) && (mask & MAY_EXEC == 0 || kind == Kind::Dir) {

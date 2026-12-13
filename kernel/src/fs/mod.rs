@@ -22,6 +22,16 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const S_IFMT: u32 = 0o170000;
+
+pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+
+pub const F_SEAL_SEAL: u32 = 0x01;
+pub const F_SEAL_SHRINK: u32 = 0x02;
+pub const F_SEAL_GROW: u32 = 0x04;
+pub const F_SEAL_WRITE: u32 = 0x08;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+pub const F_SEAL_EXEC: u32 = 0x20;
 pub const S_IFSOCK: u32 = 0o140000;
 pub const S_IFLNK: u32 = 0o120000;
 pub const S_IFREG: u32 = 0o100000;
@@ -189,6 +199,23 @@ pub trait Node: Send + Sync {
     fn truncate(&self, len: u64) -> KResult<()> {
         Err(EINVAL)
     }
+    /// fallocate(2) on a regular file, `mode` already validated (FALLOC_FL_*).
+    /// Default: allocate only, growing the size unless KEEP_SIZE.
+    fn fallocate(&self, mode: u32, off: u64, len: u64) -> KResult<()> {
+        if mode & !FALLOC_FL_KEEP_SIZE != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let end = off + len;
+        if mode & FALLOC_FL_KEEP_SIZE == 0 && end > self.stat().size {
+            self.truncate(end)?;
+        }
+        Ok(())
+    }
+    /// File seals (memfd, shmem: F_ADD_SEALS/F_GET_SEALS); None where
+    /// the filesystem has none (EINVAL).
+    fn seals(&self) -> Option<&core::sync::atomic::AtomicU32> {
+        None
+    }
     /// A writable MAP_SHARED mapping of this file was created: its cached
     /// pages may change behind the filesystem's back.
     fn map_shared_writable(&self) {}
@@ -330,6 +357,11 @@ pub trait Node: Send + Sync {
     }
     /// The calling process may access this node regardless of its mode.
     fn own_access(&self) -> bool {
+        false
+    }
+    /// A sysctl: access follows its mode bits alone, root by the owner's
+    /// (Linux's test_perm; no DAC override).
+    fn sysctl_perm(&self) -> bool {
         false
     }
     /// POSIX ACLs (system.posix_acl_*) are supported and enforced.

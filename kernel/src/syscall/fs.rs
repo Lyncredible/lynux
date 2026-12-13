@@ -1338,15 +1338,44 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     Ok(0)
 }
 
+/// fallocate(2) with vfs_fallocate's checks, in its order; the filesystem
+/// decides which modes it supports.
 pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
+    const PUNCH: u32 = 0x02;
+    const COLLAPSE: u32 = 0x08;
+    const ZERO: u32 = 0x10;
+    const INSERT: u32 = 0x20;
+    const UNSHARE: u32 = 0x40;
+    const WRITE_ZEROES: u32 = 0x80;
+    const MODES: u32 = PUNCH | COLLAPSE | ZERO | INSERT | UNSHARE | WRITE_ZEROES;
     let f = file(fd)?;
-    if mode != 0 {
+    let mode = mode as u32;
+    let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
+    if off < 0 || len <= 0 {
+        return Err(EINVAL);
+    }
+    if mode & !(MODES | FALLOC_FL_KEEP_SIZE) != 0 {
         return Err(EOPNOTSUPP);
     }
-    let end = (off + len) as u64;
-    if end > f.node.stat().size {
-        f.node.truncate(end)?;
+    match mode & MODES {
+        0 | UNSHARE | ZERO => {}
+        PUNCH if keep => {}
+        COLLAPSE | INSERT | WRITE_ZEROES if !keep => {}
+        _ => return Err(EOPNOTSUPP),
     }
+    if !f.writable() {
+        return Err(EBADF);
+    }
+    match f.node.kind() {
+        Kind::Fifo => return Err(ESPIPE),
+        Kind::Dir => return Err(EISDIR),
+        Kind::File | Kind::BlockDev => {}
+        _ => return Err(ENODEV),
+    }
+    if off.checked_add(len).is_none() {
+        return Err(EFBIG);
+    }
+    f.node.fallocate(mode, off as u64, len as u64)?;
     Ok(0)
 }
 
@@ -1492,8 +1521,17 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
                 Ok(end.size())
             }
         }
-        1033 | 1034 => Ok(0), // F_ADD_SEALS / F_GET_SEALS
-        8..=11 => Ok(0),      // F_SETOWN etc.
+        // F_ADD_SEALS / F_GET_SEALS
+        1033 => {
+            let f = files.lock().get(fd)?;
+            add_seals(&f, arg as u32)
+        }
+        1034 => {
+            let f = files.lock().get(fd)?;
+            let s = f.node.seals().ok_or(EINVAL)?;
+            Ok(s.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        }
+        8..=11 => Ok(0), // F_SETOWN etc.
         _ => Err(EINVAL),
     }
 }
@@ -1974,12 +2012,91 @@ pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> KResult<u64> {
     Ok(0)
 }
 
+/// F_ADD_SEALS (memfd_add_seals): needs a writable descriptor; a write
+/// seal waits for no shared mapping that may write (EBUSY here); EXEC on
+/// an executable file implies the write seals.
+fn add_seals(f: &File, seals: u32) -> KResult<u64> {
+    const ALL: u32 = F_SEAL_SEAL
+        | F_SEAL_SHRINK
+        | F_SEAL_GROW
+        | F_SEAL_WRITE
+        | F_SEAL_FUTURE_WRITE
+        | F_SEAL_EXEC;
+    if !f.writable() {
+        return Err(EPERM);
+    }
+    if seals & !ALL != 0 {
+        return Err(EINVAL);
+    }
+    let cur = f.node.seals().ok_or(EINVAL)?;
+    let old = cur.load(core::sync::atomic::Ordering::Relaxed);
+    if old & F_SEAL_SEAL != 0 {
+        return Err(EPERM);
+    }
+    let mut seals = seals;
+    if seals & F_SEAL_WRITE != 0
+        && old & F_SEAL_WRITE == 0
+        && crate::mm::vm::mapped_maywrite(&f.node)
+    {
+        return Err(EBUSY);
+    }
+    if seals & F_SEAL_EXEC != 0 && f.node.stat().mode & 0o111 != 0 {
+        seals |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    }
+    cur.fetch_or(seals, core::sync::atomic::Ordering::Relaxed);
+    Ok(0)
+}
+
+/// vm.memfd_noexec: 0 memfds default to MFD_EXEC, 1 to MFD_NOEXEC_SEAL,
+/// 2 also refuses MFD_EXEC (EACCES).
+pub static MEMFD_NOEXEC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// memfd_create(2): flags checked as Linux's sanitize_flags, then the name
+/// (EINVAL past 249 bytes). Mode 0777 (0666 with MFD_NOEXEC_SEAL, which
+/// adds F_SEAL_EXEC); sealable with MFD_ALLOW_SEALING or NOEXEC_SEAL.
 pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
-    let n = uaccess::read_cstr(name, 249)?;
-    let node: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
+    const CLOEXEC: u32 = 0x01;
+    const ALLOW_SEALING: u32 = 0x02;
+    const HUGETLB: u32 = 0x04;
+    const NOEXEC_SEAL: u32 = 0x08;
+    const EXEC: u32 = 0x10;
+    const ALL: u32 = CLOEXEC | ALLOW_SEALING | HUGETLB | NOEXEC_SEAL | EXEC;
+    const HUGE_SIZES: u32 = 0x3f << 26;
+    let mut flags = flags;
+    let allowed = if flags & HUGETLB != 0 {
+        ALL | HUGE_SIZES
+    } else {
+        ALL
+    };
+    if flags & !allowed != 0 || flags & (EXEC | NOEXEC_SEAL) == EXEC | NOEXEC_SEAL {
+        return Err(EINVAL);
+    }
+    let scope = MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed);
+    if flags & (EXEC | NOEXEC_SEAL) == 0 {
+        flags |= if scope >= 1 { NOEXEC_SEAL } else { EXEC };
+    }
+    if scope >= 2 && flags & EXEC != 0 {
+        return Err(EACCES);
+    }
+    let n = match uaccess::read_cstr(name, 250) {
+        Err(ENAMETOOLONG) => return Err(EINVAL),
+        r => r?,
+    };
+    let node = tmpfs::TmpNode::new_anon_file();
+    let (mode, seals) = if flags & NOEXEC_SEAL != 0 {
+        (0o666, F_SEAL_EXEC)
+    } else if flags & ALLOW_SEALING != 0 {
+        (0o777, 0)
+    } else {
+        (0o777, F_SEAL_SEAL)
+    };
+    node.set_mode(mode)?;
+    node.set_seals(seals);
+    let (u, g, _) = perm::fs_ids();
+    node.set_owner(Some(u), Some(g))?;
     install_fd(
         File::new(node, O_RDWR | O_LARGEFILE, alloc::format!("/memfd:{}", n)),
-        flags & 1 != 0,
+        flags & CLOEXEC != 0,
     )
 }
 

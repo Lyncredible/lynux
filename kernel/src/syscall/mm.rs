@@ -36,10 +36,20 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if f.node.as_any().downcast_ref::<SecretMemNode>().is_some() && ty != MAP_SHARED {
                 return Err(EINVAL);
             }
-            if ty == MAP_SHARED && f.writable() {
+            // memfd write seals: no writable shared mapping (EPERM), and
+            // read-only ones can never become writable.
+            let write_sealed = f.node.seals().is_some_and(|s| {
+                s.load(core::sync::atomic::Ordering::Relaxed)
+                    & (crate::fs::F_SEAL_WRITE | crate::fs::F_SEAL_FUTURE_WRITE)
+                    != 0
+            });
+            if ty == MAP_SHARED && write_sealed && prot & PROT_WRITE != 0 {
+                return Err(EPERM);
+            }
+            if ty == MAP_SHARED && f.writable() && !write_sealed {
                 f.node.map_shared_writable();
             }
-            if ty == MAP_SHARED && !f.writable() {
+            if ty == MAP_SHARED && (!f.writable() || write_sealed) {
                 flags |= MAP_NOMAYWRITE;
             }
             (Some(f.node.clone()), f.path.clone())

@@ -71,6 +71,35 @@ pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_TOP: u64 = 0x7fff_f000_0000 - (1 << 30);
 pub const MMAP_BOTTOM: u64 = 0x1_0000;
 
+/// Whether any address space maps `node` shared with write possible
+/// (VM_SHARED and VM_MAYWRITE): F_SEAL_WRITE is then refused (EBUSY).
+pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
+    let key = Arc::as_ptr(node) as *const u8;
+    let mut seen: Vec<*const Mm> = Vec::new();
+    for p in crate::task::all_processes() {
+        let threads: Vec<_> = p.threads.lock().clone();
+        for t in threads {
+            let mm = t.mm();
+            let ptr = Arc::as_ptr(&mm);
+            if seen.contains(&ptr) {
+                continue;
+            }
+            seen.push(ptr);
+            let busy = mm.inner.lock().vmas.values().any(|v| {
+                v.flags & 0xf == MAP_SHARED
+                    && v.vm & VM_NOMAYWRITE == 0
+                    && v.file
+                        .as_ref()
+                        .is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
+            });
+            if busy {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn page_down(x: u64) -> u64 {
     x & !(PAGE - 1)
 }
