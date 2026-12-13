@@ -218,6 +218,7 @@ pub fn start(cmdline: &str) {
         clear_child_tid: 0,
         robust_list: 0,
         fs_base: 0,
+        segs: Default::default(),
         gs_base: 0,
         altstack: Default::default(),
         comm: {

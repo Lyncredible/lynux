@@ -226,6 +226,14 @@ fn do_clone(
             fs_base
         },
         gs_base,
+        // copy_thread: the live selectors; CLONE_SETTLS nulls fs.
+        segs: {
+            let mut s = crate::arch::gdt::save_segs();
+            if flags & CLONE_SETTLS != 0 {
+                s.fs = 0;
+            }
+            s
+        },
         altstack: if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 {
             Default::default()
         } else {
@@ -442,6 +450,7 @@ fn exec_commit(
         i.mm = img.mm.clone();
         i.fs_base = 0;
         i.gs_base = 0;
+        i.segs = Default::default();
         i.altstack = Default::default();
         i.clear_child_tid = 0;
         i.robust_list = 0;
@@ -459,7 +468,10 @@ fn exec_commit(
         (old, closed)
     };
     drop(old_files);
+    // start_thread: null user segments, zero bases.
+    crate::arch::gdt::clear_segs(crate::arch::gdt::save_segs());
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
+    crate::arch::msr::wrmsr(crate::arch::msr::KERNEL_GS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
     crate::perf::exec(me);

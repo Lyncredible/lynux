@@ -9,7 +9,7 @@ pub mod signal;
 pub mod switch;
 pub mod wait;
 
-use crate::arch::{TrapFrame, gdt, msr};
+use crate::arch::{TrapFrame, gdt};
 use crate::fd::FdTable;
 use crate::fs::path::Base;
 use crate::mm::vm::Mm;
@@ -66,6 +66,8 @@ pub struct TaskInner {
     pub robust_list: u64,
     pub fs_base: u64,
     pub gs_base: u64,
+    /// User ds/es/fs/gs selectors, saved when switched out.
+    pub segs: gdt::Segs,
     pub altstack: signal::AltStack,
     pub comm: String,
     /// Details of a pending synchronous fault signal (si_code, si_addr).
@@ -582,6 +584,7 @@ fn make_idle() {
         robust_list: 0,
         fs_base: 0,
         gs_base: 0,
+        segs: Default::default(),
         altstack: Default::default(),
         comm: "idle".into(),
         fault: None,
@@ -758,19 +761,21 @@ pub fn schedule() {
         ptrace::switch_debugregs(&prev, &next);
         cpu.kstack_top.set(next.kstack_top());
         gdt::set_kernel_stack(next.kstack_top());
-        let (nmm, fs_base, gs_base, nocpuid) = {
+        let psegs = gdt::save_segs();
+        prev.inner.lock().segs = psegs;
+        let (nmm, fs_base, gs_base, nsegs, nocpuid) = {
             let i = next.inner.lock();
             gdt::set_io_bitmap(i.io.active.as_ref());
-            (i.mm.clone(), i.fs_base, i.gs_base, i.arch.nocpuid)
+            (i.mm.clone(), i.fs_base, i.gs_base, i.segs, i.arch.nocpuid)
         };
         // The CPU's CPUID-faulting bit follows the running task.
         if nocpuid != prev.inner.lock().arch.nocpuid {
             crate::arch::set_cpuid_fault(nocpuid);
         }
+        // The LDT first: the selectors may refer to it.
         crate::mm::vm::activate(&nmm);
         drop(nmm);
-        msr::wrmsr(msr::FS_BASE, fs_base);
-        msr::wrmsr(msr::KERNEL_GS_BASE, gs_base);
+        gdt::load_segs(psegs, nsegs, fs_base, gs_base);
         let prev_rsp = prev.ctx_rsp.get();
         let next_rsp = *next.ctx_rsp.get();
         // Transfer the current reference; the old one is released on the
