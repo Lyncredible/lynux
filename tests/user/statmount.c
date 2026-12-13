@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/mount.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,24 +14,86 @@
 #define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s errno=%d\n", __LINE__, #c, errno); exit(1); } } while (0)
 #define ERR(c, e) CHECK((c) == -1 && errno == (e))
 
+// Self-contained UAPI definitions so the test builds on older distro headers too.
+#define T_MNT_ID_REQ_SIZE_VER0 24
+#define T_LSMT_ROOT (~0ULL)
+#define T_LISTMOUNT_REVERSE 1U
+
+#define T_STATMOUNT_SB_BASIC       0x0001ULL
+#define T_STATMOUNT_MNT_BASIC      0x0002ULL
+#define T_STATMOUNT_MNT_ROOT       0x0008ULL
+#define T_STATMOUNT_MNT_POINT      0x0010ULL
+#define T_STATMOUNT_FS_TYPE        0x0020ULL
+#define T_STATMOUNT_MNT_NS_ID      0x0040ULL
+#define T_STATMOUNT_SB_SOURCE      0x0200ULL
+#define T_STATMOUNT_SUPPORTED_MASK 0x1000ULL
+
+#define T_MOUNT_ATTR_RDONLY 0x0001ULL
+#define T_MOUNT_ATTR_NOSUID 0x0002ULL
+
+struct t_mnt_id_req {
+    uint32_t size;
+    uint32_t mnt_fd;
+    uint64_t mnt_id;
+    uint64_t param;
+    uint64_t mnt_ns_id;
+};
+
+struct t_statmount {
+    uint32_t size;
+    uint32_t mnt_opts;
+    uint64_t mask;
+    uint32_t sb_dev_major;
+    uint32_t sb_dev_minor;
+    uint64_t sb_magic;
+    uint32_t sb_flags;
+    uint32_t fs_type;
+    uint64_t mnt_id;
+    uint64_t mnt_parent_id;
+    uint32_t mnt_id_old;
+    uint32_t mnt_parent_id_old;
+    uint64_t mnt_attr;
+    uint64_t mnt_propagation;
+    uint64_t mnt_peer_group;
+    uint64_t mnt_master;
+    uint64_t propagate_from;
+    uint32_t mnt_root;
+    uint32_t mnt_point;
+    uint64_t mnt_ns_id;
+    uint32_t fs_subtype;
+    uint32_t sb_source;
+    uint32_t opt_num;
+    uint32_t opt_array;
+    uint32_t opt_sec_num;
+    uint32_t opt_sec_array;
+    uint64_t supported_mask;
+    uint32_t mnt_uidmap_num;
+    uint32_t mnt_uidmap;
+    uint32_t mnt_gidmap_num;
+    uint32_t mnt_gidmap;
+    uint64_t __spare2[43];
+    char str[];
+};
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
+    CHECK(sizeof(struct t_statmount) == 512);
 
     mkdir("/mnt", 0755);
     CHECK(mount("my_tmp", "/mnt", "tmpfs", MS_RDONLY | MS_NOSUID, 0) == 0);
 
     // listmount from LSMT_ROOT: forward, reverse and pagination.
-    struct mnt_id_req req;
+    struct t_mnt_id_req req;
     memset(&req, 0, sizeof req);
-    req.size = MNT_ID_REQ_SIZE_VER0;
-    req.mnt_id = LSMT_ROOT;
+    req.size = T_MNT_ID_REQ_SIZE_VER0;
+    req.mnt_id = T_LSMT_ROOT;
     uint64_t ids[64] = {0};
     long n = syscall(458, &req, ids, 64, 0);
     CHECK(n >= 2);
 
     uint64_t rids[64] = {0};
-    long rn = syscall(458, &req, rids, 64, LISTMOUNT_REVERSE);
+    long rn = syscall(458, &req, rids, 64, T_LISTMOUNT_REVERSE);
     CHECK(rn == n && rids[0] == ids[n - 1] && rids[n - 1] == ids[0]);
 
     // Pagination with param = ids[0].
@@ -47,19 +108,19 @@ int main(void) {
     int found_mnt = 0, found_root = 0;
     for (long i = 0; i < n; i++) {
         memset(&req, 0, sizeof req);
-        req.size = MNT_ID_REQ_SIZE_VER0;
+        req.size = T_MNT_ID_REQ_SIZE_VER0;
         req.mnt_id = ids[i];
-        req.param = STATMOUNT_SB_BASIC | STATMOUNT_MNT_BASIC | STATMOUNT_MNT_ROOT |
-                    STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE | STATMOUNT_MNT_NS_ID |
-                    STATMOUNT_SB_SOURCE | STATMOUNT_SUPPORTED_MASK;
+        req.param = T_STATMOUNT_SB_BASIC | T_STATMOUNT_MNT_BASIC | T_STATMOUNT_MNT_ROOT |
+                    T_STATMOUNT_MNT_POINT | T_STATMOUNT_FS_TYPE | T_STATMOUNT_MNT_NS_ID |
+                    T_STATMOUNT_SB_SOURCE | T_STATMOUNT_SUPPORTED_MASK;
         memset(buf, 0, sizeof buf);
         CHECK(syscall(457, &req, buf, sizeof buf, 0) == 0);
-        struct statmount *sm = (struct statmount *)buf;
+        struct t_statmount *sm = (struct t_statmount *)buf;
         CHECK(sm->size >= sizeof(*sm));
-        CHECK((sm->mask & STATMOUNT_MNT_BASIC) && sm->mnt_id == ids[i]);
-        CHECK((sm->mask & STATMOUNT_MNT_POINT) && (sm->mask & STATMOUNT_FS_TYPE));
-        CHECK((sm->mask & STATMOUNT_MNT_NS_ID) && sm->mnt_ns_id != 0);
-        CHECK((sm->mask & STATMOUNT_SUPPORTED_MASK) && (sm->supported_mask & STATMOUNT_MNT_BASIC));
+        CHECK((sm->mask & T_STATMOUNT_MNT_BASIC) && sm->mnt_id == ids[i]);
+        CHECK((sm->mask & T_STATMOUNT_MNT_POINT) && (sm->mask & T_STATMOUNT_FS_TYPE));
+        CHECK((sm->mask & T_STATMOUNT_MNT_NS_ID) && sm->mnt_ns_id != 0);
+        CHECK((sm->mask & T_STATMOUNT_SUPPORTED_MASK) && (sm->supported_mask & T_STATMOUNT_MNT_BASIC));
         const char *pt = sm->str + sm->mnt_point;
         const char *ty = sm->str + sm->fs_type;
         if (strcmp(pt, "/") == 0) {
@@ -69,10 +130,10 @@ int main(void) {
         if (strcmp(pt, "/mnt") == 0) {
             found_mnt = 1;
             CHECK(strcmp(ty, "tmpfs") == 0);
-            CHECK((sm->mask & STATMOUNT_SB_BASIC) && sm->sb_magic == 0x01021994ULL);
-            CHECK((sm->mnt_attr & (MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID)) ==
-                  (MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID));
-            if (sm->mask & STATMOUNT_SB_SOURCE)
+            CHECK((sm->mask & T_STATMOUNT_SB_BASIC) && sm->sb_magic == 0x01021994ULL);
+            CHECK((sm->mnt_attr & (T_MOUNT_ATTR_RDONLY | T_MOUNT_ATTR_NOSUID)) ==
+                  (T_MOUNT_ATTR_RDONLY | T_MOUNT_ATTR_NOSUID));
+            if (sm->mask & T_STATMOUNT_SB_SOURCE)
                 CHECK(strcmp(sm->str + sm->sb_source, "my_tmp") == 0);
         }
     }
@@ -82,14 +143,14 @@ int main(void) {
     memset(&req, 0, sizeof req);
     req.size = 16;
     ERR(syscall(458, &req, ids, 64, 0), EINVAL);
-    req.size = MNT_ID_REQ_SIZE_VER0;
-    req.mnt_id = LSMT_ROOT;
+    req.size = T_MNT_ID_REQ_SIZE_VER0;
+    req.mnt_id = T_LSMT_ROOT;
     ERR(syscall(458, &req, ids, 64, 2), EINVAL);
     req.mnt_id = 99999999;
     ERR(syscall(458, &req, ids, 64, 0), EINVAL);
 
     req.mnt_id = ids[0];
-    req.param = STATMOUNT_MNT_POINT;
+    req.param = T_STATMOUNT_MNT_POINT;
     ERR(syscall(457, &req, buf, 16, 0), EOVERFLOW);
     ERR(syscall(457, &req, buf, sizeof buf, 4), EINVAL);
     req.mnt_id = 99999999;
