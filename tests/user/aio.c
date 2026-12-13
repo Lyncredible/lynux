@@ -204,7 +204,7 @@ int main(void) {
     ERR(syscall(SYS_io_cancel, 0x1234, &cb, &ev[0]), EINVAL);
     ERR(syscall(SYS_io_cancel, ctx, (void *)8, &ev[0]), EFAULT);
     ERR(syscall(SYS_io_cancel, ctx, &cb, &ev[0]), EINPROGRESS);
-    CHECK(syscall(SYS_io_getevents, ctx, 1, 4, ev, &zero) == 1);
+    CHECK(syscall(SYS_io_getevents, ctx, 1, 4, ev, &ts) == 1);
     CHECK(ev[0].data == 0x55 && ev[0].res == 0);
     ERR(syscall(SYS_io_cancel, ctx, &cb, &ev[0]), EINVAL);
 
@@ -229,6 +229,59 @@ int main(void) {
     CHECK(syscall(SYS_io_getevents, ctx, 0, -1, ev, &zero) == 0);
     CHECK(syscall(SYS_io_getevents, ctx, 0, 0, ev, &zero) == 0);
     ERR(syscall(SYS_io_getevents, ctx, 0, 1, ev, (void *)8), EFAULT);
+
+    // Negative nr in io_getevents is unbounded and still reaps pending events.
+    memset(&cb, 0, sizeof cb);
+    cb.aio_data = 0x77;
+    cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+    cb.aio_fildes = fd;
+    cb.aio_buf = (uint64_t)"ok";
+    cb.aio_nbytes = 2;
+    cb.aio_offset = 0;
+    CHECK(syscall(SYS_io_submit, ctx, 1, cbs) == 1);
+    CHECK(syscall(SYS_io_getevents, ctx, 0, -1, ev, &zero) == 1);
+    CHECK(ev[0].data == 0x77 && ev[0].res == 2);
+
+    // Filling the ring rejects the next submit with EAGAIN without executing the write.
+    uint32_t cap = ring->nr;
+    CHECK(cap > 8 && cap <= 256);
+    CHECK(pwrite(fd, "OLD", 3, 64) == 3);
+    memset(&cb, 0, sizeof cb);
+    cb.aio_data = 0x88;
+    cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+    cb.aio_fildes = fd;
+    cb.aio_buf = (uint64_t)"X";
+    cb.aio_nbytes = 1;
+    cb.aio_offset = 128;
+    uint32_t submitted = 0;
+    while (submitted < cap) {
+        long r = syscall(SYS_io_submit, ctx, 1, cbs);
+        if (r == -1) {
+            CHECK(errno == EAGAIN);
+            break;
+        }
+        CHECK(r == 1);
+        submitted++;
+    }
+    CHECK(submitted >= 8 && submitted < cap);
+    memset(&cb, 0, sizeof cb);
+    cb.aio_data = 0x99;
+    cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+    cb.aio_fildes = fd;
+    cb.aio_buf = (uint64_t)"NEW";
+    cb.aio_nbytes = 3;
+    cb.aio_offset = 64;
+    ERR(syscall(SYS_io_submit, ctx, 1, cbs), EAGAIN);
+    char check[4] = {0};
+    CHECK(pread(fd, check, 3, 64) == 3 && strcmp(check, "OLD") == 0);
+    struct io_event drain[256];
+    uint32_t drained = 0;
+    while (drained < submitted) {
+        long r = syscall(SYS_io_getevents, ctx, 1, 256, drain, &ts);
+        CHECK(r > 0);
+        drained += (uint32_t)r;
+    }
+    CHECK(drained == submitted);
 
     sigset_t ss;
     sigemptyset(&ss);

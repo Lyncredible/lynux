@@ -31,7 +31,7 @@ const IOCB_CMD_PWRITEV: u16 = 8;
 
 const IOCB_FLAG_RESFD: u32 = 1 << 0;
 
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct IoEvent {
@@ -78,6 +78,7 @@ fn signal_resfd(r: Option<&Arc<dyn Node>>) {
 
 struct AioState {
     dead: bool,
+    in_flight: usize,
     polls: Vec<PendingPoll>,
 }
 
@@ -133,17 +134,25 @@ impl AioCtx {
         true
     }
 
-    fn complete(&self, ev: IoEvent, resfd: Option<Arc<dyn Node>>) -> KResult<()> {
-        let ok = {
-            let st = self.state.lock();
-            self.push_event_locked(&st, ev)
-        };
-        if !ok {
+    /// Reserve one ring slot before executing an I/O request so a full ring
+    /// fails with EAGAIN before side effects occur.
+    fn reserve_slot(&self) -> KResult<()> {
+        let mut st = self.state.lock();
+        if st.dead || self.ring_used(st.polls.len() + st.in_flight) + 1 >= self.cap as usize {
             return Err(EAGAIN);
+        }
+        st.in_flight += 1;
+        Ok(())
+    }
+
+    fn complete_reserved(&self, ev: IoEvent, resfd: Option<Arc<dyn Node>>) {
+        {
+            let mut st = self.state.lock();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            let _ = self.push_event_locked(&st, ev);
         }
         self.wq.wake_all();
         signal_resfd(resfd.as_ref());
-        Ok(())
     }
 
     /// Re-poll any pending IOCB_CMD_POLL requests and complete ready ones.
@@ -243,6 +252,7 @@ pub fn sys_io_setup(nr_events: u32, ctx_idp: u64) -> KResult<u64> {
         wq: WaitQueue::new(),
         state: SpinLock::new(AioState {
             dead: false,
+            in_flight: 0,
             polls: Vec::new(),
         }),
     });
@@ -330,11 +340,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
             if cb.rw_flags & !0x1f != 0 {
                 return Err(EOPNOTSUPP);
             }
+            ctx.reserve_slot()?;
             let res = match sys_pread(cb.fildes, cb.buf, cb.nbytes, cb.offset) {
                 Ok(n) => n as i64,
                 Err(e) => -(e.0 as i64),
             };
-            ctx.complete(
+            ctx.complete_reserved(
                 IoEvent {
                     data: cb.data,
                     obj: cb_ptr,
@@ -342,7 +353,8 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     res2: 0,
                 },
                 resfd,
-            )
+            );
+            Ok(())
         }
         IOCB_CMD_PWRITE => {
             if !f.writable() {
@@ -354,11 +366,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
             if cb.rw_flags & !0x1f != 0 {
                 return Err(EOPNOTSUPP);
             }
+            ctx.reserve_slot()?;
             let res = match sys_pwrite(cb.fildes, cb.buf, cb.nbytes, cb.offset) {
                 Ok(n) => n as i64,
                 Err(e) => -(e.0 as i64),
             };
-            ctx.complete(
+            ctx.complete_reserved(
                 IoEvent {
                     data: cb.data,
                     obj: cb_ptr,
@@ -366,7 +379,8 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     res2: 0,
                 },
                 resfd,
-            )
+            );
+            Ok(())
         }
         IOCB_CMD_PREADV => {
             if !f.readable() {
@@ -375,11 +389,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
             if cb.offset < 0 {
                 return Err(EINVAL);
             }
+            ctx.reserve_slot()?;
             let res = match sys_preadv2(cb.fildes, cb.buf, cb.nbytes, cb.offset, cb.rw_flags) {
                 Ok(n) => n as i64,
                 Err(e) => -(e.0 as i64),
             };
-            ctx.complete(
+            ctx.complete_reserved(
                 IoEvent {
                     data: cb.data,
                     obj: cb_ptr,
@@ -387,7 +402,8 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     res2: 0,
                 },
                 resfd,
-            )
+            );
+            Ok(())
         }
         IOCB_CMD_PWRITEV => {
             if !f.writable() {
@@ -396,11 +412,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
             if cb.offset < 0 {
                 return Err(EINVAL);
             }
+            ctx.reserve_slot()?;
             let res = match sys_pwritev2(cb.fildes, cb.buf, cb.nbytes, cb.offset, cb.rw_flags) {
                 Ok(n) => n as i64,
                 Err(e) => -(e.0 as i64),
             };
-            ctx.complete(
+            ctx.complete_reserved(
                 IoEvent {
                     data: cb.data,
                     obj: cb_ptr,
@@ -408,14 +425,16 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     res2: 0,
                 },
                 resfd,
-            )
+            );
+            Ok(())
         }
         IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
+            ctx.reserve_slot()?;
             let res = match sys_fsync(cb.fildes) {
                 Ok(_) => 0,
                 Err(e) => -(e.0 as i64),
             };
-            ctx.complete(
+            ctx.complete_reserved(
                 IoEvent {
                     data: cb.data,
                     obj: cb_ptr,
@@ -423,16 +442,18 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     res2: 0,
                 },
                 resfd,
-            )
+            );
+            Ok(())
         }
         IOCB_CMD_POLL => {
             if cb.nbytes != 0 || cb.offset != 0 || cb.buf > u32::MAX as u64 {
                 return Err(EINVAL);
             }
+            ctx.reserve_slot()?;
             let mask = cb.buf as u16;
             let rev = f.node.poll() & (mask | POLLERR | POLLHUP | POLLNVAL);
             if rev != 0 {
-                return ctx.complete(
+                ctx.complete_reserved(
                     IoEvent {
                         data: cb.data,
                         obj: cb_ptr,
@@ -441,10 +462,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                     },
                     resfd,
                 );
+                return Ok(());
             }
             let mut st = ctx.state.lock();
-            if st.dead || ctx.ring_used(st.polls.len()) + 1 >= ctx.cap as usize {
-                return Err(EAGAIN);
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.dead {
+                return Err(EINVAL);
             }
             st.polls.push(PendingPoll {
                 obj: cb_ptr,
@@ -531,11 +554,11 @@ fn do_getevents(ctx_id: u64, min_nr: i64, nr: i64, events: u64, timeout: u64) ->
             )
         }
     };
-    if nr <= 0 {
+    if nr == 0 {
         return Ok(0);
     }
     let want_min = min_nr as usize;
-    let want_max = nr as usize;
+    let want_max = if nr < 0 { usize::MAX } else { nr as usize };
     let mut got = Vec::new();
 
     let wait_res = wait_event(&[&ctx.wq, &POLL_WAIT], deadline, true, || {
