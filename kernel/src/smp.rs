@@ -48,6 +48,8 @@ pub struct PerCpu {
     pub mm: Cell<*const crate::mm::vm::Mm>,
     pub sched: UnsafeCell<CpuSched>,
     pub tss: UnsafeCell<Tss>,
+    /// The I/O bitmap in the TSS (gdt::set_io_bitmap).
+    pub io_bitmap: UnsafeCell<Option<alloc::sync::Arc<crate::arch::gdt::IoBitmap>>>,
     pub gdt: UnsafeCell<[u64; 10]>,
 }
 
@@ -76,6 +78,7 @@ impl PerCpu {
                 requeue: false,
             }),
             tss: UnsafeCell::new(Tss::new()),
+            io_bitmap: UnsafeCell::new(None),
             gdt: UnsafeCell::new(GDT_INIT),
         }
     }

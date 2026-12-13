@@ -279,6 +279,16 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         task::ptrace::debug_trap(tf);
         return true;
     }
+    if tf.vector == 13 && tf.error == 0 && t.inner.lock().io.iopl == 3 {
+        // Linux emulates CLI/STI as no-ops for tasks with iopl(3) instead
+        // of raising EFLAGS.IOPL.
+        if let Ok(b) = uaccess::read::<u8>(tf.rip)
+            && (b == 0xfa || b == 0xfb)
+        {
+            tf.rip = tf.rip.wrapping_add(1);
+            return true;
+        }
+    }
     // si_code and si_addr as Linux reports them.
     const SI_KERNEL: i32 = 0x80;
     let (sig, code, addr) = match tf.vector {
