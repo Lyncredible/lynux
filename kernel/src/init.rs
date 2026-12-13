@@ -241,6 +241,8 @@ pub fn start(cmdline: &str) {
         ..Default::default()
     };
     let t = new_task(tid, p.clone(), inner, &tf, FpuState::new());
+    // Loaded as if exec'ed: not PF_FORKNOEXEC.
+    t.forked.store(false, core::sync::atomic::Ordering::Relaxed);
     p.threads.lock().push(t.clone());
     crate::tty::session_created(&p);
     spawn(t);

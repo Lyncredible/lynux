@@ -149,6 +149,7 @@ fn do_clone(
             me.process.pgid(),
             me.process.sid(),
         );
+        p.parent_tid.store(me.tid, Ordering::Relaxed);
         p.sig.lock().actions = me.process.sig.lock().actions;
         *p.cgroup.lock() = me.process.cgroup.lock().clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
@@ -430,6 +431,7 @@ fn exec_commit(
         i.clear_child_tid = 0;
         i.robust_list = 0;
         i.rseq = None;
+        me.forked.store(false, Ordering::Relaxed);
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();

@@ -160,6 +160,8 @@ pub struct Task {
     /// Scheduler statistics (/proc/pid/schedstat): ns on a CPU and waiting
     /// on the run queue, times run; when it last got a CPU or was queued.
     pub sched_stat: SchedStat,
+    /// Created by fork/clone and not yet exec'ed (PF_FORKNOEXEC).
+    pub forked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -311,6 +313,8 @@ pub struct Process {
     pub cmaxrss_kb: AtomicU64,
     /// Monotonic time of creation.
     pub start_ns: u64,
+    /// The parent thread that created it (/proc/PID/task/TID/children).
+    pub parent_tid: AtomicU32,
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
@@ -337,12 +341,19 @@ impl Process {
     pub fn new(pid: u32, parent: Weak<Process>, pgid: u32, sid: u32) -> Arc<Process> {
         let inf = u64::MAX;
         let mut rl = [(inf, inf); 16];
+        // As Linux's init: NPROC and SIGPENDING are half of max_threads
+        // (RAM / 128 KiB: a 16 KiB stack per 8).
+        let max_threads = (crate::mm::frame::stats().1 as u64 / 32).clamp(20, 0x3fff_ffff);
+        let tasks = max_threads / 2;
         rl[3] = (8 << 20, inf); // RLIMIT_STACK
         rl[7] = (1024, 4096); // RLIMIT_NOFILE
-        rl[6] = (4096, 4096); // RLIMIT_NPROC
+        rl[6] = (tasks, tasks); // RLIMIT_NPROC
         rl[4] = (0, inf); // RLIMIT_CORE
-        rl[11] = (15_000, 15_000); // RLIMIT_SIGPENDING
+        rl[8] = (8 << 20, 8 << 20); // RLIMIT_MEMLOCK
+        rl[11] = (tasks, tasks); // RLIMIT_SIGPENDING
         rl[12] = (819_200, 819_200); // RLIMIT_MSGQUEUE
+        rl[13] = (0, 0); // RLIMIT_NICE
+        rl[14] = (0, 0); // RLIMIT_RTPRIO
         Arc::new(Process {
             pid,
             parent: SpinLock::new(parent),
@@ -375,6 +386,7 @@ impl Process {
             maxrss_kb: AtomicU64::new(0),
             cmaxrss_kb: AtomicU64::new(0),
             start_ns: crate::arch::time::monotonic_ns(),
+            parent_tid: AtomicU32::new(0),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
             cgroup: SpinLock::new(crate::cgroup::root()),
@@ -506,6 +518,7 @@ pub fn new_task(
         times: acct::Times::default(),
         ctr: acct::Counters::default(),
         sched_stat: SchedStat::default(),
+        forked: AtomicBool::new(true),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

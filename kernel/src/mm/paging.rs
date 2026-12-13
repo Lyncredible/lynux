@@ -153,6 +153,24 @@ pub fn free_root(root: u64) {
 }
 
 /// Number of present user pages.
+/// Page-table pages below the root that map user addresses (VmPTE).
+pub fn count_user_tables(root: u64) -> u64 {
+    fn rec(t: u64, level: u32, entries: usize) -> u64 {
+        let mut n = 0;
+        for i in 0..entries {
+            let e = unsafe { *table(t).add(i) };
+            if e & P != 0 && e & PS == 0 {
+                n += 1;
+                if level > 1 {
+                    n += rec(e & ADDR_MASK, level - 1, 512);
+                }
+            }
+        }
+        n
+    }
+    rec(root, 3, 256)
+}
+
 pub fn count_user_pages(root: u64) -> u64 {
     let mut n = 0;
     for_each_present(root, 0, USER_TOP, &mut |_, _| n += 1);
