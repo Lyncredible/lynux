@@ -988,6 +988,25 @@ impl MmInner {
         Ok(())
     }
 
+    /// Give the page at `addr` a frame of its own holding `data` (the
+    /// vDSO image), whatever the mapping's protection.
+    pub fn install_page(&mut self, addr: u64, data: &[u8]) -> KResult<()> {
+        let v = self.find(addr).ok_or(EFAULT)?.clone();
+        if v.anon == 0 {
+            self.anon_prepare(v.start);
+        }
+        let n = frame::alloc_user().ok_or(ENOMEM)?;
+        crate::oom::charged();
+        let len = data.len().min(PAGE as usize);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), crate::phys_to_virt(n), len) };
+        if !paging::map(self.root, page_down(addr), n, v.pte_flags(false) | SD) {
+            frame::decref(n);
+            return Err(ENOMEM);
+        }
+        paging::invlpg(page_down(addr));
+        Ok(())
+    }
+
     /// Handle a page fault at `addr`. Returns Err(EFAULT) for SIGSEGV.
     pub fn fault(&mut self, addr: u64, write: bool) -> KResult<()> {
         self.fault_as(addr, write, false)
