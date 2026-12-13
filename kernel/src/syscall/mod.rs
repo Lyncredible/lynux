@@ -473,8 +473,12 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
-        // Called directly, there is no interrupted call to restart.
-        219 => Err(EINTR),
+        // Resume a call interrupted with ERESTART_RESTARTBLOCK; called
+        // directly, there is nothing to restart.
+        219 => {
+            let r = crate::task::current().inner.lock().restart.take();
+            r.map_or(Err(EINTR), |f| f())
+        }
         _ => {
             crate::kprintln!(
                 "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",

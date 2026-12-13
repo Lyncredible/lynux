@@ -725,7 +725,9 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 }
             },
             _ => {
-                restart_syscall(tf, act.flags & SA_RESTART != 0);
+                restart_syscall(tf, Some(act.flags & SA_RESTART != 0));
+                // A handler runs: a later restart_syscall(2) has nothing to resume.
+                t.inner.lock().restart = None;
                 if setup_frame(t, tf, sig, timer, fault, &act).is_err() {
                     // As Linux force_sigsegv: killed by SIGSEGV (with core).
                     let core = super::coredump::dump(SIGSEGV, None);
@@ -741,26 +743,40 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         }
     }
     // No handler ran: transparently restart interrupted syscalls.
-    restart_syscall(tf, true);
+    restart_syscall(tf, None);
     let mut i = t.inner.lock();
     if let Some(m) = i.saved_mask.take() {
         i.sigmask = m;
     }
 }
 
-fn restart_syscall(tf: &mut TrapFrame, restart: bool) {
+/// Linux's restart codes. `handler`: whether a handler is about to run,
+/// and if so whether it has SA_RESTART.
+fn restart_syscall(tf: &mut TrapFrame, handler: Option<bool>) {
     if tf.vector != crate::syscall::SYSCALL_VECTOR {
         return;
     }
-    if tf.rax as i64 == -(ERESTARTSYS.0 as i64) {
-        if restart {
-            tf.rax = tf.error; // original syscall number
-            tf.rip -= 2;
-        } else {
-            tf.rax = (-(EINTR.0 as i64)) as u64;
-        }
-        tf.vector = 0; // only once
+    let r = tf.rax as i64;
+    if !(-4095..0).contains(&r) {
+        return;
     }
+    let e = Errno(-r as i32);
+    let restart = match e {
+        ERESTARTSYS => handler != Some(false),
+        ERESTARTNOINTR => true,
+        ERESTARTNOHAND | ERESTART_RESTARTBLOCK => handler.is_none(),
+        _ => return,
+    };
+    if !restart {
+        tf.rax = (-(EINTR.0 as i64)) as u64;
+    } else if e == ERESTART_RESTARTBLOCK {
+        tf.rax = 219; // restart_syscall runs the saved continuation
+        tf.rip -= 2;
+    } else {
+        tf.rax = tf.error; // original syscall number
+        tf.rip -= 2;
+    }
+    tf.vector = 0; // only once
 }
 
 fn stop_process(sig: u32) {
