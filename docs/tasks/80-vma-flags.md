@@ -20,5 +20,5 @@
 
 ## Remaining
 
-- [ ] Coredumps ignore VM_DONTDUMP and coredump_filter.
+- [x] Coredumps skip VM_DONTDUMP (task 28).
 - [ ] No KSM or THP behind `mg`/`hg`.

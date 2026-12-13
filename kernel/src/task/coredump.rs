@@ -209,8 +209,6 @@ enum Fill {
     /// Only the first page (an ELF header).
     Header,
     None,
-    /// To be decided: All if written, else Header (if true) or None.
-    Unless(bool),
 }
 
 struct Seg {
@@ -223,7 +221,7 @@ struct Seg {
 impl Seg {
     fn filesz(&self) -> u64 {
         match self.fill {
-            Fill::None | Fill::Unless(_) => 0,
+            Fill::None => 0,
             Fill::Header => PAGE,
             _ => self.end - self.start,
         }
@@ -307,49 +305,22 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     super::exit::kill_others();
 
     let mm = t.mm();
-    let mut segs: Vec<Seg> = {
+    let filter = t
+        .process
+        .coredump_filter
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let segs: Vec<Seg> = {
         let m = mm.inner.lock();
         m.vmas
             .values()
-            .map(|v| {
-                let fill = if v.prot & PROT_READ == 0 {
-                    Fill::None
-                } else if v.file.is_none() {
-                    Fill::Present
-                } else if v.shared() && v.file.as_ref().is_some_and(|f| f.stat().nlink == 0) {
-                    // Shared anonymous memory (an unlinked backing file:
-                    // MAP_SHARED|MAP_ANONYMOUS, memfd, SysV shm), as Linux's
-                    // vma_dump_size; read through its file.
-                    Fill::All
-                } else if v.shared() {
-                    Fill::None
-                } else if v.prot & PROT_WRITE != 0 {
-                    Fill::All
-                } else {
-                    Fill::Unless(v.offset == 0)
-                };
-                Seg {
-                    start: v.start,
-                    end: v.end,
-                    prot: v.prot,
-                    fill,
-                }
+            .map(|v| Seg {
+                start: v.start,
+                end: v.end,
+                prot: v.prot,
+                fill: dump_fill(v, filter),
             })
             .collect()
     };
-    // A read-only private file mapping written before (RELRO) is dumped
-    // whole, as Linux does one with anonymous pages.
-    for s in segs.iter_mut() {
-        if let Fill::Unless(header) = s.fill {
-            s.fill = if written(&mm, s.start, s.end) {
-                Fill::All
-            } else if header {
-                Fill::Header
-            } else {
-                Fill::None
-            };
-        }
-    }
     let phnum = 1 + segs.len();
     let notes_off = 64 + 56 * phnum as u64;
     let mut off = (notes_off + notes.len() as u64 + PAGE - 1) & !(PAGE - 1);
@@ -440,25 +411,55 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     true
 }
 
-/// Whether a private file mapping has a page of its own (copied on write).
-fn written(mm: &crate::mm::vm::Mm, start: u64, end: u64) -> bool {
-    let mut a = start;
-    while a < end {
-        let (frame, file, idx) = {
-            let m = mm.inner.lock();
-            let Some(v) = m.find(a) else { return false };
-            let idx = (v.offset + (a - v.start)) / PAGE;
-            let frame = crate::mm::paging::translate(m.root, a);
-            (frame, v.file.clone(), idx)
+/// What a mapping contributes, as Linux's vma_dump_size with the
+/// coredump_filter bits (MMF_DUMP_*): anonymous private, anonymous shared,
+/// file private, file shared, ELF headers. A mapping with anonymous memory
+/// of its own (written) counts as anonymous private.
+fn dump_fill(v: &crate::mm::vm::Vma, filter: u32) -> Fill {
+    use crate::mm::vm::{VM_DONTDUMP, VM_SPECIAL};
+    let bit = |b: u32| filter & (1 << b) != 0;
+    if v.vm & VM_SPECIAL != 0 {
+        return if v.prot & PROT_READ != 0 {
+            Fill::Present
+        } else {
+            Fill::None
         };
-        if let (Some(pa), Some(f)) = (frame, file) {
-            if f.get_page(idx) != Ok(pa) {
-                return true;
-            }
-        }
-        a += PAGE;
     }
-    false
+    if v.vm & VM_DONTDUMP != 0 {
+        return Fill::None;
+    }
+    if v.shared() {
+        // Shared anonymous memory is an unlinked file (MAP_SHARED|
+        // MAP_ANONYMOUS, memfd, SysV shm): read through it.
+        let anon = v.file.as_ref().is_some_and(|f| f.stat().nlink == 0);
+        return if bit(if anon { 1 } else { 3 }) {
+            Fill::All
+        } else {
+            Fill::None
+        };
+    }
+    if v.anon != 0 && bit(0) {
+        return if v.file.is_none() {
+            Fill::Present
+        } else {
+            Fill::All
+        };
+    }
+    let Some(f) = &v.file else { return Fill::None };
+    if bit(2) {
+        return Fill::All;
+    }
+    // The first page of an ELF file, to tell what was mapped.
+    if bit(4) && v.offset == 0 && v.prot & PROT_READ != 0 {
+        let elf = f.get_page(0).is_ok_and(|pa| {
+            let p = crate::phys_to_virt(pa) as *const [u8; 4];
+            unsafe { *p == *b"\x7fELF" }
+        });
+        if elf {
+            return Fill::Header;
+        }
+    }
+    Fill::None
 }
 
 /// NT_FILE: the file-backed mappings.
