@@ -207,6 +207,16 @@ pub trait Node: Send + Sync {
     fn statfs(&self) -> Option<StatFs> {
         None
     }
+    /// exportfs encode_fh: the file handle (type, bytes) of this node, None
+    /// when its filesystem has no export operations.
+    fn file_handle(&self) -> Option<(i32, Vec<u8>)> {
+        None
+    }
+    /// exportfs fh_to_dentry on this node's filesystem: the node a handle
+    /// names (ESTALE when it names none).
+    fn decode_handle(&self, ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {
+        Err(ESTALE)
+    }
     /// End position for SEEK_END (block devices: device size, though st_size is 0).
     fn seek_end(&self) -> u64 {
         self.stat().size

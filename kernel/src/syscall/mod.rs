@@ -519,8 +519,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         444 => crate::landlock::sys_create_ruleset(a[0], a[1], a[2] as u32),
         445 => crate::landlock::sys_add_rule(i(a[0]), a[1] as u32, a[2], a[3] as u32),
         446 => crate::landlock::sys_restrict_self(i(a[0]), a[1] as u32),
-        // name_to_handle_at: no filesystem here exports file handles.
-        303 => Err(EOPNOTSUPP),
+        303 => misc::sys_name_to_handle_at(i(a[0]), a[1], a[2], a[3], a[4] as u32),
         136 => misc::sys_ustat(a[0] as u32, a[1]),
         139 => misc::sys_sysfs(i(a[0]), a[1], a[2]),
         448 => misc::sys_process_mrelease(i(a[0]), a[1] as u32),

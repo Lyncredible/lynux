@@ -15,8 +15,8 @@
   `CAP_SYS_BOOT`, validates flags and fd (`EBADF`, `ETXTBSY`), accepts
   unload (`nr_segments == 0` / `KEXEC_FILE_UNLOAD`).
 - [x] `open_by_handle_at(2)` (304): validates handle header (`EFAULT`,
-  `EINVAL`) and `CAP_DAC_READ_SEARCH` (`EPERM`), returns `EOPNOTSUPP`
-  matching `name_to_handle_at(2)`.
+  `EINVAL`) and `CAP_DAC_READ_SEARCH` (`EPERM`); decoding in
+  [73](73-file-handles.md).
 
 Compare `tools/linux-ref.sh build/user/bin/sysadmin build/rootfs-base.cpio`
 with `python3 tests/run.py -k sysadmin`.

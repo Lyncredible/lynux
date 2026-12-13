@@ -1350,18 +1350,143 @@ pub fn sys_kexec_file_load(kernel_fd: i32, flags: u64) -> KResult<u64> {
     Err(ENOEXEC)
 }
 
-/// open_by_handle_at(2): validate handle header and capability; no filesystem
-/// here exports file handles (matching name_to_handle_at).
-pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, _flags: u32) -> KResult<u64> {
-    let [bytes, _ty]: [u32; 2] = uaccess::read(handle)?;
-    if bytes == 0 || bytes > 128 {
+const MAX_HANDLE_SZ: u32 = 128;
+const FILEID_INVALID: i32 = 255;
+const AT_HANDLE_MNT_ID_UNIQUE: u32 = 0x001;
+const AT_HANDLE_CONNECTABLE: u32 = 0x002;
+const AT_HANDLE_FID: u32 = 0x200;
+
+/// name_to_handle_at(2): encode a file handle (exportfs) and report the
+/// mount it was reached through.
+pub fn sys_name_to_handle_at(
+    dirfd: i32,
+    p: u64,
+    handle: u64,
+    mnt_id: u64,
+    flags: u32,
+) -> KResult<u64> {
+    use super::fs::{AT_EMPTY_PATH, AT_SYMLINK_FOLLOW};
+    if flags
+        & !(AT_SYMLINK_FOLLOW
+            | AT_EMPTY_PATH
+            | AT_HANDLE_FID
+            | AT_HANDLE_MNT_ID_UNIQUE
+            | AT_HANDLE_CONNECTABLE)
+        != 0
+        || flags & (AT_HANDLE_FID | AT_HANDLE_CONNECTABLE) == AT_HANDLE_FID | AT_HANDLE_CONNECTABLE
+    {
+        return Err(EINVAL);
+    }
+    let s = uaccess::read_cstr(p, 4096)?;
+    let (node, path) = if s.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        if dirfd == super::fs::AT_FDCWD {
+            let fs = current().fs();
+            let fs = fs.lock();
+            (fs.cwd.node.clone(), fs.cwd.path.clone())
+        } else {
+            let f = super::fs::file(dirfd)?;
+            (f.node.clone(), f.path.clone())
+        }
+    } else {
+        let r = super::fs::lookup_at(dirfd, &s, flags & AT_SYMLINK_FOLLOW != 0)?;
+        (r.node, r.path)
+    };
+    let (ty, fh) = node.file_handle().ok_or(EOPNOTSUPP)?;
+    let want: u32 = uaccess::read(handle)?;
+    if want > MAX_HANDLE_SZ {
+        return Err(EINVAL);
+    }
+    let fits = fh.len() as u32 <= want;
+    let id = crate::fs::path::mount_entry_at(&path).id;
+    if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
+        uaccess::write(mnt_id, id)?;
+    } else {
+        uaccess::write(mnt_id, id as u32)?;
+    }
+    let ty = if fits { ty } else { FILEID_INVALID };
+    uaccess::write(handle, [fh.len() as u32, ty as u32])?;
+    if !fits {
+        return Err(EOVERFLOW);
+    }
+    uaccess::write_bytes(handle + 8, &fh)?;
+    Ok(0)
+}
+
+/// Where `target` (by device and inode) is linked below `dir`, searched
+/// breadth-first over at most `budget` entries.
+fn find_path(
+    dir: &alloc::sync::Arc<dyn crate::fs::Node>,
+    target: (u64, u64),
+    budget: usize,
+) -> Option<alloc::string::String> {
+    let mut queue =
+        alloc::collections::VecDeque::from([(dir.clone(), alloc::string::String::new())]);
+    let mut seen = 0usize;
+    while let Some((d, at)) = queue.pop_front() {
+        for e in d.readdir().ok()? {
+            if e.name == "." || e.name == ".." {
+                continue;
+            }
+            seen += 1;
+            if seen > budget {
+                return None;
+            }
+            let Ok(n) = d.lookup(&e.name) else {
+                continue;
+            };
+            let st = n.stat();
+            let p = alloc::format!("{at}/{}", e.name);
+            if (st.dev, st.ino) == target {
+                return Some(p);
+            }
+            if n.kind() == crate::fs::Kind::Dir && st.dev == target.0 {
+                queue.push_back((n, p));
+            }
+        }
+    }
+    None
+}
+
+/// open_by_handle_at(2): open the file a handle names on the filesystem of
+/// `mountdirfd`'s mount.
+pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, flags: u32) -> KResult<u64> {
+    let [bytes, ty]: [u32; 2] = uaccess::read(handle)?;
+    if bytes == 0 || bytes > MAX_HANDLE_SZ || (ty as i32) < 0 {
         return Err(EINVAL);
     }
     if !crate::task::cred::capable(CAP_DAC_READ_SEARCH) {
         return Err(EPERM);
     }
-    if mountdirfd != super::fs::AT_FDCWD {
-        let _ = super::fs::file(mountdirfd)?;
+    let anchor = if mountdirfd == super::fs::AT_FDCWD {
+        current().fs().lock().cwd.path.clone()
+    } else {
+        super::fs::file(mountdirfd)?.path.clone()
+    };
+    let fh = uaccess::read_vec(handle + 8, bytes as usize)?;
+    let m = crate::fs::path::mount_entry_at(&anchor);
+    if m.root.file_handle().is_none() {
+        return Err(ESTALE);
     }
-    Err(EOPNOTSUPP)
+    let node = m.root.decode_handle(ty as i32, &fh)?;
+    let st = node.stat();
+    let rel = if (st.dev, st.ino) == {
+        let r = m.root.stat();
+        (r.dev, r.ino)
+    } {
+        Some(alloc::string::String::new())
+    } else {
+        find_path(&m.root, (st.dev, st.ino), 100_000)
+    };
+    let rel = rel.ok_or(ESTALE)?;
+    let path = crate::fs::path::path_join(&m.info.target, rel.trim_start_matches('/'));
+    let flags = flags & !(crate::fd::O_CREAT | crate::fd::O_EXCL);
+    let f = super::fs::open_node(super::fs::AT_FDCWD, &path, flags | crate::fd::O_NOFOLLOW, 0)?;
+    let fs = f.node.stat();
+    if (fs.dev, fs.ino) != (st.dev, st.ino) {
+        return Err(ESTALE);
+    }
+    super::fs::install_fd(f, flags & crate::fd::O_CLOEXEC != 0)
 }

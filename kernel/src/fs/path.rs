@@ -475,7 +475,11 @@ pub fn mounts_in(ns: &MntNs) -> Vec<MountInfo> {
 
 /// All mounts in the caller's mount namespace (root mount first) with unique IDs.
 pub fn mount_entries() -> Vec<MountEntry> {
-    let ns = table();
+    mount_entries_in(&table())
+}
+
+/// The mounts of `ns` (root mount first) with IDs and parent IDs.
+pub fn mount_entries_in(ns: &MntNs) -> Vec<MountEntry> {
     let root_id = ns.root_id.load(core::sync::atomic::Ordering::Relaxed);
     let mut out = Vec::new();
     out.push(MountEntry {
@@ -513,6 +517,19 @@ pub fn mount_entries() -> Vec<MountEntry> {
         });
     }
     out
+}
+
+/// The mount containing namespace path `abs` (the one with the longest
+/// target above it).
+pub fn mount_entry_at(abs: &str) -> MountEntry {
+    let mut all = mount_entries();
+    let best = all
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| beneath(abs, &m.info.target).is_some())
+        .max_by_key(|(_, m)| m.info.target.len())
+        .map_or(0, |(i, _)| i);
+    all.swap_remove(best)
 }
 
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {

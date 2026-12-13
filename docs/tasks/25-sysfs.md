@@ -10,7 +10,7 @@
 - [x] Block devices under `devices/virtual/block/` with `block/`,
   `class/block/`, `dev/block/MAJ:MIN` links; `size`, `ro`, `dev`, `uevent`,
   `queue/*`.
-- [x] name_to_handle_at (303): EOPNOTSUPP. cpuinfo flags include `lm`.
+- [x] name_to_handle_at (303): EOPNOTSUPP on sysfs. cpuinfo flags include `lm`.
 - [x] Partitions: `devices/virtual/block/<disk>/<part>` (`partition`,
   `start`, `size`, ...) and their links; updated on BLKRRPART
   ([43](43-partitions.md)).
