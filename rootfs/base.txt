@@ -118,6 +118,9 @@ cmd:chsh
 /usr/sbin/setcap
 /usr/sbin/getcap
 /usr/sbin/capsh
+# POSIX ACLs (acl).
+cmd:getfacl
+cmd:setfacl
 # Block devices and ext filesystems
 cmd:dd
 cmd:sync

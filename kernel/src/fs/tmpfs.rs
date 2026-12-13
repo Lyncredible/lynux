@@ -295,6 +295,9 @@ impl Node for TmpNode {
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
         self.xattrs.lock().get(name).cloned().ok_or(ENODATA)
     }
+    fn posix_acl(&self) -> bool {
+        true
+    }
     fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
         if self.sealed() && name.starts_with("user.") {
             return Err(EOPNOTSUPP);

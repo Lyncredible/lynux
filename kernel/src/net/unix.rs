@@ -378,10 +378,12 @@ impl SocketOps for UnixSocket {
             }
             use crate::fs::perm;
             perm::check(&*dir, perm::MAY_WRITE | perm::MAY_EXEC)?;
+            let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::Socket, 0o777, umask);
             let n = dir
-                .create(&base, Kind::Socket, 0o777 & !umask, 0)
+                .create(&base, Kind::Socket, m, 0)
                 .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
             perm::init_owner(&*dir, &*n);
+            crate::fs::acl::apply(&*n, inh);
             crate::inotify::dir_event(&*dir, &base, Some(&*n), crate::inotify::IN_CREATE, 0);
             inode_key(&n.stat())
         };
