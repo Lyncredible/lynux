@@ -146,7 +146,7 @@ def register(test):
     # chsh (image side of the login-shell goal): binary + PAM stack + setuid bit.
     test("chsh", "init=/bin/sh -- /tests/chsh.sh", ["TEST PASS chsh"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
-    test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0          0          0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("captools", "init=/bin/sh -- /tests/captools.sh", ["getcap ok", "file caps ok", "ambient ok", "securebits ok", "TEST PASS captools"],
