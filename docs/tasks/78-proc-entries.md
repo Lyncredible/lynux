@@ -27,7 +27,7 @@ Remaining. Test: `procent`, identical to Linux 7.0
 
 - [ ] io (I/O accounting), syscall, wchan, stack.
 - [ ] pagemap, clear_refs, map_files.
-- [ ] coredump honouring coredump_filter (uses the default 0x33).
+- [x] coredump honours coredump_filter (task 28).
 - [ ] Directory order: getdents lists by name (Linux: table order for
   procfs, newest first on tmpfs).
 - [x] prctl: see [79](79-prctl.md).
