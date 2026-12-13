@@ -521,6 +521,8 @@ fn pid_stat(p: &Arc<Process>) -> String {
     };
     let (u, st) = process_times(p);
     let (cu, cs) = p.child_times.get();
+    let ctr = task::acct::process_counters(p);
+    let cctr = p.child_ctr.get();
     let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
     let (vsize, rss, l) = mem_of(p);
     let (mask, pend) = t
@@ -533,7 +535,7 @@ fn pid_stat(p: &Arc<Process>) -> String {
     let (ign, caught) = sig_sets(p);
     let code = p.zombie.lock().unwrap_or(0);
     format!(
-        "{} ({}) {} {} {} {} {} {} 4194560 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
+        "{} ({}) {} {} {} {} {} {} 4194560 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
         vnr(p.pid),
         comm,
         state_char(p),
@@ -542,6 +544,10 @@ fn pid_stat(p: &Arc<Process>) -> String {
         vnr(p.sid()),
         tty,
         tpgid,
+        ctr[task::acct::MINFLT],
+        cctr[task::acct::MINFLT],
+        ctr[task::acct::MAJFLT],
+        cctr[task::acct::MAJFLT],
         clock_t(u),
         clock_t(st),
         clock_t(cu),
@@ -626,6 +632,7 @@ fn cpus_allowed(t: Option<&Arc<task::Task>>) -> String {
 
 fn pid_status(p: &Arc<Process>) -> String {
     let t = p.main_thread();
+    let csw = t.as_ref().map(|t| t.ctr.get()).unwrap_or_default();
     let comm = t
         .as_ref()
         .map(|t| t.inner.lock().comm.clone())
@@ -667,7 +674,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
         comm,
         state_char(p),
         vnr(p.pid),
@@ -705,7 +712,9 @@ fn pid_status(p: &Arc<Process>) -> String {
         ns_ids(p, p.pid),
         ns_ids(p, p.pid),
         ns_ids(p, p.pgid()),
-        ns_ids(p, p.sid())
+        ns_ids(p, p.sid()),
+        csw[task::acct::NVCSW],
+        csw[task::acct::NIVCSW]
     )
 }
 
@@ -1069,7 +1078,7 @@ fn pid_numa_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 30] = [
+    const NAMES: [(&str, Kind); 31] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -1086,6 +1095,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("mounts", Kind::File),
         ("mountinfo", Kind::File),
         ("statm", Kind::File),
+        ("schedstat", Kind::File),
         ("task", Kind::Dir),
         ("limits", Kind::File),
         ("ns", Kind::Dir),
@@ -1148,6 +1158,18 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "stat" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_stat(&p).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "schedstat" => genf(ino, move || {
+                    thread_of(pid)
+                        .map(|t| {
+                            let s = &t.sched_stat;
+                            let r = |a: &core::sync::atomic::AtomicU64| {
+                                a.load(core::sync::atomic::Ordering::Relaxed)
+                            };
+                            format!("{} {} {}\n", t.runtime_ns(), r(&s.run_delay), r(&s.pcount))
+                                .into_bytes()
+                        })
                         .unwrap_or_default()
                 }),
                 "status" => genf(ino, move || {
