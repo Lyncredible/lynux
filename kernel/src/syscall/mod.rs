@@ -515,7 +515,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         103 => misc::sys_syslog(i(a[0]), a[1], i(a[2])),
         324 => misc::sys_membarrier(i(a[0]), a[1] as u32, i(a[2])),
         // landlock: not enabled, as a kernel booted without it.
-        444..=446 => Err(EOPNOTSUPP),
+        444 => crate::landlock::sys_create_ruleset(a[0], a[1], a[2] as u32),
+        445 => crate::landlock::sys_add_rule(i(a[0]), a[1] as u32, a[2], a[3] as u32),
+        446 => crate::landlock::sys_restrict_self(i(a[0]), a[1] as u32),
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
         136 => misc::sys_ustat(a[0] as u32, a[1]),

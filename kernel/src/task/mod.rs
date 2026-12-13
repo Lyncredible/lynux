@@ -175,6 +175,8 @@ pub struct Task {
     /// perf events counting this task, and those it created (prctl).
     pub perf: SpinLock<Vec<Arc<crate::perf::Event>>>,
     pub perf_owned: SpinLock<Vec<alloc::sync::Weak<crate::perf::Event>>>,
+    /// Landlock domain (inherited by clone, kept across execve).
+    pub landlock: SpinLock<Option<Arc<crate::landlock::Domain>>>,
 }
 
 #[derive(Default)]
@@ -527,6 +529,7 @@ pub fn new_task(
         sched_stat: SchedStat::default(),
         perf: SpinLock::new(Vec::new()),
         perf_owned: SpinLock::new(Vec::new()),
+        landlock: SpinLock::new(None),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

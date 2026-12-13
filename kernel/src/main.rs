@@ -32,6 +32,7 @@ pub mod kbd;
 pub mod keys;
 pub mod kmsg;
 pub mod ktest;
+pub mod landlock;
 pub mod mm;
 pub mod mqueue;
 pub mod net;

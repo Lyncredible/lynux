@@ -40,6 +40,8 @@ pub struct File {
     pub dentry: SpinLock<Option<Arc<crate::inotify::Dentry>>>,
     /// Suppress fanotify events on this fd (Linux FMODE_NONOTIFY, for fanotify event fds).
     pub nonotify: bool,
+    /// Landlock rights denied when it was opened (truncate, device ioctls).
+    pub landlock_denied: core::sync::atomic::AtomicU64,
 }
 
 impl Drop for File {
@@ -77,6 +79,7 @@ impl File {
             path,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
+            landlock_denied: core::sync::atomic::AtomicU64::new(0),
             nonotify: false,
         })
     }
@@ -89,6 +92,7 @@ impl File {
             path,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
+            landlock_denied: core::sync::atomic::AtomicU64::new(0),
             nonotify: true,
         })
     }
