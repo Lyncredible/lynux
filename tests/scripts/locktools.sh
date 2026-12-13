@@ -8,7 +8,7 @@ flock -n f -c 'echo free ok'
 sleep 0.5
 flock -n f -c true; echo "busy rc $?"
 flock -w 0.2 -s f -c true; echo "timeout rc $?"
-lslocks -n -o TYPE,MODE,M,START,END | grep FLOCK
+lslocks -n -o TYPE,MODE,M,START,END | grep FLOCK | tr -s " "
 wait
 flock -s f -c 'flock -s -n f -c "echo nested shared ok"'
 flock -x f -c 'flock -n f -c true; echo "nested ex rc $?"'
