@@ -505,6 +505,9 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
     }
+    if !crate::landlock::may_ptrace(caller, target) {
+        return false;
+    }
     // One lock at a time (two processes may check each other).
     let cns = caller.ns.lock().user.clone();
     let tns = target.ns.lock().user.clone();
@@ -528,6 +531,9 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
 pub fn may_signal(caller: &Process, target: &Process, sig: u32) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
+    }
+    if !crate::landlock::may_signal(target) {
+        return false;
     }
     // One lock at a time (two processes may check each other).
     let cns = caller.ns.lock().user.clone();
