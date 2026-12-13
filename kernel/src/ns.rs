@@ -701,3 +701,72 @@ pub fn set_name(name: &[u8], domain: bool) -> KResult<()> {
     }
     Ok(())
 }
+
+/// listns(2): list namespace IDs visible to the caller, optionally filtered
+/// by namespace type and owning user namespace.
+pub fn sys_listns(req_ptr: u64, ns_ids: u64, nr_ns_ids: usize, flags: u32) -> KResult<u64> {
+    const NS_ID_REQ_SIZE_VER0: u32 = 32;
+    const LISTNS_CURRENT_USER: u64 = u64::MAX;
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let size: u32 = crate::uaccess::read(req_ptr)?;
+    if size < NS_ID_REQ_SIZE_VER0 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    let raw = crate::uaccess::read_vec(req_ptr, size as usize)?;
+    if raw[NS_ID_REQ_SIZE_VER0 as usize..].iter().any(|&b| b != 0) {
+        return Err(E2BIG);
+    }
+    let u32le = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let u64le = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+    let spare = u32le(4);
+    let last_id = u64le(8);
+    let ns_type = u32le(16) as u64;
+    let spare2 = u32le(20);
+    let user_ns_id = u64le(24);
+    if spare != 0 || spare2 != 0 || ns_type & !ALL != 0 {
+        return Err(EINVAL);
+    }
+
+    let cur = current();
+    let owner_filter = if user_ns_id == LISTNS_CURRENT_USER {
+        cur.user.id
+    } else {
+        user_ns_id
+    };
+    let mut entries: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec![
+        (CLONE_NEWIPC, cur.ipc.id, cur.ipc.owner.id),
+        (CLONE_NEWUTS, cur.uts.id, cur.uts.owner.id),
+        (CLONE_NEWUSER, cur.user.id, cur.user.id),
+        (CLONE_NEWPID, cur.pid.id, cur.pid.owner.id),
+        (CLONE_NEWCGROUP, INIT_CGROUP_ID, crate::userns::init().id),
+        (CLONE_NEWTIME, cur.time.id, cur.time.owner.id),
+        (CLONE_NEWNET, cur.net.id, cur.net.owner.id),
+        (CLONE_NEWNS, cur.mnt.id, cur.mnt.owner.id),
+    ];
+    entries.sort_unstable_by_key(|e| e.1);
+    let mut ids = alloc::vec::Vec::new();
+    for (ty, id, owner) in entries {
+        if ns_type != 0 && ty & ns_type == 0 {
+            continue;
+        }
+        if owner_filter != 0 && owner != owner_filter {
+            continue;
+        }
+        if last_id != 0 && id <= last_id {
+            continue;
+        }
+        if ids.last().copied() != Some(id) {
+            ids.push(id);
+        }
+    }
+    let n = ids.len().min(nr_ns_ids);
+    for (i, &id) in ids[..n].iter().enumerate() {
+        crate::uaccess::write::<u64>(ns_ids + i as u64 * 8, id)?;
+    }
+    Ok(n as u64)
+}
