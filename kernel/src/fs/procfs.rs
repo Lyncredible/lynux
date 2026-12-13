@@ -3243,16 +3243,14 @@ fn fs_ctl(i: usize) -> Arc<dyn Node> {
         ino: 145 + i as u64,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
+        // proc_dointvec: signed ints, kept as written.
         get: Box::new(move || {
-            Ok(format!("{}\n", v.load(core::sync::atomic::Ordering::Relaxed)).into_bytes())
+            let n = v.load(core::sync::atomic::Ordering::Relaxed) as i32;
+            Ok(format!("{}\n", n).into_bytes())
         }),
         put: Box::new(move |_, b| {
-            let n = kstrtou64(b, 10)?;
-            // dir-notify-enable is 0 or 1.
-            if i == 0 && n > 1 {
-                return Err(EINVAL);
-            }
-            v.store(n, core::sync::atomic::Ordering::Relaxed);
+            let n = dointvec(b)?;
+            v.store(n as i64 as u64, core::sync::atomic::Ordering::Relaxed);
             Ok(b.len())
         }),
     })
@@ -3731,4 +3729,20 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
             }) as Arc<dyn Node>)
         }),
     })
+}
+
+/// proc_dointvec's parse of one value: optional sign, decimal digits,
+/// surrounding whitespace; out of int range is EINVAL.
+fn dointvec(b: &[u8]) -> KResult<i32> {
+    let t = core::str::from_utf8(b).map_err(|_| EINVAL)?.trim();
+    let (neg, d) = match t.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, t),
+    };
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(EINVAL);
+    }
+    let n: i64 = d.parse().map_err(|_| EINVAL)?;
+    let n = if neg { -n } else { n };
+    i32::try_from(n).map_err(|_| EINVAL)
 }
