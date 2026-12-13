@@ -27,8 +27,11 @@ shell, git, gcc and python3 run under real permission checks.
   (regular, not set-id, readable and writable), else EPERM; a trailing
   symlink in a sticky world-writable directory is followed only by its owner
   or if the directory's owner owns it (EACCES, even for root).
-- Not done: ACLs, permission checks for AF_UNIX socket paths. (Set-id
-  exec: task 47; file capabilities, clearing setuid on write: task 82.)
+- [x] AF_UNIX socket paths: connect/sendto need write on the socket file;
+  bind needs write+search on the directory, owns the file like mknod
+  (setgid directories), IN_CREATE. Test `unixperm`.
+- Not done: ACLs. (Set-id exec: task 47; file capabilities, clearing
+  setuid on write: task 82.)
 
 Tests: `perm` (C, rules plus capability transitions; passes on real Linux
 via `tools/linux-ref.sh`) and `users` (setpriv
