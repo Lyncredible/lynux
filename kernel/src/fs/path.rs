@@ -796,6 +796,9 @@ fn walk(
             if has(RESOLVE_NO_SYMLINKS) {
                 return Err(ELOOP);
             }
+            if let Some(e) = child.follow_error() {
+                return Err(e);
+            }
             if let Some((target, tpath)) = child.magic_link() {
                 if has(RESOLVE_NO_MAGICLINKS) || anchored {
                     // Magic links can jump anywhere (Linux: ELOOP / EXDEV).

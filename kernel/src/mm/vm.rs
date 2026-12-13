@@ -30,6 +30,10 @@ pub const MAP_LOCKED: u32 = 0x2000;
 /// Internal: a shared file mapping whose descriptor isn't writable (no
 /// VM_MAYWRITE). Never given by user space (bit 31 is not a MAP_ flag).
 pub const MAP_NOMAYWRITE: u32 = 1 << 31;
+/// Internal: the mapped descriptor was readable / writable (map_files
+/// link modes); moved into `Vma::fmode`.
+pub const MAP_FREAD: u32 = 1 << 30;
+pub const MAP_FWRITE: u32 = 1 << 29;
 
 // Vma::vm: Linux VM_ flags beyond protection and mmap flags.
 pub const VM_LOCKED: u32 = 1;
@@ -50,6 +54,14 @@ pub const VM_NOMAYWRITE: u32 = 1024;
 pub const VM_SPECIAL: u32 = 2048;
 /// Committed memory (private writable, not MAP_NORESERVE); kept once set.
 pub const VM_ACCOUNT: u32 = 4096;
+/// VM_SOFTDIRTY: new since the last clear_refs 4 (all its pages read as
+/// soft-dirty).
+pub const VM_SOFTDIRTY: u32 = 8192;
+
+/// Software PTE bits for soft-dirty tracking: the page was written since
+/// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).
+pub const SD: u64 = 1 << 11;
+pub const SDWP: u64 = 1 << 52;
 
 /// Linux's accountable_mapping: private, writable, not MAP_NORESERVE.
 fn accountable(prot: u32, flags: u32) -> bool {
@@ -126,6 +138,8 @@ pub struct Vma {
     pub vm: u32,
     /// prctl(PR_SET_VMA_ANON_NAME) name of anonymous memory.
     pub anon_name: Option<String>,
+    /// The mapped descriptor's access: 1 read, 2 write (map_files).
+    pub fmode: u8,
     /// Identity of the anonymous memory (Linux's anon_vma): given at the
     /// first private page; split pieces share it; 0 = none yet. Mappings
     /// with different ones never merge.
@@ -422,8 +436,8 @@ impl Mm {
                     return;
                 }
                 let pa = *e & paging::ADDR_MASK;
-                if *e & SHARED == 0 && *e & (W | COW) != 0 {
-                    *e = (*e & !W) | COW;
+                if *e & SHARED == 0 && *e & (W | COW | SDWP) != 0 {
+                    *e = (*e & !(W | SDWP)) | COW;
                 }
                 frame::incref(pa);
                 if !paging::map(droot, va, pa, *e & !paging::ADDR_MASK) {
@@ -501,7 +515,7 @@ impl MmInner {
             && file_ok
             && a.prot == b.prot
             && a.flags & KEEP == b.flags & KEEP
-            && a.vm == b.vm
+            && (a.vm ^ b.vm) & !VM_SOFTDIRTY == 0
             && a.vm & VM_SPECIAL == 0
             && a.name == b.name
             && a.anon_name == b.anon_name
@@ -530,6 +544,7 @@ impl MmInner {
                 let a = self.vmas.get_mut(&cur).unwrap();
                 a.end = b.end;
                 a.anon = a.anon.max(b.anon);
+                a.vm |= b.vm & VM_SOFTDIRTY;
             } else {
                 cur = k;
             }
@@ -610,10 +625,8 @@ impl MmInner {
                 continue;
             };
             let (vend, prot, private) = (v.end.min(end), v.prot, !v.shared());
-            // Read-only private anonymous memory would be Linux's shared
-            // zero page (not resident): left to fault.
-            let zero = private && v.file.is_none() && prot & PROT_WRITE == 0;
-            if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 && !zero {
+            // Read-only private anonymous memory gets the zero page.
+            if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
                 let write = private && prot & PROT_WRITE != 0;
                 while a < vend {
                     if self.fault(a, write).is_err() {
@@ -727,6 +740,47 @@ impl MmInner {
         self.vmas.insert(v.start, v);
     }
 
+    /// clear_refs: 4 cleans soft-dirty state (every mapping and page;
+    /// writable pages are write-protected to notice the next write);
+    /// 1-3 clear accessed bits (all, anonymous, file-backed mappings).
+    pub fn clear_refs(&mut self, what: u32) {
+        let root = self.root;
+        for v in self.vmas.values_mut() {
+            let anon = v.file.is_none();
+            let pick = match what {
+                4 => {
+                    v.vm &= !VM_SOFTDIRTY;
+                    true
+                }
+                1 => true,
+                2 => anon,
+                3 => !anon,
+                _ => false,
+            };
+            if !pick {
+                continue;
+            }
+            paging::for_each_present(root, v.start, v.end, &mut |va, e| {
+                if what == 4 {
+                    if *e & W != 0 {
+                        *e = (*e & !W) | SDWP;
+                    }
+                    *e &= !SD;
+                } else {
+                    *e &= !paging::A;
+                }
+                paging::invlpg(va);
+            });
+        }
+        self.stale = true;
+    }
+
+    /// A new mapping (mmap, brk): soft-dirty as a whole.
+    fn insert_new(&mut self, mut v: Vma) {
+        v.vm |= VM_SOFTDIRTY;
+        self.insert(v);
+    }
+
     /// Create a mapping. Returns the address.
     pub fn mmap(
         &mut self,
@@ -797,8 +851,10 @@ impl MmInner {
         if name == "[vdso]" || name == "[vvar]" {
             vm = VM_SPECIAL;
         }
-        let flags = flags & !MAP_NOMAYWRITE;
-        self.insert(Vma {
+        let fmode = (flags & MAP_FREAD != 0) as u8 | ((flags & MAP_FWRITE != 0) as u8) << 1;
+        let flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
+        self.insert_new(Vma {
+            fmode,
             start,
             end: start + len,
             prot,
@@ -904,16 +960,23 @@ impl MmInner {
             let v = vmas.range(..=va).next_back().unwrap().1;
             let old = *e;
             let want_w = prot & PROT_WRITE != 0;
-            let (w, cow) = if v.shared() {
+            // Pages clear_refs write-protected stay so (soft-dirty).
+            let sdwp = want_w && old & SDWP != 0;
+            let (w, cow) = if sdwp {
+                (false, false)
+            } else if v.shared() {
                 (want_w, false)
             } else if want_w && old & W != 0 {
                 (true, false)
             } else {
                 (false, old & (W | COW) != 0 || want_w)
             };
-            let mut ne = (old & paging::ADDR_MASK) | v.pte_flags(w);
+            let mut ne = (old & paging::ADDR_MASK) | v.pte_flags(w) | (old & SD);
             if cow {
                 ne |= COW;
+            }
+            if sdwp {
+                ne |= SDWP;
             }
             if prot == 0 {
                 ne &= !U;
@@ -922,6 +985,25 @@ impl MmInner {
             paging::invlpg(va);
         });
         self.stale = true;
+        Ok(())
+    }
+
+    /// Give the page at `addr` a frame of its own holding `data` (the
+    /// vDSO image), whatever the mapping's protection.
+    pub fn install_page(&mut self, addr: u64, data: &[u8]) -> KResult<()> {
+        let v = self.find(addr).ok_or(EFAULT)?.clone();
+        if v.anon == 0 {
+            self.anon_prepare(v.start);
+        }
+        let n = frame::alloc_user().ok_or(ENOMEM)?;
+        crate::oom::charged();
+        let len = data.len().min(PAGE as usize);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), crate::phys_to_virt(n), len) };
+        if !paging::map(self.root, page_down(addr), n, v.pte_flags(false) | SD) {
+            frame::decref(n);
+            return Err(ENOMEM);
+        }
+        paging::invlpg(page_down(addr));
         Ok(())
     }
 
@@ -950,18 +1032,27 @@ impl MmInner {
             self.anon_prepare(v.start);
         }
         if let Some(e) = paging::get_pte(root, page) {
-            if write && e & W == 0 {
-                if e & COW == 0 {
+            if write && e & W == 0 && e & COW == 0 {
+                if e & SDWP == 0 {
                     return Err(EFAULT);
                 }
+                // Write-protected by clear_refs only to notice this write.
+                paging::map(
+                    root,
+                    page,
+                    e & paging::ADDR_MASK,
+                    (e & !(paging::ADDR_MASK | SDWP)) | W | SD,
+                );
+            } else if write && e & W == 0 {
                 let old = e & paging::ADDR_MASK;
+                let fl = (e & !(paging::ADDR_MASK | COW | SDWP)) | W | SD;
                 if frame::refcount(old) == 1 {
-                    paging::map(root, page, old, (e & !(paging::ADDR_MASK | COW)) | W);
+                    paging::map(root, page, old, fl);
                 } else {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
                     crate::oom::charged();
                     copy_page(n, old);
-                    paging::map(root, page, n, (e & !(paging::ADDR_MASK | COW)) | W);
+                    paging::map(root, page, n, fl);
                     // Other CPUs may still read the old copy.
                     paging::invlpg(page);
                     self.release(alloc::vec![old]);
@@ -971,6 +1062,8 @@ impl MmInner {
             return Ok(());
         }
         let writable = v.prot & PROT_WRITE != 0;
+        // A write fault dirties the new PTE (pte_mkdirty sets soft-dirty).
+        let sd = if write { SD } else { 0 };
         match &v.file {
             Some(f) => {
                 // get_page may allocate (shmem, shared anonymous memory,
@@ -984,12 +1077,12 @@ impl MmInner {
                     frame::incref(fp);
                     // Resident in the process (memory.current counts it).
                     crate::oom::charged();
-                    paging::map(root, page, fp, v.pte_flags(writable));
+                    paging::map(root, page, fp, v.pte_flags(writable) | sd);
                 } else if write {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
                     crate::oom::charged();
                     copy_page(n, fp);
-                    paging::map(root, page, n, v.pte_flags(true));
+                    paging::map(root, page, n, v.pte_flags(true) | sd);
                 } else {
                     frame::incref(fp);
                     crate::oom::charged();
@@ -997,10 +1090,18 @@ impl MmInner {
                     paging::map(root, page, fp, v.pte_flags(false) | cow);
                 }
             }
+            None if !write => {
+                // Reads see the shared zero page until written.
+                let z = frame::zero_page().ok_or(ENOMEM)?;
+                let cow = if writable { COW } else { 0 };
+                if !paging::map(root, page, z, v.pte_flags(false) | cow) {
+                    return Err(ENOMEM);
+                }
+            }
             None => {
                 let n = frame::alloc_user().ok_or(ENOMEM)?;
                 crate::oom::charged();
-                if !paging::map(root, page, n, v.pte_flags(writable)) {
+                if !paging::map(root, page, n, v.pte_flags(writable) | sd) {
                     frame::decref(n);
                     return Err(ENOMEM);
                 }
@@ -1098,10 +1199,14 @@ impl MmInner {
                 .map(|(_, v)| v)
                 .filter(|v| v.end == old_end && v.name == "[heap]" && v.policy.mode == 0);
             match heap {
-                Some(v) => v.end = new_end,
+                Some(v) => {
+                    v.end = new_end;
+                    v.vm |= VM_SOFTDIRTY;
+                }
                 None => {
                     let vm = self.def_vm | VM_ACCOUNT;
-                    self.insert(Vma {
+                    self.insert_new(Vma {
+                        fmode: 0,
                         start: old_end,
                         end: new_end,
                         prot: PROT_READ | PROT_WRITE,

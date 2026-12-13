@@ -296,7 +296,7 @@ pub fn load(
         0,
         "[vdso]".into(),
     )?;
-    m.fault(crate::vdso::VDSO_ADDR, false)?;
+    m.install_page(crate::vdso::VDSO_ADDR, &crate::vdso::image())?;
     // Stack
     m.mmap(
         STACK_TOP - STACK_SIZE,
@@ -403,8 +403,6 @@ pub fn load(
     copy_out(str_base, &strings)?;
     let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     copy_out(sp, &wb)?;
-    let vdso_img = crate::vdso::image();
-    copy_out(crate::vdso::VDSO_ADDR, &vdso_img)?;
     drop(m);
     Ok(Image { mm, entry, sp })
 }
