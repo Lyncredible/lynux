@@ -46,6 +46,7 @@ pub struct File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        crate::fs::locks::file_closed(self);
         crate::fs::path::mnt_ref_release(&self.path);
         use crate::inotify::*;
         if !self.node.is_stream() {
@@ -152,7 +153,22 @@ pub struct FdTable {
 
 pub const MAX_FDS: usize = 65536;
 
+impl Drop for FdTable {
+    /// Its POSIX locks go with it (process exit).
+    fn drop(&mut self) {
+        let o = self.owner();
+        for e in self.fds.iter().flatten() {
+            crate::fs::locks::posix_close(o, &e.file);
+        }
+    }
+}
+
 impl FdTable {
+    /// The POSIX lock owner identity (Linux's files_struct).
+    pub fn owner(&self) -> usize {
+        self as *const FdTable as usize
+    }
+
     pub fn get(&self, fd: i32) -> KResult<Arc<File>> {
         if fd < 0 {
             return Err(EBADF);
@@ -201,6 +217,7 @@ impl FdTable {
         let old = self.fds[i].replace(FdEntry { file, cloexec });
         if let Some(e) = &old {
             e.file.node.flush();
+            crate::fs::locks::posix_close(self.owner(), &e.file);
         }
         old
     }
@@ -215,6 +232,7 @@ impl FdTable {
             .and_then(|e| e.take())
             .ok_or(EBADF)?;
         e.file.node.flush();
+        crate::fs::locks::posix_close(self.owner(), &e.file);
         Ok(e)
     }
 
@@ -226,6 +244,9 @@ impl FdTable {
                 e.file.node.flush();
                 closed.push(e);
             }
+        }
+        for e in &closed {
+            crate::fs::locks::posix_close(self.owner(), &e.file);
         }
         closed
     }

@@ -4,10 +4,10 @@ use crate::fd::*;
 use crate::fs::path::{self, Base, Resolved};
 use crate::fs::perm::{self, MAY_EXEC, MAY_READ, MAY_WRITE};
 use crate::fs::*;
-use crate::sync::SpinLock;
+
 use crate::task::current;
 use crate::uaccess;
-use alloc::collections::BTreeMap;
+
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -449,7 +449,6 @@ fn open_tmpfile(dir: &Resolved, flags: u32, mode: u32) -> KResult<u64> {
 
 pub fn sys_close(fd: i32) -> KResult<u64> {
     let e = current().files().lock().close(fd)?;
-    release_locks(&e.file);
     drop(e);
     Ok(0)
 }
@@ -1449,9 +1448,7 @@ pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> KResult<u64> {
         return Err(EBADF);
     }
     let prev = current().files().lock().set(new, f, flags & O_CLOEXEC != 0);
-    if let Some(p) = prev {
-        release_locks(&p.file);
-    }
+    drop(prev);
     Ok(new as u64)
 }
 
@@ -1479,9 +1476,12 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
             Ok(0)
         }
         5 | 6 | 7 | 36 | 37 | 38 => {
-            let f = files.lock().get(fd)?;
+            let (f, owner) = {
+                let t = files.lock();
+                (t.get(fd)?, t.owner())
+            };
             drop(files);
-            posix_lock(&f, cmd, arg)
+            crate::fs::locks::fcntl(&f, owner, cmd, arg)
         }
         1031 => Ok(65536),    // F_SETPIPE_SZ
         1032 => Ok(65536),    // F_GETPIPE_SZ
@@ -1491,111 +1491,16 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
     }
 }
 
-// Whole-file advisory locks keyed by (dev, ino): owner pid and type (F_RDLCK=0, F_WRLCK=1).
-static LOCKS: SpinLock<BTreeMap<(u64, u64), Vec<(u32, i16)>>> = SpinLock::new(BTreeMap::new());
-static LOCK_WAIT: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
-
-fn posix_lock(f: &Arc<File>, cmd: i32, arg: u64) -> KResult<u64> {
-    let mut fl = [0u8; 32];
-    uaccess::read_bytes(arg, &mut fl)?;
-    let ty = i16::from_le_bytes([fl[0], fl[1]]);
-    let st = f.node.stat();
-    let key = (st.dev, st.ino);
-    let pid = current().pid();
-    let conflict = |locks: &BTreeMap<(u64, u64), Vec<(u32, i16)>>| -> Option<(u32, i16)> {
-        locks
-            .get(&key)?
-            .iter()
-            .copied()
-            .find(|&(p, t)| p != pid && (t == 1 || ty == 1))
-    };
-    match cmd {
-        5 | 36 => {
-            let c = conflict(&LOCKS.lock());
-            match c {
-                Some((p, t)) => {
-                    fl[0..2].copy_from_slice(&t.to_le_bytes());
-                    // OFD locks (36) report -1; others the holder's number.
-                    let nr = if cmd == 36 {
-                        -1
-                    } else {
-                        crate::pidns::vnr(p) as i32
-                    };
-                    fl[24..28].copy_from_slice(&nr.to_le_bytes());
-                }
-                None => fl[0..2].copy_from_slice(&2i16.to_le_bytes()),
-            }
-            uaccess::write_bytes(arg, &fl)?;
-            Ok(0)
-        }
-        _ => {
-            if ty == 2 {
-                let mut l = LOCKS.lock();
-                if let Some(v) = l.get_mut(&key) {
-                    v.retain(|&(p, _)| p != pid);
-                }
-                drop(l);
-                LOCK_WAIT.wake_all();
-                return Ok(0);
-            }
-            let wait = cmd == 7 || cmd == 38;
-            loop {
-                {
-                    let mut l = LOCKS.lock();
-                    if conflict(&l).is_none() {
-                        let v = l.entry(key).or_default();
-                        v.retain(|&(p, _)| p != pid);
-                        v.push((pid, ty));
-                        return Ok(0);
-                    }
-                }
-                if !wait {
-                    return Err(EAGAIN);
-                }
-                crate::task::wait::wait_event(&[&LOCK_WAIT], None, true, || {
-                    if conflict(&LOCKS.lock()).is_none() {
-                        Some(())
-                    } else {
-                        None
-                    }
-                })
-                .map_err(|_| EINTR)?;
-            }
-        }
+pub fn sys_flock(fd: i32, op: i32) -> KResult<u64> {
+    // The operation is checked before the descriptor.
+    if !matches!(op & !4, 1 | 2 | 8) && op & 32 == 0 {
+        return Err(EINVAL);
     }
-}
-
-/// Drop POSIX locks held by the current process on this file (close semantics).
-pub fn release_locks(f: &Arc<File>) {
-    let st = f.node.stat();
-    let pid = if crate::task::has_current() {
-        current().pid()
-    } else {
-        return;
-    };
-    let mut l = LOCKS.lock();
-    if let Some(v) = l.get_mut(&(st.dev, st.ino)) {
-        let before = v.len();
-        v.retain(|&(p, _)| p != pid);
-        if v.len() != before {
-            drop(l);
-            LOCK_WAIT.wake_all();
-        }
+    let f = file(fd)?;
+    if f.flags() & O_PATH != 0 {
+        return Err(EBADF);
     }
-}
-
-pub fn release_all_locks(pid: u32) {
-    let mut l = LOCKS.lock();
-    for v in l.values_mut() {
-        v.retain(|&(p, _)| p != pid);
-    }
-    drop(l);
-    LOCK_WAIT.wake_all();
-}
-
-pub fn sys_flock(fd: i32, _op: i32) -> KResult<u64> {
-    file(fd)?;
-    Ok(0)
+    crate::fs::locks::flock(&f, op)
 }
 
 pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
