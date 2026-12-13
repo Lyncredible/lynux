@@ -520,11 +520,20 @@ fn kick(t: &Arc<Task>, sig: u32) {
         // wake() leaves stopped tasks alone; SIGKILL ends any stop.
         t.set_state(State::Interruptible);
     }
-    if t.state() == State::Interruptible {
+    let killable = sig == SIGKILL
+        && t.state() == State::Uninterruptible
+        && t.killable.load(core::sync::atomic::Ordering::Acquire);
+    if t.state() == State::Interruptible || killable {
         super::wake(t);
     } else {
         super::kick_running(t);
     }
+}
+
+/// SIGKILL is pending for `t` (or its process).
+pub fn fatal_pending(t: &Task) -> bool {
+    t.inner.lock().pending & bit(SIGKILL) != 0
+        || t.process.sig.lock().shared_pending & bit(SIGKILL) != 0
 }
 
 /// A signal sent by the current process that the init of a (non-initial)

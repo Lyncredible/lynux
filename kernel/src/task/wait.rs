@@ -94,6 +94,29 @@ pub fn wait_event<T>(
     queues: &[&WaitQueue],
     deadline: Option<u64>,
     interruptible: bool,
+    cond: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    wait_inner(queues, deadline, interruptible, false, cond)
+}
+
+/// Sleep uninterruptibly until `cond` returns Some, but end (Interrupted)
+/// on SIGKILL (Linux TASK_KILLABLE).
+pub fn wait_killable<T>(
+    queues: &[&WaitQueue],
+    cond: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    let me = current_arc();
+    me.killable.store(true, Ordering::Release);
+    let r = wait_inner(queues, None, false, true, cond);
+    me.killable.store(false, Ordering::Release);
+    r
+}
+
+fn wait_inner<T>(
+    queues: &[&WaitQueue],
+    deadline: Option<u64>,
+    interruptible: bool,
+    killable: bool,
     mut cond: impl FnMut() -> Option<T>,
 ) -> Result<T, WaitError> {
     let me = current_arc();
@@ -118,7 +141,9 @@ pub fn wait_event<T>(
         });
         let r = if let Some(v) = cond() {
             Some(Ok(v))
-        } else if interruptible && current().signal_pending() {
+        } else if (interruptible && current().signal_pending())
+            || (killable && super::signal::fatal_pending(current()))
+        {
             Some(Err(WaitError::Interrupted))
         } else if deadline.is_some_and(|d| crate::arch::time::monotonic_ns() >= d) {
             Some(Err(WaitError::TimedOut))

@@ -9,17 +9,125 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Default capacity in bytes (16 page slots), the most `take` returns.
 pub const PIPE_BUF_SIZE: usize = 65536;
+const PAGE: usize = 4096;
+/// Linux PIPE_DEF_BUFFERS and PIPE_MIN_DEF_BUFFERS.
+const DEF_SLOTS: usize = 16;
+const MIN_DEF_SLOTS: usize = 2;
 static PIPE_INO: AtomicU64 = AtomicU64::new(1);
 
+/// /proc/sys/fs/pipe-max-size, pipe-user-pages-soft, pipe-user-pages-hard.
+pub static PIPE_MAX_SIZE: AtomicU64 = AtomicU64::new(1 << 20);
+pub static USER_PAGES_SOFT: AtomicU64 = AtomicU64::new(16384);
+pub static USER_PAGES_HARD: AtomicU64 = AtomicU64::new(0);
+/// Pipe pages (slots) per user (real uid), as Linux's user_struct.
+static USER_PAGES: SpinLock<alloc::collections::BTreeMap<u32, u64>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Add `new - old` pages to `user`'s count; the new total.
+fn account(user: u32, old: usize, new: usize) -> u64 {
+    let mut m = USER_PAGES.lock();
+    let v = m.entry(user).or_insert(0);
+    *v = (*v + new as u64).saturating_sub(old as u64);
+    let r = *v;
+    if r == 0 {
+        m.remove(&user);
+    }
+    r
+}
+
+/// Over a per-user limit (0: none) without CAP_SYS_RESOURCE or
+/// CAP_SYS_ADMIN (Linux pipe_is_unprivileged_user).
+fn over(limit: &AtomicU64, pages: u64) -> bool {
+    let l = limit.load(Ordering::Relaxed);
+    l != 0 && pages > l && !crate::task::cred::capable(24) && !crate::task::cred::capable(21)
+}
+
+/// Linux round_pipe_size: a power of two of at least a page; 0 if too big.
+pub fn round_size(size: u64) -> u64 {
+    if size > 1 << 31 {
+        0
+    } else if size < PAGE as u64 {
+        PAGE as u64
+    } else {
+        size.next_power_of_two()
+    }
+}
+
+/// One slot: a page, read from `off`; small writes merge into the last
+/// one (`merge`); a packet (O_DIRECT) is read whole or truncated.
+struct PBuf {
+    data: Vec<u8>,
+    off: usize,
+    merge: bool,
+    packet: bool,
+}
+
+impl PBuf {
+    fn len(&self) -> usize {
+        self.data.len() - self.off
+    }
+}
+
 struct State {
-    buf: VecDeque<u8>,
+    bufs: VecDeque<PBuf>,
+    /// Bytes buffered.
+    len: usize,
+    /// Capacity in slots (Linux max_usage).
+    slots: usize,
     readers: usize,
     writers: usize,
     /// Total opens per side: a blocked FIFO open succeeds once the other side
     /// was opened, even if it already closed again (as Linux's r/w_counter).
     r_opens: u64,
     w_opens: u64,
+}
+
+impl State {
+    fn full(&self) -> bool {
+        self.bufs.len() >= self.slots
+    }
+    /// Append `data` in new page slots (no merging), while there is room.
+    fn push(&mut self, data: &[u8], merge: bool, packet: bool) -> usize {
+        let mut done = 0;
+        while done < data.len() && !self.full() {
+            let n = PAGE.min(data.len() - done);
+            self.bufs.push_back(PBuf {
+                data: data[done..done + n].to_vec(),
+                off: 0,
+                merge,
+                packet,
+            });
+            self.len += n;
+            done += n;
+        }
+        done
+    }
+    /// Remove up to `out.len()` bytes; a packet ends the read.
+    fn pop(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            let Some(b) = self.bufs.front_mut() else {
+                break;
+            };
+            let k = b.len().min(out.len() - n);
+            out[n..n + k].copy_from_slice(&b.data[b.off..b.off + k]);
+            b.off += k;
+            n += k;
+            let packet = b.packet;
+            if packet || b.len() == 0 {
+                self.len -= k + b.len();
+                self.bufs.pop_front();
+            } else {
+                self.len -= k;
+            }
+            if packet {
+                break;
+            }
+        }
+        n
+    }
 }
 
 pub struct Pipe {
@@ -29,17 +137,44 @@ pub struct Pipe {
     ino: u64,
     uid: u32,
     gid: u32,
+    /// The creator's real uid, charged for its slots.
+    user: u32,
+    /// O_NOTIFICATION_PIPE (a watch queue): not written by users; sized
+    /// once by IOC_WATCH_QUEUE_SET_SIZE.
+    notify: bool,
+    notes_sized: core::sync::atomic::AtomicBool,
 }
 
 impl Pipe {
-    fn new() -> Arc<Pipe> {
+    /// Linux alloc_pipe_info: 16 slots (fewer under a small pipe-max-size
+    /// or past the user's soft limit); ENFILE past the hard limit.
+    fn new(notify: bool) -> KResult<Arc<Pipe>> {
         // Reopening /proc/self/fd/N checks the original pipe owner's permissions.
         let cred = *crate::task::current().process.cred.lock();
-        Arc::new(Pipe {
+        let max = PIPE_MAX_SIZE.load(Ordering::Relaxed) as usize;
+        let mut slots = DEF_SLOTS;
+        if slots * PAGE > max && !crate::task::cred::capable(24) {
+            slots = max / PAGE;
+        }
+        let mut pages = account(cred.uid, 0, slots);
+        if over(&USER_PAGES_SOFT, pages) {
+            pages = account(cred.uid, slots, MIN_DEF_SLOTS);
+            slots = MIN_DEF_SLOTS;
+        }
+        if over(&USER_PAGES_HARD, pages) {
+            account(cred.uid, slots, 0);
+            return Err(ENFILE);
+        }
+        Ok(Arc::new(Pipe {
             uid: cred.fsuid,
             gid: cred.fsgid,
+            user: cred.uid,
+            notify,
+            notes_sized: core::sync::atomic::AtomicBool::new(false),
             st: SpinLock::new(State {
-                buf: VecDeque::new(),
+                bufs: VecDeque::new(),
+                len: 0,
+                slots,
                 readers: 0,
                 writers: 0,
                 r_opens: 0,
@@ -48,7 +183,7 @@ impl Pipe {
             rq: WaitQueue::new(),
             wq: WaitQueue::new(),
             ino: PIPE_INO.fetch_add(1, Ordering::Relaxed),
-        })
+        }))
     }
     fn changed(&self) {
         self.rq.wake_all();
@@ -57,15 +192,23 @@ impl Pipe {
     }
 }
 
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        account(self.user, self.st.get_mut().slots, 0);
+    }
+}
+
 /// One end of a pipe (a FIFO opened O_RDWR is both).
 pub struct End {
     pipe: Arc<Pipe>,
     read: bool,
     write: bool,
+    /// Writes make packets (O_DIRECT).
+    packet: bool,
 }
 
 impl End {
-    fn new(pipe: Arc<Pipe>, read: bool, write: bool) -> Arc<End> {
+    fn new(pipe: Arc<Pipe>, read: bool, write: bool, packet: bool) -> Arc<End> {
         {
             let mut s = pipe.st.lock();
             s.readers += read as usize;
@@ -74,7 +217,53 @@ impl End {
             s.w_opens += write as u64;
         }
         pipe.changed();
-        Arc::new(End { pipe, read, write })
+        Arc::new(End {
+            pipe,
+            read,
+            write,
+            packet,
+        })
+    }
+
+    /// F_GETPIPE_SZ.
+    pub fn size(&self) -> u64 {
+        (self.pipe.st.lock().slots * PAGE) as u64
+    }
+
+    /// F_SETPIPE_SZ (Linux pipe_set_size): EPERM past pipe-max-size or the
+    /// user's limits when growing unprivileged, EBUSY below the slots in use.
+    pub fn set_size(&self, arg: u32) -> KResult<u64> {
+        let size = round_size(arg as u64);
+        let slots = (size / PAGE as u64) as usize;
+        if slots == 0 {
+            return Err(EINVAL);
+        }
+        let p = &self.pipe;
+        if p.notify {
+            return Err(EBUSY);
+        }
+        let old = p.st.lock().slots;
+        if slots > old
+            && size > PIPE_MAX_SIZE.load(Ordering::Relaxed)
+            && !crate::task::cred::capable(24)
+        {
+            return Err(EPERM);
+        }
+        let pages = account(p.user, old, slots);
+        if slots > old && (over(&USER_PAGES_HARD, pages) || over(&USER_PAGES_SOFT, pages)) {
+            account(p.user, slots, old);
+            return Err(EPERM);
+        }
+        let mut s = p.st.lock();
+        if slots < s.bufs.len() {
+            drop(s);
+            account(p.user, slots, old);
+            return Err(EBUSY);
+        }
+        s.slots = slots;
+        drop(s);
+        p.changed();
+        Ok(size)
     }
 }
 
@@ -82,15 +271,19 @@ pub fn as_end(node: &dyn Node) -> Option<&End> {
     node.as_any().downcast_ref::<End>()
 }
 
-/// Copy (tee) or move (splice) a prefix between two distinct pipes. Acquire
-/// both locks in inode order so simultaneous opposite transfers are safe.
+/// Copy (tee) or move (splice) a prefix between two distinct pipes, slot by
+/// slot (Linux link_pipe, splice_pipe_to_pipe). Acquire both locks in inode
+/// order so simultaneous opposite transfers are safe.
 pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool) -> KResult<usize> {
     if !from.read || !to.write {
         return Err(EBADF);
     }
     let (src, dst) = (&from.pipe, &to.pipe);
-    if Arc::ptr_eq(src, dst) {
+    if Arc::ptr_eq(src, dst) || src.notify || (dst.notify && !consume) {
         return Err(EINVAL);
+    }
+    if dst.notify {
+        return Err(EXDEV);
     }
     let result = wait_event(&[&src.rq, &dst.wq], None, true, || {
         let (mut a, mut b) = if src.ino < dst.ino {
@@ -99,26 +292,63 @@ pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool)
             let b = dst.st.lock();
             (src.st.lock(), b)
         };
-        if a.buf.is_empty() && a.writers != 0 {
+        if a.bufs.is_empty() && a.writers != 0 {
             return nonblock.then_some(Err(EAGAIN));
         }
         if b.readers == 0 {
             return Some(Err(EPIPE));
         }
-        let space = PIPE_BUF_SIZE.saturating_sub(b.buf.len());
-        if space == 0 {
+        if b.full() {
             return nonblock.then_some(Err(EAGAIN));
         }
-        let n = len.min(a.buf.len()).min(space);
-        if b.buf.try_reserve(n).is_err() {
-            return Some(Err(ENOMEM));
+        let mut moved = 0;
+        let mut i = 0;
+        while moved < len && !b.full() {
+            let want = len - moved;
+            if consume {
+                let Some(f) = a.bufs.front_mut() else {
+                    break;
+                };
+                let n = f.len();
+                if n <= want {
+                    // The whole slot moves, flags and all.
+                    let pb = a.bufs.pop_front().unwrap();
+                    a.len -= n;
+                    b.len += n;
+                    b.bufs.push_back(pb);
+                    moved += n;
+                } else {
+                    let chunk = f.data[f.off..f.off + want].to_vec();
+                    let packet = f.packet;
+                    f.off += want;
+                    a.len -= want;
+                    b.len += want;
+                    b.bufs.push_back(PBuf {
+                        data: chunk,
+                        off: 0,
+                        merge: false,
+                        packet,
+                    });
+                    moved += want;
+                }
+            } else {
+                let Some(f) = a.bufs.get(i) else {
+                    break;
+                };
+                let n = f.len().min(want);
+                let pb = PBuf {
+                    data: f.data[f.off..f.off + n].to_vec(),
+                    off: 0,
+                    merge: false,
+                    packet: f.packet,
+                };
+                b.len += n;
+                b.bufs.push_back(pb);
+                moved += n;
+                i += 1;
+            }
         }
-        if consume {
-            b.buf.extend(a.buf.drain(..n));
-        } else {
-            b.buf.extend(a.buf.iter().take(n).copied());
-        }
-        Some(Ok(n))
+        Some(Ok(moved))
     })
     .map_err(|_| ERESTARTSYS)?;
     if matches!(result, Ok(n) if n > 0) {
@@ -136,12 +366,17 @@ impl End {
         if !self.read {
             return Err(EBADF);
         }
+        if self.pipe.notify {
+            return Err(EINVAL);
+        }
         let p = &self.pipe;
         let r = wait_event(&[&p.rq], None, true, || {
             let mut s = p.st.lock();
-            if !s.buf.is_empty() {
-                let n = max.min(s.buf.len());
-                Some(Ok(s.buf.drain(..n).collect::<Vec<u8>>()))
+            if s.len > 0 {
+                let mut v = alloc::vec![0u8; max.min(s.len)];
+                let n = s.pop(&mut v);
+                v.truncate(n);
+                Some(Ok(v))
             } else if s.writers == 0 {
                 Some(Ok(Vec::new()))
             } else if nonblock {
@@ -157,18 +392,28 @@ impl End {
 
     /// Return bytes that `take` removed but the consumer did not accept.
     pub fn untake(&self, data: &[u8]) {
-        let mut s = self.pipe.st.lock();
-        for &b in data.iter().rev() {
-            s.buf.push_front(b);
+        if data.is_empty() {
+            return;
         }
+        let mut s = self.pipe.st.lock();
+        s.bufs.push_front(PBuf {
+            data: data.to_vec(),
+            off: 0,
+            merge: false,
+            packet: false,
+        });
+        s.len += data.len();
         drop(s);
         self.pipe.changed();
     }
 
-    /// Wait until the pipe has room; return the free space.
+    /// Wait until the pipe has a free slot; return the free space.
     pub fn wait_space(&self, nonblock: bool) -> KResult<usize> {
         if !self.write {
             return Err(EBADF);
+        }
+        if self.pipe.notify {
+            return Err(EINVAL);
         }
         let p = &self.pipe;
         wait_event(&[&p.wq], None, true, || {
@@ -176,9 +421,8 @@ impl End {
             if s.readers == 0 {
                 return Some(Err(EPIPE));
             }
-            let space = PIPE_BUF_SIZE.saturating_sub(s.buf.len());
-            if space > 0 {
-                Some(Ok(space))
+            if !s.full() {
+                Some(Ok((s.slots - s.bufs.len()) * PAGE))
             } else if nonblock {
                 Some(Err(EAGAIN))
             } else {
@@ -188,14 +432,23 @@ impl End {
         .map_err(|_| ERESTARTSYS)?
     }
 
-    /// Append bytes read after `wait_space`. A racing writer may leave the
-    /// buffer briefly above capacity rather than losing data.
+    /// Append bytes read after `wait_space`, in page slots that don't merge
+    /// (splice, vmsplice). A racing writer may leave the pipe briefly above
+    /// capacity rather than losing data.
     pub fn put(&self, data: &[u8]) -> KResult<()> {
         let mut s = self.pipe.st.lock();
         if s.readers == 0 {
             return Err(EPIPE);
         }
-        s.buf.extend(data);
+        for c in data.chunks(PAGE) {
+            s.bufs.push_back(PBuf {
+                data: c.to_vec(),
+                off: 0,
+                merge: false,
+                packet: false,
+            });
+            s.len += c.len();
+        }
         drop(s);
         self.pipe.changed();
         Ok(())
@@ -217,7 +470,6 @@ impl Node for End {
             gid: self.pipe.gid,
             mode: S_IFIFO | 0o600,
             nlink: 1,
-            size: self.pipe.st.lock().buf.len() as u64,
             ..Default::default()
         }
     }
@@ -237,12 +489,8 @@ impl Node for End {
         let p = &self.pipe;
         let r = wait_event(&[&p.rq], None, true, || {
             let mut s = p.st.lock();
-            if !s.buf.is_empty() {
-                let n = buf.len().min(s.buf.len());
-                for (i, b) in s.buf.drain(..n).enumerate() {
-                    buf[i] = b;
-                }
-                Some(Ok(n))
+            if s.len > 0 {
+                Some(Ok(s.pop(buf)))
             } else if s.writers == 0 {
                 Some(Ok(0))
             } else if nonblock {
@@ -259,25 +507,49 @@ impl Node for End {
         p.changed();
         r
     }
+    /// Linux pipe_write: the sub-page remainder of the write merges into
+    /// the last slot if it fits, the rest fills new page slots; a write of
+    /// up to a page is thus atomic.
     fn write_at(&self, _off: u64, buf: &[u8], nonblock: bool) -> KResult<usize> {
         if !self.write {
             return Err(EBADF);
         }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let p = &self.pipe;
+        let total = buf.len();
         let mut done = 0;
-        while done < buf.len() {
+        {
+            let mut s = p.st.lock();
+            if s.readers == 0 {
+                return Err(EPIPE);
+            }
+            if p.notify {
+                return Err(EXDEV);
+            }
+            let chars = total & (PAGE - 1);
+            if chars != 0 && !self.packet {
+                if let Some(last) = s.bufs.back_mut() {
+                    if last.merge && last.data.len() + chars <= PAGE {
+                        last.data.extend_from_slice(&buf[..chars]);
+                        s.len += chars;
+                        done = chars;
+                    }
+                }
+            }
+        }
+        if done > 0 {
+            p.changed();
+        }
+        while done < total {
             let r = wait_event(&[&p.wq], None, true, || {
                 let mut s = p.st.lock();
                 if s.readers == 0 {
                     return Some(Err(EPIPE));
                 }
-                let space = PIPE_BUF_SIZE.saturating_sub(s.buf.len());
-                let left = buf.len() - done;
-                // Writes up to PIPE_BUF (4096) are atomic.
-                if space > 0 && (left > 4096 || space >= left) {
-                    let n = space.min(left);
-                    s.buf.extend(&buf[done..done + n]);
-                    return Some(Ok(n));
+                if !s.full() {
+                    return Some(Ok(s.push(&buf[done..], !self.packet, self.packet)));
                 }
                 if nonblock { Some(Err(EAGAIN)) } else { None }
             });
@@ -287,11 +559,7 @@ impl Node for End {
                     p.changed();
                 }
                 Ok(Err(e)) => {
-                    return if done > 0 && e == EAGAIN {
-                        Ok(done)
-                    } else {
-                        Err(e)
-                    };
+                    return if done > 0 { Ok(done) } else { Err(e) };
                 }
                 Err(WaitError::Interrupted) => {
                     return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
@@ -307,12 +575,12 @@ impl Node for End {
         if self.write {
             if s.readers == 0 {
                 m |= POLLERR | POLLOUT;
-            } else if s.buf.len() < PIPE_BUF_SIZE {
+            } else if !s.full() {
                 m |= POLLOUT;
             }
         }
         if self.read {
-            if !s.buf.is_empty() {
+            if s.len > 0 {
                 m |= POLLIN;
             }
             if s.writers == 0 {
@@ -322,11 +590,44 @@ impl Node for End {
         m
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
-        if cmd == 0x541b {
-            crate::uaccess::write::<i32>(arg, self.pipe.st.lock().buf.len() as i32)?;
-            return Ok(0);
+        let p = &self.pipe;
+        match cmd {
+            0x541b => {
+                crate::uaccess::write::<i32>(arg, p.st.lock().len as i32)?;
+                Ok(0)
+            }
+            // IOC_WATCH_QUEUE_SET_SIZE: notes of 128 bytes, 32 a page.
+            0x5760 => {
+                if !p.notify {
+                    return Err(ENODEV);
+                }
+                if !(1..=512).contains(&arg) {
+                    return Err(EINVAL);
+                }
+                if p.notes_sized.swap(true, Ordering::Relaxed) {
+                    return Err(EBUSY);
+                }
+                let pages = (arg as usize).div_ceil(32);
+                let mut s = p.st.lock();
+                account(p.user, s.slots, pages);
+                s.slots = pages;
+                Ok(0)
+            }
+            // IOC_WATCH_QUEUE_SET_FILTER: none (NULL) or up to 16 filters.
+            0x5761 => {
+                if !p.notify {
+                    return Err(ENODEV);
+                }
+                if arg != 0 {
+                    let h: [u32; 2] = crate::uaccess::read(arg)?;
+                    if h[0] == 0 || h[0] > 16 || h[1] != 0 {
+                        return Err(EINVAL);
+                    }
+                }
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
         }
-        Err(ENOTTY)
     }
     fn release(&self) {}
     fn as_any(&self) -> &dyn core::any::Any {
@@ -345,9 +646,14 @@ impl Drop for End {
     }
 }
 
-pub fn new_pair() -> (Arc<dyn Node>, Arc<dyn Node>) {
-    let p = Pipe::new();
-    (End::new(p.clone(), true, false), End::new(p, false, true))
+/// A pipe's read and write ends; `packet`: O_DIRECT writes.
+/// `notify`: an O_NOTIFICATION_PIPE.
+pub fn new_pair(packet: bool, notify: bool) -> KResult<(Arc<dyn Node>, Arc<dyn Node>)> {
+    let p = Pipe::new(notify)?;
+    Ok((
+        End::new(p.clone(), true, false, false),
+        End::new(p, false, true, packet),
+    ))
 }
 
 /// Open named FIFOs by (dev, ino) of their inode.
@@ -364,7 +670,7 @@ pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
         match f.iter().find(|(i, _)| *i == ino) {
             Some((_, p)) => p.clone(),
             None => {
-                let p = Pipe::new();
+                let p = Pipe::new(false)?;
                 f.push((ino, p.clone()));
                 p
             }
@@ -379,7 +685,7 @@ pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
         let s = pipe.st.lock();
         (s.r_opens, s.w_opens)
     };
-    let end = End::new(pipe.clone(), read, write);
+    let end = End::new(pipe.clone(), read, write, flags & crate::fd::O_DIRECT != 0);
     // O_RDWR never blocks: the opener is both reader and writer.
     if flags & O_NONBLOCK == 0 && !(read && write) {
         wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
