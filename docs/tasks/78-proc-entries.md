@@ -30,5 +30,4 @@ Remaining. Test: `procent`, identical to Linux 7.0
 - [ ] coredump honouring coredump_filter (uses the default 0x33).
 - [ ] Directory order: getdents lists by name (Linux: table order for
   procfs, newest first on tmpfs).
-- [ ] prctl: unknown options return 0, not EINVAL; PDEATHSIG,
-  CHILD_SUBREAPER, PR_SET_VMA, PR_SET_MM, THP_DISABLE, ... not implemented.
+- [x] prctl: see [79](79-prctl.md).
