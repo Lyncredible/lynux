@@ -229,6 +229,7 @@ pub fn start(cmdline: &str) {
         seccomp: Default::default(),
         restart: None,
         mempolicy: Default::default(),
+        rseq: None,
     };
     let tf = crate::arch::TrapFrame {
         rip: img.entry,

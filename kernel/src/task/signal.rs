@@ -728,6 +728,10 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 restart_syscall(tf, Some(act.flags & SA_RESTART != 0));
                 // A handler runs: a later restart_syscall(2) has nothing to resume.
                 t.inner.lock().restart = None;
+                // Abort any active rseq critical section before pushing the signal frame.
+                if !crate::syscall::rseq::notify_resume(tf) {
+                    continue;
+                }
                 if setup_frame(t, tf, sig, timer, fault, &act).is_err() {
                     // As Linux force_sigsegv: killed by SIGSEGV (with core).
                     let core = super::coredump::dump(SIGSEGV, None);

@@ -62,6 +62,7 @@ def register(test):
     test("mseal", "init=/tests/mseal", ["mseal ok", "mprotect ok", "TEST PASS mseal"], initrd="build/rootfs-base.cpio")
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("aio", "init=/tests/aio", ["setup ok", "rw ok", "poll ok", "pgetevents ok", "TEST PASS aio"], initrd="build/rootfs-base.cpio")
+    test("rseq", "init=/tests/rseq", ["reg ok", "abort ok", "cpu ok", "TEST PASS rseq"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")
