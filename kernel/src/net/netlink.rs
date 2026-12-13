@@ -102,6 +102,7 @@ pub struct NetlinkSocket {
     ns: Arc<NetNs>,
     ino: u64,
     inner: SpinLock<Inner>,
+    filter: super::filter::SockFilter,
 }
 
 impl NetlinkSocket {
@@ -124,6 +125,7 @@ impl NetlinkSocket {
                 queued: 0,
                 rcvtimeo: 0,
             }),
+            filter: Default::default(),
         }))
     }
 
@@ -158,25 +160,41 @@ impl NetlinkSocket {
         Ok(())
     }
 
-    fn queue(&self, msgs: Vec<Vec<u8>>) -> KResult<()> {
+    /// Queue replies: `(message, dump)`. Dump messages are packed into
+    /// datagrams; other replies (and acks) are datagrams of their own.
+    /// Each passes the socket filter.
+    fn queue(&self, msgs: Vec<(Vec<u8>, bool)>) -> KResult<()> {
+        let mut dgrams: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        for (m, dump) in msgs {
+            if !cur.is_empty() && (!dump || cur.len() + m.len() > DGRAM_MAX) {
+                dgrams.push(core::mem::take(&mut cur));
+            }
+            if dump {
+                cur.extend_from_slice(&m);
+            } else {
+                dgrams.push(m);
+            }
+        }
+        if !cur.is_empty() {
+            dgrams.push(cur);
+        }
+        let dgrams: Vec<Vec<u8>> = dgrams
+            .into_iter()
+            .filter_map(|mut d| {
+                let k = self.filter.accept(&super::filter::Packet::plain(&d), 1)?;
+                d.truncate(k);
+                Some(d)
+            })
+            .collect();
         {
             let mut i = self.inner.lock();
-            let n: usize = msgs.iter().map(|m| m.len()).sum();
+            let n: usize = dgrams.iter().map(|m| m.len()).sum();
             if i.queued + n > RCVBUF {
                 return Err(ENOBUFS);
             }
             i.queued += n;
-            // Pack whole messages into datagrams.
-            let mut cur: Vec<u8> = Vec::new();
-            for m in msgs {
-                if !cur.is_empty() && cur.len() + m.len() > DGRAM_MAX {
-                    i.rx.push_back(core::mem::take(&mut cur));
-                }
-                cur.extend_from_slice(&m);
-            }
-            if !cur.is_empty() {
-                i.rx.push_back(cur);
-            }
+            i.rx.extend(dgrams);
         }
         super::wake();
         Ok(())
@@ -202,19 +220,20 @@ impl NetlinkSocket {
             if h.flags & NLM_F_REQUEST == 0 || h.ty < 16 {
                 // Not a request, or a control message: only acked.
                 if h.flags & NLM_F_ACK != 0 {
-                    out.push(error(&h, &m[..16], 0));
+                    out.push((error(&h, &m[..16], 0), false));
                 }
             } else {
                 let mut r = Vec::new();
                 let res = route(&self.ns, &h, &m[16..], &mut r);
                 let ack = h.flags & NLM_F_ACK != 0;
-                if let Ok(true) = res {
+                let dump = matches!(res, Ok(true));
+                if dump {
                     r.push(msg(NLMSG_DONE, NLM_F_MULTI, &h, &0i32.to_le_bytes()));
                 }
-                out.append(&mut r);
+                out.extend(r.into_iter().map(|m| (m, dump)));
                 match res {
-                    Err(e) => out.push(error(&h, m, -e.0)),
-                    Ok(_) if ack => out.push(error(&h, &m[..16], 0)),
+                    Err(e) => out.push((error(&h, m, -e.0), false)),
+                    Ok(_) if ack => out.push((error(&h, &m[..16], 0), false)),
                     _ => {}
                 }
             }
@@ -868,6 +887,10 @@ impl SocketOps for NetlinkSocket {
     fn peername(&self) -> KResult<SockAddr> {
         Ok(SockAddr::Netlink(0, 0))
     }
+    fn filter(&self) -> Option<&super::filter::SockFilter> {
+        Some(&self.filter)
+    }
+
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
         match (level, name) {
             (1, 20) => self.inner.lock().rcvtimeo = timeval_ns(v), // SO_RCVTIMEO

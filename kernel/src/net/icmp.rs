@@ -56,6 +56,7 @@ pub struct IcmpSocket {
     /// Echo replies taken from the stack, not yet read: ICMP message,
     /// source, hop limit.
     pending: SpinLock<VecDeque<Reply>>,
+    filter: super::filter::SockFilter,
 }
 
 impl IcmpSocket {
@@ -66,6 +67,7 @@ impl IcmpSocket {
             ino: crate::fs::procfs_ino(),
             st: SpinLock::new(St::default()),
             pending: SpinLock::new(VecDeque::new()),
+            filter: Default::default(),
         })
     }
 
@@ -158,7 +160,16 @@ impl IcmpSocket {
                         if !self.v6 {
                             super::bump(&self.ns.stats.icmp_in_echorep);
                         }
-                        q.push_back((icmp.to_vec(), src, hops));
+                        // The filter sees the ICMP message.
+                        let p = super::filter::Packet {
+                            data: icmp,
+                            net: &b[..b.len() - icmp.len()],
+                            protocol: if self.v6 { 0x86dd } else { 0x0800 },
+                            dev: Some(super::filter::dev_for(src)),
+                        };
+                        if let Some(k) = self.filter.accept(&p, 1) {
+                            q.push_back((icmp[..k].to_vec(), src, hops));
+                        }
                     }
                 }
             });
@@ -206,7 +217,7 @@ fn icmp_valid(src: IpAddress, dst: IpAddress, icmp: &[u8]) -> bool {
 }
 
 /// The Internet checksum of `parts`, concatenated.
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum: u32 = 0;
     for p in parts {
         for c in p.chunks(2) {
@@ -439,6 +450,10 @@ impl SocketOps for IcmpSocket {
             IpAddress::Ipv6(a) => Ok(SockAddr::Inet6(a, 0, 0)),
         }
     }
+    fn filter(&self) -> Option<&super::filter::SockFilter> {
+        Some(&self.filter)
+    }
+
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
         let iv = v
             .get(..4)

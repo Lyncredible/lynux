@@ -58,6 +58,8 @@ struct QState {
 struct Queue {
     st: SpinLock<QState>,
     wq: WaitQueue,
+    /// The receiving socket's filter (datagrams only, as Linux).
+    filter: super::filter::SockFilter,
 }
 
 impl Queue {
@@ -65,6 +67,7 @@ impl Queue {
         Arc::new(Queue {
             st: SpinLock::new(QState::default()),
             wq: WaitQueue::new(),
+            filter: Default::default(),
         })
     }
     fn wake(&self) {
@@ -536,6 +539,13 @@ impl SocketOps for UnixSocket {
             if buf.len() > CAP {
                 return Err(EMSGSIZE);
             }
+            // The receiver's filter: a dropped datagram still counts as
+            // sent; a kept one may be trimmed.
+            let sent = buf.len();
+            let buf = match q.filter.accept(&super::filter::Packet::plain(buf), 1) {
+                None => return Ok(sent),
+                Some(k) => &buf[..k],
+            };
             let mut anc = Some(anc);
             return wait(&[&q.wq], timeo, || {
                 let mut s = q.st.lock();
@@ -559,7 +569,7 @@ impl SocketOps for UnixSocket {
                 });
                 drop(s);
                 q.ready();
-                Some(Ok(buf.len()))
+                Some(Ok(sent))
             });
         }
         // Stream: queue as much as fits, blocking for the rest unless non-blocking.
@@ -765,6 +775,10 @@ impl SocketOps for UnixSocket {
             (_, Some((_, n))) => Ok(SockAddr::Unix(n.clone())),
             _ => Err(ENOTCONN),
         }
+    }
+
+    fn filter(&self) -> Option<&super::filter::SockFilter> {
+        Some(&self.rx.filter)
     }
 
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {

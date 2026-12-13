@@ -110,3 +110,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 89 | [Directory listing order (getdents)](tasks/89-dirorder.md) | [x] |
 | 90 | [Address-space layout: mmap base, [vvar]/[vdso], [vsyscall], ASLR](tasks/90-layout.md) | [x] |
 | 91 | [io_uring](tasks/91-io-uring.md) | [x] |
+| 92 | [Classic BPF socket filters](tasks/92-sockfilter.md) | [x] |
