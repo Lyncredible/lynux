@@ -270,6 +270,7 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
                 userfaultfd::FaultAction::None => {}
             }
         }
+        let blocks = t.ctr.c[task::acct::INBLOCK].load(core::sync::atomic::Ordering::Relaxed);
         let r = {
             let mut m = mm.inner.lock();
             // Instruction fetch from a mapping without PROT_EXEC.
@@ -280,7 +281,10 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             }
         };
         match r {
-            Ok(()) => return true,
+            Ok(()) => {
+                task::acct::fault_done(&t, blocks);
+                return true;
+            }
             // Free memory by killing a process; the fault then retries.
             Err(errno::ENOMEM) => {
                 oom::global();
@@ -373,12 +377,17 @@ pub fn kernel_page_fault(tf: &mut arch::TrapFrame, addr: u64) -> bool {
     if addr >= mm::paging::USER_TOP || !task::has_current() {
         return false;
     }
-    let mm = task::current().mm();
+    let t = task::current();
+    let mm = t.mm();
     let Some(mut g) = mm.inner.lock_unless_held() else {
         return false;
     };
-    let _ = tf;
-    g.fault(addr, tf.error & 2 != 0).is_ok()
+    let blocks = t.ctr.c[task::acct::INBLOCK].load(core::sync::atomic::Ordering::Relaxed);
+    let ok = g.fault(addr, tf.error & 2 != 0).is_ok();
+    if ok {
+        task::acct::fault_done(t, blocks);
+    }
+    ok
 }
 
 fn main(boot: BootInfo) -> ! {

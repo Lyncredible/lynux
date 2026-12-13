@@ -713,7 +713,8 @@ fn wait_common(
             let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
-            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
+            let ctr = crate::task::acct::reaped_counters(c);
+            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss, ctr);
         }
         if !nowait {
             // A traced thread's exit is only removed from the tracee list.
