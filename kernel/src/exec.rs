@@ -366,6 +366,8 @@ pub fn load(
         .iter()
         .flat_map(|&(k, v)| k.to_le_bytes().into_iter().chain(v.to_le_bytes()))
         .collect();
+    // Linux keeps AT_VECTOR_SIZE words.
+    m.auxv.resize(crate::syscall::prctl::SAVED_AUXV, 0);
     m.layout.start_stack = sp;
     m.arg_start = str_base + argv_offs.first().copied().unwrap_or(0);
     m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);

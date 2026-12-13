@@ -288,7 +288,11 @@ impl Node for MemFile {
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         if self.auxv {
             let mm = self.mm.as_ref().ok_or(EIO)?;
-            let v = mm.inner.lock().auxv.clone();
+            let mut v = mm.inner.lock().auxv.clone();
+            // Up to and including AT_NULL.
+            if let Some(i) = v.chunks(16).position(|e| e[..8] == [0; 8]) {
+                v.truncate((i + 1) * 16);
+            }
             let s = (off as usize).min(v.len());
             let n = buf.len().min(v.len() - s);
             buf[..n].copy_from_slice(&v[s..s + n]);
@@ -628,11 +632,35 @@ fn cmdline_of(t: &task::Task, env: bool) -> Vec<u8> {
             (m.arg_start, m.arg_end, m.root)
         }
     };
+    let byte = |a: u64| {
+        crate::mm::paging::translate(root, a).map(|pa| unsafe { *crate::phys_to_virt(pa) })
+    };
+    if s >= e {
+        return Vec::new();
+    }
+    // setproctitle(): a non-NUL last argument byte means the arguments
+    // were rewritten, possibly past their end into the environment; read
+    // up to the first NUL (Linux's get_mm_proctitle, one page at most).
+    let mut proctitle = false;
+    let mut e = e;
+    if !env && byte(e - 1).is_some_and(|c| c != 0) {
+        proctitle = true;
+        let m = mm.inner.lock();
+        if m.env_start == e && m.env_end >= m.env_start {
+            e = m.env_end;
+        }
+        e = e.min(s + 4096);
+    }
     let mut out = Vec::new();
     let mut a = s;
     while a < e && out.len() < 65536 {
-        match crate::mm::paging::translate(root, a) {
-            Some(pa) => out.push(unsafe { *crate::phys_to_virt(pa) }),
+        match byte(a) {
+            Some(c) => {
+                out.push(c);
+                if proctitle && c == 0 {
+                    break;
+                }
+            }
             None => break,
         }
         a += 1;
