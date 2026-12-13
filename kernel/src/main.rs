@@ -54,6 +54,7 @@ pub mod timerfd;
 pub mod trap;
 pub mod tty;
 pub mod uaccess;
+pub mod userfaultfd;
 pub mod userns;
 pub mod vt;
 
@@ -247,6 +248,16 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         let addr = arch::read_cr2();
         let write = tf.error & 2 != 0;
         let mm = t.mm();
+        if tf.error & 1 == 0 {
+            match userfaultfd::handle_fault(&mm, addr, write) {
+                userfaultfd::FaultAction::Handled => return true,
+                userfaultfd::FaultAction::Sigbus => {
+                    force_signal(&t, SIGBUS, 2, addr);
+                    return true;
+                }
+                userfaultfd::FaultAction::None => {}
+            }
+        }
         let r = {
             let mut m = mm.inner.lock();
             // Instruction fetch from a mapping without PROT_EXEC.
