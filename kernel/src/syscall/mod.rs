@@ -456,7 +456,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
-        275 | 276 | 278 => Err(ENOSYS), // splice, tee, vmsplice: callers fall back
+        276 => sys_tee(i(a[0]), i(a[1]), a[2] as usize, a[3] as u32),
+        275 => sys_splice(i(a[0]), a[1], i(a[2]), a[3], a[4] as usize, a[5] as u32),
+        278 => Err(ENOSYS), // vmsplice: callers fall back
         435 => proc::sys_clone3(tf, a[0], a[1]),
         436 => sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32),
         437 => sys_openat2(i(a[0]), a[1], a[2], a[3]),
@@ -472,8 +474,12 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
-        // Called directly, there is no interrupted call to restart.
-        219 => Err(EINTR),
+        // Resume a call interrupted with ERESTART_RESTARTBLOCK; called
+        // directly, there is nothing to restart.
+        219 => {
+            let r = crate::task::current().inner.lock().restart.take();
+            r.map_or(Err(EINTR), |f| f())
+        }
         _ => {
             crate::kprintln!(
                 "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",

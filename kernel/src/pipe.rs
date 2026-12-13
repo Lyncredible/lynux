@@ -6,6 +6,7 @@ use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PIPE_BUF_SIZE: usize = 65536;
@@ -77,6 +78,130 @@ impl End {
     }
 }
 
+pub fn as_end(node: &dyn Node) -> Option<&End> {
+    node.as_any().downcast_ref::<End>()
+}
+
+/// Copy (tee) or move (splice) a prefix between two distinct pipes. Acquire
+/// both locks in inode order so simultaneous opposite transfers are safe.
+pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool) -> KResult<usize> {
+    if !from.read || !to.write {
+        return Err(EBADF);
+    }
+    let (src, dst) = (&from.pipe, &to.pipe);
+    if Arc::ptr_eq(src, dst) {
+        return Err(EINVAL);
+    }
+    let result = wait_event(&[&src.rq, &dst.wq], None, true, || {
+        let (mut a, mut b) = if src.ino < dst.ino {
+            (src.st.lock(), dst.st.lock())
+        } else {
+            let b = dst.st.lock();
+            (src.st.lock(), b)
+        };
+        if a.buf.is_empty() && a.writers != 0 {
+            return nonblock.then_some(Err(EAGAIN));
+        }
+        if b.readers == 0 {
+            return Some(Err(EPIPE));
+        }
+        let space = PIPE_BUF_SIZE.saturating_sub(b.buf.len());
+        if space == 0 {
+            return nonblock.then_some(Err(EAGAIN));
+        }
+        let n = len.min(a.buf.len()).min(space);
+        if b.buf.try_reserve(n).is_err() {
+            return Some(Err(ENOMEM));
+        }
+        if consume {
+            b.buf.extend(a.buf.drain(..n));
+        } else {
+            b.buf.extend(a.buf.iter().take(n).copied());
+        }
+        Some(Ok(n))
+    })
+    .map_err(|_| ERESTARTSYS)?;
+    if matches!(result, Ok(n) if n > 0) {
+        dst.changed();
+        if consume {
+            src.changed();
+        }
+    }
+    result
+}
+
+impl End {
+    /// Remove up to `max` bytes once any are buffered; empty at EOF.
+    pub fn take(&self, max: usize, nonblock: bool) -> KResult<Vec<u8>> {
+        if !self.read {
+            return Err(EBADF);
+        }
+        let p = &self.pipe;
+        let r = wait_event(&[&p.rq], None, true, || {
+            let mut s = p.st.lock();
+            if !s.buf.is_empty() {
+                let n = max.min(s.buf.len());
+                Some(Ok(s.buf.drain(..n).collect::<Vec<u8>>()))
+            } else if s.writers == 0 {
+                Some(Ok(Vec::new()))
+            } else if nonblock {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            }
+        })
+        .map_err(|_| ERESTARTSYS)?;
+        p.changed();
+        r
+    }
+
+    /// Return bytes that `take` removed but the consumer did not accept.
+    pub fn untake(&self, data: &[u8]) {
+        let mut s = self.pipe.st.lock();
+        for &b in data.iter().rev() {
+            s.buf.push_front(b);
+        }
+        drop(s);
+        self.pipe.changed();
+    }
+
+    /// Wait until the pipe has room; return the free space.
+    pub fn wait_space(&self, nonblock: bool) -> KResult<usize> {
+        if !self.write {
+            return Err(EBADF);
+        }
+        let p = &self.pipe;
+        wait_event(&[&p.wq], None, true, || {
+            let s = p.st.lock();
+            if s.readers == 0 {
+                return Some(Err(EPIPE));
+            }
+            let space = PIPE_BUF_SIZE.saturating_sub(s.buf.len());
+            if space > 0 {
+                Some(Ok(space))
+            } else if nonblock {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            }
+        })
+        .map_err(|_| ERESTARTSYS)?
+    }
+
+    /// Append bytes read after `wait_space`. A racing writer may leave the
+    /// buffer briefly above capacity rather than losing data.
+    pub fn put(&self, data: &[u8]) -> KResult<()> {
+        let mut s = self.pipe.st.lock();
+        if s.readers == 0 {
+            return Err(EPIPE);
+        }
+        s.buf.extend(data);
+        drop(s);
+        self.pipe.changed();
+        Ok(())
+    }
+}
+
 impl Node for End {
     fn stat(&self) -> Stat {
         Stat {
@@ -140,7 +265,7 @@ impl Node for End {
                 if s.readers == 0 {
                     return Some(Err(EPIPE));
                 }
-                let space = PIPE_BUF_SIZE - s.buf.len();
+                let space = PIPE_BUF_SIZE.saturating_sub(s.buf.len());
                 let left = buf.len() - done;
                 // Writes up to PIPE_BUF (4096) are atomic.
                 if space > 0 && (left > 4096 || space >= left) {

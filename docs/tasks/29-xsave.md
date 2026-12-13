@@ -34,6 +34,15 @@ MPX components and reports XCR0 0x1f, a 1088-byte area and a 48-byte
 layout. Lynux initially reported 0x7 and 832 bytes. Both now agree.
 
 - [x] Include BNDREGS and BNDCSR together when supported and emit one layout per core.
-- [ ] Check the CI failure on an AVX-512 runner. The local host lacks
-  AVX-512. The extra image includes readelf for the existing failure
-  diagnostics. Older GDB versions may infer offsets from the note size.
+- [x] CI failure on an AVX-512 runner: the core's NT_X86_XSTATE was
+  2432 bytes (compact AVX-512 layout, no PKRU -- the hypervisor masks
+  PKU from the guest). gdb (15.1 in the Ubuntu 24.04 image, still 17)
+  guesses a core's layout from (xcr0, size) with a five-case table
+  (2696/2440 with PKRU, 2688, 1088, 832) that has no 2432 case, so it
+  fell back to an x87 target description and `$ymm3` was not a vector
+  ("Attempt to extract a component of a value that is not a
+  structure"). Linux's core on the same VM fares the same; the layout
+  note above is the eventual fix once gdb reads it. The avx test now
+  verifies the core directly (ymm3 bytes at the layout note's AVX
+  offset, xcr0/layout consistency) and requires gdb's reading only
+  for (xcr0, size) combinations gdb can guess.

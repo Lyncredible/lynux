@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s (errno=%d)\n", __FILE__, __LINE__, #c, errno); exit(1); } } while (0)
+#define STAGE(s) do { const char *m = "STAGE " s "\n"; (void)!write(2, m, strlen(m)); } while (0)
 
 static int o2(int dfd, const char *p, unsigned long long flags, unsigned long long res) {
     struct open_how h = {.flags = flags, .resolve = res};
@@ -160,9 +161,11 @@ static void cred_race(void) {
         CHECK(syscall(SYS_setresuid, -1, want, -1) == 0);
         CHECK(getresuid(&r, &e, &sv) == 0 && e == want && r == 0 && sv == 0);
     }
+    STAGE("cred-race-loop-done");
     atomic_store(&stop_ids, 1);
     void *rv;
     CHECK(pthread_join(t, &rv) == 0 && rv == NULL);
+    STAGE("cred-race-joined");
 }
 
 // Cross-process access (pidfd_getfd, process_vm_readv, ptrace attach) needs
@@ -185,7 +188,9 @@ static void access_tests(void) {
         _exit(0);
     }
     int rst;
+    STAGE("cred-race-started");
     CHECK(waitpid(r, &rst, 0) == r && WIFEXITED(rst) && WEXITSTATUS(rst) == 0);
+    STAGE("cred-race-done");
     pid_t k = fork();
     if (k == 0) {
         // Drop to uid/gid 1000: the root parent is no longer accessible.
@@ -311,7 +316,9 @@ static void pidfd_tests(void) {
         if (read(gate[0], &c, 1) != 1) _exit(4);
         _exit(3);
     }
+    STAGE("waitid-stop1");
     CHECK(waitid(P_PID, k, &si, WSTOPPED) == 0 && si.si_code == CLD_STOPPED && si.si_status == SIGSTOP);
+    STAGE("waitid-cont1");
     kill(k, SIGCONT);
     CHECK(waitid(P_PID, k, &si, WCONTINUED) == 0 && si.si_code == CLD_CONTINUED && si.si_status == SIGCONT);
     close(gate[0]);
@@ -327,7 +334,9 @@ static void pidfd_tests(void) {
         raise(SIGSTOP);
         _exit(5);
     }
+    STAGE("waitid-stop2");
     CHECK(waitid(P_PID, k, &si, WSTOPPED) == 0 && si.si_code == CLD_STOPPED);
+    STAGE("waitid-cont2");
     CHECK(kill(k, SIGCONT) == 0);
     CHECK(waitid(P_PID, k, &si, WEXITED | WNOWAIT) == 0 && si.si_status == 5);
     CHECK(waitid(P_PID, k, &si, WCONTINUED | WNOHANG) == -1 && errno == ECHILD);
@@ -359,9 +368,13 @@ static void pidfd_tests(void) {
 }
 
 int main(void) {
+    STAGE("openat2");
     openat2_tests();
+    STAGE("pidfd");
     pidfd_tests();
+    STAGE("access");
     access_tests();
+    STAGE("done");
     printf("TEST PASS procfd\n");
     return 0;
 }
