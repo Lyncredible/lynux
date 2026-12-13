@@ -240,6 +240,9 @@ int main(void) {
             _exit(1);
         int f = open("/t/f", O_RDONLY);
         show("non-owner lease", fcntl(f, F_SETLEASE, F_RDLCK));
+        show("non-owner unlock", fcntl(f, F_SETLEASE, F_UNLCK));
+        int dfd = open("/t", O_RDONLY);
+        show("non-owner dir lease", fcntl(dfd, F_SETLEASE, F_RDLCK));
         fflush(stdout);
         _exit(0);
     }
@@ -262,6 +265,25 @@ int main(void) {
     show("getlease disabled", fcntl(fd, F_GETLEASE));
     close(fd);
     sysctl("/proc/sys/fs/leases-enable", "1");
+    int pp[2];
+    pipe(pp);
+    show("pipe unlock", fcntl(pp[0], F_SETLEASE, F_UNLCK));
+    show("pipe lease", fcntl(pp[0], F_SETLEASE, F_RDLCK));
+    close(pp[0]);
+    close(pp[1]);
+    // proc_dointvec: signed, unclamped.
+    sysctl("/proc/sys/fs/dir-notify-enable", "5");
+    sysctl("/proc/sys/fs/lease-break-time", "-1");
+    sysctl("/proc/sys/fs/leases-enable", "x");
+    {
+        char b[32] = "";
+        int r = open("/proc/sys/fs/lease-break-time", O_RDONLY);
+        read(r, b, sizeof b - 1);
+        close(r);
+        printf("lease-break-time read: %s", b);
+    }
+    sysctl("/proc/sys/fs/lease-break-time", "45");
+    sysctl("/proc/sys/fs/dir-notify-enable", "1");
 
     // dnotify.
     mkdir("/t/d", 0777);
