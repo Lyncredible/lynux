@@ -51,6 +51,8 @@ pub enum SockAddr {
     Unix(alloc::string::String),
     /// Port id, multicast groups.
     Netlink(u32, u32),
+    /// Another family's sockaddr, as is (AF_PACKET's sockaddr_ll).
+    Raw(Vec<u8>),
 }
 
 impl SockAddr {
@@ -104,11 +106,13 @@ impl SockAddr {
                 let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
                 Ok(SockAddr::Netlink(w(4), w(8)))
             }
+            super::packet::AF_PACKET => Ok(SockAddr::Raw(b)),
             _ => Err(EAFNOSUPPORT),
         }
     }
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
+            SockAddr::Raw(b) => b.clone(),
             SockAddr::Unspec => vec![0, 0],
             SockAddr::Inet(ip, port) => {
                 let mut v = vec![0u8; 16];
