@@ -374,6 +374,14 @@ pub fn load(
     if total > (STACK_SIZE / 4) as usize {
         return Err(E2BIG);
     }
+    // As Linux's setup_arg_pages: the stack starts as the pages in use
+    // plus 128 KiB, and grows on faults below (MmInner::grow_stack).
+    m.set_start(
+        STACK_TOP - STACK_SIZE,
+        page_down(sp)
+            .saturating_sub(128 << 10)
+            .max(STACK_TOP - STACK_SIZE),
+    );
     m.prefault(sp, total as u64, true)?;
     let root = m.root;
     let copy_out = |addr: u64, data: &[u8]| -> KResult<()> {
@@ -438,8 +446,13 @@ pub fn resolve_script(
         let fsx = t.fs().lock().clone();
         let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?;
         node = r.node;
-        exe = Some(r.path);
         crate::fs::perm::may_exec(&*node)?;
+        crate::landlock::check_path(
+            &r.path,
+            Some(&node),
+            crate::landlock::FS_EXECUTE | crate::landlock::FS_READ_FILE,
+        )?;
+        exe = Some(r.path);
         path = interp.to_string();
     }
     Err(ELOOP)

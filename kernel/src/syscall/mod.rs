@@ -263,6 +263,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         62 => sig::sys_kill(i(a[0]), a[1] as u32),
         129 => sig::sys_sigqueueinfo(i(a[0]), None, a[1] as u32, a[2]),
         297 => sig::sys_sigqueueinfo(i(a[0]), Some(i(a[1])), a[2] as u32, a[3]),
+        298 => crate::perf::sys_perf_event_open(a[0], i(a[1]), i(a[2]), i(a[3]), a[4]),
         63 => misc::sys_uname(a[0]),
         170 | 171 => misc::sys_setname(a[0], a[1], nr == 171),
         272 => proc::sys_unshare(a[0]),
@@ -424,6 +425,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         150 => mm::sys_mlock(a[0], a[1], 0, false),
         151 => mm::sys_mlockall(a[0] as u32),
         152 => Ok(0), // munlockall
+        154 => misc::sys_modify_ldt(i(a[0]), a[1], a[2]),
         187 => sys_readahead(i(a[0])),
         277 => sys_sync_file_range(i(a[0]), a[1] as i64, a[2] as i64, a[3] as u32),
         309 => {
@@ -438,6 +440,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
         296 if (a[3] as i64) < 0 => Err(EINVAL),
         296 => sys_pwritev2(i(a[0]), a[1], a[2], a[3] as i64, 0),
+        300 => crate::fanotify::sys_fanotify_init(a[0] as u32, a[1] as u32),
+        301 => crate::fanotify::sys_fanotify_mark(i(a[0]), a[1] as u32, a[2], i(a[3]), a[4]),
         302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),
         316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
@@ -463,6 +467,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         243 => crate::mqueue::sys_mq_timedreceive(i(a[0]), a[1], a[2], a[3], a[4]),
         244 => crate::mqueue::sys_mq_notify(i(a[0]), a[1]),
         245 => crate::mqueue::sys_mq_getsetattr(i(a[0]), a[1], a[2]),
+        248 => crate::keys::sys_add_key(a[0], a[1], a[2], a[3] as usize, i(a[4])),
+        249 => crate::keys::sys_request_key(a[0], a[1], a[2], i(a[3])),
+        250 => crate::keys::sys_keyctl(i(a[0]), a[1], a[2], a[3], a[4]),
         317 => crate::seccomp::sys_seccomp(a[0] as u32, a[1] as u32, a[2]),
         428 => mountapi::sys_open_tree(a[0] as i32, a[1], a[2] as u32),
         429 => mountapi::sys_move_mount(a[0] as i32, a[1], a[2] as i32, a[3], a[4] as u32),
@@ -480,6 +487,18 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         323 => crate::userfaultfd::sys_userfaultfd(a[0] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
+        // uretprobe: only the uretprobe trampoline may call it; anyone
+        // else gets SIGILL (SI_KERNEL). uprobe: likewise, EPROTO.
+        335 => {
+            crate::force_signal(
+                &crate::task::current_arc(),
+                crate::task::signal::SIGILL,
+                0x80,
+                0,
+            );
+            Err(ENOSYS)
+        }
+        336 => Err(EPROTO),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
@@ -497,7 +516,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         103 => misc::sys_syslog(i(a[0]), a[1], i(a[2])),
         324 => misc::sys_membarrier(i(a[0]), a[1] as u32, i(a[2])),
         // landlock: not enabled, as a kernel booted without it.
-        444..=446 => Err(EOPNOTSUPP),
+        444 => crate::landlock::sys_create_ruleset(a[0], a[1], a[2] as u32),
+        445 => crate::landlock::sys_add_rule(i(a[0]), a[1] as u32, a[2], a[3] as u32),
+        446 => crate::landlock::sys_restrict_self(i(a[0]), a[1] as u32),
         303 => misc::sys_name_to_handle_at(i(a[0]), a[1], a[2], a[3], a[4] as u32),
         136 => misc::sys_ustat(a[0] as u32, a[1]),
         139 => misc::sys_sysfs(i(a[0]), a[1], a[2]),

@@ -102,6 +102,31 @@ fn genf(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn No
 
 /// A writable control file (/proc/<pid>/uid_map, ...): reads generate the
 /// content, writes go to `put(offset, bytes)`. Owned by `owner()`.
+/// A root-writable integer sysctl: `f(Some(v))` sets, `f(None)` reads.
+fn perf_ctl(ino: u64, f: fn(Option<i64>) -> KResult<i64>) -> Arc<dyn Node> {
+    Arc::new(CtlFile {
+        ino,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || format!("{}\n", f(None).unwrap_or(0)).into_bytes()),
+        put: Box::new(move |_, b| {
+            let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+            let v: i64 = s.trim().parse().map_err(|_| EINVAL)?;
+            f(Some(v))?;
+            Ok(b.len())
+        }),
+    })
+}
+
+fn u64_ctl(a: &core::sync::atomic::AtomicU64, v: Option<i64>, lo: i64, hi: i64) -> KResult<i64> {
+    if let Some(v) = v {
+        if v < lo || v > hi {
+            return Err(EINVAL);
+        }
+        a.store(v as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(a.load(core::sync::atomic::Ordering::Relaxed) as i64)
+}
+
 struct CtlFile {
     ino: u64,
     owner: Box<dyn Fn() -> (u32, u32) + Send + Sync>,
@@ -2217,6 +2242,12 @@ fn sys_dir() -> Arc<dyn Node> {
                         "core_uses_pid",
                         "acct",
                         "random",
+                        "perf_event_paranoid",
+                        "perf_event_max_sample_rate",
+                        "perf_event_max_stack",
+                        "perf_event_mlock_kb",
+                        "perf_event_max_contexts_per_stack",
+                        "perf_cpu_time_max_percent",
                     ]
                     .iter()
                     .chain(crate::ipc::SYSCTLS.iter())
@@ -2250,6 +2281,28 @@ fn sys_dir() -> Arc<dyn Node> {
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
                         "acct" => genf(120, || b"4\t2\t30\n".to_vec()),
+                        "perf_event_paranoid" => perf_ctl(122, |v| {
+                            if let Some(v) = v {
+                                let v = i32::try_from(v).map_err(|_| EINVAL)?;
+                                crate::perf::PARANOID
+                                    .store(v, core::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(
+                                crate::perf::PARANOID.load(core::sync::atomic::Ordering::Relaxed)
+                                    as i64,
+                            )
+                        }),
+                        "perf_event_max_sample_rate" => perf_ctl(123, |v| {
+                            u64_ctl(&crate::perf::MAX_SAMPLE_RATE, v, 1, i32::MAX as i64)
+                        }),
+                        "perf_event_max_stack" => {
+                            perf_ctl(124, |v| u64_ctl(&crate::perf::MAX_STACK, v, 0, 1024))
+                        }
+                        "perf_event_mlock_kb" => perf_ctl(125, |v| {
+                            u64_ctl(&crate::perf::MLOCK_KB, v, 0, i32::MAX as i64)
+                        }),
+                        "perf_event_max_contexts_per_stack" => genf(126, || b"8\n".to_vec()),
+                        "perf_cpu_time_max_percent" => genf(127, || b"25\n".to_vec()),
                         "core_pattern" => Arc::new(CtlFile {
                             ino: 118,
                             owner: Box::new(|| (0, 0)),

@@ -9,7 +9,7 @@ pub mod signal;
 pub mod switch;
 pub mod wait;
 
-use crate::arch::{TrapFrame, gdt, msr};
+use crate::arch::{TrapFrame, gdt};
 use crate::fd::FdTable;
 use crate::fs::path::Base;
 use crate::mm::vm::Mm;
@@ -66,6 +66,8 @@ pub struct TaskInner {
     pub robust_list: u64,
     pub fs_base: u64,
     pub gs_base: u64,
+    /// User ds/es/fs/gs selectors, saved when switched out.
+    pub segs: gdt::Segs,
     pub altstack: signal::AltStack,
     pub comm: String,
     /// Details of a pending synchronous fault signal (si_code, si_addr).
@@ -80,6 +82,18 @@ pub struct TaskInner {
     pub mempolicy: crate::mm::vm::MemPolicy,
     /// Restartable sequence area (rseq(2)), per thread.
     pub rseq: Option<crate::syscall::rseq::Rseq>,
+    /// Per-thread keyring (KEY_SPEC_THREAD_KEYRING).
+    pub thread_keyring: Option<i32>,
+    /// arch_prctl state: inherited by clone, reset by exec.
+    pub arch: ArchState,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ArchState {
+    /// ARCH_SET_CPUID 0: CPUID faults (#GP, SIGSEGV).
+    pub nocpuid: bool,
+    /// ARCH_SHSTK_LOCK'ed shadow-stack features.
+    pub shstk_locked: u64,
 }
 
 pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
@@ -160,6 +174,11 @@ pub struct Task {
     /// Scheduler statistics (/proc/pid/schedstat): ns on a CPU and waiting
     /// on the run queue, times run; when it last got a CPU or was queued.
     pub sched_stat: SchedStat,
+    /// perf events counting this task, and those it created (prctl).
+    pub perf: SpinLock<Vec<Arc<crate::perf::Event>>>,
+    pub perf_owned: SpinLock<Vec<alloc::sync::Weak<crate::perf::Event>>>,
+    /// Landlock domain (inherited by clone, kept across execve).
+    pub landlock: SpinLock<Option<Arc<crate::landlock::Domain>>>,
     /// Created by fork/clone and not yet exec'ed (PF_FORKNOEXEC).
     pub forked: AtomicBool,
 }
@@ -171,6 +190,7 @@ pub struct SchedStat {
     pub pcount: AtomicU64,
     pub ran_at: AtomicU64,
     pub queued_at: AtomicU64,
+    pub migrations: AtomicU64,
 }
 
 impl Task {
@@ -335,6 +355,8 @@ pub struct Process {
     pub oom_score_adj_min: core::sync::atomic::AtomicI32,
     /// Chosen by the OOM killer and not yet gone.
     pub oom_victim: core::sync::atomic::AtomicBool,
+    /// Process and session keyrings.
+    pub keys: SpinLock<crate::keys::ProcKeys>,
 }
 
 impl Process {
@@ -398,6 +420,7 @@ impl Process {
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
+            keys: SpinLock::new(crate::keys::ProcKeys::default()),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -518,6 +541,9 @@ pub fn new_task(
         times: acct::Times::default(),
         ctr: acct::Counters::default(),
         sched_stat: SchedStat::default(),
+        perf: SpinLock::new(Vec::new()),
+        perf_owned: SpinLock::new(Vec::new()),
+        landlock: SpinLock::new(None),
         forked: AtomicBool::new(true),
     });
     *t.trap_frame() = *tf;
@@ -571,6 +597,7 @@ fn make_idle() {
         robust_list: 0,
         fs_base: 0,
         gs_base: 0,
+        segs: Default::default(),
         altstack: Default::default(),
         comm: "idle".into(),
         fault: None,
@@ -579,6 +606,8 @@ fn make_idle() {
         restart: None,
         mempolicy: Default::default(),
         rseq: None,
+        thread_keyring: None,
+        arch: Default::default(),
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
@@ -691,7 +720,11 @@ pub fn schedule() {
         };
         n.set_state(State::Running);
         n.on_cpu.store(true, Ordering::Relaxed);
-        n.cpu.store(cpu.id, Ordering::Relaxed);
+        let from = n.cpu.swap(cpu.id, Ordering::Relaxed);
+        if from != cpu.id && n.tid != 0 && n.sched_stat.pcount.load(Ordering::Relaxed) != 0 {
+            n.sched_stat.migrations.fetch_add(1, Ordering::Relaxed);
+            cpu.ev[crate::smp::EV_MIGRATIONS].fetch_add(1, Ordering::Relaxed);
+        }
         cpu.idle_now.store(n.tid == 0, Ordering::SeqCst);
         let requeue_any = requeue;
         let requeue = requeue && !Arc::ptr_eq(&n, &prev);
@@ -705,6 +738,7 @@ pub fn schedule() {
         return;
     }
     acct::CTXT.fetch_add(1, Ordering::Relaxed);
+    cpu.ev[crate::smp::EV_CSW].fetch_add(1, Ordering::Relaxed);
     {
         // Voluntary: it sleeps; involuntary: preempted or yielding.
         let now = crate::arch::time::monotonic_ns();
@@ -740,15 +774,21 @@ pub fn schedule() {
         ptrace::switch_debugregs(&prev, &next);
         cpu.kstack_top.set(next.kstack_top());
         gdt::set_kernel_stack(next.kstack_top());
-        let (nmm, fs_base, gs_base) = {
+        let psegs = gdt::save_segs();
+        prev.inner.lock().segs = psegs;
+        let (nmm, fs_base, gs_base, nsegs, nocpuid) = {
             let i = next.inner.lock();
             gdt::set_io_bitmap(i.io.active.as_ref());
-            (i.mm.clone(), i.fs_base, i.gs_base)
+            (i.mm.clone(), i.fs_base, i.gs_base, i.segs, i.arch.nocpuid)
         };
+        // The CPU's CPUID-faulting bit follows the running task.
+        if nocpuid != prev.inner.lock().arch.nocpuid {
+            crate::arch::set_cpuid_fault(nocpuid);
+        }
+        // The LDT first: the selectors may refer to it.
         crate::mm::vm::activate(&nmm);
         drop(nmm);
-        msr::wrmsr(msr::FS_BASE, fs_base);
-        msr::wrmsr(msr::KERNEL_GS_BASE, gs_base);
+        gdt::load_segs(psegs, nsegs, fs_base, gs_base);
         let prev_rsp = prev.ctx_rsp.get();
         let next_rsp = *next.ctx_rsp.get();
         // Transfer the current reference; the old one is released on the
