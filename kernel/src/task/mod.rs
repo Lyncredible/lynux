@@ -181,6 +181,36 @@ pub struct Task {
     pub landlock: SpinLock<Option<Arc<crate::landlock::Domain>>>,
     /// Created by fork/clone and not yet exec'ed (PF_FORKNOEXEC).
     pub forked: AtomicBool,
+    pub attrs: TaskAttrs,
+}
+
+/// Per-thread attributes a clone inherits: timer slack (PR_SET_TIMERSLACK,
+/// /proc/PID/timerslack_ns; the default is the parent's slack at clone)
+/// and the audit login uid and session id (/proc/PID/loginuid, sessionid).
+pub struct TaskAttrs {
+    pub slack_ns: AtomicU64,
+    pub default_slack_ns: AtomicU64,
+    pub loginuid: AtomicU32,
+    pub sessionid: AtomicU32,
+}
+
+impl TaskAttrs {
+    fn new() -> Self {
+        TaskAttrs {
+            slack_ns: AtomicU64::new(50_000),
+            default_slack_ns: AtomicU64::new(50_000),
+            loginuid: AtomicU32::new(u32::MAX),
+            sessionid: AtomicU32::new(u32::MAX),
+        }
+    }
+    pub fn inherit(&self, from: &TaskAttrs) {
+        let r = Ordering::Relaxed;
+        let s = from.slack_ns.load(r);
+        self.slack_ns.store(s, r);
+        self.default_slack_ns.store(s, r);
+        self.loginuid.store(from.loginuid.load(r), r);
+        self.sessionid.store(from.sessionid.load(r), r);
+    }
 }
 
 #[derive(Default)]
@@ -194,6 +224,12 @@ pub struct SchedStat {
 }
 
 impl Task {
+    /// SCHED_FIFO, SCHED_RR or SCHED_DEADLINE: such threads have no timer
+    /// slack (Linux's rt_or_dl_task_policy).
+    pub fn rt_policy(&self) -> bool {
+        matches!(self.sched.lock().0 & 0xff, 1 | 2 | 6)
+    }
+
     /// CPU time consumed, in ns, including the current stretch on a CPU.
     pub fn runtime_ns(&self) -> u64 {
         let s = &self.sched_stat;
@@ -357,6 +393,9 @@ pub struct Process {
     pub oom_victim: core::sync::atomic::AtomicBool,
     /// Process and session keyrings.
     pub keys: SpinLock<crate::keys::ProcKeys>,
+    /// /proc/PID/coredump_filter bits (Linux keeps them in the mm flags;
+    /// kept across fork and exec).
+    pub coredump_filter: AtomicU32,
 }
 
 impl Process {
@@ -421,6 +460,7 @@ impl Process {
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
+            coredump_filter: AtomicU32::new(0x33),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -545,6 +585,7 @@ pub fn new_task(
         perf_owned: SpinLock::new(Vec::new()),
         landlock: SpinLock::new(None),
         forked: AtomicBool::new(true),
+        attrs: TaskAttrs::new(),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

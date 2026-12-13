@@ -26,8 +26,8 @@ struct Extent {
 }
 
 struct State {
-    /// uid and gid maps; None until written.
-    maps: [Option<Vec<Extent>>; 2],
+    /// uid, gid and projid maps; None until written.
+    maps: [Option<Vec<Extent>>; 3],
     /// setgroups(2) allowed ("allow" in /proc/<pid>/setgroups).
     setgroups: bool,
 }
@@ -44,6 +44,11 @@ pub struct UserNs {
 
 static INIT: SpinLock<Option<Arc<UserNs>>> = SpinLock::new(None);
 
+/// The id maps: /proc/PID/{uid,gid,projid}_map.
+pub const UID: usize = 0;
+pub const GID: usize = 1;
+pub const PROJID: usize = 2;
+
 /// The initial user namespace (identity maps).
 pub fn init() -> Arc<UserNs> {
     INIT.lock()
@@ -55,7 +60,7 @@ pub fn init() -> Arc<UserNs> {
                 owner: 0,
                 group: 0,
                 st: SpinLock::new(State {
-                    maps: [None, None],
+                    maps: [None, None, None],
                     setgroups: true,
                 }),
             })
@@ -98,12 +103,12 @@ impl UserNs {
 
     /// The kernel id range for `count` (>= 1) ids from `id` if one extent
     /// contains all of it.
-    fn down_range(&self, id: u32, count: u32, gid: bool) -> Option<u32> {
+    fn down_range(&self, id: u32, count: u32, k: usize) -> Option<u32> {
         if self.is_init() {
             return Some(id);
         }
         let st = self.st.lock();
-        st.maps[gid as usize]
+        st.maps[k]
             .as_ref()?
             .iter()
             .find(|e| {
@@ -117,10 +122,15 @@ impl UserNs {
         if id == INVALID {
             return None;
         }
-        self.down_range(id, 1, gid)
+        self.down_range(id, 1, gid as usize)
     }
 
     pub fn up(&self, kid: u32, gid: bool) -> Option<u32> {
+        self.up_k(kid, gid as usize)
+    }
+
+    /// `up` for map `k` (UID, GID or PROJID).
+    fn up_k(&self, kid: u32, k: usize) -> Option<u32> {
         if kid == INVALID {
             return None;
         }
@@ -128,7 +138,7 @@ impl UserNs {
             return Some(kid);
         }
         let st = self.st.lock();
-        st.maps[gid as usize]
+        st.maps[k]
             .as_ref()?
             .iter()
             .find(|e| kid.wrapping_sub(e.lower) < e.count)
@@ -182,7 +192,7 @@ impl UserNs {
             owner,
             group,
             st: SpinLock::new(State {
-                maps: [None, None],
+                maps: [None, None, None],
                 setgroups,
             }),
         }))
@@ -191,7 +201,8 @@ impl UserNs {
     /// /proc/<pid>/{uid,gid}_map as read from namespace `reader`: lower ids
     /// are shown in the reader's namespace, or the parent's when the reader
     /// is in this one.
-    pub fn show_map(&self, gid: bool, reader: &Arc<UserNs>) -> String {
+    /// `k` is UID, GID or PROJID.
+    pub fn show_map(&self, k: usize, reader: &Arc<UserNs>) -> String {
         let lower_ns: &UserNs = match &self.parent {
             Some(p) if core::ptr::eq(reader.as_ref(), self) => p,
             _ => reader,
@@ -203,13 +214,11 @@ impl UserNs {
                 count: INVALID
             }]
         } else {
-            self.st.lock().maps[gid as usize]
-                .clone()
-                .unwrap_or_default()
+            self.st.lock().maps[k].clone().unwrap_or_default()
         };
         let mut s = String::new();
         for e in ext {
-            let lower = lower_ns.up(e.lower, gid).unwrap_or(INVALID);
+            let lower = lower_ns.up_k(e.lower, k).unwrap_or(INVALID);
             s += &alloc::format!("{:>10} {:>10} {:>10}\n", e.first, lower, e.count);
         }
         s
@@ -251,7 +260,9 @@ impl UserNs {
     /// namespace), once, from this namespace or its parent. Without
     /// CAP_SET[UG]ID in the parent only the owner may map its own effective
     /// id (a gid only after setgroups is denied).
-    pub fn write_map(&self, gid: bool, off: u64, text: &[u8]) -> KResult<usize> {
+    /// Project ids (PROJID) need no capability beyond that.
+    pub fn write_map(&self, k: usize, off: u64, text: &[u8]) -> KResult<usize> {
+        let gid = k == GID;
         let parent = self.parent.as_ref().ok_or(EPERM)?;
         if off != 0 || text.len() >= 4096 {
             return Err(EINVAL);
@@ -295,7 +306,7 @@ impl UserNs {
         }
         // Lower ids are the writer's parent-namespace ids: to kernel ids.
         for e in ext.iter_mut() {
-            e.lower = parent.down_range(e.lower, e.count, gid).ok_or(EPERM)?;
+            e.lower = parent.down_range(e.lower, e.count, k).ok_or(EPERM)?;
         }
         let (c, _) = crate::task::cred::current_cred();
         let cap = if gid {
@@ -313,13 +324,13 @@ impl UserNs {
             };
         let privileged = crate::task::cred::ns_capable(parent, cap);
         let mut st = self.st.lock();
-        if st.maps[gid as usize].is_some() {
+        if st.maps[k].is_some() {
             return Err(EPERM);
         }
-        if !privileged && !(own && (!gid || !st.setgroups)) {
+        if k != PROJID && !privileged && !(own && (!gid || !st.setgroups)) {
             return Err(EPERM);
         }
-        st.maps[gid as usize] = Some(ext);
+        st.maps[k] = Some(ext);
         Ok(text.len())
     }
 }

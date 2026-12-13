@@ -477,6 +477,21 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
                 .store(a2 == 1, core::sync::atomic::Ordering::Relaxed);
             Ok(0)
         }
+        29 => {
+            // PR_SET_TIMERSLACK: 0 restores the default (the slack at clone).
+            let a = &t.attrs;
+            let r = core::sync::atomic::Ordering::Relaxed;
+            if !t.rt_policy() {
+                let v = if a2 == 0 {
+                    a.default_slack_ns.load(r)
+                } else {
+                    a2
+                };
+                a.slack_ns.store(v, r);
+            }
+            Ok(0)
+        }
+        30 => Ok(t.attrs.slack_ns.load(core::sync::atomic::Ordering::Relaxed)), // PR_GET_TIMERSLACK
         16 => {
             let mut b = [0u8; 16];
             let c = t.inner.lock().comm.clone();

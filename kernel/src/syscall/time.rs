@@ -485,6 +485,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
     timer_clock(clock)?;
     let t = current();
     let p = &t.process;
+    let mut sev = (SIGEV_SIGNAL, crate::task::signal::SIGALRM as i32);
     let (signo, thread, value) = if sevp == 0 {
         (crate::task::signal::SIGALRM, None, None)
     } else {
@@ -496,6 +497,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
         if notify != SIGEV_NONE && !(1..=64).contains(&signo) {
             return Err(EINVAL);
         }
+        sev = (notify, signo);
         match notify {
             SIGEV_NONE => (0, None, Some(value)),
             SIGEV_SIGNAL => (signo as u32, None, Some(value)),
@@ -508,7 +510,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
             _ => return Err(EINVAL),
         }
     };
-    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value);
+    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev);
     if let Err(e) = uaccess::write::<i32>(idp, id) {
         crate::task::itimer::delete(p, id);
         return Err(e);
