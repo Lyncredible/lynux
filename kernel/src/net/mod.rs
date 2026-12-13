@@ -8,6 +8,7 @@ pub mod icmp;
 pub mod iface;
 pub mod netlink;
 pub mod procnet;
+pub mod raw;
 pub mod socket;
 pub mod unix;
 pub mod virtio;

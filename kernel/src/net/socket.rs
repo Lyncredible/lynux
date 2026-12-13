@@ -1087,6 +1087,8 @@ impl SocketOps for InetSocket {
                 }
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
+            // Levels neither the socket, IP nor the transport handle.
+            (l, _) if !matches!(l, 0 | 1 | 6 | 17 | 41) => return Err(ENOPROTOOPT),
             _ => {} // accepted and ignored (SO_KEEPALIVE, buffer sizes, ...)
         }
         Ok(())
