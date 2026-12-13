@@ -120,6 +120,8 @@ cmd:chsh
 /usr/sbin/capsh
 # POSIX ACLs (acl).
 cmd:getfacl
+cmd:flock
+cmd:lslocks
 cmd:setfacl
 # Block devices and ext filesystems
 cmd:dd

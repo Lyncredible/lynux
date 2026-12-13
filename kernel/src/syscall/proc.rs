@@ -748,7 +748,6 @@ fn wait_common(
             if let Some(c) = child {
                 crate::task::acct::reaped(&me, &c);
                 unregister_process(cpid);
-                super::fs::release_all_locks(cpid);
             }
         }
     }

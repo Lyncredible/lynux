@@ -97,3 +97,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 81 | [Anonymous VMA names (PR_SET_VMA)](tasks/81-vma-names.md) | [x] |
 | 82 | [File capabilities, ambient capabilities, securebits](tasks/82-file-caps.md) | [x] |
 | 83 | [POSIX ACLs, O_TMPFILE](tasks/83-acl.md) | [x] |
+| 84 | [Advisory file locks: flock, POSIX ranges, OFD, /proc/locks](tasks/84-file-locks.md) | [x] |

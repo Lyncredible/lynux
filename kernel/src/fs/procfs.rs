@@ -586,25 +586,31 @@ fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
                 let Ok(t) = sel.thread() else {
                     return Vec::new();
                 };
-                let entry = t.files().lock().fds.get(fd).cloned().flatten();
+                let files = t.files();
+                let (entry, table) = {
+                    let tbl = files.lock();
+                    (tbl.fds.get(fd).cloned().flatten(), tbl.owner())
+                };
                 let Some(e) = entry else {
                     return Vec::new();
                 };
-                fdinfo_text(&e.file, e.cloexec).into_bytes()
+                fdinfo_text(&e.file, e.cloexec, table).into_bytes()
             }))
         }),
     })
 }
 
-fn fdinfo_text(f: &crate::fd::File, cloexec: bool) -> String {
+/// `table`: the fd table holding it (whose POSIX locks it lists).
+fn fdinfo_text(f: &crate::fd::File, cloexec: bool, table: usize) -> String {
     let flags = f.flags() | if cloexec { crate::fd::O_CLOEXEC } else { 0 };
     let m = crate::fs::path::file_mount(&f.path, &f.node);
     alloc::format!(
-        "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n{}",
+        "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n{}{}",
         *f.pos.lock(),
         flags,
         m.id,
         f.node.stat().ino,
+        crate::fs::locks::fdinfo(f, table),
         f.node.fdinfo()
     )
 }
@@ -2745,7 +2751,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 18] = [
+    const STATIC: [&str; 19] = [
         "self",
         "thread-self",
         "version",
@@ -2755,6 +2761,7 @@ pub fn root() -> Arc<dyn Node> {
         "mounts",
         "cgroups",
         "filesystems",
+        "locks",
         "loadavg",
         "stat",
         "sys",
@@ -2876,6 +2883,7 @@ pub fn root() -> Arc<dyn Node> {
                     out.into_bytes()
                 }),
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
+                "locks" => genf(ino, || crate::fs::locks::proc_locks().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
                 "cmdline" => genf(ino, || b"lynux\n".to_vec()),
                 "swaps" => genf(ino, || {
