@@ -56,6 +56,7 @@ pub mod trap;
 pub mod tty;
 pub mod uaccess;
 pub mod userns;
+pub mod vdso;
 pub mod vt;
 
 /// Base of the direct map of physical memory.

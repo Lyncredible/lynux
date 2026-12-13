@@ -85,4 +85,5 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 64 | [Process and secret memory syscalls](tasks/64-mm-syscalls.md) | [x] |
 | 65 | [System administration syscalls](tasks/65-sysadmin.md) | [x] |
 | 66 | [Restartable sequences (rseq)](tasks/66-rseq.md) | [x] |
+| 71 | [Extended mount/file/namespace and quota syscalls](tasks/71-fs-ns-quota.md) | [x] |
 | 70 | [Filesystem event notification (fanotify)](tasks/70-fanotify.md) | [x] |

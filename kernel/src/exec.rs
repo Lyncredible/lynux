@@ -205,6 +205,7 @@ const AT_HWCAP2: u64 = 26;
 const AT_RSEQ_FEATURE_SIZE: u64 = 27;
 const AT_RSEQ_ALIGN: u64 = 28;
 const AT_EXECFN: u64 = 31;
+const AT_SYSINFO_EHDR: u64 = 33;
 const AT_MINSIGSTKSZ: u64 = 51;
 
 fn cpuid_edx1() -> u64 {
@@ -266,6 +267,17 @@ pub fn load(
         interp_base = ibase;
         entry = ibase + ielf.entry;
     }
+    // [vdso]: 4 KiB x86-64 linux-vdso.so.1 ELF image.
+    m.mmap(
+        crate::vdso::VDSO_ADDR,
+        PAGE,
+        PROT_READ | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        None,
+        0,
+        "[vdso]".into(),
+    )?;
+    m.fault(crate::vdso::VDSO_ADDR, false)?;
     // Stack
     m.mmap(
         STACK_TOP - STACK_SIZE,
@@ -314,6 +326,7 @@ pub fn load(
         (AT_CLKTCK, 100),
         (AT_PLATFORM, str_base + plat_off),
         (AT_EXECFN, str_base + execfn_off),
+        (AT_SYSINFO_EHDR, crate::vdso::VDSO_ADDR),
         (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
         (AT_NULL, 0),
     ];
@@ -359,6 +372,8 @@ pub fn load(
     copy_out(str_base, &strings)?;
     let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     copy_out(sp, &wb)?;
+    let vdso_img = crate::vdso::image();
+    copy_out(crate::vdso::VDSO_ADDR, &vdso_img)?;
     drop(m);
     Ok(Image { mm, entry, sp })
 }
