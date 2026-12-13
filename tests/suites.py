@@ -96,6 +96,7 @@ def register(test):
     test("setmm", "init=/tests/setmm", ["cmdline hello|world|", "env_start 0 env_end 22", "brk below start 22", "auxv len 32", "map 0", "cmdline hello|", "exe_file same 16", "exe_file dir 13", "user arg_start 1", "user map 0", "get_auxv size 448", "cmdline title helloXworld!", "cmdline title env helloXworld!MORE|", "TEST PASS setmm"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("fcaps", "init=/tests/fcaps", ["set all 0 get 10", "clear locked 1", "sb-exec: Inh=0 Prm=1ffffffffff Eff=1ffffffffff Bnd=1ffffffffff Amb=0 uid=0 euid=0 sb=20", "user-amb: Inh=2000 Prm=2000 Eff=2000 Bnd=1ffffffffff Amb=2000 uid=1000 euid=1000 sb=0", "nofixup setuid: Inh=2000 Prm=1ffffffffff Eff=1ffffffffff Bnd=1ffffffffff Amb=2000 uid=1000 euid=1000 sb=44", "noroot: Inh=0 Prm=0 Eff=0 Bnd=1ffffffffff Amb=0 uid=0 euid=0 sb=1", "getxattr v3 20 magic 2000001", "user-fcap: Inh=0 Prm=2000 Eff=2000 Bnd=1ffffffffff Amb=0 uid=1000 euid=1000 sb=0", "user exec fcap missing: -1", "nnp-fcap: Inh=0 Prm=0 Eff=0 Bnd=1ffffffffff Amb=0 uid=1000 euid=1000 sb=0", "chown other 0 xattr -1", "user write mode 777", "user truncate nogx mode 2767", "TEST PASS fcaps"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("unixperm", "init=/tests/unixperm", ["socket mode 755", "umask socket mode 700", "connect 755 13", "connect closed dir 13", "sendto 755 13", "bind ro dir 13", "bind existing 98", "connect missing 2", "connect regular 13", "TEST PASS unixperm"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
+    test("acl", "init=/tests/acl", ["  /tmp/a/f access mode 640: 1:6:-1 2:4:1000 4:0:-1 10:4:-1 20:0:-1", "user 1000 read 0 write 13; 1001 read 13", "user 1000 read after mask --- 13", "no mask 22", "  /tmp/a/f access mode 644: err 61", "unsorted 22", "default on file 13", "bad version 95", "list 24 system.posix_acl_access", "non-owner set 1", "  /tmp/a/d/f access mode 660: 1:6:-1 2:5:1000 4:5:-1 10:6:-1 20:0:-1", "  /tmp/a/d/sub default mode 770: 1:7:-1 2:5:1000 4:5:-1 10:7:-1 20:0:-1", "  /tmp/a/d/h access mode 644: err 61", "TEST PASS acl"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("acct", "init=/tests/acct", ["events ok", "TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("uprobe", "init=/tests/uprobe", ["uretprobe: sig 4 exit -1", "uprobe: -1 errno 71", "rseq_slice_yield: -1 errno 38", "set_thread_area: -1 errno 38", "TEST PASS uprobe"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("stackgrow", "init=/tests/stackgrow", ["after 1 MiB: grew 1, end same 1, size >= 1 MiB: 1", "read into deep stack buffer: 1", "guard mapping: 1", "MAP_GROWSDOWN grew one page: 1", "TEST PASS stackgrow"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
@@ -138,6 +139,8 @@ def register(test):
          ])
     # chsh (image side of the login-shell goal): binary + PAM stack + setuid bit.
     test("chsh", "init=/bin/sh -- /tests/chsh.sh", ["TEST PASS chsh"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("captools", "init=/bin/sh -- /tests/captools.sh", ["getcap ok", "file caps ok", "ambient ok", "securebits ok", "TEST PASS captools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -183,11 +186,15 @@ def register(test):
         test(name, "init=/bin/sh -- /tests/ext.sh %s %s" % (mode, ty), ["TEST PASS ext-" + mode],
              initrd=B, timeout=180, disks=[(size, prep, check)], boots=boots)
     XA = " && debugfs -R 'ea_get -V /xattr-keep user.keep' $IMG 2>/dev/null | grep -qx persisted"
+    # The ACL ext.sh sets, as ext4_acl on disk (u:nobody:r on a 600 file).
+    XA += (" && debugfs -R 'ea_list /persist/aclf' $IMG 2>/dev/null | grep -q"
+           " '01 00 00 00 01 00 06 00 02 00 04 00 fe ff 00 00 04 00 00 00 10 00 04 00 20 00 00 00'")
     ext("ext3", "basic", "mkfs.ext3 -q -F $IMG", boots=2,
         check=FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA)
     ext("ext2-1k", "basic", "mkfs.ext2 -q -F -b 1024 $IMG", ty="ext2", boots=2, check=FSCK + XA)
     POP = ("d=$(mktemp -d) && mkdir $d/bigdir && for i in $(seq 0 2999); do echo $i > $d/bigdir/f$i; done"
-           " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)")
+           " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)"
+           " && echo acl > $d/aclf && chmod 600 $d/aclf && setfacl -m u:65534:r $d/aclf")
     HX = (" && echo hi > $d/hx.src && debugfs -w -R \"write $d/hx.src hx\" $IMG"
           " && debugfs -w -R 'ea_set /hx user.inode small' $IMG"
           " && python3 -c \"print('B'*300, end='')\" > $d/v && debugfs -w -R \"ea_set -f $d/v /hx user.blockattr\" $IMG"

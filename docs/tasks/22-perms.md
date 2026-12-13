@@ -30,8 +30,8 @@ shell, git, gcc and python3 run under real permission checks.
 - [x] AF_UNIX socket paths: connect/sendto need write on the socket file;
   bind needs write+search on the directory, owns the file like mknod
   (setgid directories), IN_CREATE. Test `unixperm`.
-- Not done: ACLs. (Set-id exec: task 47; file capabilities, clearing
-  setuid on write: task 82.)
+- [x] POSIX ACLs (tmpfs, ext2/3/4): task 83. (Set-id exec: task 47; file
+  capabilities, clearing setuid on write: task 82.)
 
 Tests: `perm` (C, rules plus capability transitions; passes on real Linux
 via `tools/linux-ref.sh`) and `users` (setpriv

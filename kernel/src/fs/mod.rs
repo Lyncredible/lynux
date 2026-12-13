@@ -1,4 +1,5 @@
 //! Virtual filesystem layer.
+pub mod acl;
 pub mod cpio;
 pub mod ext2;
 pub mod path;
@@ -305,6 +306,10 @@ pub trait Node: Send + Sync {
     }
     fn xattr_list(&self) -> KResult<Vec<String>> {
         Err(EOPNOTSUPP)
+    }
+    /// POSIX ACLs (system.posix_acl_*) are supported and enforced.
+    fn posix_acl(&self) -> bool {
+        false
     }
     /// Smallest valid read/write length (e.g. 8 for eventfd); shorter is EINVAL.
     fn io_min(&self) -> usize {

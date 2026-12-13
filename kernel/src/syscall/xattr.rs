@@ -127,7 +127,11 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
     }
     super::fs::deny_ro_via(&node, &r)?;
     check_access(&*node, &n, perm::MAY_WRITE)?;
-    node.xattr_set(&n, &v, flags)?;
+    if crate::fs::acl::is_acl(&n) && node.posix_acl() {
+        crate::fs::acl::set(&*node, &n, &v)?;
+    } else {
+        node.xattr_set(&n, &v, flags)?;
+    }
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -136,7 +140,11 @@ pub fn sys_getxattr(t: Target, n: u64, value: u64, size: u64) -> KResult<u64> {
     let n = name(n)?;
     let node = node(t)?;
     check_access(&*node, &n, perm::MAY_READ)?;
-    let mut v = node.xattr_get(&n)?;
+    let mut v = if crate::fs::acl::is_acl(&n) && node.posix_acl() {
+        crate::fs::acl::get(&*node, &n)?
+    } else {
+        node.xattr_get(&n)?
+    };
     if n == crate::task::cred::XATTR_NAME_CAPS {
         v = crate::task::cred::read_caps_xattr(v);
     }
@@ -178,6 +186,9 @@ pub fn sys_removexattr(t: Target, n: u64) -> KResult<u64> {
     let (node, r) = node_path(t)?;
     super::fs::deny_ro_via(&node, &r)?;
     check_access(&*node, &n, perm::MAY_WRITE)?;
+    if crate::fs::acl::is_acl(&n) && node.posix_acl() {
+        perm::owner(&*node)?;
+    }
     node.xattr_remove(&n)?;
     super::fs::notify(&node, &r, crate::inotify::IN_ATTRIB);
     Ok(0)

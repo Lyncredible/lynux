@@ -96,6 +96,10 @@ pub fn cap_on(cap: u32, s: &Stat) -> bool {
     has(inode_caps(fs_ids().2, s), cap)
 }
 
+pub fn cap_fsetid(s: &Stat) -> bool {
+    cap_on(CAP_FSETID, s)
+}
+
 /// Before a write or truncate (Linux file_remove_privs): setuid, and
 /// setgid with group execute, cleared unless CAP_FSETID; file
 /// capabilities always removed.
@@ -137,6 +141,12 @@ pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResu
     }
     let s: Stat = n.stat();
     let caps = if init { caps } else { inode_caps(caps, &s) };
+    // A non-owner with group mode bits: the access ACL decides, if any.
+    let acl = if s.uid != uid && s.mode & 0o070 != 0 {
+        super::acl::permission(n, uid, &|g| member(g, gid), mask)
+    } else {
+        None
+    };
     let bits = if s.uid == uid {
         s.mode >> 6
     } else if member(s.gid, gid) {
@@ -144,7 +154,8 @@ pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResu
     } else {
         s.mode
     };
-    if bits & mask == mask || overridden(kind, s.mode, mask, caps) {
+    let ok = acl.unwrap_or(bits & mask == mask);
+    if ok || overridden(kind, s.mode, mask, caps) {
         Ok(())
     } else {
         Err(EACCES)

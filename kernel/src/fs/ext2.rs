@@ -3004,15 +3004,32 @@ impl Node for Inode {
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
         let (i, n) = xattr_split(name).ok_or(EOPNOTSUPP)?;
         let mut e = self.ext();
-        e.xattrs(self.ino)?
+        let v = e
+            .xattrs(self.ino)?
             .into_iter()
             .find(|x| x.0 == i && x.1 == n.as_bytes())
             .map(|x| x.2)
-            .ok_or(ENODATA)
+            .ok_or(ENODATA)?;
+        // POSIX ACLs are kept in the ext4_acl format.
+        if i == 2 || i == 3 {
+            return super::acl::from_disk(&v);
+        }
+        Ok(v)
+    }
+
+    fn posix_acl(&self) -> bool {
+        true
     }
 
     fn xattr_set(&self, name: &str, value: &[u8], flags: u32) -> KResult<()> {
         let (i, n) = xattr_split(name).ok_or(EOPNOTSUPP)?;
+        let disk;
+        let value = if i == 2 || i == 3 {
+            disk = super::acl::to_disk(value)?;
+            &disk[..]
+        } else {
+            value
+        };
         let mut e = self.ext();
         if e.ro {
             return Err(EROFS);

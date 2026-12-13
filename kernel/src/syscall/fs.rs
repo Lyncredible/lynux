@@ -231,8 +231,10 @@ fn open_node_r(
                 perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
                 deny_ro(&dpath)?;
                 crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_REG)?;
-                let n = dir.create(&name, Kind::File, mode & !umask, 0)?;
+                let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::File, mode, umask);
+                let n = dir.create(&name, Kind::File, m, 0)?;
                 perm::init_owner(&*dir, &*n);
+                crate::fs::acl::apply(&*n, inh);
                 created = true;
                 crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
                 Resolved {
@@ -987,7 +989,9 @@ pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_DIR)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let umask = current().fs().lock().umask;
-    let n = dir.create(&name, Kind::Dir, mode & !umask & 0o7777, 0)?;
+    let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::Dir, mode & 0o7777, umask);
+    let n = dir.create(&name, Kind::Dir, m, 0)?;
+    crate::fs::acl::apply(&*n, inh);
     perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
     Ok(0)
@@ -1010,8 +1014,10 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
         return Err(EPERM);
     }
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
-    let n = dir.create(&name, kind, mode & !umask & 0o7777, dev)?;
+    let (m, inh) = crate::fs::acl::create_mode(&*dir, kind, mode & 0o7777, umask);
+    let n = dir.create(&name, kind, m, dev)?;
     perm::init_owner(&*dir, &*n);
+    crate::fs::acl::apply(&*n, inh);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
     Ok(0)
 }
@@ -1161,7 +1167,9 @@ pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
     if n.kind() == Kind::Symlink {
         return Err(EOPNOTSUPP);
     }
-    n.set_mode(chmod_mode(&*n, mode)?)?;
+    let m = chmod_mode(&*n, mode)?;
+    n.set_mode(m)?;
+    crate::fs::acl::chmod(&*n, m);
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -1169,7 +1177,9 @@ pub fn sys_fchmodat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
 pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
     let f = file(fd)?;
     deny_ro_via(&f.node, &Via::Fd(f.clone()))?;
-    f.node.set_mode(chmod_mode(&*f.node, mode)?)?;
+    let m = chmod_mode(&*f.node, mode)?;
+    f.node.set_mode(m)?;
+    crate::fs::acl::chmod(&*f.node, m);
     crate::inotify::file_event(&f, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
