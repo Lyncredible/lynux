@@ -200,6 +200,7 @@ pub fn vsize(mm: &crate::mm::vm::Mm) -> u64 {
 pub fn note_rss(p: &Process, mm: &crate::mm::vm::Mm) -> u64 {
     let kb = rss_pages(mm) * 4;
     p.maxrss_kb.fetch_max(kb, Ordering::Relaxed);
+    p.hwm_kb.fetch_max(kb, Ordering::Relaxed);
     p.maxrss_kb.load(Ordering::Relaxed)
 }
 

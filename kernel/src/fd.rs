@@ -34,8 +34,8 @@ pub struct File {
     pub flags: AtomicU32,
     /// Canonical path at open time ("" for anonymous objects).
     pub path: String,
-    /// Directory iteration cursor: last name returned by getdents.
-    pub dir_cursor: SpinLock<Option<String>>,
+    /// Directory iteration cursor: (cookie, name) last returned by getdents.
+    pub dir_cursor: SpinLock<Option<(u64, String)>>,
     /// Directory entry it was opened through (inotify).
     pub dentry: SpinLock<Option<Arc<crate::inotify::Dentry>>>,
     /// Suppress fanotify events on this fd (Linux FMODE_NONOTIFY, for fanotify event fds).

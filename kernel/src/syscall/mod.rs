@@ -171,6 +171,12 @@ fn name(nr: u64) -> &'static str {
     }
 }
 
+/// A legacy vsyscall entry, emulated (Linux's emulate_vsyscall): the
+/// system call it stands for.
+pub fn vsyscall(tf: &mut TrapFrame, nr: u64) -> KResult<u64> {
+    dispatch(tf, nr, [tf.rdi, tf.rsi, tf.rdx, 0, 0, 0])
+}
+
 fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
     use fs::*;
     let i = |x: u64| x as i32;
@@ -509,7 +515,16 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Err(ENOSYS)
         }
         336 => Err(EPROTO),
-        425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
+        425 => crate::io_uring::sys_io_uring_setup(a[0] as u32, a[1]),
+        426 => crate::io_uring::sys_io_uring_enter(
+            i(a[0]),
+            a[1] as u32,
+            a[2] as u32,
+            a[3] as u32,
+            a[4],
+            a[5],
+        ),
+        427 => crate::io_uring::sys_io_uring_register(i(a[0]), a[1] as u32, a[2], a[3] as u32),
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
         276 => sys_tee(i(a[0]), i(a[1]), a[2] as usize, a[3] as u32),

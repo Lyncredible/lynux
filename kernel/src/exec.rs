@@ -14,6 +14,8 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
 const PIE_BASE: u64 = 0x5555_5555_4000;
+/// personality(2) flag: no address-space randomization.
+const ADDR_NO_RANDOMIZE: u32 = 0x0040000;
 
 #[derive(Clone, Copy)]
 struct Phdr {
@@ -23,6 +25,7 @@ struct Phdr {
     vaddr: u64,
     filesz: u64,
     memsz: u64,
+    align: u64,
 }
 
 struct Elf {
@@ -78,6 +81,7 @@ fn parse(node: &Arc<dyn Node>) -> KResult<Elf> {
                 vaddr: u64_at(&ph, o + 16),
                 filesz: u64_at(&ph, o + 32),
                 memsz: u64_at(&ph, o + 40),
+                align: u64_at(&ph, o + 48),
             }
         })
         .collect();
@@ -232,7 +236,42 @@ pub fn load(
     let elf = parse(node)?;
     let mm = Mm::new()?;
     let mut m = mm.inner.lock();
-    let bias = if elf.ty == ET_DYN { PIE_BASE } else { 0 };
+    // setup_new_exec: the mmap area ends below the stack's rlimit.
+    let stack_rlimit = crate::task::current().process.rlimits.lock()[3].0;
+    // PF_RANDOMIZE: randomize_va_space on and no ADDR_NO_RANDOMIZE.
+    let rva = crate::mm::vm::RANDOMIZE_VA_SPACE.load(core::sync::atomic::Ordering::Relaxed) as i32;
+    let personality = crate::task::current()
+        .process
+        .personality
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let random = rva != 0 && personality & ADDR_NO_RANDOMIZE == 0;
+    let rnd_if = |r: u64| if random { r } else { 0 };
+    m.layout.mmap_base =
+        crate::mm::vm::mmap_base(stack_rlimit, random, rnd_if(crate::mm::vm::mmap_rnd()));
+    // randomize_stack_top.
+    let stack_top =
+        STACK_TOP - rnd_if(crate::dev::random_u64() << 12 & crate::mm::vm::STACK_RND_MAX);
+    // load_elf_binary: an ET_DYN with an interpreter (or segments aligned
+    // above a page) goes at ELF_ET_DYN_BASE; one without (a static PIE,
+    // ld.so run directly) where mmap would put it.
+    let has_interp = elf.phdrs.iter().any(|p| p.ty == PT_INTERP);
+    let align = elf
+        .phdrs
+        .iter()
+        .filter(|p| p.ty == PT_LOAD && p.align.is_power_of_two())
+        .map(|p| p.align)
+        .max()
+        .unwrap_or(PAGE)
+        .max(PAGE);
+    let static_pie = elf.ty == ET_DYN && !has_interp && align <= PAGE;
+    let bias = if elf.ty != ET_DYN {
+        0
+    } else if static_pie {
+        let (lo, hi) = load_bias_span(&elf);
+        m.find_gap(hi - lo).ok_or(ENOMEM)? - lo
+    } else {
+        (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
+    };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     {
         let (mut sc, mut ec, mut sd, mut ed) = (u64::MAX, 0, 0, 0);
@@ -251,8 +290,18 @@ pub fn load(
             start_data: sd + bias,
             end_data: ed + bias,
             start_stack: 0,
+            mmap_base: m.layout.mmap_base,
         };
     }
+    // A static PIE's brk starts a page above ELF_ET_DYN_BASE.
+    let top = if static_pie { PIE_BASE + PAGE } else { top };
+    // arch_randomize_brk: a page's gap, then up to 1 GiB higher.
+    let top = if random && rva > 1 {
+        let start = page_up(top) + if static_pie { 0 } else { PAGE };
+        start + (crate::dev::random_u64() % ((1 << 30) / PAGE)) * PAGE
+    } else {
+        top
+    };
     m.brk_start = top;
     m.brk = top;
     m.exe = Some(path.to_string());
@@ -286,20 +335,30 @@ pub fn load(
         interp_base = ibase;
         entry = ibase + ielf.entry;
     }
-    // [vdso]: 4 KiB x86-64 linux-vdso.so.1 ELF image.
-    m.mmap(
-        crate::vdso::VDSO_ADDR,
-        PAGE,
-        PROT_READ | PROT_EXEC,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-        None,
-        0,
-        "[vdso]".into(),
-    )?;
-    m.fault(crate::vdso::VDSO_ADDR, false)?;
+    // map_vdso: [vvar] (4 pages), [vvar_vclock] (2), then the 2-page
+    // [vdso] holding the linux-vdso.so.1 image, top-down after the
+    // interpreter.
+    let vvar = m.find_gap(8 * PAGE).ok_or(ENOMEM)?;
+    let vdso = vvar + 6 * PAGE;
+    for (at, len, prot, name) in [
+        (vvar, 4 * PAGE, PROT_READ, "[vvar]"),
+        (vvar + 4 * PAGE, 2 * PAGE, PROT_READ, "[vvar_vclock]"),
+        (vdso, 2 * PAGE, PROT_READ | PROT_EXEC, "[vdso]"),
+    ] {
+        m.mmap(
+            at,
+            len,
+            prot,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            None,
+            0,
+            name.into(),
+        )?;
+    }
+    m.install_page(vdso, &crate::vdso::image())?;
     // Stack
     m.mmap(
-        STACK_TOP - STACK_SIZE,
+        stack_top - STACK_SIZE,
         STACK_SIZE,
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN,
@@ -323,10 +382,12 @@ pub fn load(
     crate::dev::fill_random(&mut rnd);
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
-    let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
+    // arch_align_stack: up to 8 KiB lower when randomizing.
+    let str_base =
+        (stack_top - 16 - strings.len() as u64 - rnd_if(crate::dev::random_u64() % 8192)) & !15;
     // In Linux's order (create_elf_tables, with x86's ARCH_DLINFO first).
     let auxv: Vec<(u64, u64)> = vec![
-        (AT_SYSINFO_EHDR, crate::vdso::VDSO_ADDR),
+        (AT_SYSINFO_EHDR, vdso),
         (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
         (AT_HWCAP, cpuid_edx1()),
         (AT_PAGESZ, PAGE),
@@ -373,17 +434,17 @@ pub fn load(
     m.arg_end = str_base + envp_offs.first().copied().unwrap_or(plat_off);
     m.env_start = m.arg_end;
     m.env_end = str_base + plat_off;
-    let total = (STACK_TOP - sp) as usize;
+    let total = (stack_top - sp) as usize;
     if total > (STACK_SIZE / 4) as usize {
         return Err(E2BIG);
     }
     // As Linux's setup_arg_pages: the stack starts as the pages in use
     // plus 128 KiB, and grows on faults below (MmInner::grow_stack).
     m.set_start(
-        STACK_TOP - STACK_SIZE,
+        stack_top - STACK_SIZE,
         page_down(sp)
             .saturating_sub(128 << 10)
-            .max(STACK_TOP - STACK_SIZE),
+            .max(stack_top - STACK_SIZE),
     );
     m.prefault(sp, total as u64, true)?;
     let root = m.root;
@@ -403,8 +464,6 @@ pub fn load(
     copy_out(str_base, &strings)?;
     let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     copy_out(sp, &wb)?;
-    let vdso_img = crate::vdso::image();
-    copy_out(crate::vdso::VDSO_ADDR, &vdso_img)?;
     drop(m);
     Ok(Image { mm, entry, sp })
 }
