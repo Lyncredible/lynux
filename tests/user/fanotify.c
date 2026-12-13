@@ -18,6 +18,69 @@
 #define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s errno=%d\n", __LINE__, #c, errno); exit(1); } } while (0)
 #define ERR(c, e) CHECK((c) == -1 && errno == (e))
 
+// fanotify_init flag combinations and fanotify_mark mask validation.
+static void validation(void) {
+    int fd;
+    // FID reporting is a notification-class feature.
+    CHECK((fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID, O_RDONLY)) >= 0);
+    close(fd);
+    CHECK((fd = fanotify_init(FAN_REPORT_DIR_FID | FAN_REPORT_NAME, O_RDONLY)) >= 0);
+    close(fd);
+    ERR(fanotify_init(FAN_CLASS_CONTENT | FAN_REPORT_FID, O_RDONLY), EINVAL);
+    ERR(fanotify_init(FAN_REPORT_NAME, O_RDONLY), EINVAL);
+    ERR(fanotify_init(FAN_REPORT_TARGET_FID | FAN_REPORT_FID, O_RDONLY), EINVAL);
+    ERR(fanotify_init(FAN_REPORT_PIDFD | FAN_REPORT_TID, O_RDONLY), EINVAL);
+    ERR(fanotify_init(0x8000000, O_RDONLY), EINVAL);
+    ERR(fanotify_init(0, O_ACCMODE), EINVAL);
+
+    // Dir-entry and other inode events need a fid group; unknown bits fail.
+    int nf = fanotify_init(FAN_CLASS_NOTIF, O_RDONLY);
+    CHECK(nf >= 0);
+    unsigned long dirent[] = {FAN_CREATE, FAN_DELETE, FAN_MOVED_FROM, FAN_MOVED_TO, FAN_ATTRIB, FAN_DELETE_SELF, FAN_MOVE_SELF};
+    for (unsigned i = 0; i < sizeof dirent / sizeof dirent[0]; i++) {
+        ERR(fanotify_mark(nf, FAN_MARK_ADD, dirent[i], AT_FDCWD, "/tmp"), EINVAL);
+        ERR(fanotify_mark(nf, FAN_MARK_ADD, dirent[i] | FAN_EVENT_ON_CHILD | FAN_ONDIR, AT_FDCWD, "/tmp"), EINVAL);
+        ERR(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_MOUNT, dirent[i], AT_FDCWD, "/tmp"), EINVAL);
+        ERR(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, dirent[i], AT_FDCWD, "/tmp"), EINVAL);
+    }
+    ERR(fanotify_mark(nf, FAN_MARK_ADD, 0x8000, AT_FDCWD, "/tmp"), EINVAL);   // FS_ERROR on an inode
+    ERR(fanotify_mark(nf, FAN_MARK_ADD, 0x80000000ul, AT_FDCWD, "/tmp"), EINVAL);
+    ERR(fanotify_mark(nf, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, "/tmp"), EINVAL); // notif class
+    ERR(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, "/tmp"), EINVAL);
+    // Legacy ignored masks drop event flags before validation.
+    CHECK(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_OPEN | FAN_ONDIR, AT_FDCWD, "/tmp") == 0);
+
+    // Mount and filesystem marks are flushed separately.
+    CHECK(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, "/") == 0);
+    CHECK(fanotify_mark(nf, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, "/") == 0);
+    CHECK(fanotify_mark(nf, FAN_MARK_FLUSH | FAN_MARK_MOUNT, 0, AT_FDCWD, NULL) == 0);
+    CHECK(fanotify_mark(nf, FAN_MARK_REMOVE | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, "/") == 0);
+    ERR(fanotify_mark(nf, FAN_MARK_REMOVE | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, "/"), ENOENT);
+    close(nf);
+
+    // A fid group still rejects inode events on mount marks.
+    int ff = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID, O_RDONLY);
+    CHECK(ff >= 0);
+    ERR(fanotify_mark(ff, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CREATE, AT_FDCWD, "/tmp"), EINVAL);
+    close(ff);
+
+    // Unprivileged: only fid groups, and no unlimited queue.
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(setresuid(1000, 1000, 1000) == 0);
+        ERR(fanotify_init(FAN_CLASS_NOTIF, O_RDONLY), EPERM);
+        ERR(fanotify_init(FAN_REPORT_FID | FAN_UNLIMITED_QUEUE, O_RDONLY), EPERM);
+        int u = fanotify_init(FAN_REPORT_FID, O_RDONLY);
+        CHECK(u >= 0);
+        ERR(fanotify_mark(u, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, "/"), EPERM);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    puts("validation ok");
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
@@ -135,6 +198,7 @@ int main(void) {
     close(ffd);
     puts("mount ok");
 
+    validation();
     puts("TEST PASS fanotify");
     return 0;
 }

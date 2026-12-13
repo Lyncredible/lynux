@@ -21,14 +21,26 @@ const FAN_CLASS_CONTENT: u32 = 0x0000_0004;
 const FAN_CLASS_PRE_CONTENT: u32 = 0x0000_0008;
 const FAN_UNLIMITED_QUEUE: u32 = 0x0000_0010;
 const FAN_UNLIMITED_MARKS: u32 = 0x0000_0020;
+const FAN_ENABLE_AUDIT: u32 = 0x0000_0040;
+const FAN_REPORT_PIDFD: u32 = 0x0000_0080;
 const FAN_REPORT_TID: u32 = 0x0000_0100;
-const VALID_INIT_FLAGS: u32 = FAN_CLOEXEC
-    | FAN_NONBLOCK
-    | FAN_CLASS_CONTENT
-    | FAN_CLASS_PRE_CONTENT
+const FAN_REPORT_FID: u32 = 0x0000_0200;
+const FAN_REPORT_DIR_FID: u32 = 0x0000_0400;
+const FAN_REPORT_NAME: u32 = 0x0000_0800;
+const FAN_REPORT_TARGET_FID: u32 = 0x0000_1000;
+const FAN_REPORT_FD_ERROR: u32 = 0x0000_2000;
+const FAN_REPORT_MNT: u32 = 0x0000_4000;
+const FID_BITS: u32 = FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_TARGET_FID;
+const CLASS_BITS: u32 = FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT;
+/// FANOTIFY_ADMIN_INIT_FLAGS: not available to unprivileged groups.
+const ADMIN_INIT_FLAGS: u32 = CLASS_BITS
+    | FAN_REPORT_TID
+    | FAN_REPORT_PIDFD
+    | FAN_REPORT_FD_ERROR
     | FAN_UNLIMITED_QUEUE
-    | FAN_UNLIMITED_MARKS
-    | FAN_REPORT_TID;
+    | FAN_UNLIMITED_MARKS;
+const VALID_INIT_FLAGS: u32 =
+    ADMIN_INIT_FLAGS | FAN_CLOEXEC | FAN_NONBLOCK | FID_BITS | FAN_REPORT_MNT | FAN_ENABLE_AUDIT;
 
 const FAN_MARK_ADD: u32 = 0x0000_0001;
 const FAN_MARK_REMOVE: u32 = 0x0000_0002;
@@ -54,6 +66,18 @@ const VALID_MARK_FLAGS: u32 = FAN_MARK_ADD
 const FAN_MODIFY: u64 = 0x0000_0002;
 const FAN_EVENT_ON_CHILD: u64 = 0x0800_0000;
 const FAN_ONDIR: u64 = 0x4000_0000;
+const FAN_FS_ERROR: u64 = 0x0000_8000;
+/// FANOTIFY_PATH_EVENTS: access, modify, close, open, open_exec.
+const PATH_EVENTS: u64 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x1000;
+/// FANOTIFY_INODE_EVENTS: attrib, moves, create, delete, *_self, rename.
+const INODE_EVENTS: u64 = 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000_0000;
+/// FANOTIFY_MOUNT_EVENTS: FAN_MNT_ATTACH, FAN_MNT_DETACH.
+const MOUNT_EVENTS: u64 = 0x0100_0000 | 0x0200_0000;
+/// FANOTIFY_PERM_EVENTS: open/access/open_exec permission, pre-access.
+const PERM_EVENTS: u64 = 0x1_0000 | 0x2_0000 | 0x4_0000 | 0x10_0000;
+const EVENT_FLAGS: u64 = FAN_EVENT_ON_CHILD | FAN_ONDIR;
+const VALID_MASK: u64 =
+    PATH_EVENTS | INODE_EVENTS | MOUNT_EVENTS | FAN_FS_ERROR | PERM_EVENTS | EVENT_FLAGS;
 const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
 const FANOTIFY_METADATA_VERSION: u8 = 3;
 const METADATA_LEN: usize = 24;
@@ -86,6 +110,8 @@ struct FanEvent {
 struct FanState {
     inodes: BTreeMap<InodeKey, Mark>,
     mounts: BTreeMap<u64, Mark>,
+    /// Filesystem marks, kept apart from mount marks (flushed separately).
+    filesystems: BTreeMap<u64, Mark>,
     q: VecDeque<FanEvent>,
     overflowed: bool,
 }
@@ -93,6 +119,8 @@ struct FanState {
 pub struct Fanotify {
     ino: u64,
     init_flags: u32,
+    /// Created without CAP_SYS_ADMIN (FANOTIFY_UNPRIV).
+    unpriv: bool,
     event_f_flags: u32,
     st: SpinLock<FanState>,
     wq: WaitQueue,
@@ -163,6 +191,9 @@ impl Fanotify {
             apply(m, true);
         }
         if let Some(m) = st.mounts.get_mut(&s.dev) {
+            apply(m, false);
+        }
+        if let Some(m) = st.filesystems.get_mut(&s.dev) {
             apply(m, false);
         }
 
@@ -295,9 +326,10 @@ impl Node for Fanotify {
     }
     fn release(&self) {
         let mut st = self.st.lock();
-        let removed = st.inodes.len() + st.mounts.len();
+        let removed = st.inodes.len() + st.mounts.len() + st.filesystems.len();
         st.inodes.clear();
         st.mounts.clear();
+        st.filesystems.clear();
         if removed > 0 {
             ACTIVE.fetch_sub(removed, Ordering::Relaxed);
         }
@@ -309,19 +341,37 @@ impl Node for Fanotify {
 
 /// fanotify_init(2): create a fanotify notification group.
 pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> KResult<u64> {
-    if !crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN) {
+    use crate::task::cred::capable;
+    // Unprivileged groups are limited to fid/mount-id notification groups.
+    let unpriv = !capable(crate::ns::CAP_SYS_ADMIN);
+    if unpriv && (flags & ADMIN_INIT_FLAGS != 0 || flags & (FID_BITS | FAN_REPORT_MNT) == 0) {
         return Err(EPERM);
     }
-    if flags & !VALID_INIT_FLAGS != 0
-        || (flags & (FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT))
-            == (FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT)
+    if flags & !VALID_INIT_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    if flags & FAN_ENABLE_AUDIT != 0 && !capable(29 /* CAP_AUDIT_WRITE */) {
+        return Err(EPERM);
+    }
+    let class = flags & CLASS_BITS;
+    let fid = flags & FID_BITS;
+    let all_fid = FAN_REPORT_TARGET_FID | FAN_REPORT_NAME | FAN_REPORT_FID | FAN_REPORT_DIR_FID;
+    if class == CLASS_BITS
         || event_f_flags & !VALID_EVENT_F_FLAGS != 0
+        || event_f_flags & O_ACCMODE == O_ACCMODE
+        || (fid != 0 && class != 0)
+        || (fid & FAN_REPORT_NAME != 0 && fid & FAN_REPORT_DIR_FID == 0)
+        || (fid & FAN_REPORT_TARGET_FID != 0 && fid != all_fid)
+        || (flags & FAN_REPORT_PIDFD != 0 && flags & FAN_REPORT_TID != 0)
+        || (flags & FAN_REPORT_MNT != 0
+            && (class != 0 || flags & (FID_BITS | FAN_REPORT_FD_ERROR) != 0))
     {
         return Err(EINVAL);
     }
     let inst = Arc::new(Fanotify {
         ino: procfs_ino(),
         init_flags: flags,
+        unpriv,
         event_f_flags,
         st: SpinLock::new(FanState::default()),
         wq: WaitQueue::new(),
@@ -357,23 +407,29 @@ pub fn sys_fanotify_mark(
     if flags & FAN_MARK_IGNORED_MASK != 0 && flags & FAN_MARK_IGNORE != 0 {
         return Err(EINVAL);
     }
+    let kind = flags & (FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM);
+    if kind == FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM {
+        return Err(EINVAL);
+    }
+    if mask & !VALID_MASK != 0 {
+        return Err(EINVAL);
+    }
     let f = crate::syscall::fs::io_file(fanotify_fd)?;
     let Some(fan) = f.node.as_any().downcast_ref::<Fanotify>() else {
         return Err(EINVAL);
     };
+    if fan.unpriv && kind != 0 {
+        return Err(EPERM);
+    }
 
-    let by_mount = flags & (FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM) != 0;
     if actions == FAN_MARK_FLUSH {
         let mut st = fan.st.lock();
-        let removed = if by_mount {
-            let n = st.mounts.len();
-            st.mounts.clear();
-            n
-        } else {
-            let n = st.inodes.len();
-            st.inodes.clear();
-            n
+        let map_len = |st: &mut FanState| match kind {
+            FAN_MARK_MOUNT => core::mem::take(&mut st.mounts).len(),
+            FAN_MARK_FILESYSTEM => core::mem::take(&mut st.filesystems).len(),
+            _ => core::mem::take(&mut st.inodes).len(),
         };
+        let removed = map_len(&mut st);
         if removed > 0 {
             ACTIVE.fetch_sub(removed, Ordering::Relaxed);
         }
@@ -381,6 +437,27 @@ pub fn sys_fanotify_mark(
     }
 
     if mask == 0 {
+        return Err(EINVAL);
+    }
+    let is_ignore = flags & (FAN_MARK_IGNORED_MASK | FAN_MARK_IGNORE) != 0;
+    // Event flags have no effect in a legacy ignored mask.
+    let check = if flags & FAN_MARK_IGNORED_MASK != 0 {
+        mask & !EVENT_FLAGS
+    } else {
+        mask
+    };
+    let fid_mode = fan.init_flags & FID_BITS != 0;
+    if check & PERM_EVENTS != 0 && fan.init_flags & CLASS_BITS == 0 {
+        return Err(EINVAL);
+    }
+    if check & FAN_FS_ERROR != 0 && kind != FAN_MARK_FILESYSTEM {
+        return Err(EINVAL);
+    }
+    // Inode events carry no path, so they need fid reporting, and cannot
+    // be filtered by mount.
+    if check & !(PATH_EVENTS | PERM_EVENTS | EVENT_FLAGS) != 0
+        && (!fid_mode || kind == FAN_MARK_MOUNT)
+    {
         return Err(EINVAL);
     }
     let node = if pathname == 0 {
@@ -397,16 +474,25 @@ pub fn sys_fanotify_mark(
     if flags & FAN_MARK_ONLYDIR != 0 && node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
+    // Reporting fids needs file handles, which no Lynux filesystem
+    // exports yet (as on a Linux filesystem without export operations).
+    if fid_mode && actions == FAN_MARK_ADD {
+        return Err(EOPNOTSUPP);
+    }
 
     let s = node.stat();
-    let is_ignore = flags & (FAN_MARK_IGNORED_MASK | FAN_MARK_IGNORE) != 0;
     let surv = flags & FAN_MARK_IGNORED_SURV_MODIFY != 0;
     let mut st = fan.st.lock();
 
-    if by_mount {
+    if kind != 0 {
+        let marks = if kind == FAN_MARK_MOUNT {
+            &mut st.mounts
+        } else {
+            &mut st.filesystems
+        };
         if actions == FAN_MARK_ADD {
-            let is_new = !st.mounts.contains_key(&s.dev);
-            let m = st.mounts.entry(s.dev).or_default();
+            let is_new = !marks.contains_key(&s.dev);
+            let m = marks.entry(s.dev).or_default();
             if is_ignore {
                 m.ignored |= mask;
                 m.surv_modify |= surv;
@@ -417,7 +503,7 @@ pub fn sys_fanotify_mark(
                 ACTIVE.fetch_add(1, Ordering::Relaxed);
             }
         } else {
-            let Some(m) = st.mounts.get_mut(&s.dev) else {
+            let Some(m) = marks.get_mut(&s.dev) else {
                 return Err(ENOENT);
             };
             if is_ignore {
@@ -426,7 +512,7 @@ pub fn sys_fanotify_mark(
                 m.mask &= !mask;
             }
             if m.mask == 0 && m.ignored == 0 {
-                st.mounts.remove(&s.dev);
+                marks.remove(&s.dev);
                 ACTIVE.fetch_sub(1, Ordering::Relaxed);
             }
         }
