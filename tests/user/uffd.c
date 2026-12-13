@@ -130,6 +130,16 @@ int main(void) {
     CHECK(ioctl(g_uffd, UFFDIO_REGISTER, &reg) == 0);
     CHECK((reg.ioctls & ((1ULL << _UFFDIO_COPY) | (1ULL << _UFFDIO_ZEROPAGE) | (1ULL << _UFFDIO_WAKE))) ==
           ((1ULL << _UFFDIO_COPY) | (1ULL << _UFFDIO_ZEROPAGE) | (1ULL << _UFFDIO_WAKE)));
+
+    // Same-context re-registration succeeds; cross-context overlap fails EBUSY.
+    CHECK(ioctl(g_uffd, UFFDIO_REGISTER, &reg) == 0);
+    int u2 = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+    CHECK(u2 >= 0);
+    struct uffdio_api api2 = { .api = UFFD_API, .features = 0 };
+    CHECK(ioctl(u2, UFFDIO_API, &api2) == 0);
+    struct uffdio_register reg2 = { .range = { (uint64_t)g_area, P }, .mode = UFFDIO_REGISTER_MODE_MISSING };
+    ERR(ioctl(u2, UFFDIO_REGISTER, &reg2), EBUSY);
+    close(u2);
     puts("api ok");
 
     // Multi-threaded fault handling: COPY, ZEROPAGE, DONTWAKE+WAKE.
@@ -155,6 +165,30 @@ int main(void) {
     g_area[3 * P] = 99;
     CHECK(g_area[3 * P] == 99);
     ERR(read(g_uffd, &m, sizeof m), EAGAIN);
+
+    // Partial COPY with an inaccessible second source page: copy == P, errno == EAGAIN.
+    char *dst2 = mmap(0, 2 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *src2 = mmap(0, 2 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(dst2 != MAP_FAILED && src2 != MAP_FAILED);
+    src2[0] = 0x77;
+    CHECK(mprotect(src2 + P, P, PROT_NONE) == 0);
+    struct uffdio_register r2 = { .range = { (uint64_t)dst2, 2 * P }, .mode = UFFDIO_REGISTER_MODE_MISSING };
+    CHECK(ioctl(g_uffd, UFFDIO_REGISTER, &r2) == 0);
+    struct uffdio_copy pcp = { .dst = (uint64_t)dst2, .src = (uint64_t)src2, .len = 2 * P, .mode = 0 };
+    ERR(ioctl(g_uffd, UFFDIO_COPY, &pcp), EAGAIN);
+    CHECK(pcp.copy == P && dst2[0] == 0x77);
+
+    // munmap automatically unregisters the range: remapping at the same address
+    // faults normally and UFFDIO_COPY fails ENOENT.
+    CHECK(munmap(dst2, 2 * P) == 0);
+    char *remapped = mmap(dst2, 2 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    CHECK(remapped == dst2);
+    struct uffdio_copy after_unmap = { .dst = (uint64_t)remapped, .src = (uint64_t)dummy, .len = P, .mode = 0 };
+    ERR(ioctl(g_uffd, UFFDIO_COPY, &after_unmap), ENOENT);
+    remapped[0] = 0x33;
+    CHECK(remapped[0] == 0x33);
+    CHECK(munmap(remapped, 2 * P) == 0);
+    CHECK(munmap(src2, 2 * P) == 0);
     close(g_uffd);
     puts("faults ok");
 

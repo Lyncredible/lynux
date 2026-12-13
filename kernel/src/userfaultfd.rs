@@ -121,6 +121,26 @@ impl UserfaultFd {
         !st.closed && Self::contains_locked(&st.ranges, addr)
     }
 
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        let st = self.state.lock();
+        !st.closed && st.ranges.iter().any(|&(s, e)| s < end && e > start)
+    }
+
+    fn unmap_range(&self, start: u64, end: u64) {
+        let changed = {
+            let mut st = self.state.lock();
+            if st.closed || !st.ranges.iter().any(|&(s, e)| s < end && e > start) {
+                false
+            } else {
+                Self::remove_range(&mut st.ranges, start, end);
+                true
+            }
+        };
+        if changed {
+            self.fault_wq.wake_all();
+        }
+    }
+
     fn encode_fault(flags: u64, address: u64, ptid: u32) -> [u8; 32] {
         let mut m = [0u8; 32];
         m[0] = UFFD_EVENT_PAGEFAULT;
@@ -128,6 +148,19 @@ impl UserfaultFd {
         m[16..24].copy_from_slice(&address.to_le_bytes());
         m[24..28].copy_from_slice(&ptid.to_le_bytes());
         m
+    }
+}
+
+/// Remove `[start, end)` from every userfaultfd attached to `mm` (on munmap/remap)
+/// and wake any threads blocked on faults in that range.
+pub fn notify_unmap(mm: &Mm, start: u64, end: u64) {
+    let list: Vec<Arc<UserfaultFd>> = {
+        let mut u = mm.uffds.lock();
+        u.retain(|w| w.strong_count() > 0);
+        u.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for uffd in list {
+        uffd.unmap_range(start, end);
     }
 }
 
@@ -329,6 +362,18 @@ impl Node for UserfaultFd {
                 if !mm.inner.lock().covered(start, end) {
                     return Err(EINVAL);
                 }
+                // Cross-context overlap fails EBUSY; same-context re-registration merges.
+                let others: Vec<Arc<UserfaultFd>> = {
+                    let mut u = mm.uffds.lock();
+                    u.retain(|w| w.strong_count() > 0);
+                    u.iter()
+                        .filter_map(|w| w.upgrade())
+                        .filter(|o| o.ino != self.ino)
+                        .collect()
+                };
+                if others.iter().any(|o| o.overlaps(start, end)) {
+                    return Err(EBUSY);
+                }
                 {
                     let mut st = self.state.lock();
                     if !st.initialized {
@@ -374,8 +419,11 @@ impl Node for UserfaultFd {
                 }
                 {
                     let st = self.state.lock();
-                    if !st.initialized || !Self::covers_locked(&st.ranges, dst, end) {
+                    if !st.initialized {
                         return Err(EINVAL);
+                    }
+                    if !Self::covers_locked(&st.ranges, dst, end) {
+                        return Err(ENOENT);
                     }
                 }
                 let mm = self.mm.upgrade().ok_or(ESRCH)?;
@@ -385,8 +433,9 @@ impl Node for UserfaultFd {
                     let page_data = match uaccess::read_vec(src.wrapping_add(copied), PAGE as usize)
                     {
                         Ok(d) => d,
-                        Err(e) => {
-                            err = Some(e);
+                        Err(_) => {
+                            // Linux mfill_atomic_copy reports EAGAIN for an inaccessible source page.
+                            err = Some(EAGAIN);
                             break;
                         }
                     };
@@ -418,8 +467,11 @@ impl Node for UserfaultFd {
                 }
                 {
                     let st = self.state.lock();
-                    if !st.initialized || !Self::covers_locked(&st.ranges, start, end) {
+                    if !st.initialized {
                         return Err(EINVAL);
+                    }
+                    if !Self::covers_locked(&st.ranges, start, end) {
+                        return Err(ENOENT);
                     }
                 }
                 let mm = self.mm.upgrade().ok_or(ESRCH)?;
