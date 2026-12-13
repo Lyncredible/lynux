@@ -344,6 +344,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         158 => misc::sys_arch_prctl(i(a[0]), a[1]),
         160 => misc::sys_prlimit64(0, a[0] as u32, a[1], 0),
         161 => sys_chroot(a[0]),
+        172 => misc::sys_iopl(a[0] as u32),
+        173 => misc::sys_ioperm(a[0], a[1], i(a[2])),
         186 => Ok(crate::pidns::vnr(crate::task::current().tid) as u64),
         200 => sig::sys_tgkill(-1, i(a[0]), a[1] as u32),
         201 => time::sys_time(a[0]),

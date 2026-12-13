@@ -816,6 +816,40 @@ pub fn sys_personality(v: u32) -> KResult<u64> {
     Ok(p.swap(v, core::sync::atomic::Ordering::Relaxed) as u64)
 }
 
+/// iopl(2): emulate x86 I/O privilege level via the TSS bitmap and CLI/STI fixup.
+pub fn sys_iopl(level: u32) -> KResult<u64> {
+    if level > 3 {
+        return Err(EINVAL);
+    }
+    let me = current();
+    let mut inner = me.inner.lock();
+    if level as u8 > inner.io.iopl && !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO)
+    {
+        return Err(EPERM);
+    }
+    inner.io.iopl = level as u8;
+    inner.io.update();
+    crate::arch::gdt::set_io_bitmap(inner.io.active.as_ref());
+    Ok(0)
+}
+
+/// ioperm(2): grant or revoke user-mode access to I/O ports `[from, from + num)`.
+pub fn sys_ioperm(from: u64, num: u64, turn_on: i32) -> KResult<u64> {
+    if num == 0 || from.checked_add(num).is_none_or(|e| e > 65536) {
+        return Err(EINVAL);
+    }
+    if turn_on != 0 && !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO) {
+        return Err(EPERM);
+    }
+    let me = current();
+    let mut inner = me.inner.lock();
+    inner
+        .io
+        .set_range(from as usize, num as usize, turn_on != 0);
+    crate::arch::gdt::set_io_bitmap(inner.io.active.as_ref());
+    Ok(0)
+}
+
 // ---- LSM syscalls: only the capability module, which has no attributes ----
 
 const LSM_ID_CAPABILITY: u64 = 100;

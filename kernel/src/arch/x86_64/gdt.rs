@@ -1,5 +1,13 @@
 //! GDT/TSS laid out like Linux so selectors match (__USER_CS = 0x33, __USER_DS = 0x2b).
+use alloc::sync::Arc;
 use core::mem::size_of;
+
+/// I/O permission bitmap: a set bit denies user access to that port.
+pub type IoBitmap = [u8; 8192];
+/// TSS offset of the I/O bitmap, and an offset past the TSS limit, which
+/// denies every port.
+const IOMAP: u16 = 104;
+const IOMAP_NONE: u16 = 0xffff;
 
 pub const KERNEL_CS: u16 = 0x10;
 pub const KERNEL_DS: u16 = 0x18;
@@ -17,6 +25,8 @@ pub struct Tss {
     _r2: u64,
     _r3: u16,
     iomap: u16,
+    /// The I/O bitmap and the 0xff byte the CPU needs after it.
+    bitmap: [u8; 8193],
 }
 
 impl Tss {
@@ -28,7 +38,8 @@ impl Tss {
             ist: [0; 7],
             _r2: 0,
             _r3: 0,
-            iomap: 104,
+            iomap: IOMAP_NONE,
+            bitmap: [0xff; 8193],
         }
     }
 }
@@ -91,6 +102,43 @@ pub unsafe fn init(gdt: *mut [u64; 10], tss: *mut Tss, df_top: u64) {
             tss = in(reg) TSS_SEL as u64,
         );
     }
+}
+
+/// Shared all-zero I/O bitmap for `iopl(3)`.
+pub fn all_ports() -> Arc<IoBitmap> {
+    static ALL: crate::sync::SpinLock<Option<Arc<IoBitmap>>> = crate::sync::SpinLock::new(None);
+    ALL.lock()
+        .get_or_insert_with(|| {
+            let b: alloc::boxed::Box<IoBitmap> = alloc::vec![0u8; 8192]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
+            Arc::from(b)
+        })
+        .clone()
+}
+
+/// Port access for user mode on this CPU (ioperm/iopl); None denies all.
+/// The CPU keeps the last bitmap loaded, so switching between tasks that
+/// share one copies nothing.
+pub fn set_io_bitmap(b: Option<&Arc<IoBitmap>>) {
+    let irq = crate::sync::irq_save();
+    let cpu = crate::smp::this_cpu();
+    let tss = cpu.tss.get();
+    // SAFETY: this CPU's TSS and cache, with interrupts off.
+    unsafe {
+        if let Some(b) = b {
+            let loaded = &mut *cpu.io_bitmap.get();
+            if !loaded.as_ref().is_some_and(|l| Arc::ptr_eq(l, b)) {
+                (&mut (*tss).bitmap)[..8192].copy_from_slice(&b[..]);
+                *loaded = Some(b.clone());
+            }
+            (*tss).iomap = IOMAP;
+        } else {
+            (*tss).iomap = IOMAP_NONE;
+        }
+    }
+    crate::sync::irq_restore(irq);
 }
 
 /// Kernel stack used when entering ring 0 from user mode.
