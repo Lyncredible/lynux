@@ -600,6 +600,49 @@ pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     modified(&f, r)
 }
 
+/// io_uring reads and writes on an open file: at `off`, else (and for
+/// streams) at the file position. `vec`: `addr`/`len` are an iovec array.
+pub fn file_rw(
+    f: &Arc<File>,
+    write: bool,
+    vec: bool,
+    addr: u64,
+    len: u64,
+    off: Option<i64>,
+) -> KResult<u64> {
+    let off = if f.node.is_stream() && !f.node.pread_ok() {
+        None
+    } else {
+        off
+    };
+    if let Some(o) = off
+        && o < 0
+    {
+        return Err(EINVAL);
+    }
+    if write {
+        let r = if vec {
+            writev(f, addr, len, off)
+        } else {
+            do_write(f, addr, len, off)
+        };
+        rw_acct(true, &r);
+        modified(f, r)
+    } else {
+        if f.node.kind() == Kind::Dir {
+            return Err(EISDIR);
+        }
+        let r = if vec {
+            readv(f, addr, len, off)
+        } else {
+            do_read(f, addr, len, off)
+        };
+        rw_acct(false, &r);
+        io_event(f, &r, crate::inotify::IN_ACCESS);
+        r
+    }
+}
+
 pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     let f = file(fd)?;
     if f.node.is_stream() && !f.node.pread_ok() {
@@ -637,6 +680,11 @@ pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     if cnt > 1024 {
         return Err(EINVAL);
     }
+    iovecs_any(iov, cnt)
+}
+
+/// `cnt` iovecs without the UIO_MAXIOV limit (io_uring buffer tables).
+pub fn iovecs_any(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     (0..cnt)
         .map(|i| {
             Ok((
@@ -2594,7 +2642,7 @@ const RWF_NOWAIT: u32 = 8;
 const RWF_APPEND: u32 = 0x10;
 const RWF_NOAPPEND: u32 = 0x20;
 
-fn rwf_check(flags: u32) -> KResult<()> {
+pub fn rwf_check(flags: u32) -> KResult<()> {
     let all = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
     if flags & !all != 0 {
         Err(EOPNOTSUPP)

@@ -28,6 +28,7 @@ pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
+pub mod io_uring;
 pub mod ipc;
 pub mod kbd;
 pub mod keys;
