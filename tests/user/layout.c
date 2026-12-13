@@ -19,7 +19,11 @@ static void maps(const char *what) {
         char range[64], perm[8], off[16], dev[16], name[256] = "";
         unsigned long ino;
         sscanf(l, "%63s %7s %15s %15s %lu %255s", range, perm, off, dev, &ino, name);
-        printf("%s %s %s %s\n", range, perm, off, name[0] == '/' ? "file" : name);
+        // The executable, its bss and heap depend on the binary's size.
+        if (strtoul(range, NULL, 16) < 0x100000000UL)
+            printf("low %s %s\n", perm, name[0] == '/' ? "file" : name);
+        else
+            printf("%s %s %s %s\n", range, perm, off, name[0] == '/' ? "file" : name);
     }
 }
 int main(int argc, char **argv) {
