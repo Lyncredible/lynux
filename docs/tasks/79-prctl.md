@@ -31,7 +31,4 @@ Linux 7.0 (`tools/linux-ref.sh build/user/bin/prctl`).
   replace), EXE_FILE (EBUSY while the old exe is mapped); Linux's
   validate_prctl_map_addr. saved auxv is 448 bytes (PR_GET_AUXV);
   cmdline follows setproctitle() past arg_end. Test `setmm`.
-
-## Remaining
-
-- [ ] Securebits beyond the default; ambient capabilities.
+- [x] Securebits, ambient capabilities: task 82.

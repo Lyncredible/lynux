@@ -1063,8 +1063,8 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     );
     let _ = write!(
         o,
-        "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n",
-        cr.inh, cr.prm, cr.eff, cr.bset
+        "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n",
+        cr.inh, cr.prm, cr.eff, cr.bset, cr.amb
     );
     let _ = write!(
         o,

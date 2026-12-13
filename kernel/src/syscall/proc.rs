@@ -354,12 +354,13 @@ pub fn sys_execve(
     let st = node.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
+    let nosuid = crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon));
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0
         && ns.up(st.uid, false).is_some()
         && ns.up(st.gid, true).is_some()
-        && !crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon))
+        && !nosuid
     {
         if st.mode & crate::fs::perm::S_ISUID != 0 {
             next.euid = st.uid;
@@ -371,9 +372,25 @@ pub fn sys_execve(
     // Linux records secure execution before the unsafe-exec downgrade.
     // The dynamic linker still needs AT_SECURE when tracing or CLONE_FS
     // prevents a file from granting the requested effective IDs.
-    let secure = next.euid != next.uid || next.egid != next.gid;
-    if secure && restricted_exec() {
+    let setid = next.euid != next.uid || next.egid != next.gid;
+    let restricted = restricted_exec();
+    // File capabilities (not on nosuid mounts), ambient, root's.
+    let fcaps = if nosuid {
+        None
+    } else {
+        crate::task::cred::file_caps(&*node, &ns)?
+    };
+    let (mut next, secure) = crate::task::cred::bprm_creds(
+        &old,
+        ns.root(),
+        next.euid,
+        next.egid,
+        fcaps,
+        restricted || old.no_new_privs,
+    )?;
+    if setid && restricted {
         (next.euid, next.egid) = (next.uid, next.gid);
+        (next.suid, next.fsuid, next.sgid, next.fsgid) = (next.uid, next.uid, next.gid, next.gid);
     }
     let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok();
     let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure)?;
@@ -419,7 +436,8 @@ fn exec_commit(
         let _guard = me.process.exec_guard.lock();
         // A new tracer or fs sharer would invalidate the staged auxv.
         // Retry rather than installing a stack with the wrong IDs.
-        let changing = (old.euid, old.egid) != (next.euid, next.egid) && !next.no_new_privs;
+        let changing = ((old.euid, old.egid) != (next.euid, next.egid) || next.prm & !old.prm != 0)
+            && !next.no_new_privs;
         if (changing && restricted_exec()) || *me.process.cred.lock() != *old {
             return Err(EAGAIN);
         }
@@ -490,7 +508,7 @@ fn exec_commit(
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
     super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
-    crate::task::cred::exec(&me.process, next.euid, next.egid);
+    crate::task::cred::exec(&me.process, *next);
     me.process.exec_task.store(0, Ordering::Release);
     {
         let mut s = me.process.sig.lock();

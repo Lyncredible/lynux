@@ -83,6 +83,19 @@ fn check_access(node: &dyn Node, name: &str, mask: u32) -> KResult<()> {
     if name.starts_with("trusted.") && !trusted_visible() {
         return Err(if writing { EPERM } else { ENODATA });
     }
+    // security.*: file capabilities need CAP_SETFCAP over the file, the
+    // rest CAP_SYS_ADMIN (Linux cap_inode_setxattr/removexattr).
+    if writing && name.starts_with("security.") {
+        const CAP_SETFCAP: u32 = 31;
+        let ok = if name == crate::task::cred::XATTR_NAME_CAPS {
+            perm::cap_on(CAP_SETFCAP, &node.stat())
+        } else {
+            crate::task::cred::own_capable(crate::ns::CAP_SYS_ADMIN)
+        };
+        if !ok {
+            return Err(EPERM);
+        }
+    }
     if !name.starts_with("user.") {
         return Ok(());
     }
@@ -109,6 +122,9 @@ pub fn sys_setxattr(t: Target, n: u64, value: u64, size: u64, flags: u32) -> KRe
     let mut v = alloc::vec![0u8; size as usize];
     uaccess::read_bytes(value, &mut v)?;
     let (node, r) = node_path(t)?;
+    if n == crate::task::cred::XATTR_NAME_CAPS {
+        crate::task::cred::check_caps_xattr(&v)?;
+    }
     super::fs::deny_ro_via(&node, &r)?;
     check_access(&*node, &n, perm::MAY_WRITE)?;
     node.xattr_set(&n, &v, flags)?;
@@ -120,7 +136,10 @@ pub fn sys_getxattr(t: Target, n: u64, value: u64, size: u64) -> KResult<u64> {
     let n = name(n)?;
     let node = node(t)?;
     check_access(&*node, &n, perm::MAY_READ)?;
-    let v = node.xattr_get(&n)?;
+    let mut v = node.xattr_get(&n)?;
+    if n == crate::task::cred::XATTR_NAME_CAPS {
+        v = crate::task::cred::read_caps_xattr(v);
+    }
     if size != 0 {
         if (size as usize) < v.len() {
             return Err(ERANGE);

@@ -1,13 +1,14 @@
 //! Process credentials: real/effective/saved/filesystem uid and gid with
-//! the Linux set*id rules, and capability sets (effective, permitted,
-//! inheritable, bounding) that follow uid transitions and exec as Linux
-//! does without file capabilities. Privilege checks test capabilities,
+//! the Linux set*id rules, capability sets (effective, permitted,
+//! inheritable, bounding, ambient) and securebits that follow uid
+//! transitions and exec (with file capabilities) as Linux does. Privilege checks test capabilities,
 //! scoped by user namespace: ids are kernel ids, and "root" is the kernel
 //! uid that the process's user namespace maps 0 to.
 use super::Process;
 use crate::errno::*;
 use crate::userns::UserNs;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 pub const CAP_CHOWN: u32 = 0;
 pub const CAP_DAC_OVERRIDE: u32 = 1;
@@ -51,10 +52,24 @@ pub struct Cred {
     pub prm: u64,
     pub inh: u64,
     pub bset: u64,
-    /// PR_SET_KEEPCAPS: keep permitted caps when leaving uid 0.
-    pub keepcaps: bool,
+    /// Ambient: kept across exec of files without capabilities; always
+    /// within permitted and inheritable.
+    pub amb: u64,
+    /// SECBIT_* (PR_SET_SECUREBITS); KEEP_CAPS is PR_SET_KEEPCAPS.
+    pub secbits: u32,
     pub no_new_privs: bool,
 }
+
+pub const SECBIT_NOROOT: u32 = 1 << 0;
+pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+/// The settable bits (NOROOT, NO_SETUID_FIXUP, KEEP_CAPS,
+/// NO_CAP_AMBIENT_RAISE, EXEC_RESTRICT_FILE, EXEC_DENY_INTERACTIVE) and
+/// their locks.
+pub const SECURE_ALL_BITS: u32 = 0x555;
+pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
 
 impl Default for Cred {
     /// init: root with every capability.
@@ -72,7 +87,8 @@ impl Default for Cred {
             prm: CAP_FULL,
             inh: 0,
             bset: CAP_FULL,
-            keepcaps: false,
+            amb: 0,
+            secbits: 0,
             no_new_privs: false,
         }
     }
@@ -81,6 +97,10 @@ impl Default for Cred {
 impl Cred {
     pub fn capable(&self, cap: u32) -> bool {
         self.eff & (1 << cap) != 0
+    }
+
+    pub fn keepcaps(&self) -> bool {
+        self.secbits & SECBIT_KEEP_CAPS != 0
     }
 }
 
@@ -141,17 +161,24 @@ pub fn own_capable(cap: u32) -> bool {
 /// Enter user namespace `ns` (unshare, clone, setns): every capability in
 /// it, none inheritable (Linux set_cred_user_ns).
 pub fn enter_ns(c: &mut Cred) {
-    (c.eff, c.prm, c.bset, c.inh) = (CAP_FULL, CAP_FULL, CAP_FULL, 0);
-    c.keepcaps = false;
+    (c.eff, c.prm, c.bset, c.inh, c.amb) = (CAP_FULL, CAP_FULL, CAP_FULL, 0, 0);
+    c.secbits = 0;
 }
 
 /// Capability effects of a uid change (Linux cap_emulate_setxuid and the
 /// setfsuid fixup); `root` is the namespace's root uid.
 fn fix_caps(old: &Cred, new: &mut Cred, root: u32) {
+    if new.secbits & SECBIT_NO_SETUID_FIXUP != 0 {
+        return;
+    }
     let is_root = |c: &Cred| c.uid == root || c.euid == root || c.suid == root;
-    if is_root(old) && !is_root(new) && !new.keepcaps {
-        new.prm = 0;
-        new.eff = 0;
+    if is_root(old) && !is_root(new) {
+        if !new.keepcaps() {
+            new.prm = 0;
+            new.eff = 0;
+        }
+        // Leaving root never leaks capabilities through exec.
+        new.amb = 0;
     }
     if old.euid == root && new.euid != root {
         new.eff = 0;
@@ -167,28 +194,160 @@ fn fix_caps(old: &Cred, new: &mut Cred, root: u32) {
     }
 }
 
-/// exec without file capabilities: saved/fs ids become the effective ones;
-/// root (real or effective) gets the bounding set (plus inheritable) as
-/// permitted, effective if euid 0; anyone else ends up with none (and
-/// NO_NEW_PRIVS never adds). KEEPCAPS is reset.
-pub fn exec(p: &Process, euid: u32, egid: u32) {
-    let root = p.ns.lock().user.root();
-    let mut c = p.cred.lock();
-    (c.euid, c.egid) = (euid, egid);
-    // The saved and fs ids take the (final) effective ones.
-    (c.suid, c.fsuid, c.sgid, c.fsgid) = (c.euid, c.euid, c.egid, c.egid);
-    let old_prm = c.prm;
-    c.prm = if c.euid == root || c.uid == root {
-        c.bset | c.inh
-    } else {
-        0
-    };
-    // NO_NEW_PRIVS: exec never grants what the process doesn't hold.
-    if c.no_new_privs {
-        c.prm &= old_prm;
+/// A file's capabilities (security.capability).
+#[derive(Clone, Copy)]
+pub struct FileCaps {
+    prm: u64,
+    inh: u64,
+    eff: bool,
+}
+
+const VFS_CAP_REVISION_MASK: u32 = 0xff00_0000;
+const VFS_CAP_REVISION_1: u32 = 0x0100_0000;
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+const VFS_CAP_FLAGS_EFFECTIVE: u32 = 1;
+pub const XATTR_NAME_CAPS: &str = "security.capability";
+
+fn le32(v: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]])
+}
+
+/// security.capability as stored: (revision, size) valid for setxattr
+/// (v2 or v3), EINVAL otherwise (Linux cap_convert_nscap).
+pub fn check_caps_xattr(v: &[u8]) -> KResult<()> {
+    if v.len() < 4 {
+        return Err(EINVAL);
     }
-    c.eff = if c.euid == root { c.prm } else { 0 };
-    c.keepcaps = false;
+    match (le32(v, 0) & VFS_CAP_REVISION_MASK, v.len()) {
+        (VFS_CAP_REVISION_2, 20) | (VFS_CAP_REVISION_3, 24) => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
+/// getxattr of security.capability: a v3 entry whose root is the
+/// reader's namespace root (or an ancestor's) reads as v2.
+pub fn read_caps_xattr(v: Vec<u8>) -> Vec<u8> {
+    if v.len() == 24 && le32(&v, 0) & VFS_CAP_REVISION_MASK == VFS_CAP_REVISION_3 {
+        let ns = super::current().process.ns.lock().user.clone();
+        if owns_ns(&ns, le32(&v, 5)) {
+            let magic = VFS_CAP_REVISION_2 | (le32(&v, 0) & VFS_CAP_FLAGS_EFFECTIVE);
+            let mut o = v[..20].to_vec();
+            o[..4].copy_from_slice(&magic.to_le_bytes());
+            return o;
+        }
+    }
+    v
+}
+
+/// Kernel uid `root` is the root of `ns` or of one of its ancestors
+/// (Linux rootid_owns_currentns).
+fn owns_ns(ns: &UserNs, root: u32) -> bool {
+    let mut n = Some(ns);
+    while let Some(x) = n {
+        if x.root() == root {
+            return true;
+        }
+        n = x.parent.as_deref();
+    }
+    false
+}
+
+/// The capabilities of an executable (Linux get_vfs_caps_from_disk):
+/// None without (or with another namespace's) security.capability.
+pub fn file_caps(n: &dyn crate::fs::Node, ns: &UserNs) -> KResult<Option<FileCaps>> {
+    let Ok(v) = n.xattr_get(XATTR_NAME_CAPS) else {
+        return Ok(None);
+    };
+    if v.len() < 4 {
+        return Err(EINVAL);
+    }
+    let magic = le32(&v, 0);
+    let (words, root) = match (magic & VFS_CAP_REVISION_MASK, v.len()) {
+        (VFS_CAP_REVISION_1, 12) => (1, 0),
+        (VFS_CAP_REVISION_2, 20) => (2, 0),
+        (VFS_CAP_REVISION_3, 24) => (2, le32(&v, 5)),
+        _ => return Err(EINVAL),
+    };
+    if !owns_ns(ns, root) {
+        return Ok(None);
+    }
+    let word = |i: usize| {
+        if i < words {
+            le32(&v, 1 + 2 * i) as u64
+        } else {
+            0
+        }
+    };
+    let word2 = |i: usize| {
+        if i < words {
+            le32(&v, 2 + 2 * i) as u64
+        } else {
+            0
+        }
+    };
+    Ok(Some(FileCaps {
+        prm: (word(0) | word(1) << 32) & CAP_FULL,
+        inh: (word2(0) | word2(1) << 32) & CAP_FULL,
+        eff: magic & VFS_CAP_FLAGS_EFFECTIVE != 0,
+    }))
+}
+
+/// The credentials after exec (Linux cap_bprm_creds_from_file), from the
+/// current `old` ones and the effective ids `euid`/`egid` the file
+/// grants. `unsafe_exec`: traced, sharing fs state, or no_new_privs; a
+/// gain is then capped to what the process holds. Returns them and
+/// whether the exec is secure (AT_SECURE); EPERM if the file's forced
+/// capabilities can't all be granted.
+pub fn bprm_creds(
+    old: &Cred,
+    root: u32,
+    euid: u32,
+    egid: u32,
+    fcaps: Option<FileCaps>,
+    unsafe_exec: bool,
+) -> KResult<(Cred, bool)> {
+    let mut new = *old;
+    (new.euid, new.egid) = (euid, egid);
+    let mut effective = false;
+    new.prm = 0;
+    if let Some(f) = fcaps {
+        effective = f.eff;
+        new.prm = (new.bset & f.prm) | (new.inh & f.inh);
+        if f.eff && f.prm & !new.prm != 0 {
+            return Err(EPERM);
+        }
+    }
+    // Root is privileged (unless SECBIT_NOROOT), but not a set-uid-root
+    // file with capabilities run by someone else.
+    let suid_root = new.uid != root && new.euid == root;
+    if new.secbits & SECBIT_NOROOT == 0 && !(fcaps.is_some() && suid_root) {
+        if new.euid == root || new.uid == root {
+            new.prm = old.bset | old.inh;
+        }
+        if new.euid == root {
+            effective = true;
+        }
+    }
+    let is_setid = new.euid != old.uid || new.egid != old.gid;
+    let gained = new.prm & !old.prm != 0;
+    if (is_setid || gained) && unsafe_exec {
+        new.prm &= old.prm;
+    }
+    (new.suid, new.fsuid, new.sgid, new.fsgid) = (new.euid, new.euid, new.egid, new.egid);
+    if fcaps.is_some() || is_setid {
+        new.amb = 0;
+    }
+    new.prm |= new.amb;
+    new.eff = if effective { new.prm } else { new.amb };
+    let secure = is_setid || (new.uid != root && (effective || new.prm & !new.amb != 0));
+    new.secbits &= !SECBIT_KEEP_CAPS;
+    Ok((new, secure))
+}
+
+/// Install the credentials computed by bprm_creds at exec.
+pub fn exec(p: &Process, new: Cred) {
+    *p.cred.lock() = new;
 }
 
 /// capset: permitted may only shrink, effective must be within it, and
@@ -206,6 +365,7 @@ pub fn capset(p: &Process, eff: u64, prm: u64, inh: u64) -> KResult<()> {
             return Err(EPERM);
         }
         (c.eff, c.prm, c.inh) = (eff & CAP_FULL, prm & CAP_FULL, inh & CAP_FULL);
+        c.amb &= c.prm & c.inh;
         Ok(())
     })
 }
