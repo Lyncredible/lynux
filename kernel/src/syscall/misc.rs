@@ -951,6 +951,34 @@ pub const FS_TYPES: [&str; 9] = [
     "sysfs", "tmpfs", "proc", "cgroup2", "mqueue", "devpts", "ext2", "ext3", "ext4",
 ];
 
+/// quotactl(2): quotas are not enabled; validate type, Q_SYNC(NULL) and block device.
+pub fn sys_quotactl(cmd: u32, special: u64, _id: u32, _addr: u64) -> KResult<u64> {
+    const Q_SYNC: u32 = 0x800001;
+    let ty = cmd & 0xff;
+    let subcmd = cmd >> 8;
+    if ty >= 3 {
+        return Err(EINVAL);
+    }
+    if subcmd == Q_SYNC && special == 0 {
+        return Ok(0);
+    }
+    let path = uaccess::read_cstr(special, 4096)?;
+    let r = super::fs::lookup_at(super::fs::AT_FDCWD, &path, true)?;
+    if r.node.kind() != crate::fs::Kind::BlockDev {
+        return Err(ENOTBLK);
+    }
+    Err(ENOSYS)
+}
+
+/// quotactl_fd(2): quotas are not enabled; validate fd and quota type.
+pub fn sys_quotactl_fd(fd: i32, cmd: u32, _id: u32, _addr: u64) -> KResult<u64> {
+    let _ = super::fs::io_file(fd)?;
+    if cmd & 0xff >= 3 {
+        return Err(EINVAL);
+    }
+    Err(ENOSYS)
+}
+
 /// sysfs(2): translate between filesystem type names and indexes.
 pub fn sys_sysfs(option: i32, a1: u64, a2: u64) -> KResult<u64> {
     match option {
