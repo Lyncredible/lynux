@@ -16,8 +16,15 @@ pub struct MountInfo {
     pub dev: u64,
 }
 
+static NEXT_MNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn next_mnt_id() -> u64 {
+    NEXT_MNT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 struct Mount {
+    id: u64,
     point: Arc<dyn Node>,
     root: Arc<dyn Node>,
     info: MountInfo,
@@ -28,10 +35,21 @@ struct Mount {
     lock_ro: bool,
 }
 
+/// Snapshot of a mounted filesystem for statmount(2) and listmount(2).
+#[derive(Clone)]
+pub struct MountEntry {
+    pub id: u64,
+    pub parent_id: u64,
+    pub ns_id: u64,
+    pub root: Arc<dyn Node>,
+    pub info: MountInfo,
+}
+
 /// A mount namespace: its own mount table (mounts are private; there is no
 /// propagation between namespaces). The root filesystem itself is global.
 pub struct MntNs {
     pub id: u64,
+    pub root_id: core::sync::atomic::AtomicU64,
     /// The user namespace whose CAP_SYS_ADMIN governs mounting here.
     pub owner: Arc<crate::userns::UserNs>,
     mounts: SpinLock<Vec<Mount>>,
@@ -47,6 +65,7 @@ impl MntNs {
     fn with(id: u64, owner: Arc<crate::userns::UserNs>, mounts: Vec<Mount>) -> Arc<MntNs> {
         let ns = Arc::new(MntNs {
             id,
+            root_id: core::sync::atomic::AtomicU64::new(next_mnt_id()),
             owner,
             mounts: SpinLock::new(mounts),
             root: SpinLock::new(None),
@@ -60,6 +79,9 @@ impl MntNs {
     /// mounts; copied into a different user namespace, they are locked.
     pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MntNs> {
         let mut m = self.mounts.lock().clone();
+        for x in m.iter_mut() {
+            x.id = next_mnt_id();
+        }
         if !Arc::ptr_eq(&owner, &self.owner) {
             for x in m.iter_mut() {
                 x.lock_ro |= !x.locked && x.info.ro;
@@ -143,6 +165,7 @@ pub fn root() -> Arc<dyn Node> {
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
     table().mounts.lock().push(Mount {
+        id: next_mnt_id(),
         point,
         root: fs_root,
         info,
@@ -448,6 +471,48 @@ pub fn mounts() -> Vec<MountInfo> {
 
 pub fn mounts_in(ns: &MntNs) -> Vec<MountInfo> {
     ns.mounts.lock().iter().map(|m| m.info.clone()).collect()
+}
+
+/// All mounts in the caller's mount namespace (root mount first) with unique IDs.
+pub fn mount_entries() -> Vec<MountEntry> {
+    let ns = table();
+    let root_id = ns.root_id.load(core::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::new();
+    out.push(MountEntry {
+        id: root_id,
+        parent_id: root_id,
+        ns_id: ns.id,
+        root: ns.root_node(),
+        info: ns.root_info(),
+    });
+    let ms = ns.mounts.lock();
+    for m in ms.iter() {
+        let mut parent_id = root_id;
+        let mut best_len = 0usize;
+        for cand in &out {
+            let ct = &cand.info.target;
+            if ct == "/" {
+                if best_len == 0 {
+                    parent_id = cand.id;
+                    best_len = 1;
+                }
+            } else if m.info.target.starts_with(ct.as_str())
+                && m.info.target.as_bytes().get(ct.len()) == Some(&b'/')
+                && ct.len() > best_len
+            {
+                parent_id = cand.id;
+                best_len = ct.len();
+            }
+        }
+        out.push(MountEntry {
+            id: m.id,
+            parent_id,
+            ns_id: ns.id,
+            root: m.root.clone(),
+            info: m.info.clone(),
+        });
+    }
+    out
 }
 
 fn key(n: &Arc<dyn Node>) -> (u64, u64) {
@@ -969,6 +1034,7 @@ pub fn pivot_root(
         new_info.target = "/".into();
         let mut out = Vec::new();
         out.push(Mount {
+            id: next_mnt_id(),
             point: put_old,
             root: old_root.clone(),
             info: MountInfo {

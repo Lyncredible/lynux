@@ -43,8 +43,14 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
         flags
     };
     let mm = current().mm();
-    let mut m = mm.inner.lock();
-    m.mmap(addr, len, prot, flags, file, off, name)
+    let res = mm
+        .inner
+        .lock()
+        .mmap(addr, len, prot, flags, file, off, name)?;
+    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == MAP_FIXED {
+        crate::userfaultfd::notify_unmap(&mm, res, res.saturating_add(page_up(len)));
+    }
+    Ok(res)
 }
 
 pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
@@ -52,12 +58,15 @@ pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let mm = current().mm();
-    let mut m = mm.inner.lock();
     let end = addr.saturating_add(page_up(len));
-    if m.sealed(addr, end) {
-        return Err(EPERM);
+    {
+        let mut m = mm.inner.lock();
+        if m.sealed(addr, end) {
+            return Err(EPERM);
+        }
+        m.unmap(addr, end);
     }
-    m.unmap(addr, end);
+    crate::userfaultfd::notify_unmap(&mm, addr, end);
     Ok(0)
 }
 

@@ -75,7 +75,7 @@ impl Vma {
     pub fn shared(&self) -> bool {
         self.flags & MAP_SHARED != 0
     }
-    fn pte_flags(&self, writable: bool) -> u64 {
+    pub fn pte_flags(&self, writable: bool) -> u64 {
         let mut f = P | U;
         if writable {
             f |= W;
@@ -205,6 +205,8 @@ pub struct Mm {
     root: u64,
     /// Active Linux AIO contexts belonging to this address space.
     pub aio: crate::sync::SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
+    /// Registered userfaultfd handlers watching ranges in this address space.
+    pub uffds: crate::sync::SpinLock<Vec<alloc::sync::Weak<crate::userfaultfd::UserfaultFd>>>,
     /// Per-address-space Local Descriptor Table (modify_ldt(2)), inherited
     /// on fork: allocated whole on first write, then fixed for the Mm's life
     /// so CPUs running it can keep it in LDTR.
@@ -254,6 +256,7 @@ impl Mm {
         Ok(Arc::new(Mm {
             root,
             aio: crate::sync::SpinLock::new(BTreeMap::new()),
+            uffds: crate::sync::SpinLock::new(Vec::new()),
             ldt: crate::sync::SpinLock::new(None),
             ldt_base: core::sync::atomic::AtomicU64::new(0),
             inner: MmLock::new(MmInner {

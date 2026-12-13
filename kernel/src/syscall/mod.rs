@@ -478,6 +478,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         469 => sys_file_setattr(i(a[0]), a[1], a[2], a[3] as usize, a[4] as u32),
         470 => crate::ns::sys_listns(a[0], a[1], a[2] as usize, a[3] as u32),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
+        323 => crate::userfaultfd::sys_userfaultfd(a[0] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
@@ -522,6 +523,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         256 => mempolicy::sys_migrate_pages(a[0] as u32, a[1], a[2], a[3]),
         279 => mempolicy::sys_move_pages(a[0] as u32, a[1], a[2], a[3], a[4], a[5]),
         450 => mempolicy::sys_set_mempolicy_home_node(a[0], a[1], a[2], a[3]),
+        457 => mount::sys_statmount(a[0], a[1], a[2] as usize, a[3] as u32),
+        458 => mount::sys_listmount(a[0], a[1], a[2] as usize, a[3] as u32),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
         449 => futex::sys_futex_waitv(a[0], a[1] as u32, a[2] as u32, a[3], i(a[4])),
         454 => futex::sys_futex_wake(a[0], a[1], i(a[2]), a[3] as u32),
