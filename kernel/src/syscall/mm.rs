@@ -6,6 +6,7 @@ use crate::task::current;
 use alloc::string::String;
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
+    let mut flags = flags & !MAP_NOMAYWRITE;
     if off & (PAGE - 1) != 0 || len == 0 {
         return Err(EINVAL);
     }
@@ -37,6 +38,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             }
             if ty == MAP_SHARED && f.writable() {
                 f.node.map_shared_writable();
+            }
+            if ty == MAP_SHARED && !f.writable() {
+                flags |= MAP_NOMAYWRITE;
             }
             (Some(f.node.clone()), f.path.clone())
         }
@@ -118,7 +122,9 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
     let mut a = start;
     while a < stop {
         let Some(v) = m.find(a) else { break };
-        if super::prctl::mdwe_denies(v.prot, prot & 7) {
+        if super::prctl::mdwe_denies(v.prot, prot & 7)
+            || v.vm & VM_NOMAYWRITE != 0 && prot & PROT_WRITE != 0
+        {
             (stop, res) = (a, Err(EACCES));
             break;
         }
@@ -245,6 +251,26 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
     Ok(0)
 }
 
+/// The VM_ flags (set, clear) of advice that marks mappings.
+fn advice_flags(advice: u32) -> Option<(u32, u32)> {
+    Some(match advice {
+        0 => (0, VM_SEQ_READ | VM_RAND_READ), // NORMAL
+        1 => (VM_RAND_READ, VM_SEQ_READ),     // RANDOM
+        2 => (VM_SEQ_READ, VM_RAND_READ),     // SEQUENTIAL
+        10 => (VM_DONTCOPY, 0),               // DONTFORK
+        11 => (0, VM_DONTCOPY),               // DOFORK
+        12 => (VM_MERGEABLE, 0),              // MERGEABLE
+        13 => (0, VM_MERGEABLE),              // UNMERGEABLE
+        14 => (VM_HUGEPAGE, VM_NOHUGEPAGE),   // HUGEPAGE
+        15 => (VM_NOHUGEPAGE, VM_HUGEPAGE),   // NOHUGEPAGE
+        16 => (VM_DONTDUMP, 0),               // DONTDUMP
+        17 => (0, VM_DONTDUMP),               // DODUMP
+        18 => (VM_WIPEONFORK, 0),             // WIPEONFORK
+        19 => (0, VM_WIPEONFORK),             // KEEPONFORK
+        _ => return None,
+    })
+}
+
 fn madvise_valid(advice: u32) -> bool {
     matches!(advice, 0..=4 | 8..=24 | 100..=103)
 }
@@ -297,6 +323,31 @@ fn madvise_mm(
     }
     if check_mapped && !m.covered(addr, end) {
         return Err(ENOMEM);
+    }
+    if let Some((set, clear)) = advice_flags(advice) {
+        // Per mapping, in order: a refused one stops there; holes are
+        // ENOMEM after the mapped parts are done.
+        let mut a = addr;
+        let mut hole = false;
+        while a < end {
+            let Some(v) = m.find(a) else {
+                hole = true;
+                a = m.vmas.range(a..).next().map_or(end, |(&k, _)| k.min(end));
+                continue;
+            };
+            let vend = v.end.min(end);
+            let anon_private = v.file.is_none() && !v.shared();
+            let (mut set, clear) = (set, clear);
+            match advice {
+                18 if !anon_private => return Err(EINVAL), // WIPEONFORK
+                17 if v.vm & VM_SPECIAL != 0 => return Err(EINVAL), // DODUMP
+                12 if v.shared() || v.vm & VM_SPECIAL != 0 => set = 0, // MERGEABLE: ignored
+                _ => {}
+            }
+            m.set_vm(a, vend, set, clear);
+            a = vend;
+        }
+        return if hole { Err(ENOMEM) } else { Ok(()) };
     }
     if advice == MADV_REMOVE {
         let first = m.find(addr).map_or(addr, |v| v.start);
@@ -547,6 +598,21 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
 /// mlock/munlock/mlock2: every page of the range must be mapped (ENOMEM).
 /// Memory is never swapped, so locking only populates the range (unless
 /// MLOCK_ONFAULT).
+const CAP_IPC_LOCK: u32 = 14;
+
+/// Locking is allowed at all: RLIMIT_MEMLOCK non-zero or CAP_IPC_LOCK.
+fn can_mlock() -> KResult<u64> {
+    let limit = current().process.rlimits.lock()[8].0;
+    if limit == 0 && !crate::task::cred::capable(CAP_IPC_LOCK) {
+        return Err(EPERM);
+    }
+    Ok(limit)
+}
+
+/// mlock(2), mlock2(2) (MLOCK_ONFAULT) and munlock(2): VM_LOCKED on the
+/// range (split and merged), populated unless on fault. Within
+/// RLIMIT_MEMLOCK (counting what is already locked once) unless
+/// CAP_IPC_LOCK.
 pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     const MLOCK_ONFAULT: u32 = 1;
     if flags & !MLOCK_ONFAULT != 0 {
@@ -558,27 +624,54 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     if end > crate::mm::paging::USER_TOP {
         return Err(ENOMEM);
     }
+    let limit = if lock { can_mlock()? } else { 0 };
     let mm = current().mm();
     let mut m = mm.inner.lock();
-    let mut ranges = alloc::vec::Vec::new();
+    if start == end {
+        return Ok(0);
+    }
+    if !m.covered(start, end) {
+        return Err(ENOMEM);
+    }
+    if !lock {
+        m.set_vm(start, end, 0, VM_LOCKED | VM_LOCKONFAULT);
+        return Ok(0);
+    }
+    if !crate::task::cred::capable(CAP_IPC_LOCK) {
+        let already: u64 = m
+            .vmas
+            .values()
+            .filter(|v| v.vm & VM_LOCKED != 0)
+            .map(|v| v.end.min(end).saturating_sub(v.start.max(start)))
+            .sum();
+        if m.locked_bytes() + (end - start) - already > limit {
+            return Err(ENOMEM);
+        }
+    }
+    let onfault = if flags & MLOCK_ONFAULT != 0 {
+        VM_LOCKONFAULT
+    } else {
+        0
+    };
+    // Special mappings ([vdso], [vvar]) are never locked.
     let mut a = start;
     while a < end {
         let v = m.find(a).ok_or(ENOMEM)?;
-        let vend = v.end.min(end);
-        if v.prot & PROT_READ != 0 {
-            ranges.push((a, vend));
+        let (vend, special) = (v.end.min(end), v.vm & VM_SPECIAL != 0);
+        if !special {
+            m.set_vm(a, vend, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault);
         }
         a = vend;
     }
-    if lock && flags & MLOCK_ONFAULT == 0 {
-        for (a, e) in ranges {
-            // As Linux, pages that cannot be populated (past EOF) are skipped.
-            let _ = m.prefault(a, e - a, false);
-        }
+    if onfault == 0 {
+        // As Linux, pages that cannot be populated (past EOF) are skipped.
+        m.populate(start, end);
     }
     Ok(0)
 }
 
+/// mlockall(2): MCL_CURRENT locks (and populates) every mapping, MCL_FUTURE
+/// every new one, MCL_ONFAULT without populating.
 pub fn sys_mlockall(flags: u32) -> KResult<u64> {
     const MCL_CURRENT: u32 = 1;
     const MCL_FUTURE: u32 = 2;
@@ -586,6 +679,50 @@ pub fn sys_mlockall(flags: u32) -> KResult<u64> {
     if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT
     {
         return Err(EINVAL);
+    }
+    let limit = can_mlock()?;
+    let mm = current().mm();
+    let mut m = mm.inner.lock();
+    let total: u64 = m.vmas.values().map(|v| v.end - v.start).sum();
+    if flags & MCL_CURRENT != 0 && total > limit && !crate::task::cred::capable(CAP_IPC_LOCK) {
+        return Err(ENOMEM);
+    }
+    let onfault = if flags & MCL_ONFAULT != 0 {
+        VM_LOCKONFAULT
+    } else {
+        0
+    };
+    m.def_vm &= !(VM_LOCKED | VM_LOCKONFAULT);
+    if flags & MCL_FUTURE != 0 {
+        m.def_vm |= VM_LOCKED | onfault;
+    }
+    if flags & MCL_CURRENT != 0 {
+        let ranges: alloc::vec::Vec<(u64, u64)> = m
+            .vmas
+            .values()
+            .filter(|v| v.vm & VM_SPECIAL == 0)
+            .map(|v| (v.start, v.end))
+            .collect();
+        for &(a, e) in &ranges {
+            m.set_vm(a, e, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault);
+        }
+        if onfault == 0 {
+            for (a, e) in ranges {
+                m.populate(a, e);
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// munlockall(2)
+pub fn sys_munlockall() -> KResult<u64> {
+    let mm = current().mm();
+    let mut m = mm.inner.lock();
+    m.def_vm &= !(VM_LOCKED | VM_LOCKONFAULT);
+    let ranges: alloc::vec::Vec<(u64, u64)> = m.vmas.values().map(|v| (v.start, v.end)).collect();
+    for (a, e) in ranges {
+        m.set_vm(a, e, 0, VM_LOCKED | VM_LOCKONFAULT);
     }
     Ok(0)
 }
