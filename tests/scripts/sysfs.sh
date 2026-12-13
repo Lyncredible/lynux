@@ -3,11 +3,18 @@
 set -e
 export LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 grep -q "^sysfs /sys sysfs " /proc/mounts
-[ "$(cat /sys/devices/system/cpu/online)" = 0 ]
-[ "$(nproc)" = 1 ] && [ "$(getconf _NPROCESSORS_CONF)" = 1 ]
-lscpu | grep -q '^CPU(s): *1$'
+# Every CPU of the VM, in the /sys mounted at boot.
+n=$(grep -c ^processor /proc/cpuinfo)
+[ "$n" -ge 2 ]
+list=0-$((n - 1))
+[ "$(cat /sys/devices/system/cpu/online)" = "$list" ]
+[ "$(nproc)" = "$n" ] && [ "$(getconf _NPROCESSORS_CONF)" = "$n" ]
+lscpu | grep -q "^CPU(s): *$n\$"
 lscpu | grep -q '^CPU op-mode(s): *32-bit, 64-bit$'
-lscpu | grep -q '^NUMA node0 CPU(s): *0$'
+# lscpu lists two CPUs as "0,1".
+[ "$n" = 2 ] && nlist=0,1 || nlist=$list
+lscpu | grep -q "^NUMA node0 CPU(s): *$nlist\$"
+[ "$(ls /sys/devices/system/node/node0 | grep -c '^cpu[0-9]')" = "$n" ]
 echo "cpu ok"
 # Each check prints what it saw when it fails.
 want() {
