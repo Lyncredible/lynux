@@ -144,7 +144,11 @@ pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResu
             m
         };
         let mask = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
-        return if bits & mask == mask { Ok(()) } else { Err(EACCES) };
+        return if bits & mask == mask {
+            Ok(())
+        } else {
+            Err(EACCES)
+        };
     }
     let kind = n.kind();
     let init = in_init_ns();

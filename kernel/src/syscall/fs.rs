@@ -1531,7 +1531,7 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
             let s = f.node.seals().ok_or(EINVAL)?;
             Ok(s.load(core::sync::atomic::Ordering::Relaxed) as u64)
         }
-        8..=11 => Ok(0),      // F_SETOWN etc.
+        8..=11 => Ok(0), // F_SETOWN etc.
         _ => Err(EINVAL),
     }
 }
@@ -2016,8 +2016,12 @@ pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> KResult<u64> {
 /// seal waits for no shared mapping that may write (EBUSY here); EXEC on
 /// an executable file implies the write seals.
 fn add_seals(f: &File, seals: u32) -> KResult<u64> {
-    const ALL: u32 =
-        F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC;
+    const ALL: u32 = F_SEAL_SEAL
+        | F_SEAL_SHRINK
+        | F_SEAL_GROW
+        | F_SEAL_WRITE
+        | F_SEAL_FUTURE_WRITE
+        | F_SEAL_EXEC;
     if !f.writable() {
         return Err(EPERM);
     }
@@ -2030,7 +2034,10 @@ fn add_seals(f: &File, seals: u32) -> KResult<u64> {
         return Err(EPERM);
     }
     let mut seals = seals;
-    if seals & F_SEAL_WRITE != 0 && old & F_SEAL_WRITE == 0 && crate::mm::vm::mapped_maywrite(&f.node) {
+    if seals & F_SEAL_WRITE != 0
+        && old & F_SEAL_WRITE == 0
+        && crate::mm::vm::mapped_maywrite(&f.node)
+    {
         return Err(EBUSY);
     }
     if seals & F_SEAL_EXEC != 0 && f.node.stat().mode & 0o111 != 0 {
@@ -2056,7 +2063,11 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     const ALL: u32 = CLOEXEC | ALLOW_SEALING | HUGETLB | NOEXEC_SEAL | EXEC;
     const HUGE_SIZES: u32 = 0x3f << 26;
     let mut flags = flags;
-    let allowed = if flags & HUGETLB != 0 { ALL | HUGE_SIZES } else { ALL };
+    let allowed = if flags & HUGETLB != 0 {
+        ALL | HUGE_SIZES
+    } else {
+        ALL
+    };
     if flags & !allowed != 0 || flags & (EXEC | NOEXEC_SEAL) == EXEC | NOEXEC_SEAL {
         return Err(EINVAL);
     }

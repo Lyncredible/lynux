@@ -3085,7 +3085,11 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
                     crate::syscall::fs::MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed)
                 ),
                 "stat_refresh" => return Ok(Vec::new()),
-                _ => VM_VALUES.lock().get(&i).cloned().unwrap_or_else(|| def.to_string()),
+                _ => VM_VALUES
+                    .lock()
+                    .get(&i)
+                    .cloned()
+                    .unwrap_or_else(|| def.to_string()),
             };
             Ok(format!("{v}\n").into_bytes())
         }),
@@ -3152,7 +3156,10 @@ fn sys_dir() -> Arc<dyn Node> {
                         .collect()
                 }),
                 get: Box::new(|n| {
-                    let i = VM_SYSCTL.iter().position(|(x, _, _)| *x == n).ok_or(ENOENT)?;
+                    let i = VM_SYSCTL
+                        .iter()
+                        .position(|(x, _, _)| *x == n)
+                        .ok_or(ENOENT)?;
                     Ok(vm_sysctl(i))
                 }),
             }) as Arc<dyn Node>),

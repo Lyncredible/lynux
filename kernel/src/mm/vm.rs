@@ -88,7 +88,9 @@ pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
             let busy = mm.inner.lock().vmas.values().any(|v| {
                 v.flags & 0xf == MAP_SHARED
                     && v.vm & VM_NOMAYWRITE == 0
-                    && v.file.as_ref().is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
+                    && v.file
+                        .as_ref()
+                        .is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
             });
             if busy {
                 return true;

@@ -221,7 +221,9 @@ impl TmpNode {
                     uncharge(self.dev, 1);
                     *p = 0;
                 } else {
-                    unsafe { core::ptr::write_bytes(phys_to_virt(*p).add(po as usize), 0, n as usize) };
+                    unsafe {
+                        core::ptr::write_bytes(phys_to_virt(*p).add(po as usize), 0, n as usize)
+                    };
                 }
             }
             pos += n;
