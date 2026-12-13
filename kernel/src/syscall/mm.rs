@@ -222,7 +222,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
 }
 
 fn madvise_valid(advice: u32) -> bool {
-    matches!(advice, 0..=25 | 100..=103)
+    matches!(advice, 0..=4 | 8..=24 | 100..=103)
 }
 
 fn madvise_mm(
@@ -234,8 +234,11 @@ fn madvise_mm(
 ) -> KResult<()> {
     const MADV_DONTNEED: u32 = 4;
     const MADV_FREE: u32 = 8;
+    const MADV_REMOVE: u32 = 9;
     const MADV_POPULATE_READ: u32 = 22;
     const MADV_POPULATE_WRITE: u32 = 23;
+    const MADV_HWPOISON: u32 = 100;
+    const MADV_SOFT_OFFLINE: u32 = 101;
     if check_mapped && !madvise_valid(advice) {
         return Err(EINVAL);
     }
@@ -250,10 +253,12 @@ fn madvise_mm(
     if end == addr {
         return Ok(());
     }
-    let mut m = mm.inner.lock();
-    if check_mapped && !m.covered(addr, end) {
-        return Err(ENOMEM);
+    if (advice == MADV_HWPOISON || advice == MADV_SOFT_OFFLINE)
+        && !crate::task::cred::capable(crate::ns::CAP_SYS_ADMIN)
+    {
+        return Err(EPERM);
     }
+    let mut m = mm.inner.lock();
     // Advice that discards data may not touch sealed read-only private
     // anonymous memory.
     if [4, 8, 9, 10, 18, 24, 102].contains(&advice) {
@@ -264,6 +269,18 @@ fn madvise_mm(
             .any(|(_, v)| v.sealed && ro_anon(v))
         {
             return Err(EPERM);
+        }
+    }
+    if check_mapped && !m.covered(addr, end) {
+        return Err(ENOMEM);
+    }
+    if advice == MADV_REMOVE {
+        let first = m.find(addr).map_or(addr, |v| v.start);
+        if m.vmas
+            .range(first..end)
+            .any(|(_, v)| !v.shared() || v.file.is_none())
+        {
+            return Err(EINVAL);
         }
     }
     if advice == MADV_DONTNEED || advice == MADV_FREE {
@@ -307,15 +324,18 @@ pub fn sys_process_madvise(
     advice: u32,
     flags: u32,
 ) -> KResult<u64> {
-    if flags != 0 || !madvise_valid(advice) {
+    if flags != 0 {
         return Err(EINVAL);
     }
-    let vecs = super::fs::iovecs(iov, vlen)?;
     let p = crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?;
     let me = current();
     if !alloc::sync::Arc::ptr_eq(&p, &me.process) && !crate::task::cred::may_access(&me.process, &p)
     {
         return Err(EPERM);
+    }
+    let vecs = super::fs::iovecs(iov, vlen)?;
+    if !madvise_valid(advice) {
+        return Err(EINVAL);
     }
     let mm = p.main_thread().ok_or(ESRCH)?.mm();
     let mut total = 0u64;

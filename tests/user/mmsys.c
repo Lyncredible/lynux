@@ -34,8 +34,33 @@ int main(void) {
     ERR(syscall(440, 99, iov, 1, MADV_WILLNEED, 0), EBADF);
     ERR(syscall(440, 0, iov, 1, MADV_WILLNEED, 0), EBADF);
     ERR(syscall(440, pfd, iov, 1, 99, 0), EINVAL);
+    ERR(syscall(440, pfd, iov, 1, 5, 0), EINVAL);
+    ERR(syscall(440, pfd, iov, 1, 6, 0), EINVAL);
+    ERR(syscall(440, pfd, iov, 1, 7, 0), EINVAL);
+    ERR(syscall(440, pfd, iov, 1, 25, 0), EINVAL);
+    ERR(syscall(440, pfd, iov, 1, MADV_REMOVE, 0), EINVAL);
+    ERR(madvise(m, P, MADV_REMOVE), EINVAL);
     ERR(syscall(440, pfd, iov, 1025, MADV_WILLNEED, 0), EINVAL);
     ERR(syscall(440, pfd, (void *)8, 1, MADV_WILLNEED, 0), EFAULT);
+    // Unprivileged MADV_HWPOISON (100) / MADV_SOFT_OFFLINE (101) return EPERM
+    // after pidfd/iovec validation and before unmapped-range ENOMEM.
+    int upid = fork();
+    CHECK(upid >= 0);
+    if (!upid) {
+        if (geteuid() == 0)
+            CHECK(setgid(1000) == 0 && setuid(1000) == 0);
+        int spfd = syscall(SYS_pidfd_open, getpid(), 0);
+        CHECK(spfd >= 0);
+        struct iovec unm = { (void *)P, P };
+        ERR(syscall(440, 99, iov, 1, 100, 0), EBADF);
+        ERR(syscall(440, spfd, (void *)8, 1, 100, 0), EFAULT);
+        ERR(syscall(440, spfd, iov, 1, 100, 0), EPERM);
+        ERR(syscall(440, spfd, iov, 1, 101, 0), EPERM);
+        ERR(syscall(440, spfd, &unm, 1, 100, 0), EPERM);
+        _exit(0);
+    }
+    int ust = 0;
+    CHECK(waitpid(upid, &ust, 0) == upid && WIFEXITED(ust) && WEXITSTATUS(ust) == 0);
     CHECK(syscall(440, pfd, iov, 0, MADV_WILLNEED, 0) == 0);
     CHECK(syscall(440, pfd, iov, 1, MADV_NORMAL, 0) == P);
     CHECK(syscall(440, pfd, iov, 2, MADV_WILLNEED, 0) == 2 * P);

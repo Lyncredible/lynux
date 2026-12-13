@@ -1416,7 +1416,13 @@ pub fn root() -> Arc<dyn Node> {
                 "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
                 "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
-                    b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tcgroup2\nnodev\tmqueue\nnodev\tdevpts\n\text2\n\text3\n\text4\n".to_vec()
+                    // The same order as sysfs(2) indexes.
+                    let mut out = String::new();
+                    for t in crate::syscall::misc::FS_TYPES {
+                        let dev = if t.starts_with("ext") { "" } else { "nodev" };
+                        out.push_str(&alloc::format!("{dev}\t{t}\n"));
+                    }
+                    out.into_bytes()
                 }),
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),

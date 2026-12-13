@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod aio;
 pub mod arch;
 pub mod blk;
 pub mod cgroup;
