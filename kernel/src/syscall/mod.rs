@@ -474,6 +474,10 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
+        449 => futex::sys_futex_waitv(a[0], a[1] as u32, a[2] as u32, a[3], i(a[4])),
+        454 => futex::sys_futex_wake(a[0], a[1], i(a[2]), a[3] as u32),
+        455 => futex::sys_futex_wait(a[0], a[1], a[2], a[3] as u32, a[4], i(a[5])),
+        456 => futex::sys_futex_requeue(a[0], a[1] as u32, i(a[2]), i(a[3])),
         // Resume a call interrupted with ERESTART_RESTARTBLOCK; called
         // directly, there is nothing to restart.
         219 => {
