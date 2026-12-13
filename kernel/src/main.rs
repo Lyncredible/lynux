@@ -36,6 +36,7 @@ pub mod net;
 pub mod ns;
 pub mod oom;
 pub mod pci;
+pub mod perf;
 pub mod pidfd;
 pub mod pidns;
 pub mod pipe;

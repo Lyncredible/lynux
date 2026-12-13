@@ -263,6 +263,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         62 => sig::sys_kill(i(a[0]), a[1] as u32),
         129 => sig::sys_sigqueueinfo(i(a[0]), None, a[1] as u32, a[2]),
         297 => sig::sys_sigqueueinfo(i(a[0]), Some(i(a[1])), a[2] as u32, a[3]),
+        298 => crate::perf::sys_perf_event_open(a[0], i(a[1]), i(a[2]), i(a[3]), a[4]),
         63 => misc::sys_uname(a[0]),
         170 | 171 => misc::sys_setname(a[0], a[1], nr == 171),
         272 => proc::sys_unshare(a[0]),

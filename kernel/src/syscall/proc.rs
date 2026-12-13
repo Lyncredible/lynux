@@ -267,6 +267,7 @@ fn do_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = write_u32_in(&mm, ctid, pidns.nr(tid));
     }
+    crate::perf::fork(current(), &child, flags & CLONE_THREAD != 0);
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
@@ -441,6 +442,7 @@ fn exec_commit(
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
+    crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
