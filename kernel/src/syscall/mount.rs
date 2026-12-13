@@ -408,3 +408,215 @@ pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> KResult<u64> {
 fn t_ipc_mq() -> alloc::sync::Arc<crate::mqueue::Fs> {
     crate::task::current().process.ns.lock().ipc.mq.clone()
 }
+
+const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+const MNT_ID_REQ_SIZE_VER1: u32 = 32;
+const LSMT_ROOT: u64 = u64::MAX;
+const LISTMOUNT_REVERSE: u32 = 1;
+const STATMOUNT_BY_FD: u32 = 1;
+
+const STATMOUNT_SB_BASIC: u64 = 0x0001;
+const STATMOUNT_MNT_BASIC: u64 = 0x0002;
+const STATMOUNT_MNT_ROOT: u64 = 0x0008;
+const STATMOUNT_MNT_POINT: u64 = 0x0010;
+const STATMOUNT_FS_TYPE: u64 = 0x0020;
+const STATMOUNT_MNT_NS_ID: u64 = 0x0040;
+const STATMOUNT_SB_SOURCE: u64 = 0x0200;
+const STATMOUNT_SUPPORTED_MASK: u64 = 0x1000;
+const STATMOUNT_SUPPORTED: u64 = STATMOUNT_SB_BASIC
+    | STATMOUNT_MNT_BASIC
+    | STATMOUNT_MNT_ROOT
+    | STATMOUNT_MNT_POINT
+    | STATMOUNT_FS_TYPE
+    | STATMOUNT_MNT_NS_ID
+    | STATMOUNT_SB_SOURCE
+    | STATMOUNT_SUPPORTED_MASK;
+
+struct MntIdReq {
+    mnt_fd: u32,
+    mnt_id: u64,
+    param: u64,
+    mnt_ns_id: u64,
+}
+
+fn read_mnt_id_req(ptr: u64) -> KResult<MntIdReq> {
+    let size: u32 = uaccess::read(ptr)?;
+    if !(MNT_ID_REQ_SIZE_VER0..=4096).contains(&size) {
+        return Err(EINVAL);
+    }
+    let raw = uaccess::read_vec(ptr, size as usize)?;
+    if raw.len() > MNT_ID_REQ_SIZE_VER1 as usize
+        && raw[MNT_ID_REQ_SIZE_VER1 as usize..].iter().any(|&b| b != 0)
+    {
+        return Err(E2BIG);
+    }
+    let u32le = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let u64le = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+    Ok(MntIdReq {
+        mnt_fd: u32le(4),
+        mnt_id: u64le(8),
+        param: u64le(16),
+        mnt_ns_id: if size >= MNT_ID_REQ_SIZE_VER1 {
+            u64le(24)
+        } else {
+            0
+        },
+    })
+}
+
+/// listmount(2): list unique mount IDs under `req.mnt_id` (or `LSMT_ROOT`).
+pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) -> KResult<u64> {
+    if flags & !LISTMOUNT_REVERSE != 0 {
+        return Err(EINVAL);
+    }
+    let req = read_mnt_id_req(req_ptr)?;
+    if req.mnt_fd != 0 && req.mnt_ns_id != 0 {
+        return Err(EINVAL);
+    }
+    let entries = path::mount_entries();
+    if req.mnt_ns_id != 0 && entries.first().is_some_and(|e| e.ns_id != req.mnt_ns_id) {
+        return Err(ENOENT);
+    }
+    let mut ids: alloc::vec::Vec<u64> = if req.mnt_id == LSMT_ROOT {
+        entries.iter().map(|e| e.id).collect()
+    } else {
+        let Some(base) = entries.iter().find(|e| e.id == req.mnt_id) else {
+            return Err(EINVAL);
+        };
+        let target = base.info.target.clone();
+        entries
+            .iter()
+            .filter(|e| {
+                e.id == req.mnt_id
+                    || target == "/"
+                    || (e.info.target.starts_with(target.as_str())
+                        && e.info.target.as_bytes().get(target.len()) == Some(&b'/'))
+            })
+            .map(|e| e.id)
+            .collect()
+    };
+    if flags & LISTMOUNT_REVERSE != 0 {
+        ids.reverse();
+    }
+    let start = if req.param == 0 {
+        0
+    } else {
+        match ids.iter().position(|&id| id == req.param) {
+            Some(pos) => pos + 1,
+            None => ids.len(),
+        }
+    };
+    let slice = &ids[start..];
+    let n = slice.len().min(nr_mnt_ids);
+    for (i, &id) in slice[..n].iter().enumerate() {
+        uaccess::write::<u64>(mnt_ids + i as u64 * 8, id)?;
+    }
+    Ok(n as u64)
+}
+
+/// statmount(2): return structured metadata for a mount by ID or fd.
+pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KResult<u64> {
+    if flags & !STATMOUNT_BY_FD != 0 {
+        return Err(EINVAL);
+    }
+    let req = read_mnt_id_req(req_ptr)?;
+    let entries = path::mount_entries();
+    if req.mnt_ns_id != 0 && entries.first().is_some_and(|e| e.ns_id != req.mnt_ns_id) {
+        return Err(ENOENT);
+    }
+    let entry = if flags & STATMOUNT_BY_FD != 0 {
+        if req.mnt_id != 0 {
+            return Err(EINVAL);
+        }
+        let f = file(req.mnt_fd as i32)?;
+        let fdev = f.node.stat().dev;
+        entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.info.dev == fdev
+                    || (!f.path.is_empty()
+                        && (e.info.target == "/"
+                            || f.path == e.info.target
+                            || (f.path.starts_with(e.info.target.as_str())
+                                && f.path.as_bytes().get(e.info.target.len()) == Some(&b'/'))))
+            })
+            .or_else(|| entries.first())
+            .ok_or(EINVAL)?
+    } else if req.mnt_id == LSMT_ROOT {
+        entries.first().ok_or(EINVAL)?
+    } else {
+        entries.iter().find(|e| e.id == req.mnt_id).ok_or(EINVAL)?
+    };
+
+    const HDR: usize = 512;
+    let mut out = alloc::vec![0u8; HDR];
+    let mut strs = alloc::vec::Vec::<u8>::new();
+    let mut push_str = |s: &str| -> u32 {
+        let off = strs.len() as u32;
+        strs.extend_from_slice(s.as_bytes());
+        strs.push(0);
+        off
+    };
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    let mask = req.param & STATMOUNT_SUPPORTED;
+    put64(&mut out, 8, mask);
+    if mask & STATMOUNT_SB_BASIC != 0 {
+        let dev = entry.root.stat().dev;
+        let major = ((dev >> 8) & 0xfff | (dev >> 32) & !0xfff) as u32;
+        let minor = (dev & 0xff | (dev >> 12) & !0xff) as u32;
+        let sf = statfs_of(&entry.root);
+        put32(&mut out, 16, major);
+        put32(&mut out, 20, minor);
+        put64(&mut out, 24, sf.magic);
+        put32(&mut out, 32, if entry.info.ro { 1 } else { 0 });
+    }
+    if mask & STATMOUNT_MNT_BASIC != 0 {
+        let mut attr = 0u64;
+        if entry.info.ro {
+            attr |= 1; // MOUNT_ATTR_RDONLY
+        }
+        if entry.info.nosuid {
+            attr |= 2; // MOUNT_ATTR_NOSUID
+        }
+        put64(&mut out, 40, entry.id);
+        put64(&mut out, 48, entry.parent_id);
+        put32(&mut out, 56, entry.id as u32);
+        put32(&mut out, 60, entry.parent_id as u32);
+        put64(&mut out, 64, attr);
+        put64(&mut out, 72, 1 << 18); // MS_PRIVATE
+    }
+    if mask & STATMOUNT_MNT_ROOT != 0 {
+        let o = push_str("/");
+        put32(&mut out, 104, o);
+    }
+    if mask & STATMOUNT_MNT_POINT != 0 {
+        let o = push_str(&entry.info.target);
+        put32(&mut out, 108, o);
+    }
+    if mask & STATMOUNT_FS_TYPE != 0 {
+        let o = push_str(&entry.info.fstype);
+        put32(&mut out, 36, o);
+    }
+    if mask & STATMOUNT_MNT_NS_ID != 0 {
+        put64(&mut out, 112, entry.ns_id);
+    }
+    if mask & STATMOUNT_SB_SOURCE != 0 {
+        let o = push_str(&entry.info.source);
+        put32(&mut out, 124, o);
+    }
+    if mask & STATMOUNT_SUPPORTED_MASK != 0 {
+        put64(&mut out, 144, STATMOUNT_SUPPORTED);
+    }
+
+    let total = HDR + strs.len();
+    if total > bufsize {
+        return Err(EOVERFLOW);
+    }
+    put32(&mut out, 0, total as u32);
+    out.extend_from_slice(&strs);
+    uaccess::write_bytes(buf, &out)?;
+    Ok(0)
+}
