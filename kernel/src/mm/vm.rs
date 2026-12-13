@@ -50,6 +50,8 @@ pub struct Vma {
     pub offset: u64,
     /// Display name for /proc/self/maps ("[stack]", path...).
     pub name: String,
+    /// mseal(2): the mapping can no longer be unmapped, moved or changed.
+    pub sealed: bool,
 }
 
 impl Vma {
@@ -366,6 +368,9 @@ impl MmInner {
             if flags & MAP_FIXED_NOREPLACE != 0 && !self.range_free(addr, addr + len) {
                 return Err(EEXIST);
             }
+            if self.sealed(addr, addr + len) {
+                return Err(EPERM);
+            }
             self.unmap(addr, addr + len);
             addr
         } else if addr != 0
@@ -393,6 +398,7 @@ impl MmInner {
             file,
             offset,
             name,
+            sealed: false,
         });
         if flags & MAP_POPULATE != 0 {
             for a in (start..start + len).step_by(PAGE_SIZE) {
@@ -400,6 +406,41 @@ impl MmInner {
             }
         }
         Ok(start)
+    }
+
+    /// Whether a sealed mapping overlaps [start, end).
+    pub fn sealed(&self, start: u64, end: u64) -> bool {
+        let first = self.find(start).map_or(start, |v| v.start);
+        self.vmas.range(first..end).any(|(_, v)| v.sealed)
+    }
+
+    /// mseal(2): seal [start, end), which must be mapped (ENOMEM).
+    pub fn seal(&mut self, start: u64, end: u64) -> KResult<()> {
+        let mut a = start;
+        while a < end {
+            a = self.find(a).ok_or(ENOMEM)?.end;
+        }
+        self.split_at(start);
+        self.split_at(end);
+        for (_, v) in self.vmas.range_mut(start..end) {
+            v.sealed = true;
+        }
+        Ok(())
+    }
+
+    /// The end of the run of mappings from `start` (at most `end`) that
+    /// mprotect may change, and the error that stops it short: ENOMEM at a
+    /// hole, EPERM at a sealed mapping (Linux changes mappings in order).
+    pub fn mprotect_extent(&self, start: u64, end: u64) -> (u64, KResult<()>) {
+        let mut a = start;
+        while a < end {
+            match self.find(a) {
+                None => return (a, Err(ENOMEM)),
+                Some(v) if v.sealed => return (a, Err(EPERM)),
+                Some(v) => a = v.end,
+            }
+        }
+        (end, Ok(()))
     }
 
     pub fn mprotect(&mut self, start: u64, end: u64, prot: u32) -> KResult<()> {
@@ -588,6 +629,9 @@ impl MmInner {
         }
         let old_end = page_up(self.brk);
         let new_end = page_up(new);
+        if new_end < old_end && self.sealed(new_end, old_end) {
+            return self.brk;
+        }
         if new_end > old_end {
             if !self.range_free(old_end, new_end) {
                 return self.brk;
@@ -609,6 +653,7 @@ impl MmInner {
                     file: None,
                     offset: 0,
                     name: "[heap]".into(),
+                    sealed: false,
                 }),
             }
         } else if new_end < old_end {

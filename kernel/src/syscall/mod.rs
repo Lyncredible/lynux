@@ -473,6 +473,10 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         444..=446 => Err(EOPNOTSUPP),
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
+        329 => mm::sys_pkey_mprotect(a[0], a[1], a[2] as u32, i(a[3])),
+        330 => mm::sys_pkey_alloc(a[0], a[1]),
+        331 => mm::sys_pkey_free(i(a[0])),
+        462 => mm::sys_mseal(a[0], a[1], a[2]),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
         // Resume a call interrupted with ERESTART_RESTARTBLOCK; called
         // directly, there is nothing to restart.

@@ -55,6 +55,7 @@ def register(test):
     test("futex", "init=/tests/futex", ["args ok", "wakeop ok", "requeue ok", "restart ok", "TEST PASS futex"], initrd="build/rootfs-base.cpio")
     test("splice", "init=/tests/splice", ["pipes ok", "files ok", "capacity ok", "sockets ok", "TEST PASS splice"], initrd="build/rootfs-base.cpio")
     test("vmsplice", "init=/tests/vmsplice", ["args ok", "data ok", "blocking ok", "TEST PASS vmsplice"], initrd="build/rootfs-base.cpio")
+    test("mseal", "init=/tests/mseal", ["mseal ok", "mprotect ok", "TEST PASS mseal"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")
