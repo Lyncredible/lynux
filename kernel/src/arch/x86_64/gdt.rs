@@ -15,6 +15,10 @@ pub const USER_CS32: u16 = 0x23;
 pub const USER_DS: u16 = 0x2b;
 pub const USER_CS: u16 = 0x33;
 const TSS_SEL: u16 = 0x40;
+const LDT_SEL: u16 = 0x50;
+/// LDT size in descriptors (asm/ldt.h LDT_ENTRIES).
+pub const LDT_ENTRIES: usize = 8192;
+pub const GDT_LEN: usize = 12;
 
 #[repr(C, packed)]
 pub struct Tss {
@@ -44,8 +48,8 @@ impl Tss {
     }
 }
 
-/// Initial GDT contents (the TSS descriptor is filled in per CPU).
-pub const GDT_INIT: [u64; 10] = [
+/// Initial GDT contents (the TSS and LDT descriptors are filled in per CPU).
+pub const GDT_INIT: [u64; GDT_LEN] = [
     0,
     0x00cf9a000000ffff, // 0x08 kernel code32
     0x00af9a000000ffff, // 0x10 kernel code64
@@ -55,6 +59,8 @@ pub const GDT_INIT: [u64; 10] = [
     0x00affa000000ffff, // 0x33 user code64
     0,
     0, // 0x40 TSS (16 bytes)
+    0,
+    0, // 0x50 LDT (16 bytes)
     0,
 ];
 
@@ -69,7 +75,7 @@ struct Dtr {
 ///
 /// # Safety
 /// `gdt` and `tss` must point to this CPU's (static) GDT and TSS.
-pub unsafe fn init(gdt: *mut [u64; 10], tss: *mut Tss, df_top: u64) {
+pub unsafe fn init(gdt: *mut [u64; GDT_LEN], tss: *mut Tss, df_top: u64) {
     unsafe {
         (*tss).ist[0] = df_top;
         let base = tss as u64;
@@ -81,7 +87,7 @@ pub unsafe fn init(gdt: *mut [u64; 10], tss: *mut Tss, df_top: u64) {
             | (((base >> 24) & 0xff) << 56);
         (*gdt)[9] = base >> 32;
         let d = Dtr {
-            limit: (size_of::<[u64; 10]>() - 1) as u16,
+            limit: (size_of::<[u64; GDT_LEN]>() - 1) as u16,
             base: gdt as u64,
         };
         core::arch::asm!(
@@ -144,4 +150,144 @@ pub fn set_io_bitmap(b: Option<&Arc<IoBitmap>>) {
 /// Kernel stack used when entering ring 0 from user mode.
 pub fn set_kernel_stack(top: u64) {
     unsafe { (*crate::smp::this_cpu().tss.get()).rsp[0] = top };
+}
+
+/// Point this CPU's LDTR at `base`, a table of LDT_ENTRIES descriptors, or
+/// at no LDT when `base` is 0.
+pub fn load_ldt(base: u64) {
+    let c = crate::smp::this_cpu();
+    if c.ldt.get() == base {
+        return;
+    }
+    let irq = crate::sync::irq_save();
+    // SAFETY: this CPU's GDT, with interrupts off; `base` is a live table of
+    // the address space being run (vm::load_ldt).
+    unsafe {
+        if base == 0 {
+            core::arch::asm!("lldt {0:x}", in(reg) 0u64);
+        } else {
+            let gdt = &mut *c.gdt.get();
+            let limit = (LDT_ENTRIES * 8 - 1) as u64;
+            gdt[10] = (limit & 0xffff)
+                | ((base & 0xffffff) << 16)
+                | (0x82 << 40)
+                | (((limit >> 16) & 0xf) << 48)
+                | (((base >> 24) & 0xff) << 56);
+            gdt[11] = base >> 32;
+            core::arch::asm!("lldt {0:x}", in(reg) LDT_SEL as u64);
+        }
+    }
+    c.ldt.set(base);
+    crate::sync::irq_restore(irq);
+}
+
+/// User data segment selectors (ds, es, fs, gs), kept per task like
+/// Linux's thread.{ds,es,fsindex,gsindex}.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Segs {
+    pub ds: u16,
+    pub es: u16,
+    pub fs: u16,
+    pub gs: u16,
+}
+
+/// The selectors in this CPU's segment registers (the current task's user
+/// values: the kernel never loads them).
+pub fn save_segs() -> Segs {
+    let (ds, es, fs, gs): (u64, u64, u64, u64);
+    // SAFETY: reading segment registers has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "mov {0:e}, ds", "mov {1:e}, es", "mov {2:e}, fs", "mov {3:e}, gs",
+            out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    Segs {
+        ds: ds as u16,
+        es: es as u16,
+        fs: fs as u16,
+        gs: gs as u16,
+    }
+}
+
+/// Whether `sel` names a present, readable user segment (or is null), so
+/// that loading it into a data segment register cannot fault.
+fn loadable(sel: u16) -> bool {
+    if sel & !3 == 0 {
+        return true;
+    }
+    let (ar, ok, rd): (u64, u8, u8);
+    // SAFETY: lar/verr only inspect the descriptor.
+    unsafe {
+        core::arch::asm!(
+            "xor {ar:e}, {ar:e}",
+            "lar {ar:e}, {sel:e}",
+            "setz {ok}",
+            "verr {sel:x}",
+            "setz {rd}",
+            sel = in(reg) sel as u64,
+            ar = out(reg) ar,
+            ok = out(reg_byte) ok,
+            rd = out(reg_byte) rd,
+            options(nomem, nostack),
+        );
+    }
+    ok != 0 && rd != 0 && ar & (1 << 15) != 0 && (ar >> 13) & 3 == 3
+}
+
+/// Load `next`'s user segment state on a switch from a task with `prev`
+/// selectors. A nonzero fs/gs selector takes its base from the descriptor,
+/// as on Linux; otherwise `fs_base`/`gs_base` are restored. A selector whose
+/// descriptor has gone away (modify_ldt) is loaded as null.
+///
+/// # Safety
+/// Interrupts must be off and GS_BASE must hold the kernel's per-CPU base.
+pub unsafe fn load_segs(prev: Segs, next: Segs, fs_base: u64, gs_base: u64) {
+    use super::msr;
+    let fix = |s: u16| if loadable(s) { s } else { 0 };
+    unsafe {
+        if prev.ds | next.ds != 0 {
+            core::arch::asm!("mov ds, {0:e}", in(reg) fix(next.ds) as u64, options(nostack));
+        }
+        if prev.es | next.es != 0 {
+            core::arch::asm!("mov es, {0:e}", in(reg) fix(next.es) as u64, options(nostack));
+        }
+        let fs = fix(next.fs);
+        if prev.fs | fs != 0 {
+            core::arch::asm!("mov fs, {0:e}", in(reg) fs as u64, options(nostack));
+        }
+        if fs & !3 == 0 {
+            msr::wrmsr(msr::FS_BASE, fs_base);
+        }
+        let gs = fix(next.gs);
+        if prev.gs | gs != 0 {
+            core::arch::asm!("swapgs", "mov gs, {0:e}", "swapgs", in(reg) gs as u64, options(nostack));
+        }
+        if gs & !3 == 0 {
+            msr::wrmsr(msr::KERNEL_GS_BASE, gs_base);
+        }
+    }
+}
+
+/// Null the current task's user data segments (exec, arch_prctl): fs and
+/// gs then use the base MSRs.
+pub fn clear_segs(which: Segs) {
+    let irq = crate::sync::irq_save();
+    // SAFETY: interrupts are off around the swapgs pair.
+    unsafe {
+        if which.ds != 0 {
+            core::arch::asm!("mov ds, {0:e}", in(reg) 0u64, options(nostack));
+        }
+        if which.es != 0 {
+            core::arch::asm!("mov es, {0:e}", in(reg) 0u64, options(nostack));
+        }
+        if which.fs != 0 {
+            core::arch::asm!("mov fs, {0:e}", in(reg) 0u64, options(nostack));
+        }
+        if which.gs != 0 {
+            core::arch::asm!("swapgs", "mov gs, {0:e}", "swapgs", in(reg) 0u64, options(nostack));
+        }
+    }
+    crate::sync::irq_restore(irq);
 }

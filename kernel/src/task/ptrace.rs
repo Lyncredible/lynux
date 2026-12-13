@@ -579,8 +579,33 @@ pub(crate) fn get_regs(t: &Task) -> [u64; NREGS] {
     };
     let i = t.inner.lock();
     [
-        f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx, f.r11, f.r10, f.r9, f.r8, f.rax, f.rcx, f.rdx,
-        f.rsi, f.rdi, orig, f.rip, f.cs, flags, f.rsp, f.ss, i.fs_base, i.gs_base, 0, 0, 0, 0,
+        f.r15,
+        f.r14,
+        f.r13,
+        f.r12,
+        f.rbp,
+        f.rbx,
+        f.r11,
+        f.r10,
+        f.r9,
+        f.r8,
+        f.rax,
+        f.rcx,
+        f.rdx,
+        f.rsi,
+        f.rdi,
+        orig,
+        f.rip,
+        f.cs,
+        flags,
+        f.rsp,
+        f.ss,
+        i.fs_base,
+        i.gs_base,
+        i.segs.ds as u64,
+        i.segs.es as u64,
+        i.segs.fs as u64,
+        i.segs.gs as u64,
     ]
 }
 

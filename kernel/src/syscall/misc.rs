@@ -1,5 +1,5 @@
 //! Miscellaneous syscalls.
-use crate::arch::msr;
+use crate::arch::{gdt, msr};
 use crate::errno::*;
 // User-supplied pids are numbers in the caller's PID namespace.
 use crate::pidns::find_process;
@@ -40,24 +40,39 @@ pub fn sys_setname(name: u64, len: u64, domain: bool) -> KResult<u64> {
 pub fn sys_arch_prctl(code: i32, addr: u64) -> KResult<u64> {
     let t = current();
     match code {
+        // ARCH_SET_FS/GS null the selector so the base MSR rules
+        // (do_arch_prctl_64).
         0x1002 => {
+            if addr >= crate::mm::paging::USER_TOP {
+                return Err(EPERM);
+            }
+            let irq = crate::sync::irq_save();
             t.inner.lock().fs_base = addr;
+            gdt::clear_segs(gdt::Segs {
+                fs: 1,
+                ..Default::default()
+            });
             msr::wrmsr(msr::FS_BASE, addr);
+            crate::sync::irq_restore(irq);
             Ok(0)
         }
-        0x1003 => {
-            uaccess::write(addr, t.inner.lock().fs_base)?;
-            Ok(0)
-        }
+        // ARCH_GET_FS/GS read the live base (it may come from a descriptor).
+        0x1003 => uaccess::write(addr, msr::rdmsr(msr::FS_BASE)).map(|_| 0),
         0x1001 => {
+            if addr >= crate::mm::paging::USER_TOP {
+                return Err(EPERM);
+            }
+            let irq = crate::sync::irq_save();
             t.inner.lock().gs_base = addr;
+            gdt::clear_segs(gdt::Segs {
+                gs: 1,
+                ..Default::default()
+            });
             msr::wrmsr(msr::KERNEL_GS_BASE, addr);
+            crate::sync::irq_restore(irq);
             Ok(0)
         }
-        0x1004 => {
-            uaccess::write(addr, t.inner.lock().gs_base)?;
-            Ok(0)
-        }
+        0x1004 => uaccess::write(addr, msr::rdmsr(msr::KERNEL_GS_BASE)).map(|_| 0),
         0x3001 => Err(EINVAL), // ARCH_CET_STATUS
         _ => Err(EINVAL),
     }
@@ -951,44 +966,34 @@ pub const FS_TYPES: [&str; 9] = [
     "sysfs", "tmpfs", "proc", "cgroup2", "mqueue", "devpts", "ext2", "ext3", "ext4",
 ];
 
-/// modify_ldt(2): per-address-space x86-64 Local Descriptor Table.
-/// Note: Linux x86-64 returns a 32-bit unsigned value (negative errnos are
-/// zero-extended from u32 to u64, matching SYSCALL_DEFINE3(modify_ldt)).
+/// modify_ldt(2): the per-address-space x86-64 Local Descriptor Table,
+/// loaded into LDTR on every CPU running the address space.
+/// Linux x86-64 returns a 32-bit value (negative errnos are zero-extended
+/// from u32 to u64, as in SYSCALL_DEFINE3(modify_ldt)).
 pub fn sys_modify_ldt(func: i32, ptr: u64, bytecount: u64) -> KResult<u64> {
-    const LDT_ENTRIES: usize = 8192;
-    const LDT_ENTRY_SIZE: usize = 8;
+    const LDT_SIZE: u64 = (gdt::LDT_ENTRIES * 8) as u64;
     const USER_DESC_SIZE: u64 = 16;
 
     let ret = (|| -> KResult<u32> {
         match func {
+            // read_ldt: the whole (zero-filled) table up to bytecount.
             0 => {
                 let mm = current().mm();
                 let ldt = mm.ldt.lock();
-                if ldt.is_empty() || bytecount == 0 {
+                let Some(t) = ldt.as_ref() else {
                     return Ok(0);
-                }
-                let avail = ldt.len() * LDT_ENTRY_SIZE;
-                let n = (bytecount as usize).min(avail);
-                let mut bytes = alloc::vec::Vec::with_capacity(n);
-                for &e in ldt.iter() {
-                    let rem = n - bytes.len();
-                    if rem == 0 {
-                        break;
-                    }
-                    let b = e.to_le_bytes();
-                    bytes.extend_from_slice(&b[..rem.min(8)]);
-                }
+                };
+                let n = bytecount.min(LDT_SIZE) as usize;
+                let bytes: alloc::vec::Vec<u8> =
+                    t.iter().flat_map(|e| e.to_le_bytes()).take(n).collect();
                 drop(ldt);
                 uaccess::write_bytes(ptr, &bytes)?;
                 Ok(n as u32)
             }
+            // read_default_ldt: 128 zero bytes on x86-64.
             2 => {
-                // Default LDT is all zeroes.
-                let n = (bytecount as usize).min(LDT_ENTRIES * LDT_ENTRY_SIZE);
-                if n > 0 {
-                    let zeros = alloc::vec![0u8; n];
-                    uaccess::write_bytes(ptr, &zeros)?;
-                }
+                let n = bytecount.min(128) as usize;
+                uaccess::write_bytes(ptr, &[0u8; 128][..n])?;
                 Ok(n as u32)
             }
             1 | 0x11 => {
@@ -1001,7 +1006,7 @@ pub fn sys_modify_ldt(func: i32, ptr: u64, bytecount: u64) -> KResult<u64> {
                 let base = raw[1];
                 let limit = raw[2];
                 let flags = raw[3];
-                if entry_number >= LDT_ENTRIES {
+                if entry_number >= gdt::LDT_ENTRIES {
                     return Err(EINVAL);
                 }
                 let seg_32bit = flags & 1;
@@ -1011,8 +1016,10 @@ pub fn sys_modify_ldt(func: i32, ptr: u64, bytecount: u64) -> KResult<u64> {
                 let seg_not_present = (flags >> 5) & 1;
                 let useable = (flags >> 6) & 1;
                 let lm = (flags >> 7) & 1;
-
-                // Linux LDT_empty / LDT_zero checks: clearing an entry.
+                if contents == 3 && (oldmode || seg_not_present == 0) {
+                    return Err(EINVAL);
+                }
+                // LDT_empty, or a legacy zero base and limit: clear the entry.
                 let empty = base == 0
                     && limit == 0
                     && seg_32bit == 0
@@ -1022,46 +1029,37 @@ pub fn sys_modify_ldt(func: i32, ptr: u64, bytecount: u64) -> KResult<u64> {
                     && seg_not_present == 1
                     && useable == 0
                     && lm == 0;
-                let zero = base == 0 && limit == 0 && flags == 0;
-
-                if !empty && !zero && contents == 3 {
-                    // System/invalid contents value when non-empty.
-                    if oldmode {
-                        return Err(EINVAL);
-                    }
-                }
-
-                let desc: u64 = if empty || (oldmode && zero) {
+                let desc: u64 = if empty || (oldmode && base == 0 && limit == 0) {
                     0
                 } else {
+                    // fill_ldt (the L bit is never set).
                     let lo = ((base & 0xffff) << 16) | (limit & 0xffff);
-                    let mut hi = (base & 0xff00_0000)
-                        | ((base & 0x00ff_0000) >> 16)
-                        | (limit & 0x000f_0000)
-                        | (1 << 12) // S = 1
-                        | (3 << 13) // DPL = 3
-                        | (1 << 15) // P = 1
-                        | (1 << 8)  // Accessed
-                        | (((read_exec_only ^ 1) & 1) << 9)
-                        | ((contents & 3) << 10)
-                        | ((seg_32bit & 1) << 22)
-                        | ((limit_in_pages & 1) << 23);
-                    if !oldmode {
-                        hi |= ((useable & 1) << 20) | ((lm & 1) << 21);
-                    }
-                    if seg_not_present != 0 {
-                        hi &= !(1 << 15);
-                    }
+                    let avl = if oldmode { 0 } else { useable };
+                    let hi = ((base >> 16) & 0xff)
+                        | (1 << 8) // accessed
+                        | ((read_exec_only ^ 1) << 9)
+                        | (contents << 10)
+                        | (1 << 12) // S
+                        | (3 << 13) // DPL 3
+                        | ((seg_not_present ^ 1) << 15)
+                        | (limit & 0xf_0000)
+                        | (avl << 20)
+                        | (seg_32bit << 22)
+                        | (limit_in_pages << 23)
+                        | (base & 0xff00_0000);
                     (lo as u64) | ((hi as u64) << 32)
                 };
-
                 let mm = current().mm();
                 let mut ldt = mm.ldt.lock();
-                if ldt.len() <= entry_number {
-                    let new_len = (entry_number + 1).max(8).next_multiple_of(8);
-                    ldt.resize(new_len.min(LDT_ENTRIES), 0);
+                if let Some(t) = ldt.as_mut() {
+                    // SAFETY: an aligned u64 store; CPUs may be reading the
+                    // table through LDTR.
+                    unsafe { core::ptr::write_volatile(&mut t[entry_number], desc) };
+                } else {
+                    let mut t = alloc::vec![0u64; gdt::LDT_ENTRIES].into_boxed_slice();
+                    t[entry_number] = desc;
+                    mm.install_ldt(&mut ldt, t);
                 }
-                ldt[entry_number] = desc;
                 Ok(0)
             }
             _ => Err(ENOSYS),
