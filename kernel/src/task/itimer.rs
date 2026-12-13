@@ -130,7 +130,8 @@ pub fn get(p: &Arc<Process>) -> (u64, u64) {
     gettime(p, ITIMER).unwrap_or((0, 0))
 }
 
-/// timer_create: returns the new id. `value` None means the id itself.
+/// timer_create: returns the new id (`want`, if given: EBUSY if taken).
+/// `value` None means the id itself.
 pub fn create(
     p: &Arc<Process>,
     clock: i32,
@@ -138,15 +139,20 @@ pub fn create(
     thread: Option<&Arc<Task>>,
     value: Option<u64>,
     sev: (i32, i32),
-) -> i32 {
+    want: Option<i32>,
+) -> crate::errno::KResult<i32> {
     let mut st = STATE.lock();
-    let id = (0..)
-        .find(|i| !st.timers.contains_key(&(p.pid, *i)))
-        .unwrap();
+    let id = match want {
+        Some(id) if st.timers.contains_key(&(p.pid, id)) => return Err(crate::errno::EBUSY),
+        Some(id) => id,
+        None => (0..)
+            .find(|i| !st.timers.contains_key(&(p.pid, *i)))
+            .unwrap(),
+    };
     let mut t = new_timer(p, clock, signo, thread, value.unwrap_or(id as u64));
     t.sev = sev;
     st.timers.insert((p.pid, id), t);
-    id
+    Ok(id)
 }
 
 pub fn settime(p: &Process, id: i32, value: u64, interval: u64) -> Option<(u64, u64)> {

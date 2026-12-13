@@ -188,6 +188,10 @@ fn do_clone(
             me.process.coredump_filter.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        p.mm_flags.store(
+            super::prctl::mm_flags_inherited(me.process.mm_flags.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +455,7 @@ fn exec_commit(
     // An execute-only image must not be exposed through a core dump.
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
+    super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
     crate::task::cred::exec(&me.process, next.euid, next.egid);
     me.process.exec_task.store(0, Ordering::Release);
     {

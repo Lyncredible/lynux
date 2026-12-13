@@ -1,0 +1,605 @@
+//! prctl(2), as Linux 7.0 on x86-64: every option with its argument
+//! checks, and the state behind them (per thread: TaskAttrs; per process:
+//! Process). Options for other architectures, or needing what Lynux lacks
+//! (Yama, core scheduling, RSEQ slice extension), fail as Linux does there.
+use crate::errno::*;
+use crate::task::{Task, current, current_arc};
+use crate::uaccess;
+use core::sync::atomic::Ordering::Relaxed;
+
+// TaskAttrs::flags (per thread, inherited by clone).
+pub const MCE_PROCESS: u32 = 1;
+pub const MCE_EARLY: u32 = 2;
+pub const IO_FLUSHER: u32 = 4;
+/// rdtsc faults (PR_TSC_SIGSEGV): CR4.TSD while the thread runs.
+pub const NOTSC: u32 = 8;
+pub const SSB_DISABLE: u32 = 16;
+pub const SSB_FORCE: u32 = 32;
+/// SSB_DISABLE until exec (PR_SPEC_DISABLE_NOEXEC).
+pub const SSB_NOEXEC: u32 = 64;
+pub const IB_DISABLE: u32 = 128;
+pub const IB_FORCE: u32 = 256;
+
+// Process::mm_flags (Linux keeps these in the mm; kept across fork and
+// exec, except MDWE with NO_INHERIT).
+pub const MM_THP_DISABLE: u32 = 1;
+pub const MM_MERGE_ANY: u32 = 2;
+pub const MM_MDWE: u32 = 4;
+pub const MM_MDWE_NO_INHERIT: u32 = 8;
+
+/// mm flags a new mm (fork or exec) takes from `old`.
+pub fn mm_flags_inherited(old: u32) -> u32 {
+    if old & MM_MDWE_NO_INHERIT != 0 {
+        old & !(MM_MDWE | MM_MDWE_NO_INHERIT)
+    } else {
+        old
+    }
+}
+
+/// Memory-deny-write-execute (PR_SET_MDWE): may a mapping with protection
+/// `old` get `new`? Mappings may not be writable and executable, nor become
+/// executable.
+pub fn mdwe_denies(old: u32, new: u32) -> bool {
+    use crate::mm::vm::{PROT_EXEC, PROT_WRITE};
+    current().process.mm_flags.load(Relaxed) & MM_MDWE != 0
+        && new & PROT_EXEC != 0
+        && (new & PROT_WRITE != 0 || old & PROT_EXEC == 0)
+}
+
+/// Syscall user dispatch (PR_SET_SYSCALL_USER_DISPATCH): syscalls from
+/// outside [offset, offset + len) (wrapping) are turned into SIGSYS while
+/// the selector byte says BLOCK.
+#[derive(Clone, Copy)]
+pub struct Dispatch {
+    offset: u64,
+    len: u64,
+    selector: u64,
+}
+
+const SIGSYS: u32 = 31;
+const SIGSEGV: u32 = 11;
+
+/// Called at syscall entry: true if the syscall was diverted (SIGSYS
+/// queued; it does not run and rax keeps the syscall number).
+pub fn user_dispatch(tf: &crate::arch::TrapFrame, nr: u64) -> bool {
+    let t = current();
+    let Some(d) = *t.attrs.dispatch.lock() else {
+        return false;
+    };
+    if tf.rip.wrapping_sub(d.offset) < d.len {
+        return false;
+    }
+    // rt_sigreturn from the vDSO's trampoline always goes through.
+    if nr == 15 {
+        let m = t.mm();
+        let m = m.inner.lock();
+        if m.find(tf.rip.wrapping_sub(2))
+            .is_some_and(|v| v.name == "[vdso]")
+        {
+            return false;
+        }
+    }
+    if d.selector != 0 {
+        match uaccess::read::<u8>(d.selector) {
+            Err(_) => {
+                force_exit_sig(SIGSEGV);
+                return true;
+            }
+            Ok(0) => return false, // SYSCALL_DISPATCH_FILTER_ALLOW
+            Ok(1) => {}            // SYSCALL_DISPATCH_FILTER_BLOCK
+            Ok(_) => {
+                force_exit_sig(SIGSYS);
+                return true;
+            }
+        }
+    }
+    crate::force_signal_info(
+        &current_arc(),
+        crate::task::signal::Fault {
+            sig: SIGSYS,
+            code: 2, // SYS_USER_DISPATCH
+            addr: tf.rip,
+            seccomp: Some((nr as i32, crate::seccomp::AUDIT_ARCH_X86_64, 0)),
+        },
+    );
+    true
+}
+
+/// Kill the process with `sig` whatever its disposition (force_exit_sig).
+fn force_exit_sig(sig: u32) {
+    let t = current_arc();
+    {
+        let mut s = t.process.sig.lock();
+        s.actions[sig as usize] = Default::default();
+    }
+    t.inner.lock().sigmask &= !(1u64 << (sig - 1));
+    crate::task::signal::send_thread(&t, sig);
+}
+
+/// The speculation control state for `which` (PR_GET_SPECULATION_CTRL).
+fn spec_get(t: &Task, which: u64) -> KResult<u64> {
+    const PRCTL: u64 = 1;
+    const ENABLE: u64 = 2;
+    const DISABLE: u64 = 4;
+    const FORCE_DISABLE: u64 = 8;
+    const DISABLE_NOEXEC: u64 = 16;
+    let f = t.attrs.flags.load(Relaxed);
+    Ok(match which {
+        0 if f & SSB_FORCE != 0 => PRCTL | FORCE_DISABLE,
+        0 if f & SSB_NOEXEC != 0 => PRCTL | DISABLE_NOEXEC,
+        0 if f & SSB_DISABLE != 0 => PRCTL | DISABLE,
+        1 if f & IB_FORCE != 0 => PRCTL | FORCE_DISABLE,
+        1 if f & IB_DISABLE != 0 => PRCTL | DISABLE,
+        0 | 1 => PRCTL | ENABLE,
+        // L1D flush on context switch: not enabled (l1d_flush=on is off).
+        2 => FORCE_DISABLE,
+        _ => return Err(ENODEV),
+    })
+}
+
+/// /proc/PID/status Speculation_Store_Bypass and SpeculationIndirectBranch.
+pub fn spec_status(t: &Task) -> (&'static str, &'static str) {
+    let ssb = match spec_get(t, 0) {
+        Ok(9) => "thread force mitigated",
+        Ok(5) => "thread mitigated",
+        Ok(17) => "vulnerable", // DISABLE_NOEXEC: Linux's default case
+        _ => "thread vulnerable",
+    };
+    let ib = match spec_get(t, 1) {
+        Ok(9) => "conditional force disabled",
+        Ok(5) => "conditional disabled",
+        _ => "conditional enabled",
+    };
+    (ssb, ib)
+}
+
+fn spec_set(t: &Task, which: u64, ctrl: u64) -> KResult<u64> {
+    let a = &t.attrs.flags;
+    let f = a.load(Relaxed);
+    let (dis, force, noexec) = match which {
+        0 => (SSB_DISABLE, SSB_FORCE, SSB_NOEXEC),
+        1 => (IB_DISABLE, IB_FORCE, 0),
+        2 => return Err(EPERM),
+        _ => return Err(ENODEV),
+    };
+    let new = match ctrl {
+        2 if f & force != 0 => return Err(EPERM),
+        2 => f & !(dis | noexec),
+        4 => (f | dis) & !noexec,
+        8 => (f | dis | force) & !noexec,
+        16 if which == 0 && f & force != 0 => return Err(EPERM),
+        16 if which == 0 => f | dis | noexec,
+        _ => return Err(ERANGE),
+    };
+    a.store(new, Relaxed);
+    Ok(0)
+}
+
+/// Exec: PR_SPEC_DISABLE_NOEXEC ends, syscall user dispatch is off.
+pub fn exec(t: &Task, secure: bool) {
+    let f = t.attrs.flags.load(Relaxed);
+    if f & SSB_NOEXEC != 0 {
+        t.attrs
+            .flags
+            .store(f & !(SSB_NOEXEC | SSB_DISABLE), Relaxed);
+    }
+    *t.attrs.dispatch.lock() = None;
+    if secure {
+        t.attrs.pdeathsig.store(0, Relaxed);
+    }
+    let p = &t.process;
+    p.mm_flags
+        .store(mm_flags_inherited(p.mm_flags.load(Relaxed)), Relaxed);
+}
+
+/// Set this thread's TSC-faulting state on the CPU (and remember it).
+fn set_notsc(t: &Task, on: bool) {
+    let a = &t.attrs.flags;
+    if on {
+        a.fetch_or(NOTSC, Relaxed);
+    } else {
+        a.fetch_and(!NOTSC, Relaxed);
+    }
+    crate::arch::set_tsc_disabled(on);
+}
+
+pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
+    use crate::task::cred::{self, CAP_LAST_CAP, CAP_SETPCAP};
+    const CAP_SYS_RESOURCE: u32 = 24;
+    const CAP_SYS_ADMIN: u32 = 21;
+    let t = current();
+    let p = &t.process;
+    let f = &t.attrs.flags;
+    let zero = |v: &[u64]| {
+        if v.iter().any(|&x| x != 0) {
+            Err(EINVAL)
+        } else {
+            Ok(())
+        }
+    };
+    match op {
+        1 => {
+            // PR_SET_PDEATHSIG
+            if a2 > 64 {
+                return Err(EINVAL);
+            }
+            t.attrs.pdeathsig.store(a2 as u32, Relaxed);
+            Ok(0)
+        }
+        2 => {
+            uaccess::write::<i32>(a2, t.attrs.pdeathsig.load(Relaxed) as i32)?;
+            Ok(0)
+        }
+        3 => Ok(p.dumpable.load(Relaxed) as u64), // PR_GET_DUMPABLE
+        4 => {
+            // PR_SET_DUMPABLE
+            if a2 > 1 {
+                return Err(EINVAL);
+            }
+            p.dumpable.store(a2 == 1, Relaxed);
+            Ok(0)
+        }
+        7 => Ok(p.cred.lock().keepcaps as u64), // PR_GET_KEEPCAPS
+        8 => {
+            // PR_SET_KEEPCAPS
+            if a2 > 1 {
+                return Err(EINVAL);
+            }
+            cred::modify(p, |c| {
+                c.keepcaps = a2 == 1;
+                Ok(0)
+            })
+        }
+        13 => Ok(0), // PR_GET_TIMING: PR_TIMING_STATISTICAL
+        14 => {
+            if a2 != 0 {
+                return Err(EINVAL);
+            }
+            Ok(0)
+        }
+        15 => {
+            // PR_SET_NAME: up to 15 bytes.
+            let mut b = alloc::vec::Vec::new();
+            for i in 0..15 {
+                let c = uaccess::read::<u8>(a2.wrapping_add(i)).map_err(|_| EFAULT)?;
+                if c == 0 {
+                    break;
+                }
+                b.push(c);
+            }
+            t.inner.lock().comm = alloc::string::String::from_utf8_lossy(&b).into_owned();
+            Ok(0)
+        }
+        16 => {
+            // PR_GET_NAME
+            let mut b = [0u8; 16];
+            let c = t.inner.lock().comm.clone();
+            let n = c.len().min(15);
+            b[..n].copy_from_slice(&c.as_bytes()[..n]);
+            uaccess::write_bytes(a2, &b)?;
+            Ok(0)
+        }
+        21 => Ok(crate::seccomp::mode() as u64), // PR_GET_SECCOMP
+        22 => match a2 {
+            // PR_SET_SECCOMP
+            1 => crate::seccomp::sys_seccomp(0, 0, 0),
+            2 => crate::seccomp::set_filter(0, a3),
+            _ => Err(EINVAL),
+        },
+        23 | 24 => {
+            // PR_CAPBSET_READ / PR_CAPBSET_DROP
+            if a2 > CAP_LAST_CAP as u64 {
+                return Err(EINVAL);
+            }
+            if op == 23 {
+                return Ok((p.cred.lock().bset >> a2) & 1);
+            }
+            cred::modify(p, |c| {
+                if !c.capable(CAP_SETPCAP) {
+                    return Err(EPERM);
+                }
+                c.bset &= !(1 << a2);
+                Ok(0)
+            })
+        }
+        25 => {
+            // PR_GET_TSC: PR_TSC_ENABLE 1, PR_TSC_SIGSEGV 2
+            let v = if f.load(Relaxed) & NOTSC != 0 { 2 } else { 1 };
+            uaccess::write::<i32>(a2, v)?;
+            Ok(0)
+        }
+        26 => match a2 {
+            1 | 2 => {
+                set_notsc(t, a2 == 2);
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        },
+        27 => Ok(0), // PR_GET_SECUREBITS
+        28 => {
+            // PR_SET_SECUREBITS: only the default (none) is supported.
+            if !cred::own_capable(CAP_SETPCAP) {
+                Err(EPERM)
+            } else if a2 == 0 {
+                Ok(0)
+            } else {
+                Err(EINVAL)
+            }
+        }
+        29 => {
+            // PR_SET_TIMERSLACK: 0 restores the default (the slack at clone).
+            let a = &t.attrs;
+            if !t.rt_policy() {
+                let v = if a2 == 0 {
+                    a.default_slack_ns.load(Relaxed)
+                } else {
+                    a2
+                };
+                a.slack_ns.store(v, Relaxed);
+            }
+            Ok(0)
+        }
+        30 => Ok(t.attrs.slack_ns.load(Relaxed)), // PR_GET_TIMERSLACK
+        // PR_TASK_PERF_EVENTS_DISABLE/ENABLE: perf events count anyway.
+        31 | 32 => Ok(0),
+        33 => {
+            // PR_MCE_KILL: CLEAR 0, SET 1 with LATE 0, EARLY 1, DEFAULT 2.
+            zero(&[a4, a5])?;
+            match (a2, a3) {
+                (0, 0) => {
+                    f.fetch_and(!MCE_PROCESS, Relaxed);
+                }
+                (1, 1) => {
+                    f.fetch_or(MCE_PROCESS | MCE_EARLY, Relaxed);
+                }
+                (1, 0) => {
+                    f.fetch_or(MCE_PROCESS, Relaxed);
+                    f.fetch_and(!MCE_EARLY, Relaxed);
+                }
+                (1, 2) => {
+                    f.fetch_and(!(MCE_PROCESS | MCE_EARLY), Relaxed);
+                }
+                _ => return Err(EINVAL),
+            }
+            Ok(0)
+        }
+        34 => {
+            // PR_MCE_KILL_GET
+            zero(&[a2, a3, a4, a5])?;
+            let v = f.load(Relaxed);
+            Ok(match (v & MCE_PROCESS != 0, v & MCE_EARLY != 0) {
+                (true, true) => 1,
+                (true, false) => 0,
+                _ => 2,
+            })
+        }
+        36 => {
+            // PR_SET_CHILD_SUBREAPER
+            p.subreaper.store(a2 != 0, Relaxed);
+            Ok(0)
+        }
+        37 => {
+            uaccess::write::<i32>(a2, p.subreaper.load(Relaxed) as i32)?;
+            Ok(0)
+        }
+        38 => {
+            // PR_SET_NO_NEW_PRIVS (one-way)
+            if a2 != 1 {
+                return Err(EINVAL);
+            }
+            zero(&[a3, a4, a5])?;
+            cred::modify(p, |c| {
+                c.no_new_privs = true;
+                Ok(0)
+            })
+        }
+        39 => {
+            zero(&[a2, a3, a4, a5])?;
+            Ok(p.cred.lock().no_new_privs as u64)
+        }
+        40 => {
+            // PR_GET_TID_ADDRESS
+            let a = t.inner.lock().clear_child_tid;
+            uaccess::write::<u64>(a2, a)?;
+            Ok(0)
+        }
+        41 => {
+            // PR_SET_THP_DISABLE
+            zero(&[a3, a4, a5])?;
+            if a2 != 0 {
+                p.mm_flags.fetch_or(MM_THP_DISABLE, Relaxed);
+            } else {
+                p.mm_flags.fetch_and(!MM_THP_DISABLE, Relaxed);
+            }
+            Ok(0)
+        }
+        42 => {
+            zero(&[a2, a3, a4, a5])?;
+            Ok((p.mm_flags.load(Relaxed) & MM_THP_DISABLE != 0) as u64)
+        }
+        47 => {
+            // PR_CAP_AMBIENT: the ambient set is always empty.
+            if a2 == 4 {
+                zero(&[a3, a4, a5])?;
+                return Ok(0);
+            }
+            if a3 > CAP_LAST_CAP as u64 || a4 != 0 || a5 != 0 {
+                return Err(EINVAL);
+            }
+            match a2 {
+                1 | 3 => Ok(0), // IS_SET, LOWER
+                2 => Err(EPERM),
+                _ => Err(EINVAL),
+            }
+        }
+        52 => {
+            // PR_GET_SPECULATION_CTRL
+            zero(&[a3, a4, a5])?;
+            spec_get(t, a2)
+        }
+        53 => {
+            zero(&[a4, a5])?;
+            spec_set(t, a2, a3)
+        }
+        57 | 58 => {
+            // PR_SET/GET_IO_FLUSHER
+            if !cred::capable(CAP_SYS_RESOURCE) {
+                return Err(EPERM);
+            }
+            if op == 58 {
+                zero(&[a2, a3, a4, a5])?;
+                return Ok((f.load(Relaxed) & IO_FLUSHER != 0) as u64);
+            }
+            zero(&[a3, a4, a5])?;
+            match a2 {
+                1 => f.fetch_or(IO_FLUSHER, Relaxed),
+                0 => f.fetch_and(!IO_FLUSHER, Relaxed),
+                _ => return Err(EINVAL),
+            };
+            Ok(0)
+        }
+        59 => {
+            // PR_SET_SYSCALL_USER_DISPATCH: OFF 0, EXCLUSIVE_ON 1, INCLUSIVE_ON 2
+            let (offset, len) = match a2 {
+                0 => {
+                    zero(&[a3, a4, a5])?;
+                    *t.attrs.dispatch.lock() = None;
+                    return Ok(0);
+                }
+                1 => {
+                    if a3 != 0 && a3.checked_add(a4).is_none_or(|e| e <= a3) {
+                        return Err(EINVAL);
+                    }
+                    (a3, a4)
+                }
+                2 => {
+                    if a4 == 0 || a3.checked_add(a4).is_none_or(|e| e <= a3) {
+                        return Err(EINVAL);
+                    }
+                    // The complement, wrapping.
+                    (a3 + a4, a4.wrapping_neg())
+                }
+                _ => return Err(EINVAL),
+            };
+            if a5 != 0 && a5 >= crate::mm::paging::USER_TOP {
+                return Err(EFAULT);
+            }
+            *t.attrs.dispatch.lock() = Some(Dispatch {
+                offset,
+                len,
+                selector: a5,
+            });
+            Ok(0)
+        }
+        // PR_SCHED_CORE: no core scheduling (no SMT siblings to isolate).
+        62 => Err(ENODEV),
+        65 => {
+            // PR_SET_MDWE: REFUSE_EXEC_GAIN 1, NO_INHERIT 2; never unset.
+            zero(&[a3, a4, a5])?;
+            if a2 & !3 != 0 || a2 == 2 {
+                return Err(EINVAL);
+            }
+            let cur = mdwe_bits(p.mm_flags.load(Relaxed));
+            if cur != 0 && cur != a2 {
+                return Err(EPERM);
+            }
+            if a2 & 2 != 0 {
+                p.mm_flags.fetch_or(MM_MDWE_NO_INHERIT, Relaxed);
+            }
+            if a2 & 1 != 0 {
+                p.mm_flags.fetch_or(MM_MDWE, Relaxed);
+            }
+            Ok(0)
+        }
+        66 => {
+            zero(&[a2, a3, a4, a5])?;
+            Ok(mdwe_bits(p.mm_flags.load(Relaxed)))
+        }
+        67 => {
+            // PR_SET_MEMORY_MERGE (KSM is not implemented: recorded only).
+            zero(&[a3, a4, a5])?;
+            if a2 != 0 {
+                p.mm_flags.fetch_or(MM_MERGE_ANY, Relaxed);
+            } else {
+                p.mm_flags.fetch_and(!MM_MERGE_ANY, Relaxed);
+            }
+            Ok(0)
+        }
+        68 => {
+            zero(&[a2, a3, a4, a5])?;
+            Ok((p.mm_flags.load(Relaxed) & MM_MERGE_ANY != 0) as u64)
+        }
+        77 => {
+            // PR_TIMER_CREATE_RESTORE_IDS: OFF 0, ON 1, GET 2
+            zero(&[a3, a4, a5])?;
+            match a2 {
+                0 | 1 => {
+                    if a2 == 1 && !cred::capable(CAP_SYS_ADMIN) && !cred::capable(40) {
+                        return Err(EPERM);
+                    }
+                    p.timer_restore_ids.store(a2 == 1, Relaxed);
+                    Ok(0)
+                }
+                2 => Ok(p.timer_restore_ids.load(Relaxed) as u64),
+                _ => Err(EINVAL),
+            }
+        }
+        78 => {
+            // PR_FUTEX_HASH: SET_SLOTS 1 (0, or a power of two > 1), GET_SLOTS 2.
+            match a2 {
+                1 => {
+                    if a3 != 0 && (a3 == 1 || !a3.is_power_of_two() || a3 > 1 << 16) {
+                        return Err(EINVAL);
+                    }
+                    p.futex_slots.store(a3 as u32, Relaxed);
+                    Ok(0)
+                }
+                2 => {
+                    zero(&[a3, a4])?;
+                    Ok(p.futex_slots.load(Relaxed) as u64)
+                }
+                _ => Err(EINVAL),
+            }
+        }
+        // PR_RSEQ_SLICE_EXTENSION: not configured (ENOTSUPP).
+        79 => Err(Errno(524)),
+        0x4155_5856 => {
+            // PR_GET_AUXV: copies what fits, returns the full size.
+            zero(&[a4, a5])?;
+            let auxv: alloc::vec::Vec<u8> = {
+                let m = t.mm();
+                let m = m.inner.lock();
+                m.auxv.clone()
+            };
+            let n = auxv.len().min(a3 as usize);
+            if n > 0 {
+                uaccess::write_bytes(a2, &auxv[..n])?;
+            }
+            Ok(auxv.len() as u64)
+        }
+        // Not on x86-64 (unaligned access, FP emulation/exceptions, endian,
+        // MPX, FP mode, SVE/SME, pointer auth, tagged addresses, RISC-V,
+        // PowerPC DEXCR, prctl shadow stacks), PR_SET_MM, PR_SET_VMA (not
+        // yet), Yama's PR_SET_PTRACER (not built in), and unknown options.
+        _ => Err(EINVAL),
+    }
+}
+
+fn mdwe_bits(mm: u32) -> u64 {
+    let mut b = 0;
+    if mm & MM_MDWE != 0 {
+        b |= 1;
+    }
+    if mm & MM_MDWE_NO_INHERIT != 0 {
+        b |= 2;
+    }
+    b
+}
+
+/// The `Task` field type for syscall user dispatch.
+pub type DispatchSlot = crate::sync::SpinLock<Option<Dispatch>>;
+
+/// A new thread: syscall user dispatch is not inherited.
+pub fn new_dispatch() -> DispatchSlot {
+    crate::sync::SpinLock::new(None)
+}

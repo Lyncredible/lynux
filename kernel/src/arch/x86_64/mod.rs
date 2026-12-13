@@ -109,3 +109,15 @@ pub fn read_cr2() -> u64 {
     unsafe { core::arch::asm!("mov {}, cr2", out(reg) v) };
     v
 }
+
+/// CR4.TSD: rdtsc/rdtscp in user mode raise #GP (PR_SET_TSC).
+pub fn set_tsc_disabled(on: bool) {
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4);
+        let new = if on { cr4 | 1 << 2 } else { cr4 & !(1 << 2) };
+        if new != cr4 {
+            core::arch::asm!("mov cr4, {}", in(reg) new);
+        }
+    }
+}

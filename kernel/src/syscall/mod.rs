@@ -7,6 +7,7 @@ pub mod mm;
 pub mod mount;
 pub mod mountapi;
 pub mod net;
+pub mod prctl;
 pub mod proc;
 pub mod rseq;
 pub mod sig;
@@ -85,6 +86,12 @@ pub fn set_trace(on: bool) {
 extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     crate::arch::enable_interrupts();
     let mut nr = tf.rax;
+    // Syscall user dispatch comes first: a diverted syscall runs nothing,
+    // is not traced, and returns with rax holding its number.
+    if prctl::user_dispatch(tf, nr) {
+        crate::return_to_user(tf);
+        return;
+    }
     let mut a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
     let ptraced = crate::task::ptrace::tracing_syscalls();
     if ptraced {
@@ -341,7 +348,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         71 => crate::ipc::sys_msgctl(a[0] as i32, a[1] as u32, a[2]),
         137 => mount::sys_statfs(a[0], a[1]),
         138 => mount::sys_fstatfs(a[0] as i32, a[1]),
-        157 => misc::sys_prctl(i(a[0]), a[1], a[2]),
+        157 => prctl::sys_prctl(i(a[0]), a[1], a[2], a[3], a[4]),
         158 => misc::sys_arch_prctl(i(a[0]), a[1]),
         160 => misc::sys_prlimit64(0, a[0] as u32, a[1], 0),
         161 => sys_chroot(a[0]),

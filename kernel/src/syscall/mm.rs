@@ -13,6 +13,10 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     if ty != MAP_SHARED && ty != MAP_PRIVATE && ty != 3 {
         return Err(EINVAL);
     }
+    // PR_SET_MDWE: no writable and executable mapping.
+    if super::prctl::mdwe_denies(prot, prot) {
+        return Err(EACCES);
+    }
     let (file, name) = if flags & MAP_ANONYMOUS != 0 {
         (None, String::new())
     } else {
@@ -108,7 +112,18 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
         }
         start = v.start;
     }
-    let (stop, res) = m.mprotect_extent(start, end);
+    let (mut stop, mut res) = m.mprotect_extent(start, end);
+    // PR_SET_MDWE: stop at the first mapping that would gain execute (or
+    // become writable and executable); those before it change.
+    let mut a = start;
+    while a < stop {
+        let Some(v) = m.find(a) else { break };
+        if super::prctl::mdwe_denies(v.prot, prot & 7) {
+            (stop, res) = (a, Err(EACCES));
+            break;
+        }
+        a = v.end;
+    }
     if stop > start {
         m.mprotect(start, stop, prot & 7)?;
     }

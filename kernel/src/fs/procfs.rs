@@ -898,6 +898,9 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     use core::sync::atomic::Ordering::Relaxed;
     let main = p.main_thread();
     let t = thread.or(main.as_ref());
+    let spec = t.map_or(("thread vulnerable", "conditional enabled"), |t| {
+        crate::syscall::prctl::spec_status(t)
+    });
     let csw = t.map(|t| t.ctr.get()).unwrap_or_default();
     let comm = t.map(|t| t.inner.lock().comm.clone()).unwrap_or_default();
     let (mask, pend) = t
@@ -1007,10 +1010,12 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     );
     let _ = write!(
         o,
-        "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nSpeculation_Store_Bypass:\tthread vulnerable\nSpeculationIndirectBranch:\tconditional enabled\n",
+        "NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nSpeculation_Store_Bypass:\t{}\nSpeculationIndirectBranch:\t{}\n",
         cr.no_new_privs as u8,
         sc.mode,
         sc.count(),
+        spec.0,
+        spec.1,
     );
     let mems = format!("{}00000001", "00000000,".repeat(31));
     let _ = write!(
@@ -1973,8 +1978,12 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "patch_state" => pidf(pid, ino, mode, || b"-1\n".to_vec()),
                 "arch_status" => pidf(pid, ino, mode, arch_status),
                 "ksm_merging_pages" => pidf(pid, ino, mode, || b"0\n".to_vec()),
-                "ksm_stat" => pidf(pid, ino, mode, || {
-                    b"ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\nksm_merge_any: no\nksm_mergeable: no\n".to_vec()
+                "ksm_stat" => pidf(pid, ino, mode, move || {
+                    let any = task::find_process(pid).is_some_and(|p| {
+                        p.mm_flags.load(Relaxed) & crate::syscall::prctl::MM_MERGE_ANY != 0
+                    });
+                    let yn = if any { "yes" } else { "no" };
+                    format!("ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\nksm_merge_any: {yn}\nksm_mergeable: {yn}\n").into_bytes()
                 }),
                 "task" => {
                     let _ = &p;
