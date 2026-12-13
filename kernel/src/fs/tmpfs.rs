@@ -52,6 +52,8 @@ pub struct TmpNode {
     /// Pipe backing a FIFO node, created on first open.
     pub fifo: SpinLock<Option<Arc<dyn Node>>>,
     xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
+    /// An O_TMPFILE file that linkat may still give a name (I_LINKABLE).
+    linkable: core::sync::atomic::AtomicBool,
     /// A writable attribute of a sealed instance (sysfs): called with what
     /// is written, which then replaces the contents.
     pub store: SpinLock<Option<Store>>,
@@ -120,6 +122,7 @@ impl TmpNode {
             data: SpinLock::new(data),
             me: me.clone(),
             fifo: SpinLock::new(None),
+            linkable: core::sync::atomic::AtomicBool::new(false),
             xattrs: SpinLock::new(BTreeMap::new()),
             store: SpinLock::new(None),
             show: SpinLock::new(None),
@@ -547,6 +550,14 @@ impl Node for TmpNode {
         Ok(n)
     }
 
+    fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
+        self.check_mutable()?;
+        let n = TmpNode::new(self.dev, Kind::File, mode, 0, Weak::new(), self.sysfs);
+        n.meta.lock().nlink = 0;
+        n.linkable.store(linkable, Ordering::Relaxed);
+        Ok(n)
+    }
+
     fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
         self.check_mutable()?;
         let n = self.create(name, Kind::Symlink, 0o777, 0)?;
@@ -571,6 +582,10 @@ impl Node for TmpNode {
         }
         if t.kind() == Kind::Dir {
             return Err(EPERM);
+        }
+        // An unlinked file stays so, but for an O_TMPFILE one (once).
+        if t.meta.lock().nlink == 0 && !t.linkable.swap(false, Ordering::Relaxed) {
+            return Err(ENOENT);
         }
         {
             let mut d = self.data.lock();

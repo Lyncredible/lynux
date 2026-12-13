@@ -427,12 +427,18 @@ struct Dir {
     /// nlink is 2 + the subdirectories (/proc, /proc/PID, task, net), as
     /// Linux; else 2.
     count_subdirs: bool,
+    /// The process itself may always enter it (/proc/PID/fd, Linux
+    /// proc_fd_permission), even when not dumpable.
+    self_access: bool,
     parent: Option<Box<dyn Fn() -> Arc<dyn Node> + Send + Sync>>,
     list: Box<dyn Fn() -> Vec<(String, Kind)> + Send + Sync>,
     get: Box<dyn Fn(&str) -> KResult<Arc<dyn Node>> + Send + Sync>,
 }
 
 impl Node for Dir {
+    fn own_access(&self) -> bool {
+        self.self_access && self.owner == Some(task::current().process.pid)
+    }
     fn stat(&self) -> Stat {
         let subdirs = if self.count_subdirs {
             (self.list)()
@@ -484,7 +490,12 @@ impl Node for Dir {
 
 fn file_desc(f: &crate::fd::File) -> String {
     if !f.path.is_empty() {
-        return path::display_path(&f.path);
+        let mut p = path::display_path(&f.path);
+        // An open file whose last name is gone.
+        if f.node.kind() == Kind::File && f.node.stat().nlink == 0 && !p.ends_with(" (deleted)") {
+            p += " (deleted)";
+        }
+        return p;
     }
     let st = f.node.stat();
     match f.node.kind() {
@@ -536,6 +547,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
         owner: Some(sel.pid),
 
         count_subdirs: false,
+        self_access: true,
         parent: Some(Box::new(move || sel.dir())),
         list: Box::new(move || {
             let Ok(t) = sel.thread() else {
@@ -573,6 +585,7 @@ fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
         owner: Some(sel.pid),
 
         count_subdirs: false,
+        self_access: false,
         parent: Some(Box::new(move || sel.dir())),
         list: Box::new(move || {
             let Ok(t) = sel.thread() else {
@@ -1832,6 +1845,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
             owner: Some(sel.pid),
 
             count_subdirs: false,
+            self_access: false,
             parent: None,
             list: Box::new(move || {
                 let mut v: Vec<_> = files
@@ -1880,6 +1894,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
         owner: Some(sel.pid),
 
         count_subdirs: true,
+        self_access: false,
         parent: sel.tid.map(|_| {
             Box::new(move || task_list_dir(pid)) as Box<dyn Fn() -> Arc<dyn Node> + Send + Sync>
         }),
@@ -2086,6 +2101,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
         owner: Some(pid),
 
         count_subdirs: true,
+        self_access: false,
         parent: Some(Box::new(move || pid_dir(pid))),
         list: Box::new(move || {
             task::find_process(pid)
@@ -2562,6 +2578,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
         owner: Some(pid),
 
         count_subdirs: true,
+        self_access: false,
         parent: Some(Box::new(move || pid_dir(pid))),
         list: Box::new(|| FILES.iter().map(|n| (n.to_string(), Kind::File)).collect()),
         get: Box::new(move |name| {
@@ -2603,6 +2620,7 @@ pub fn root() -> Arc<dyn Node> {
         owner: None,
 
         count_subdirs: true,
+        self_access: false,
         parent: None,
         list: Box::new(|| {
             let mut v: Vec<(String, Kind)> = STATIC
@@ -2660,6 +2678,7 @@ pub fn root() -> Arc<dyn Node> {
                     owner: None,
 
                     count_subdirs: false,
+                    self_access: false,
                     parent: None,
                     list: Box::new(|| {
                         ["msg", "sem", "shm"]
@@ -2738,6 +2757,7 @@ fn sys_dir() -> Arc<dyn Node> {
         owner: None,
 
         count_subdirs: false,
+        self_access: false,
         parent: None,
         list: Box::new(|| {
             alloc::vec![
@@ -2753,6 +2773,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 owner: None,
 
                 count_subdirs: false,
+                self_access: false,
                 parent: None,
                 list: Box::new(|| {
                     let mut v: Vec<(String, Kind)> = FS_SYSCTL
@@ -2771,6 +2792,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             owner: None,
 
                             count_subdirs: false,
+                            self_access: false,
                             parent: None,
                             list: Box::new(|| {
                                 SYSCTLS
@@ -2798,6 +2820,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 owner: None,
 
                 count_subdirs: false,
+                self_access: false,
                 parent: None,
                 list: Box::new(|| {
                     [
@@ -2914,6 +2937,7 @@ fn sys_dir() -> Arc<dyn Node> {
                                 owner: None,
 
                                 count_subdirs: false,
+                                self_access: false,
                                 parent: None,
                                 list: Box::new(|| {
                                     alloc::vec![
@@ -2988,6 +3012,7 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
         owner: Some(pid),
 
         count_subdirs: false,
+        self_access: false,
         parent: None,
         list: Box::new(|| {
             crate::ns::KINDS

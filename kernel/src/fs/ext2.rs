@@ -380,6 +380,8 @@ pub struct Ext {
     /// Metadata block cache (write-through, so entries are always clean).
     cache: BTreeMap<u32, Vec<u8>>,
     idata: BTreeMap<u32, IData>,
+    /// O_TMPFILE inodes (link count 0) that linkat may still name.
+    linkable: alloc::collections::BTreeSet<u32>,
 }
 
 pub struct Fs {
@@ -2346,6 +2348,7 @@ impl Fs {
             sb_dirty: false,
             cache: BTreeMap::new(),
             idata: BTreeMap::new(),
+            linkable: alloc::collections::BTreeSet::new(),
         };
         e.load_gdt()?;
         if incompat & INCOMPAT_RECOVER != 0 {
@@ -2525,6 +2528,7 @@ impl Drop for Inode {
             return;
         }
         let gone = e.links(self.ino).map(|l| l == 0).unwrap_or(false);
+        e.linkable.remove(&self.ino);
         if gone && e.idata.contains_key(&self.ino) {
             let _ = e.free_inode(self.ino);
         } else {
@@ -2829,6 +2833,28 @@ impl Node for Inode {
         Ok(self.fs.iget(ino))
     }
 
+    fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
+        let ino = {
+            let mut e = self.ext();
+            Self::dir_check(&mut e, self.ino)?;
+            if e.ro {
+                return Err(EROFS);
+            }
+            if e.links(self.ino)? == 0 {
+                return Err(ENOENT);
+            }
+            // Link count 0: freed when the last reference goes.
+            let ino = e.new_inode(self.ino, Kind::File, mode, 0, 0)?;
+            p16(e.raw(ino)?, I_LINKS, 0);
+            e.iwrite(ino)?;
+            if linkable {
+                e.linkable.insert(ino);
+            }
+            ino
+        };
+        Ok(self.fs.iget(ino))
+    }
+
     fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
         if target.len() >= 4096 {
             return Err(ENAMETOOLONG);
@@ -2900,7 +2926,8 @@ impl Node for Inode {
         if kind == Kind::Dir {
             return Err(EPERM);
         }
-        if e.links(ino)? == 0 {
+        // An unlinked file stays so, but for an O_TMPFILE one (once).
+        if e.links(ino)? == 0 && !e.linkable.remove(&ino) {
             return Err(ENOENT);
         }
         if e.links(ino)? >= 65000 {
