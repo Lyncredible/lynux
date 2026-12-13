@@ -296,7 +296,8 @@ fn open_node_r(
 pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
     let s = user_path(p)?;
     if flags & O_TMPFILE == O_TMPFILE {
-        return open_tmpfile(&lookup_at(dirfd, &s, true)?, flags);
+        tmpfile_flags(flags)?;
+        return open_tmpfile(&lookup_at(dirfd, &s, true)?, flags, mode);
     }
     let f = open_node(dirfd, &s, flags, mode)?;
     if flags & O_PATH == 0 {
@@ -368,7 +369,8 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     if flags & O_TMPFILE == O_TMPFILE {
         // The directory argument is resolved under the restrictions too,
         // and that very directory is used.
-        return open_tmpfile(&lookup_at_r(dirfd, &s, true, restrict)?, flags);
+        tmpfile_flags(flags)?;
+        return open_tmpfile(&lookup_at_r(dirfd, &s, true, restrict)?, flags, mode as u32);
     }
     let f = open_node_r(dirfd, &s, flags, mode as u32, restrict)?;
     if flags & O_PATH == 0 {
@@ -388,19 +390,44 @@ fn file_flags(flags: u32) -> u32 {
     }
 }
 
-/// O_TMPFILE in the already resolved directory `dir`: an unnamed file
-/// (anonymous tmpfs storage, whatever filesystem `dir` is on).
-fn open_tmpfile(dir: &Resolved, flags: u32) -> KResult<u64> {
+/// O_TMPFILE needs write access and excludes O_CREAT (EINVAL, before
+/// the lookup, as Linux's build_open_flags).
+fn tmpfile_flags(flags: u32) -> KResult<()> {
+    if flags & O_CREAT != 0 || flags & O_ACCMODE == O_RDONLY {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// O_TMPFILE in the already resolved directory `dir`: an unnamed file on
+/// its filesystem (else anonymous tmpfs storage), created like any file
+/// (mode, umask or default ACL, owner) and shown as "dir/#ino (deleted)".
+/// linkat can name it unless O_EXCL.
+fn open_tmpfile(dir: &Resolved, flags: u32, mode: u32) -> KResult<u64> {
     if dir.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
     perm::check(&*dir.node, MAY_WRITE | MAY_EXEC)?;
-    if flags & O_ACCMODE == O_RDONLY {
-        return Err(EINVAL);
-    }
-    let n: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
+    let umask = current().fs().lock().umask;
+    let (m, inh) = crate::fs::acl::create_mode(&*dir.node, Kind::File, mode & 0o7777, umask);
+    let n: Arc<dyn Node> = match dir.node.create_tmpfile(m, flags & O_EXCL == 0) {
+        Ok(n) => n,
+        Err(EOPNOTSUPP) => {
+            let n: Arc<dyn Node> = tmpfs::TmpNode::new_anon_file();
+            n.set_mode(m & 0o7777)?;
+            n
+        }
+        Err(e) => return Err(e),
+    };
+    perm::init_owner(&*dir.node, &*n);
+    crate::fs::acl::apply(&*n, inh);
+    let path = alloc::format!(
+        "{}/#{} (deleted)",
+        dir.path.trim_end_matches('/'),
+        n.stat().ino
+    );
     install_fd(
-        File::new(n, file_flags(flags), String::new()),
+        File::new(n, file_flags(flags), path),
         flags & O_CLOEXEC != 0,
     )
 }

@@ -307,6 +307,16 @@ pub trait Node: Send + Sync {
     fn xattr_list(&self) -> KResult<Vec<String>> {
         Err(EOPNOTSUPP)
     }
+    /// O_TMPFILE: an unnamed regular file on this directory's filesystem
+    /// (link count 0); `linkable` unless O_EXCL (linkat may name it).
+    fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
+        let _ = (mode, linkable);
+        Err(EOPNOTSUPP)
+    }
+    /// The calling process may access this node regardless of its mode.
+    fn own_access(&self) -> bool {
+        false
+    }
     /// POSIX ACLs (system.posix_acl_*) are supported and enforced.
     fn posix_acl(&self) -> bool {
         false

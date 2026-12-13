@@ -155,7 +155,7 @@ pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResu
         s.mode
     };
     let ok = acl.unwrap_or(bits & mask == mask);
-    if ok || overridden(kind, s.mode, mask, caps) {
+    if ok || overridden(kind, s.mode, mask, caps) || n.own_access() {
         Ok(())
     } else {
         Err(EACCES)

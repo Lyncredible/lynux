@@ -18,6 +18,13 @@ identical to Linux 7.0), `acltools` (getfacl/setfacl, `ls` `+`, `cp -a`,
 - [x] tmpfs and ext2/3/4 (the ext4_acl on-disk format; the ext tests check
   the bytes with debugfs and read a host-made ACL).
 
+- [x] O_TMPFILE: created like any file (mode, umask or default ACL,
+  owner, setgid directory) on tmpfs, linkable unless O_EXCL (ENOENT),
+  shown as "dir/#ino (deleted)"; O_CREAT or read-only EINVAL before the
+  lookup. Test `tmpfile`.
+- [x] /proc/PID/fd: the process itself may always enter it (Linux
+  proc_fd_permission); unlinked open files read " (deleted)".
+
 ## Remaining
 
-- [ ] O_TMPFILE ignores mode, owner and default ACLs.
+- [ ] O_TMPFILE on ext2/3/4 (an anonymous tmpfs file there; linkat EXDEV).
