@@ -68,6 +68,7 @@ def register(test):
     test("mmsys", "init=/tests/mmsys", ["process_madvise ok", "memfd_secret ok", "remap_file_pages ok", "shadow_stack ok", "TEST PASS mmsys"], initrd="build/rootfs-base.cpio")
     test("sysadmin", "init=/tests/sysadmin", ["root ok", "user ok", "proc ok", "TEST PASS sysadmin"], initrd="build/rootfs-base.cpio")
     test("rseq", "init=/tests/rseq", ["reg ok", "abort ok", "cpu ok", "TEST PASS rseq"], initrd="build/rootfs-base.cpio")
+    test("fsnsquota", "init=/tests/fsnsquota", ["open_tree_attr ok", "file_attr ok", "listns ok", "quota ok", "TEST PASS fsnsquota"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")

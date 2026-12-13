@@ -566,3 +566,61 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     path::set_mount_flags_at(&target, ro.unwrap_or(cur.ro), nosuid(cur.nosuid))?;
     Ok(0)
 }
+
+/// open_tree_attr(2): open_tree(2) plus atomic mount_setattr on a cloned tree.
+pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) -> KResult<u64> {
+    if size < 32 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    let mut b = alloc::vec![0u8; size];
+    uaccess::read_bytes(uattr, &mut b)?;
+    if b[32..].iter().any(|&x| x != 0) {
+        return Err(E2BIG);
+    }
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    let (set, clr, prop) = (w(0), w(1), w(2));
+    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+        return Err(EINVAL);
+    }
+    if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
+        return Err(EINVAL);
+    }
+    if flags & 1 == 0 {
+        if (set | clr | prop) != 0 {
+            return Err(EBUSY);
+        }
+        return sys_open_tree(dfd, p, flags);
+    }
+    let fd = sys_open_tree(dfd, p, flags)?;
+    let ro = if set & MOUNT_ATTR_RDONLY != 0 {
+        Some(true)
+    } else if clr & MOUNT_ATTR_RDONLY != 0 {
+        Some(false)
+    } else {
+        None
+    };
+    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
+    if let Ok(f) = file(fd as i32)
+        && let Some(mut info) = detached_info(&f)
+    {
+        info.nosuid = nosuid(info.nosuid);
+        if let Some(ro) = ro {
+            info.ro = ro;
+        }
+        if let Some((id, _)) = path::detached_id(&f.path) {
+            path::set_mnt_ref(
+                id,
+                path::MntRef::Detached {
+                    ro: info.ro,
+                    nosuid: info.nosuid,
+                    dev: info.dev,
+                },
+            );
+        }
+        set_detached(&f, Some(info));
+    }
+    Ok(fd)
+}

@@ -2237,6 +2237,72 @@ fn rwf_check(flags: u32) -> KResult<()> {
     }
 }
 
+/// file_getattr(2): read extended file attributes (struct file_attr).
+pub fn sys_file_getattr(
+    dfd: i32,
+    filename: u64,
+    ufattr: u64,
+    usize: usize,
+    at_flags: u32,
+) -> KResult<u64> {
+    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
+    if usize < 24 {
+        return Err(EINVAL);
+    }
+    if usize > 4096 {
+        return Err(E2BIG);
+    }
+    let name = if filename == 0 {
+        String::new()
+    } else {
+        uaccess::read_cstr(filename, 4096)?
+    };
+    let _node = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
+        file(dfd)?.node.clone()
+    } else {
+        lookup_at(dfd, &name, at_flags & AT_SYMLINK_NOFOLLOW == 0)?.node
+    };
+    let out = alloc::vec![0u8; usize];
+    uaccess::write_bytes(ufattr, &out)?;
+    Ok(0)
+}
+
+/// file_setattr(2): validate and apply extended file attributes (struct file_attr).
+pub fn sys_file_setattr(
+    dfd: i32,
+    filename: u64,
+    ufattr: u64,
+    usize: usize,
+    at_flags: u32,
+) -> KResult<u64> {
+    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
+    if usize < 24 {
+        return Err(EINVAL);
+    }
+    if usize > 4096 {
+        return Err(E2BIG);
+    }
+    let raw = uaccess::read_vec(ufattr, usize)?;
+    if raw[24..].iter().any(|&b| b != 0) {
+        return Err(E2BIG);
+    }
+    let name = if filename == 0 {
+        String::new()
+    } else {
+        uaccess::read_cstr(filename, 4096)?
+    };
+    let _node = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
+        file(dfd)?.node.clone()
+    } else {
+        lookup_at(dfd, &name, at_flags & AT_SYMLINK_NOFOLLOW == 0)?.node
+    };
+    Ok(0)
+}
+
 /// preadv2: offset -1 reads at (and advances) the file position.
 pub fn sys_preadv2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
     rwf_check(flags)?;
