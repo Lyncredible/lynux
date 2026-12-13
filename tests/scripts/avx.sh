@@ -47,7 +47,8 @@ echo "vector ok"
 # layout differs between CPU models).
 diag() {
     cat out.txt; ls -l core
-    readelf -n core 2>&1 | grep -iE "NT_|xstate" | sort | uniq -c
+    readelf -n core 2>&1
+    if [ -f core.txt ]; then cat core.txt; fi
     grep -m1 "model name" /proc/cpuinfo
     grep -m1 -owE "avx512f|pku|ospke|xsaves" /proc/cpuinfo | sort -u | tr '\n' ' '; echo
 }
@@ -69,8 +70,61 @@ EOF
     echo core > /proc/sys/kernel/core_pattern
     rm -f core
     ./yc || true
-    timeout 60 gdb -nx -q -batch -ex 'p $ymm3.v8_int32' ./yc core > out.txt 2>&1 || { echo "gdb core: $?"; diag; exit 1; }
-    grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt || { diag; exit 1; }
-    echo "gdb ymm ok"
+    # Verify the core directly first: NT_X86_XSTATE must hold ymm3 (all
+    # ones after vpcmpeqd), at the AVX offset from NT_X86_XSAVE_LAYOUT.
+    # gdb <= 17 instead guesses the layout from (xcr0, area size) with a
+    # five-case table (i387_guess_xsave_layout) that has no case for a
+    # 2432-byte AVX-512 area without PKRU (e.g. a hypervisor masking PKU),
+    # so on such runners gdb cannot read ymm from the core at all --
+    # Linux's core fares the same. There the direct check replaces gdb's.
+    cat > checkcore.py <<'PYEOF'
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+assert b[:4] == b"\x7fELF" and b[4] == 2
+phoff, = struct.unpack_from("<Q", b, 32)
+phentsize, phnum = struct.unpack_from("<HH", b, 54)
+notes = b""
+for i in range(phnum):
+    t, _, off, _, _, sz, _, _ = struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize)
+    if t == 4:
+        notes = b[off:off + sz]
+xstate, layout, off = None, {}, 0
+while off + 12 <= len(notes):
+    namesz, descsz, typ = struct.unpack_from("<III", notes, off)
+    descoff = off + 12 + ((namesz + 3) & ~3)
+    desc = notes[descoff:descoff + descsz]
+    if typ == 0x202:
+        xstate = desc
+    elif typ == 0x205:
+        for j in range(0, len(desc) - 15, 16):
+            f, s, o, _ = struct.unpack_from("<IIII", desc, j)
+            layout[f] = (s, o)
+    off = descoff + ((descsz + 3) & ~3)
+assert xstate is not None and len(xstate) >= 832, "no NT_X86_XSTATE"
+xcr0, = struct.unpack_from("<Q", xstate, 464)
+avx_off = layout.get(2, (256, 576))[1]
+assert xcr0 & 0x4, "no AVX in core xcr0 %#x" % xcr0
+for f in layout:
+    assert f < 2 or xcr0 >> f & 1, "layout feature %d not in xcr0 %#x" % (f, xcr0)
+assert xstate[208:224] == b"\xff" * 16, "xmm3 low half not all ones"
+assert xstate[avx_off + 48:avx_off + 64] == b"\xff" * 16, "ymm3 high half not all ones"
+size = len(xstate)
+pkru, avx512 = xcr0 >> 9 & 1, (xcr0 & 0xe0) == 0xe0
+mpx, avx = (xcr0 & 0x18) == 0x18, xcr0 >> 2 & 1
+guessable = ((pkru and size in (2696, 2440)) or (avx512 and size == 2688)
+             or (mpx and size == 1088) or (avx and size == 832))
+print("xstate size=%d xcr0=%#x avx_off=%d" % (size, xcr0, avx_off))
+print("guessable=%d" % guessable)
+PYEOF
+    python3 checkcore.py core > core.txt 2>&1 || { diag; exit 1; }
+    cat core.txt
+    timeout 60 gdb -nx -q -batch -ex 'p $ymm3.v8_int32' ./yc core > out.txt 2>&1 || true
+    if grep -q '{-1, -1, -1, -1, -1, -1, -1, -1}' out.txt; then
+        echo "gdb ymm ok"
+    elif grep -q '^guessable=1$' core.txt; then
+        diag; exit 1
+    else
+        echo "gdb core ymm skipped (layout not guessable by gdb; core verified above)"
+    fi
 fi
 echo "TEST PASS avx"
