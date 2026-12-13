@@ -474,6 +474,13 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         444..=446 => Err(EOPNOTSUPP),
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
+        136 => misc::sys_ustat(a[0] as u32, a[1]),
+        139 => misc::sys_sysfs(i(a[0]), a[1], a[2]),
+        448 => misc::sys_process_mrelease(i(a[0]), a[1] as u32),
+        451 => misc::sys_cachestat(a[0] as u32, a[1], a[2], a[3] as u32),
+        459 => misc::sys_lsm_get_self_attr(a[0] as u32, a[1], a[2], a[3] as u32),
+        460 => misc::sys_lsm_set_self_attr(a[0] as u32, a[1], a[2] as u32, a[3] as u32),
+        461 => misc::sys_lsm_list_modules(a[0], a[1], a[2] as u32),
         329 => mm::sys_pkey_mprotect(a[0], a[1], a[2] as u32, i(a[3])),
         330 => mm::sys_pkey_alloc(a[0], a[1]),
         331 => mm::sys_pkey_free(i(a[0])),

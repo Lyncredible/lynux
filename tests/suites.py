@@ -57,6 +57,7 @@ def register(test):
     test("futexpi", "init=/tests/futexpi", ["uncontended ok", "handoff ok", "owner death ok", "timeout ok", "requeue ok", "TEST PASS futexpi"], initrd="build/rootfs-base.cpio")
     test("splice", "init=/tests/splice", ["pipes ok", "files ok", "capacity ok", "sockets ok", "TEST PASS splice"], initrd="build/rootfs-base.cpio")
     test("vmsplice", "init=/tests/vmsplice", ["args ok", "data ok", "blocking ok", "TEST PASS vmsplice"], initrd="build/rootfs-base.cpio")
+    test("miscsys", "init=/tests/miscsys", ["lsm ok", "cachestat ok", "mrelease ok", "TEST PASS miscsys"], initrd="build/rootfs-base.cpio")
     test("mempolicy", "init=/tests/mempolicy", ["get ok", "set ok", "mbind ok", "home_node ok", "TEST PASS mempolicy"], initrd="build/rootfs-base.cpio")
     test("mseal", "init=/tests/mseal", ["mseal ok", "mprotect ok", "TEST PASS mseal"], initrd="build/rootfs-base.cpio")
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")

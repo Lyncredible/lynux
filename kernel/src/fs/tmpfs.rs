@@ -274,6 +274,18 @@ impl Node for TmpNode {
     fn xattr_list(&self) -> KResult<Vec<String>> {
         Ok(self.xattrs.lock().keys().cloned().collect())
     }
+    fn cached_pages(&self, first: u64, last: u64) -> u64 {
+        match &*self.data.lock() {
+            Data::File { pages, .. } => pages
+                .iter()
+                .enumerate()
+                .skip(first as usize)
+                .take_while(|&(i, _)| i as u64 <= last)
+                .filter(|&(_, &p)| p != 0)
+                .count() as u64,
+            _ => 0,
+        }
+    }
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
         let (size, blocks) = match &*self.data.lock() {
