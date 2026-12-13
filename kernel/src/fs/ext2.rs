@@ -2755,6 +2755,7 @@ impl Node for Inode {
         let mut e = self.ext();
         Self::dir_check(&mut e, self.ino)?;
         let ents = e.dir_entries(self.ino)?;
+        let bs = e.bs as u64;
         let mut v = Vec::with_capacity(ents.len());
         for d in ents {
             let kind = match d.ft {
@@ -2767,10 +2768,13 @@ impl Node for Inode {
                 7 => Kind::Symlink,
                 _ => e.kind(d.ino).unwrap_or(Kind::File),
             };
+            // On-disk order, by the entry's offset (Linux, for directories
+            // without an htree index): stable while others are removed.
             v.push(DirEntry {
                 name: d.name,
                 ino: d.ino as u64,
                 kind,
+                cookie: d.lb * bs + d.off as u64 + 1,
             });
         }
         Ok(v)

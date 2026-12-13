@@ -279,6 +279,7 @@ impl Node for Root {
                 name: n.clone(),
                 ino: q.ino,
                 kind: Kind::File,
+                cookie: 0,
             })
             .collect())
     }

@@ -600,6 +600,49 @@ pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     modified(&f, r)
 }
 
+/// io_uring reads and writes on an open file: at `off`, else (and for
+/// streams) at the file position. `vec`: `addr`/`len` are an iovec array.
+pub fn file_rw(
+    f: &Arc<File>,
+    write: bool,
+    vec: bool,
+    addr: u64,
+    len: u64,
+    off: Option<i64>,
+) -> KResult<u64> {
+    let off = if f.node.is_stream() && !f.node.pread_ok() {
+        None
+    } else {
+        off
+    };
+    if let Some(o) = off
+        && o < 0
+    {
+        return Err(EINVAL);
+    }
+    if write {
+        let r = if vec {
+            writev(f, addr, len, off)
+        } else {
+            do_write(f, addr, len, off)
+        };
+        rw_acct(true, &r);
+        modified(f, r)
+    } else {
+        if f.node.kind() == Kind::Dir {
+            return Err(EISDIR);
+        }
+        let r = if vec {
+            readv(f, addr, len, off)
+        } else {
+            do_read(f, addr, len, off)
+        };
+        rw_acct(false, &r);
+        io_event(f, &r, crate::inotify::IN_ACCESS);
+        r
+    }
+}
+
 pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     let f = file(fd)?;
     if f.node.is_stream() && !f.node.pread_ok() {
@@ -637,6 +680,11 @@ pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     if cnt > 1024 {
         return Err(EINVAL);
     }
+    iovecs_any(iov, cnt)
+}
+
+/// `cnt` iovecs without the UIO_MAXIOV limit (io_uring buffer tables).
+pub fn iovecs_any(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     (0..cnt)
         .map(|i| {
             Ok((
@@ -905,18 +953,19 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     }
     let mut pos = f.pos.lock();
     let mut cursor = f.dir_cursor.lock();
-    let mut entries: Vec<(String, u64, u8)> = Vec::new();
+    let mut entries: Vec<(String, u64, u8, u64)> = Vec::new();
     if *pos == 0 {
-        entries.push((".".into(), node.stat().ino, 4));
+        entries.push((".".into(), node.stat().ino, 4, 0));
     }
     if *pos <= 1 {
         let parent = node.lookup("..").map(|n| n.stat().ino).unwrap_or(1);
-        entries.push(("..".into(), parent, 4));
+        entries.push(("..".into(), parent, 4, 0));
     }
-    // The cursor is the last name returned: entries must be visited in name order.
+    // The cursor is the last (cookie, name) returned: entries are visited
+    // in that order (the filesystem's own, else by name).
     let mut list = node.readdir()?;
     list.retain(|e| e.name != "." && e.name != "..");
-    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list.sort_by(|a, b| (a.cookie, &a.name).cmp(&(b.cookie, &b.name)));
     // Explicit seeks clear the name cursor. Resume at the requested
     // cookie, counting the two synthetic dot entries.
     let skip = if cursor.is_none() {
@@ -927,15 +976,15 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     for e in list.into_iter().skip(skip) {
         if cursor
             .as_ref()
-            .is_some_and(|c| e.name.as_str() <= c.as_str())
+            .is_some_and(|(ck, cn)| (e.cookie, e.name.as_str()) <= (*ck, cn.as_str()))
         {
             continue;
         }
-        entries.push((e.name, e.ino, e.kind.dtype()));
+        entries.push((e.name, e.ino, e.kind.dtype(), e.cookie));
     }
     let mut written = 0usize;
     let mut record = Vec::new();
-    for (name, ino, ty) in entries {
+    for (name, ino, ty, cookie) in entries {
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
         if written + reclen > len as usize {
             if written == 0 {
@@ -966,7 +1015,7 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
         written += reclen;
         *pos += 1;
         if *pos > 2 {
-            *cursor = Some(name);
+            *cursor = Some((cookie, name));
         }
     }
     Ok(written as u64)
@@ -2593,7 +2642,7 @@ const RWF_NOWAIT: u32 = 8;
 const RWF_APPEND: u32 = 0x10;
 const RWF_NOAPPEND: u32 = 0x20;
 
-fn rwf_check(flags: u32) -> KResult<()> {
+pub fn rwf_check(flags: u32) -> KResult<()> {
     let all = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
     if flags & !all != 0 {
         Err(EOPNOTSUPP)

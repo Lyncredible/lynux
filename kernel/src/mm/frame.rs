@@ -148,6 +148,30 @@ pub fn alloc() -> Option<u64> {
     Some(p)
 }
 
+/// The shared zero page (Linux's ZERO_PAGE): what private anonymous
+/// memory reads as until written. Never refcounted or freed.
+static ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn zero_page() -> Option<u64> {
+    use core::sync::atomic::Ordering::AcqRel;
+    let z = ZERO.load(core::sync::atomic::Ordering::Acquire);
+    if z != 0 {
+        return Some(z);
+    }
+    let p = alloc()?;
+    match ZERO.compare_exchange(0, p, AcqRel, core::sync::atomic::Ordering::Acquire) {
+        Ok(_) => Some(p),
+        Err(other) => {
+            decref(p);
+            Some(other)
+        }
+    }
+}
+
+pub fn is_zero(p: u64) -> bool {
+    p != 0 && p == ZERO.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A frame for a user page fault: fails while free memory is below the
 /// reserve kept for the kernel (heap, page tables), so the OOM killer runs
 /// before the kernel itself starves.
@@ -179,19 +203,29 @@ pub fn alloc_contig(n: usize, align: usize) -> Option<u64> {
 }
 
 pub fn incref(p: u64) {
+    if is_zero(p) {
+        return;
+    }
     let mut g = FA.lock();
     let fa = g.as_mut().unwrap();
     let f = (p / PAGE_SIZE as u64) as usize;
     fa.refcnt[f] += 1;
 }
 
+/// References to a frame; the zero page counts as always shared.
 pub fn refcount(p: u64) -> u16 {
+    if is_zero(p) {
+        return u16::MAX;
+    }
     let g = FA.lock();
     g.as_ref().unwrap().refcnt[(p / PAGE_SIZE as u64) as usize]
 }
 
 /// Drop a reference; frees the frame when it reaches zero.
 pub fn decref(p: u64) {
+    if is_zero(p) {
+        return;
+    }
     let mut g = FA.lock();
     let fa = g.as_mut().unwrap();
     let f = (p / PAGE_SIZE as u64) as usize;

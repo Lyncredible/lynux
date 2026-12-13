@@ -137,6 +137,9 @@ pub struct DirEntry {
     pub name: String,
     pub ino: u64,
     pub kind: Kind,
+    /// Position in the directory's own order (getdents lists by cookie,
+    /// then name); 0 everywhere: by name.
+    pub cookie: u64,
 }
 
 pub const XATTR_CREATE: u32 = 1;
@@ -272,6 +275,12 @@ pub trait Node: Send + Sync {
     fn seek_end(&self) -> u64 {
         self.stat().size
     }
+    /// Whether a mapping at byte offset `off` may be made (mmap fails
+    /// otherwise).
+    fn mmap_check(&self, off: u64) -> KResult<()> {
+        let _ = off;
+        Ok(())
+    }
     /// Physical frame holding page `idx` of the file (allocated if needed).
     fn get_page(&self, idx: u64) -> KResult<u64> {
         Err(ENODEV)
@@ -396,6 +405,10 @@ pub trait Node: Send + Sync {
     }
     /// "Magic" symlinks (/proc/PID/fd/N) resolve directly to an object.
     fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+        None
+    }
+    /// A symlink that refuses to be followed (get_link's error).
+    fn follow_error(&self) -> Option<Errno> {
         None
     }
     /// For downcasting (e.g. directories implemented by tmpfs).
