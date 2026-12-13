@@ -217,6 +217,10 @@ pub trait SocketOps: Send + Sync {
     fn peername(&self) -> KResult<SockAddr>;
     fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()>;
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>>;
+    /// Its socket filter (SO_ATTACH_FILTER).
+    fn filter(&self) -> Option<&super::filter::SockFilter> {
+        None
+    }
 }
 
 fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) -> KResult<T> {
@@ -392,6 +396,7 @@ pub struct InetSocket {
     ns: Arc<NetNs>,
     /// The creator's fsuid (kernel id), shown in /proc/net.
     uid: u32,
+    filter: super::filter::SockFilter,
 }
 
 impl InetSocket {
@@ -413,6 +418,7 @@ impl InetSocket {
             ino: crate::fs::procfs_ino(),
             ns: ns.clone(),
             uid,
+            filter: Default::default(),
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -936,6 +942,7 @@ impl SocketOps for InetSocket {
                     Err(e) => return Some(Err(e)),
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
+                let to = u.endpoint();
                 loop {
                     // Connected: datagrams from other peers are dropped (for peeks too).
                     if let Ok((_, m)) = u.peek() {
@@ -948,6 +955,30 @@ impl SocketOps for InetSocket {
                         u.peek().map(|(d, m)| (d, m.endpoint))
                     } else {
                         u.recv().map(|(d, m)| (d, m.endpoint))
+                    };
+                    let r = match r {
+                        // The filter sees the UDP header and payload.
+                        Ok((d, from)) if self.filter.active() => {
+                            let (hdr, net, proto) = udp_headers(from, to.port, to.addr, d.len());
+                            let mut pkt = hdr.to_vec();
+                            pkt.extend_from_slice(d);
+                            let p = super::filter::Packet {
+                                data: &pkt,
+                                net: &net,
+                                protocol: proto,
+                                dev: Some(super::filter::dev_for(from.addr)),
+                            };
+                            match self.filter.accept(&p, 8) {
+                                None => {
+                                    if flags & MSG_PEEK != 0 {
+                                        let _ = u.recv();
+                                    }
+                                    continue;
+                                }
+                                Some(k) => Ok((&d[..k - 8], from)),
+                            }
+                        }
+                        r => r,
                     };
                     match r {
                         Ok((d, from)) => {
@@ -1021,6 +1052,10 @@ impl SocketOps for InetSocket {
             return Err(ENOTCONN);
         }
         st.remote.map(|e| self.ep_addr(e)).ok_or(ENOTCONN)
+    }
+
+    fn filter(&self) -> Option<&super::filter::SockFilter> {
+        Some(&self.filter)
     }
 
     fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()> {
@@ -1262,5 +1297,51 @@ impl Drop for InetSocket {
                 }
             }
         });
+    }
+}
+
+/// The UDP header (checksum left 0) and IP header Linux's filter would see
+/// for a datagram of `len` bytes from `from` to port `port` (at `to`, or
+/// the sender's loopback/any address), and the ETH_P_* protocol.
+fn udp_headers(
+    from: smoltcp::wire::IpEndpoint,
+    port: u16,
+    to: Option<IpAddress>,
+    len: usize,
+) -> ([u8; 8], Vec<u8>, u16) {
+    let mut h = [0u8; 8];
+    h[0..2].copy_from_slice(&from.port.to_be_bytes());
+    h[2..4].copy_from_slice(&port.to_be_bytes());
+    h[4..6].copy_from_slice(&((len + 8) as u16).to_be_bytes());
+    let mut ip = Vec::new();
+    match from.addr {
+        IpAddress::Ipv4(src) => {
+            let dst = match to {
+                Some(IpAddress::Ipv4(a)) => a,
+                _ if src.is_loopback() => src,
+                _ => smoltcp::wire::Ipv4Address::UNSPECIFIED,
+            };
+            ip.extend_from_slice(&[0x45, 0]);
+            ip.extend_from_slice(&((len + 28) as u16).to_be_bytes());
+            ip.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+            ip.extend_from_slice(&src.octets());
+            ip.extend_from_slice(&dst.octets());
+            let sum = super::icmp::checksum(&[&ip]);
+            ip[10..12].copy_from_slice(&sum.to_be_bytes());
+            (h, ip, 0x0800)
+        }
+        IpAddress::Ipv6(src) => {
+            let dst = match to {
+                Some(IpAddress::Ipv6(a)) => a,
+                _ if src.is_loopback() => src,
+                _ => smoltcp::wire::Ipv6Address::UNSPECIFIED,
+            };
+            ip.extend_from_slice(&[0x60, 0, 0, 0]);
+            ip.extend_from_slice(&((len + 8) as u16).to_be_bytes());
+            ip.extend_from_slice(&[17, 64]);
+            ip.extend_from_slice(&src.octets());
+            ip.extend_from_slice(&dst.octets());
+            (h, ip, 0x86dd)
+        }
     }
 }

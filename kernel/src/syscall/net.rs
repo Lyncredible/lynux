@@ -465,12 +465,32 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
     } else {
         Vec::new()
     };
+    if level == SOL_SOCKET
+        && let Some(r) = ops(&f).filter().and_then(|fl| fl.setsockopt(name, &v))
+    {
+        return r.map(|_| 0);
+    }
     ops(&f).setsockopt(level, name, &v)?;
     Ok(0)
 }
 
 pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KResult<u64> {
     let f = sock(fd)?;
+    if level == SOL_SOCKET {
+        let len: i32 = uaccess::read(lenp)?;
+        if len < 0 {
+            return Err(EINVAL);
+        }
+        if let Some(r) = ops(&f)
+            .filter()
+            .and_then(|fl| fl.getsockopt(name, len as u32))
+        {
+            let (v, out) = r?;
+            uaccess::write_bytes(val, &v)?;
+            uaccess::write::<u32>(lenp, out)?;
+            return Ok(0);
+        }
+    }
     let v = ops(&f).getsockopt(level, name)?;
     let len: u32 = uaccess::read(lenp)?;
     let n = (len as usize).min(v.len());
