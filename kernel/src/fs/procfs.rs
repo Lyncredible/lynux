@@ -1629,9 +1629,15 @@ fn syscall_text(t: &task::Task) -> String {
     )
 }
 
-/// /proc/PID/stack: the blocking function and the syscall entry (offsets
-/// are not meaningful here); empty when running.
+/// /proc/PID/stack: the blocking function and the syscall entry, or the
+/// interrupt exit of a preempted task (offsets are not meaningful here).
 fn stack_text(t: &task::Task) -> String {
+    let cur = core::ptr::eq(t, task::current());
+    if !cur && matches!(t.state(), task::State::Running | task::State::Runnable) {
+        // Preempted (as Linux shows a task the reader's CPU took over).
+        return "[<0>] irqentry_exit+0x0/0x0\n[<0>] asm_sysvec_apic_timer_interrupt+0x0/0x0\n"
+            .into();
+    }
     match wchan_of(t) {
         "0" => String::new(),
         w => format!(
@@ -2935,6 +2941,39 @@ const FS_SYSCTL: [(&str, &str); 4] = [
     ("protected_symlinks", "1\n"),
 ];
 
+const PIPE_SYSCTL: [&str; 3] = [
+    "pipe-max-size",
+    "pipe-user-pages-hard",
+    "pipe-user-pages-soft",
+];
+
+/// /proc/sys/fs/pipe-*: root-writable numbers; pipe-max-size is rounded as
+/// a pipe size (EINVAL past 2 GiB).
+fn pipe_sysctl(i: usize) -> Arc<dyn Node> {
+    use crate::pipe::{PIPE_MAX_SIZE, USER_PAGES_HARD, USER_PAGES_SOFT};
+    let v: &'static core::sync::atomic::AtomicU64 =
+        [&PIPE_MAX_SIZE, &USER_PAGES_HARD, &USER_PAGES_SOFT][i];
+    Arc::new(CtlFile {
+        ino: 140 + i as u64,
+        mode: 0o644,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || {
+            Ok(format!("{}\n", v.load(core::sync::atomic::Ordering::Relaxed)).into_bytes())
+        }),
+        put: Box::new(move |_, b| {
+            let mut n = kstrtou64(b, 10)?;
+            if i == 0 {
+                n = crate::pipe::round_size(n);
+                if n == 0 {
+                    return Err(EINVAL);
+                }
+            }
+            v.store(n, core::sync::atomic::Ordering::Relaxed);
+            Ok(b.len())
+        }),
+    })
+}
+
 fn sys_dir() -> Arc<dyn Node> {
     Arc::new(Dir {
         ino: 100,
@@ -2965,6 +3004,9 @@ fn sys_dir() -> Arc<dyn Node> {
                         .iter()
                         .map(|(n, _)| (n.to_string(), Kind::File))
                         .collect();
+                    for n in PIPE_SYSCTL {
+                        v.push((n.to_string(), Kind::File));
+                    }
                     v.push(("mqueue".to_string(), Kind::Dir));
                     v
                 }),
@@ -2992,6 +3034,9 @@ fn sys_dir() -> Arc<dyn Node> {
                                 }))
                             }),
                         }) as Arc<dyn Node>);
+                    }
+                    if let Some(i) = PIPE_SYSCTL.iter().position(|x| *x == n) {
+                        return Ok(pipe_sysctl(i));
                     }
                     let i = FS_SYSCTL.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
                     Ok(genf(131 + i as u64, move || {

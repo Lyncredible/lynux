@@ -156,6 +156,8 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// In an uninterruptible sleep that SIGKILL ends (TASK_KILLABLE).
+    pub killable: AtomicBool,
     /// Set once the thread enters exit and will never run user code again.
     pub exiting: AtomicBool,
     /// Pending rseq update/abort before resuming user mode.
@@ -598,6 +600,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        killable: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         rseq_notify: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),

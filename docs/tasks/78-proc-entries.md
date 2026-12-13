@@ -27,7 +27,7 @@ Remaining. Test: `procent`, identical to Linux 7.0
   threads and reaped children. syscall: number, arguments, sp, pc (kept
   through stops, as orig_ax), "running". wchan: the Linux 7.0 function
   for the syscall and file kind (Node::wchan); stack: that frame plus the
-  syscall entry, offsets 0. Read-time ptrace checks (stack also needs
+  syscall entry (a preempted task: the interrupt exit), offsets 0. Read-time ptrace checks (stack also needs
   CAP_SYS_ADMIN). Tests `procio`, `wchan`.
 
 ## Remaining

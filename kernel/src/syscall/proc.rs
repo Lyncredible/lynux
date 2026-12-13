@@ -302,7 +302,8 @@ fn do_clone(
         crate::task::ptrace::event(tf, ev, vtid as u64);
     }
     if flags & CLONE_VFORK != 0 {
-        let _ = wait_event(&[&VFORK_WAIT], None, false, || {
+        // Killable, as Linux wait_for_vfork_done.
+        let _ = crate::task::wait::wait_killable(&[&VFORK_WAIT], || {
             if child.vfork_done.load(Ordering::Relaxed) {
                 Some(())
             } else {

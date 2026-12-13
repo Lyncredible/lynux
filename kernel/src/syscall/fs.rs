@@ -1483,8 +1483,15 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
             drop(files);
             crate::fs::locks::fcntl(&f, owner, cmd, arg)
         }
-        1031 => Ok(65536),    // F_SETPIPE_SZ
-        1032 => Ok(65536),    // F_GETPIPE_SZ
+        1031 | 1032 => {
+            let f = files.lock().get(fd)?;
+            let end = crate::pipe::as_end(&*f.node).ok_or(EBADF)?;
+            if cmd == 1031 {
+                end.set_size(arg as u32)
+            } else {
+                Ok(end.size())
+            }
+        }
         1033 | 1034 => Ok(0), // F_ADD_SEALS / F_GET_SEALS
         8..=11 => Ok(0),      // F_SETOWN etc.
         _ => Err(EINVAL),
@@ -1779,9 +1786,17 @@ pub fn sys_vmsplice(fd: i32, iov: u64, cnt: u64, flags: u32) -> KResult<u64> {
 }
 
 pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
-    let (r, w) = crate::pipe::new_pair();
+    // O_NOTIFICATION_PIPE is O_EXCL's bit.
+    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 {
+        return Err(EINVAL);
+    }
+    let (r, w) = crate::pipe::new_pair(flags & O_DIRECT != 0, flags & O_EXCL != 0)?;
     let rf = File::new(r, O_RDONLY | (flags & O_NONBLOCK), String::new());
-    let wf = File::new(w, O_WRONLY | (flags & O_NONBLOCK), String::new());
+    let wf = File::new(
+        w,
+        O_WRONLY | (flags & (O_NONBLOCK | O_DIRECT)),
+        String::new(),
+    );
     let cloexec = flags & O_CLOEXEC != 0;
     let a = install_fd(rf, cloexec)?;
     let b = match install_fd(wf, cloexec) {

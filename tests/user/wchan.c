@@ -40,7 +40,7 @@ static void show(const char *tag, pid_t c) {
 }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    int sv[2]; pid_t c;
+    int sv[2], pf[2]; pid_t c;
     printf("first\n");
     if (!(c = fork())) { syscall(SYS_futex, &futexw, FUTEX_WAIT, 0, 0, 0, 0); _exit(0); } show("futex", c);
     if (!(c = fork())) { sigset_t s; sigemptyset(&s); sigsuspend(&s); _exit(0); } show("sigsuspend", c);
@@ -60,10 +60,17 @@ int main(void) {
     if (!(c = fork())) { int f = timerfd_create(CLOCK_MONOTONIC, 0); uint64_t x; read(f, &x, 8); _exit(0); } show("timerfd", c);
     if (!(c = fork())) { int q = msgget(IPC_PRIVATE, 0600); msgrcv(q, buf, 10, 0, 0); _exit(0); } show("msgrcv", c);
     if (!(c = fork())) { int s = semget(IPC_PRIVATE, 1, 0600); struct sembuf b = {0, -1, 0}; semop(s, &b, 1); _exit(0); } show("semop", c);
+    int lf = open("/tmp/wlock", O_CREAT | O_RDWR, 0600); flock(lf, LOCK_EX);
+    if (!(c = fork())) { int f = open("/tmp/wlock", O_RDWR); flock(f, LOCK_EX); _exit(0); } show("flock", c);
+    struct flock fl = {F_WRLCK, SEEK_SET, 0, 0, 0}; int lf2 = open("/tmp/wlock2", O_CREAT | O_RDWR, 0600); fcntl(lf2, F_SETLK, &fl);
+    if (!(c = fork())) { int f = open("/tmp/wlock2", O_RDWR); fcntl(f, F_SETLKW, &fl); _exit(0); } show("posix lock", c);
+    if (!(c = fork())) { pipe(pf); fcntl(pf[1], F_SETPIPE_SZ, 4096); write(pf[1], buf, 8192); _exit(0); } show("pipe write", c);
     mkfifo("/tmp/wfifo", 0600);
     if (!(c = fork())) { open("/tmp/wfifo", O_RDONLY); _exit(0); } show("fifo open", c);
+    if (!(c = fork())) { if (!vfork()) { pause(); _exit(0); } _exit(0); } usleep(100000); show("vfork parent", c);
     if (!(c = fork())) { ptrace(PTRACE_TRACEME, 0, 0, 0); raise(SIGSTOP); _exit(0); } usleep(100000); show("ptrace stop", c);
     if (!(c = fork())) { read(0, buf, 1); _exit(0); } show("tty read", c);
+    if (!(c = fork())) { usleep(100000); for (;;); } usleep(200000); show("busy", c);
     if (!(c = fork())) { struct timespec t = {30, 0}; clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &(struct timespec){time(0) + 30, 0}, 0); (void)t; _exit(0); } show("abs nanosleep", c);
     if (!(c = fork())) { pid_t g = fork(); if (!g) pause(); waitid(P_PID, g, 0, WEXITED); _exit(0); } show("waitid", c);
     printf("TEST PASS wchan\n");
