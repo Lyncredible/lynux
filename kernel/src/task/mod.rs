@@ -80,6 +80,8 @@ pub struct TaskInner {
     pub mempolicy: crate::mm::vm::MemPolicy,
     /// Restartable sequence area (rseq(2)), per thread.
     pub rseq: Option<crate::syscall::rseq::Rseq>,
+    /// Per-thread keyring (KEY_SPEC_THREAD_KEYRING).
+    pub thread_keyring: Option<i32>,
 }
 
 pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
@@ -335,6 +337,8 @@ pub struct Process {
     pub oom_score_adj_min: core::sync::atomic::AtomicI32,
     /// Chosen by the OOM killer and not yet gone.
     pub oom_victim: core::sync::atomic::AtomicBool,
+    /// Process and session keyrings.
+    pub keys: SpinLock<crate::keys::ProcKeys>,
 }
 
 impl Process {
@@ -390,6 +394,7 @@ impl Process {
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
+            keys: SpinLock::new(crate::keys::ProcKeys::default()),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -572,6 +577,7 @@ fn make_idle() {
         restart: None,
         mempolicy: Default::default(),
         rseq: None,
+        thread_keyring: None,
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);

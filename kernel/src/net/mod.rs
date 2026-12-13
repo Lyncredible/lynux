@@ -438,8 +438,33 @@ impl Stack {
         }
     }
 
+    /// Linux TCP timeouts, which smoltcp's single socket timeout (counted
+    /// from the last segment received) can only express per state: a
+    /// connection attempt gives up after the SYN retries (tcp_syn_retries,
+    /// ~127 s) and unacknowledged data or FIN after the retransmissions
+    /// (tcp_retries2, ~15 min); an idle connection never times out.
+    fn tcp_timeouts(&mut self) {
+        use smoltcp::socket::tcp::State;
+        use smoltcp::time::Duration;
+        for (_, s) in self.sockets.iter_mut() {
+            let smoltcp::socket::Socket::Tcp(t) = s else {
+                continue;
+            };
+            let want = match t.state() {
+                State::SynSent | State::SynReceived => Some(Duration::from_secs(127)),
+                State::FinWait1 | State::Closing | State::LastAck => Some(Duration::from_secs(925)),
+                _ if t.send_queue() > 0 => Some(Duration::from_secs(925)),
+                _ => None,
+            };
+            if t.timeout() != want {
+                t.set_timeout(want);
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        self.tcp_timeouts();
         // Neighbor entries last 60 s; refresh our own well before.
         if now() - self.announced > smoltcp::time::Duration::from_secs(30) {
             self.announced = now();

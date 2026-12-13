@@ -38,6 +38,8 @@ pub struct File {
     pub dir_cursor: SpinLock<Option<String>>,
     /// Directory entry it was opened through (inotify).
     pub dentry: SpinLock<Option<Arc<crate::inotify::Dentry>>>,
+    /// Suppress fanotify events on this fd (Linux FMODE_NONOTIFY, for fanotify event fds).
+    pub nonotify: bool,
 }
 
 impl Drop for File {
@@ -75,6 +77,19 @@ impl File {
             path,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
+            nonotify: false,
+        })
+    }
+    pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
+        crate::fs::path::mnt_ref_hold(&path);
+        Arc::new(File {
+            node,
+            pos: SpinLock::new(0),
+            flags: AtomicU32::new(flags & !O_CLOEXEC),
+            path,
+            dir_cursor: SpinLock::new(None),
+            dentry: SpinLock::new(None),
+            nonotify: true,
         })
     }
     pub fn flags(&self) -> u32 {
