@@ -61,6 +61,7 @@ pub fn do_exit_thread() -> ! {
     }
     release_vfork(t);
     super::ptrace::on_exit(t, code);
+    release_mm(t);
     // Close files now so pipe readers see EOF.
     let files = core::mem::take(&mut t.inner.lock().files);
     // The process's own table going away closes each descriptor (not a
@@ -92,6 +93,30 @@ pub fn do_exit_thread() -> ! {
     unreachable!("dead task scheduled");
 }
 
+/// Drop the thread's address space before the parent can see it exit, as
+/// Linux exit_mm: shared memory attachments end (shm_nattch), and a zombie
+/// has none. The thread runs on an empty address space until it is gone.
+fn release_mm(t: &Task) {
+    static EMPTY: crate::sync::SpinLock<Option<Arc<crate::mm::vm::Mm>>> =
+        crate::sync::SpinLock::new(None);
+    let empty = {
+        let mut e = EMPTY.lock();
+        if e.is_none() {
+            *e = crate::mm::vm::Mm::new().ok();
+        }
+        e.clone()
+    };
+    let Some(empty) = empty else {
+        return;
+    };
+    super::acct::note_rss(&t.process, &t.mm());
+    // Replace, then load the empty one: a switch in between activates the
+    // empty one, and the old stays alive until loaded no more.
+    let old = core::mem::replace(&mut t.inner.lock().mm, empty.clone());
+    crate::mm::vm::activate(&empty);
+    drop(old);
+}
+
 fn process_exit(p: &Arc<Process>) {
     let status = p.exit_code.load(Ordering::Relaxed);
     if p.pid == 1 {
@@ -106,7 +131,6 @@ fn process_exit(p: &Arc<Process>) {
     crate::tty::process_exited(p);
     crate::ipc::exit(p);
     super::ptrace::tracer_exited(p);
-    super::acct::note_rss(p, &current().mm());
     // The init of a PID namespace takes the namespace with it.
     let pidns = p.ns.lock().pid.clone();
     if !pidns.is_init() && pidns.nr(p.pid) == 1 {

@@ -1472,6 +1472,15 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
     }
 }
 
+const SPLICE_F_NONBLOCK: u32 = 2;
+
+fn splice_pipe_err(r: KResult<usize>) -> KResult<u64> {
+    if r == Err(EPIPE) {
+        crate::task::signal::send_thread(&crate::task::current_arc(), crate::task::signal::SIGPIPE);
+    }
+    r.map(|n| n as u64)
+}
+
 pub fn sys_tee(inp: i32, out: i32, len: usize, flags: u32) -> KResult<u64> {
     // MOVE, NONBLOCK, MORE and GIFT are accepted. Only NONBLOCK affects tee.
     if flags & !0xf != 0 {
@@ -1485,12 +1494,196 @@ pub fn sys_tee(inp: i32, out: i32, len: usize, flags: u32) -> KResult<u64> {
     if !src.readable() || !dst.writable() {
         return Err(EBADF);
     }
-    let nonblock = flags & 2 != 0 || src.nonblock() || dst.nonblock();
-    let result = crate::pipe::tee(&*src.node, &*dst.node, len, nonblock);
-    if result == Err(EPIPE) {
-        crate::task::signal::send_thread(&crate::task::current_arc(), crate::task::signal::SIGPIPE);
+    let (Some(a), Some(b)) = (
+        crate::pipe::as_end(&*src.node),
+        crate::pipe::as_end(&*dst.node),
+    ) else {
+        return Err(EINVAL);
+    };
+    let nonblock = flags & SPLICE_F_NONBLOCK != 0 || src.nonblock() || dst.nonblock();
+    splice_pipe_err(crate::pipe::transfer(a, b, len, nonblock, false))
+}
+
+/// An explicit splice offset: EINVAL on a file without positional I/O or
+/// for a negative value.
+fn splice_off(f: &File, p: u64, write: bool) -> KResult<Option<u64>> {
+    if p == 0 {
+        return Ok(None);
     }
-    result.map(|n| n as u64)
+    let o = uaccess::read::<i64>(p)?;
+    let no_pos = (f.node.is_stream() && !f.node.pread_ok()) || (write && f.node.no_pwrite());
+    if no_pos || o < 0 {
+        return Err(EINVAL);
+    }
+    Ok(Some(o as u64))
+}
+
+pub fn sys_splice(
+    inp: i32,
+    offin: u64,
+    out: i32,
+    offout: u64,
+    len: usize,
+    flags: u32,
+) -> KResult<u64> {
+    if flags & !0xf != 0 {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let src = io_file(inp)?;
+    let dst = io_file(out)?;
+    let ipipe = crate::pipe::as_end(&*src.node);
+    let opipe = crate::pipe::as_end(&*dst.node);
+    if (ipipe.is_some() && offin != 0) || (opipe.is_some() && offout != 0) {
+        return Err(ESPIPE);
+    }
+    if !src.readable() || !dst.writable() {
+        return Err(EBADF);
+    }
+    let nb = flags & SPLICE_F_NONBLOCK != 0;
+    let r = match (ipipe, opipe) {
+        (Some(a), Some(b)) => {
+            let nonblock = nb || src.nonblock() || dst.nonblock();
+            splice_pipe_err(crate::pipe::transfer(a, b, len, nonblock, true))
+        }
+        (Some(a), None) => {
+            let mut off = splice_off(&dst, offout, true)?;
+            if dst.flags() & O_APPEND != 0 {
+                return Err(EINVAL);
+            }
+            if (len as i64) < 0 || off.is_some_and(|o| (o as i64).checked_add(len as i64).is_none())
+            {
+                return Err(EINVAL);
+            }
+            let data = a.take(len.min(crate::pipe::PIPE_BUF_SIZE), nb || src.nonblock())?;
+            let mut done = 0;
+            let mut err = None;
+            while done < data.len() {
+                let w = match off {
+                    Some(o) => dst
+                        .node
+                        .write_at(o + done as u64, &data[done..], dst.nonblock()),
+                    None => dst.write(&data[done..]),
+                };
+                match w {
+                    Ok(0) => break,
+                    Ok(n) => done += n,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if done < data.len() {
+                a.untake(&data[done..]);
+            }
+            if let Some(o) = off.as_mut() {
+                *o += done as u64;
+                if done > 0 {
+                    uaccess::write::<i64>(offout, *o as i64)?;
+                }
+            }
+            match err {
+                Some(e) if done == 0 => splice_pipe_err(Err(e)),
+                _ => Ok(done as u64),
+            }
+        }
+        (None, Some(b)) => {
+            let off = splice_off(&src, offin, false)?;
+            if src.node.kind() == Kind::Dir {
+                return Err(EINVAL);
+            }
+            if (len as i64) < 0 || off.is_some_and(|o| (o as i64).checked_add(len as i64).is_none())
+            {
+                return Err(EINVAL);
+            }
+            let space = match b.wait_space(nb || dst.nonblock()) {
+                Ok(n) => n,
+                Err(e) => return splice_pipe_err(Err(e)),
+            };
+            let mut buf = vec![0u8; len.min(space)];
+            let nonblock = nb || dst.nonblock() || src.nonblock();
+            let n = match off {
+                Some(o) => src.node.read_at(o, &mut buf, nonblock)?,
+                None if src.node.is_stream() => src.node.read_at(0, &mut buf, nonblock)?,
+                None => src.read(&mut buf)?,
+            };
+            if n > 0 {
+                splice_pipe_err(b.put(&buf[..n]).map(|_| n))?;
+            }
+            if let Some(o) = off {
+                uaccess::write::<i64>(offin, (o + n as u64) as i64)?;
+            }
+            Ok(n as u64)
+        }
+        (None, None) => Err(EINVAL),
+    };
+    if r.is_ok() {
+        io_event(&src, &r, crate::inotify::IN_ACCESS);
+        io_event(&dst, &r, crate::inotify::IN_MODIFY);
+    }
+    r
+}
+
+/// vmsplice: user memory to a pipe's write end, or a pipe's read end to user
+/// memory. Only SPLICE_F_NONBLOCK makes it nonblocking, not O_NONBLOCK.
+pub fn sys_vmsplice(fd: i32, iov: u64, cnt: u64, flags: u32) -> KResult<u64> {
+    if flags & !0xf != 0 {
+        return Err(EINVAL);
+    }
+    let f = io_file(fd)?;
+    let write = f.writable();
+    if !write && !f.readable() {
+        return Err(EBADF);
+    }
+    let segs = iovecs(iov, cnt)?;
+    if segs.iter().any(|&(_, l)| (l as i64) < 0) {
+        return Err(EINVAL);
+    }
+    let total = segs.iter().fold(0u64, |t, &(_, l)| t.saturating_add(l));
+    if total == 0 {
+        return Ok(0);
+    }
+    let end = crate::pipe::as_end(&*f.node).ok_or(EBADF)?;
+    let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+    if write {
+        let space = match end.wait_space(nonblock) {
+            Ok(n) => n,
+            Err(e) => return splice_pipe_err(Err(e)),
+        };
+        // Gather up to the free space, stopping at the first fault.
+        let mut data = Vec::new();
+        for (b, l) in segs {
+            let want = (l as usize).min(space - data.len());
+            match uaccess::read_vec(b, want) {
+                Ok(v) => data.extend(v),
+                Err(e) if data.is_empty() => return Err(e),
+                Err(_) => break,
+            }
+            if data.len() == space {
+                break;
+            }
+        }
+        splice_pipe_err(end.put(&data).map(|_| data.len()))
+    } else {
+        let data = end.take((total as usize).min(crate::pipe::PIPE_BUF_SIZE), nonblock)?;
+        let mut done = 0;
+        for (b, l) in segs {
+            if done == data.len() {
+                break;
+            }
+            let n = (l as usize).min(data.len() - done);
+            if let Err(e) = uaccess::write_bytes(b, &data[done..done + n]) {
+                // As Linux, a fault leaves the whole buffer in the pipe.
+                end.untake(&data);
+                return Err(e);
+            }
+            done += n;
+        }
+        Ok(done as u64)
+    }
 }
 
 pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
