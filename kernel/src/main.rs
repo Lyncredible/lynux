@@ -55,6 +55,7 @@ pub mod trap;
 pub mod tty;
 pub mod uaccess;
 pub mod userns;
+pub mod vdso;
 pub mod vt;
 
 /// Base of the direct map of physical memory.
@@ -232,8 +233,18 @@ pub fn return_to_user(tf: &mut arch::TrapFrame) {
         if task::need_resched() {
             task::schedule();
         }
+        if task::current()
+            .rseq_notify
+            .swap(false, core::sync::atomic::Ordering::AcqRel)
+        {
+            syscall::rseq::notify_resume(tf);
+        }
         task::signal::handle_signals(tf);
-        if !task::need_resched() {
+        if !task::need_resched()
+            && !task::current()
+                .rseq_notify
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
             break;
         }
     }
