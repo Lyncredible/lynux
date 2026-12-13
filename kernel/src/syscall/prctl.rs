@@ -351,8 +351,11 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             Ok(0)
         }
         30 => Ok(t.attrs.slack_ns.load(Relaxed)), // PR_GET_TIMERSLACK
-        // PR_TASK_PERF_EVENTS_DISABLE/ENABLE: perf events count anyway.
-        31 | 32 => Ok(0),
+        // PR_TASK_PERF_EVENTS_DISABLE/ENABLE: the events this task created.
+        31 | 32 => {
+            crate::perf::prctl_enable(op == 32);
+            Ok(0)
+        }
         33 => {
             // PR_MCE_KILL: CLEAR 0, SET 1 with LATE 0, EARLY 1, DEFAULT 2.
             zero(&[a4, a5])?;
