@@ -179,6 +179,12 @@ fn do_clone(
             me.process.oom_score_adj_min.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        {
+            let pk = *me.process.keys.lock();
+            let mut ck = p.keys.lock();
+            ck.session = pk.session;
+            ck.jit = pk.jit;
+        }
         p.personality.store(
             me.process.personality.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -189,13 +195,14 @@ fn do_clone(
         crate::tty::process_forked(&me.process, &p);
         p
     };
-    let (seccomp, io, mempolicy, rseq) = {
+    let (seccomp, io, mempolicy, rseq, arch) = {
         let i = me.inner.lock();
         (
             i.seccomp.clone(),
             i.io.clone(),
             i.mempolicy,
             if flags & CLONE_VM != 0 { None } else { i.rseq },
+            i.arch,
         )
     };
     let inner = TaskInner {
@@ -239,6 +246,8 @@ fn do_clone(
         restart: None,
         mempolicy,
         rseq,
+        thread_keyring: None,
+        arch,
     };
     let mut ctf = *tf;
     ctf.rax = 0;
@@ -275,6 +284,8 @@ fn do_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = write_u32_in(&mm, ctid, pidns.nr(tid));
     }
+    crate::perf::fork(current(), &child, flags & CLONE_THREAD != 0);
+    *child.landlock.lock() = current().landlock.lock().clone();
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
@@ -317,6 +328,11 @@ pub fn sys_execve(
         (r.node, r.path)
     };
     crate::fs::perm::may_exec(&*node)?;
+    crate::landlock::check_path(
+        &canon,
+        Some(&node),
+        crate::landlock::FS_EXECUTE | crate::landlock::FS_READ_FILE,
+    )?;
     let shown = if p.starts_with('/') || dirfd != AT_FDCWD {
         canon.clone()
     } else {
@@ -439,6 +455,11 @@ fn exec_commit(
         i.clear_child_tid = 0;
         i.robust_list = 0;
         i.rseq = None;
+        i.thread_keyring = None;
+        if i.arch.nocpuid {
+            crate::arch::set_cpuid_fault(false);
+        }
+        i.arch = Default::default();
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
@@ -453,6 +474,7 @@ fn exec_commit(
     crate::arch::msr::wrmsr(crate::arch::msr::KERNEL_GS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
+    crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
@@ -717,7 +739,8 @@ fn wait_common(
             let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
-            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
+            let ctr = crate::task::acct::reaped_counters(c);
+            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss, ctr);
         }
         if !nowait {
             // A traced thread's exit is only removed from the tracee list.

@@ -37,11 +37,20 @@ pub fn sys_setname(name: u64, len: u64, domain: bool) -> KResult<u64> {
     Ok(0)
 }
 
+/// Highest user address + 1 that FS/GS bases may take (TASK_SIZE_MAX).
+const TASK_SIZE_MAX: u64 = 0x7fff_ffff_f000;
+/// XSAVE features enabled only on request (AMX tile data).
+const XFEATURE_DYNAMIC: u64 = 1 << 18;
+/// Shadow-stack features (ARCH_SHSTK_SHSTK, ARCH_SHSTK_WRSS).
+const SHSTK_SHSTK: u64 = 1;
+const SHSTK_WRSS: u64 = 2;
+
 pub fn sys_arch_prctl(code: i32, addr: u64) -> KResult<u64> {
     let t = current();
     match code {
         // ARCH_SET_FS/GS null the selector so the base MSR rules
         // (do_arch_prctl_64).
+        0x1001 | 0x1002 if addr >= TASK_SIZE_MAX => Err(EPERM),
         0x1002 => {
             if addr >= crate::mm::paging::USER_TOP {
                 return Err(EPERM);
@@ -57,7 +66,11 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KResult<u64> {
             Ok(0)
         }
         // ARCH_GET_FS/GS read the live base (it may come from a descriptor).
-        0x1003 => uaccess::write(addr, msr::rdmsr(msr::FS_BASE)).map(|_| 0),
+        0x1003 => {
+            let v = msr::rdmsr(msr::FS_BASE);
+            uaccess::write(addr, v)?;
+            Ok(0)
+        }
         0x1001 => {
             if addr >= crate::mm::paging::USER_TOP {
                 return Err(EPERM);
@@ -72,10 +85,76 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KResult<u64> {
             crate::sync::irq_restore(irq);
             Ok(0)
         }
-        0x1004 => uaccess::write(addr, msr::rdmsr(msr::KERNEL_GS_BASE)).map(|_| 0),
-        0x3001 => Err(EINVAL), // ARCH_CET_STATUS
+        0x1004 => {
+            let v = msr::rdmsr(msr::KERNEL_GS_BASE);
+            uaccess::write(addr, v)?;
+            Ok(0)
+        }
+        // ARCH_GET_CPUID / ARCH_SET_CPUID
+        0x1011 => Ok(!t.inner.lock().arch.nocpuid as u64),
+        0x1012 => {
+            if !crate::arch::CPUID_FAULT.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(ENODEV);
+            }
+            let off = addr == 0;
+            t.inner.lock().arch.nocpuid = off;
+            crate::arch::set_cpuid_fault(off);
+            Ok(0)
+        }
+        // ARCH_GET_XCOMP_SUPP, ARCH_GET_XCOMP_PERM, ARCH_GET_XCOMP_GUEST_PERM:
+        // the XCR0 features (no dynamic ones are offered, so none to permit).
+        0x1021 | 0x1022 | 0x1024 => {
+            let supp = crate::task::switch::xcr0() | 3;
+            let v = if code == 0x1021 {
+                supp
+            } else {
+                supp & !XFEATURE_DYNAMIC
+            };
+            uaccess::write(addr, v)?;
+            Ok(0)
+        }
+        // ARCH_REQ_XCOMP_PERM / ARCH_REQ_XCOMP_GUEST_PERM: only dynamic
+        // features need permission, and none are supported.
+        0x1023 | 0x1025 => {
+            if addr > 20 {
+                Err(EINVAL)
+            } else {
+                Err(EOPNOTSUPP)
+            }
+        }
+        // ARCH_MAP_VDSO_X32 (no x32); _32/_64: the vDSO is already mapped.
+        0x2001 => Err(EINVAL),
+        0x2002 | 0x2003 => Err(EEXIST),
+        0x5001..=0x5005 => shstk_prctl(code, addr),
         _ => Err(EINVAL),
     }
+}
+
+/// Shadow stacks are not supported (no user CET): status 0, lock records
+/// features, enabling needs hardware. Order of checks as Linux's shstk_prctl.
+fn shstk_prctl(code: i32, features: u64) -> KResult<u64> {
+    let t = current();
+    match code {
+        0x5005 => {
+            uaccess::write(features, 0u64)?;
+            return Ok(0);
+        }
+        0x5003 => {
+            t.inner.lock().arch.shstk_locked |= features;
+            return Ok(0);
+        }
+        _ => {}
+    }
+    if features & t.inner.lock().arch.shstk_locked != 0 {
+        return Err(EPERM);
+    }
+    if features.count_ones() > 1 {
+        return Err(EINVAL);
+    }
+    if features & (SHSTK_SHSTK | SHSTK_WRSS) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    Err(EINVAL)
 }
 
 pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
@@ -106,12 +185,17 @@ pub fn sys_getrusage(who: i32, buf: u64) -> KResult<u64> {
     let t = current();
     let p = &t.process;
     let b = match who {
-        0 => acct::rusage(acct::process_times(p), acct::note_rss(p, &t.mm())),
+        0 => acct::rusage(
+            acct::process_times(p),
+            acct::note_rss(p, &t.mm()),
+            acct::process_counters(p),
+        ),
         -1 => acct::rusage(
             p.child_times.get(),
             p.cmaxrss_kb.load(core::sync::atomic::Ordering::Relaxed),
+            p.child_ctr.get(),
         ),
-        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm())),
+        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm()), t.ctr.get()),
         _ => return Err(EINVAL),
     };
     uaccess::write_bytes(buf, &b)?;
@@ -305,7 +389,12 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
     let t = current();
     let p = &t.process;
     match op {
-        7 => Ok(p.cred.lock().keepcaps as u64),  // PR_GET_KEEPCAPS
+        7 => Ok(p.cred.lock().keepcaps as u64), // PR_GET_KEEPCAPS
+        // PR_TASK_PERF_EVENTS_DISABLE / _ENABLE
+        31 | 32 => {
+            crate::perf::prctl_enable(op == 32);
+            Ok(0)
+        }
         21 => Ok(crate::seccomp::mode() as u64), // PR_GET_SECCOMP
         22 => match a2 {
             // PR_SET_SECCOMP

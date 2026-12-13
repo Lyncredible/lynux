@@ -22,6 +22,11 @@ pub struct CpuSched {
     pub requeue: bool,
 }
 
+pub const EV_MINFLT: usize = 0;
+pub const EV_MAJFLT: usize = 1;
+pub const EV_CSW: usize = 2;
+pub const EV_MIGRATIONS: usize = 3;
+
 #[repr(C)]
 pub struct PerCpu {
     /// Scratch for the user rsp at syscall entry (`%gs:0`).
@@ -40,6 +45,8 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
     pub stat: [AtomicU64; 3],
+    /// Software event counts on this CPU (perf CPU-wide events): EV_*.
+    pub ev: [AtomicU64; 4],
     /// TLB shootdown: requests posted and handled (generations).
     pub tlb_req: AtomicU64,
     pub tlb_done: AtomicU64,
@@ -70,6 +77,7 @@ impl PerCpu {
             idle_now: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             stat: [const { AtomicU64::new(0) }; 3],
+            ev: [const { AtomicU64::new(0) }; 4],
             tlb_req: AtomicU64::new(0),
             tlb_done: AtomicU64::new(0),
             current: Cell::new(core::ptr::null()),

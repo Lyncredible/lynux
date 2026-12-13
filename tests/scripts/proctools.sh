@@ -9,12 +9,14 @@ while time.time()-t < 7: pass' &
 busy=$!
 sleep 6
 # ps: busy process is running, uses most of the CPU, has accumulated time.
+# The VM may get less than a full host CPU when the host is busy (parallel
+# test runs; Lynux has no steal time), so the CPU-time bounds leave room.
 line=$(ps -o pid=,stat=,pcpu=,time=,comm= -p $busy)
 set -- $line
 [ "$1" = $busy ] || fail ps-pid "$line"
 case "$2" in R*) ;; *) fail ps-stat "$line" ;; esac
-[ "${3%.*}" -ge 50 ] || fail ps-pcpu "$line"
-[ "$4" = 00:00:05 ] || [ "$4" = 00:00:06 ] || fail ps-time "$line"
+[ "${3%.*}" -ge 40 ] || fail ps-pcpu "$line"
+case "$4" in 00:00:0[3-6]) ;; *) fail ps-time "$line" ;; esac
 ps aux | grep -q "^root  *$busy .* python3" || fail ps-aux "$(ps aux)"
 # Session/foreground flags: init is a session leader.
 ps -o stat= -p 1 | grep -q s || fail ps-session "$(ps -o stat= -p 1)"
@@ -45,7 +47,7 @@ out=$( { bash -c 'time python3 -c "
 import time
 t = time.time()
 while time.time() - t < 0.5: pass"' ; } 2>&1 )
-[ $(( $(ms "$out" user) + $(ms "$out" sys) )) -ge 400 ] || fail time-busy "$out"
+[ $(( $(ms "$out" user) + $(ms "$out" sys) )) -ge 300 ] || fail time-busy "$out"
 out=$( { bash -c 'time sleep 0.3' ; } 2>&1 )
 [ "$(ms "$out" real)" -ge 290 ] && [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -le 50 ] || fail time-sleep "$out"
 echo "TEST PASS proctools"

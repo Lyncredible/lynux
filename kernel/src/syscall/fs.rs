@@ -230,6 +230,7 @@ fn open_node_r(
                 }
                 perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
                 deny_ro(&dpath)?;
+                crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_REG)?;
                 let n = dir.create(&name, Kind::File, mode & !umask, 0)?;
                 perm::init_owner(&*dir, &*n);
                 created = true;
@@ -270,7 +271,14 @@ fn open_node_r(
             deny_ro(&r.path)?;
         }
     }
+    if flags & O_PATH == 0 {
+        let acc = flags & O_ACCMODE;
+        crate::landlock::check_open(&r.path, &r.node, acc != O_WRONLY, acc != O_RDONLY)?;
+    }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
+        if !created {
+            crate::landlock::check_path(&r.path, Some(&r.node), crate::landlock::FS_TRUNCATE)?;
+        }
         r.node.truncate(0)?;
         crate::inotify::entry_event(
             r.parent.as_deref(),
@@ -279,6 +287,11 @@ fn open_node_r(
             crate::inotify::IN_MODIFY,
         );
     }
+    let denied = if flags & O_PATH == 0 {
+        crate::landlock::file_denied(&r.path, &r.node)
+    } else {
+        0
+    };
     let node = if flags & O_PATH != 0 {
         r.node
     } else {
@@ -287,6 +300,8 @@ fn open_node_r(
     let d = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
     let f = File::new(node, flags, r.path);
     *f.dentry.lock() = d;
+    f.landlock_denied
+        .store(denied, core::sync::atomic::Ordering::Relaxed);
     Ok(f)
 }
 
@@ -909,10 +924,11 @@ pub fn sys_chroot(p: u64) -> KResult<u64> {
 
 pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
     let s = user_path(p)?;
-    let (dir, _, name) = lookup_parent_at(dirfd, &s)?;
+    let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     if name == "." || name == ".." || dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
+    crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_DIR)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let umask = current().fs().lock().umask;
     let n = dir.create(&name, Kind::Dir, mode & !umask & 0o7777, 0)?;
@@ -923,13 +939,14 @@ pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
 
 pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
     let s = user_path(p)?;
-    let (dir, _, name) = lookup_parent_at(dirfd, &s)?;
+    let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     let umask = current().fs().lock().umask;
     let kind = if mode & S_IFMT == 0 {
         Kind::File
     } else {
         Kind::from_mode(mode)
     };
+    crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::make_right(kind))?;
     // Device nodes need privilege (CAP_MKNOD).
     if matches!(kind, Kind::CharDev | Kind::BlockDev)
         && !crate::task::cred::capable(crate::task::cred::CAP_MKNOD)
@@ -945,12 +962,14 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
 
 pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
     let s = user_path(p)?;
-    let (dir, _, name) = lookup_parent_at(dirfd, &s)?;
+    let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     if name == "." {
         return Err(EINVAL);
     }
     let child = dir.lookup(&name).ok();
     if let Some(c) = &child {
+        let right = crate::landlock::remove_right(c.kind());
+        crate::landlock::check_path(&dpath, Some(&dir), right)?;
         perm::may_delete(&*dir, &**c)?;
     }
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
@@ -964,8 +983,8 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
 
 pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64> {
     let (os, ns) = (user_path(op)?, user_path(np)?);
-    let (odir, _, oname) = lookup_parent_at(od, &os)?;
-    let (ndir, _, nname) = lookup_parent_at(nd, &ns)?;
+    let (odir, opath, oname) = lookup_parent_at(od, &os)?;
+    let (ndir, npath, nname) = lookup_parent_at(nd, &ns)?;
     if oname == "." || oname == ".." || nname == "." || nname == ".." {
         return Err(EBUSY);
     }
@@ -974,6 +993,15 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     }
     let node = odir.lookup(&oname)?;
     let target = ndir.lookup(&nname).ok();
+    if flags & 2 != 0 {
+        // RENAME_EXCHANGE: each entry moves to the other directory.
+        let t = target.as_ref().ok_or(ENOENT)?;
+        crate::landlock::check_reparent(&opath, &npath, node.kind(), true, None)?;
+        crate::landlock::check_reparent(&npath, &opath, t.kind(), true, None)?;
+    } else {
+        let replaced = target.as_ref().map(|t| t.kind());
+        crate::landlock::check_reparent(&opath, &npath, node.kind(), true, replaced)?;
+    }
     perm::may_delete(&*odir, &*node)?;
     match &target {
         Some(t) => perm::may_delete(&*ndir, &**t)?,
@@ -1007,7 +1035,7 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
 }
 
 pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64> {
-    let target = lookup_flags(
+    let (target, via) = lookup_flags_path(
         od,
         op,
         if flags & AT_SYMLINK_FOLLOW != 0 {
@@ -1017,11 +1045,21 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         },
     )?;
     let ns = user_path(np)?;
-    let (dir, _, name) = lookup_parent_at(nd, &ns)?;
+    let (dir, dpath, name) = lookup_parent_at(nd, &ns)?;
     if dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
     perm::may_link(&*target)?;
+    let src = match &via {
+        Via::Entry(r) => r.path.clone(),
+        Via::Fd(f) => f.path.clone(),
+        Via::Cwd => current().fs().lock().cwd.path.clone(),
+    };
+    let src_dir = match src.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((d, _)) => d,
+    };
+    crate::landlock::check_reparent(src_dir, &dpath, target.kind(), false, None)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);
@@ -1032,10 +1070,11 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
 pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> KResult<u64> {
     let t = user_path(target)?;
     let ns = user_path(np)?;
-    let (dir, _, name) = lookup_parent_at(nd, &ns)?;
+    let (dir, dpath, name) = lookup_parent_at(nd, &ns)?;
     if dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
+    crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SYM)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let n = dir.symlink(&name, &t)?;
     perm::init_owner(&*dir, &*n);
@@ -1154,6 +1193,7 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
         deny_ro(&r.path)?;
     }
     perm::check(&*r.node, MAY_WRITE)?;
+    crate::landlock::check_path(&r.path, Some(&r.node), crate::landlock::FS_TRUNCATE)?;
     r.node.truncate(len as u64)?;
     crate::inotify::entry_event(
         r.parent.as_deref(),
@@ -1171,6 +1211,13 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     let f = file(fd)?;
     if !f.writable() {
         return Err(EINVAL);
+    }
+    if f.landlock_denied
+        .load(core::sync::atomic::Ordering::Relaxed)
+        & crate::landlock::FS_TRUNCATE
+        != 0
+    {
+        return Err(EACCES);
     }
     f.node.truncate(len as u64)?;
     crate::inotify::file_event(&f, crate::inotify::IN_MODIFY);
@@ -1468,7 +1515,32 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             Some(s) => crate::net::iface::ioctl(&s.netns(), cmd, arg),
             None => f.node.ioctl(cmd, arg),
         },
-        _ => f.node.ioctl(cmd, arg),
+        _ => {
+            // Landlock: device ioctls need IOCTL_DEV when the file was opened
+            // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ and the
+            // clone/dedupe ioctls are always allowed).
+            if matches!(f.node.kind(), Kind::CharDev | Kind::BlockDev)
+                && f.landlock_denied
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    & crate::landlock::FS_IOCTL_DEV
+                    != 0
+                && !matches!(
+                    cmd,
+                    0x5452
+                        | 0x5460
+                        | 0xc0045877
+                        | 0xc0045878
+                        | 0xc020660b
+                        | 0x2
+                        | 0x40049409
+                        | 0x4020940d
+                        | 0xc0189436
+                )
+            {
+                return Err(EACCES);
+            }
+            f.node.ioctl(cmd, arg)
+        }
     }
 }
 
