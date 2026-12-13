@@ -91,12 +91,17 @@ pub fn sys_getrusage(who: i32, buf: u64) -> KResult<u64> {
     let t = current();
     let p = &t.process;
     let b = match who {
-        0 => acct::rusage(acct::process_times(p), acct::note_rss(p, &t.mm())),
+        0 => acct::rusage(
+            acct::process_times(p),
+            acct::note_rss(p, &t.mm()),
+            acct::process_counters(p),
+        ),
         -1 => acct::rusage(
             p.child_times.get(),
             p.cmaxrss_kb.load(core::sync::atomic::Ordering::Relaxed),
+            p.child_ctr.get(),
         ),
-        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm())),
+        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm()), t.ctr.get()),
         _ => return Err(EINVAL),
     };
     uaccess::write_bytes(buf, &b)?;
