@@ -8,6 +8,7 @@ pub mod mount;
 pub mod mountapi;
 pub mod net;
 pub mod proc;
+pub mod rseq;
 pub mod sig;
 pub mod time;
 pub mod xattr;
@@ -440,9 +441,19 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         316 => sys_renameat2(i(a[0]), a[1], i(a[2]), a[3], a[4] as u32),
         318 => misc::sys_getrandom(a[0], a[1], a[2] as u32),
         319 => sys_memfd_create(a[0], a[1] as u32),
+        153 => misc::sys_vhangup(),
         155 => mount::sys_pivot_root(a[0], a[1]),
         159 => time::sys_adjtimex(a[0]),
+        163 => misc::sys_acct(a[0]),
         164 => time::sys_settimeofday(a[0], a[1]),
+        167 => misc::sys_swapon(a[0], a[1] as u32),
+        168 => misc::sys_swapoff(a[0]),
+        175 => misc::sys_init_module(a[0], a[1], a[2]),
+        176 => misc::sys_delete_module(a[0], a[1] as u32),
+        246 => misc::sys_kexec_load(a[0], a[1], a[2], a[3]),
+        304 => misc::sys_open_by_handle_at(i(a[0]), a[1], a[2] as u32),
+        313 => misc::sys_finit_module(i(a[0]), a[1], a[2] as u32),
+        320 => misc::sys_kexec_file_load(i(a[0]), a[4]),
         227 => time::sys_clock_settime(i(a[0]), a[1]),
         305 => time::sys_clock_adjtime(i(a[0]), a[1]),
         240 => crate::mqueue::sys_mq_open(a[0], a[1] as u32, a[2] as u32, a[3]),
@@ -461,7 +472,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         442 => mountapi::sys_mount_setattr(a[0] as i32, a[1], a[2] as u32, a[3], a[4] as usize),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
-        334 => Err(ENOSYS),       // rseq: glibc copes
+        334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),

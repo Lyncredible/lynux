@@ -8,7 +8,7 @@
 - [x] `[vdso]` (`AT_SYSINFO_EHDR`, `linux-vdso.so.1` exporting
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu`, `__vdso_clock_getres`); `[vvar]`/`[vsyscall]` not yet mapped.
-- [ ] /proc/pid/smaps, smaps_rollup, numa_maps.
+- [x] /proc/pid/smaps, smaps_rollup, numa_maps.
 - [ ] Paths of renamed files (Lynux keeps the path at open).
 
 Compare `tools/linux-ref.sh build/user/bin/procmaps build/rootfs-base.cpio`

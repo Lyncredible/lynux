@@ -202,6 +202,8 @@ const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_HWCAP2: u64 = 26;
+const AT_RSEQ_FEATURE_SIZE: u64 = 27;
+const AT_RSEQ_ALIGN: u64 = 28;
 const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
 const AT_MINSIGSTKSZ: u64 = 51;
@@ -319,6 +321,8 @@ pub fn load(
         (AT_RANDOM, str_base + rand_off),
         (AT_HWCAP, cpuid_edx1()),
         (AT_HWCAP2, 0),
+        (AT_RSEQ_FEATURE_SIZE, 28),
+        (AT_RSEQ_ALIGN, 32),
         (AT_CLKTCK, 100),
         (AT_PLATFORM, str_base + plat_off),
         (AT_EXECFN, str_base + execfn_off),
