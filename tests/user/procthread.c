@@ -52,10 +52,15 @@ static long long stat_field(const char *st, int n) {
 
 static pid_t tid2;
 static volatile int go;
+static int gofd[2];
+
 static void *th(void *a) {
     (void)a;
     tid2 = syscall(SYS_gettid);
-    while (!go) usleep(1000);
+    char x;
+    // Blocked (state S) until main is done sampling the thread.
+    while (read(gofd[0], &x, 1) != 1) {
+    }
     pid_t c = fork();
     if (!c) {
         pause();
@@ -72,6 +77,7 @@ int main(void) {
     umask(027);
     pid_t child = 0;
     pthread_t t;
+    if (pipe(gofd)) return 1;
     pthread_create(&t, 0, th, &child);
     while (!tid2) usleep(1000);
     pid_t me = getpid();
@@ -145,6 +151,9 @@ int main(void) {
     char *mc = slurp(p);
     printf("getname %s; main comm == program name: %d\n", nm,
            !strncmp(mc, program_invocation_short_name, strlen(mc) - 1));
+    // The worker may not have blocked yet: wait until it sleeps.
+    sprintf(p, "/proc/self/task/%d/stat", tid2);
+    for (int i = 0; i < 200 && *(strrchr(slurp(p), ')') + 2) != 'S'; i++) usleep(5000);
     sprintf(p, "/proc/self/task/%d/status", tid2);
     st = slurp(p);
     printf("thread status: Name %s State %s Pid == tid %d NSpid == tid %d Tgid == pid %d\n", line(st, "Name:\t", v),
@@ -192,6 +201,7 @@ int main(void) {
 
     // children: per creating thread.
     go = 1;
+    if (write(gofd[1], "x", 1) != 1) return 1;
     while (go != 2) usleep(1000);
     sprintf(p, "/proc/self/task/%d/children", tid2);
     printf("thread children has child: %d; ", atoi(slurp(p)) == child);
