@@ -928,8 +928,8 @@ pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
     if name == "." || name == ".." || dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_DIR)?;
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let umask = current().fs().lock().umask;
     let n = dir.create(&name, Kind::Dir, mode & !umask & 0o7777, 0)?;
     perm::init_owner(&*dir, &*n);
@@ -946,6 +946,7 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
     } else {
         Kind::from_mode(mode)
     };
+    crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::make_right(kind))?;
     // Device nodes need privilege (CAP_MKNOD).
     if matches!(kind, Kind::CharDev | Kind::BlockDev)
         && !crate::task::cred::capable(crate::task::cred::CAP_MKNOD)
@@ -953,7 +954,6 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
         return Err(EPERM);
     }
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
-    crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::make_right(kind))?;
     let n = dir.create(&name, kind, mode & !umask & 0o7777, dev)?;
     perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
@@ -968,9 +968,9 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
     }
     let child = dir.lookup(&name).ok();
     if let Some(c) = &child {
-        perm::may_delete(&*dir, &**c)?;
         let right = crate::landlock::remove_right(c.kind());
         crate::landlock::check_path(&dpath, Some(&dir), right)?;
+        perm::may_delete(&*dir, &**c)?;
     }
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     if let Some(c) = child {
@@ -993,15 +993,6 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     }
     let node = odir.lookup(&oname)?;
     let target = ndir.lookup(&nname).ok();
-    perm::may_delete(&*odir, &*node)?;
-    match &target {
-        Some(t) => perm::may_delete(&*ndir, &**t)?,
-        None => perm::check(&*ndir, MAY_WRITE | MAY_EXEC)?,
-    }
-    // Moving a directory to a new parent rewrites its "..".
-    if node.kind() == Kind::Dir && !same_node(&odir, &ndir) {
-        perm::check(&*node, MAY_WRITE)?;
-    }
     if flags & 2 != 0 {
         // RENAME_EXCHANGE: each entry moves to the other directory.
         let t = target.as_ref().ok_or(ENOENT)?;
@@ -1010,6 +1001,15 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     } else {
         let replaced = target.as_ref().map(|t| t.kind());
         crate::landlock::check_reparent(&opath, &npath, node.kind(), true, replaced)?;
+    }
+    perm::may_delete(&*odir, &*node)?;
+    match &target {
+        Some(t) => perm::may_delete(&*ndir, &**t)?,
+        None => perm::check(&*ndir, MAY_WRITE | MAY_EXEC)?,
+    }
+    // Moving a directory to a new parent rewrites its "..".
+    if node.kind() == Kind::Dir && !same_node(&odir, &ndir) {
+        perm::check(&*node, MAY_WRITE)?;
     }
     odir.rename(&oname, &ndir, &nname)?;
     // Both names already refer to the same inode: a successful no-op, with
@@ -1050,7 +1050,6 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         return Err(EEXIST);
     }
     perm::may_link(&*target)?;
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let src = match &via {
         Via::Entry(r) => r.path.clone(),
         Via::Fd(f) => f.path.clone(),
@@ -1061,6 +1060,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         Some((d, _)) => d,
     };
     crate::landlock::check_reparent(src_dir, &dpath, target.kind(), false, None)?;
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);
     crate::inotify::dir_event(&*dir, &name, Some(&*target), crate::inotify::IN_CREATE, 0);
@@ -1074,8 +1074,8 @@ pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> KResult<u64> {
     if dir.lookup(&name).is_ok() {
         return Err(EEXIST);
     }
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SYM)?;
+    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let n = dir.symlink(&name, &t)?;
     perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);
