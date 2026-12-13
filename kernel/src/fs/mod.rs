@@ -137,6 +137,9 @@ pub struct DirEntry {
     pub name: String,
     pub ino: u64,
     pub kind: Kind,
+    /// Position in the directory's own order (getdents lists by cookie,
+    /// then name); 0 everywhere: by name.
+    pub cookie: u64,
 }
 
 pub const XATTR_CREATE: u32 = 1;

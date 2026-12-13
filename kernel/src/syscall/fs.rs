@@ -905,18 +905,19 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     }
     let mut pos = f.pos.lock();
     let mut cursor = f.dir_cursor.lock();
-    let mut entries: Vec<(String, u64, u8)> = Vec::new();
+    let mut entries: Vec<(String, u64, u8, u64)> = Vec::new();
     if *pos == 0 {
-        entries.push((".".into(), node.stat().ino, 4));
+        entries.push((".".into(), node.stat().ino, 4, 0));
     }
     if *pos <= 1 {
         let parent = node.lookup("..").map(|n| n.stat().ino).unwrap_or(1);
-        entries.push(("..".into(), parent, 4));
+        entries.push(("..".into(), parent, 4, 0));
     }
-    // The cursor is the last name returned: entries must be visited in name order.
+    // The cursor is the last (cookie, name) returned: entries are visited
+    // in that order (the filesystem's own, else by name).
     let mut list = node.readdir()?;
     list.retain(|e| e.name != "." && e.name != "..");
-    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list.sort_by(|a, b| (a.cookie, &a.name).cmp(&(b.cookie, &b.name)));
     // Explicit seeks clear the name cursor. Resume at the requested
     // cookie, counting the two synthetic dot entries.
     let skip = if cursor.is_none() {
@@ -927,15 +928,15 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     for e in list.into_iter().skip(skip) {
         if cursor
             .as_ref()
-            .is_some_and(|c| e.name.as_str() <= c.as_str())
+            .is_some_and(|(ck, cn)| (e.cookie, e.name.as_str()) <= (*ck, cn.as_str()))
         {
             continue;
         }
-        entries.push((e.name, e.ino, e.kind.dtype()));
+        entries.push((e.name, e.ino, e.kind.dtype(), e.cookie));
     }
     let mut written = 0usize;
     let mut record = Vec::new();
-    for (name, ino, ty) in entries {
+    for (name, ino, ty, cookie) in entries {
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
         if written + reclen > len as usize {
             if written == 0 {
@@ -966,7 +967,7 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
         written += reclen;
         *pos += 1;
         if *pos > 2 {
-            *cursor = Some(name);
+            *cursor = Some((cookie, name));
         }
     }
     Ok(written as u64)
