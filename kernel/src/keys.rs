@@ -248,26 +248,35 @@ impl KeyStore {
             return Err(ENOTDIR);
         }
         let mut subrings = Vec::new();
+        let mut stale_err = None;
         for &c in &r.children {
             let Some(k) = self.keys.get(&c) else {
                 continue;
             };
-            if k.check_valid().is_err() {
+            if k.invalidated {
                 continue;
             }
             if k.ty == ty && k.desc == desc {
-                return Ok(k.serial);
+                match k.check_valid() {
+                    Ok(()) => return Ok(k.serial),
+                    Err(e) => {
+                        stale_err = Some(e);
+                        continue;
+                    }
+                }
             }
-            if k.ty == KeyType::Keyring {
+            if k.ty == KeyType::Keyring && k.check_valid().is_ok() {
                 subrings.push(c);
             }
         }
         for sr in subrings {
-            if let Ok(found) = self.search_ring(sr, ty, desc, depth + 1) {
-                return Ok(found);
+            match self.search_ring(sr, ty, desc, depth + 1) {
+                Ok(found) => return Ok(found),
+                Err(e) if e != ENOKEY => stale_err = Some(e),
+                Err(_) => {}
             }
         }
-        Err(ENOKEY)
+        Err(stale_err.unwrap_or(ENOKEY))
     }
 }
 

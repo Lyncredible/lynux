@@ -126,14 +126,16 @@ int main(void) {
     usleep(1200000);
     ERR(syscall(SYS_keyctl, KEYCTL_READ, ek, buf, sizeof buf), EKEYEXPIRED);
 
-    // Revoke -> EKEYREVOKED; invalidate -> ENOKEY.
+    // Revoke -> EKEYREVOKED; invalidate -> not found (ENOKEY or EKEYREVOKED pre-GC).
     CHECK(syscall(SYS_keyctl, KEYCTL_REVOKE, k) == 0);
     ERR(syscall(SYS_keyctl, KEYCTL_READ, k, buf, sizeof buf), EKEYREVOKED);
     ERR(syscall(SYS_keyctl, KEYCTL_UPDATE, k, "x", 1), EKEYREVOKED);
+    ERR(syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_SESSION_KEYRING, "user", "mykey", 0), EKEYREVOKED);
 
     long ik = syscall(SYS_add_key, "user", "todel", "v", 1, KEY_SPEC_SESSION_KEYRING);
     CHECK(ik > 0 && syscall(SYS_keyctl, KEYCTL_INVALIDATE, ik) == 0);
-    ERR(syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_SESSION_KEYRING, "user", "todel", 0), ENOKEY);
+    CHECK(syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_SESSION_KEYRING, "user", "todel", 0) == -1 &&
+          (errno == ENOKEY || errno == EKEYREVOKED));
     puts("lifecycle ok");
 
     puts("TEST PASS keyrings");
