@@ -452,16 +452,18 @@ impl SocketOps for UnixSocket {
                     if backlog.len() >= *max {
                         return if nonblock { Some(Err(EAGAIN)) } else { None };
                     }
-                    // Server-side endpoint, handed out by accept().
+                    // Server-side endpoint, handed out by accept(): connected
+                    // before it is queued, so accept() never sees it
+                    // half set up (SO_PEERCRED would fail).
                     let s = UnixSocket::new_in(self.ty, self.net.clone());
                     s.inner.lock().name = dname.clone();
-                    backlog.push_back(s.clone());
-                    drop(di);
-                    dst.rx.ready();
                     Self::connect_to(&me, &s, my_cred(), lcred);
                     if let Conn::Connected { peer_name, .. } = &mut me.inner.lock().conn {
                         *peer_name = dname;
                     }
+                    backlog.push_back(s);
+                    drop(di);
+                    dst.rx.ready();
                     Some(Ok(()))
                 }
                 _ => Some(Err(ECONNREFUSED)),
