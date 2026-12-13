@@ -738,8 +738,14 @@ fn pid_maps(t: &task::Task) -> String {
     for v in m.vmas.values() {
         let p = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
         let st = v.file.as_ref().map(|f| f.stat());
-        s += &format!(
-            "{:012x}-{:012x} {}{}{}{} {:08x} 00:{:02x} {} {}\n",
+        // st_dev to the kernel's major:minor.
+        let dev = st.map_or(0, |s| s.dev);
+        let (major, minor) = (
+            (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
+            dev & 0xff | (dev >> 12) & !0xff,
+        );
+        let line = format!(
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
             v.start,
             v.end,
             p(1, 'r'),
@@ -750,11 +756,29 @@ fn pid_maps(t: &task::Task) -> String {
             } else {
                 'p'
             },
-            v.offset,
-            st.map(|s| s.dev).unwrap_or(0),
-            st.map(|s| s.ino).unwrap_or(0),
-            v.name
+            if v.file.is_some() { v.offset } else { 0 },
+            major,
+            minor,
+            st.map_or(0, |s| s.ino),
         );
+        s += &line;
+        // Shared anonymous memory is an unlinked /dev/zero file.
+        let mut name = match (&v.file, v.name.is_empty()) {
+            (Some(_), true) => "/dev/zero".into(),
+            _ => v.name.replace('\n', "\\012"),
+        };
+        if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") {
+            name += " (deleted)";
+        }
+        if !name.is_empty() {
+            // Names start at column 73 (Linux seq_pad).
+            s.extend(core::iter::repeat_n(
+                ' ',
+                72usize.saturating_sub(line.len()) + 1,
+            ));
+            s += &name;
+        }
+        s.push('\n');
     }
     s
 }

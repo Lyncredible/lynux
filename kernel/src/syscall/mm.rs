@@ -49,18 +49,87 @@ pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let mm = current().mm();
-    mm.inner.lock().unmap(addr, addr + page_up(len));
+    let mut m = mm.inner.lock();
+    let end = addr.saturating_add(page_up(len));
+    if m.sealed(addr, end) {
+        return Err(EPERM);
+    }
+    m.unmap(addr, end);
     Ok(0)
 }
 
 pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KResult<u64> {
-    if addr & (PAGE - 1) != 0 {
+    sys_pkey_mprotect(addr, len, prot, -1)
+}
+
+const PROT_SEM: u32 = 8;
+const PROT_GROWSDOWN: u32 = 0x0100_0000;
+const PROT_GROWSUP: u32 = 0x0200_0000;
+
+/// mprotect(2) with a protection key (Linux do_mprotect_pkey). There are
+/// no keys (no PKU): only -1 is accepted.
+pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u64> {
+    let grows = prot & (PROT_GROWSDOWN | PROT_GROWSUP);
+    let prot = prot & !grows;
+    if grows == PROT_GROWSDOWN | PROT_GROWSUP || addr & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let end = len
+        .checked_add(PAGE - 1)
+        .map(|l| l & !(PAGE - 1))
+        .and_then(|l| addr.checked_add(l))
+        .filter(|&e| e > addr)
+        .ok_or(ENOMEM)?;
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_SEM) != 0 || pkey != -1 {
         return Err(EINVAL);
     }
     let mm = current().mm();
-    mm.inner
-        .lock()
-        .mprotect(addr, addr + page_up(len), prot & 7)?;
+    let mut m = mm.inner.lock();
+    let mut start = addr;
+    if grows != 0 {
+        let v = m.find(addr).ok_or(ENOMEM)?;
+        if grows == PROT_GROWSUP || v.flags & MAP_GROWSDOWN == 0 {
+            return Err(EINVAL);
+        }
+        start = v.start;
+    }
+    let (stop, res) = m.mprotect_extent(start, end);
+    if stop > start {
+        m.mprotect(start, stop, prot & 7)?;
+    }
+    res.map(|_| 0)
+}
+
+/// pkey_alloc(2) without PKU: no keys to give.
+pub fn sys_pkey_alloc(flags: u64, rights: u64) -> KResult<u64> {
+    if flags != 0 || rights & !3 != 0 {
+        return Err(EINVAL);
+    }
+    Err(ENOSPC)
+}
+
+pub fn sys_pkey_free(_pkey: i32) -> KResult<u64> {
+    Err(EINVAL)
+}
+
+/// mseal(2): seal the mappings in [addr, addr + len).
+pub fn sys_mseal(addr: u64, len: u64, flags: u64) -> KResult<u64> {
+    if flags != 0 || addr & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    let end = len
+        .checked_add(PAGE - 1)
+        .map(|l| l & !(PAGE - 1))
+        .and_then(|l| addr.checked_add(l))
+        .ok_or(EINVAL)?;
+    if end == addr {
+        return Ok(0);
+    }
+    let mm = current().mm();
+    mm.inner.lock().seal(addr, end)?;
     Ok(0)
 }
 
@@ -82,6 +151,11 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     let (old_len, new_len) = (page_up(old_len), page_up(new_len));
     let mm = current().mm();
     let mut m = mm.inner.lock();
+    if m.sealed(old, old.saturating_add(old_len))
+        || flags & MREMAP_FIXED != 0 && m.sealed(new_addr, new_addr.saturating_add(new_len))
+    {
+        return Err(EPERM);
+    }
     let v = m.find(old).ok_or(EFAULT)?.clone();
     if new_len <= old_len && flags & MREMAP_FIXED == 0 {
         m.unmap(old + new_len, old + old_len);
@@ -141,6 +215,21 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
     const MADV_DONTNEED: u32 = 4;
     const MADV_FREE: u32 = 8;
+    // Advice that discards data may not touch sealed read-only private
+    // anonymous memory.
+    if [4, 8, 9, 10, 18, 24, 102].contains(&advice) {
+        let mm = current().mm();
+        let m = mm.inner.lock();
+        let end = addr.saturating_add(page_up(len));
+        let first = m.find(addr).map_or(addr, |v| v.start);
+        let ro_anon = |v: &Vma| v.file.is_none() && !v.shared() && v.prot & PROT_WRITE == 0;
+        if m.vmas
+            .range(first..end)
+            .any(|(_, v)| v.sealed && ro_anon(v))
+        {
+            return Err(EPERM);
+        }
+    }
     if advice == MADV_DONTNEED || advice == MADV_FREE {
         let mm = current().mm();
         let mut m = mm.inner.lock();
