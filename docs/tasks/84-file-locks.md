@@ -19,4 +19,4 @@ Was: flock(2) a no-op; POSIX locks whole-file, owned by the pid.
 
 ## Remaining
 
-- [ ] Leases (F_SETLEASE, F_GETLEASE), mandatory locks.
+- [x] Leases (F_SETLEASE, F_GETLEASE): see 87. Mandatory locks were removed from Linux.
