@@ -731,52 +731,337 @@ fn ns_ids(p: &Process, g: u32) -> String {
     v.join("\t")
 }
 
+fn format_vma_line(v: &crate::mm::vm::Vma) -> String {
+    let p = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
+    let st = v.file.as_ref().map(|f| f.stat());
+    // st_dev to the kernel's major:minor.
+    let dev = st.map_or(0, |s| s.dev);
+    let (major, minor) = (
+        (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
+        dev & 0xff | (dev >> 12) & !0xff,
+    );
+    let line = format!(
+        "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
+        v.start,
+        v.end,
+        p(1, 'r'),
+        p(2, 'w'),
+        p(4, 'x'),
+        if v.flags & crate::mm::vm::MAP_SHARED != 0 {
+            's'
+        } else {
+            'p'
+        },
+        if v.file.is_some() { v.offset } else { 0 },
+        major,
+        minor,
+        st.map_or(0, |s| s.ino),
+    );
+    let mut s = line.clone();
+    // Shared anonymous memory is an unlinked /dev/zero file.
+    let mut name = match (&v.file, v.name.is_empty()) {
+        (Some(_), true) => "/dev/zero".into(),
+        _ => v.name.replace('\n', "\\012"),
+    };
+    if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") {
+        name += " (deleted)";
+    }
+    if !name.is_empty() {
+        // Names start at column 73 (Linux seq_pad).
+        s.extend(core::iter::repeat_n(
+            ' ',
+            72usize.saturating_sub(line.len()) + 1,
+        ));
+        s += &name;
+    }
+    s.push('\n');
+    s
+}
+
 fn pid_maps(t: &task::Task) -> String {
     let mm = t.mm();
     let m = mm.inner.lock();
     let mut s = String::new();
     for v in m.vmas.values() {
-        let p = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
-        let st = v.file.as_ref().map(|f| f.stat());
-        // st_dev to the kernel's major:minor.
-        let dev = st.map_or(0, |s| s.dev);
-        let (major, minor) = (
-            (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
-            dev & 0xff | (dev >> 12) & !0xff,
-        );
-        let line = format!(
-            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
-            v.start,
-            v.end,
-            p(1, 'r'),
-            p(2, 'w'),
-            p(4, 'x'),
-            if v.flags & crate::mm::vm::MAP_SHARED != 0 {
-                's'
+        s += &format_vma_line(v);
+    }
+    s
+}
+
+#[derive(Default)]
+struct VmaStats {
+    rss_kb: u64,
+    pss_kb: u64,
+    pss_dirty_kb: u64,
+    pss_anon_kb: u64,
+    pss_file_kb: u64,
+    pss_shmem_kb: u64,
+    shared_clean_kb: u64,
+    shared_dirty_kb: u64,
+    private_clean_kb: u64,
+    private_dirty_kb: u64,
+    anon_kb: u64,
+    pages: u64,
+}
+
+fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
+    let mut st = VmaStats::default();
+    let is_anon = v.file.is_none();
+    let is_shared = v.shared();
+    let mut pss_bytes = 0u64;
+    let mut pss_dirty_bytes = 0u64;
+    crate::mm::paging::for_each_present(root, v.start, v.end, &mut |_, e| {
+        let fp = *e & crate::mm::paging::ADDR_MASK;
+        let rc = crate::mm::frame::refcount(fp).max(1) as u64;
+        st.pages += 1;
+        st.rss_kb += 4;
+        let share = 4096 / rc;
+        pss_bytes += share;
+        if is_anon {
+            st.anon_kb += 4;
+            if rc > 1 {
+                st.shared_dirty_kb += 4;
             } else {
-                'p'
-            },
-            if v.file.is_some() { v.offset } else { 0 },
-            major,
-            minor,
-            st.map_or(0, |s| s.ino),
-        );
-        s += &line;
-        // Shared anonymous memory is an unlinked /dev/zero file.
-        let mut name = match (&v.file, v.name.is_empty()) {
-            (Some(_), true) => "/dev/zero".into(),
-            _ => v.name.replace('\n', "\\012"),
-        };
-        if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") {
-            name += " (deleted)";
+                st.private_dirty_kb += 4;
+            }
+            pss_dirty_bytes += share;
+        } else if is_shared {
+            if rc > 1 {
+                st.shared_clean_kb += 4;
+            } else {
+                st.private_clean_kb += 4;
+            }
+        } else if *e & crate::mm::paging::W != 0 {
+            st.private_dirty_kb += 4;
+            pss_dirty_bytes += share;
+        } else if rc > 1 {
+            st.shared_clean_kb += 4;
+        } else {
+            st.private_clean_kb += 4;
         }
-        if !name.is_empty() {
-            // Names start at column 73 (Linux seq_pad).
-            s.extend(core::iter::repeat_n(
-                ' ',
-                72usize.saturating_sub(line.len()) + 1,
-            ));
-            s += &name;
+    });
+    st.pss_kb = pss_bytes / 1024;
+    st.pss_dirty_kb = pss_dirty_bytes / 1024;
+    if is_anon {
+        st.pss_anon_kb = st.pss_kb;
+    } else if is_shared && v.name.is_empty() {
+        st.pss_shmem_kb = st.pss_kb;
+    } else {
+        st.pss_file_kb = st.pss_kb;
+    }
+    st
+}
+
+fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
+    let mut f = String::new();
+    let mut add = |s: &str| {
+        f.push_str(s);
+        f.push(' ');
+    };
+    if v.prot & crate::mm::vm::PROT_READ != 0 {
+        add("rd");
+    }
+    if v.prot & crate::mm::vm::PROT_WRITE != 0 {
+        add("wr");
+    }
+    if v.prot & crate::mm::vm::PROT_EXEC != 0 {
+        add("ex");
+    }
+    if v.shared() {
+        add("sh");
+    }
+    add("mr");
+    add("mw");
+    add("me");
+    if v.shared() {
+        add("ms");
+    }
+    if v.flags & crate::mm::vm::MAP_GROWSDOWN != 0 {
+        add("gd");
+    }
+    if v.sealed {
+        add("sl");
+    }
+    f
+}
+
+fn pid_smaps(t: &task::Task) -> String {
+    let mm = t.mm();
+    let m = mm.inner.lock();
+    let mut s = String::new();
+    for v in m.vmas.values() {
+        s += &format_vma_line(v);
+        let size_kb = (v.end - v.start) / 1024;
+        let st = vma_stats(m.root, v);
+        let flags = vma_flags_str(v);
+        s += &format!(
+            "Size:           {:8} kB\n\
+             KernelPageSize: {:8} kB\n\
+             MMUPageSize:    {:8} kB\n\
+             Rss:            {:8} kB\n\
+             Pss:            {:8} kB\n\
+             Pss_Dirty:      {:8} kB\n\
+             Shared_Clean:   {:8} kB\n\
+             Shared_Dirty:   {:8} kB\n\
+             Private_Clean:  {:8} kB\n\
+             Private_Dirty:  {:8} kB\n\
+             Referenced:     {:8} kB\n\
+             Anonymous:      {:8} kB\n\
+             KSM:            {:8} kB\n\
+             LazyFree:       {:8} kB\n\
+             AnonHugePages:  {:8} kB\n\
+             ShmemPmdMapped: {:8} kB\n\
+             FilePmdMapped:  {:8} kB\n\
+             Shared_Hugetlb: {:8} kB\n\
+             Private_Hugetlb:{:8} kB\n\
+             Swap:           {:8} kB\n\
+             SwapPss:        {:8} kB\n\
+             Locked:         {:8} kB\n\
+             THPeligible:    {:8}\n\
+             VmFlags: {}\n",
+            size_kb,
+            4,
+            4,
+            st.rss_kb,
+            st.pss_kb,
+            st.pss_dirty_kb,
+            st.shared_clean_kb,
+            st.shared_dirty_kb,
+            st.private_clean_kb,
+            st.private_dirty_kb,
+            st.rss_kb,
+            st.anon_kb,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            flags,
+        );
+    }
+    s
+}
+
+fn pid_smaps_rollup(t: &task::Task) -> String {
+    let mm = t.mm();
+    let m = mm.inner.lock();
+    let Some(first) = m.vmas.values().next().map(|v| v.start) else {
+        return String::new();
+    };
+    let last = m.vmas.values().next_back().map_or(first, |v| v.end);
+    let mut tot = VmaStats::default();
+    for v in m.vmas.values() {
+        let st = vma_stats(m.root, v);
+        tot.rss_kb += st.rss_kb;
+        tot.pss_kb += st.pss_kb;
+        tot.pss_dirty_kb += st.pss_dirty_kb;
+        tot.pss_anon_kb += st.pss_anon_kb;
+        tot.pss_file_kb += st.pss_file_kb;
+        tot.pss_shmem_kb += st.pss_shmem_kb;
+        tot.shared_clean_kb += st.shared_clean_kb;
+        tot.shared_dirty_kb += st.shared_dirty_kb;
+        tot.private_clean_kb += st.private_clean_kb;
+        tot.private_dirty_kb += st.private_dirty_kb;
+        tot.anon_kb += st.anon_kb;
+    }
+    let prefix = format!("{:08x}-{:08x} ---p 00000000 00:00 0 ", first, last);
+    let mut header = prefix.clone();
+    header.extend(core::iter::repeat_n(
+        ' ',
+        72usize.saturating_sub(prefix.len()) + 1,
+    ));
+    header.push_str("[rollup]\n");
+    format!(
+        "{header}\
+         Rss:            {:8} kB\n\
+         Pss:            {:8} kB\n\
+         Pss_Dirty:      {:8} kB\n\
+         Pss_Anon:       {:8} kB\n\
+         Pss_File:       {:8} kB\n\
+         Pss_Shmem:      {:8} kB\n\
+         Shared_Clean:   {:8} kB\n\
+         Shared_Dirty:   {:8} kB\n\
+         Private_Clean:  {:8} kB\n\
+         Private_Dirty:  {:8} kB\n\
+         Referenced:     {:8} kB\n\
+         Anonymous:      {:8} kB\n\
+         KSM:            {:8} kB\n\
+         LazyFree:       {:8} kB\n\
+         AnonHugePages:  {:8} kB\n\
+         ShmemPmdMapped: {:8} kB\n\
+         FilePmdMapped:  {:8} kB\n\
+         Shared_Hugetlb: {:8} kB\n\
+         Private_Hugetlb:{:8} kB\n\
+         Swap:           {:8} kB\n\
+         SwapPss:        {:8} kB\n\
+         Locked:         {:8} kB\n",
+        tot.rss_kb,
+        tot.pss_kb,
+        tot.pss_dirty_kb,
+        tot.pss_anon_kb,
+        tot.pss_file_kb,
+        tot.pss_shmem_kb,
+        tot.shared_clean_kb,
+        tot.shared_dirty_kb,
+        tot.private_clean_kb,
+        tot.private_dirty_kb,
+        tot.rss_kb,
+        tot.anon_kb,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+fn pid_numa_maps(t: &task::Task) -> String {
+    let mm = t.mm();
+    let m = mm.inner.lock();
+    let mut s = String::new();
+    for v in m.vmas.values() {
+        let pol = match v.policy.mode {
+            0 => "default",
+            1 => "prefer:0",
+            2 => "bind:0",
+            3 => "interleave:0",
+            4 => "local",
+            5 => "prefer (many):0",
+            6 => "weighted interleave:0",
+            _ => "default",
+        };
+        s += &format!("{:08x} {}", v.start, pol);
+        if v.file.is_some() {
+            let path = if v.name.is_empty() {
+                "/dev/zero"
+            } else {
+                &v.name
+            };
+            s += &format!(" file={}", path.replace('\n', "\\012"));
+        } else if v.name == "[heap]" {
+            s += " heap";
+        } else if v.name == "[stack]" {
+            s += " stack";
+        }
+        let st = vma_stats(m.root, v);
+        if st.pages > 0 {
+            if v.file.is_none() {
+                s += &format!(" anon={} dirty={}", st.pages, st.pages);
+            } else {
+                s += &format!(" mapped={}", st.pages);
+            }
+            s += &format!(" N0={} kernelpagesize_kB=4", st.pages);
         }
         s.push('\n');
     }
@@ -784,7 +1069,7 @@ fn pid_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 27] = [
+    const NAMES: [(&str, Kind); 30] = [
         ("fd", Kind::Dir),
         ("exe", Kind::Symlink),
         ("cwd", Kind::Symlink),
@@ -795,6 +1080,9 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("status", Kind::File),
         ("comm", Kind::File),
         ("maps", Kind::File),
+        ("smaps", Kind::File),
+        ("smaps_rollup", Kind::File),
+        ("numa_maps", Kind::File),
         ("mounts", Kind::File),
         ("mountinfo", Kind::File),
         ("statm", Kind::File),
@@ -875,6 +1163,21 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "maps" => genf(ino, move || {
                     thread_of(pid)
                         .map(|t| pid_maps(&t).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "smaps" => genf(ino, move || {
+                    thread_of(pid)
+                        .map(|t| pid_smaps(&t).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "smaps_rollup" => genf(ino, move || {
+                    thread_of(pid)
+                        .map(|t| pid_smaps_rollup(&t).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "numa_maps" => genf(ino, move || {
+                    thread_of(pid)
+                        .map(|t| pid_numa_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
                 "mounts" => genf(ino, move || mounts(pid).into_bytes()),

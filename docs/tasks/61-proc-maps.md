@@ -6,7 +6,7 @@
   "/dev/zero (deleted)".
 - [ ] Merge adjacent mappings with the same attributes, as Linux does.
 - [ ] [vvar], [vvar_vclock], [vdso] (AT_SYSINFO_EHDR) and [vsyscall].
-- [ ] /proc/pid/smaps, smaps_rollup, numa_maps.
+- [x] /proc/pid/smaps, smaps_rollup, numa_maps.
 - [ ] Paths of renamed files (Lynux keeps the path at open).
 
 Compare `tools/linux-ref.sh build/user/bin/procmaps build/rootfs-base.cpio`
