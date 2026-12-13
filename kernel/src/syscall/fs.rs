@@ -26,7 +26,7 @@ pub fn file(fd: i32) -> KResult<Arc<File>> {
 }
 
 /// Like Linux fdget, exclude descriptors opened solely for path operations.
-pub(super) fn io_file(fd: i32) -> KResult<Arc<File>> {
+pub(crate) fn io_file(fd: i32) -> KResult<Arc<File>> {
     let f = file(fd)?;
     if f.flags() & O_PATH != 0 {
         return Err(EBADF);
@@ -2063,7 +2063,7 @@ pub fn sys_poll(ufds: u64, nfds: u64, timeout_ms: i64) -> KResult<u64> {
     )
 }
 
-fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> KResult<T> {
+pub(crate) fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> KResult<T> {
     if sigmask == 0 {
         return f();
     }

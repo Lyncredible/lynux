@@ -28,6 +28,16 @@ impl EventFd {
         self.wq.wake_all();
         poll_wake();
     }
+    /// Non-blocking increment from kernel context (AIO `IOCB_FLAG_RESFD`).
+    pub fn signal(&self, v: u64) {
+        {
+            let mut c = self.count.lock();
+            if MAX - *c >= v {
+                *c += v;
+            }
+        }
+        self.changed();
+    }
 }
 
 fn map(r: Result<KResult<usize>, WaitError>) -> KResult<usize> {
