@@ -80,7 +80,6 @@ const SHARED: u64 = 1 << 10;
 pub const PAGE: u64 = PAGE_SIZE as u64;
 pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
 pub const STACK_SIZE: u64 = 8 << 20;
-pub const MMAP_TOP: u64 = 0x7fff_f000_0000 - (1 << 30);
 pub const MMAP_BOTTOM: u64 = 0x1_0000;
 
 /// Whether any address space maps `node` shared with write possible
@@ -186,6 +185,18 @@ pub struct Layout {
     pub end_data: u64,
     /// Initial stack pointer (argc).
     pub start_stack: u64,
+    /// Top of the top-down mmap area (0: the default), set at exec.
+    pub mmap_base: u64,
+}
+
+/// Linux's mmap_base without randomization: below the stack's rlimit plus
+/// the guard gap, kept between 128 MiB and 5/6 of the address space.
+pub fn mmap_base(stack_rlimit: u64) -> u64 {
+    const GUARD: u64 = 256 * PAGE;
+    let gap = stack_rlimit
+        .saturating_add(GUARD)
+        .clamp(128 << 20, STACK_TOP / 6 * 5);
+    page_up(STACK_TOP - gap)
 }
 
 pub struct MmInner {
@@ -705,10 +716,19 @@ impl MmInner {
         true
     }
 
-    /// Find a free gap of `len` bytes, top-down below MMAP_TOP.
+    /// Top of the mmap area.
+    pub fn mmap_top(&self) -> u64 {
+        match self.layout.mmap_base {
+            0 => mmap_base(STACK_SIZE),
+            b => b,
+        }
+    }
+
+    /// Find a free gap of `len` bytes, top-down below the mmap base.
     pub fn find_gap(&self, len: u64) -> Option<u64> {
-        let mut top = MMAP_TOP;
-        for (_, v) in self.vmas.range(..MMAP_TOP).rev() {
+        let top0 = self.mmap_top();
+        let mut top = top0;
+        for (_, v) in self.vmas.range(..top0).rev() {
             if v.end <= top && top - v.end >= len {
                 return Some(top - len);
             }
@@ -818,7 +838,7 @@ impl MmInner {
                 self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
             }
         } else if addr != 0
-            && page_down(addr) + len <= MMAP_TOP
+            && page_down(addr) + len <= STACK_TOP
             && self.range_free(page_down(addr), page_down(addr) + len)
         {
             page_down(addr)
@@ -848,7 +868,7 @@ impl MmInner {
         if accountable(prot, flags) {
             vm |= VM_ACCOUNT;
         }
-        if name == "[vdso]" || name == "[vvar]" {
+        if name == "[vdso]" || name == "[vvar]" || name == "[vvar_vclock]" {
             vm = VM_SPECIAL;
         }
         let fmode = (flags & MAP_FREAD != 0) as u8 | ((flags & MAP_FWRITE != 0) as u8) << 1;
@@ -951,6 +971,10 @@ impl MmInner {
         for (_, v) in self.vmas.range_mut(start..end) {
             if accountable(prot, v.flags) && v.vm & VM_SPECIAL == 0 {
                 v.vm |= VM_ACCOUNT;
+            } else if prot & PROT_WRITE == 0 && v.file.is_none() && !v.shared() && v.anon == 0 {
+                // Read-only again and never faulted: no longer accounted
+                // (mprotect_fixup), so it merges with its neighbours.
+                v.vm &= !VM_ACCOUNT;
             }
             v.prot = prot;
         }
