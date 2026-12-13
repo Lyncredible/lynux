@@ -114,6 +114,10 @@ cmd:chsh
 /usr/lib/x86_64-linux-gnu/security/pam_shells.so
 /usr/lib/x86_64-linux-gnu/security/pam_rootok.so
 /usr/lib/x86_64-linux-gnu/security/pam_permit.so
+# File capabilities, ambient capabilities and securebits (libcap2-bin).
+/usr/sbin/setcap
+/usr/sbin/getcap
+/usr/sbin/capsh
 # Block devices and ext filesystems
 cmd:dd
 cmd:sync

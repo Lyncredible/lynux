@@ -271,6 +271,7 @@ fn open_node_r(
         }
     }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
+        perm::kill_priv(&*r.node);
         r.node.truncate(0)?;
         crate::inotify::entry_event(
             r.parent.as_deref(),
@@ -470,6 +471,9 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if len < f.node.io_min() {
         return Err(EINVAL);
     }
+    if len > 0 && f.writable() {
+        perm::kill_priv(&*f.node);
+    }
     while total < len || len == 0 {
         let want = (len - total).min(CHUNK);
         let data = uaccess::read_vec(buf + total as u64, want)?;
@@ -619,6 +623,9 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let v = iovecs(iov, cnt)?;
     // Gather into one write so pipes/sockets see it atomically.
     let total_len: u64 = v.iter().map(|x| x.1).sum();
+    if total_len > 0 {
+        perm::kill_priv(&*f.node);
+    }
     if total_len <= CHUNK as u64 {
         let mut data = Vec::with_capacity(total_len as usize);
         for (b, l) in &v {
@@ -1154,6 +1161,10 @@ fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
     let s = n.stat();
     perm::may_chown(&s, u, g)?;
     n.set_owner(u, g)?;
+    // Any chown of a non-directory drops file capabilities (ATTR_KILL_PRIV).
+    if n.kind() != Kind::Dir {
+        let _ = n.xattr_remove(crate::task::cred::XATTR_NAME_CAPS);
+    }
     if (u.is_some() || g.is_some()) && n.kind() != Kind::Dir {
         let mut kill = perm::S_ISUID;
         if s.mode & 0o010 != 0 {
@@ -1203,6 +1214,7 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
         deny_ro(&r.path)?;
     }
     perm::check(&*r.node, MAY_WRITE)?;
+    perm::kill_priv(&*r.node);
     r.node.truncate(len as u64)?;
     crate::inotify::entry_event(
         r.parent.as_deref(),
@@ -1221,6 +1233,7 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     if !f.writable() {
         return Err(EINVAL);
     }
+    perm::kill_priv(&*f.node);
     f.node.truncate(len as u64)?;
     crate::inotify::file_event(&f, crate::inotify::IN_MODIFY);
     Ok(0)

@@ -16,10 +16,9 @@ shell, git, gcc and python3 run under real permission checks.
 - [x] Supplementary groups: setgroups/getgroups, shown in `/proc/<pid>/status`.
 - [x] Capabilities: effective/permitted/inheritable/bounding sets.
   - uid changes follow cap_emulate_setxuid, with the fsuid fixup and
-    KEEPCAPS. exec applies the root rules (no file capabilities).
+    KEEPCAPS. exec: file capabilities, ambient, root rules (task 82).
   - capget/capset with version probing. prctl supports KEEPCAPS,
-    CAPBSET_READ/DROP, the ambient set (always empty),
-    SECUREBITS (0 only) and NO_NEW_PRIVS.
+    CAPBSET_READ/DROP, CAP_AMBIENT, SECUREBITS and NO_NEW_PRIVS.
   - `/proc/sys/kernel/cap_last_cap` and the `Cap*` status lines.
 - [x] Privilege checks are per capability: DAC_OVERRIDE/READ_SEARCH, FOWNER,
   CHOWN, FSETID, SETUID/SETGID, KILL, SYS_PTRACE, SYS_CHROOT, MKNOD.
@@ -28,8 +27,8 @@ shell, git, gcc and python3 run under real permission checks.
   (regular, not set-id, readable and writable), else EPERM; a trailing
   symlink in a sticky world-writable directory is followed only by its owner
   or if the directory's owner owns it (EACCES, even for root).
-- Not done: honoring set-id binaries on exec, file capabilities, ACLs,
-  permission checks for AF_UNIX socket paths, clearing setuid on write.
+- Not done: ACLs, permission checks for AF_UNIX socket paths. (Set-id
+  exec: task 47; file capabilities, clearing setuid on write: task 82.)
 
 Tests: `perm` (C, rules plus capability transitions; passes on real Linux
 via `tools/linux-ref.sh`) and `users` (setpriv

@@ -51,7 +51,7 @@ as on Linux.
   read-only flag (EPERM).
 - [x] Signals, ptrace access and renice check capabilities in the target's
   user namespace.
-- Limits: no ambient capabilities or securebits; no idmapped mounts or
+- Limits: no idmapped mounts or
   filesystem (superblock) user namespaces beyond tmpfs ownership.
 
 Tests: `ns`, `userns` (C; also pass as root on real Linux via

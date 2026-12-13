@@ -90,8 +90,28 @@ fn inode_caps(caps: u64, s: &Stat) -> u64 {
 }
 
 /// The caller has `cap` over a node with stat `s`.
-fn cap_on(cap: u32, s: &Stat) -> bool {
+/// `cap` over a file: held, in a namespace where its owner and group are
+/// mapped (Linux capable_wrt_inode_uidgid).
+pub fn cap_on(cap: u32, s: &Stat) -> bool {
     has(inode_caps(fs_ids().2, s), cap)
+}
+
+/// Before a write or truncate (Linux file_remove_privs): setuid, and
+/// setgid with group execute, cleared unless CAP_FSETID; file
+/// capabilities always removed.
+pub fn kill_priv(n: &dyn super::Node) {
+    if n.kind() != Kind::File {
+        return;
+    }
+    let s = n.stat();
+    let mut kill = s.mode & S_ISUID;
+    if s.mode & (S_ISGID | 0o010) == (S_ISGID | 0o010) {
+        kill |= S_ISGID;
+    }
+    if kill != 0 && !cap_on(4, &s) {
+        let _ = n.set_mode(s.mode & 0o7777 & !kill);
+    }
+    let _ = n.xattr_remove(crate::task::cred::XATTR_NAME_CAPS);
 }
 
 /// Capability overrides (Linux generic_permission): DAC_OVERRIDE allows

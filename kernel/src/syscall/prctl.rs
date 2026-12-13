@@ -239,14 +239,17 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             p.dumpable.store(a2 == 1, Relaxed);
             Ok(0)
         }
-        7 => Ok(p.cred.lock().keepcaps as u64), // PR_GET_KEEPCAPS
+        7 => Ok(p.cred.lock().keepcaps() as u64), // PR_GET_KEEPCAPS
         8 => {
             // PR_SET_KEEPCAPS
             if a2 > 1 {
                 return Err(EINVAL);
             }
             cred::modify(p, |c| {
-                c.keepcaps = a2 == 1;
+                if c.secbits & cred::SECBIT_KEEP_CAPS_LOCKED != 0 {
+                    return Err(EPERM);
+                }
+                c.secbits = (c.secbits & !cred::SECBIT_KEEP_CAPS) | (a2 as u32) << 4;
                 Ok(0)
             })
         }
@@ -315,16 +318,24 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             }
             _ => Err(EINVAL),
         },
-        27 => Ok(0), // PR_GET_SECUREBITS
+        27 => Ok(p.cred.lock().secbits as u64), // PR_GET_SECUREBITS
         28 => {
-            // PR_SET_SECUREBITS: only the default (none) is supported.
-            if !cred::own_capable(CAP_SETPCAP) {
-                Err(EPERM)
-            } else if a2 == 0 {
+            // PR_SET_SECUREBITS: no change of a locked bit, no unlocking,
+            // only known bits, CAP_SETPCAP; all EPERM.
+            use cred::{SECURE_ALL_BITS, SECURE_ALL_LOCKS};
+            cred::modify(p, |c| {
+                let old = c.secbits as u64;
+                let locks = old & SECURE_ALL_LOCKS as u64;
+                if (locks >> 1) & (old ^ a2) != 0
+                    || locks & !a2 != 0
+                    || a2 & !((SECURE_ALL_BITS | SECURE_ALL_LOCKS) as u64) != 0
+                    || !c.capable(CAP_SETPCAP)
+                {
+                    return Err(EPERM);
+                }
+                c.secbits = a2 as u32;
                 Ok(0)
-            } else {
-                Err(EINVAL)
-            }
+            })
         }
         29 => {
             // PR_SET_TIMERSLACK: 0 restores the default (the slack at clone).
@@ -418,17 +429,36 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             Ok((p.mm_flags.load(Relaxed) & MM_THP_DISABLE != 0) as u64)
         }
         47 => {
-            // PR_CAP_AMBIENT: the ambient set is always empty.
+            // PR_CAP_AMBIENT
             if a2 == 4 {
+                // CLEAR_ALL
                 zero(&[a3, a4, a5])?;
-                return Ok(0);
+                return cred::modify(p, |c| {
+                    c.amb = 0;
+                    Ok(0)
+                });
             }
             if a3 > CAP_LAST_CAP as u64 || a4 != 0 || a5 != 0 {
                 return Err(EINVAL);
             }
+            let bit = 1u64 << a3;
             match a2 {
-                1 | 3 => Ok(0), // IS_SET, LOWER
-                2 => Err(EPERM),
+                1 => Ok((p.cred.lock().amb & bit != 0) as u64), // IS_SET
+                2 => cred::modify(p, |c| {
+                    // RAISE: within permitted and inheritable.
+                    if c.prm & bit == 0
+                        || c.inh & bit == 0
+                        || c.secbits & cred::SECBIT_NO_CAP_AMBIENT_RAISE != 0
+                    {
+                        return Err(EPERM);
+                    }
+                    c.amb |= bit;
+                    Ok(0)
+                }),
+                3 => cred::modify(p, |c| {
+                    c.amb &= !bit;
+                    Ok(0)
+                }),
                 _ => Err(EINVAL),
             }
         }

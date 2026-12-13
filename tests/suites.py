@@ -89,6 +89,7 @@ def register(test):
     test("vmaname", "init=/tests/vmaname", ["name 3-4 same 0", "file 9", "bad backslash 22", "len80 0", "len81 22", "partly unmapped 12", "bad ptr 14", "  +1-+4 rw-p [anon:foo]", "  +6-+7 rw-p [anon:]", "  +a-+c rw-s [anon_shmem:shm]", "  +1e-+20 rw-p [anon:foo]", "smaps: [anon:]", "TEST PASS vmaname"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("corefilter", "init=/tests/corefilter", ["filter 33 core 1: +0:2 +3:0 +5:1 +7:0 +9:0 +b:0 +d:1 +f:0 +11:0 +13:0", "filter 0 core 1: +0:0 +3:0 +5:0 +7:0 +9:0 +b:0 +d:0 +f:0 +11:0 +13:0", "filter 4 core 1: +0:0 +3:0 +5:0 +7:0 +9:1 +b:1 +d:1 +f:1 +11:0 +13:1", "filter 10 core 1: +0:0 +3:0 +5:0 +7:1 +9:0 +b:0 +d:0 +f:0 +11:1 +13:0", "filter 3f core 1: +0:2 +3:0 +5:1 +7:1 +9:1 +b:0 +d:1 +f:0 +11:0 +13:0", "filter 3f dontdump core 1: +0:0 +3:0 +5:1 +7:0 +9:1 +b:0 +d:1 +f:0 +11:0 +13:0", "TEST PASS corefilter"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("setmm", "init=/tests/setmm", ["cmdline hello|world|", "env_start 0 env_end 22", "brk below start 22", "auxv len 32", "map 0", "cmdline hello|", "exe_file same 16", "exe_file dir 13", "user arg_start 1", "user map 0", "get_auxv size 448", "cmdline title helloXworld!", "cmdline title env helloXworld!MORE|", "TEST PASS setmm"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
+    test("fcaps", "init=/tests/fcaps", ["set all 0 get 10", "clear locked 1", "sb-exec: Inh=0 Prm=1ffffffffff Eff=1ffffffffff Bnd=1ffffffffff Amb=0 uid=0 euid=0 sb=20", "user-amb: Inh=2000 Prm=2000 Eff=2000 Bnd=1ffffffffff Amb=2000 uid=1000 euid=1000 sb=0", "nofixup setuid: Inh=2000 Prm=1ffffffffff Eff=1ffffffffff Bnd=1ffffffffff Amb=2000 uid=1000 euid=1000 sb=44", "noroot: Inh=0 Prm=0 Eff=0 Bnd=1ffffffffff Amb=0 uid=0 euid=0 sb=1", "getxattr v3 20 magic 2000001", "user-fcap: Inh=0 Prm=2000 Eff=2000 Bnd=1ffffffffff Amb=0 uid=1000 euid=1000 sb=0", "user exec fcap missing: -1", "nnp-fcap: Inh=0 Prm=0 Eff=0 Bnd=1ffffffffff Amb=0 uid=1000 euid=1000 sb=0", "chown other 0 xattr -1", "user write mode 777", "user truncate nogx mode 2767", "TEST PASS fcaps"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("acct", "init=/tests/acct", ["events ok", "TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")
@@ -126,6 +127,8 @@ def register(test):
          ])
     # chsh (image side of the login-shell goal): binary + PAM stack + setuid bit.
     test("chsh", "init=/bin/sh -- /tests/chsh.sh", ["TEST PASS chsh"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("captools", "init=/bin/sh -- /tests/captools.sh", ["getcap ok", "file caps ok", "ambient ok", "securebits ok", "TEST PASS captools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Stop condition (live): the user's dotfiles under zsh (antigen, oh-my-zsh, powerlevel10k + gitstatusd).
     test("dotfiles", "init=/bin/sh -- /tests/dotfiles.sh", ["install done", "DOTFILES-42", "master"],
