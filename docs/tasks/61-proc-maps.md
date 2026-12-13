@@ -13,3 +13,8 @@
 
 Compare `tools/linux-ref.sh build/user/bin/procmaps build/rootfs-base.cpio`
 with `python3 tests/run.py -k procmaps`.
+- [x] Growing stack: `[stack]` starts as the pages in use plus 128 KiB (as
+  Linux's setup_arg_pages; 132 KiB for a small program) and grows on faults
+  below it, user or kernel (syscall buffers), up to RLIMIT_STACK and not
+  within 1 MiB (stack_guard_gap) above another mapping. MAP_GROWSDOWN
+  mappings grow the same way. Test: `stackgrow` (identical to Linux).
