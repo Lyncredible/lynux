@@ -221,6 +221,7 @@ impl Drop for Inotify {
 /// Deliver `mask` (an IN_* event, maybe | IN_ISDIR) for inode `k`.
 /// `name` is set for events about a directory's child.
 fn deliver(k: Key, mask: u32, cookie: u32, name: &str) {
+    dn_deliver(k, mask);
     let mut w = WATCHES.lock();
     let Some(list) = w.get(&k) else {
         return;
@@ -514,5 +515,152 @@ impl Node for Inotify {
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+// dnotify (F_NOTIFY): directory watches that signal their descriptor's
+// owner (POLL_MSG), as Linux fs/notify/dnotify.
+
+/// /proc/sys/fs/dir-notify-enable.
+pub static DIR_NOTIFY_ENABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+const DN_ACCESS: u32 = 0x1;
+const DN_MODIFY: u32 = 0x2;
+const DN_CREATE: u32 = 0x4;
+const DN_DELETE: u32 = 0x8;
+const DN_RENAME: u32 = 0x10;
+const DN_ATTRIB: u32 = 0x20;
+const DN_MULTISHOT: u32 = 0x8000_0000;
+/// fsnotify's FS_RENAME (no inotify equivalent): see `renamed`.
+const FS_RENAME: u32 = 0x1000_0000;
+
+/// One descriptor's watch: by fd table and open file, as dnotify_struct.
+struct Dn {
+    table: usize,
+    file: Weak<crate::fd::File>,
+    fd: i32,
+    /// fsnotify events, and DN_MULTISHOT.
+    mask: u32,
+}
+
+static DNOTIFY: SpinLock<BTreeMap<Key, Vec<Dn>>> = SpinLock::new(BTreeMap::new());
+
+/// convert_arg: DN_* to fsnotify events.
+fn dn_mask(arg: u32) -> u32 {
+    let mut m = arg & DN_MULTISHOT;
+    let map = [
+        (DN_ACCESS, IN_ACCESS),
+        (DN_MODIFY, IN_MODIFY),
+        (DN_CREATE, IN_CREATE | IN_MOVED_TO),
+        (DN_DELETE, IN_DELETE | IN_MOVED_FROM),
+        (DN_RENAME, FS_RENAME),
+        (DN_ATTRIB, IN_ATTRIB),
+    ];
+    for (d, f) in map {
+        if arg & d != 0 {
+            m |= f;
+        }
+    }
+    m
+}
+
+fn file_ptr(f: &crate::fd::File) -> *const crate::fd::File {
+    f as *const _
+}
+
+/// F_NOTIFY on descriptor `fd` (of fd table `table`): add `arg`'s events
+/// to its watch; no events removes it.
+pub fn dnotify(f: &Arc<crate::fd::File>, fd: i32, table: usize, arg: u32) -> KResult<u64> {
+    if DIR_NOTIFY_ENABLE.load(Ordering::Relaxed) == 0 {
+        return Err(EINVAL);
+    }
+    if arg & !DN_MULTISHOT == 0 {
+        dnotify_flush(table, f);
+        return Ok(0);
+    }
+    if f.node.kind() != Kind::Dir {
+        return Err(ENOTDIR);
+    }
+    let k = key(&*f.node);
+    let mask = dn_mask(arg);
+    {
+        let mut d = DNOTIFY.lock();
+        let list = d.entry(k).or_default();
+        if let Some(x) = list
+            .iter_mut()
+            .find(|x| x.table == table && x.file.as_ptr() == file_ptr(f))
+        {
+            x.fd = fd;
+            x.mask |= mask;
+        } else {
+            list.push(Dn {
+                table,
+                file: Arc::downgrade(f),
+                fd,
+                mask,
+            });
+            ACTIVE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    crate::fasync::own_default(f);
+    Ok(0)
+}
+
+/// filp_close: a descriptor of `f` in fd table `table` was closed.
+pub fn dnotify_flush(table: usize, f: &crate::fd::File) {
+    let mut d = DNOTIFY.lock();
+    if d.is_empty() || f.node.kind() != Kind::Dir {
+        return;
+    }
+    let k = key(&*f.node);
+    if let Some(list) = d.get_mut(&k) {
+        let n = list.len();
+        list.retain(|x| !(x.table == table && x.file.as_ptr() == file_ptr(f)));
+        ACTIVE.fetch_sub(n - list.len(), Ordering::Relaxed);
+        if list.is_empty() {
+            d.remove(&k);
+        }
+    }
+}
+
+/// dnotify_handle_event: signal each watch of directory `k` wanting an
+/// event in `mask`; one-shot watches go.
+fn dn_deliver(k: Key, mask: u32) {
+    let mut fire = Vec::new();
+    {
+        let mut d = DNOTIFY.lock();
+        let Some(list) = d.get_mut(&k) else {
+            return;
+        };
+        let n = list.len();
+        list.retain(|x| {
+            if x.mask & mask & !DN_MULTISHOT == 0 {
+                return x.file.strong_count() > 0;
+            }
+            fire.push((x.file.clone(), x.fd));
+            x.mask & DN_MULTISHOT != 0 && x.file.strong_count() > 0
+        });
+        ACTIVE.fetch_sub(n - list.len(), Ordering::Relaxed);
+        if list.is_empty() {
+            d.remove(&k);
+        }
+    }
+    for (f, fd) in fire {
+        if let Some(f) = f.upgrade() {
+            crate::fasync::send_sigio(&f, fd, crate::fasync::POLL_MSG);
+        }
+    }
+}
+
+/// fsnotify_move's FS_RENAME: to the old directory, and the new one if
+/// different (dnotify's DN_RENAME).
+pub fn renamed(odir: &dyn Node, ndir: &dyn Node) {
+    if !active() {
+        return;
+    }
+    let (o, n) = (key(odir), key(ndir));
+    dn_deliver(o, FS_RENAME);
+    if n != o {
+        dn_deliver(n, FS_RENAME);
     }
 }

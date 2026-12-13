@@ -277,6 +277,10 @@ fn open_node_r(
         let acc = flags & O_ACCMODE;
         crate::landlock::check_open(&r.path, &r.node, acc != O_WRONLY, acc != O_RDONLY)?;
     }
+    // do_dentry_open: leases are broken before the file is truncated.
+    if flags & O_PATH == 0 {
+        crate::fs::locks::break_lease(&r.node, flags)?;
+    }
     if flags & O_TRUNC != 0 && kind == Kind::File && flags & O_ACCMODE != O_RDONLY {
         if !created {
             crate::landlock::check_path(&r.path, Some(&r.node), crate::landlock::FS_TRUNCATE)?;
@@ -1130,6 +1134,7 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
         }
         let c = cookie();
         moved(&*node, &*odir, &oname, &*ndir, &nname);
+        renamed(&*odir, &*ndir);
         dir_event(&*odir, &oname, Some(&*node), IN_MOVED_FROM, c);
         dir_event(&*ndir, &nname, Some(&*node), IN_MOVED_TO, c);
         self_event(&*node, IN_MOVE_SELF);
@@ -1308,6 +1313,7 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
     }
     perm::check(&*r.node, MAY_WRITE)?;
     crate::landlock::check_path(&r.path, Some(&r.node), crate::landlock::FS_TRUNCATE)?;
+    crate::fs::locks::break_lease(&r.node, O_WRONLY)?;
     perm::kill_priv(&*r.node);
     r.node.truncate(len as u64)?;
     crate::inotify::entry_event(
@@ -1485,6 +1491,12 @@ pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> KResult<u64> {
 
 pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
     let files = current().files();
+    // check_fcntl_cmd: an O_PATH descriptor allows only these.
+    if !matches!(cmd, 0 | 1 | 2 | 3 | 1027 | 1028 | 1030)
+        && files.lock().get(fd)?.flags() & O_PATH != 0
+    {
+        return Err(EBADF);
+    }
     match cmd {
         0 | 1030 => {
             let f = files.lock().get(fd)?;
@@ -1597,6 +1609,22 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
             }
         }
         // F_ADD_SEALS / F_GET_SEALS
+        1024 => {
+            // F_SETLEASE
+            let f = files.lock().get(fd)?;
+            crate::fs::locks::setlease(&f, fd, arg)
+        }
+        1025 => {
+            // F_GETLEASE
+            let f = files.lock().get(fd)?;
+            Ok(crate::fs::locks::getlease(&f))
+        }
+        1026 => {
+            // F_NOTIFY
+            let f = files.lock().get(fd)?;
+            let owner = files.lock().owner();
+            crate::inotify::dnotify(&f, fd, owner, arg as u32)
+        }
         1033 => {
             let f = files.lock().get(fd)?;
             add_seals(&f, arg as u32)

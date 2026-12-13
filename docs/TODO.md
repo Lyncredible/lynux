@@ -105,3 +105,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 84 | [Advisory file locks: flock, POSIX ranges, OFD, /proc/locks](tasks/84-file-locks.md) | [x] |
 | 85 | [memfd seals, fallocate modes, /proc/sys/vm](tasks/85-memfd-seals.md) | [x] |
 | 86 | [Signal-driven I/O (O_ASYNC, F_SETOWN/F_SETSIG), fcntl queries, RW hints](tasks/86-sigio.md) | [x] |
+| 87 | [File leases (F_SETLEASE), dnotify (F_NOTIFY)](tasks/87-leases.md) | [x] |

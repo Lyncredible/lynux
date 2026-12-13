@@ -2974,6 +2974,34 @@ fn pipe_sysctl(i: usize) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/sys/fs integer controls of notification and leases.
+const FS_CTL: [&str; 3] = ["dir-notify-enable", "lease-break-time", "leases-enable"];
+
+fn fs_ctl(i: usize) -> Arc<dyn Node> {
+    let v: &'static core::sync::atomic::AtomicU64 = [
+        &crate::inotify::DIR_NOTIFY_ENABLE,
+        &crate::fs::locks::LEASE_BREAK_TIME,
+        &crate::fs::locks::LEASES_ENABLE,
+    ][i];
+    Arc::new(CtlFile {
+        ino: 145 + i as u64,
+        mode: 0o644,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || {
+            Ok(format!("{}\n", v.load(core::sync::atomic::Ordering::Relaxed)).into_bytes())
+        }),
+        put: Box::new(move |_, b| {
+            let n = kstrtou64(b, 10)?;
+            // dir-notify-enable is 0 or 1.
+            if i == 0 && n > 1 {
+                return Err(EINVAL);
+            }
+            v.store(n, core::sync::atomic::Ordering::Relaxed);
+            Ok(b.len())
+        }),
+    })
+}
+
 /// /proc/sys/vm: Linux 7.0's entries, modes and defaults. memfd_noexec
 /// is live; the rest keep what is written.
 const VM_SYSCTL: [(&str, u32, &str); 55] = [
@@ -3178,7 +3206,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         .iter()
                         .map(|(n, _)| (n.to_string(), Kind::File))
                         .collect();
-                    for n in PIPE_SYSCTL {
+                    for n in PIPE_SYSCTL.iter().chain(FS_CTL.iter()) {
                         v.push((n.to_string(), Kind::File));
                     }
                     v.push(("mqueue".to_string(), Kind::Dir));
@@ -3211,6 +3239,9 @@ fn sys_dir() -> Arc<dyn Node> {
                     }
                     if let Some(i) = PIPE_SYSCTL.iter().position(|x| *x == n) {
                         return Ok(pipe_sysctl(i));
+                    }
+                    if let Some(i) = FS_CTL.iter().position(|x| *x == n) {
+                        return Ok(fs_ctl(i));
                     }
                     let i = FS_SYSCTL.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
                     Ok(genf(131 + i as u64, move || {
