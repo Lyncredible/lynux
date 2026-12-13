@@ -599,13 +599,16 @@ fn conflicting_open(f: &File, arg: i16) -> bool {
 /// F_SETLEASE through descriptor `fd`.
 pub fn setlease(f: &Arc<File>, fd: i32, arg: u64) -> KResult<u64> {
     let arg = arg as i32;
-    // vfs_setlease: only the owner (or CAP_LEASE) takes leases.
-    if arg == F_RDLCK as i32 || arg == F_WRLCK as i32 {
-        let fsuid = crate::task::cred::current_cred().0.fsuid;
-        if fsuid != f.node.stat().uid && !crate::task::cred::capable(crate::task::cred::CAP_LEASE) {
-            return Err(EACCES);
-        }
+    // fcntl_setlease: never on a directory.
+    if f.node.kind() == crate::fs::Kind::Dir {
+        return Err(EINVAL);
     }
+    // vfs_setlease: only the owner (or CAP_LEASE), whatever the request.
+    let fsuid = crate::task::cred::current_cred().0.fsuid;
+    if fsuid != f.node.stat().uid && !crate::task::cred::capable(crate::task::cred::CAP_LEASE) {
+        return Err(EACCES);
+    }
+    // generic_setlease: regular files only.
     if f.node.kind() != crate::fs::Kind::File {
         return Err(EINVAL);
     }
@@ -619,7 +622,10 @@ pub fn setlease(f: &Arc<File>, fd: i32, arg: u64) -> KResult<u64> {
     let r = (|| {
         let mut l = LOCKS.lock();
         let i = entry(&mut l, node, f);
-        time_out(i, &mut gone);
+        // generic_delete_lease removes even an expired lease.
+        if arg != F_UNLCK {
+            time_out(i, &mut gone);
+        }
         if arg == F_UNLCK {
             // generic_delete_lease.
             let k = i.leases.iter().position(|x| x.file == me).ok_or(EAGAIN)?;
@@ -720,7 +726,13 @@ pub fn break_lease(node: &Arc<dyn crate::fs::Node>, flags: u32) -> KResult<()> {
         }
         time_out(i, &mut gone);
         let secs = LEASE_BREAK_TIME.load(Ordering::Relaxed);
-        let deadline = now() + secs.saturating_mul(1_000_000_000);
+        // lease-break-time <= 0: wait for the holder indefinitely.
+        let secs = secs as i64;
+        let deadline = if secs > 0 {
+            now() + (secs as u64).saturating_mul(1_000_000_000)
+        } else {
+            0
+        };
         for x in i.leases.iter_mut() {
             if !lease_conflicts(x, want_write) {
                 continue;
