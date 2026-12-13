@@ -15,6 +15,7 @@ basic)
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
     touch -d '2020-01-02 03:04:05.123456789' /mnt/persist/ts
+    /tests/tmpfile /mnt/persist | grep -q "TEST PASS tmpfile-dir" || fail tmpfile
     # A POSIX ACL in the on-disk ext4_acl format (checked by the host).
     echo acl > /mnt/persist/aclf
     chmod 600 /mnt/persist/aclf
@@ -42,6 +43,7 @@ basic)
     fi
     /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
     [ "$(setpriv --reuid=65534 --regid=65534 --clear-groups cat /mnt/persist/aclf)" = acl ] || fail acl-read
+    [ "$(cat /mnt/persist/tmpl)" = tmpfile-data ] || fail tmpfile-persist
     # Nanosecond timestamps persist on large-inode volumes (mkfs default 256 bytes).
     case $(stat -c %y /mnt/persist/ts) in
       "2020-01-02 03:04:05.123456789"*) ;;

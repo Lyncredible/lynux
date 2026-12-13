@@ -13,8 +13,29 @@
 // Identical to Linux 7.0.
 static void st(const char *tag, int fd) { struct stat s; fstat(fd, &s); printf("%s: mode %o nlink %ld uid %d gid %d size %ld\n", tag, s.st_mode, (long)s.st_nlink, s.st_uid, s.st_gid, (long)s.st_size); }
 static void lnk(int fd) { char p[64], b[256]; sprintf(p, "/proc/self/fd/%d", fd); int n = readlink(p, b, sizeof b - 1); b[n > 0 ? n : 0] = 0; char *h = strchr(b, '#'); if (h) { char *e = strchr(h, ' '); printf("  link %.*s#N%s\n", (int)(h - b), b, e ? e : ""); } else printf("  link %s\n", b); }
-int main(void) {
+// `tmpfile DIR`: on DIR's filesystem (ext.sh): a linked O_TMPFILE file
+// DIR/tmpl and one never linked (freed at close).
+static int in_dir(const char *dir) {
+    int fd = open(dir, O_TMPFILE | O_RDWR, 0640);
+    if (fd < 0) { printf("FAIL open %d\n", errno); return 1; }
+    write(fd, "tmpfile-data\n", 13);
+    char p[64], dst[256]; sprintf(p, "/proc/self/fd/%d", fd); snprintf(dst, sizeof dst, "%s/tmpl", dir);
+    if (linkat(AT_FDCWD, p, AT_FDCWD, dst, AT_SYMLINK_FOLLOW)) { printf("FAIL linkat %d\n", errno); return 1; }
+    struct stat s; fstat(fd, &s);
+    if (s.st_nlink != 1 || (s.st_mode & 0777) != 0640) { printf("FAIL stat %ld %o\n", (long)s.st_nlink, s.st_mode); return 1; }
+    close(fd);
+    int un = open(dir, O_TMPFILE | O_RDWR | O_EXCL, 0600);
+    write(un, "gone", 4);
+    sprintf(p, "/proc/self/fd/%d", un); snprintf(dst, sizeof dst, "%s/never", dir);
+    if (linkat(AT_FDCWD, p, AT_FDCWD, dst, AT_SYMLINK_FOLLOW) == 0 || errno != ENOENT) { printf("FAIL excl %d\n", errno); return 1; }
+    close(un);
+    printf("TEST PASS tmpfile-dir\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1) return in_dir(argv[1]);
     umask(022);
     mkdir("/tmp/t", 0777); chmod("/tmp/t", 0777);
     int fd = open("/tmp/t", O_TMPFILE | O_RDWR, 0666); printf("open %d\n", fd < 0 ? errno : 0); st("tmp", fd); lnk(fd);
