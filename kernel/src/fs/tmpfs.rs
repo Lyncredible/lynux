@@ -41,6 +41,8 @@ enum Data {
 
 pub struct TmpNode {
     ino: u64,
+    /// i_generation (random, as shmem's), part of the file handle.
+    generation: u32,
     dev: u64,
     // The sysfs tree can temporarily be unsealed during partition updates.
     sysfs: bool,
@@ -61,8 +63,12 @@ pub struct TmpNode {
 pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
 pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// Every live node by (dev, ino), for file handles (shmem's ilookup5).
+static BY_INO: SpinLock<BTreeMap<(u64, u64), Weak<TmpNode>>> = SpinLock::new(BTreeMap::new());
+
 impl Drop for TmpNode {
     fn drop(&mut self) {
+        BY_INO.lock().remove(&(self.dev, self.ino));
         if let Data::File { pages, .. } = &*self.data.lock() {
             let mut n = 0;
             for &p in pages.iter().filter(|&&p| p != 0) {
@@ -96,8 +102,9 @@ impl TmpNode {
             Kind::Symlink => Data::Symlink(String::new()),
             _ => Data::Special,
         };
-        Arc::new_cyclic(|me| TmpNode {
+        let n = Arc::new_cyclic(|me| TmpNode {
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            generation: crate::dev::random_u64() as u32,
             dev,
             sysfs,
             meta: SpinLock::new(Meta {
@@ -116,7 +123,9 @@ impl TmpNode {
             xattrs: SpinLock::new(BTreeMap::new()),
             store: SpinLock::new(None),
             show: SpinLock::new(None),
-        })
+        });
+        BY_INO.lock().insert((dev, n.ino), Arc::downgrade(&n));
+        n
     }
 
     pub fn new_root() -> Arc<TmpNode> {
@@ -237,6 +246,34 @@ impl Node for TmpNode {
             return Err(EINVAL);
         }
         Ok(())
+    }
+    /// shmem_encode_fh: generation, then the 64-bit inode number (type 1).
+    fn file_handle(&self) -> Option<(i32, Vec<u8>)> {
+        if self.sysfs {
+            return None;
+        }
+        let mut h = Vec::with_capacity(12);
+        h.extend_from_slice(&self.generation.to_le_bytes());
+        h.extend_from_slice(&self.ino.to_le_bytes());
+        Some((1, h))
+    }
+    /// shmem_fh_to_dentry: a live, linked node with that inode number and
+    /// generation.
+    fn decode_handle(&self, _ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {
+        if self.sysfs || fh.len() < 12 {
+            return Err(ESTALE);
+        }
+        let generation = u32::from_le_bytes(fh[0..4].try_into().unwrap());
+        let ino = u64::from_le_bytes(fh[4..12].try_into().unwrap());
+        let n = BY_INO
+            .lock()
+            .get(&(self.dev, ino))
+            .and_then(|w| w.upgrade())
+            .ok_or(ESTALE)?;
+        if n.generation != generation || n.meta.lock().nlink == 0 {
+            return Err(ESTALE);
+        }
+        Ok(n)
     }
     fn statfs(&self) -> Option<StatFs> {
         if let Some(&(max, used, _)) = LIMITS.lock().get(&self.dev) {

@@ -2703,6 +2703,37 @@ impl Node for Inode {
     fn statfs(&self) -> Option<StatFs> {
         Some(self.fs.statfs())
     }
+    /// generic_encode_ino32_fh: FILEID_INO32_GEN (inode, generation).
+    fn file_handle(&self) -> Option<(i32, Vec<u8>)> {
+        let generation = g32(self.ext().raw(self.ino).ok()?, 100);
+        let mut h = Vec::with_capacity(8);
+        h.extend_from_slice(&self.ino.to_le_bytes());
+        h.extend_from_slice(&generation.to_le_bytes());
+        Some((1, h))
+    }
+    /// ext4_fh_to_dentry: an in-use inode with a matching generation.
+    fn decode_handle(&self, ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {
+        // FILEID_INO32_GEN and FILEID_INO32_GEN_PARENT.
+        if !(ty == 1 || ty == 2) || fh.len() < 8 {
+            return Err(ESTALE);
+        }
+        let ino = u32::from_le_bytes(fh[0..4].try_into().unwrap());
+        let generation = u32::from_le_bytes(fh[4..8].try_into().unwrap());
+        {
+            let mut e = self.ext();
+            if (ino < e.first_ino && ino != ROOT_INO) || ino > e.groups * e.ipg {
+                return Err(ESTALE);
+            }
+            let r = e.raw(ino).map_err(|_| ESTALE)?;
+            if g16(r, I_LINKS) == 0 || g16(r, I_MODE) == 0 {
+                return Err(ESTALE);
+            }
+            if generation != 0 && g32(r, 100) != generation {
+                return Err(ESTALE);
+            }
+        }
+        Ok(self.fs.iget(ino))
+    }
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
         let ino = {

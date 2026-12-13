@@ -498,8 +498,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         324 => misc::sys_membarrier(i(a[0]), a[1] as u32, i(a[2])),
         // landlock: not enabled, as a kernel booted without it.
         444..=446 => Err(EOPNOTSUPP),
-        // name_to_handle_at: no filesystem here exports file handles.
-        303 => Err(EOPNOTSUPP),
+        303 => misc::sys_name_to_handle_at(i(a[0]), a[1], a[2], a[3], a[4] as u32),
         136 => misc::sys_ustat(a[0] as u32, a[1]),
         139 => misc::sys_sysfs(i(a[0]), a[1], a[2]),
         448 => misc::sys_process_mrelease(i(a[0]), a[1] as u32),

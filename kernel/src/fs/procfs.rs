@@ -1288,23 +1288,35 @@ fn mounts(pid: u32) -> String {
 }
 
 fn mountinfo(pid: u32) -> String {
+    let p = task::find_process(pid).unwrap_or_else(|| task::current().process.clone());
+    let ns = p.ns.lock().mnt.clone();
+    let rp = p
+        .threads
+        .lock()
+        .first()
+        .map(|t| t.fs().lock().root_path.clone())
+        .unwrap_or_else(|| "/".into());
     let mut s = String::new();
-    for (i, m) in ns_mounts(pid).into_iter().enumerate() {
+    for m in super::path::mount_entries_in(&ns) {
+        let Some(target) = super::path::beneath(&m.info.target, &rp) else {
+            continue;
+        };
         // Mount options: the mount's or its superblock's read-only flag;
         // superblock options: the superblock's.
-        let sb = path::sb_ro(m.dev);
-        let o = if m.ro || sb { "ro" } else { "rw" };
+        let sb = path::sb_ro(m.info.dev);
+        let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         s += &format!(
-            "{} 1 {}:{} / {} {}{},relatime - {} {} {}\n",
-            i + 1,
-            m.dev >> 8,
-            m.dev & 0xff,
-            m.target,
+            "{} {} {}:{} / {} {}{},relatime - {} {} {}\n",
+            m.id,
+            m.parent_id,
+            m.info.dev >> 8,
+            m.info.dev & 0xff,
+            target,
             o,
-            if m.nosuid { ",nosuid" } else { "" },
-            m.fstype,
-            m.source,
+            if m.info.nosuid { ",nosuid" } else { "" },
+            m.info.fstype,
+            m.info.source,
             so
         );
     }
