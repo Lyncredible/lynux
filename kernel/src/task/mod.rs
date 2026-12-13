@@ -71,6 +71,9 @@ pub struct TaskInner {
     /// Details of a pending synchronous fault signal (si_code, si_addr).
     pub fault: Option<signal::Fault>,
     pub seccomp: crate::seccomp::State,
+    /// Port access (inherited by clone, kept across exec): the ioperm
+    /// bitmap, the iopl level, and what user mode gets (all ports at iopl 3).
+    pub io: IoPerm,
     /// What restart_syscall(2) resumes after ERESTART_RESTARTBLOCK.
     pub restart: Option<Restart>,
     /// set_mempolicy(2) policy, inherited by clone.
@@ -80,6 +83,48 @@ pub struct TaskInner {
 }
 
 pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
+
+#[derive(Clone, Default)]
+pub struct IoPerm {
+    pub bitmap: Option<Arc<gdt::IoBitmap>>,
+    pub iopl: u8,
+    pub active: Option<Arc<gdt::IoBitmap>>,
+}
+
+impl IoPerm {
+    pub fn update(&mut self) {
+        self.active = if self.iopl == 3 {
+            Some(gdt::all_ports())
+        } else {
+            self.bitmap.clone()
+        };
+    }
+
+    /// Set or clear `[from, from + num)` in the per-task I/O permission bitmap.
+    pub fn set_range(&mut self, from: usize, num: usize, on: bool) {
+        if !on && self.bitmap.is_none() {
+            return;
+        }
+        let mut v = match &self.bitmap {
+            Some(b) => b.to_vec(),
+            None => alloc::vec![0xffu8; 8192],
+        };
+        for p in from..from + num {
+            if on {
+                v[p / 8] &= !(1 << (p % 8));
+            } else {
+                v[p / 8] |= 1 << (p % 8);
+            }
+        }
+        self.bitmap = if !on && v.iter().all(|&x| x == 0xff) {
+            None
+        } else {
+            let b: alloc::boxed::Box<gdt::IoBitmap> = v.into_boxed_slice().try_into().unwrap();
+            Some(Arc::from(b))
+        };
+        self.update();
+    }
+}
 
 pub struct Task {
     pub tid: u32,
@@ -479,6 +524,7 @@ fn make_idle() {
         comm: "idle".into(),
         fault: None,
         seccomp: Default::default(),
+        io: Default::default(),
         restart: None,
         mempolicy: Default::default(),
         thread_keyring: None,
@@ -612,6 +658,7 @@ pub fn schedule() {
         gdt::set_kernel_stack(next.kstack_top());
         let (nmm, fs_base, gs_base) = {
             let i = next.inner.lock();
+            gdt::set_io_bitmap(i.io.active.as_ref());
             (i.mm.clone(), i.fs_base, i.gs_base)
         };
         crate::mm::vm::activate(&nmm);
