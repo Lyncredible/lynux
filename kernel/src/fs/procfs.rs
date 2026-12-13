@@ -2976,7 +2976,7 @@ fn pipe_sysctl(i: usize) -> Arc<dyn Node> {
 
 /// /proc/sys/vm: Linux 7.0's entries, modes and defaults. memfd_noexec
 /// is live; the rest keep what is written.
-const VM_SYSCTL: [(&str, u32, &str); 54] = [
+const VM_SYSCTL: [(&str, u32, &str); 55] = [
     ("admin_reserve_kbytes", 0o644, "8192"),
     ("compact_memory", 0o200, ""),
     ("compact_unevictable_allowed", 0o644, "1"),
@@ -2994,6 +2994,7 @@ const VM_SYSCTL: [(&str, u32, &str); 54] = [
     ("extfrag_threshold", 0o644, "500"),
     ("hugetlb_optimize_vmemmap", 0o644, "0"),
     ("hugetlb_shm_group", 0o644, "0"),
+    ("laptop_mode", 0o644, "0"),
     ("legacy_va_layout", 0o644, "0"),
     ("lowmem_reserve_ratio", 0o644, "256\t256\t32\t0\t0"),
     ("max_map_count", 0o644, "65530"),
