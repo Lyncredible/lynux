@@ -179,6 +179,12 @@ fn do_clone(
             me.process.oom_score_adj_min.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        {
+            let pk = *me.process.keys.lock();
+            let mut ck = p.keys.lock();
+            ck.session = pk.session;
+            ck.jit = pk.jit;
+        }
         p.personality.store(
             me.process.personality.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -231,6 +237,7 @@ fn do_clone(
         restart: None,
         mempolicy,
         rseq,
+        thread_keyring: None,
     };
     let mut ctf = *tf;
     ctf.rax = 0;
@@ -267,6 +274,7 @@ fn do_clone(
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = write_u32_in(&mm, ctid, pidns.nr(tid));
     }
+    crate::perf::fork(current(), &child, flags & CLONE_THREAD != 0);
     let ev = crate::task::ptrace::on_clone(&child, flags);
     spawn(child.clone());
     if let Some(ev) = ev {
@@ -430,6 +438,7 @@ fn exec_commit(
         i.clear_child_tid = 0;
         i.robust_list = 0;
         i.rseq = None;
+        i.thread_keyring = None;
         i.comm = String::from(name.rsplit('/').next().unwrap_or(name));
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
@@ -441,6 +450,7 @@ fn exec_commit(
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
     crate::task::itimer::exec(&me.process);
+    crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
@@ -705,7 +715,8 @@ fn wait_common(
             let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
-            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss);
+            let ctr = crate::task::acct::reaped_counters(c);
+            ru = crate::task::acct::rusage((t.0 + cu, t.1 + cs), rss, ctr);
         }
         if !nowait {
             // A traced thread's exit is only removed from the tracee list.
