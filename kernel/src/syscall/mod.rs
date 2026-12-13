@@ -486,6 +486,18 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         323 => crate::userfaultfd::sys_userfaultfd(a[0] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
+        // uretprobe: only the uretprobe trampoline may call it; anyone
+        // else gets SIGILL (SI_KERNEL). uprobe: likewise, EPROTO.
+        335 => {
+            crate::force_signal(
+                &crate::task::current_arc(),
+                crate::task::signal::SIGILL,
+                0x80,
+                0,
+            );
+            Err(ENOSYS)
+        }
+        336 => Err(EPROTO),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),

@@ -16,3 +16,5 @@ Goal: syscalls programs use routinely that returned ENOSYS.
   `os.timerfd_*` with selectors, and `timeout`.
 - Limits: TFD_TIMER_CANCEL_ON_SET never cancels (the clock cannot be set);
   no VmLck accounting.
+- [x] `uretprobe` (335) / `uprobe` (336) outside a probe trampoline: SIGILL
+  and EPROTO, as Linux (no uprobes, so never inside one). Test: `uprobe`.
