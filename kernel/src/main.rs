@@ -131,6 +131,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     arch::idt::init();
     arch::pic::init();
     arch::init_fpu();
+    arch::detect_cpuid_fault();
     arch::time::calibrate_tsc();
     arch::time::init_pit();
     arch::pic::unmask(0);
