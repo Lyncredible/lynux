@@ -159,6 +159,7 @@ impl Disk {
             (None, Some((d, start, _))) => return d.read(start + sector, buf),
             _ => return Err(EIO),
         };
+        crate::task::acct::block_io(false, buf.len());
         let mut vq = vq.lock();
         for chunk in buf.chunks_mut(MAX_IO) {
             vq.request(T_IN, sector, chunk.len(), true)?;
@@ -197,6 +198,7 @@ impl Disk {
             (None, Some((d, start, _))) => return d.write(start + sector, buf),
             _ => return Err(EIO),
         };
+        crate::task::acct::block_io(true, buf.len());
         let mut vq = vq.lock();
         for chunk in buf.chunks(MAX_IO) {
             unsafe {

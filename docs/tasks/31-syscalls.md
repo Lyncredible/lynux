@@ -16,6 +16,8 @@ Goal: syscalls programs use routinely that returned ENOSYS.
   `os.timerfd_*` with selectors, and `timeout`.
 - Limits: TFD_TIMER_CANCEL_ON_SET never cancels (the clock cannot be set);
   no VmLck accounting.
+- [x] `uretprobe` (335) / `uprobe` (336) outside a probe trampoline: SIGILL
+  and EPROTO, as Linux (no uprobes, so never inside one). Test: `uprobe`.
 - [x] `arch_prctl` beyond FS/GS (test `archprctl`, identical to Linux):
   CPUID faulting (ARCH_GET/SET_CPUID: MSR_MISC_FEATURES_ENABLES follows the
   running task; inherited by fork, reset by exec; ENODEV without
