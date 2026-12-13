@@ -184,6 +184,10 @@ fn do_clone(
             me.process.personality.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        p.coredump_filter.store(
+            me.process.coredump_filter.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         parent.children.lock().push(p.clone());
         register_process(&p);
         crate::task::acct::FORKS.fetch_add(1, Ordering::Relaxed);
@@ -242,6 +246,7 @@ fn do_clone(
     let mut fpu = switch::FpuState::new();
     fpu.save();
     let child = new_task(tid, process.clone(), inner, &ctf, fpu);
+    child.attrs.inherit(&me.attrs);
     child
         .affinity
         .store(me.affinity.load(Ordering::Relaxed), Ordering::Relaxed);

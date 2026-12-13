@@ -34,6 +34,42 @@ struct Timer {
     overrun: u32,
     /// Overrun of the last consumed notification (timer_getoverrun).
     last_overrun: u32,
+    /// As given to timer_create, for /proc/PID/timers: (sigev_notify,
+    /// sigev_signo); and a creation sequence number.
+    sev: (i32, i32),
+    seq: u64,
+}
+
+static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// /proc/PID/timers: the process's POSIX timers, newest first.
+pub fn proc_timers(p: &Process) -> alloc::string::String {
+    let st = STATE.lock();
+    let mut v: Vec<(&i32, &Timer)> = st
+        .timers
+        .range((p.pid, 0)..=(p.pid, i32::MAX))
+        .map(|((_, id), t)| (id, t))
+        .collect();
+    v.sort_by_key(|(_, t)| core::cmp::Reverse(t.seq));
+    let mut s = alloc::string::String::new();
+    for (id, t) in v {
+        let (notify, signo) = t.sev;
+        let kind = match notify & !4 {
+            0 => "signal",
+            1 => "none",
+            _ => "thread",
+        };
+        let (who, n) = match t.thread.as_ref().and_then(|w| w.upgrade()) {
+            Some(th) if notify & 4 != 0 => ("tid", crate::pidns::vnr(th.tid)),
+            _ => ("pid", crate::pidns::vnr(p.pid)),
+        };
+        s += &alloc::format!(
+            "ID: {id}\nsignal: {signo}/{:016x}\nnotify: {kind}/{who}.{n}\nClockID: {}\n",
+            t.value,
+            t.clock
+        );
+    }
+    s
 }
 
 struct State {
@@ -74,6 +110,8 @@ fn new_timer(
         queued: false,
         overrun: 0,
         last_overrun: 0,
+        sev: (0, signo as i32),
+        seq: SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -99,12 +137,14 @@ pub fn create(
     signo: u32,
     thread: Option<&Arc<Task>>,
     value: Option<u64>,
+    sev: (i32, i32),
 ) -> i32 {
     let mut st = STATE.lock();
     let id = (0..)
         .find(|i| !st.timers.contains_key(&(p.pid, *i)))
         .unwrap();
-    let t = new_timer(p, clock, signo, thread, value.unwrap_or(id as u64));
+    let mut t = new_timer(p, clock, signo, thread, value.unwrap_or(id as u64));
+    t.sev = sev;
     st.timers.insert((p.pid, id), t);
     id
 }
