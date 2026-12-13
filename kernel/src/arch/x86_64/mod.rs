@@ -44,6 +44,25 @@ fn xsetbv(v: u64) {
     };
 }
 
+/// MSR_PLATFORM_INFO bit 31: CPUID faulting (MSR_MISC_FEATURES_ENABLES bit 0).
+pub static CPUID_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn detect_cpuid_fault() {
+    let hv = cpuid(1, 0).2 & (1 << 31) != 0;
+    let intel = cpuid(0, 0).1 == 0x756e_6547; // "Genu"
+    // Reading MSR_PLATFORM_INFO faults where it does not exist; KVM
+    // provides it on every vendor, Intel hardware has it.
+    if (hv || intel) && msr::rdmsr(0xce) & (1 << 31) != 0 {
+        CPUID_FAULT.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn set_cpuid_fault(on: bool) {
+    if CPUID_FAULT.load(core::sync::atomic::Ordering::Relaxed) {
+        msr::wrmsr(0x140, on as u64);
+    }
+}
+
 /// Enable SSE for user mode, and with XSAVE, AVX (and AVX-512): the
 /// state is then managed by XSAVE/XRSTOR.
 pub fn init_fpu() {

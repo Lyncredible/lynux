@@ -102,6 +102,31 @@ fn genf(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn No
 
 /// A writable control file (/proc/<pid>/uid_map, ...): reads generate the
 /// content, writes go to `put(offset, bytes)`. Owned by `owner()`.
+/// A root-writable integer sysctl: `f(Some(v))` sets, `f(None)` reads.
+fn perf_ctl(ino: u64, f: fn(Option<i64>) -> KResult<i64>) -> Arc<dyn Node> {
+    Arc::new(CtlFile {
+        ino,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || format!("{}\n", f(None).unwrap_or(0)).into_bytes()),
+        put: Box::new(move |_, b| {
+            let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+            let v: i64 = s.trim().parse().map_err(|_| EINVAL)?;
+            f(Some(v))?;
+            Ok(b.len())
+        }),
+    })
+}
+
+fn u64_ctl(a: &core::sync::atomic::AtomicU64, v: Option<i64>, lo: i64, hi: i64) -> KResult<i64> {
+    if let Some(v) = v {
+        if v < lo || v > hi {
+            return Err(EINVAL);
+        }
+        a.store(v as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(a.load(core::sync::atomic::Ordering::Relaxed) as i64)
+}
+
 struct CtlFile {
     ino: u64,
     owner: Box<dyn Fn() -> (u32, u32) + Send + Sync>,
@@ -575,6 +600,8 @@ fn pid_stat(p: &Arc<Process>) -> String {
     };
     let (u, st) = process_times(p);
     let (cu, cs) = p.child_times.get();
+    let ctr = task::acct::process_counters(p);
+    let cctr = p.child_ctr.get();
     let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
     let (vsize, rss, l) = mem_of(p);
     let (mask, pend) = t
@@ -587,7 +614,7 @@ fn pid_stat(p: &Arc<Process>) -> String {
     let (ign, caught) = sig_sets(p);
     let code = p.zombie.lock().unwrap_or(0);
     format!(
-        "{} ({}) {} {} {} {} {} {} 4194560 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
+        "{} ({}) {} {} {} {} {} {} 4194560 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 17 0 0 0 0 0 0 {} {} {} {} {} {} {} {}\n",
         vnr(p.pid),
         comm,
         state_char(p),
@@ -596,6 +623,10 @@ fn pid_stat(p: &Arc<Process>) -> String {
         vnr(p.sid()),
         tty,
         tpgid,
+        ctr[task::acct::MINFLT],
+        cctr[task::acct::MINFLT],
+        ctr[task::acct::MAJFLT],
+        cctr[task::acct::MAJFLT],
         clock_t(u),
         clock_t(st),
         clock_t(cu),
@@ -680,6 +711,7 @@ fn cpus_allowed(t: Option<&Arc<task::Task>>) -> String {
 
 fn pid_status(p: &Arc<Process>) -> String {
     let t = p.main_thread();
+    let csw = t.as_ref().map(|t| t.ctr.get()).unwrap_or_default();
     let comm = t
         .as_ref()
         .map(|t| t.inner.lock().comm.clone())
@@ -721,7 +753,7 @@ fn pid_status(p: &Arc<Process>) -> String {
         .load(core::sync::atomic::Ordering::Relaxed)
         .max(rss * 4);
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\n",
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nThreads:\t{}\nSigQ:\t0/63000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nNStgid:\t{}\nNSpid:\t{}\nNSpgid:\t{}\nNSsid:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
         comm,
         state_char(p),
         vnr(p.pid),
@@ -759,7 +791,9 @@ fn pid_status(p: &Arc<Process>) -> String {
         ns_ids(p, p.pid),
         ns_ids(p, p.pid),
         ns_ids(p, p.pgid()),
-        ns_ids(p, p.sid())
+        ns_ids(p, p.sid()),
+        csw[task::acct::NVCSW],
+        csw[task::acct::NIVCSW]
     )
 }
 
@@ -1123,7 +1157,7 @@ fn pid_numa_maps(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    const NAMES: [(&str, Kind); 31] = [
+    const NAMES: [(&str, Kind); 32] = [
         ("fd", Kind::Dir),
         ("fdinfo", Kind::Dir),
         ("exe", Kind::Symlink),
@@ -1141,6 +1175,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         ("mounts", Kind::File),
         ("mountinfo", Kind::File),
         ("statm", Kind::File),
+        ("schedstat", Kind::File),
         ("task", Kind::Dir),
         ("limits", Kind::File),
         ("ns", Kind::Dir),
@@ -1204,6 +1239,18 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
                 "stat" => genf(ino, move || {
                     task::find_process(pid)
                         .map(|p| pid_stat(&p).into_bytes())
+                        .unwrap_or_default()
+                }),
+                "schedstat" => genf(ino, move || {
+                    thread_of(pid)
+                        .map(|t| {
+                            let s = &t.sched_stat;
+                            let r = |a: &core::sync::atomic::AtomicU64| {
+                                a.load(core::sync::atomic::Ordering::Relaxed)
+                            };
+                            format!("{} {} {}\n", t.runtime_ns(), r(&s.run_delay), r(&s.pcount))
+                                .into_bytes()
+                        })
                         .unwrap_or_default()
                 }),
                 "status" => genf(ino, move || {
@@ -1888,6 +1935,12 @@ fn sys_dir() -> Arc<dyn Node> {
                         "core_uses_pid",
                         "acct",
                         "random",
+                        "perf_event_paranoid",
+                        "perf_event_max_sample_rate",
+                        "perf_event_max_stack",
+                        "perf_event_mlock_kb",
+                        "perf_event_max_contexts_per_stack",
+                        "perf_cpu_time_max_percent",
                     ]
                     .iter()
                     .chain(crate::ipc::SYSCTLS.iter())
@@ -1921,6 +1974,28 @@ fn sys_dir() -> Arc<dyn Node> {
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
                         "acct" => genf(120, || b"4\t2\t30\n".to_vec()),
+                        "perf_event_paranoid" => perf_ctl(122, |v| {
+                            if let Some(v) = v {
+                                let v = i32::try_from(v).map_err(|_| EINVAL)?;
+                                crate::perf::PARANOID
+                                    .store(v, core::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(
+                                crate::perf::PARANOID.load(core::sync::atomic::Ordering::Relaxed)
+                                    as i64,
+                            )
+                        }),
+                        "perf_event_max_sample_rate" => perf_ctl(123, |v| {
+                            u64_ctl(&crate::perf::MAX_SAMPLE_RATE, v, 1, i32::MAX as i64)
+                        }),
+                        "perf_event_max_stack" => {
+                            perf_ctl(124, |v| u64_ctl(&crate::perf::MAX_STACK, v, 0, 1024))
+                        }
+                        "perf_event_mlock_kb" => perf_ctl(125, |v| {
+                            u64_ctl(&crate::perf::MLOCK_KB, v, 0, i32::MAX as i64)
+                        }),
+                        "perf_event_max_contexts_per_stack" => genf(126, || b"8\n".to_vec()),
+                        "perf_cpu_time_max_percent" => genf(127, || b"25\n".to_vec()),
                         "core_pattern" => Arc::new(CtlFile {
                             ino: 118,
                             owner: Box::new(|| (0, 0)),

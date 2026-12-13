@@ -110,6 +110,8 @@ pub struct UnixSocket {
     me: Weak<UnixSocket>,
     /// Abstract names are per network namespace.
     net: Arc<crate::net::NetNs>,
+    /// Landlock domain of its creator (abstract socket scoping).
+    ll: Option<Arc<crate::landlock::Domain>>,
 }
 
 /// Bound sockets: "<netns id>:@abstract" names and "#dev:ino" keys of
@@ -208,6 +210,7 @@ impl UnixSocket {
             ino: crate::fs::procfs_ino(),
             me: me.clone(),
             net,
+            ll: crate::landlock::domain(),
         })
     }
 
@@ -258,11 +261,15 @@ impl UnixSocket {
             }
             inode_key(&st)
         };
-        NAMES
+        let dst = NAMES
             .lock()
             .get(&key)
             .and_then(|w| w.upgrade())
-            .ok_or(ECONNREFUSED)
+            .ok_or(ECONNREFUSED)?;
+        if name.starts_with('@') && !crate::landlock::may_reach_abstract(dst.ll.as_ref()) {
+            return Err(EPERM);
+        }
+        Ok(dst)
     }
 
     fn autobind(&self) -> KResult<()> {
@@ -366,8 +373,9 @@ impl SocketOps for UnixSocket {
         let key = if name.starts_with('@') {
             self.abstract_key(&name)
         } else {
-            let (dir, _, base) =
+            let (dir, dpath, base) =
                 crate::syscall::fs::lookup_parent_at(crate::syscall::fs::AT_FDCWD, &name)?;
+            crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SOCK)?;
             let umask = crate::task::current().fs().lock().umask;
             let n = dir
                 .create(&base, Kind::Socket, 0o777 & !umask, 0)
