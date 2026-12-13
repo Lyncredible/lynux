@@ -116,12 +116,14 @@ impl Inotify {
                     cookie: 0,
                     name: String::new(),
                 });
+                crate::fasync::kill(self as *const _ as usize, crate::fasync::POLL_IN);
             }
             return;
         }
         st.q.push_back(e);
         self.wq.wake_all();
         poll_wake();
+        crate::fasync::kill(self as *const _ as usize, crate::fasync::POLL_IN);
     }
 
     pub fn add_watch(self: &Arc<Self>, node: &Arc<dyn Node>, mask: u32) -> KResult<i32> {
@@ -417,6 +419,9 @@ pub fn cookie() -> u32 {
 }
 
 impl Node for Inotify {
+    fn fasync_keys(&self) -> Vec<usize> {
+        alloc::vec![self as *const _ as usize]
+    }
     fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
         (w == crate::fs::Wait::Read).then_some("wait_woken")
     }

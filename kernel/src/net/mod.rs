@@ -501,6 +501,7 @@ impl Stack {
 pub(crate) fn wake() {
     NET_WQ.wake_all();
     poll_wake();
+    crate::fasync::recheck();
 }
 
 /// Timer-tick poll (interrupt context).
@@ -518,5 +519,7 @@ pub fn tick() {
     drop(all);
     if changed {
         wake();
+    } else {
+        crate::fasync::tick();
     }
 }

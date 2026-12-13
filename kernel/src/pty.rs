@@ -57,6 +57,9 @@ impl Drop for Master {
 }
 
 impl Node for Master {
+    fn fasync_keys(&self) -> Vec<usize> {
+        alloc::vec![self.tty.key() + 1]
+    }
     fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
         (w == crate::fs::Wait::Read).then_some("wait_woken")
     }
@@ -101,21 +104,27 @@ impl Node for Master {
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         let mut n = 0;
-        for &c in buf {
-            if !self.tty.input_room() {
-                if n > 0 || nb {
-                    break;
+        let before = self.tty.input_level();
+        let r = (|| -> KResult<()> {
+            for &c in buf {
+                if !self.tty.input_room() {
+                    if n > 0 || nb {
+                        break;
+                    }
+                    let r = wait_event(&[&self.tty.wq], None, true, || {
+                        self.tty.input_room().then_some(())
+                    });
+                    if r.is_err() {
+                        return Err(ERESTARTSYS);
+                    }
                 }
-                let r = wait_event(&[&self.tty.wq], None, true, || {
-                    self.tty.input_room().then_some(())
-                });
-                if r.is_err() {
-                    return Err(ERESTARTSYS);
-                }
+                self.tty.input_quiet(c);
+                n += 1;
             }
-            self.tty.input(c);
-            n += 1;
-        }
+            Ok(())
+        })();
+        self.tty.input_notify(before);
+        r?;
         if n == 0 && !buf.is_empty() {
             return Err(EAGAIN);
         }

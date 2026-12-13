@@ -359,6 +359,9 @@ impl TmpNode {
 }
 
 impl Node for TmpNode {
+    fn can_odirect(&self) -> bool {
+        self.kind() == Kind::File
+    }
     fn fsync(&self) -> KResult<()> {
         // Linux kernfs attributes support fsync, but its directories do not.
         if self.sysfs && self.kind() == Kind::Dir {

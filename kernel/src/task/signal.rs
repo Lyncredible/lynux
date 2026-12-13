@@ -122,6 +122,8 @@ pub struct Sender {
     pub pid: u32,
     pub uid: u32,
     pub value: u64,
+    /// SIGPOLL details (fasync): si_band in pid/uid, si_fd in value.
+    pub poll: bool,
 }
 
 /// A signal instance queued with details in a pending set (thread or
@@ -471,6 +473,7 @@ pub fn sender(target: &Process, code: i32) -> Sender {
         pid: target.ns.lock().pid.nr(me.pid()),
         uid: me.process.cred.lock().uid,
         value: 0,
+        poll: false,
     }
 }
 

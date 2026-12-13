@@ -71,6 +71,15 @@ impl Queue {
         self.wq.wake_all();
         poll_wake();
     }
+    /// The owning socket's fasync list.
+    fn key(&self) -> usize {
+        self as *const _ as usize
+    }
+    /// Data or a connection arrived (sk_data_ready).
+    fn ready(&self) {
+        self.wake();
+        crate::fasync::kill(self.key(), crate::fasync::POLL_IN);
+    }
 }
 
 enum Conn {
@@ -342,6 +351,7 @@ impl Drop for UnixSocket {
         if let Conn::Connected { tx, .. } = &i.conn {
             tx.st.lock().eof = true;
             tx.wake();
+            crate::fasync::kill(tx.key(), crate::fasync::POLL_HUP);
         }
         if let Conn::Listening { backlog, .. } = &mut i.conn {
             backlog.clear(); // pending connections see EOF/ECONNRESET
@@ -444,6 +454,7 @@ impl SocketOps for UnixSocket {
                     s.inner.lock().name = dname.clone();
                     backlog.push_back(s.clone());
                     drop(di);
+                    dst.rx.ready();
                     Self::connect_to(&me, &s, my_cred(), lcred);
                     if let Conn::Connected { peer_name, .. } = &mut me.inner.lock().conn {
                         *peer_name = dname;
@@ -547,7 +558,7 @@ impl SocketOps for UnixSocket {
                     cred,
                 });
                 drop(s);
-                q.wake();
+                q.ready();
                 Some(Ok(buf.len()))
             });
         }
@@ -574,7 +585,7 @@ impl SocketOps for UnixSocket {
                     cred,
                 });
                 drop(s);
-                q.wake();
+                q.ready();
                 Some(Ok(k))
             });
             match r {
@@ -726,6 +737,20 @@ impl SocketOps for UnixSocket {
                 tx.wake();
             }
         }
+        // The peer of a connected socket hears of it (unix_shutdown):
+        // POLL_HUP if shut both ways, POLL_IN if it can no longer receive.
+        if let Conn::Connected { tx, .. } = &i.conn
+            && how != 0
+        {
+            let key = tx.key();
+            drop(i);
+            let why = if how == 2 {
+                crate::fasync::POLL_HUP
+            } else {
+                crate::fasync::POLL_IN
+            };
+            crate::fasync::kill(key, why);
+        }
         Ok(())
     }
 
@@ -788,6 +813,9 @@ impl SocketOps for UnixSocket {
 }
 
 impl Node for UnixSocket {
+    fn fasync_keys(&self) -> Vec<usize> {
+        alloc::vec![self.rx.key()]
+    }
     fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
         match w {
             crate::fs::Wait::Read if self.ty == 1 => Some("unix_stream_read_generic"),
