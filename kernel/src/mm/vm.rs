@@ -71,7 +71,7 @@ impl Vma {
     pub fn shared(&self) -> bool {
         self.flags & MAP_SHARED != 0
     }
-    fn pte_flags(&self, writable: bool) -> u64 {
+    pub fn pte_flags(&self, writable: bool) -> u64 {
         let mut f = P | U;
         if writable {
             f |= W;
@@ -198,6 +198,8 @@ pub struct Mm {
     root: u64,
     /// Active Linux AIO contexts belonging to this address space.
     pub aio: crate::sync::SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
+    /// Registered userfaultfd handlers watching ranges in this address space.
+    pub uffds: crate::sync::SpinLock<Vec<alloc::sync::Weak<crate::userfaultfd::UserfaultFd>>>,
 }
 
 impl Drop for Mm {
@@ -217,6 +219,7 @@ impl Mm {
         Ok(Arc::new(Mm {
             root,
             aio: crate::sync::SpinLock::new(BTreeMap::new()),
+            uffds: crate::sync::SpinLock::new(Vec::new()),
             inner: MmLock::new(MmInner {
                 stale: false,
                 deferred: Vec::new(),
