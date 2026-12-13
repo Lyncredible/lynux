@@ -272,6 +272,12 @@ pub trait Node: Send + Sync {
     fn seek_end(&self) -> u64 {
         self.stat().size
     }
+    /// Whether a mapping at byte offset `off` may be made (mmap fails
+    /// otherwise).
+    fn mmap_check(&self, off: u64) -> KResult<()> {
+        let _ = off;
+        Ok(())
+    }
     /// Physical frame holding page `idx` of the file (allocated if needed).
     fn get_page(&self, idx: u64) -> KResult<u64> {
         Err(ENODEV)
