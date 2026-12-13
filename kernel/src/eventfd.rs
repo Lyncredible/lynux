@@ -67,6 +67,10 @@ fn map(r: Result<KResult<usize>, WaitError>) -> KResult<usize> {
 }
 
 impl Node for EventFd {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        let _ = w;
+        Some("do_wait_intr_irq")
+    }
     fn fdinfo(&self) -> alloc::string::String {
         alloc::format!(
             "eventfd-count: {:16x}\neventfd-id: {}\neventfd-semaphore: {}\n",

@@ -203,6 +203,12 @@ impl End {
 }
 
 impl Node for End {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        Some(match w {
+            crate::fs::Wait::Write => "anon_pipe_write",
+            _ => "anon_pipe_read",
+        })
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 9,

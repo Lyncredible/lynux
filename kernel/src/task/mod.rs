@@ -157,6 +157,10 @@ pub struct Task {
     pub ptrace: ptrace::PtraceTask,
     pub times: acct::Times,
     pub ctr: acct::Counters,
+    /// The syscall being run, plus one (0: none): kept through the stops on
+    /// the way back to user mode, cleared on entry from user mode by an
+    /// interrupt or exception (Linux orig_ax), for /proc/PID/syscall, wchan.
+    pub sysno: AtomicU64,
     /// Scheduler statistics (/proc/pid/schedstat): ns on a CPU and waiting
     /// on the run queue, times run; when it last got a CPU or was queued.
     pub sched_stat: SchedStat,
@@ -579,6 +583,7 @@ pub fn new_task(
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
         ctr: acct::Counters::default(),
+        sysno: AtomicU64::new(0),
         sched_stat: SchedStat::default(),
         forked: AtomicBool::new(true),
         attrs: TaskAttrs::new(),

@@ -52,6 +52,9 @@ impl SignalFd {
 }
 
 impl Node for SignalFd {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        (w == crate::fs::Wait::Read).then_some("signalfd_dequeue")
+    }
     fn fdinfo(&self) -> alloc::string::String {
         alloc::format!("sigmask:\t{:016x}\n", *self.mask.lock())
     }

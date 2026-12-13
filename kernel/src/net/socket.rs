@@ -1088,6 +1088,14 @@ impl SocketOps for InetSocket {
 }
 
 impl Node for InetSocket {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        match w {
+            crate::fs::Wait::Accept => Some("inet_csk_accept"),
+            crate::fs::Wait::Read if self.stream => Some("wait_woken"),
+            crate::fs::Wait::Read => Some("__skb_wait_for_more_packets"),
+            crate::fs::Wait::Write => None,
+        }
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 8,

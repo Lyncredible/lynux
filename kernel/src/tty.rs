@@ -921,6 +921,9 @@ impl Drop for TtyNode {
 }
 
 impl Node for TtyNode {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        (w == crate::fs::Wait::Read).then_some("wait_woken")
+    }
     fn stat(&self) -> Stat {
         self.inode.stat()
     }
