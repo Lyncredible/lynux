@@ -1,6 +1,7 @@
 //! System call entry and dispatch (x86_64 Linux ABI).
 pub mod fs;
 pub mod futex;
+pub mod mempolicy;
 pub mod misc;
 pub mod mm;
 pub mod mount;
@@ -473,6 +474,16 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         444..=446 => Err(EOPNOTSUPP),
         // name_to_handle_at: no filesystem here exports file handles.
         303 => Err(EOPNOTSUPP),
+        329 => mm::sys_pkey_mprotect(a[0], a[1], a[2] as u32, i(a[3])),
+        330 => mm::sys_pkey_alloc(a[0], a[1]),
+        331 => mm::sys_pkey_free(i(a[0])),
+        462 => mm::sys_mseal(a[0], a[1], a[2]),
+        237 => mempolicy::sys_mbind(a[0], a[1], a[2], a[3], a[4], a[5]),
+        238 => mempolicy::sys_set_mempolicy(a[0], a[1], a[2]),
+        239 => mempolicy::sys_get_mempolicy(a[0], a[1], a[2], a[3], a[4]),
+        256 => mempolicy::sys_migrate_pages(a[0] as u32, a[1], a[2], a[3]),
+        279 => mempolicy::sys_move_pages(a[0] as u32, a[1], a[2], a[3], a[4], a[5]),
+        450 => mempolicy::sys_set_mempolicy_home_node(a[0], a[1], a[2], a[3]),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
         449 => futex::sys_futex_waitv(a[0], a[1] as u32, a[2] as u32, a[3], i(a[4])),
         454 => futex::sys_futex_wake(a[0], a[1], i(a[2]), a[3] as u32),

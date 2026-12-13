@@ -189,6 +189,10 @@ fn do_clone(
         crate::tty::process_forked(&me.process, &p);
         p
     };
+    let (seccomp, mempolicy) = {
+        let i = me.inner.lock();
+        (i.seccomp.clone(), i.mempolicy)
+    };
     let inner = TaskInner {
         mm: mm.clone(),
         files,
@@ -217,8 +221,9 @@ fn do_clone(
         },
         comm,
         fault: None,
-        seccomp: me.inner.lock().seccomp.clone(),
+        seccomp,
         restart: None,
+        mempolicy,
     };
     let mut ctf = *tf;
     ctf.rax = 0;

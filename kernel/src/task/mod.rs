@@ -73,6 +73,8 @@ pub struct TaskInner {
     pub seccomp: crate::seccomp::State,
     /// What restart_syscall(2) resumes after ERESTART_RESTARTBLOCK.
     pub restart: Option<Restart>,
+    /// set_mempolicy(2) policy, inherited by clone.
+    pub mempolicy: crate::mm::vm::MemPolicy,
 }
 
 pub type Restart = alloc::boxed::Box<dyn FnOnce() -> crate::errno::KResult<u64> + Send>;
@@ -473,6 +475,7 @@ fn make_idle() {
         fault: None,
         seccomp: Default::default(),
         restart: None,
+        mempolicy: Default::default(),
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
