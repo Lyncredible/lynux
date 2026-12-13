@@ -815,3 +815,158 @@ pub fn sys_personality(v: u32) -> KResult<u64> {
     }
     Ok(p.swap(v, core::sync::atomic::Ordering::Relaxed) as u64)
 }
+
+const CAP_DAC_READ_SEARCH: u32 = 2;
+const CAP_SYS_MODULE: u32 = 16;
+const CAP_SYS_PACCT: u32 = 20;
+const CAP_SYS_ADMIN: u32 = 21;
+const CAP_SYS_BOOT: u32 = 22;
+const CAP_SYS_TTY_CONFIG: u32 = 26;
+
+/// vhangup(2): hang up the current session's controlling terminal.
+pub fn sys_vhangup() -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_TTY_CONFIG) {
+        return Err(EPERM);
+    }
+    if let Some(t) = crate::tty::ctty(current().process.sid()) {
+        t.get().hangup();
+    }
+    Ok(0)
+}
+
+/// acct(2): enable or disable process accounting.
+pub fn sys_acct(name: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_PACCT) {
+        return Err(EPERM);
+    }
+    if name == 0 {
+        return Ok(0);
+    }
+    let path = uaccess::read_cstr(name, 4096)?;
+    let r = super::fs::lookup_at(super::fs::AT_FDCWD, &path, true)?;
+    match r.node.kind() {
+        crate::fs::Kind::Dir => Err(EISDIR),
+        crate::fs::Kind::File => Ok(0),
+        _ => Err(EACCES),
+    }
+}
+
+/// swapon(2): Lynux has no swap; validate flags, capability and target path.
+pub fn sys_swapon(path: u64, flags: u32) -> KResult<u64> {
+    if flags & !0x7ffff != 0 {
+        return Err(EINVAL);
+    }
+    if !crate::task::cred::capable(CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    let p = uaccess::read_cstr(path, 4096)?;
+    let r = super::fs::lookup_at(super::fs::AT_FDCWD, &p, true)?;
+    if r.node.kind() == crate::fs::Kind::Dir {
+        return Err(EISDIR);
+    }
+    Err(EINVAL)
+}
+
+/// swapoff(2): no active swap areas.
+pub fn sys_swapoff(path: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    let p = uaccess::read_cstr(path, 4096)?;
+    let _ = super::fs::lookup_at(super::fs::AT_FDCWD, &p, true)?;
+    Err(EINVAL)
+}
+
+/// init_module(2): no loadable kernel modules.
+pub fn sys_init_module(image: u64, len: u64, _param_values: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_MODULE) {
+        return Err(EPERM);
+    }
+    if len < 64 {
+        return Err(ENOEXEC);
+    }
+    let _ = uaccess::read_vec(image, 64)?;
+    Err(ENOEXEC)
+}
+
+/// finit_module(2): no loadable kernel modules.
+pub fn sys_finit_module(fd: i32, _param_values: u64, flags: u32) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_MODULE) {
+        return Err(EPERM);
+    }
+    if flags & !7 != 0 {
+        return Err(EINVAL);
+    }
+    let f = super::fs::file(fd)?;
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EBADF);
+    }
+    if f.writable() {
+        return Err(ETXTBSY);
+    }
+    Err(ENOEXEC)
+}
+
+/// delete_module(2): no modules are loaded.
+pub fn sys_delete_module(name: u64, _flags: u32) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_MODULE) {
+        return Err(EPERM);
+    }
+    let _ = uaccess::read_cstr(name, 64)?;
+    Err(ENOENT)
+}
+
+/// kexec_load(2): unloading (nr_segments == 0) succeeds; loading is unsupported.
+pub fn sys_kexec_load(_entry: u64, nr_segments: u64, segments: u64, flags: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_BOOT) {
+        return Err(EPERM);
+    }
+    if flags & !0xffff_000f != 0 {
+        return Err(EINVAL);
+    }
+    if nr_segments == 0 {
+        return Ok(0);
+    }
+    if nr_segments > 16 {
+        return Err(EINVAL);
+    }
+    let _ = uaccess::read::<[u64; 4]>(segments)?;
+    Err(EINVAL)
+}
+
+/// kexec_file_load(2): validate flags/fd; no image loader.
+pub fn sys_kexec_file_load(kernel_fd: i32, flags: u64) -> KResult<u64> {
+    if !crate::task::cred::capable(CAP_SYS_BOOT) {
+        return Err(EPERM);
+    }
+    if flags & !7 != 0 {
+        return Err(EINVAL);
+    }
+    if flags & 1 != 0 {
+        return Ok(0);
+    }
+    let f = super::fs::file(kernel_fd)?;
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EINVAL);
+    }
+    if f.writable() {
+        return Err(ETXTBSY);
+    }
+    Err(ENOEXEC)
+}
+
+/// open_by_handle_at(2): validate handle header and capability; no filesystem
+/// here exports file handles (matching name_to_handle_at).
+pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, _flags: u32) -> KResult<u64> {
+    let [bytes, _ty]: [u32; 2] = uaccess::read(handle)?;
+    if bytes == 0 || bytes > 128 {
+        return Err(EINVAL);
+    }
+    if !crate::task::cred::capable(CAP_DAC_READ_SEARCH) {
+        return Err(EPERM);
+    }
+    if mountdirfd != super::fs::AT_FDCWD {
+        let _ = super::fs::file(mountdirfd)?;
+    }
+    Err(EOPNOTSUPP)
+}

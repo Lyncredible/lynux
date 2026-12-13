@@ -1306,7 +1306,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 }
 
 pub fn root() -> Arc<dyn Node> {
-    const STATIC: [&str; 16] = [
+    const STATIC: [&str; 18] = [
         "self",
         "thread-self",
         "version",
@@ -1323,6 +1323,8 @@ pub fn root() -> Arc<dyn Node> {
         "net",
         "vmstat",
         "sysvipc",
+        "swaps",
+        "modules",
     ];
     Arc::new(Dir {
         ino: 1,
@@ -1421,6 +1423,10 @@ pub fn root() -> Arc<dyn Node> {
                 "loadavg" => genf(ino, || loadavg().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
                 "cmdline" => genf(ino, || b"lynux\n".to_vec()),
+                "swaps" => genf(ino, || {
+                    b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec()
+                }),
+                "modules" => genf(ino, Vec::new),
                 "sys" => sys_dir(),
                 "net" => Arc::new(Link {
                     ino,
@@ -1503,6 +1509,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "cap_last_cap",
                         "core_pattern",
                         "core_uses_pid",
+                        "acct",
                         "random",
                     ]
                     .iter()
@@ -1536,6 +1543,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => genf(115, || b"4194304\n".to_vec()),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
+                        "acct" => genf(120, || b"4\t2\t30\n".to_vec()),
                         "core_pattern" => Arc::new(CtlFile {
                             ino: 118,
                             owner: Box::new(|| (0, 0)),
