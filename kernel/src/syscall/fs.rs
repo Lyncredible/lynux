@@ -1627,6 +1627,65 @@ pub fn sys_splice(
     r
 }
 
+/// vmsplice: user memory to a pipe's write end, or a pipe's read end to user
+/// memory. Only SPLICE_F_NONBLOCK makes it nonblocking, not O_NONBLOCK.
+pub fn sys_vmsplice(fd: i32, iov: u64, cnt: u64, flags: u32) -> KResult<u64> {
+    if flags & !0xf != 0 {
+        return Err(EINVAL);
+    }
+    let f = io_file(fd)?;
+    let write = f.writable();
+    if !write && !f.readable() {
+        return Err(EBADF);
+    }
+    let segs = iovecs(iov, cnt)?;
+    if segs.iter().any(|&(_, l)| (l as i64) < 0) {
+        return Err(EINVAL);
+    }
+    let total = segs.iter().fold(0u64, |t, &(_, l)| t.saturating_add(l));
+    if total == 0 {
+        return Ok(0);
+    }
+    let end = crate::pipe::as_end(&*f.node).ok_or(EBADF)?;
+    let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+    if write {
+        let space = match end.wait_space(nonblock) {
+            Ok(n) => n,
+            Err(e) => return splice_pipe_err(Err(e)),
+        };
+        // Gather up to the free space, stopping at the first fault.
+        let mut data = Vec::new();
+        for (b, l) in segs {
+            let want = (l as usize).min(space - data.len());
+            match uaccess::read_vec(b, want) {
+                Ok(v) => data.extend(v),
+                Err(e) if data.is_empty() => return Err(e),
+                Err(_) => break,
+            }
+            if data.len() == space {
+                break;
+            }
+        }
+        splice_pipe_err(end.put(&data).map(|_| data.len()))
+    } else {
+        let data = end.take((total as usize).min(crate::pipe::PIPE_BUF_SIZE), nonblock)?;
+        let mut done = 0;
+        for (b, l) in segs {
+            if done == data.len() {
+                break;
+            }
+            let n = (l as usize).min(data.len() - done);
+            if let Err(e) = uaccess::write_bytes(b, &data[done..done + n]) {
+                // As Linux, a fault leaves the whole buffer in the pipe.
+                end.untake(&data);
+                return Err(e);
+            }
+            done += n;
+        }
+        Ok(done as u64)
+    }
+}
+
 pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     let (r, w) = crate::pipe::new_pair();
     let rf = File::new(r, O_RDONLY | (flags & O_NONBLOCK), String::new());
