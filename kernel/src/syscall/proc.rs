@@ -860,3 +860,98 @@ pub fn sys_setns(fd: i32, nstype: u64) -> KResult<u64> {
     crate::ns::setns_process(&p, nstype)?;
     Ok(0)
 }
+
+const KCMP_FILE: i32 = 0;
+const KCMP_VM: i32 = 1;
+const KCMP_FILES: i32 = 2;
+const KCMP_FS: i32 = 3;
+const KCMP_SIGHAND: i32 = 4;
+const KCMP_IO: i32 = 5;
+const KCMP_SYSVSEM: i32 = 6;
+const KCMP_EPOLL_TFD: i32 = 7;
+
+/// Order two kernel object addresses as Linux's kcmp_ptr does: through a
+/// per-boot, per-type obfuscation, so the order is stable but not the
+/// addresses.
+fn kcmp_ptr(a: usize, b: usize, ty: i32) -> u64 {
+    static COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut c = COOKIE.load(Ordering::Relaxed);
+    if c == 0 {
+        c = crate::dev::random_u64() | 1;
+        COOKIE.store(c, Ordering::Relaxed);
+    }
+    let x = c.rotate_left(8 * ty as u32);
+    let f = |v: usize| (v as u64 ^ x).wrapping_mul(x | 1);
+    let (a, b) = (f(a), f(b));
+    (a < b) as u64 | ((a > b) as u64) << 1
+}
+
+fn kcmp_file(t: &Task, fd: i32) -> KResult<usize> {
+    let files = t.files();
+    let f = files.lock().get(fd).map_err(|_| EBADF)?;
+    Ok(Arc::as_ptr(&f) as usize)
+}
+
+/// kcmp: whether two tasks share a kernel object. Lazily allocated objects
+/// (I/O context, SysV undo list) count as absent until a process uses them.
+pub fn sys_kcmp(pid1: i32, pid2: i32, ty: i32, idx1: u64, idx2: u64) -> KResult<u64> {
+    let t1 = crate::pidns::find_task(pid1 as u32).ok_or(ESRCH)?;
+    let t2 = crate::pidns::find_task(pid2 as u32).ok_or(ESRCH)?;
+    let me = current();
+    if !cred::may_access(&me.process, &t1.process) || !cred::may_access(&me.process, &t2.process) {
+        return Err(EPERM);
+    }
+    let same = |a: &Process, b: &Process| core::ptr::eq(a, b);
+    let (p1, p2) = (&*t1.process, &*t2.process);
+    let addr = |p: &Process| p as *const Process as usize;
+    let (a, b) = match ty {
+        KCMP_FILE => (kcmp_file(&t1, idx1 as i32)?, kcmp_file(&t2, idx2 as i32)?),
+        KCMP_VM => (
+            Arc::as_ptr(&t1.mm()) as usize,
+            Arc::as_ptr(&t2.mm()) as usize,
+        ),
+        KCMP_FILES => (
+            Arc::as_ptr(&t1.files()) as usize,
+            Arc::as_ptr(&t2.files()) as usize,
+        ),
+        KCMP_FS => (
+            Arc::as_ptr(&t1.fs()) as usize,
+            Arc::as_ptr(&t2.fs()) as usize,
+        ),
+        KCMP_SIGHAND => (addr(p1), addr(p2)),
+        KCMP_IO | KCMP_SYSVSEM => {
+            let used = |p: &Process| match ty {
+                KCMP_IO => p.ioprio.load(Ordering::Relaxed) != 0,
+                _ => p.sem_undo.load(Ordering::Relaxed),
+            };
+            let obj = |p: &Process| if used(p) { addr(p) } else { 0 };
+            if same(p1, p2) {
+                (0, 0)
+            } else {
+                (obj(p1), obj(p2))
+            }
+        }
+        KCMP_EPOLL_TFD => {
+            let slot = uaccess::read::<[u32; 3]>(idx2)?;
+            let a = kcmp_file(&t1, idx1 as i32)?;
+            let files = t2.files();
+            let ep = files.lock().get(slot[0] as i32).map_err(|_| EBADF)?;
+            let ep = ep
+                .node
+                .as_any()
+                .downcast_ref::<crate::epoll::Epoll>()
+                .ok_or(EINVAL)?;
+            (
+                a,
+                ep.target(slot[1] as i32, slot[2] as usize).ok_or(ENOENT)?,
+            )
+        }
+        _ => return Err(EINVAL),
+    };
+    // Epoll targets are files, ordered as KCMP_FILE.
+    Ok(kcmp_ptr(
+        a,
+        b,
+        if ty == KCMP_EPOLL_TFD { KCMP_FILE } else { ty },
+    ))
+}

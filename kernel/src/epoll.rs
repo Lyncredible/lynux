@@ -53,6 +53,22 @@ pub struct Epoll {
     ino: u64,
 }
 
+impl Epoll {
+    /// The address of the `off`-th file registered under descriptor `fd`,
+    /// in Linux's (file, fd) order (kcmp KCMP_EPOLL_TFD).
+    pub fn target(&self, fd: i32, off: usize) -> Option<usize> {
+        let mut v: Vec<usize> = self
+            .items
+            .lock()
+            .iter()
+            .filter(|i| i.fd == fd && i.file.strong_count() > 0)
+            .map(|i| i.file.as_ptr() as usize)
+            .collect();
+        v.sort_unstable();
+        v.get(off).copied()
+    }
+}
+
 /// Readiness of `f` for epoll: poll bits widened to epoll's u32 (same values).
 fn ready(f: &File, events: u32) -> u32 {
     f.node.poll() as u32 & (events | EPOLLERR | EPOLLHUP)

@@ -74,3 +74,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 53 | [Regular file range copies](tasks/53-copy-range.md) | [x] |
 | 54 | [File advice and synchronization on disks and pseudo-filesystems](tasks/54-file-advice.md) | [x] |
 | 55 | [Pipe transfers: tee, splice, vmsplice](tasks/55-pipe-transfers.md) | [~] |
+| 56 | [Process object comparison: kcmp](tasks/56-kcmp.md) | [x] |
