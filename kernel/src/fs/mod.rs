@@ -190,6 +190,19 @@ pub trait Node: Send + Sync {
     fn syncfs(&self) -> KResult<()> {
         Ok(())
     }
+    /// Pages in [first, last] held in memory (cachestat): a regular file is
+    /// resident unless its filesystem knows better; other nodes have none.
+    fn cached_pages(&self, first: u64, last: u64) -> u64 {
+        if self.kind() != Kind::File {
+            return 0;
+        }
+        let n = self.stat().size.div_ceil(4096);
+        if first >= n {
+            0
+        } else {
+            last.min(n - 1) - first + 1
+        }
+    }
     /// statfs(2) for the filesystem containing this node (None: tmpfs-like defaults).
     fn statfs(&self) -> Option<StatFs> {
         None

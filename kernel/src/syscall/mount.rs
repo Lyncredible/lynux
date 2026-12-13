@@ -335,8 +335,8 @@ pub fn sys_fsync(fd: i32) -> KResult<u64> {
     Ok(0)
 }
 
-fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
-    let s = node.statfs().unwrap_or_else(|| {
+pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
+    node.statfs().unwrap_or_else(|| {
         let (free, total) = crate::mm::frame::stats();
         StatFs {
             magic: 0x0102_1994, // TMPFS_MAGIC
@@ -349,7 +349,11 @@ fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
             namelen: 255,
             flags: 0,
         }
-    });
+    })
+}
+
+fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
+    let s = statfs_of(node);
     let mut b = [0u8; 120];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
     put(0, s.magic);
