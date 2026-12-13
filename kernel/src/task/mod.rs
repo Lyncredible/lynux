@@ -192,6 +192,12 @@ pub struct TaskAttrs {
     pub default_slack_ns: AtomicU64,
     pub loginuid: AtomicU32,
     pub sessionid: AtomicU32,
+    /// PR_SET_PDEATHSIG: sent when the parent thread exits (not inherited).
+    pub pdeathsig: AtomicU32,
+    /// prctl state bits (syscall::prctl::MCE_PROCESS, NOTSC, SSB_*, ...).
+    pub flags: AtomicU32,
+    /// PR_SET_SYSCALL_USER_DISPATCH (not inherited, ends at exec).
+    pub dispatch: crate::syscall::prctl::DispatchSlot,
 }
 
 impl TaskAttrs {
@@ -201,6 +207,9 @@ impl TaskAttrs {
             default_slack_ns: AtomicU64::new(50_000),
             loginuid: AtomicU32::new(u32::MAX),
             sessionid: AtomicU32::new(u32::MAX),
+            pdeathsig: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            dispatch: crate::syscall::prctl::new_dispatch(),
         }
     }
     pub fn inherit(&self, from: &TaskAttrs) {
@@ -210,6 +219,7 @@ impl TaskAttrs {
         self.default_slack_ns.store(s, r);
         self.loginuid.store(from.loginuid.load(r), r);
         self.sessionid.store(from.sessionid.load(r), r);
+        self.flags.store(from.flags.load(r), r);
     }
 }
 
@@ -396,6 +406,14 @@ pub struct Process {
     /// /proc/PID/coredump_filter bits (Linux keeps them in the mm flags;
     /// kept across fork and exec).
     pub coredump_filter: AtomicU32,
+    /// PR_SET_CHILD_SUBREAPER: adopts orphaned descendants (not inherited).
+    pub subreaper: AtomicBool,
+    /// syscall::prctl::MM_* (THP disable, KSM merge-any, MDWE).
+    pub mm_flags: AtomicU32,
+    /// PR_TIMER_CREATE_RESTORE_IDS: timer_create takes the id asked for.
+    pub timer_restore_ids: AtomicBool,
+    /// PR_FUTEX_HASH slots (0: the global hash).
+    pub futex_slots: AtomicU32,
 }
 
 impl Process {
@@ -461,6 +479,10 @@ impl Process {
             oom_victim: core::sync::atomic::AtomicBool::new(false),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
             coredump_filter: AtomicU32::new(0x33),
+            subreaper: AtomicBool::new(false),
+            mm_flags: AtomicU32::new(0),
+            timer_restore_ids: AtomicBool::new(false),
+            futex_slots: AtomicU32::new(0),
         })
     }
     pub fn pgid(&self) -> u32 {
@@ -830,6 +852,11 @@ pub fn schedule() {
         crate::mm::vm::activate(&nmm);
         drop(nmm);
         gdt::load_segs(psegs, nsegs, fs_base, gs_base);
+        // PR_SET_TSC: CR4.TSD follows the running thread.
+        let notsc = |t: &Task| t.attrs.flags.load(Ordering::Relaxed) & crate::syscall::prctl::NOTSC;
+        if notsc(&prev) != notsc(&next) {
+            crate::arch::set_tsc_disabled(notsc(&next) != 0);
+        }
         let prev_rsp = prev.ctx_rsp.get();
         let next_rsp = *next.ctx_rsp.get();
         // Transfer the current reference; the old one is released on the

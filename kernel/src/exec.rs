@@ -324,11 +324,16 @@ pub fn load(
     let rand_off = strings.len() as u64;
     strings.extend_from_slice(&rnd);
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
+    // In Linux's order (create_elf_tables, with x86's ARCH_DLINFO first).
     let auxv: Vec<(u64, u64)> = vec![
+        (AT_SYSINFO_EHDR, crate::vdso::VDSO_ADDR),
+        (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
+        (AT_HWCAP, cpuid_edx1()),
+        (AT_PAGESZ, PAGE),
+        (AT_CLKTCK, 100),
         (AT_PHDR, phdr),
         (AT_PHENT, 56),
         (AT_PHNUM, elf.phnum as u64),
-        (AT_PAGESZ, PAGE),
         (AT_BASE, interp_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, bias + elf.entry),
@@ -338,15 +343,11 @@ pub fn load(
         (AT_EGID, crate::userns::munge(cred.egid, true) as u64),
         (AT_SECURE, secure as u64),
         (AT_RANDOM, str_base + rand_off),
-        (AT_HWCAP, cpuid_edx1()),
         (AT_HWCAP2, 0),
+        (AT_EXECFN, str_base + execfn_off),
+        (AT_PLATFORM, str_base + plat_off),
         (AT_RSEQ_FEATURE_SIZE, 28),
         (AT_RSEQ_ALIGN, 32),
-        (AT_CLKTCK, 100),
-        (AT_PLATFORM, str_base + plat_off),
-        (AT_EXECFN, str_base + execfn_off),
-        (AT_SYSINFO_EHDR, crate::vdso::VDSO_ADDR),
-        (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
         (AT_NULL, 0),
     ];
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;

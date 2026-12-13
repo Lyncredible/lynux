@@ -228,6 +228,13 @@ fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R>
     if (c.euid, c.egid, c.fsuid, c.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid) {
         p.dumpable
             .store(false, core::sync::atomic::Ordering::Relaxed);
+        // The parent may not signal it any more (PR_SET_PDEATHSIG).
+        if super::has_current() && core::ptr::eq(super::current().process.as_ref(), p) {
+            super::current()
+                .attrs
+                .pdeathsig
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
     }
     *c = new;
     Ok(r)

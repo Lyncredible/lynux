@@ -74,11 +74,26 @@ pub fn do_exit_thread() -> ! {
         }
     }
     drop(files);
-    let last = {
+    let (last, heir) = {
         let mut th = p.threads.lock();
         th.retain(|x| x.tid != t.tid);
-        th.is_empty()
+        (th.is_empty(), th.first().map(|x| x.tid))
     };
+    // Children this thread created now belong to another thread of the
+    // group (Linux's real_parent is a thread): their parent-death signal.
+    if let Some(heir) = heir {
+        let mine: Vec<Arc<Process>> = p
+            .children
+            .lock()
+            .iter()
+            .filter(|c| c.parent_tid.load(Ordering::Relaxed) == t.tid)
+            .cloned()
+            .collect();
+        for c in mine {
+            c.parent_tid.store(heir, Ordering::Relaxed);
+            send_pdeathsig(&c);
+        }
+    }
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
     unregister_task(t.tid);
@@ -141,29 +156,78 @@ fn process_exit(p: &Arc<Process>) {
     }
     // Reparent children to the nearest live namespace init (Linux
     // child_reaper): this process's namespace's, else an ancestor's.
+    // A live subreaper ancestor (PR_SET_CHILD_SUBREAPER) comes first.
     let children = core::mem::take(&mut *p.children.lock());
     if !children.is_empty() {
-        let init = reaper_for(&pidns, p.pid);
+        let init = subreaper_for(p, &pidns).unwrap_or_else(|| reaper_for(&pidns, p.pid));
         for c in children.iter() {
             *c.parent.lock() = Arc::downgrade(&init);
+            c.parent_tid.store(init.pid, Ordering::Relaxed);
         }
-        init.children.lock().extend(children);
+        init.children.lock().extend(children.iter().cloned());
         init.child_wait.wake_all();
+        for c in children.iter() {
+            send_pdeathsig(c);
+            // A zombie tells its new parent (or is reaped if it ignores SIGCHLD).
+            if c.zombie.lock().is_some() {
+                notify_or_reap(c, &init);
+            }
+        }
     }
     *p.zombie.lock() = Some(status);
     super::wait::poll_wake(); // pidfd readiness
     let parent = p.parent();
     if let Some(parent) = parent {
-        let a = parent.sig.lock().actions[SIGCHLD as usize];
-        if a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0 {
-            // Auto-reap.
-            parent.children.lock().retain(|c| c.pid != p.pid);
-            unregister_process(p.pid);
-            parent.child_wait.wake_all();
-        } else {
-            signal::notify_parent(p, SIGCHLD);
-        }
+        notify_or_reap(p, &parent);
     }
+}
+
+/// `p` became a zombie of `parent`: SIGCHLD, or auto-reaped if the parent
+/// ignores SIGCHLD (or set SA_NOCLDWAIT).
+fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>) {
+    let a = parent.sig.lock().actions[SIGCHLD as usize];
+    if a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0 {
+        parent.children.lock().retain(|c| c.pid != p.pid);
+        unregister_process(p.pid);
+        parent.child_wait.wake_all();
+    } else {
+        signal::notify_parent(p, SIGCHLD);
+    }
+}
+
+/// The parent thread of `c` exited: each of its threads' PR_SET_PDEATHSIG
+/// signal goes to the process (SI_USER from the exiting parent).
+fn send_pdeathsig(c: &Arc<Process>) {
+    let sigs: Vec<u32> = c
+        .threads
+        .lock()
+        .iter()
+        .map(|t| t.attrs.pdeathsig.load(Ordering::Relaxed))
+        .filter(|&s| s != 0)
+        .collect();
+    for s in sigs {
+        let _ = signal::send_process_info(c, s, Some(signal::sender(c, 0)));
+    }
+}
+
+/// The nearest live ancestor of `p` that is a child subreaper, below the
+/// namespace's reaper.
+fn subreaper_for(p: &Arc<Process>, ns: &Arc<crate::pidns::PidNs>) -> Option<Arc<Process>> {
+    let ns_reaper = ns.reaper();
+    let mut a = p.parent();
+    while let Some(x) = a {
+        if ns_reaper.as_ref().is_some_and(|r| Arc::ptr_eq(r, &x)) || x.pid == 1 {
+            return None;
+        }
+        if x.subreaper.load(Ordering::Relaxed)
+            && x.zombie.lock().is_none()
+            && !x.threads.lock().is_empty()
+        {
+            return Some(x);
+        }
+        a = x.parent();
+    }
+    None
 }
 
 /// The process that adopts orphans of `dying` in `ns`.

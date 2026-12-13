@@ -485,6 +485,19 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
     timer_clock(clock)?;
     let t = current();
     let p = &t.process;
+    // PR_TIMER_CREATE_RESTORE_IDS: the id to use is in *idp (0..INT_MAX).
+    let want = if p
+        .timer_restore_ids
+        .load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let id = uaccess::read::<i32>(idp)?;
+        if id < 0 {
+            return Err(EINVAL);
+        }
+        Some(id)
+    } else {
+        None
+    };
     let mut sev = (SIGEV_SIGNAL, crate::task::signal::SIGALRM as i32);
     let (signo, thread, value) = if sevp == 0 {
         (crate::task::signal::SIGALRM, None, None)
@@ -510,7 +523,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
             _ => return Err(EINVAL),
         }
     };
-    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev);
+    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev, want)?;
     if let Err(e) = uaccess::write::<i32>(idp, id) {
         crate::task::itimer::delete(p, id);
         return Err(e);
