@@ -69,6 +69,7 @@ def register(test):
     test("sysadmin", "init=/tests/sysadmin", ["root ok", "user ok", "proc ok", "TEST PASS sysadmin"], initrd="build/rootfs-base.cpio")
     test("rseq", "init=/tests/rseq", ["reg ok", "abort ok", "cpu ok", "TEST PASS rseq"], initrd="build/rootfs-base.cpio")
     test("fsnsquota", "init=/tests/fsnsquota", ["open_tree_attr ok", "file_attr ok", "listns ok", "quota ok", "TEST PASS fsnsquota"], initrd="build/rootfs-base.cpio")
+    test("statmount", "init=/tests/statmount", ["listmount ok", "statmount ok", "TEST PASS statmount"], initrd="build/rootfs-base.cpio")
     test("uffd", "init=/tests/uffd", ["api ok", "faults ok", "sigbus ok", "TEST PASS uffd"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
