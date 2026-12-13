@@ -57,6 +57,9 @@ impl Drop for Master {
 }
 
 impl Node for Master {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        (w == crate::fs::Wait::Read).then_some("wait_woken")
+    }
     fn stat(&self) -> Stat {
         self.inode.stat()
     }
@@ -198,6 +201,9 @@ impl PtsInode {
 }
 
 impl Node for PtsInode {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        (w == crate::fs::Wait::Read).then_some("wait_woken")
+    }
     fn stat(&self) -> Stat {
         let (uid, gid, mode) = self.owner();
         Stat {

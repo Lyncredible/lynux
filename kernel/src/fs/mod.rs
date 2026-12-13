@@ -160,6 +160,14 @@ pub const POLLRDNORM: u16 = 0x40;
 pub const POLLWRNORM: u16 = 0x100;
 pub const POLLRDHUP: u16 = 0x2000;
 
+/// What a syscall blocked on a file waits for (Node::wchan).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    Read,
+    Write,
+    Accept,
+}
+
 /// A filesystem object: regular file, directory, device, pipe, socket...
 /// Default methods return the error appropriate for an object lacking that capability.
 #[allow(unused_variables)]
@@ -312,6 +320,12 @@ pub trait Node: Send + Sync {
     fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
         let _ = (mode, linkable);
         Err(EOPNOTSUPP)
+    }
+    /// The Linux function a task blocked in `w` on this file sleeps in
+    /// (/proc/PID/wchan, stack), if known.
+    fn wchan(&self, w: Wait) -> Option<&'static str> {
+        let _ = w;
+        None
     }
     /// The calling process may access this node regardless of its mode.
     fn own_access(&self) -> bool {

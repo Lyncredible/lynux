@@ -788,6 +788,13 @@ impl SocketOps for UnixSocket {
 }
 
 impl Node for UnixSocket {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        match w {
+            crate::fs::Wait::Read if self.ty == 1 => Some("unix_stream_read_generic"),
+            crate::fs::Wait::Read | crate::fs::Wait::Accept => Some("__skb_wait_for_more_packets"),
+            crate::fs::Wait::Write => None,
+        }
+    }
     /// Descriptors in flight to this socket (to its pending connections
     /// when listening).
     fn fdinfo(&self) -> alloc::string::String {

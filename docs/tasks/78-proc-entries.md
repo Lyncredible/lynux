@@ -22,10 +22,18 @@ Remaining. Test: `procent`, identical to Linux 7.0
 - [x] timers: POSIX timers newest first, with notify kind and target.
 - [x] Thread dirs lack task, autogroup, timens_offsets, mountstats,
   coredump_filter, timers, timerslack_ns.
+- [x] io: read/write syscall counts and bytes (read, pread, readv,
+  sendfile, copy_file_range...), block I/O; the process adds exited
+  threads and reaped children. syscall: number, arguments, sp, pc (kept
+  through stops, as orig_ax), "running". wchan: the Linux 7.0 function
+  for the syscall and file kind (Node::wchan); stack: that frame plus the
+  syscall entry, offsets 0. Read-time ptrace checks (stack also needs
+  CAP_SYS_ADMIN). Tests `procio`, `wchan`.
 
 ## Remaining
 
-- [ ] io (I/O accounting), syscall, wchan, stack.
+- [ ] Block I/O counts (read_bytes, write_bytes) come from the block
+  layer, not page-cache dirtying; cancelled_write_bytes is 0.
 - [ ] pagemap, clear_refs, map_files.
 - [x] coredump honours coredump_filter (task 28).
 - [ ] Directory order: getdents lists by name (Linux: table order for

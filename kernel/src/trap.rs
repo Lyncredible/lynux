@@ -43,6 +43,9 @@ const EXC_NAMES: [&str; 32] = [
 
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler(tf: &mut TrapFrame) {
+    if tf.from_user() {
+        crate::task::current().sysno.store(0, Ordering::Relaxed);
+    }
     match tf.vector {
         IRQ_TIMER => {
             time::TICKS.fetch_add(1, Ordering::Relaxed);

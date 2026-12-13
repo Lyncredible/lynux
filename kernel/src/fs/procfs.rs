@@ -812,7 +812,7 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
         tpgid
     };
     let ((u, st), ctr, (cu, cs), cctr) = match thread {
-        Some(t) => (t.times.get(), t.ctr.get(), (0, 0), [0; 6]),
+        Some(t) => (t.times.get(), t.ctr.get(), (0, 0), [0; task::acct::N]),
         None => (
             process_times(p),
             process_counters(p),
@@ -1488,13 +1488,159 @@ fn pid_numa_maps(t: &task::Task) -> String {
     s
 }
 
+/// A /proc/PID file read only by who may inspect the process (Linux
+/// ptrace_may_access, checked at read time); `admin`: also needs
+/// CAP_SYS_ADMIN (stack).
+struct Guarded {
+    pid: u32,
+    admin: bool,
+    inner: Arc<dyn Node>,
+}
+
+fn guarded(pid: u32, admin: bool, inner: Arc<dyn Node>) -> Arc<dyn Node> {
+    Arc::new(Guarded { pid, admin, inner })
+}
+
+impl Node for Guarded {
+    fn stat(&self) -> Stat {
+        self.inner.stat()
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        let inner = self.inner.clone().open(f)?;
+        Ok(guarded(self.pid, self.admin, inner))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        let p = task::find_process(self.pid).ok_or(ESRCH)?;
+        if !task::cred::may_access(&task::current().process, &p)
+            || (self.admin && !task::cred::capable(21))
+        {
+            return Err(EACCES);
+        }
+        self.inner.read_at(off, buf, nb)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/PID/io: the read and write syscall counts and bytes, and block
+/// I/O, of the thread, or of the process with its exited threads and
+/// reaped children.
+fn io_text(sel: Sel) -> Vec<u8> {
+    let c = match sel.tid {
+        Some(_) => sel.thread().map(|t| t.ctr.get()),
+        None => task::find_process(sel.pid)
+            .map(|p| task::acct::reaped_counters(&p))
+            .ok_or(ENOENT),
+    };
+    let Ok(c) = c else {
+        return Vec::new();
+    };
+    use task::acct::*;
+    format!(
+        "rchar: {}\nwchar: {}\nsyscr: {}\nsyscw: {}\nread_bytes: {}\nwrite_bytes: {}\ncancelled_write_bytes: 0\n",
+        c[RCHAR],
+        c[WCHAR],
+        c[SYSCR],
+        c[SYSCW],
+        c[INBLOCK] * 512,
+        c[OUBLOCK] * 512
+    )
+    .into_bytes()
+}
+
+/// The Linux function a blocked thread sleeps in (/proc/PID/wchan): from
+/// its syscall and, for file I/O, the file; "0" when running.
+fn wchan_of(t: &task::Task) -> &'static str {
+    use crate::fs::Wait;
+    use task::State;
+    match t.state() {
+        State::Running | State::Runnable | State::Dead => return "0",
+        State::Stopped if t.ptrace.st.lock().stopped => return "ptrace_stop",
+        State::Stopped => return "do_signal_stop",
+        _ => {}
+    }
+    let nr = t.sysno.load(core::sync::atomic::Ordering::Relaxed);
+    if nr == 0 {
+        return "0";
+    }
+    let nr = nr - 1;
+    let fd_wait = match nr {
+        0 | 17 | 19 | 45 | 47 | 295 | 299 | 327 => Some(Wait::Read),
+        1 | 18 | 20 | 44 | 46 | 296 | 307 | 328 => Some(Wait::Write),
+        43 | 288 => Some(Wait::Accept),
+        _ => None,
+    };
+    if let Some(w) = fd_wait {
+        let fd = t.trap_frame().rdi as i32;
+        let f = t.files().lock().get(fd).ok();
+        return f.and_then(|f| f.node.wchan(w)).unwrap_or("0");
+    }
+    match nr {
+        35 | 230 => "hrtimer_nanosleep",
+        34 => "__do_sys_pause",
+        130 => "sigsuspend.isra.0",
+        128 => "do_sigtimedwait.isra.0",
+        202 => "futex_do_wait",
+        7 | 23 | 270 | 271 => "poll_schedule_timeout.constprop.0",
+        232 | 281 | 441 => "ep_poll",
+        61 | 247 => "do_wait",
+        69 => "do_msgsnd",
+        70 => "do_msgrcv",
+        65 | 220 => "__do_semtimedop",
+        72 => "fcntl_setlk",
+        73 => "locks_lock_inode_wait",
+        2 | 257 | 437 => "wait_for_partner",
+        56 | 58 | 435 => "kernel_clone",
+        _ => "0",
+    }
+}
+
+/// /proc/PID/syscall: "running", or the syscall number, its arguments and
+/// the user stack and instruction pointers ("-1 sp pc" outside one).
+fn syscall_text(t: &task::Task) -> String {
+    let cur = core::ptr::eq(t, task::current());
+    if !cur && matches!(t.state(), task::State::Running | task::State::Runnable) {
+        return "running\n".into();
+    }
+    let tf = t.trap_frame();
+    let nr = t.sysno.load(core::sync::atomic::Ordering::Relaxed);
+    if nr == 0 {
+        return format!("-1 {:#x} {:#x}\n", tf.rsp, tf.rip);
+    }
+    let a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
+    format!(
+        "{} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}\n",
+        (nr - 1) as i32,
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        a[4],
+        a[5],
+        tf.rsp,
+        tf.rip
+    )
+}
+
+/// /proc/PID/stack: the blocking function and the syscall entry (offsets
+/// are not meaningful here); empty when running.
+fn stack_text(t: &task::Task) -> String {
+    match wchan_of(t) {
+        "0" => String::new(),
+        w => format!(
+            "[<0>] {w}+0x0/0x0\n[<0>] do_syscall_64+0x0/0x0\n[<0>] entry_SYSCALL_64_after_hwframe+0x0/0x0\n"
+        ),
+    }
+}
+
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
     task_dir(Sel { pid, tid: None })
 }
 
 /// Entries of /proc/PID (process) and /proc/PID/task/TID (thread), in
 /// Linux's order, with Linux's permission bits.
-const NAMES: [(&str, Kind, u32); 50] = [
+const NAMES: [(&str, Kind, u32); 54] = [
     ("task", Kind::Dir, 0o555),
     ("fd", Kind::Dir, 0o500),
     ("fdinfo", Kind::Dir, 0o555),
@@ -1509,6 +1655,7 @@ const NAMES: [(&str, Kind, u32); 50] = [
     ("autogroup", Kind::File, 0o644),
     ("timens_offsets", Kind::File, 0o644),
     ("comm", Kind::File, 0o644),
+    ("syscall", Kind::File, 0o400),
     ("cmdline", Kind::File, 0o444),
     ("stat", Kind::File, 0o444),
     ("statm", Kind::File, 0o444),
@@ -1525,6 +1672,8 @@ const NAMES: [(&str, Kind, u32); 50] = [
     ("smaps", Kind::File, 0o444),
     ("smaps_rollup", Kind::File, 0o444),
     ("attr", Kind::Dir, 0o555),
+    ("wchan", Kind::File, 0o444),
+    ("stack", Kind::File, 0o400),
     ("schedstat", Kind::File, 0o444),
     ("latency", Kind::File, 0o444),
     ("cgroup", Kind::File, 0o444),
@@ -1535,6 +1684,7 @@ const NAMES: [(&str, Kind, u32); 50] = [
     ("loginuid", Kind::File, 0o644),
     ("sessionid", Kind::File, 0o444),
     ("coredump_filter", Kind::File, 0o644),
+    ("io", Kind::File, 0o400),
     ("uid_map", Kind::File, 0o644),
     ("gid_map", Kind::File, 0o644),
     ("projid_map", Kind::File, 0o644),
@@ -2051,6 +2201,33 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "autogroup" => ctl(pid, ino, mode, || Ok(Vec::new()), |_, _| Err(EINVAL)),
                 "mountstats" => pidf(pid, ino, mode, move || mountstats(pid).into_bytes()),
                 "attr" => attr_dir(sel),
+                "io" => guarded(pid, false, pidf(pid, ino, mode, move || io_text(sel))),
+                "syscall" => guarded(
+                    pid,
+                    false,
+                    pidf(pid, ino, mode, move || {
+                        sel.thread()
+                            .map(|t| syscall_text(&t))
+                            .unwrap_or_default()
+                            .into_bytes()
+                    }),
+                ),
+                "stack" => guarded(
+                    pid,
+                    true,
+                    pidf(pid, ino, mode, move || {
+                        sel.thread()
+                            .map(|t| stack_text(&t))
+                            .unwrap_or_default()
+                            .into_bytes()
+                    }),
+                ),
+                "wchan" => pidf(pid, ino, mode, move || {
+                    let ok = task::find_process(pid)
+                        .is_some_and(|p| task::cred::may_access(&task::current().process, &p));
+                    let w = sel.thread().ok().filter(|_| ok).map(|t| wchan_of(&t));
+                    w.unwrap_or("0").as_bytes().to_vec()
+                }),
                 "latency" => ctl(
                     pid,
                     ino,

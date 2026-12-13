@@ -34,13 +34,16 @@ impl Times {
     }
 }
 
-/// Event counts of a task (getrusage, /proc/pid/stat): page faults
-/// without and with I/O, voluntary and involuntary context switches,
-/// 512-byte blocks read and written.
+/// Event counts of a task (getrusage, /proc/pid/stat, /proc/pid/io): page
+/// faults without and with I/O, voluntary and involuntary context switches,
+/// 512-byte blocks read and written; bytes and calls of read and write
+/// syscalls.
 #[derive(Default)]
 pub struct Counters {
-    pub c: [AtomicU64; 6],
+    pub c: [AtomicU64; N],
 }
+
+pub const N: usize = 10;
 
 pub const MINFLT: usize = 0;
 pub const MAJFLT: usize = 1;
@@ -48,12 +51,30 @@ pub const NVCSW: usize = 2;
 pub const NIVCSW: usize = 3;
 pub const INBLOCK: usize = 4;
 pub const OUBLOCK: usize = 5;
+pub const RCHAR: usize = 6;
+pub const WCHAR: usize = 7;
+pub const SYSCR: usize = 8;
+pub const SYSCW: usize = 9;
+
+/// A read (`write` false) or write syscall of the current task moved
+/// `r` bytes (Linux add_rchar/inc_syscr: bytes only on success).
+pub fn rw_syscall(write: bool, r: &crate::errno::KResult<u64>) {
+    let t = current();
+    let n = *r.as_ref().unwrap_or(&0);
+    let (b, c) = if write {
+        (WCHAR, SYSCW)
+    } else {
+        (RCHAR, SYSCR)
+    };
+    t.ctr.inc(b, n);
+    t.ctr.inc(c, 1);
+}
 
 impl Counters {
-    pub fn get(&self) -> [u64; 6] {
+    pub fn get(&self) -> [u64; N] {
         core::array::from_fn(|i| self.c[i].load(Ordering::Relaxed))
     }
-    pub fn add(&self, v: [u64; 6]) {
+    pub fn add(&self, v: [u64; N]) {
         for (c, v) in self.c.iter().zip(v) {
             c.fetch_add(v, Ordering::Relaxed);
         }
@@ -63,12 +84,12 @@ impl Counters {
     }
 }
 
-fn sum(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+fn sum(a: [u64; N], b: [u64; N]) -> [u64; N] {
     core::array::from_fn(|i| a[i] + b[i])
 }
 
 /// Counts of all live and exited threads of `p`.
-pub fn process_counters(p: &Process) -> [u64; 6] {
+pub fn process_counters(p: &Process) -> [u64; N] {
     let mut v = p.dead_ctr.get();
     for t in p.threads.lock().iter() {
         v = sum(v, t.ctr.get());
@@ -77,7 +98,7 @@ pub fn process_counters(p: &Process) -> [u64; 6] {
 }
 
 /// Counts of an exited child and its reaped children (wait4 rusage).
-pub fn reaped_counters(c: &Process) -> [u64; 6] {
+pub fn reaped_counters(c: &Process) -> [u64; N] {
     sum(process_counters(c), c.child_ctr.get())
 }
 
@@ -183,7 +204,7 @@ pub fn note_rss(p: &Process, mm: &crate::mm::vm::Mm) -> u64 {
 }
 
 /// Fill a struct rusage.
-pub fn rusage(times: (u64, u64), maxrss_kb: u64, ctr: [u64; 6]) -> [u8; 144] {
+pub fn rusage(times: (u64, u64), maxrss_kb: u64, ctr: [u64; N]) -> [u8; 144] {
     let mut b = [0u8; 144];
     let tv = |ns: u64| -> [u8; 16] {
         let mut x = [0u8; 16];

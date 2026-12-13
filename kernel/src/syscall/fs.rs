@@ -575,13 +575,24 @@ pub fn sys_read(fd: i32, buf: u64, len: u64) -> KResult<u64> {
         return Err(EISDIR);
     }
     let r = do_read(&f, buf, len, None);
+    rw_acct(false, &r);
     io_event(&f, &r, crate::inotify::IN_ACCESS);
     r
 }
 
+/// /proc/PID/io counts: as vfs_read/vfs_write, not when the file isn't
+/// open for it.
+fn rw_acct(write: bool, r: &KResult<u64>) {
+    if !matches!(r, Err(EBADF)) {
+        crate::task::acct::rw_syscall(write, r);
+    }
+}
+
 pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     let f = file(fd)?;
-    modified(&f, do_write(&f, buf, len, None))
+    let r = do_write(&f, buf, len, None);
+    rw_acct(true, &r);
+    modified(&f, r)
 }
 
 pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
@@ -593,6 +604,7 @@ pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let r = do_read(&f, buf, len, Some(off));
+    rw_acct(false, &r);
     io_event(&f, &r, crate::inotify::IN_ACCESS);
     r
 }
@@ -611,7 +623,9 @@ pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     } else {
         off
     };
-    modified(&f, do_write(&f, buf, len, Some(off)))
+    let r = do_write(&f, buf, len, Some(off));
+    rw_acct(true, &r);
+    modified(&f, r)
 }
 
 pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
@@ -631,6 +645,7 @@ pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
 pub fn sys_readv(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let f = file(fd)?;
     let r = readv(&f, iov, cnt, off);
+    crate::task::acct::rw_syscall(false, &r);
     io_event(&f, &r, crate::inotify::IN_ACCESS);
     r
 }
@@ -657,6 +672,7 @@ fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
 pub fn sys_writev(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let f = file(fd)?;
     let r = writev(&f, iov, cnt, off);
+    crate::task::acct::rw_syscall(true, &r);
     modified(&f, r)
 }
 
@@ -2116,6 +2132,8 @@ pub fn sys_copy_file_range(
     let copied = dst.node.write_at(y, &buf[..n], false)? as u64;
     io_event(&src, &Ok(copied), crate::inotify::IN_ACCESS);
     io_event(&dst, &Ok(copied), crate::inotify::IN_MODIFY);
+    crate::task::acct::rw_syscall(false, &Ok(copied));
+    crate::task::acct::rw_syscall(true, &Ok(copied));
     for (f, p, pos) in [(&src, ip, x), (&dst, op, y)] {
         if p == 0 {
             *f.pos.lock() = pos + copied;
@@ -2128,6 +2146,11 @@ pub fn sys_copy_file_range(
 
 pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     let r = sendfile(out, inp, offp, count);
+    // Counted once both files are open for it (Linux do_sendfile).
+    if !matches!(r, Err(EBADF)) {
+        crate::task::acct::rw_syscall(false, &r);
+        crate::task::acct::rw_syscall(true, &r);
+    }
     if let (Ok(fi), Ok(fo)) = (file(inp), file(out)) {
         io_event(&fi, &r, crate::inotify::IN_ACCESS);
         io_event(&fo, &r, crate::inotify::IN_MODIFY);
@@ -2524,5 +2547,6 @@ pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResul
         _ if append => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
         o => writev(&f, iov, cnt, Some(o)),
     };
+    crate::task::acct::rw_syscall(true, &r);
     modified(&f, r)
 }

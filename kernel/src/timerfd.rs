@@ -211,6 +211,10 @@ pub fn tick(now: u64) {
 }
 
 impl Node for TimerFd {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        let _ = w;
+        Some("do_wait_intr_irq")
+    }
     fn fdinfo(&self) -> alloc::string::String {
         let (value, interval) = self.get();
         let (ticks, flags) = {

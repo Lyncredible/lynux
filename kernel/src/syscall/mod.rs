@@ -102,6 +102,9 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         nr = tf.error;
         a = [tf.rdi, tf.rsi, tf.rdx, tf.r10, tf.r8, tf.r9];
     }
+    crate::task::current()
+        .sysno
+        .store(nr.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
     let r = if ptraced && nr == u64::MAX {
         Ok(tf.rax) // skipped by the tracer
     } else {

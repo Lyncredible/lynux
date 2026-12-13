@@ -417,6 +417,9 @@ pub fn cookie() -> u32 {
 }
 
 impl Node for Inotify {
+    fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
+        (w == crate::fs::Wait::Read).then_some("wait_woken")
+    }
     fn fdinfo(&self) -> String {
         let st = self.st.lock();
         let mut out = String::new();
