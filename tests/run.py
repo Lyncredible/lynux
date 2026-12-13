@@ -120,7 +120,7 @@ def run_one(name, t, verbose):
                 ok = False
                 out += "\ndisk check failed:\n" + (r.stdout + r.stderr)[-3000:]
     if verbose or not ok:
-        sys.stdout.write(out[-6000:] + "\n")
+        sys.stdout.write(out[-int(os.environ.get("LYNUX_TAIL", "6000")):] + "\n")
     msg = "%.1fs exit=%s" % (dt, code)
     if missing:
         msg += " missing=%r" % missing
