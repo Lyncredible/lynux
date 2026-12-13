@@ -23,6 +23,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Newer than some build hosts' headers.
+#ifndef STATX_MNT_ID_UNIQUE
+#define STATX_MNT_ID_UNIQUE 0x4000U
+#endif
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x2000
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
 static unsigned long long mnt_of(int fd, const char *p) {
     struct statx x;
     if (statx(fd, p, p[0] ? 0 : AT_EMPTY_PATH, STATX_BASIC_STATS, &x)) return 0;
