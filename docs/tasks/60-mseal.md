@@ -9,7 +9,7 @@
 - [x] Protection keys as on a CPU without PKU (this machine): pkey_alloc
   ENOSPC, pkey_free EINVAL, pkey_mprotect only with key -1.
 - [ ] shmdt of a sealed attachment.
-- [ ] /proc/pid/smaps (VmFlags "sl").
+- [x] /proc/pid/smaps (VmFlags "sl").
 
 Compare `tools/linux-ref.sh build/user/bin/mseal build/rootfs-base.cpio`
 with `python3 tests/run.py -k mseal`.
