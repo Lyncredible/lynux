@@ -1376,7 +1376,10 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
         }),
         get: Box::new(move |name| {
             let p = task::find_process(pid).ok_or(ENOENT)?;
-            sel.thread()?;
+            // A zombie keeps its /proc/PID entries; a gone thread does not.
+            if sel.tid.is_some() {
+                sel.thread()?;
+            }
             if !has_entry(sel, name) {
                 return Err(ENOENT);
             }
