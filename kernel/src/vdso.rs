@@ -1,14 +1,11 @@
-//! Minimal x86-64 vDSO ELF shared object (`linux-vdso.so.1`) mapped at
-//! `VDSO_ADDR` and advertised via `AT_SYSINFO_EHDR`.
+//! Minimal x86-64 vDSO ELF shared object (`linux-vdso.so.1`), mapped at exec
+//! below `[vvar]`/`[vvar_vclock]` and advertised via `AT_SYSINFO_EHDR`.
 //!
 //! Exports `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
 //! `__vdso_getcpu`, `__vdso_clock_getres` (and their weak aliases) under
 //! version `LINUX_2.6`. Each entry executes the corresponding Linux syscall
 //! so time namespaces, seccomp and ptrace automatically apply.
 use alloc::vec::Vec;
-
-/// User virtual address of the 4 KiB `[vdso]` mapping (between MMAP_TOP and stack).
-pub const VDSO_ADDR: u64 = 0x7fff_fe00_0000;
 
 fn elf_hash(s: &[u8]) -> u32 {
     let mut h = 0u32;

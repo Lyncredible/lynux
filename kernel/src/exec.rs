@@ -232,6 +232,9 @@ pub fn load(
     let elf = parse(node)?;
     let mm = Mm::new()?;
     let mut m = mm.inner.lock();
+    // setup_new_exec: the mmap area ends below the stack's rlimit.
+    let stack_rlimit = crate::task::current().process.rlimits.lock()[3].0;
+    m.layout.mmap_base = crate::mm::vm::mmap_base(stack_rlimit);
     let bias = if elf.ty == ET_DYN { PIE_BASE } else { 0 };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     {
@@ -251,6 +254,7 @@ pub fn load(
             start_data: sd + bias,
             end_data: ed + bias,
             start_stack: 0,
+            mmap_base: m.layout.mmap_base,
         };
     }
     m.brk_start = top;
@@ -286,17 +290,27 @@ pub fn load(
         interp_base = ibase;
         entry = ibase + ielf.entry;
     }
-    // [vdso]: 4 KiB x86-64 linux-vdso.so.1 ELF image.
-    m.mmap(
-        crate::vdso::VDSO_ADDR,
-        PAGE,
-        PROT_READ | PROT_EXEC,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-        None,
-        0,
-        "[vdso]".into(),
-    )?;
-    m.install_page(crate::vdso::VDSO_ADDR, &crate::vdso::image())?;
+    // map_vdso: [vvar] (4 pages), [vvar_vclock] (2), then the 2-page
+    // [vdso] holding the linux-vdso.so.1 image, top-down after the
+    // interpreter.
+    let vvar = m.find_gap(8 * PAGE).ok_or(ENOMEM)?;
+    let vdso = vvar + 6 * PAGE;
+    for (at, len, prot, name) in [
+        (vvar, 4 * PAGE, PROT_READ, "[vvar]"),
+        (vvar + 4 * PAGE, 2 * PAGE, PROT_READ, "[vvar_vclock]"),
+        (vdso, 2 * PAGE, PROT_READ | PROT_EXEC, "[vdso]"),
+    ] {
+        m.mmap(
+            at,
+            len,
+            prot,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            None,
+            0,
+            name.into(),
+        )?;
+    }
+    m.install_page(vdso, &crate::vdso::image())?;
     // Stack
     m.mmap(
         STACK_TOP - STACK_SIZE,
@@ -326,7 +340,7 @@ pub fn load(
     let str_base = (STACK_TOP - 16 - strings.len() as u64) & !15;
     // In Linux's order (create_elf_tables, with x86's ARCH_DLINFO first).
     let auxv: Vec<(u64, u64)> = vec![
-        (AT_SYSINFO_EHDR, crate::vdso::VDSO_ADDR),
+        (AT_SYSINFO_EHDR, vdso),
         (AT_MINSIGSTKSZ, crate::task::signal::frame_max()),
         (AT_HWCAP, cpuid_edx1()),
         (AT_PAGESZ, PAGE),

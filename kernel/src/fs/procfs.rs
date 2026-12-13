@@ -1454,8 +1454,13 @@ fn pid_maps(t: &task::Task) -> String {
     for v in m.vmas.values() {
         s += &format_vma_line(v);
     }
+    s += VSYSCALL_LINE;
     s
 }
+
+/// The [vsyscall] page every process lists last (vsyscall=xonly).
+const VSYSCALL_LINE: &str =
+    "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n";
 
 #[derive(Default)]
 struct VmaStats {
@@ -1640,6 +1645,8 @@ fn pid_smaps(t: &task::Task) -> String {
             flags,
         );
     }
+    s += VSYSCALL_LINE;
+    s += "Size:                  4 kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:                   0 kB\nPss:                   0 kB\nPss_Dirty:             0 kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nReferenced:            0 kB\nAnonymous:             0 kB\nKSM:                   0 kB\nLazyFree:              0 kB\nAnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\nFilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\nPrivate_Hugetlb:       0 kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\nTHPeligible:           0\nVmFlags: ex \n";
     s
 }
 

@@ -171,6 +171,12 @@ fn name(nr: u64) -> &'static str {
     }
 }
 
+/// A legacy vsyscall entry, emulated (Linux's emulate_vsyscall): the
+/// system call it stands for.
+pub fn vsyscall(tf: &mut TrapFrame, nr: u64) -> KResult<u64> {
+    dispatch(tf, nr, [tf.rdi, tf.rsi, tf.rdx, 0, 0, 0])
+}
+
 fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
     use fs::*;
     let i = |x: u64| x as i32;

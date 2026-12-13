@@ -258,11 +258,46 @@ pub fn return_to_user(tf: &mut arch::TrapFrame) {
 }
 
 /// User-mode exception; returns true if handled (possibly by queueing a signal).
+/// The [vsyscall] page (vsyscall=xonly): calls to its three entries run
+/// gettimeofday, time and getcpu and return to the caller; other accesses
+/// fault (SIGSEGV).
+pub const VSYSCALL_ADDR: u64 = 0xffff_ffff_ff60_0000;
+
+fn vsyscall(tf: &mut arch::TrapFrame, addr: u64) -> bool {
+    if addr & !0xfff != VSYSCALL_ADDR || tf.error & 0x10 == 0 || tf.rip != addr {
+        return false;
+    }
+    // A bad entry or pointer: SIGSEGV from the kernel (SI_KERNEL, no address).
+    let segv = || {
+        force_signal(&task::current_arc(), task::signal::SIGSEGV, 0x80, 0);
+        true
+    };
+    let nr = match addr & 0xfff {
+        0x000 => 96,
+        0x400 => 201,
+        0x800 => 309,
+        _ => return segv(),
+    };
+    let Ok(ret) = uaccess::read::<u64>(tf.rsp) else {
+        return segv();
+    };
+    match syscall::vsyscall(tf, nr) {
+        Err(errno::EFAULT) => return segv(),
+        r => tf.rax = r.unwrap_or_else(|e| (-(e.0 as i64)) as u64),
+    }
+    tf.rip = ret;
+    tf.rsp += 8;
+    true
+}
+
 pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
     use task::signal::*;
     let t = task::current_arc();
     if tf.vector == 14 {
         let addr = arch::read_cr2();
+        if vsyscall(tf, addr) {
+            return true;
+        }
         let write = tf.error & 2 != 0;
         let mm = t.mm();
         if tf.error & 1 == 0 {
