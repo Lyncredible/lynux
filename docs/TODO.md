@@ -78,3 +78,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 57 | [Futex ABI: validation, requeue, PI, futex2](tasks/57-futex.md) | [x] |
 | 59 | [NUMA memory policy](tasks/59-mempolicy.md) | [x] |
 | 60 | [Memory sealing and protection keys](tasks/60-mseal.md) | [x] |
+| 61 | [/proc/pid/maps and address space layout](tasks/61-proc-maps.md) | [~] |
