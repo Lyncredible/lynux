@@ -211,6 +211,20 @@ pub trait Node: Send + Sync {
         }
         Ok(())
     }
+    /// The fasync lists an O_ASYNC open file joins (keys for
+    /// `fasync::kill`); empty: no signal-driven I/O, O_ASYNC does not stick.
+    fn fasync_keys(&self) -> Vec<usize> {
+        Vec::new()
+    }
+    /// For objects without event hooks (inet sockets): how much input is
+    /// waiting; fasync signals POLL_IN when it grows (`fasync::recheck`).
+    fn async_level(&self) -> crate::fasync::Level {
+        crate::fasync::Level::Unmeasured
+    }
+    /// O_DIRECT may be set on an open file (FMODE_CAN_ODIRECT).
+    fn can_odirect(&self) -> bool {
+        false
+    }
     /// File seals (memfd, shmem: F_ADD_SEALS/F_GET_SEALS); None where
     /// the filesystem has none (EINVAL).
     fn seals(&self) -> Option<&core::sync::atomic::AtomicU32> {

@@ -2543,6 +2543,9 @@ impl Drop for Inode {
 }
 
 impl Node for Inode {
+    fn can_odirect(&self) -> bool {
+        self.kind() == Kind::File
+    }
     fn stat(&self) -> Stat {
         let mut e = self.ext();
         let size = e.size(self.ino).unwrap_or(0);

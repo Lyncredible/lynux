@@ -42,6 +42,10 @@ pub struct File {
     pub nonotify: bool,
     /// Landlock rights denied when it was opened (truncate, device ioctls).
     pub landlock_denied: core::sync::atomic::AtomicU64,
+    /// F_SETOWN/F_SETSIG owner (signal-driven I/O).
+    pub fown: SpinLock<crate::fasync::Fown>,
+    /// The open created the file (F_CREATED_QUERY).
+    pub created: core::sync::atomic::AtomicBool,
 }
 
 impl Drop for File {
@@ -81,6 +85,8 @@ impl File {
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
             landlock_denied: core::sync::atomic::AtomicU64::new(0),
+            fown: SpinLock::new(crate::fasync::Fown::default()),
+            created: core::sync::atomic::AtomicBool::new(false),
             nonotify: false,
         })
     }
@@ -94,6 +100,8 @@ impl File {
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
             landlock_denied: core::sync::atomic::AtomicU64::new(0),
+            fown: SpinLock::new(crate::fasync::Fown::default()),
+            created: core::sync::atomic::AtomicBool::new(false),
             nonotify: true,
         })
     }

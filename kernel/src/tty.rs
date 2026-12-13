@@ -150,6 +150,10 @@ pub struct Tty {
     pub pty: Option<Pty>,
     /// A virtual terminal: its number (1-based); 0: not one.
     pub vt: u8,
+    /// Input batches in progress: a pty master hears of their echoes once,
+    /// at the end (Linux flushes echoes per receive).
+    batch: core::sync::atomic::AtomicU32,
+    echoed: core::sync::atomic::AtomicBool,
 }
 
 /// A terminal (not a pty) with zeroed settings (`init` sets them).
@@ -179,6 +183,8 @@ const fn fixed_tty(vt: u8, rows: u16) -> Tty {
         wq: WaitQueue::new(),
         pty: None,
         vt,
+        batch: core::sync::atomic::AtomicU32::new(0),
+        echoed: core::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -241,6 +247,8 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
             owner: SpinLock::new((crate::fs::perm::fs_ids().0, 5, 0o620)),
         }),
         vt: 0,
+        batch: core::sync::atomic::AtomicU32::new(0),
+        echoed: core::sync::atomic::AtomicBool::new(false),
     });
     v.push(Arc::downgrade(&t));
     Ok(t)
@@ -282,7 +290,15 @@ impl Tty {
             return;
         }
         match &self.pty {
-            Some(p) => p.out.lock().extend(b),
+            Some(p) => {
+                p.out.lock().extend(b);
+                use core::sync::atomic::Ordering::{Acquire, Release};
+                if self.batch.load(Acquire) > 0 {
+                    self.echoed.store(true, Release);
+                } else {
+                    crate::fasync::kill(self.key() + 1, crate::fasync::POLL_IN);
+                }
+            }
             None => {
                 for &c in b {
                     crate::serial::write_byte(c);
@@ -331,7 +347,46 @@ pub fn serial_input(c: u8) {
 
 impl Tty {
     /// Feed one input byte through the line discipline.
-    pub fn input(&self, mut c: u8) {
+    /// Line-discipline input of one byte; readers with O_ASYNC hear when
+    /// input becomes readable (a byte in raw mode, a line in canonical).
+    pub fn input(&self, c: u8) {
+        let before = self.input_level();
+        self.input_quiet(c);
+        self.input_notify(before);
+    }
+
+    /// Start an input batch: the readable input so far, for `input_notify`.
+    pub fn input_level(&self) -> usize {
+        self.batch
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let s = self.st.lock();
+        s.ready.len() + s.eof_pending
+    }
+
+    /// End an input batch: signal O_ASYNC readers if readable input grew
+    /// past `before`, and a pty master once if anything was echoed.
+    pub fn input_notify(&self, before: usize) {
+        use core::sync::atomic::Ordering::AcqRel;
+        let grew = {
+            let s = self.st.lock();
+            s.ready.len() + s.eof_pending > before
+        };
+        self.batch.fetch_sub(1, AcqRel);
+        if self.echoed.swap(false, AcqRel) {
+            crate::fasync::kill(self.key() + 1, crate::fasync::POLL_IN);
+        }
+        if grew {
+            crate::fasync::kill(self.key(), crate::fasync::POLL_IN);
+        }
+    }
+
+    /// fasync list of this terminal's readers; a pty master's is +1.
+    pub fn key(&self) -> usize {
+        self as *const _ as usize
+    }
+
+    /// `input` without signalling (batched by the caller).
+    pub fn input_quiet(&self, mut c: u8) {
         let mut sig = None;
         {
             let mut s = self.st.lock();
@@ -921,6 +976,9 @@ impl Drop for TtyNode {
 }
 
 impl Node for TtyNode {
+    fn fasync_keys(&self) -> Vec<usize> {
+        alloc::vec![self.tty.get().key()]
+    }
     fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
         (w == crate::fs::Wait::Read).then_some("wait_woken")
     }

@@ -23,6 +23,7 @@ pub mod errno;
 pub mod eventfd;
 pub mod exec;
 pub mod fanotify;
+pub mod fasync;
 pub mod fd;
 pub mod fs;
 pub mod init;

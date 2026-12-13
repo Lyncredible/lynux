@@ -203,8 +203,8 @@ pub struct End {
     pipe: Arc<Pipe>,
     read: bool,
     write: bool,
-    /// Writes make packets (O_DIRECT).
-    packet: bool,
+    /// Writes make packets (O_DIRECT, which F_SETFL can change).
+    packet: core::sync::atomic::AtomicBool,
 }
 
 impl End {
@@ -221,8 +221,22 @@ impl End {
             pipe,
             read,
             write,
-            packet,
+            packet: core::sync::atomic::AtomicBool::new(packet),
         })
+    }
+
+    /// F_SETFL O_DIRECT.
+    pub fn set_packet(&self, on: bool) {
+        self.packet.store(on, Ordering::Relaxed);
+    }
+
+    fn packet(&self) -> bool {
+        self.packet.load(Ordering::Relaxed)
+    }
+
+    /// fasync list keys: the pipe's readers, and its writers (+1).
+    fn key(&self, writers: bool) -> usize {
+        Arc::as_ptr(&self.pipe) as usize + writers as usize
     }
 
     /// F_GETPIPE_SZ.
@@ -353,8 +367,10 @@ pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool)
     .map_err(|_| ERESTARTSYS)?;
     if matches!(result, Ok(n) if n > 0) {
         dst.changed();
+        crate::fasync::kill(to.key(false), crate::fasync::POLL_IN);
         if consume {
             src.changed();
+            crate::fasync::kill(from.key(true), crate::fasync::POLL_OUT);
         }
     }
     result
@@ -387,6 +403,7 @@ impl End {
         })
         .map_err(|_| ERESTARTSYS)?;
         p.changed();
+        crate::fasync::kill(self.key(true), crate::fasync::POLL_OUT);
         r
     }
 
@@ -451,6 +468,7 @@ impl End {
         }
         drop(s);
         self.pipe.changed();
+        crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
         Ok(())
     }
 }
@@ -480,94 +498,108 @@ impl Node for End {
         true
     }
     fn read_at(&self, _off: u64, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
-        if !self.read {
-            return Err(EBADF);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let p = &self.pipe;
-        let r = wait_event(&[&p.rq], None, true, || {
-            let mut s = p.st.lock();
-            if s.len > 0 {
-                Some(Ok(s.pop(buf)))
-            } else if s.writers == 0 {
-                Some(Ok(0))
-            } else if nonblock {
-                Some(Err(EAGAIN))
-            } else {
-                None
+        let r = (|| -> KResult<usize> {
+            if !self.read {
+                return Err(EBADF);
             }
-        });
-        let r = match r {
-            Ok(r) => r,
-            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
-            Err(_) => Err(EINTR),
-        };
-        p.changed();
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let p = &self.pipe;
+            let r = wait_event(&[&p.rq], None, true, || {
+                let mut s = p.st.lock();
+                if s.len > 0 {
+                    Some(Ok(s.pop(buf)))
+                } else if s.writers == 0 {
+                    Some(Ok(0))
+                } else if nonblock {
+                    Some(Err(EAGAIN))
+                } else {
+                    None
+                }
+            });
+            let r = match r {
+                Ok(r) => r,
+                Err(WaitError::Interrupted) => Err(ERESTARTSYS),
+                Err(_) => Err(EINTR),
+            };
+            p.changed();
+            r
+        })();
+        // pipe_read: writers hear of every read attempt (even EAGAIN).
+        if self.read && !buf.is_empty() {
+            crate::fasync::kill(self.key(true), crate::fasync::POLL_OUT);
+        }
         r
     }
     /// Linux pipe_write: the sub-page remainder of the write merges into
     /// the last slot if it fits, the rest fills new page slots; a write of
     /// up to a page is thus atomic.
     fn write_at(&self, _off: u64, buf: &[u8], nonblock: bool) -> KResult<usize> {
-        if !self.write {
-            return Err(EBADF);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let p = &self.pipe;
-        let total = buf.len();
-        let mut done = 0;
-        {
-            let mut s = p.st.lock();
-            if s.readers == 0 {
-                return Err(EPIPE);
+        let r = (|| -> KResult<usize> {
+            if !self.write {
+                return Err(EBADF);
             }
-            if p.notify {
-                return Err(EXDEV);
+            if buf.is_empty() {
+                return Ok(0);
             }
-            let chars = total & (PAGE - 1);
-            if chars != 0 && !self.packet {
-                if let Some(last) = s.bufs.back_mut() {
-                    if last.merge && last.data.len() + chars <= PAGE {
-                        last.data.extend_from_slice(&buf[..chars]);
-                        s.len += chars;
-                        done = chars;
+            let p = &self.pipe;
+            let total = buf.len();
+            let mut done = 0;
+            {
+                let mut s = p.st.lock();
+                if s.readers == 0 {
+                    return Err(EPIPE);
+                }
+                if p.notify {
+                    return Err(EXDEV);
+                }
+                let chars = total & (PAGE - 1);
+                if chars != 0 && !self.packet() {
+                    if let Some(last) = s.bufs.back_mut() {
+                        if last.merge && last.data.len() + chars <= PAGE {
+                            last.data.extend_from_slice(&buf[..chars]);
+                            s.len += chars;
+                            done = chars;
+                        }
                     }
                 }
             }
-        }
-        if done > 0 {
-            p.changed();
-        }
-        while done < total {
-            let r = wait_event(&[&p.wq], None, true, || {
-                let mut s = p.st.lock();
-                if s.readers == 0 {
-                    return Some(Err(EPIPE));
-                }
-                if !s.full() {
-                    return Some(Ok(s.push(&buf[done..], !self.packet, self.packet)));
-                }
-                if nonblock { Some(Err(EAGAIN)) } else { None }
-            });
-            match r {
-                Ok(Ok(n)) => {
-                    done += n;
-                    p.changed();
-                }
-                Ok(Err(e)) => {
-                    return if done > 0 { Ok(done) } else { Err(e) };
-                }
-                Err(WaitError::Interrupted) => {
-                    return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
-                }
-                Err(_) => return Err(EINTR),
+            if done > 0 {
+                p.changed();
             }
+            while done < total {
+                let r = wait_event(&[&p.wq], None, true, || {
+                    let mut s = p.st.lock();
+                    if s.readers == 0 {
+                        return Some(Err(EPIPE));
+                    }
+                    if !s.full() {
+                        return Some(Ok(s.push(&buf[done..], !self.packet(), self.packet())));
+                    }
+                    if nonblock { Some(Err(EAGAIN)) } else { None }
+                });
+                match r {
+                    Ok(Ok(n)) => {
+                        done += n;
+                        p.changed();
+                    }
+                    Ok(Err(e)) => {
+                        return if done > 0 { Ok(done) } else { Err(e) };
+                    }
+                    Err(WaitError::Interrupted) => {
+                        return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
+                    }
+                    Err(_) => return Err(EINTR),
+                }
+            }
+            Ok(done)
+        })();
+        // pipe_write: readers hear of every write attempt (even EAGAIN).
+        if self.write && !buf.is_empty() {
+            crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
         }
-        Ok(done)
+        r
     }
     fn poll(&self) -> u16 {
         let s = self.pipe.st.lock();
@@ -630,6 +662,16 @@ impl Node for End {
         }
     }
     fn release(&self) {}
+    fn fasync_keys(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        if self.read {
+            v.push(self.key(false));
+        }
+        if self.write {
+            v.push(self.key(true));
+        }
+        v
+    }
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -643,6 +685,9 @@ impl Drop for End {
             s.writers -= self.write as usize;
         }
         self.pipe.changed();
+        // pipe_release.
+        crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
+        crate::fasync::kill(self.key(true), crate::fasync::POLL_OUT);
     }
 }
 

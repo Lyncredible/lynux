@@ -302,6 +302,8 @@ fn open_node_r(
     };
     let d = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
     let f = File::new(node, file_flags(flags), r.path);
+    f.created
+        .store(created, core::sync::atomic::Ordering::Relaxed);
     *f.dentry.lock() = d;
     f.landlock_denied
         .store(denied, core::sync::atomic::Ordering::Relaxed);
@@ -1497,11 +1499,84 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
         3 => Ok(files.lock().get(fd)?.flags() as u64),
         4 => {
             let f = files.lock().get(fd)?;
-            let keep = f.flags() & !(O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME);
-            f.flags.store(
-                keep | (arg as u32 & (O_APPEND | O_NONBLOCK)),
-                core::sync::atomic::Ordering::Relaxed,
-            );
+            setfl(&f, fd, arg as u32)
+        }
+        8 => {
+            // F_SETOWN: negative for a process group.
+            let who = arg as i32;
+            if who == i32::MIN {
+                return Err(EINVAL);
+            }
+            let f = files.lock().get(fd)?;
+            if who < 0 {
+                crate::fasync::setown(&f, crate::fasync::OwnerType::Pgrp, -who)?;
+            } else {
+                crate::fasync::setown(&f, crate::fasync::OwnerType::Pid, who)?;
+            }
+            Ok(0)
+        }
+        9 => {
+            // F_GETOWN
+            let f = files.lock().get(fd)?;
+            Ok(crate::fasync::getown(&f) as u64)
+        }
+        10 => {
+            // F_SETSIG
+            if arg > 64 {
+                return Err(EINVAL);
+            }
+            files.lock().get(fd)?.fown.lock().sig = arg as u32;
+            Ok(0)
+        }
+        11 => Ok(files.lock().get(fd)?.fown.lock().sig as u64), // F_GETSIG
+        15 => {
+            // F_SETOWN_EX
+            let f = files.lock().get(fd)?;
+            let o: [i32; 2] = uaccess::read(arg)?;
+            let ty = match o[0] {
+                0 => crate::fasync::OwnerType::Tid,
+                1 => crate::fasync::OwnerType::Pid,
+                2 => crate::fasync::OwnerType::Pgrp,
+                _ => return Err(EINVAL),
+            };
+            crate::fasync::setown(&f, ty, o[1])?;
+            Ok(0)
+        }
+        16 => {
+            // F_GETOWN_EX
+            let f = files.lock().get(fd)?;
+            let (ty, nr) = crate::fasync::getown_ex(&f);
+            uaccess::write(arg, [ty, nr])?;
+            Ok(0)
+        }
+        1027 => {
+            // F_DUPFD_QUERY: the same open file?
+            let (a, b) = {
+                let t = files.lock();
+                (t.get(fd)?, t.get(arg as i32)?)
+            };
+            Ok(Arc::ptr_eq(&a, &b) as u64)
+        }
+        1028 => {
+            // F_CREATED_QUERY
+            let f = files.lock().get(fd)?;
+            Ok(f.created.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        }
+        1035 | 1036 => {
+            // F_GET_RW_HINT / F_SET_RW_HINT: the inode's write-life hint.
+            let f = files.lock().get(fd)?;
+            let st = f.node.stat();
+            if cmd == 1035 {
+                let h = RW_HINTS.lock().get(&(st.dev, st.ino)).copied().unwrap_or(0);
+                uaccess::write(arg, h)?;
+            } else {
+                perm::owner(&*f.node)?;
+                let h: u64 = uaccess::read(arg)?;
+                if h > 5 {
+                    return Err(EINVAL);
+                }
+                RW_HINTS.lock().insert((st.dev, st.ino), h);
+            }
             Ok(0)
         }
         5 | 6 | 7 | 36 | 37 | 38 => {
@@ -1531,8 +1606,10 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
             let s = f.node.seals().ok_or(EINVAL)?;
             Ok(s.load(core::sync::atomic::Ordering::Relaxed) as u64)
         }
-        8..=11 => Ok(0), // F_SETOWN etc.
-        _ => Err(EINVAL),
+        _ => {
+            files.lock().get(fd)?;
+            Err(EINVAL)
+        }
     }
 }
 
@@ -2009,6 +2086,35 @@ pub fn sys_inotify_add_watch(fd: i32, p: u64, mask: u32) -> KResult<u64> {
 
 pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> KResult<u64> {
     inotify_of(fd)?.rm_watch(wd)?;
+    Ok(0)
+}
+
+/// Write-life hints (F_SET_RW_HINT) by inode.
+static RW_HINTS: crate::sync::SpinLock<alloc::collections::BTreeMap<(u64, u64), u64>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// F_SETFL (Linux setfl): O_NOATIME needs ownership (EPERM); O_DIRECT
+/// needs support (EINVAL) except on FIFOs, where it is packet mode;
+/// O_ASYNC joins the file's fasync lists and is dropped where there are none.
+fn setfl(f: &Arc<File>, fd: i32, arg: u32) -> KResult<u64> {
+    const MASK: u32 = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME;
+    let old = f.flags();
+    let mut arg = arg & MASK;
+    if arg & O_NOATIME != 0 && old & O_NOATIME == 0 {
+        perm::owner(&*f.node)?;
+    }
+    let fifo = f.node.kind() == Kind::Fifo;
+    if arg & O_DIRECT != 0 && !fifo && !f.node.can_odirect() {
+        return Err(EINVAL);
+    }
+    if (arg ^ old) & O_ASYNC != 0 && !crate::fasync::set_async(f, fd, arg & O_ASYNC != 0) {
+        arg &= !O_ASYNC;
+    }
+    if let Some(end) = crate::pipe::as_end(&*f.node) {
+        end.set_packet(arg & O_DIRECT != 0);
+    }
+    f.flags
+        .store(arg | (old & !MASK), core::sync::atomic::Ordering::Relaxed);
     Ok(0)
 }
 

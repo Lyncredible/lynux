@@ -1092,6 +1092,51 @@ impl SocketOps for InetSocket {
 }
 
 impl Node for InetSocket {
+    fn fasync_keys(&self) -> Vec<usize> {
+        alloc::vec![self as *const _ as usize]
+    }
+    /// Bytes to read (and EOF), or connections to accept. None while the
+    /// socket or stack is busy (the caller may hold either).
+    fn async_level(&self) -> crate::fasync::Level {
+        use crate::fasync::Level;
+        let Some(st) = self.st.try_lock() else {
+            return Level::Busy;
+        };
+        let listening = st.listening;
+        let h = st.handle;
+        drop(st);
+        let ino = self.ino;
+        let Some(mut s) = self.ns.stack.try_lock() else {
+            return Level::Busy;
+        };
+        let s = &mut *s;
+        Level::At((|| {
+            if listening {
+                return s.listen_q.get(&ino).map_or(0, |q| {
+                    q.handles
+                        .iter()
+                        .filter(|&&h| super::ListenQ::ready(&s.sockets, h))
+                        .count()
+                });
+            }
+            let Some(h) = h else { return 0 };
+            if self.stream {
+                // FIN received (may_recv stays true while data is queued).
+                let t = s.sockets.get::<tcp::Socket>(h);
+                let fin = matches!(
+                    t.state(),
+                    tcp::State::CloseWait
+                        | tcp::State::LastAck
+                        | tcp::State::Closing
+                        | tcp::State::TimeWait
+                        | tcp::State::Closed
+                );
+                t.recv_queue() + if fin { crate::fasync::EOF_MARK } else { 0 }
+            } else {
+                s.sockets.get::<udp::Socket>(h).recv_queue()
+            }
+        })())
+    }
     fn wchan(&self, w: crate::fs::Wait) -> Option<&'static str> {
         match w {
             crate::fs::Wait::Accept => Some("inet_csk_accept"),

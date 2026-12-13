@@ -218,6 +218,7 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
         pid: w(16),
         uid: w(20),
         value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        poll: false,
     };
     if sig > 64 {
         return Err(EINVAL);
