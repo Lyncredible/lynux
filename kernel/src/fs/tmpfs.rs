@@ -54,6 +54,8 @@ pub struct TmpNode {
     xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
     /// An O_TMPFILE file that linkat may still give a name (I_LINKABLE).
     linkable: core::sync::atomic::AtomicBool,
+    /// File seals (F_SEAL_*): F_SEAL_SEAL unless a memfd allows sealing.
+    seals: core::sync::atomic::AtomicU32,
     /// A writable attribute of a sealed instance (sysfs): called with what
     /// is written, which then replaces the contents.
     pub store: SpinLock<Option<Store>>,
@@ -123,6 +125,7 @@ impl TmpNode {
             me: me.clone(),
             fifo: SpinLock::new(None),
             linkable: core::sync::atomic::AtomicBool::new(false),
+            seals: core::sync::atomic::AtomicU32::new(F_SEAL_SEAL),
             xattrs: SpinLock::new(BTreeMap::new()),
             store: SpinLock::new(None),
             show: SpinLock::new(None),
@@ -157,6 +160,117 @@ impl TmpNode {
 
     fn arc(&self) -> Arc<TmpNode> {
         self.me.upgrade().unwrap()
+    }
+
+    fn size(&self) -> u64 {
+        match &*self.data.lock() {
+            Data::File { size, .. } => *size,
+            _ => 0,
+        }
+    }
+
+    /// Set the size, freeing whole pages past it and zeroing the tail of
+    /// the last partial one.
+    fn resize(&self, len: u64) -> KResult<()> {
+        {
+            let mut d = self.data.lock();
+            let Data::File { pages, size } = &mut *d else {
+                return Err(EISDIR);
+            };
+            let keep = (len as usize).div_ceil(PAGE_SIZE);
+            while pages.len() > keep {
+                let p = pages.pop().unwrap();
+                if p != 0 {
+                    frame::decref(p);
+                    uncharge(self.dev, 1);
+                }
+            }
+            if !len.is_multiple_of(PAGE_SIZE as u64)
+                && len < *size
+                && let Some(&p) = pages.get(keep - 1)
+                && p != 0
+            {
+                let po = len as usize % PAGE_SIZE;
+                unsafe { core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po) };
+            }
+            *size = len;
+        }
+        self.touch_mtime();
+        Ok(())
+    }
+
+    /// Zero [start, end) within the file: whole pages are freed (holes),
+    /// partial ones zeroed. The size is kept.
+    fn punch(&self, start: u64, end: u64) {
+        let mut d = self.data.lock();
+        let Data::File { pages, size } = &mut *d else {
+            return;
+        };
+        let end = end.min(*size);
+        let ps = PAGE_SIZE as u64;
+        let mut pos = start;
+        while pos < end {
+            let pi = (pos / ps) as usize;
+            let po = pos % ps;
+            let n = (ps - po).min(end - pos);
+            if let Some(p) = pages.get_mut(pi)
+                && *p != 0
+            {
+                if n == ps {
+                    frame::decref(*p);
+                    uncharge(self.dev, 1);
+                    *p = 0;
+                } else {
+                    unsafe { core::ptr::write_bytes(phys_to_virt(*p).add(po as usize), 0, n as usize) };
+                }
+            }
+            pos += n;
+        }
+    }
+
+    /// What of a write at `off` the seals allow: none under WRITE or
+    /// FUTURE_WRITE (EPERM); under GROW, the page-sized pieces (as Linux
+    /// copies them) that end within the file, EPERM if not even the first.
+    fn seal_write<'a>(&self, off: u64, buf: &'a [u8]) -> KResult<&'a [u8]> {
+        let seals = self.seals.load(Ordering::Relaxed);
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_GROW) == 0
+            || buf.is_empty()
+            || self.seals().is_none()
+        {
+            return Ok(buf);
+        }
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            return Err(EPERM);
+        }
+        let size = self.size();
+        let ps = PAGE_SIZE as u64;
+        let mut n = 0usize;
+        while n < buf.len() {
+            let pos = off + n as u64;
+            let chunk = ((ps - pos % ps) as usize).min(buf.len() - n);
+            if pos + chunk as u64 > size {
+                break;
+            }
+            n += chunk;
+        }
+        if n == 0 {
+            return Err(EPERM);
+        }
+        Ok(&buf[..n])
+    }
+
+    /// F_SEAL_EXEC forbids changing the execute bits (EPERM).
+    pub fn check_exec_seal(&self, mode: u32) -> KResult<()> {
+        let old = self.meta.lock().mode;
+        if self.seals.load(Ordering::Relaxed) & F_SEAL_EXEC != 0 && (old ^ mode) & 0o111 != 0 {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    /// A memfd's initial seals.
+    pub fn set_seals(&self, seals: u32) {
+        self.seals.store(seals, Ordering::Relaxed);
     }
 
     fn touch_mtime(&self) {
@@ -420,6 +534,7 @@ impl Node for TmpNode {
     }
 
     fn write_at(&self, mut off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        let buf = self.seal_write(off, buf)?;
         if self.sealed() {
             let store = self.store.lock().clone().ok_or(EPERM)?;
             store(buf)?;
@@ -466,32 +581,40 @@ impl Node for TmpNode {
         if self.sealed() {
             return Ok(()); // as sysfs: accepted, nothing changes
         }
-        {
-            let mut d = self.data.lock();
-            let Data::File { pages, size } = &mut *d else {
-                return Err(EISDIR);
-            };
-            let keep = (len as usize).div_ceil(PAGE_SIZE);
-            while pages.len() > keep {
-                let p = pages.pop().unwrap();
-                if p != 0 {
-                    frame::decref(p);
-                    uncharge(self.dev, 1);
-                }
-            }
-            // Zero the tail of the last partial page.
-            if !len.is_multiple_of(PAGE_SIZE as u64)
-                && len < *size
-                && let Some(&p) = pages.get(keep - 1)
-                && p != 0
-            {
-                let po = len as usize % PAGE_SIZE;
-                unsafe { core::ptr::write_bytes(phys_to_virt(p).add(po), 0, PAGE_SIZE - po) };
-            }
-            *size = len;
+        let seals = self.seals.load(Ordering::Relaxed);
+        let size = self.size();
+        if (len < size && seals & F_SEAL_SHRINK != 0) || (len > size && seals & F_SEAL_GROW != 0) {
+            return Err(EPERM);
         }
-        self.touch_mtime();
+        self.resize(len)
+    }
+
+    /// shmem_fallocate: KEEP_SIZE and PUNCH_HOLE (with KEEP_SIZE) only.
+    fn fallocate(&self, mode: u32, off: u64, len: u64) -> KResult<()> {
+        if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let seals = self.seals.load(Ordering::Relaxed);
+        if mode & FALLOC_FL_PUNCH_HOLE != 0 {
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                return Err(EPERM);
+            }
+            self.punch(off, off.saturating_add(len));
+            self.touch_mtime();
+            return Ok(());
+        }
+        let end = off + len;
+        if seals & F_SEAL_GROW != 0 && end > self.size() {
+            return Err(EPERM);
+        }
+        if mode & FALLOC_FL_KEEP_SIZE == 0 && end > self.size() {
+            self.resize(end)?;
+        }
         Ok(())
+    }
+
+    fn seals(&self) -> Option<&core::sync::atomic::AtomicU32> {
+        (self.kind() == Kind::File && !self.sysfs && !self.sealed()).then_some(&self.seals)
     }
 
     fn get_page(&self, idx: u64) -> KResult<u64> {
@@ -734,6 +857,7 @@ impl Node for TmpNode {
     }
 
     fn set_mode(&self, mode: u32) -> KResult<()> {
+        self.check_exec_seal(mode)?;
         let mut m = self.meta.lock();
         m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
         m.ctime = Timespec::now();

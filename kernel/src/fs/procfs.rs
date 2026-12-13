@@ -2974,6 +2974,153 @@ fn pipe_sysctl(i: usize) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/sys/vm: Linux 7.0's entries, modes and defaults. memfd_noexec
+/// is live; the rest keep what is written.
+const VM_SYSCTL: [(&str, u32, &str); 54] = [
+    ("admin_reserve_kbytes", 0o644, "8192"),
+    ("compact_memory", 0o200, ""),
+    ("compact_unevictable_allowed", 0o644, "1"),
+    ("compaction_proactiveness", 0o644, "20"),
+    ("defrag_mode", 0o644, "0"),
+    ("dirty_background_bytes", 0o644, "0"),
+    ("dirty_background_ratio", 0o644, "10"),
+    ("dirty_bytes", 0o644, "0"),
+    ("dirty_expire_centisecs", 0o644, "3000"),
+    ("dirty_ratio", 0o644, "20"),
+    ("dirty_writeback_centisecs", 0o644, "500"),
+    ("dirtytime_expire_seconds", 0o644, "43200"),
+    ("drop_caches", 0o200, ""),
+    ("enable_soft_offline", 0o644, "1"),
+    ("extfrag_threshold", 0o644, "500"),
+    ("hugetlb_optimize_vmemmap", 0o644, "0"),
+    ("hugetlb_shm_group", 0o644, "0"),
+    ("legacy_va_layout", 0o644, "0"),
+    ("lowmem_reserve_ratio", 0o644, "256\t256\t32\t0\t0"),
+    ("max_map_count", 0o644, "65530"),
+    ("memfd_noexec", 0o644, ""),
+    ("memory_failure_early_kill", 0o644, "0"),
+    ("memory_failure_recovery", 0o644, "1"),
+    ("min_free_kbytes", 0o644, "45056"),
+    ("min_slab_ratio", 0o644, "5"),
+    ("min_unmapped_ratio", 0o644, "1"),
+    ("mmap_min_addr", 0o644, "65536"),
+    ("mmap_rnd_bits", 0o600, "32"),
+    ("mmap_rnd_compat_bits", 0o600, "16"),
+    ("movable_gigantic_pages", 0o644, "0"),
+    ("nr_hugepages", 0o644, "0"),
+    ("nr_hugepages_mempolicy", 0o644, "0"),
+    ("nr_overcommit_hugepages", 0o644, "0"),
+    ("numa_stat", 0o644, "1"),
+    ("numa_zonelist_order", 0o644, "Node"),
+    ("oom_dump_tasks", 0o644, "1"),
+    ("oom_kill_allocating_task", 0o644, "0"),
+    ("overcommit_kbytes", 0o644, "0"),
+    ("overcommit_memory", 0o644, "0"),
+    ("overcommit_ratio", 0o644, "50"),
+    ("page-cluster", 0o644, "3"),
+    ("page_lock_unfairness", 0o644, "5"),
+    ("panic_on_oom", 0o644, "0"),
+    ("percpu_pagelist_high_fraction", 0o644, "0"),
+    ("stat_interval", 0o644, "1"),
+    ("stat_refresh", 0o600, ""),
+    ("swappiness", 0o644, "60"),
+    ("unprivileged_userfaultfd", 0o644, "0"),
+    ("user_reserve_kbytes", 0o644, "49959"),
+    ("vfs_cache_pressure", 0o644, "100"),
+    ("vfs_cache_pressure_denom", 0o644, "100"),
+    ("watermark_boost_factor", 0o644, "15000"),
+    ("watermark_scale_factor", 0o644, "10"),
+    ("zone_reclaim_mode", 0o644, "0"),
+];
+
+/// Values written to /proc/sys/vm entries (else the default).
+static VM_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, String>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// A /proc/sys entry: permission by its mode alone (sysctl_perm).
+struct Sysctl {
+    ino: u64,
+    mode: u32,
+    get: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
+    put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
+}
+
+impl Node for Sysctl {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | self.mode, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(&(self.get)()?, off, buf))
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        (self.put)(buf)?;
+        Ok(buf.len())
+    }
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn no_pwrite(&self) -> bool {
+        true
+    }
+    fn sysctl_perm(&self) -> bool {
+        true
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn vm_sysctl(i: usize) -> Arc<dyn Node> {
+    let (name, mode, def) = VM_SYSCTL[i];
+    Arc::new(Sysctl {
+        ino: 201 + i as u64,
+        mode,
+        get: Box::new(move || {
+            let v = match name {
+                "memfd_noexec" => format!(
+                    "{}",
+                    crate::syscall::fs::MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed)
+                ),
+                "stat_refresh" => return Ok(Vec::new()),
+                _ => VM_VALUES.lock().get(&i).cloned().unwrap_or_else(|| def.to_string()),
+            };
+            Ok(format!("{v}\n").into_bytes())
+        }),
+        put: Box::new(move |b| {
+            let t = core::str::from_utf8(b).map_err(|_| EINVAL)?.trim();
+            let range = |lo: i64, hi: i64| -> KResult<i64> {
+                let v: i64 = t.parse().map_err(|_| EINVAL)?;
+                if v < lo || v > hi { Err(EINVAL) } else { Ok(v) }
+            };
+            match name {
+                "memfd_noexec" => {
+                    let v = range(0, 2)?;
+                    crate::syscall::fs::MEMFD_NOEXEC
+                        .store(v as u32, core::sync::atomic::Ordering::Relaxed);
+                }
+                "drop_caches" => {
+                    range(1, 4)?;
+                }
+                "compact_memory" => {
+                    range(1, 1)?;
+                }
+                "stat_refresh" => {}
+                "lowmem_reserve_ratio" | "numa_zonelist_order" => {
+                    VM_VALUES.lock().insert(i, t.to_string());
+                }
+                _ => {
+                    let v = range(i64::MIN, i64::MAX)?;
+                    VM_VALUES.lock().insert(i, format!("{v}"));
+                }
+            }
+            Ok(())
+        }),
+    })
+}
+
 fn sys_dir() -> Arc<dyn Node> {
     Arc::new(Dir {
         ino: 100,
@@ -2986,10 +3133,29 @@ fn sys_dir() -> Arc<dyn Node> {
         list: Box::new(|| {
             alloc::vec![
                 ("fs".to_string(), Kind::Dir),
-                ("kernel".to_string(), Kind::Dir)
+                ("kernel".to_string(), Kind::Dir),
+                ("vm".to_string(), Kind::Dir)
             ]
         }),
         get: Box::new(|name| match name {
+            "vm" => Ok(Arc::new(Dir {
+                ino: 200,
+                mode: 0o555,
+                owner: None,
+                count_subdirs: false,
+                self_access: false,
+                parent: None,
+                list: Box::new(|| {
+                    VM_SYSCTL
+                        .iter()
+                        .map(|(n, _, _)| (n.to_string(), Kind::File))
+                        .collect()
+                }),
+                get: Box::new(|n| {
+                    let i = VM_SYSCTL.iter().position(|(x, _, _)| *x == n).ok_or(ENOENT)?;
+                    Ok(vm_sysctl(i))
+                }),
+            }) as Arc<dyn Node>),
             // Link protections (see fs::perm), on as in distributions.
             "fs" => Ok(Arc::new(Dir {
                 ino: 130,
