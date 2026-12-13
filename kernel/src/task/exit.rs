@@ -97,6 +97,7 @@ pub fn do_exit_thread() -> ! {
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
     unregister_task(t.tid);
+    crate::perf::exit(t);
     super::acct::thread_exited(t);
     if last {
         process_exit(&p);

@@ -17,6 +17,10 @@ pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_32BIT: u32 = 0x40;
+/// MAP_32BIT window (x86-64 find_start_end).
+const LOW_BEGIN: u64 = 0x4000_0000;
+const LOW_END: u64 = 0x8000_0000;
 pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
@@ -248,6 +252,9 @@ pub fn activate(mm: &Mm) {
         unsafe { (*old).inner.active.fetch_and(!bit, SeqCst) };
     }
     c.mm.set(mm);
+    // After joining `active`, so a concurrent install_ldt either sees this
+    // CPU or is seen here.
+    load_ldt(mm);
 }
 
 pub struct Mm {
@@ -258,6 +265,36 @@ pub struct Mm {
     pub aio: crate::sync::SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
     /// Registered userfaultfd handlers watching ranges in this address space.
     pub uffds: crate::sync::SpinLock<Vec<alloc::sync::Weak<crate::userfaultfd::UserfaultFd>>>,
+    /// Per-address-space Local Descriptor Table (modify_ldt(2)), inherited
+    /// on fork: allocated whole on first write, then fixed for the Mm's life
+    /// so CPUs running it can keep it in LDTR.
+    pub ldt: crate::sync::SpinLock<Option<alloc::boxed::Box<[u64]>>>,
+    /// Address of the LDT table, 0 for none (read lock-free on switch).
+    pub ldt_base: core::sync::atomic::AtomicU64,
+}
+
+impl Mm {
+    /// Install a new LDT table (first modify_ldt write, `slot` being the
+    /// locked empty `ldt`) and make every CPU running this address space
+    /// load it.
+    pub fn install_ldt(
+        &self,
+        slot: &mut Option<alloc::boxed::Box<[u64]>>,
+        table: alloc::boxed::Box<[u64]>,
+    ) {
+        use core::sync::atomic::Ordering::SeqCst;
+        let base = table.as_ptr() as u64;
+        *slot = Some(table);
+        self.ldt_base.store(base, SeqCst);
+        load_ldt(self);
+        let others = self.inner.active.load(SeqCst);
+        crate::smp::flush_tlb_others(others);
+    }
+}
+
+/// Load the LDT of `mm` into this CPU's LDTR (switch, IPI).
+pub fn load_ldt(mm: &Mm) {
+    crate::arch::gdt::load_ldt(mm.ldt_base.load(core::sync::atomic::Ordering::SeqCst));
 }
 
 impl Drop for Mm {
@@ -278,6 +315,8 @@ impl Mm {
             root,
             aio: crate::sync::SpinLock::new(BTreeMap::new()),
             uffds: crate::sync::SpinLock::new(Vec::new()),
+            ldt: crate::sync::SpinLock::new(None),
+            ldt_base: core::sync::atomic::AtomicU64::new(0),
             inner: MmLock::new(MmInner {
                 stale: false,
                 deferred: Vec::new(),
@@ -341,6 +380,12 @@ impl Mm {
             dst.env_start = src.env_start;
             dst.env_end = src.env_end;
             dst.auxv = src.auxv.clone();
+            if let Some(t) = self.ldt.lock().clone() {
+                child
+                    .ldt_base
+                    .store(t.as_ptr() as u64, core::sync::atomic::Ordering::SeqCst);
+                *child.ldt.lock() = Some(t);
+            }
             let droot = dst.root;
             let mut oom = false;
             paging::for_each_present(src.root, 0, USER_TOP, &mut |va, e| {
@@ -367,6 +412,44 @@ impl Mm {
 }
 
 impl MmInner {
+    /// Move the start of the VMA beginning at `old` (no pages below `new`
+    /// may be mapped when shrinking).
+    pub fn set_start(&mut self, old: u64, new: u64) {
+        if let Some(mut v) = self.vmas.remove(&old) {
+            if v.file.is_some() {
+                v.offset = (v.offset as i64 + (new as i64 - old as i64)) as u64;
+            }
+            v.start = new;
+            self.vmas.insert(new, v);
+        }
+    }
+
+    /// A fault at `addr` below a MAP_GROWSDOWN mapping extends it down to
+    /// the page, as Linux: within RLIMIT_STACK, and keeping the stack guard
+    /// gap (256 pages) above the next mapping below.
+    fn grow_stack(&mut self, addr: u64) -> bool {
+        const GUARD_GAP: u64 = 256 * 4096;
+        let page = page_down(addr);
+        let Some((&start, v)) = self.vmas.range(addr..).next() else {
+            return false;
+        };
+        if v.flags & MAP_GROWSDOWN == 0 {
+            return false;
+        }
+        let limit = crate::task::current().process.rlimits.lock()[3].0;
+        if v.end - page > limit {
+            return false;
+        }
+        if let Some((_, below)) = self.vmas.range(..page).next_back()
+            && below.end.saturating_add(GUARD_GAP) > page
+            && below.flags & MAP_GROWSDOWN == 0
+        {
+            return false;
+        }
+        self.set_start(start, page);
+        true
+    }
+
     pub fn find(&self, addr: u64) -> Option<&Vma> {
         self.vmas
             .range(..=addr)
@@ -596,6 +679,21 @@ impl MmInner {
         }
     }
 
+    /// First fit in [lo, hi), bottom-up (MAP_32BIT).
+    fn find_gap_low(&self, len: u64, lo: u64, hi: u64) -> Option<u64> {
+        let mut at = lo;
+        for (_, v) in self.vmas.range(..hi) {
+            if v.end <= at {
+                continue;
+            }
+            if v.start >= at + len {
+                break;
+            }
+            at = v.end;
+        }
+        (at + len <= hi).then_some(at)
+    }
+
     pub fn insert(&mut self, v: Vma) {
         self.vmas.insert(v.start, v);
     }
@@ -628,6 +726,14 @@ impl MmInner {
             }
             self.unmap(addr, addr + len);
             addr
+        } else if flags & MAP_32BIT != 0 {
+            // Bottom-up in the low 2 GiB window; a hint must fit below it.
+            let hint = page_up(addr);
+            if hint != 0 && hint + len <= LOW_END && self.range_free(hint, hint + len) {
+                hint
+            } else {
+                self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
+            }
         } else if addr != 0
             && page_down(addr) + len <= MMAP_TOP
             && self.range_free(page_down(addr), page_down(addr) + len)
@@ -799,6 +905,9 @@ impl MmInner {
     /// stays inaccessible to the process, as mprotect leaves such pages).
     fn fault_as(&mut self, addr: u64, write: bool, force: bool) -> KResult<()> {
         let page = page_down(addr);
+        if self.find(addr).is_none() && !self.grow_stack(addr) {
+            return Err(EFAULT);
+        }
         let v = self.find(addr).ok_or(EFAULT)?.clone();
         if (v.prot == 0 && !force) || (write && v.prot & PROT_WRITE == 0) {
             return Err(EFAULT);

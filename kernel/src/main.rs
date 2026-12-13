@@ -22,20 +22,24 @@ pub mod epoll;
 pub mod errno;
 pub mod eventfd;
 pub mod exec;
+pub mod fanotify;
 pub mod fd;
 pub mod fs;
 pub mod init;
 pub mod inotify;
 pub mod ipc;
 pub mod kbd;
+pub mod keys;
 pub mod kmsg;
 pub mod ktest;
+pub mod landlock;
 pub mod mm;
 pub mod mqueue;
 pub mod net;
 pub mod ns;
 pub mod oom;
 pub mod pci;
+pub mod perf;
 pub mod pidfd;
 pub mod pidns;
 pub mod pipe;
@@ -128,6 +132,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     arch::idt::init();
     arch::pic::init();
     arch::init_fpu();
+    arch::detect_cpuid_fault();
     arch::time::calibrate_tsc();
     arch::time::init_pit();
     arch::pic::unmask(0);
@@ -407,7 +412,6 @@ fn main(boot: BootInfo) -> ! {
     tty::init(boot.cmdline);
     vt::init(boot.cmdline);
     kbd::init();
-    init::setup_dev();
     task::init_idle();
     let max_cpus = boot
         .cmdline
@@ -424,6 +428,8 @@ fn main(boot: BootInfo) -> ! {
         task::TASKDUMP_AT.store(t, core::sync::atomic::Ordering::Relaxed);
     }
     smp::start_aps(boot.rsdp, max_cpus);
+    // After the APs: sysfs lists the CPUs online.
+    init::setup_dev();
     init::start(boot.cmdline);
     task::idle_loop()
 }
