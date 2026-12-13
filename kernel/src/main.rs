@@ -398,7 +398,6 @@ fn main(boot: BootInfo) -> ! {
     tty::init(boot.cmdline);
     vt::init(boot.cmdline);
     kbd::init();
-    init::setup_dev();
     task::init_idle();
     let max_cpus = boot
         .cmdline
@@ -415,6 +414,8 @@ fn main(boot: BootInfo) -> ! {
         task::TASKDUMP_AT.store(t, core::sync::atomic::Ordering::Relaxed);
     }
     smp::start_aps(boot.rsdp, max_cpus);
+    // After the APs: sysfs lists the CPUs online.
+    init::setup_dev();
     init::start(boot.cmdline);
     task::idle_loop()
 }
