@@ -252,6 +252,8 @@ impl UnixSocket {
             self.abstract_key(name)
         } else {
             let r = crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, name, true)?;
+            // Connecting or sending needs write permission on the file.
+            crate::fs::perm::check(&*r.node, crate::fs::perm::MAY_WRITE)?;
             let st = r.node.stat();
             if Kind::from_mode(st.mode) != Kind::Socket {
                 return Err(ECONNREFUSED);
@@ -369,9 +371,18 @@ impl SocketOps for UnixSocket {
             let (dir, _, base) =
                 crate::syscall::fs::lookup_parent_at(crate::syscall::fs::AT_FDCWD, &name)?;
             let umask = crate::task::current().fs().lock().umask;
+            // As mknod: an existing name first, then write+search on the
+            // directory; owned like any new file.
+            if dir.lookup(&base).is_ok() {
+                return Err(EADDRINUSE);
+            }
+            use crate::fs::perm;
+            perm::check(&*dir, perm::MAY_WRITE | perm::MAY_EXEC)?;
             let n = dir
                 .create(&base, Kind::Socket, 0o777 & !umask, 0)
                 .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
+            perm::init_owner(&*dir, &*n);
+            crate::inotify::dir_event(&*dir, &base, Some(&*n), crate::inotify::IN_CREATE, 0);
             inode_key(&n.stat())
         };
         let mut names = NAMES.lock();
