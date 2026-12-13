@@ -27,5 +27,6 @@ Linux 7.0 (`tools/linux-ref.sh build/user/bin/prctl`).
 
 ## Remaining
 
-- [ ] PR_SET_VMA (anonymous VMA names), PR_SET_MM (EINVAL for now).
+- [x] PR_SET_VMA anonymous names: task 81.
+- [ ] PR_SET_MM (EINVAL for now).
 - [ ] Securebits beyond the default; ambient capabilities.

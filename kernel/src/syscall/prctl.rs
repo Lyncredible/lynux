@@ -577,12 +577,46 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             }
             Ok(auxv.len() as u64)
         }
+        0x5356_4d41 => set_vma(a2, a3, a4, a5),
         // Not on x86-64 (unaligned access, FP emulation/exceptions, endian,
         // MPX, FP mode, SVE/SME, pointer auth, tagged addresses, RISC-V,
-        // PowerPC DEXCR, prctl shadow stacks), PR_SET_MM, PR_SET_VMA (not
-        // yet), Yama's PR_SET_PTRACER (not built in), and unknown options.
+        // PowerPC DEXCR, prctl shadow stacks), PR_SET_MM (not yet), Yama's
+        // PR_SET_PTRACER (not built in), and unknown options.
         _ => Err(EINVAL),
     }
+}
+
+/// PR_SET_VMA, PR_SET_VMA_ANON_NAME: name anonymous memory ("[anon:N]",
+/// "[anon_shmem:N]" in maps); a null name clears it.
+fn set_vma(opt: u64, addr: u64, len: u64, uname: u64) -> KResult<u64> {
+    // Including the NUL.
+    const MAX: usize = 80;
+    if opt != 0 {
+        return Err(EINVAL);
+    }
+    let name = if uname == 0 {
+        None
+    } else {
+        let n = uaccess::read_cstr(uname, MAX).map_err(|e| if e == EFAULT { e } else { EINVAL })?;
+        if n.bytes()
+            .any(|b| !(0x20..0x7f).contains(&b) || b"\\`$[]".contains(&b))
+        {
+            return Err(EINVAL);
+        }
+        Some(n)
+    };
+    if addr & 0xfff != 0 {
+        return Err(EINVAL);
+    }
+    let len = len.checked_add(0xfff).ok_or(EINVAL)? & !0xfff;
+    let end = addr.checked_add(len).ok_or(EINVAL)?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let mm = current().mm();
+    let mut m = mm.inner.lock();
+    m.set_anon_name(addr, end, name)?;
+    Ok(0)
 }
 
 fn mdwe_bits(mm: u32) -> u64 {

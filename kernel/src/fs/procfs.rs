@@ -1087,11 +1087,13 @@ fn format_vma_line(v: &crate::mm::vm::Vma) -> String {
     );
     let mut s = line.clone();
     // Shared anonymous memory is an unlinked /dev/zero file.
-    let mut name = match (&v.file, v.name.is_empty()) {
-        (Some(_), true) => "/dev/zero".into(),
+    let mut name = match (&v.file, v.name.is_empty(), &v.anon_name) {
+        (Some(_), true, Some(n)) => format!("[anon_shmem:{n}]"),
+        (Some(_), true, None) => "/dev/zero".into(),
+        (None, true, Some(n)) => format!("[anon:{n}]"),
         _ => v.name.replace('\n', "\\012"),
     };
-    if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") {
+    if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") && v.anon_name.is_none() {
         name += " (deleted)";
     }
     if !name.is_empty() {
