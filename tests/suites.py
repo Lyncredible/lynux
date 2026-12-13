@@ -73,6 +73,7 @@ def register(test):
     test("statmount", "init=/tests/statmount", ["listmount ok", "statmount ok", "TEST PASS statmount"], initrd="build/rootfs-base.cpio")
     test("uffd", "init=/tests/uffd", ["api ok", "faults ok", "sigbus ok", "TEST PASS uffd"], initrd="build/rootfs-base.cpio")
     test("keyrings", "init=/tests/keyrings", ["rings ok", "keys ok", "search ok", "lifecycle ok", "perm ok", "TEST PASS keyrings"], initrd="build/rootfs-base.cpio")
+    test("fanotify", "init=/tests/fanotify", ["args ok", "inode ok", "mount ok", "validation ok", "TEST PASS fanotify"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")
