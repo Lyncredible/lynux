@@ -303,6 +303,12 @@ pub struct Dentry {
     at: SpinLock<(Key, String, Key)>,
 }
 
+impl Dentry {
+    pub fn dir_key(&self) -> (u64, u64) {
+        self.at.lock().0
+    }
+}
+
 /// Live entries by (directory, name, inode).
 static DENTRIES: SpinLock<BTreeMap<(Key, String, Key), Weak<Dentry>>> =
     SpinLock::new(BTreeMap::new());
@@ -365,6 +371,7 @@ pub fn moved(n: &dyn Node, odir: &dyn Node, oname: &str, ndir: &dyn Node, nname:
 /// Event on an open file: its own watches and those of the directory it
 /// was opened through (wherever that entry has moved since).
 pub fn file_event(f: &crate::fd::File, mask: u32) {
+    crate::fanotify::file_event(f, mask as u64);
     if !active() {
         return;
     }

@@ -118,6 +118,12 @@ pub fn block_io(write: bool, bytes: usize) {
 pub fn fault_done(t: &Task, blocks_before: u64) {
     let major = t.ctr.c[INBLOCK].load(Ordering::Relaxed) != blocks_before;
     t.ctr.inc(if major { MAJFLT } else { MINFLT }, 1);
+    let ev = if major {
+        crate::smp::EV_MAJFLT
+    } else {
+        crate::smp::EV_MINFLT
+    };
+    crate::smp::this_cpu().ev[ev].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Charge the tick to the running task (timer interrupt).
