@@ -15,6 +15,10 @@ basic)
     echo small > /mnt/persist/small
     (cd /mnt/persist && md5sum big small > sums)
     touch -d '2020-01-02 03:04:05.123456789' /mnt/persist/ts
+    # A POSIX ACL in the on-disk ext4_acl format (checked by the host).
+    echo acl > /mnt/persist/aclf
+    chmod 600 /mnt/persist/aclf
+    setfacl -m u:65534:r /mnt/persist/aclf
     if [ "$ty" = ext4 ]; then
       # A fragmented file: one extent per write, a multi-level extent tree.
       i=0
@@ -37,6 +41,7 @@ basic)
       sync
     fi
     /tests/xattr /mnt check | grep -q "TEST PASS xattr-check" || fail xattr-check
+    [ "$(setpriv --reuid=65534 --regid=65534 --clear-groups cat /mnt/persist/aclf)" = acl ] || fail acl-read
     # Nanosecond timestamps persist on large-inode volumes (mkfs default 256 bytes).
     case $(stat -c %y /mnt/persist/ts) in
       "2020-01-02 03:04:05.123456789"*) ;;
@@ -71,6 +76,9 @@ host)
   mount -t "$ty" /dev/vda /mnt
   (cd /mnt && md5sum -c --quiet sums) || fail sums
   /tests/xattr /mnt host | grep -q "TEST PASS xattr-host" || fail xattr-host
+  # An ACL set on the host (mkfs -d copies it).
+  getfacl -c /mnt/aclf 2>/dev/null | grep -qx "user:nobody:r--" || fail "acl-host: $(getfacl -c /mnt/aclf)"
+  [ "$(setpriv --reuid=65534 --regid=65534 --clear-groups cat /mnt/aclf)" = acl ] || fail acl-host-read
   [ "$(ls /mnt/bigdir | wc -l)" = 3000 ] || fail count
   for i in $(seq 0 2 2999); do rm /mnt/bigdir/f$i; done
   for i in $(seq 1 500); do echo $i > /mnt/bigdir/new$i; done

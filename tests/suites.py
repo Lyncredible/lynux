@@ -176,11 +176,15 @@ def register(test):
         test(name, "init=/bin/sh -- /tests/ext.sh %s %s" % (mode, ty), ["TEST PASS ext-" + mode],
              initrd=B, timeout=180, disks=[(size, prep, check)], boots=boots)
     XA = " && debugfs -R 'ea_get -V /xattr-keep user.keep' $IMG 2>/dev/null | grep -qx persisted"
+    # The ACL ext.sh sets, as ext4_acl on disk (u:nobody:r on a 600 file).
+    XA += (" && debugfs -R 'ea_list /persist/aclf' $IMG 2>/dev/null | grep -q"
+           " '01 00 00 00 01 00 06 00 02 00 04 00 fe ff 00 00 04 00 00 00 10 00 04 00 20 00 00 00'")
     ext("ext3", "basic", "mkfs.ext3 -q -F $IMG", boots=2,
         check=FSCK + " && debugfs -R 'cat /persist/small' $IMG 2>/dev/null | grep -qx again" + XA)
     ext("ext2-1k", "basic", "mkfs.ext2 -q -F -b 1024 $IMG", ty="ext2", boots=2, check=FSCK + XA)
     POP = ("d=$(mktemp -d) && mkdir $d/bigdir && for i in $(seq 0 2999); do echo $i > $d/bigdir/f$i; done"
-           " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)")
+           " && seq 1 500000 > $d/big && cp /bin/ls $d/ls && (cd $d && md5sum big ls bigdir/f7 > sums)"
+           " && echo acl > $d/aclf && chmod 600 $d/aclf && setfacl -m u:65534:r $d/aclf")
     HX = (" && echo hi > $d/hx.src && debugfs -w -R \"write $d/hx.src hx\" $IMG"
           " && debugfs -w -R 'ea_set /hx user.inode small' $IMG"
           " && python3 -c \"print('B'*300, end='')\" > $d/v && debugfs -w -R \"ea_set -f $d/v /hx user.blockattr\" $IMG"

@@ -15,8 +15,9 @@ identical to Linux 7.0), `acltools` (getfacl/setfacl, `ls` `+`, `cp -a`,
 - [x] Creation (open, mkdir, mknod, AF_UNIX bind) in a directory with a
   default ACL: umask ignored, ACL masked by the mode, directories inherit
   the default.
+- [x] tmpfs and ext2/3/4 (the ext4_acl on-disk format; the ext tests check
+  the bytes with debugfs and read a host-made ACL).
 
 ## Remaining
 
-- [ ] ext2/ext4: on-disk ext4_acl format (ACLs are tmpfs-only for now).
 - [ ] O_TMPFILE ignores mode, owner and default ACLs.

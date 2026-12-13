@@ -1,7 +1,7 @@
 //! POSIX ACLs (Linux fs/posix_acl.c): system.posix_acl_access and
 //! system.posix_acl_default, kept as the node's extended attributes in
-//! the xattr format with kernel ids, on filesystems that opt in
-//! (`Node::posix_acl`). Validation, mode equivalence, the permission
+//! the xattr format with kernel ids (ext2/3/4 convert to ext4_acl on
+//! disk), on filesystems that opt in (`Node::posix_acl`). Validation, mode equivalence, the permission
 //! algorithm, chmod and inheritance at create.
 use super::{Kind, Node};
 use crate::errno::*;
@@ -299,4 +299,53 @@ pub fn apply(n: &dyn Node, inh: Inherit) {
     if let Some(d) = &inh.default {
         let _ = store(n, DEFAULT, Some(d));
     }
+}
+
+/// ext2/3/4 on-disk ACL (ext4_acl_from_disk): version 1, 4-byte entries
+/// for the *_OBJ, MASK and OTHER tags, 8-byte ones for named users and
+/// groups. To the xattr form.
+pub fn from_disk(v: &[u8]) -> KResult<Vec<u8>> {
+    if v.len() < 4 || u32::from_le_bytes(v[..4].try_into().unwrap()) != 1 {
+        return Err(EINVAL);
+    }
+    let mut acl = Vec::new();
+    let mut i = 4;
+    while i < v.len() {
+        if i + 4 > v.len() {
+            return Err(EINVAL);
+        }
+        let tag = u16::from_le_bytes([v[i], v[i + 1]]);
+        let perm = u16::from_le_bytes([v[i + 2], v[i + 3]]);
+        let id = match tag {
+            USER_OBJ | GROUP_OBJ | MASK | OTHER => {
+                i += 4;
+                UNDEFINED
+            }
+            USER | GROUP => {
+                if i + 8 > v.len() {
+                    return Err(EINVAL);
+                }
+                let id = u32::from_le_bytes(v[i + 4..i + 8].try_into().unwrap());
+                i += 8;
+                id
+            }
+            _ => return Err(EINVAL),
+        };
+        acl.push(Entry { tag, perm, id });
+    }
+    Ok(serialize(&acl, None))
+}
+
+/// The xattr form to the on-disk one (ext4_acl_to_disk).
+pub fn to_disk(v: &[u8]) -> KResult<Vec<u8>> {
+    let acl = parse(v, None)?.unwrap_or_default();
+    let mut o = 1u32.to_le_bytes().to_vec();
+    for e in &acl {
+        o.extend_from_slice(&e.tag.to_le_bytes());
+        o.extend_from_slice(&e.perm.to_le_bytes());
+        if matches!(e.tag, USER | GROUP) {
+            o.extend_from_slice(&e.id.to_le_bytes());
+        }
+    }
+    Ok(o)
 }
