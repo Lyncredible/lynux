@@ -8,6 +8,7 @@ pub mod mount;
 pub mod mountapi;
 pub mod net;
 pub mod proc;
+pub mod rseq;
 pub mod sig;
 pub mod time;
 pub mod xattr;
@@ -477,7 +478,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         470 => crate::ns::sys_listns(a[0], a[1], a[2] as usize, a[3] as u32),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
-        334 => Err(ENOSYS),       // rseq: glibc copes
+        334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),
