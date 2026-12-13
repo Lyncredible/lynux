@@ -196,6 +196,8 @@ pub struct Mm {
     pub inner: MmLock,
     /// Page table root (fixed for the Mm's life).
     root: u64,
+    /// Active Linux AIO contexts belonging to this address space.
+    pub aio: crate::sync::SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
 }
 
 impl Drop for Mm {
@@ -214,6 +216,7 @@ impl Mm {
         let root = paging::new_root().ok_or(ENOMEM)?;
         Ok(Arc::new(Mm {
             root,
+            aio: crate::sync::SpinLock::new(BTreeMap::new()),
             inner: MmLock::new(MmInner {
                 stale: false,
                 deferred: Vec::new(),

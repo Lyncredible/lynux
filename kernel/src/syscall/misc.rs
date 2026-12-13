@@ -816,6 +816,130 @@ pub fn sys_personality(v: u32) -> KResult<u64> {
     Ok(p.swap(v, core::sync::atomic::Ordering::Relaxed) as u64)
 }
 
+// ---- LSM syscalls: only the capability module, which has no attributes ----
+
+const LSM_ID_CAPABILITY: u64 = 100;
+const LSM_FLAG_SINGLE: u32 = 1;
+
+pub fn sys_lsm_list_modules(ids: u64, size: u64, flags: u32) -> KResult<u64> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let have: u32 = uaccess::read(size)?;
+    let need = 8u32;
+    uaccess::write::<u32>(size, need)?;
+    if have < need {
+        return Err(E2BIG);
+    }
+    uaccess::write::<u64>(ids, LSM_ID_CAPABILITY)?;
+    Ok(1)
+}
+
+pub fn sys_lsm_get_self_attr(attr: u32, _ctx: u64, size: u64, flags: u32) -> KResult<u64> {
+    if attr == 0 || flags & !LSM_FLAG_SINGLE != 0 || size == 0 {
+        return Err(EINVAL);
+    }
+    uaccess::read::<u32>(size)?;
+    Err(EOPNOTSUPP)
+}
+
+pub fn sys_lsm_set_self_attr(_attr: u32, ctx: u64, size: u32, flags: u32) -> KResult<u64> {
+    if flags != 0 || size < 32 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    let c = uaccess::read_vec(ctx, size as usize)?;
+    let get = |o: usize| u64::from_le_bytes(c[o..o + 8].try_into().unwrap());
+    let (len, ctx_len) = (get(16), get(24));
+    let fits = |n: u64| ctx_len.checked_add(32).is_some_and(|m| m <= n);
+    if (size as u64) < len || !fits(size as u64) || !fits(len) {
+        return Err(EINVAL);
+    }
+    Err(EOPNOTSUPP)
+}
+
+/// cachestat(2): page cache state of a file range. Nothing is ever dirty,
+/// under writeback or evicted here.
+pub fn sys_cachestat(fd: u32, range: u64, out: u64, flags: u32) -> KResult<u64> {
+    let f = crate::syscall::fs::io_file(fd as i32)?;
+    let [off, len]: [u64; 2] = uaccess::read(range)?;
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let first = off / 4096;
+    let last = if len == 0 {
+        u64::MAX
+    } else {
+        off.saturating_add(len - 1) / 4096
+    };
+    let cached = f.node.cached_pages(first, last);
+    uaccess::write::<[u64; 5]>(out, [cached, 0, 0, 0, 0])?;
+    Ok(0)
+}
+
+/// process_mrelease(2): reap a dying process's memory. Lynux frees it at
+/// exit already, so there is nothing left to do for one that is exiting.
+pub fn sys_process_mrelease(pidfd: i32, flags: u32) -> KResult<u64> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let p = crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?;
+    if p.group_exiting.load(core::sync::atomic::Ordering::Relaxed) {
+        Ok(0)
+    } else {
+        Err(EINVAL)
+    }
+}
+
+/// ustat(2): free blocks and inodes of the mounted filesystem on `dev`.
+pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
+    // Compare each mount's real device (some mount records carry none).
+    let node = crate::fs::path::mounts()
+        .into_iter()
+        .filter_map(|m| {
+            crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, &m.target, true).ok()
+        })
+        .map(|r| r.node)
+        .find(|n| n.stat().dev == dev as u64 && dev != 0)
+        .ok_or(EINVAL)?;
+    let s = crate::syscall::mount::statfs_of(&node);
+    let mut b = [0u8; 32];
+    b[0..8].copy_from_slice(&s.bfree.to_le_bytes());
+    b[8..16].copy_from_slice(&s.ffree.to_le_bytes());
+    uaccess::write_bytes(buf, &b)?;
+    Ok(0)
+}
+
+/// Filesystem types in /proc/filesystems order, for sysfs(2).
+pub const FS_TYPES: [&str; 9] = [
+    "sysfs", "tmpfs", "proc", "cgroup2", "mqueue", "devpts", "ext2", "ext3", "ext4",
+];
+
+/// sysfs(2): translate between filesystem type names and indexes.
+pub fn sys_sysfs(option: i32, a1: u64, a2: u64) -> KResult<u64> {
+    match option {
+        1 => {
+            let name = uaccess::read_cstr(a1, 4096)?;
+            FS_TYPES
+                .iter()
+                .position(|t| *t == name)
+                .map(|i| i as u64)
+                .ok_or(EINVAL)
+        }
+        2 => {
+            let t = FS_TYPES.get(a1 as usize).ok_or(EINVAL)?;
+            let mut b = alloc::vec::Vec::from(t.as_bytes());
+            b.push(0);
+            uaccess::write_bytes(a2, &b)?;
+            Ok(0)
+        }
+        3 => Ok(FS_TYPES.len() as u64),
+        _ => Err(EINVAL),
+    }
+}
+
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_PACCT: u32 = 20;
