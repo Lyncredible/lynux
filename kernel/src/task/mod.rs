@@ -78,6 +78,8 @@ pub struct TaskInner {
     pub restart: Option<Restart>,
     /// set_mempolicy(2) policy, inherited by clone.
     pub mempolicy: crate::mm::vm::MemPolicy,
+    /// Restartable sequence area (rseq(2)), per thread.
+    pub rseq: Option<crate::syscall::rseq::Rseq>,
     /// Per-thread keyring (KEY_SPEC_THREAD_KEYRING).
     pub thread_keyring: Option<i32>,
 }
@@ -144,6 +146,8 @@ pub struct Task {
     pub vfork_done: AtomicBool,
     /// Set once the thread enters exit and will never run user code again.
     pub exiting: AtomicBool,
+    /// Pending rseq update/abort before resuming user mode.
+    pub rseq_notify: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
     /// returning to user mode.
     pub oom_check: AtomicBool,
@@ -463,6 +467,7 @@ pub fn new_task(
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
+        rseq_notify: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),
@@ -527,6 +532,7 @@ fn make_idle() {
         io: Default::default(),
         restart: None,
         mempolicy: Default::default(),
+        rseq: None,
         thread_keyring: None,
     };
     let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
@@ -643,6 +649,7 @@ pub fn schedule() {
         let requeue = requeue && !Arc::ptr_eq(&n, &prev);
         (n, requeue)
     };
+    next.rseq_notify.store(true, Ordering::Release);
     if Arc::ptr_eq(&prev, &next) {
         drop(prev);
         drop(next);

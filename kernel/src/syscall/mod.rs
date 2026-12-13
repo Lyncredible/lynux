@@ -8,6 +8,7 @@ pub mod mount;
 pub mod mountapi;
 pub mod net;
 pub mod proc;
+pub mod rseq;
 pub mod sig;
 pub mod time;
 pub mod xattr;
@@ -346,6 +347,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         161 => sys_chroot(a[0]),
         172 => misc::sys_iopl(a[0] as u32),
         173 => misc::sys_ioperm(a[0], a[1], i(a[2])),
+        179 => misc::sys_quotactl(a[0] as u32, a[1], a[2] as u32, a[3]),
         186 => Ok(crate::pidns::vnr(crate::task::current().tid) as u64),
         200 => sig::sys_tgkill(-1, i(a[0]), a[1] as u32),
         201 => time::sys_time(a[0]),
@@ -472,9 +474,14 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         432 => mountapi::sys_fsmount(a[0] as i32, a[1] as u32, a[2]),
         433 => mountapi::sys_fspick(a[0] as i32, a[1], a[2] as u32),
         442 => mountapi::sys_mount_setattr(a[0] as i32, a[1], a[2] as u32, a[3], a[4] as usize),
+        443 => misc::sys_quotactl_fd(i(a[0]), a[1] as u32, a[2] as u32, a[3]),
+        467 => mountapi::sys_open_tree_attr(i(a[0]), a[1], a[2] as u32, a[3], a[4] as usize),
+        468 => sys_file_getattr(i(a[0]), a[1], a[2], a[3] as usize, a[4] as u32),
+        469 => sys_file_setattr(i(a[0]), a[1], a[2], a[3] as usize, a[4] as u32),
+        470 => crate::ns::sys_listns(a[0], a[1], a[2] as usize, a[3] as u32),
         322 => proc::sys_execve(tf, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
-        334 => Err(ENOSYS),       // rseq: glibc copes
+        334 => rseq::sys_rseq(a[0], a[1] as u32, i(a[2]), a[3] as u32),
         425..=427 => Err(ENOSYS), // io_uring: libuv and others fall back
         221 => sys_fadvise64(i(a[0]), a[1] as i64, a[2] as i64, i(a[3])),
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5] as u32),

@@ -230,6 +230,7 @@ pub fn start(cmdline: &str) {
         io: Default::default(),
         restart: None,
         mempolicy: Default::default(),
+        rseq: None,
         thread_keyring: None,
     };
     let tf = crate::arch::TrapFrame {
