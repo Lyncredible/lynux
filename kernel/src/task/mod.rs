@@ -162,6 +162,9 @@ pub struct Task {
     /// Scheduler statistics (/proc/pid/schedstat): ns on a CPU and waiting
     /// on the run queue, times run; when it last got a CPU or was queued.
     pub sched_stat: SchedStat,
+    /// perf events counting this task, and those it created (prctl).
+    pub perf: SpinLock<Vec<Arc<crate::perf::Event>>>,
+    pub perf_owned: SpinLock<Vec<alloc::sync::Weak<crate::perf::Event>>>,
 }
 
 #[derive(Default)]
@@ -171,6 +174,7 @@ pub struct SchedStat {
     pub pcount: AtomicU64,
     pub ran_at: AtomicU64,
     pub queued_at: AtomicU64,
+    pub migrations: AtomicU64,
 }
 
 impl Task {
@@ -511,6 +515,8 @@ pub fn new_task(
         times: acct::Times::default(),
         ctr: acct::Counters::default(),
         sched_stat: SchedStat::default(),
+        perf: SpinLock::new(Vec::new()),
+        perf_owned: SpinLock::new(Vec::new()),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.
@@ -684,7 +690,11 @@ pub fn schedule() {
         };
         n.set_state(State::Running);
         n.on_cpu.store(true, Ordering::Relaxed);
-        n.cpu.store(cpu.id, Ordering::Relaxed);
+        let from = n.cpu.swap(cpu.id, Ordering::Relaxed);
+        if from != cpu.id && n.tid != 0 && n.sched_stat.pcount.load(Ordering::Relaxed) != 0 {
+            n.sched_stat.migrations.fetch_add(1, Ordering::Relaxed);
+            cpu.ev[crate::smp::EV_MIGRATIONS].fetch_add(1, Ordering::Relaxed);
+        }
         cpu.idle_now.store(n.tid == 0, Ordering::SeqCst);
         let requeue_any = requeue;
         let requeue = requeue && !Arc::ptr_eq(&n, &prev);
@@ -698,6 +708,7 @@ pub fn schedule() {
         return;
     }
     acct::CTXT.fetch_add(1, Ordering::Relaxed);
+    cpu.ev[crate::smp::EV_CSW].fetch_add(1, Ordering::Relaxed);
     {
         // Voluntary: it sleeps; involuntary: preempted or yielding.
         let now = crate::arch::time::monotonic_ns();

@@ -83,6 +83,7 @@ def register(test):
     test("smp-xapic", "nox2apic init=/tests/smp -- 4", ["TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
     test("smp2", "init=/tests/smp -- 2", ["TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=2)
     test("debug", "init=/tests/debug", ["TEST PASS debug"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("perf", "init=/tests/perf", ["checks ok", "counting ok", "groups ok", "inherit ok", "cpu ok", "TEST PASS perf"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["events ok", "TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")

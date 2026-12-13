@@ -295,7 +295,12 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64) -> KResult<u64> {
     let t = current();
     let p = &t.process;
     match op {
-        7 => Ok(p.cred.lock().keepcaps as u64),  // PR_GET_KEEPCAPS
+        7 => Ok(p.cred.lock().keepcaps as u64), // PR_GET_KEEPCAPS
+        // PR_TASK_PERF_EVENTS_DISABLE / _ENABLE
+        31 | 32 => {
+            crate::perf::prctl_enable(op == 32);
+            Ok(0)
+        }
         21 => Ok(crate::seccomp::mode() as u64), // PR_GET_SECCOMP
         22 => match a2 {
             // PR_SET_SECCOMP
