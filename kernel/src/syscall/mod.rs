@@ -1,6 +1,7 @@
 //! System call entry and dispatch (x86_64 Linux ABI).
 pub mod fs;
 pub mod futex;
+pub mod mempolicy;
 pub mod misc;
 pub mod mm;
 pub mod mount;
@@ -480,7 +481,17 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         459 => misc::sys_lsm_get_self_attr(a[0] as u32, a[1], a[2], a[3] as u32),
         460 => misc::sys_lsm_set_self_attr(a[0] as u32, a[1], a[2] as u32, a[3] as u32),
         461 => misc::sys_lsm_list_modules(a[0], a[1], a[2] as u32),
+        237 => mempolicy::sys_mbind(a[0], a[1], a[2], a[3], a[4], a[5]),
+        238 => mempolicy::sys_set_mempolicy(a[0], a[1], a[2]),
+        239 => mempolicy::sys_get_mempolicy(a[0], a[1], a[2], a[3], a[4]),
+        256 => mempolicy::sys_migrate_pages(a[0] as u32, a[1], a[2], a[3]),
+        279 => mempolicy::sys_move_pages(a[0] as u32, a[1], a[2], a[3], a[4], a[5]),
+        450 => mempolicy::sys_set_mempolicy_home_node(a[0], a[1], a[2], a[3]),
         312 => proc::sys_kcmp(i(a[0]), i(a[1]), i(a[2]), a[3], a[4]),
+        449 => futex::sys_futex_waitv(a[0], a[1] as u32, a[2] as u32, a[3], i(a[4])),
+        454 => futex::sys_futex_wake(a[0], a[1], i(a[2]), a[3] as u32),
+        455 => futex::sys_futex_wait(a[0], a[1], a[2], a[3] as u32, a[4], i(a[5])),
+        456 => futex::sys_futex_requeue(a[0], a[1] as u32, i(a[2]), i(a[3])),
         // Resume a call interrupted with ERESTART_RESTARTBLOCK; called
         // directly, there is nothing to restart.
         219 => {

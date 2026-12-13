@@ -904,11 +904,10 @@ pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
         .map(|r| r.node)
         .find(|n| n.stat().dev == dev as u64 && dev != 0)
         .ok_or(EINVAL)?;
-    let s = node.statfs();
-    let (bfree, ffree) = s.map_or((0, 0), |s| (s.bfree * s.bsize / 512, s.ffree));
+    let s = crate::syscall::mount::statfs_of(&node);
     let mut b = [0u8; 32];
-    b[0..4].copy_from_slice(&(bfree as i32).to_le_bytes());
-    b[8..16].copy_from_slice(&ffree.to_le_bytes());
+    b[0..8].copy_from_slice(&s.bfree.to_le_bytes());
+    b[8..16].copy_from_slice(&s.ffree.to_le_bytes());
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }

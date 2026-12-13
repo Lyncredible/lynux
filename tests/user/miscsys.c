@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,8 +56,24 @@ int main(void) {
     ERR(syscall(459, 100, buf, &sz, 0), EOPNOTSUPP);
     ERR(syscall(460, 1, buf, 0, 0), EINVAL);
     ERR(syscall(460, 1, buf, sizeof buf, 1), EINVAL);
+    ERR(syscall(460, 100, buf, 24, 0), EINVAL);
+    ERR(syscall(460, 100, buf, 5000, 0), E2BIG);
+    ERR(syscall(460, 100, 8, 32, 0), EFAULT);
     memset(buf, 0x7f, sizeof buf);
     ERR(syscall(460, 1, buf, sizeof buf, 0), EINVAL);
+    // Well-formed capability struct lsm_ctx: EOPNOTSUPP on a capability-only kernel.
+    uint64_t lctx[5] = {100, 0, 32, 0, 0};
+    ERR(syscall(460, 100, lctx, 32, 0), EOPNOTSUPP);
+    lctx[2] = 40;
+    lctx[3] = 8;
+    ERR(syscall(460, 100, lctx, 40, 0), EOPNOTSUPP);
+    ERR(syscall(460, 100, lctx, 32, 0), EINVAL);
+    lctx[2] = 16;
+    lctx[3] = 0;
+    ERR(syscall(460, 100, lctx, 32, 0), EINVAL);
+    lctx[2] = 32;
+    lctx[3] = 1;
+    ERR(syscall(460, 100, lctx, 32, 0), EINVAL);
     puts("lsm ok");
 
     // cachestat counts resident pages; tmpfs holes have none.
@@ -114,9 +131,14 @@ int main(void) {
 
     // ustat for mounted devices; sysfs matches /proc/filesystems.
     struct stat st;
-    CHECK(stat("/mnt", &st) == 0);
-    char ub[32];
+    struct statvfs sv;
+    CHECK(stat("/mnt", &st) == 0 && statvfs("/mnt", &sv) == 0);
+    uint64_t ub[4] = {9, 9, 9, 9};
     CHECK(syscall(136, (unsigned)st.st_dev, ub) == 0);
+    // Free blocks/inodes are reported unscaled in filesystem-block units.
+    CHECK(ub[0] > 0 && ub[1] > 0 && ub[2] == 0 && ub[3] == 0);
+    CHECK(ub[0] + 64 >= sv.f_bfree && sv.f_bfree + 64 >= ub[0]);
+    CHECK(ub[1] + 64 >= sv.f_ffree && sv.f_ffree + 64 >= ub[1]);
     ERR(syscall(136, (unsigned)st.st_dev, 8), EFAULT);
     ERR(syscall(136, 0, ub), EINVAL);
     FILE *fs = fopen("/proc/filesystems", "r");
