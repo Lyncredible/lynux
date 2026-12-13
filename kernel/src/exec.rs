@@ -25,6 +25,7 @@ struct Phdr {
     vaddr: u64,
     filesz: u64,
     memsz: u64,
+    align: u64,
 }
 
 struct Elf {
@@ -80,6 +81,7 @@ fn parse(node: &Arc<dyn Node>) -> KResult<Elf> {
                 vaddr: u64_at(&ph, o + 16),
                 filesz: u64_at(&ph, o + 32),
                 memsz: u64_at(&ph, o + 40),
+                align: u64_at(&ph, o + 48),
             }
         })
         .collect();
@@ -249,10 +251,26 @@ pub fn load(
     // randomize_stack_top.
     let stack_top =
         STACK_TOP - rnd_if(crate::dev::random_u64() << 12 & crate::mm::vm::STACK_RND_MAX);
-    let bias = if elf.ty == ET_DYN {
-        PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())
-    } else {
+    // load_elf_binary: an ET_DYN with an interpreter (or segments aligned
+    // above a page) goes at ELF_ET_DYN_BASE; one without (a static PIE,
+    // ld.so run directly) where mmap would put it.
+    let has_interp = elf.phdrs.iter().any(|p| p.ty == PT_INTERP);
+    let align = elf
+        .phdrs
+        .iter()
+        .filter(|p| p.ty == PT_LOAD && p.align.is_power_of_two())
+        .map(|p| p.align)
+        .max()
+        .unwrap_or(PAGE)
+        .max(PAGE);
+    let static_pie = elf.ty == ET_DYN && !has_interp && align <= PAGE;
+    let bias = if elf.ty != ET_DYN {
         0
+    } else if static_pie {
+        let (lo, hi) = load_bias_span(&elf);
+        m.find_gap(hi - lo).ok_or(ENOMEM)? - lo
+    } else {
+        (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
     };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     {
@@ -275,9 +293,11 @@ pub fn load(
             mmap_base: m.layout.mmap_base,
         };
     }
+    // A static PIE's brk starts a page above ELF_ET_DYN_BASE.
+    let top = if static_pie { PIE_BASE + PAGE } else { top };
     // arch_randomize_brk: a page's gap, then up to 1 GiB higher.
     let top = if random && rva > 1 {
-        let start = page_up(top) + PAGE;
+        let start = page_up(top) + if static_pie { 0 } else { PAGE };
         start + (crate::dev::random_u64() % ((1 << 30) / PAGE)) * PAGE
     } else {
         top

@@ -18,6 +18,7 @@ split mappings.
   mmap base (32 bits of pages, as mmap_rnd_bits), stack top (22 bits of
   pages) plus up to 8 KiB below it, PIE base; brk (a page, then up to 1 GiB)
   when randomize_va_space > 1. /proc/sys/kernel/randomize_va_space.
-- [ ] Static PIE without an interpreter is loaded at the PIE base; Linux
-  maps it in the mmap area.
-- Tests: `layout`, `vsyscall`, `aslr` (Linux output).
+- [x] An ET_DYN without an interpreter (static PIE, ld.so run directly) and
+  page-aligned segments is mapped top-down like mmap, above the vdso; its brk
+  starts a page above ELF_ET_DYN_BASE. Others honour p_align above a page.
+- Tests: `layout`, `vsyscall`, `aslr`, `staticpie` (Linux output).
