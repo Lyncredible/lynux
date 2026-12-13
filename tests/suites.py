@@ -64,6 +64,7 @@ def register(test):
     test("ioperm", "init=/tests/ioperm", ["args ok", "ioperm ok", "iopl ok", "TEST PASS ioperm"], initrd="build/rootfs-base.cpio")
     test("aio", "init=/tests/aio", ["setup ok", "rw ok", "poll ok", "pgetevents ok", "TEST PASS aio"], initrd="build/rootfs-base.cpio")
     test("mmsys", "init=/tests/mmsys", ["process_madvise ok", "memfd_secret ok", "remap_file_pages ok", "shadow_stack ok", "TEST PASS mmsys"], initrd="build/rootfs-base.cpio")
+    test("ldt", "init=/tests/ldt", ["write ok", "fork ok", "TEST PASS ldt"], initrd="build/rootfs-base.cpio")
     test("copyrange", "init=/tests/copyrange", ["TEST PASS copyrange"], initrd="build/rootfs-base.cpio")
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")

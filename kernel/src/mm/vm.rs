@@ -198,6 +198,8 @@ pub struct Mm {
     root: u64,
     /// Active Linux AIO contexts belonging to this address space.
     pub aio: crate::sync::SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
+    /// Per-address-space Local Descriptor Table (modify_ldt(2)), inherited on fork.
+    pub ldt: crate::sync::SpinLock<Vec<u64>>,
 }
 
 impl Drop for Mm {
@@ -217,6 +219,7 @@ impl Mm {
         Ok(Arc::new(Mm {
             root,
             aio: crate::sync::SpinLock::new(BTreeMap::new()),
+            ldt: crate::sync::SpinLock::new(Vec::new()),
             inner: MmLock::new(MmInner {
                 stale: false,
                 deferred: Vec::new(),
@@ -253,6 +256,7 @@ impl Mm {
             dst.env_start = src.env_start;
             dst.env_end = src.env_end;
             dst.auxv = src.auxv.clone();
+            *child.ldt.lock() = self.ldt.lock().clone();
             let droot = dst.root;
             let mut oom = false;
             paging::for_each_present(src.root, 0, USER_TOP, &mut |va, e| {

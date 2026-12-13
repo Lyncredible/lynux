@@ -951,6 +951,128 @@ pub const FS_TYPES: [&str; 9] = [
     "sysfs", "tmpfs", "proc", "cgroup2", "mqueue", "devpts", "ext2", "ext3", "ext4",
 ];
 
+/// modify_ldt(2): per-address-space x86-64 Local Descriptor Table.
+/// Note: Linux x86-64 returns a 32-bit unsigned value (negative errnos are
+/// zero-extended from u32 to u64, matching SYSCALL_DEFINE3(modify_ldt)).
+pub fn sys_modify_ldt(func: i32, ptr: u64, bytecount: u64) -> KResult<u64> {
+    const LDT_ENTRIES: usize = 8192;
+    const LDT_ENTRY_SIZE: usize = 8;
+    const USER_DESC_SIZE: u64 = 16;
+
+    let ret = (|| -> KResult<u32> {
+        match func {
+            0 => {
+                let mm = current().mm();
+                let ldt = mm.ldt.lock();
+                if ldt.is_empty() || bytecount == 0 {
+                    return Ok(0);
+                }
+                let avail = ldt.len() * LDT_ENTRY_SIZE;
+                let n = (bytecount as usize).min(avail);
+                let mut bytes = alloc::vec::Vec::with_capacity(n);
+                for &e in ldt.iter() {
+                    let rem = n - bytes.len();
+                    if rem == 0 {
+                        break;
+                    }
+                    let b = e.to_le_bytes();
+                    bytes.extend_from_slice(&b[..rem.min(8)]);
+                }
+                drop(ldt);
+                uaccess::write_bytes(ptr, &bytes)?;
+                Ok(n as u32)
+            }
+            2 => {
+                // Default LDT is all zeroes.
+                let n = (bytecount as usize).min(LDT_ENTRIES * LDT_ENTRY_SIZE);
+                if n > 0 {
+                    let zeros = alloc::vec![0u8; n];
+                    uaccess::write_bytes(ptr, &zeros)?;
+                }
+                Ok(n as u32)
+            }
+            1 | 0x11 => {
+                let oldmode = func == 1;
+                if bytecount != USER_DESC_SIZE {
+                    return Err(EINVAL);
+                }
+                let raw: [u32; 4] = uaccess::read(ptr)?;
+                let entry_number = raw[0] as usize;
+                let base = raw[1];
+                let limit = raw[2];
+                let flags = raw[3];
+                if entry_number >= LDT_ENTRIES {
+                    return Err(EINVAL);
+                }
+                let seg_32bit = flags & 1;
+                let contents = (flags >> 1) & 3;
+                let read_exec_only = (flags >> 3) & 1;
+                let limit_in_pages = (flags >> 4) & 1;
+                let seg_not_present = (flags >> 5) & 1;
+                let useable = (flags >> 6) & 1;
+                let lm = (flags >> 7) & 1;
+
+                // Linux LDT_empty / LDT_zero checks: clearing an entry.
+                let empty = base == 0
+                    && limit == 0
+                    && seg_32bit == 0
+                    && contents == 0
+                    && read_exec_only == 1
+                    && limit_in_pages == 0
+                    && seg_not_present == 1
+                    && useable == 0
+                    && lm == 0;
+                let zero = base == 0 && limit == 0 && flags == 0;
+
+                if !empty && !zero && contents == 3 {
+                    // System/invalid contents value when non-empty.
+                    if oldmode {
+                        return Err(EINVAL);
+                    }
+                }
+
+                let desc: u64 = if empty || (oldmode && zero) {
+                    0
+                } else {
+                    let lo = ((base & 0xffff) << 16) | (limit & 0xffff);
+                    let mut hi = (base & 0xff00_0000)
+                        | ((base & 0x00ff_0000) >> 16)
+                        | (limit & 0x000f_0000)
+                        | (1 << 12) // S = 1
+                        | (3 << 13) // DPL = 3
+                        | (1 << 15) // P = 1
+                        | (1 << 8)  // Accessed
+                        | (((read_exec_only ^ 1) & 1) << 9)
+                        | ((contents & 3) << 10)
+                        | ((seg_32bit & 1) << 22)
+                        | ((limit_in_pages & 1) << 23);
+                    if !oldmode {
+                        hi |= ((useable & 1) << 20) | ((lm & 1) << 21);
+                    }
+                    if seg_not_present != 0 {
+                        hi &= !(1 << 15);
+                    }
+                    (lo as u64) | ((hi as u64) << 32)
+                };
+
+                let mm = current().mm();
+                let mut ldt = mm.ldt.lock();
+                if ldt.len() <= entry_number {
+                    let new_len = (entry_number + 1).max(8).next_multiple_of(8);
+                    ldt.resize(new_len.min(LDT_ENTRIES), 0);
+                }
+                ldt[entry_number] = desc;
+                Ok(0)
+            }
+            _ => Err(ENOSYS),
+        }
+    })();
+    match ret {
+        Ok(v) => Ok(v as u64),
+        Err(e) => Ok((-(e.0) as u32) as u64),
+    }
+}
+
 /// sysfs(2): translate between filesystem type names and indexes.
 pub fn sys_sysfs(option: i32, a1: u64, a2: u64) -> KResult<u64> {
     match option {
