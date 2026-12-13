@@ -86,6 +86,7 @@ def register(test):
     test("perf", "init=/tests/perf", ["checks ok", "counting ok", "groups ok", "inherit ok", "cpu ok", "TEST PASS perf"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acct", "init=/tests/acct", ["events ok", "TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("uprobe", "init=/tests/uprobe", ["uretprobe: sig 4 exit -1", "uprobe: -1 errno 71", "rseq_slice_yield: -1 errno 38", "set_thread_area: -1 errno 38", "TEST PASS uprobe"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
+    test("stackgrow", "init=/tests/stackgrow", ["after 1 MiB: grew 1, end same 1, size >= 1 MiB: 1", "read into deep stack buffer: 1", "guard mapping: 1", "MAP_GROWSDOWN grew one page: 1", "TEST PASS stackgrow"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("acct", "init=/tests/acct", ["TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inet6", "init=/tests/inet6", ["TEST PASS inet6"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("net", "init=/tests/net", ["TEST PASS net"], initrd="build/rootfs-base.cpio")

@@ -279,6 +279,44 @@ impl Mm {
 }
 
 impl MmInner {
+    /// Move the start of the VMA beginning at `old` (no pages below `new`
+    /// may be mapped when shrinking).
+    pub fn set_start(&mut self, old: u64, new: u64) {
+        if let Some(mut v) = self.vmas.remove(&old) {
+            if v.file.is_some() {
+                v.offset = (v.offset as i64 + (new as i64 - old as i64)) as u64;
+            }
+            v.start = new;
+            self.vmas.insert(new, v);
+        }
+    }
+
+    /// A fault at `addr` below a MAP_GROWSDOWN mapping extends it down to
+    /// the page, as Linux: within RLIMIT_STACK, and keeping the stack guard
+    /// gap (256 pages) above the next mapping below.
+    fn grow_stack(&mut self, addr: u64) -> bool {
+        const GUARD_GAP: u64 = 256 * 4096;
+        let page = page_down(addr);
+        let Some((&start, v)) = self.vmas.range(addr..).next() else {
+            return false;
+        };
+        if v.flags & MAP_GROWSDOWN == 0 {
+            return false;
+        }
+        let limit = crate::task::current().process.rlimits.lock()[3].0;
+        if v.end - page > limit {
+            return false;
+        }
+        if let Some((_, below)) = self.vmas.range(..page).next_back()
+            && below.end.saturating_add(GUARD_GAP) > page
+            && below.flags & MAP_GROWSDOWN == 0
+        {
+            return false;
+        }
+        self.set_start(start, page);
+        true
+    }
+
     pub fn find(&self, addr: u64) -> Option<&Vma> {
         self.vmas
             .range(..=addr)
@@ -537,6 +575,9 @@ impl MmInner {
     /// stays inaccessible to the process, as mprotect leaves such pages).
     fn fault_as(&mut self, addr: u64, write: bool, force: bool) -> KResult<()> {
         let page = page_down(addr);
+        if self.find(addr).is_none() && !self.grow_stack(addr) {
+            return Err(EFAULT);
+        }
         let v = self.find(addr).ok_or(EFAULT)?.clone();
         if (v.prot == 0 && !force) || (write && v.prot & PROT_WRITE == 0) {
             return Err(EFAULT);
