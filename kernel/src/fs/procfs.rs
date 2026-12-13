@@ -471,6 +471,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         Ok(())
     };
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: sel.ino(9, 0),
         mode: 0o500,
         owner: Some(sel.pid),
@@ -675,6 +676,18 @@ struct Dir {
     parent: Option<Box<dyn Fn() -> Arc<dyn Node> + Send + Sync>>,
     list: Box<dyn Fn() -> Vec<(String, Kind)> + Send + Sync>,
     get: Box<dyn Fn(&str) -> KResult<Arc<dyn Node>> + Send + Sync>,
+    order: DirOrder,
+}
+
+/// How a procfs directory lists (getdents order).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirOrder {
+    /// By name (sysctl tables).
+    Name,
+    /// As `list` gives them (PID tables, descriptors, tasks).
+    List,
+    /// By name length, then name (proc_dir_entry trees: /proc/net).
+    LenName,
 }
 
 impl Node for Dir {
@@ -713,12 +726,21 @@ impl Node for Dir {
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         let mut l = (self.list)();
-        // getdents resumes by name, so entries must be sorted.
-        l.sort_by(|a, b| a.0.cmp(&b.0));
-        l.dedup_by(|a, b| a.0 == b.0);
+        match self.order {
+            DirOrder::Name => l.sort_by(|a, b| a.0.cmp(&b.0)),
+            DirOrder::LenName => l.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0))),
+            DirOrder::List => {}
+        }
+        // Each name once, in its first place.
+        let mut seen = alloc::collections::BTreeSet::new();
+        l.retain(|e| seen.insert(e.0.clone()));
         Ok(l.into_iter()
             .enumerate()
             .map(|(i, (name, kind))| DirEntry {
+                cookie: match self.order {
+                    DirOrder::List => list_cookie(&name, i),
+                    _ => i as u64 + 1,
+                },
                 name,
                 ino: self.ino + 1 + i as u64,
                 kind,
@@ -784,6 +806,7 @@ impl Sel {
 
 fn fd_dir(sel: Sel) -> Arc<dyn Node> {
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: sel.ino(1, 0),
         mode: 0o500,
         owner: Some(sel.pid),
@@ -822,6 +845,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
 /// O_CLOEXEC from the descriptor), mount, inode and type-specific lines.
 fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: sel.ino(1, 1),
         mode: 0o555,
         owner: Some(sel.pid),
@@ -1898,8 +1922,10 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
 /// Entries of /proc/PID (process) and /proc/PID/task/TID (thread), in
 /// Linux's order, with Linux's permission bits.
 const NAMES: [(&str, Kind, u32); 57] = [
+    // Linux's tgid_base_stuff order (readdir lists in it).
     ("task", Kind::Dir, 0o555),
     ("fd", Kind::Dir, 0o500),
+    ("map_files", Kind::Dir, 0o500),
     ("fdinfo", Kind::Dir, 0o555),
     ("ns", Kind::Dir, 0o511),
     ("net", Kind::Dir, 0o555),
@@ -1926,8 +1952,10 @@ const NAMES: [(&str, Kind, u32); 57] = [
     ("mounts", Kind::File, 0o444),
     ("mountinfo", Kind::File, 0o444),
     ("mountstats", Kind::File, 0o400),
+    ("clear_refs", Kind::File, 0o200),
     ("smaps", Kind::File, 0o444),
     ("smaps_rollup", Kind::File, 0o444),
+    ("pagemap", Kind::File, 0o400),
     ("attr", Kind::Dir, 0o555),
     ("wchan", Kind::File, 0o444),
     ("stack", Kind::File, 0o400),
@@ -1952,15 +1980,12 @@ const NAMES: [(&str, Kind, u32); 57] = [
     ("arch_status", Kind::File, 0o444),
     ("ksm_merging_pages", Kind::File, 0o400),
     ("ksm_stat", Kind::File, 0o400),
-    ("pagemap", Kind::File, 0o400),
-    ("clear_refs", Kind::File, 0o200),
-    ("map_files", Kind::Dir, 0o500),
 ];
 
 fn has_entry(sel: Sel, name: &str) -> bool {
     match name {
         "task" | "timens_offsets" | "autogroup" | "mountstats" | "coredump_filter" | "timers"
-        | "timerslack_ns" => sel.tid.is_none(),
+        | "timerslack_ns" | "map_files" => sel.tid.is_none(),
         "children" => sel.tid.is_some(),
         _ => NAMES.iter().any(|(n, _, _)| *n == name),
     }
@@ -2250,6 +2275,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
     ];
     fn lsm_dir(sel: Sel, base: u32, files: &'static [(&'static str, u32)]) -> Arc<dyn Node> {
         Arc::new(Dir {
+            order: DirOrder::List,
             ino: sel.ino(8, base),
             mode: 0o555,
             owner: Some(sel.pid),
@@ -2299,6 +2325,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
 fn task_dir(sel: Sel) -> Arc<dyn Node> {
     let pid = sel.pid;
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: sel.ino(0, 0),
         mode: 0o555,
         owner: Some(sel.pid),
@@ -2541,6 +2568,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
 /// /proc/PID/task: one directory per thread.
 fn task_list_dir(pid: u32) -> Arc<dyn Node> {
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: ino_for(pid, 4, 0),
         mode: 0o555,
         owner: Some(pid),
@@ -3018,6 +3046,7 @@ impl Node for NetFile {
 fn net_dir(pid: u32) -> Arc<dyn Node> {
     use crate::net::procnet::FILES;
     Arc::new(Dir {
+        order: DirOrder::LenName,
         ino: ino_for(pid, 6, 0),
         mode: 0o555,
         owner: Some(pid),
@@ -3061,6 +3090,7 @@ pub fn root() -> Arc<dyn Node> {
         "modules",
     ];
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: 1,
         mode: 0o555,
         owner: None,
@@ -3080,14 +3110,21 @@ pub fn root() -> Arc<dyn Node> {
                     (n.to_string(), k)
                 })
                 .collect();
+            // Linux's order: proc_dir_entries by (length, name), then
+            // self and thread-self, then the processes, ascending.
+            v.retain(|(n, _)| n != "self" && n != "thread-self");
+            v.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+            v.push(("self".into(), Kind::Symlink));
+            v.push(("thread-self".into(), Kind::Symlink));
             // Processes as numbered in the reader's PID namespace (Linux
             // uses the mounter's; they agree for `unshare -pf --mount-proc`).
-            v.extend(
-                crate::pidns::visible_processes()
-                    .iter()
-                    .filter(|p| p.pid > 0)
-                    .map(|p| (vnr(p.pid).to_string(), Kind::Dir)),
-            );
+            let mut pids: Vec<u32> = crate::pidns::visible_processes()
+                .iter()
+                .filter(|p| p.pid > 0)
+                .map(|p| vnr(p.pid))
+                .collect();
+            pids.sort_unstable();
+            v.extend(pids.into_iter().map(|p| (p.to_string(), Kind::Dir)));
             v
         }),
         get: Box::new(|name| {
@@ -3119,6 +3156,7 @@ pub fn root() -> Arc<dyn Node> {
                 "meminfo" => genf(ino, || meminfo().into_bytes()),
                 "vmstat" => genf(ino, || vmstat().into_bytes()),
                 "sysvipc" => Arc::new(Dir {
+                    order: DirOrder::Name,
                     ino,
                     mode: 0o555,
                     owner: None,
@@ -3412,6 +3450,7 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
 
 fn sys_dir() -> Arc<dyn Node> {
     Arc::new(Dir {
+        order: DirOrder::Name,
         ino: 100,
         mode: 0o555,
         owner: None,
@@ -3428,6 +3467,7 @@ fn sys_dir() -> Arc<dyn Node> {
         }),
         get: Box::new(|name| match name {
             "vm" => Ok(Arc::new(Dir {
+                order: DirOrder::Name,
                 ino: 200,
                 mode: 0o555,
                 owner: None,
@@ -3450,6 +3490,7 @@ fn sys_dir() -> Arc<dyn Node> {
             }) as Arc<dyn Node>),
             // Link protections (see fs::perm), on as in distributions.
             "fs" => Ok(Arc::new(Dir {
+                order: DirOrder::Name,
                 ino: 130,
                 mode: 0o555,
                 owner: None,
@@ -3472,6 +3513,7 @@ fn sys_dir() -> Arc<dyn Node> {
                     if n == "mqueue" {
                         use crate::mqueue::SYSCTLS;
                         return Ok(Arc::new(Dir {
+                            order: DirOrder::Name,
                             ino: 170,
                             mode: 0o555,
                             owner: None,
@@ -3506,6 +3548,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 }),
             }) as Arc<dyn Node>),
             "kernel" => Ok(Arc::new(Dir {
+                order: DirOrder::Name,
                 ino: 110,
                 mode: 0o555,
                 owner: None,
@@ -3623,6 +3666,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         }
                         "random" => {
                             let d: Arc<dyn Node> = Arc::new(Dir {
+                                order: DirOrder::Name,
                                 ino: 120,
                                 mode: 0o555,
                                 owner: None,
@@ -3698,6 +3742,7 @@ fn ns_of(pid: u32) -> Option<crate::ns::Namespaces> {
 /// /proc/<pid>/ns: one magic link per namespace type.
 fn ns_dir(pid: u32) -> Arc<dyn Node> {
     Arc::new(Dir {
+        order: DirOrder::List,
         ino: ino_for(pid, 5, 0),
         mode: 0o511,
         owner: Some(pid),
@@ -3706,10 +3751,23 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
         self_access: false,
         parent: None,
         list: Box::new(|| {
-            crate::ns::KINDS
-                .iter()
-                .map(|n| (n.to_string(), Kind::Symlink))
-                .collect()
+            // Linux's ns_entries order.
+            [
+                "net",
+                "uts",
+                "ipc",
+                "pid",
+                "pid_for_children",
+                "user",
+                "mnt",
+                "cgroup",
+                "time",
+                "time_for_children",
+            ]
+            .iter()
+            .filter(|n| crate::ns::KINDS.contains(n))
+            .map(|n| (n.to_string(), Kind::Symlink))
+            .collect()
         }),
         get: Box::new(move |name| {
             let i = crate::ns::KINDS
@@ -3731,4 +3789,20 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
             }) as Arc<dyn Node>)
         }),
     })
+}
+
+/// A /proc position that stays put while entries come and go (descriptors
+/// closed, processes exiting, mappings removed during a listing): a
+/// number's own value, a mapping's start page, else the table index.
+fn list_cookie(name: &str, i: usize) -> u64 {
+    const BASE: u64 = 1 << 12;
+    if let Ok(n) = name.parse::<u64>() {
+        return BASE + n;
+    }
+    if let Some((a, _)) = name.split_once('-')
+        && let Ok(start) = u64::from_str_radix(a, 16)
+    {
+        return BASE + (start >> 12);
+    }
+    i as u64 + 1
 }
