@@ -52,6 +52,9 @@ impl SignalFd {
 }
 
 impl Node for SignalFd {
+    fn fdinfo(&self) -> alloc::string::String {
+        alloc::format!("sigmask:\t{:016x}\n", *self.mask.lock())
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

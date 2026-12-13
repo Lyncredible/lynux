@@ -288,6 +288,33 @@ pub struct Hit {
 }
 
 impl Node for Epoll {
+    /// One line per registration, in Linux's (file, fd) order.
+    fn fdinfo(&self) -> alloc::string::String {
+        let mut v: Vec<(usize, i32, Arc<File>, u32, u64)> = self
+            .items
+            .lock()
+            .iter()
+            .filter_map(|i| {
+                let f = i.file.upgrade()?;
+                Some((i.file.as_ptr() as usize, i.fd, f, i.events, i.data))
+            })
+            .collect();
+        v.sort_unstable_by_key(|x| (x.0, x.1));
+        let mut out = alloc::string::String::new();
+        for (_, fd, f, events, data) in v {
+            let s = f.node.stat();
+            out += &alloc::format!(
+                "tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}\n",
+                fd,
+                events | EPOLLERR | EPOLLHUP,
+                data,
+                *f.pos.lock(),
+                s.ino,
+                crate::fs::kdev(s.dev)
+            );
+        }
+        out
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

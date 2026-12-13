@@ -23,6 +23,8 @@ struct State {
     /// TFD_TIMER_CANCEL_ON_SET, and a step happened since (ECANCELED).
     cancel: bool,
     canceled: bool,
+    /// The last timerfd_settime flags (fdinfo).
+    flags: i32,
 }
 
 pub struct TimerFd {
@@ -111,6 +113,10 @@ impl TimerFd {
         let mut s = self.st.lock();
         expire(&mut s, now);
         remaining(&s, now)
+    }
+
+    pub fn set_flags(&self, flags: i32) {
+        self.st.lock().flags = flags;
     }
 
     /// TFD_IOC_SET_TICKS.
@@ -205,6 +211,25 @@ pub fn tick(now: u64) {
 }
 
 impl Node for TimerFd {
+    fn fdinfo(&self) -> alloc::string::String {
+        let (value, interval) = self.get();
+        let (ticks, flags) = {
+            let s = self.st.lock();
+            (s.ticks, s.flags)
+        };
+        let ts = |ns: u64| (ns / 1_000_000_000, ns % 1_000_000_000);
+        let (v, i) = (ts(value), ts(interval));
+        alloc::format!(
+            "clockid: {}\nticks: {}\nsettime flags: 0{:o}\nit_value: ({}, {})\nit_interval: ({}, {})\n",
+            self.clock,
+            ticks,
+            flags,
+            v.0,
+            v.1,
+            i.0,
+            i.1
+        )
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

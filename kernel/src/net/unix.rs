@@ -767,6 +767,16 @@ impl SocketOps for UnixSocket {
 }
 
 impl Node for UnixSocket {
+    /// Descriptors in flight to this socket (to its pending connections
+    /// when listening).
+    fn fdinfo(&self) -> alloc::string::String {
+        let count = |q: &Queue| q.st.lock().msgs.iter().map(|m| m.fds.len()).sum::<usize>();
+        let n = match &self.inner.lock().conn {
+            Conn::Listening { backlog, .. } => backlog.iter().map(|s| count(&s.rx)).sum(),
+            _ => count(&self.rx),
+        };
+        alloc::format!("scm_fds: {n}\n")
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 8,

@@ -44,6 +44,26 @@ pub fn pid_of(fd: i32) -> KResult<u32> {
 }
 
 impl Node for PidFd {
+    /// Pid and NSpid as the reader sees them: -1 once reaped, 0 when not
+    /// visible in the reader's namespace.
+    fn fdinfo(&self) -> alloc::string::String {
+        let p = self
+            .proc
+            .upgrade()
+            .filter(|p| crate::task::find_process(p.pid).is_some_and(|q| Arc::ptr_eq(&q, p)));
+        let Some(p) = p else {
+            return "Pid:\t-1\nNSpid:\t-1\n".into();
+        };
+        if crate::pidns::current().nr(p.pid) == 0 {
+            return "Pid:\t0\nNSpid:\t0\n".into();
+        }
+        let ns = crate::fs::procfs::ns_ids(&p, p.pid);
+        alloc::format!(
+            "Pid:\t{}\nNSpid:\t{}\n",
+            ns.split('\t').next().unwrap_or("0"),
+            ns
+        )
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,

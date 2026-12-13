@@ -621,6 +621,7 @@ pub fn sys_timerfd_settime(fd: i32, flags: i32, new: u64, old: u64) -> KResult<u
     };
     let wall = flags & TFD_TIMER_ABSTIME != 0 && matches!(t.clock, 0 | 8);
     let prev = t.set(delay, interval, wall, flags & TFD_TIMER_CANCEL_ON_SET != 0);
+    t.set_flags(flags);
     if old != 0 {
         its_write(old, prev)?;
     }
