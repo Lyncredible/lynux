@@ -23,7 +23,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         let f = super::fs::file(fd)?;
         let k = f.node.kind();
-        if k != Kind::File && k != Kind::CharDev {
+        let ring = k == Kind::Socket && f.node.as_any().is::<crate::net::packet::PacketSocket>();
+        if k != Kind::File && k != Kind::CharDev && !ring {
             return Err(ENODEV);
         }
         if !f.readable() || (ty == MAP_SHARED && prot & PROT_WRITE != 0 && !f.writable()) {
@@ -36,7 +37,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if f.node.as_any().downcast_ref::<SecretMemNode>().is_some() && ty != MAP_SHARED {
                 return Err(EINVAL);
             }
-            f.node.mmap_check(off)?;
+            f.node.mmap_check(off, len)?;
             // memfd write seals: no writable shared mapping (EPERM), and
             // read-only ones can never become writable.
             let write_sealed = f.node.seals().is_some_and(|s| {

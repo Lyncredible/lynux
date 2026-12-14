@@ -216,6 +216,22 @@ fn vfs() {
     assert_eq!(crate::fs::cpio::unpack(&padded, &root), Ok(1));
     assert!(root.lookup("pad").is_ok());
     assert!(root.lookup("cat1").is_ok() && root.lookup("cat2").is_ok());
+    // A later archive replaces earlier entries: a file's contents, or
+    // another kind of node.
+    let mut again = alloc::vec::Vec::new();
+    entry(&mut again, "cat1", 0o100644, b"new");
+    entry(&mut again, "TRAILER!!!", 0, b"");
+    entry(&mut again, "cat2", 0o120777, b"cat1");
+    entry(&mut again, "TRAILER!!!", 0, b"");
+    assert_eq!(crate::fs::cpio::unpack(&again, &root), Ok(2));
+    let mut buf = [0u8; 8];
+    let c1 = root.lookup("cat1").unwrap();
+    assert_eq!(c1.read_at(0, &mut buf, false), Ok(3));
+    assert_eq!(&buf[..3], b"new");
+    assert_eq!(
+        root.lookup("cat2").unwrap().kind(),
+        crate::fs::Kind::Symlink
+    );
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
 }

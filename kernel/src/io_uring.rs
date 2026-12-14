@@ -1167,7 +1167,7 @@ impl Node for Ring {
         }
         m
     }
-    fn mmap_check(&self, off: u64) -> KResult<()> {
+    fn mmap_check(&self, off: u64, _len: u64) -> KResult<()> {
         match off & OFF_MASK {
             OFF_SQ_RING | OFF_CQ_RING | OFF_SQES => Ok(()),
             _ => Err(EINVAL),

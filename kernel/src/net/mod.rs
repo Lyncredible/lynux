@@ -10,6 +10,7 @@ pub mod netlink;
 pub mod packet;
 pub mod procnet;
 pub mod socket;
+pub mod tpacket;
 pub mod unix;
 pub mod virtio;
 
@@ -512,6 +513,7 @@ pub fn tick() {
     if !is_up() {
         return;
     }
+    packet::tick();
     let Some(all) = ALL.try_lock() else { return };
     let mut changed = false;
     for n in all.iter() {

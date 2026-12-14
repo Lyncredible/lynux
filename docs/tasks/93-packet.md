@@ -14,7 +14,7 @@ Was: socket(AF_PACKET) gave EAFNOSUPPORT.
 - [x] Socket filters (from the link or network header), PACKET_AUXDATA,
   PACKET_STATISTICS (reset on read), membership, VERSION and other
   SOL_PACKET options.
-- [ ] TPACKET rings (PACKET_RX_RING/TX_RING, mmap): libpcap/tcpdump.
+- [x] TPACKET RX rings: see [95](95-tpacket.md).
 - [ ] Raw IP sockets (SOCK_RAW in AF_INET/AF_INET6); /proc/net/packet;
   SOCK_PACKET; fanout.
 - Test: `packet` (Linux output, lo only).
