@@ -17,10 +17,25 @@
   prctl(PR_TASK_PERF_EVENTS_DISABLE/ENABLE).
 - [x] sysctls: perf_event_paranoid, perf_event_max_sample_rate,
   perf_event_max_stack, perf_event_mlock_kb, ...
-- [ ] Ring buffer (mmap), sampling records and overflow signals.
+- [x] Ring buffer (mmap): size and flag checks (EINVAL/EPERM as Linux),
+  the user page (seqcount, count and times, data_head/tail, caps,
+  pmc_width 48 as the KVM reference), writable (tail-respecting, LOST
+  records, PERF_FORMAT_LOST) and read-only (overwrite) modes, watermark
+  and wakeup_events wakeups with poll's take-once POLLIN, POLLHUP without
+  a buffer, freed at the last munmap (not inherited by fork),
+  SET_OUTPUT into another event's buffer.
+- [x] PERF_RECORD_SAMPLE for page-fault events (each fault) and
+  cpu-clock/task-clock (sampled on the tick by CPU time, so at most
+  HZ samples a second in bursts of up to 16): every sample_type field in
+  Linux order; callchains hold only the sampled IP; no user stack copy.
+  exclude_user/kernel/idle, freq (clocks: 1e9/freq; others period 1),
+  IOC_REFRESH limits.
+- [ ] Side-band records (MMAP/MMAP2, COMM, FORK/EXIT, SWITCH), overflow
+  signals (O_ASYNC SIGIO, sigtrap), write_backward, context-switch
+  sampling, stack-walking callchains, perf_event_mlock_kb limits.
 - [ ] Hardware PMU (hardware, cache, raw events; rdpmc).
 - [ ] Tracepoints, breakpoints, uprobes/kprobes, BPF.
 - [ ] Per-task events restricted to one CPU count on all CPUs.
 
-Compare `tools/linux-ref.sh build/user/bin/perf` with
+Compare `tools/linux-ref.sh build/user/bin/perf` (and `perfring`) with
 `python3 tests/run.py -k perf -v`.

@@ -214,12 +214,14 @@ pub fn timer_tick(tf: &mut arch::TrapFrame, bsp: bool) {
         if task::has_current() {
             task::tick(false);
             task::acct::tick(tf.from_user(), None);
+            perf::tick(tf);
         }
         return;
     }
     if task::has_current() {
         task::tick(true);
         task::acct::tick(tf.from_user(), Some(ticks));
+        perf::tick(tf);
         task::itimer::tick(arch::time::monotonic_ns());
         timerfd::tick(arch::time::monotonic_ns());
         arch::time::slew_tick();
@@ -326,7 +328,8 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         };
         match r {
             Ok(()) => {
-                task::acct::fault_done(&t, blocks);
+                let major = task::acct::fault_done(&t, blocks);
+                perf::page_fault(tf, addr, major);
                 return true;
             }
             // Free memory by killing a process; the fault then retries.
@@ -429,7 +432,9 @@ pub fn kernel_page_fault(tf: &mut arch::TrapFrame, addr: u64) -> bool {
     let blocks = t.ctr.c[task::acct::INBLOCK].load(core::sync::atomic::Ordering::Relaxed);
     let ok = g.fault(addr, tf.error & 2 != 0).is_ok();
     if ok {
-        task::acct::fault_done(t, blocks);
+        let major = task::acct::fault_done(t, blocks);
+        drop(g);
+        perf::page_fault(tf, addr, major);
     }
     ok
 }
