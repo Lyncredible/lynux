@@ -607,6 +607,7 @@ impl Node for Dir {
             cg: self.cg.clone(),
             name: n,
             writable: w,
+            text: None,
         }))
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
@@ -684,6 +685,9 @@ struct File {
     cg: Arc<Cgroup>,
     name: &'static str,
     writable: bool,
+    /// An open file's text (seq_file): made by a read at offset 0, so
+    /// reads that continue it see one consistent version.
+    text: Option<SpinLock<String>>,
 }
 
 impl Node for File {
@@ -692,10 +696,24 @@ impl Node for File {
         stat(file_ino(&self.cg, self.name), mode, self.cg.born)
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        Ok(self)
+        Ok(Arc::new(File {
+            cg: self.cg.clone(),
+            name: self.name,
+            writable: self.writable,
+            text: Some(SpinLock::new(read(&self.cg, self.name))),
+        }))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        let s = read(&self.cg, self.name);
+        let s = match &self.text {
+            Some(t) => {
+                let mut t = t.lock();
+                if off == 0 {
+                    *t = read(&self.cg, self.name);
+                }
+                t.clone()
+            }
+            None => read(&self.cg, self.name),
+        };
         let b = s.as_bytes();
         let o = (off as usize).min(b.len());
         let n = buf.len().min(b.len() - o);
