@@ -108,19 +108,21 @@ int main(void) {
     fdinfo(a);
 
     // Object info.
-    struct bpf_map_info info;
-    memset(&info, 0, sizeof info);
+    // Room past this header's struct: the kernel reports its own size.
+    union { struct bpf_map_info s; char pad[512]; } info_u;
+    struct bpf_map_info *infop = &info_u.s;
+    memset(&info_u, 0, sizeof info_u);
     union bpf_attr ia = {0};
     ia.info.bpf_fd = a;
-    ia.info.info_len = sizeof info;
-    ia.info.info = (unsigned long)&info;
+    ia.info.info_len = sizeof info_u;
+    ia.info.info = (unsigned long)infop;
     res("info", bpf(BPF_OBJ_GET_INFO_BY_FD, &ia, sizeof ia));
-    printf("info len %u type %u id>0 %d key %u value %u max %u flags %x name %s\n", ia.info.info_len, info.type, info.id > 0,
-           info.key_size, info.value_size, info.max_entries, info.map_flags, info.name);
+    printf("info len %u type %u id>0 %d key %u value %u max %u flags %x name %s\n", ia.info.info_len, infop->type, infop->id > 0,
+           infop->key_size, infop->value_size, infop->max_entries, infop->map_flags, infop->name);
     ia.info.info_len = 8;
-    memset(&info, 0, sizeof info);
+    memset(&info_u, 0, sizeof info_u);
     bpf(BPF_OBJ_GET_INFO_BY_FD, &ia, sizeof ia);
-    printf("info short len %u key %u\n", ia.info.info_len, info.key_size);
+    printf("info short len %u key %u\n", ia.info.info_len, infop->key_size);
 
     // Freeze: syscall writes refused.
     union bpf_attr fa = {0};
@@ -223,17 +225,17 @@ int main(void) {
     union bpf_attr ida = {0};
     unsigned found = 0, cnt = 0;
     ia.info.bpf_fd = a;
-    ia.info.info_len = sizeof info;
+    ia.info.info_len = sizeof info_u;
     bpf(BPF_OBJ_GET_INFO_BY_FD, &ia, sizeof ia);
     while (bpf(BPF_MAP_GET_NEXT_ID, &ida, sizeof ida) == 0) {
         cnt++;
-        if (ida.next_id == info.id)
+        if (ida.next_id == infop->id)
             found = 1;
         ida.start_id = ida.next_id;
     }
     printf("next_id end %s found %u live>=5 %d\n", strerrorname_np(errno), found, cnt >= 5);
     union bpf_attr ga = {0};
-    ga.map_id = info.id;
+    ga.map_id = infop->id;
     ga.open_flags = BPF_F_RDONLY;
     int ro = bpf(BPF_MAP_GET_FD_BY_ID, &ga, sizeof ga);
     k = 1;
