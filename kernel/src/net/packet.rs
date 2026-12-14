@@ -12,8 +12,10 @@ use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const AF_PACKET: u16 = 17;
@@ -28,6 +30,7 @@ const RCVBUF: usize = 212992;
 
 const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_DROP_MEMBERSHIP: i32 = 2;
+const PACKET_RX_RING: i32 = 5;
 const PACKET_STATISTICS: i32 = 6;
 const PACKET_AUXDATA: i32 = 8;
 const PACKET_ORIGDEV: i32 = 9;
@@ -79,12 +82,16 @@ struct Inner {
     timestamp: i32,
     packets: u32,
     drops: u32,
+    /// PACKET_RX_RING: frames go here instead of `rx`.
+    ring: Option<super::tpacket::Ring>,
 }
 
 pub struct PacketSocket {
     ty: u32,
     ns: Arc<NetNs>,
     ino: u64,
+    /// The creator's fsuid (kernel id), shown in /proc/net/packet.
+    uid: u32,
     inner: SpinLock<Inner>,
     filter: SockFilter,
     /// Set while this socket transmits: its own frame isn't tapped back
@@ -94,6 +101,41 @@ pub struct PacketSocket {
 
 /// Every packet socket, for the tap.
 static ALL: SpinLock<Vec<Weak<PacketSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/packet for namespace `net_id`. Linux's refcount is 3 for a
+/// socket hooked to a protocol (running), else 2; Rmem counts queued
+/// bytes rather than skb truesize; the address is hidden.
+pub fn proc_net(net_id: u64) -> String {
+    let socks: Vec<Arc<PacketSocket>> = ALL
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.ns.id == net_id)
+        .collect();
+    let mut out = String::from("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    for s in &socks {
+        let (proto, ifindex, rmem) = {
+            let i = s.inner.lock();
+            (i.proto, i.ifindex, i.queued)
+        };
+        let run = (proto != 0) as u32;
+        let _ = writeln!(
+            out,
+            "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
+            0,
+            2 + run,
+            s.ty,
+            proto,
+            ifindex,
+            run,
+            rmem,
+            crate::userns::munge(s.uid, false),
+            s.ino
+        );
+    }
+    drop(socks);
+    out
+}
 
 impl PacketSocket {
     pub fn new(ty: u32, proto: u32) -> KResult<Arc<PacketSocket>> {
@@ -108,6 +150,7 @@ impl PacketSocket {
             ty,
             ns,
             ino: crate::fs::procfs_ino(),
+            uid: crate::task::cred::current_cred().0.fsuid,
             inner: SpinLock::new(Inner {
                 proto: u16::from_be(proto as u16),
                 ifindex: 0,
@@ -123,6 +166,7 @@ impl PacketSocket {
                 timestamp: 0,
                 packets: 0,
                 drops: 0,
+                ring: None,
             }),
             filter: SockFilter::default(),
             sending: AtomicU32::new(0),
@@ -184,12 +228,30 @@ impl PacketSocket {
             return;
         };
         let mut i = self.inner.lock();
-        i.packets = i.packets.wrapping_add(1);
+        if i.ring.is_some() {
+            let src: [u8; 6] = f[6..12].try_into().unwrap();
+            let sll = self.sll(ifindex, ethertype, hatype, pkttype, Some(src));
+            let c = super::tpacket::Capture {
+                data: &f[off..off + keep],
+                orig: (f.len() - off) as u32,
+                raw: self.ty == SOCK_RAW,
+                partial,
+                sll: sll[..].try_into().unwrap(),
+            };
+            let losing = i.drops != 0;
+            if i.ring.as_mut().unwrap().store(&c, losing) {
+                i.packets = i.packets.wrapping_add(1);
+            } else {
+                i.drops = i.drops.wrapping_add(1);
+            }
+            return;
+        }
         if i.queued + keep > RCVBUF {
             i.drops = i.drops.wrapping_add(1);
             return;
         }
         i.queued += keep;
+        i.packets = i.packets.wrapping_add(1);
         i.rx.push_back(Frame {
             data: f[off..off + keep].to_vec(),
             orig: f.len() - off,
@@ -501,12 +563,34 @@ impl SocketOps for PacketSocket {
             }
             (SOL_PACKET, PACKET_VERSION) => {
                 let x = iv.ok_or(EINVAL)?;
+                if i.ring.is_some() {
+                    return Err(EBUSY);
+                }
                 if !(0..=2).contains(&x) {
                     return Err(EINVAL);
                 }
                 i.version = x;
             }
-            (SOL_PACKET, PACKET_RESERVE) => i.reserve = iv.ok_or(EINVAL)?,
+            (SOL_PACKET, PACKET_RESERVE) => {
+                let x = iv.ok_or(EINVAL)?;
+                if i.ring.is_some() {
+                    return Err(EBUSY);
+                }
+                if !(0..=i32::MAX / 2).contains(&x) {
+                    return Err(EINVAL);
+                }
+                i.reserve = x;
+            }
+            (SOL_PACKET, PACKET_RX_RING) => {
+                let nonzero = v.get(4..8).is_some_and(|b| b != [0; 4]);
+                if let Some(r) = &i.ring
+                    && (nonzero || r.mapped)
+                {
+                    return Err(EBUSY);
+                }
+                let r = super::tpacket::Ring::new(i.version, i.reserve as u32, v)?;
+                i.ring = r;
+            }
             (SOL_PACKET, PACKET_LOSS) => i.loss = iv.ok_or(EINVAL)?,
             (SOL_PACKET, PACKET_TIMESTAMP) => i.timestamp = iv.ok_or(EINVAL)?,
             _ => return Err(ENOPROTOOPT),
@@ -522,12 +606,20 @@ impl SocketOps for PacketSocket {
             (1, 38) => int_opt(0),                // SO_PROTOCOL
             (1, 39) => int_opt(AF_PACKET as i32), // SO_DOMAIN
             (SOL_PACKET, PACKET_STATISTICS) => {
-                // Counts since the last read: received (dropped included).
+                // Counts since the last read: received (dropped included);
+                // V3 adds the times the ring froze.
                 let (p, d) = (i.packets, i.drops);
                 i.packets = 0;
                 i.drops = 0;
                 let mut v = p.wrapping_add(d).to_le_bytes().to_vec();
                 v.extend_from_slice(&d.to_le_bytes());
+                if i.version == super::tpacket::TPACKET_V3 {
+                    let f = i
+                        .ring
+                        .as_mut()
+                        .map_or(0, |r| core::mem::take(&mut r.freeze_cnt));
+                    v.extend_from_slice(&f.to_le_bytes());
+                }
                 v
             }
             (SOL_PACKET, PACKET_AUXDATA) => int_opt(i.auxdata as i32),
@@ -570,15 +662,59 @@ impl Node for PacketSocket {
     }
     fn poll(&self) -> u16 {
         let mut ev = POLLOUT;
-        if !self.inner.lock().rx.is_empty() {
+        let i = self.inner.lock();
+        let ready = match &i.ring {
+            Some(r) => r.readable(),
+            None => !i.rx.is_empty(),
+        };
+        if ready {
             ev |= POLLIN;
         }
         ev
+    }
+    fn mmap_check(&self, off: u64, len: u64) -> KResult<()> {
+        let mut i = self.inner.lock();
+        let r = i.ring.as_mut().ok_or(EINVAL)?;
+        if off != 0 || len != r.size() {
+            return Err(EINVAL);
+        }
+        r.mapped = true;
+        Ok(())
+    }
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        let i = self.inner.lock();
+        i.ring.as_ref().and_then(|r| r.page(idx)).ok_or(EINVAL)
     }
     fn as_socket(&self) -> Option<&dyn SocketOps> {
         Some(self)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+impl PacketSocket {
+    /// getsockopt(PACKET_HDRLEN): the frame header size of the version
+    /// the caller passes in.
+    pub fn hdrlen(&self, ver: i32) -> KResult<u32> {
+        super::tpacket::hdr_size(ver).ok_or(EINVAL)
+    }
+}
+
+/// Timer tick: retire V3 blocks whose timeout has passed.
+pub fn tick() {
+    let Some(all) = ALL.try_lock() else { return };
+    let now = crate::arch::time::monotonic_ns();
+    let mut woke = false;
+    for s in all.iter().filter_map(|w| w.upgrade()) {
+        if let Some(mut i) = s.inner.try_lock()
+            && let Some(r) = i.ring.as_mut()
+        {
+            woke |= r.retire(now);
+        }
+    }
+    drop(all);
+    if woke {
+        super::wake();
     }
 }

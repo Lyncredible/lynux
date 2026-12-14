@@ -1,6 +1,7 @@
 //! Interface ioctls on any socket (netdevice(7)), in the socket's network
 //! namespace: SIOCGIFCONF, SIOCGIFINDEX/NAME, SIOCG/SIFFLAGS, and the
-//! address, netmask, broadcast, MTU and hardware-address getters.
+//! address, netmask, broadcast, MTU and hardware-address getters; and
+//! SIOCETHTOOL's link, offload and timestamping queries.
 use super::{Link, NetNs};
 use crate::errno::*;
 use crate::uaccess;
@@ -17,6 +18,7 @@ const SIOCGIFNETMASK: u32 = 0x891b;
 const SIOCGIFMTU: u32 = 0x8921;
 const SIOCGIFHWADDR: u32 = 0x8927;
 const SIOCGIFINDEX: u32 = 0x8933;
+const SIOCETHTOOL: u32 = 0x8946;
 const IFREQ: usize = 40;
 const ARPHRD_ETHER: u16 = 1;
 const ARPHRD_LOOPBACK: u16 = 772;
@@ -34,6 +36,7 @@ pub fn is_ifreq(cmd: u32) -> bool {
             | SIOCGIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
+            | SIOCETHTOOL
     )
 }
 
@@ -73,6 +76,10 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
         .iter()
         .find(|l| l.name.as_bytes() == name_of(&r))
         .ok_or(ENODEV)?;
+    if cmd == SIOCETHTOOL {
+        let data = u64::from_le_bytes(r[16..24].try_into().unwrap());
+        return ethtool(ns, l, data);
+    }
     let u = &mut r[16..];
     match cmd {
         SIOCGIFINDEX => u[..4].copy_from_slice(&l.index.to_le_bytes()),
@@ -139,4 +146,66 @@ fn ifconf(ns: &NetNs, arg: u64) -> KResult<u64> {
     }
     uaccess::write::<i32>(arg, (n * IFREQ) as i32)?;
     Ok(0)
+}
+
+const ETHTOOL_GDRVINFO: u32 = 0x3;
+const ETHTOOL_GLINK: u32 = 0xa;
+const ETHTOOL_GRXCSUM: u32 = 0x14;
+const ETHTOOL_SRXCSUM: u32 = 0x15;
+const ETHTOOL_GTXCSUM: u32 = 0x16;
+const ETHTOOL_STXCSUM: u32 = 0x17;
+const ETHTOOL_GSG: u32 = 0x18;
+const ETHTOOL_SSG: u32 = 0x19;
+const ETHTOOL_GTSO: u32 = 0x1e;
+const ETHTOOL_STSO: u32 = 0x1f;
+const ETHTOOL_GGSO: u32 = 0x23;
+const ETHTOOL_SGSO: u32 = 0x24;
+const ETHTOOL_GFLAGS: u32 = 0x25;
+const ETHTOOL_SFLAGS: u32 = 0x26;
+const ETHTOOL_GGRO: u32 = 0x2b;
+const ETHTOOL_SGRO: u32 = 0x2c;
+const ETHTOOL_GET_TS_INFO: u32 = 0x41;
+/// SOF_TIMESTAMPING_TX_SOFTWARE | RX_SOFTWARE | SOFTWARE.
+const SOFT_TS: u32 = 0x1a;
+
+/// SIOCETHTOOL: `data` points at a command-tagged struct. lo offloads
+/// segmentation and checksums; the NIC only GSO and GRO, as software.
+fn ethtool(ns: &NetNs, l: &Link, data: u64) -> KResult<u64> {
+    let cmd: u32 = uaccess::read(data)?;
+    let lo = l.flags & super::IFF_LOOPBACK != 0;
+    let value = |v: u32| -> KResult<u64> {
+        uaccess::write::<[u32; 2]>(data, [cmd, v])?;
+        Ok(0)
+    };
+    match cmd {
+        ETHTOOL_GET_TS_INFO => {
+            let mut b = [0u32; 11];
+            b[0] = cmd;
+            b[1] = SOFT_TS;
+            b[2] = u32::MAX; // no PHC
+            uaccess::write(data, b)?;
+            Ok(0)
+        }
+        ETHTOOL_GDRVINFO if !lo => {
+            let mut b = [0u8; 196];
+            b[..4].copy_from_slice(&cmd.to_le_bytes());
+            b[4..14].copy_from_slice(b"virtio_net");
+            b[36..41].copy_from_slice(b"1.0.0");
+            b[100..107].copy_from_slice(b"virtio0");
+            uaccess::write_bytes(data, &b)?;
+            Ok(0)
+        }
+        ETHTOOL_GLINK => value(l.up as u32),
+        ETHTOOL_GTSO | ETHTOOL_GSG | ETHTOOL_GTXCSUM | ETHTOOL_GRXCSUM => value(lo as u32),
+        ETHTOOL_GGSO | ETHTOOL_GGRO => value(1),
+        ETHTOOL_GFLAGS => value(0),
+        ETHTOOL_STSO | ETHTOOL_SSG | ETHTOOL_STXCSUM | ETHTOOL_SRXCSUM | ETHTOOL_SGSO
+        | ETHTOOL_SGRO | ETHTOOL_SFLAGS => {
+            if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+                return Err(EPERM);
+            }
+            Ok(0)
+        }
+        _ => Err(EOPNOTSUPP),
+    }
 }
