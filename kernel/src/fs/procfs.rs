@@ -3581,6 +3581,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "perf_event_max_contexts_per_stack",
                         "perf_cpu_time_max_percent",
                         "randomize_va_space",
+                        "unprivileged_bpf_disabled",
                     ]
                     .iter()
                     .chain(crate::ipc::SYSCTLS.iter())
@@ -3635,6 +3636,14 @@ fn sys_dir() -> Arc<dyn Node> {
                             u64_ctl(&crate::perf::MLOCK_KB, v, 0, i32::MAX as i64)
                         }),
                         "perf_event_max_contexts_per_stack" => genf(126, || b"8\n".to_vec()),
+                        "unprivileged_bpf_disabled" => perf_ctl(129, |v| {
+                            if let Some(v) = v {
+                                crate::bpf::set_unpriv(v)?;
+                            }
+                            Ok(crate::bpf::UNPRIV_DISABLED
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                as i64)
+                        }),
                         "perf_cpu_time_max_percent" => genf(127, || b"25\n".to_vec()),
                         "randomize_va_space" => perf_ctl(128, |v| {
                             use core::sync::atomic::Ordering::Relaxed;
