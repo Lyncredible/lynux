@@ -37,6 +37,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if f.node.as_any().downcast_ref::<SecretMemNode>().is_some() && ty != MAP_SHARED {
                 return Err(EINVAL);
             }
+            if let Some(m) = f.node.as_any().downcast_ref::<crate::bpf::map::MapNode>() {
+                m.mmap_prep(ty == MAP_SHARED, prot & PROT_WRITE != 0)?;
+            }
             f.node.mmap_check(off, len)?;
             // memfd write seals: no writable shared mapping (EPERM), and
             // read-only ones can never become writable.

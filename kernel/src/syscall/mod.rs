@@ -515,6 +515,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Err(ENOSYS)
         }
         336 => Err(EPROTO),
+        321 => crate::bpf::sys_bpf(a[0] as u32, a[1], a[2] as u32),
         425 => crate::io_uring::sys_io_uring_setup(a[0] as u32, a[1]),
         426 => crate::io_uring::sys_io_uring_enter(
             i(a[0]),

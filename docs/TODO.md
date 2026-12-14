@@ -112,4 +112,5 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 91 | [io_uring](tasks/91-io-uring.md) | [x] |
 | 92 | [Classic BPF socket filters](tasks/92-sockfilter.md) | [x] |
 | 93 | [AF_PACKET sockets](tasks/93-packet.md) | [x] |
+| 94 | [Raw IP sockets](tasks/94-rawip.md) | [x] |
 | 95 | [TPACKET rings, SIOCETHTOOL; tcpdump](tasks/95-tpacket.md) | [x] |
