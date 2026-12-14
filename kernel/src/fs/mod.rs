@@ -277,8 +277,8 @@ pub trait Node: Send + Sync {
     }
     /// Whether a mapping at byte offset `off` may be made (mmap fails
     /// otherwise).
-    fn mmap_check(&self, off: u64) -> KResult<()> {
-        let _ = off;
+    fn mmap_check(&self, off: u64, len: u64) -> KResult<()> {
+        let _ = (off, len);
         Ok(())
     }
     /// Physical frame holding page `idx` of the file (allocated if needed).
