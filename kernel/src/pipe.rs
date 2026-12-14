@@ -746,7 +746,7 @@ pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
                 None
             }
         })
-        .map_err(|_| EINTR)?;
+        .map_err(|_| ERESTARTSYS)?;
     }
     Ok(end)
 }

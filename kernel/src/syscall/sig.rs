@@ -80,12 +80,13 @@ pub fn sys_rt_sigsuspend(set: u64, size: u64) -> KResult<u64> {
         i.sigmask = m & !UNBLOCKABLE;
     }
     let _ = wait_event::<()>(&[], None, true, || None);
-    Err(EINTR)
+    // Restarts (with the mask restored) when no handler runs.
+    Err(ERESTARTNOHAND)
 }
 
 pub fn sys_pause() -> KResult<u64> {
     let _ = wait_event::<()>(&[], None, true, || None);
-    Err(EINTR)
+    Err(ERESTARTNOHAND)
 }
 
 pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u64> {

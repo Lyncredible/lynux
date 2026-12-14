@@ -8,6 +8,7 @@
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,8 @@ static void reap(const char *what) {
     }
 }
 static char buf[64];
+static volatile sig_atomic_t got_usr1;
+static void on_usr1(int s) { got_usr1 = s == SIGUSR1; }
 // A read of pipe `fd` (empty now), user_data `d`.
 static void read_pipe(int fd, int d) {
     struct io_uring_sqe *e = get();
@@ -184,6 +187,38 @@ int main(void) {
     while (!ready() && now_ms() - t0 < 3000)
         ;
     reap("after child");
+
+    // 7b. pause/sigsuspend: a request completing runs task work but
+    // doesn't end the wait; only the SIGUSR1 handler does.
+    struct sigaction sa = {.sa_handler = on_usr1};
+    sigaction(SIGUSR1, &sa, NULL);
+    for (int k = 0; k < 2; k++) {
+        const char *name = k ? "sigsuspend" : "pause";
+        got_usr1 = 0;
+        read_pipe(a[0], 12 + k);
+        if (fork() == 0) {
+            usleep(50000);
+            if (write(a[1], "pz", 2) < 0)
+                _exit(1);
+            usleep(250000);
+            kill(getppid(), SIGUSR1);
+            _exit(0);
+        }
+        t0 = now_ms();
+        if (k) {
+            sigset_t none;
+            sigemptyset(&none);
+            r = sigsuspend(&none);
+        } else {
+            r = pause();
+        }
+        printf("%s: %d %s usr1 %d waited %d\n", name, r, strerrorname_np(errno), got_usr1,
+               now_ms() - t0 >= 250);
+        char what[64];
+        snprintf(what, sizeof what, "after %s", name);
+        reap(what);
+        wait(NULL);
+    }
 
     // 8. COOP_TASKRUN: no interrupting sleeps, but the work runs on the
     // way back to user mode. DEFER_TASKRUN: only io_uring_enter runs it.
