@@ -1045,7 +1045,15 @@ impl SocketOps for InetSocket {
             }
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
-        if buf.len() > 65507 {
+        // 65535 less the UDP header, and the IPv4 header (not in IPv6's
+        // payload length).
+        if buf.len()
+            > if dest.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
+                65527
+            } else {
+                65507
+            }
+        {
             return Err(EMSGSIZE);
         }
         if !self.ns.routable(dest.addr) {

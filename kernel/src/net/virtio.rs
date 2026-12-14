@@ -143,6 +143,7 @@ pub struct VirtioNet {
 }
 
 pub struct TxQueue {
+    reasm: Reasm6,
     q: Option<Queue>,
     free: Vec<u16>,
     mac: [u8; 6],
@@ -302,6 +303,7 @@ impl VirtioNet {
             mac,
             rx: None,
             tx: TxQueue {
+                reasm: Reasm6::default(),
                 q: None,
                 free: Vec::new(),
                 mac,
@@ -355,6 +357,7 @@ impl VirtioNet {
                 mac,
                 rx: Some(rx),
                 tx: TxQueue {
+                    reasm: Reasm6::default(),
                     q: Some(tq),
                     free,
                     mac,
@@ -382,16 +385,24 @@ impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let t = self.0;
         t.reclaim();
-        let len = len.min(BUF - HDR);
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
         if is_ip4(&frame) {
             super::bump(&t.stats.ip_out);
         }
         if t.is_loop(&frame) {
-            count_loop(&t.stats, &frame);
-            super::packet::tap(t.ns_id, &frame, true, true, t.mac);
-            t.looped.push_back(frame);
+            // Past lo's MTU only IPv6 (its payload length excludes the
+            // header): fragmented as ip6_fragment does.
+            let frames = if frame.len() > ETH + LO_MTU {
+                fragment(&frame, LO_MTU)
+            } else {
+                alloc::vec![frame]
+            };
+            for frame in frames {
+                count_loop(&t.stats, &frame);
+                super::packet::tap(t.ns_id, &frame, true, true, t.mac);
+                t.looped.push_back(frame);
+            }
             return r;
         }
         // Our own neighbor solicitation for ::1 (Linux sends none on lo).
@@ -402,9 +413,195 @@ impl phy::TxToken for TxToken<'_> {
         if t.q.is_some() {
             super::packet::tap(t.ns_id, &frame, false, true, t.mac);
         }
-        t.wire(&frame);
+        if frame.len() > ETH + WIRE_MTU {
+            for f in fragment(&frame, WIRE_MTU) {
+                t.wire(&f);
+            }
+        } else {
+            t.wire(&frame);
+        }
         r
     }
+}
+
+const ETH: usize = 14;
+const LO_MTU: usize = 65536;
+/// The wire's MTU (the stack's is lo's, 65536: loopback frames go whole).
+const WIRE_MTU: usize = 1500;
+
+/// IPv6 fragment identification.
+static FRAG_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Split an IP packet in Ethernet frame `f` into fragments of at most `mtu`
+/// bytes (ip_fragment, ip6_fragment): the sending host fragments
+/// regardless of DF. Other frames that don't fit are dropped.
+fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if f.len() >= ETH + 20 => {
+            let ihl = ((f[ETH] & 0xf) as usize) * 4;
+            let total = (u16::from_be_bytes([f[ETH + 2], f[ETH + 3]]) as usize).min(f.len() - ETH);
+            if ihl < 20 || total < ihl {
+                return out;
+            }
+            let data = &f[ETH + ihl..ETH + total];
+            let fo = u16::from_be_bytes([f[ETH + 6], f[ETH + 7]]);
+            let (base, more) = ((fo & 0x1fff) as usize * 8, fo & 0x2000 != 0);
+            let step = (mtu - ihl) & !7;
+            let mut off = 0;
+            while off < data.len() {
+                let n = step.min(data.len() - off);
+                let last = off + n == data.len();
+                let mut v = Vec::with_capacity(ETH + ihl + n);
+                v.extend_from_slice(&f[..ETH + ihl]);
+                v.extend_from_slice(&data[off..off + n]);
+                let h = &mut v[ETH..ETH + ihl];
+                h[2..4].copy_from_slice(&((ihl + n) as u16).to_be_bytes());
+                let mf = if !last || more { 0x2000 } else { 0 };
+                h[6..8].copy_from_slice(&(mf | ((base + off) / 8) as u16).to_be_bytes());
+                h[10..12].copy_from_slice(&[0, 0]);
+                let c = ip_checksum(h);
+                h[10..12].copy_from_slice(&c.to_be_bytes());
+                out.push(v);
+                off += n;
+            }
+        }
+        0x86dd if f.len() >= ETH + 40 => {
+            let data = &f[ETH + 40..];
+            let id = FRAG_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let step = (mtu - 40 - 8) & !7;
+            let mut off = 0;
+            while off < data.len() {
+                let n = step.min(data.len() - off);
+                let last = off + n == data.len();
+                let mut v = Vec::with_capacity(ETH + 48 + n);
+                v.extend_from_slice(&f[..ETH + 40]);
+                // Fragment header after the fixed header.
+                v.push(f[ETH + 6]);
+                v.push(0);
+                v.extend_from_slice(&((off as u16) | !last as u16).to_be_bytes());
+                v.extend_from_slice(&id.to_be_bytes());
+                v.extend_from_slice(&data[off..off + n]);
+                v[ETH + 4..ETH + 6].copy_from_slice(&((8 + n) as u16).to_be_bytes());
+                v[ETH + 6] = 44;
+                out.push(v);
+                off += n;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// IPv6 reassembly (ip6_frag_rcv): fragments by (source, destination,
+/// identification); a datagram not complete within 60 s is dropped, and
+/// at most 8 are pending.
+#[derive(Default)]
+pub struct Reasm6 {
+    pending: Vec<Pending6>,
+}
+
+struct Pending6 {
+    key: ([u8; 32], u32),
+    /// Frame up to the fragment header, its next header.
+    head: Vec<u8>,
+    next: u8,
+    parts: Vec<(usize, Vec<u8>)>,
+    /// Payload length, once the last fragment came.
+    total: Option<usize>,
+    since: u64,
+}
+
+impl Reasm6 {
+    /// `f`, or the datagram it completes; None while incomplete.
+    fn offer(&mut self, f: Vec<u8>) -> Option<Vec<u8>> {
+        // A fragment header right after the fixed header.
+        if f.len() < ETH + 48 || f[12..14] != [0x86, 0xdd] || f[ETH + 6] != 44 {
+            return Some(f);
+        }
+        let plen = u16::from_be_bytes([f[ETH + 4], f[ETH + 5]]) as usize;
+        let end = (ETH + 40 + plen).min(f.len());
+        let fh = &f[ETH + 40..ETH + 48];
+        let fo = u16::from_be_bytes([fh[2], fh[3]]);
+        let (off, more) = ((fo & !7) as usize, fo & 1 != 0);
+        let id = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+        let data = f[ETH + 48..end].to_vec();
+        if off == 0 && !more {
+            // An atomic fragment.
+            let mut v = f[..ETH + 40].to_vec();
+            v[ETH + 6] = fh[0];
+            v[ETH + 4..ETH + 6].copy_from_slice(&(data.len() as u16).to_be_bytes());
+            v.extend_from_slice(&data);
+            return Some(v);
+        }
+        let now = crate::arch::time::monotonic_ns();
+        self.pending.retain(|p| now - p.since < 60_000_000_000);
+        let key: ([u8; 32], u32) = (f[ETH + 8..ETH + 40].try_into().unwrap(), id);
+        let i = match self.pending.iter().position(|p| p.key == key) {
+            Some(i) => i,
+            None => {
+                if self.pending.len() >= 8 {
+                    self.pending.remove(0);
+                }
+                self.pending.push(Pending6 {
+                    key,
+                    head: f[..ETH + 40].to_vec(),
+                    next: fh[0],
+                    parts: Vec::new(),
+                    total: None,
+                    since: now,
+                });
+                self.pending.len() - 1
+            }
+        };
+        let p = &mut self.pending[i];
+        if off + data.len() > 65535 {
+            self.pending.remove(i);
+            return None;
+        }
+        if off == 0 {
+            p.head = f[..ETH + 40].to_vec();
+            p.next = fh[0];
+        }
+        if !more {
+            p.total = Some(off + data.len());
+        }
+        p.parts.push((off, data));
+        let total = p.total?;
+        p.parts.sort_by_key(|x| x.0);
+        let mut have = 0;
+        for (o, d) in &p.parts {
+            if *o > have {
+                return None;
+            }
+            have = have.max(o + d.len());
+        }
+        if have < total {
+            return None;
+        }
+        let p = self.pending.remove(i);
+        let mut v = p.head;
+        v[ETH + 6] = p.next;
+        v[ETH + 4..ETH + 6].copy_from_slice(&(total as u16).to_be_bytes());
+        v.resize(ETH + 40 + total, 0);
+        for (o, d) in &p.parts {
+            let n = d.len().min(total.saturating_sub(*o));
+            v[ETH + 40 + o..ETH + 40 + o + n].copy_from_slice(&d[..n]);
+        }
+        Some(v)
+    }
+}
+
+/// The IPv4 header checksum of `h`.
+fn ip_checksum(h: &[u8]) -> u16 {
+    let mut s: u32 = 0;
+    for c in h.chunks(2) {
+        s += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+    }
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
 }
 
 impl TxQueue {
@@ -457,25 +654,33 @@ impl phy::Device for VirtioNet {
     type TxToken<'a> = TxToken<'a>;
 
     fn receive(&mut self, _ts: Instant) -> Option<(RxToken, TxToken<'_>)> {
-        if let Some(f) = self.tx.looped.pop_front() {
-            if is_ip4(&f) {
-                super::bump(&self.tx.stats.ip_in);
+        loop {
+            let f = if let Some(f) = self.tx.looped.pop_front() {
+                if is_ip4(&f) {
+                    super::bump(&self.tx.stats.ip_in);
+                }
+                super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
+                f
+            } else {
+                let rx = self.rx.as_mut()?;
+                let (id, len) = rx.pop_used()?;
+                let n = (len as usize).clamp(HDR, BUF);
+                let data =
+                    unsafe { core::slice::from_raw_parts(rx.buf(id).add(HDR), n - HDR) }.to_vec();
+                rx.push(id, BUF as u32, DESC_F_WRITE);
+                rx.notify();
+                self.tx.stats.link[1].rx(data.len());
+                super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
+                if is_ip4(&data) {
+                    super::bump(&self.tx.stats.ip_in);
+                }
+                data
+            };
+            // IPv6 fragments are reassembled here (smoltcp doesn't).
+            if let Some(f) = self.tx.reasm.offer(f) {
+                return Some((RxToken(f), TxToken(&mut self.tx)));
             }
-            super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
-            return Some((RxToken(f), TxToken(&mut self.tx)));
         }
-        let rx = self.rx.as_mut()?;
-        let (id, len) = rx.pop_used()?;
-        let n = (len as usize).clamp(HDR, BUF);
-        let data = unsafe { core::slice::from_raw_parts(rx.buf(id).add(HDR), n - HDR) }.to_vec();
-        rx.push(id, BUF as u32, DESC_F_WRITE);
-        rx.notify();
-        self.tx.stats.link[1].rx(data.len());
-        super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
-        if is_ip4(&data) {
-            super::bump(&self.tx.stats.ip_in);
-        }
-        Some((RxToken(data), TxToken(&mut self.tx)))
     }
 
     fn transmit(&mut self, _ts: Instant) -> Option<TxToken<'_>> {
@@ -489,7 +694,11 @@ impl phy::Device for VirtioNet {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ethernet;
-        c.max_transmission_unit = 1514;
+        // lo's MTU: loopback frames go whole; the wire's are fragmented on
+        // the way out. 65535, not 65536: smoltcp's TCP MSS follows it,
+        // and an IPv4 packet's length must fit 16 bits (Linux caps the
+        // MSS the same way).
+        c.max_transmission_unit = 65535 + ETH;
         c.max_burst_size = Some(64);
         c
     }
