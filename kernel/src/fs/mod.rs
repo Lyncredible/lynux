@@ -294,6 +294,10 @@ pub trait Node: Send + Sync {
         let _ = (off, len, prot, shared);
         Ok(None)
     }
+    /// Vma::vm flags a mapping of this node starts with (VM_DONTCOPY, ...).
+    fn mmap_vm_flags(&self) -> u32 {
+        0
+    }
     /// Physical frame holding page `idx` of the file (allocated if needed).
     fn get_page(&self, idx: u64) -> KResult<u64> {
         Err(ENODEV)

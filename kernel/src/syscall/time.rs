@@ -5,7 +5,7 @@ use crate::task::current;
 use crate::task::wait::sleep_ns;
 use crate::uaccess;
 
-fn clock_ns(id: i32) -> KResult<u64> {
+pub fn clock_ns(id: i32) -> KResult<u64> {
     match id {
         0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE,_ALARM), TAI
         // MONOTONIC(_RAW,_COARSE), BOOTTIME(_ALARM): offset by the time namespace.

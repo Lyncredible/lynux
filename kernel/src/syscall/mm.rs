@@ -75,11 +75,18 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         flags
     };
+    let vm = file.as_ref().map_or(0, |f| f.mmap_vm_flags());
     let mm = current().mm();
-    let res = mm
-        .inner
-        .lock()
-        .mmap(addr, len, prot, flags, file, off, name)?;
+    let res = {
+        let mut m = mm.inner.lock();
+        let res = m.mmap(addr, len, prot, flags, file, off, name)?;
+        if vm != 0
+            && let Some(v) = m.vmas.get_mut(&res)
+        {
+            v.vm |= vm;
+        }
+        res
+    };
     if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == MAP_FIXED {
         crate::userfaultfd::notify_unmap(&mm, res, res.saturating_add(page_up(len)));
     }

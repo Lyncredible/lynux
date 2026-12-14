@@ -114,8 +114,9 @@ pub fn block_io(write: bool, bytes: usize) {
 }
 
 /// A page fault on a user address was resolved; `blocks_before`: the
-/// task's INBLOCK count when it started (a fault that read the disk is major).
-pub fn fault_done(t: &Task, blocks_before: u64) {
+/// task's INBLOCK count when it started (a fault that read the disk is
+/// major). Returns whether it was major.
+pub fn fault_done(t: &Task, blocks_before: u64) -> bool {
     let major = t.ctr.c[INBLOCK].load(Ordering::Relaxed) != blocks_before;
     t.ctr.inc(if major { MAJFLT } else { MINFLT }, 1);
     let ev = if major {
@@ -124,6 +125,7 @@ pub fn fault_done(t: &Task, blocks_before: u64) {
         crate::smp::EV_MINFLT
     };
     crate::smp::this_cpu().ev[ev].fetch_add(1, Ordering::Relaxed);
+    major
 }
 
 /// Charge the tick to the running task (timer interrupt).
