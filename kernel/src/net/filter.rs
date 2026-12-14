@@ -440,6 +440,12 @@ impl SockFilter {
             }
             // An eBPF program fd: bpf(2) isn't available, so no fd is one.
             SO_ATTACH_BPF | SO_ATTACH_REUSEPORT_EBPF => {
+                if val.len() != 4 {
+                    return Err(EINVAL);
+                }
+                if self.locked.load(Ordering::SeqCst) {
+                    return Err(EPERM);
+                }
                 crate::syscall::fs::file(iv)?;
                 Err(EINVAL)
             }
