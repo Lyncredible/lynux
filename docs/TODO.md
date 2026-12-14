@@ -115,3 +115,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 94 | [Raw IP sockets](tasks/94-rawip.md) | [x] |
 | 95 | [TPACKET rings, SIOCETHTOOL; tcpdump](tasks/95-tpacket.md) | [x] |
 | 96 | [bpf(2): maps and socket-filter programs](tasks/96-bpf.md) | [~] |
+| 98 | [User-mode vDSO](tasks/98-vdso-user.md) | [x] |
