@@ -69,6 +69,7 @@ const REG_NOSUPPORT: u64 = 0xf << 12;
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_PERFMON: u32 = 38;
+const CAP_IPC_LOCK: u32 = 14;
 
 /// kernel.perf_event_paranoid (Linux default 2: no kernel profiling, no
 /// CPU-wide events without CAP_PERFMON).
@@ -328,15 +329,7 @@ impl Event {
     }
 
     fn read_size(self: &Arc<Self>) -> usize {
-        let f = self.attr.read_format;
-        let times = (f & FORMAT_TOTAL_TIME_ENABLED != 0) as usize
-            + (f & FORMAT_TOTAL_TIME_RUNNING != 0) as usize;
-        let each = 1 + (f & FORMAT_ID != 0) as usize + (f & FORMAT_LOST != 0) as usize;
-        if f & FORMAT_GROUP != 0 {
-            8 * (1 + times + each * self.members().len())
-        } else {
-            8 * (times + each)
-        }
+        read_size_for(self.attr.read_format, self.members().len())
     }
 
     fn read(self: &Arc<Self>) -> Vec<u64> {
@@ -479,20 +472,33 @@ impl Node for PerfFile {
             }
             return Ok(Some(rm));
         }
-        if ev.rb.lock().is_some() {
+        if let Some(r) = ev.rb.lock().as_ref() {
             // Writing to another event's buffer.
-            return Err(EINVAL);
+            return Err(if r.nr_pages != n { EINVAL } else { EBUSY });
         }
         let wm = if ev.attr.bit(14) {
             ev.attr.wakeup as u64
         } else {
             0
         };
-        let ring = Arc::new(Ring::new(n, prot & PROT_WRITE != 0, wm)?);
+        // perf_mmap: perf_event_mlock_kb per CPU for the user, the rest
+        // against RLIMIT_MEMLOCK unless CAP_IPC_LOCK or CAP_PERFMON (with
+        // perf_event_paranoid > -1).
+        let t = current();
+        let uid = t.process.cred.lock().uid;
+        let limit = (MLOCK_KB.load(Relaxed) / 4) * crate::smp::ncpus() as u64;
+        let rlimit = t.process.rlimits.lock()[8].0 / PAGE;
+        let exempt = PARANOID.load(Relaxed) < 0
+            || perfmon_capable()
+            || crate::task::cred::capable(CAP_IPC_LOCK);
+        let mm = Arc::as_ptr(&t.mm()) as usize;
+        let charge = ring::Charge::take(n + 1, uid, mm, limit, rlimit, exempt)?;
+        let ring = Arc::new(Ring::new(n, prot & PROT_WRITE != 0, ev.attr.bit(27), wm)?);
+        ring.users.lock().push(Arc::downgrade(ev));
         let rm = Arc::new(RingMap {
             ring: ring.clone(),
-            ev: Arc::downgrade(ev),
             st: self.stat(),
+            _charge: charge,
         });
         *m = Arc::downgrade(&rm);
         *ev.rb.lock() = Some(ring);
@@ -596,7 +602,10 @@ fn ioctl(ev: &Arc<Event>, cmd: u32, arg: u64) -> KResult<u64> {
                         return Err(EINVAL);
                     }
                     match rb {
-                        Some(r) if !r.dead.load(Relaxed) => *ev.rb.lock() = Some(r),
+                        Some(r) if !r.dead.load(Relaxed) => {
+                            r.users.lock().push(Arc::downgrade(ev));
+                            *ev.rb.lock() = Some(r);
+                        }
                         _ => return Err(EINVAL),
                     }
                 }
@@ -699,6 +708,19 @@ pub fn prctl_enable(on: bool) {
         .collect();
     for e in evs {
         e.set_enabled(on);
+    }
+}
+
+/// __perf_event_read_size: read(2)'s size with read_format `f` in a group
+/// of `members`.
+fn read_size_for(f: u64, members: usize) -> usize {
+    let times = (f & FORMAT_TOTAL_TIME_ENABLED != 0) as usize
+        + (f & FORMAT_TOTAL_TIME_RUNNING != 0) as usize;
+    let each = 1 + (f & FORMAT_ID != 0) as usize + (f & FORMAT_LOST != 0) as usize;
+    if f & FORMAT_GROUP != 0 {
+        8 * (1 + times + each * members)
+    } else {
+        8 * (times + each)
     }
 }
 
@@ -906,6 +928,19 @@ pub fn sys_perf_event_open(
         if g.leader.is_some() || !same {
             return Err(EINVAL);
         }
+        // perf_event_validate_size: every member's group read (and so a
+        // sample's header size) stays within 16 KiB.
+        let nr = 2 + g.siblings.lock().len();
+        let too_big = |f: u64| read_size_for(f, nr) > 16 * 1024;
+        if too_big(attr.read_format)
+            || too_big(g.attr.read_format)
+            || g.siblings
+                .lock()
+                .iter()
+                .any(|m| too_big(m.attr.read_format))
+        {
+            return Err(E2BIG);
+        }
     }
     let scope = match &task {
         Some(t) => {
@@ -1033,6 +1068,7 @@ impl Rec {
     fn q(&mut self, x: u64) {
         self.0.extend_from_slice(&x.to_le_bytes());
     }
+    /// Sizes fit: perf_event_validate_size bounds the group read at 16 KiB.
     fn done(mut self) -> Vec<u8> {
         let n = self.0.len() as u16;
         self.0[6..8].copy_from_slice(&n.to_le_bytes());

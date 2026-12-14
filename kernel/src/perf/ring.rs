@@ -2,11 +2,13 @@
 //! (struct perf_event_mmap_page) followed by 2^n data pages that records
 //! are written to. A writable mapping makes the reader's data_tail
 //! authoritative (records that don't fit are lost); a read-only one is
-//! overwritten.
+//! overwritten. With attr.write_backward, records are written downward
+//! from data_head (newest first when read forward from it).
 use crate::errno::*;
 use crate::fs::{Node, POLLIN, Stat};
 use crate::mm::frame;
 use crate::sync::SpinLock;
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -37,12 +39,15 @@ pub struct Ring {
     pub nr_pages: u64,
     size: u64,
     overwrite: bool,
+    backward: bool,
     watermark: u64,
     st: SpinLock<St>,
     /// rb->poll: POLLIN after a wakeup, until poll() takes it.
     poll: AtomicU16,
     /// Unmapped: the events writing here have no buffer.
     pub dead: AtomicBool,
+    /// Events writing here (its owner, and SET_OUTPUT ones).
+    pub users: SpinLock<Vec<Weak<super::Event>>>,
 }
 
 struct St {
@@ -54,7 +59,7 @@ struct St {
 
 impl Ring {
     /// `watermark`: attr.wakeup_watermark with attr.watermark, else 0.
-    pub fn new(nr_pages: u64, writable: bool, watermark: u64) -> KResult<Ring> {
+    pub fn new(nr_pages: u64, writable: bool, backward: bool, watermark: u64) -> KResult<Ring> {
         let mut frames = Vec::new();
         for _ in 0..=nr_pages {
             match frame::alloc() {
@@ -73,6 +78,7 @@ impl Ring {
             nr_pages,
             size,
             overwrite: !writable,
+            backward,
             watermark: if watermark != 0 {
                 watermark.min(size)
             } else {
@@ -86,6 +92,7 @@ impl Ring {
             }),
             poll: AtomicU16::new(0),
             dead: AtomicBool::new(false),
+            users: SpinLock::new(Vec::new()),
         };
         r.w32(U_SIZE, 96);
         r.w64(U_CAPS, CAPS);
@@ -160,24 +167,35 @@ impl Ring {
         let fits = if self.overwrite {
             need <= self.size
         } else {
+            // ring_buffer_has_space: CIRC_SPACE, so never quite full.
             let tail = self.r64(U_DATA_TAIL);
             core::sync::atomic::fence(Ordering::Acquire);
-            st.head.wrapping_sub(tail).saturating_add(need) <= self.size
+            let space = |h: u64, t: u64| t.wrapping_sub(h).wrapping_sub(1) & (self.size - 1);
+            let room = if self.backward {
+                space(tail, st.head)
+            } else {
+                space(st.head, tail)
+            };
+            room >= need
         };
         if !fits {
             st.lost += 1;
             return false;
         }
-        let head = st.head;
-        self.put(head, &lrec);
-        self.put(head + lrec.len() as u64, rec);
+        let start = if self.backward {
+            st.head.wrapping_sub(need)
+        } else {
+            st.head
+        };
+        self.put(start, &lrec);
+        self.put(start.wrapping_add(lrec.len() as u64), rec);
         st.lost = 0;
-        st.head += need;
+        st.head = if self.backward { start } else { st.head + need };
         core::sync::atomic::fence(Ordering::Release);
         self.w64(U_DATA_HEAD, st.head);
         let mut wake = false;
-        if st.head - st.wakeup > self.watermark {
-            st.wakeup += self.watermark;
+        if st.head.wrapping_sub(st.wakeup) > self.watermark {
+            st.wakeup = st.wakeup.wrapping_add(self.watermark);
             wake = true;
         }
         if wakeup_events > 0 {
@@ -213,18 +231,88 @@ impl Drop for Ring {
 /// stays attached to the event) until the last one is unmapped.
 pub struct RingMap {
     pub ring: Arc<Ring>,
-    pub ev: Weak<super::Event>,
     pub st: Stat,
+    /// Released when the last mapping goes.
+    pub _charge: Charge,
+}
+
+/// Pages a buffer is charged (perf_mmap): within the user's
+/// perf_event_mlock_kb share (user->locked_vm), the rest pinned to the
+/// address space (mm->pinned_vm) against RLIMIT_MEMLOCK.
+pub struct Charge {
+    pub uid: u32,
+    pub user: u64,
+    pub mm: usize,
+    pub pinned: u64,
+}
+
+/// user->locked_vm by uid; mm->pinned_vm by address space.
+static USER_LOCKED: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
+static PINNED: SpinLock<BTreeMap<usize, u64>> = SpinLock::new(BTreeMap::new());
+
+impl Charge {
+    /// Charge `pages` (data pages and the user page) or fail with EPERM.
+    pub fn take(
+        pages: u64,
+        uid: u32,
+        mm: usize,
+        limit_pages: u64,
+        rlimit_pages: u64,
+        exempt: bool,
+    ) -> KResult<Charge> {
+        let mut users = USER_LOCKED.lock();
+        let mut pins = PINNED.lock();
+        let locked = users.get(&uid).copied().unwrap_or(0).min(limit_pages) + pages;
+        let extra = locked.saturating_sub(limit_pages);
+        let pinned = pins.get(&mm).copied().unwrap_or(0) + extra;
+        if pinned > rlimit_pages && !exempt {
+            return Err(EPERM);
+        }
+        *users.entry(uid).or_insert(0) += pages - extra;
+        if extra > 0 {
+            *pins.entry(mm).or_insert(0) += extra;
+        }
+        Ok(Charge {
+            uid,
+            user: pages - extra,
+            mm,
+            pinned: extra,
+        })
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut users = USER_LOCKED.lock();
+        if let Some(v) = users.get_mut(&self.uid) {
+            *v = v.saturating_sub(self.user);
+            if *v == 0 {
+                users.remove(&self.uid);
+            }
+        }
+        drop(users);
+        if self.pinned > 0 {
+            let mut pins = PINNED.lock();
+            if let Some(v) = pins.get_mut(&self.mm) {
+                *v = v.saturating_sub(self.pinned);
+                if *v == 0 {
+                    pins.remove(&self.mm);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for RingMap {
     fn drop(&mut self) {
         // perf_mmap_close: detach the buffer from every event using it.
         self.ring.dead.store(true, Ordering::Relaxed);
-        if let Some(ev) = self.ev.upgrade() {
-            let mut rb = ev.rb.lock();
-            if rb.as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.ring)) {
-                *rb = None;
+        for ev in core::mem::take(&mut *self.ring.users.lock()) {
+            if let Some(ev) = ev.upgrade() {
+                let mut rb = ev.rb.lock();
+                if rb.as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.ring)) {
+                    *rb = None;
+                }
             }
         }
     }

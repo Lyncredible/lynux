@@ -12,6 +12,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -277,6 +279,154 @@ int main(void) {
            s.pid_ok == s.samples, s.ip_ok == s.samples, s.bad);
     munmap(ring, 17 * PG);
     close(fd);
+
+    // 7. write_backward: records go downward from data_head.
+    {
+        struct perf_event_attr b = sw(PERF_COUNT_SW_PAGE_FAULTS);
+        b.sample_period = 1;
+        b.sample_type = PERF_SAMPLE_ADDR;
+        b.write_backward = 1;
+        int bf = peo(&b, 0, -1, -1, 0);
+        char *br = mmap(NULL, 9 * PG, PROT_READ, MAP_SHARED, bf, 0);
+        char *pages = mmap(NULL, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ioctl(bf, PERF_EVENT_IOC_ENABLE, 0);
+        touch(pages, 4);
+        ioctl(bf, PERF_EVENT_IOC_DISABLE, 0);
+        struct perf_event_mmap_page *bu = (void *)br;
+        uint64_t h = bu->data_head, size = 8 * PG;
+        int n = 0, desc = 1, sz = 1;
+        uint64_t prev = ~0ull;
+        for (uint64_t o = h; o != 0 && n < 10; n++) {
+            struct perf_event_header hd;
+            uint64_t addr;
+            memcpy(&hd, br + PG + o % size, sizeof hd);
+            memcpy(&addr, br + PG + (o + 8) % size, 8);
+            sz &= hd.size == 16 && hd.type == PERF_RECORD_SAMPLE;
+            desc &= addr < prev;
+            prev = addr;
+            o += hd.size;
+        }
+        printf("backward: head -%llu records %d newest first %d sizes %d last %d\n", (unsigned long long)-h, n,
+               desc, sz, prev == (uint64_t)pages);
+        munmap(br, 9 * PG);
+        munmap(pages, 4 * PG);
+        close(bf);
+    }
+
+    // 8. SET_OUTPUT: one ring for two events; unmapping detaches both.
+    {
+        struct perf_event_attr o = sw(PERF_COUNT_SW_PAGE_FAULTS);
+        o.sample_period = 1;
+        o.sample_type = PERF_SAMPLE_ID;
+        int a1 = peo(&o, 0, -1, -1, 0), a2 = peo(&o, 0, -1, -1, 0);
+        uint64_t id1 = 0, id2 = 0;
+        ioctl(a1, PERF_EVENT_IOC_ID, &id1);
+        ioctl(a2, PERF_EVENT_IOC_ID, &id2);
+        char *r1 = mmap(NULL, 9 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, a1, 0);
+        printf("set_output: %s\n", en(ioctl(a2, PERF_EVENT_IOC_SET_OUTPUT, a1)));
+        trymap("map redirected, same size", a2, 9 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+        trymap("map redirected, other size", a2, 5 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+        char *pages = mmap(NULL, 3 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ioctl(a1, PERF_EVENT_IOC_ENABLE, 0);
+        ioctl(a2, PERF_EVENT_IOC_ENABLE, 0);
+        touch(pages, 3);
+        ioctl(a1, PERF_EVENT_IOC_DISABLE, 0);
+        ioctl(a2, PERF_EVENT_IOC_DISABLE, 0);
+        struct perf_event_mmap_page *u1 = (void *)r1;
+        // (Linux 7.0 gives every record of one fault the ID of the
+        // event that fired first, so only the total is compared.)
+        int c1 = 0, c2 = 0;
+        for (uint64_t t = 0; t < u1->data_head;) {
+            struct perf_event_header hd;
+            uint64_t id;
+            memcpy(&hd, r1 + PG + t, sizeof hd);
+            memcpy(&id, r1 + PG + t + 8, 8);
+            c1 += hd.type == PERF_RECORD_SAMPLE;
+            c2 += id == id1 || id == id2;
+            t += hd.size;
+        }
+        printf("shared ring: samples %d with an event id %d\n", c1, c2);
+        // Closing an event leaves its mapped buffer readable; no more
+        // records come.
+        uint64_t before = u1->data_head;
+        close(a1);
+        ioctl(a2, PERF_EVENT_IOC_ENABLE, 0);
+        touch(pages, 3);
+        pages[PG] = 2;
+        char *more = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        touch(more, 2);
+        ioctl(a2, PERF_EVENT_IOC_DISABLE, 0);
+        printf("after close: grew by second %d\n", u1->data_head != before);
+        munmap(r1, 9 * PG);
+        trymap("map after the ring is gone", a2, 5 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+        munmap(pages, 3 * PG);
+        munmap(more, 2 * PG);
+        close(a2);
+    }
+
+    // 9. Locked-memory limits: perf_event_mlock_kb per CPU for the user,
+    // then RLIMIT_MEMLOCK; root (CAP_IPC_LOCK) is exempt.
+    {
+        struct rlimit rl = {64 << 10, 64 << 10};
+        setrlimit(RLIMIT_MEMLOCK, &rl);
+        struct perf_event_attr m = sw(PERF_COUNT_SW_PAGE_FAULTS);
+        int rf = peo(&m, 0, -1, -1, 0);
+        trymap("root 1+1024 pages", rf, 1025 * PG, PROT_READ, MAP_SHARED, 0);
+        close(rf);
+        FILE *pp = fopen("/proc/sys/kernel/perf_event_paranoid", "r");
+        int paranoid = 2;
+        if (pp) {
+            if (fscanf(pp, "%d", &paranoid) != 1)
+                paranoid = 2;
+            fclose(pp);
+        }
+        pp = fopen("/proc/sys/kernel/perf_event_paranoid", "w");
+        fprintf(pp, "2");
+        fclose(pp);
+        for (int big = 0; big < 2; big++) {
+            FILE *k = fopen("/proc/sys/kernel/perf_event_mlock_kb", "w");
+            fprintf(k, "%d", big ? 8192 : 516);
+            fclose(k);
+            pid_t c = fork();
+            if (c == 0) {
+                if (setgid(65534) || setuid(65534))
+                    _exit(1);
+                int f = peo(&m, 0, -1, -1, 0);
+                printf("user open: %s\n", en(f));
+                const char *tag = big ? "mlock_kb 8192" : "mlock_kb 516";
+                char w[64];
+                snprintf(w, sizeof w, "user 1+64 pages, %s", tag);
+                trymap(w, f, 65 * PG, PROT_READ, MAP_SHARED, 0);
+                snprintf(w, sizeof w, "user 1+1024 pages, %s", tag);
+                trymap(w, f, 1025 * PG, PROT_READ, MAP_SHARED, 0);
+                _exit(0);
+            }
+            waitpid(c, NULL, 0);
+        }
+        FILE *k = fopen("/proc/sys/kernel/perf_event_mlock_kb", "w");
+        fprintf(k, "516");
+        fclose(k);
+        pp = fopen("/proc/sys/kernel/perf_event_paranoid", "w");
+        fprintf(pp, "%d", paranoid);
+        fclose(pp);
+    }
+
+    // 10. Group reads stay within 16 KiB.
+    {
+        struct perf_event_attr g = sw(PERF_COUNT_SW_PAGE_FAULTS);
+        g.read_format = PERF_FORMAT_GROUP | PERF_FORMAT_ID | PERF_FORMAT_LOST | PERF_FORMAT_TOTAL_TIME_ENABLED |
+                        PERF_FORMAT_TOTAL_TIME_RUNNING;
+        g.sample_type = PERF_SAMPLE_READ;
+        g.sample_period = 1;
+        int fds[800], nf = 0;
+        fds[nf++] = peo(&g, 0, -1, -1, 0);
+        long r;
+        while (nf < 800 && (r = peo(&g, 0, -1, fds[0], 0)) >= 0)
+            fds[nf++] = r;
+        printf("group members %d then %s\n", nf, en(r));
+        while (nf)
+            close(fds[--nf]);
+    }
 
     // 6. No ring: POLLHUP.
     a = sw(PERF_COUNT_SW_PAGE_FAULTS);
