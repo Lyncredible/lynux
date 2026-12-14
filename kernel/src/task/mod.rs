@@ -379,6 +379,8 @@ pub struct Process {
     pub exec_guard: SpinLock<()>,
     pub stopped: AtomicBool,
     pub exe: SpinLock<String>,
+    /// The executable's path now (renames; deletion).
+    pub exe_live: SpinLock<Option<Arc<crate::fs::live::LivePath>>>,
     pub rlimits: SpinLock<[(u64, u64); 16]>,
     /// Nice value (recorded for get/setpriority; the scheduler ignores it).
     pub nice: AtomicI32,
@@ -473,6 +475,7 @@ impl Process {
             exec_guard: SpinLock::new(()),
             stopped: AtomicBool::new(false),
             exe: SpinLock::new(String::new()),
+            exe_live: SpinLock::new(None),
             rlimits: SpinLock::new(rl),
             tracees: SpinLock::new(Vec::new()),
             dead_times: acct::Times::default(),
@@ -667,10 +670,7 @@ fn make_idle() {
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
             root_path: "/".into(),
-            cwd: Base {
-                node: root,
-                path: "/".into(),
-            },
+            cwd: Base::new(root, "/".into()),
             umask: 0o022,
         })),
         sigmask: 0,

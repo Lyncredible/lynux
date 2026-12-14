@@ -143,6 +143,8 @@ pub struct Vma {
     /// first private page; split pieces share it; 0 = none yet. Mappings
     /// with different ones never merge.
     pub anon: u64,
+    /// The mapped file's path now (renames; " (deleted)").
+    pub live: Option<Arc<crate::fs::live::LivePath>>,
 }
 
 /// A NUMA memory policy (mode MPOL_DEFAULT: none). There is one node, so
@@ -530,6 +532,24 @@ impl MmInner {
     /// Whether `a` and `b` (adjacent, `a` below) could be one mapping:
     /// same protection, flags, file (at contiguous offsets), name, policy,
     /// seal, and anonymous memory identity (unless `any_anon`).
+    /// Mappings of `node` follow `l`'s path.
+    pub fn set_live_node(&mut self, node: &Arc<dyn Node>, l: &Arc<crate::fs::live::LivePath>) {
+        for v in self.vmas.values_mut() {
+            if v.file.as_ref().is_some_and(|f| Arc::ptr_eq(f, node)) {
+                v.live = Some(l.clone());
+            }
+        }
+    }
+
+    /// File mappings in [start, end) follow `l`'s path.
+    pub fn set_live(&mut self, start: u64, end: u64, l: &Arc<crate::fs::live::LivePath>) {
+        for v in self.vmas.values_mut() {
+            if v.file.is_some() && v.start < end && v.end > start {
+                v.live = Some(l.clone());
+            }
+        }
+    }
+
     fn mergeable(a: &Vma, b: &Vma, any_anon: bool) -> bool {
         const KEEP: u32 = 0xf | MAP_GROWSDOWN | MAP_NORESERVE;
         let file_ok = match (&a.file, &b.file) {
@@ -902,6 +922,7 @@ impl MmInner {
             vm,
             anon: 0,
             anon_name: None,
+            live: None,
         });
         self.merge(start, start + len);
         // MAP_POPULATE, and locked memory (not just on fault), is faulted
@@ -1258,6 +1279,7 @@ impl MmInner {
                         vm,
                         anon: 0,
                         anon_name: None,
+                        live: None,
                     })
                 }
             }

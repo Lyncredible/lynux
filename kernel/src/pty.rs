@@ -373,10 +373,7 @@ impl Node for PtsDir {
 pub fn mount_devpts() {
     use crate::fs::path;
     let root = path::root();
-    let base = path::Base {
-        node: root.clone(),
-        path: "/".into(),
-    };
+    let base = path::Base::new(root.clone(), "/".into());
     if let Ok(pts) = path::resolve(&root, &base, "/dev/pts", true) {
         path::mount(
             pts.node,

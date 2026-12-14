@@ -705,6 +705,7 @@ fn set_exe_file(fd: u32) -> KResult<()> {
         return Err(EBUSY);
     }
     *t.process.exe.lock() = f.path.clone();
+    *t.process.exe_live.lock() = f.live.clone();
     m.exe = Some(f.path.clone());
     Ok(())
 }

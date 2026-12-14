@@ -131,6 +131,29 @@ def register(test):
     test("ifmtu", "init=/tests/ifmtu", ['lo set 0: 0  now 0', 'lo set 67: 0  now 67', 'lo set 68: 0  now 68', 'lo set 1000: 0  now 1000', 'lo set 65535: 0  now 65535', 'lo set 65536: 0  now 65536', 'lo set 65537: 0  now 65537', 'lo set -1: -1 EINVAL now 65537', 'lo set 65536: 0  now 65536', 'nosuch: -1 ENODEV', 'unprivileged: -1 EPERM', 'TEST PASS ifmtu'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("iouringbg", "init=/tests/iouringbg", ['busy-poll: data 1 res 3', 'nanosleep: 0 slept>=300 1', 'after sleep: data 2 res 4', 'read other: 2', 'after read: data 3 res 1', 'register eventfd: 0', 'eventfd read: 8 value 1', 'after eventfd: data 4 res 5', 'epoll: -1 EINTR data 0', 'after epoll: data 5 res 2', 'poll: 1 revents 1 in time 1', 'after timeout: data 6 res -62', 'after child: data 8 res 2', 'pause: -1 EINTR usr1 1 waited 1', 'after pause: data 12 res 2', 'sigsuspend: -1 EINTR usr1 1 waited 1', 'after sigsuspend: data 13 res 2', 'coop busy-poll: data 10 res 2', 'coop after sleep 0: no completion', 'defer busy-poll: no completion', 'defer after sleep 0: no completion', 'defer after enter 0: data 11 res 2', 'TEST PASS iouringbg'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("sleeprestart", "init=/tests/sleeprestart", ['  rem sane 1', 'nanosleep SA_RESTART=0: -1 EINTR full 0', 'clock_nanosleep abs SA_RESTART=0: -1 EINTR full 0', 'poll SA_RESTART=0: -1 EINTR full 0', '  ppoll ts left sane 1', 'ppoll SA_RESTART=0: -1 EINTR full 0', '  select tv left sane 1', 'select SA_RESTART=0: -1 EINTR full 0', 'epoll_wait SA_RESTART=0: -1 EINTR full 0', 'read pipe SA_RESTART=0: -1 EINTR full 0', '  rem sane 1', 'nanosleep SA_RESTART=1: -1 EINTR full 0', 'clock_nanosleep abs SA_RESTART=1: -1 EINTR full 0', 'poll SA_RESTART=1: -1 EINTR full 0', '  ppoll ts left sane 1', 'ppoll SA_RESTART=1: -1 EINTR full 0', '  select tv left sane 1', 'select SA_RESTART=1: -1 EINTR full 0', 'epoll_wait SA_RESTART=1: -1 EINTR full 0', 'read pipe SA_RESTART=1: 1  full 1', 'nanosleep stop/cont: 0  full 1', 'clock_nanosleep abs stop/cont: 0  full 1', 'poll stop/cont: 0  full 1', '  ppoll ts left sane 1', 'ppoll stop/cont: 0  full 1', '  select tv left sane 1', 'select stop/cont: 0  full 1', 'epoll_wait stop/cont: -1 EINTR full 0', 'read pipe stop/cont: 1  full 1', 'select ready: 1 tv left <5s 1 >4s 1', 'select zero: 1 tv 0 0', 'select negative: -1 EINVAL', 'select negative usec: -1 EINVAL', 'select usec 2e6: 0  ~2s 1 tv 0 0', 'pselect nsec 1e9: -1 EINVAL', 'ppoll nsec 1e9: -1 EINVAL', 'ppoll negative: -1 EINVAL', 'ppoll timeout: 0 ts 0 0', 'select timeout: 0 tv 0 0', 'pselect6 ready: 1 ts left <5s 1 >4s 1', 'pselect6 zero: 1 ts 0 0', 'ppoll ready: 1 ts left <5s 1 >4s 1', 'TEST PASS sleeprestart'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("renamepath", "init=/tests/renamepath", [
+        'fd: /tmp/rp/d1/a',
+        'map: /tmp/rp/d1/a',
+        'fd after rename: /tmp/rp/d1/b',
+        'map after rename: /tmp/rp/d1/b',
+        'fd after dir rename: /tmp/rp/d2/b',
+        'map after dir rename: /tmp/rp/d2/b',
+        'fd after unlink of its name (other link remains): /tmp/rp/d2/b (deleted)',
+        'map after unlink: /tmp/rp/d2/b (deleted)',
+        'fd after last unlink: /tmp/rp/d2/b (deleted)',
+        'map after last unlink: /tmp/rp/d2/b (deleted)',
+        'cwd: getcwd /tmp/rp/w1/in',
+        '  /proc/self/cwd: /tmp/rp/w1/in',
+        'cwd after parent rename: getcwd /tmp/rp/w2/in',
+        '  /proc/self/cwd: /tmp/rp/w2/in',
+        'cwd after rmdir: getcwd ENOENT',
+        '  /proc/self/cwd: /tmp/rp/w2/in (deleted)',
+        'dir fd after rename: /tmp/rp/e2',
+        'openat in renamed dir: /tmp/rp/e2/x',
+        'exe after rename: /tmp/rp/prog2',
+        'exe after unlink: /tmp/rp/prog2 (deleted)',
+        'TEST PASS renamepath',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60),
     test("acct", "init=/tests/acct", ["events ok", "TEST PASS acct"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("uprobe", "init=/tests/uprobe", ["uretprobe: sig 4 exit -1", "uprobe: -1 errno 71", "rseq_slice_yield: -1 errno 38", "set_thread_area: -1 errno 38", "TEST PASS uprobe"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)
     test("stackgrow", "init=/tests/stackgrow", ["after 1 MiB: grew 1, end same 1, size >= 1 MiB: 1", "read into deep stack buffer: 1", "guard mapping: 1", "MAP_GROWSDOWN grew one page: 1", "TEST PASS stackgrow"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=30)

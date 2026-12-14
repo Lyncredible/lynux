@@ -82,7 +82,7 @@ fn resolve(
         }
         if dfd == AT_FDCWD {
             let c = crate::task::current().fs().lock().cwd.clone();
-            return Ok((c.node, c.path, None));
+            return Ok((c.node.clone(), c.path(), None));
         }
         let f = file(dfd)?;
         let p = f.path.clone();

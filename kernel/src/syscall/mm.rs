@@ -18,6 +18,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     if super::prctl::mdwe_denies(prot, prot) {
         return Err(EACCES);
     }
+    let mut live = None;
     let (file, name) = if flags & MAP_ANONYMOUS != 0 {
         (None, String::new())
     } else {
@@ -67,6 +68,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if f.writable() {
                 flags |= crate::mm::vm::MAP_FWRITE;
             }
+            live = f.live.clone();
             (Some(node), f.path.clone())
         }
     };
@@ -76,10 +78,14 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
         flags
     };
     let mm = current().mm();
-    let res = mm
-        .inner
-        .lock()
-        .mmap(addr, len, prot, flags, file, off, name)?;
+    let res = {
+        let mut m = mm.inner.lock();
+        let res = m.mmap(addr, len, prot, flags, file, off, name)?;
+        if let Some(l) = live {
+            m.set_live(res, res.saturating_add(page_up(len)), &l);
+        }
+        res
+    };
     if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == MAP_FIXED {
         crate::userfaultfd::notify_unmap(&mm, res, res.saturating_add(page_up(len)));
     }
