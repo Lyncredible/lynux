@@ -36,6 +36,8 @@ const SOL_RAW: i32 = 255;
 const SOL_ICMPV6: i32 = 58;
 const IP_HDRINCL: i32 = 3;
 const IP_TTL: i32 = 2;
+const IPV6_HDRINCL: i32 = 36;
+const MSG_OOB: u32 = 1;
 const IPV6_CHECKSUM: i32 = 7;
 const ICMP_FILTER: i32 = 1;
 const ICMP6_FILTER: i32 = 1;
@@ -194,11 +196,8 @@ impl RawSocket {
         })
     }
 
-    /// The receiving handle (IPPROTO_RAW receives nothing: none).
+    /// The receiving handle (IPPROTO_RAW receives protocol 255).
     fn rx(&self, st: &mut St) -> Option<SocketHandle> {
-        if self.proto == IPPROTO_RAW {
-            return None;
-        }
         if st.rx.is_none() {
             st.rx = Some(self.new_handle(Some(smol_proto(self.proto)), 64));
         }
@@ -287,8 +286,27 @@ impl RawSocket {
             .ok_or(ENETUNREACH)
     }
 
-    /// The packet to send for `buf` to `dest`.
-    fn build(&self, st: &St, buf: &[u8], dest: IpAddress) -> KResult<Vec<u8>> {
+    /// The MTU of the link packets to `dest` leave by.
+    fn mtu(&self, dest: IpAddress) -> u32 {
+        let links = self.ns.links.lock().clone();
+        super::netlink::lookup_route(&self.ns, &links, dest)
+            .and_then(|r| links.iter().find(|l| l.index == r.oif).map(|l| l.mtu))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The packet to send for `buf` to `dest`; `proto`: the IPv6 next
+    /// header.
+    fn build(&self, st: &St, buf: &[u8], dest: IpAddress, proto: u8) -> KResult<Vec<u8>> {
+        if self.v6 && st.hdrincl {
+            // The caller's IPv6 header, sent as is (rawv6_send_hdrinc).
+            if buf.len() < 40 {
+                return Err(EINVAL);
+            }
+            if buf.len() as u64 > self.mtu(dest) as u64 {
+                return Err(EMSGSIZE);
+            }
+            return Ok(buf.to_vec());
+        }
         if self.v6 {
             let (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) = (self.source(st.bound, dest)?, dest)
             else {
@@ -305,19 +323,13 @@ impl RawSocket {
                 }
                 body[o..o + 2].fill(0);
                 let len = (body.len() as u32).to_be_bytes();
-                let c = checksum(&[
-                    &s.octets(),
-                    &d.octets(),
-                    &len,
-                    &[0, 0, 0, self.proto],
-                    &body,
-                ]);
+                let c = checksum(&[&s.octets(), &d.octets(), &len, &[0, 0, 0, proto], &body]);
                 body[o..o + 2].copy_from_slice(&c.to_be_bytes());
             }
             let mut p = Vec::with_capacity(40 + body.len());
             p.extend_from_slice(&[0x60, 0, 0, 0]);
             p.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            p.extend_from_slice(&[self.proto, st.ttl]);
+            p.extend_from_slice(&[proto, st.ttl]);
             p.extend_from_slice(&s.octets());
             p.extend_from_slice(&d.octets());
             p.extend_from_slice(&body);
@@ -326,7 +338,7 @@ impl RawSocket {
         if st.hdrincl {
             // The caller's header; the kernel fills in the total length,
             // the source if 0, the identification if 0 and the checksum.
-            if buf.len() > 65535 {
+            if buf.len() > 65535 || buf.len() as u64 > self.mtu(dest) as u64 {
                 return Err(EMSGSIZE);
             }
             let ihl = buf.first().map_or(0, |b| (b & 15) as usize * 4);
@@ -414,10 +426,23 @@ impl SocketOps for RawSocket {
     fn accept(&self, _nb: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
         Err(EOPNOTSUPP)
     }
-    fn sendto(&self, buf: &[u8], _f: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
+    fn sendto(&self, buf: &[u8], f: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
+        if f & MSG_OOB != 0 {
+            return Err(EOPNOTSUPP);
+        }
         let dest = match &to {
             Some(a) => self.ip_of(a)?,
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
+        };
+        // IPv6: a nonzero sin6_port names the protocol (rawv6_sendmsg).
+        let proto = match &to {
+            Some(SockAddr::Inet6(_, port, _)) if *port != 0 => {
+                if *port > 255 || (*port != self.proto as u16 && self.proto != IPPROTO_RAW) {
+                    return Err(EINVAL);
+                }
+                *port as u8
+            }
+            _ => self.proto,
         };
         let dest = if dest.is_unspecified() {
             match dest {
@@ -432,7 +457,7 @@ impl SocketOps for RawSocket {
         }
         let (pkt, h) = {
             let mut st = self.st.lock();
-            let pkt = self.build(&st, buf, dest)?;
+            let pkt = self.build(&st, buf, dest, proto)?;
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
         };
@@ -453,6 +478,9 @@ impl SocketOps for RawSocket {
         }
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
+        if flags & MSG_OOB != 0 {
+            return Err(EOPNOTSUPP);
+        }
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let timeo = self.st.lock().rcvtimeo;
         let peek = flags & MSG_PEEK != 0;
@@ -527,6 +555,7 @@ impl SocketOps for RawSocket {
                     st.hdrincl = iv.ok_or(EINVAL)? != 0;
                 }
             }
+            (SOL_IPV6, IPV6_HDRINCL) if self.v6 => st.hdrincl = iv.ok_or(EINVAL)? != 0,
             (SOL_IP, IP_TTL) if !self.v6 => {
                 let t = iv.ok_or(EINVAL)?;
                 st.ttl = match t {
@@ -545,11 +574,16 @@ impl SocketOps for RawSocket {
                 if self.proto != IPPROTO_ICMPV6 {
                     return Err(EOPNOTSUPP);
                 }
-                if v.len() < 32 {
-                    return Err(EINVAL);
-                }
+                // Shorter values replace the first bytes (Linux).
+                let mut b: Vec<u8> = st
+                    .icmp6_filter
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                let n = v.len().min(32);
+                b[..n].copy_from_slice(&v[..n]);
                 for (k, w) in st.icmp6_filter.iter_mut().enumerate() {
-                    *w = u32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap());
+                    *w = u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
                 }
             }
             (SOL_IPV6, IPV6_CHECKSUM) if self.v6 => {
@@ -576,6 +610,7 @@ impl SocketOps for RawSocket {
             (1, 38) => int_opt(self.proto as i32), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }),
             (SOL_IP, IP_HDRINCL) if !self.v6 => int_opt(st.hdrincl as i32),
+            (SOL_IPV6, IPV6_HDRINCL) if self.v6 => int_opt(st.hdrincl as i32),
             (SOL_IP, IP_TTL) if !self.v6 => int_opt(st.ttl as i32),
             (SOL_RAW, ICMP_FILTER) if !self.v6 => {
                 if self.proto != IPPROTO_ICMP {

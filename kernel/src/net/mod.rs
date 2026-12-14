@@ -293,6 +293,26 @@ impl NetNs {
 
     /// Whether there is a route to `ip`: an up interface's address or
     /// subnet, or the default route (with its interface up).
+    /// Set a link's MTU (Linux dev_set_mtu): loopback takes any
+    /// non-negative value, Ethernet 68 to 65535.
+    pub fn set_mtu(&self, index: u32, mtu: i64) -> crate::errno::KResult<()> {
+        let mut links = self.links.lock();
+        let l = links
+            .iter_mut()
+            .find(|l| l.index == index)
+            .ok_or(crate::errno::ENODEV)?;
+        let ok = if l.flags & IFF_LOOPBACK != 0 {
+            (0..=i32::MAX as i64).contains(&mtu)
+        } else {
+            (68..=65535).contains(&mtu)
+        };
+        if !ok {
+            return Err(crate::errno::EINVAL);
+        }
+        l.mtu = mtu as u32;
+        Ok(())
+    }
+
     pub fn routable(&self, ip: smoltcp::wire::IpAddress) -> bool {
         let links = self.links.lock().clone();
         let up = links.iter().filter(|l| l.up);
