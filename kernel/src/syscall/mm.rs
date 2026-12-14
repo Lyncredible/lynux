@@ -41,6 +41,10 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
                 m.mmap_prep(ty == MAP_SHARED, prot & PROT_WRITE != 0)?;
             }
             f.node.mmap_check(off, len)?;
+            let node = f
+                .node
+                .mmap_node(off, len, prot, ty == MAP_SHARED)?
+                .unwrap_or_else(|| f.node.clone());
             // memfd write seals: no writable shared mapping (EPERM), and
             // read-only ones can never become writable.
             let write_sealed = f.node.seals().is_some_and(|s| {
@@ -63,7 +67,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if f.writable() {
                 flags |= crate::mm::vm::MAP_FWRITE;
             }
-            (Some(f.node.clone()), f.path.clone())
+            (Some(node), f.path.clone())
         }
     };
     let flags = if file.is_none() {

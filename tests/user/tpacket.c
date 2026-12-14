@@ -104,6 +104,10 @@ static void frames(int type, int ver) {
     int v = TPACKET_V1;
     res("version while ring", setsockopt(s, SOL_PACKET, PACKET_VERSION, &v, sizeof v));
     munmap(m, 8192);
+    // Unmapped: the ring can be freed and replaced.
+    struct tpacket_req z = {0};
+    res("ring free after munmap", setsockopt(s, SOL_PACKET, PACKET_RX_RING, &z, sizeof z));
+    res("ring after free", setsockopt(s, SOL_PACKET, PACKET_RX_RING, &r, sizeof r));
     close(s);
 }
 
@@ -154,6 +158,15 @@ int main(void) {
     printf("v3 hdrlen %d\n", hl);
     struct tpacket_req3 r3 = {.tp_block_size = 4096, .tp_block_nr = 2, .tp_frame_size = 2048, .tp_frame_nr = 4, .tp_retire_blk_tov = 50,
                               .tp_sizeof_priv = 16};
+    // No room for a frame after the private area.
+    for (unsigned pv = 3960; pv <= 4040; pv += 8) {
+        struct tpacket_req3 big = {.tp_block_size = 4096, .tp_block_nr = 2, .tp_frame_size = 4096, .tp_frame_nr = 2, .tp_sizeof_priv = pv};
+        char what[32];
+        snprintf(what, sizeof what, "v3 priv %u", pv);
+        res(what, setsockopt(s, SOL_PACKET, PACKET_RX_RING, &big, sizeof big));
+        struct tpacket_req3 z3 = {0};
+        setsockopt(s, SOL_PACKET, PACKET_RX_RING, &z3, sizeof z3);
+    }
     res("v3 short req", setsockopt(s, SOL_PACKET, PACKET_RX_RING, &r3, sizeof(struct tpacket_req)));
     res("v3 ring", setsockopt(s, SOL_PACKET, PACKET_RX_RING, &r3, sizeof r3));
     unsigned char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, s, 0);

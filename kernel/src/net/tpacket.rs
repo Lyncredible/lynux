@@ -5,6 +5,7 @@
 //! Linux's af_packet.c.
 use crate::errno::*;
 use crate::mm::frame;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 
 pub const TPACKET_V1: i32 = 0;
@@ -76,7 +77,8 @@ pub struct Ring {
     frozen: bool,
     pub freeze_cnt: u32,
     /// Mapped by the process (the ring can't be replaced or freed).
-    pub mapped: bool,
+    /// The mappings' node (see MappedPages): mapped while it lives.
+    pub map: Weak<crate::fs::MappedPages>,
 }
 
 impl Drop for Ring {
@@ -117,6 +119,14 @@ impl Ring {
             (0, 0)
         };
         if ver == TPACKET_V3 && priv_size as u64 >= block_size as u64 - BLK_HDR as u64 {
+            return Err(EINVAL);
+        }
+        // A frame must fit after the block header and private area.
+        let min_frame = tp_hdrlen(ver) as u64 + reserve as u64;
+        if ver == TPACKET_V3
+            && block_size as u64
+                <= (BLK_HDR as u64 + (priv_size as u64).next_multiple_of(8)) + min_frame
+        {
             return Err(EINVAL);
         }
         if frame_size < tp_hdrlen(ver) + reserve || !frame_size.is_multiple_of(16) {
@@ -160,7 +170,7 @@ impl Ring {
             opened: 0,
             frozen: false,
             freeze_cnt: 0,
-            mapped: false,
+            map: Weak::new(),
         };
         if ver == TPACKET_V3 {
             r.open_block(0);
@@ -172,6 +182,12 @@ impl Ring {
         self.pages.len() as u64 * PAGE
     }
 
+    pub fn pages(&self) -> &[u64] {
+        &self.pages
+    }
+    pub fn mapped(&self) -> bool {
+        self.map.strong_count() > 0
+    }
     pub fn page(&self, idx: u64) -> Option<u64> {
         self.pages.get(idx as usize).copied()
     }
@@ -333,6 +349,10 @@ impl Ring {
             if self.frozen {
                 return false;
             }
+        }
+        // Never past the block (the request checks keep a frame fitting).
+        if self.blk_off + total > self.block_size {
+            return false;
         }
         let base = self.blk(self.head);
         let p = base + self.blk_off;

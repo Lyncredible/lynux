@@ -584,7 +584,7 @@ impl SocketOps for PacketSocket {
             (SOL_PACKET, PACKET_RX_RING) => {
                 let nonzero = v.get(4..8).is_some_and(|b| b != [0; 4]);
                 if let Some(r) = &i.ring
-                    && (nonzero || r.mapped)
+                    && (nonzero || r.mapped())
                 {
                     return Err(EBUSY);
                 }
@@ -678,8 +678,22 @@ impl Node for PacketSocket {
         if off != 0 || len != r.size() {
             return Err(EINVAL);
         }
-        r.mapped = true;
         Ok(())
+    }
+    fn mmap_node(&self, _off: u64, _len: u64, _p: u32, _s: bool) -> KResult<Option<Arc<dyn Node>>> {
+        let mut i = self.inner.lock();
+        let r = i.ring.as_mut().ok_or(EINVAL)?;
+        // One node for all mappings: the ring is mapped while it lives
+        // (Linux po->mapped, dropped in packet_mm_close).
+        let m = match r.map.upgrade() {
+            Some(m) => m,
+            None => {
+                let m = crate::fs::MappedPages::new(r.pages(), self.stat());
+                r.map = Arc::downgrade(&m);
+                m
+            }
+        };
+        Ok(Some(m))
     }
     fn get_page(&self, idx: u64) -> KResult<u64> {
         let i = self.inner.lock();
