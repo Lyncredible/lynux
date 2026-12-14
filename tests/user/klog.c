@@ -25,7 +25,7 @@ static int fails;
     } while (0)
 
 // Make the kernel log a line: /dev/kmsg on Linux; on Lynux (no
-// /dev/kmsg), an unimplemented syscall, which it logs.
+// /dev/kmsg), with syscall tracing on, an unimplemented syscall.
 static void klog_line(void) {
     int fd = open("/dev/kmsg", O_WRONLY);
     if (fd < 0 && errno == ENOENT && mknod("/dev/kmsg", S_IFCHR | 0644, makedev(1, 11)) == 0) {
@@ -76,6 +76,11 @@ static int find_record(int fd, const char *text) {
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
+    // Removed and unknown syscalls: ENOSYS, and nothing logged.
+    drain();
+    long r1 = syscall(134), r2 = syscall(471), r3 = syscall(1000);
+    CHECK(r1 == -1 && r2 == -1 && r3 == -1 && errno == ENOSYS);
+    CHECK(klogctl(9, 0, 0) == 0);
     // The log: its size, then every line as "<level>[secs.usecs] text".
     int size = klogctl(10, 0, 0);
     CHECK(size >= 4096);

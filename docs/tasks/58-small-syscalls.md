@@ -7,11 +7,9 @@
 - [x] process_mrelease: EINVAL for live processes, ESRCH once exited.
 - [x] ustat (by the mount's st_dev) and sysfs(2) (the /proc/filesystems
   order).
-- [ ] mseal.
-- [ ] Keyrings: add_key, request_key, keyctl.
-- [ ] userfaultfd, fanotify, memfd_secret, AIO (io_setup family).
-- [ ] iopl, ioperm, modify_ldt, vhangup, acct, swapon/swapoff, module and
-  kexec calls.
+- [x] mseal (60), keyrings (67), userfaultfd (68), fanotify (70),
+  memfd_secret (64), AIO (63), iopl/ioperm (62), modify_ldt (72),
+  vhangup, acct, swapon/swapoff, module and kexec calls (65).
 
 The reference kernel also lists lockdown, IMA and EVM in lsm_list_modules;
 Lynux implements none of them.

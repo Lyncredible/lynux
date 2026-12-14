@@ -581,14 +581,18 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             let r = crate::task::current().inner.lock().restart.take();
             r.map_or(Err(EINTR), |f| f())
         }
+        // sys_ni_syscall: removed, unconfigured (rseq_slice_yield, x32)
+        // or unknown. Silent as on Linux; logged only with syscall tracing.
         _ => {
-            crate::kprintln!(
-                "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",
-                nr,
-                a[0],
-                a[1],
-                a[2]
-            );
+            if tracing() {
+                crate::kprintln!(
+                    "lynux: unimplemented syscall {} ({:#x}, {:#x}, {:#x})",
+                    nr,
+                    a[0],
+                    a[1],
+                    a[2]
+                );
+            }
             Err(ENOSYS)
         }
     }
