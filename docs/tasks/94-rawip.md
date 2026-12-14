@@ -15,5 +15,7 @@ Was: socket(AF_INET[6], SOCK_RAW, ...) gave EPERM, even with CAP_NET_RAW.
   ENOPROTOOPT.
 - [ ] 127.0.0.2 and the rest of 127/8 as local addresses (smoltcp only
   takes configured addresses).
-- [ ] IP options (IP_OPTIONS), IPV6_HDRINCL, raw sockets in /proc/net/raw.
-- Test: `rawip` (Linux output).
+- [x] /proc/net/raw and raw6 (the first column is the protocol; Linux's
+  is a per-boot hashed bucket).
+- [ ] IP options (IP_OPTIONS), IPV6_HDRINCL.
+- Tests: `rawip`, `procraw` (Linux output).

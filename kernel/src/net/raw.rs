@@ -16,10 +16,13 @@ use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::net::{Ipv4Addr, Ipv6Addr};
+use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::raw;
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
@@ -60,11 +63,60 @@ pub struct RawSocket {
     proto: u8,
     ns: Arc<NetNs>,
     ino: u64,
+    /// The creator's fsuid (kernel id), shown in /proc/net/raw.
+    uid: u32,
     st: SpinLock<St>,
     /// Packets taken from the stack that passed the socket's checks:
     /// (data as read, source).
     pending: SpinLock<VecDeque<(Vec<u8>, IpAddress)>>,
     filter: SockFilter,
+    drops: AtomicU32,
+}
+
+/// Every raw socket, for /proc/net/raw.
+static ALL: SpinLock<Vec<Weak<RawSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/raw (or raw6) for namespace `ns`: Linux's format. The first
+/// column is the protocol (Linux: a hash bucket); the address is hidden.
+pub fn proc_net(ns: &NetNs, v6: bool) -> String {
+    let socks: Vec<Arc<RawSocket>> = ALL
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.ns.id == ns.id && s.v6 == v6)
+        .collect();
+    let mut out = String::from(if v6 {
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+    } else {
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+    });
+    for s in &socks {
+        s.pull();
+        let rx: usize = s.pending.lock().iter().map(|(d, _)| d.len()).sum();
+        let (bound, remote) = {
+            let st = s.st.lock();
+            (st.bound.unwrap_or_else(|| s.any()), st.remote)
+        };
+        let _ = writeln!(
+            out,
+            "{:w$}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 {:016x} {}",
+            s.proto,
+            super::procnet::hex(bound, v6),
+            s.proto,
+            super::procnet::hex(remote.unwrap_or_else(|| s.any()), v6),
+            0,
+            if remote.is_some() { 1 } else { 7 },
+            0,
+            rx,
+            crate::userns::munge(s.uid, false),
+            0,
+            s.ino,
+            0,
+            s.drops.load(Ordering::Relaxed),
+            w = if v6 { 5 } else { 4 },
+        );
+    }
+    out
 }
 
 fn smol_proto(p: u8) -> IpProtocol {
@@ -86,6 +138,7 @@ impl RawSocket {
             proto,
             ns,
             ino: crate::fs::procfs_ino(),
+            uid: crate::task::cred::current_cred().0.fsuid,
             st: SpinLock::new(St {
                 hdrincl: proto == IPPROTO_RAW,
                 ttl: TTL,
@@ -94,9 +147,13 @@ impl RawSocket {
             }),
             pending: SpinLock::new(VecDeque::new()),
             filter: SockFilter::default(),
+            drops: AtomicU32::new(0),
         });
         // Receiving starts now.
         s.rx(&mut s.st.lock());
+        let mut all = ALL.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
         Ok(s)
     }
 
@@ -210,6 +267,7 @@ impl RawSocket {
                 continue;
             };
             if bytes + k > RCVBUF {
+                self.drops.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             bytes += k;
