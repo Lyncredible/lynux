@@ -1022,10 +1022,11 @@ pub fn sys_msgget(key: i32, flg: u32) -> KResult<u64> {
     )
 }
 
+/// msgsnd/msgrcv: interrupted, they restart unless a handler runs.
 fn wait_result<T>(r: Result<KResult<T>, WaitError>) -> KResult<T> {
     match r {
         Ok(r) => r,
-        Err(_) => Err(EINTR),
+        Err(_) => Err(ERESTARTNOHAND),
     }
 }
 

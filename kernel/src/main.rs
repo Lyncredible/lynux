@@ -248,6 +248,8 @@ pub fn return_to_user(tf: &mut arch::TrapFrame) {
         {
             syscall::rseq::notify_resume(tf);
         }
+        // io_uring task work, before signals (Linux get_signal).
+        io_uring::task_work();
         task::signal::handle_signals(tf);
         if !task::need_resched()
             && !task::current()

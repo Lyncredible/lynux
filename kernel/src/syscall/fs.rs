@@ -2421,9 +2421,9 @@ fn poll_fd(fd: i32, events: u16) -> u16 {
     }
 }
 
-/// Wait for readiness. `timeout_ns`: None = infinite.
-fn do_poll(fds: &mut [(i32, u16, u16)], timeout_ns: Option<u64>) -> KResult<usize> {
-    let deadline = timeout_ns.map(|t| crate::arch::time::monotonic_ns() + t);
+/// Wait for readiness until monotonic `deadline` (None: no limit; 0:
+/// just check). Interrupted: ERESTARTNOHAND (Linux).
+fn do_poll(fds: &mut [(i32, u16, u16)], deadline: Option<u64>) -> KResult<usize> {
     let r = crate::task::wait::wait_event(&[&crate::task::wait::POLL_WAIT], deadline, true, || {
         let mut n = 0;
         for f in fds.iter_mut() {
@@ -2432,10 +2432,7 @@ fn do_poll(fds: &mut [(i32, u16, u16)], timeout_ns: Option<u64>) -> KResult<usiz
                 n += 1;
             }
         }
-        if n > 0
-            || deadline.is_some_and(|d| d <= crate::arch::time::monotonic_ns())
-            || timeout_ns == Some(0)
-        {
+        if n > 0 || deadline.is_some_and(|d| d <= crate::arch::time::monotonic_ns()) {
             Some(n)
         } else {
             None
@@ -2444,11 +2441,11 @@ fn do_poll(fds: &mut [(i32, u16, u16)], timeout_ns: Option<u64>) -> KResult<usiz
     match r {
         Ok(n) => Ok(n),
         Err(crate::task::wait::WaitError::TimedOut) => Ok(0),
-        Err(_) => Err(EINTR),
+        Err(_) => Err(ERESTARTNOHAND),
     }
 }
 
-fn poll_common(ufds: u64, nfds: u64, timeout_ns: Option<u64>) -> KResult<u64> {
+fn poll_common(ufds: u64, nfds: u64, deadline: Option<u64>) -> KResult<u64> {
     if nfds > 65536 {
         return Err(EINVAL);
     }
@@ -2458,23 +2455,33 @@ fn poll_common(ufds: u64, nfds: u64, timeout_ns: Option<u64>) -> KResult<u64> {
         let ev: u16 = uaccess::read(ufds + i * 8 + 4)?;
         v.push((fd, ev, 0u16));
     }
-    let n = do_poll(&mut v, timeout_ns)?;
+    let n = do_poll(&mut v, deadline)?;
     for (i, f) in v.iter().enumerate() {
         uaccess::write::<u16>(ufds + i as u64 * 8 + 6, f.2)?;
     }
     Ok(n as u64)
 }
 
+/// poll with a deadline: interrupted, it resumes to the same deadline
+/// unless a handler runs (Linux restart block).
+fn poll_until(ufds: u64, nfds: u64, deadline: u64) -> KResult<u64> {
+    match poll_common(ufds, nfds, Some(deadline)) {
+        Err(ERESTARTNOHAND) => {
+            current().inner.lock().restart = Some(alloc::boxed::Box::new(move || {
+                poll_until(ufds, nfds, deadline)
+            }));
+            Err(ERESTART_RESTARTBLOCK)
+        }
+        r => r,
+    }
+}
+
 pub fn sys_poll(ufds: u64, nfds: u64, timeout_ms: i64) -> KResult<u64> {
-    poll_common(
-        ufds,
-        nfds,
-        if timeout_ms < 0 {
-            None
-        } else {
-            Some(timeout_ms as u64 * 1_000_000)
-        },
-    )
+    if timeout_ms < 0 {
+        return poll_common(ufds, nfds, None);
+    }
+    let now = crate::arch::time::monotonic_ns();
+    poll_until(ufds, nfds, now + timeout_ms as u64 * 1_000_000)
 }
 
 pub(crate) fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> KResult<T> {
@@ -2491,7 +2498,8 @@ pub(crate) fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> K
     };
     let r = f();
     let mut i = t.inner.lock();
-    if matches!(r, Err(EINTR)) {
+    // Interrupted: the old mask comes back after signal delivery.
+    if matches!(r, Err(EINTR | ERESTARTNOHAND)) {
         i.saved_mask = Some(old);
     } else {
         i.sigmask = old;
@@ -2499,21 +2507,76 @@ pub(crate) fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> K
     r
 }
 
+/// A timeout for ppoll/pselect6/select: a monotonic deadline (Linux
+/// poll_select_set_timeout); 0 for a zero timeout.
+fn timeout_deadline(s: i64, ns: i64) -> KResult<u64> {
+    if s < 0 || !(0..1_000_000_000).contains(&ns) {
+        return Err(EINVAL);
+    }
+    if s == 0 && ns == 0 {
+        return Ok(0);
+    }
+    let t = (s as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ns as u64);
+    Ok(crate::arch::time::monotonic_ns().saturating_add(t))
+}
+
+/// Write the time left before `deadline` back to the caller's timeout
+/// (Linux poll_select_finish), as a timespec or (`usec`) a timeval.
+/// Interrupted and unable to, the call doesn't restart.
+fn timeout_left<T>(addr: u64, deadline: u64, usec: bool, r: KResult<T>) -> KResult<T> {
+    if deadline == 0 {
+        return r;
+    }
+    let left = deadline.saturating_sub(crate::arch::time::monotonic_ns());
+    let sub = left % 1_000_000_000;
+    let v = [
+        (left / 1_000_000_000) as i64,
+        if usec { sub / 1000 } else { sub } as i64,
+    ];
+    match (uaccess::write::<[i64; 2]>(addr, v), r) {
+        (Err(_), Err(ERESTARTNOHAND)) => Err(EINTR),
+        (_, r) => r,
+    }
+}
+
 pub fn sys_ppoll(ufds: u64, nfds: u64, tsp: u64, sigmask: u64) -> KResult<u64> {
-    let timeout = if tsp == 0 {
-        None
-    } else {
-        let s: i64 = uaccess::read(tsp)?;
-        let ns: i64 = uaccess::read(tsp + 8)?;
-        Some(s as u64 * 1_000_000_000 + ns as u64)
-    };
-    with_sigmask(sigmask, || poll_common(ufds, nfds, timeout))
+    if tsp == 0 {
+        return with_sigmask(sigmask, || poll_common(ufds, nfds, None));
+    }
+    let [s, ns]: [i64; 2] = uaccess::read(tsp)?;
+    let d = timeout_deadline(s, ns)?;
+    let r = with_sigmask(sigmask, || poll_common(ufds, nfds, Some(d)));
+    timeout_left(tsp, d, false, r)
 }
 
 pub fn sys_select(nfds: i32, r: u64, w: u64, e: u64, tv: u64, is_ts: bool) -> KResult<u64> {
     if !(0..=4096).contains(&nfds) {
         return Err(EINVAL);
     }
+    let deadline = if tv == 0 {
+        None
+    } else {
+        let [sec, sub]: [i64; 2] = uaccess::read(tv)?;
+        Some(if is_ts {
+            timeout_deadline(sec, sub)?
+        } else {
+            // A timeval: microseconds past a second carry over.
+            if sec < 0 || sub < 0 {
+                return Err(EINVAL);
+            }
+            timeout_deadline(sec.saturating_add(sub / 1_000_000), sub % 1_000_000 * 1000)?
+        })
+    };
+    let r = select_wait(nfds, r, w, e, deadline);
+    match deadline {
+        Some(d) => timeout_left(tv, d, !is_ts, r),
+        None => r,
+    }
+}
+
+fn select_wait(nfds: i32, r: u64, w: u64, e: u64, deadline: Option<u64>) -> KResult<u64> {
     let words = (nfds as usize).div_ceil(64);
     let rd = |p: u64| -> KResult<Vec<u64>> {
         if p == 0 {
@@ -2525,13 +2588,6 @@ pub fn sys_select(nfds: i32, r: u64, w: u64, e: u64, tv: u64, is_ts: bool) -> KR
         }
     };
     let (rs, ws, es) = (rd(r)?, rd(w)?, rd(e)?);
-    let timeout = if tv == 0 {
-        None
-    } else {
-        let s: i64 = uaccess::read(tv)?;
-        let sub: i64 = uaccess::read(tv + 8)?;
-        Some(s.max(0) as u64 * 1_000_000_000 + if is_ts { sub as u64 } else { sub as u64 * 1000 })
-    };
     let mut v = Vec::new();
     for fd in 0..nfds as usize {
         let (bw, bb) = (fd / 64, 1u64 << (fd % 64));
@@ -2552,7 +2608,7 @@ pub fn sys_select(nfds: i32, r: u64, w: u64, e: u64, tv: u64, is_ts: bool) -> KR
             v.push((fd as i32, ev, 0));
         }
     }
-    do_poll(&mut v, timeout)?;
+    do_poll(&mut v, deadline)?;
     let (mut ro, mut wo, mut eo) = (vec![0u64; words], vec![0u64; words], vec![0u64; words]);
     let mut count = 0;
     for &(fd, ev, rev) in &v {

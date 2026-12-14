@@ -314,7 +314,7 @@ impl Node for UserfaultFd {
         });
         match r {
             Ok(res) => res,
-            Err(WaitError::Interrupted) => Err(EINTR),
+            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
             Err(WaitError::TimedOut) => Err(EAGAIN),
         }
     }
