@@ -12,8 +12,10 @@ use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const AF_PACKET: u16 = 17;
@@ -88,6 +90,8 @@ pub struct PacketSocket {
     ty: u32,
     ns: Arc<NetNs>,
     ino: u64,
+    /// The creator's fsuid (kernel id), shown in /proc/net/packet.
+    uid: u32,
     inner: SpinLock<Inner>,
     filter: SockFilter,
     /// Set while this socket transmits: its own frame isn't tapped back
@@ -97,6 +101,41 @@ pub struct PacketSocket {
 
 /// Every packet socket, for the tap.
 static ALL: SpinLock<Vec<Weak<PacketSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/packet for namespace `net_id`. Linux's refcount is 3 for a
+/// socket hooked to a protocol (running), else 2; Rmem counts queued
+/// bytes rather than skb truesize; the address is hidden.
+pub fn proc_net(net_id: u64) -> String {
+    let socks: Vec<Arc<PacketSocket>> = ALL
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.ns.id == net_id)
+        .collect();
+    let mut out = String::from("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    for s in &socks {
+        let (proto, ifindex, rmem) = {
+            let i = s.inner.lock();
+            (i.proto, i.ifindex, i.queued)
+        };
+        let run = (proto != 0) as u32;
+        let _ = writeln!(
+            out,
+            "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
+            0,
+            2 + run,
+            s.ty,
+            proto,
+            ifindex,
+            run,
+            rmem,
+            crate::userns::munge(s.uid, false),
+            s.ino
+        );
+    }
+    drop(socks);
+    out
+}
 
 impl PacketSocket {
     pub fn new(ty: u32, proto: u32) -> KResult<Arc<PacketSocket>> {
@@ -111,6 +150,7 @@ impl PacketSocket {
             ty,
             ns,
             ino: crate::fs::procfs_ino(),
+            uid: crate::task::cred::current_cred().0.fsuid,
             inner: SpinLock::new(Inner {
                 proto: u16::from_be(proto as u16),
                 ifindex: 0,
