@@ -52,6 +52,7 @@ static int show4(int s, const char *what) {
     struct sockaddr_in a;
     socklen_t al = sizeof a;
     memset(&a, 0xee, sizeof a);
+    memset(b, 0, sizeof b);
     settle(s);
     int n = recvfrom(s, b, sizeof b, MSG_DONTWAIT, (void *)&a, &al);
     if (n < 0) {
