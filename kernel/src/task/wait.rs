@@ -120,7 +120,18 @@ fn wait_inner<T>(
     mut cond: impl FnMut() -> Option<T>,
 ) -> Result<T, WaitError> {
     let me = current_arc();
+    // io_uring work of this thread ends the wait (Linux task work with
+    // TWA_SIGNAL): any poll wakeup may make it ready; timeouts are due
+    // at their deadline.
+    let uring = interruptible && crate::io_uring::interrupts();
     loop {
+        let wake_at = match (
+            deadline,
+            uring.then(crate::io_uring::next_deadline).flatten(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let irq = irq_save();
         // Mark ourselves asleep, then queue up, then check, so that a wakeup
         // racing with the check (from another CPU) is not lost. Asleep
@@ -134,11 +145,17 @@ fn wait_inner<T>(
         for q in queues {
             q.add(&me);
         }
-        let tkey = deadline.map(|d| {
+        if uring {
+            POLL_WAIT.add(&me);
+        }
+        let tkey = wake_at.map(|d| {
             let k = (d, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
             TIMERS.lock().insert(k, Arc::downgrade(&me));
             k
         });
+        if uring && crate::io_uring::work_ready() {
+            me.notify.store(true, Ordering::Release);
+        }
         let r = if let Some(v) = cond() {
             Some(Ok(v))
         } else if (interruptible && current().signal_pending())
@@ -160,6 +177,9 @@ fn wait_inner<T>(
         }
         for q in queues {
             q.remove(&me);
+        }
+        if uring {
+            POLL_WAIT.remove(&me);
         }
         irq_restore(irq);
         if let Some(r) = r {

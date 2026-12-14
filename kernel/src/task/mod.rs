@@ -162,6 +162,14 @@ pub struct Task {
     pub exiting: AtomicBool,
     /// Pending rseq update/abort before resuming user mode.
     pub rseq_notify: AtomicBool,
+    /// Linux TIF_NOTIFY_SIGNAL: io_uring work is ready for this thread.
+    /// Counts as a pending signal (interruptible waits end; the syscall
+    /// restarts, or gives EINTR where Linux does) until the work runs on
+    /// the way back to user mode.
+    pub notify: AtomicBool,
+    /// Inside io_uring_enter's wait or io_uring task work: waits aren't
+    /// interrupted for io_uring work.
+    pub in_uring: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
     /// returning to user mode.
     pub oom_check: AtomicBool,
@@ -328,6 +336,7 @@ impl Task {
         ((i.pending | shared) & !i.sigmask) != 0
             || (i.pending | shared) & signal::UNBLOCKABLE != 0
             || self.ptrace.interrupt.load(Ordering::Relaxed)
+            || self.notify.load(Ordering::Relaxed)
     }
 }
 
@@ -606,6 +615,8 @@ pub fn new_task(
         killable: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         rseq_notify: AtomicBool::new(false),
+        notify: AtomicBool::new(false),
+        in_uring: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),

@@ -22,8 +22,14 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   requests at the end of the batch.
 - [x] io_uring_register: BUFFERS, FILES (sparse), FILES_UPDATE, EVENTFD
   (signalled once per batch), PROBE, ENABLE_RINGS.
-- [ ] Waiting requests progress only while the process is in
-  io_uring_enter or polls the ring fd (no kernel worker).
+- [x] Task work: waiting requests (and due timeouts) run in the
+  submitting thread on its way back to user mode, as Linux. Its
+  interruptible sleeps end when the work is ready (TIF_NOTIFY_SIGNAL):
+  restartable calls restart, epoll_wait gives EINTR. COOP_TASKRUN: no
+  interrupting sleeps; DEFER_TASKRUN: only io_uring_enter runs it. Test
+  `iouringbg` (Linux output). No kernel worker: a submitter blocked
+  uninterruptibly doesn't run it. Multishot polls re-fire only in
+  io_uring_enter and ring polls (the poll generation is global).
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, provided buffers
   (BUFFER_SELECT), personalities, fixed-file install ops, futex/waitid
   ops, zero-copy send, uring_cmd.

@@ -2,7 +2,6 @@
 use crate::arch::time::{monotonic_ns, realtime_ns};
 use crate::errno::*;
 use crate::task::current;
-use crate::task::wait::sleep_ns;
 use crate::uaccess;
 
 fn clock_ns(id: i32) -> KResult<u64> {
@@ -348,14 +347,24 @@ pub fn sys_time(t: u64) -> KResult<u64> {
 
 pub fn sys_nanosleep(req: u64, rem: u64) -> KResult<u64> {
     let ns = get_ts(req)?;
-    match sleep_ns(ns) {
-        Ok(()) => Ok(0),
-        Err(left) => {
+    sleep_until(monotonic_ns().saturating_add(ns), rem)
+}
+
+/// A relative sleep to monotonic `deadline`. Interrupted, the time left
+/// goes to `rem`, and it resumes to the same deadline unless a handler
+/// runs (Linux restart block).
+fn sleep_until(deadline: u64, rem: u64) -> KResult<u64> {
+    use crate::task::wait::{WaitError, wait_event};
+    match wait_event::<()>(&[], Some(deadline), true, || None) {
+        Err(WaitError::Interrupted) => {
             if rem != 0 {
-                put_ts(rem, left)?;
+                put_ts(rem, deadline.saturating_sub(monotonic_ns()))?;
             }
-            Err(EINTR)
+            current().inner.lock().restart =
+                Some(alloc::boxed::Box::new(move || sleep_until(deadline, rem)));
+            Err(ERESTART_RESTARTBLOCK)
         }
+        _ => Ok(0),
     }
 }
 
@@ -377,24 +386,18 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
             }) {
                 Ok(()) => continue,
                 Err(WaitError::TimedOut) => continue,
-                Err(_) => return Err(EINTR),
+                // Absolute: restarts as is unless a handler runs.
+                Err(_) => return Err(ERESTARTNOHAND),
             }
         }
     }
     let now = clock_ns(id)?;
-    let dur = if flags & 1 != 0 {
-        ns.saturating_sub(now)
-    } else {
-        ns
-    };
-    match sleep_ns(dur) {
+    if flags & 1 == 0 {
+        return sleep_until(monotonic_ns().saturating_add(ns), rem);
+    }
+    match crate::task::wait::sleep_ns(ns.saturating_sub(now)) {
         Ok(()) => Ok(0),
-        Err(left) => {
-            if rem != 0 && flags & 1 == 0 {
-                put_ts(rem, left)?;
-            }
-            Err(EINTR)
-        }
+        Err(_) => Err(ERESTARTNOHAND),
     }
 }
 

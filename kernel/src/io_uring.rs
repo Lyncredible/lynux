@@ -17,9 +17,9 @@ use crate::syscall::fs as sfs;
 use crate::task::wait::{POLL_WAIT, WaitError, WaitQueue, poll_wake, wait_event};
 use crate::uaccess;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 const PAGE: u64 = 4096;
 const MAX_ENTRIES: u32 = 32768;
@@ -299,13 +299,83 @@ pub struct Ring {
     flags: u32,
     array_off: u64,
     owner: u32,
+    /// The thread that last submitted: its task work runs the ring's
+    /// waiting requests.
+    submitter: AtomicU32,
     inner: SpinLock<Inner>,
     wq: WaitQueue,
     ino: u64,
 }
 
+/// Every ring, for task work (see `task_work`).
+static RINGS: SpinLock<Vec<Weak<Ring>>> = SpinLock::new(Vec::new());
+static NRINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// The caller's rings (it last submitted to them), unless it's already
+/// running io_uring work; `sleep`: only those whose work interrupts
+/// sleeps (not COOP_TASKRUN or DEFER_TASKRUN).
+fn mine(sleep: bool) -> Vec<Arc<Ring>> {
+    if NRINGS.load(Ordering::Relaxed) == 0 || !crate::task::has_current() {
+        return Vec::new();
+    }
+    let t = crate::task::current();
+    if t.in_uring.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let skip = if sleep {
+        SETUP_COOP_TASKRUN | SETUP_DEFER_TASKRUN
+    } else {
+        SETUP_DEFER_TASKRUN
+    };
+    RINGS
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|r| {
+            r.owner == t.process.pid
+                && r.submitter.load(Ordering::Relaxed) == t.tid
+                && r.flags & skip == 0
+        })
+        .collect()
+}
+
+/// Whether the caller's sleeps watch for its io_uring work.
+pub fn interrupts() -> bool {
+    mine(true)
+        .iter()
+        .any(|r| !r.inner.lock().pending.is_empty())
+}
+
+/// Whether the caller has io_uring work ready (sleep-interrupting rings).
+pub fn work_ready() -> bool {
+    mine(true).iter().any(|r| r.ready())
+}
+
+/// The earliest timeout deadline of the caller's rings.
+pub fn next_deadline() -> Option<u64> {
+    mine(true).iter().filter_map(|r| r.next_deadline()).min()
+}
+
+/// On the way back to user mode: run the caller's ready io_uring work
+/// (requests that can proceed, due timeouts), as Linux task work.
+pub fn task_work() {
+    let rings = mine(false);
+    let t = crate::task::current();
+    if !rings.is_empty() {
+        t.in_uring.store(true, Ordering::Relaxed);
+        for r in rings {
+            if r.ready() {
+                r.run_pending(true);
+            }
+        }
+        t.in_uring.store(false, Ordering::Relaxed);
+    }
+    t.notify.store(false, Ordering::Release);
+}
+
 impl Drop for Ring {
     fn drop(&mut self) {
+        NRINGS.fetch_sub(1, Ordering::Relaxed);
         for &f in self.rings.iter().chain(self.sqes.iter()) {
             frame::decref(f);
         }
@@ -973,8 +1043,30 @@ impl Ring {
         }
     }
 
+    /// Whether a waiting request may proceed, or a timeout is due, for
+    /// task work: multishot polls re-fire only in io_uring_enter and ring
+    /// polls (the poll generation is global: any wakeup, e.g. a write to
+    /// the console, would re-fire them on every return to user mode).
+    fn ready(&self) -> bool {
+        let now = crate::arch::time::monotonic_ns();
+        let i = self.inner.lock();
+        i.pending.iter().any(|p| match &p.wait {
+            Wait::Ready(f, ev) | Wait::Poll(f, ev, false, _) => {
+                f.node.poll() & (ev | POLLERR | POLLHUP) != 0
+            }
+            Wait::Poll(_, _, true, _) => false,
+            Wait::Timeout(Some(d), _) => *d <= now,
+            Wait::Timeout(None, _) => false,
+        })
+    }
+
     /// Retry waiting requests that may now proceed; expire timeouts.
     fn progress(&self) {
+        self.run_pending(false)
+    }
+
+    /// `task_work`: as task work (no multishot re-fires, see `ready`).
+    fn run_pending(&self, task_work: bool) {
         if crate::task::current().process.pid != self.owner {
             return;
         }
@@ -990,7 +1082,7 @@ impl Ring {
                     Wait::Ready(f, ev) => f.node.poll() & (ev | POLLERR | POLLHUP) != 0,
                     Wait::Poll(f, ev, multi, g) => {
                         f.node.poll() & (ev | POLLERR | POLLHUP) != 0
-                            && (!multi || *g != generation)
+                            && (!multi || (!task_work && *g != generation))
                     }
                     Wait::Timeout(Some(d), _) => *d <= now,
                     Wait::Timeout(None, _) => false,
@@ -1303,6 +1395,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         flags,
         array_off,
         owner: crate::task::current().process.pid,
+        submitter: AtomicU32::new(crate::task::current().tid),
         inner: SpinLock::new(Inner {
             sq_head: 0,
             cq_tail: 0,
@@ -1319,6 +1412,12 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         wq: WaitQueue::new(),
         ino: crate::fs::procfs_ino(),
     });
+    {
+        let mut all = RINGS.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&ring));
+        NRINGS.fetch_add(1, Ordering::Relaxed);
+    }
     ring.w32(R_SQ_MASK, sq - 1);
     ring.w32(R_CQ_MASK, cq - 1);
     ring.w32(R_SQ_ENTRIES, sq);
@@ -1413,6 +1512,8 @@ pub fn sys_io_uring_enter(
         (arg, None)
     };
     let submitted = if to_submit > 0 {
+        ring.submitter
+            .store(crate::task::current().tid, Ordering::Relaxed);
         ring.submit(to_submit)?
     } else {
         0
@@ -1431,6 +1532,10 @@ pub fn sys_io_uring_enter(
         }
     });
     let want = min_complete.min(ring.cq_entries);
+    // Its own wait runs the work (Linux io_cqring_wait checks only real
+    // signals).
+    let me = crate::task::current();
+    let was = me.in_uring.swap(true, Ordering::Relaxed);
     let r = sfs::with_sigmask(sigmask, || {
         loop {
             let deadline = match (user_deadline, ring.next_deadline()) {
@@ -1462,6 +1567,7 @@ pub fn sys_io_uring_enter(
             }
         }
     });
+    me.in_uring.store(was, Ordering::Relaxed);
     ring.commit();
     match r {
         Ok(_) => Ok(submitted as u64),

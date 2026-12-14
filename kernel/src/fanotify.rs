@@ -280,7 +280,7 @@ impl Node for Fanotify {
         match r {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(WaitError::Interrupted) => return Err(EINTR),
+            Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
             Err(WaitError::TimedOut) => return Err(EAGAIN),
         }
         let mut written = 0usize;
