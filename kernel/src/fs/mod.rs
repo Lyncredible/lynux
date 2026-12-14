@@ -281,6 +281,19 @@ pub trait Node: Send + Sync {
         let _ = (off, len);
         Ok(())
     }
+    /// The node a new mapping holds instead of this one (None: this one),
+    /// for files whose state depends on being mapped (rings freed or
+    /// replaceable only once every mapping is gone).
+    fn mmap_node(
+        &self,
+        off: u64,
+        len: u64,
+        prot: u32,
+        shared: bool,
+    ) -> KResult<Option<Arc<dyn Node>>> {
+        let _ = (off, len, prot, shared);
+        Ok(None)
+    }
     /// Physical frame holding page `idx` of the file (allocated if needed).
     fn get_page(&self, idx: u64) -> KResult<u64> {
         Err(ENODEV)
@@ -430,4 +443,47 @@ pub fn kdev(dev: u64) -> u64 {
     let major = (dev >> 8) & 0xfff | (dev >> 32) & !0xfff;
     let minor = dev & 0xff | (dev >> 12) & !0xff;
     major << 20 | minor
+}
+
+/// A mapping of fixed frames (a ring buffer): it holds a reference to
+/// each, and its owner sees it mapped while it is alive (VMAs, including
+/// split and forked ones, hold it).
+pub struct MappedPages {
+    pages: Vec<u64>,
+    st: Stat,
+}
+
+impl MappedPages {
+    pub fn new(pages: &[u64], st: Stat) -> Arc<MappedPages> {
+        for &p in pages {
+            crate::mm::frame::incref(p);
+        }
+        Arc::new(MappedPages {
+            pages: pages.to_vec(),
+            st,
+        })
+    }
+}
+
+impl Drop for MappedPages {
+    fn drop(&mut self) {
+        for &p in &self.pages {
+            crate::mm::frame::decref(p);
+        }
+    }
+}
+
+impl Node for MappedPages {
+    fn stat(&self) -> Stat {
+        self.st
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn get_page(&self, idx: u64) -> KResult<u64> {
+        self.pages.get(idx as usize).copied().ok_or(EINVAL)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }
