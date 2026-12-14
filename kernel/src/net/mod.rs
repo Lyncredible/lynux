@@ -7,6 +7,7 @@ pub mod filter;
 pub mod icmp;
 pub mod iface;
 pub mod netlink;
+pub mod packet;
 pub mod procnet;
 pub mod socket;
 pub mod unix;
@@ -182,9 +183,10 @@ impl NetNs {
     fn new(
         id: u64,
         owner: alloc::sync::Arc<crate::userns::UserNs>,
-        dev: virtio::VirtioNet,
+        mut dev: virtio::VirtioNet,
         links: Vec<Link>,
     ) -> alloc::sync::Arc<NetNs> {
+        dev.tx.ns_id = id;
         let stats = dev.tx.stats.clone();
         let n = alloc::sync::Arc::new(NetNs {
             id,
