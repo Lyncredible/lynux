@@ -194,7 +194,7 @@ impl<'a> Packet<'a> {
         }
     }
 
-    fn load(&self, off: i32, size: usize) -> Option<u32> {
+    pub(crate) fn load(&self, off: i32, size: usize) -> Option<u32> {
         let (buf, o) = if off >= 0 {
             (self.data, off as usize)
         } else if off >= SKF_NET_OFF {
@@ -364,12 +364,30 @@ fn run(prog: &[Insn], p: &Packet) -> u32 {
 #[derive(Default)]
 pub struct SockFilter {
     prog: SpinLock<Option<Arc<Vec<Insn>>>>,
+    /// An eBPF socket filter (SO_ATTACH_BPF), instead of `prog`.
+    ebpf: SpinLock<Option<Arc<crate::bpf::prog::Prog>>>,
     locked: AtomicBool,
 }
 
 impl SockFilter {
     /// The length to keep of `p` (at least `cap`), or None to drop it.
     pub fn accept(&self, p: &Packet, cap: usize) -> Option<usize> {
+        if let Some(e) = self.ebpf.lock().clone() {
+            let pkt = Packet {
+                data: p.data,
+                net: p.net,
+                protocol: p.protocol,
+                dev: p.dev,
+            };
+            let ifindex = p.dev.map_or(0, |d| d.0);
+            // No socket in the packet's context: the overflow uid.
+            let mut ctx = crate::bpf::interp::SkbRun::new(pkt, 0, ifindex, 0, 65534);
+            let k = e.run(&mut ctx) as u32 as usize;
+            if k == 0 {
+                return None;
+            }
+            return Some(k.max(cap).min(p.data.len()));
+        }
         let Some(prog) = self.prog.lock().clone() else {
             return Some(p.data.len());
         };
@@ -382,7 +400,7 @@ impl SockFilter {
 
     /// Whether a filter is attached.
     pub fn active(&self) -> bool {
-        self.prog.lock().is_some()
+        self.prog.lock().is_some() || self.ebpf.lock().is_some()
     }
 
     /// The SOL_SOCKET filter options, or None for other options.
@@ -434,6 +452,7 @@ impl SockFilter {
                 check(&prog)?;
                 if name == SO_ATTACH_FILTER {
                     *self.prog.lock() = Some(Arc::new(prog));
+                    *self.ebpf.lock() = None;
                 }
                 // Reuseport groups (one socket per port here): accepted.
                 Ok(())
@@ -446,14 +465,23 @@ impl SockFilter {
                 if self.locked.load(Ordering::SeqCst) {
                     return Err(EPERM);
                 }
-                crate::syscall::fs::file(iv)?;
-                Err(EINVAL)
+                let p = crate::bpf::prog::prog_of(iv)?;
+                if p.ty != crate::bpf::prog::SOCKET_FILTER {
+                    return Err(EINVAL);
+                }
+                if name == SO_ATTACH_BPF {
+                    *self.ebpf.lock() = Some(p);
+                    *self.prog.lock() = None;
+                }
+                Ok(())
             }
             SO_DETACH_FILTER => {
                 if self.locked.load(Ordering::SeqCst) {
                     return Err(EPERM);
                 }
-                self.prog.lock().take().map(|_| ()).ok_or(ENOENT)
+                let classic = self.prog.lock().take().is_some();
+                let ebpf = self.ebpf.lock().take().is_some();
+                if classic || ebpf { Ok(()) } else { Err(ENOENT) }
             }
             SO_DETACH_REUSEPORT_BPF => Err(ENOENT),
             _ => {
@@ -472,6 +500,10 @@ impl SockFilter {
     pub fn getsockopt(&self, name: i32, len: u32) -> Option<KResult<(Vec<u8>, u32)>> {
         match name {
             SO_ATTACH_FILTER => {
+                // An eBPF program has no classic form to dump.
+                if self.ebpf.lock().is_some() {
+                    return Some(Err(EACCES));
+                }
                 let p = self.prog.lock().clone();
                 let Some(p) = p else {
                     return Some(Ok((Vec::new(), 0)));

@@ -11,7 +11,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub const HASH: u32 = 1;
 pub const ARRAY: u32 = 2;
@@ -64,6 +64,25 @@ pub struct Map {
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Programs running now: values they may point at aren't freed until
+/// none is (Linux: RCU).
+pub static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static GRAVE: SpinLock<Vec<Vec<u8>>> = SpinLock::new(Vec::new());
+
+fn retire(v: Vec<u8>) {
+    if RUNNING.load(Ordering::SeqCst) > 0 {
+        GRAVE.lock().push(v);
+    }
+}
+
+/// A program run ended: free what was retired meanwhile, if none runs.
+pub fn run_done() {
+    if RUNNING.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let g = core::mem::take(&mut *GRAVE.lock());
+        drop(g);
+    }
+}
 static MAPS: SpinLock<BTreeMap<u32, Weak<Map>>> = SpinLock::new(BTreeMap::new());
 
 impl Drop for Map {
@@ -159,7 +178,13 @@ impl Map {
                 if !present && h.len() >= self.max_entries as usize {
                     return Err(E2BIG);
                 }
-                h.insert(key.to_vec(), val.to_vec());
+                // In place: programs may hold pointers to the value.
+                match h.get_mut(key) {
+                    Some(v) => v.copy_from_slice(val),
+                    None => {
+                        h.insert(key.to_vec(), val.to_vec());
+                    }
+                }
                 Ok(())
             }
             Data::Queue(q) => {
@@ -181,14 +206,19 @@ impl Map {
 
     pub fn delete(&self, key: &[u8]) -> KResult<()> {
         match &mut *self.data.lock() {
-            Data::Hash(h) => h.remove(key).map(|_| ()).ok_or(ENOENT),
+            Data::Hash(h) => h.remove(key).map(retire).ok_or(ENOENT),
             _ => Err(EINVAL),
         }
     }
 
     pub fn pop(&self, key: &[u8]) -> KResult<Vec<u8>> {
         match &mut *self.data.lock() {
-            Data::Hash(h) => h.remove(key).ok_or(ENOENT),
+            Data::Hash(h) => {
+                let v = h.remove(key).ok_or(ENOENT)?;
+                let out = v.clone();
+                retire(v);
+                Ok(out)
+            }
             Data::Queue(q) => {
                 let v = if self.ty == QUEUE {
                     q.pop_front()
@@ -229,6 +259,49 @@ impl Map {
                 next.map(|(k, _)| k.clone()).ok_or(ENOENT)
             }
             Data::Queue(_) => Err(EINVAL),
+        }
+    }
+
+    /// Where an array map's values start (contiguous).
+    pub fn array_base(&self) -> Option<*mut u8> {
+        match &*self.data.lock() {
+            Data::Array(p) => Some(crate::phys_to_virt(p[0])),
+            _ => None,
+        }
+    }
+
+    /// bpf_map_lookup_elem from a program: the value's address, or 0.
+    pub fn prog_lookup(&self, key: &[u8]) -> u64 {
+        match &*self.data.lock() {
+            Data::Array(p) => {
+                let i = self.index(key);
+                if i >= self.max_entries {
+                    return 0;
+                }
+                crate::phys_to_virt(p[0]) as u64 + i as u64 * self.stride() as u64
+            }
+            Data::Hash(h) => h.get(key).map_or(0, |v| v.as_ptr() as u64),
+            Data::Queue(_) => 0,
+        }
+    }
+
+    /// bpf_map_delete_elem from a program.
+    pub fn prog_delete(&self, key: &[u8]) -> i64 {
+        match self.delete(key) {
+            Ok(()) => 0,
+            Err(e) => -(e.0 as i64),
+        }
+    }
+
+    /// bpf_map_peek_elem / bpf_map_pop_elem into `out`.
+    pub fn prog_take(&self, out: &mut [u8], pop: bool) -> i64 {
+        let r = if pop { self.pop(&[]) } else { self.lookup(&[]) };
+        match r {
+            Ok(v) => {
+                out.copy_from_slice(&v);
+                0
+            }
+            Err(e) => -(e.0 as i64),
         }
     }
 
@@ -367,7 +440,7 @@ fn mode_of(flags: u32) -> u32 {
 }
 
 /// bpf_obj_name_cpy: letters, digits, '_' and '.', NUL-terminated.
-fn name_ok(n: &[u8]) -> bool {
+pub fn name_ok(n: &[u8]) -> bool {
     let Some(end) = n.iter().position(|&c| c == 0) else {
         return false;
     };
@@ -410,20 +483,11 @@ pub fn create(a: &Attr) -> KResult<u64> {
             if total > 1 << 30 {
                 return Err(ENOMEM);
             }
-            let n = total.div_ceil(PAGE as u64);
-            let mut pages = Vec::new();
-            for _ in 0..n {
-                match frame::alloc() {
-                    Some(p) => pages.push(p),
-                    None => {
-                        for p in pages {
-                            frame::decref(p);
-                        }
-                        return Err(ENOMEM);
-                    }
-                }
-            }
-            Data::Array(pages)
+            // Contiguous, so programs can index values directly.
+            let n = total.div_ceil(PAGE as u64) as usize;
+            let base = frame::alloc_contig(n, PAGE).ok_or(ENOMEM)?;
+            unsafe { core::ptr::write_bytes(crate::phys_to_virt(base), 0, n * PAGE) };
+            Data::Array((0..n as u64).map(|i| base + i * PAGE as u64).collect())
         }
         HASH => {
             if ks == 0 || vs == 0 {

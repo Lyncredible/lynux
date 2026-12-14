@@ -1,7 +1,12 @@
 //! bpf(2): maps (array, hash, queue, stack) with Linux's validation,
 //! element semantics, iteration, freezing, object info, IDs, fdinfo and
 //! mmap of array maps. Root only: unprivileged_bpf_disabled defaults to 2.
+pub mod insn;
+pub mod interp;
 pub mod map;
+pub mod prog;
+mod sha256;
+pub mod verifier;
 
 use crate::errno::*;
 use crate::syscall::fs as sfs;
@@ -19,6 +24,10 @@ const BPF_MAP_LOOKUP_ELEM: u32 = 1;
 const BPF_MAP_UPDATE_ELEM: u32 = 2;
 const BPF_MAP_DELETE_ELEM: u32 = 3;
 const BPF_MAP_GET_NEXT_KEY: u32 = 4;
+const BPF_PROG_LOAD: u32 = 5;
+const BPF_PROG_TEST_RUN: u32 = 10;
+const BPF_PROG_GET_NEXT_ID: u32 = 11;
+const BPF_PROG_GET_FD_BY_ID: u32 = 13;
 const BPF_MAP_GET_NEXT_ID: u32 = 12;
 const BPF_MAP_GET_FD_BY_ID: u32 = 14;
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
@@ -66,6 +75,10 @@ impl Attr {
     }
 }
 
+pub fn tail_zero_pub(addr: u64, known: usize, size: usize) -> KResult<()> {
+    tail_zero(addr, known, size)
+}
+
 /// bpf_check_uarg_tail_zero: bytes the kernel doesn't know must be zero.
 fn tail_zero(addr: u64, known: usize, size: usize) -> KResult<()> {
     if size > PAGE {
@@ -98,6 +111,10 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> KResult<u64> {
         BPF_MAP_LOOKUP_AND_DELETE_ELEM => map::lookup_and_delete(&a),
         BPF_MAP_FREEZE => map::freeze(&a),
         BPF_MAP_GET_NEXT_ID => map::next_id(&a, uattr),
+        BPF_PROG_LOAD => prog::load(&a, uattr),
+        BPF_PROG_TEST_RUN => prog::test_run(&a, uattr),
+        BPF_PROG_GET_NEXT_ID => prog::next_id(&a, uattr),
+        BPF_PROG_GET_FD_BY_ID => prog::fd_by_id(&a),
         BPF_MAP_GET_FD_BY_ID => map::fd_by_id(&a),
         BPF_OBJ_GET_INFO_BY_FD => obj_info(&a, uattr),
         _ => Err(EINVAL),
@@ -112,9 +129,12 @@ fn obj_info(a: &Attr, uattr: u64) -> KResult<u64> {
     let len = a.u32(4) as usize;
     let ptr = a.u64(8);
     let f = sfs::file(fd)?;
-    let info = match f.node.as_any().downcast_ref::<map::MapNode>() {
-        Some(n) => n.map.info(),
-        None => return Err(EINVAL),
+    let info = if let Some(n) = f.node.as_any().downcast_ref::<map::MapNode>() {
+        n.map.info().to_vec()
+    } else if let Some(n) = f.node.as_any().downcast_ref::<prog::ProgNode>() {
+        prog::obj_info(&n.prog, len, ptr)?
+    } else {
+        return Err(EINVAL);
     };
     tail_zero(ptr, info.len(), len)?;
     let n = len.min(info.len());
