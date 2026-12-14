@@ -55,7 +55,7 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
                 (SOCK_DGRAM, 0 | 17) => InetSocket::new(false, v6),
                 (SOCK_DGRAM, 1) if !v6 => crate::net::icmp::IcmpSocket::new(false),
                 (SOCK_DGRAM, 58) if v6 => crate::net::icmp::IcmpSocket::new(true),
-                (3, _) => return Err(EPERM), // raw: no CAP_NET_RAW sockets
+                (3, _) => crate::net::raw::RawSocket::new(v6, proto)?,
                 _ => return Err(EPROTONOSUPPORT),
             }
         }

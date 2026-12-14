@@ -1,0 +1,582 @@
+//! Raw IP sockets (raw(7)): socket(AF_INET[6], SOCK_RAW, protocol), with
+//! CAP_NET_RAW. Every received packet of the protocol is copied to the
+//! socket (to its bound address, from its connected peer): IPv4 with the
+//! IP header, IPv6 without. Sending builds the IP header, unless
+//! IP_HDRINCL (IPv4; implied by IPPROTO_RAW) has the caller supply it.
+//! ICMP_FILTER, ICMP6_FILTER and IPV6_CHECKSUM as Linux.
+use super::filter::{Packet, SockFilter};
+use super::icmp::{checksum, parse_ip};
+use super::socket::{
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, deadline, int_opt,
+    timeval_ns,
+};
+use super::{NET_WQ, NetNs};
+use crate::errno::*;
+use crate::fs::*;
+use crate::sync::SpinLock;
+use crate::task::wait::{WaitError, wait_event};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::net::{Ipv4Addr, Ipv6Addr};
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::raw;
+use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
+
+const IPPROTO_ICMP: u8 = 1;
+const IPPROTO_ICMPV6: u8 = 58;
+const IPPROTO_RAW: u8 = 255;
+const SOL_IP: i32 = 0;
+const SOL_IPV6: i32 = 41;
+const SOL_RAW: i32 = 255;
+const SOL_ICMPV6: i32 = 58;
+const IP_HDRINCL: i32 = 3;
+const IP_TTL: i32 = 2;
+const IPV6_CHECKSUM: i32 = 7;
+const ICMP_FILTER: i32 = 1;
+const ICMP6_FILTER: i32 = 1;
+const TTL: u8 = 64;
+const RCVBUF: usize = 212992;
+
+#[derive(Default)]
+struct St {
+    rx: Option<SocketHandle>,
+    /// For sending packets of other protocols (IP_HDRINCL, IPPROTO_RAW).
+    tx: Option<SocketHandle>,
+    bound: Option<IpAddress>,
+    remote: Option<IpAddress>,
+    hdrincl: bool,
+    ttl: u8,
+    icmp_filter: u32,
+    icmp6_filter: [u32; 8],
+    /// IPV6_CHECKSUM offset, or -1.
+    csum_off: i32,
+    rcvtimeo: u64,
+}
+
+pub struct RawSocket {
+    v6: bool,
+    proto: u8,
+    ns: Arc<NetNs>,
+    ino: u64,
+    st: SpinLock<St>,
+    /// Packets taken from the stack that passed the socket's checks:
+    /// (data as read, source).
+    pending: SpinLock<VecDeque<(Vec<u8>, IpAddress)>>,
+    filter: SockFilter,
+}
+
+fn smol_proto(p: u8) -> IpProtocol {
+    IpProtocol::from(p)
+}
+
+impl RawSocket {
+    pub fn new(v6: bool, proto: u32) -> KResult<Arc<RawSocket>> {
+        let ns = super::current();
+        if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_RAW) {
+            return Err(EPERM);
+        }
+        if proto == 0 || proto > 255 {
+            return Err(EPROTONOSUPPORT);
+        }
+        let proto = proto as u8;
+        let s = Arc::new(RawSocket {
+            v6,
+            proto,
+            ns,
+            ino: crate::fs::procfs_ino(),
+            st: SpinLock::new(St {
+                hdrincl: proto == IPPROTO_RAW,
+                ttl: TTL,
+                csum_off: if v6 && proto == IPPROTO_ICMPV6 { 2 } else { -1 },
+                ..Default::default()
+            }),
+            pending: SpinLock::new(VecDeque::new()),
+            filter: SockFilter::default(),
+        });
+        // Receiving starts now.
+        s.rx(&mut s.st.lock());
+        Ok(s)
+    }
+
+    fn version(&self) -> IpVersion {
+        if self.v6 {
+            IpVersion::Ipv6
+        } else {
+            IpVersion::Ipv4
+        }
+    }
+
+    fn any(&self) -> IpAddress {
+        if self.v6 {
+            IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED)
+        }
+    }
+
+    fn ip_of(&self, a: &SockAddr) -> KResult<IpAddress> {
+        match (self.v6, a) {
+            (false, SockAddr::Inet(ip, _)) => Ok(IpAddress::Ipv4(*ip)),
+            (true, SockAddr::Inet6(ip, _, _)) => Ok(IpAddress::Ipv6(*ip)),
+            _ => Err(EAFNOSUPPORT),
+        }
+    }
+
+    fn new_handle(&self, proto: Option<IpProtocol>, rx: usize) -> SocketHandle {
+        self.ns.with(|s| {
+            let rxb = raw::PacketBuffer::new(
+                vec![raw::PacketMetadata::EMPTY; rx.max(1)],
+                vec![0u8; rx * 2048 + 1],
+            );
+            let txb =
+                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 128 * 1024]);
+            s.sockets
+                .add(raw::Socket::new(Some(self.version()), proto, rxb, txb))
+        })
+    }
+
+    /// The receiving handle (IPPROTO_RAW receives nothing: none).
+    fn rx(&self, st: &mut St) -> Option<SocketHandle> {
+        if self.proto == IPPROTO_RAW {
+            return None;
+        }
+        if st.rx.is_none() {
+            st.rx = Some(self.new_handle(Some(smol_proto(self.proto)), 64));
+        }
+        st.rx
+    }
+
+    /// A handle that sends packets of protocol `p`.
+    fn tx(&self, st: &mut St, p: u8) -> SocketHandle {
+        if p == self.proto
+            && let Some(h) = self.rx(st)
+        {
+            return h;
+        }
+        if st.tx.is_none() {
+            // Any protocol; what it receives is never read (one slot).
+            st.tx = Some(self.new_handle(None, 0));
+        }
+        st.tx.unwrap()
+    }
+
+    /// Move received packets that pass the socket's checks to `pending`.
+    fn pull(&self) {
+        let (h, bound, remote, icmpf, icmp6f) = {
+            let mut st = self.st.lock();
+            let Some(h) = self.rx(&mut st) else { return };
+            (h, st.bound, st.remote, st.icmp_filter, st.icmp6_filter)
+        };
+        let mut got = Vec::new();
+        self.ns.with(|s| {
+            let u = s.sockets.get_mut::<raw::Socket>(h);
+            while let Ok(b) = u.recv() {
+                got.push(b.to_vec());
+            }
+        });
+        if got.is_empty() {
+            return;
+        }
+        let mut q = self.pending.lock();
+        let mut bytes: usize = q.iter().map(|(d, _)| d.len()).sum();
+        for b in got {
+            let Some((src, dst, _, payload)) = parse_ip(&b) else {
+                continue;
+            };
+            if bound.is_some_and(|a| a != dst) || remote.is_some_and(|a| a != src) {
+                continue;
+            }
+            let t = payload.first().copied().unwrap_or(0);
+            if !self.v6 && self.proto == IPPROTO_ICMP && t < 32 && icmpf & (1 << t) != 0 {
+                continue;
+            }
+            if self.v6
+                && self.proto == IPPROTO_ICMPV6
+                && icmp6f[t as usize / 32] & (1 << (t % 32)) != 0
+            {
+                continue;
+            }
+            // IPv4 sockets read the IP header too.
+            let data = if self.v6 { payload } else { &b[..] };
+            let p = Packet {
+                data,
+                net: &b,
+                protocol: if self.v6 { 0x86dd } else { 0x0800 },
+                dev: Some(super::filter::dev_for(src)),
+            };
+            let Some(k) = self.filter.accept(&p, 1) else {
+                continue;
+            };
+            if bytes + k > RCVBUF {
+                continue;
+            }
+            bytes += k;
+            q.push_back((data[..k].to_vec(), src));
+        }
+    }
+
+    /// The source address for packets to `dest`: the bound address, else
+    /// the route's.
+    fn source(&self, bound: Option<IpAddress>, dest: IpAddress) -> KResult<IpAddress> {
+        if let Some(a) = bound {
+            return Ok(a);
+        }
+        let links = self.ns.links.lock().clone();
+        super::netlink::lookup_route(&self.ns, &links, dest)
+            .and_then(|r| r.src)
+            .ok_or(ENETUNREACH)
+    }
+
+    /// The packet to send for `buf` to `dest`.
+    fn build(&self, st: &St, buf: &[u8], dest: IpAddress) -> KResult<Vec<u8>> {
+        if self.v6 {
+            let (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) = (self.source(st.bound, dest)?, dest)
+            else {
+                return Err(EAFNOSUPPORT);
+            };
+            if buf.len() > 65535 {
+                return Err(EMSGSIZE);
+            }
+            let mut body = buf.to_vec();
+            if st.csum_off >= 0 {
+                let o = st.csum_off as usize;
+                if o + 2 > body.len() {
+                    return Err(EINVAL);
+                }
+                body[o..o + 2].fill(0);
+                let len = (body.len() as u32).to_be_bytes();
+                let c = checksum(&[
+                    &s.octets(),
+                    &d.octets(),
+                    &len,
+                    &[0, 0, 0, self.proto],
+                    &body,
+                ]);
+                body[o..o + 2].copy_from_slice(&c.to_be_bytes());
+            }
+            let mut p = Vec::with_capacity(40 + body.len());
+            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            p.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            p.extend_from_slice(&[self.proto, st.ttl]);
+            p.extend_from_slice(&s.octets());
+            p.extend_from_slice(&d.octets());
+            p.extend_from_slice(&body);
+            return Ok(p);
+        }
+        if st.hdrincl {
+            // The caller's header; the kernel fills in the total length,
+            // the source if 0, the identification if 0 and the checksum.
+            if buf.len() > 65535 {
+                return Err(EMSGSIZE);
+            }
+            let ihl = buf.first().map_or(0, |b| (b & 15) as usize * 4);
+            if buf.len() < 20 || ihl < 20 || buf.len() < ihl {
+                return Err(EINVAL);
+            }
+            let mut p = buf.to_vec();
+            let tot = (p.len() as u16).to_be_bytes();
+            p[2..4].copy_from_slice(&tot);
+            if p[12..16] == [0; 4]
+                && let IpAddress::Ipv4(s) = self.source(st.bound, dest)?
+            {
+                p[12..16].copy_from_slice(&s.octets());
+            }
+            if p[4..6] == [0, 0] {
+                let id = crate::dev::random_u64() as u16;
+                p[4..6].copy_from_slice(&id.to_be_bytes());
+            }
+            p[10..12].fill(0);
+            let c = checksum(&[&p[..ihl]]);
+            p[10..12].copy_from_slice(&c.to_be_bytes());
+            return Ok(p);
+        }
+        if buf.len() + 20 > 65535 {
+            return Err(EMSGSIZE);
+        }
+        let (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) = (self.source(st.bound, dest)?, dest) else {
+            return Err(EAFNOSUPPORT);
+        };
+        let mut p = Vec::with_capacity(20 + buf.len());
+        p.extend_from_slice(&[0x45, 0]);
+        p.extend_from_slice(&((20 + buf.len()) as u16).to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0x40, 0, st.ttl, self.proto, 0, 0]);
+        p.extend_from_slice(&s.octets());
+        p.extend_from_slice(&d.octets());
+        let c = checksum(&[&p]);
+        p[10..12].copy_from_slice(&c.to_be_bytes());
+        p.extend_from_slice(buf);
+        Ok(p)
+    }
+}
+
+impl Drop for RawSocket {
+    fn drop(&mut self) {
+        let st = self.st.get_mut();
+        let hs: Vec<SocketHandle> = st.rx.iter().chain(st.tx.iter()).copied().collect();
+        if !hs.is_empty() {
+            self.ns.with(|s| {
+                for h in hs {
+                    s.sockets.remove(h);
+                }
+            });
+        }
+    }
+}
+
+impl SocketOps for RawSocket {
+    fn netns(&self) -> Arc<NetNs> {
+        self.ns.clone()
+    }
+    fn bind(&self, addr: SockAddr) -> KResult<()> {
+        let ip = self.ip_of(&addr)?;
+        if !ip.is_unspecified() && !self.ns.is_local(ip) {
+            return Err(EADDRNOTAVAIL);
+        }
+        let mut st = self.st.lock();
+        self.rx(&mut st);
+        st.bound = (!ip.is_unspecified()).then_some(ip);
+        Ok(())
+    }
+    fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
+        if let SockAddr::Unspec = addr {
+            self.st.lock().remote = None;
+            return Ok(());
+        }
+        let ip = self.ip_of(&addr)?;
+        let mut st = self.st.lock();
+        self.rx(&mut st);
+        st.remote = Some(ip);
+        Ok(())
+    }
+    fn listen(&self, _b: usize) -> KResult<()> {
+        Err(EOPNOTSUPP)
+    }
+    fn accept(&self, _nb: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
+        Err(EOPNOTSUPP)
+    }
+    fn sendto(&self, buf: &[u8], _f: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
+        let dest = match &to {
+            Some(a) => self.ip_of(a)?,
+            None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
+        };
+        let dest = if dest.is_unspecified() {
+            match dest {
+                IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Addr::LOCALHOST),
+            }
+        } else {
+            dest
+        };
+        if !self.ns.routable(dest) {
+            return Err(ENETUNREACH);
+        }
+        let (pkt, h) = {
+            let mut st = self.st.lock();
+            let pkt = self.build(&st, buf, dest)?;
+            let p = if self.v6 { pkt[6] } else { pkt[9] };
+            (pkt, self.tx(&mut st, p))
+        };
+        let r = wait_event(&[&NET_WQ], None, true, || {
+            self.ns.with(|s| {
+                let u = s.sockets.get_mut::<raw::Socket>(h);
+                match u.send_slice(&pkt) {
+                    Ok(()) => Some(Ok(buf.len())),
+                    Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
+                    Err(raw::SendError::BufferFull) => None,
+                }
+            })
+        });
+        match r {
+            Ok(r) => r,
+            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
+            Err(WaitError::TimedOut) => Err(EAGAIN),
+        }
+    }
+    fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
+        let nb = nb || flags & MSG_DONTWAIT != 0;
+        let timeo = self.st.lock().rcvtimeo;
+        let peek = flags & MSG_PEEK != 0;
+        let r = wait_event(&[&NET_WQ], deadline(timeo), true, || {
+            self.pull();
+            let mut q = self.pending.lock();
+            let p = if peek {
+                q.front().cloned()
+            } else {
+                q.pop_front()
+            };
+            match p {
+                Some(p) => Some(Ok(p)),
+                None if nb => Some(Err(EAGAIN)),
+                None => None,
+            }
+        });
+        let (pkt, from) = match r {
+            Ok(r) => r?,
+            Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
+            Err(WaitError::TimedOut) => return Err(EAGAIN),
+        };
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
+        let mf = if pkt.len() > buf.len() { MSG_TRUNC } else { 0 };
+        let ret = if flags & MSG_TRUNC != 0 { pkt.len() } else { n };
+        let addr = match from {
+            IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
+            IpAddress::Ipv6(a) => SockAddr::Inet6(a, 0, 0),
+        };
+        Ok((ret, addr, mf))
+    }
+    fn sendmsg(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nb: bool,
+        anc: Ancillary,
+    ) -> KResult<usize> {
+        if !anc.fds.is_empty() {
+            return Err(EINVAL);
+        }
+        self.sendto(buf, flags, to, nb)
+    }
+    fn shutdown(&self, _how: u32) -> KResult<()> {
+        Err(ENOTCONN)
+    }
+    fn sockname(&self) -> KResult<SockAddr> {
+        let st = self.st.lock();
+        let port = self.proto as u16;
+        Ok(match st.bound.unwrap_or_else(|| self.any()) {
+            IpAddress::Ipv4(a) => SockAddr::Inet(a, port),
+            IpAddress::Ipv6(a) => SockAddr::Inet6(a, port, 0),
+        })
+    }
+    fn peername(&self) -> KResult<SockAddr> {
+        match self.st.lock().remote.ok_or(ENOTCONN)? {
+            IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, 0)),
+            IpAddress::Ipv6(a) => Ok(SockAddr::Inet6(a, 0, 0)),
+        }
+    }
+    fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        let iv = v
+            .get(..4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+        let mut st = self.st.lock();
+        match (level, name) {
+            (1, 20) => st.rcvtimeo = timeval_ns(v),
+            (SOL_IP, IP_HDRINCL) if !self.v6 => {
+                if self.proto != IPPROTO_RAW {
+                    st.hdrincl = iv.ok_or(EINVAL)? != 0;
+                }
+            }
+            (SOL_IP, IP_TTL) if !self.v6 => {
+                let t = iv.ok_or(EINVAL)?;
+                st.ttl = match t {
+                    -1 => TTL,
+                    1..=255 => t as u8,
+                    _ => return Err(EINVAL),
+                };
+            }
+            (SOL_RAW, ICMP_FILTER) if !self.v6 => {
+                if self.proto != IPPROTO_ICMP {
+                    return Err(EOPNOTSUPP);
+                }
+                st.icmp_filter = iv.ok_or(EINVAL)? as u32;
+            }
+            (SOL_ICMPV6, ICMP6_FILTER) if self.v6 => {
+                if self.proto != IPPROTO_ICMPV6 {
+                    return Err(EOPNOTSUPP);
+                }
+                if v.len() < 32 {
+                    return Err(EINVAL);
+                }
+                for (k, w) in st.icmp6_filter.iter_mut().enumerate() {
+                    *w = u32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap());
+                }
+            }
+            (SOL_IPV6, IPV6_CHECKSUM) if self.v6 => {
+                if self.proto == IPPROTO_ICMPV6 {
+                    return Err(EINVAL);
+                }
+                let o = iv.ok_or(EINVAL)?;
+                if o > 0 && o & 1 != 0 {
+                    return Err(EINVAL);
+                }
+                st.csum_off = if o < 0 { -1 } else { o };
+            }
+            (1, _) | (SOL_IP, _) | (SOL_IPV6, _) => {}
+            _ => return Err(ENOPROTOOPT),
+        }
+        Ok(())
+    }
+    fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        let st = self.st.lock();
+        Ok(match (level, name) {
+            (1, 3) => int_opt(3), // SO_TYPE: SOCK_RAW
+            (1, 4) => int_opt(0),
+            (1, 7) | (1, 8) => int_opt(RCVBUF as i32),
+            (1, 38) => int_opt(self.proto as i32), // SO_PROTOCOL
+            (1, 39) => int_opt(if self.v6 { 10 } else { 2 }),
+            (SOL_IP, IP_HDRINCL) if !self.v6 => int_opt(st.hdrincl as i32),
+            (SOL_IP, IP_TTL) if !self.v6 => int_opt(st.ttl as i32),
+            (SOL_RAW, ICMP_FILTER) if !self.v6 => {
+                if self.proto != IPPROTO_ICMP {
+                    return Err(EOPNOTSUPP);
+                }
+                st.icmp_filter.to_le_bytes().to_vec()
+            }
+            (SOL_ICMPV6, ICMP6_FILTER) if self.v6 => {
+                if self.proto != IPPROTO_ICMPV6 {
+                    return Err(EOPNOTSUPP);
+                }
+                st.icmp6_filter
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect()
+            }
+            (SOL_IPV6, IPV6_CHECKSUM) if self.v6 => int_opt(st.csum_off),
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+    fn filter(&self) -> Option<&SockFilter> {
+        Some(&self.filter)
+    }
+}
+
+impl Node for RawSocket {
+    fn stat(&self) -> Stat {
+        Stat {
+            dev: 8,
+            ino: self.ino,
+            mode: S_IFSOCK | 0o777,
+            nlink: 1,
+            ..Default::default()
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.recvfrom(buf, 0, nb).map(|r| r.0)
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        self.sendto(buf, 0, None, nb)
+    }
+    fn poll(&self) -> u16 {
+        self.pull();
+        let mut ev = POLLOUT;
+        if !self.pending.lock().is_empty() {
+            ev |= POLLIN;
+        }
+        ev
+    }
+    fn as_socket(&self) -> Option<&dyn SocketOps> {
+        Some(self)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}

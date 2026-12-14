@@ -15,6 +15,7 @@ Was: SO_ATTACH_FILTER and friends were accepted and ignored.
   still reports the send), UDP (UDP header and payload, cap 8, IP header
   at SKF_NET_OFF), ping sockets (ICMP message), netlink (each datagram).
   Unix streams are not filtered, as Linux.
-- [ ] TCP segments; SO_ATTACH_BPF (no bpf(2): EBADF/EINVAL);
-  reuseport groups.
-- Test: `sockfilter` (Linux output).
+- [x] SO_ATTACH_BPF's checks: optlen 4, EPERM when locked, then the fd
+  (no bpf(2): EBADF/EINVAL).
+- [ ] TCP segments; eBPF programs; reuseport groups.
+- Tests: `sockfilter`, `filteropts` (Linux output).
