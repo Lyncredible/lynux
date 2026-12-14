@@ -71,7 +71,13 @@ pub fn sys_clock_gettime(id: i32, tp: u64) -> KResult<u64> {
 pub fn sys_clock_getres(id: i32, tp: u64) -> KResult<u64> {
     clock_ns(id)?;
     if tp != 0 {
-        put_ts(tp, 1)?;
+        // The _COARSE clocks tick (TICK_NSEC); the rest are high-resolution.
+        let res = if matches!(id, 5 | 6) {
+            1_000_000_000 / crate::arch::time::HZ
+        } else {
+            1
+        };
+        put_ts(tp, res)?;
     }
     Ok(0)
 }
@@ -142,6 +148,7 @@ pub fn sys_settimeofday(tv: u64, tz: u64) -> KResult<u64> {
     may_set_time()?;
     if let Some(z) = z {
         *SYS_TZ.lock() = z;
+        crate::arch::time::vvar_set_tz(z);
     }
     if let Some(t) = t {
         step_clock(valid_wall(t)?);

@@ -1029,6 +1029,19 @@ impl MmInner {
 
     /// Give the page at `addr` a frame of its own holding `data` (the
     /// vDSO image), whatever the mapping's protection.
+    /// Map frame `f` (a page the kernel keeps, e.g. the vvar data page)
+    /// read-only at `addr`, inside a mapping.
+    pub fn map_frame(&mut self, addr: u64, f: u64) -> KResult<()> {
+        let v = self.find(addr).ok_or(EFAULT)?.clone();
+        frame::incref(f);
+        if !paging::map(self.root, page_down(addr), f, v.pte_flags(false)) {
+            frame::decref(f);
+            return Err(ENOMEM);
+        }
+        paging::invlpg(page_down(addr));
+        Ok(())
+    }
+
     pub fn install_page(&mut self, addr: u64, data: &[u8]) -> KResult<()> {
         let v = self.find(addr).ok_or(EFAULT)?.clone();
         if v.anon == 0 {

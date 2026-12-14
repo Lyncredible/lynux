@@ -662,7 +662,9 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
         n.time.freeze();
     }
     let left_ipc = !Arc::ptr_eq(&cur.ipc, &n.ipc);
+    let time = n.time.clone();
     *t.process.ns.lock() = n;
+    crate::vdso::sync_timens(&t.mm(), &time);
     if left_ipc {
         crate::ipc::leave(t.process.pid, &cur.ipc);
     }
