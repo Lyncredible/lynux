@@ -183,7 +183,7 @@ impl IcmpSocket {
 }
 
 /// An IP packet's (source, destination, hop limit, payload).
-fn parse_ip(b: &[u8]) -> Option<(IpAddress, IpAddress, u8, &[u8])> {
+pub(crate) fn parse_ip(b: &[u8]) -> Option<(IpAddress, IpAddress, u8, &[u8])> {
     match b.first()? >> 4 {
         4 => {
             let ihl = ((b[0] & 15) as usize) * 4;
@@ -232,7 +232,7 @@ pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
 
 /// An IP packet from `src` to `dst` carrying ICMP message `icmp` (its
 /// checksum filled in here).
-fn packet(src: IpAddress, dst: IpAddress, icmp: &mut [u8]) -> Vec<u8> {
+pub(crate) fn packet(src: IpAddress, dst: IpAddress, icmp: &mut [u8]) -> Vec<u8> {
     icmp[2..4].fill(0);
     let mut p = Vec::with_capacity(40 + icmp.len());
     match (src, dst) {
