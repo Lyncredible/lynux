@@ -358,7 +358,8 @@ pub fn load(
     m.install_page(vdso, &crate::vdso::image())?;
     m.map_frame(vvar, crate::vdso::vvar_frame())?;
     {
-        let t = crate::ns::current_time();
+        // The namespace execve is about to enter.
+        let t = crate::ns::current_time_children();
         let (mono, boot) = (
             t.monotonic.load(core::sync::atomic::Ordering::Relaxed),
             t.boottime.load(core::sync::atomic::Ordering::Relaxed),
