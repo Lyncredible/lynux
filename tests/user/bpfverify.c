@@ -80,19 +80,10 @@ static long run(int fd, unsigned *ret, unsigned size) {
     *ret = a.test.retval;
     return r;
 }
-static void loadonly(const char *what, int fd) {
-    printf("%s: load %s\n", what, fd >= 0 ? "ok" : strerrorname_np(errno));
-    if (fd >= 0)
-        close(fd);
-}
 static void check(const char *what, int fd) {
     if (fd < 0) {
         const char *e = strerrorname_np(errno);
-        char *l = log_buf + strlen(log_buf);
-        while (l > log_buf && l[-1] == '\n')
-            *--l = 0;
-        char *nl = strrchr(log_buf, '\n');
-        if (getenv("BPFLOG") && (strstr(what, "unbounded") || strstr(what, "wrong reg")))
+        if (getenv("BPFLOG"))
             printf("%s: load %s | %s\n", what, e, log_buf);
         else
             printf("%s: load %s\n", what, e);

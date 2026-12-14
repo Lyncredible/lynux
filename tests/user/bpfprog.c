@@ -339,16 +339,18 @@ int main(void) {
         printf("hash[26] %ld %x\n", lr, hv);
 
         // Object info and fdinfo.
-        struct bpf_prog_info pi;
-        memset(&pi, 0, sizeof pi);
+        // Room past this header's struct: the kernel reports its own size.
+        union { struct bpf_prog_info s; char pad[512]; } pi_u;
+        struct bpf_prog_info *pip = &pi_u.s;
+        memset(&pi_u, 0, sizeof pi_u);
         union bpf_attr ia = {0};
         ia.info.bpf_fd = cf;
-        ia.info.info_len = sizeof pi;
-        ia.info.info = (unsigned long)&pi;
+        ia.info.info_len = sizeof pi_u;
+        ia.info.info = (unsigned long)pip;
         long ir = bpf(BPF_OBJ_GET_INFO_BY_FD, &ia);
         printf("prog info %ld type %u id>0 %d name %s nr_map_ids %u xlated>0 %d tag %02x%02x%02x%02x%02x%02x%02x%02x\n",
-               ir, pi.type, pi.id > 0, pi.name, pi.nr_map_ids, pi.xlated_prog_len > 0, pi.tag[0], pi.tag[1],
-               pi.tag[2], pi.tag[3], pi.tag[4], pi.tag[5], pi.tag[6], pi.tag[7]);
+               ir, pip->type, pip->id > 0, pip->name, pip->nr_map_ids, pip->xlated_prog_len > 0, pip->tag[0], pip->tag[1],
+               pip->tag[2], pip->tag[3], pip->tag[4], pip->tag[5], pip->tag[6], pip->tag[7]);
         char p[64], b[1024];
         snprintf(p, sizeof p, "/proc/self/fdinfo/%d", cf);
         int f = open(p, O_RDONLY);
