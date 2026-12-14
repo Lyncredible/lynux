@@ -17,5 +17,14 @@ Was: socket(AF_INET[6], SOCK_RAW, ...) gave EPERM, even with CAP_NET_RAW.
   takes configured addresses).
 - [x] /proc/net/raw and raw6 (the first column is the protocol; Linux's
   is a per-boot hashed bucket).
-- [ ] IP options (IP_OPTIONS), IPV6_HDRINCL.
+- [x] MSG_OOB gives EOPNOTSUPP; IPPROTO_RAW sockets receive protocol
+  255; short ICMP6_FILTER values replace the first bytes; IPv6 sin6_port
+  names the protocol (EINVAL unless it's the socket's or the socket is
+  IPPROTO_RAW); IPV6_HDRINCL (IPPROTO_RAW: the caller's IPv6 header);
+  IP_HDRINCL and IPv6 header-included sends past the link MTU give
+  EMSGSIZE. Test `rawnits` (Linux output).
+- [x] SIOCSIFMTU, and netlink IFLA_MTU with the same limits (Linux
+  dev_set_mtu): loopback any non-negative value, Ethernet 68 to 65535.
+  Test `ifmtu` (lo; Linux output).
+- [ ] IP options (IP_OPTIONS); SO_RCVBUF/SO_SNDBUF are fixed.
 - Tests: `rawip`, `procraw` (Linux output).

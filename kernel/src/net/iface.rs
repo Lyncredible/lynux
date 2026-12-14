@@ -16,6 +16,7 @@ const SIOCGIFADDR: u32 = 0x8915;
 const SIOCGIFBRDADDR: u32 = 0x8919;
 const SIOCGIFNETMASK: u32 = 0x891b;
 const SIOCGIFMTU: u32 = 0x8921;
+const SIOCSIFMTU: u32 = 0x8922;
 const SIOCGIFHWADDR: u32 = 0x8927;
 const SIOCGIFINDEX: u32 = 0x8933;
 const SIOCETHTOOL: u32 = 0x8946;
@@ -34,6 +35,7 @@ pub fn is_ifreq(cmd: u32) -> bool {
             | SIOCGIFBRDADDR
             | SIOCGIFNETMASK
             | SIOCGIFMTU
+            | SIOCSIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
             | SIOCETHTOOL
@@ -106,6 +108,14 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
             sockaddr_in(u, v);
         }
         SIOCGIFMTU => u[..4].copy_from_slice(&l.mtu.to_le_bytes()),
+        SIOCSIFMTU => {
+            if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+                return Err(EPERM);
+            }
+            let mtu = i32::from_le_bytes(u[..4].try_into().unwrap());
+            ns.set_mtu(l.index, mtu as i64)?;
+            return Ok(0);
+        }
         SIOCGIFHWADDR => {
             let ty = if l.flags & super::IFF_LOOPBACK != 0 {
                 ARPHRD_LOOPBACK

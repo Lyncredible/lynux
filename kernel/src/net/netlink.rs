@@ -375,13 +375,7 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 return Err(EOPNOTSUPP); // renaming
             }
             if let Some(m) = find(&a, IFLA_MTU) {
-                let mtu = u32_at(m, 0);
-                if !(68..=65536).contains(&mtu) {
-                    return Err(EINVAL);
-                }
-                if let Some(x) = ns.links.lock().iter_mut().find(|x| x.index == l.index) {
-                    x.mtu = mtu;
-                }
+                ns.set_mtu(l.index, u32_at(m, 0) as i32 as i64)?;
             }
             let (flags, change) = (u32_at(b, 8), u32_at(b, 12));
             if flags != 0 || change != 0 {
