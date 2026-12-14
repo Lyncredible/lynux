@@ -60,6 +60,12 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
             }
         }
         crate::net::netlink::AF_NETLINK => crate::net::netlink::NetlinkSocket::new(kind, proto)?,
+        crate::net::packet::AF_PACKET => {
+            if !crate::net::is_up() {
+                return Err(EAFNOSUPPORT);
+            }
+            crate::net::packet::PacketSocket::new(kind, proto)?
+        }
         _ => return Err(EAFNOSUPPORT),
     };
     install(node, ty)

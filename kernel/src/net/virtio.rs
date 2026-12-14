@@ -153,6 +153,8 @@ pub struct TxQueue {
     /// IPv6 addresses on the stack.
     local6: Vec<[u8; 16]>,
     pub stats: Arc<super::Stats>,
+    /// The namespace it belongs to (packet socket taps).
+    pub ns_id: u64,
 }
 
 /// An IPv4 frame?
@@ -307,6 +309,7 @@ impl VirtioNet {
                 local: Vec::new(),
                 local6: Vec::new(),
                 stats: Arc::default(),
+                ns_id: 0,
             },
         }
     }
@@ -359,6 +362,7 @@ impl VirtioNet {
                     local: Vec::new(),
                     local6: Vec::new(),
                     stats: Arc::default(),
+                    ns_id: 0,
                 },
             })
         }
@@ -386,6 +390,7 @@ impl phy::TxToken for TxToken<'_> {
         }
         if t.is_loop(&frame) {
             count_loop(&t.stats, &frame);
+            super::packet::tap(t.ns_id, &frame, true, true, t.mac);
             t.looped.push_back(frame);
             return r;
         }
@@ -394,15 +399,28 @@ impl phy::TxToken for TxToken<'_> {
             t.looped.push_back(frame);
             return r;
         }
-        let Some(q) = t.q.as_mut() else {
-            return r; // loopback-only: nowhere else to go
+        if t.q.is_some() {
+            super::packet::tap(t.ns_id, &frame, false, true, t.mac);
+        }
+        t.wire(&frame);
+        r
+    }
+}
+
+impl TxQueue {
+    /// Put `frame` on the wire (dropped when the ring is full, or for a
+    /// loopback-only device).
+    fn wire(&mut self, frame: &[u8]) {
+        let Some(q) = self.q.as_mut() else {
+            return;
         };
-        let Some(i) = t.free.pop() else {
+        let Some(i) = self.free.pop() else {
             // Ring full: drop (TCP retransmits).
-            super::bump(&t.stats.link[1].tx_dropped);
-            return r;
+            super::bump(&self.stats.link[1].tx_dropped);
+            return;
         };
-        t.stats.link[1].tx(len);
+        let len = frame.len().min(BUF - HDR);
+        self.stats.link[1].tx(len);
         let b = q.buf(i);
         unsafe {
             core::ptr::write_bytes(b, 0, HDR);
@@ -410,7 +428,27 @@ impl phy::TxToken for TxToken<'_> {
         }
         q.push(i, (HDR + len) as u32, 0);
         q.notify();
-        r
+    }
+}
+
+impl VirtioNet {
+    /// A frame from a packet socket: onto lo (delivered to the stack unless
+    /// `martian` rejects it) or the wire.
+    pub fn send_frame(&mut self, mut frame: Vec<u8>, lo: bool, martian: fn(&[u8]) -> bool) {
+        let t = &mut self.tx;
+        super::packet::tap(t.ns_id, &frame, lo, true, t.mac);
+        if !lo {
+            t.reclaim();
+            t.wire(&frame);
+            return;
+        }
+        if martian(&frame) {
+            super::packet::tap(t.ns_id, &frame, true, false, t.mac);
+            return;
+        }
+        // lo takes any destination: address it to the stack.
+        frame[..6].copy_from_slice(&t.mac);
+        t.looped.push_back(frame);
     }
 }
 
@@ -423,6 +461,7 @@ impl phy::Device for VirtioNet {
             if is_ip4(&f) {
                 super::bump(&self.tx.stats.ip_in);
             }
+            super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
             return Some((RxToken(f), TxToken(&mut self.tx)));
         }
         let rx = self.rx.as_mut()?;
@@ -432,6 +471,7 @@ impl phy::Device for VirtioNet {
         rx.push(id, BUF as u32, DESC_F_WRITE);
         rx.notify();
         self.tx.stats.link[1].rx(data.len());
+        super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
         if is_ip4(&data) {
             super::bump(&self.tx.stats.ip_in);
         }
