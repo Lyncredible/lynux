@@ -360,6 +360,40 @@ fn run(prog: &[Insn], p: &Packet) -> u32 {
     }
 }
 
+/// A checked classic program of `n` instructions at user address `ptr`.
+fn load(n: usize, ptr: u64) -> KResult<Vec<Insn>> {
+    let raw = uaccess::read_vec(ptr, n * 8)?;
+    let prog: Vec<Insn> = raw
+        .chunks(8)
+        .map(|b| Insn {
+            code: u16::from_le_bytes([b[0], b[1]]),
+            jt: b[2],
+            jf: b[3],
+            k: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+        })
+        .collect();
+    check(&prog)?;
+    Ok(prog)
+}
+
+/// A classic program from a user struct sock_fprog (PACKET_FANOUT_DATA).
+pub fn load_fprog(val: &[u8]) -> KResult<Arc<Vec<Insn>>> {
+    if val.len() != 16 {
+        return Err(EINVAL);
+    }
+    let n = u16::from_le_bytes([val[0], val[1]]) as usize;
+    let ptr = u64::from_le_bytes(val[8..16].try_into().unwrap());
+    if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
+        return Err(EINVAL);
+    }
+    load(n, ptr).map(Arc::new)
+}
+
+/// Run a classic program on `p`.
+pub fn run_prog(prog: &[Insn], p: &Packet) -> u32 {
+    run(prog, p)
+}
+
 /// A socket's filter state.
 #[derive(Default)]
 pub struct SockFilter {
@@ -396,6 +430,11 @@ impl SockFilter {
             return None;
         }
         Some(k.max(cap).min(p.data.len()))
+    }
+
+    /// SO_LOCK_FILTER is set.
+    pub fn locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
     }
 
     /// Whether a filter is attached.
@@ -439,17 +478,7 @@ impl SockFilter {
                 if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
                     return Err(EINVAL);
                 }
-                let raw = uaccess::read_vec(ptr, n * 8)?;
-                let prog: Vec<Insn> = raw
-                    .chunks(8)
-                    .map(|b| Insn {
-                        code: u16::from_le_bytes([b[0], b[1]]),
-                        jt: b[2],
-                        jf: b[3],
-                        k: u32::from_le_bytes(b[4..8].try_into().unwrap()),
-                    })
-                    .collect();
-                check(&prog)?;
+                let prog = load(n, ptr)?;
                 if name == SO_ATTACH_FILTER {
                     *self.prog.lock() = Some(Arc::new(prog));
                     *self.ebpf.lock() = None;
