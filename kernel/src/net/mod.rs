@@ -133,6 +133,9 @@ pub struct NetNs {
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
     pub stats: alloc::sync::Arc<Stats>,
+    /// 127/8 addresses besides 127.0.0.1 in use by sockets, with counts:
+    /// the stack takes them as its own (not shown on lo).
+    lo_extra: SpinLock<alloc::collections::BTreeMap<[u8; 4], usize>>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -198,6 +201,7 @@ impl NetNs {
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
             inet: SpinLock::new(Vec::new()),
+            lo_extra: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
         n.sync_addrs();
         let old: Vec<_> = {
@@ -221,6 +225,34 @@ impl NetNs {
             virtio::VirtioNet::loopback(),
             alloc::vec![lo_link(false)],
         )
+    }
+
+    /// Take (`on`) or drop a hold on 127/8 address `a` for a socket.
+    pub(crate) fn hold_lo(&self, a: Ipv4Addr, on: bool) {
+        let changed = {
+            let mut m = self.lo_extra.lock();
+            let k = a.octets();
+            if on {
+                let n = m.entry(k).or_insert(0);
+                *n += 1;
+                *n == 1
+            } else {
+                match m.get_mut(&k) {
+                    Some(n) if *n > 1 => {
+                        *n -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        m.remove(&k);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        };
+        if changed {
+            self.sync_addrs();
+        }
     }
 
     /// Put the addresses of up interfaces on the stack.
@@ -248,6 +280,16 @@ impl NetNs {
                 _ => None,
             })
             .collect();
+        let extra: Vec<[u8; 4]> = self.lo_extra.lock().keys().copied().collect();
+        let lo_up = links.iter().any(|l| {
+            l.up && l
+                .addrs
+                .contains(&IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8))
+        });
+        let mut v4: Vec<[u8; 4]> = v4;
+        if lo_up {
+            v4.extend(extra.iter().copied());
+        }
         self.with(|s| {
             s.dev.set_local(v4, v6);
             s.iface.update_ip_addrs(|a| {
@@ -256,6 +298,14 @@ impl NetNs {
                 for l in links.iter().filter(|l| l.up) {
                     for c in l.addrs.iter().filter(|c| c.address().is_unicast()) {
                         let _ = a.push(*c);
+                    }
+                }
+                // Further 127/8 addresses, while lo has 127.0.0.1/8 (as
+                // many as the stack has room for).
+                let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
+                if a.contains(&lo8) {
+                    for k in extra.iter() {
+                        let _ = a.push(IpCidr::new(Ipv4Addr::from(*k).into(), 8));
                     }
                 }
             });
