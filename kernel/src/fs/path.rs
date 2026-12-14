@@ -35,6 +35,26 @@ struct Mount {
     lock_ro: bool,
 }
 
+/// The mount namespace path `abs` is on in `ns`: its root node and mount
+/// point; None when the table is locked by the caller.
+pub fn mount_at_nowait(ns: &MntNs, abs: &str) -> Option<(Arc<dyn Node>, String)> {
+    {
+        let ms = ns.mounts.lock_unless_held()?;
+        if let Some(m) = ms
+            .iter()
+            .filter(|m| beneath(abs, &m.info.target).is_some())
+            .max_by_key(|m| m.info.target.len())
+        {
+            return Some((m.root.clone(), m.info.target.clone()));
+        }
+    }
+    let r = ns.root.lock_unless_held()?;
+    Some((
+        r.as_ref().map_or_else(root, |r| r.0.clone()),
+        String::from("/"),
+    ))
+}
+
 /// Snapshot of a mounted filesystem for statmount(2) and listmount(2).
 #[derive(Clone)]
 pub struct MountEntry {

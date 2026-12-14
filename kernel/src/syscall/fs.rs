@@ -97,7 +97,7 @@ pub(super) fn deny_ro_via(n: &Arc<dyn Node>, v: &Via) -> KResult<()> {
     }
     match v {
         Via::Entry(r) => deny_ro(&r.path),
-        Via::Fd(f) => deny_ro(&f.path),
+        Via::Fd(f) => deny_ro(&f.cur_path()),
         Via::Cwd => deny_ro(&current().fs().lock().cwd.path()),
     }
 }
@@ -849,7 +849,7 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
     let path = match &via {
         Via::Entry(r) => r.path.clone(),
-        Via::Fd(f) => f.path.clone(),
+        Via::Fd(f) => f.cur_path(),
         Via::Cwd => current().fs().lock().cwd.path(),
     };
     let m = crate::fs::path::file_mount(&path, &n);
@@ -1044,7 +1044,7 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
     let f = file(fd)?;
     set_cwd(Resolved {
         node: f.node.clone(),
-        path: f.path.clone(),
+        path: f.cur_path(),
         parent: None,
     })
 }
@@ -1219,7 +1219,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
     perm::may_link(&*target)?;
     let src = match &via {
         Via::Entry(r) => r.path.clone(),
-        Via::Fd(f) => f.path.clone(),
+        Via::Fd(f) => f.cur_path(),
         Via::Cwd => current().fs().lock().cwd.path(),
     };
     let src_dir = match src.rsplit_once('/') {

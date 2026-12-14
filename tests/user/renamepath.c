@@ -6,7 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -98,6 +101,56 @@ int main(int argc, char **argv) {
     fdlink("dir fd after rename", dfd);
     int at = openat(dfd, "x", O_CREAT | O_WRONLY, 0644);
     fdlink("openat in renamed dir", at);
+
+    // fchdir to a renamed directory.
+    mkdir("/tmp/rp/f1", 0755);
+    int ffd = open("/tmp/rp/f1", O_RDONLY | O_DIRECTORY);
+    rename("/tmp/rp/f1", "/tmp/rp/f2");
+    fchdir(ffd);
+    cwd("fchdir after rename");
+    chdir("/");
+
+    // A filesystem mounted over the path: removing and renaming its
+    // entries of the same name leaves the covered ones alone.
+    if (fork() == 0) {
+        unshare(CLONE_NEWNS);
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+        mkdir("/tmp/rp/m", 0755);
+        mkdir("/tmp/rp/m/d", 0755);
+        chdir("/tmp/rp/m/d");
+        int under = open("/tmp/rp/m/d", O_RDONLY | O_DIRECTORY);
+        mount("t", "/tmp/rp/m", "tmpfs", 0, NULL);
+        mkdir("/tmp/rp/m/d", 0755);
+        rmdir("/tmp/rp/m/d");
+        cwd("covered cwd after rmdir above");
+        mkdir("/tmp/rp/m/d", 0755);
+        rename("/tmp/rp/m/d", "/tmp/rp/m/e");
+        fdlink("covered fd after rename above", under);
+        _exit(0);
+    }
+    wait(NULL);
+
+    // After unshare(CLONE_NEWNS), the caller's own renames still move its
+    // names, as do renames from the old namespace.
+    if (fork() == 0) {
+        int a = open("/tmp/rp/n1", O_CREAT | O_RDWR, 0644);
+        unshare(CLONE_NEWNS);
+        rename("/tmp/rp/n1", "/tmp/rp/n2");
+        fdlink("fd after rename in new mntns", a);
+        int p[2];
+        pipe(p);
+        if (fork() == 0) {
+            setns(open("/proc/1/ns/mnt", O_RDONLY), CLONE_NEWNS);
+            rename("/tmp/rp/n2", "/tmp/rp/n3");
+            _exit(0);
+        }
+        wait(NULL);
+        fdlink("fd after rename in old mntns", a);
+        unlink("/tmp/rp/n3");
+        fdlink("fd after unlink", a);
+        _exit(0);
+    }
+    wait(NULL);
 
     // The executable.
     if (fork() == 0) {

@@ -334,7 +334,7 @@ pub fn sys_execve(
     let envp = uaccess::read_str_array(envp)?;
     let (node, canon) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let f = file(dirfd)?;
-        (f.node.clone(), f.path.clone())
+        (f.node.clone(), f.cur_path())
     } else {
         let r = lookup_at(dirfd, &p, true)?;
         (r.node, r.path)

@@ -535,6 +535,7 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
         if f.node.is_stream() || f.path.is_empty() {
             return Err(EINVAL);
         }
+        let fp = f.cur_path();
         let fdev = f.node.stat().dev;
         entries
             .iter()
@@ -542,9 +543,9 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
             .find(|e| {
                 e.info.dev == fdev
                     || e.info.target == "/"
-                    || f.path == e.info.target
-                    || (f.path.starts_with(e.info.target.as_str())
-                        && f.path.as_bytes().get(e.info.target.len()) == Some(&b'/'))
+                    || fp == e.info.target
+                    || (fp.starts_with(e.info.target.as_str())
+                        && fp.as_bytes().get(e.info.target.len()) == Some(&b'/'))
             })
             .ok_or(EINVAL)?
     } else if req.mnt_id == LSMT_ROOT {

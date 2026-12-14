@@ -85,6 +85,7 @@ pub fn set_trace(on: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(tf: &mut TrapFrame) {
     crate::arch::enable_interrupts();
+    crate::fs::live::syscall_entry(crate::task::current());
     let mut nr = tf.rax;
     // Syscall user dispatch comes first: a diverted syscall runs nothing,
     // is not traced, and returns with rax holding its number.
