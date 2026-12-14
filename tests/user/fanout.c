@@ -2,6 +2,7 @@
 // limits, and how frames spread over members (lb, hash, rollover, qm,
 // cbpf), including after a member closes.
 #define _GNU_SOURCE
+#include <sched.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/filter.h>
@@ -229,6 +230,93 @@ int main(void) {
     res("cbpf data short", setsockopt(cb[0], SOL_PACKET, PACKET_FANOUT_DATA, &p7, 4));
     for (int i = 0; i < 3; i++)
         close(cb[i]);
+
+    // The program sees the network header of received frames: byte 9 is
+    // the IP protocol (UDP, 17 % 3 = member 2).
+    int cp[3] = {mk(), mk(), mk()};
+    for (int i = 0; i < 3; i++)
+        join(cp[i], 35, PACKET_FANOUT_CBPF);
+    struct sock_filter proto[] = {BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9), BPF_STMT(BPF_RET | BPF_A, 0)};
+    struct sock_fprog pp = {2, proto};
+    setsockopt(cp[0], SOL_PACKET, PACKET_FANOUT_DATA, &pp, sizeof pp);
+    spread("cbpf ip proto", cp, 3, 3, 1);
+    for (int i = 0; i < 3; i++)
+        close(cp[i]);
+
+    // fanout_args is exactly 4 or 8 bytes.
+    int ol = mk();
+    char args[16] = {36, 0, PACKET_FANOUT_LB, 0};
+    res("optlen 5", setsockopt(ol, SOL_PACKET, PACKET_FANOUT, args, 5));
+    res("optlen 16", setsockopt(ol, SOL_PACKET, PACKET_FANOUT, args, 16));
+    res("optlen 8", setsockopt(ol, SOL_PACKET, PACKET_FANOUT, args, 8));
+    close(ol);
+
+    // cpu: the receiving CPU (pinned to 0); rnd: one member each.
+    cpu_set_t c0;
+    CPU_ZERO(&c0);
+    CPU_SET(0, &c0);
+    sched_setaffinity(0, sizeof c0, &c0);
+    int cm[3] = {mk(), mk(), mk()};
+    for (int i = 0; i < 3; i++)
+        join(cm[i], 37, PACKET_FANOUT_CPU);
+    spread("cpu pinned 0", cm, 3, 3, 1);
+    for (int i = 0; i < 3; i++)
+        close(cm[i]);
+    int rn[3] = {mk(), mk(), mk()};
+    for (int i = 0; i < 3; i++)
+        join(rn[i], 38, PACKET_FANOUT_RND);
+    same_only = 0;
+    int once = 1;
+    for (int n = 0; n < 6; n++) {
+        send_udp(43000 + n);
+        int t = 0;
+        for (int k = 0; k < 3; k++)
+            t += drain(rn[k]);
+        once &= t == 1;
+    }
+    printf("rnd: each once %s\n", once ? "yes" : "no");
+    for (int i = 0; i < 3; i++)
+        close(rn[i]);
+
+    // ETH_P_ALL groups see lo's outgoing copy too, unless told not to.
+    for (int ig = 0; ig < 2; ig++) {
+        int al[2];
+        for (int i = 0; i < 2; i++) {
+            al[i] = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+            struct sockaddr_ll a = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = 1};
+            bind(al[i], (void *)&a, sizeof a);
+            join(al[i], 39 + ig, PACKET_FANOUT_LB | (ig ? PACKET_FANOUT_FLAG_IGNORE_OUTGOING : 0));
+        }
+        drain(al[0]);
+        drain(al[1]);
+        send_udp(44000);
+        printf("eth_p_all%s: frames %d\n", ig ? " ignore outgoing" : "", drain(al[0]) + drain(al[1]));
+        close(al[0]);
+        close(al[1]);
+    }
+
+    // SO_RCVBUF: doubled, at least 2304, at most 2 * rmem_max (unsigned).
+    int rb = mk();
+    int vals[] = {-1, 0, 100, 5000};
+    for (int i = 0; i < 4; i++) {
+        int v = vals[i], g = 0;
+        socklen_t gl = sizeof g;
+        setsockopt(rb, SOL_SOCKET, SO_RCVBUF, &v, sizeof v);
+        getsockopt(rb, SOL_SOCKET, SO_RCVBUF, &g, &gl);
+        printf("rcvbuf %d: %d\n", v, g);
+    }
+    // Dropped once what is queued reaches the buffer: the first frame
+    // always gets in.
+    int tiny = 1;
+    setsockopt(rb, SOL_SOCKET, SO_RCVBUF, &tiny, sizeof tiny);
+    drain(rb);
+    static char big[1400];
+    for (int i = 0; i < 3; i++)
+        sendto(c, big, sizeof big, 0, (void *)&to, sizeof to);
+    usleep(100000);
+    printf("small rcvbuf, 3 frames: %d\n", drain(rb));
+    drain(u);
+    close(rb);
 
     // A rollover flag group of one full member still delivers to others.
     int rf[2] = {mk(), mk()};

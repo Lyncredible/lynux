@@ -57,12 +57,16 @@ const FANOUT_FLAG_UNIQUEID: u8 = 0x20;
 const FANOUT_FLAG_IGNORE_OUTGOING: u8 = 0x40;
 const FANOUT_DEF_MAX: u32 = 256;
 const FANOUT_MAX: u32 = 65536;
-/// Bytes charged per queued frame beyond its data (skb truesize).
-const FRAME_OVERHEAD: usize = 576;
+/// The memory charged for a frame of `len` bytes (skb truesize): its data
+/// with headroom and skb_shared_info, rounded to the kmalloc size, plus
+/// the sk_buff.
+fn truesize(len: usize) -> usize {
+    (len + 64 + 320).next_power_of_two() + 256
+}
 /// Smallest SO_RCVBUF (SOCK_MIN_RCVBUF), and the cap on a set value
 /// (net.core.rmem_max).
 const MIN_RCVBUF: usize = 2304;
-const RMEM_MAX: usize = 212992;
+const RMEM_MAX: usize = 4194304;
 
 pub const PACKET_HOST: u8 = 0;
 pub const PACKET_BROADCAST: u8 = 1;
@@ -88,12 +92,15 @@ struct Frame {
     src: [u8; 6],
     /// Checksum left to the device (loopback TCP/UDP: CHECKSUM_PARTIAL).
     partial: bool,
+    /// Charged to the receive buffer (truesize).
+    charge: usize,
 }
 
 struct Inner {
     proto: u16,
     ifindex: u32,
     rx: VecDeque<Frame>,
+    /// Receive memory in use (sk_rmem_alloc).
     queued: usize,
     rcvtimeo: u64,
     auxdata: bool,
@@ -167,8 +174,7 @@ pub struct PacketSocket {
 static ALL: SpinLock<Vec<Weak<PacketSocket>>> = SpinLock::new(Vec::new());
 
 /// /proc/net/packet for namespace `net_id`. Linux's refcount is 3 for a
-/// socket hooked to a protocol (running), else 2; Rmem counts queued
-/// bytes rather than skb truesize; the address is hidden.
+/// socket hooked to a protocol (running), else 2; the address is hidden.
 pub fn proc_net(net_id: u64) -> String {
     let socks: Vec<Arc<PacketSocket>> = ALL
         .lock()
@@ -313,11 +319,14 @@ impl PacketSocket {
             }
             return;
         }
-        if i.queued + i.rx.len() * FRAME_OVERHEAD + keep > i.rcvbuf {
+        // packet_rcv: dropped once what is queued reaches the buffer (the
+        // first frame always gets in).
+        if i.queued >= i.rcvbuf {
             i.drops = i.drops.wrapping_add(1);
             return;
         }
-        i.queued += keep;
+        let charge = truesize(f.len());
+        i.queued += charge;
         i.packets = i.packets.wrapping_add(1);
         i.rx.push_back(Frame {
             data: f[off..off + keep].to_vec(),
@@ -328,6 +337,7 @@ impl PacketSocket {
             proto: ethertype,
             src: f[6..12].try_into().unwrap(),
             partial,
+            charge,
         });
     }
 
@@ -361,7 +371,7 @@ impl PacketSocket {
         if i.ring.is_some() {
             return Room::Normal;
         }
-        let used = i.queued + i.rx.len() * FRAME_OVERHEAD + len + FRAME_OVERHEAD;
+        let used = i.queued + truesize(len);
         match i.rcvbuf.checked_sub(used) {
             Some(a) if a > i.rcvbuf / 4 => Room::Normal,
             Some(a) if a > 0 => Room::Low,
@@ -371,7 +381,8 @@ impl PacketSocket {
 
     /// PACKET_FANOUT: join (or create) group `id` of this namespace.
     fn join(&self, v: &[u8]) -> KResult<()> {
-        if v.len() < 4 {
+        // An int, or struct fanout_args.
+        if v.len() != 4 && v.len() != 8 {
             return Err(EINVAL);
         }
         let mut a = [0u8; 8];
@@ -633,8 +644,14 @@ fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, par
             FANOUT_CPU => crate::smp::cpu_id() % num,
             FANOUT_RND => crate::dev::random_u64() as u32 % num,
             FANOUT_CBPF => gl.prog.as_ref().map_or(0, |p| {
+                // packet_rcv_fanout: skb->data is the network header for
+                // received frames, the MAC header for outgoing taps.
                 let pk = Packet {
-                    data: f,
+                    data: if pkttype == PACKET_OUTGOING {
+                        f
+                    } else {
+                        &f[ETH_HLEN..]
+                    },
                     net: &f[ETH_HLEN..],
                     protocol: ethertype,
                     dev: Some((
@@ -858,7 +875,7 @@ impl SocketOps for PacketSocket {
             } else {
                 let f = i.rx.pop_front();
                 if let Some(f) = &f {
-                    i.queued -= f.data.len();
+                    i.queued -= f.charge;
                 }
                 f
             };
@@ -937,7 +954,8 @@ impl SocketOps for PacketSocket {
             (1, 20) => i.rcvtimeo = timeval_ns(v),
             // SO_RCVBUF: doubled for overhead, within [MIN_RCVBUF, 2 * rmem_max].
             (1, 8) => {
-                let x = iv.ok_or(EINVAL)?.max(0) as usize;
+                // An unsigned value: negative ones are huge (rmem_max).
+                let x = iv.ok_or(EINVAL)? as u32 as usize;
                 i.rcvbuf = (x.min(RMEM_MAX) * 2).max(MIN_RCVBUF);
             }
             (SOL_PACKET, PACKET_FANOUT) => {
