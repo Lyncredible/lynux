@@ -15,6 +15,7 @@ Was: socket(AF_PACKET) gave EAFNOSUPPORT.
   PACKET_STATISTICS (reset on read), membership, VERSION and other
   SOL_PACKET options.
 - [x] TPACKET RX rings: see [95](95-tpacket.md).
-- [ ] Raw IP sockets (SOCK_RAW in AF_INET/AF_INET6); /proc/net/packet;
-  SOCK_PACKET; fanout.
+- [x] /proc/net/packet (test `procpkt`; Rmem counts queued bytes, not
+  skb truesize).
+- [ ] SOCK_PACKET; fanout.
 - Test: `packet` (Linux output, lo only).
