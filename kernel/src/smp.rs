@@ -182,8 +182,10 @@ static mut BSP_DF_STACK: IstStack = IstStack([0; 16384]);
 
 /// Load CPU `c`'s GDT and TSS.
 fn load_gdt(c: &'static PerCpu, df_top: u64) {
-    crate::arch::gdt::set_cpunode(c.gdt.get(), c.id);
-    unsafe { crate::arch::gdt::init(c.gdt.get(), c.tss.get(), df_top) };
+    unsafe {
+        crate::arch::gdt::set_cpunode(c.gdt.get(), c.id);
+        crate::arch::gdt::init(c.gdt.get(), c.tss.get(), df_top);
+    }
 }
 
 pub fn init_bsp_gdt() {

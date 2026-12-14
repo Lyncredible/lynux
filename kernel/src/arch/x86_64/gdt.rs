@@ -78,7 +78,10 @@ struct Dtr {
 
 /// The CPUNODE descriptor for `cpu` (Linux setup_getcpu): read-only data,
 /// DPL 3, the CPU (and NUMA node 0) in the limit.
-pub fn set_cpunode(gdt: *mut [u64; GDT_LEN], cpu: u32) {
+///
+/// # Safety
+/// `gdt` must point to this CPU's (static) GDT.
+pub unsafe fn set_cpunode(gdt: *mut [u64; GDT_LEN], cpu: u32) {
     let l = cpu as u64 & 0xfff;
     unsafe { (*gdt)[CPUNODE] = (l & 0xffff) | (0xf5 << 40) | ((l >> 16) & 0xf) << 48 | 1 << 54 };
     // rdtscp and rdpid read IA32_TSC_AUX.
