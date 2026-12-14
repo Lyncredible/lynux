@@ -78,9 +78,26 @@ pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
                         Err(_) => dir.create(&last, kind, mode, 0)?,
                     },
                     Kind::Symlink => {
+                        if let Ok(old) = dir.lookup(&last) {
+                            dir.unlink(&last, old.kind() == Kind::Dir)?;
+                        }
                         dir.symlink(&last, core::str::from_utf8(body).map_err(|_| EINVAL)?)?
                     }
-                    _ => dir.create(&last, kind, mode, (rmaj << 8) | rmin)?,
+                    _ => {
+                        // A later archive replaces what an earlier one put
+                        // here (Linux: clean_path, then O_TRUNC).
+                        match dir.lookup(&last) {
+                            Ok(old) if kind == Kind::File && old.kind() == Kind::File => {
+                                old.truncate(0)?;
+                                old
+                            }
+                            Ok(old) => {
+                                dir.unlink(&last, old.kind() == Kind::Dir)?;
+                                dir.create(&last, kind, mode, (rmaj << 8) | rmin)?
+                            }
+                            Err(_) => dir.create(&last, kind, mode, (rmaj << 8) | rmin)?,
+                        }
+                    }
                 };
                 if nlink > 1 && kind != Kind::Dir {
                     inodes.insert(ino, n.clone());

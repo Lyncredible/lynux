@@ -115,6 +115,8 @@ cmd:vmstat
 cmd:dmesg
 cmd:sysctl
 cmd:patch
+# Packet capture (absent hosts skip the tcpdump test)
+?/usr/bin/tcpdump
 # Debugger (absent hosts skip the gdb test)
 ?cmd:gdb
 ?tree:/usr/share/gdb

@@ -482,6 +482,23 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
 
 pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KResult<u64> {
     let f = sock(fd)?;
+    // PACKET_HDRLEN reads its argument, the TPACKET version.
+    if level == 263
+        && name == 11
+        && let Some(p) = f
+            .node
+            .as_any()
+            .downcast_ref::<crate::net::packet::PacketSocket>()
+    {
+        let len: i32 = uaccess::read(lenp)?;
+        if len < 4 {
+            return Err(EINVAL);
+        }
+        let ver: i32 = uaccess::read(val)?;
+        uaccess::write::<u32>(val, p.hdrlen(ver)?)?;
+        uaccess::write::<u32>(lenp, 4)?;
+        return Ok(0);
+    }
     if level == SOL_SOCKET {
         let len: i32 = uaccess::read(lenp)?;
         if len < 0 {
