@@ -4,7 +4,7 @@
   file's device, names from column 73, `\n` in paths as `\012`,
   " (deleted)" for unlinked files, shared anonymous memory as
   "/dev/zero (deleted)".
-- [ ] Merge adjacent mappings with the same attributes, as Linux does.
+- [x] Merge adjacent mappings with the same attributes, as Linux does (80).
 - [x] `[vdso]` (`AT_SYSINFO_EHDR`, `linux-vdso.so.1` exporting
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu`, `__vdso_clock_getres`); `[vvar]`, `[vvar_vclock]`,
