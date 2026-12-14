@@ -26,4 +26,8 @@ Was: ENOSYS (the last Linux syscall Lynux lacked).
   arrays), batch ops, bpffs pinning, BTF, links.
 - Gap: freezing fails with EBUSY once a writable mapping was ever made
   (Linux: only while one exists).
+- [ ] From #153's review: map.rs RUNNING/GRAVE handover has a narrow
+  window where a looked-up element can be freed; non-root PROG_LOAD gets
+  the privileged verifier (Linux: unprivileged rules, or EPERM when
+  `kernel.unprivileged_bpf_disabled`).
 - Tests: `bpfmap`, `bpfprog`, `bpfverify` (Linux output).
