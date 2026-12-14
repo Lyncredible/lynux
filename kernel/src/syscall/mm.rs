@@ -23,7 +23,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         let f = super::fs::file(fd)?;
         let k = f.node.kind();
-        if k != Kind::File && k != Kind::CharDev {
+        let ring = k == Kind::Socket && f.node.as_any().is::<crate::net::packet::PacketSocket>();
+        if k != Kind::File && k != Kind::CharDev && !ring {
             return Err(ENODEV);
         }
         if !f.readable() || (ty == MAP_SHARED && prot & PROT_WRITE != 0 && !f.writable()) {
