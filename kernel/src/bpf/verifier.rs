@@ -1094,7 +1094,16 @@ impl<'a> V<'a> {
         match (d, s) {
             (Reg::Scalar(a), Reg::Scalar(b)) => {
                 let (ct, cf) = outcomes(op, is32, a, b);
-                if !is32 || (a.fits32() && b.fits32()) {
+                // 32-bit: the 64-bit ranges describe the compared values
+                // only when both are within u32, and for signed compares
+                // within i32 (where s32 and s64 views agree).
+                let signed = matches!(op, OP_JSGT | OP_JSGE | OP_JSLT | OP_JSLE);
+                let lim = if signed {
+                    i32::MAX as u64
+                } else {
+                    u32::MAX as u64
+                };
+                if !is32 || (a.umax <= lim && b.umax <= lim) {
                     if let Some(c) = b.is_exact() {
                         if let Some((ta, fa)) = refine(op, a, c) {
                             t.set(i.dst, Reg::Scalar(ta));
@@ -1109,8 +1118,10 @@ impl<'a> V<'a> {
                 }
                 Ok((ct, cf, t, f))
             }
+            // A NULL check: 64-bit only, as Linux (low 32 bits of a
+            // pointer can be 0).
             (Reg::MapValOrNull { id, m }, Reg::Scalar(b))
-                if b.is_exact() == Some(0) && matches!(op, OP_JEQ | OP_JNE) =>
+                if !is32 && b.is_exact() == Some(0) && matches!(op, OP_JEQ | OP_JNE) =>
             {
                 let (null_st, val_st) = if op == OP_JEQ {
                     (&mut t, &mut f)
@@ -1133,7 +1144,7 @@ impl<'a> V<'a> {
             (
                 Reg::Ctx { .. } | Reg::Stack { .. } | Reg::MapVal { .. } | Reg::MapPtr { .. },
                 Reg::Scalar(b),
-            ) if b.is_exact() == Some(0) && matches!(op, OP_JEQ | OP_JNE) => {
+            ) if !is32 && b.is_exact() == Some(0) && matches!(op, OP_JEQ | OP_JNE) => {
                 let taken = op == OP_JNE;
                 Ok((taken, !taken, t, f))
             }
@@ -1384,7 +1395,12 @@ impl<'a> V<'a> {
                         format!("invalid bpf_context access off={} size={}", off, size),
                     );
                 }
-                Ok(Reg::Scalar(Rng::bits(8 * size.min(4) as u32)))
+                // cb[] allows 8-byte loads: all 64 bits are data.
+                Ok(Reg::Scalar(if size == 8 {
+                    Rng::FULL
+                } else {
+                    Rng::bits(8 * size as u32)
+                }))
             }
             Reg::Stack {
                 frame,
@@ -1676,6 +1692,8 @@ fn scalar_op(op: u8, a: Rng, b: Rng, is64: bool, signed: bool, _imm: i32) -> Rng
     if let (Some(x), Some(y)) = (a.is_exact(), b.is_exact()) {
         return Rng::exact(super::interp::alu(op, x, y, is64, signed, _imm));
     }
+    // The shift amount, masked as the interpreter does.
+    let shift = b.is_exact().map(|c| c & if is64 { 63 } else { 31 });
     let r = match op {
         OP_ADD => add_rng(a, b),
         OP_SUB => sub_rng(a, b),
@@ -1686,12 +1704,12 @@ fn scalar_op(op: u8, a: Rng, b: Rng, is64: bool, signed: bool, _imm: i32) -> Rng
         OP_MUL if a.umax <= u32::MAX as u64 && b.umax <= u32::MAX as u64 => {
             Rng::unsigned(a.umin * b.umin, a.umax * b.umax)
         }
-        OP_RSH => match b.is_exact() {
-            Some(c) if c < 64 => Rng::unsigned(a.umin >> c, a.umax >> c),
+        OP_RSH => match shift {
+            Some(c) => Rng::unsigned(a.umin >> c, a.umax >> c),
             _ => Rng::FULL,
         },
-        OP_LSH => match b.is_exact() {
-            Some(c) if c < 64 && a.umax.leading_zeros() as u64 >= c => {
+        OP_LSH => match shift {
+            Some(c) if a.umax.leading_zeros() as u64 >= c => {
                 Rng::unsigned(a.umin << c, a.umax << c)
             }
             _ => Rng::FULL,

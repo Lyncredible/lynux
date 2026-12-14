@@ -248,10 +248,12 @@ pub fn load(a: &Attr, uattr: u64) -> KResult<u64> {
     }
     let raw = uaccess::read_vec(a.u64(8), cnt as usize * 8)?;
     let insns: Vec<Insn> = raw.chunks(8).map(Insn::parse).collect();
-    let license = uaccess::read_cstr(a.u64(16), 128).unwrap_or_default();
-    if a.u64(16) == 0 {
-        return Err(EFAULT);
-    }
+    // An unreadable license is EFAULT; an overlong one (truncated on
+    // Linux) can't be GPL-compatible.
+    let license = match uaccess::read_cstr(a.u64(16), 128) {
+        Err(EFAULT) => return Err(EFAULT),
+        r => r.unwrap_or_default(),
+    };
     let gpl = gpl_compatible(license.as_bytes());
     let mut name = [0u8; 16];
     name.copy_from_slice(&a.0[48..64]);
@@ -502,6 +504,10 @@ pub fn test_run(a: &Attr, uattr: u64) -> KResult<u64> {
         ret = p.run(&mut c2);
         if repeat == 1 {
             ctx.skb = c2.skb;
+        }
+        // bpf_test_timer_continue: a signal ends a long run.
+        if crate::task::current().signal_pending() {
+            return Err(EINTR);
         }
     }
     let dur = (crate::arch::time::monotonic_ns() - t) / repeat as u64;

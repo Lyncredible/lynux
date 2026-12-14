@@ -238,6 +238,7 @@ int main(void) {
         loadonly("cnt 0", load_t(BPF_PROG_TYPE_SOCKET_FILTER, p, 0, "GPL"));
         loadonly("cnt huge", load_t(BPF_PROG_TYPE_SOCKET_FILTER, p, 2000000, "GPL"));
         loadonly("no license", load_t(BPF_PROG_TYPE_SOCKET_FILTER, p, 2, 0));
+        loadonly("bad license ptr", load_t(BPF_PROG_TYPE_SOCKET_FILTER, p, 2, (const char *)8));
         union bpf_attr a = {0};
         a.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
         a.insns = (unsigned long)p;

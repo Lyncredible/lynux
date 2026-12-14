@@ -171,6 +171,23 @@ int main(void) {
       MOV64_REG(6, 3), MOV64_IMM(0, 0), EXIT, MOV64_IMM(0, 1), EXIT);
     T("queue lookup", LD_MAP_FD(1, am), MOV64_REG(2, 10), ALU64_IMM(BPF_ADD, 2, -16), CALL(BPF_FUNC_map_pop_elem), MOV64_IMM(0, 0), EXIT);
     T("pkt big frame", MOV64_REG(6, 1), LD_ABS(BPF_W, 46), EXIT);
+    // Range tracking must match what the interpreter computes.
+    T("jmp32 signed refine", LOOKUP, JMP_IMM(BPF_JEQ, 0, 0, 8), MOV64_REG(6, 0), CALL(BPF_FUNC_get_prandom_u32),
+      I(BPF_JMP32 | BPF_JSLT | BPF_K, 0, 0, 2, 0), MOV64_IMM(0, 0), EXIT, ALU64_REG(BPF_ADD, 6, 0), LDX(BPF_B, 0, 6, 0), EXIT,
+      MOV64_IMM(0, 0), EXIT);
+    T("alu32 shift masked", LOOKUP, JMP_IMM(BPF_JEQ, 0, 0, 8), MOV64_REG(6, 0), CALL(BPF_FUNC_get_prandom_u32),
+      ALU64_IMM(BPF_AND, 0, 0x1000), MOV64_IMM(2, 40), ALU32_REG(BPF_RSH, 0, 2), ALU64_REG(BPF_ADD, 6, 0), LDX(BPF_B, 0, 6, 0), EXIT,
+      MOV64_IMM(0, 0), EXIT);
+    T("alu32 shift masked ok", LOOKUP, JMP_IMM(BPF_JEQ, 0, 0, 9), MOV64_REG(6, 0), CALL(BPF_FUNC_get_prandom_u32),
+      ALU64_IMM(BPF_AND, 0, 0x0f00), MOV64_IMM(2, 40), ALU32_REG(BPF_RSH, 0, 2), ALU64_REG(BPF_ADD, 6, 0), LDX(BPF_B, 1, 6, 0),
+      MOV64_IMM(0, 0), EXIT,
+      MOV64_IMM(0, 0), EXIT);
+    T("ctx cb dw is 64 bits", MOV64_REG(7, 1), LOOKUP, JMP_IMM(BPF_JEQ, 0, 0, 5), LDX(BPF_DW, 2, 7, 48), ALU64_IMM(BPF_RSH, 2, 32),
+      ALU64_REG(BPF_ADD, 0, 2), LDX(BPF_B, 0, 0, 0), EXIT, MOV64_IMM(0, 0), EXIT);
+    T("jmp32 null check", CALL(BPF_FUNC_get_prandom_u32), STX(BPF_W, 10, 0, -4), LD_MAP_FD(1, am), MOV64_REG(2, 10), ALU64_IMM(BPF_ADD, 2, -4),
+      CALL(BPF_FUNC_map_lookup_elem), I(BPF_JMP32 | BPF_JEQ | BPF_K, 0, 0, 2, 0), LDX(BPF_B, 0, 0, 0), EXIT, MOV64_IMM(0, 0), EXIT);
+    T("jmp64 null check", CALL(BPF_FUNC_get_prandom_u32), STX(BPF_W, 10, 0, -4), LD_MAP_FD(1, am), MOV64_REG(2, 10), ALU64_IMM(BPF_ADD, 2, -4),
+      CALL(BPF_FUNC_map_lookup_elem), JMP_IMM(BPF_JEQ, 0, 0, 2), LDX(BPF_B, 0, 0, 0), EXIT, MOV64_IMM(0, 0), EXIT);
     printf("TEST PASS bpfverify\n");
     return 0;
 }
