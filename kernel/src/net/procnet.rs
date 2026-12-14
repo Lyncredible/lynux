@@ -47,7 +47,7 @@ impl Row {
 
 /// An address as Linux prints it: each 32-bit word in host (little-endian)
 /// order; IPv4 peers of an IPv6 socket as v4-mapped.
-fn hex(a: IpAddress, v6: bool) -> String {
+pub(super) fn hex(a: IpAddress, v6: bool) -> String {
     let b: Vec<u8> = match (a, v6) {
         (IpAddress::Ipv4(x), false) => x.octets().to_vec(),
         (IpAddress::Ipv4(x), true) => x.to_ipv6_mapped().octets().to_vec(),
@@ -436,6 +436,8 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "udp" => inet(ns, false, false),
         "udp6" => inet(ns, false, true),
         "unix" => super::unix::proc_net(ns.id),
+        "raw" => super::raw::proc_net(ns, false),
+        "raw6" => super::raw::proc_net(ns, true),
         "packet" => super::packet::proc_net(ns.id),
         "dev" => dev(ns),
         "route" => route(ns),
@@ -447,12 +449,14 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 12] = [
+pub const FILES: [&str; 14] = [
     "tcp",
     "tcp6",
     "udp",
     "udp6",
     "unix",
+    "raw",
+    "raw6",
     "packet",
     "dev",
     "route",
