@@ -32,4 +32,8 @@ setsockopt accepted and forgot them.
   timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
+- [x] close(): RST instead of FIN with SO_LINGER {1, 0} or unread data
+  (tcp_close); the peer's next read gets ECONNRESET once, then EOF; a
+  read after a refused connect gets ENOTCONN. Test: `rstclose` (Linux
+  output).
 - Test: `tcpopts` (Linux output).

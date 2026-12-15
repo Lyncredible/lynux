@@ -580,6 +580,11 @@ struct St {
     /// Options kept as set (Linux defaults otherwise).
     opts: alloc::collections::BTreeMap<(i32, i32), i32>,
     linger: (i32, i32),
+    /// A reset was reported: later reads see EOF (Linux's SOCK_DONE after
+    /// sk_err is taken).
+    reset_done: bool,
+    /// The connect was refused: reads get ENOTCONN.
+    refused: bool,
     /// TCP_CONGESTION.
     cong: &'static str,
 }
@@ -835,6 +840,12 @@ impl InetSocket {
                         return None;
                     }
                     Some(Ok(done))
+                } else if done == 0
+                    && t.state() == tcp::State::Closed
+                    && matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState))
+                {
+                    // Closed without the peer's FIN: reset.
+                    Some(Err(ECONNRESET))
                 } else if !t.may_recv() || (done > 0 && flags & MSG_WAITALL == 0) {
                     Some(Ok(done))
                 } else if nonblock {
@@ -846,6 +857,16 @@ impl InetSocket {
         });
         match r {
             Err(_) if done > 0 => Ok(done),
+            Err(ECONNRESET) => {
+                let mut st = self.st.lock();
+                if st.refused {
+                    Err(ENOTCONN)
+                } else if core::mem::replace(&mut st.reset_done, true) {
+                    Ok(0)
+                } else {
+                    Err(ECONNRESET)
+                }
+            }
             r => r,
         }
     }
@@ -1009,7 +1030,9 @@ impl SocketOps for InetSocket {
         match r {
             Err(ERESTARTSYS) => Err(EINTR), // connect continues in the background
             r => {
-                self.st.lock().connecting = false;
+                let mut st = self.st.lock();
+                st.connecting = false;
+                st.refused |= r.is_err();
                 r
             }
         }
@@ -1379,6 +1402,7 @@ impl SocketOps for InetSocket {
                             tcp::State::Closed => {
                                 st.connecting = false;
                                 st.err = ECONNREFUSED.0;
+                                st.refused = true;
                             }
                             _ => st.connecting = false,
                         }
@@ -1561,6 +1585,7 @@ impl Node for InetSocket {
                 tcp::State::Closed => {
                     st.connecting = false;
                     st.err = ECONNREFUSED.0;
+                    st.refused = true;
                     return POLLOUT | POLLERR | POLLHUP;
                 }
                 _ => st.connecting = false,
@@ -1595,6 +1620,8 @@ impl Drop for InetSocket {
         let mut held = self.lo.drain();
         let st = self.st.get_mut();
         let listening = st.listening;
+        // SO_LINGER on with a zero timeout: reset, not FIN (tcp_close).
+        let reset = st.linger == (1, 0);
         let h = st.handle.take();
         let stream = self.stream;
         if h.is_none() && !listening {
@@ -1617,8 +1644,15 @@ impl Drop for InetSocket {
                     if t.state() == tcp::State::Closed {
                         s.sockets.remove(h);
                     } else {
-                        t.close();
-                        // Its addresses stay until the FIN exchange ends.
+                        // Unread data or a zero linger reset the connection
+                        // (tcp_close); else the FIN exchange.
+                        if reset || t.recv_queue() > 0 {
+                            t.abort();
+                        } else {
+                            t.close();
+                        }
+                        // Its addresses stay until the FIN exchange ends (or
+                        // the RST goes out).
                         s.orphan(h, core::mem::take(&mut held));
                     }
                 } else {
