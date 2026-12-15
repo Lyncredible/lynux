@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
@@ -73,6 +75,35 @@ int main(void) {
     close(r);
     close(ru);
 
+    // IP_TTL on an AF_INET6 socket leaves native IPv6 packets at 64.
+    {
+        int pk = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IPV6));
+        struct sockaddr_ll ll = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_IPV6),
+                                 .sll_ifindex = if_nametoindex("lo")};
+        bind(pk, (void *)&ll, sizeof ll);
+        int r6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        struct sockaddr_in6 a6 = {.sin6_family = AF_INET6, .sin6_port = htons(7102), .sin6_addr = in6addr_loopback};
+        bind(r6, (void *)&a6, sizeof a6);
+        int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        int t9 = 9;
+        printf("v6 IP_TTL 9: %d\n", setsockopt(u6, IPPROTO_IP, IP_TTL, &t9, sizeof t9));
+        sendto(u6, "z", 1, 0, (void *)&a6, sizeof a6);
+        int hops = -1;
+        for (int k = 0; k < 8 && hops < 0; k++) {
+            struct pollfd pf = {pk, POLLIN, 0};
+            if (poll(&pf, 1, 1000) != 1)
+                break;
+            unsigned char b[256];
+            long n = recv(pk, b, sizeof b, 0);
+            if (n >= 48 && b[6] == IPPROTO_UDP && (b[42] << 8 | b[43]) == 7102)
+                hops = b[7];
+        }
+        printf("v6 udp hop limit: %d\n", hops);
+        close(u6);
+        close(r6);
+        close(pk);
+    }
+
     // TCP: TTL on the SYN, and on the accepted side's segments (inherited
     // from the listener).
     int rt = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
@@ -83,6 +114,8 @@ int main(void) {
     t = 33;
     setsockopt(l, IPPROTO_IP, IP_TTL, &t, sizeof t);
     setsockopt(l, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    int five = 5;
+    setsockopt(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, &five, sizeof five);
     listen(l, 4);
     int c = socket(AF_INET, SOCK_STREAM, 0);
     t = 9;
@@ -97,6 +130,10 @@ int main(void) {
     vl = sizeof ka;
     getsockopt(a, SOL_SOCKET, SO_KEEPALIVE, &ka, &vl);
     printf("accepted: ttl %d keepalive %d\n", v, ka);
+    int da = 0;
+    vl = sizeof da;
+    getsockopt(a, IPPROTO_TCP, TCP_DEFER_ACCEPT, &da, &vl);
+    printf("accepted: defer_accept %d\n", da);
     // Data from the accepted side goes to the client's port.
     struct sockaddr_in cn;
     socklen_t cl = sizeof cn;

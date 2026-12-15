@@ -366,11 +366,13 @@ pub struct Tune {
 }
 
 impl Tune {
-    fn of(st: &St) -> Tune {
+    /// `v6`: an AF_INET6 socket, whose IPv6 packets IP_TTL doesn't touch
+    /// (Linux: uc_ttl, for v4-mapped traffic only; not applied here).
+    fn of(st: &St, v6: bool) -> Tune {
         let get = |l, n| st.opts.get(&(l, n)).copied();
         Tune {
             nodelay: st.nodelay,
-            hop: get(0, IP_TTL).map(|v| v as u8),
+            hop: get(0, IP_TTL).filter(|_| !v6).map(|v| v as u8),
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
                 get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
                     as u64
@@ -739,7 +741,7 @@ impl InetSocket {
     /// Apply the socket's options to its smoltcp socket(s): the
     /// connection, or a listener's spares.
     fn retune(&self, st: &St) {
-        let tune = Tune::of(st);
+        let tune = Tune::of(st, self.v6);
         let ino = self.ino;
         let stream = self.stream;
         let h = st.handle;
@@ -797,7 +799,7 @@ impl InetSocket {
             st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
-        Tune::of(st).udp(&mut u);
+        Tune::of(st, self.v6).udp(&mut u);
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
@@ -969,7 +971,7 @@ impl SocketOps for InetSocket {
                 st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
             }
             let (tune, local) = (
-                Tune::of(&st),
+                Tune::of(&st, self.v6),
                 IpListenEndpoint {
                     addr: st.bound,
                     port: st.port,
@@ -1032,7 +1034,7 @@ impl SocketOps for InetSocket {
             addr: st.bound,
             port: st.port,
         };
-        let tune = Tune::of(&st);
+        let tune = Tune::of(&st, self.v6);
         let ino = self.ino;
         self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
@@ -1059,13 +1061,9 @@ impl SocketOps for InetSocket {
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let (port, nodelay, opts, linger) = {
-            let st = self.st.lock();
-            if !st.listening {
-                return Err(EINVAL);
-            }
-            (st.port, st.nodelay, st.opts.clone(), st.linger)
-        };
+        if !self.st.lock().listening {
+            return Err(EINVAL);
+        }
         let ino = self.ino;
         let h = wait(None, || {
             let found = self.ns.with(|s| {
@@ -1088,6 +1086,15 @@ impl SocketOps for InetSocket {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.remote_endpoint(), t.local_endpoint())
         });
+        // The listener's options now (they may have changed during the
+        // wait); TCP_DEFER_ACCEPT and TCP_FASTOPEN belong to its accept
+        // queue and aren't inherited.
+        let (port, nodelay, mut opts, linger) = {
+            let st = self.st.lock();
+            (st.port, st.nodelay, st.opts.clone(), st.linger)
+        };
+        opts.remove(&(IPPROTO_TCP, TCP_DEFER_ACCEPT));
+        opts.remove(&(IPPROTO_TCP, 23));
         super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
         // Its own hold on a 127/8 address it was reached at.
@@ -1103,6 +1110,10 @@ impl SocketOps for InetSocket {
             // Options carry over from the listener, as Linux's clone.
             st.opts = opts;
             st.linger = linger;
+            // Its connection was tuned as a spare: match it to these.
+            let tune = Tune::of(&st, self.v6);
+            self.ns
+                .with(|s| tune.tcp(s.sockets.get_mut::<tcp::Socket>(h)));
         }
         let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
         Ok((c, addr))

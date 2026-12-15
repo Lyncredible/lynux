@@ -23,7 +23,11 @@ setsockopt accepted and forgot them.
 - [x] SO_KEEPALIVE probes every TCP_KEEPIDLE (smoltcp has one interval,
   not KEEPIDLE then KEEPINTVL/KEEPCNT). Enabling it on an idle connection
   probes at once, and disabling it lets an already-due probe go (smoltcp's
-  timer can't be cleared).
+  timer can't be cleared). Probes never abort the connection (no
+  KEEPCNT), so a dead peer isn't detected.
+- [ ] IP_TTL on an AF_INET6 socket (Linux: v4-mapped traffic only) isn't
+  applied; IPV6_UNICAST_HOPS isn't kept. UDP multicast follows IP_TTL
+  (Linux: IP_MULTICAST_TTL, default 1).
 - [ ] Still kept, not acted on: TOS on packets, linger on close, user
   timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
