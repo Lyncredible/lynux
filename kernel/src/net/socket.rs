@@ -815,11 +815,61 @@ impl InetSocket {
         Ok(h)
     }
 
+    /// A connection error not yet reported (Linux's sk_err): ECONNRESET
+    /// after the peer's RST, ETIMEDOUT after smoltcp gave up; None for the
+    /// peer's FIN (EOF), or once reported.
+    fn conn_err(&self, st: &St) -> Option<Errno> {
+        if !self.stream || st.reset_done || st.refused || st.connecting {
+            return None;
+        }
+        let (h, remote, port) = (st.handle?, st.remote?, st.port);
+        self.ns.with(|s| {
+            let t = s.sockets.get_mut::<tcp::Socket>(h);
+            // Closed and no FIN taken: smoltcp reset it.
+            if t.state() != tcp::State::Closed
+                || !matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState))
+            {
+                return None;
+            }
+            match s.tcp_end(remote, port) {
+                Some(super::TcpEnd::Fin) => None,
+                Some(super::TcpEnd::Rst) => Some(ECONNRESET),
+                None => Some(ETIMEDOUT),
+            }
+        })
+    }
+
+    /// conn_err, reported once (sock_error).
+    fn take_conn_err(&self, st: &mut St) -> Option<Errno> {
+        let e = self.conn_err(st);
+        st.reset_done |= e.is_some();
+        e
+    }
+
+    /// A nonblocking connect that was refused, noticed by read or write
+    /// before poll or SO_ERROR: ECONNREFUSED, once.
+    fn refused_now(&self, st: &mut St) -> bool {
+        let Some(h) = st.handle.filter(|_| st.connecting) else {
+            return false;
+        };
+        if self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).state()) != tcp::State::Closed {
+            return false;
+        }
+        // Reported here; later reads see EOF (unlike a blocking connect's
+        // refusal, after which they get ENOTCONN).
+        st.connecting = false;
+        st.reset_done = true;
+        true
+    }
+
     fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
         let (h, timeo) = {
-            let st = self.st.lock();
+            let mut st = self.st.lock();
             if st.shut_rd {
                 return Ok(0);
+            }
+            if self.refused_now(&mut st) {
+                return Err(ECONNREFUSED);
             }
             (st.handle.ok_or(ENOTCONN)?, st.rcvtimeo)
         };
@@ -844,7 +894,7 @@ impl InetSocket {
                     && t.state() == tcp::State::Closed
                     && matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState))
                 {
-                    // Closed without the peer's FIN: reset.
+                    // Closed with no FIN taken: sorted out below.
                     Some(Err(ECONNRESET))
                 } else if !t.may_recv() || (done > 0 && flags & MSG_WAITALL == 0) {
                     Some(Ok(done))
@@ -861,10 +911,9 @@ impl InetSocket {
                 let mut st = self.st.lock();
                 if st.refused {
                     Err(ENOTCONN)
-                } else if core::mem::replace(&mut st.reset_done, true) {
-                    Ok(0)
                 } else {
-                    Err(ECONNRESET)
+                    // A reset or timeout once; EOF after that or a FIN.
+                    self.take_conn_err(&mut st).map_or(Ok(0), Err)
                 }
             }
             r => r,
@@ -885,6 +934,17 @@ impl InetSocket {
                         _ => Some(Ok(())),
                     })
             })?;
+        }
+        {
+            // A refused connect or a reset is reported first, without
+            // SIGPIPE (sk_err before the EPIPE check).
+            let mut st = self.st.lock();
+            if self.refused_now(&mut st) {
+                return Err(ECONNREFUSED);
+            }
+            if let Some(e) = self.take_conn_err(&mut st) {
+                return Err(e);
+            }
         }
         let mut done = 0;
         let dl = deadline(timeo);
@@ -1408,6 +1468,11 @@ impl SocketOps for InetSocket {
                         }
                     }
                 }
+                if st.err == 0
+                    && let Some(e) = self.take_conn_err(&mut st)
+                {
+                    st.err = e.0;
+                }
                 int_opt(core::mem::take(&mut st.err))
             }
             (SOL_SOCKET, SO_SNDBUF) => int_opt(TCP_TX as i32),
@@ -1603,6 +1668,9 @@ impl Node for InetSocket {
         }
         if state == tcp::State::Closed {
             m |= POLLHUP | POLLOUT;
+            if self.conn_err(&st).is_some() {
+                m |= POLLERR;
+            }
         }
         m
     }

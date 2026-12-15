@@ -4,12 +4,17 @@
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static int pipes;
+static void onpipe(int sig) { (void)sig; pipes++; }
 
 static int pair(int port, int *srv) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
@@ -90,6 +95,70 @@ int main(void) {
     read(s, b, 3);
     close(s); // all read
     printf("all read: peer %s\n", outcome(c));
+    close(c);
+
+    // After a reset: poll, SO_ERROR once, write without SIGPIPE.
+    signal(SIGPIPE, onpipe);
+    c = pair(7204, &s);
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    close(c);
+    usleep(200000);
+    {
+        struct pollfd pf = {s, POLLIN | POLLOUT, 0};
+        poll(&pf, 1, 1000);
+        printf("reset poll: err %d hup %d\n", !!(pf.revents & POLLERR), !!(pf.revents & POLLHUP));
+        int e = -1;
+        socklen_t el = sizeof e;
+        getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &el);
+        printf("reset SO_ERROR: %s\n", e ? strerrorname_np(e) : "0");
+        el = sizeof e;
+        getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &el);
+        printf("reset SO_ERROR again: %s\n", e ? strerrorname_np(e) : "0");
+        pf.revents = 0;
+        poll(&pf, 1, 1000);
+        printf("reset poll after: err %d hup %d\n", !!(pf.revents & POLLERR), !!(pf.revents & POLLHUP));
+        long w = write(s, "x", 1);
+        printf("write after: %s sigpipe %d\n", w < 0 ? strerrorname_np(errno) : "ok", pipes);
+    }
+    close(s);
+    c = pair(7205, &s);
+    setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    close(c);
+    usleep(200000);
+    {
+        long w = write(s, "x", 1);
+        printf("write first: %s sigpipe %d\n", w < 0 ? strerrorname_np(errno) : "ok", pipes);
+        w = write(s, "x", 1);
+        printf("write second: %s sigpipe %d\n", w < 0 ? strerrorname_np(errno) : "ok", pipes);
+    }
+    close(s);
+
+    // A nonblocking connect refused, then read without poll.
+    {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7298)};
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int r = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        int cr = connect(r, (void *)&a, sizeof a);
+        const char *ce = cr < 0 ? strerrorname_np(errno) : "ok";
+        usleep(200000);
+        char ch;
+        long n = read(r, &ch, 1);
+        const char *r1 = n < 0 ? strerrorname_np(errno) : "0";
+        n = read(r, &ch, 1);
+        printf("nonblock refused: connect %s, read %s, again %s\n", ce, r1, n < 0 ? strerrorname_np(errno) : "0");
+        close(r);
+    }
+
+    // TIME-WAIT ends (smoltcp: 10 s) before the EOF is read: still EOF.
+    c = pair(7206, &s);
+    shutdown(c, SHUT_WR);
+    {
+        char ch;
+        read(s, &ch, 1); // EOF
+    }
+    close(s);
+    sleep(12);
+    printf("after time-wait: %s\n", outcome(c));
     close(c);
 
     printf("TEST PASS rstclose\n");

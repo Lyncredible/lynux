@@ -35,6 +35,9 @@ pub struct Stack {
     /// stack takes them as its own (not shown on lo) while lo has
     /// 127.0.0.1/8 and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
+    /// How recent TCP connections ended, by (remote address, remote port,
+    /// local port): the peer's FIN or RST (newest last, at most 256).
+    ends: alloc::collections::VecDeque<((IpAddress, u16, u16), TcpEnd)>,
     /// TCP listeners by socket inode.
     pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
     /// When local addresses were last announced (see VirtioNet::announce).
@@ -177,6 +180,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
+        ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
     }
@@ -544,6 +548,50 @@ impl Stack {
         }
     }
 
+    fn note_end(&mut self, k: (IpAddress, u16, u16), how: TcpEnd) {
+        if let Some(e) = self.ends.iter_mut().find(|e| e.0 == k) {
+            e.1 = how;
+            return;
+        }
+        if self.ends.len() >= 256 {
+            self.ends.pop_front();
+        }
+        self.ends.push_back((k, how));
+    }
+
+    /// How the connection (remote endpoint, local port) ended, if seen.
+    pub(crate) fn tcp_end(&self, remote: smoltcp::wire::IpEndpoint, port: u16) -> Option<TcpEnd> {
+        let k = (remote.addr, remote.port, port);
+        self.ends.iter().rev().find(|e| e.0 == k).map(|e| e.1)
+    }
+
+    /// Record connections the peer has closed (states past its FIN) and
+    /// resets received, so a socket smoltcp has since reset (TIME-WAIT's
+    /// end, a RST, a timeout) can tell EOF from ECONNRESET and ETIMEDOUT.
+    fn note_ends(&mut self) {
+        use smoltcp::socket::tcp::State;
+        let mut fins = Vec::new();
+        for (_, s) in self.sockets.iter() {
+            if let smoltcp::socket::Socket::Tcp(t) = s
+                && matches!(
+                    t.state(),
+                    State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+                )
+                && let (Some(r), Some(l)) = (t.remote_endpoint(), t.local_endpoint())
+            {
+                fins.push((r.addr, r.port, l.port));
+            }
+        }
+        for k in fins {
+            if !self.ends.iter().any(|e| e.0 == k && e.1 == TcpEnd::Fin) {
+                self.note_end(k, TcpEnd::Fin);
+            }
+        }
+        for k in self.dev.take_rsts() {
+            self.note_end(k, TcpEnd::Rst);
+        }
+    }
+
     /// An orphaned TCP socket keeps `held` until its shutdown is done.
     pub(crate) fn orphan(&mut self, h: SocketHandle, held: Vec<Ipv4Addr>) {
         self.orphans.push((h, held));
@@ -567,6 +615,7 @@ impl Stack {
                 PollResult::None => break,
             }
         }
+        self.note_ends();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
         let mut freed = Vec::new();
@@ -643,4 +692,11 @@ impl LoHolds {
     pub(crate) fn drain(&mut self) -> Vec<Ipv4Addr> {
         core::mem::take(self.0.get_mut())
     }
+}
+
+/// How the peer ended a TCP connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TcpEnd {
+    Fin,
+    Rst,
 }
