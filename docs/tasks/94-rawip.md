@@ -13,8 +13,12 @@ Was: socket(AF_INET[6], SOCK_RAW, ...) gave EPERM, even with CAP_NET_RAW.
   EAFNOSUPPORT, EMSGSIZE.
 - [x] Inet sockets: options of other levels (e.g. SOL_RAW) give
   ENOPROTOOPT.
-- [ ] 127.0.0.2 and the rest of 127/8 as local addresses (smoltcp only
-  takes configured addresses).
+- [x] 127.0.0.2 and the rest of 127/8 as local addresses: a socket
+  (inet, raw or ICMP) that binds, connects or sends to one holds it on
+  the stack (smoltcp only takes configured addresses), announced by ARP
+  from the driver; orphaned TCP keeps it until closed. smoltcp has 64
+  address slots (SMOLTCP_IFACE_MAX_ADDR_COUNT); past that, EADDRNOTAVAIL
+  rather than evicting one in use. Test: `lonet` (Linux output).
 - [x] /proc/net/raw and raw6 (the first column is the protocol; Linux's
   is a per-boot hashed bucket).
 - [x] MSG_OOB gives EOPNOTSUPP; IPPROTO_RAW sockets receive protocol

@@ -239,6 +239,17 @@ impl TxQueue {
 impl VirtioNet {
     /// Set the IPv4 addresses whose ARP requests are answered locally, and
     /// announce them.
+    pub fn add_local(&mut self, a: [u8; 4]) {
+        if !self.tx.local.contains(&a) {
+            self.tx.local.push(a);
+            self.announce();
+        }
+    }
+
+    pub fn remove_local(&mut self, a: [u8; 4]) {
+        self.tx.local.retain(|x| *x != a);
+    }
+
     pub fn set_local(&mut self, v: Vec<[u8; 4]>, v6: Vec<[u8; 16]>) {
         self.tx.local = v;
         self.tx.local6 = v6;

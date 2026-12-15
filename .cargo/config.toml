@@ -9,3 +9,7 @@ rustflags = [
   "-C", "force-frame-pointers=yes",
   "-C", "link-arg=--no-pie",
 ]
+
+[env]
+# Interface address slots (default 8): room for 127/8 addresses in use.
+SMOLTCP_IFACE_MAX_ADDR_COUNT = "64"

@@ -553,6 +553,7 @@ pub struct InetSocket {
     /// The creator's fsuid (kernel id), shown in /proc/net.
     uid: u32,
     filter: super::filter::SockFilter,
+    lo: super::LoHolds,
 }
 
 impl InetSocket {
@@ -580,6 +581,7 @@ impl InetSocket {
             ns: ns.clone(),
             uid,
             filter: Default::default(),
+            lo: Default::default(),
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -846,6 +848,7 @@ impl SocketOps for InetSocket {
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
+        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         if st.port != 0 {
             return Err(EINVAL);
@@ -870,6 +873,7 @@ impl SocketOps for InetSocket {
                     if !self.ns.routable(ep.addr) {
                         return Err(ENETUNREACH);
                     }
+                    self.lo.take(&self.ns, ep.addr)?;
                     Some(ep)
                 }
             };
@@ -883,6 +887,7 @@ impl SocketOps for InetSocket {
         }
         let (ip, port) = self.ip_of(addr)?;
         crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
+        self.lo.take(&self.ns, dest_ep(ip, port).addr)?;
         let h = {
             let mut st = self.st.lock();
             if st.connecting {
@@ -1011,11 +1016,16 @@ impl SocketOps for InetSocket {
                 None => None,
             }
         })?;
-        let remote = self
-            .ns
-            .with(|s| s.sockets.get::<tcp::Socket>(h).remote_endpoint());
+        let (remote, local) = self.ns.with(|s| {
+            let t = s.sockets.get::<tcp::Socket>(h);
+            (t.remote_endpoint(), t.local_endpoint())
+        });
         super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
+        // Its own hold on a 127/8 address it was reached at.
+        if let Some(l) = local {
+            let _ = c.lo.take(&self.ns, l.addr);
+        }
         {
             let mut st = c.st.lock();
             st.handle = Some(h);
@@ -1041,7 +1051,9 @@ impl SocketOps for InetSocket {
         let dest = match to {
             Some(a) => {
                 let (ip, port) = self.ip_of(a)?;
-                dest_ep(ip, port)
+                let ep = dest_ep(ip, port);
+                self.lo.take(&self.ns, ep.addr)?;
+                ep
             }
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
@@ -1497,11 +1509,16 @@ impl Node for InetSocket {
 impl Drop for InetSocket {
     fn drop(&mut self) {
         release(&self.ns, self.ino);
+        let mut held = self.lo.drain();
         let st = self.st.get_mut();
         let listening = st.listening;
         let h = st.handle.take();
         let stream = self.stream;
         if h.is_none() && !listening {
+            if !held.is_empty() {
+                self.ns
+                    .with(|s| held.into_iter().for_each(|a| s.release_lo(a)));
+            }
             return;
         }
         let ino = self.ino;
@@ -1518,12 +1535,14 @@ impl Drop for InetSocket {
                         s.sockets.remove(h);
                     } else {
                         t.close();
-                        s.orphans.push(h);
+                        // Its addresses stay until the FIN exchange ends.
+                        s.orphan(h, core::mem::take(&mut held));
                     }
                 } else {
                     s.sockets.remove(h);
                 }
             }
+            held.into_iter().for_each(|a| s.release_lo(a));
         });
     }
 }

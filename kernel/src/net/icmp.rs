@@ -57,6 +57,7 @@ pub struct IcmpSocket {
     /// source, hop limit.
     pending: SpinLock<VecDeque<Reply>>,
     filter: super::filter::SockFilter,
+    lo: super::LoHolds,
 }
 
 impl IcmpSocket {
@@ -68,6 +69,7 @@ impl IcmpSocket {
             st: SpinLock::new(St::default()),
             pending: SpinLock::new(VecDeque::new()),
             filter: Default::default(),
+            lo: Default::default(),
         })
     }
 
@@ -276,9 +278,14 @@ impl Drop for IcmpSocket {
                 }
             }
         }
-        if let Some(h) = st.handle.take() {
+        let h = st.handle.take();
+        let held = self.lo.drain();
+        if h.is_some() || !held.is_empty() {
             self.ns.with(|s| {
-                s.sockets.remove(h);
+                if let Some(h) = h {
+                    s.sockets.remove(h);
+                }
+                held.into_iter().for_each(|a| s.release_lo(a));
             });
         }
     }
@@ -293,6 +300,7 @@ impl SocketOps for IcmpSocket {
         if !ip.is_unspecified() && !self.ns.is_local(ip) {
             return Err(EADDRNOTAVAIL);
         }
+        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         if st.handle.is_some() || st.ident != 0 {
             return Err(EINVAL);
@@ -311,6 +319,7 @@ impl SocketOps for IcmpSocket {
         if !self.ns.routable(ip) {
             return Err(ENETUNREACH);
         }
+        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.handle(&mut st)?;
         st.remote = Some(ip);
@@ -328,6 +337,7 @@ impl SocketOps for IcmpSocket {
             Some(a) => self.ip_of(a)?.0,
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
+        self.lo.take(&self.ns, dest)?;
         let dest = if dest.is_unspecified() {
             match dest {
                 IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),

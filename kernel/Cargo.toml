@@ -10,4 +10,4 @@ test = false
 bench = false
 
 [dependencies]
-smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "reassembly-buffer-size-65536", "reassembly-buffer-count-4", "iface-max-addr-count-8", "socket-tcp", "socket-udp", "socket-icmp", "socket-raw", "auto-icmp-echo-reply"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "reassembly-buffer-size-65536", "reassembly-buffer-count-4", "socket-tcp", "socket-udp", "socket-icmp", "socket-raw", "auto-icmp-echo-reply"] }

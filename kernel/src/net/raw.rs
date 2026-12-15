@@ -73,6 +73,7 @@ pub struct RawSocket {
     pending: SpinLock<VecDeque<(Vec<u8>, IpAddress)>>,
     filter: SockFilter,
     drops: AtomicU32,
+    lo: super::LoHolds,
 }
 
 /// Every raw socket, for /proc/net/raw.
@@ -150,6 +151,7 @@ impl RawSocket {
             pending: SpinLock::new(VecDeque::new()),
             filter: SockFilter::default(),
             drops: AtomicU32::new(0),
+            lo: Default::default(),
         });
         // Receiving starts now.
         s.rx(&mut s.st.lock());
@@ -385,11 +387,13 @@ impl Drop for RawSocket {
     fn drop(&mut self) {
         let st = self.st.get_mut();
         let hs: Vec<SocketHandle> = st.rx.iter().chain(st.tx.iter()).copied().collect();
-        if !hs.is_empty() {
+        let held = self.lo.drain();
+        if !hs.is_empty() || !held.is_empty() {
             self.ns.with(|s| {
                 for h in hs {
                     s.sockets.remove(h);
                 }
+                held.into_iter().for_each(|a| s.release_lo(a));
             });
         }
     }
@@ -404,6 +408,7 @@ impl SocketOps for RawSocket {
         if !ip.is_unspecified() && !self.ns.is_local(ip) {
             return Err(EADDRNOTAVAIL);
         }
+        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.rx(&mut st);
         st.bound = (!ip.is_unspecified()).then_some(ip);
@@ -415,6 +420,7 @@ impl SocketOps for RawSocket {
             return Ok(());
         }
         let ip = self.ip_of(&addr)?;
+        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.rx(&mut st);
         st.remote = Some(ip);
@@ -434,6 +440,7 @@ impl SocketOps for RawSocket {
             Some(a) => self.ip_of(a)?,
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
+        self.lo.take(&self.ns, dest)?;
         // IPv6: a nonzero sin6_port names the protocol (rawv6_sendmsg).
         let proto = match &to {
             Some(SockAddr::Inet6(_, port, _)) if *port != 0 => {
