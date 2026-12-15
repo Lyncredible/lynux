@@ -482,15 +482,12 @@ impl Node for PerfFile {
             0
         };
         // perf_mmap: perf_event_mlock_kb per CPU for the user, the rest
-        // against RLIMIT_MEMLOCK unless CAP_IPC_LOCK or CAP_PERFMON (with
-        // perf_event_paranoid > -1).
+        // against RLIMIT_MEMLOCK unless CAP_IPC_LOCK or paranoid -1.
         let t = current();
         let uid = t.process.cred.lock().uid;
         let limit = (MLOCK_KB.load(Relaxed) / 4) * crate::smp::ncpus() as u64;
         let rlimit = t.process.rlimits.lock()[8].0 / PAGE;
-        let exempt = PARANOID.load(Relaxed) < 0
-            || perfmon_capable()
-            || crate::task::cred::capable(CAP_IPC_LOCK);
+        let exempt = PARANOID.load(Relaxed) < 0 || crate::task::cred::capable(CAP_IPC_LOCK);
         let mm = Arc::as_ptr(&t.mm()) as usize;
         let charge = ring::Charge::take(n + 1, uid, mm, limit, rlimit, exempt)?;
         let ring = Arc::new(Ring::new(n, prot & PROT_WRITE != 0, ev.attr.bit(27), wm)?);
@@ -598,12 +595,19 @@ fn ioctl(ev: &Arc<Event>, cmd: u32, arg: u64) -> KResult<u64> {
                     if !same
                         || ev.map.lock().strong_count() > 0
                         || ev.attr.clockid != other.ev.attr.clockid
+                        || ev.attr.bit(27) != other.ev.attr.bit(27)
                     {
                         return Err(EINVAL);
                     }
                     match rb {
                         Some(r) if !r.dead.load(Relaxed) => {
-                            r.users.lock().push(Arc::downgrade(ev));
+                            let mut u = r.users.lock();
+                            // Drop closed events and a repeat of this one.
+                            u.retain(|w| {
+                                w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ev))
+                            });
+                            u.push(Arc::downgrade(ev));
+                            drop(u);
                             *ev.rb.lock() = Some(r);
                         }
                         _ => return Err(EINVAL),

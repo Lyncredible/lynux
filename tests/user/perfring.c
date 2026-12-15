@@ -428,6 +428,34 @@ int main(void) {
             close(fds[--nf]);
     }
 
+    // 11. One page (no data pages): samples go nowhere. Mixed
+    // write_backward redirects fail; the ring can't grow.
+    {
+        struct perf_event_attr o = sw(PERF_COUNT_SW_PAGE_FAULTS);
+        o.sample_period = 1;
+        o.sample_type = PERF_SAMPLE_IP;
+        int f1 = peo(&o, 0, -1, -1, 0);
+        struct perf_event_mmap_page *u1 = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, f1, 0);
+        ioctl(f1, PERF_EVENT_IOC_ENABLE, 0);
+        char *p1 = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        touch(p1, 4);
+        ioctl(f1, PERF_EVENT_IOC_DISABLE, 0);
+        printf("one page: mapped %s head %llu\n", u1 == MAP_FAILED ? "no" : "yes",
+               u1 == MAP_FAILED ? 0ULL : (unsigned long long)u1->data_head);
+        munmap(p1, 4 * PG);
+        o.write_backward = 1;
+        int f2 = peo(&o, 0, -1, -1, 0);
+        long r = ioctl(f2, PERF_EVENT_IOC_SET_OUTPUT, f1);
+        printf("set_output backward->forward: %s\n", en(r));
+        void *g = mremap(u1, PG, 3 * PG, 0);
+        printf("mremap grow: %s\n", g == MAP_FAILED ? strerrorname_np(errno) : "ok");
+        void *mv = mremap(u1, PG, 3 * PG, MREMAP_MAYMOVE);
+        printf("mremap grow maymove: %s\n", mv == MAP_FAILED ? strerrorname_np(errno) : "ok");
+        close(f2);
+        munmap(u1, PG);
+        close(f1);
+    }
+
     // 6. No ring: POLLHUP.
     a = sw(PERF_COUNT_SW_PAGE_FAULTS);
     fd = peo(&a, 0, -1, -1, 0);

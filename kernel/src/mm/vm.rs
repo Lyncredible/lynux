@@ -57,6 +57,8 @@ pub const VM_ACCOUNT: u32 = 4096;
 /// VM_SOFTDIRTY: new since the last clear_refs 4 (all its pages read as
 /// soft-dirty).
 pub const VM_SOFTDIRTY: u32 = 8192;
+/// Never grown by mremap (EFAULT): perf rings.
+pub const VM_DONTEXPAND: u32 = 16384;
 
 /// Software PTE bits for soft-dirty tracking: the page was written since
 /// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).

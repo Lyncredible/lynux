@@ -157,6 +157,10 @@ impl Ring {
         if self.dead.load(Ordering::Relaxed) {
             return true;
         }
+        // One page (no data pages): ring_buffer_init pauses it.
+        if self.size == 0 {
+            return false;
+        }
         let mut st = self.st.lock();
         let lrec = if st.lost > 0 {
             lost(st.lost)
@@ -329,8 +333,8 @@ impl Node for RingMap {
         self.ring.frame(idx).ok_or(EINVAL)
     }
     fn mmap_vm_flags(&self) -> u32 {
-        // VM_DONTCOPY | VM_DONTDUMP (perf_mmap; VM_DONTEXPAND too).
-        crate::mm::vm::VM_DONTCOPY | crate::mm::vm::VM_DONTDUMP
+        // VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP (perf_mmap).
+        crate::mm::vm::VM_DONTCOPY | crate::mm::vm::VM_DONTEXPAND | crate::mm::vm::VM_DONTDUMP
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
