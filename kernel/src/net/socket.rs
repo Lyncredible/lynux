@@ -332,6 +332,153 @@ pub(super) fn deadline(timeo: u64) -> Option<u64> {
     (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
 }
 
+const SO_PROTOCOL: i32 = 38;
+const SO_PASSCRED: i32 = 16;
+const SO_INCOMING_CPU: i32 = 49;
+const SO_LINGER: i32 = 13;
+const SO_RCVLOWAT: i32 = 18;
+const SO_SNDLOWAT: i32 = 19;
+const TCP_MAXSEG: i32 = 2;
+const TCP_KEEPIDLE: i32 = 4;
+const TCP_KEEPINTVL: i32 = 5;
+const TCP_KEEPCNT: i32 = 6;
+const TCP_SYNCNT: i32 = 7;
+const TCP_LINGER2: i32 = 8;
+const TCP_DEFER_ACCEPT: i32 = 9;
+const TCP_WINDOW_CLAMP: i32 = 10;
+const TCP_QUICKACK: i32 = 12;
+const TCP_CONGESTION: i32 = 13;
+const TCP_USER_TIMEOUT: i32 = 18;
+const IP_TTL: i32 = 2;
+const IP_MTU_DISCOVER: i32 = 10;
+const IP_MTU: i32 = 14;
+
+/// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
+/// sockets) and IP's.
+fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
+    match level {
+        SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
+        IPPROTO_TCP => stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37),
+        0 => matches!(name, 1 | 2 | 10 | 11 | 15 | 19 | 24),
+        _ => false,
+    }
+}
+
+/// Linux's value for an option never set.
+fn opt_default(level: i32, name: i32) -> i32 {
+    match (level, name) {
+        (SOL_SOCKET, SO_RCVLOWAT | SO_SNDLOWAT) => 1,
+        (IPPROTO_TCP, TCP_KEEPIDLE) => 7200,
+        (IPPROTO_TCP, TCP_KEEPINTVL) => 75,
+        (IPPROTO_TCP, TCP_KEEPCNT) => 9,
+        (IPPROTO_TCP, TCP_SYNCNT) => 6,
+        // tcp_fin_timeout.
+        (IPPROTO_TCP, TCP_LINGER2) => 60,
+        (IPPROTO_TCP, TCP_QUICKACK) => 1,
+        (0, IP_TTL) => 64,
+        // IP_PMTUDISC_WANT.
+        (0, IP_MTU_DISCOVER) => 1,
+        _ => 0,
+    }
+}
+
+/// TCP_DEFER_ACCEPT keeps a count of SYN-ACK retransmissions (initial
+/// timeout 1 s, doubling to at most 120 s): seconds to that count.
+fn secs_to_retrans(secs: i32) -> u8 {
+    let (mut res, mut timeout, mut period) = (0u8, 1, 1);
+    if secs > 0 {
+        res = 1;
+        while secs > period && res < 255 {
+            res += 1;
+            timeout = (timeout * 2).min(120);
+            period += timeout;
+        }
+    }
+    res
+}
+
+fn retrans_to_secs(mut n: u8) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let (mut timeout, mut period) = (1, 1);
+    while {
+        n -= 1;
+        n > 0
+    } {
+        timeout = (timeout * 2).min(120);
+        period += timeout;
+    }
+    period
+}
+
+/// setsockopt for a kept option, validated as Linux does.
+fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> KResult<()> {
+    if level == SOL_SOCKET && name == SO_LINGER {
+        if val.len() < 8 {
+            return Err(EINVAL);
+        }
+        let on = i32::from_le_bytes(val[..4].try_into().unwrap());
+        let secs = i32::from_le_bytes(val[4..8].try_into().unwrap());
+        st.linger = ((on != 0) as i32, secs);
+        return Ok(());
+    }
+    if level == IPPROTO_TCP && name == TCP_CONGESTION {
+        let n = val.split(|&b| b == 0).next().unwrap_or(&[]);
+        st.cong = match n {
+            b"cubic" => "cubic",
+            b"reno" => "reno",
+            _ => return Err(ENOENT),
+        };
+        return Ok(());
+    }
+    if val.len() < 4 {
+        return Err(EINVAL);
+    }
+    let v = i32::from_le_bytes(val[..4].try_into().unwrap());
+    let v = match (level, name) {
+        (SOL_SOCKET, SO_SNDLOWAT) => return Err(ENOPROTOOPT),
+        // Negative: INT_MAX, then at most half the largest receive buffer.
+        (SOL_SOCKET, SO_RCVLOWAT) => {
+            let v = if v < 0 { i32::MAX } else { v };
+            if stream { v.min(TCP_RCVLOWAT_CAP) } else { v }
+        }
+        // Flags.
+        (SOL_SOCKET, 5 | 6 | 9 | 10 | 29 | 46 | 60) => (v != 0) as i32,
+        (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL) if !(1..=32767).contains(&v) => {
+            return Err(EINVAL);
+        }
+        (IPPROTO_TCP, TCP_KEEPCNT | TCP_SYNCNT) if !(1..=127).contains(&v) => return Err(EINVAL),
+        (IPPROTO_TCP, TCP_MAXSEG) if v != 0 && !(88..=32767).contains(&v) => return Err(EINVAL),
+        (IPPROTO_TCP, TCP_USER_TIMEOUT) if v < 0 => return Err(EINVAL),
+        (IPPROTO_TCP, TCP_DEFER_ACCEPT) => retrans_to_secs(secs_to_retrans(v)),
+        // TCP_FIN_TIMEOUT_MAX is 120 s; 0 means the default.
+        (IPPROTO_TCP, TCP_LINGER2) => {
+            if v < 0 {
+                -1
+            } else if v == 0 {
+                60
+            } else {
+                v.min(120)
+            }
+        }
+        // At least half of SOCK_MIN_RCVBUF.
+        (IPPROTO_TCP, TCP_WINDOW_CLAMP) if v != 0 => v.max(1152),
+        (IPPROTO_TCP, 3 | 12 | 16) => (v != 0) as i32,
+        (0, IP_TTL) if v == -1 => 64,
+        (0, IP_TTL) if !(1..=255).contains(&v) => return Err(EINVAL),
+        (0, IP_MTU_DISCOVER) if !(0..=5).contains(&v) => return Err(EINVAL),
+        (0, 1) => v & 0xff,
+        (0, 11 | 15 | 19 | 24) => (v != 0) as i32,
+        _ => v,
+    };
+    st.opts.insert((level, name), v);
+    Ok(())
+}
+
+/// Half of tcp_rmem's maximum: the most SO_RCVLOWAT can be.
+const TCP_RCVLOWAT_CAP: i32 = 3 << 20;
+
 pub(super) fn int_opt(v: i32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
@@ -388,6 +535,11 @@ struct St {
     reuse: u8,
     rcvtimeo: u64,
     sndtimeo: u64,
+    /// Options kept as set (Linux defaults otherwise).
+    opts: alloc::collections::BTreeMap<(i32, i32), i32>,
+    linger: (i32, i32),
+    /// TCP_CONGESTION.
+    cong: &'static str,
 }
 
 pub struct InetSocket {
@@ -404,6 +556,11 @@ pub struct InetSocket {
 }
 
 impl InetSocket {
+    /// IP_MTU: lo's for local destinations (IP_MAX_MTU), else the wire's.
+    fn path_mtu(&self, to: IpAddress) -> u32 {
+        if self.ns.is_local(to) { 65535 } else { 1500 }
+    }
+
     /// A socket in the caller's network namespace.
     pub fn new(stream: bool, v6: bool) -> Arc<InetSocket> {
         Self::new_in(super::current(), stream, v6)
@@ -1069,6 +1226,7 @@ impl SocketOps for InetSocket {
             .unwrap_or(0);
         let mut st = self.st.lock();
         match (level, name) {
+            (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             (SOL_SOCKET, SO_RCVTIMEO) => st.rcvtimeo = timeval_ns(val),
             (SOL_SOCKET, SO_SNDTIMEO) => st.sndtimeo = timeval_ns(val),
             (IPPROTO_TCP, TCP_NODELAY) => {
@@ -1091,6 +1249,9 @@ impl SocketOps for InetSocket {
                 }
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
+            _ if stored_opt(self.stream, level, name) => {
+                return set_stored(&mut st, self.stream, level, name, val);
+            }
             // Levels neither the socket, IP nor the transport handle.
             (l, _) if !matches!(l, 0 | 1 | 6 | 17 | 41) => return Err(ENOPROTOOPT),
             _ => {} // accepted and ignored (SO_KEEPALIVE, buffer sizes, ...)
@@ -1101,6 +1262,7 @@ impl SocketOps for InetSocket {
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
         let mut st = self.st.lock();
         Ok(match (level, name) {
+            (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             (SOL_SOCKET, SO_TYPE) => int_opt(if self.stream { 1 } else { 2 }),
             (SOL_SOCKET, SO_DOMAIN) => int_opt(if self.v6 { AF_INET6 } else { AF_INET } as i32),
             (IPPROTO_IPV6, IPV6_V6ONLY) => int_opt(st.v6only as i32),
@@ -1127,6 +1289,57 @@ impl SocketOps for InetSocket {
             (IPPROTO_TCP, TCP_NODELAY) => int_opt(st.nodelay as i32),
             // IP_OPTIONS: none (sshd refuses connections carrying any).
             (0, 4) => Vec::new(),
+            (SOL_SOCKET, SO_PROTOCOL) => int_opt(if self.stream { 6 } else { 17 }),
+            (SOL_SOCKET, SO_PASSCRED) => return Err(EOPNOTSUPP),
+            (SOL_SOCKET, SO_INCOMING_CPU) => int_opt(if st.remote.is_some() { 0 } else { -1 }),
+            (SOL_SOCKET, SO_LINGER) => {
+                let mut v = int_opt(st.linger.0);
+                v.extend_from_slice(&st.linger.1.to_le_bytes());
+                v
+            }
+            (IPPROTO_TCP, TCP_CONGESTION) => {
+                // TCP_CA_NAME_MAX bytes, NUL-padded.
+                let c = if st.cong.is_empty() { "cubic" } else { st.cong };
+                let mut v = c.as_bytes().to_vec();
+                v.resize(16, 0);
+                v
+            }
+            (IPPROTO_TCP, TCP_MAXSEG) => {
+                let user = st.opts.get(&(IPPROTO_TCP, TCP_MAXSEG)).copied();
+                let conn = st.remote.filter(|_| !st.listening);
+                int_opt(match (conn, user) {
+                    // The connection's segment size: the path MTU's, as
+                    // the peer's MSS allows.
+                    (Some(r), u) => {
+                        let hdr = if r.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
+                            60
+                        } else {
+                            40
+                        };
+                        let mtu = self.path_mtu(r.addr) as i32 - hdr - 12;
+                        u.filter(|&u| u > 0).map_or(mtu, |u| u.min(mtu))
+                    }
+                    (None, Some(u)) if u > 0 => u,
+                    // TCP_MSS_DEFAULT.
+                    _ => 536,
+                })
+            }
+            (IPPROTO_TCP, TCP_WINDOW_CLAMP) if st.remote.is_some() && !st.listening => int_opt(
+                st.opts
+                    .get(&(IPPROTO_TCP, TCP_WINDOW_CLAMP))
+                    .copied()
+                    .unwrap_or(65535),
+            ),
+            (0, IP_MTU) => match st.remote {
+                Some(r) if !st.listening => int_opt(self.path_mtu(r.addr) as i32),
+                _ => return Err(ENOTCONN),
+            },
+            _ if stored_opt(self.stream, level, name) => int_opt(
+                st.opts
+                    .get(&(level, name))
+                    .copied()
+                    .unwrap_or_else(|| opt_default(level, name)),
+            ),
             _ => int_opt(0),
         })
     }

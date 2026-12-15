@@ -117,3 +117,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 96 | [bpf(2): maps and socket-filter programs](tasks/96-bpf.md) | [~] |
 | 97 | [Syscall restart after interruption](tasks/97-restart.md) | [x] |
 | 98 | [User-mode vDSO](tasks/98-vdso-user.md) | [x] |
+| 100 | [Inet socket options](tasks/100-sockopts.md) | [~] |
