@@ -25,8 +25,12 @@ setsockopt accepted and forgot them.
   probes at once, and disabling it lets an already-due probe go (smoltcp's
   timer can't be cleared). Probes never abort the connection (no
   KEEPCNT), so a dead peer isn't detected.
+- [x] IPV6_UNICAST_HOPS (default 64, -1 resets, 0..255) sets the hop
+  limit of an AF_INET6 socket's packets, inherited by accept; on AF_INET
+  sockets set gives ENOPROTOOPT, get EOPNOTSUPP. A hop limit of 0 goes
+  out as 1 (smoltcp refuses 0). Test: `v6hops` (Linux output).
 - [ ] IP_TTL on an AF_INET6 socket (Linux: v4-mapped traffic only) isn't
-  applied; IPV6_UNICAST_HOPS isn't kept. UDP multicast follows IP_TTL
+  applied. UDP multicast follows IP_TTL
   (Linux: IP_MULTICAST_TTL, default 1).
 - [ ] Still kept, not acted on: TOS on packets, linger on close, user
   timeout, KEEPCNT.
