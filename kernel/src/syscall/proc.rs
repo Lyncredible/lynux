@@ -523,6 +523,7 @@ fn exec_commit(
         }
     }
     release_vfork(me);
+    crate::ns::exec_enter_time();
     *tf = TrapFrame {
         rip: img.entry,
         rsp: img.sp,

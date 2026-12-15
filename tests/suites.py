@@ -31,7 +31,7 @@ def register(test):
     test("netstat", "init=/tests/netstat", ["TEST PASS netstat"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("tcpidle", "init=/tests/tcpidle", ["connected", "idle ok", "TEST PASS tcpidle"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=200)
     test("sysvipc", "init=/tests/sysvipc", ["shm ok", "sem ok", "msg ok", "TEST PASS sysvipc"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
-    test("timens", "init=/tests/timens", ["offsets ok", "child ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("timens", "init=/tests/timens", ["offsets ok", "child ok", "exec ok", "TEST PASS timens"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("oom", "init=/tests/oom", ["adj ok", "memcg ok", "populate ok", "global ok", "TEST PASS oom"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("mountapi", "init=/tests/mountapi", ["fsmount ok", "setattr ok", "open_tree ok", "fspick ok", "held ok", "params ok", "detached ro ok", "pivot ro ok", "sb owner ok", "no leak ok", "TEST PASS mountapi"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

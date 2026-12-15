@@ -168,6 +168,27 @@ pub fn clock_from_ns(id: i32, ns: u64) -> u64 {
     (ns as i64).saturating_sub(off).max(0) as u64
 }
 
+/// execve enters the time namespace for children (Linux
+/// exec_task_namespaces).
+pub fn exec_enter_time() {
+    let t = crate::task::current();
+    let mut n = t.process.ns.lock();
+    if !Arc::ptr_eq(&n.time, &n.time_children) {
+        n.time = n.time_children.clone();
+        n.time.freeze();
+    }
+}
+
+/// The caller's time namespace for children (what execve enters).
+pub fn current_time_children() -> Arc<TimeNs> {
+    crate::task::current()
+        .process
+        .ns
+        .lock()
+        .time_children
+        .clone()
+}
+
 /// The caller's time namespace.
 pub fn current_time() -> Arc<TimeNs> {
     if crate::task::has_current() {
