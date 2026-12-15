@@ -6,6 +6,7 @@ import shutil
 def register(test):
     test("vfs", "test=vfs", ["TEST PASS vfs"], initrd="build/vfs.cpio")
     test("icmp-validate", "test=icmp", ["TEST PASS icmp"])
+    test("ip6-reasm", "test=reasm", ["TEST PASS reasm"])
     test("klog-ring", "test=klog", ["TEST PASS klog"])
     test("hello", "init=/bin/hello", ["TEST PASS hello"], initrd="build/user.cpio")
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")

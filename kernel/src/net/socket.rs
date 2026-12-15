@@ -1045,11 +1045,12 @@ impl SocketOps for InetSocket {
             }
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
-        // 65535 less the UDP header, and the IPv4 header (not in IPv6's
-        // payload length).
+        // 65535 less the UDP header, and the IPv4 header. IPv6 allows
+        // 65527 but the stack can't fragment IPv6 itself, so stop at the
+        // largest packet lo takes whole (65535 bytes).
         if buf.len()
             > if dest.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
-                65527
+                65487
             } else {
                 65507
             }

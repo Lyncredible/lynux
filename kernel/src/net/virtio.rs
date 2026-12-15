@@ -410,15 +410,17 @@ impl phy::TxToken for TxToken<'_> {
             t.looped.push_back(frame);
             return r;
         }
-        if t.q.is_some() {
-            super::packet::tap(t.ns_id, &frame, false, true, t.mac);
-        }
-        if frame.len() > ETH + WIRE_MTU {
-            for f in fragment(&frame, WIRE_MTU) {
-                t.wire(&f);
-            }
+        clamp_mss(&mut frame);
+        let frames = if frame.len() > ETH + WIRE_MTU {
+            fragment(&frame, WIRE_MTU)
         } else {
-            t.wire(&frame);
+            alloc::vec![frame]
+        };
+        for f in frames {
+            if t.q.is_some() {
+                super::packet::tap(t.ns_id, &f, false, true, t.mac);
+            }
+            t.wire(&f);
         }
         r
     }
@@ -429,7 +431,7 @@ const LO_MTU: usize = 65536;
 /// The wire's MTU (the stack's is lo's, 65536: loopback frames go whole).
 const WIRE_MTU: usize = 1500;
 
-/// IPv6 fragment identification.
+/// Fragment identification (IPv4 and IPv6).
 static FRAG_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// Split an IP packet in Ethernet frame `f` into fragments of at most `mtu`
@@ -446,6 +448,13 @@ fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
             }
             let data = &f[ETH + ihl..ETH + total];
             let fo = u16::from_be_bytes([f[ETH + 6], f[ETH + 7]]);
+            // smoltcp sends ident 0: each datagram cut here gets its own,
+            // so the receiver doesn't mix two datagrams' fragments.
+            let ident = if fo & 0x3fff == 0 {
+                (FRAG_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u16).to_be_bytes()
+            } else {
+                [f[ETH + 4], f[ETH + 5]]
+            };
             let (base, more) = ((fo & 0x1fff) as usize * 8, fo & 0x2000 != 0);
             let step = (mtu - ihl) & !7;
             let mut off = 0;
@@ -457,6 +466,7 @@ fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
                 v.extend_from_slice(&data[off..off + n]);
                 let h = &mut v[ETH..ETH + ihl];
                 h[2..4].copy_from_slice(&((ihl + n) as u16).to_be_bytes());
+                h[4..6].copy_from_slice(&ident);
                 let mf = if !last || more { 0x2000 } else { 0 };
                 h[6..8].copy_from_slice(&(mf | ((base + off) / 8) as u16).to_be_bytes());
                 h[10..12].copy_from_slice(&[0, 0]);
@@ -494,33 +504,51 @@ fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
 }
 
 /// IPv6 reassembly (ip6_frag_rcv): fragments by (source, destination,
-/// identification); a datagram not complete within 60 s is dropped, and
-/// at most 8 are pending.
+/// identification); a datagram not complete within 60 s is dropped, at
+/// most 8 are pending, and their data stays under 4 MiB
+/// (ip6frag_high_thresh). Overlapping fragments drop the datagram (RFC
+/// 5722), exact duplicates are ignored, and so is anything past its end.
 #[derive(Default)]
 pub struct Reasm6 {
     pending: Vec<Pending6>,
+    /// Bytes held across `pending`.
+    mem: usize,
 }
+
+const REASM_MEM: usize = 4 << 20;
 
 struct Pending6 {
     key: ([u8; 32], u32),
     /// Frame up to the fragment header, its next header.
     head: Vec<u8>,
     next: u8,
+    /// Fragments by offset: sorted, never overlapping.
     parts: Vec<(usize, Vec<u8>)>,
+    /// Bytes in `parts`.
+    have: usize,
     /// Payload length, once the last fragment came.
     total: Option<usize>,
     since: u64,
 }
 
 impl Reasm6 {
-    /// `f`, or the datagram it completes; None while incomplete.
+    fn drop_at(&mut self, i: usize) {
+        let p = self.pending.remove(i);
+        self.mem -= p.have;
+    }
+
+    /// A received frame: passed on as is, held as a fragment (None), or
+    /// the datagram it completes.
     fn offer(&mut self, f: Vec<u8>) -> Option<Vec<u8>> {
         // A fragment header right after the fixed header.
         if f.len() < ETH + 48 || f[12..14] != [0x86, 0xdd] || f[ETH + 6] != 44 {
             return Some(f);
         }
         let plen = u16::from_be_bytes([f[ETH + 4], f[ETH + 5]]) as usize;
-        let end = (ETH + 40 + plen).min(f.len());
+        if plen < 8 || ETH + 40 + plen > f.len() {
+            return None;
+        }
+        let end = ETH + 40 + plen;
         let fh = &f[ETH + 40..ETH + 48];
         let fo = u16::from_be_bytes([fh[2], fh[3]]);
         let (off, more) = ((fo & !7) as usize, fo & 1 != 0);
@@ -534,61 +562,148 @@ impl Reasm6 {
             v.extend_from_slice(&data);
             return Some(v);
         }
+        // Not the last: a multiple of 8 bytes, and not empty.
+        if more && (data.is_empty() || data.len() & 7 != 0) || off + data.len() > 65535 {
+            return None;
+        }
         let now = crate::arch::time::monotonic_ns();
-        self.pending.retain(|p| now - p.since < 60_000_000_000);
+        let mut k = 0;
+        while k < self.pending.len() {
+            if now - self.pending[k].since >= 60_000_000_000 {
+                self.drop_at(k);
+            } else {
+                k += 1;
+            }
+        }
         let key: ([u8; 32], u32) = (f[ETH + 8..ETH + 40].try_into().unwrap(), id);
         let i = match self.pending.iter().position(|p| p.key == key) {
             Some(i) => i,
             None => {
                 if self.pending.len() >= 8 {
-                    self.pending.remove(0);
+                    self.drop_at(0);
                 }
                 self.pending.push(Pending6 {
                     key,
                     head: f[..ETH + 40].to_vec(),
                     next: fh[0],
                     parts: Vec::new(),
+                    have: 0,
                     total: None,
                     since: now,
                 });
                 self.pending.len() - 1
             }
         };
-        let p = &mut self.pending[i];
-        if off + data.len() > 65535 {
-            self.pending.remove(i);
+        let p = &self.pending[i];
+        let (lo, hi) = (off, off + data.len());
+        let last_end = p.parts.last().map_or(0, |(o, d)| o + d.len());
+        let bad = match (more, p.total) {
+            // A second, different end; or data already past this end.
+            (false, Some(t)) => t != hi,
+            (false, None) => last_end > hi,
+            (true, Some(t)) => hi > t,
+            (true, None) => false,
+        };
+        if bad {
+            self.drop_at(i);
             return None;
         }
+        // Where it goes, and whether it overlaps a neighbor.
+        let at = p.parts.partition_point(|(o, _)| *o < lo);
+        if let Some((o, d)) = p.parts.get(at)
+            && *o == lo
+            && d.len() == data.len()
+        {
+            return None; // a duplicate
+        }
+        let prev_end = at
+            .checked_sub(1)
+            .map_or(0, |j| p.parts[j].0 + p.parts[j].1.len());
+        let next_start = p.parts.get(at).map_or(usize::MAX, |x| x.0);
+        if prev_end > lo || next_start < hi {
+            self.drop_at(i);
+            return None;
+        }
+        // Room for it: the oldest other datagrams go first.
+        while self.mem + data.len() > REASM_MEM {
+            match self.pending.iter().position(|p| p.key != key) {
+                Some(j) => self.drop_at(j),
+                None => {
+                    let j = self.pending.iter().position(|p| p.key == key).unwrap();
+                    self.drop_at(j);
+                    return None;
+                }
+            }
+        }
+        let i = self.pending.iter().position(|p| p.key == key).unwrap();
+        let p = &mut self.pending[i];
         if off == 0 {
             p.head = f[..ETH + 40].to_vec();
             p.next = fh[0];
         }
         if !more {
-            p.total = Some(off + data.len());
+            p.total = Some(hi);
         }
-        p.parts.push((off, data));
-        let total = p.total?;
-        p.parts.sort_by_key(|x| x.0);
-        let mut have = 0;
-        for (o, d) in &p.parts {
-            if *o > have {
-                return None;
-            }
-            have = have.max(o + d.len());
-        }
-        if have < total {
+        p.have += data.len();
+        self.mem += data.len();
+        p.parts.insert(at, (off, data));
+        // Complete: no overlaps, so the bytes held cover 0..total.
+        if p.total != Some(p.have) {
             return None;
         }
+        let total = p.have;
+        self.mem -= total;
         let p = self.pending.remove(i);
         let mut v = p.head;
         v[ETH + 6] = p.next;
         v[ETH + 4..ETH + 6].copy_from_slice(&(total as u16).to_be_bytes());
-        v.resize(ETH + 40 + total, 0);
-        for (o, d) in &p.parts {
-            let n = d.len().min(total.saturating_sub(*o));
-            v[ETH + 40 + o..ETH + 40 + o + n].copy_from_slice(&d[..n]);
+        v.truncate(ETH + 40);
+        for (_, d) in p.parts {
+            v.extend_from_slice(&d);
         }
         Some(v)
+    }
+}
+
+/// A TCP SYN leaving on the wire advertises the wire's MSS (the stack's
+/// MTU is lo's), as Linux's route MTU would: 1460 over IPv4, 1440 over
+/// IPv6.
+fn clamp_mss(f: &mut [u8]) {
+    let (l4, max) = match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if f.len() >= ETH + 20 && f[ETH + 9] == 6 => {
+            let ihl = ((f[ETH] & 0xf) as usize) * 4;
+            (ETH + ihl, WIRE_MTU - 40)
+        }
+        0x86dd if f.len() >= ETH + 40 && f[ETH + 6] == 6 => (ETH + 40, WIRE_MTU - 60),
+        _ => return,
+    };
+    if f.len() < l4 + 20 || f[l4 + 13] & 2 == 0 {
+        return;
+    }
+    let doff = ((f[l4 + 12] >> 4) as usize) * 4;
+    let opts_end = (l4 + doff).min(f.len());
+    let mut i = l4 + 20;
+    while i < opts_end {
+        match f[i] {
+            0 => break,
+            1 => i += 1,
+            2 if i + 4 <= opts_end && f[i + 1] == 4 => {
+                let old = u16::from_be_bytes([f[i + 2], f[i + 3]]);
+                if old as usize > max {
+                    let new = max as u16;
+                    f[i + 2..i + 4].copy_from_slice(&new.to_be_bytes());
+                    // RFC 1624 incremental checksum update.
+                    let c = u16::from_be_bytes([f[l4 + 16], f[l4 + 17]]);
+                    let mut s = (!c as u32) + (!old as u32) + new as u32;
+                    s = (s & 0xffff) + (s >> 16);
+                    s = (s & 0xffff) + (s >> 16);
+                    f[l4 + 16..l4 + 18].copy_from_slice(&(!(s as u16)).to_be_bytes());
+                }
+                return;
+            }
+            _ if i + 1 < opts_end && f[i + 1] >= 2 => i += f[i + 1] as usize,
+            _ => break,
+        }
     }
 }
 
@@ -702,4 +817,64 @@ impl phy::Device for VirtioNet {
         c.max_burst_size = Some(64);
         c
     }
+}
+
+/// In-kernel test (`test=reasm`): IPv6 reassembly on hostile input.
+pub fn ktest() {
+    // A frame with a fragment header: offset `off`, more `m`, `data`.
+    let frag = |id: u32, off: usize, m: bool, data: &[u8], plen: Option<u16>| {
+        let mut f = alloc::vec![0u8; ETH];
+        f[12] = 0x86;
+        f[13] = 0xdd;
+        let pl = plen.unwrap_or((8 + data.len()) as u16);
+        f.extend_from_slice(&[0x60, 0, 0, 0]);
+        f.extend_from_slice(&pl.to_be_bytes());
+        f.extend_from_slice(&[44, 64]);
+        f.extend_from_slice(&[0xfe; 32]);
+        f.extend_from_slice(&[17, 0]);
+        f.extend_from_slice(&((off as u16) | m as u16).to_be_bytes());
+        f.extend_from_slice(&id.to_be_bytes());
+        f.extend_from_slice(data);
+        f
+    };
+    let mut r = Reasm6::default();
+    // Payload length under 8: dropped, no panic.
+    assert!(r.offer(frag(1, 0, true, &[0; 8], Some(4))).is_none());
+    // Fragments past the end: (16,8,M) (24,8,M) (0,8,M) (8,8,last).
+    for (o, m) in [(16, true), (24, true), (0, true), (8, false)] {
+        assert!(r.offer(frag(2, o, m, &[1; 8], None)).is_none());
+    }
+    // Overlap drops the datagram.
+    assert!(r.offer(frag(3, 0, true, &[1; 16], None)).is_none());
+    assert!(r.offer(frag(3, 8, false, &[2; 16], None)).is_none());
+    assert!(r.offer(frag(3, 16, false, &[2; 8], None)).is_none());
+    // A duplicate is ignored; the datagram still completes.
+    assert!(r.offer(frag(4, 0, true, &[7; 16], None)).is_none());
+    assert!(r.offer(frag(4, 0, true, &[7; 16], None)).is_none());
+    let v = r
+        .offer(frag(4, 16, false, &[9; 4], None))
+        .expect("reassembled");
+    assert_eq!(v.len(), ETH + 40 + 20);
+    assert_eq!(v[ETH + 6], 17);
+    assert_eq!(&v[ETH + 40..ETH + 56], &[7; 16]);
+    assert_eq!(&v[ETH + 56..], &[9; 4]);
+    // A flood that never completes stays bounded.
+    let big = alloc::vec![0u8; 1440];
+    for id in 100..200u32 {
+        for k in 0..45 {
+            r.offer(frag(id, k * 1440, true, &big, None));
+        }
+    }
+    assert!(r.mem <= REASM_MEM && r.pending.len() <= 8);
+    let held: usize = r.pending.iter().map(|p| p.have).sum();
+    assert_eq!(held, r.mem);
+    // In order and out of order, with a non-multiple-of-8 last part.
+    let mut r = Reasm6::default();
+    assert!(r.offer(frag(5, 24, false, &[3; 5], None)).is_none());
+    assert!(r.offer(frag(5, 0, true, &[1; 16], None)).is_none());
+    let v = r
+        .offer(frag(5, 16, true, &[2; 8], None))
+        .expect("reassembled");
+    assert_eq!(v.len(), ETH + 40 + 29);
+    assert_eq!(r.mem, 0);
 }
