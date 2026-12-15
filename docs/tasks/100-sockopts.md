@@ -16,8 +16,20 @@ setsockopt accepted and forgot them.
   unless connected), RECVERR, FREEBIND, TRANSPARENT, BIND_ADDRESS_NO_PORT.
 - [x] SO_PROTOCOL; SO_PASSCRED EOPNOTSUPP; SO_INCOMING_CPU -1 until
   connected; TCP-level options on UDP sockets EOPNOTSUPP.
-- [ ] Options are kept, not acted on (keepalive probes, TTL/TOS on
-  packets, linger on close, user timeout).
+- [x] IP_TTL sets the TTL of the socket's packets (UDP and TCP); TCP_NODELAY,
+  IP_TTL and SO_KEEPALIVE apply to a listener's pending connections, and
+  accepted sockets inherit the listener's options. Test: `ttlopt` (Linux
+  output).
+- [x] SO_KEEPALIVE probes every TCP_KEEPIDLE (smoltcp has one interval,
+  not KEEPIDLE then KEEPINTVL/KEEPCNT). Enabling it on an idle connection
+  probes at once, and disabling it lets an already-due probe go (smoltcp's
+  timer can't be cleared). Probes never abort the connection (no
+  KEEPCNT), so a dead peer isn't detected.
+- [ ] IP_TTL on an AF_INET6 socket (Linux: v4-mapped traffic only) isn't
+  applied; IPV6_UNICAST_HOPS isn't kept. UDP multicast follows IP_TTL
+  (Linux: IP_MULTICAST_TTL, default 1).
+- [ ] Still kept, not acted on: TOS on packets, linger on close, user
+  timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
 - Test: `tcpopts` (Linux output).
