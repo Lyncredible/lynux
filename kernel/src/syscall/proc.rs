@@ -157,6 +157,7 @@ fn do_clone(
         *p.cgroup.lock() = me.process.cgroup.lock().clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
+        *p.exe_live.lock() = me.process.exe_live.lock().clone();
         p.nice
             .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         *p.cred.lock() = *me.process.cred.lock();
@@ -336,7 +337,7 @@ pub fn sys_execve(
     let envp = uaccess::read_str_array(envp)?;
     let (node, canon) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let f = file(dirfd)?;
-        (f.node.clone(), f.path.clone())
+        (f.node.clone(), f.cur_path())
     } else {
         let r = lookup_at(dirfd, &p, true)?;
         (r.node, r.path)
@@ -506,6 +507,7 @@ fn exec_commit(
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     crate::arch::msr::wrmsr(crate::arch::msr::KERNEL_GS_BASE, 0);
     *me.process.exe.lock() = String::from(path);
+    *me.process.exe_live.lock() = Some(crate::fs::live::LivePath::new(String::from(path)));
     crate::task::itimer::exec(&me.process);
     crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.

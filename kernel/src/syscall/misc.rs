@@ -1280,10 +1280,10 @@ pub fn sys_name_to_handle_at(
         if dirfd == super::fs::AT_FDCWD {
             let fs = current().fs();
             let fs = fs.lock();
-            (fs.cwd.node.clone(), fs.cwd.path.clone())
+            (fs.cwd.node.clone(), fs.cwd.path())
         } else {
             let f = super::fs::file(dirfd)?;
-            (f.node.clone(), f.path.clone())
+            (f.node.clone(), f.cur_path())
         }
     } else {
         let r = super::fs::lookup_at(dirfd, &s, flags & AT_SYMLINK_FOLLOW != 0)?;
@@ -1356,9 +1356,9 @@ pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, flags: u32) -> KResul
         return Err(EPERM);
     }
     let anchor = if mountdirfd == super::fs::AT_FDCWD {
-        current().fs().lock().cwd.path.clone()
+        current().fs().lock().cwd.path()
     } else {
-        super::fs::file(mountdirfd)?.path.clone()
+        super::fs::file(mountdirfd)?.cur_path()
     };
     let fh = uaccess::read_vec(handle + 8, bytes as usize)?;
     let m = crate::fs::path::mount_entry_at(&anchor);

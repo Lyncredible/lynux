@@ -341,10 +341,7 @@ fn check_in(d: &Domain, path: &str, node: Option<&Arc<dyn Node>>, access: u64) -
 /// The object and its ancestor directories up to the root.
 fn ancestry(path: &str, node: Option<&Arc<dyn Node>>) -> Vec<Id> {
     let fsx = current().fs().lock().clone();
-    let base = Base {
-        node: fsx.root.clone(),
-        path: "/".into(),
-    };
+    let base = Base::new(fsx.root.clone(), "/".into());
     let mut ids = Vec::new();
     ids.push(id_of(&fsx.root));
     let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();

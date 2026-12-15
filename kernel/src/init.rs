@@ -160,10 +160,7 @@ pub fn start(cmdline: &str) {
     let mut argv = vec![init.clone()];
     argv.extend(args);
     let root = path::root();
-    let base = Base {
-        node: root.clone(),
-        path: "/".into(),
-    };
+    let base = Base::new(root.clone(), "/".into());
     let (node, canon) = match path::resolve(&root, &base, &init, true) {
         Ok(r) => (r.node, r.path),
         Err(e) => {
@@ -204,10 +201,7 @@ pub fn start(cmdline: &str) {
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
             root_path: "/".into(),
-            cwd: Base {
-                node: root,
-                path: "/".into(),
-            },
+            cwd: Base::new(root, "/".into()),
             umask: 0o022,
         })),
         sigmask: 0,

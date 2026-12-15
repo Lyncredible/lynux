@@ -273,6 +273,7 @@ pub fn load(
         (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
     };
     let top = load_segments(&mut m, node, &elf, bias, path)?;
+    m.set_live_node(node, &crate::fs::live::LivePath::new(path.into()));
     {
         let (mut sc, mut ec, mut sd, mut ed) = (u64::MAX, 0, 0, 0);
         for p in elf.phdrs.iter().filter(|p| p.ty == PT_LOAD) {
@@ -332,6 +333,7 @@ pub fn load(
             0
         };
         load_segments(&mut m, &inode, &ielf, ibase, &ipath)?;
+        m.set_live_node(&inode, &crate::fs::live::LivePath::new(ipath.clone()));
         interp_base = ibase;
         entry = ibase + ielf.entry;
     }

@@ -2,6 +2,7 @@
 pub mod acl;
 pub mod cpio;
 pub mod ext2;
+pub mod live;
 pub mod locks;
 pub mod path;
 pub mod perm;

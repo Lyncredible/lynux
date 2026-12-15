@@ -35,6 +35,26 @@ struct Mount {
     lock_ro: bool,
 }
 
+/// The mount namespace path `abs` is on in `ns`: its root node and mount
+/// point; None when the table is locked by the caller.
+pub fn mount_at_nowait(ns: &MntNs, abs: &str) -> Option<(Arc<dyn Node>, String)> {
+    {
+        let ms = ns.mounts.lock_unless_held()?;
+        if let Some(m) = ms
+            .iter()
+            .filter(|m| beneath(abs, &m.info.target).is_some())
+            .max_by_key(|m| m.info.target.len())
+        {
+            return Some((m.root.clone(), m.info.target.clone()));
+        }
+    }
+    let r = ns.root.lock_unless_held()?;
+    Some((
+        r.as_ref().map_or_else(root, |r| r.0.clone()),
+        String::from("/"),
+    ))
+}
+
 /// Snapshot of a mounted filesystem for statmount(2) and listmount(2).
 #[derive(Clone)]
 pub struct MountEntry {
@@ -644,7 +664,35 @@ fn same_mount(from: &Arc<dyn Node>, to: &Arc<dyn Node>) -> bool {
 #[derive(Clone)]
 pub struct Base {
     pub node: Arc<dyn Node>,
-    pub path: String,
+    /// Its path, following renames.
+    live: Arc<super::live::LivePath>,
+}
+
+impl Base {
+    pub fn new(node: Arc<dyn Node>, path: String) -> Base {
+        Base {
+            node,
+            live: super::live::LivePath::new(path),
+        }
+    }
+
+    /// With the mount namespace and root given (callers holding the
+    /// task's fs context).
+    pub fn new_in(node: Arc<dyn Node>, path: String, ns: u64, root: &str) -> Base {
+        Base {
+            node,
+            live: super::live::LivePath::new_in(ns, root.into(), path),
+        }
+    }
+
+    pub fn path(&self) -> String {
+        self.live.get()
+    }
+
+    /// The directory was removed (getcwd: ENOENT).
+    pub fn deleted(&self) -> bool {
+        self.live.deleted()
+    }
 }
 
 pub struct Resolved {
@@ -724,7 +772,7 @@ fn walk(
     let (root, root_comps): (Arc<dyn Node>, Vec<String>) = if anchored {
         (
             base.node.clone(),
-            split(&base.path).map(|s| s.to_string()).collect(),
+            split(&base.path()).map(|s| s.to_string()).collect(),
         )
     } else {
         (root.clone(), Vec::new())
@@ -748,7 +796,7 @@ fn walk(
     } else {
         (
             base.node.clone(),
-            split(&base.path).map(|s| s.to_string()).collect(),
+            split(&base.path()).map(|s| s.to_string()).collect(),
         )
     };
     let trailing_slash = path.ends_with('/');
@@ -1008,11 +1056,12 @@ fn rebase(
 ) {
     for f in contexts(ns) {
         let mut c = f.lock();
-        let cwd_abs = abs_path(&c.root_path, &c.cwd.path);
+        let cwd_abs = abs_path(&c.root_path, &c.cwd.path());
         let cwd = map(&cwd_abs).unwrap_or(cwd_abs);
         c.root_path = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
         if !fix(&mut c) {
-            c.cwd.path = beneath(&cwd, &c.root_path).unwrap_or_else(|| "/".into());
+            let p = beneath(&cwd, &c.root_path).unwrap_or_else(|| "/".into());
+            c.cwd = Base::new_in(c.cwd.node.clone(), p, ns.id, &c.root_path);
         }
     }
 }
@@ -1140,6 +1189,7 @@ pub fn pivot_root(
     }
     let (o, n, pr) = (old_abs.to_string(), new_abs.to_string(), put_rel.clone());
     let nr = new_root.clone();
+    let nsid = ns.id;
     rebase(
         &ns,
         &|p| beneath(p, &n).or_else(|| beneath(p, &o).map(|r| abs_path(&pr, &r))),
@@ -1149,10 +1199,7 @@ pub fn pivot_root(
                 c.root_path = "/".into();
             }
             if key(&c.cwd.node) == ok {
-                c.cwd = Base {
-                    node: nr.clone(),
-                    path: "/".into(),
-                };
+                c.cwd = Base::new_in(nr.clone(), "/".into(), nsid, "/");
                 return true;
             }
             false

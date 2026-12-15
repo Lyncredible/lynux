@@ -51,13 +51,7 @@ fn base_for_r(dirfd: i32, p: &str, r: Option<path::Restrict>) -> KResult<(Arc<dy
     if file.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    Ok((
-        root,
-        Base {
-            node: file.node.clone(),
-            path: file.path.clone(),
-        },
-    ))
+    Ok((root, Base::new(file.node.clone(), file.cur_path())))
 }
 
 pub fn lookup_at(dirfd: i32, p: &str, follow: bool) -> KResult<Resolved> {
@@ -103,8 +97,8 @@ pub(super) fn deny_ro_via(n: &Arc<dyn Node>, v: &Via) -> KResult<()> {
     }
     match v {
         Via::Entry(r) => deny_ro(&r.path),
-        Via::Fd(f) => deny_ro(&f.path),
-        Via::Cwd => deny_ro(&current().fs().lock().cwd.path.clone()),
+        Via::Fd(f) => deny_ro(&f.cur_path()),
+        Via::Cwd => deny_ro(&current().fs().lock().cwd.path()),
     }
 }
 
@@ -192,15 +186,8 @@ fn open_node_r(
                     lookup_at_r(dirfd, p, follow, restrict)?
                 } else if n.kind() == Kind::Symlink && follow {
                     let root = current().fs().lock().root.clone();
-                    let target = path::resolve(
-                        &root,
-                        &Base {
-                            node: dir.clone(),
-                            path: dpath.clone(),
-                        },
-                        &name,
-                        true,
-                    );
+                    let target =
+                        path::resolve(&root, &Base::new(dir.clone(), dpath.clone()), &name, true);
                     match target {
                         Ok(r) => r,
                         Err(ENOENT) => {
@@ -862,8 +849,8 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
     let path = match &via {
         Via::Entry(r) => r.path.clone(),
-        Via::Fd(f) => f.path.clone(),
-        Via::Cwd => current().fs().lock().cwd.path.clone(),
+        Via::Fd(f) => f.cur_path(),
+        Via::Cwd => current().fs().lock().cwd.path(),
     };
     let m = crate::fs::path::file_mount(&path, &n);
     let s = n.stat();
@@ -1022,7 +1009,11 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
 }
 
 pub fn sys_getcwd(buf: u64, size: u64) -> KResult<u64> {
-    let p = current().fs().lock().cwd.path.clone();
+    let c = current().fs().lock().cwd.clone();
+    if c.deleted() {
+        return Err(ENOENT);
+    }
+    let p = c.path();
     if p.len() + 1 > size as usize {
         return Err(ERANGE);
     }
@@ -1039,10 +1030,8 @@ fn set_cwd(r: Resolved) -> KResult<u64> {
     if r.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    current().fs().lock().cwd = Base {
-        node: r.node,
-        path: r.path,
-    };
+    let b = Base::new(r.node, r.path);
+    current().fs().lock().cwd = b;
     Ok(0)
 }
 
@@ -1055,7 +1044,7 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
     let f = file(fd)?;
     set_cwd(Resolved {
         node: f.node.clone(),
-        path: f.path.clone(),
+        path: f.cur_path(),
         parent: None,
     })
 }
@@ -1132,12 +1121,22 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
         perm::may_delete(&*dir, &**c)?;
     }
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
+    crate::fs::live::removed(&entry_path(&dpath, &name));
     if let Some(c) = child {
         crate::inotify::unhash(&*dir, &name, &*c);
         crate::inotify::dir_event(&*dir, &name, Some(&*c), crate::inotify::IN_DELETE, 0);
         crate::inotify::unlinked(&c, 1);
     }
     Ok(0)
+}
+
+/// The path of entry `name` in directory `dir`.
+fn entry_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("{dir}/{name}")
+    }
 }
 
 pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64> {
@@ -1177,6 +1176,14 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
         return Ok(0);
     }
     {
+        let (o, n) = (entry_path(&opath, &oname), entry_path(&npath, &nname));
+        let exchange = flags & 2 != 0;
+        if target.is_some() && !exchange {
+            crate::fs::live::removed(&n);
+        }
+        crate::fs::live::renamed(&o, &n, exchange);
+    }
+    {
         use crate::inotify::*;
         if let Some(t) = &target {
             unhash(&*ndir, &nname, &**t);
@@ -1212,8 +1219,8 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
     perm::may_link(&*target)?;
     let src = match &via {
         Via::Entry(r) => r.path.clone(),
-        Via::Fd(f) => f.path.clone(),
-        Via::Cwd => current().fs().lock().cwd.path.clone(),
+        Via::Fd(f) => f.cur_path(),
+        Via::Cwd => current().fs().lock().cwd.path(),
     };
     let src_dir = match src.rsplit_once('/') {
         Some(("", _)) | None => "/",

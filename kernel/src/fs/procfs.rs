@@ -509,9 +509,10 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
             let mut target = if v.name.is_empty() {
                 String::from("/dev/zero")
             } else {
-                v.name.clone()
+                v.live.as_ref().map_or_else(|| v.name.clone(), |l| l.get())
             };
-            if node.stat().nlink == 0 && !target.ends_with(" (deleted)") {
+            let gone = v.live.as_ref().is_some_and(|l| l.deleted());
+            if (gone || node.stat().nlink == 0) && !target.ends_with(" (deleted)") {
                 target += " (deleted)";
             }
             let mode = (if v.fmode & 1 != 0 { 0o400 } else { 0 })
@@ -754,9 +755,10 @@ impl Node for Dir {
 
 fn file_desc(f: &crate::fd::File) -> String {
     if !f.path.is_empty() {
-        let mut p = path::display_path(&f.path);
-        // An open file whose last name is gone.
-        if f.node.kind() == Kind::File && f.node.stat().nlink == 0 && !p.ends_with(" (deleted)") {
+        let mut p = path::display_path(&f.cur_path());
+        // An open file whose entry (or last name) is gone.
+        let gone = f.unlinked() || (f.node.kind() == Kind::File && f.node.stat().nlink == 0);
+        if gone && !p.ends_with(" (deleted)") {
             p += " (deleted)";
         }
         return p;
@@ -835,7 +837,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
             Ok(Arc::new(Link {
                 ino: sel.ino(2, fd as u32),
                 target: Box::new(move || Ok(file_desc(&f))),
-                magic: Some(Box::new(move || Some((f2.node.clone(), f2.path.clone())))),
+                magic: Some(Box::new(move || Some((f2.node.clone(), f2.cur_path())))),
             }) as Arc<dyn Node>)
         }),
     })
@@ -1430,9 +1432,17 @@ fn format_vma_line(v: &crate::mm::vm::Vma) -> String {
         (Some(_), true, Some(n)) => format!("[anon_shmem:{n}]"),
         (Some(_), true, None) => "/dev/zero".into(),
         (None, true, Some(n)) => format!("[anon:{n}]"),
-        _ => v.name.replace('\n', "\\012"),
+        _ => v
+            .live
+            .as_ref()
+            .map_or_else(|| v.name.clone(), |l| l.get())
+            .replace('\n', "\\012"),
     };
-    if st.is_some_and(|s| s.nlink == 0) && !name.ends_with(" (deleted)") && v.anon_name.is_none() {
+    let gone = v.live.as_ref().is_some_and(|l| l.deleted());
+    if (gone || st.is_some_and(|s| s.nlink == 0))
+        && !name.ends_with(" (deleted)")
+        && v.anon_name.is_none()
+    {
         name += " (deleted)";
     }
     if !name.is_empty() {
@@ -2372,7 +2382,12 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     ino,
                     target: Box::new(move || {
                         let p = task::find_process(pid).ok_or(ENOENT)?;
-                        Ok(p.exe.lock().clone())
+                        let live = p.exe_live.lock().clone();
+                        Ok(match live {
+                            Some(l) if l.deleted() => l.get() + " (deleted)",
+                            Some(l) => l.get(),
+                            None => p.exe.lock().clone(),
+                        })
                     }),
                     magic: None,
                 }),
@@ -2383,7 +2398,12 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                         target: Box::new(move || {
                             let t = sel.thread()?;
                             Ok(if is_cwd {
-                                t.fs().lock().cwd.path.clone()
+                                let c = t.fs().lock().cwd.clone();
+                                let mut p = c.path();
+                                if c.deleted() {
+                                    p += " (deleted)";
+                                }
+                                p
                             } else {
                                 "/".into()
                             })

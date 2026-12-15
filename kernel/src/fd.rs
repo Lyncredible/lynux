@@ -34,6 +34,8 @@ pub struct File {
     pub flags: AtomicU32,
     /// Canonical path at open time ("" for anonymous objects).
     pub path: String,
+    /// The path now (renames), and whether its entry is gone.
+    pub live: Option<Arc<crate::fs::live::LivePath>>,
     /// Directory iteration cursor: (cookie, name) last returned by getdents.
     pub dir_cursor: SpinLock<Option<(u64, String)>>,
     /// Directory entry it was opened through (inotify).
@@ -75,13 +77,29 @@ impl Drop for File {
 }
 
 impl File {
+    /// The path now (following renames).
+    pub fn cur_path(&self) -> String {
+        self.live
+            .as_ref()
+            .map_or_else(|| self.path.clone(), |l| l.get())
+    }
+
+    /// Its entry was removed (unlink, rmdir, renamed over).
+    pub fn unlinked(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| l.deleted())
+    }
+
     pub fn new(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
         crate::fs::path::mnt_ref_hold(&path);
+        let live = path
+            .starts_with('/')
+            .then(|| crate::fs::live::LivePath::new(path.clone()));
         let f = Arc::new(File {
             node,
             pos: SpinLock::new(0),
             flags: AtomicU32::new(flags & !O_CLOEXEC),
             path,
+            live,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
             landlock_denied: core::sync::atomic::AtomicU64::new(0),
@@ -94,11 +112,15 @@ impl File {
     }
     pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
         crate::fs::path::mnt_ref_hold(&path);
+        let live = path
+            .starts_with('/')
+            .then(|| crate::fs::live::LivePath::new(path.clone()));
         let f = Arc::new(File {
             node,
             pos: SpinLock::new(0),
             flags: AtomicU32::new(flags & !O_CLOEXEC),
             path,
+            live,
             dir_cursor: SpinLock::new(None),
             dentry: SpinLock::new(None),
             landlock_denied: core::sync::atomic::AtomicU64::new(0),

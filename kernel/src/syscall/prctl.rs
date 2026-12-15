@@ -704,8 +704,9 @@ fn set_exe_file(fd: u32) -> KResult<()> {
     if m.vmas.values().any(|v| v.file.is_some() && v.name == old) {
         return Err(EBUSY);
     }
-    *t.process.exe.lock() = f.path.clone();
-    m.exe = Some(f.path.clone());
+    *t.process.exe.lock() = f.cur_path();
+    *t.process.exe_live.lock() = f.live.clone();
+    m.exe = Some(f.cur_path());
     Ok(())
 }
 

@@ -11,10 +11,7 @@ fn hex(b: &[u8]) -> u64 {
 
 /// Returns number of entries unpacked.
 pub fn unpack(data: &[u8], root: &Arc<dyn Node>) -> KResult<usize> {
-    let base = Base {
-        node: root.clone(),
-        path: "/".into(),
-    };
+    let base = Base::new(root.clone(), "/".into());
     let mut off = 0usize;
     let mut count = 0;
     let mut inodes: BTreeMap<u64, Arc<dyn Node>> = BTreeMap::new();
