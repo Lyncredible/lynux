@@ -17,5 +17,6 @@ Was: socket(AF_PACKET) gave EAFNOSUPPORT.
 - [x] TPACKET RX rings: see [95](95-tpacket.md).
 - [x] /proc/net/packet (test `procpkt`; Rmem counts queued bytes, not
   skb truesize).
-- [ ] SOCK_PACKET; fanout.
+- [x] PACKET_FANOUT (`fanout`): join rules, unique ids, member limits, lb, hash, cpu, rnd, qm, rollover (type and flag, with stats), cbpf data. SO_RCVBUF sets the queue limit (frames charged with skb overhead).
+- [ ] SOCK_PACKET; eBPF fanout programs.
 - Test: `packet` (Linux output, lo only).

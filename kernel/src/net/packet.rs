@@ -39,7 +39,34 @@ const PACKET_HDRLEN: i32 = 11;
 const PACKET_RESERVE: i32 = 12;
 const PACKET_LOSS: i32 = 14;
 const PACKET_TIMESTAMP: i32 = 17;
+const PACKET_FANOUT: i32 = 18;
+const PACKET_ROLLOVER_STATS: i32 = 21;
+const PACKET_FANOUT_DATA: i32 = 22;
 const PACKET_IGNORE_OUTGOING: i32 = 23;
+
+// Fanout types, and flags (the high byte of type_flags).
+const FANOUT_HASH: u8 = 0;
+const FANOUT_LB: u8 = 1;
+const FANOUT_CPU: u8 = 2;
+const FANOUT_ROLLOVER: u8 = 3;
+const FANOUT_RND: u8 = 4;
+const FANOUT_CBPF: u8 = 6;
+const FANOUT_EBPF: u8 = 7;
+const FANOUT_FLAG_ROLLOVER: u8 = 0x10;
+const FANOUT_FLAG_UNIQUEID: u8 = 0x20;
+const FANOUT_FLAG_IGNORE_OUTGOING: u8 = 0x40;
+const FANOUT_DEF_MAX: u32 = 256;
+const FANOUT_MAX: u32 = 65536;
+/// The memory charged for a frame of `len` bytes (skb truesize): its data
+/// with headroom and skb_shared_info, rounded to the kmalloc size, plus
+/// the sk_buff.
+fn truesize(len: usize) -> usize {
+    (len + 64 + 320).next_power_of_two() + 256
+}
+/// Smallest SO_RCVBUF (SOCK_MIN_RCVBUF), and the cap on a set value
+/// (net.core.rmem_max).
+const MIN_RCVBUF: usize = 2304;
+const RMEM_MAX: usize = 4194304;
 
 pub const PACKET_HOST: u8 = 0;
 pub const PACKET_BROADCAST: u8 = 1;
@@ -65,12 +92,15 @@ struct Frame {
     src: [u8; 6],
     /// Checksum left to the device (loopback TCP/UDP: CHECKSUM_PARTIAL).
     partial: bool,
+    /// Charged to the receive buffer (truesize).
+    charge: usize,
 }
 
 struct Inner {
     proto: u16,
     ifindex: u32,
     rx: VecDeque<Frame>,
+    /// Receive memory in use (sk_rmem_alloc).
     queued: usize,
     rcvtimeo: u64,
     auxdata: bool,
@@ -84,6 +114,47 @@ struct Inner {
     drops: u32,
     /// PACKET_RX_RING: frames go here instead of `rx`.
     ring: Option<super::tpacket::Ring>,
+    rcvbuf: usize,
+    /// The fanout group joined (left only by closing).
+    fanout: Option<Arc<SpinLock<Group>>>,
+    rollover: Option<Rollover>,
+}
+
+/// A PACKET_FANOUT group: one protocol hook whose frames go to one
+/// member each.
+struct Group {
+    id: u16,
+    ns: u64,
+    ty: u8,
+    flags: u8,
+    max: u32,
+    proto: u16,
+    ifindex: u32,
+    /// In join order; a leaving member's slot takes the last one.
+    members: Vec<Weak<PacketSocket>>,
+    rr: u32,
+    /// FANOUT_CBPF: picks the member.
+    prog: Option<Arc<Vec<super::filter::Insn>>>,
+}
+
+/// A member's rollover state (PACKET_ROLLOVER_STATS).
+#[derive(Default)]
+struct Rollover {
+    /// Where the last rollover went.
+    sock: usize,
+    num: u64,
+    huge: u64,
+    failed: u64,
+}
+
+static GROUPS: SpinLock<Vec<Arc<SpinLock<Group>>>> = SpinLock::new(Vec::new());
+static NEXT_ID: SpinLock<u16> = SpinLock::new(0);
+
+#[derive(PartialEq, Clone, Copy)]
+enum Room {
+    None,
+    Low,
+    Normal,
 }
 
 pub struct PacketSocket {
@@ -103,8 +174,7 @@ pub struct PacketSocket {
 static ALL: SpinLock<Vec<Weak<PacketSocket>>> = SpinLock::new(Vec::new());
 
 /// /proc/net/packet for namespace `net_id`. Linux's refcount is 3 for a
-/// socket hooked to a protocol (running), else 2; Rmem counts queued
-/// bytes rather than skb truesize; the address is hidden.
+/// socket hooked to a protocol (running), else 2; the address is hidden.
 pub fn proc_net(net_id: u64) -> String {
     let socks: Vec<Arc<PacketSocket>> = ALL
         .lock()
@@ -167,6 +237,9 @@ impl PacketSocket {
                 packets: 0,
                 drops: 0,
                 ring: None,
+                rcvbuf: RCVBUF,
+                fanout: None,
+                rollover: None,
             }),
             filter: SockFilter::default(),
             sending: AtomicU32::new(0),
@@ -246,11 +319,14 @@ impl PacketSocket {
             }
             return;
         }
-        if i.queued + keep > RCVBUF {
+        // packet_rcv: dropped once what is queued reaches the buffer (the
+        // first frame always gets in).
+        if i.queued >= i.rcvbuf {
             i.drops = i.drops.wrapping_add(1);
             return;
         }
-        i.queued += keep;
+        let charge = truesize(f.len());
+        i.queued += charge;
         i.packets = i.packets.wrapping_add(1);
         i.rx.push_back(Frame {
             data: f[off..off + keep].to_vec(),
@@ -261,6 +337,7 @@ impl PacketSocket {
             proto: ethertype,
             src: f[6..12].try_into().unwrap(),
             partial,
+            charge,
         });
     }
 
@@ -284,6 +361,324 @@ impl PacketSocket {
         }
         v
     }
+}
+
+impl PacketSocket {
+    /// Room for a frame of `len` (packet_rcv_has_room): normal while more
+    /// than a quarter of the buffer is free.
+    fn room(&self, len: usize) -> Room {
+        let i = self.inner.lock();
+        if i.ring.is_some() {
+            return Room::Normal;
+        }
+        let used = i.queued + truesize(len);
+        match i.rcvbuf.checked_sub(used) {
+            Some(a) if a > i.rcvbuf / 4 => Room::Normal,
+            Some(a) if a > 0 => Room::Low,
+            _ => Room::None,
+        }
+    }
+
+    /// PACKET_FANOUT: join (or create) group `id` of this namespace.
+    fn join(&self, v: &[u8]) -> KResult<()> {
+        // An int, or struct fanout_args.
+        if v.len() != 4 && v.len() != 8 {
+            return Err(EINVAL);
+        }
+        let mut a = [0u8; 8];
+        let n = v.len().min(8);
+        a[..n].copy_from_slice(&v[..n]);
+        let mut id = u16::from_le_bytes([a[0], a[1]]);
+        let ty = a[2];
+        let mut flags = a[3];
+        let max = u32::from_le_bytes(a[4..8].try_into().unwrap());
+        let rollover = ty == FANOUT_ROLLOVER || flags & FANOUT_FLAG_ROLLOVER != 0;
+        if ty > FANOUT_EBPF || ty == FANOUT_ROLLOVER && flags & FANOUT_FLAG_ROLLOVER != 0 {
+            return Err(EINVAL);
+        }
+        if max > FANOUT_MAX {
+            return Err(EINVAL);
+        }
+        let me = ALL
+            .lock()
+            .iter()
+            .find(|w| core::ptr::eq(w.as_ptr(), self))
+            .cloned()
+            .ok_or(EINVAL)?;
+        let mut groups = GROUPS.lock();
+        let (proto, ifindex) = {
+            let i = self.inner.lock();
+            if i.fanout.is_some() {
+                return Err(EALREADY);
+            }
+            (i.proto, i.ifindex)
+        };
+        let ns = self.ns.id;
+        if flags & FANOUT_FLAG_UNIQUEID != 0 {
+            if id != 0 {
+                return Err(EINVAL);
+            }
+            let mut next = NEXT_ID.lock();
+            let start = *next;
+            loop {
+                let c = *next;
+                *next = next.wrapping_add(1);
+                if !groups.iter().any(|g| {
+                    let g = g.lock();
+                    g.ns == ns && g.id == c
+                }) {
+                    id = c;
+                    break;
+                }
+                if *next == start {
+                    return Err(ENOMEM);
+                }
+            }
+            flags &= !FANOUT_FLAG_UNIQUEID;
+        }
+        let found = groups
+            .iter()
+            .find(|g| {
+                let g = g.lock();
+                g.ns == ns && g.id == id
+            })
+            .cloned();
+        if let Some(g) = &found {
+            let g = g.lock();
+            if g.flags != flags || max != 0 && max != g.max {
+                return Err(EINVAL);
+            }
+        }
+        let g = found.clone().unwrap_or_else(|| {
+            Arc::new(SpinLock::new(Group {
+                id,
+                ns,
+                ty,
+                flags,
+                max: if max == 0 { FANOUT_DEF_MAX } else { max },
+                proto,
+                ifindex,
+                members: Vec::new(),
+                rr: 0,
+                prog: None,
+            }))
+        });
+        {
+            let mut gl = g.lock();
+            let running = proto != 0;
+            if !running || gl.ty != ty || gl.proto != proto || gl.ifindex != ifindex {
+                return Err(EINVAL);
+            }
+            if gl.members.len() as u32 >= gl.max {
+                return Err(ENOSPC);
+            }
+            gl.members.push(me);
+        }
+        if found.is_none() {
+            groups.push(g.clone());
+        }
+        let mut i = self.inner.lock();
+        i.fanout = Some(g);
+        if rollover {
+            i.rollover = Some(Rollover::default());
+        }
+        Ok(())
+    }
+
+    /// PACKET_FANOUT_DATA: the group's program (CBPF, EBPF groups only).
+    fn fanout_data(&self, v: &[u8]) -> KResult<()> {
+        let g = self.inner.lock().fanout.clone().ok_or(EINVAL)?;
+        let ty = g.lock().ty;
+        match ty {
+            FANOUT_CBPF => {
+                if self.filter.locked() {
+                    return Err(EPERM);
+                }
+                let p = super::filter::load_fprog(v)?;
+                g.lock().prog = Some(p);
+                Ok(())
+            }
+            FANOUT_EBPF => {
+                if self.filter.locked() {
+                    return Err(EPERM);
+                }
+                if v.len() != 4 {
+                    return Err(EINVAL);
+                }
+                let fd = i32::from_le_bytes(v[..4].try_into().unwrap());
+                crate::syscall::fs::file(fd)?;
+                Err(EINVAL)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+impl Drop for PacketSocket {
+    fn drop(&mut self) {
+        let Some(g) = self.inner.get_mut().fanout.take() else {
+            return;
+        };
+        let mut groups = GROUPS.lock();
+        let empty = {
+            let mut gl = g.lock();
+            let me = self as *const PacketSocket;
+            if let Some(k) = gl
+                .members
+                .iter()
+                .position(|w| core::ptr::eq(w.as_ptr(), me))
+            {
+                gl.members.swap_remove(k);
+            }
+            gl.members.is_empty()
+        };
+        if empty {
+            groups.retain(|x| !Arc::ptr_eq(x, &g));
+        }
+    }
+}
+
+/// A flow hash of the frame's addresses, protocol and ports.
+fn flow_hash(f: &[u8]) -> u32 {
+    let n = &f[ETH_HLEN..];
+    let key: &[u8] = match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if n.len() >= 20 => {
+            let ihl = (n[0] & 15) as usize * 4;
+            let mut k = n[12..20].to_vec();
+            k.push(n[9]);
+            if matches!(n[9], 6 | 17) && n.len() >= ihl + 4 {
+                k.extend_from_slice(&n[ihl..ihl + 4]);
+            }
+            return fnv(&k);
+        }
+        0x86dd if n.len() >= 40 => {
+            let mut k = n[8..40].to_vec();
+            k.push(n[6]);
+            if matches!(n[6], 6 | 17) && n.len() >= 44 {
+                k.extend_from_slice(&n[40..44]);
+            }
+            return fnv(&k);
+        }
+        _ => n,
+    };
+    fnv(key)
+}
+
+fn fnv(b: &[u8]) -> u32 {
+    b.iter().fold(0x811c_9dc5u32, |h, &x| {
+        (h ^ x as u32).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Pick a member for a frame (fanout_demux_rollover): from the last
+/// rollover target on, the first with normal room other than the one
+/// tried (`try_self`); `idx` itself when none.
+fn rollover(m: &[Arc<PacketSocket>], idx: usize, try_self: bool, len: usize) -> usize {
+    let num = m.len();
+    let po = &m[idx];
+    let mut room = Room::None;
+    if try_self {
+        room = po.room(len);
+        if room != Room::None {
+            return idx;
+        }
+    }
+    let j = po
+        .inner
+        .lock()
+        .rollover
+        .as_ref()
+        .map_or(0, |r| r.sock)
+        .min(num - 1);
+    let mut i = j;
+    loop {
+        if !(try_self && i == idx) && m[i].room(len) == Room::Normal {
+            if let Some(r) = po.inner.lock().rollover.as_mut() {
+                if i != j {
+                    r.sock = i;
+                }
+                r.num += 1;
+                if room == Room::Low {
+                    r.huge += 1;
+                }
+            }
+            return i;
+        }
+        i += 1;
+        if i == num {
+            i = 0;
+        }
+        if i == j {
+            break;
+        }
+    }
+    if let Some(r) = po.inner.lock().rollover.as_mut() {
+        r.failed += 1;
+    }
+    idx
+}
+
+/// Deliver a frame to one member of group `g`.
+fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, partial: bool) {
+    let ethertype = u16::from_be_bytes([f[12], f[13]]);
+    let (members, idx, flags) = {
+        let mut gl = g.lock();
+        if gl.ifindex != 0 && gl.ifindex != ifindex
+            || gl.proto != ETH_P_ALL && gl.proto != ethertype
+            || pkttype == PACKET_OUTGOING
+                && (gl.proto != ETH_P_ALL || gl.flags & FANOUT_FLAG_IGNORE_OUTGOING != 0)
+        {
+            return;
+        }
+        let m: Vec<Arc<PacketSocket>> = gl.members.iter().filter_map(Weak::upgrade).collect();
+        if m.is_empty() {
+            return;
+        }
+        let num = m.len() as u32;
+        let idx = match gl.ty {
+            FANOUT_HASH => flow_hash(f) % num,
+            FANOUT_LB => {
+                gl.rr = gl.rr.wrapping_add(1);
+                gl.rr % num
+            }
+            FANOUT_CPU => crate::smp::cpu_id() % num,
+            FANOUT_RND => crate::dev::random_u64() as u32 % num,
+            FANOUT_CBPF => gl.prog.as_ref().map_or(0, |p| {
+                // packet_rcv_fanout: skb->data is the network header for
+                // received frames, the MAC header for outgoing taps.
+                let pk = Packet {
+                    data: if pkttype == PACKET_OUTGOING {
+                        f
+                    } else {
+                        &f[ETH_HLEN..]
+                    },
+                    net: &f[ETH_HLEN..],
+                    protocol: ethertype,
+                    dev: Some((
+                        ifindex,
+                        if ifindex == 1 {
+                            ARPHRD_LOOPBACK
+                        } else {
+                            ARPHRD_ETHER
+                        },
+                    )),
+                };
+                super::filter::run_prog(p, &pk) % num
+            }),
+            // QM (queue 0), ROLLOVER (from the first), EBPF (no program).
+            _ => 0,
+        } as usize;
+        (m, idx, (gl.ty, gl.flags))
+    };
+    let len = f.len();
+    let idx = if flags.0 == FANOUT_ROLLOVER {
+        rollover(&members, idx, false, len)
+    } else if flags.1 & FANOUT_FLAG_ROLLOVER != 0 {
+        rollover(&members, idx, true, len)
+    } else {
+        idx
+    };
+    members[idx].offer(f, ifindex, pkttype, partial);
 }
 
 /// Whether a loopback frame is real traffic Linux would show on lo (not
@@ -347,8 +742,20 @@ pub fn tap(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6]) {
         };
         (2, t, false)
     };
+    let mut groups: Vec<Arc<SpinLock<Group>>> = Vec::new();
     for s in socks {
-        s.offer(&f, ifindex, pkttype, partial);
+        let g = s.inner.lock().fanout.clone();
+        match g {
+            Some(g) => {
+                if !groups.iter().any(|x| Arc::ptr_eq(x, &g)) {
+                    groups.push(g);
+                }
+            }
+            None => s.offer(&f, ifindex, pkttype, partial),
+        }
+    }
+    for g in &groups {
+        fanout_rcv(g, &f, ifindex, pkttype, partial);
     }
     super::wake();
 }
@@ -379,6 +786,9 @@ impl SocketOps for PacketSocket {
             return Err(ENODEV);
         }
         let mut i = self.inner.lock();
+        if i.fanout.is_some() {
+            return Err(EINVAL);
+        }
         i.ifindex = ifindex as u32;
         if proto != 0 {
             i.proto = proto;
@@ -465,7 +875,7 @@ impl SocketOps for PacketSocket {
             } else {
                 let f = i.rx.pop_front();
                 if let Some(f) = &f {
-                    i.queued -= f.data.len();
+                    i.queued -= f.charge;
                 }
                 f
             };
@@ -542,6 +952,20 @@ impl SocketOps for PacketSocket {
         let mut i = self.inner.lock();
         match (level, name) {
             (1, 20) => i.rcvtimeo = timeval_ns(v),
+            // SO_RCVBUF: doubled for overhead, within [MIN_RCVBUF, 2 * rmem_max].
+            (1, 8) => {
+                // An unsigned value: negative ones are huge (rmem_max).
+                let x = iv.ok_or(EINVAL)? as u32 as usize;
+                i.rcvbuf = (x.min(RMEM_MAX) * 2).max(MIN_RCVBUF);
+            }
+            (SOL_PACKET, PACKET_FANOUT) => {
+                drop(i);
+                return self.join(v);
+            }
+            (SOL_PACKET, PACKET_FANOUT_DATA) => {
+                drop(i);
+                return self.fanout_data(v);
+            }
             (1, _) => {}
             (SOL_PACKET, PACKET_ADD_MEMBERSHIP | PACKET_DROP_MEMBERSHIP) => {
                 // struct packet_mreq: the interface must exist.
@@ -602,7 +1026,19 @@ impl SocketOps for PacketSocket {
         Ok(match (level, name) {
             (1, 3) => int_opt(self.ty as i32), // SO_TYPE
             (1, 4) => int_opt(0),              // SO_ERROR
-            (1, 7) | (1, 8) => int_opt(RCVBUF as i32),
+            (1, 7) => int_opt(RCVBUF as i32),
+            (1, 8) => int_opt(i.rcvbuf as i32),
+            (SOL_PACKET, PACKET_FANOUT) => int_opt(i.fanout.as_ref().map_or(0, |g| {
+                let g = g.lock();
+                g.id as i32 | (g.ty as i32) << 16 | (g.flags as i32) << 24
+            })),
+            (SOL_PACKET, PACKET_ROLLOVER_STATS) => {
+                let r = i.rollover.as_ref().ok_or(EINVAL)?;
+                let mut v = r.num.to_le_bytes().to_vec();
+                v.extend_from_slice(&r.huge.to_le_bytes());
+                v.extend_from_slice(&r.failed.to_le_bytes());
+                v
+            }
             (1, 38) => int_opt(0),                // SO_PROTOCOL
             (1, 39) => int_opt(AF_PACKET as i32), // SO_DOMAIN
             (SOL_PACKET, PACKET_STATISTICS) => {

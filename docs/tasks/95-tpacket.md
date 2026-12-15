@@ -12,7 +12,7 @@ ENOTTY, so tcpdump failed on any interface.
   need CAP_NET_ADMIN and change nothing), drvinfo for the NIC.
 - [x] initramfs: a later archive replaces earlier entries, as Linux.
 - [x] tcpdump in the extra rootfs (optional) and CI.
-- [ ] PACKET_TX_RING, PACKET_QDISC_BYPASS, fanout, timestamping options
+- [ ] PACKET_TX_RING, PACKET_QDISC_BYPASS, timestamping options
   (PACKET_TIMESTAMP, SO_TIMESTAMPING).
 - Tests: `tpacket`, `ethtool` (Linux output); `tcpdump` (capture with a
   filter, -e, -w/-r; as on Linux).
