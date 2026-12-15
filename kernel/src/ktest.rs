@@ -11,6 +11,7 @@ pub fn run(name: &str) -> ! {
         "irq" => irq(),
         "vfs" => vfs(),
         "klog" => crate::console::ktest(),
+        "reasm" => crate::net::virtio::ktest(),
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()
