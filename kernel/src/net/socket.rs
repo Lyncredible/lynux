@@ -353,6 +353,46 @@ const IP_TTL: i32 = 2;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 
+const SO_KEEPALIVE: i32 = 9;
+
+/// What a socket's options change in its smoltcp socket: Nagle, the hop
+/// limit (IP_TTL) and keepalive probes (SO_KEEPALIVE after TCP_KEEPIDLE,
+/// repeated each TCP_KEEPIDLE: smoltcp has one interval).
+#[derive(Clone, Copy, Default)]
+pub struct Tune {
+    pub nodelay: bool,
+    hop: Option<u8>,
+    keepalive: Option<u64>,
+}
+
+impl Tune {
+    fn of(st: &St) -> Tune {
+        let get = |l, n| st.opts.get(&(l, n)).copied();
+        Tune {
+            nodelay: st.nodelay,
+            hop: get(0, IP_TTL).map(|v| v as u8),
+            keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
+                get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
+                    as u64
+            }),
+        }
+    }
+
+    pub fn tcp(&self, t: &mut tcp::Socket) {
+        t.set_nagle_enabled(!self.nodelay);
+        t.set_hop_limit(self.hop);
+        // Only on a change: smoltcp winds its timer up on each call.
+        let ka = self.keepalive.map(smoltcp::time::Duration::from_secs);
+        if t.keep_alive() != ka {
+            t.set_keep_alive(ka);
+        }
+    }
+
+    fn udp(&self, u: &mut udp::Socket) {
+        u.set_hop_limit(self.hop);
+    }
+}
+
 /// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
 /// sockets) and IP's.
 fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
@@ -696,6 +736,33 @@ impl InetSocket {
         self.sa(e.addr, e.port)
     }
 
+    /// Apply the socket's options to its smoltcp socket(s): the
+    /// connection, or a listener's spares.
+    fn retune(&self, st: &St) {
+        let tune = Tune::of(st);
+        let ino = self.ino;
+        let stream = self.stream;
+        let h = st.handle;
+        self.ns.with(|s| {
+            if let Some(h) = h {
+                if stream {
+                    tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
+                } else {
+                    tune.udp(s.sockets.get_mut::<udp::Socket>(h));
+                }
+            }
+            if let Some(q) = s.listen_q.get_mut(&ino) {
+                q.tune = tune;
+                for &h in &q.handles {
+                    let t = s.sockets.get_mut::<tcp::Socket>(h);
+                    if t.state() == tcp::State::Listen {
+                        tune.tcp(t);
+                    }
+                }
+            }
+        });
+    }
+
     fn any(&self) -> IpAddress {
         if self.v6 {
             IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
@@ -704,12 +771,12 @@ impl InetSocket {
         }
     }
 
-    pub(super) fn new_tcp(nodelay: bool) -> tcp::Socket<'static> {
+    pub(super) fn new_tcp(tune: Tune) -> tcp::Socket<'static> {
         let mut t = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_RX]),
             tcp::SocketBuffer::new(vec![0u8; TCP_TX]),
         );
-        t.set_nagle_enabled(!nodelay);
+        tune.tcp(&mut t);
         // Timeouts follow the connection state (Stack::tcp_timeouts).
         t
     }
@@ -730,6 +797,7 @@ impl InetSocket {
             st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
+        Tune::of(st).udp(&mut u);
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
@@ -900,8 +968,8 @@ impl SocketOps for InetSocket {
             if st.port == 0 {
                 st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
             }
-            let (nodelay, local) = (
-                st.nodelay,
+            let (tune, local) = (
+                Tune::of(&st),
                 IpListenEndpoint {
                     addr: st.bound,
                     port: st.port,
@@ -911,7 +979,7 @@ impl SocketOps for InetSocket {
                 return Err(ENETUNREACH);
             }
             let h = self.ns.with(|s| -> KResult<SocketHandle> {
-                let mut t = Self::new_tcp(nodelay);
+                let mut t = Self::new_tcp(tune);
                 t.connect(s.iface.context(), remote, local)
                     .map_err(|e| match e {
                         tcp::ConnectError::Unaddressable => ENETUNREACH,
@@ -964,20 +1032,20 @@ impl SocketOps for InetSocket {
             addr: st.bound,
             port: st.port,
         };
-        let nodelay = st.nodelay;
+        let tune = Tune::of(&st);
         let ino = self.ino;
         self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.max = max; // listen() again just changes the backlog
             } else {
-                let mut t = Self::new_tcp(nodelay);
+                let mut t = Self::new_tcp(tune);
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = s.sockets.add(t);
                 s.listen_q.insert(
                     ino,
                     super::ListenQ {
                         ep,
-                        nodelay,
+                        tune,
                         max,
                         handles: alloc::vec![h],
                     },
@@ -991,12 +1059,12 @@ impl SocketOps for InetSocket {
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let (port, nodelay) = {
+        let (port, nodelay, opts, linger) = {
             let st = self.st.lock();
             if !st.listening {
                 return Err(EINVAL);
             }
-            (st.port, st.nodelay)
+            (st.port, st.nodelay, st.opts.clone(), st.linger)
         };
         let ino = self.ino;
         let h = wait(None, || {
@@ -1032,6 +1100,9 @@ impl SocketOps for InetSocket {
             st.port = port;
             st.remote = remote;
             st.nodelay = nodelay;
+            // Options carry over from the listener, as Linux's clone.
+            st.opts = opts;
+            st.linger = linger;
         }
         let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
         Ok((c, addr))
@@ -1252,13 +1323,7 @@ impl SocketOps for InetSocket {
             (SOL_SOCKET, SO_SNDTIMEO) => st.sndtimeo = timeval_ns(val),
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
-                if let (true, Some(h)) = (self.stream, st.handle) {
-                    self.ns.with(|s| {
-                        s.sockets
-                            .get_mut::<tcp::Socket>(h)
-                            .set_nagle_enabled(iv == 0)
-                    });
-                }
+                self.retune(&st);
             }
             (SOL_SOCKET, 2 | 15) => {
                 // SO_REUSEADDR / SO_REUSEPORT
@@ -1271,7 +1336,14 @@ impl SocketOps for InetSocket {
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
             _ if stored_opt(self.stream, level, name) => {
-                return set_stored(&mut st, self.stream, level, name, val);
+                set_stored(&mut st, self.stream, level, name, val)?;
+                if matches!(
+                    (level, name),
+                    (0, IP_TTL) | (SOL_SOCKET, SO_KEEPALIVE) | (IPPROTO_TCP, TCP_KEEPIDLE)
+                ) {
+                    self.retune(&st);
+                }
+                return Ok(());
             }
             // Levels neither the socket, IP nor the transport handle.
             (l, _) if !matches!(l, 0 | 1 | 6 | 17 | 41) => return Err(ENOPROTOOPT),

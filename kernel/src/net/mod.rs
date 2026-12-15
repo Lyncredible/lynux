@@ -45,7 +45,7 @@ pub struct Stack {
 /// an unmatched SYN with RST) plus connections not yet accepted.
 pub struct ListenQ {
     pub ep: smoltcp::wire::IpListenEndpoint,
-    pub nodelay: bool,
+    pub tune: socket::Tune,
     /// listen(2) backlog: connections queued before further SYNs are refused.
     pub max: usize,
     pub handles: Vec<SocketHandle>,
@@ -472,7 +472,7 @@ impl Stack {
                 });
             }
             for _ in listening..want {
-                let mut t = socket::InetSocket::new_tcp(q.nodelay);
+                let mut t = socket::InetSocket::new_tcp(q.tune);
                 if t.listen(q.ep).is_err() {
                     break;
                 }
