@@ -28,8 +28,13 @@ pub struct Stack {
     pub iface: Interface,
     pub dev: virtio::VirtioNet,
     pub sockets: SocketSet<'static>,
-    /// Closed-by-user TCP sockets finishing their shutdown.
-    orphans: Vec<SocketHandle>,
+    /// Closed-by-user TCP sockets finishing their shutdown, with the 127/8
+    /// addresses they still hold.
+    orphans: Vec<(SocketHandle, Vec<Ipv4Addr>)>,
+    /// 127/8 addresses besides 127.0.0.1 held by sockets, with counts: the
+    /// stack takes them as its own (not shown on lo) while lo has
+    /// 127.0.0.1/8 and there is room.
+    lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
     /// TCP listeners by socket inode.
     pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
     /// When local addresses were last announced (see VirtioNet::announce).
@@ -133,9 +138,6 @@ pub struct NetNs {
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
     pub stats: alloc::sync::Arc<Stats>,
-    /// 127/8 addresses besides 127.0.0.1 in use by sockets, with counts:
-    /// the stack takes them as its own (not shown on lo).
-    lo_extra: SpinLock<alloc::collections::BTreeMap<[u8; 4], usize>>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -174,6 +176,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        lo_extra: alloc::collections::BTreeMap::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
     }
@@ -201,7 +204,6 @@ impl NetNs {
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
             inet: SpinLock::new(Vec::new()),
-            lo_extra: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
         n.sync_addrs();
         let old: Vec<_> = {
@@ -225,34 +227,6 @@ impl NetNs {
             virtio::VirtioNet::loopback(),
             alloc::vec![lo_link(false)],
         )
-    }
-
-    /// Take (`on`) or drop a hold on 127/8 address `a` for a socket.
-    pub(crate) fn hold_lo(&self, a: Ipv4Addr, on: bool) {
-        let changed = {
-            let mut m = self.lo_extra.lock();
-            let k = a.octets();
-            if on {
-                let n = m.entry(k).or_insert(0);
-                *n += 1;
-                *n == 1
-            } else {
-                match m.get_mut(&k) {
-                    Some(n) if *n > 1 => {
-                        *n -= 1;
-                        false
-                    }
-                    Some(_) => {
-                        m.remove(&k);
-                        true
-                    }
-                    None => false,
-                }
-            }
-        };
-        if changed {
-            self.sync_addrs();
-        }
     }
 
     /// Put the addresses of up interfaces on the stack.
@@ -280,18 +254,9 @@ impl NetNs {
                 _ => None,
             })
             .collect();
-        let extra: Vec<[u8; 4]> = self.lo_extra.lock().keys().copied().collect();
-        let lo_up = links.iter().any(|l| {
-            l.up && l
-                .addrs
-                .contains(&IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8))
-        });
         let mut v4: Vec<[u8; 4]> = v4;
-        if lo_up {
-            v4.extend(extra.iter().copied());
-        }
         self.with(|s| {
-            s.dev.set_local(v4, v6);
+            let extra: Vec<[u8; 4]> = s.lo_extra.keys().copied().collect();
             s.iface.update_ip_addrs(|a| {
                 a.clear();
                 // smoltcp holds unicast addresses only (it panics on others).
@@ -305,10 +270,13 @@ impl NetNs {
                 let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
                 if a.contains(&lo8) {
                     for k in extra.iter() {
-                        let _ = a.push(IpCidr::new(Ipv4Addr::from(*k).into(), 8));
+                        if a.push(IpCidr::new(Ipv4Addr::from(*k).into(), 8)).is_ok() {
+                            v4.push(*k);
+                        }
                     }
                 }
             });
+            s.dev.set_local(v4, v6);
         });
     }
 
@@ -537,6 +505,50 @@ impl Stack {
         }
     }
 
+    /// Take a hold on 127/8 address `a` (not 127.0.0.1): the first puts it
+    /// on the stack, or fails with EADDRNOTAVAIL when the stack has no
+    /// room (smoltcp's address list is fixed-size).
+    pub(crate) fn hold_lo(&mut self, a: Ipv4Addr) -> crate::errno::KResult<()> {
+        let k = a.octets();
+        if let Some(n) = self.lo_extra.get_mut(&k) {
+            *n += 1;
+            return Ok(());
+        }
+        let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
+        if self.iface.ip_addrs().contains(&lo8) {
+            let mut ok = false;
+            self.iface.update_ip_addrs(|v| {
+                ok = v.push(IpCidr::new(a.into(), 8)).is_ok();
+            });
+            if !ok {
+                return Err(crate::errno::EADDRNOTAVAIL);
+            }
+            self.dev.add_local(k);
+        }
+        self.lo_extra.insert(k, 1);
+        Ok(())
+    }
+
+    /// Drop a hold taken by hold_lo; the last takes it off the stack.
+    pub(crate) fn release_lo(&mut self, a: Ipv4Addr) {
+        let k = a.octets();
+        match self.lo_extra.get_mut(&k) {
+            Some(n) if *n > 1 => *n -= 1,
+            Some(_) => {
+                self.lo_extra.remove(&k);
+                let c = IpCidr::new(a.into(), 8);
+                self.iface.update_ip_addrs(|v| v.retain(|x| *x != c));
+                self.dev.remove_local(k);
+            }
+            None => {}
+        }
+    }
+
+    /// An orphaned TCP socket keeps `held` until its shutdown is done.
+    pub(crate) fn orphan(&mut self, h: SocketHandle, held: Vec<Ipv4Addr>) {
+        self.orphans.push((h, held));
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
         self.tcp_timeouts();
@@ -557,18 +569,23 @@ impl Stack {
         }
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
-        self.orphans.retain(|&h| {
-            let s = socks.get::<smoltcp::socket::tcp::Socket>(h);
+        let mut freed = Vec::new();
+        self.orphans.retain_mut(|(h, held)| {
+            let s = socks.get::<smoltcp::socket::tcp::Socket>(*h);
             if matches!(
                 s.state(),
                 smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait
             ) {
-                socks.remove(h);
+                socks.remove(*h);
+                freed.append(held);
                 false
             } else {
                 true
             }
         });
+        for a in freed {
+            self.release_lo(a);
+        }
         changed
     }
 }
@@ -597,5 +614,33 @@ pub fn tick() {
         wake();
     } else {
         crate::fasync::tick();
+    }
+}
+
+/// A socket's holds on 127/8 addresses besides 127.0.0.1 (Stack::hold_lo):
+/// taken when it binds, connects or sends to one, kept while it lives.
+#[derive(Default)]
+pub(crate) struct LoHolds(SpinLock<Vec<Ipv4Addr>>);
+
+impl LoHolds {
+    pub(crate) fn take(&self, ns: &NetNs, ip: IpAddress) -> crate::errno::KResult<()> {
+        let IpAddress::Ipv4(a) = ip else {
+            return Ok(());
+        };
+        if !a.is_loopback() || a == Ipv4Addr::LOCALHOST {
+            return Ok(());
+        }
+        let mut v = self.0.lock();
+        if v.contains(&a) {
+            return Ok(());
+        }
+        ns.with(|s| s.hold_lo(a))?;
+        v.push(a);
+        Ok(())
+    }
+
+    /// The holds, for release (Stack::release_lo) or an orphan.
+    pub(crate) fn drain(&mut self) -> Vec<Ipv4Addr> {
+        core::mem::take(self.0.get_mut())
     }
 }

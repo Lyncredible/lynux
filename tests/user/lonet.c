@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/ip_icmp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -90,6 +92,66 @@ int main(void) {
     int x = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in bad = at("128.0.0.1", 0);
     printf("bind 128.0.0.1: %s\n", en(bind(x, (void *)&bad, sizeof bad)));
+    // Many addresses at once: 40 receivers, each sent one datagram.
+    {
+        int fds[40], got = 0, bound = 0;
+        for (int i = 0; i < 40; i++) {
+            char a[32];
+            snprintf(a, sizeof a, "127.0.%d.%d", 10 + i / 8, 1 + i % 8);
+            fds[i] = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in sa = at(a, 7000);
+            bound += bind(fds[i], (void *)&sa, sizeof sa) == 0;
+        }
+        int tx = socket(AF_INET, SOCK_DGRAM, 0);
+        for (int i = 0; i < 40; i++) {
+            char a[32];
+            snprintf(a, sizeof a, "127.0.%d.%d", 10 + i / 8, 1 + i % 8);
+            struct sockaddr_in sa = at(a, 7000);
+            sendto(tx, "y", 1, 0, (void *)&sa, sizeof sa);
+        }
+        for (int i = 0; i < 40; i++) {
+            struct pollfd pf = {fds[i], POLLIN, 0};
+            char c;
+            if (poll(&pf, 1, 1000) == 1 && recv(fds[i], &c, 1, 0) == 1)
+                got++;
+            close(fds[i]);
+        }
+        close(tx);
+        printf("40 addresses: bound %d received %d\n", bound, got);
+    }
+    // Raw ICMP echo to 127.0.0.2: the reply comes from it.
+    {
+        int r = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+        struct sockaddr_in to = at("127.0.0.2", 0);
+        unsigned char m[16] = {ICMP_ECHO, 0, 0, 0, 0x12, 0x34, 0, 1, 'p', 'i', 'n', 'g', 0, 0, 0, 0};
+        unsigned sum = 0;
+        for (int i = 0; i < 16; i += 2)
+            sum += m[i] << 8 | m[i + 1];
+        while (sum >> 16)
+            sum = (sum & 0xffff) + (sum >> 16);
+        sum = ~sum & 0xffff;
+        m[2] = sum >> 8;
+        m[3] = sum;
+        sendto(r, m, sizeof m, 0, (void *)&to, sizeof to);
+        int ok = 0;
+        char from[32] = "-";
+        for (int k = 0; k < 4 && !ok; k++) {
+            struct pollfd pf = {r, POLLIN, 0};
+            if (poll(&pf, 1, 1000) != 1)
+                break;
+            unsigned char b[128];
+            struct sockaddr_in f;
+            socklen_t fl = sizeof f;
+            long n = recvfrom(r, b, sizeof b, 0, (void *)&f, &fl);
+            int hl = (b[0] & 15) * 4;
+            if (n >= hl + 8 && b[hl] == ICMP_ECHOREPLY) {
+                ok = 1;
+                inet_ntop(AF_INET, &f.sin_addr, from, sizeof from);
+            }
+        }
+        printf("ping 127.0.0.2: %s from %s\n", ok ? "reply" : "none", from);
+        close(r);
+    }
     printf("TEST PASS lonet\n");
     return 0;
 }
