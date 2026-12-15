@@ -9,6 +9,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
+use smoltcp::wire::IpAddress;
 
 const REG_DEV_FEATURES: u16 = 0x00;
 const REG_GUEST_FEATURES: u16 = 0x04;
@@ -144,6 +145,8 @@ pub struct VirtioNet {
 
 pub struct TxQueue {
     reasm: Reasm6,
+    /// TCP resets received: (remote address, remote port, local port).
+    rsts: Vec<(IpAddress, u16, u16)>,
     q: Option<Queue>,
     free: Vec<u16>,
     mac: [u8; 6],
@@ -239,6 +242,11 @@ impl TxQueue {
 impl VirtioNet {
     /// Set the IPv4 addresses whose ARP requests are answered locally, and
     /// announce them.
+    /// TCP resets received since the last call.
+    pub fn take_rsts(&mut self) -> Vec<(IpAddress, u16, u16)> {
+        core::mem::take(&mut self.tx.rsts)
+    }
+
     pub fn add_local(&mut self, a: [u8; 4]) {
         if !self.tx.local.contains(&a) {
             self.tx.local.push(a);
@@ -315,6 +323,7 @@ impl VirtioNet {
             rx: None,
             tx: TxQueue {
                 reasm: Reasm6::default(),
+                rsts: Vec::new(),
                 q: None,
                 free: Vec::new(),
                 mac,
@@ -369,6 +378,7 @@ impl VirtioNet {
                 rx: Some(rx),
                 tx: TxQueue {
                     reasm: Reasm6::default(),
+                    rsts: Vec::new(),
                     q: Some(tq),
                     free,
                     mac,
@@ -718,6 +728,31 @@ fn clamp_mss(f: &mut [u8]) {
     }
 }
 
+/// A TCP segment with RST: its source address and port, and destination
+/// port.
+fn tcp_rst(f: &[u8]) -> Option<(IpAddress, u16, u16)> {
+    let (src, l4) = match u16::from_be_bytes([*f.get(12)?, *f.get(13)?]) {
+        0x0800 if f.len() >= ETH + 20 && f[ETH + 9] == 6 => {
+            let ihl = ((f[ETH] & 0xf) as usize) * 4;
+            let a: [u8; 4] = f[ETH + 12..ETH + 16].try_into().ok()?;
+            (IpAddress::Ipv4(a.into()), ETH + ihl)
+        }
+        0x86dd if f.len() >= ETH + 40 && f[ETH + 6] == 6 => {
+            let a: [u8; 16] = f[ETH + 8..ETH + 24].try_into().ok()?;
+            (IpAddress::Ipv6(a.into()), ETH + 40)
+        }
+        _ => return None,
+    };
+    let t = f.get(l4..l4 + 14)?;
+    (t[13] & 4 != 0).then(|| {
+        (
+            src,
+            u16::from_be_bytes([t[0], t[1]]),
+            u16::from_be_bytes([t[2], t[3]]),
+        )
+    })
+}
+
 /// The IPv4 header checksum of `h`.
 fn ip_checksum(h: &[u8]) -> u16 {
     let mut s: u32 = 0;
@@ -804,6 +839,9 @@ impl phy::Device for VirtioNet {
             };
             // IPv6 fragments are reassembled here (smoltcp doesn't).
             if let Some(f) = self.tx.reasm.offer(f) {
+                if let Some(r) = tcp_rst(&f) {
+                    self.tx.rsts.push(r);
+                }
                 return Some((RxToken(f), TxToken(&mut self.tx)));
             }
         }

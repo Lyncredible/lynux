@@ -32,4 +32,11 @@ setsockopt accepted and forgot them.
   timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
+- [x] close(): RST instead of FIN with SO_LINGER {1, 0} or unread data
+  (tcp_close). A reset connection reports ECONNRESET once (read, write
+  without SIGPIPE, or SO_ERROR; POLLERR until then), then EOF / EPIPE.
+  The stack records the peer's FIN and RST per connection, since smoltcp
+  forgets both on reset (TIME-WAIT's end reads EOF; a timeout gives
+  ETIMEDOUT). A read after a refused connect: ENOTCONN (blocking) or
+  ECONNREFUSED then EOF (nonblocking). Test: `rstclose` (Linux output).
 - Test: `tcpopts` (Linux output).
