@@ -356,6 +356,16 @@ pub fn load(
         )?;
     }
     m.install_page(vdso, &crate::vdso::image())?;
+    m.map_frame(vvar, crate::vdso::vvar_frame())?;
+    {
+        // The namespace execve is about to enter.
+        let t = crate::ns::current_time_children();
+        let (mono, boot) = (
+            t.monotonic.load(core::sync::atomic::Ordering::Relaxed),
+            t.boottime.load(core::sync::atomic::Ordering::Relaxed),
+        );
+        crate::vdso::set_timens(&mut m, mono, boot);
+    }
     // Stack
     m.mmap(
         stack_top - STACK_SIZE,

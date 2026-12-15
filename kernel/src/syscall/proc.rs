@@ -118,7 +118,10 @@ fn do_clone(
     let mm = if flags & CLONE_VM != 0 {
         mm
     } else {
-        mm.fork()?
+        let m = mm.fork()?;
+        // timens_on_fork: the child's [vvar] follows its time namespace.
+        crate::vdso::sync_timens(&m, &child_ns.time);
+        m
     };
     let files = if flags & CLONE_FILES != 0 {
         files
@@ -520,6 +523,7 @@ fn exec_commit(
         }
     }
     release_vfork(me);
+    crate::ns::exec_enter_time();
     *tf = TrapFrame {
         rip: img.entry,
         rsp: img.sp,

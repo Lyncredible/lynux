@@ -18,7 +18,9 @@ const TSS_SEL: u16 = 0x40;
 const LDT_SEL: u16 = 0x50;
 /// LDT size in descriptors (asm/ldt.h LDT_ENTRIES).
 pub const LDT_ENTRIES: usize = 8192;
-pub const GDT_LEN: usize = 12;
+pub const GDT_LEN: usize = 16;
+/// GDT_ENTRY_CPUNODE: selector 0x7b; its limit is cpu | node << 12 (vgetcpu).
+const CPUNODE: usize = 15;
 
 #[repr(C, packed)]
 pub struct Tss {
@@ -62,12 +64,30 @@ pub const GDT_INIT: [u64; GDT_LEN] = [
     0,
     0, // 0x50 LDT (16 bytes)
     0,
+    0, // 0x60..0x70: TLS (unused in 64-bit mode)
+    0,
+    0,
+    0, // 0x78 CPUNODE (per CPU)
 ];
 
 #[repr(C, packed)]
 struct Dtr {
     limit: u16,
     base: u64,
+}
+
+/// The CPUNODE descriptor for `cpu` (Linux setup_getcpu): read-only data,
+/// DPL 3, the CPU (and NUMA node 0) in the limit.
+///
+/// # Safety
+/// `gdt` must point to this CPU's (static) GDT.
+pub unsafe fn set_cpunode(gdt: *mut [u64; GDT_LEN], cpu: u32) {
+    let l = cpu as u64 & 0xfff;
+    unsafe { (*gdt)[CPUNODE] = (l & 0xffff) | (0xf5 << 40) | ((l >> 16) & 0xf) << 48 | 1 << 54 };
+    // rdtscp and rdpid read IA32_TSC_AUX.
+    if super::cpuid(0x8000_0001, 0).3 & (1 << 27) != 0 {
+        super::msr::wrmsr(0xc000_0103, l);
+    }
 }
 
 /// Load this CPU's GDT and TSS (in its per-CPU block); `df_top` is the

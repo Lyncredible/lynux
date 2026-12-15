@@ -7,6 +7,13 @@ pub const HZ: u64 = 1000;
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
+/// ns per TSC cycle << 32: monotonic = (tsc - boot) * MULT >> 32, as the
+/// vDSO computes it from the vvar page.
+static MULT: AtomicU64 = AtomicU64::new(0);
+/// The vvar data page (see `vdso`), 0 until allocated.
+static VVAR: AtomicU64 = AtomicU64::new(0);
+/// Serializes vvar writers.
+static VVAR_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Wall clock adjustment (clock_settime, adjtimex), ns.
 static RT_OFFSET: AtomicI64 = AtomicI64::new(0);
@@ -37,8 +44,13 @@ pub fn calibrate_tsc() {
             core::hint::spin_loop();
         }
         let t1 = rdtsc();
-        TSC_HZ.store((t1 - t0) * 20, Ordering::Relaxed);
+        let hz = (t1 - t0) * 20;
+        TSC_HZ.store(hz, Ordering::Relaxed);
         TSC_BOOT.store(t0, Ordering::Relaxed);
+        MULT.store(
+            ((1_000_000_000u128 << 32) / hz as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
     BOOT_EPOCH.store(read_rtc(), Ordering::Relaxed);
 }
@@ -56,20 +68,66 @@ pub fn tsc_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
 }
 
-/// Nanoseconds since boot.
+/// Nanoseconds since boot (0 before TSC calibration).
 pub fn monotonic_ns() -> u64 {
-    let hz = TSC_HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        return 0; // not calibrated yet (early boot)
-    }
-    let d = rdtsc() - TSC_BOOT.load(Ordering::Relaxed);
-    ((d as u128 * 1_000_000_000) / hz as u128) as u64
+    let d = rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
+    ((d as u128 * MULT.load(Ordering::Relaxed) as u128) >> 32) as u64
+}
+
+/// The wall clock at boot (monotonic 0), ns since the epoch.
+fn rt_base() -> i64 {
+    (BOOT_EPOCH.load(Ordering::Relaxed) as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(RT_OFFSET.load(Ordering::Relaxed))
 }
 
 /// Nanoseconds since the Unix epoch.
 pub fn realtime_ns() -> u64 {
-    let base = BOOT_EPOCH.load(Ordering::Relaxed) as i128 * 1_000_000_000 + monotonic_ns() as i128;
-    (base + RT_OFFSET.load(Ordering::Relaxed) as i128).max(0) as u64
+    rt_base().saturating_add(monotonic_ns() as i64).max(0) as u64
+}
+
+// The vvar data page, read by the vDSO under the sequence count.
+pub const VVAR_SEQ: usize = 0;
+pub const VVAR_TSC_BOOT: usize = 8;
+pub const VVAR_MULT: usize = 16;
+pub const VVAR_RT_BASE: usize = 24;
+/// struct timezone (minutes west, DST type) from settimeofday.
+pub const VVAR_TZ: usize = 32;
+
+/// settimeofday's timezone, for the vDSO's gettimeofday.
+pub fn vvar_set_tz(tz: [i32; 2]) {
+    let page = VVAR.load(Ordering::Acquire);
+    if page != 0 {
+        let v = (tz[0] as u32 as u64) | ((tz[1] as u32 as u64) << 32);
+        vvar_w64(page, VVAR_TZ, v);
+    }
+}
+
+fn vvar_w64(page: u64, off: usize, v: u64) {
+    unsafe { core::ptr::write_volatile(crate::phys_to_virt(page).add(off) as *mut u64, v) }
+}
+
+/// Make `page` the vvar data page and fill it.
+pub fn vvar_init(page: u64) {
+    vvar_w64(page, VVAR_TSC_BOOT, TSC_BOOT.load(Ordering::Relaxed));
+    vvar_w64(page, VVAR_MULT, MULT.load(Ordering::Relaxed));
+    VVAR.store(page, Ordering::Release);
+    vvar_publish();
+}
+
+/// The wall clock moved: update the vvar page (write_seqcount).
+fn vvar_publish() {
+    let page = VVAR.load(Ordering::Acquire);
+    if page == 0 {
+        return;
+    }
+    let _g = VVAR_LOCK.lock();
+    let seq = unsafe {
+        &*(crate::phys_to_virt(page).add(VVAR_SEQ) as *const core::sync::atomic::AtomicU32)
+    };
+    seq.fetch_add(1, Ordering::SeqCst);
+    vvar_w64(page, VVAR_RT_BASE, rt_base() as u64);
+    seq.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Step the wall clock to `ns`; returns how far it moved.
@@ -78,6 +136,7 @@ pub fn set_realtime(ns: u64) -> i64 {
     let d = delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     RT_OFFSET.fetch_add(d, Ordering::Relaxed);
     SLEW_LEFT.store(0, Ordering::Relaxed);
+    vvar_publish();
     d
 }
 
@@ -98,6 +157,7 @@ pub fn slew_tick() {
         let step = left.clamp(-SLEW_PER_TICK, SLEW_PER_TICK);
         RT_OFFSET.fetch_add(step, Ordering::Relaxed);
         SLEW_LEFT.fetch_sub(step, Ordering::Relaxed);
+        vvar_publish();
     }
 }
 

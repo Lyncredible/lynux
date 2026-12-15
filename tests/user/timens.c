@@ -64,9 +64,19 @@ static int status(pid_t p) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
+    if (argc > 1) {
+        // After execve: in the namespace for children; the vDSO's clock
+        // (libc) and the syscall's carry its offset.
+        char a[64], c2[64];
+        link_of("/proc/self/ns/time", a);
+        link_of("/proc/self/ns/time_for_children", c2);
+        struct timespec ts;
+        syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+        _exit(strcmp(a, c2) != 0 ? 2 : now(CLOCK_MONOTONIC) < 3000 ? 3 : ts.tv_sec < 3000 ? 4 : 0);
+    }
     char buf[256] = {0}, t0[64], tc[64], t1[64];
     int fd = open("/proc/self/timens_offsets", O_RDONLY);
     CHECK(fd >= 0 && read(fd, buf, sizeof buf - 1) > 0);
@@ -151,6 +161,17 @@ int main(void) {
     CHECK(write(pipefd[1], "x", 1) == 1);
     CHECK(status(c) == 0);
     printf("child ok\n");
+
+    // execve enters the namespace for children (exec_task_namespaces).
+    pid_t e = fork();
+    if (e == 0) {
+        if (unshare(CLONE_NEWTIME) != 0 || write_offsets("monotonic 3000 0\n") != 0)
+            _exit(5);
+        execl("/proc/self/exe", argv[0], "exec", (char *)0);
+        _exit(6);
+    }
+    CHECK(status(e) == 0);
+    printf("exec ok\n");
 
     // nsfs ioctls (lsns uses them).
     int tf = open("/proc/self/ns/time", O_RDONLY);
