@@ -7,9 +7,13 @@
 //! target exits. Time enabled/running of a task event advance with the
 //! task's CPU time, as Linux's per-task context time does.
 //!
+//! Sampling events write records to a ring buffer (`ring`) mapped by
+//! the user: page-fault events on each fault, cpu-clock and task-clock on
+//! the scheduler tick (1 ms resolution).
+//!
 //! There is no hardware PMU (hardware, cache and raw types: ENOENT), no
-//! tracepoints or breakpoints, and no ring buffer: sampling events count
-//! but produce no records.
+//! tracepoints or breakpoints.
+mod ring;
 use crate::errno::*;
 use crate::fd::{File, O_RDWR};
 use crate::fs::*;
@@ -17,7 +21,8 @@ use crate::sync::SpinLock;
 use crate::task::{Task, acct, current};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use ring::{PAGE, Ring, RingMap};
 
 pub const TYPE_SOFTWARE: u32 = 1;
 const ATTR_SIZE_VER0: usize = 64;
@@ -64,6 +69,7 @@ const REG_NOSUPPORT: u64 = 0xf << 12;
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_PERFMON: u32 = 38;
+const CAP_IPC_LOCK: u32 = 14;
 
 /// kernel.perf_event_paranoid (Linux default 2: no kernel profiling, no
 /// CPU-wide events without CAP_PERFMON).
@@ -83,6 +89,10 @@ struct Attr {
     read_format: u64,
     bits: u64,
     clockid: i32,
+    /// wakeup_events, or wakeup_watermark with `watermark`.
+    wakeup: u32,
+    regs_user: u64,
+    regs_intr: u64,
 }
 
 impl Attr {
@@ -121,6 +131,8 @@ struct Target {
     task: Arc<Task>,
     val: u64,
     time: u64,
+    /// CPU time at the last clock-sampling check.
+    sbase: u64,
 }
 
 struct State {
@@ -134,6 +146,8 @@ struct State {
     targets: Vec<Target>,
     /// CPU event: source value and time when it started counting.
     cpu_base: (u64, u64),
+    /// CPU event: time at the last clock-sampling check.
+    cpu_sbase: u64,
     /// Time enabled-but-not-counting started (a member of a disabled group).
     waiting_since: Option<u64>,
     refresh: i64,
@@ -148,6 +162,14 @@ pub struct Event {
     siblings: SpinLock<Vec<Arc<Event>>>,
     st: SpinLock<State>,
     period: AtomicU64,
+    /// Where records go: its own buffer, or another event's (SET_OUTPUT).
+    rb: SpinLock<Option<Arc<Ring>>>,
+    /// Its own buffer's mappings.
+    map: SpinLock<Weak<RingMap>>,
+    /// Samples lost (PERF_FORMAT_LOST).
+    lost: AtomicU64,
+    /// Events (or clock ns) left until the next sample.
+    left: AtomicU64,
 }
 
 /// A task's own counters as event sources.
@@ -221,9 +243,13 @@ impl Event {
                 for t in s.targets.iter_mut() {
                     t.val = task_value(self.cfg(), &t.task);
                     t.time = t.task.runtime_ns();
+                    t.sbase = t.time;
                 }
             }
-            Scope::Cpu(c) => s.cpu_base = (cpu_value(self.cfg(), c), now()),
+            Scope::Cpu(c) => {
+                s.cpu_base = (cpu_value(self.cfg(), c), now());
+                s.cpu_sbase = now();
+            }
         }
     }
 
@@ -264,6 +290,7 @@ impl Event {
             s.enabled = on;
             self.update(&mut s);
         }
+        self.update_userpage();
         // The members of a group count only while their leader is enabled.
         if self.leader.is_none() {
             for m in self.siblings.lock().iter() {
@@ -302,15 +329,7 @@ impl Event {
     }
 
     fn read_size(self: &Arc<Self>) -> usize {
-        let f = self.attr.read_format;
-        let times = (f & FORMAT_TOTAL_TIME_ENABLED != 0) as usize
-            + (f & FORMAT_TOTAL_TIME_RUNNING != 0) as usize;
-        let each = 1 + (f & FORMAT_ID != 0) as usize + (f & FORMAT_LOST != 0) as usize;
-        if f & FORMAT_GROUP != 0 {
-            8 * (1 + times + each * self.members().len())
-        } else {
-            8 * (times + each)
-        }
+        read_size_for(self.attr.read_format, self.members().len())
     }
 
     fn read(self: &Arc<Self>) -> Vec<u64> {
@@ -330,7 +349,7 @@ impl Event {
                 out.push(e.id);
             }
             if f & FORMAT_LOST != 0 {
-                out.push(0);
+                out.push(e.lost.load(Relaxed));
             }
         };
         if f & FORMAT_GROUP != 0 {
@@ -350,7 +369,7 @@ impl Event {
                 out.push(self.id);
             }
             if f & FORMAT_LOST != 0 {
-                out.push(0);
+                out.push(self.lost.load(Relaxed));
             }
         }
         out
@@ -378,6 +397,7 @@ impl Event {
             task: t.clone(),
             val,
             time,
+            sbase: time,
         });
     }
 }
@@ -419,8 +439,69 @@ impl Node for PerfFile {
         Err(EINVAL)
     }
     fn poll(&self) -> u16 {
-        // No ring buffer.
-        POLLHUP
+        // perf_poll: POLLHUP without a buffer, else a pending wakeup.
+        match &*self.ev.rb.lock() {
+            Some(r) if !r.dead.load(Relaxed) => r.take_poll(),
+            _ => POLLHUP,
+        }
+    }
+    fn mmap_node(
+        &self,
+        off: u64,
+        len: u64,
+        prot: u32,
+        shared: bool,
+    ) -> KResult<Option<Arc<dyn Node>>> {
+        use crate::mm::vm::{PROT_EXEC, PROT_WRITE};
+        // anon_inode files are on a noexec mount.
+        if prot & PROT_EXEC != 0 {
+            return Err(EPERM);
+        }
+        if !shared || off != 0 {
+            return Err(EINVAL);
+        }
+        let n = len.div_ceil(PAGE) - 1;
+        if n != 0 && !n.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        let ev = &self.ev;
+        let mut m = ev.map.lock();
+        if let Some(rm) = m.upgrade() {
+            if rm.ring.nr_pages != n {
+                return Err(EINVAL);
+            }
+            return Ok(Some(rm));
+        }
+        if let Some(r) = ev.rb.lock().as_ref() {
+            // Writing to another event's buffer.
+            return Err(if r.nr_pages != n { EINVAL } else { EBUSY });
+        }
+        let wm = if ev.attr.bit(14) {
+            ev.attr.wakeup as u64
+        } else {
+            0
+        };
+        // perf_mmap: perf_event_mlock_kb per CPU for the user, the rest
+        // against RLIMIT_MEMLOCK unless CAP_IPC_LOCK or paranoid -1.
+        let t = current();
+        let uid = t.process.cred.lock().uid;
+        let limit = (MLOCK_KB.load(Relaxed) / 4) * crate::smp::ncpus() as u64;
+        let rlimit = t.process.rlimits.lock()[8].0 / PAGE;
+        let exempt = PARANOID.load(Relaxed) < 0 || crate::task::cred::capable(CAP_IPC_LOCK);
+        let mm = Arc::as_ptr(&t.mm()) as usize;
+        let charge = ring::Charge::take(n + 1, uid, mm, limit, rlimit, exempt)?;
+        let ring = Arc::new(Ring::new(n, prot & PROT_WRITE != 0, ev.attr.bit(27), wm)?);
+        ring.users.lock().push(Arc::downgrade(ev));
+        let rm = Arc::new(RingMap {
+            ring: ring.clone(),
+            st: self.stat(),
+            _charge: charge,
+        });
+        *m = Arc::downgrade(&rm);
+        *ev.rb.lock() = Some(ring);
+        drop(m);
+        ev.update_userpage();
+        Ok(Some(rm))
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
         ioctl(&self.ev, cmd, arg)
@@ -498,9 +579,45 @@ fn ioctl(ev: &Arc<Event>, cmd: u32, arg: u64) -> KResult<u64> {
                     .map_err(|_| EBADF)?;
                 let other = f.node.as_any().downcast_ref::<PerfFile>().ok_or(EBADF)?;
                 if !Arc::ptr_eq(&other.ev, ev) {
-                    // Records go to the other event's buffer: none here.
+                    // perf_event_set_output: same CPU (or task), not while
+                    // this event's own buffer is mapped; the other's buffer.
+                    let same = match (&ev.scope, &other.ev.scope) {
+                        (Scope::Cpu(a), Scope::Cpu(b)) => a == b,
+                        (Scope::Task, Scope::Task) => {
+                            let t = |e: &Event| {
+                                e.st.lock().targets.first().map(|x| Arc::as_ptr(&x.task))
+                            };
+                            t(ev) == t(&other.ev)
+                        }
+                        _ => false,
+                    };
+                    let rb = other.ev.rb.lock().clone();
+                    if !same
+                        || ev.map.lock().strong_count() > 0
+                        || ev.attr.clockid != other.ev.attr.clockid
+                        || ev.attr.bit(27) != other.ev.attr.bit(27)
+                    {
+                        return Err(EINVAL);
+                    }
+                    match rb {
+                        Some(r) if !r.dead.load(Relaxed) => {
+                            let mut u = r.users.lock();
+                            // Drop closed events and a repeat of this one.
+                            u.retain(|w| {
+                                w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ev))
+                            });
+                            u.push(Arc::downgrade(ev));
+                            drop(u);
+                            *ev.rb.lock() = Some(r);
+                        }
+                        _ => return Err(EINVAL),
+                    }
+                }
+            } else {
+                if ev.map.lock().strong_count() > 0 {
                     return Err(EINVAL);
                 }
+                *ev.rb.lock() = None;
             }
         }
         IOC_SET_FILTER => {
@@ -519,6 +636,12 @@ fn ioctl(ev: &Arc<Event>, cmd: u32, arg: u64) -> KResult<u64> {
 /// The last descriptor of an event closed: it stops counting and leaves
 /// its targets' lists and its group.
 fn close(ev: &Arc<Event>) {
+    if ev.attr.sampling() {
+        SAMPLING.fetch_sub(1, Relaxed);
+        CPU_SAMPLERS
+            .lock()
+            .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ev)));
+    }
     let targets = {
         let mut s = ev.st.lock();
         ev.fold(&mut s);
@@ -592,6 +715,19 @@ pub fn prctl_enable(on: bool) {
     }
 }
 
+/// __perf_event_read_size: read(2)'s size with read_format `f` in a group
+/// of `members`.
+fn read_size_for(f: u64, members: usize) -> usize {
+    let times = (f & FORMAT_TOTAL_TIME_ENABLED != 0) as usize
+        + (f & FORMAT_TOTAL_TIME_RUNNING != 0) as usize;
+    let each = 1 + (f & FORMAT_ID != 0) as usize + (f & FORMAT_LOST != 0) as usize;
+    if f & FORMAT_GROUP != 0 {
+        8 * (1 + times + each * members)
+    } else {
+        8 * (times + each)
+    }
+}
+
 fn perfmon_capable() -> bool {
     let t = current();
     let c = *t.process.cred.lock();
@@ -632,6 +768,9 @@ fn copy_attr(uattr: u64) -> KResult<Attr> {
         read_format: q(32),
         bits: q(40),
         clockid: d(92) as i32,
+        wakeup: d(48),
+        regs_user: q(80),
+        regs_intr: q(96),
     };
     let branch_sample_type = q(72);
     let sample_regs_user = q(80);
@@ -793,6 +932,19 @@ pub fn sys_perf_event_open(
         if g.leader.is_some() || !same {
             return Err(EINVAL);
         }
+        // perf_event_validate_size: every member's group read (and so a
+        // sample's header size) stays within 16 KiB.
+        let nr = 2 + g.siblings.lock().len();
+        let too_big = |f: u64| read_size_for(f, nr) > 16 * 1024;
+        if too_big(attr.read_format)
+            || too_big(g.attr.read_format)
+            || g.siblings
+                .lock()
+                .iter()
+                .any(|m| too_big(m.attr.read_format))
+        {
+            return Err(E2BIG);
+        }
     }
     let scope = match &task {
         Some(t) => {
@@ -823,12 +975,24 @@ pub fn sys_perf_event_open(
             running_ns: 0,
             targets: Vec::new(),
             cpu_base: (0, 0),
+            cpu_sbase: 0,
             waiting_since: None,
             refresh: 0,
             closed: false,
         }),
         period: AtomicU64::new(attr.sample_period),
+        rb: SpinLock::new(None),
+        map: SpinLock::new(Weak::new()),
+        lost: AtomicU64::new(0),
+        left: AtomicU64::new(0),
     });
+    ev.left.store(ev.cur_period(), Relaxed);
+    if attr.sampling() {
+        SAMPLING.fetch_add(1, Relaxed);
+        if !matches!(ev.scope, Scope::Task) {
+            CPU_SAMPLERS.lock().push(Arc::downgrade(&ev));
+        }
+    }
     if let Some(t) = &task {
         ev.attach(t);
         t.perf.lock().push(ev.clone());
@@ -854,4 +1018,413 @@ pub fn prune_owned(t: &Task) {
     t.perf_owned
         .lock()
         .retain(|w: &Weak<Event>| w.strong_count() > 0);
+}
+
+// ---- sampling ----
+
+/// Sampling events open (fast exit for the fault and tick hooks).
+static SAMPLING: AtomicUsize = AtomicUsize::new(0);
+/// Sampling events counting a CPU.
+static CPU_SAMPLERS: SpinLock<Vec<Weak<Event>>> = SpinLock::new(Vec::new());
+
+const RECORD_LOST: u32 = 2;
+const RECORD_SAMPLE: u32 = 9;
+const MISC_KERNEL: u16 = 1;
+const MISC_USER: u16 = 2;
+const CONTEXT_KERNEL: u64 = -128i64 as u64;
+const CONTEXT_USER: u64 = -512i64 as u64;
+const REGS_ABI_NONE: u64 = 0;
+const REGS_ABI_64: u64 = 2;
+/// PERF_MEM_NA: op, level, snoop, lock and TLB not available.
+const MEM_NA: u64 = 0x0508_0021;
+/// Samples one tick or fault may produce for an event.
+const MAX_BURST: u32 = 16;
+
+const S_IP: u64 = 1 << 0;
+const S_TID: u64 = 1 << 1;
+const S_TIME: u64 = 1 << 2;
+const S_ADDR: u64 = 1 << 3;
+const S_ID: u64 = 1 << 6;
+const S_CPU: u64 = 1 << 7;
+const S_PERIOD: u64 = 1 << 8;
+const S_STREAM_ID: u64 = 1 << 9;
+const S_RAW: u64 = 1 << 10;
+const S_WEIGHT: u64 = 1 << 14;
+const S_DATA_SRC: u64 = 1 << 15;
+const S_IDENTIFIER: u64 = 1 << 16;
+const S_TRANSACTION: u64 = 1 << 17;
+const S_AUX: u64 = 1 << 20;
+const S_CGROUP: u64 = 1 << 21;
+const S_DATA_PAGE_SIZE: u64 = 1 << 22;
+const S_CODE_PAGE_SIZE: u64 = 1 << 23;
+const S_WEIGHT_STRUCT: u64 = 1 << 24;
+
+struct Rec(Vec<u8>);
+
+impl Rec {
+    fn new(ty: u32, misc: u16) -> Rec {
+        let mut v = Vec::with_capacity(128);
+        v.extend_from_slice(&ty.to_le_bytes());
+        v.extend_from_slice(&misc.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        Rec(v)
+    }
+    fn q(&mut self, x: u64) {
+        self.0.extend_from_slice(&x.to_le_bytes());
+    }
+    /// Sizes fit: perf_event_validate_size bounds the group read at 16 KiB.
+    fn done(mut self) -> Vec<u8> {
+        let n = self.0.len() as u16;
+        self.0[6..8].copy_from_slice(&n.to_le_bytes());
+        self.0
+    }
+}
+
+/// x86 perf register `i` (enum perf_event_x86_regs) from a trap frame.
+fn reg(tf: &crate::arch::TrapFrame, i: u32) -> u64 {
+    match i {
+        0 => tf.rax,
+        1 => tf.rbx,
+        2 => tf.rcx,
+        3 => tf.rdx,
+        4 => tf.rsi,
+        5 => tf.rdi,
+        6 => tf.rbp,
+        7 => tf.rsp,
+        8 => tf.rip,
+        9 => tf.rflags,
+        10 => tf.cs,
+        11 => tf.ss,
+        16 => tf.r8,
+        17 => tf.r9,
+        18 => tf.r10,
+        19 => tf.r11,
+        20 => tf.r12,
+        21 => tf.r13,
+        22 => tf.r14,
+        23 => tf.r15,
+        // ds, es, fs, gs: 0 in 64-bit mode.
+        _ => 0,
+    }
+}
+
+fn put_regs(r: &mut Rec, tf: Option<&crate::arch::TrapFrame>, mask: u64) {
+    match tf {
+        Some(tf) => {
+            r.q(REGS_ABI_64);
+            for i in 0..64 {
+                if mask >> i & 1 != 0 {
+                    r.q(reg(tf, i));
+                }
+            }
+        }
+        None => r.q(REGS_ABI_NONE),
+    }
+}
+
+impl Event {
+    /// The period of the next sample: sample_period, or for freq events
+    /// 1e9/freq ns for the clocks (perf_swevent_init_hrtimer) and 1 else.
+    fn cur_period(&self) -> u64 {
+        if !self.attr.sampling() {
+            return u64::MAX;
+        }
+        if self.attr.freq() {
+            match self.cfg() {
+                SW_CPU_CLOCK | SW_TASK_CLOCK => (1_000_000_000 / self.attr.sample_period).max(1),
+                _ => 1,
+            }
+        } else {
+            self.period.load(Relaxed).max(1)
+        }
+    }
+
+    fn update_userpage(&self) {
+        let rb = self.map.lock().upgrade();
+        if let Some(rm) = rb {
+            let (v, en, run) = self.values();
+            rm.ring.update_user(v, en, run);
+        }
+    }
+
+    fn time(&self) -> u64 {
+        if self.attr.bit(25) {
+            crate::syscall::time::clock_ns(self.attr.clockid).unwrap_or(0)
+        } else {
+            now()
+        }
+    }
+
+    /// struct sample_id (sample_id_all) for the current task.
+    fn sample_id(&self, r: &mut Rec) {
+        if !self.attr.bit(18) {
+            return;
+        }
+        let st = self.attr.sample_type;
+        let t = current();
+        if st & S_TID != 0 {
+            r.q(t.process.pid as u64 | (t.tid as u64) << 32);
+        }
+        if st & S_TIME != 0 {
+            r.q(self.time());
+        }
+        if st & S_ID != 0 {
+            r.q(self.id);
+        }
+        if st & S_STREAM_ID != 0 {
+            r.q(self.id);
+        }
+        if st & S_CPU != 0 {
+            r.q(crate::smp::cpu_id() as u64);
+        }
+        if st & S_IDENTIFIER != 0 {
+            r.q(self.id);
+        }
+    }
+
+    fn lost_record(&self, n: u64) -> Vec<u8> {
+        let mut r = Rec::new(RECORD_LOST, 0);
+        r.q(self.id);
+        r.q(n);
+        self.sample_id(&mut r);
+        r.done()
+    }
+
+    /// PERF_RECORD_SAMPLE (perf_output_sample), fields in Linux's order.
+    fn sample(self: &Arc<Self>, tf: &crate::arch::TrapFrame, addr: u64, period: u64) -> Vec<u8> {
+        let st = self.attr.sample_type;
+        let user = tf.from_user();
+        let t = current();
+        let mut r = Rec::new(RECORD_SAMPLE, if user { MISC_USER } else { MISC_KERNEL });
+        if st & S_IDENTIFIER != 0 {
+            r.q(self.id);
+        }
+        if st & S_IP != 0 {
+            r.q(tf.rip);
+        }
+        if st & S_TID != 0 {
+            r.q(t.process.pid as u64 | (t.tid as u64) << 32);
+        }
+        if st & S_TIME != 0 {
+            r.q(self.time());
+        }
+        if st & S_ADDR != 0 {
+            r.q(addr);
+        }
+        if st & S_ID != 0 {
+            r.q(self.id);
+        }
+        if st & S_STREAM_ID != 0 {
+            r.q(self.id);
+        }
+        if st & S_CPU != 0 {
+            r.q(crate::smp::cpu_id() as u64);
+        }
+        if st & S_PERIOD != 0 {
+            r.q(period);
+        }
+        if st & SAMPLE_READ != 0 {
+            for x in self.read() {
+                r.q(x);
+            }
+        }
+        if st & SAMPLE_CALLCHAIN != 0 {
+            // The sampled frame only (no stack walk).
+            let (ctx, skip) = if user {
+                (CONTEXT_USER, self.attr.bit(22))
+            } else {
+                (CONTEXT_KERNEL, self.attr.bit(21))
+            };
+            if skip {
+                r.q(0);
+            } else {
+                r.q(2);
+                r.q(ctx);
+                r.q(tf.rip);
+            }
+        }
+        if st & S_RAW != 0 {
+            // No raw data: a 4-byte size and 4 bytes of 0.
+            r.0.extend_from_slice(&4u32.to_le_bytes());
+            r.0.extend_from_slice(&0u32.to_le_bytes());
+        }
+        if st & SAMPLE_REGS_USER != 0 {
+            put_regs(&mut r, user.then_some(tf), self.attr.regs_user);
+        }
+        if st & SAMPLE_STACK_USER != 0 {
+            r.q(0);
+        }
+        if st & (S_WEIGHT | S_WEIGHT_STRUCT) != 0 {
+            r.q(0);
+        }
+        if st & S_DATA_SRC != 0 {
+            r.q(MEM_NA);
+        }
+        if st & S_TRANSACTION != 0 {
+            r.q(0);
+        }
+        if st & SAMPLE_REGS_INTR != 0 {
+            put_regs(&mut r, Some(tf), self.attr.regs_intr);
+        }
+        if st & SAMPLE_PHYS_ADDR != 0 {
+            r.q(0);
+        }
+        if st & S_CGROUP != 0 {
+            r.q(1);
+        }
+        if st & S_DATA_PAGE_SIZE != 0 {
+            r.q(if addr != 0 { PAGE } else { 0 });
+        }
+        if st & S_CODE_PAGE_SIZE != 0 {
+            r.q(PAGE);
+        }
+        if st & S_AUX != 0 {
+            r.q(0);
+        }
+        r.done()
+    }
+
+    /// Clock events: CPU time (task) or time (CPU) since the last check.
+    fn clock_delta(&self) -> u64 {
+        let mut s = self.st.lock();
+        match self.scope {
+            Scope::Task => {
+                let me = current();
+                match s.targets.iter_mut().find(|x| core::ptr::eq(&*x.task, me)) {
+                    Some(x) => {
+                        let r = x.task.runtime_ns();
+                        let d = r.saturating_sub(x.sbase);
+                        x.sbase = r;
+                        d
+                    }
+                    None => 0,
+                }
+            }
+            Scope::Cpu(_) => {
+                let n = now();
+                let d = n.saturating_sub(s.cpu_sbase);
+                s.cpu_sbase = n;
+                d
+            }
+        }
+    }
+
+    /// Whether a sample in the context of `tf` is excluded.
+    fn excluded(&self, tf: &crate::arch::TrapFrame) -> bool {
+        let user = tf.from_user();
+        (user && self.attr.bit(4))
+            || (!user && self.attr.exclude_kernel())
+            || (self.attr.bit(7) && current().tid == 0)
+    }
+
+    /// `n` more events (or ns): a sample each time the period runs out.
+    fn account(self: &Arc<Self>, n: u64, tf: &crate::arch::TrapFrame, addr: u64, emit: bool) {
+        if !self.st.lock().active {
+            return;
+        }
+        let mut n = n;
+        let mut burst = 0;
+        loop {
+            let left = self.left.load(Relaxed);
+            if n < left {
+                self.left.store(left - n, Relaxed);
+                return;
+            }
+            n -= left;
+            let period = self.cur_period();
+            self.left.store(period, Relaxed);
+            if emit {
+                self.overflow(tf, addr, period);
+            }
+            burst += 1;
+            if burst >= MAX_BURST {
+                return;
+            }
+        }
+    }
+
+    /// __perf_event_overflow: the IOC_REFRESH limit, then the record.
+    fn overflow(self: &Arc<Self>, tf: &crate::arch::TrapFrame, addr: u64, period: u64) {
+        let stop = {
+            let mut s = self.st.lock();
+            if s.refresh > 0 {
+                s.refresh -= 1;
+                s.refresh == 0
+            } else {
+                false
+            }
+        };
+        let rb = self.rb.lock().clone();
+        if let Some(rb) = rb {
+            let rec = self.sample(tf, addr, period);
+            let wake = if self.attr.bit(14) {
+                0
+            } else {
+                self.attr.wakeup
+            };
+            if !rb.output(&rec, &|n| self.lost_record(n), wake) {
+                self.lost.fetch_add(1, Relaxed);
+            }
+        }
+        if stop {
+            self.set_enabled(false);
+        }
+    }
+}
+
+/// The sampling events that count for the current task on this CPU.
+fn samplers() -> Vec<Arc<Event>> {
+    let t = current();
+    let mut v: Vec<Arc<Event>> = t
+        .perf
+        .lock()
+        .iter()
+        .filter(|e| e.attr.sampling())
+        .cloned()
+        .collect();
+    let cpu = crate::smp::cpu_id();
+    for w in CPU_SAMPLERS.lock().iter() {
+        if let Some(e) = w.upgrade()
+            && matches!(e.scope, Scope::Cpu(c) if c == cpu)
+        {
+            v.push(e);
+        }
+    }
+    v
+}
+
+/// A page fault was resolved (`tf`: the faulting context).
+pub fn page_fault(tf: &crate::arch::TrapFrame, addr: u64, major: bool) {
+    if SAMPLING.load(Relaxed) == 0 || !crate::task::has_current() {
+        return;
+    }
+    let minmaj = if major {
+        SW_PAGE_FAULTS_MAJ
+    } else {
+        SW_PAGE_FAULTS_MIN
+    };
+    for e in samplers() {
+        let c = e.cfg();
+        if (c == SW_PAGE_FAULTS || c == minmaj) && !e.excluded(tf) {
+            e.account(1, tf, addr, true);
+        }
+    }
+}
+
+/// A scheduler tick on this CPU (`tf`: the interrupted context).
+pub fn tick(tf: &crate::arch::TrapFrame) {
+    if SAMPLING.load(Relaxed) == 0 || !crate::task::has_current() {
+        return;
+    }
+    let idle = current().tid == 0;
+    for e in samplers() {
+        let c = e.cfg();
+        if c == SW_CPU_CLOCK || (c == SW_TASK_CLOCK && !idle) {
+            // perf_swevent_hrtimer: the period runs; excluded contexts
+            // just aren't sampled.
+            let emit = !e.excluded(tf);
+            let d = e.clock_delta();
+            e.account(d, tf, 0, emit);
+        }
+    }
 }

@@ -77,12 +77,18 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         flags
     };
+    let vm = file.as_ref().map_or(0, |f| f.mmap_vm_flags());
     let mm = current().mm();
     let res = {
         let mut m = mm.inner.lock();
         let res = m.mmap(addr, len, prot, flags, file, off, name)?;
         if let Some(l) = live {
             m.set_live(res, res.saturating_add(page_up(len)), &l);
+        }
+        if vm != 0
+            && let Some(v) = m.vmas.get_mut(&res)
+        {
+            v.vm |= vm;
         }
         res
     };
@@ -221,6 +227,9 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         return Err(EPERM);
     }
     let v = m.find(old).ok_or(EFAULT)?.clone();
+    if new_len > old_len && v.vm & crate::mm::vm::VM_DONTEXPAND != 0 {
+        return Err(EFAULT);
+    }
     if new_len <= old_len && flags & MREMAP_FIXED == 0 {
         m.unmap(old + new_len, old + old_len);
         return Ok(old);
