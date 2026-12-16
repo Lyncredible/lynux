@@ -52,9 +52,8 @@ setsockopt accepted and forgot them.
   ECONNREFUSED then EOF (nonblocking). Test: `rstclose` (Linux output).
 - [x] Dual-stack family mismatch (#179): bound to a v4-mapped address,
   a native IPv6 peer gives EAFNOSUPPORT for UDP sendto/connect and TCP
-  connect (`ip6_dst_lookup_tail`); smoltcp used to panic on the mixed
-  source. Test: `udp6mix`.
-- [ ] Bound to a native IPv6 address, a v4-mapped peer: Linux sends from
-  127.0.0.6 (`LOOPBACK4_IPV6`) on loopback and gives EINVAL elsewhere;
-  Lynux gives EINVAL (UDP) or ENETUNREACH (TCP) everywhere.
+  connect (`ip6_dst_lookup_tail`); bound to a native IPv6 address, a
+  v4-mapped peer gives ENETUNREACH for all three. smoltcp used to panic
+  on the mixed source. Test: `udp6mix` (Linux output, Ubuntu
+  7.0.0-44-generic).
 - Test: `tcpopts` (Linux output).

@@ -1,12 +1,15 @@
 // Dual-stack sockets bound to one family sending to the other (issue #179):
 // bound to a v4-mapped address, a native IPv6 peer is EAFNOSUPPORT
-// (Linux ip6_dst_lookup_tail) for UDP sendto/connect and TCP connect.
+// (Linux ip6_dst_lookup_tail) for UDP sendto/connect and TCP connect;
+// bound to a native IPv6 address, a v4-mapped peer is ENETUNREACH.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -28,7 +31,19 @@ static int mapped(int type) {
     return s;
 }
 
+// lo starts down on Linux (the reference boots with no init scripts).
+static void lo_up(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    ioctl(s, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    ioctl(s, SIOCSIFFLAGS, &ifr);
+    close(s);
+}
+
 int main(void) {
+    lo_up();
     struct sockaddr_in6 v6 = a6("::1", 47001), m4 = a6("::ffff:127.0.0.1", 47002);
     int r6 = socket(AF_INET6, SOCK_DGRAM, 0), r4 = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons(47002),
@@ -58,14 +73,16 @@ int main(void) {
     show("tcp mapped connect v6", connect(t, (void *)&lv6, sizeof lv6));
     close(t);
 
-    // Native-bound to a mapped peer: Linux sends from 127.0.0.6; Lynux
-    // refuses. Either way the kernel must survive it.
+    // Native-bound to a mapped peer.
     int n = socket(AF_INET6, SOCK_DGRAM, 0);
     struct sockaddr_in6 nb = a6("::1", 0);
     bind(n, (void *)&nb, sizeof nb);
-    sendto(n, "w", 1, 0, (void *)&m4, sizeof m4);
-    usleep(100000);
-    printf("native to mapped: survived\n");
+    show("udp native sendto mapped", sendto(n, "w", 1, 0, (void *)&m4, sizeof m4));
+    show("udp native connect mapped", connect(n, (void *)&m4, sizeof m4));
+    int tn = socket(AF_INET6, SOCK_STREAM, 0);
+    bind(tn, (void *)&nb, sizeof nb);
+    struct sockaddr_in6 lm4 = a6("::ffff:127.0.0.1", 47004);
+    show("tcp native connect mapped", connect(tn, (void *)&lm4, sizeof lm4));
     printf("TEST PASS udp6mix\n");
     return 0;
 }

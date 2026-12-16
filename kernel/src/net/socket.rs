@@ -557,14 +557,13 @@ fn loopback(ip: IpAddress) -> IpAddress {
 
 /// A dual-stack socket's bound address against a destination of the other
 /// family. Bound to a v4-mapped address, a native IPv6 destination fails
-/// with EAFNOSUPPORT (Linux `ip6_dst_lookup_tail`). Bound to a native IPv6
-/// address, Linux sends IPv4 from 127.0.0.6 (`LOOPBACK4_IPV6`), which only
-/// routes on loopback and is EINVAL elsewhere; Lynux has no such source and
-/// refuses with EINVAL everywhere (smoltcp would panic on mixed families).
+/// with EAFNOSUPPORT (Linux `ip6_dst_lookup_tail`); bound to a native IPv6
+/// address, an IPv4 destination has no route, ENETUNREACH (smoltcp would
+/// panic on the mixed families).
 fn family_mismatch(bound: Option<IpAddress>, dest: IpAddress) -> Option<Errno> {
     match (bound?, dest) {
         (IpAddress::Ipv4(_), IpAddress::Ipv6(_)) => Some(EAFNOSUPPORT),
-        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => Some(EINVAL),
+        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => Some(ENETUNREACH),
         _ => None,
     }
 }
