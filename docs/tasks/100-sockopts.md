@@ -50,4 +50,11 @@ setsockopt accepted and forgot them.
   forgets both on reset (TIME-WAIT's end reads EOF; a timeout gives
   ETIMEDOUT). A read after a refused connect: ENOTCONN (blocking) or
   ECONNREFUSED then EOF (nonblocking). Test: `rstclose` (Linux output).
+- [x] Dual-stack family mismatch (#179): bound to a v4-mapped address,
+  a native IPv6 peer gives EAFNOSUPPORT for UDP sendto/connect and TCP
+  connect (`ip6_dst_lookup_tail`); smoltcp used to panic on the mixed
+  source. Test: `udp6mix`.
+- [ ] Bound to a native IPv6 address, a v4-mapped peer: Linux sends from
+  127.0.0.6 (`LOOPBACK4_IPV6`) on loopback and gives EINVAL elsewhere;
+  Lynux gives EINVAL (UDP) or ENETUNREACH (TCP) everywhere.
 - Test: `tcpopts` (Linux output).
