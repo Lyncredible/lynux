@@ -350,6 +350,7 @@ const TCP_QUICKACK: i32 = 12;
 const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
 const IP_TTL: i32 = 2;
+const IPV6_UNICAST_HOPS: i32 = 16;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 
@@ -366,13 +367,23 @@ pub struct Tune {
 }
 
 impl Tune {
-    /// `v6`: an AF_INET6 socket, whose IPv6 packets IP_TTL doesn't touch
-    /// (Linux: uc_ttl, for v4-mapped traffic only; not applied here).
+    // Mapped addresses have already been normalized to IPv4.
+    fn for_tcp(st: &St, v6: bool) -> Tune {
+        let addr = st.remote.map(|ep| ep.addr).or(st.bound);
+        Self::of(st, addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_))))
+    }
+
     fn of(st: &St, v6: bool) -> Tune {
         let get = |l, n| st.opts.get(&(l, n)).copied();
         Tune {
             nodelay: st.nodelay,
-            hop: get(0, IP_TTL).filter(|_| !v6).map(|v| v as u8),
+            // smoltcp refuses a hop limit of 0 (Linux sends it): 1.
+            hop: if v6 {
+                get(IPPROTO_IPV6, IPV6_UNICAST_HOPS)
+            } else {
+                get(0, IP_TTL)
+            }
+            .map(|v| v.max(1) as u8),
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
                 get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
                     as u64
@@ -402,6 +413,7 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
         SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
         IPPROTO_TCP => stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37),
         0 => matches!(name, 1 | 2 | 10 | 11 | 15 | 19 | 24),
+        IPPROTO_IPV6 => name == IPV6_UNICAST_HOPS,
         _ => false,
     }
 }
@@ -418,6 +430,7 @@ fn opt_default(level: i32, name: i32) -> i32 {
         (IPPROTO_TCP, TCP_LINGER2) => 60,
         (IPPROTO_TCP, TCP_QUICKACK) => 1,
         (0, IP_TTL) => 64,
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => 64,
         // IP_PMTUDISC_WANT.
         (0, IP_MTU_DISCOVER) => 1,
         _ => 0,
@@ -508,6 +521,8 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_TCP, TCP_WINDOW_CLAMP) if v != 0 => v.max(1152),
         (IPPROTO_TCP, 3 | 12 | 16) => (v != 0) as i32,
         (0, IP_TTL) if v == -1 => 64,
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if v == -1 => 64,
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (0, IP_TTL) if !(1..=255).contains(&v) => return Err(EINVAL),
         (0, IP_MTU_DISCOVER) if !(0..=5).contains(&v) => return Err(EINVAL),
         (0, 1) => v & 0xff,
@@ -746,17 +761,15 @@ impl InetSocket {
     /// Apply the socket's options to its smoltcp socket(s): the
     /// connection, or a listener's spares.
     fn retune(&self, st: &St) {
-        let tune = Tune::of(st, self.v6);
+        let tune = Tune::for_tcp(st, self.v6);
         let ino = self.ino;
         let stream = self.stream;
-        let h = st.handle;
+        if !stream {
+            return;
+        }
         self.ns.with(|s| {
-            if let Some(h) = h {
-                if stream {
-                    tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
-                } else {
-                    tune.udp(s.sockets.get_mut::<udp::Socket>(h));
-                }
+            if let Some(h) = st.handle {
+                tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
             }
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.tune = tune;
@@ -804,7 +817,6 @@ impl InetSocket {
             st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
-        Tune::of(st, self.v6).udp(&mut u);
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
@@ -1052,7 +1064,7 @@ impl SocketOps for InetSocket {
                 st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
             }
             let (tune, local) = (
-                Tune::of(&st, self.v6),
+                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
                 IpListenEndpoint {
                     addr: st.bound,
                     port: st.port,
@@ -1117,7 +1129,7 @@ impl SocketOps for InetSocket {
             addr: st.bound,
             port: st.port,
         };
-        let tune = Tune::of(&st, self.v6);
+        let tune = Tune::for_tcp(&st, self.v6);
         let ino = self.ino;
         self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
@@ -1194,7 +1206,7 @@ impl SocketOps for InetSocket {
             st.opts = opts;
             st.linger = linger;
             // Its connection was tuned as a spare: match it to these.
-            let tune = Tune::of(&st, self.v6);
+            let tune = Tune::for_tcp(&st, self.v6);
             self.ns
                 .with(|s| tune.tcp(s.sockets.get_mut::<tcp::Socket>(h)));
         }
@@ -1246,6 +1258,8 @@ impl SocketOps for InetSocket {
                     Err(e) => return Some(Err(e)),
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
+                // A dual-stack sender can alternate families on each send.
+                Tune::of(&st, matches!(dest.addr, IpAddress::Ipv6(_))).udp(u);
                 match u.send_slice(buf, dest) {
                     Ok(()) => {
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
@@ -1413,6 +1427,7 @@ impl SocketOps for InetSocket {
         let mut st = self.st.lock();
         match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(ENOPROTOOPT),
             (SOL_SOCKET, SO_RCVTIMEO) => st.rcvtimeo = timeval_ns(val),
             (SOL_SOCKET, SO_SNDTIMEO) => st.sndtimeo = timeval_ns(val),
             (IPPROTO_TCP, TCP_NODELAY) => {
@@ -1433,7 +1448,10 @@ impl SocketOps for InetSocket {
                 set_stored(&mut st, self.stream, level, name, val)?;
                 if matches!(
                     (level, name),
-                    (0, IP_TTL) | (SOL_SOCKET, SO_KEEPALIVE) | (IPPROTO_TCP, TCP_KEEPIDLE)
+                    (0, IP_TTL)
+                        | (IPPROTO_IPV6, IPV6_UNICAST_HOPS)
+                        | (SOL_SOCKET, SO_KEEPALIVE)
+                        | (IPPROTO_TCP, TCP_KEEPIDLE)
                 ) {
                     self.retune(&st);
                 }
@@ -1450,6 +1468,7 @@ impl SocketOps for InetSocket {
         let mut st = self.st.lock();
         Ok(match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(EOPNOTSUPP),
             (SOL_SOCKET, SO_TYPE) => int_opt(if self.stream { 1 } else { 2 }),
             (SOL_SOCKET, SO_DOMAIN) => int_opt(if self.v6 { AF_INET6 } else { AF_INET } as i32),
             (IPPROTO_IPV6, IPV6_V6ONLY) => int_opt(st.v6only as i32),
