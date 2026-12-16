@@ -418,10 +418,13 @@ fn alloc_page(dev: u64) -> KResult<u64> {
     if !charge(dev) {
         return Err(ENOSPC);
     }
-    frame::alloc().ok_or_else(|| {
+    let p = frame::alloc().ok_or_else(|| {
         uncharge(dev, 1);
         ENOSPC
-    })
+    })?;
+    // shmem pages count in the allocating task's memory cgroup.
+    crate::cgroup::charge_frame(p);
+    Ok(p)
 }
 
 /// Unseal `dev` (to update it; seal again with what this returns).

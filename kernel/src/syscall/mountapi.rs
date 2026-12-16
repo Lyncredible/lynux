@@ -375,6 +375,9 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 if let Some(ro) = s.ro {
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;
+                    if ro && !path::sb_ro(dev) && path::sb_has_writers(dev) {
+                        return Err(EBUSY);
+                    }
                     if let Some(fs) = ext2::fs_of(&node) {
                         fs.remount(ro)?;
                     }
@@ -555,6 +558,12 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     if let Some(f) = f.as_ref()
         && let Some(mut info) = detached_info(f)
     {
+        if ro == Some(true)
+            && !info.ro
+            && path::detached_id(&f.path).is_some_and(|(id, _)| path::detached_has_writers(id))
+        {
+            return Err(EBUSY);
+        }
         info.nosuid = nosuid(info.nosuid);
         if let Some(ro) = ro {
             info.ro = ro;
@@ -580,6 +589,9 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         .rev()
         .find(|m| m.target == target)
         .ok_or(EINVAL)?;
+    if ro == Some(true) && !cur.ro && path::mount_has_writers(&target) {
+        return Err(EBUSY);
+    }
     path::set_mount_flags_at(&target, ro.unwrap_or(cur.ro), nosuid(cur.nosuid))?;
     Ok(0)
 }

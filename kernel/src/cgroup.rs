@@ -2,7 +2,7 @@
 //! and pids controllers. Processes belong to one cgroup each, inherited at
 //! fork and changed by writing cgroup.procs. pids.max is enforced at fork
 //! and clone (EAGAIN); cpu and memory report usage (cpu.stat,
-//! memory.current) and keep their limits without enforcing them.
+//! memory.current: pages charged where they were allocated).
 use crate::errno::*;
 use crate::fs::{DirEntry, Kind, Node, Stat, StatFs, Timespec};
 use crate::sync::SpinLock;
@@ -29,7 +29,9 @@ const DOMAIN: u32 = MEMORY;
 pub struct Cgroup {
     pub id: u64,
     name: String,
-    parent: Weak<Cgroup>,
+    /// Strong, so that pages still charged to a removed cgroup keep the
+    /// chain to the root (Linux's offline memcgs pin their parents).
+    parent: Option<Arc<Cgroup>>,
     me: Weak<Cgroup>,
     children: SpinLock<BTreeMap<String, Arc<Cgroup>>>,
     /// Controllers enabled for the children (cgroup.subtree_control).
@@ -46,6 +48,10 @@ pub struct Cgroup {
     /// User pages allocated here or below since creation (when limited):
     /// memory.max is checked every CHARGE_BATCH of them.
     mem_charge: AtomicU64,
+    /// Pages charged here or below (memory.current): user and shmem pages
+    /// stay charged to the cgroup that allocated them until freed, as
+    /// Linux's memcg (moving a process doesn't move its charges).
+    mem_usage: AtomicU64,
     cpu_max: SpinLock<(u64, u64)>,
     cpu_weight: AtomicU64,
     /// CPU time (user, system ns) of everything that ran here or below,
@@ -59,7 +65,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static ROOT: SpinLock<Option<Arc<Cgroup>>> = SpinLock::new(None);
 
 impl Cgroup {
-    fn new(name: &str, parent: Weak<Cgroup>) -> Arc<Cgroup> {
+    fn new(name: &str, parent: Option<Arc<Cgroup>>) -> Arc<Cgroup> {
         Arc::new_cyclic(|me| Cgroup {
             id: NEXT_ID.fetch_add(1, Relaxed),
             name: name.into(),
@@ -80,6 +86,7 @@ impl Cgroup {
             ],
             mem_events: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             mem_charge: AtomicU64::new(0),
+            mem_usage: AtomicU64::new(0),
             cpu_max: SpinLock::new((MAX, 100_000)),
             cpu_weight: AtomicU64::new(100),
             cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -92,7 +99,7 @@ impl Cgroup {
     }
 
     fn parent(&self) -> Option<Arc<Cgroup>> {
-        self.parent.upgrade()
+        self.parent.clone()
     }
 
     fn is_root(&self) -> bool {
@@ -153,7 +160,7 @@ impl Cgroup {
             if max != MAX && !c.is_root() && mem_current(&c) > max {
                 return Some(c);
             }
-            cg = c.parent.upgrade();
+            cg = c.parent.clone();
         }
         None
     }
@@ -168,7 +175,7 @@ impl Cgroup {
             if c.mem_max() != MAX && c.mem_charge.fetch_add(1, Relaxed) % 16 == 15 {
                 due = true;
             }
-            cg = c.parent.upgrade();
+            cg = c.parent.clone();
         }
         due
     }
@@ -181,7 +188,7 @@ impl Cgroup {
             if c.mem_max() != MAX {
                 return true;
             }
-            cg = c.parent.upgrade();
+            cg = c.parent.clone();
         }
         false
     }
@@ -196,7 +203,7 @@ impl Cgroup {
             if kill {
                 c.mem_events[2].fetch_add(1, Relaxed);
             }
-            cg = c.parent.upgrade();
+            cg = c.parent.clone();
         }
     }
 
@@ -222,7 +229,7 @@ impl Cgroup {
 
 pub fn root() -> Arc<Cgroup> {
     ROOT.lock()
-        .get_or_insert_with(|| Cgroup::new("", Weak::new()))
+        .get_or_insert_with(|| Cgroup::new("", None))
         .clone()
 }
 
@@ -423,19 +430,34 @@ fn read(cg: &Cgroup, name: &str) -> String {
 
 /// Resident memory of the processes below `cg` (each address space once).
 fn mem_current(cg: &Cgroup) -> u64 {
-    let mut seen: Vec<usize> = Vec::new();
-    let mut pages = 0;
-    for p in cg.procs(true) {
-        if let Some(t) = p.main_thread() {
-            let mm = t.mm();
-            let k = Arc::as_ptr(&mm) as usize;
-            if !seen.contains(&k) {
-                seen.push(k);
-                pages += task::acct::rss_pages(&mm);
-            }
-        }
+    cg.mem_usage.load(Relaxed) * 4096
+}
+
+/// Charge frame `p`, just allocated for user memory or shmem, to the
+/// current task's cgroup and its ancestors. The frame holds a reference
+/// to the cgroup until it is freed (`uncharge_frame`).
+pub fn charge_frame(p: u64) {
+    if !task::has_current() {
+        return;
     }
-    pages * 4096
+    let cg = task::current().process.cgroup.lock().clone();
+    let mut c = Some(cg.clone());
+    while let Some(g) = c {
+        g.mem_usage.fetch_add(1, Relaxed);
+        c = g.parent.clone();
+    }
+    crate::mm::frame::set_owner(p, Arc::into_raw(cg) as usize);
+}
+
+/// A charged frame was freed: `owner` is what `charge_frame` stored.
+pub fn uncharge_frame(owner: usize) {
+    // SAFETY: `owner` came from Arc::into_raw in charge_frame, once.
+    let cg = unsafe { Arc::from_raw(owner as *const Cgroup) };
+    let mut c = Some(cg);
+    while let Some(g) = c {
+        g.mem_usage.fetch_sub(1, Relaxed);
+        c = g.parent.clone();
+    }
 }
 
 fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
@@ -656,7 +678,7 @@ impl Node for Dir {
         if ch.contains_key(name) {
             return Err(EEXIST);
         }
-        let g = Cgroup::new(name, Arc::downgrade(&self.cg));
+        let g = Cgroup::new(name, Some(self.cg.clone()));
         ch.insert(name.into(), g.clone());
         Ok(Arc::new(Dir { cg: g }))
     }
