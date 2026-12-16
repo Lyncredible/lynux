@@ -17,7 +17,9 @@ Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fspro
 `tools/host-packages.sh` installs these and the programs the tests copy into their root filesystems.
 
 Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` runs a test as root on
-the host's (downloaded) Linux kernel under QEMU/KVM. `make test-abi` uses the same
+the host's (downloaded) Linux kernel under QEMU (KVM, else emulation; set
+`LYNUX_REF_KERNEL=7.0.0-44-generic` or another Ubuntu version on a host whose own kernel
+isn't Ubuntu's). `make test-abi` uses the same
 rootfs for both guests and saves logs and comparable observations in `build/abi/`.
 On Ubuntu hosts with uutils as the default, install `gnu-coreutils` for the GNU binaries.
 The normal `make test` CI run checks the reference results without downloading Linux.
