@@ -18,8 +18,9 @@ case "$2" in R*) ;; *) fail ps-stat "$line" ;; esac
 [ "${3%.*}" -ge 40 ] || fail ps-pcpu "$line"
 case "$4" in 00:00:0[3-6]) ;; *) fail ps-time "$line" ;; esac
 ps aux | grep -q "^root  *$busy .* python3" || fail ps-aux "$(ps aux)"
-# Session/foreground flags: init is a session leader.
-ps -o stat= -p 1 | grep -q s || fail ps-session "$(ps -o stat= -p 1)"
+# Session flags: init stays in the kernel's session 0 (not a leader).
+ps -o stat= -p 1 | grep -q s && fail ps-session "$(ps -o stat= -p 1)"
+[ "$(ps -o sid= -p 1 | tr -d ' ')" = 0 ] || fail ps-sid "$(ps -o sid= -p 1)"
 # Load average rises once sampled (every 5 s).
 load=$(cut -d' ' -f1 /proc/loadavg)
 # One 5 s sample of load 1: 1 - e^(-5/60) = 0.08.
@@ -50,4 +51,9 @@ while time.time() - t < 0.5: pass"' ; } 2>&1 )
 [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -ge 300 ] || fail time-busy "$out"
 out=$( { bash -c 'time sleep 0.3' ; } 2>&1 )
 [ "$(ms "$out" real)" -ge 290 ] && [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -le 50 ] || fail time-sleep "$out"
+# A process that calls setsid leads its own session.
+setsid sleep 5 &
+sleep 0.5
+ps -o stat= -p $! | grep -q s || fail ps-leader "$(ps -o stat= -p $!)"
+kill $!
 echo "TEST PASS proctools"

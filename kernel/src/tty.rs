@@ -779,7 +779,7 @@ impl Tty {
             }
             0x540f => {
                 let s = self.st.lock();
-                if s.session != p.sid() {
+                if s.session == 0 || s.session != p.sid() {
                     return Err(ENOTTY);
                 }
                 // Process group and session ids in the caller's PID namespace.
@@ -792,7 +792,8 @@ impl Tty {
                     return Err(EINVAL);
                 }
                 let pg = crate::pidns::global_id(pg as u32) as i32;
-                if self.st.lock().session != p.sid() {
+                let s = self.st.lock().session;
+                if s == 0 || s != p.sid() {
                     return Err(ENOTTY);
                 }
                 self.ctl_check()?;
@@ -967,7 +968,8 @@ pub fn ctty_pgrp(sid: u32) -> i32 {
 /// tty_nr for /proc/PID/stat (0: none).
 pub fn ctty_nr(sid: u32) -> u32 {
     match ctty(sid) {
-        Some(TtyRef::Console) => 0x501,
+        // The serial line /dev/console stands for: ttyS0 (4:64), as Linux.
+        Some(TtyRef::Console) => 0x440,
         Some(TtyRef::Vt(n)) => 0x400 | n as u32,
         Some(TtyRef::Pty(t)) => (136 << 8) | t.pty.as_ref().unwrap().index,
         None => 0,
@@ -1093,21 +1095,25 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
             let t = ctty(current().process.sid()).ok_or(ENXIO)?;
             Ok(TtyNode::new(t, inode))
         }
+        // /dev/console and /dev/tty0 never become a controlling terminal
+        // on open (Linux tty_open's noctty); TIOCSCTTY still works on them.
         0x501 if crate::vt::CONSOLE_VT.load(Ordering::Relaxed) != 0 => {
             let n = crate::vt::CONSOLE_VT.load(Ordering::Relaxed);
-            VTS[n - 1].acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
-        0x501 | 0x440 => {
+        0x501 => Ok(TtyNode::new(TtyRef::Console, inode)),
+        0x440 => {
             CONSOLE.acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Console, inode))
         }
         0x400..=0x406 => {
             let n = match (rdev & 0xff) as usize {
                 0 => crate::vt::active(),
-                n => n,
+                n => {
+                    VTS[n - 1].acquire_on_open(flags);
+                    n
+                }
             };
-            VTS[n - 1].acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
         0x502 => crate::pty::open_master(inode),
@@ -1147,12 +1153,3 @@ pub fn process_exited(p: &Arc<Process>) {
 }
 
 pub fn process_forked(_parent: &Arc<Process>, _child: &Arc<Process>) {}
-
-/// Give the console to a new session leader that has none (boot-time init).
-pub fn session_created(p: &Arc<Process>) {
-    if p.pid == 1 {
-        let mut s = CONSOLE.st.lock();
-        s.session = 1;
-        s.pgrp = 1;
-    }
-}

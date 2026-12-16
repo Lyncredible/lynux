@@ -112,6 +112,17 @@ static long call(int which, int *slept) {
 static const char *names[] = {"nanosleep", "clock_nanosleep abs", "poll", "ppoll", "select", "epoll_wait", "read pipe"};
 
 int main(void) {
+    // Init ignores SIGSTOP from its own processes (as Linux), so run as
+    // its child, like the Linux reference run.
+    if (getpid() == 1) {
+        pid_t c = fork();
+        if (c > 0) {
+            int st;
+            while (waitpid(c, &st, 0) != c)
+                ;
+            return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        }
+    }
     printf("first\n");
     if (pipe(p))
         return 1;
