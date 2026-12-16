@@ -117,6 +117,10 @@ int main(void) {
     int p[2];
     CHECK(pipe(p) == 0);
     pid_t c = idler(p[0]);
+    // Wait until the idler sleeps in read(), its pages faulted in here.
+    char sp[64];
+    snprintf(sp, sizeof sp, "/proc/%d/stat", c);
+    for (int i = 0; i < 1000 && !strstr(get(sp), ") S "); i++) usleep(1000);
     char s[32];
     snprintf(s, sizeof s, "%d", c);
     CHECK(put(CG "/t/cgroup.procs", s) == 0);
@@ -127,7 +131,31 @@ int main(void) {
     CHECK(strcmp(get(path), "0::/t\n") == 0);
     CHECK(strstr(get(CG "/t/cgroup.events"), "populated 1") != 0);
     CHECK(num(CG "/t/pids.current") == 1);
-    CHECK(num(CG "/t/memory.current") > 0);
+    // Pages stay charged where they were allocated: moving a process
+    // moves none; what it allocates after the move counts here.
+    CHECK(num(CG "/t/memory.current") == 0);
+    int hq[2];
+    CHECK(pipe(hq) == 0);
+    pid_t hog = fork();
+    if (hog == 0) {
+        if (put(CG "/t/cgroup.procs", "0")) _exit(1);
+        static char mem[1 << 20];
+        volatile char *m = mem;
+        for (int i = 0; i < (int)sizeof mem; i += 4096) m[i] = 1;
+        write(hq[1], "x", 1);
+        pause();
+        _exit(0);
+    }
+    char hx;
+    CHECK(read(hq[0], &hx, 1) == 1);
+    long used = num(CG "/t/memory.current");
+    CHECK(used >= 15 << 16); // the 1 MiB, less a page touched before the move
+    CHECK(strstr(get(CG "/t/memory.stat"), "anon ") != 0);
+    kill(hog, SIGKILL);
+    CHECK(waitpid(hog, 0, 0) == hog);
+    CHECK(num(CG "/t/memory.current") <= used / 4); // freed at exit
+    close(hq[0]);
+    close(hq[1]);
     CHECK(strstr(get(CG "/t/cpu.stat"), "usage_usec ") != 0);
     CHECK(mkdir(CG "/t/a", 0755) == 0);
     // t has a process: no domain controller for its children (pids and cpu
