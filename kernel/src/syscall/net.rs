@@ -218,7 +218,6 @@ fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
     Ok(anc)
 }
 
-/// Store received ancillary data; returns (controllen used, MSG_CTRUNC if cut).
 /// Close descriptors installed for a receive that did not complete: the
 /// caller never learns their numbers.
 fn close_fds(fds: &[i32]) {
@@ -229,81 +228,88 @@ fn close_fds(fds: &[i32]) {
     }
 }
 
-/// Install received fds and copy the control buffer. Returns (controllen,
-/// MSG_CTRUNC bits, installed fds); the caller owns rollback of the fds if a
-/// later step of the receive fails.
+/// Linux put_cmsg: the header must fit, the payload may be truncated,
+/// and alignment padding counts towards msg_controllen but is never written.
+struct ControlWriter {
+    addr: u64,
+    room: usize,
+    used: usize,
+    flags: u32,
+}
+
+impl ControlWriter {
+    fn push(&mut self, level: i32, ty: i32, data: &[u8]) -> KResult<()> {
+        let full = 16 + data.len();
+        if self.room < full {
+            self.flags |= MSG_CTRUNC;
+        }
+        if self.room < 16 {
+            return Ok(());
+        }
+        let len = full.min(self.room);
+        let mut record = Vec::with_capacity(len);
+        record.extend_from_slice(&(len as u64).to_le_bytes());
+        record.extend_from_slice(&level.to_le_bytes());
+        record.extend_from_slice(&ty.to_le_bytes());
+        record.extend_from_slice(&data[..len - 16]);
+        let addr = self.addr.checked_add(self.used as u64).ok_or(EFAULT)?;
+        uaccess::write_bytes(addr, &record)?;
+        let space = full.next_multiple_of(8).min(self.room);
+        self.room -= space;
+        self.used += space;
+        Ok(())
+    }
+}
+
+/// Install received fds and copy the control buffer. The caller owns
+/// rollback of the fds if a later step of the receive fails.
 fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, Vec<i32>)> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut trunc = 0;
-    let mut installed: Vec<i32> = Vec::new();
-    let room = if h.control == 0 {
-        0
-    } else {
-        h.controllen as usize
+    let mut out = ControlWriter {
+        addr: h.control,
+        room: if h.control == 0 {
+            0
+        } else {
+            h.controllen as usize
+        },
+        used: 0,
+        flags: flags & MSG_CMSG_CLOEXEC,
     };
-    let push_at = |out: &mut Vec<u8>, level: i32, ty: i32, data: &[u8]| {
-        let clen = 16 + data.len();
-        out.extend_from_slice(&(clen as u64).to_le_bytes());
-        out.extend_from_slice(&level.to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(data);
-        out.resize(out.len().next_multiple_of(8).min(room.max(out.len())), 0);
-    };
-    let push = |out: &mut Vec<u8>, ty: i32, data: &[u8]| push_at(out, SOL_SOCKET, ty, data);
     for (level, ty, d) in &anc.extra {
-        if out.len() + (16 + d.len()).next_multiple_of(8) <= room {
-            push_at(&mut out, *level, *ty, d);
-        } else {
-            trunc = MSG_CTRUNC;
-        }
+        out.push(*level, *ty, d)?;
     }
-    if let Some(mut c) = anc.cred {
+    if let Some(c) = anc.cred {
         // As the receiver's PID and user namespaces see them.
-        c[0] = crate::pidns::vnr(c[0]);
-        c[1] = crate::userns::munge(c[1], false);
-        c[2] = crate::userns::munge(c[2], true);
-        if out.len() + 28 <= room {
-            let mut d = Vec::new();
-            for v in c {
-                d.extend_from_slice(&v.to_le_bytes());
-            }
-            push(&mut out, SCM_CREDENTIALS, &d);
-        } else {
-            trunc = MSG_CTRUNC;
-        }
+        let mut data = [0u8; 12];
+        data[..4].copy_from_slice(&crate::pidns::vnr(c[0]).to_le_bytes());
+        data[4..8].copy_from_slice(&crate::userns::munge(c[1], false).to_le_bytes());
+        data[8..].copy_from_slice(&crate::userns::munge(c[2], true).to_le_bytes());
+        out.push(SOL_SOCKET, SCM_CREDENTIALS, &data)?;
     }
+    // SCM_RIGHTS differs: only complete descriptors, never an empty header.
+    let mut installed = Vec::new();
     if !anc.fds.is_empty() {
-        let fit = room.saturating_sub(out.len() + 16) / 4;
-        let n = anc.fds.len().min(fit);
-        if n < anc.fds.len() {
-            trunc = MSG_CTRUNC; // the rest are closed (dropped)
+        let fit = out.room.saturating_sub(16) / 4;
+        if fit < anc.fds.len() {
+            out.flags |= MSG_CTRUNC;
         }
-        let mut d = Vec::new();
-        for f in anc.fds.into_iter().take(n) {
-            // As Linux: when the fd table is full, deliver what fits and
-            // report MSG_CTRUNC; the rest are dropped.
-            match install_fd(f, flags & MSG_CMSG_CLOEXEC != 0) {
-                Ok(fd) => {
-                    installed.push(fd as i32);
-                    d.extend_from_slice(&(fd as i32).to_le_bytes());
-                }
-                Err(_) => {
-                    trunc = MSG_CTRUNC;
-                    break;
-                }
-            }
+        let mut data = Vec::new();
+        for f in anc.fds.into_iter().take(fit) {
+            // A full fd table also truncates the list.
+            let Ok(fd) = install_fd(f, flags & MSG_CMSG_CLOEXEC != 0) else {
+                out.flags |= MSG_CTRUNC;
+                break;
+            };
+            installed.push(fd as i32);
+            data.extend_from_slice(&(fd as i32).to_le_bytes());
         }
-        if !installed.is_empty() {
-            push(&mut out, SCM_RIGHTS, &d);
-        }
-    }
-    if !out.is_empty() {
-        if let Err(e) = uaccess::write_bytes(h.control, &out) {
+        if !installed.is_empty()
+            && let Err(e) = out.push(SOL_SOCKET, SCM_RIGHTS, &data)
+        {
             close_fds(&installed);
             return Err(e);
         }
     }
-    Ok((out.len() as u64, trunc, installed))
+    Ok((out.used as u64, out.flags, installed))
 }
 
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
@@ -328,8 +334,8 @@ fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
     let mut data = vec![0u8; (total as usize).min(1 << 20)];
     let (n, from, mut mflags, anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
-    let (clen, trunc, fds) = write_control(&h, anc, flags)?;
-    mflags |= trunc;
+    let (clen, cflags, fds) = write_control(&h, anc, flags)?;
+    mflags |= cflags;
     let r = recvmsg_copyout(&h, m, n, &data, &from, clen, mflags, mmsg);
     if r.is_err() {
         close_fds(&fds);

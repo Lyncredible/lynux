@@ -1,0 +1,17 @@
+# 102. Socket control messages
+
+- [x] recvmsg and recvmmsg use Linux control-buffer lengths and flags.
+  A complete header can carry a partial payload. SCM_RIGHTS needs
+  space for at least one complete descriptor. A short SCM_CREDENTIALS
+  record takes precedence over descriptors. Report MSG_CTRUNC for
+  lost data, preserve MSG_CMSG_CLOEXEC and leave padding untouched.
+- [ ] MSG_PEEK should duplicate received descriptors on every peek
+  without consuming the originals.
+- [ ] Check sendmsg control sizes and explicit SCM_CREDENTIALS.
+- [ ] Cover short IP control messages and SCM_TIMESTAMPNS.
+
+Test `cmsgsize` compares a single descriptor, credentials alone and
+credentials followed by three descriptors for every buffer size from
+0 through 65 bytes. The same static test runs under x86-64 QEMU/KVM
+with Ubuntu 7.0.0-48-generic and Lynux. The `unix` regression checks
+descriptor rollback if copying the control or data buffer fails.
