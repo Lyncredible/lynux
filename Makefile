@@ -12,6 +12,7 @@ run: build
 
 test: build
 	python3 tests/test_mkrootfs.py
+	python3 tests/test_runner.py
 	tests/build.sh
 	python3 tests/run.py $(if $(K),-k $(K))
 

@@ -1,0 +1,79 @@
+"""Check test registration, selection and exit status without booting QEMU."""
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import run
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for p in (patch.object(run, "ROOT", temp.name), patch.dict(run.TESTS, clear=True),
+                  patch.dict(os.environ, LYNUX_LIVE="0")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def invoke(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = run.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, output.getvalue()
+
+    def test_duplicate(self):
+        run.test("probe", "", ["first"])
+        with self.assertRaisesRegex(ValueError, "duplicate test name: probe"):
+            run.test("probe", "", ["second"])
+        self.assertEqual(run.TESTS["probe"]["expect"], ["first"])
+
+    def test_empty_selection(self):
+        run.test("probe", "")
+        code, output = self.invoke("-k", "typo")
+        self.assertEqual(code, 2)
+        self.assertIn("no tests ran", output)
+
+    def test_missing_images(self):
+        run.test("initrd", "", initrd="missing.cpio")
+        run.test("disk", "", needs="build/missing.cpio")
+        code, output = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn("2 failed", output)
+
+    def test_skips_alone_do_not_pass(self):
+        run.test("optional", "", needs=os.path.join(run.ROOT, "tool"))
+        run.test("online", "", live=True)
+        code, output = self.invoke()
+        self.assertEqual(code, 2)
+        self.assertIn("2 skipped", output)
+
+    @patch.object(run, "run_qemu", return_value=("ok", run.QEMU_PASS))
+    def test_selection(self, boot):
+        run.test("offline", "", ["ok"])
+        run.test("online", "", ["ok"], live=True)
+        code, output = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertIn("1 passed, 1 skipped, 0 failed", output)
+        self.assertEqual(boot.call_count, 1)
+        code, output = self.invoke("--live")
+        self.assertEqual(code, 0)
+        self.assertIn("[PASS] online", output)
+        self.assertNotIn("offline", output)
+        self.assertEqual(boot.call_count, 2)
+
+    @patch.object(run, "run_qemu", return_value=("wrong", run.QEMU_PASS))
+    def test_missing_output(self, boot):
+        run.test("probe", "", ["expected"])
+        code, output = self.invoke()
+        self.assertEqual(code, 1)
+        self.assertIn("missing=['expected']", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

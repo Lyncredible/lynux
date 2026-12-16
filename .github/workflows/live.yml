@@ -28,4 +28,6 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@v2
       - name: Live tests (GitHub over HTTPS)
+        env:
+          LYNUX_ACCEL: kvm
         run: make test-live
