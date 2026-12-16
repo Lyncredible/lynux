@@ -10,12 +10,16 @@ Mounts and boots from ext2/ext3/ext4 on virtio-blk, whole disk or an MBR/GPT par
 ```
 make build          # kernel: target/x86_64-unknown-none/release/lynux
 make test           # boot tests in QEMU (KVM if available)
+make test-abi       # compare chsh and GNU coreutils on Linux and Lynux (KVM)
 make run CMDLINE=…  # boot interactively
 ```
 Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fsprogs.
 
 Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` runs a test as root on
-the host's (downloaded) Linux kernel under QEMU/KVM.
+the host's (downloaded) Linux kernel under QEMU/KVM. `make test-abi` uses the same
+rootfs for both guests and saves logs and comparable observations in `build/abi/`.
+On Ubuntu hosts with uutils as the default, install `gnu-coreutils` for the GNU binaries.
+The normal `make test` CI run checks the reference results without downloading Linux.
 
 Server: `make server-image` builds `build/server.img` (ext4: sshd, git, gcc, python, node/npm and
 Claude Code from the host, the host's Rust toolchain and the Lynux source in `/home/dev/lynux` so

@@ -271,9 +271,18 @@ def register(test):
              ("git:main ?1", "echo Z-$((40+2))\r"),
              ("Z-42", "exit\r"),
          ])
-    # chsh (image side of the login-shell goal): binary + PAM stack + setuid bit.
-    test("chsh", "init=/bin/sh -- /tests/chsh.sh", ["TEST PASS chsh"],
-         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Run these same scripts under Linux for the differential test.
+    test("chsh", "init=/bin/sh -- /tests/chsh.sh", [
+        "ABI root zsh bash zsh", "ABI denied chsh -s /bin/bash root rc=1",
+        "ABI denied chsh -s /bin/cat rc=1",
+        "ABI denied setpriv --no-new-privs chsh -s /bin/zsh rc=1",
+        "ABI user bash zsh bash", "TEST PASS chsh",
+    ], initrd="build/rootfs-base.cpio")
+    test("gnu-tools", "init=/bin/sh -- /tests/gnu-tools.sh", [
+        "ABI copy 640 2 16 1700000001", "ABI owner 1000 1001 640",
+        "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",
+        "ABI uid 1000", "TEST PASS gnu-tools",
+    ], initrd="build/rootfs-base.cpio")
     test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

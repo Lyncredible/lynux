@@ -10,6 +10,10 @@ int main(void) {
     mkdir("/tmp", 01777);
     mount("proc", "/proc", "proc", 0, NULL);
     mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
+    // The bootloader can leave an unterminated line on the serial port.
+    // Keep the first test observation on its own line.
+    putchar('\n');
+    fflush(stdout);
     pid_t p = fork();
     if (p == 0) {
         execl("/test", "/test", (char *)0);

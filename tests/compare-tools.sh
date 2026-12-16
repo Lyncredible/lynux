@@ -1,0 +1,19 @@
+#!/bin/sh
+# Compare only the deterministic observations, keeping both boot logs.
+set -eu
+cd "$(dirname "$0")/.."
+[ -w /dev/kvm ] || { echo "test-abi requires access to /dev/kvm" >&2; exit 1; }
+export LYNUX_ACCEL=kvm
+mkdir -p build/abi
+for name in chsh gnu-tools; do
+    base=build/abi/$name
+    tools/linux-ref.sh "tests/scripts/$name.sh" build/rootfs-base.cpio > "$base.linux.log"
+    grep -Fxq "REF EXIT 0" "$base.linux.log" &&
+        grep -Fxq "TEST PASS $name" "$base.linux.log" || { cat "$base.linux.log"; exit 1; }
+    python3 tests/run.py -v -k "$name" > "$base.lynux.log" || { cat "$base.lynux.log"; exit 1; }
+    for os in linux lynux; do
+        tr -d '\r' < "$base.$os.log" | grep '^ABI ' > "$base.$os"
+    done
+    diff -u "$base.linux" "$base.lynux"
+    echo "[MATCH] $name"
+done
