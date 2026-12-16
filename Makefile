@@ -2,7 +2,7 @@ KERNEL := target/x86_64-unknown-none/release/lynux
 INITRD ?=
 CMDLINE ?=
 
-.PHONY: test-live build run test lint clean server-image server
+.PHONY: test-abi test-live build run test lint clean server-image server
 
 build:
 	cargo build --release
@@ -14,6 +14,11 @@ test: build
 	python3 tests/test_mkrootfs.py
 	tests/build.sh
 	python3 tests/run.py $(if $(K),-k $(K))
+
+# Boot the same userspace on both kernels. Keep logs under build/abi.
+test-abi: build
+	tests/build.sh
+	tests/compare-tools.sh
 
 # Tests that need the Internet (GitHub); CI runs them in the separate Live workflow.
 test-live: build

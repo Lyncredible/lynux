@@ -18,3 +18,10 @@ a change to root's shell, then switches dev to zsh and back to bash. Each
 change is verified by opening a new SSH session and checking both SHELL
 and the shell's version variable. The image uses its documented PAM
 configuration for key-only accounts. It does not test password prompts.
+
+The smaller `chsh` test also runs under Linux with `make test-abi`.
+It creates a temporary uid 1000 account in the guest, switches its
+shell from bash to zsh and back, and checks that changing root's shell,
+selecting an unlisted executable and running with no_new_privs each
+exit 1 and leave both shells unchanged. The root-only shell changes
+are tested separately in the same script.

@@ -142,3 +142,23 @@ cmd:findmnt
 /usr/sbin/dumpe2fs
 /usr/sbin/tune2fs
 ?/etc/mke2fs.conf
+# GNU coreutils regression. Ubuntu with uutils defaults ships the GNU
+# binaries with a gnu prefix. On earlier releases use the normal names.
+cmd:install
+cmd:truncate
+?cmd:gnuid
+?cmd:gnuls
+?cmd:gnuinstall
+?cmd:gnucp
+?cmd:gnuln
+?cmd:gnumv
+?cmd:gnuchmod
+?cmd:gnuchown
+?cmd:gnustat
+?cmd:gnureadlink
+?cmd:gnurealpath
+?cmd:gnutouch
+?cmd:gnutruncate
+?cmd:gnusort
+?cmd:gnucut
+?cmd:gnusha256sum
