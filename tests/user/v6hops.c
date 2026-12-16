@@ -16,7 +16,7 @@
 
 static int pk;
 
-// The hop limit of the next IPv6 packet of protocol `proto` to `port`.
+// The hop limit of the next IP packet of protocol `proto` to `port`.
 static int hops_to(int proto, int port) {
     for (int k = 0; k < 16; k++) {
         struct pollfd pf = {pk, POLLIN, 0};
@@ -24,7 +24,9 @@ static int hops_to(int proto, int port) {
             return -1;
         unsigned char b[2048];
         long n = recv(pk, b, sizeof b, 0);
-        if (n >= 44 && b[6] == proto && (b[42] << 8 | b[43]) == port)
+        if (n >= 24 && b[0] == 0x45 && b[9] == proto && (b[22] << 8 | b[23]) == port)
+            return b[8];
+        if (n >= 44 && b[0] >> 4 == 6 && b[6] == proto && (b[42] << 8 | b[43]) == port)
             return b[7];
     }
     return -1;
@@ -99,6 +101,40 @@ int main(void) {
         ; // drain
     write(s, "x", 1);
     printf("accepted data hops: %d\n", hops_to(IPPROTO_TCP, ntohs(cn.sin6_port)));
+    close(s);
+    close(c);
+    close(l);
+    close(pk);
+    pk = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
+    ll.sll_protocol = htons(ETH_P_IP);
+    bind(pk, (void *)&ll, sizeof ll);
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &a.sin6_addr);
+    a.sin6_port = htons(7302);
+    u = socket(AF_INET6, SOCK_DGRAM, 0);
+    set(u, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 5);
+    sendto(u, "a", 1, 0, (void *)&a, sizeof a);
+    printf("mapped udp default: %d\n", hops_to(IPPROTO_UDP, 7302));
+    close(u);
+
+    l = socket(AF_INET6, SOCK_STREAM, 0);
+    set(l, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 40);
+    set(l, IPPROTO_IP, IP_TTL, 42);
+    if (bind(l, (void *)&a, sizeof a) || listen(l, 2))
+        return 1;
+    c = socket(AF_INET6, SOCK_STREAM, 0);
+    set(c, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 7);
+    set(c, IPPROTO_IP, IP_TTL, 21);
+    if (connect(c, (void *)&a, sizeof a))
+        return 1;
+    printf("mapped syn: %d\n", hops_to(IPPROTO_TCP, 7302));
+    s = accept(l, NULL, NULL);
+    getsockname(c, (void *)&cn, &cl);
+    printf("mapped synack: %d\n", hops_to(IPPROTO_TCP, ntohs(cn.sin6_port)));
+    while (hops_to(0xff, 0) >= 0)
+        ;
+    set(s, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 9);
+    write(s, "x", 1);
+    printf("mapped accepted: %d\n", hops_to(IPPROTO_TCP, ntohs(cn.sin6_port)));
     close(s);
     close(c);
     close(l);

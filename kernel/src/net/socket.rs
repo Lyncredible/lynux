@@ -367,8 +367,12 @@ pub struct Tune {
 }
 
 impl Tune {
-    /// `v6`: an AF_INET6 socket, whose IPv6 packets IP_TTL doesn't touch
-    /// (Linux: uc_ttl, for v4-mapped traffic only; not applied here).
+    // Mapped addresses have already been normalized to IPv4.
+    fn for_tcp(st: &St, v6: bool) -> Tune {
+        let addr = st.remote.map(|ep| ep.addr).or(st.bound);
+        Self::of(st, addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_))))
+    }
+
     fn of(st: &St, v6: bool) -> Tune {
         let get = |l, n| st.opts.get(&(l, n)).copied();
         Tune {
@@ -757,17 +761,15 @@ impl InetSocket {
     /// Apply the socket's options to its smoltcp socket(s): the
     /// connection, or a listener's spares.
     fn retune(&self, st: &St) {
-        let tune = Tune::of(st, self.v6);
+        let tune = Tune::for_tcp(st, self.v6);
         let ino = self.ino;
         let stream = self.stream;
-        let h = st.handle;
+        if !stream {
+            return;
+        }
         self.ns.with(|s| {
-            if let Some(h) = h {
-                if stream {
-                    tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
-                } else {
-                    tune.udp(s.sockets.get_mut::<udp::Socket>(h));
-                }
+            if let Some(h) = st.handle {
+                tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
             }
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.tune = tune;
@@ -815,7 +817,6 @@ impl InetSocket {
             st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
         }
         let mut u = Self::new_udp();
-        Tune::of(st, self.v6).udp(&mut u);
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
@@ -1063,7 +1064,7 @@ impl SocketOps for InetSocket {
                 st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
             }
             let (tune, local) = (
-                Tune::of(&st, self.v6),
+                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
                 IpListenEndpoint {
                     addr: st.bound,
                     port: st.port,
@@ -1128,7 +1129,7 @@ impl SocketOps for InetSocket {
             addr: st.bound,
             port: st.port,
         };
-        let tune = Tune::of(&st, self.v6);
+        let tune = Tune::for_tcp(&st, self.v6);
         let ino = self.ino;
         self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
@@ -1205,7 +1206,7 @@ impl SocketOps for InetSocket {
             st.opts = opts;
             st.linger = linger;
             // Its connection was tuned as a spare: match it to these.
-            let tune = Tune::of(&st, self.v6);
+            let tune = Tune::for_tcp(&st, self.v6);
             self.ns
                 .with(|s| tune.tcp(s.sockets.get_mut::<tcp::Socket>(h)));
         }
@@ -1257,6 +1258,8 @@ impl SocketOps for InetSocket {
                     Err(e) => return Some(Err(e)),
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
+                // A dual-stack sender can alternate families on each send.
+                Tune::of(&st, matches!(dest.addr, IpAddress::Ipv6(_))).udp(u);
                 match u.send_slice(buf, dest) {
                     Ok(()) => {
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).

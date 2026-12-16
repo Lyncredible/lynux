@@ -26,11 +26,18 @@ setsockopt accepted and forgot them.
   timer can't be cleared). Probes never abort the connection (no
   KEEPCNT), so a dead peer isn't detected.
 - [x] IPV6_UNICAST_HOPS (default 64, -1 resets, 0..255) sets the hop
-  limit of an AF_INET6 socket's packets, inherited by accept; on AF_INET
+  limit of IPv6 packets, inherited by accept; on AF_INET
   sockets set gives ENOPROTOOPT, get EOPNOTSUPP. A hop limit of 0 goes
   out as 1 (smoltcp refuses 0). Test: `v6hops` (Linux output).
-- [ ] IP_TTL on an AF_INET6 socket (Linux: v4-mapped traffic only) isn't
-  applied. UDP multicast follows IP_TTL
+- [x] AF_INET6 with a mapped IPv4 peer uses IP_TTL for TCP connect,
+  accept and subsequent option changes. UDP selects by destination.
+  QEMU/KVM, x86-64 Ubuntu 7.0.0-48-generic and Lynux, static `v6hops`
+  on lo with ::ffff:127.0.0.1: UDP default 64, SYN 21, SYN-ACK and
+  accepted data 42 with a mapped bind.
+- [ ] A wildcard dual-stack listener still has one hop limit before
+  accept, including for SYN-ACK. Queued UDP datagrams share smoltcp's
+  socket hop limit if multiple sends precede dispatch.
+- [ ] UDP multicast follows IP_TTL
   (Linux: IP_MULTICAST_TTL, default 1).
 - [ ] Still kept, not acted on: TOS on packets, linger on close, user
   timeout, KEEPCNT.
