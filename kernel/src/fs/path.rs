@@ -447,6 +447,56 @@ pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
     Ok(())
 }
 
+/// Regular files open for writing (Linux's mount writer count): by File
+/// address, the path it was opened at and its st_dev. A mount or
+/// superblock with writers can't be made read-only.
+static WRITERS: SpinLock<alloc::collections::BTreeMap<usize, (String, u64)>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+pub fn writer_opened(key: usize, path: &str, dev: u64) {
+    if (path.starts_with('/') && !path.starts_with("/memfd:")) || detached_id(path).is_some() {
+        WRITERS.lock().insert(key, (path.into(), dev));
+    }
+}
+
+pub fn writer_closed(key: usize) {
+    WRITERS.lock().remove(&key);
+}
+
+fn writers() -> Vec<(String, u64)> {
+    WRITERS.lock().values().cloned().collect()
+}
+
+/// The namespace path of a file opened at `p`; Err(id) for a file under
+/// a mount made by the new mount API that is still detached.
+fn writer_abs(p: &str) -> Result<String, u64> {
+    match detached_id(p) {
+        Some((id, rest)) => match mnt_ref(id) {
+            Some(MntRef::Attached(t)) => Ok(abs_path(&t, &rest)),
+            _ => Err(id),
+        },
+        None => Ok(abs_path(&root_path(), p)),
+    }
+}
+
+/// A file on the mount at namespace path `target` is open for writing.
+pub fn mount_has_writers(target: &str) -> bool {
+    let id = mount_entry_at(target).id;
+    writers()
+        .iter()
+        .any(|(p, _)| writer_abs(p).is_ok_and(|a| mount_entry_at(&a).id == id))
+}
+
+/// A file on the detached mount `id` is open for writing.
+pub fn detached_has_writers(id: u64) -> bool {
+    writers().iter().any(|(p, _)| writer_abs(p) == Err(id))
+}
+
+/// A file on the filesystem `dev` is open for writing.
+pub fn sb_has_writers(dev: u64) -> bool {
+    writers().iter().any(|&(_, d)| d == dev)
+}
+
 /// Devices whose superblock is read-only (remount ro, fspick): every
 /// mount of them is, whatever its own flag.
 static SB_RO: crate::sync::SpinLock<Vec<u64>> = crate::sync::SpinLock::new(Vec::new());

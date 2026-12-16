@@ -259,16 +259,32 @@ int main(void) {
     CHECK(mount("/m1", "/m2", 0, MS_BIND, 0) == 0);
     int wf = open("/m1/held", O_CREAT | O_RDWR, 0644);
     CHECK(wf >= 0);
+    // A file open for writing keeps its mount and superblock writable
+    // (EBUSY), but not other mounts of the same directory.
     a = (struct attr){.set = ATTR_RDONLY};
+    CHECK(mount_setattr(p1, "", AT_EMPTY_PATH, &a, sizeof a) == -1 && errno == EBUSY);
+    CHECK(mount(0, "/m1", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0) == -1 && errno == EBUSY);
+    CHECK(mount(0, "/m2", 0, MS_REMOUNT | MS_RDONLY, 0) == -1 && errno == EBUSY);
+    pk = fspick(AT_FDCWD, "/m2", 0);
+    CHECK(pk >= 0 && fsconfig(pk, SET_FLAG, "ro", 0, 0) == 0);
+    CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == -1 && errno == EBUSY);
+    close(pk);
+    CHECK(mount(0, "/m2", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0) == 0);
+    CHECK(!writable("/m2/z") && errno == EROFS);
+    CHECK(mount(0, "/m2", 0, MS_REMOUNT | MS_BIND, 0) == 0);
+    CHECK(mount_setattr(p1, "", AT_EMPTY_PATH, &a, sizeof a) == -1 && errno == EBUSY);
+    close(wf);
+    int rf = open("/m1/held", O_RDONLY);
+    CHECK(rf >= 0);
     CHECK(mount_setattr(p1, "", AT_EMPTY_PATH, &a, sizeof a) == 0);
     CHECK(!writable("/m1/z") && errno == EROFS);
     CHECK(writable("/m2/z"));
-    CHECK(fchmod(wf, 0600) == -1 && errno == EROFS);
-    CHECK(fchown(wf, 0, 0) == -1 && errno == EROFS);
+    CHECK(fchmod(rf, 0600) == -1 && errno == EROFS);
+    CHECK(fchown(rf, 0, 0) == -1 && errno == EROFS);
     a = (struct attr){.clr = ATTR_RDONLY};
     CHECK(mount_setattr(p1, "", AT_EMPTY_PATH, &a, sizeof a) == 0);
-    CHECK(fchmod(wf, 0600) == 0);
-    close(wf);
+    CHECK(fchmod(rf, 0600) == 0);
+    close(rf);
     CHECK(move_mount(p1, "", AT_FDCWD, "/m3", F_EMPTY_PATH) == 0);
     close(p1);
     CHECK(mounted(" /m2 ") && mounted("apitmp /m3 ") && !mounted("apitmp /m1 "));
