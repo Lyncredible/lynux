@@ -138,7 +138,6 @@ cmd:grpck
 /usr/lib/x86_64-linux-gnu/security/pam_unix.so
 /usr/lib/x86_64-linux-gnu/security/pam_deny.so
 /etc/login.defs
-tree:/etc/skel
 # File capabilities, ambient capabilities and securebits (libcap2-bin).
 /usr/sbin/setcap
 /usr/sbin/getcap

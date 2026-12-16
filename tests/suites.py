@@ -283,7 +283,7 @@ def register(test):
     test("account-tools", "init=/bin/sh -- /tests/account-tools.sh", [
         "ABI passwd alice:x:2001:2000:Test User:/home/alice:/bin/sh",
         "ABI home 750 2001 2000 .bash_logout .bashrc .profile ",
-        "ABI skel 644 2001 2000 807",
+        "ABI skel 644 2001 2000 219",
         "ABI id uid=2001(alice) gid=2000(staff2) groups=2000(staff2)",
         "ABI shadow mode 600 1",
         "ABI hash $y$",

@@ -3,7 +3,8 @@
 - [x] Ship the shadow-utils account tools in the rootfs: useradd,
   usermod, userdel, groupadd, groupmod, groupdel, gpasswd, passwd,
   chpasswd, chage, chfn, su, newgrp, pwck and grpck, with
-  /etc/login.defs, /etc/skel, unix_chkpwd and pam_unix/pam_deny.
+  /etc/login.defs, unix_chkpwd and pam_unix/pam_deny, and a small
+  /etc/skel of our own (a CI runner's skel holds whole toolchains).
 - [x] Add /etc/shadow and /etc/gshadow (mode 600; mkrootfs sets the mode
   because git keeps only 644 and 755) and Debian-style
   common-{auth,account,password,session} PAM stacks for su, su-l,
