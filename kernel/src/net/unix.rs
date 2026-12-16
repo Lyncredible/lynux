@@ -1,15 +1,15 @@
 //! AF_UNIX sockets: SOCK_STREAM, SOCK_SEQPACKET and SOCK_DGRAM; socketpair,
 //! filesystem and abstract ("@name") addresses, listen/accept, SCM_RIGHTS,
 //! SCM_CREDENTIALS and SO_PEERCRED.
+use super::socket::wait_on as wait;
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SockAddr, SocketOps, deadline,
-    int_opt, timeval_bytes, timeval_ns,
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SockAddr, SocketOps, int_opt,
 };
 use crate::errno::*;
 use crate::fd::File;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use crate::task::wait::{WaitQueue, poll_wake};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -108,11 +108,10 @@ struct Inner {
     shut_wr: bool,
     passcred: bool,
     listen_cred: Cred,
-    rcvtimeo: u64,
-    sndtimeo: u64,
 }
 
 pub struct UnixSocket {
+    timeouts: super::timeout::Timeouts,
     ty: u32,
     rx: Arc<Queue>,
     inner: SpinLock<Inner>,
@@ -181,14 +180,6 @@ fn inode_key(st: &Stat) -> String {
     alloc::format!("#{}:{}", st.dev, st.ino)
 }
 
-fn wait<T>(qs: &[&WaitQueue], timeo: u64, cond: impl FnMut() -> Option<KResult<T>>) -> KResult<T> {
-    match wait_event(qs, deadline(timeo), true, cond) {
-        Ok(r) => r,
-        Err(WaitError::Interrupted) => Err(ERESTARTSYS),
-        Err(WaitError::TimedOut) => Err(EAGAIN),
-    }
-}
-
 impl UnixSocket {
     pub fn new(ty: u32) -> Arc<UnixSocket> {
         Self::new_in(ty, crate::net::current())
@@ -205,6 +196,7 @@ impl UnixSocket {
 
     fn make(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
+            timeouts: Default::default(),
             ty,
             rx: Queue::new(),
             inner: SpinLock::new(Inner {
@@ -215,8 +207,6 @@ impl UnixSocket {
                 shut_wr: false,
                 passcred: false,
                 listen_cred: Cred::default(),
-                rcvtimeo: 0,
-                sndtimeo: 0,
             }),
             accept_wq: WaitQueue::new(),
             ino: crate::fs::procfs_ino(),
@@ -303,11 +293,6 @@ impl UnixSocket {
         Err(EADDRINUSE)
     }
 
-    fn timeo(&self, rcv: bool) -> u64 {
-        let i = self.inner.lock();
-        if rcv { i.rcvtimeo } else { i.sndtimeo }
-    }
-
     /// Destination queue and our name for a send.
     fn target(&self, to: Option<SockAddr>) -> KResult<(Arc<Queue>, Option<Arc<UnixSocket>>)> {
         let i = self.inner.lock();
@@ -371,6 +356,9 @@ impl Drop for UnixSocket {
 }
 
 impl SocketOps for UnixSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<crate::net::NetNs> {
         self.net.clone()
     }
@@ -442,8 +430,8 @@ impl SocketOps for UnixSocket {
             Conn::Listening { .. } => return Err(EINVAL),
         }
         let me = self.me.upgrade().ok_or(EINVAL)?;
-        let timeo = self.timeo(false);
-        wait(&[&dst.accept_wq], timeo, || {
+        let dl = self.timeouts.send.deadline();
+        wait(&[&dst.accept_wq], dl, || {
             let mut di = dst.inner.lock();
             let lcred = di.listen_cred;
             let dname = di.name.clone();
@@ -500,8 +488,8 @@ impl SocketOps for UnixSocket {
     }
 
     fn accept(&self, nonblock: bool) -> KResult<(Arc<dyn Node>, SockAddr)> {
-        let timeo = self.timeo(true);
-        let s = wait(&[&self.accept_wq], timeo, || {
+        let dl = self.timeouts.recv.deadline();
+        let s = wait(&[&self.accept_wq], dl, || {
             let mut i = self.inner.lock();
             match &mut i.conn {
                 Conn::Listening { backlog, .. } => match backlog.pop_front() {
@@ -536,7 +524,7 @@ impl SocketOps for UnixSocket {
         // `_dst` keeps the receiving socket alive while queueing.
         let (q, _dst) = self.target(to)?;
         let (from, cred) = (self.inner.lock().name.clone(), my_cred());
-        let timeo = self.timeo(false);
+        let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
             if buf.len() > CAP {
                 return Err(EMSGSIZE);
@@ -549,7 +537,7 @@ impl SocketOps for UnixSocket {
                 Some(k) => &buf[..k],
             };
             let mut anc = Some(anc);
-            return wait(&[&q.wq], timeo, || {
+            return wait(&[&q.wq], dl, || {
                 let mut s = q.st.lock();
                 if s.closed {
                     return Some(Err(if self.ty == DGRAM {
@@ -578,7 +566,7 @@ impl SocketOps for UnixSocket {
         let mut done = 0;
         let mut fds = Some(anc.fds);
         loop {
-            let r = wait(&[&q.wq], timeo, || {
+            let r = wait(&[&q.wq], dl, || {
                 let mut s = q.st.lock();
                 if s.closed {
                     return Some(Err(EPIPE));
@@ -636,10 +624,10 @@ impl SocketOps for UnixSocket {
             return Err(EINVAL);
         }
         let q = &self.rx;
-        let timeo = self.timeo(true);
+        let dl = self.timeouts.recv.deadline();
         let mut anc = Ancillary::default();
         if self.ty != STREAM {
-            let r = wait(&[&q.wq], timeo, || {
+            let r = wait(&[&q.wq], dl, || {
                 // `inner` before the queue, as poll (lock order).
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
@@ -675,7 +663,7 @@ impl SocketOps for UnixSocket {
         let waitall = flags & MSG_WAITALL != 0 && !peek;
         let mut done = 0;
         loop {
-            let r = wait(&[&q.wq], timeo, || {
+            let r = wait(&[&q.wq], dl, || {
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
                 if s.msgs.is_empty() {
@@ -788,12 +776,8 @@ impl SocketOps for UnixSocket {
             .get(..4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .unwrap_or(0);
-        let mut i = self.inner.lock();
-        match (level, name) {
-            (1, 16) => i.passcred = iv != 0,       // SO_PASSCRED
-            (1, 20) => i.rcvtimeo = timeval_ns(v), // SO_RCVTIMEO
-            (1, 21) => i.sndtimeo = timeval_ns(v), // SO_SNDTIMEO
-            _ => {}
+        if (level, name) == (1, 16) {
+            self.inner.lock().passcred = iv != 0; // SO_PASSCRED
         }
         Ok(())
     }
@@ -817,8 +801,6 @@ impl SocketOps for UnixSocket {
                 v.extend_from_slice(&crate::userns::munge(c.gid, true).to_le_bytes());
                 v
             }
-            (1, 20) => timeval_bytes(i.rcvtimeo),
-            (1, 21) => timeval_bytes(i.sndtimeo),
             (1, 30) => int_opt(matches!(i.conn, Conn::Listening { .. }) as i32), // SO_ACCEPTCONN
             (1, 39) => int_opt(1),                                               // SO_DOMAIN
             (1, 38) => int_opt(0),                                               // SO_PROTOCOL

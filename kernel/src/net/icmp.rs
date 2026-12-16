@@ -5,15 +5,13 @@
 //! header included. IP_RECVTTL / IPV6_RECVHOPLIMIT give the hop limit as a
 //! control message. Built on raw IP sockets of the stack, so the source
 //! address and the received destination and hop limit are ours to see.
+use super::NetNs;
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, deadline, int_opt,
-    timeval_ns,
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
 };
-use super::{NET_WQ, NetNs};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -44,11 +42,10 @@ struct St {
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
     recvttl: bool,
-    rcvtimeo: u64,
-    sndtimeo: u64,
 }
 
 pub struct IcmpSocket {
+    timeouts: super::timeout::Timeouts,
     v6: bool,
     ns: Arc<NetNs>,
     ino: u64,
@@ -63,6 +60,7 @@ pub struct IcmpSocket {
 impl IcmpSocket {
     pub fn new(v6: bool) -> Arc<IcmpSocket> {
         Arc::new(IcmpSocket {
+            timeouts: Default::default(),
             v6,
             ns: super::current(),
             ino: crate::fs::procfs_ino(),
@@ -292,6 +290,9 @@ impl Drop for IcmpSocket {
 }
 
 impl SocketOps for IcmpSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
     }
@@ -356,10 +357,7 @@ impl SocketOps for IcmpSocket {
         if !self.ns.routable(dest) {
             return Err(ENETUNREACH);
         }
-        let (h, timeo) = {
-            let mut st = self.st.lock();
-            (self.handle(&mut st)?, st.sndtimeo)
-        };
+        let h = self.handle(&mut self.st.lock())?;
         let (ident, bound) = {
             let st = self.st.lock();
             (st.ident, st.bound)
@@ -377,7 +375,7 @@ impl SocketOps for IcmpSocket {
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
         let pkt = packet(src, dest, &mut icmp);
-        let r = wait_event(&[&NET_WQ], deadline(timeo), true, || {
+        wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
                 match u.send_slice(&pkt) {
@@ -391,12 +389,7 @@ impl SocketOps for IcmpSocket {
                     Err(raw::SendError::BufferFull) => None,
                 }
             })
-        });
-        match r {
-            Ok(r) => r,
-            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
-            Err(WaitError::TimedOut) => Err(EAGAIN),
-        }
+        })
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
         let (n, a, f, _) = self.recvmsg(buf, flags, nb)?;
@@ -409,23 +402,16 @@ impl SocketOps for IcmpSocket {
         nb: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let (h, timeo, recvttl) = {
+        let (h, recvttl) = {
             let mut st = self.st.lock();
-            (self.handle(&mut st)?, st.rcvtimeo, st.recvttl)
+            (self.handle(&mut st)?, st.recvttl)
         };
         let peek = flags & MSG_PEEK != 0;
-        let r = wait_event(&[&NET_WQ], deadline(timeo), true, || {
-            match self.next(h, peek) {
-                Some(p) => Some(Ok(p)),
-                None if nb => Some(Err(EAGAIN)),
-                None => None,
-            }
-        });
-        let (pkt, from, hops) = match r {
-            Ok(r) => r?,
-            Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
-            Err(WaitError::TimedOut) => return Err(EAGAIN),
-        };
+        let (pkt, from, hops) = wait(self.timeouts.recv.deadline(), || match self.next(h, peek) {
+            Some(p) => Some(Ok(p)),
+            None if nb => Some(Err(EAGAIN)),
+            None => None,
+        })?;
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         let mf = if pkt.len() > buf.len() { MSG_TRUNC } else { 0 };
@@ -470,8 +456,6 @@ impl SocketOps for IcmpSocket {
             .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut st = self.st.lock();
         match (level, name) {
-            (1, 20) => st.rcvtimeo = timeval_ns(v),     // SO_RCVTIMEO
-            (1, 21) => st.sndtimeo = timeval_ns(v),     // SO_SNDTIMEO
             (0, 12) | (41, 51) => st.recvttl = iv != 0, // IP_RECVTTL, IPV6_RECVHOPLIMIT
             (1, _) | (0, _) | (41, _) => {}             // accepted, no effect
             _ => return Err(ENOPROTOOPT),

@@ -2,12 +2,11 @@
 //! address and route dumps and lookups; links up/down and MTU, addresses
 //! added and removed, the default route set (rtnetlink(7)).
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
-use super::socket::{deadline, int_opt, timeval_ns};
-use super::{IFF_BROADCAST, IFF_LOOPBACK, IFF_UP, Link, NET_WQ, NetNs};
+use super::socket::{int_opt, wait};
+use super::{IFF_BROADCAST, IFF_LOOPBACK, IFF_UP, Link, NetNs};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -93,10 +92,10 @@ struct Inner {
     groups: u32,
     rx: VecDeque<Vec<u8>>,
     queued: usize,
-    rcvtimeo: u64,
 }
 
 pub struct NetlinkSocket {
+    timeouts: super::timeout::Timeouts,
     ty: u32,
     proto: u32,
     ns: Arc<NetNs>,
@@ -114,6 +113,7 @@ impl NetlinkSocket {
             return Err(EPROTONOSUPPORT);
         }
         Ok(Arc::new(NetlinkSocket {
+            timeouts: Default::default(),
             ty,
             proto,
             ns: super::current(),
@@ -123,7 +123,6 @@ impl NetlinkSocket {
                 groups: 0,
                 rx: VecDeque::new(),
                 queued: 0,
-                rcvtimeo: 0,
             }),
             filter: Default::default(),
         }))
@@ -783,6 +782,9 @@ fn route_body(r: &Route) -> Vec<u8> {
 }
 
 impl SocketOps for NetlinkSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
     }
@@ -825,9 +827,8 @@ impl SocketOps for NetlinkSocket {
         Ok(buf.len())
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
-        let timeo = self.inner.lock().rcvtimeo;
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let mut take = || {
+        let take = || {
             let mut i = self.inner.lock();
             let m = if flags & MSG_PEEK != 0 {
                 i.rx.front().cloned()
@@ -846,11 +847,7 @@ impl SocketOps for NetlinkSocket {
         };
         let m = match take() {
             Some(r) => r?,
-            None => match wait_event(&[&NET_WQ], deadline(timeo), true, &mut take) {
-                Ok(r) => r?,
-                Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
-                Err(WaitError::TimedOut) => return Err(EAGAIN),
-            },
+            None => wait(self.timeouts.recv.deadline(), take)?,
         };
         let n = m.len().min(buf.len());
         buf[..n].copy_from_slice(&m[..n]);
@@ -885,10 +882,9 @@ impl SocketOps for NetlinkSocket {
         Some(&self.filter)
     }
 
-    fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+    fn setsockopt(&self, level: i32, name: i32, _v: &[u8]) -> KResult<()> {
         match (level, name) {
-            (1, 20) => self.inner.lock().rcvtimeo = timeval_ns(v), // SO_RCVTIMEO
-            (1, _) | (270, _) => {}                                // SOL_NETLINK
+            (1, _) | (270, _) => {} // SOL_NETLINK
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())

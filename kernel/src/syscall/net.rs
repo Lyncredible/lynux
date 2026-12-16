@@ -466,6 +466,18 @@ pub fn sys_getpeername(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
 
 pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
     let f = sock(fd)?;
+    if let Some(t) = ops(&f).timeouts().option(level, name) {
+        if (len as i32) < 4 {
+            return Err(EINVAL);
+        }
+        // SOL_SOCKET first reads an int, even for a short timeval.
+        if len < 16 {
+            uaccess::read::<i32>(val)?;
+            return Err(EINVAL);
+        }
+        t.set(uaccess::read(val)?)?;
+        return Ok(0);
+    }
     let v = if val != 0 {
         uaccess::read_vec(val, (len as usize).min(256))?
     } else {
@@ -514,7 +526,10 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
             return Ok(0);
         }
     }
-    let v = ops(&f).getsockopt(level, name)?;
+    let v = match ops(&f).timeouts().option(level, name) {
+        Some(t) => t.bytes(),
+        None => ops(&f).getsockopt(level, name)?,
+    };
     let len: u32 = uaccess::read(lenp)?;
     let n = (len as usize).min(v.len());
     uaccess::write_bytes(val, &v[..n])?;

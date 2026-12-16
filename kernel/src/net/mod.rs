@@ -11,6 +11,7 @@ pub mod packet;
 pub mod procnet;
 pub mod raw;
 pub mod socket;
+pub mod timeout;
 pub mod tpacket;
 pub mod unix;
 pub mod virtio;

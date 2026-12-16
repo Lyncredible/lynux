@@ -3,14 +3,13 @@
 //! (`tap`): ETH_P_ALL sockets see both directions, others the frames
 //! received with their protocol. Loopback traffic appears on lo (ifindex
 //! 1, zero MAC addresses) twice, leaving and arriving, as on Linux.
+use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
-use super::socket::{deadline, int_opt, timeval_ns};
-use super::{NET_WQ, NetNs};
+use super::socket::{int_opt, wait};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -102,7 +101,6 @@ struct Inner {
     rx: VecDeque<Frame>,
     /// Receive memory in use (sk_rmem_alloc).
     queued: usize,
-    rcvtimeo: u64,
     auxdata: bool,
     origdev: bool,
     ignore_outgoing: bool,
@@ -158,6 +156,7 @@ enum Room {
 }
 
 pub struct PacketSocket {
+    timeouts: super::timeout::Timeouts,
     ty: u32,
     ns: Arc<NetNs>,
     ino: u64,
@@ -217,6 +216,7 @@ impl PacketSocket {
             return Err(EPERM);
         }
         let s = Arc::new(PacketSocket {
+            timeouts: Default::default(),
             ty,
             ns,
             ino: crate::fs::procfs_ino(),
@@ -226,7 +226,6 @@ impl PacketSocket {
                 ifindex: 0,
                 rx: VecDeque::new(),
                 queued: 0,
-                rcvtimeo: 0,
                 auxdata: false,
                 origdev: false,
                 ignore_outgoing: false,
@@ -770,6 +769,9 @@ fn martian(f: &[u8]) -> bool {
 }
 
 impl SocketOps for PacketSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
     }
@@ -861,9 +863,8 @@ impl SocketOps for PacketSocket {
         flags: u32,
         nb: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
-        let timeo = self.inner.lock().rcvtimeo;
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let mut take = || {
+        let take = || {
             let mut i = self.inner.lock();
             let aux = i.auxdata;
             let f = if flags & MSG_PEEK != 0 {
@@ -887,11 +888,7 @@ impl SocketOps for PacketSocket {
         };
         let (f, aux) = match take() {
             Some(r) => r?,
-            None => match wait_event(&[&NET_WQ], deadline(timeo), true, &mut take) {
-                Ok(r) => r?,
-                Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
-                Err(WaitError::TimedOut) => return Err(EAGAIN),
-            },
+            None => wait(self.timeouts.recv.deadline(), take)?,
         };
         let n = f.data.len().min(buf.len());
         buf[..n].copy_from_slice(&f.data[..n]);
@@ -951,7 +948,6 @@ impl SocketOps for PacketSocket {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut i = self.inner.lock();
         match (level, name) {
-            (1, 20) => i.rcvtimeo = timeval_ns(v),
             // SO_RCVBUF: doubled for overhead, within [MIN_RCVBUF, 2 * rmem_max].
             (1, 8) => {
                 // An unsigned value: negative ones are huge (rmem_max).
