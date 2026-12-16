@@ -1234,16 +1234,9 @@ impl SocketOps for InetSocket {
             }
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
-        // 65535 less the UDP header, and the IPv4 header. IPv6 allows
-        // 65527 but the stack can't fragment IPv6 itself, so stop at the
-        // largest packet lo takes whole (65535 bytes).
-        if buf.len()
-            > if dest.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
-                65487
-            } else {
-                65507
-            }
-        {
+        // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
+        let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
+        if buf.len() > if v6 { 65527 } else { 65507 } {
             return Err(EMSGSIZE);
         }
         if !self.ns.routable(dest.addr) {
@@ -1257,9 +1250,36 @@ impl SocketOps for InetSocket {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
+                let tune = Tune::of(&st, v6);
+                if let IpAddress::Ipv6(dst) = dest.addr
+                    && buf.len() + 48 > super::STACK_MTU
+                {
+                    use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
+                    if !s.iface.has_ip_addr(dest.addr) {
+                        return Some(Err(EMSGSIZE));
+                    }
+                    let src = match st.bound {
+                        Some(IpAddress::Ipv6(a)) => a,
+                        Some(_) => return Some(Err(EAFNOSUPPORT)),
+                        None => s.iface.get_source_address_ipv6(&dst),
+                    };
+                    let udp = UdpRepr {
+                        src_port: st.port,
+                        dst_port: dest.port,
+                    };
+                    let ip = Ipv6Repr {
+                        src_addr: src,
+                        dst_addr: dst,
+                        next_header: IpProtocol::Udp,
+                        payload_len: udp.header_len() + buf.len(),
+                        hop_limit: tune.hop.unwrap_or(64),
+                    };
+                    s.dev.loop_udp6(ip, udp, buf);
+                    return Some(Ok(buf.len()));
+                }
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 // A dual-stack sender can alternate families on each send.
-                Tune::of(&st, matches!(dest.addr, IpAddress::Ipv6(_))).udp(u);
+                tune.udp(u);
                 match u.send_slice(buf, dest) {
                     Ok(()) => {
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).

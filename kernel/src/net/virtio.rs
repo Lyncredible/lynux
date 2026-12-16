@@ -297,6 +297,35 @@ impl VirtioNet {
         }
     }
 
+    /// smoltcp drops IPv6 packets over the stack MTU before the driver
+    /// can fragment them. For a local UDP datagram that large we know
+    /// the destination MAC and can emit directly into the usual TX path.
+    pub(super) fn loop_udp6(
+        &mut self,
+        ip: smoltcp::wire::Ipv6Repr,
+        udp: smoltcp::wire::UdpRepr,
+        data: &[u8],
+    ) {
+        use smoltcp::wire::{Ipv6Packet, UdpPacket};
+        let mac = self.mac;
+        let len = ETH + ip.buffer_len() + ip.payload_len;
+        phy::TxToken::consume(TxToken(&mut self.tx), len, |f| {
+            f[..6].copy_from_slice(&mac);
+            f[6..12].copy_from_slice(&mac);
+            f[12..ETH].copy_from_slice(&[0x86, 0xdd]);
+            let mut packet = Ipv6Packet::new_unchecked(&mut f[ETH..]);
+            ip.emit(&mut packet);
+            udp.emit(
+                &mut UdpPacket::new_unchecked(packet.payload_mut()),
+                &ip.src_addr.into(),
+                &ip.dst_addr.into(),
+                data.len(),
+                |p| p.copy_from_slice(data),
+                &phy::ChecksumCapabilities::default(),
+            );
+        });
+    }
+
     /// Test hook: deliver IP packet `p` to the stack as if it had arrived.
     pub fn inject_ip(&mut self, p: &[u8]) {
         let mut f = Vec::with_capacity(14 + p.len());
@@ -862,7 +891,7 @@ impl phy::Device for VirtioNet {
         // the way out. 65535, not 65536: smoltcp's TCP MSS follows it,
         // and an IPv4 packet's length must fit 16 bits (Linux caps the
         // MSS the same way).
-        c.max_transmission_unit = 65535 + ETH;
+        c.max_transmission_unit = super::STACK_MTU + ETH;
         c.max_burst_size = Some(64);
         c
     }

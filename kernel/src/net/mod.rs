@@ -381,6 +381,9 @@ pub fn current() -> alloc::sync::Arc<NetNs> {
     }
 }
 
+/// Keep IPv4 total lengths (including TCP segments) within 16 bits.
+const STACK_MTU: usize = u16::MAX as usize;
+
 pub const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
 fn now() -> Instant {

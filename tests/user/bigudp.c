@@ -69,9 +69,9 @@ int main() {
     int lens[] = {1400, 1473, 3000, 16000, 65507, 65508};
     for (int i = 0; i < 6; i++)
         one(0, lens[i]);
-    // IPv6: up to the largest packet lo takes whole (65535 bytes).
-    int lens6[] = {1400, 1473, 3000, 16000, 65487, 65528};
-    for (int i = 0; i < 6; i++)
+    // IPv6 counts only the payload. Above the loopback MTU, expect fragments.
+    int lens6[] = {1400, 1473, 3000, 16000, 65487, 65488, 65489, 65526, 65527, 65528};
+    for (size_t i = 0; i < sizeof lens6 / sizeof *lens6; i++)
         one(1, lens6[i]);
     printf("TEST PASS bigudp\n");
 }
