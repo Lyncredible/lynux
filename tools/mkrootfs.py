@@ -197,6 +197,9 @@ def main():
                 if os.path.lexists(d):
                     os.unlink(d)
                 shutil.copy2(s, d, follow_symlinks=False)
+                # Git keeps only 644 and 755; the password hashes are 600.
+                if os.path.join(rel, f) in ("etc/shadow", "etc/gshadow"):
+                    os.chmod(d, 0o600)
 
 
 if __name__ == "__main__":
