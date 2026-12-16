@@ -361,6 +361,14 @@ const IP_TTL: i32 = 2;
 const IPV6_UNICAST_HOPS: i32 = 16;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
+const IP_MULTICAST_IF: i32 = 32;
+const IP_MULTICAST_TTL: i32 = 33;
+const IP_MULTICAST_LOOP: i32 = 34;
+const IP_ADD_MEMBERSHIP: i32 = 35;
+const IP_DROP_MEMBERSHIP: i32 = 36;
+const MCAST_JOIN_GROUP: i32 = 42;
+const MCAST_LEAVE_GROUP: i32 = 45;
+const IP_MULTICAST_ALL: i32 = 49;
 
 const SO_KEEPALIVE: i32 = 9;
 
@@ -608,6 +616,8 @@ pub struct InetSocket {
     uid: u32,
     filter: super::filter::SockFilter,
     lo: super::LoHolds,
+    /// IPv4 multicast state (AF_INET sockets).
+    mc: Arc<super::mcast::Mc>,
 }
 
 impl InetSocket {
@@ -637,6 +647,7 @@ impl InetSocket {
             uid,
             filter: Default::default(),
             lo: Default::default(),
+            mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -817,7 +828,216 @@ impl InetSocket {
         u.bind(ep).map_err(|_| EADDRINUSE)?;
         let h = s.sockets.add(u);
         st.handle = Some(h);
+        self.mc_sync(st);
         Ok(h)
+    }
+
+    /// Mirror the bound port, address and peer for multicast delivery.
+    fn mc_sync(&self, st: &St) {
+        let mut m = self.mc.st.lock();
+        m.port = st.port;
+        m.bound = st.bound;
+        m.remote = st.remote;
+    }
+
+    /// Where IPv4 multicast to `group` goes out: the interface (by
+    /// IP_MULTICAST_IF, else the route) and the source address.
+    fn mc_out(&self, group: Ipv4Addr, bound: Option<IpAddress>) -> KResult<(u32, Ipv4Addr)> {
+        let (ifindex, ifaddr) = {
+            let m = self.mc.st.lock();
+            (m.ifindex, m.ifaddr)
+        };
+        let dev = self.ns.mc_dev(group, ifaddr, ifindex).ok_or(ENETUNREACH)?;
+        let src = match bound {
+            Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
+            _ if !ifaddr.is_unspecified() => ifaddr,
+            _ => self.ns.link_v4(dev).ok_or(ENETUNREACH)?,
+        };
+        Ok((dev, src))
+    }
+
+    /// Send to an IPv4 multicast group: on the wire with IP_MULTICAST_TTL,
+    /// and to this host's members (on lo always, elsewhere with
+    /// IP_MULTICAST_LOOP).
+    fn mc_send(&self, buf: &[u8], group: Ipv4Addr, port: u16, nonblock: bool) -> KResult<usize> {
+        let bound = self.st.lock().bound;
+        let (dev, src) = self.mc_out(group, bound)?;
+        let (ttl, mc_loop) = {
+            let m = self.mc.st.lock();
+            (m.ttl, m.mc_loop)
+        };
+        let ns_id = self.ns.id;
+        wait(self.timeouts.send.deadline(), || {
+            let mut st = self.st.lock();
+            self.ns.with(|s| {
+                let h = match self.udp_handle(s, &mut st) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                let from = IpEndpoint::new(IpAddress::Ipv4(src), st.port);
+                if dev != 1 && ttl > 0 {
+                    let u = s.sockets.get_mut::<udp::Socket>(h);
+                    u.set_hop_limit(Some(ttl));
+                    let meta = udp::UdpMetadata {
+                        endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
+                        local_address: Some(IpAddress::Ipv4(src)),
+                        meta: Default::default(),
+                    };
+                    let r = u.send_slice(buf, meta);
+                    Tune::of(&st, false).udp(u);
+                    match r {
+                        Ok(()) => {}
+                        Err(udp::SendError::BufferFull) if nonblock => return Some(Err(EAGAIN)),
+                        Err(udp::SendError::BufferFull) => return None,
+                        Err(_) => return Some(Err(ENETUNREACH)),
+                    }
+                }
+                if dev == 1 || mc_loop {
+                    super::mcast::deliver(ns_id, from, group, port, dev, buf);
+                }
+                super::bump(&self.ns.stats.udp_out);
+                Some(Ok(buf.len()))
+            })
+        })
+    }
+
+    /// IPv4 multicast options of an AF_INET socket.
+    fn mc_setsockopt(&self, name: i32, val: &[u8]) -> KResult<()> {
+        use super::mcast::{MAX_MEMBERSHIPS, mreqn};
+        // An int, or a single byte (ip_sockglue's short options).
+        let int = || -> KResult<i32> {
+            match val.len() {
+                0 => Err(EINVAL),
+                1..=3 => Ok(val[0] as i32),
+                _ => Ok(i32::from_le_bytes(val[..4].try_into().unwrap())),
+            }
+        };
+        let (join, group, addr, ifindex) = match name {
+            IP_MULTICAST_TTL => {
+                if self.stream {
+                    return Err(EINVAL);
+                }
+                let v = match int()? {
+                    -1 => 1,
+                    v => v,
+                };
+                if !(0..=255).contains(&v) {
+                    return Err(EINVAL);
+                }
+                self.mc.st.lock().ttl = v as u8;
+                return Ok(());
+            }
+            IP_MULTICAST_LOOP => {
+                self.mc.st.lock().mc_loop = int()? != 0;
+                return Ok(());
+            }
+            IP_MULTICAST_ALL => {
+                let v = int()?;
+                if v != 0 && v != 1 {
+                    return Err(EINVAL);
+                }
+                self.mc.st.lock().all = v == 1;
+                return Ok(());
+            }
+            IP_MULTICAST_IF => {
+                if self.stream || val.len() < 4 {
+                    return Err(EINVAL);
+                }
+                // ip_mreqn, ip_mreq (imr_interface) or an in_addr.
+                let (addr, ifindex) = if val.len() >= 8 {
+                    let (_, a, i) = mreqn(val);
+                    (a, i)
+                } else {
+                    (Ipv4Addr::new(val[0], val[1], val[2], val[3]), 0)
+                };
+                let dev = if ifindex == 0 && addr.is_unspecified() {
+                    0
+                } else {
+                    self.ns
+                        .mc_dev(Ipv4Addr::UNSPECIFIED, addr, ifindex)
+                        .ok_or(EADDRNOTAVAIL)?
+                };
+                let mut m = self.mc.st.lock();
+                m.ifindex = dev;
+                m.ifaddr = addr;
+                return Ok(());
+            }
+            IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP => {
+                if self.stream {
+                    return Err(EPROTO);
+                }
+                if val.len() < 8 {
+                    return Err(EINVAL);
+                }
+                let (g, a, i) = mreqn(val);
+                (name == IP_ADD_MEMBERSHIP, g, a, i)
+            }
+            // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: struct group_req.
+            _ => {
+                if self.stream {
+                    return Err(EPROTO);
+                }
+                if val.len() < 136 || u16::from_le_bytes([val[8], val[9]]) != AF_INET {
+                    return Err(EINVAL);
+                }
+                let i = u32::from_le_bytes(val[..4].try_into().unwrap());
+                let g = Ipv4Addr::new(val[12], val[13], val[14], val[15]);
+                (name == MCAST_JOIN_GROUP, g, Ipv4Addr::UNSPECIFIED, i)
+            }
+        };
+        let dev = self.ns.mc_dev(group, addr, ifindex);
+        let mut m = self.mc.st.lock();
+        if join {
+            if !group.is_multicast() {
+                return Err(EINVAL);
+            }
+            let dev = dev.ok_or(ENODEV)?;
+            if m.groups.contains(&(group, dev)) {
+                return Err(EADDRINUSE);
+            }
+            if m.groups.len() >= MAX_MEMBERSHIPS {
+                return Err(ENOBUFS);
+            }
+            m.groups.push((group, dev));
+        } else {
+            let i = m
+                .groups
+                .iter()
+                .position(|&(g, d)| g == group && dev.is_none_or(|x| x == d))
+                .ok_or(EADDRNOTAVAIL)?;
+            m.groups.remove(i);
+        }
+        Ok(())
+    }
+
+    fn mc_getsockopt(&self, name: i32) -> KResult<Vec<u8>> {
+        let m = self.mc.st.lock();
+        Ok(match name {
+            IP_MULTICAST_IF => m.ifaddr.octets().to_vec(),
+            IP_MULTICAST_TTL => int_opt(m.ttl as i32),
+            IP_MULTICAST_LOOP => int_opt(m.mc_loop as i32),
+            IP_MULTICAST_ALL => int_opt(m.all as i32),
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+
+    /// A queued multicast datagram's length after the socket filter (None:
+    /// dropped).
+    fn mc_filtered(&self, d: &super::mcast::Dgram, port: u16) -> Option<usize> {
+        if !self.filter.active() {
+            return Some(d.data.len());
+        }
+        let (hdr, net, proto) =
+            udp_headers(d.from, port, Some(IpAddress::Ipv4(d.to)), d.data.len());
+        let mut pkt = hdr.to_vec();
+        pkt.extend_from_slice(&d.data);
+        let p = super::filter::Packet {
+            data: &pkt,
+            net: &net,
+            protocol: proto,
+            dev: Some(super::filter::dev_for(d.from.addr)),
+        };
+        self.filter.accept(&p, 8).map(|k| k - 8)
     }
 
     /// A connection error not yet reported (Linux's sk_err): ECONNRESET
@@ -1000,7 +1220,7 @@ impl SocketOps for InetSocket {
         if self.stream {
             crate::landlock::check_port(port, crate::landlock::NET_BIND_TCP)?;
         }
-        let local = self.ns.is_local(ip);
+        let local = self.ns.is_local(ip) || (!self.stream && ip.is_multicast());
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
@@ -1026,8 +1246,12 @@ impl SocketOps for InetSocket {
                 a => {
                     let (ip, port) = self.ip_of(a)?;
                     let ep = dest_ep(ip, port);
-                    if !self.ns.routable(ep.addr) {
-                        return Err(ENETUNREACH);
+                    match ep.addr {
+                        IpAddress::Ipv4(g) if g.is_multicast() && !self.v6 => {
+                            self.mc_out(g, self.st.lock().bound)?;
+                        }
+                        _ if !self.ns.routable(ep.addr) => return Err(ENETUNREACH),
+                        _ => {}
                     }
                     self.lo.take(&self.ns, ep.addr)?;
                     Some(ep)
@@ -1039,6 +1263,7 @@ impl SocketOps for InetSocket {
                 self.ns.with(|s| self.udp_handle(s, &mut st))?;
             }
             st.remote = remote;
+            self.mc_sync(&st);
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
@@ -1235,6 +1460,12 @@ impl SocketOps for InetSocket {
         if buf.len() > if v6 { 65527 } else { 65507 } {
             return Err(EMSGSIZE);
         }
+        if let IpAddress::Ipv4(g) = dest.addr
+            && g.is_multicast()
+            && !self.v6
+        {
+            return self.mc_send(buf, g, dest.port, nonblock);
+        }
         if !self.ns.routable(dest.addr) {
             return Err(ENETUNREACH);
         }
@@ -1318,6 +1549,26 @@ impl SocketOps for InetSocket {
                 };
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 let to = u.endpoint();
+                // Multicast datagrams, queued outside smoltcp.
+                {
+                    let mut m = self.mc.st.lock();
+                    while let Some(d) = m.q.front() {
+                        let Some(k) = self.mc_filtered(d, to.port) else {
+                            m.pop();
+                            continue;
+                        };
+                        let n = k.min(buf.len());
+                        buf[..n].copy_from_slice(&d.data[..n]);
+                        let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
+                        let len = if flags & MSG_TRUNC != 0 { k } else { n };
+                        let from = d.from;
+                        if flags & MSG_PEEK == 0 {
+                            m.pop();
+                            super::bump(&self.ns.stats.udp_in);
+                        }
+                        return Some(Ok((len, self.ep_addr(from), fl)));
+                    }
+                }
                 loop {
                     // Connected: datagrams from other peers are dropped (for peeks too).
                     if let Ok((_, m)) = u.peek() {
@@ -1456,6 +1707,10 @@ impl SocketOps for InetSocket {
                 }
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
+            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
+                drop(st);
+                return self.mc_setsockopt(name, val);
+            }
             _ if stored_opt(self.stream, level, name) => {
                 set_stored(&mut st, self.stream, level, name, val)?;
                 if matches!(
@@ -1481,6 +1736,10 @@ impl SocketOps for InetSocket {
         Ok(match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(EOPNOTSUPP),
+            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
+                drop(st);
+                return self.mc_getsockopt(name);
+            }
             (SOL_SOCKET, SO_TYPE) => int_opt(if self.stream { 1 } else { 2 }),
             (SOL_SOCKET, SO_DOMAIN) => int_opt(if self.v6 { AF_INET6 } else { AF_INET } as i32),
             (IPPROTO_IPV6, IPV6_V6ONLY) => int_opt(st.v6only as i32),
@@ -1609,7 +1868,7 @@ impl Node for InetSocket {
                 );
                 t.recv_queue() + if fin { crate::fasync::EOF_MARK } else { 0 }
             } else {
-                s.sockets.get::<udp::Socket>(h).recv_queue()
+                s.sockets.get::<udp::Socket>(h).recv_queue() + self.mc.st.lock().queued()
             }
         })())
     }
@@ -1665,7 +1924,9 @@ impl Node for InetSocket {
         if !self.stream {
             return self.ns.with(|s| {
                 let u = s.sockets.get::<udp::Socket>(h);
-                (if u.can_recv() { POLLIN } else { 0 }) | if u.can_send() { POLLOUT } else { 0 }
+                let mc = self.mc.st.lock().queued() > 0;
+                (if u.can_recv() || mc { POLLIN } else { 0 })
+                    | if u.can_send() { POLLOUT } else { 0 }
             });
         }
         let shut_rd = st.shut_rd;

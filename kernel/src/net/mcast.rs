@@ -1,0 +1,212 @@
+//! IPv4 multicast for UDP sockets (net/ipv4/igmp.c, ip_sockglue.c):
+//! group membership per socket, IP_MULTICAST_{TTL,LOOP,IF,ALL}, and
+//! delivery of a datagram to every matching socket (smoltcp hands a
+//! datagram to one socket only, so multicast UDP never reaches it).
+//!
+//! A host joins a group on an interface while any of its sockets is a
+//! member there (224.0.0.1, all-hosts, always). A datagram for a group the
+//! host joined on the arriving interface goes to each socket bound to its
+//! port, with no address or that group, not connected elsewhere, and either
+//! a member on that interface or IP_MULTICAST_ALL (the default).
+//! No IGMP reports are sent and source filters are not supported.
+
+use crate::sync::SpinLock;
+use alloc::collections::VecDeque;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::net::Ipv4Addr;
+use smoltcp::wire::{IpAddress, IpEndpoint};
+
+/// net.ipv4.igmp_max_memberships.
+pub const MAX_MEMBERSHIPS: usize = 20;
+/// Bytes queued per socket before further datagrams are dropped.
+const QUEUE_BYTES: usize = 128 * 1024;
+const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
+
+pub struct Dgram {
+    pub data: Vec<u8>,
+    pub from: IpEndpoint,
+    /// The group it was sent to.
+    pub to: Ipv4Addr,
+}
+
+pub struct State {
+    /// Mirrors of the socket's bound port, address and peer.
+    pub port: u16,
+    pub bound: Option<IpAddress>,
+    pub remote: Option<IpEndpoint>,
+    pub ttl: u8,
+    pub mc_loop: bool,
+    pub all: bool,
+    /// IP_MULTICAST_IF: interface index and address (0 and unspecified:
+    /// by route).
+    pub ifindex: u32,
+    pub ifaddr: Ipv4Addr,
+    /// (group, interface index).
+    pub groups: Vec<(Ipv4Addr, u32)>,
+    pub q: VecDeque<Dgram>,
+    qbytes: usize,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            port: 0,
+            bound: None,
+            remote: None,
+            ttl: 1,
+            mc_loop: true,
+            all: true,
+            ifindex: 0,
+            ifaddr: Ipv4Addr::UNSPECIFIED,
+            groups: Vec::new(),
+            q: VecDeque::new(),
+            qbytes: 0,
+        }
+    }
+}
+
+impl State {
+    pub fn pop(&mut self) -> Option<Dgram> {
+        let d = self.q.pop_front()?;
+        self.qbytes -= d.data.len();
+        Some(d)
+    }
+
+    /// Bytes in the queue.
+    pub fn queued(&self) -> usize {
+        self.qbytes
+    }
+}
+
+/// A socket's multicast state. Kept apart from the socket so the receive
+/// path (under the stack lock) can reach it without the socket's locks.
+pub struct Mc {
+    ns: u64,
+    /// IPv4 sockets only; IPv6 multicast is not handled here.
+    v4: bool,
+    pub st: SpinLock<State>,
+}
+
+static ALL: SpinLock<Vec<Weak<Mc>>> = SpinLock::new(Vec::new());
+
+impl Mc {
+    pub fn new(ns: u64, v4: bool) -> Arc<Mc> {
+        let m = Arc::new(Mc {
+            ns,
+            v4,
+            st: SpinLock::new(State::default()),
+        });
+        let mut all = ALL.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&m));
+        m
+    }
+}
+
+fn members(ns: u64) -> Vec<Arc<Mc>> {
+    ALL.lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|m| m.ns == ns && m.v4)
+        .collect()
+}
+
+/// Whether the host is a member of `group` on interface `ifindex`.
+fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32) -> bool {
+    group == ALL_HOSTS
+        || socks
+            .iter()
+            .any(|m| m.st.lock().groups.contains(&(group, ifindex)))
+}
+
+/// Deliver a datagram for `group`:`port` that arrived on (or was looped
+/// back from) interface `ifindex`. Returns the number of sockets it went to.
+pub fn deliver(
+    ns: u64,
+    from: IpEndpoint,
+    group: Ipv4Addr,
+    port: u16,
+    ifindex: u32,
+    data: &[u8],
+) -> usize {
+    let socks = members(ns);
+    if !joined(&socks, group, ifindex) {
+        return 0;
+    }
+    let mut n = 0;
+    for m in &socks {
+        let mut st = m.st.lock();
+        let ok = st.port == port
+            && st.bound.is_none_or(|b| b == IpAddress::Ipv4(group))
+            && st.remote.is_none_or(|r| r == from)
+            && (st.all || st.groups.contains(&(group, ifindex)));
+        if !ok || st.qbytes + data.len() > QUEUE_BYTES {
+            continue;
+        }
+        st.qbytes += data.len();
+        st.q.push_back(Dgram {
+            data: data.to_vec(),
+            from,
+            to: group,
+        });
+        n += 1;
+    }
+    if n > 0 {
+        super::wake();
+    }
+    n
+}
+
+/// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
+/// for a multicast group: deliver it and return true (the stack never
+/// sees it). `ifindex`: the interface it arrived on.
+pub fn intercept(ns: u64, f: &[u8], ifindex: u32) -> bool {
+    const ETH: usize = 14;
+    if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
+        return false;
+    }
+    let ip = &f[ETH..];
+    let ihl = (ip[0] & 0xf) as usize * 4;
+    let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if ip[0] >> 4 != 4 || ip[9] != 17 || ihl < 20 || total < ihl + 8 || total > ip.len() {
+        return false;
+    }
+    let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+    if !dst.is_multicast() {
+        return false;
+    }
+    // Fragments: left to the stack's reassembly (and then dropped).
+    if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
+        return false;
+    }
+    let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+    let udp = &ip[ihl..total];
+    let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if ulen < 8 || ulen > udp.len() {
+        return true;
+    }
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    deliver(
+        ns,
+        IpEndpoint::new(IpAddress::Ipv4(src), sport),
+        dst,
+        dport,
+        ifindex,
+        &udp[8..ulen],
+    );
+    true
+}
+
+/// struct ip_mreqn from IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP /
+/// IP_MULTICAST_IF option bytes: (multiaddr, address, ifindex).
+pub fn mreqn(val: &[u8]) -> (Ipv4Addr, Ipv4Addr, u32) {
+    let a = |o: usize| Ipv4Addr::new(val[o], val[o + 1], val[o + 2], val[o + 3]);
+    let ifindex = if val.len() >= 12 {
+        u32::from_le_bytes(val[8..12].try_into().unwrap())
+    } else {
+        0
+    };
+    (a(0), a(4), ifindex)
+}
