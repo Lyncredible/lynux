@@ -165,7 +165,7 @@ fn new_ctx(c: Ctx, cloexec: bool) -> KResult<u64> {
 
 /// Filesystem parameters each type takes (any for ext*), besides the
 /// superblock flags every filesystem takes.
-fn known_param(ty: &str, key: &str) -> bool {
+pub(super) fn known_param(ty: &str, key: &str) -> bool {
     const SB: &[&str] = &[
         "source",
         "ro",
@@ -322,12 +322,20 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 "rw" => s.ro = Some(false),
                 // Reconfiguring changes only ro/rw; anything else that
                 // would change the filesystem is refused, not ignored.
+                // tmpfs takes new size and inode limits (mode and owners
+                // are accepted and ignored, as Linux's shmem_reconfigure).
+                _ if s.pick.is_some() && s.fstype == "tmpfs" => {
+                    let mut o = s.opts.clone();
+                    if let Err(m) = fs_param("tmpfs", &k, v.as_deref(), &mut o) {
+                        s.log.push_back(format!("e {m}\n"));
+                        return Err(EINVAL);
+                    }
+                    s.opts.pages = o.pages;
+                    s.opts.inodes = o.inodes;
+                }
                 _ if s.pick.is_some() => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
-                        || matches!(
-                            k.as_str(),
-                            "mode" | "uid" | "gid" | "size" | "nr_blocks" | "ptmxmode"
-                        )
+                        || matches!(k.as_str(), "mode" | "uid" | "gid" | "ptmxmode")
                     {
                         let m = format!("e {}: Cannot change '{}' on reconfigure\n", s.fstype, k);
                         s.log.push_back(m);
@@ -355,6 +363,15 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let node = s.pick.clone().ok_or(EBUSY)?;
+                if s.fstype == "tmpfs" && (s.opts.pages.is_some() || s.opts.inodes.is_some()) {
+                    let dev = node.stat().dev;
+                    path::sb_admin(dev)?;
+                    let r = crate::fs::tmpfs::reconfigure(dev, s.opts.pages, s.opts.inodes);
+                    if let Err(m) = r {
+                        s.log.push_back(format!("e tmpfs: {m}\n"));
+                        return Err(EINVAL);
+                    }
+                }
                 if let Some(ro) = s.ro {
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;
