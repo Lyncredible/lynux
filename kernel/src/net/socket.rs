@@ -3,7 +3,7 @@ use super::{NET_WQ, NetNs, Stack, ephemeral_port};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, wait_event};
+use crate::task::wait::{WaitError, WaitQueue, wait_event};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -30,8 +30,6 @@ const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
-const SO_RCVTIMEO: i32 = 20;
-const SO_SNDTIMEO: i32 = 21;
 const SO_DOMAIN: i32 = 39;
 const SO_ACCEPTCONN: i32 = 30;
 const IPPROTO_TCP: i32 = 6;
@@ -177,6 +175,7 @@ pub struct Ancillary {
 pub trait SocketOps: Send + Sync {
     /// The network namespace the socket belongs to.
     fn netns(&self) -> Arc<NetNs>;
+    fn timeouts(&self) -> &super::timeout::Timeouts;
     fn sendmsg(
         &self,
         buf: &[u8],
@@ -227,9 +226,22 @@ pub trait SocketOps: Send + Sync {
     }
 }
 
-fn wait<T>(deadline: Option<u64>, mut cond: impl FnMut() -> Option<KResult<T>>) -> KResult<T> {
-    match wait_event(&[&NET_WQ], deadline, true, &mut cond) {
+pub(super) fn wait<T>(
+    deadline: Option<u64>,
+    cond: impl FnMut() -> Option<KResult<T>>,
+) -> KResult<T> {
+    wait_on(&[&NET_WQ], deadline, cond)
+}
+
+/// A finite socket timeout suppresses syscall restart even with SA_RESTART.
+pub(super) fn wait_on<T>(
+    queues: &[&WaitQueue],
+    deadline: Option<u64>,
+    cond: impl FnMut() -> Option<KResult<T>>,
+) -> KResult<T> {
+    match wait_event(queues, deadline, true, cond) {
         Ok(r) => r,
+        Err(WaitError::Interrupted) if deadline.is_some() => Err(EINTR),
         Err(WaitError::Interrupted) => Err(ERESTARTSYS),
         Err(WaitError::TimedOut) => Err(EAGAIN),
     }
@@ -326,10 +338,6 @@ fn claim_listen(ns: &NetNs, ino: u64) -> KResult<()> {
 
 fn release(ns: &NetNs, ino: u64) {
     ns.ports.lock().retain(|e| e.ino != ino);
-}
-
-pub(super) fn deadline(timeo: u64) -> Option<u64> {
-    (timeo != 0).then(|| crate::arch::time::monotonic_ns() + timeo)
 }
 
 const SO_PROTOCOL: i32 = 38;
@@ -540,21 +548,6 @@ pub(super) fn int_opt(v: i32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
-pub(super) fn timeval_ns(val: &[u8]) -> u64 {
-    if val.len() < 16 {
-        return 0;
-    }
-    let s = i64::from_le_bytes(val[..8].try_into().unwrap()).max(0) as u64;
-    let us = i64::from_le_bytes(val[8..16].try_into().unwrap()).max(0) as u64;
-    s * 1_000_000_000 + us * 1000
-}
-
-pub(super) fn timeval_bytes(ns: u64) -> Vec<u8> {
-    let mut v = ((ns / 1_000_000_000) as i64).to_le_bytes().to_vec();
-    v.extend_from_slice(&(((ns % 1_000_000_000) / 1000) as i64).to_le_bytes());
-    v
-}
-
 fn loopback(ip: IpAddress) -> IpAddress {
     match ip {
         IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
@@ -590,8 +583,6 @@ struct St {
     nodelay: bool,
     /// REUSEADDR | REUSEPORT bits.
     reuse: u8,
-    rcvtimeo: u64,
-    sndtimeo: u64,
     /// Options kept as set (Linux defaults otherwise).
     opts: alloc::collections::BTreeMap<(i32, i32), i32>,
     linger: (i32, i32),
@@ -605,6 +596,7 @@ struct St {
 }
 
 pub struct InetSocket {
+    timeouts: super::timeout::Timeouts,
     stream: bool,
     /// AF_INET6 (IPv4 peers appear as v4-mapped addresses).
     v6: bool,
@@ -636,6 +628,7 @@ impl InetSocket {
             0
         };
         let s = Arc::new(InetSocket {
+            timeouts: Default::default(),
             stream,
             v6,
             st: SpinLock::new(St::default()),
@@ -875,7 +868,7 @@ impl InetSocket {
     }
 
     fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
-        let (h, timeo) = {
+        let h = {
             let mut st = self.st.lock();
             if st.shut_rd {
                 return Ok(0);
@@ -883,11 +876,11 @@ impl InetSocket {
             if self.refused_now(&mut st) {
                 return Err(ECONNREFUSED);
             }
-            (st.handle.ok_or(ENOTCONN)?, st.rcvtimeo)
+            st.handle.ok_or(ENOTCONN)?
         };
         let peek = flags & MSG_PEEK != 0;
         let mut done = 0;
-        let dl = deadline(timeo);
+        let dl = self.timeouts.recv.deadline();
         let r = wait(dl, || {
             self.ns.with(|s| {
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
@@ -933,13 +926,11 @@ impl InetSocket {
     }
 
     fn tcp_send(&self, buf: &[u8], flags: u32, nonblock: bool) -> KResult<usize> {
-        let (h, timeo) = {
-            let st = self.st.lock();
-            (st.handle.ok_or(ENOTCONN)?, st.sndtimeo)
-        };
+        let h = self.st.lock().handle.ok_or(ENOTCONN)?;
+        let dl = self.timeouts.send.deadline();
         if self.st.lock().connecting && !nonblock {
             // Wait for a pending nonblocking connect to finish.
-            wait(None, || {
+            wait(dl, || {
                 self.ns
                     .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
                         tcp::State::SynSent | tcp::State::SynReceived => None,
@@ -959,7 +950,6 @@ impl InetSocket {
             }
         }
         let mut done = 0;
-        let dl = deadline(timeo);
         while done < buf.len() {
             let r = wait(dl, || {
                 self.ns.with(|s| {
@@ -998,6 +988,9 @@ impl InetSocket {
 }
 
 impl SocketOps for InetSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
     }
@@ -1091,7 +1084,7 @@ impl SocketOps for InetSocket {
         if nonblock {
             return Err(EINPROGRESS);
         }
-        let r = wait(None, || {
+        let r = wait(self.timeouts.send.deadline(), || {
             self.ns
                 .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
                     tcp::State::SynSent | tcp::State::SynReceived => None,
@@ -1100,7 +1093,9 @@ impl SocketOps for InetSocket {
                 })
         });
         match r {
-            Err(ERESTARTSYS) => Err(EINTR), // connect continues in the background
+            // The connection continues in the background.
+            Err(ERESTARTSYS | EINTR) => Err(EINTR),
+            Err(EAGAIN) => Err(EINPROGRESS),
             r => {
                 let mut st = self.st.lock();
                 st.connecting = false;
@@ -1160,7 +1155,7 @@ impl SocketOps for InetSocket {
             return Err(EINVAL);
         }
         let ino = self.ino;
-        let h = wait(None, || {
+        let h = wait(self.timeouts.recv.deadline(), || {
             let found = self.ns.with(|s| {
                 let q = s.listen_q.get_mut(&ino)?;
                 let i = q
@@ -1192,6 +1187,7 @@ impl SocketOps for InetSocket {
         opts.remove(&(IPPROTO_TCP, 23));
         super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
+        c.timeouts.inherit(&self.timeouts);
         // Its own hold on a 127/8 address it was reached at.
         if let Some(l) = local {
             let _ = c.lo.take(&self.ns, l.addr);
@@ -1242,8 +1238,7 @@ impl SocketOps for InetSocket {
         if !self.ns.routable(dest.addr) {
             return Err(ENETUNREACH);
         }
-        let timeo = self.st.lock().sndtimeo;
-        wait(deadline(timeo), || {
+        wait(self.timeouts.send.deadline(), || {
             let mut st = self.st.lock();
             self.ns.with(|s| {
                 let h = match self.udp_handle(s, &mut st) {
@@ -1313,8 +1308,7 @@ impl SocketOps for InetSocket {
                 .unwrap_or(SockAddr::Unspec);
             return Ok((n, peer, 0));
         }
-        let timeo = self.st.lock().rcvtimeo;
-        wait(deadline(timeo), || {
+        wait(self.timeouts.recv.deadline(), || {
             let mut st = self.st.lock();
             let remote = st.remote;
             self.ns.with(|s| {
@@ -1448,8 +1442,6 @@ impl SocketOps for InetSocket {
         match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(ENOPROTOOPT),
-            (SOL_SOCKET, SO_RCVTIMEO) => st.rcvtimeo = timeval_ns(val),
-            (SOL_SOCKET, SO_SNDTIMEO) => st.sndtimeo = timeval_ns(val),
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
                 self.retune(&st);
@@ -1516,8 +1508,6 @@ impl SocketOps for InetSocket {
             }
             (SOL_SOCKET, SO_SNDBUF) => int_opt(TCP_TX as i32),
             (SOL_SOCKET, SO_RCVBUF) => int_opt(TCP_RX as i32),
-            (SOL_SOCKET, SO_RCVTIMEO) => timeval_bytes(st.rcvtimeo),
-            (SOL_SOCKET, SO_SNDTIMEO) => timeval_bytes(st.sndtimeo),
             (IPPROTO_TCP, TCP_NODELAY) => int_opt(st.nodelay as i32),
             // IP_OPTIONS: none (sshd refuses connections carrying any).
             (0, 4) => Vec::new(),

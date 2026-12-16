@@ -4,17 +4,15 @@
 //! IP header, IPv6 without. Sending builds the IP header, unless
 //! IP_HDRINCL (IPv4; implied by IPPROTO_RAW) has the caller supply it.
 //! ICMP_FILTER, ICMP6_FILTER and IPV6_CHECKSUM as Linux.
+use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::icmp::{checksum, parse_ip};
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, deadline, int_opt,
-    timeval_ns,
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
 };
-use super::{NET_WQ, NetNs};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, wait_event};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -57,10 +55,10 @@ struct St {
     icmp6_filter: [u32; 8],
     /// IPV6_CHECKSUM offset, or -1.
     csum_off: i32,
-    rcvtimeo: u64,
 }
 
 pub struct RawSocket {
+    timeouts: super::timeout::Timeouts,
     v6: bool,
     proto: u8,
     ns: Arc<NetNs>,
@@ -137,6 +135,7 @@ impl RawSocket {
         }
         let proto = proto as u8;
         let s = Arc::new(RawSocket {
+            timeouts: Default::default(),
             v6,
             proto,
             ns,
@@ -400,6 +399,9 @@ impl Drop for RawSocket {
 }
 
 impl SocketOps for RawSocket {
+    fn timeouts(&self) -> &super::timeout::Timeouts {
+        &self.timeouts
+    }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
     }
@@ -468,7 +470,7 @@ impl SocketOps for RawSocket {
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
         };
-        let r = wait_event(&[&NET_WQ], None, true, || {
+        wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
                 match u.send_slice(&pkt) {
@@ -477,21 +479,15 @@ impl SocketOps for RawSocket {
                     Err(raw::SendError::BufferFull) => None,
                 }
             })
-        });
-        match r {
-            Ok(r) => r,
-            Err(WaitError::Interrupted) => Err(ERESTARTSYS),
-            Err(WaitError::TimedOut) => Err(EAGAIN),
-        }
+        })
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
         }
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let timeo = self.st.lock().rcvtimeo;
         let peek = flags & MSG_PEEK != 0;
-        let r = wait_event(&[&NET_WQ], deadline(timeo), true, || {
+        let (pkt, from) = wait(self.timeouts.recv.deadline(), || {
             self.pull();
             let mut q = self.pending.lock();
             let p = if peek {
@@ -504,12 +500,7 @@ impl SocketOps for RawSocket {
                 None if nb => Some(Err(EAGAIN)),
                 None => None,
             }
-        });
-        let (pkt, from) = match r {
-            Ok(r) => r?,
-            Err(WaitError::Interrupted) => return Err(ERESTARTSYS),
-            Err(WaitError::TimedOut) => return Err(EAGAIN),
-        };
+        })?;
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         let mf = if pkt.len() > buf.len() { MSG_TRUNC } else { 0 };
@@ -556,7 +547,6 @@ impl SocketOps for RawSocket {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut st = self.st.lock();
         match (level, name) {
-            (1, 20) => st.rcvtimeo = timeval_ns(v),
             (SOL_IP, IP_HDRINCL) if !self.v6 => {
                 if self.proto != IPPROTO_RAW {
                     st.hdrincl = iv.ok_or(EINVAL)? != 0;

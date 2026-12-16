@@ -120,3 +120,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 98 | [User-mode vDSO](tasks/98-vdso-user.md) | [x] |
 | 100 | [Inet socket options](tasks/100-sockopts.md) | [~] |
 | 99 | [IP fragmentation; lo MTU 65536](tasks/99-ipfrag.md) | [~] |
+| 101 | [Socket timeouts](tasks/101-socket-timeouts.md) | [~] |
