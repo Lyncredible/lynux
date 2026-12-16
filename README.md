@@ -13,7 +13,8 @@ make test           # boot tests in QEMU (KVM if available)
 make test-abi       # compare chsh and GNU coreutils on Linux and Lynux (KVM)
 make run CMDLINE=…  # boot interactively
 ```
-Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fsprogs.
+Needs: Rust (see `rust-toolchain.toml`), `qemu-system-x86_64`, Python 3, e2fsprogs; on Ubuntu 24.04,
+`tools/host-packages.sh` installs these and the programs the tests copy into their root filesystems.
 
 Reference behavior: `tools/linux-ref.sh build/user/bin/<test> [rootfs.cpio]` runs a test as root on
 the host's (downloaded) Linux kernel under QEMU/KVM. `make test-abi` uses the same
