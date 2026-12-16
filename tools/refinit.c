@@ -1,5 +1,6 @@
-// Init for tools/linux-ref.sh: mount proc and /tmp, bring lo up (as a
-// distro's init does, and as Lynux starts), run /test, power off.
+// Init for tools/linux-ref.sh: mount proc, /tmp, /dev and /dev/pts, bring
+// lo up (as a distro's init does, and as Lynux starts), run /test, power
+// off.
 #include <net/if.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +14,10 @@
 int main(void) {
     mkdir("/proc", 0555);
     mkdir("/tmp", 01777);
+    mkdir("/dev", 0755);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    mkdir("/dev/pts", 0755);
+    mount("devpts", "/dev/pts", "devpts", 0, "ptmxmode=0666");
     mount("proc", "/proc", "proc", 0, NULL);
     mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
     int s = socket(AF_INET, SOCK_DGRAM, 0);

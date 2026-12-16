@@ -23,7 +23,9 @@ gcc -static -O2 -o $R/root/refinit tools/refinit.c
 cp "$1" $R/root/test
 python3 tools/mkcpio.py $R/root $R/test.cpio >/dev/null
 cat ${2:-} $R/test.cpio > $R/ref.cpio
-if [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; else ACCEL="-accel tcg -cpu max"; fi
+# Without KVM, a TCG CPU without 5-level paging or protection keys, like
+# the usual host (and like Lynux, which uses neither).
+if [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; else ACCEL="-accel tcg -cpu max,la57=off,pku=off"; fi
 # shellcheck disable=SC2086
 timeout 600 qemu-system-x86_64 $ACCEL -m 2G -kernel $K -initrd $R/ref.cpio \
     -append "console=ttyS0 rdinit=/refinit quiet panic=-1 loglevel=1 lsm=capability,landlock" \
