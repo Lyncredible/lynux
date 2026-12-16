@@ -43,7 +43,7 @@ for i in range(0, len(b), 4096):
 cpu = dict(l.split() for l in open("/sys/fs/cgroup/work/cpu.stat"))
 mem = int(open("/sys/fs/cgroup/work/memory.current").read())
 assert int(cpu["usage_usec"]) > 200000, cpu
-assert mem > 32 << 20, mem
+assert mem > 30 << 20, mem  # charged after the move: the 32 MiB buffer
 print("accounting ok")
 EOF
 # The jail's sleeps outlive the shell; rmdir waits until it is empty.

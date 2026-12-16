@@ -53,6 +53,7 @@ pub struct File {
 impl Drop for File {
     fn drop(&mut self) {
         crate::fs::locks::file_closed(self);
+        crate::fs::path::writer_closed(self as *const File as usize);
         crate::fs::path::mnt_ref_release(&self.path);
         use crate::inotify::*;
         if !self.node.is_stream() {
@@ -108,6 +109,7 @@ impl File {
             nonotify: false,
         });
         crate::fs::locks::file_opened(&f);
+        f.track_writer();
         f
     }
     pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
@@ -129,6 +131,7 @@ impl File {
             nonotify: true,
         });
         crate::fs::locks::file_opened(&f);
+        f.track_writer();
         f
     }
     pub fn flags(&self) -> u32 {
@@ -136,6 +139,14 @@ impl File {
     }
     pub fn readable(&self) -> bool {
         self.flags() & O_PATH == 0 && self.flags() & O_ACCMODE != O_WRONLY
+    }
+    /// Count a regular file open for writing against its mount and
+    /// superblock, which then can't be made read-only (EBUSY).
+    fn track_writer(&self) {
+        if self.writable() && self.node.kind() == crate::fs::Kind::File {
+            let key = self as *const File as usize;
+            crate::fs::path::writer_opened(key, &self.path, self.node.stat().dev);
+        }
     }
     pub fn writable(&self) -> bool {
         self.flags() & O_PATH == 0 && self.flags() & O_ACCMODE != O_RDONLY

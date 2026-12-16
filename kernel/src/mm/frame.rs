@@ -7,6 +7,9 @@ pub const PAGE_SIZE: usize = 4096;
 struct FrameAlloc {
     bitmap: &'static mut [u64],
     refcnt: &'static mut [u16],
+    /// Per frame: the memory cgroup it is charged to (0: none), from
+    /// crate::cgroup::charge_frame.
+    owner: &'static mut [usize],
     nframes: usize,
     /// RAM frames (nframes less holes): the total memory reported.
     ram: usize,
@@ -33,7 +36,8 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
     let top = ram_top.min(max_phys);
     let nframes = (top / PAGE_SIZE as u64) as usize;
     let words = nframes.div_ceil(64);
-    let meta_bytes = align_up((words * 8 + nframes * 2) as u64, PAGE_SIZE as u64);
+    let owner_off = align_up((words * 8 + nframes * 2) as u64, 8);
+    let meta_bytes = align_up(owner_off + nframes as u64 * 8, PAGE_SIZE as u64);
     // Find a RAM spot for metadata not overlapping reserved ranges.
     let overlaps = |s: u64, e: u64| reserved.iter().any(|&(rs, re)| s < re && rs < e);
     let mut meta = None;
@@ -53,11 +57,16 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
     let refcnt = unsafe {
         core::slice::from_raw_parts_mut(phys_to_virt(meta + words as u64 * 8) as *mut u16, nframes)
     };
+    let owner = unsafe {
+        core::slice::from_raw_parts_mut(phys_to_virt(meta + owner_off) as *mut usize, nframes)
+    };
     bitmap.fill(!0);
     refcnt.fill(0);
+    owner.fill(0);
     let mut fa = FrameAlloc {
         bitmap,
         refcnt,
+        owner,
         nframes,
         ram: 0,
         next: 0,
@@ -179,7 +188,16 @@ pub fn alloc_user() -> Option<u64> {
     if !user_reserve_ok() {
         return None;
     }
-    alloc()
+    let p = alloc()?;
+    crate::cgroup::charge_frame(p);
+    Some(p)
+}
+
+/// Record the memory cgroup frame `p` is charged to (see `decref`).
+pub fn set_owner(p: u64, o: usize) {
+    let mut g = FA.lock();
+    let fa = g.as_mut().unwrap();
+    fa.owner[(p / PAGE_SIZE as u64) as usize] = o;
 }
 
 /// Free memory is above the reserve kept from user allocations (for the
@@ -226,13 +244,21 @@ pub fn decref(p: u64) {
     if is_zero(p) {
         return;
     }
-    let mut g = FA.lock();
-    let fa = g.as_mut().unwrap();
-    let f = (p / PAGE_SIZE as u64) as usize;
-    assert!(fa.refcnt[f] > 0, "decref of free frame {:#x}", p);
-    fa.refcnt[f] -= 1;
-    if fa.refcnt[f] == 0 {
+    let owner = {
+        let mut g = FA.lock();
+        let fa = g.as_mut().unwrap();
+        let f = (p / PAGE_SIZE as u64) as usize;
+        assert!(fa.refcnt[f] > 0, "decref of free frame {:#x}", p);
+        fa.refcnt[f] -= 1;
+        if fa.refcnt[f] != 0 {
+            return;
+        }
         fa.set_free(f);
+        core::mem::take(&mut fa.owner[f])
+    };
+    // Uncharged outside the allocator lock (it may drop a cgroup).
+    if owner != 0 {
+        crate::cgroup::uncharge_frame(owner);
     }
 }
 

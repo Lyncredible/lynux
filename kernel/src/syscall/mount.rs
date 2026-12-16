@@ -141,10 +141,21 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
         if flags & MS_BIND == 0 {
             path::sb_admin(info.dev)?;
+            if ro && !path::sb_ro(info.dev) && path::sb_has_writers(info.dev) {
+                return Err(EBUSY);
+            }
             if let Some(fs) = ext2::fs_of(&t.node) {
                 fs.remount(ro)?;
             }
             path::set_sb_ro(info.dev, ro);
+        }
+        let was_ro = path::mounts()
+            .into_iter()
+            .rev()
+            .find(|m| m.target == target)
+            .is_some_and(|m| m.ro);
+        if ro && !was_ro && path::mount_has_writers(&target) {
+            return Err(EBUSY);
         }
         path::set_mount_flags_at(&target, ro, nosuid)?;
         return Ok(0);

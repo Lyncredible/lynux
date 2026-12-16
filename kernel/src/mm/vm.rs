@@ -1150,7 +1150,8 @@ impl MmInner {
                 let fp = f.get_page(idx).map_err(|_| EFAULT)?;
                 if v.shared() {
                     frame::incref(fp);
-                    // Resident in the process (memory.current counts it).
+                    // Charged when the page was allocated (shmem); this
+                    // only feeds the memory.max check.
                     crate::oom::charged();
                     paging::map(root, page, fp, v.pte_flags(writable) | sd);
                 } else if write {

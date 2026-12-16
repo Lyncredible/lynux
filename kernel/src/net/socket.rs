@@ -563,6 +563,19 @@ fn loopback(ip: IpAddress) -> IpAddress {
     }
 }
 
+/// A dual-stack socket's bound address against a destination of the other
+/// family. Bound to a v4-mapped address, a native IPv6 destination fails
+/// with EAFNOSUPPORT (Linux `ip6_dst_lookup_tail`); bound to a native IPv6
+/// address, an IPv4 destination has no route, ENETUNREACH (smoltcp would
+/// panic on the mixed families).
+fn family_mismatch(bound: Option<IpAddress>, dest: IpAddress) -> Option<Errno> {
+    match (bound?, dest) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv6(_)) => Some(EAFNOSUPPORT),
+        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => Some(ENETUNREACH),
+        _ => None,
+    }
+}
+
 /// Linux: sending/connecting to the unspecified address means the local host.
 fn dest_ep(ip: IpAddress, port: u16) -> IpEndpoint {
     IpEndpoint::new(
@@ -1253,6 +1266,9 @@ impl SocketOps for InetSocket {
                         _ if !self.ns.routable(ep.addr) => return Err(ENETUNREACH),
                         _ => {}
                     }
+                    if let Some(e) = family_mismatch(self.st.lock().bound, ep.addr) {
+                        return Err(e);
+                    }
                     self.lo.take(&self.ns, ep.addr)?;
                     Some(ep)
                 }
@@ -1290,6 +1306,9 @@ impl SocketOps for InetSocket {
             );
             if !self.ns.routable(remote.addr) {
                 return Err(ENETUNREACH);
+            }
+            if family_mismatch(st.bound, remote.addr) == Some(EAFNOSUPPORT) {
+                return Err(EAFNOSUPPORT);
             }
             let h = self.ns.with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(tune);
@@ -1468,6 +1487,9 @@ impl SocketOps for InetSocket {
         }
         if !self.ns.routable(dest.addr) {
             return Err(ENETUNREACH);
+        }
+        if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
+            return Err(e);
         }
         wait(self.timeouts.send.deadline(), || {
             let mut st = self.st.lock();
