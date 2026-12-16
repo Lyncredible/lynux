@@ -29,4 +29,6 @@ jobs:
       - name: Lint
         run: make lint
       - name: Test
+        env:
+          LYNUX_ACCEL: kvm
         run: make test

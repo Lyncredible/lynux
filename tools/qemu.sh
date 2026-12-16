@@ -6,7 +6,13 @@ set -e
 KERNEL=$1; INITRD=$2; CMDLINE=$3
 shift 3 2>/dev/null || shift $#
 ACCEL=${LYNUX_ACCEL:-kvm}
-[ -w /dev/kvm ] || ACCEL=tcg
+if [ "$ACCEL" = kvm ] && [ ! -w /dev/kvm ]; then
+  if [ -n "$LYNUX_ACCEL" ]; then
+    echo "LYNUX_ACCEL=kvm requires write access to /dev/kvm" >&2
+    exit 1
+  fi
+  ACCEL=tcg
+fi
 CPU=host
 [ "$ACCEL" = kvm ] || CPU=max
 SCREEN=-nographic

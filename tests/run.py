@@ -4,6 +4,7 @@
 Usage: tests/run.py [-k PATTERN] [-v]
 """
 import argparse, os, subprocess, sys, time
+import suites
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL = os.path.join(ROOT, "target/x86_64-unknown-none/release/lynux")
@@ -30,6 +31,8 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     exit fails the test). `boots`: boot count; each boot must pass (persistence),
     with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT. `mem`: QEMU memory size
     (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2)."""
+    if name in TESTS:
+        raise ValueError("duplicate test name: %s" % name)
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
                        timeout=timeout, needs=needs, script=script, fixture=fixture, live=live,
                        disks=list(disks), boots=boots, mem=mem, cpus=cpus)
@@ -39,23 +42,23 @@ test("boot", "test=boot", ["TEST PASS boot"])
 test("mm", "test=mm", ["TEST PASS mm"])
 test("irq", "test=irq", ["TEST PASS irq"])
 
-# Extra suites register themselves here.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import suites  # noqa: F401
-    suites.register(test)
-except ImportError:
-    pass
+suites.register(test)
 
 
 def run_one(name, t, verbose):
+    if t["live"] and os.environ.get("LYNUX_LIVE") != "1":
+        return None, "skipped (live; set LYNUX_LIVE=1)"
     initrd = t["initrd"]
     if initrd and not os.path.isabs(initrd):
         initrd = os.path.join(ROOT, initrd)
-    if t["needs"] and not os.path.exists(t["needs"] if os.path.isabs(t["needs"]) else os.path.join(ROOT, t["needs"])):
-        return None, "skipped (missing %s)" % t["needs"]
-    if t["live"] and os.environ.get("LYNUX_LIVE") != "1":
-        return None, "skipped (live; set LYNUX_LIVE=1)"
+    # Host utilities are optional. Missing build artifacts are test failures.
+    needs = t["needs"]
+    if needs and not os.path.exists(os.path.join(ROOT, needs)):
+        if os.path.isabs(needs):
+            return None, "skipped (missing %s)" % needs
+        return False, "missing %s (run tests/build.sh)" % needs
+    if initrd and not os.path.isfile(initrd):
+        return False, "missing %s (run tests/build.sh)" % initrd
     cmdline, server = t["cmdline"], None
     if t["fixture"] == "https":
         f = os.path.join(ROOT, "build/fixture")
@@ -234,25 +237,29 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
     return buf.decode("utf-8", "replace"), code
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", default="")
     ap.add_argument("-v", action="store_true")
     ap.add_argument("--live", action="store_true", help="run only live (Internet) tests")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.live:
         os.environ["LYNUX_LIVE"] = "1"
-    failed = 0
+    passed = failed = skipped = 0
     for name, t in TESTS.items():
         if a.k not in name or (a.live and not t["live"]):
             continue
         ok, msg = run_one(name, t, a.v)
         status = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
         print("[%s] %s: %s" % (status, name, msg), flush=True)
+        passed += ok is True
         failed += ok is False
-    print("%d failed" % failed)
-    sys.exit(1 if failed else 0)
+        skipped += ok is None
+    if not (passed or failed):
+        ap.error("no tests ran (%d skipped, filter %r)" % (skipped, a.k))
+    print("%d passed, %d skipped, %d failed" % (passed, skipped, failed))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
