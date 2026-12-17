@@ -37,8 +37,8 @@ setsockopt accepted and forgot them.
 - [ ] A wildcard dual-stack listener still has one hop limit before
   accept, including for SYN-ACK. Queued UDP datagrams share smoltcp's
   socket hop limit if multiple sends precede dispatch.
-- [ ] UDP multicast follows IP_TTL
-  (Linux: IP_MULTICAST_TTL, default 1).
+- [x] UDP multicast uses IP_MULTICAST_TTL (default 1), not IP_TTL.
+  See [103](103-multicast.md).
 - [ ] Still kept, not acted on: TOS on packets, linger on close, user
   timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow

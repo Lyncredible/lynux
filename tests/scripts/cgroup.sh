@@ -13,8 +13,10 @@ echo "+pids +cpu +memory" > cgroup.subtree_control
 mkdir jail work
 echo 3 > jail/pids.max
 # dash in the jail: itself plus two sleeps fit, the third fork fails.
+# The sleeps must outlast the membership and accounting steps, which take
+# a few seconds on a busy host without KVM, so that rmdir below sees them.
 st=0
-sh -c 'echo $$ > /sys/fs/cgroup/jail/cgroup.procs; for i in 1 2 3 4; do sleep 2 & done; wait' 2> /tmp/err || st=$?
+sh -c 'echo $$ > /sys/fs/cgroup/jail/cgroup.procs; for i in 1 2 3 4; do sleep 8 & done; wait' 2> /tmp/err || st=$?
 grep -q "Cannot fork" /tmp/err || { cat /tmp/err; exit 1; }
 [ "$st" != 0 ] && [ "$(cat jail/pids.events)" = "max 1" ]
 echo "pids ok"

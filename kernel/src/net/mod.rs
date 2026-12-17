@@ -6,6 +6,7 @@
 pub mod filter;
 pub mod icmp;
 pub mod iface;
+pub mod mcast;
 pub mod netlink;
 pub mod packet;
 pub mod procnet;
@@ -334,6 +335,54 @@ impl NetNs {
         }
         l.mtu = mtu as u32;
         Ok(())
+    }
+
+    /// The interface for IPv4 multicast to `group` (ip_mc_find_dev): by
+    /// index, else by one of its addresses, else the route's (the default
+    /// route's interface, up). None: no such interface or no route.
+    pub fn mc_dev(&self, group: Ipv4Addr, addr: Ipv4Addr, ifindex: u32) -> Option<u32> {
+        let links = self.links.lock();
+        if ifindex != 0 {
+            return links.iter().find(|l| l.index == ifindex).map(|l| l.index);
+        }
+        if !addr.is_unspecified() {
+            let a = IpAddress::Ipv4(addr);
+            return links
+                .iter()
+                .find(|l| {
+                    l.addrs.iter().any(|c| {
+                        c.address() == a
+                            || (addr.is_loopback() && c.contains_addr(&a) && l.index == 1)
+                    })
+                })
+                .map(|l| l.index);
+        }
+        let eth = links
+            .iter()
+            .find(|l| l.up && l.flags & IFF_LOOPBACK == 0)?
+            .index;
+        drop(links);
+        let _ = group;
+        let routed = self.with(|s| {
+            let mut any = false;
+            s.iface.routes_mut().update(|r| any = !r.is_empty());
+            any
+        });
+        routed.then_some(eth)
+    }
+
+    /// An up interface's first IPv4 address.
+    pub fn link_v4(&self, index: u32) -> Option<Ipv4Addr> {
+        self.links
+            .lock()
+            .iter()
+            .find(|l| l.index == index && l.up)?
+            .addrs
+            .iter()
+            .find_map(|c| match c {
+                IpCidr::Ipv4(c) => Some(c.address()),
+                _ => None,
+            })
     }
 
     pub fn routable(&self, ip: smoltcp::wire::IpAddress) -> bool {

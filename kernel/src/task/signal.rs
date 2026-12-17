@@ -539,12 +539,24 @@ pub fn fatal_pending(t: &Task) -> bool {
         || t.process.sig.lock().shared_pending & bit(SIGKILL) != 0
 }
 
-/// A signal sent by the current process that the init of a (non-initial)
-/// PID namespace drops (Linux SIGNAL_UNKILLABLE): one it has no handler
-/// for, unless SIGKILL or SIGSTOP from an ancestor namespace.
+/// A signal sent by the current process that the init of a PID namespace
+/// drops (Linux SIGNAL_UNKILLABLE): one it has no handler for, unless
+/// SIGKILL or SIGSTOP from an ancestor namespace (the initial namespace's
+/// init has none, so it drops them all).
 pub fn init_drops(target: &Process, sig: u32) -> bool {
     let ns = target.ns.lock().pid.clone();
-    if ns.is_init() || ns.nr(target.pid) != 1 || sig == 0 {
+    if ns.nr(target.pid) != 1 || sig == 0 {
+        return false;
+    }
+    // A blocked signal is queued, not ignored (Linux sig_ignored): its
+    // handler may change before it is unblocked, or signalfd may read it.
+    let leader_blocks = target
+        .threads
+        .lock()
+        .iter()
+        .find(|t| t.tid == target.pid)
+        .is_some_and(|t| t.inner.lock().sigmask & bit(sig) != 0);
+    if leader_blocks {
         return false;
     }
     let from_outside = ns.nr(current().pid()) == 0;
@@ -574,7 +586,7 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
         // Linux signals the group itself (struct pid), not visible numbers.
         super::all_processes()
             .into_iter()
-            .filter(|p| p.pid > 1 && p.pgid() == pg && p.zombie.lock().is_none())
+            .filter(|p| p.pgid() == pg && p.zombie.lock().is_none())
             .collect()
     };
     if targets.is_empty() {
