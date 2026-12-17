@@ -122,3 +122,4 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 99 | [IP fragmentation; lo MTU 65536](tasks/99-ipfrag.md) | [~] |
 | 101 | [Socket timeouts](tasks/101-socket-timeouts.md) | [~] |
 | 103 | [IPv4 multicast on UDP sockets](tasks/103-multicast.md) | [~] |
+| 106 | [proc mount options: hidepid=, gid=, subset=pid](tasks/106-proc-options.md) | [~] |
