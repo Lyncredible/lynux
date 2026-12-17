@@ -14,6 +14,28 @@ pub struct MountInfo {
     pub nosuid: bool,
     /// st_dev of the mounted filesystem.
     pub dev: u64,
+    /// The directory of the filesystem mounted here ("/" unless a bind of
+    /// a subdirectory): mountinfo's root field.
+    pub root: String,
+}
+
+impl MountInfo {
+    /// A bind mount of namespace path `abs` at `target`: the source,
+    /// filesystem type and root of the mount `abs` is on, as Linux reports
+    /// a bind (it shares that mount's superblock).
+    pub fn bind_of(abs: &str, target: String, ro: bool, nosuid: bool, dev: u64) -> MountInfo {
+        let m = mount_entry_at(abs).info;
+        let rel = beneath(abs, &m.target).unwrap_or_else(|| "/".into());
+        MountInfo {
+            root: abs_path(&m.root, &rel),
+            source: m.source,
+            fstype: m.fstype,
+            target,
+            ro,
+            nosuid,
+            dev,
+        }
+    }
 }
 
 static NEXT_MNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -121,6 +143,7 @@ impl MntNs {
         self.root.lock().as_ref().map_or_else(
             || {
                 root_info().unwrap_or(MountInfo {
+                    root: "/".into(),
                     source: "rootfs".into(),
                     target: "/".into(),
                     fstype: "rootfs".into(),
