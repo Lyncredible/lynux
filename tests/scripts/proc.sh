@@ -16,7 +16,11 @@ ls /proc/$$/fd/ > /dev/null
 echo x > /tmp/f; exec 5</tmp/f; [ "$(readlink /proc/$$/fd/5)" = /tmp/f ] || fail fd5
 [ "$(cat /proc/self/fd/5)" = x ] || fail "magic link read"
 [ "$(tty)" = /dev/console ] || fail tty
-ps -o pid,tty,comm | grep -q 'console *ps' || fail ps
+# As on Linux, init has no controlling terminal: ps shows "?" for it.
+[ "$(ps -o tty= -p 1)" = "?" ] || fail ps-init-tty
+# A new session that takes the console as its terminal shows the serial
+# line behind it, as Linux does.
+setsid -c ps -o pid,tty,comm | grep -q 'ttyS0 *ps' || fail ps
 stty -a | grep -q 'rows 24; columns 80' || fail stty
 [ "$(stty size)" = "24 80" ] || fail "stty size"
 echo "TEST PASS proc"
