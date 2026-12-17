@@ -379,6 +379,7 @@ pub fn mount_devpts() {
             pts.node,
             self::root(),
             path::MountInfo {
+                root: "/".into(),
                 source: "devpts".into(),
                 target: "/dev/pts".into(),
                 fstype: "devpts".into(),

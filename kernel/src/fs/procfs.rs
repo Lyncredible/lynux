@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
 
-const PROC_DEV: u64 = 3;
+pub const PROC_DEV: u64 = 3;
 
 fn ino_for(pid: u32, kind: u32, extra: u32) -> u64 {
     0x1000_0000 + ((pid as u64) << 16) + ((kind as u64) << 10) + extra as u64
@@ -2773,11 +2773,12 @@ fn mountinfo(pid: u32) -> String {
         let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         s += &format!(
-            "{} {} {}:{} / {} {}{},relatime - {} {} {}\n",
+            "{} {} {}:{} {} {} {}{},relatime - {} {} {}\n",
             m.id,
             m.parent_id,
             m.info.dev >> 8,
             m.info.dev & 0xff,
+            m.info.root,
             target,
             o,
             if m.info.nosuid { ",nosuid" } else { "" },
@@ -3766,6 +3767,7 @@ pub fn mount_proc() {
             dir,
             root(),
             super::path::MountInfo {
+                root: "/".into(),
                 source: "proc".into(),
                 target: "/proc".into(),
                 fstype: "proc".into(),

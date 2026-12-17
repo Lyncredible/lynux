@@ -321,7 +321,7 @@ def register(test):
     test("gdb", "init=/bin/sh -- /tests/gdb.sh", ["breakpoints ok", "stepping ok", "watchpoints ok", "threads ok", "attach ok", "core ok", "TEST PASS gdb"], initrd=X, needs="/usr/bin/gdb", timeout=300)
     test("tcpdump", "init=/bin/sh -- /tests/tcpdump.sh", ['status 0', 'IP 127.0.0.1.40003 > 127.0.0.1.40002: UDP, length 3', 'IP 127.0.0.1.40003 > 127.0.0.1.40002: UDP, length 4', 'IP 127.0.0.1.40003 > 127.0.0.1.40002: UDP, length 100', '3 packets captured', '6 packets received by filter', '0 packets dropped by kernel', '00:00:00:00:00:00 > 00:00:00:00:00:00, ethertype IPv4 (0x0800), length 142: 127.0.0.1.40003 > 127.0.0.1.40002: UDP, length 100', 'reading from file cap.pcap, link-type EN10MB (Ethernet), snapshot length 262144', 'TEST PASS tcpdump'], initrd=X, needs="/usr/bin/tcpdump", timeout=120)
     test("sshd", "init=/bin/sh -- /tests/sshd.sh", ["ssh ok", "pty ok", "scp ok", "TEST PASS sshd"], initrd=X, needs="/usr/sbin/sshd", timeout=180)
-    test("mountcli", "init=/bin/sh -- /tests/mountcli.sh", ["fsmount ok", "bind ok", "move ok", "remount ok", "TEST PASS mountcli"], initrd=X, needs=X, timeout=120)
+    test("mountcli", "init=/bin/sh -- /tests/mountcli.sh", ["fsmount ok", "bind ok", "table ok", "move ok", "remount ok", "TEST PASS mountcli"], initrd=X, needs=X, timeout=120)
     test("container", "init=/bin/sh -- /tests/container.sh", ["pivot_root ok", "move ok", "TEST PASS container"], initrd=X, needs=X, timeout=120)
     test("clocktools", "init=/bin/sh -- /tests/clock.sh", ["date ok", "hwclock ok", "python ok", "TEST PASS clocktools"], initrd=X, needs=X, timeout=120)
     test("ipc", "init=/bin/sh -- /tests/ipc.sh", ["ipcs ok", "ipcrm ok", "python shm ok", "mqueue ok", "TEST PASS ipc"], initrd=X, needs=X, timeout=120)

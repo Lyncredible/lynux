@@ -26,6 +26,7 @@ fn mount_tmpfs(at: &Arc<dyn Node>, target: &str, mode: u32) -> Arc<dyn Node> {
         at.clone(),
         t.clone(),
         path::MountInfo {
+            root: "/".into(),
             source: "tmpfs".into(),
             target: target.into(),
             fstype: if target == "/dev" {
