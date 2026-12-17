@@ -317,7 +317,8 @@ int main(void) {
     CHECK(ftruncate(f, 0) == 0 && write(f, buf, 4096) == 4096);
     close(f);
     fs = fsopen("devpts", 1);
-    CHECK(fsconfig(fs, SET_STRING, "mode", "0600", 0) == -1 && errno == EINVAL);
+    CHECK(fsconfig(fs, SET_STRING, "mode", "0600", 0) == 0);
+    CHECK(fsconfig(fs, SET_STRING, "mode", "zz", 0) == -1 && errno == EINVAL);
     CHECK(fsconfig(fs, SET_STRING, "ptmxmode", "0666", 0) == 0);
     close(fs);
     pk = fspick(mfd, "", 8);

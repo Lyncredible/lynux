@@ -287,9 +287,14 @@ fn open_node_r(
         0
     };
     let node = if flags & O_PATH != 0 {
-        r.node
+        r.node.clone()
+    } else if kind == Kind::CharDev && r.node.stat().rdev == 0x502 {
+        // ptmx: a master in the devpts instance it belongs to or sits
+        // beside (Linux devpts_acquire).
+        let fs = crate::pty::ptmx_instance(&r.node, &r.path)?;
+        crate::pty::open_master(&fs, r.node.clone())?
     } else {
-        r.node.open(flags)?
+        r.node.clone().open(flags)?
     };
     let d = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
     let f = File::new(node, file_flags(flags), r.path);
