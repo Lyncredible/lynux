@@ -2730,6 +2730,14 @@ fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
     super::path::visible_mounts(&ns, &rp)
 }
 
+/// Filesystem-specific options shown after the generic ones.
+fn fs_options(fstype: &str, dev: u64) -> String {
+    match fstype {
+        "devpts" => crate::pty::show_options(dev),
+        _ => String::new(),
+    }
+}
+
 fn mounts(pid: u32) -> String {
     let mut s = String::new();
     for m in ns_mounts(pid) {
@@ -2738,7 +2746,7 @@ fn mounts(pid: u32) -> String {
             continue;
         }
         s += &format!(
-            "{} {} {} {}{},relatime 0 0\n",
+            "{} {} {} {}{},relatime{} 0 0\n",
             m.source,
             m.target,
             m.fstype,
@@ -2747,7 +2755,8 @@ fn mounts(pid: u32) -> String {
             } else {
                 "rw"
             },
-            if m.nosuid { ",nosuid" } else { "" }
+            if m.nosuid { ",nosuid" } else { "" },
+            fs_options(&m.fstype, m.dev)
         );
     }
     s
@@ -2773,7 +2782,7 @@ fn mountinfo(pid: u32) -> String {
         let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         s += &format!(
-            "{} {} {}:{} {} {} {}{},relatime - {} {} {}\n",
+            "{} {} {}:{} {} {} {}{},relatime - {} {} {}{}\n",
             m.id,
             m.parent_id,
             m.info.dev >> 8,
@@ -2784,7 +2793,8 @@ fn mountinfo(pid: u32) -> String {
             if m.info.nosuid { ",nosuid" } else { "" },
             m.info.fstype,
             m.info.source,
-            so
+            so,
+            fs_options(&m.info.fstype, m.info.dev)
         );
     }
     s

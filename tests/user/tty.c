@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -18,6 +20,30 @@ static double now(void) {
 }
 
 int main(void) {
+    // As on Linux, init starts in session 0 and process group 0 with no
+    // controlling terminal: opening /dev/console never makes it one.
+    CHECK(getpid() == 1 && getsid(0) == 0 && getpgrp() == 0);
+    CHECK(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+    CHECK(tcgetpgrp(0) == -1 && errno == ENOTTY);
+    int fd = open("/dev/console", O_RDWR);
+    CHECK(fd >= 0 && open("/dev/tty", O_RDWR) == -1 && errno == ENXIO);
+    close(fd);
+    // Take the console as setsid -c does.
+    CHECK(setsid() == 1 && ioctl(0, TIOCSCTTY, 0) == 0);
+    CHECK(tcgetpgrp(0) == 1);
+    fd = open("/dev/tty", O_RDWR);
+    CHECK(fd >= 0);
+    close(fd);
+    // Init drops signals it has no handler for, even SIGKILL, and is in
+    // its process group's kill(0) targets.
+    pid_t k = fork();
+    if (k == 0) {
+        setpgid(0, 1);
+        _exit(kill(1, SIGTERM) == 0 && kill(1, SIGKILL) == 0 && kill(0, SIGHUP) == 0 ? 0 : 1);
+    }
+    int ks;
+    CHECK(waitpid(k, &ks, 0) == k && WIFSIGNALED(ks) && WTERMSIG(ks) == SIGHUP);
+
     // Background process group: tcsetpgrp raises SIGTTOU even without TOSTOP.
     struct termios t;
     CHECK(tcgetattr(0, &t) == 0 && !(t.c_lflag & TOSTOP));

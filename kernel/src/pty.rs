@@ -1,16 +1,150 @@
 //! Pseudo-terminals: /dev/ptmx masters and the devpts filesystem (/dev/pts).
 use crate::errno::*;
 use crate::fs::*;
+use crate::sync::SpinLock;
 use crate::task::wait::{WaitError, poll_wake, wait_event};
 use crate::tty::{Tty, TtyNode, TtyRef};
 use crate::uaccess;
 use alloc::format;
-use alloc::sync::Arc;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-/// st_dev of devpts.
+/// st_dev of the initial devpts instance (mounted at /dev/pts at boot).
 pub const DEVPTS_DEV: u64 = 0x1d;
+
+/// Linux NR_UNIX98_PTY_MAX: the largest max= value.
+const MAX_OPT: u32 = 1 << 20;
+
+/// A devpts instance's mount options.
+#[derive(Clone, Copy)]
+pub struct Opts {
+    /// Owner of new slaves (None: the ptmx opener's fsuid/fsgid).
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub mode: u32,
+    pub ptmxmode: u32,
+    pub max: u32,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            uid: None,
+            gid: None,
+            mode: 0o600,
+            ptmxmode: 0,
+            max: MAX_OPT,
+        }
+    }
+}
+
+/// Parse one devpts option into `o` (EINVAL: unknown key or bad value).
+pub fn parse_opt(key: &str, val: Option<&str>, o: &mut Opts) -> KResult<()> {
+    let octal = || {
+        val.and_then(|v| u32::from_str_radix(v, 8).ok())
+            .map(|m| m & 0o7777)
+            .ok_or(EINVAL)
+    };
+    match key {
+        "uid" | "gid" => {
+            let gid = key == "gid";
+            let id = val.ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
+            let k = crate::userns::down(id, gid).ok_or(EINVAL)?;
+            *(if gid { &mut o.gid } else { &mut o.uid }) = Some(k);
+        }
+        "mode" => o.mode = octal()?,
+        "ptmxmode" => o.ptmxmode = octal()?,
+        "max" => {
+            o.max = val
+                .ok_or(EINVAL)?
+                .parse::<u32>()
+                .ok()
+                .filter(|&m| m <= MAX_OPT)
+                .ok_or(EINVAL)?
+        }
+        // Every mount is a new instance since Linux 4.7.
+        "newinstance" => {}
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}
+
+/// One devpts filesystem: its own slave numbering and options.
+pub struct Devpts {
+    pub dev: u64,
+    opts: SpinLock<Opts>,
+}
+
+static INSTANCES: SpinLock<Vec<Weak<Devpts>>> = SpinLock::new(Vec::new());
+static INITIAL: SpinLock<Option<Arc<Devpts>>> = SpinLock::new(None);
+
+/// A new devpts instance with st_dev `dev`.
+pub fn new_instance(dev: u64, opts: Opts) -> Arc<Devpts> {
+    let fs = Arc::new(Devpts {
+        dev,
+        opts: SpinLock::new(opts),
+    });
+    let mut v = INSTANCES.lock();
+    v.retain(|w| w.strong_count() > 0);
+    v.push(Arc::downgrade(&fs));
+    fs
+}
+
+/// The instance mounted at /dev/pts at boot (used for a ptmx opened with
+/// no path to look beside).
+pub fn initial() -> Arc<Devpts> {
+    INITIAL
+        .lock()
+        .get_or_insert_with(|| {
+            new_instance(
+                DEVPTS_DEV,
+                Opts {
+                    gid: Some(5),
+                    mode: 0o620,
+                    ptmxmode: 0o666,
+                    ..Opts::default()
+                },
+            )
+        })
+        .clone()
+}
+
+fn instance(dev: u64) -> Option<Arc<Devpts>> {
+    INSTANCES
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .find(|f| f.dev == dev)
+}
+
+/// Replace the options of the instance with st_dev `dev` (remount).
+pub fn reconfigure(dev: u64, opts: Opts) {
+    if let Some(f) = instance(dev) {
+        *f.opts.lock() = opts;
+    }
+}
+
+/// Options for /proc/mounts after the generic ones (",gid=5,mode=620,...").
+pub fn show_options(dev: u64) -> String {
+    let Some(f) = instance(dev) else {
+        return String::new();
+    };
+    let o = *f.opts.lock();
+    let mut s = String::new();
+    if let Some(u) = o.uid {
+        s += &format!(",uid={}", crate::userns::munge(u, false));
+    }
+    if let Some(g) = o.gid {
+        s += &format!(",gid={}", crate::userns::munge(g, true));
+    }
+    s += &format!(",mode={:03o},ptmxmode={:03o}", o.mode, o.ptmxmode);
+    if o.max < MAX_OPT {
+        s += &format!(",max={}", o.max);
+    }
+    s
+}
 
 const TIOCGPTN: u32 = 0x8004_5430;
 const TIOCSPTLCK: u32 = 0x4004_5431;
@@ -28,13 +162,37 @@ pub fn slave_rdev(index: u32) -> u64 {
 pub struct Master {
     tty: Arc<Tty>,
     inode: Arc<dyn Node>,
+    fs: Arc<Devpts>,
 }
 
-pub fn open_master(inode: Arc<dyn Node>) -> KResult<Arc<dyn Node>> {
+/// Open a new master in instance `fs` (`inode`: the ptmx opened).
+pub fn open_master(fs: &Arc<Devpts>, inode: Arc<dyn Node>) -> KResult<Arc<dyn Node>> {
+    let o = *fs.opts.lock();
+    let (u, g, _) = crate::fs::perm::fs_ids();
+    let owner = (o.uid.unwrap_or(u), o.gid.unwrap_or(g), o.mode);
     Ok(Arc::new(Master {
-        tty: crate::tty::new_pty()?,
+        tty: crate::tty::new_pty(fs.dev, o.max, owner)?,
         inode,
+        fs: fs.clone(),
     }))
+}
+
+/// The devpts instance a ptmx device node at `path` opens (Linux
+/// devpts_acquire): its own when it is that instance's ptmx, else the
+/// instance mounted at "pts" beside it (ENOENT: nothing there; ENODEV: not
+/// a devpts root).
+pub fn ptmx_instance(node: &Arc<dyn Node>, path: &str) -> KResult<Arc<Devpts>> {
+    if let Some(p) = node.as_any().downcast_ref::<PtmxInode>() {
+        return Ok(p.fs.clone());
+    }
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let pts =
+        crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, &format!("{dir}/pts"), true)?;
+    pts.node
+        .as_any()
+        .downcast_ref::<PtsDir>()
+        .map(|d| d.fs.clone())
+        .ok_or(ENODEV)
 }
 
 impl Master {
@@ -177,7 +335,10 @@ impl Node for Master {
                     return Err(EIO);
                 }
                 let flags = arg as u32;
-                let inode: Arc<dyn Node> = Arc::new(PtsInode { index: p.index });
+                let inode: Arc<dyn Node> = Arc::new(PtsInode {
+                    fs: self.fs.clone(),
+                    index: p.index,
+                });
                 let node = TtyNode::new(TtyRef::Pty(self.tty.clone()), inode);
                 let f = crate::fd::File::new(
                     node,
@@ -198,14 +359,18 @@ impl Node for Master {
 
 /// /dev/pts/N.
 struct PtsInode {
+    fs: Arc<Devpts>,
     index: u32,
 }
 
 impl PtsInode {
+    fn tty(&self) -> Option<Arc<Tty>> {
+        crate::tty::pty(self.fs.dev, self.index)
+    }
     fn owner(&self) -> (u32, u32, u32) {
-        crate::tty::pty(self.index)
+        self.tty()
             .map(|t| *t.pty.as_ref().unwrap().owner.lock())
-            .unwrap_or((0, 5, 0o620))
+            .unwrap_or((0, 0, 0o600))
     }
 }
 
@@ -216,7 +381,7 @@ impl Node for PtsInode {
     fn stat(&self) -> Stat {
         let (uid, gid, mode) = self.owner();
         Stat {
-            dev: DEVPTS_DEV,
+            dev: self.fs.dev,
             ino: self.index as u64 + 3,
             mode: Kind::CharDev.mode_bits() | mode,
             nlink: 1,
@@ -231,16 +396,16 @@ impl Node for PtsInode {
         }
     }
     fn open(self: Arc<Self>, flags: u32) -> KResult<Arc<dyn Node>> {
-        let rdev = slave_rdev(self.index);
-        crate::tty::open(self, rdev, flags)
+        let t = self.tty().ok_or(EIO)?;
+        crate::tty::open_slave(self, t, flags)
     }
     fn set_mode(&self, mode: u32) -> KResult<()> {
-        let t = crate::tty::pty(self.index).ok_or(EIO)?;
+        let t = self.tty().ok_or(EIO)?;
         t.pty.as_ref().unwrap().owner.lock().2 = mode & 0o7777;
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
-        let t = crate::tty::pty(self.index).ok_or(EIO)?;
+        let t = self.tty().ok_or(EIO)?;
         let mut o = t.pty.as_ref().unwrap().owner.lock();
         if let Some(u) = uid {
             o.0 = u;
@@ -256,14 +421,16 @@ impl Node for PtsInode {
 }
 
 /// /dev/pts/ptmx.
-struct PtmxInode;
+struct PtmxInode {
+    fs: Arc<Devpts>,
+}
 
 impl Node for PtmxInode {
     fn stat(&self) -> Stat {
         Stat {
-            dev: DEVPTS_DEV,
+            dev: self.fs.dev,
             ino: 2,
-            mode: Kind::CharDev.mode_bits() | 0o666,
+            mode: Kind::CharDev.mode_bits() | self.fs.opts.lock().ptmxmode,
             nlink: 1,
             uid: 0,
             gid: 0,
@@ -276,7 +443,8 @@ impl Node for PtmxInode {
         }
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
-        open_master(self)
+        let fs = self.fs.clone();
+        open_master(&fs, self)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -284,17 +452,20 @@ impl Node for PtmxInode {
 }
 
 /// The devpts root directory.
-pub struct PtsDir;
-
-pub fn root() -> Arc<dyn Node> {
-    Arc::new(PtsDir)
+pub struct PtsDir {
+    fs: Arc<Devpts>,
 }
 
-fn live() -> Vec<u32> {
+/// The root of instance `fs`.
+pub fn root(fs: Arc<Devpts>) -> Arc<dyn Node> {
+    Arc::new(PtsDir { fs })
+}
+
+fn live(fs: u64) -> Vec<u32> {
     let mut v: Vec<u32> = crate::tty::ptys()
         .iter()
         .filter(|t| !t.hung_up())
-        .map(|t| t.pty.as_ref().unwrap().index)
+        .filter_map(|t| t.pty.as_ref().filter(|p| p.fs == fs).map(|p| p.index))
         .collect();
     v.sort();
     v
@@ -306,7 +477,7 @@ impl Node for PtsDir {
     }
     fn stat(&self) -> Stat {
         Stat {
-            dev: DEVPTS_DEV,
+            dev: self.fs.dev,
             ino: 1,
             mode: Kind::Dir.mode_bits() | 0o755,
             nlink: 2,
@@ -325,15 +496,20 @@ impl Node for PtsDir {
     }
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
         match name {
-            "." => Ok(Arc::new(PtsDir)),
+            "." => Ok(root(self.fs.clone())),
             ".." => crate::fs::path::root().lookup("dev"),
-            "ptmx" => Ok(Arc::new(PtmxInode)),
+            "ptmx" => Ok(Arc::new(PtmxInode {
+                fs: self.fs.clone(),
+            })),
             _ => {
                 let i: u32 = name.parse().map_err(|_| ENOENT)?;
-                if name != format!("{}", i) || !live().contains(&i) {
+                if name != format!("{}", i) || !live(self.fs.dev).contains(&i) {
                     return Err(ENOENT);
                 }
-                Ok(Arc::new(PtsInode { index: i }))
+                Ok(Arc::new(PtsInode {
+                    fs: self.fs.clone(),
+                    index: i,
+                }))
             }
         }
     }
@@ -344,7 +520,7 @@ impl Node for PtsDir {
             kind: Kind::CharDev,
             cookie: 0,
         }];
-        for i in live() {
+        for i in live(self.fs.dev) {
             v.push(DirEntry {
                 name: format!("{}", i),
                 ino: i as u64 + 3,
@@ -377,7 +553,7 @@ pub fn mount_devpts() {
     if let Ok(pts) = path::resolve(&root, &base, "/dev/pts", true) {
         path::mount(
             pts.node,
-            self::root(),
+            self::root(initial()),
             path::MountInfo {
                 root: "/".into(),
                 source: "devpts".into(),

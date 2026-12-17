@@ -860,7 +860,6 @@ pub fn sys_setsid() -> KResult<u64> {
     }
     p.sid.store(p.pid, Ordering::Relaxed);
     p.pgid.store(p.pid, Ordering::Relaxed);
-    crate::tty::session_created(&p);
     Ok(crate::pidns::vnr(p.pid) as u64)
 }
 

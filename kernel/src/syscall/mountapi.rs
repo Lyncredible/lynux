@@ -165,7 +165,7 @@ fn new_ctx(c: Ctx, cloexec: bool) -> KResult<u64> {
 
 /// Filesystem parameters each type takes (any for ext*), besides the
 /// superblock flags every filesystem takes.
-fn known_param(ty: &str, key: &str) -> bool {
+pub(super) fn known_param(ty: &str, key: &str) -> bool {
     const SB: &[&str] = &[
         "source",
         "ro",
@@ -320,9 +320,10 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 }
                 "ro" => s.ro = Some(true),
                 "rw" => s.ro = Some(false),
-                // Reconfiguring changes only ro/rw; anything else that
-                // would change the filesystem is refused, not ignored.
-                _ if s.pick.is_some() => {
+                // Reconfiguring changes only ro/rw (and devpts options);
+                // anything else that would change the filesystem is
+                // refused, not ignored.
+                _ if s.pick.is_some() && s.fstype != "devpts" => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
                         || matches!(
                             k.as_str(),
@@ -355,6 +356,12 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let node = s.pick.clone().ok_or(EBUSY)?;
+                // devpts takes the options set here, defaults for the rest.
+                if s.fstype == "devpts" {
+                    let dev = node.stat().dev;
+                    path::sb_admin(dev)?;
+                    crate::pty::reconfigure(dev, s.opts.pts);
+                }
                 if let Some(ro) = s.ro {
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;

@@ -179,7 +179,9 @@ pub fn start(cmdline: &str) {
     for fd in 0..3 {
         fds.set(fd, cf.clone(), false);
     }
-    let p = Process::new(1, Weak::new(), 1, 1);
+    // As on Linux, init starts in the kernel's session and process group
+    // 0, with no controlling terminal.
+    let p = Process::new(1, Weak::new(), 0, 0);
     register_process(&p);
     let tid = alloc_tid();
     assert_eq!(tid, 1);
@@ -242,6 +244,5 @@ pub fn start(cmdline: &str) {
     // Loaded as if exec'ed: not PF_FORKNOEXEC.
     t.forked.store(false, core::sync::atomic::Ordering::Relaxed);
     p.threads.lock().push(t.clone());
-    crate::tty::session_created(&p);
     spawn(t);
 }
