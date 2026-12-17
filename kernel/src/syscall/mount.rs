@@ -290,6 +290,9 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     let detach = flags & MNT_DETACH != 0;
     if !detach {
         path::umount_check(&t.node, &at)?;
+        if path::mount_busy(&t.node, &at) {
+            return Err(EBUSY);
+        }
     }
     // Still mounted in another namespace: only this one's entry goes.
     let elsewhere = path::mounted_elsewhere(&t.node);

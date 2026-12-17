@@ -48,6 +48,20 @@ pub struct LivePath {
 
 static ALL: SpinLock<Vec<Weak<LivePath>>> = SpinLock::new(Vec::new());
 
+/// Whether a live name (an open file, a working directory, an executable
+/// or a file mapping) in mount namespace `ns` is on the mount of `root` at
+/// `target` (umount's EBUSY).
+pub fn held_on(ns: u64, root: &Arc<dyn Node>, target: &str) -> bool {
+    let w = Arc::downgrade(root);
+    let held: Vec<Arc<LivePath>> = ALL.lock().iter().filter_map(|l| l.upgrade()).collect();
+    held.iter().any(|l| {
+        l.ns == ns
+            && l.mnt
+                .as_ref()
+                .is_some_and(|m| Weak::ptr_eq(&m.root, &w) && m.target == target)
+    })
+}
+
 /// A rename or removal, as seen by whoever did it.
 #[derive(Clone)]
 struct Event {
