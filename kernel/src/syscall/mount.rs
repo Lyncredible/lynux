@@ -45,6 +45,8 @@ pub(super) struct FsOpts {
     gid: Option<u32>,
     /// tmpfs size limit in pages (0: unlimited).
     pages: Option<u64>,
+    /// devpts options.
+    pub(super) pts: crate::pty::Opts,
 }
 
 fn octal(v: &str) -> Option<u32> {
@@ -99,13 +101,11 @@ pub(super) fn fs_param(
         ("tmpfs", "nr_inodes" | "huge" | "mpol" | "quota" | "usrquota" | "grpquota") => {
             return Err(format!("{ty}: '{key}' not supported"));
         }
-        // One devpts instance, whose nodes have these fixed modes.
-        ("devpts", "mode") if val.and_then(octal) == Some(0o620) => {}
-        ("devpts", "ptmxmode") if val.and_then(octal) == Some(0o666) => {}
-        ("devpts", "mode" | "ptmxmode") => {
-            return Err(format!(
-                "{ty}: '{key}' other than the default not supported"
-            ));
+        ("devpts", "uid" | "gid" | "mode" | "ptmxmode" | "max" | "newinstance") => {
+            crate::pty::parse_opt(key, val, &mut o.pts).map_err(|_| bad())?;
+        }
+        ("devpts", _) if !super::mountapi::known_param(ty, key) => {
+            return Err(format!("{ty}: Unknown parameter '{key}'"));
         }
         _ => {}
     }
@@ -146,6 +146,10 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             if let Some(fs) = ext2::fs_of(&t.node) {
                 fs.remount(ro)?;
+            }
+            // devpts: the options become those given (defaults otherwise).
+            if info.fstype == "devpts" {
+                crate::pty::reconfigure(info.dev, data_opts("devpts", data)?.pts);
             }
             path::set_sb_ro(info.dev, ro);
         }
@@ -269,7 +273,13 @@ pub(super) fn new_fs(
             let fs = t_ipc_mq();
             (crate::mqueue::root(&fs), 0)
         }
-        "devpts" => (crate::pty::root(), crate::pty::DEVPTS_DEV),
+        "devpts" => {
+            let dev = crate::fs::tmpfs::new_dev();
+            (
+                crate::pty::root(crate::pty::new_instance(dev, opts.pts)),
+                dev,
+            )
+        }
         _ => return Err(ENODEV),
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
