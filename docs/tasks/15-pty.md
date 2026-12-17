@@ -6,4 +6,4 @@
 - [x] signalfd (282/289) with SIGCHLD code/pid/status; blocked signals are queued even when ignored.
 - [x] Tests: `pty` (C; same assertions pass on host Linux), `basic` signalfd, `pty-tools` (script, python pty, tmux new/send-keys/split/capture/kill-server).
 - [x] devpts instances (Linux 4.7+): every mount is a new instance with its own st_dev and slave numbering; uid=, gid=, mode= (default 600), ptmxmode= (default 000), max= (ENOSPC past it), newinstance accepted; options in /proc/mounts and mountinfo; remount and fspick reconfigure replace them. The boot /dev/pts is gid=5,mode=620,ptmxmode=666. A ptmx device node opens the instance at "pts" beside it (ENOENT with nothing there, ENODEV if it is not devpts); a 136:N node made outside devpts gives EIO. Test: `devpts` (same assertions pass on Linux).
-- [ ] umount(2) of a filesystem with open files (or a cwd) on it should fail with EBUSY; Lynux detaches it.
+- [x] umount(2) of a filesystem with open files (or a cwd) on it fails with EBUSY, as Linux (umountbusy test; see 35-pivot.md).

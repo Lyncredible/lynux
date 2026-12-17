@@ -146,6 +146,9 @@ fn process_exit(p: &Arc<Process>) {
             crate::qemu::EXIT_FAILURE
         });
     }
+    // The executable goes with the address space (Linux mm->exe_file):
+    // a zombie holds no mount busy, and its /proc/PID/exe is gone.
+    *p.exe_live.lock() = None;
     crate::tty::process_exited(p);
     crate::ipc::exit(p);
     super::ptrace::tracer_exited(p);

@@ -238,6 +238,23 @@ pub fn umount_check(root: &Arc<dyn Node>, at: &str) -> KResult<()> {
     umount_index(&table().mounts.lock(), root, at).map(|_| ())
 }
 
+/// The mount of `root` at `at` is in use: a file, working directory,
+/// executable or mapping is on it, or a process is chrooted into it
+/// (umount without MNT_DETACH: EBUSY).
+pub fn mount_busy(root: &Arc<dyn Node>, at: &str) -> bool {
+    let ns = table();
+    if super::live::held_on(ns.id, root, at) {
+        return true;
+    }
+    crate::task::all_processes().iter().any(|p| {
+        p.ns.lock().mnt.id == ns.id
+            && p.threads
+                .lock()
+                .iter()
+                .any(|t| beneath(&t.fs().lock().root_path, at).is_some())
+    })
+}
+
 /// Detach the topmost mount whose root is `root`.
 pub fn umount(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
     let t = table();
