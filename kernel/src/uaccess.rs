@@ -25,7 +25,21 @@ pub fn write_bytes(addr: u64, buf: &[u8]) -> KResult<()> {
     Ok(())
 }
 
+/// Linux's access_ok: whether [addr, addr+len) lies within user space.
+/// Only the range is checked, not whether it is mapped.
+pub fn access_ok(addr: u64, len: u64) -> bool {
+    addr.checked_add(len)
+        .is_some_and(|end| end <= crate::mm::paging::USER_TOP - 4096)
+}
+
+/// Linux's MAX_RW_COUNT: the most one read or write moves.
+pub const MAX_RW_COUNT: u64 = 0x7fff_f000;
+
 pub fn read_vec(addr: u64, len: usize) -> KResult<Vec<u8>> {
+    // Refuse a range outside user space before allocating for it.
+    if !access_ok(addr, len as u64) {
+        return Err(EFAULT);
+    }
     let mut v = alloc::vec![0u8; len];
     read_bytes(addr, &mut v)?;
     Ok(v)

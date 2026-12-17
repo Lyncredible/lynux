@@ -203,6 +203,60 @@ pub fn sys_mseal(addr: u64, len: u64, flags: u64) -> KResult<u64> {
     Ok(0)
 }
 
+/// msync(2): Linux's checks and results. MS_SYNC writes back each shared
+/// file mapping in the range; a gap in the range gives ENOMEM (at once for
+/// a bare MS_ASYNC), and MS_INVALIDATE on a locked mapping EBUSY.
+pub fn sys_msync(start: u64, len: u64, flags: i32) -> KResult<u64> {
+    const MS_ASYNC: i32 = 1;
+    const MS_INVALIDATE: i32 = 2;
+    const MS_SYNC: i32 = 4;
+    if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || start & (PAGE - 1) != 0
+        || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0
+    {
+        return Err(EINVAL);
+    }
+    let len = len.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
+    let end = start.checked_add(len).ok_or(ENOMEM)?;
+    if end == start {
+        return Ok(0);
+    }
+    let mut files = alloc::vec::Vec::new();
+    let mut gap = false;
+    {
+        let mm = current().mm();
+        let m = mm.inner.lock();
+        let mut at = start;
+        loop {
+            let Some((_, v)) = m.vmas.range(..end).find(|(_, v)| v.end > at) else {
+                return Err(ENOMEM);
+            };
+            if at < v.start {
+                if flags == MS_ASYNC || v.start >= end {
+                    return Err(ENOMEM);
+                }
+                gap = true;
+            }
+            if flags & MS_INVALIDATE != 0 && v.vm & crate::mm::vm::VM_LOCKED != 0 {
+                return Err(EBUSY);
+            }
+            if flags & MS_SYNC != 0 && v.flags & crate::mm::vm::MAP_SHARED != 0 {
+                if let Some(f) = &v.file {
+                    files.push(f.clone());
+                }
+            }
+            at = v.end;
+            if at >= end {
+                break;
+            }
+        }
+    }
+    for f in files {
+        f.fsync()?;
+    }
+    if gap { Err(ENOMEM) } else { Ok(0) }
+}
+
 pub fn sys_brk(addr: u64) -> KResult<u64> {
     let mm = current().mm();
     let mut m = mm.inner.lock();
@@ -659,13 +713,19 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     if flags & !MLOCK_ONFAULT != 0 {
         return Err(EINVAL);
     }
+    // Linux's arithmetic: the length is page-aligned with wrapping, and a
+    // range that wraps past the top gives EINVAL (after the permission
+    // check).
+    let limit = if lock { can_mlock()? } else { 0 };
     let start = addr & !(PAGE - 1);
-    let end = addr.checked_add(len).ok_or(ENOMEM)?;
-    let end = end.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
+    let len = len.wrapping_add(addr & (PAGE - 1)).wrapping_add(PAGE - 1) & !(PAGE - 1);
+    let end = start.wrapping_add(len);
+    if end < start {
+        return Err(EINVAL);
+    }
     if end > crate::mm::paging::USER_TOP {
         return Err(ENOMEM);
     }
-    let limit = if lock { can_mlock()? } else { 0 };
     let mm = current().mm();
     let mut m = mm.inner.lock();
     if start == end {

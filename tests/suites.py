@@ -18,6 +18,7 @@ def register(test):
     test("xattrat", "init=/tests/xattrat", ["TEST PASS xattrat"], initrd="build/rootfs-base.cpio")
     test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("timer", "init=/tests/timer", ["TEST PASS timer"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("badargs", "init=/tests/badargs", ["behavior done", "all -1: 0 differ", "TEST PASS badargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("epoll", "init=/tests/epoll", ["TEST PASS epoll"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inotify", "init=/tests/inotify", ["TEST PASS inotify"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procfd", "init=/tests/procfd", ["TEST PASS procfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

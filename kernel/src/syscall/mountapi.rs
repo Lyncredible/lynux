@@ -281,6 +281,24 @@ const FSCONFIG_CMD_CREATE_EXCL: u32 = 8;
 
 /// fsconfig(2).
 pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResult<u64> {
+    // Linux checks the arguments for each command before the descriptor.
+    if fd < 0 {
+        return Err(EINVAL);
+    }
+    let bad = match cmd {
+        FSCONFIG_SET_FLAG => key == 0 || value != 0 || aux != 0,
+        FSCONFIG_SET_STRING => key == 0 || value == 0 || aux != 0,
+        2 => key == 0 || value == 0 || aux <= 0 || aux > 1024 * 1024, // SET_BINARY
+        3 | 4 => key == 0 || value == 0 || (aux != AT_FDCWD && aux < 0), // SET_PATH(_EMPTY)
+        FSCONFIG_SET_FD => key == 0 || value != 0 || aux < 0,
+        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_RECONFIGURE | FSCONFIG_CMD_CREATE_EXCL => {
+            key != 0 || value != 0 || aux != 0
+        }
+        _ => return Err(EOPNOTSUPP),
+    };
+    if bad {
+        return Err(EINVAL);
+    }
     let f = ctx_of(fd)?;
     let c = ctx(&f);
     let init = admin()?;
@@ -598,11 +616,23 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
 
 /// open_tree_attr(2): open_tree(2) plus atomic mount_setattr on a cloned tree.
 pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) -> KResult<u64> {
-    if size < 32 {
+    // Linux: a null attr with a size is EINVAL; a null attr is plain open_tree.
+    if uattr == 0 {
+        if size != 0 {
+            return Err(EINVAL);
+        }
+        return sys_open_tree(dfd, p, flags);
+    }
+    let known =
+        1 | O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW;
+    if flags & !known != 0 || (flags & AT_RECURSIVE != 0 && flags & 1 == 0) {
         return Err(EINVAL);
     }
     if size > 4096 {
         return Err(E2BIG);
+    }
+    if size < 32 {
+        return Err(EINVAL);
     }
     let mut b = alloc::vec![0u8; size];
     uaccess::read_bytes(uattr, &mut b)?;

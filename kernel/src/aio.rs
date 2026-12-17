@@ -507,8 +507,12 @@ pub fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: u64) -> KResult<u64> {
 
 /// io_cancel(2): cancel a pending asynchronous request (IOCB_CMD_POLL).
 pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> KResult<u64> {
+    // Linux reads aio_key first (KIOCB_KEY is 0), then looks up the context.
+    let key: u32 = uaccess::read(iocb.wrapping_add(8))?;
+    if key != 0 {
+        return Err(EINVAL);
+    }
     let ctx = lookup_ctx(ctx_id)?;
-    let _ = uaccess::read::<[u8; 64]>(iocb)?;
     let resfd = {
         let mut st = ctx.state.lock();
         let Some(pos) = st.polls.iter().position(|p| p.obj == iocb) else {
@@ -532,10 +536,6 @@ pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> KResult<u64> {
 }
 
 fn do_getevents(ctx_id: u64, min_nr: i64, nr: i64, events: u64, timeout: u64) -> KResult<u64> {
-    let ctx = lookup_ctx(ctx_id)?;
-    if min_nr < 0 || (nr >= 0 && min_nr > nr) {
-        return Err(EINVAL);
-    }
     let (deadline, poll_only) = if timeout == 0 {
         (None, false)
     } else {
@@ -554,11 +554,17 @@ fn do_getevents(ctx_id: u64, min_nr: i64, nr: i64, events: u64, timeout: u64) ->
             )
         }
     };
+    // Linux copies the timeout before looking up the context and checking
+    // 0 <= min_nr <= nr.
+    let ctx = lookup_ctx(ctx_id)?;
+    if min_nr < 0 || min_nr > nr {
+        return Err(EINVAL);
+    }
     if nr == 0 {
         return Ok(0);
     }
     let want_min = min_nr as usize;
-    let want_max = if nr < 0 { usize::MAX } else { nr as usize };
+    let want_max = nr as usize;
     let mut got = Vec::new();
 
     let wait_res = wait_event(&[&ctx.wq, &POLL_WAIT], deadline, true, || {
