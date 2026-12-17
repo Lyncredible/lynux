@@ -1,7 +1,7 @@
 // Bad syscall arguments fail the way Linux fails. Part one calls every
-// syscall with all six arguments -1, each in its own child, and compares
-// the errno with the table below, recorded on Linux 7.0 (x86-64). Part two
-// checks behavior that the sweep found broken.
+// syscall with all six arguments -1, and again with all six 0, each in its
+// own child, and compares the result with the tables below, recorded on
+// Linux 7.0 (x86-64). Part two checks behavior that the sweep found broken.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +13,8 @@
 #include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -21,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *linux_table[] = {
+static const char *linux_minus1[] = {
     "0:9",
     "1:9",
     "2:14",
@@ -484,6 +486,469 @@ static const char *linux_table[] = {
     "470:22",
 };
 
+static const char *linux_zero[] = {
+    "0:ok",
+    "1:ok",
+    "2:14",
+    "3:ok",
+    "4:14",
+    "5:14",
+    "6:14",
+    "7:ok",
+    "8:29",
+    "9:22",
+    "10:ok",
+    "11:22",
+    "12:ok",
+    "13:22",
+    "14:22",
+    "16:25",
+    "17:29",
+    "18:29",
+    "19:ok",
+    "20:ok",
+    "21:14",
+    "22:14",
+    "23:sig14",
+    "24:ok",
+    "25:22",
+    "26:ok",
+    "27:ok",
+    "28:ok",
+    "29:22",
+    "30:22",
+    "31:22",
+    "32:ok",
+    "33:ok",
+    "34:sig14",
+    "35:14",
+    "36:14",
+    "37:ok",
+    "38:ok",
+    "39:ok",
+    "40:22",
+    "41:97",
+    "42:88",
+    "43:88",
+    "44:88",
+    "45:88",
+    "46:88",
+    "47:88",
+    "48:88",
+    "49:88",
+    "50:88",
+    "51:88",
+    "52:88",
+    "53:14",
+    "54:88",
+    "55:88",
+    "61:10",
+    "62:ok",
+    "63:14",
+    "64:22",
+    "65:22",
+    "66:22",
+    "67:22",
+    "68:ok",
+    "69:14",
+    "70:sig14",
+    "71:ok",
+    "72:ok",
+    "73:22",
+    "74:22",
+    "75:22",
+    "76:14",
+    "77:22",
+    "78:20",
+    "79:34",
+    "80:14",
+    "81:20",
+    "82:14",
+    "83:14",
+    "84:14",
+    "85:14",
+    "86:14",
+    "87:14",
+    "88:14",
+    "89:22",
+    "90:14",
+    "91:ok",
+    "92:14",
+    "93:ok",
+    "94:14",
+    "95:ok",
+    "96:ok",
+    "97:14",
+    "98:14",
+    "99:14",
+    "100:ok",
+    "101:ok",
+    "102:ok",
+    "103:ok",
+    "104:ok",
+    "105:ok",
+    "106:ok",
+    "107:ok",
+    "108:ok",
+    "109:ok",
+    "110:ok",
+    "111:ok",
+    "112:ok",
+    "113:ok",
+    "114:ok",
+    "115:ok",
+    "116:ok",
+    "117:ok",
+    "118:14",
+    "119:ok",
+    "120:14",
+    "121:ok",
+    "122:ok",
+    "123:ok",
+    "124:ok",
+    "125:14",
+    "126:14",
+    "127:ok",
+    "128:22",
+    "129:14",
+    "130:22",
+    "131:ok",
+    "132:14",
+    "133:14",
+    "134:38",
+    "135:ok",
+    "136:22",
+    "137:14",
+    "138:14",
+    "139:22",
+    "140:ok",
+    "141:ok",
+    "142:22",
+    "143:22",
+    "144:22",
+    "145:ok",
+    "146:ok",
+    "147:ok",
+    "148:14",
+    "149:ok",
+    "150:ok",
+    "151:22",
+    "152:ok",
+    "153:ok",
+    "154:ok",
+    "155:14",
+    "156:38",
+    "157:22",
+    "158:22",
+    "159:14",
+    "160:14",
+    "161:14",
+    "162:ok",
+    "163:ok",
+    "164:ok",
+    "165:14",
+    "166:14",
+    "167:14",
+    "168:14",
+    "169:22",
+    "170:ok",
+    "171:ok",
+    "172:ok",
+    "173:22",
+    "174:38",
+    "175:8",
+    "176:14",
+    "177:38",
+    "178:38",
+    "179:19",
+    "180:38",
+    "181:38",
+    "182:38",
+    "183:38",
+    "184:38",
+    "185:38",
+    "186:ok",
+    "187:22",
+    "188:14",
+    "189:14",
+    "190:14",
+    "191:14",
+    "192:14",
+    "193:14",
+    "194:14",
+    "195:14",
+    "196:ok",
+    "197:14",
+    "198:14",
+    "199:14",
+    "200:22",
+    "201:ok",
+    "202:14",
+    "203:22",
+    "204:22",
+    "205:38",
+    "206:14",
+    "207:22",
+    "208:22",
+    "209:22",
+    "210:14",
+    "211:38",
+    "212:38",
+    "213:22",
+    "214:38",
+    "215:38",
+    "216:22",
+    "217:20",
+    "218:ok",
+    "220:22",
+    "221:ok",
+    "222:14",
+    "223:22",
+    "224:22",
+    "225:22",
+    "226:22",
+    "227:14",
+    "228:14",
+    "229:ok",
+    "230:14",
+    "232:22",
+    "233:14",
+    "234:22",
+    "235:14",
+    "236:38",
+    "237:ok",
+    "238:ok",
+    "239:ok",
+    "240:14",
+    "241:14",
+    "242:9",
+    "243:9",
+    "244:9",
+    "245:9",
+    "246:ok",
+    "247:22",
+    "248:14",
+    "249:14",
+    "250:22",
+    "251:22",
+    "252:22",
+    "253:ok",
+    "254:22",
+    "255:22",
+    "256:22",
+    "257:14",
+    "258:14",
+    "259:14",
+    "260:14",
+    "261:ok",
+    "262:14",
+    "263:14",
+    "264:14",
+    "265:14",
+    "266:14",
+    "267:22",
+    "268:14",
+    "269:14",
+    "270:sig14",
+    "271:sig14",
+    "272:ok",
+    "273:22",
+    "274:14",
+    "275:ok",
+    "276:ok",
+    "277:29",
+    "278:ok",
+    "279:ok",
+    "280:ok",
+    "281:22",
+    "282:22",
+    "283:ok",
+    "284:ok",
+    "285:22",
+    "286:14",
+    "287:22",
+    "288:88",
+    "289:22",
+    "290:ok",
+    "291:ok",
+    "292:22",
+    "293:14",
+    "294:ok",
+    "295:29",
+    "296:29",
+    "297:14",
+    "298:14",
+    "299:88",
+    "300:ok",
+    "301:22",
+    "302:ok",
+    "303:14",
+    "304:14",
+    "305:14",
+    "306:ok",
+    "307:88",
+    "308:22",
+    "309:ok",
+    "310:ok",
+    "311:ok",
+    "312:3",
+    "313:22",
+    "314:22",
+    "315:22",
+    "316:14",
+    "317:ok",
+    "318:ok",
+    "319:14",
+    "320:22",
+    "321:22",
+    "323:ok",
+    "324:ok",
+    "325:ok",
+    "326:22",
+    "327:29",
+    "328:29",
+    "329:ok",
+    "330:28",
+    "331:22",
+    "332:14",
+    "333:22",
+    "334:22",
+    "336:71",
+    "337:38",
+    "338:38",
+    "339:38",
+    "340:38",
+    "341:38",
+    "342:38",
+    "343:38",
+    "344:38",
+    "345:38",
+    "346:38",
+    "347:38",
+    "348:38",
+    "349:38",
+    "350:38",
+    "351:38",
+    "352:38",
+    "353:38",
+    "354:38",
+    "355:38",
+    "356:38",
+    "357:38",
+    "358:38",
+    "359:38",
+    "360:38",
+    "361:38",
+    "362:38",
+    "363:38",
+    "364:38",
+    "365:38",
+    "366:38",
+    "367:38",
+    "368:38",
+    "369:38",
+    "370:38",
+    "371:38",
+    "372:38",
+    "373:38",
+    "374:38",
+    "375:38",
+    "376:38",
+    "377:38",
+    "378:38",
+    "379:38",
+    "380:38",
+    "381:38",
+    "382:38",
+    "383:38",
+    "384:38",
+    "385:38",
+    "386:38",
+    "387:38",
+    "388:38",
+    "389:38",
+    "390:38",
+    "391:38",
+    "392:38",
+    "393:38",
+    "394:38",
+    "395:38",
+    "396:38",
+    "397:38",
+    "398:38",
+    "399:38",
+    "400:38",
+    "401:38",
+    "402:38",
+    "403:38",
+    "404:38",
+    "405:38",
+    "406:38",
+    "407:38",
+    "408:38",
+    "409:38",
+    "410:38",
+    "411:38",
+    "412:38",
+    "413:38",
+    "414:38",
+    "415:38",
+    "416:38",
+    "417:38",
+    "418:38",
+    "419:38",
+    "420:38",
+    "421:38",
+    "422:38",
+    "423:38",
+    "424:9",
+    "425:14",
+    "426:95",
+    "427:95",
+    "428:14",
+    "429:14",
+    "430:14",
+    "431:22",
+    "432:22",
+    "433:14",
+    "434:22",
+    "436:ok",
+    "437:22",
+    "438:9",
+    "439:14",
+    "440:9",
+    "441:22",
+    "442:22",
+    "443:38",
+    "444:14",
+    "445:77",
+    "446:77",
+    "447:ok",
+    "448:9",
+    "449:22",
+    "450:ok",
+    "451:14",
+    "452:14",
+    "453:95",
+    "454:22",
+    "455:22",
+    "456:22",
+    "457:14",
+    "458:14",
+    "459:22",
+    "460:22",
+    "461:14",
+    "462:ok",
+    "463:22",
+    "464:22",
+    "465:14",
+    "466:14",
+    "467:14",
+    "468:22",
+    "469:22",
+    "470:14",
+};
+
 static int fails;
 #define CHECK(c)                                                       \
     do {                                                               \
@@ -494,9 +959,9 @@ static int fails;
     } while (0)
 #define ERR(call, e) CHECK((call) == -1 && errno == (e))
 
-// One syscall with every argument -1, in a child; "n:errno", "n:ok" or
-// "n:sigN", as the table records it.
-static void run_one(long n, char *out, size_t len) {
+// One syscall with every argument v, in a child; "n:errno", "n:ok" or
+// "n:sigN", as the tables record it.
+static void run_one(long n, long v, char *out, size_t len) {
     int p[2];
     if (pipe(p) < 0)
         abort();
@@ -504,7 +969,7 @@ static void run_one(long n, char *out, size_t len) {
     if (c == 0) {
         close(p[0]);
         alarm(2);
-        long r = syscall(n, -1L, -1L, -1L, -1L, -1L, -1L);
+        long r = syscall(n, v, v, v, v, v, v);
         char b[32];
         int l = snprintf(b, sizeof b, "%d", r == -1 ? errno : -1);
         if (write(p[1], b, l) < 0)
@@ -526,20 +991,20 @@ static void run_one(long n, char *out, size_t len) {
         snprintf(out, len, "%ld:exit%d", n, WEXITSTATUS(st));
 }
 
-static void all_minus_one(void) {
+static void sweep(const char *name, long v, const char **table, size_t n) {
     int bad = 0;
-    for (size_t i = 0; i < sizeof linux_table / sizeof *linux_table; i++) {
-        long n = atol(linux_table[i]);
+    for (size_t i = 0; i < n; i++) {
+        long nr = atol(table[i]);
         char got[48];
-        run_one(n, got, sizeof got);
-        if (strcmp(got, linux_table[i])) {
-            printf("syscall %ld: linux %s, lynux %s\n", n,
-                   strchr(linux_table[i], ':') + 1, strchr(got, ':') + 1);
+        run_one(nr, v, got, sizeof got);
+        if (strcmp(got, table[i])) {
+            printf("syscall %ld (%s): linux %s, lynux %s\n", nr, name,
+                   strchr(table[i], ':') + 1, strchr(got, ':') + 1);
             bad++;
         }
     }
     fails += bad;
-    printf("all -1: %d differ\n", bad);
+    printf("all %s: %d differ\n", name, bad);
 }
 
 static void behavior(void) {
@@ -592,12 +1057,45 @@ static void behavior(void) {
     struct stat st;
     CHECK(stat("/tmp/wo/a", &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == makedev(0, 0));
     CHECK(stat("/tmp/wo/b", &st) == 0 && S_ISREG(st.st_mode));
+
+    // chmod, chown and utimes through a terminal's fd change its inode.
+    int mfd = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(mfd >= 0 && grantpt(mfd) == 0 && unlockpt(mfd) == 0);
+    const char *pts = ptsname(mfd);
+    int sfd = open(pts, O_RDWR | O_NOCTTY);
+    CHECK(fchmod(sfd, 0640) == 0);
+    CHECK(stat(pts, &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(fchown(sfd, 0, 5) == 0);
+    CHECK(stat(pts, &st) == 0 && st.st_gid == 5);
+    int nfd = open("/dev/null", O_RDWR);
+    CHECK(fchmod(nfd, 0666) == 0);
+    struct timeval tv[2] = {{1000, 0}, {2000, 0}};
+    CHECK(syscall(SYS_futimesat, nfd, NULL, tv) == 0);
+    CHECK(stat("/dev/null", &st) == 0 && st.st_mtime == 2000);
+    close(sfd);
+    close(mfd);
+    close(nfd);
+
+    // utimensat with two UTIME_OMITs does nothing, not even the lookup;
+    // futimesat checks the microseconds first.
+    struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+    CHECK(utimensat(AT_FDCWD, "/nonexistent", omit, 0) == 0);
+    struct timeval badtv[2] = {{0, 1000000}, {0, 0}};
+    ERR(syscall(SYS_futimesat, AT_FDCWD, "/nonexistent", badtv), EINVAL);
+
+    // getrlimit and setrlimit copy the struct even when a null pointer is
+    // passed; empty iovecs make process_vm_readv a no-op for any pid.
+    ERR(syscall(SYS_getrlimit, RLIMIT_NOFILE, NULL), EFAULT);
+    ERR(syscall(SYS_getrlimit, 99, NULL), EINVAL);
+    ERR(syscall(SYS_setrlimit, RLIMIT_NOFILE, NULL), EFAULT);
+    CHECK(syscall(SYS_process_vm_readv, 999999, NULL, 0, NULL, 0, 0) == 0);
     puts("behavior done");
 }
 
 int main(void) {
     behavior();
-    all_minus_one();
+    sweep("-1", -1, linux_minus1, sizeof linux_minus1 / sizeof *linux_minus1);
+    sweep("0", 0, linux_zero, sizeof linux_zero / sizeof *linux_zero);
     if (fails) {
         printf("TEST FAIL badargs (%d)\n", fails);
         return 1;

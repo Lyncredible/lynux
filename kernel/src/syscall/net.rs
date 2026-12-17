@@ -91,6 +91,12 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
 }
 
 pub fn sys_socketpair(domain: u32, ty: u32, _proto: u32, sv: u64) -> KResult<u64> {
+    // Linux checks the flags, then stores the two reserved fd numbers in
+    // sv (EFAULT) before it creates the sockets and checks the family.
+    if ty & !0xf & !(SOCK_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(EINVAL);
+    }
+    uaccess::write::<[i32; 2]>(sv, [-1, -1])?;
     socket_args(domain, ty)?;
     if domain as u16 != AF_UNIX {
         return Err(EOPNOTSUPP);

@@ -319,6 +319,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         ),
         95 => sys_umask(a[0] as u32),
         96 => time::sys_gettimeofday(a[0], a[1]),
+        // getrlimit and setrlimit always copy the struct (a null pointer
+        // is EFAULT), unlike prlimit64.
+        97 if a[1] == 0 => Err(if a[0] as u32 >= 16 { EINVAL } else { EFAULT }),
         97 => misc::sys_prlimit64(0, a[0] as u32, 0, a[1]),
         98 => misc::sys_getrusage(i(a[0]), a[1]),
         99 => misc::sys_sysinfo(a[0]),
@@ -362,6 +365,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         138 => mount::sys_fstatfs(a[0] as i32, a[1]),
         157 => prctl::sys_prctl(i(a[0]), a[1], a[2], a[3], a[4]),
         158 => misc::sys_arch_prctl(i(a[0]), a[1]),
+        160 if a[1] == 0 => Err(EFAULT),
         160 => misc::sys_prlimit64(0, a[0] as u32, a[1], 0),
         161 => sys_chroot(a[0]),
         172 => misc::sys_iopl(a[0] as u32),

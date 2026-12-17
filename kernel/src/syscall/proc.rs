@@ -960,6 +960,14 @@ pub fn sys_setns(fd: i32, nstype: u64) -> KResult<u64> {
         crate::ns::setns_file(n, nstype)?;
         return Ok(0);
     }
+    // Neither a namespace file nor a pidfd: EINVAL (Linux).
+    if f.node
+        .as_any()
+        .downcast_ref::<crate::pidfd::PidFd>()
+        .is_none()
+    {
+        return Err(EINVAL);
+    }
     let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
     crate::ns::setns_process(&p, nstype)?;
     Ok(0)

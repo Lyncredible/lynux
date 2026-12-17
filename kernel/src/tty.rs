@@ -1017,6 +1017,7 @@ impl Drop for TtyNode {
 }
 
 impl Node for TtyNode {
+    crate::forward_inode_attrs!();
     fn fasync_keys(&self) -> Vec<usize> {
         alloc::vec![self.tty.get().key()]
     }

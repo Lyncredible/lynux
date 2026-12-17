@@ -502,6 +502,7 @@ struct BlkNode {
 }
 
 impl Node for BlkNode {
+    crate::forward_inode_attrs!();
     fn fsync(&self) -> KResult<()> {
         self.disk.flush()
     }

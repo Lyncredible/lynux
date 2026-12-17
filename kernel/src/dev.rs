@@ -13,6 +13,7 @@ struct Simple {
 }
 
 impl Node for Simple {
+    crate::forward_inode_attrs!();
     fn stat(&self) -> Stat {
         self.inode.stat()
     }
