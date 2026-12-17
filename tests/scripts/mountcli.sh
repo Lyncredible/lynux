@@ -20,6 +20,16 @@ echo x > /mnt/a/g || fail "a not writable"
 [ "$(cat /mnt/b/f)" = hi ] || fail "bind content"
 echo "bind ok"
 
+# A bind shows the filesystem it shares, as Linux does: the source mount's
+# device and type, and in mountinfo the directory bound.
+grep -q '^scratch /mnt/b tmpfs ro' /proc/mounts || fail "bind entry: $(grep /mnt/b /proc/mounts)"
+mkdir /mnt/a/sub && mkdir -p /mnt/d && mount --bind /mnt/a/sub /mnt/d || fail "bind sub"
+[ "$(findmnt -no SOURCE,FSTYPE /mnt/d)" = "scratch[/sub] tmpfs" ] || fail "findmnt: $(findmnt -no SOURCE,FSTYPE /mnt/d)"
+grep -q ' /sub /mnt/d rw,relatime - tmpfs scratch ' /proc/self/mountinfo || fail "mountinfo: $(grep /mnt/d /proc/self/mountinfo)"
+umount /mnt/d || fail "umount sub"
+[ "$(stat -fc '%T %t %b %c' /proc)" = "proc 9fa0 0 0" ] || fail "proc statfs: $(stat -fc '%T %t %b %c' /proc)"
+echo "table ok"
+
 # -n: util-linux 2.39's libmount fails a move it can't record in utab.
 mount -n --move /mnt/b /mnt/c || fail "move"
 grep -q ' /mnt/b ' /proc/mounts && fail "b still mounted"

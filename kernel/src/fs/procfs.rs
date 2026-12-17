@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
 
-const PROC_DEV: u64 = 3;
+pub const PROC_DEV: u64 = 3;
 
 fn ino_for(pid: u32, kind: u32, extra: u32) -> u64 {
     0x1000_0000 + ((pid as u64) << 16) + ((kind as u64) << 10) + extra as u64
@@ -2796,11 +2796,12 @@ fn mountinfo(pid: u32) -> String {
         let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         s += &format!(
-            "{} {} {}:{} / {} {}{},relatime - {} {} {}{}\n",
+            "{} {} {}:{} {} {} {}{},relatime - {} {} {}{}\n",
             m.id,
             m.parent_id,
             m.info.dev >> 8,
             m.info.dev & 0xff,
+            m.info.root,
             target,
             o,
             if m.info.nosuid { ",nosuid" } else { "" },
@@ -3171,24 +3172,38 @@ impl Opts {
 pub fn parse_opt(key: &str, val: Option<&str>, o: &mut ProcOpts) -> KResult<()> {
     let v = val.ok_or(EINVAL)?;
     match key {
+        // Numbers as Linux's kstrtouint with base 0 ("02", "0x2", "+2").
         "hidepid" => {
-            o.hidepid = Some(match v {
-                "0" | "off" => 0,
-                "1" | "noaccess" => 1,
-                "2" | "invisible" => 2,
-                "4" | "ptraceable" => 4,
-                _ => return Err(EINVAL),
+            o.hidepid = Some(match kstrtou32(v.as_bytes(), 0) {
+                Ok(n @ (0 | 1 | 2 | 4)) => n as u8,
+                Ok(_) => return Err(EINVAL),
+                Err(_) => match v {
+                    "off" => 0,
+                    "noaccess" => 1,
+                    "invisible" => 2,
+                    "ptraceable" => 4,
+                    _ => return Err(EINVAL),
+                },
             })
         }
         "gid" => {
-            let id = v.parse::<u32>().map_err(|_| EINVAL)?;
+            let id = kstrtou32(v.as_bytes(), 0).map_err(|_| EINVAL)?;
             o.gid = Some(crate::userns::down(id, true).ok_or(EINVAL)?);
         }
+        // A comma-separated list; empty elements are skipped, but the value
+        // itself can't be empty.
         "subset" => {
-            if v != "pid" {
+            if v.is_empty() {
                 return Err(EINVAL);
             }
-            o.subset_pid = Some(true);
+            let mut pid = false;
+            for e in v.split(',').filter(|e| !e.is_empty()) {
+                if e != "pid" {
+                    return Err(EINVAL);
+                }
+                pid = true;
+            }
+            o.subset_pid = Some(pid);
         }
         _ => {}
     }
@@ -3961,6 +3976,7 @@ pub fn mount_proc() {
             dir,
             root(),
             super::path::MountInfo {
+                root: "/".into(),
                 source: "proc".into(),
                 target: "/proc".into(),
                 fstype: "proc".into(),

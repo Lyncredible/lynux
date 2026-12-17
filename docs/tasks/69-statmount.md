@@ -11,6 +11,12 @@
   `STATMOUNT_MNT_NS_ID`, `STATMOUNT_SB_SOURCE`, `STATMOUNT_SUPPORTED_MASK`,
   `STATMOUNT_BY_FD` (`EINVAL` on non-mounted fds like pipes), and returns
   `EOVERFLOW` when `bufsize` is too small.
+- [x] Bind mounts (mount --bind, open_tree clone) report the source mount's
+  device and filesystem type, and the bound directory as mountinfo's root
+  field and `STATMOUNT_MNT_ROOT` (findmnt shows `tmpfs[/sub]`); statfs on
+  /proc reports PROC_SUPER_MAGIC with zero counts (mountcli test).
+- [ ] Filesystem options in /proc/mounts and mountinfo (tmpfs `inode64`,
+  size/mode/uid/gid when not default; proc `hidepid=`).
 - [ ] Listing or stating mounts in a foreign mount namespace via `mnt_ns_id`
   (currently scoped to the caller's mount namespace; foreign `mnt_ns_id` returns `ENOENT`).
 
