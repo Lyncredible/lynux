@@ -1230,7 +1230,6 @@ pub fn pivot_root(
             point: put_old,
             root: old_root.clone(),
             info: MountInfo {
-                root: "/".into(),
                 target: put_rel.clone(),
                 ..old_info
             },
