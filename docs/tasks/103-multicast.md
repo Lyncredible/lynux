@@ -1,0 +1,42 @@
+# 103. IPv4 multicast on UDP sockets
+
+Was: IP_MULTICAST_* and IP_ADD_MEMBERSHIP returned ENOPROTOOPT, binding
+or sending to a 224.0.0.0/4 address failed, and smoltcp (built without
+its multicast feature) dropped any multicast datagram it received.
+
+Lynux now handles IPv4 multicast for UDP itself (`kernel/src/net/mcast.rs`),
+beside smoltcp: each AF_INET UDP socket keeps its multicast options,
+memberships and a queue of received multicast datagrams.
+
+- [x] Options: IP_MULTICAST_TTL (default 1; -1 resets; 0..255, one byte
+  accepted), IP_MULTICAST_LOOP (default 1), IP_MULTICAST_ALL (default 1;
+  only 0 or 1), IP_MULTICAST_IF (in_addr, ip_mreq or ip_mreqn; an
+  address that is not on an up interface gives EADDRNOTAVAIL; getsockopt
+  returns the 4-byte interface address). TCP sockets: TTL gives EINVAL,
+  LOOP is accepted, membership gives EPROTO, as on Linux.
+- [x] Membership: IP_ADD/DROP_MEMBERSHIP (ip_mreq or ip_mreqn) and
+  MCAST_JOIN/LEAVE_GROUP (group_req). Errors as on Linux: a unicast group
+  EINVAL, no usable interface ENODEV, a second join EADDRINUSE, leaving a
+  group not joined EADDRNOTAVAIL, the 21st membership ENOBUFS
+  (igmp_max_memberships 20). getsockopt of the membership options gives
+  ENOPROTOOPT.
+- [x] Delivery: a multicast datagram goes to every UDP socket in the
+  namespace bound to its port (wildcard or the group address), filtered
+  by the connected peer and by membership on the receiving interface,
+  unless IP_MULTICAST_ALL is on (Linux's default: any socket on the port
+  gets it once some socket in the namespace has joined the group on that
+  interface). 224.0.0.1 always matches. poll, FIONREAD, MSG_PEEK and MSG_TRUNC see the queue.
+- [x] Sending: sendto or connect to a group picks the interface from
+  IP_MULTICAST_IF, else from the route; with no route, ENETUNREACH. On
+  lo, the datagram loops to local members; on eth0 it goes out with the
+  multicast TTL, and to local members too unless IP_MULTICAST_LOOP is off.
+- [x] Checked against the Linux reference (Ubuntu 7.0.0-44-generic): the
+  `mcast` test prints the same 55 lines on both kernels. It runs in a new
+  network namespace, where lo is the only interface. Test: `mcast`
+- [ ] No IGMP reports or queries on the wire, and no source filters
+  (IP_ADD_SOURCE_MEMBERSHIP, MCAST_MSFILTER, IP_MSFILTER).
+- [ ] Fragmented IPv4 multicast (over 1472 bytes on eth0) is dropped.
+- [ ] IPv6 multicast (IPV6_JOIN_GROUP, IPV6_MULTICAST_*).
+- [ ] Received multicast is delivered to sockets only; raw and packet
+  sockets don't see it on eth0. Multicast to eth0 from outside the VM
+  has not been tested.

@@ -127,6 +127,8 @@ struct State {
 
 /// Pseudo-terminal state; the master side reads `out` and writes input.
 pub struct Pty {
+    /// st_dev of the devpts instance it was allocated in.
+    pub fs: u64,
     pub index: u32,
     /// Slave output (after OPOST) waiting for the master.
     pub out: SpinLock<VecDeque<u8>>,
@@ -134,11 +136,14 @@ pub struct Pty {
     pub master_open: AtomicBool,
     pub slaves: AtomicUsize,
     pub slave_opened: AtomicBool,
-    /// Owner and permissions of /dev/pts/N: (uid, gid, mode bits). As
-    /// Linux devpts (mounted gid=5,mode=620): the ptmx opener's fsuid,
-    /// group tty, 0620; chown/chmod change them (sshd, login).
+    /// Owner and permissions of /dev/pts/N: (uid, gid, mode bits), set from
+    /// the instance's uid=/gid=/mode= options (else the ptmx opener's
+    /// fsuid/fsgid); chown/chmod change them (sshd, login).
     pub owner: SpinLock<(u32, u32, u32)>,
 }
+
+/// Slave indices per devpts instance: majors 136..143, 256 minors each.
+pub const PTY_MAX: u32 = 8 * 256;
 
 /// Queue limit for pty output and input.
 pub const PTY_CAP: usize = 64 * 1024;
@@ -215,16 +220,19 @@ pub fn vt_input(n: usize, b: &[u8]) {
 /// Live pseudo-terminals.
 static PTYS: SpinLock<Vec<Weak<Tty>>> = SpinLock::new(Vec::new());
 
-/// Create a pty pair's terminal (index = lowest free, at most 256).
-pub fn new_pty() -> KResult<Arc<Tty>> {
+/// Create a pty pair's terminal in devpts instance `fs`: the lowest free
+/// index there below `max` (ENOSPC when none), owned as `owner`.
+pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
     let mut v = PTYS.lock();
     v.retain(|w| w.strong_count() > 0);
     let used: Vec<u32> = v
         .iter()
         .filter_map(|w| w.upgrade())
-        .map(|t| t.pty.as_ref().unwrap().index)
+        .filter_map(|t| t.pty.as_ref().filter(|p| p.fs == fs).map(|p| p.index))
         .collect();
-    let index = (0..256).find(|i| !used.contains(i)).ok_or(ENOSPC)?;
+    let index = (0..max.min(PTY_MAX))
+        .find(|i| !used.contains(i))
+        .ok_or(ENOSPC)?;
     let mut st = State {
         termios: Termios::default(),
         rows: 0,
@@ -243,13 +251,14 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
         st: SpinLock::new(st),
         wq: WaitQueue::new(),
         pty: Some(Pty {
+            fs,
             index,
             out: SpinLock::new(VecDeque::new()),
             locked: AtomicBool::new(true),
             master_open: AtomicBool::new(true),
             slaves: AtomicUsize::new(0),
             slave_opened: AtomicBool::new(false),
-            owner: SpinLock::new((crate::fs::perm::fs_ids().0, 5, 0o620)),
+            owner: SpinLock::new(owner),
         }),
         vt: 0,
         batch: core::sync::atomic::AtomicU32::new(0),
@@ -261,12 +270,12 @@ pub fn new_pty() -> KResult<Arc<Tty>> {
     Ok(t)
 }
 
-/// The live pty with `index` (master still open).
-pub fn pty(index: u32) -> Option<Arc<Tty>> {
+/// The live pty with `index` in devpts instance `fs` (master still open).
+pub fn pty(fs: u64, index: u32) -> Option<Arc<Tty>> {
     PTYS.lock().iter().filter_map(|w| w.upgrade()).find(|t| {
         t.pty
             .as_ref()
-            .is_some_and(|p| p.index == index && p.master_open.load(Ordering::SeqCst))
+            .is_some_and(|p| p.fs == fs && p.index == index && p.master_open.load(Ordering::SeqCst))
     })
 }
 
@@ -779,7 +788,7 @@ impl Tty {
             }
             0x540f => {
                 let s = self.st.lock();
-                if s.session != p.sid() {
+                if s.session == 0 || s.session != p.sid() {
                     return Err(ENOTTY);
                 }
                 // Process group and session ids in the caller's PID namespace.
@@ -792,7 +801,8 @@ impl Tty {
                     return Err(EINVAL);
                 }
                 let pg = crate::pidns::global_id(pg as u32) as i32;
-                if self.st.lock().session != p.sid() {
+                let s = self.st.lock().session;
+                if s == 0 || s != p.sid() {
                     return Err(ENOTTY);
                 }
                 self.ctl_check()?;
@@ -967,9 +977,10 @@ pub fn ctty_pgrp(sid: u32) -> i32 {
 /// tty_nr for /proc/PID/stat (0: none).
 pub fn ctty_nr(sid: u32) -> u32 {
     match ctty(sid) {
-        Some(TtyRef::Console) => 0x501,
+        // The serial line /dev/console stands for: ttyS0 (4:64), as Linux.
+        Some(TtyRef::Console) => 0x440,
         Some(TtyRef::Vt(n)) => 0x400 | n as u32,
-        Some(TtyRef::Pty(t)) => (136 << 8) | t.pty.as_ref().unwrap().index,
+        Some(TtyRef::Pty(t)) => crate::pty::slave_rdev(t.pty.as_ref().unwrap().index) as u32,
         None => 0,
     }
 }
@@ -1093,35 +1104,42 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
             let t = ctty(current().process.sid()).ok_or(ENXIO)?;
             Ok(TtyNode::new(t, inode))
         }
+        // /dev/console and /dev/tty0 never become a controlling terminal
+        // on open (Linux tty_open's noctty); TIOCSCTTY still works on them.
         0x501 if crate::vt::CONSOLE_VT.load(Ordering::Relaxed) != 0 => {
             let n = crate::vt::CONSOLE_VT.load(Ordering::Relaxed);
-            VTS[n - 1].acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
-        0x501 | 0x440 => {
+        0x501 => Ok(TtyNode::new(TtyRef::Console, inode)),
+        0x440 => {
             CONSOLE.acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Console, inode))
         }
         0x400..=0x406 => {
             let n = match (rdev & 0xff) as usize {
                 0 => crate::vt::active(),
-                n => n,
+                n => {
+                    VTS[n - 1].acquire_on_open(flags);
+                    n
+                }
             };
-            VTS[n - 1].acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
-        0x502 => crate::pty::open_master(inode),
-        r if (136..144).contains(&(r >> 8)) => {
-            let idx = (((r >> 8) - 136) << 8 | (r & 0xff)) as u32;
-            let t = pty(idx).ok_or(EIO)?;
-            if t.pty.as_ref().unwrap().locked.load(Ordering::SeqCst) {
-                return Err(EIO);
-            }
-            t.acquire_on_open(flags);
-            Ok(TtyNode::new(TtyRef::Pty(t), inode))
-        }
+        0x502 => crate::pty::open_master(&crate::pty::initial(), inode),
+        // A slave is opened through its devpts inode (open_slave); a node
+        // made elsewhere with its number names no pty (Linux: EIO).
+        r if (136..144).contains(&(r >> 8)) => Err(EIO),
         _ => Err(ENXIO),
     }
+}
+
+/// Open pty slave `t` through its devpts inode.
+pub fn open_slave(inode: Arc<dyn Node>, t: Arc<Tty>, flags: u32) -> KResult<Arc<dyn Node>> {
+    if t.pty.as_ref().unwrap().locked.load(Ordering::SeqCst) {
+        return Err(EIO);
+    }
+    t.acquire_on_open(flags);
+    Ok(TtyNode::new(TtyRef::Pty(t), inode))
 }
 
 /// Session owning the console (0 if none).
@@ -1147,12 +1165,3 @@ pub fn process_exited(p: &Arc<Process>) {
 }
 
 pub fn process_forked(_parent: &Arc<Process>, _child: &Arc<Process>) {}
-
-/// Give the console to a new session leader that has none (boot-time init).
-pub fn session_created(p: &Arc<Process>) {
-    if p.pid == 1 {
-        let mut s = CONSOLE.st.lock();
-        s.session = 1;
-        s.pgrp = 1;
-    }
-}
