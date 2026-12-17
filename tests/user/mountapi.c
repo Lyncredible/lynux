@@ -250,6 +250,12 @@ int main(void) {
     CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == 0);
     CHECK(writable("/m1/y"));
     close(pk);
+    // size and nr_blocks are tmpfs parameters: other filesystems refuse them.
+    pk = fspick(AT_FDCWD, "/proc", 0);
+    CHECK(pk >= 0);
+    CHECK(fsconfig(pk, SET_STRING, "size", "1m", 0) == -1 && errno == EINVAL);
+    CHECK(fsconfig(pk, SET_STRING, "nr_blocks", "1m", 0) == -1 && errno == EINVAL);
+    close(pk);
     printf("fspick ok\n");
 
     // Mounts held by fds: a plain open_tree fd names /m1, not a later bind

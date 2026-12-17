@@ -193,6 +193,7 @@ fn mount_disk_root(cmdline: &str) {
             let ro = f.read_only();
             fs::path::set_root(f.root());
             fs::path::set_root_info(fs::path::MountInfo {
+                root: "/".into(),
                 source: dev.into(),
                 target: "/".into(),
                 fstype: "ext3".into(),

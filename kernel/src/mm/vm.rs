@@ -1255,7 +1255,10 @@ impl MmInner {
     }
 
     pub fn set_brk(&mut self, new: u64) -> u64 {
-        if new < self.brk_start {
+        // Below the heap's start or past the top of user space (where
+        // page_up would wrap to 0 and free the heap): fail, returning the
+        // current break, as Linux.
+        if new < self.brk_start || new > crate::mm::paging::USER_TOP - PAGE {
             return self.brk;
         }
         let old_end = page_up(self.brk);

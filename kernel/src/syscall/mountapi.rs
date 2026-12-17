@@ -337,7 +337,10 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 // is refused, not ignored.
                 _ if s.pick.is_some() && s.fstype != "devpts" => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
-                        || matches!(k.as_str(), "mode" | "uid" | "gid" | "ptmxmode")
+                        || matches!(
+                            k.as_str(),
+                            "mode" | "uid" | "gid" | "size" | "nr_blocks" | "ptmxmode"
+                        )
                     {
                         let m = format!("e {}: Cannot change '{}' on reconfigure\n", s.fstype, k);
                         s.log.push_back(m);
@@ -427,6 +430,7 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
     let s = ctx(&cf).st.lock();
     let (root, dev, ro) = s.made.clone().ok_or(EINVAL)?;
     let info = MountInfo {
+        root: "/".into(),
         source: s.source.clone().unwrap_or_else(|| s.fstype.clone()),
         target: String::new(),
         fstype: s.fstype.clone(),
@@ -460,21 +464,30 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     if flags & CLONE == 0 {
         return install_fd(File::new(node, O_PATH, rel), cloexec);
     }
-    let (fstype, ro) = match src.as_ref().and_then(detached_info) {
-        Some(i) => (i.fstype, i.ro),
+    let nosuid = path::nosuid_at(&rel);
+    let dev = node.stat().dev;
+    let info = match src.as_ref().and_then(detached_info) {
+        Some(i) => MountInfo {
+            target: String::new(),
+            nosuid,
+            dev,
+            ..i
+        },
         None => {
             let ro = path::mount_of(&node).is_some_and(|i| i.ro);
-            ("none".to_string(), ro)
+            match ns_path(&rel) {
+                Some(abs) => MountInfo::bind_of(&abs, String::new(), ro, nosuid, dev),
+                None => MountInfo {
+                    root: "/".into(),
+                    source: path::display_path(&rel),
+                    target: String::new(),
+                    fstype: "none".into(),
+                    ro,
+                    nosuid,
+                    dev,
+                },
+            }
         }
-    };
-    let dev = node.stat().dev;
-    let info = MountInfo {
-        nosuid: path::nosuid_at(&rel),
-        source: path::display_path(&ns_path(&rel).unwrap_or(rel)),
-        target: String::new(),
-        fstype,
-        ro,
-        dev,
     };
     install_fd(detached_file(node, info), cloexec)
 }

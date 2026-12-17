@@ -17,3 +17,4 @@
 - [x] Review fix: after pivot_root, working directories are recomputed
   against the root each process ends up with (cwd under the new root of a
   process whose root was the old one).
+- [x] umount2 without MNT_DETACH gives EBUSY while the mount is in use (MNT_FORCE too): an open file (O_PATH, a directory, unlinked), a working directory, an executable or file mapping, a process chrooted into it, in any process of the namespace; a file open through another bind mount doesn't count. Test: `umountbusy` (same assertions pass on Linux).

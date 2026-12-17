@@ -12,7 +12,8 @@
   inodes for current use" in the fs context log). mode, uid and gid
   are accepted and ignored on reconfigure. Unknown parameters in the
   data string are EINVAL.
-- [ ] huge, mpol, quota and noswap.
+- [ ] huge, mpol, quota and noswap. inode32 and inode64 are accepted
+  and ignored, since Lynux inode numbers are always 64-bit.
 
 Test `tmpfslim` prints the same 48 lines under Ubuntu's
 7.0.0-44-generic kernel (tools/linux-ref.sh) and Lynux. `mountapi`
