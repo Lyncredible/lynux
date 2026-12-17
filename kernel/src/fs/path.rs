@@ -14,6 +14,28 @@ pub struct MountInfo {
     pub nosuid: bool,
     /// st_dev of the mounted filesystem.
     pub dev: u64,
+    /// The directory of the filesystem mounted here ("/" unless a bind of
+    /// a subdirectory): mountinfo's root field.
+    pub root: String,
+}
+
+impl MountInfo {
+    /// A bind mount of namespace path `abs` at `target`: the source,
+    /// filesystem type and root of the mount `abs` is on, as Linux reports
+    /// a bind (it shares that mount's superblock).
+    pub fn bind_of(abs: &str, target: String, ro: bool, nosuid: bool, dev: u64) -> MountInfo {
+        let m = mount_entry_at(abs).info;
+        let rel = beneath(abs, &m.target).unwrap_or_else(|| "/".into());
+        MountInfo {
+            root: abs_path(&m.root, &rel),
+            source: m.source,
+            fstype: m.fstype,
+            target,
+            ro,
+            nosuid,
+            dev,
+        }
+    }
 }
 
 static NEXT_MNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -121,6 +143,7 @@ impl MntNs {
         self.root.lock().as_ref().map_or_else(
             || {
                 root_info().unwrap_or(MountInfo {
+                    root: "/".into(),
                     source: "rootfs".into(),
                     target: "/".into(),
                     fstype: "rootfs".into(),
@@ -236,6 +259,23 @@ fn umount_index(m: &[Mount], root: &Arc<dyn Node>, at: &str) -> KResult<usize> {
 /// EBUSY if something is mounted below the mount whose root is `root`.
 pub fn umount_check(root: &Arc<dyn Node>, at: &str) -> KResult<()> {
     umount_index(&table().mounts.lock(), root, at).map(|_| ())
+}
+
+/// The mount of `root` at `at` is in use: a file, working directory,
+/// executable or mapping is on it, or a process is chrooted into it
+/// (umount without MNT_DETACH: EBUSY).
+pub fn mount_busy(root: &Arc<dyn Node>, at: &str) -> bool {
+    let ns = table();
+    if super::live::held_on(ns.id, root, at) {
+        return true;
+    }
+    crate::task::all_processes().iter().any(|p| {
+        p.ns.lock().mnt.id == ns.id
+            && p.threads
+                .lock()
+                .iter()
+                .any(|t| beneath(&t.fs().lock().root_path, at).is_some())
+    })
 }
 
 /// Detach the topmost mount whose root is `root`.

@@ -14,11 +14,9 @@
   supplementary groups and GECOS, su and su - as the user, newgrp,
   refusals for an unprivileged caller, duplicate and bad-argument exit
   codes, pwck/grpck, rename a group, then delete user and groups.
-- [ ] pid 1 differs from Linux at boot. Linux starts init in session 0
-  with process group 0, and opening /dev/console never makes it a
-  controlling terminal, so /dev/tty gives ENXIO. Lynux puts init in
-  session 1 with the console as its controlling terminal. The test runs
-  newgrp's password prompt under `setsid` so both kernels read stdin.
+- [x] pid 1 starts in session 0 with no controlling terminal, as on
+  Linux (#189). The test still runs newgrp's password prompt under
+  `setsid`, which works on both kernels.
 
 `tests/scripts/account-tools.sh` gave the same 32 lines on x86-64
 QEMU with Ubuntu 7.0.0-44-generic (`tools/linux-ref.sh`) and on Lynux.

@@ -183,18 +183,14 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
         let nosuid = path::nosuid_at(&s.path);
-        path::mount(
-            t.node,
-            s.node,
-            MountInfo {
-                source: path::abs_path(&rp, &s.path),
-                target: path::abs_path(&rp, &t.path),
-                fstype: "none".into(),
-                ro,
-                nosuid,
-                dev,
-            },
+        let info = MountInfo::bind_of(
+            &path::abs_path(&rp, &s.path),
+            path::abs_path(&rp, &t.path),
+            ro,
+            nosuid,
+            dev,
         );
+        path::mount(t.node, s.node, info);
         return Ok(0);
     }
     let ty = opt_str(fstype)?;
@@ -205,6 +201,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         t.node,
         root,
         MountInfo {
+            root: "/".into(),
             source,
             target: path::abs_path(&rp, &t.path),
             fstype: ty,
@@ -300,6 +297,9 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     let detach = flags & MNT_DETACH != 0;
     if !detach {
         path::umount_check(&t.node, &at)?;
+        if path::mount_busy(&t.node, &at) {
+            return Err(EBUSY);
+        }
     }
     // Still mounted in another namespace: only this one's entry goes.
     let elsewhere = path::mounted_elsewhere(&t.node);
@@ -357,6 +357,20 @@ pub fn sys_fsync(fd: i32) -> KResult<u64> {
 }
 
 pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
+    if node.stat().dev == crate::fs::procfs::PROC_DEV {
+        // Pseudo filesystems report no blocks or inodes.
+        return StatFs {
+            magic: 0x9fa0, // PROC_SUPER_MAGIC
+            bsize: 4096,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: 255,
+            flags: 0,
+        };
+    }
     node.statfs().unwrap_or_else(|| {
         let (free, total) = crate::mm::frame::stats();
         StatFs {
@@ -615,7 +629,7 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
         put64(&mut out, 72, 1 << 18); // MS_PRIVATE
     }
     if mask & STATMOUNT_MNT_ROOT != 0 {
-        let o = push_str("/");
+        let o = push_str(&entry.info.root);
         put32(&mut out, 104, o);
     }
     if mask & STATMOUNT_MNT_POINT != 0 {

@@ -488,6 +488,7 @@ pub fn mount_sys() {
             dir,
             build(),
             super::path::MountInfo {
+                root: "/".into(),
                 source: "sysfs".into(),
                 target: "/sys".into(),
                 fstype: "sysfs".into(),
