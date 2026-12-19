@@ -281,6 +281,24 @@ const FSCONFIG_CMD_CREATE_EXCL: u32 = 8;
 
 /// fsconfig(2).
 pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResult<u64> {
+    // Linux checks the arguments for each command before the descriptor.
+    if fd < 0 {
+        return Err(EINVAL);
+    }
+    let bad = match cmd {
+        FSCONFIG_SET_FLAG => key == 0 || value != 0 || aux != 0,
+        FSCONFIG_SET_STRING => key == 0 || value == 0 || aux != 0,
+        2 => key == 0 || value == 0 || aux <= 0 || aux > 1024 * 1024, // SET_BINARY
+        3 | 4 => key == 0 || value == 0 || (aux != AT_FDCWD && aux < 0), // SET_PATH(_EMPTY)
+        FSCONFIG_SET_FD => key == 0 || value != 0 || aux < 0,
+        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_RECONFIGURE | FSCONFIG_CMD_CREATE_EXCL => {
+            key != 0 || value != 0 || aux != 0
+        }
+        _ => return Err(EOPNOTSUPP),
+    };
+    if bad {
+        return Err(EINVAL);
+    }
     let f = ctx_of(fd)?;
     let c = ctx(&f);
     let init = admin()?;
@@ -320,9 +338,21 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 }
                 "ro" => s.ro = Some(true),
                 "rw" => s.ro = Some(false),
-                // Reconfiguring changes only ro/rw (and devpts options);
-                // anything else that would change the filesystem is
-                // refused, not ignored.
+                // Reconfiguring tmpfs takes new size and inode limits (mode
+                // and owners are accepted and ignored, as Linux's
+                // shmem_reconfigure).
+                _ if s.pick.is_some() && s.fstype == "tmpfs" => {
+                    let mut o = s.opts.clone();
+                    if let Err(m) = fs_param("tmpfs", &k, v.as_deref(), &mut o) {
+                        s.log.push_back(format!("e {m}\n"));
+                        return Err(EINVAL);
+                    }
+                    s.opts.pages = o.pages;
+                    s.opts.inodes = o.inodes;
+                }
+                // Otherwise reconfiguring changes only ro/rw (and devpts
+                // options); anything else that would change the filesystem
+                // is refused, not ignored.
                 _ if s.pick.is_some() && s.fstype != "devpts" => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
                         || matches!(
@@ -356,6 +386,15 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let node = s.pick.clone().ok_or(EBUSY)?;
+                if s.fstype == "tmpfs" && (s.opts.pages.is_some() || s.opts.inodes.is_some()) {
+                    let dev = node.stat().dev;
+                    path::sb_admin(dev)?;
+                    let r = crate::fs::tmpfs::reconfigure(dev, s.opts.pages, s.opts.inodes);
+                    if let Err(m) = r {
+                        s.log.push_back(format!("e tmpfs: {m}\n"));
+                        return Err(EINVAL);
+                    }
+                }
                 // devpts takes the options set here, defaults for the rest.
                 if s.fstype == "devpts" {
                     let dev = node.stat().dev;
@@ -598,32 +637,55 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
 
 /// open_tree_attr(2): open_tree(2) plus atomic mount_setattr on a cloned tree.
 pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) -> KResult<u64> {
-    if size < 32 {
-        return Err(EINVAL);
-    }
-    if size > 4096 {
-        return Err(E2BIG);
-    }
-    let mut b = alloc::vec![0u8; size];
-    uaccess::read_bytes(uattr, &mut b)?;
-    if b[32..].iter().any(|&x| x != 0) {
-        return Err(E2BIG);
-    }
-    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-    let (set, clr, prop) = (w(0), w(1), w(2));
-    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
-        return Err(EINVAL);
-    }
-    if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
-        return Err(EINVAL);
-    }
-    if flags & 1 == 0 {
-        if (set | clr | prop) != 0 {
-            return Err(EBUSY);
+    // Linux: a null attr with a size is EINVAL; a null attr is plain open_tree.
+    if uattr == 0 {
+        if size != 0 {
+            return Err(EINVAL);
         }
         return sys_open_tree(dfd, p, flags);
     }
+    // Linux opens the tree first (flags, permission, path), then checks the
+    // attributes (wants_mount_setattr); on an error the new fd is dropped.
     let fd = sys_open_tree(dfd, p, flags)?;
+    let attrs = (|| -> KResult<(u64, u64, u64)> {
+        if size > 4096 {
+            return Err(E2BIG);
+        }
+        if size < 32 {
+            return Err(EINVAL);
+        }
+        admin()?;
+        let mut b = alloc::vec![0u8; size];
+        uaccess::read_bytes(uattr, &mut b)?;
+        if b[32..].iter().any(|&x| x != 0) {
+            return Err(E2BIG);
+        }
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        let (set, clr, prop) = (w(0), w(1), w(2));
+        if set | clr | prop == 0 {
+            return Ok((0, 0, 0));
+        }
+        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+            return Err(EINVAL);
+        }
+        if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
+            return Err(EINVAL);
+        }
+        if flags & 1 == 0 {
+            return Err(EBUSY);
+        }
+        Ok((set, clr, prop))
+    })();
+    let (set, clr, _prop) = match attrs {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = crate::task::current().files().lock().close(fd as i32);
+            return Err(e);
+        }
+    };
+    if flags & 1 == 0 {
+        return Ok(fd);
+    }
     let ro = if set & MOUNT_ATTR_RDONLY != 0 {
         Some(true)
     } else if clr & MOUNT_ATTR_RDONLY != 0 {

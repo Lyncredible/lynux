@@ -215,6 +215,7 @@ impl Drop for Master {
 }
 
 impl Node for Master {
+    crate::forward_inode_attrs!();
     fn fasync_keys(&self) -> Vec<usize> {
         alloc::vec![self.tty.key() + 1]
     }

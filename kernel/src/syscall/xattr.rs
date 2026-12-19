@@ -216,24 +216,28 @@ fn xattr_args(addr: u64, size: u64) -> KResult<(u64, u64, u32)> {
 
 pub fn sys_xattrat(nr: u64, a: [u64; 6]) -> KResult<u64> {
     let flags = a[2] as u32;
-    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
-        return Err(EINVAL);
-    }
-    let target = Target::At(a[0] as i32, a[1], flags);
+    let check = || {
+        if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+            Err(EINVAL)
+        } else {
+            Ok(Target::At(a[0] as i32, a[1], flags))
+        }
+    };
+    // setxattrat and getxattrat read struct xattr_args before the flags.
     match nr {
         463 => {
             let (value, size, opts) = xattr_args(a[4], a[5])?;
-            sys_setxattr(target, a[3], value, size, opts)
+            sys_setxattr(check()?, a[3], value, size, opts)
         }
         464 => {
             let (value, size, opts) = xattr_args(a[4], a[5])?;
             if opts != 0 {
                 return Err(EINVAL);
             }
-            sys_getxattr(target, a[3], value, size)
+            sys_getxattr(check()?, a[3], value, size)
         }
-        465 => sys_listxattr(target, a[3], a[4]),
-        466 => sys_removexattr(target, a[3]),
+        465 => sys_listxattr(check()?, a[3], a[4]),
+        466 => sys_removexattr(check()?, a[3]),
         _ => Err(ENOSYS),
     }
 }

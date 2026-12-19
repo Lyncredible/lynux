@@ -1590,6 +1590,12 @@ const REG_ENABLE_RINGS: u32 = 12;
 
 /// io_uring_register(2).
 pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64> {
+    // Linux checks the opcode (without IORING_REGISTER_USE_REGISTERED_RING)
+    // against IORING_REGISTER_LAST (38) first. fd -1 takes only the
+    // "blind" opcodes, none of which Lynux has.
+    if op & !(1 << 31) >= 38 || fd == -1 {
+        return Err(EINVAL);
+    }
     let (f, ()) = ring_of(fd)?;
     let ring = f.node.as_any().downcast_ref::<Ring>().unwrap();
     let mut i = ring.inner.lock();

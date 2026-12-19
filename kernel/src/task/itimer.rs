@@ -161,23 +161,35 @@ pub fn settime(p: &Process, id: i32, value: u64, interval: u64) -> Option<(u64, 
         .lock()
         .timers
         .get_mut(&(p.pid, id))
+        .filter(|_| id >= 0)
         .map(|x| arm(x, now, value, interval))
 }
 
 pub fn gettime(p: &Process, id: i32) -> Option<(u64, u64)> {
     let now = crate::arch::time::monotonic_ns();
-    STATE.lock().timers.get(&(p.pid, id)).map(|x| {
-        let rem = if x.deadline == 0 {
-            0
-        } else {
-            x.deadline.saturating_sub(now).max(1)
-        };
-        (rem, x.interval)
-    })
+    // Negative ids are internal (ITIMER_REAL), never a POSIX timer.
+    STATE
+        .lock()
+        .timers
+        .get(&(p.pid, id))
+        .filter(|_| id >= 0)
+        .map(|x| {
+            let rem = if x.deadline == 0 {
+                0
+            } else {
+                x.deadline.saturating_sub(now).max(1)
+            };
+            (rem, x.interval)
+        })
 }
 
 pub fn clock(p: &Process, id: i32) -> Option<i32> {
-    STATE.lock().timers.get(&(p.pid, id)).map(|x| x.clock)
+    STATE
+        .lock()
+        .timers
+        .get(&(p.pid, id))
+        .filter(|_| id >= 0)
+        .map(|x| x.clock)
 }
 
 /// timer_getoverrun: the overrun count of the last delivered notification.
@@ -186,6 +198,7 @@ pub fn overrun(p: &Process, id: i32) -> Option<u32> {
         .lock()
         .timers
         .get(&(p.pid, id))
+        .filter(|_| id >= 0)
         .map(|x| x.last_overrun)
 }
 

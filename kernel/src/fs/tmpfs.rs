@@ -73,9 +73,17 @@ pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 /// Every live node by (dev, ino), for file handles (shmem's ilookup5).
 static BY_INO: SpinLock<BTreeMap<(u64, u64), Weak<TmpNode>>> = SpinLock::new(BTreeMap::new());
 
+/// Live tmpfs inodes (fs.inode-nr and friends).
+pub fn node_count() -> usize {
+    BY_INO.lock().len()
+}
+
 impl Drop for TmpNode {
     fn drop(&mut self) {
         BY_INO.lock().remove(&(self.dev, self.ino));
+        if let Some(e) = LIMITS.lock().get_mut(&self.dev) {
+            e.iused = e.iused.saturating_sub(1);
+        }
         if let Data::File { pages, .. } = &*self.data.lock() {
             let mut n = 0;
             for &p in pages.iter().filter(|&&p| p != 0) {
@@ -291,6 +299,11 @@ impl TmpNode {
     }
 }
 
+/// Whether `n` is a tmpfs node (not sysfs, which shares the type).
+pub fn is_tmpfs(n: &Arc<dyn Node>) -> bool {
+    downcast(n).is_some_and(|t| !t.sysfs)
+}
+
 fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
     n.as_any().downcast_ref::<TmpNode>()
 }
@@ -306,24 +319,80 @@ pub fn seal(dev: u64, fs: StatFs) {
     SEALED.lock().insert(dev, fs);
 }
 
-/// Size limits of tmpfs instances (by device): (pages allowed, pages used,
-/// root). An entry goes once its root is gone.
-static LIMITS: SpinLock<BTreeMap<u64, (u64, u64, Weak<TmpNode>)>> = SpinLock::new(BTreeMap::new());
+/// Limits and usage of a mounted tmpfs instance (shmem_sb_info): data
+/// pages and inodes, each 0 for unlimited.
+struct Limit {
+    pages: u64,
+    used: u64,
+    inodes: u64,
+    iused: u64,
+    root: Weak<TmpNode>,
+}
 
-/// Limit the instance rooted at `root` to `pages` data pages (size=,
-/// nr_blocks=).
-pub fn set_limit(root: &Arc<TmpNode>, pages: u64) {
+/// Mounted tmpfs instances by device. An entry goes once its root is gone.
+/// Instances without one (the initial root, memfd) are unlimited and
+/// uncounted.
+static LIMITS: SpinLock<BTreeMap<u64, Limit>> = SpinLock::new(BTreeMap::new());
+
+/// Linux's default for both size and nr_inodes: half of RAM, in pages.
+pub fn default_limit() -> u64 {
+    frame::stats().1 as u64 / 2
+}
+
+/// Count the instance rooted at `root` (its root inode included), limited
+/// to `pages` data pages and `inodes` inodes (0: unlimited).
+pub fn set_limits(root: &Arc<TmpNode>, pages: u64, inodes: u64) {
     let mut l = LIMITS.lock();
-    l.retain(|_, e| e.2.strong_count() > 0);
-    l.insert(root.dev, (pages, 0, Arc::downgrade(root)));
+    l.retain(|_, e| e.root.strong_count() > 0);
+    l.insert(
+        root.dev,
+        Limit {
+            pages,
+            used: 0,
+            inodes,
+            iused: 1,
+            root: Arc::downgrade(root),
+        },
+    );
+}
+
+/// Change the limits of instance `dev` on reconfigure (None: unchanged; 0:
+/// unlimited). As Linux: an unlimited instance can't be limited after the
+/// fact, nor limited below what it uses. Err: the message for the log.
+pub fn reconfigure(dev: u64, pages: Option<u64>, inodes: Option<u64>) -> Result<(), &'static str> {
+    let mut l = LIMITS.lock();
+    let (cur_pages, used, cur_inodes, iused) = l
+        .get(&dev)
+        .map_or((0, 0, 0, 0), |e| (e.pages, e.used, e.inodes, e.iused));
+    if let Some(p) = pages.filter(|&p| p != 0) {
+        if cur_pages == 0 {
+            return Err("Cannot retroactively limit size");
+        }
+        if used > p {
+            return Err("Too small a size for current use");
+        }
+    }
+    if let Some(i) = inodes.filter(|&i| i != 0) {
+        if cur_inodes == 0 {
+            return Err("Cannot retroactively limit inodes");
+        }
+        if iused > i {
+            return Err("Too few inodes for current use");
+        }
+    }
+    if let Some(e) = l.get_mut(&dev) {
+        e.pages = pages.unwrap_or(e.pages);
+        e.inodes = inodes.unwrap_or(e.inodes);
+    }
+    Ok(())
 }
 
 /// Charge one page to `dev`'s limit (false: full).
 fn charge(dev: u64) -> bool {
     match LIMITS.lock().get_mut(&dev) {
-        Some((max, used, _)) if *used >= *max => false,
-        Some((_, used, _)) => {
-            *used += 1;
+        Some(e) if e.pages != 0 && e.used >= e.pages => false,
+        Some(e) => {
+            e.used += 1;
             true
         }
         None => true,
@@ -331,8 +400,21 @@ fn charge(dev: u64) -> bool {
 }
 
 fn uncharge(dev: u64, n: u64) {
-    if let Some((_, used, _)) = LIMITS.lock().get_mut(&dev) {
-        *used = used.saturating_sub(n);
+    if let Some(e) = LIMITS.lock().get_mut(&dev) {
+        e.used = e.used.saturating_sub(n);
+    }
+}
+
+/// Charge a new inode to `dev` (ENOSPC past nr_inodes); the node's drop
+/// gives it back.
+fn charge_inode(dev: u64) -> KResult<()> {
+    match LIMITS.lock().get_mut(&dev) {
+        Some(e) if e.inodes != 0 && e.iused >= e.inodes => Err(ENOSPC),
+        Some(e) => {
+            e.iused += 1;
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -405,16 +487,16 @@ impl Node for TmpNode {
         Ok(n)
     }
     fn statfs(&self) -> Option<StatFs> {
-        if let Some(&(max, used, _)) = LIMITS.lock().get(&self.dev) {
-            let free = max.saturating_sub(used);
+        if let Some(e) = LIMITS.lock().get(&self.dev) {
+            let free = e.pages.saturating_sub(e.used);
             return Some(StatFs {
                 magic: 0x0102_1994,
                 bsize: PAGE_SIZE as u64,
-                blocks: max,
+                blocks: e.pages,
                 bfree: free,
                 bavail: free,
-                files: 0,
-                ffree: 0,
+                files: e.inodes,
+                ffree: e.inodes.saturating_sub(e.iused),
                 namelen: 255,
                 flags: 0,
             });
@@ -677,6 +759,7 @@ impl Node for TmpNode {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
+            charge_inode(self.dev)?;
             let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone(), self.sysfs);
             entries.insert(name.to_string(), n.clone());
             order.insert(name.to_string(), link_seq());
@@ -691,6 +774,7 @@ impl Node for TmpNode {
 
     fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
         self.check_mutable()?;
+        charge_inode(self.dev)?;
         let n = TmpNode::new(self.dev, Kind::File, mode, 0, Weak::new(), self.sysfs);
         n.meta.lock().nlink = 0;
         n.linkable.store(linkable, Ordering::Relaxed);

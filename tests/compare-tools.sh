@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 [ -w /dev/kvm ] || { echo "test-abi requires access to /dev/kvm" >&2; exit 1; }
 export LYNUX_ACCEL=kvm
 mkdir -p build/abi
-for name in chsh gnu-tools account-tools; do
+for name in chsh gnu-tools account-tools sysctl; do
     base=build/abi/$name
     tools/linux-ref.sh "tests/scripts/$name.sh" build/rootfs-base.cpio > "$base.linux.log"
     grep -Fxq "REF EXIT 0" "$base.linux.log" &&

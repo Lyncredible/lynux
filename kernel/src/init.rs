@@ -89,7 +89,7 @@ pub fn setup_dev() {
         ("urandom", 0x109, 0o666),
         ("kmsg", 0x10b, 0o644),
         ("tty", 0x500, 0o666),
-        ("console", 0x501, 0o620),
+        ("console", 0x501, 0o600),
         ("ptmx", 0x502, 0o666),
         ("ttyS0", 0x440, 0o660),
         ("tty0", 0x400, 0o620),

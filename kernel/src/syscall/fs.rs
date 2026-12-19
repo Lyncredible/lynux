@@ -452,6 +452,20 @@ pub fn sys_close(fd: i32) -> KResult<u64> {
 }
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
+    const CLOSE_RANGE_UNSHARE: u32 = 2;
+    const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+        return Err(EINVAL);
+    }
+    // CLOSE_RANGE_UNSHARE: work on a private copy of a shared table.
+    if flags & CLOSE_RANGE_UNSHARE != 0 {
+        let me = current();
+        let mut i = me.inner.lock();
+        if Arc::strong_count(&i.files) > 1 {
+            let copy = i.files.lock().clone();
+            i.files = Arc::new(crate::sync::SpinLock::new(copy));
+        }
+    }
     let files = current().files();
     let mut t = files.lock();
     let last = (last as usize).min(t.fds.len().saturating_sub(1));
@@ -636,12 +650,13 @@ pub fn file_rw(
 }
 
 pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
+    // A negative offset is refused before the fd is looked at (Linux 7.0).
+    if off < 0 {
+        return Err(EINVAL);
+    }
     let f = file(fd)?;
     if f.node.is_stream() && !f.node.pread_ok() {
         return Err(ESPIPE);
-    }
-    if off < 0 {
-        return Err(EINVAL);
     }
     let r = do_read(&f, buf, len, Some(off));
     rw_acct(false, &r);
@@ -650,12 +665,13 @@ pub fn sys_pread(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
 }
 
 pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
+    // A negative offset is refused before the fd is looked at (Linux 7.0).
+    if off < 0 {
+        return Err(EINVAL);
+    }
     let f = file(fd)?;
     if (f.node.is_stream() && !f.node.pread_ok()) || f.node.no_pwrite() {
         return Err(ESPIPE);
-    }
-    if off < 0 {
-        return Err(EINVAL);
     }
     // O_APPEND wins over the offset (Linux pwrite).
     let off = if f.flags() & O_APPEND != 0 {
@@ -836,7 +852,17 @@ pub fn sys_fstat(fd: i32, buf: u64) -> KResult<u64> {
     Ok(0)
 }
 
+/// Flags Linux's vfs_statx takes: AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT,
+/// AT_EMPTY_PATH and AT_STATX_SYNC_TYPE. Checked before the path.
+fn stat_flags(flags: u32) -> KResult<()> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
+    stat_flags(flags)?;
     let n = lookup_flags(dirfd, p, flags)?;
     uaccess::write_bytes(buf, &stat_bytes(&n.stat()))?;
     Ok(0)
@@ -851,6 +877,11 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const STATX_ATTR_GENERIC: u64 = 0x30_3000;
 
 pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult<u64> {
+    // STATX__RESERVED, both sync types at once, then the flags.
+    if mask & 0x8000_0000 != 0 || flags & 0x6000 == 0x6000 {
+        return Err(EINVAL);
+    }
+    stat_flags(flags)?;
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
     let path = match &via {
         Via::Entry(r) => r.path.clone(),
@@ -1089,6 +1120,14 @@ pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
 }
 
 pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
+    // Linux may_mknod, before the path: a directory is EPERM, an unknown
+    // type EINVAL.
+    let mode = mode & 0xffff; // umode_t
+    match mode & S_IFMT {
+        0 | 0o100000 | 0o020000 | 0o060000 | 0o010000 | 0o140000 => {}
+        0o040000 => return Err(EPERM),
+        _ => return Err(EINVAL),
+    }
     let s = user_path(p)?;
     let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     let umask = current().fs().lock().umask;
@@ -1114,6 +1153,9 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
 }
 
 pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
+    if flags & !AT_REMOVEDIR != 0 {
+        return Err(EINVAL);
+    }
     let s = user_path(p)?;
     let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     if name == "." {
@@ -1144,7 +1186,17 @@ fn entry_path(dir: &str, name: &str) -> String {
     }
 }
 
+const RENAME_NOREPLACE: u32 = 1;
+const RENAME_EXCHANGE: u32 = 2;
+const RENAME_WHITEOUT: u32 = 4;
+
 pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64> {
+    // Flags are checked before either path, as Linux.
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0
+        || flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 && flags & RENAME_EXCHANGE != 0
+    {
+        return Err(EINVAL);
+    }
     let (os, ns) = (user_path(op)?, user_path(np)?);
     let (odir, opath, oname) = lookup_parent_at(od, &os)?;
     let (ndir, npath, nname) = lookup_parent_at(nd, &ns)?;
@@ -1203,10 +1255,19 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
             unlinked(&t, 1);
         }
     }
+    // RENAME_WHITEOUT leaves a whiteout (a 0:0 character device) behind.
+    if flags & RENAME_WHITEOUT != 0 {
+        let w = odir.create(&oname, Kind::CharDev, 0, 0)?;
+        perm::init_owner(&*odir, &*w);
+        crate::inotify::dir_event(&*odir, &oname, Some(&*w), crate::inotify::IN_CREATE, 0);
+    }
     Ok(0)
 }
 
 pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64> {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
     let (target, via) = lookup_flags_path(
         od,
         op,
@@ -1255,6 +1316,11 @@ pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> KResult<u64> {
 }
 
 pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
+    // bufsiz is an int, checked before the path.
+    if size as i32 <= 0 {
+        return Err(EINVAL);
+    }
+    let size = size as i32 as u64;
     let s = user_path(p)?;
     let n = if s.is_empty() {
         file(dirfd)?.node.clone()
@@ -1337,6 +1403,9 @@ fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
 }
 
 pub fn sys_fchownat(dirfd: i32, p: u64, uid: u32, gid: u32, flags: u32) -> KResult<u64> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL);
+    }
     let (n, r) = lookup_flags_path(dirfd, p, flags)?;
     deny_ro_via(&n, &r)?;
     chown(&*n, uid, gid)?;
@@ -1448,19 +1517,9 @@ pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
     Ok(0)
 }
 
-/// A utimensat time and whether it is explicit (not UTIME_NOW/OMIT).
-fn timespec_at(p: u64) -> KResult<(Option<Timespec>, bool)> {
-    let sec: i64 = uaccess::read(p)?;
-    let nsec: i64 = uaccess::read(p + 8)?;
-    Ok(match nsec {
-        0x3fff_ffff => (Some(Timespec::now()), false), // UTIME_NOW
-        0x3fff_fffe => (None, false),                  // UTIME_OMIT
-        _ => (Some(Timespec { sec, nsec }), true),
-    })
-}
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
 
-/// Setting explicit times needs ownership (EPERM); setting them to now
-/// also works with write permission (EACCES otherwise).
 fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
     match perm::owner(n) {
         Ok(()) => Ok(()),
@@ -1469,49 +1528,82 @@ fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
     }
 }
 
-pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
-    let (n, r) = if p == 0 {
+/// Linux do_utimes: a null path with a real dirfd works on that fd; then
+/// vfs_utimes checks the nanoseconds. `times` is [(sec, nsec); 2].
+fn do_utimes(dirfd: i32, p: u64, times: Option<[(i64, i64); 2]>, flags: u32) -> KResult<u64> {
+    let (n, r) = if p == 0 && dirfd != AT_FDCWD {
+        if flags != 0 {
+            return Err(EINVAL);
+        }
         let f = file(dirfd)?;
         (f.node.clone(), Via::Fd(f))
     } else {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
         lookup_flags_path(dirfd, p, flags)?
     };
-    deny_ro_via(&n, &r)?;
-    let (a, m) = if times == 0 {
-        (Some(Timespec::now()), Some(Timespec::now()))
-    } else {
-        let ((a, ea), (m, em)) = (timespec_at(times)?, timespec_at(times + 16)?);
-        if a.is_none() && m.is_none() {
-            return Ok(0);
+    let valid = |ns: i64| ns == UTIME_NOW || ns == UTIME_OMIT || (0..=999_999_999).contains(&ns);
+    let mut times = times;
+    if let Some([(_, an), (_, mn)]) = times {
+        if !valid(an) || !valid(mn) {
+            return Err(EINVAL);
         }
-        may_set_times(&*n, ea || em)?;
-        (a, m)
-    };
-    if times == 0 {
-        may_set_times(&*n, false)?;
+        if an == UTIME_NOW && mn == UTIME_NOW {
+            times = None;
+        }
     }
+    deny_ro_via(&n, &r)?;
+    let now = Timespec::now();
+    let (a, m) = match times {
+        None => {
+            may_set_times(&*n, false)?;
+            (Some(now), Some(now))
+        }
+        Some([(asec, ans), (msec, mns)]) => {
+            let conv = |sec: i64, nsec: i64| match nsec {
+                UTIME_NOW => Some(now),
+                UTIME_OMIT => None,
+                _ => Some(Timespec { sec, nsec }),
+            };
+            let explicit = |ns: i64| ns != UTIME_NOW && ns != UTIME_OMIT;
+            may_set_times(&*n, explicit(ans) || explicit(mns))?;
+            (conv(asec, ans), conv(msec, mns))
+        }
+    };
     n.set_times(a, m)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
-pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
-    let n = lookup_flags(dirfd, p, 0)?;
-    may_set_times(&*n, times != 0)?;
-    if times == 0 {
-        n.set_times(Some(Timespec::now()), Some(Timespec::now()))?;
+pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
+    // Linux copies the times first; two UTIME_OMITs do nothing at all, not
+    // even the lookup.
+    let t = if times == 0 {
+        None
     } else {
-        let a = Timespec {
-            sec: uaccess::read(times)?,
-            nsec: uaccess::read::<i64>(times + 8)? * 1000,
-        };
-        let m = Timespec {
-            sec: uaccess::read(times + 16)?,
-            nsec: uaccess::read::<i64>(times + 24)? * 1000,
-        };
-        n.set_times(Some(a), Some(m))?;
-    }
-    Ok(0)
+        let [as_, an, ms, mn]: [i64; 4] = uaccess::read(times)?;
+        if an == UTIME_OMIT && mn == UTIME_OMIT {
+            return Ok(0);
+        }
+        Some([(as_, an), (ms, mn)])
+    };
+    do_utimes(dirfd, p, t, flags)
+}
+
+/// utimes and futimesat: timevals, checked before the path.
+pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
+    let t = if times == 0 {
+        None
+    } else {
+        let [as_, au, ms, mu]: [i64; 4] = uaccess::read(times)?;
+        let ok = |u: i64| (0..1_000_000).contains(&u);
+        if !ok(au) || !ok(mu) {
+            return Err(EINVAL);
+        }
+        Some([(as_, au * 1000), (ms, mu * 1000)])
+    };
+    do_utimes(dirfd, p, t, 0)
 }
 
 pub fn sys_utime(p: u64, times: u64) -> KResult<u64> {
@@ -1538,6 +1630,10 @@ pub fn sys_dup(fd: i32) -> KResult<u64> {
 }
 
 pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> KResult<u64> {
+    // dup3: flags, then old == new, before the descriptor (Linux ksys_dup3).
+    if !dup2 && (flags & !O_CLOEXEC != 0 || old == new) {
+        return Err(EINVAL);
+    }
     let f = file(old)?;
     if old == new {
         return if dup2 { Ok(new as u64) } else { Err(EINVAL) };
@@ -1703,8 +1799,12 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KResult<u64> {
 }
 
 pub fn sys_flock(fd: i32, op: i32) -> KResult<u64> {
-    // The operation is checked before the descriptor.
-    if !matches!(op & !4, 1 | 2 | 8) && op & 32 == 0 {
+    // LOCK_MAND requests are ignored (Linux removed them); the operation
+    // is checked before the descriptor.
+    if op & 32 != 0 {
+        return Ok(0);
+    }
+    if !matches!(op & !4, 1 | 2 | 8) {
         return Err(EINVAL);
     }
     let f = file(fd)?;
@@ -2075,9 +2175,7 @@ fn epoll_of(f: &Arc<File>) -> KResult<Arc<crate::epoll::Epoll>> {
 }
 
 pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> KResult<u64> {
-    let ef = file(epfd)?;
-    let tf = file(fd)?;
-    let ep = epoll_of(&ef)?;
+    // Linux copies the event before looking at either descriptor.
     let (events, data) = if op == crate::epoll::CTL_DEL {
         (0, 0)
     } else {
@@ -2085,6 +2183,12 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> KResult<u64> {
         let d: u64 = uaccess::read(ev + 4)?;
         (crate::epoll::valid_events(e), d)
     };
+    let ef = file(epfd)?;
+    let tf = file(fd)?;
+    if Arc::ptr_eq(&ef, &tf) {
+        return Err(EINVAL);
+    }
+    let ep = epoll_of(&ef)?;
     ep.ctl(op, fd, &tf, events, data)?;
     Ok(0)
 }
@@ -2095,11 +2199,24 @@ fn epoll_wait_common(
     max: i32,
     timeout: Option<u64>,
     sigmask: u64,
+    sigsetsize: u64,
 ) -> KResult<u64> {
+    // Linux's order: the signal mask, the descriptor, the count, the
+    // buffer, then the type.
+    if sigmask != 0 {
+        if sigsetsize != 8 {
+            return Err(EINVAL);
+        }
+        uaccess::read::<u64>(sigmask)?;
+    }
+    let f = file(epfd)?;
     if max <= 0 || max > (i32::MAX / 12) {
         return Err(EINVAL);
     }
-    let ep = epoll_of(&file(epfd)?)?;
+    if !uaccess::access_ok(evs, max as u64 * 12) {
+        return Err(EFAULT);
+    }
+    let ep = epoll_of(&f)?;
     let v = with_sigmask(sigmask, || ep.wait(max as usize, timeout))?;
     for (k, h) in v.iter().enumerate() {
         let p = evs + k as u64 * 12;
@@ -2120,12 +2237,20 @@ pub fn sys_epoll_pwait(
     max: i32,
     timeout_ms: i32,
     sigmask: u64,
+    sigsetsize: u64,
 ) -> KResult<u64> {
     let t = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1_000_000);
-    epoll_wait_common(epfd, evs, max, t, sigmask)
+    epoll_wait_common(epfd, evs, max, t, sigmask, sigsetsize)
 }
 
-pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tsp: u64, sigmask: u64) -> KResult<u64> {
+pub fn sys_epoll_pwait2(
+    epfd: i32,
+    evs: u64,
+    max: i32,
+    tsp: u64,
+    sigmask: u64,
+    sigsetsize: u64,
+) -> KResult<u64> {
     let t = if tsp == 0 {
         None
     } else {
@@ -2136,7 +2261,7 @@ pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tsp: u64, sigmask: u64) -
         }
         Some(s as u64 * 1_000_000_000 + ns as u64)
     };
-    epoll_wait_common(epfd, evs, max, t, sigmask)
+    epoll_wait_common(epfd, evs, max, t, sigmask, sigsetsize)
 }
 
 pub fn sys_inotify_init1(flags: u32) -> KResult<u64> {
@@ -2166,6 +2291,28 @@ fn inotify_of(fd: i32) -> KResult<Arc<crate::inotify::Inotify>> {
 }
 
 pub fn sys_inotify_add_watch(fd: i32, p: u64, mask: u32) -> KResult<u64> {
+    use crate::inotify::*;
+    // Linux's ALL_INOTIFY_BITS (IN_UNMOUNT is 0x2000); the mask is checked
+    // before the descriptor.
+    const ALL: u32 = IN_ALL_EVENTS
+        | 0x2000
+        | IN_Q_OVERFLOW
+        | IN_IGNORED
+        | IN_ONLYDIR
+        | IN_DONT_FOLLOW
+        | IN_EXCL_UNLINK
+        | IN_MASK_ADD
+        | IN_MASK_CREATE
+        | IN_ISDIR
+        | IN_ONESHOT;
+    if mask & !ALL != 0 || mask & ALL == 0 {
+        return Err(EINVAL);
+    }
+    let f = file(fd)?;
+    if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
+        return Err(EINVAL);
+    }
+    drop(f);
     let ino = inotify_of(fd)?;
     let s = user_path(p)?;
     let follow = mask & crate::inotify::IN_DONT_FOLLOW == 0;
@@ -2390,14 +2537,48 @@ pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     r
 }
 
+/// Whether lseek works on the node (Linux FMODE_LSEEK). A node-level seek
+/// hook is asked with an invalid whence, which none of them acts on.
+fn lseekable(n: &Arc<dyn Node>) -> bool {
+    match n.seek(0, u32::MAX) {
+        None => !n.is_stream(),
+        Some(Err(ESPIPE)) => false,
+        Some(_) => true,
+    }
+}
+
 fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
-    let fi = file(inp)?;
-    let fo = file(out)?;
-    let mut off = if offp != 0 {
-        Some(uaccess::read::<i64>(offp)? as u64)
+    // Checks in Linux's order (sendfile64, do_sendfile, rw_verify_area).
+    let off = if offp != 0 {
+        Some(uaccess::read::<i64>(offp)?)
     } else {
         None
     };
+    let fi = file(inp)?;
+    if !fi.readable() {
+        return Err(EBADF);
+    }
+    if off.is_some() && fi.node.is_stream() && !fi.node.pread_ok() {
+        return Err(ESPIPE);
+    }
+    let pos = off.unwrap_or_else(|| *fi.pos.lock() as i64);
+    if (count as i64) < 0 || pos < 0 || pos.checked_add(count as i64).is_none() {
+        return Err(EINVAL);
+    }
+    let fo = file(out)?;
+    if !fo.writable() {
+        return Err(EBADF);
+    }
+    if fo.flags() & O_APPEND != 0 {
+        return Err(EINVAL);
+    }
+    // Into anything but a pipe Linux splices through an internal pipe,
+    // which needs a seekable input (splice_direct_to_actor), even for 0
+    // bytes: a tty or socket input is EINVAL.
+    if fo.node.kind() != Kind::Fifo && !lseekable(&fi.node) {
+        return Err(EINVAL);
+    }
+    let mut off = off.map(|o| o as u64);
     let mut total = 0u64;
     let mut buf = vec![0u8; CHUNK];
     while total < count {
@@ -2564,9 +2745,8 @@ pub fn sys_ppoll(ufds: u64, nfds: u64, tsp: u64, sigmask: u64) -> KResult<u64> {
 }
 
 pub fn sys_select(nfds: i32, r: u64, w: u64, e: u64, tv: u64, is_ts: bool) -> KResult<u64> {
-    if !(0..=4096).contains(&nfds) {
-        return Err(EINVAL);
-    }
+    // Linux reads the timeout first, refuses a negative count, and
+    // silently limits a large one to the size of the fd table.
     let deadline = if tv == 0 {
         None
     } else {
@@ -2581,10 +2761,25 @@ pub fn sys_select(nfds: i32, r: u64, w: u64, e: u64, tv: u64, is_ts: bool) -> KR
             timeout_deadline(sec.saturating_add(sub / 1_000_000), sub % 1_000_000 * 1000)?
         })
     };
+    if nfds < 0 {
+        return Err(EINVAL);
+    }
+    let nfds = nfds.min(fd_table_size());
     let r = select_wait(nfds, r, w, e, deadline);
     match deadline {
         Some(d) => timeout_left(tv, d, !is_ts, r),
         None => r,
+    }
+}
+
+/// The size of the caller's fd table as Linux counts it (fdt->max_fds,
+/// shown as FDSize in /proc/PID/status): 64, or a power of two times 128.
+pub fn fd_table_size() -> i32 {
+    let n = current().files().lock().fds.len();
+    if n <= 64 {
+        64
+    } else {
+        (n.div_ceil(128).next_power_of_two() * 128) as i32
     }
 }
 
@@ -2690,10 +2885,11 @@ pub fn sys_readahead(fd: i32) -> KResult<u64> {
 
 /// sync_file_range: data is written through, so only the checks remain.
 pub fn sys_sync_file_range(fd: i32, off: i64, n: i64, flags: u32) -> KResult<u64> {
+    // The descriptor comes first in Linux.
+    let f = io_file(fd)?;
     if flags & !7 != 0 || off < 0 || n < 0 || off.checked_add(n).is_none() {
         return Err(EINVAL);
     }
-    let f = io_file(fd)?;
     if !matches!(
         f.node.kind(),
         Kind::File | Kind::Dir | Kind::BlockDev | Kind::Symlink
@@ -2786,16 +2982,38 @@ pub fn sys_file_setattr(
 }
 
 /// preadv2: offset -1 reads at (and advances) the file position.
+/// preadv(2): unlike preadv2, -1 is no "current position".
+pub fn sys_preadv(fd: i32, iov: u64, cnt: u64, off: i64) -> KResult<u64> {
+    if off < 0 {
+        return Err(EINVAL);
+    }
+    sys_preadv2(fd, iov, cnt, off, 0)
+}
+
+/// pwritev(2): unlike pwritev2, -1 is no "current position".
+pub fn sys_pwritev(fd: i32, iov: u64, cnt: u64, off: i64) -> KResult<u64> {
+    if off < 0 {
+        return Err(EINVAL);
+    }
+    sys_pwritev2(fd, iov, cnt, off, 0)
+}
+
+/// preadv2. Linux's order: the offset, the descriptor, pread support, the
+/// iovecs, then the RWF flags.
 pub fn sys_preadv2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
-    rwf_check(flags)?;
     if off < -1 {
         return Err(EINVAL);
     }
-    if off >= 0 {
-        let f = file(fd)?;
-        if f.node.is_stream() && !f.node.pread_ok() {
-            return Err(ESPIPE);
+    let f = file(fd)?;
+    if off >= 0 && f.node.is_stream() && !f.node.pread_ok() {
+        return Err(ESPIPE);
+    }
+    if flags != 0 {
+        if !f.readable() {
+            return Err(EBADF);
         }
+        iovecs(iov, cnt)?;
+        rwf_check(flags)?;
     }
     sys_readv(fd, iov, cnt, if off == -1 { None } else { Some(off) })
 }
@@ -2804,18 +3022,19 @@ pub fn sys_preadv2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult
 /// position despite O_APPEND; with offset -1 the position then follows
 /// the data, else it is left alone.
 pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResult<u64> {
-    rwf_check(flags)?;
     if off < -1 {
         return Err(EINVAL);
     }
     let f = file(fd)?;
-    if !f.writable() {
-        return Err(EBADF);
-    }
     let stream = f.node.is_stream() && !f.node.pread_ok();
     if off >= 0 && (stream || f.node.no_pwrite()) {
         return Err(ESPIPE);
     }
+    if !f.writable() {
+        return Err(EBADF);
+    }
+    iovecs(iov, cnt)?;
+    rwf_check(flags)?;
     // Append unless RWF_NOAPPEND: by O_APPEND (even at an explicit offset,
     // as Linux pwrite), or by RWF_APPEND.
     let o_append = f.flags() & O_APPEND != 0;

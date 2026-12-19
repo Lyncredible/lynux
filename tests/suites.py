@@ -18,6 +18,7 @@ def register(test):
     test("xattrat", "init=/tests/xattrat", ["TEST PASS xattrat"], initrd="build/rootfs-base.cpio")
     test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("timer", "init=/tests/timer", ["TEST PASS timer"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("badargs", "init=/tests/badargs", ["behavior done", "all -1: 0 differ", "all 0: 0 differ", "TEST PASS badargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("epoll", "init=/tests/epoll", ["TEST PASS epoll"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("inotify", "init=/tests/inotify", ["TEST PASS inotify"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("procfd", "init=/tests/procfd", ["TEST PASS procfd"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -39,6 +40,7 @@ def register(test):
     test("klog", "init=/tests/klog", ["TEST PASS klog"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("oom", "init=/tests/oom", ["adj ok", "memcg ok", "populate ok", "global ok", "TEST PASS oom"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("mountapi", "init=/tests/mountapi", ["fsmount ok", "setattr ok", "open_tree ok", "fspick ok", "held ok", "params ok", "detached ro ok", "pivot ro ok", "sb owner ok", "no leak ok", "TEST PASS mountapi"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("tmpfslim", "init=/tests/tmpfslim", ["mount default: 0", "default: bsize 4096 blocks half free=all 1 files half used 1", "mount nr_inodes=10: 0", "ni10: bsize 4096 blocks half free=all 1 files 10 used 1", "  create 9: ENOSPC", "created 9", "ni10 full: bsize 4096 blocks half free=all 1 files 10 used 10", "mkdir full: -1 ENOSPC", "symlink full: -1 ENOSPC", "mkdir after unlink: 0", "remount nr_inodes=5: -1 EINVAL", "remount nr_inodes=20: 0", "ni20: bsize 4096 blocks half free=all 1 files 20 used 10", "remount nr_inodes=0: 0", "ni0: bsize 4096 blocks half free=all 1 files 0 used 0", "remount nr_inodes=30: -1 EINVAL", "remount size=8k: 0", "b size 8k: bsize 4096 blocks 2 free=all 1 files 0 used 0", "w1: 4096", "w2: 4096", "w3: -1 ENOSPC", "remount size=4k: -1 EINVAL", "remount size=1m: 0", "remount mode=0700: 0", "b mode 1777", "remount uid=5: 0", "b uid 0", "remount bogus: -1 EINVAL", "mount size=0: 0", "c unlimited: bsize 4096 blocks 0 free=all 1 files half used 1", "remount c size=1m: -1 EINVAL", "remount c size=0: 0", "fspick size 1m: 0", "fspick nr_inodes 100: 0", "fspick mode: 0", "fspick uid: 0", "fspick reconfigure: 0", "a after: bsize 4096 blocks 256 free=all 1 files 100 used 1", "a mode 1777 uid 0", "fspick size 4k: 0", "fspick nr_inodes 1: 0", "fspick reconfigure 2: 0", "nr_inodes 1k: 0", "nr_inodes x: -1 EINVAL", "nr_inodes -1: -1 EINVAL", "  log: e tmpfs: Bad value for 'nr_inodes'", "  log: e tmpfs: Bad value for 'nr_inodes'", "tmpfslim done"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("devpts", "init=/tests/devpts", ["instances ok", "options ok", "ptmx ok", "reconfigure ok", "TEST PASS devpts"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("umountbusy", "init=/tests/umountbusy", ["files ok", "cwd and mappings ok", "other processes ok", "mounts ok", "TEST PASS umountbusy"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cgroup", "init=/tests/cgroup", ["membership ok", "pids ok", "limits ok", "cpu ok", "TEST PASS cgroup"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -323,6 +325,13 @@ def register(test):
         "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",
         "ABI uid 1000", "TEST PASS gnu-tools",
     ], initrd="build/rootfs-base.cpio")
+    test("sysctl", "init=/bin/sh -- /tests/sysctl.sh", [
+        "ABI boot_id stable", "ABI uuid fresh", "ABI file-nr 3 1 1 1", "ABI user-ns 1",
+        "ABI wrap 398 399 in-range", "ABI hostname rc=0 box1 box1", "ABI follow-open hi",
+        "ABI sem rc=0 250 32000 32 128 rc=0 1 2 32 128",
+        "Operation not permitted", "ABI last-pid-skip skipped", "ABI last-pid-zero not-init",
+        "TEST PASS sysctl",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
