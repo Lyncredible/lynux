@@ -1,0 +1,5 @@
+# Root may su anywhere; others authenticate with pam_unix.
+auth       sufficient pam_rootok.so
+@include common-auth
+@include common-account
+@include common-session
