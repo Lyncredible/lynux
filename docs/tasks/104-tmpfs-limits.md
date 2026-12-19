@@ -12,6 +12,11 @@
   inodes for current use" in the fs context log). mode, uid and gid
   are accepted and ignored on reconfigure. Unknown parameters in the
   data string are EINVAL.
+- [x] /proc/mounts, mountinfo and findmnt show the options as Linux's
+  shmem_show_options does: size=, nr_inodes=, mode=, uid= and gid= where
+  they differ from the defaults, then inode64 (or inode32 when asked
+  for). A remount's new size shows. Test `sys-tools` matches Linux's
+  output line for line (tests/compare-tools.sh compares it too).
 - [ ] huge, mpol, quota and noswap. inode32 and inode64 are accepted
   and ignored, since Lynux inode numbers are always 64-bit.
 

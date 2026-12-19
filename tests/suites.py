@@ -334,6 +334,13 @@ def register(test):
         "Operation not permitted", "ABI last-pid-skip skipped", "ABI last-pid-zero not-init",
         "TEST PASS sysctl",
     ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("sys-tools", "init=/bin/sh -- /tests/sys-tools.sh", [
+        "ABI findmnt tmpfs  rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
+        "ABI statf tmpfs 4096 4096 256 256", "ABI root 710 12 34",
+        "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI bind tmpfs  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
         "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",
         "ABI range-one  rc=0  39000|40010", "ABI ping  rc=0  1|0", "ABI somaxconn",

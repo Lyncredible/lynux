@@ -2811,6 +2811,7 @@ fn ns_mounts(pid: u32) -> Vec<(super::path::MountInfo, Arc<dyn Node>)> {
 fn fs_options(fstype: &str, dev: u64, root: &Arc<dyn Node>) -> String {
     match fstype {
         "devpts" => crate::pty::show_options(dev),
+        "tmpfs" => crate::fs::tmpfs::show_options(dev),
         "proc" => show_options(root),
         _ => String::new(),
     }
