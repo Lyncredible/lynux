@@ -47,6 +47,8 @@ pub(super) struct FsOpts {
     pub(super) pages: Option<u64>,
     /// tmpfs inode limit (0: unlimited).
     pub(super) inodes: Option<u64>,
+    /// tmpfs inode64 (true) or inode32 (false).
+    pub(super) inode64: Option<bool>,
     /// devpts options.
     pub(super) pts: crate::pty::Opts,
     /// proc options.
@@ -102,6 +104,8 @@ pub(super) fn fs_param(
         }
         ("tmpfs", "nr_blocks") => o.pages = Some(size(v()?).ok_or_else(bad)?),
         ("tmpfs", "nr_inodes") => o.inodes = Some(size(v()?).ok_or_else(bad)?),
+        ("tmpfs", "inode32") => o.inode64 = Some(false),
+        ("tmpfs", "inode64") => o.inode64 = Some(true),
         ("tmpfs", "huge") if val == Some("never") => {}
         ("tmpfs", "huge" | "mpol" | "quota" | "usrquota" | "grpquota") => {
             return Err(format!("{ty}: '{key}' not supported"));
@@ -158,7 +162,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             // tmpfs: new size and inode limits from the data string.
             if crate::fs::tmpfs::is_tmpfs(&t.node) {
                 let o = data_opts("tmpfs", data)?;
-                crate::fs::tmpfs::reconfigure(info.dev, o.pages, o.inodes).map_err(|_| EINVAL)?;
+                crate::fs::tmpfs::reconfigure(info.dev, o.pages, o.inodes, o.inode64)
+                    .map_err(|_| EINVAL)?;
             }
             if let Some(fs) = ext2::fs_of(&t.node) {
                 fs.remount(ro)?;
@@ -277,8 +282,14 @@ pub(super) fn new_fs(
             let half = crate::fs::tmpfs::default_limit();
             crate::fs::tmpfs::set_limits(
                 &r,
-                opts.pages.unwrap_or(half),
-                opts.inodes.unwrap_or(half),
+                crate::fs::tmpfs::SbOpts {
+                    pages: opts.pages.unwrap_or(half),
+                    inodes: opts.inodes.unwrap_or(half),
+                    mode: opts.mode.unwrap_or(0o1777),
+                    uid: opts.uid.unwrap_or(u),
+                    gid: opts.gid.unwrap_or(g),
+                    inode64: opts.inode64.unwrap_or(true),
+                },
             );
             // Superblock owned by the mounter's user namespace.
             let root: Arc<dyn Node> = r.clone();
