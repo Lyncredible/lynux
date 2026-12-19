@@ -254,11 +254,11 @@ def register(test):
          initrd="build/rootfs-base.cpio", timeout=120, live=True)
     test("tty", "init=/tests/tty", ["TEST PASS tty"], initrd="build/rootfs-base.cpio",
          script=[("ready-vtime", "ab"), ("ready-queued", "xy")])
-    test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@lynux", "tty-2", "AUDIT-RC-0", "FPATH-INTACT"],
+    test("zsh-interactive", "init=/bin/zsh -- -i", ["hi 42", "root@(none)", "tty-2", "AUDIT-RC-0", "FPATH-INTACT"],
          initrd="build/rootfs-base.cpio", script=[
              ("# ", "echo hi $((6*7))\r"),
              ("hi 42", "print -P '%n@%m'\r"),
-             ("root@lynux", "stty -a | grep -q icanon && tty && echo tty-$((1+1))\r"),
+             ("root@(none)", "stty -a | grep -q icanon && tty && echo tty-$((1+1))\r"),
              ("tty-2", "sleep 10\r"),
              ("sleep 10", "\x03"),
              # The completion stack: group-writable system directories make

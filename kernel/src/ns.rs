@@ -241,7 +241,8 @@ pub fn init() -> Namespaces {
                 uts: Arc::new(Uts {
                     id: INIT_UTS_ID,
                     owner: userns::init(),
-                    names: SpinLock::new((b"lynux".to_vec(), b"(none)".to_vec())),
+                    // Linux's CONFIG_DEFAULT_HOSTNAME: "(none)" until init sets one.
+                    names: SpinLock::new((b"(none)".to_vec(), b"(none)".to_vec())),
                 }),
                 mnt: path::init_mnt(),
                 ipc: Arc::new(Ipc {
