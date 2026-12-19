@@ -1,5 +1,8 @@
 //! /proc: process and system information.
 use super::*;
+
+mod net_sysctl;
+mod net_table;
 use crate::task::{self, Process};
 use alloc::boxed::Box;
 use alloc::format;
@@ -3921,12 +3924,14 @@ fn sys_dir() -> Arc<dyn Node> {
             alloc::vec![
                 ("fs".to_string(), Kind::Dir),
                 ("kernel".to_string(), Kind::Dir),
+                ("net".to_string(), Kind::Dir),
                 ("user".to_string(), Kind::Dir),
                 ("vm".to_string(), Kind::Dir)
             ]
         }),
         get: Box::new(|name| match name {
             "user" => Ok(generic_dir("user".into(), 0x0100_ff00)),
+            "net" => Ok(net_sysctl::dir(String::new())),
             "vm" => Ok(Arc::new(Dir {
                 order: DirOrder::Name,
                 ino: 200,

@@ -143,6 +143,10 @@ pub struct NetNs {
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
     pub stats: alloc::sync::Arc<Stats>,
+    /// Its /proc/sys/net values that differ from the defaults, by path
+    /// (fs::procfs's net table); every namespace starts at the defaults.
+    pub sysctl:
+        SpinLock<alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -189,6 +193,76 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
 }
 
 impl NetNs {
+    /// The integers of a /proc/sys/net entry (its default when unset).
+    pub fn sysctl_ints<const N: usize>(&self, path: &str, def: [i64; N]) -> [i64; N] {
+        let mut v = def;
+        if let Some(s) = self.sysctl.lock().get(path) {
+            for (i, x) in s.split_whitespace().take(N).enumerate() {
+                v[i] = x.parse().unwrap_or(v[i]);
+            }
+        }
+        v
+    }
+
+    /// Ports below this need CAP_NET_BIND_SERVICE over the namespace's
+    /// owner (net.ipv4.ip_unprivileged_port_start).
+    pub fn prot_sock(&self) -> u16 {
+        self.sysctl_ints("ipv4/ip_unprivileged_port_start", [1024])[0] as u16
+    }
+
+    /// EACCES binding `port` without CAP_NET_BIND_SERVICE where Linux
+    /// requires it (inet_port_requires_bind_service).
+    pub fn check_bind_port(&self, port: u16) -> crate::errno::KResult<()> {
+        if port != 0
+            && port < self.prot_sock()
+            && !crate::task::cred::ns_capable(&self.owner, crate::task::cred::CAP_NET_BIND_SERVICE)
+        {
+            return Err(crate::errno::EACCES);
+        }
+        Ok(())
+    }
+
+    /// The next local port to try, in net.ipv4.ip_local_port_range
+    /// (Linux 32768 to 60999), from a random start.
+    pub fn local_port(&self) -> u16 {
+        let [lo, hi] = self.sysctl_ints("ipv4/ip_local_port_range", [32768, 60999]);
+        let (lo, hi) = (lo as u32, hi.max(lo) as u32);
+        let span = hi - lo + 1;
+        if NEXT_PORT.load(Ordering::Relaxed) == 0 {
+            let mut b = [0u8; 2];
+            crate::dev::fill_random(&mut b);
+            let _ = NEXT_PORT.compare_exchange(
+                0,
+                u16::from_le_bytes(b) | 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        let n = NEXT_PORT.fetch_add(1, Ordering::Relaxed) as u32;
+        (lo + n % span) as u16
+    }
+
+    /// The most connections a listener queues (net.core.somaxconn).
+    pub fn somaxconn(&self) -> usize {
+        self.sysctl_ints("core/somaxconn", [4096])[0].max(0) as usize
+    }
+
+    /// Whether the caller may make ICMP echo sockets: its effective or a
+    /// supplementary group in net.ipv4.ping_group_range (Linux
+    /// ping_init_sock); the default 1 0 admits nobody.
+    pub fn ping_allowed(&self) -> bool {
+        let [lo, hi] = self.sysctl_ints("ipv4/ping_group_range", [1, 0]);
+        let (cred, _) = crate::task::cred::current_cred();
+        let ok = |g: u32| (lo..=hi).contains(&(g as i64));
+        ok(cred.egid)
+            || crate::task::current()
+                .process
+                .groups
+                .lock()
+                .iter()
+                .any(|&g| ok(g))
+    }
+
     /// The counters of link `l`.
     pub fn link_stats(&self, l: &Link) -> &LinkStats {
         &self.stats.link[(l.flags & IFF_LOOPBACK == 0) as usize]
@@ -210,6 +284,7 @@ impl NetNs {
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
             inet: SpinLock::new(Vec::new()),
+            sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
         n.sync_addrs();
         let old: Vec<_> = {

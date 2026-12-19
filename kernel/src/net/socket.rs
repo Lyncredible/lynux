@@ -1,5 +1,5 @@
 //! BSD socket objects: AF_INET/AF_INET6 TCP/UDP over smoltcp.
-use super::{NET_WQ, NetNs, Stack, ephemeral_port};
+use super::{NET_WQ, NetNs, Stack};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -301,7 +301,7 @@ fn reserve(
     };
     if port == 0 {
         c.port = (0..16384)
-            .map(|_| ephemeral_port())
+            .map(|_| ns.local_port())
             .find(|&p| {
                 !clashes(
                     &t,
@@ -1237,6 +1237,7 @@ impl SocketOps for InetSocket {
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
+        self.ns.check_bind_port(port)?;
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         if st.port != 0 {
@@ -1363,7 +1364,8 @@ impl SocketOps for InetSocket {
         if !st.listening {
             claim_listen(&self.ns, self.ino)?;
         }
-        let max = backlog.min(128);
+        // Linux clamps the backlog to net.core.somaxconn.
+        let max = backlog.min(self.ns.somaxconn());
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
