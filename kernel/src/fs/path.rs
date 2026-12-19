@@ -1087,23 +1087,6 @@ pub fn root_path() -> String {
     crate::task::current().fs().lock().root_path.clone()
 }
 
-/// The mounts (and namespace root entry) visible from the caller's root,
-/// with targets relative to it, as Linux /proc/<pid>/mounts.
-pub fn visible_mounts(ns: &MntNs, root_path: &str) -> Vec<MountInfo> {
-    let mut v = Vec::new();
-    if root_path == "/" {
-        v.push(ns.root_info());
-    }
-    for m in ns.mounts.lock().iter() {
-        if let Some(t) = beneath(&m.info.target, root_path) {
-            let mut i = m.info.clone();
-            i.target = t;
-            v.push(i);
-        }
-    }
-    v
-}
-
 /// The topmost mount stacked on `n` (umount's LOOKUP_MOUNTPOINT).
 pub fn topmost(n: Arc<dyn Node>) -> Arc<dyn Node> {
     let mut n = n;

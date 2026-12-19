@@ -16,7 +16,7 @@ for d in fs fs/epoll fs/fanotify fs/inotify fs/quota fs/verity kernel kernel/key
     echo "ABI ls $d $l"
 done
 # Values sized from RAM, ids and versions differ between machines.
-skip=' fs/file-max fs/file-nr fs/inode-nr fs/inode-state fs/dentry-state fs/epoll/max_user_watches fs/inotify/max_user_watches fs/fanotify/max_user_marks kernel/threads-max kernel/ns_last_pid kernel/osrelease kernel/version kernel/hostname kernel/bootloader_type kernel/perf_event_paranoid kernel/random/boot_id kernel/random/uuid kernel/pty/nr kernel/tainted '
+skip=' fs/file-max fs/file-nr fs/inode-nr fs/inode-state fs/dentry-state fs/epoll/max_user_watches fs/inotify/max_user_watches fs/fanotify/max_user_marks kernel/threads-max kernel/ns_last_pid kernel/osrelease kernel/version kernel/bootloader_type kernel/perf_event_paranoid kernel/random/boot_id kernel/random/uuid kernel/pty/nr kernel/tainted '
 for f in fs/* fs/*/* kernel/* kernel/*/* user/*; do
     [ -f "$f" ] || continue
     case "$f" in fs/binfmt_misc/* | fs/fuse/* | fs/mqueue/* | user/max_*) continue ;; esac
