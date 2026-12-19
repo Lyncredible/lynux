@@ -534,7 +534,36 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
 });
 static TASKS: SpinLock<BTreeMap<u32, Weak<Task>>> = SpinLock::new(BTreeMap::new());
 static PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
-static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+/// The next id to try, and whether ids have wrapped past pid_max (after
+/// which a candidate may still be in use).
+static NEXT_TID: SpinLock<(u32, bool)> = SpinLock::new((1, false));
+
+/// kernel.pid_max: ids are handed out up to it, then again from 300
+/// (RESERVED_PIDS), skipping those in use, as Linux's alloc_pid. Linux's
+/// default is 32768 (or 1024 per possible CPU, if more).
+pub static PID_MAX: AtomicU32 = AtomicU32::new(32768);
+
+/// kernel.threads-max: Linux's default is a thread per 32 pages of RAM.
+pub static THREADS_MAX: AtomicU32 = AtomicU32::new(0);
+
+/// kernel.threads-max, defaulting to a thread per 32 pages (Linux
+/// set_max_threads: RAM / (8 * THREAD_SIZE), at least 20).
+pub fn threads_max() -> u32 {
+    match THREADS_MAX.load(Ordering::Relaxed) {
+        0 => ((crate::mm::frame::stats().1 / 32) as u32).clamp(20, 0x3fff_ffff),
+        n => n,
+    }
+}
+
+/// An id still names a task, a zombie, a process group or a session.
+fn id_in_use(n: u32) -> bool {
+    if TASKS.lock().contains_key(&n) || PROCS.lock().contains_key(&n) {
+        return true;
+    }
+    all_processes()
+        .iter()
+        .any(|p| p.pgid() == n || p.sid() == n)
+}
 
 /// This CPU's preemption request.
 pub fn need_resched() -> bool {
@@ -563,8 +592,33 @@ pub fn has_current() -> bool {
     !crate::smp::this_cpu().current.get().is_null()
 }
 
+/// kernel.ns_last_pid: the last id handed out.
+pub fn last_tid() -> u32 {
+    NEXT_TID.lock().0.saturating_sub(1)
+}
+
+/// Writing kernel.ns_last_pid: the next id handed out is `last` + 1.
+pub fn set_last_tid(last: u32) {
+    NEXT_TID.lock().0 = last + 1;
+}
+
 pub fn alloc_tid() -> u32 {
-    NEXT_TID.fetch_add(1, Ordering::Relaxed)
+    let mut next = NEXT_TID.lock();
+    let max = PID_MAX.load(Ordering::Relaxed).max(301);
+    for _ in 0..max {
+        if next.0 >= max {
+            *next = (300, true);
+        }
+        let n = next.0;
+        next.0 += 1;
+        if !next.1 || !id_in_use(n) {
+            return n;
+        }
+    }
+    // Every id below pid_max is taken: go past it rather than fail.
+    let n = next.0.max(max);
+    next.0 = n + 1;
+    n
 }
 
 pub fn find_task(tid: u32) -> Option<Arc<Task>> {

@@ -222,10 +222,23 @@ pub fn init_owner(dir: &dyn Node, n: &dyn Node) {
     }
 }
 
+/// fs.protected_fifos, protected_hardlinks, protected_regular and
+/// protected_symlinks (in that order), as distributions set them. The
+/// fifo and regular ones are kept but not enforced yet.
+pub static PROTECTED: [core::sync::atomic::AtomicU64; 4] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(1),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(1),
+];
+
 /// protected_symlinks (Linux may_follow_link): a symlink in a sticky,
 /// world-writable directory is followed only by its owner, or if the
 /// directory's owner owns it. No capability overrides this.
 pub fn may_follow(dir: &dyn Node, link: &dyn Node) -> KResult<()> {
+    if PROTECTED[3].load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
     let l = link.stat();
     if l.uid == fs_ids().0 {
         return Ok(());
@@ -242,6 +255,9 @@ pub fn may_follow(dir: &dyn Node, link: &dyn Node) -> KResult<()> {
 /// may link a file unless it is a safe source: a regular file without
 /// setuid or setgid+group-exec that the caller can read and write. EPERM.
 pub fn may_link(n: &dyn Node) -> KResult<()> {
+    if PROTECTED[1].load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
     let s = n.stat();
     let safe = n.kind() == Kind::File
         && s.mode & S_ISUID == 0

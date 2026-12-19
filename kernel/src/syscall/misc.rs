@@ -195,7 +195,10 @@ pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
             }
             // RLIMIT_NOFILE past fs.nr_open, or a raised hard limit
             // without CAP_SYS_RESOURCE: EPERM.
-            if res == 7 && h > 1 << 20 || h > cur.1 && !cred::capable(CAP_SYS_RESOURCE) {
+            if res == 7
+                && h > crate::fs::procfs::NR_OPEN.load(core::sync::atomic::Ordering::Relaxed)
+                || h > cur.1 && !cred::capable(CAP_SYS_RESOURCE)
+            {
                 return Err(EPERM);
             }
             rl[res as usize] = (s, h);

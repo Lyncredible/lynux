@@ -157,6 +157,67 @@ fn perf_ctl(ino: u64, f: fn(Option<i64>) -> KResult<i64>) -> Arc<dyn Node> {
     })
 }
 
+/// perf_ctl for a closure (one that captures).
+fn perf_ctl_dyn(
+    ino: u64,
+    f: impl Fn(Option<i64>) -> KResult<i64> + Send + Sync + 'static,
+) -> Arc<dyn Node> {
+    let f = alloc::sync::Arc::new(f);
+    let g = f.clone();
+    Arc::new(CtlFile {
+        ino,
+        mode: 0o644,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || Ok(format!("{}\n", f(None).unwrap_or(0)).into_bytes())),
+        put: Box::new(move |_, b| {
+            let s = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+            let v: i64 = s.trim().parse().map_err(|_| EINVAL)?;
+            g(Some(v))?;
+            Ok(b.len())
+        }),
+    })
+}
+
+/// A root-writable entry that keeps what is written: up to `n` integers
+/// (tab-separated when shown), `def` until then.
+fn stored_ctl(ino: u64, key: &'static str, def: &'static str, n: usize) -> Arc<dyn Node> {
+    Arc::new(CtlFile {
+        ino,
+        mode: 0o644,
+        owner: Box::new(|| (0, 0)),
+        get: Box::new(move || {
+            let v = STORED
+                .lock()
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| def.to_string());
+            Ok(format!("{v}\n").into_bytes())
+        }),
+        put: Box::new(move |_, b| {
+            let t = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+            let vals: Vec<&str> = t.split_whitespace().collect();
+            if vals.is_empty() || vals.len() > n || vals.iter().any(|x| x.parse::<i64>().is_err()) {
+                return Err(EINVAL);
+            }
+            // Fields not written keep their value (proc_dointvec).
+            let cur = STORED
+                .lock()
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| def.to_string());
+            let mut out: Vec<String> = cur.split_whitespace().map(String::from).collect();
+            for (i, v) in vals.iter().enumerate() {
+                out[i] = v.to_string();
+            }
+            STORED.lock().insert(key, out.join("\t"));
+            Ok(b.len())
+        }),
+    })
+}
+
+static STORED: crate::sync::SpinLock<alloc::collections::BTreeMap<&'static str, String>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
 fn u64_ctl(a: &core::sync::atomic::AtomicU64, v: Option<i64>, lo: i64, hi: i64) -> KResult<i64> {
     if let Some(v) = v {
         if v < lo || v > hi {
@@ -3266,6 +3327,48 @@ pub fn root() -> Arc<dyn Node> {
     })
 }
 
+/// /proc/sys/kernel/random, as Linux 7.0.
+const RANDOM_SYSCTL: [&str; 6] = [
+    "boot_id",
+    "entropy_avail",
+    "poolsize",
+    "urandom_min_reseed_secs",
+    "uuid",
+    "write_wakeup_threshold",
+];
+static RESEED_SECS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(60);
+static WAKEUP_THRESHOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(256);
+
+/// A random UUID (version 4) as text with a newline.
+fn uuid_text(mut b: [u8; 16]) -> Vec<u8> {
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+    format!(
+        "{}-{}-{}-{}-{}\n",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+    .into_bytes()
+}
+
+/// kernel.random.boot_id: drawn once, at first read.
+fn boot_id() -> [u8; 16] {
+    static ID: crate::sync::SpinLock<Option<[u8; 16]>> = crate::sync::SpinLock::new(None);
+    let mut id = ID.lock();
+    *id.get_or_insert_with(|| {
+        let mut b = [0u8; 16];
+        crate::dev::fill_random(&mut b);
+        b
+    })
+}
+
+/// fs.nr_open: the most RLIMIT_NOFILE may be raised to.
+pub static NR_OPEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1 << 20);
+
 const FS_SYSCTL: [(&str, &str); 4] = [
     ("protected_fifos", "0\n"),
     ("protected_hardlinks", "1\n"),
@@ -3484,6 +3587,314 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
     })
 }
 
+/// /proc/sys entries kept as stored values, with Linux 7.0's paths, modes
+/// and defaults (from Ubuntu's 7.0.0-44 kernel). A default starting with
+/// @ is computed (see sysctl_default). Entries with their own handlers
+/// elsewhere in this file are not listed.
+const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
+    ("fs/aio-max-nr", 0o644, "65536"),
+    ("fs/aio-nr", 0o444, "0"),
+    ("fs/dentry-negative", 0o644, "0"),
+    ("fs/dentry-state", 0o444, "@dentry-state"),
+    ("fs/file-max", 0o644, "@file-max"),
+    ("fs/file-nr", 0o444, "@file-nr"),
+    ("fs/inode-nr", 0o444, "@inode-nr"),
+    ("fs/inode-state", 0o444, "@inode-state"),
+    ("fs/mount-max", 0o644, "100000"),
+    ("fs/overflowgid", 0o644, "65534"),
+    ("fs/overflowuid", 0o644, "65534"),
+    ("fs/suid_dumpable", 0o644, "0"),
+    ("fs/epoll/max_user_watches", 0o644, "@epoll-watches"),
+    ("fs/inotify/max_queued_events", 0o644, "16384"),
+    ("fs/inotify/max_user_instances", 0o644, "128"),
+    ("fs/inotify/max_user_watches", 0o644, "@inotify-watches"),
+    ("fs/fanotify/max_queued_events", 0o644, "16384"),
+    ("fs/fanotify/max_user_groups", 0o644, "128"),
+    ("fs/fanotify/max_user_marks", 0o644, "@fanotify-marks"),
+    ("fs/fanotify/watchdog_timeout", 0o644, "0"),
+    ("fs/quota/allocated_dquots", 0o444, "0"),
+    ("fs/quota/cache_hits", 0o444, "0"),
+    ("fs/quota/drops", 0o444, "0"),
+    ("fs/quota/free_dquots", 0o444, "0"),
+    ("fs/quota/lookups", 0o444, "0"),
+    ("fs/quota/reads", 0o444, "0"),
+    ("fs/quota/syncs", 0o444, "0"),
+    ("fs/quota/writes", 0o444, "0"),
+    ("fs/verity/require_signatures", 0o644, "0"),
+    ("kernel/acpi_video_flags", 0o644, "0"),
+    ("kernel/arch", 0o444, "x86_64"),
+    ("kernel/auto_msgmni", 0o644, "0"),
+    ("kernel/bootloader_type", 0o444, "0"),
+    ("kernel/bootloader_version", 0o444, "0"),
+    ("kernel/bpf_stats_enabled", 0o644, "0"),
+    ("kernel/cad_pid", 0o600, "1"),
+    ("kernel/core_file_note_size_limit", 0o644, "4194304"),
+    ("kernel/core_modes", 0o444, "file pipe socket"),
+    ("kernel/core_pipe_limit", 0o644, "0"),
+    ("kernel/core_sort_vma", 0o644, "0"),
+    ("kernel/ctrl-alt-del", 0o644, "1"),
+    ("kernel/dmesg_restrict", 0o644, "1"),
+    ("kernel/firmware_config/force_sysfs_fallback", 0o644, "0"),
+    ("kernel/firmware_config/ignore_sysfs_fallback", 0o644, "0"),
+    ("kernel/ftrace_dump_on_oops", 0o644, "0"),
+    ("kernel/ftrace_enabled", 0o644, "1"),
+    ("kernel/hardlockup_all_cpu_backtrace", 0o644, "0"),
+    ("kernel/hardlockup_panic", 0o644, "0"),
+    ("kernel/hardlockup_sys_info", 0o644, ""),
+    ("kernel/hotplug", 0o644, ""),
+    ("kernel/hung_task_all_cpu_backtrace", 0o644, "0"),
+    ("kernel/hung_task_check_count", 0o644, "4194304"),
+    ("kernel/hung_task_check_interval_secs", 0o644, "0"),
+    ("kernel/hung_task_detect_count", 0o444, "0"),
+    ("kernel/hung_task_panic", 0o644, "0"),
+    ("kernel/hung_task_sys_info", 0o644, ""),
+    ("kernel/hung_task_timeout_secs", 0o644, "120"),
+    ("kernel/hung_task_warnings", 0o644, "10"),
+    ("kernel/io_delay_type", 0o644, "1"),
+    ("kernel/io_uring_disabled", 0o644, "0"),
+    ("kernel/io_uring_group", 0o644, "-1"),
+    ("kernel/kernel_sys_info", 0o644, ""),
+    ("kernel/kexec_load_disabled", 0o644, "0"),
+    ("kernel/kexec_load_limit_panic", 0o644, "-1"),
+    ("kernel/kexec_load_limit_reboot", 0o644, "-1"),
+    ("kernel/kptr_restrict", 0o644, "0"),
+    ("kernel/latencytop", 0o644, "0"),
+    ("kernel/max_lock_depth", 0o644, "1024"),
+    ("kernel/max_rcu_stall_to_panic", 0o644, "0"),
+    ("kernel/modprobe", 0o644, "/sbin/modprobe"),
+    ("kernel/modules_disabled", 0o644, "0"),
+    ("kernel/msg_next_id", 0o444, "-1"),
+    ("kernel/nmi_watchdog", 0o644, "0"),
+    ("kernel/ns_last_pid", 0o666, "@ns_last_pid"),
+    ("kernel/numa_balancing", 0o644, "0"),
+    (
+        "kernel/numa_balancing_promote_rate_limit_MBps",
+        0o644,
+        "65536",
+    ),
+    ("kernel/oops_all_cpu_backtrace", 0o644, "0"),
+    ("kernel/oops_limit", 0o644, "10000"),
+    ("kernel/overflowgid", 0o644, "65534"),
+    ("kernel/overflowuid", 0o644, "65534"),
+    ("kernel/panic", 0o644, "-1"),
+    ("kernel/panic_on_io_nmi", 0o644, "0"),
+    ("kernel/panic_on_oops", 0o644, "0"),
+    ("kernel/panic_on_rcu_stall", 0o644, "0"),
+    ("kernel/panic_on_unrecovered_nmi", 0o644, "0"),
+    ("kernel/panic_on_warn", 0o644, "0"),
+    ("kernel/panic_print", 0o644, "0"),
+    ("kernel/panic_sys_info", 0o644, ""),
+    ("kernel/poweroff_cmd", 0o644, "/sbin/poweroff"),
+    ("kernel/print-fatal-signals", 0o644, "0"),
+    ("kernel/printk", 0o644, "1 4 1 7"),
+    ("kernel/printk_delay", 0o644, "0"),
+    ("kernel/printk_devkmsg", 0o644, "ratelimit"),
+    ("kernel/printk_ratelimit", 0o644, "5"),
+    ("kernel/printk_ratelimit_burst", 0o644, "10"),
+    ("kernel/sched_autogroup_enabled", 0o644, "1"),
+    ("kernel/sched_cfs_bandwidth_slice_us", 0o644, "5000"),
+    ("kernel/sched_deadline_period_max_us", 0o644, "4194304"),
+    ("kernel/sched_deadline_period_min_us", 0o644, "100"),
+    ("kernel/sched_energy_aware", 0o644, "@empty"),
+    ("kernel/sched_rr_timeslice_ms", 0o644, "100"),
+    ("kernel/sched_rt_period_us", 0o644, "1000000"),
+    ("kernel/sched_rt_runtime_us", 0o644, "950000"),
+    ("kernel/sched_schedstats", 0o644, "0"),
+    ("kernel/sched_util_clamp_max", 0o644, "1024"),
+    ("kernel/sched_util_clamp_min", 0o644, "1024"),
+    ("kernel/sched_util_clamp_min_rt_default", 0o644, "1024"),
+    ("kernel/sem_next_id", 0o444, "-1"),
+    ("kernel/sg-big-buff", 0o444, "32768"),
+    ("kernel/shm_next_id", 0o444, "-1"),
+    ("kernel/soft_watchdog", 0o644, "1"),
+    ("kernel/softlockup_all_cpu_backtrace", 0o644, "0"),
+    ("kernel/softlockup_panic", 0o644, "0"),
+    ("kernel/softlockup_sys_info", 0o644, ""),
+    ("kernel/split_lock_mitigate", 0o644, "1"),
+    ("kernel/stack_tracer_enabled", 0o644, "0"),
+    ("kernel/sysctl_writes_strict", 0o644, "1"),
+    ("kernel/sysrq", 0o644, "438"),
+    ("kernel/tainted", 0o644, "0"),
+    ("kernel/task_delayacct", 0o644, "0"),
+    ("kernel/timer_migration", 0o644, "1"),
+    ("kernel/traceoff_on_warning", 0o644, "0"),
+    ("kernel/tracepoint_printk", 0o644, "0"),
+    ("kernel/unknown_nmi_panic", 0o644, "0"),
+    ("kernel/unprivileged_userns_clone", 0o644, "1"),
+    ("kernel/user_events_max", 0o644, "32768"),
+    ("kernel/usermodehelper/bset", 0o600, "4294967295\t511"),
+    (
+        "kernel/usermodehelper/inheritable",
+        0o600,
+        "4294967295\t511",
+    ),
+    ("kernel/version", 0o444, "#1 SMP Lynux"),
+    ("kernel/warn_limit", 0o644, "0"),
+    ("kernel/watchdog", 0o644, "1"),
+    ("kernel/watchdog_cpumask", 0o644, "0"),
+    ("kernel/watchdog_thresh", 0o644, "10"),
+    ("kernel/keys/gc_delay", 0o644, "300"),
+    ("kernel/keys/maxbytes", 0o644, "20000"),
+    ("kernel/keys/maxkeys", 0o644, "200"),
+    ("kernel/keys/persistent_keyring_expiry", 0o644, "259200"),
+    ("kernel/keys/root_maxbytes", 0o644, "25000000"),
+    ("kernel/keys/root_maxkeys", 0o644, "1000000"),
+    ("kernel/pty/max", 0o644, "4096"),
+    ("kernel/pty/nr", 0o444, "0"),
+    ("kernel/pty/reserve", 0o644, "1024"),
+    (
+        "kernel/seccomp/actions_avail",
+        0o444,
+        "kill_process kill_thread trap errno user_notif trace log allow",
+    ),
+    (
+        "kernel/seccomp/actions_logged",
+        0o644,
+        "kill_process kill_thread trap errno user_notif trace log",
+    ),
+    ("user/max_cgroup_namespaces", 0o644, "@ns-max"),
+    ("user/max_fanotify_groups", 0o644, "128"),
+    ("user/max_fanotify_marks", 0o644, "@fanotify-marks"),
+    ("user/max_inotify_instances", 0o644, "128"),
+    ("user/max_inotify_watches", 0o644, "@inotify-watches"),
+    ("user/max_ipc_namespaces", 0o644, "@ns-max"),
+    ("user/max_mnt_namespaces", 0o644, "@ns-max"),
+    ("user/max_net_namespaces", 0o644, "@ns-max"),
+    ("user/max_pid_namespaces", 0o644, "@ns-max"),
+    ("user/max_time_namespaces", 0o644, "@ns-max"),
+    ("user/max_user_namespaces", 0o644, "@ns-max"),
+    ("user/max_uts_namespaces", 0o644, "@ns-max"),
+];
+
+static GENERIC_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, String>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// A computed default (memory-sized limits and live counters, using
+/// Linux's formulas with Lynux's page counts).
+fn sysctl_default(def: &str) -> String {
+    let pages = crate::mm::frame::stats().1 as u64;
+    let file_max = (pages * 2 / 5).max(8192);
+    // Linux: 1% of RAM per inotify watch (about 420 bytes) or fanotify
+    // mark (about 390), 4% for epoll items (about 60), within limits.
+    let watches = |cost: u64| (pages * 4096 / 100 / cost).clamp(8192, 1 << 20);
+    let inodes = crate::fs::tmpfs::node_count();
+    match def {
+        "@file-max" => format!("{file_max}"),
+        "@file-nr" => format!(
+            "{}\t0\t{file_max}",
+            crate::fd::NR_FILES.load(core::sync::atomic::Ordering::Relaxed)
+        ),
+        "@inode-nr" => format!("{inodes}\t0"),
+        "@inode-state" => format!("{inodes}\t0\t0\t0\t0\t0\t0"),
+        "@dentry-state" => format!("{inodes}\t0\t45\t0\t0\t0"),
+        "@inotify-watches" => format!("{}", watches(420)),
+        "@fanotify-marks" => format!("{}", watches(390)),
+        "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
+        "@ns-max" => format!("{}", task::threads_max() / 2),
+        "@ns_last_pid" => format!("{}", task::last_tid()),
+        d => d.to_string(),
+    }
+}
+
+fn generic_sysctl(i: usize) -> Arc<dyn Node> {
+    let (name, mode, def) = GENERIC_SYSCTL[i];
+    Arc::new(Sysctl {
+        ino: 0x0100_0000 + i as u64,
+        mode,
+        get: Box::new(move || {
+            // Reads as nothing at all where the feature is missing.
+            if def == "@empty" {
+                return Ok(Vec::new());
+            }
+            let v = match GENERIC_VALUES.lock().get(&i) {
+                Some(v) if def != "@ns_last_pid" => v.clone(),
+                _ => sysctl_default(def),
+            };
+            Ok(format!("{v}\n").into_bytes())
+        }),
+        put: Box::new(move |b| {
+            if mode & 0o222 == 0 {
+                return Err(EACCES);
+            }
+            if def == "@empty" {
+                return Err(EOPNOTSUPP);
+            }
+            let t = core::str::from_utf8(b).map_err(|_| EINVAL)?.trim();
+            // Numbers stay numbers, as many as the default has (proc_dointvec
+            // and friends); text entries keep the text.
+            let cur = sysctl_default(def);
+            let n = cur.split_whitespace().count();
+            let numeric = n > 0 && cur.split_whitespace().all(|x| x.parse::<i128>().is_ok());
+            if numeric {
+                let vals: Vec<&str> = t.split_whitespace().collect();
+                if vals.is_empty()
+                    || vals.len() > n
+                    || vals.iter().any(|x| x.parse::<i128>().is_err())
+                {
+                    return Err(EINVAL);
+                }
+            }
+            if name == "kernel/ns_last_pid" {
+                let v: u32 = t.parse().map_err(|_| EINVAL)?;
+                if v >= task::PID_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+                    return Err(EINVAL);
+                }
+                task::set_last_tid(v);
+                return Ok(());
+            }
+            GENERIC_VALUES
+                .lock()
+                .insert(i, t.replace(char::is_whitespace, "\t"));
+            Ok(())
+        }),
+    })
+}
+
+/// The files and subdirectories GENERIC_SYSCTL puts in /proc/sys/`dir`.
+fn generic_children(dir: &str) -> Vec<(String, Kind)> {
+    let mut v: Vec<(String, Kind)> = Vec::new();
+    for (path, _, _) in GENERIC_SYSCTL.iter() {
+        let Some(rest) = path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else {
+            continue;
+        };
+        let (name, kind) = match rest.split_once('/') {
+            Some((d, _)) => (d, Kind::Dir),
+            None => (rest, Kind::File),
+        };
+        if !v.iter().any(|(n, _)| n == name) {
+            v.push((name.to_string(), kind));
+        }
+    }
+    v
+}
+
+/// /proc/sys/`dir`/`name` from GENERIC_SYSCTL.
+fn generic_get(dir: &str, name: &str) -> Option<Arc<dyn Node>> {
+    let full = format!("{dir}/{name}");
+    if let Some(i) = GENERIC_SYSCTL.iter().position(|(p, _, _)| *p == full) {
+        return Some(generic_sysctl(i));
+    }
+    let i = GENERIC_SYSCTL
+        .iter()
+        .position(|(p, _, _)| p.starts_with(&full) && p[full.len()..].starts_with('/'))?;
+    Some(generic_dir(full, 0x0101_0000 + i as u64))
+}
+
+fn generic_dir(path: String, ino: u64) -> Arc<dyn Node> {
+    let p2 = path.clone();
+    Arc::new(Dir {
+        order: DirOrder::Name,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: false,
+        self_access: false,
+        parent: None,
+        list: Box::new(move || generic_children(&path)),
+        get: Box::new(move |n| generic_get(&p2, n).ok_or(ENOENT)),
+    })
+}
+
 fn sys_dir() -> Arc<dyn Node> {
     Arc::new(Dir {
         order: DirOrder::Name,
@@ -3498,10 +3909,12 @@ fn sys_dir() -> Arc<dyn Node> {
             alloc::vec![
                 ("fs".to_string(), Kind::Dir),
                 ("kernel".to_string(), Kind::Dir),
+                ("user".to_string(), Kind::Dir),
                 ("vm".to_string(), Kind::Dir)
             ]
         }),
         get: Box::new(|name| match name {
+            "user" => Ok(generic_dir("user".into(), 0x0100_ff00)),
             "vm" => Ok(Arc::new(Dir {
                 order: DirOrder::Name,
                 ino: 200,
@@ -3542,6 +3955,8 @@ fn sys_dir() -> Arc<dyn Node> {
                     for n in PIPE_SYSCTL.iter().chain(FS_CTL.iter()) {
                         v.push((n.to_string(), Kind::File));
                     }
+                    v.push(("nr_open".to_string(), Kind::File));
+                    v.extend(generic_children("fs"));
                     v.push(("mqueue".to_string(), Kind::Dir));
                     v
                 }),
@@ -3577,9 +3992,19 @@ fn sys_dir() -> Arc<dyn Node> {
                     if let Some(i) = FS_CTL.iter().position(|x| *x == n) {
                         return Ok(fs_ctl(i));
                     }
+                    if n == "nr_open" {
+                        // Linux: BITS_PER_LONG to INT_MAX rounded down to it.
+                        return Ok(perf_ctl(133, |v| u64_ctl(&NR_OPEN, v, 64, 0x7fff_ffc0)));
+                    }
+                    if let Some(g) = generic_get("fs", n) {
+                        return Ok(g);
+                    }
                     let i = FS_SYSCTL.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
-                    Ok(genf(131 + i as u64, move || {
-                        FS_SYSCTL[i].1.as_bytes().to_vec()
+                    // protected_fifos and protected_regular go to 2, the
+                    // link ones to 1 (Linux).
+                    let max = if i == 0 || i == 2 { 2 } else { 1 };
+                    Ok(perf_ctl_dyn(131 + i as u64, move |v| {
+                        u64_ctl(&crate::fs::perm::PROTECTED[i], v, 0, max)
                     }))
                 }),
             }) as Arc<dyn Node>),
@@ -3600,6 +4025,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "domainname",
                         "ngroups_max",
                         "pid_max",
+                        "threads-max",
                         "cap_last_cap",
                         "core_pattern",
                         "core_uses_pid",
@@ -3626,26 +4052,70 @@ fn sys_dir() -> Arc<dyn Node> {
                             },
                         )
                     })
+                    .chain(generic_children("kernel"))
                     .collect()
                 }),
                 get: Box::new(|n| {
                     Ok(match n {
                         "osrelease" => genf(111, || b"6.8.0-lynux\n".to_vec()),
                         "ostype" => genf(112, || b"Linux\n".to_vec()),
-                        "hostname" => genf(113, || {
-                            let mut v = crate::ns::current().uts.names.lock().0.clone();
-                            v.push(b'\n');
-                            v
+                        "hostname" => Arc::new(CtlFile {
+                            ino: 113,
+                            mode: 0o644,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(ok(|| {
+                                let mut v = crate::ns::current().uts.names.lock().0.clone();
+                                v.push(b'\n');
+                                v
+                            })),
+                            // proc_dostring: up to the first newline, at most 64 bytes.
+                            put: Box::new(|_, b| {
+                                let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
+                                crate::ns::set_name(&b[..end.min(64)], false)?;
+                                Ok(b.len())
+                            }),
                         }),
-                        "domainname" => genf(117, || {
-                            let mut v = crate::ns::current().uts.names.lock().1.clone();
-                            v.push(b'\n');
-                            v
+                        "domainname" => Arc::new(CtlFile {
+                            ino: 117,
+                            mode: 0o644,
+                            owner: Box::new(|| (0, 0)),
+                            get: Box::new(ok(|| {
+                                let mut v = crate::ns::current().uts.names.lock().1.clone();
+                                v.push(b'\n');
+                                v
+                            })),
+                            // proc_dostring: up to the first newline, at most 64 bytes.
+                            put: Box::new(|_, b| {
+                                let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
+                                crate::ns::set_name(&b[..end.min(64)], true)?;
+                                Ok(b.len())
+                            }),
                         }),
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
-                        "pid_max" => genf(115, || b"4194304\n".to_vec()),
+                        "pid_max" => perf_ctl(115, |v| {
+                            use core::sync::atomic::Ordering::Relaxed;
+                            // Linux: RESERVED_PIDS + 1 to PID_MAX_LIMIT.
+                            if let Some(v) = v {
+                                if !(301..=4_194_304).contains(&v) {
+                                    return Err(EINVAL);
+                                }
+                                task::PID_MAX.store(v as u32, Relaxed);
+                            }
+                            Ok(task::PID_MAX.load(Relaxed) as i64)
+                        }),
+                        "threads-max" => perf_ctl(132, |v| {
+                            use core::sync::atomic::Ordering::Relaxed;
+                            // MIN_THREADS to MAX_THREADS (FUTEX_TID_MASK).
+                            if let Some(v) = v {
+                                if !(20..=0x3fff_ffff).contains(&v) {
+                                    return Err(EINVAL);
+                                }
+                                task::THREADS_MAX.store(v as u32, Relaxed);
+                            }
+                            Ok(task::threads_max() as i64)
+                        }),
                         "cap_last_cap" => genf(116, || b"40\n".to_vec()),
-                        "acct" => genf(120, || b"4\t2\t30\n".to_vec()),
+                        "acct" => stored_ctl(120, "kernel/acct", "4\t2\t30", 3),
                         "perf_event_paranoid" => perf_ctl(122, |v| {
                             if let Some(v) = v {
                                 let v = i32::try_from(v).map_err(|_| EINVAL)?;
@@ -3666,7 +4136,9 @@ fn sys_dir() -> Arc<dyn Node> {
                         "perf_event_mlock_kb" => perf_ctl(125, |v| {
                             u64_ctl(&crate::perf::MLOCK_KB, v, 0, i32::MAX as i64)
                         }),
-                        "perf_event_max_contexts_per_stack" => genf(126, || b"8\n".to_vec()),
+                        "perf_event_max_contexts_per_stack" => {
+                            stored_ctl(126, "kernel/perf_event_max_contexts_per_stack", "8", 1)
+                        }
                         "unprivileged_bpf_disabled" => perf_ctl(129, |v| {
                             if let Some(v) = v {
                                 crate::bpf::set_unpriv(v)?;
@@ -3675,7 +4147,9 @@ fn sys_dir() -> Arc<dyn Node> {
                                 .load(core::sync::atomic::Ordering::Relaxed)
                                 as i64)
                         }),
-                        "perf_cpu_time_max_percent" => genf(127, || b"25\n".to_vec()),
+                        "perf_cpu_time_max_percent" => {
+                            stored_ctl(127, "kernel/perf_cpu_time_max_percent", "25", 1)
+                        }
                         "randomize_va_space" => perf_ctl(128, |v| {
                             use core::sync::atomic::Ordering::Relaxed;
                             let r = &crate::mm::vm::RANDOMIZE_VA_SPACE;
@@ -3715,10 +4189,19 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         n if crate::ipc::sysctl(n).is_some() => {
                             let i = crate::ipc::SYSCTLS.iter().position(|x| *x == n).unwrap();
-                            genf(150 + i as u64, move || {
-                                crate::ipc::sysctl(crate::ipc::SYSCTLS[i])
-                                    .unwrap_or_default()
-                                    .into_bytes()
+                            let key = crate::ipc::SYSCTLS[i];
+                            Arc::new(CtlFile {
+                                ino: 150 + i as u64,
+                                mode: 0o644,
+                                owner: Box::new(|| (0, 0)),
+                                get: Box::new(ok(move || {
+                                    crate::ipc::sysctl(key).unwrap_or_default().into_bytes()
+                                })),
+                                put: Box::new(move |_, b| {
+                                    let t = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+                                    crate::ipc::set_sysctl(key, t)?;
+                                    Ok(b.len())
+                                }),
                             })
                         }
                         "random" => {
@@ -3732,35 +4215,42 @@ fn sys_dir() -> Arc<dyn Node> {
                                 self_access: false,
                                 parent: None,
                                 list: Box::new(|| {
-                                    alloc::vec![
-                                        ("uuid".to_string(), Kind::File),
-                                        ("boot_id".to_string(), Kind::File)
-                                    ]
+                                    RANDOM_SYSCTL
+                                        .iter()
+                                        .map(|n| (n.to_string(), Kind::File))
+                                        .collect()
                                 }),
                                 get: Box::new(|n| match n {
-                                    "uuid" | "boot_id" => Ok(genf(121, || {
+                                    "uuid" => Ok(genf(121, || {
                                         let mut b = [0u8; 16];
                                         crate::dev::fill_random(&mut b);
-                                        b[6] = (b[6] & 0x0f) | 0x40;
-                                        b[8] = (b[8] & 0x3f) | 0x80;
-                                        let h: String =
-                                            b.iter().map(|x| format!("{:02x}", x)).collect();
-                                        format!(
-                                            "{}-{}-{}-{}-{}\n",
-                                            &h[0..8],
-                                            &h[8..12],
-                                            &h[12..16],
-                                            &h[16..20],
-                                            &h[20..32]
+                                        uuid_text(b)
+                                    })),
+                                    // One id for the whole boot.
+                                    "boot_id" => Ok(genf(134, || uuid_text(boot_id()))),
+                                    // Linux 5.18+: the pool is always 256 bits.
+                                    "entropy_avail" | "poolsize" => {
+                                        Ok(genf(if n == "poolsize" { 135 } else { 136 }, || {
+                                            b"256\n".to_vec()
+                                        }))
+                                    }
+                                    "urandom_min_reseed_secs" => Ok(perf_ctl(137, |v| {
+                                        u64_ctl(&RESEED_SECS, v, i32::MIN as i64, i32::MAX as i64)
+                                    })),
+                                    "write_wakeup_threshold" => Ok(perf_ctl(138, |v| {
+                                        u64_ctl(
+                                            &WAKEUP_THRESHOLD,
+                                            v,
+                                            i32::MIN as i64,
+                                            i32::MAX as i64,
                                         )
-                                        .into_bytes()
                                     })),
                                     _ => Err(ENOENT),
                                 }),
                             });
                             d
                         }
-                        _ => return Err(ENOENT),
+                        n => return generic_get("kernel", n).ok_or(ENOENT),
                     })
                 }),
             }) as Arc<dyn Node>),

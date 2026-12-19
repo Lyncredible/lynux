@@ -50,8 +50,12 @@ pub struct File {
     pub created: core::sync::atomic::AtomicBool,
 }
 
+/// Open file descriptions (fs.file-nr's first field, Linux nr_files).
+pub static NR_FILES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for File {
     fn drop(&mut self) {
+        NR_FILES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         crate::fs::locks::file_closed(self);
         crate::fs::path::writer_closed(self as *const File as usize);
         crate::fs::path::mnt_ref_release(&self.path);
@@ -110,6 +114,7 @@ impl File {
         });
         crate::fs::locks::file_opened(&f);
         f.track_writer();
+        NR_FILES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         f
     }
     pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
@@ -132,6 +137,7 @@ impl File {
         });
         crate::fs::locks::file_opened(&f);
         f.track_writer();
+        NR_FILES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         f
     }
     pub fn flags(&self) -> u32 {

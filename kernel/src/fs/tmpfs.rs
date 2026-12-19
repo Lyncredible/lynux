@@ -73,6 +73,11 @@ pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 /// Every live node by (dev, ino), for file handles (shmem's ilookup5).
 static BY_INO: SpinLock<BTreeMap<(u64, u64), Weak<TmpNode>>> = SpinLock::new(BTreeMap::new());
 
+/// Live tmpfs inodes (fs.inode-nr and friends).
+pub fn node_count() -> usize {
+    BY_INO.lock().len()
+}
+
 impl Drop for TmpNode {
     fn drop(&mut self) {
         BY_INO.lock().remove(&(self.dev, self.ino));
