@@ -23,7 +23,22 @@ with its mode and default.
   semtimedop, msgget, msgsnd and msgctl.
 - [x] Test `sysctl` prints the same ABI lines on Linux 7.0 and Lynux
   (tests/compare-tools.sh compares it too).
-- [ ] /proc/sys/net (core, ipv4, ipv6) is missing.
+- [x] /proc/sys/net: every entry of Linux 7.0 (core, ipv4, ipv6, mptcp,
+  netfilter, unix) with its mode and default, and conf and neigh
+  directories for all, default and each interface. Values are per network
+  namespace; a new one starts at the defaults. Writes are checked as Linux
+  does (numbers, ranges, the port range against the privileged port
+  start, known congestion controls, stable_secret as an IPv6 address).
+- [x] Live: net.ipv4.ip_unprivileged_port_start (binding a lower TCP or UDP
+  port needs CAP_NET_BIND_SERVICE; Lynux let anyone bind any port),
+  ip_local_port_range (ports picked for port 0; Lynux used 49152 to
+  65000), ping_group_range (ICMP echo sockets only for those groups, root
+  included; Lynux let everyone make them) and core.somaxconn (the listen
+  backlog limit; Lynux used 128).
+- [x] Tests `sysnet` (compared against Linux) and `netsysctl`.
+- [ ] Most net values change nothing; ip_forward and conf/*/forwarding are
+  not tied together; RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
+  bpf_jit_limit, the hash sizes) are Linux's values on a 2 GB machine.
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
 - [ ] protected_fifos and protected_regular are kept but not enforced;
   threads-max is not enforced on fork; most other stored values (panic,
