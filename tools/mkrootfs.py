@@ -197,6 +197,14 @@ def main():
                 if os.path.lexists(d):
                     os.unlink(d)
                 shutil.copy2(s, d, follow_symlinks=False)
+                if os.path.islink(d):
+                    continue
+                # Git keeps only 644 and 755, but a checkout applies the
+                # builder's umask; use git's mode. The password hashes are 600.
+                if os.path.join(rel, f) in ("etc/shadow", "etc/gshadow"):
+                    os.chmod(d, 0o600)
+                else:
+                    os.chmod(d, 0o755 if os.stat(d).st_mode & 0o100 else 0o644)
 
 
 if __name__ == "__main__":

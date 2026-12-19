@@ -1,0 +1,5 @@
+# Password checks against /etc/shadow (Debian/Ubuntu layout; nodelay keeps
+# failed attempts from sleeping two seconds in tests).
+auth    [success=1 default=ignore]  pam_unix.so nullok nodelay
+auth    requisite                   pam_deny.so
+auth    required                    pam_permit.so
