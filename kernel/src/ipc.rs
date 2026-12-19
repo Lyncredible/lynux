@@ -265,7 +265,34 @@ impl<T: Obj> Ids<T> {
 }
 
 /// The objects of an IPC namespace.
+/// An IPC namespace's limits (/proc/sys/kernel shm*, sem, msg*), with
+/// Linux's defaults.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub shmmax: u64,
+    pub shmall: u64,
+    pub shmmni: u32,
+    pub shm_rmid_forced: u32,
+    /// SEMMSL, SEMMNS, SEMOPM, SEMMNI.
+    pub sem: [u32; 4],
+    pub msgmax: u64,
+    pub msgmnb: u64,
+    pub msgmni: u32,
+}
+
+const LIMITS: Limits = Limits {
+    shmmax: SHMMAX,
+    shmall: SHMMAX,
+    shmmni: SHMMNI,
+    shm_rmid_forced: 0,
+    sem: [SEMMSL, SEMMNS, SEMOPM as u32, SEMMNI],
+    msgmax: MSGMAX as u64,
+    msgmnb: MSGMNB,
+    msgmni: MSGMNI,
+};
+
 pub struct State {
+    pub limits: SpinLock<Limits>,
     shm: SpinLock<Ids<Shm>>,
     sem: SpinLock<Ids<SemSet>>,
     msg: SpinLock<Ids<Msq>>,
@@ -276,6 +303,7 @@ pub struct State {
 impl State {
     pub const fn new() -> State {
         State {
+            limits: SpinLock::new(LIMITS),
             shm: SpinLock::new(Ids::new()),
             sem: SpinLock::new(Ids::new()),
             msg: SpinLock::new(Ids::new()),
@@ -354,16 +382,17 @@ fn shm_prune(ids: &mut Ids<Shm>) {
 
 pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
     let ns = ipc_ns();
+    let l = *ns.sysv.limits.lock();
     let mut ids = ns.sysv.shm.lock();
     shm_prune(&mut ids);
     ids.lookup(
         &ns,
         key,
         flg,
-        SHMMNI,
+        l.shmmni,
         |s| if size > s.size { Err(EINVAL) } else { Ok(()) },
         || {
-            if !(1..=SHMMAX).contains(&size) {
+            if !(1..=l.shmmax).contains(&size) {
                 return Err(EINVAL);
             }
             let node: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_anon_file();
@@ -486,12 +515,13 @@ pub fn sys_shmdt(addr: u64) -> KResult<u64> {
 pub fn sys_shmctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
     let ns = ipc_ns();
     let cmd = cmd_of(cmd);
+    let l = *ns.sysv.limits.lock();
     let mut ids = ns.sysv.shm.lock();
     shm_prune(&mut ids);
     match cmd {
         IPC_INFO => {
             let mut b = [0u8; 72];
-            for (i, v) in [SHMMAX, 1, SHMMNI as u64, SHMMNI as u64, SHMMAX]
+            for (i, v) in [l.shmmax, 1, l.shmmni as u64, l.shmmni as u64, l.shmall]
                 .iter()
                 .enumerate()
             {
@@ -604,12 +634,13 @@ impl SemSet {
 
 pub fn sys_semget(key: i32, nsems: i32, flg: u32) -> KResult<u64> {
     let ns = ipc_ns();
+    let [semmsl, _, _, semmni] = ns.sysv.limits.lock().sem;
     let mut ids = ns.sysv.sem.lock();
     ids.lookup(
         &ns,
         key,
         flg,
-        SEMMNI,
+        semmni,
         |s| {
             if nsems > s.vals.len() as i32 {
                 Err(EINVAL)
@@ -618,7 +649,7 @@ pub fn sys_semget(key: i32, nsems: i32, flg: u32) -> KResult<u64> {
             }
         },
         || {
-            if nsems <= 0 || nsems as u32 > SEMMSL {
+            if nsems <= 0 || nsems as u32 > semmsl {
                 return Err(EINVAL);
             }
             let n = nsems as usize;
@@ -687,7 +718,7 @@ pub fn sys_semtimedop(id: i32, sops: u64, nsops: u64, timeout: u64) -> KResult<u
     } else {
         None
     };
-    if nsops as usize > SEMOPM {
+    if nsops > ipc_ns().sysv.limits.lock().sem[2] as u64 {
         return Err(E2BIG);
     }
     if nsops < 1 {
@@ -787,6 +818,7 @@ pub fn sys_semctl(id: i32, num: i32, cmd: u32, arg: u64) -> KResult<u64> {
     let cmd = cmd_of(cmd);
     match cmd {
         IPC_INFO | SEM_INFO => {
+            let [semmsl, semmns, semopm, semmni] = ns.sysv.limits.lock().sem.map(|x| x as i32);
             let ids = ns.sysv.sem.lock();
             let (usz, aem) = if cmd == SEM_INFO {
                 let used: usize = ids.map.values().map(|s| s.vals.len()).sum();
@@ -795,16 +827,7 @@ pub fn sys_semctl(id: i32, num: i32, cmd: u32, arg: u64) -> KResult<u64> {
                 (20, SEMVMX)
             };
             let v: [i32; 10] = [
-                SEMMNS as i32,
-                SEMMNI as i32,
-                SEMMNS as i32,
-                SEMMNS as i32,
-                SEMMSL as i32,
-                SEMOPM as i32,
-                SEMOPM as i32,
-                usz,
-                SEMVMX,
-                aem,
+                semmns, semmni, semmns, semmns, semmsl, semopm, semopm, usz, SEMVMX, aem,
             ];
             let r = ids.max_idx();
             drop(ids);
@@ -1010,18 +1033,19 @@ impl Msq {
 
 pub fn sys_msgget(key: i32, flg: u32) -> KResult<u64> {
     let ns = ipc_ns();
+    let l = *ns.sysv.limits.lock();
     let mut ids = ns.sysv.msg.lock();
     ids.lookup(
         &ns,
         key,
         flg,
-        MSGMNI,
+        l.msgmni,
         |_| Ok(()),
         || {
             Ok(Msq {
                 perm: Perm::new(key, flg),
                 msgs: VecDeque::new(),
-                qbytes: MSGMNB,
+                qbytes: l.msgmnb,
                 stime: 0,
                 rtime: 0,
                 ctime: now(),
@@ -1043,7 +1067,7 @@ fn wait_result<T>(r: Result<KResult<T>, WaitError>) -> KResult<T> {
 pub fn sys_msgsnd(id: i32, msgp: u64, sz: u64, flg: u32) -> KResult<u64> {
     // Linux reads the type before checking the size and id.
     let ty: i64 = uaccess::read(msgp)?;
-    if sz as usize > MSGMAX || (sz as i64) < 0 || id < 0 {
+    if sz > ipc_ns().sysv.limits.lock().msgmax || (sz as i64) < 0 || id < 0 {
         return Err(EINVAL);
     }
     if ty < 1 {
@@ -1152,6 +1176,7 @@ pub fn sys_msgctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
     let cmd = cmd_of(cmd);
     match cmd {
         IPC_INFO | MSG_INFO => {
+            let l = *ns.sysv.limits.lock();
             let ids = ns.sysv.msg.lock();
             let (pool, map, tql) = if cmd == MSG_INFO {
                 let n: usize = ids.map.values().map(|q| q.msgs.len()).sum();
@@ -1163,9 +1188,9 @@ pub fn sys_msgctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
                 )
             } else {
                 (
-                    (MSGMNI as u64 * MSGMNB / 1024) as i32,
-                    MSGMNB as i32,
-                    MSGMNB as i32,
+                    (l.msgmni as u64 * l.msgmnb / 1024) as i32,
+                    l.msgmnb as i32,
+                    l.msgmnb as i32,
                 )
             };
             let r = ids.max_idx();
@@ -1174,9 +1199,9 @@ pub fn sys_msgctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
             for (i, v) in [
                 pool,
                 map,
-                MSGMAX as i32,
-                MSGMNB as i32,
-                MSGMNI as i32,
+                l.msgmax as i32,
+                l.msgmnb as i32,
+                l.msgmni as i32,
                 16,
                 tql,
             ]
@@ -1211,7 +1236,8 @@ pub fn sys_msgctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
             let mut ids = ns.sysv.msg.lock();
             let q = ids.get_mut(id)?;
             q.perm.may_control(&ns)?;
-            if qbytes > MSGMNB && !cred::ns_capable(&ns.owner, CAP_SYS_RESOURCE) {
+            let msgmnb = ns.sysv.limits.lock().msgmnb;
+            if qbytes > msgmnb && !cred::ns_capable(&ns.owner, CAP_SYS_RESOURCE) {
                 return Err(EPERM);
             }
             q.perm.set(&b)?;
@@ -1318,18 +1344,74 @@ pub fn proc_file(name: &str) -> Option<String> {
     Some(out)
 }
 
-/// /proc/sys/kernel IPC limits.
+/// /proc/sys/kernel IPC limits of the caller's IPC namespace.
 pub fn sysctl(name: &str) -> Option<String> {
+    let l = *ipc_ns().sysv.limits.lock();
+    let [msl, mns, opm, mni] = l.sem;
     Some(match name {
-        "shmmax" | "shmall" => format!("{SHMMAX}\n"),
-        "shmmni" => format!("{SHMMNI}\n"),
-        "shm_rmid_forced" => "0\n".into(),
-        "sem" => format!("{SEMMSL}\t{SEMMNS}\t{SEMOPM}\t{SEMMNI}\n"),
-        "msgmax" => format!("{MSGMAX}\n"),
-        "msgmnb" => format!("{MSGMNB}\n"),
-        "msgmni" => format!("{MSGMNI}\n"),
+        "shmmax" => format!("{}\n", l.shmmax),
+        "shmall" => format!("{}\n", l.shmall),
+        "shmmni" => format!("{}\n", l.shmmni),
+        "shm_rmid_forced" => format!("{}\n", l.shm_rmid_forced),
+        "sem" => format!("{msl}\t{mns}\t{opm}\t{mni}\n"),
+        "msgmax" => format!("{}\n", l.msgmax),
+        "msgmnb" => format!("{}\n", l.msgmnb),
+        "msgmni" => format!("{}\n", l.msgmni),
         _ => return None,
     })
+}
+
+/// Writing an IPC limit, with Linux's ranges: the counts of identifiers up
+/// to IPCMNI (32768), the int ones to INT_MAX, shm_rmid_forced 0 or 1.
+pub fn set_sysctl(name: &str, text: &str) -> KResult<()> {
+    let nums: alloc::vec::Vec<i128> = text
+        .split_whitespace()
+        .map(|x| x.parse::<i128>().map_err(|_| EINVAL))
+        .collect::<KResult<_>>()?;
+    let one = || -> KResult<i128> {
+        match nums.as_slice() {
+            [v] => Ok(*v),
+            _ => Err(EINVAL),
+        }
+    };
+    let ns = ipc_ns();
+    let mut l = ns.sysv.limits.lock();
+    let int = |v: i128, lo: i128, hi: i128| -> KResult<i128> {
+        if (lo..=hi).contains(&v) {
+            Ok(v)
+        } else {
+            Err(EINVAL)
+        }
+    };
+    match name {
+        "shmmax" => l.shmmax = int(one()?, 0, u64::MAX as i128)? as u64,
+        "shmall" => l.shmall = int(one()?, 0, u64::MAX as i128)? as u64,
+        "shmmni" => l.shmmni = int(one()?, 0, 32768)? as u32,
+        "shm_rmid_forced" => l.shm_rmid_forced = int(one()?, 0, 1)? as u32,
+        "msgmax" => l.msgmax = int(one()?, 0, i32::MAX as i128)? as u64,
+        "msgmnb" => l.msgmnb = int(one()?, 0, i32::MAX as i128)? as u64,
+        "msgmni" => l.msgmni = int(one()?, 0, 32768)? as u32,
+        "sem" => {
+            // Linux: up to four ints (the rest unchanged), SEMMNI at most
+            // IPCMNI.
+            if nums.is_empty()
+                || nums.len() > 4
+                || nums.iter().any(|&v| !(0..=i32::MAX as i128).contains(&v))
+            {
+                return Err(EINVAL);
+            }
+            let mut sem = l.sem;
+            for (i, v) in nums.iter().enumerate() {
+                sem[i] = *v as u32;
+            }
+            if sem[3] > 32768 {
+                return Err(EINVAL);
+            }
+            l.sem = sem;
+        }
+        _ => return Err(EINVAL),
+    }
+    Ok(())
 }
 
 pub const SYSCTLS: [&str; 8] = [

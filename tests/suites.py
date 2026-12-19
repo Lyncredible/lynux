@@ -290,6 +290,13 @@ def register(test):
         "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",
         "ABI uid 1000", "TEST PASS gnu-tools",
     ], initrd="build/rootfs-base.cpio")
+    test("sysctl", "init=/bin/sh -- /tests/sysctl.sh", [
+        "ABI boot_id stable", "ABI uuid fresh", "ABI file-nr 3 1 1 1", "ABI user-ns 1",
+        "ABI wrap 398 399 in-range", "ABI hostname rc=0 box1 box1", "ABI follow-open hi",
+        "ABI sem rc=0 250 32000 32 128 rc=0 1 2 32 128",
+        "Operation not permitted", "ABI last-pid-skip skipped", "ABI last-pid-zero not-init",
+        "TEST PASS sysctl",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
