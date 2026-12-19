@@ -29,6 +29,7 @@ def register(test):
     test("userns", "init=/tests/userns", ["TEST PASS userns"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pidns", "init=/tests/pidns", ["TEST PASS pidns"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("netns", "init=/tests/netns", ["TEST PASS netns"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("netsysctl", "init=/tests/netsysctl", ["TEST PASS netsysctl"], initrd="build/rootfs-base.cpio", timeout=60)
     test("ping", "init=/tests/ping", ["TEST PASS ping"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("socktimeo", "init=/tests/socktimeo", ["timeouts ok", "timed recv ok", "TEST PASS socktimeo"],
          initrd="build/rootfs-base.cpio", timeout=30)
@@ -339,6 +340,11 @@ def register(test):
         "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI bind tmpfs  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
+        "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",
+        "ABI range-one  rc=0  39000|40010", "ABI ping  rc=0  1|0", "ABI somaxconn",
+        "TEST PASS sysnet",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],

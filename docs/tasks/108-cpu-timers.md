@@ -9,6 +9,10 @@ Linux counts down some timers in CPU time rather than wall time.
   (3) and the clock ids that clock_getcpuclockid and pthread_getcpuclockid
   return, with relative and absolute (TIMER_ABSTIME) times. A thread clock
   must be a thread of the caller's own process (EINVAL otherwise).
+- [x] An absolute time on a CLOCK_THREAD_CPUTIME_ID timer is on the
+  creating thread's clock, whichever thread sets it (it used the setter's).
+  Once a timer's thread or process is gone, timer_gettime reads all zeros
+  and timer_settime fails with ESRCH (it showed the old deadline).
 - [x] RLIMIT_CPU: SIGXCPU at the soft limit, which then moves up a second
   (so the signal repeats each second, as Linux), and SIGKILL at the hard
   limit.

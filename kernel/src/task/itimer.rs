@@ -8,6 +8,7 @@
 //! (signal::send_timer), where dequeue consumes it (`consumed`). A timer has
 //! at most one notification queued; expirations meanwhile count as overruns.
 use super::{Process, Task};
+use crate::errno::{EINVAL, ESRCH, KResult};
 use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -218,17 +219,33 @@ pub fn create(
     Ok(id)
 }
 
-pub fn settime(p: &Process, id: i32, value: u64, interval: u64) -> Option<(u64, u64)> {
+/// Arm POSIX timer `id`: the previous (remaining, interval). With `abs`, a
+/// CPU-time timer's `value` is a time on its own clock (Linux samples the
+/// timer's thread or process, not the caller). ESRCH once that thread or
+/// process is gone, as Linux.
+pub fn settime(p: &Process, id: i32, value: u64, interval: u64, abs: bool) -> KResult<(u64, u64)> {
     // Negative ids are internal (the interval timers), never a POSIX timer.
     if id < 0 {
-        return None;
+        return Err(EINVAL);
     }
-    let now = clock_now(&cpu_of(p, id)?, crate::arch::time::monotonic_ns()).unwrap_or(0);
+    let cpu = cpu_of(p, id).ok_or(EINVAL)?;
+    let now = clock_now(&cpu, crate::arch::time::monotonic_ns()).ok_or(ESRCH)?;
+    let value = if abs && cpu.is_some() && value != 0 {
+        value.saturating_sub(now).max(1)
+    } else {
+        value
+    };
     STATE
         .lock()
         .timers
         .get_mut(&(p.pid, id))
         .map(|x| arm(x, now, value, interval))
+        .ok_or(EINVAL)
+}
+
+/// Whether POSIX timer `id` counts CPU time.
+pub fn is_cpu(p: &Process, id: i32) -> bool {
+    id >= 0 && matches!(cpu_of(p, id), Some(Some(_)))
 }
 
 pub fn gettime(p: &Process, id: i32) -> Option<(u64, u64)> {
@@ -239,7 +256,11 @@ pub fn gettime(p: &Process, id: i32) -> Option<(u64, u64)> {
 }
 
 fn remaining(p: &Process, id: i32) -> Option<(u64, u64)> {
-    let now = clock_now(&cpu_of(p, id)?, crate::arch::time::monotonic_ns()).unwrap_or(0);
+    // A CPU-time timer whose thread or process is gone reads as disarmed,
+    // interval included (Linux posix_cpu_timer_get).
+    let Some(now) = clock_now(&cpu_of(p, id)?, crate::arch::time::monotonic_ns()) else {
+        return Some((0, 0));
+    };
     STATE.lock().timers.get(&(p.pid, id)).map(|x| {
         let rem = if x.deadline == 0 {
             0

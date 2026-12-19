@@ -470,11 +470,20 @@ impl SocketOps for RawSocket {
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
         };
+        // Linux counts the ICMP messages it sends whatever the socket
+        // (icmp_out_count): ping falls back to a raw socket.
+        let ihl = (pkt[0] & 15) as usize * 4;
+        let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
                 match u.send_slice(&pkt) {
-                    Ok(()) => Some(Ok(buf.len())),
+                    Ok(()) => {
+                        if echo {
+                            super::bump(&self.ns.stats.icmp_out_echo);
+                        }
+                        Some(Ok(buf.len()))
+                    }
                     Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
                     Err(raw::SendError::BufferFull) => None,
                 }

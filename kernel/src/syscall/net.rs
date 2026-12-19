@@ -69,6 +69,14 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
             if !crate::net::is_up() {
                 return Err(EAFNOSUPPORT);
             }
+            // Linux ping_init_sock: ICMP echo sockets only for the groups
+            // in net.ipv4.ping_group_range, whatever the capabilities.
+            if kind == SOCK_DGRAM
+                && (proto == 1 && !v6 || proto == 58 && v6)
+                && !crate::net::current().ping_allowed()
+            {
+                return Err(EACCES);
+            }
             match (kind, proto) {
                 (SOCK_STREAM, 0 | 6) => InetSocket::new(true, v6),
                 (SOCK_DGRAM, 0 | 17) => InetSocket::new(false, v6),
