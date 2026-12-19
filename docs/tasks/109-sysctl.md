@@ -29,3 +29,7 @@ with its mode and default.
   threads-max is not enforced on fork; most other stored values (panic,
   sysrq, printk and so on) change nothing.
 - [ ] The default hostname is "lynux"; Linux starts with "(none)".
+- [ ] kernel.ns_last_pid reads and sets the global pid counter; on Linux
+  it belongs to the reader's pid namespace. Writing it needs
+  CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN, as on Linux, and the next
+  fork then skips ids still in use.

@@ -3835,11 +3835,23 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 }
             }
             if name == "kernel/ns_last_pid" {
-                let v: u32 = t.parse().map_err(|_| EINVAL)?;
-                if v >= task::PID_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+                // Linux pid_ns_ctl_handler: CAP_CHECKPOINT_RESTORE or
+                // CAP_SYS_ADMIN over the pid namespace; the 0666 mode only
+                // lets a non-root holder of those open it. 0 to pid_max.
+                use crate::task::cred::{CAP_CHECKPOINT_RESTORE, CAP_SYS_ADMIN, ns_capable};
+                let pidns = task::current().process.ns.lock().pid.clone();
+                if !ns_capable(&pidns.owner, CAP_CHECKPOINT_RESTORE)
+                    && !ns_capable(&pidns.owner, CAP_SYS_ADMIN)
+                {
+                    return Err(EPERM);
+                }
+                let v: i64 = t.parse().map_err(|_| EINVAL)?;
+                if !(0..=task::PID_MAX.load(core::sync::atomic::Ordering::Relaxed) as i64)
+                    .contains(&v)
+                {
                     return Err(EINVAL);
                 }
-                task::set_last_tid(v);
+                task::set_last_tid(v as u32);
                 return Ok(());
             }
             GENERIC_VALUES

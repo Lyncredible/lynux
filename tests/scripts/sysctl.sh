@@ -38,6 +38,16 @@ echo 397 > kernel/ns_last_pid
 a=$(sh -c 'echo $$'); b=$(sh -c 'echo $$'); c=$(sh -c 'echo $$')
 echo "ABI wrap $a $b $([ "$c" -ge 300 ] && [ "$c" -lt 398 ] && echo in-range || echo "out:$c")"
 echo 32768 > kernel/pid_max
+echo "ABI last-pid-user $(rc setpriv --reuid=2000 --regid=2000 --clear-groups sh -c 'echo 500 | dd of=/proc/sys/kernel/ns_last_pid status=none')"
+echo "ABI last-pid-max $(rc sh -c 'echo 32768 > kernel/ns_last_pid') $(rc sh -c 'echo 32769 | dd of=kernel/ns_last_pid status=none')"
+sleep 30 & live=$!
+echo $((live - 1)) > kernel/ns_last_pid
+next=$(sh -c 'echo $$')
+echo "ABI last-pid-skip $([ "$next" != "$live" ] && [ "$next" -gt "$live" ] && echo skipped || echo "reused $next")"
+echo 0 > kernel/ns_last_pid
+low=$(sh -c 'echo $$')
+echo "ABI last-pid-zero $([ "$low" -gt 1 ] && echo not-init || echo "got $low")"
+kill $live
 echo "ABI hostname $(rc sh -c 'echo box1 > kernel/hostname') $(hostname) $(uname -n)"
 echo "ABI nr_open $(rc sh -c 'echo 7 > fs/nr_open') $(cat fs/nr_open)"
 echo "ABI acct $(rc sh -c 'echo 5 > kernel/acct') $(tr '\t' ' ' < kernel/acct)"

@@ -597,9 +597,11 @@ pub fn last_tid() -> u32 {
     NEXT_TID.lock().0.saturating_sub(1)
 }
 
-/// Writing kernel.ns_last_pid: the next id handed out is `last` + 1.
+/// Writing kernel.ns_last_pid: the next id handed out is the first free
+/// one after `last`. Ids below the old cursor may be live, so from now on
+/// every candidate is checked, as after a wraparound.
 pub fn set_last_tid(last: u32) {
-    NEXT_TID.lock().0 = last + 1;
+    *NEXT_TID.lock() = (last + 1, true);
 }
 
 pub fn alloc_tid() -> u32 {
