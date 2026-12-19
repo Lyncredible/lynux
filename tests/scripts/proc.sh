@@ -24,4 +24,10 @@ setsid -c ps -o pid,tty,comm | grep -q 'ttyS0 *ps' || fail ps
 # The serial console as Linux sets it up: 9600 baud and no window size.
 stty -a | grep -q 'speed 9600 baud; rows 0; columns 0' || fail stty
 [ "$(stty size)" = "0 0" ] || fail "stty size"
+# mountinfo's major:minor is the device stat(2) gives the mount's root.
+for d in / /proc; do
+    sd=$(stat -c %d $d)
+    mi=$(awk -v t=$d '$5 == t {m = $3} END {print m}' /proc/self/mountinfo)
+    [ "$mi" = "$((sd >> 8 & 4095)):$((sd & 255 | sd >> 12 & 1048320))" ] || fail "mountinfo dev $d $mi"
+done
 echo "TEST PASS proc"
