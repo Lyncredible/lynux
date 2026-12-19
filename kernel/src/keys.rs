@@ -605,6 +605,10 @@ pub fn sys_add_key(
     plen: usize,
     keyring: i32,
 ) -> KResult<u64> {
+    // Linux checks the payload length before reading anything.
+    if plen > 1024 * 1024 - 1 {
+        return Err(EINVAL);
+    }
     let ty_str = uaccess::read_cstr(ty_ptr, 32)?;
     let desc = uaccess::read_cstr(desc_ptr, 4096)?;
     let ty = KeyType::parse(&ty_str).ok_or(ENODEV)?;

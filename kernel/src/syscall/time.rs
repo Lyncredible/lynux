@@ -44,7 +44,8 @@ fn cpu_clock(id: i32) -> KResult<u64> {
     Ok(match id & 3 {
         0 => u + s, // CPUCLOCK_PROF
         1 => u,     // CPUCLOCK_VIRT
-        _ => u + s, // CPUCLOCK_SCHED
+        2 => u + s, // CPUCLOCK_SCHED
+        _ => return Err(EINVAL),
     })
 }
 
@@ -205,11 +206,12 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
     const ADJ_TICK: u32 = 0x4000;
     const ADJ_OFFSET_SINGLESHOT: u32 = 0x8001;
     const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    // Linux copies the timex before looking at the clock.
+    let mut tx = [0u8; 208];
+    uaccess::read_bytes(buf, &mut tx)?;
     if id != 0 {
         return Err(EINVAL);
     }
-    let mut tx = [0u8; 208];
-    uaccess::read_bytes(buf, &mut tx)?;
     let g = |o: usize| i64::from_le_bytes(tx[o..o + 8].try_into().unwrap());
     let modes = u32::from_le_bytes(tx[0..4].try_into().unwrap());
     let ss = modes == ADJ_OFFSET_SINGLESHOT || modes == ADJ_OFFSET_SS_READ;
@@ -435,14 +437,27 @@ pub fn sys_alarm(secs: u32) -> KResult<u64> {
 }
 
 pub fn sys_setitimer(which: i32, new: u64, old: u64) -> KResult<u64> {
-    if which != 0 {
-        return Ok(0);
-    }
+    // Linux reads and checks the new value before looking at `which`.
     let [is, iu, vs, vu]: [i64; 4] = if new != 0 {
         uaccess::read(new)?
     } else {
         [0; 4]
     };
+    let valid = |s: i64, u: i64| s >= 0 && (0..1_000_000).contains(&u);
+    if !valid(is, iu) || !valid(vs, vu) {
+        return Err(EINVAL);
+    }
+    match which {
+        0 => {}
+        // ITIMER_VIRTUAL, ITIMER_PROF: not run yet (task 108).
+        1 | 2 => {
+            if old != 0 {
+                uaccess::write::<[i64; 4]>(old, [0; 4])?;
+            }
+            return Ok(0);
+        }
+        _ => return Err(EINVAL),
+    }
     let interval = is as u64 * 1_000_000_000 + iu as u64 * 1000;
     let value = vs as u64 * 1_000_000_000 + vu as u64 * 1000;
     let (ov, oi) = crate::task::itimer::set(&current().process, value, interval);
@@ -461,10 +476,10 @@ pub fn sys_setitimer(which: i32, new: u64, old: u64) -> KResult<u64> {
 }
 
 pub fn sys_getitimer(which: i32, cur: u64) -> KResult<u64> {
-    let (v, i) = if which == 0 {
-        crate::task::itimer::get(&current().process)
-    } else {
-        (0, 0)
+    let (v, i) = match which {
+        0 => crate::task::itimer::get(&current().process),
+        1 | 2 => (0, 0),
+        _ => return Err(EINVAL),
     };
     uaccess::write::<[i64; 4]>(
         cur,
@@ -492,10 +507,18 @@ fn timer_clock(clock: i32) -> KResult<i32> {
 }
 
 pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
+    // Linux's order: copy the whole 64-byte sigevent, check the clock,
+    // read a requested id (PR_TIMER_CREATE_RESTORE_IDS), then check the
+    // sigevent.
+    let raw: Option<[u8; 64]> = if sevp == 0 {
+        None
+    } else {
+        Some(uaccess::read(sevp)?)
+    };
     timer_clock(clock)?;
     let t = current();
     let p = &t.process;
-    // PR_TIMER_CREATE_RESTORE_IDS: the id to use is in *idp (0..INT_MAX).
+    // The id to use is in *idp (0..INT_MAX).
     let want = if p
         .timer_restore_ids
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -509,10 +532,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
         None
     };
     let mut sev = (SIGEV_SIGNAL, crate::task::signal::SIGALRM as i32);
-    let (signo, thread, value) = if sevp == 0 {
-        (crate::task::signal::SIGALRM, None, None)
-    } else {
-        let b: [u8; 20] = uaccess::read(sevp)?;
+    let (signo, thread, value) = if let Some(b) = raw {
         let value = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let signo = i32::from_le_bytes(b[8..12].try_into().unwrap());
         let notify = i32::from_le_bytes(b[12..16].try_into().unwrap());
@@ -532,6 +552,8 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
             }
             _ => return Err(EINVAL),
         }
+    } else {
+        (crate::task::signal::SIGALRM, None, None)
     };
     let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev, want)?;
     if let Err(e) = uaccess::write::<i32>(idp, id) {
@@ -556,6 +578,9 @@ fn its_write(addr: u64, (value, interval): (u64, u64)) -> KResult<()> {
 
 pub fn sys_timer_settime(id: i32, flags: i32, new: u64, old: u64) -> KResult<u64> {
     let p = &current().process;
+    if new == 0 {
+        return Err(EINVAL);
+    }
     let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
     let interval = its_ns([is, ins])?;
     let mut value = its_ns([vs, vns])?;
@@ -623,13 +648,14 @@ fn timerfd(fd: i32) -> KResult<alloc::sync::Arc<crate::timerfd::TimerFd>> {
 
 pub fn sys_timerfd_settime(fd: i32, flags: i32, new: u64, old: u64) -> KResult<u64> {
     use crate::timerfd::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET};
+    // Linux's order: copy the new value, check flags and value, then the fd.
+    let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return Err(EINVAL);
     }
-    let t = timerfd(fd)?;
-    let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
     let interval = its_ns([is, ins])?;
     let value = its_ns([vs, vns])?;
+    let t = timerfd(fd)?;
     let delay = if value == 0 {
         None
     } else if flags & TFD_TIMER_ABSTIME != 0 {

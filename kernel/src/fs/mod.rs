@@ -492,3 +492,24 @@ impl Node for MappedPages {
         self
     }
 }
+
+/// For a device's open node that wraps the inode it was opened from:
+/// chmod, chown and utimes through the fd change that inode, as on Linux.
+#[macro_export]
+macro_rules! forward_inode_attrs {
+    () => {
+        fn set_mode(&self, mode: u32) -> $crate::errno::KResult<()> {
+            self.inode.set_mode(mode)
+        }
+        fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> $crate::errno::KResult<()> {
+            self.inode.set_owner(uid, gid)
+        }
+        fn set_times(
+            &self,
+            atime: Option<$crate::fs::Timespec>,
+            mtime: Option<$crate::fs::Timespec>,
+        ) -> $crate::errno::KResult<()> {
+            self.inode.set_times(atime, mtime)
+        }
+    };
+}

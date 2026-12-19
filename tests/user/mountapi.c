@@ -250,6 +250,12 @@ int main(void) {
     CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == 0);
     CHECK(writable("/m1/y"));
     close(pk);
+    // size and nr_blocks are tmpfs parameters: other filesystems refuse them.
+    pk = fspick(AT_FDCWD, "/proc", 0);
+    CHECK(pk >= 0);
+    CHECK(fsconfig(pk, SET_STRING, "size", "1m", 0) == -1 && errno == EINVAL);
+    CHECK(fsconfig(pk, SET_STRING, "nr_blocks", "1m", 0) == -1 && errno == EINVAL);
+    close(pk);
     printf("fspick ok\n");
 
     // Mounts held by fds: a plain open_tree fd names /m1, not a later bind
@@ -296,7 +302,8 @@ int main(void) {
     fs = fsopen("tmpfs", 1);
     CHECK(fsconfig(fs, SET_STRING, "mode", "999", 0) == -1 && errno == EINVAL);
     CHECK(fsconfig(fs, SET_STRING, "size", "lots", 0) == -1 && errno == EINVAL);
-    CHECK(fsconfig(fs, SET_STRING, "nr_inodes", "10", 0) == -1 && errno == EINVAL);
+    CHECK(fsconfig(fs, SET_STRING, "nr_inodes", "-1", 0) == -1 && errno == EINVAL);
+    CHECK(fsconfig(fs, SET_STRING, "nr_inodes", "3", 0) == 0);
     CHECK(fsconfig(fs, SET_STRING, "mode", "0710", 0) == 0);
     CHECK(fsconfig(fs, SET_STRING, "uid", "1234", 0) == 0);
     CHECK(fsconfig(fs, SET_STRING, "gid", "55", 0) == 0);
@@ -310,12 +317,18 @@ int main(void) {
           st.st_gid == 55);
     struct statfs sf;
     CHECK(fstatfs(mfd, &sf) == 0 && sf.f_blocks * sf.f_bsize == 8192);
+    CHECK(sf.f_files == 3 && sf.f_ffree == 2);
     f = openat(mfd, "big", O_CREAT | O_WRONLY, 0644);
     CHECK(f >= 0);
     CHECK(write(f, buf, 4096) == 4096 && write(f, buf, 4096) == 4096);
     CHECK(write(f, buf, 4096) == -1 && errno == ENOSPC);
     CHECK(ftruncate(f, 0) == 0 && write(f, buf, 4096) == 4096);
     close(f);
+    // The root and two more: the third new inode is refused.
+    CHECK(mkdirat(mfd, "d", 0755) == 0);
+    CHECK(mkdirat(mfd, "e", 0755) == -1 && errno == ENOSPC);
+    CHECK(symlinkat("big", mfd, "l") == -1 && errno == ENOSPC);
+    CHECK(unlinkat(mfd, "d", AT_REMOVEDIR) == 0);
     fs = fsopen("devpts", 1);
     CHECK(fsconfig(fs, SET_STRING, "mode", "0600", 0) == 0);
     CHECK(fsconfig(fs, SET_STRING, "mode", "zz", 0) == -1 && errno == EINVAL);
@@ -323,7 +336,18 @@ int main(void) {
     close(fs);
     pk = fspick(mfd, "", 8);
     CHECK(pk >= 0);
-    CHECK(fsconfig(pk, SET_STRING, "size", "1m", 0) == -1 && errno == EINVAL);
+    // Reconfiguring takes new limits, but not below current use.
+    CHECK(fsconfig(pk, SET_STRING, "size", "1m", 0) == 0);
+    CHECK(fsconfig(pk, SET_STRING, "nr_inodes", "10", 0) == 0);
+    CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == 0);
+    close(pk);
+    CHECK(fstatfs(mfd, &sf) == 0 && sf.f_blocks * sf.f_bsize == 1 << 20 && sf.f_files == 10);
+    pk = fspick(mfd, "", 8);
+    CHECK(fsconfig(pk, SET_STRING, "nr_inodes", "1", 0) == 0);
+    CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == -1 && errno == EINVAL);
+    memset(buf, 0, sizeof buf);
+    CHECK(read(pk, buf, sizeof buf) > 0 &&
+          strcmp(buf, "e tmpfs: Too few inodes for current use\n") == 0);
     close(pk);
     printf("params ok\n");
 

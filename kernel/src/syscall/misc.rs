@@ -158,24 +158,55 @@ fn shstk_prctl(code: i32, features: u64) -> KResult<u64> {
 }
 
 pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
-    if res >= 16 {
-        return Err(EINVAL);
-    }
+    use crate::task::cred::{self, CAP_SYS_RESOURCE};
+    // Linux's order: read the new limit, find the process, check
+    // permission, check the resource and the new limit, then set it and
+    // write the old one.
+    let newl = if new != 0 {
+        Some(uaccess::read::<[u64; 2]>(new)?)
+    } else {
+        None
+    };
     let p = if pid == 0 {
         current().process.clone()
     } else {
         find_process(pid).ok_or(ESRCH)?
     };
-    let cur = p.rlimits.lock()[res as usize];
+    let me = current().process.clone();
+    if !alloc::sync::Arc::ptr_eq(&p, &me) {
+        let c = *me.cred.lock();
+        let t = *p.cred.lock();
+        let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
+            && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
+        let tns = p.ns.lock().user.clone();
+        if !ids && !cred::ns_capable(&tns, CAP_SYS_RESOURCE) {
+            return Err(EPERM);
+        }
+    }
+    if res >= 16 {
+        return Err(EINVAL);
+    }
+    let cur = {
+        let mut rl = p.rlimits.lock();
+        let cur = rl[res as usize];
+        if let Some([s, h]) = newl {
+            if s > h {
+                return Err(EINVAL);
+            }
+            // RLIMIT_NOFILE past fs.nr_open, or a raised hard limit
+            // without CAP_SYS_RESOURCE: EPERM.
+            if res == 7
+                && h > crate::fs::procfs::NR_OPEN.load(core::sync::atomic::Ordering::Relaxed)
+                || h > cur.1 && !cred::capable(CAP_SYS_RESOURCE)
+            {
+                return Err(EPERM);
+            }
+            rl[res as usize] = (s, h);
+        }
+        cur
+    };
     if old != 0 {
         uaccess::write::<[u64; 2]>(old, [cur.0, cur.1])?;
-    }
-    if new != 0 {
-        let [s, h]: [u64; 2] = uaccess::read(new)?;
-        if s > h {
-            return Err(EINVAL);
-        }
-        p.rlimits.lock()[res as usize] = (s, h);
     }
     Ok(0)
 }
@@ -215,12 +246,38 @@ pub fn sys_sysinfo(buf: u64) -> KResult<u64> {
     Ok(0)
 }
 
-pub fn sys_getrandom(buf: u64, len: u64, _flags: u32) -> KResult<u64> {
-    let len = len.min(1 << 20) as usize;
-    let mut v = alloc::vec![0u8; len];
-    crate::dev::fill_random(&mut v);
-    uaccess::write_bytes(buf, &v)?;
-    Ok(len as u64)
+pub fn sys_getrandom(buf: u64, len: u64, flags: u32) -> KResult<u64> {
+    const GRND_NONBLOCK: u32 = 1;
+    const GRND_RANDOM: u32 = 2;
+    const GRND_INSECURE: u32 = 4;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
+        || flags & (GRND_RANDOM | GRND_INSECURE) == GRND_RANDOM | GRND_INSECURE
+    {
+        return Err(EINVAL);
+    }
+    let len = len.min(uaccess::MAX_RW_COUNT);
+    if !uaccess::access_ok(buf, len) {
+        return Err(EFAULT);
+    }
+    // A page at a time, as Linux: a fault or a signal after some bytes
+    // returns what was copied.
+    let mut done = 0u64;
+    let mut v = [0u8; 4096];
+    while done < len {
+        if done > 0 && crate::task::current().signal_pending() {
+            break;
+        }
+        let n = (len - done).min(4096) as usize;
+        crate::dev::fill_random(&mut v[..n]);
+        if let Err(e) = uaccess::write_bytes(buf + done, &v[..n]) {
+            if done == 0 {
+                return Err(e);
+            }
+            break;
+        }
+        done += n as u64;
+    }
+    Ok(done)
 }
 
 pub fn sys_getgroups(size: i32, list: u64) -> KResult<u64> {
@@ -598,6 +655,10 @@ pub fn sys_sched_getscheduler(pid: u32) -> KResult<u64> {
 }
 
 pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
+    // Linux: a null param or negative pid is EINVAL before the lookup.
+    if param == 0 || (pid as i32) < 0 {
+        return Err(EINVAL);
+    }
     let t = sched_target(pid)?;
     let prio = t.sched.lock().1;
     uaccess::write::<i32>(param, prio as i32)?;
@@ -868,11 +929,22 @@ pub fn sys_lsm_list_modules(ids: u64, size: u64, flags: u32) -> KResult<u64> {
     Ok(1)
 }
 
-pub fn sys_lsm_get_self_attr(attr: u32, _ctx: u64, size: u64, flags: u32) -> KResult<u64> {
-    if attr == 0 || flags & !LSM_FLAG_SINGLE != 0 || size == 0 {
+pub fn sys_lsm_get_self_attr(attr: u32, ctx: u64, size: u64, flags: u32) -> KResult<u64> {
+    // Linux security_getselfattr's order.
+    if attr == 0 || size == 0 {
         return Err(EINVAL);
     }
     uaccess::read::<u32>(size)?;
+    if flags != 0 {
+        if flags != LSM_FLAG_SINGLE || ctx == 0 {
+            return Err(EINVAL);
+        }
+        // struct lsm_ctx: id, flags, len, ctx_len; LSM_ID_UNDEF is 0.
+        let [id, _, _, _]: [u64; 4] = uaccess::read(ctx)?;
+        if id == 0 {
+            return Err(EINVAL);
+        }
+    }
     Err(EOPNOTSUPP)
 }
 
@@ -958,8 +1030,9 @@ pub fn sys_quotactl(cmd: u32, special: u64, _id: u32, _addr: u64) -> KResult<u64
     if ty >= 3 {
         return Err(EINVAL);
     }
-    if subcmd == Q_SYNC && special == 0 {
-        return Ok(0);
+    if special == 0 {
+        // Only Q_SYNC works without a device (Linux).
+        return if subcmd == Q_SYNC { Ok(0) } else { Err(ENODEV) };
     }
     let path = uaccess::read_cstr(special, 4096)?;
     let r = super::fs::lookup_at(super::fs::AT_FDCWD, &path, true)?;
@@ -1175,6 +1248,10 @@ pub fn sys_init_module(image: u64, len: u64, _param_values: u64) -> KResult<u64>
     if len < 64 {
         return Err(ENOEXEC);
     }
+    // Linux vmallocs the whole image first: more than RAM is ENOMEM.
+    if len >> 12 > crate::mm::frame::stats().1 as u64 {
+        return Err(ENOMEM);
+    }
     let _ = uaccess::read_vec(image, 64)?;
     Err(ENOEXEC)
 }
@@ -1188,8 +1265,12 @@ pub fn sys_finit_module(fd: i32, _param_values: u64, flags: u32) -> KResult<u64>
         return Err(EINVAL);
     }
     let f = super::fs::file(fd)?;
-    if f.node.kind() != crate::fs::Kind::File {
+    // Linux idempotent_init_module, then kernel_read_file.
+    if !f.readable() {
         return Err(EBADF);
+    }
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EINVAL);
     }
     if f.writable() {
         return Err(ETXTBSY);

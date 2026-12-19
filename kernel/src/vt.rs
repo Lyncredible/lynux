@@ -756,6 +756,7 @@ impl Vcs {
 }
 
 impl Node for Vcs {
+    crate::forward_inode_attrs!();
     fn stat(&self) -> Stat {
         self.inode.stat()
     }

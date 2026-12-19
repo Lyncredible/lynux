@@ -589,14 +589,17 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
             .filter(|p| p.pgid() == pg && p.zombie.lock().is_none())
             .collect()
     };
-    if targets.is_empty() {
+    // kill(-1) in the first pid namespace always has targets on Linux (its
+    // kernel threads), so it never gives ESRCH there.
+    if targets.is_empty() && !(pid == -1 && ns.is_init()) {
         return Err(ESRCH);
     }
     if sig > 64 {
         return Err(EINVAL);
     }
-    // Only permitted targets get it; EPERM if there were none (as Linux).
-    let mut any = false;
+    // Only permitted targets get it. EPERM if there were none, except for
+    // kill(-1), which ignores EPERM (as Linux).
+    let mut any = pid == -1;
     for p in targets {
         if super::cred::may_signal(&me.process, &p, sig) {
             any = true;

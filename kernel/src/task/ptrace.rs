@@ -1117,8 +1117,33 @@ pub fn sys_process_vm(
     flags: u64,
     write: bool,
 ) -> KResult<u64> {
-    if flags != 0 || lcnt > 1024 || rcnt > 1024 {
+    // Linux's order: flags, the local iovecs (nothing to do if they are
+    // empty), the remote ones (nothing to do if they cover no page), and
+    // only then the target.
+    if flags != 0 {
         return Err(EINVAL);
+    }
+    let read_iov = |base: u64, n: u64| -> KResult<Vec<(u64, usize)>> {
+        if n > 1024 {
+            return Err(EINVAL);
+        }
+        let mut v = Vec::new();
+        for i in 0..n {
+            let [b, l]: [u64; 2] = uaccess::read(base + i * 16)?;
+            if (l as i64) < 0 {
+                return Err(EINVAL);
+            }
+            v.push((b, l as usize));
+        }
+        Ok(v)
+    };
+    let local = read_iov(liov, lcnt)?;
+    if local.iter().all(|x| x.1 == 0) {
+        return Ok(0);
+    }
+    let remote = read_iov(riov, rcnt)?;
+    if remote.iter().all(|x| x.1 == 0) {
+        return Ok(0);
     }
     // Any thread id works, as on Linux.
     let t = match crate::pidns::find_task(pid) {
@@ -1131,16 +1156,6 @@ pub fn sys_process_vm(
         return Err(EPERM);
     }
     let mm = t.mm();
-    let read_iov = |base: u64, n: u64| -> KResult<Vec<(u64, usize)>> {
-        let mut v = Vec::new();
-        for i in 0..n {
-            let [b, l]: [u64; 2] = uaccess::read(base + i * 16)?;
-            v.push((b, l as usize));
-        }
-        Ok(v)
-    };
-    let local = read_iov(liov, lcnt)?;
-    let remote = read_iov(riov, rcnt)?;
     let total: usize = local
         .iter()
         .map(|x| x.1)
