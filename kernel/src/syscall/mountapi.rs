@@ -389,7 +389,12 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 if s.fstype == "tmpfs" && (s.opts.pages.is_some() || s.opts.inodes.is_some()) {
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;
-                    let r = crate::fs::tmpfs::reconfigure(dev, s.opts.pages, s.opts.inodes);
+                    let r = crate::fs::tmpfs::reconfigure(
+                        dev,
+                        s.opts.pages,
+                        s.opts.inodes,
+                        s.opts.inode64,
+                    );
                     if let Err(m) = r {
                         s.log.push_back(format!("e tmpfs: {m}\n"));
                         return Err(EINVAL);

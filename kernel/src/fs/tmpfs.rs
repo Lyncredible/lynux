@@ -327,6 +327,22 @@ struct Limit {
     inodes: u64,
     iused: u64,
     root: Weak<TmpNode>,
+    /// The root mode, uid and gid given at mount time, and inode64, shown
+    /// in the mount table.
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    inode64: bool,
+}
+
+/// A new instance's options (limits in pages and inodes, 0: unlimited).
+pub struct SbOpts {
+    pub pages: u64,
+    pub inodes: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub inode64: bool,
 }
 
 /// Mounted tmpfs instances by device. An entry goes once its root is gone.
@@ -339,27 +355,66 @@ pub fn default_limit() -> u64 {
     frame::stats().1 as u64 / 2
 }
 
-/// Count the instance rooted at `root` (its root inode included), limited
-/// to `pages` data pages and `inodes` inodes (0: unlimited).
-pub fn set_limits(root: &Arc<TmpNode>, pages: u64, inodes: u64) {
+/// Count the instance rooted at `root` (its root inode included), with its
+/// limits and the options the mount table shows.
+pub fn set_limits(root: &Arc<TmpNode>, o: SbOpts) {
     let mut l = LIMITS.lock();
     l.retain(|_, e| e.root.strong_count() > 0);
     l.insert(
         root.dev,
         Limit {
-            pages,
+            pages: o.pages,
             used: 0,
-            inodes,
+            inodes: o.inodes,
             iused: 1,
             root: Arc::downgrade(root),
+            mode: o.mode & 0o7777,
+            uid: o.uid,
+            gid: o.gid,
+            inode64: o.inode64,
         },
     );
+}
+
+/// The instance's options for the mount table, as Linux's
+/// shmem_show_options: limits, mode, uid and gid only where they differ
+/// from the defaults, then inode64 (or inode32) always.
+pub fn show_options(dev: u64) -> alloc::string::String {
+    use alloc::format;
+    let l = LIMITS.lock();
+    let Some(e) = l.get(&dev) else {
+        return ",inode64".into();
+    };
+    let half = default_limit();
+    let mut s = alloc::string::String::new();
+    if e.pages != half {
+        s += &format!(",size={}k", e.pages * 4);
+    }
+    if e.inodes != half {
+        s += &format!(",nr_inodes={}", e.inodes);
+    }
+    if e.mode != 0o1777 {
+        s += &format!(",mode={:03o}", e.mode);
+    }
+    if e.uid != 0 {
+        s += &format!(",uid={}", e.uid);
+    }
+    if e.gid != 0 {
+        s += &format!(",gid={}", e.gid);
+    }
+    s += if e.inode64 { ",inode64" } else { ",inode32" };
+    s
 }
 
 /// Change the limits of instance `dev` on reconfigure (None: unchanged; 0:
 /// unlimited). As Linux: an unlimited instance can't be limited after the
 /// fact, nor limited below what it uses. Err: the message for the log.
-pub fn reconfigure(dev: u64, pages: Option<u64>, inodes: Option<u64>) -> Result<(), &'static str> {
+pub fn reconfigure(
+    dev: u64,
+    pages: Option<u64>,
+    inodes: Option<u64>,
+    inode64: Option<bool>,
+) -> Result<(), &'static str> {
     let mut l = LIMITS.lock();
     let (cur_pages, used, cur_inodes, iused) = l
         .get(&dev)
@@ -383,6 +438,7 @@ pub fn reconfigure(dev: u64, pages: Option<u64>, inodes: Option<u64>) -> Result<
     if let Some(e) = l.get_mut(&dev) {
         e.pages = pages.unwrap_or(e.pages);
         e.inodes = inodes.unwrap_or(e.inodes);
+        e.inode64 = inode64.unwrap_or(e.inode64);
     }
     Ok(())
 }

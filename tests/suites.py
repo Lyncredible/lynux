@@ -298,6 +298,13 @@ def register(test):
         "Operation not permitted", "ABI last-pid-skip skipped", "ABI last-pid-zero not-init",
         "TEST PASS sysctl",
     ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("sys-tools", "init=/bin/sh -- /tests/sys-tools.sh", [
+        "ABI findmnt tmpfs  rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
+        "ABI statf tmpfs 4096 4096 256 256", "ABI root 710 12 34",
+        "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI bind tmpfs  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

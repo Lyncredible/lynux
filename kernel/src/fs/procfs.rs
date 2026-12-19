@@ -2795,6 +2795,7 @@ fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
 fn fs_options(fstype: &str, dev: u64) -> String {
     match fstype {
         "devpts" => crate::pty::show_options(dev),
+        "tmpfs" => crate::fs::tmpfs::show_options(dev),
         _ => String::new(),
     }
 }
