@@ -1,5 +1,8 @@
-//! ITIMER_REAL / alarm and POSIX timers (timer_create): deadlines checked by
-//! the timer tick, delivering a signal to the process or one thread.
+//! Interval timers (setitimer: ITIMER_REAL / alarm, ITIMER_VIRTUAL,
+//! ITIMER_PROF) and POSIX timers (timer_create): deadlines checked by the
+//! timer tick, delivering a signal to the process or one thread. A timer on
+//! a CPU-time clock counts that process's or thread's CPU time instead of
+//! wall time.
 //!
 //! A POSIX timer expiry queues a `Note` in its target's pending set
 //! (signal::send_timer), where dequeue consumes it (`consumed`). A timer has
@@ -10,8 +13,37 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-/// Timer id used for ITIMER_REAL.
+/// Timer ids used for setitimer's ITIMER_REAL, ITIMER_VIRTUAL and
+/// ITIMER_PROF (`-1 - which`).
 const ITIMER: i32 = -1;
+const ITIMER_LAST: i32 = -3;
+
+/// What a CPU-time timer counts: a process's or one thread's time.
+#[derive(Clone)]
+pub enum CpuSrc {
+    Process(Weak<Process>),
+    Thread(Weak<Task>),
+}
+
+/// A CPU-time clock: the source and Linux's CPUCLOCK kind (0 PROF: user
+/// plus system, 1 VIRT: user only, 2 SCHED: user plus system).
+#[derive(Clone)]
+pub struct CpuClock {
+    pub src: CpuSrc,
+    pub kind: i32,
+}
+
+impl CpuClock {
+    /// The clock's current value in ns; None once its process or thread
+    /// is gone.
+    fn now(&self) -> Option<u64> {
+        let (u, s) = match &self.src {
+            CpuSrc::Process(p) => super::acct::process_times(&*p.upgrade()?),
+            CpuSrc::Thread(t) => t.upgrade()?.times.get(),
+        };
+        Some(if self.kind == 1 { u } else { u + s })
+    }
+}
 
 /// (timer id, overrun, sigval) of a consumed timer notification.
 pub type TimerInfo = (i32, u32, u64);
@@ -38,6 +70,22 @@ struct Timer {
     /// sigev_signo); and a creation sequence number.
     sev: (i32, i32),
     seq: u64,
+    /// A CPU-time clock: deadlines are in that clock's ns.
+    cpu: Option<CpuClock>,
+}
+
+/// The current time on a timer's clock (None: its CPU clock's owner is gone).
+fn clock_now(cpu: &Option<CpuClock>, mono: u64) -> Option<u64> {
+    match cpu {
+        None => Some(mono),
+        Some(c) => c.now(),
+    }
+}
+
+/// A timer's clock, cloned out so its time can be read without STATE held
+/// (reading CPU time takes the process's thread list lock).
+fn cpu_of(p: &Process, id: i32) -> Option<Option<CpuClock>> {
+    STATE.lock().timers.get(&(p.pid, id)).map(|x| x.cpu.clone())
 }
 
 static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -112,22 +160,35 @@ fn new_timer(
         last_overrun: 0,
         sev: (0, signo as i32),
         seq: SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+        cpu: None,
     }
 }
 
-/// ITIMER_REAL: set (value, interval) in ns; returns the previous (remaining, interval).
-pub fn set(p: &Arc<Process>, value: u64, interval: u64) -> (u64, u64) {
-    let now = crate::arch::time::monotonic_ns();
+/// setitimer: set interval timer `which` (0 REAL, 1 VIRTUAL, 2 PROF) to
+/// (value, interval) in ns; returns the previous (remaining, interval).
+pub fn set(p: &Arc<Process>, which: i32, value: u64, interval: u64) -> (u64, u64) {
+    let cpu = (which != 0).then(|| CpuClock {
+        src: CpuSrc::Process(Arc::downgrade(p)),
+        kind: if which == 1 { 1 } else { 0 },
+    });
+    let now = clock_now(&cpu, crate::arch::time::monotonic_ns()).unwrap_or(0);
+    let signo = match which {
+        0 => super::signal::SIGALRM,
+        1 => super::signal::SIGVTALRM,
+        _ => super::signal::SIGPROF,
+    };
     let mut st = STATE.lock();
-    let x = st
-        .timers
-        .entry((p.pid, ITIMER))
-        .or_insert_with(|| new_timer(p, 1, super::signal::SIGALRM, None, 0));
+    let x = st.timers.entry((p.pid, ITIMER - which)).or_insert_with(|| {
+        let mut t = new_timer(p, 1, signo, None, 0);
+        t.cpu = cpu;
+        t
+    });
     arm(x, now, value, interval)
 }
 
-pub fn get(p: &Arc<Process>) -> (u64, u64) {
-    gettime(p, ITIMER).unwrap_or((0, 0))
+/// getitimer: (remaining, interval) of interval timer `which`.
+pub fn get(p: &Arc<Process>, which: i32) -> (u64, u64) {
+    remaining(p, ITIMER - which).unwrap_or((0, 0))
 }
 
 /// timer_create: returns the new id (`want`, if given: EBUSY if taken).
@@ -140,6 +201,7 @@ pub fn create(
     value: Option<u64>,
     sev: (i32, i32),
     want: Option<i32>,
+    cpu: Option<CpuClock>,
 ) -> crate::errno::KResult<i32> {
     let mut st = STATE.lock();
     let id = match want {
@@ -151,36 +213,41 @@ pub fn create(
     };
     let mut t = new_timer(p, clock, signo, thread, value.unwrap_or(id as u64));
     t.sev = sev;
+    t.cpu = cpu;
     st.timers.insert((p.pid, id), t);
     Ok(id)
 }
 
 pub fn settime(p: &Process, id: i32, value: u64, interval: u64) -> Option<(u64, u64)> {
-    let now = crate::arch::time::monotonic_ns();
+    // Negative ids are internal (the interval timers), never a POSIX timer.
+    if id < 0 {
+        return None;
+    }
+    let now = clock_now(&cpu_of(p, id)?, crate::arch::time::monotonic_ns()).unwrap_or(0);
     STATE
         .lock()
         .timers
         .get_mut(&(p.pid, id))
-        .filter(|_| id >= 0)
         .map(|x| arm(x, now, value, interval))
 }
 
 pub fn gettime(p: &Process, id: i32) -> Option<(u64, u64)> {
-    let now = crate::arch::time::monotonic_ns();
-    // Negative ids are internal (ITIMER_REAL), never a POSIX timer.
-    STATE
-        .lock()
-        .timers
-        .get(&(p.pid, id))
-        .filter(|_| id >= 0)
-        .map(|x| {
-            let rem = if x.deadline == 0 {
-                0
-            } else {
-                x.deadline.saturating_sub(now).max(1)
-            };
-            (rem, x.interval)
-        })
+    if id < 0 {
+        return None;
+    }
+    remaining(p, id)
+}
+
+fn remaining(p: &Process, id: i32) -> Option<(u64, u64)> {
+    let now = clock_now(&cpu_of(p, id)?, crate::arch::time::monotonic_ns()).unwrap_or(0);
+    STATE.lock().timers.get(&(p.pid, id)).map(|x| {
+        let rem = if x.deadline == 0 {
+            0
+        } else {
+            x.deadline.saturating_sub(now).max(1)
+        };
+        (rem, x.interval)
+    })
 }
 
 pub fn clock(p: &Process, id: i32) -> Option<i32> {
@@ -210,12 +277,12 @@ pub fn delete(p: &Process, id: i32) -> bool {
     gone
 }
 
-/// exec drops POSIX timers (ITIMER_REAL survives exec).
+/// exec drops POSIX timers (the interval timers survive exec).
 pub fn exec(p: &Process) {
     STATE
         .lock()
         .timers
-        .retain(|k, _| k.0 != p.pid || k.1 == ITIMER);
+        .retain(|k, _| k.0 != p.pid || (ITIMER_LAST..=ITIMER).contains(&k.1));
     super::signal::purge_timer_notes(p, None);
 }
 
@@ -245,11 +312,29 @@ pub fn tick(now: u64) {
         Timer(Arc<Process>, Option<Arc<Task>>, super::signal::Note, i32),
     }
     let mut fire = Vec::new();
+    // CPU-time timers: read their clocks first, without STATE held.
+    let cpus: Vec<((u32, i32), CpuClock)> = STATE
+        .lock()
+        .timers
+        .iter()
+        .filter(|(_, x)| x.deadline != 0)
+        .filter_map(|(k, x)| Some((*k, x.cpu.clone()?)))
+        .collect();
+    let cpu_now: BTreeMap<(u32, i32), Option<u64>> =
+        cpus.into_iter().map(|(k, c)| (k, c.now())).collect();
     {
         let mut st = STATE.lock();
         st.timers.retain(|k, x| {
             let Some(p) = x.proc.upgrade() else {
                 return false;
+            };
+            let now = match &x.cpu {
+                None => now,
+                // Armed since the clocks were read: next tick.
+                Some(_) => match cpu_now.get(k) {
+                    Some(Some(n)) => *n,
+                    _ => return true,
+                },
             };
             if x.deadline == 0 || x.deadline > now {
                 return true;
@@ -267,7 +352,7 @@ pub fn tick(now: u64) {
             if x.signo == 0 {
                 return true;
             }
-            if k.1 == ITIMER {
+            if (ITIMER_LAST..=ITIMER).contains(&k.1) {
                 fire.push(Fire::Alarm(p, x.signo));
                 return true;
             }

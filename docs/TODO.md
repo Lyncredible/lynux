@@ -124,5 +124,5 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 103 | [IPv4 multicast on UDP sockets](tasks/103-multicast.md) | [~] |
 | 104 | [tmpfs size and inode limits](tasks/104-tmpfs-limits.md) | [~] |
 | 107 | [Syscalls with bad arguments fail as Linux](tasks/107-bad-args.md) | [~] |
+| 108 | [CPU-time timers](tasks/108-cpu-timers.md) | [~] |
 | 109 | [/proc/sys as Linux lays it out](tasks/109-sysctl.md) | [~] |
-| 108 | [CPU-time timers](tasks/108-cpu-timers.md) | [ ] |
