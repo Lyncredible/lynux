@@ -1,14 +1,18 @@
 # 108. CPU-time timers
 
-Linux counts down some timers in CPU time rather than wall time. Lynux
-accepts them but never fires them.
+Linux counts down some timers in CPU time rather than wall time.
 
-- [ ] setitimer(ITIMER_VIRTUAL) and setitimer(ITIMER_PROF): count user
-  time (and user plus system time for ITIMER_PROF) and send SIGVTALRM or
-  SIGPROF. Today both store nothing and getitimer reads zero.
-- [ ] timer_create on CLOCK_PROCESS_CPUTIME_ID (2), CLOCK_THREAD_CPUTIME_ID
-  (3) and the per-process and per-thread CPU clock ids that clock_getcpuclockid
-  and pthread_getcpuclockid return. Today these are EINVAL.
-- [ ] RLIMIT_CPU: SIGXCPU at the soft limit and SIGKILL at the hard limit.
-- [ ] A test that burns CPU and checks each timer fires, verified against the
-  Linux reference kernel.
+- [x] setitimer(ITIMER_VIRTUAL) and setitimer(ITIMER_PROF) count user time
+  (user plus system for ITIMER_PROF) and send SIGVTALRM or SIGPROF;
+  getitimer reads the time left. Neither runs while the process sleeps.
+- [x] timer_create on CLOCK_PROCESS_CPUTIME_ID (2), CLOCK_THREAD_CPUTIME_ID
+  (3) and the clock ids that clock_getcpuclockid and pthread_getcpuclockid
+  return, with relative and absolute (TIMER_ABSTIME) times. A thread clock
+  must be a thread of the caller's own process (EINVAL otherwise).
+- [x] RLIMIT_CPU: SIGXCPU at the soft limit, which then moves up a second
+  (so the signal repeats each second, as Linux), and SIGKILL at the hard
+  limit.
+- [x] Test cputimers burns CPU and checks each timer; it passes on the
+  Linux reference kernel too.
+- [ ] CPU time is counted in whole timer ticks, so a CPU timer fires on
+  the tick after its deadline (Linux is finer with a tickless kernel).

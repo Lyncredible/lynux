@@ -147,6 +147,7 @@ pub fn tick(user: bool, ticks: Option<u64>) {
             st[1].fetch_add(1, Ordering::Relaxed);
         }
         crate::cgroup::charge_cpu(&t.process, user, TICK_NS);
+        cpu_limit(&t.process);
     }
     if ticks.is_some_and(|t| t.is_multiple_of(5 * crate::arch::time::HZ)) {
         // Every 5 s, as Linux: load = load*e + n*(1-e).
@@ -155,6 +156,29 @@ pub fn tick(user: bool, ticks: Option<u64>) {
             let v = l.load(Ordering::Relaxed);
             l.store((v * e + n * (2048 - e)) >> 11, Ordering::Relaxed);
         }
+    }
+}
+
+/// RLIMIT_CPU, as Linux's check_process_timers: SIGKILL at the hard limit;
+/// SIGXCPU at the soft limit, which then moves up a second so the signal
+/// repeats each second of CPU time.
+fn cpu_limit(p: &alloc::sync::Arc<Process>) {
+    let (soft, hard) = p.rlimits.lock()[0];
+    if soft == u64::MAX {
+        return;
+    }
+    let (u, s) = process_times(p);
+    let secs = (u + s) / 1_000_000_000;
+    if secs >= hard {
+        super::signal::send_process(p, super::signal::SIGKILL);
+    } else if secs >= soft {
+        {
+            let mut rl = p.rlimits.lock();
+            if rl[0].0 == soft && soft < rl[0].1 {
+                rl[0].0 = soft + 1;
+            }
+        }
+        super::signal::send_process(p, super::signal::SIGXCPU);
     }
 }
 

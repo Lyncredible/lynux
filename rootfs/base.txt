@@ -115,6 +115,29 @@ cmd:chsh
 /usr/lib/x86_64-linux-gnu/security/pam_shells.so
 /usr/lib/x86_64-linux-gnu/security/pam_rootok.so
 /usr/lib/x86_64-linux-gnu/security/pam_permit.so
+# Account tools from shadow (tests/scripts/account-tools.sh), with a real
+# password database: /etc/shadow and /etc/gshadow (rootfs/overlay) and
+# pam_unix in rootfs/overlay/etc/pam.d. passwd, su, chfn, gpasswd and
+# newgrp are setuid root, as on the host.
+cmd:useradd
+cmd:usermod
+cmd:userdel
+cmd:groupadd
+cmd:groupmod
+cmd:groupdel
+cmd:gpasswd
+cmd:passwd
+cmd:chpasswd
+cmd:chage
+cmd:chfn
+cmd:su
+cmd:newgrp
+cmd:pwck
+cmd:grpck
+/usr/sbin/unix_chkpwd
+/usr/lib/x86_64-linux-gnu/security/pam_unix.so
+/usr/lib/x86_64-linux-gnu/security/pam_deny.so
+/etc/login.defs
 # File capabilities, ambient capabilities and securebits (libcap2-bin).
 /usr/sbin/setcap
 /usr/sbin/getcap
