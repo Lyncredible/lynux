@@ -426,6 +426,7 @@ pub fn sys_alarm(secs: u32) -> KResult<u64> {
     let p = &current().process;
     let old = crate::task::itimer::set(
         p,
+        0,
         if secs == 0 {
             0
         } else {
@@ -447,20 +448,14 @@ pub fn sys_setitimer(which: i32, new: u64, old: u64) -> KResult<u64> {
     if !valid(is, iu) || !valid(vs, vu) {
         return Err(EINVAL);
     }
-    match which {
-        0 => {}
-        // ITIMER_VIRTUAL, ITIMER_PROF: not run yet (task 108).
-        1 | 2 => {
-            if old != 0 {
-                uaccess::write::<[i64; 4]>(old, [0; 4])?;
-            }
-            return Ok(0);
-        }
-        _ => return Err(EINVAL),
+    // ITIMER_REAL counts wall time; ITIMER_VIRTUAL user CPU time and
+    // ITIMER_PROF user plus system CPU time.
+    if !(0..=2).contains(&which) {
+        return Err(EINVAL);
     }
     let interval = is as u64 * 1_000_000_000 + iu as u64 * 1000;
     let value = vs as u64 * 1_000_000_000 + vu as u64 * 1000;
-    let (ov, oi) = crate::task::itimer::set(&current().process, value, interval);
+    let (ov, oi) = crate::task::itimer::set(&current().process, which, value, interval);
     if old != 0 {
         uaccess::write::<[i64; 4]>(
             old,
@@ -476,11 +471,10 @@ pub fn sys_setitimer(which: i32, new: u64, old: u64) -> KResult<u64> {
 }
 
 pub fn sys_getitimer(which: i32, cur: u64) -> KResult<u64> {
-    let (v, i) = match which {
-        0 => crate::task::itimer::get(&current().process),
-        1 | 2 => (0, 0),
-        _ => return Err(EINVAL),
-    };
+    if !(0..=2).contains(&which) {
+        return Err(EINVAL);
+    }
+    let (v, i) = crate::task::itimer::get(&current().process, which);
     uaccess::write::<[i64; 4]>(
         cur,
         [
@@ -499,9 +493,44 @@ const SIGEV_NONE: i32 = 1;
 const SIGEV_THREAD_ID: i32 = 4;
 const TIMER_ABSTIME: i32 = 1;
 
-fn timer_clock(clock: i32) -> KResult<i32> {
+/// A clock timer_create accepts; for a CPU-time clock, what it counts.
+fn timer_clock(clock: i32) -> KResult<Option<crate::task::itimer::CpuClock>> {
+    use crate::task::itimer::{CpuClock, CpuSrc};
+    let t = current();
     match clock {
-        0 | 1 | 7 | 8 | 9 | 11 => Ok(clock),
+        0 | 1 | 7 | 8 | 9 | 11 => Ok(None),
+        // CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID: the caller.
+        2 => Ok(Some(CpuClock {
+            src: CpuSrc::Process(alloc::sync::Arc::downgrade(&t.process)),
+            kind: 2,
+        })),
+        3 => Ok(Some(CpuClock {
+            src: CpuSrc::Thread(alloc::sync::Arc::downgrade(&crate::task::current_arc())),
+            kind: 2,
+        })),
+        // ~pid << 3 | kind, bit 2 for a thread (only the caller's own).
+        id if id < 0 && id & 3 != 3 => {
+            let pid = (!(id >> 3)) as u32;
+            let src = if id & 4 != 0 {
+                let th = if pid == 0 {
+                    Some(crate::task::current_arc())
+                } else {
+                    crate::pidns::find_task(pid)
+                };
+                let th = th
+                    .filter(|x| alloc::sync::Arc::ptr_eq(&x.process, &t.process))
+                    .ok_or(EINVAL)?;
+                CpuSrc::Thread(alloc::sync::Arc::downgrade(&th))
+            } else {
+                let p = if pid == 0 {
+                    Some(t.process.clone())
+                } else {
+                    crate::pidns::find_process(pid)
+                };
+                CpuSrc::Process(alloc::sync::Arc::downgrade(&p.ok_or(EINVAL)?))
+            };
+            Ok(Some(CpuClock { src, kind: id & 3 }))
+        }
         _ => Err(EINVAL),
     }
 }
@@ -515,7 +544,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
     } else {
         Some(uaccess::read(sevp)?)
     };
-    timer_clock(clock)?;
+    let cpu = timer_clock(clock)?;
     let t = current();
     let p = &t.process;
     // The id to use is in *idp (0..INT_MAX).
@@ -555,7 +584,7 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
     } else {
         (crate::task::signal::SIGALRM, None, None)
     };
-    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev, want)?;
+    let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev, want, cpu)?;
     if let Err(e) = uaccess::write::<i32>(idp, id) {
         crate::task::itimer::delete(p, id);
         return Err(e);
