@@ -289,12 +289,21 @@ pub fn init(cmdline: &str) {
     }
     let mut s = CONSOLE.st.lock();
     s.termios = Termios::default();
+    // The serial console as Linux's 8250 driver sets it up with no
+    // console= options: 9600 baud, CLOCAL, no IUTF8, and no window size
+    // (a serial line has none) unless tty.rows= and tty.cols= give one.
+    s.termios.cflag = 0o6275; // B9600 | CS8 | CREAD | HUPCL | CLOCAL
+    s.termios.iflag &= !0o40000;
+    s.termios.ispeed = 9600;
+    s.termios.ospeed = 9600;
+    s.rows = 0;
+    s.cols = 0;
     for a in cmdline.split(' ') {
         if let Some(v) = a.strip_prefix("tty.rows=") {
-            s.rows = v.parse().unwrap_or(24);
+            s.rows = v.parse().unwrap_or(0);
         }
         if let Some(v) = a.strip_prefix("tty.cols=") {
-            s.cols = v.parse().unwrap_or(80);
+            s.cols = v.parse().unwrap_or(0);
         }
     }
 }
