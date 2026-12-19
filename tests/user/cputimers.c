@@ -56,6 +56,19 @@ static void *spinner(void *a) {
     return NULL;
 }
 
+// Burns 300 ms of its own CPU time, then arms abs_tm (main's
+// CLOCK_THREAD_CPUTIME_ID timer) for 40 ms past main's clock.
+static timer_t abs_tm;
+static clockid_t main_clock;
+static void *abs_setter(void *a) {
+    (void)a;
+    burn(CLOCK_THREAD_CPUTIME_ID, 300, 0);
+    long long t = cpu_ns(main_clock) + 40000000LL;
+    struct itimerspec ts = {{0, 0}, {t / 1000000000LL, t % 1000000000LL}};
+    CHECK(timer_settime(abs_tm, TIMER_ABSTIME, &ts, NULL) == 0);
+    return NULL;
+}
+
 int main(void) {
     for (int s = 1; s < 65; s++)
         if (s != SIGKILL && s != SIGSTOP)
@@ -129,10 +142,44 @@ int main(void) {
     CHECK(timer_settime(tm, 0, &ts, NULL) == 0);
     for (int i = 0; i < 100 && !got[SIGWINCH]; i++)
         sleep_ms(20);
+    // A timer on the thread's clock outlives the thread: once it exits the
+    // timer reads as disarmed and timer_settime fails with ESRCH.
+    timer_t dead;
+    ev.sigev_signo = SIGPWR;
+    CHECK(timer_create(thread_clock, &ev, &dead) == 0);
+    ts.it_value.tv_sec = 10;
+    ts.it_interval.tv_sec = 1;
+    CHECK(timer_settime(dead, 0, &ts, NULL) == 0);
+    ts.it_value.tv_sec = 0;
+    ts.it_interval.tv_sec = 0;
     thread_done = 1;
     pthread_join(th, NULL);
     CHECK(got[SIGWINCH] == 1);
     CHECK(timer_delete(tm) == 0);
+    // join returns before Linux reaps the thread; give it a moment.
+    sleep_ms(200);
+    struct itimerspec dcur;
+    memset(&dcur, 0xff, sizeof dcur);
+    CHECK(timer_gettime(dead, &dcur) == 0);
+    CHECK(dcur.it_value.tv_sec == 0 && dcur.it_value.tv_nsec == 0 && dcur.it_interval.tv_sec == 0 &&
+          dcur.it_interval.tv_nsec == 0);
+    errno = 0;
+    CHECK(timer_settime(dead, 0, &ts, NULL) == -1 && errno == ESRCH);
+    CHECK(timer_delete(dead) == 0);
+
+    // TIMER_ABSTIME on a CLOCK_THREAD_CPUTIME_ID timer, set from another
+    // thread: the time is on the creating thread's clock, not the setter's.
+    ev.sigev_signo = SIGWINCH;
+    got[SIGWINCH] = 0;
+    CHECK(timer_create(CLOCK_THREAD_CPUTIME_ID, &ev, &abs_tm) == 0);
+    CHECK(pthread_getcpuclockid(pthread_self(), &main_clock) == 0);
+    CHECK(pthread_create(&th, NULL, abs_setter, NULL) == 0);
+    pthread_join(th, NULL);
+    sleep_ms(100); // no CPU time on this thread: nothing fires
+    CHECK(got[SIGWINCH] == 0);
+    burn(CLOCK_THREAD_CPUTIME_ID, 1000, SIGWINCH);
+    CHECK(got[SIGWINCH] == 1);
+    CHECK(timer_delete(abs_tm) == 0);
 
     // clock_getcpuclockid for the caller's own process.
     clockid_t pc;
