@@ -51,6 +51,8 @@ pub(super) struct FsOpts {
     pub(super) inode64: Option<bool>,
     /// devpts options.
     pub(super) pts: crate::pty::Opts,
+    /// proc options.
+    pub(super) proc: crate::fs::procfs::ProcOpts,
 }
 
 fn octal(v: &str) -> Option<u32> {
@@ -111,7 +113,10 @@ pub(super) fn fs_param(
         ("devpts", "uid" | "gid" | "mode" | "ptmxmode" | "max" | "newinstance") => {
             crate::pty::parse_opt(key, val, &mut o.pts).map_err(|_| bad())?;
         }
-        ("devpts", _) if !super::mountapi::known_param(ty, key) => {
+        ("proc", "hidepid" | "gid" | "subset") => {
+            crate::fs::procfs::parse_opt(key, val, &mut o.proc).map_err(|_| bad())?;
+        }
+        ("devpts" | "proc", _) if !super::mountapi::known_param(ty, key) => {
             return Err(format!("{ty}: Unknown parameter '{key}'"));
         }
         _ => {}
@@ -122,7 +127,7 @@ pub(super) fn fs_param(
 /// mount(2)'s data string for `ty` ("key=value,flag,...").
 fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
     let mut o = FsOpts::default();
-    if data == 0 || !matches!(ty, "tmpfs" | "devpts") {
+    if data == 0 || !matches!(ty, "tmpfs" | "devpts" | "proc") {
         return Ok(o);
     }
     let d = uaccess::read_cstr(data, 4096)?;
@@ -166,6 +171,10 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             // devpts: the options become those given (defaults otherwise).
             if info.fstype == "devpts" {
                 crate::pty::reconfigure(info.dev, data_opts("devpts", data)?.pts);
+            }
+            // proc: the options given change, the rest stay.
+            if info.fstype == "proc" {
+                crate::fs::procfs::reconfigure(&t.node, data_opts("proc", data)?.proc);
             }
             path::set_sb_ro(info.dev, ro);
         }
@@ -287,7 +296,7 @@ pub(super) fn new_fs(
             path::set_sb_owner(dev, &root, &crate::userns::current());
             (r, dev)
         }
-        "proc" => (crate::fs::procfs::root(), 0),
+        "proc" => (crate::fs::procfs::new_instance(opts.proc), 0),
         "sysfs" => (crate::fs::sysfs::build(), 0),
         "cgroup2" => (crate::cgroup::mount_root(), 0),
         "mqueue" => {

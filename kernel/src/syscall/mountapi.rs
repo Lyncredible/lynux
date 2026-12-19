@@ -350,10 +350,10 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                     s.opts.pages = o.pages;
                     s.opts.inodes = o.inodes;
                 }
-                // Otherwise reconfiguring changes only ro/rw (and devpts
-                // options); anything else that would change the filesystem
-                // is refused, not ignored.
-                _ if s.pick.is_some() && s.fstype != "devpts" => {
+                // Otherwise reconfiguring changes only ro/rw (and devpts and
+                // proc options); anything else that would change the
+                // filesystem is refused, not ignored.
+                _ if s.pick.is_some() && !matches!(s.fstype.as_str(), "devpts" | "proc") => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
                         || matches!(
                             k.as_str(),
@@ -405,6 +405,11 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;
                     crate::pty::reconfigure(dev, s.opts.pts);
+                }
+                // proc takes the options set here and keeps the rest.
+                if s.fstype == "proc" {
+                    path::sb_admin(node.stat().dev)?;
+                    crate::fs::procfs::reconfigure(&node, s.opts.proc);
                 }
                 if let Some(ro) = s.ro {
                     let dev = node.stat().dev;

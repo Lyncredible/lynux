@@ -1,5 +1,6 @@
 //! /proc: process and system information.
 use super::*;
+use crate::sync::SpinLock;
 use crate::task::{self, Process};
 use alloc::boxed::Box;
 use alloc::format;
@@ -2779,7 +2780,7 @@ fn limits_text(p: &Process) -> String {
 
 /// The mounts of `pid`'s mount namespace that `pid` can reach from its
 /// root, relative to it (its root entry first).
-fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
+fn ns_mounts(pid: u32) -> Vec<(super::path::MountInfo, Arc<dyn Node>)> {
     let p = task::find_process(pid).unwrap_or_else(|| task::current().process.clone());
     let ns = p.ns.lock().mnt.clone();
     let rp = p
@@ -2788,21 +2789,34 @@ fn ns_mounts(pid: u32) -> Vec<super::path::MountInfo> {
         .first()
         .map(|t| t.fs().lock().root_path.clone())
         .unwrap_or_else(|| "/".into());
-    super::path::visible_mounts(&ns, &rp)
+    super::path::mount_entries_in(&ns)
+        .into_iter()
+        .filter_map(|m| {
+            let t = super::path::beneath(&m.info.target, &rp)?;
+            Some((
+                super::path::MountInfo {
+                    target: t,
+                    ..m.info
+                },
+                m.root,
+            ))
+        })
+        .collect()
 }
 
 /// Filesystem-specific options shown after the generic ones.
-fn fs_options(fstype: &str, dev: u64) -> String {
+fn fs_options(fstype: &str, dev: u64, root: &Arc<dyn Node>) -> String {
     match fstype {
         "devpts" => crate::pty::show_options(dev),
         "tmpfs" => crate::fs::tmpfs::show_options(dev),
+        "proc" => show_options(root),
         _ => String::new(),
     }
 }
 
 fn mounts(pid: u32) -> String {
     let mut s = String::new();
-    for m in ns_mounts(pid) {
+    for (m, root) in ns_mounts(pid) {
         if m.target == "/" && m.fstype == "rootfs" {
             s += "rootfs / rootfs rw 0 0\n";
             continue;
@@ -2818,7 +2832,7 @@ fn mounts(pid: u32) -> String {
                 "rw"
             },
             if m.nosuid { ",nosuid" } else { "" },
-            fs_options(&m.fstype, m.dev)
+            fs_options(&m.fstype, m.dev, &root)
         );
     }
     s
@@ -2856,7 +2870,7 @@ fn mountinfo(pid: u32) -> String {
             m.info.fstype,
             m.info.source,
             so,
-            fs_options(&m.info.fstype, m.info.dev)
+            fs_options(&m.info.fstype, m.info.dev, &m.root)
         );
     }
     s
@@ -3167,7 +3181,183 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
     })
 }
 
+/// proc mount options as parsed: only those given are applied.
+#[derive(Clone, Copy, Default)]
+pub struct ProcOpts {
+    hidepid: Option<u8>,
+    gid: Option<u32>,
+    subset_pid: Option<bool>,
+}
+
+/// One proc mount's options (Linux proc_fs_info).
+#[derive(Clone, Copy, Default)]
+struct Opts {
+    /// 0 off, 1 noaccess, 2 invisible, 4 ptraceable.
+    hidepid: u8,
+    /// Members of this group see every process (hidepid 1 and 2).
+    gid: Option<u32>,
+    /// subset=pid: only the process directories and self, thread-self.
+    subset_pid: bool,
+}
+
+impl Opts {
+    fn apply(&mut self, o: ProcOpts) {
+        if let Some(h) = o.hidepid {
+            self.hidepid = h;
+        }
+        if let Some(g) = o.gid {
+            self.gid = Some(g);
+        }
+        if let Some(sp) = o.subset_pid {
+            self.subset_pid = sp;
+        }
+    }
+
+    /// Linux has_pid_permissions: may the caller see (`min` 2) or enter
+    /// (`min` 1) the directory of process `pid`?
+    fn allows(&self, pid: u32, min: u8) -> bool {
+        let Some(p) = task::find_process(pid) else {
+            return true;
+        };
+        let ptraceable = || crate::task::cred::may_access(&task::current().process, &p);
+        if self.hidepid == 4 {
+            return ptraceable();
+        }
+        if self.hidepid < min || self.gid.is_some_and(super::perm::in_group) {
+            return true;
+        }
+        ptraceable()
+    }
+}
+
+/// Parse proc mount option `key`.
+pub fn parse_opt(key: &str, val: Option<&str>, o: &mut ProcOpts) -> KResult<()> {
+    let v = val.ok_or(EINVAL)?;
+    match key {
+        // Numbers as Linux's kstrtouint with base 0 ("02", "0x2", "+2").
+        "hidepid" => {
+            o.hidepid = Some(match kstrtou32(v.as_bytes(), 0) {
+                Ok(n @ (0 | 1 | 2 | 4)) => n as u8,
+                Ok(_) => return Err(EINVAL),
+                Err(_) => match v {
+                    "off" => 0,
+                    "noaccess" => 1,
+                    "invisible" => 2,
+                    "ptraceable" => 4,
+                    _ => return Err(EINVAL),
+                },
+            })
+        }
+        "gid" => {
+            let id = kstrtou32(v.as_bytes(), 0).map_err(|_| EINVAL)?;
+            o.gid = Some(crate::userns::down(id, true).ok_or(EINVAL)?);
+        }
+        // A comma-separated list; empty elements are skipped, but the value
+        // itself can't be empty.
+        "subset" => {
+            if v.is_empty() {
+                return Err(EINVAL);
+            }
+            let mut pid = false;
+            for e in v.split(',').filter(|e| !e.is_empty()) {
+                if e != "pid" {
+                    return Err(EINVAL);
+                }
+                pid = true;
+            }
+            o.subset_pid = Some(pid);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The options of each proc mount, by its root directory.
+static INSTANCES: crate::sync::SpinLock<Vec<(usize, alloc::sync::Weak<SpinLock<Opts>>)>> =
+    crate::sync::SpinLock::new(Vec::new());
+
+fn instance(root: &Arc<dyn Node>) -> Option<Arc<SpinLock<Opts>>> {
+    let key = Arc::as_ptr(root) as *const () as usize;
+    let mut v = INSTANCES.lock();
+    v.retain(|(_, w)| w.strong_count() > 0);
+    v.iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, w)| w.upgrade())
+}
+
+/// A new proc mount with options `o`.
+pub fn new_instance(o: ProcOpts) -> Arc<dyn Node> {
+    let mut opts = Opts::default();
+    opts.apply(o);
+    let inst = Arc::new(SpinLock::new(opts));
+    let r = root_with(Some(inst.clone()));
+    let key = Arc::as_ptr(&r) as *const () as usize;
+    INSTANCES.lock().push((key, Arc::downgrade(&inst)));
+    r
+}
+
+/// remount of the proc mount whose root is `root`: apply the options
+/// given, keep the rest (Linux proc_reconfigure).
+pub fn reconfigure(root: &Arc<dyn Node>, o: ProcOpts) {
+    if let Some(i) = instance(root) {
+        i.lock().apply(o);
+    }
+}
+
+/// The options of the proc mount whose root is `root`, as /proc/mounts
+/// shows them.
+pub fn show_options(root: &Arc<dyn Node>) -> String {
+    let Some(i) = instance(root) else {
+        return String::new();
+    };
+    let o = *i.lock();
+    let mut s = String::new();
+    if let Some(g) = o.gid {
+        s += &format!(",gid={}", crate::userns::munge(g, true));
+    }
+    if o.hidepid != 0 {
+        let h = match o.hidepid {
+            1 => "noaccess",
+            2 => "invisible",
+            _ => "ptraceable",
+        };
+        s += &format!(",hidepid={h}");
+    }
+    if o.subset_pid {
+        s += ",subset=pid";
+    }
+    s
+}
+
+/// A process directory the caller may not enter (hidepid=noaccess): it
+/// stats as usual, but opening or searching it is EPERM.
+struct Denied(Arc<dyn Node>);
+
+impl Node for Denied {
+    fn stat(&self) -> Stat {
+        self.0.stat()
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Err(EPERM)
+    }
+    fn lookup(&self, _name: &str) -> KResult<Arc<dyn Node>> {
+        Err(EPERM)
+    }
+    fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        Err(EPERM)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 pub fn root() -> Arc<dyn Node> {
+    root_with(None)
+}
+
+fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
+    let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
+    let (lo, go) = (opts.clone(), opts);
     const STATIC: [&str; 19] = [
         "self",
         "thread-self",
@@ -3198,9 +3388,11 @@ pub fn root() -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
-        list: Box::new(|| {
+        list: Box::new(move || {
+            let o = lo();
             let mut v: Vec<(String, Kind)> = STATIC
                 .iter()
+                .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
                         "sys" | "sysvipc" => Kind::Dir,
@@ -3220,19 +3412,26 @@ pub fn root() -> Arc<dyn Node> {
             // uses the mounter's; they agree for `unshare -pf --mount-proc`).
             let mut pids: Vec<u32> = crate::pidns::visible_processes()
                 .iter()
-                .filter(|p| p.pid > 0)
+                .filter(|p| p.pid > 0 && o.allows(p.pid, 2))
                 .map(|p| vnr(p.pid))
                 .collect();
             pids.sort_unstable();
             v.extend(pids.into_iter().map(|p| (p.to_string(), Kind::Dir)));
             v
         }),
-        get: Box::new(|name| {
+        get: Box::new(move |name| {
+            let o = go();
             if let Ok(nr) = name.parse::<u32>() {
                 let p = crate::pidns::find_process(nr)
-                    .filter(|p| p.pid > 0)
+                    .filter(|p| p.pid > 0 && o.allows(p.pid, 2))
                     .ok_or(ENOENT)?;
+                if !o.allows(p.pid, 1) {
+                    return Ok(Arc::new(Denied(pid_dir(p.pid))));
+                }
                 return Ok(pid_dir(p.pid));
+            }
+            if o.subset_pid && !matches!(name, "self" | "thread-self") {
+                return Err(ENOENT);
             }
             let ino = 2 + STATIC.iter().position(|n| *n == name).unwrap_or(50) as u64;
             Ok(match name {

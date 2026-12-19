@@ -28,7 +28,7 @@ with its mode and default.
 - [ ] protected_fifos and protected_regular are kept but not enforced;
   threads-max is not enforced on fork; most other stored values (panic,
   sysrq, printk and so on) change nothing.
-- [ ] The default hostname is "lynux"; Linux starts with "(none)".
+- [x] The default hostname is "(none)", as Linux's (it was "lynux").
 - [ ] kernel.ns_last_pid reads and sets the global pid counter; on Linux
   it belongs to the reader's pid namespace. Writing it needs
   CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN, as on Linux, and the next
