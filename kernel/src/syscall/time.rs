@@ -613,11 +613,13 @@ pub fn sys_timer_settime(id: i32, flags: i32, new: u64, old: u64) -> KResult<u64
     let [is, ins, vs, vns]: [i64; 4] = uaccess::read(new)?;
     let interval = its_ns([is, ins])?;
     let mut value = its_ns([vs, vns])?;
-    if flags & TIMER_ABSTIME != 0 && value != 0 {
+    let abs = flags & TIMER_ABSTIME != 0;
+    // A CPU-time timer's absolute time is on its own clock (itimer::settime).
+    if abs && value != 0 && !crate::task::itimer::is_cpu(p, id) {
         let clock = crate::task::itimer::clock(p, id).ok_or(EINVAL)?;
         value = value.saturating_sub(clock_ns(clock)?).max(1);
     }
-    let prev = crate::task::itimer::settime(p, id, value, interval).ok_or(EINVAL)?;
+    let prev = crate::task::itimer::settime(p, id, value, interval, abs)?;
     if old != 0 {
         its_write(old, prev)?;
     }
