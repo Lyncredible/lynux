@@ -679,19 +679,82 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
     )
 }
 
+/// pidfd_send_signal(2), in Linux's order: the flags (at most one of
+/// PIDFD_SIGNAL_THREAD, _THREAD_GROUP and _PROCESS_GROUP), the pidfd (or
+/// PIDFD_SELF_THREAD, -10000, and PIDFD_SELF_THREAD_GROUP, -10001), the
+/// siginfo, then the target and the signal.
 pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResult<u64> {
-    let _ = info; // siginfo contents are not forwarded
-    // PIDFD_SIGNAL_THREAD_GROUP (2) is the default scope; others unsupported.
-    if flags & !2 != 0 || !(0..=64).contains(&sig) {
+    use crate::task::signal::{
+        SI_TKILL, Sender, init_drops, send_process_info, send_thread_info, sender,
+    };
+    const SIGNAL_THREAD: u32 = 1;
+    const SIGNAL_PROCESS_GROUP: u32 = 4;
+    if flags & !7 != 0 || flags.count_ones() > 1 {
         return Err(EINVAL);
     }
-    let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
+    let me = current_arc();
+    // The process the pidfd names (None once it has exited) and whether it
+    // names one thread (PIDFD_SELF_THREAD).
+    let (target, one_thread) = match fd {
+        -10000 => (Some(me.process.clone()), true),
+        -10001 => (Some(me.process.clone()), false),
+        _ => (crate::pidfd::with(fd, |p| p.live())?, false),
+    };
+    let thread = one_thread && flags == 0 || flags == SIGNAL_THREAD;
+    let pgroup = flags == SIGNAL_PROCESS_GROUP;
+    let given = if info != 0 {
+        let b: [u8; 32] = uaccess::read(info)?;
+        let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        if w(0) as i32 != sig {
+            return Err(EINVAL);
+        }
+        let code = w(8) as i32;
+        // Arbitrary siginfo only to oneself (the calling thread's pid).
+        let to_self = target
+            .as_ref()
+            .is_some_and(|p| alloc::sync::Arc::ptr_eq(p, &me.process) && me.tid == p.pid)
+            && !pgroup;
+        if (code >= 0 || code == SI_TKILL) && !to_self {
+            return Err(EPERM);
+        }
+        Some(Sender {
+            code,
+            pid: w(16),
+            uid: w(20),
+            value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            poll: false,
+        })
+    } else {
+        None
+    };
+    let p = target.ok_or(ESRCH)?;
+    if !(0..=64).contains(&sig) {
+        return Err(EINVAL);
+    }
+    let sig = sig as u32;
+    if pgroup {
+        // kill(-pgid) for the group the process leads.
+        crate::task::signal::kill_pid(-(crate::pidns::vnr(p.pid) as i32), sig)?;
+        return Ok(0);
+    }
     // The signal-0 probe is permission-checked too.
-    if !crate::task::cred::may_signal(&current().process, &p, sig as u32) {
+    if !crate::task::cred::may_signal(&me.process, &p, sig) {
         return Err(EPERM);
     }
-    if sig != 0 && !crate::task::signal::init_drops(&p, sig as u32) {
-        crate::task::signal::send_process(&p, sig as u32);
+    if sig == 0 || init_drops(&p, sig) {
+        return Ok(0);
+    }
+    // As Linux's prepare_kill_siginfo: SI_TKILL to a thread, else SI_USER.
+    let info = given.or_else(|| Some(sender(&p, if thread { SI_TKILL } else { 0 })));
+    if thread {
+        let t = if one_thread && flags == 0 {
+            me.clone()
+        } else {
+            p.threads.lock().first().cloned().ok_or(ESRCH)?
+        };
+        send_thread_info(&t, sig, info)?;
+    } else {
+        send_process_info(&p, sig, info)?;
     }
     Ok(0)
 }

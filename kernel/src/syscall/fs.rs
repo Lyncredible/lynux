@@ -940,7 +940,9 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
 }
 
 pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> {
-    if mode & !7 != 0 {
+    // Only AT_SYMLINK_NOFOLLOW, AT_EACCESS and AT_EMPTY_PATH, checked with
+    // the mode before the path is read (Linux do_faccessat).
+    if mode & !7 != 0 || flags & !(0x100 | 0x200 | AT_EMPTY_PATH) != 0 {
         return Err(EINVAL);
     }
     // Checked as the real ids, or the effective ones with AT_EACCESS; the
@@ -1929,11 +1931,13 @@ pub fn sys_splice(
     len: usize,
     flags: u32,
 ) -> KResult<u64> {
-    if flags & !0xf != 0 {
-        return Err(EINVAL);
-    }
+    // Linux's order: a zero length first, then the flags, the fds, a pipe
+    // given an offset, and the offsets read (EFAULT) before anything else.
     if len == 0 {
         return Ok(0);
+    }
+    if flags & !0xf != 0 {
+        return Err(EINVAL);
     }
     let src = io_file(inp)?;
     let dst = io_file(out)?;
@@ -1941,6 +1945,11 @@ pub fn sys_splice(
     let opipe = crate::pipe::as_end(&*dst.node);
     if (ipipe.is_some() && offin != 0) || (opipe.is_some() && offout != 0) {
         return Err(ESPIPE);
+    }
+    for off in [offout, offin] {
+        if off != 0 {
+            uaccess::read::<i64>(off)?;
+        }
     }
     if !src.readable() || !dst.writable() {
         return Err(EBADF);

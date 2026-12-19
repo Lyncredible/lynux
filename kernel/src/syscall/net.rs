@@ -129,6 +129,17 @@ pub fn sys_bind(fd: i32, addr: u64, len: u32) -> KResult<u64> {
 }
 
 pub fn sys_connect(fd: i32, addr: u64, len: u32) -> KResult<u64> {
+    // Linux looks up the fd (EBADF), copies the address in
+    // (move_addr_to_kernel: a length past sockaddr_storage is EINVAL, a bad
+    // pointer EFAULT), and only then wants a socket (ENOTSOCK).
+    file(fd)?;
+    if len as i32 > 128 || (len as i32) < 0 {
+        return Err(EINVAL);
+    }
+    if len > 0 {
+        let mut b = [0u8; 128];
+        uaccess::read_bytes(addr, &mut b[..len as usize])?;
+    }
     let f = sock(fd)?;
     ops(&f).connect(SockAddr::from_user(addr, len)?, f.nonblock())?;
     Ok(0)
@@ -142,6 +153,12 @@ pub fn sys_listen(fd: i32, backlog: i32) -> KResult<u64> {
 }
 
 pub fn sys_accept4(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<u64> {
+    // Only SOCK_CLOEXEC and SOCK_NONBLOCK, checked after the fd is found
+    // (EBADF) and before it must be a socket (ENOTSOCK).
+    file(fd)?;
+    if flags & !(crate::fd::O_CLOEXEC | crate::fd::O_NONBLOCK) != 0 {
+        return Err(EINVAL);
+    }
     let f = sock(fd)?;
     let (n, peer) = ops(&f).accept(f.nonblock())?;
     peer.to_user(addr, lenp)?;
