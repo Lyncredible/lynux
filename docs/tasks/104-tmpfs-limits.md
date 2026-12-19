@@ -17,9 +17,14 @@
   they differ from the defaults, then inode64 (or inode32 when asked
   for). A remount's new size shows. Test `sys-tools` matches Linux's
   output line for line (tests/compare-tools.sh compares it too).
-- [ ] huge, mpol, quota and noswap. inode32 and inode64 are accepted
-  and ignored, since Lynux inode numbers are always 64-bit.
+- [x] inode32 and inode64 at mount and on reconfigure, by mount(2) or
+  fspick and fsconfig (fsconfig dropped them). Under inode32 new inode
+  numbers wrap within 32 bits, as Linux's shmem_reserve_inode, and
+  switching to inode32 once numbers are past 32 bits is refused ("Current
+  inum too high to switch to 32-bit inums").
+- [ ] huge, mpol, quota and noswap.
 
 Test `tmpfslim` prints the same 48 lines under Ubuntu's
 7.0.0-44-generic kernel (tools/linux-ref.sh) and Lynux. `mountapi`
-covers nr_inodes and limits on fspick for a detached mount.
+covers nr_inodes and limits on fspick for a detached mount, and
+inode32 and inode64 by fspick.

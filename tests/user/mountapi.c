@@ -152,6 +152,20 @@ static int pivot_child(void) {
     return fails;
 }
 
+// Whether the /proc/self/mounts line for `target` contains `want`.
+static int mount_line_has(const char *target, const char *want) {
+    FILE *m = fopen("/proc/self/mounts", "r");
+    char line[512], key[128];
+    int found = 0;
+    snprintf(key, sizeof key, " %s ", target);
+    while (m && fgets(line, sizeof line, m))
+        if (strstr(line, key) && strstr(line, want))
+            found = 1;
+    if (m)
+        fclose(m);
+    return found;
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     mkdir("/proc", 0755);
@@ -377,6 +391,17 @@ int main(void) {
     close(f);
     CHECK(access("/m2/new", F_OK) == 0);
     close(mfd);
+    // inode32 and inode64 by reconfiguration, shown in the mount table.
+    for (int i = 0; i < 2; i++) {
+        const char *flag = i ? "inode64" : "inode32";
+        pk = fspick(AT_FDCWD, "/m2", 0);
+        CHECK(fsconfig(pk, SET_FLAG, flag, 0, 0) == 0);
+        CHECK(fsconfig(pk, CMD_RECONFIGURE, 0, 0, 0) == 0);
+        close(pk);
+        char want[32];
+        snprintf(want, sizeof want, ",%s ", flag);
+        CHECK(mount_line_has("/m2", want));
+    }
     CHECK(umount("/m2") == 0);
     printf("detached ro ok\n");
 
