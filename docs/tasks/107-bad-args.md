@@ -29,8 +29,22 @@ ENOSYS already matches exactly. This task tracks the rest.
   - fsconfig, statx, fstatat, unlinkat, linkat, fchownat, dup3, flock,
     inotify_add_watch and io_uring_register now check flags before the
     fd or path, as Linux.
-- [ ] Other argument values (0, small numbers, huge sizes) are not swept
-  yet.
+- [x] All arguments 0: all 460 syscalls match Linux too (badargs). Fixed
+  on the way:
+  - fchmod, fchown and futimes on an open terminal, /dev/null or other
+    device fd failed with EPERM; they now change the device's inode.
+  - /dev/console is mode 0600, as Linux's devtmpfs makes it.
+  - futimesat and utimensat with a null path work on the dirfd, check the
+    times before the path, and two UTIME_OMITs skip the lookup.
+  - getrlimit and setrlimit with a null pointer are EFAULT; quotactl with
+    no device is ENODEV; sched_getparam with a null pointer is EINVAL.
+  - setns on an fd that is neither a namespace nor a pidfd is EINVAL;
+    finit_module on a non-regular file is EINVAL.
+  - process_vm_readv and process_vm_writev with empty iovecs return 0
+    before looking up the pid; sendfile from a tty into a file is EINVAL.
+  - socketpair stores the fd numbers (EFAULT) before checking the family.
+- [ ] Other argument values (small numbers, huge sizes, valid pointers
+  with garbage) are not swept yet.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.

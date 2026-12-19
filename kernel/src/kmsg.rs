@@ -91,6 +91,7 @@ impl Kmsg {
 }
 
 impl Node for Kmsg {
+    crate::forward_inode_attrs!();
     fn stat(&self) -> Stat {
         self.inode.stat()
     }

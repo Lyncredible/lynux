@@ -255,7 +255,7 @@ pub fn sys_getrandom(buf: u64, len: u64, flags: u32) -> KResult<u64> {
     {
         return Err(EINVAL);
     }
-    let len = len.min(i32::MAX as u64);
+    let len = len.min(uaccess::MAX_RW_COUNT);
     if !uaccess::access_ok(buf, len) {
         return Err(EFAULT);
     }
@@ -655,6 +655,10 @@ pub fn sys_sched_getscheduler(pid: u32) -> KResult<u64> {
 }
 
 pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
+    // Linux: a null param or negative pid is EINVAL before the lookup.
+    if param == 0 || (pid as i32) < 0 {
+        return Err(EINVAL);
+    }
     let t = sched_target(pid)?;
     let prio = t.sched.lock().1;
     uaccess::write::<i32>(param, prio as i32)?;
@@ -1026,8 +1030,9 @@ pub fn sys_quotactl(cmd: u32, special: u64, _id: u32, _addr: u64) -> KResult<u64
     if ty >= 3 {
         return Err(EINVAL);
     }
-    if subcmd == Q_SYNC && special == 0 {
-        return Ok(0);
+    if special == 0 {
+        // Only Q_SYNC works without a device (Linux).
+        return if subcmd == Q_SYNC { Ok(0) } else { Err(ENODEV) };
     }
     let path = uaccess::read_cstr(special, 4096)?;
     let r = super::fs::lookup_at(super::fs::AT_FDCWD, &path, true)?;
@@ -1260,8 +1265,12 @@ pub fn sys_finit_module(fd: i32, _param_values: u64, flags: u32) -> KResult<u64>
         return Err(EINVAL);
     }
     let f = super::fs::file(fd)?;
-    if f.node.kind() != crate::fs::Kind::File {
+    // Linux idempotent_init_module, then kernel_read_file.
+    if !f.readable() {
         return Err(EBADF);
+    }
+    if f.node.kind() != crate::fs::Kind::File {
+        return Err(EINVAL);
     }
     if f.writable() {
         return Err(ETXTBSY);

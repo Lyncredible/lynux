@@ -579,7 +579,7 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
     if pid == i32::MIN {
         return Err(ESRCH);
     }
-    let (cpid, st, ru) = wait_common(sel_global(pid)?, options, true, false)?;
+    let (cpid, st, ru, _) = wait_common(sel_global(pid)?, options, true, false)?;
     if status != 0 && cpid != 0 {
         uaccess::write::<i32>(status, st)?;
     }
@@ -601,14 +601,14 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
     // is written whatever happened (zeroed on an error or no child), so a
     // bad infop gives EFAULT even after an error.
     let r = waitid(idtype, id, options);
-    if let Ok((cpid, _, ru)) = &r {
+    if let Ok((cpid, _, ru, _)) = &r {
         if *cpid != 0 && rusage != 0 {
             uaccess::write_bytes(rusage, ru)?;
         }
     }
     if infop != 0 {
         let mut b = [0u8; 128];
-        if let Ok((cpid, st, _)) = r {
+        if let Ok((cpid, st, _, uid)) = r {
             if cpid != 0 {
                 let (code, status): (i32, i32) = if st == 0xffff {
                     (6, crate::task::signal::SIGCONT as i32) // CLD_CONTINUED
@@ -624,6 +624,7 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
                 b[0..4].copy_from_slice(&(crate::task::signal::SIGCHLD as i32).to_le_bytes());
                 b[8..12].copy_from_slice(&code.to_le_bytes());
                 b[16..20].copy_from_slice(&(cpid as i32).to_le_bytes());
+                b[20..24].copy_from_slice(&uid.to_le_bytes());
                 b[24..28].copy_from_slice(&status.to_le_bytes());
             }
         }
@@ -632,7 +633,7 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
     r.map(|_| 0)
 }
 
-fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144])> {
+fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144], u32)> {
     const VALID: i32 =
         WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x2000_0000 | 0x4000_0000 | i32::MIN;
     if options & !VALID != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
@@ -654,11 +655,12 @@ fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144])> 
     // A PIDFD_NONBLOCK pidfd never blocks: EAGAIN while the child runs.
     let nb = idtype == P_PIDFD && options & WNOHANG == 0 && super::fs::file(id)?.nonblock();
     let opts = if nb { options | WNOHANG } else { options };
-    let (cpid, st, ru) = wait_common(sel, opts, options & WEXITED != 0, options & WNOWAIT != 0)?;
+    let (cpid, st, ru, uid) =
+        wait_common(sel, opts, options & WEXITED != 0, options & WNOWAIT != 0)?;
     if nb && cpid == 0 {
         return Err(EAGAIN);
     }
-    Ok((cpid, st, ru))
+    Ok((cpid, st, ru, uid))
 }
 
 pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
@@ -716,7 +718,7 @@ fn wait_common(
     options: i32,
     exited: bool,
     nowait: bool,
-) -> KResult<(u32, i32, [u8; 144])> {
+) -> KResult<(u32, i32, [u8; 144], u32)> {
     let me = current().process.clone();
     let matches = |c: &Process| -> bool {
         match pid {
@@ -788,6 +790,16 @@ fn wait_common(
     let mut ru = [0u8; 144];
     // The caller's number for the child, taken before reaping releases it.
     let vpid = crate::pidns::vnr(cpid);
+    // The child's real uid, as the caller's user namespace sees it (waitid's
+    // si_uid).
+    let uid = if cpid == 0 {
+        0
+    } else {
+        let c = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
+        let c = c.or_else(|| crate::pidns::find_process(cpid));
+        c.map(|c| crate::userns::munge(c.cred.lock().uid, false))
+            .unwrap_or(0)
+    };
     if cpid != 0 && (st & 0x7f != 0x7f) && st != 0xffff {
         // Usage of the exited child (and its reaped children), reported even
         // with WNOWAIT; reaping and accounting happen only without it.
@@ -812,7 +824,7 @@ fn wait_common(
             }
         }
     }
-    Ok((vpid, st, ru))
+    Ok((vpid, st, ru, uid))
 }
 
 // Process ids below are global; the caller's numbers are translated
@@ -959,6 +971,14 @@ pub fn sys_setns(fd: i32, nstype: u64) -> KResult<u64> {
     if let Some(n) = f.node.as_any().downcast_ref::<crate::ns::NsFile>() {
         crate::ns::setns_file(n, nstype)?;
         return Ok(0);
+    }
+    // Neither a namespace file nor a pidfd: EINVAL (Linux).
+    if f.node
+        .as_any()
+        .downcast_ref::<crate::pidfd::PidFd>()
+        .is_none()
+    {
+        return Err(EINVAL);
     }
     let p = crate::pidfd::with(fd, |p| p.live())?.ok_or(ESRCH)?;
     crate::ns::setns_process(&p, nstype)?;

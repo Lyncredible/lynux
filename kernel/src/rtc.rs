@@ -91,6 +91,7 @@ fn from_tm(tm: [i32; 9]) -> KResult<u64> {
 }
 
 impl Node for Rtc {
+    crate::forward_inode_attrs!();
     fn stat(&self) -> Stat {
         self.inode.stat()
     }

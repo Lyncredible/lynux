@@ -1517,19 +1517,9 @@ pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
     Ok(0)
 }
 
-/// A utimensat time and whether it is explicit (not UTIME_NOW/OMIT).
-fn timespec_at(p: u64) -> KResult<(Option<Timespec>, bool)> {
-    let sec: i64 = uaccess::read(p)?;
-    let nsec: i64 = uaccess::read(p + 8)?;
-    Ok(match nsec {
-        0x3fff_ffff => (Some(Timespec::now()), false), // UTIME_NOW
-        0x3fff_fffe => (None, false),                  // UTIME_OMIT
-        _ => (Some(Timespec { sec, nsec }), true),
-    })
-}
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
 
-/// Setting explicit times needs ownership (EPERM); setting them to now
-/// also works with write permission (EACCES otherwise).
 fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
     match perm::owner(n) {
         Ok(()) => Ok(()),
@@ -1538,49 +1528,82 @@ fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
     }
 }
 
-pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
-    let (n, r) = if p == 0 {
+/// Linux do_utimes: a null path with a real dirfd works on that fd; then
+/// vfs_utimes checks the nanoseconds. `times` is [(sec, nsec); 2].
+fn do_utimes(dirfd: i32, p: u64, times: Option<[(i64, i64); 2]>, flags: u32) -> KResult<u64> {
+    let (n, r) = if p == 0 && dirfd != AT_FDCWD {
+        if flags != 0 {
+            return Err(EINVAL);
+        }
         let f = file(dirfd)?;
         (f.node.clone(), Via::Fd(f))
     } else {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
         lookup_flags_path(dirfd, p, flags)?
     };
-    deny_ro_via(&n, &r)?;
-    let (a, m) = if times == 0 {
-        (Some(Timespec::now()), Some(Timespec::now()))
-    } else {
-        let ((a, ea), (m, em)) = (timespec_at(times)?, timespec_at(times + 16)?);
-        if a.is_none() && m.is_none() {
-            return Ok(0);
+    let valid = |ns: i64| ns == UTIME_NOW || ns == UTIME_OMIT || (0..=999_999_999).contains(&ns);
+    let mut times = times;
+    if let Some([(_, an), (_, mn)]) = times {
+        if !valid(an) || !valid(mn) {
+            return Err(EINVAL);
         }
-        may_set_times(&*n, ea || em)?;
-        (a, m)
-    };
-    if times == 0 {
-        may_set_times(&*n, false)?;
+        if an == UTIME_NOW && mn == UTIME_NOW {
+            times = None;
+        }
     }
+    deny_ro_via(&n, &r)?;
+    let now = Timespec::now();
+    let (a, m) = match times {
+        None => {
+            may_set_times(&*n, false)?;
+            (Some(now), Some(now))
+        }
+        Some([(asec, ans), (msec, mns)]) => {
+            let conv = |sec: i64, nsec: i64| match nsec {
+                UTIME_NOW => Some(now),
+                UTIME_OMIT => None,
+                _ => Some(Timespec { sec, nsec }),
+            };
+            let explicit = |ns: i64| ns != UTIME_NOW && ns != UTIME_OMIT;
+            may_set_times(&*n, explicit(ans) || explicit(mns))?;
+            (conv(asec, ans), conv(msec, mns))
+        }
+    };
     n.set_times(a, m)?;
     notify(&n, &r, crate::inotify::IN_ATTRIB);
     Ok(0)
 }
 
-pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
-    let n = lookup_flags(dirfd, p, 0)?;
-    may_set_times(&*n, times != 0)?;
-    if times == 0 {
-        n.set_times(Some(Timespec::now()), Some(Timespec::now()))?;
+pub fn sys_utimensat(dirfd: i32, p: u64, times: u64, flags: u32) -> KResult<u64> {
+    // Linux copies the times first; two UTIME_OMITs do nothing at all, not
+    // even the lookup.
+    let t = if times == 0 {
+        None
     } else {
-        let a = Timespec {
-            sec: uaccess::read(times)?,
-            nsec: uaccess::read::<i64>(times + 8)? * 1000,
-        };
-        let m = Timespec {
-            sec: uaccess::read(times + 16)?,
-            nsec: uaccess::read::<i64>(times + 24)? * 1000,
-        };
-        n.set_times(Some(a), Some(m))?;
-    }
-    Ok(0)
+        let [as_, an, ms, mn]: [i64; 4] = uaccess::read(times)?;
+        if an == UTIME_OMIT && mn == UTIME_OMIT {
+            return Ok(0);
+        }
+        Some([(as_, an), (ms, mn)])
+    };
+    do_utimes(dirfd, p, t, flags)
+}
+
+/// utimes and futimesat: timevals, checked before the path.
+pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
+    let t = if times == 0 {
+        None
+    } else {
+        let [as_, au, ms, mu]: [i64; 4] = uaccess::read(times)?;
+        let ok = |u: i64| (0..1_000_000).contains(&u);
+        if !ok(au) || !ok(mu) {
+            return Err(EINVAL);
+        }
+        Some([(as_, au * 1000), (ms, mu * 1000)])
+    };
+    do_utimes(dirfd, p, t, 0)
 }
 
 pub fn sys_utime(p: u64, times: u64) -> KResult<u64> {
@@ -2514,6 +2537,16 @@ pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     r
 }
 
+/// Whether lseek works on the node (Linux FMODE_LSEEK). A node-level seek
+/// hook is asked with an invalid whence, which none of them acts on.
+fn lseekable(n: &Arc<dyn Node>) -> bool {
+    match n.seek(0, u32::MAX) {
+        None => !n.is_stream(),
+        Some(Err(ESPIPE)) => false,
+        Some(_) => true,
+    }
+}
+
 fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     // Checks in Linux's order (sendfile64, do_sendfile, rw_verify_area).
     let off = if offp != 0 {
@@ -2537,6 +2570,12 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
         return Err(EBADF);
     }
     if fo.flags() & O_APPEND != 0 {
+        return Err(EINVAL);
+    }
+    // Into anything but a pipe Linux splices through an internal pipe,
+    // which needs a seekable input (splice_direct_to_actor), even for 0
+    // bytes: a tty or socket input is EINVAL.
+    if fo.node.kind() != Kind::Fifo && !lseekable(&fi.node) {
         return Err(EINVAL);
     }
     let mut off = off.map(|o| o as u64);
