@@ -21,6 +21,7 @@ echo x > /tmp/f; exec 5</tmp/f; [ "$(readlink /proc/$$/fd/5)" = /tmp/f ] || fail
 # A new session that takes the console as its terminal shows the serial
 # line behind it, as Linux does.
 setsid -c ps -o pid,tty,comm | grep -q 'ttyS0 *ps' || fail ps
-stty -a | grep -q 'rows 24; columns 80' || fail stty
-[ "$(stty size)" = "24 80" ] || fail "stty size"
+# The serial console as Linux sets it up: 9600 baud and no window size.
+stty -a | grep -q 'speed 9600 baud; rows 0; columns 0' || fail stty
+[ "$(stty size)" = "0 0" ] || fail "stty size"
 echo "TEST PASS proc"
