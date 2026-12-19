@@ -338,9 +338,9 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 }
                 "ro" => s.ro = Some(true),
                 "rw" => s.ro = Some(false),
-                // Reconfiguring tmpfs takes new size and inode limits (mode
-                // and owners are accepted and ignored, as Linux's
-                // shmem_reconfigure).
+                // Reconfiguring tmpfs takes new size and inode limits and
+                // inode32/inode64 (mode and owners are accepted and
+                // ignored, as Linux's shmem_reconfigure).
                 _ if s.pick.is_some() && s.fstype == "tmpfs" => {
                     let mut o = s.opts.clone();
                     if let Err(m) = fs_param("tmpfs", &k, v.as_deref(), &mut o) {
@@ -349,6 +349,7 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                     }
                     s.opts.pages = o.pages;
                     s.opts.inodes = o.inodes;
+                    s.opts.inode64 = o.inode64;
                 }
                 // Otherwise reconfiguring changes only ro/rw (and devpts and
                 // proc options); anything else that would change the
@@ -386,7 +387,11 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let node = s.pick.clone().ok_or(EBUSY)?;
-                if s.fstype == "tmpfs" && (s.opts.pages.is_some() || s.opts.inodes.is_some()) {
+                if s.fstype == "tmpfs"
+                    && (s.opts.pages.is_some()
+                        || s.opts.inodes.is_some()
+                        || s.opts.inode64.is_some())
+                {
                     let dev = node.stat().dev;
                     path::sb_admin(dev)?;
                     let r = crate::fs::tmpfs::reconfigure(

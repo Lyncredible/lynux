@@ -119,7 +119,7 @@ impl TmpNode {
             _ => Data::Special,
         };
         let n = Arc::new_cyclic(|me| TmpNode {
-            ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+            ino: next_ino(dev),
             generation: crate::dev::random_u64() as u32,
             dev,
             sysfs,
@@ -435,12 +435,27 @@ pub fn reconfigure(
             return Err("Too few inodes for current use");
         }
     }
+    if inode64 == Some(false) && NEXT_INO.load(Ordering::Relaxed) > u32::MAX as u64 {
+        return Err("Current inum too high to switch to 32-bit inums");
+    }
     if let Some(e) = l.get_mut(&dev) {
         e.pages = pages.unwrap_or(e.pages);
         e.inodes = inodes.unwrap_or(e.inodes);
         e.inode64 = inode64.unwrap_or(e.inode64);
     }
     Ok(())
+}
+
+/// A new inode number for instance `dev`: under inode32 it wraps within
+/// 32 bits, skipping 0, as Linux's shmem_reserve_inode.
+fn next_ino(dev: u64) -> u64 {
+    let n = NEXT_INO.fetch_add(1, Ordering::Relaxed);
+    let inode32 = LIMITS.lock().get(&dev).is_some_and(|e| !e.inode64);
+    if inode32 && n > u32::MAX as u64 {
+        (n - 1) % u32::MAX as u64 + 1
+    } else {
+        n
+    }
 }
 
 /// Charge one page to `dev`'s limit (false: full).
