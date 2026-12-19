@@ -338,9 +338,21 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 }
                 "ro" => s.ro = Some(true),
                 "rw" => s.ro = Some(false),
-                // Reconfiguring changes only ro/rw (and devpts options);
-                // anything else that would change the filesystem is
-                // refused, not ignored.
+                // Reconfiguring tmpfs takes new size and inode limits (mode
+                // and owners are accepted and ignored, as Linux's
+                // shmem_reconfigure).
+                _ if s.pick.is_some() && s.fstype == "tmpfs" => {
+                    let mut o = s.opts.clone();
+                    if let Err(m) = fs_param("tmpfs", &k, v.as_deref(), &mut o) {
+                        s.log.push_back(format!("e {m}\n"));
+                        return Err(EINVAL);
+                    }
+                    s.opts.pages = o.pages;
+                    s.opts.inodes = o.inodes;
+                }
+                // Otherwise reconfiguring changes only ro/rw (and devpts
+                // options); anything else that would change the filesystem
+                // is refused, not ignored.
                 _ if s.pick.is_some() && s.fstype != "devpts" => {
                     if fs_param(&s.fstype, &k, v.as_deref(), &mut FsOpts::default()).is_err()
                         || matches!(
@@ -374,6 +386,15 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let node = s.pick.clone().ok_or(EBUSY)?;
+                if s.fstype == "tmpfs" && (s.opts.pages.is_some() || s.opts.inodes.is_some()) {
+                    let dev = node.stat().dev;
+                    path::sb_admin(dev)?;
+                    let r = crate::fs::tmpfs::reconfigure(dev, s.opts.pages, s.opts.inodes);
+                    if let Err(m) = r {
+                        s.log.push_back(format!("e tmpfs: {m}\n"));
+                        return Err(EINVAL);
+                    }
+                }
                 // devpts takes the options set here, defaults for the rest.
                 if s.fstype == "devpts" {
                     let dev = node.stat().dev;

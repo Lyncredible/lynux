@@ -44,7 +44,9 @@ pub(super) struct FsOpts {
     uid: Option<u32>,
     gid: Option<u32>,
     /// tmpfs size limit in pages (0: unlimited).
-    pages: Option<u64>,
+    pub(super) pages: Option<u64>,
+    /// tmpfs inode limit (0: unlimited).
+    pub(super) inodes: Option<u64>,
     /// devpts options.
     pub(super) pts: crate::pty::Opts,
 }
@@ -97,8 +99,9 @@ pub(super) fn fs_param(
             o.pages = Some(bytes.div_ceil(4096));
         }
         ("tmpfs", "nr_blocks") => o.pages = Some(size(v()?).ok_or_else(bad)?),
+        ("tmpfs", "nr_inodes") => o.inodes = Some(size(v()?).ok_or_else(bad)?),
         ("tmpfs", "huge") if val == Some("never") => {}
-        ("tmpfs", "nr_inodes" | "huge" | "mpol" | "quota" | "usrquota" | "grpquota") => {
+        ("tmpfs", "huge" | "mpol" | "quota" | "usrquota" | "grpquota") => {
             return Err(format!("{ty}: '{key}' not supported"));
         }
         ("devpts", "uid" | "gid" | "mode" | "ptmxmode" | "max" | "newinstance") => {
@@ -124,6 +127,9 @@ fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
             Some((k, v)) => (k, Some(v)),
             None => (item, None),
         };
+        if ty == "tmpfs" && !super::mountapi::known_param(ty, k) {
+            return Err(EINVAL);
+        }
         fs_param(ty, k, v, &mut o).map_err(|_| EINVAL)?;
     }
     Ok(o)
@@ -143,6 +149,11 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             path::sb_admin(info.dev)?;
             if ro && !path::sb_ro(info.dev) && path::sb_has_writers(info.dev) {
                 return Err(EBUSY);
+            }
+            // tmpfs: new size and inode limits from the data string.
+            if crate::fs::tmpfs::is_tmpfs(&t.node) {
+                let o = data_opts("tmpfs", data)?;
+                crate::fs::tmpfs::reconfigure(info.dev, o.pages, o.inodes).map_err(|_| EINVAL)?;
             }
             if let Some(fs) = ext2::fs_of(&t.node) {
                 fs.remount(ro)?;
@@ -251,13 +262,15 @@ pub(super) fn new_fs(
             // unless uid=/gid= say otherwise.
             let (u, g, _) = crate::fs::perm::fs_ids();
             r.set_owner(Some(opts.uid.unwrap_or(u)), Some(opts.gid.unwrap_or(g)))?;
-            if let Some(m) = opts.mode {
-                r.set_mode(m)?;
-            }
+            // Linux's shmem default: a sticky world-writable root.
+            r.set_mode(opts.mode.unwrap_or(0o1777))?;
             let dev = r.stat().dev;
-            if let Some(p) = opts.pages.filter(|&p| p != 0) {
-                crate::fs::tmpfs::set_limit(&r, p);
-            }
+            let half = crate::fs::tmpfs::default_limit();
+            crate::fs::tmpfs::set_limits(
+                &r,
+                opts.pages.unwrap_or(half),
+                opts.inodes.unwrap_or(half),
+            );
             // Superblock owned by the mounter's user namespace.
             let root: Arc<dyn Node> = r.clone();
             path::set_sb_owner(dev, &root, &crate::userns::current());
