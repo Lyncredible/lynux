@@ -38,7 +38,26 @@ fn install(node: Arc<dyn Node>, flags: u32) -> KResult<u64> {
     )
 }
 
+/// The checks Linux makes before any family code (__sys_socket_create,
+/// __sock_create): unknown type flags, then the family's range, then the
+/// type's.
+fn socket_args(domain: u32, ty: u32) -> KResult<()> {
+    const SOCK_TYPE_MASK: u32 = 0xf;
+    const SOCK_MAX: u32 = 11;
+    if ty & !SOCK_TYPE_MASK & !(SOCK_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(EINVAL);
+    }
+    if domain >= 46 {
+        return Err(EAFNOSUPPORT); // NPROTO
+    }
+    if ty & SOCK_TYPE_MASK >= SOCK_MAX {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
+    socket_args(domain, ty)?;
     let kind = ty & 0xf;
     let node: Arc<dyn Node> = match domain as u16 {
         AF_UNIX => match kind {
@@ -72,6 +91,7 @@ pub fn sys_socket(domain: u32, ty: u32, proto: u32) -> KResult<u64> {
 }
 
 pub fn sys_socketpair(domain: u32, ty: u32, _proto: u32, sv: u64) -> KResult<u64> {
+    socket_args(domain, ty)?;
     if domain as u16 != AF_UNIX {
         return Err(EOPNOTSUPP);
     }
@@ -114,7 +134,21 @@ pub fn sys_accept4(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<u64> {
     install(n, flags)
 }
 
+/// MSG_CMSG_COMPAT: refused from 64-bit callers.
+const MSG_CMSG_COMPAT: u32 = 0x8000_0000;
+
+/// Linux's import_ubuf: the buffer is range-checked (EFAULT) before the
+/// fd is looked at; a length past MAX_RW_COUNT is cut to it.
+fn ubuf(buf: u64, len: u64) -> KResult<u64> {
+    let len = len.min(uaccess::MAX_RW_COUNT);
+    if !uaccess::access_ok(buf, len) {
+        return Err(EFAULT);
+    }
+    Ok(len)
+}
+
 pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
+    let len = ubuf(buf, len)?;
     let f = sock(fd)?;
     let data = uaccess::read_vec(buf, len as usize)?;
     let to = if addr != 0 {
@@ -149,6 +183,7 @@ fn send_anc(
 }
 
 pub fn sys_recvfrom(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, lenp: u64) -> KResult<u64> {
+    let len = ubuf(buf, len)?;
     let f = sock(fd)?;
     let mut data = vec![0u8; (len as usize).min(1 << 20)];
     let (n, from, _) = ops(&f).recvfrom(&mut data, flags, f.nonblock())?;
@@ -378,16 +413,25 @@ fn recvmsg_copyout(
 }
 
 pub fn sys_sendmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
     let f = sock(fd)?;
     sendmsg_one(&f, m, flags)
 }
 
 pub fn sys_recvmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
     let f = sock(fd)?;
     recvmsg_one(&f, m, flags, false)
 }
 
 pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
     let f = sock(fd)?;
     let mut i = 0;
     while i < n.min(1024) {
@@ -405,7 +449,10 @@ pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
 /// recvmmsg: like Linux, the timeout is checked after each received datagram
 /// (a blocking receive itself is not bounded); the remaining time is written back.
 pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResult<u64> {
-    let f = sock(fd)?;
+    // Linux: flags, then the timeout, then the fd.
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
     let end = if timeout != 0 {
         let [sec, nsec]: [i64; 2] = uaccess::read(timeout)?;
         if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -421,6 +468,7 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResul
     } else {
         None
     };
+    let f = sock(fd)?;
     let mut i = 0;
     let mut fl = flags;
     while i < n.min(1024) {

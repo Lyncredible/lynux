@@ -61,10 +61,14 @@ pub fn sys_rt_sigreturn(tf: &mut TrapFrame) -> KResult<u64> {
     Ok(0)
 }
 
-pub fn sys_rt_sigpending(set: u64) -> KResult<u64> {
+pub fn sys_rt_sigpending(set: u64, size: u64) -> KResult<u64> {
+    // Up to 8 bytes; a shorter size copies only that much (Linux).
+    if size > 8 {
+        return Err(EINVAL);
+    }
     let t = current();
     let p = t.inner.lock().pending | t.process.sig.lock().shared_pending;
-    uaccess::write(set, p)?;
+    uaccess::write_bytes(set, &p.to_le_bytes()[..size as usize])?;
     Ok(0)
 }
 
@@ -189,7 +193,21 @@ pub fn sys_kill(pid: i32, sig: u32) -> KResult<u64> {
     Ok(0)
 }
 
+pub fn sys_tkill(tid: i32, sig: u32) -> KResult<u64> {
+    if tid <= 0 {
+        return Err(EINVAL);
+    }
+    tkill(0, tid, sig)
+}
+
 pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
+    if tid <= 0 || tgid <= 0 {
+        return Err(EINVAL);
+    }
+    tkill(tgid, tid, sig)
+}
+
+fn tkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
     let t = crate::pidns::find_task(tid as u32).ok_or(ESRCH)?;
     if tgid > 0 && crate::pidns::vnr(t.pid()) != tgid as u32 {
         return Err(ESRCH);

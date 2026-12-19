@@ -679,11 +679,19 @@ fn try_ops(s: &mut SemSet, ops: &[SemBuf]) -> KResult<Option<(usize, bool)>> {
 }
 
 pub fn sys_semtimedop(id: i32, sops: u64, nsops: u64, timeout: u64) -> KResult<u64> {
-    if nsops < 1 {
-        return Err(EINVAL);
-    }
+    // Linux's order: copy the timeout, check the count, copy the
+    // operations, then check the id and the timeout's value.
+    let nsops = nsops as u32 as u64;
+    let ts: Option<[i64; 2]> = if timeout != 0 {
+        Some(uaccess::read(timeout)?)
+    } else {
+        None
+    };
     if nsops as usize > SEMOPM {
         return Err(E2BIG);
+    }
+    if nsops < 1 {
+        return Err(EINVAL);
     }
     let mut raw = alloc::vec![0u8; nsops as usize * 6];
     uaccess::read_bytes(sops, &mut raw)?;
@@ -697,8 +705,10 @@ pub fn sys_semtimedop(id: i32, sops: u64, nsops: u64, timeout: u64) -> KResult<u
             )
         })
         .collect();
-    let deadline = if timeout != 0 {
-        let [sec, nsec]: [i64; 2] = uaccess::read(timeout)?;
+    if id < 0 {
+        return Err(EINVAL);
+    }
+    let deadline = if let Some([sec, nsec]) = ts {
         if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
             return Err(EINVAL);
         }
@@ -1031,10 +1041,11 @@ fn wait_result<T>(r: Result<KResult<T>, WaitError>) -> KResult<T> {
 }
 
 pub fn sys_msgsnd(id: i32, msgp: u64, sz: u64, flg: u32) -> KResult<u64> {
-    if sz as usize > MSGMAX || (sz as i64) < 0 {
+    // Linux reads the type before checking the size and id.
+    let ty: i64 = uaccess::read(msgp)?;
+    if sz as usize > MSGMAX || (sz as i64) < 0 || id < 0 {
         return Err(EINVAL);
     }
-    let ty: i64 = uaccess::read(msgp)?;
     if ty < 1 {
         return Err(EINVAL);
     }

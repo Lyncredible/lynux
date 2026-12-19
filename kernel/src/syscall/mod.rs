@@ -238,7 +238,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             Ok(0)
         }
         25 => mm::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]),
-        26 | 162 => mount::sys_sync(), // msync, sync
+        26 => mm::sys_msync(a[0], a[1], i(a[2])),
+        162 => mount::sys_sync(),
         306 => mount::sys_syncfs(i(a[0])),
         // xattrs (not stored yet): no attributes exist, setting is unsupported.
         463..=466 => xattr::sys_xattrat(nr, a),
@@ -338,7 +339,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         124 => proc::sys_getsid(i(a[0])),
         125 => misc::sys_capget(a[0], a[1]),
         126 => misc::sys_capset(a[0], a[1]),
-        127 => sig::sys_rt_sigpending(a[0]),
+        127 => sig::sys_rt_sigpending(a[0], a[1]),
         128 => sig::sys_rt_sigtimedwait(a[0], a[1], a[2], a[3]),
         130 => sig::sys_rt_sigsuspend(a[0], a[1]),
         131 => sig::sys_sigaltstack(a[0], a[1]),
@@ -367,7 +368,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         173 => misc::sys_ioperm(a[0], a[1], i(a[2])),
         179 => misc::sys_quotactl(a[0] as u32, a[1], a[2] as u32, a[3]),
         186 => Ok(crate::pidns::vnr(crate::task::current().tid) as u64),
-        200 => sig::sys_tgkill(-1, i(a[0]), a[1] as u32),
+        200 => sig::sys_tkill(i(a[0]), a[1] as u32),
         201 => time::sys_time(a[0]),
         202 => futex::sys_futex(a[0], i(a[1]), a[2] as u32, a[3], a[4], a[5] as u32),
         203 => misc::sys_sched_setaffinity(a[0], a[1], a[2]),
@@ -385,9 +386,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         254 => sys_inotify_add_watch(i(a[0]), a[1], a[2] as u32),
         255 => sys_inotify_rm_watch(i(a[0]), i(a[1])),
         233 => sys_epoll_ctl(i(a[0]), i(a[1]), i(a[2]), a[3]),
-        232 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), 0),
-        281 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), a[4]),
-        441 => sys_epoll_pwait2(i(a[0]), a[1], i(a[2]), a[3], a[4]),
+        232 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), 0, 8),
+        281 => sys_epoll_pwait(i(a[0]), a[1], i(a[2]), i(a[3]), a[4], a[5]),
+        441 => sys_epoll_pwait2(i(a[0]), a[1], i(a[2]), a[3], a[4], a[5]),
         217 => sys_getdents(i(a[0]), a[1], a[2] as u32, false),
         218 => proc::sys_set_tid_address(a[0]),
         222 => time::sys_timer_create(i(a[0]), a[1], a[2]),
@@ -454,9 +455,9 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
             }
             Ok(0)
         }
-        295 => sys_readv(i(a[0]), a[1], a[2], Some(a[3] as i64)),
+        295 => sys_preadv(i(a[0]), a[1], a[2], a[3] as i64),
         296 if (a[3] as i64) < 0 => Err(EINVAL),
-        296 => sys_pwritev2(i(a[0]), a[1], a[2], a[3] as i64, 0),
+        296 => sys_pwritev(i(a[0]), a[1], a[2], a[3] as i64),
         300 => crate::fanotify::sys_fanotify_init(a[0] as u32, a[1] as u32),
         301 => crate::fanotify::sys_fanotify_mark(i(a[0]), a[1] as u32, a[2], i(a[3]), a[4]),
         302 => misc::sys_prlimit64(a[0] as u32, a[1] as u32, a[2], a[3]),
