@@ -80,7 +80,8 @@ pub struct Stats {
     pub tcp_passive: AtomicU64,
     pub udp_in: AtomicU64,
     pub udp_out: AtomicU64,
-    /// IPv4 echo requests sent and replies received by ping sockets.
+    /// IPv4 echo requests sent (by ping and raw sockets) and replies
+    /// received by ping sockets.
     pub icmp_out_echo: AtomicU64,
     pub icmp_in_echorep: AtomicU64,
 }
