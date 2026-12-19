@@ -216,7 +216,8 @@ pub fn sys_msync(start: u64, len: u64, flags: i32) -> KResult<u64> {
     {
         return Err(EINVAL);
     }
-    let len = len.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
+    // Linux rounds the length up with wrapping (SIZE_MAX becomes 0).
+    let len = len.wrapping_add(PAGE - 1) & !(PAGE - 1);
     let end = start.checked_add(len).ok_or(ENOMEM)?;
     if end == start {
         return Ok(0);

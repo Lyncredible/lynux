@@ -507,8 +507,10 @@ fn timer_clock(clock: i32) -> KResult<i32> {
 }
 
 pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
-    // Linux's order: copy the sigevent, check the clock, then the rest.
-    let raw: Option<[u8; 20]> = if sevp == 0 {
+    // Linux's order: copy the whole 64-byte sigevent, check the clock,
+    // read a requested id (PR_TIMER_CREATE_RESTORE_IDS), then check the
+    // sigevent.
+    let raw: Option<[u8; 64]> = if sevp == 0 {
         None
     } else {
         Some(uaccess::read(sevp)?)
@@ -516,6 +518,19 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
     timer_clock(clock)?;
     let t = current();
     let p = &t.process;
+    // The id to use is in *idp (0..INT_MAX).
+    let want = if p
+        .timer_restore_ids
+        .load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let id = uaccess::read::<i32>(idp)?;
+        if id < 0 {
+            return Err(EINVAL);
+        }
+        Some(id)
+    } else {
+        None
+    };
     let mut sev = (SIGEV_SIGNAL, crate::task::signal::SIGALRM as i32);
     let (signo, thread, value) = if let Some(b) = raw {
         let value = u64::from_le_bytes(b[0..8].try_into().unwrap());
@@ -539,19 +554,6 @@ pub fn sys_timer_create(clock: i32, sevp: u64, idp: u64) -> KResult<u64> {
         }
     } else {
         (crate::task::signal::SIGALRM, None, None)
-    };
-    // PR_TIMER_CREATE_RESTORE_IDS: the id to use is in *idp (0..INT_MAX).
-    let want = if p
-        .timer_restore_ids
-        .load(core::sync::atomic::Ordering::Relaxed)
-    {
-        let id = uaccess::read::<i32>(idp)?;
-        if id < 0 {
-            return Err(EINVAL);
-        }
-        Some(id)
-    } else {
-        None
     };
     let id = crate::task::itimer::create(p, clock, signo, thread.as_ref(), value, sev, want)?;
     if let Err(e) = uaccess::write::<i32>(idp, id) {

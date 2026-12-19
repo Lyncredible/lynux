@@ -252,7 +252,7 @@ pub fn sys_getrandom(buf: u64, len: u64, flags: u32) -> KResult<u64> {
     {
         return Err(EINVAL);
     }
-    let len = len.min(i32::MAX as u64);
+    let len = len.min(uaccess::MAX_RW_COUNT);
     if !uaccess::access_ok(buf, len) {
         return Err(EFAULT);
     }

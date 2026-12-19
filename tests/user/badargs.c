@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -22,6 +23,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef SYS_open_tree_attr
+#define SYS_open_tree_attr 467
+#endif
 
 static const char *linux_minus1[] = {
     "0:9",
@@ -1089,6 +1094,40 @@ static void behavior(void) {
     ERR(syscall(SYS_getrlimit, 99, NULL), EINVAL);
     ERR(syscall(SYS_setrlimit, RLIMIT_NOFILE, NULL), EFAULT);
     CHECK(syscall(SYS_process_vm_readv, 999999, NULL, 0, NULL, 0, 0) == 0);
+
+    // msync rounds the length up with wrapping, so SIZE_MAX becomes 0.
+    void *pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(msync(pg, (size_t)-1, MS_ASYNC) == 0);
+
+    // timer_create copies the whole 64-byte sigevent: 20 bytes at the end
+    // of a mapping is EFAULT.
+    char *two = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(two + 4096, 4096);
+    struct sigevent *tail = (struct sigevent *)(two + 4096 - 20);
+    memset(tail, 0, 20);
+    tail->sigev_notify = SIGEV_NONE;
+    timer_t tid;
+    ERR(syscall(SYS_timer_create, CLOCK_MONOTONIC, tail, &tid), EFAULT);
+
+    // open_tree_attr looks up the path before it checks the attr size.
+    char attr[64] = {0};
+    ERR(syscall(SYS_open_tree_attr, AT_FDCWD, "/nonexistent", 1, attr, 8), ENOENT);
+    ERR(syscall(SYS_open_tree_attr, AT_FDCWD, "/", 1, attr, 8), EINVAL);
+
+    // epoll_wait looks up the fd before it checks maxevents (Linux 7.0).
+    ERR(syscall(SYS_epoll_wait, -1, &ev, 0, 0), EBADF);
+
+    // waitid fills in the child's real uid.
+    pid_t kid = fork();
+    if (kid == 0) {
+        if (setuid(4321) != 0)
+            _exit(9);
+        _exit(3);
+    }
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    CHECK(waitid(P_PID, kid, &si, WEXITED) == 0);
+    CHECK(si.si_pid == kid && si.si_status == 3 && si.si_uid == 4321);
     puts("behavior done");
 }
 

@@ -623,37 +623,48 @@ pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize)
         }
         return sys_open_tree(dfd, p, flags);
     }
-    let known =
-        1 | O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW;
-    if flags & !known != 0 || (flags & AT_RECURSIVE != 0 && flags & 1 == 0) {
-        return Err(EINVAL);
-    }
-    if size > 4096 {
-        return Err(E2BIG);
-    }
-    if size < 32 {
-        return Err(EINVAL);
-    }
-    let mut b = alloc::vec![0u8; size];
-    uaccess::read_bytes(uattr, &mut b)?;
-    if b[32..].iter().any(|&x| x != 0) {
-        return Err(E2BIG);
-    }
-    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-    let (set, clr, prop) = (w(0), w(1), w(2));
-    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
-        return Err(EINVAL);
-    }
-    if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
-        return Err(EINVAL);
-    }
-    if flags & 1 == 0 {
-        if (set | clr | prop) != 0 {
+    // Linux opens the tree first (flags, permission, path), then checks the
+    // attributes (wants_mount_setattr); on an error the new fd is dropped.
+    let fd = sys_open_tree(dfd, p, flags)?;
+    let attrs = (|| -> KResult<(u64, u64, u64)> {
+        if size > 4096 {
+            return Err(E2BIG);
+        }
+        if size < 32 {
+            return Err(EINVAL);
+        }
+        admin()?;
+        let mut b = alloc::vec![0u8; size];
+        uaccess::read_bytes(uattr, &mut b)?;
+        if b[32..].iter().any(|&x| x != 0) {
+            return Err(E2BIG);
+        }
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        let (set, clr, prop) = (w(0), w(1), w(2));
+        if set | clr | prop == 0 {
+            return Ok((0, 0, 0));
+        }
+        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+            return Err(EINVAL);
+        }
+        if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
+            return Err(EINVAL);
+        }
+        if flags & 1 == 0 {
             return Err(EBUSY);
         }
-        return sys_open_tree(dfd, p, flags);
+        Ok((set, clr, prop))
+    })();
+    let (set, clr, _prop) = match attrs {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = crate::task::current().files().lock().close(fd as i32);
+            return Err(e);
+        }
+    };
+    if flags & 1 == 0 {
+        return Ok(fd);
     }
-    let fd = sys_open_tree(dfd, p, flags)?;
     let ro = if set & MOUNT_ATTR_RDONLY != 0 {
         Some(true)
     } else if clr & MOUNT_ATTR_RDONLY != 0 {
