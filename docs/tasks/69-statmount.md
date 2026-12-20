@@ -15,8 +15,12 @@
   device and filesystem type, and the bound directory as mountinfo's root
   field and `STATMOUNT_MNT_ROOT` (findmnt shows `tmpfs[/sub]`); statfs on
   /proc reports PROC_SUPER_MAGIC with zero counts (mountcli test).
-- [ ] Filesystem options in /proc/mounts and mountinfo (tmpfs `inode64`,
-  size/mode/uid/gid when not default; proc `hidepid=`).
+- [x] Filesystem options in /proc/mounts and mountinfo (tmpfs `inode64`,
+  size/mode/uid/gid when not default, tasks 104; proc `hidepid=`, task
+  106).
+- [x] mountinfo's major:minor is the device stat(2) gives the mount's
+  root, as statmount reports it (it showed 0:0 for /, /proc and /sys,
+  whose mount records carry no device). Test `proc` checks / and /proc.
 - [ ] Listing or stating mounts in a foreign mount namespace via `mnt_ns_id`
   (currently scoped to the caller's mount namespace; foreign `mnt_ns_id` returns `ENOENT`).
 

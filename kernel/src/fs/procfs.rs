@@ -2860,12 +2860,15 @@ fn mountinfo(pid: u32) -> String {
         let sb = path::sb_ro(m.info.dev);
         let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
+        // The device stat(2) reports for the mount's root, as statmount
+        // gives it (some mount records carry none).
+        let dev = m.root.stat().dev;
         s += &format!(
             "{} {} {}:{} {} {} {}{},relatime - {} {} {}{}\n",
             m.id,
             m.parent_id,
-            m.info.dev >> 8,
-            m.info.dev & 0xff,
+            (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
+            dev & 0xff | (dev >> 12) & !0xff,
             m.info.root,
             target,
             o,
