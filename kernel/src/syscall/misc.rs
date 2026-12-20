@@ -1252,7 +1252,15 @@ pub fn sys_init_module(image: u64, len: u64, _param_values: u64) -> KResult<u64>
     if len >> 12 > crate::mm::frame::stats().1 as u64 {
         return Err(ENOMEM);
     }
-    let _ = uaccess::read_vec(image, 64)?;
+    // Linux copies the whole image in (EFAULT if any of it can't be read)
+    // before it looks at the ELF header.
+    let mut chunk = alloc::vec![0u8; 4096];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(4096) as usize;
+        uaccess::read_bytes(image.wrapping_add(off), &mut chunk[..n])?;
+        off += n as u64;
+    }
     Err(ENOEXEC)
 }
 
@@ -1283,7 +1291,13 @@ pub fn sys_delete_module(name: u64, _flags: u32) -> KResult<u64> {
     if !crate::task::cred::capable(CAP_SYS_MODULE) {
         return Err(EPERM);
     }
-    let _ = uaccess::read_cstr(name, 64)?;
+    // Linux copies at most MODULE_NAME_LEN - 1 bytes (a longer name is cut,
+    // not refused) and finds no such module.
+    for i in 0..55 {
+        if uaccess::read::<u8>(name.wrapping_add(i))? == 0 {
+            break;
+        }
+    }
     Err(ENOENT)
 }
 

@@ -59,8 +59,29 @@ ENOSYS already matches exactly. This task tracks the rest.
   - SysV IPC ids run 0, 1, 2 as Linux hands them out (cyclic indexes,
     the sequence part moving only when they wrap); every new object
     moved the sequence on, giving 0, 32769, 65538.
-- [ ] Other argument values (huge sizes, valid pointers with garbage)
-  are not swept yet.
+- [x] All six arguments the address of 64 KiB of 0xff bytes (mapped at
+  0x10000000): every syscall but munmap matches Linux (459; whether that
+  range holds the randomized heap depends on the boot). Fixed:
+  - open and openat check their flags before the path: O_DIRECTORY with
+    O_CREAT is EINVAL (Lynux allowed it), __O_TMPFILE needs O_DIRECTORY,
+    and O_PATH ignores both, as build_open_how.
+  - mmap looks up a file mapping's fd (EBADF) before the length and type;
+    mremap checks its flags, lengths and new address as
+    check_mremap_params (it took any flags); madvise refuses unknown
+    advice first (it took any).
+  - semget checks the count against SEMMSL before the key; rt_sigqueueinfo
+    and rt_tgsigqueueinfo look up the target (ESRCH) before the signal.
+  - sigaltstack reads the new stack before it writes the old one (they may
+    share a buffer).
+  - mount copies its type and source first, a string past PATH_MAX being
+    EINVAL, and checks privilege after the target lookup; add_key and
+    request_key take an over-long type or description as EINVAL;
+    delete_module cuts a long name instead of refusing it; init_module
+    reads the whole image (EFAULT) before its header.
+  - futex keeps every bit but the private and clock flags in the command,
+    so stray bits are ENOSYS; pselect6 checks the timeout and the mask
+    size before reading the mask.
+- [ ] Huge sizes are not swept yet.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.
