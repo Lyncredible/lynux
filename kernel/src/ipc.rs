@@ -420,6 +420,10 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
             if !(1..=l.shmmax).contains(&size) {
                 return Err(EINVAL);
             }
+            // SHM_HUGETLB: as mmap's MAP_HUGETLB (SHM_NORESERVE 010000).
+            if flg & 0o4000 != 0 {
+                crate::syscall::mm::hugetlb_setup(flg >> 26, flg & 0o10000 != 0)?;
+            }
             let node: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_anon_file();
             node.truncate(size)?;
             Ok(Shm {

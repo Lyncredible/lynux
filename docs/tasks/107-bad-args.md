@@ -92,7 +92,18 @@ ENOSYS already matches exactly. This task tracks the rest.
     new-address checks, overlap included, to MREMAP_DONTUNMAP alone too.
     MREMAP_DONTUNMAP now always moves and leaves the old mapping in place
     without its pages, as Linux does.
-- [ ] Huge sizes are not swept yet.
+- [x] All six arguments 0x7fffffff (a 2 GiB size, INT_MAX for an int, an
+  unmapped low address for a pointer): 4 calls differed, now fixed:
+  - shmget with SHM_HUGETLB checks the huge page size (EINVAL unless the
+    default, 2 MiB or 1 GiB) and, with no huge pages reserved, is ENOMEM
+    unless SHM_NORESERVE; mmap's MAP_HUGETLB does the same.
+  - sched_setparam and sched_setscheduler copy their parameters (EFAULT)
+    before looking up the target; a negative policy is EINVAL first.
+  - clock_nanosleep checks the clock before the time: unknown clocks are
+    EINVAL, and the thread CPU clock, the raw and coarse clocks, the
+    auxiliary clocks and descriptor clocks are EOPNOTSUPP. Sleeps on CPU
+    clocks now wait for that clock (CPU time spent by others), and one on
+    the caller's own thread clock is EINVAL.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.

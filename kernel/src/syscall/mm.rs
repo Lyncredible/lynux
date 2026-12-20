@@ -5,6 +5,23 @@ use crate::mm::vm::*;
 use crate::task::current;
 use alloc::string::String;
 
+const MAP_NORESERVE: u32 = 0x4000;
+const MAP_HUGETLB: u32 = 0x40000;
+
+/// Linux's hstate_sizelog and hugetlb_file_setup for MAP_HUGETLB and
+/// SHM_HUGETLB: a size log of 0 (the default 2 MiB), 21 or 30; with no
+/// huge pages reserved (vm.nr_hugepages 0), only an unreserved mapping
+/// is made (ENOMEM otherwise).
+pub fn hugetlb_setup(sizelog: u32, noreserve: bool) -> KResult<()> {
+    if !matches!(sizelog & 0x3f, 0 | 21 | 30) {
+        return Err(EINVAL);
+    }
+    if !noreserve {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
     let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
     // Linux's order: the offset (x86 sys_mmap), the fd of a file mapping
@@ -14,6 +31,10 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     }
     if flags & MAP_ANONYMOUS == 0 {
         super::fs::file(fd)?;
+    } else if flags & MAP_HUGETLB != 0 {
+        // ksys_mmap_pgoff: the huge page size must be one the machine has
+        // (EINVAL); none are reserved, so only MAP_NORESERVE goes on.
+        hugetlb_setup(flags >> 26, flags & MAP_NORESERVE != 0)?;
     }
     if len == 0 {
         return Err(EINVAL);

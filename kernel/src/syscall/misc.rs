@@ -668,11 +668,13 @@ pub fn sys_sched_getparam(pid: u32, param: u64) -> KResult<u64> {
 /// sched_setscheduler / sched_setparam (policy None keeps the current one).
 /// SCHED_FIFO/RR take priority 1-99 and need CAP_SYS_NICE; the others 0.
 pub fn sys_sched_set(pid: u32, policy: Option<u32>, param: u64) -> KResult<u64> {
-    if param == 0 {
+    // Linux's do_sched_setscheduler: the parameters are copied (EFAULT)
+    // before the target is looked up (ESRCH).
+    if param == 0 || (pid as i32) < 0 {
         return Err(EINVAL);
     }
-    let t = sched_target(pid)?;
     let prio: i32 = uaccess::read(param)?;
+    let t = sched_target(pid)?;
     set_sched(&t, policy, prio, None)
 }
 

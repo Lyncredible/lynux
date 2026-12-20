@@ -1,6 +1,7 @@
 // CPU-time timers: setitimer's ITIMER_VIRTUAL and ITIMER_PROF, timer_create
 // on the process and thread CPU clocks, and RLIMIT_CPU (SIGXCPU, then
 // SIGKILL). Each fires after CPU time is spent, never while sleeping.
+// clock_nanosleep on CPU clocks waits for CPU time spent by others.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -221,6 +222,46 @@ int main(void) {
            WIFSIGNALED(st) ? strsignal(WTERMSIG(st)) : "exited", b);
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && strcmp(b, "2") == 0);
     puts("rlimit ok");
+
+    // clock_nanosleep: clocks that cannot sleep are EOPNOTSUPP and unknown
+    // ones EINVAL, both before the time is read.
+    struct timespec ns50 = {0, 50000000};
+    CHECK(syscall(SYS_clock_nanosleep, CLOCK_THREAD_CPUTIME_ID, 0, (void *)1, 0) == -1 && errno == EOPNOTSUPP);
+    CHECK(syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC_RAW, 0, (void *)1, 0) == -1 && errno == EOPNOTSUPP);
+    CHECK(syscall(SYS_clock_nanosleep, 16, 0, (void *)1, 0) == -1 && errno == EOPNOTSUPP);
+    CHECK(syscall(SYS_clock_nanosleep, 24, 0, (void *)1, 0) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_clock_nanosleep, 0x7fffffff, 0, (void *)1, 0) == -1 && errno == EINVAL);
+    // The caller's own thread clock is EINVAL, after the time is read.
+    clockid_t self_clock;
+    CHECK(pthread_getcpuclockid(pthread_self(), &self_clock) == 0);
+    CHECK(syscall(SYS_clock_nanosleep, self_clock, 0, (void *)1, 0) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_clock_nanosleep, self_clock, 0, &ns50, 0) == -1 && errno == EINVAL);
+    // Nothing else runs, so sleeping on the process clock never ends: a
+    // signal interrupts it with the time left.
+    struct sigaction al = {.sa_handler = on_sig};
+    CHECK(sigaction(SIGALRM, &al, NULL) == 0);
+    struct timespec left = {0, 0};
+    ualarm(200000, 0);
+    CHECK(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &ns50, &left) == EINTR);
+    CHECK(left.tv_sec == 0 && left.tv_nsec > 0 && left.tv_nsec <= 50000000);
+    // With a thread spinning, the process clock moves and the sleep ends;
+    // a sleep on that thread's clock ends too.
+    thread_go = thread_done = 0;
+    pthread_t sp;
+    CHECK(pthread_create(&sp, NULL, spinner, NULL) == 0);
+    while (!thread_go)
+        ;
+    alarm(10);
+    CHECK(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &ns50, NULL) == 0);
+    CHECK(clock_nanosleep(thread_clock, 0, &ns50, NULL) == 0);
+    long long tgt = cpu_ns(thread_clock) + 50000000LL;
+    struct timespec sleep_to = {tgt / 1000000000LL, tgt % 1000000000LL};
+    CHECK(clock_nanosleep(thread_clock, TIMER_ABSTIME, &sleep_to, NULL) == 0);
+    CHECK(cpu_ns(thread_clock) >= tgt);
+    alarm(0);
+    thread_done = 1;
+    CHECK(pthread_join(sp, NULL) == 0);
+    puts("cpu nanosleep ok");
 
     puts("TEST PASS cputimers");
     return 0;
