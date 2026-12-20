@@ -11,6 +11,7 @@ use crate::task::*;
 use crate::uaccess;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 pub const CLONE_VM: u64 = 0x100;
@@ -333,8 +334,6 @@ pub fn sys_execve(
     flags: u32,
 ) -> KResult<u64> {
     let p = uaccess::read_cstr(path, 4096)?;
-    let argv = uaccess::read_str_array(argv)?;
-    let envp = uaccess::read_str_array(envp)?;
     let (node, canon) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let f = file(dirfd)?;
         (f.node.clone(), f.cur_path())
@@ -353,6 +352,16 @@ pub fn sys_execve(
     } else {
         p.clone()
     };
+    // Native x86-64 Linux charges the filename, argv and envp against
+    // 1/4 of the soft stack limit, with a 128 KiB floor and 6 MiB cap.
+    let stack = current().process.rlimits.lock()[3].0;
+    let mut budget = (stack / 4).clamp(128 << 10, 6 << 20) as usize - (p.len() + 1);
+    let mut argv = uaccess::read_str_array(argv, &mut budget)?;
+    if argv.is_empty() {
+        budget = budget.checked_sub(8 + 1).ok_or(E2BIG)?;
+        argv.push(Vec::new());
+    }
+    let envp = uaccess::read_str_array(envp, &mut budget)?;
     let (node, ipath, argv, exe) = crate::exec::resolve_script(node, shown, argv)?;
     // Only the final interpreter can confer set-ID credentials. Stage
     // them privately for the ELF auxv, including on load failure.

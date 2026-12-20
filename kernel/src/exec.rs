@@ -225,8 +225,8 @@ fn cpuid_edx1() -> u64 {
 pub fn load(
     node: &Arc<dyn Node>,
     path: &str,
-    argv: &[String],
-    envp: &[String],
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
     cred: &crate::task::cred::Cred,
     secure: bool,
 ) -> KResult<Image> {
@@ -387,8 +387,8 @@ pub fn load(
         off
     };
     let execfn_off = add_str(path.as_bytes());
-    let argv_offs: Vec<u64> = argv.iter().map(|a| add_str(a.as_bytes())).collect();
-    let envp_offs: Vec<u64> = envp.iter().map(|e| add_str(e.as_bytes())).collect();
+    let argv_offs: Vec<u64> = argv.iter().map(|a| add_str(a)).collect();
+    let envp_offs: Vec<u64> = envp.iter().map(|e| add_str(e)).collect();
     let plat_off = add_str(b"x86_64");
     let mut rnd = [0u8; 16];
     crate::dev::fill_random(&mut rnd);
@@ -447,7 +447,9 @@ pub fn load(
     m.env_start = m.arg_end;
     m.env_end = str_base + plat_off;
     let total = (stack_top - sp) as usize;
-    if total > (STACK_SIZE / 4) as usize {
+    // The exec argument budget excludes auxv, alignment and random gaps.
+    // Check only that the completed stack fits the reserved mapping here.
+    if total > STACK_SIZE as usize {
         return Err(E2BIG);
     }
     // As Linux's setup_arg_pages: the stack starts as the pages in use
@@ -483,13 +485,13 @@ pub fn load(
 /// What resolve_script found: the program to load, the path it was
 /// named by, its argv, and for a script, the interpreter's canonical path
 /// (/proc/self/exe; None: the file itself).
-pub type Script = (Arc<dyn Node>, String, Vec<String>, Option<String>);
+pub type Script = (Arc<dyn Node>, String, Vec<Vec<u8>>, Option<String>);
 
 /// Resolve `#!` interpreters.
 pub fn resolve_script(
     mut node: Arc<dyn Node>,
     mut path: String,
-    mut argv: Vec<String>,
+    mut argv: Vec<Vec<u8>>,
 ) -> KResult<Script> {
     let mut exe = None;
     for _ in 0..4 {
@@ -509,11 +511,11 @@ pub fn resolve_script(
         if interp.is_empty() {
             return Err(ENOEXEC);
         }
-        let mut nargv = vec![interp.to_string()];
+        let mut nargv = vec![interp.as_bytes().to_vec()];
         if let Some(a) = arg.filter(|a| !a.is_empty()) {
-            nargv.push(a.to_string());
+            nargv.push(a.as_bytes().to_vec());
         }
-        nargv.push(path.clone());
+        nargv.push(path.into_bytes());
         nargv.extend(argv.into_iter().skip(1));
         argv = nargv;
         let t = crate::task::current();
