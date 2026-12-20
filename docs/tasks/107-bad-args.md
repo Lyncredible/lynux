@@ -81,6 +81,17 @@ ENOSYS already matches exactly. This task tracks the rest.
   - futex keeps every bit but the private and clock flags in the command,
     so stray bits are ENOSYS; pselect6 checks the timeout and the mask
     size before reading the mask.
+- [x] Follow-ups from the garbage sweep's review (tests/user/mmedge.c):
+  - madvise accepts MADV_COLLAPSE: a private anonymous mapping that can
+    hold an aligned huge page, with a page present in each one asked for,
+    succeeds; anything else is EINVAL, as Linux with transparent huge pages.
+  - mount copies its data page (as far as it is readable; EFAULT only if
+    its first byte is not) with the type and source, before the target
+    lookup and the privilege check.
+  - mremap page-aligns both lengths before checking them, and applies the
+    new-address checks, overlap included, to MREMAP_DONTUNMAP alone too.
+    MREMAP_DONTUNMAP now always moves and leaves the old mapping in place
+    without its pages, as Linux does.
 - [ ] Huge sizes are not swept yet.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread

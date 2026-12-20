@@ -275,12 +275,19 @@ pub fn sys_brk(addr: u64) -> KResult<u64> {
     Ok(m.set_brk(addr))
 }
 
+/// PAGE_ALIGN as Linux computes it: wraps past the top of the range.
+fn page_up_wrap(len: u64) -> u64 {
+    len.wrapping_add(PAGE - 1) & !(PAGE - 1)
+}
+
 pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u64) -> KResult<u64> {
     const MREMAP_MAYMOVE: u32 = 1;
     const MREMAP_FIXED: u32 = 2;
     const MREMAP_DONTUNMAP: u32 = 4;
     const TASK_SIZE: u64 = 0x7fff_ffff_f000;
-    // Linux's check_mremap_params.
+    // Linux's do_mremap: both lengths are page-aligned (a huge one wraps
+    // to 0), then check_mremap_params.
+    let (old_len, new_len) = (page_up_wrap(old_len), page_up_wrap(new_len));
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
         || old & (PAGE - 1) != 0
         || new_len == 0
@@ -288,19 +295,19 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     {
         return Err(EINVAL);
     }
+    // The rest apply wherever a new address is implied: MREMAP_FIXED or
+    // MREMAP_DONTUNMAP.
     if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
-        let overlaps =
-            new_addr < old.saturating_add(old_len) && old < new_addr.saturating_add(new_len);
+        let overlaps = new_addr < old.wrapping_add(old_len) && old < new_addr.wrapping_add(new_len);
         if new_addr > TASK_SIZE - new_len
             || new_addr & (PAGE - 1) != 0
             || flags & MREMAP_MAYMOVE == 0
             || flags & MREMAP_DONTUNMAP != 0 && old_len != new_len
-            || flags & MREMAP_FIXED != 0 && overlaps
+            || overlaps
         {
             return Err(EINVAL);
         }
     }
-    let (old_len, new_len) = (page_up(old_len), page_up(new_len));
     let mm = current().mm();
     let mut m = mm.inner.lock();
     if m.sealed(old, old.saturating_add(old_len))
@@ -312,12 +319,18 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     if new_len > old_len && v.vm & crate::mm::vm::VM_DONTEXPAND != 0 {
         return Err(EFAULT);
     }
-    if new_len <= old_len && flags & MREMAP_FIXED == 0 {
+    // MREMAP_DONTUNMAP always moves, and leaves the old mapping in place
+    // with its pages gone (not for special or never-expanded mappings).
+    let dontunmap = flags & MREMAP_DONTUNMAP != 0;
+    if dontunmap && v.vm & (crate::mm::vm::VM_DONTEXPAND | crate::mm::vm::VM_SPECIAL) != 0 {
+        return Err(EINVAL);
+    }
+    if new_len <= old_len && flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 {
         m.unmap(old + new_len, old + old_len);
         return Ok(old);
     }
     // Grow in place if the following range is free and within the same VMA.
-    if flags & MREMAP_FIXED == 0 && v.end == old + old_len {
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 && v.end == old + old_len {
         let next_free = m
             .vmas
             .range(v.end..)
@@ -349,7 +362,17 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         *e = 0;
         crate::mm::paging::invlpg(va);
     });
-    m.unmap(old, old + old_len);
+    if dontunmap {
+        // Its pages are no longer there to be locked.
+        m.set_vm(
+            old,
+            old + old_len,
+            0,
+            crate::mm::vm::VM_LOCKED | crate::mm::vm::VM_LOCKONFAULT,
+        );
+    } else {
+        m.unmap(old, old + old_len);
+    }
     m.insert(nv);
     for (off, e) in moves {
         if off < new_len {
@@ -399,7 +422,7 @@ fn advice_flags(advice: u32) -> Option<(u32, u32)> {
 }
 
 fn madvise_valid(advice: u32) -> bool {
-    matches!(advice, 0..=4 | 8..=24 | 100..=103)
+    matches!(advice, 0..=4 | 8..=25 | 100..=103)
 }
 
 fn madvise_mm(
@@ -416,6 +439,7 @@ fn madvise_mm(
     const MADV_POPULATE_WRITE: u32 = 23;
     const MADV_HWPOISON: u32 = 100;
     const MADV_SOFT_OFFLINE: u32 = 101;
+    const MADV_COLLAPSE: u32 = 25;
     if check_mapped && !madvise_valid(advice) {
         return Err(EINVAL);
     }
@@ -450,6 +474,43 @@ fn madvise_mm(
     }
     if check_mapped && !m.covered(addr, end) {
         return Err(ENOMEM);
+    }
+    if advice == MADV_COLLAPSE {
+        // Linux's madvise_collapse, per mapping: only a private anonymous
+        // mapping that can hold an aligned huge page qualifies; each huge
+        // page in the range must already have a page present (there are no
+        // huge pages here, so the collapse itself does nothing), and a
+        // range that rounds to a negative count of them is EINVAL.
+        const HP: u64 = 2 << 20;
+        let mut a = addr;
+        let mut hole = false;
+        while a < end {
+            let Some(v) = m.find(a) else {
+                hole = true;
+                a = m.vmas.range(a..).next().map_or(end, |(&k, _)| k.min(end));
+                continue;
+            };
+            let vend = v.end.min(end);
+            let first = (v.start + HP - 1) & !(HP - 1);
+            if v.file.is_some() || v.shared() || first.saturating_add(HP) > v.end {
+                return Err(EINVAL);
+            }
+            let (hs, he) = ((a + HP - 1) & !(HP - 1), vend & !(HP - 1));
+            if hs > he {
+                return Err(EINVAL);
+            }
+            let mut b = hs;
+            while b < he {
+                let mut any = false;
+                crate::mm::paging::for_each_present(m.root, b, b + HP, &mut |_, _| any = true);
+                if !any {
+                    return Err(EINVAL);
+                }
+                b += HP;
+            }
+            a = vend;
+        }
+        return if hole { Err(ENOMEM) } else { Ok(()) };
     }
     if let Some((set, clear)) = advice_flags(advice) {
         // Per mapping, in order: a refused one stops there; holes are

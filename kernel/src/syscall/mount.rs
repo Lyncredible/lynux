@@ -124,13 +124,45 @@ pub(super) fn fs_param(
     Ok(())
 }
 
+/// Linux's copy_mount_options: up to a page of `data` is copied, stopping
+/// at the first unreadable byte; only an unreadable first byte is EFAULT.
+/// The copy ends at its first NUL, or at 4095 bytes.
+fn copy_mount_data(data: u64) -> KResult<Option<alloc::vec::Vec<u8>>> {
+    const PAGE: u64 = 4096;
+    if data == 0 {
+        return Ok(None);
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut a = data;
+    while (out.len() as u64) < PAGE {
+        let n = ((a | (PAGE - 1)) + 1 - a).min(PAGE - out.len() as u64) as usize;
+        let mut buf = alloc::vec![0u8; n];
+        if uaccess::read_bytes(a, &mut buf).is_err() {
+            break;
+        }
+        out.extend_from_slice(&buf);
+        a += n as u64;
+    }
+    if out.is_empty() {
+        return Err(EFAULT);
+    }
+    out.truncate(PAGE as usize - 1);
+    if let Some(i) = out.iter().position(|&b| b == 0) {
+        out.truncate(i);
+    }
+    Ok(Some(out))
+}
+
 /// mount(2)'s data string for `ty` ("key=value,flag,...").
-fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
+fn data_opts(ty: &str, data: Option<&[u8]>) -> KResult<FsOpts> {
     let mut o = FsOpts::default();
-    if data == 0 || !matches!(ty, "tmpfs" | "devpts" | "proc") {
+    let Some(d) = data else {
+        return Ok(o);
+    };
+    if !matches!(ty, "tmpfs" | "devpts" | "proc") {
         return Ok(o);
     }
-    let d = uaccess::read_cstr(data, 4096)?;
+    let d = core::str::from_utf8(d).map_err(|_| EINVAL)?;
     for item in d.split(',').filter(|x| !x.is_empty()) {
         let (k, v) = match item.split_once('=') {
             Some((k, v)) => (k, Some(v)),
@@ -145,15 +177,18 @@ fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
 }
 
 pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> KResult<u64> {
-    // Linux's order: the type and source strings are copied first (a
-    // string past PATH_MAX is EINVAL, as strndup_user), then the target
-    // is looked up, and only then is the caller's privilege checked.
+    // Linux's order: the type and source strings and the data page are
+    // copied first (a string past PATH_MAX is EINVAL, as strndup_user),
+    // then the target is looked up, and only then is the caller's
+    // privilege checked.
     let mount_str = |p| match opt_str(p) {
         Err(ENAMETOOLONG) => Err(EINVAL),
         r => r,
     };
     let ty = mount_str(fstype)?;
     let spath = mount_str(src)?;
+    let data = copy_mount_data(data)?;
+    let data = data.as_deref();
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let init = admin()?;
