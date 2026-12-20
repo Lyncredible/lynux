@@ -363,6 +363,8 @@ struct Shm {
     ctime: u64,
     cpid: u32,
     lpid: u32,
+    /// SHM_HUGETLB: the huge page size (0 for ordinary pages).
+    huge: u64,
 }
 
 impl Obj for Shm {
@@ -421,9 +423,11 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
                 return Err(EINVAL);
             }
             // SHM_HUGETLB: as mmap's MAP_HUGETLB (SHM_NORESERVE 010000).
-            if flg & 0o4000 != 0 {
-                crate::syscall::mm::hugetlb_setup(flg >> 26, flg & 0o10000 != 0)?;
-            }
+            let huge = if flg & 0o4000 != 0 {
+                crate::syscall::mm::hugetlb_setup(flg >> 26, flg & 0o10000 != 0)?
+            } else {
+                0
+            };
             let node: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_anon_file();
             node.truncate(size)?;
             Ok(Shm {
@@ -435,6 +439,7 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
                 ctime: now(),
                 cpid: pid(),
                 lpid: 0,
+                huge,
             })
         },
     )
@@ -462,15 +467,39 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     let ns = ipc_ns();
-    let (node, size, key) = {
+    let (node, size, key, huge) = {
         let ids = ns.sysv.shm.lock();
         let s = ids.get(id)?;
         s.perm.check(&ns, acc)?;
-        (s.node.clone(), s.size, s.perm.key)
+        (s.node.clone(), s.size, s.perm.key, s.huge)
     };
     let mm = current().mm();
     let at = {
         let mut m = mm.inner.lock();
+        if huge != 0 {
+            // Huge pages: whole ones, at a huge page boundary.
+            let len = (size + huge - 1) & !(huge - 1);
+            let at = crate::syscall::mm::huge_place(&m, addr, len, addr != 0, huge)?;
+            if addr != 0 && flg & SHM_REMAP == 0 && !m.range_free(at, at + len) {
+                return Err(EINVAL);
+            }
+            let at = m.mmap(
+                at,
+                len,
+                prot,
+                MAP_SHARED | MAP_FIXED,
+                Some(node),
+                0,
+                format!("/SYSV{:08x} (deleted)", key as u32),
+            )?;
+            crate::syscall::mm::mark_hugetlb(&mut m, at, len, huge);
+            drop(m);
+            if let Ok(s) = ns.sysv.shm.lock().get_mut(id) {
+                s.atime = now();
+                s.lpid = pid();
+            }
+            return Ok(at);
+        }
         let len = (size + 0xfff) & !0xfff;
         if addr != 0
             && flg & SHM_REMAP == 0

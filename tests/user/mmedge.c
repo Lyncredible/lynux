@@ -3,6 +3,8 @@
 // and mount(2) copying its data page before the target and privilege checks.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,9 +121,92 @@ static void t_hugetlb(void) {
     puts("hugetlb ok");
 }
 
+static sigjmp_buf jb;
+static volatile int bus_code;
+static void on_fault(int s, siginfo_t *si, void *u) {
+    (void)u;
+    bus_code = s == SIGBUS ? si->si_code : -s;
+    siglongjmp(jb, 1);
+}
+// The signal (SIGBUS's si_code, or minus another signal) a write to p gets.
+static int touch(volatile char *p) {
+    bus_code = 0;
+    if (!sigsetjmp(jb, 1))
+        *p = 1;
+    return bus_code;
+}
+
+static int maps_has(char *p, const char *what) {
+    char b[16384], k[32];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    int n = read(fd, b, sizeof b - 1);
+    close(fd);
+    b[n > 0 ? n : 0] = 0;
+    snprintf(k, sizeof k, "%lx-", (unsigned long)p);
+    char *l = strstr(b, k);
+    if (!l)
+        return 0;
+    char *e = strchr(l, '\n');
+    if (e)
+        *e = 0;
+    return strstr(l, what) != NULL;
+}
+
+static void t_sigbus(void) {
+    struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO};
+    CHECK(sigaction(SIGBUS, &sa, NULL) == 0 && sigaction(SIGSEGV, &sa, NULL) == 0);
+    // Unreserved huge pages: whole ones at a huge page boundary, but none
+    // to give, so every touch is SIGBUS (BUS_ADRERR).
+    char *h = mmap(0, P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1, 0);
+    CHECK(h != MAP_FAILED && ((uintptr_t)h & (HP - 1)) == 0);
+    char end[32];
+    snprintf(end, sizeof end, "-%lx ", (unsigned long)(h + HP));
+    CHECK(maps_has(h, end) && maps_has(h, "/anon_hugepage (deleted)"));
+    CHECK(touch(h) == BUS_ADRERR && touch(h + HP - 1) == BUS_ADRERR);
+    ERR(munmap(h, P), EINVAL); // only at huge page boundaries
+    CHECK(munmap(h, HP) == 0);
+    char *s = mmap(0, P, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1, 0);
+    CHECK(s != MAP_FAILED && ((uintptr_t)s & (HP - 1)) == 0 && touch(s) == BUS_ADRERR);
+    CHECK(munmap(s, HP) == 0);
+    char *g = mmap(0, P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE | (30 << 26), -1, 0);
+    CHECK(g != MAP_FAILED && ((uintptr_t)g & ((1UL << 30) - 1)) == 0);
+    CHECK(munmap(g, 1UL << 30) == 0);
+    CHECK(mmap((void *)0x20001000, P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED && errno == EINVAL);
+    int id = shmget(IPC_PRIVATE, P, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0600);
+    CHECK(id >= 0);
+    struct shmid_ds ds;
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_segsz == P);
+    char *a = shmat(id, NULL, 0);
+    CHECK(a != (void *)-1 && ((uintptr_t)a & (HP - 1)) == 0 && touch(a) == BUS_ADRERR);
+    CHECK(shmdt(a) == 0 && shmctl(id, IPC_RMID, NULL) == 0);
+    // A file page wholly past the end of the file is SIGBUS, shared or
+    // private; the page holding the end is not. The kernel reading it gets
+    // EFAULT.
+    int fd = open("/tmp/mmedge-eof", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, "x", 1) == 1);
+    char *f = mmap(0, 2 * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(f != MAP_FAILED && touch(f) == 0 && touch(f + P - 1) == 0);
+    CHECK(touch(f + P) == BUS_ADRERR);
+    int pf[2];
+    CHECK(pipe(pf) == 0);
+    ERR(write(pf[1], f + P, 1), EFAULT);
+    char *fp = mmap(0, 2 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(fp != MAP_FAILED && touch(fp + P) == BUS_ADRERR);
+    // Growing the file makes the page reachable.
+    CHECK(ftruncate(fd, 2 * P) == 0 && touch(f + P) == 0);
+    // A read-only mapping written to is SIGSEGV, past the end or not.
+    char *ro = mmap(0, 4 * P, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(ro != MAP_FAILED && touch(ro + 3 * P) == -SIGSEGV);
+    close(fd);
+    close(pf[0]);
+    close(pf[1]);
+    puts("sigbus ok");
+}
+
 int main(void) {
     t_collapse();
     t_hugetlb();
+    t_sigbus();
     t_mremap();
     t_mount_data();
     puts("TEST PASS mmedge");
