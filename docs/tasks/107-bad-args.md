@@ -43,8 +43,24 @@ ENOSYS already matches exactly. This task tracks the rest.
   - process_vm_readv and process_vm_writev with empty iovecs return 0
     before looking up the pid; sendfile from a tty into a file is EINVAL.
   - socketpair stores the fd numbers (EFAULT) before checking the family.
-- [ ] Other argument values (small numbers, huge sizes, valid pointers
-  with garbage) are not swept yet.
+- [x] All six arguments 1: every syscall but ustat matches Linux (459;
+  whether device 0:1 exists for ustat depends on the machine). Fixed:
+  - shmctl(IPC_SET) reads the new values (EFAULT) before the id lookup.
+  - connect finds the fd (EBADF), then copies the address (EINVAL,
+    EFAULT), then wants a socket (ENOTSOCK); accept4 checks its flags
+    between the fd and the socket check.
+  - clock_settime refuses a clock that can't be set before reading the
+    time; splice takes a zero length first and reads its offsets before
+    anything else; faccessat2 checks its flags with the mode.
+  - pidfd_send_signal takes PIDFD_SIGNAL_THREAD, _THREAD_GROUP or
+    _PROCESS_GROUP (one at most) and PIDFD_SELF_THREAD and
+    PIDFD_SELF_THREAD_GROUP, checks the fd before the signal, and
+    copies and checks a given siginfo.
+  - SysV IPC ids run 0, 1, 2 as Linux hands them out (cyclic indexes,
+    the sequence part moving only when they wrap); every new object
+    moved the sequence on, giving 0, 32769, 65538.
+- [ ] Other argument values (huge sizes, valid pointers with garbage)
+  are not swept yet.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.

@@ -325,9 +325,31 @@ static void t_ns(void) {
     CHECK(msgget(key, 0) == id && msgctl(id, IPC_RMID, 0) == 0);
 }
 
+// Ids in a new IPC namespace run 0, 1, 2 as Linux hands them out (cyclic
+// indexes; the sequence part moves only when they wrap), each kind on its
+// own, and a freed index is not reused straight away.
+static void t_ids(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWIPC))
+            _exit(1);
+        int a = msgget(IPC_PRIVATE, 0600), b = msgget(IPC_PRIVATE, 0600);
+        int d = msgget(IPC_PRIVATE, 0600);
+        if (a != 0 || b != 1 || d != 2)
+            _exit(2);
+        if (msgctl(b, IPC_RMID, 0) || msgget(IPC_PRIVATE, 0600) != 3)
+            _exit(3);
+        if (shmget(IPC_PRIVATE, 4096, 0600) != 0 || semget(IPC_PRIVATE, 1, 0600) != 0)
+            _exit(4);
+        _exit(0);
+    }
+    CHECK(status(c) == 0);
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     alarm(30);
+    t_ids();
     t_shm();
     t_shm_perm();
     puts("shm ok");

@@ -186,6 +186,8 @@ trait Obj {
 struct Ids<T> {
     map: BTreeMap<u32, T>,
     seq: u16,
+    /// The last index handed out (-1: none yet), as Linux's last_idx.
+    last_idx: i32,
 }
 
 impl<T: Obj> Ids<T> {
@@ -193,6 +195,7 @@ impl<T: Obj> Ids<T> {
         Ids {
             map: BTreeMap::new(),
             seq: 0,
+            last_idx: -1,
         }
     }
 
@@ -217,10 +220,32 @@ impl<T: Obj> Ids<T> {
         self.map.remove(&((id as u32) % SEQ_MUL));
     }
 
+    /// A new object's id, as Linux's ipc_idr_alloc: indexes go round
+    /// (idr_alloc_cyclic) below max(in use * 3/2, 64), capped at `max`,
+    /// and the sequence number moves on each time they wrap; so ids run
+    /// 0, 1, 2 and so on until an index is reused.
     fn add(&mut self, mut o: T, max: u32) -> KResult<i32> {
-        let idx = (0..max).find(|i| !self.map.contains_key(i)).ok_or(ENOSPC)?;
+        let in_use = self.map.len() as u32;
+        if in_use >= max {
+            return Err(ENOSPC);
+        }
+        let max_idx = (in_use * 3 / 2).max(64).min(max);
+        let start = (self.last_idx + 1) as u32;
+        let free = |i: &u32| !self.map.contains_key(i);
+        let idx = (start..max_idx)
+            .find(free)
+            .or_else(|| (0..max_idx.min(start)).find(free))
+            .ok_or(ENOSPC)?;
+        if idx as i32 <= self.last_idx {
+            // Linux's ipcid_seq_max: INT_MAX >> IPCMNI_SHIFT.
+            self.seq = if self.seq >= u16::MAX - 1 {
+                0
+            } else {
+                self.seq + 1
+            };
+        }
+        self.last_idx = idx as i32;
         o.perm_mut().seq = self.seq;
-        self.seq = self.seq.wrapping_add(1);
         let id = Self::id_of(idx, &o);
         self.map.insert(idx, o);
         Ok(id)
@@ -558,11 +583,12 @@ pub fn sys_shmctl(id: i32, cmd: u32, buf: u64) -> KResult<u64> {
             Ok(if cmd == IPC_STAT { 0 } else { rid as u64 })
         }
         IPC_SET => {
-            ids.get(id)?.perm.may_control(&ns)?;
+            // Linux reads the new values (EFAULT) before it looks up the id.
             drop(ids);
             let mut b = [0u8; 48];
             uaccess::read_bytes(buf, &mut b)?;
             let mut ids = ns.sysv.shm.lock();
+            ids.get(id)?.perm.may_control(&ns)?;
             let s = ids.get_mut(id)?;
             s.perm.set(&b)?;
             s.ctime = now();

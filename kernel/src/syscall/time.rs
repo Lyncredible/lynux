@@ -114,10 +114,14 @@ fn valid_wall(ns: i128) -> KResult<u64> {
 }
 
 pub fn sys_clock_settime(id: i32, tp: u64) -> KResult<u64> {
+    // Linux checks the clock before it reads the time.
+    if id > 0 {
+        return Err(EINVAL);
+    }
     let [s, ns]: [i64; 2] = uaccess::read(tp)?;
     if id != 0 {
         // Only CLOCK_REALTIME is settable (CPU clocks: EPERM).
-        return Err(if id < 0 { EPERM } else { EINVAL });
+        return Err(EPERM);
     }
     if s < 0 || !(0..1_000_000_000).contains(&ns) {
         return Err(EINVAL);
