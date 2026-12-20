@@ -56,8 +56,13 @@ pub fn write<T: Copy>(addr: u64, v: T) -> KResult<()> {
     Ok(())
 }
 
-/// Read a NUL-terminated string of at most `max` bytes.
+/// Read UTF-8 text, including the trailing NUL in the length limit.
 pub fn read_cstr(addr: u64, max: usize) -> KResult<String> {
+    String::from_utf8(read_cbytes(addr, max)?).map_err(|_| EINVAL)
+}
+
+/// A Linux C string need not contain UTF-8. Omit the terminating NUL.
+pub fn read_cbytes(addr: u64, max: usize) -> KResult<Vec<u8>> {
     if addr == 0 {
         return Err(EFAULT);
     }
@@ -65,17 +70,12 @@ pub fn read_cstr(addr: u64, max: usize) -> KResult<String> {
     let mut a = addr;
     loop {
         // Validate one page at a time.
-        let page_end = (a | 0xfff) + 1;
+        let page_end = (a | 0xfff).checked_add(1).ok_or(EFAULT)?;
         prepare(a, (page_end - a) as usize, false)?;
         while a < page_end {
             let b = unsafe { *(a as *const u8) };
             if b == 0 {
-                return String::from_utf8(out).map_err(|e| {
-                    // Non-UTF-8 paths are kept bytewise via lossless mapping is not
-                    // supported; reject.
-                    let _ = e;
-                    EINVAL
-                });
+                return Ok(out);
             }
             out.push(b);
             if out.len() >= max {
@@ -86,20 +86,21 @@ pub fn read_cstr(addr: u64, max: usize) -> KResult<String> {
     }
 }
 
-/// Read a NULL-terminated array of string pointers (argv/envp).
-pub fn read_str_array(addr: u64) -> KResult<Vec<String>> {
+/// Read argv or envp, charging strings and pointer slots to the same
+/// budget as we go. Repeated pointers count once per occurrence.
+pub fn read_str_array(addr: u64, budget: &mut usize) -> KResult<Vec<Vec<u8>>> {
     let mut v = Vec::new();
     if addr == 0 {
         return Ok(v);
     }
     loop {
-        let p: u64 = read(addr + v.len() as u64 * 8)?;
+        let p: u64 = read(addr.checked_add(v.len() as u64 * 8).ok_or(EFAULT)?)?;
         if p == 0 {
             return Ok(v);
         }
-        v.push(read_cstr(p, 128 * 1024)?);
-        if v.len() > 65536 {
-            return Err(E2BIG);
-        }
+        let s =
+            read_cbytes(p, 128 * 1024).map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
+        *budget = budget.checked_sub(8 + s.len() + 1).ok_or(E2BIG)?;
+        v.push(s);
     }
 }

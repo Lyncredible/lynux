@@ -158,8 +158,9 @@ pub fn start(cmdline: &str) {
             env.push(e.to_string());
         }
     }
-    let mut argv = vec![init.clone()];
-    argv.extend(args);
+    let mut argv = vec![init.as_bytes().to_vec()];
+    argv.extend(args.into_iter().map(String::into_bytes));
+    let env: Vec<_> = env.into_iter().map(String::into_bytes).collect();
     let root = path::root();
     let base = Base::new(root.clone(), "/".into());
     let (node, canon) = match path::resolve(&root, &base, &init, true) {
