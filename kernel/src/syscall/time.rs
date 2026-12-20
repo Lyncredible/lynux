@@ -382,7 +382,22 @@ fn sleep_until(deadline: u64, rem: u64) -> KResult<u64> {
 }
 
 pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u64> {
+    // Linux's clockid_to_kclock (EINVAL) and a clock that cannot sleep
+    // (EOPNOTSUPP) come before the copy: the thread CPU clock, the raw
+    // and coarse clocks, the auxiliary clocks and descriptor clocks.
+    match id {
+        0 | 1 | 2 | 7 | 8 | 9 | 11 => {}
+        3..=6 | 16..=23 => return Err(EOPNOTSUPP),
+        i if i < 0 && i & 7 == 3 => return Err(EOPNOTSUPP),
+        i if i < 0 => {}
+        _ => return Err(EINVAL),
+    }
     let ns = get_ts(req)?;
+    if id < 0 || id == 2 {
+        // CLOCK_PROCESS_CPUTIME_ID is the caller's process clock.
+        let id = if id == 2 { !0 << 3 | 2 } else { id };
+        return cpu_nanosleep(id, flags & 1 != 0, ns, rem);
+    }
     if flags & 1 != 0 && matches!(id, 0 | 8 | 11) {
         // Absolute wall-clock time: woken early by a clock step, recheck.
         use crate::task::wait::{WaitError, wait_event};
@@ -717,4 +732,56 @@ pub fn sys_timerfd_settime(fd: i32, flags: i32, new: u64, old: u64) -> KResult<u
 pub fn sys_timerfd_gettime(fd: i32, cur: u64) -> KResult<u64> {
     its_write(cur, timerfd(fd)?.get())?;
     Ok(0)
+}
+
+/// Linux's posix_cpu_nsleep: a sleep until a CPU clock reaches the time
+/// asked for. A thread clock of the caller itself is EINVAL, as is a clock
+/// with no such task or kind. The clock is watched every 10 ms.
+fn cpu_nanosleep(id: i32, abs: bool, ns: u64, rem: u64) -> KResult<u64> {
+    let pid = (!(id >> 3)) as u32;
+    if id & 4 != 0 && (pid == 0 || pid == crate::pidns::vnr(current().tid)) {
+        return Err(EINVAL);
+    }
+    let start = cpu_clock(id)?;
+    let target = if abs { ns } else { start.saturating_add(ns) };
+    cpu_sleep_until(id, target, abs, rem)
+}
+
+fn cpu_sleep_until(id: i32, target: u64, abs: bool, rem: u64) -> KResult<u64> {
+    use crate::task::wait::{WaitError, wait_event};
+    const STEP: u64 = 10_000_000;
+    // The sleeper's own time spent checking does not count: on Linux it
+    // is asleep, so it never moves its own process clock.
+    let own = || {
+        let (u, s) = current().times.get();
+        u + s
+    };
+    let pid = (!(id >> 3)) as u32;
+    let mine = pid == 0
+        || crate::pidns::find_process(pid)
+            .is_some_and(|p| alloc::sync::Arc::ptr_eq(&p, &current().process));
+    let own0 = own();
+    loop {
+        // A task gone since is no longer a clock to wait on.
+        let mut now = cpu_clock(id)?;
+        if mine {
+            now = now.saturating_sub(own() - own0);
+        }
+        if now >= target {
+            return Ok(0);
+        }
+        let dl = monotonic_ns() + (target - now).min(STEP);
+        if let Err(WaitError::Interrupted) = wait_event::<()>(&[], Some(dl), true, || None) {
+            if abs {
+                return Err(ERESTARTNOHAND);
+            }
+            if rem != 0 {
+                put_ts(rem, target.saturating_sub(now))?;
+            }
+            current().inner.lock().restart = Some(alloc::boxed::Box::new(move || {
+                cpu_sleep_until(id, target, false, rem)
+            }));
+            return Err(ERESTART_RESTARTBLOCK);
+        }
+    }
 }

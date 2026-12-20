@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/shm.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,6 +21,12 @@
 #define HP (2UL << 20)
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
+#endif
+#ifndef SHM_HUGETLB
+#define SHM_HUGETLB 04000
+#endif
+#ifndef SHM_NORESERVE
+#define SHM_NORESERVE 010000
 #endif
 #ifndef MREMAP_DONTUNMAP
 #define MREMAP_DONTUNMAP 4
@@ -97,8 +104,24 @@ static void t_mount_data(void) {
     puts("mount data ok");
 }
 
+static void t_hugetlb(void) {
+    // No huge pages are reserved: a huge mapping or segment is ENOMEM
+    // unless unreserved, and a size the machine lacks is EINVAL.
+    CHECK(mmap(0, HP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0) == MAP_FAILED && errno == ENOMEM);
+    CHECK(mmap(0, HP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (22 << 26), -1, 0) == MAP_FAILED && errno == EINVAL);
+    ERR(shmget(IPC_PRIVATE, P, IPC_CREAT | SHM_HUGETLB | 0600), ENOMEM);
+    ERR(shmget(IPC_PRIVATE, P, IPC_CREAT | SHM_HUGETLB | 0600 | (30 << 26)), ENOMEM);
+    ERR(shmget(IPC_PRIVATE, P, IPC_CREAT | SHM_HUGETLB | 0600 | (22 << 26)), EINVAL);
+    int id = shmget(IPC_PRIVATE, P, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0600);
+    CHECK(id >= 0 && shmctl(id, IPC_RMID, NULL) == 0);
+    id = shmget(IPC_PRIVATE, P, IPC_CREAT | 0600 | (22 << 26)); // ignored without SHM_HUGETLB
+    CHECK(id >= 0 && shmctl(id, IPC_RMID, NULL) == 0);
+    puts("hugetlb ok");
+}
+
 int main(void) {
     t_collapse();
+    t_hugetlb();
     t_mremap();
     t_mount_data();
     puts("TEST PASS mmedge");

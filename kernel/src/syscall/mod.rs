@@ -206,6 +206,8 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         21 => sys_faccessat(AT_FDCWD, a[0], a[1] as u32, 0),
         22 => sys_pipe2(a[0], 0),
         142 => misc::sys_sched_set(a[0] as u32, None, a[1]),
+        // A negative policy is EINVAL before anything else.
+        144 if (a[1] as i32) < 0 => Err(EINVAL),
         144 => misc::sys_sched_set(a[0] as u32, Some(a[1] as u32), a[2]),
         143 => misc::sys_sched_getparam(a[0] as u32, a[1]),
         145 => misc::sys_sched_getscheduler(a[0] as u32),
