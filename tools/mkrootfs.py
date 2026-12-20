@@ -5,7 +5,7 @@ Usage: mkrootfs.py MANIFEST OUT_DIR [OVERLAY_DIR...]
 
 MANIFEST lines (comments with #):
   /usr/bin/zsh          a file (symlinks and ELF dependencies follow)
-  cmd:ls                resolved via PATH
+  cmd:ls                resolved via the system PATH
   tree:/usr/share/zsh   a whole directory tree
   ?...                  optional entry (skipped if missing)
   include:other.txt     another manifest (relative to this one)
@@ -13,6 +13,10 @@ MANIFEST lines (comments with #):
 $PYVER / $GCCVER expand to the host's python3 (e.g. 3.12) and gcc major versions.
 """
 import glob, os, shutil, stat, subprocess, sys
+
+# cmd: entries come from the distro, never from wrappers or tools on the
+# caller's own PATH (home directories, Homebrew, rbenv shims).
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 out = None
 done = set()
@@ -153,7 +157,7 @@ def load(manifest):
         line = line.lstrip("?")
         try:
             if line.startswith("cmd:"):
-                p = shutil.which(line[4:])
+                p = shutil.which(line[4:], path=SYSTEM_PATH)
                 if not p:
                     raise FileNotFoundError(line)
                 add(p)

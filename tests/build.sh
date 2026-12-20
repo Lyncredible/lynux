@@ -44,9 +44,9 @@ cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
 
 # Extra workloads rootfs (large): reused only if a previous build completed
-# with the same manifests and overlay (stamp: contents, modes, symlink targets).
+# with the same manifests, overlay and builder (stamp: contents, modes, symlink targets).
 X=build/rootfs-extra
-stamp=$(python3 tools/fingerprint.py rootfs/extra.txt rootfs/base.txt rootfs/overlay)
+stamp=$(python3 tools/fingerprint.py rootfs/extra.txt rootfs/base.txt rootfs/overlay tools/mkrootfs.py)
 if [ -n "$LYNUX_EXTRA" ] || [ "$(cat $X.stamp 2>/dev/null)" != "$stamp" ] || [ ! -d $X ]; then
   rm -f $X.stamp
   python3 tools/mkrootfs.py rootfs/extra.txt $X rootfs/overlay
