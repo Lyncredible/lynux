@@ -598,6 +598,15 @@ fn read_payload(ty: KeyType, payload: u64, plen: usize) -> KResult<Vec<u8>> {
 }
 
 /// add_key(2): create or update a key and link it into `keyring`.
+/// A key type, description or callout string: one too long for its
+/// buffer is EINVAL, as Linux's key_get_type_from_user and strndup_user.
+fn user_str(p: u64, max: usize) -> KResult<alloc::string::String> {
+    match uaccess::read_cstr(p, max) {
+        Err(ENAMETOOLONG) => Err(EINVAL),
+        r => r,
+    }
+}
+
 pub fn sys_add_key(
     ty_ptr: u64,
     desc_ptr: u64,
@@ -609,8 +618,8 @@ pub fn sys_add_key(
     if plen > 1024 * 1024 - 1 {
         return Err(EINVAL);
     }
-    let ty_str = uaccess::read_cstr(ty_ptr, 32)?;
-    let desc = uaccess::read_cstr(desc_ptr, 4096)?;
+    let ty_str = user_str(ty_ptr, 32)?;
+    let desc = user_str(desc_ptr, 4096)?;
     let ty = KeyType::parse(&ty_str).ok_or(ENODEV)?;
     if desc.is_empty() || (ty == KeyType::Logon && !desc.contains(':')) {
         return Err(EINVAL);
@@ -650,10 +659,10 @@ pub fn sys_request_key(
     callout_ptr: u64,
     dest_keyring: i32,
 ) -> KResult<u64> {
-    let ty_str = uaccess::read_cstr(ty_ptr, 32)?;
-    let desc = uaccess::read_cstr(desc_ptr, 4096)?;
+    let ty_str = user_str(ty_ptr, 32)?;
+    let desc = user_str(desc_ptr, 4096)?;
     if callout_ptr != 0 {
-        let _ = uaccess::read_cstr(callout_ptr, 4096)?;
+        let _ = user_str(callout_ptr, 4096)?;
     }
     let c = caller();
     let mut st = STORE.lock();

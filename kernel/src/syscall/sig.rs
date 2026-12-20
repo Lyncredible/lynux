@@ -143,32 +143,27 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
 }
 
 pub fn sys_sigaltstack(ss: u64, old: u64) -> KResult<u64> {
+    // Linux reads the new stack first, sets it, and writes the old one
+    // only if that worked (the two may share a buffer).
+    let new = if ss != 0 {
+        let b: [u8; 24] = uaccess::read(ss)?;
+        Some((
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            i32::from_le_bytes(b[8..12].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+        ))
+    } else {
+        None
+    };
     let t = current();
     let cur = t.inner.lock().altstack;
-    if old != 0 {
-        let rsp = t.trap_frame().rsp;
-        let on = cur.size != 0 && rsp >= cur.sp && rsp < cur.sp + cur.size;
-        let flags = if cur.size == 0 {
-            2
-        } else if on {
-            1
-        } else {
-            0
-        };
-        uaccess::write::<u64>(old, cur.sp)?;
-        uaccess::write::<i32>(old + 8, flags)?;
-        uaccess::write::<u64>(old + 16, cur.size)?;
-    }
-    if ss != 0 {
+    let rsp = t.trap_frame().rsp;
+    if let Some((sp, flags, size)) = new {
         const SS_ONSTACK: i32 = 1;
         const SS_DISABLE: i32 = 2;
         const SS_AUTODISARM: i32 = 1 << 31;
         const MINSIGSTKSZ: u64 = 2048;
-        let sp: u64 = uaccess::read(ss)?;
-        let flags: i32 = uaccess::read(ss + 8)?;
-        let size: u64 = uaccess::read(ss + 16)?;
         // Not while running on it (as Linux do_sigaltstack).
-        let rsp = t.trap_frame().rsp;
         if cur.size != 0 && rsp > cur.sp && rsp - cur.sp <= cur.size {
             return Err(EPERM);
         }
@@ -184,6 +179,19 @@ pub fn sys_sigaltstack(ss: u64, old: u64) -> KResult<u64> {
             AltStack { sp, flags, size }
         };
         t.inner.lock().altstack = n;
+    }
+    if old != 0 {
+        let on = cur.size != 0 && rsp >= cur.sp && rsp < cur.sp + cur.size;
+        let flags = if cur.size == 0 {
+            2
+        } else if on {
+            1
+        } else {
+            0
+        };
+        uaccess::write::<u64>(old, cur.sp)?;
+        uaccess::write::<i32>(old + 8, flags)?;
+        uaccess::write::<u64>(old + 16, cur.size)?;
     }
     Ok(0)
 }
@@ -239,16 +247,20 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
         value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
         poll: false,
     };
-    if sig > 64 {
+    // Linux's order: the ids (rt_tgsigqueueinfo), the self-only si_code
+    // rule against the caller's own thread id, the target (ESRCH), then
+    // the signal number.
+    let me = current_arc();
+    if tid.is_some_and(|t| t <= 0) || tid.is_some() && tgid <= 0 {
         return Err(EINVAL);
     }
-    let me = current_arc();
+    let own = crate::pidns::vnr(me.tid) as i32;
+    if (info.code >= 0 || info.code == SI_TKILL) && tid.unwrap_or(tgid) != own {
+        return Err(EPERM);
+    }
     let (proc_, thread) = match tid {
         Some(tid) => {
             let t = crate::pidns::find_task(tid as u32).ok_or(ESRCH)?;
-            if tgid <= 0 || tid <= 0 {
-                return Err(EINVAL);
-            }
             if crate::pidns::vnr(t.pid()) != tgid as u32 {
                 return Err(ESRCH);
             }
@@ -256,12 +268,8 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
         }
         None => (crate::pidns::find_process(tgid as u32).ok_or(ESRCH)?, None),
     };
-    let to_self = match &thread {
-        Some(t) => alloc::sync::Arc::ptr_eq(t, &me),
-        None => alloc::sync::Arc::ptr_eq(&proc_, &me.process),
-    };
-    if (info.code >= 0 || info.code == SI_TKILL) && !to_self {
-        return Err(EPERM);
+    if sig > 64 {
+        return Err(EINVAL);
     }
     if !crate::task::cred::may_signal(&me.process, &proc_, sig) {
         return Err(EPERM);

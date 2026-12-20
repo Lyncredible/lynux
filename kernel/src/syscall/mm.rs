@@ -7,7 +7,15 @@ use alloc::string::String;
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
     let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
-    if off & (PAGE - 1) != 0 || len == 0 {
+    // Linux's order: the offset (x86 sys_mmap), the fd of a file mapping
+    // (ksys_mmap_pgoff, EBADF), then the length and type (do_mmap).
+    if off & (PAGE - 1) != 0 {
+        return Err(EINVAL);
+    }
+    if flags & MAP_ANONYMOUS == 0 {
+        super::fs::file(fd)?;
+    }
+    if len == 0 {
         return Err(EINVAL);
     }
     let ty = flags & 0xf;
@@ -270,8 +278,27 @@ pub fn sys_brk(addr: u64) -> KResult<u64> {
 pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u64) -> KResult<u64> {
     const MREMAP_MAYMOVE: u32 = 1;
     const MREMAP_FIXED: u32 = 2;
-    if old & (PAGE - 1) != 0 || new_len == 0 {
+    const MREMAP_DONTUNMAP: u32 = 4;
+    const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+    // Linux's check_mremap_params.
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
+        || old & (PAGE - 1) != 0
+        || new_len == 0
+        || new_len > TASK_SIZE
+    {
         return Err(EINVAL);
+    }
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        let overlaps =
+            new_addr < old.saturating_add(old_len) && old < new_addr.saturating_add(new_len);
+        if new_addr > TASK_SIZE - new_len
+            || new_addr & (PAGE - 1) != 0
+            || flags & MREMAP_MAYMOVE == 0
+            || flags & MREMAP_DONTUNMAP != 0 && old_len != new_len
+            || flags & MREMAP_FIXED != 0 && overlaps
+        {
+            return Err(EINVAL);
+        }
     }
     let (old_len, new_len) = (page_up(old_len), page_up(new_len));
     let mm = current().mm();
@@ -342,6 +369,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
 }
 
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {
+    // Unknown advice is EINVAL before anything else (madvise_behavior_valid).
+    if !madvise_valid(advice) {
+        return Err(EINVAL);
+    }
     let mm = current().mm();
     madvise_mm(&mm, addr, len, advice, false)?;
     Ok(0)

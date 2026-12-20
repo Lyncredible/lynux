@@ -307,9 +307,10 @@ fn open_node_r(
 }
 
 pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
+    // Linux's build_open_flags checks the flags before the path is read.
+    open_flags_check(flags)?;
     let s = user_path(p)?;
     if flags & O_TMPFILE == O_TMPFILE {
-        tmpfile_flags(flags)?;
         return open_tmpfile(&lookup_at(dirfd, &s, true)?, flags, mode);
     }
     let f = open_node(dirfd, &s, flags, mode)?;
@@ -377,12 +378,12 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     if resolve & path::RESOLVE_CACHED != 0 {
         return Err(EAGAIN);
     }
+    open_flags_check(flags)?;
     let s = user_path(p)?;
     let restrict = Some(path::Restrict { flags: resolve });
     if flags & O_TMPFILE == O_TMPFILE {
         // The directory argument is resolved under the restrictions too,
         // and that very directory is used.
-        tmpfile_flags(flags)?;
         return open_tmpfile(&lookup_at_r(dirfd, &s, true, restrict)?, flags, mode as u32);
     }
     let f = open_node_r(dirfd, &s, flags, mode as u32, restrict)?;
@@ -403,10 +404,18 @@ fn file_flags(flags: u32) -> u32 {
     }
 }
 
-/// O_TMPFILE needs write access and excludes O_CREAT (EINVAL, before
-/// the lookup, as Linux's build_open_flags).
-fn tmpfile_flags(flags: u32) -> KResult<()> {
-    if flags & O_CREAT != 0 || flags & O_ACCMODE == O_RDONLY {
+/// The open flags Linux refuses before the path is read (build_open_how,
+/// then build_open_flags): with O_PATH only its own flags count;
+/// O_DIRECTORY with O_CREAT is EINVAL, and O_TMPFILE (__O_TMPFILE here)
+/// needs O_DIRECTORY and write access.
+fn open_flags_check(flags: u32) -> KResult<()> {
+    let mut f = flags;
+    if f & O_PATH != 0 {
+        f &= O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC;
+    }
+    if f & (O_DIRECTORY | O_CREAT) == O_DIRECTORY | O_CREAT
+        || f & O_TMPFILE != 0 && (f & O_DIRECTORY == 0 || f & O_ACCMODE == O_RDONLY)
+    {
         return Err(EINVAL);
     }
     Ok(())
@@ -2857,12 +2866,21 @@ fn select_wait(nfds: i32, r: u64, w: u64, e: u64, deadline: Option<u64>) -> KRes
 }
 
 pub fn sys_pselect6(nfds: i32, r: u64, w: u64, e: u64, ts: u64, sig: u64) -> KResult<u64> {
-    // `sig` points at { const sigset_t *ss; size_t ss_len; }
-    let mask_ptr = if sig != 0 {
-        uaccess::read::<u64>(sig)?
+    // `sig` points at { const sigset_t *ss; size_t ss_len; }. Linux's
+    // do_pselect order: that pair, the timeout (EFAULT, EINVAL), the mask
+    // size (EINVAL), then the mask itself.
+    let (mask_ptr, mask_len) = if sig != 0 {
+        uaccess::read::<[u64; 2]>(sig).map(|[p, l]| (p, l))?
     } else {
-        0
+        (0, 0)
     };
+    if ts != 0 {
+        let [sec, nsec]: [i64; 2] = uaccess::read(ts)?;
+        timeout_deadline(sec, nsec)?;
+    }
+    if mask_ptr != 0 && mask_len != 8 {
+        return Err(EINVAL);
+    }
     with_sigmask(mask_ptr, || sys_select(nfds, r, w, e, ts, true))
 }
 

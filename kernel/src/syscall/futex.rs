@@ -424,7 +424,9 @@ fn sext12(v: u32) -> i32 {
 pub fn sys_futex(addr: u64, op: i32, val: u32, utime: u64, addr2: u64, val3: u32) -> KResult<u64> {
     let realtime = op & FUTEX_CLOCK_REALTIME != 0;
     let sh = op & FUTEX_PRIVATE_FLAG == 0;
-    let cmd = op & 0x7f;
+    // Linux's FUTEX_CMD_MASK: every bit but the private and clock flags, so
+    // stray high bits make an unknown command (ENOSYS).
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     if realtime
         && !matches!(
             cmd,

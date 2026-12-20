@@ -661,6 +661,10 @@ impl SemSet {
 pub fn sys_semget(key: i32, nsems: i32, flg: u32) -> KResult<u64> {
     let ns = ipc_ns();
     let [semmsl, _, _, semmni] = ns.sysv.limits.lock().sem;
+    // A count past SEMMSL is EINVAL before the key is looked up.
+    if nsems < 0 || nsems as u32 > semmsl {
+        return Err(EINVAL);
+    }
     let mut ids = ns.sysv.sem.lock();
     ids.lookup(
         &ns,

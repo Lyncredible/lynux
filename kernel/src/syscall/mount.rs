@@ -145,9 +145,18 @@ fn data_opts(ty: &str, data: u64) -> KResult<FsOpts> {
 }
 
 pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> KResult<u64> {
-    let init = admin()?;
+    // Linux's order: the type and source strings are copied first (a
+    // string past PATH_MAX is EINVAL, as strndup_user), then the target
+    // is looked up, and only then is the caller's privilege checked.
+    let mount_str = |p| match opt_str(p) {
+        Err(ENAMETOOLONG) => Err(EINVAL),
+        r => r,
+    };
+    let ty = mount_str(fstype)?;
+    let spath = mount_str(src)?;
     let tpath = uaccess::read_cstr(target, 4096)?;
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
+    let init = admin()?;
     let ro = flags & MS_RDONLY != 0;
     let nosuid = flags & MS_NOSUID != 0;
     if flags & MS_REMOUNT != 0 {
@@ -195,7 +204,6 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     if t.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    let spath = opt_str(src)?;
     let rp = path::root_path();
     if flags & MS_MOVE != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
@@ -218,7 +226,6 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         path::mount(t.node, s.node, info);
         return Ok(0);
     }
-    let ty = opt_str(fstype)?;
     let opts = data_opts(&ty, data)?;
     let (root, dev, ro) = new_fs(&ty, &spath, ro, init, &opts)?;
     let source = if spath.is_empty() { ty.clone() } else { spath };
