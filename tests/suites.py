@@ -57,6 +57,8 @@ def register(test):
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execargs", "init=/tests/execargs", ["bytes and empty argv ok", "string and vector limits ok",
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execmt", "init=/tests/execmt", ["execmt ok", "TEST PASS execmt"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pivot", "init=/tests/pivot", ["pivot ok", "dotdot ok", "move ok", "cwd ok", "TEST PASS pivot"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("clock", "init=/tests/clock", ["settime ok", "adjtimex ok", "steps ok", "rtc ok", "TEST PASS clock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

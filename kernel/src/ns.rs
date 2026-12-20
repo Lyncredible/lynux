@@ -40,19 +40,60 @@ pub const ALL: u64 =
     SUPPORTED | CLONE_NEWTIME | CLONE_NEWCGROUP | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
 
 /// Initial namespace inode numbers (as Linux: PROC_*_INIT_INO).
-pub const INIT_MNT_ID: u64 = 0xF000_0000;
+pub const INIT_MNT_ID: u64 = 0xEFFF_FFF8;
 const INIT_IPC_ID: u64 = 0xEFFF_FFFF;
 const INIT_UTS_ID: u64 = 0xEFFF_FFFE;
 const INIT_CGROUP_ID: u64 = 0xEFFF_FFFB;
 const INIT_TIME_ID: u64 = 0xEFFF_FFFA;
-pub const INIT_NET_ID: u64 = 0xF000_0098;
+pub const INIT_NET_ID: u64 = 0xEFFF_FFF9;
+pub const INIT_USER_ID: u64 = 0xEFFF_FFFD;
+pub const INIT_PID_ID: u64 = 0xEFFF_FFFC;
 /// st_dev of namespace files (nsfs).
 pub const NSFS_DEV: u64 = 4;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(0xF000_0100);
+/// The first inode number of a namespace made after boot.
+const DYN_INO: u64 = 0xF000_0100;
+static NEXT_ID: AtomicU64 = AtomicU64::new(DYN_INO);
 
+/// A new namespace's inode number.
 pub fn new_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Linux 7.0's 64-bit namespace ids (NS_GET_ID, listns, statmount's
+/// mnt_ns_id): fixed for the initial namespaces, then counting from 11
+/// (Linux takes 9 and 10 while booting). Each follows from the inode
+/// number, which is the key Lynux keeps.
+const INIT_NS_IDS: [(u64, u64); 8] = [
+    (INIT_IPC_ID, 1),
+    (INIT_UTS_ID, 2),
+    (INIT_USER_ID, 3),
+    (INIT_PID_ID, 4),
+    (INIT_CGROUP_ID, 5),
+    (INIT_TIME_ID, 6),
+    (INIT_NET_ID, 7),
+    (INIT_MNT_ID, 8),
+];
+const FIRST_DYN_NS_ID: u64 = 11;
+
+/// The namespace id of inode number `ino` (0: none).
+pub fn ns_id(ino: u64) -> u64 {
+    if let Some(&(_, id)) = INIT_NS_IDS.iter().find(|e| e.0 == ino) {
+        return id;
+    }
+    if ino >= DYN_INO {
+        ino - DYN_INO + FIRST_DYN_NS_ID
+    } else {
+        0
+    }
+}
+
+/// The inode number of namespace id `id`, if it can name one.
+pub fn ns_ino(id: u64) -> Option<u64> {
+    if let Some(&(ino, _)) = INIT_NS_IDS.iter().find(|e| e.1 == id) {
+        return Some(ino);
+    }
+    (id >= FIRST_DYN_NS_ID).then(|| id - FIRST_DYN_NS_ID + DYN_INO)
 }
 
 pub struct Uts {
@@ -384,6 +425,83 @@ pub struct NsFile {
 }
 
 impl NsFile {
+    /// NS_GET_{PID,TGID}_{FROM,IN}_PIDNS: translate a pid between this pid
+    /// namespace and the caller's; ESRCH where none or not visible.
+    fn pid_ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        let ns = match self.kind {
+            "pid" => &self.ns.pid,
+            "pid_for_children" => &self.ns.pid_children,
+            _ => return Err(EINVAL),
+        };
+        let nr = arg as i32;
+        if nr <= 0 {
+            return Err(ESRCH);
+        }
+        let from = cmd & 0xff <= 7;
+        let g = if from {
+            ns.global(nr as u32)
+        } else {
+            crate::pidns::current().global(nr as u32)
+        }
+        .ok_or(ESRCH)?;
+        let t = crate::task::find_task(g).ok_or(ESRCH)?;
+        let want = if cmd & 1 == 0 { t.tid } else { t.process.pid };
+        let r = if from {
+            crate::pidns::vnr(want)
+        } else {
+            ns.nr(want)
+        };
+        if r == 0 {
+            return Err(ESRCH);
+        }
+        Ok(r as u64)
+    }
+
+    /// NS_MNT_GET_INFO, and NS_MNT_GET_NEXT/PREV: the mount namespace with
+    /// the next higher or lower id that the caller administers, opened as a
+    /// new descriptor.
+    fn mnt_ioctl(&self, nr: u32, size: usize, arg: u64) -> KResult<u64> {
+        const MNT_NS_INFO_SIZE_VER0: usize = 16;
+        if size < MNT_NS_INFO_SIZE_VER0 {
+            return Err(ENOTTY);
+        }
+        if self.kind != "mnt" {
+            return Err(EINVAL);
+        }
+        let mut target = self.ns.mnt.clone();
+        let mut fd = 0;
+        if nr != 10 {
+            use crate::task::cred::{CAP_SYS_ADMIN, ns_capable};
+            let me = ns_id(target.id);
+            let next = nr == 11;
+            target = path::mnt_namespaces()
+                .into_iter()
+                .filter(|m| {
+                    let id = ns_id(m.id);
+                    (if next { id > me } else { id < me }) && ns_capable(&m.owner, CAP_SYS_ADMIN)
+                })
+                .min_by_key(|m| {
+                    let id = ns_id(m.id);
+                    if next { id } else { u64::MAX - id }
+                })
+                .ok_or(ENOENT)?;
+            let mut ns = self.ns.clone();
+            ns.mnt = target.clone();
+            let f = crate::fd::File::new(NsFile::node("mnt", ns), 0, String::new());
+            fd = crate::syscall::fs::install_fd(f, true)?;
+        }
+        if arg != 0 {
+            // Linux writes version 0's 16 bytes, whatever the size.
+            let mut b = [0u8; MNT_NS_INFO_SIZE_VER0];
+            b[0..4].copy_from_slice(&(MNT_NS_INFO_SIZE_VER0 as u32).to_le_bytes());
+            let n = path::mount_entries_in(&target).len() as u32;
+            b[4..8].copy_from_slice(&n.to_le_bytes());
+            b[8..16].copy_from_slice(&ns_id(target.id).to_le_bytes());
+            crate::uaccess::write_bytes(arg, &b)?;
+        }
+        Ok(fd)
+    }
+
     pub fn node(kind: &'static str, ns: Namespaces) -> Arc<dyn Node> {
         Arc::new(NsFile { kind, ns })
     }
@@ -423,11 +541,42 @@ impl Node for NsFile {
         Err(EINVAL)
     }
     fn open(self: Arc<Self>, _flags: u32) -> KResult<Arc<dyn Node>> {
+        // As Linux pidns_for_children_get: nothing to open until the new
+        // pid namespace has its init.
+        if self.kind == "pid_for_children" && self.ns.pid_children.global(1).is_none() {
+            return Err(ENOENT);
+        }
         Ok(self)
     }
     /// nsfs ioctls: NS_GET_USERNS, NS_GET_PARENT, NS_GET_NSTYPE,
-    /// NS_GET_OWNER_UID.
+    /// NS_GET_OWNER_UID, NS_GET_MNTNS_ID, NS_GET_{PID,TGID}_{FROM,IN}_PIDNS,
+    /// NS_MNT_GET_{INFO,NEXT,PREV}, NS_GET_ID.
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        const NS_GET_MNTNS_ID: u32 = 0x8008_b705;
+        const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
+        const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
+        const NS_GET_ID: u32 = 0x8008_b70d;
+        match cmd {
+            NS_GET_ID => {
+                crate::uaccess::write::<u64>(arg, ns_id(id_of(&self.ns, self.kind)))?;
+                return Ok(0);
+            }
+            NS_GET_MNTNS_ID => {
+                if self.kind != "mnt" {
+                    return Err(EINVAL);
+                }
+                crate::uaccess::write::<u64>(arg, ns_id(self.ns.mnt.id))?;
+                return Ok(0);
+            }
+            // NS_GET_{PID,TGID}_FROM_PIDNS, NS_GET_{PID,TGID}_IN_PIDNS
+            NS_GET_PID_FROM_PIDNS..=NS_GET_TGID_IN_PIDNS => return self.pid_ioctl(cmd, arg),
+            _ => {}
+        }
+        // NS_MNT_GET_INFO/NEXT/PREV take a struct mnt_ns_info that may grow:
+        // any size from version 0's 16 bytes.
+        if cmd & 0xc000_ff00 == 0x8000_b700 && (10..=12).contains(&(cmd & 0xff)) {
+            return self.mnt_ioctl(cmd & 0xff, (cmd >> 16) as usize & 0x3fff, arg);
+        }
         const NS_GET_USERNS: u32 = 0xb701;
         const NS_GET_PARENT: u32 = 0xb702;
         const NS_GET_NSTYPE: u32 = 0xb703;
@@ -757,21 +906,31 @@ pub fn sys_listns(req_ptr: u64, ns_ids: u64, nr_ns_ids: usize, flags: u32) -> KR
     }
 
     let cur = current();
+    // Ids and owners as Linux's namespace ids; a user namespace is owned
+    // by its parent (the initial one by none).
     let owner_filter = if user_ns_id == LISTNS_CURRENT_USER {
-        cur.user.id
+        ns_id(cur.user.id)
     } else {
         user_ns_id
     };
-    let mut entries: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec![
+    let user_parent = cur.user.parent.as_ref().map_or(0, |p| ns_id(p.id));
+    let mut entries: alloc::vec::Vec<(u64, u64, u64)> = [
         (CLONE_NEWIPC, cur.ipc.id, cur.ipc.owner.id),
         (CLONE_NEWUTS, cur.uts.id, cur.uts.owner.id),
-        (CLONE_NEWUSER, cur.user.id, cur.user.id),
         (CLONE_NEWPID, cur.pid.id, cur.pid.owner.id),
         (CLONE_NEWCGROUP, INIT_CGROUP_ID, crate::userns::init().id),
         (CLONE_NEWTIME, cur.time.id, cur.time.owner.id),
         (CLONE_NEWNET, cur.net.id, cur.net.owner.id),
         (CLONE_NEWNS, cur.mnt.id, cur.mnt.owner.id),
-    ];
+    ]
+    .into_iter()
+    .map(|(ty, ino, owner)| (ty, ns_id(ino), ns_id(owner)))
+    .chain(core::iter::once((
+        CLONE_NEWUSER,
+        ns_id(cur.user.id),
+        user_parent,
+    )))
+    .collect();
     entries.sort_unstable_by_key(|e| e.1);
     let mut ids = alloc::vec::Vec::new();
     for (ty, id, owner) in entries {
