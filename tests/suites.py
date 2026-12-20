@@ -336,10 +336,10 @@ def register(test):
         "TEST PASS sysctl",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sys-tools", "init=/bin/sh -- /tests/sys-tools.sh", [
-        "ABI findmnt tmpfs  rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
+        "ABI findmnt tmpfs rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
         "ABI statf tmpfs 4096 4096 256 256", "ABI root 710 12 34",
         "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
-        "ABI bind tmpfs  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI bind tmpfs rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [

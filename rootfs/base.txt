@@ -149,6 +149,7 @@ cmd:lslocks
 cmd:setfacl
 # Block devices and ext filesystems
 cmd:dd
+?cmd:gnudd
 cmd:sync
 cmd:df
 cmd:mount
