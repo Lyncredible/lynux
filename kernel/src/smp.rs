@@ -60,6 +60,21 @@ pub struct PerCpu {
     pub gdt: UnsafeCell<[u64; GDT_LEN]>,
     /// Base of the LDT in LDTR (gdt::load_ldt), 0 for none.
     pub ldt: Cell<u64>,
+    /// Interrupts taken here (/proc/interrupts): legacy IRQ lines 0-15,
+    /// then IRQ_LOC, IRQ_SPU, IRQ_RES, IRQ_TLB.
+    pub irqs: [AtomicU64; IRQ_SLOTS],
+}
+
+/// Local APIC timer, spurious, rescheduling and TLB shootdown interrupts.
+pub const IRQ_LOC: usize = 16;
+pub const IRQ_SPU: usize = 17;
+pub const IRQ_RES: usize = 18;
+pub const IRQ_TLB: usize = 19;
+pub const IRQ_SLOTS: usize = 20;
+
+/// Count interrupt `slot` on this CPU.
+pub fn count_irq(slot: usize) {
+    this_cpu().irqs[slot].fetch_add(1, Ordering::Relaxed);
 }
 
 unsafe impl Sync for PerCpu {}
@@ -91,6 +106,7 @@ impl PerCpu {
             io_bitmap: UnsafeCell::new(None),
             gdt: UnsafeCell::new(GDT_INIT),
             ldt: Cell::new(0),
+            irqs: [const { AtomicU64::new(0) }; IRQ_SLOTS],
         }
     }
 

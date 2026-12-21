@@ -4,7 +4,7 @@
 use crate::arch::time::{HZ, monotonic_ns};
 use crate::errno::*;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 const INFINITE: u64 = i64::MAX as u64;
 const TICK_US: u64 = 1_000_000 / HZ;
@@ -49,10 +49,78 @@ impl Timeout {
     }
 }
 
+/// SO_TIMESTAMP, SO_TIMESTAMPNS and their _NEW forms: Linux's
+/// SOCK_RCVTSTAMP, SOCK_RCVTSTAMPNS and SOCK_TSTAMP_NEW flags.
+#[derive(Default)]
+pub struct Tstamp(AtomicU8);
+
+const RCV: u8 = 1;
+const NS: u8 = 2;
+const NEW: u8 = 4;
+const SO_TIMESTAMP: i32 = 29;
+const SO_TIMESTAMPNS: i32 = 35;
+const SO_TIMESTAMP_NEW: i32 = 63;
+const SO_TIMESTAMPNS_NEW: i32 = 64;
+
+impl Tstamp {
+    pub fn is_option(level: i32, name: i32) -> bool {
+        level == 1
+            && matches!(
+                name,
+                SO_TIMESTAMP | SO_TIMESTAMPNS | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW
+            )
+    }
+
+    /// As Linux's sock_set_timestamp.
+    pub fn set(&self, name: i32, on: bool) {
+        let f = if on {
+            let new = matches!(name, SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW);
+            let ns = matches!(name, SO_TIMESTAMPNS | SO_TIMESTAMPNS_NEW);
+            RCV | if ns { NS } else { 0 } | if new { NEW } else { 0 }
+        } else {
+            self.0.load(Ordering::Relaxed) & NEW
+        };
+        self.0.store(f, Ordering::Relaxed);
+    }
+
+    /// As Linux's sk_getsockopt.
+    pub fn get(&self, name: i32) -> bool {
+        let f = self.0.load(Ordering::Relaxed);
+        let has = |b| f & b != 0;
+        match name {
+            SO_TIMESTAMP => has(RCV) && !has(NEW) && !has(NS),
+            SO_TIMESTAMPNS => has(NS) && !has(NEW),
+            SO_TIMESTAMP_NEW => has(RCV) && has(NEW),
+            _ => has(NS) && has(NEW),
+        }
+    }
+
+    /// The control message for data that arrived at `ns` (CLOCK_REALTIME),
+    /// if enabled: a timeval or timespec of two 64-bit fields.
+    pub fn cmsg(&self, ns: u64) -> Option<(i32, i32, Vec<u8>)> {
+        let f = self.0.load(Ordering::Relaxed);
+        if f & RCV == 0 {
+            return None;
+        }
+        let (ty, frac) = match (f & NS != 0, f & NEW != 0) {
+            (false, false) => (SO_TIMESTAMP, ns % 1_000_000_000 / 1000),
+            (false, true) => (SO_TIMESTAMP_NEW, ns % 1_000_000_000 / 1000),
+            (true, false) => (SO_TIMESTAMPNS, ns % 1_000_000_000),
+            (true, true) => (SO_TIMESTAMPNS_NEW, ns % 1_000_000_000),
+        };
+        let mut v = (ns / 1_000_000_000).to_le_bytes().to_vec();
+        v.extend_from_slice(&frac.to_le_bytes());
+        Some((1, ty, v))
+    }
+}
+
 #[derive(Default)]
 pub struct Timeouts {
     pub(super) recv: Timeout,
     pub(super) send: Timeout,
+    /// Receive timestamps (kept here with the other generic SOL_SOCKET
+    /// state every socket has).
+    pub tstamp: Tstamp,
 }
 
 impl Timeouts {
@@ -68,5 +136,7 @@ impl Timeouts {
         for (to, from) in [(&self.recv, &listener.recv), (&self.send, &listener.send)] {
             to.0.store(from.0.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        let f = listener.tstamp.0.load(Ordering::Relaxed);
+        self.tstamp.0.store(f, Ordering::Relaxed);
     }
 }

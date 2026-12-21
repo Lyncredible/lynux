@@ -433,7 +433,16 @@ fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
     let h = read_msghdr(m)?;
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
     let mut data = vec![0u8; (total as usize).min(1 << 20)];
-    let (n, from, mut mflags, anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    let (n, from, mut mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    // A receive timestamp comes first, as Linux's sock_recv_timestamp.
+    let at = || {
+        anc.stamp
+            .or_else(|| ops(f).rx_stamp())
+            .unwrap_or_else(crate::arch::time::realtime_ns)
+    };
+    if let Some(c) = ops(f).timeouts().tstamp.cmsg(at()) {
+        anc.extra.insert(0, c);
+    }
     let (clen, cflags, fds) = write_control(&h, anc, flags)?;
     mflags |= cflags;
     let r = recvmsg_copyout(&h, m, n, &data, &from, clen, mflags, mmsg);
@@ -585,6 +594,14 @@ pub fn sys_getpeername(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
 
 pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
     let f = sock(fd)?;
+    if crate::net::timeout::Tstamp::is_option(level, name) {
+        if (len as i32) < 4 {
+            return Err(EINVAL);
+        }
+        let v: i32 = uaccess::read(val)?;
+        ops(&f).timeouts().tstamp.set(name, v != 0);
+        return Ok(0);
+    }
     if let Some(t) = ops(&f).timeouts().option(level, name) {
         if (len as i32) < 4 {
             return Err(EINVAL);
@@ -647,6 +664,11 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
     }
     let v = match ops(&f).timeouts().option(level, name) {
         Some(t) => t.bytes(),
+        None if crate::net::timeout::Tstamp::is_option(level, name) => {
+            (ops(&f).timeouts().tstamp.get(name) as i32)
+                .to_le_bytes()
+                .to_vec()
+        }
         None => ops(&f).getsockopt(level, name)?,
     };
     let len: u32 = uaccess::read(lenp)?;

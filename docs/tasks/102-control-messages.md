@@ -14,7 +14,10 @@
   ESRCH). Messages carry the sender's real ids by default; SO_PEERCRED
   reports effective ids, the creator for a datagram socketpair, and pid 0
   with ids -1 without a peer. Test `cmsgsend`, output as Linux 7.0's.
-- [ ] Cover short IP control messages and SCM_TIMESTAMPNS.
+- [x] SO_TIMESTAMP, SO_TIMESTAMPNS and the _NEW forms on unix, UDP and
+  TCP sockets (test `sockts`, output as Linux 7.0's); inet arrival times
+  come from the stack poll that first saw the data.
+- [ ] Cover short IP control messages.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
