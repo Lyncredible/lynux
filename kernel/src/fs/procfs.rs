@@ -4275,6 +4275,84 @@ fn buddyinfo() -> String {
     out
 }
 
+/// The firmware's variable-range MTRRs as Linux's mtrr_seq_show, each
+/// (register, base, size, type); none without the MTRR feature.
+fn mtrrs() -> Vec<(usize, u64, u64, u8)> {
+    use crate::arch::msr::rdmsr;
+    let edx = core::arch::x86_64::__cpuid(1).edx;
+    if edx & (1 << 12) == 0 {
+        return Vec::new();
+    }
+    let n = (rdmsr(0xfe) & 0xff) as usize;
+    (0..n)
+        .filter_map(|i| {
+            let base = rdmsr(0x200 + 2 * i as u32);
+            let mask = rdmsr(0x201 + 2 * i as u32);
+            let m = mask & !0xfff;
+            (mask & (1 << 11) != 0 && m != 0)
+                .then(|| (i, base & !0xfff, 1u64 << m.trailing_zeros(), base as u8))
+        })
+        .collect()
+}
+
+/// /proc/mtrr: root only (Linux's mtrr_open needs CAP_SYS_ADMIN). Writes
+/// are parsed as Linux's mtrr_write; changing MTRRs is not supported, so
+/// even valid requests fail with EINVAL.
+struct MtrrFile {
+    ino: u64,
+}
+
+const MTRR_TYPES: [&str; 7] = [
+    "uncachable",
+    "write-combining",
+    "?",
+    "?",
+    "write-through",
+    "write-protect",
+    "write-back",
+];
+
+fn mtrr_text() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for (i, base, size, ty) in mtrrs() {
+        let (sz, unit) = if size >= 1 << 20 {
+            (size >> 20, 'M')
+        } else {
+            (size >> 10, 'K')
+        };
+        let name = MTRR_TYPES.get(ty as usize).copied().unwrap_or("?");
+        let _ = writeln!(
+            out,
+            "reg{i:02}: base=0x{:06x}000 ({:5}MB), size={sz:5}{unit}B, count=1: {name}",
+            base >> 12,
+            base >> 20
+        );
+    }
+    out
+}
+
+impl Node for MtrrFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o644, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        if !task::cred::capable(task::cred::CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(mtrr_text().as_bytes(), off, buf))
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8], _nb: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// /proc/irq inodes: apart from every pid-derived number.
 const IRQ_INO: u64 = 0xf000_0000_0000;
 
@@ -4948,7 +5026,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 49] = [
+    const STATIC: [&str; 50] = [
         "self",
         "thread-self",
         "version",
@@ -4983,6 +5061,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "pagetypeinfo",
         "iomem",
         "irq",
+        "mtrr",
         "ioports",
         "zoneinfo",
         "keys",
@@ -5139,6 +5218,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
                 "irq" => irq_root(ino),
+                "mtrr" => Arc::new(MtrrFile { ino }),
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
