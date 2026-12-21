@@ -17,6 +17,34 @@ def register(test):
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("pktinfo", "init=/tests/pktinfo", [
+        "v4 opt-before 0",
+        "v4 opt-after 1",
+        "v4 to 127.0.0.1 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 to 127.0.0.2 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.2 addr=127.0.0.2]",
+        "v4 to 127.1.2.3 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.1.2.3 addr=127.1.2.3]",
+        "v4 short cap=0 clen=0 flags=0x8",
+        "v4 short cap=8 clen=0 flags=0x8",
+        "v4 short cap=16 clen=16 flags=0x8 [0/8/16]",
+        "v4 short cap=20 clen=20 flags=0x8 [0/8/20]",
+        "v4 short cap=24 clen=24 flags=0x8 [0/8/24]",
+        "v4 short cap=27 clen=27 flags=0x8 [0/8/27]",
+        "v4 short cap=28 clen=28 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 short cap=31 clen=31 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 short cap=32 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 off cap=256 clen=0 flags=0",
+        "v6 opt-before 0",
+        "v6 opt-after 1",
+        "v6 to ::1 cap=256 clen=40 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 short cap=16 clen=16 flags=0x8 [41/50/16]",
+        "v6 short cap=32 clen=32 flags=0x8 [41/50/32]",
+        "v6 short cap=35 clen=35 flags=0x8 [41/50/35]",
+        "v6 short cap=36 clen=36 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 short cap=40 clen=40 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 from v4 cap=256 clen=72 flags=0 [41/50/36 if=1 addr=::ffff:127.0.0.1] [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "TEST PASS pktinfo",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("peekfds", "init=/tests/peekfds", [
         "stream peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
         "dgram peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
@@ -444,6 +472,10 @@ def register(test):
         "ABI head interrupts NMI: LOC: SPU: PMI: IWI: RTR: RES: CAL: TLB: TRM: THR: DFR: MCE: MCP: HYP: ERR: MIS: PIN: NPI: PIW: VPMI:",
         "ABI head softirqs HI: TIMER: NET_TX: NET_RX: BLOCK: IRQ_POLL: TASKLET: SCHED: HRTIMER: RCU:",
         "TEST PASS proc-files",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("ramfs", "init=/bin/sh -- /tests/ramfs.sh", [
+        "ABI listed 1", "ABI default 755 0 0 ramfs rw,relatime",
+        "ABI statf ramfs 858458f6 4096 4096 0 0 0 0 0 255", "ABI userns 755 0 0", "TEST PASS ramfs",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("proc-net", "init=/bin/sh -- /tests/proc-net.sh", [
         "ABI netstat-values 136 19 77", "ABI psched 000003e8 00000040 000f4240 3b9aca00",

@@ -12,7 +12,9 @@
 - [x] SO_TIMESTAMP, SO_TIMESTAMPNS and the _NEW forms on unix, UDP and
   TCP sockets (test `sockts`, output as Linux 7.0's); inet arrival times
   come from the stack poll that first saw the data.
-- [ ] Cover short IP control messages.
+- [x] IP_PKTINFO and IPV6_RECVPKTINFO on UDP sockets, with short control
+  buffers truncated as Linux (test `pktinfo`, output as Linux 7.0's).
+- [ ] IP_RECVTTL, IP_RECVTOS and IP_RECVORIGDSTADDR on UDP.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from

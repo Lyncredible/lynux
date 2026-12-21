@@ -24,3 +24,6 @@ machine, time or pids are left out).
 - [x] slabinfo: SLUB's layout, mode 0400, with Linux 7.0's sizes for the
   caches Lynux counts (sockets, tmpfs inodes, files, processes, threads).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
+- [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
+  the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
+  serial-port and VT counts).

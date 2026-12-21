@@ -366,6 +366,7 @@ const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
 const IP_TTL: i32 = 2;
 const IPV6_UNICAST_HOPS: i32 = 16;
+const IPV6_RECVPKTINFO: i32 = 49;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 const IP_MULTICAST_IF: i32 = 32;
@@ -435,8 +436,8 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
     match level {
         SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
         IPPROTO_TCP => stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37),
-        0 => matches!(name, 1 | 2 | 10 | 11 | 15 | 19 | 24),
-        IPPROTO_IPV6 => name == IPV6_UNICAST_HOPS,
+        0 => matches!(name, 1 | 2 | 8 | 10 | 11 | 15 | 19 | 24),
+        IPPROTO_IPV6 => matches!(name, IPV6_UNICAST_HOPS | IPV6_RECVPKTINFO),
         _ => false,
     }
 }
@@ -627,6 +628,9 @@ pub struct InetSocket {
     /// Counted in /proc/slabinfo's sock_inode_cache.
     _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
+    /// The last datagram received: destination address, ipi_spec_dst and
+    /// interface index (IP_PKTINFO, IPV6_RECVPKTINFO).
+    rx_dst: SpinLock<Option<(IpAddress, IpAddress, u32)>>,
     /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
     /// not known).
     rx_stamp: core::sync::atomic::AtomicU64,
@@ -646,6 +650,38 @@ pub struct InetSocket {
 }
 
 impl InetSocket {
+    /// IPV6_PKTINFO then IP_PKTINFO for the last datagram received, as
+    /// enabled (Linux's ip6_datagram_recv_common_ctl, ip_cmsg_recv_pktinfo).
+    fn pktinfo(&self, anc: &mut Ancillary) {
+        let Some((dst, spec, ifindex)) = *self.rx_dst.lock() else {
+            return;
+        };
+        let (v4, v6) = {
+            let st = self.st.lock();
+            let on = |l, n| st.opts.get(&(l, n)).is_some_and(|&v| v != 0);
+            (on(0, 8), self.v6 && on(IPPROTO_IPV6, IPV6_RECVPKTINFO))
+        };
+        let v4_of = |a: IpAddress| match a {
+            IpAddress::Ipv4(x) => Some(x),
+            IpAddress::Ipv6(x) => x.to_ipv4_mapped(),
+        };
+        if v6 {
+            let a = match dst {
+                IpAddress::Ipv4(x) => x.to_ipv6_mapped(),
+                IpAddress::Ipv6(x) => x,
+            };
+            let mut d = a.octets().to_vec();
+            d.extend_from_slice(&ifindex.to_le_bytes());
+            anc.extra.push((IPPROTO_IPV6, 50, d)); // IPV6_PKTINFO
+        }
+        if v4 && let (Some(a), Some(sp)) = (v4_of(dst), v4_of(spec)) {
+            let mut d = ifindex.to_le_bytes().to_vec();
+            d.extend_from_slice(&sp.octets());
+            d.extend_from_slice(&a.octets());
+            anc.extra.push((0, 8, d)); // IP_PKTINFO
+        }
+    }
+
     /// IP_MTU: lo's for local destinations (IP_MAX_MTU), else the wire's.
     fn path_mtu(&self, to: IpAddress) -> u32 {
         if self.ns.is_local(to) { 65535 } else { 1500 }
@@ -665,6 +701,7 @@ impl InetSocket {
         let s = Arc::new(InetSocket {
             _live: super::SockLive::new(),
             timeouts: Default::default(),
+            rx_dst: SpinLock::new(None),
             rx_stamp: Default::default(),
             stream,
             v6,
@@ -1243,6 +1280,19 @@ impl SocketOps for InetSocket {
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
+    fn recvmsg(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
+        let mut anc = Ancillary::default();
+        if !self.stream {
+            self.pktinfo(&mut anc);
+        }
+        Ok((n, a, f, anc))
+    }
     fn rx_stamp(&self) -> Option<u64> {
         Some(self.rx_stamp.load(core::sync::atomic::Ordering::Relaxed)).filter(|&t| t != 0)
     }
@@ -1611,6 +1661,13 @@ impl SocketOps for InetSocket {
                         let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
                         let len = if flags & MSG_TRUNC != 0 { k } else { n };
                         let from = d.from;
+                        // ipi_spec_dst of a multicast datagram: the
+                        // receiving interface's address.
+                        let spec = s.iface.ipv4_addr().unwrap_or(d.to);
+                        let lo = super::filter::dev_for(from.addr).0 == 1
+                            || s.iface.has_ip_addr(from.addr);
+                        *self.rx_dst.lock() =
+                            Some((d.to.into(), spec.into(), if lo { 1 } else { 2 }));
                         if flags & MSG_PEEK == 0 {
                             m.pop();
                             super::bump(&self.ns.stats.udp_in);
@@ -1627,13 +1684,13 @@ impl SocketOps for InetSocket {
                         }
                     }
                     let r = if flags & MSG_PEEK != 0 {
-                        u.peek().map(|(d, m)| (d, m.endpoint))
+                        u.peek().map(|(d, m)| (d, m.endpoint, m.local_address))
                     } else {
-                        u.recv().map(|(d, m)| (d, m.endpoint))
+                        u.recv().map(|(d, m)| (d, m.endpoint, m.local_address))
                     };
                     let r = match r {
                         // The filter sees the UDP header and payload.
-                        Ok((d, from)) if self.filter.active() => {
+                        Ok((d, from, dst)) if self.filter.active() => {
                             let (hdr, net, proto) = udp_headers(from, to.port, to.addr, d.len());
                             let mut pkt = hdr.to_vec();
                             pkt.extend_from_slice(d);
@@ -1650,13 +1707,18 @@ impl SocketOps for InetSocket {
                                     }
                                     continue;
                                 }
-                                Some(k) => Ok((&d[..k - 8], from)),
+                                Some(k) => Ok((&d[..k - 8], from, dst)),
                             }
                         }
                         r => r,
                     };
                     match r {
-                        Ok((d, from)) => {
+                        Ok((d, from, dst)) => {
+                            let lo = super::filter::dev_for(from.addr).0 == 1
+                                || s.iface.has_ip_addr(from.addr);
+                            let spec = dst.filter(|a| !a.is_multicast()).or(dst);
+                            *self.rx_dst.lock() =
+                                dst.map(|a| (a, spec.unwrap_or(a), if lo { 1 } else { 2 }));
                             if flags & MSG_PEEK == 0
                                 && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
                             {
