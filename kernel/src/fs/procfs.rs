@@ -2098,7 +2098,7 @@ fn kstrtou64(buf: &[u8], base: u32) -> KResult<u64> {
     let mut s = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
     s = s.strip_suffix('\n').unwrap_or(s);
     s = s.strip_prefix('+').unwrap_or(s);
-    let lower = |p: &str| s.len() > 2 && s[..2].eq_ignore_ascii_case(p);
+    let lower = |p: &str| s.len() > 2 && s.get(..2).is_some_and(|x| x.eq_ignore_ascii_case(p));
     let (base, digits) = match base {
         0 if lower("0x") => (16, &s[2..]),
         0 if s.len() > 1 && s.starts_with('0') => (8, &s[1..]),

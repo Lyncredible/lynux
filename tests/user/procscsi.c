@@ -88,6 +88,11 @@ int main(void) {
     put("/proc/scsi/sg/def_reserved_size", "1048577");
     put("/proc/scsi/sg/def_reserved_size", "-1");
     put("/proc/scsi/sg/def_reserved_size", "x");
+    // Non-ASCII: a two-byte character straddling the prefix check.
+    put("/proc/scsi/sg/def_reserved_size", "0\xc3\xa9");
+    put("/proc/scsi/sg/allow_dio", "1\xc3\xa9");
+    first("/proc/scsi/sg/def_reserved_size");
+    first("/proc/scsi/sg/allow_dio");
     put("/proc/scsi/sg/def_reserved_size", "32768");
     put("/proc/scsi/sg/allow_dio", "1");
     first("/proc/scsi/sg/allow_dio");
