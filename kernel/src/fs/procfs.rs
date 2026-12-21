@@ -4127,19 +4127,43 @@ impl Node for ResFile {
     fn stat(&self) -> Stat {
         stat_of(self.ino, S_IFREG | 0o444, 0)
     }
-    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
-        let (io, show) = (self.io, task::cred::capable(task::cred::CAP_SYS_ADMIN));
-        Arc::new(GenFile {
-            ino: self.ino,
-            mode: 0o444,
-            owner: None,
-            genf: Box::new(move || resources(io, show).into_bytes()),
-        })
-        .open(f)
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let show = task::cred::capable(task::cred::CAP_SYS_ADMIN);
+        Ok(Arc::new(ResOpen {
+            data: crate::sync::SpinLock::new(resources(self.io, show).into_bytes()),
+            src: self,
+            show,
+        }))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         let show = task::cred::capable(task::cred::CAP_SYS_ADMIN);
         Ok(copy_out(resources(self.io, show).as_bytes(), off, buf))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// An open /proc/iomem or /proc/ioports: regenerated at offset 0 with
+/// the opener's visibility; reopening (/proc/self/fd/N) opens afresh.
+struct ResOpen {
+    src: Arc<ResFile>,
+    show: bool,
+    data: crate::sync::SpinLock<Vec<u8>>,
+}
+
+impl Node for ResOpen {
+    fn stat(&self) -> Stat {
+        self.src.stat()
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.src.clone().open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if off == 0 {
+            *self.data.lock() = resources(self.src.io, self.show).into_bytes();
+        }
+        Ok(copy_out(&self.data.lock(), off, buf))
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self

@@ -1,7 +1,8 @@
 #define _GNU_SOURCE
 // /proc/iomem and /proc/ioports show addresses by the opener's
 // credentials: a file opened as root keeps them after the opener drops
-// privilege and rewinds; a fresh open by the unprivileged user sees zeros.
+// privilege and rewinds, and so does a dup of it; a fresh open by the
+// unprivileged user sees zeros, as does reopening the fd by /proc/self/fd.
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +32,14 @@ int main(void) {
         printf("%s rewound zeroed %d\n", f[i], zeroed(fd[i]));
         int n = open(f[i], O_RDONLY);
         printf("%s fresh zeroed %d\n", f[i], zeroed(n));
+        close(n);
+        n = dup(fd[i]);
+        printf("%s dup zeroed %d\n", f[i], zeroed(n));
+        close(n);
+        char p[64];
+        snprintf(p, sizeof p, "/proc/self/fd/%d", fd[i]);
+        n = open(p, O_RDONLY);
+        printf("%s reopened zeroed %d\n", f[i], zeroed(n));
         close(n);
     }
     printf("TEST PASS iomemcred\n");

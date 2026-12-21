@@ -492,8 +492,12 @@ def register(test):
         '/proc/ioports root zeroed 0',
         '/proc/iomem rewound zeroed 0',
         '/proc/iomem fresh zeroed 1',
+        '/proc/iomem dup zeroed 0',
+        '/proc/iomem reopened zeroed 1',
         '/proc/ioports rewound zeroed 0',
         '/proc/ioports fresh zeroed 1',
+        '/proc/ioports dup zeroed 0',
+        '/proc/ioports reopened zeroed 1',
         'TEST PASS iomemcred',
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
