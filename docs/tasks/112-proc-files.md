@@ -22,7 +22,9 @@ machine, time or pids are left out).
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
 - [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
-- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
+- [x] buddyinfo: each zone's free runs split into aligned blocks of
+  order 0-10, as a buddy allocator would hold them.
+- [ ] zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
