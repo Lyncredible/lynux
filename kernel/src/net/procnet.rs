@@ -413,6 +413,111 @@ pub fn route(ns: &NetNs) -> String {
     out
 }
 
+/// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
+/// newest first. No reports are sent, so timers and reporter stay 0.
+fn igmp(ns: &NetNs) -> String {
+    let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    for l in ns.links.lock().iter() {
+        let groups = super::mcast::host_groups(ns.id, l.index, l.up);
+        let _ = writeln!(
+            out,
+            "{}\t{:<10}: {:>5} {:>7}",
+            l.index,
+            l.name,
+            groups.len(),
+            "V3"
+        );
+        for (g, users) in groups {
+            let _ = writeln!(
+                out,
+                "\t\t\t\t{:08X} {users:>5} 0:00000000\t\t0",
+                u32::from_le_bytes(g.octets())
+            );
+        }
+    }
+    out
+}
+
+/// An interface's IPv6 groups, newest first, with users and Linux's flags:
+/// the solicited-node group of each address (not on lo), all-nodes
+/// ff02::1 and interface-local all-nodes ff01::1.
+fn v6_groups(l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
+    let mut g: Vec<(Ipv6Addr, u32, u32)> = Vec::new();
+    if l.flags & super::IFF_LOOPBACK == 0 {
+        for c in l.addrs.iter().rev() {
+            let IpCidr::Ipv6(c6) = c else { continue };
+            let o = c6.address().octets();
+            let sol = Ipv6Addr::new(
+                0xff02,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0xff00 | o[13] as u16,
+                u16::from_be_bytes([o[14], o[15]]),
+            );
+            match g.iter_mut().find(|e| e.0 == sol) {
+                Some(e) => e.1 += 1,
+                None => g.push((sol, 1, 4)),
+            }
+        }
+    }
+    g.push((Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 1, 0xc));
+    g.push((Ipv6Addr::new(0xff01, 0, 0, 0, 0, 0, 0, 1), 1, 0x8));
+    g
+}
+
+/// igmp6 as Linux's igmp6_mc_seq_show.
+fn igmp6(ns: &NetNs) -> String {
+    let mut out = String::new();
+    for l in ns.links.lock().iter() {
+        for (a, users, flags) in v6_groups(l) {
+            let h: String = a.octets().iter().map(|b| format!("{:02x}", b)).collect();
+            let _ = writeln!(
+                out,
+                "{:<4} {:<15} {h} {users:>5} {flags:08X} 0",
+                l.index, l.name
+            );
+        }
+    }
+    out
+}
+
+/// dev_mcast as Linux's dev_mc_seq_show: the link-layer multicast
+/// addresses of each Ethernet interface (none on lo).
+fn dev_mcast(ns: &NetNs) -> String {
+    let mut out = String::new();
+    for l in ns.links.lock().iter() {
+        if l.flags & super::IFF_LOOPBACK != 0 {
+            continue;
+        }
+        let mut macs: Vec<[u8; 6]> = alloc::vec![[0x33, 0x33, 0, 0, 0, 1]];
+        let v4 = super::mcast::host_groups(ns.id, l.index, l.up);
+        let mut add = |m: [u8; 6]| {
+            if !macs.contains(&m) {
+                macs.push(m);
+            }
+        };
+        for (g, _) in v4.iter().rev() {
+            let o = g.octets();
+            add([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]);
+        }
+        for (a, _, flags) in v6_groups(l).iter().rev() {
+            // ff01::1 is not loaded into the device.
+            if flags & 4 != 0 {
+                let o = a.octets();
+                add([0x33, 0x33, o[12], o[13], o[14], o[15]]);
+            }
+        }
+        for m in macs {
+            let h: String = m.iter().map(|b| format!("{:02x}", b)).collect();
+            let _ = writeln!(out, "{:<4} {:<15} {:<5} {:<5} {h}", l.index, l.name, 1, 0);
+        }
+    }
+    out
+}
+
 /// IPv6 addresses: address, index, prefix, scope, flags (permanent), name.
 pub fn if_inet6(ns: &NetNs) -> String {
     let mut out = String::new();
@@ -967,6 +1072,9 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "udplite6" | "icmp6" => V6_HDR.into(),
         "rt_cache" => RT_CACHE_HDR.into(),
         "protocols" => protocols(ns),
+        "igmp" => igmp(ns),
+        "igmp6" => igmp6(ns),
+        "dev_mcast" => dev_mcast(ns),
         "xfrm_stat" => XFRM.iter().map(|k| format!("{k:<24}\t0\n")).collect(),
         // 256 realms of struct ip_rt_acct (four u32s), all zero.
         "rt_acct" => "\0".repeat(4096),
@@ -985,7 +1093,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 39] = [
+pub const FILES: [&str; 42] = [
     "tcp",
     "tcp6",
     "udp",
@@ -1025,4 +1133,7 @@ pub const FILES: [&str; 39] = [
     "mcfilter",
     "mcfilter6",
     "wireless",
+    "igmp",
+    "igmp6",
+    "dev_mcast",
 ];

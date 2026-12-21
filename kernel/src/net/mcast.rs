@@ -112,6 +112,34 @@ fn members(ns: u64) -> Vec<Arc<Mc>> {
         .collect()
 }
 
+/// The groups joined on interface `ifindex`, newest first, with how many
+/// sockets are members (all-hosts last, with one user, while it is up).
+pub fn host_groups(ns: u64, ifindex: u32, up: bool) -> Vec<(Ipv4Addr, usize)> {
+    let mut out: Vec<(Ipv4Addr, usize)> = Vec::new();
+    for m in members(ns) {
+        for &(g, i) in m.st.lock().groups.iter() {
+            if i != ifindex {
+                continue;
+            }
+            match out.iter_mut().find(|e| e.0 == g) {
+                Some(e) => e.1 += 1,
+                None => out.push((g, 1)),
+            }
+        }
+    }
+    out.reverse();
+    // An up interface joined all-hosts when it came up, before any socket,
+    // so it is listed last and counts that membership as one more user.
+    if up {
+        let n = out
+            .iter()
+            .position(|e| e.0 == ALL_HOSTS)
+            .map_or(0, |i| out.remove(i).1);
+        out.push((ALL_HOSTS, n + 1));
+    }
+    out
+}
+
 /// Whether the host is a member of `group` on interface `ifindex`.
 fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32) -> bool {
     group == ALL_HOSTS
