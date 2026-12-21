@@ -17,4 +17,10 @@ for f in arp udplite udplite6 icmp icmp6 rt_cache route; do
     echo "ABI header $f $(head -1 $n/$f | md5sum | cut -c1-12)"
 done
 echo "ABI ptype $(grep -v mctp $n/ptype | one)"
+for f in ip6_flowlabel ip6_mr_cache ip6_mr_vif ip_mr_cache ip_mr_vif mcfilter mcfilter6 wireless xfrm_stat rt_acct anycast6; do
+    echo "ABI file $f $(md5sum < $n/$f | cut -c1-12) $(wc -c < $n/$f)"
+done
+echo "ABI connector $(head -1 $n/connector)"
+# Lynux has no MPTCP, XDP, MCTP or UDP-Lite sockets.
+echo "ABI protocols $(grep -Eiv '^(MPTCP|XDP|MCTP|UDP-?LITE)' $n/protocols | md5sum | cut -c1-12)"
 echo "TEST PASS proc-net"

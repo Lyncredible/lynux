@@ -163,6 +163,16 @@ pub fn count(net_id: u64) -> usize {
         .count()
 }
 
+/// How many stream (or other) unix sockets namespace `net_id` has: Linux
+/// counts them under protocols UNIX-STREAM and UNIX.
+pub fn count_type(net_id: u64, stream: bool) -> usize {
+    ALL.lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.net.id == net_id && (s.ty == 1) == stream)
+        .count()
+}
+
 pub fn proc_net(net_id: u64) -> String {
     let socks: Vec<Arc<UnixSocket>> = ALL
         .lock()
