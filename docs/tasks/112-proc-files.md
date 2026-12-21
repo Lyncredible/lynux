@@ -55,7 +55,11 @@ machine, time or pids are left out).
   sections, and the legacy ports; addresses zero without CAP_SYS_ADMIN.
   No PCI bus windows or BARs (`proc-files`: names, nesting, modes and
   the unprivileged view as Linux 7.0).
-- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, irq, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
+- [x] irq: a directory per legacy IRQ (0-15) with Linux's files and the
+  handler subdirectories (i8042, ttyS0), default_smp_affinity; affinity
+  writes are validated and stored, but the PIC still delivers to CPU 0
+  (test `procirq` as Linux 7.0).
+- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
   vmallocinfo).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
