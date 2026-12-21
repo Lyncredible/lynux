@@ -8,6 +8,7 @@ def register(test):
     test("icmp-validate", "test=icmp", ["TEST PASS icmp"])
     test("ip6-reasm", "test=reasm", ["TEST PASS reasm"])
     test("klog-ring", "test=klog", ["TEST PASS klog"])
+    test("pci-config", "test=pci", ["pci config transactions ok", "TEST PASS pci"])
     test("hello", "init=/bin/hello", ["TEST PASS hello"], initrd="build/user.cpio")
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")

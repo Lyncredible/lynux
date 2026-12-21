@@ -4415,10 +4415,7 @@ impl Node for PciConfig {
             return Ok(0);
         }
         let n = buf.len().min((size - off) as usize);
-        for (k, b) in buf[..n].iter_mut().enumerate() {
-            let o = off as usize + k;
-            *b = (crate::pci::read32(&self.dev, (o & !3) as u8) >> (8 * (o & 3))) as u8;
-        }
+        crate::pci::read_bytes(&self.dev, off as usize, &mut buf[..n]);
         Ok(n)
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
@@ -4426,12 +4423,8 @@ impl Node for PciConfig {
             return Ok(0);
         }
         let n = buf.len().min((256 - off) as usize);
-        for (o, &b) in (off as usize..).zip(&buf[..n]) {
-            let a = (o & !3) as u8;
-            let shift = 8 * (o & 3);
-            let v = crate::pci::read32(&self.dev, a) & !(0xff << shift) | (b as u32) << shift;
-            crate::pci::write32(&self.dev, a, v);
-        }
+        // Width-appropriate transactions, as Linux's proc_bus_pci_write.
+        crate::pci::write_bytes(&self.dev, off as usize, &buf[..n]);
         Ok(n)
     }
     fn as_any(&self) -> &dyn core::any::Any {

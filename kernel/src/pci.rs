@@ -1,5 +1,5 @@
 //! PCI configuration space access (mechanism #1) and bus scan.
-use crate::arch::io::{inl, outl};
+use crate::arch::io::{inb, inl, inw, outb, outl, outw};
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
 
@@ -52,11 +52,94 @@ pub fn read32(d: &Dev, off: u8) -> u32 {
 }
 
 pub fn write32(d: &Dev, off: u8, v: u32) {
-    let _g = CONFIG.lock();
-    // SAFETY: as raw_read.
-    unsafe {
-        outl(0xcf8, addr(d.bus, d.slot, d.func, off));
-        outl(0xcfc, v);
+    d.write(off as usize, 4, v);
+}
+
+/// Configuration space accessed in naturally aligned 1-, 2- or 4-byte
+/// transactions, as the hardware decodes them: a narrower write leaves
+/// the rest of its dword (such as the status register's write-one-to-
+/// clear bits beside the command register) untouched.
+pub trait Config {
+    fn read(&self, off: usize, width: usize) -> u32;
+    fn write(&self, off: usize, width: usize, v: u32);
+}
+
+impl Config for Dev {
+    fn read(&self, off: usize, width: usize) -> u32 {
+        let _g = CONFIG.lock();
+        let port = 0xcfc + (off & 3) as u16;
+        // SAFETY: as raw_read; the data port is offset by the byte lane.
+        unsafe {
+            outl(0xcf8, addr(self.bus, self.slot, self.func, off as u8));
+            match width {
+                1 => inb(port) as u32,
+                2 => inw(port) as u32,
+                _ => inl(0xcfc),
+            }
+        }
+    }
+    fn write(&self, off: usize, width: usize, v: u32) {
+        let _g = CONFIG.lock();
+        let port = 0xcfc + (off & 3) as u16;
+        // SAFETY: as read.
+        unsafe {
+            outl(0xcf8, addr(self.bus, self.slot, self.func, off as u8));
+            match width {
+                1 => outb(port, v as u8),
+                2 => outw(port, v as u16),
+                _ => outl(0xcfc, v),
+            }
+        }
+    }
+}
+
+/// The transactions Linux's proc_bus_pci_read and proc_bus_pci_write make
+/// for `len` bytes at `pos`: a byte to reach 2-byte alignment, a word to
+/// reach 4, dwords, then a trailing word and byte. Each (offset, width).
+pub fn split(pos: usize, len: usize) -> Vec<(usize, usize)> {
+    let (mut pos, mut cnt) = (pos, len);
+    let mut v = Vec::new();
+    let mut step = |pos: &mut usize, cnt: &mut usize, w: usize| {
+        v.push((*pos, w));
+        *pos += w;
+        *cnt -= w;
+    };
+    if pos & 1 != 0 && cnt > 0 {
+        step(&mut pos, &mut cnt, 1);
+    }
+    if pos & 3 != 0 && cnt > 2 {
+        step(&mut pos, &mut cnt, 2);
+    }
+    while cnt >= 4 {
+        step(&mut pos, &mut cnt, 4);
+    }
+    if cnt >= 2 {
+        step(&mut pos, &mut cnt, 2);
+    }
+    if cnt > 0 {
+        step(&mut pos, &mut cnt, 1);
+    }
+    v
+}
+
+/// Read `buf.len()` bytes of configuration space at `pos`.
+pub fn read_bytes(c: &impl Config, pos: usize, buf: &mut [u8]) {
+    let mut i = 0;
+    for (off, w) in split(pos, buf.len()) {
+        let v = c.read(off, w);
+        buf[i..i + w].copy_from_slice(&v.to_le_bytes()[..w]);
+        i += w;
+    }
+}
+
+/// Write `buf` to configuration space at `pos`.
+pub fn write_bytes(c: &impl Config, pos: usize, buf: &[u8]) {
+    let mut i = 0;
+    for (off, w) in split(pos, buf.len()) {
+        let mut b = [0u8; 4];
+        b[..w].copy_from_slice(&buf[i..i + w]);
+        c.write(off, w, u32::from_le_bytes(b));
+        i += w;
     }
 }
 
@@ -78,8 +161,8 @@ fn info_of(d: Dev) -> Info {
         1 => (2, 0x38),
         _ => (0, 0),
     };
-    let cmd = read32(&d, 4);
-    write32(&d, 4, cmd & 0xffff_fffc);
+    let cmd = d.read(4, 2);
+    d.write(4, 2, cmd & !0x3);
     let mut res = [(0u64, 0u64); 7];
     let mut i = 0;
     while i < nbars {
@@ -115,7 +198,7 @@ fn info_of(d: Dev) -> Info {
         let size = if m == 0 { 0 } else { (!m).wrapping_add(1) };
         res[6] = ((orig & 0xffff_f800) as u64 | (orig & 1) as u64, size as u64);
     }
-    write32(&d, 4, cmd);
+    d.write(4, 2, cmd);
     let line = read32(&d, 0x3c);
     let irq = if (line >> 8) as u8 != 0 {
         line as u8
@@ -133,10 +216,11 @@ pub fn devices() -> Vec<Info> {
     DEVICES.lock().clone().unwrap_or_default()
 }
 
-/// Enable I/O, memory decoding and bus mastering.
+/// Enable I/O, memory decoding and bus mastering (a 16-bit command write,
+/// leaving the status register alone).
 pub fn enable(d: &Dev) {
-    let c = read32(d, 4);
-    write32(d, 4, (c & 0xffff_0000) | (c & 0xffff) | 0x7);
+    let c = d.read(4, 2);
+    d.write(4, 2, c | 0x7);
 }
 
 pub fn bar(d: &Dev, i: u8) -> u32 {
