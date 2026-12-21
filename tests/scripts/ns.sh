@@ -9,7 +9,7 @@ host=$(hostname)
 mkdir -p /tmp/nsmnt
 unshare -m sh -c 'mount -t tmpfs none /tmp/nsmnt && touch /tmp/nsmnt/x && grep -q " /tmp/nsmnt " /proc/self/mounts'
 [ ! -e /tmp/nsmnt/x ]
-! grep -q " /tmp/nsmnt " /proc/self/mounts
+if grep -q " /tmp/nsmnt " /proc/self/mounts; then exit 1; fi
 echo "unshare ok"
 # A long-lived namespace that nsenter joins by pid.
 unshare -um sh -c 'hostname held; mount -t tmpfs none /tmp/nsmnt; echo hi > /tmp/nsmnt/f; exec sleep 30' &
@@ -116,18 +116,20 @@ ip link set lo up
 ip addr add 10.9.0.1/24 dev lo
 ip -4 -br addr show lo | grep -q " 10.9.0.1/24"
 # A prefix on lo is a local-table route only (Linux 7.0): none in main.
-! ip route | grep -q "^10.9.0.0/24"
+routes=$(ip route)
+if printf "%s\n" "$routes" | grep -q "^10.9.0.0/24"; then exit 1; fi
 (cd /tmp/web/inner && exec python3 -m http.server -b 10.9.0.1 8001 >/dev/null 2>&1) &
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     r=$(curl -s http://10.9.0.1:8001/who) && break
     sleep 0.3
 done
 ss -tlnH 2>/dev/null | grep -q "^LISTEN .* 10.9.0.1:8001 "
-! ss -tlnH 2>/dev/null | grep -q ":8000 "
+if ss -tlnH 2>/dev/null | grep -q ":8000 "; then exit 1; fi
 kill $!
 [ "$r" = inner ]
 ip addr del 10.9.0.1/24 dev lo
-! ip -4 addr show lo | grep -q 10.9.0.1
+addrs=$(ip -4 addr show lo)
+if printf "%s\n" "$addrs" | grep -q 10.9.0.1; then exit 1; fi
 '
 echo "ip ok"
 # Time namespaces: a shifted boot clock for uptime, entered with nsenter.
