@@ -1,13 +1,14 @@
 //! IP header fields of received UDP datagrams that smoltcp does not keep:
 //! TTL (hop limit) and TOS (traffic class), for IP_RECVTTL, IP_RECVTOS,
 //! IPV6_RECVHOPLIMIT and IPV6_RECVTCLASS. Recorded as frames arrive and
-//! matched on receive by namespace, ports, source and a payload hash.
+//! matched on receive by namespace, addresses, ports and a payload hash.
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address};
 
 struct Entry {
     ns: u64,
+    dst: IpAddress,
     dport: u16,
     src: IpAddress,
     sport: u16,
@@ -36,7 +37,7 @@ pub fn record(ns: u64, f: &[u8]) {
         return;
     }
     let ip = &f[14..];
-    let (src, ttl, tos, udp) = match be16(&f[12..14]) {
+    let (src, dst, ttl, tos, udp) = match be16(&f[12..14]) {
         0x0800 if ip.len() >= 20 && ip[0] >> 4 == 4 => {
             let ihl = (ip[0] & 0xf) as usize * 4;
             // Fragments are reassembled by smoltcp: not matched.
@@ -44,24 +45,30 @@ pub fn record(ns: u64, f: &[u8]) {
                 return;
             }
             let src = Ipv4Address::new(ip[12], ip[13], ip[14], ip[15]);
-            (IpAddress::Ipv4(src), ip[8], ip[1], &ip[ihl..])
+            let dst = Ipv4Address::new(ip[16], ip[17], ip[18], ip[19]);
+            (
+                IpAddress::Ipv4(src),
+                IpAddress::Ipv4(dst),
+                ip[8],
+                ip[1],
+                &ip[ihl..],
+            )
         }
         0x86dd if ip.len() >= 48 && ip[0] >> 4 == 6 && ip[6] == 17 => {
-            let mut a = [0u8; 16];
-            a.copy_from_slice(&ip[8..24]);
+            let v6 = |b: &[u8]| {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(b);
+                IpAddress::Ipv6(Ipv6Address::from(a))
+            };
             let tclass = (ip[0] << 4) | (ip[1] >> 4);
-            (
-                IpAddress::Ipv6(Ipv6Address::from(a)),
-                ip[7],
-                tclass,
-                &ip[40..],
-            )
+            (v6(&ip[8..24]), v6(&ip[24..40]), ip[7], tclass, &ip[40..])
         }
         _ => return,
     };
     let len = (be16(&udp[4..6]) as usize).clamp(8, udp.len());
     let e = Entry {
         ns,
+        dst,
         dport: be16(&udp[2..4]),
         src,
         sport: be16(&udp[0..2]),
@@ -77,8 +84,10 @@ pub fn record(ns: u64, f: &[u8]) {
 }
 
 /// The (TTL, TOS) of the oldest matching datagram, removed unless `peek`.
+/// `dst`: its destination, when known.
 pub fn take(
     ns: u64,
+    dst: Option<IpAddress>,
     dport: u16,
     src: IpAddress,
     sport: u16,
@@ -88,7 +97,12 @@ pub fn take(
     let h = hash(payload);
     let mut q = RECENT.lock();
     let i = q.iter().position(|e| {
-        e.ns == ns && e.dport == dport && e.sport == sport && e.hash == h && same(e.src, src)
+        e.ns == ns
+            && e.dport == dport
+            && e.sport == sport
+            && e.hash == h
+            && same(e.src, src)
+            && dst.is_none_or(|d| same(e.dst, d))
     })?;
     let r = (q[i].ttl, q[i].tos);
     if !peek {

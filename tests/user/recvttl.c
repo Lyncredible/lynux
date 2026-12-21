@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static int peek; // MSG_PEEK for show
+
 static void show(const char *what, int s, size_t space) {
     char data[16], ctl[256];
     struct iovec iov = {data, sizeof data};
@@ -20,7 +22,7 @@ static void show(const char *what, int s, size_t space) {
     m.msg_controllen = space;
     struct pollfd p = {s, POLLIN, 0};
     poll(&p, 1, 1000);
-    ssize_t n = recvmsg(s, &m, MSG_DONTWAIT);
+    ssize_t n = recvmsg(s, &m, MSG_DONTWAIT | peek);
     printf("%s: n=%zd flags=%x clen=%zu", what, n, m.msg_flags, (size_t)m.msg_controllen);
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
         printf(" [%d/%d len=%zu", c->cmsg_level, c->cmsg_type, (size_t)c->cmsg_len);
@@ -75,6 +77,31 @@ int main(void) {
     sendto(t, "f", 1, 0, (struct sockaddr *)&a, sizeof a);
     show("v4 space 20", r, 20);
     close(r);
+
+    // The same payload and port to two local addresses with different TTLs,
+    // received in reverse order: each gets its own; a peek agrees.
+    int ra = socket(AF_INET, SOCK_DGRAM, 0), rb = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in pa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    bind(ra, (struct sockaddr *)&pa, sizeof pa);
+    al = sizeof pa;
+    getsockname(ra, (struct sockaddr *)&pa, &al);
+    struct sockaddr_in pb = pa;
+    pb.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    bind(rb, (struct sockaddr *)&pb, sizeof pb);
+    for (int i = 0; i < 2; i++) {
+        int rs = i ? rb : ra, tl = i ? 22 : 11;
+        setsockopt(rs, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+        setsockopt(rs, IPPROTO_IP, IP_RECVTOS, &on, sizeof on);
+        setsockopt(t, IPPROTO_IP, IP_TTL, &tl, sizeof tl);
+        sendto(t, "same", 4, 0, (struct sockaddr *)(i ? &pb : &pa), sizeof pa);
+    }
+    peek = MSG_PEEK;
+    show("pair b peek", rb, 256);
+    peek = 0;
+    show("pair b", rb, 256);
+    show("pair a", ra, 256);
+    close(ra);
+    close(rb);
     close(t);
 
     // IPv6.
