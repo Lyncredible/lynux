@@ -16,4 +16,4 @@ on a GPT partition).
 - [x] /proc/partitions and /proc/diskstats in Linux's layouts; per-disk
   I/O counts (reads, writes, sectors, flushes; a partition's I/O counts on
   its disk too). Times, merges and discards read 0.
-- [ ] /sys/block/*/stat from the same counters (still zeros).
+- [x] /sys/block/*/stat (and partitions') live from the same counters.
