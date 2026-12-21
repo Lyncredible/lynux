@@ -26,8 +26,11 @@ machine, time or pids are left out).
 - [x] net/protocols (socket kinds Lynux has, with in-use counts), xfrm_stat,
   rt_acct, anycast6, connector, ip6_flowlabel, the multicast routing
   tables, mcfilter(6) and wireless (`proc-net`, as Linux 7.0's).
-- [ ] /proc/net files that list interfaces and routes: igmp, igmp6,
-  dev_mcast, ipv6_route, rt6_stats, fib_trie, fib_triestat, netlink, and
+- [x] net/igmp, igmp6 and dev_mcast: each interface's groups, newest
+  first, with member counts (test `mcproc`, lo's as Linux 7.0's). No IGMP
+  or MLD reports are sent, so timers and reporters stay 0.
+- [ ] /proc/net files that list routes: ipv6_route, rt6_stats, fib_trie,
+  fib_triestat, and
   the dev_snmp6, netfilter and stat directories; the rest of /proc's top
   level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
