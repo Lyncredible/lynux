@@ -54,7 +54,6 @@ const GRP: u32 = 8;
 
 /// A key with no group (user keyrings); described as the overflow gid.
 const INVALID_ID: u32 = u32::MAX;
-const OVERFLOW_ID: u32 = 65534;
 
 const MAX_PAYLOAD: usize = 32767;
 /// KEYRING_SEARCH_MAX_DEPTH: nesting below the starting keyring.
@@ -680,16 +679,101 @@ pub fn sys_request_key(
     Ok(serial as u64)
 }
 
+/// /proc/keys as Linux's proc_keys_show: the keys the reader may view
+/// (with possession), by serial. Lynux keeps no use counts (shown as 1)
+/// and charges every key to its owner's quota (flag Q).
+pub fn proc_keys() -> String {
+    let c = caller();
+    let ns = crate::userns::current();
+    let st = STORE.lock();
+    let now = crate::arch::time::monotonic_ns();
+    let mut out = String::new();
+    for (&serial, k) in &st.keys {
+        // Keys whose owner the reader's namespace can't map are skipped
+        // (Linux key_serial_next), and ids show as mapped there.
+        let Some(uid) = ns.up(k.uid, false) else {
+            continue;
+        };
+        if k.invalidated || key_perm(k, &c, st.possessed(&c, serial), VIEW).is_err() {
+            continue;
+        }
+        let timeout = match k.expiry_ns {
+            _ if k.revoked || k.expired() => "expd".to_string(),
+            None => "perm".to_string(),
+            Some(e) => {
+                // Linux keeps expiry in whole seconds.
+                let t = e / 1_000_000_000 - now / 1_000_000_000;
+                match t {
+                    0..60 => format!("{t}s"),
+                    60..3600 => format!("{}m", t / 60),
+                    3600..86400 => format!("{}h", t / 3600),
+                    86400..604800 => format!("{}d", t / 86400),
+                    _ => format!("{}w", t / 604800),
+                }
+            }
+        };
+        let detail = match k.ty {
+            KeyType::Keyring if k.children.is_empty() => "empty".to_string(),
+            KeyType::Keyring => k.children.len().to_string(),
+            _ if k.revoked => "0".to_string(),
+            _ => k.payload.len().to_string(),
+        };
+        out += &format!(
+            "{:08x} I{}-Q--- {:>5} {:>4} {:08x} {:>5} {:>5} {:<9} {}: {}\n",
+            serial,
+            if k.revoked { 'R' } else { '-' },
+            1,
+            timeout,
+            k.perm,
+            uid as i32,
+            ns.munge(k.gid, true) as i32,
+            k.ty.as_str(),
+            k.desc,
+            detail
+        );
+    }
+    out
+}
+
+/// /proc/key-users as Linux's proc_key_users_show: per owner, the keys
+/// held (also the use count, as Linux's for a user's own keys) and the
+/// quota used (description + NUL + payload bytes) against
+/// kernel.keys.(root_)maxkeys and maxbytes.
+pub fn proc_key_users() -> String {
+    let ns = crate::userns::current();
+    let st = STORE.lock();
+    let mut users: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for k in st.keys.values().filter(|k| !k.invalidated) {
+        let u = users.entry(k.uid).or_default();
+        u.0 += 1;
+        u.1 += k.desc.len() + 1 + if k.revoked { 0 } else { k.payload.len() };
+    }
+    let mut out = String::new();
+    for (kuid, (n, bytes)) in users {
+        // Only owners mapped in the reader's namespace, as it sees them
+        // (Linux proc_key_users_next); root's limits go by the kernel uid.
+        let Some(uid) = ns.up(kuid, false) else {
+            continue;
+        };
+        let (maxkeys, maxbytes) = if kuid == 0 {
+            (1000000, 25000000)
+        } else {
+            (200, 20000)
+        };
+        out += &format!(
+            "{:>5}: {:>5} {n}/{n} {n}/{maxkeys} {bytes}/{maxbytes}\n",
+            uid, n
+        );
+    }
+    out
+}
+
 fn write_capped(buf: u64, buflen: usize, data: &[u8]) -> KResult<u64> {
     if buf != 0 && buflen > 0 {
         let n = buflen.min(data.len());
         uaccess::write_bytes(buf, &data[..n])?;
     }
     Ok(data.len() as u64)
-}
-
-fn shown(id: u32) -> u32 {
-    if id == INVALID_ID { OVERFLOW_ID } else { id }
 }
 
 /// keyctl(2): manipulate keyrings and keys.
@@ -770,6 +854,9 @@ pub fn sys_keyctl(cmd: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> 
             if uid == u32::MAX && gid == u32::MAX {
                 return Ok(0);
             }
+            // Ids in the caller's namespace (Linux make_kuid; EINVAL unmapped).
+            let uid = crate::userns::arg(uid, false, u32::MAX)?;
+            let gid = crate::userns::arg(gid, true, u32::MAX)?;
             let mut st = STORE.lock();
             let (k, _) = lookup(&mut st, &c, id, CREATE | PARTIAL, SETATTR)?;
             let key = &st.keys[&k];
@@ -811,8 +898,8 @@ pub fn sys_keyctl(cmd: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> 
             let mut s = format!(
                 "{};{};{};{:08x};{}",
                 k.ty.as_str(),
-                shown(k.uid),
-                shown(k.gid),
+                crate::userns::munge(k.uid, false),
+                crate::userns::munge(k.gid, true),
                 k.perm,
                 k.desc
             );

@@ -78,6 +78,26 @@ def register(test):
         "TEST PASS psitrig",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("prockeys", "init=/tests/prockeys", [
+        "SES I--Q---     1 perm 3f130000     0     0 keyring   ses1: 4",
+        "K1  I--Q---     1 perm 3f010000     0     0 user      k1: 3",
+        "R1  I--Q---     1 perm 3f010000     0     0 keyring   r1: 2",
+        "K2  I--Q---     1 perm 3f010000     0     0 user      k2: 5",
+        "K3  I--Q---     1   2m 3f010000     0     0 user      k3: 1",
+        "K4  IR-Q---     1 expd 3f010000     0     0 user      k4: 0",
+        "users 0: use>=n:1 n=ni:1 qn>=6:1 max 1000000 25000000",
+        "user I--Q---     1 perm 3f130000  1000  1000 keyring   ses2: 1",
+        "user I--Q---     1 perm 3f010000  1000  1000 user      u1: 2",
+        "user sees root's 0",
+        "users 1000: 2 2/2 2/2 max 200 20000",
+        "user sees k5 1",
+        "ns I--Q--- perm 3f010000     0     0 user      u1: 2",
+        "ns I--Q--- perm 3f130000     0     0 keyring   ses2: 1",
+        "ns sees k5 0",
+        "ns users 0: 2 2/2 2/2 max 200 20000",
+        "TEST PASS prockeys",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("nlproc", "init=/tests/nlproc", [
         "bound header sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode",
         "bound row eth=0 pid-is-tgid=1 groups=5 rmem=0 wmem=0 dump=0 locks=2 drops=0 ino-at=83",
