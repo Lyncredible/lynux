@@ -169,6 +169,8 @@ pub struct Ancillary {
     pub cred: Option<[u32; 3]>,
     /// Other control messages received: (level, type, data).
     pub extra: Vec<(i32, i32, Vec<u8>)>,
+    /// When the data received arrived (CLOCK_REALTIME ns), if known.
+    pub stamp: Option<u64>,
 }
 
 /// Operations shared by all socket families.
@@ -176,6 +178,11 @@ pub trait SocketOps: Send + Sync {
     /// The network namespace the socket belongs to.
     fn netns(&self) -> Arc<NetNs>;
     fn timeouts(&self) -> &super::timeout::Timeouts;
+    /// When the data of the last receive arrived (CLOCK_REALTIME ns), for
+    /// sockets that do not put it in their Ancillary.
+    fn rx_stamp(&self) -> Option<u64> {
+        None
+    }
     fn sendmsg(
         &self,
         buf: &[u8],
@@ -622,6 +629,9 @@ pub struct InetSocket {
     /// The last datagram received: destination address, ipi_spec_dst and
     /// interface index (IP_PKTINFO, IPV6_RECVPKTINFO).
     rx_dst: SpinLock<Option<(IpAddress, IpAddress, u32)>>,
+    /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
+    /// not known).
+    rx_stamp: core::sync::atomic::AtomicU64,
     stream: bool,
     /// AF_INET6 (IPv4 peers appear as v4-mapped addresses).
     v6: bool,
@@ -689,6 +699,7 @@ impl InetSocket {
         let s = Arc::new(InetSocket {
             timeouts: Default::default(),
             rx_dst: SpinLock::new(None),
+            rx_stamp: Default::default(),
             stream,
             v6,
             st: SpinLock::new(St::default()),
@@ -1153,8 +1164,13 @@ impl InetSocket {
         let dl = self.timeouts.recv.deadline();
         let r = wait(dl, || {
             self.ns.with(|s| {
+                let at = s.arrival.get(&h).copied().unwrap_or(0);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 if t.can_recv() {
+                    if done == 0 {
+                        self.rx_stamp
+                            .store(at, core::sync::atomic::Ordering::Relaxed);
+                    }
                     let r = if peek {
                         t.peek_slice(&mut buf[done..])
                     } else {
@@ -1273,6 +1289,9 @@ impl SocketOps for InetSocket {
             self.pktinfo(&mut anc);
         }
         Ok((n, a, f, anc))
+    }
+    fn rx_stamp(&self) -> Option<u64> {
+        Some(self.rx_stamp.load(core::sync::atomic::Ordering::Relaxed)).filter(|&t| t != 0)
     }
     fn netns(&self) -> Arc<NetNs> {
         self.ns.clone()
@@ -1621,6 +1640,9 @@ impl SocketOps for InetSocket {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
+                let at = s.arrival.get(&h).copied().unwrap_or(0);
+                self.rx_stamp
+                    .store(at, core::sync::atomic::Ordering::Relaxed);
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 let to = u.endpoint();
                 // Multicast datagrams, queued outside smoltcp.

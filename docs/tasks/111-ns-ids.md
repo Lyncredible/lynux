@@ -16,5 +16,11 @@ number. `tests/user/nsids.c` checks both against Linux.
   owner filter leaves out the user namespace itself.
 - [x] /proc/PID/ns/pid_for_children opens (ENOENT before) once the new
   pid namespace has its init.
-- [ ] listns lists only the caller's own namespaces; Linux lists every
-  active one it may see (also Linux's devtmpfs mount namespace, id 10).
+- [x] listns lists every live namespace (held by a task, an open or
+  bind-mounted nsfs file, or a namespace it owns) to a caller with
+  CAP_SYS_ADMIN over the initial user namespace; to others, their own and
+  those owned by user namespaces they administer. An owner filter must
+  name a live user namespace (else EINVAL).
+- [x] Namespaces are made in Linux's order (mnt, uts, ipc, pid, net,
+  time), which orders their ids.
+- Not kept: Linux's own boot-time mount namespace (devtmpfs, id 10).

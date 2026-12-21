@@ -16,6 +16,9 @@ machine, time or pids are left out).
 - [ ] cpuinfo `vmx flags` (VMX capability MSRs) and the `bugs` list (empty).
 - [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
   hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
-- [ ] interrupts, softirqs, buddyinfo, zoneinfo, pressure/*, slabinfo,
-  diskstats and partitions.
+- [x] interrupts (per-CPU counts of the legacy lines, local timer,
+  spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
+  softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
+- [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
+- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.

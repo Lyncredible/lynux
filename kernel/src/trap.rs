@@ -48,29 +48,35 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
     }
     match tf.vector {
         IRQ_TIMER => {
+            crate::smp::count_irq(0);
             time::TICKS.fetch_add(1, Ordering::Relaxed);
             pic::eoi(0);
             crate::timer_tick(tf, true);
         }
         v if v == apic::VEC_TIMER as u64 => {
+            crate::smp::count_irq(crate::smp::IRQ_LOC);
             apic::eoi();
             crate::timer_tick(tf, false);
         }
         v if v == apic::VEC_RESCHED as u64 => {
+            crate::smp::count_irq(crate::smp::IRQ_RES);
             apic::eoi();
             crate::task::set_need_resched();
         }
         v if v == apic::VEC_TLB as u64 => {
+            crate::smp::count_irq(crate::smp::IRQ_TLB);
             crate::smp::handle_tlb();
             apic::eoi();
         }
         v if v == apic::VEC_STOP as u64 => crate::arch::halt_forever(),
-        v if v == apic::VEC_SPURIOUS as u64 => {}
+        v if v == apic::VEC_SPURIOUS as u64 => crate::smp::count_irq(crate::smp::IRQ_SPU),
         0x21 => {
+            crate::smp::count_irq(1);
             crate::kbd::irq();
             pic::eoi(1);
         }
         IRQ_COM1 => {
+            crate::smp::count_irq(4);
             while let Some(b) = crate::serial::try_read_byte() {
                 crate::serial_rx(b);
             }

@@ -115,6 +115,8 @@ impl MntNs {
         let mut all = ALL_MNT.lock();
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&ns));
+        drop(all);
+        crate::ns::register(&ns, crate::ns::CLONE_NEWNS, id, ns.owner.id);
         ns
     }
     /// A new namespace owned by `owner`, starting with a copy of this one's
