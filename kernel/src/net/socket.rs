@@ -997,7 +997,9 @@ impl InetSocket {
                     }
                 }
                 if dev == 1 || mc_loop {
-                    super::mcast::deliver(ns_id, from, group, port, dev, buf);
+                    // The looped copy carries IP_MULTICAST_TTL (TOS 0, as
+                    // what goes out: smoltcp sets none).
+                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, 0));
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
@@ -1351,15 +1353,7 @@ impl InetSocket {
                         let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
                         let len = if flags & MSG_TRUNC != 0 { k } else { n };
                         let from = d.from;
-                        let hops = super::rxmeta::take(
-                            self.ns.id,
-                            Some(d.to.into()),
-                            to.port,
-                            from.addr,
-                            from.port,
-                            &d.data,
-                            flags & MSG_PEEK != 0,
-                        );
+                        let hops = Some(d.hops);
                         // ipi_spec_dst of a multicast datagram: the
                         // receiving interface's address.
                         let spec = s.iface.ipv4_addr().unwrap_or(d.to);
@@ -1380,7 +1374,7 @@ impl InetSocket {
                     // Connected: datagrams from other peers are dropped (for peeks too).
                     if let Ok((_, m)) = u.peek() {
                         if remote.is_some_and(|r| r != m.endpoint) {
-                            let _ = u.recv();
+                            discard(self.ns.id, u, to.port);
                             continue;
                         }
                     }
@@ -1415,7 +1409,7 @@ impl InetSocket {
                             match self.filter.accept(&p, 8) {
                                 None => {
                                     if flags & MSG_PEEK != 0 {
-                                        let _ = u.recv();
+                                        discard(self.ns.id, u, to.port);
                                     }
                                     continue;
                                 }
@@ -2205,11 +2199,33 @@ impl Drop for InetSocket {
                         s.orphan(h, core::mem::take(&mut held));
                     }
                 } else {
+                    // Unread datagrams go, and their header notes with them.
+                    let u = s.sockets.get_mut::<udp::Socket>(h);
+                    let port = u.endpoint().port;
+                    while u.can_recv() {
+                        discard(self.ns.id, u, port);
+                    }
                     s.sockets.remove(h);
                 }
             }
             held.into_iter().for_each(|a| s.release_lo(a));
         });
+    }
+}
+
+/// Drop the next datagram queued on `u` (bound to `port`), with its
+/// header note.
+fn discard(ns: u64, u: &mut udp::Socket, port: u16) {
+    if let Ok((d, m)) = u.recv() {
+        super::rxmeta::take(
+            ns,
+            m.local_address,
+            port,
+            m.endpoint.addr,
+            m.endpoint.port,
+            d,
+            false,
+        );
     }
 }
 

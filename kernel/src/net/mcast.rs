@@ -28,6 +28,8 @@ pub struct Dgram {
     pub from: IpEndpoint,
     /// The group it was sent to.
     pub to: Ipv4Addr,
+    /// Its IP header's TTL and TOS.
+    pub hops: (u8, u8),
 }
 
 pub struct State {
@@ -129,6 +131,7 @@ pub fn deliver(
     port: u16,
     ifindex: u32,
     data: &[u8],
+    hops: (u8, u8),
 ) -> usize {
     let socks = members(ns);
     if !joined(&socks, group, ifindex) {
@@ -149,6 +152,7 @@ pub fn deliver(
             data: data.to_vec(),
             from,
             to: group,
+            hops,
         });
         n += 1;
     }
@@ -195,6 +199,7 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32) -> bool {
         dport,
         ifindex,
         &udp[8..ulen],
+        (ip[8], ip[1]),
     );
     true
 }

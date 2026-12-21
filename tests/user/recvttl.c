@@ -102,6 +102,50 @@ int main(void) {
     show("pair a", ra, 256);
     close(ra);
     close(rb);
+
+    // A receiver closed with a datagram unread, its address and port bound
+    // again, the same bytes sent with another TTL: the new one's TTL.
+    int rc = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rc, (struct sockaddr *)&pa, sizeof pa);
+    setsockopt(rc, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+    ttl = 10;
+    setsockopt(t, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    sendto(t, "again", 5, 0, (struct sockaddr *)&pa, sizeof pa);
+    struct pollfd pc = {rc, POLLIN, 0};
+    poll(&pc, 1, 1000);
+    close(rc);
+    rc = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rc, (struct sockaddr *)&pa, sizeof pa);
+    setsockopt(rc, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+    ttl = 20;
+    setsockopt(t, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    sendto(t, "again", 5, 0, (struct sockaddr *)&pa, sizeof pa);
+    show("rebound", rc, 256);
+    close(rc);
+
+    // Two members of a group, sent to with IP_MULTICAST_TTL 5 over lo:
+    // each copy carries it.
+    int m1 = socket(AF_INET, SOCK_DGRAM, 0), m2 = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in g = {.sin_family = AF_INET, .sin_port = pa.sin_port};
+    inet_pton(AF_INET, "239.7.7.7", &g.sin_addr);
+    struct ip_mreqn mr = {.imr_ifindex = 1};
+    mr.imr_multiaddr = g.sin_addr;
+    struct in_addr lo = {htonl(INADDR_LOOPBACK)};
+    for (int i = 0; i < 2; i++) {
+        int ms = i ? m2 : m1;
+        setsockopt(ms, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+        bind(ms, (struct sockaddr *)&g, sizeof g);
+        setsockopt(ms, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+        setsockopt(ms, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+    }
+    int mttl = 5;
+    setsockopt(t, IPPROTO_IP, IP_MULTICAST_TTL, &mttl, sizeof mttl);
+    setsockopt(t, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof lo);
+    sendto(t, "grp", 3, 0, (struct sockaddr *)&g, sizeof g);
+    show("member 1", m1, 256);
+    show("member 2", m2, 256);
+    close(m1);
+    close(m2);
     close(t);
 
     // IPv6.
