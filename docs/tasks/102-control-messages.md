@@ -5,8 +5,9 @@
   space for at least one complete descriptor. A short SCM_CREDENTIALS
   record takes precedence over descriptors. Report MSG_CTRUNC for
   lost data, preserve MSG_CMSG_CLOEXEC and leave padding untouched.
-- [ ] MSG_PEEK should duplicate received descriptors on every peek
-  without consuming the originals.
+- [x] MSG_PEEK installs new descriptors for the files in flight on every
+  peek and leaves them queued, on stream, datagram and seqpacket sockets
+  (test `peekfds`, output as Linux 7.0's).
 - [x] sendmsg control data as Linux's __scm_send: header and length
   checks, 253 descriptors at most, other levels skipped on unix sockets,
   explicit SCM_CREDENTIALS checked as scm_check_creds (EINVAL, EPERM,
