@@ -3807,8 +3807,9 @@ impl Node for PsiOpen {
     fn stat(&self) -> Stat {
         self.src.stat()
     }
-    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        Ok(self)
+    /// Reopening (/proc/self/fd/N) is a fresh open with its own trigger.
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.src.clone().open(f)
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         if off == 0 {

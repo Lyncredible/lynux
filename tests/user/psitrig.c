@@ -92,6 +92,17 @@ int main(void) {
     ssize_t r = write(fd, t, sizeof t);
     printf("second %zd %s\n", r, en(errno));
     printf("triggered poll=%x\n", revents(fd));
+    // dup shares the trigger; reopening through /proc/self/fd gets its own.
+    int d = dup(fd);
+    r = write(d, t, sizeof t);
+    printf("dup %zd %s\n", r, en(errno));
+    close(d);
+    char self[64];
+    snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+    int re = open(self, O_RDWR);
+    printf("reopen poll=%x\n", revents(re));
+    printf("reopen write %zd\n", write(re, t, sizeof t));
+    close(re);
     char buf[8] = {0};
     lseek(fd, 0, SEEK_SET);
     printf("read %zd %.5s\n", read(fd, buf, 5), buf);
