@@ -12,6 +12,7 @@ pub fn run(name: &str) -> ! {
         "vfs" => vfs(),
         "klog" => crate::console::ktest(),
         "reasm" => crate::net::virtio::ktest(),
+        "pci" => pci(),
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()
@@ -232,4 +233,68 @@ fn vfs() {
     );
     let names: alloc::vec::Vec<_> = etc.readdir().unwrap().into_iter().map(|e| e.name).collect();
     kprintln!("/etc: {:?}", names);
+}
+
+/// PCI configuration writes, against a mock whose status register
+/// (0x06) clears the bits written as one: each request becomes the
+/// transactions Linux makes, so updating the command register leaves
+/// status set.
+fn pci() {
+    use crate::pci::{Config, read_bytes, split, write_bytes};
+    use core::cell::RefCell;
+    struct Mock {
+        space: RefCell<[u8; 256]>,
+        log: RefCell<Vec<(usize, usize)>>,
+    }
+    impl Config for Mock {
+        fn read(&self, off: usize, width: usize) -> u32 {
+            assert!(off.is_multiple_of(width), "unaligned read {off} {width}");
+            let s = self.space.borrow();
+            let mut b = [0u8; 4];
+            b[..width].copy_from_slice(&s[off..off + width]);
+            u32::from_le_bytes(b)
+        }
+        fn write(&self, off: usize, width: usize, v: u32) {
+            assert!(off.is_multiple_of(width), "unaligned write {off} {width}");
+            self.log.borrow_mut().push((off, width));
+            let mut s = self.space.borrow_mut();
+            for (i, b) in v.to_le_bytes()[..width].iter().enumerate() {
+                let o = off + i;
+                if (6..8).contains(&o) {
+                    s[o] &= !b; // write one to clear
+                } else {
+                    s[o] = *b;
+                }
+            }
+        }
+    }
+    let m = Mock {
+        space: RefCell::new([0; 256]),
+        log: RefCell::new(Vec::new()),
+    };
+    m.space.borrow_mut()[6..8].copy_from_slice(&0xf900u16.to_le_bytes());
+    // The command register, as a word and as a byte.
+    write_bytes(&m, 4, &[0x07, 0x00]);
+    write_bytes(&m, 4, &[0x03]);
+    let mut st = [0u8; 2];
+    read_bytes(&m, 6, &mut st);
+    assert_eq!(u16::from_le_bytes(st), 0xf900, "status cleared");
+    assert_eq!(*m.log.borrow(), [(4, 2), (4, 1)]);
+    // Clearing status bits explicitly does clear them.
+    write_bytes(&m, 6, &0x8000u16.to_le_bytes());
+    read_bytes(&m, 6, &mut st);
+    assert_eq!(u16::from_le_bytes(st), 0x7900);
+    // Linux's split: byte to 2-alignment, word to 4, dwords, word, byte.
+    assert_eq!(split(1, 10), [(1, 1), (2, 2), (4, 4), (8, 2), (10, 1)]);
+    assert_eq!(split(0, 8), [(0, 4), (4, 4)]);
+    assert_eq!(split(3, 1), [(3, 1)]);
+    assert_eq!(split(2, 2), [(2, 2)]);
+    assert_eq!(split(1, 2), [(1, 1), (2, 1)]);
+    // Round trip of an unaligned span.
+    let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+    write_bytes(&m, 0x41, &data);
+    let mut back = [0u8; 9];
+    read_bytes(&m, 0x41, &mut back);
+    assert_eq!(back, data);
+    kprintln!("pci config transactions ok");
 }
