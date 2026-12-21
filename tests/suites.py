@@ -21,6 +21,8 @@ def register(test):
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("timerstep", "init=/tests/timerstep", [
+        "overdue fired 1 overrun 0",
+        "overdue next ~51s 1",
         "abs forward fired 1",
         "abs back fired 0",
         "abs back remaining ~100s 1",

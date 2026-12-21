@@ -38,8 +38,21 @@ int main(void) {
     sigaddset(&s, SIGRTMIN);
     sigprocmask(SIG_BLOCK, &s, NULL);
 
-    // Absolute, 30 s ahead; the clock jumps 60 s forward: due now.
+    // Periodic absolute, first at +1 s, 60 s period; 10 s forward (early in
+    // boot, so the deadline lands before it): due now with no overruns,
+    // then again 60 s after the first.
     timer_t a = mk();
+    struct itimerspec e = {{60, 0}, now()};
+    e.it_value.tv_sec += 1;
+    timer_settime(a, TIMER_ABSTIME, &e, NULL);
+    step(10);
+    int ef = fired(500);
+    printf("overdue fired %d overrun %d\n", ef, timer_getoverrun(a));
+    struct itimerspec eg;
+    timer_gettime(a, &eg);
+    printf("overdue next ~51s %d\n", eg.it_value.tv_sec >= 49 && eg.it_value.tv_sec <= 51);
+
+    // Absolute, 30 s ahead; the clock jumps 60 s forward: due now.
     struct itimerspec v = {{0, 0}, now()};
     v.it_value.tv_sec += 30;
     timer_settime(a, TIMER_ABSTIME, &v, NULL);
