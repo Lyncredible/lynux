@@ -115,7 +115,8 @@ ip -br link | grep -q "^lo .*DOWN"
 ip link set lo up
 ip addr add 10.9.0.1/24 dev lo
 ip -4 -br addr show lo | grep -q " 10.9.0.1/24"
-ip route | grep -q "^10.9.0.0/24 dev lo proto kernel scope link src 10.9.0.1"
+# A prefix on lo is a local-table route only (Linux 7.0): none in main.
+! ip route | grep -q "^10.9.0.0/24"
 (cd /tmp/web/inner && exec python3 -m http.server -b 10.9.0.1 8001 >/dev/null 2>&1) &
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     r=$(curl -s http://10.9.0.1:8001/who) && break

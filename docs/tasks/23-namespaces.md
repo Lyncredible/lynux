@@ -101,7 +101,9 @@ same port outside).
 - [x] Links: dump, get by index or name, and set up/down or MTU.
 - [x] Addresses: dump, add and delete.
 - [x] Routes: the main table dump, `ip route get`, and the IPv4 default
-  route added or deleted.
+  route added or deleted. A secondary address shares its prefix's route;
+  IPv4 prefixes on lo are local-table only (test `fibaddr`).
+- [ ] The local table over netlink (`ip route show table local`).
 - [x] Changes need CAP_NET_ADMIN in the namespace's owner.
 - [x] getifaddrs and if_nameindex work through glibc. `ip` and `ss` are in
   the rootfs.
