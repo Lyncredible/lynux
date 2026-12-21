@@ -106,7 +106,7 @@ pub fn wait_until<T>(
     mut cond: impl FnMut() -> Option<T>,
 ) -> Result<T, crate::task::wait::WaitError> {
     use crate::task::wait::{WaitError, wait_event};
-    use core::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
     let t = match dl {
         None => return wait_event(queues, None, interruptible, cond),
         Some(Deadline::Mono(m)) => return wait_event(queues, Some(m), interruptible, cond),
@@ -115,11 +115,15 @@ pub fn wait_until<T>(
     let mut qs = queues.to_vec();
     qs.push(&CLOCK_WQ);
     loop {
+        // The sequence first: a step after this load changes it, so the
+        // check below (made once registered) catches it even if the step's
+        // wake came before. Acquire pairs with step_clock's Release, so a
+        // step this load sees is in the time read next.
+        let seq = CLOCK_SEQ.load(Acquire);
         let now = realtime_ns();
         if now >= t {
             return cond().ok_or(WaitError::TimedOut);
         }
-        let seq = CLOCK_SEQ.load(Relaxed);
         let m = monotonic_ns() + (t - now);
         match wait_event(&qs, Some(m), interruptible, || match cond() {
             Some(v) => Some(Some(v)),
@@ -136,7 +140,7 @@ pub fn wait_until<T>(
 fn step_clock(ns: u64) {
     let d = crate::arch::time::set_realtime(ns);
     crate::timerfd::clock_was_set(d);
-    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
     CLOCK_WQ.wake_all();
 }
 

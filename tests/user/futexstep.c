@@ -69,6 +69,22 @@ int main(void) {
     run("realtime back", rt, CLOCK_REALTIME, 2, (struct act){0.2, -100, 4});
     // Monotonic 2 s; the clock jumps 60 s forward: times out at 2 s.
     run("monotonic forward", mo, CLOCK_MONOTONIC, 2, (struct act){0.5, 60, 0});
+    // Steps that land while the wait is being set up must still end it:
+    // 1 s ahead, the clock jumps 10 s forward within the first ~50 us.
+    int late = 0;
+    for (int i = 0; i < 200; i++) {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 1;
+        struct act a = {(i % 6) * 10e-6, 10, 0};
+        pthread_t t;
+        pthread_create(&t, NULL, actor, &a);
+        double t0 = mono();
+        syscall(SYS_futex, &word, rt, 0, &dl, NULL, FUTEX_BITSET_MATCH_ANY);
+        late += mono() - t0 > 0.5;
+        pthread_join(t, NULL);
+    }
+    printf("racing steps late %d\n", late);
     printf("TEST PASS futexstep\n");
     return 0;
 }

@@ -24,6 +24,7 @@ def register(test):
         "realtime forward -1 Connection timed out within 1",
         "realtime back 0  within 4",
         "monotonic forward -1 Connection timed out within 2",
+        "racing steps late 0",
         "TEST PASS futexstep",
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
