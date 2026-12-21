@@ -22,5 +22,7 @@ machine, time or pids are left out).
 - [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
 - [x] buddyinfo: each zone's free runs split into aligned blocks of
   order 0-10, as a buddy allocator would hold them.
-- [ ] zoneinfo and slabinfo (diskstats and partitions are task 43).
+- [x] zoneinfo in Linux's layout: free pages and watermarks per zone;
+  event counters read 0.
+- [ ] slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
