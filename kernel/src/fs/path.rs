@@ -570,6 +570,11 @@ pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) -> KResult<()> {
     Ok(())
 }
 
+/// Every live mount namespace.
+pub fn mnt_namespaces() -> Vec<Arc<MntNs>> {
+    ALL_MNT.lock().iter().filter_map(|w| w.upgrade()).collect()
+}
+
 /// The caller's mount namespace.
 pub fn mnt_ns() -> Arc<MntNs> {
     table()
@@ -595,7 +600,7 @@ pub fn mount_entries_in(ns: &MntNs) -> Vec<MountEntry> {
     out.push(MountEntry {
         id: root_id,
         parent_id: root_id,
-        ns_id: ns.id,
+        ns_id: crate::ns::ns_id(ns.id),
         root: ns.root_node(),
         info: ns.root_info(),
     });
@@ -621,7 +626,7 @@ pub fn mount_entries_in(ns: &MntNs) -> Vec<MountEntry> {
         out.push(MountEntry {
             id: m.id,
             parent_id,
-            ns_id: ns.id,
+            ns_id: crate::ns::ns_id(ns.id),
             root: m.root.clone(),
             info: m.info.clone(),
         });

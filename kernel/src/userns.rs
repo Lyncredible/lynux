@@ -15,7 +15,6 @@ pub const OVERFLOW: u32 = 65534;
 /// Nesting limit: namespaces below level 32 may have children.
 const MAX_PARENT_LEVEL: u32 = 32;
 const MAX_EXTENTS: usize = 340;
-const INIT_USER_ID: u64 = 0xEFFF_FFFD;
 
 /// `count` ids from `first` in the namespace map to kernel ids from `lower`.
 #[derive(Clone, Copy)]
@@ -54,7 +53,7 @@ pub fn init() -> Arc<UserNs> {
     INIT.lock()
         .get_or_insert_with(|| {
             Arc::new(UserNs {
-                id: INIT_USER_ID,
+                id: crate::ns::INIT_USER_ID,
                 parent: None,
                 level: 0,
                 owner: 0,
