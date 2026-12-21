@@ -36,6 +36,14 @@ static void *dier(void *a) {
     settle();
     return 0;
 }
+// Holds the lock until `release` is set, however slow the machine.
+static volatile int release;
+static void *holder(void *a) {
+    CHECK(F(a, FUTEX_LOCK_PI_PRIVATE, 0, 0, 0, 0) == 0);
+    while (!release)
+        usleep(1000);
+    return 0;
+}
 static volatile int rq_ok;
 static void *rqwaiter(void *a) {
     (void)a;
@@ -104,7 +112,8 @@ int main(void) {
 
     // Timeouts: LOCK_PI is absolute CLOCK_REALTIME, LOCK_PI2 monotonic.
     w[0] = 0;
-    CHECK(pthread_create(&d, 0, dier, w) == 0);
+    release = 0;
+    CHECK(pthread_create(&d, 0, holder, w) == 0);
     settle();
     struct timespec past = {1, 0};
     ERR(F(w, FUTEX_LOCK_PI_PRIVATE, 0, &past, 0, 0), ETIMEDOUT);
@@ -115,6 +124,7 @@ int main(void) {
     soon.tv_nsec += 50000000;
     if (soon.tv_nsec >= 1000000000) { soon.tv_sec++; soon.tv_nsec -= 1000000000; }
     ERR(F(w, FUTEX_LOCK_PI2_PRIVATE, 0, &soon, 0, 0), ETIMEDOUT);
+    release = 1;
     CHECK(pthread_join(d, 0) == 0);
     puts("timeout ok");
 

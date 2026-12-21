@@ -597,6 +597,12 @@ def register(test):
         'user write allow_dio -1 errno 13',
         'TEST PASS procscsi',
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("futexpidie", "init=/tests/futexpidie", [
+        'PI owner exited during wait: r 0 errno 0 owner me 1 bits 0xc0000000',
+        'PI2 owner exited during wait: r 0 errno 0 owner me 1 bits 0xc0000000',
+        'TEST PASS futexpidie',
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [
