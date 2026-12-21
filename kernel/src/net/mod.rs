@@ -30,6 +30,7 @@ impl Drop for SockLive {
     }
 }
 pub mod raw;
+pub mod rxmeta;
 pub mod socket;
 pub mod timeout;
 pub mod tpacket;
