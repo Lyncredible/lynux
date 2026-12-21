@@ -413,6 +413,144 @@ pub fn route(ns: &NetNs) -> String {
     out
 }
 
+/// The IPv6 routes per table, as Linux's fib6 tables: main (kernel and
+/// gateway routes) and local (each address of an up interface).
+fn v6_tables(ns: &NetNs) -> [Vec<(Ipv6Addr, u8, &'static str)>; 2] {
+    let links = ns.links.lock().clone();
+    let name = |i: u32| links.iter().find(|l| l.index == i).map_or("", |l| l.name);
+    let mut main: Vec<(Ipv6Addr, u8, &'static str)> = netlink::routes(ns, &links)
+        .iter()
+        .filter_map(|r| match r.dst {
+            Some(IpCidr::Ipv6(c)) => Some((c.address(), c.prefix_len(), name(r.oif))),
+            _ => None,
+        })
+        .collect();
+    let mut local = Vec::new();
+    for l in links.iter().filter(|l| l.up) {
+        for c in &l.addrs {
+            if let IpCidr::Ipv6(c) = c {
+                local.push((c.address(), 128, l.name));
+            }
+        }
+    }
+    main.sort();
+    local.sort();
+    [main, local]
+}
+
+/// ipv6_route as Linux's ipv6_route_native_seq_show: each table's routes,
+/// then its root's null (reject) entry.
+fn ipv6_route(ns: &NetNs) -> String {
+    let hex = |a: Ipv6Addr| -> String { a.octets().iter().map(|b| format!("{:02x}", b)).collect() };
+    let z = hex(Ipv6Addr::UNSPECIFIED);
+    let mut out = String::new();
+    for (t, routes) in v6_tables(ns).iter().enumerate() {
+        // Main: metric 256, RTF_UP; local: metric 0, RTF_LOCAL|NONEXTHOP|UP.
+        let (metric, refcnt, flags) = if t == 0 {
+            (0x100, 1, 0x1)
+        } else {
+            (0, 2, 0x8020_0001u32)
+        };
+        for (a, plen, dev) in routes {
+            let _ = writeln!(
+                out,
+                "{} {plen:02x} {z} 00 {z} {metric:08x} {refcnt:08x} 00000000 {flags:08x} {dev:>8}",
+                hex(*a)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{z} 00 {z} 00 {z} ffffffff 00000001 00000000 00200200 {:>8}",
+            "lo"
+        );
+    }
+    out
+}
+
+/// rt6_stats: fib nodes, route nodes, allocated, entries, cache, dst
+/// entries, discarded (Linux's fib6_stats).
+fn rt6_stats(ns: &NetNs) -> String {
+    let n: usize = v6_tables(ns).iter().map(|t| t.len()).sum();
+    format!("{n:04x} {n:04x} 0000 {n:04x} 0000 0000 0000\n")
+}
+
+/// The IPv4 FIB trie: the main table's routes and the local table's
+/// (each address host LOCAL, its subnet's broadcast for prefixes under /31,
+/// a loopback prefix host LOCAL), as fib_add_ifaddr adds them. With no
+/// policy rules Linux merges the two tables into one trie.
+fn fib(ns: &NetNs) -> super::fibtrie::Trie {
+    let links = ns.links.lock().clone();
+    let mut t = super::fibtrie::Trie::new();
+    for r in netlink::routes(ns, &links).iter().filter(|r| r.family == 2) {
+        let (key, plen) = match r.dst {
+            Some(IpCidr::Ipv4(c)) => (
+                u32::from_be_bytes(c.network().address().octets()),
+                c.prefix_len(),
+            ),
+            _ => (0, 0),
+        };
+        let what = if r.scope == 253 {
+            "link UNICAST"
+        } else {
+            "universe UNICAST"
+        };
+        t.insert(key, plen, what);
+    }
+    for l in links.iter().filter(|l| l.up) {
+        // Each address adds its host route; a secondary shares its
+        // primary's prefix and broadcast routes (Linux fib_add_ifaddr).
+        let mut prefixes: Vec<(u32, u8)> = Vec::new();
+        for c in &l.addrs {
+            let IpCidr::Ipv4(c) = c else { continue };
+            let a = u32::from_be_bytes(c.address().octets());
+            let plen = c.prefix_len();
+            let mask = if plen == 0 {
+                0
+            } else {
+                u32::MAX << (32 - plen)
+            };
+            t.insert(a, 32, "host LOCAL");
+            if prefixes.contains(&(a & mask, plen)) {
+                continue;
+            }
+            prefixes.push((a & mask, plen));
+            if l.flags & super::IFF_LOOPBACK != 0 && plen < 32 {
+                t.insert(a & mask, plen, "host LOCAL");
+            }
+            if plen < 31 {
+                t.insert(a | !mask, 32, "link BROADCAST");
+            }
+        }
+    }
+    t
+}
+
+/// fib_trie: the merged trie, under each table's name.
+fn fib_trie(ns: &NetNs) -> String {
+    let t = fib(ns);
+    let mut out = String::new();
+    for name in ["Main", "Local"] {
+        out += name;
+        out += ":\n";
+        t.show(&mut out);
+    }
+    out
+}
+
+/// fib_triestat: each table's trie statistics; no lookups are counted.
+fn fib_triestat(ns: &NetNs) -> String {
+    let t = fib(ns);
+    let mut out = String::from("Basic info: size of leaf: 48 bytes, size of tnode: 40 bytes.\n");
+    for name in ["Main", "Local"] {
+        out += name;
+        out += ":\n";
+        t.stats(&mut out);
+        out += "\nCounters:\n---------\ngets = 0\nbacktracks = 0\nsemantic match passed = 0\n\
+                semantic match miss = 0\nnull node hit= 0\nskipped node resize = 0\n\n";
+    }
+    out
+}
+
 /// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
 /// newest first. No reports are sent, so timers and reporter stay 0.
 fn igmp(ns: &NetNs) -> String {
@@ -1043,6 +1181,77 @@ const XFRM: [&str; 32] = [
     "XfrmOutNoQueueSpace",
 ];
 
+/// /proc/net's directories.
+pub const DIRS: [&str; 3] = ["dev_snmp6", "netfilter", "stat"];
+
+/// The files of /proc/net directory `dir`: dev_snmp6 has one per
+/// interface (each is IPv6-capable here).
+pub fn dir_files(ns: &NetNs, dir: &str) -> Vec<&'static str> {
+    match dir {
+        "dev_snmp6" => ns.links.lock().iter().map(|l| l.name).collect(),
+        "netfilter" => alloc::vec!["nf_log"],
+        "stat" => alloc::vec!["arp_cache", "ndisc_cache", "rt_cache"],
+        _ => Vec::new(),
+    }
+}
+
+/// Columns of /proc/net/stat/{arp,ndisc}_cache (Linux's neigh_stat_seq_show).
+const NEIGH_STAT_HDR: &str = "entries  allocs   destroys hash_grows lookups  hits     res_failed rcv_probes_mcast rcv_probes_ucast periodic_gc_runs forced_gc_runs unresolved_discards table_fulls\n";
+const RT_STAT_HDR: &str = "entries  in_hit   in_slow_tot in_slow_mc in_no_route in_brd   in_martian_dst in_martian_src out_hit  out_slow_tot out_slow_mc gc_total gc_ignored gc_goal_miss gc_dst_overflow in_hlist_search out_hlist_search\n";
+
+/// A file of /proc/net directory `dir`.
+pub fn dir_file(ns: &NetNs, dir: &str, name: &str) -> Option<String> {
+    if !dir_files(ns, dir).contains(&name) {
+        return None;
+    }
+    let z = |n: usize| alloc::vec!["00000000"; n];
+    // A line of zero counters per CPU, laid out under the header's columns.
+    let per_cpu = |hdr: &str| -> String {
+        let cols: Vec<usize> = hdr
+            .trim_end()
+            .split(' ')
+            .filter(|c| !c.is_empty())
+            .map(|c| c.len())
+            .collect();
+        let line: Vec<String> = z(cols.len())
+            .iter()
+            .zip(&cols)
+            .map(|(v, w)| format!("{v:<w$}", w = (*w).max(8)))
+            .collect();
+        let line = String::from(line.join(" ").trim_end()) + "\n";
+        let mut out = String::from(hdr);
+        for _ in 0..crate::smp::ncpus() {
+            out += &line;
+        }
+        out
+    };
+    Some(match (dir, name) {
+        ("dev_snmp6", n) => {
+            let idx = ns
+                .links
+                .lock()
+                .iter()
+                .find(|l| l.name == n)
+                .map_or(0, |l| l.index);
+            let mut out = format!("{:<32}\t{idx}\n", "ifIndex");
+            // Rate limiting is counted per namespace, not per device.
+            for k in SNMP6
+                .iter()
+                .take_while(|k| !k.starts_with("Udp"))
+                .filter(|k| **k != "Icmp6OutRateLimitHost")
+            {
+                let _ = writeln!(out, "{k:<32}\t0");
+            }
+            out
+        }
+        // Each protocol family, without a logger.
+        ("netfilter", _) => (0..11).map(|i| format!("{i:2} NONE ()\n")).collect(),
+        ("stat", "rt_cache") => per_cpu(RT_STAT_HDR),
+        ("stat", _) => per_cpu(NEIGH_STAT_HDR),
+        _ => return None,
+    })
+}
+
 pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     Some(match name {
         "tcp" => inet(ns, true, false),
@@ -1073,6 +1282,10 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "rt_cache" => RT_CACHE_HDR.into(),
         "protocols" => protocols(ns),
         "igmp" => igmp(ns),
+        "fib_trie" => fib_trie(ns),
+        "fib_triestat" => fib_triestat(ns),
+        "ipv6_route" => ipv6_route(ns),
+        "rt6_stats" => rt6_stats(ns),
         "igmp6" => igmp6(ns),
         "dev_mcast" => dev_mcast(ns),
         "xfrm_stat" => XFRM.iter().map(|k| format!("{k:<24}\t0\n")).collect(),
@@ -1093,7 +1306,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 42] = [
+pub const FILES: [&str; 46] = [
     "tcp",
     "tcp6",
     "udp",
@@ -1136,4 +1349,8 @@ pub const FILES: [&str; 42] = [
     "igmp",
     "igmp6",
     "dev_mcast",
+    "ipv6_route",
+    "rt6_stats",
+    "fib_trie",
+    "fib_triestat",
 ];

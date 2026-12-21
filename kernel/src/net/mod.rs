@@ -3,6 +3,7 @@
 //! one has `lo` and `eth0` (the NIC); a new one only `lo`, down and without
 //! addresses until first brought up, as Linux. Only up interfaces' addresses
 //! are on the stack.
+pub mod fibtrie;
 pub mod filter;
 pub mod icmp;
 pub mod iface;

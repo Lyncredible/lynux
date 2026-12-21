@@ -24,24 +24,24 @@ machine, time or pids are left out).
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
-- [x] PSI triggers: /proc/pressure files are 0666 and take one trigger
-  per open file, parsed and checked as Linux (test `psitrig`, output as
-  Linux 7.0's). Stall averages stay 0, so triggers never fire.
-- [x] buddyinfo: each zone's free runs split into aligned blocks of
-  order 0-10, as a buddy allocator would hold them.
-- [x] zoneinfo in Linux's layout: free pages and watermarks per zone;
-  event counters read 0.
-- [x] slabinfo: SLUB's layout, mode 0400, with Linux 7.0's sizes for the
-  caches Lynux counts (sockets, tmpfs inodes, files, processes, threads).
-  Diskstats and partitions are task 43.
+- [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
+- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [x] net/protocols (socket kinds Lynux has, with in-use counts), xfrm_stat,
   rt_acct, anycast6, connector, ip6_flowlabel, the multicast routing
   tables, mcfilter(6) and wireless (`proc-net`, as Linux 7.0's).
 - [x] net/igmp, igmp6 and dev_mcast: each interface's groups, newest
   first, with member counts (test `mcproc`, lo's as Linux 7.0's). No IGMP
   or MLD reports are sent, so timers and reporters stay 0.
-- [ ] /proc/net files that list routes: ipv6_route, rt6_stats, fib_trie,
-  fib_triestat, and the dev_snmp6, netfilter and stat directories (#250).
+- [x] net/ipv6_route (main table, then local, each ending with the null
+  entry) and rt6_stats (test `v6route`, as Linux 7.0). The main table no
+  longer has a `::1` route: Linux 7.0 keeps it in local only.
+- [x] net/dev_snmp6 (a file per interface), netfilter/nf_log (no
+  loggers) and stat/{arp,ndisc,rt}_cache (zero counters per CPU) (test
+  `procnetdirs`, as Linux 7.0).
+- [x] net/fib_trie and fib_triestat: Linux's LC-trie shape for the main
+  and local routes (merged, as with no policy rules), its statistics, no
+  lookup counters (`net/fibtrie.rs`; `tools/fibtrie.py` reproduces a Linux
+  7.0 host's files exactly; test `fibtrie`).
 - [x] dma (cascade), fb, bootconfig, mdstat (empty), latency_stats (off;
   writes taken), schedstat (version 17, run time per CPU, MC domain),
   sysrq-trigger (write-only, keys ignored), kmsg (syslog READ, CAP_SYSLOG)
