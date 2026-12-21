@@ -277,3 +277,47 @@ pub fn stats() -> (usize, usize) {
     let fa = g.as_ref().unwrap();
     (fa.free, fa.ram)
 }
+
+/// Zones as Linux's x86-64: DMA below 16 MiB, DMA32 below 4 GiB, Normal
+/// above; each (name, first frame, end frame), only those with RAM.
+pub fn zones() -> alloc::vec::Vec<(&'static str, usize, usize)> {
+    let n = FA.lock().as_ref().unwrap().nframes;
+    [
+        ("DMA", 0, 1 << 12),
+        ("DMA32", 1 << 12, 1 << 20),
+        ("Normal", 1 << 20, usize::MAX),
+    ]
+    .into_iter()
+    .filter(|z| z.1 < n)
+    .map(|(name, s, e)| (name, s, e.min(n)))
+    .collect()
+}
+
+/// Free memory in frames `[s, e)` as a buddy allocator would hold it: each
+/// free run split into naturally aligned blocks of up to 2^10 frames,
+/// counted by order (/proc/buddyinfo).
+pub fn buddy_counts(s: usize, e: usize) -> [u64; 11] {
+    let g = FA.lock();
+    let fa = g.as_ref().unwrap();
+    let mut counts = [0u64; 11];
+    let mut f = s;
+    while f < e {
+        if fa.is_used(f) {
+            f += 1;
+            continue;
+        }
+        let mut run = f;
+        while run < e && !fa.is_used(run) {
+            run += 1;
+        }
+        while f < run {
+            let mut o = 10;
+            while !f.is_multiple_of(1 << o) || f + (1 << o) > run {
+                o -= 1;
+            }
+            counts[o] += 1;
+            f += 1 << o;
+        }
+    }
+    counts
+}

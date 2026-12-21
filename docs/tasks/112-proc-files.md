@@ -22,14 +22,16 @@ machine, time or pids are left out).
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
 - [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
-- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
+- [x] buddyinfo: each zone's free runs split into aligned blocks of
+  order 0-10, as a buddy allocator would hold them.
+- [ ] zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [x] net/protocols (socket kinds Lynux has, with in-use counts), xfrm_stat,
   rt_acct, anycast6, connector, ip6_flowlabel, the multicast routing
   tables, mcfilter(6) and wireless (`proc-net`, as Linux 7.0's).
 - [ ] /proc/net files that list interfaces and routes: igmp, igmp6,
-  dev_mcast, ipv6_route, rt6_stats, fib_trie, fib_triestat, netlink, and
-  the dev_snmp6, netfilter and stat directories; the rest of /proc's top
-  level.
+  dev_mcast, ipv6_route, rt6_stats, fib_trie, fib_triestat, and the
+  dev_snmp6, netfilter and stat directories; the rest of
+  /proc's top level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
