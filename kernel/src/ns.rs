@@ -116,12 +116,24 @@ pub fn register<T: Send + Sync + 'static>(ns: &Arc<T>, ty: u64, ino: u64, owner:
 }
 
 /// As register, for a namespace the kernel itself keeps `held` references to.
-pub fn register_held<T: Send + Sync + 'static>(ns: &Arc<T>, ty: u64, ino: u64, owner: u64, held: usize) {
+pub fn register_held<T: Send + Sync + 'static>(
+    ns: &Arc<T>,
+    ty: u64,
+    ino: u64,
+    owner: u64,
+    held: usize,
+) {
     let mut l = LIVE.lock();
     l.retain(|e| e.ns.strong_count() > 0);
     let w: alloc::sync::Weak<T> = Arc::downgrade(ns);
     let w: alloc::sync::Weak<dyn core::any::Any + Send + Sync> = w;
-    l.push(Live { ty, ino, owner, ns: w, held });
+    l.push(Live {
+        ty,
+        ino,
+        owner,
+        ns: w,
+        held,
+    });
 }
 
 /// The inode number of namespace id `id`, if it can name one.
@@ -387,7 +399,12 @@ impl Namespaces {
                 boottime: AtomicI64::new(t.boottime.load(Ordering::Relaxed)),
                 frozen: AtomicBool::new(false),
             });
-            register(&n.time_children, CLONE_NEWTIME, n.time_children.id, owner.id);
+            register(
+                &n.time_children,
+                CLONE_NEWTIME,
+                n.time_children.id,
+                owner.id,
+            );
         }
         Ok(n)
     }
@@ -957,7 +974,12 @@ pub fn sys_listns(req_ptr: u64, ns_ids: u64, nr_ns_ids: usize, flags: u32) -> KR
         .iter()
         .filter(|e| e.alive())
         .map(|e| (e.ty, e.ino, e.owner, e.ns.upgrade()))
-        .chain(core::iter::once((CLONE_NEWCGROUP, INIT_CGROUP_ID, INIT_USER_ID, None)))
+        .chain(core::iter::once((
+            CLONE_NEWCGROUP,
+            INIT_CGROUP_ID,
+            INIT_USER_ID,
+            None,
+        )))
         .collect();
     let user_of = |ino: u64| -> Option<Arc<UserNs>> {
         live.iter()
@@ -988,7 +1010,10 @@ pub fn sys_listns(req_ptr: u64, ns_ids: u64, nr_ns_ids: usize, flags: u32) -> KR
         .iter()
         .filter(|e| ns_type == 0 || e.0 & ns_type != 0)
         .filter(|e| owner_filter.is_none_or(|o| e.2 == o))
-        .filter(|e| all || mine.contains(&e.1) || user_of(e.2).is_some_and(|o| ns_capable(&o, CAP_SYS_ADMIN)))
+        .filter(|e| {
+            all || mine.contains(&e.1)
+                || user_of(e.2).is_some_and(|o| ns_capable(&o, CAP_SYS_ADMIN))
+        })
         .map(|e| ns_id(e.1))
         .filter(|&id| id > last_id)
         .collect();
