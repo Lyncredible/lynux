@@ -48,9 +48,12 @@ machine, time or pids are left out).
   (test `proctop2`, as Linux 7.0).
 - [x] acpi/wakeup (no devices; writes taken), driver/rtc (the CMOS
   clock), fs/{ext4,jbd2,nfsd} (empty) (test `proctop2`).
+- [x] pagetypeinfo in Linux's layout, mode 0400: no migrate types, so
+  free blocks and pageblocks all count as Movable (`proc-files`: layout
+  and pageblocks per zone as Linux 7.0).
 - [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, iomem,
-  ioports, irq, kallsyms, kcore, kpage*, mtrr, pagetypeinfo, scsi,
-  timer_list, vmallocinfo).
+  ioports, irq, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
+  vmallocinfo).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
