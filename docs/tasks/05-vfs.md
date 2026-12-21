@@ -6,4 +6,4 @@
 - [x] cpio newc unpack (hard links via ino); `tools/mkcpio.py`.
 - [x] /dev null, zero, full, random, urandom; console stub.
 - [x] /proc (task 08), file syscalls (task 04/06).
-- [ ] /dev/pts (not needed so far).
+- [x] /dev/pts (devpts; `pty.rs`).
