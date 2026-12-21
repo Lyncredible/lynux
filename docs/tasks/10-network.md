@@ -6,7 +6,7 @@
 - [x] socket syscalls incl. sendmsg/recvmsg/sendmmsg/recvmmsg, get/setsockopt.
 - [x] AF_UNIX socketpair; named AF_UNIX connect fails cleanly (ENOENT/ECONNREFUSED).
 - [x] Test `net`: socketpair, glibc DNS, HTTP HEAD, ECONNREFUSED.
-- [ ] IPv6, loopback interface, named AF_UNIX listeners (not needed yet).
+- [x] IPv6, the loopback interface and named AF_UNIX listeners (later tasks).
 - [x] ICMP datagram (ping) sockets, IPv4 and IPv6, open to every group (as
   distributions set `ping_group_range`). Only echo requests may be sent;
   the kernel sets their identifier, and only replies to it (and to the
@@ -26,5 +26,5 @@
 - [x] netstat (TcpExt, IpExt, MPTcpExt keys; IpExt octets), snmp6,
   softnet_stat, psched, ptype, and the arp, udplite(6), icmp(6) and
   rt_cache headers.
-- [ ] arp entries, ping sockets in icmp(6), igmp, igmp6, dev_mcast,
-  fib_trie, ipv6_route, netlink, protocols and the other Linux files.
+- [ ] arp entries, ping sockets in icmp(6), and the other /proc/net files
+  tracked in task 112.
