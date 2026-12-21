@@ -372,6 +372,11 @@ def register(test):
         "ABI head softirqs HI: TIMER: NET_TX: NET_RX: BLOCK: IRQ_POLL: TASKLET: SCHED: HRTIMER: RCU:",
         "TEST PASS proc-files",
     ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("proc-net", "init=/bin/sh -- /tests/proc-net.sh", [
+        "ABI netstat-values 136 19 77", "ABI psched 000003e8 00000040 000f4240 3b9aca00",
+        "ABI ptype Type Device      Function 0800          ip_rcv 0806          arp_rcv 86dd          ipv6_rcv",
+        "TEST PASS proc-net",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
         "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",
         "ABI range-one  rc=0  39000|40010", "ABI ping  rc=0  1|0", "ABI somaxconn",
