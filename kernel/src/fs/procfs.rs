@@ -2910,6 +2910,105 @@ fn loadavg() -> String {
     )
 }
 
+/// /proc/schedstat (version 17): per CPU the run-queue counters (the
+/// schedstats ones stay 0 while schedstats are off, Linux's default), its
+/// time running tasks, and with more than one CPU the MC domain line.
+fn schedstat() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let ms = crate::arch::time::monotonic_ns() / 1_000_000;
+    // Jiffies at HZ 1000 from Linux's INITIAL_JIFFIES (-300 s, 32 bits).
+    let jiffies = u32::MAX as u64 + 1 - 300_000 + ms;
+    let mut out = format!("version 17\ntimestamp {jiffies}\n");
+    let n = crate::smp::ncpus();
+    for c in 0..n {
+        let st = &crate::smp::cpu(c).stat;
+        let busy =
+            (st[0].load(Relaxed) + st[1].load(Relaxed)) * (1_000_000_000 / crate::arch::time::HZ);
+        out += &format!("cpu{c} 0 0 0 0 0 0 {busy} 0 0\n");
+        if n > 1 {
+            let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+            out += &format!("domain0 MC {mask:x}{}\n", " 0".repeat(45));
+        }
+    }
+    out
+}
+
+/// /proc/sysrq-trigger: write-only; keys are taken but nothing is done.
+struct SysrqTrigger {
+    ino: u64,
+}
+
+impl Node for SysrqTrigger {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o200, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, _off: u64, _buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Err(EIO)
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        Ok(buf.len())
+    }
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/kmsg: the kernel log ring read as syslog(2)'s READ, sharing its
+/// unread position; needs CAP_SYSLOG (dmesg_restrict).
+struct Kmsg {
+    ino: u64,
+}
+
+impl Node for Kmsg {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o400, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        const CAP_SYSLOG: u32 = 34;
+        if !crate::task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG) {
+            return Err(EPERM);
+        }
+        Ok(self)
+    }
+    fn is_stream(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let v = crate::task::wait::wait_event(&[&crate::console::READERS], None, true, || {
+            let mut log = crate::console::log();
+            if log.unread() > 0 {
+                Some(Ok(log.take(buf.len())))
+            } else if nb {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            }
+        })
+        .map_err(|_| ERESTARTSYS)??;
+        buf[..v.len()].copy_from_slice(&v);
+        Ok(v.len())
+    }
+    fn poll(&self) -> u16 {
+        if crate::console::log().unread() > 0 {
+            POLLIN | POLLRDNORM
+        } else {
+            0
+        }
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 fn proc_stat() -> String {
     use core::sync::atomic::Ordering::Relaxed;
     use task::acct::*;
@@ -4282,7 +4381,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 34] = [
+    const STATIC: [&str; 42] = [
         "self",
         "thread-self",
         "version",
@@ -4317,6 +4416,14 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "zoneinfo",
         "keys",
         "key-users",
+        "dma",
+        "fb",
+        "mdstat",
+        "latency_stats",
+        "bootconfig",
+        "schedstat",
+        "sysrq-trigger",
+        "kmsg",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -4489,6 +4596,24 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "misc" => genf(ino, Vec::new),
                 "keys" => genf(ino, || crate::keys::proc_keys().into_bytes()),
                 "key-users" => genf(ino, || crate::keys::proc_key_users().into_bytes()),
+                // ISA DMA channels: only the cascade, as on a PC.
+                "dma" => genf(ino, || b" 4: cascade\n".to_vec()),
+                // No framebuffers, boot configuration or md arrays.
+                "fb" | "bootconfig" => genf(ino, Vec::new),
+                "mdstat" => genf(ino, || {
+                    b"Personalities : \nunused devices: <none>\n".to_vec()
+                }),
+                // LatencyTOP is off: the header only; writes (clear) are taken.
+                "latency_stats" => Arc::new(CtlFile {
+                    ino,
+                    mode: 0o644,
+                    owner: Box::new(|| (0, 0)),
+                    get: Box::new(|| Ok(b"Latency Top version : v0.1\n".to_vec())),
+                    put: Box::new(|_, b| Ok(b.len())),
+                }),
+                "schedstat" => genf(ino, || schedstat().into_bytes()),
+                "sysrq-trigger" => Arc::new(SysrqTrigger { ino }),
+                "kmsg" => Arc::new(Kmsg { ino }),
                 "partitions" => genf(ino, || partitions().into_bytes()),
                 "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),

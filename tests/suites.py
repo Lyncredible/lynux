@@ -191,6 +191,31 @@ def register(test):
         "after close listener fd 15 filters 2",
         "TEST PASS unotify",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("proctop2", "init=/bin/sh -- /tests/proctop2.sh", [
+        'dma -r--r--r-- 0 1',
+        'fb -r--r--r-- 0 1',
+        'mdstat -r--r--r-- 0 1',
+        'latency_stats -rw-r--r-- 0 1',
+        'bootconfig -r--r--r-- 0 1',
+        'schedstat -r--r--r-- 0 1',
+        'sysrq-trigger --w------- 0 1',
+        'kmsg -r-------- 0 1',
+        'dma:  4: cascade',
+        'mdstat: Personalities : ',
+        'mdstat: unused devices: <none>',
+        'latency_stats: Latency Top version : v0.1',
+        'latency_stats write: 0',
+        'version 17',
+        'schedstat timestamp: ok',
+        'schedstat cpu lines: 2',
+        'schedstat: domain0 MC 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0',
+        'schedstat: domain0 MC 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0',
+        'sysrq write: 0',
+        'sysrq read: Input/output error',
+        'kmsg read: 1',
+        'TEST PASS proctop2',
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [
