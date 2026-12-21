@@ -442,25 +442,12 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
         return cpu_nanosleep(id, flags & 1 != 0, ns, rem);
     }
     if flags & 1 != 0 && matches!(id, 0 | 8 | 11) {
-        // Absolute wall-clock time: woken early by a clock step, recheck.
-        use crate::task::wait::{WaitError, wait_event};
-        use core::sync::atomic::Ordering::Relaxed;
-        loop {
-            let now = realtime_ns();
-            if now >= ns {
-                return Ok(0);
-            }
-            let seq = CLOCK_SEQ.load(Relaxed);
-            let dl = monotonic_ns() + (ns - now);
-            match wait_event(&[&CLOCK_WQ], Some(dl), true, || {
-                (CLOCK_SEQ.load(Relaxed) != seq).then_some(())
-            }) {
-                Ok(()) => continue,
-                Err(WaitError::TimedOut) => continue,
-                // Absolute: restarts as is unless a handler runs.
-                Err(_) => return Err(ERESTARTNOHAND),
-            }
-        }
+        // Absolute wall-clock time: follows clock steps.
+        return match wait_until(&[], Some(Deadline::Wall(ns)), true, || None::<()>) {
+            Ok(()) | Err(crate::task::wait::WaitError::TimedOut) => Ok(0),
+            // Absolute: restarts as is unless a handler runs.
+            Err(_) => Err(ERESTARTNOHAND),
+        };
     }
     let now = clock_ns(id)?;
     if flags & 1 == 0 {
