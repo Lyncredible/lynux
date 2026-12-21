@@ -624,6 +624,8 @@ struct St {
 }
 
 pub struct InetSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
     /// not known).
@@ -661,6 +663,7 @@ impl InetSocket {
             0
         };
         let s = Arc::new(InetSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             rx_stamp: Default::default(),
             stream,

@@ -194,10 +194,9 @@ pub fn slab_socks() -> [usize; 5] {
         for s in ns.inet.lock().iter().filter_map(|w| w.upgrade()) {
             let (stream, v6) = s.kind();
             n[(!stream as usize) * 2 + v6 as usize] += 1;
-            n[4] += 1;
         }
-        n[4] += super::unix::count(ns.id) + netlink::count(ns.id);
     }
+    n[4] = super::SOCKETS.load(core::sync::atomic::Ordering::Relaxed);
     n
 }
 

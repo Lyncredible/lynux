@@ -45,6 +45,8 @@ struct St {
 }
 
 pub struct IcmpSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     v6: bool,
     ns: Arc<NetNs>,
@@ -60,6 +62,7 @@ pub struct IcmpSocket {
 impl IcmpSocket {
     pub fn new(v6: bool) -> Arc<IcmpSocket> {
         Arc::new(IcmpSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             v6,
             ns: super::current(),

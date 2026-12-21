@@ -113,6 +113,8 @@ struct Inner {
 }
 
 pub struct UnixSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     ty: u32,
     rx: Arc<Queue>,
@@ -198,6 +200,7 @@ impl UnixSocket {
 
     fn make(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             ty,
             rx: Queue::new(),
