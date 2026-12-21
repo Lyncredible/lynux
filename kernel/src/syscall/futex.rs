@@ -1,9 +1,10 @@
 //! futex(2): wait/wake keyed by (address space, user address), or by physical
 //! address for process-shared futexes in MAP_SHARED memory (as Linux does).
+use super::time::{Deadline, wait_until};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use crate::task::current;
-use crate::task::wait::{WaitError, WaitQueue, wait_event};
+use crate::task::wait::{WaitError, WaitQueue};
 use crate::uaccess;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -241,7 +242,7 @@ struct Want {
 /// Queue on every futex, then check the values, then sleep until one is
 /// woken. The index of the last one woken; otherwise EFAULT, EAGAIN,
 /// ETIMEDOUT, or EINTR when a signal interrupted the sleep.
-fn wait_multi(wants: &[Want], deadline: Option<u64>) -> KResult<usize> {
+fn wait_multi(wants: &[Want], deadline: Option<Deadline>) -> KResult<usize> {
     let ws: Vec<Arc<Waiter>> = wants
         .iter()
         .map(|w| waiter(w.key, w.bitset, w.target))
@@ -258,7 +259,7 @@ fn wait_multi(wants: &[Want], deadline: Option<u64>) -> KResult<usize> {
         });
     let r = check.and_then(|_| {
         let qs: Vec<&WaitQueue> = ws.iter().map(|w| &w.wq).collect();
-        wait_event(&qs, deadline, true, || {
+        wait_until(&qs, deadline, true, || {
             ws.iter()
                 .any(|w| w.woken.load(Ordering::Acquire))
                 .then_some(())
@@ -283,7 +284,13 @@ fn wait_multi(wants: &[Want], deadline: Option<u64>) -> KResult<usize> {
     }
 }
 
-fn wait(addr: u64, val: u32, deadline: Option<u64>, shared: bool, bitset: u32) -> KResult<u64> {
+fn wait(
+    addr: u64,
+    val: u32,
+    deadline: Option<Deadline>,
+    shared: bool,
+    bitset: u32,
+) -> KResult<u64> {
     if bitset == 0 {
         return Err(EINVAL);
     }
@@ -389,7 +396,7 @@ pub fn exit_robust_list() {
 /// The deadline for a waiting op. FUTEX_WAIT is relative; the others are
 /// absolute on CLOCK_MONOTONIC, or CLOCK_REALTIME with the flag (and always
 /// for FUTEX_LOCK_PI).
-fn timeout(cmd: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
+fn timeout(cmd: i32, utime: u64, realtime: bool) -> KResult<Option<Deadline>> {
     if utime == 0 {
         return Ok(None);
     }
@@ -402,11 +409,12 @@ fn timeout(cmd: i32, utime: u64, realtime: bool) -> KResult<Option<u64>> {
         .saturating_add(ns as u64);
     let now = crate::arch::time::monotonic_ns();
     Ok(Some(if cmd == FUTEX_WAIT {
-        now.saturating_add(t)
+        Deadline::Mono(now.saturating_add(t))
     } else if realtime || cmd == FUTEX_LOCK_PI {
-        now.saturating_add(t.saturating_sub(crate::arch::time::realtime_ns()))
+        // A wall-clock time: follows clock steps.
+        Deadline::Wall(t)
     } else {
-        crate::ns::clock_from_ns(1, t)
+        Deadline::Mono(crate::ns::clock_from_ns(1, t))
     }))
 }
 
@@ -559,7 +567,7 @@ fn key2(addr: u64, shared: bool, numa: bool) -> KResult<(u64, u64)> {
 }
 
 /// An absolute futex2 timeout on CLOCK_MONOTONIC or CLOCK_REALTIME.
-fn timeout2(ts: u64, clockid: i32) -> KResult<Option<u64>> {
+fn timeout2(ts: u64, clockid: i32) -> KResult<Option<Deadline>> {
     if ts == 0 {
         return Ok(None);
     }
@@ -706,8 +714,8 @@ fn took_over(addr: u64, w: &Waiter) -> KResult<u64> {
 }
 
 /// Sleep as a PI waiter until handed the lock.
-fn pi_sleep(addr: u64, w: &Arc<Waiter>, deadline: Option<u64>) -> Result<u64, WaitError> {
-    let r = wait_event(&[&w.wq], deadline, true, || {
+fn pi_sleep(addr: u64, w: &Arc<Waiter>, deadline: Option<Deadline>) -> Result<u64, WaitError> {
+    let r = wait_until(&[&w.wq], deadline, true, || {
         w.woken.load(Ordering::Acquire).then_some(())
     });
     if !dequeue(w) && w.woken.load(Ordering::Acquire) {
@@ -716,7 +724,7 @@ fn pi_sleep(addr: u64, w: &Arc<Waiter>, deadline: Option<u64>) -> Result<u64, Wa
     r.map(|_| 0)
 }
 
-fn lock_pi(addr: u64, sh: bool, deadline: Option<u64>, trylock: bool) -> KResult<u64> {
+fn lock_pi(addr: u64, sh: bool, deadline: Option<Deadline>, trylock: bool) -> KResult<u64> {
     let k = key(addr, sh)?;
     let me = me_vtid();
     loop {
@@ -835,7 +843,7 @@ pub fn exit_pi(tid: u32) {
 fn wait_requeue_pi(
     addr: u64,
     val: u32,
-    deadline: Option<u64>,
+    deadline: Option<Deadline>,
     addr2: u64,
     sh: bool,
 ) -> KResult<u64> {

@@ -61,6 +61,7 @@ pub mod timerfd;
 pub mod trap;
 pub mod tty;
 pub mod uaccess;
+pub mod unotify;
 pub mod userfaultfd;
 pub mod userns;
 pub mod vdso;

@@ -131,6 +131,8 @@ struct Inner {
 }
 
 pub struct UnixSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     ty: u32,
     rx: Arc<Queue>,
@@ -160,6 +162,16 @@ pub fn count(net_id: u64) -> usize {
         .iter()
         .filter_map(|w| w.upgrade())
         .filter(|s| s.net.id == net_id)
+        .count()
+}
+
+/// How many stream (or other) unix sockets namespace `net_id` has: Linux
+/// counts them under protocols UNIX-STREAM and UNIX.
+pub fn count_type(net_id: u64, stream: bool) -> usize {
+    ALL.lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.net.id == net_id && (s.ty == 1) == stream)
         .count()
 }
 
@@ -216,6 +228,7 @@ impl UnixSocket {
 
     fn make(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
         Arc::new_cyclic(|me| UnixSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             ty,
             rx: Queue::new(),
