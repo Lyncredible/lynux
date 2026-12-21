@@ -4275,6 +4275,267 @@ fn buddyinfo() -> String {
     out
 }
 
+/// /proc/irq inodes: apart from every pid-derived number.
+const IRQ_INO: u64 = 0xf000_0000_0000;
+
+/// Legacy IRQs: /proc/irq has a directory for each (Linux allocates the
+/// 16 ISA descriptors on x86), and those with a handler a subdirectory
+/// named after it (register_handler_proc).
+const IRQ_HANDLERS: [(usize, &str); 2] = [(1, "i8042"), (4, "ttyS0")];
+
+/// Affinity written to each IRQ's smp_affinity (0: unset, every CPU), and
+/// at index 16 default_smp_affinity. Lynux's PIC still delivers to CPU 0.
+static IRQ_AFFINITY: [core::sync::atomic::AtomicU64; 17] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 17];
+
+/// A CPU mask as Linux's %*pb: hex, nr_cpu_ids bits wide, in comma-separated
+/// groups of 32 bits.
+fn cpu_mask_hex(m: u64) -> String {
+    let n = crate::smp::ncpus();
+    let digits = n.div_ceil(4);
+    let mut out = String::new();
+    for d in (0..digits).rev() {
+        let v = (m >> (d * 4)) & 0xf;
+        out.push(char::from_digit(v as u32, 16).unwrap());
+        if d % 8 == 0 && d != 0 {
+            out.push(',');
+        }
+    }
+    out
+}
+
+/// A CPU mask as Linux's %*pbl: ranges, comma separated.
+fn cpu_mask_list(m: u64) -> String {
+    let mut parts = Vec::new();
+    let mut c = 0;
+    while c < 64 {
+        if m >> c & 1 == 0 {
+            c += 1;
+            continue;
+        }
+        let s = c;
+        while c < 64 && m >> c & 1 == 1 {
+            c += 1;
+        }
+        parts.push(if c - 1 == s {
+            format!("{s}")
+        } else {
+            format!("{s}-{}", c - 1)
+        });
+    }
+    parts.join(",")
+}
+
+/// Parse a written mask (hex groups, as bitmap_parse: EOVERFLOW past the
+/// CPUs) or list (as bitmap_parselist: ERANGE past them); EINVAL when
+/// malformed.
+fn parse_cpu_mask(b: &[u8], list: bool) -> KResult<u64> {
+    let t = core::str::from_utf8(b)
+        .map_err(|_| EINVAL)?
+        .trim_end_matches(['\n', '\0']);
+    let possible = crate::smp::online_mask();
+    let mut m: u64 = 0;
+    if list {
+        for part in t.split(',').filter(|p| !p.is_empty()) {
+            let (a, z) = part.split_once('-').unwrap_or((part, part));
+            let num = |x: &str| x.trim().parse::<u32>().map_err(|_| EINVAL);
+            let (a, z) = (num(a)?, num(z)?);
+            if a > z {
+                return Err(EINVAL);
+            }
+            if z >= 64 || (1u64 << z) & !possible != 0 {
+                return Err(ERANGE);
+            }
+            for c in a..=z {
+                m |= 1 << c;
+            }
+        }
+    } else {
+        for g in t.split(',') {
+            let g = g.trim();
+            if g.len() > 8 || (g.is_empty() && t.contains(',')) {
+                return Err(EINVAL);
+            }
+            let v = if g.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(g, 16).map_err(|_| EINVAL)?
+            };
+            if m >> 32 != 0 {
+                return Err(EOVERFLOW);
+            }
+            m = (m << 32) | v;
+        }
+        if m & !possible != 0 {
+            return Err(EOVERFLOW);
+        }
+    }
+    Ok(m)
+}
+
+/// A file in /proc/irq: `irq` None for default_smp_affinity.
+struct IrqFile {
+    ino: u64,
+    irq: Option<usize>,
+    name: &'static str,
+}
+
+impl IrqFile {
+    fn affinity(&self) -> u64 {
+        let all = crate::smp::online_mask();
+        match IRQ_AFFINITY[self.irq.unwrap_or(16)].load(core::sync::atomic::Ordering::Relaxed) {
+            0 => all,
+            m => m,
+        }
+    }
+    fn writable(&self) -> bool {
+        // IRQ 0's (the timer) affinity is fixed (irq_can_set_affinity_usr).
+        match self.irq {
+            None => true,
+            Some(i) => i != 0 && self.name.starts_with("smp_affinity"),
+        }
+    }
+    fn text(&self) -> String {
+        let irq = self.irq.unwrap_or(0);
+        match self.name {
+            "default_smp_affinity" | "smp_affinity" => cpu_mask_hex(self.affinity()),
+            "smp_affinity_list" => cpu_mask_list(self.affinity()),
+            "affinity_hint" => cpu_mask_hex(0),
+            "effective_affinity" => cpu_mask_hex(1),
+            "effective_affinity_list" => cpu_mask_list(1),
+            "node" => "0".into(),
+            _ => {
+                let total: u64 = (0..crate::smp::ncpus())
+                    .map(|c| {
+                        crate::smp::cpu(c).irqs[irq].load(core::sync::atomic::Ordering::Relaxed)
+                    })
+                    .sum();
+                format!(
+                    "count {}\nunhandled 0\nlast_unhandled 0 ms",
+                    total % 100_000
+                )
+            }
+        }
+    }
+}
+
+impl Node for IrqFile {
+    fn stat(&self) -> Stat {
+        let mode = if self.writable() { 0o644 } else { 0o444 };
+        stat_of(self.ino, S_IFREG | mode, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(format!("{}\n", self.text()).as_bytes(), off, buf))
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if !self.writable() {
+            return Err(EPERM);
+        }
+        let m = parse_cpu_mask(buf, self.name.ends_with("_list"))?;
+        if m & crate::smp::online_mask() == 0 {
+            return Err(EINVAL);
+        }
+        IRQ_AFFINITY[self.irq.unwrap_or(16)].store(m, core::sync::atomic::Ordering::Relaxed);
+        Ok(buf.len())
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// Files in each /proc/irq/N, in proc_dir_entry order (length, then name).
+const IRQ_FILES: [&str; 7] = [
+    "node",
+    "spurious",
+    "smp_affinity",
+    "affinity_hint",
+    "smp_affinity_list",
+    "effective_affinity",
+    "effective_affinity_list",
+];
+
+fn empty_dir(ino: u64) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        order: DirOrder::List,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(Vec::new),
+        get: Box::new(|_| Err(ENOENT)),
+    })
+}
+
+fn irq_dir(irq: usize) -> Arc<dyn Node> {
+    let base = IRQ_INO + (irq as u64 + 1) * 32;
+    let handler = IRQ_HANDLERS.iter().find(|h| h.0 == irq).map(|h| h.1);
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino: base,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(move || {
+            let mut v: Vec<(String, Kind)> = IRQ_FILES
+                .iter()
+                .map(|n| (n.to_string(), Kind::File))
+                .collect();
+            if let Some(h) = handler {
+                v.push((h.to_string(), Kind::Dir));
+            }
+            v
+        }),
+        get: Box::new(move |n| {
+            if Some(n) == handler {
+                return Ok(empty_dir(base + 31));
+            }
+            let i = IRQ_FILES.iter().position(|x| *x == n).ok_or(ENOENT)?;
+            Ok(Arc::new(IrqFile {
+                ino: base + 1 + i as u64,
+                irq: Some(irq),
+                name: IRQ_FILES[i],
+            }))
+        }),
+    })
+}
+
+fn irq_root(ino: u64) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(|| {
+            let mut v: Vec<(String, Kind)> = (0..16).map(|i| (format!("{i}"), Kind::Dir)).collect();
+            v.push(("default_smp_affinity".into(), Kind::File));
+            v
+        }),
+        get: Box::new(|n| {
+            if n == "default_smp_affinity" {
+                return Ok(Arc::new(IrqFile {
+                    ino: IRQ_INO + 1,
+                    irq: None,
+                    name: "default_smp_affinity",
+                }));
+            }
+            match n.parse::<usize>() {
+                Ok(i) if i < 16 && n == format!("{i}") => Ok(irq_dir(i)),
+                _ => Err(ENOENT),
+            }
+        }),
+    })
+}
+
 /// /proc/pressure files (no irq: Linux's needs IRQ time accounting).
 const PSI: [&str; 3] = ["cpu", "memory", "io"];
 
@@ -4687,7 +4948,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 48] = [
+    const STATIC: [&str; 49] = [
         "self",
         "thread-self",
         "version",
@@ -4721,6 +4982,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "buddyinfo",
         "pagetypeinfo",
         "iomem",
+        "irq",
         "ioports",
         "zoneinfo",
         "keys",
@@ -4753,9 +5015,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "tty" | "acpi" | "driver" | "fs" => {
-                            Kind::Dir
-                        }
+                        "sys" | "sysvipc" | "pressure" | "irq" | "tty" | "acpi" | "driver"
+                        | "fs" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -4877,6 +5138,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
+                "irq" => irq_root(ino),
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {

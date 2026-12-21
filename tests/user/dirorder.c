@@ -50,7 +50,7 @@ static void listf(const char *what, const char *allow, const char *path) {
 int main(void) {
     printf("first\n");
     for (int i = 0; i < 12; i++) open("/proc/self/stat", O_RDONLY);
-    listf("proc root", " net sys stat locks swaps mounts uptime vmstat cgroups cmdline cpuinfo loadavg meminfo modules sysvipc version pressure softirqs zoneinfo pagetypeinfo iomem ioports buddyinfo diskstats interrupts partitions filesystems self thread-self ", "/proc");
+    listf("proc root", " net sys stat locks swaps mounts uptime vmstat cgroups cmdline cpuinfo loadavg meminfo modules sysvipc version pressure softirqs zoneinfo pagetypeinfo iomem ioports irq buddyinfo diskstats interrupts partitions filesystems self thread-self ", "/proc");
     listf("proc self", " task fd map_files fdinfo ns net environ auxv status personality limits sched autogroup timens_offsets comm syscall cmdline stat statm maps numa_maps mem cwd root exe mounts mountinfo mountstats clear_refs smaps smaps_rollup pagemap attr wchan stack schedstat latency cgroup cpu_resctrl_groups oom_score oom_adj oom_score_adj loginuid sessionid coredump_filter io uid_map gid_map projid_map setgroups timers timerslack_ns patch_state arch_status ksm_merging_pages ksm_stat ", "/proc/self");
     char p[64];
     snprintf(p, sizeof p, "/proc/self/task/%d", getpid());
