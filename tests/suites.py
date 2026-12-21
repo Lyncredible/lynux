@@ -553,7 +553,7 @@ def register(test):
     # Output as Linux 7.0's.
     test("procmtrr", "init=/tests/procmtrr", [
         'mode 644 size 0',
-        'read 1 lines 1 fields 7 reg 0 count 1 uncachable ends at 4G 1 base MB 1',
+        'read one line: reg 0 count 1 uncachable ends at 4G 1 base MB 1',
         'regNN: base=NxNNNNNNNNN ( NNNNMB), size= NNNNMB, count=N: uncachable',
         "write 'x': -1 errno 22",
         "write 'disable=5': -1 errno 22",

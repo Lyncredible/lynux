@@ -29,20 +29,32 @@ int main(void) {
     close(fd);
     // The firmware's PCI hole: where it starts depends on the machine
     // (q35 or pc), but it ends at 4 GiB.
-    unsigned long long base, bmb, size;
-    char unit, type[32];
-    int reg, count;
-    int f = sscanf(b, "reg%d: base=0x%llx (%lluMB), size=%llu%cB, count=%d: %31s", &reg, &base, &bmb, &size, &unit,
-                   &count, type);
-    unsigned long long bytes = size << (unit == 'M' ? 20 : 10);
-    printf("read %d lines %d fields %d reg %d count %d %s ends at 4G %d base MB %d\n", n > 0,
-           (int)(strchr(b, '\n') - b == n - 1), f, reg, count, type, base + bytes == 1ULL << 32, bmb == base >> 20);
-    for (char *p = strstr(b, "0x") + 2; p && strchr("0123456789abcdef", *p); p++)
-        *p = 'N';
-    for (char *p = b + 3; *p; p++)
-        if (*p >= '0' && *p <= '9')
+    unsigned long long base = 0, bmb = 0, size = 0;
+    char unit = 0, type[32] = "";
+    int reg = -1, count = -1;
+    char *nl = n > 0 ? strchr(b, '\n') : NULL;
+    int f = n > 0 ? sscanf(b, "reg%d: base=0x%llx (%lluMB), size=%llu%cB, count=%d: %31s", &reg, &base, &bmb, &size,
+                           &unit, &count, type)
+                  : 0;
+    if (f != 7 || !nl || nl - b != n - 1 || (unit != 'M' && unit != 'K')) {
+        printf("unexpected layout: read %d fields %d: %s\n", n, f, b);
+    } else {
+        unsigned long long bytes = size << (unit == 'M' ? 20 : 10);
+        printf("read one line: reg %d count %d %s ends at 4G %d base MB %d\n", reg, count, type,
+               base + bytes == 1ULL << 32, bmb == base >> 20);
+        // Mask the numbers: the hex base, then every decimal digit.
+        for (char *p = strstr(b, "0x"); p && *p && p < nl; p++) {
+            if (p[0] == '0' && p[1] == 'x')
+                p += 2;
+            if (!strchr("0123456789abcdef", *p) || !*p)
+                break;
             *p = 'N';
-    printf("%s", b);
+        }
+        for (char *p = b; *p; p++)
+            if (*p >= '0' && *p <= '9')
+                *p = 'N';
+        printf("%s", b);
+    }
     put("x");
     put("disable=5\n");
     put("base=0x100000000 size=0x1000 type=bogus\n");

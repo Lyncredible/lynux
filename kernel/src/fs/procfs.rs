@@ -4295,9 +4295,9 @@ fn mtrrs() -> Vec<(usize, u64, u64, u8)> {
         .collect()
 }
 
-/// /proc/mtrr: root only (Linux's mtrr_open needs CAP_SYS_ADMIN). Writes
-/// are parsed as Linux's mtrr_write; changing MTRRs is not supported, so
-/// even valid requests fail with EINVAL.
+/// /proc/mtrr: root only (Linux's mtrr_open needs CAP_SYS_ADMIN). Changing
+/// MTRRs is not supported: every write fails with EINVAL, as Linux's
+/// mtrr_write does for malformed requests.
 struct MtrrFile {
     ino: u64,
 }
