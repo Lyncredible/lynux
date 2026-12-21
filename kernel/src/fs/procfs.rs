@@ -3020,7 +3020,12 @@ fn meminfo() -> String {
     ] {
         row(&mut out, k, 0, " kB");
     }
-    for k in ["HugePages_Total", "HugePages_Free", "HugePages_Rsvd", "HugePages_Surp"] {
+    for k in [
+        "HugePages_Total",
+        "HugePages_Free",
+        "HugePages_Rsvd",
+        "HugePages_Surp",
+    ] {
         row(&mut out, k, 0, "");
     }
     row(&mut out, "Hugepagesize", 2048, " kB");
