@@ -127,6 +127,8 @@ def register(test):
         "kid exit 0",
         "orphan poll 10",
         "orphan recv -1 ENOENT",
+        "full listener -1 errno24 filters 1",
+        "after close listener fd 15 filters 2",
         "TEST PASS unotify",
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")

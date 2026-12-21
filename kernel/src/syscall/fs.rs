@@ -1652,7 +1652,10 @@ pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> KResult<u64> {
     if new < 0 || new as usize >= MAX_FDS {
         return Err(EBADF);
     }
-    let prev = current().files().lock().set(new, f, flags & O_CLOEXEC != 0);
+    let prev = current()
+        .files()
+        .lock()
+        .replace(new, f, flags & O_CLOEXEC != 0)?;
     drop(prev);
     Ok(new as u64)
 }
