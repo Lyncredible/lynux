@@ -158,6 +158,14 @@ def register(test):
         "after close listener fd 15 filters 2",
         "TEST PASS unotify",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("v6route", "init=/bin/sh -- /tests/v6route.sh", [
+        "ipv6_route 00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo",
+        "ipv6_route 00000000000000000000000000000001 80 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000002 00000000 80200001       lo",
+        "ipv6_route 00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo",
+        "rt6_stats 0001 0001 0000 0001 0000 0000 0000",
+        "TEST PASS v6route",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

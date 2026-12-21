@@ -682,7 +682,7 @@ fn default_gw(ns: &NetNs) -> Option<Ipv4Addr> {
 }
 
 /// The main table: a subnet route per address of an up interface (127/8
-/// and ::1 are local-table only), the default route, and ::1 on lo.
+/// and ::1 are local-table only, as Linux 7.0), and the default route.
 pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
     let mut v = Vec::new();
     for l in links.iter().filter(|l| l.up) {
@@ -693,20 +693,6 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
                 IpAddress::Ipv6(x) => x.is_loopback(),
             };
             if lo_addr && l.flags & IFF_LOOPBACK != 0 {
-                if family(&a) == 10 {
-                    v.push(Route {
-                        family: 10,
-                        table: RT_TABLE_MAIN,
-                        proto: RTPROT_KERNEL,
-                        scope: RT_SCOPE_UNIVERSE,
-                        ty: RTN_UNICAST,
-                        flags: 0,
-                        dst: Some(*c),
-                        gw: None,
-                        src: None,
-                        oif: l.index,
-                    });
-                }
                 continue;
             }
             let max = if family(&a) == 2 { 32 } else { 128 };

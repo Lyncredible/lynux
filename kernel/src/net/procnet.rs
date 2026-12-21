@@ -413,6 +413,67 @@ pub fn route(ns: &NetNs) -> String {
     out
 }
 
+/// The IPv6 routes per table, as Linux's fib6 tables: main (kernel and
+/// gateway routes) and local (each address of an up interface).
+fn v6_tables(ns: &NetNs) -> [Vec<(Ipv6Addr, u8, &'static str)>; 2] {
+    let links = ns.links.lock().clone();
+    let name = |i: u32| links.iter().find(|l| l.index == i).map_or("", |l| l.name);
+    let mut main: Vec<(Ipv6Addr, u8, &'static str)> = netlink::routes(ns, &links)
+        .iter()
+        .filter_map(|r| match r.dst {
+            Some(IpCidr::Ipv6(c)) => Some((c.address(), c.prefix_len(), name(r.oif))),
+            _ => None,
+        })
+        .collect();
+    let mut local = Vec::new();
+    for l in links.iter().filter(|l| l.up) {
+        for c in &l.addrs {
+            if let IpCidr::Ipv6(c) = c {
+                local.push((c.address(), 128, l.name));
+            }
+        }
+    }
+    main.sort();
+    local.sort();
+    [main, local]
+}
+
+/// ipv6_route as Linux's ipv6_route_native_seq_show: each table's routes,
+/// then its root's null (reject) entry.
+fn ipv6_route(ns: &NetNs) -> String {
+    let hex = |a: Ipv6Addr| -> String { a.octets().iter().map(|b| format!("{:02x}", b)).collect() };
+    let z = hex(Ipv6Addr::UNSPECIFIED);
+    let mut out = String::new();
+    for (t, routes) in v6_tables(ns).iter().enumerate() {
+        // Main: metric 256, RTF_UP; local: metric 0, RTF_LOCAL|NONEXTHOP|UP.
+        let (metric, refcnt, flags) = if t == 0 {
+            (0x100, 1, 0x1)
+        } else {
+            (0, 2, 0x8020_0001u32)
+        };
+        for (a, plen, dev) in routes {
+            let _ = writeln!(
+                out,
+                "{} {plen:02x} {z} 00 {z} {metric:08x} {refcnt:08x} 00000000 {flags:08x} {dev:>8}",
+                hex(*a)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{z} 00 {z} 00 {z} ffffffff 00000001 00000000 00200200 {:>8}",
+            "lo"
+        );
+    }
+    out
+}
+
+/// rt6_stats: fib nodes, route nodes, allocated, entries, cache, dst
+/// entries, discarded (Linux's fib6_stats).
+fn rt6_stats(ns: &NetNs) -> String {
+    let n: usize = v6_tables(ns).iter().map(|t| t.len()).sum();
+    format!("{n:04x} {n:04x} 0000 {n:04x} 0000 0000 0000\n")
+}
+
 /// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
 /// newest first. No reports are sent, so timers and reporter stay 0.
 fn igmp(ns: &NetNs) -> String {
@@ -1073,6 +1134,8 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "rt_cache" => RT_CACHE_HDR.into(),
         "protocols" => protocols(ns),
         "igmp" => igmp(ns),
+        "ipv6_route" => ipv6_route(ns),
+        "rt6_stats" => rt6_stats(ns),
         "igmp6" => igmp6(ns),
         "dev_mcast" => dev_mcast(ns),
         "xfrm_stat" => XFRM.iter().map(|k| format!("{k:<24}\t0\n")).collect(),
@@ -1093,7 +1156,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 42] = [
+pub const FILES: [&str; 44] = [
     "tcp",
     "tcp6",
     "udp",
@@ -1136,4 +1199,6 @@ pub const FILES: [&str; 42] = [
     "igmp",
     "igmp6",
     "dev_mcast",
+    "ipv6_route",
+    "rt6_stats",
 ];
