@@ -187,3 +187,21 @@ cmd:truncate
 ?cmd:gnusort
 ?cmd:gnucut
 ?cmd:gnusha256sum
+# Process tools compared against Linux (tests/scripts/proc-tools.sh)
+cmd:prlimit
+cmd:nice
+cmd:renice
+cmd:ionice
+cmd:chrt
+cmd:taskset
+cmd:timeout
+cmd:nohup
+cmd:unshare
+cmd:nsenter
+cmd:lsns
+cmd:ipcmk
+cmd:ipcs
+?cmd:gnunice
+?cmd:gnutimeout
+?cmd:gnunohup
+?cmd:gnuenv

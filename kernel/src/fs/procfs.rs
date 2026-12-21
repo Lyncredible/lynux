@@ -3346,17 +3346,120 @@ fn cpu_flags() -> String {
     out
 }
 
+/// Largest cache (Linux's "cache size": L3, else L2) from CPUID leaf 4, in KiB.
+fn cache_kb() -> u64 {
+    let mut kb = 0;
+    if crate::arch::cpuid(0, 0).0 < 4 {
+        return 0;
+    }
+    for sub in 0..16 {
+        let (a, b, c, _) = crate::arch::cpuid(4, sub);
+        if a & 0x1f == 0 {
+            break;
+        }
+        let ways = (b >> 22) as u64 + 1;
+        let parts = ((b >> 12) & 0x3ff) as u64 + 1;
+        let line = (b & 0xfff) as u64 + 1;
+        let sets = c as u64 + 1;
+        kb = kb.max(ways * parts * line * sets / 1024);
+    }
+    kb
+}
+
 fn cpuinfo() -> String {
+    use crate::arch::cpuid;
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     let n = crate::smp::ncpus();
     let flags = cpu_flags();
+    let (level, vb, vc, vd) = cpuid(0, 0);
+    let vendor: Vec<u8> = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect();
+    let vendor = String::from_utf8_lossy(&vendor).into_owned();
+    let (sig, misc, _, _) = cpuid(1, 0);
+    let base_family = (sig >> 8) & 0xf;
+    let family = base_family
+        + if base_family == 0xf {
+            (sig >> 20) & 0xff
+        } else {
+            0
+        };
+    let model = ((sig >> 4) & 0xf)
+        | if base_family >= 6 {
+            ((sig >> 16) & 0xf) << 4
+        } else {
+            0
+        };
+    let stepping = sig & 0xf;
+    let ext = cpuid(0x8000_0000, 0).0;
+    let name = if ext >= 0x8000_0004 {
+        let b: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
+            .flat_map(|l| {
+                let r = cpuid(l, 0);
+                [r.0, r.1, r.2, r.3]
+                    .into_iter()
+                    .flat_map(|x| x.to_le_bytes())
+            })
+            .take_while(|&c| c != 0)
+            .collect();
+        String::from_utf8_lossy(&b).trim().into()
+    } else {
+        String::from("unknown")
+    };
+    // IA32_BIOS_SIGN_ID: write 0, CPUID(1), the revision is the high half.
+    crate::arch::msr::wrmsr(0x8b, 0);
+    cpuid(1, 0);
+    let microcode = crate::arch::msr::rdmsr(0x8b) >> 32;
+    let clflush = ((misc >> 8) & 0xff) * 8;
+    let (phys, virt) = if ext >= 0x8000_0008 {
+        let a = cpuid(0x8000_0008, 0).0;
+        (a & 0xff, (a >> 8) & 0xff)
+    } else {
+        (36, 48)
+    };
+    // Power flags (CPUID 0x80000007 EDX), as Linux's x86_power_flags; bit 8
+    // (invariant TSC) prints nothing.
+    const POWER: [&str; 13] = [
+        "ts",
+        "fid",
+        "vid",
+        "ttp",
+        "tm",
+        "stc",
+        "100mhzsteps",
+        "hwpstate",
+        "",
+        "cpb",
+        "eff_freq_ro",
+        "proc_feedback",
+        "acc_power",
+    ];
+    let pm = if ext >= 0x8000_0007 {
+        cpuid(0x8000_0007, 0).3
+    } else {
+        0
+    };
+    let mut power = String::new();
+    for i in 0..32 {
+        if pm & (1 << i) != 0 {
+            match POWER.get(i) {
+                Some(&"") => {}
+                Some(f) => power += &format!(" {f}"),
+                None => power += &format!(" [{i}]"),
+            }
+        }
+    }
+    let cache = cache_kb();
+    let fpu = if flags.split(' ').any(|f| f == "fpu") {
+        "yes"
+    } else {
+        "no"
+    };
     let mut out = String::new();
     for c in 0..n {
         let apic = crate::smp::cpu(c)
             .apic_id
             .load(core::sync::atomic::Ordering::Relaxed);
         out += &format!(
-            "processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {mhz}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\nflags\t\t: {flags}\nbogomips\t: {}\n\n",
+            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
             mhz * 2
         );
     }
@@ -3612,6 +3715,159 @@ fn buddyinfo() -> String {
     out
 }
 
+/// /proc/pressure files (no irq: Linux's needs IRQ time accounting).
+const PSI: [&str; 3] = ["cpu", "memory", "io"];
+
+/// A /proc/pressure file: no stall is accounted, so every share reads 0;
+/// cpu's "some" total is the time runnable tasks waited for a CPU (us).
+fn pressure(which: &str) -> String {
+    let some = if which == "cpu" {
+        task::all_processes()
+            .iter()
+            .flat_map(|p| p.threads.lock().clone())
+            .map(|t| {
+                t.sched_stat
+                    .run_delay
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            })
+            .sum::<u64>()
+            / 1000
+    } else {
+        0
+    };
+    format!(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total={some}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    )
+}
+
+/// The online CPUs' counts of interrupt slot `slot`, each " %10u".
+fn irq_counts(slot: usize) -> String {
+    (0..crate::smp::ncpus())
+        .map(|c| {
+            let n = crate::smp::cpu(c).irqs[slot].load(core::sync::atomic::Ordering::Relaxed);
+            format!(" {n:>10}")
+        })
+        .collect()
+}
+
+/// /proc/interrupts as Linux's show_interrupts and x86's
+/// arch_show_interrupts: the legacy lines in use, then the APIC and
+/// exception counters.
+fn interrupts() -> String {
+    use crate::smp::{IRQ_LOC, IRQ_RES, IRQ_SPU, IRQ_TLB};
+    let n = crate::smp::ncpus();
+    let prec = 3;
+    let mut out = format!("{:prec$}", "", prec = prec + 8);
+    for c in 0..n {
+        out += &format!("CPU{c:<8}");
+    }
+    out += "\n";
+    for (irq, name) in [(0usize, "timer"), (1, "i8042"), (4, "ttyS0")] {
+        out += &format!(
+            "{irq:>prec$}:{}   XT-PIC {irq:>3}-edge      {name}\n",
+            irq_counts(irq)
+        );
+    }
+    let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
+    let rows: [(&str, Option<usize>, &str); 19] = [
+        ("NMI", None, "Non-maskable interrupts"),
+        ("LOC", Some(IRQ_LOC), "Local timer interrupts"),
+        ("SPU", Some(IRQ_SPU), "Spurious interrupts"),
+        ("PMI", None, "Performance monitoring interrupts"),
+        ("IWI", None, "IRQ work interrupts"),
+        ("RTR", None, "APIC ICR read retries"),
+        ("RES", Some(IRQ_RES), "Rescheduling interrupts"),
+        ("CAL", None, "Function call interrupts"),
+        ("TLB", Some(IRQ_TLB), "TLB shootdowns"),
+        ("TRM", None, "Thermal event interrupts"),
+        ("THR", None, "Threshold APIC interrupts"),
+        ("DFR", None, "Deferred Error APIC interrupts"),
+        ("MCE", None, "Machine check exceptions"),
+        ("MCP", None, "Machine check polls"),
+        ("HYP", None, "Hypervisor callback interrupts"),
+        ("PIN", None, "Posted-interrupt notification event"),
+        ("NPI", None, "Nested posted-interrupt event"),
+        ("PIW", None, "Posted-interrupt wakeup event"),
+        ("VPMI", None, "Perf Guest Mediated PMI"),
+    ];
+    // Descriptions start in one column whatever the name's width.
+    let col = prec + 1 + 11 * n + 2;
+    for (name, slot, text) in rows {
+        if name == "PIN" {
+            out += &format!("{:>prec$}: {:>10}\n{:>prec$}: {:>10}\n", "ERR", 0, "MIS", 0);
+        }
+        let mut line = format!("{name:>prec$}:");
+        line += &slot.map_or_else(|| zero.clone(), irq_counts);
+        while line.len() < col {
+            line.push(' ');
+        }
+        out += &format!("{line} {text}\n");
+    }
+    out
+}
+
+/// /proc/softirqs: Lynux runs no softirqs; TIMER counts the local timer
+/// ticks that would raise it.
+fn softirqs() -> String {
+    let n = crate::smp::ncpus();
+    let mut out = format!("{:20}", "");
+    for c in 0..n {
+        out += &format!("CPU{c:<8}");
+    }
+    out += "\n";
+    let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
+    for name in [
+        "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER",
+        "RCU",
+    ] {
+        let counts = if name == "TIMER" {
+            irq_counts(crate::smp::IRQ_LOC)
+        } else {
+            zero.clone()
+        };
+        out += &format!("{name:>12}:{counts}\n");
+    }
+    out
+}
+
+/// /proc/partitions as Linux's show_partition: disks and partitions with
+/// their size in KiB.
+fn partitions() -> String {
+    let mut out = String::from("major minor  #blocks  name\n\n");
+    for d in crate::blk::all() {
+        out += &format!(
+            "{:4}  {:7} {:10} {}\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.sectors / 2,
+            d.name
+        );
+    }
+    out
+}
+
+/// /proc/diskstats as Linux's diskstats_show: I/O counts and sectors; the
+/// times, merges, in-flight, discard and flush-time fields read 0.
+fn diskstats() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut out = String::new();
+    for d in crate::blk::all() {
+        let io: [u64; 5] = core::array::from_fn(|i| d.io[i].load(Relaxed));
+        out += &format!(
+            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 {} 0\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.name,
+            io[0],
+            io[1],
+            io[2],
+            io[3],
+            io[4]
+        );
+    }
+    out
+}
+
 pub fn root() -> Arc<dyn Node> {
     root_with(None)
 }
@@ -3619,7 +3875,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 20] = [
+    const STATIC: [&str; 25] = [
         "self",
         "thread-self",
         "version",
@@ -3639,6 +3895,11 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "sysvipc",
         "swaps",
         "modules",
+        "interrupts",
+        "softirqs",
+        "pressure",
+        "partitions",
+        "diskstats",
         "buddyinfo",
     ];
     Arc::new(Dir {
@@ -3657,7 +3918,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -3778,6 +4039,24 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 }),
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
+                "interrupts" => genf(ino, || interrupts().into_bytes()),
+                "softirqs" => genf(ino, || softirqs().into_bytes()),
+                "pressure" => Arc::new(Dir {
+                    order: DirOrder::List,
+                    ino,
+                    mode: 0o555,
+                    owner: None,
+                    count_subdirs: false,
+                    self_access: false,
+                    parent: None,
+                    list: Box::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
+                    get: Box::new(|n| {
+                        let i = PSI.iter().position(|x| *x == n).ok_or(ENOENT)?;
+                        Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
+                    }),
+                }),
+                "partitions" => genf(ino, || partitions().into_bytes()),
+                "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
                 "net" => Arc::new(Link {
                     ino,
@@ -4194,7 +4473,7 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
     ("kernel/version", 0o444, "#1 SMP Lynux"),
     ("kernel/warn_limit", 0o644, "0"),
     ("kernel/watchdog", 0o644, "1"),
-    ("kernel/watchdog_cpumask", 0o644, "0"),
+    ("kernel/watchdog_cpumask", 0o644, "@cpus"),
     ("kernel/watchdog_thresh", 0o644, "10"),
     ("kernel/keys/gc_delay", 0o644, "300"),
     ("kernel/keys/maxbytes", 0o644, "20000"),
@@ -4255,6 +4534,8 @@ fn sysctl_default(def: &str) -> String {
         "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
         "@ns-max" => format!("{}", task::threads_max() / 2),
         "@ns_last_pid" => format!("{}", task::last_tid()),
+        // Every possible CPU, as Linux watchdog_cpumask defaults.
+        "@cpus" => crate::smp::cpu_list(),
         d => d.to_string(),
     }
 }

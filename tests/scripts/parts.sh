@@ -43,4 +43,13 @@ umount /mnt/b
 printf 'label: dos\n,,L\n' | sfdisk -q /dev/vdb 2>/tmp/sfdisk.err || fail "sfdisk 2: $(cat /tmp/sfdisk.err)"
 [ -b /dev/vdb1 ] && [ ! -e /dev/vdb5 ] && [ ! -e /sys/class/block/vdb5 ] || fail "after reread: $(ls /dev/vdb*)"
 echo "mbr ok"
+# /proc/partitions and /proc/diskstats (Linux's layouts); vdb1 was read.
+[ "$(head -1 /proc/partitions)" = "major minor  #blocks  name" ] && [ -z "$(sed -n 2p /proc/partitions)" ] || fail "partitions header: $(head -2 /proc/partitions)"
+grep -qE '^ 25[34]        0     131072 vda$' /proc/partitions || fail "partitions: $(cat /proc/partitions)"
+grep -qE '^ 25[34]       17 +[0-9]+ vdb1$' /proc/partitions || fail "partitions vdb1: $(cat /proc/partitions)"
+[ "$(awk '{print NF}' /proc/diskstats | sort -u)" = 20 ] || fail "diskstats: $(cat /proc/diskstats)"
+dd if=/dev/vdb1 of=/dev/null bs=4k count=8 iflag=direct 2>/dev/null
+awk '$3 == "vdb1" && $4 > 0 && $6 >= 64 {f=1} END {exit !f}' /proc/diskstats || fail "diskstats vdb1: $(grep vdb1 /proc/diskstats)"
+awk '$3 == "vda" && $8 > 0 {f=1} END {exit !f}' /proc/diskstats || fail "diskstats vda writes: $(grep vda /proc/diskstats)"
+echo "stats ok"
 echo "TEST PASS parts"

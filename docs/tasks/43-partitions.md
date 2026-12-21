@@ -13,3 +13,7 @@
 Tests: `parts` (GPT from the host; MBR with logical partitions made by
 sfdisk in the guest; mkfs, mount, lsblk, blkid, reread), `partroot` (root
 on a GPT partition).
+- [x] /proc/partitions and /proc/diskstats in Linux's layouts; per-disk
+  I/O counts (reads, writes, sectors, flushes; a partition's I/O counts on
+  its disk too). Times, merges and discards read 0.
+- [ ] /sys/block/*/stat from the same counters (still zeros).
