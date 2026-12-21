@@ -7,7 +7,7 @@ rc() { "$@" 2>&1; echo "rc=$?"; }
 mkdir -p /rf
 echo "ABI listed $(grep -c '^nodev	ramfs$' /proc/filesystems)"
 mount -t ramfs none /rf
-echo "ABI default $(stat -c '%a %u %g' /rf) $(findmnt -no FSTYPE,OPTIONS /rf)"
+echo "ABI default $(stat -c "%a %u %g" /rf) $(findmnt -no FSTYPE,OPTIONS /rf | tr -s " ")"
 echo "ABI statf $(stat -fc '%T %t %s %S %b %f %a %c %d %l' /rf)"
 echo "ABI df $(df --output=fstype,size,used,avail /rf | tail -1 | tr -s ' ')"
 dd if=/dev/zero of=/rf/f bs=64k count=16 2>/dev/null
