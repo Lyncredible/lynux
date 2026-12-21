@@ -179,7 +179,11 @@ static void t_sigbus(void) {
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_segsz == P);
     char *a = shmat(id, NULL, 0);
     CHECK(a != (void *)-1 && ((uintptr_t)a & (HP - 1)) == 0 && touch(a) == BUS_ADRERR);
-    CHECK(shmdt(a) == 0 && shmctl(id, IPC_RMID, NULL) == 0);
+    CHECK(maps_has(a, "/SYSV00000000 (deleted)"));
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_segsz == P && ds.shm_nattch == 1);
+    CHECK(shmdt(a) == 0 && !maps_has(a, "SYSV")); // the whole attachment goes
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     // A file page wholly past the end of the file is SIGBUS, shared or
     // private; the page holding the end is not. The kernel reading it gets
     // EFAULT.

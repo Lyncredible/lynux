@@ -429,7 +429,14 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
                 0
             };
             let node: Arc<dyn Node> = crate::fs::tmpfs::TmpNode::new_anon_file();
-            node.truncate(size)?;
+            // A huge segment's file is whole huge pages (newseg passes
+            // hugetlb_file_setup the rounded size), so shmdt unmaps all of
+            // an attachment; IPC_STAT still shows the size asked for.
+            node.truncate(if huge != 0 {
+                (size + huge - 1) & !(huge - 1)
+            } else {
+                size
+            })?;
             Ok(Shm {
                 perm: Perm::new(key, flg),
                 size,
