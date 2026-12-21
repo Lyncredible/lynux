@@ -334,6 +334,9 @@ int main(void) {
     pid_t c = fork();
     if (c == 0)
         _exit(0);
+    // Wait until it is a zombie: its pid is still found.
+    siginfo_t zi;
+    waitid(P_PID, c, &zi, WEXITED | WNOWAIT);
     show("setown child", fcntl(p[0], F_SETOWN, c) == 0 ? 0 : -1);
     waitpid(c, NULL, 0);
     own("getown reaped child", p[0]);

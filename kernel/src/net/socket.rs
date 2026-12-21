@@ -636,6 +636,8 @@ struct St {
 }
 
 pub struct InetSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
     /// not known).
@@ -772,6 +774,7 @@ impl InetSocket {
             0
         };
         let s = Arc::new(InetSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             rx_stamp: Default::default(),
             stream,
@@ -1406,26 +1409,22 @@ impl InetSocket {
                     // Connected: datagrams from other peers are dropped (for peeks too).
                     if let Ok((_, m)) = u.peek() {
                         if remote.is_some_and(|r| r != m.endpoint) {
-                            discard(self.ns.id, u, to.port);
+                            discard(u);
                             continue;
                         }
                     }
                     let r = if flags & MSG_PEEK != 0 {
-                        u.peek().map(|(d, m)| (d, m.endpoint, m.local_address))
+                        u.peek()
+                            .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     } else {
-                        u.recv().map(|(d, m)| (d, m.endpoint, m.local_address))
+                        u.recv()
+                            .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     };
-                    let hops = r.as_ref().ok().and_then(|(d, from, dst)| {
-                        super::rxmeta::take(
-                            self.ns.id,
-                            *dst,
-                            to.port,
-                            from.addr,
-                            from.port,
-                            d,
-                            flags & MSG_PEEK != 0,
-                        )
-                    });
+                    let hops = r
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| super::rxmeta::take(r.3, flags & MSG_PEEK != 0));
+                    let r = r.map(|(d, from, dst, _)| (d, from, dst));
                     let r = match r {
                         // The filter sees the UDP header and payload.
                         Ok((d, from, dst)) if self.filter.active() => {
@@ -1441,7 +1440,7 @@ impl InetSocket {
                             match self.filter.accept(&p, 8) {
                                 None => {
                                     if flags & MSG_PEEK != 0 {
-                                        discard(self.ns.id, u, to.port);
+                                        discard(u);
                                     }
                                     continue;
                                 }
@@ -2234,9 +2233,8 @@ impl Drop for InetSocket {
                 } else {
                     // Unread datagrams go, and their header notes with them.
                     let u = s.sockets.get_mut::<udp::Socket>(h);
-                    let port = u.endpoint().port;
                     while u.can_recv() {
-                        discard(self.ns.id, u, port);
+                        discard(u);
                     }
                     s.sockets.remove(h);
                 }
@@ -2246,19 +2244,10 @@ impl Drop for InetSocket {
     }
 }
 
-/// Drop the next datagram queued on `u` (bound to `port`), with its
-/// header note.
-fn discard(ns: u64, u: &mut udp::Socket, port: u16) {
-    if let Ok((d, m)) = u.recv() {
-        super::rxmeta::take(
-            ns,
-            m.local_address,
-            port,
-            m.endpoint.addr,
-            m.endpoint.port,
-            d,
-            false,
-        );
+/// Drop the next datagram queued on `u`, with its header note.
+fn discard(u: &mut udp::Socket) {
+    if let Ok((_, m)) = u.recv() {
+        super::rxmeta::take(m.meta.id, false);
     }
 }
 

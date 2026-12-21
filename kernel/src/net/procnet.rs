@@ -186,6 +186,20 @@ fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
 }
 
 /// sockstat: sockets of the namespace; TCP "alloc" counts every TCP socket.
+/// Live sockets in every namespace for /proc/slabinfo: TCP, TCPv6, UDP,
+/// UDPv6 and all sockets (sock_inode_cache).
+pub fn slab_socks() -> [usize; 5] {
+    let mut n = [0; 5];
+    for ns in super::ALL.lock().iter() {
+        for s in ns.inet.lock().iter().filter_map(|w| w.upgrade()) {
+            let (stream, v6) = s.kind();
+            n[(!stream as usize) * 2 + v6 as usize] += 1;
+        }
+    }
+    n[4] = super::SOCKETS.load(core::sync::atomic::Ordering::Relaxed);
+    n
+}
+
 pub fn sockstat(ns: &NetNs) -> String {
     let inet = ns
         .inet
@@ -395,6 +409,111 @@ pub fn route(ns: &NetNs) -> String {
             u32::from_le_bytes(mask.to_be_bytes()),
         );
         pad(&mut out, 127);
+    }
+    out
+}
+
+/// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
+/// newest first. No reports are sent, so timers and reporter stay 0.
+fn igmp(ns: &NetNs) -> String {
+    let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    for l in ns.links.lock().iter() {
+        let groups = super::mcast::host_groups(ns.id, l.index, l.up);
+        let _ = writeln!(
+            out,
+            "{}\t{:<10}: {:>5} {:>7}",
+            l.index,
+            l.name,
+            groups.len(),
+            "V3"
+        );
+        for (g, users) in groups {
+            let _ = writeln!(
+                out,
+                "\t\t\t\t{:08X} {users:>5} 0:00000000\t\t0",
+                u32::from_le_bytes(g.octets())
+            );
+        }
+    }
+    out
+}
+
+/// An interface's IPv6 groups, newest first, with users and Linux's flags:
+/// the solicited-node group of each address (not on lo), all-nodes
+/// ff02::1 and interface-local all-nodes ff01::1.
+fn v6_groups(l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
+    let mut g: Vec<(Ipv6Addr, u32, u32)> = Vec::new();
+    if l.flags & super::IFF_LOOPBACK == 0 {
+        for c in l.addrs.iter().rev() {
+            let IpCidr::Ipv6(c6) = c else { continue };
+            let o = c6.address().octets();
+            let sol = Ipv6Addr::new(
+                0xff02,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0xff00 | o[13] as u16,
+                u16::from_be_bytes([o[14], o[15]]),
+            );
+            match g.iter_mut().find(|e| e.0 == sol) {
+                Some(e) => e.1 += 1,
+                None => g.push((sol, 1, 4)),
+            }
+        }
+    }
+    g.push((Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 1, 0xc));
+    g.push((Ipv6Addr::new(0xff01, 0, 0, 0, 0, 0, 0, 1), 1, 0x8));
+    g
+}
+
+/// igmp6 as Linux's igmp6_mc_seq_show.
+fn igmp6(ns: &NetNs) -> String {
+    let mut out = String::new();
+    for l in ns.links.lock().iter() {
+        for (a, users, flags) in v6_groups(l) {
+            let h: String = a.octets().iter().map(|b| format!("{:02x}", b)).collect();
+            let _ = writeln!(
+                out,
+                "{:<4} {:<15} {h} {users:>5} {flags:08X} 0",
+                l.index, l.name
+            );
+        }
+    }
+    out
+}
+
+/// dev_mcast as Linux's dev_mc_seq_show: the link-layer multicast
+/// addresses of each Ethernet interface (none on lo).
+fn dev_mcast(ns: &NetNs) -> String {
+    let mut out = String::new();
+    for l in ns.links.lock().iter() {
+        if l.flags & super::IFF_LOOPBACK != 0 {
+            continue;
+        }
+        let mut macs: Vec<[u8; 6]> = alloc::vec![[0x33, 0x33, 0, 0, 0, 1]];
+        let v4 = super::mcast::host_groups(ns.id, l.index, l.up);
+        let mut add = |m: [u8; 6]| {
+            if !macs.contains(&m) {
+                macs.push(m);
+            }
+        };
+        for (g, _) in v4.iter().rev() {
+            let o = g.octets();
+            add([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]);
+        }
+        for (a, _, flags) in v6_groups(l).iter().rev() {
+            // ff01::1 is not loaded into the device.
+            if flags & 4 != 0 {
+                let o = a.octets();
+                add([0x33, 0x33, o[12], o[13], o[14], o[15]]);
+            }
+        }
+        for m in macs {
+            let h: String = m.iter().map(|b| format!("{:02x}", b)).collect();
+            let _ = writeln!(out, "{:<4} {:<15} {:<5} {:<5} {h}", l.index, l.name, 1, 0);
+        }
     }
     out
 }
@@ -802,6 +921,128 @@ const ICMP_HDR: &str = "  sl  local_address rem_address   st tx_queue rx_queue t
 const V6_HDR: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
 const RT_CACHE_HDR: &str = "Iface\tDestination\tGateway \tFlags\t\tRefCnt\tUse\tMetric\tSource\t\tMTU\tWindow\tIRTT\tTOS\tHHRef\tHHUptod\tSpecDst                          \n";
 
+const PROTO_HDR: &str = "protocol  size sockets  memory press maxhdr  slab module     cl co di ac io in de sh ss gs se re bi br ha uh gp em\n";
+/// Linux 7.0's protocols rows for the socket kinds Lynux has, in its order:
+/// name, object size, and the columns after the socket count.
+const PROTOS: [(&str, u32, &str); 12] = [
+    (
+        "PACKET",
+        1664,
+        "      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "PINGv6",
+        1408,
+        "      -1   NI       0   yes  kernel      y  y  y  n  n  y  n  n  y  y  y  y  y  y  n  y  y  n",
+    ),
+    (
+        "RAWv6",
+        1408,
+        "      -1   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  y  y  y  y  n  n",
+    ),
+    (
+        "UDPv6",
+        1472,
+        "       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n",
+    ),
+    (
+        "TCPv6",
+        2560,
+        "       0   no     320   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y",
+    ),
+    (
+        "UNIX-STREAM",
+        1152,
+        "      -1   NI       0   yes  kernel      y  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "UNIX",
+        1152,
+        "      -1   NI       0   yes  kernel      y  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "PING",
+        1056,
+        "      -1   NI       0   yes  kernel      y  y  y  n  n  y  n  n  y  y  y  y  y  y  n  y  y  n",
+    ),
+    (
+        "RAW",
+        1216,
+        "      -1   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  y  y  y  y  n  n",
+    ),
+    (
+        "UDP",
+        1344,
+        "       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n",
+    ),
+    (
+        "TCP",
+        2432,
+        "       0   no     320   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y",
+    ),
+    (
+        "NETLINK",
+        1120,
+        "      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+];
+
+/// protocols: each row's socket count is the namespace's in-use count, as
+/// Linux's sock_prot_inuse_get (0 for packet, ping and raw sockets).
+fn protocols(ns: &NetNs) -> String {
+    let mut out = String::from(PROTO_HDR);
+    for (name, size, rest) in PROTOS {
+        let n = match name {
+            "TCP" => inuse(ns, true, false).0,
+            "TCPv6" => inuse(ns, true, true).0,
+            "UDP" => inuse(ns, false, false).0,
+            "UDPv6" => inuse(ns, false, true).0,
+            "UNIX-STREAM" => super::unix::count_type(ns.id, true),
+            "UNIX" => super::unix::count_type(ns.id, false),
+            "NETLINK" => netlink::count(ns.id),
+            _ => 0,
+        };
+        out += &format!("{name:<9} {size:>4} {n:>6}{rest}\n");
+    }
+    out
+}
+
+/// xfrm_stat: "%-24s\t%lu" per counter (no IPsec here).
+const XFRM: [&str; 32] = [
+    "XfrmInError",
+    "XfrmInBufferError",
+    "XfrmInHdrError",
+    "XfrmInNoStates",
+    "XfrmInStateProtoError",
+    "XfrmInStateModeError",
+    "XfrmInStateSeqError",
+    "XfrmInStateExpired",
+    "XfrmInStateMismatch",
+    "XfrmInStateInvalid",
+    "XfrmInTmplMismatch",
+    "XfrmInNoPols",
+    "XfrmInPolBlock",
+    "XfrmInPolError",
+    "XfrmOutError",
+    "XfrmOutBundleGenError",
+    "XfrmOutBundleCheckError",
+    "XfrmOutNoStates",
+    "XfrmOutStateProtoError",
+    "XfrmOutStateModeError",
+    "XfrmOutStateSeqError",
+    "XfrmOutStateExpired",
+    "XfrmOutPolBlock",
+    "XfrmOutPolDead",
+    "XfrmOutPolError",
+    "XfrmFwdHdrError",
+    "XfrmOutStateInvalid",
+    "XfrmAcquireError",
+    "XfrmOutStateDirError",
+    "XfrmInStateDirError",
+    "XfrmInIptfsError",
+    "XfrmOutNoQueueSpace",
+];
+
 pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     Some(match name {
         "tcp" => inet(ns, true, false),
@@ -830,11 +1071,29 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "icmp" => ICMP_HDR.into(),
         "udplite6" | "icmp6" => V6_HDR.into(),
         "rt_cache" => RT_CACHE_HDR.into(),
+        "protocols" => protocols(ns),
+        "igmp" => igmp(ns),
+        "igmp6" => igmp6(ns),
+        "dev_mcast" => dev_mcast(ns),
+        "xfrm_stat" => XFRM.iter().map(|k| format!("{k:<24}\t0\n")).collect(),
+        // 256 realms of struct ip_rt_acct (four u32s), all zero.
+        "rt_acct" => "\0".repeat(4096),
+        // No IPv6 anycast addresses.
+        "anycast6" => String::new(),
+        "connector" => "Name            ID\n".into(),
+        "ip6_flowlabel" => "Label S Owner  Users  Linger Expires  Dst                              Opt\n".into(),
+        "ip6_mr_cache" => "Group                            Origin                           Iif      Pkts  Bytes     Wrong  Oifs\n".into(),
+        "ip6_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags\n".into(),
+        "ip_mr_cache" => "Group    Origin   Iif     Pkts    Bytes    Wrong Oifs\n".into(),
+        "ip_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags Local    Remote\n".into(),
+        "mcfilter" => "Idx Device        MCA        SRC    INC    EXC\n".into(),
+        "mcfilter6" => "Idx Device                Multicast Address                   Source Address    INC    EXC\n".into(),
+        "wireless" => "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n".into(),
         _ => return None,
     })
 }
 
-pub const FILES: [&str; 26] = [
+pub const FILES: [&str; 42] = [
     "tcp",
     "tcp6",
     "udp",
@@ -861,4 +1120,20 @@ pub const FILES: [&str; 26] = [
     "icmp",
     "icmp6",
     "rt_cache",
+    "protocols",
+    "xfrm_stat",
+    "rt_acct",
+    "anycast6",
+    "connector",
+    "ip6_flowlabel",
+    "ip6_mr_cache",
+    "ip6_mr_vif",
+    "ip_mr_cache",
+    "ip_mr_vif",
+    "mcfilter",
+    "mcfilter6",
+    "wireless",
+    "igmp",
+    "igmp6",
+    "dev_mcast",
 ];

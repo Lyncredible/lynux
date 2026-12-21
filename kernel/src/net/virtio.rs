@@ -422,12 +422,18 @@ impl VirtioNet {
     }
 }
 
-pub struct RxToken(Vec<u8>);
+/// A received frame and its packet id (rxmeta's note).
+pub struct RxToken(Vec<u8>, u32);
 pub struct TxToken<'a>(&'a mut TxQueue);
 
 impl phy::RxToken for RxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.0)
+    }
+    fn meta(&self) -> phy::PacketMeta {
+        let mut m = phy::PacketMeta::default();
+        m.id = self.1;
+        m
     }
 }
 
@@ -874,11 +880,11 @@ impl phy::Device for VirtioNet {
                 if super::mcast::intercept(self.tx.ns_id, &f, if looped { 1 } else { 2 }) {
                     continue;
                 }
-                super::rxmeta::record(self.tx.ns_id, &f);
+                let id = super::rxmeta::record(&f);
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
-                return Some((RxToken(f), TxToken(&mut self.tx)));
+                return Some((RxToken(f, id), TxToken(&mut self.tx)));
             }
         }
     }

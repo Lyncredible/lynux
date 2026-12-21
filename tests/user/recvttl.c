@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static int peek; // MSG_PEEK for show
@@ -121,6 +122,28 @@ int main(void) {
     setsockopt(t, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
     sendto(t, "again", 5, 0, (struct sockaddr *)&pa, sizeof pa);
     show("rebound", rc, 256);
+    close(rc);
+
+    // Sent with TTL 10 to a port nobody has bound (dropped), then bound and
+    // the same bytes sent from the same port with TTL 20: 20.
+    rc = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rc, (struct sockaddr *)&pa, sizeof pa);
+    struct sockaddr_in free_a;
+    al = sizeof free_a;
+    getsockname(rc, (struct sockaddr *)&free_a, &al);
+    close(rc);
+    ttl = 10;
+    setsockopt(t, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    sendto(t, "drop", 4, 0, (struct sockaddr *)&pa, sizeof pa);
+    struct timespec ds = {0, 100000000};
+    nanosleep(&ds, NULL);
+    rc = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rc, (struct sockaddr *)&pa, sizeof pa);
+    setsockopt(rc, IPPROTO_IP, IP_RECVTTL, &on, sizeof on);
+    ttl = 20;
+    setsockopt(t, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    sendto(t, "drop", 4, 0, (struct sockaddr *)&pa, sizeof pa);
+    show("after drop", rc, 256);
     close(rc);
 
     // Two members of a group, sent to with IP_MULTICAST_TTL 5 over lo:
