@@ -64,8 +64,13 @@ machine, time or pids are left out).
   Linux 7.0, the PCI hole's start masked: q35 and pc differ).
 - [ ] Adding or removing MTRRs through /proc/mtrr (valid writes fail with
   EINVAL).
-- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug,
-  kallsyms, kcore, kpage*, scsi, timer_list, vmallocinfo).
+- [x] scsi as Linux's with no SCSI host: scsi, device_info (Linux 7.0's
+  quirk table) and sg's settings, which writes change (test `procscsi`
+  as Linux 7.0, devices aside: the reference VM has a CD-ROM).
+- [ ] The rest of /proc's top level (bus, dynamic_debug, kallsyms, kcore,
+  kpage*, timer_list, vmallocinfo). crypto lists Linux's built-in
+  algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
+  reference kernel lacks too).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
