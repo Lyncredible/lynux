@@ -11,6 +11,8 @@ machine, time or pids are left out).
   net/tcp, net/unix.
 - [x] meminfo and vmstat: every key of Linux 7.0, in order and layout.
 - [ ] cpuinfo keys; filesystems.
-- [ ] interrupts, softirqs, buddyinfo, zoneinfo, pressure/*, slabinfo,
-  diskstats and partitions.
+- [x] buddyinfo: each zone's free runs split into aligned blocks of
+  order 0-10, as a buddy allocator would hold them.
+- [ ] interrupts, softirqs, zoneinfo, pressure/*, slabinfo, diskstats and
+  partitions.
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.

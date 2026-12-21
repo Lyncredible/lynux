@@ -18,6 +18,7 @@ echo "ABI cols loadavg $(awk '{print NF}' /proc/loadavg) $(cut -d' ' -f4 /proc/l
 echo "ABI cols uptime $(awk '{print NF}' /proc/uptime)"
 echo "ABI cols swaps $(head -1 /proc/swaps | tr -s ' \t' ' ')"
 echo "ABI head modules $(wc -l < /proc/modules 2>/dev/null || echo missing)"
+echo "ABI buddyinfo $(awk '{print $4, NF}' /proc/buddyinfo | one) $(awk '{print $1, $2, $3, length($0)}' /proc/buddyinfo | sort -u | one)"
 echo "ABI keys sysvipc $(head -1 /proc/sysvipc/shm | tr -s ' ' | sed 's/^ //')"
 echo "ABI keys net-dev $(head -2 /proc/net/dev | tail -1 | tr -s ' ')"
 echo "ABI keys net-snmp $(awk '{print $1}' /proc/net/snmp | uniq | one)"
