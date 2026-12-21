@@ -76,6 +76,10 @@ pub fn do_exit_thread() -> ! {
         }
     }
     drop(files);
+    // Its filters' users drop (a seccomp listener sees POLLHUP when none
+    // are left).
+    let filter = t.inner.lock().seccomp.filter.take();
+    drop(filter);
     let (last, heir) = {
         let mut th = p.threads.lock();
         th.retain(|x| x.tid != t.tid);

@@ -802,6 +802,128 @@ const ICMP_HDR: &str = "  sl  local_address rem_address   st tx_queue rx_queue t
 const V6_HDR: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
 const RT_CACHE_HDR: &str = "Iface\tDestination\tGateway \tFlags\t\tRefCnt\tUse\tMetric\tSource\t\tMTU\tWindow\tIRTT\tTOS\tHHRef\tHHUptod\tSpecDst                          \n";
 
+const PROTO_HDR: &str = "protocol  size sockets  memory press maxhdr  slab module     cl co di ac io in de sh ss gs se re bi br ha uh gp em\n";
+/// Linux 7.0's protocols rows for the socket kinds Lynux has, in its order:
+/// name, object size, and the columns after the socket count.
+const PROTOS: [(&str, u32, &str); 12] = [
+    (
+        "PACKET",
+        1664,
+        "      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "PINGv6",
+        1408,
+        "      -1   NI       0   yes  kernel      y  y  y  n  n  y  n  n  y  y  y  y  y  y  n  y  y  n",
+    ),
+    (
+        "RAWv6",
+        1408,
+        "      -1   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  y  y  y  y  n  n",
+    ),
+    (
+        "UDPv6",
+        1472,
+        "       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n",
+    ),
+    (
+        "TCPv6",
+        2560,
+        "       0   no     320   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y",
+    ),
+    (
+        "UNIX-STREAM",
+        1152,
+        "      -1   NI       0   yes  kernel      y  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "UNIX",
+        1152,
+        "      -1   NI       0   yes  kernel      y  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+    (
+        "PING",
+        1056,
+        "      -1   NI       0   yes  kernel      y  y  y  n  n  y  n  n  y  y  y  y  y  y  n  y  y  n",
+    ),
+    (
+        "RAW",
+        1216,
+        "      -1   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  y  y  y  y  n  n",
+    ),
+    (
+        "UDP",
+        1344,
+        "       0   NI       0   yes  kernel      y  y  y  n  y  y  y  n  y  y  y  y  n  n  y  y  y  n",
+    ),
+    (
+        "TCP",
+        2432,
+        "       0   no     320   yes  kernel      y  y  y  y  y  y  y  y  y  y  y  y  n  y  y  y  y  y",
+    ),
+    (
+        "NETLINK",
+        1120,
+        "      -1   NI       0   no   kernel      n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n  n",
+    ),
+];
+
+/// protocols: each row's socket count is the namespace's in-use count, as
+/// Linux's sock_prot_inuse_get (0 for packet, ping and raw sockets).
+fn protocols(ns: &NetNs) -> String {
+    let mut out = String::from(PROTO_HDR);
+    for (name, size, rest) in PROTOS {
+        let n = match name {
+            "TCP" => inuse(ns, true, false).0,
+            "TCPv6" => inuse(ns, true, true).0,
+            "UDP" => inuse(ns, false, false).0,
+            "UDPv6" => inuse(ns, false, true).0,
+            "UNIX-STREAM" => super::unix::count_type(ns.id, true),
+            "UNIX" => super::unix::count_type(ns.id, false),
+            "NETLINK" => netlink::count(ns.id),
+            _ => 0,
+        };
+        out += &format!("{name:<9} {size:>4} {n:>6}{rest}\n");
+    }
+    out
+}
+
+/// xfrm_stat: "%-24s\t%lu" per counter (no IPsec here).
+const XFRM: [&str; 32] = [
+    "XfrmInError",
+    "XfrmInBufferError",
+    "XfrmInHdrError",
+    "XfrmInNoStates",
+    "XfrmInStateProtoError",
+    "XfrmInStateModeError",
+    "XfrmInStateSeqError",
+    "XfrmInStateExpired",
+    "XfrmInStateMismatch",
+    "XfrmInStateInvalid",
+    "XfrmInTmplMismatch",
+    "XfrmInNoPols",
+    "XfrmInPolBlock",
+    "XfrmInPolError",
+    "XfrmOutError",
+    "XfrmOutBundleGenError",
+    "XfrmOutBundleCheckError",
+    "XfrmOutNoStates",
+    "XfrmOutStateProtoError",
+    "XfrmOutStateModeError",
+    "XfrmOutStateSeqError",
+    "XfrmOutStateExpired",
+    "XfrmOutPolBlock",
+    "XfrmOutPolDead",
+    "XfrmOutPolError",
+    "XfrmFwdHdrError",
+    "XfrmOutStateInvalid",
+    "XfrmAcquireError",
+    "XfrmOutStateDirError",
+    "XfrmInStateDirError",
+    "XfrmInIptfsError",
+    "XfrmOutNoQueueSpace",
+];
+
 pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     Some(match name {
         "tcp" => inet(ns, true, false),
@@ -830,11 +952,26 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "icmp" => ICMP_HDR.into(),
         "udplite6" | "icmp6" => V6_HDR.into(),
         "rt_cache" => RT_CACHE_HDR.into(),
+        "protocols" => protocols(ns),
+        "xfrm_stat" => XFRM.iter().map(|k| format!("{k:<24}\t0\n")).collect(),
+        // 256 realms of struct ip_rt_acct (four u32s), all zero.
+        "rt_acct" => "\0".repeat(4096),
+        // No IPv6 anycast addresses.
+        "anycast6" => String::new(),
+        "connector" => "Name            ID\n".into(),
+        "ip6_flowlabel" => "Label S Owner  Users  Linger Expires  Dst                              Opt\n".into(),
+        "ip6_mr_cache" => "Group                            Origin                           Iif      Pkts  Bytes     Wrong  Oifs\n".into(),
+        "ip6_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags\n".into(),
+        "ip_mr_cache" => "Group    Origin   Iif     Pkts    Bytes    Wrong Oifs\n".into(),
+        "ip_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags Local    Remote\n".into(),
+        "mcfilter" => "Idx Device        MCA        SRC    INC    EXC\n".into(),
+        "mcfilter6" => "Idx Device                Multicast Address                   Source Address    INC    EXC\n".into(),
+        "wireless" => "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n".into(),
         _ => return None,
     })
 }
 
-pub const FILES: [&str; 26] = [
+pub const FILES: [&str; 39] = [
     "tcp",
     "tcp6",
     "udp",
@@ -861,4 +998,17 @@ pub const FILES: [&str; 26] = [
     "icmp",
     "icmp6",
     "rt_cache",
+    "protocols",
+    "xfrm_stat",
+    "rt_acct",
+    "anycast6",
+    "connector",
+    "ip6_flowlabel",
+    "ip6_mr_cache",
+    "ip6_mr_vif",
+    "ip_mr_cache",
+    "ip_mr_vif",
+    "mcfilter",
+    "mcfilter6",
+    "wireless",
 ];
