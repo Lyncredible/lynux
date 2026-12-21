@@ -19,6 +19,8 @@ machine, time or pids are left out).
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
-- [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
+- [x] PSI triggers: /proc/pressure files are 0666 and take one trigger
+  per open file, parsed and checked as Linux (test `psitrig`, output as
+  Linux 7.0's). Stall averages stay 0, so triggers never fire.
 - [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
