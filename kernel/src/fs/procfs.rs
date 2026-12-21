@@ -3744,6 +3744,127 @@ fn pressure(which: &str) -> String {
     )
 }
 
+/// A /proc/pressure file: readable, and takes one trigger per open file
+/// (Linux psi_write).
+struct PsiFile {
+    ino: u64,
+    which: &'static str,
+}
+
+/// An open /proc/pressure file.
+struct PsiOpen {
+    src: Arc<PsiFile>,
+    /// CAP_SYS_RESOURCE when opened (Linux checks the file's credentials).
+    privileged: bool,
+    trigger: crate::sync::SpinLock<Option<(u32, u32)>>,
+    data: crate::sync::SpinLock<Vec<u8>>,
+}
+
+impl Node for PsiFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o666, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(Arc::new(PsiOpen {
+            data: crate::sync::SpinLock::new(pressure(self.which).into_bytes()),
+            src: self,
+            privileged: crate::task::cred::capable(24),
+            trigger: crate::sync::SpinLock::new(None),
+        }))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(pressure(self.which).as_bytes(), off, buf))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// Kernel vsscanf's %u: skips white space, then needs a digit (no sign).
+fn scan_uint(s: &[u8], i: &mut usize) -> Option<u32> {
+    while s
+        .get(*i)
+        .is_some_and(|c| c.is_ascii_whitespace() || *c == 0x0b)
+    {
+        *i += 1;
+    }
+    let start = *i;
+    let mut v: u64 = 0;
+    while let Some(c) = s.get(*i).filter(|c| c.is_ascii_digit()) {
+        v = v.wrapping_mul(10).wrapping_add((c - b'0') as u64);
+        *i += 1;
+    }
+    (*i > start).then_some(v as u32)
+}
+
+/// Linux psi_trigger_create's parse and checks of "some|full THRESHOLD
+/// WINDOW" (microseconds).
+fn psi_trigger(buf: &[u8], privileged: bool) -> KResult<(u32, u32)> {
+    let s = &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())];
+    if !s.starts_with(b"some") && !s.starts_with(b"full") {
+        return Err(EINVAL);
+    }
+    let mut i = 4;
+    let threshold = scan_uint(s, &mut i).ok_or(EINVAL)?;
+    let window = scan_uint(s, &mut i).ok_or(EINVAL)?;
+    if window == 0 || window > 10_000_000 {
+        return Err(EINVAL);
+    }
+    // Unprivileged triggers need a window of whole 2s periods.
+    if !privileged && window % 2_000_000 != 0 {
+        return Err(EINVAL);
+    }
+    if threshold == 0 || threshold > window {
+        return Err(EINVAL);
+    }
+    Ok((threshold, window))
+}
+
+impl Node for PsiOpen {
+    fn stat(&self) -> Stat {
+        self.src.stat()
+    }
+    /// Reopening (/proc/self/fd/N) is a fresh open with its own trigger.
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.src.clone().open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if off == 0 {
+            *self.data.lock() = pressure(self.src.which).into_bytes();
+        }
+        Ok(copy_out(&self.data.lock(), off, buf))
+    }
+    /// Linux psi_write: at most 32 bytes, the last replaced by NUL; one
+    /// trigger per open file.
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Err(EINVAL);
+        }
+        let mut b = [0u8; 32];
+        let n = buf.len().min(32);
+        b[..n - 1].copy_from_slice(&buf[..n - 1]);
+        let mut t = self.trigger.lock();
+        if t.is_some() {
+            return Err(EBUSY);
+        }
+        *t = Some(psi_trigger(&b[..n], self.privileged)?);
+        Ok(buf.len())
+    }
+    /// Linux psi_trigger_poll: an error without a trigger. Lynux's stall
+    /// averages stay 0, so a trigger never fires.
+    fn poll(&self) -> u16 {
+        let base = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+        if self.trigger.lock().is_none() {
+            base | POLLERR | POLLPRI
+        } else {
+            base
+        }
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// The online CPUs' counts of interrupt slot `slot`, each " %10u".
 fn irq_counts(slot: usize) -> String {
     (0..crate::smp::ncpus())
@@ -4146,7 +4267,10 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     list: Box::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
                     get: Box::new(|n| {
                         let i = PSI.iter().position(|x| *x == n).ok_or(ENOENT)?;
-                        Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
+                        Ok(Arc::new(PsiFile {
+                            ino: 150 + i as u64,
+                            which: PSI[i],
+                        }))
                     }),
                 }),
                 "tty" => tty_dir(ino),
