@@ -8,7 +8,7 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 rc() { "$@" 2>&1; echo "rc=$?"; }
 mkdir -p /st
 mount -t tmpfs -o size=1m,mode=0710,uid=12,gid=34 tmpfs /st
-echo "ABI findmnt $(findmnt -no FSTYPE,OPTIONS /st)"
+echo "ABI findmnt $(findmnt -no FSTYPE,OPTIONS /st | tr -s ' ')"
 echo "ABI mounts $(grep ' /st ' /proc/mounts)"
 echo "ABI statf $(stat -fc '%T %s %S %b %a' /st)"
 echo "ABI root $(stat -c '%a %u %g' /st)"
@@ -24,7 +24,7 @@ echo "ABI fifo $(stat -c '%F %a %s' /st/fifo)"
 command -v mknod >/dev/null && mknod /st/null c 1 3 && echo "ABI mknod $(stat -c '%F %t %T' /st/null)"
 echo "ABI remount $(rc mount -o remount,size=2m /st | tr '\n' ' ') $(findmnt -no OPTIONS /st)"
 mkdir /st/b && mount --bind /st /st/b
-echo "ABI bind $(findmnt -no FSTYPE,OPTIONS /st/b)"
+echo "ABI bind $(findmnt -no FSTYPE,OPTIONS /st/b | tr -s ' ')"
 mount -o remount,bind,ro /st/b
 echo "ABI bindro $(findmnt -no OPTIONS /st/b) $(rc touch /st/b/x | tr '\n' ' ')"
 umount /st/b

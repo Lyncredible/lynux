@@ -6,6 +6,8 @@
 # compared against Linux (tests/compare-tools.sh).
 set -u
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# GNU dd names errno; uutils dd (Ubuntu 26.04's default) prints Rust's kind.
+DD=dd; [ -x /usr/bin/gnudd ] && DD=gnudd; export DD
 cd /proc/sys
 for d in fs fs/epoll fs/fanotify fs/inotify fs/quota fs/verity kernel kernel/keys kernel/pty kernel/random kernel/seccomp user; do
     # binfmt_misc and fuse are left out: Lynux has neither.
@@ -38,8 +40,8 @@ echo 397 > kernel/ns_last_pid
 a=$(sh -c 'echo $$'); b=$(sh -c 'echo $$'); c=$(sh -c 'echo $$')
 echo "ABI wrap $a $b $([ "$c" -ge 300 ] && [ "$c" -lt 398 ] && echo in-range || echo "out:$c")"
 echo 32768 > kernel/pid_max
-echo "ABI last-pid-user $(rc setpriv --reuid=2000 --regid=2000 --clear-groups sh -c 'echo 500 | dd of=/proc/sys/kernel/ns_last_pid status=none')"
-echo "ABI last-pid-max $(rc sh -c 'echo 32768 > kernel/ns_last_pid') $(rc sh -c 'echo 32769 | dd of=kernel/ns_last_pid status=none')"
+echo "ABI last-pid-user $(rc setpriv --reuid=2000 --regid=2000 --clear-groups sh -c 'echo 500 | $DD of=/proc/sys/kernel/ns_last_pid status=none')"
+echo "ABI last-pid-max $(rc sh -c 'echo 32768 > kernel/ns_last_pid') $(rc sh -c 'echo 32769 | $DD of=kernel/ns_last_pid status=none')"
 sleep 30 & live=$!
 echo $((live - 1)) > kernel/ns_last_pid
 next=$(sh -c 'echo $$')
