@@ -140,6 +140,7 @@ pub fn wait_until<T>(
 fn step_clock(ns: u64) {
     let d = crate::arch::time::set_realtime(ns);
     crate::timerfd::clock_was_set(d);
+    crate::task::itimer::clock_was_set(d);
     CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
     CLOCK_WQ.wake_all();
 }
