@@ -442,6 +442,10 @@ def register(test):
         "ABI head softirqs HI: TIMER: NET_TX: NET_RX: BLOCK: IRQ_POLL: TASKLET: SCHED: HRTIMER: RCU:",
         "TEST PASS proc-files",
     ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("ramfs", "init=/bin/sh -- /tests/ramfs.sh", [
+        "ABI listed 1", "ABI default 755 0 0 ramfs rw,relatime",
+        "ABI statf ramfs 858458f6 4096 4096 0 0 0 0 0 255", "ABI userns 755 0 0", "TEST PASS ramfs",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("proc-net", "init=/bin/sh -- /tests/proc-net.sh", [
         "ABI netstat-values 136 19 77", "ABI psched 000003e8 00000040 000f4240 3b9aca00",
         "ABI ptype Type Device      Function 0800          ip_rcv 0806          arp_rcv 86dd          ipv6_rcv",

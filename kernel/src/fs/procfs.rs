@@ -2812,6 +2812,10 @@ fn fs_options(fstype: &str, dev: u64, root: &Arc<dyn Node>) -> String {
     match fstype {
         "devpts" => crate::pty::show_options(dev),
         "tmpfs" => crate::fs::tmpfs::show_options(dev),
+        "ramfs" => match crate::fs::tmpfs::ramfs_mode(dev) {
+            Some(m) if m != 0o755 => alloc::format!(",mode={m:o}"),
+            _ => String::new(),
+        },
         "proc" => show_options(root),
         _ => String::new(),
     }
