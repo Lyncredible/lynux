@@ -248,7 +248,9 @@ const MSG_CTRUNC: u32 = 8;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Parse cmsgs: SCM_RIGHTS fds become open files in flight.
-fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
+/// `unix`: other levels are skipped (no protocol control messages);
+/// elsewhere they are not supported (EINVAL).
+fn read_control(h: &MsgHdr, unix: bool) -> KResult<Ancillary> {
     let mut anc = Ancillary::default();
     if h.control == 0 || h.controllen == 0 {
         return Ok(anc);
@@ -275,13 +277,43 @@ fn read_control(h: &MsgHdr) -> KResult<Ancillary> {
                 return Err(EINVAL);
             }
         } else if level == SOL_SOCKET && ty == SCM_CREDENTIALS {
-            // Credentials are always the sender's real ones.
-        } else {
+            if clen != 16 + 12 {
+                return Err(EINVAL);
+            }
+            let w = |k: usize| u32::from_le_bytes(c[off + k..off + k + 4].try_into().unwrap());
+            anc.cred = Some(scm_creds(w(16) as i32, w(20), w(24))?);
+        } else if level == SOL_SOCKET || !unix {
             return Err(EINVAL);
         }
         off += clen.next_multiple_of(8);
     }
     Ok(anc)
+}
+
+/// Explicit SCM_CREDENTIALS, checked as Linux's scm_check_creds: the
+/// caller's own pid unless CAP_SYS_ADMIN over its PID namespace, one of its
+/// real, effective or saved ids unless CAP_SETUID / CAP_SETGID. Returns the
+/// global pid and kernel ids.
+fn scm_creds(pid: i32, uid: u32, gid: u32) -> KResult<[u32; 3]> {
+    use crate::task::cred::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, current_cred, ns_capable};
+    let (c, uns) = current_cred();
+    let (Some(ku), Some(kg)) = (uns.down(uid, false), uns.down(gid, true)) else {
+        return Err(EINVAL);
+    };
+    let me = crate::pidns::vnr(crate::task::current().pid());
+    let pid_ok =
+        pid > 0 && pid as u32 == me || ns_capable(&crate::pidns::current().owner, CAP_SYS_ADMIN);
+    let uid_ok = [c.uid, c.euid, c.suid].contains(&ku) || ns_capable(&uns, CAP_SETUID);
+    let gid_ok = [c.gid, c.egid, c.sgid].contains(&kg) || ns_capable(&uns, CAP_SETGID);
+    if !(pid_ok && uid_ok && gid_ok) {
+        return Err(EPERM);
+    }
+    let t = if pid > 0 {
+        crate::pidns::find_task(pid as u32)
+    } else {
+        None
+    };
+    Ok([t.ok_or(ESRCH)?.tid, ku, kg])
 }
 
 /// Close descriptors installed for a receive that did not complete: the
@@ -389,7 +421,9 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     } else {
         None
     };
-    let anc = read_control(&h)?;
+    // AF_UNIX (SO_DOMAIN): as Linux's __scm_send, other levels are skipped.
+    let unix = ops(f).getsockopt(SOL_SOCKET, 39).ok() == Some(1i32.to_le_bytes().to_vec());
+    let anc = read_control(&h, unix)?;
     send_anc(f, &data, flags, to, anc)
 }
 

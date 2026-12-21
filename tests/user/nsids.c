@@ -60,6 +60,15 @@ static int mounts(void) {
     return n;
 }
 
+// Waits up to 2s for `type` to list `n` namespaces: one goes when its last
+// reference is dropped, which can trail the reap or close (Linux frees
+// namespaces from RCU callbacks and work queues).
+static void settle(unsigned type, long n) {
+    uint64_t ids[64];
+    for (int i = 0; i < 200 && listns(type, 0, 0, ids) != n; i++)
+        usleep(10000);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static const struct { const char *name; unsigned long ino; uint64_t id; } init[] = {
@@ -142,6 +151,7 @@ int main(void) {
     CHECK(listns(0, held, 0, ids) == 0);
     CHECK(write(gone[1], "x", 1) == 1);
     waitpid(holder, NULL, 0);
+    settle(CLONE_NEWUSER, 1);
     CHECK(listns(CLONE_NEWUSER, 0, 0, ids) == 1 && ids[0] == 3);
     ERR(listns(0, held, 0, ids), EINVAL);
     ERR(listns(0, 2, 0, ids), EINVAL);
@@ -168,6 +178,7 @@ int main(void) {
     waitpid(holder, NULL, 0);
     CHECK(listns(CLONE_NEWUTS, 0, 0, ids) == 2 && ids[1] == v);
     close(ufd);
+    settle(CLONE_NEWUTS, 1);
     CHECK(listns(CLONE_NEWUTS, 0, 0, ids) == 1 && ids[0] == 2);
 
     // Without CAP_SYS_ADMIN over the initial namespaces: one's own only.
