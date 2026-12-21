@@ -469,6 +469,23 @@ def register(test):
         'rtc: batt_status\t: okay',
         'TEST PASS proctop2',
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("rtdump", "init=/tests/rtdump", [
+        'start fam=2 127.0.0.0/8 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'start fam=2 127.0.0.1/32 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'start fam=2 127.255.255.255/32 table=255 type=3 scope=253 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'start fam=10 ::1/128 table=255 type=2 scope=0 proto=2 src=- prio=0 flags=0',
+        'added fam=2 10.9.9.0/24 table=255 type=2 scope=254 proto=2 src=10.9.9.1 prio=0 flags=0',
+        'added fam=2 10.9.9.1/32 table=255 type=2 scope=254 proto=2 src=10.9.9.1 prio=0 flags=0',
+        'added fam=2 10.9.9.255/32 table=255 type=3 scope=253 proto=2 src=10.9.9.1 prio=0 flags=0',
+        'added fam=2 127.0.0.0/8 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'added fam=2 127.0.0.1/32 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'added fam=2 127.255.255.255/32 table=255 type=3 scope=253 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'removed fam=2 127.0.0.0/8 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'removed fam=2 127.0.0.1/32 table=255 type=2 scope=254 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'removed fam=2 127.255.255.255/32 table=255 type=3 scope=253 proto=2 src=127.0.0.1 prio=0 flags=0',
+        'TEST PASS rtdump',
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

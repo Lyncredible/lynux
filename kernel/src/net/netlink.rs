@@ -69,6 +69,7 @@ const RT_SCOPE_LINK: u8 = 253;
 const RT_SCOPE_HOST: u8 = 254;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
+const RTN_BROADCAST: u8 = 3;
 const RTM_F_CLONED: u32 = 0x200;
 
 const IFF_LOWER_UP: u32 = 0x10000;
@@ -489,7 +490,11 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
         }
         RTM_GETROUTE if dump => {
             let fam = b.first().copied().unwrap_or(0);
-            for r in routes(ns, &links) {
+            // Every table, as Linux: iproute2 picks main unless told.
+            let mut all = routes(ns, &links);
+            all.extend(local_routes(&links));
+            all.sort_by_key(|r| r.family);
+            for r in all {
                 if fam == 0 || fam == r.family {
                     out.push(msg(RTM_NEWROUTE, multi, h, &route_body(&r)));
                 }
@@ -746,6 +751,87 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
         }
     }
     v
+}
+
+/// The local table: for each up interface's IPv4 address its host route,
+/// and once per prefix the broadcast route (and on lo the prefix as
+/// local); each IPv6 address as local. In key order, longer prefixes
+/// first (Linux fib_add_ifaddr, fib_table_dump; addrconf).
+pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
+    let route = |family, ty, scope, dst: IpCidr, src, oif| Route {
+        family,
+        table: RT_TABLE_LOCAL,
+        proto: RTPROT_KERNEL,
+        scope,
+        ty,
+        flags: 0,
+        dst: Some(dst),
+        gw: None,
+        src,
+        oif,
+    };
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    for l in links.iter().filter(|l| l.up) {
+        let mut prefixes = Vec::new();
+        for c in &l.addrs {
+            match c {
+                IpCidr::Ipv4(c) => {
+                    let a = c.address();
+                    let host = IpCidr::new(IpAddress::Ipv4(a), 32);
+                    v4.push(route(
+                        2,
+                        RTN_LOCAL,
+                        RT_SCOPE_HOST,
+                        host,
+                        Some(a.into()),
+                        l.index,
+                    ));
+                    let net = c.network();
+                    if prefixes.contains(&net) {
+                        continue;
+                    }
+                    prefixes.push(net);
+                    let plen = c.prefix_len();
+                    if l.flags & IFF_LOOPBACK != 0 && plen < 32 {
+                        let n = IpCidr::Ipv4(net);
+                        v4.push(route(
+                            2,
+                            RTN_LOCAL,
+                            RT_SCOPE_HOST,
+                            n,
+                            Some(a.into()),
+                            l.index,
+                        ));
+                    }
+                    if plen < 31 {
+                        let m = u32::MAX >> plen;
+                        let b = Ipv4Addr::from(u32::from_be_bytes(a.octets()) | m);
+                        let bc = IpCidr::new(IpAddress::Ipv4(b), 32);
+                        v4.push(route(
+                            2,
+                            RTN_BROADCAST,
+                            RT_SCOPE_LINK,
+                            bc,
+                            Some(a.into()),
+                            l.index,
+                        ));
+                    }
+                }
+                IpCidr::Ipv6(c) => {
+                    let host = IpCidr::new(IpAddress::Ipv6(c.address()), 128);
+                    v6.push(route(10, RTN_LOCAL, RT_SCOPE_UNIVERSE, host, None, l.index));
+                }
+            }
+        }
+    }
+    let key = |r: &Route| match r.dst {
+        Some(d) => (ip_bytes(&d.address()), core::cmp::Reverse(d.prefix_len())),
+        None => (Vec::new(), core::cmp::Reverse(0)),
+    };
+    v4.sort_by_key(key);
+    v6.sort_by_key(key);
+    v4.extend(v6);
+    v4
 }
 
 /// `ip route get`: the route a packet to `dst` takes.
