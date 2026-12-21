@@ -85,6 +85,14 @@ def register(test):
         "TEST PASS nlproc",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("futexstep", "init=/tests/futexstep", [
+        "realtime forward -1 Connection timed out within 1",
+        "realtime back 0  within 4",
+        "monotonic forward -1 Connection timed out within 2",
+        "racing steps late 0",
+        "TEST PASS futexstep",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("unotify", "init=/tests/unotify", [
         "avail 0 ",
         "kid tsync-listener -1 EINVAL",
