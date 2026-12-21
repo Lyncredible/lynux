@@ -9,6 +9,9 @@ machine, time or pids are left out).
   directories.
 - [x] stat, loadavg, uptime, swaps, modules, sysvipc, net/dev, net/snmp,
   net/tcp, net/unix.
+- [x] keys and key-users: Linux's layouts, keys shown by view permission with
+  possession (test `prockeys`, output as Linux 7.0's). No use counts are
+  kept (shown as 1) and every key counts toward its owner's quota.
 - [x] meminfo and vmstat: every key of Linux 7.0, in order and layout.
 - [x] cpuinfo: every key, from CPUID (vendor, family, model, stepping,
   model name, cache size from leaf 4, cpuid level, clflush size, address

@@ -3951,7 +3951,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 29] = [
+    const STATIC: [&str; 31] = [
         "self",
         "thread-self",
         "version",
@@ -3981,6 +3981,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "misc",
         "partitions",
         "diskstats",
+        "keys",
+        "key-users",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -4140,6 +4142,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "devices" => genf(ino, || DEVICES.as_bytes().to_vec()),
                 // No misc (major 10) devices.
                 "misc" => genf(ino, Vec::new),
+                "keys" => genf(ino, || crate::keys::proc_keys().into_bytes()),
+                "key-users" => genf(ino, || crate::keys::proc_key_users().into_bytes()),
                 "partitions" => genf(ino, || partitions().into_bytes()),
                 "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
