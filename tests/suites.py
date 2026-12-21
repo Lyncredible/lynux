@@ -85,6 +85,19 @@ def register(test):
         "TEST PASS nlproc",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("timerstep", "init=/tests/timerstep", [
+        "overdue fired 1 overrun 0",
+        "overdue next ~51s 1",
+        "abs forward fired 1",
+        "abs back fired 0",
+        "abs back remaining ~100s 1",
+        "periodic fired 1 overrun 9",
+        "periodic phase kept 1",
+        "rel fired early 0",
+        "rel fired later 1",
+        "TEST PASS timerstep",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("mcproc", "init=/tests/mcproc", [
         "before igmp Idx|Device    : Count Querier|Group    Users Timer|Reporter",
         "before igmp 1|lo        :     1      V3",
