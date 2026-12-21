@@ -1104,6 +1104,77 @@ const XFRM: [&str; 32] = [
     "XfrmOutNoQueueSpace",
 ];
 
+/// /proc/net's directories.
+pub const DIRS: [&str; 3] = ["dev_snmp6", "netfilter", "stat"];
+
+/// The files of /proc/net directory `dir`: dev_snmp6 has one per
+/// interface (each is IPv6-capable here).
+pub fn dir_files(ns: &NetNs, dir: &str) -> Vec<&'static str> {
+    match dir {
+        "dev_snmp6" => ns.links.lock().iter().map(|l| l.name).collect(),
+        "netfilter" => alloc::vec!["nf_log"],
+        "stat" => alloc::vec!["arp_cache", "ndisc_cache", "rt_cache"],
+        _ => Vec::new(),
+    }
+}
+
+/// Columns of /proc/net/stat/{arp,ndisc}_cache (Linux's neigh_stat_seq_show).
+const NEIGH_STAT_HDR: &str = "entries  allocs   destroys hash_grows lookups  hits     res_failed rcv_probes_mcast rcv_probes_ucast periodic_gc_runs forced_gc_runs unresolved_discards table_fulls\n";
+const RT_STAT_HDR: &str = "entries  in_hit   in_slow_tot in_slow_mc in_no_route in_brd   in_martian_dst in_martian_src out_hit  out_slow_tot out_slow_mc gc_total gc_ignored gc_goal_miss gc_dst_overflow in_hlist_search out_hlist_search\n";
+
+/// A file of /proc/net directory `dir`.
+pub fn dir_file(ns: &NetNs, dir: &str, name: &str) -> Option<String> {
+    if !dir_files(ns, dir).contains(&name) {
+        return None;
+    }
+    let z = |n: usize| alloc::vec!["00000000"; n];
+    // A line of zero counters per CPU, laid out under the header's columns.
+    let per_cpu = |hdr: &str| -> String {
+        let cols: Vec<usize> = hdr
+            .trim_end()
+            .split(' ')
+            .filter(|c| !c.is_empty())
+            .map(|c| c.len())
+            .collect();
+        let line: Vec<String> = z(cols.len())
+            .iter()
+            .zip(&cols)
+            .map(|(v, w)| format!("{v:<w$}", w = (*w).max(8)))
+            .collect();
+        let line = String::from(line.join(" ").trim_end()) + "\n";
+        let mut out = String::from(hdr);
+        for _ in 0..crate::smp::ncpus() {
+            out += &line;
+        }
+        out
+    };
+    Some(match (dir, name) {
+        ("dev_snmp6", n) => {
+            let idx = ns
+                .links
+                .lock()
+                .iter()
+                .find(|l| l.name == n)
+                .map_or(0, |l| l.index);
+            let mut out = format!("{:<32}\t{idx}\n", "ifIndex");
+            // Rate limiting is counted per namespace, not per device.
+            for k in SNMP6
+                .iter()
+                .take_while(|k| !k.starts_with("Udp"))
+                .filter(|k| **k != "Icmp6OutRateLimitHost")
+            {
+                let _ = writeln!(out, "{k:<32}\t0");
+            }
+            out
+        }
+        // Each protocol family, without a logger.
+        ("netfilter", _) => (0..11).map(|i| format!("{i:2} NONE ()\n")).collect(),
+        ("stat", "rt_cache") => per_cpu(RT_STAT_HDR),
+        ("stat", _) => per_cpu(NEIGH_STAT_HDR),
+        _ => return None,
+    })
+}
+
 pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     Some(match name {
         "tcp" => inet(ns, true, false),

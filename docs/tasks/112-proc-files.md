@@ -32,9 +32,10 @@ machine, time or pids are left out).
 - [x] net/ipv6_route (main table, then local, each ending with the null
   entry) and rt6_stats (test `v6route`, as Linux 7.0). The main table no
   longer has a `::1` route: Linux 7.0 keeps it in local only.
-- [ ] /proc/net files that list routes: fib_trie, fib_triestat, and
-  the dev_snmp6, netfilter and stat directories; the rest of /proc's top
-  level.
+- [x] net/dev_snmp6 (a file per interface), netfilter/nf_log (no
+  loggers) and stat/{arp,ndisc,rt}_cache (zero counters per CPU) (test
+  `procnetdirs`, as Linux 7.0).
+- [ ] net/fib_trie and fib_triestat; the rest of /proc's top level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).

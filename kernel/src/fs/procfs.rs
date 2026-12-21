@@ -3476,21 +3476,26 @@ struct NetFile {
     ino: u64,
     pid: u32,
     name: &'static str,
+    /// In this /proc/net directory.
+    dir: Option<&'static str>,
 }
 
 impl NetFile {
     fn pinned(&self) -> KResult<Arc<GenFile>> {
         let p = task::find_process(self.pid).ok_or(ENOENT)?;
         let ns = p.ns.lock().net.clone();
-        let name = self.name;
+        let (name, dir) = (self.name, self.dir);
         Ok(Arc::new(GenFile {
             ino: self.ino,
             mode: 0o444,
             owner: None,
             genf: Box::new(move || {
-                crate::net::procnet::file(&ns, name)
-                    .unwrap_or_default()
-                    .into_bytes()
+                match dir {
+                    None => crate::net::procnet::file(&ns, name),
+                    Some(d) => crate::net::procnet::dir_file(&ns, d, name),
+                }
+                .unwrap_or_default()
+                .into_bytes()
             }),
         }))
     }
@@ -3513,7 +3518,7 @@ impl Node for NetFile {
 
 /// /proc/<pid>/net: the process's network namespace.
 fn net_dir(pid: u32) -> Arc<dyn Node> {
-    use crate::net::procnet::FILES;
+    use crate::net::procnet::{DIRS, FILES};
     Arc::new(Dir {
         order: DirOrder::LenName,
         ino: ino_for(pid, 6, 0),
@@ -3523,14 +3528,59 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: Some(Box::new(move || pid_dir(pid))),
-        list: Box::new(|| FILES.iter().map(|n| (n.to_string(), Kind::File)).collect()),
+        list: Box::new(|| {
+            FILES
+                .iter()
+                .map(|n| (n.to_string(), Kind::File))
+                .chain(DIRS.iter().map(|n| (n.to_string(), Kind::Dir)))
+                .collect()
+        }),
         get: Box::new(move |name| {
-            let i = FILES.iter().position(|n| *n == name).ok_or(ENOENT)?;
             task::find_process(pid).ok_or(ENOENT)?;
+            if let Some(d) = DIRS.iter().position(|n| *n == name) {
+                return Ok(net_subdir(pid, d));
+            }
+            let i = FILES.iter().position(|n| *n == name).ok_or(ENOENT)?;
             Ok(Arc::new(NetFile {
                 ino: ino_for(pid, 6, 1 + i as u32),
                 pid,
                 name: FILES[i],
+                dir: None,
+            }))
+        }),
+    })
+}
+
+/// /proc/<pid>/net/{dev_snmp6,netfilter,stat}.
+fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
+    use crate::net::procnet::{DIRS, dir_files};
+    let files = move || {
+        task::find_process(pid)
+            .map(|p| dir_files(&p.ns.lock().net.clone(), DIRS[d]))
+            .unwrap_or_default()
+    };
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino: ino_for(pid, 6, 100 + d as u32),
+        mode: 0o555,
+        owner: Some(pid),
+        count_subdirs: true,
+        self_access: false,
+        parent: Some(Box::new(move || net_dir(pid))),
+        list: Box::new(move || {
+            files()
+                .into_iter()
+                .map(|n| (n.to_string(), Kind::File))
+                .collect()
+        }),
+        get: Box::new(move |name| {
+            let all = files();
+            let i = all.iter().position(|n| *n == name).ok_or(ENOENT)?;
+            Ok(Arc::new(NetFile {
+                ino: ino_for(pid, 6, 200 + 100 * d as u32 + i as u32),
+                pid,
+                name: all[i],
+                dir: Some(DIRS[d]),
             }))
         }),
     })
