@@ -3703,6 +3703,157 @@ impl Node for Denied {
 }
 
 /// /proc/buddyinfo as Linux's frag_show_print.
+const ZONE_NODE_STATS: [&str; 53] = [
+    "nr_inactive_anon",
+    "nr_active_anon",
+    "nr_inactive_file",
+    "nr_active_file",
+    "nr_unevictable",
+    "nr_slab_reclaimable",
+    "nr_slab_unreclaimable",
+    "nr_isolated_anon",
+    "nr_isolated_file",
+    "workingset_nodes",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "workingset_activate_anon",
+    "workingset_activate_file",
+    "workingset_restore_anon",
+    "workingset_restore_file",
+    "workingset_nodereclaim",
+    "nr_anon_pages",
+    "nr_mapped",
+    "nr_file_pages",
+    "nr_dirty",
+    "nr_writeback",
+    "nr_shmem",
+    "nr_shmem_hugepages",
+    "nr_shmem_pmdmapped",
+    "nr_file_hugepages",
+    "nr_file_pmdmapped",
+    "nr_anon_transparent_hugepages",
+    "nr_vmscan_write",
+    "nr_vmscan_immediate_reclaim",
+    "nr_dirtied",
+    "nr_written",
+    "nr_throttled_written",
+    "nr_kernel_misc_reclaimable",
+    "nr_foll_pin_acquired",
+    "nr_foll_pin_released",
+    "nr_kernel_stack",
+    "nr_page_table_pages",
+    "nr_sec_page_table_pages",
+    "nr_iommu_pages",
+    "nr_swapcached",
+    "pgpromote_success",
+    "pgpromote_candidate",
+    "pgpromote_candidate_nrl",
+    "pgdemote_kswapd",
+    "pgdemote_direct",
+    "pgdemote_khugepaged",
+    "pgdemote_proactive",
+    "nr_hugetlb",
+    "nr_balloon_pages",
+    "nr_kernel_file_pages",
+    "nr_gpu_active",
+    "nr_gpu_reclaim",
+];
+const ZONE_STATS: [&str; 18] = [
+    "nr_free_pages",
+    "nr_free_pages_blocks",
+    "nr_zone_inactive_anon",
+    "nr_zone_active_anon",
+    "nr_zone_inactive_file",
+    "nr_zone_active_file",
+    "nr_zone_unevictable",
+    "nr_zone_write_pending",
+    "nr_mlock",
+    "nr_zspages",
+    "nr_free_cma",
+    "nr_unaccepted",
+    "numa_hit",
+    "numa_miss",
+    "numa_foreign",
+    "numa_interleave",
+    "numa_local",
+    "numa_other",
+];
+
+/// /proc/zoneinfo as Linux's zoneinfo_show: node 0's zones (DMA, DMA32,
+/// Normal, Movable, Device); node statistics in its first populated zone.
+/// Watermarks follow min_free_kbytes (45056) shared by managed pages and
+/// watermark_scale_factor 10. Event counters read 0.
+fn zoneinfo() -> String {
+    use core::fmt::Write;
+    let zones = crate::mm::frame::zones();
+    let managed_total: usize = zones.iter().map(|z| z.2 - z.1.max(1)).sum();
+    let min_pages = 45056 / 4;
+    let ncpu = crate::smp::ncpus();
+    let mut out = String::new();
+    let mut first = true;
+    for name in ["DMA", "DMA32", "Normal", "Movable", "Device"] {
+        let _ = write!(out, "Node 0, zone {name:>8}");
+        let z = zones.iter().find(|z| z.0 == name);
+        let (start, span) = z.map_or((0, 0), |z| (z.1.max(1), z.2 - z.1.max(1)));
+        let free: u64 = z.map_or(0, |z| {
+            crate::mm::frame::buddy_counts(z.1, z.2)
+                .iter()
+                .enumerate()
+                .map(|(o, c)| c << o)
+                .sum()
+        });
+        if span > 0 && first {
+            first = false;
+            out += "\n  per-node stats";
+            for k in ZONE_NODE_STATS {
+                let _ = write!(out, "\n      {k:<12} 0");
+            }
+        }
+        let min = (min_pages * span).checked_div(managed_total).unwrap_or(0);
+        let step = (min / 4).max(span * 10 / 10000);
+        let (min, step) = if name == "Movable" {
+            (32, 0)
+        } else {
+            (min, step)
+        };
+        let _ = write!(out, "\n  pages free     {free}");
+        for (k, v) in [
+            ("boost", 0),
+            ("min", min),
+            ("low", min + step),
+            ("high", min + 2 * step),
+            ("promo", min + 3 * step),
+            ("spanned", span),
+            ("present", span),
+            ("managed", span),
+            ("cma", 0),
+        ] {
+            let _ = write!(out, "\n        {k:<8} {v}");
+        }
+        out += "\n        protection: (0, 0, 0, 0, 0)";
+        if span == 0 {
+            out += "\n";
+            continue;
+        }
+        for k in ZONE_STATS {
+            let v = if k == "nr_free_pages" { free } else { 0 };
+            let _ = write!(out, "\n      {k:<12} {v}");
+        }
+        out += "\n  pagesets";
+        for c in 0..ncpu {
+            let _ = write!(
+                out,
+                "\n    cpu: {c}\n              count:    0\n              high:     0\n              batch:    1\n              high_min: 0\n              high_max: 0\n  vm stats threshold: 0"
+            );
+        }
+        let _ = write!(
+            out,
+            "\n  node_unreclaimable:  0\n  start_pfn:           {start}\n  reserved_highatomic: 0\n  free_highatomic:     0\n"
+        );
+    }
+    out
+}
+
 fn buddyinfo() -> String {
     let mut out = String::new();
     for (name, s, e) in crate::mm::frame::zones() {
@@ -3867,7 +4018,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 25] = [
+    const STATIC: [&str; 26] = [
         "self",
         "thread-self",
         "version",
@@ -3893,6 +4044,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "partitions",
         "diskstats",
         "buddyinfo",
+        "zoneinfo",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -4031,6 +4183,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 }),
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
+                "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
                 "interrupts" => genf(ino, || interrupts().into_bytes()),
                 "softirqs" => genf(ino, || softirqs().into_bytes()),
                 "pressure" => Arc::new(Dir {
