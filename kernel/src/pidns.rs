@@ -11,7 +11,6 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-const INIT_PID_ID: u64 = 0xEFFF_FFFC;
 /// Nesting limit (Linux MAX_PID_NS_LEVEL).
 const MAX_LEVEL: u32 = 32;
 
@@ -49,7 +48,7 @@ pub fn init() -> Arc<PidNs> {
     INIT.lock()
         .get_or_insert_with(|| {
             Arc::new(PidNs {
-                id: INIT_PID_ID,
+                id: crate::ns::INIT_PID_ID,
                 parent: None,
                 level: 0,
                 owner: crate::userns::init(),

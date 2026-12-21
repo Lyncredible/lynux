@@ -57,6 +57,8 @@ def register(test):
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execargs", "init=/tests/execargs", ["bytes and empty argv ok", "string and vector limits ok",
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execmt", "init=/tests/execmt", ["execmt ok", "TEST PASS execmt"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pivot", "init=/tests/pivot", ["pivot ok", "dotdot ok", "move ok", "cwd ok", "TEST PASS pivot"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("clock", "init=/tests/clock", ["settime ok", "adjtimex ok", "steps ok", "rtc ok", "TEST PASS clock"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -338,10 +340,10 @@ def register(test):
         "TEST PASS sysctl",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sys-tools", "init=/bin/sh -- /tests/sys-tools.sh", [
-        "ABI findmnt tmpfs  rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
+        "ABI findmnt tmpfs rw,relatime,size=1024k,mode=710,uid=12,gid=34,inode64",
         "ABI statf tmpfs 4096 4096 256 256", "ABI root 710 12 34",
         "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
-        "ABI bind tmpfs  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
+        "ABI bind tmpfs rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
