@@ -24,6 +24,7 @@ echo "ABI keys pressure $(for f in /proc/pressure/*; do echo "${f##*/}:$(cut -d'
 echo "ABI head interrupts $(awk '{print $1}' /proc/interrupts | grep -v '^[0-9]' | grep -v '^CPU' | one)"
 echo "ABI head softirqs $(awk 'NR>1{print $1}' /proc/softirqs | one) $(head -1 /proc/softirqs | cut -c1-20 | wc -c)"
 echo "ABI buddyinfo $(awk '{print $4, NF}' /proc/buddyinfo | one) $(awk '{print $1, $2, $3, length($0)}' /proc/buddyinfo | sort -u | one)"
+echo "ABI zoneinfo $(sed 's/[0-9][0-9]*/N/g' /proc/zoneinfo | md5sum | cut -c1-12) $(grep -c '^Node' /proc/zoneinfo)"
 echo "ABI slabinfo $(stat -c %a /proc/slabinfo) $(head -2 /proc/slabinfo | md5sum | cut -c1-12) $(awk 'NR>2{print NF}' /proc/slabinfo | sort -u | one)"
 echo "ABI slab-caches $(grep -E '^(UDPv6|TCPv6|UDP|TCP|sock_inode_cache|shmem_inode_cache|filp|files_cache|signal_cache|sighand_cache|task_struct|pid|mm_struct|kmem_cache) ' /proc/slabinfo | awk '{print $1, $4, $5, $6, $8, $9, $10, $11, $12}' | one)"
 echo "ABI slab-task $(awk '$1 == "task_struct" {print ($2 > 0), ($3 >= $2), ($3 % $5 == 0)}' /proc/slabinfo)"

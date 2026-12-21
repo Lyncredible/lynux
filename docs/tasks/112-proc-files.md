@@ -26,9 +26,11 @@ machine, time or pids are left out).
   Linux 7.0's). Stall averages stay 0, so triggers never fire.
 - [x] buddyinfo: each zone's free runs split into aligned blocks of
   order 0-10, as a buddy allocator would hold them.
-- [ ] zoneinfo (#232; diskstats and partitions are task 43).
+- [x] zoneinfo in Linux's layout: free pages and watermarks per zone;
+  event counters read 0.
 - [x] slabinfo: SLUB's layout, mode 0400, with Linux 7.0's sizes for the
   caches Lynux counts (sockets, tmpfs inodes, files, processes, threads).
+  Diskstats and partitions are task 43.
 - [x] net/protocols (socket kinds Lynux has, with in-use counts), xfrm_stat,
   rt_acct, anycast6, connector, ip6_flowlabel, the multicast routing
   tables, mcfilter(6) and wireless (`proc-net`, as Linux 7.0's).
