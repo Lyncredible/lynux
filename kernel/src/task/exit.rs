@@ -11,8 +11,10 @@ pub static VFORK_WAIT: WaitQueue = WaitQueue::new();
 pub static GROUP_EXEC_WAIT: WaitQueue = WaitQueue::new();
 
 /// Terminate the whole thread group. `status` is a wait(2) status word.
+/// Neither this nor do_exit_thread returns, so nothing owned in a caller's
+/// frame is ever dropped: callers release what they hold first.
 pub fn exit_group(status: i32) -> ! {
-    let p = current().process.clone();
+    let p = &current().process;
     if !p.group_exiting.swap(true, Ordering::Relaxed) {
         p.exit_code.store(status, Ordering::Relaxed);
     }

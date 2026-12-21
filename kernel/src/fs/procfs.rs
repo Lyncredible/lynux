@@ -3346,17 +3346,120 @@ fn cpu_flags() -> String {
     out
 }
 
+/// Largest cache (Linux's "cache size": L3, else L2) from CPUID leaf 4, in KiB.
+fn cache_kb() -> u64 {
+    let mut kb = 0;
+    if crate::arch::cpuid(0, 0).0 < 4 {
+        return 0;
+    }
+    for sub in 0..16 {
+        let (a, b, c, _) = crate::arch::cpuid(4, sub);
+        if a & 0x1f == 0 {
+            break;
+        }
+        let ways = (b >> 22) as u64 + 1;
+        let parts = ((b >> 12) & 0x3ff) as u64 + 1;
+        let line = (b & 0xfff) as u64 + 1;
+        let sets = c as u64 + 1;
+        kb = kb.max(ways * parts * line * sets / 1024);
+    }
+    kb
+}
+
 fn cpuinfo() -> String {
+    use crate::arch::cpuid;
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     let n = crate::smp::ncpus();
     let flags = cpu_flags();
+    let (level, vb, vc, vd) = cpuid(0, 0);
+    let vendor: Vec<u8> = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect();
+    let vendor = String::from_utf8_lossy(&vendor).into_owned();
+    let (sig, misc, _, _) = cpuid(1, 0);
+    let base_family = (sig >> 8) & 0xf;
+    let family = base_family
+        + if base_family == 0xf {
+            (sig >> 20) & 0xff
+        } else {
+            0
+        };
+    let model = ((sig >> 4) & 0xf)
+        | if base_family >= 6 {
+            ((sig >> 16) & 0xf) << 4
+        } else {
+            0
+        };
+    let stepping = sig & 0xf;
+    let ext = cpuid(0x8000_0000, 0).0;
+    let name = if ext >= 0x8000_0004 {
+        let b: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
+            .flat_map(|l| {
+                let r = cpuid(l, 0);
+                [r.0, r.1, r.2, r.3]
+                    .into_iter()
+                    .flat_map(|x| x.to_le_bytes())
+            })
+            .take_while(|&c| c != 0)
+            .collect();
+        String::from_utf8_lossy(&b).trim().into()
+    } else {
+        String::from("unknown")
+    };
+    // IA32_BIOS_SIGN_ID: write 0, CPUID(1), the revision is the high half.
+    crate::arch::msr::wrmsr(0x8b, 0);
+    cpuid(1, 0);
+    let microcode = crate::arch::msr::rdmsr(0x8b) >> 32;
+    let clflush = ((misc >> 8) & 0xff) * 8;
+    let (phys, virt) = if ext >= 0x8000_0008 {
+        let a = cpuid(0x8000_0008, 0).0;
+        (a & 0xff, (a >> 8) & 0xff)
+    } else {
+        (36, 48)
+    };
+    // Power flags (CPUID 0x80000007 EDX), as Linux's x86_power_flags; bit 8
+    // (invariant TSC) prints nothing.
+    const POWER: [&str; 13] = [
+        "ts",
+        "fid",
+        "vid",
+        "ttp",
+        "tm",
+        "stc",
+        "100mhzsteps",
+        "hwpstate",
+        "",
+        "cpb",
+        "eff_freq_ro",
+        "proc_feedback",
+        "acc_power",
+    ];
+    let pm = if ext >= 0x8000_0007 {
+        cpuid(0x8000_0007, 0).3
+    } else {
+        0
+    };
+    let mut power = String::new();
+    for i in 0..32 {
+        if pm & (1 << i) != 0 {
+            match POWER.get(i) {
+                Some(&"") => {}
+                Some(f) => power += &format!(" {f}"),
+                None => power += &format!(" [{i}]"),
+            }
+        }
+    }
+    let cache = cache_kb();
+    let fpu = if flags.split(' ').any(|f| f == "fpu") {
+        "yes"
+    } else {
+        "no"
+    };
     let mut out = String::new();
     for c in 0..n {
         let apic = crate::smp::cpu(c)
             .apic_id
             .load(core::sync::atomic::Ordering::Relaxed);
         out += &format!(
-            "processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {mhz}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\nflags\t\t: {flags}\nbogomips\t: {}\n\n",
+            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
             mhz * 2
         );
     }
@@ -3714,6 +3817,44 @@ fn softirqs() -> String {
     out
 }
 
+/// /proc/partitions as Linux's show_partition: disks and partitions with
+/// their size in KiB.
+fn partitions() -> String {
+    let mut out = String::from("major minor  #blocks  name\n\n");
+    for d in crate::blk::all() {
+        out += &format!(
+            "{:4}  {:7} {:10} {}\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.sectors / 2,
+            d.name
+        );
+    }
+    out
+}
+
+/// /proc/diskstats as Linux's diskstats_show: I/O counts and sectors; the
+/// times, merges, in-flight, discard and flush-time fields read 0.
+fn diskstats() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut out = String::new();
+    for d in crate::blk::all() {
+        let io: [u64; 5] = core::array::from_fn(|i| d.io[i].load(Relaxed));
+        out += &format!(
+            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 {} 0\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.name,
+            io[0],
+            io[1],
+            io[2],
+            io[3],
+            io[4]
+        );
+    }
+    out
+}
+
 pub fn root() -> Arc<dyn Node> {
     root_with(None)
 }
@@ -3721,7 +3862,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 22] = [
+    const STATIC: [&str; 24] = [
         "self",
         "thread-self",
         "version",
@@ -3744,6 +3885,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "interrupts",
         "softirqs",
         "pressure",
+        "partitions",
+        "diskstats",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -3897,6 +4040,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                         Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
                     }),
                 }),
+                "partitions" => genf(ino, || partitions().into_bytes()),
+                "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
                 "net" => Arc::new(Link {
                     ino,
@@ -4313,7 +4458,7 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
     ("kernel/version", 0o444, "#1 SMP Lynux"),
     ("kernel/warn_limit", 0o644, "0"),
     ("kernel/watchdog", 0o644, "1"),
-    ("kernel/watchdog_cpumask", 0o644, "0"),
+    ("kernel/watchdog_cpumask", 0o644, "@cpus"),
     ("kernel/watchdog_thresh", 0o644, "10"),
     ("kernel/keys/gc_delay", 0o644, "300"),
     ("kernel/keys/maxbytes", 0o644, "20000"),
@@ -4374,6 +4519,8 @@ fn sysctl_default(def: &str) -> String {
         "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
         "@ns-max" => format!("{}", task::threads_max() / 2),
         "@ns_last_pid" => format!("{}", task::last_tid()),
+        // Every possible CPU, as Linux watchdog_cpumask defaults.
+        "@cpus" => crate::smp::cpu_list(),
         d => d.to_string(),
     }
 }

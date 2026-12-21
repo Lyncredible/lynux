@@ -17,6 +17,8 @@ echo "ABI cols stat-cpu $(grep '^cpu ' /proc/stat | awk '{print NF}')"
 echo "ABI cols loadavg $(awk '{print NF}' /proc/loadavg) $(cut -d' ' -f4 /proc/loadavg | sed 's/[0-9]*/N/g')"
 echo "ABI cols uptime $(awk '{print NF}' /proc/uptime)"
 echo "ABI cols swaps $(head -1 /proc/swaps | tr -s ' \t' ' ')"
+# vmx flags (VMX capabilities) are not reported yet (task 112).
+echo "ABI keys cpuinfo $(awk -F'\t*:' '/^$/{exit} {print $1}' /proc/cpuinfo | grep -v '^vmx flags' | one)"
 echo "ABI head modules $(wc -l < /proc/modules 2>/dev/null || echo missing)"
 echo "ABI keys pressure $(for f in /proc/pressure/*; do echo "${f##*/}:$(cut -d' ' -f1,2 $f | sed 's/=[0-9.]*//' | one)"; done | one)"
 echo "ABI head interrupts $(awk '{print $1}' /proc/interrupts | grep -v '^[0-9]' | grep -v '^CPU' | one)"

@@ -338,6 +338,11 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
                 oom::global();
                 return true;
             }
+            // No page to give: past a file's end, or an unbacked huge page.
+            Err(_) if mm.inner.lock().sigbus_at(addr, write) => {
+                force_signal(&t, SIGBUS, 2, addr); // BUS_ADRERR
+                return true;
+            }
             Err(_) => {}
         }
         if syscall_trace_faults() {
