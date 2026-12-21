@@ -2910,6 +2910,69 @@ fn loadavg() -> String {
     )
 }
 
+/// A fixed /proc directory of `names` (Linux's order: length, then name),
+/// each made by `make(ino, name)`; entries made by small_dir are
+/// directories, the rest files.
+fn small_dir(
+    ino: u64,
+    names: &'static [&'static str],
+    make: fn(u64, &str) -> Arc<dyn Node>,
+) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(move || {
+            names
+                .iter()
+                .map(|n| {
+                    let i = 0x0800_0000 + ino * 16 + 1;
+                    let k = if make(i, n).stat().mode & S_IFMT == S_IFDIR {
+                        Kind::Dir
+                    } else {
+                        Kind::File
+                    };
+                    (n.to_string(), k)
+                })
+                .collect()
+        }),
+        get: Box::new(move |name| {
+            let i = names.iter().position(|n| *n == name).ok_or(ENOENT)?;
+            Ok(make(0x0800_0000 + ino * 16 + 1 + i as u64, names[i]))
+        }),
+    })
+}
+
+/// /proc/driver/rtc as Linux's rtc_proc_show for the CMOS clock: its time,
+/// the alarm (registers clear: midnight, next due), and the chip's fixed
+/// settings.
+fn rtc_proc() -> String {
+    let t = crate::arch::time::rtc_read();
+    let date = |t: u64| {
+        let days = (t / 86400) as i64;
+        let (y, m, d) = crate::arch::time::civil_from_days(days);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    let s = t % 86400;
+    let alarm_day = if s == 0 { t } else { t + 86400 };
+    format!(
+        "rtc_time\t: {:02}:{:02}:{:02}\nrtc_date\t: {}\nalrm_time\t: 00:00:00\nalrm_date\t: {}\n\
+         alarm_IRQ\t: no\nalrm_pending\t: no\nupdate IRQ enabled\t: no\nperiodic IRQ enabled\t: no\n\
+         periodic IRQ frequency\t: 1024\nmax user IRQ frequency\t: 64\n24hr\t\t: yes\n\
+         periodic_IRQ\t: no\nupdate_IRQ\t: no\nHPET_emulated\t: yes\nBCD\t\t: yes\n\
+         DST_enable\t: no\nperiodic_freq\t: 1024\nbatt_status\t: okay\n",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        date(t),
+        date(alarm_day)
+    )
+}
+
 /// /proc/schedstat (version 17): per CPU the run-queue counters (the
 /// schedstats ones stay 0 while schedstats are off, Linux's default), its
 /// time running tasks, and with more than one CPU the MC domain line.
@@ -4381,7 +4444,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 42] = [
+    const STATIC: [&str; 45] = [
         "self",
         "thread-self",
         "version",
@@ -4424,6 +4487,9 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "schedstat",
         "sysrq-trigger",
         "kmsg",
+        "acpi",
+        "driver",
+        "fs",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -4441,7 +4507,9 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "tty" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" | "tty" | "acpi" | "driver" | "fs" => {
+                            Kind::Dir
+                        }
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -4614,6 +4682,21 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "schedstat" => genf(ino, || schedstat().into_bytes()),
                 "sysrq-trigger" => Arc::new(SysrqTrigger { ino }),
                 "kmsg" => Arc::new(Kmsg { ino }),
+                "acpi" => small_dir(ino, &["wakeup"], |i, _| {
+                    // No wakeup-capable ACPI devices; writes are taken.
+                    Arc::new(CtlFile {
+                        ino: i,
+                        mode: 0o644,
+                        owner: Box::new(|| (0, 0)),
+                        get: Box::new(|| Ok(b"Device\tS-state\t  Status   Sysfs node\n".to_vec())),
+                        put: Box::new(|_, b| Ok(b.len())),
+                    })
+                }),
+                "driver" => small_dir(ino, &["rtc"], |i, _| genf(i, || rtc_proc().into_bytes())),
+                // Per-filesystem directories, empty with nothing to report.
+                "fs" => small_dir(ino, &["ext4", "jbd2", "nfsd"], |i, _| {
+                    small_dir(i, &[], |_, _| unreachable!())
+                }),
                 "partitions" => genf(ino, || partitions().into_bytes()),
                 "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
