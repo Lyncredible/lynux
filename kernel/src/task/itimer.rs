@@ -73,6 +73,11 @@ struct Timer {
     seq: u64,
     /// A CPU-time clock: deadlines are in that clock's ns.
     cpu: Option<CpuClock>,
+    /// Armed with TIMER_ABSTIME on a wall clock: follows clock steps.
+    wall: bool,
+    /// How far before boot a step moved the deadline (ns), when it then
+    /// reads 1: the expiry is due, and the next keeps its phase.
+    behind: u64,
 }
 
 /// The current time on a timer's clock (None: its CPU clock's owner is gone).
@@ -162,6 +167,8 @@ fn new_timer(
         sev: (0, signo as i32),
         seq: SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         cpu: None,
+        wall: false,
+        behind: 0,
     }
 }
 
@@ -239,8 +246,28 @@ pub fn settime(p: &Process, id: i32, value: u64, interval: u64, abs: bool) -> KR
         .lock()
         .timers
         .get_mut(&(p.pid, id))
-        .map(|x| arm(x, now, value, interval))
+        .map(|x| {
+            // CLOCK_REALTIME, CLOCK_REALTIME_ALARM, CLOCK_TAI.
+            x.wall = abs && value != 0 && matches!(x.clock, 0 | 8 | 11);
+            x.behind = 0;
+            arm(x, now, value, interval)
+        })
         .ok_or(EINVAL)
+}
+
+/// The wall clock was stepped by `delta` ns: absolute wall-clock timers
+/// keep their wall-clock deadline, so it moves by -delta in monotonic
+/// terms. One now past is due at the next tick, which counts the periods
+/// missed since it as overruns and keeps its phase.
+pub fn clock_was_set(delta: i64) {
+    for x in STATE.lock().timers.values_mut() {
+        if !x.wall || x.deadline == 0 {
+            continue;
+        }
+        let d = x.deadline as i128 - x.behind as i128 - delta as i128;
+        x.deadline = d.max(1) as u64;
+        x.behind = (1 - d).clamp(0, u64::MAX as i128) as u64;
+    }
 }
 
 /// Whether POSIX timer `id` counts CPU time.
@@ -360,10 +387,12 @@ pub fn tick(now: u64) {
             if x.deadline == 0 || x.deadline > now {
                 return true;
             }
-            let missed = match (now - x.deadline).checked_div(x.interval) {
+            // The true deadline, which a clock step may have put before boot.
+            let base = x.deadline as i128 - core::mem::take(&mut x.behind) as i128;
+            let missed = match (now as i128 - base).checked_div(x.interval as i128) {
                 Some(m) => {
-                    x.deadline += (m + 1) * x.interval;
-                    m
+                    x.deadline = (base + (m + 1) * x.interval as i128) as u64;
+                    m.min(u64::MAX as i128) as u64
                 }
                 None => {
                     x.deadline = 0;
