@@ -4115,6 +4115,100 @@ fn pagetypeinfo() -> String {
     out
 }
 
+/// /proc/iomem and /proc/ioports as Linux's r_show: each resource as
+/// "start-end : name", nested two spaces per level, addresses zero
+/// without CAP_SYS_ADMIN. Lynux registers the firmware memory map and
+/// the kernel image's sections, and the legacy ports it or Linux claims
+/// (reserve_standard_io_resources, serial, rtc, vga, PCI conf1); no PCI
+/// bus windows or device BARs.
+fn resources(io: bool) -> String {
+    use core::fmt::Write;
+    unsafe extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+        static __rodata_start: u8;
+        static __rodata_end: u8;
+        static __data_start: u8;
+        static __data_end: u8;
+        static __bss_start: u8;
+        static __bss_end: u8;
+    }
+    let phys = |p: *const u8| p as u64 - crate::KERNEL_VMA;
+    let mut r: Vec<(u32, u64, u64, &str)> = Vec::new();
+    if io {
+        for (s, e, n) in [
+            (0x00, 0x1f, "dma1"),
+            (0x20, 0x21, "pic1"),
+            (0x40, 0x43, "timer0"),
+            (0x50, 0x53, "timer1"),
+            (0x60, 0x60, "keyboard"),
+            (0x64, 0x64, "keyboard"),
+            (0x70, 0x77, "rtc0"),
+            (0x80, 0x8f, "dma page reg"),
+            (0xa0, 0xa1, "pic2"),
+            (0xc0, 0xdf, "dma2"),
+            (0xf0, 0xff, "fpu"),
+            (0x3c0, 0x3df, "vga+"),
+            (0x3f8, 0x3ff, "serial"),
+            (0xcf8, 0xcff, "PCI conf1"),
+        ] {
+            r.push((0, s, e, n));
+        }
+    } else {
+        for (s, e, ty) in crate::mm::frame::e820() {
+            let name = match ty {
+                1 => "System RAM",
+                3 => "ACPI Tables",
+                4 => "ACPI Non-volatile Storage",
+                5 => "Unusable memory",
+                7 => "Persistent Memory",
+                _ => "Reserved",
+            };
+            r.push((0, s, e, name));
+            if ty == 1 {
+                let secs = [
+                    (
+                        &raw const __text_start,
+                        &raw const __text_end,
+                        "Kernel code",
+                    ),
+                    (
+                        &raw const __rodata_start,
+                        &raw const __rodata_end,
+                        "Kernel rodata",
+                    ),
+                    (
+                        &raw const __data_start,
+                        &raw const __data_end,
+                        "Kernel data",
+                    ),
+                    (&raw const __bss_start, &raw const __bss_end, "Kernel bss"),
+                ];
+                for (a, b, n) in secs {
+                    let (a, b) = (phys(a), phys(b));
+                    if b > a && a >= s && b - 1 <= e {
+                        r.push((1, a, b - 1, n));
+                    }
+                }
+            }
+        }
+    }
+    let show = crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN);
+    let w = if io { 4 } else { 8 };
+    let mut out = String::new();
+    for (depth, s, e, n) in r {
+        let (s, e) = if show { (s, e) } else { (0, 0) };
+        let _ = writeln!(
+            out,
+            "{:1$}{s:02$x}-{e:02$x} : {n}",
+            "",
+            depth as usize * 2,
+            w
+        );
+    }
+    out
+}
+
 fn buddyinfo() -> String {
     let mut out = String::new();
     for (name, s, e) in crate::mm::frame::zones() {
@@ -4539,7 +4633,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 46] = [
+    const STATIC: [&str; 48] = [
         "self",
         "thread-self",
         "version",
@@ -4572,6 +4666,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "diskstats",
         "buddyinfo",
         "pagetypeinfo",
+        "iomem",
+        "ioports",
         "zoneinfo",
         "keys",
         "key-users",
@@ -4727,6 +4823,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
+                "iomem" => genf(ino, || resources(false).into_bytes()),
+                "ioports" => genf(ino, || resources(true).into_bytes()),
                 "pagetypeinfo" => Arc::new(GenFile {
                     ino,
                     mode: 0o400,

@@ -26,6 +26,13 @@ echo "ABI head softirqs $(awk 'NR>1{print $1}' /proc/softirqs | one) $(head -1 /
 echo "ABI buddyinfo $(awk '{print $4, NF}' /proc/buddyinfo | one) $(awk '{print $1, $2, $3, length($0)}' /proc/buddyinfo | sort -u | one)"
 echo "ABI pagetypeinfo $(stat -c %a /proc/pagetypeinfo) $(sed 's/ *[0-9][0-9]*/ N/g' /proc/pagetypeinfo | md5sum | cut -c1-12) $(wc -l < /proc/pagetypeinfo)"
 echo "ABI pageblocks $(awk '/^Node 0, zone/ {s = 0; for (i = 5; i <= NF; i++) s += $i; print $4, s}' /proc/pagetypeinfo | one)"
+# Lynux has no PCI bus windows or BARs; the legacy ports and RAM's
+# kernel sections are compared, and zeroed addresses for other users.
+echo "ABI ioports $(stat -c %a /proc/ioports) $(sed 's/^ *[0-9a-f]*-[0-9a-f]* : //' /proc/ioports | grep -Ex 'dma1|pic1|timer0|timer1|keyboard|rtc0|dma page reg|pic2|dma2|fpu|vga\+|serial|PCI conf1' | sort | one)"
+echo "ABI iomem $(stat -c %a /proc/iomem) $(grep -E ': (System RAM|Kernel .*)$' /proc/iomem | sed 's/^\( *\)[0-9a-f]*-[0-9a-f]* : /\1/; s/ /_/g' | uniq | one)"
+for f in iomem ioports; do
+    echo "ABI $f user $(setpriv --reuid=2000 --regid=2000 --clear-groups cat /proc/$f | sed 's/^ *//; s/ : .*//' | sort -u | one)"
+done
 echo "ABI zoneinfo $(sed 's/[0-9][0-9]*/N/g' /proc/zoneinfo | md5sum | cut -c1-12) $(grep -c '^Node' /proc/zoneinfo)"
 echo "ABI slabinfo $(stat -c %a /proc/slabinfo) $(head -2 /proc/slabinfo | md5sum | cut -c1-12) $(awk 'NR>2{print NF}' /proc/slabinfo | sort -u | one)"
 echo "ABI slab-caches $(grep -E '^(UDPv6|TCPv6|UDP|TCP|sock_inode_cache|shmem_inode_cache|filp|files_cache|signal_cache|sighand_cache|task_struct|pid|mm_struct|kmem_cache) ' /proc/slabinfo | awk '{print $1, $4, $5, $6, $8, $9, $10, $11, $12}' | one)"
