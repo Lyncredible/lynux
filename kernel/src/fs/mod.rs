@@ -272,6 +272,10 @@ pub trait Node: Send + Sync {
     fn decode_handle(&self, ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {
         Err(ESTALE)
     }
+    /// The furthest lseek may go (Linux's fixed_size_llseek), if limited.
+    fn seek_max(&self) -> Option<u64> {
+        None
+    }
     /// End position for SEEK_END (block devices: device size, though st_size is 0).
     fn seek_end(&self) -> u64 {
         self.stat().size
