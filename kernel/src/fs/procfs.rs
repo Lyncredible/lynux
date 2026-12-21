@@ -4136,6 +4136,52 @@ fn diskstats() -> String {
     out
 }
 
+/// /proc/slabinfo in SLUB's layout (Linux cache_show), for the caches
+/// whose objects Lynux counts: Linux 7.0's object sizes, objects per slab
+/// and pages per slab, in its order (newest cache first).
+fn slabinfo() -> String {
+    let procs = task::all_processes();
+    let threads: usize = procs.iter().map(|p| p.threads.lock().len()).sum();
+    let socks = crate::net::procnet::slab_socks();
+    let files = crate::fd::NR_FILES.load(core::sync::atomic::Ordering::Relaxed);
+    let p = procs.len();
+    let caches: [(&str, usize, u32, u32, u32); 14] = [
+        ("UDPv6", socks[3], 1472, 22, 8),
+        ("TCPv6", socks[1], 2560, 12, 8),
+        ("UDP", socks[2], 1344, 12, 4),
+        ("TCP", socks[0], 2432, 13, 8),
+        ("sock_inode_cache", socks[4], 832, 19, 4),
+        (
+            "shmem_inode_cache",
+            crate::fs::tmpfs::node_count(),
+            768,
+            21,
+            4,
+        ),
+        ("filp", files, 192, 21, 1),
+        ("files_cache", p, 704, 23, 4),
+        ("signal_cache", p, 1152, 14, 4),
+        ("sighand_cache", p, 2112, 15, 8),
+        ("task_struct", threads, 11008, 2, 8),
+        ("pid", threads, 192, 21, 1),
+        ("mm_struct", p, 1792, 18, 8),
+        // One kmem_cache object per cache listed.
+        ("kmem_cache", 14, 256, 16, 1),
+    ];
+    let mut out = String::from(
+        "slabinfo - version: 2.1\n# name            <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : tunables <limit> <batchcount> <sharedfactor> : slabdata <active_slabs> <num_slabs> <sharedavail>\n",
+    );
+    for (name, active, size, per, pages) in caches {
+        let slabs = active.div_ceil(per as usize);
+        let num = slabs * per as usize;
+        out += &format!(
+            "{name:<17} {active:>6} {num:>6} {size:>6} {per:>4} {pages:>4} : tunables {:>4} {:>4} {:>4} : slabdata {slabs:>6} {slabs:>6} {:>6}\n",
+            0, 0, 0, 0
+        );
+    }
+    out
+}
+
 /// /proc/devices: the character and block majors Lynux registers, in
 /// Linux's chrdev_show / blkdev_show layout.
 const DEVICES: &str = "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n  7 vcs\n128 ptm\n136 pts\n248 rtc\n\nBlock devices:\n254 virtblk\n";
@@ -4236,7 +4282,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 31] = [
+    const STATIC: [&str; 32] = [
         "self",
         "thread-self",
         "version",
@@ -4259,6 +4305,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "interrupts",
         "softirqs",
         "pressure",
+        "slabinfo",
         "tty",
         "consoles",
         "execdomains",
@@ -4425,6 +4472,12 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                             which: PSI[i],
                         }))
                     }),
+                }),
+                "slabinfo" => Arc::new(GenFile {
+                    ino,
+                    mode: 0o400,
+                    owner: None,
+                    genf: Box::new(|| slabinfo().into_bytes()),
                 }),
                 "tty" => tty_dir(ino),
                 "consoles" => genf(ino, || consoles().into_bytes()),

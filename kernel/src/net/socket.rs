@@ -625,6 +625,8 @@ struct St {
 }
 
 pub struct InetSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     /// The last datagram received: destination address, ipi_spec_dst and
     /// interface index (IP_PKTINFO, IPV6_RECVPKTINFO).
@@ -697,6 +699,7 @@ impl InetSocket {
             0
         };
         let s = Arc::new(InetSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             rx_dst: SpinLock::new(None),
             rx_stamp: Default::default(),

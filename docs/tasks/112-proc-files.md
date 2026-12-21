@@ -28,7 +28,9 @@ machine, time or pids are left out).
   order 0-10, as a buddy allocator would hold them.
 - [x] zoneinfo in Linux's layout: free pages and watermarks per zone;
   event counters read 0.
-- [ ] slabinfo (diskstats and partitions are task 43).
+- [x] slabinfo: SLUB's layout, mode 0400, with Linux 7.0's sizes for the
+  caches Lynux counts (sockets, tmpfs inodes, files, processes, threads).
+  Diskstats and partitions are task 43.
 - [x] net/protocols (socket kinds Lynux has, with in-use counts), xfrm_stat,
   rt_acct, anycast6, connector, ip6_flowlabel, the multicast routing
   tables, mcfilter(6) and wireless (`proc-net`, as Linux 7.0's).

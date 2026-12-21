@@ -12,6 +12,9 @@ def register(test):
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
+    test("slabsock", "init=/tests/slabsock", [
+        "open +7 udp +1", "netlink closed +6", "all closed +0", "TEST PASS slabsock",
+    ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0"s.
     test("psitrig", "init=/tests/psitrig", [
         "mode 666",
@@ -109,6 +112,14 @@ def register(test):
         "TEST PASS mcproc",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("futexstep", "init=/tests/futexstep", [
+        "realtime forward -1 Connection timed out within 1",
+        "realtime back 0  within 4",
+        "monotonic forward -1 Connection timed out within 2",
+        "racing steps late 0",
+        "TEST PASS futexstep",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("unotify", "init=/tests/unotify", [
         "avail 0 ",
         "kid tsync-listener -1 EINVAL",
@@ -143,6 +154,8 @@ def register(test):
         "kid exit 0",
         "orphan poll 10",
         "orphan recv -1 ENOENT",
+        "full listener -1 errno24 filters 1",
+        "after close listener fd 15 filters 2",
         "TEST PASS unotify",
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
