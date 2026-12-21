@@ -4070,6 +4070,51 @@ fn zoneinfo() -> String {
     out
 }
 
+/// /proc/pagetypeinfo as Linux's pagetypeinfo_show: Lynux has no migrate
+/// types, so every free block and every pageblock counts as Movable.
+fn pagetypeinfo() -> String {
+    use core::fmt::Write;
+    const TYPES: [&str; 6] = [
+        "Unmovable",
+        "Movable",
+        "Reclaimable",
+        "HighAtomic",
+        "CMA",
+        "Isolate",
+    ];
+    let zones = crate::mm::frame::zones();
+    let mut out = String::from("Page block order: 9\nPages per block:  512\n\n");
+    let _ = write!(out, "{:<43} ", "Free pages count per migrate type at order");
+    for o in 0..11 {
+        let _ = write!(out, "{o:>6} ");
+    }
+    out += "\n";
+    for (name, s, e) in &zones {
+        let counts = crate::mm::frame::buddy_counts(*s, *e);
+        for t in TYPES {
+            let _ = write!(out, "Node {:>4}, zone {name:>8}, type {t:>12} ", 0);
+            for c in &counts {
+                let _ = write!(out, "{:>6} ", if t == "Movable" { *c } else { 0 });
+            }
+            out += "\n";
+        }
+    }
+    let _ = write!(out, "\n{:<23}", "Number of blocks type ");
+    for t in TYPES {
+        let _ = write!(out, "{t:>12} ");
+    }
+    out += "\n";
+    for (name, s, e) in &zones {
+        let blocks = (e - (*s).max(1)).div_ceil(512);
+        let _ = write!(out, "Node 0, zone {name:>8} ");
+        for t in TYPES {
+            let _ = write!(out, "{:>12} ", if t == "Movable" { blocks } else { 0 });
+        }
+        out += "\n";
+    }
+    out
+}
+
 fn buddyinfo() -> String {
     let mut out = String::new();
     for (name, s, e) in crate::mm::frame::zones() {
@@ -4494,7 +4539,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 45] = [
+    const STATIC: [&str; 46] = [
         "self",
         "thread-self",
         "version",
@@ -4526,6 +4571,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "partitions",
         "diskstats",
         "buddyinfo",
+        "pagetypeinfo",
         "zoneinfo",
         "keys",
         "key-users",
@@ -4681,6 +4727,12 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
+                "pagetypeinfo" => Arc::new(GenFile {
+                    ino,
+                    mode: 0o400,
+                    owner: None,
+                    genf: Box::new(|| pagetypeinfo().into_bytes()),
+                }),
                 "interrupts" => genf(ino, || interrupts().into_bytes()),
                 "softirqs" => genf(ino, || softirqs().into_bytes()),
                 "pressure" => Arc::new(Dir {
