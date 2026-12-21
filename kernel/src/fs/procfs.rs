@@ -3376,15 +3376,27 @@ fn cpuinfo() -> String {
     let vendor = String::from_utf8_lossy(&vendor).into_owned();
     let (sig, misc, _, _) = cpuid(1, 0);
     let base_family = (sig >> 8) & 0xf;
-    let family = base_family + if base_family == 0xf { (sig >> 20) & 0xff } else { 0 };
-    let model = ((sig >> 4) & 0xf) | if base_family >= 6 { ((sig >> 16) & 0xf) << 4 } else { 0 };
+    let family = base_family
+        + if base_family == 0xf {
+            (sig >> 20) & 0xff
+        } else {
+            0
+        };
+    let model = ((sig >> 4) & 0xf)
+        | if base_family >= 6 {
+            ((sig >> 16) & 0xf) << 4
+        } else {
+            0
+        };
     let stepping = sig & 0xf;
     let ext = cpuid(0x8000_0000, 0).0;
     let name = if ext >= 0x8000_0004 {
         let b: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
             .flat_map(|l| {
                 let r = cpuid(l, 0);
-                [r.0, r.1, r.2, r.3].into_iter().flat_map(|x| x.to_le_bytes())
+                [r.0, r.1, r.2, r.3]
+                    .into_iter()
+                    .flat_map(|x| x.to_le_bytes())
             })
             .take_while(|&c| c != 0)
             .collect();
@@ -3406,10 +3418,25 @@ fn cpuinfo() -> String {
     // Power flags (CPUID 0x80000007 EDX), as Linux's x86_power_flags; bit 8
     // (invariant TSC) prints nothing.
     const POWER: [&str; 13] = [
-        "ts", "fid", "vid", "ttp", "tm", "stc", "100mhzsteps", "hwpstate", "", "cpb", "eff_freq_ro",
-        "proc_feedback", "acc_power",
+        "ts",
+        "fid",
+        "vid",
+        "ttp",
+        "tm",
+        "stc",
+        "100mhzsteps",
+        "hwpstate",
+        "",
+        "cpb",
+        "eff_freq_ro",
+        "proc_feedback",
+        "acc_power",
     ];
-    let pm = if ext >= 0x8000_0007 { cpuid(0x8000_0007, 0).3 } else { 0 };
+    let pm = if ext >= 0x8000_0007 {
+        cpuid(0x8000_0007, 0).3
+    } else {
+        0
+    };
     let mut power = String::new();
     for i in 0..32 {
         if pm & (1 << i) != 0 {
@@ -3421,7 +3448,11 @@ fn cpuinfo() -> String {
         }
     }
     let cache = cache_kb();
-    let fpu = if flags.split(' ').any(|f| f == "fpu") { "yes" } else { "no" };
+    let fpu = if flags.split(' ').any(|f| f == "fpu") {
+        "yes"
+    } else {
+        "no"
+    };
     let mut out = String::new();
     for c in 0..n {
         let apic = crate::smp::cpu(c)
