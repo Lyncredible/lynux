@@ -9,8 +9,11 @@
   follow; TFD_TIMER_CANCEL_ON_SET reads ECANCELED once.
 - [x] /dev/rtc0 (CMOS): RTC_RD_TIME, RTC_SET_TIME (EACCES without
   CAP_SYS_TIME, rtc_valid_tm), single opener; no interrupts (EINVAL).
-- [ ] Absolute realtime POSIX timers and futex waits don't follow steps;
-  frequency adjustments are recorded only.
+- [x] Absolute CLOCK_REALTIME(_ALARM) POSIX timers follow steps; missed
+  periods become overruns, the phase is kept (test `timerstep`, as Linux
+  7.0).
+- [ ] Absolute realtime futex waits don't follow steps; frequency
+  adjustments are recorded only.
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's
