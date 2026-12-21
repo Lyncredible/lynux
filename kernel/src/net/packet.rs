@@ -156,6 +156,8 @@ enum Room {
 }
 
 pub struct PacketSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     ty: u32,
     ns: Arc<NetNs>,
@@ -216,6 +218,7 @@ impl PacketSocket {
             return Err(EPERM);
         }
         let s = Arc::new(PacketSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             ty,
             ns,

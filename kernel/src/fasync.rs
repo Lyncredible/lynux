@@ -91,11 +91,12 @@ pub fn setown(f: &File, ty: OwnerType, nr: i32) -> KResult<()> {
     } else {
         let ns = crate::pidns::current();
         let id = ns.global(nr as u32).ok_or(ESRCH)?;
-        // find_vpid: any task, group or session with that number.
+        // find_vpid: any task, group or session with that number; a
+        // zombie's pid stays until it is reaped.
         let found = crate::task::find_task(id).is_some()
             || crate::task::all_processes()
                 .iter()
-                .any(|p| p.pgid() == id || p.sid() == id);
+                .any(|p| p.pid == id || p.pgid() == id || p.sid() == id);
         if !found {
             return Err(ESRCH);
         }

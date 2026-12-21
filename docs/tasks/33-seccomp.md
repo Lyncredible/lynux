@@ -12,7 +12,14 @@
   traced; GET_SYSCALL_INFO op SECCOMP), LOG, ALLOW.
 - [x] Needs no_new_privs or CAP_SYS_ADMIN; inherited over clone, kept over
   exec; TSYNC (and TSYNC_ESRCH); `/proc/<pid>/status` Seccomp fields.
-- [ ] USER_NOTIF / NEW_LISTENER (EINVAL), SPEC_ALLOW is accepted as a no-op.
+- [x] USER_NOTIF with NEW_LISTENER (`unotify.rs`): one listener per
+  chain (EBUSY), fd O_CLOEXEC; ioctls RECV (zeroed buffer, ENOENT once no
+  task uses the filter), SEND (CONTINUE, error-or-value, EINPROGRESS),
+  ID_VALID, ADDFD (SETFD, SEND; installed by the waiting task), SET_FLAGS;
+  poll IN/OUT/HUP; WAIT_KILLABLE_RECV; closing the listener answers ENOSYS;
+  a signal withdraws the notification and restarts the syscall. Test
+  `unotify` (as Linux 7.0).
+- [ ] SPEC_ALLOW is accepted as a no-op.
 - Tests: `seccomp` (every action and mode, vs reference Linux); `strace`
   `--seccomp-bpf` across fork/exec, checking the tracee runs filtered.
 - [x] Review fixes: after a seccomp ptrace stop the syscall is rechecked

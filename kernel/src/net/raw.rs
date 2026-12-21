@@ -58,6 +58,8 @@ struct St {
 }
 
 pub struct RawSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     v6: bool,
     proto: u8,
@@ -135,6 +137,7 @@ impl RawSocket {
         }
         let proto = proto as u8;
         let s = Arc::new(RawSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             v6,
             proto,

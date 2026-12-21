@@ -54,6 +54,18 @@ pub struct Filter {
     log: bool,
     /// Instructions on the path to the root (with the per-filter penalty).
     path_len: usize,
+    /// SECCOMP_FILTER_FLAG_NEW_LISTENER: where USER_NOTIF results go.
+    notif: Option<Arc<crate::unotify::Listener>>,
+    /// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV.
+    killable: bool,
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        if let Some(l) = &self.notif {
+            l.orphan();
+        }
+    }
 }
 
 /// A thread's seccomp state.
@@ -276,19 +288,25 @@ fn rank(r: u32) -> i32 {
 }
 
 /// Run every filter of the chain; the most restrictive result.
-fn evaluate(f: &Arc<Filter>, data: &[u8; DATA_SIZE as usize]) -> (u32, bool) {
+/// Also the filter that chose it.
+fn evaluate<'a>(
+    f: &'a Arc<Filter>,
+    data: &[u8; DATA_SIZE as usize],
+) -> (u32, bool, Option<&'a Arc<Filter>>) {
     let mut best = RET_ALLOW;
     let mut log = false;
+    let mut by = None;
     let mut cur = Some(f);
     while let Some(x) = cur {
         let r = run(&x.prog, data);
         if rank(r) < rank(best) {
             best = r;
             log = x.log;
+            by = Some(x);
         }
         cur = x.prev.as_ref();
     }
-    (best, log)
+    (best, log, by)
 }
 
 fn seccomp_data(nr: u64, a: &[u64; 6], ip: u64) -> [u8; DATA_SIZE as usize] {
@@ -388,7 +406,8 @@ fn filter(
     a: &mut [u64; 6],
     retraced: bool,
 ) -> Decision {
-    let (r, log) = evaluate(f, &seccomp_data(*nr, a, tf.rip));
+    let d = seccomp_data(*nr, a, tf.rip);
+    let (r, log, by) = evaluate(f, &d);
     let data = r & DATA;
     let v = match r & ACTION_FULL {
         RET_ALLOW => Verdict::Run,
@@ -423,7 +442,13 @@ fn filter(
             let now = current().inner.lock().seccomp.filter.clone();
             return filter(tf, &now.unwrap_or_else(|| f.clone()), nr, a, true);
         }
-        RET_USER_NOTIF => Verdict::Skip(errno_ret(ENOSYS.0 as u32)), // no listener
+        RET_USER_NOTIF => match by.and_then(|b| b.notif.clone().map(|l| (l, b.killable))) {
+            None => Verdict::Skip(errno_ret(ENOSYS.0 as u32)), // no listener
+            Some((l, killable)) => match l.notify(d, killable) {
+                crate::unotify::Outcome::Run => Verdict::Run,
+                crate::unotify::Outcome::Ret(v) => Verdict::Skip(v),
+            },
+        },
         RET_KILL_THREAD => {
             if log {
                 crate::kprintln!("audit: seccomp syscall={} killed", *nr);
@@ -455,8 +480,8 @@ pub fn sys_seccomp(op: u32, flags: u32, args: u64) -> KResult<u64> {
             }
             let act: u32 = uaccess::read(args)?;
             match act {
-                RET_KILL_PROCESS | RET_KILL_THREAD | RET_TRAP | RET_ERRNO | RET_TRACE | RET_LOG
-                | RET_ALLOW => Ok(0),
+                RET_KILL_PROCESS | RET_KILL_THREAD | RET_TRAP | RET_ERRNO | RET_USER_NOTIF
+                | RET_TRACE | RET_LOG | RET_ALLOW => Ok(0),
                 _ => Err(EOPNOTSUPP),
             }
         }
@@ -498,8 +523,10 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
     if flags & !all != 0 {
         return Err(EINVAL);
     }
-    // No user-space notification listener (seccomp_unotify) yet.
-    if flags & (FLAG_NEW_LISTENER | FLAG_WAIT_KILLABLE_RECV) != 0 {
+    let listen = flags & FLAG_NEW_LISTENER != 0;
+    if (listen && flags & FLAG_TSYNC != 0 && flags & FLAG_TSYNC_ESRCH == 0)
+        || (flags & FLAG_WAIT_KILLABLE_RECV != 0 && !listen)
+    {
         return Err(EINVAL);
     }
     let t = current_arc();
@@ -524,10 +551,59 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
         })
         .collect();
     check(&mut prog)?;
+    // The listener's descriptor first, so a full table fails (EMFILE)
+    // before any filter is attached (Linux seccomp_set_mode_filter).
+    let files = t.files();
+    let fd = match listen {
+        true => {
+            let limit = t.process.rlimits.lock()[7].0 as usize;
+            Some(files.lock().reserve(limit)?)
+        }
+        false => None,
+    };
+    let r = attach(&t, flags, prog, listen);
+    match (fd, r) {
+        (Some(fd), Ok(Attached::Listener(l))) => {
+            let f = crate::fd::File::new(l, crate::fd::O_RDWR, "anon_inode:seccomp notify".into());
+            files.lock().install(fd, f, true);
+            Ok(fd as u64)
+        }
+        (fd, r) => {
+            if let Some(fd) = fd {
+                files.lock().unreserve(fd);
+            }
+            r.map(|a| match a {
+                Attached::Ret(v) => v,
+                Attached::Listener(_) => unreachable!(),
+            })
+        }
+    }
+}
+
+enum Attached {
+    Ret(u64),
+    Listener(Arc<crate::unotify::Listener>),
+}
+
+/// Attach filter `prog` to the current thread (or all, TSYNC).
+fn attach(
+    t: &Arc<crate::task::Task>,
+    flags: u32,
+    prog: Vec<Insn>,
+    listen: bool,
+) -> KResult<Attached> {
     let _g = TSYNC.lock();
     let cur = t.inner.lock().seccomp.clone();
     if cur.mode == MODE_STRICT {
         return Err(EINVAL);
+    }
+    // One listener per filter chain.
+    let mut c = cur.filter.as_ref();
+    while let Some(x) = c {
+        if listen && x.notif.is_some() {
+            return Err(EBUSY);
+        }
+        c = x.prev.as_ref();
     }
     let path_len = prog.len() + 4 + cur.filter.as_ref().map_or(0, |f| f.path_len);
     if path_len > MAX_INSNS_PER_PATH {
@@ -538,11 +614,14 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
         prev: cur.filter.clone(),
         log: flags & FLAG_LOG != 0,
         path_len,
+        notif: listen.then(crate::unotify::Listener::new),
+        killable: flags & FLAG_WAIT_KILLABLE_RECV != 0,
     });
+    let listener = f.notif.clone();
     let threads = t.process.threads.lock().clone();
     if flags & FLAG_TSYNC != 0 {
         // Every other thread must be on an ancestor of our filter chain.
-        for o in threads.iter().filter(|o| !Arc::ptr_eq(o, &t)) {
+        for o in threads.iter().filter(|o| !Arc::ptr_eq(o, t)) {
             let s = o.inner.lock().seccomp.clone();
             let ok = s.mode != MODE_STRICT
                 && match &s.filter {
@@ -564,7 +643,7 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
                 return if flags & FLAG_TSYNC_ESRCH != 0 {
                     Err(ESRCH)
                 } else {
-                    Ok(crate::pidns::vnr(o.tid) as u64)
+                    Ok(Attached::Ret(crate::pidns::vnr(o.tid) as u64))
                 };
             }
         }
@@ -578,5 +657,9 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
         i.seccomp.mode = MODE_FILTER;
         i.seccomp.filter = Some(f);
     }
-    Ok(0)
+    drop(_g);
+    Ok(match listener {
+        None => Attached::Ret(0),
+        Some(l) => Attached::Listener(l),
+    })
 }

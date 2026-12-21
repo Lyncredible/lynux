@@ -10,6 +10,25 @@ pub mod mcast;
 pub mod netlink;
 pub mod packet;
 pub mod procnet;
+
+/// Live sockets of every kind (Linux's sock_inode_cache objects).
+pub static SOCKETS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Held by each socket: counts it in SOCKETS while it lives.
+pub struct SockLive(());
+
+impl SockLive {
+    pub fn new() -> SockLive {
+        SOCKETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        SockLive(())
+    }
+}
+
+impl Drop for SockLive {
+    fn drop(&mut self) {
+        SOCKETS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 pub mod raw;
 pub mod rxmeta;
 pub mod socket;
