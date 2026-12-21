@@ -3609,7 +3609,11 @@ fn pressure(which: &str) -> String {
         task::all_processes()
             .iter()
             .flat_map(|p| p.threads.lock().clone())
-            .map(|t| t.sched_stat.run_delay.load(core::sync::atomic::Ordering::Relaxed))
+            .map(|t| {
+                t.sched_stat
+                    .run_delay
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            })
             .sum::<u64>()
             / 1000
     } else {
@@ -3643,7 +3647,10 @@ fn interrupts() -> String {
     }
     out += "\n";
     for (irq, name) in [(0usize, "timer"), (1, "i8042"), (4, "ttyS0")] {
-        out += &format!("{irq:>prec$}:{}   XT-PIC {irq:>3}-edge      {name}\n", irq_counts(irq));
+        out += &format!(
+            "{irq:>prec$}:{}   XT-PIC {irq:>3}-edge      {name}\n",
+            irq_counts(irq)
+        );
     }
     let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
     let rows: [(&str, Option<usize>, &str); 19] = [
@@ -3694,7 +3701,8 @@ fn softirqs() -> String {
     out += "\n";
     let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
     for name in [
-        "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER", "RCU",
+        "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER",
+        "RCU",
     ] {
         let counts = if name == "TIMER" {
             irq_counts(crate::smp::IRQ_LOC)
@@ -3883,9 +3891,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     count_subdirs: false,
                     self_access: false,
                     parent: None,
-                    list: Box::new(|| {
-                        PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()
-                    }),
+                    list: Box::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
                     get: Box::new(|n| {
                         let i = PSI.iter().position(|x| *x == n).ok_or(ENOENT)?;
                         Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
