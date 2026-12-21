@@ -649,7 +649,11 @@ impl SocketOps for UnixSocket {
                 if passcred {
                     anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
                 }
-                if !peek {
+                if peek {
+                    // Each peek installs new descriptors for the files in
+                    // flight, leaving them queued (Linux's unix_peek_fds).
+                    anc.fds = m.fds.clone();
+                } else {
                     let m = s.msgs.pop_front().unwrap();
                     s.bytes -= m.data.len();
                     anc.fds = m.fds;
@@ -689,6 +693,7 @@ impl SocketOps for UnixSocket {
                     buf[done..done + k].copy_from_slice(&avail[..k]);
                     done += k;
                     if peek {
+                        anc.fds.extend(m.fds.iter().cloned());
                         i += 1;
                     } else {
                         let m = &mut s.msgs[i];
