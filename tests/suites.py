@@ -78,6 +78,26 @@ def register(test):
         "TEST PASS psitrig",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("prockeys", "init=/tests/prockeys", [
+        "SES I--Q---     1 perm 3f130000     0     0 keyring   ses1: 4",
+        "K1  I--Q---     1 perm 3f010000     0     0 user      k1: 3",
+        "R1  I--Q---     1 perm 3f010000     0     0 keyring   r1: 2",
+        "K2  I--Q---     1 perm 3f010000     0     0 user      k2: 5",
+        "K3  I--Q---     1   2m 3f010000     0     0 user      k3: 1",
+        "K4  IR-Q---     1 expd 3f010000     0     0 user      k4: 0",
+        "users 0: use>=n:1 n=ni:1 qn>=6:1 max 1000000 25000000",
+        "user I--Q---     1 perm 3f130000  1000  1000 keyring   ses2: 1",
+        "user I--Q---     1 perm 3f010000  1000  1000 user      u1: 2",
+        "user sees root's 0",
+        "users 1000: 2 2/2 2/2 max 200 20000",
+        "user sees k5 1",
+        "ns I--Q--- perm 3f010000     0     0 user      u1: 2",
+        "ns I--Q--- perm 3f130000     0     0 keyring   ses2: 1",
+        "ns sees k5 0",
+        "ns users 0: 2 2/2 2/2 max 200 20000",
+        "TEST PASS prockeys",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("nlproc", "init=/tests/nlproc", [
         "bound header sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode",
         "bound row eth=0 pid-is-tgid=1 groups=5 rmem=0 wmem=0 dump=0 locks=2 drops=0 ino-at=83",
@@ -116,6 +136,19 @@ def register(test):
         "dual v6-hoplimit: n=1 flags=0 clen=0",
         "dual +ip-ttl+tos: n=1 flags=0 clen=48 [0/2 len=20 v=64] [0/1 len=17 v=0]",
         "TEST PASS recvttl",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("timerstep", "init=/tests/timerstep", [
+        "overdue fired 1 overrun 0",
+        "overdue next ~51s 1",
+        "abs forward fired 1",
+        "abs back fired 0",
+        "abs back remaining ~100s 1",
+        "periodic fired 1 overrun 9",
+        "periodic phase kept 1",
+        "rel fired early 0",
+        "rel fired later 1",
+        "TEST PASS timerstep",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("origdst", "init=/tests/origdst", [
@@ -207,6 +240,59 @@ def register(test):
         "full listener -1 errno24 filters 1",
         "after close listener fd 15 filters 2",
         "TEST PASS unotify",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("proctop2", "init=/bin/sh -- /tests/proctop2.sh", [
+        'dma -r--r--r-- 0 1',
+        'fb -r--r--r-- 0 1',
+        'mdstat -r--r--r-- 0 1',
+        'latency_stats -rw-r--r-- 0 1',
+        'bootconfig -r--r--r-- 0 1',
+        'schedstat -r--r--r-- 0 1',
+        'sysrq-trigger --w------- 0 1',
+        'kmsg -r-------- 0 1',
+        'dma:  4: cascade',
+        'mdstat: Personalities : ',
+        'mdstat: unused devices: <none>',
+        'latency_stats: Latency Top version : v0.1',
+        'latency_stats write: 0',
+        'version 17',
+        'schedstat timestamp: ok',
+        'schedstat cpu lines: 2',
+        'schedstat: domain0 MC 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0',
+        'schedstat: domain0 MC 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0',
+        'sysrq write: 0',
+        'sysrq read: Input/output error',
+        'kmsg read: 1',
+        'acpi dr-xr-xr-x 2: . .. wakeup ',
+        'driver dr-xr-xr-x 2: . .. rtc ',
+        'fs dr-xr-xr-x 5: . .. ext4 jbd2 nfsd ',
+        'fs/ext4 dr-xr-xr-x 2: . .. ',
+        'fs/jbd2 dr-xr-xr-x 2: . .. ',
+        'fs/nfsd dr-xr-xr-x 2: . .. ',
+        'acpi/wakeup -rw-r--r--',
+        'wakeup: Device\tS-state\t  Status   Sysfs node',
+        'wakeup write: 0',
+        'driver/rtc -r--r--r--',
+        'rtc: rtc_time\t: HH:MM:SS',
+        'rtc: rtc_date\t: YYYY-MM-DD',
+        'rtc: alrm_time\t: HH:MM:SS',
+        'rtc: alrm_date\t: YYYY-MM-DD',
+        'rtc: alarm_IRQ\t: no',
+        'rtc: alrm_pending\t: no',
+        'rtc: update IRQ enabled\t: no',
+        'rtc: periodic IRQ enabled\t: no',
+        'rtc: periodic IRQ frequency\t: 1024',
+        'rtc: max user IRQ frequency\t: 64',
+        'rtc: 24hr\t\t: yes',
+        'rtc: periodic_IRQ\t: no',
+        'rtc: update_IRQ\t: no',
+        'rtc: HPET_emulated\t: yes',
+        'rtc: BCD\t\t: yes',
+        'rtc: DST_enable\t: no',
+        'rtc: periodic_freq\t: 1024',
+        'rtc: batt_status\t: okay',
+        'TEST PASS proctop2',
     ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.

@@ -9,6 +9,9 @@ machine, time or pids are left out).
   directories.
 - [x] stat, loadavg, uptime, swaps, modules, sysvipc, net/dev, net/snmp,
   net/tcp, net/unix.
+- [x] keys and key-users: Linux's layouts, keys shown by view permission with
+  possession (test `prockeys`, output as Linux 7.0's). No use counts are
+  kept (shown as 1) and every key counts toward its owner's quota.
 - [x] net/netlink: the kernel rtnetlink socket and the bound sockets of
   the namespace (test `nlproc`, fields and layout as Linux 7.0's).
 - [x] meminfo and vmstat: every key of Linux 7.0, in order and layout.
@@ -38,8 +41,16 @@ machine, time or pids are left out).
   first, with member counts (test `mcproc`, lo's as Linux 7.0's). No IGMP
   or MLD reports are sent, so timers and reporters stay 0.
 - [ ] /proc/net files that list routes: ipv6_route, rt6_stats, fib_trie,
-  fib_triestat, and the dev_snmp6, netfilter and stat directories; the
-  rest of /proc's top level.
+  fib_triestat, and the dev_snmp6, netfilter and stat directories (#250).
+- [x] dma (cascade), fb, bootconfig, mdstat (empty), latency_stats (off;
+  writes taken), schedstat (version 17, run time per CPU, MC domain),
+  sysrq-trigger (write-only, keys ignored), kmsg (syslog READ, CAP_SYSLOG)
+  (test `proctop2`, as Linux 7.0).
+- [x] acpi/wakeup (no devices; writes taken), driver/rtc (the CMOS
+  clock), fs/{ext4,jbd2,nfsd} (empty) (test `proctop2`).
+- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, iomem,
+  ioports, irq, kallsyms, kcore, kpage*, mtrr, pagetypeinfo, scsi,
+  timer_list, vmallocinfo).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
