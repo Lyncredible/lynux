@@ -128,5 +128,6 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 107 | [Syscalls with bad arguments fail as Linux](tasks/107-bad-args.md) | [~] |
 | 108 | [CPU-time timers](tasks/108-cpu-timers.md) | [~] |
 | 109 | [/proc/sys as Linux lays it out](tasks/109-sysctl.md) | [~] |
+| 110 | [Process tools as on Linux](tasks/110-proc-tools.md) | [~] |
 | 111 | [Namespace ids as Linux 7.0](tasks/111-ns-ids.md) | [~] |
 | 113 | [ramfs](tasks/113-ramfs.md) | [x] |

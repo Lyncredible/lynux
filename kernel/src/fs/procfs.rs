@@ -3361,6 +3361,44 @@ impl Node for Denied {
     }
 }
 
+/// /proc/partitions as Linux's show_partition: disks and partitions with
+/// their size in KiB.
+fn partitions() -> String {
+    let mut out = String::from("major minor  #blocks  name\n\n");
+    for d in crate::blk::all() {
+        out += &format!(
+            "{:4}  {:7} {:10} {}\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.sectors / 2,
+            d.name
+        );
+    }
+    out
+}
+
+/// /proc/diskstats as Linux's diskstats_show: I/O counts and sectors; the
+/// times, merges, in-flight, discard and flush-time fields read 0.
+fn diskstats() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut out = String::new();
+    for d in crate::blk::all() {
+        let io: [u64; 5] = core::array::from_fn(|i| d.io[i].load(Relaxed));
+        out += &format!(
+            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 {} 0\n",
+            d.rdev >> 8,
+            d.rdev & 0xff,
+            d.name,
+            io[0],
+            io[1],
+            io[2],
+            io[3],
+            io[4]
+        );
+    }
+    out
+}
+
 pub fn root() -> Arc<dyn Node> {
     root_with(None)
 }
@@ -3368,7 +3406,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 19] = [
+    const STATIC: [&str; 21] = [
         "self",
         "thread-self",
         "version",
@@ -3388,6 +3426,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "sysvipc",
         "swaps",
         "modules",
+        "partitions",
+        "diskstats",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -3525,6 +3565,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec()
                 }),
                 "modules" => genf(ino, Vec::new),
+                "partitions" => genf(ino, || partitions().into_bytes()),
+                "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
                 "net" => Arc::new(Link {
                     ino,
@@ -3941,7 +3983,7 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
     ("kernel/version", 0o444, "#1 SMP Lynux"),
     ("kernel/warn_limit", 0o644, "0"),
     ("kernel/watchdog", 0o644, "1"),
-    ("kernel/watchdog_cpumask", 0o644, "0"),
+    ("kernel/watchdog_cpumask", 0o644, "@cpus"),
     ("kernel/watchdog_thresh", 0o644, "10"),
     ("kernel/keys/gc_delay", 0o644, "300"),
     ("kernel/keys/maxbytes", 0o644, "20000"),
@@ -4002,6 +4044,8 @@ fn sysctl_default(def: &str) -> String {
         "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
         "@ns-max" => format!("{}", task::threads_max() / 2),
         "@ns_last_pid" => format!("{}", task::last_tid()),
+        // Every possible CPU, as Linux watchdog_cpumask defaults.
+        "@cpus" => crate::smp::cpu_list(),
         d => d.to_string(),
     }
 }
