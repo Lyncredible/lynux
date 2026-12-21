@@ -343,7 +343,9 @@ fn install(a: &AddFd) -> KResult<u64> {
         if a.fd as usize >= limit.min(crate::fd::MAX_FDS) {
             return Err(EBADF);
         }
-        let old = files.lock().set(a.fd as i32, a.file.clone(), a.cloexec);
+        let old = files
+            .lock()
+            .replace(a.fd as i32, a.file.clone(), a.cloexec)?;
         drop(old);
         Ok(a.fd as u64)
     } else {

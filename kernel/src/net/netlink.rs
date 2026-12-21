@@ -124,6 +124,8 @@ struct Inner {
 }
 
 pub struct NetlinkSocket {
+    /// Counted in /proc/slabinfo's sock_inode_cache.
+    _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
     ty: u32,
     proto: u32,
@@ -142,6 +144,7 @@ impl NetlinkSocket {
             return Err(EPROTONOSUPPORT);
         }
         let s = Arc::new(NetlinkSocket {
+            _live: super::SockLive::new(),
             timeouts: Default::default(),
             ty,
             proto,

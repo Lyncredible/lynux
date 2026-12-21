@@ -89,12 +89,59 @@ static SYS_TZ: crate::sync::SpinLock<[i32; 2]> = crate::sync::SpinLock::new([0, 
 static CLOCK_WQ: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
 static CLOCK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// An absolute deadline: monotonic ns, or wall-clock (CLOCK_REALTIME) ns,
+/// which a clock step moves.
+#[derive(Clone, Copy)]
+pub enum Deadline {
+    Mono(u64),
+    Wall(u64),
+}
+
+/// wait_event with a deadline that may be on the wall clock: woken by a
+/// clock step, the wait goes on until the new wall-clock deadline.
+pub fn wait_until<T>(
+    queues: &[&crate::task::wait::WaitQueue],
+    dl: Option<Deadline>,
+    interruptible: bool,
+    mut cond: impl FnMut() -> Option<T>,
+) -> Result<T, crate::task::wait::WaitError> {
+    use crate::task::wait::{WaitError, wait_event};
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    let t = match dl {
+        None => return wait_event(queues, None, interruptible, cond),
+        Some(Deadline::Mono(m)) => return wait_event(queues, Some(m), interruptible, cond),
+        Some(Deadline::Wall(t)) => t,
+    };
+    let mut qs = queues.to_vec();
+    qs.push(&CLOCK_WQ);
+    loop {
+        // The sequence first: a step after this load changes it, so the
+        // check below (made once registered) catches it even if the step's
+        // wake came before. Acquire pairs with step_clock's Release, so a
+        // step this load sees is in the time read next.
+        let seq = CLOCK_SEQ.load(Acquire);
+        let now = realtime_ns();
+        if now >= t {
+            return cond().ok_or(WaitError::TimedOut);
+        }
+        let m = monotonic_ns() + (t - now);
+        match wait_event(&qs, Some(m), interruptible, || match cond() {
+            Some(v) => Some(Some(v)),
+            None => (CLOCK_SEQ.load(Relaxed) != seq).then_some(None),
+        }) {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) | Err(WaitError::TimedOut) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Step the wall clock to `ns` and let what depends on it follow.
 fn step_clock(ns: u64) {
     let d = crate::arch::time::set_realtime(ns);
     crate::timerfd::clock_was_set(d);
     crate::task::itimer::clock_was_set(d);
-    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
     CLOCK_WQ.wake_all();
 }
 
@@ -400,25 +447,12 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
         return cpu_nanosleep(id, flags & 1 != 0, ns, rem);
     }
     if flags & 1 != 0 && matches!(id, 0 | 8 | 11) {
-        // Absolute wall-clock time: woken early by a clock step, recheck.
-        use crate::task::wait::{WaitError, wait_event};
-        use core::sync::atomic::Ordering::Relaxed;
-        loop {
-            let now = realtime_ns();
-            if now >= ns {
-                return Ok(0);
-            }
-            let seq = CLOCK_SEQ.load(Relaxed);
-            let dl = monotonic_ns() + (ns - now);
-            match wait_event(&[&CLOCK_WQ], Some(dl), true, || {
-                (CLOCK_SEQ.load(Relaxed) != seq).then_some(())
-            }) {
-                Ok(()) => continue,
-                Err(WaitError::TimedOut) => continue,
-                // Absolute: restarts as is unless a handler runs.
-                Err(_) => return Err(ERESTARTNOHAND),
-            }
-        }
+        // Absolute wall-clock time: follows clock steps.
+        return match wait_until(&[], Some(Deadline::Wall(ns)), true, || None::<()>) {
+            Ok(()) | Err(crate::task::wait::WaitError::TimedOut) => Ok(0),
+            // Absolute: restarts as is unless a handler runs.
+            Err(_) => Err(ERESTARTNOHAND),
+        };
     }
     let now = clock_ns(id)?;
     if flags & 1 == 0 {

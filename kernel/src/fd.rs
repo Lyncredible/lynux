@@ -200,6 +200,18 @@ pub struct FdEntry {
 #[derive(Clone, Default)]
 pub struct FdTable {
     pub fds: Vec<Option<FdEntry>>,
+    /// Descriptors taken but not yet installed (Linux get_unused_fd_flags).
+    reserved: Reserved,
+}
+
+/// A copy of a table holds no reservations (Linux dup_fd clears them).
+#[derive(Default)]
+struct Reserved(Vec<usize>);
+
+impl Clone for Reserved {
+    fn clone(&self) -> Self {
+        Reserved(Vec::new())
+    }
 }
 
 pub const MAX_FDS: usize = 65536;
@@ -249,15 +261,46 @@ impl FdTable {
         min: usize,
         limit: usize,
     ) -> KResult<i32> {
+        let i = self.free(min, limit)?;
+        self.set(i as i32, file, cloexec);
+        Ok(i as i32)
+    }
+
+    fn free(&self, min: usize, limit: usize) -> KResult<usize> {
         let mut i = min;
-        while i < self.fds.len() && self.fds[i].is_some() {
+        while (i < self.fds.len() && self.fds[i].is_some()) || self.reserved.0.contains(&i) {
             i += 1;
         }
         if i >= limit.min(MAX_FDS) {
             return Err(EMFILE);
         }
-        self.set(i as i32, file, cloexec);
+        Ok(i)
+    }
+
+    /// Take the lowest free descriptor without a file yet: allocation skips
+    /// it and dup2 onto it fails (EBUSY) until `install` or `unreserve`.
+    pub fn reserve(&mut self, limit: usize) -> KResult<i32> {
+        let i = self.free(0, limit)?;
+        self.reserved.0.push(i);
         Ok(i as i32)
+    }
+
+    pub fn unreserve(&mut self, fd: i32) {
+        self.reserved.0.retain(|&r| r != fd as usize);
+    }
+
+    /// Put `file` in reserved descriptor `fd`.
+    pub fn install(&mut self, fd: i32, file: Arc<File>, cloexec: bool) {
+        self.unreserve(fd);
+        self.set(fd, file, cloexec);
+    }
+
+    /// dup2's replace: EBUSY on a reserved descriptor (Linux do_dup2).
+    pub fn replace(&mut self, fd: i32, file: Arc<File>, cloexec: bool) -> KResult<Option<FdEntry>> {
+        if self.reserved.0.contains(&(fd as usize)) {
+            return Err(EBUSY);
+        }
+        Ok(self.set(fd, file, cloexec))
     }
 
     pub fn set(&mut self, fd: i32, file: Arc<File>, cloexec: bool) -> Option<FdEntry> {
