@@ -59,6 +59,10 @@ pub const VM_ACCOUNT: u32 = 4096;
 pub const VM_SOFTDIRTY: u32 = 8192;
 /// Never grown by mremap (EFAULT): perf rings.
 pub const VM_DONTEXPAND: u32 = 16384;
+/// Unbacked huge pages (MAP_HUGETLB or SHM_HUGETLB with no reservation and
+/// none free): every touch is SIGBUS; VM_HUGE_1G marks 1 GiB pages.
+pub const VM_HUGETLB: u32 = 32768;
+pub const VM_HUGE_1G: u32 = 65536;
 
 /// Software PTE bits for soft-dirty tracking: the page was written since
 /// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).
@@ -1083,6 +1087,36 @@ impl MmInner {
     }
 
     /// Handle a page fault at `addr`. Returns Err(EFAULT) for SIGSEGV.
+    /// A fault at `addr` that failed is SIGBUS rather than SIGSEGV: an
+    /// unbacked huge page, or a file page wholly past the end of the file.
+    pub fn sigbus_at(&self, addr: u64, write: bool) -> bool {
+        let Some(v) = self.find(addr) else {
+            return false;
+        };
+        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
+            return false;
+        }
+        v.vm & VM_HUGETLB != 0
+            || v.file
+                .as_ref()
+                .is_some_and(|f| past_eof(v, f, page_down(addr)))
+    }
+
+    /// munmap would split a huge page mapping off a huge page boundary.
+    pub fn hugetlb_split_bad(&self, start: u64, end: u64) -> bool {
+        let first = self.find(start).map_or(start, |v| v.start);
+        self.vmas.range(first..end).any(|(_, v)| {
+            let hs: u64 = if v.vm & VM_HUGE_1G != 0 {
+                1 << 30
+            } else {
+                2 << 20
+            };
+            v.vm & VM_HUGETLB != 0
+                && ((start > v.start && start & (hs - 1) != 0)
+                    || (end < v.end && end & (hs - 1) != 0))
+        })
+    }
+
     pub fn fault(&mut self, addr: u64, write: bool) -> KResult<()> {
         self.fault_as(addr, write, false)
     }
@@ -1096,6 +1130,10 @@ impl MmInner {
         }
         let v = self.find(addr).ok_or(EFAULT)?.clone();
         if (v.prot == 0 && !force) || (write && v.prot & PROT_WRITE == 0) {
+            return Err(EFAULT);
+        }
+        // No huge page to give, and no page of a regular file past its end.
+        if v.vm & VM_HUGETLB != 0 || v.file.as_ref().is_some_and(|f| past_eof(&v, f, page)) {
             return Err(EFAULT);
         }
         let root = self.root;
@@ -1312,4 +1350,12 @@ impl MmInner {
 
 fn copy_page(dst: u64, src: u64) {
     unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(src), phys_to_virt(dst), PAGE_SIZE) };
+}
+
+/// Linux's filemap_fault and shmem_fault: a page of a regular file wholly
+/// past its end (SIGBUS for the process). Only a true S_IFREG file:
+/// anonymous-inode rings (perf, io_uring, BPF maps) have no size.
+fn past_eof(v: &Vma, f: &Arc<dyn Node>, page: u64) -> bool {
+    let st = f.stat();
+    st.mode & 0o170000 == 0o100000 && v.offset + (page - v.start) >= page_up(st.size)
 }

@@ -11,18 +11,55 @@ const MAP_HUGETLB: u32 = 0x40000;
 /// Linux's hstate_sizelog and hugetlb_file_setup for MAP_HUGETLB and
 /// SHM_HUGETLB: a size log of 0 (the default 2 MiB), 21 or 30; with no
 /// huge pages reserved (vm.nr_hugepages 0), only an unreserved mapping
-/// is made (ENOMEM otherwise).
-pub fn hugetlb_setup(sizelog: u32, noreserve: bool) -> KResult<()> {
-    if !matches!(sizelog & 0x3f, 0 | 21 | 30) {
-        return Err(EINVAL);
-    }
+/// is made (ENOMEM otherwise). Returns the huge page size.
+pub fn hugetlb_setup(sizelog: u32, noreserve: bool) -> KResult<u64> {
+    let size = match sizelog & 0x3f {
+        0 | 21 => HUGE_2M,
+        30 => 1 << 30,
+        _ => return Err(EINVAL),
+    };
     if !noreserve {
         return Err(ENOMEM);
     }
-    Ok(())
+    Ok(size)
+}
+
+const HUGE_2M: u64 = 2 << 20;
+
+/// Where a mapping of `len` bytes (a multiple of `align`) goes: `addr` when
+/// fixed (which must then be aligned), else a free range aligned to `align`.
+pub fn huge_place(
+    m: &crate::mm::vm::MmInner,
+    addr: u64,
+    len: u64,
+    fixed: bool,
+    align: u64,
+) -> KResult<u64> {
+    if fixed {
+        return if addr & (align - 1) != 0 {
+            Err(EINVAL)
+        } else {
+            Ok(addr)
+        };
+    }
+    let gap = m
+        .find_gap(len.checked_add(align).ok_or(ENOMEM)?)
+        .ok_or(ENOMEM)?;
+    Ok((gap + align - 1) & !(align - 1))
+}
+
+/// Mark [start, start+len) as unbacked huge pages: every touch is SIGBUS
+/// (no huge pages are free), and it is cut only at huge page boundaries.
+pub fn mark_hugetlb(m: &mut crate::mm::vm::MmInner, start: u64, len: u64, size: u64) {
+    use crate::mm::vm::{VM_HUGE_1G, VM_HUGETLB};
+    let set = VM_HUGETLB | if size > HUGE_2M { VM_HUGE_1G } else { 0 };
+    m.set_vm(start, start + len, set, 0);
 }
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
+    // The top bits are MAP_HUGE_* sizes from the caller; inside they mark
+    // the descriptor's access, so they are cleared here.
+    let sizelog = flags >> 26;
     let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
     // Linux's order: the offset (x86 sys_mmap), the fd of a file mapping
     // (ksys_mmap_pgoff, EBADF), then the length and type (do_mmap).
@@ -31,11 +68,14 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     }
     if flags & MAP_ANONYMOUS == 0 {
         super::fs::file(fd)?;
-    } else if flags & MAP_HUGETLB != 0 {
-        // ksys_mmap_pgoff: the huge page size must be one the machine has
-        // (EINVAL); none are reserved, so only MAP_NORESERVE goes on.
-        hugetlb_setup(flags >> 26, flags & MAP_NORESERVE != 0)?;
     }
+    // ksys_mmap_pgoff: the huge page size must be one the machine has
+    // (EINVAL); none are reserved, so only MAP_NORESERVE goes on.
+    let huge = if flags & MAP_ANONYMOUS != 0 && flags & MAP_HUGETLB != 0 {
+        Some(hugetlb_setup(sizelog, flags & MAP_NORESERVE != 0)?)
+    } else {
+        None
+    };
     if len == 0 {
         return Err(EINVAL);
     }
@@ -110,6 +150,27 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     let mm = current().mm();
     let res = {
         let mut m = mm.inner.lock();
+        if let Some(hs) = huge {
+            // A hugetlbfs file of its own: the length rounds up to whole
+            // huge pages, placed at a huge page boundary.
+            let len = len.checked_add(hs - 1).ok_or(ENOMEM)? & !(hs - 1);
+            let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+            let at = huge_place(&m, addr, len, fixed, hs)?;
+            // The size bits (MAP_HUGE_SHIFT) are not mapping flags.
+            let fl = flags & !(0x3f << 26);
+            let fl = if fixed { fl } else { fl | MAP_FIXED };
+            let res = m.mmap(
+                at,
+                len,
+                prot,
+                fl,
+                None,
+                0,
+                "/anon_hugepage (deleted)".into(),
+            )?;
+            mark_hugetlb(&mut m, res, len, hs);
+            return Ok(res);
+        }
         let res = m.mmap(addr, len, prot, flags, file, off, name)?;
         if let Some(l) = live {
             m.set_live(res, res.saturating_add(page_up(len)), &l);
@@ -137,6 +198,10 @@ pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
         let mut m = mm.inner.lock();
         if m.sealed(addr, end) {
             return Err(EPERM);
+        }
+        // A huge page mapping splits only at a huge page boundary.
+        if m.hugetlb_split_bad(addr, end) {
+            return Err(EINVAL);
         }
         m.unmap(addr, end);
     }
