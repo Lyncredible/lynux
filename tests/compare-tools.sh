@@ -5,9 +5,16 @@ cd "$(dirname "$0")/.."
 [ -w /dev/kvm ] || { echo "test-abi requires access to /dev/kvm" >&2; exit 1; }
 export LYNUX_ACCEL=kvm
 mkdir -p build/abi
+# The reference boots with 2 GiB like Lynux, so RAM-sized values match, and
+# fails to unpack the whole base image there. Its scripts need no test
+# binaries (chsh.sh only checks that /tests/perm exists).
+ref=build/abi/ref-rootfs
+rm -rf $ref && cp -a build/rootfs-base $ref
+find $ref/tests -type f ! -name '*.sh' ! -name '*.py' ! -name perm -delete
+python3 tools/mkcpio.py $ref $ref.cpio >/dev/null
 for name in chsh gnu-tools account-tools sysctl sys-tools sysnet; do
     base=build/abi/$name
-    tools/linux-ref.sh "tests/scripts/$name.sh" build/rootfs-base.cpio > "$base.linux.log"
+    tools/linux-ref.sh "tests/scripts/$name.sh" $ref.cpio > "$base.linux.log"
     grep -Fxq "REF EXIT 0" "$base.linux.log" &&
         grep -Fxq "TEST PASS $name" "$base.linux.log" || { cat "$base.linux.log"; exit 1; }
     LYNUX_TAIL=500000 python3 tests/run.py -v -k "$name" > "$base.lynux.log" || { cat "$base.lynux.log"; exit 1; }
