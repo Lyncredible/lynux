@@ -104,6 +104,16 @@ ENOSYS already matches exactly. This task tracks the rest.
     auxiliary clocks and descriptor clocks are EOPNOTSUPP. Sleeps on CPU
     clocks now wait for that clock (CPU time spent by others), and one on
     the caller's own thread clock is EINVAL.
+- [x] Follow-up from the 0x7fffffff sweep's review (tests/user/mmedge.c):
+  - MAP_HUGETLB and SHM_HUGETLB with no reservation map whole huge pages
+    (2 MiB, or 1 GiB with MAP_HUGE_1GB) at a huge page boundary; with no
+    huge pages free, every touch is SIGBUS (BUS_ADRERR), and munmap cuts
+    them only at a huge page boundary. MAP_HUGE_* size bits were lost
+    before, so 2 MiB and 1 GiB sizes given explicitly were EINVAL.
+  - A file page wholly past the end of the file is SIGBUS (BUS_ADRERR),
+    shared or private, and EFAULT when the kernel reads it.
+- [ ] /proc/PID/maps shows unreserved huge mappings without the hugetlbfs
+  device and inode numbers.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.

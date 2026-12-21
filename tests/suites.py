@@ -82,7 +82,7 @@ def register(test):
     test("ioperm", "init=/tests/ioperm", ["args ok", "ioperm ok", "iopl ok", "TEST PASS ioperm"], initrd="build/rootfs-base.cpio")
     test("aio", "init=/tests/aio", ["setup ok", "rw ok", "poll ok", "pgetevents ok", "TEST PASS aio"], initrd="build/rootfs-base.cpio")
     test("mmsys", "init=/tests/mmsys", ["process_madvise ok", "memfd_secret ok", "remap_file_pages ok", "shadow_stack ok", "TEST PASS mmsys"], initrd="build/rootfs-base.cpio")
-    test("mmedge", "init=/tests/mmedge", ["collapse ok", "hugetlb ok", "mremap ok", "mount data ok", "TEST PASS mmedge"], initrd="build/rootfs-base.cpio")
+    test("mmedge", "init=/tests/mmedge", ["collapse ok", "hugetlb ok", "sigbus ok", "mremap ok", "mount data ok", "TEST PASS mmedge"], initrd="build/rootfs-base.cpio")
     test("fhandle", "init=/tests/fhandle", ["encode ok", "errors ok", "open ok", "stale ok", "TEST PASS fhandle"], initrd="build/rootfs-base.cpio")
     test("sysadmin", "init=/tests/sysadmin", ["root ok", "user ok", "proc ok", "TEST PASS sysadmin"], initrd="build/rootfs-base.cpio")
     test("rseq", "init=/tests/rseq", ["reg ok", "abort ok", "cpu ok", "TEST PASS rseq"], initrd="build/rootfs-base.cpio")
