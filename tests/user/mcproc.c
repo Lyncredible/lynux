@@ -1,5 +1,5 @@
 // /proc/net/igmp, igmp6 and dev_mcast for lo, with IPv4 groups joined by
-// two sockets, then after leaving them.
+// two sockets (one also joining all-hosts), then after leaving them.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -39,6 +39,9 @@ int main(void) {
     setsockopt(s2, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
     inet_pton(AF_INET, "239.9.9.9", &m.imr_multiaddr);
     setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
+    // An explicit join of all-hosts adds a user to the interface's own.
+    inet_pton(AF_INET, "224.0.0.1", &m.imr_multiaddr);
+    setsockopt(s2, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
     dump("joined");
     close(s);
     dump("one-closed");

@@ -128,8 +128,14 @@ pub fn host_groups(ns: u64, ifindex: u32, up: bool) -> Vec<(Ipv4Addr, usize)> {
         }
     }
     out.reverse();
-    if up && !out.iter().any(|e| e.0 == ALL_HOSTS) {
-        out.push((ALL_HOSTS, 1));
+    // An up interface joined all-hosts when it came up, before any socket,
+    // so it is listed last and counts that membership as one more user.
+    if up {
+        let n = out
+            .iter()
+            .position(|e| e.0 == ALL_HOSTS)
+            .map_or(0, |i| out.remove(i).1);
+        out.push((ALL_HOSTS, n + 1));
     }
     out
 }
