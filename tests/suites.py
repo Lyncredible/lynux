@@ -45,6 +45,22 @@ def register(test):
         "dual +ip-ttl+tos: n=1 flags=0 clen=48 [0/2 len=20 v=64] [0/1 len=17 v=0]",
         "TEST PASS recvttl",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("origdst", "init=/tests/origdst", [
+        "opt 1",
+        "v4 to 127.0.0.1: n=1 flags=0 clen=32 [0/20 len=32 fam=2 127.0.0.1 port=same]",
+        "v4 to 127.0.0.5: n=1 flags=0 clen=32 [0/20 len=32 fam=2 127.0.0.5 port=same]",
+        "v4 with pktinfo+ttl: n=1 flags=0 clen=88 [0/8 len=28] [0/2 len=20] [0/20 len=32 fam=2 127.0.0.5 port=same]",
+        "v4 space 48: n=1 flags=8 clen=48 [0/8 len=28] [0/2 len=16]",
+        "v4 space 64: n=1 flags=8 clen=56 [0/8 len=28] [0/2 len=20]",
+        "v4 space 80: n=1 flags=8 clen=80 [0/8 len=28] [0/2 len=20] [0/20 len=24]",
+        "v4 space 96: n=1 flags=0 clen=88 [0/8 len=28] [0/2 len=20] [0/20 len=32 fam=2 127.0.0.5 port=same]",
+        "v6 to ::1: n=1 flags=0 clen=48 [41/74 len=44 fam=10 ::1 port=same flow=0 scope=0]",
+        "v6 with hoplimit: n=1 flags=0 clen=72 [41/52 len=20] [41/74 len=44 fam=10 ::1 port=same flow=0 scope=0]",
+        "dual v4 v6-opt: n=1 flags=0 clen=0",
+        "dual v4 ip-opt: n=1 flags=0 clen=32 [0/20 len=32 fam=2 127.0.0.1 port=same]",
+        "TEST PASS origdst",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

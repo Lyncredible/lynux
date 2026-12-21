@@ -369,6 +369,8 @@ const IPV6_UNICAST_HOPS: i32 = 16;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
+const IPV6_RECVORIGDSTADDR: i32 = 74;
+const IP_RECVORIGDSTADDR: i32 = 20;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 const IP_MULTICAST_IF: i32 = 32;
@@ -438,10 +440,14 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
     match level {
         SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
         IPPROTO_TCP => stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37),
-        0 => matches!(name, 1 | 2 | 8 | 10 | 11 | 12 | 13 | 15 | 19 | 24),
+        0 => matches!(name, 1 | 2 | 8 | 10 | 11 | 12 | 13 | 15 | 19 | 20 | 24),
         IPPROTO_IPV6 => matches!(
             name,
-            IPV6_UNICAST_HOPS | IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS
+            IPV6_UNICAST_HOPS
+                | IPV6_RECVPKTINFO
+                | IPV6_RECVHOPLIMIT
+                | IPV6_RECVTCLASS
+                | IPV6_RECVORIGDSTADDR
         ),
         _ => false,
     }
@@ -634,6 +640,8 @@ pub struct InetSocket {
     /// The last datagram received: destination address, ipi_spec_dst and
     /// interface index (IP_PKTINFO, IPV6_RECVPKTINFO).
     rx_dst: SpinLock<Option<(IpAddress, IpAddress, u32)>>,
+    /// Its destination port (IP_ORIGDSTADDR).
+    rx_port: core::sync::atomic::AtomicU16,
     /// Its TTL (hop limit) and TOS (traffic class), when seen arriving.
     rx_hops: SpinLock<Option<(u8, u8)>>,
     /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
@@ -657,14 +665,16 @@ pub struct InetSocket {
 impl InetSocket {
     /// The control messages Linux adds for the last datagram received, in
     /// its order: IPV6_PKTINFO (ip6_datagram_recv_common_ctl); then for an
-    /// IPv4 datagram IP_PKTINFO, IP_TTL, IP_TOS (ip_cmsg_recv_offset), for
-    /// an IPv6 one IPV6_HOPLIMIT, IPV6_TCLASS.
+    /// IPv4 datagram IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR
+    /// (ip_cmsg_recv_offset), for an IPv6 one IPV6_HOPLIMIT, IPV6_TCLASS,
+    /// IPV6_ORIGDSTADDR.
     fn pktinfo(&self, anc: &mut Ancillary) {
         let Some((dst, spec, ifindex)) = *self.rx_dst.lock() else {
             return;
         };
         // A datagram whose header was not seen (an IPv4 fragment): defaults.
         let (ttl, tos) = self.rx_hops.lock().unwrap_or((64, 0));
+        let port = self.rx_port.load(core::sync::atomic::Ordering::Relaxed);
         let on = {
             let st = self.st.lock();
             let o = |l, n| st.opts.get(&(l, n)).is_some_and(|&v| v != 0);
@@ -675,6 +685,8 @@ impl InetSocket {
                 o(0, 13),
                 self.v6 && o(IPPROTO_IPV6, IPV6_RECVHOPLIMIT),
                 self.v6 && o(IPPROTO_IPV6, IPV6_RECVTCLASS),
+                o(0, IP_RECVORIGDSTADDR),
+                self.v6 && o(IPPROTO_IPV6, IPV6_RECVORIGDSTADDR),
             ]
         };
         let v4_of = |a: IpAddress| match a {
@@ -706,6 +718,14 @@ impl InetSocket {
             if on[3] {
                 anc.extra.push((0, 1, alloc::vec![tos])); // IP_TOS
             }
+            if on[6] {
+                // struct sockaddr_in.
+                let mut d = 2u16.to_ne_bytes().to_vec();
+                d.extend_from_slice(&port.to_be_bytes());
+                d.extend_from_slice(&a.octets());
+                d.extend_from_slice(&[0; 8]);
+                anc.extra.push((0, IP_RECVORIGDSTADDR, d));
+            }
         } else {
             if on[4] {
                 anc.extra
@@ -714,6 +734,17 @@ impl InetSocket {
             if on[5] {
                 anc.extra
                     .push((IPPROTO_IPV6, 67, (tos as i32).to_ne_bytes().to_vec())); // IPV6_TCLASS
+            }
+            if on[7]
+                && let IpAddress::Ipv6(a) = dst
+            {
+                // struct sockaddr_in6 (no flow label or scope).
+                let mut d = 10u16.to_ne_bytes().to_vec();
+                d.extend_from_slice(&port.to_be_bytes());
+                d.extend_from_slice(&[0; 4]);
+                d.extend_from_slice(&a.octets());
+                d.extend_from_slice(&[0; 4]);
+                anc.extra.push((IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, d));
             }
         }
     }
@@ -737,6 +768,7 @@ impl InetSocket {
         let s = Arc::new(InetSocket {
             timeouts: Default::default(),
             rx_dst: SpinLock::new(None),
+            rx_port: Default::default(),
             rx_hops: SpinLock::new(None),
             rx_stamp: Default::default(),
             stream,
@@ -1697,6 +1729,8 @@ impl SocketOps for InetSocket {
                         let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
                         let len = if flags & MSG_TRUNC != 0 { k } else { n };
                         let from = d.from;
+                        self.rx_port
+                            .store(to.port, core::sync::atomic::Ordering::Relaxed);
                         *self.rx_hops.lock() = super::rxmeta::take(
                             self.ns.id,
                             to.port,
@@ -1773,6 +1807,8 @@ impl SocketOps for InetSocket {
                             let spec = dst.filter(|a| !a.is_multicast()).or(dst);
                             *self.rx_dst.lock() =
                                 dst.map(|a| (a, spec.unwrap_or(a), if lo { 1 } else { 2 }));
+                            self.rx_port
+                                .store(to.port, core::sync::atomic::Ordering::Relaxed);
                             *self.rx_hops.lock() = hops;
                             if flags & MSG_PEEK == 0
                                 && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))

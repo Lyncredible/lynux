@@ -18,7 +18,8 @@
   each datagram's header fields are noted as frames arrive and matched on
   receive (test `recvttl`, output as Linux 7.0's). IPv4 fragments get
   TTL 64 and TOS 0.
-- [ ] IP_RECVORIGDSTADDR on UDP.
+- [x] IP_RECVORIGDSTADDR and IPV6_RECVORIGDSTADDR on UDP (test `origdst`,
+  output as Linux 7.0's).
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
