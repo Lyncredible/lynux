@@ -1,0 +1,21 @@
+# 112. /proc file layouts as Linux 7.0
+
+`tests/scripts/proc-files.sh` compares, under Linux and Lynux, the keys and
+field counts of /proc files that programs parse (values depending on the
+machine, time or pids are left out).
+
+- [x] Per-process: status, stat, statm, io, limits, smaps, smaps_rollup,
+  maps, sched, schedstat, fdinfo, mountinfo, mountstats; the pid and task
+  directories.
+- [x] stat, loadavg, uptime, swaps, modules, sysvipc, net/dev, net/snmp,
+  net/tcp, net/unix.
+- [x] meminfo and vmstat: every key of Linux 7.0, in order and layout.
+- [x] cpuinfo: every key, from CPUID (vendor, family, model, stepping,
+  model name, cache size from leaf 4, cpuid level, clflush size, address
+  sizes, power flags) and the microcode revision (MSR 0x8B).
+- [ ] cpuinfo `vmx flags` (VMX capability MSRs) and the `bugs` list (empty).
+- [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
+  hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
+- [ ] interrupts, softirqs, buddyinfo, zoneinfo, pressure/*, slabinfo,
+  diskstats and partitions.
+- [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
