@@ -4115,13 +4115,44 @@ fn pagetypeinfo() -> String {
     out
 }
 
+/// /proc/iomem or /proc/ioports: whether addresses show is decided by
+/// the opener's credentials (Linux's r_show checks the file's), so a
+/// later credential change does not alter an open file's view.
+struct ResFile {
+    ino: u64,
+    io: bool,
+}
+
+impl Node for ResFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o444, 0)
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        let (io, show) = (self.io, task::cred::capable(task::cred::CAP_SYS_ADMIN));
+        Arc::new(GenFile {
+            ino: self.ino,
+            mode: 0o444,
+            owner: None,
+            genf: Box::new(move || resources(io, show).into_bytes()),
+        })
+        .open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let show = task::cred::capable(task::cred::CAP_SYS_ADMIN);
+        Ok(copy_out(resources(self.io, show).as_bytes(), off, buf))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// /proc/iomem and /proc/ioports as Linux's r_show: each resource as
 /// "start-end : name", nested two spaces per level, addresses zero
 /// without CAP_SYS_ADMIN. Lynux registers the firmware memory map and
 /// the kernel image's sections, and the legacy ports it or Linux claims
 /// (reserve_standard_io_resources, serial, rtc, vga, PCI conf1); no PCI
 /// bus windows or device BARs.
-fn resources(io: bool) -> String {
+fn resources(io: bool, show: bool) -> String {
     use core::fmt::Write;
     unsafe extern "C" {
         static __text_start: u8;
@@ -4193,7 +4224,6 @@ fn resources(io: bool) -> String {
             }
         }
     }
-    let show = crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN);
     let w = if io { 4 } else { 8 };
     let mut out = String::new();
     for (depth, s, e, n) in r {
@@ -4823,8 +4853,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "modules" => genf(ino, Vec::new),
                 "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
-                "iomem" => genf(ino, || resources(false).into_bytes()),
-                "ioports" => genf(ino, || resources(true).into_bytes()),
+                "iomem" => Arc::new(ResFile { ino, io: false }),
+                "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
                     ino,
                     mode: 0o400,

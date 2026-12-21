@@ -486,6 +486,16 @@ def register(test):
         'removed fam=2 127.255.255.255/32 table=255 type=3 scope=253 proto=2 src=127.0.0.1 prio=0 flags=0',
         'TEST PASS rtdump',
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("iomemcred", "init=/tests/iomemcred", [
+        '/proc/iomem root zeroed 0',
+        '/proc/ioports root zeroed 0',
+        '/proc/iomem rewound zeroed 0',
+        '/proc/iomem fresh zeroed 1',
+        '/proc/ioports rewound zeroed 0',
+        '/proc/ioports fresh zeroed 1',
+        'TEST PASS iomemcred',
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [
