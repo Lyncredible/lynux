@@ -27,11 +27,27 @@ struct Cred {
     gid: u32,
 }
 
+/// SO_PEERCRED: the process and its effective ids (Linux's peer cred).
 fn my_cred() -> Cred {
+    let c = *crate::task::current().process.cred.lock();
     Cred {
         pid: crate::task::current().pid(),
-        uid: 0,
-        gid: 0,
+        uid: c.euid,
+        gid: c.egid,
+    }
+}
+
+/// What a message carries: explicit SCM_CREDENTIALS, else the sender's
+/// process and real ids (Linux's scm_send default).
+fn scm_cred(anc: &Ancillary) -> Cred {
+    if let Some([pid, uid, gid]) = anc.cred {
+        return Cred { pid, uid, gid };
+    }
+    let c = *crate::task::current().process.cred.lock();
+    Cred {
+        pid: crate::task::current().pid(),
+        uid: c.uid,
+        gid: c.gid,
     }
 }
 
@@ -108,6 +124,8 @@ struct Inner {
     shut_wr: bool,
     passcred: bool,
     listen_cred: Cred,
+    /// SO_PEERCRED of a datagram socketpair (set by socketpair only).
+    pair_cred: Option<Cred>,
 }
 
 pub struct UnixSocket {
@@ -207,6 +225,7 @@ impl UnixSocket {
                 shut_wr: false,
                 passcred: false,
                 listen_cred: Cred::default(),
+                pair_cred: None,
             }),
             accept_wq: WaitQueue::new(),
             ino: crate::fs::procfs_ino(),
@@ -243,8 +262,11 @@ impl UnixSocket {
         let c = my_cred();
         if ty == DGRAM {
             // Datagram pairs are just default destinations (no EOF on close, as on Linux).
-            a.inner.lock().dgram_peer = Some((Arc::downgrade(&b), String::new()));
-            b.inner.lock().dgram_peer = Some((Arc::downgrade(&a), String::new()));
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                let mut i = x.inner.lock();
+                i.dgram_peer = Some((Arc::downgrade(y), String::new()));
+                i.pair_cred = Some(c);
+            }
         } else {
             Self::connect_to(&a, &b, c, c);
         }
@@ -523,7 +545,7 @@ impl SocketOps for UnixSocket {
         let nb = nb || flags & MSG_DONTWAIT != 0;
         // `_dst` keeps the receiving socket alive while queueing.
         let (q, _dst) = self.target(to)?;
-        let (from, cred) = (self.inner.lock().name.clone(), my_cred());
+        let (from, cred) = (self.inner.lock().name.clone(), scm_cred(&anc));
         let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
             if buf.len() > CAP {
@@ -794,7 +816,15 @@ impl SocketOps for UnixSocket {
                 let c = match &i.conn {
                     Conn::Connected { peer_cred, .. } => *peer_cred,
                     Conn::Listening { .. } => i.listen_cred,
-                    Conn::None => return Err(ENOTCONN),
+                    Conn::None => match i.pair_cred {
+                        Some(c) => c,
+                        // No peer: pid 0, ids -1 (Linux's cred_to_ucred).
+                        None => {
+                            let mut v = 0i32.to_le_bytes().to_vec();
+                            v.extend_from_slice(&[0xff; 8]);
+                            return Ok(v);
+                        }
+                    },
                 };
                 let mut v = (crate::pidns::vnr(c.pid) as i32).to_le_bytes().to_vec();
                 v.extend_from_slice(&crate::userns::munge(c.uid, false).to_le_bytes());

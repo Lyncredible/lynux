@@ -7,7 +7,12 @@
   lost data, preserve MSG_CMSG_CLOEXEC and leave padding untouched.
 - [ ] MSG_PEEK should duplicate received descriptors on every peek
   without consuming the originals.
-- [ ] Check sendmsg control sizes and explicit SCM_CREDENTIALS.
+- [x] sendmsg control data as Linux's __scm_send: header and length
+  checks, 253 descriptors at most, other levels skipped on unix sockets,
+  explicit SCM_CREDENTIALS checked as scm_check_creds (EINVAL, EPERM,
+  ESRCH). Messages carry the sender's real ids by default; SO_PEERCRED
+  reports effective ids, the creator for a datagram socketpair, and pid 0
+  with ids -1 without a peer. Test `cmsgsend`, output as Linux 7.0's.
 - [ ] Cover short IP control messages and SCM_TIMESTAMPNS.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
