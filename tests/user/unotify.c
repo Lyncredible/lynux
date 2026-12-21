@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -109,6 +110,18 @@ static long reply(int fd, long long val, int error, unsigned flags) {
         long v_ = (expr);                                                    \
         printf("%s %ld %s\n", what, v_, v_ < 0 ? en(errno) : "");            \
     } while (0)
+
+// Seccomp_filters from /proc/self/status.
+static int filters(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    char l[256];
+    int n = -1;
+    while (f && fgets(l, sizeof l, f))
+        sscanf(l, "Seccomp_filters: %d", &n);
+    if (f)
+        fclose(f);
+    return n;
+}
 
 int main(void) {
     unsigned act = SECCOMP_RET_USER_NOTIF;
@@ -225,6 +238,27 @@ int main(void) {
     waitpid(k2, &st, 0);
     printf("orphan poll %x\n", revents(lf));
     SHOW("orphan recv", recv1(lf));
+    // A full descriptor table: EMFILE, and the filter chain is unchanged.
+    pid_t k3 = fork();
+    if (k3 == 0) {
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        install(0);
+        struct rlimit rl = {16, 16};
+        setrlimit(RLIMIT_NOFILE, &rl);
+        while (dup(0) >= 0)
+            ;
+        alarm(5);
+        errno = 0;
+        long full = install(SECCOMP_FILTER_FLAG_NEW_LISTENER);
+        int e = errno;
+        close(15);
+        printf("full listener %ld %s filters %d\n", full, en(e), filters());
+        int fd = install(SECCOMP_FILTER_FLAG_NEW_LISTENER);
+        close(fd);
+        printf("after close listener fd %d filters %d\n", fd, filters());
+        _exit(0);
+    }
+    waitpid(k3, &st, 0);
     printf("TEST PASS unotify\n");
     return 0;
 }

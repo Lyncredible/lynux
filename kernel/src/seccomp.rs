@@ -551,6 +551,47 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
         })
         .collect();
     check(&mut prog)?;
+    // The listener's descriptor first, so a full table fails (EMFILE)
+    // before any filter is attached (Linux seccomp_set_mode_filter).
+    let files = t.files();
+    let fd = match listen {
+        true => {
+            let limit = t.process.rlimits.lock()[7].0 as usize;
+            Some(files.lock().reserve(limit)?)
+        }
+        false => None,
+    };
+    let r = attach(&t, flags, prog, listen);
+    match (fd, r) {
+        (Some(fd), Ok(Attached::Listener(l))) => {
+            let f = crate::fd::File::new(l, crate::fd::O_RDWR, "anon_inode:seccomp notify".into());
+            files.lock().install(fd, f, true);
+            Ok(fd as u64)
+        }
+        (fd, r) => {
+            if let Some(fd) = fd {
+                files.lock().unreserve(fd);
+            }
+            r.map(|a| match a {
+                Attached::Ret(v) => v,
+                Attached::Listener(_) => unreachable!(),
+            })
+        }
+    }
+}
+
+enum Attached {
+    Ret(u64),
+    Listener(Arc<crate::unotify::Listener>),
+}
+
+/// Attach filter `prog` to the current thread (or all, TSYNC).
+fn attach(
+    t: &Arc<crate::task::Task>,
+    flags: u32,
+    prog: Vec<Insn>,
+    listen: bool,
+) -> KResult<Attached> {
     let _g = TSYNC.lock();
     let cur = t.inner.lock().seccomp.clone();
     if cur.mode == MODE_STRICT {
@@ -580,7 +621,7 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
     let threads = t.process.threads.lock().clone();
     if flags & FLAG_TSYNC != 0 {
         // Every other thread must be on an ancestor of our filter chain.
-        for o in threads.iter().filter(|o| !Arc::ptr_eq(o, &t)) {
+        for o in threads.iter().filter(|o| !Arc::ptr_eq(o, t)) {
             let s = o.inner.lock().seccomp.clone();
             let ok = s.mode != MODE_STRICT
                 && match &s.filter {
@@ -602,7 +643,7 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
                 return if flags & FLAG_TSYNC_ESRCH != 0 {
                     Err(ESRCH)
                 } else {
-                    Ok(crate::pidns::vnr(o.tid) as u64)
+                    Ok(Attached::Ret(crate::pidns::vnr(o.tid) as u64))
                 };
             }
         }
@@ -617,11 +658,8 @@ pub fn set_filter(flags: u32, uprog: u64) -> KResult<u64> {
         i.seccomp.filter = Some(f);
     }
     drop(_g);
-    match listener {
-        None => Ok(0),
-        Some(l) => crate::syscall::fs::install_fd(
-            crate::fd::File::new(l, crate::fd::O_RDWR, "anon_inode:seccomp notify".into()),
-            true,
-        ),
-    }
+    Ok(match listener {
+        None => Attached::Ret(0),
+        Some(l) => Attached::Listener(l),
+    })
 }
