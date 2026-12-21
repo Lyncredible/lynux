@@ -87,6 +87,35 @@ pub fn count(net_id: u64) -> usize {
     PORTS.lock().iter().filter(|p| p.0 == net_id).count()
 }
 
+/// Every netlink socket, for /proc/net/netlink.
+static SOCKS: SpinLock<Vec<alloc::sync::Weak<NetlinkSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/netlink as Linux's netlink_seq_show: the kernel's rtnetlink
+/// socket, then the namespace's bound sockets by protocol and port id.
+/// Socket addresses print as 0 (Linux hashes them).
+pub fn proc_net(net_id: u64) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::from(
+        "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n",
+    );
+    let mut rows = alloc::vec![(NETLINK_ROUTE, 0u32, 0u32, 0usize, 0u64)];
+    for s in SOCKS.lock().iter().filter_map(|w| w.upgrade()) {
+        let i = s.inner.lock();
+        if s.ns.id == net_id && i.pid != 0 {
+            rows.push((s.proto, i.pid, i.groups, i.queued, s.ino));
+        }
+    }
+    rows.sort_by_key(|r| (r.0, r.4 != 0, r.1));
+    for (proto, pid, groups, rmem, ino) in rows {
+        let _ = writeln!(
+            out,
+            "{:016x} {proto:<3} {pid:<10} {groups:08x} {rmem:<8} {:<8} {:<5} {:<8} {:<8} {ino:<8}",
+            0, 0, 0, 2, 0
+        );
+    }
+    out
+}
+
 struct Inner {
     pid: u32,
     groups: u32,
@@ -112,7 +141,7 @@ impl NetlinkSocket {
         if proto != NETLINK_ROUTE {
             return Err(EPROTONOSUPPORT);
         }
-        Ok(Arc::new(NetlinkSocket {
+        let s = Arc::new(NetlinkSocket {
             timeouts: Default::default(),
             ty,
             proto,
@@ -125,7 +154,11 @@ impl NetlinkSocket {
                 queued: 0,
             }),
             filter: Default::default(),
-        }))
+        });
+        let mut all = SOCKS.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        Ok(s)
     }
 
     /// Claim port id `want`, or (0) the process id if free, else a negative one.

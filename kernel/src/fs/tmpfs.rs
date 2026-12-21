@@ -301,7 +301,23 @@ impl TmpNode {
 
 /// Whether `n` is a tmpfs node (not sysfs, which shares the type).
 pub fn is_tmpfs(n: &Arc<dyn Node>) -> bool {
-    downcast(n).is_some_and(|t| !t.sysfs)
+    downcast(n).is_some_and(|t| !t.sysfs && ramfs_mode(t.dev).is_none())
+}
+
+/// ramfs instances (tmpfs nodes without limits), by device: the root and
+/// its mode= option.
+static RAMFS: SpinLock<BTreeMap<u64, (Weak<TmpNode>, u32)>> = SpinLock::new(BTreeMap::new());
+
+/// Make the instance rooted at `root` a ramfs mounted with `mode`.
+pub fn mark_ramfs(root: &Arc<TmpNode>, mode: u32) {
+    let mut r = RAMFS.lock();
+    r.retain(|_, e| e.0.strong_count() > 0);
+    r.insert(root.dev, (Arc::downgrade(root), mode));
+}
+
+/// The mode= of ramfs instance `dev`, None for any other filesystem.
+pub fn ramfs_mode(dev: u64) -> Option<u32> {
+    RAMFS.lock().get(&dev).map(|e| e.1)
 }
 
 fn downcast(n: &Arc<dyn Node>) -> Option<&TmpNode> {
@@ -558,6 +574,20 @@ impl Node for TmpNode {
         Ok(n)
     }
     fn statfs(&self) -> Option<StatFs> {
+        if ramfs_mode(self.dev).is_some() {
+            // Linux's simple_statfs: no block or inode counts.
+            return Some(StatFs {
+                magic: 0x8584_58f6, // RAMFS_MAGIC
+                bsize: PAGE_SIZE as u64,
+                blocks: 0,
+                bfree: 0,
+                bavail: 0,
+                files: 0,
+                ffree: 0,
+                namelen: 255,
+                flags: 0,
+            });
+        }
         if let Some(e) = LIMITS.lock().get(&self.dev) {
             let free = e.pages.saturating_sub(e.used);
             return Some(StatFs {

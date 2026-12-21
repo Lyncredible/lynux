@@ -9,6 +9,8 @@ machine, time or pids are left out).
   directories.
 - [x] stat, loadavg, uptime, swaps, modules, sysvipc, net/dev, net/snmp,
   net/tcp, net/unix.
+- [x] net/netlink: the kernel rtnetlink socket and the bound sockets of
+  the namespace (test `nlproc`, fields and layout as Linux 7.0's).
 - [x] meminfo and vmstat: every key of Linux 7.0, in order and layout.
 - [x] cpuinfo: every key, from CPUID (vendor, family, model, stepping,
   model name, cache size from leaf 4, cpuid level, clflush size, address
@@ -24,3 +26,6 @@ machine, time or pids are left out).
   order 0-10, as a buddy allocator would hold them.
 - [ ] zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
+- [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
+  the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
+  serial-port and VT counts).
