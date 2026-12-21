@@ -153,6 +153,16 @@ impl Disk {
         self.io[sectors].fetch_add((n / SECTOR) as u64, Relaxed);
     }
 
+    /// The 17 I/O statistics fields of /proc/diskstats and sysfs `stat`
+    /// (Linux's part_stat order); times, merges, in-flight and discards 0.
+    pub fn stat_fields(&self) -> [u64; 17] {
+        use core::sync::atomic::Ordering::Relaxed;
+        let io: [u64; 5] = core::array::from_fn(|i| self.io[i].load(Relaxed));
+        let mut f = [0; 17];
+        (f[0], f[2], f[4], f[6], f[15]) = (io[0], io[1], io[2], io[3], io[4]);
+        f
+    }
+
     pub fn size(&self) -> u64 {
         self.sectors * SECTOR as u64
     }

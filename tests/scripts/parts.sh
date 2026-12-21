@@ -51,5 +51,6 @@ grep -qE '^ 25[34]       17 +[0-9]+ vdb1$' /proc/partitions || fail "partitions 
 dd if=/dev/vdb1 of=/dev/null bs=4k count=8 iflag=direct 2>/dev/null
 awk '$3 == "vdb1" && $4 > 0 && $6 >= 64 {f=1} END {exit !f}' /proc/diskstats || fail "diskstats vdb1: $(grep vdb1 /proc/diskstats)"
 awk '$3 == "vda" && $8 > 0 {f=1} END {exit !f}' /proc/diskstats || fail "diskstats vda writes: $(grep vda /proc/diskstats)"
+awk 'NF == 17 && $1 > 0 && $3 >= 64 && length($0) == 17 * 9 - 1 {f=1} END {exit !f}' /sys/class/block/vdb1/stat || fail "sysfs stat: $(cat /sys/class/block/vdb1/stat)"
 echo "stats ok"
 echo "TEST PASS parts"
