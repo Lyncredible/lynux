@@ -19,6 +19,32 @@ def register(test):
         "queued 1",
         "TEST PASS nlproc",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("recvttl", "init=/tests/recvttl", [
+        "recvttl default 0 len 4",
+        "v4 none: n=1 flags=0 clen=0",
+        "recvttl set 1",
+        "v4 ttl+tos: n=1 flags=0 clen=48 [0/2 len=20 v=64] [0/1 len=17 v=0]",
+        "v4 sender-ttl33: n=1 flags=0 clen=48 [0/2 len=20 v=33] [0/1 len=17 v=0]",
+        "v4 pktinfo+ttl+tos: n=1 flags=0 clen=80 [0/8 len=28] [0/2 len=20 v=33] [0/1 len=17 v=0]",
+        "v4 space 0: n=1 flags=8 clen=0",
+        "v4 space 8: n=1 flags=8 clen=0",
+        "v4 space 16: n=1 flags=8 clen=16 [0/8 len=16]",
+        "v4 space 24: n=1 flags=8 clen=24 [0/8 len=24]",
+        "v4 space 32: n=1 flags=8 clen=32 [0/8 len=28]",
+        "v4 space 40: n=1 flags=8 clen=32 [0/8 len=28]",
+        "v4 space 48: n=1 flags=8 clen=48 [0/8 len=28] [0/2 len=16 v=0]",
+        "v4 space 56: n=1 flags=8 clen=56 [0/8 len=28] [0/2 len=20 v=33]",
+        "v4 space 64: n=1 flags=8 clen=56 [0/8 len=28] [0/2 len=20 v=33]",
+        "v4 space 20: n=1 flags=8 clen=20 [0/8 len=20]",
+        "recvhoplimit set 1",
+        "v6 hoplimit+tclass: n=1 flags=0 clen=48 [41/52 len=20 v=64] [41/67 len=20 v=0]",
+        "v6 sender-hops7: n=1 flags=0 clen=48 [41/52 len=20 v=7] [41/67 len=20 v=0]",
+        "v6 pktinfo+hoplimit+tclass: n=1 flags=0 clen=88 [41/50 len=36] [41/52 len=20 v=7] [41/67 len=20 v=0]",
+        "dual v6-hoplimit: n=1 flags=0 clen=0",
+        "dual +ip-ttl+tos: n=1 flags=0 clen=48 [0/2 len=20 v=64] [0/1 len=17 v=0]",
+        "TEST PASS recvttl",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

@@ -14,7 +14,11 @@
   come from the stack poll that first saw the data.
 - [x] IP_PKTINFO and IPV6_RECVPKTINFO on UDP sockets, with short control
   buffers truncated as Linux (test `pktinfo`, output as Linux 7.0's).
-- [ ] IP_RECVTTL, IP_RECVTOS and IP_RECVORIGDSTADDR on UDP.
+- [x] IP_RECVTTL, IP_RECVTOS, IPV6_RECVHOPLIMIT and IPV6_RECVTCLASS on UDP:
+  each datagram's header fields are noted as frames arrive and matched on
+  receive (test `recvttl`, output as Linux 7.0's). IPv4 fragments get
+  TTL 64 and TOS 0.
+- [ ] IP_RECVORIGDSTADDR on UDP.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
