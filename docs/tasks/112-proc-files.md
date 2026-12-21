@@ -59,8 +59,13 @@ machine, time or pids are left out).
   handler subdirectories (i8042, ttyS0), default_smp_affinity; affinity
   writes are validated and stored, but the PIC still delivers to CPU 0
   (test `procirq` as Linux 7.0).
-- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
-  vmallocinfo).
+- [x] mtrr: the firmware's variable-range MTRRs read from the MSRs, root
+  only (EPERM otherwise), malformed writes EINVAL (test `procmtrr` as
+  Linux 7.0, the PCI hole's start masked: q35 and pc differ).
+- [ ] Adding or removing MTRRs through /proc/mtrr (valid writes fail with
+  EINVAL).
+- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug,
+  kallsyms, kcore, kpage*, scsi, timer_list, vmallocinfo).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
