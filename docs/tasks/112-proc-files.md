@@ -35,7 +35,11 @@ machine, time or pids are left out).
 - [x] net/dev_snmp6 (a file per interface), netfilter/nf_log (no
   loggers) and stat/{arp,ndisc,rt}_cache (zero counters per CPU) (test
   `procnetdirs`, as Linux 7.0).
-- [ ] net/fib_trie and fib_triestat; the rest of /proc's top level.
+- [x] net/fib_trie and fib_triestat: Linux's LC-trie shape for the main
+  and local routes (merged, as with no policy rules), its statistics, no
+  lookup counters (`net/fibtrie.rs`; `tools/fibtrie.py` reproduces a Linux
+  7.0 host's files exactly; test `fibtrie`).
+- [ ] The rest of /proc's top level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).

@@ -474,6 +474,76 @@ fn rt6_stats(ns: &NetNs) -> String {
     format!("{n:04x} {n:04x} 0000 {n:04x} 0000 0000 0000\n")
 }
 
+/// The IPv4 FIB trie: the main table's routes and the local table's
+/// (each address host LOCAL, its subnet's broadcast for prefixes under /31,
+/// a loopback prefix host LOCAL), as fib_add_ifaddr adds them. With no
+/// policy rules Linux merges the two tables into one trie.
+fn fib(ns: &NetNs) -> super::fibtrie::Trie {
+    let links = ns.links.lock().clone();
+    let mut t = super::fibtrie::Trie::new();
+    for r in netlink::routes(ns, &links).iter().filter(|r| r.family == 2) {
+        let (key, plen) = match r.dst {
+            Some(IpCidr::Ipv4(c)) => (
+                u32::from_be_bytes(c.network().address().octets()),
+                c.prefix_len(),
+            ),
+            _ => (0, 0),
+        };
+        let what = if r.scope == 253 {
+            "link UNICAST"
+        } else {
+            "universe UNICAST"
+        };
+        t.insert(key, plen, what);
+    }
+    for l in links.iter().filter(|l| l.up) {
+        for c in &l.addrs {
+            let IpCidr::Ipv4(c) = c else { continue };
+            let a = u32::from_be_bytes(c.address().octets());
+            let plen = c.prefix_len();
+            let mask = if plen == 0 {
+                0
+            } else {
+                u32::MAX << (32 - plen)
+            };
+            if l.flags & super::IFF_LOOPBACK != 0 && plen < 32 {
+                t.insert(a & mask, plen, "host LOCAL");
+            }
+            t.insert(a, 32, "host LOCAL");
+            if plen < 31 {
+                t.insert(a | !mask, 32, "link BROADCAST");
+            }
+        }
+    }
+    t
+}
+
+/// fib_trie: the merged trie, under each table's name.
+fn fib_trie(ns: &NetNs) -> String {
+    let t = fib(ns);
+    let mut out = String::new();
+    for name in ["Main", "Local"] {
+        out += name;
+        out += ":\n";
+        t.show(&mut out);
+    }
+    out
+}
+
+/// fib_triestat: each table's trie statistics; no lookups are counted.
+fn fib_triestat(ns: &NetNs) -> String {
+    let t = fib(ns);
+    let mut out = String::from("Basic info: size of leaf: 48 bytes, size of tnode: 40 bytes.\n");
+    for name in ["Main", "Local"] {
+        out += name;
+        out += ":\n";
+        t.stats(&mut out);
+        out += "\nCounters:\n---------\ngets = 0\nbacktracks = 0\nsemantic match passed = 0\n\
+                semantic match miss = 0\nnull node hit= 0\nskipped node resize = 0\n\n";
+    }
+    out
+}
+
 /// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
 /// newest first. No reports are sent, so timers and reporter stay 0.
 fn igmp(ns: &NetNs) -> String {
@@ -1205,6 +1275,8 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "rt_cache" => RT_CACHE_HDR.into(),
         "protocols" => protocols(ns),
         "igmp" => igmp(ns),
+        "fib_trie" => fib_trie(ns),
+        "fib_triestat" => fib_triestat(ns),
         "ipv6_route" => ipv6_route(ns),
         "rt6_stats" => rt6_stats(ns),
         "igmp6" => igmp6(ns),
@@ -1227,7 +1299,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 44] = [
+pub const FILES: [&str; 46] = [
     "tcp",
     "tcp6",
     "udp",
@@ -1272,4 +1344,6 @@ pub const FILES: [&str; 44] = [
     "dev_mcast",
     "ipv6_route",
     "rt6_stats",
+    "fib_trie",
+    "fib_triestat",
 ];
