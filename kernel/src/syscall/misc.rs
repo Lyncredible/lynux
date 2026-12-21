@@ -721,8 +721,20 @@ fn set_sched(
 }
 
 const SCHED_FLAG_RESET_ON_FORK: u64 = 1;
-/// Round-robin time slice reported as the runtime of non-deadline policies.
-const SLICE_NS: u64 = 10_000_000;
+/// SCHED_RR's time slice (Linux RR_TIMESLICE, 100 ms).
+const RR_SLICE_NS: i64 = 100_000_000;
+
+/// EEVDF's base slice, scaled as Linux SCHED_TUNABLESCALING_LOG:
+/// 0.7 ms * (1 + ilog2(min(CPUs, 8))).
+fn fair_slice_ns() -> u64 {
+    let n = crate::smp::ncpus().clamp(1, 8) as u64;
+    700_000 * (1 + n.ilog2() as u64)
+}
+
+/// SCHED_OTHER, SCHED_BATCH and SCHED_IDLE run in the fair class.
+fn fair_policy(pol: u32) -> bool {
+    matches!(pol & !SCHED_RESET_ON_FORK, 0 | 3 | 5)
+}
 
 /// sched_getattr(2): struct sched_attr (VER0 48 bytes, VER1 56).
 pub fn sys_sched_getattr(pid: u32, attr: u64, size: u32, flags: u32) -> KResult<u64> {
@@ -744,7 +756,9 @@ pub fn sys_sched_getattr(pid: u32, attr: u64, size: u32, flags: u32) -> KResult<
     b[8..16].copy_from_slice(&fl.to_le_bytes());
     b[16..20].copy_from_slice(&nice.to_le_bytes());
     b[20..24].copy_from_slice(&prio.to_le_bytes());
-    b[24..32].copy_from_slice(&SLICE_NS.to_le_bytes());
+    // Linux reports a fair task's slice; real-time policies have none.
+    let runtime = if fair_policy(pol) { fair_slice_ns() } else { 0 };
+    b[24..32].copy_from_slice(&runtime.to_le_bytes());
     b[52..56].copy_from_slice(&1024u32.to_le_bytes()); // util_max
     uaccess::write_bytes(attr, &b[..n])?;
     Ok(0)
@@ -783,15 +797,24 @@ pub fn sys_sched_setattr(pid: u32, attr: u64, flags: u32) -> KResult<u64> {
 
 pub fn sys_sched_prio_limit(policy: u32, max: bool) -> KResult<u64> {
     match policy {
-        0 | 3 | 5 => Ok(0),
+        // SCHED_DEADLINE (6) and SCHED_EXT (7) have no priorities.
+        0 | 3 | 5 | 6 | 7 => Ok(0),
         1 | 2 => Ok(if max { 99 } else { 1 }),
         _ => Err(EINVAL),
     }
 }
 
 pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
-    sched_target(pid)?;
-    uaccess::write::<[i64; 2]>(ts, [0, 10_000_000])?;
+    let t = sched_target(pid)?;
+    let pol = t.sched.lock().0;
+    // As Linux: RR_TIMESLICE for SCHED_RR, none for SCHED_FIFO, and a fair
+    // task's slice in whole jiffies (HZ 1000).
+    let ns = match pol & !SCHED_RESET_ON_FORK {
+        2 => RR_SLICE_NS,
+        1 => 0,
+        _ => (fair_slice_ns() / 1_000_000 * 1_000_000) as i64,
+    };
+    uaccess::write::<[i64; 2]>(ts, [ns / 1_000_000_000, ns % 1_000_000_000])?;
     Ok(0)
 }
 

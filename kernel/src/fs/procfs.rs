@@ -3937,7 +3937,7 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
     ("kernel/version", 0o444, "#1 SMP Lynux"),
     ("kernel/warn_limit", 0o644, "0"),
     ("kernel/watchdog", 0o644, "1"),
-    ("kernel/watchdog_cpumask", 0o644, "0"),
+    ("kernel/watchdog_cpumask", 0o644, "@cpus"),
     ("kernel/watchdog_thresh", 0o644, "10"),
     ("kernel/keys/gc_delay", 0o644, "300"),
     ("kernel/keys/maxbytes", 0o644, "20000"),
@@ -3998,6 +3998,8 @@ fn sysctl_default(def: &str) -> String {
         "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
         "@ns-max" => format!("{}", task::threads_max() / 2),
         "@ns_last_pid" => format!("{}", task::last_tid()),
+        // Every possible CPU, as Linux watchdog_cpumask defaults.
+        "@cpus" => crate::smp::cpu_list(),
         d => d.to_string(),
     }
 }

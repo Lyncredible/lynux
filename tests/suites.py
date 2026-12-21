@@ -57,6 +57,8 @@ def register(test):
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execargs", "init=/tests/execargs", ["bytes and empty argv ok", "string and vector limits ok",
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("schedparam", "init=/tests/schedparam", ["intervals ok", "priorities ok", "TEST PASS schedparam"],
+         initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execmt", "init=/tests/execmt", ["execmt ok", "TEST PASS execmt"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -345,6 +347,13 @@ def register(test):
         "ABI remount rc=0  rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI bind tmpfs rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("proc-tools", "init=/bin/sh -- /tests/proc-tools.sh", [
+        "ABI nice 0 5 19 -20", "ABI renice 7 7",
+        "SCHED_DEADLINE min/max priority\t: 0/0", "ABI usr1 rc=138",
+        "ABI getconf 2097152 1024 65536", "ABI argmax-low 131072 131072 6291456",
+        "ABI unshare-uts inner (none)", "ABI unshare-pid 1", "ABI unshare-ipc 1 0", "ABI setsid 1 -1",
+        "TEST PASS proc-tools",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
         "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",
