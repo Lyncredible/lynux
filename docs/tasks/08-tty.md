@@ -18,4 +18,4 @@
 - [x] Device fds report the device inode's stat (ttyname works).
 - [x] /proc: self, PID dirs (fd magic links, exe, cwd, cmdline, environ, stat, status, maps, task), meminfo, cpuinfo, uptime, mounts, sys/kernel.
 - [x] Tests: `proc` (script), `zsh-interactive` (expect-style serial input).
-- [ ] Pseudo-terminals (/dev/ptmx) — if needed by later tasks.
+- [x] Pseudo-terminals (/dev/ptmx and devpts; `pty.rs`, test `pty`).
