@@ -13,6 +13,13 @@ def register(test):
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("peekfds", "init=/tests/peekfds", [
+        "stream peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "dgram peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "seqpacket peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "TEST PASS peekfds",
+    ], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("xattrat", "init=/tests/xattrat", ["TEST PASS xattrat"], initrd="build/rootfs-base.cpio")
@@ -356,6 +363,12 @@ def register(test):
         "ABI getconf 2097152 1024 65536", "ABI argmax-low 131072 131072 6291456",
         "ABI unshare-uts inner (none)", "ABI unshare-pid 1", "ABI unshare-ipc 1 0", "ABI setsid 1 -1",
         "TEST PASS proc-tools",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("proc-files", "init=/bin/sh -- /tests/proc-files.sh", [
+        "ABI cols uptime 2", "ABI cols stat 52", "ABI cols statm 7",
+        "ABI keys io rchar wchar syscr syscw read_bytes write_bytes cancelled_write_bytes",
+        "HugePages_Total HugePages_Free HugePages_Rsvd HugePages_Surp Hugepagesize Hugetlb DirectMap4k",
+        "TEST PASS proc-files",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("proc-net", "init=/bin/sh -- /tests/proc-net.sh", [
         "ABI netstat-values 136 19 77", "ABI psched 000003e8 00000040 000f4240 3b9aca00",

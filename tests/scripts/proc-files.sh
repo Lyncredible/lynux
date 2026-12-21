@@ -1,0 +1,49 @@
+#!/bin/sh
+# The layout of /proc files that programs parse: which keys each holds, in
+# order, and how many fields; per-process files read for a fresh `sleep`.
+# Values that depend on the machine, time or pids are left out. Prints ABI
+# lines compared against Linux (tests/compare-tools.sh).
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+one() { tr '\n' ' '; }
+keys() { [ -r "$1" ] && cut -d: -f1 "$1" | one || echo missing; }
+cols() { [ -r "$1" ] && awk '{print NF}' "$1" | uniq -c | awk '{print $1"x"$2}' | one || echo missing; }
+
+for f in meminfo vmstat; do
+    echo "ABI keys $f $(awk '{print $1}' /proc/$f | sed 's/:$//' | one)"
+done
+echo "ABI keys stat $(awk '{print $1}' /proc/stat | grep -v '^cpu[0-9]' | one)"
+echo "ABI cols stat-cpu $(grep '^cpu ' /proc/stat | awk '{print NF}')"
+echo "ABI cols loadavg $(awk '{print NF}' /proc/loadavg) $(cut -d' ' -f4 /proc/loadavg | sed 's/[0-9]*/N/g')"
+echo "ABI cols uptime $(awk '{print NF}' /proc/uptime)"
+echo "ABI cols swaps $(head -1 /proc/swaps | tr -s ' \t' ' ')"
+# vmx flags (VMX capabilities) are not reported yet (task 112).
+echo "ABI keys cpuinfo $(awk -F'\t*:' '/^$/{exit} {print $1}' /proc/cpuinfo | grep -v '^vmx flags' | one)"
+echo "ABI head modules $(wc -l < /proc/modules 2>/dev/null || echo missing)"
+echo "ABI keys sysvipc $(head -1 /proc/sysvipc/shm | tr -s ' ' | sed 's/^ //')"
+echo "ABI keys net-dev $(head -2 /proc/net/dev | tail -1 | tr -s ' ')"
+echo "ABI keys net-snmp $(awk '{print $1}' /proc/net/snmp | uniq | one)"
+echo "ABI head net-tcp $(head -1 /proc/net/tcp | tr -s ' ' | sed 's/^ //')"
+echo "ABI head net-unix $(head -1 /proc/net/unix)"
+
+sleep 100 &
+p=/proc/$!
+sleep 0.2
+echo "ABI keys status $(keys $p/status)"
+echo "ABI cols stat $(awk '{print NF}' $p/stat)"
+echo "ABI cols statm $(awk '{print NF}' $p/statm)"
+echo "ABI keys io $(keys $p/io)"
+echo "ABI keys limits $(cut -c1-26 $p/limits | sed 's/ *$//' | one)"
+echo "ABI limits-units $(cut -c69- $p/limits | sed 's/ *$//' | one)"
+echo "ABI keys smaps_rollup $(tail -n +2 $p/smaps_rollup | cut -d: -f1 | one)"
+echo "ABI keys smaps-vma $(awk 'NR>1 && /^[0-9a-f]+-/{exit} NR>1{print $1}' $p/smaps | sed 's/:$//' | one)"
+echo "ABI cols maps $(awk '{print NF}' $p/maps | sort -u | one)"
+echo "ABI keys sched $(sed -n '3,$p' $p/sched | awk -F: '{print $1}' | awk '{print $1}' | one)"
+echo "ABI cols schedstat $(awk '{print NF}' $p/schedstat)"
+echo "ABI keys fdinfo0 $(keys $p/fdinfo/0)"
+echo "ABI keys mountinfo-cols $(awk '{print NF}' $p/mountinfo | sort -u | one)"
+echo "ABI keys mountstats $(head -1 $p/mountstats | awk '{print $1, $3, $5, $7}')"
+echo "ABI ls pid $(ls $p | one)"
+echo "ABI ls pid-task $(ls $p/task/* | one)"
+kill $!
+echo "TEST PASS proc-files"
