@@ -3847,6 +3847,99 @@ fn diskstats() -> String {
     out
 }
 
+/// /proc/devices: the character and block majors Lynux registers, in
+/// Linux's chrdev_show / blkdev_show layout.
+const DEVICES: &str = "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n  7 vcs\n128 ptm\n136 pts\n248 rtc\n\nBlock devices:\n254 virtblk\n";
+
+/// /proc/tty/drivers as Linux's show_tty_driver: the fixed system devices,
+/// then the serial port, the Unix98 ptys and the virtual consoles.
+fn tty_drivers() -> String {
+    let mut out = String::new();
+    for (name, dev, minor, kind) in [
+        ("/dev/tty", "tty", 0, "system:/dev/tty"),
+        ("/dev/console", "console", 1, "system:console"),
+        ("/dev/ptmx", "ptmx", 2, "system"),
+    ] {
+        out += &format!("{name:<20} /dev/{dev:<8} {:>3} {minor:>7} {kind}\n", 5);
+    }
+    out += &format!(
+        "{:<20} /dev/{:<8} {:>3} {:>7} system:vtmaster\n",
+        "/dev/vc/0", "vc/0", 4, 0
+    );
+    for (name, dev, major, minors, kind) in [
+        ("serial", "ttyS", 4, "64", "serial"),
+        ("pty_slave", "pts", 136, "0-1048575", "pty:slave"),
+        ("pty_master", "ptm", 128, "0-1048575", "pty:master"),
+    ] {
+        out += &format!("{name:<20} /dev/{dev:<8} {major:>3} {minors:>7} {kind}\n");
+    }
+    let vts = format!("1-{}", crate::vt::NVT);
+    out += &format!(
+        "{:<20} /dev/{:<8} {:>3} {vts:>7} console\n",
+        "unknown", "tty", 4
+    );
+    out
+}
+
+/// /proc/consoles: the kernel console (the serial port, or the active VT
+/// when that is the console), as Linux's show_console_dev.
+fn consoles() -> String {
+    let (name, minor) = if crate::vt::CONSOLE_VT.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        ("tty0", 0)
+    } else {
+        ("ttyS0", 64)
+    };
+    format!("{name:<21}-W- (EC Np a)    4:{minor}\n")
+}
+
+/// /proc/tty: drivers and ldiscs, and the driver/ and ldisc/ directories.
+fn tty_dir(ino: u64) -> Arc<dyn Node> {
+    const NAMES: [&str; 4] = ["driver", "drivers", "ldisc", "ldiscs"];
+    Arc::new(Dir {
+        order: DirOrder::List,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(|| {
+            NAMES
+                .iter()
+                .map(|n| {
+                    (
+                        n.to_string(),
+                        if n.ends_with('s') {
+                            Kind::File
+                        } else {
+                            Kind::Dir
+                        },
+                    )
+                })
+                .collect()
+        }),
+        get: Box::new(|n| {
+            let i = NAMES.iter().position(|x| *x == n).ok_or(ENOENT)? as u64;
+            Ok(match n {
+                "drivers" => genf(190 + i, || tty_drivers().into_bytes()),
+                "ldiscs" => genf(190 + i, || b"n_tty       0\n".to_vec()),
+                _ => Arc::new(Dir {
+                    order: DirOrder::List,
+                    ino: 190 + i,
+                    // driver/ is root's only, as Linux.
+                    mode: if n == "driver" { 0o500 } else { 0o555 },
+                    owner: None,
+                    count_subdirs: false,
+                    self_access: false,
+                    parent: None,
+                    list: Box::new(Vec::new),
+                    get: Box::new(|_| Err(ENOENT)),
+                }) as Arc<dyn Node>,
+            })
+        }),
+    })
+}
+
 pub fn root() -> Arc<dyn Node> {
     root_with(None)
 }
@@ -3854,7 +3947,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 24] = [
+    const STATIC: [&str; 29] = [
         "self",
         "thread-self",
         "version",
@@ -3877,6 +3970,11 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "interrupts",
         "softirqs",
         "pressure",
+        "tty",
+        "consoles",
+        "execdomains",
+        "devices",
+        "misc",
         "partitions",
         "diskstats",
     ];
@@ -3896,7 +3994,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" | "tty" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -4032,6 +4130,12 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                         Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
                     }),
                 }),
+                "tty" => tty_dir(ino),
+                "consoles" => genf(ino, || consoles().into_bytes()),
+                "execdomains" => genf(ino, || b"0-0\tLinux           \t[kernel]\n".to_vec()),
+                "devices" => genf(ino, || DEVICES.as_bytes().to_vec()),
+                // No misc (major 10) devices.
+                "misc" => genf(ino, Vec::new),
                 "partitions" => genf(ino, || partitions().into_bytes()),
                 "diskstats" => genf(ino, || diskstats().into_bytes()),
                 "sys" => sys_dir(),
