@@ -19,6 +19,16 @@ struct FrameAlloc {
 
 static FA: SpinLock<Option<FrameAlloc>> = SpinLock::new(None);
 
+/// The firmware memory map, up to 32 entries: (start, end inclusive, type).
+static E820: SpinLock<([(u64, u64, u32); 32], usize)> = SpinLock::new(([(0, 0, 0); 32], 0));
+
+/// The firmware memory map as Linux keeps it (page 0 reserved, as
+/// trim_first_page): (start, end inclusive, type).
+pub fn e820() -> alloc::vec::Vec<(u64, u64, u32)> {
+    let (m, n) = *E820.lock();
+    m[..n].to_vec()
+}
+
 fn align_up(x: u64, a: u64) -> u64 {
     (x + a - 1) & !(a - 1)
 }
@@ -93,6 +103,23 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
         reserve(s, e);
     }
     *FA.lock() = Some(fa);
+    let mut map = E820.lock();
+    for e in mm.iter().filter(|e| e.size > 0) {
+        let (mut s, end) = (e.addr, e.addr + e.size - 1);
+        if s == 0 && e.ty == pvh::MEM_RAM {
+            let n = map.1;
+            if n < 32 {
+                map.0[n] = (0, 0xfff, 2);
+                map.1 += 1;
+            }
+            s = 0x1000;
+        }
+        let n = map.1;
+        if n < 32 && s <= end {
+            map.0[n] = (s, end, e.ty);
+            map.1 += 1;
+        }
+    }
 }
 
 impl FrameAlloc {

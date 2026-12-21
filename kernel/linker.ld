@@ -23,10 +23,10 @@ SECTIONS {
     __text_start = .; *(.text .text.*) __text_end = .;
   } :text
   .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
-    *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got .got.*)
+    __rodata_start = .; *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got .got.*) __rodata_end = .;
   } :rodata
-  .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) { *(.data .data.*) } :data
-  .bss ALIGN(4K) : AT(ADDR(.bss) - KERNEL_VMA) { *(.bss .bss.*) *(COMMON) } :data
+  .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) { __data_start = .; *(.data .data.*) __data_end = .; } :data
+  .bss ALIGN(4K) : AT(ADDR(.bss) - KERNEL_VMA) { __bss_start = .; *(.bss .bss.*) *(COMMON) __bss_end = .; } :data
   . = ALIGN(4K);
   __kernel_end = .;
 

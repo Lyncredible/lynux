@@ -51,8 +51,11 @@ machine, time or pids are left out).
 - [x] pagetypeinfo in Linux's layout, mode 0400: no migrate types, so
   free blocks and pageblocks all count as Movable (`proc-files`: layout
   and pageblocks per zone as Linux 7.0).
-- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, iomem,
-  ioports, irq, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
+- [x] iomem and ioports: the firmware memory map with the kernel's
+  sections, and the legacy ports; addresses zero without CAP_SYS_ADMIN.
+  No PCI bus windows or BARs (`proc-files`: names, nesting, modes and
+  the unprivileged view as Linux 7.0).
+- [ ] The rest of /proc's top level (bus, crypto, dynamic_debug, irq, kallsyms, kcore, kpage*, mtrr, scsi, timer_list,
   vmallocinfo).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
