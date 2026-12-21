@@ -4353,6 +4353,153 @@ impl Node for MtrrFile {
     }
 }
 
+/// /proc/scsi inodes: apart from every pid-derived number.
+const SCSI_INO: u64 = 0xf001_0000_0000;
+
+/// sg's allow_dio and def_reserved_size settings (Lynux has no SCSI
+/// devices, so nothing uses them).
+static SG_ALLOW_DIO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SG_RESERVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(32768);
+
+/// Linux 7.0's built-in SCSI device quirk table (scsi_devinfo), as
+/// /proc/scsi/device_info lists it.
+const SCSI_DEVINFO: &str = include_str!("scsi_devinfo.txt");
+
+/// A file under /proc/scsi, as Linux's with no SCSI host.
+struct ScsiFile {
+    ino: u64,
+    name: &'static str,
+}
+
+impl ScsiFile {
+    fn text(&self) -> String {
+        use core::sync::atomic::Ordering::Relaxed;
+        match self.name {
+            "scsi" => "Attached devices:\n".into(),
+            "device_info" => SCSI_DEVINFO.into(),
+            "allow_dio" => format!("{}\n", SG_ALLOW_DIO.load(Relaxed)),
+            "def_reserved_size" => format!("{}\n", SG_RESERVED.load(Relaxed)),
+            "debug" => format!(
+                "max_active_device=0  def_reserved_size={}\n",
+                SG_RESERVED.load(Relaxed)
+            ),
+            "device_hdr" => "host\tchan\tid\tlun\ttype\topens\tqdepth\tbusy\tonline\n".into(),
+            "version" => "30536\t3.5.36 [20140603]\n".into(),
+            _ => String::new(),
+        }
+    }
+}
+
+impl Node for ScsiFile {
+    fn stat(&self) -> Stat {
+        let mode = match self.name {
+            "allow_dio" | "def_reserved_size" => 0o644,
+            _ => 0o444,
+        };
+        stat_of(self.ino, S_IFREG | mode, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(self.text().as_bytes(), off, buf))
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        use core::sync::atomic::Ordering::Relaxed;
+        use task::cred::{CAP_SYS_ADMIN, CAP_SYS_RAWIO, capable};
+        match self.name {
+            // proc_scsi_write: add/remove-single-device need the host,
+            // and there is none.
+            "scsi" => {
+                if buf.starts_with(b"scsi add-single-device")
+                    || buf.starts_with(b"scsi remove-single-device")
+                {
+                    Err(ENXIO)
+                } else {
+                    Err(EINVAL)
+                }
+            }
+            "allow_dio" | "def_reserved_size" => {
+                if !capable(CAP_SYS_ADMIN) || !capable(CAP_SYS_RAWIO) {
+                    return Err(EACCES);
+                }
+                let v = kstrtou64(buf, 0)?;
+                if self.name == "allow_dio" {
+                    SG_ALLOW_DIO.store((v != 0) as u64, Relaxed);
+                } else if v <= 1 << 20 {
+                    SG_RESERVED.store(v, Relaxed);
+                } else {
+                    return Err(ERANGE);
+                }
+                Ok(buf.len())
+            }
+            _ => Err(EIO),
+        }
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// /proc/scsi/sg's files, in proc_dir_entry order (length, then name).
+const SG_FILES: [&str; 7] = [
+    "debug",
+    "devices",
+    "version",
+    "allow_dio",
+    "device_hdr",
+    "device_strs",
+    "def_reserved_size",
+];
+
+fn scsi_root(ino: u64) -> Arc<dyn Node> {
+    let files = |names: &'static [&'static str], base: u64| {
+        move |n: &str| -> KResult<Arc<dyn Node>> {
+            let i = names.iter().position(|x| *x == n).ok_or(ENOENT)?;
+            Ok(Arc::new(ScsiFile {
+                ino: base + i as u64,
+                name: names[i],
+            }))
+        }
+    };
+    const TOP: [&str; 2] = ["scsi", "device_info"];
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(|| {
+            let mut v: Vec<(String, Kind)> = alloc::vec![("sg".into(), Kind::Dir)];
+            v.extend(TOP.iter().map(|n| (n.to_string(), Kind::File)));
+            v
+        }),
+        get: Box::new(move |n| {
+            if n != "sg" {
+                return files(&TOP, SCSI_INO + 1)(n);
+            }
+            Ok(Arc::new(Dir {
+                order: DirOrder::LenName,
+                ino: SCSI_INO + 8,
+                mode: 0o555,
+                owner: None,
+                count_subdirs: true,
+                self_access: false,
+                parent: None,
+                list: Box::new(|| {
+                    SG_FILES
+                        .iter()
+                        .map(|n| (n.to_string(), Kind::File))
+                        .collect()
+                }),
+                get: Box::new(files(&SG_FILES, SCSI_INO + 16)),
+            }))
+        }),
+    })
+}
+
 /// /proc/irq inodes: apart from every pid-derived number.
 const IRQ_INO: u64 = 0xf000_0000_0000;
 
@@ -5026,7 +5173,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 50] = [
+    const STATIC: [&str; 51] = [
         "self",
         "thread-self",
         "version",
@@ -5062,6 +5209,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "iomem",
         "irq",
         "mtrr",
+        "scsi",
         "ioports",
         "zoneinfo",
         "keys",
@@ -5094,8 +5242,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "irq" | "tty" | "acpi" | "driver"
-                        | "fs" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "tty" | "acpi"
+                        | "driver" | "fs" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -5219,6 +5367,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
                 "irq" => irq_root(ino),
                 "mtrr" => Arc::new(MtrrFile { ino }),
+                "scsi" => scsi_root(ino),
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
