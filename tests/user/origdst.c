@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -51,6 +52,30 @@ static void show(const char *what, int s, int port, size_t space) {
 
 static int on = 1;
 
+// Two readers on one wildcard socket: each datagram's payload names the
+// address it was sent to, which IP_ORIGDSTADDR must report with it.
+static int rsock;
+static void *reader(void *arg) {
+    long bad = 0;
+    for (int i = 0; i < 100; i++) {
+        char data[16] = "", ctl[128];
+        struct iovec iov = {data, sizeof data - 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl};
+        if (recvmsg(rsock, &m, 0) < 0)
+            return (void *)-1L;
+        if (!strcmp(data, "stop"))
+            break;
+        struct sockaddr_in sa = {0};
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVORIGDSTADDR)
+                memcpy(&sa, CMSG_DATA(c), sizeof sa);
+        char a[32] = "";
+        inet_ntop(AF_INET, &sa.sin_addr, a, sizeof a);
+        bad += strcmp(a, data) != 0;
+    }
+    return (void *)bad;
+}
+
 int main(void) {
     int r = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET};
@@ -81,6 +106,26 @@ int main(void) {
         snprintf(w, sizeof w, "v4 space %zu", sp);
         show(w, r, port, sp);
     }
+
+    // Concurrent receives of datagrams to two local addresses.
+    rsock = r;
+    pthread_t th[2];
+    for (int i = 0; i < 2; i++)
+        pthread_create(&th[i], NULL, reader, NULL);
+    for (int i = 0; i < 100; i++) {
+        inet_pton(AF_INET, dsts[i % 2], &a.sin_addr);
+        sendto(t, dsts[i % 2], strlen(dsts[i % 2]) + 1, 0, (struct sockaddr *)&a, sizeof a);
+    }
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    for (int i = 0; i < 2; i++)
+        sendto(t, "stop", 5, 0, (struct sockaddr *)&a, sizeof a);
+    long bad = 0;
+    for (int i = 0; i < 2; i++) {
+        void *rv;
+        pthread_join(th[i], &rv);
+        bad += (long)rv;
+    }
+    printf("concurrent mismatched %ld\n", bad);
     close(r);
     close(t);
 

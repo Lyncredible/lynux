@@ -20,6 +20,8 @@
   TTL 64 and TOS 0.
 - [x] IP_RECVORIGDSTADDR and IPV6_RECVORIGDSTADDR on UDP (test `origdst`,
   output as Linux 7.0's).
+- [ ] IP_TOS and IPV6_TCLASS on sent UDP datagrams: smoltcp 0.14 sends
+  TOS 0 (the receive side reports what arrives).
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from

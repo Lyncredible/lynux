@@ -637,13 +637,6 @@ struct St {
 
 pub struct InetSocket {
     timeouts: super::timeout::Timeouts,
-    /// The last datagram received: destination address, ipi_spec_dst and
-    /// interface index (IP_PKTINFO, IPV6_RECVPKTINFO).
-    rx_dst: SpinLock<Option<(IpAddress, IpAddress, u32)>>,
-    /// Its destination port (IP_ORIGDSTADDR).
-    rx_port: core::sync::atomic::AtomicU16,
-    /// Its TTL (hop limit) and TOS (traffic class), when seen arriving.
-    rx_hops: SpinLock<Option<(u8, u8)>>,
     /// When the data of the last receive arrived (CLOCK_REALTIME ns; 0:
     /// not known).
     rx_stamp: core::sync::atomic::AtomicU64,
@@ -662,19 +655,32 @@ pub struct InetSocket {
     mc: Arc<super::mcast::Mc>,
 }
 
+/// What a UDP receive learned about its datagram, kept with that receive
+/// for recvmsg's control messages.
+#[derive(Default, Clone, Copy)]
+struct RxMeta {
+    /// Destination address, ipi_spec_dst and interface index.
+    dst: Option<(IpAddress, IpAddress, u32)>,
+    /// Destination port (IP_ORIGDSTADDR).
+    port: u16,
+    /// TTL (hop limit) and TOS (traffic class), when seen arriving.
+    hops: Option<(u8, u8)>,
+}
+
 impl InetSocket {
-    /// The control messages Linux adds for the last datagram received, in
-    /// its order: IPV6_PKTINFO (ip6_datagram_recv_common_ctl); then for an
-    /// IPv4 datagram IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR
+    /// The control messages Linux adds for datagram `m`, in its order:
+    /// IPV6_PKTINFO (ip6_datagram_recv_common_ctl); then for an IPv4
+    /// datagram IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR
     /// (ip_cmsg_recv_offset), for an IPv6 one IPV6_HOPLIMIT, IPV6_TCLASS,
     /// IPV6_ORIGDSTADDR.
-    fn pktinfo(&self, anc: &mut Ancillary) {
-        let Some((dst, spec, ifindex)) = *self.rx_dst.lock() else {
+    fn pktinfo(&self, anc: &mut Ancillary, m: &RxMeta) {
+        let Some((dst, spec, ifindex)) = m.dst else {
             return;
         };
-        // A datagram whose header was not seen (an IPv4 fragment): defaults.
-        let (ttl, tos) = self.rx_hops.lock().unwrap_or((64, 0));
-        let port = self.rx_port.load(core::sync::atomic::Ordering::Relaxed);
+        // A datagram whose header was not seen (an IPv4 fragment): a
+        // guess, Linux's defaults.
+        let (ttl, tos) = m.hops.unwrap_or((64, 0));
+        let port = m.port;
         let on = {
             let st = self.st.lock();
             let o = |l, n| st.opts.get(&(l, n)).is_some_and(|&v| v != 0);
@@ -767,9 +773,6 @@ impl InetSocket {
         };
         let s = Arc::new(InetSocket {
             timeouts: Default::default(),
-            rx_dst: SpinLock::new(None),
-            rx_port: Default::default(),
-            rx_hops: SpinLock::new(None),
             rx_stamp: Default::default(),
             stream,
             v6,
@@ -1344,6 +1347,145 @@ impl InetSocket {
     }
 }
 
+impl InetSocket {
+    /// Receive a UDP datagram, with what was learned about it.
+    fn udp_recv(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> KResult<(usize, SockAddr, u32, RxMeta)> {
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        wait(self.timeouts.recv.deadline(), || {
+            let mut st = self.st.lock();
+            let remote = st.remote;
+            self.ns.with(|s| {
+                let h = match self.udp_handle(s, &mut st) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                let at = s.arrival.get(&h).copied().unwrap_or(0);
+                self.rx_stamp
+                    .store(at, core::sync::atomic::Ordering::Relaxed);
+                let u = s.sockets.get_mut::<udp::Socket>(h);
+                let to = u.endpoint();
+                // Multicast datagrams, queued outside smoltcp.
+                {
+                    let mut m = self.mc.st.lock();
+                    while let Some(d) = m.q.front() {
+                        let Some(k) = self.mc_filtered(d, to.port) else {
+                            m.pop();
+                            continue;
+                        };
+                        let n = k.min(buf.len());
+                        buf[..n].copy_from_slice(&d.data[..n]);
+                        let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
+                        let len = if flags & MSG_TRUNC != 0 { k } else { n };
+                        let from = d.from;
+                        let hops = super::rxmeta::take(
+                            self.ns.id,
+                            Some(d.to.into()),
+                            to.port,
+                            from.addr,
+                            from.port,
+                            &d.data,
+                            flags & MSG_PEEK != 0,
+                        );
+                        // ipi_spec_dst of a multicast datagram: the
+                        // receiving interface's address.
+                        let spec = s.iface.ipv4_addr().unwrap_or(d.to);
+                        let lo = super::filter::dev_for(from.addr).0 == 1
+                            || s.iface.has_ip_addr(from.addr);
+                        let meta = RxMeta {
+                            dst: Some((d.to.into(), spec.into(), if lo { 1 } else { 2 })),
+                            port: to.port,
+                            hops,
+                        };
+                        if flags & MSG_PEEK == 0 {
+                            m.pop();
+                            super::bump(&self.ns.stats.udp_in);
+                        }
+                        return Some(Ok((len, self.ep_addr(from), fl, meta)));
+                    }
+                }
+                loop {
+                    // Connected: datagrams from other peers are dropped (for peeks too).
+                    if let Ok((_, m)) = u.peek() {
+                        if remote.is_some_and(|r| r != m.endpoint) {
+                            let _ = u.recv();
+                            continue;
+                        }
+                    }
+                    let r = if flags & MSG_PEEK != 0 {
+                        u.peek().map(|(d, m)| (d, m.endpoint, m.local_address))
+                    } else {
+                        u.recv().map(|(d, m)| (d, m.endpoint, m.local_address))
+                    };
+                    let hops = r.as_ref().ok().and_then(|(d, from, dst)| {
+                        super::rxmeta::take(
+                            self.ns.id,
+                            *dst,
+                            to.port,
+                            from.addr,
+                            from.port,
+                            d,
+                            flags & MSG_PEEK != 0,
+                        )
+                    });
+                    let r = match r {
+                        // The filter sees the UDP header and payload.
+                        Ok((d, from, dst)) if self.filter.active() => {
+                            let (hdr, net, proto) = udp_headers(from, to.port, to.addr, d.len());
+                            let mut pkt = hdr.to_vec();
+                            pkt.extend_from_slice(d);
+                            let p = super::filter::Packet {
+                                data: &pkt,
+                                net: &net,
+                                protocol: proto,
+                                dev: Some(super::filter::dev_for(from.addr)),
+                            };
+                            match self.filter.accept(&p, 8) {
+                                None => {
+                                    if flags & MSG_PEEK != 0 {
+                                        let _ = u.recv();
+                                    }
+                                    continue;
+                                }
+                                Some(k) => Ok((&d[..k - 8], from, dst)),
+                            }
+                        }
+                        r => r,
+                    };
+                    match r {
+                        Ok((d, from, dst)) => {
+                            let lo = super::filter::dev_for(from.addr).0 == 1
+                                || s.iface.has_ip_addr(from.addr);
+                            let spec = dst.filter(|a| !a.is_multicast()).or(dst);
+                            let meta = RxMeta {
+                                dst: dst.map(|a| (a, spec.unwrap_or(a), if lo { 1 } else { 2 })),
+                                port: to.port,
+                                hops,
+                            };
+                            if flags & MSG_PEEK == 0
+                                && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
+                            {
+                                super::bump(&self.ns.stats.udp_in);
+                            }
+                            let n = d.len().min(buf.len());
+                            buf[..n].copy_from_slice(&d[..n]);
+                            let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };
+                            let len = if flags & MSG_TRUNC != 0 { d.len() } else { n };
+                            return Some(Ok((len, self.ep_addr(from), fl, meta)));
+                        }
+                        Err(_) if nonblock => return Some(Err(EAGAIN)),
+                        Err(_) => return None,
+                    }
+                }
+            })
+        })
+    }
+}
+
 impl SocketOps for InetSocket {
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
@@ -1354,11 +1496,13 @@ impl SocketOps for InetSocket {
         flags: u32,
         nonblock: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
-        let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
-        let mut anc = Ancillary::default();
-        if !self.stream {
-            self.pktinfo(&mut anc);
+        if self.stream {
+            let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
+            return Ok((n, a, f, Ancillary::default()));
         }
+        let (n, a, f, m) = self.udp_recv(buf, flags, nonblock)?;
+        let mut anc = Ancillary::default();
+        self.pktinfo(&mut anc, &m);
         Ok((n, a, f, anc))
     }
     fn rx_stamp(&self) -> Option<u64> {
@@ -1703,130 +1847,8 @@ impl SocketOps for InetSocket {
                 .unwrap_or(SockAddr::Unspec);
             return Ok((n, peer, 0));
         }
-        wait(self.timeouts.recv.deadline(), || {
-            let mut st = self.st.lock();
-            let remote = st.remote;
-            self.ns.with(|s| {
-                let h = match self.udp_handle(s, &mut st) {
-                    Ok(h) => h,
-                    Err(e) => return Some(Err(e)),
-                };
-                let at = s.arrival.get(&h).copied().unwrap_or(0);
-                self.rx_stamp
-                    .store(at, core::sync::atomic::Ordering::Relaxed);
-                let u = s.sockets.get_mut::<udp::Socket>(h);
-                let to = u.endpoint();
-                // Multicast datagrams, queued outside smoltcp.
-                {
-                    let mut m = self.mc.st.lock();
-                    while let Some(d) = m.q.front() {
-                        let Some(k) = self.mc_filtered(d, to.port) else {
-                            m.pop();
-                            continue;
-                        };
-                        let n = k.min(buf.len());
-                        buf[..n].copy_from_slice(&d.data[..n]);
-                        let fl = if k > buf.len() { MSG_TRUNC } else { 0 };
-                        let len = if flags & MSG_TRUNC != 0 { k } else { n };
-                        let from = d.from;
-                        self.rx_port
-                            .store(to.port, core::sync::atomic::Ordering::Relaxed);
-                        *self.rx_hops.lock() = super::rxmeta::take(
-                            self.ns.id,
-                            to.port,
-                            from.addr,
-                            from.port,
-                            &d.data,
-                            flags & MSG_PEEK != 0,
-                        );
-                        // ipi_spec_dst of a multicast datagram: the
-                        // receiving interface's address.
-                        let spec = s.iface.ipv4_addr().unwrap_or(d.to);
-                        let lo = super::filter::dev_for(from.addr).0 == 1
-                            || s.iface.has_ip_addr(from.addr);
-                        *self.rx_dst.lock() =
-                            Some((d.to.into(), spec.into(), if lo { 1 } else { 2 }));
-                        if flags & MSG_PEEK == 0 {
-                            m.pop();
-                            super::bump(&self.ns.stats.udp_in);
-                        }
-                        return Some(Ok((len, self.ep_addr(from), fl)));
-                    }
-                }
-                loop {
-                    // Connected: datagrams from other peers are dropped (for peeks too).
-                    if let Ok((_, m)) = u.peek() {
-                        if remote.is_some_and(|r| r != m.endpoint) {
-                            let _ = u.recv();
-                            continue;
-                        }
-                    }
-                    let r = if flags & MSG_PEEK != 0 {
-                        u.peek().map(|(d, m)| (d, m.endpoint, m.local_address))
-                    } else {
-                        u.recv().map(|(d, m)| (d, m.endpoint, m.local_address))
-                    };
-                    let hops = r.as_ref().ok().and_then(|(d, from, _)| {
-                        super::rxmeta::take(
-                            self.ns.id,
-                            to.port,
-                            from.addr,
-                            from.port,
-                            d,
-                            flags & MSG_PEEK != 0,
-                        )
-                    });
-                    let r = match r {
-                        // The filter sees the UDP header and payload.
-                        Ok((d, from, dst)) if self.filter.active() => {
-                            let (hdr, net, proto) = udp_headers(from, to.port, to.addr, d.len());
-                            let mut pkt = hdr.to_vec();
-                            pkt.extend_from_slice(d);
-                            let p = super::filter::Packet {
-                                data: &pkt,
-                                net: &net,
-                                protocol: proto,
-                                dev: Some(super::filter::dev_for(from.addr)),
-                            };
-                            match self.filter.accept(&p, 8) {
-                                None => {
-                                    if flags & MSG_PEEK != 0 {
-                                        let _ = u.recv();
-                                    }
-                                    continue;
-                                }
-                                Some(k) => Ok((&d[..k - 8], from, dst)),
-                            }
-                        }
-                        r => r,
-                    };
-                    match r {
-                        Ok((d, from, dst)) => {
-                            let lo = super::filter::dev_for(from.addr).0 == 1
-                                || s.iface.has_ip_addr(from.addr);
-                            let spec = dst.filter(|a| !a.is_multicast()).or(dst);
-                            *self.rx_dst.lock() =
-                                dst.map(|a| (a, spec.unwrap_or(a), if lo { 1 } else { 2 }));
-                            self.rx_port
-                                .store(to.port, core::sync::atomic::Ordering::Relaxed);
-                            *self.rx_hops.lock() = hops;
-                            if flags & MSG_PEEK == 0
-                                && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
-                            {
-                                super::bump(&self.ns.stats.udp_in);
-                            }
-                            let n = d.len().min(buf.len());
-                            buf[..n].copy_from_slice(&d[..n]);
-                            let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };
-                            let len = if flags & MSG_TRUNC != 0 { d.len() } else { n };
-                            return Some(Ok((len, self.ep_addr(from), fl)));
-                        }
-                        Err(_) if nonblock => return Some(Err(EAGAIN)),
-                        Err(_) => return None,
-                    }
-                }
-            })
-        })
+        self.udp_recv(buf, flags, nonblock)
+            .map(|(n, a, f, _)| (n, a, f))
     }
 
     fn shutdown(&self, how: u32) -> KResult<()> {
