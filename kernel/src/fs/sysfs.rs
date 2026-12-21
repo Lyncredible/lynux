@@ -208,6 +208,20 @@ fn link(root: &Arc<dyn Node>, path: &str, target: &str) {
     let _ = dir(root, d).symlink(name, target);
 }
 
+/// A disk's or partition's live `stat`, as Linux's part_stat_show.
+fn stat_attr(r: &Arc<dyn Node>, path: &str, d: &Arc<crate::blk::Disk>) {
+    let d = d.clone();
+    attr_live(
+        r,
+        path,
+        Arc::new(move || {
+            let mut s: String = d.stat_fields().iter().map(|v| format!("{v:>8} ")).collect();
+            s.pop();
+            s + "\n"
+        }),
+    );
+}
+
 /// Block devices: devices/virtual/block/<disk> with its partitions, and the
 /// block/, class/block/ and dev/block/ links.
 fn block(r: &Arc<dyn Node>) {
@@ -216,7 +230,7 @@ fn block(r: &Arc<dyn Node>) {
     for d in crate::blk::disks().iter() {
         let (maj, min) = (crate::blk::MAJOR, d.rdev & 0xff);
         let p = format!("devices/virtual/block/{}", d.name);
-        let attrs: [(&str, String); 13] = [
+        let attrs: [(&str, String); 12] = [
             ("dev", format!("{maj}:{min}")),
             ("size", format!("{}", d.sectors)),
             ("ro", format!("{}", d.read_only as u8)),
@@ -228,7 +242,6 @@ fn block(r: &Arc<dyn Node>) {
             ("alignment_offset", "0".into()),
             ("discard_alignment", "0".into()),
             ("events", "".into()),
-            ("stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0".into()),
             (
                 "uevent",
                 format!("MAJOR={maj}\nMINOR={min}\nDEVNAME={}\nDEVTYPE=disk", d.name),
@@ -237,6 +250,7 @@ fn block(r: &Arc<dyn Node>) {
         for (f, v) in attrs {
             file(r, &format!("{p}/{f}"), &format!("{v}\n"));
         }
+        stat_attr(r, &format!("{p}/stat"), d);
         // Test hook (Lynux): successful writes before one write fails with
         // EIO (a transient error); -1 (the default) is off.
         let disk = d.clone();
@@ -295,7 +309,7 @@ fn partitions(r: &Arc<dyn Node>, d: &crate::blk::Disk) {
         let (_, start, n) = p.part.as_ref().unwrap();
         let min = p.rdev & 0xff;
         let up = format!("devices/virtual/block/{}/{}", d.name, p.name);
-        let attrs: [(&str, String); 9] = [
+        let attrs: [(&str, String); 8] = [
             ("dev", format!("{maj}:{min}")),
             ("size", format!("{}", p.sectors)),
             ("start", format!("{start}")),
@@ -303,7 +317,6 @@ fn partitions(r: &Arc<dyn Node>, d: &crate::blk::Disk) {
             ("ro", format!("{}", p.read_only as u8)),
             ("alignment_offset", "0".into()),
             ("discard_alignment", "0".into()),
-            ("stat", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0".into()),
             (
                 "uevent",
                 format!(
@@ -315,6 +328,7 @@ fn partitions(r: &Arc<dyn Node>, d: &crate::blk::Disk) {
         for (f, v) in attrs {
             file(r, &format!("{up}/{f}"), &format!("{v}\n"));
         }
+        stat_attr(r, &format!("{up}/stat"), p);
         dir(r, &format!("{up}/holders"));
         link(r, &format!("{up}/subsystem"), "../../../../../class/block");
         link(
