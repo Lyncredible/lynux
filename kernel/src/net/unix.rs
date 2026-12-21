@@ -42,6 +42,8 @@ struct Msg {
     fds: Vec<Arc<File>>,
     from: String,
     cred: Cred,
+    /// When it was queued (CLOCK_REALTIME ns), for receive timestamps.
+    stamp: u64,
 }
 
 #[derive(Default)]
@@ -556,6 +558,7 @@ impl SocketOps for UnixSocket {
                     fds: anc.take().unwrap().fds,
                     from: from.clone(),
                     cred,
+                    stamp: crate::arch::time::realtime_ns(),
                 });
                 drop(s);
                 q.ready();
@@ -583,6 +586,7 @@ impl SocketOps for UnixSocket {
                     fds: fds.take().unwrap_or_default(),
                     from: String::new(),
                     cred,
+                    stamp: crate::arch::time::realtime_ns(),
                 });
                 drop(s);
                 q.ready();
@@ -649,6 +653,7 @@ impl SocketOps for UnixSocket {
                 if passcred {
                     anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
                 }
+                anc.stamp = Some(m.stamp);
                 if !peek {
                     let m = s.msgs.pop_front().unwrap();
                     s.bytes -= m.data.len();
@@ -683,6 +688,9 @@ impl SocketOps for UnixSocket {
                     }
                     if first && passcred {
                         anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
+                    }
+                    if first {
+                        anc.stamp = Some(m.stamp);
                     }
                     let avail = &m.data[m.off..];
                     let k = avail.len().min(buf.len() - done);
