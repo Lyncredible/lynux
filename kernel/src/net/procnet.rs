@@ -186,6 +186,21 @@ fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
 }
 
 /// sockstat: sockets of the namespace; TCP "alloc" counts every TCP socket.
+/// Live sockets in every namespace for /proc/slabinfo: TCP, TCPv6, UDP,
+/// UDPv6 and all sockets (sock_inode_cache).
+pub fn slab_socks() -> [usize; 5] {
+    let mut n = [0; 5];
+    for ns in super::ALL.lock().iter() {
+        for s in ns.inet.lock().iter().filter_map(|w| w.upgrade()) {
+            let (stream, v6) = s.kind();
+            n[(!stream as usize) * 2 + v6 as usize] += 1;
+            n[4] += 1;
+        }
+        n[4] += super::unix::count(ns.id) + netlink::count(ns.id);
+    }
+    n
+}
+
 pub fn sockstat(ns: &NetNs) -> String {
     let inet = ns
         .inet

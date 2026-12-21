@@ -20,5 +20,7 @@ machine, time or pids are left out).
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
 - [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
-- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
+- [ ] buddyinfo, zoneinfo (#226, #232; diskstats and partitions are task 43).
+- [x] slabinfo: SLUB's layout, mode 0400, with Linux 7.0's sizes for the
+  caches Lynux counts (sockets, tmpfs inodes, files, processes, threads).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
