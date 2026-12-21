@@ -61,7 +61,7 @@ def register(test):
         "v4 space 64: n=1 flags=8 clen=56 [0/8 len=28] [0/2 len=20]",
         "v4 space 80: n=1 flags=8 clen=80 [0/8 len=28] [0/2 len=20] [0/20 len=24]",
         "v4 space 96: n=1 flags=0 clen=88 [0/8 len=28] [0/2 len=20] [0/20 len=32 fam=2 127.0.0.5 port=same]",
-        "concurrent mismatched 0",
+        "concurrent sent 40 checked 40 mismatched 0",
         "v6 to ::1: n=1 flags=0 clen=48 [41/74 len=44 fam=10 ::1 port=same flow=0 scope=0]",
         "v6 with hoplimit: n=1 flags=0 clen=72 [41/52 len=20] [41/74 len=44 fam=10 ::1 port=same flow=0 scope=0]",
         "dual v4 v6-opt: n=1 flags=0 clen=0",

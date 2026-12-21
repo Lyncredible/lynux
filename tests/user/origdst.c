@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef IP_RECVORIGDSTADDR
@@ -54,26 +55,31 @@ static int on = 1;
 
 // Two readers on one wildcard socket: each datagram's payload names the
 // address it was sent to, which IP_ORIGDSTADDR must report with it.
+// Counts per reader: datagrams checked and mismatches. Receives time out
+// after 2 s (SO_RCVTIMEO), so a lost datagram can't hang the test.
 static int rsock;
+enum { BURST = 40 };
+struct tally {
+    int seen, bad;
+};
 static void *reader(void *arg) {
-    long bad = 0;
-    for (int i = 0; i < 100; i++) {
+    struct tally *t = arg;
+    for (;;) {
         char data[16] = "", ctl[128];
         struct iovec iov = {data, sizeof data - 1};
         struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl};
-        if (recvmsg(rsock, &m, 0) < 0)
-            return (void *)-1L;
-        if (!strcmp(data, "stop"))
+        if (recvmsg(rsock, &m, 0) < 0 || !strcmp(data, "stop"))
             break;
+        t->seen++;
         struct sockaddr_in sa = {0};
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
             if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVORIGDSTADDR)
                 memcpy(&sa, CMSG_DATA(c), sizeof sa);
         char a[32] = "";
         inet_ntop(AF_INET, &sa.sin_addr, a, sizeof a);
-        bad += strcmp(a, data) != 0;
+        t->bad += strcmp(a, data) != 0;
     }
-    return (void *)bad;
+    return NULL;
 }
 
 int main(void) {
@@ -108,24 +114,25 @@ int main(void) {
     }
 
     // Concurrent receives of datagrams to two local addresses.
+    // A burst well under the socket's 64-datagram queue, stops included.
     rsock = r;
+    struct timeval tv = {2, 0};
+    setsockopt(r, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     pthread_t th[2];
+    struct tally tl[2] = {{0}};
     for (int i = 0; i < 2; i++)
-        pthread_create(&th[i], NULL, reader, NULL);
-    for (int i = 0; i < 100; i++) {
+        pthread_create(&th[i], NULL, reader, &tl[i]);
+    int sent = 0;
+    for (int i = 0; i < BURST; i++) {
         inet_pton(AF_INET, dsts[i % 2], &a.sin_addr);
-        sendto(t, dsts[i % 2], strlen(dsts[i % 2]) + 1, 0, (struct sockaddr *)&a, sizeof a);
+        sent += sendto(t, dsts[i % 2], strlen(dsts[i % 2]) + 1, 0, (struct sockaddr *)&a, sizeof a) > 0;
     }
     inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
     for (int i = 0; i < 2; i++)
         sendto(t, "stop", 5, 0, (struct sockaddr *)&a, sizeof a);
-    long bad = 0;
-    for (int i = 0; i < 2; i++) {
-        void *rv;
-        pthread_join(th[i], &rv);
-        bad += (long)rv;
-    }
-    printf("concurrent mismatched %ld\n", bad);
+    for (int i = 0; i < 2; i++)
+        pthread_join(th[i], NULL);
+    printf("concurrent sent %d checked %d mismatched %d\n", sent, tl[0].seen + tl[1].seen, tl[0].bad + tl[1].bad);
     close(r);
     close(t);
 
