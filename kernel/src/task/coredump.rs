@@ -248,6 +248,9 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
         // dumping, or the group is exiting) just exits, as Linux's
         // zap_threads. Two dumpers would each wait for the other to die.
         if p.group_exiting.swap(true, Ordering::SeqCst) {
+            // Exiting never returns: drop what this frame holds.
+            drop(threads);
+            drop(p);
             super::exit::do_exit_thread();
         }
         p.exit_code.store(sig as i32, Ordering::SeqCst);
