@@ -141,9 +141,18 @@ pub struct Disk {
     /// Test hook (sysfs lynux_fail_after): successful writes left before
     /// one write fails with EIO; -1 = off.
     pub fail_after: core::sync::atomic::AtomicI64,
+    /// I/O done (/proc/diskstats): reads, sectors read, writes, sectors
+    /// written, flushes. A partition's I/O counts on its disk too.
+    pub io: [core::sync::atomic::AtomicU64; 5],
 }
 
 impl Disk {
+    fn count(&self, ios: usize, sectors: usize, n: usize) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.io[ios].fetch_add(1, Relaxed);
+        self.io[sectors].fetch_add((n / SECTOR) as u64, Relaxed);
+    }
+
     pub fn size(&self) -> u64 {
         self.sectors * SECTOR as u64
     }
@@ -154,6 +163,7 @@ impl Disk {
         {
             return Err(EIO);
         }
+        self.count(0, 1, buf.len());
         let vq = match (&self.vq, &self.part) {
             (Some(vq), _) => vq,
             (None, Some((d, start, _))) => return d.read(start + sector, buf),
@@ -193,6 +203,7 @@ impl Disk {
         {
             return Err(EIO);
         }
+        self.count(2, 3, buf.len());
         let vq = match (&self.vq, &self.part) {
             (Some(vq), _) => vq,
             (None, Some((d, start, _))) => return d.write(start + sector, buf),
@@ -215,6 +226,7 @@ impl Disk {
     }
 
     pub fn flush(&self) -> KResult<()> {
+        self.io[4].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if let Some((d, _, _)) = &self.part {
             return d.flush();
         }
@@ -409,6 +421,7 @@ pub fn rescan(disk: &Arc<Disk>) -> KResult<()> {
                 vq: None,
                 part: Some((disk.clone(), start, n)),
                 fail_after: core::sync::atomic::AtomicI64::new(-1),
+                io: Default::default(),
             })
         })
         .collect();
@@ -459,6 +472,7 @@ fn probe_one(d: &crate::pci::Dev, idx: usize) -> Option<Disk> {
             part: None,
             flush: f & F_FLUSH != 0,
             fail_after: core::sync::atomic::AtomicI64::new(-1),
+            io: Default::default(),
             vq: Some(SpinLock::new(Vq {
                 io,
                 size,
