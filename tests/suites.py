@@ -502,6 +502,7 @@ def register(test):
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("procirq", "init=/tests/procirq", [
+        'proc irq d_type dir 1; nlink is 2 + dirs 1',
         '/proc/irq: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 default_smp_affinity (nlink 18)',
         '/proc/irq/default_smp_affinity 644: 3|',
         '/proc/irq/0: node spurious smp_affinity affinity_hint smp_affinity_list effective_affinity effective_affinity_list (nlink 2)',

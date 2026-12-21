@@ -5015,9 +5015,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "tty" | "acpi" | "driver" | "fs" => {
-                            Kind::Dir
-                        }
+                        "sys" | "sysvipc" | "pressure" | "irq" | "tty" | "acpi" | "driver"
+                        | "fs" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };

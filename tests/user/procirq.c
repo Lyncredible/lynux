@@ -59,6 +59,20 @@ static void put(const char *path, const char *v) {
 
 int main(void) {
     mount("proc", "/proc", "proc", 0, NULL);
+    // irq is a directory in /proc's listing, and counted in its links.
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int type = -1, dirs = 0;
+    while ((e = readdir(d))) {
+        if (e->d_type == DT_DIR && strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            dirs++;
+        if (!strcmp(e->d_name, "irq"))
+            type = e->d_type;
+    }
+    closedir(d);
+    struct stat st;
+    stat("/proc", &st);
+    printf("proc irq d_type dir %d; nlink is 2 + dirs %d\n", type == DT_DIR, st.st_nlink == 2 + dirs);
     list("/proc/irq");
     show("/proc/irq/default_smp_affinity");
     const char *files[] = {"node", "spurious", "smp_affinity", "affinity_hint", "smp_affinity_list"};
