@@ -81,6 +81,43 @@ def register(test):
         "queued 1",
         "TEST PASS nlproc",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("unotify", "init=/tests/unotify", [
+        "avail 0 ",
+        "kid tsync-listener -1 EINVAL",
+        "kid listener fd cloexec 1",
+        "kid second listener -1 EBUSY",
+        "pending poll 1",
+        "recv dirty -1 EINVAL",
+        "recv 0 ",
+        "notif pid kid nr getppid arch c000003e flags 0",
+        "received poll 4",
+        "id valid 0 ",
+        "id bogus -1 ENOENT",
+        "send bad flags -1 EINVAL",
+        "send continue+val -1 EINVAL",
+        "send positive error 0 ",
+        "send again -1 refused",
+        "id after -1 ENOENT",
+        "kid getppid val 1",
+        "notif nr getuid",
+        "send errno 0 ",
+        "kid getuid err -1 EPERM",
+        "send continue 0 ",
+        "kid getppid continue real",
+        "addfd bad flags -1 EINVAL",
+        "addfd bad fd -1 EBADF",
+        "kid addfd+send fd read 1",
+        "addfd+send fd",
+        "addfd setfd 77 ",
+        "send after addfd 0 ",
+        "kid addfd val 77",
+        "kid no listener -1 ENOSYS",
+        "kid exit 0",
+        "orphan poll 10",
+        "orphan recv -1 ENOENT",
+        "TEST PASS unotify",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [
