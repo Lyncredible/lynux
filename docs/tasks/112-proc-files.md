@@ -28,3 +28,6 @@ machine, time or pids are left out).
   dev_mcast, ipv6_route, rt6_stats, fib_trie, fib_triestat, netlink, and
   the dev_snmp6, netfilter and stat directories; the rest of /proc's top
   level.
+- [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
+  the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
+  serial-port and VT counts).
