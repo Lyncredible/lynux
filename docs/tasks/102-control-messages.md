@@ -23,7 +23,8 @@
   each frame's header fields are noted by packet id, which smoltcp keeps
   with the datagram it queues; multicast copies carry their own (test
   `recvttl`, output as Linux 7.0's). IPv4 fragments get TTL 64 and TOS 0.
-- [ ] IP_RECVORIGDSTADDR on UDP.
+- [x] IP_RECVORIGDSTADDR and IPV6_RECVORIGDSTADDR on UDP (test `origdst`,
+  output as Linux 7.0's).
 - [ ] IP_TOS and IPV6_TCLASS on sent UDP datagrams: smoltcp 0.14 sends
   TOS 0 (the receive side reports what arrives).
 
