@@ -288,6 +288,8 @@ impl NetNs {
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
         n.sync_addrs();
+        // ALL below keeps one reference of its own.
+        crate::ns::register_held(&n, crate::ns::CLONE_NEWNET, id, n.owner.id, 1);
         let old: Vec<_> = {
             let mut all = ALL.lock();
             let (keep, old) = core::mem::take(&mut *all)

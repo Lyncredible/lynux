@@ -52,7 +52,7 @@ pub const PROJID: usize = 2;
 pub fn init() -> Arc<UserNs> {
     INIT.lock()
         .get_or_insert_with(|| {
-            Arc::new(UserNs {
+            let ns = Arc::new(UserNs {
                 id: crate::ns::INIT_USER_ID,
                 parent: None,
                 level: 0,
@@ -62,7 +62,9 @@ pub fn init() -> Arc<UserNs> {
                     maps: [None, None, None],
                     setgroups: true,
                 }),
-            })
+            });
+            crate::ns::register(&ns, crate::ns::CLONE_NEWUSER, ns.id, 0);
+            ns
         })
         .clone()
 }
@@ -184,7 +186,7 @@ impl UserNs {
             return Err(EPERM);
         }
         let setgroups = self.st.lock().setgroups;
-        Ok(Arc::new(UserNs {
+        let ns = Arc::new(UserNs {
             id: crate::ns::new_id(),
             parent: Some(self.clone()),
             level: self.level + 1,
@@ -194,7 +196,9 @@ impl UserNs {
                 maps: [None, None, None],
                 setgroups,
             }),
-        }))
+        });
+        crate::ns::register(&ns, crate::ns::CLONE_NEWUSER, ns.id, self.id);
+        Ok(ns)
     }
 
     /// /proc/<pid>/{uid,gid}_map as read from namespace `reader`: lower ids

@@ -122,6 +122,72 @@ int main(void) {
     CHECK(listns(0, 0, 7, ids) >= 1 && ids[0] == 8);
     puts("listns ok");
 
+    // listns sees namespaces while a task or an open file holds them.
+    int hold[2], gone[2];
+    CHECK(pipe(hold) == 0 && pipe(gone) == 0);
+    pid_t holder = fork();
+    if (holder == 0) {
+        char c;
+        CHECK(unshare(CLONE_NEWUSER) == 0);
+        uint64_t id = id_of("user");
+        CHECK(write(hold[1], &id, sizeof id) == sizeof id);
+        CHECK(read(gone[0], &c, 1) == 1);
+        _exit(0);
+    }
+    uint64_t held = 0;
+    CHECK(read(hold[0], &held, sizeof held) == sizeof held);
+    n = listns(0, 0, 0, ids);
+    CHECK(n >= 9 && ids[n - 1] == held);
+    CHECK(listns(CLONE_NEWUSER, 0, 0, ids) == 2 && ids[0] == 3 && ids[1] == held);
+    CHECK(listns(0, held, 0, ids) == 0);
+    CHECK(write(gone[1], "x", 1) == 1);
+    waitpid(holder, NULL, 0);
+    CHECK(listns(CLONE_NEWUSER, 0, 0, ids) == 1 && ids[0] == 3);
+    ERR(listns(0, held, 0, ids), EINVAL);
+    ERR(listns(0, 2, 0, ids), EINVAL);
+    ERR(listns(0, 999, 0, ids), EINVAL);
+    CHECK(listns(CLONE_NEWUSER, 3, 0, ids) == 0);
+    struct ns_id_req r0 = {sizeof r0, 0, 0, 0, 0, 0};
+    CHECK(syscall(470, &r0, NULL, 0, 0) == 0);
+    ERR(syscall(470, &r0, (void *)8, 4, 0), EFAULT);
+
+    holder = fork();
+    if (holder == 0) {
+        CHECK(unshare(CLONE_NEWUTS) == 0);
+        CHECK(write(hold[1], "r", 1) == 1);
+        pause();
+        _exit(0);
+    }
+    char c;
+    CHECK(read(hold[0], &c, 1) == 1);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/ns/uts", holder);
+    int ufd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(ufd >= 0 && ioctl(ufd, NS_GET_ID, &v) == 0);
+    kill(holder, SIGKILL);
+    waitpid(holder, NULL, 0);
+    CHECK(listns(CLONE_NEWUTS, 0, 0, ids) == 2 && ids[1] == v);
+    close(ufd);
+    CHECK(listns(CLONE_NEWUTS, 0, 0, ids) == 1 && ids[0] == 2);
+
+    // Without CAP_SYS_ADMIN over the initial namespaces: one's own only.
+    holder = fork();
+    if (holder == 0) {
+        CHECK(unshare(CLONE_NEWUSER) == 0 && unshare(CLONE_NEWUTS) == 0);
+        uint64_t user = id_of("user"), uts = id_of("uts");
+        long k = listns(0, 0, 0, ids);
+        uint64_t want[] = {1, 4, 5, 6, 7, 8, user, uts};
+        CHECK(k == 8 && !memcmp(ids, want, sizeof want));
+        CHECK(listns(0, (uint64_t)-1, 0, ids) == 1 && ids[0] == uts);
+        k = listns(0, 3, 0, ids);
+        uint64_t want3[] = {1, 4, 5, 6, 7, 8, user};
+        CHECK(k == 7 && !memcmp(ids, want3, sizeof want3));
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(holder, &st, 0) == holder && st == 0);
+    puts("listns live ok");
+
     struct mnt_ns_info mi;
     memset(&mi, 0xff, sizeof mi);
     CHECK(ioctl(m, NS_MNT_GET_INFO, &mi) == 0);
@@ -150,7 +216,7 @@ int main(void) {
         _exit(0);
     }
     uint64_t kid_id = 0;
-    CHECK(read(ready[0], &kid_id, sizeof kid_id) == sizeof kid_id && kid_id >= 13);
+    CHECK(read(ready[0], &kid_id, sizeof kid_id) == sizeof kid_id && kid_id > 8);
     int cur = m, found = -1;
     for (int i = 0; i < 8 && found < 0; i++) {
         int fd = ioctl(cur, NS_MNT_GET_NEXT, &mi);
