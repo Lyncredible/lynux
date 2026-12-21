@@ -41,6 +41,7 @@ def register(test):
         "pair b: n=4 flags=0 clen=48 [0/2 len=20 v=22] [0/1 len=17 v=0]",
         "pair a: n=4 flags=0 clen=48 [0/2 len=20 v=11] [0/1 len=17 v=0]",
         "rebound: n=5 flags=0 clen=24 [0/2 len=20 v=20]",
+        "after drop: n=4 flags=0 clen=24 [0/2 len=20 v=20]",
         "member 1: n=3 flags=0 clen=24 [0/2 len=20 v=5]",
         "member 2: n=3 flags=0 clen=24 [0/2 len=20 v=5]",
         "recvhoplimit set 1",
