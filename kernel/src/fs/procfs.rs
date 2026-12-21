@@ -3599,6 +3599,113 @@ impl Node for Denied {
     }
 }
 
+/// /proc/pressure files (no irq: Linux's needs IRQ time accounting).
+const PSI: [&str; 3] = ["cpu", "memory", "io"];
+
+/// A /proc/pressure file: no stall is accounted, so every share reads 0;
+/// cpu's "some" total is the time runnable tasks waited for a CPU (us).
+fn pressure(which: &str) -> String {
+    let some = if which == "cpu" {
+        task::all_processes()
+            .iter()
+            .flat_map(|p| p.threads.lock().clone())
+            .map(|t| t.sched_stat.run_delay.load(core::sync::atomic::Ordering::Relaxed))
+            .sum::<u64>()
+            / 1000
+    } else {
+        0
+    };
+    format!(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total={some}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    )
+}
+
+/// The online CPUs' counts of interrupt slot `slot`, each " %10u".
+fn irq_counts(slot: usize) -> String {
+    (0..crate::smp::ncpus())
+        .map(|c| {
+            let n = crate::smp::cpu(c).irqs[slot].load(core::sync::atomic::Ordering::Relaxed);
+            format!(" {n:>10}")
+        })
+        .collect()
+}
+
+/// /proc/interrupts as Linux's show_interrupts and x86's
+/// arch_show_interrupts: the legacy lines in use, then the APIC and
+/// exception counters.
+fn interrupts() -> String {
+    use crate::smp::{IRQ_LOC, IRQ_RES, IRQ_SPU, IRQ_TLB};
+    let n = crate::smp::ncpus();
+    let prec = 3;
+    let mut out = format!("{:prec$}", "", prec = prec + 8);
+    for c in 0..n {
+        out += &format!("CPU{c:<8}");
+    }
+    out += "\n";
+    for (irq, name) in [(0usize, "timer"), (1, "i8042"), (4, "ttyS0")] {
+        out += &format!("{irq:>prec$}:{}   XT-PIC {irq:>3}-edge      {name}\n", irq_counts(irq));
+    }
+    let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
+    let rows: [(&str, Option<usize>, &str); 19] = [
+        ("NMI", None, "Non-maskable interrupts"),
+        ("LOC", Some(IRQ_LOC), "Local timer interrupts"),
+        ("SPU", Some(IRQ_SPU), "Spurious interrupts"),
+        ("PMI", None, "Performance monitoring interrupts"),
+        ("IWI", None, "IRQ work interrupts"),
+        ("RTR", None, "APIC ICR read retries"),
+        ("RES", Some(IRQ_RES), "Rescheduling interrupts"),
+        ("CAL", None, "Function call interrupts"),
+        ("TLB", Some(IRQ_TLB), "TLB shootdowns"),
+        ("TRM", None, "Thermal event interrupts"),
+        ("THR", None, "Threshold APIC interrupts"),
+        ("DFR", None, "Deferred Error APIC interrupts"),
+        ("MCE", None, "Machine check exceptions"),
+        ("MCP", None, "Machine check polls"),
+        ("HYP", None, "Hypervisor callback interrupts"),
+        ("PIN", None, "Posted-interrupt notification event"),
+        ("NPI", None, "Nested posted-interrupt event"),
+        ("PIW", None, "Posted-interrupt wakeup event"),
+        ("VPMI", None, "Perf Guest Mediated PMI"),
+    ];
+    // Descriptions start in one column whatever the name's width.
+    let col = prec + 1 + 11 * n + 2;
+    for (name, slot, text) in rows {
+        if name == "PIN" {
+            out += &format!("{:>prec$}: {:>10}\n{:>prec$}: {:>10}\n", "ERR", 0, "MIS", 0);
+        }
+        let mut line = format!("{name:>prec$}:");
+        line += &slot.map_or_else(|| zero.clone(), irq_counts);
+        while line.len() < col {
+            line.push(' ');
+        }
+        out += &format!("{line} {text}\n");
+    }
+    out
+}
+
+/// /proc/softirqs: Lynux runs no softirqs; TIMER counts the local timer
+/// ticks that would raise it.
+fn softirqs() -> String {
+    let n = crate::smp::ncpus();
+    let mut out = format!("{:20}", "");
+    for c in 0..n {
+        out += &format!("CPU{c:<8}");
+    }
+    out += "\n";
+    let zero: String = (0..n).map(|_| format!(" {:>10}", 0)).collect();
+    for name in [
+        "HI", "TIMER", "NET_TX", "NET_RX", "BLOCK", "IRQ_POLL", "TASKLET", "SCHED", "HRTIMER", "RCU",
+    ] {
+        let counts = if name == "TIMER" {
+            irq_counts(crate::smp::IRQ_LOC)
+        } else {
+            zero.clone()
+        };
+        out += &format!("{name:>12}:{counts}\n");
+    }
+    out
+}
+
 pub fn root() -> Arc<dyn Node> {
     root_with(None)
 }
@@ -3606,7 +3713,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 19] = [
+    const STATIC: [&str; 22] = [
         "self",
         "thread-self",
         "version",
@@ -3626,6 +3733,9 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "sysvipc",
         "swaps",
         "modules",
+        "interrupts",
+        "softirqs",
+        "pressure",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -3643,7 +3753,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -3763,6 +3873,24 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec()
                 }),
                 "modules" => genf(ino, Vec::new),
+                "interrupts" => genf(ino, || interrupts().into_bytes()),
+                "softirqs" => genf(ino, || softirqs().into_bytes()),
+                "pressure" => Arc::new(Dir {
+                    order: DirOrder::List,
+                    ino,
+                    mode: 0o555,
+                    owner: None,
+                    count_subdirs: false,
+                    self_access: false,
+                    parent: None,
+                    list: Box::new(|| {
+                        PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()
+                    }),
+                    get: Box::new(|n| {
+                        let i = PSI.iter().position(|x| *x == n).ok_or(ENOENT)?;
+                        Ok(genf(150 + i as u64, move || pressure(PSI[i]).into_bytes()))
+                    }),
+                }),
                 "sys" => sys_dir(),
                 "net" => Arc::new(Link {
                     ino,
