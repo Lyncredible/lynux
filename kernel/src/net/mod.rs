@@ -44,6 +44,9 @@ pub struct Stack {
     pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
     /// When local addresses were last announced (see VirtioNet::announce).
     announced: Instant,
+    /// UDP and TCP sockets with data queued: when it began arriving
+    /// (CLOCK_REALTIME ns), for receive timestamps.
+    pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
@@ -190,6 +193,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
+        arrival: alloc::collections::BTreeMap::new(),
     }
 }
 
@@ -288,6 +292,8 @@ impl NetNs {
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
         n.sync_addrs();
+        // ALL below keeps one reference of its own.
+        crate::ns::register_held(&n, crate::ns::CLONE_NEWNET, id, n.owner.id, 1);
         let old: Vec<_> = {
             let mut all = ALL.lock();
             let (keep, old) = core::mem::take(&mut *all)
@@ -726,6 +732,24 @@ impl Stack {
         self.orphans.push((h, held));
     }
 
+    /// Stamp sockets whose receive queue has become non-empty; forget the
+    /// empty and the removed ones.
+    fn note_arrivals(&mut self) {
+        use smoltcp::socket::Socket;
+        let t = crate::arch::time::realtime_ns();
+        let old = core::mem::take(&mut self.arrival);
+        for (h, sock) in self.sockets.iter() {
+            let queued = match sock {
+                Socket::Udp(u) => u.recv_queue(),
+                Socket::Tcp(c) => c.recv_queue(),
+                _ => 0,
+            };
+            if queued > 0 {
+                self.arrival.insert(h, old.get(&h).copied().unwrap_or(t));
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
         self.tcp_timeouts();
@@ -745,6 +769,7 @@ impl Stack {
             }
         }
         self.note_ends();
+        self.note_arrivals();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
         let mut freed = Vec::new();

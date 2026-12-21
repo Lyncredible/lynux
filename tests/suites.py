@@ -12,13 +12,118 @@ def register(test):
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("nlproc", "init=/tests/nlproc", [
+        "bound header sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode",
+        "bound row eth=0 pid-is-tgid=1 groups=5 rmem=0 wmem=0 dump=0 locks=2 drops=0 ino-at=83",
+        "queued 1",
+        "TEST PASS nlproc",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("pktinfo", "init=/tests/pktinfo", [
+        "v4 opt-before 0",
+        "v4 opt-after 1",
+        "v4 to 127.0.0.1 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 to 127.0.0.2 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.2 addr=127.0.0.2]",
+        "v4 to 127.1.2.3 cap=256 clen=32 flags=0 [0/8/28 if=1 spec=127.1.2.3 addr=127.1.2.3]",
+        "v4 short cap=0 clen=0 flags=0x8",
+        "v4 short cap=8 clen=0 flags=0x8",
+        "v4 short cap=16 clen=16 flags=0x8 [0/8/16]",
+        "v4 short cap=20 clen=20 flags=0x8 [0/8/20]",
+        "v4 short cap=24 clen=24 flags=0x8 [0/8/24]",
+        "v4 short cap=27 clen=27 flags=0x8 [0/8/27]",
+        "v4 short cap=28 clen=28 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 short cap=31 clen=31 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 short cap=32 clen=32 flags=0 [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "v4 off cap=256 clen=0 flags=0",
+        "v6 opt-before 0",
+        "v6 opt-after 1",
+        "v6 to ::1 cap=256 clen=40 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 short cap=16 clen=16 flags=0x8 [41/50/16]",
+        "v6 short cap=32 clen=32 flags=0x8 [41/50/32]",
+        "v6 short cap=35 clen=35 flags=0x8 [41/50/35]",
+        "v6 short cap=36 clen=36 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 short cap=40 clen=40 flags=0 [41/50/36 if=1 addr=::1]",
+        "v6 from v4 cap=256 clen=72 flags=0 [41/50/36 if=1 addr=::ffff:127.0.0.1] [0/8/28 if=1 spec=127.0.0.1 addr=127.0.0.1]",
+        "TEST PASS pktinfo",
+    ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("peekfds", "init=/tests/peekfds", [
         "stream peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
         "dgram peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
         "seqpacket peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
         "TEST PASS peekfds",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("sockts", "init=/tests/sockts", [
+        "unix 0+0 opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "unix 0+0: n=0 flags=0",
+        "unix 29+0 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "unix 29+0: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 35+0 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "unix 35+0: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 63+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "unix 63+0: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 64+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=1",
+        "unix 64+0: 1/64/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 29+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "unix 29+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 35+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "unix 35+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 63+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "unix 63+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 29+63 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "unix 29+63: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "unix 64+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "unix 64+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "unix ns-then-off opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "unix ns-then-off: n=0 flags=0",
+        "udp 0+0 opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "udp 0+0: n=0 flags=0",
+        "udp 29+0 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "udp 29+0: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 35+0 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "udp 35+0: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 63+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "udp 63+0: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 64+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=1",
+        "udp 64+0: 1/64/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 29+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "udp 29+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 35+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "udp 35+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 63+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "udp 63+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 29+63 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "udp 29+63: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "udp 64+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "udp 64+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "udp ns-then-off opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "udp ns-then-off: n=0 flags=0",
+        "tcp 0+0 opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "tcp 0+0: n=0 flags=0",
+        "tcp 29+0 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "tcp 29+0: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 35+0 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "tcp 35+0: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 63+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "tcp 63+0: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 64+0 opts ts=0 tsns=0 tsnew=1 tsnsnew=1",
+        "tcp 64+0: 1/64/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 29+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "tcp 29+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 35+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "tcp 35+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 63+29 opts ts=1 tsns=0 tsnew=0 tsnsnew=0",
+        "tcp 63+29: 1/29/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 29+63 opts ts=0 tsns=0 tsnew=1 tsnsnew=0",
+        "tcp 29+63: 1/63/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp 64+35 opts ts=0 tsns=1 tsnew=0 tsnsnew=0",
+        "tcp 64+35: 1/35/32 in=1 before-recv=1 n=1 flags=0",
+        "tcp ns-then-off opts ts=0 tsns=0 tsnew=0 tsnsnew=0",
+        "tcp ns-then-off: n=0 flags=0",
+        "TEST PASS sockts",
     ], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -66,7 +171,7 @@ def register(test):
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("schedparam", "init=/tests/schedparam", ["intervals ok", "priorities ok", "TEST PASS schedparam"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
-    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
+    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "listns live ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("exitleak", "init=/tests/exitleak", ["no leak ok", "TEST PASS exitleak"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
@@ -371,6 +476,15 @@ def register(test):
         "ABI head interrupts NMI: LOC: SPU: PMI: IWI: RTR: RES: CAL: TLB: TRM: THR: DFR: MCE: MCP: HYP: ERR: MIS: PIN: NPI: PIW: VPMI:",
         "ABI head softirqs HI: TIMER: NET_TX: NET_RX: BLOCK: IRQ_POLL: TASKLET: SCHED: HRTIMER: RCU:",
         "TEST PASS proc-files",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("ramfs", "init=/bin/sh -- /tests/ramfs.sh", [
+        "ABI listed 1", "ABI default 755 0 0 ramfs rw,relatime",
+        "ABI statf ramfs 858458f6 4096 4096 0 0 0 0 0 255", "ABI userns 755 0 0", "TEST PASS ramfs",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("proc-net", "init=/bin/sh -- /tests/proc-net.sh", [
+        "ABI netstat-values 136 19 77", "ABI psched 000003e8 00000040 000f4240 3b9aca00",
+        "ABI ptype Type Device      Function 0800          ip_rcv 0806          arp_rcv 86dd          ipv6_rcv",
+        "TEST PASS proc-net",
     ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
         "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",

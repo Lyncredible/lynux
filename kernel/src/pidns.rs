@@ -47,13 +47,15 @@ fn state() -> State {
 pub fn init() -> Arc<PidNs> {
     INIT.lock()
         .get_or_insert_with(|| {
-            Arc::new(PidNs {
+            let ns = Arc::new(PidNs {
                 id: crate::ns::INIT_PID_ID,
                 parent: None,
                 level: 0,
                 owner: crate::userns::init(),
                 st: SpinLock::new(state()),
-            })
+            });
+            crate::ns::register(&ns, crate::ns::CLONE_NEWPID, ns.id, ns.owner.id);
+            ns
         })
         .clone()
 }
@@ -77,13 +79,15 @@ impl PidNs {
         if self.level >= MAX_LEVEL {
             return Err(ENOSPC);
         }
-        Ok(Arc::new(PidNs {
+        let ns = Arc::new(PidNs {
             id: crate::ns::new_id(),
             parent: Some(self.clone()),
             level: self.level + 1,
             owner,
             st: SpinLock::new(state()),
-        }))
+        });
+        crate::ns::register(&ns, crate::ns::CLONE_NEWPID, ns.id, ns.owner.id);
+        Ok(ns)
     }
 
     /// The number of global id `g` here (0: not visible).

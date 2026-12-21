@@ -84,7 +84,7 @@ pub(super) fn fs_param(
     let bad = || format!("{ty}: Bad value for '{key}'");
     let v = || val.ok_or_else(bad);
     match (ty, key) {
-        ("tmpfs", "mode") => o.mode = Some(octal(v()?).ok_or_else(bad)?),
+        ("tmpfs" | "ramfs", "mode") => o.mode = Some(octal(v()?).ok_or_else(bad)?),
         ("tmpfs", "uid" | "gid") => {
             let gid = key == "gid";
             let id = v()?.parse::<u32>().map_err(|_| bad())?;
@@ -159,7 +159,7 @@ fn data_opts(ty: &str, data: Option<&[u8]>) -> KResult<FsOpts> {
     let Some(d) = data else {
         return Ok(o);
     };
-    if !matches!(ty, "tmpfs" | "devpts" | "proc") {
+    if !matches!(ty, "tmpfs" | "ramfs" | "devpts" | "proc") {
         return Ok(o);
     }
     let d = core::str::from_utf8(d).map_err(|_| EINVAL)?;
@@ -293,7 +293,7 @@ pub(super) fn new_fs(
     // A user namespace may mount only filesystems without a backing device
     // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
     // owner, which is always the initial user namespace here.
-    if !init && !matches!(ty, "tmpfs" | "devpts") {
+    if !init && !matches!(ty, "tmpfs" | "ramfs" | "devpts") {
         return Err(EPERM);
     }
     let (root, dev): (Arc<dyn Node>, u64) = match ty {
@@ -334,6 +334,20 @@ pub(super) fn new_fs(
                 },
             );
             // Superblock owned by the mounter's user namespace.
+            let root: Arc<dyn Node> = r.clone();
+            path::set_sb_owner(dev, &root, &crate::userns::current());
+            (r, dev)
+        }
+        // Linux's ramfs: owned by the mounter, mode= (default 0755); other
+        // options are ignored.
+        "ramfs" => {
+            let r = crate::fs::tmpfs::TmpNode::new_root();
+            let (u, g, _) = crate::fs::perm::fs_ids();
+            r.set_owner(Some(u), Some(g))?;
+            let mode = opts.mode.unwrap_or(0o755) & 0o7777;
+            r.set_mode(mode)?;
+            crate::fs::tmpfs::mark_ramfs(&r, mode);
+            let dev = r.stat().dev;
             let root: Arc<dyn Node> = r.clone();
             path::set_sb_owner(dev, &root, &crate::userns::current());
             (r, dev)

@@ -20,3 +20,11 @@
   second address by 1 s.
 - Tests: `ping` (C; also passes on real Linux), `loopback` (iputils ping to
   127.0.0.1, 10.0.2.2 and ::1, and as uid 1000).
+
+/proc/net files as Linux 7.0 (`tests/scripts/proc-net.sh`, compared by
+`make test-abi`):
+- [x] netstat (TcpExt, IpExt, MPTcpExt keys; IpExt octets), snmp6,
+  softnet_stat, psched, ptype, and the arp, udplite(6), icmp(6) and
+  rt_cache headers.
+- [ ] arp entries, ping sockets in icmp(6), igmp, igmp6, dev_mcast,
+  fib_trie, ipv6_route, netlink, protocols and the other Linux files.

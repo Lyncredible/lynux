@@ -36,6 +36,7 @@ cmd:date
 cmd:sleep
 cmd:id
 cmd:setpriv
+cmd:unshare
 cmd:setsid
 cmd:chown
 cmd:printf
