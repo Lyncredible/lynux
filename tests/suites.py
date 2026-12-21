@@ -85,6 +85,33 @@ def register(test):
         "TEST PASS nlproc",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("mcproc", "init=/tests/mcproc", [
+        "before igmp Idx|Device    : Count Querier|Group    Users Timer|Reporter",
+        "before igmp 1|lo        :     1      V3",
+        "before igmp ||||010000E0     1 0:00000000||0",
+        "before igmp6 1    lo              ff020000000000000000000000000001     1 0000000C 0",
+        "before igmp6 1    lo              ff010000000000000000000000000001     1 00000008 0",
+        "joined igmp Idx|Device    : Count Querier|Group    Users Timer|Reporter",
+        "joined igmp 1|lo        :     3      V3",
+        "joined igmp ||||090909EF     1 0:00000000||0",
+        "joined igmp ||||030201EF     2 0:00000000||0",
+        "joined igmp ||||010000E0     2 0:00000000||0",
+        "joined igmp6 1    lo              ff020000000000000000000000000001     1 0000000C 0",
+        "joined igmp6 1    lo              ff010000000000000000000000000001     1 00000008 0",
+        "one-closed igmp Idx|Device    : Count Querier|Group    Users Timer|Reporter",
+        "one-closed igmp 1|lo        :     2      V3",
+        "one-closed igmp ||||030201EF     1 0:00000000||0",
+        "one-closed igmp ||||010000E0     2 0:00000000||0",
+        "one-closed igmp6 1    lo              ff020000000000000000000000000001     1 0000000C 0",
+        "one-closed igmp6 1    lo              ff010000000000000000000000000001     1 00000008 0",
+        "all-closed igmp Idx|Device    : Count Querier|Group    Users Timer|Reporter",
+        "all-closed igmp 1|lo        :     1      V3",
+        "all-closed igmp ||||010000E0     1 0:00000000||0",
+        "all-closed igmp6 1    lo              ff020000000000000000000000000001     1 0000000C 0",
+        "all-closed igmp6 1    lo              ff010000000000000000000000000001     1 00000008 0",
+        "TEST PASS mcproc",
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("futexstep", "init=/tests/futexstep", [
         "realtime forward -1 Connection timed out within 1",
         "realtime back 0  within 4",
