@@ -66,7 +66,7 @@ def register(test):
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("schedparam", "init=/tests/schedparam", ["intervals ok", "priorities ok", "TEST PASS schedparam"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
-    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
+    test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "listns live ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("exitleak", "init=/tests/exitleak", ["no leak ok", "TEST PASS exitleak"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)

@@ -88,6 +88,42 @@ pub fn ns_id(ino: u64) -> u64 {
     }
 }
 
+/// A namespace for listns: its type, inode number, owning user namespace's
+/// inode number (0: none) and a weak reference that says whether it lives.
+struct Live {
+    ty: u64,
+    ino: u64,
+    owner: u64,
+    ns: alloc::sync::Weak<dyn core::any::Any + Send + Sync>,
+    /// References the kernel keeps for itself (NetNs's own list).
+    held: usize,
+}
+
+impl Live {
+    fn alive(&self) -> bool {
+        self.ns.strong_count() > self.held
+    }
+}
+
+/// Every namespace made, until it is dropped: held by a task, an open or
+/// bind-mounted nsfs file, or a namespace it owns (Linux's active ones).
+static LIVE: SpinLock<Vec<Live>> = SpinLock::new(Vec::new());
+
+/// Record a new namespace of type `ty` (CLONE_NEW*) with inode number
+/// `ino`, owned by the user namespace with inode number `owner`.
+pub fn register<T: Send + Sync + 'static>(ns: &Arc<T>, ty: u64, ino: u64, owner: u64) {
+    register_held(ns, ty, ino, owner, 0);
+}
+
+/// As register, for a namespace the kernel itself keeps `held` references to.
+pub fn register_held<T: Send + Sync + 'static>(ns: &Arc<T>, ty: u64, ino: u64, owner: u64, held: usize) {
+    let mut l = LIVE.lock();
+    l.retain(|e| e.ns.strong_count() > 0);
+    let w: alloc::sync::Weak<T> = Arc::downgrade(ns);
+    let w: alloc::sync::Weak<dyn core::any::Any + Send + Sync> = w;
+    l.push(Live { ty, ino, owner, ns: w, held });
+}
+
 /// The inode number of namespace id `id`, if it can name one.
 pub fn ns_ino(id: u64) -> Option<u64> {
     if let Some(&(ino, _)) = INIT_NS_IDS.iter().find(|e| e.1 == id) {
@@ -277,7 +313,7 @@ pub fn init() -> Namespaces {
                 boottime: AtomicI64::new(0),
                 frozen: AtomicBool::new(true),
             });
-            Namespaces {
+            let n = Namespaces {
                 user: userns::init(),
                 uts: Arc::new(Uts {
                     id: INIT_UTS_ID,
@@ -297,26 +333,34 @@ pub fn init() -> Namespaces {
                 net: crate::net::init_ns(),
                 time: time.clone(),
                 time_children: time,
-            }
+            };
+            let owner = n.user.id;
+            register(&n.uts, CLONE_NEWUTS, n.uts.id, owner);
+            register(&n.ipc, CLONE_NEWIPC, n.ipc.id, owner);
+            register(&n.time, CLONE_NEWTIME, n.time.id, owner);
+            n
         })
         .clone()
 }
 
 impl Namespaces {
-    /// New UTS/mount/IPC namespaces for those bits in `flags`, owned by
-    /// this set's user namespace; others shared.
-    pub fn copy(&self, flags: u64) -> Namespaces {
+    /// New namespaces for the CLONE_NEW* bits in `flags` (not
+    /// CLONE_NEWUSER), owned by this set's user namespace; others shared.
+    /// Made in Linux's create_new_namespaces order (mnt, uts, ipc, pid,
+    /// net, time), which orders their ids.
+    fn copy(&self, flags: u64) -> KResult<Namespaces> {
         let mut n = self.clone();
         let owner = &self.user;
+        if flags & CLONE_NEWNS != 0 {
+            n.mnt = self.mnt.copy(owner.clone());
+        }
         if flags & CLONE_NEWUTS != 0 {
             n.uts = Arc::new(Uts {
                 id: new_id(),
                 owner: owner.clone(),
                 names: SpinLock::new(self.uts.names.lock().clone()),
             });
-        }
-        if flags & CLONE_NEWNS != 0 {
-            n.mnt = self.mnt.copy(owner.clone());
+            register(&n.uts, CLONE_NEWUTS, n.uts.id, owner.id);
         }
         if flags & CLONE_NEWIPC != 0 {
             n.ipc = Arc::new(Ipc {
@@ -325,6 +369,10 @@ impl Namespaces {
                 sysv: crate::ipc::State::new(),
                 mq: crate::mqueue::Fs::new(),
             });
+            register(&n.ipc, CLONE_NEWIPC, n.ipc.id, owner.id);
+        }
+        if flags & CLONE_NEWPID != 0 {
+            n.pid_children = self.pid_children.create(owner.clone())?;
         }
         if flags & CLONE_NEWNET != 0 {
             n.net = crate::net::NetNs::create(owner.clone());
@@ -339,8 +387,9 @@ impl Namespaces {
                 boottime: AtomicI64::new(t.boottime.load(Ordering::Relaxed)),
                 frozen: AtomicBool::new(false),
             });
+            register(&n.time_children, CLONE_NEWTIME, n.time_children.id, owner.id);
         }
-        n
+        Ok(n)
     }
 
     /// The namespace set after creating the CLONE_NEW* namespaces in
@@ -356,14 +405,11 @@ impl Namespaces {
         } else if flags & OWNED != 0 && !c.capable(CAP_SYS_ADMIN) {
             return Err(EPERM);
         }
-        if flags & CLONE_NEWPID != 0 {
-            // Once per process: its children's namespace must still be its own.
-            if !Arc::ptr_eq(&self.pid, &self.pid_children) {
-                return Err(EINVAL);
-            }
-            n.pid_children = self.pid_children.create(n.user.clone())?;
+        // Once per process: its children's pid namespace must still be its own.
+        if flags & CLONE_NEWPID != 0 && !Arc::ptr_eq(&self.pid, &self.pid_children) {
+            return Err(EINVAL);
         }
-        Ok((n.copy(flags & OWNED), user))
+        Ok((n.copy(flags & OWNED)?, user))
     }
 }
 
@@ -905,48 +951,49 @@ pub fn sys_listns(req_ptr: u64, ns_ids: u64, nr_ns_ids: usize, flags: u32) -> KR
         return Err(EINVAL);
     }
 
-    let cur = current();
-    // Ids and owners as Linux's namespace ids; a user namespace is owned
-    // by its parent (the initial one by none).
-    let owner_filter = if user_ns_id == LISTNS_CURRENT_USER {
-        ns_id(cur.user.id)
-    } else {
-        user_ns_id
+    // Every live namespace (Linux's active ones), and cgroup's one.
+    let live: Vec<(u64, u64, u64, Option<Arc<dyn core::any::Any + Send + Sync>>)> = LIVE
+        .lock()
+        .iter()
+        .filter(|e| e.alive())
+        .map(|e| (e.ty, e.ino, e.owner, e.ns.upgrade()))
+        .chain(core::iter::once((CLONE_NEWCGROUP, INIT_CGROUP_ID, INIT_USER_ID, None)))
+        .collect();
+    let user_of = |ino: u64| -> Option<Arc<UserNs>> {
+        live.iter()
+            .find(|e| e.0 == CLONE_NEWUSER && e.1 == ino)
+            .and_then(|e| e.3.clone()?.downcast::<UserNs>().ok())
     };
-    let user_parent = cur.user.parent.as_ref().map_or(0, |p| ns_id(p.id));
-    let mut entries: alloc::vec::Vec<(u64, u64, u64)> = [
-        (CLONE_NEWIPC, cur.ipc.id, cur.ipc.owner.id),
-        (CLONE_NEWUTS, cur.uts.id, cur.uts.owner.id),
-        (CLONE_NEWPID, cur.pid.id, cur.pid.owner.id),
-        (CLONE_NEWCGROUP, INIT_CGROUP_ID, crate::userns::init().id),
-        (CLONE_NEWTIME, cur.time.id, cur.time.owner.id),
-        (CLONE_NEWNET, cur.net.id, cur.net.owner.id),
-        (CLONE_NEWNS, cur.mnt.id, cur.mnt.owner.id),
-    ]
-    .into_iter()
-    .map(|(ty, ino, owner)| (ty, ns_id(ino), ns_id(owner)))
-    .chain(core::iter::once((
-        CLONE_NEWUSER,
-        ns_id(cur.user.id),
-        user_parent,
-    )))
-    .collect();
-    entries.sort_unstable_by_key(|e| e.1);
-    let mut ids = alloc::vec::Vec::new();
-    for (ty, id, owner) in entries {
-        if ns_type != 0 && ty & ns_type == 0 {
-            continue;
-        }
-        if owner_filter != 0 && owner != owner_filter {
-            continue;
-        }
-        if last_id != 0 && id <= last_id {
-            continue;
-        }
-        if ids.last().copied() != Some(id) {
-            ids.push(id);
-        }
-    }
+    let cur = current();
+    // The owner filter names a live user namespace (else EINVAL).
+    let owner_filter = match user_ns_id {
+        0 => None,
+        LISTNS_CURRENT_USER => Some(cur.user.id),
+        id => Some(ns_ino(id).filter(|&i| user_of(i).is_some()).ok_or(EINVAL)?),
+    };
+    // As Linux: CAP_SYS_ADMIN in the initial user namespace sees them all;
+    // otherwise the caller's own and those it administers.
+    let all = ns_capable(&userns::init(), CAP_SYS_ADMIN);
+    let mine = [
+        cur.ipc.id,
+        cur.uts.id,
+        cur.user.id,
+        cur.pid.id,
+        INIT_CGROUP_ID,
+        cur.time.id,
+        cur.net.id,
+        cur.mnt.id,
+    ];
+    let mut ids: Vec<u64> = live
+        .iter()
+        .filter(|e| ns_type == 0 || e.0 & ns_type != 0)
+        .filter(|e| owner_filter.is_none_or(|o| e.2 == o))
+        .filter(|e| all || mine.contains(&e.1) || user_of(e.2).is_some_and(|o| ns_capable(&o, CAP_SYS_ADMIN)))
+        .map(|e| ns_id(e.1))
+        .filter(|&id| id > last_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
     let n = ids.len().min(nr_ns_ids);
     for (i, &id) in ids[..n].iter().enumerate() {
         crate::uaccess::write::<u64>(ns_ids + i as u64 * 8, id)?;
