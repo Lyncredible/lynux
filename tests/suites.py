@@ -346,6 +346,12 @@ def register(test):
         "ABI bind tmpfs rw,relatime,size=2048k,mode=710,uid=12,gid=34,inode64",
         "ABI getconf 4096 100 64", "ABI proc-stat proc devpts", "TEST PASS sys-tools",
     ], initrd="build/rootfs-base.cpio", timeout=120)
+    test("proc-files", "init=/bin/sh -- /tests/proc-files.sh", [
+        "ABI cols uptime 2", "ABI cols stat 52", "ABI cols statm 7",
+        "ABI keys io rchar wchar syscr syscw read_bytes write_bytes cancelled_write_bytes",
+        "HugePages_Total HugePages_Free HugePages_Rsvd HugePages_Surp Hugepagesize Hugetlb DirectMap4k",
+        "TEST PASS proc-files",
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("sysnet", "init=/bin/sh -- /tests/sysnet.sh", [
         "ABI val core/somaxconn 4096", "ABI val ipv4/ip_local_port_range 32768|60999",
         "ABI range-one  rc=0  39000|40010", "ABI ping  rc=0  1|0", "ABI somaxconn",
