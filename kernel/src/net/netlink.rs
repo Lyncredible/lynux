@@ -681,15 +681,18 @@ fn default_gw(ns: &NetNs) -> Option<Ipv4Addr> {
     })
 }
 
-/// The main table: a subnet route per address of an up interface (127/8
-/// and ::1 are local-table only, as Linux 7.0), and the default route.
+/// The main table: a subnet route per prefix of an up interface, from its
+/// first (primary) address in it (IPv4 prefixes on lo and ::1 are
+/// local-table only, as Linux 7.0), and the default route.
 pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
     let mut v = Vec::new();
     for l in links.iter().filter(|l| l.up) {
         for c in &l.addrs {
             let a = c.address();
+            // On a loopback interface IPv4 prefixes are local-table routes
+            // (RTN_LOCAL), as is ::1.
             let lo_addr = match a {
-                IpAddress::Ipv4(x) => x.is_loopback(),
+                IpAddress::Ipv4(_) => true,
                 IpAddress::Ipv6(x) => x.is_loopback(),
             };
             if lo_addr && l.flags & IFF_LOOPBACK != 0 {
@@ -699,6 +702,13 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
             if c.prefix_len() == max {
                 continue;
             }
+            // A secondary address shares its primary's route.
+            let dst = network(c);
+            if v.iter()
+                .any(|r: &Route| r.oif == l.index && r.dst == Some(dst))
+            {
+                continue;
+            }
             v.push(Route {
                 family: family(&a),
                 table: RT_TABLE_MAIN,
@@ -706,7 +716,7 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
                 scope: RT_SCOPE_LINK,
                 ty: RTN_UNICAST,
                 flags: 0,
-                dst: Some(network(c)),
+                dst: Some(dst),
                 gw: None,
                 src: (family(&a) == 2).then_some(a),
                 oif: l.index,

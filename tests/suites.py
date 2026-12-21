@@ -313,6 +313,26 @@ def register(test):
         'fib_triestat:Local:',
         "TEST PASS fibtrie",
     ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("fibaddr", "init=/tests/fibaddr", [
+        'add primary 0',
+        'primary trie 10.9.9.0 /24 host LOCAL',
+        'primary trie 10.9.9.1 /32 host LOCAL',
+        'primary trie 10.9.9.255 /32 link BROADCAST',
+        'primary prefixes +6 route-lines 0',
+        'add secondary 0',
+        'both trie 10.9.9.0 /24 host LOCAL',
+        'both trie 10.9.9.1 /32 host LOCAL',
+        'both trie 10.9.9.2 /32 host LOCAL',
+        'both trie 10.9.9.255 /32 link BROADCAST',
+        'both prefixes +8 route-lines 0',
+        'del secondary 0',
+        'removed trie 10.9.9.0 /24 host LOCAL',
+        'removed trie 10.9.9.1 /32 host LOCAL',
+        'removed trie 10.9.9.255 /32 link BROADCAST',
+        'removed prefixes +6 route-lines 0',
+        'TEST PASS fibaddr',
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

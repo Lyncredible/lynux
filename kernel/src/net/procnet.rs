@@ -497,6 +497,9 @@ fn fib(ns: &NetNs) -> super::fibtrie::Trie {
         t.insert(key, plen, what);
     }
     for l in links.iter().filter(|l| l.up) {
+        // Each address adds its host route; a secondary shares its
+        // primary's prefix and broadcast routes (Linux fib_add_ifaddr).
+        let mut prefixes: Vec<(u32, u8)> = Vec::new();
         for c in &l.addrs {
             let IpCidr::Ipv4(c) = c else { continue };
             let a = u32::from_be_bytes(c.address().octets());
@@ -506,10 +509,14 @@ fn fib(ns: &NetNs) -> super::fibtrie::Trie {
             } else {
                 u32::MAX << (32 - plen)
             };
+            t.insert(a, 32, "host LOCAL");
+            if prefixes.contains(&(a & mask, plen)) {
+                continue;
+            }
+            prefixes.push((a & mask, plen));
             if l.flags & super::IFF_LOOPBACK != 0 && plen < 32 {
                 t.insert(a & mask, plen, "host LOCAL");
             }
-            t.insert(a, 32, "host LOCAL");
             if plen < 31 {
                 t.insert(a | !mask, 32, "link BROADCAST");
             }
