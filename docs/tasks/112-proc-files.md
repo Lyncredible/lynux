@@ -24,7 +24,9 @@ machine, time or pids are left out).
 - [x] PSI triggers: /proc/pressure files are 0666 and take one trigger
   per open file, parsed and checked as Linux (test `psitrig`, output as
   Linux 7.0's). Stall averages stay 0, so triggers never fire.
-- [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
+- [x] buddyinfo: each zone's free runs split into aligned blocks of
+  order 0-10, as a buddy allocator would hold them.
+- [ ] zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
