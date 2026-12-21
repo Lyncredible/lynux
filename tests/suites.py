@@ -12,6 +12,13 @@ def register(test):
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("nlproc", "init=/tests/nlproc", [
+        "bound header sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode",
+        "bound row eth=0 pid-is-tgid=1 groups=5 rmem=0 wmem=0 dump=0 locks=2 drops=0 ino-at=83",
+        "queued 1",
+        "TEST PASS nlproc",
+    ], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("peekfds", "init=/tests/peekfds", [
