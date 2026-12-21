@@ -1020,8 +1020,8 @@ pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
 }
 
 /// Filesystem types in /proc/filesystems order, for sysfs(2).
-pub const FS_TYPES: [&str; 9] = [
-    "sysfs", "tmpfs", "proc", "cgroup2", "mqueue", "devpts", "ext2", "ext3", "ext4",
+pub const FS_TYPES: [&str; 10] = [
+    "sysfs", "tmpfs", "proc", "cgroup2", "ramfs", "mqueue", "devpts", "ext2", "ext3", "ext4",
 ];
 
 /// quotactl(2): quotas are not enabled; validate type, Q_SYNC(NULL) and block device.
