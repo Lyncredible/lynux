@@ -1,0 +1,20 @@
+#!/bin/sh
+# /proc/net files compared with Linux (compare-tools.sh): counter names,
+# fixed headers and layouts. Values that depend on traffic are left out.
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc 2>/dev/null
+n=/proc/self/net
+one() { tr '\n' ' '; }
+for p in TcpExt IpExt MPTcpExt; do
+    echo "ABI netstat $p $(grep "^$p: [A-Z]" $n/netstat | cksum) $(grep -c "^$p:" $n/netstat)"
+done
+echo "ABI netstat-values $(awk 'NR%2==0 {print NF}' $n/netstat | one)"
+echo "ABI snmp6 $(awk '{print $1}' $n/snmp6 | cksum) $(sed 's/[0-9]*$//' $n/snmp6 | sort -u | awk '{print length($0)}' | sort -u | one)"
+echo "ABI psched $(cat $n/psched)"
+echo "ABI softnet $(awk '{print NF}' $n/softnet_stat | sort -u) $(head -1 $n/softnet_stat | wc -c)"
+for f in arp udplite udplite6 icmp icmp6 rt_cache route; do
+    echo "ABI header $f $(head -1 $n/$f | cksum)"
+done
+echo "ABI ptype $(grep -v mctp $n/ptype | one)"
+echo "TEST PASS proc-net"
