@@ -3836,21 +3836,13 @@ fn partitions() -> String {
 /// /proc/diskstats as Linux's diskstats_show: I/O counts and sectors; the
 /// times, merges, in-flight, discard and flush-time fields read 0.
 fn diskstats() -> String {
-    use core::sync::atomic::Ordering::Relaxed;
     let mut out = String::new();
     for d in crate::blk::all() {
-        let io: [u64; 5] = core::array::from_fn(|i| d.io[i].load(Relaxed));
-        out += &format!(
-            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 {} 0\n",
-            d.rdev >> 8,
-            d.rdev & 0xff,
-            d.name,
-            io[0],
-            io[1],
-            io[2],
-            io[3],
-            io[4]
-        );
+        out += &format!("{:4} {:7} {}", d.rdev >> 8, d.rdev & 0xff, d.name);
+        for v in d.stat_fields() {
+            out += &format!(" {v}");
+        }
+        out += "\n";
     }
     out
 }

@@ -13,6 +13,13 @@ def register(test):
     test("dynamic", "init=/bin/sh -- /tests/dyn.sh", ["TEST PASS dynamic"], initrd="build/rootfs-base.cpio")
     test("proc", "init=/bin/sh -- /tests/proc.sh", ["TEST PASS proc"], initrd="build/rootfs-base.cpio")
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("peekfds", "init=/tests/peekfds", [
+        "stream peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "dgram peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "seqpacket peek1 2 ab fd=1 peek2 2 ab fd=1 new=1 same=1 recv 2 ab fd=1 same=1 next 2 cd fd=1 same=1 empty -1 EAGAIN",
+        "TEST PASS peekfds",
+    ], initrd="build/rootfs-base.cpio")
     test("unix", "init=/tests/unix", ["TEST PASS unix"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("xattrat", "init=/tests/xattrat", ["TEST PASS xattrat"], initrd="build/rootfs-base.cpio")
