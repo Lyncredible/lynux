@@ -103,7 +103,9 @@ same port outside).
 - [x] Routes: the main table dump, `ip route get`, and the IPv4 default
   route added or deleted. A secondary address shares its prefix's route;
   IPv4 prefixes on lo are local-table only (test `fibaddr`).
-- [ ] The local table over netlink (`ip route show table local`).
+- [x] The local table in route dumps (`ip route show table local`): host,
+  broadcast and lo prefix routes, IPv6 addresses as local (test `rtdump`,
+  lo's as Linux 7.0).
 - [x] Changes need CAP_NET_ADMIN in the namespace's owner.
 - [x] getifaddrs and if_nameindex work through glibc. `ip` and `ss` are in
   the rootfs.
