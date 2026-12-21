@@ -36,5 +36,6 @@ Reference run on x86-64 QEMU/KVM (2 CPUs, 2 GiB, as Lynux) with Ubuntu 7.0.0-48-
   hard link, resizing the file, its SHA-256 and the unprivileged uid
   matched. The script also compares the restored bytes.
 - `proc-tools` covers process tools; see [110](110-proc-tools.md).
+- `proc-files` covers /proc file layouts; see [112](112-proc-files.md).
 - `chsh` checks root and uid 1000 changes and the exit status and
   unchanged accounts on denial. See [47](47-setid.md) for PAM limits.

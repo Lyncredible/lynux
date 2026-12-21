@@ -12,7 +12,7 @@ ref=build/abi/ref-rootfs
 rm -rf $ref && cp -a build/rootfs-base $ref
 find $ref/tests -type f ! -name '*.sh' ! -name '*.py' ! -name perm -delete
 python3 tools/mkcpio.py $ref $ref.cpio >/dev/null
-for name in chsh gnu-tools account-tools sysctl sys-tools sysnet proc-tools; do
+for name in chsh gnu-tools account-tools sysctl sys-tools sysnet proc-tools proc-files; do
     base=build/abi/$name
     tools/linux-ref.sh "tests/scripts/$name.sh" $ref.cpio > "$base.linux.log"
     grep -Fxq "REF EXIT 0" "$base.linux.log" &&

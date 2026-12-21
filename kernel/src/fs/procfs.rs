@@ -2946,68 +2946,310 @@ fn proc_stat() -> String {
 
 fn meminfo() -> String {
     let (free, total) = crate::mm::frame::stats();
-    let (f, t) = (free * 4, total * 4);
-    format!(
-        "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
-        t, f, f
-    )
+    let (f, t) = (free as u64 * 4, total as u64 * 4);
+    let threads: u64 = crate::task::all_processes()
+        .iter()
+        .map(|p| p.threads.lock().len() as u64)
+        .sum();
+    let stacks = threads * crate::task::KSTACK_SIZE as u64 / 1024;
+    // Linux 7.0's keys and layout (show_val_kb: the key padded to 16, the
+    // value to 8). Only what Lynux tracks is non-zero; no swap, no huge
+    // page pool, all memory direct-mapped in 2 MiB pages.
+    let kb: &[(&str, u64)] = &[
+        ("MemTotal", t),
+        ("MemFree", f),
+        ("MemAvailable", f),
+        ("Buffers", 0),
+        ("Cached", 0),
+        ("SwapCached", 0),
+        ("Active", 0),
+        ("Inactive", 0),
+        ("Active(anon)", 0),
+        ("Inactive(anon)", 0),
+        ("Active(file)", 0),
+        ("Inactive(file)", 0),
+        ("Unevictable", 0),
+        ("Mlocked", 0),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Zswap", 0),
+        ("Zswapped", 0),
+        ("Dirty", 0),
+        ("Writeback", 0),
+        ("AnonPages", 0),
+        ("Mapped", 0),
+        ("Shmem", 0),
+        ("KReclaimable", 0),
+        ("Slab", 0),
+        ("SReclaimable", 0),
+        ("SUnreclaim", 0),
+        ("KernelStack", stacks),
+        ("PageTables", 0),
+        ("SecPageTables", 0),
+        ("NFS_Unstable", 0),
+        ("Bounce", 0),
+        ("WritebackTmp", 0),
+        // vm.overcommit_ratio (50%) of RAM, no swap.
+        ("CommitLimit", t / 2),
+        ("Committed_AS", t - f),
+        ("VmallocTotal", 34_359_738_367),
+        ("VmallocUsed", 0),
+        ("VmallocChunk", 0),
+        ("Percpu", 0),
+    ];
+    let mut out = String::new();
+    let row = |out: &mut String, k: &str, v: u64, unit: &str| {
+        *out += &format!("{:<16}{:>8}{}\n", alloc::format!("{k}:"), v, unit);
+    };
+    for &(k, v) in kb {
+        row(&mut out, k, v, " kB");
+    }
+    out += "HardwareCorrupted:     0 kB\n";
+    for k in [
+        "AnonHugePages",
+        "ShmemHugePages",
+        "ShmemPmdMapped",
+        "FileHugePages",
+        "FilePmdMapped",
+        "CmaTotal",
+        "CmaFree",
+        "Unaccepted",
+        "Balloon",
+        "GPUActive",
+        "GPUReclaim",
+    ] {
+        row(&mut out, k, 0, " kB");
+    }
+    for k in [
+        "HugePages_Total",
+        "HugePages_Free",
+        "HugePages_Rsvd",
+        "HugePages_Surp",
+    ] {
+        row(&mut out, k, 0, "");
+    }
+    row(&mut out, "Hugepagesize", 2048, " kB");
+    row(&mut out, "Hugetlb", 0, " kB");
+    row(&mut out, "DirectMap4k", 0, " kB");
+    row(&mut out, "DirectMap2M", t, " kB");
+    row(&mut out, "DirectMap1G", 0, " kB");
+    out
 }
 
-/// /proc/vmstat: free pages from the frame allocator; the other counters
-/// (paging, swap, reclaim) are not kept and read 0.
+/// /proc/vmstat keys, in Linux 7.0's order (x86-64, one NUMA node).
+const VMSTAT_KEYS: &[&str] = &[
+    "nr_free_pages",
+    "nr_free_pages_blocks",
+    "nr_zone_inactive_anon",
+    "nr_zone_active_anon",
+    "nr_zone_inactive_file",
+    "nr_zone_active_file",
+    "nr_zone_unevictable",
+    "nr_zone_write_pending",
+    "nr_mlock",
+    "nr_zspages",
+    "nr_free_cma",
+    "nr_unaccepted",
+    "numa_hit",
+    "numa_miss",
+    "numa_foreign",
+    "numa_interleave",
+    "numa_local",
+    "numa_other",
+    "nr_inactive_anon",
+    "nr_active_anon",
+    "nr_inactive_file",
+    "nr_active_file",
+    "nr_unevictable",
+    "nr_slab_reclaimable",
+    "nr_slab_unreclaimable",
+    "nr_isolated_anon",
+    "nr_isolated_file",
+    "workingset_nodes",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "workingset_activate_anon",
+    "workingset_activate_file",
+    "workingset_restore_anon",
+    "workingset_restore_file",
+    "workingset_nodereclaim",
+    "nr_anon_pages",
+    "nr_mapped",
+    "nr_file_pages",
+    "nr_dirty",
+    "nr_writeback",
+    "nr_shmem",
+    "nr_shmem_hugepages",
+    "nr_shmem_pmdmapped",
+    "nr_file_hugepages",
+    "nr_file_pmdmapped",
+    "nr_anon_transparent_hugepages",
+    "nr_vmscan_write",
+    "nr_vmscan_immediate_reclaim",
+    "nr_dirtied",
+    "nr_written",
+    "nr_throttled_written",
+    "nr_kernel_misc_reclaimable",
+    "nr_foll_pin_acquired",
+    "nr_foll_pin_released",
+    "nr_kernel_stack",
+    "nr_page_table_pages",
+    "nr_sec_page_table_pages",
+    "nr_iommu_pages",
+    "nr_swapcached",
+    "pgpromote_success",
+    "pgpromote_candidate",
+    "pgpromote_candidate_nrl",
+    "pgdemote_kswapd",
+    "pgdemote_direct",
+    "pgdemote_khugepaged",
+    "pgdemote_proactive",
+    "nr_hugetlb",
+    "nr_balloon_pages",
+    "nr_kernel_file_pages",
+    "nr_gpu_active",
+    "nr_gpu_reclaim",
+    "nr_dirty_threshold",
+    "nr_dirty_background_threshold",
+    "nr_memmap_pages",
+    "nr_memmap_boot_pages",
+    "pgpgin",
+    "pgpgout",
+    "pswpin",
+    "pswpout",
+    "pgalloc_dma",
+    "pgalloc_dma32",
+    "pgalloc_normal",
+    "pgalloc_movable",
+    "pgalloc_device",
+    "allocstall_dma",
+    "allocstall_dma32",
+    "allocstall_normal",
+    "allocstall_movable",
+    "allocstall_device",
+    "pgskip_dma",
+    "pgskip_dma32",
+    "pgskip_normal",
+    "pgskip_movable",
+    "pgskip_device",
+    "pgfree",
+    "pgactivate",
+    "pgdeactivate",
+    "pglazyfree",
+    "pgfault",
+    "pgmajfault",
+    "pglazyfreed",
+    "pgrefill",
+    "pgreuse",
+    "pgsteal_kswapd",
+    "pgsteal_direct",
+    "pgsteal_khugepaged",
+    "pgsteal_proactive",
+    "pgscan_kswapd",
+    "pgscan_direct",
+    "pgscan_khugepaged",
+    "pgscan_proactive",
+    "pgscan_direct_throttle",
+    "pgscan_anon",
+    "pgscan_file",
+    "pgsteal_anon",
+    "pgsteal_file",
+    "zone_reclaim_success",
+    "zone_reclaim_failed",
+    "pginodesteal",
+    "slabs_scanned",
+    "kswapd_inodesteal",
+    "kswapd_low_wmark_hit_quickly",
+    "kswapd_high_wmark_hit_quickly",
+    "pageoutrun",
+    "pgrotated",
+    "drop_pagecache",
+    "drop_slab",
+    "oom_kill",
+    "numa_pte_updates",
+    "numa_huge_pte_updates",
+    "numa_hint_faults",
+    "numa_hint_faults_local",
+    "numa_pages_migrated",
+    "pgmigrate_success",
+    "pgmigrate_fail",
+    "thp_migration_success",
+    "thp_migration_fail",
+    "thp_migration_split",
+    "compact_migrate_scanned",
+    "compact_free_scanned",
+    "compact_isolated",
+    "compact_stall",
+    "compact_fail",
+    "compact_success",
+    "compact_daemon_wake",
+    "compact_daemon_migrate_scanned",
+    "compact_daemon_free_scanned",
+    "htlb_buddy_alloc_success",
+    "htlb_buddy_alloc_fail",
+    "cma_alloc_success",
+    "cma_alloc_fail",
+    "unevictable_pgs_culled",
+    "unevictable_pgs_scanned",
+    "unevictable_pgs_rescued",
+    "unevictable_pgs_mlocked",
+    "unevictable_pgs_munlocked",
+    "unevictable_pgs_cleared",
+    "unevictable_pgs_stranded",
+    "thp_fault_alloc",
+    "thp_fault_fallback",
+    "thp_fault_fallback_charge",
+    "thp_collapse_alloc",
+    "thp_collapse_alloc_failed",
+    "thp_file_alloc",
+    "thp_file_fallback",
+    "thp_file_fallback_charge",
+    "thp_file_mapped",
+    "thp_split_page",
+    "thp_split_page_failed",
+    "thp_deferred_split_page",
+    "thp_underused_split_page",
+    "thp_split_pmd",
+    "thp_scan_exceed_none_pte",
+    "thp_scan_exceed_swap_pte",
+    "thp_scan_exceed_share_pte",
+    "thp_split_pud",
+    "thp_zero_page_alloc",
+    "thp_zero_page_alloc_failed",
+    "thp_swpout",
+    "thp_swpout_fallback",
+    "balloon_inflate",
+    "balloon_deflate",
+    "balloon_migrate",
+    "swap_ra",
+    "swap_ra_hit",
+    "swpin_zero",
+    "swpout_zero",
+    "ksm_swpin_copy",
+    "cow_ksm",
+    "zswpin",
+    "zswpout",
+    "zswpwb",
+    "direct_map_level2_splits",
+    "direct_map_level3_splits",
+    "direct_map_level2_collapses",
+    "direct_map_level3_collapses",
+    "nr_unstable",
+];
+
+/// /proc/vmstat: free pages from the frame allocator and OOM kills; the
+/// other counters (paging, swap, reclaim) are not kept and read 0.
 fn vmstat() -> String {
     let (free, _) = crate::mm::frame::stats();
-    let mut out = format!("nr_free_pages {}\n", free);
-    for k in [
-        "nr_zone_inactive_anon",
-        "nr_zone_active_anon",
-        "nr_zone_inactive_file",
-        "nr_zone_active_file",
-        "nr_zone_unevictable",
-        "nr_zone_write_pending",
-        "nr_mlock",
-        "nr_inactive_anon",
-        "nr_active_anon",
-        "nr_inactive_file",
-        "nr_active_file",
-        "nr_unevictable",
-        "nr_slab_reclaimable",
-        "nr_slab_unreclaimable",
-        "nr_anon_pages",
-        "nr_mapped",
-        "nr_file_pages",
-        "nr_dirty",
-        "nr_writeback",
-        "nr_shmem",
-        "nr_kernel_stack",
-        "nr_page_table_pages",
-        "pgpgin",
-        "pgpgout",
-        "pswpin",
-        "pswpout",
-        "pgalloc_normal",
-        "pgfree",
-        "pgactivate",
-        "pgdeactivate",
-        "pgfault",
-        "pgmajfault",
-        "pgsteal_kswapd",
-        "pgsteal_direct",
-        "pgscan_kswapd",
-        "pgscan_direct",
-        "pginodesteal",
-        "slabs_scanned",
-        "kswapd_inodesteal",
-        "pageoutrun",
-        "allocstall_normal",
-    ] {
-        out.push_str(k);
-        out.push_str(" 0\n");
+    let mut out = String::new();
+    for k in VMSTAT_KEYS {
+        let v = match *k {
+            "nr_free_pages" => free as u64,
+            "oom_kill" => crate::oom::KILLS.load(core::sync::atomic::Ordering::Relaxed),
+            _ => 0,
+        };
+        out += &format!("{k} {v}\n");
     }
-    out += &format!(
-        "oom_kill {}\n",
-        crate::oom::KILLS.load(core::sync::atomic::Ordering::Relaxed)
-    );
     out
 }
 
@@ -3104,17 +3346,120 @@ fn cpu_flags() -> String {
     out
 }
 
+/// Largest cache (Linux's "cache size": L3, else L2) from CPUID leaf 4, in KiB.
+fn cache_kb() -> u64 {
+    let mut kb = 0;
+    if crate::arch::cpuid(0, 0).0 < 4 {
+        return 0;
+    }
+    for sub in 0..16 {
+        let (a, b, c, _) = crate::arch::cpuid(4, sub);
+        if a & 0x1f == 0 {
+            break;
+        }
+        let ways = (b >> 22) as u64 + 1;
+        let parts = ((b >> 12) & 0x3ff) as u64 + 1;
+        let line = (b & 0xfff) as u64 + 1;
+        let sets = c as u64 + 1;
+        kb = kb.max(ways * parts * line * sets / 1024);
+    }
+    kb
+}
+
 fn cpuinfo() -> String {
+    use crate::arch::cpuid;
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     let n = crate::smp::ncpus();
     let flags = cpu_flags();
+    let (level, vb, vc, vd) = cpuid(0, 0);
+    let vendor: Vec<u8> = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect();
+    let vendor = String::from_utf8_lossy(&vendor).into_owned();
+    let (sig, misc, _, _) = cpuid(1, 0);
+    let base_family = (sig >> 8) & 0xf;
+    let family = base_family
+        + if base_family == 0xf {
+            (sig >> 20) & 0xff
+        } else {
+            0
+        };
+    let model = ((sig >> 4) & 0xf)
+        | if base_family >= 6 {
+            ((sig >> 16) & 0xf) << 4
+        } else {
+            0
+        };
+    let stepping = sig & 0xf;
+    let ext = cpuid(0x8000_0000, 0).0;
+    let name = if ext >= 0x8000_0004 {
+        let b: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
+            .flat_map(|l| {
+                let r = cpuid(l, 0);
+                [r.0, r.1, r.2, r.3]
+                    .into_iter()
+                    .flat_map(|x| x.to_le_bytes())
+            })
+            .take_while(|&c| c != 0)
+            .collect();
+        String::from_utf8_lossy(&b).trim().into()
+    } else {
+        String::from("unknown")
+    };
+    // IA32_BIOS_SIGN_ID: write 0, CPUID(1), the revision is the high half.
+    crate::arch::msr::wrmsr(0x8b, 0);
+    cpuid(1, 0);
+    let microcode = crate::arch::msr::rdmsr(0x8b) >> 32;
+    let clflush = ((misc >> 8) & 0xff) * 8;
+    let (phys, virt) = if ext >= 0x8000_0008 {
+        let a = cpuid(0x8000_0008, 0).0;
+        (a & 0xff, (a >> 8) & 0xff)
+    } else {
+        (36, 48)
+    };
+    // Power flags (CPUID 0x80000007 EDX), as Linux's x86_power_flags; bit 8
+    // (invariant TSC) prints nothing.
+    const POWER: [&str; 13] = [
+        "ts",
+        "fid",
+        "vid",
+        "ttp",
+        "tm",
+        "stc",
+        "100mhzsteps",
+        "hwpstate",
+        "",
+        "cpb",
+        "eff_freq_ro",
+        "proc_feedback",
+        "acc_power",
+    ];
+    let pm = if ext >= 0x8000_0007 {
+        cpuid(0x8000_0007, 0).3
+    } else {
+        0
+    };
+    let mut power = String::new();
+    for i in 0..32 {
+        if pm & (1 << i) != 0 {
+            match POWER.get(i) {
+                Some(&"") => {}
+                Some(f) => power += &format!(" {f}"),
+                None => power += &format!(" [{i}]"),
+            }
+        }
+    }
+    let cache = cache_kb();
+    let fpu = if flags.split(' ').any(|f| f == "fpu") {
+        "yes"
+    } else {
+        "no"
+    };
     let mut out = String::new();
     for c in 0..n {
         let apic = crate::smp::cpu(c)
             .apic_id
             .load(core::sync::atomic::Ordering::Relaxed);
         out += &format!(
-            "processor\t: {c}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 0\nmodel name\t: Lynux virtual CPU\ncpu MHz\t\t: {mhz}.000\ncache size\t: 4096 KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\nflags\t\t: {flags}\nbogomips\t: {}\n\n",
+            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
             mhz * 2
         );
     }
