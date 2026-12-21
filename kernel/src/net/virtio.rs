@@ -869,11 +869,12 @@ impl phy::Device for VirtioNet {
             };
             // IPv6 fragments are reassembled here (smoltcp doesn't).
             if let Some(f) = self.tx.reasm.offer(f) {
-                super::rxmeta::record(self.tx.ns_id, &f);
-                // Multicast UDP goes to every member socket, not to smoltcp.
+                // Multicast UDP goes to every member socket, not to smoltcp
+                // (each copy carrying its header fields).
                 if super::mcast::intercept(self.tx.ns_id, &f, if looped { 1 } else { 2 }) {
                     continue;
                 }
+                super::rxmeta::record(self.tx.ns_id, &f);
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
