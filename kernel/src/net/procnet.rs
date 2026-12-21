@@ -826,6 +826,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "raw" => super::raw::proc_net(ns, false),
         "raw6" => super::raw::proc_net(ns, true),
         "packet" => super::packet::proc_net(ns.id),
+        "netlink" => netlink::proc_net(ns.id),
         "dev" => dev(ns),
         "route" => route(ns),
         "if_inet6" => if_inet6(ns),
@@ -847,7 +848,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
     })
 }
 
-pub const FILES: [&str; 25] = [
+pub const FILES: [&str; 26] = [
     "tcp",
     "tcp6",
     "udp",
@@ -856,6 +857,7 @@ pub const FILES: [&str; 25] = [
     "raw",
     "raw6",
     "packet",
+    "netlink",
     "dev",
     "route",
     "if_inet6",
