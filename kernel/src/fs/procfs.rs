@@ -3706,6 +3706,19 @@ impl Node for Denied {
     }
 }
 
+/// /proc/buddyinfo as Linux's frag_show_print.
+fn buddyinfo() -> String {
+    let mut out = String::new();
+    for (name, s, e) in crate::mm::frame::zones() {
+        out += &format!("Node 0, zone {name:>8} ");
+        for c in crate::mm::frame::buddy_counts(s, e) {
+            out += &format!("{c:>6} ");
+        }
+        out += "\n";
+    }
+    out
+}
+
 /// /proc/pressure files (no irq: Linux's needs IRQ time accounting).
 const PSI: [&str; 3] = ["cpu", "memory", "io"];
 
@@ -3997,7 +4010,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 30] = [
+    const STATIC: [&str; 31] = [
         "self",
         "thread-self",
         "version",
@@ -4028,6 +4041,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "misc",
         "partitions",
         "diskstats",
+        "buddyinfo",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -4165,6 +4179,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec()
                 }),
                 "modules" => genf(ino, Vec::new),
+                "buddyinfo" => genf(ino, || buddyinfo().into_bytes()),
                 "interrupts" => genf(ino, || interrupts().into_bytes()),
                 "softirqs" => genf(ino, || softirqs().into_bytes()),
                 "pressure" => Arc::new(Dir {
