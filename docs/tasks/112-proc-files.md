@@ -22,3 +22,6 @@ machine, time or pids are left out).
 - [ ] PSI triggers (writes to /proc/pressure files; mode 0666 on Linux).
 - [ ] buddyinfo, zoneinfo and slabinfo (diskstats and partitions are task 43).
 - [ ] net/netstat; the rest of /proc/net; the rest of /proc's top level.
+- [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
+  the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
+  serial-port and VT counts).
