@@ -2766,6 +2766,8 @@ def register(test):
         'sched_rt_period_us <- 2147483647: 10 errno 0, period 2147483647 runtime -1',
         'sched_rt_period_us <- 1000000: 7 errno 0, period 1000000 runtime -1',
         'sched_rt_runtime_us <- 950000: 6 errno 0, period 1000000 runtime 950000',
+        'racing writes both succeeded: 0, runtime over period: 0',
+        'sched_rt_runtime_us <- 950000: 6 errno 0, period 1000000 runtime 950000',
         'TEST PASS sysrt',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")

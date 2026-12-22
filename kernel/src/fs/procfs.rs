@@ -7073,6 +7073,11 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         if off != 0 {
             return Ok(b.len());
         }
+        // The RT pair is read, checked and stored as one (Linux's
+        // rt_constraints_mutex), so two writes can't both pass against
+        // the old pair.
+        let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
+        let _rt = rt.then(|| RT_LOCK.lock());
         let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
             Some(v) => v.clone(),
             None => sysctl_default(def),
@@ -7080,7 +7085,6 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         .split_whitespace()
         .map(|x| x.parse().unwrap_or(0))
         .collect();
-        let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
         // The runtime goes up to the period (Linux's extra2).
         let range = if name == "kernel/sched_rt_runtime_us" {
             (-1, rt_value("kernel/sched_rt_period_us", 1_000_000), false)
@@ -7109,6 +7113,9 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         if bad { Err(EINVAL) } else { Ok(used) }
     }))
 }
+
+/// Held over a write of sched_rt_period_us or sched_rt_runtime_us.
+static RT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
 /// A single-number GENERIC_SYSCTL entry's current value.
 fn rt_value(name: &str, def: i128) -> i128 {
