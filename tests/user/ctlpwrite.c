@@ -59,6 +59,23 @@ int main(void) {
     probe("/proc/self/timens_offsets", "monotonic 0 0\n", "monotonic 0 0\n");
     probe("/proc/self/setgroups", "allow\n", "allow\n");
     probe("/proc/self/uid_map", "0 0 1\n", "0 0 1\n");
+    // A string entry holding digits is still a string; writes at its end
+    // append, past it are refused.
+    int h = open("/proc/sys/kernel/hostname", O_RDWR);
+    char old[80] = {0};
+    pread(h, old, sizeof old - 1, 0);
+    printf("hostname 123: %zd", pwrite(h, "123\n", 4, 0));
+    cur(h);
+    printf(", zz at 1: %zd", pwrite(h, "zz\n", 3, 1));
+    cur(h);
+    printf(", ab at 3 (the end): %zd", pwrite(h, "ab\n", 3, 3));
+    cur(h);
+    ssize_t past = pwrite(h, "cd\n", 3, 9);
+    printf(", cd at 9 (past it): %zd errno %d", past, past < 0 ? errno : 0);
+    cur(h);
+    printf("\n");
+    pwrite(h, old, strlen(old), 0);
+    close(h);
     printf("TEST PASS ctlpwrite\n");
     return 0;
 }

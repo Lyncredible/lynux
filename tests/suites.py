@@ -1481,6 +1481,7 @@ def register(test):
         '/proc/self/timens_offsets: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
         '/proc/self/setgroups: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
         '/proc/self/uid_map: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
+        'hostname 123: 4 [123], zz at 1: 3 [1zz], ab at 3 (the end): 3 [1zzab], cd at 9 (past it): 3 errno 0 [1zzab]',
         'TEST PASS ctlpwrite',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
