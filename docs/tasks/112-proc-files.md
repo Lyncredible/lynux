@@ -27,8 +27,15 @@ machine, time or pids are left out).
   CR4.FSGSBASE on (as Linux, with AT_HWCAP2's HWCAP2_FSGSBASE and bases
   saved from the CPU on switches, test `fsgsbase`), mpx with its XSAVE
   state.
-- [ ] cpuinfo: no `pti` (Lynux does not isolate page tables), and the
-  `bugs` list is empty.
+- [x] cpuinfo `bugs` as Linux 7.0's cpu_set_bug_bits: its vulnerability
+  white/blacklists (generated from common.c), IA32_ARCH_CAPABILITIES and
+  the vendor errata (AMD sysret_ss_attrs, fxsave_leak, null_seg, div0,
+  ...; Intel monitor, clflush_monitor), in X86_BUG order; it also sets
+  ibrs_enhanced (test `cpubugs`; the whole line matched on the reference
+  host).
+- [ ] cpuinfo has no `pti`: Lynux does not isolate kernel page tables.
+- [ ] old_microcode (bare metal only: Linux's microcode revision table).
+- [ ] /sys/devices/system/cpu/vulnerabilities/* is missing.
 - [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
   hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,
