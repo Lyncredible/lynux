@@ -96,6 +96,21 @@ int main(void) {
     printf("listmount non-ns fd: %ld errno %d\n", n, n < 0 ? errno : 0);
     r = sm(0, id + 1000, b[nb - 1], s, sizeof s);
     printf("statmount bad id: %d\n", r);
+    // STATMOUNT_BY_FD with the child's namespace id: the fd is the
+    // parent's /tmp (a path the child has a different mount under).
+    int tfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+    struct req br = {32, (uint32_t)tfd, 0, 0x10 | 0x20 | 0x40, id};
+    r = syscall(457, &br, buf, sizeof buf, 1 /* STATMOUNT_BY_FD */);
+    if (r == 0) {
+        char *bb = (char *)buf;
+        printf("statmount by fd, other ns id: 0 %s %s ns %s\n", bb + 512 + *(uint32_t *)(bb + 108),
+               bb + 512 + *(uint32_t *)(bb + 36), *(uint64_t *)(bb + 112) == mine ? "own" : "other");
+    } else {
+        printf("statmount by fd, other ns id: -1 errno %d\n", errno);
+    }
+    br.ns_id = mine;
+    r = syscall(457, &br, buf, sizeof buf, 1);
+    printf("statmount by fd, own ns id: %d\n", r == 0 ? 0 : -errno);
     pid_t u = fork();
     if (!u) {
         if (setresuid(65534, 65534, 65534))

@@ -31,7 +31,8 @@
   `mnt_ns_fd` (not both: EINVAL; a non-mount fd: EINVAL; an unknown id:
   ENOENT). By id, one not the caller's needs CAP_SYS_ADMIN over it
   (listmount: ENOENT, statmount: EPERM); by fd, none (test `mntnsid`,
-  output as Linux 7.0's).
+  output as Linux 7.0's). STATMOUNT_BY_FD with a namespace id is
+  EINVAL.
 
 Compare `tools/linux-ref.sh build/user/bin/statmount build/rootfs-base.cpio`
 with `python3 tests/run.py -k statmount`.

@@ -1278,6 +1278,8 @@ def register(test):
         'listmount fd and id: -1 errno 22',
         'listmount non-ns fd: -1 errno 22',
         'statmount bad id: -2',
+        'statmount by fd, other ns id: -1 errno 22',
+        'statmount by fd, own ns id: -22',
         'unprivileged listmount other: -1 errno 2',
         'unprivileged listmount other by fd: one more mount 1',
         'unprivileged statmount other: -1',

@@ -686,7 +686,12 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
     }
     let req = read_mnt_id_req(req_ptr)?;
     let by_fd = flags & STATMOUNT_BY_FD != 0;
-    // With STATMOUNT_BY_FD the fd names a mount, otherwise a namespace.
+    // With STATMOUNT_BY_FD the fd names a mount (in the caller's
+    // namespace; naming a namespace too is EINVAL, as Linux 7.0),
+    // otherwise a namespace.
+    if by_fd && req.mnt_ns_id != 0 {
+        return Err(EINVAL);
+    }
     let (ns, denied) = requested_ns(&req, if by_fd { 0 } else { req.mnt_fd })?;
     if denied {
         return Err(EPERM);
