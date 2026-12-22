@@ -67,7 +67,13 @@ machine, time or pids are left out).
 - [x] scsi as Linux's with no SCSI host: scsi, device_info (Linux 7.0's
   quirk table) and sg's settings, which writes change (test `procscsi`
   as Linux 7.0, devices aside: the reference VM has a CD-ROM).
-- [ ] The rest of /proc's top level (bus, dynamic_debug, kallsyms, kcore,
+- [x] bus/pci: devices (resources sized at the first scan, before drivers
+  enable devices) and each function's configuration space, 64 bytes
+  unless the opener has CAP_SYS_ADMIN; bus/input empty (test `procbus`
+  as Linux 7.0, by properties: the machines differ).
+- [ ] bus/input's devices and handlers (Lynux has no input layer), and
+  the PCI files' ioctls and mmap.
+- [ ] The rest of /proc's top level (dynamic_debug, kallsyms, kcore,
   kpage*, timer_list, vmallocinfo). crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).

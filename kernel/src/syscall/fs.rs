@@ -815,7 +815,7 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
         } // SEEK_HOLE
         _ => return Err(EINVAL),
     };
-    if new < 0 {
+    if new < 0 || f.node.seek_max().is_some_and(|m| new as u64 > m) {
         return Err(EINVAL);
     }
     *pos = new as u64;

@@ -4353,6 +4353,193 @@ impl Node for MtrrFile {
     }
 }
 
+/// /proc/bus inodes: apart from every pid-derived number.
+const BUS_INO: u64 = 0xf002_0000_0000;
+
+/// /proc/bus/pci/devices as Linux's show_device: bus and devfn, ids,
+/// irq, the 7 resources' starts (with their flag bits) and sizes, and
+/// the bound driver.
+fn pci_devices() -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for i in crate::pci::devices() {
+        let d = i.dev;
+        let _ = write!(
+            out,
+            "{:02x}{:02x}\t{:04x}{:04x}\t{:x}",
+            d.bus,
+            d.slot << 3 | d.func,
+            d.vendor,
+            d.device,
+            i.irq
+        );
+        for r in i.res {
+            let _ = write!(out, "\t{:16x}", r.0);
+        }
+        for r in i.res {
+            let _ = write!(out, "\t{:16x}", r.1);
+        }
+        // Lynux's virtio-net and virtio-blk drivers (Linux's virtio-pci).
+        let bound = d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1001);
+        out += if bound { "\tvirtio-pci\n" } else { "\t\n" };
+    }
+    out
+}
+
+/// /proc/bus/pci/BB/SS.F: the function's configuration space, all 256
+/// bytes for an opener with CAP_SYS_ADMIN, else the first 64 (Linux's
+/// proc_bus_pci_read checks the file's credentials).
+struct PciConfig {
+    ino: u64,
+    dev: crate::pci::Dev,
+    full: bool,
+}
+
+impl Node for PciConfig {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o644, 256)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(Arc::new(PciConfig {
+            ino: self.ino,
+            dev: self.dev,
+            full: task::cred::capable(task::cred::CAP_SYS_ADMIN),
+        }))
+    }
+    fn seek_max(&self) -> Option<u64> {
+        Some(256)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        let size = if self.full { 256 } else { 64 };
+        if off >= size {
+            return Ok(0);
+        }
+        let n = buf.len().min((size - off) as usize);
+        crate::pci::read_bytes(&self.dev, off as usize, &mut buf[..n]);
+        Ok(n)
+    }
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if off >= 256 {
+            return Ok(0);
+        }
+        let n = buf.len().min((256 - off) as usize);
+        // Width-appropriate transactions, as Linux's proc_bus_pci_write.
+        crate::pci::write_bytes(&self.dev, off as usize, &buf[..n]);
+        Ok(n)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn bus_root(ino: u64) -> Arc<dyn Node> {
+    let bus_dir = |bus: u8| -> Arc<dyn Node> {
+        let base = BUS_INO + 0x1000 + (bus as u64) * 0x200;
+        let funcs = move || {
+            crate::pci::devices()
+                .into_iter()
+                .map(|i| i.dev)
+                .filter(move |d| d.bus == bus)
+                .collect::<Vec<_>>()
+        };
+        Arc::new(Dir {
+            order: DirOrder::LenName,
+            ino: base,
+            mode: 0o555,
+            owner: None,
+            count_subdirs: true,
+            self_access: false,
+            parent: None,
+            list: Box::new(move || {
+                funcs()
+                    .iter()
+                    .map(|d| (format!("{:02x}.{:x}", d.slot, d.func), Kind::File))
+                    .collect()
+            }),
+            get: Box::new(move |n| {
+                let d = funcs()
+                    .into_iter()
+                    .find(|d| format!("{:02x}.{:x}", d.slot, d.func) == n)
+                    .ok_or(ENOENT)?;
+                Ok(Arc::new(PciConfig {
+                    ino: base + 1 + ((d.slot as u64) << 3 | d.func as u64),
+                    dev: d,
+                    full: false,
+                }))
+            }),
+        })
+    };
+    let buses = || {
+        let mut b: Vec<u8> = crate::pci::devices().iter().map(|i| i.dev.bus).collect();
+        b.dedup();
+        b
+    };
+    let pci = move || -> Arc<dyn Node> {
+        Arc::new(Dir {
+            order: DirOrder::LenName,
+            ino: BUS_INO + 2,
+            mode: 0o555,
+            owner: None,
+            count_subdirs: true,
+            self_access: false,
+            parent: None,
+            list: Box::new(move || {
+                let mut v: Vec<(String, Kind)> = buses()
+                    .iter()
+                    .map(|b| (format!("{b:02x}"), Kind::Dir))
+                    .collect();
+                v.push(("devices".into(), Kind::File));
+                v
+            }),
+            get: Box::new(move |n| {
+                if n == "devices" {
+                    return Ok(genf(BUS_INO + 3, || pci_devices().into_bytes()));
+                }
+                let b = buses()
+                    .into_iter()
+                    .find(|b| format!("{b:02x}") == n)
+                    .ok_or(ENOENT)?;
+                Ok(bus_dir(b))
+            }),
+        })
+    };
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(|| alloc::vec![("pci".into(), Kind::Dir), ("input".into(), Kind::Dir)]),
+        get: Box::new(move |n| match n {
+            "pci" => Ok(pci()),
+            // No input devices or handlers: Lynux has no input layer.
+            "input" => Ok(Arc::new(Dir {
+                order: DirOrder::LenName,
+                ino: BUS_INO + 4,
+                mode: 0o555,
+                owner: None,
+                count_subdirs: true,
+                self_access: false,
+                parent: None,
+                list: Box::new(|| {
+                    alloc::vec![
+                        ("devices".into(), Kind::File),
+                        ("handlers".into(), Kind::File)
+                    ]
+                }),
+                get: Box::new(|n| match n {
+                    "devices" => Ok(genf(BUS_INO + 5, Vec::new)),
+                    "handlers" => Ok(genf(BUS_INO + 6, Vec::new)),
+                    _ => Err(ENOENT),
+                }),
+            })),
+            _ => Err(ENOENT),
+        }),
+    })
+}
+
 /// /proc/scsi inodes: apart from every pid-derived number.
 const SCSI_INO: u64 = 0xf001_0000_0000;
 
@@ -5173,7 +5360,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 51] = [
+    const STATIC: [&str; 52] = [
         "self",
         "thread-self",
         "version",
@@ -5210,6 +5397,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "irq",
         "mtrr",
         "scsi",
+        "bus",
         "ioports",
         "zoneinfo",
         "keys",
@@ -5242,8 +5430,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "tty" | "acpi"
-                        | "driver" | "fs" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "bus" | "tty"
+                        | "acpi" | "driver" | "fs" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -5368,6 +5556,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "irq" => irq_root(ino),
                 "mtrr" => Arc::new(MtrrFile { ino }),
                 "scsi" => scsi_root(ino),
+                "bus" => bus_root(ino),
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
