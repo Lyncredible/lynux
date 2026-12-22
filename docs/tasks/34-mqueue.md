@@ -16,7 +16,11 @@
   the owner); `EFAULT` for the cookie before `EBADF`/`ENOTSOCK`/`EINVAL`
   for the socket. glibc's `mq_notify` thread works (test `mqthread`,
   output as Linux 7.0's).
-- [ ] `/proc/sys/fs/mqueue` sysctls are read-only.
+- [x] `/proc/sys/fs/mqueue` sysctls writable per IPC namespace, in
+  Linux's ranges (counts 1..65536, sizes 128..16 MiB, `queues_max` any int,
+  unsigned when compared); `mq_open` takes its defaults (capped by the
+  maxima), limits and queue count from them (test `mqsysctl`, output as
+  Linux 7.0's).
 - Tests: `mqueue` (vs reference Linux); `ipc` (util-linux `ipcmk -q`,
   `ipcrm --posix-mqueue`, Python producer/consumer).
 - [x] Review fixes: descriptors always close-on-exec; the registration is

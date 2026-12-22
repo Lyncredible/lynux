@@ -6776,9 +6776,20 @@ fn sys_dir() -> Arc<dyn Node> {
                             }),
                             get: Box::new(|n| {
                                 let i = SYSCTLS.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
-                                Ok(genf(171 + i as u64, move || {
-                                    format!("{}\n", SYSCTLS[i].1).into_bytes()
-                                }))
+                                // proc_dointvec(_minmax), per IPC namespace.
+                                Ok(Arc::new(CtlFile {
+                                    ino: 171 + i as u64,
+                                    mode: 0o644,
+                                    owner: Box::new(|| (0, 0)),
+                                    get: Box::new(move || {
+                                        Ok(format!("{}\n", crate::mqueue::sysctl_get(i))
+                                            .into_bytes())
+                                    }),
+                                    put: Box::new(move |_, b| {
+                                        crate::mqueue::sysctl_set(i, dointvec(b)?)?;
+                                        Ok(b.len())
+                                    }),
+                                }) as Arc<dyn Node>)
                             }),
                         }) as Arc<dyn Node>);
                     }
