@@ -12,6 +12,44 @@
 #include <unistd.h>
 
 static char buf[1 << 20];
+static char *lines[20000];
+
+// Read /proc/timer_list into `lines`; their count, or -1.
+static int snap(void) {
+    int fd = open("/proc/timer_list", O_RDONLY);
+    if (fd < 0) {
+        printf("open timer_list: errno %d\n", errno);
+        return -1;
+    }
+    size_t len = 0;
+    ssize_t n;
+    while ((n = read(fd, buf + len, sizeof buf - 1 - len)) > 0)
+        len += n;
+    close(fd);
+    if (n < 0) {
+        printf("read timer_list: errno %d\n", errno);
+        return -1;
+    }
+    buf[len] = 0;
+    int nl = 0;
+    for (char *s = buf; *s && nl < 20000;) {
+        char *e = strchr(s, '\n');
+        lines[nl++] = s;
+        if (!e)
+            break;
+        *e = 0;
+        s = e + 1;
+    }
+    return nl;
+}
+
+// Whether lines[i] is a hrtimer_wakeup timer due 8 to 11 s from now.
+static int is_sleeper(int nl, int i) {
+    long long s, h, a, b;
+    return strstr(lines[i], ", hrtimer_wakeup, S:") && i + 1 < nl &&
+           sscanf(lines[i + 1], " # expires at %lld-%lld nsecs [in %lld to %lld nsecs]", &s, &h, &a, &b) == 4 &&
+           a > 8000000000ll && a < 11000000000ll;
+}
 
 static long long mono(void) {
     struct timespec t;
@@ -45,33 +83,39 @@ int main(void) {
     }
     if (!c) {
         close(sync[0]);
+        // Told just before sleeping; the parent still retries.
+        if (write(sync[1], "s", 1) != 1)
+            _exit(1);
         close(sync[1]);
         struct timespec ts = {10, 0};
         nanosleep(&ts, 0);
         _exit(0);
     }
     close(sync[1]);
-    usleep(200000);
+    char k;
+    if (read(sync[0], &k, 1) != 1) {
+        printf("child gone before sleeping\n");
+        return 1;
+    }
+    close(sync[0]);
 
-    long long before = mono();
-    long long roff = real() - mono();
-    int fd = open("/proc/timer_list", O_RDONLY);
-    size_t len = 0;
-    ssize_t n;
-    while ((n = read(fd, buf + len, sizeof buf - 1 - len)) > 0)
-        len += n;
-    buf[len] = 0;
-    close(fd);
-
-    char *lines[20000];
-    int nl = 0;
-    for (char *s = buf; *s && nl < 20000;) {
-        char *e = strchr(s, '\n');
-        lines[nl++] = s;
-        if (!e)
-            break;
-        *e = 0;
-        s = e + 1;
+    // Snapshots until the child's timer shows (up to 5 s).
+    long long before = 0, roff = 0;
+    int nl = -1, sleeper = 0;
+    for (int t = 0; t < 50 && !sleeper; t++) {
+        if (t)
+            usleep(100000);
+        before = mono();
+        roff = real() - mono();
+        nl = snap();
+        if (nl < 0)
+            return 1;
+        for (int i = 0; i < nl && !sleeper; i++)
+            sleeper = is_sleeper(nl, i);
+    }
+    if (nl < 4) {
+        printf("timer_list too short: %d lines\n", nl);
+        return 1;
     }
     printf("%s\n%s\n", lines[0], lines[1]);
     long long now = 0;
@@ -79,7 +123,7 @@ int main(void) {
     printf("now plausible: %d\n", now >= before - 1000000 && now <= mono());
     printf("line 4 blank: %d\n", lines[3][0] == 0);
 
-    int cpus = 0, clocks = 0, idx_ok = 1, res_ok = 1, off_ok = 1, sleeper = 0, ticks = 0, bcast = 0,
+    int cpus = 0, clocks = 0, idx_ok = 1, res_ok = 1, off_ok = 1, ticks = 0, bcast = 0,
         percpu = 0, devs = 0, jiffies = 0;
     char fields[1024] = "";
     int in_fields = 0, base = -1;
@@ -104,12 +148,6 @@ int main(void) {
                 off_ok &= llabs(w - roff) < 1000000000ll;
             else
                 off_ok &= w == 0;
-        } else if (strstr(l, ", hrtimer_wakeup, S:") && i + 1 < nl) {
-            long long s, h, a, b;
-            if (sscanf(lines[i + 1], " # expires at %lld-%lld nsecs [in %lld to %lld nsecs]", &s, &h, &a, &b) ==
-                    4 &&
-                a > 8000000000ll && a < 11000000000ll)
-                sleeper = 1;
         } else if (!strncmp(l, "  .expires_next", 15)) {
             in_fields = 1;
         } else if (!strncmp(l, "jiffies: ", 9)) {
@@ -147,7 +185,7 @@ int main(void) {
         printf("setuid: errno %d\n", errno);
         return 1;
     }
-    fd = open("/proc/timer_list", O_RDONLY);
+    int fd = open("/proc/timer_list", O_RDONLY);
     printf("nobody timer_list: %d errno %d\n", fd, fd < 0 ? errno : 0);
     fd = open("/proc/vmallocinfo", O_RDONLY);
     printf("nobody vmallocinfo: %d errno %d\n", fd, fd < 0 ? errno : 0);
