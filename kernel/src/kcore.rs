@@ -114,29 +114,77 @@ pub fn size() -> u64 {
         .unwrap_or(data_off)
 }
 
+/// Copy `n` bytes of live kernel memory at `src` to `dst`. They may
+/// overlap: `dst` is a kernel buffer, and the heap is in the direct map
+/// kcore exposes. So it goes byte by byte, with volatile accesses, in the
+/// direction memmove takes (overlapping bytes are read before they are
+/// written). Memory other CPUs change meanwhile reads as whatever bytes
+/// were there at each moment: a snapshot, as Linux's kcore gives.
+///
+/// # Safety
+/// Both ranges must be mapped; `dst` writable and not otherwise borrowed.
+pub unsafe fn copy_live(src: *const u8, dst: *mut u8, n: usize) {
+    unsafe {
+        if (dst as usize) <= (src as usize) {
+            for i in 0..n {
+                dst.add(i).write_volatile(src.add(i).read_volatile());
+            }
+        } else {
+            for i in (0..n).rev() {
+                dst.add(i).write_volatile(src.add(i).read_volatile());
+            }
+        }
+    }
+}
+
 pub fn read(off: u64, buf: &mut [u8]) -> usize {
     let (h, segs, data_off) = header();
+    let len = buf.len();
+    // Written only through this pointer: the memory read may be `buf`.
+    let dst = buf.as_mut_ptr();
     let mut done = 0;
-    while done < buf.len() {
+    while done < len {
         let o = off + done as u64;
-        let rest = &mut buf[done..];
+        let left = len - done;
+        let d = unsafe { dst.add(done) };
         if o < data_off {
-            let n = rest.len().min((data_off - o) as usize);
-            rest[..n].copy_from_slice(&h[o as usize..o as usize + n]);
+            let n = left.min((data_off - o) as usize);
+            unsafe { core::ptr::copy_nonoverlapping(h.as_ptr().add(o as usize), d, n) };
             done += n;
             continue;
         }
         let va = (o - data_off).wrapping_add(BASE);
         let seg = segs.iter().find(|&&(s, _, sz)| s <= va && va < s + sz);
         // Up to the page's end, so each copy stays in one segment page.
-        let n = rest.len().min((PAGE - va % PAGE) as usize);
+        let n = left.min((PAGE - va % PAGE) as usize);
         match seg {
-            Some(_) => unsafe {
-                core::ptr::copy_nonoverlapping(va as *const u8, rest.as_mut_ptr(), n);
-            },
-            None => rest[..n].fill(0),
+            Some(_) => unsafe { copy_live(va as *const u8, d, n) },
+            None => unsafe { core::ptr::write_bytes(d, 0, n) },
         }
         done += n;
     }
     done
+}
+
+/// Self test (`test=kcore`): reads whose source overlaps the destination
+/// buffer, both ways, give the bytes as they were (memmove's result).
+pub fn ktest() {
+    let mut v: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+    let orig = v.clone();
+    let (_, _, data_off) = header();
+    // The file offset of a direct-map address.
+    let off = |p: *const u8| p as u64 - BASE + data_off;
+    // Source 100 bytes past the destination: a forward overlap.
+    let src = unsafe { v.as_ptr().add(100) };
+    let o = off(src);
+    let n = read(o, &mut v[..4000]);
+    assert_eq!(n, 4000);
+    assert_eq!(&v[..4000], &orig[100..4100], "forward overlap");
+    // Source 100 bytes before the destination: a backward overlap.
+    v.copy_from_slice(&orig);
+    let o = off(v.as_ptr());
+    let n = read(o, &mut v[100..4100]);
+    assert_eq!(n, 4000);
+    assert_eq!(&v[100..4100], &orig[..4000], "backward overlap");
+    crate::kprintln!("kcore overlap ok");
 }
