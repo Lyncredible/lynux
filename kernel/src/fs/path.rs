@@ -40,6 +40,16 @@ impl MountInfo {
 
 static NEXT_MNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+/// Linux MNT_UNIQUE_ID_OFFSET: the unique 64-bit mount ids (listmount,
+/// statmount, STATX_MNT_ID_UNIQUE) lie above it, the old ones (mountinfo)
+/// below.
+pub const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
+
+/// The unique id of the mount with (old) id `id`.
+pub fn unique_mnt_id(id: u64) -> u64 {
+    id + MNT_UNIQUE_ID_OFFSET
+}
+
 fn next_mnt_id() -> u64 {
     NEXT_MNT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
@@ -122,6 +132,9 @@ impl MntNs {
     /// A new namespace owned by `owner`, starting with a copy of this one's
     /// mounts; copied into a different user namespace, they are locked.
     pub fn copy(&self, owner: Arc<crate::userns::UserNs>) -> Arc<MntNs> {
+        // The root is copied first, so it has the lowest id (as Linux's
+        // copy_tree): listmount lists by id.
+        let root_id = next_mnt_id();
         let mut m = self.mounts.lock().clone();
         for x in m.iter_mut() {
             x.id = next_mnt_id();
@@ -133,6 +146,8 @@ impl MntNs {
             }
         }
         let ns = MntNs::with(crate::ns::new_id(), owner, m);
+        ns.root_id
+            .store(root_id, core::sync::atomic::Ordering::Relaxed);
         *ns.root.lock() = self.root.lock().clone();
         ns
     }

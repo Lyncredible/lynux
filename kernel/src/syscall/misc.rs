@@ -1417,7 +1417,7 @@ pub fn sys_name_to_handle_at(
     let fits = fh.len() as u32 <= want;
     let id = crate::fs::path::mount_entry_at(&path).id;
     if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
-        uaccess::write(mnt_id, id)?;
+        uaccess::write(mnt_id, crate::fs::path::unique_mnt_id(id))?;
     } else {
         uaccess::write(mnt_id, id as u32)?;
     }

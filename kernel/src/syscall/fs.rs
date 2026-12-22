@@ -929,7 +929,15 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     p32(&mut b, 4, 4096);
     p64(&mut b, 8, if m.root { STATX_ATTR_MOUNT_ROOT } else { 0 });
     p64(&mut b, 56, STATX_ATTR_GENERIC | fs_attrs);
-    p64(&mut b, 144, m.id);
+    p64(
+        &mut b,
+        144,
+        if mask & STATX_MNT_ID_UNIQUE != 0 {
+            crate::fs::path::unique_mnt_id(m.id)
+        } else {
+            m.id
+        },
+    );
     p32(&mut b, 16, s.nlink);
     let (uid, gid) = seen_ids(&s);
     p32(&mut b, 20, uid);

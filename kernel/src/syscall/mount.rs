@@ -604,17 +604,25 @@ pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) 
     if req.mnt_ns_id != 0 && entries.first().is_some_and(|e| e.ns_id != req.mnt_ns_id) {
         return Err(ENOENT);
     }
+    // Unique ids only: old ones (at or below the offset) are EINVAL.
+    let old = |id: u64| id <= path::MNT_UNIQUE_ID_OFFSET;
+    if (req.mnt_id != LSMT_ROOT && old(req.mnt_id)) || (req.param != 0 && old(req.param)) {
+        return Err(EINVAL);
+    }
     let mut ids: alloc::vec::Vec<u64> = if req.mnt_id == LSMT_ROOT {
         entries.iter().map(|e| e.id).collect()
     } else {
-        let Some(base) = entries.iter().find(|e| e.id == req.mnt_id) else {
-            return Err(EINVAL);
+        let Some(base) = entries
+            .iter()
+            .find(|e| path::unique_mnt_id(e.id) == req.mnt_id)
+        else {
+            return Err(ENOENT);
         };
         let target = base.info.target.clone();
         entries
             .iter()
             .filter(|e| {
-                e.id == req.mnt_id
+                e.id == base.id
                     || target == "/"
                     || (e.info.target.starts_with(target.as_str())
                         && e.info.target.as_bytes().get(target.len()) == Some(&b'/'))
@@ -622,16 +630,22 @@ pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) 
             .map(|e| e.id)
             .collect()
     };
-    if flags & LISTMOUNT_REVERSE != 0 {
+    // In id order (descending with LISTMOUNT_REVERSE), after `param`, the
+    // last id of a previous call (any id will do).
+    for id in ids.iter_mut() {
+        *id = path::unique_mnt_id(*id);
+    }
+    ids.sort_unstable();
+    let rev = flags & LISTMOUNT_REVERSE != 0;
+    if rev {
         ids.reverse();
     }
     let start = if req.param == 0 {
         0
     } else {
-        match ids.iter().position(|&id| id == req.param) {
-            Some(pos) => pos + 1,
-            None => return Err(EINVAL),
-        }
+        ids.iter()
+            .position(|&id| if rev { id < req.param } else { id > req.param })
+            .unwrap_or(ids.len())
     };
     let slice = &ids[start..];
     let n = slice.len().min(nr_mnt_ids);
@@ -674,8 +688,13 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
             .ok_or(EINVAL)?
     } else if req.mnt_id == LSMT_ROOT {
         entries.first().ok_or(EINVAL)?
+    } else if req.mnt_id <= path::MNT_UNIQUE_ID_OFFSET {
+        return Err(EINVAL);
     } else {
-        entries.iter().find(|e| e.id == req.mnt_id).ok_or(EINVAL)?
+        entries
+            .iter()
+            .find(|e| path::unique_mnt_id(e.id) == req.mnt_id)
+            .ok_or(ENOENT)?
     };
 
     const HDR: usize = 512;
@@ -710,8 +729,8 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
         if entry.info.nosuid {
             attr |= 2; // MOUNT_ATTR_NOSUID
         }
-        put64(&mut out, 40, entry.id);
-        put64(&mut out, 48, entry.parent_id);
+        put64(&mut out, 40, path::unique_mnt_id(entry.id));
+        put64(&mut out, 48, path::unique_mnt_id(entry.parent_id));
         put32(&mut out, 56, entry.id as u32);
         put32(&mut out, 60, entry.parent_id as u32);
         put64(&mut out, 64, attr);
