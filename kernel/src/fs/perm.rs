@@ -223,8 +223,7 @@ pub fn init_owner(dir: &dyn Node, n: &dyn Node) {
 }
 
 /// fs.protected_fifos, protected_hardlinks, protected_regular and
-/// protected_symlinks (in that order), as distributions set them. The
-/// fifo and regular ones are kept but not enforced yet.
+/// protected_symlinks (in that order), as distributions set them.
 pub static PROTECTED: [core::sync::atomic::AtomicU64; 4] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(1),
@@ -248,6 +247,29 @@ pub fn may_follow(dir: &dyn Node, link: &dyn Node) -> KResult<()> {
         Ok(())
     } else {
         Err(EACCES)
+    }
+}
+
+/// protected_fifos and protected_regular (Linux may_create_in_sticky):
+/// an O_CREAT open of an existing FIFO or regular file `n` in sticky
+/// directory `dir` fails with EACCES unless the file is the opener's or
+/// the directory owner's, or the directory is neither world-writable nor
+/// (with the setting at 2) group-writable. No capability overrides it.
+pub fn may_create_in_sticky(dir: &dyn Node, n: &dyn Node) -> KResult<()> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let level = match n.kind() {
+        Kind::Fifo => PROTECTED[0].load(Relaxed),
+        Kind::File => PROTECTED[2].load(Relaxed),
+        _ => return Ok(()),
+    };
+    let (d, s) = (dir.stat(), n.stat());
+    if level == 0 || d.mode & S_ISVTX == 0 || s.uid == d.uid || s.uid == fs_ids().0 {
+        return Ok(());
+    }
+    if d.mode & 0o002 != 0 || (d.mode & 0o020 != 0 && level >= 2) {
+        Err(EACCES)
+    } else {
+        Ok(())
     }
 }
 
