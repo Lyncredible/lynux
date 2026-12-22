@@ -383,10 +383,13 @@ pub fn max_pfn() -> usize {
 pub fn page_info(first: usize, n: usize) -> alloc::vec::Vec<PageInfo> {
     let ram = e820();
     let zero = ZERO.load(core::sync::atomic::Ordering::Relaxed) / PAGE_SIZE as u64;
+    // Allocated before taking FA: a large heap allocation takes frames.
+    let end = (first + n).min(max_pfn());
+    let mut out = alloc::vec::Vec::with_capacity(end.saturating_sub(first));
     let g = FA.lock();
     let fa = g.as_ref().unwrap();
-    let end = (first + n).min(fa.nframes);
-    let mut out = alloc::vec::Vec::with_capacity(end.saturating_sub(first));
+    // nframes is fixed after boot; the loop never grows `out`.
+    let end = end.min(fa.nframes);
     // Buddy heads of the current 1024-frame window (blocks never cross one).
     let mut win = usize::MAX;
     let mut heads = [false; 1024];

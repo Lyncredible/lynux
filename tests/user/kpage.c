@@ -66,16 +66,42 @@ int main(void) {
     struct stat cg;
     stat("/tmp/cg", &cg);
     printf("  its cgroup is the root's: %d\n", rd(files[2], p) == cg.st_ino);
+    // The child holds the page until told to go.
+    int go[2], ready[2];
+    if (pipe(go) || pipe(ready))
+        printf("pipe: errno %d\n", errno);
     pid_t c = fork();
-    if (!c) {
-        sleep(2);
-        _exit(0);
+    if (c < 0) {
+        printf("fork: errno %d\n", errno);
+        return 1;
     }
-    usleep(100000);
+    if (!c) {
+        char k;
+        if (write(ready[1], "r", 1) != 1 || read(go[0], &k, 1) != 1)
+            _exit(1);
+        _exit(m[0] == 1 ? 0 : 2);
+    }
+    char k;
+    if (read(ready[0], &k, 1) != 1)
+        printf("child not ready\n");
     printf("after fork: flags %llx count %llu\n", (unsigned long long)(rd(files[1], p) & STABLE),
            (unsigned long long)rd(files[0], p));
-    kill(c, 9);
-    wait(0);
+    if (write(go[1], "g", 1) != 1)
+        printf("go: errno %d\n", errno);
+    int ws;
+    waitpid(c, &ws, 0);
+    printf("child exit %d\n", WEXITSTATUS(ws));
+
+    // A multi-page read: 4096 bytes, 512 frames, from frame 0.
+    {
+        static uint64_t big[512];
+        int f = open("/proc/kpageflags", O_RDONLY);
+        printf("read 4096 at 0: %zd\n", pread(f, big, sizeof big, 0));
+        printf("  pfn 0 and 255 reserved: %d %d\n", !!(big[0] & (1ull << 32)), !!(big[255] & (1ull << 32)));
+        static uint64_t huge[16384];
+        printf("read 128 KiB at 0: %zd\n", pread(f, huge, sizeof huge, 0));
+        close(f);
+    }
 
     char *r = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     volatile char x = r[0];
