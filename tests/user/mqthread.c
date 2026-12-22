@@ -1,0 +1,116 @@
+// mq_notify SIGEV_THREAD: the kernel sends the 32-byte cookie to a netlink
+// socket (last byte 1 on a message, 2 when the registration is removed);
+// glibc's mq_notify runs the function in a new thread from it.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <mqueue.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static char cookie[32];
+
+static long notify(int q, int how, int signo, void *ptr) {
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = how;
+    ev.sigev_signo = signo;
+    ev.sigev_value.sival_ptr = ptr;
+    return syscall(SYS_mq_notify, q, &ev);
+}
+
+// What arrives on `s` within 1 s.
+static void got(const char *label, int s) {
+    struct pollfd p = {s, POLLIN, 0};
+    if (poll(&p, 1, 1000) != 1) {
+        printf("%s: nothing\n", label);
+        return;
+    }
+    unsigned char b[64];
+    struct sockaddr_nl a;
+    socklen_t al = sizeof a;
+    memset(&a, 0xff, sizeof a);
+    ssize_t n = recvfrom(s, b, sizeof b, MSG_DONTWAIT, (struct sockaddr *)&a, &al);
+    printf("%s: %zd bytes, cookie %d, last byte %d, from family %d pid %u groups %u len %u\n", label, n,
+           n == 32 && !memcmp(b, cookie, 31), n > 0 ? b[n - 1] : -1, a.nl_family, a.nl_pid, a.nl_groups,
+           al);
+}
+
+static void none(const char *label, int s) {
+    struct pollfd p = {s, POLLIN, 0};
+    printf("%s: %s\n", label, poll(&p, 1, 100) == 0 ? "nothing" : "something");
+}
+
+static void err(const char *label, long r) { printf("%s: %ld errno %d\n", label, r, r < 0 ? errno : 0); }
+
+static volatile int ran;
+static volatile int seen_val;
+static void fn(union sigval v) {
+    seen_val = v.sival_int;
+    ran = 1;
+}
+
+int main(void) {
+    for (int i = 0; i < 31; i++)
+        cookie[i] = 'a' + i % 26;
+    cookie[31] = 9;
+    struct mq_attr at = {0, 4, 16, 0};
+    mq_unlink("/mqt");
+    int q = mq_open("/mqt", O_RDWR | O_CREAT, 0600, &at);
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    err("register", notify(q, SIGEV_THREAD, s, cookie));
+    none("before a message", s);
+    mq_send(q, "m", 1, 0);
+    got("message", s);
+    char buf[16];
+    mq_receive(q, buf, sizeof buf, 0);
+    mq_send(q, "m", 1, 0);
+    none("once only", s);
+    mq_receive(q, buf, sizeof buf, 0);
+    err("register again", notify(q, SIGEV_THREAD, s, cookie));
+    err("busy", notify(q, SIGEV_NONE, 0, 0));
+    err("remove", syscall(SYS_mq_notify, q, 0));
+    got("removed", s);
+    err("register for close", notify(q, SIGEV_THREAD, s, cookie));
+    int q2 = dup(q);
+    close(q2);
+    got("closed a descriptor", s);
+    // Errors.
+    err("bad fd", notify(q, SIGEV_THREAD, 999, cookie));
+    int p[2];
+    pipe(p);
+    err("pipe", notify(q, SIGEV_THREAD, p[0], cookie));
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    err("udp socket", notify(q, SIGEV_THREAD, u, cookie));
+    err("bad cookie", notify(q, SIGEV_THREAD, s, (void *)8));
+    err("bad cookie, bad fd", notify(q, SIGEV_THREAD, 999, (void *)8));
+    err("bad queue", notify(p[0], SIGEV_THREAD, s, cookie));
+    none("after errors", s);
+    int d = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE);
+    err("dgram netlink", notify(q, SIGEV_THREAD, d, cookie));
+    close(d);
+    mq_send(q, "m", 1, 0);
+    mq_receive(q, buf, sizeof buf, 0);
+    err("after its socket closed", notify(q, SIGEV_NONE, 0, 0));
+    syscall(SYS_mq_notify, q, 0);
+    // glibc's SIGEV_THREAD.
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD;
+    ev.sigev_notify_function = fn;
+    ev.sigev_value.sival_int = 77;
+    err("glibc mq_notify", mq_notify(q, &ev));
+    mq_send(q, "m", 1, 0);
+    for (int i = 0; i < 200 && !ran; i++)
+        usleep(10000);
+    printf("glibc thread ran %d value %d\n", ran, seen_val);
+    printf("TEST PASS mqthread\n");
+    return 0;
+}

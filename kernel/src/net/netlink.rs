@@ -236,6 +236,17 @@ impl NetlinkSocket {
         Ok(())
     }
 
+    /// netlink_sendskb: queue `d` as one datagram, past the socket filter
+    /// and receive buffer (mq_notify's SIGEV_THREAD cookie).
+    pub fn send_raw(&self, d: Vec<u8>) {
+        {
+            let mut i = self.inner.lock();
+            i.queued += d.len();
+            i.rx.push_back(d);
+        }
+        super::wake();
+    }
+
     /// Handle every message of a request datagram, queueing the replies.
     fn request(&self, buf: &[u8]) -> KResult<()> {
         let pid = self.inner.lock().pid;

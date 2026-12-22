@@ -30,6 +30,7 @@ const RLIMIT_MSGQUEUE: usize = 12;
 const CAP_SYS_RESOURCE: u32 = 24;
 const SIGEV_SIGNAL: i32 = 0;
 const SIGEV_NONE: i32 = 1;
+const SIGEV_THREAD: i32 = 2;
 const SI_MESGQ: i32 = -3;
 const DEV: u64 = 0x13;
 
@@ -69,6 +70,28 @@ struct Notify {
     how: i32,
     signo: u32,
     value: u64,
+    /// SIGEV_THREAD: the netlink socket and the 32-byte cookie sent to it.
+    thread: Option<(Arc<dyn Node>, [u8; NOTIFY_COOKIE_LEN])>,
+}
+
+const NOTIFY_COOKIE_LEN: usize = 32;
+const NOTIFY_WOKENUP: u8 = 1;
+const NOTIFY_REMOVED: u8 = 2;
+
+impl Notify {
+    /// SIGEV_THREAD: send the cookie, its last byte set to `state`.
+    fn send_cookie(&self, state: u8) {
+        if let Some((sock, cookie)) = &self.thread {
+            let mut c = *cookie;
+            c[NOTIFY_COOKIE_LEN - 1] = state;
+            if let Some(s) = sock
+                .as_any()
+                .downcast_ref::<crate::net::netlink::NetlinkSocket>()
+            {
+                s.send_raw(c.to_vec());
+            }
+        }
+    }
 }
 
 struct Meta {
@@ -199,9 +222,17 @@ impl Node for Queue {
             return;
         }
         let me = current().process.pid;
-        let mut m = self.msgs.lock();
-        if m.notify.as_ref().is_some_and(|n| n.owner_pid == me) {
-            m.notify = None;
+        let removed = {
+            let mut m = self.msgs.lock();
+            if m.notify.as_ref().is_some_and(|n| n.owner_pid == me) {
+                m.notify.take()
+            } else {
+                None
+            }
+        };
+        // remove_notification, outside the queue's lock.
+        if let Some(n) = removed {
+            n.send_cookie(NOTIFY_REMOVED);
         }
     }
     fn set_mode(&self, mode: u32) -> KResult<()> {
@@ -505,6 +536,7 @@ pub fn sys_mq_timedsend(fd: i32, ptr: u64, len: u64, prio: u32, ts: u64) -> KRes
     q.touch();
     q.changed();
     if let Some(nt) = note {
+        nt.send_cookie(NOTIFY_WOKENUP);
         if nt.how == SIGEV_SIGNAL {
             if let Some(p) = nt.owner.upgrade() {
                 let mut s = crate::task::signal::sender(&p, SI_MESGQ);
@@ -576,10 +608,30 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
                     return Err(EINVAL);
                 }
             }
-            // SIGEV_THREAD needs a netlink notification socket.
+            SIGEV_THREAD => {}
             _ => return Err(EINVAL),
         }
-        Some((how, signo as u32, value))
+        // SIGEV_THREAD: the cookie (at sival_ptr), then the netlink socket
+        // named by sigev_signo (netlink_getsockbyfd).
+        let thread = if how == SIGEV_THREAD {
+            let c: [u8; NOTIFY_COOKIE_LEN] = uaccess::read(value)?;
+            let f = crate::syscall::fs::file(signo).map_err(|_| EBADF)?;
+            let sock = f.node.clone();
+            if sock.as_socket().is_none() {
+                return Err(ENOTSOCK);
+            }
+            if sock
+                .as_any()
+                .downcast_ref::<crate::net::netlink::NetlinkSocket>()
+                .is_none()
+            {
+                return Err(EINVAL);
+            }
+            Some((sock, c))
+        } else {
+            None
+        };
+        Some((how, signo as u32, value, thread))
     } else {
         None
     };
@@ -590,11 +642,14 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
     let mut m = q.msgs.lock();
     match ev {
         None => {
-            if m.notify.as_ref().is_some_and(|x| x.owner_pid == pid) {
-                m.notify = None;
+            if m.notify.as_ref().is_some_and(|x| x.owner_pid == pid)
+                && let Some(n) = m.notify.take()
+            {
+                drop(m);
+                n.send_cookie(NOTIFY_REMOVED);
             }
         }
-        Some((how, signo, value)) => {
+        Some((how, signo, value, thread)) => {
             if let Some(x) = &m.notify {
                 if x.owner.strong_count() > 0 {
                     return Err(EBUSY);
@@ -606,6 +661,7 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
                 how,
                 signo,
                 value,
+                thread,
             });
         }
     }

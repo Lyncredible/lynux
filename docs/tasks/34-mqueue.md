@@ -10,8 +10,13 @@
   descriptor of the queue.
 - [x] mqueue filesystem per IPC namespace (`/dev/mqueue`): QSIZE status,
   create/unlink/chmod, statfs magic; `/proc/sys/fs/mqueue`.
-- [ ] SIGEV_THREAD (needs netlink notification sockets): EINVAL; sysctls
-  read-only.
+- [x] SIGEV_THREAD: the 32-byte cookie (at `sival_ptr`) is sent to the
+  netlink socket `sigev_signo` names, its last byte 1 on a notification
+  and 2 when the registration is removed (`mq_notify(NULL)` or a close by
+  the owner); `EFAULT` for the cookie before `EBADF`/`ENOTSOCK`/`EINVAL`
+  for the socket. glibc's `mq_notify` thread works (test `mqthread`,
+  output as Linux 7.0's).
+- [ ] `/proc/sys/fs/mqueue` sysctls are read-only.
 - Tests: `mqueue` (vs reference Linux); `ipc` (util-linux `ipcmk -q`,
   `ipcrm --posix-mqueue`, Python producer/consumer).
 - [x] Review fixes: descriptors always close-on-exec; the registration is
