@@ -4387,41 +4387,84 @@ fn ddebug_words(q: &[u8]) -> KResult<Vec<&[u8]>> {
     }
 }
 
-/// One query as Linux's ddebug_exec_query: keyword/value pairs (func,
-/// file, module, format, line, class; each at most once; a line range
-/// N, N-M, N- or -M in order), then flags: +, - or = and any of
-/// p, m, f, s, l, t, _. Lynux has no pr_debug call sites, so a valid
-/// query matches none.
+/// A line range as Linux's parse_linerange: N, N-M, N- or -M, each
+/// number decimal (as kstrtouint), empty meaning 0 (and an empty end no
+/// limit). EINVAL when a range is already set (a nonzero bound), or
+/// reversed.
+fn ddebug_lines(v: &[u8], range: &mut (u32, u32)) -> KResult<()> {
+    if *range != (0, 0) {
+        return Err(EINVAL);
+    }
+    let num = |x: &[u8]| -> KResult<u32> {
+        if x.is_empty() {
+            return Ok(0);
+        }
+        u32::try_from(kstrtou64(x, 10).map_err(|_| EINVAL)?).map_err(|_| EINVAL)
+    };
+    match v.iter().position(|&c| c == b'-') {
+        Some(d) => {
+            let a = num(&v[..d])?;
+            let z = match num(&v[d + 1..])? {
+                0 => u32::MAX,
+                z => z,
+            };
+            if z < a {
+                return Err(EINVAL);
+            }
+            *range = (a, z);
+        }
+        None => {
+            let a = num(v)?;
+            *range = (a, a);
+        }
+    }
+    Ok(())
+}
+
+/// One query as Linux's ddebug_exec_query: keyword/value pairs, then
+/// flags: +, - or = and any of p, m, f, s, l, t, _. func, file, module,
+/// format and class may each be given once; `file NAME:TAIL` names a
+/// function when TAIL starts with a letter, * or ?, else a line range;
+/// a line range (from line or file) once. Lynux has no pr_debug call
+/// sites, so a valid query matches none.
 fn ddebug_query(q: &[u8]) -> KResult<()> {
     let words = ddebug_words(q)?;
     let (flags, spec) = words.split_last().ok_or(EINVAL)?;
     if spec.len() % 2 != 0 {
         return Err(EINVAL);
     }
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for pair in spec.chunks(2) {
-        let (k, v) = (pair[0], pair[1]);
-        if !matches!(
-            k,
-            b"func" | b"file" | b"module" | b"format" | b"line" | b"class"
-        ) || seen.contains(&k)
-        {
+    let mut set: Vec<&[u8]> = Vec::new();
+    let mut check_set = |k: &'static [u8]| {
+        if set.contains(&k) {
             return Err(EINVAL);
         }
-        seen.push(k);
-        if k == b"line" {
-            let v = core::str::from_utf8(v).map_err(|_| EINVAL)?;
-            let num = |x: &str| x.parse::<u32>().map_err(|_| EINVAL);
-            let (a, z) = match v.split_once('-') {
-                Some((a, z)) => (
-                    if a.is_empty() { 0 } else { num(a)? },
-                    if z.is_empty() { u32::MAX } else { num(z)? },
-                ),
-                None => (num(v)?, num(v)?),
-            };
-            if z < a {
-                return Err(EINVAL);
+        set.push(k);
+        Ok(())
+    };
+    let mut range = (0u32, 0u32);
+    for pair in spec.chunks(2) {
+        let (k, v) = (pair[0], pair[1]);
+        match k {
+            b"func" => check_set(b"func")?,
+            b"module" => check_set(b"module")?,
+            b"format" => check_set(b"format")?,
+            b"class" => check_set(b"class")?,
+            b"line" => ddebug_lines(v, &mut range)?,
+            b"file" => {
+                check_set(b"file")?;
+                if let Some(c) = v.iter().position(|&c| c == b':') {
+                    let tail = &v[c + 1..];
+                    if tail
+                        .first()
+                        .is_some_and(|t| t.is_ascii_alphabetic() || *t == b'*' || *t == b'?')
+                    {
+                        check_set(b"func")?;
+                    } else {
+                        ddebug_lines(tail, &mut range)?;
+                    }
+                }
             }
+            _ => return Err(EINVAL),
         }
     }
     match flags.split_first() {

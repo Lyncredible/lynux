@@ -41,6 +41,13 @@ int main(void) {
         "module x line 9-1 +p", "line 5- module x +p", "line -5 module x +p", "line x module x +p",
         "module a module b +p", "module 'quoted name' +mflt", "module \"unclosed +p", "func a file b module c format d line 1 +p",
         "func a file b module c format d line 1 class e +p", "MODULE x +p", "module x +P", "module x =", "module x +p # trailing",
+        // file NAME:TAIL: a function name or a line range.
+        "file nosuch.c:5 +p", "file nosuch.c:5-9 +p", "file nosuch.c:9-5 +p", "file nosuch.c:5- +p",
+        "file nosuch.c:-5 +p", "file nosuch.c:x +p", "file nosuch.c: +p", "file nosuch.c:5 line 6 +p",
+        "line 6 file nosuch.c:5 +p", "file a:b:5 +p", "file a:fn func g +p", "file a:*x +p", "file a:?x +p",
+        "func f:5 +p", "module m:5 +p", "line 5-5 +p", "line 0 +p", "line 0 line 5 +p", "line 5 line 0 +p",
+        "line 4294967295 +p", "line 4294967296 +p", "line 1-2-3 +p", "line - +p", "line +5 +p", "line 05 +p",
+        "line 0x5 +p", "line -0 +p",
     };
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++)
         put(q[i]);
