@@ -2746,21 +2746,11 @@ def register(test):
         'vnmi agrees: 1',
         'TEST PASS cpuflags',
     ], initrd="build/rootfs-base.cpio"),
-    # Output as Linux 7.0's (host-independent booleans).
+    # The lines Linux 7.0 prints on any CPU; the checks behind the verdict
+    # depend on whether the CPU has FSGSBASE.
     test("fsgsbase", "init=/tests/fsgsbase", [
         'hwcap2 fsgsbase agrees with cpuinfo: 1',
-        'rdfsbase matches ARCH_GET_FS: 1',
-        'ARCH_GET_GS sees wrgsbase: 1',
-        'after switches: 1',
-        'in a signal handler: 1, after: 1',
-        'new thread inherits: 1',
-        'fork child inherits: 1',
-        "ptrace sees the child's base: 1",
-        "ptrace's new base reaches the child: 1",
-        'modify_ldt: 0',
-        'descriptor base: 1',
-        'override after switches: 1, selector kept: 1',
-        'fork child keeps the override and selector: 1',
+        'fsgsbase works iff advertised: 1',
         'TEST PASS fsgsbase',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")

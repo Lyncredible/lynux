@@ -2,8 +2,9 @@
 // (AT_HWCAP2's HWCAP2_FSGSBASE). A gs base written that way survives
 // context switches, signal delivery, fork, new threads and ptrace's view,
 // also over a loaded (LDT) selector, whose descriptor base it overrides.
-// Without the feature the instructions must fault (SIGILL), and each line
-// then reports that instead, so the output is the same on any CPU.
+// Without the feature the instructions must fault (SIGILL) instead. Each
+// CPU type prints the checks it ran; the line common to both says whether
+// they all held.
 #define _GNU_SOURCE
 #include <asm/ldt.h>
 #include <asm/prctl.h>
@@ -43,6 +44,11 @@ static void *spin(void *a) {
         sched_yield();
     return 0;
 }
+static int fails;
+static void check(const char *what, int ok) {
+    printf("%s: %d\n", what, ok);
+    fails += !ok;
+}
 static sigjmp_buf jb;
 static void ill(int s) {
     (void)s;
@@ -78,24 +84,15 @@ int main(void) {
     int hw = (getauxval(AT_HWCAP2) & 2) != 0;
     printf("hwcap2 fsgsbase agrees with cpuinfo: %d\n", hw == flag);
     if (!hw) {
-        int ok = faults();
-        const char *lines[] = {"rdfsbase matches ARCH_GET_FS: %d", "ARCH_GET_GS sees wrgsbase: %d",
-                               "after switches: %d", "in a signal handler: %d, after: %d",
-                               "new thread inherits: %d", "fork child inherits: %d",
-                               "ptrace sees the child's base: %d", "ptrace's new base reaches the child: %d",
-                               "modify_ldt: 0", "descriptor base: %d",
-                               "override after switches: %d, selector kept: %d",
-                               "fork child keeps the override and selector: %d"};
-        for (int i = 0; i < 12; i++) {
-            printf(lines[i], ok, ok);
-            printf("\n");
-        }
+        // Without the feature only the fault can be checked.
+        check("rdgsbase raises SIGILL", faults());
+        printf("fsgsbase works iff advertised: %d\n", !fails);
         printf("TEST PASS fsgsbase\n");
         return 0;
     }
     unsigned long fs;
     syscall(SYS_arch_prctl, ARCH_GET_FS, &fs);
-    printf("rdfsbase matches ARCH_GET_FS: %d\n", rdfs() == fs);
+    check("rdfsbase matches ARCH_GET_FS", rdfs() == fs);
     cpu_set_t one;
     CPU_ZERO(&one);
     CPU_SET(0, &one);
@@ -103,29 +100,30 @@ int main(void) {
     wrgs(X);
     unsigned long gs;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
-    printf("ARCH_GET_GS sees wrgsbase: %d\n", gs == X);
+    check("ARCH_GET_GS sees wrgsbase", gs == X);
     // Another thread on the same CPU forces switches away and back.
     pthread_t t;
     pthread_create(&t, 0, spin, 0);
     for (int i = 0; i < 2000; i++)
         sched_yield();
     usleep(20000);
-    printf("after switches: %d\n", rdgs() == X);
+    check("after switches", rdgs() == X);
     atomic_store(&stop, 1);
     pthread_join(t, 0);
     signal(SIGUSR1, handler);
     raise(SIGUSR1);
-    printf("in a signal handler: %d, after: %d\n", seen, rdgs() == X);
+    check("in a signal handler", seen);
+    check("after the handler", rdgs() == X);
     void *r;
     pthread_create(&t, 0, thread_gs, 0);
     pthread_join(t, &r);
-    printf("new thread inherits: %d\n", (unsigned long)r == X);
+    check("new thread inherits", (unsigned long)r == X);
     pid_t c = fork();
     if (c == 0)
         _exit(rdgs() == X ? 0 : 1);
     int st;
     waitpid(c, &st, 0);
-    printf("fork child inherits: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("fork child inherits", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     // A child that moves its gs base and stops: ptrace sees the new base.
     c = fork();
     if (c == 0) {
@@ -137,20 +135,20 @@ int main(void) {
     waitpid(c, &st, 0);
     struct user_regs_struct regs;
     ptrace(PTRACE_GETREGS, c, 0, &regs);
-    printf("ptrace sees the child's base: %d\n", regs.gs_base == X + 0x1000);
+    check("ptrace sees the child's base", regs.gs_base == X + 0x1000);
     regs.gs_base = X + 0x2000;
     ptrace(PTRACE_SETREGS, c, 0, &regs);
     ptrace(PTRACE_CONT, c, 0, 0);
     waitpid(c, &st, 0);
-    printf("ptrace's new base reaches the child: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("ptrace's new base reaches the child", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     // A loaded selector: the descriptor's base, then wrgsbase's override,
     // which a switch and fork keep, selector and all.
     struct user_desc d = {.entry_number = 0, .base_addr = 0x10000, .limit = 0xfffff, .seg_32bit = 1,
                           .limit_in_pages = 1, .useable = 1};
-    printf("modify_ldt: %ld\n", syscall(SYS_modify_ldt, 1, &d, sizeof d));
+    check("modify_ldt", syscall(SYS_modify_ldt, 1, &d, sizeof d) == 0);
     unsigned short sel = 7, now;
     __asm__ volatile("mov %0, %%gs" ::"r"(sel));
-    printf("descriptor base: %d\n", rdgs() == 0x10000);
+    check("descriptor base", rdgs() == 0x10000);
     wrgs(X);
     atomic_store(&stop, 0);
     pthread_create(&t, 0, spin, 0);
@@ -158,7 +156,8 @@ int main(void) {
         sched_yield();
     usleep(20000);
     __asm__ volatile("mov %%gs, %0" : "=r"(now));
-    printf("override after switches: %d, selector kept: %d\n", rdgs() == X, now == sel);
+    check("override after switches", rdgs() == X);
+    check("selector kept", now == sel);
     atomic_store(&stop, 1);
     pthread_join(t, 0);
     c = fork();
@@ -168,9 +167,10 @@ int main(void) {
         _exit(rdgs() == X && s == sel ? 0 : 1);
     }
     waitpid(c, &st, 0);
-    printf("fork child keeps the override and selector: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    check("fork child keeps the override and selector", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     __asm__ volatile("mov %0, %%gs" ::"r"((unsigned short)0));
     wrgs(0);
+    printf("fsgsbase works iff advertised: %d\n", !fails);
     printf("TEST PASS fsgsbase\n");
     return 0;
 }
