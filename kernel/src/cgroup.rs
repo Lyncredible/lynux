@@ -449,6 +449,13 @@ pub fn charge_frame(p: u64) {
     crate::mm::frame::set_owner(p, Arc::into_raw(cg) as usize);
 }
 
+/// The directory inode of the cgroup `owner` (what `charge_frame` stored
+/// for a frame still charged) names.
+pub fn owner_ino(owner: usize) -> u64 {
+    // SAFETY: the frame's charge holds a reference to it.
+    unsafe { (*(owner as *const Cgroup)).id << 6 }
+}
+
 /// A charged frame was freed: `owner` is what `charge_frame` stored.
 pub fn uncharge_frame(owner: usize) {
     // SAFETY: `owner` came from Arc::into_raw in charge_frame, once.
