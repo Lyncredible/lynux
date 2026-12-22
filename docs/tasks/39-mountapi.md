@@ -18,9 +18,9 @@
   can't be made read-only: mount_setattr, MS_REMOUNT (with or without
   MS_BIND) and fspick's reconfigure give EBUSY, as Linux's mount writer
   count does. Other mounts of the same directory are unaffected.
-- [ ] tmpfs `nr_inodes`, devpts `mode` and a tmpfs `size` change on
-  reconfigure are refused with EINVAL; Linux accepts them (found by
-  running `mountapi` on Ubuntu 7.0.0-44-generic).
+- [x] Reconfigure takes tmpfs `size` and `nr_inodes` (`mountapi`) and
+  devpts `mode` and `gid` for new ptys, by fsconfig or MS_REMOUNT
+  (`ptsreconf`, output as Linux 7.0's).
 - Tests: `mountapi` (C; the read-only sections match Linux), `mountcli` (mount(8): bind,
   ro bind remount, move, remount ro/rw). Ubuntu's libmount is built without
   the fd-based API, so mount(8) itself still uses mount(2).
