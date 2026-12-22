@@ -1296,6 +1296,7 @@ def register(test):
         'getevents: 1',
         'submit again: 1',
         'own write: poll 1, read 8 value 1, ring events 1 res 41',
+        'racing writer: missed 0 of 1000',
         'TEST PASS aioresfd',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")

@@ -520,6 +520,10 @@ fn submit_one(ctx: &Arc<AioCtx>, cb_ptr: u64) -> KResult<()> {
             });
             drop(st);
             watch(ctx);
+            // Ready between the check above and `watch`, the file's wakeup
+            // may have run `kick` before this context was registered: look
+            // again now that any later change will rescan it.
+            ctx.poll_pending();
             Ok(())
         }
         _ => Err(EINVAL),

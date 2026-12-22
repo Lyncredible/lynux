@@ -19,6 +19,19 @@ struct ring {
 };
 
 static int p[2];
+static volatile int go, delay;
+
+// Writes once released, after a varying spin so rounds sweep the window
+// between the submission's readiness check and its registration.
+static void *racer(void *a) {
+    (void)a;
+    while (!go)
+        ;
+    for (volatile int j = 0; j < delay; j++)
+        ;
+    write(p[1], "z", 1);
+    return 0;
+}
 static void *writer(void *a) {
     (void)a;
     usleep(100000);
@@ -68,6 +81,36 @@ int main(void) {
     n = read(efd, &v, 8);
     printf("own write: poll %d, read %d value %llu, ring events %u res %llx\n", pr, n,
            (unsigned long long)v, r->tail - r->head, (unsigned long long)r->ev[r->head].res);
+    syscall(SYS_io_getevents, ctx, 1, 4, e, 0);
+    // A writer racing the submission, with another context's poll already
+    // waiting: the eventfd is signalled every time.
+    aio_context_t other = 0;
+    int q[2];
+    pipe(q);
+    struct iocb ocb = {0}, *ocbs[] = {&ocb};
+    ocb.aio_lio_opcode = IOCB_CMD_POLL;
+    ocb.aio_fildes = q[0];
+    ocb.aio_buf = POLLIN;
+    if (syscall(SYS_io_setup, 8, &other) || syscall(SYS_io_submit, other, 1, ocbs) != 1)
+        printf("other context: errno %d\n", errno);
+    int missed = 0;
+    for (int i = 0; i < 1000; i++) {
+        delay = (i * 37) % 3000;
+        read(p[0], &c, 1); // the byte the last round (or the own write) left
+        while (read(efd, &v, 8) == 8)
+            ;
+        pthread_t w;
+        go = 0;
+        pthread_create(&w, 0, racer, 0);
+        go = 1;
+        syscall(SYS_io_submit, ctx, 1, cbs);
+        pthread_join(w, 0);
+        if (poll(&pf, 1, 500) != 1)
+            missed++;
+        syscall(SYS_io_getevents, ctx, 1, 4, e, 0);
+    }
+    printf("racing writer: missed %d of 1000\n", missed);
+    syscall(SYS_io_destroy, other);
     syscall(SYS_io_destroy, ctx);
     printf("TEST PASS aioresfd\n");
     return 0;
