@@ -42,6 +42,8 @@ pub struct Fs {
     dir: SpinLock<BTreeMap<String, Arc<Queue>>>,
     ino: u64,
     born: Timespec,
+    /// This namespace's /proc/sys/fs/mqueue values, in SYSCTLS order.
+    ctl: SpinLock<[i64; 5]>,
 }
 
 impl Fs {
@@ -50,8 +52,36 @@ impl Fs {
             dir: SpinLock::new(BTreeMap::new()),
             ino: procfs_ino(),
             born: Timespec::now(),
+            ctl: SpinLock::new(SYSCTLS.map(|(_, v)| v)),
         })
     }
+}
+
+/// The current IPC namespace's queues and settings, for a
+/// /proc/sys/fs/mqueue entry to bind to when it is looked up.
+pub fn current_fs() -> Arc<Fs> {
+    ns_fs()
+}
+
+/// `fs`'s sysctl `i` (SYSCTLS order).
+pub fn sysctl_get(fs: &Fs, i: usize) -> i64 {
+    fs.ctl.lock()[i]
+}
+
+/// Set `fs`'s sysctl `i`, in Linux's ranges (mq_sysctl.c): counts
+/// 1..=HARD_MSGMAX, sizes 128..=HARD_MSGSIZEMAX, queues_max any int.
+pub fn sysctl_set(fs: &Fs, i: usize, v: i32) -> KResult<()> {
+    let v = v as i64;
+    let ok = match i {
+        0 | 3 => (1..=HARD_MSGMAX).contains(&v),
+        1 | 4 => (128..=HARD_MSGSIZEMAX).contains(&v),
+        _ => true,
+    };
+    if !ok {
+        return Err(EINVAL);
+    }
+    fs.ctl.lock()[i] = v;
+    Ok(())
 }
 
 /// The mounted root of `fs`.
@@ -333,13 +363,21 @@ impl Node for Root {
 /// A new queue `name` in `fs` (attributes validated; None: the defaults).
 fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KResult<Arc<Queue>> {
     let privileged = crate::task::cred::capable(CAP_SYS_RESOURCE);
+    let [
+        msg_max,
+        msgsize_max,
+        queues_max,
+        msg_default,
+        msgsize_default,
+    ] = *fs.ctl.lock();
     let (maxmsg, msgsize) = match attr {
-        None => (MSG_MAX, MSGSIZE_MAX),
+        // The defaults, capped by the maxima (do_mq_open).
+        None => (msg_default.min(msg_max), msgsize_default.min(msgsize_max)),
         Some((m, s)) => {
             if m <= 0 || s <= 0 {
                 return Err(EINVAL);
             }
-            if !privileged && (m > MSG_MAX || s > MSGSIZE_MAX) {
+            if !privileged && (m > msg_max || s > msgsize_max) {
                 return Err(EINVAL);
             }
             if m > HARD_MSGMAX || s > HARD_MSGSIZEMAX {
@@ -352,7 +390,8 @@ fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KRes
     if d.contains_key(name) {
         return Err(EEXIST);
     }
-    if d.len() >= QUEUES_MAX && !privileged {
+    // ipc_namespace's mq_queues_max is unsigned: a negative write is huge.
+    if d.len() as u64 >= queues_max as i32 as u32 as u64 && !privileged {
         return Err(ENOSPC);
     }
     let (uid, gid, _) = crate::fs::perm::fs_ids();
