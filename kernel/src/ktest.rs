@@ -13,6 +13,7 @@ pub fn run(name: &str) -> ! {
         "klog" => crate::console::ktest(),
         "reasm" => crate::net::virtio::ktest(),
         "pci" => pci(),
+        "kcore" => crate::kcore::ktest(),
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()

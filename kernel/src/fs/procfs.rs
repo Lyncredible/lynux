@@ -4572,6 +4572,35 @@ fn timer_list() -> String {
     o
 }
 
+/// /proc/kcore (crate::kcore): opening needs CAP_SYS_RAWIO.
+struct KcoreFile {
+    ino: u64,
+}
+
+impl Node for KcoreFile {
+    fn stat(&self) -> Stat {
+        Stat {
+            size: crate::kcore::size(),
+            ..stat_of(self.ino, S_IFREG | 0o400, 0)
+        }
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        if !task::cred::capable(task::cred::CAP_SYS_RAWIO) {
+            return Err(EPERM);
+        }
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(crate::kcore::read(off, buf))
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8], _nb: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// /proc/dynamic_debug inodes: apart from every pid-derived number.
 const DDEBUG_INO: u64 = 0xf003_0000_0000;
 
@@ -5766,7 +5795,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 59] = [
+    const STATIC: [&str; 60] = [
         "self",
         "thread-self",
         "version",
@@ -5826,6 +5855,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "timer_list",
         "vmallocinfo",
         "kallsyms",
+        "kcore",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -6022,6 +6052,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 }),
                 "tty" => tty_dir(ino),
                 "kallsyms" => Arc::new(KallsymsFile { ino }),
+                "kcore" => Arc::new(KcoreFile { ino }),
                 "consoles" => genf(ino, || consoles().into_bytes()),
                 "execdomains" => genf(ino, || b"0-0\tLinux           \t[kernel]\n".to_vec()),
                 "devices" => genf(ino, || DEVICES.as_bytes().to_vec()),

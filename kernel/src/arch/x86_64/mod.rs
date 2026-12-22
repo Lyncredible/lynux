@@ -4,6 +4,7 @@ pub mod boot;
 pub mod gdt;
 pub mod idt;
 pub mod io;
+pub mod mem;
 pub mod msr;
 pub mod pic;
 pub mod time;

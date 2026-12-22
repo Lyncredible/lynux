@@ -33,6 +33,7 @@ pub mod io_uring;
 pub mod ipc;
 pub mod kallsyms;
 pub mod kbd;
+pub mod kcore;
 pub mod keys;
 pub mod kmsg;
 pub mod ktest;
@@ -90,7 +91,7 @@ unsafe fn cstr_at(p: u64) -> &'static str {
 unsafe extern "C" {
     static __kernel_end: u8;
 }
-const KERNEL_VMA: u64 = 0xffff_ffff_8000_0000;
+pub const KERNEL_VMA: u64 = 0xffff_ffff_8000_0000;
 
 pub struct BootInfo {
     pub cmdline: &'static str,
