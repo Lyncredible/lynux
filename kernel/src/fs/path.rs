@@ -114,10 +114,15 @@ static ALL_MNT: SpinLock<Vec<alloc::sync::Weak<MntNs>>> = SpinLock::new(Vec::new
 static INIT_MNT: SpinLock<Option<Arc<MntNs>>> = SpinLock::new(None);
 
 impl MntNs {
-    fn with(id: u64, owner: Arc<crate::userns::UserNs>, mounts: Vec<Mount>) -> Arc<MntNs> {
+    fn with(
+        id: u64,
+        root_id: u64,
+        owner: Arc<crate::userns::UserNs>,
+        mounts: Vec<Mount>,
+    ) -> Arc<MntNs> {
         let ns = Arc::new(MntNs {
             id,
-            root_id: core::sync::atomic::AtomicU64::new(next_mnt_id()),
+            root_id: core::sync::atomic::AtomicU64::new(root_id),
             owner,
             mounts: SpinLock::new(mounts),
             root: SpinLock::new(None),
@@ -145,9 +150,7 @@ impl MntNs {
                 x.locked = true;
             }
         }
-        let ns = MntNs::with(crate::ns::new_id(), owner, m);
-        ns.root_id
-            .store(root_id, core::sync::atomic::Ordering::Relaxed);
+        let ns = MntNs::with(crate::ns::new_id(), root_id, owner, m);
         *ns.root.lock() = self.root.lock().clone();
         ns
     }
@@ -179,7 +182,12 @@ pub fn init_mnt() -> Arc<MntNs> {
     INIT_MNT
         .lock()
         .get_or_insert_with(|| {
-            MntNs::with(crate::ns::INIT_MNT_ID, crate::userns::init(), Vec::new())
+            MntNs::with(
+                crate::ns::INIT_MNT_ID,
+                next_mnt_id(),
+                crate::userns::init(),
+                Vec::new(),
+            )
         })
         .clone()
 }

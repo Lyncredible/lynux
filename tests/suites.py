@@ -1266,6 +1266,27 @@ def register(test):
         'listmount offset param: -1 errno 22',
         'TEST PASS mntuniq',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("mntnsid", "init=/tests/mntnsid", [
+        'own by id: 1; other by id: one more mount 1',
+        'other by fd: one more mount 1',
+        'statmount newest by id: 0 /tmp/mx tmpfs ns named',
+        'statmount newest by fd: 0 /tmp/mx tmpfs ns named',
+        'statmount it in own namespace: -2',
+        'statmount own mount in other: -2',
+        'listmount bad id: -1 errno 2',
+        'listmount fd and id: -1 errno 22',
+        'listmount non-ns fd: -1 errno 22',
+        'statmount bad id: -2',
+        'statmount by fd, other ns id: -1 errno 22',
+        'statmount by fd, own ns id: -22',
+        'unprivileged listmount other: -1 errno 2',
+        'unprivileged listmount other by fd: one more mount 1',
+        'unprivileged statmount other: -1',
+        'unprivileged statmount other by fd: 0 /tmp/mx tmpfs ns named',
+        'unprivileged listmount own: 1',
+        'TEST PASS mntnsid',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

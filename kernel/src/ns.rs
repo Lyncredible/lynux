@@ -481,6 +481,12 @@ fn id_of(ns: &Namespaces, kind: &str) -> u64 {
     }
 }
 
+/// The mount namespace an nsfs file names (None: another kind of file).
+pub fn mnt_ns_of(node: &Arc<dyn crate::fs::Node>) -> Option<Arc<crate::fs::path::MntNs>> {
+    let f = node.as_any().downcast_ref::<NsFile>()?;
+    (f.kind == "mnt").then(|| f.ns.mnt.clone())
+}
+
 /// An open namespace file (/proc/<pid>/ns/<kind>): pins that namespace.
 pub struct NsFile {
     kind: &'static str,
