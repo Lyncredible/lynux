@@ -72,6 +72,15 @@ const GDS_NO: u64 = 1 << 26;
 const RFDS_NO: u64 = 1 << 27;
 const RFDS_CLEAR: u64 = 1 << 28;
 const ITS_NO: u64 = 1 << 62;
+const GDS_CTRL: u64 = 1 << 25;
+
+// What /sys/devices/system/cpu/vulnerabilities also needs.
+const HAS_IBPB: u32 = 1 << 0;
+const HYPERVISOR: u32 = 1 << 1;
+const HAS_VMX: u32 = 1 << 2;
+const GDS_LOCKED: u32 = 1 << 3;
+static CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MISC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Linux's X86_BUG names by bit, words 0 and 1 (hidden ones empty).
 const NAMES: [&str; 43] = [
@@ -1182,6 +1191,23 @@ fn compute() -> (u64, bool) {
         }
         _ => {}
     }
+    CAP.store(cap, Ordering::Relaxed);
+    let mut misc = 0;
+    if bit(leaf(7, 0).3, 26) || bit(ebx88, 12) {
+        misc |= HAS_IBPB;
+    }
+    if hypervisor {
+        misc |= HYPERVISOR;
+    }
+    if bit(ecx1, 5) {
+        misc |= HAS_VMX;
+    }
+    // IA32_MCU_OPT_CTRL's GDS_MITG_LOCKED, with the GDS control.
+    if cap & GDS_CTRL != 0 && crate::arch::msr::rdmsr_safe(0x123).is_some_and(|v| v & (1 << 5) != 0)
+    {
+        misc |= GDS_LOCKED;
+    }
+    MISC.store(misc, Ordering::Relaxed);
     (bugs, eibrs)
 }
 
@@ -1240,4 +1266,90 @@ pub fn bugs() -> String {
 /// X86_FEATURE_IBRS_ENHANCED, which Linux sets on the way.
 pub fn ibrs_enhanced() -> bool {
     get().1
+}
+
+/// /sys/devices/system/cpu/vulnerabilities: Linux 7.0's files, each as
+/// cpu_show_common reports it with every mitigation off (Lynux applies
+/// none), and neither page table isolation (meltdown) nor PTE inversion
+/// (l1tf), which Lynux lacks. Lynux has no SMT siblings (sched_smt_active).
+pub fn vulnerabilities() -> Vec<(&'static str, String)> {
+    let b = get().0;
+    let misc = MISC.load(Ordering::Relaxed);
+    let cap = CAP.load(Ordering::Relaxed);
+    let has = |n: u32| b & (1 << n) != 0;
+    let hyper = misc & HYPERVISOR != 0;
+    let show = |n: u32, s: &str| {
+        if has(n) {
+            alloc::format!("{s}\n")
+        } else {
+            String::from("Not affected\n")
+        }
+    };
+    let spectre_v2 = alloc::format!(
+        "Vulnerable{}; STIBP: disabled; PBRSB-eIBRS: {}; BHI: {}",
+        if misc & HAS_IBPB != 0 {
+            "; IBPB: disabled"
+        } else {
+            ""
+        },
+        if has(28) {
+            "Vulnerable"
+        } else {
+            "Not affected"
+        },
+        if has(35) {
+            "Vulnerable"
+        } else {
+            "Not affected"
+        },
+    );
+    let mds = if hyper {
+        "Vulnerable; SMT Host state unknown"
+    } else if has(20) {
+        "Vulnerable; SMT vulnerable"
+    } else {
+        "Vulnerable; SMT disabled"
+    };
+    let itlb = if misc & HAS_VMX != 0 {
+        "KVM: Mitigation: VMX disabled"
+    } else {
+        "KVM: Mitigation: VMX unsupported"
+    };
+    let gds = if hyper {
+        "Unknown: Dependent on hypervisor status"
+    } else if cap & GDS_CTRL == 0 {
+        "Vulnerable: No microcode"
+    } else if misc & GDS_LOCKED != 0 {
+        "Mitigation: Microcode (locked)"
+    } else {
+        "Vulnerable"
+    };
+    alloc::vec![
+        ("gather_data_sampling", show(30, gds)),
+        // RISC-V's; Not affected elsewhere.
+        ("ghostwrite", String::from("Not affected\n")),
+        ("indirect_target_selection", show(39, "Vulnerable")),
+        ("itlb_multihit", show(23, itlb)),
+        ("l1tf", show(18, "Vulnerable")),
+        ("mds", show(19, mds)),
+        ("meltdown", show(14, "Vulnerable")),
+        ("mmio_stale_data", show(25, "Vulnerable")),
+        ("old_microcode", show(38, "Vulnerable")),
+        ("reg_file_data_sampling", show(34, "Vulnerable")),
+        ("retbleed", show(27, "Vulnerable")),
+        ("spec_rstack_overflow", show(32, "Vulnerable")),
+        ("spec_store_bypass", show(17, "Vulnerable")),
+        (
+            "spectre_v1",
+            show(
+                15,
+                "Vulnerable: __user pointer sanitization and usercopy barriers only; no swapgs barriers"
+            ),
+        ),
+        ("spectre_v2", show(16, &spectre_v2)),
+        ("srbds", show(24, "Vulnerable")),
+        ("tsa", show(41, "Vulnerable")),
+        ("tsx_async_abort", show(22, "Vulnerable")),
+        ("vmscape", show(42, "Vulnerable")),
+    ]
 }

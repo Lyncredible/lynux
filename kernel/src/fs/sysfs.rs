@@ -416,6 +416,9 @@ pub fn build() -> Arc<dyn Node> {
         file(r, &format!("{cpu}/{f}"), &format!("{list}\n"));
     }
     file(r, &format!("{cpu}/offline"), "\n");
+    for (f, v) in super::procfs::cpu_vulnerabilities() {
+        file(r, &format!("{cpu}/vulnerabilities/{f}"), &v);
+    }
     file(
         r,
         &format!("{cpu}/kernel_max"),

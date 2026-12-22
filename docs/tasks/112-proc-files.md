@@ -35,7 +35,11 @@ machine, time or pids are left out).
   host).
 - [ ] cpuinfo has no `pti`: Lynux does not isolate kernel page tables.
 - [ ] old_microcode (bare metal only: Linux's microcode revision table).
-- [ ] /sys/devices/system/cpu/vulnerabilities/* is missing.
+- [x] /sys/devices/system/cpu/vulnerabilities: Linux 7.0's 19 files,
+  from the same bug bits, each as Linux reports it with mitigations=off
+  and without PTI or PTE inversion (l1tf: Vulnerable); gds and mds as in
+  a guest or on bare metal (test `cpuvulns`; equal to Linux's
+  mitigations=off files on the reference host but for l1tf).
 - [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
   hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,
