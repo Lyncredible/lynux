@@ -878,6 +878,22 @@ def register(test):
         'nobody: _text 0 _stext 0 _etext 0 _end 0',
         'TEST PASS kallsyms',
     ], initrd="build/rootfs-base.cpio"),
+    test("kcore", "init=/tests/kcore", [
+        'mode 100400, size over 2^46 1',
+        'ident 1 class 2 data 1 version 1 osabi 0 type 4 machine 62 entry 0 phoff 64 shoff 0 ehsize 64 phentsize 56 shnum 0',
+        'first PT_NOTE 1, memsz 0 1',
+        'note CORE 1 size 336',
+        'note CORE 3 size 136 fname vmlinux',
+        'note CORE 4',
+        'note VMCOREINFO 0 release 1 pagesize 1 _stext 1',
+        'loads 1, offsets consistent 1, data offset page aligned and past notes 1, flags 1',
+        '_stext readable 1, stable 1, nonzero 1',
+        'own page read back 1',
+        'SEEK_END is size 1',
+        'without CAP_SYS_RAWIO: -1 errno 1',
+        'nobody: -1 errno 13',
+        'TEST PASS kcore',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

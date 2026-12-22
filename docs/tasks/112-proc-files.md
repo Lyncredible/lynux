@@ -89,7 +89,11 @@ machine, time or pids are left out).
   1 MiB table after linking (`tools/kallsyms.py`, run by `make build` and
   `tests/run.py`); zeros without CAP_SYSLOG (test `kallsyms`, output as
   Linux 7.0's). Rust names stay mangled, as Linux prints them.
-- [ ] kcore. crypto lists Linux's built-in
+- [x] kcore: an ELF core of the kernel image and the direct map's RAM,
+  offsets as Linux's (address less 0xffff800000000000 plus the header);
+  notes PRSTATUS, PRPSINFO, an empty TASKSTRUCT, VMCOREINFO (release,
+  page size, _stext); open needs CAP_SYS_RAWIO (test `kcore`, output as
+  Linux 7.0's). crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
