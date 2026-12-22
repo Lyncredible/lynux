@@ -7059,7 +7059,6 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
             | "kernel/cad_pid"
             | "kernel/ftrace_dump_on_oops"
             | "kernel/sched_rr_timeslice_ms"
-            | "kernel/sched_rt_runtime_us"
             | "kernel/tainted"
             | "kernel/tracepoint_printk"
             | "kernel/usermodehelper/bset"
@@ -7081,7 +7080,22 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         .split_whitespace()
         .map(|x| x.parse().unwrap_or(0))
         .collect();
-        let (vals, used, bad) = sysctl_nums(b, cur.len(), sysctl_range(name))?;
+        let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
+        // The runtime goes up to the period (Linux's extra2).
+        let range = if name == "kernel/sched_rt_runtime_us" {
+            (-1, rt_value("kernel/sched_rt_period_us", 1_000_000), false)
+        } else {
+            sysctl_range(name)
+        };
+        let (vals, used, bad) = sysctl_nums(b, cur.len(), range)?;
+        if rt && let Some(&v) = vals.first() {
+            let (period, runtime) = if name == "kernel/sched_rt_period_us" {
+                (v, rt_value("kernel/sched_rt_runtime_us", 950_000))
+            } else {
+                (rt_value("kernel/sched_rt_period_us", 1_000_000), v)
+            };
+            rt_validate(period, runtime)?;
+        }
         for (k, v) in vals.into_iter().enumerate() {
             // proc_dobool: any number but 0 is true.
             cur[k] = if name == "dev/tty/legacy_tiocsti" {
@@ -7094,6 +7108,34 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         GENERIC_VALUES.lock().insert(i, s.join("\t"));
         if bad { Err(EINVAL) } else { Ok(used) }
     }))
+}
+
+/// A single-number GENERIC_SYSCTL entry's current value.
+fn rt_value(name: &str, def: i128) -> i128 {
+    let Some(i) = GENERIC_SYSCTL.iter().position(|e| e.0 == name) else {
+        return def;
+    };
+    GENERIC_VALUES
+        .lock()
+        .get(&i)
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(def)
+}
+
+/// Linux sched_rt_handler's checks of a new RT period and runtime (µs):
+/// the runtime fits in the period unless unlimited (-1), else EINVAL; and
+/// the RT bandwidth, as a fraction of 2^20 (to_ratio), still covers the
+/// deadline servers' reservations (sched_dl_global_validate), else EBUSY.
+/// Each CPU has two, the fair and sched_ext servers, of 50 ms a second.
+fn rt_validate(period: i128, runtime: i128) -> KResult<()> {
+    if period <= 0 || (runtime != -1 && runtime > period) {
+        return Err(EINVAL);
+    }
+    const SERVER_BW: i128 = (50_000_000 << 20) / 1_000_000_000;
+    if runtime != -1 && (runtime << 20) / period < 2 * SERVER_BW {
+        return Err(EBUSY);
+    }
+    Ok(())
 }
 
 /// The files and subdirectories GENERIC_SYSCTL puts in /proc/sys/`dir`.
