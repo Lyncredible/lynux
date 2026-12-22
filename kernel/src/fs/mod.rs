@@ -271,6 +271,13 @@ pub trait Node: Send + Sync {
     fn file_handle(&self) -> Option<(i32, Vec<u8>)> {
         None
     }
+    /// A connectable file handle (EXPORT_FH_CONNECTABLE), also naming
+    /// `parent` for a non-directory; None where the filesystem cannot
+    /// decode one (no fh_to_parent).
+    fn connectable_handle(&self, parent: Option<&dyn Node>) -> Option<(i32, Vec<u8>)> {
+        let _ = parent;
+        None
+    }
     /// exportfs fh_to_dentry on this node's filesystem: the node a handle
     /// names (ESTALE when it names none).
     fn decode_handle(&self, ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {

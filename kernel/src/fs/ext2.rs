@@ -2737,6 +2737,17 @@ impl Node for Inode {
         h.extend_from_slice(&generation.to_le_bytes());
         Some((1, h))
     }
+    /// generic_encode_ino32_fh with a parent: FILEID_INO32_GEN_PARENT
+    /// (inode, generation, parent inode, parent generation).
+    fn connectable_handle(&self, parent: Option<&dyn Node>) -> Option<(i32, Vec<u8>)> {
+        let (ty, mut h) = self.file_handle()?;
+        let Some(p) = parent else {
+            return Some((ty, h));
+        };
+        let (_, ph) = p.file_handle()?;
+        h.extend_from_slice(&ph);
+        Some((2, h))
+    }
     /// ext4_fh_to_dentry: an in-use inode with a matching generation.
     fn decode_handle(&self, ty: i32, fh: &[u8]) -> KResult<Arc<dyn Node>> {
         // FILEID_INO32_GEN and FILEID_INO32_GEN_PARENT.
