@@ -67,7 +67,11 @@ int main(void) {
         put("sched_rt_period_us", "1000000");
         pthread_t t[2];
         for (long k = 0; k < 2; k++)
-            pthread_create(&t[k], 0, racer, (void *)k);
+            if (pthread_create(&t[k], 0, racer, (void *)k)) {
+                // Not left waiting at a barrier the thread never reaches.
+                printf("pthread_create failed in round %d\n", i);
+                return 1;
+            }
         pthread_barrier_wait(&bar);
         pthread_barrier_wait(&bar);
         for (int k = 0; k < 2; k++)
