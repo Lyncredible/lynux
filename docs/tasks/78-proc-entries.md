@@ -36,6 +36,6 @@ Remaining. Test: `procent`, identical to Linux 7.0
   layer, not page-cache dirtying; cancelled_write_bytes is 0.
 - [x] pagemap, clear_refs, map_files: see [88](88-pagemap.md).
 - [x] coredump honours coredump_filter (task 28).
-- [ ] Directory order: getdents lists by name (Linux: table order for
-  procfs, newest first on tmpfs).
+- [x] Directory order as Linux's: table order for /proc/PID, by name for
+  /proc/sys, newest first on tmpfs (checked against Linux 7.0).
 - [x] prctl: see [79](79-prctl.md).
