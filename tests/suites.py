@@ -2888,7 +2888,7 @@ def register(test):
     # Output as Linux 7.0's (host and mitigation independent).
     test("cpuvulns", "init=/tests/cpuvulns", [
         "files as Linux 7.0's: 1 (19)",
-        'modes 0444: 1',
+        'modes 0444: 1, each one nonempty line: 1',
         'Not affected iff not in cpuinfo bugs: 1',
         'TEST PASS cpuvulns',
     ], initrd="build/rootfs-base.cpio"),

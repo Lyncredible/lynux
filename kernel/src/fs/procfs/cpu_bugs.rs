@@ -1271,7 +1271,9 @@ pub fn ibrs_enhanced() -> bool {
 /// /sys/devices/system/cpu/vulnerabilities: Linux 7.0's files, each as
 /// cpu_show_common reports it with every mitigation off (Lynux applies
 /// none), and neither page table isolation (meltdown) nor PTE inversion
-/// (l1tf), which Lynux lacks. Lynux has no SMT siblings (sched_smt_active).
+/// (l1tf), which Lynux lacks; no text claims a protection Lynux doesn't
+/// have (spectre_v1), and what Lynux can't tell is Unknown (old_microcode
+/// on bare metal). Lynux has no SMT siblings (sched_smt_active).
 pub fn vulnerabilities() -> Vec<(&'static str, String)> {
     let b = get().0;
     let misc = MISC.load(Ordering::Relaxed);
@@ -1334,18 +1336,23 @@ pub fn vulnerabilities() -> Vec<(&'static str, String)> {
         ("mds", show(19, mds)),
         ("meltdown", show(14, "Vulnerable")),
         ("mmio_stale_data", show(25, "Vulnerable")),
-        ("old_microcode", show(38, "Vulnerable")),
+        // A guest ignores the revision, as Linux does; on bare metal Lynux
+        // has no table of current revisions to check it against.
+        (
+            "old_microcode",
+            if hyper {
+                String::from("Not affected\n")
+            } else {
+                String::from("Unknown: microcode revision not checked\n")
+            },
+        ),
         ("reg_file_data_sampling", show(34, "Vulnerable")),
         ("retbleed", show(27, "Vulnerable")),
         ("spec_rstack_overflow", show(32, "Vulnerable")),
         ("spec_store_bypass", show(17, "Vulnerable")),
-        (
-            "spectre_v1",
-            show(
-                15,
-                "Vulnerable: __user pointer sanitization and usercopy barriers only; no swapgs barriers"
-            ),
-        ),
+        // Not Linux's no-mitigation text, which claims __user pointer
+        // sanitization and usercopy barriers that Lynux lacks.
+        ("spectre_v1", show(15, "Vulnerable")),
         ("spectre_v2", show(16, &spectre_v2)),
         ("srbds", show(24, "Vulnerable")),
         ("tsa", show(41, "Vulnerable")),

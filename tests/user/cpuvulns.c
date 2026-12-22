@@ -1,7 +1,8 @@
 // /sys/devices/system/cpu/vulnerabilities: Linux 7.0's 19 files, mode
-// 0444, each "Not affected" exactly when its bug is missing from
-// /proc/cpuinfo's bugs line. (What an affected file says depends on the
-// mitigations in force, so it isn't compared.)
+// 0444, each one line that reads "Not affected" exactly when its bug is
+// missing from /proc/cpuinfo's bugs line (old_microcode may be Unknown on
+// bare metal, where Lynux doesn't check the revision). What an affected
+// file says depends on the mitigations in force, so it isn't compared.
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +48,7 @@ int main(void) {
     for (int i = 0; same && i < N; i++)
         same = !strcmp(names[i], files[i][0]);
     printf("files as Linux 7.0's: %d (%d)\n", same, k);
-    int modes = 1, agree = 1;
+    int modes = 1, agree = 1, lines = 1;
     for (int i = 0; i < N; i++) {
         char p[128], v[512] = "", want[64];
         struct stat st;
@@ -55,18 +56,21 @@ int main(void) {
         if (stat(p, &st) || (st.st_mode & 07777) != 0444)
             modes = 0;
         FILE *g = fopen(p, "r");
-        if (g) {
-            fgets(v, sizeof v, g);
-            fclose(g);
+        if (!g || !fgets(v, sizeof v, g) || strlen(v) < 2 || v[strlen(v) - 1] != '\n') {
+            lines = 0;
+            printf("%s: unreadable or empty\n", files[i][0]);
         }
+        if (g)
+            fclose(g);
         snprintf(want, sizeof want, " %s ", files[i][1]);
         int affected = *files[i][1] && strstr(bugs, want);
-        if (affected == !strcmp(v, "Not affected\n")) {
+        int unknown = !strcmp(files[i][0], "old_microcode") && !strncmp(v, "Unknown: ", 9);
+        if (!unknown && affected == !strcmp(v, "Not affected\n")) {
             agree = 0;
             printf("%s: %s", files[i][0], v);
         }
     }
-    printf("modes 0444: %d\n", modes);
+    printf("modes 0444: %d, each one nonempty line: %d\n", modes, lines);
     printf("Not affected iff not in cpuinfo bugs: %d\n", agree);
     printf("TEST PASS cpuvulns\n");
     return 0;
