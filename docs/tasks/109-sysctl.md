@@ -66,8 +66,14 @@ with its mode and default.
   an empty write 0 (test `sysint`, output as Linux 7.0's).
 - [ ] Ranges that follow another entry are static: sched_rt_period_us vs
   sched_rt_runtime_us, the sched_util_clamp pair, the sched_deadline
-  period pair; kexec_load_limit_* may only go down. The net table keeps
-  its own parsing (decimal only).
+  period pair; kexec_load_limit_* may only go down.
+- [x] net number entries parse as the others, with Linux 7.0's ranges
+  (all 731 one-number entries bisected with lo and eth0; an interface's
+  ipv6 mtu up to the link's), the many-valued ones (tcp_rmem 4096 up,
+  tcp/udp_mem ulong, the port and gid ranges kept whole on an error) and
+  sticky nf_hooks_lwtunnel. A bad value after good ones stores those and
+  fails, as Linux's handlers do (lowmem_reserve_ratio ends without an
+  error) (test `netint`, output as Linux 7.0's).
 - [x] vm number entries parse as the generic table's, with Linux 7.0's
   ranges (dirty_bytes two pages at least, mmap_rnd_bits 28..32, ...) and
   its dirty limits' bytes/ratio pairs: dirty_bytes and dirty_ratio zero

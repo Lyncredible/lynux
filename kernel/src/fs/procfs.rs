@@ -6479,10 +6479,10 @@ fn sysctl_range(name: &str) -> (i128, i128, bool) {
 /// Linux __do_proc_dointvec (and its uint and ulong kin) on a write: up
 /// to `n` numbers separated by whitespace, each within `range`. The
 /// numbers read before any bad one, which Linux stores (EINVAL if there
-/// are none), and the bytes taken: through the last number and the
-/// whitespace after it, or up to a bad number (past it if it was out of
-/// range).
-fn sysctl_nums(b: &[u8], n: usize, range: (i128, i128, bool)) -> KResult<(Vec<i128>, usize)> {
+/// are none), the bytes taken (through the last number and the whitespace
+/// after it), and whether a bad number followed: Linux then stores the
+/// numbers before it and still fails the write with EINVAL.
+fn sysctl_nums(b: &[u8], n: usize, range: (i128, i128, bool)) -> KResult<(Vec<i128>, usize, bool)> {
     let space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
     let (lo, hi, unsigned) = range;
     let mut p = 0;
@@ -6514,7 +6514,7 @@ fn sysctl_nums(b: &[u8], n: usize, range: (i128, i128, bool)) -> KResult<(Vec<i1
     if out.is_empty() {
         return Err(EINVAL);
     }
-    Ok((out, p))
+    Ok((out, p, bad))
 }
 
 /// Whether a /proc/sys default is a number entry's (numbers separated by
@@ -6643,7 +6643,6 @@ fn vm_range(name: &str) -> (i128, i128, bool) {
         "dirty_expire_centisecs"
         | "dirtytime_expire_seconds"
         | "legacy_va_layout"
-        | "lowmem_reserve_ratio"
         | "max_map_count"
         | "min_free_kbytes"
         | "page_lock_unfairness"
@@ -6703,9 +6702,18 @@ fn vm_numbers(i: usize) -> Option<PutLen> {
         let mut m = VM_VALUES.lock();
         let mut cur = cur_of(&m);
         let old = cur.clone();
-        let (vals, used) = sysctl_nums(b, cur.len(), vm_range(name))?;
+        let (vals, used, bad) = sysctl_nums(b, cur.len(), vm_range(name))?;
+        if bad && name != "lowmem_reserve_ratio" {
+            return Err(EINVAL);
+        }
         for (k, v) in vals.into_iter().enumerate() {
-            cur[k] = v;
+            // lowmem_reserve_ratio_sysctl_handler: below 1 is 0. A bad
+            // value after good ones ends its write without an error.
+            cur[k] = if name == "lowmem_reserve_ratio" {
+                v.max(0) * (v >= 1) as i128
+            } else {
+                v
+            };
         }
         match name {
             "memfd_noexec" => {
@@ -7063,7 +7071,7 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         .split_whitespace()
         .map(|x| x.parse().unwrap_or(0))
         .collect();
-        let (vals, used) = sysctl_nums(b, cur.len(), sysctl_range(name))?;
+        let (vals, used, bad) = sysctl_nums(b, cur.len(), sysctl_range(name))?;
         for (k, v) in vals.into_iter().enumerate() {
             // proc_dobool: any number but 0 is true.
             cur[k] = if name == "dev/tty/legacy_tiocsti" {
@@ -7074,7 +7082,7 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         }
         let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
         GENERIC_VALUES.lock().insert(i, s.join("\t"));
-        Ok(used)
+        if bad { Err(EINVAL) } else { Ok(used) }
     }))
 }
 

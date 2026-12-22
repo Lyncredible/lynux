@@ -171,8 +171,9 @@ int main(void) {
     for (int i = 0; i < 22; i++)
         tryw(p, v[i]);
     const char *q = "/proc/sys/vm/lowmem_reserve_ratio";
-    const char *w[] = {"1 2\n", "01 02 03 04\n", "1 2 3 4 5\n", "4 4 1 7\n"};
-    for (int i = 0; i < 4; i++)
+    // A bad value after good ones: Linux stores those and fails.
+    const char *w[] = {"1 2\n", "01 02 03 04\n", "1 2 3 4 5\n", "2 3 x\n", "5 -1\n", "4 4 1 7\n"};
+    for (int i = 0; i < 6; i++)
         tryw(q, w[i]);
     for (unsigned i = 0; i < sizeof N / sizeof *N; i++)
         range(N[i]);
