@@ -999,6 +999,7 @@ pub fn yield_now() {
 pub fn idle_loop() -> ! {
     loop {
         schedule();
+        crate::aio::kick();
         unsafe { core::arch::asm!("sti; hlt; cli") };
     }
 }

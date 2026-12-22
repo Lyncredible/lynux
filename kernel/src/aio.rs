@@ -12,8 +12,9 @@ use crate::task::current;
 use crate::task::wait::{POLL_WAIT, WaitError, WaitQueue, wait_event};
 use crate::uaccess;
 use alloc::sync::Arc;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const AIO_RING_MAGIC: u32 = 0xa10a_10a1;
 const AIO_RING_COMPAT: u32 = 1;
@@ -32,6 +33,45 @@ const IOCB_CMD_PWRITEV: u16 = 8;
 const IOCB_FLAG_RESFD: u32 = 1 << 0;
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Contexts with deferred IOCB_CMD_POLLs, re-polled by `kick` once
+/// readiness may have changed (Linux completes them from the file's
+/// wakeup, without io_getevents).
+static WATCHED: SpinLock<Vec<Weak<AioCtx>>> = SpinLock::new(Vec::new());
+static WATCHING: AtomicUsize = AtomicUsize::new(0);
+/// The poll generation `kick` last saw.
+static KICKED: AtomicU64 = AtomicU64::new(0);
+
+/// Complete deferred polls whose files became ready. Called where no
+/// locks are held (on the way back to user mode and from the idle loop),
+/// since a file's poll may take its own locks; cheap when nothing waits.
+pub fn kick() {
+    if WATCHING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let seen = crate::task::wait::poll_generation();
+    if KICKED.swap(seen, Ordering::AcqRel) == seen {
+        return;
+    }
+    let ctxs: Vec<Arc<AioCtx>> = WATCHED.lock().iter().filter_map(|w| w.upgrade()).collect();
+    for c in &ctxs {
+        c.poll_pending();
+    }
+    let mut w = WATCHED.lock();
+    w.retain(|x| {
+        x.upgrade()
+            .is_some_and(|c| !c.state.lock().polls.is_empty())
+    });
+    WATCHING.store(w.len(), Ordering::Relaxed);
+}
+
+fn watch(ctx: &Arc<AioCtx>) {
+    let mut w = WATCHED.lock();
+    if !w.iter().any(|x| x.as_ptr() == Arc::as_ptr(ctx)) {
+        w.push(Arc::downgrade(ctx));
+        WATCHING.store(w.len(), Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct IoEvent {
@@ -162,14 +202,16 @@ impl AioCtx {
             let mut st = self.state.lock();
             let mut i = 0;
             while i < st.polls.len() {
-                let rev = st.polls[i].file.node.poll()
-                    & (st.polls[i].mask | POLLERR | POLLHUP | POLLNVAL);
+                let ready = st.polls[i].file.node.poll();
+                let rev = ready & (st.polls[i].mask | POLLERR | POLLHUP | POLLNVAL);
                 if rev != 0 {
                     let p = st.polls.remove(i);
+                    // As Linux's aio_poll_wake, the result is the wakeup's
+                    // mask, not filtered by the requested events.
                     let ev = IoEvent {
                         data: p.data,
                         obj: p.obj,
-                        res: rev as i64,
+                        res: ready as i64,
                         res2: 0,
                     };
                     if self.push_event_locked(&st, ev) {
@@ -313,7 +355,7 @@ fn read_iocb(ptr: u64) -> KResult<Iocb> {
     })
 }
 
-fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
+fn submit_one(ctx: &Arc<AioCtx>, cb_ptr: u64) -> KResult<()> {
     let cb = read_iocb(cb_ptr)?;
     if cb.reserved2 != 0 {
         return Err(EINVAL);
@@ -476,6 +518,12 @@ fn submit_one(ctx: &AioCtx, cb_ptr: u64) -> KResult<()> {
                 mask,
                 resfd,
             });
+            drop(st);
+            watch(ctx);
+            // Ready between the check above and `watch`, the file's wakeup
+            // may have run `kick` before this context was registered: look
+            // again now that any later change will rescan it.
+            ctx.poll_pending();
             Ok(())
         }
         _ => Err(EINVAL),
