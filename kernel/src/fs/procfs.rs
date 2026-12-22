@@ -6571,7 +6571,7 @@ fn sysctl_default(def: &str) -> String {
         "@fanotify-marks" => format!("{}", watches(390)),
         "@epoll-watches" => format!("{}", pages * 4096 * 4 / 100 / 60),
         "@ns-max" => format!("{}", task::threads_max() / 2),
-        "@ns_last_pid" => format!("{}", task::last_tid()),
+        "@ns_last_pid" => format!("{}", task::current().process.ns.lock().pid.last()),
         // Every possible CPU, as Linux watchdog_cpumask defaults.
         "@cpus" => crate::smp::cpu_list(),
         d => d.to_string(),
@@ -6633,7 +6633,7 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 {
                     return Err(EINVAL);
                 }
-                task::set_last_tid(v as u32);
+                pidns.set_last(v as u32);
                 return Ok(());
             }
             GENERIC_VALUES

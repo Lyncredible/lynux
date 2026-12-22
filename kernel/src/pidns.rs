@@ -16,6 +16,8 @@ const MAX_LEVEL: u32 = 32;
 
 struct State {
     next: u32,
+    /// The last number handed out (kernel.ns_last_pid).
+    last: u32,
     /// local number -> global id, and back.
     to_global: BTreeMap<u32, u32>,
     to_local: BTreeMap<u32, u32>,
@@ -37,6 +39,7 @@ static INIT: SpinLock<Option<Arc<PidNs>>> = SpinLock::new(None);
 fn state() -> State {
     State {
         next: 1,
+        last: 0,
         to_global: BTreeMap::new(),
         to_local: BTreeMap::new(),
         dead: false,
@@ -120,6 +123,24 @@ impl PidNs {
         }
     }
 
+    /// kernel.ns_last_pid read in this namespace: the last number given
+    /// (a write moves only the cursor).
+    pub fn last(&self) -> u32 {
+        if self.is_init() {
+            return task::last_tid();
+        }
+        self.st.lock().last
+    }
+
+    /// Writing kernel.ns_last_pid here: numbering resumes after `last`.
+    pub fn set_last(&self, last: u32) {
+        if self.is_init() {
+            task::set_last_tid(last);
+        } else {
+            self.st.lock().next = last + 1;
+        }
+    }
+
     /// The namespace's init process (number 1), if alive.
     pub fn reaper(&self) -> Option<Arc<Process>> {
         task::find_process(self.global(1)?).filter(|p| p.zombie.lock().is_none())
@@ -141,8 +162,28 @@ pub fn attach(ns: &Arc<PidNs>, g: u32) -> KResult<()> {
                 }
                 return Err(ENOMEM);
             }
-            let nr = st.next;
-            st.next += 1;
+            // As alloc_pid's idr_alloc_cyclic: the first free number from
+            // the cursor, wrapping at pid_max to 300 (or 1 if the cursor
+            // never passed 300).
+            let max = task::PID_MAX
+                .load(core::sync::atomic::Ordering::Relaxed)
+                .max(2);
+            let min = if st.next > 300 { 300 } else { 1 };
+            let mut nr = st.next;
+            let mut tries = 0;
+            while nr >= max || st.to_global.contains_key(&nr) {
+                nr = if nr >= max { min } else { nr + 1 };
+                tries += 1;
+                if tries > max {
+                    drop(st);
+                    for d in done {
+                        unattach_one(d, g);
+                    }
+                    return Err(EAGAIN);
+                }
+            }
+            st.next = nr + 1;
+            st.last = nr;
             st.to_global.insert(nr, g);
             st.to_local.insert(g, nr);
         }
