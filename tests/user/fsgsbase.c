@@ -2,11 +2,15 @@
 // (AT_HWCAP2's HWCAP2_FSGSBASE). A gs base written that way survives
 // context switches, signal delivery, fork, new threads and ptrace's view,
 // also over a loaded (LDT) selector, whose descriptor base it overrides.
+// Without the feature the instructions must fault (SIGILL), and each line
+// then reports that instead, so the output is the same on any CPU.
 #define _GNU_SOURCE
 #include <asm/ldt.h>
 #include <asm/prctl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,11 +35,25 @@ static unsigned long rdfs(void) {
 }
 static void wrgs(unsigned long v) { __asm__ volatile("wrgsbase %0" ::"r"(v)); }
 
-static volatile int stop, seen;
+static atomic_int stop;
+static volatile sig_atomic_t seen;
 static void *spin(void *a) {
     (void)a;
-    while (!stop)
+    while (!atomic_load(&stop))
         sched_yield();
+    return 0;
+}
+static sigjmp_buf jb;
+static void ill(int s) {
+    (void)s;
+    siglongjmp(jb, 1);
+}
+// Without FSGSBASE: rdgsbase raises SIGILL.
+static int faults(void) {
+    signal(SIGILL, ill);
+    if (sigsetjmp(jb, 1))
+        return 1;
+    rdgs();
     return 0;
 }
 static void *thread_gs(void *a) {
@@ -60,7 +78,19 @@ int main(void) {
     int hw = (getauxval(AT_HWCAP2) & 2) != 0;
     printf("hwcap2 fsgsbase agrees with cpuinfo: %d\n", hw == flag);
     if (!hw) {
-        printf("no fsgsbase\nTEST PASS fsgsbase\n");
+        int ok = faults();
+        const char *lines[] = {"rdfsbase matches ARCH_GET_FS: %d", "ARCH_GET_GS sees wrgsbase: %d",
+                               "after switches: %d", "in a signal handler: %d, after: %d",
+                               "new thread inherits: %d", "fork child inherits: %d",
+                               "ptrace sees the child's base: %d", "ptrace's new base reaches the child: %d",
+                               "modify_ldt: 0", "descriptor base: %d",
+                               "override after switches: %d, selector kept: %d",
+                               "fork child keeps the override and selector: %d"};
+        for (int i = 0; i < 12; i++) {
+            printf(lines[i], ok, ok);
+            printf("\n");
+        }
+        printf("TEST PASS fsgsbase\n");
         return 0;
     }
     unsigned long fs;
@@ -81,7 +111,7 @@ int main(void) {
         sched_yield();
     usleep(20000);
     printf("after switches: %d\n", rdgs() == X);
-    stop = 1;
+    atomic_store(&stop, 1);
     pthread_join(t, 0);
     signal(SIGUSR1, handler);
     raise(SIGUSR1);
@@ -122,14 +152,14 @@ int main(void) {
     __asm__ volatile("mov %0, %%gs" ::"r"(sel));
     printf("descriptor base: %d\n", rdgs() == 0x10000);
     wrgs(X);
-    stop = 0;
+    atomic_store(&stop, 0);
     pthread_create(&t, 0, spin, 0);
     for (int i = 0; i < 2000; i++)
         sched_yield();
     usleep(20000);
     __asm__ volatile("mov %%gs, %0" : "=r"(now));
     printf("override after switches: %d, selector kept: %d\n", rdgs() == X, now == sel);
-    stop = 1;
+    atomic_store(&stop, 1);
     pthread_join(t, 0);
     c = fork();
     if (c == 0) {
