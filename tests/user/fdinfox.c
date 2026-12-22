@@ -130,7 +130,7 @@ static void uffd(void) {
         printf("UFFDIO_API: errno %d\n", errno);
         return;
     }
-    page = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    page = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     struct uffdio_register r = {.range = {(uintptr_t)page, 4096}, .mode = UFFDIO_REGISTER_MODE_MISSING};
     if (ioctl(u, UFFDIO_REGISTER, &r)) {
         printf("UFFDIO_REGISTER: errno %d\n", errno);
@@ -170,6 +170,29 @@ static void uffd(void) {
     pthread_join(t, &v);
     printf("thread read %d\n", (int)(intptr_t)v);
     tail("uffd fault resolved", u);
+    // A fault resolved before its message is read: the message goes away
+    // with the waiter.
+    page += 4096;
+    struct uffdio_register r2 = {.range = {(uintptr_t)page, 4096}, .mode = UFFDIO_REGISTER_MODE_MISSING};
+    if (ioctl(u, UFFDIO_REGISTER, &r2)) {
+        printf("second page: errno %d\n", errno);
+        return;
+    }
+    pthread_create(&t, 0, toucher, 0);
+    if (poll(&pf, 1, 5000) != 1) {
+        printf("poll: no second fault\n");
+        return;
+    }
+    tail("uffd second fault queued", u);
+    struct uffdio_zeropage z = {.range = {(uintptr_t)page, 4096}};
+    if (ioctl(u, UFFDIO_ZEROPAGE, &z))
+        printf("UFFDIO_ZEROPAGE: errno %d\n", errno);
+    pthread_join(t, &v);
+    printf("thread read %d\n", (int)(intptr_t)v);
+    tail("uffd resolved before read", u);
+    printf("poll after join: %d\n", poll(&pf, 1, 0));
+    int n = read(u, &m, sizeof m);
+    printf("read after join: %d errno %d\n", n, n < 0 ? errno : 0);
     close(u);
 }
 

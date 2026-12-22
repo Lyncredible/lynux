@@ -55,7 +55,11 @@ struct UffdState {
     closed: bool,
     features: u64,
     ranges: Vec<(u64, u64)>,
-    msgs: VecDeque<[u8; 32]>,
+    /// Unread fault messages, each tagged with its waiter: as Linux's
+    /// fault_pending_wqh, a message goes away when its fault is resolved
+    /// (or its thread stops waiting) before it is read.
+    msgs: VecDeque<(u64, [u8; 32])>,
+    next_msg: u64,
     /// Faulting threads waiting for a wake (fdinfo's total; the unread
     /// messages are its pending).
     waiting: usize,
@@ -192,7 +196,7 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         return FaultAction::None;
     };
 
-    let wake_seq = {
+    let (wake_seq, id) = {
         let mut st = uffd.state.lock();
         if st.closed || !UserfaultFd::contains_locked(&st.ranges, page) {
             return FaultAction::None;
@@ -211,10 +215,12 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
             0
         };
         let flags = if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 };
+        let id = st.next_msg;
+        st.next_msg += 1;
         st.msgs
-            .push_back(UserfaultFd::encode_fault(flags, fault_addr, ptid));
+            .push_back((id, UserfaultFd::encode_fault(flags, fault_addr, ptid)));
         st.waiting += 1;
-        st.wake_seq
+        (st.wake_seq, id)
     };
     uffd.read_wq.wake_all();
     poll_wake();
@@ -232,7 +238,11 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         }
         None
     });
-    uffd.state.lock().waiting -= 1;
+    {
+        let mut st = uffd.state.lock();
+        st.waiting -= 1;
+        st.msgs.retain(|m| m.0 != id);
+    }
     FaultAction::Handled
 }
 
@@ -311,7 +321,7 @@ impl Node for UserfaultFd {
             }
             let mut n = 0;
             while n < max_msgs {
-                let Some(m) = st.msgs.pop_front() else {
+                let Some((_, m)) = st.msgs.pop_front() else {
                     break;
                 };
                 buf[n * 32..(n + 1) * 32].copy_from_slice(&m);
@@ -550,6 +560,7 @@ pub fn sys_userfaultfd(flags: u32) -> KResult<u64> {
             waiting: 0,
             ranges: Vec::new(),
             msgs: VecDeque::new(),
+            next_msg: 0,
             wake_seq: 0,
             last_wake: (0, 0),
         }),
