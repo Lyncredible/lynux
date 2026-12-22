@@ -6344,6 +6344,179 @@ fn sysctl_pos(
     Ok(Some(cur))
 }
 
+/// Linux proc_get_long: one number at the start of `s` (strtoul base 0,
+/// with a '-' allowed), which a space, tab or newline must end. The value
+/// and whether it had a '-', and its length; None where Linux says EINVAL.
+fn sysctl_num(s: &[u8]) -> Option<(i128, bool, usize)> {
+    const TMPBUFLEN: usize = 22;
+    let t = &s[..s.len().min(TMPBUFLEN - 1)];
+    let neg = t.first() == Some(&b'-') && s.len() > 1;
+    let mut p = neg as usize;
+    if !t.get(p).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let hex = t[p] == b'0'
+        && matches!(t.get(p + 1), Some(b'x' | b'X'))
+        && t.get(p + 2).is_some_and(u8::is_ascii_hexdigit);
+    let base = if hex {
+        p += 2;
+        16
+    } else if t[p] == b'0' {
+        8
+    } else {
+        10
+    };
+    let mut v: u128 = 0;
+    while let Some(d) = t.get(p).and_then(|&c| (c as char).to_digit(base)) {
+        v = v * base as u128 + d as u128;
+        if v > u64::MAX as u128 {
+            return None;
+        }
+        p += 1;
+    }
+    // A number filling the buffer may go on past it.
+    if p == TMPBUFLEN - 1 {
+        return None;
+    }
+    if p < s.len() && !matches!(s[p], b' ' | b'\t' | b'\n') {
+        return None;
+    }
+    let v = v as i128;
+    Some((if neg { -v } else { v }, neg, p))
+}
+
+/// The values a GENERIC_SYSCTL number entry takes, as Linux 7.0's handlers
+/// check them: (lowest, highest, unsigned type). An unsigned entry
+/// (douintvec, doulongvec) refuses a '-' even on 0.
+fn sysctl_range(name: &str) -> (i128, i128, bool) {
+    const I: i128 = i32::MAX as i128;
+    const U: i128 = u32::MAX as i128;
+    const L: i128 = i64::MAX as i128;
+    const UL: i128 = u64::MAX as i128;
+    // LONG_MAX / HZ (1000), proc_dointvec_jiffies's INT_MAX / HZ.
+    const SECS: i128 = L / 1000;
+    const JIFFY_SECS: i128 = I / 1000;
+    match name {
+        "abi/vsyscall32"
+        | "debug/kprobes-optimization"
+        | "dev/tty/ldisc_autoload"
+        | "fs/dentry-negative"
+        | "fs/verity/require_signatures"
+        | "kernel/auto_msgmni"
+        | "kernel/bpf_stats_enabled"
+        | "kernel/core_sort_vma"
+        | "kernel/dmesg_restrict"
+        | "kernel/firmware_config/force_sysfs_fallback"
+        | "kernel/firmware_config/ignore_sysfs_fallback"
+        | "kernel/hardlockup_all_cpu_backtrace"
+        | "kernel/hardlockup_panic"
+        | "kernel/hung_task_all_cpu_backtrace"
+        | "kernel/nmi_watchdog"
+        | "kernel/oops_all_cpu_backtrace"
+        | "kernel/panic_on_rcu_stall"
+        | "kernel/panic_on_warn"
+        | "kernel/sched_autogroup_enabled"
+        | "kernel/sched_schedstats"
+        | "kernel/soft_watchdog"
+        | "kernel/softlockup_all_cpu_backtrace"
+        | "kernel/split_lock_mitigate"
+        | "kernel/task_delayacct"
+        | "kernel/timer_migration"
+        | "kernel/watchdog" => (0, 1, false),
+        // Can only be turned on.
+        "kernel/modules_disabled" | "kernel/kexec_load_disabled" => (1, 1, false),
+        "fs/suid_dumpable" | "kernel/io_uring_disabled" | "kernel/kptr_restrict" => (0, 2, false),
+        "kernel/numa_balancing" => (0, 4, false),
+        "kernel/watchdog_thresh" => (0, 60, false),
+        "kernel/printk_delay" => (0, 10000, false),
+        "kernel/sched_util_clamp_min"
+        | "kernel/sched_util_clamp_max"
+        | "kernel/sched_util_clamp_min_rt_default" => (0, 1024, false),
+        "fs/overflowgid" | "fs/overflowuid" | "kernel/overflowgid" | "kernel/overflowuid" => {
+            (0, 65535, false)
+        }
+        "kernel/core_file_note_size_limit" => (4 << 20, 16 << 20, false),
+        "kernel/sysctl_writes_strict" => (-1, 1, false),
+        "kernel/hung_task_warnings" => (-1, I, false),
+        "kernel/printk_ratelimit" => (-JIFFY_SECS, JIFFY_SECS, false),
+        "fs/mount-max"
+        | "kernel/max_rcu_stall_to_panic"
+        | "kernel/sched_cfs_bandwidth_slice_us"
+        | "kernel/sched_rt_period_us"
+        | "kernel/keys/maxbytes"
+        | "kernel/keys/maxkeys"
+        | "kernel/keys/root_maxbytes"
+        | "kernel/keys/root_maxkeys" => (1, I, false),
+        "dev/scsi/logging_level"
+        | "fs/inotify/max_queued_events"
+        | "fs/inotify/max_user_instances"
+        | "fs/inotify/max_user_watches"
+        | "fs/fanotify/max_queued_events"
+        | "fs/fanotify/max_user_groups"
+        | "fs/fanotify/max_user_marks"
+        | "fs/fanotify/watchdog_timeout"
+        | "kernel/core_pipe_limit"
+        | "kernel/hung_task_check_count"
+        | "kernel/hung_task_panic"
+        | "kernel/kexec_load_limit_panic"
+        | "kernel/kexec_load_limit_reboot"
+        | "kernel/softlockup_panic"
+        | "kernel/keys/gc_delay"
+        | "kernel/keys/persistent_keyring_expiry"
+        | "kernel/pty/max"
+        | "kernel/pty/reserve" => (0, I, false),
+        n if n.starts_with("user/max_") => (0, I, false),
+        "kernel/oops_limit" | "kernel/user_events_max" | "kernel/warn_limit" => (0, U, true),
+        "kernel/sched_deadline_period_max_us" => (100, U, true),
+        "kernel/sched_deadline_period_min_us" => (0, 4 << 20, true),
+        "fs/file-max" | "fs/epoll/max_user_watches" => (0, L, true),
+        "kernel/hung_task_check_interval_secs" | "kernel/hung_task_timeout_secs" => (0, SECS, true),
+        "fs/aio-max-nr" | "kernel/acpi_video_flags" | "kernel/panic_print" => (0, UL, true),
+        _ => (-I - 1, I, false),
+    }
+}
+
+/// Linux __do_proc_dointvec (and its uint and ulong kin) on a write: up
+/// to `n` numbers separated by whitespace, each within `range`. The
+/// numbers read before any bad one, which Linux stores (EINVAL if there
+/// are none), and the bytes taken: through the last number and the
+/// whitespace after it, or up to a bad number (past it if it was out of
+/// range).
+fn sysctl_nums(b: &[u8], n: usize, range: (i128, i128, bool)) -> KResult<(Vec<i128>, usize)> {
+    let space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    let (lo, hi, unsigned) = range;
+    let mut p = 0;
+    let mut out = Vec::new();
+    let mut bad = false;
+    while out.len() < n {
+        while p < b.len() && space(b[p]) {
+            p += 1;
+        }
+        if p == b.len() {
+            break;
+        }
+        let Some((v, neg, len)) = sysctl_num(&b[p..]) else {
+            bad = true;
+            break;
+        };
+        p += len;
+        if v < lo || v > hi || (neg && unsigned) {
+            bad = true;
+            break;
+        }
+        out.push(v);
+    }
+    if !bad {
+        while p < b.len() && space(b[p]) {
+            p += 1;
+        }
+    }
+    if out.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok((out, p))
+}
+
 /// Whether a /proc/sys default is a number entry's (numbers separated by
 /// spaces or tabs), which decides its write positions.
 fn numeric_default(d: &str) -> bool {
@@ -6357,6 +6530,10 @@ struct Sysctl {
     mode: u32,
     get: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
     put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
+    /// A writer that says how many bytes it took (Linux's number
+    /// handlers stop after their last value), in place of `put` at
+    /// position 0.
+    put_len: Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Send + Sync>>,
 }
 
 impl Node for Sysctl {
@@ -6370,6 +6547,13 @@ impl Node for Sysctl {
         Ok(copy_out(&(self.get)()?, off, buf))
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        // proc_sys_call_handler: an empty write does nothing.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let (Some(f), 0) = (&self.put_len, off) {
+            return f(buf);
+        }
         if let Some(b) = sysctl_pos(off, buf, self.string, &*self.get)? {
             (self.put)(&b)?;
         }
@@ -6436,6 +6620,7 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
             }
             Ok(())
         }),
+        put_len: None,
     })
 }
 
@@ -6722,36 +6907,57 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 pidns.set_last(v as u32);
                 return Ok(());
             }
-            // Linux's handlers for the entries that are not plain
-            // proc_dointvec: minmax 0..1, douintvec, dobool.
-            let t = match name {
-                "abi/vsyscall32" | "debug/kprobes-optimization" | "dev/tty/ldisc_autoload" => {
-                    if !matches!(t.parse::<i64>(), Ok(0 | 1)) {
-                        return Err(EINVAL);
-                    }
-                    t
-                }
-                "dev/scsi/logging_level" => {
-                    if t.parse::<u32>().is_err() {
-                        return Err(EINVAL);
-                    }
-                    t
-                }
-                "dev/tty/legacy_tiocsti" => {
-                    if t.parse::<i64>().map_err(|_| EINVAL)? != 0 {
-                        "1"
-                    } else {
-                        "0"
-                    }
-                }
-                _ => t,
-            };
             GENERIC_VALUES
                 .lock()
                 .insert(i, t.replace(char::is_whitespace, "\t"));
             Ok(())
         }),
+        put_len: generic_numbers(i),
     })
+}
+
+/// The writer of a GENERIC_SYSCTL entry Linux keeps as plain numbers:
+/// Linux's parse and range, and values not written left as they were
+/// (kernel/printk). None for text entries and those with handlers of
+/// their own.
+fn generic_numbers(i: usize) -> Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Send + Sync>> {
+    let (name, mode, def) = GENERIC_SYSCTL[i];
+    let own = matches!(
+        name,
+        "kernel/ns_last_pid"
+            | "kernel/cad_pid"
+            | "kernel/ftrace_dump_on_oops"
+            | "kernel/sched_rr_timeslice_ms"
+            | "kernel/sched_rt_runtime_us"
+            | "kernel/tainted"
+            | "kernel/tracepoint_printk"
+            | "kernel/usermodehelper/bset"
+            | "kernel/watchdog_cpumask"
+    );
+    if own || mode & 0o222 == 0 || def == "@empty" || !numeric_default(&sysctl_default(def)) {
+        return None;
+    }
+    Some(Box::new(move |b| {
+        let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
+            Some(v) => v.clone(),
+            None => sysctl_default(def),
+        }
+        .split_whitespace()
+        .map(|x| x.parse().unwrap_or(0))
+        .collect();
+        let (vals, used) = sysctl_nums(b, cur.len(), sysctl_range(name))?;
+        for (k, v) in vals.into_iter().enumerate() {
+            // proc_dobool: any number but 0 is true.
+            cur[k] = if name == "dev/tty/legacy_tiocsti" {
+                (v != 0) as i128
+            } else {
+                v
+            };
+        }
+        let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
+        GENERIC_VALUES.lock().insert(i, s.join("\t"));
+        Ok(used)
+    }))
 }
 
 /// The files and subdirectories GENERIC_SYSCTL puts in /proc/sys/`dir`.

@@ -311,6 +311,7 @@ fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
             store(&path, new);
             Ok(())
         }),
+        put_len: None,
     })
 }
 
