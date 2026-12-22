@@ -1484,6 +1484,33 @@ def register(test):
         'hostname 123: 4 [123], zz at 1: 3 [1zz], ab at 3 (the end): 3 [1zzab], cd at 9 (past it): 3 errno 0 [1zzab]',
         'TEST PASS ctlpwrite',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's (tools/linux-ref.sh with LYNUX_REF_NIC=1).
+    test("ipfwd", "init=/tests/ipfwd", [
+        'start: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'ip_forward=1: ip_forward 1 v4 all 1 default 1 lo 1 eth0 1 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 eth0=0: ip_forward 1 v4 all 1 default 1 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 all=0: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 default=1: ip_forward 0 v4 all 0 default 1 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 lo=1: ip_forward 0 v4 all 0 default 1 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 all=1: ip_forward 1 v4 all 1 default 1 lo 1 eth0 1 | v6 all 0 default 0 lo 0 eth0 0',
+        'ip_forward=0: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v6 all=1: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 1 default 1 lo 1 eth0 1',
+        'v6 eth0=0: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 1 default 1 lo 1 eth0 0',
+        'v6 default=0: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 1 default 0 lo 1 eth0 0',
+        'v6 all=0: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v6 default=1: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 1 lo 0 eth0 0',
+        'v4 on, eth0 and default off: ip_forward 1 v4 all 1 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'ip_forward=1 again: ip_forward 1 v4 all 1 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 all=1 again: ip_forward 1 v4 all 1 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 off, lo on: ip_forward 0 v4 all 0 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'ip_forward=0 again: ip_forward 0 v4 all 0 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v4 all=0 again: ip_forward 0 v4 all 0 default 0 lo 1 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'v6 on, eth0 and default off: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 1 default 0 lo 1 eth0 0',
+        'v6 all=1 again: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 1 default 1 lo 1 eth0 1',
+        'v6 off, lo on: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 1 eth0 0',
+        'v6 all=0 again: ip_forward 0 v4 all 0 default 0 lo 0 eth0 0 | v6 all 0 default 0 lo 0 eth0 0',
+        'TEST PASS ipfwd',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

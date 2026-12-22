@@ -44,8 +44,14 @@ with its mode and default.
   `/proc/PID/oom_score_adj` takes pwrite, ignoring the position;
   `uid_map`, `setgroups`, `timens_offsets` and `comm` take pread but not
   pwrite (ESPIPE) (test `ctlpwrite`, output as Linux 7.0's).
-- [ ] Most net values change nothing; ip_forward and conf/*/forwarding are
-  not tied together; RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
+- [x] ip_forward and conf/*/forwarding move together as Linux's: ipv4's
+  ip_forward and conf/all/forwarding are one value, and changing it sets
+  default and every interface (writing the same value again keeps their
+  overrides); ipv6's conf/all/forwarding sets all, default and every
+  interface on any write; default or one interface changes only itself
+  (test `ipfwd`, output as Linux 7.0's).
+- [ ] Most net values change nothing (forwarding included: Lynux does not
+  route); RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
   bpf_jit_limit, the hash sizes) are Linux's values on a 2 GB machine.
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
