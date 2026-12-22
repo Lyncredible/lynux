@@ -7498,7 +7498,11 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         // pass against the old pair.
         let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
         let uclamp = name == "kernel/sched_util_clamp_min" || name == "kernel/sched_util_clamp_max";
-        let _rt = (rt || uclamp).then(|| RT_LOCK.lock());
+        let paired = rt
+            || uclamp
+            || name.starts_with("kernel/sched_deadline_period_")
+            || name.starts_with("kernel/kexec_load_limit_");
+        let _rt = paired.then(|| RT_LOCK.lock());
         let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
             Some(v) => v.clone(),
             None => sysctl_default(def),
@@ -7506,13 +7510,35 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         .split_whitespace()
         .map(|x| x.parse().unwrap_or(0))
         .collect();
-        // The runtime goes up to the period (Linux's extra2).
-        let range = if name == "kernel/sched_rt_runtime_us" {
-            (-1, rt_value("kernel/sched_rt_period_us", 1_000_000), false)
-        } else {
-            sysctl_range(name)
+        // Bounds that are another entry's value (Linux's extra1/extra2):
+        // the RT runtime up to the period, the deadline period minimum up
+        // to the maximum and the maximum from the minimum.
+        let range = match name {
+            "kernel/sched_rt_runtime_us" => {
+                (-1, rt_value("kernel/sched_rt_period_us", 1_000_000), false)
+            }
+            "kernel/sched_deadline_period_min_us" => (
+                0,
+                rt_value("kernel/sched_deadline_period_max_us", 4 << 20),
+                true,
+            ),
+            "kernel/sched_deadline_period_max_us" => (
+                rt_value("kernel/sched_deadline_period_min_us", 100),
+                u32::MAX as i128,
+                true,
+            ),
+            _ => sysctl_range(name),
         };
         let (vals, used, bad) = sysctl_nums(b, cur.len(), range)?;
+        // Linux kexec_limit_handler: once set, a kexec load limit only
+        // goes down (-1, the default, is no limit).
+        if name.starts_with("kernel/kexec_load_limit_")
+            && let Some(&v) = vals.first()
+            && cur[0] != -1
+            && v >= cur[0]
+        {
+            return Err(EINVAL);
+        }
         if rt && let Some(&v) = vals.first() {
             let (period, runtime) = if name == "kernel/sched_rt_period_us" {
                 (v, rt_value("kernel/sched_rt_runtime_us", 950_000))
@@ -7547,8 +7573,9 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
     }))
 }
 
-/// Held over a write of an entry checked against another: the RT period
-/// and runtime, the util_clamp minimum and maximum.
+/// Held over a write of an entry checked against another value: the RT
+/// period and runtime, the util_clamp and deadline period minimum and
+/// maximum, the kexec load limits (against their own).
 static RT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
 /// A single-number GENERIC_SYSCTL entry's current value.
