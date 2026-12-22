@@ -602,18 +602,19 @@ impl Node for End {
         r
     }
     fn poll(&self) -> u16 {
+        // As Linux pipe_poll: readable and writable with their NORM bits.
         let s = self.pipe.st.lock();
         let mut m = 0;
         if self.write {
             if s.readers == 0 {
-                m |= POLLERR | POLLOUT;
+                m |= POLLERR | POLLOUT | POLLWRNORM;
             } else if !s.full() {
-                m |= POLLOUT;
+                m |= POLLOUT | POLLWRNORM;
             }
         }
         if self.read {
             if s.len > 0 {
-                m |= POLLIN;
+                m |= POLLIN | POLLRDNORM;
             }
             if s.writers == 0 {
                 m |= POLLHUP;

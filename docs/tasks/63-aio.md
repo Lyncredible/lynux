@@ -15,8 +15,12 @@
 - [x] `io_getevents(2)` (208) and `io_pgetevents(2)` (333): `min_nr`/`nr`
   validation, relative timeouts, temporary `sigmask` via `struct __aio_sigset`,
   blocking wakeup on pending polls and context destruction.
-- [ ] Async background signaling of `IOCB_FLAG_RESFD` for a deferred
-  `IOCB_CMD_POLL` without calling `io_getevents`.
+- [x] A deferred `IOCB_CMD_POLL` completes once its file is ready, without
+  `io_getevents`: the event reaches the ring and `IOCB_FLAG_RESFD`'s
+  eventfd is signalled (`aio::kick`, run on return to user mode and when
+  idle after any poll wakeup). Its result is the file's whole readiness,
+  as Linux's wakeup mask (pipes: POLLIN|POLLRDNORM, now set as
+  pipe_poll does). Test `aioresfd`, output as Linux 7.0's.
 
 Compare `tools/linux-ref.sh build/user/bin/aio build/rootfs-base.cpio`
 with `python3 tests/run.py -k aio`.
