@@ -1354,6 +1354,7 @@ def register(test):
         'connectable with fid: -1 errno 22 bytes 128 type 0',
         'connectable symlink: 0 errno 0 bytes 16 type 0x10002 ino 1 parent 1',
         'connectable, followed: 0 errno 0 bytes 16 type 0x10002 ino 0 parent 0',
+        "followed names target 1, target's dir 1",
         'tmpfs connectable: -1 errno 95 bytes 128 type 0',
         'tmpfs connectable dir: -1 errno 95 bytes 128 type 0',
         'proc connectable: -1 errno 95 bytes 128 type 0',
