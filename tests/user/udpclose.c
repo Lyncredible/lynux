@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <net/if.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -15,8 +16,12 @@ static int bound(const char *ip, int port, int flags) {
     int s = socket(AF_INET, SOCK_DGRAM | flags, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
     inet_pton(AF_INET, ip, &a.sin_addr);
-    if (bind(s, (void *)&a, sizeof a))
-        printf("bind %s: errno %d\n", ip, errno);
+    // Every bind must work: a failed alias bind would skip the cache
+    // flush the test exists for.
+    if (bind(s, (void *)&a, sizeof a)) {
+        printf("FAIL bind %s:%d: errno %d\n", ip, port, errno);
+        exit(1);
+    }
     return s;
 }
 
