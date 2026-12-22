@@ -6620,8 +6620,121 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
             }
             Ok(())
         }),
-        put_len: None,
+        put_len: vm_numbers(i),
     })
+}
+
+/// The values a vm number entry takes, as Linux 7.0's handlers check them
+/// (as sysctl_range).
+fn vm_range(name: &str) -> (i128, i128, bool) {
+    const I: i128 = i32::MAX as i128;
+    const UL: i128 = u64::MAX as i128;
+    const JIFFY_SECS: i128 = I / 1000;
+    match name {
+        "compact_unevictable_allowed"
+        | "defrag_mode"
+        | "enable_soft_offline"
+        | "memory_failure_early_kill"
+        | "memory_failure_recovery"
+        | "numa_stat"
+        | "unprivileged_userfaultfd" => (0, 1, false),
+        "compact_memory" => (1, 1, false),
+        "overcommit_memory" | "panic_on_oom" | "memfd_noexec" => (0, 2, false),
+        "drop_caches" => (1, 4, false),
+        "page-cluster" => (0, 31, false),
+        "compaction_proactiveness"
+        | "dirty_background_ratio"
+        | "dirty_ratio"
+        | "min_slab_ratio"
+        | "min_unmapped_ratio" => (0, 100, false),
+        "swappiness" => (0, 200, false),
+        "extfrag_threshold" => (0, 1000, false),
+        "watermark_scale_factor" => (1, 3000, false),
+        "mmap_rnd_bits" => (28, 32, false),
+        "mmap_rnd_compat_bits" => (8, 16, false),
+        "vfs_cache_pressure_denom" => (100, I, false),
+        "dirty_expire_centisecs"
+        | "dirtytime_expire_seconds"
+        | "legacy_va_layout"
+        | "lowmem_reserve_ratio"
+        | "max_map_count"
+        | "min_free_kbytes"
+        | "page_lock_unfairness"
+        | "percpu_pagelist_high_fraction"
+        | "vfs_cache_pressure"
+        | "watermark_boost_factor"
+        | "zone_reclaim_mode" => (0, I, false),
+        "laptop_mode" | "stat_interval" => (-JIFFY_SECS, JIFFY_SECS, false),
+        // Two pages at least (dirty_bytes_min).
+        "dirty_bytes" => (8192, UL, true),
+        "dirty_background_bytes" => (1, UL, true),
+        "admin_reserve_kbytes"
+        | "mmap_min_addr"
+        | "nr_hugepages"
+        | "nr_hugepages_mempolicy"
+        | "nr_overcommit_hugepages"
+        | "overcommit_kbytes"
+        | "user_reserve_kbytes" => (0, UL, true),
+        _ => (-I - 1, I, false),
+    }
+}
+
+/// The writer of a vm number entry: Linux's parse and range (sysctl_nums),
+/// and the entries Linux's handlers move along. A dirty limit is set in
+/// bytes or as a ratio, and setting one zeroes the other: dirty_bytes and
+/// dirty_ratio when the value changes, the background pair on any write.
+fn vm_numbers(i: usize) -> Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Send + Sync>> {
+    let (name, mode, def) = VM_SYSCTL[i];
+    let numeric =
+        numeric_default(def) || matches!(name, "memfd_noexec" | "drop_caches" | "compact_memory");
+    if mode & 0o222 == 0 || !numeric {
+        return None;
+    }
+    let idx = |n: &str| VM_SYSCTL.iter().position(|e| e.0 == n);
+    Some(Box::new(move |b| {
+        let cur_of = |m: &alloc::collections::BTreeMap<usize, String>| -> Vec<i128> {
+            let v = match name {
+                "memfd_noexec" => format!(
+                    "{}",
+                    crate::syscall::fs::MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed)
+                ),
+                "drop_caches" | "compact_memory" => "0".into(),
+                _ => m.get(&i).cloned().unwrap_or_else(|| def.to_string()),
+            };
+            v.split_whitespace()
+                .map(|x| x.parse().unwrap_or(0))
+                .collect()
+        };
+        let mut m = VM_VALUES.lock();
+        let mut cur = cur_of(&m);
+        let old = cur.clone();
+        let (vals, used) = sysctl_nums(b, cur.len(), vm_range(name))?;
+        for (k, v) in vals.into_iter().enumerate() {
+            cur[k] = v;
+        }
+        match name {
+            "memfd_noexec" => {
+                crate::syscall::fs::MEMFD_NOEXEC
+                    .store(cur[0] as u32, core::sync::atomic::Ordering::Relaxed);
+                return Ok(used);
+            }
+            "drop_caches" | "compact_memory" => return Ok(used),
+            _ => {}
+        }
+        let partner = match name {
+            "dirty_bytes" if cur != old => idx("dirty_ratio"),
+            "dirty_ratio" if cur != old => idx("dirty_bytes"),
+            "dirty_background_bytes" => idx("dirty_background_ratio"),
+            "dirty_background_ratio" => idx("dirty_background_bytes"),
+            _ => None,
+        };
+        if let Some(j) = partner {
+            m.insert(j, "0".into());
+        }
+        let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
+        m.insert(i, s.join("\t"));
+        Ok(used)
+    }))
 }
 
 /// /proc/sys entries kept as stored values, with Linux 7.0's paths, modes
