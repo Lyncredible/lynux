@@ -2827,6 +2827,18 @@ def register(test):
         'min_rt_default <- 1024: 4 errno 0, min 1024 max 1024 rt 1024',
         'TEST PASS sysuclamp',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's (checked against CPUID, so host-independent).
+    test("cpubugs", "init=/tests/cpubugs", [
+        'bugs line: 1',
+        "names known: 1, in Linux's order: 1",
+        'spectre_v2 with spectre_v2_user: 1',
+        'ibpb_no_ret agrees: 1',
+        'spectre_v1 agrees: 1',
+        'bhi agrees: 1',
+        'no vmscape in a guest: 1',
+        'gds only with avx: 1',
+        'TEST PASS cpubugs',
+    ], initrd="build/rootfs-base.cpio"),
     # Output as Linux 7.0's.
     test("syslimits", "init=/tests/syslimits", [
         'sched_deadline_period_min_us <- -1: -1 errno 22, 100 4194304',

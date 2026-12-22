@@ -2,6 +2,8 @@
 use super::*;
 use crate::sync::SpinLock;
 
+mod cpu_bugs;
+pub use cpu_bugs::init as init_cpu_bugs;
 mod net_sysctl;
 mod net_table;
 use crate::task::{self, Process};
@@ -3904,6 +3906,9 @@ fn cpu_words() -> [u32; 19] {
     if w[18] & (1 << 27) != 0 {
         set(&mut w, 7, 27);
     }
+    if cpu_bugs::ibrs_enhanced() {
+        set(&mut w, 7, 30);
+    }
     // Word 8 and vnmi, from the VMX capabilities.
     if let Some([misc, primary, secondary, _]) = vmx_words() {
         for (on, bit) in [
@@ -3985,6 +3990,12 @@ fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     let n = crate::smp::ncpus();
     let flags = cpu_flags();
+    let bugs = cpu_bugs::bugs();
+    let bugs = if bugs.is_empty() {
+        bugs
+    } else {
+        format!(" {bugs}")
+    };
     let vmx = vmx_flags()
         .map(|v| format!("vmx flags\t: {v}\n"))
         .unwrap_or_default();
@@ -4076,7 +4087,7 @@ fn cpuinfo() -> String {
             .apic_id
             .load(core::sync::atomic::Ordering::Relaxed);
         out += &format!(
-            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\n{vmx}bugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
+            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\n{vmx}bugs\t\t:{bugs}\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
             mhz * 2
         );
     }
