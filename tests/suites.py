@@ -673,6 +673,32 @@ def register(test):
         "write '+p                                      ': 4095 errno 0",
         'TEST PASS procddebug',
     ], initrd="build/rootfs-base.cpio")
+    test("udptos", "init=/tests/udptos", [
+        'v4 default: send 0 got 0',
+        'v4 IP_TOS 0x28: send 0 got 0x28',
+        'v4 IP_TOS 0xb9: send 0 got 0xb9',
+        'v4 cmsg IP_TOS 0x10 int: send 0 got 0x10',
+        'v4 cmsg IP_TOS 0x48 byte: send 0 got 0x48',
+        'v4 after cmsg: send 0 got 0xb9',
+        'v4 cmsg IP_TOS 256: send -22',
+        'v4 cmsg IP_TOS -1: send -22',
+        'v4 IP_TOS 0: send 0 got 0',
+        'v4 connected write: send 0 got 0x60',
+        'v6 default: send 0 got 0',
+        'v6 IPV6_TCLASS 0x48: send 0 got 0x48',
+        'v6 cmsg IPV6_TCLASS 0x2e: send 0 got 0x2e',
+        'v6 cmsg IPV6_TCLASS -1: send 0 got 0xff',
+        'v6 cmsg IPV6_TCLASS 256: send -22',
+        'v6 IPV6_TCLASS -1: send 0 got 0',
+        'v6 IPV6_TCLASS after -1: 0',
+        'v6 IPV6_TCLASS -2: -1 errno 22',
+        'v6 IPV6_TCLASS 256: -1 errno 22',
+        'v6 burst: 0 0x48 0 0x2e 0xb8 0',
+        'v4 burst: 0 0x48 0 0x2e 0xb8 0',
+        'mapped TCLASS only: send 0 got 0',
+        'mapped IP_TOS 0x88: send 0 got 0x88',
+        'TEST PASS udptos',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

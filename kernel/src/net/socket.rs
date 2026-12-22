@@ -167,7 +167,7 @@ pub struct Ancillary {
     pub fds: Vec<Arc<crate::fd::File>>,
     /// SCM_CREDENTIALS (pid, uid, gid), delivered when SO_PASSCRED is set.
     pub cred: Option<[u32; 3]>,
-    /// Other control messages received: (level, type, data).
+    /// Other control messages, received or to send: (level, type, data).
     pub extra: Vec<(i32, i32, Vec<u8>)>,
     /// When the data received arrived (CLOCK_REALTIME ns), if known.
     pub stamp: Option<u64>,
@@ -191,7 +191,7 @@ pub trait SocketOps: Send + Sync {
         nonblock: bool,
         anc: Ancillary,
     ) -> KResult<usize> {
-        if !anc.fds.is_empty() {
+        if !anc.fds.is_empty() || !anc.extra.is_empty() {
             return Err(EINVAL);
         }
         self.sendto(buf, flags, to, nonblock)
@@ -369,6 +369,8 @@ const IPV6_UNICAST_HOPS: i32 = 16;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
+const IPV6_TCLASS: i32 = 67;
+const IP_TOS: i32 = 1;
 const IPV6_RECVORIGDSTADDR: i32 = 74;
 const IP_RECVORIGDSTADDR: i32 = 20;
 const IP_MTU_DISCOVER: i32 = 10;
@@ -447,6 +449,7 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
                 | IPV6_RECVPKTINFO
                 | IPV6_RECVHOPLIMIT
                 | IPV6_RECVTCLASS
+                | IPV6_TCLASS
                 | IPV6_RECVORIGDSTADDR
         ),
         _ => false,
@@ -560,7 +563,9 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (0, IP_TTL) if !(1..=255).contains(&v) => return Err(EINVAL),
         (0, IP_MTU_DISCOVER) if !(0..=5).contains(&v) => return Err(EINVAL),
-        (0, 1) => v & 0xff,
+        (0, IP_TOS) => v & 0xff,
+        (IPPROTO_IPV6, IPV6_TCLASS) if v == -1 => 0,
+        (IPPROTO_IPV6, IPV6_TCLASS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (0, 11 | 15 | 19 | 24) => (v != 0) as i32,
         _ => v,
     };
@@ -997,7 +1002,14 @@ impl InetSocket {
     /// Send to an IPv4 multicast group: on the wire with IP_MULTICAST_TTL,
     /// and to this host's members (on lo always, elsewhere with
     /// IP_MULTICAST_LOOP).
-    fn mc_send(&self, buf: &[u8], group: Ipv4Addr, port: u16, nonblock: bool) -> KResult<usize> {
+    fn mc_send(
+        &self,
+        buf: &[u8],
+        group: Ipv4Addr,
+        port: u16,
+        nonblock: bool,
+        tos: u8,
+    ) -> KResult<usize> {
         let bound = self.st.lock().bound;
         let (dev, src) = self.mc_out(group, bound)?;
         let (ttl, mc_loop) = {
@@ -1019,7 +1031,7 @@ impl InetSocket {
                     let meta = udp::UdpMetadata {
                         endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
                         local_address: Some(IpAddress::Ipv4(src)),
-                        meta: Default::default(),
+                        meta: super::rxmeta::tos_meta(tos),
                     };
                     let r = u.send_slice(buf, meta);
                     Tune::of(&st, false).udp(u);
@@ -1031,14 +1043,157 @@ impl InetSocket {
                     }
                 }
                 if dev == 1 || mc_loop {
-                    // The looped copy carries IP_MULTICAST_TTL (TOS 0, as
-                    // what goes out: smoltcp sets none).
-                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, 0));
+                    // The looped copy carries IP_MULTICAST_TTL and the TOS.
+                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, tos));
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
             })
         })
+    }
+
+    /// A send (UDP, or TCP's) with control messages `extra`: IP_TOS for
+    /// an IPv4 destination, IPV6_TCLASS for an IPv6 one (Linux's
+    /// ip_cmsg_send and ip6_datagram_send_ctl; other levels are ignored).
+    fn send_with(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nonblock: bool,
+        extra: &[(i32, i32, Vec<u8>)],
+    ) -> KResult<usize> {
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        if self.stream {
+            return self.tcp_send(buf, flags, nonblock);
+        }
+        let dest = match to {
+            Some(a) => {
+                let (ip, port) = self.ip_of(a)?;
+                let ep = dest_ep(ip, port);
+                self.lo.take(&self.ns, ep.addr)?;
+                ep
+            }
+            None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
+        };
+        // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
+        let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
+        if buf.len() > if v6 { 65527 } else { 65507 } {
+            return Err(EMSGSIZE);
+        }
+        let tos = self.send_tos(v6, extra)?;
+        if let IpAddress::Ipv4(g) = dest.addr
+            && g.is_multicast()
+            && !self.v6
+        {
+            return self.mc_send(buf, g, dest.port, nonblock, tos);
+        }
+        if !self.ns.routable(dest.addr) {
+            return Err(ENETUNREACH);
+        }
+        if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
+            return Err(e);
+        }
+        wait(self.timeouts.send.deadline(), || {
+            let mut st = self.st.lock();
+            self.ns.with(|s| {
+                let h = match self.udp_handle(s, &mut st) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                let tune = Tune::of(&st, v6);
+                if let IpAddress::Ipv6(dst) = dest.addr
+                    && buf.len() + 48 > super::STACK_MTU
+                {
+                    use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
+                    if !s.iface.has_ip_addr(dest.addr) {
+                        return Some(Err(EMSGSIZE));
+                    }
+                    let src = match st.bound {
+                        Some(IpAddress::Ipv6(a)) => a,
+                        Some(_) => return Some(Err(EAFNOSUPPORT)),
+                        None => s.iface.get_source_address_ipv6(&dst),
+                    };
+                    let udp = UdpRepr {
+                        src_port: st.port,
+                        dst_port: dest.port,
+                    };
+                    let ip = Ipv6Repr {
+                        src_addr: src,
+                        dst_addr: dst,
+                        next_header: IpProtocol::Udp,
+                        payload_len: udp.header_len() + buf.len(),
+                        hop_limit: tune.hop.unwrap_or(64),
+                    };
+                    s.dev.loop_udp6(ip, udp, buf, tos);
+                    return Some(Ok(buf.len()));
+                }
+                let u = s.sockets.get_mut::<udp::Socket>(h);
+                // A dual-stack sender can alternate families on each send.
+                tune.udp(u);
+                let meta = udp::UdpMetadata {
+                    endpoint: dest,
+                    local_address: None,
+                    meta: super::rxmeta::tos_meta(tos),
+                };
+                match u.send_slice(buf, meta) {
+                    Ok(()) => {
+                        if let IpAddress::Ipv6(d) = dest.addr {
+                            s.dev.note_tclass6(d.octets(), dest.port, st.port, tos);
+                        }
+                        // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
+                        if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
+                            super::bump(&self.ns.stats.udp_out);
+                        }
+                        Some(Ok(buf.len()))
+                    }
+                    Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
+                    Err(udp::SendError::BufferFull) => None,
+                    Err(_) => Some(Err(ENETUNREACH)),
+                }
+            })
+        })
+    }
+
+    /// The TOS (traffic class) of a datagram: the socket's IP_TOS, or
+    /// IPV6_TCLASS for an IPv6 destination, unless a control message
+    /// gives one.
+    fn send_tos(&self, v6: bool, extra: &[(i32, i32, Vec<u8>)]) -> KResult<u8> {
+        let mut tos = {
+            let st = self.st.lock();
+            let (l, n) = if v6 {
+                (IPPROTO_IPV6, IPV6_TCLASS)
+            } else {
+                (0, IP_TOS)
+            };
+            st.opts.get(&(l, n)).copied().unwrap_or(0) as u8
+        };
+        for (level, ty, d) in extra {
+            let int = || match d.len() {
+                4 => Ok(i32::from_ne_bytes(d[..4].try_into().unwrap())),
+                _ => Err(EINVAL),
+            };
+            match (v6, *level, *ty) {
+                (false, 0, IP_TOS) => {
+                    let v = if d.len() == 1 { d[0] as i32 } else { int()? };
+                    if !(0..=255).contains(&v) {
+                        return Err(EINVAL);
+                    }
+                    tos = v as u8;
+                }
+                // -1 goes out as 0xff, as Linux 7.0 sends it.
+                (true, IPPROTO_IPV6, IPV6_TCLASS) => {
+                    let v = int()?;
+                    if !(-1..=255).contains(&v) {
+                        return Err(EINVAL);
+                    }
+                    tos = v as u8;
+                }
+                (false, 0, _) | (true, IPPROTO_IPV6, _) => return Err(EINVAL),
+                _ => {}
+            }
+        }
+        Ok(tos)
     }
 
     /// IPv4 multicast options of an AF_INET socket.
@@ -1740,87 +1895,21 @@ impl SocketOps for InetSocket {
         to: Option<SockAddr>,
         nonblock: bool,
     ) -> KResult<usize> {
-        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
-        if self.stream {
-            return self.tcp_send(buf, flags, nonblock);
+        self.send_with(buf, flags, to, nonblock, &[])
+    }
+
+    fn sendmsg(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nonblock: bool,
+        anc: Ancillary,
+    ) -> KResult<usize> {
+        if !anc.fds.is_empty() || self.stream && !anc.extra.is_empty() {
+            return Err(EINVAL);
         }
-        let dest = match to {
-            Some(a) => {
-                let (ip, port) = self.ip_of(a)?;
-                let ep = dest_ep(ip, port);
-                self.lo.take(&self.ns, ep.addr)?;
-                ep
-            }
-            None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
-        };
-        // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
-        let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
-        if buf.len() > if v6 { 65527 } else { 65507 } {
-            return Err(EMSGSIZE);
-        }
-        if let IpAddress::Ipv4(g) = dest.addr
-            && g.is_multicast()
-            && !self.v6
-        {
-            return self.mc_send(buf, g, dest.port, nonblock);
-        }
-        if !self.ns.routable(dest.addr) {
-            return Err(ENETUNREACH);
-        }
-        if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
-            return Err(e);
-        }
-        wait(self.timeouts.send.deadline(), || {
-            let mut st = self.st.lock();
-            self.ns.with(|s| {
-                let h = match self.udp_handle(s, &mut st) {
-                    Ok(h) => h,
-                    Err(e) => return Some(Err(e)),
-                };
-                let tune = Tune::of(&st, v6);
-                if let IpAddress::Ipv6(dst) = dest.addr
-                    && buf.len() + 48 > super::STACK_MTU
-                {
-                    use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
-                    if !s.iface.has_ip_addr(dest.addr) {
-                        return Some(Err(EMSGSIZE));
-                    }
-                    let src = match st.bound {
-                        Some(IpAddress::Ipv6(a)) => a,
-                        Some(_) => return Some(Err(EAFNOSUPPORT)),
-                        None => s.iface.get_source_address_ipv6(&dst),
-                    };
-                    let udp = UdpRepr {
-                        src_port: st.port,
-                        dst_port: dest.port,
-                    };
-                    let ip = Ipv6Repr {
-                        src_addr: src,
-                        dst_addr: dst,
-                        next_header: IpProtocol::Udp,
-                        payload_len: udp.header_len() + buf.len(),
-                        hop_limit: tune.hop.unwrap_or(64),
-                    };
-                    s.dev.loop_udp6(ip, udp, buf);
-                    return Some(Ok(buf.len()));
-                }
-                let u = s.sockets.get_mut::<udp::Socket>(h);
-                // A dual-stack sender can alternate families on each send.
-                tune.udp(u);
-                match u.send_slice(buf, dest) {
-                    Ok(()) => {
-                        // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
-                        if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
-                            super::bump(&self.ns.stats.udp_out);
-                        }
-                        Some(Ok(buf.len()))
-                    }
-                    Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
-                    Err(udp::SendError::BufferFull) => None,
-                    Err(_) => Some(Err(ENETUNREACH)),
-                }
-            })
-        })
+        self.send_with(buf, flags, to, nonblock, &anc.extra)
     }
 
     fn recvfrom(

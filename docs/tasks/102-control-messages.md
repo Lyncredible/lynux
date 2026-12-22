@@ -25,8 +25,13 @@
   `recvttl`, output as Linux 7.0's). IPv4 fragments get TTL 64 and TOS 0.
 - [x] IP_RECVORIGDSTADDR and IPV6_RECVORIGDSTADDR on UDP (test `origdst`,
   output as Linux 7.0's).
-- [ ] IP_TOS and IPV6_TCLASS on sent UDP datagrams: smoltcp 0.14 sends
-  TOS 0 (the receive side reports what arrives).
+- [x] IP_TOS and IPV6_TCLASS on sent UDP datagrams, as socket options and
+  control messages (an int, or a byte for IP_TOS; IPV6_TCLASS -1 sends
+  0xff); multicast too (test `udptos`, output as Linux 7.0's). smoltcp
+  emits TOS 0; the driver sets it from IPv4 packet metadata, and for IPv6
+  (no metadata) from a per-datagram note matched by addresses and ports.
+- [ ] Other control messages on send (IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT,
+  IPV6_PKTINFO...) fail with EINVAL.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
