@@ -815,6 +815,10 @@ def register(test):
         'to ::1 via lo from fd09::1: from fd09::1 on lo',
         'to ::1 via eth0 from ::1: send errno 22',
         'to fd09::1 via eth0 from fd09::1: from fd09::1 on eth0',
+        'unbound to 127.0.0.1 via eth0: 0',
+        '  then bound: yes',
+        'lo only, 239.1.2.3: send -101',
+        'lo only, 239.1.2.3 via lo: from 10.9.0.1 on lo',
         'TEST PASS pktinfoif',
     ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")

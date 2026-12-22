@@ -200,6 +200,27 @@ int main(void) {
     got(rx6, "to ::1 via eth0 from ::1", put(s6, &lo6, sizeof lo6, IPPROTO_IPV6, IPV6_PKTINFO, &q, sizeof q));
     pi6(&q, 2, "fd09::1");
     got(rx6, "to fd09::1 via eth0 from fd09::1", put(s6, &eth6, sizeof eth6, IPPROTO_IPV6, IPV6_PKTINFO, &q, sizeof q));
+    // Sent where it can't arrive: still a success, and it binds a port.
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    pi4(&p, 2, 0);
+    printf("unbound to 127.0.0.1 via eth0: %d\n", put(u, &lo4, sizeof lo4, IPPROTO_IP, IP_PKTINFO, &p, sizeof p));
+    struct sockaddr_in me;
+    socklen_t ml = sizeof me;
+    getsockname(u, (void *)&me, &ml);
+    printf("  then bound: %s\n", me.sin_port ? "yes" : "no");
+
+    // Only lo up, no route: multicast needs the interface given.
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "eth0");
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(c, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags &= ~IFF_UP;
+    ioctl(c, SIOCSIFFLAGS, &ifr);
+    usleep(100000);
+    int m2 = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("lo only, 239.1.2.3: send %d\n", put(m2, &grp, sizeof grp, 0, 0, 0, -1));
+    pi4(&p, 1, 0);
+    got(rx4, "lo only, 239.1.2.3 via lo", put(m2, &grp, sizeof grp, IPPROTO_IP, IP_PKTINFO, &p, sizeof p));
     printf("TEST PASS pktinfoif\n");
     return 0;
 }

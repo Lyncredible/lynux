@@ -502,7 +502,8 @@ impl NetNs {
 
     /// A source address on interface `index`, as Linux's inet_select_addr
     /// at link scope: its first IPv4 address that is not host-scoped
-    /// (127/8), else such an address of another up interface.
+    /// (127/8), else such an address of another interface (up or not),
+    /// else its first address.
     pub fn select_v4(&self, index: u32) -> Option<Ipv4Addr> {
         let links = self.links.lock();
         let usable = |l: &Link| {
@@ -512,7 +513,17 @@ impl NetNs {
             })
         };
         let own = links.iter().find(|l| l.index == index).and_then(usable);
-        own.or_else(|| links.iter().filter(|l| l.up).find_map(usable))
+        own.or_else(|| links.iter().find_map(usable)).or_else(|| {
+            links
+                .iter()
+                .find(|l| l.index == index)?
+                .addrs
+                .iter()
+                .find_map(|c| match c {
+                    IpCidr::Ipv4(c) => Some(c.address()),
+                    _ => None,
+                })
+        })
     }
 
     /// Whether non-local `ip` routes through interface `index`: on one of

@@ -1030,12 +1030,7 @@ impl InetSocket {
         let src = match bound {
             Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
             _ if !ifaddr.is_unspecified() => ifaddr,
-            // inet_select_addr: not 127/8 if another address will do.
-            _ => self
-                .ns
-                .select_v4(dev)
-                .or_else(|| self.ns.link_v4(dev))
-                .ok_or(ENETUNREACH)?,
+            _ => self.ns.select_v4(dev).ok_or(ENETUNREACH)?,
         };
         Ok((dev, src))
     }
@@ -1052,13 +1047,20 @@ impl InetSocket {
         ctl: &SendCtl,
     ) -> KResult<usize> {
         let bound = self.st.lock().bound;
-        let (mut dev, mut src) = self.mc_out(group, bound)?;
-        // IP_PKTINFO's interface over IP_MULTICAST_IF, its source picked
-        // there.
-        if ctl.oif != 0 && ctl.oif != dev {
-            dev = ctl.oif;
-            src = self.ns.select_v4(dev).ok_or(ENETUNREACH)?;
-        }
+        // IP_PKTINFO's interface over IP_MULTICAST_IF's (no default
+        // lookup needed); the source: spec_dst, the bound address,
+        // IP_MULTICAST_IF's address, else one picked on the interface.
+        let (dev, mut src) = if ctl.oif != 0 {
+            let ifaddr = self.mc.st.lock().ifaddr;
+            let src = match bound {
+                Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
+                _ if !ifaddr.is_unspecified() => ifaddr,
+                _ => self.ns.select_v4(ctl.oif).ok_or(ENETUNREACH)?,
+            };
+            (ctl.oif, src)
+        } else {
+            self.mc_out(group, bound)?
+        };
         if let Some(IpAddress::Ipv4(a)) = ctl.src {
             src = a;
         }
@@ -1149,7 +1151,12 @@ impl InetSocket {
             match self.oif_route(dest.addr, &mut ctl)? {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
-                OifRoute::Lost => return Ok(buf.len()),
+                OifRoute::Lost => {
+                    // Gone, but the send still autobinds the socket.
+                    let mut st = self.st.lock();
+                    self.ns.with(|s| self.udp_handle(s, &mut st))?;
+                    return Ok(buf.len());
+                }
             }
             if let Some(a) = ctl.src {
                 self.lo.take(&self.ns, a)?;
