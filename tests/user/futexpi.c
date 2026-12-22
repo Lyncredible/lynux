@@ -36,6 +36,16 @@ static void *dier(void *a) {
     settle();
     return 0;
 }
+// Takes the lock, says so in `held`, and keeps it until `release` is
+// set, however slow the machine.
+static int held, release;
+static void *holder(void *a) {
+    CHECK(F(a, FUTEX_LOCK_PI_PRIVATE, 0, 0, 0, 0) == 0);
+    __atomic_store_n(&held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&release, __ATOMIC_ACQUIRE))
+        usleep(1000);
+    return 0;
+}
 static volatile int rq_ok;
 static void *rqwaiter(void *a) {
     (void)a;
@@ -104,8 +114,11 @@ int main(void) {
 
     // Timeouts: LOCK_PI is absolute CLOCK_REALTIME, LOCK_PI2 monotonic.
     w[0] = 0;
-    CHECK(pthread_create(&d, 0, dier, w) == 0);
-    settle();
+    __atomic_store_n(&held, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&release, 0, __ATOMIC_RELAXED);
+    CHECK(pthread_create(&d, 0, holder, w) == 0);
+    while (!__atomic_load_n(&held, __ATOMIC_ACQUIRE))
+        usleep(1000);
     struct timespec past = {1, 0};
     ERR(F(w, FUTEX_LOCK_PI_PRIVATE, 0, &past, 0, 0), ETIMEDOUT);
     ERR(F(w, FUTEX_LOCK_PI2_PRIVATE, 0, &past, 0, 0), ETIMEDOUT);
@@ -115,6 +128,7 @@ int main(void) {
     soon.tv_nsec += 50000000;
     if (soon.tv_nsec >= 1000000000) { soon.tv_sec++; soon.tv_nsec -= 1000000000; }
     ERR(F(w, FUTEX_LOCK_PI2_PRIVATE, 0, &soon, 0, 0), ETIMEDOUT);
+    __atomic_store_n(&release, 1, __ATOMIC_RELEASE);
     CHECK(pthread_join(d, 0) == 0);
     puts("timeout ok");
 

@@ -599,6 +599,12 @@ def register(test):
         'TEST PASS procscsi',
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    test("futexpidie", "init=/tests/futexpidie", [
+        'PI owner exited during wait: r 0 errno 0 owner me 1 bits 0xc0000000',
+        'PI2 owner exited during wait: r 0 errno 0 owner me 1 bits 0xc0000000',
+        'TEST PASS futexpidie',
+    ], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
     test("procbus", "init=/tests/procbus", [
         '/proc/bus 555 nlink 4: pci/ input/',
         '/proc/bus/input 555 nlink 2: devices handlers',
