@@ -78,16 +78,30 @@ int main(void) {
     struct itimerval it = {{0, 0}, {0, 500000}}; setitimer(ITIMER_REAL, &it, 0);
     t = now(); r = close(c); int e = errno;
     printf("signal: close %d errno %d, %s\n", r, r ? e : 0, bucket(now() - t)); close(s);
-    // 5. Exit doesn't wait.
+    // 5. Exit doesn't wait: the child holds the last copy and exits only
+    // once the parent has closed its own (a pipe handshake).
     c = pair(&s); lg = (struct linger){1, 2}; setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
     fill(c);
-    t = now();
+    int go[2];
+    if (pipe(go)) { printf("pipe failed\n"); return 1; }
     pid_t p = fork();
-    if (p == 0) _exit(0);
-    close(c);  // parent's copy: not the last
+    if (p < 0) { printf("fork failed\n"); return 1; }
+    if (p == 0) {
+        char x;
+        close(go[1]);
+        _exit(read(go[0], &x, 1) == 1 ? 0 : 1);
+    }
+    close(go[0]);
+    t = now();
+    close(c);  // not the last: the child still has it
     printf("dup close: %s\n", bucket(now() - t));
-    waitpid(p, 0, 0);
-    printf("exit: %s\n", bucket(now() - t)); close(s);
+    int st = -1;
+    t = now();
+    int told = write(go[1], "g", 1) == 1;
+    waitpid(p, &st, 0);
+    printf("exit: %s, handshake %d\n", bucket(now() - t), told && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(go[1]);
+    close(s);
     // 6. Linger off: no wait.
     c = pair(&s); lg = (struct linger){0, 2}; setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
     fill(c); t = now(); close(c);

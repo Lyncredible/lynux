@@ -2894,7 +2894,7 @@ def register(test):
         'nonblocking: close 0, 0.8-1.6s',
         'signal: close 0 errno 0, 0.3-0.8s',
         'dup close: <0.3s',
-        'exit: <0.3s',
+        'exit: <0.3s, handshake 1',
         'off: <0.3s',
         'TEST PASS solinger',
     ], initrd="build/rootfs-base.cpio", timeout=60),
