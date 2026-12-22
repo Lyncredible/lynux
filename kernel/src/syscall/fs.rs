@@ -245,6 +245,12 @@ fn open_node_r(
     if kind == Kind::Dir && flags & O_ACCMODE != O_RDONLY {
         return Err(EISDIR);
     }
+    if flags & O_CREAT != 0
+        && !created
+        && let Some(d) = &r.parent
+    {
+        perm::may_create_in_sticky(&**d, &*r.node)?;
+    }
     // A file this call created is opened as requested regardless of its mode.
     if !created && flags & O_PATH == 0 {
         let mut mask = match flags & O_ACCMODE {

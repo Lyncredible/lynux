@@ -40,9 +40,11 @@ with its mode and default.
   not tied together; RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
   bpf_jit_limit, the hash sizes) are Linux's values on a 2 GB machine.
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
-- [ ] protected_fifos and protected_regular are kept but not enforced;
-  threads-max is not enforced on fork; most other stored values (panic,
-  sysrq, printk and so on) change nothing.
+- [x] protected_fifos and protected_regular: O_CREAT opens of existing
+  files in sticky directories, as may_create_in_sticky (test
+  `stickycreate`, output as Linux 7.0's).
+- [ ] threads-max is not enforced on fork; most other stored values
+  (panic, sysrq, printk and so on) change nothing.
 - [x] The default hostname is "(none)", as Linux's (it was "lynux").
 - [ ] kernel.ns_last_pid reads and sets the global pid counter; on Linux
   it belongs to the reader's pid namespace. Writing it needs
