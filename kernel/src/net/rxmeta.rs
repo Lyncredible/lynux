@@ -65,6 +65,7 @@ pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
 }
 
 const TOS_MARK: u32 = 1 << 31;
+const TTL_SET: u32 = 1 << 24;
 
 /// Packet metadata for packets sent with TOS `tos4` if IPv4, traffic
 /// class `tos6` if IPv6 (a dual-stack listener's SYN-ACK can be either):
@@ -72,21 +73,36 @@ const TOS_MARK: u32 = 1 << 31;
 /// (`TxToken::set_meta`; for IPv6, and TCP, through third_party/smoltcp's
 /// changes), which sets the one for the packet's family.
 pub fn tos_meta(tos4: u8, tos6: u8) -> smoltcp::phy::PacketMeta {
+    send_meta(tos4, tos6, None)
+}
+
+/// As `tos_meta`, and the TTL (hop limit) `ttl` if given: a datagram's
+/// own (IP_TTL / IPV6_HOPLIMIT control messages, or the socket's when
+/// it was sent), which smoltcp would take from the socket when it goes
+/// out (and can't be 0).
+pub fn send_meta(tos4: u8, tos6: u8, ttl: Option<u8>) -> smoltcp::phy::PacketMeta {
     let mut m = smoltcp::phy::PacketMeta::default();
-    if tos4 != 0 || tos6 != 0 {
+    if tos4 != 0 || tos6 != 0 || ttl.is_some() {
         m.id = TOS_MARK | (tos6 as u32) << 8 | tos4 as u32;
+        if let Some(t) = ttl {
+            m.id |= TTL_SET | (t as u32) << 16;
+        }
     }
     m
 }
 
-/// The (IPv4, IPv6) values `tos_meta` put in an outgoing packet's id.
-pub fn meta_tos(id: u32) -> Option<(u8, u8)> {
-    (id & TOS_MARK != 0).then_some((id as u8, (id >> 8) as u8))
+/// The IPv4 TOS, IPv6 class and TTL `send_meta` put in a packet's id.
+pub fn meta_fields(id: u32) -> Option<(u8, u8, Option<u8>)> {
+    (id & TOS_MARK != 0).then_some((
+        id as u8,
+        (id >> 8) as u8,
+        (id & TTL_SET != 0).then_some((id >> 16) as u8),
+    ))
 }
 
 /// Set the TOS (IPv4, with the header checksum) or traffic class (IPv6)
-/// of Ethernet frame `f`.
-pub fn set_tos(f: &mut [u8], tos: u8) {
+/// of Ethernet frame `f`, and its TTL / hop limit if `ttl` is given.
+pub fn set_fields(f: &mut [u8], tos: u8, ttl: Option<u8>) {
     const ETH: usize = 14;
     if f.len() < ETH + 20 {
         return;
@@ -98,6 +114,9 @@ pub fn set_tos(f: &mut [u8], tos: u8) {
                 return;
             }
             f[ETH + 1] = tos;
+            if let Some(t) = ttl {
+                f[ETH + 8] = t;
+            }
             f[ETH + 10..ETH + 12].fill(0);
             let mut sum = 0u32;
             for w in f[ETH..ETH + hl].chunks(2) {
@@ -111,6 +130,9 @@ pub fn set_tos(f: &mut [u8], tos: u8) {
         [0x86, 0xdd] if f.len() >= ETH + 40 && f[ETH] >> 4 == 6 => {
             f[ETH] = 0x60 | tos >> 4;
             f[ETH + 1] = (tos << 4) | (f[ETH + 1] & 0x0f);
+            if let Some(t) = ttl {
+                f[ETH + 7] = t;
+            }
         }
         _ => {}
     }

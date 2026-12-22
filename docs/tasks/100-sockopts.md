@@ -35,8 +35,8 @@ setsockopt accepted and forgot them.
   on lo with ::ffff:127.0.0.1: UDP default 64, SYN 21, SYN-ACK and
   accepted data 42 with a mapped bind.
 - [ ] A wildcard dual-stack listener still has one hop limit before
-  accept, including for SYN-ACK. Queued UDP datagrams share smoltcp's
-  socket hop limit if multiple sends precede dispatch.
+  accept, including for SYN-ACK. (Queued UDP datagrams keep their own
+  TTL: [102](102-control-messages.md).)
 - [x] UDP multicast uses IP_MULTICAST_TTL (default 1), not IP_TTL.
   See [103](103-multicast.md).
 - [x] IP_TOS / IPV6_TCLASS on TCP segments: ECN bits masked, an accepted

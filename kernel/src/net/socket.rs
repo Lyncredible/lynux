@@ -371,6 +371,9 @@ const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
 const IPV6_TCLASS: i32 = 67;
 const IP_TOS: i32 = 1;
+const IP_PKTINFO: i32 = 8;
+const IPV6_PKTINFO: i32 = 50;
+const IPV6_HOPLIMIT: i32 = 52;
 const IPV6_RECVORIGDSTADDR: i32 = 74;
 const IP_RECVORIGDSTADDR: i32 = 20;
 const IP_MTU_DISCOVER: i32 = 10;
@@ -441,6 +444,18 @@ impl Tune {
     fn udp(&self, u: &mut udp::Socket) {
         u.set_hop_limit(self.hop);
     }
+}
+
+/// What one datagram goes out with (`InetSocket::send_ctl`).
+struct SendCtl {
+    tos: u8,
+    /// The TTL / hop limit, 0 included (IPv6).
+    ttl: u8,
+    /// `ttl` came from an IP_TTL control message (multicast takes it over
+    /// IP_MULTICAST_TTL).
+    mc_ttl: bool,
+    /// The source address IP_PKTINFO / IPV6_PKTINFO chose.
+    src: Option<IpAddress>,
 }
 
 /// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
@@ -1018,13 +1033,18 @@ impl InetSocket {
         group: Ipv4Addr,
         port: u16,
         nonblock: bool,
-        tos: u8,
+        ctl: &SendCtl,
     ) -> KResult<usize> {
         let bound = self.st.lock().bound;
-        let (dev, src) = self.mc_out(group, bound)?;
+        let (dev, mut src) = self.mc_out(group, bound)?;
+        if let Some(IpAddress::Ipv4(a)) = ctl.src {
+            src = a;
+        }
+        let tos = ctl.tos;
+        // An IP_TTL control message counts for multicast too.
         let (ttl, mc_loop) = {
             let m = self.mc.st.lock();
-            (m.ttl, m.mc_loop)
+            (if ctl.mc_ttl { ctl.ttl } else { m.ttl }, m.mc_loop)
         };
         let ns_id = self.ns.id;
         wait(self.timeouts.send.deadline(), || {
@@ -1041,7 +1061,7 @@ impl InetSocket {
                     let meta = udp::UdpMetadata {
                         endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
                         local_address: Some(IpAddress::Ipv4(src)),
-                        meta: super::rxmeta::tos_meta(tos, tos),
+                        meta: super::rxmeta::send_meta(tos, tos, Some(ttl)),
                     };
                     let r = u.send_slice(buf, meta);
                     Tune::of(&st, false).udp(u);
@@ -1091,12 +1111,16 @@ impl InetSocket {
         if buf.len() > if v6 { 65527 } else { 65507 } {
             return Err(EMSGSIZE);
         }
-        let tos = self.send_tos(v6, extra)?;
+        let ctl = self.send_ctl(v6, extra)?;
+        if let Some(a) = ctl.src {
+            self.lo.take(&self.ns, a)?;
+        }
+        let tos = ctl.tos;
         if let IpAddress::Ipv4(g) = dest.addr
             && g.is_multicast()
             && !self.v6
         {
-            return self.mc_send(buf, g, dest.port, nonblock, tos);
+            return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
         if !self.ns.routable(dest.addr) {
             return Err(ENETUNREACH);
@@ -1119,7 +1143,7 @@ impl InetSocket {
                     if !s.iface.has_ip_addr(dest.addr) {
                         return Some(Err(EMSGSIZE));
                     }
-                    let src = match st.bound {
+                    let src = match ctl.src.or(st.bound) {
                         Some(IpAddress::Ipv6(a)) => a,
                         Some(_) => return Some(Err(EAFNOSUPPORT)),
                         None => s.iface.get_source_address_ipv6(&dst),
@@ -1133,7 +1157,7 @@ impl InetSocket {
                         dst_addr: dst,
                         next_header: IpProtocol::Udp,
                         payload_len: udp.header_len() + buf.len(),
-                        hop_limit: tune.hop.unwrap_or(64),
+                        hop_limit: ctl.ttl,
                     };
                     s.dev.loop_udp6(ip, udp, buf, tos);
                     return Some(Ok(buf.len()));
@@ -1143,8 +1167,8 @@ impl InetSocket {
                 tune.udp(u);
                 let meta = udp::UdpMetadata {
                     endpoint: dest,
-                    local_address: None,
-                    meta: super::rxmeta::tos_meta(tos, tos),
+                    local_address: ctl.src,
+                    meta: super::rxmeta::send_meta(tos, tos, Some(ctl.ttl)),
                 };
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
@@ -1162,19 +1186,31 @@ impl InetSocket {
         })
     }
 
-    /// The TOS (traffic class) of a datagram: the socket's IP_TOS, or
-    /// IPV6_TCLASS for an IPv6 destination, unless a control message
-    /// gives one.
-    fn send_tos(&self, v6: bool, extra: &[(i32, i32, Vec<u8>)]) -> KResult<u8> {
-        let mut tos = {
+    /// What a datagram goes out with: the socket's IP_TOS and IP_TTL (or
+    /// IPV6_TCLASS and IPV6_UNICAST_HOPS for an IPv6 destination), unless
+    /// a control message gives them, and a source address from
+    /// IP_PKTINFO / IPV6_PKTINFO. Checked as Linux's ip_cmsg_send and
+    /// ip6_datagram_send_ctl; the other family's are ignored.
+    fn send_ctl(&self, v6: bool, extra: &[(i32, i32, Vec<u8>)]) -> KResult<SendCtl> {
+        let mut ctl = {
             let st = self.st.lock();
-            let (l, n) = if v6 {
-                (IPPROTO_IPV6, IPV6_TCLASS)
-            } else {
-                (0, IP_TOS)
-            };
-            st.opts.get(&(l, n)).copied().unwrap_or(0) as u8
+            let get = |l, n| st.opts.get(&(l, n)).copied().unwrap_or(opt_default(l, n));
+            SendCtl {
+                tos: if v6 {
+                    get(IPPROTO_IPV6, IPV6_TCLASS)
+                } else {
+                    get(0, IP_TOS)
+                } as u8,
+                ttl: if v6 {
+                    get(IPPROTO_IPV6, IPV6_UNICAST_HOPS)
+                } else {
+                    get(0, IP_TTL)
+                } as u8,
+                mc_ttl: false,
+                src: None,
+            }
         };
+        let link = |idx: u32| idx == 0 || self.ns.links.lock().iter().any(|l| l.index == idx);
         for (level, ty, d) in extra {
             let int = || match d.len() {
                 4 => Ok(i32::from_ne_bytes(d[..4].try_into().unwrap())),
@@ -1186,7 +1222,32 @@ impl InetSocket {
                     if !(0..=255).contains(&v) {
                         return Err(EINVAL);
                     }
-                    tos = v as u8;
+                    ctl.tos = v as u8;
+                }
+                (false, 0, IP_TTL) => {
+                    let v = int()?;
+                    if !(1..=255).contains(&v) {
+                        return Err(EINVAL);
+                    }
+                    ctl.ttl = v as u8;
+                    ctl.mc_ttl = true;
+                }
+                // struct in_pktinfo: ifindex, spec_dst (the source), addr.
+                (false, 0, IP_PKTINFO) => {
+                    if d.len() != 12 {
+                        return Err(EINVAL);
+                    }
+                    let idx = u32::from_ne_bytes(d[..4].try_into().unwrap());
+                    if !link(idx) {
+                        return Err(ENODEV);
+                    }
+                    let a = Ipv4Addr::from(<[u8; 4]>::try_from(&d[4..8]).unwrap());
+                    if !a.is_unspecified() {
+                        if !self.ns.is_local(IpAddress::Ipv4(a)) {
+                            return Err(ENETUNREACH);
+                        }
+                        ctl.src = Some(IpAddress::Ipv4(a));
+                    }
                 }
                 // -1 goes out as 0xff, as Linux 7.0 sends it.
                 (true, IPPROTO_IPV6, IPV6_TCLASS) => {
@@ -1194,13 +1255,36 @@ impl InetSocket {
                     if !(-1..=255).contains(&v) {
                         return Err(EINVAL);
                     }
-                    tos = v as u8;
+                    ctl.tos = v as u8;
+                }
+                // -1: the socket's.
+                (true, IPPROTO_IPV6, IPV6_HOPLIMIT) => match int()? {
+                    -1 => {}
+                    v @ 0..=255 => ctl.ttl = v as u8,
+                    _ => return Err(EINVAL),
+                },
+                // struct in6_pktinfo: the source, ifindex.
+                (true, IPPROTO_IPV6, IPV6_PKTINFO) => {
+                    if d.len() != 20 {
+                        return Err(EINVAL);
+                    }
+                    let idx = u32::from_ne_bytes(d[16..20].try_into().unwrap());
+                    if !link(idx) {
+                        return Err(ENODEV);
+                    }
+                    let a = Ipv6Addr::from(<[u8; 16]>::try_from(&d[..16]).unwrap());
+                    if !a.is_unspecified() {
+                        if !self.ns.is_local(IpAddress::Ipv6(a)) {
+                            return Err(EINVAL);
+                        }
+                        ctl.src = Some(IpAddress::Ipv6(a));
+                    }
                 }
                 (false, 0, _) | (true, IPPROTO_IPV6, _) => return Err(EINVAL),
                 _ => {}
             }
         }
-        Ok(tos)
+        Ok(ctl)
     }
 
     /// IPv4 multicast options of an AF_INET socket.

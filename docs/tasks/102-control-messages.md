@@ -37,8 +37,14 @@
   addresses are announced again after any change (test `udpclose`).
 - [ ] A UDP socket closed while its datagrams wait on ARP for a remote
   host drops them (Linux sends them when the neighbor resolves).
-- [ ] Other control messages on send (IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT,
-  IPV6_PKTINFO...) fail with EINVAL.
+- [x] IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT and IPV6_PKTINFO on UDP sends:
+  per-datagram TTL / hop limit (0 included; IP_TTL also overrides
+  IP_MULTICAST_TTL), source address from spec_dst / ipi6_addr, Linux's
+  errors (test `udpsendctl`, output as Linux 7.0's). The driver sets the
+  TTL from the datagram's packet metadata, so queued datagrams keep their
+  own.
+- [ ] Other send control messages (IP_RETOPTS, IPV6_RTHDR, IPV6_DSTOPTS,
+  IPV6_NEXTHOP...) fail with EINVAL.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
