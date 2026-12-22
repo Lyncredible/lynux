@@ -1206,19 +1206,22 @@ fn null_seg_clears_base() -> bool {
     tmp == 0
 }
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// The bits once computed; bit 63 (no bug's) holds IBRS_ENHANCED.
+/// The result, set once at boot (bit 63, no bug's, holds IBRS_ENHANCED).
 static BUGS: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU8 = AtomicU8::new(0);
+
+/// Decide the bugs on the boot CPU, after its setup (the IDT, for
+/// rdmsr_safe; XCR0) and before any user task, as Linux does in
+/// early_identify_cpu: the null-selector probe then sees only the
+/// kernel's own fs.
+pub fn init() {
+    let (b, e) = compute();
+    BUGS.store(b | (e as u64) << 63, Ordering::Release);
+}
 
 fn get() -> (u64, bool) {
-    if DONE.load(Ordering::Acquire) == 0 {
-        let (b, e) = compute();
-        BUGS.store(b | (e as u64) << 63, Ordering::Relaxed);
-        DONE.store(1, Ordering::Release);
-    }
-    let v = BUGS.load(Ordering::Relaxed);
+    let v = BUGS.load(Ordering::Acquire);
     (v & !(1 << 63), v >> 63 != 0)
 }
 
