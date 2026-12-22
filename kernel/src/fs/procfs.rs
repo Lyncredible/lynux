@@ -6776,17 +6776,22 @@ fn sys_dir() -> Arc<dyn Node> {
                             }),
                             get: Box::new(|n| {
                                 let i = SYSCTLS.iter().position(|(x, _)| *x == n).ok_or(ENOENT)?;
-                                // proc_dointvec(_minmax), per IPC namespace.
+                                // proc_dointvec(_minmax), bound to the
+                                // looker's IPC namespace: an open file keeps
+                                // it across unshare (Linux's per-namespace
+                                // ctl_table data).
+                                let fs = crate::mqueue::current_fs();
+                                let fs2 = fs.clone();
                                 Ok(Arc::new(CtlFile {
                                     ino: 171 + i as u64,
                                     mode: 0o644,
                                     owner: Box::new(|| (0, 0)),
                                     get: Box::new(move || {
-                                        Ok(format!("{}\n", crate::mqueue::sysctl_get(i))
+                                        Ok(format!("{}\n", crate::mqueue::sysctl_get(&fs, i))
                                             .into_bytes())
                                     }),
                                     put: Box::new(move |_, b| {
-                                        crate::mqueue::sysctl_set(i, dointvec(b)?)?;
+                                        crate::mqueue::sysctl_set(&fs2, i, dointvec(b)?)?;
                                         Ok(b.len())
                                     }),
                                 }) as Arc<dyn Node>)

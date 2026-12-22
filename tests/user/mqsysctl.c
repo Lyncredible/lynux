@@ -152,6 +152,24 @@ int main(void) {
     }
     waitpid(c, 0, 0);
     all("this namespace");
+    // An fd opened before unshare(CLONE_NEWIPC) stays with the namespace
+    // it was opened in; a fresh open sees the new one.
+    c = fork();
+    if (c == 0) {
+        int fd = open("/proc/sys/fs/mqueue/msg_max", O_RDWR);
+        unshare(CLONE_NEWIPC);
+        char b[32] = {0};
+        pread(fd, b, sizeof b - 1, 0);
+        b[strcspn(b, "\n")] = 0;
+        printf("old fd after unshare: %s, fresh open: %ld\n", b, get("msg_max"));
+        lseek(fd, 0, SEEK_SET);
+        ssize_t wr = write(fd, "6\n", 2);
+        printf("write through old fd: %zd errno %d\n", wr, wr < 0 ? errno : 0);
+        printf("new namespace after it: %ld\n", get("msg_max"));
+        _exit(0);
+    }
+    waitpid(c, 0, 0);
+    printf("this namespace after the old fd's write: %ld\n", get("msg_max"));
     w("msg_max", "10\n");
     w("msgsize_max", "8192\n");
     w("queues_max", "256\n");

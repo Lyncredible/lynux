@@ -57,15 +57,20 @@ impl Fs {
     }
 }
 
-/// The current IPC namespace's sysctl `i` (SYSCTLS order).
-pub fn sysctl_get(i: usize) -> i64 {
-    ns_fs().ctl.lock()[i]
+/// The current IPC namespace's queues and settings, for a
+/// /proc/sys/fs/mqueue entry to bind to when it is looked up.
+pub fn current_fs() -> Arc<Fs> {
+    ns_fs()
 }
 
-/// Set the current IPC namespace's sysctl `i`, in Linux's ranges
-/// (mq_sysctl.c): counts 1..=HARD_MSGMAX, sizes 128..=HARD_MSGSIZEMAX,
-/// queues_max any int.
-pub fn sysctl_set(i: usize, v: i32) -> KResult<()> {
+/// `fs`'s sysctl `i` (SYSCTLS order).
+pub fn sysctl_get(fs: &Fs, i: usize) -> i64 {
+    fs.ctl.lock()[i]
+}
+
+/// Set `fs`'s sysctl `i`, in Linux's ranges (mq_sysctl.c): counts
+/// 1..=HARD_MSGMAX, sizes 128..=HARD_MSGSIZEMAX, queues_max any int.
+pub fn sysctl_set(fs: &Fs, i: usize, v: i32) -> KResult<()> {
     let v = v as i64;
     let ok = match i {
         0 | 3 => (1..=HARD_MSGMAX).contains(&v),
@@ -75,7 +80,7 @@ pub fn sysctl_set(i: usize, v: i32) -> KResult<()> {
     if !ok {
         return Err(EINVAL);
     }
-    ns_fs().ctl.lock()[i] = v;
+    fs.ctl.lock()[i] = v;
     Ok(())
 }
 
