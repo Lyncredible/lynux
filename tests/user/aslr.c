@@ -28,7 +28,12 @@ static struct s sample(int pers) {
     }
     close(p[1]);
     struct s r = {0};
-    read(p[0], &r, sizeof r);
+    size_t got = 0;
+    ssize_t n;
+    while (got < sizeof r && (n = read(p[0], (char *)&r + got, sizeof r - got)) > 0)
+        got += n;
+    if (got != sizeof r)
+        printf("sample: read %zu of %zu bytes\n", got, sizeof r);
     close(p[0]);
     wait(0);
     return r;
@@ -52,7 +57,12 @@ static void run(const char *what, int pers) {
         ok_stack &= v[i].stack < TOP && v[i].stack > TOP - (16UL << 30) - (1 << 20);
         ok_mmap &= v[i].mmap < v[i].stack - (128UL << 20) && v[i].mmap > TOP - (1UL << 44) - (32UL << 30);
         unsigned long off = v[i].brk - (unsigned long)&end;
-        ok_brk &= off < (1UL << 30) + 0x3000;
+        // Diagnostics only: printed when a sample is out of range.
+        int in = off < (1UL << 30) + 0x3000;
+        if (!in)
+            printf("%s: brk out of range: stack %lx mmap %lx brk %lx end %lx\n", what, v[i].stack,
+                   v[i].mmap, v[i].brk, (unsigned long)&end);
+        ok_brk &= in;
         big_brk |= off > (32UL << 20);
     }
     printf("%s: vary stack %d mmap %d brk %d vdso %d at_random %d; ranges stack %d mmap %d brk %d; brk beyond 32M %d\n",
