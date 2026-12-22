@@ -18,7 +18,17 @@ machine, time or pids are left out).
 - [x] cpuinfo: every key, from CPUID (vendor, family, model, stepping,
   model name, cache size from leaf 4, cpuid level, clflush size, address
   sizes, power flags) and the microcode revision (MSR 0x8B).
-- [ ] cpuinfo `vmx flags` (VMX capability MSRs) and the `bugs` list (empty).
+- [x] cpuinfo flags as Linux 7.0's: its feature words and names in its
+  order, the synthetic words (arch_perfmon, rep_good, nopl, xtopology,
+  cpuid, tsc_known_freq, cpuid_fault, ssbd/ibrs/ibpb/stibp, the VMX-derived
+  tpr_shadow/flexpriority/ept/vpid/ept_ad and vnmi), and `vmx flags` from
+  the VMX capability MSRs (test `cpuflags`; the whole line matched on the
+  reference host but for pti). Usable features only: fsgsbase with
+  CR4.FSGSBASE on (as Linux, with AT_HWCAP2's HWCAP2_FSGSBASE and bases
+  saved from the CPU on switches, test `fsgsbase`), mpx with its XSAVE
+  state.
+- [ ] cpuinfo: no `pti` (Lynux does not isolate page tables), and the
+  `bugs` list is empty.
 - [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
   hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,

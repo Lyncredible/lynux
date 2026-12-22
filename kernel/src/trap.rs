@@ -103,6 +103,12 @@ fn exception(tf: &mut TrapFrame) {
         crate::task::ptrace::debug_kernel(tf);
         return;
     }
+    if tf.vector == 13 && !tf.from_user() {
+        if let Some(rip) = crate::arch::msr::rdmsr_fixup(tf.rip) {
+            tf.rip = rip;
+            return;
+        }
+    }
     let cr2 = read_cr2();
     if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
         return;

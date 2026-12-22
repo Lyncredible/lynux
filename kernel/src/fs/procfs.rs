@@ -3450,90 +3450,507 @@ fn vmstat() -> String {
     out
 }
 
-/// /proc/cpuinfo flags from CPUID: (leaf, subleaf, register (0-3 =
-/// eax..edx), bit, name). Vector extensions need their XSAVE state enabled.
-const CPU_FLAGS: &[(u32, u32, u8, u8, &str)] = &[
-    (1, 0, 3, 0, "fpu"),
-    (1, 0, 3, 1, "vme"),
-    (1, 0, 3, 2, "de"),
-    (1, 0, 3, 3, "pse"),
-    (1, 0, 3, 4, "tsc"),
-    (1, 0, 3, 5, "msr"),
-    (1, 0, 3, 6, "pae"),
-    (1, 0, 3, 7, "mce"),
-    (1, 0, 3, 8, "cx8"),
-    (1, 0, 3, 9, "apic"),
-    (1, 0, 3, 11, "sep"),
-    (1, 0, 3, 12, "mtrr"),
-    (1, 0, 3, 13, "pge"),
-    (1, 0, 3, 14, "mca"),
-    (1, 0, 3, 15, "cmov"),
-    (1, 0, 3, 16, "pat"),
-    (1, 0, 3, 17, "pse36"),
-    (1, 0, 3, 19, "clflush"),
-    (1, 0, 3, 23, "mmx"),
-    (1, 0, 3, 24, "fxsr"),
-    (1, 0, 3, 25, "sse"),
-    (1, 0, 3, 26, "sse2"),
-    (0x8000_0001, 0, 3, 11, "syscall"),
-    (0x8000_0001, 0, 3, 20, "nx"),
-    (0x8000_0001, 0, 3, 26, "pdpe1gb"),
-    (0x8000_0001, 0, 3, 27, "rdtscp"),
-    (0x8000_0001, 0, 3, 29, "lm"),
-    (1, 0, 2, 0, "pni"),
-    (1, 0, 2, 1, "pclmulqdq"),
-    (1, 0, 2, 9, "ssse3"),
-    (1, 0, 2, 12, "fma"),
-    (1, 0, 2, 13, "cx16"),
-    (1, 0, 2, 19, "sse4_1"),
-    (1, 0, 2, 20, "sse4_2"),
-    (1, 0, 2, 22, "movbe"),
-    (1, 0, 2, 23, "popcnt"),
-    (1, 0, 2, 25, "aes"),
-    (1, 0, 2, 26, "xsave"),
-    (1, 0, 2, 28, "avx"),
-    (1, 0, 2, 29, "f16c"),
-    (1, 0, 2, 30, "rdrand"),
-    (1, 0, 2, 31, "hypervisor"),
-    (0x8000_0001, 0, 2, 0, "lahf_lm"),
-    (0x8000_0001, 0, 2, 5, "abm"),
-    (7, 0, 1, 3, "bmi1"),
-    (7, 0, 1, 5, "avx2"),
-    (7, 0, 1, 8, "bmi2"),
-    (7, 0, 1, 9, "erms"),
-    (7, 0, 1, 16, "avx512f"),
-    (7, 0, 1, 17, "avx512dq"),
-    (7, 0, 1, 18, "rdseed"),
-    (7, 0, 1, 19, "adx"),
-    (7, 0, 1, 28, "avx512cd"),
-    (7, 0, 1, 29, "sha_ni"),
-    (7, 0, 1, 30, "avx512bw"),
-    (7, 0, 1, 31, "avx512vl"),
-    (0xd, 1, 0, 0, "xsaveopt"),
-    (0xd, 1, 0, 1, "xsavec"),
+/// Linux 7.0's /proc/cpuinfo flag names (cpufeatures.h): (word, bit,
+/// name), in its order. The words are cpu_words(); hidden flags have no
+/// row.
+const CPU_FLAGS: &[(usize, u8, &str)] = &[
+    (0, 0, "fpu"),
+    (0, 1, "vme"),
+    (0, 2, "de"),
+    (0, 3, "pse"),
+    (0, 4, "tsc"),
+    (0, 5, "msr"),
+    (0, 6, "pae"),
+    (0, 7, "mce"),
+    (0, 8, "cx8"),
+    (0, 9, "apic"),
+    (0, 11, "sep"),
+    (0, 12, "mtrr"),
+    (0, 13, "pge"),
+    (0, 14, "mca"),
+    (0, 15, "cmov"),
+    (0, 16, "pat"),
+    (0, 17, "pse36"),
+    (0, 18, "pn"),
+    (0, 19, "clflush"),
+    (0, 21, "dts"),
+    (0, 22, "acpi"),
+    (0, 23, "mmx"),
+    (0, 24, "fxsr"),
+    (0, 25, "sse"),
+    (0, 26, "sse2"),
+    (0, 27, "ss"),
+    (0, 28, "ht"),
+    (0, 29, "tm"),
+    (0, 30, "ia64"),
+    (0, 31, "pbe"),
+    (1, 11, "syscall"),
+    (1, 19, "mp"),
+    (1, 20, "nx"),
+    (1, 22, "mmxext"),
+    (1, 25, "fxsr_opt"),
+    (1, 26, "pdpe1gb"),
+    (1, 27, "rdtscp"),
+    (1, 29, "lm"),
+    (1, 30, "3dnowext"),
+    (1, 31, "3dnow"),
+    (3, 0, "cxmmx"),
+    (3, 1, "k6_mtrr"),
+    (3, 2, "cyrix_arr"),
+    (3, 3, "centaur_mcr"),
+    (3, 4, "k8"),
+    (3, 5, "zen5"),
+    (3, 6, "zen6"),
+    (3, 8, "constant_tsc"),
+    (3, 9, "up"),
+    (3, 10, "art"),
+    (3, 11, "arch_perfmon"),
+    (3, 12, "pebs"),
+    (3, 13, "bts"),
+    (3, 16, "rep_good"),
+    (3, 17, "amd_lbr_v2"),
+    (3, 19, "acc_power"),
+    (3, 20, "nopl"),
+    (3, 22, "xtopology"),
+    (3, 23, "tsc_reliable"),
+    (3, 24, "nonstop_tsc"),
+    (3, 25, "cpuid"),
+    (3, 26, "extd_apicid"),
+    (3, 27, "amd_dcm"),
+    (3, 28, "aperfmperf"),
+    (3, 29, "rapl"),
+    (3, 30, "nonstop_tsc_s3"),
+    (3, 31, "tsc_known_freq"),
+    (4, 0, "pni"),
+    (4, 1, "pclmulqdq"),
+    (4, 2, "dtes64"),
+    (4, 3, "monitor"),
+    (4, 4, "ds_cpl"),
+    (4, 5, "vmx"),
+    (4, 6, "smx"),
+    (4, 7, "est"),
+    (4, 8, "tm2"),
+    (4, 9, "ssse3"),
+    (4, 10, "cid"),
+    (4, 11, "sdbg"),
+    (4, 12, "fma"),
+    (4, 13, "cx16"),
+    (4, 14, "xtpr"),
+    (4, 15, "pdcm"),
+    (4, 17, "pcid"),
+    (4, 18, "dca"),
+    (4, 19, "sse4_1"),
+    (4, 20, "sse4_2"),
+    (4, 21, "x2apic"),
+    (4, 22, "movbe"),
+    (4, 23, "popcnt"),
+    (4, 24, "tsc_deadline_timer"),
+    (4, 25, "aes"),
+    (4, 26, "xsave"),
+    (4, 28, "avx"),
+    (4, 29, "f16c"),
+    (4, 30, "rdrand"),
+    (4, 31, "hypervisor"),
+    (6, 0, "lahf_lm"),
+    (6, 1, "cmp_legacy"),
+    (6, 2, "svm"),
+    (6, 3, "extapic"),
+    (6, 4, "cr8_legacy"),
+    (6, 5, "abm"),
+    (6, 6, "sse4a"),
+    (6, 7, "misalignsse"),
+    (6, 8, "3dnowprefetch"),
+    (6, 9, "osvw"),
+    (6, 10, "ibs"),
+    (6, 11, "xop"),
+    (6, 12, "skinit"),
+    (6, 13, "wdt"),
+    (6, 15, "lwp"),
+    (6, 16, "fma4"),
+    (6, 17, "tce"),
+    (6, 19, "nodeid_msr"),
+    (6, 21, "tbm"),
+    (6, 22, "topoext"),
+    (6, 23, "perfctr_core"),
+    (6, 24, "perfctr_nb"),
+    (6, 26, "bpext"),
+    (6, 27, "ptsc"),
+    (6, 28, "perfctr_llc"),
+    (6, 29, "mwaitx"),
+    (7, 0, "ring3mwait"),
+    (7, 1, "cpuid_fault"),
+    (7, 2, "cpb"),
+    (7, 3, "epb"),
+    (7, 4, "cat_l3"),
+    (7, 5, "cat_l2"),
+    (7, 6, "cdp_l3"),
+    (7, 8, "hw_pstate"),
+    (7, 9, "proc_feedback"),
+    (7, 11, "pti"),
+    (7, 14, "intel_ppin"),
+    (7, 15, "cdp_l2"),
+    (7, 17, "ssbd"),
+    (7, 18, "mba"),
+    (7, 20, "perfmon_v2"),
+    (7, 25, "ibrs"),
+    (7, 26, "ibpb"),
+    (7, 27, "stibp"),
+    (7, 28, "zen"),
+    (7, 30, "ibrs_enhanced"),
+    (8, 0, "tpr_shadow"),
+    (8, 1, "flexpriority"),
+    (8, 2, "ept"),
+    (8, 3, "vpid"),
+    (8, 15, "vmmcall"),
+    (8, 17, "ept_ad"),
+    (8, 22, "tdx_guest"),
+    (9, 0, "fsgsbase"),
+    (9, 1, "tsc_adjust"),
+    (9, 2, "sgx"),
+    (9, 3, "bmi1"),
+    (9, 4, "hle"),
+    (9, 5, "avx2"),
+    (9, 7, "smep"),
+    (9, 8, "bmi2"),
+    (9, 9, "erms"),
+    (9, 10, "invpcid"),
+    (9, 11, "rtm"),
+    (9, 12, "cqm"),
+    (9, 14, "mpx"),
+    (9, 15, "rdt_a"),
+    (9, 16, "avx512f"),
+    (9, 17, "avx512dq"),
+    (9, 18, "rdseed"),
+    (9, 19, "adx"),
+    (9, 20, "smap"),
+    (9, 21, "avx512ifma"),
+    (9, 23, "clflushopt"),
+    (9, 24, "clwb"),
+    (9, 25, "intel_pt"),
+    (9, 26, "avx512pf"),
+    (9, 27, "avx512er"),
+    (9, 28, "avx512cd"),
+    (9, 29, "sha_ni"),
+    (9, 30, "avx512bw"),
+    (9, 31, "avx512vl"),
+    (10, 0, "xsaveopt"),
+    (10, 1, "xsavec"),
+    (10, 2, "xgetbv1"),
+    (10, 3, "xsaves"),
+    (10, 4, "xfd"),
+    (12, 4, "avx_vnni"),
+    (12, 5, "avx512_bf16"),
+    (12, 7, "cmpccxadd"),
+    (12, 8, "arch_perfmon_ext"),
+    (12, 10, "fzrm"),
+    (12, 11, "fsrs"),
+    (12, 12, "fsrc"),
+    (12, 18, "lkgs"),
+    (12, 21, "amx_fp16"),
+    (12, 23, "avx_ifma"),
+    (12, 26, "lam"),
+    (13, 0, "clzero"),
+    (13, 1, "irperf"),
+    (13, 2, "xsaveerptr"),
+    (13, 4, "rdpru"),
+    (13, 9, "wbnoinvd"),
+    (13, 12, "amd_ibpb"),
+    (13, 14, "amd_ibrs"),
+    (13, 15, "amd_stibp"),
+    (13, 17, "amd_stibp_always_on"),
+    (13, 23, "amd_ppin"),
+    (13, 24, "amd_ssbd"),
+    (13, 25, "virt_ssbd"),
+    (13, 26, "amd_ssb_no"),
+    (13, 27, "cppc"),
+    (13, 28, "amd_psfd"),
+    (13, 29, "btc_no"),
+    (13, 31, "brs"),
+    (14, 0, "dtherm"),
+    (14, 1, "ida"),
+    (14, 2, "arat"),
+    (14, 4, "pln"),
+    (14, 6, "pts"),
+    (14, 7, "hwp"),
+    (14, 8, "hwp_notify"),
+    (14, 9, "hwp_act_window"),
+    (14, 10, "hwp_epp"),
+    (14, 11, "hwp_pkg_req"),
+    (14, 19, "hfi"),
+    (15, 0, "npt"),
+    (15, 1, "lbrv"),
+    (15, 2, "svm_lock"),
+    (15, 3, "nrip_save"),
+    (15, 4, "tsc_scale"),
+    (15, 5, "vmcb_clean"),
+    (15, 6, "flushbyasid"),
+    (15, 7, "decodeassists"),
+    (15, 10, "pausefilter"),
+    (15, 12, "pfthreshold"),
+    (15, 13, "avic"),
+    (15, 15, "v_vmsave_vmload"),
+    (15, 16, "vgif"),
+    (15, 18, "x2avic"),
+    (15, 20, "v_spec_ctrl"),
+    (15, 25, "vnmi"),
+    (15, 28, "svme_addr_chk"),
+    (16, 1, "avx512vbmi"),
+    (16, 2, "umip"),
+    (16, 3, "pku"),
+    (16, 4, "ospke"),
+    (16, 5, "waitpkg"),
+    (16, 6, "avx512_vbmi2"),
+    (16, 8, "gfni"),
+    (16, 9, "vaes"),
+    (16, 10, "vpclmulqdq"),
+    (16, 11, "avx512_vnni"),
+    (16, 12, "avx512_bitalg"),
+    (16, 13, "tme"),
+    (16, 14, "avx512_vpopcntdq"),
+    (16, 16, "la57"),
+    (16, 22, "rdpid"),
+    (16, 24, "bus_lock_detect"),
+    (16, 25, "cldemote"),
+    (16, 27, "movdiri"),
+    (16, 28, "movdir64b"),
+    (16, 29, "enqcmd"),
+    (16, 30, "sgx_lc"),
+    (17, 0, "overflow_recov"),
+    (17, 1, "succor"),
+    (17, 3, "smca"),
+    (18, 2, "avx512_4vnniw"),
+    (18, 3, "avx512_4fmaps"),
+    (18, 4, "fsrm"),
+    (18, 8, "avx512_vp2intersect"),
+    (18, 10, "md_clear"),
+    (18, 14, "serialize"),
+    (18, 16, "tsxldtrk"),
+    (18, 18, "pconfig"),
+    (18, 19, "arch_lbr"),
+    (18, 20, "ibt"),
+    (18, 22, "amx_bf16"),
+    (18, 23, "avx512_fp16"),
+    (18, 24, "amx_tile"),
+    (18, 25, "amx_int8"),
+    (18, 28, "flush_l1d"),
+    (18, 29, "arch_capabilities"),
 ];
+
+/// Linux's VMX feature names (vmxfeatures.h), for "vmx flags": (word, bit,
+/// name), the words from vmx_words().
+const VMX_FLAGS: &[(usize, u8, &str)] = &[
+    (0, 5, "vnmi"),
+    (0, 6, "preemption_timer"),
+    (0, 7, "posted_intr"),
+    (0, 16, "invvpid"),
+    (0, 17, "ept_x_only"),
+    (0, 18, "ept_ad"),
+    (0, 19, "ept_1gb"),
+    (0, 20, "ept_5level"),
+    (0, 24, "flexpriority"),
+    (0, 25, "apicv"),
+    (1, 3, "tsc_offset"),
+    (1, 21, "vtpr"),
+    (1, 27, "mtf"),
+    (2, 0, "vapic"),
+    (2, 1, "ept"),
+    (2, 5, "vpid"),
+    (2, 7, "unrestricted_guest"),
+    (2, 8, "vapic_reg"),
+    (2, 9, "vid"),
+    (2, 10, "ple"),
+    (2, 14, "shadow_vmcs"),
+    (2, 17, "pml"),
+    (2, 18, "ept_violation_ve"),
+    (2, 22, "ept_mode_based_exec"),
+    (2, 25, "tsc_scaling"),
+    (2, 26, "usr_wait_pause"),
+    (2, 31, "notify_vm_exiting"),
+    (3, 4, "ipi_virt"),
+];
+
+/// The VMX capability words Linux's init_vmx_capabilities builds from the
+/// VMX MSRs: misc (pin-based controls, EPT/VPID capabilities and the
+/// aggregate APIC features), primary, secondary and tertiary controls.
+fn vmx_words() -> Option<[u32; 4]> {
+    use crate::arch::msr::rdmsr_safe;
+    if crate::arch::cpuid(1, 0).2 & (1 << 5) == 0 {
+        return None;
+    }
+    let high = |m: u32| rdmsr_safe(m).map_or(0, |v| (v >> 32) as u32);
+    let pin = high(0x481);
+    let primary = high(0x482);
+    let secondary = if primary & (1 << 31) != 0 {
+        high(0x48b)
+    } else {
+        0
+    };
+    let tertiary = if primary & (1 << 17) != 0 {
+        rdmsr_safe(0x492).unwrap_or(0) as u32
+    } else {
+        0
+    };
+    let funcs = if secondary & (1 << 13) != 0 {
+        rdmsr_safe(0x491).unwrap_or(0) as u32
+    } else {
+        0
+    };
+    let mut misc = (pin & 0xffff) | ((funcs & 0xf) << 28);
+    if secondary & ((1 << 1) | (1 << 5)) != 0 {
+        let cap = rdmsr_safe(0x48c).unwrap_or(0);
+        let (ept, vpid) = (cap as u32, (cap >> 32) as u32);
+        for (bit, flag) in [(0, 17), (21, 18), (17, 19), (7, 20)] {
+            if ept & (1 << bit) != 0 {
+                misc |= 1 << flag;
+            }
+        }
+        if vpid & 1 != 0 {
+            misc |= 1 << 16;
+        }
+    }
+    let vtpr = primary & (1 << 21) != 0;
+    if vtpr && secondary & 1 != 0 {
+        misc |= 1 << 24;
+    }
+    if vtpr && secondary & (1 << 8) != 0 && secondary & (1 << 9) != 0 && pin & (1 << 7) != 0 {
+        misc |= 1 << 25;
+    }
+    Some([misc, primary, secondary, tertiary])
+}
+
+/// "vmx flags" as Linux prints it; None without VMX.
+fn vmx_flags() -> Option<String> {
+    let w = vmx_words()?;
+    let names: Vec<&str> = VMX_FLAGS
+        .iter()
+        .filter(|&&(word, bit, _)| w[word] & (1 << bit) != 0)
+        .map(|r| r.2)
+        .collect();
+    Some(names.join(" "))
+}
+
+/// The capability words Linux's /proc/cpuinfo flags come from: CPUID
+/// leaves where Linux reads them, and its synthetic words (3, 7, 8, and
+/// vnmi in 15) as it sets them on this kind of CPU. Lynux does not isolate
+/// page tables, so no pti; vector extensions need their XSAVE state, and
+/// la57 and ospke the paging and protection keys Lynux does not enable.
+fn cpu_words() -> [u32; 19] {
+    use crate::arch::cpuid;
+    let max = cpuid(0, 0).0;
+    let ext = cpuid(0x8000_0000, 0).0;
+    let leaf = |l: u32, s: u32| {
+        let ok = if l >= 0x8000_0000 { l <= ext } else { l <= max };
+        if ok { cpuid(l, s) } else { (0, 0, 0, 0) }
+    };
+    let (_, b0, c, d) = cpuid(0, 0);
+    let intel = (b0, d, c) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+    let fam = (cpuid(1, 0).0 >> 8) & 0xf;
+    let mut w = [0u32; 19];
+    w[0] = leaf(1, 0).3;
+    // AMD's copies of word 0's bits have no names here.
+    w[1] = leaf(0x8000_0001, 0).3;
+    w[4] = leaf(1, 0).2 & !(1 << 27);
+    w[6] = leaf(0x8000_0001, 0).2;
+    w[9] = leaf(7, 0).1;
+    w[10] = leaf(0xd, 1).0;
+    w[12] = leaf(7, 1).0;
+    // AMD's speculation bits, which KVM also offers Intel guests: Linux
+    // lists them on AMD only.
+    if !intel {
+        w[13] = leaf(0x8000_0008, 0).1;
+    }
+    w[14] = leaf(6, 0).0;
+    w[16] = leaf(7, 0).2 & !((1 << 4) | (1 << 16));
+    w[17] = leaf(0x8000_0007, 0).1;
+    w[18] = leaf(7, 0).3;
+    if w[6] & (1 << 2) != 0 {
+        w[15] = leaf(0x8000_000a, 0).3;
+    }
+    // Word 3.
+    let set = |w: &mut [u32; 19], word: usize, bit: u32| w[word] |= 1 << bit;
+    if leaf(0x8000_0007, 0).3 & (1 << 8) != 0 {
+        set(&mut w, 3, 8);
+        set(&mut w, 3, 24);
+    }
+    let pm = leaf(0xa, 0).0;
+    if intel && pm & 0xff != 0 && (pm >> 8) & 0xff > 1 {
+        set(&mut w, 3, 11);
+    }
+    if intel && fam == 6 {
+        set(&mut w, 3, 16);
+    }
+    set(&mut w, 3, 20);
+    if max >= 0xb && cpuid(0xb, 0).1 != 0 {
+        set(&mut w, 3, 22);
+    }
+    set(&mut w, 3, 25);
+    // kvmclock calibrates the TSC (kvm_get_tsc_khz).
+    let (_, h1, h2, h3) = cpuid(0x4000_0000, 0);
+    let kvm = w[4] & (1 << 31) != 0 && (h1, h2, h3) == (0x4b4d_564b, 0x564b_4d56, 0x4d);
+    if kvm && cpuid(0x4000_0001, 0).0 & ((1 << 0) | (1 << 3)) != 0 {
+        set(&mut w, 3, 31);
+    }
+    // Word 7.
+    if intel && crate::arch::msr::rdmsr_safe(0xce).is_some_and(|v| v & (1 << 31) != 0) {
+        set(&mut w, 7, 1);
+    }
+    if w[18] & (1 << 31) != 0 || w[13] & (1 << 24) != 0 {
+        set(&mut w, 7, 17);
+    }
+    if w[18] & (1 << 26) != 0 {
+        set(&mut w, 7, 25);
+        set(&mut w, 7, 26);
+    }
+    if w[18] & (1 << 27) != 0 {
+        set(&mut w, 7, 27);
+    }
+    // Word 8 and vnmi, from the VMX capabilities.
+    if let Some([misc, primary, secondary, _]) = vmx_words() {
+        for (on, bit) in [
+            (primary & (1 << 21) != 0, 0),
+            (misc & (1 << 24) != 0, 1),
+            (secondary & (1 << 1) != 0, 2),
+            (secondary & (1 << 5) != 0, 3),
+            (misc & (1 << 18) != 0, 17),
+        ] {
+            if on {
+                set(&mut w, 8, bit);
+            }
+        }
+        if misc & (1 << 5) != 0 {
+            set(&mut w, 15, 25);
+        }
+    }
+    w
+}
 
 fn cpu_flags() -> String {
     let xcr0 = crate::task::switch::xcr0();
-    let max = crate::arch::cpuid(0, 0).0;
-    let ext = crate::arch::cpuid(0x8000_0000, 0).0;
+    let w = cpu_words();
     let mut out = String::new();
-    for &(leaf, sub, reg, bit, name) in CPU_FLAGS {
-        if (leaf < 0x8000_0000 && leaf > max) || (leaf >= 0x8000_0000 && leaf > ext) {
-            continue;
-        }
-        let r = crate::arch::cpuid(leaf, sub);
-        let v = [r.0, r.1, r.2, r.3][reg as usize];
-        let needs = if name.starts_with("avx512") {
-            0xe0
-        } else if matches!(name, "avx" | "avx2" | "fma" | "f16c") {
+    for &(word, bit, name) in CPU_FLAGS {
+        let needs = if name.starts_with("avx512") || name.starts_with("amx") {
+            if name.starts_with("amx") {
+                0x60000
+            } else {
+                0xe0
+            }
+        } else if matches!(
+            name,
+            "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx_vnni" | "avx_ifma"
+        ) {
             4
-        } else if name.starts_with("xsave") {
+        } else if name.starts_with("xsave") || name == "xgetbv1" || name == "xfd" {
             1
+        } else if name == "mpx" {
+            // Its bound registers' XSAVE state.
+            0x18
         } else {
             0
         };
-        if v & (1 << bit) != 0 && xcr0 & needs == needs {
+        // fsgsbase only where Lynux turned it on.
+        let usable = name != "fsgsbase" || crate::arch::fsgsbase();
+        if w[word] & (1 << bit) != 0 && xcr0 & needs == needs && usable {
             if !out.is_empty() {
                 out.push(' ');
             }
@@ -3568,6 +3985,9 @@ fn cpuinfo() -> String {
     let mhz = crate::arch::time::tsc_hz() / 1_000_000;
     let n = crate::smp::ncpus();
     let flags = cpu_flags();
+    let vmx = vmx_flags()
+        .map(|v| format!("vmx flags\t: {v}\n"))
+        .unwrap_or_default();
     let (level, vb, vc, vd) = cpuid(0, 0);
     let vendor: Vec<u8> = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect();
     let vendor = String::from_utf8_lossy(&vendor).into_owned();
@@ -3656,7 +4076,7 @@ fn cpuinfo() -> String {
             .apic_id
             .load(core::sync::atomic::Ordering::Relaxed);
         out += &format!(
-            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
+            "processor\t: {c}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {name}\nstepping\t: {stepping}\nmicrocode\t: {microcode:#x}\ncpu MHz\t\t: {mhz}.000\ncache size\t: {cache} KB\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {c}\ncpu cores\t: {n}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\nfpu\t\t: {fpu}\nfpu_exception\t: {fpu}\ncpuid level\t: {level}\nwp\t\t: yes\nflags\t\t: {flags}\n{vmx}bugs\t\t:\nbogomips\t: {}.00\nclflush size\t: {clflush}\ncache_alignment\t: {clflush}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:{power}\n\n",
             mhz * 2
         );
     }
@@ -6936,8 +7356,8 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 166] = [
     ("user/max_uts_namespaces", 0o644, "@ns-max"),
 ];
 
-/// dev.tty.legacy_tiocsti: whether TIOCSTI is open to all but
-/// CAP_SYS_ADMIN (on the caller's controlling tty).
+/// dev.tty.legacy_tiocsti: whether TIOCSTI is open to callers without
+/// CAP_SYS_ADMIN, on their controlling tty (CAP_SYS_ADMIN always may).
 pub fn legacy_tiocsti() -> bool {
     let i = GENERIC_SYSCTL
         .iter()
