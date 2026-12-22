@@ -54,14 +54,17 @@ static void err(const char *label, long r) { printf("%s: %ld errno %d\n", label,
 static void tick(int sig) { (void)sig; }
 
 static int blk_q, blk_s;
-static volatile long blk_r = -2;
-static volatile int blk_done;
+// Written by the worker before it releases blk_done; read only after an
+// acquire load of blk_done sees 1.
+static long blk_r = -2;
+static int blk_done;
 static void *blocked(void *a) {
     (void)a;
     blk_r = notify(blk_q, SIGEV_THREAD, blk_s, cookie);
-    __atomic_store_n(&blk_done, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&blk_done, 1, __ATOMIC_RELEASE);
     return 0;
 }
+static int done(void) { return __atomic_load_n(&blk_done, __ATOMIC_ACQUIRE); }
 
 static volatile int ran;
 static volatile int seen_val;
@@ -171,15 +174,24 @@ int main(void) {
     blk_q = q;
     blk_s = s2;
     pthread_t bt;
-    pthread_create(&bt, 0, blocked, 0);
+    int pc = pthread_create(&bt, 0, blocked, 0);
+    if (pc) {
+        printf("pthread_create: %d\n", pc);
+        return 1;
+    }
     usleep(300000);
-    printf("blocked registration: still waiting %d\n", !blk_done);
+    printf("blocked registration: still waiting %d\n", !done());
     recv(s2, b, sizeof b, 0);
     n--;
-    for (int k = 0; k < 200 && !blk_done; k++)
+    for (int k = 0; k < 200 && !done(); k++)
         usleep(10000);
-    printf("after another thread reads one: resumed %d, result %ld\n", blk_done, blk_r);
+    if (!done()) {
+        // Still blocked: fail now rather than join a thread that never ends.
+        printf("after another thread reads one: still blocked\n");
+        return 1;
+    }
     pthread_join(bt, 0);
+    printf("after another thread reads one: resumed 1, result %ld\n", blk_r);
     n++;
     // Its cookie arrives on removal, after the n queued ones.
     syscall(SYS_mq_notify, q, 0);
