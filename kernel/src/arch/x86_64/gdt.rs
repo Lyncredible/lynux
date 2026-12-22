@@ -258,7 +258,8 @@ fn loadable(sel: u16) -> bool {
 
 /// Load `next`'s user segment state on a switch from a task with `prev`
 /// selectors. A nonzero fs/gs selector takes its base from the descriptor,
-/// as on Linux; otherwise `fs_base`/`gs_base` are restored. A selector whose
+/// as on Linux, unless FSGSBASE is on (the saved base then wins);
+/// otherwise `fs_base`/`gs_base` are restored. A selector whose
 /// descriptor has gone away (modify_ldt) is loaded as null.
 ///
 /// # Safety
@@ -277,14 +278,17 @@ pub unsafe fn load_segs(prev: Segs, next: Segs, fs_base: u64, gs_base: u64) {
         if prev.fs | fs != 0 {
             core::arch::asm!("mov fs, {0:e}", in(reg) fs as u64, options(nostack));
         }
-        if fs & !3 == 0 {
+        // With FSGSBASE the saved base wins over the descriptor's, which
+        // user mode may have overridden (Linux x86_fsgsbase_load).
+        let fsgs = super::fsgsbase();
+        if fs & !3 == 0 || fsgs {
             msr::wrmsr(msr::FS_BASE, fs_base);
         }
         let gs = fix(next.gs);
         if prev.gs | gs != 0 {
             core::arch::asm!("swapgs", "mov gs, {0:e}", "swapgs", in(reg) gs as u64, options(nostack));
         }
-        if gs & !3 == 0 {
+        if gs & !3 == 0 || fsgs {
             msr::wrmsr(msr::KERNEL_GS_BASE, gs_base);
         }
     }

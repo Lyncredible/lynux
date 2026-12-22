@@ -1,7 +1,9 @@
 // FSGSBASE: user mode reads and writes its fs and gs bases itself
 // (AT_HWCAP2's HWCAP2_FSGSBASE). A gs base written that way survives
-// context switches, signal delivery, fork, new threads and ptrace's view.
+// context switches, signal delivery, fork, new threads and ptrace's view,
+// also over a loaded (LDT) selector, whose descriptor base it overrides.
 #define _GNU_SOURCE
+#include <asm/ldt.h>
 #include <asm/prctl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -111,6 +113,33 @@ int main(void) {
     ptrace(PTRACE_CONT, c, 0, 0);
     waitpid(c, &st, 0);
     printf("ptrace's new base reaches the child: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // A loaded selector: the descriptor's base, then wrgsbase's override,
+    // which a switch and fork keep, selector and all.
+    struct user_desc d = {.entry_number = 0, .base_addr = 0x10000, .limit = 0xfffff, .seg_32bit = 1,
+                          .limit_in_pages = 1, .useable = 1};
+    printf("modify_ldt: %ld\n", syscall(SYS_modify_ldt, 1, &d, sizeof d));
+    unsigned short sel = 7, now;
+    __asm__ volatile("mov %0, %%gs" ::"r"(sel));
+    printf("descriptor base: %d\n", rdgs() == 0x10000);
+    wrgs(X);
+    stop = 0;
+    pthread_create(&t, 0, spin, 0);
+    for (int i = 0; i < 2000; i++)
+        sched_yield();
+    usleep(20000);
+    __asm__ volatile("mov %%gs, %0" : "=r"(now));
+    printf("override after switches: %d, selector kept: %d\n", rdgs() == X, now == sel);
+    stop = 1;
+    pthread_join(t, 0);
+    c = fork();
+    if (c == 0) {
+        unsigned short s;
+        __asm__ volatile("mov %%gs, %0" : "=r"(s));
+        _exit(rdgs() == X && s == sel ? 0 : 1);
+    }
+    waitpid(c, &st, 0);
+    printf("fork child keeps the override and selector: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    __asm__ volatile("mov %0, %%gs" ::"r"((unsigned short)0));
     wrgs(0);
     printf("TEST PASS fsgsbase\n");
     return 0;

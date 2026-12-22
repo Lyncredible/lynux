@@ -928,7 +928,7 @@ pub fn schedule() {
         {
             let mut i = prev.inner.lock();
             i.segs = psegs;
-            save_bases(&mut i, psegs);
+            save_bases(&mut i);
         }
         let (nmm, fs_base, gs_base, nsegs, nocpuid) = {
             let i = next.inner.lock();
@@ -1076,20 +1076,18 @@ pub fn runnable_count() -> usize {
     SCHED.lock().runq.len()
 }
 
-/// With FSGSBASE, the running task's fs and gs bases live in the CPU (user
-/// mode may have changed them): copy them into its saved state, for a
-/// selector-less fs or gs. Interrupts off, on the task's own CPU.
-fn save_bases(i: &mut TaskInner, segs: crate::arch::gdt::Segs) {
+/// With FSGSBASE, the running task's fs and gs bases live in the CPU: user
+/// mode may have changed them, also under a loaded selector. Copy both into
+/// its saved state, whatever the selectors (Linux save_fsgs); load_segs
+/// writes them back over the selectors' descriptor bases. Interrupts off,
+/// on the task's own CPU.
+fn save_bases(i: &mut TaskInner) {
     use crate::arch::msr;
     if !crate::arch::fsgsbase() {
         return;
     }
-    if segs.fs & !3 == 0 {
-        i.fs_base = msr::rdmsr(msr::FS_BASE);
-    }
-    if segs.gs & !3 == 0 {
-        i.gs_base = msr::rdmsr(msr::KERNEL_GS_BASE);
-    }
+    i.fs_base = msr::rdmsr(msr::FS_BASE);
+    i.gs_base = msr::rdmsr(msr::KERNEL_GS_BASE);
 }
 
 /// Bring the current task's saved fs and gs bases up to date (clone, its
@@ -1099,8 +1097,6 @@ pub fn sync_bases() {
         return;
     }
     let irq = crate::sync::irq_save();
-    let t = current();
-    let segs = crate::arch::gdt::save_segs();
-    save_bases(&mut t.inner.lock(), segs);
+    save_bases(&mut current().inner.lock());
     crate::sync::irq_restore(irq);
 }

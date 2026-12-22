@@ -91,7 +91,7 @@ pub fn init_fpu() {
         }
         // FSGSBASE: user mode may read and write its fs and gs bases
         // (Linux enables it, AT_HWCAP2's HWCAP2_FSGSBASE).
-        if cpuid(7, 0).1 & 1 != 0 {
+        if cpuid(0, 0).0 >= 7 && cpuid(7, 0).1 & 1 != 0 {
             cr4 |= 1 << 16;
             FSGSBASE.store(true, core::sync::atomic::Ordering::Relaxed);
         }

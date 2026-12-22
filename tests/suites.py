@@ -2757,6 +2757,10 @@ def register(test):
         'fork child inherits: 1',
         "ptrace sees the child's base: 1",
         "ptrace's new base reaches the child: 1",
+        'modify_ldt: 0',
+        'descriptor base: 1',
+        'override after switches: 1, selector kept: 1',
+        'fork child keeps the override and selector: 1',
         'TEST PASS fsgsbase',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
