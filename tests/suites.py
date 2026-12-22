@@ -3137,6 +3137,27 @@ def register(test):
         "ABI userdel /etc/passwd:0 /etc/shadow:0 /etc/group:0 /etc/gshadow:0 nohome",
         "TEST PASS account-tools"
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
+    test("fs-tools", "init=/bin/sh -- /tests/fs-tools.sh", [
+        'ABI mkfs rc=0',
+        'ABI image 33554432 32768 sparse=1',
+        'ABI super Filesystem volume name: lab|Filesystem UUID: 11111111-2222-3333-4444-555555555555|Filesystem features: has_journal ext_attr resize_inode dir_index orphan_file filetype extent 64bit flex_bg metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum|Filesystem state: clean|Inode count: 2048|Block count: 8192|Free blocks: 6799|Free inodes: 2036|Block size: 4096|Blocks per group: 2048|Inode size: 256|',
+        'ABI groups 5 superblock at 0 superblock at 2048 superblock at 6144 ',
+        'ABI fsck rc=0',
+        'ABI tune rc=0 Filesystem volume name: new|Filesystem features: ext_attr resize_inode dir_index orphan_file filetype extent 64bit flex_bg metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum|Maximum mount count: 20|Check interval: 86400 (1 day)|',
+        'ABI tune-journal rc=0 Filesystem features: has_journal ext_attr resize_inode dir_index orphan_file filetype extent 64bit flex_bg metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum|',
+        'ABI ls 040755/./ 040755/../ 040700/lost+found/ 100644/hello/11 100644/big/108894 040755/d/  ',
+        'ABI cat hello ext4',
+        'ABI dump same Size: 108894',
+        'ABI fsck2 rc=0 rc=0 Free blocks: 6770|Free inodes: 2033|',
+        'ABI corrupt rc=8 rc=1 rc=0',
+        'ABI resize rc=0 50331648',
+        'ABI gzip 45004 fc92c515a0f1b435 ok same',
+        'ABI gzip-list  45004 108894 58.7% /ft/big',
+        'ABI gzip-bad rc=1',
+        'ABI iconv  63 61 66 e9 rc=1',
+        'ABI locale ANSI_X3.4-1968 UTF-8',
+        'TEST PASS fs-tools',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120),
     test("gnu-tools", "init=/bin/sh -- /tests/gnu-tools.sh", [
         "ABI copy 640 2 16 1700000001", "ABI owner 1000 1001 640",
         "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",

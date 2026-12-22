@@ -39,3 +39,8 @@ Reference run on x86-64 QEMU/KVM (2 CPUs, 2 GiB, as Lynux) with Ubuntu 7.0.0-48-
 - `proc-files` covers /proc file layouts; see [112](112-proc-files.md).
 - `chsh` checks root and uid 1000 changes and the exit status and
   unchanged accounts on denial. See [47](47-setid.md) for PAM limits.
+- `fs-tools` runs e2fsprogs on a sparse ext4 image file in tmpfs (fixed
+  time and UUIDs): mke2fs, dumpe2fs, tune2fs (labels, intervals, the
+  journal removed and re-added), debugfs writes and dumps, e2fsck
+  repairs and recovery from a backup superblock after the primary's
+  magic is zeroed; also gzip's bytes and errors, iconv and locale.
