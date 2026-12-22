@@ -2885,6 +2885,19 @@ def register(test):
         'kexec_load_limit_reboot <- -1: -1 errno 22, 0 0',
         'TEST PASS syslimits',
     ], initrd="build/rootfs-base.cpio", timeout=120),
+    # Output as Linux 7.0's.
+    test("solinger", "init=/tests/solinger", [
+        'acked: close 0, <0.3s',
+        'peer reads 2 then 0',
+        'stuck: queued>0 1, close 0 errno 0, 0.8-1.6s',
+        'peer then reads all 1, end 0',
+        'nonblocking: close 0, 0.8-1.6s',
+        'signal: close 0 errno 0, 0.3-0.8s',
+        'dup close: <0.3s',
+        'exit: <0.3s, handshake 1',
+        'off: <0.3s',
+        'TEST PASS solinger',
+    ], initrd="build/rootfs-base.cpio", timeout=60),
     # Output as Linux 7.0's (host and mitigation independent).
     test("cpuvulns", "init=/tests/cpuvulns", [
         "files as Linux 7.0's: 1 (19)",
