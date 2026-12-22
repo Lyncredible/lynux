@@ -566,6 +566,10 @@ pub fn access_mm(mm: &Mm, addr: u64, buf: &mut [u8], how: Access) -> KResult<usi
 const NREGS: usize = 27;
 
 pub(crate) fn get_regs(t: &Task) -> [u64; NREGS] {
+    // The caller's own bases may have moved under FSGSBASE.
+    if crate::task::has_current() && core::ptr::eq(t, crate::task::current()) {
+        crate::task::sync_bases();
+    }
     let f = t.trap_frame();
     let orig = if f.vector == crate::syscall::SYSCALL_VECTOR {
         f.error
