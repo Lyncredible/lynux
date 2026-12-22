@@ -481,6 +481,9 @@ pub struct Socket<'a> {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Lynux: the packet id given with each segment (`set_meta_id`).
+    #[cfg(feature = "packetmeta-id")]
+    meta_id: u32,
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
@@ -597,6 +600,8 @@ impl<'a> Socket<'a> {
             timeout: None,
             keep_alive: None,
             hop_limit: None,
+            #[cfg(feature = "packetmeta-id")]
+            meta_id: 0,
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
@@ -875,6 +880,13 @@ impl<'a> Socket<'a> {
         }
 
         self.hop_limit = hop_limit
+    }
+
+    /// Lynux: the packet id (`PacketMeta::id`) handed to the device with
+    /// each segment this socket sends.
+    #[cfg(feature = "packetmeta-id")]
+    pub fn set_meta_id(&mut self, id: u32) {
+        self.meta_id = id
     }
 
     /// Return the listen endpoint
@@ -2576,14 +2588,12 @@ impl<'a> Socket<'a> {
 
         let mut is_zero_window_probe = false;
 
-        #[cfg_attr(
-            not(feature = "segmentation-offload"),
-            expect(
-                unused_mut,
-                reason = "The default is not mutated if the segmentation offload feature is not enabled."
-            )
-        )]
+        // Lynux: always mutated (the packet id), so no unused_mut expectation.
         let mut packet_meta = PacketMeta::default();
+        #[cfg(feature = "packetmeta-id")]
+        {
+            packet_meta.id = self.meta_id;
+        }
 
         match self.state {
             // We transmit an RST in the CLOSED state. If we ended up in the CLOSED state
