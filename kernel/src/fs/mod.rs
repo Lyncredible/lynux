@@ -188,6 +188,10 @@ pub enum Wait {
 #[allow(unused_variables)]
 pub trait Node: Send + Sync {
     fn stat(&self) -> Stat;
+    /// Creation time (statx STATX_BTIME), where the filesystem keeps one.
+    fn btime(&self) -> Option<Timespec> {
+        None
+    }
     fn kind(&self) -> Kind {
         Kind::from_mode(self.stat().mode)
     }
@@ -514,6 +518,9 @@ macro_rules! forward_inode_attrs {
             mtime: Option<$crate::fs::Timespec>,
         ) -> $crate::errno::KResult<()> {
             self.inode.set_times(atime, mtime)
+        }
+        fn btime(&self) -> Option<$crate::fs::Timespec> {
+            self.inode.btime()
         }
     };
 }

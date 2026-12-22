@@ -20,7 +20,10 @@
   (test `fdinfox`, output as Linux 7.0's). Lynux lists only the
   userfaultfd ioctls it has, and keys mount marks by superblock, so a
   second mount of one filesystem shares the first's mark.
-- [ ] STATX_BTIME (creation times are not recorded).
+- [x] STATX_BTIME, on request only: tmpfs creation times (not sysfs or
+  ramfs), ext4 `i_crtime` where the inode has room (written on create).
+  Tests `statxbtime` (output as Linux 7.0's) and `ext4-edge` (the host
+  reads the crtime back with debugfs).
 
 Test: `fdinfo` (identical to Linux; IDs checked against statx, fstat and
 mountinfo). Ad hoc: `tools/lynux-run.sh BIN` vs `tools/linux-ref.sh BIN`.

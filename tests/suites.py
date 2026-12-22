@@ -1325,6 +1325,22 @@ def register(test):
         '/proc/keys upd: flags I--Q-N- timeout about 1m perm 3f010000 type user upd',
         'TEST PASS reqkeyneg',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("statxbtime", "init=/tests/statxbtime", [
+        'tmpfs root: btime 1, unasked 0',
+        'file btime within creation: 1',
+        'file: btime 1, unasked 0',
+        'after write, chmod, utimes, link, rename: same 1',
+        'by fd: same 1',
+        'dir: btime 1, unasked 0',
+        'symlink: btime 1, unasked 0',
+        'fifo: btime 1, unasked 0',
+        'dir later than file: 1',
+        'recreated: later 1',
+        'procfs: btime 0, unasked 0',
+        'pipe: btime 0',
+        'TEST PASS statxbtime',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -1708,7 +1724,10 @@ def register(test):
         "mkfs.ext4 -q -F $IMG && d=$(mktemp -d) && head -c 4096 /dev/zero | tr '\\0' A > $d/a"
         " && debugfs -w -R \"write $d/a pre\" $IMG && debugfs -w -R 'fallocate /pre 1 1' $IMG && rm -rf $d",
         size=64, ty="ext4", boots=2,
-        check=FSCK + " && ! debugfs -R 'ex /pre' $IMG 2>/dev/null | grep -q Uninit")
+        check=FSCK + " && ! debugfs -R 'ex /pre' $IMG 2>/dev/null | grep -q Uninit"
+        # i_crtime as Lynux wrote it (debugfs: "crtime: 0x<sec>:<extra>").
+        " && [ $(( $(debugfs -R 'stat /born' $IMG 2>/dev/null | sed -n 's/^ *crtime: \\(0x[0-9a-f]*\\):.*/\\1/p') ))"
+        " = $(debugfs -R 'cat /born' $IMG 2>/dev/null) ]")
     # I/O errors injected mid-operation leave the image inconsistent: no fsck.
     ext("ext4-fail", "ext4fail", "mkfs.ext4 -q -F $IMG", size=16, ty="ext4", check="true")
     ext("ext4-host", "host", POP + " && mkfs.ext4 -q -F -d $d $IMG" + HX + " && rm -rf $d", ty="ext4",
