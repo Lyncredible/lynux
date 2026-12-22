@@ -132,11 +132,18 @@ impl Timeouts {
         }
     }
 
-    pub(super) fn inherit(&self, listener: &Self) {
-        for (to, from) in [(&self.recv, &listener.recv), (&self.send, &listener.send)] {
-            to.0.store(from.0.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        let f = listener.tstamp.0.load(Ordering::Relaxed);
-        self.tstamp.0.store(f, Ordering::Relaxed);
+    /// The receive and send timeouts and timestamp flags, for a copy.
+    pub(super) fn raw(&self) -> (u64, u64, u8) {
+        (
+            self.recv.0.load(Ordering::Relaxed),
+            self.send.0.load(Ordering::Relaxed),
+            self.tstamp.0.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn set_raw(&self, (recv, send, tstamp): (u64, u64, u8)) {
+        self.recv.0.store(recv, Ordering::Relaxed);
+        self.send.0.store(send, Ordering::Relaxed);
+        self.tstamp.0.store(tstamp, Ordering::Relaxed);
     }
 }

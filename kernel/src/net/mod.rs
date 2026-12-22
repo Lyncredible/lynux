@@ -78,6 +78,10 @@ pub struct ListenQ {
     /// listen(2) backlog: connections queued before further SYNs are refused.
     pub max: usize,
     pub handles: Vec<SocketHandle>,
+    /// The listener's options now, and each established connection's copy
+    /// of them taken as its handshake completed.
+    pub snap: alloc::sync::Arc<crate::sync::SpinLock<socket::Snap>>,
+    pub snaps: alloc::collections::BTreeMap<SocketHandle, socket::Snap>,
 }
 
 /// Listen-state sockets kept ready per listener, so bursts of SYNs queue.
@@ -707,6 +711,12 @@ impl Stack {
                         true
                     }
                 });
+            }
+            // Connections just established copy the listener's options.
+            for &h in &q.handles {
+                if !q.snaps.contains_key(&h) && ListenQ::ready(socks, h) {
+                    q.snaps.insert(h, q.snap.lock().clone());
+                }
             }
             for _ in listening..want {
                 let mut t = socket::InetSocket::new_tcp(q.tune);
