@@ -1,6 +1,8 @@
 // /proc/kallsyms: "%px %c %s" lines by address; real addresses for
 // CAP_SYSLOG, zeros for others.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -49,15 +51,41 @@ static void scan(const char *who) {
                stext < etext, etext < end, (long long)stext < 0);
 }
 
+// Whether the first line's address is all zeros (-1: unreadable).
+static int zeroed(int fd) {
+    char b[32] = {0};
+    if (fd < 0 || pread(fd, b, 16, 0) != 16)
+        return -1;
+    return strspn(b, "0") == 16;
+}
+
 int main(void) {
     struct stat st;
     stat("/proc/kallsyms", &st);
     printf("mode %o size %lld\n", st.st_mode, (long long)st.st_size);
     scan("root");
-    if (setuid(65534)) {
-        printf("setuid: errno %d\n", errno);
+    // Visibility is the opener's: kept through privilege drops, rewinds
+    // and dups; a fresh open or a reopen by /proc/self/fd checks again.
+    int fd = open("/proc/kallsyms", O_RDONLY);
+    printf("root fd zeroed %d\n", zeroed(fd));
+    if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) {
+        printf("setresuid: errno %d\n", errno);
         return 1;
     }
+    lseek(fd, 0, SEEK_SET);
+    char b[32] = {0};
+    printf("rewound read zeroed %d\n", read(fd, b, 16) == 16 ? strspn(b, "0") == 16 : -1);
+    int n = dup(fd);
+    printf("dup zeroed %d\n", zeroed(n));
+    close(n);
+    n = open("/proc/kallsyms", O_RDONLY);
+    printf("fresh zeroed %d\n", zeroed(n));
+    close(n);
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    n = open(p, O_RDONLY);
+    printf("reopened zeroed %d\n", zeroed(n));
+    close(n);
     scan("nobody");
     printf("TEST PASS kallsyms\n");
     return 0;
