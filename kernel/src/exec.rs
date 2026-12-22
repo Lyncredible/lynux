@@ -452,12 +452,17 @@ pub fn load(
     if total > STACK_SIZE as usize {
         return Err(E2BIG);
     }
-    // As Linux's setup_arg_pages: the stack starts as the pages in use
-    // plus 128 KiB, and grows on faults below (MmInner::grow_stack).
+    // As Linux's setup_arg_pages: the stack starts as the pages the
+    // execfn, argument and environment strings take (below an 8-byte end
+    // marker) plus 128 KiB, and grows on faults below
+    // (MmInner::grow_stack). The random offset, platform string and auxv
+    // come later (create_elf_tables), within that margin.
+    let args_low = page_down(stack_top - 8 - plat_off);
     m.set_start(
         stack_top - STACK_SIZE,
-        page_down(sp)
+        args_low
             .saturating_sub(128 << 10)
+            .min(page_down(sp))
             .max(stack_top - STACK_SIZE),
     );
     m.prefault(sp, total as u64, true)?;

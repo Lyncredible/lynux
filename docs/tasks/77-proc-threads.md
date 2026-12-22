@@ -14,7 +14,8 @@
   startstack from the ELF and initial stack (recorded at exec); RLIMIT_RSS.
 - [x] statm from the same figures; full `limits`; default rlimits as Linux
   (MEMLOCK 8 MiB, NICE and RTPRIO 0, NPROC and SIGPENDING from RAM).
-- [ ] The stack VMA is mapped at its full 8 MiB (Linux grows it), so
-  VmStk/VmSize are larger. VmLck (no mlock accounting).
+- [x] The stack starts as the pages in use plus 128 KiB and grows on
+  faults (VmStk 132 kB at start, as Linux); VmLck counts mlock'd pages
+  (test `vmstk`, output as Linux 7.0's).
 
 Test: `procthread` (identical to Linux; boot-dependent values checked).
