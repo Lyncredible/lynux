@@ -4398,6 +4398,118 @@ impl Node for KpageFile {
     }
 }
 
+/// /proc/timer_list as Linux's (version v0.10) for Lynux's periodic tick:
+/// the PIT on CPU 0, each other CPU's LAPIC timer, at HZ; no high
+/// resolution mode, no NOHZ, no broadcast device. The hrtimers are the
+/// sleeping tasks (hrtimer_wakeup), on CPU 0's monotonic base. Pointers
+/// print as %pK does for root with kptr_restrict 0: hashed; Lynux prints
+/// zeros.
+fn timer_list() -> String {
+    use crate::arch::time::{HZ, monotonic_ns, realtime_ns};
+    use core::sync::atomic::Ordering::Relaxed;
+    const KTIME_MAX: u64 = i64::MAX as u64;
+    let now = monotonic_ns();
+    let real_off = realtime_ns().saturating_sub(now);
+    let tick_ns = 1_000_000_000 / HZ;
+    let jiffies = (u32::MAX as u64 + 1 - 300 * HZ) + now / tick_ns;
+    let sleeps = task::wait::deadlines();
+    let mut o =
+        format!("Timer List Version: v0.10\nHRTIMER_MAX_CLOCK_BASES: 8\nnow at {now} nsecs\n\n");
+    let ncpus = crate::smp::ncpus();
+    for c in 0..ncpus {
+        o += &format!("cpu: {c}\n");
+        for b in 0..8 {
+            // MONOTONIC, REALTIME, BOOTTIME, TAI, then their _SOFT bases.
+            let off = if b % 2 == 1 { real_off } else { 0 };
+            o += &format!(
+                " clock {b}:\n  .base:       {:016x}\n  .index:      {b}\n  .resolution: 1 nsecs\n  .offset:     {off} nsecs\nactive timers:\n",
+                0
+            );
+            if c == 0 && b == 0 {
+                for (i, d) in sleeps.iter().enumerate() {
+                    let left = *d as i64 - now as i64;
+                    o += &format!(
+                        " #{i}: <{:016x}>, hrtimer_wakeup, S:01\n # expires at {d}-{d} nsecs [in {left} to {left} nsecs]\n",
+                        0
+                    );
+                }
+            }
+        }
+        let cpu = crate::smp::cpu(c);
+        let events = cpu.irqs[0].load(Relaxed) + cpu.irqs[crate::smp::IRQ_LOC].load(Relaxed);
+        let next = if c == 0 {
+            sleeps.first().copied().unwrap_or(KTIME_MAX)
+        } else {
+            KTIME_MAX
+        };
+        let last_tick = now / tick_ns * tick_ns;
+        let idle = cpu.stat[2].load(Relaxed) * tick_ns;
+        let p = |n: &str, v: u64| format!("  .{n:<15}: {v}\n");
+        let pn = |n: &str, v: u64| format!("  .{n:<15}: {v} nsecs\n");
+        o += &pn("expires_next", next);
+        o += &p("hres_active", 0);
+        o += &p("nr_events", events);
+        o += &p("nr_retries", 0);
+        o += &p("nr_hangs", 0);
+        o += &p("max_hang_time", 0);
+        o += &p("nohz", 0);
+        o += &p("highres", 0);
+        o += &pn("last_tick", last_tick);
+        o += &p("tick_stopped", 0);
+        o += &p("idle_jiffies", 0);
+        o += &p("idle_calls", 0);
+        o += &p("idle_sleeps", 0);
+        o += &pn("idle_entrytime", 0);
+        o += &pn("idle_waketime", 0);
+        o += &pn("idle_exittime", 0);
+        o += &pn("idle_sleeptime", idle);
+        o += "  .iowait_sleeptime: 0 nsecs\n";
+        o += &p("last_jiffies", jiffies);
+        o += &p("next_timer", 0);
+        o += &pn("idle_expires", 0);
+        o += &format!("jiffies: {jiffies}\n\n");
+    }
+    // Tick devices: no broadcast device; periodic per-CPU devices.
+    o += "Tick Device: mode:     0\nBroadcast device\nClock Event Device: <NULL>\n";
+    o += "tick_broadcast_mask: 0\ntick_broadcast_oneshot_mask: 0\n\n";
+    let next_tick = (now / tick_ns + 1) * tick_ns;
+    for c in 0..ncpus {
+        // (name, rate Hz, max ticks, min ticks)
+        let (name, rate, max, min) = if c == 0 {
+            ("pit", 1_193_182u64, 0x7fffu64, 0xfu64)
+        } else {
+            (
+                "lapic",
+                crate::arch::apic::timer_hz().max(1),
+                0x7fff_ffff,
+                0xf,
+            )
+        };
+        let mult = (rate << 32) / 1_000_000_000;
+        let ns = |t: u64| t * 1_000_000_000 / rate;
+        o +=
+            &format!("Tick Device: mode:     0\nPer CPU device: {c}\nClock Event Device: {name}\n");
+        o += &format!(
+            " max_delta_ns:   {}\n min_delta_ns:   {}\n",
+            ns(max),
+            ns(min)
+        );
+        o += &format!(" mult:           {mult}\n shift:          32\n mode:           2\n");
+        o += &format!(" next_event:     {next_tick} nsecs\n");
+        if c == 0 {
+            o += " set_next_event: pit_next_event\n shutdown:       pit_shutdown\n";
+            o += " periodic:       pit_set_periodic\n oneshot:        pit_set_oneshot\n";
+        } else {
+            o += " set_next_event: lapic_next_event\n shutdown:       lapic_timer_shutdown\n";
+            o += " periodic:       lapic_timer_set_periodic\n oneshot:        lapic_timer_set_oneshot\n";
+            o += " oneshot stopped: lapic_timer_shutdown\n";
+        }
+        o += " event_handler:  tick_handle_periodic\n retries:        0\n";
+        o += "Wakeup Device: <NULL>\n\n";
+    }
+    o
+}
+
 /// /proc/dynamic_debug inodes: apart from every pid-derived number.
 const DDEBUG_INO: u64 = 0xf003_0000_0000;
 
@@ -5592,7 +5704,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 56] = [
+    const STATIC: [&str; 58] = [
         "self",
         "thread-self",
         "version",
@@ -5649,6 +5761,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "kpagecount",
         "kpageflags",
         "kpagecgroup",
+        "timer_list",
+        "vmallocinfo",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -5791,6 +5905,19 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
                 "irq" => irq_root(ino),
                 "mtrr" => Arc::new(MtrrFile { ino }),
+                "timer_list" => Arc::new(GenFile {
+                    ino,
+                    mode: 0o400,
+                    owner: None,
+                    genf: Box::new(|| timer_list().into_bytes()),
+                }),
+                // No vmalloc: the kernel heap is in the direct map.
+                "vmallocinfo" => Arc::new(GenFile {
+                    ino,
+                    mode: 0o400,
+                    owner: None,
+                    genf: Box::new(Vec::new),
+                }),
                 "kpagecount" => Arc::new(KpageFile { ino, which: 0 }),
                 "kpageflags" => Arc::new(KpageFile { ino, which: 1 }),
                 "kpagecgroup" => Arc::new(KpageFile { ino, which: 2 }),

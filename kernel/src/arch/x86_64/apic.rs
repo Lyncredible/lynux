@@ -149,6 +149,11 @@ pub fn calibrate_timer() {
     TIMER_PER_MS.store((used / 10).max(1), Ordering::Relaxed);
 }
 
+/// LAPIC timer counts per second (after the divide-by-16).
+pub fn timer_hz() -> u64 {
+    TIMER_PER_MS.load(Ordering::Relaxed) as u64 * 1000
+}
+
 /// Periodic timer at HZ on this CPU.
 pub fn start_timer() {
     let per_tick = TIMER_PER_MS.load(Ordering::Relaxed) * 1000 / super::time::HZ as u32;

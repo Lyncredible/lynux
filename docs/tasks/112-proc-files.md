@@ -81,8 +81,11 @@ machine, time or pids are left out).
   reserved (not RAM, never allocated), zero page, buddy heads (as
   buddyinfo splits free runs), user pages as anonymous (exclusive while
   mapped once); other kernel memory has none, page cache pages included.
-- [ ] The rest of /proc's top level (kallsyms, kcore, timer_list,
-  vmallocinfo). crypto lists Linux's built-in
+- [x] timer_list in Linux's v0.10 layout for Lynux's periodic tick (PIT
+  on CPU 0, LAPIC elsewhere, no broadcast device), sleeping tasks as
+  hrtimer_wakeup timers; vmallocinfo empty (no vmalloc). Test
+  `proctimer` checks layout and invariants against Linux 7.0.
+- [ ] The rest of /proc's top level (kallsyms, kcore). crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
