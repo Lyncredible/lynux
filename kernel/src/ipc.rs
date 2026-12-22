@@ -559,8 +559,16 @@ pub fn sys_shmdt(addr: u64) -> KResult<u64> {
             .map(|(_, v)| v)
             .filter(|v| attached_at(v) && v.end <= end)
             .filter(|v| v.file.as_ref().is_some_and(|f| Arc::ptr_eq(f, &node)))
+            // Sealed parts stay, silently (do_vma_munmap fails; shmdt
+            // still returns 0).
+            .filter(|v| !v.sealed)
             .map(|v| (v.start, v.end))
             .collect();
+        // All sealed: nothing detached, so no detach recorded (Linux
+        // updates shm_dtime as each mapping closes).
+        if parts.is_empty() {
+            return Ok(0);
+        }
         for (s, e) in parts {
             m.unmap(s, e);
         }
