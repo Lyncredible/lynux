@@ -1468,6 +1468,21 @@ def register(test):
         'restored: msg_max=10 msgsize_max=8192 queues_max=256 msg_default=10 msgsize_default=8192',
         'TEST PASS mqsysctl',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("ctlpwrite", "init=/tests/ctlpwrite", [
+        '/proc/sys/fs/mqueue/msg_max: pread 1 errno 0, pwrite at 0 2 errno 0 [7], at 1 2 errno 0 [7], position 0',
+        '/proc/sys/fs/pipe-max-size: pread 1 errno 0, pwrite at 0 8 errno 0 [1048576], at 1 8 errno 0 [1048576], position 0',
+        '/proc/sys/fs/lease-break-time: pread 1 errno 0, pwrite at 0 3 errno 0 [45], at 1 3 errno 0 [45], position 0',
+        '/proc/sys/kernel/perf_event_paranoid: pread 1 errno 0, pwrite at 0 2 errno 0 [3], at 1 2 errno 0 [3], position 0',
+        '/proc/sys/vm/swappiness: pread 1 errno 0, pwrite at 0 3 errno 0 [61], at 1 3 errno 0 [61], position 0',
+        '/proc/sys/kernel/hostname: pread 1 errno 0, pwrite at 0 3 errno 0 [hh], at 1 3 errno 0 [hzz], position 0',
+        '/proc/self/oom_score_adj: pread 1 errno 0, pwrite at 0 2 errno 0 [5], at 1 2 errno 0 [7], position 0',
+        '/proc/self/comm: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
+        '/proc/self/timens_offsets: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
+        '/proc/self/setgroups: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
+        '/proc/self/uid_map: pread 1 errno 0, pwrite at 0 -1 errno 29, at 1 -1 errno 29, position 0',
+        'TEST PASS ctlpwrite',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
