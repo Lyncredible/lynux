@@ -114,77 +114,94 @@ pub fn size() -> u64 {
         .unwrap_or(data_off)
 }
 
-/// Copy `n` bytes of live kernel memory at `src` to `dst`. They may
-/// overlap: `dst` is a kernel buffer, and the heap is in the direct map
-/// kcore exposes. So it goes byte by byte, with volatile accesses, in the
-/// direction memmove takes (overlapping bytes are read before they are
-/// written). Memory other CPUs change meanwhile reads as whatever bytes
-/// were there at each moment: a snapshot, as Linux's kcore gives.
-///
-/// # Safety
-/// Both ranges must be mapped; `dst` writable and not otherwise borrowed.
-pub unsafe fn copy_live(src: *const u8, dst: *mut u8, n: usize) {
-    unsafe {
-        if (dst as usize) <= (src as usize) {
-            for i in 0..n {
-                dst.add(i).write_volatile(src.add(i).read_volatile());
-            }
-        } else {
-            for i in (0..n).rev() {
-                dst.add(i).write_volatile(src.add(i).read_volatile());
-            }
-        }
-    }
+/// What part of the file a stretch of a read covers.
+enum Part {
+    /// Header bytes from this offset.
+    Header(usize),
+    /// Memory at this address.
+    Live(u64),
+    /// Outside every segment: zeros.
+    Hole,
 }
 
+/// Read file bytes at `off`. Past the header the source address rises
+/// with the offset (`BASE` + offset - data offset), so the read is one
+/// memmove from a contiguous range: when the destination lies above that
+/// range's start it may overlap later source bytes, and the whole read
+/// runs backward, last page first. Live memory is moved by
+/// `arch::mem::copy_raw`: whatever bytes it holds at that moment.
 pub fn read(off: u64, buf: &mut [u8]) -> usize {
     let (h, segs, data_off) = header();
     let len = buf.len();
     // Written only through this pointer: the memory read may be `buf`.
     let dst = buf.as_mut_ptr();
+    let mut parts = Vec::new();
     let mut done = 0;
     while done < len {
         let o = off + done as u64;
         let left = len - done;
-        let d = unsafe { dst.add(done) };
         if o < data_off {
             let n = left.min((data_off - o) as usize);
-            unsafe { core::ptr::copy_nonoverlapping(h.as_ptr().add(o as usize), d, n) };
+            parts.push((done, n, Part::Header(o as usize)));
             done += n;
             continue;
         }
         let va = (o - data_off).wrapping_add(BASE);
-        let seg = segs.iter().find(|&&(s, _, sz)| s <= va && va < s + sz);
-        // Up to the page's end, so each copy stays in one segment page.
         let n = left.min((PAGE - va % PAGE) as usize);
-        match seg {
-            Some(_) => unsafe { copy_live(va as *const u8, d, n) },
-            None => unsafe { core::ptr::write_bytes(d, 0, n) },
-        }
+        let live = segs.iter().any(|&(s, _, sz)| s <= va && va < s + sz);
+        parts.push((done, n, if live { Part::Live(va) } else { Part::Hole }));
         done += n;
+    }
+    let start = off as i128 - data_off as i128 + BASE as i128;
+    let backward = dst as usize as i128 > start;
+    let run = |&(at, n, ref p): &(usize, usize, Part)| unsafe {
+        let d = dst.add(at);
+        match *p {
+            // A fresh buffer: never the destination.
+            Part::Header(o) => core::ptr::copy_nonoverlapping(h.as_ptr().add(o), d, n),
+            Part::Live(va) => crate::arch::mem::copy_raw(d, va as *const u8, n, backward),
+            Part::Hole => core::ptr::write_bytes(d, 0, n),
+        }
+    };
+    if backward {
+        parts.iter().rev().for_each(run);
+    } else {
+        parts.iter().for_each(run);
     }
     done
 }
 
 /// Self test (`test=kcore`): reads whose source overlaps the destination
-/// buffer, both ways, give the bytes as they were (memmove's result).
+/// buffer, forward and backward, across page boundaries, give the bytes
+/// as they were (memmove's result).
 pub fn ktest() {
-    let mut v: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+    const N: usize = 8000;
+    let mut v: Vec<u8> = alloc::vec![0; 4 * PAGE as usize];
+    // A page-aligned spot with N + 100 bytes after it.
+    let a = (v.as_ptr() as u64).next_multiple_of(PAGE) as usize - v.as_ptr() as usize;
+    let fill = |v: &mut Vec<u8>| {
+        for (i, b) in v.iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+    };
+    fill(&mut v);
     let orig = v.clone();
     let (_, _, data_off) = header();
     // The file offset of a direct-map address.
     let off = |p: *const u8| p as u64 - BASE + data_off;
-    // Source 100 bytes past the destination: a forward overlap.
-    let src = unsafe { v.as_ptr().add(100) };
-    let o = off(src);
-    let n = read(o, &mut v[..4000]);
-    assert_eq!(n, 4000);
-    assert_eq!(&v[..4000], &orig[100..4100], "forward overlap");
-    // Source 100 bytes before the destination: a backward overlap.
-    v.copy_from_slice(&orig);
-    let o = off(v.as_ptr());
-    let n = read(o, &mut v[100..4100]);
-    assert_eq!(n, 4000);
-    assert_eq!(&v[100..4100], &orig[..4000], "backward overlap");
+    // Source 100 bytes above the destination: forward.
+    let o = off(unsafe { v.as_ptr().add(a + 100) });
+    assert_eq!(read(o, &mut v[a..a + N]), N);
+    assert_eq!(&v[a..a + N], &orig[a + 100..a + 100 + N], "forward overlap");
+    // Page-aligned source, destination 100 bytes above it: backward,
+    // crossing a page.
+    fill(&mut v);
+    let o = off(unsafe { v.as_ptr().add(a) });
+    assert_eq!(read(o, &mut v[a + 100..a + 100 + N]), N);
+    assert_eq!(
+        &v[a + 100..a + 100 + N],
+        &orig[a..a + N],
+        "backward overlap"
+    );
     crate::kprintln!("kcore overlap ok");
 }
