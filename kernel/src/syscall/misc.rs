@@ -1043,9 +1043,19 @@ pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
 }
 
 /// Filesystem types in /proc/filesystems order, for sysfs(2).
-pub const FS_TYPES: [&str; 10] = [
+const FS_TYPES: [&str; 10] = [
     "sysfs", "tmpfs", "proc", "cgroup2", "ramfs", "mqueue", "devpts", "ext2", "ext3", "ext4",
 ];
+
+/// FS_TYPES, then binfmt_misc once mounted (Linux's module registers it
+/// then, at the end of the list).
+pub fn fs_types() -> alloc::vec::Vec<&'static str> {
+    let mut v = FS_TYPES.to_vec();
+    if crate::fs::binfmt_misc::LOADED.load(core::sync::atomic::Ordering::Relaxed) {
+        v.push("binfmt_misc");
+    }
+    v
+}
 
 /// quotactl(2): quotas are not enabled; validate type, Q_SYNC(NULL) and block device.
 pub fn sys_quotactl(cmd: u32, special: u64, _id: u32, _addr: u64) -> KResult<u64> {
@@ -1186,20 +1196,21 @@ pub fn sys_sysfs(option: i32, a1: u64, a2: u64) -> KResult<u64> {
     match option {
         1 => {
             let name = uaccess::read_cstr(a1, 4096)?;
-            FS_TYPES
+            fs_types()
                 .iter()
                 .position(|t| *t == name)
                 .map(|i| i as u64)
                 .ok_or(EINVAL)
         }
         2 => {
-            let t = FS_TYPES.get(a1 as usize).ok_or(EINVAL)?;
+            let types = fs_types();
+            let t = types.get(a1 as usize).ok_or(EINVAL)?;
             let mut b = alloc::vec::Vec::from(t.as_bytes());
             b.push(0);
             uaccess::write_bytes(a2, &b)?;
             Ok(0)
         }
-        3 => Ok(FS_TYPES.len() as u64),
+        3 => Ok(fs_types().len() as u64),
         _ => Err(EINVAL),
     }
 }

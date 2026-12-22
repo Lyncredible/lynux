@@ -218,7 +218,15 @@ pub(super) fn known_param(ty: &str, key: &str) -> bool {
 }
 
 const FS_TYPES: &[&str] = &[
-    "ext2", "ext3", "ext4", "tmpfs", "proc", "sysfs", "cgroup2", "devpts",
+    "ext2",
+    "ext3",
+    "ext4",
+    "tmpfs",
+    "proc",
+    "sysfs",
+    "cgroup2",
+    "devpts",
+    "binfmt_misc",
 ];
 
 /// fsopen(2).
@@ -230,6 +238,10 @@ pub fn sys_fsopen(name: u64, flags: u32) -> KResult<u64> {
     let ty = uaccess::read_cstr(name, 256)?;
     if !FS_TYPES.contains(&ty.as_str()) {
         return Err(ENODEV);
+    }
+    // Linux loads the binfmt_misc module here (get_fs_type).
+    if ty == "binfmt_misc" {
+        crate::fs::binfmt_misc::LOADED.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     new_ctx(
         Ctx {

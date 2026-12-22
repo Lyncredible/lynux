@@ -6443,7 +6443,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "filesystems" => genf(ino, || {
                     // The same order as sysfs(2) indexes.
                     let mut out = String::new();
-                    for t in crate::syscall::misc::FS_TYPES {
+                    for t in crate::syscall::misc::fs_types() {
                         let dev = if t.starts_with("ext") { "" } else { "nodev" };
                         out.push_str(&alloc::format!("{dev}\t{t}\n"));
                     }
@@ -7734,9 +7734,26 @@ fn sys_dir() -> Arc<dyn Node> {
                     v.push(("nr_open".to_string(), Kind::File));
                     v.extend(generic_children("fs"));
                     v.push(("mqueue".to_string(), Kind::Dir));
+                    v.push(("binfmt_misc".to_string(), Kind::Dir));
                     v
                 }),
                 get: Box::new(|n| {
+                    // register_sysctl_mount_point: an empty directory for
+                    // binfmt_misc to be mounted on.
+                    if n == "binfmt_misc" {
+                        return Ok(Arc::new(Dir {
+                            order: DirOrder::Name,
+                            ino: 171,
+                            mode: 0o555,
+                            owner: None,
+
+                            count_subdirs: false,
+                            self_access: false,
+                            parent: None,
+                            list: Box::new(Vec::new),
+                            get: Box::new(|_| Err(ENOENT)),
+                        }) as Arc<dyn Node>);
+                    }
                     if n == "mqueue" {
                         use crate::mqueue::SYSCTLS;
                         return Ok(Arc::new(Dir {

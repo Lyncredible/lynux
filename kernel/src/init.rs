@@ -186,12 +186,17 @@ pub fn start(cmdline: &str) {
     register_process(&p);
     let tid = alloc_tid();
     assert_eq!(tid, 1);
-    let (node, ipath, argv, exe) =
-        crate::exec::resolve_script(node, init.clone(), argv).expect("init script");
+    let crate::exec::Script {
+        node,
+        path: ipath,
+        argv,
+        exe,
+        ..
+    } = crate::exec::resolve_script(node, init.clone(), init.clone(), argv).expect("init script");
     // PID 1 is spawned with the kernel's (root) credentials; set-id bits on
     // the init binary are not honored, so no secure exec.
     let cred = *crate::task::current().process.cred.lock();
-    let img = match crate::exec::load(&node, &ipath, &argv, &env, &cred, false) {
+    let img = match crate::exec::load(&node, &ipath, &argv, &env, &cred, false, None) {
         Ok(i) => i,
         Err(e) => {
             kprintln!("failed to load init {}: {:?}", init, e);

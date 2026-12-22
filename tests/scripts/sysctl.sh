@@ -10,9 +10,9 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 DD=dd; [ -x /usr/bin/gnudd ] && DD=gnudd; export DD
 cd /proc/sys
 for d in fs fs/epoll fs/fanotify fs/inotify fs/quota fs/verity kernel kernel/keys kernel/pty kernel/random kernel/seccomp user; do
-    # binfmt_misc and fuse are left out: Lynux has neither.
+    # fuse is left out: Lynux has none.
     l=$(for f in "$d"/*; do
-        case "${f##*/}" in binfmt_misc | fuse) continue ;; esac
+        case "${f##*/}" in fuse) continue ;; esac
         printf '%s:%s ' "${f##*/}" "$(stat -c %a "$f")"
     done)
     echo "ABI ls $d $l"

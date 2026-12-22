@@ -1,5 +1,6 @@
 //! Virtual filesystem layer.
 pub mod acl;
+pub mod binfmt_misc;
 pub mod cpio;
 pub mod ext2;
 pub mod live;
