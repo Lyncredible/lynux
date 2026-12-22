@@ -4,9 +4,16 @@ The crates.io release, with `src`, `build.rs`, the license and README.
 The manifest drops the example, test and bench targets, the
 dev-dependencies and the release profile.
 
-One change: `src/iface/interface/mod.rs`'s IPv6 transmit path calls
-`TxToken::set_meta`, as the IPv4 one does, so the driver can set the
-traffic class (IPV6_TCLASS) of the datagram it belongs to.
+Changes, so the driver can set each packet's TOS / traffic class:
+
+- `src/iface/interface/mod.rs`: the IPv6 transmit path calls
+  `TxToken::set_meta`, as the IPv4 one does.
+- `src/socket/tcp.rs`: `Socket::set_meta_id` sets the packet id given
+  with every segment the socket sends (it was always 0); its `unused_mut`
+  expectation on `packet_meta` goes (it is always mutated now).
+- `src/iface/interface/{mod,tcp}.rs`: a TCP socket's immediate reply to
+  a received segment (`process_tcp`, then `dispatch`) carries the
+  socket's packet id too (`InterfaceInner::reply_meta_id`).
 
 Check against the release:
 

@@ -738,6 +738,27 @@ def register(test):
         "round 3: sent 16, received 16",
         "TEST PASS udpclose",
     ], initrd="build/rootfs-base.cpio"),
+    test("tcptos", "init=/tests/tcptos", [
+        'v4 client set 0x29 reads 0x28',
+        'v4 accepted IP_TOS 0x48',
+        'v4 client SYN 0x28, segments: 0x28',
+        'v4 server SYN-ACK 0x48, segments: 0x48 0x88',
+        'v4 reply to an out-of-window segment: 0x88',
+        'v6 client set 0x29 reads 0x28',
+        'v6 accepted IP_TOS 0x48 IPV6_TCLASS 0x60',
+        'v6 client SYN 0x28, segments: 0x28',
+        'v6 server SYN-ACK 0x60, segments: 0x60 0x88',
+        'v4 to v6 any client set 0x29 reads 0x28',
+        'v4 to v6 any accepted IP_TOS 0x48 IPV6_TCLASS 0x60',
+        'v4 to v6 any client SYN 0x28, segments: 0x28',
+        'v4 to v6 any server SYN-ACK 0x48, segments: 0x48 0x88',
+        'v4 to v6 any reply to an out-of-window segment: 0x88',
+        'v6 to v6 any client set 0x29 reads 0x28',
+        'v6 to v6 any accepted IP_TOS 0x48 IPV6_TCLASS 0x60',
+        'v6 to v6 any client SYN 0x28, segments: 0x28',
+        'v6 to v6 any server SYN-ACK 0x60, segments: 0x60 0x88',
+        'TEST PASS tcptos',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

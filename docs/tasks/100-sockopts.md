@@ -39,9 +39,11 @@ setsockopt accepted and forgot them.
   socket hop limit if multiple sends precede dispatch.
 - [x] UDP multicast uses IP_MULTICAST_TTL (default 1), not IP_TTL.
   See [103](103-multicast.md).
-- [ ] Still kept, not acted on: TOS on TCP segments (UDP's are set, see
-  [102](102-control-messages.md)), linger on close, user timeout,
-  KEEPCNT.
+- [x] IP_TOS / IPV6_TCLASS on TCP segments: ECN bits masked, an accepted
+  socket (and its SYN-ACK) has the listener's, changes apply to later
+  segments (test `tcptos`, as Linux 7.0; through third_party/smoltcp's
+  `set_meta_id`). UDP's: [102](102-control-messages.md).
+- [ ] Still kept, not acted on: linger on close, user timeout, KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
 - [x] close(): RST instead of FIN with SO_LINGER {1, 0} or unread data

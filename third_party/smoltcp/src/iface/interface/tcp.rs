@@ -34,9 +34,13 @@ impl InterfaceInner {
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
         {
             if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
+                // Lynux: the reply goes with the socket's packet id.
+                #[cfg(feature = "packetmeta-id")]
+                if reply.is_some() {
+                    self.reply_meta_id = tcp_socket.meta_id();
+                }
+                return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
         }
 

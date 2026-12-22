@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 static RECENT: SpinLock<VecDeque<(u32, u8, u8)>> = SpinLock::new(VecDeque::new());
 const MAX: usize = 4096;
 /// Packet ids; 0 is "none" (frames that carry no UDP datagram). 31 bits:
-/// on the way out, bit 31 marks a TOS to set (`tos_meta`).
+/// on the way out, bit 31 marks TOS values to set (`tos_meta`).
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 /// The packet id for a received Ethernet frame: noted if it carries a
@@ -66,21 +66,22 @@ pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
 
 const TOS_MARK: u32 = 1 << 31;
 
-/// Packet metadata for a datagram sent with TOS (traffic class) `tos`:
-/// smoltcp emits 0, and hands the id with the datagram to the driver
-/// (`TxToken::set_meta`; for IPv6 through third_party/smoltcp's fix),
-/// which sets it.
-pub fn tos_meta(tos: u8) -> smoltcp::phy::PacketMeta {
+/// Packet metadata for packets sent with TOS `tos4` if IPv4, traffic
+/// class `tos6` if IPv6 (a dual-stack listener's SYN-ACK can be either):
+/// smoltcp emits 0, and hands the id with the packet to the driver
+/// (`TxToken::set_meta`; for IPv6, and TCP, through third_party/smoltcp's
+/// changes), which sets the one for the packet's family.
+pub fn tos_meta(tos4: u8, tos6: u8) -> smoltcp::phy::PacketMeta {
     let mut m = smoltcp::phy::PacketMeta::default();
-    if tos != 0 {
-        m.id = TOS_MARK | tos as u32;
+    if tos4 != 0 || tos6 != 0 {
+        m.id = TOS_MARK | (tos6 as u32) << 8 | tos4 as u32;
     }
     m
 }
 
-/// The TOS `tos_meta` put in an outgoing packet's id.
-pub fn meta_tos(id: u32) -> Option<u8> {
-    (id & TOS_MARK != 0).then_some(id as u8)
+/// The (IPv4, IPv6) values `tos_meta` put in an outgoing packet's id.
+pub fn meta_tos(id: u32) -> Option<(u8, u8)> {
+    (id & TOS_MARK != 0).then_some((id as u8, (id >> 8) as u8))
 }
 
 /// Set the TOS (IPv4, with the header checksum) or traffic class (IPv6)

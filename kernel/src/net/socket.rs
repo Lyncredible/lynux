@@ -394,6 +394,10 @@ pub struct Tune {
     pub nodelay: bool,
     hop: Option<u8>,
     keepalive: Option<u64>,
+    /// IP_TOS and IPV6_TCLASS: a packet carries its family's (a
+    /// dual-stack listener's spare doesn't know the peer's yet).
+    tos4: u8,
+    tos6: u8,
 }
 
 impl Tune {
@@ -414,6 +418,8 @@ impl Tune {
                 get(0, IP_TTL)
             }
             .map(|v| v.max(1) as u8),
+            tos4: get(0, IP_TOS).unwrap_or(0) as u8,
+            tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
                 get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
                     as u64
@@ -424,6 +430,7 @@ impl Tune {
     pub fn tcp(&self, t: &mut tcp::Socket) {
         t.set_nagle_enabled(!self.nodelay);
         t.set_hop_limit(self.hop);
+        t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         // Only on a change: smoltcp winds its timer up on each call.
         let ka = self.keepalive.map(smoltcp::time::Duration::from_secs);
         if t.keep_alive() != ka {
@@ -563,9 +570,12 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (0, IP_TTL) if !(1..=255).contains(&v) => return Err(EINVAL),
         (0, IP_MTU_DISCOVER) if !(0..=5).contains(&v) => return Err(EINVAL),
+        // TCP keeps the ECN bits its own (none here), as Linux.
+        (0, IP_TOS) if stream => v & 0xfc,
         (0, IP_TOS) => v & 0xff,
         (IPPROTO_IPV6, IPV6_TCLASS) if v == -1 => 0,
         (IPPROTO_IPV6, IPV6_TCLASS) if !(0..=255).contains(&v) => return Err(EINVAL),
+        (IPPROTO_IPV6, IPV6_TCLASS) if stream => v & 0xfc,
         (0, 11 | 15 | 19 | 24) => (v != 0) as i32,
         _ => v,
     };
@@ -1031,7 +1041,7 @@ impl InetSocket {
                     let meta = udp::UdpMetadata {
                         endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
                         local_address: Some(IpAddress::Ipv4(src)),
-                        meta: super::rxmeta::tos_meta(tos),
+                        meta: super::rxmeta::tos_meta(tos, tos),
                     };
                     let r = u.send_slice(buf, meta);
                     Tune::of(&st, false).udp(u);
@@ -1134,7 +1144,7 @@ impl InetSocket {
                 let meta = udp::UdpMetadata {
                     endpoint: dest,
                     local_address: None,
-                    meta: super::rxmeta::tos_meta(tos),
+                    meta: super::rxmeta::tos_meta(tos, tos),
                 };
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
@@ -2018,8 +2028,8 @@ impl SocketOps for InetSocket {
                 set_stored(&mut st, self.stream, level, name, val)?;
                 if matches!(
                     (level, name),
-                    (0, IP_TTL)
-                        | (IPPROTO_IPV6, IPV6_UNICAST_HOPS)
+                    (0, IP_TTL | IP_TOS)
+                        | (IPPROTO_IPV6, IPV6_UNICAST_HOPS | IPV6_TCLASS)
                         | (SOL_SOCKET, SO_KEEPALIVE)
                         | (IPPROTO_TCP, TCP_KEEPIDLE)
                 ) {

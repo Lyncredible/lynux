@@ -160,7 +160,7 @@ pub struct TxQueue {
     /// The namespace it belongs to (packet socket taps).
     pub ns_id: u64,
     /// The TOS for the frame being sent (`rxmeta::tos_meta`).
-    tos: Option<u8>,
+    tos: Option<(u8, u8)>,
 }
 
 /// An IPv4 frame?
@@ -458,7 +458,8 @@ impl phy::TxToken for TxToken<'_> {
         t.reclaim();
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
-        if let Some(tos) = t.tos.take() {
+        if let Some((tos4, tos6)) = t.tos.take() {
+            let tos = if is_ip4(&frame) { tos4 } else { tos6 };
             super::rxmeta::set_tos(&mut frame, tos);
         }
         if is_ip4(&frame) {
