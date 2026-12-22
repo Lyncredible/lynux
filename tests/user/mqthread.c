@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static char cookie[32];
@@ -49,6 +50,8 @@ static void none(const char *label, int s) {
 }
 
 static void err(const char *label, long r) { printf("%s: %ld errno %d\n", label, r, r < 0 ? errno : 0); }
+
+static void tick(int sig) { (void)sig; }
 
 static volatile int ran;
 static volatile int seen_val;
@@ -111,6 +114,48 @@ int main(void) {
     for (int i = 0; i < 200 && !ran; i++)
         usleep(10000);
     printf("glibc thread ran %d value %d\n", ran, seen_val);
+    // Backpressure: each cookie is charged to the socket from registration
+    // on. With removals left unread, a registration finally blocks (here:
+    // interrupted by a timer); reading makes room again.
+    int s2 = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tick;
+    sigaction(SIGALRM, &sa, 0);
+    int n = 0, e = 0;
+    for (; n < 20000; n++) {
+        struct itimerval it = {{0, 0}, {0, 200000}};
+        setitimer(ITIMER_REAL, &it, 0);
+        long r = notify(q, SIGEV_THREAD, s2, cookie);
+        e = errno;
+        struct itimerval off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &off, 0);
+        if (r < 0)
+            break;
+        syscall(SYS_mq_notify, q, 0);
+    }
+    printf("full: blocked after over 100 removals %d, errno %d\n", n > 100 && n < 20000, e);
+    int qd = q;
+    struct pollfd pq = {s2, POLLIN, 0};
+    unsigned char b[64];
+    recv(s2, b, sizeof b, 0);
+    struct itimerval it = {{0, 0}, {0, 200000}};
+    setitimer(ITIMER_REAL, &it, 0);
+    long r = notify(qd, SIGEV_THREAD, s2, cookie);
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_REAL, &off, 0);
+    printf("after reading one: %ld\n", r);
+    // Its cookie arrives on removal, after the n queued ones.
+    syscall(SYS_mq_notify, q, 0);
+    int got2 = 0, bad = 0;
+    while (poll(&pq, 1, 0) == 1 && recv(s2, b, sizeof b, MSG_DONTWAIT) == 32) {
+        got2++;
+        bad += b[31] != 2 || memcmp(b, cookie, 31);
+    }
+    printf("drained: all %d, removed cookies %d\n", got2 == n, bad == 0);
+    printf("register after draining: %ld\n", notify(q, SIGEV_THREAD, s2, cookie));
+    syscall(SYS_mq_notify, q, 0);
+    close(s2);
     printf("TEST PASS mqthread\n");
     return 0;
 }

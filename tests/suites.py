@@ -1406,6 +1406,10 @@ def register(test):
         'after its socket closed: 0 errno 0',
         'glibc mq_notify: 0 errno 0',
         'glibc thread ran 1 value 77',
+        'full: blocked after over 100 removals 1, errno 4',
+        'after reading one: 0',
+        'drained: all 1, removed cookies 1',
+        'register after draining: 0',
         'TEST PASS mqthread',
     ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")

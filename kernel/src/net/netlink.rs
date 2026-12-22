@@ -117,11 +117,73 @@ pub fn proc_net(net_id: u64) -> alloc::string::String {
     out
 }
 
+/// A datagram of `len` bytes charged to a netlink socket's receive buffer
+/// before it is sent (netlink_attachskb), as mq_notify's SIGEV_THREAD
+/// cookie is from registration on. Sending moves the charge to the queued
+/// datagram; dropping it unsent releases the charge.
+pub struct Charged {
+    sock: Arc<dyn Node>,
+    len: usize,
+    sent: bool,
+}
+
+impl Charged {
+    /// netlink_attachskb: charge `len` bytes to `sock` (a netlink socket),
+    /// waiting while its receive buffer is over the limit.
+    pub fn new(sock: Arc<dyn Node>, len: usize) -> KResult<Charged> {
+        let nl = sock
+            .as_any()
+            .downcast_ref::<NetlinkSocket>()
+            .ok_or(EINVAL)?;
+        wait(None, || {
+            let mut i = nl.inner.lock();
+            if i.queued + i.reserved > RCVBUF {
+                return None;
+            }
+            i.reserved += len;
+            Some(Ok(()))
+        })?;
+        Ok(Charged {
+            sock,
+            len,
+            sent: false,
+        })
+    }
+
+    fn nl(&self) -> &NetlinkSocket {
+        self.sock.as_any().downcast_ref::<NetlinkSocket>().unwrap()
+    }
+
+    /// netlink_sendskb: queue `d` (`len` bytes) as one datagram, past the
+    /// socket filter, on the charge already made.
+    pub fn send(mut self, d: Vec<u8>) {
+        {
+            let mut i = self.nl().inner.lock();
+            i.reserved -= self.len;
+            i.queued += d.len();
+            i.rx.push_back(d);
+        }
+        self.sent = true;
+        super::wake();
+    }
+}
+
+impl Drop for Charged {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.nl().inner.lock().reserved -= self.len;
+            super::wake();
+        }
+    }
+}
+
 struct Inner {
     pid: u32,
     groups: u32,
     rx: VecDeque<Vec<u8>>,
     queued: usize,
+    /// Bytes charged to datagrams not yet queued (mq_notify cookies).
+    reserved: usize,
 }
 
 pub struct NetlinkSocket {
@@ -156,6 +218,7 @@ impl NetlinkSocket {
                 groups: 0,
                 rx: VecDeque::new(),
                 queued: 0,
+                reserved: 0,
             }),
             filter: Default::default(),
         });
@@ -234,17 +297,6 @@ impl NetlinkSocket {
         }
         super::wake();
         Ok(())
-    }
-
-    /// netlink_sendskb: queue `d` as one datagram, past the socket filter
-    /// and receive buffer (mq_notify's SIGEV_THREAD cookie).
-    pub fn send_raw(&self, d: Vec<u8>) {
-        {
-            let mut i = self.inner.lock();
-            i.queued += d.len();
-            i.rx.push_back(d);
-        }
-        super::wake();
     }
 
     /// Handle every message of a request datagram, queueing the replies.
@@ -965,6 +1017,11 @@ impl SocketOps for NetlinkSocket {
                 let m = i.rx.pop_front();
                 if let Some(m) = &m {
                     i.queued = i.queued.saturating_sub(m.len());
+                    // Room for a charge waiting in Charged::new.
+                    if i.reserved > 0 {
+                        drop(i);
+                        super::wake();
+                    }
                 }
                 m
             };

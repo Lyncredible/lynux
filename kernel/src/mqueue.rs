@@ -70,8 +70,8 @@ struct Notify {
     how: i32,
     signo: u32,
     value: u64,
-    /// SIGEV_THREAD: the netlink socket and the 32-byte cookie sent to it.
-    thread: Option<(Arc<dyn Node>, [u8; NOTIFY_COOKIE_LEN])>,
+    /// SIGEV_THREAD: the cookie, charged to the netlink socket it goes to.
+    thread: Option<(crate::net::netlink::Charged, [u8; NOTIFY_COOKIE_LEN])>,
 }
 
 const NOTIFY_COOKIE_LEN: usize = 32;
@@ -80,16 +80,10 @@ const NOTIFY_REMOVED: u8 = 2;
 
 impl Notify {
     /// SIGEV_THREAD: send the cookie, its last byte set to `state`.
-    fn send_cookie(&self, state: u8) {
-        if let Some((sock, cookie)) = &self.thread {
-            let mut c = *cookie;
+    fn send_cookie(&mut self, state: u8) {
+        if let Some((charged, mut c)) = self.thread.take() {
             c[NOTIFY_COOKIE_LEN - 1] = state;
-            if let Some(s) = sock
-                .as_any()
-                .downcast_ref::<crate::net::netlink::NetlinkSocket>()
-            {
-                s.send_raw(c.to_vec());
-            }
+            charged.send(c.to_vec());
         }
     }
 }
@@ -231,7 +225,7 @@ impl Node for Queue {
             }
         };
         // remove_notification, outside the queue's lock.
-        if let Some(n) = removed {
+        if let Some(mut n) = removed {
             n.send_cookie(NOTIFY_REMOVED);
         }
     }
@@ -535,7 +529,7 @@ pub fn sys_mq_timedsend(fd: i32, ptr: u64, len: u64, prio: u32, ts: u64) -> KRes
     }))?;
     q.touch();
     q.changed();
-    if let Some(nt) = note {
+    if let Some(mut nt) = note {
         nt.send_cookie(NOTIFY_WOKENUP);
         if nt.how == SIGEV_SIGNAL {
             if let Some(p) = nt.owner.upgrade() {
@@ -620,14 +614,12 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
             if sock.as_socket().is_none() {
                 return Err(ENOTSOCK);
             }
-            if sock
-                .as_any()
-                .downcast_ref::<crate::net::netlink::NetlinkSocket>()
-                .is_none()
-            {
-                return Err(EINVAL);
-            }
-            Some((sock, c))
+            // netlink_attachskb: EINVAL for another family; waits while the
+            // socket's receive buffer is full.
+            Some((
+                crate::net::netlink::Charged::new(sock, NOTIFY_COOKIE_LEN)?,
+                c,
+            ))
         } else {
             None
         };
@@ -643,7 +635,7 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
     match ev {
         None => {
             if m.notify.as_ref().is_some_and(|x| x.owner_pid == pid)
-                && let Some(n) = m.notify.take()
+                && let Some(mut n) = m.notify.take()
             {
                 drop(m);
                 n.send_cookie(NOTIFY_REMOVED);
@@ -655,7 +647,7 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
                     return Err(EBUSY);
                 }
             }
-            m.notify = Some(Notify {
+            let old = m.notify.replace(Notify {
                 owner: Arc::downgrade(&me.process),
                 owner_pid: pid,
                 how,
@@ -663,6 +655,10 @@ pub fn sys_mq_notify(fd: i32, sevp: u64) -> KResult<u64> {
                 value,
                 thread,
             });
+            // A dead owner's registration: its charge is released outside
+            // the queue's lock.
+            drop(m);
+            drop(old);
         }
     }
     Ok(0)
