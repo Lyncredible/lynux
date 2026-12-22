@@ -110,6 +110,9 @@ struct Key {
     perm: u32,
     revoked: bool,
     invalidated: bool,
+    /// Negatively instantiated (KEY_FLAG_NEGATIVE): searches stop at it
+    /// with ENOKEY.
+    negative: bool,
     expiry_ns: Option<u64>,
     payload: Vec<u8>,
     children: Vec<i32>,
@@ -237,6 +240,7 @@ impl KeyStore {
                 perm,
                 revoked: false,
                 invalidated: false,
+                negative: false,
                 expiry_ns: None,
                 payload,
                 children: Vec::new(),
@@ -305,6 +309,10 @@ impl KeyStore {
         }
         if !s.no_perm && key_perm(k, s.c, s.possessed, SEARCH).is_err() {
             s.skipped = EACCES;
+            return false;
+        }
+        if !s.no_state && k.negative {
+            s.skipped = ENOKEY;
             return false;
         }
         true
@@ -671,12 +679,84 @@ pub fn sys_request_key(
         None
     };
     let ty = KeyType::parse(&ty_str).ok_or(ENOKEY)?;
-    let serial = st.search_process(&c, &|k: &Key| k.ty == ty && k.desc == desc, false)?;
+    let serial = match st.search_process(&c, &|k: &Key| k.ty == ty && k.desc == desc, false) {
+        Ok(s) => s,
+        Err(e) if e == ENOKEY && callout_ptr != 0 => {
+            // A live negative key is the answer until it expires.
+            let neg =
+                |k: &Key| k.ty == ty && k.desc == desc && k.negative && !k.revoked && !k.expired();
+            if st.search_process(&c, &neg, true).is_ok() {
+                return Err(ENOKEY);
+            }
+            return construct(&mut st, &c, ty, desc, dest);
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(dest) = dest {
         key_perm(&st.keys[&serial], &c, true, LINK)?;
         st.link_key(&c, dest, serial)?;
     }
     Ok(serial as u64)
+}
+
+/// Seconds a key whose construction failed stays negative (Linux
+/// key_negative_timeout).
+const NEGATIVE_TIMEOUT_S: u64 = 60;
+
+/// construct_key_and_link with no /sbin/request-key: the key is made and
+/// linked into the destination, the upcall fails (exec's ENOENT), and the
+/// key is negated for NEGATIVE_TIMEOUT_S.
+fn construct(
+    st: &mut KeyStore,
+    c: &Caller,
+    ty: KeyType,
+    desc: String,
+    dest: Option<i32>,
+) -> KResult<u64> {
+    if ty == KeyType::Keyring {
+        return Err(EPERM);
+    }
+    let dest = match dest {
+        Some(d) => d,
+        None => {
+            let d = default_dest(st, c);
+            key_perm(&st.keys[&d], c, true, WRITE)?;
+            d
+        }
+    };
+    let s = st.alloc_key(ty, desc, c.fsuid, c.fsgid, ty.default_perm(), Vec::new());
+    if let Err(e) = st.link_key(c, dest, s) {
+        st.keys.remove(&s);
+        return Err(e);
+    }
+    let k = st.keys.get_mut(&s).unwrap();
+    k.negative = true;
+    k.expiry_ns = Some(crate::arch::time::monotonic_ns() + NEGATIVE_TIMEOUT_S * 1_000_000_000);
+    Err(ENOENT)
+}
+
+/// construct_get_dest_keyring for no destination: by the request-key
+/// default (KEYCTL_SET_REQKEY_KEYRING), falling through the thread,
+/// process and session keyrings to the user-session keyring.
+fn default_dest(st: &mut KeyStore, c: &Caller) -> i32 {
+    let me = current();
+    let jit = me.process.keys.lock().jit;
+    let thread = me.inner.lock().thread_keyring;
+    let (process, session) = {
+        let pk = me.process.keys.lock();
+        (pk.process, pk.session)
+    };
+    let chain: [Option<i32>; 3] = match jit {
+        0 | 1 | 7 => [thread, process, session],
+        2 => [None, process, session],
+        3 => [None, None, session],
+        _ => [None, None, None],
+    };
+    if let Some(d) = chain.into_iter().flatten().next() {
+        return d;
+    }
+    let (user, user_session) = st.user_rings(c.uid);
+    if jit == 4 { user } else { user_session }
 }
 
 /// /proc/keys as Linux's proc_keys_show: the keys the reader may view
@@ -712,16 +792,19 @@ pub fn proc_keys() -> String {
                 }
             }
         };
+        // A negative user or logon key shows no length (user_describe).
         let detail = match k.ty {
-            KeyType::Keyring if k.children.is_empty() => "empty".to_string(),
-            KeyType::Keyring => k.children.len().to_string(),
-            _ if k.revoked => "0".to_string(),
-            _ => k.payload.len().to_string(),
+            KeyType::Keyring if k.children.is_empty() => ": empty".to_string(),
+            KeyType::Keyring => format!(": {}", k.children.len()),
+            _ if k.negative => String::new(),
+            _ if k.revoked => ": 0".to_string(),
+            _ => format!(": {}", k.payload.len()),
         };
         out += &format!(
-            "{:08x} I{}-Q--- {:>5} {:>4} {:08x} {:>5} {:>5} {:<9} {}: {}\n",
+            "{:08x} I{}-Q-{}- {:>5} {:>4} {:08x} {:>5} {:>5} {:<9} {}{}\n",
             serial,
             if k.revoked { 'R' } else { '-' },
+            if k.negative { 'N' } else { '-' },
             1,
             timeout,
             k.perm,

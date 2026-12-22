@@ -21,8 +21,12 @@
   keyrings `1f3f0000` with no group); random serials; named session
   keyrings shared by name, gated by SEARCH; `ELOOP` for too-deep links;
   `CAPABILITIES` = `ff 07`.
-- [ ] No `/sbin/request-key` upcall: `request_key` with callout info returns
-  `ENOKEY` without creating a negative key in the default reqkey keyring.
+- [x] No `/sbin/request-key` upcall, as a Linux system without one:
+  `request_key` with callout info makes the key in the destination (or
+  the request-key default) keyring, the upcall fails with `ENOENT`, and
+  the key is negative for 60 s (`/proc/keys` flag N): later requests and
+  searches get `ENOKEY`. A keyring type is `EPERM` (test `reqkeyneg`,
+  output as Linux 7.0's).
 - [x] `fork` inherits session keyring and default reqkey keyring, not
   process/thread keyrings; `execve` clears thread keyring.
 
