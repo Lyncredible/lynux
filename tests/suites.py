@@ -1106,6 +1106,17 @@ def register(test):
     test("miscsys", "init=/tests/miscsys", ["lsm ok", "cachestat ok", "mrelease ok", "TEST PASS miscsys"], initrd="build/rootfs-base.cpio")
     test("mempolicy", "init=/tests/mempolicy", ["get ok", "set ok", "mbind ok", "home_node ok", "TEST PASS mempolicy"], initrd="build/rootfs-base.cpio")
     test("mseal", "init=/tests/mseal", ["mseal ok", "mprotect ok", "TEST PASS mseal"], initrd="build/rootfs-base.cpio")
+    # Output as Linux 7.0's.
+    test("shmseal", "init=/tests/shmseal", [
+        'mseal all: 0',
+        'shmdt: 0 errno 0',
+        'still mapped: 1, nattch 1',
+        'mseal first page: 0',
+        'shmdt half sealed: 0 errno 0',
+        'nattch 2, first page mapped 1, second 0',
+        'shmdt again: 0 errno 0, nattch 2',
+        'TEST PASS shmseal',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

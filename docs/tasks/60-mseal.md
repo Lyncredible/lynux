@@ -8,7 +8,8 @@
   PROT_GROWSDOWN, PROT_SEM.
 - [x] Protection keys as on a CPU without PKU (this machine): pkey_alloc
   ENOSPC, pkey_free EINVAL, pkey_mprotect only with key -1.
-- [ ] shmdt of a sealed attachment.
+- [x] shmdt of a sealed attachment: returns 0, sealed parts stay mapped
+  and attached, unsealed parts go (test `shmseal`, output as Linux 7.0's).
 - [x] /proc/pid/smaps (VmFlags "sl").
 
 Compare `tools/linux-ref.sh build/user/bin/mseal build/rootfs-base.cpio`
