@@ -555,6 +555,12 @@ pub fn threads_max() -> u32 {
     }
 }
 
+/// Live threads, kernel ones included (Linux's nr_threads, though
+/// Linux also counts zombie leaders until they are reaped).
+pub fn nr_threads() -> usize {
+    TASKS.lock().len()
+}
+
 /// An id still names a task, a zombie, a process group or a session.
 fn id_in_use(n: u32) -> bool {
     if TASKS.lock().contains_key(&n) || PROCS.lock().contains_key(&n) {

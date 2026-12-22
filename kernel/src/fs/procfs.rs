@@ -6901,9 +6901,10 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         "threads-max" => perf_ctl(132, |v| {
                             use core::sync::atomic::Ordering::Relaxed;
-                            // MIN_THREADS to MAX_THREADS (FUTEX_TID_MASK).
+                            // 1 to MAX_THREADS (FUTEX_TID_MASK), as
+                            // sysctl_max_threads.
                             if let Some(v) = v {
-                                if !(20..=0x3fff_ffff).contains(&v) {
+                                if !(1..=0x3fff_ffff).contains(&v) {
                                     return Err(EINVAL);
                                 }
                                 task::THREADS_MAX.store(v as u32, Relaxed);
