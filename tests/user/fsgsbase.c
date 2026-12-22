@@ -1,0 +1,117 @@
+// FSGSBASE: user mode reads and writes its fs and gs bases itself
+// (AT_HWCAP2's HWCAP2_FSGSBASE). A gs base written that way survives
+// context switches, signal delivery, fork, new threads and ptrace's view.
+#define _GNU_SOURCE
+#include <asm/prctl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define X 0x7f0012345000ul
+
+static unsigned long rdgs(void) {
+    unsigned long v;
+    __asm__ volatile("rdgsbase %0" : "=r"(v));
+    return v;
+}
+static unsigned long rdfs(void) {
+    unsigned long v;
+    __asm__ volatile("rdfsbase %0" : "=r"(v));
+    return v;
+}
+static void wrgs(unsigned long v) { __asm__ volatile("wrgsbase %0" ::"r"(v)); }
+
+static volatile int stop, seen;
+static void *spin(void *a) {
+    (void)a;
+    while (!stop)
+        sched_yield();
+    return 0;
+}
+static void *thread_gs(void *a) {
+    (void)a;
+    return (void *)rdgs();
+}
+static void handler(int s) {
+    (void)s;
+    seen = rdgs() == X;
+}
+
+int main(void) {
+    int flag = 0;
+    char line[4200];
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "flags\t\t: ", 9)) {
+            flag = strstr(line, " fsgsbase ") != 0;
+            break;
+        }
+    fclose(f);
+    int hw = (getauxval(AT_HWCAP2) & 2) != 0;
+    printf("hwcap2 fsgsbase agrees with cpuinfo: %d\n", hw == flag);
+    if (!hw) {
+        printf("no fsgsbase\nTEST PASS fsgsbase\n");
+        return 0;
+    }
+    unsigned long fs;
+    syscall(SYS_arch_prctl, ARCH_GET_FS, &fs);
+    printf("rdfsbase matches ARCH_GET_FS: %d\n", rdfs() == fs);
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    sched_setaffinity(0, sizeof one, &one);
+    wrgs(X);
+    unsigned long gs;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    printf("ARCH_GET_GS sees wrgsbase: %d\n", gs == X);
+    // Another thread on the same CPU forces switches away and back.
+    pthread_t t;
+    pthread_create(&t, 0, spin, 0);
+    for (int i = 0; i < 2000; i++)
+        sched_yield();
+    usleep(20000);
+    printf("after switches: %d\n", rdgs() == X);
+    stop = 1;
+    pthread_join(t, 0);
+    signal(SIGUSR1, handler);
+    raise(SIGUSR1);
+    printf("in a signal handler: %d, after: %d\n", seen, rdgs() == X);
+    void *r;
+    pthread_create(&t, 0, thread_gs, 0);
+    pthread_join(t, &r);
+    printf("new thread inherits: %d\n", (unsigned long)r == X);
+    pid_t c = fork();
+    if (c == 0)
+        _exit(rdgs() == X ? 0 : 1);
+    int st;
+    waitpid(c, &st, 0);
+    printf("fork child inherits: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    // A child that moves its gs base and stops: ptrace sees the new base.
+    c = fork();
+    if (c == 0) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        wrgs(X + 0x1000);
+        raise(SIGSTOP);
+        _exit(rdgs() == X + 0x2000 ? 0 : 1);
+    }
+    waitpid(c, &st, 0);
+    struct user_regs_struct regs;
+    ptrace(PTRACE_GETREGS, c, 0, &regs);
+    printf("ptrace sees the child's base: %d\n", regs.gs_base == X + 0x1000);
+    regs.gs_base = X + 0x2000;
+    ptrace(PTRACE_SETREGS, c, 0, &regs);
+    ptrace(PTRACE_CONT, c, 0, 0);
+    waitpid(c, &st, 0);
+    printf("ptrace's new base reaches the child: %d\n", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    wrgs(0);
+    printf("TEST PASS fsgsbase\n");
+    return 0;
+}

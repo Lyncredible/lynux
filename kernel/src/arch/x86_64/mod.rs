@@ -64,6 +64,14 @@ pub fn set_cpuid_fault(on: bool) {
     }
 }
 
+/// CR4.FSGSBASE is on: user mode can change its fs and gs bases without
+/// the kernel, which reads them back from the CPU.
+pub static FSGSBASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn fsgsbase() -> bool {
+    FSGSBASE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Enable SSE for user mode, and with XSAVE, AVX (and AVX-512): the
 /// state is then managed by XSAVE/XRSTOR.
 pub fn init_fpu() {
@@ -80,6 +88,12 @@ pub fn init_fpu() {
         let xsave = cpuid(1, 0).2 & (1 << 26) != 0;
         if xsave {
             cr4 |= 1 << 18; // OSXSAVE
+        }
+        // FSGSBASE: user mode may read and write its fs and gs bases
+        // (Linux enables it, AT_HWCAP2's HWCAP2_FSGSBASE).
+        if cpuid(7, 0).1 & 1 != 0 {
+            cr4 |= 1 << 16;
+            FSGSBASE.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
         core::arch::asm!("fninit");

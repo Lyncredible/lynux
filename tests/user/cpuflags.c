@@ -1,11 +1,13 @@
 // /proc/cpuinfo flags as Linux 7.0 derives them, checked against CPUID in
 // user space so the output does not depend on the host: each flag taken
-// straight from a CPUID bit is listed iff the bit is set (vector
-// extensions iff their XSAVE state is enabled too), in Linux's order, and
+// straight from a CPUID bit is listed iff the bit is set and the feature
+// usable (vector extensions and mpx with their XSAVE state enabled,
+// fsgsbase with AT_HWCAP2's HWCAP2_FSGSBASE), in Linux's order, and
 // the synthetic ones Linux sets on every x86-64 CPU or from other leaves.
 #include <cpuid.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/auxv.h>
 
 struct flag {
     unsigned leaf, sub, reg, bit;
@@ -246,7 +248,12 @@ int main(void) {
             need = 4;
         else if (!strncmp(m, "xsave", 5) || !strcmp(m, "xgetbv1") || !strcmp(m, "xfd"))
             need = 1;
+        else if (!strcmp(m, "mpx"))
+            need = 0x18;
         int want = (reg(F[i].leaf, F[i].sub, F[i].reg) >> F[i].bit & 1) && (lo & need) == need;
+        // fsgsbase only where the kernel enabled it (AT_HWCAP2).
+        if (!strcmp(m, "fsgsbase"))
+            want = want && (getauxval(AT_HWCAP2) & 2);
         if (want != has(flags, m)) {
             printf("mismatch: %s want %d\n", m, want);
             bad++;

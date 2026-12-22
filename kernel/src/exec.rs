@@ -416,7 +416,8 @@ pub fn load(
         (AT_EGID, crate::userns::munge(cred.egid, true) as u64),
         (AT_SECURE, secure as u64),
         (AT_RANDOM, str_base + rand_off),
-        (AT_HWCAP2, 0),
+        // HWCAP2_FSGSBASE.
+        (AT_HWCAP2, if crate::arch::fsgsbase() { 2 } else { 0 }),
         (AT_EXECFN, str_base + execfn_off),
         (AT_PLATFORM, str_base + plat_off),
         (AT_RSEQ_FEATURE_SIZE, 28),

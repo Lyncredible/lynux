@@ -925,7 +925,11 @@ pub fn schedule() {
         cpu.kstack_top.set(next.kstack_top());
         gdt::set_kernel_stack(next.kstack_top());
         let psegs = gdt::save_segs();
-        prev.inner.lock().segs = psegs;
+        {
+            let mut i = prev.inner.lock();
+            i.segs = psegs;
+            save_bases(&mut i, psegs);
+        }
         let (nmm, fs_base, gs_base, nsegs, nocpuid) = {
             let i = next.inner.lock();
             gdt::set_io_bitmap(i.io.active.as_ref());
@@ -1070,4 +1074,33 @@ pub fn tick(bsp: bool) {
 
 pub fn runnable_count() -> usize {
     SCHED.lock().runq.len()
+}
+
+/// With FSGSBASE, the running task's fs and gs bases live in the CPU (user
+/// mode may have changed them): copy them into its saved state, for a
+/// selector-less fs or gs. Interrupts off, on the task's own CPU.
+fn save_bases(i: &mut TaskInner, segs: crate::arch::gdt::Segs) {
+    use crate::arch::msr;
+    if !crate::arch::fsgsbase() {
+        return;
+    }
+    if segs.fs & !3 == 0 {
+        i.fs_base = msr::rdmsr(msr::FS_BASE);
+    }
+    if segs.gs & !3 == 0 {
+        i.gs_base = msr::rdmsr(msr::KERNEL_GS_BASE);
+    }
+}
+
+/// Bring the current task's saved fs and gs bases up to date (clone, its
+/// own registers): user mode may have moved them with FSGSBASE.
+pub fn sync_bases() {
+    if !crate::arch::fsgsbase() || !has_current() {
+        return;
+    }
+    let irq = crate::sync::irq_save();
+    let t = current();
+    let segs = crate::arch::gdt::save_segs();
+    save_bases(&mut t.inner.lock(), segs);
+    crate::sync::irq_restore(irq);
 }

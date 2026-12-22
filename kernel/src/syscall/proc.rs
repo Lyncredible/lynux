@@ -102,6 +102,7 @@ fn do_clone(
         child_ns.pid.clone()
     };
     let tid = alloc_tid();
+    crate::task::sync_bases();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         // Keep CLONE_FS from acquiring a new external reference between
         // exec's last shared-context check and its thread-group teardown.

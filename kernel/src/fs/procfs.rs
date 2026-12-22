@@ -3942,10 +3942,15 @@ fn cpu_flags() -> String {
             4
         } else if name.starts_with("xsave") || name == "xgetbv1" || name == "xfd" {
             1
+        } else if name == "mpx" {
+            // Its bound registers' XSAVE state.
+            0x18
         } else {
             0
         };
-        if w[word] & (1 << bit) != 0 && xcr0 & needs == needs {
+        // fsgsbase only where Lynux turned it on.
+        let usable = name != "fsgsbase" || crate::arch::fsgsbase();
+        if w[word] & (1 << bit) != 0 && xcr0 & needs == needs && usable {
             if !out.is_empty() {
                 out.push(' ');
             }
