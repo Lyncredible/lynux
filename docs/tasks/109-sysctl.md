@@ -71,8 +71,9 @@ with its mode and default.
 - [x] sched_util_clamp_min stays at or under sched_util_clamp_max, else
   EINVAL, checked and stored under one lock with the RT pair's (test
   `sysuclamp`, output as Linux 7.0's).
-- [ ] Ranges that follow another entry are static: the sched_deadline
-  period pair; kexec_load_limit_* may only go down.
+- [x] sched_deadline_period_min_us goes up to _max_us and _max_us from
+  _min_us; kexec_load_limit_* take 0 up, under the current limit once
+  set (test `syslimits`, output as Linux 7.0's).
 - [x] net number entries parse as the others, with Linux 7.0's ranges
   (all 731 one-number entries bisected with lo and eth0; an interface's
   ipv6 mtu up to the link's), the many-valued ones (tcp_rmem 4096 up,
