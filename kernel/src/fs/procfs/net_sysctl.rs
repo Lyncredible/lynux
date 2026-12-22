@@ -164,6 +164,34 @@ fn value(path: &str, def: &str) -> String {
         .unwrap_or_else(|| def.to_string())
 }
 
+/// Store `new` at `path` in the writer's namespace, with the entries
+/// Linux moves along: ipv4's ip_forward and conf/all/forwarding set every
+/// ipv4 conf directory's forwarding (inet_forward_change), ipv6's
+/// conf/all/forwarding every ipv6 one's (addrconf_fixup_forwarding).
+fn store(path: &str, new: String) {
+    let fam = match path {
+        "ipv4/ip_forward" | "ipv4/conf/all/forwarding" => Some("ipv4"),
+        "ipv6/conf/all/forwarding" => Some("ipv6"),
+        _ => None,
+    };
+    let fan: Vec<String> = match fam {
+        Some(f) => devs("conf")
+            .iter()
+            .map(|d| format!("{f}/conf/{d}/forwarding"))
+            .collect(),
+        None => Vec::new(),
+    };
+    let ns = crate::net::current();
+    let mut m = ns.sysctl.lock();
+    for p in fan {
+        m.insert(p, new.clone());
+    }
+    if fam == Some("ipv4") {
+        m.insert("ipv4/ip_forward".into(), new.clone());
+    }
+    m.insert(path.into(), new);
+}
+
 /// Linux's checks on the settings that take effect; the new fields.
 fn check(path: &str, mut v: Vec<i64>) -> KResult<Vec<i64>> {
     let ns = crate::net::current();
@@ -271,10 +299,7 @@ fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
                 }
                 t.to_string()
             };
-            crate::net::current()
-                .sysctl
-                .lock()
-                .insert(path.clone(), new);
+            store(&path, new);
             Ok(())
         }),
     })
