@@ -4,6 +4,7 @@ use crate::sync::SpinLock;
 
 mod cpu_bugs;
 pub use cpu_bugs::init as init_cpu_bugs;
+pub use cpu_bugs::vulnerabilities as cpu_vulnerabilities;
 mod net_sysctl;
 mod net_table;
 use crate::task::{self, Process};
