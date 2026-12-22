@@ -16,6 +16,8 @@ use alloc::vec::Vec;
 const UFFD_USER_MODE_ONLY: u32 = 1;
 const UFFD_API: u64 = 0xaa;
 
+/// Set in the features fdinfo shows once UFFDIO_API is done.
+const UFFD_FEATURE_INITIALIZED: u64 = 1 << 31;
 const UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
 const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
 const UFFD_FEATURE_THREAD_ID: u64 = 1 << 8;
@@ -54,6 +56,9 @@ struct UffdState {
     features: u64,
     ranges: Vec<(u64, u64)>,
     msgs: VecDeque<[u8; 32]>,
+    /// Faulting threads waiting for a wake (fdinfo's total; the unread
+    /// messages are its pending).
+    waiting: usize,
     /// Incremented on UFFDIO_WAKE so blocked fault waiters recheck.
     wake_seq: u64,
     last_wake: (u64, u64),
@@ -208,6 +213,7 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         let flags = if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 };
         st.msgs
             .push_back(UserfaultFd::encode_fault(flags, fault_addr, ptid));
+        st.waiting += 1;
         st.wake_seq
     };
     uffd.read_wq.wake_all();
@@ -226,6 +232,7 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         }
         None
     });
+    uffd.state.lock().waiting -= 1;
     FaultAction::Handled
 }
 
@@ -317,6 +324,22 @@ impl Node for UserfaultFd {
             Err(WaitError::Interrupted) => Err(ERESTARTSYS),
             Err(WaitError::TimedOut) => Err(EAGAIN),
         }
+    }
+    fn fdinfo(&self) -> alloc::string::String {
+        let st = self.state.lock();
+        let features = if st.initialized {
+            st.features | UFFD_FEATURE_INITIALIZED
+        } else {
+            0
+        };
+        alloc::format!(
+            "pending:\t{}\ntotal:\t{}\nAPI:\t{:x}:{:x}:{:x}\n",
+            st.msgs.len(),
+            st.waiting,
+            UFFD_API,
+            features,
+            UFFD_API_IOCTLS | UFFD_RANGE_IOCTLS
+        )
     }
     fn poll(&self) -> u16 {
         if self.state.lock().msgs.is_empty() {
@@ -524,6 +547,7 @@ pub fn sys_userfaultfd(flags: u32) -> KResult<u64> {
             initialized: false,
             closed: false,
             features: 0,
+            waiting: 0,
             ranges: Vec::new(),
             msgs: VecDeque::new(),
             wake_seq: 0,
