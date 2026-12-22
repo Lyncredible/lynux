@@ -41,8 +41,11 @@ static void procline(const char *desc) {
             if (sscanf(l, "%31s %15s %15s %15s %15s %15s %15s %31s", serial, flags, use, tmo, perm, uid,
                        gid, type) == 8)
                 // 60 s from now: "1m", or "59s" past a second boundary.
-                printf("/proc/keys %s: flags %s timeout about 1m %d perm %s type %s %s", desc, flags,
-                       !strcmp(tmo, "1m") || !strcmp(tmo, "59s"), perm, type, strstr(l, desc));
+                printf("/proc/keys %s: flags %s timeout %s perm %s type %s %s", desc, flags,
+                       !strcmp(tmo, "perm")                          ? "perm"
+                       : !strcmp(tmo, "1m") || !strcmp(tmo, "59s") ? "about 1m"
+                                                                     : tmo,
+                       perm, type, strstr(l, desc));
         }
     if (f)
         fclose(f);
@@ -76,6 +79,38 @@ int main(void) {
     // A keyring type cannot be requested with callout info.
     r = rk("keyring", "kr", "info", 0);
     printf("keyring type with callout: %ld errno %d\n", r, r < 0 ? errno : 0);
+    // Reading a negative key; then giving it a payload, by add_key and by
+    // KEYCTL_UPDATE: it becomes positive, with no timeout.
+    long neg;
+    char buf[64];
+    int ids[16];
+    long n = kc(KEYCTL_READ, d, (long)ids, sizeof ids, 0);
+    neg = n >= 4 ? ids[0] : -1;
+    r = kc(KEYCTL_READ, neg, (long)buf, sizeof buf, 0);
+    printf("read negative: %ld errno %d\n", r, r < 0 ? errno : 0);
+    long a = syscall(SYS_add_key, "user", "other", "data", 4, d);
+    printf("add_key over it: same key %d\n", a == neg);
+    r = rk("user", "other", 0, 0);
+    printf("request after add_key: same key %d errno %d\n", r == neg, r < 0 ? errno : 0);
+    r = kc(KEYCTL_READ, neg, (long)buf, sizeof buf, 0);
+    printf("read: %ld %.*s\n", r, r > 0 ? (int)r : 0, buf);
+    procline("other");
+    r = rk("user", "upd", "info", 0);
+    printf("callout upd: %ld errno %d\n", r, r < 0 ? errno : 0);
+    n = kc(KEYCTL_READ, KEY_SPEC_SESSION_KEYRING, (long)ids, sizeof ids, 0);
+    long upd = -1;
+    for (int i = 0; i < n / 4; i++) {
+        char dd[256];
+        if (kc(KEYCTL_DESCRIBE, ids[i], (long)dd, sizeof dd, 0) > 0 && strstr(dd, ";upd"))
+            upd = ids[i];
+    }
+    r = kc(2 /* KEYCTL_UPDATE */, upd, (long)"new", 3, 0);
+    printf("update negative: %ld errno %d\n", r, r < 0 ? errno : 0);
+    r = rk("user", "upd", 0, 0);
+    printf("request after update: same key %d\n", r == upd);
+    r = kc(KEYCTL_READ, upd, (long)buf, sizeof buf, 0);
+    printf("read: %ld %.*s\n", r, r > 0 ? (int)r : 0, buf);
+    procline("upd");
     printf("TEST PASS reqkeyneg\n");
     return 0;
 }

@@ -25,8 +25,9 @@
   `request_key` with callout info makes the key in the destination (or
   the request-key default) keyring, the upcall fails with `ENOENT`, and
   the key is negative for 60 s (`/proc/keys` flag N): later requests and
-  searches get `ENOKEY`. A keyring type is `EPERM` (test `reqkeyneg`,
-  output as Linux 7.0's).
+  searches get `ENOKEY`, as do `KEYCTL_READ` and `KEYCTL_UPDATE`; an
+  `add_key` of the same key makes it positive with no timeout. A keyring
+  type is `EPERM` (test `reqkeyneg`, output as Linux 7.0's).
 - [x] `fork` inherits session keyring and default reqkey keyring, not
   process/thread keyrings; `execve` clears thread keyring.
 

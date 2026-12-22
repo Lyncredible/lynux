@@ -502,6 +502,9 @@ static STORE: SpinLock<KeyStore> = SpinLock::new(KeyStore::new());
 /// lookup_user_key flags.
 const CREATE: u32 = 1;
 const PARTIAL: u32 = 2;
+/// A negative key is ENOKEY, before the permission check (Linux's
+/// lookup without KEY_LOOKUP_PARTIAL: wait_for_key_construction).
+const POSITIVE: u32 = 4;
 
 /// lookup_user_key: resolve `id` (a serial or KEY_SPEC_*), checking
 /// `need` permission. Returns the serial and whether it is possessed.
@@ -583,6 +586,9 @@ fn lookup(st: &mut KeyStore, c: &Caller, id: i32, lflags: u32, need: u32) -> KRe
     if lflags & PARTIAL != 0 && need != NO_CHECK {
         k.check_valid()?;
     }
+    if (lflags & PARTIAL == 0 || lflags & POSITIVE != 0) && need != NO_CHECK && k.negative {
+        return Err(ENOKEY);
+    }
     key_perm(k, c, possessed, need)?;
     Ok((serial, possessed))
 }
@@ -646,7 +652,14 @@ pub fn sys_add_key(
         });
         if let Some(serial) = existing {
             key_perm(&st.keys[&serial], &c, dposs, WRITE)?;
-            st.keys.get_mut(&serial).unwrap().payload = data;
+            let k = st.keys.get_mut(&serial).unwrap();
+            // __key_update: a successful update instantiates a negative
+            // key, which drops its negative timeout.
+            if k.negative {
+                k.negative = false;
+                k.expiry_ns = None;
+            }
+            k.payload = data;
             return Ok(serial as u64);
         }
     }
@@ -911,7 +924,7 @@ pub fn sys_keyctl(cmd: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> 
                 None
             };
             let mut st = STORE.lock();
-            let (k, _) = lookup(&mut st, &c, id, PARTIAL, WRITE)?;
+            let (k, _) = lookup(&mut st, &c, id, PARTIAL | POSITIVE, WRITE)?;
             let ty = st.keys[&k].ty;
             if ty == KeyType::Keyring {
                 return Err(EOPNOTSUPP);
@@ -1043,6 +1056,10 @@ pub fn sys_keyctl(cmd: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> 
             let mut st = STORE.lock();
             let (k, possessed) = lookup(&mut st, &c, id, 0, NO_CHECK).map_err(|_| ENOKEY)?;
             let key = &st.keys[&k];
+            // key_read_state: a negative key's error, before permissions.
+            if key.negative {
+                return Err(ENOKEY);
+            }
             // A possessed key is readable without READ permission.
             if key_perm(key, &c, possessed, READ).is_err() && !possessed {
                 return Err(EACCES);
