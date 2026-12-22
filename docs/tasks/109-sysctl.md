@@ -53,6 +53,14 @@ with its mode and default.
 - [ ] Most net values change nothing (forwarding included: Lynux does not
   route); RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
   bpf_jit_limit, the hash sizes) are Linux's values on a 2 GB machine.
+- [x] /proc/sys/abi (vsyscall32), debug (exception-trace,
+  kprobes-optimization) and dev (hpet, raid, scsi, tty; no cdrom without a
+  drive) with Linux's modes, defaults and write ranges: 0..1 for
+  vsyscall32, kprobes-optimization and ldisc_autoload, unsigned
+  logging_level, boolean legacy_tiocsti (test `sysdirs`, output as
+  Linux 7.0's).
+- [ ] TIOCSTI is not implemented (legacy_tiocsti is stored only; Linux
+  with 0 refuses it without CAP_SYS_ADMIN).
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
   files in sticky directories, as may_create_in_sticky (test

@@ -6443,7 +6443,19 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
 /// and defaults (from Ubuntu's 7.0.0-44 kernel). A default starting with
 /// @ is computed (see sysctl_default). Entries with their own handlers
 /// elsewhere in this file are not listed.
-const GENERIC_SYSCTL: [(&str, u32, &str); 156] = [
+const GENERIC_SYSCTL: [(&str, u32, &str); 166] = [
+    ("abi/vsyscall32", 0o644, "1"),
+    ("debug/exception-trace", 0o644, "1"),
+    ("debug/kprobes-optimization", 0o644, "1"),
+    // dev: Linux's for the devices Lynux has (the HPET, md, SCSI core and
+    // ttys; no CD-ROM drive, so no dev/cdrom).
+    ("dev/hpet/max-user-freq", 0o644, "64"),
+    ("dev/raid/speed_limit_max", 0o644, "200000"),
+    ("dev/raid/speed_limit_min", 0o644, "1000"),
+    ("dev/raid/sync_io_depth", 0o644, "32"),
+    ("dev/scsi/logging_level", 0o644, "0"),
+    ("dev/tty/ldisc_autoload", 0o644, "0"),
+    ("dev/tty/legacy_tiocsti", 0o644, "0"),
     ("fs/aio-max-nr", 0o644, "65536"),
     ("fs/aio-nr", 0o444, "0"),
     ("fs/dentry-negative", 0o644, "0"),
@@ -6710,6 +6722,30 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 pidns.set_last(v as u32);
                 return Ok(());
             }
+            // Linux's handlers for the entries that are not plain
+            // proc_dointvec: minmax 0..1, douintvec, dobool.
+            let t = match name {
+                "abi/vsyscall32" | "debug/kprobes-optimization" | "dev/tty/ldisc_autoload" => {
+                    if !matches!(t.parse::<i64>(), Ok(0 | 1)) {
+                        return Err(EINVAL);
+                    }
+                    t
+                }
+                "dev/scsi/logging_level" => {
+                    if t.parse::<u32>().is_err() {
+                        return Err(EINVAL);
+                    }
+                    t
+                }
+                "dev/tty/legacy_tiocsti" => {
+                    if t.parse::<i64>().map_err(|_| EINVAL)? != 0 {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+                _ => t,
+            };
             GENERIC_VALUES
                 .lock()
                 .insert(i, t.replace(char::is_whitespace, "\t"));
@@ -6775,6 +6811,9 @@ fn sys_dir() -> Arc<dyn Node> {
         parent: None,
         list: Box::new(|| {
             alloc::vec![
+                ("abi".to_string(), Kind::Dir),
+                ("debug".to_string(), Kind::Dir),
+                ("dev".to_string(), Kind::Dir),
                 ("fs".to_string(), Kind::Dir),
                 ("kernel".to_string(), Kind::Dir),
                 ("net".to_string(), Kind::Dir),
@@ -6784,6 +6823,9 @@ fn sys_dir() -> Arc<dyn Node> {
         }),
         get: Box::new(|name| match name {
             "user" => Ok(generic_dir("user".into(), 0x0100_ff00)),
+            "abi" => Ok(generic_dir("abi".into(), 0x0100_ff01)),
+            "debug" => Ok(generic_dir("debug".into(), 0x0100_ff02)),
+            "dev" => Ok(generic_dir("dev".into(), 0x0100_ff03)),
             "net" => Ok(net_sysctl::dir(String::new())),
             "vm" => Ok(Arc::new(Dir {
                 order: DirOrder::Name,
