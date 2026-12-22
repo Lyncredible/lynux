@@ -6,6 +6,7 @@
 #include <linux/aio_abi.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,15 +20,17 @@ struct ring {
 };
 
 static int p[2];
-static volatile int go, delay;
+// io_getevents waits at most this long (a missed event must not hang).
+static struct timespec sec = {1, 0};
+static atomic_int go, delay;
 
 // Writes once released, after a varying spin so rounds sweep the window
 // between the submission's readiness check and its registration.
 static void *racer(void *a) {
     (void)a;
-    while (!go)
+    while (!atomic_load(&go))
         ;
-    for (volatile int j = 0; j < delay; j++)
+    for (volatile int j = 0, d = atomic_load(&delay); j < d; j++)
         ;
     write(p[1], "z", 1);
     return 0;
@@ -62,7 +65,10 @@ int main(void) {
     // Another thread makes the pipe readable; this one waits only on the
     // eventfd.
     pthread_t t;
-    pthread_create(&t, 0, writer, 0);
+    if (pthread_create(&t, 0, writer, 0)) {
+        printf("pthread_create failed\n");
+        return 1;
+    }
     struct pollfd pf = {.fd = efd, .events = POLLIN};
     int pr = poll(&pf, 1, 5000);
     pthread_join(t, 0);
@@ -74,14 +80,14 @@ int main(void) {
     char c;
     read(p[0], &c, 1);
     struct io_event e[4];
-    printf("getevents: %ld\n", syscall(SYS_io_getevents, ctx, 1, 4, e, 0));
+    printf("getevents: %ld\n", syscall(SYS_io_getevents, ctx, 1, 4, e, &sec));
     printf("submit again: %ld\n", syscall(SYS_io_submit, ctx, 1, cbs));
     write(p[1], "y", 1);
     pr = poll(&pf, 1, 5000);
     n = read(efd, &v, 8);
     printf("own write: poll %d, read %d value %llu, ring events %u res %llx\n", pr, n,
            (unsigned long long)v, r->tail - r->head, (unsigned long long)r->ev[r->head].res);
-    syscall(SYS_io_getevents, ctx, 1, 4, e, 0);
+    syscall(SYS_io_getevents, ctx, 1, 4, e, &sec);
     // A writer racing the submission, with another context's poll already
     // waiting: the eventfd is signalled every time.
     aio_context_t other = 0;
@@ -95,19 +101,27 @@ int main(void) {
         printf("other context: errno %d\n", errno);
     int missed = 0;
     for (int i = 0; i < 1000; i++) {
-        delay = (i * 37) % 3000;
+        atomic_store(&delay, (i * 37) % 3000);
         read(p[0], &c, 1); // the byte the last round (or the own write) left
         while (read(efd, &v, 8) == 8)
             ;
         pthread_t w;
-        go = 0;
-        pthread_create(&w, 0, racer, 0);
-        go = 1;
-        syscall(SYS_io_submit, ctx, 1, cbs);
+        atomic_store(&go, 0);
+        int pc = pthread_create(&w, 0, racer, 0);
+        if (pc) {
+            printf("round %d: pthread_create %d\n", i, pc);
+            return 1;
+        }
+        atomic_store(&go, 1);
+        long sr = syscall(SYS_io_submit, ctx, 1, cbs);
         pthread_join(w, 0);
+        if (sr != 1) {
+            printf("round %d: io_submit %ld errno %d\n", i, sr, errno);
+            return 1;
+        }
         if (poll(&pf, 1, 500) != 1)
             missed++;
-        syscall(SYS_io_getevents, ctx, 1, 4, e, 0);
+        syscall(SYS_io_getevents, ctx, 1, 4, e, &sec);
     }
     printf("racing writer: missed %d of 1000\n", missed);
     syscall(SYS_io_destroy, other);
