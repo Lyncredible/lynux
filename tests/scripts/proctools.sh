@@ -3,9 +3,11 @@
 export HOME=/root LANG=C TERM=xterm COLUMNS=200
 fail() { echo "PROCTOOLS-FAIL $*"; exit 1; }
 cd /tmp
+# Busy for 10 s: still running at top's second sample after the 6 s
+# sleep, ps and the load checks, even on a slow host.
 python3 -c 'import time
 t=time.time()
-while time.time()-t < 7: pass' &
+while time.time()-t < 10: pass' &
 busy=$!
 sleep 6
 # ps: busy process is running, uses most of the CPU, has accumulated time.
