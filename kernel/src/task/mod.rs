@@ -598,13 +598,9 @@ pub fn has_current() -> bool {
     !crate::smp::this_cpu().current.get().is_null()
 }
 
-/// The last id handed out (kernel.ns_last_pid reads it; a write moves
-/// only the cursor, so reads change at the next allocation, as Linux 7.0).
-static LAST_TID: AtomicU32 = AtomicU32::new(0);
-
 /// kernel.ns_last_pid: the last id handed out.
 pub fn last_tid() -> u32 {
-    LAST_TID.load(Ordering::Relaxed)
+    NEXT_TID.lock().0.saturating_sub(1)
 }
 
 /// Writing kernel.ns_last_pid: the next id handed out is the first free
@@ -624,14 +620,12 @@ pub fn alloc_tid() -> u32 {
         let n = next.0;
         next.0 += 1;
         if !next.1 || !id_in_use(n) {
-            LAST_TID.store(n, Ordering::Relaxed);
             return n;
         }
     }
     // Every id below pid_max is taken: go past it rather than fail.
     let n = next.0.max(max);
     next.0 = n + 1;
-    LAST_TID.store(n, Ordering::Relaxed);
     n
 }
 

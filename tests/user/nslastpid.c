@@ -56,7 +56,9 @@ int main(void) {
         pid_t a = spawn(0);
         waitpid(a, 0, 0);
         printf("after a fork: child %d, ns_last_pid %ld\n", a, rd());
-        printf("write 100: %d, now %ld\n", wr("100"), rd());
+        int w = wr("100");
+        long now = rd();
+        printf("write 100: %d, now %ld\n", w, now);
         a = spawn(0);
         waitpid(a, 0, 0);
         printf("next child %d\n", a);

@@ -1170,7 +1170,7 @@ def register(test):
     test("nslastpid", "init=/tests/nslastpid", [
         'in ns: pid 1, ns_last_pid 1',
         'after a fork: child 2, ns_last_pid 2',
-        'write 100: 0, now 2',
+        'write 100: 0, now 100',
         'next child 101',
         'held 102; write held-1: 0',
         'next child skips the held number: 1',

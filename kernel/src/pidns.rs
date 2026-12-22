@@ -16,8 +16,6 @@ const MAX_LEVEL: u32 = 32;
 
 struct State {
     next: u32,
-    /// The last number handed out (kernel.ns_last_pid).
-    last: u32,
     /// local number -> global id, and back.
     to_global: BTreeMap<u32, u32>,
     to_local: BTreeMap<u32, u32>,
@@ -39,7 +37,6 @@ static INIT: SpinLock<Option<Arc<PidNs>>> = SpinLock::new(None);
 fn state() -> State {
     State {
         next: 1,
-        last: 0,
         to_global: BTreeMap::new(),
         to_local: BTreeMap::new(),
         dead: false,
@@ -123,13 +120,13 @@ impl PidNs {
         }
     }
 
-    /// kernel.ns_last_pid read in this namespace: the last number given
-    /// (a write moves only the cursor).
+    /// kernel.ns_last_pid read in this namespace: the cursor less one (the
+    /// last number given, or what a write set).
     pub fn last(&self) -> u32 {
         if self.is_init() {
             return task::last_tid();
         }
-        self.st.lock().last
+        self.st.lock().next.saturating_sub(1)
     }
 
     /// Writing kernel.ns_last_pid here: numbering resumes after `last`.
@@ -183,7 +180,6 @@ pub fn attach(ns: &Arc<PidNs>, g: u32) -> KResult<()> {
                 }
             }
             st.next = nr + 1;
-            st.last = nr;
             st.to_global.insert(nr, g);
             st.to_local.insert(g, nr);
         }

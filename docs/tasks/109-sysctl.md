@@ -50,8 +50,7 @@ with its mode and default.
   nothing.
 - [x] The default hostname is "(none)", as Linux's (it was "lynux").
 - [x] kernel.ns_last_pid belongs to the reader's pid namespace: reads
-  give its last number handed out (a write moves only the cursor, so
-  reads change at the next fork, as Linux 7.0), and numbering skips
-  numbers in use, wrapping at pid_max. Writing needs
+  give its cursor less one (the last number handed out, or the value
+  written), and numbering skips numbers in use, wrapping at pid_max. Writing needs
   CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN (test `nslastpid`, output as
   Linux 7.0's).
