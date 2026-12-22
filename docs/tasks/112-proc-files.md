@@ -73,7 +73,10 @@ machine, time or pids are left out).
   as Linux 7.0, by properties: the machines differ).
 - [ ] bus/input's devices and handlers (Lynux has no input layer), and
   the PCI files' ioctls and mmap.
-- [ ] The rest of /proc's top level (dynamic_debug, kallsyms, kcore,
+- [x] dynamic_debug/control: the header (Lynux has no pr_debug call
+  sites), writes parsed as Linux's queries (test `procddebug` as Linux
+  7.0).
+- [ ] The rest of /proc's top level (kallsyms, kcore,
   kpage*, timer_list, vmallocinfo). crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).

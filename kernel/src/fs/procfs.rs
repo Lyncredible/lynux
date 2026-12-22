@@ -4353,6 +4353,150 @@ impl Node for MtrrFile {
     }
 }
 
+/// /proc/dynamic_debug inodes: apart from every pid-derived number.
+const DDEBUG_INO: u64 = 0xf003_0000_0000;
+
+/// A dynamic debug query as Linux's ddebug_tokenize: up to 9 words,
+/// split at white space, quoted with ' or ", and a word starting with #
+/// ending it. EINVAL for an unclosed quote or too many words.
+fn ddebug_words(q: &[u8]) -> KResult<Vec<&[u8]>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < q.len() && q[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= q.len() || q[i] == b'#' {
+            return Ok(words);
+        }
+        if words.len() == 9 {
+            return Err(EINVAL);
+        }
+        let (start, end) = if q[i] == b'"' || q[i] == b'\'' {
+            let close = q[i + 1..].iter().position(|&c| c == q[i]).ok_or(EINVAL)?;
+            (i + 1, i + 1 + close)
+        } else {
+            let n = q[i..]
+                .iter()
+                .position(|c| c.is_ascii_whitespace())
+                .unwrap_or(q.len() - i);
+            (i, i + n)
+        };
+        words.push(&q[start..end]);
+        i = end + 1;
+    }
+}
+
+/// One query as Linux's ddebug_exec_query: keyword/value pairs (func,
+/// file, module, format, line, class; each at most once; a line range
+/// N, N-M, N- or -M in order), then flags: +, - or = and any of
+/// p, m, f, s, l, t, _. Lynux has no pr_debug call sites, so a valid
+/// query matches none.
+fn ddebug_query(q: &[u8]) -> KResult<()> {
+    let words = ddebug_words(q)?;
+    let (flags, spec) = words.split_last().ok_or(EINVAL)?;
+    if spec.len() % 2 != 0 {
+        return Err(EINVAL);
+    }
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for pair in spec.chunks(2) {
+        let (k, v) = (pair[0], pair[1]);
+        if !matches!(
+            k,
+            b"func" | b"file" | b"module" | b"format" | b"line" | b"class"
+        ) || seen.contains(&k)
+        {
+            return Err(EINVAL);
+        }
+        seen.push(k);
+        if k == b"line" {
+            let v = core::str::from_utf8(v).map_err(|_| EINVAL)?;
+            let num = |x: &str| x.parse::<u32>().map_err(|_| EINVAL);
+            let (a, z) = match v.split_once('-') {
+                Some((a, z)) => (
+                    if a.is_empty() { 0 } else { num(a)? },
+                    if z.is_empty() { u32::MAX } else { num(z)? },
+                ),
+                None => (num(v)?, num(v)?),
+            };
+            if z < a {
+                return Err(EINVAL);
+            }
+        }
+    }
+    match flags.split_first() {
+        Some((b'+' | b'-' | b'=', rest)) if rest.iter().all(|c| b"pmfslt_".contains(c)) => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
+/// /proc/dynamic_debug/control: the header, as no call site follows it.
+/// Writes run each ;- or newline-separated query (Linux's
+/// ddebug_exec_queries): the last error if any failed, else the length.
+struct DdebugControl {
+    ino: u64,
+}
+
+impl Node for DdebugControl {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o644, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(
+            b"# filename:lineno [module]function flags format\n",
+            off,
+            buf,
+        ))
+    }
+    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if buf.len() > 4095 {
+            return Err(E2BIG);
+        }
+        let mut err = None;
+        for q in buf.split(|&c| c == b';' || c == b'\n') {
+            let t = q.trim_ascii_start();
+            if t.is_empty() || t[0] == b'#' {
+                continue;
+            }
+            if let Err(e) = ddebug_query(t) {
+                err = Some(e);
+            }
+        }
+        err.map_or(Ok(buf.len()), Err)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn ddebug_dir(ino: u64) -> Arc<dyn Node> {
+    Arc::new(Dir {
+        order: DirOrder::LenName,
+        ino,
+        mode: 0o555,
+        owner: None,
+        count_subdirs: true,
+        self_access: false,
+        parent: None,
+        list: Box::new(|| alloc::vec![("control".into(), Kind::File)]),
+        get: Box::new(|n| {
+            if n == "control" {
+                Ok(Arc::new(DdebugControl {
+                    ino: DDEBUG_INO + 1,
+                }))
+            } else {
+                Err(ENOENT)
+            }
+        }),
+    })
+}
+
 /// /proc/bus inodes: apart from every pid-derived number.
 const BUS_INO: u64 = 0xf002_0000_0000;
 
@@ -5360,7 +5504,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 52] = [
+    const STATIC: [&str; 53] = [
         "self",
         "thread-self",
         "version",
@@ -5398,6 +5542,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "mtrr",
         "scsi",
         "bus",
+        "dynamic_debug",
         "ioports",
         "zoneinfo",
         "keys",
@@ -5430,8 +5575,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 .filter(|n| !o.subset_pid || matches!(**n, "self" | "thread-self"))
                 .map(|n| {
                     let k = match *n {
-                        "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "bus" | "tty"
-                        | "acpi" | "driver" | "fs" => Kind::Dir,
+                        "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "bus"
+                        | "dynamic_debug" | "tty" | "acpi" | "driver" | "fs" => Kind::Dir,
                         "self" | "thread-self" | "net" => Kind::Symlink,
                         _ => Kind::File,
                     };
@@ -5557,6 +5702,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "mtrr" => Arc::new(MtrrFile { ino }),
                 "scsi" => scsi_root(ino),
                 "bus" => bus_root(ino),
+                "dynamic_debug" => ddebug_dir(ino),
                 "iomem" => Arc::new(ResFile { ino, io: false }),
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
