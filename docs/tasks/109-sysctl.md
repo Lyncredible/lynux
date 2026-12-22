@@ -49,7 +49,8 @@ with its mode and default.
 - [ ] Most other stored values (panic, sysrq, printk and so on) change
   nothing.
 - [x] The default hostname is "(none)", as Linux's (it was "lynux").
-- [ ] kernel.ns_last_pid reads and sets the global pid counter; on Linux
-  it belongs to the reader's pid namespace. Writing it needs
-  CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN, as on Linux, and the next
-  fork then skips ids still in use.
+- [x] kernel.ns_last_pid belongs to the reader's pid namespace: reads
+  give its cursor less one (the last number handed out, or the value
+  written), and numbering skips numbers in use, wrapping at pid_max. Writing needs
+  CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN (test `nslastpid`, output as
+  Linux 7.0's).
