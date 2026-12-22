@@ -79,8 +79,10 @@ with its mode and default.
   its dirty limits' bytes/ratio pairs: dirty_bytes and dirty_ratio zero
   each other on a change, the background pair on any write (test
   `vmint`, output as Linux 7.0's).
-- [ ] TIOCSTI is not implemented (legacy_tiocsti is stored only; Linux
-  with 0 refuses it without CAP_SYS_ADMIN).
+- [x] TIOCSTI as Linux's tiocsti: legacy_tiocsti or CAP_SYS_ADMIN (EIO),
+  then the controlling tty or CAP_SYS_ADMIN (EPERM), the byte through the
+  line discipline; on a pty master CAP_SYS_ADMIN only, the byte the
+  master's to read (test `tiocsti`, output as Linux 7.0's).
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
   files in sticky directories, as may_create_in_sticky (test

@@ -6936,6 +6936,16 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 166] = [
     ("user/max_uts_namespaces", 0o644, "@ns-max"),
 ];
 
+/// dev.tty.legacy_tiocsti: whether TIOCSTI is open to all but
+/// CAP_SYS_ADMIN (on the caller's controlling tty).
+pub fn legacy_tiocsti() -> bool {
+    let i = GENERIC_SYSCTL
+        .iter()
+        .position(|e| e.0 == "dev/tty/legacy_tiocsti");
+    i.and_then(|i| GENERIC_VALUES.lock().get(&i).cloned())
+        .is_some_and(|v| v != "0")
+}
+
 static GENERIC_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, String>> =
     crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
 

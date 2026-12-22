@@ -359,6 +359,19 @@ impl Tty {
     }
 }
 
+/// Linux tiocsti's checks: dev.tty.legacy_tiocsti or CAP_SYS_ADMIN (EIO),
+/// then the caller's controlling tty (`own`) or CAP_SYS_ADMIN (EPERM).
+pub fn sti_check(own: bool) -> KResult<()> {
+    let admin = crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN);
+    if !crate::fs::procfs::legacy_tiocsti() && !admin {
+        return Err(EIO);
+    }
+    if !own && !admin {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
 fn signal_pgrp(pgrp: u32, sig: u32) {
     if pgrp != 0 {
         let _ = kill_pid(-(pgrp as i32), sig);
@@ -783,6 +796,17 @@ impl Tty {
                 }
                 drop(s);
                 self.wq.wake_all();
+                Ok(0)
+            }
+            0x5412 => {
+                // TIOCSTI: as if the byte were typed.
+                let own = {
+                    let s = self.st.lock();
+                    s.session != 0 && s.session == p.sid()
+                };
+                sti_check(own)?;
+                let c: u8 = uaccess::read(arg)?;
+                self.input(c);
                 Ok(0)
             }
             0x5413 => {
