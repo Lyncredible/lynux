@@ -5704,7 +5704,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 58] = [
+    const STATIC: [&str; 59] = [
         "self",
         "thread-self",
         "version",
@@ -5763,6 +5763,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "kpagecgroup",
         "timer_list",
         "vmallocinfo",
+        "kallsyms",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -5958,6 +5959,12 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     genf: Box::new(|| slabinfo().into_bytes()),
                 }),
                 "tty" => tty_dir(ino),
+                // Addresses as the opener may see them (taken at open).
+                "kallsyms" => genf(ino, || {
+                    const CAP_SYSLOG: u32 = 34;
+                    let show = task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG);
+                    crate::kallsyms::text(show).into_bytes()
+                }),
                 "consoles" => genf(ino, || consoles().into_bytes()),
                 "execdomains" => genf(ino, || b"0-0\tLinux           \t[kernel]\n".to_vec()),
                 "devices" => genf(ino, || DEVICES.as_bytes().to_vec()),

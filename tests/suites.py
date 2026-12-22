@@ -863,6 +863,16 @@ def register(test):
         'nobody vmallocinfo: -1 errno 13',
         'TEST PASS proctimer',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("kallsyms", "init=/tests/kallsyms", [
+        'mode 100444 size 0',
+        'root: over 1000 symbols 1, format 1, ascending 1, all zero 0',
+        'root: _text 1 _stext 1 _etext 1 _end 1',
+        'root: _text == _stext 1, _stext < _etext 1, _etext < _end 1, kernel half 1',
+        'nobody: over 1000 symbols 1, format 1, ascending 1, all zero 1',
+        'nobody: _text 0 _stext 0 _etext 0 _end 0',
+        'TEST PASS kallsyms',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

@@ -31,6 +31,7 @@ pub mod init;
 pub mod inotify;
 pub mod io_uring;
 pub mod ipc;
+pub mod kallsyms;
 pub mod kbd;
 pub mod keys;
 pub mod kmsg;

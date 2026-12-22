@@ -245,6 +245,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.live:
         os.environ["LYNUX_LIVE"] = "1"
+    # The symbol table, for a kernel built by plain cargo (idempotent).
+    script = os.path.join(ROOT, "tools/kallsyms.py")
+    if os.path.exists(KERNEL) and os.path.exists(script):
+        subprocess.run([sys.executable, script, KERNEL], check=True)
     passed = failed = skipped = 0
     for name, t in TESTS.items():
         if a.k not in name or (a.live and not t["live"]):
