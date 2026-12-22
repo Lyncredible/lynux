@@ -821,6 +821,29 @@ def register(test):
         'lo only, 239.1.2.3 via lo: from 10.9.0.1 on lo',
         'TEST PASS pktinfoif',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("kpage", "init=/tests/kpage", [
+        '/proc/kpagecount: mode 100400 size 0',
+        '/proc/kpageflags: mode 100400 size 0',
+        '/proc/kpagecgroup: mode 100400 size 0',
+        'read 7: -1 errno 22',
+        'pread at 4: -1 errno 22',
+        'pread 16: 16',
+        'pread past the end: 0',
+        'SEEK_END: -1 errno 22',
+        'SEEK_SET 64: 64',
+        'pfn 0: flags 100000000 count 0',
+        'anon page: flags 400005808 count 1',
+        "  its cgroup is the root's: 1",
+        'after fork: flags 5808 count 2',
+        'child exit 0',
+        'read 4096 at 0: 4096',
+        '  pfn 0 and 255 reserved: 1 1',
+        'read 128 KiB at 0: 131072',
+        'zero page: flags 101000000 count 0 cgroup 0',
+        'as nobody: -1 errno 13',
+        'TEST PASS kpage',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

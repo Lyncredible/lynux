@@ -4353,6 +4353,51 @@ impl Node for MtrrFile {
     }
 }
 
+/// /proc/kpagecount, kpageflags, kpagecgroup: a u64 per page frame.
+struct KpageFile {
+    ino: u64,
+    which: u8,
+}
+
+impl Node for KpageFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o400, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if !off.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
+            return Err(EINVAL);
+        }
+        let first = off / 8;
+        if first >= crate::mm::frame::max_pfn() as u64 {
+            return Ok(0);
+        }
+        let n = (buf.len() / 8).min(1 << 16);
+        let pages = crate::mm::frame::page_info(first as usize, n);
+        for (i, p) in pages.iter().enumerate() {
+            let v = match self.which {
+                0 => p.count,
+                1 => p.flags,
+                _ => p.cgroup,
+            };
+            buf[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        Ok(pages.len() * 8)
+    }
+    fn write_at(&self, _off: u64, _buf: &[u8], _nb: bool) -> KResult<usize> {
+        Err(EINVAL)
+    }
+    /// mem_lseek: SEEK_SET and SEEK_CUR only.
+    fn seek(&self, _off: i64, whence: u32) -> Option<KResult<u64>> {
+        (whence > 1).then_some(Err(EINVAL))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// /proc/dynamic_debug inodes: apart from every pid-derived number.
 const DDEBUG_INO: u64 = 0xf003_0000_0000;
 
@@ -5547,7 +5592,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 53] = [
+    const STATIC: [&str; 56] = [
         "self",
         "thread-self",
         "version",
@@ -5601,6 +5646,9 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "acpi",
         "driver",
         "fs",
+        "kpagecount",
+        "kpageflags",
+        "kpagecgroup",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -5743,6 +5791,9 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 "zoneinfo" => genf(ino, || zoneinfo().into_bytes()),
                 "irq" => irq_root(ino),
                 "mtrr" => Arc::new(MtrrFile { ino }),
+                "kpagecount" => Arc::new(KpageFile { ino, which: 0 }),
+                "kpageflags" => Arc::new(KpageFile { ino, which: 1 }),
+                "kpagecgroup" => Arc::new(KpageFile { ino, which: 2 }),
                 "scsi" => scsi_root(ino),
                 "bus" => bus_root(ino),
                 "dynamic_debug" => ddebug_dir(ino),

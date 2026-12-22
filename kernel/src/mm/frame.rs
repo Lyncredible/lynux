@@ -348,3 +348,104 @@ pub fn buddy_counts(s: usize, e: usize) -> [u64; 11] {
     }
     counts
 }
+
+/// What /proc/kpagecount, kpageflags and kpagecgroup report for a frame.
+pub struct PageInfo {
+    /// Times mapped (Linux's mapcount).
+    pub count: u64,
+    /// KPF_* bits.
+    pub flags: u64,
+    /// The inode of the memory cgroup it is charged to (0: none).
+    pub cgroup: u64,
+}
+
+const KPF_UPTODATE: u64 = 1 << 3;
+const KPF_LRU: u64 = 1 << 5;
+const KPF_BUDDY: u64 = 1 << 10;
+const KPF_MMAP: u64 = 1 << 11;
+const KPF_ANON: u64 = 1 << 12;
+const KPF_SWAPBACKED: u64 = 1 << 14;
+const KPF_ZERO_PAGE: u64 = 1 << 24;
+const KPF_RESERVED: u64 = 1 << 32;
+/// PG_anon_exclusive (Linux's PG_mappedtodisk bit).
+const KPF_ANON_EXCLUSIVE: u64 = 1 << 34;
+
+/// Frames covered by the kpage files (Linux's max_pfn).
+pub fn max_pfn() -> usize {
+    FA.lock().as_ref().unwrap().nframes
+}
+
+/// Frames `[first, first + n)` as the kpage files see them (cut at
+/// `max_pfn`). Not RAM or never allocated: reserved. Free: a buddy block
+/// head as `buddy_counts` splits free runs. Charged to a cgroup: a user
+/// anonymous page, exclusive while mapped once. Other kernel memory: no
+/// flags.
+pub fn page_info(first: usize, n: usize) -> alloc::vec::Vec<PageInfo> {
+    let ram = e820();
+    let zero = ZERO.load(core::sync::atomic::Ordering::Relaxed) / PAGE_SIZE as u64;
+    // Allocated before taking FA: a large heap allocation takes frames.
+    let end = (first + n).min(max_pfn());
+    let mut out = alloc::vec::Vec::with_capacity(end.saturating_sub(first));
+    let g = FA.lock();
+    let fa = g.as_ref().unwrap();
+    // nframes is fixed after boot; the loop never grows `out`.
+    let end = end.min(fa.nframes);
+    // Buddy heads of the current 1024-frame window (blocks never cross one).
+    let mut win = usize::MAX;
+    let mut heads = [false; 1024];
+    for f in first..end {
+        let is_ram = ram
+            .iter()
+            .any(|&(s, e, t)| t == 1 && s <= (f * PAGE_SIZE) as u64 && (f * PAGE_SIZE) as u64 <= e);
+        let (count, flags, owner) = if !is_ram {
+            (0, KPF_RESERVED, 0)
+        } else if zero != 0 && f as u64 == zero {
+            (0, KPF_ZERO_PAGE | KPF_RESERVED, 0)
+        } else if !fa.is_used(f) {
+            if f / 1024 != win {
+                win = f / 1024;
+                heads = [false; 1024];
+                let base = win * 1024;
+                let top = (base + 1024).min(fa.nframes);
+                let mut x = base;
+                while x < top {
+                    if fa.is_used(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let mut run = x;
+                    while run < top && !fa.is_used(run) {
+                        run += 1;
+                    }
+                    while x < run {
+                        let mut o = 10;
+                        while !x.is_multiple_of(1 << o) || x + (1 << o) > run {
+                            o -= 1;
+                        }
+                        heads[x - base] = true;
+                        x += 1 << o;
+                    }
+                }
+            }
+            (0, if heads[f % 1024] { KPF_BUDDY } else { 0 }, 0)
+        } else if fa.owner[f] != 0 {
+            let c = fa.refcnt[f] as u64;
+            let mut fl = KPF_UPTODATE | KPF_LRU | KPF_MMAP | KPF_ANON | KPF_SWAPBACKED;
+            if c == 1 {
+                fl |= KPF_ANON_EXCLUSIVE;
+            }
+            // Read under the allocator lock, which keeps the charge.
+            (c, fl, crate::cgroup::owner_ino(fa.owner[f]))
+        } else if fa.refcnt[f] == 0 {
+            (0, KPF_RESERVED, 0)
+        } else {
+            (0, 0, 0)
+        };
+        out.push(PageInfo {
+            count,
+            flags,
+            cgroup: owner,
+        });
+    }
+    out
+}

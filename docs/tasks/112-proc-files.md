@@ -76,8 +76,13 @@ machine, time or pids are left out).
 - [x] dynamic_debug/control: the header (Lynux has no pr_debug call
   sites), writes parsed as Linux's queries (test `procddebug` as Linux
   7.0).
-- [ ] The rest of /proc's top level (kallsyms, kcore,
-  kpage*, timer_list, vmallocinfo). crypto lists Linux's built-in
+- [x] kpagecount, kpageflags, kpagecgroup: a u64 per frame, 8-byte
+  aligned reads, mem_lseek (test `kpage`, output as Linux 7.0's). Flags:
+  reserved (not RAM, never allocated), zero page, buddy heads (as
+  buddyinfo splits free runs), user pages as anonymous (exclusive while
+  mapped once); other kernel memory has none, page cache pages included.
+- [ ] The rest of /proc's top level (kallsyms, kcore, timer_list,
+  vmallocinfo). crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
