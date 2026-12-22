@@ -36,6 +36,14 @@ with its mode and default.
   included; Lynux let everyone make them) and core.somaxconn (the listen
   backlog limit; Lynux used 128).
 - [x] Tests `sysnet` (compared against Linux) and `netsysctl`.
+- [x] Positions as Linux (sysctl_writes_strict=1): /proc/sys entries take
+  pread/pwrite; past 0, a number entry ignores the write (all of it is
+  taken), a string entry (by the entry's kind, not its value: `hostname`
+  `123` is a string) is written from that position (`hh`, then `zz` at 1:
+  `hzz`), appended at its end, and ignored past it.
+  `/proc/PID/oom_score_adj` takes pwrite, ignoring the position;
+  `uid_map`, `setgroups`, `timens_offsets` and `comm` take pread but not
+  pwrite (ESPIPE) (test `ctlpwrite`, output as Linux 7.0's).
 - [ ] Most net values change nothing; ip_forward and conf/*/forwarding are
   not tied together; RAM-sized ones (tcp_mem, udp_mem, tcp_rmem,
   bpf_jit_limit, the hash sizes) are Linux's values on a 2 GB machine.

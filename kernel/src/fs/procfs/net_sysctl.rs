@@ -196,8 +196,12 @@ fn check(path: &str, mut v: Vec<i64>) -> KResult<Vec<i64>> {
 
 fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
     let (p1, d1) = (path.clone(), def.clone());
+    // A string entry by its default (numbers otherwise), for write
+    // positions.
+    let string = !numeric(&def);
     Arc::new(Sysctl {
         ino: ino_of(&path),
+        string,
         mode,
         get: Box::new(move || {
             if mode & 0o444 == 0 {

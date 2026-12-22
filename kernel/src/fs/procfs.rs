@@ -149,6 +149,7 @@ fn pidf(
 fn perf_ctl(ino: u64, f: fn(Option<i64>) -> KResult<i64>) -> Arc<dyn Node> {
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::SysNum,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
         get: Box::new(move || Ok(format!("{}\n", f(None).unwrap_or(0)).into_bytes())),
@@ -170,6 +171,7 @@ fn perf_ctl_dyn(
     let g = f.clone();
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::SysNum,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
         get: Box::new(move || Ok(format!("{}\n", f(None).unwrap_or(0)).into_bytes())),
@@ -187,6 +189,7 @@ fn perf_ctl_dyn(
 fn stored_ctl(ino: u64, key: &'static str, def: &'static str, n: usize) -> Arc<dyn Node> {
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::SysNum,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
         get: Box::new(move || {
@@ -232,8 +235,25 @@ fn u64_ctl(a: &core::sync::atomic::AtomicU64, v: Option<i64>, lo: i64, hi: i64) 
     Ok(a.load(core::sync::atomic::Ordering::Relaxed) as i64)
 }
 
+/// How a control file treats the file position on writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtlPos {
+    /// pread works, pwrite is ESPIPE, as Linux's /proc/PID/uid_map,
+    /// setgroups, timens_offsets and comm.
+    Stream,
+    /// pwrite allowed, the position ignored (/proc/PID/oom_score_adj).
+    Ignore,
+    /// A /proc/sys number entry (proc_dointvec ...): pwrite allowed, a
+    /// write past 0 ignored (sysctl_pos).
+    SysNum,
+    /// A /proc/sys string entry (proc_dostring): pwrite allowed, a write
+    /// from its position (sysctl_pos).
+    SysStr,
+}
+
 struct CtlFile {
     ino: u64,
+    pos: CtlPos,
     mode: u32,
     owner: Box<dyn Fn() -> (u32, u32) + Send + Sync>,
     get: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
@@ -256,6 +276,12 @@ impl Node for CtlFile {
         Ok(copy_out(&(self.get)()?, off, buf))
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if matches!(self.pos, CtlPos::SysNum | CtlPos::SysStr) {
+            return match sysctl_pos(off, buf, self.pos == CtlPos::SysStr, &*self.get)? {
+                Some(b) => (self.put)(0, &b).map(|_| buf.len()),
+                None => Ok(buf.len()),
+            };
+        }
         (self.put)(off, buf)
     }
     /// O_TRUNC is ignored, as on Linux.
@@ -263,7 +289,7 @@ impl Node for CtlFile {
         Ok(())
     }
     fn no_pwrite(&self) -> bool {
-        true
+        self.pos == CtlPos::Stream
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -287,6 +313,7 @@ fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
     };
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::Stream,
         mode: 0o644,
         owner: Box::new(move || dump_owner(pid)),
         get: Box::new(ok(move || {
@@ -640,6 +667,7 @@ fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
     };
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::Stream,
         mode: 0o644,
         owner: Box::new(move || dump_owner(pid)),
         get: Box::new(ok(move || {
@@ -658,6 +686,7 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
     use core::sync::atomic::Ordering::Relaxed;
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::Ignore,
         mode: 0o644,
         owner: Box::new(move || dump_owner(pid)),
         get: Box::new(ok(move || {
@@ -2083,6 +2112,7 @@ fn ctl(
 ) -> Arc<dyn Node> {
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::Stream,
         mode,
         owner: Box::new(move || dump_owner(pid)),
         get: Box::new(get),
@@ -2697,6 +2727,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
 fn comm_file(sel: Sel, ino: u64) -> Arc<dyn Node> {
     Arc::new(CtlFile {
         ino,
+        pos: CtlPos::Stream,
         mode: 0o644,
         owner: Box::new(move || dump_owner(sel.pid)),
         get: Box::new(ok(move || {
@@ -6070,6 +6101,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                 // LatencyTOP is off: the header only; writes (clear) are taken.
                 "latency_stats" => Arc::new(CtlFile {
                     ino,
+                    pos: CtlPos::Stream,
                     mode: 0o644,
                     owner: Box::new(|| (0, 0)),
                     get: Box::new(|| Ok(b"Latency Top version : v0.1\n".to_vec())),
@@ -6082,6 +6114,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     // No wakeup-capable ACPI devices; writes are taken.
                     Arc::new(CtlFile {
                         ino: i,
+                        pos: CtlPos::Stream,
                         mode: 0o644,
                         owner: Box::new(|| (0, 0)),
                         get: Box::new(|| Ok(b"Device\tS-state\t  Status   Sysfs node\n".to_vec())),
@@ -6170,6 +6203,7 @@ fn pipe_sysctl(i: usize) -> Arc<dyn Node> {
         [&PIPE_MAX_SIZE, &USER_PAGES_HARD, &USER_PAGES_SOFT][i];
     Arc::new(CtlFile {
         ino: 140 + i as u64,
+        pos: CtlPos::SysNum,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
         get: Box::new(move || {
@@ -6200,6 +6234,7 @@ fn fs_ctl(i: usize) -> Arc<dyn Node> {
     ][i];
     Arc::new(CtlFile {
         ino: 145 + i as u64,
+        pos: CtlPos::SysNum,
         mode: 0o644,
         owner: Box::new(|| (0, 0)),
         // proc_dointvec: signed ints, kept as written.
@@ -6280,8 +6315,45 @@ static VM_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<usize, Stri
     crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
 
 /// A /proc/sys entry: permission by its mode alone (sysctl_perm).
+/// What a write of `buf` at position `off` stores in a /proc/sys entry,
+/// as Linux with sysctl_writes_strict=1 (the default): at 0, `buf`. Past
+/// 0, a number entry ignores the write; a string entry (proc_dostring) is
+/// written from that position, kept up to it, unless the position is past
+/// its end (ignored). An ignored write still takes all of `buf`.
+fn sysctl_pos(
+    off: u64,
+    buf: &[u8],
+    string: bool,
+    get: &dyn Fn() -> KResult<Vec<u8>>,
+) -> KResult<Option<Vec<u8>>> {
+    if off == 0 {
+        return Ok(Some(buf.to_vec()));
+    }
+    if !string {
+        return Ok(None);
+    }
+    let mut cur = get()?;
+    while cur.last() == Some(&b'\n') {
+        cur.pop();
+    }
+    if off as usize > cur.len() {
+        return Ok(None);
+    }
+    cur.truncate(off as usize);
+    cur.extend_from_slice(buf);
+    Ok(Some(cur))
+}
+
+/// Whether a /proc/sys default is a number entry's (numbers separated by
+/// spaces or tabs), which decides its write positions.
+fn numeric_default(d: &str) -> bool {
+    d.split_whitespace().count() > 0 && d.split_whitespace().all(|x| x.parse::<i128>().is_ok())
+}
+
 struct Sysctl {
     ino: u64,
+    /// A string entry (proc_dostring), else a number entry.
+    string: bool,
     mode: u32,
     get: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
     put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
@@ -6297,15 +6369,14 @@ impl Node for Sysctl {
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         Ok(copy_out(&(self.get)()?, off, buf))
     }
-    fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        (self.put)(buf)?;
+    fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        if let Some(b) = sysctl_pos(off, buf, self.string, &*self.get)? {
+            (self.put)(&b)?;
+        }
         Ok(buf.len())
     }
     fn truncate(&self, _len: u64) -> KResult<()> {
         Ok(())
-    }
-    fn no_pwrite(&self) -> bool {
-        true
     }
     fn sysctl_perm(&self) -> bool {
         true
@@ -6319,6 +6390,7 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
     let (name, mode, def) = VM_SYSCTL[i];
     Arc::new(Sysctl {
         ino: 201 + i as u64,
+        string: !numeric_default(def),
         mode,
         get: Box::new(move || {
             let v = match name {
@@ -6582,6 +6654,8 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
     let (name, mode, def) = GENERIC_SYSCTL[i];
     Arc::new(Sysctl {
         ino: 0x0100_0000 + i as u64,
+        // By the entry's default, as its writes are parsed.
+        string: !numeric_default(&sysctl_default(def)),
         mode,
         get: Box::new(move || {
             // Reads as nothing at all where the feature is missing.
@@ -6606,7 +6680,7 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
             // and friends); text entries keep the text.
             let cur = sysctl_default(def);
             let n = cur.split_whitespace().count();
-            let numeric = n > 0 && cur.split_whitespace().all(|x| x.parse::<i128>().is_ok());
+            let numeric = numeric_default(&cur);
             if numeric {
                 let vals: Vec<&str> = t.split_whitespace().collect();
                 if vals.is_empty()
@@ -6784,6 +6858,7 @@ fn sys_dir() -> Arc<dyn Node> {
                                 let fs2 = fs.clone();
                                 Ok(Arc::new(CtlFile {
                                     ino: 171 + i as u64,
+                                    pos: CtlPos::SysNum,
                                     mode: 0o644,
                                     owner: Box::new(|| (0, 0)),
                                     get: Box::new(move || {
@@ -6873,6 +6948,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         "ostype" => genf(112, || b"Linux\n".to_vec()),
                         "hostname" => Arc::new(CtlFile {
                             ino: 113,
+                            pos: CtlPos::SysStr,
                             mode: 0o644,
                             owner: Box::new(|| (0, 0)),
                             get: Box::new(ok(|| {
@@ -6889,6 +6965,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         "domainname" => Arc::new(CtlFile {
                             ino: 117,
+                            pos: CtlPos::SysStr,
                             mode: 0o644,
                             owner: Box::new(|| (0, 0)),
                             get: Box::new(ok(|| {
@@ -6976,6 +7053,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         "core_pattern" => Arc::new(CtlFile {
                             ino: 118,
+                            pos: CtlPos::SysStr,
                             mode: 0o644,
                             owner: Box::new(|| (0, 0)),
                             get: Box::new(ok(|| {
@@ -6985,6 +7063,7 @@ fn sys_dir() -> Arc<dyn Node> {
                         }),
                         "core_uses_pid" => Arc::new(CtlFile {
                             ino: 119,
+                            pos: CtlPos::SysNum,
                             mode: 0o644,
                             owner: Box::new(|| (0, 0)),
                             get: Box::new(ok(|| {
@@ -7005,6 +7084,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             let key = crate::ipc::SYSCTLS[i];
                             Arc::new(CtlFile {
                                 ino: 150 + i as u64,
+                                pos: CtlPos::SysNum,
                                 mode: 0o644,
                                 owner: Box::new(|| (0, 0)),
                                 get: Box::new(ok(move || {
