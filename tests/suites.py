@@ -1110,10 +1110,10 @@ def register(test):
     test("shmseal", "init=/tests/shmseal", [
         'mseal all: 0',
         'shmdt: 0 errno 0',
-        'still mapped: 1, nattch 1',
+        'still mapped: 1, nattch 1, dtime set 0',
         'mseal first page: 0',
         'shmdt half sealed: 0 errno 0',
-        'nattch 2, first page mapped 1, second 0',
+        'nattch 2, first page mapped 1, second 0, dtime set 1',
         'shmdt again: 0 errno 0, nattch 2',
         'TEST PASS shmseal',
     ], initrd="build/rootfs-base.cpio"),

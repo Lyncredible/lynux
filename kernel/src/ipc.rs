@@ -564,6 +564,11 @@ pub fn sys_shmdt(addr: u64) -> KResult<u64> {
             .filter(|v| !v.sealed)
             .map(|v| (v.start, v.end))
             .collect();
+        // All sealed: nothing detached, so no detach recorded (Linux
+        // updates shm_dtime as each mapping closes).
+        if parts.is_empty() {
+            return Ok(0);
+        }
         for (s, e) in parts {
             m.unmap(s, e);
         }
