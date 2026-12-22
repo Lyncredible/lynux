@@ -13,7 +13,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const FAN_CLOEXEC: u32 = 0x0000_0001;
 const FAN_NONBLOCK: u32 = 0x0000_0002;
@@ -91,11 +91,34 @@ const VALID_EVENT_F_FLAGS: u32 =
 
 type InodeKey = (u64, u64);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Mark {
     mask: u64,
     ignored: u64,
     surv_modify: bool,
+    /// Set with FAN_MARK_IGNORE (fdinfo's mflags).
+    ignore_flags: bool,
+    /// Creation order: fdinfo lists marks newest first, as Linux.
+    seq: u64,
+    /// Mount marks: the mount's id; inode marks: the inode's fid.
+    mnt: u64,
+    fid: Option<(i32, Vec<u8>)>,
+}
+
+static MARK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl Mark {
+    fn mflags(&self) -> u32 {
+        (if self.surv_modify {
+            FAN_MARK_IGNORED_SURV_MODIFY
+        } else {
+            0
+        }) | if self.ignore_flags {
+            FAN_MARK_IGNORE
+        } else {
+            0
+        }
+    }
 }
 
 struct FanEvent {
@@ -240,6 +263,61 @@ pub fn file_event(f: &File, mask: u64) {
 }
 
 impl Node for Fanotify {
+    /// fanotify_show_fdinfo: the group's flags, then its marks, newest
+    /// first.
+    fn fdinfo(&self) -> String {
+        let st = self.st.lock();
+        let mut s = alloc::format!(
+            "fanotify flags:{:x} event-flags:{:x}\n",
+            self.init_flags,
+            self.event_f_flags | O_LARGEFILE
+        );
+        let mut all: Vec<(u64, String)> = Vec::new();
+        let tail = |m: &Mark| {
+            alloc::format!(
+                "mflags:{:x} mask:{:x} ignored_mask:{:x}",
+                m.mflags(),
+                m.mask,
+                m.ignored
+            )
+        };
+        for (&(dev, ino), m) in &st.inodes {
+            let mut l = alloc::format!(
+                "fanotify ino:{:x} sdev:{:x} {} ",
+                ino,
+                crate::fs::kdev(dev),
+                tail(m)
+            );
+            if let Some((ty, fh)) = &m.fid {
+                l += &alloc::format!(
+                    "fhandle-bytes:{:x} fhandle-type:{:x} f_handle:",
+                    fh.len(),
+                    ty
+                );
+                for b in fh {
+                    l += &alloc::format!("{:02x}", b);
+                }
+            }
+            all.push((m.seq, l + "\n"));
+        }
+        for m in st.mounts.values() {
+            all.push((
+                m.seq,
+                alloc::format!("fanotify mnt_id:{:x} {}\n", m.mnt, tail(m)),
+            ));
+        }
+        for (&dev, m) in &st.filesystems {
+            all.push((
+                m.seq,
+                alloc::format!("fanotify sdev:{:x} {}\n", crate::fs::kdev(dev), tail(m)),
+            ));
+        }
+        all.sort_by_key(|x| core::cmp::Reverse(x.0));
+        for (_, l) in all {
+            s += &l;
+        }
+        s
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 10,
@@ -389,6 +467,16 @@ pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> KResult<u64> {
     )
 }
 
+/// An inode mark's fid, as exportfs_encode_fid: the filesystem's file
+/// handle, else FILEID_INO64_GEN (inode number and generation 0).
+fn fid(node: &Arc<dyn Node>) -> (i32, Vec<u8>) {
+    node.file_handle().unwrap_or_else(|| {
+        let mut b = node.stat().ino.to_le_bytes().to_vec();
+        b.extend_from_slice(&0u32.to_le_bytes());
+        (0x81, b)
+    })
+}
+
 /// fanotify_mark(2): add, remove or flush marks on an inode or mount/filesystem.
 pub fn sys_fanotify_mark(
     fanotify_fd: i32,
@@ -460,16 +548,20 @@ pub fn sys_fanotify_mark(
     {
         return Err(EINVAL);
     }
-    let node = if pathname == 0 {
+    let (node, path) = if pathname == 0 {
         if dirfd == crate::syscall::fs::AT_FDCWD {
-            current().fs().lock().cwd.node.clone()
+            let fs = current().fs();
+            let fs = fs.lock();
+            (fs.cwd.node.clone(), fs.cwd.path())
         } else {
-            crate::syscall::fs::io_file(dirfd)?.node.clone()
+            let f = crate::syscall::fs::io_file(dirfd)?;
+            (f.node.clone(), f.cur_path())
         }
     } else {
         let p = uaccess::read_cstr(pathname, 4096)?;
         let follow = flags & FAN_MARK_DONT_FOLLOW == 0;
-        crate::syscall::fs::lookup_at(dirfd, &p, follow)?.node
+        let r = crate::syscall::fs::lookup_at(dirfd, &p, follow)?;
+        (r.node, r.path)
     };
     if flags & FAN_MARK_ONLYDIR != 0 && node.kind() != Kind::Dir {
         return Err(ENOTDIR);
@@ -482,6 +574,19 @@ pub fn sys_fanotify_mark(
 
     let s = node.stat();
     let surv = flags & FAN_MARK_IGNORED_SURV_MODIFY != 0;
+    // As Linux: FAN_EVENT_ON_CHILD only stays on directory inode marks,
+    // and a legacy ignored mask keeps no event flags.
+    let mut mask = mask;
+    if kind != 0 || node.kind() != Kind::Dir {
+        mask &= !FAN_EVENT_ON_CHILD;
+    }
+    if flags & FAN_MARK_IGNORED_MASK != 0 {
+        mask &= !EVENT_FLAGS;
+    }
+    let new_mark = || Mark {
+        seq: MARK_SEQ.fetch_add(1, Ordering::Relaxed),
+        ..Default::default()
+    };
     let mut st = fan.st.lock();
 
     if kind != 0 {
@@ -492,10 +597,14 @@ pub fn sys_fanotify_mark(
         };
         if actions == FAN_MARK_ADD {
             let is_new = !marks.contains_key(&s.dev);
-            let m = marks.entry(s.dev).or_default();
+            let m = marks.entry(s.dev).or_insert_with(|| Mark {
+                mnt: crate::fs::path::mount_entry_at(&path).id,
+                ..new_mark()
+            });
             if is_ignore {
                 m.ignored |= mask;
                 m.surv_modify |= surv;
+                m.ignore_flags |= flags & FAN_MARK_IGNORE != 0;
             } else {
                 m.mask |= mask;
             }
@@ -520,10 +629,14 @@ pub fn sys_fanotify_mark(
         let k = (s.dev, s.ino);
         if actions == FAN_MARK_ADD {
             let is_new = !st.inodes.contains_key(&k);
-            let m = st.inodes.entry(k).or_default();
+            let m = st.inodes.entry(k).or_insert_with(|| Mark {
+                fid: Some(fid(&node)),
+                ..new_mark()
+            });
             if is_ignore {
                 m.ignored |= mask;
                 m.surv_modify |= surv;
+                m.ignore_flags |= flags & FAN_MARK_IGNORE != 0;
             } else {
                 m.mask |= mask;
             }

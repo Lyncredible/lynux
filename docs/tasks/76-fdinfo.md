@@ -14,8 +14,13 @@
 - [x] Open files keep Linux's flags (F_GETFL, fdinfo): O_LARGEFILE added,
   O_CREAT/O_EXCL/O_NOCTTY/O_TRUNC dropped, O_TMPFILE kept; memfd O_RDWR |
   O_LARGEFILE.
-- [ ] fdinfo `lock:` lines; fanotify and userfaultfd extras; STATX_BTIME
-  (creation times are not recorded).
+- [x] `lock:` lines for flock, POSIX and OFD locks and leases.
+- [x] fanotify (group flags; inode, mount and filesystem marks newest
+  first, with inode fids) and userfaultfd (pending, total, API) extras
+  (test `fdinfox`, output as Linux 7.0's). Lynux lists only the
+  userfaultfd ioctls it has, and keys mount marks by superblock, so a
+  second mount of one filesystem shares the first's mark.
+- [ ] STATX_BTIME (creation times are not recorded).
 
 Test: `fdinfo` (identical to Linux; IDs checked against statx, fstat and
 mountinfo). Ad hoc: `tools/lynux-run.sh BIN` vs `tools/linux-ref.sh BIN`.

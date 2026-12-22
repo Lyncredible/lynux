@@ -26,7 +26,11 @@ static void slave(const char *label) {
     char p[64];
     snprintf(p, sizeof p, "/tmp/pts/%d", n);
     struct stat st;
-    stat(p, &st);
+    if (stat(p, &st)) {
+        printf("%s: stat %s errno %d\n", label, p, errno);
+        close(m);
+        return;
+    }
     printf("%s: mode %o gid %d\n", label, st.st_mode & 07777, st.st_gid);
     close(m);
 }
