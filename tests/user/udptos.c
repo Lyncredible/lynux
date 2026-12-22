@@ -4,6 +4,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -51,6 +54,127 @@ static int sendone(int s, void *to, socklen_t tl, int level, int type, int cm, i
             *(int *)CMSG_DATA(c) = cm;
     }
     return sendmsg(s, &m, 0) < 0 ? -errno : 0;
+}
+
+// Add IPv6 address `ip`/128 to lo (RTM_NEWADDR, no duplicate detection).
+static int addr6(const char *ip) {
+    struct {
+        struct nlmsghdr h;
+        struct ifaddrmsg a;
+        struct rtattr ra;
+        struct in6_addr in;
+    } r = {.h = {.nlmsg_len = sizeof r, .nlmsg_type = RTM_NEWADDR,
+                 .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL},
+           .a = {.ifa_family = AF_INET6, .ifa_prefixlen = 128, .ifa_flags = IFA_F_NODAD, .ifa_index = 1},
+           .ra = {.rta_len = RTA_LENGTH(16), .rta_type = IFA_LOCAL}};
+    inet_pton(AF_INET6, ip, &r.in);
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (send(s, &r, sizeof r, 0) < 0)
+        return -errno;
+    char buf[256];
+    int n = recv(s, buf, sizeof buf, 0);
+    close(s);
+    struct nlmsghdr *h = (void *)buf;
+    return n > 0 && h->nlmsg_type == NLMSG_ERROR ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : -1;
+}
+
+// A socket of family `fam` bound to address `ip` and `port`.
+static int bound(int fam, const char *ip, int port) {
+    int s = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int r;
+    if (fam == AF_INET) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+        inet_pton(AF_INET, ip, &a.sin_addr);
+        r = bind(s, (void *)&a, sizeof a);
+    } else {
+        struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+        inet_pton(AF_INET6, ip, &a.sin6_addr);
+        r = bind(s, (void *)&a, sizeof a);
+    }
+    if (r)
+        printf("bind %s %d: errno %d\n", ip, port, errno);
+    return s;
+}
+
+// Receive up to `n` datagrams on `rx`; count those from source address
+// byte `last` (the address's final byte) whose class is `want`, and those
+// whose class is not.
+static void tally(int rx, int fam, int n, const unsigned char *last, const int *want, int k, int *good, int *bad) {
+    *good = *bad = 0;
+    for (int i = 0; i < n; i++) {
+        char data[16], cbuf[256];
+        struct sockaddr_storage from;
+        struct iovec iv = {data, sizeof data};
+        struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &iv, .msg_iovlen = 1,
+                           .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+        if (recvmsg(rx, &m, 0) < 0)
+            break;
+        int tc = -1;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS)
+                tc = *(unsigned char *)CMSG_DATA(c);
+            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS)
+                tc = *(int *)CMSG_DATA(c);
+        }
+        unsigned char b = fam == AF_INET ? ((unsigned char *)&((struct sockaddr_in *)&from)->sin_addr)[3]
+                                         : ((struct sockaddr_in6 *)&from)->sin6_addr.s6_addr[15];
+        int ok = 0;
+        for (int j = 0; j < k; j++)
+            if (last[j] == b && want[j] == tc)
+                ok = 1;
+        *(ok ? good : bad) += 1;
+    }
+}
+
+// Two sockets on the same port with different source addresses send,
+// interleaved, with different classes: each datagram keeps its sender's.
+static void same_port(int fam, int rx, void *to, socklen_t tl, const char *ipa, const char *ipb, int port) {
+    int level = fam == AF_INET ? IPPROTO_IP : IPPROTO_IPV6, name = fam == AF_INET ? IP_TOS : IPV6_TCLASS;
+    int a = bound(fam, ipa, port), b = bound(fam, ipb, port);
+    int ca = 0x48, cb = 0x2e;
+    setsockopt(a, level, name, &ca, sizeof ca);
+    setsockopt(b, level, name, &cb, sizeof cb);
+    int sent = 0;
+    for (int i = 0; i < 8; i++) {
+        sent += sendto(a, "a", 1, 0, to, tl) == 1;
+        sent += sendto(b, "b", 1, 0, to, tl) == 1;
+    }
+    unsigned char last[2] = {1, 2};
+    int want[2] = {ca, cb}, good, bad;
+    tally(rx, fam, sent, last, want, 2, &good, &bad);
+    printf("%s same port, two sources: sent %d, matching %d, wrong %d\n", fam == AF_INET ? "v4" : "v6", sent, good,
+           bad);
+    close(a);
+    close(b);
+}
+
+// A socket queues datagrams and closes; a new one bound to the same
+// address and port sends with another class, which its datagram keeps
+// (and any of the first's that arrive keep theirs).
+static void dropped(int fam, int rx, void *to, socklen_t tl, const char *ip, int port) {
+    int level = fam == AF_INET ? IPPROTO_IP : IPPROTO_IPV6, name = fam == AF_INET ? IP_TOS : IPV6_TCLASS;
+    int a = bound(fam, ip, port), ca = 0x48;
+    setsockopt(a, level, name, &ca, sizeof ca);
+    for (int i = 0; i < 16; i++)
+        sendto(a, "a", 1, 0, to, tl);
+    close(a);
+    int b = bound(fam, ip, port), cb = 0x10;
+    setsockopt(b, level, name, &cb, sizeof cb);
+    int sentb = sendto(b, "b", 1, 0, to, tl) == 1;
+    // Everything arrives from the same address: a datagram is right if it
+    // carries either class, and the last one must be the new socket's.
+    int good = 0, bad = 0, lastc = -1;
+    for (;;) {
+        int c = got(rx);
+        if (c < -1)
+            break;
+        lastc = c;
+        *(c == ca || c == cb ? &good : &bad) += 1;
+    }
+    printf("%s closed with sends queued, rebound: sent %d, wrong %d, last %#x\n", fam == AF_INET ? "v4" : "v6",
+           sentb, bad, lastc);
+    (void)good;
+    close(b);
 }
 
 // Send, then report what arrived (in that order: argument evaluation
@@ -151,6 +275,15 @@ int main(void) {
     try("mapped TCLASS only", sendone(s6, &m4, sizeof m4, 0, 0, NOCM, 0), rx4);
     set(s6, IPPROTO_IP, IP_TOS, 0x88);
     try("mapped IP_TOS 0x88", sendone(s6, &m4, sizeof m4, 0, 0, NOCM, 0), rx4);
+    // Two sources on lo for each family.
+    printf("add fd00::2: %d\n", addr6("fd00::2"));
+    struct sockaddr_in rxa4 = a4;
+    struct sockaddr_in6 rxa6 = a6;
+    same_port(AF_INET, rx4, &rxa4, sizeof rxa4, "127.0.0.1", "127.0.0.2", 40001);
+    // fd00::2's last byte is 2, ::1's 1.
+    same_port(AF_INET6, rx6, &rxa6, sizeof rxa6, "::1", "fd00::2", 40002);
+    dropped(AF_INET, rx4, &rxa4, sizeof rxa4, "127.0.0.1", 40003);
+    dropped(AF_INET6, rx6, &rxa6, sizeof rxa6, "::1", 40004);
     printf("TEST PASS udptos\n");
     return 0;
 }

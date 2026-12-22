@@ -161,35 +161,6 @@ pub struct TxQueue {
     pub ns_id: u64,
     /// The TOS for the frame being sent (`rxmeta::tos_meta`).
     tos: Option<u8>,
-    /// Traffic classes of IPv6 UDP datagrams queued in smoltcp, oldest
-    /// first: (destination, destination port, source port, class).
-    /// smoltcp passes no packet metadata for IPv6, but sends a socket's
-    /// datagrams in order, so each frame takes the first entry of its
-    /// addresses and ports.
-    tclass6: VecDeque<([u8; 16], u16, u16, u8)>,
-}
-
-/// The most traffic classes kept for datagrams not yet sent.
-const TCLASS6_MAX: usize = 1024;
-
-impl TxQueue {
-    /// The traffic class noted for IPv6 UDP frame `f`, if not 0.
-    fn take_tclass6(&mut self, f: &[u8]) -> Option<u8> {
-        if self.tclass6.is_empty()
-            || f.len() < ETH + 48
-            || f[12..14] != [0x86, 0xdd]
-            || f[ETH + 6] != 17
-        {
-            return None;
-        }
-        let be16 = |i: usize| u16::from_be_bytes([f[i], f[i + 1]]);
-        let (sport, dport) = (be16(ETH + 40), be16(ETH + 42));
-        let i = self
-            .tclass6
-            .iter()
-            .position(|e| e.0 == f[ETH + 24..ETH + 40] && e.1 == dport && e.2 == sport)?;
-        self.tclass6.remove(i).map(|e| e.3).filter(|&c| c != 0)
-    }
 }
 
 /// An IPv4 frame?
@@ -328,16 +299,6 @@ impl VirtioNet {
         }
     }
 
-    /// Note the traffic class of an IPv6 UDP datagram just queued in
-    /// smoltcp (`TxQueue::tclass6`).
-    pub(super) fn note_tclass6(&mut self, dst: [u8; 16], dport: u16, sport: u16, tclass: u8) {
-        let q = &mut self.tx.tclass6;
-        if q.len() >= TCLASS6_MAX {
-            q.pop_front();
-        }
-        q.push_back((dst, dport, sport, tclass));
-    }
-
     /// smoltcp drops IPv6 packets over the stack MTU before the driver
     /// can fragment them. For a local UDP datagram that large we know
     /// the destination MAC and can emit directly into the usual TX path.
@@ -405,7 +366,6 @@ impl VirtioNet {
                 stats: Arc::default(),
                 ns_id: 0,
                 tos: None,
-                tclass6: VecDeque::new(),
             },
         }
     }
@@ -462,7 +422,6 @@ impl VirtioNet {
                     stats: Arc::default(),
                     ns_id: 0,
                     tos: None,
-                    tclass6: VecDeque::new(),
                 },
             })
         }
@@ -494,7 +453,7 @@ impl phy::TxToken for TxToken<'_> {
         t.reclaim();
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
-        if let Some(tos) = t.tos.take().or_else(|| t.take_tclass6(&frame)) {
+        if let Some(tos) = t.tos.take() {
             super::rxmeta::set_tos(&mut frame, tos);
         }
         if is_ip4(&frame) {

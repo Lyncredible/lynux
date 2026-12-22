@@ -28,8 +28,8 @@
 - [x] IP_TOS and IPV6_TCLASS on sent UDP datagrams, as socket options and
   control messages (an int, or a byte for IP_TOS; IPV6_TCLASS -1 sends
   0xff); multicast too (test `udptos`, output as Linux 7.0's). smoltcp
-  emits TOS 0; the driver sets it from IPv4 packet metadata, and for IPv6
-  (no metadata) from a per-datagram note matched by addresses and ports.
+  emits TOS 0; the driver sets it from the datagram's packet metadata
+  (IPv6 needs third_party/smoltcp's one-line fix).
 - [ ] Other control messages on send (IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT,
   IPV6_PKTINFO...) fail with EINVAL.
 

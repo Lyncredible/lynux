@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["kernel"]
+exclude = ["third_party"]
+
+# smoltcp with one fix (third_party/smoltcp/LYNUX.md).
+[patch.crates-io]
+smoltcp = { path = "third_party/smoltcp" }
 
 [profile.dev]
 panic = "abort"

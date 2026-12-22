@@ -697,6 +697,11 @@ def register(test):
         'v4 burst: 0 0x48 0 0x2e 0xb8 0',
         'mapped TCLASS only: send 0 got 0',
         'mapped IP_TOS 0x88: send 0 got 0x88',
+        'add fd00::2: 0',
+        'v4 same port, two sources: sent 16, matching 16, wrong 0',
+        'v6 same port, two sources: sent 16, matching 16, wrong 0',
+        'v4 closed with sends queued, rebound: sent 1, wrong 0, last 0x10',
+        'v6 closed with sends queued, rebound: sent 1, wrong 0, last 0x10',
         'TEST PASS udptos',
     ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")

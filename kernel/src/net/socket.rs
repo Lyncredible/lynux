@@ -1138,9 +1138,6 @@ impl InetSocket {
                 };
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
-                        if let IpAddress::Ipv6(d) = dest.addr {
-                            s.dev.note_tclass6(d.octets(), dest.port, st.port, tos);
-                        }
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
                         if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
                             super::bump(&self.ns.stats.udp_out);

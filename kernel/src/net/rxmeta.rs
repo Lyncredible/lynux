@@ -67,7 +67,9 @@ pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
 const TOS_MARK: u32 = 1 << 31;
 
 /// Packet metadata for a datagram sent with TOS (traffic class) `tos`:
-/// smoltcp emits 0, and hands the id to the driver, which sets it.
+/// smoltcp emits 0, and hands the id with the datagram to the driver
+/// (`TxToken::set_meta`; for IPv6 through third_party/smoltcp's fix),
+/// which sets it.
 pub fn tos_meta(tos: u8) -> smoltcp::phy::PacketMeta {
     let mut m = smoltcp::phy::PacketMeta::default();
     if tos != 0 {
