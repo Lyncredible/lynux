@@ -129,6 +129,10 @@ pub struct InterfaceInner {
     caps: DeviceCapabilities,
     now: Instant,
     rand: Rand,
+    /// Lynux: the packet id of the TCP socket that answered the frame
+    /// being processed, for its immediate reply (`dispatch`).
+    #[cfg(feature = "packetmeta-id")]
+    reply_meta_id: u32,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -272,6 +276,8 @@ impl Interface {
             inner: InterfaceInner {
                 now,
                 caps,
+                #[cfg(feature = "packetmeta-id")]
+                reply_meta_id: 0,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
@@ -650,6 +656,10 @@ impl Interface {
         };
 
         let rx_meta = rx_token.meta();
+        #[cfg(feature = "packetmeta-id")]
+        {
+            self.inner.reply_meta_id = 0;
+        }
         rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;
@@ -1023,7 +1033,14 @@ impl InterfaceInner {
                 })
             }
             EthernetPacket::Ip(packet) => {
-                self.dispatch_ip(tx_token, PacketMeta::default(), packet, frag)
+                // Lynux: a TCP socket's immediate reply carries its packet id.
+                #[allow(unused_mut)]
+                let mut meta = PacketMeta::default();
+                #[cfg(feature = "packetmeta-id")]
+                {
+                    meta.id = core::mem::take(&mut self.reply_meta_id);
+                }
+                self.dispatch_ip(tx_token, meta, packet, frag)
             }
         }
     }

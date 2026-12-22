@@ -889,6 +889,12 @@ impl<'a> Socket<'a> {
         self.meta_id = id
     }
 
+    /// Lynux: the packet id set by `set_meta_id`.
+    #[cfg(feature = "packetmeta-id")]
+    pub fn meta_id(&self) -> u32 {
+        self.meta_id
+    }
+
     /// Return the listen endpoint
     #[inline]
     pub fn listen_endpoint(&self) -> IpListenEndpoint {
