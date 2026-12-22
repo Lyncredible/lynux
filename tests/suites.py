@@ -731,6 +731,13 @@ def register(test):
         'v6 closed with sends queued, rebound: sent 1, wrong 0, last 0x10',
         'TEST PASS udptos',
     ], initrd="build/rootfs-base.cpio"),
+    test("udpclose", "init=/tests/udpclose", [
+        "round 0: sent 16, received 16",
+        "round 1: sent 16, received 16",
+        "round 2: sent 16, received 16",
+        "round 3: sent 16, received 16",
+        "TEST PASS udpclose",
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

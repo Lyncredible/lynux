@@ -30,6 +30,13 @@
   0xff); multicast too (test `udptos`, output as Linux 7.0's). smoltcp
   emits TOS 0; the driver sets it from the datagram's packet metadata
   (IPv6 needs third_party/smoltcp's one-line fix).
+- [x] Datagrams sent just before close() arrive: removing a loopback
+  address (a socket bound to 127.0.0.2 closing) flushed smoltcp's
+  neighbor cache, so the next send waited a second on ARP for 127.0.0.1
+  and a close meanwhile dropped it. 127.0.0.1 and the other local
+  addresses are announced again after any change (test `udpclose`).
+- [ ] A UDP socket closed while its datagrams wait on ARP for a remote
+  host drops them (Linux sends them when the neighbor resolves).
 - [ ] Other control messages on send (IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT,
   IPV6_PKTINFO...) fail with EINVAL.
 

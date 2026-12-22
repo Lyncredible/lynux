@@ -256,8 +256,11 @@ impl VirtioNet {
         }
     }
 
+    /// Called after the address left the stack, which flushed its
+    /// neighbor cache: the others are announced again.
     pub fn remove_local(&mut self, a: [u8; 4]) {
         self.tx.local.retain(|x| *x != a);
+        self.announce();
     }
 
     pub fn set_local(&mut self, v: Vec<[u8; 4]>, v6: Vec<[u8; 16]>) {
@@ -266,12 +269,14 @@ impl VirtioNet {
         self.announce();
     }
 
-    /// Loop back an ARP reply from ourselves for each local address, so the
-    /// stack's neighbor cache knows them without asking: smoltcp sends one
-    /// ARP request per second at most, which would stall the next lookup.
+    /// Loop back an ARP reply from ourselves for each local address and
+    /// 127.0.0.1, so the stack's neighbor cache knows them without asking:
+    /// smoltcp sends one ARP request per second at most, which would stall
+    /// the next lookup (and a socket closed meanwhile lose its datagrams).
+    /// smoltcp ignores those outside its networks (127.0.0.1 with lo down).
     pub fn announce(&mut self) {
         let m = self.tx.mac;
-        for ip in self.tx.local.clone() {
+        for ip in core::iter::once([127, 0, 0, 1]).chain(self.tx.local.clone()) {
             let mut f = Vec::with_capacity(42);
             f.extend_from_slice(&m);
             f.extend_from_slice(&m);
