@@ -1821,6 +1821,10 @@ def register(test):
     ], initrd="build/rootfs-base.cpio"),
     # Output as Linux 7.0's (tools/linux-ref.sh with LYNUX_REF_NIC=1).
     test("netint", "init=/tests/netint", [
+        'nf_hooks_lwtunnel <- 1: 1 errno 0, now 1',
+        'nf_hooks_lwtunnel <- 0: -1 errno 16, now 1',
+        'nf_hooks_lwtunnel <- 1: 1 errno 0, now 1',
+        'nf_hooks_lwtunnel <- 0: -1 errno 16, now 1',
         'net/core/bpf_jit_enable: 1..1',
         'net/core/bpf_jit_harden: 0..2',
         'net/core/bpf_jit_kallsyms: 0..1',
@@ -2555,8 +2559,7 @@ def register(test):
         'net/mptcp/pm_type: 0..1',
         'net/mptcp/stale_loss_cnt: 0..4294967295',
         'net/mptcp/syn_retrans_before_tcp_fallback: 0..255',
-        'restore failed',
-        'net/netfilter/nf_hooks_lwtunnel: 0..1',
+        'net/netfilter/nf_hooks_lwtunnel: 1..1',
         'net/netfilter/nf_log_all_netns: -2147483648..2147483647',
         'net/unix/max_dgram_qlen: 0..2147483647',
         'ipv4/ip_local_port_range <- [-1]: -1 errno 22, now = =',

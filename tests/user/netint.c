@@ -135,6 +135,19 @@ static void multi(const char *name, const char *v) {
 }
 
 int main(void) {
+    // nf_hooks_lwtunnel turns on and then stays on.
+    const char *lw[] = {"1", "0", "1", "0"};
+    int lf = open("/proc/sys/net/netfilter/nf_hooks_lwtunnel", O_RDWR);
+    for (int i = 0; i < 4; i++) {
+        char now[16] = {0};
+        ssize_t r = pwrite(lf, lw[i], 1, 0);
+        int e = errno;
+        if (pread(lf, now, sizeof now - 1, 0) < 0)
+            return 1;
+        now[strcspn(now, "\n")] = 0;
+        printf("nf_hooks_lwtunnel <- %s: %zd errno %d, now %s\n", lw[i], r, r < 0 ? e : 0, now);
+    }
+    close(lf);
     walk("/proc/sys/net");
     const char *N[] = {"ipv4/ip_local_port_range", "ipv4/ping_group_range", "ipv4/tcp_mem", "ipv4/tcp_rmem",
                        "ipv4/tcp_wmem", "ipv4/udp_mem"};

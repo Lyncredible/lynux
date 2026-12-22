@@ -169,8 +169,9 @@ fn value(path: &str, def: &str) -> String {
 /// value; a change of it (only a change: devinet_sysctl_forward) sets
 /// every ipv4 conf directory's forwarding (inet_forward_change). ipv6's
 /// conf/all/forwarding sets every ipv6 one's on any write
-/// (addrconf_fixup_forwarding).
-fn store(path: &str, new: String) {
+/// (addrconf_fixup_forwarding). nf_hooks_lwtunnel, once on, stays on
+/// (EBUSY), checked under the same lock as the store.
+fn store(path: &str, new: String) -> KResult<()> {
     const V4_ALL: &str = "ipv4/conf/all/forwarding";
     let fam = match path {
         "ipv4/ip_forward" | V4_ALL => Some("ipv4"),
@@ -184,6 +185,12 @@ fn store(path: &str, new: String) {
     };
     let ns = crate::net::current();
     let mut m = ns.sysctl.lock();
+    if path == "netfilter/nf_hooks_lwtunnel"
+        && m.get(path).map(|v| v.as_str()) == Some("1")
+        && new == "0"
+    {
+        return Err(EBUSY);
+    }
     let fan = match fam {
         Some("ipv4") => m.get(V4_ALL).map_or("0", |v| v.as_str()) != new,
         Some(_) => true,
@@ -199,9 +206,9 @@ fn store(path: &str, new: String) {
         m.insert(V4_ALL.into(), new.clone());
     }
     m.insert(path.into(), new);
+    Ok(())
 }
 
-/// Linux's checks on the settings that take effect; the new fields.
 /// The entries `check` looks at.
 const CHECKED: [&str; 4] = [
     "ipv4/ip_local_port_range",
@@ -210,6 +217,7 @@ const CHECKED: [&str; 4] = [
     "core/somaxconn",
 ];
 
+/// Linux's checks on the settings that take effect; the new fields.
 fn check(path: &str, mut v: Vec<i64>) -> KResult<Vec<i64>> {
     let ns = crate::net::current();
     let within = |v: &[i64], lo: i64, hi: i64| v.iter().all(|x| (lo..=hi).contains(x));
@@ -542,10 +550,6 @@ fn numbers(path: String, mode: u32, def: String) -> Option<super::PutLen> {
         if bad && checked {
             return Err(EINVAL);
         }
-        // Once on, lwtunnel's netfilter hooks stay on.
-        if path == "netfilter/nf_hooks_lwtunnel" && cur[0] == 1 && vals[0] == 0 {
-            return Err(EBUSY);
-        }
         for (k, v) in vals.into_iter().enumerate() {
             cur[k] = v;
         }
@@ -555,7 +559,7 @@ fn numbers(path: String, mode: u32, def: String) -> Option<super::PutLen> {
             cur = v.into_iter().map(i128::from).collect();
         }
         let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
-        store(&path, s.join(" "));
+        store(&path, s.join(" "))?;
         if bad { Err(EINVAL) } else { Ok(used) }
     }))
 }
@@ -638,7 +642,7 @@ fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
                 }
                 t.to_string()
             };
-            store(&path, new);
+            store(&path, new)?;
             Ok(())
         }),
         put_len: numbers(path2, mode, def2),
