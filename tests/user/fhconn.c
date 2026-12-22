@@ -87,6 +87,8 @@ int main(void) {
     symlink("d/f", "/e/l");
     enc("connectable symlink", AT_FDCWD, "/e/l", AT_HANDLE_CONNECTABLE, 128, &x);
     enc("connectable, followed", AT_FDCWD, "/e/l", AT_HANDLE_CONNECTABLE | AT_SYMLINK_FOLLOW, 128, &x);
+    // Followed: the target and the directory holding it.
+    printf("followed names target %d, target's dir %d\n", x.w[0] == ino("/e/d/f"), x.w[2] == ino("/e/d"));
     mkdir("/t", 0755);
     mount("t", "/t", "tmpfs", 0, 0);
     close(open("/t/f", O_CREAT | O_WRONLY, 0644));
