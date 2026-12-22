@@ -21,6 +21,12 @@
 - [x] mountinfo's major:minor is the device stat(2) gives the mount's
   root, as statmount reports it (it showed 0:0 for /, /proc and /sys,
   whose mount records carry no device). Test `proc` checks / and /proc.
+- [x] Unique mount ids lie above MNT_UNIQUE_ID_OFFSET (2^31), as Linux:
+  listmount, statmount, STATX_MNT_ID_UNIQUE and AT_HANDLE_MNT_ID_UNIQUE
+  give them; mountinfo and statmount's old fields keep the small ids.
+  Ids at or below the offset are EINVAL, unknown ones ENOENT; listmount
+  lists in id order and pages from any id (test `mntuniq`, output as
+  Linux 7.0's).
 - [ ] Listing or stating mounts in a foreign mount namespace via `mnt_ns_id`
   (currently scoped to the caller's mount namespace; foreign `mnt_ns_id` returns `ENOENT`).
 
