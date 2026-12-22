@@ -58,6 +58,35 @@ int main(void) {
     put("/proc/sys/net/ipv6/conf/default/forwarding", "1\n");
     show("v6 default=1");
     put("/proc/sys/net/ipv6/conf/default/forwarding", "0\n");
+    // Writing the current value again: does it reset interface overrides?
+    put("/proc/sys/net/ipv4/ip_forward", "1\n");
+    put("/proc/sys/net/ipv4/conf/eth0/forwarding", "0\n");
+    put("/proc/sys/net/ipv4/conf/default/forwarding", "0\n");
+    show("v4 on, eth0 and default off");
+    put("/proc/sys/net/ipv4/ip_forward", "1\n");
+    show("ip_forward=1 again");
+    put("/proc/sys/net/ipv4/conf/all/forwarding", "1\n");
+    show("v4 all=1 again");
+    put("/proc/sys/net/ipv4/ip_forward", "0\n");
+    put("/proc/sys/net/ipv4/conf/lo/forwarding", "1\n");
+    show("v4 off, lo on");
+    put("/proc/sys/net/ipv4/ip_forward", "0\n");
+    show("ip_forward=0 again");
+    put("/proc/sys/net/ipv4/conf/all/forwarding", "0\n");
+    show("v4 all=0 again");
+    put("/proc/sys/net/ipv4/conf/lo/forwarding", "0\n");
+    put("/proc/sys/net/ipv6/conf/all/forwarding", "1\n");
+    put("/proc/sys/net/ipv6/conf/eth0/forwarding", "0\n");
+    put("/proc/sys/net/ipv6/conf/default/forwarding", "0\n");
+    show("v6 on, eth0 and default off");
+    put("/proc/sys/net/ipv6/conf/all/forwarding", "1\n");
+    show("v6 all=1 again");
+    put("/proc/sys/net/ipv6/conf/all/forwarding", "0\n");
+    put("/proc/sys/net/ipv6/conf/lo/forwarding", "1\n");
+    show("v6 off, lo on");
+    put("/proc/sys/net/ipv6/conf/all/forwarding", "0\n");
+    show("v6 all=0 again");
+    put("/proc/sys/net/ipv6/conf/lo/forwarding", "0\n");
     printf("TEST PASS ipfwd\n");
     return 0;
 }
