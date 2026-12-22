@@ -53,6 +53,12 @@ pub fn poll_generation() -> u64 {
 static TIMERS: SpinLock<BTreeMap<(u64, u64), Weak<Task>>> = SpinLock::new(BTreeMap::new());
 static TIMER_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The pending sleep deadlines (monotonic ns), soonest first
+/// (/proc/timer_list's hrtimer_wakeup timers).
+pub fn deadlines() -> Vec<u64> {
+    TIMERS.lock().keys().map(|k| k.0).collect()
+}
+
 /// Wake tasks whose deadline passed (called from the timer interrupt).
 pub fn run_timers(now: u64) {
     crate::console::wake_readers();

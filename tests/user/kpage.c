@@ -68,8 +68,10 @@ int main(void) {
     printf("  its cgroup is the root's: %d\n", rd(files[2], p) == cg.st_ino);
     // The child holds the page until told to go.
     int go[2], ready[2];
-    if (pipe(go) || pipe(ready))
+    if (pipe(go) || pipe(ready)) {
         printf("pipe: errno %d\n", errno);
+        return 1;
+    }
     pid_t c = fork();
     if (c < 0) {
         printf("fork: errno %d\n", errno);
@@ -77,10 +79,15 @@ int main(void) {
     }
     if (!c) {
         char k;
+        close(go[1]);
+        close(ready[0]);
         if (write(ready[1], "r", 1) != 1 || read(go[0], &k, 1) != 1)
             _exit(1);
         _exit(m[0] == 1 ? 0 : 2);
     }
+    // With the child's ends closed here, its early exit reads as EOF.
+    close(go[0]);
+    close(ready[1]);
     char k;
     if (read(ready[0], &k, 1) != 1)
         printf("child not ready\n");
@@ -89,8 +96,10 @@ int main(void) {
     if (write(go[1], "g", 1) != 1)
         printf("go: errno %d\n", errno);
     int ws;
-    waitpid(c, &ws, 0);
-    printf("child exit %d\n", WEXITSTATUS(ws));
+    if (waitpid(c, &ws, 0) != c || !WIFEXITED(ws))
+        printf("child did not exit\n");
+    else
+        printf("child exit %d\n", WEXITSTATUS(ws));
 
     // A multi-page read: 4096 bytes, 512 frames, from frame 0.
     {

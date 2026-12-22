@@ -844,6 +844,25 @@ def register(test):
         'as nobody: -1 errno 13',
         'TEST PASS kpage',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("proctimer", "init=/tests/proctimer", [
+        'timer_list: mode 100400',
+        'vmallocinfo: mode 100400',
+        'Timer List Version: v0.10',
+        'HRTIMER_MAX_CLOCK_BASES: 8',
+        'now plausible: 1',
+        'line 4 blank: 1',
+        'cpus listed: 1',
+        'clock bases: 8 each',
+        'index, resolution, offsets right: 1 1 1',
+        'sleeping child listed: 1',
+        'cpu 0 fields: expires_next hres_active nr_events nr_retries nr_hangs max_hang_time nohz highres last_tick tick_stopped idle_jiffies idle_calls idle_sleeps idle_entrytime idle_waketime idle_exittime idle_sleeptime iowait_sleeptime last_jiffies next_timer idle_expires ',
+        'jiffies lines: 1',
+        'tick devices: 1, broadcast 1, per CPU in order 1, clock event devices 1',
+        'nobody timer_list: -1 errno 13',
+        'nobody vmallocinfo: -1 errno 13',
+        'TEST PASS proctimer',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [
