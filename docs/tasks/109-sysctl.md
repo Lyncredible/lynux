@@ -64,9 +64,13 @@ with its mode and default.
   range (from bisection on Linux 7.0), values past the entry's count
   ignored and unwritten ones kept, the bytes taken as the write's count,
   an empty write 0 (test `sysint`, output as Linux 7.0's).
-- [ ] Ranges that follow another entry are static: sched_rt_period_us vs
-  sched_rt_runtime_us, the sched_util_clamp pair, the sched_deadline
-  period pair; kexec_load_limit_* may only go down.
+- [x] sched_rt_period_us and sched_rt_runtime_us check each other as
+  Linux's sched_rt_handler: runtime -1 up to the period, else EINVAL;
+  bandwidth under the deadline servers' (fair and ext, 50 ms/s each)
+  EBUSY (test `sysrt`, output as Linux 7.0's).
+- [ ] Ranges that follow another entry are static: the sched_util_clamp
+  pair, the sched_deadline period pair; kexec_load_limit_* may only go
+  down.
 - [x] net number entries parse as the others, with Linux 7.0's ranges
   (all 731 one-number entries bisected with lo and eth0; an interface's
   ipv6 mtu up to the link's), the many-valued ones (tcp_rmem 4096 up,
