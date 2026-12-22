@@ -1408,6 +1408,8 @@ def register(test):
         'glibc thread ran 1 value 77',
         'full: blocked after over 100 removals 1, errno 4',
         'after reading one: 0',
+        'blocked registration: still waiting 1',
+        'after another thread reads one: resumed 1, result 0',
         'drained: all 1, removed cookies 1',
         'register after draining: 0',
         'TEST PASS mqthread',

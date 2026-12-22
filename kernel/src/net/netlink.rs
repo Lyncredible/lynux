@@ -289,7 +289,8 @@ impl NetlinkSocket {
         {
             let mut i = self.inner.lock();
             let n: usize = dgrams.iter().map(|m| m.len()).sum();
-            if i.queued + n > RCVBUF {
+            // Charges for datagrams still to come count too.
+            if i.queued + i.reserved + n > RCVBUF {
                 return Err(ENOBUFS);
             }
             i.queued += n;
@@ -1016,9 +1017,11 @@ impl SocketOps for NetlinkSocket {
             } else {
                 let m = i.rx.pop_front();
                 if let Some(m) = &m {
+                    // Charged::new waits only while the buffer is over its
+                    // limit: wake it when this read is what frees room.
+                    let full = i.queued + i.reserved > RCVBUF;
                     i.queued = i.queued.saturating_sub(m.len());
-                    // Room for a charge waiting in Charged::new.
-                    if i.reserved > 0 {
+                    if full {
                         drop(i);
                         super::wake();
                     }

@@ -53,6 +53,16 @@ static void err(const char *label, long r) { printf("%s: %ld errno %d\n", label,
 
 static void tick(int sig) { (void)sig; }
 
+static int blk_q, blk_s;
+static volatile long blk_r = -2;
+static volatile int blk_done;
+static void *blocked(void *a) {
+    (void)a;
+    blk_r = notify(blk_q, SIGEV_THREAD, blk_s, cookie);
+    __atomic_store_n(&blk_done, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
 static volatile int ran;
 static volatile int seen_val;
 static void fn(union sigval v) {
@@ -145,6 +155,32 @@ int main(void) {
     struct itimerval off = {{0, 0}, {0, 0}};
     setitimer(ITIMER_REAL, &off, 0);
     printf("after reading one: %ld\n", r);
+    // A registration already blocked on the full socket resumes when
+    // another thread reads a cookie.
+    syscall(SYS_mq_notify, q, 0);
+    for (int k = 0; k < 20000; k++) {
+        struct itimerval t1 = {{0, 0}, {0, 200000}};
+        setitimer(ITIMER_REAL, &t1, 0);
+        long rr = notify(q, SIGEV_THREAD, s2, cookie);
+        setitimer(ITIMER_REAL, &off, 0);
+        if (rr < 0)
+            break;
+        n++;
+        syscall(SYS_mq_notify, q, 0);
+    }
+    blk_q = q;
+    blk_s = s2;
+    pthread_t bt;
+    pthread_create(&bt, 0, blocked, 0);
+    usleep(300000);
+    printf("blocked registration: still waiting %d\n", !blk_done);
+    recv(s2, b, sizeof b, 0);
+    n--;
+    for (int k = 0; k < 200 && !blk_done; k++)
+        usleep(10000);
+    printf("after another thread reads one: resumed %d, result %ld\n", blk_done, blk_r);
+    pthread_join(bt, 0);
+    n++;
     // Its cookie arrives on removal, after the n queued ones.
     syscall(SYS_mq_notify, q, 0);
     int got2 = 0, bad = 0;
