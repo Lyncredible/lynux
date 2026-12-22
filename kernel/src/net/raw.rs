@@ -531,7 +531,7 @@ impl SocketOps for RawSocket {
         nb: bool,
         anc: Ancillary,
     ) -> KResult<usize> {
-        if !anc.fds.is_empty() {
+        if !anc.fds.is_empty() || !anc.extra.is_empty() {
             return Err(EINVAL);
         }
         self.sendto(buf, flags, to, nb)

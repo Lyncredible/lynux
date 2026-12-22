@@ -249,7 +249,7 @@ const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Parse cmsgs: SCM_RIGHTS fds become open files in flight.
 /// `unix`: other levels are skipped (no protocol control messages);
-/// elsewhere they are not supported (EINVAL).
+/// elsewhere they go to the socket in `extra`, which judges them.
 fn read_control(h: &MsgHdr, unix: bool) -> KResult<Ancillary> {
     let mut anc = Ancillary::default();
     if h.control == 0 || h.controllen == 0 {
@@ -282,8 +282,11 @@ fn read_control(h: &MsgHdr, unix: bool) -> KResult<Ancillary> {
             }
             let w = |k: usize| u32::from_le_bytes(c[off + k..off + k + 4].try_into().unwrap());
             anc.cred = Some(scm_creds(w(16) as i32, w(20), w(24))?);
-        } else if level == SOL_SOCKET || !unix {
+        } else if level == SOL_SOCKET {
             return Err(EINVAL);
+        } else if !unix {
+            anc.extra
+                .push((level, ty, c[off + 16..off + clen].to_vec()));
         }
         off += clen.next_multiple_of(8);
     }

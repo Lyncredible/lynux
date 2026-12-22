@@ -159,6 +159,8 @@ pub struct TxQueue {
     pub stats: Arc<super::Stats>,
     /// The namespace it belongs to (packet socket taps).
     pub ns_id: u64,
+    /// The TOS for the frame being sent (`rxmeta::tos_meta`).
+    tos: Option<u8>,
 }
 
 /// An IPv4 frame?
@@ -305,6 +307,7 @@ impl VirtioNet {
         ip: smoltcp::wire::Ipv6Repr,
         udp: smoltcp::wire::UdpRepr,
         data: &[u8],
+        tclass: u8,
     ) {
         use smoltcp::wire::{Ipv6Packet, UdpPacket};
         let mac = self.mac;
@@ -323,6 +326,7 @@ impl VirtioNet {
                 |p| p.copy_from_slice(data),
                 &phy::ChecksumCapabilities::default(),
             );
+            super::rxmeta::set_tos(f, tclass);
         });
     }
 
@@ -361,6 +365,7 @@ impl VirtioNet {
                 local6: Vec::new(),
                 stats: Arc::default(),
                 ns_id: 0,
+                tos: None,
             },
         }
     }
@@ -416,6 +421,7 @@ impl VirtioNet {
                     local6: Vec::new(),
                     stats: Arc::default(),
                     ns_id: 0,
+                    tos: None,
                 },
             })
         }
@@ -438,11 +444,18 @@ impl phy::RxToken for RxToken {
 }
 
 impl phy::TxToken for TxToken<'_> {
+    fn set_meta(&mut self, meta: phy::PacketMeta) {
+        self.0.tos = super::rxmeta::meta_tos(meta.id);
+    }
+
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let t = self.0;
         t.reclaim();
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
+        if let Some(tos) = t.tos.take() {
+            super::rxmeta::set_tos(&mut frame, tos);
+        }
         if is_ip4(&frame) {
             super::bump(&t.stats.ip_out);
         }

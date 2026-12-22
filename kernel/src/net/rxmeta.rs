@@ -11,7 +11,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// no socket took, or that wait unread past MAX newer ones, age out.
 static RECENT: SpinLock<VecDeque<(u32, u8, u8)>> = SpinLock::new(VecDeque::new());
 const MAX: usize = 4096;
-/// Packet ids; 0 is "none" (frames that carry no UDP datagram).
+/// Packet ids; 0 is "none" (frames that carry no UDP datagram). 31 bits:
+/// on the way out, bit 31 marks a TOS to set (`tos_meta`).
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 /// The packet id for a received Ethernet frame: noted if it carries a
@@ -37,8 +38,8 @@ pub fn record(f: &[u8]) -> u32 {
         }
         _ => return 0,
     };
-    let id = match NEXT.fetch_add(1, Ordering::Relaxed) {
-        0 => NEXT.fetch_add(1, Ordering::Relaxed),
+    let id = match NEXT.fetch_add(1, Ordering::Relaxed) & !TOS_MARK {
+        0 => NEXT.fetch_add(1, Ordering::Relaxed) & !TOS_MARK,
         i => i,
     };
     let mut q = RECENT.lock();
@@ -61,4 +62,55 @@ pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
         q.remove(i);
     }
     Some(r)
+}
+
+const TOS_MARK: u32 = 1 << 31;
+
+/// Packet metadata for a datagram sent with TOS (traffic class) `tos`:
+/// smoltcp emits 0, and hands the id with the datagram to the driver
+/// (`TxToken::set_meta`; for IPv6 through third_party/smoltcp's fix),
+/// which sets it.
+pub fn tos_meta(tos: u8) -> smoltcp::phy::PacketMeta {
+    let mut m = smoltcp::phy::PacketMeta::default();
+    if tos != 0 {
+        m.id = TOS_MARK | tos as u32;
+    }
+    m
+}
+
+/// The TOS `tos_meta` put in an outgoing packet's id.
+pub fn meta_tos(id: u32) -> Option<u8> {
+    (id & TOS_MARK != 0).then_some(id as u8)
+}
+
+/// Set the TOS (IPv4, with the header checksum) or traffic class (IPv6)
+/// of Ethernet frame `f`.
+pub fn set_tos(f: &mut [u8], tos: u8) {
+    const ETH: usize = 14;
+    if f.len() < ETH + 20 {
+        return;
+    }
+    match [f[12], f[13]] {
+        [0x08, 0x00] if f[ETH] >> 4 == 4 => {
+            let hl = ((f[ETH] & 0xf) as usize) * 4;
+            if hl < 20 || f.len() < ETH + hl {
+                return;
+            }
+            f[ETH + 1] = tos;
+            f[ETH + 10..ETH + 12].fill(0);
+            let mut sum = 0u32;
+            for w in f[ETH..ETH + hl].chunks(2) {
+                sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+            }
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            f[ETH + 10..ETH + 12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        }
+        [0x86, 0xdd] if f.len() >= ETH + 40 && f[ETH] >> 4 == 6 => {
+            f[ETH] = 0x60 | tos >> 4;
+            f[ETH + 1] = (tos << 4) | (f[ETH + 1] & 0x0f);
+        }
+        _ => {}
+    }
 }
