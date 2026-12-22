@@ -24,6 +24,7 @@ struct Meta {
     atime: Timespec,
     mtime: Timespec,
     ctime: Timespec,
+    btime: Timespec,
 }
 
 enum Data {
@@ -132,6 +133,7 @@ impl TmpNode {
                 atime: now,
                 mtime: now,
                 ctime: now,
+                btime: now,
             }),
             data: SpinLock::new(data),
             me: me.clone(),
@@ -638,6 +640,11 @@ impl Node for TmpNode {
             _ => 0,
         }
     }
+    /// shmem's i_crtime; sysfs (kernfs) and ramfs keep none.
+    fn btime(&self) -> Option<Timespec> {
+        (!self.sysfs && ramfs_mode(self.dev).is_none()).then(|| self.meta.lock().btime)
+    }
+
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
         let (size, blocks) = match &*self.data.lock() {

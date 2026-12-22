@@ -118,6 +118,8 @@ const I_GID_HIGH: usize = 122;
 const I_CSUM_LO: usize = 124;
 const I_EXTRA_ISIZE: usize = 128;
 const I_CSUM_HI: usize = 130;
+/// ext4 creation time (i_crtime), its extra field at 148.
+const I_CRTIME: usize = 144;
 
 const EXT_MAGIC: u16 = 0xF30A;
 /// Longest initialized extent (longer lengths mark unwritten ones).
@@ -251,9 +253,16 @@ fn time_extra(r: &[u8], off: usize) -> Option<usize> {
         I_CTIME => 132,
         I_MTIME => 136,
         I_ATIME => 140,
+        I_CRTIME => 148,
         _ => return None,
     };
     (r.len() >= x + 4 && 128 + g16(r, I_EXTRA_ISIZE) as usize >= x + 4).then_some(x)
+}
+
+/// EXT4_FITS_IN_INODE: whether the 4-byte field at `off` is within the
+/// inode's extra space.
+fn fits(r: &[u8], off: usize) -> bool {
+    r.len() >= off + 4 && 128 + g16(r, I_EXTRA_ISIZE) as usize >= off + 4
 }
 
 fn put_time(r: &mut [u8], off: usize, ts: Timespec) {
@@ -2051,6 +2060,9 @@ impl Ext {
         for o in [I_ATIME, I_CTIME, I_MTIME] {
             put_time(&mut raw, o, t);
         }
+        if fits(&raw, I_CRTIME) {
+            put_time(&mut raw, I_CRTIME, t);
+        }
         // A reused inode keeps its generation incremented, as Linux does.
         let old = self.iread_disk(ino)?;
         p32(&mut raw, 100, g32(&old, 100).wrapping_add(1));
@@ -2546,6 +2558,13 @@ impl Node for Inode {
     fn can_odirect(&self) -> bool {
         self.kind() == Kind::File
     }
+    /// ext4_getattr: i_crtime, when the inode has room for it.
+    fn btime(&self) -> Option<Timespec> {
+        let mut e = self.ext();
+        let r = e.raw(self.ino).ok()?;
+        (r.len() > 128 && fits(r, I_CRTIME)).then(|| get_time(r, I_CRTIME))
+    }
+
     fn stat(&self) -> Stat {
         let mut e = self.ext();
         let size = e.size(self.ino).unwrap_or(0);

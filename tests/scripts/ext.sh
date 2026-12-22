@@ -111,6 +111,13 @@ ext4edge)
   mount -t ext4 /dev/vda /mnt
   blk() { head -c 4096 /dev/zero | tr '\0' "$1"; }
   if [ "${BOOT:-1}" = 1 ]; then
+    # Creation time (i_crtime): set when made, kept by later writes.
+    t0=$(date +%s)
+    : > /mnt/born
+    b=$(stat -c %W /mnt/born)
+    [ "$b" -ge "$t0" ] && [ "$b" -le "$(date +%s)" ] || fail "born $t0 $b"
+    echo "$b" > /mnt/born
+    [ "$(stat -c %W /mnt/born)" = "$b" ] || fail born-write
     blk B | dd of=/mnt/pre bs=4096 seek=1 conv=notrunc 2>/dev/null
     # Four extents (logical gaps), then fill the disk but one block.
     for i in 0 2 4 6; do blk F | dd of=/mnt/frag bs=4096 seek=$i conv=notrunc 2>/dev/null; done
@@ -132,6 +139,9 @@ ext4edge)
   [ "$(head -c 4096 /mnt/pre | tr -d A | wc -c)" = 0 ] || fail pre-a
   [ "$(tail -c 4096 /mnt/pre | tr -d B | wc -c)" = 0 ] || fail pre-b
   [ "$(stat -c %s /mnt/pre)" = 8192 ] || fail pre-size
+  [ "$(stat -c %W /mnt/born)" = "$(cat /mnt/born)" ] || fail born-kept
+  # Made by debugfs on the host, with its own crtime.
+  [ "$(stat -c %W /mnt/pre)" -gt 0 ] || fail pre-born
   umount /mnt
   ;;
 ext4fail)

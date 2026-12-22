@@ -885,6 +885,7 @@ pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
 
 const STATX_MTIME: u32 = 0x40;
 const STATX_CTIME: u32 = 0x80;
+const STATX_BTIME: u32 = 0x800;
 const STATX_MNT_ID: u32 = 0x1000;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
@@ -953,6 +954,16 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
         }
         p64(&mut b, o, t.sec as u64);
         p32(&mut b, o + 8, t.nsec as u32);
+    }
+    // Filesystems that keep a creation time give it only on request
+    // (shmem_getattr, ext4_getattr).
+    if mask & STATX_BTIME != 0
+        && let Some(t) = n.btime()
+    {
+        got |= STATX_BTIME;
+        p32(&mut b, 0, got);
+        p64(&mut b, 80, t.sec as u64);
+        p32(&mut b, 88, t.nsec as u32);
     }
     p32(&mut b, 128, (s.rdev >> 8) as u32);
     p32(&mut b, 132, (s.rdev & 0xff) as u32);
