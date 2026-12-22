@@ -68,9 +68,11 @@ with its mode and default.
   Linux's sched_rt_handler: runtime -1 up to the period, else EINVAL;
   bandwidth under the deadline servers' (fair and ext, 50 ms/s each)
   EBUSY (test `sysrt`, output as Linux 7.0's).
-- [ ] Ranges that follow another entry are static: the sched_util_clamp
-  pair, the sched_deadline period pair; kexec_load_limit_* may only go
-  down.
+- [x] sched_util_clamp_min stays at or under sched_util_clamp_max, else
+  EINVAL, checked and stored under one lock with the RT pair's (test
+  `sysuclamp`, output as Linux 7.0's).
+- [ ] Ranges that follow another entry are static: the sched_deadline
+  period pair; kexec_load_limit_* may only go down.
 - [x] net number entries parse as the others, with Linux 7.0's ranges
   (all 731 one-number entries bisected with lo and eth0; an interface's
   ipv6 mtu up to the link's), the many-valued ones (tcp_rmem 4096 up,

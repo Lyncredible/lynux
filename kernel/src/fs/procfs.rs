@@ -7493,11 +7493,12 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         if off != 0 {
             return Ok(b.len());
         }
-        // The RT pair is read, checked and stored as one (Linux's
-        // rt_constraints_mutex), so two writes can't both pass against
-        // the old pair.
+        // A pair is read, checked and stored as one (Linux's
+        // rt_constraints_mutex, uclamp_mutex), so two writes can't both
+        // pass against the old pair.
         let rt = name == "kernel/sched_rt_period_us" || name == "kernel/sched_rt_runtime_us";
-        let _rt = rt.then(|| RT_LOCK.lock());
+        let uclamp = name == "kernel/sched_util_clamp_min" || name == "kernel/sched_util_clamp_max";
+        let _rt = (rt || uclamp).then(|| RT_LOCK.lock());
         let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
             Some(v) => v.clone(),
             None => sysctl_default(def),
@@ -7520,6 +7521,18 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
             };
             rt_validate(period, runtime)?;
         }
+        // Linux sysctl_sched_uclamp_handler: the minimum stays at or
+        // under the maximum, else EINVAL.
+        if uclamp && let Some(&v) = vals.first() {
+            let (min, max) = if name == "kernel/sched_util_clamp_min" {
+                (v, rt_value("kernel/sched_util_clamp_max", 1024))
+            } else {
+                (rt_value("kernel/sched_util_clamp_min", 1024), v)
+            };
+            if min > max {
+                return Err(EINVAL);
+            }
+        }
         for (k, v) in vals.into_iter().enumerate() {
             // proc_dobool: any number but 0 is true.
             cur[k] = if name == "dev/tty/legacy_tiocsti" {
@@ -7534,7 +7547,8 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
     }))
 }
 
-/// Held over a write of sched_rt_period_us or sched_rt_runtime_us.
+/// Held over a write of an entry checked against another: the RT period
+/// and runtime, the util_clamp minimum and maximum.
 static RT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
 /// A single-number GENERIC_SYSCTL entry's current value.
