@@ -6523,6 +6523,8 @@ fn numeric_default(d: &str) -> bool {
     d.split_whitespace().count() > 0 && d.split_whitespace().all(|x| x.parse::<i128>().is_ok())
 }
 
+type PutLen = Box<dyn Fn(u64, &[u8]) -> KResult<usize> + Send + Sync>;
+
 struct Sysctl {
     ino: u64,
     /// A string entry (proc_dostring), else a number entry.
@@ -6530,10 +6532,10 @@ struct Sysctl {
     mode: u32,
     get: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
     put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
-    /// A writer that says how many bytes it took (Linux's number
-    /// handlers stop after their last value), in place of `put` at
-    /// position 0.
-    put_len: Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Send + Sync>>,
+    /// A writer, given the position, that says how many bytes it took
+    /// (Linux's number handlers stop after their last value), in place of
+    /// `put`.
+    put_len: Option<PutLen>,
 }
 
 impl Node for Sysctl {
@@ -6551,8 +6553,8 @@ impl Node for Sysctl {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let (Some(f), 0) = (&self.put_len, off) {
-            return f(buf);
+        if let Some(f) = &self.put_len {
+            return f(off, buf);
         }
         if let Some(b) = sysctl_pos(off, buf, self.string, &*self.get)? {
             (self.put)(&b)?;
@@ -6570,11 +6572,18 @@ impl Node for Sysctl {
     }
 }
 
+/// Whether a vm entry holds numbers (Linux's int and ulong handlers),
+/// which decides both its parse and its write positions: those with a
+/// number default, and the three whose defaults read as nothing.
+fn vm_numeric(name: &str, def: &str) -> bool {
+    numeric_default(def) || matches!(name, "memfd_noexec" | "drop_caches" | "compact_memory")
+}
+
 fn vm_sysctl(i: usize) -> Arc<dyn Node> {
     let (name, mode, def) = VM_SYSCTL[i];
     Arc::new(Sysctl {
         ino: 201 + i as u64,
-        string: !numeric_default(def),
+        string: !vm_numeric(name, def),
         mode,
         get: Box::new(move || {
             let v = match name {
@@ -6591,37 +6600,141 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
             };
             Ok(format!("{v}\n").into_bytes())
         }),
+        // The text entries; vm_numbers writes the number ones.
         put: Box::new(move |b| {
             let t = core::str::from_utf8(b).map_err(|_| EINVAL)?.trim();
-            let range = |lo: i64, hi: i64| -> KResult<i64> {
-                let v: i64 = t.parse().map_err(|_| EINVAL)?;
-                if v < lo || v > hi { Err(EINVAL) } else { Ok(v) }
-            };
-            match name {
-                "memfd_noexec" => {
-                    let v = range(0, 2)?;
-                    crate::syscall::fs::MEMFD_NOEXEC
-                        .store(v as u32, core::sync::atomic::Ordering::Relaxed);
-                }
-                "drop_caches" => {
-                    range(1, 4)?;
-                }
-                "compact_memory" => {
-                    range(1, 1)?;
-                }
-                "stat_refresh" => {}
-                "lowmem_reserve_ratio" | "numa_zonelist_order" => {
-                    VM_VALUES.lock().insert(i, t.to_string());
-                }
-                _ => {
-                    let v = range(i64::MIN, i64::MAX)?;
-                    VM_VALUES.lock().insert(i, format!("{v}"));
-                }
+            if name == "numa_zonelist_order" {
+                VM_VALUES.lock().insert(i, t.to_string());
             }
             Ok(())
         }),
-        put_len: None,
+        put_len: vm_numbers(i),
     })
+}
+
+/// The values a vm number entry takes, as Linux 7.0's handlers check them
+/// (as sysctl_range).
+fn vm_range(name: &str) -> (i128, i128, bool) {
+    const I: i128 = i32::MAX as i128;
+    const UL: i128 = u64::MAX as i128;
+    const JIFFY_SECS: i128 = I / 1000;
+    match name {
+        "compact_unevictable_allowed"
+        | "defrag_mode"
+        | "enable_soft_offline"
+        | "memory_failure_early_kill"
+        | "memory_failure_recovery"
+        | "numa_stat"
+        | "unprivileged_userfaultfd" => (0, 1, false),
+        "overcommit_memory" | "panic_on_oom" | "memfd_noexec" => (0, 2, false),
+        "drop_caches" => (1, 4, false),
+        "page-cluster" => (0, 31, false),
+        "compaction_proactiveness"
+        | "dirty_background_ratio"
+        | "dirty_ratio"
+        | "min_slab_ratio"
+        | "min_unmapped_ratio" => (0, 100, false),
+        "swappiness" => (0, 200, false),
+        "extfrag_threshold" => (0, 1000, false),
+        "watermark_scale_factor" => (1, 3000, false),
+        "mmap_rnd_bits" => (28, 32, false),
+        "mmap_rnd_compat_bits" => (8, 16, false),
+        "vfs_cache_pressure_denom" => (100, I, false),
+        "dirty_expire_centisecs"
+        | "dirtytime_expire_seconds"
+        | "legacy_va_layout"
+        | "lowmem_reserve_ratio"
+        | "max_map_count"
+        | "min_free_kbytes"
+        | "page_lock_unfairness"
+        | "percpu_pagelist_high_fraction"
+        | "vfs_cache_pressure"
+        | "watermark_boost_factor"
+        | "zone_reclaim_mode" => (0, I, false),
+        "laptop_mode" | "stat_interval" => (-JIFFY_SECS, JIFFY_SECS, false),
+        // Two pages at least (dirty_bytes_min).
+        "dirty_bytes" => (8192, UL, true),
+        "dirty_background_bytes" => (1, UL, true),
+        "admin_reserve_kbytes"
+        | "mmap_min_addr"
+        | "nr_hugepages"
+        | "nr_hugepages_mempolicy"
+        | "nr_overcommit_hugepages"
+        | "overcommit_kbytes"
+        | "user_reserve_kbytes" => (0, UL, true),
+        _ => (-I - 1, I, false),
+    }
+}
+
+/// The writer of a vm number entry: Linux's parse and range (sysctl_nums),
+/// and the entries Linux's handlers move along. A dirty limit is set in
+/// bytes or as a ratio, and setting one zeroes the other: dirty_bytes and
+/// dirty_ratio when the value changes, the background pair on any write.
+fn vm_numbers(i: usize) -> Option<PutLen> {
+    let (name, mode, def) = VM_SYSCTL[i];
+    if mode & 0o222 == 0 || !vm_numeric(name, def) {
+        return None;
+    }
+    let idx = |n: &str| VM_SYSCTL.iter().position(|e| e.0 == n);
+    Some(Box::new(move |off, b| {
+        if off != 0 {
+            // Ignored, but compact_memory's handler still checks its
+            // stored value.
+            if name == "compact_memory" && VM_VALUES.lock().get(&i).map(|v| v.as_str()) != Some("1")
+            {
+                return Err(EINVAL);
+            }
+            return Ok(b.len());
+        }
+        let cur_of = |m: &alloc::collections::BTreeMap<usize, String>| -> Vec<i128> {
+            let v = match name {
+                "memfd_noexec" => format!(
+                    "{}",
+                    crate::syscall::fs::MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed)
+                ),
+                "drop_caches" => "0".into(),
+                "compact_memory" => m.get(&i).cloned().unwrap_or_else(|| "0".into()),
+                _ => m.get(&i).cloned().unwrap_or_else(|| def.to_string()),
+            };
+            v.split_whitespace()
+                .map(|x| x.parse().unwrap_or(0))
+                .collect()
+        };
+        let mut m = VM_VALUES.lock();
+        let mut cur = cur_of(&m);
+        let old = cur.clone();
+        let (vals, used) = sysctl_nums(b, cur.len(), vm_range(name))?;
+        for (k, v) in vals.into_iter().enumerate() {
+            cur[k] = v;
+        }
+        match name {
+            "memfd_noexec" => {
+                crate::syscall::fs::MEMFD_NOEXEC
+                    .store(cur[0] as u32, core::sync::atomic::Ordering::Relaxed);
+                return Ok(used);
+            }
+            "drop_caches" => return Ok(used),
+            // Stored, then all but 1 refused (sysctl_compaction_handler).
+            "compact_memory" => {
+                m.insert(i, format!("{}", cur[0]));
+                return if cur[0] == 1 { Ok(used) } else { Err(EINVAL) };
+            }
+            _ => {}
+        }
+        let partner = match name {
+            "dirty_bytes" if cur != old => idx("dirty_ratio"),
+            "dirty_ratio" if cur != old => idx("dirty_bytes"),
+            "dirty_background_bytes" => idx("dirty_background_ratio"),
+            "dirty_background_ratio" => idx("dirty_background_bytes"),
+            _ => None,
+        };
+        if let Some(j) = partner {
+            m.insert(j, "0".into());
+        }
+        let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
+        m.insert(i, s.join("\t"));
+        Ok(used)
+    }))
 }
 
 /// /proc/sys entries kept as stored values, with Linux 7.0's paths, modes
@@ -6920,7 +7033,7 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
 /// Linux's parse and range, and values not written left as they were
 /// (kernel/printk). None for text entries and those with handlers of
 /// their own.
-fn generic_numbers(i: usize) -> Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Send + Sync>> {
+fn generic_numbers(i: usize) -> Option<PutLen> {
     let (name, mode, def) = GENERIC_SYSCTL[i];
     let own = matches!(
         name,
@@ -6937,7 +7050,12 @@ fn generic_numbers(i: usize) -> Option<Box<dyn Fn(&[u8]) -> KResult<usize> + Sen
     if own || mode & 0o222 == 0 || def == "@empty" || !numeric_default(&sysctl_default(def)) {
         return None;
     }
-    Some(Box::new(move |b| {
+    Some(Box::new(move |off, b| {
+        // Past position 0 a number entry ignores the write
+        // (sysctl_writes_strict 1).
+        if off != 0 {
+            return Ok(b.len());
+        }
         let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
             Some(v) => v.clone(),
             None => sysctl_default(def),

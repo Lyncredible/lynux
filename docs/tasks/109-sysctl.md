@@ -66,8 +66,13 @@ with its mode and default.
   an empty write 0 (test `sysint`, output as Linux 7.0's).
 - [ ] Ranges that follow another entry are static: sched_rt_period_us vs
   sched_rt_runtime_us, the sched_util_clamp pair, the sched_deadline
-  period pair; kexec_load_limit_* may only go down. The vm and net tables
-  keep their own parsing (decimal only).
+  period pair; kexec_load_limit_* may only go down. The net table keeps
+  its own parsing (decimal only).
+- [x] vm number entries parse as the generic table's, with Linux 7.0's
+  ranges (dirty_bytes two pages at least, mmap_rnd_bits 28..32, ...) and
+  its dirty limits' bytes/ratio pairs: dirty_bytes and dirty_ratio zero
+  each other on a change, the background pair on any write (test
+  `vmint`, output as Linux 7.0's).
 - [ ] TIOCSTI is not implemented (legacy_tiocsti is stored only; Linux
   with 0 refuses it without CAP_SYS_ADMIN).
 - [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
