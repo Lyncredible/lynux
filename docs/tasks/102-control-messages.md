@@ -43,6 +43,11 @@
   errors (test `udpsendctl`, output as Linux 7.0's). The driver sets the
   TTL from the datagram's packet metadata, so queued datagrams keep their
   own.
+- [x] The PKTINFO interface index picks the outgoing interface (over
+  IP_MULTICAST_IF) and source, as Linux's route lookup with an output
+  interface; arrival interfaces reported by the address's owner (test
+  `pktinfoif`, lo and eth0 up, output as Linux 7.0's with
+  `LYNUX_REF_NIC=1 tools/linux-ref.sh`).
 - [ ] Other send control messages (IP_RETOPTS, IPV6_RTHDR, IPV6_DSTOPTS,
   IPV6_NEXTHOP...) fail with EINVAL.
 

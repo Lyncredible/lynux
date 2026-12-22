@@ -446,6 +446,15 @@ impl Tune {
     }
 }
 
+/// Where a datagram with an output interface goes (`oif_route`).
+enum OifRoute {
+    Normal,
+    /// Out lo to an address another interface owns: received on lo.
+    ViaLo,
+    /// Dropped (sent where it can't arrive).
+    Lost,
+}
+
 /// What one datagram goes out with (`InetSocket::send_ctl`).
 struct SendCtl {
     tos: u8,
@@ -456,6 +465,8 @@ struct SendCtl {
     mc_ttl: bool,
     /// The source address IP_PKTINFO / IPV6_PKTINFO chose.
     src: Option<IpAddress>,
+    /// The interface they chose (0: none).
+    oif: u32,
 }
 
 /// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
@@ -1019,7 +1030,12 @@ impl InetSocket {
         let src = match bound {
             Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
             _ if !ifaddr.is_unspecified() => ifaddr,
-            _ => self.ns.link_v4(dev).ok_or(ENETUNREACH)?,
+            // inet_select_addr: not 127/8 if another address will do.
+            _ => self
+                .ns
+                .select_v4(dev)
+                .or_else(|| self.ns.link_v4(dev))
+                .ok_or(ENETUNREACH)?,
         };
         Ok((dev, src))
     }
@@ -1036,7 +1052,13 @@ impl InetSocket {
         ctl: &SendCtl,
     ) -> KResult<usize> {
         let bound = self.st.lock().bound;
-        let (dev, mut src) = self.mc_out(group, bound)?;
+        let (mut dev, mut src) = self.mc_out(group, bound)?;
+        // IP_PKTINFO's interface over IP_MULTICAST_IF, its source picked
+        // there.
+        if ctl.oif != 0 && ctl.oif != dev {
+            dev = ctl.oif;
+            src = self.ns.select_v4(dev).ok_or(ENETUNREACH)?;
+        }
         if let Some(IpAddress::Ipv4(a)) = ctl.src {
             src = a;
         }
@@ -1111,7 +1133,7 @@ impl InetSocket {
         if buf.len() > if v6 { 65527 } else { 65507 } {
             return Err(EMSGSIZE);
         }
-        let ctl = self.send_ctl(v6, extra)?;
+        let mut ctl = self.send_ctl(v6, extra)?;
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
         }
@@ -1121,6 +1143,17 @@ impl InetSocket {
             && !self.v6
         {
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
+        }
+        let mut via_lo = false;
+        if ctl.oif != 0 {
+            match self.oif_route(dest.addr, &mut ctl)? {
+                OifRoute::Normal => {}
+                OifRoute::ViaLo => via_lo = true,
+                OifRoute::Lost => return Ok(buf.len()),
+            }
+            if let Some(a) = ctl.src {
+                self.lo.take(&self.ns, a)?;
+            }
         }
         if !self.ns.routable(dest.addr) {
             return Err(ENETUNREACH);
@@ -1168,7 +1201,7 @@ impl InetSocket {
                 let meta = udp::UdpMetadata {
                     endpoint: dest,
                     local_address: ctl.src,
-                    meta: super::rxmeta::send_meta(tos, tos, Some(ctl.ttl)),
+                    meta: super::rxmeta::send_meta_via(tos, tos, Some(ctl.ttl), via_lo),
                 };
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
@@ -1184,6 +1217,34 @@ impl InetSocket {
                 }
             })
         })
+    }
+
+    /// A unicast datagram to `dst` out interface `ctl.oif` (IP_PKTINFO /
+    /// IPV6_PKTINFO), as Linux's route lookup with an output interface:
+    /// a local address the interface owns, or one routed through it, goes
+    /// as usual. Otherwise IPv6 has no route; IPv4 assumes `dst` is on
+    /// the interface's link (ip_route_output_key_hash_rcu): out lo, a
+    /// local address is received there and anything else dropped; out
+    /// another interface, a local address (lo's) is lost on the wire. A
+    /// source is then picked on the interface (inet_select_addr).
+    fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl) -> KResult<OifRoute> {
+        let owner = self.ns.owner(dst);
+        if owner == Some(ctl.oif) || owner.is_none() && self.ns.routes_via(dst, ctl.oif) {
+            return Ok(OifRoute::Normal);
+        }
+        if matches!(dst, IpAddress::Ipv6(_)) {
+            return Err(ENETUNREACH);
+        }
+        let lo = self.ns.is_loopback_link(ctl.oif);
+        let r = match (owner.is_some(), lo) {
+            (true, true) => OifRoute::ViaLo,
+            (false, false) => OifRoute::Normal,
+            _ => OifRoute::Lost,
+        };
+        if ctl.src.is_none() {
+            ctl.src = self.ns.select_v4(ctl.oif).map(IpAddress::Ipv4);
+        }
+        Ok(r)
     }
 
     /// What a datagram goes out with: the socket's IP_TOS and IP_TTL (or
@@ -1208,6 +1269,7 @@ impl InetSocket {
                 } as u8,
                 mc_ttl: false,
                 src: None,
+                oif: 0,
             }
         };
         let link = |idx: u32| idx == 0 || self.ns.links.lock().iter().any(|l| l.index == idx);
@@ -1241,10 +1303,15 @@ impl InetSocket {
                     if !link(idx) {
                         return Err(ENODEV);
                     }
+                    ctl.oif = idx;
                     let a = Ipv4Addr::from(<[u8; 4]>::try_from(&d[4..8]).unwrap());
                     if !a.is_unspecified() {
                         if !self.ns.is_local(IpAddress::Ipv4(a)) {
                             return Err(ENETUNREACH);
+                        }
+                        // A loopback source only goes out a loopback interface.
+                        if a.is_loopback() && idx != 0 && !self.ns.is_loopback_link(idx) {
+                            return Err(EINVAL);
                         }
                         ctl.src = Some(IpAddress::Ipv4(a));
                     }
@@ -1272,9 +1339,18 @@ impl InetSocket {
                     if !link(idx) {
                         return Err(ENODEV);
                     }
+                    ctl.oif = idx;
                     let a = Ipv6Addr::from(<[u8; 16]>::try_from(&d[..16]).unwrap());
                     if !a.is_unspecified() {
-                        if !self.ns.is_local(IpAddress::Ipv6(a)) {
+                        // Loopback and link-local sources must be on the
+                        // interface given (ipv6_chk_addr's strict check).
+                        let strict = a.is_loopback() || a.is_unicast_link_local();
+                        let ok = if strict && idx != 0 {
+                            self.ns.owner(IpAddress::Ipv6(a)) == Some(idx)
+                        } else {
+                            self.ns.is_local(IpAddress::Ipv6(a))
+                        };
+                        if !ok {
                             return Err(EINVAL);
                         }
                         ctl.src = Some(IpAddress::Ipv6(a));
@@ -1637,10 +1713,8 @@ impl InetSocket {
                         // ipi_spec_dst of a multicast datagram: the
                         // receiving interface's address.
                         let spec = s.iface.ipv4_addr().unwrap_or(d.to);
-                        let lo = super::filter::dev_for(from.addr).0 == 1
-                            || s.iface.has_ip_addr(from.addr);
                         let meta = RxMeta {
-                            dst: Some((d.to.into(), spec.into(), if lo { 1 } else { 2 })),
+                            dst: Some((d.to.into(), spec.into(), d.ifindex)),
                             port: to.port,
                             hops,
                         };
@@ -1666,10 +1740,12 @@ impl InetSocket {
                         u.recv()
                             .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     };
-                    let hops = r
+                    let note = r
                         .as_ref()
                         .ok()
-                        .and_then(|r| super::rxmeta::take(r.3, flags & MSG_PEEK != 0));
+                        .and_then(|r| super::rxmeta::take_full(r.3, flags & MSG_PEEK != 0));
+                    let hops = note.map(|(t, s, _)| (t, s));
+                    let via_lo = note.is_some_and(|n| n.2);
                     let r = r.map(|(d, from, dst, _)| (d, from, dst));
                     let r = match r {
                         // The filter sees the UDP header and payload.
@@ -1697,11 +1773,18 @@ impl InetSocket {
                     };
                     match r {
                         Ok((d, from, dst)) => {
+                            // Received on the interface that owns the
+                            // address (lo when sent out lo to it).
                             let lo = super::filter::dev_for(from.addr).0 == 1
                                 || s.iface.has_ip_addr(from.addr);
+                            let guess = if lo { 1 } else { 2 };
+                            let ifindex = |a| match via_lo {
+                                true => 1,
+                                false => self.ns.owner(a).unwrap_or(guess),
+                            };
                             let spec = dst.filter(|a| !a.is_multicast()).or(dst);
                             let meta = RxMeta {
-                                dst: dst.map(|a| (a, spec.unwrap_or(a), if lo { 1 } else { 2 })),
+                                dst: dst.map(|a| (a, spec.unwrap_or(a), ifindex(a))),
                                 port: to.port,
                                 hops,
                             };

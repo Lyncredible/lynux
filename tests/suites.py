@@ -795,6 +795,28 @@ def register(test):
         'v6 unknown IPV6 cmsg 99: send errno 22',
         'TEST PASS udpsendctl',
     ], initrd="build/rootfs-base.cpio"),
+    test("pktinfoif", "init=/tests/pktinfoif", [
+        'eth0 10.9.0.1/24: 0',
+        'eth0 fd09::1/64: 0',
+        'to 127.0.0.1: from 127.0.0.1 on lo',
+        'to 127.0.0.1 via eth0: recv errno 11',
+        'to 10.9.0.1: from 10.9.0.1 on eth0',
+        'to 10.9.0.1 via lo: from 10.9.0.1 on lo',
+        'to 127.0.0.1 via eth0 from 127.0.0.1: send errno 22',
+        'to 127.0.0.1 via lo from 10.9.0.1: from 10.9.0.1 on lo',
+        '239.1.2.3, MULTICAST_IF eth0: from 10.9.0.1 on eth0',
+        '239.1.2.3, MULTICAST_IF eth0, via lo: from 10.9.0.1 on lo',
+        '239.1.2.3, MULTICAST_IF lo: from 10.9.0.1 on lo',
+        '239.1.2.3, MULTICAST_IF lo, via eth0: from 10.9.0.1 on eth0',
+        'to ::1: from ::1 on lo',
+        'to ::1 via eth0: send errno 101',
+        'to fd09::1: from fd09::1 on eth0',
+        'to fd09::1 via lo: send errno 101',
+        'to ::1 via lo from fd09::1: from fd09::1 on lo',
+        'to ::1 via eth0 from ::1: send errno 22',
+        'to fd09::1 via eth0 from fd09::1: from fd09::1 on eth0',
+        'TEST PASS pktinfoif',
+    ], initrd="build/rootfs-base.cpio"),
     test("cmsgsize", "init=/tests/cmsgsize", ["TEST PASS cmsgsize"], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("pktinfo", "init=/tests/pktinfo", [

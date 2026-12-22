@@ -30,6 +30,8 @@ pub struct Dgram {
     pub to: Ipv4Addr,
     /// Its IP header's TTL and TOS.
     pub hops: (u8, u8),
+    /// The interface it arrived on.
+    pub ifindex: u32,
 }
 
 pub struct State {
@@ -181,6 +183,7 @@ pub fn deliver(
             from,
             to: group,
             hops,
+            ifindex,
         });
         n += 1;
     }
