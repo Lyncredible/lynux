@@ -43,8 +43,11 @@ with its mode and default.
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
   files in sticky directories, as may_create_in_sticky (test
   `stickycreate`, output as Linux 7.0's).
-- [ ] threads-max is not enforced on fork; most other stored values
-  (panic, sysrq, printk and so on) change nothing.
+- [x] threads-max: 1 to 0x3fffffff; fork and clone fail with EAGAIN at
+  the limit, root included (test `threadsmax`, output as Linux 7.0's).
+  Lynux counts live threads; Linux also zombie leaders until reaped.
+- [ ] Most other stored values (panic, sysrq, printk and so on) change
+  nothing.
 - [x] The default hostname is "(none)", as Linux's (it was "lynux").
 - [ ] kernel.ns_last_pid reads and sets the global pid counter; on Linux
   it belongs to the reader's pid namespace. Writing it needs

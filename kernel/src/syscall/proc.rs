@@ -80,6 +80,10 @@ fn do_clone(
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
     }
+    // kernel.threads-max: for everyone, root included (copy_process).
+    if crate::task::nr_threads() >= crate::task::threads_max() as usize {
+        return Err(EAGAIN);
+    }
     crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
     let pidns = if flags & CLONE_THREAD != 0 {
