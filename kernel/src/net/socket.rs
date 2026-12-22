@@ -2366,6 +2366,61 @@ impl Node for InetSocket {
     fn fasync_keys(&self) -> Vec<usize> {
         alloc::vec![self as *const _ as usize]
     }
+    /// The last close of a TCP socket with SO_LINGER on and a timeout:
+    /// send the FIN after the queued data and wait, up to the timeout or a
+    /// signal, until it is acknowledged (inet_release, tcp_close,
+    /// sk_stream_wait_close). An exiting task doesn't wait; nor does a
+    /// close with unread data or a zero timeout, which resets instead (see
+    /// drop). Not under a spinlock (interrupts off): Linux defers the last
+    /// fput to a point where the task may sleep.
+    fn release(&self) {
+        let (h, secs) = {
+            let st = self.st.lock();
+            match st.handle {
+                Some(h) if self.stream && st.linger.0 == 1 && st.linger.1 > 0 => (h, st.linger.1),
+                _ => return,
+            }
+        };
+        let irq_on = {
+            let flags: u64;
+            // SAFETY: reads RFLAGS only.
+            unsafe { core::arch::asm!("pushfq; pop {}", out(reg) flags) };
+            flags & (1 << 9) != 0
+        };
+        if !irq_on
+            || !crate::task::has_current()
+            || crate::task::current()
+                .exiting
+                .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let closing = |t: &tcp::Socket| {
+            matches!(
+                t.state(),
+                tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+            )
+        };
+        let waits = self.ns.with(|s| {
+            let t = s.sockets.get_mut::<tcp::Socket>(h);
+            if t.recv_queue() > 0 || !t.is_open() {
+                return false;
+            }
+            t.close();
+            closing(t)
+        });
+        if !waits {
+            return;
+        }
+        let deadline =
+            crate::arch::time::monotonic_ns().saturating_add(secs as u64 * 1_000_000_000);
+        // Its result is close's no more than Linux's: close returns 0.
+        let _ = wait(Some(deadline), || {
+            self.ns
+                .with(|s| !closing(s.sockets.get::<tcp::Socket>(h)))
+                .then_some(Ok(()))
+        });
+    }
     /// Bytes to read (and EOF), or connections to accept. None while the
     /// socket or stack is busy (the caller may hold either).
     fn async_level(&self) -> crate::fasync::Level {
