@@ -1370,6 +1370,9 @@ const FILEID_INVALID: i32 = 255;
 const AT_HANDLE_MNT_ID_UNIQUE: u32 = 0x001;
 const AT_HANDLE_CONNECTABLE: u32 = 0x002;
 const AT_HANDLE_FID: u32 = 0x200;
+/// User flags in a handle's type (FILEID_USER_FLAGS_MASK).
+const FILEID_IS_CONNECTABLE: i32 = 0x1_0000;
+const FILEID_IS_DIR: i32 = 0x2_0000;
 
 /// name_to_handle_at(2): encode a file handle (exportfs) and report the
 /// mount it was reached through.
@@ -1388,28 +1391,43 @@ pub fn sys_name_to_handle_at(
             | AT_HANDLE_MNT_ID_UNIQUE
             | AT_HANDLE_CONNECTABLE)
         != 0
-        || flags & (AT_HANDLE_FID | AT_HANDLE_CONNECTABLE) == AT_HANDLE_FID | AT_HANDLE_CONNECTABLE
+        // A connectable handle needs the path's parent: not with a fid,
+        // nor from a (possibly disconnected) fd.
+        || flags & AT_HANDLE_CONNECTABLE != 0 && flags & (AT_HANDLE_FID | AT_EMPTY_PATH) != 0
     {
         return Err(EINVAL);
     }
     let s = uaccess::read_cstr(p, 4096)?;
-    let (node, path) = if s.is_empty() {
+    let (node, path, parent) = if s.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(ENOENT);
         }
         if dirfd == super::fs::AT_FDCWD {
             let fs = current().fs();
             let fs = fs.lock();
-            (fs.cwd.node.clone(), fs.cwd.path())
+            (fs.cwd.node.clone(), fs.cwd.path(), None)
         } else {
             let f = super::fs::file(dirfd)?;
-            (f.node.clone(), f.cur_path())
+            (f.node.clone(), f.cur_path(), None)
         }
     } else {
         let r = super::fs::lookup_at(dirfd, &s, flags & AT_SYMLINK_FOLLOW != 0)?;
-        (r.node, r.path)
+        (r.node, r.path, r.parent)
     };
-    let (ty, fh) = node.file_handle().ok_or(EOPNOTSUPP)?;
+    let connectable = flags & AT_HANDLE_CONNECTABLE != 0;
+    let dir = node.kind() == crate::fs::Kind::Dir;
+    let (ty, fh) = if connectable {
+        // exportfs_encode_fh: the parent of a non-directory as walked.
+        let parent = match (dir, parent) {
+            (true, _) => None,
+            (false, Some(p)) => Some(p),
+            (false, None) => return Err(EINVAL),
+        };
+        node.connectable_handle(parent.as_deref())
+            .ok_or(EOPNOTSUPP)?
+    } else {
+        node.file_handle().ok_or(EOPNOTSUPP)?
+    };
     let want: u32 = uaccess::read(handle)?;
     if want > MAX_HANDLE_SZ {
         return Err(EINVAL);
@@ -1421,7 +1439,13 @@ pub fn sys_name_to_handle_at(
     } else {
         uaccess::write(mnt_id, id as u32)?;
     }
-    let ty = if fits { ty } else { FILEID_INVALID };
+    let ty = if !fits {
+        FILEID_INVALID
+    } else if connectable {
+        ty | FILEID_IS_CONNECTABLE | if dir { FILEID_IS_DIR } else { 0 }
+    } else {
+        ty
+    };
     uaccess::write(handle, [fh.len() as u32, ty as u32])?;
     if !fits {
         return Err(EOVERFLOW);
@@ -1469,9 +1493,18 @@ fn find_path(
 /// `mountdirfd`'s mount.
 pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, flags: u32) -> KResult<u64> {
     let [bytes, ty]: [u32; 2] = uaccess::read(handle)?;
-    if bytes == 0 || bytes > MAX_HANDLE_SZ || (ty as i32) < 0 {
+    // Only the connectable and directory user flags (FILEID_VALID_USER_FLAGS).
+    let user = ty as i32 as u32 & 0xffff_0000;
+    if bytes == 0
+        || bytes > MAX_HANDLE_SZ
+        || (ty as i32) < 0
+        || user & !((FILEID_IS_CONNECTABLE | FILEID_IS_DIR) as u32) != 0
+    {
         return Err(EINVAL);
     }
+    let dir_only = ty as i32 & FILEID_IS_DIR != 0;
+    // The filesystem sees the type without the user flags.
+    let ty = ty & 0xffff;
     if !crate::task::cred::capable(CAP_DAC_READ_SEARCH) {
         return Err(EPERM);
     }
@@ -1486,6 +1519,10 @@ pub fn sys_open_by_handle_at(mountdirfd: i32, handle: u64, flags: u32) -> KResul
         return Err(ESTALE);
     }
     let node = m.root.decode_handle(ty as i32, &fh)?;
+    // EXPORT_FH_DIR_ONLY: a handle marked as a directory's names one.
+    if dir_only && node.kind() != crate::fs::Kind::Dir {
+        return Err(ESTALE);
+    }
     let st = node.stat();
     let rel = if (st.dev, st.ino) == {
         let r = m.root.stat();

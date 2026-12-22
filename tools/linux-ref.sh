@@ -30,6 +30,9 @@ if [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; else ACCEL="-accel tcg -
 # interface.
 NIC=
 [ -n "${LYNUX_REF_NIC:-}" ] && NIC="-nic user,model=virtio-net-pci"
+# LYNUX_REF_DISK=IMG: a raw virtio disk (/dev/vda), for tests on a disk
+# filesystem.
+[ -n "${LYNUX_REF_DISK:-}" ] && NIC="$NIC -drive file=$LYNUX_REF_DISK,if=virtio,format=raw"
 # shellcheck disable=SC2086
 timeout 600 qemu-system-x86_64 $ACCEL -smp ${LYNUX_SMP:-2} -m 2G -kernel $K -initrd $R/ref.cpio \
     -append "console=ttyS0 rdinit=/refinit quiet panic=-1 loglevel=1 lsm=capability,landlock" \
