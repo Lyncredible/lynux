@@ -193,6 +193,29 @@ int main(void) {
     dw("dirty_background_ratio", "0");
     dw("dirty_background_bytes", "4096");
     dw("dirty_background_ratio", "10");
+    // Writes past position 0 to the entries whose defaults read as
+    // nothing: numbers still, so ignored (sysctl_writes_strict 1).
+    const char *pos[] = {"memfd_noexec", "drop_caches", "compact_memory"};
+    for (int i = 0; i < 3; i++) {
+        char p[96], b[16] = {0};
+        snprintf(p, sizeof p, "/proc/sys/vm/%s", pos[i]);
+        int f = open(p, i ? O_WRONLY : O_RDWR);
+        ssize_t r = pwrite(f, "1", 1, 1);
+        printf("%s pwrite at 1: %zd", pos[i], r);
+        if (!i && pread(f, b, sizeof b - 1, 0) > 0)
+            printf(", now %c", b[0]);
+        printf("\n");
+        close(f);
+    }
+    // compact_memory stores any int, then refuses all but 1, also on a
+    // write past position 0 (which keeps the stored value).
+    const char *cm[][2] = {{"0", "0"}, {"1", "0"}, {"0", "1"}, {"1", "1"}, {"5", "0"}, {"1", "1"}, {"1", "0"}};
+    int cf = open("/proc/sys/vm/compact_memory", O_WRONLY);
+    for (int i = 0; i < 7; i++) {
+        ssize_t r = pwrite(cf, cm[i][0], 1, cm[i][1][0] - '0');
+        printf("compact_memory <- %s at %s: %zd errno %d\n", cm[i][0], cm[i][1], r, r < 0 ? errno : 0);
+    }
+    close(cf);
     printf("TEST PASS vmint\n");
     return 0;
 }
