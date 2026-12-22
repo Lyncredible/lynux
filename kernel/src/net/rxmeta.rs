@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Recent notes, oldest first: (packet id, TTL, TOS). Notes of datagrams
 /// no socket took, or that wait unread past MAX newer ones, age out.
-static RECENT: SpinLock<VecDeque<(u32, u8, u8)>> = SpinLock::new(VecDeque::new());
+static RECENT: SpinLock<VecDeque<(u32, u8, u8, bool)>> = SpinLock::new(VecDeque::new());
 const MAX: usize = 4096;
 /// Packet ids; 0 is "none" (frames that carry no UDP datagram). 31 bits:
 /// on the way out, bit 31 marks TOS values to set (`tos_meta`).
@@ -17,7 +17,9 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 
 /// The packet id for a received Ethernet frame: noted if it carries a
 /// whole UDP datagram, else 0.
-pub fn record(f: &[u8]) -> u32 {
+/// `via_lo`: it was sent out through lo for a destination lo doesn't own
+/// (IP_PKTINFO's interface), so it arrives on lo.
+pub fn record(f: &[u8], via_lo: bool) -> u32 {
     let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
     if f.len() < 14 {
         return 0;
@@ -46,18 +48,24 @@ pub fn record(f: &[u8]) -> u32 {
     if q.len() >= MAX {
         q.pop_front();
     }
-    q.push_back((id, ttl, tos));
+    q.push_back((id, ttl, tos, via_lo));
     id
 }
 
 /// The (TTL, TOS) noted for packet `id`, removed unless `peek`.
 pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
+    take_full(id, peek).map(|(t, s, _)| (t, s))
+}
+
+/// The (TTL, TOS, arrived through lo) noted for packet `id`, removed
+/// unless `peek`.
+pub fn take_full(id: u32, peek: bool) -> Option<(u8, u8, bool)> {
     if id == 0 {
         return None;
     }
     let mut q = RECENT.lock();
     let i = q.iter().position(|e| e.0 == id)?;
-    let r = (q[i].1, q[i].2);
+    let r = (q[i].1, q[i].2, q[i].3);
     if !peek {
         q.remove(i);
     }
@@ -65,6 +73,8 @@ pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
 }
 
 const TOS_MARK: u32 = 1 << 31;
+const TTL_SET: u32 = 1 << 24;
+const VIA_LO: u32 = 1 << 25;
 
 /// Packet metadata for packets sent with TOS `tos4` if IPv4, traffic
 /// class `tos6` if IPv6 (a dual-stack listener's SYN-ACK can be either):
@@ -72,21 +82,52 @@ const TOS_MARK: u32 = 1 << 31;
 /// (`TxToken::set_meta`; for IPv6, and TCP, through third_party/smoltcp's
 /// changes), which sets the one for the packet's family.
 pub fn tos_meta(tos4: u8, tos6: u8) -> smoltcp::phy::PacketMeta {
+    send_meta(tos4, tos6, None)
+}
+
+/// As `tos_meta`, and the TTL (hop limit) `ttl` if given: a datagram's
+/// own (IP_TTL / IPV6_HOPLIMIT control messages, or the socket's when
+/// it was sent), which smoltcp would take from the socket when it goes
+/// out (and can't be 0).
+pub fn send_meta(tos4: u8, tos6: u8, ttl: Option<u8>) -> smoltcp::phy::PacketMeta {
+    send_meta_via(tos4, tos6, ttl, false)
+}
+
+/// As `send_meta`; `via_lo`: the datagram goes out through lo to an
+/// address another interface owns (IP_PKTINFO), so it arrives on lo.
+pub fn send_meta_via(
+    tos4: u8,
+    tos6: u8,
+    ttl: Option<u8>,
+    via_lo: bool,
+) -> smoltcp::phy::PacketMeta {
     let mut m = smoltcp::phy::PacketMeta::default();
-    if tos4 != 0 || tos6 != 0 {
+    if tos4 != 0 || tos6 != 0 || ttl.is_some() || via_lo {
         m.id = TOS_MARK | (tos6 as u32) << 8 | tos4 as u32;
+        if let Some(t) = ttl {
+            m.id |= TTL_SET | (t as u32) << 16;
+        }
+        if via_lo {
+            m.id |= VIA_LO;
+        }
     }
     m
 }
 
-/// The (IPv4, IPv6) values `tos_meta` put in an outgoing packet's id.
-pub fn meta_tos(id: u32) -> Option<(u8, u8)> {
-    (id & TOS_MARK != 0).then_some((id as u8, (id >> 8) as u8))
+/// What `send_meta_via` put in a packet's id: the IPv4 TOS, IPv6 class,
+/// TTL and whether it goes through lo.
+pub fn meta_fields(id: u32) -> Option<(u8, u8, Option<u8>, bool)> {
+    (id & TOS_MARK != 0).then_some((
+        id as u8,
+        (id >> 8) as u8,
+        (id & TTL_SET != 0).then_some((id >> 16) as u8),
+        id & VIA_LO != 0,
+    ))
 }
 
 /// Set the TOS (IPv4, with the header checksum) or traffic class (IPv6)
-/// of Ethernet frame `f`.
-pub fn set_tos(f: &mut [u8], tos: u8) {
+/// of Ethernet frame `f`, and its TTL / hop limit if `ttl` is given.
+pub fn set_fields(f: &mut [u8], tos: u8, ttl: Option<u8>) {
     const ETH: usize = 14;
     if f.len() < ETH + 20 {
         return;
@@ -98,6 +139,9 @@ pub fn set_tos(f: &mut [u8], tos: u8) {
                 return;
             }
             f[ETH + 1] = tos;
+            if let Some(t) = ttl {
+                f[ETH + 8] = t;
+            }
             f[ETH + 10..ETH + 12].fill(0);
             let mut sum = 0u32;
             for w in f[ETH..ETH + hl].chunks(2) {
@@ -111,6 +155,9 @@ pub fn set_tos(f: &mut [u8], tos: u8) {
         [0x86, 0xdd] if f.len() >= ETH + 40 && f[ETH] >> 4 == 6 => {
             f[ETH] = 0x60 | tos >> 4;
             f[ETH + 1] = (tos << 4) | (f[ETH + 1] & 0x0f);
+            if let Some(t) = ttl {
+                f[ETH + 7] = t;
+            }
         }
         _ => {}
     }

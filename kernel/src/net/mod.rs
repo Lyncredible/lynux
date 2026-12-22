@@ -474,6 +474,83 @@ impl NetNs {
         routed.then_some(eth)
     }
 
+    /// The interface that owns local address `ip` (127/8 and ::1: lo),
+    /// as Linux's local routes: where a datagram to it is received.
+    pub fn owner(&self, ip: IpAddress) -> Option<u32> {
+        let links = self.links.lock();
+        let lo = |l: &&Link| l.flags & IFF_LOOPBACK != 0;
+        let loopback = match ip {
+            IpAddress::Ipv4(a) => a.is_loopback(),
+            IpAddress::Ipv6(a) => a.is_loopback(),
+        };
+        if loopback {
+            return links.iter().find(lo).map(|l| l.index);
+        }
+        links
+            .iter()
+            .find(|l| l.addrs.iter().any(|c| c.address() == ip))
+            .map(|l| l.index)
+    }
+
+    /// Whether interface `index` is a loopback one.
+    pub fn is_loopback_link(&self, index: u32) -> bool {
+        self.links
+            .lock()
+            .iter()
+            .any(|l| l.index == index && l.flags & IFF_LOOPBACK != 0)
+    }
+
+    /// A source address on interface `index`, as Linux's inet_select_addr
+    /// at link scope: its first IPv4 address that is not host-scoped
+    /// (127/8), else such an address of another interface (up or not),
+    /// else its first address.
+    pub fn select_v4(&self, index: u32) -> Option<Ipv4Addr> {
+        let links = self.links.lock();
+        let usable = |l: &Link| {
+            l.addrs.iter().find_map(|c| match c {
+                IpCidr::Ipv4(c) if !c.address().is_loopback() => Some(c.address()),
+                _ => None,
+            })
+        };
+        let own = links.iter().find(|l| l.index == index).and_then(usable);
+        own.or_else(|| links.iter().find_map(usable)).or_else(|| {
+            links
+                .iter()
+                .find(|l| l.index == index)?
+                .addrs
+                .iter()
+                .find_map(|c| match c {
+                    IpCidr::Ipv4(c) => Some(c.address()),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Whether non-local `ip` routes through interface `index`: on one of
+    /// its subnets, or (IPv4) by the default route, whose interface is the
+    /// up non-loopback one.
+    pub fn routes_via(&self, ip: IpAddress, index: u32) -> bool {
+        let links = self.links.lock().clone();
+        let Some(l) = links.iter().find(|l| l.index == index && l.up) else {
+            return false;
+        };
+        if l.addrs.iter().any(|c| c.contains_addr(&ip)) {
+            return true;
+        }
+        let on_other = links
+            .iter()
+            .filter(|o| o.up && o.index != index)
+            .any(|o| o.addrs.iter().any(|c| c.contains_addr(&ip)));
+        matches!(ip, IpAddress::Ipv4(_))
+            && !on_other
+            && l.flags & IFF_LOOPBACK == 0
+            && self.with(|s| {
+                let mut any = false;
+                s.iface.routes_mut().update(|r| any = !r.is_empty());
+                any
+            })
+    }
+
     /// An up interface's first IPv4 address.
     pub fn link_v4(&self, index: u32) -> Option<Ipv4Addr> {
         self.links
