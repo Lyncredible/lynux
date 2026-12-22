@@ -348,6 +348,16 @@ impl Node for Master {
                 );
                 crate::syscall::fs::install_fd(f, flags & crate::fd::O_CLOEXEC != 0)
             }
+            // TIOCSTI on the master, which is no one's controlling tty:
+            // CAP_SYS_ADMIN only, and the byte is the master's to read.
+            0x5412 => {
+                crate::tty::sti_check(false)?;
+                let c: u8 = uaccess::read(arg)?;
+                p.out.lock().push_back(c);
+                self.tty.wq.wake_all();
+                crate::task::wait::poll_wake();
+                Ok(0)
+            }
             // TIOCSCTTY / TIOCNOTTY / job control belong to the slave side.
             0x540e | 0x5422 | 0x540f | 0x5410 | 0x5429 => Err(ENOTTY),
             _ => self.tty.ioctl(cmd, arg),
