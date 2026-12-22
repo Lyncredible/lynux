@@ -603,6 +603,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         }
         let v: i32 = uaccess::read(val)?;
         ops(&f).timeouts().tstamp.set(name, v != 0);
+        ops(&f).options_changed();
         return Ok(0);
     }
     if let Some(t) = ops(&f).timeouts().option(level, name) {
@@ -615,6 +616,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
             return Err(EINVAL);
         }
         t.set(uaccess::read(val)?)?;
+        ops(&f).options_changed();
         return Ok(0);
     }
     let v = if val != 0 {
@@ -628,6 +630,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         return r.map(|_| 0);
     }
     ops(&f).setsockopt(level, name, &v)?;
+    ops(&f).options_changed();
     Ok(0)
 }
 

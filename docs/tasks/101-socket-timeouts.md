@@ -10,8 +10,12 @@
 - [x] Use the receive timeout for accept, send timeout for TCP connect
   (EINPROGRESS on expiration), and a single deadline across stream
   chunks. Accepted TCP sockets inherit the listener's timeouts.
-- [ ] As for other listener options, snapshot the timeout at connection
-  creation. Currently accept copies the listener's values at accept time.
+- [x] An accepted socket copies the listener's options (timeouts,
+  timestamp flags, TCP_NODELAY, SO_LINGER and the other stored options)
+  as they were when its handshake completed, not at accept (test
+  `acceptsnap`, output as Linux 7.0's). SO_LINGER with l_onoff 0 keeps
+  the old time. TCP SO_RCVBUF/SO_SNDBUF are fixed (as task 94's raw
+  sockets).
 - [ ] Compare a timed TCP connect to an unresponsive peer and a send
   during a pending connection.
 

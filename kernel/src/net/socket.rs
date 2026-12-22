@@ -178,6 +178,9 @@ pub trait SocketOps: Send + Sync {
     /// The network namespace the socket belongs to.
     fn netns(&self) -> Arc<NetNs>;
     fn timeouts(&self) -> &super::timeout::Timeouts;
+    /// A setsockopt succeeded (listeners refresh what new connections
+    /// copy).
+    fn options_changed(&self) {}
     /// When the data of the last receive arrived (CLOCK_REALTIME ns), for
     /// sockets that do not put it in their Ancillary.
     fn rx_stamp(&self) -> Option<u64> {
@@ -546,7 +549,8 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         }
         let on = i32::from_le_bytes(val[..4].try_into().unwrap());
         let secs = i32::from_le_bytes(val[4..8].try_into().unwrap());
-        st.linger = ((on != 0) as i32, secs);
+        // As Linux: turning lingering off keeps the old time.
+        st.linger = if on != 0 { (1, secs) } else { (0, st.linger.1) };
         return Ok(());
     }
     if level == IPPROTO_TCP && name == TCP_CONGESTION {
@@ -648,6 +652,16 @@ fn dest_ep(ip: IpAddress, port: u16) -> IpEndpoint {
     )
 }
 
+/// The listener options a new connection copies (Linux's sk_clone_lock
+/// at the end of the handshake).
+#[derive(Clone)]
+pub struct Snap {
+    nodelay: bool,
+    opts: alloc::collections::BTreeMap<(i32, i32), i32>,
+    linger: (i32, i32),
+    timeouts: (u64, u64, u8),
+}
+
 #[derive(Default)]
 struct St {
     handle: Option<SocketHandle>,
@@ -674,6 +688,9 @@ struct St {
     refused: bool,
     /// TCP_CONGESTION.
     cong: &'static str,
+    /// Listening: the options its accept queue copies into connections as
+    /// they complete (shared with the stack's ListenQ).
+    snap: Option<Arc<SpinLock<Snap>>>,
 }
 
 pub struct InetSocket {
@@ -711,6 +728,16 @@ struct RxMeta {
 }
 
 impl InetSocket {
+    /// What a connection completing now copies from this listener.
+    fn snap_of(&self, st: &St) -> Snap {
+        Snap {
+            nodelay: st.nodelay,
+            opts: st.opts.clone(),
+            linger: st.linger,
+            timeouts: self.timeouts.raw(),
+        }
+    }
+
     /// The control messages Linux adds for datagram `m`, in its order:
     /// IPV6_PKTINFO (ip6_datagram_recv_common_ctl); then for an IPv4
     /// datagram IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR
@@ -1819,6 +1846,12 @@ impl SocketOps for InetSocket {
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
+    fn options_changed(&self) {
+        let st = self.st.lock();
+        if let Some(s) = &st.snap {
+            *s.lock() = self.snap_of(&st);
+        }
+    }
     fn recvmsg(
         &self,
         buf: &mut [u8],
@@ -1985,6 +2018,12 @@ impl SocketOps for InetSocket {
         };
         let tune = Tune::for_tcp(&st, self.v6);
         let ino = self.ino;
+        let cur = self.snap_of(&st);
+        let snap = st
+            .snap
+            .get_or_insert_with(|| Arc::new(SpinLock::new(cur.clone())))
+            .clone();
+        *snap.lock() = cur;
         self.ns.with(|s| -> KResult<()> {
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.max = max; // listen() again just changes the backlog
@@ -1999,6 +2038,8 @@ impl SocketOps for InetSocket {
                         tune,
                         max,
                         handles: alloc::vec![h],
+                        snap: snap.clone(),
+                        snaps: Default::default(),
                     },
                 );
             }
@@ -2022,8 +2063,9 @@ impl SocketOps for InetSocket {
                     .iter()
                     .position(|&h| super::ListenQ::ready(&s.sockets, h))?;
                 let h = q.handles.remove(i);
+                let snap = q.snaps.remove(&h);
                 s.refill();
-                Some(h)
+                Some((h, snap))
             });
             match found {
                 Some(h) => Some(Ok(h)),
@@ -2031,22 +2073,29 @@ impl SocketOps for InetSocket {
                 None => None,
             }
         })?;
+        let (h, snap) = h;
         let (remote, local) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.remote_endpoint(), t.local_endpoint())
         });
-        // The listener's options now (they may have changed during the
-        // wait); TCP_DEFER_ACCEPT and TCP_FASTOPEN belong to its accept
-        // queue and aren't inherited.
-        let (port, nodelay, mut opts, linger) = {
+        // The listener's options as the connection was established (now,
+        // if it wasn't copied then); TCP_DEFER_ACCEPT and TCP_FASTOPEN
+        // belong to its accept queue and aren't inherited.
+        let (port, snap) = {
             let st = self.st.lock();
-            (st.port, st.nodelay, st.opts.clone(), st.linger)
+            (st.port, snap.unwrap_or_else(|| self.snap_of(&st)))
         };
+        let Snap {
+            nodelay,
+            mut opts,
+            linger,
+            timeouts,
+        } = snap;
         opts.remove(&(IPPROTO_TCP, TCP_DEFER_ACCEPT));
         opts.remove(&(IPPROTO_TCP, 23));
         super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
-        c.timeouts.inherit(&self.timeouts);
+        c.timeouts.set_raw(timeouts);
         // Its own hold on a 127/8 address it was reached at.
         if let Some(l) = local {
             let _ = c.lo.take(&self.ns, l.addr);
