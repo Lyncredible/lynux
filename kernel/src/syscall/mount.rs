@@ -591,19 +591,43 @@ fn read_mnt_id_req(ptr: u64) -> KResult<MntIdReq> {
     })
 }
 
+/// The mount namespace a request names (Linux grab_requested_mnt_ns): by
+/// nsfs fd (`fd`, the request's mnt_ns_fd), by mnt_ns_id, or the caller's.
+/// The flag: named by id, not the caller's, and the caller lacks
+/// CAP_SYS_ADMIN over it (listmount then says ENOENT, statmount EPERM;
+/// an fd needs no capability).
+fn requested_ns(req: &MntIdReq, fd: u32) -> KResult<(Arc<path::MntNs>, bool)> {
+    let own = crate::task::current().process.ns.lock().mnt.clone();
+    if fd != 0 && req.mnt_ns_id != 0 {
+        return Err(EINVAL);
+    }
+    if fd != 0 {
+        let f = file(fd as i32)?;
+        return Ok((crate::ns::mnt_ns_of(&f.node).ok_or(EINVAL)?, false));
+    }
+    if req.mnt_ns_id == 0 {
+        return Ok((own, false));
+    }
+    let ns = path::mnt_namespaces()
+        .into_iter()
+        .find(|n| crate::ns::ns_id(n.id) == req.mnt_ns_id)
+        .ok_or(ENOENT)?;
+    let denied = !Arc::ptr_eq(&ns, &own)
+        && !crate::task::cred::ns_capable(&ns.owner, crate::ns::CAP_SYS_ADMIN);
+    Ok((ns, denied))
+}
+
 /// listmount(2): list unique mount IDs under `req.mnt_id` (or `LSMT_ROOT`).
 pub fn sys_listmount(req_ptr: u64, mnt_ids: u64, nr_mnt_ids: usize, flags: u32) -> KResult<u64> {
     if flags & !LISTMOUNT_REVERSE != 0 {
         return Err(EINVAL);
     }
     let req = read_mnt_id_req(req_ptr)?;
-    if req.mnt_fd != 0 {
-        return Err(EINVAL);
-    }
-    let entries = path::mount_entries();
-    if req.mnt_ns_id != 0 && entries.first().is_some_and(|e| e.ns_id != req.mnt_ns_id) {
+    let (ns, denied) = requested_ns(&req, req.mnt_fd)?;
+    if denied {
         return Err(ENOENT);
     }
+    let entries = path::mount_entries_in(&ns);
     // Unique ids only: old ones (at or below the offset) are EINVAL.
     let old = |id: u64| id <= path::MNT_UNIQUE_ID_OFFSET;
     if (req.mnt_id != LSMT_ROOT && old(req.mnt_id)) || (req.param != 0 && old(req.param)) {
@@ -661,11 +685,14 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
         return Err(EINVAL);
     }
     let req = read_mnt_id_req(req_ptr)?;
-    let entries = path::mount_entries();
-    if req.mnt_ns_id != 0 && entries.first().is_some_and(|e| e.ns_id != req.mnt_ns_id) {
-        return Err(ENOENT);
+    let by_fd = flags & STATMOUNT_BY_FD != 0;
+    // With STATMOUNT_BY_FD the fd names a mount, otherwise a namespace.
+    let (ns, denied) = requested_ns(&req, if by_fd { 0 } else { req.mnt_fd })?;
+    if denied {
+        return Err(EPERM);
     }
-    let entry = if flags & STATMOUNT_BY_FD != 0 {
+    let entries = path::mount_entries_in(&ns);
+    let entry = if by_fd {
         if req.mnt_id != 0 {
             return Err(EINVAL);
         }

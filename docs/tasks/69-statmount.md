@@ -27,8 +27,11 @@
   Ids at or below the offset are EINVAL, unknown ones ENOENT; listmount
   lists in id order and pages from any id (test `mntuniq`, output as
   Linux 7.0's).
-- [ ] Listing or stating mounts in a foreign mount namespace via `mnt_ns_id`
-  (currently scoped to the caller's mount namespace; foreign `mnt_ns_id` returns `ENOENT`).
+- [x] Another mount namespace, named by `mnt_ns_id` or an nsfs fd in
+  `mnt_ns_fd` (not both: EINVAL; a non-mount fd: EINVAL; an unknown id:
+  ENOENT). By id, one not the caller's needs CAP_SYS_ADMIN over it
+  (listmount: ENOENT, statmount: EPERM); by fd, none (test `mntnsid`,
+  output as Linux 7.0's).
 
 Compare `tools/linux-ref.sh build/user/bin/statmount build/rootfs-base.cpio`
 with `python3 tests/run.py -k statmount`.
