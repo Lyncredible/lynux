@@ -6,6 +6,7 @@ CMDLINE ?=
 
 build:
 	cargo build --release
+	python3 tools/kallsyms.py $(KERNEL)
 
 run: build
 	tools/qemu.sh $(KERNEL) "$(INITRD)" "$(CMDLINE)"

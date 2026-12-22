@@ -85,7 +85,11 @@ machine, time or pids are left out).
   on CPU 0, LAPIC elsewhere, no broadcast device), sleeping tasks as
   hrtimer_wakeup timers; vmallocinfo empty (no vmalloc). Test
   `proctimer` checks layout and invariants against Linux 7.0.
-- [ ] The rest of /proc's top level (kallsyms, kcore). crypto lists Linux's built-in
+- [x] kallsyms: the kernel's symbols by address, written into a reserved
+  1 MiB table after linking (`tools/kallsyms.py`, run by `make build` and
+  `tests/run.py`); zeros without CAP_SYSLOG (test `kallsyms`, output as
+  Linux 7.0's). Rust names stay mangled, as Linux prints them.
+- [ ] kcore. crypto lists Linux's built-in
   algorithms; Lynux has no kernel crypto (nor AF_ALG, a module the
   reference kernel lacks too).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for

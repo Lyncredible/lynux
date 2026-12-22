@@ -20,15 +20,16 @@ SECTIONS {
   . += KERNEL_VMA;
   __kernel_start = .;
   .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_VMA) {
-    __text_start = .; *(.text .text.*) __text_end = .;
+    __text_start = .; _text = .; _stext = .; *(.text .text.*) __text_end = .; _etext = .;
   } :text
   .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
     __rodata_start = .; *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got .got.*) __rodata_end = .;
   } :rodata
-  .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) { __data_start = .; *(.data .data.*) __data_end = .; } :data
-  .bss ALIGN(4K) : AT(ADDR(.bss) - KERNEL_VMA) { __bss_start = .; *(.bss .bss.*) *(COMMON) __bss_end = .; } :data
+  .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_VMA) { __data_start = .; _sdata = .; *(.data .data.*) __data_end = .; _edata = .; } :data
+  .bss ALIGN(4K) : AT(ADDR(.bss) - KERNEL_VMA) { __bss_start = .; *(.bss .bss.*) *(COMMON) __bss_end = .; __bss_stop = .; } :data
   . = ALIGN(4K);
   __kernel_end = .;
+  _end = .;
 
   /DISCARD/ : { *(.comment) *(.note.GNU-stack) *(.eh_frame) *(.eh_frame_hdr) }
 }

@@ -4144,6 +4144,68 @@ impl Node for ResFile {
     }
 }
 
+/// /proc/kallsyms: addresses shown as the opener may see them
+/// (kallsyms_show_value, checked at open: CAP_SYSLOG in the initial user
+/// namespace).
+struct KallsymsFile {
+    ino: u64,
+}
+
+fn kallsyms_show() -> bool {
+    const CAP_SYSLOG: u32 = 34;
+    task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG)
+}
+
+impl Node for KallsymsFile {
+    fn stat(&self) -> Stat {
+        stat_of(self.ino, S_IFREG | 0o444, 0)
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let show = kallsyms_show();
+        Ok(Arc::new(KallsymsOpen {
+            data: crate::sync::SpinLock::new(crate::kallsyms::text(show).into_bytes()),
+            src: self,
+            show,
+        }))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        Ok(copy_out(
+            crate::kallsyms::text(kallsyms_show()).as_bytes(),
+            off,
+            buf,
+        ))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// An open /proc/kallsyms: keeps the opener's visibility through rewinds
+/// and dups; reopening (/proc/self/fd/N) checks afresh.
+struct KallsymsOpen {
+    src: Arc<KallsymsFile>,
+    show: bool,
+    data: crate::sync::SpinLock<Vec<u8>>,
+}
+
+impl Node for KallsymsOpen {
+    fn stat(&self) -> Stat {
+        self.src.stat()
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.src.clone().open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if off == 0 {
+            *self.data.lock() = crate::kallsyms::text(self.show).into_bytes();
+        }
+        Ok(copy_out(&self.data.lock(), off, buf))
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// An open /proc/iomem or /proc/ioports: regenerated at offset 0 with
 /// the opener's visibility; reopening (/proc/self/fd/N) opens afresh.
 struct ResOpen {
@@ -5704,7 +5766,7 @@ pub fn root() -> Arc<dyn Node> {
 fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
     let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
     let (lo, go) = (opts.clone(), opts);
-    const STATIC: [&str; 58] = [
+    const STATIC: [&str; 59] = [
         "self",
         "thread-self",
         "version",
@@ -5763,6 +5825,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "kpagecgroup",
         "timer_list",
         "vmallocinfo",
+        "kallsyms",
     ];
     Arc::new(Dir {
         order: DirOrder::List,
@@ -5958,6 +6021,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     genf: Box::new(|| slabinfo().into_bytes()),
                 }),
                 "tty" => tty_dir(ino),
+                "kallsyms" => Arc::new(KallsymsFile { ino }),
                 "consoles" => genf(ino, || consoles().into_bytes()),
                 "execdomains" => genf(ino, || b"0-0\tLinux           \t[kernel]\n".to_vec()),
                 "devices" => genf(ino, || DEVICES.as_bytes().to_vec()),
