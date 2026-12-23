@@ -21,6 +21,20 @@ command rm -rf $R/root
 mkdir -p $R/root/dev
 gcc -static -O2 -o $R/root/refinit tools/refinit.c
 cp "$1" $R/root/test
+# LYNUX_REF_MODULES="fs/binfmt_misc ...": modules (paths under kernel/)
+# that refinit loads first, from the same version's modules package; for
+# features Ubuntu builds as modules that a distro loads on demand.
+if [ -n "${LYNUX_REF_MODULES:-}" ]; then
+    if [ ! -d $R/m ]; then
+        mkdir -p $R/mdl
+        (cd $R/mdl && apt download "linux-modules-${LYNUX_REF_KERNEL:-$(uname -r)}")
+        dpkg-deb -x $R/mdl/*.deb $R/m
+    fi
+    mkdir -p $R/root/modules
+    for m in $LYNUX_REF_MODULES; do
+        cp $R/m/usr/lib/modules/*/kernel/$m.ko* $R/root/modules/
+    done
+fi
 python3 tools/mkcpio.py $R/root $R/test.cpio >/dev/null
 cat ${2:-} $R/test.cpio > $R/ref.cpio
 # Without KVM, a TCG CPU without 5-level paging or protection keys, like

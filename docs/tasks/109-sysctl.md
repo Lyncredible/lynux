@@ -90,7 +90,11 @@ with its mode and default.
   then the controlling tty or CAP_SYS_ADMIN (EPERM), the byte through the
   line discipline; on a pty master CAP_SYS_ADMIN only, the byte the
   master's to read (test `tiocsti`, output as Linux 7.0's).
-- [ ] fs/binfmt_misc and fs/fuse are missing (Lynux has neither).
+- [x] fs/binfmt_misc: the mount point and the filesystem (status,
+  register, entries), exec through entries ahead of `#!` (magic with
+  offset and mask, extension; flags P, O, C, F), as Linux 7.0's module
+  (test `binfmt`). One instance, not one per user namespace.
+- [ ] fs/fuse is missing.
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
   files in sticky directories, as may_create_in_sticky (test
   `stickycreate`, output as Linux 7.0's).

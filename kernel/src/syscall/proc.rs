@@ -367,13 +367,26 @@ pub fn sys_execve(
         argv.push(Vec::new());
     }
     let envp = uaccess::read_str_array(envp, &mut budget)?;
-    let (node, ipath, argv, exe) = crate::exec::resolve_script(node, shown, argv)?;
-    // Only the final interpreter can confer set-ID credentials. Stage
-    // them privately for the ELF auxv, including on load failure.
-    let st = node.stat();
+    let crate::exec::Script {
+        node,
+        path: ipath,
+        argv,
+        exe,
+        exe_live,
+        execfd,
+        creds,
+    } = crate::exec::resolve_script(node, shown, canon.clone(), argv)?;
+    // Only the final interpreter can confer set-ID credentials, or a
+    // binfmt_misc C entry's binary (bprm_creds_from_file). Stage them
+    // privately for the ELF auxv, including on load failure.
+    let (cnode, cpath) = match &creds {
+        Some((n, p)) => (n.clone(), p.clone()),
+        None => (node.clone(), exe.clone().unwrap_or(canon.clone())),
+    };
+    let st = cnode.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
-    let nosuid = crate::fs::path::nosuid_at(exe.as_deref().unwrap_or(&canon));
+    let nosuid = crate::fs::path::nosuid_at(&cpath);
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0
@@ -397,7 +410,7 @@ pub fn sys_execve(
     let fcaps = if nosuid {
         None
     } else {
-        crate::task::cred::file_caps(&*node, &ns)?
+        crate::task::cred::file_caps(&*cnode, &ns)?
     };
     let (mut next, secure) = crate::task::cred::bprm_creds(
         &old,
@@ -411,15 +424,34 @@ pub fn sys_execve(
         (next.euid, next.egid) = (next.uid, next.gid);
         (next.suid, next.fsuid, next.sgid, next.fsgid) = (next.uid, next.uid, next.gid, next.gid);
     }
-    let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok();
-    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure)?;
+    let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok()
+        && execfd
+            .as_ref()
+            .is_none_or(|(n, _)| crate::fs::perm::check(&**n, crate::fs::perm::MAY_READ).is_ok());
+    // A binfmt_misc O entry: the binary, open for the interpreter in the
+    // lowest descriptor free once close-on-exec ones are gone.
+    let execfd = match execfd {
+        Some((n, path)) => {
+            let f = crate::fd::File::new(
+                n.open(crate::fd::O_LARGEFILE)?,
+                crate::fd::O_LARGEFILE,
+                path,
+            );
+            let limit = current().process.rlimits.lock()[7].0 as usize;
+            current().inner.lock().files.lock().free_after_exec(limit)?;
+            Some(f)
+        }
+        None => None,
+    };
+    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure, execfd.is_some())?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
     } else {
         p.clone()
     };
-    exec_commit(tf, img, &exe.unwrap_or(canon), &comm, &next, readable, &old)?;
+    let exe = (exe.unwrap_or(canon), exe_live);
+    exec_commit(tf, img, exe, &comm, &next, readable, &old, execfd)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
@@ -441,14 +473,16 @@ fn restricted_exec() -> bool {
     Arc::strong_count(&fs) > local + 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_commit(
     tf: &mut TrapFrame,
     img: crate::exec::Image,
-    path: &str,
+    (path, live): (String, Option<Arc<crate::fs::live::LivePath>>),
     name: &str,
     next: &crate::task::cred::Cred,
     readable: bool,
     old: &crate::task::cred::Cred,
+    execfd: Option<Arc<crate::fd::File>>,
 ) -> KResult<()> {
     let me = current();
     let others: alloc::vec::Vec<_> = {
@@ -492,6 +526,7 @@ fn exec_commit(
     }
     super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);
+    let mut execfd_no = None;
     let old_files = {
         let mut i = me.inner.lock();
         i.mm = img.mm.clone();
@@ -512,16 +547,34 @@ fn exec_commit(
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
         let closed = t.close_on_exec();
+        // AT_EXECFD: the lowest descriptor free in this private copy once
+        // close-on-exec ones are gone (Linux's FD_ADD in begin_new_exec).
+        // Past the point of no return, a failure is fatal there too.
+        if let Some(f) = &execfd {
+            let limit = me.process.rlimits.lock()[7].0 as usize;
+            execfd_no = Some(t.alloc(f.clone(), false, 0, limit));
+        }
         let old = core::mem::replace(&mut i.files, Arc::new(SpinLock::new(t)));
         (old, closed)
     };
     drop(old_files);
+    if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
+        let Ok(fd) = r else {
+            crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
+            return Ok(());
+        };
+        // Into the new stack and the saved auxv.
+        let _ = uaccess::write::<u64>(at, fd as u64);
+        let off = idx * 16 + 8;
+        img.mm.inner.lock().auxv[off..off + 8].copy_from_slice(&(fd as u64).to_le_bytes());
+    }
     // start_thread: null user segments, zero bases.
     crate::arch::gdt::clear_segs(crate::arch::gdt::save_segs());
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
     crate::arch::msr::wrmsr(crate::arch::msr::KERNEL_GS_BASE, 0);
-    *me.process.exe.lock() = String::from(path);
-    *me.process.exe_live.lock() = Some(crate::fs::live::LivePath::new(String::from(path)));
+    let live = live.unwrap_or_else(|| crate::fs::live::LivePath::new(path.clone()));
+    *me.process.exe.lock() = path;
+    *me.process.exe_live.lock() = Some(live);
     crate::task::itimer::exec(&me.process);
     crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.

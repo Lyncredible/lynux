@@ -1,6 +1,8 @@
 // Init for tools/linux-ref.sh: mount proc, /tmp, /dev and /dev/pts, bring
-// lo up (as a distro's init does, and as Lynux starts), run /test, power
-// off.
+// lo up (as a distro's init does, and as Lynux starts), load the modules
+// in /modules (LYNUX_REF_MODULES), run /test, power off.
+#include <dirent.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +11,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 int main(void) {
@@ -30,6 +33,23 @@ int main(void) {
     }
     if (s >= 0)
         close(s);
+    // Compressed modules, which the kernel decompresses
+    // (MODULE_INIT_COMPRESSED_FILE).
+    DIR *md = opendir("/modules");
+    struct dirent *e;
+    while (md && (e = readdir(md))) {
+        char p[300];
+        if (e->d_name[0] == '.')
+            continue;
+        snprintf(p, sizeof p, "/modules/%s", e->d_name);
+        int f = open(p, O_RDONLY);
+        if (f < 0 || syscall(SYS_finit_module, f, "", 4) != 0)
+            printf("module %s not loaded\n", e->d_name);
+        if (f >= 0)
+            close(f);
+    }
+    if (md)
+        closedir(md);
     // The bootloader can leave an unterminated line on the serial port.
     // Keep the first test observation on its own line.
     putchar('\n');

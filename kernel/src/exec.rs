@@ -186,6 +186,9 @@ pub struct Image {
     pub mm: Arc<Mm>,
     pub entry: u64,
     pub sp: u64,
+    /// AT_EXECFD's value: its stack address and its auxv index, for exec to
+    /// fill in once it has the descriptor.
+    pub execfd_at: Option<(u64, usize)>,
 }
 
 const AT_NULL: u64 = 0;
@@ -203,6 +206,7 @@ const AT_EGID: u64 = 14;
 const AT_PLATFORM: u64 = 15;
 const AT_HWCAP: u64 = 16;
 const AT_CLKTCK: u64 = 17;
+const AT_EXECFD: u64 = 2;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_HWCAP2: u64 = 26;
@@ -229,6 +233,7 @@ pub fn load(
     envp: &[Vec<u8>],
     cred: &crate::task::cred::Cred,
     secure: bool,
+    execfd: bool,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
@@ -420,12 +425,21 @@ pub fn load(
         (AT_HWCAP2, if crate::arch::fsgsbase() { 2 } else { 0 }),
         (AT_EXECFN, str_base + execfn_off),
         (AT_PLATFORM, str_base + plat_off),
+        (AT_EXECFD, 0),
         (AT_RSEQ_FEATURE_SIZE, 28),
         (AT_RSEQ_ALIGN, 32),
         (AT_NULL, 0),
     ];
+    let auxv: Vec<(u64, u64)> = auxv
+        .into_iter()
+        .filter(|&(k, _)| k != AT_EXECFD || execfd)
+        .collect();
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
     let sp = (str_base - words as u64 * 8) & !15;
+    let execfd_at = auxv.iter().position(|&(k, _)| k == AT_EXECFD).map(|i| {
+        let words = 1 + argv.len() + 1 + envp.len() + 1 + 2 * i + 1;
+        (sp + words as u64 * 8, i)
+    });
     let mut w: Vec<u64> = Vec::with_capacity(words);
     w.push(argv.len() as u64);
     w.extend(argv_offs.iter().map(|o| str_base + o));
@@ -485,57 +499,129 @@ pub fn load(
     let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     copy_out(sp, &wb)?;
     drop(m);
-    Ok(Image { mm, entry, sp })
+    Ok(Image {
+        mm,
+        entry,
+        sp,
+        execfd_at,
+    })
 }
 
-/// What resolve_script found: the program to load, the path it was
-/// named by, its argv, and for a script, the interpreter's canonical path
-/// (/proc/self/exe; None: the file itself).
-pub type Script = (Arc<dyn Node>, String, Vec<Vec<u8>>, Option<String>);
+/// What resolve_script found.
+pub struct Script {
+    /// The program to load and the path it was named by.
+    pub node: Arc<dyn Node>,
+    pub path: String,
+    pub argv: Vec<Vec<u8>>,
+    /// For an interpreter, its canonical path (/proc/self/exe; None: the
+    /// file itself).
+    pub exe: Option<String>,
+    /// A binfmt_misc F entry's interpreter: its name since registration.
+    pub exe_live: Option<Arc<crate::fs::live::LivePath>>,
+    /// A binfmt_misc O entry's binary and its path, for AT_EXECFD.
+    pub execfd: Option<(Arc<dyn Node>, String)>,
+    /// A C entry's binary and its path: the set-ID credentials come from it.
+    pub creds: Option<(Arc<dyn Node>, String)>,
+}
 
-/// Resolve `#!` interpreters.
+/// Resolve binfmt_misc entries and `#!` interpreters (Linux's
+/// search_binary_handler order: binfmt_misc, script, ELF). `canon`: the
+/// file's own canonical path.
 pub fn resolve_script(
     mut node: Arc<dyn Node>,
     mut path: String,
+    canon: String,
     mut argv: Vec<Vec<u8>>,
 ) -> KResult<Script> {
     let mut exe = None;
+    let mut exe_live = None;
+    let mut execfd: Option<(Arc<dyn Node>, String)> = None;
+    let mut creds = None;
+    let mut cur = canon;
     for _ in 0..4 {
-        let mut head = [0u8; 256];
+        let mut head = [0u8; crate::fs::binfmt_misc::BUF];
         let n = node.read_at(0, &mut head, false)?;
-        if n < 2 || &head[..2] != b"#!" {
-            return Ok((node, path, argv, exe));
+        let misc = crate::fs::binfmt_misc::find(&head, &path);
+        if misc.is_none() && (n < 2 || &head[..2] != b"#!") {
+            return Ok(Script {
+                node,
+                path,
+                argv,
+                exe,
+                exe_live,
+                execfd,
+                creds,
+            });
         }
-        let line_end = head[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
-        let line = core::str::from_utf8(&head[2..line_end])
-            .map_err(|_| ENOEXEC)?
-            .trim();
-        let (interp, arg) = match line.find([' ', '\t']) {
-            Some(i) => (&line[..i], Some(line[i..].trim())),
-            None => (line, None),
+        // After an O entry, the interpreter must be the program itself
+        // (exec_binprm, once the next interpreter is open).
+        let after_open = execfd.is_some();
+        let interp: String;
+        let mut fixed = None;
+        if let Some(h) = misc {
+            // load_misc_binary: argv[0] dropped unless P, then the file's
+            // path and the interpreter.
+            let rest = if h.preserve_argv0 { 0 } else { 1 };
+            let mut nargv = vec![h.interp.as_bytes().to_vec(), path.into_bytes()];
+            nargv.extend(argv.into_iter().skip(rest));
+            argv = nargv;
+            if h.open_binary {
+                execfd = Some((node.clone(), cur.clone()));
+            }
+            if h.credentials {
+                creds = Some((node.clone(), cur.clone()));
+            }
+            fixed = h.file;
+            interp = h.interp;
+        } else {
+            let line_end = head[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+            let line = core::str::from_utf8(&head[2..line_end])
+                .map_err(|_| ENOEXEC)?
+                .trim();
+            let (i, arg) = match line.find([' ', '\t']) {
+                Some(i) => (&line[..i], Some(line[i..].trim())),
+                None => (line, None),
+            };
+            if i.is_empty() {
+                return Err(ENOEXEC);
+            }
+            let mut nargv = vec![i.as_bytes().to_vec()];
+            if let Some(a) = arg.filter(|a| !a.is_empty()) {
+                nargv.push(a.as_bytes().to_vec());
+            }
+            nargv.push(path.into_bytes());
+            nargv.extend(argv.into_iter().skip(1));
+            argv = nargv;
+            interp = i.to_string();
+        }
+        exe_live = None;
+        let (inode, ipath) = match fixed {
+            // F: the interpreter opened at registration.
+            Some((n, live)) => {
+                let p = live.get();
+                exe_live = Some(live);
+                (n, p)
+            }
+            None => {
+                let t = crate::task::current();
+                let fsx = t.fs().lock().clone();
+                let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &interp, true)?;
+                (r.node, r.path)
+            }
         };
-        if interp.is_empty() {
-            return Err(ENOEXEC);
-        }
-        let mut nargv = vec![interp.as_bytes().to_vec()];
-        if let Some(a) = arg.filter(|a| !a.is_empty()) {
-            nargv.push(a.as_bytes().to_vec());
-        }
-        nargv.push(path.into_bytes());
-        nargv.extend(argv.into_iter().skip(1));
-        argv = nargv;
-        let t = crate::task::current();
-        let fsx = t.fs().lock().clone();
-        let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, interp, true)?;
-        node = r.node;
+        node = inode;
         crate::fs::perm::may_exec(&*node)?;
         crate::landlock::check_path(
-            &r.path,
+            &ipath,
             Some(&node),
             crate::landlock::FS_EXECUTE | crate::landlock::FS_READ_FILE,
         )?;
-        exe = Some(r.path);
-        path = interp.to_string();
+        if after_open {
+            return Err(ENOEXEC);
+        }
+        exe = Some(ipath.clone());
+        cur = ipath;
+        path = interp;
     }
     Err(ELOOP)
 }

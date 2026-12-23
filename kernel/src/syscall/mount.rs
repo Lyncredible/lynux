@@ -352,6 +352,7 @@ pub(super) fn new_fs(
             path::set_sb_owner(dev, &root, &crate::userns::current());
             (r, dev)
         }
+        "binfmt_misc" => crate::fs::binfmt_misc::mount(),
         "proc" => (crate::fs::procfs::new_instance(opts.proc), 0),
         "sysfs" => (crate::fs::sysfs::build(), 0),
         "cgroup2" => (crate::cgroup::mount_root(), 0),
