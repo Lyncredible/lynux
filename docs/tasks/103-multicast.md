@@ -36,7 +36,18 @@ memberships and a queue of received multicast datagrams.
 - [ ] No IGMP reports or queries on the wire, and no source filters
   (IP_ADD_SOURCE_MEMBERSHIP, MCAST_MSFILTER, IP_MSFILTER).
 - [ ] Fragmented IPv4 multicast (over 1472 bytes on eth0) is dropped.
-- [ ] IPv6 multicast (IPV6_JOIN_GROUP, IPV6_MULTICAST_*).
+- [x] IPv6 multicast options as Linux's ipv6_setsockopt: IPV6_MULTICAST_
+  HOPS (default 1; -1..255), LOOP (0 or 1), IF (an existing ifindex, else
+  ENODEV), ALL (default 1); TCP gives ENOPROTOOPT for HOPS and IF.
+  IPV6_JOIN/LEAVE_GROUP and MCAST_JOIN/LEAVE_GROUP as ipv6_sock_mc_join/
+  drop (non-multicast EINVAL, no interface ENODEV, twice EADDRINUSE, not
+  joined EADDRNOTAVAIL, ENOMEM past optmem_max; IPV6_JOIN on TCP EPROTO,
+  group_req not AF_INET6 EADDRNOTAVAIL). Memberships are listed in
+  /proc/net/igmp6 (newest group first, with users) and dev_mcast. IPv6-
+  level options on an AF_INET socket give ENOPROTOOPT (get: EOPNOTSUPP).
+  Test `mcast6`, output as Linux 7.0's.
+- [ ] IPv6 multicast is not sent or delivered (on eth0; a namespace's lo
+  has no IPv6 multicast route on Linux either), and no MLD.
 - [ ] Received multicast is delivered to sockets only; raw and packet
   sockets don't see it on eth0. Multicast to eth0 from outside the VM
   has not been tested.

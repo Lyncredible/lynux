@@ -579,7 +579,7 @@ fn igmp(ns: &NetNs) -> String {
 /// An interface's IPv6 groups, newest first, with users and Linux's flags:
 /// the solicited-node group of each address (not on lo), all-nodes
 /// ff02::1 and interface-local all-nodes ff01::1.
-fn v6_groups(l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
+fn v6_groups(ns: u64, l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
     let mut g: Vec<(Ipv6Addr, u32, u32)> = Vec::new();
     if l.flags & super::IFF_LOOPBACK == 0 {
         for c in l.addrs.iter().rev() {
@@ -603,14 +603,24 @@ fn v6_groups(l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
     }
     g.push((Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 1, 0xc));
     g.push((Ipv6Addr::new(0xff01, 0, 0, 0, 0, 0, 0, 1), 1, 0x8));
-    g
+    // Socket memberships: newer than the interface's own groups (listed
+    // first, MAF_LOADED), or more users of one of them.
+    let mut socks: Vec<(Ipv6Addr, u32, u32)> = Vec::new();
+    for (a, n) in super::mcast::host_groups6(ns, l.index) {
+        match g.iter_mut().find(|e| e.0 == a) {
+            Some(e) => e.1 += n,
+            None => socks.push((a, n, 4)),
+        }
+    }
+    socks.extend(g);
+    socks
 }
 
 /// igmp6 as Linux's igmp6_mc_seq_show.
 fn igmp6(ns: &NetNs) -> String {
     let mut out = String::new();
     for l in ns.links.lock().iter() {
-        for (a, users, flags) in v6_groups(l) {
+        for (a, users, flags) in v6_groups(ns.id, l) {
             let h: String = a.octets().iter().map(|b| format!("{:02x}", b)).collect();
             let _ = writeln!(
                 out,
@@ -641,7 +651,7 @@ fn dev_mcast(ns: &NetNs) -> String {
             let o = g.octets();
             add([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]);
         }
-        for (a, _, flags) in v6_groups(l).iter().rev() {
+        for (a, _, flags) in v6_groups(ns.id, l).iter().rev() {
             // ff01::1 is not loaded into the device.
             if flags & 4 != 0 {
                 let o = a.octets();
