@@ -186,6 +186,9 @@ pub struct Image {
     pub mm: Arc<Mm>,
     pub entry: u64,
     pub sp: u64,
+    /// AT_EXECFD's value: its stack address and its auxv index, for exec to
+    /// fill in once it has the descriptor.
+    pub execfd_at: Option<(u64, usize)>,
 }
 
 const AT_NULL: u64 = 0;
@@ -230,7 +233,7 @@ pub fn load(
     envp: &[Vec<u8>],
     cred: &crate::task::cred::Cred,
     secure: bool,
-    execfd: Option<i32>,
+    execfd: bool,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
@@ -422,17 +425,21 @@ pub fn load(
         (AT_HWCAP2, if crate::arch::fsgsbase() { 2 } else { 0 }),
         (AT_EXECFN, str_base + execfn_off),
         (AT_PLATFORM, str_base + plat_off),
-        (AT_EXECFD, execfd.unwrap_or(0) as u64),
+        (AT_EXECFD, 0),
         (AT_RSEQ_FEATURE_SIZE, 28),
         (AT_RSEQ_ALIGN, 32),
         (AT_NULL, 0),
     ];
     let auxv: Vec<(u64, u64)> = auxv
         .into_iter()
-        .filter(|&(k, _)| k != AT_EXECFD || execfd.is_some())
+        .filter(|&(k, _)| k != AT_EXECFD || execfd)
         .collect();
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
     let sp = (str_base - words as u64 * 8) & !15;
+    let execfd_at = auxv.iter().position(|&(k, _)| k == AT_EXECFD).map(|i| {
+        let words = 1 + argv.len() + 1 + envp.len() + 1 + 2 * i + 1;
+        (sp + words as u64 * 8, i)
+    });
     let mut w: Vec<u64> = Vec::with_capacity(words);
     w.push(argv.len() as u64);
     w.extend(argv_offs.iter().map(|o| str_base + o));
@@ -492,7 +499,12 @@ pub fn load(
     let wb: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     copy_out(sp, &wb)?;
     drop(m);
-    Ok(Image { mm, entry, sp })
+    Ok(Image {
+        mm,
+        entry,
+        sp,
+        execfd_at,
+    })
 }
 
 /// What resolve_script found.

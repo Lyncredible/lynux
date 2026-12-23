@@ -3008,6 +3008,8 @@ def register(test):
         '  fd 4 open 1',
         'run openme while a thread opens files (O):',
         '  20 of 20 kept every file',
+        "run openme while a sibling clears fd 3's close-on-exec (O):",
+        '  40 of 40 kept fd 3 once cleared',
         'run suid as 1000 (C):',
         '  interp argc 3: [/bm/interp] [/bm/suid] [x1]',
         '  exe /bm/interp comm suid euid 0 secure 1 execfd 3 reads SUIDb cloexec 0',

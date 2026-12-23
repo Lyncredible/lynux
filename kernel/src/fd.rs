@@ -277,16 +277,9 @@ impl FdTable {
         Ok(i)
     }
 
-    /// Reserve the lowest descriptor free once close-on-exec ones are
-    /// closed, for exec to fill in its private copy: until then no
-    /// allocation or dup2 here takes it.
-    pub fn reserve_after_exec(&mut self, limit: usize) -> KResult<i32> {
-        let fd = self.free_after_exec(limit)?;
-        self.reserved.0.push(fd as usize);
-        Ok(fd)
-    }
-
-    fn free_after_exec(&self, limit: usize) -> KResult<i32> {
+    /// Whether a descriptor will be free once close-on-exec ones are
+    /// closed (exec's early EMFILE for AT_EXECFD).
+    pub fn free_after_exec(&self, limit: usize) -> KResult<i32> {
         let mut i = 0;
         while (i < self.fds.len() && self.fds[i].as_ref().is_some_and(|e| !e.cloexec))
             || self.reserved.0.contains(&i)

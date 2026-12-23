@@ -110,6 +110,38 @@ static void *opener(void *a) {
     }
     return 0;
 }
+static int delay;
+static void *clearer(void *a) {
+    (void)a;
+    for (volatile int j = 0; j < delay; j++) {}
+    fcntl(3, F_SETFD, 0);
+    atomic_store(&opened[1], 1);
+    return 0;
+}
+// Run `path` with fd 3 close-on-exec while a sibling clears that after
+// `d` spins: whether fd 3 is kept when the clear came first.
+static int run_clear(const char *path, int d) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        int c = open("/bm/count", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ftruncate(c, 4096);
+        opened = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+        close(c);
+        close(3);
+        if (open("/dev/null", O_RDONLY | O_CLOEXEC) != 3) _exit(8);
+        delay = d;
+        pthread_t t;
+        pthread_create(&t, 0, clearer, 0);
+        char *av[] = {"t", 0};
+        char *ev[] = {"BM_INTERP=1", "BM_COUNT=/bm/count", "BM_CLEAR=1", 0};
+        execve(path, av, ev);
+        _exit(9);
+    }
+    int st;
+    waitpid(p, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
 // Run `path` while another thread opens files: whether none is lost to
 // AT_EXECFD.
 static int run_threads(const char *path) {
@@ -167,6 +199,17 @@ static int interp(int argc, char **argv) {
             if (readlink(p, l, sizeof l - 1) < 0) continue;
             if (!strcmp(l, "/dev/null")) nulls++;
             else if (i == fd && !strcmp(l, "/bm/openme")) bins++;
+        }
+        // run_clear: once the sibling cleared fd 3's close-on-exec, fd 3
+        // survives as /dev/null.
+        if (getenv("BM_CLEAR")) {
+            char l[64] = "";
+            int cleared = 0;
+            c = open(cnt, O_RDONLY);
+            pread(c, &cleared, sizeof cleared, 4);
+            close(c);
+            readlink("/proc/self/fd/3", l, sizeof l - 1);
+            return bins == 1 && (!cleared || !strcmp(l, "/dev/null")) ? 0 : 1;
         }
         return bins == 1 && nulls >= done ? 0 : 1;
     }
@@ -306,6 +349,10 @@ int main(int argc, char **argv) {
     int good = 0;
     for (int i = 0; i < 20; i++) good += run_threads("/bm/openme");
     printf("  %d of 20 kept every file\n", good);
+    printf("run openme while a sibling clears fd 3's close-on-exec (O):\n");
+    good = 0;
+    for (int i = 0; i < 40; i++) good += run_clear("/bm/openme", i * 2000);
+    printf("  %d of 40 kept fd 3 once cleared\n", good);
     printf("run suid as 1000 (C):\n");
     run("/bm/suid", "s", 1000);
     printf("run chain (interpreter a script):\n");

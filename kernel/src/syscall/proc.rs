@@ -438,21 +438,12 @@ pub fn sys_execve(
                 path,
             );
             let limit = current().process.rlimits.lock()[7].0 as usize;
-            let files = current().inner.lock().files.clone();
-            let fd = files.lock().reserve_after_exec(limit)?;
-            Some((ExecFd { files, fd }, f))
+            current().inner.lock().files.lock().free_after_exec(limit)?;
+            Some(f)
         }
         None => None,
     };
-    let img = crate::exec::load(
-        &node,
-        &ipath,
-        &argv,
-        &envp,
-        &next,
-        secure,
-        execfd.as_ref().map(|e| e.0.fd),
-    )?;
+    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure, execfd.is_some())?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
@@ -463,18 +454,6 @@ pub fn sys_execve(
     exec_commit(tf, img, exe, &comm, &next, readable, &old, execfd)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
-}
-
-/// AT_EXECFD's descriptor, reserved in the shared table until exec ends.
-struct ExecFd {
-    files: Arc<crate::sync::SpinLock<crate::fd::FdTable>>,
-    fd: i32,
-}
-
-impl Drop for ExecFd {
-    fn drop(&mut self) {
-        self.files.lock().unreserve(self.fd);
-    }
 }
 
 fn restricted_exec() -> bool {
@@ -503,7 +482,7 @@ fn exec_commit(
     next: &crate::task::cred::Cred,
     readable: bool,
     old: &crate::task::cred::Cred,
-    execfd: Option<(ExecFd, Arc<crate::fd::File>)>,
+    execfd: Option<Arc<crate::fd::File>>,
 ) -> KResult<()> {
     let me = current();
     let others: alloc::vec::Vec<_> = {
@@ -547,6 +526,7 @@ fn exec_commit(
     }
     super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);
+    let mut execfd_no = None;
     let old_files = {
         let mut i = me.inner.lock();
         i.mm = img.mm.clone();
@@ -567,15 +547,27 @@ fn exec_commit(
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
         let closed = t.close_on_exec();
-        // The copy holds no reservation; the slot was kept free of
-        // inherited files, and close-on-exec ones are gone.
-        if let Some((r, f)) = &execfd {
-            t.set(r.fd, f.clone(), false);
+        // AT_EXECFD: the lowest descriptor free in this private copy once
+        // close-on-exec ones are gone (Linux's FD_ADD in begin_new_exec).
+        // Past the point of no return, a failure is fatal there too.
+        if let Some(f) = &execfd {
+            let limit = me.process.rlimits.lock()[7].0 as usize;
+            execfd_no = Some(t.alloc(f.clone(), false, 0, limit));
         }
         let old = core::mem::replace(&mut i.files, Arc::new(SpinLock::new(t)));
         (old, closed)
     };
     drop(old_files);
+    if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
+        let Ok(fd) = r else {
+            crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
+            return Ok(());
+        };
+        // Into the new stack and the saved auxv.
+        let _ = uaccess::write::<u64>(at, fd as u64);
+        let off = idx * 16 + 8;
+        img.mm.inner.lock().auxv[off..off + 8].copy_from_slice(&(fd as u64).to_le_bytes());
+    }
     // start_thread: null user segments, zero bases.
     crate::arch::gdt::clear_segs(crate::arch::gdt::save_segs());
     crate::arch::msr::wrmsr(crate::arch::msr::FS_BASE, 0);
