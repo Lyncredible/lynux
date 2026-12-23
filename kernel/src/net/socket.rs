@@ -369,6 +369,12 @@ const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
 const IP_TTL: i32 = 2;
 const IPV6_UNICAST_HOPS: i32 = 16;
+const IPV6_MULTICAST_IF: i32 = 17;
+const IPV6_MULTICAST_HOPS: i32 = 18;
+const IPV6_MULTICAST_LOOP: i32 = 19;
+const IPV6_ADD_MEMBERSHIP: i32 = 20;
+const IPV6_DROP_MEMBERSHIP: i32 = 21;
+const IPV6_MULTICAST_ALL: i32 = 29;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
@@ -1525,6 +1531,133 @@ impl InetSocket {
         Ok(())
     }
 
+    /// IPv6 multicast options of an AF_INET6 socket, as Linux's
+    /// ipv6_setsockopt and ipv6_sock_mc_join / _drop. Memberships are kept
+    /// (and listed in /proc/net/igmp6); IPv6 multicast isn't delivered.
+    fn mc6_setsockopt(&self, name: i32, val: &[u8]) -> KResult<()> {
+        let int = || -> KResult<i32> {
+            if val.len() < 4 {
+                return Err(EINVAL);
+            }
+            Ok(i32::from_le_bytes(val[..4].try_into().unwrap()))
+        };
+        let (join, group, ifindex) = match name {
+            IPV6_MULTICAST_LOOP => {
+                let v = int()?;
+                if v != 0 && v != 1 {
+                    return Err(EINVAL);
+                }
+                self.mc.st.lock().loop6 = v == 1;
+                return Ok(());
+            }
+            IPV6_MULTICAST_HOPS => {
+                if self.stream {
+                    return Err(ENOPROTOOPT);
+                }
+                let v = int()?;
+                if !(-1..=255).contains(&v) {
+                    return Err(EINVAL);
+                }
+                self.mc.st.lock().hops6 = if v == -1 { 1 } else { v as u8 };
+                return Ok(());
+            }
+            IPV6_MULTICAST_ALL => {
+                let v = int()?;
+                self.mc.st.lock().all6 = v != 0;
+                return Ok(());
+            }
+            IPV6_MULTICAST_IF => {
+                if self.stream {
+                    return Err(ENOPROTOOPT);
+                }
+                let v = int()? as u32;
+                if v != 0 && !self.ns.links.lock().iter().any(|l| l.index == v) {
+                    return Err(ENODEV);
+                }
+                self.mc.st.lock().oif6 = v;
+                return Ok(());
+            }
+            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
+                // struct ipv6_mreq.
+                if val.len() < 20 {
+                    return Err(EINVAL);
+                }
+                if self.stream {
+                    return Err(EPROTO);
+                }
+                let g: [u8; 16] = val[..16].try_into().unwrap();
+                let i = u32::from_le_bytes(val[16..20].try_into().unwrap());
+                (name == IPV6_ADD_MEMBERSHIP, Ipv6Addr::from(g), i)
+            }
+            // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: struct group_req.
+            _ => {
+                if val.len() < 136 {
+                    return Err(EINVAL);
+                }
+                if u16::from_le_bytes([val[8], val[9]]) != AF_INET6 {
+                    return Err(EADDRNOTAVAIL);
+                }
+                let i = u32::from_le_bytes(val[..4].try_into().unwrap());
+                let g: [u8; 16] = val[16..32].try_into().unwrap();
+                (name == MCAST_JOIN_GROUP, Ipv6Addr::from(g), i)
+            }
+        };
+        if !group.is_multicast() {
+            return Err(EINVAL);
+        }
+        let mut m = self.mc.st.lock();
+        let pos = m
+            .groups6
+            .iter()
+            .position(|&(g, d)| g == group && (ifindex == 0 || d == ifindex));
+        if !join {
+            m.groups6.remove(pos.ok_or(EADDRNOTAVAIL)?);
+            return Ok(());
+        }
+        if pos.is_some() {
+            return Err(EADDRINUSE);
+        }
+        // ip6_mc_find_dev: the interface, or by route (an up interface
+        // other than lo: the ff00::/8 route).
+        let dev = {
+            let links = self.ns.links.lock();
+            if ifindex != 0 {
+                links.iter().find(|l| l.index == ifindex).map(|l| l.index)
+            } else {
+                links
+                    .iter()
+                    .find(|l| l.up && l.flags & super::IFF_LOOPBACK == 0)
+                    .map(|l| l.index)
+            }
+        }
+        .ok_or(ENODEV)?;
+        // sock_kmalloc of 56 bytes each within optmem_max (131072).
+        if m.groups6.len() >= 2340 {
+            return Err(ENOMEM);
+        }
+        // Not holding this socket's state while joining6 looks at the
+        // others'; a concurrent join of the same group is caught after.
+        drop(m);
+        super::mcast::joining6(self.ns.id, dev, group);
+        let mut m = self.mc.st.lock();
+        if m.groups6.iter().any(|&(g, d)| g == group && d == dev) {
+            return Err(EADDRINUSE);
+        }
+        m.groups6.push((group, dev));
+        Ok(())
+    }
+
+    fn mc6_getsockopt(&self, name: i32) -> KResult<Vec<u8>> {
+        let m = self.mc.st.lock();
+        Ok(match name {
+            IPV6_MULTICAST_HOPS => int_opt(m.hops6 as i32),
+            IPV6_MULTICAST_LOOP => int_opt(m.loop6 as i32),
+            IPV6_MULTICAST_IF => int_opt(m.oif6 as i32),
+            IPV6_MULTICAST_ALL => int_opt(m.all6 as i32),
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+
     fn mc_getsockopt(&self, name: i32) -> KResult<Vec<u8>> {
         let m = self.mc.st.lock();
         Ok(match name {
@@ -2252,7 +2385,8 @@ impl SocketOps for InetSocket {
         let mut st = self.st.lock();
         match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
-            (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(ENOPROTOOPT),
+            // ip_setsockopt: not its level.
+            (IPPROTO_IPV6, _) if !self.v6 => return Err(ENOPROTOOPT),
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
                 self.retune(&st);
@@ -2270,6 +2404,16 @@ impl SocketOps for InetSocket {
             (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
                 drop(st);
                 return self.mc_setsockopt(name, val);
+            }
+            (
+                IPPROTO_IPV6,
+                IPV6_MULTICAST_IF..=IPV6_DROP_MEMBERSHIP
+                | IPV6_MULTICAST_ALL
+                | MCAST_JOIN_GROUP
+                | MCAST_LEAVE_GROUP,
+            ) if self.v6 => {
+                drop(st);
+                return self.mc6_setsockopt(name, val);
             }
             _ if stored_opt(self.stream, level, name) => {
                 set_stored(&mut st, self.stream, level, name, val)?;
@@ -2295,10 +2439,21 @@ impl SocketOps for InetSocket {
         let mut st = self.st.lock();
         Ok(match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
-            (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !self.v6 => return Err(EOPNOTSUPP),
+            // ip_getsockopt: not its level.
+            (IPPROTO_IPV6, _) if !self.v6 => return Err(EOPNOTSUPP),
             (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
                 drop(st);
                 return self.mc_getsockopt(name);
+            }
+            (
+                IPPROTO_IPV6,
+                IPV6_MULTICAST_IF..=IPV6_DROP_MEMBERSHIP
+                | IPV6_MULTICAST_ALL
+                | MCAST_JOIN_GROUP
+                | MCAST_LEAVE_GROUP,
+            ) if self.v6 => {
+                drop(st);
+                return self.mc6_getsockopt(name);
             }
             (SOL_SOCKET, SO_TYPE) => int_opt(if self.stream { 1 } else { 2 }),
             (SOL_SOCKET, SO_DOMAIN) => int_opt(if self.v6 { AF_INET6 } else { AF_INET } as i32),

@@ -14,7 +14,7 @@ use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// net.ipv4.igmp_max_memberships.
@@ -48,6 +48,14 @@ pub struct State {
     pub ifaddr: Ipv4Addr,
     /// (group, interface index).
     pub groups: Vec<(Ipv4Addr, u32)>,
+    /// IPv6 options (AF_INET6 sockets): IPV6_MULTICAST_HOPS, _LOOP, _IF
+    /// and _ALL.
+    pub hops6: u8,
+    pub loop6: bool,
+    pub oif6: u32,
+    pub all6: bool,
+    /// IPv6 memberships: (group, interface index).
+    pub groups6: Vec<(Ipv6Addr, u32)>,
     pub q: VecDeque<Dgram>,
     qbytes: usize,
 }
@@ -64,6 +72,11 @@ impl Default for State {
             ifindex: 0,
             ifaddr: Ipv4Addr::UNSPECIFIED,
             groups: Vec::new(),
+            hops6: 1,
+            loop6: true,
+            oif6: 0,
+            all6: true,
+            groups6: Vec::new(),
             q: VecDeque::new(),
             qbytes: 0,
         }
@@ -87,7 +100,7 @@ impl State {
 /// path (under the stack lock) can reach it without the socket's locks.
 pub struct Mc {
     ns: u64,
-    /// IPv4 sockets only; IPv6 multicast is not handled here.
+    /// IPv4 socket (else IPv6: memberships only, no delivery).
     v4: bool,
     pub st: SpinLock<State>,
 }
@@ -114,6 +127,56 @@ fn members(ns: u64) -> Vec<Arc<Mc>> {
         .filter_map(|w| w.upgrade())
         .filter(|m| m.ns == ns && m.v4)
         .collect()
+}
+
+/// When each IPv6 group was created on an interface (Linux lists an
+/// interface's groups by that): (ns, ifindex, group) -> order.
+static CREATED6: SpinLock<alloc::collections::BTreeMap<(u64, u32, Ipv6Addr), u64>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+static ORDER6: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn members6(ns: u64) -> Vec<Arc<Mc>> {
+    ALL.lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|m| m.ns == ns && !m.v4)
+        .collect()
+}
+
+/// Before a socket joins `group` on `ifindex`: a group no socket is in
+/// is created anew.
+pub fn joining6(ns: u64, ifindex: u32, group: Ipv6Addr) {
+    let used = members6(ns)
+        .iter()
+        .any(|m| m.st.lock().groups6.contains(&(group, ifindex)));
+    let n = ORDER6.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut c = CREATED6.lock();
+    if used {
+        c.entry((ns, ifindex, group)).or_insert(n);
+    } else {
+        c.insert((ns, ifindex, group), n);
+    }
+}
+
+/// The IPv6 groups sockets joined on interface `ifindex`, newest first,
+/// with how many sockets are members.
+pub fn host_groups6(ns: u64, ifindex: u32) -> Vec<(Ipv6Addr, u32)> {
+    let mut out: Vec<(Ipv6Addr, u32)> = Vec::new();
+    for m in members6(ns) {
+        for &(g, i) in m.st.lock().groups6.iter() {
+            if i != ifindex {
+                continue;
+            }
+            match out.iter_mut().find(|e| e.0 == g) {
+                Some(e) => e.1 += 1,
+                None => out.push((g, 1)),
+            }
+        }
+    }
+    let mut c = CREATED6.lock();
+    c.retain(|&(n, i, g), _| n != ns || i != ifindex || out.iter().any(|e| e.0 == g));
+    out.sort_by_key(|e| core::cmp::Reverse(c.get(&(ns, ifindex, e.0)).copied().unwrap_or(0)));
+    out
 }
 
 /// The groups joined on interface `ifindex`, newest first, with how many
