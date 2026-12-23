@@ -93,7 +93,12 @@ with its mode and default.
 - [x] fs/binfmt_misc: the mount point and the filesystem (status,
   register, entries), exec through entries ahead of `#!` (magic with
   offset and mask, extension; flags P, O, C, F), as Linux 7.0's module
-  (test `binfmt`). One instance, not one per user namespace.
+  (test `binfmt`).
+- [ ] binfmt_misc: one instance, where Linux has one per user namespace
+  (mounting from a user namespace is EPERM); entry names and
+  interpreters must be UTF-8, where Linux takes any bytes.
+- [x] Up to five interpreter rewrites per exec, as exec_binprm (test
+  `execdepth`, output as Linux 7.0's).
 - [ ] fs/fuse is missing.
 - [x] protected_fifos and protected_regular: O_CREAT opens of existing
   files in sticky directories, as may_create_in_sticky (test

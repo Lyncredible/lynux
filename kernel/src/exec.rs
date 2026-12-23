@@ -538,7 +538,9 @@ pub fn resolve_script(
     let mut execfd: Option<(Arc<dyn Node>, String)> = None;
     let mut creds = None;
     let mut cur = canon;
-    for _ in 0..4 {
+    // exec_binprm: depths 0 to 5 may rewrite (opening the next
+    // interpreter), and a sixth rewrite is ELOOP.
+    for _ in 0..6 {
         let mut head = [0u8; crate::fs::binfmt_misc::BUF];
         let n = node.read_at(0, &mut head, false)?;
         let misc = crate::fs::binfmt_misc::find(&head, &path);
