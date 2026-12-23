@@ -7,7 +7,8 @@ use crate::uaccess;
 
 pub fn clock_ns(id: i32) -> KResult<u64> {
     match id {
-        0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE,_ALARM), TAI
+        0 | 5 | 8 => Ok(realtime_ns()), // REALTIME(_COARSE,_ALARM)
+        11 => Ok(realtime_ns().saturating_add_signed(crate::arch::time::tai_ns())),
         // MONOTONIC(_RAW,_COARSE), BOOTTIME(_ALARM): offset by the time namespace.
         4 => Ok(crate::ns::clock_to_ns(
             id,
@@ -312,6 +313,7 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
         }
         if modes & ADJ_TAI != 0 && (0..=crate::ntp::MAX_TAI_OFFSET).contains(&g(48)) {
             n.tai = g(48) as i32;
+            crate::arch::time::set_tai(n.tai);
         }
         if modes & ADJ_OFFSET != 0 {
             n.set_offset(g(8));
@@ -424,6 +426,12 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
     }
     if flags & 1 != 0 && matches!(id, 0 | 8 | 11) {
         // Absolute wall-clock time: follows clock steps.
+        // CLOCK_TAI's time on the wall clock.
+        let ns = if id == 11 {
+            ns.saturating_add_signed(-crate::arch::time::tai_ns())
+        } else {
+            ns
+        };
         return match wait_until(&[], Some(Deadline::Wall(ns)), true, || None::<()>) {
             Ok(()) | Err(crate::task::wait::WaitError::TimedOut) => Ok(0),
             // Absolute: restarts as is unless a handler runs.
