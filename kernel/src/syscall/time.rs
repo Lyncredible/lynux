@@ -1,6 +1,7 @@
 //! Time syscalls.
 use crate::arch::time::{monotonic_ns, realtime_ns};
 use crate::errno::*;
+use crate::ntp::{NTP, STA_NANO};
 use crate::task::current;
 use crate::uaccess;
 
@@ -143,6 +144,9 @@ pub fn wait_until<T>(
 /// Step the wall clock to `ns` and let what depends on it follow.
 fn step_clock(ns: u64) {
     let d = crate::arch::time::set_realtime(ns);
+    // TK_CLEAR_NTP.
+    crate::ntp::NTP.lock().clear();
+    crate::ntp::stepped();
     crate::timerfd::clock_was_set(d);
     crate::task::itimer::clock_was_set(d);
     CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
@@ -213,36 +217,6 @@ pub fn sys_settimeofday(tv: u64, tz: u64) -> KResult<u64> {
     Ok(0)
 }
 
-// adjtimex(2) state (NTP kernel variables); only the offset adjustments
-// act on the clock, the rest is kept and reported.
-const STA_UNSYNC: i64 = 0x40;
-const STA_NANO: i64 = 0x2000;
-const STA_RONLY: i64 = 0xff00 & !STA_NANO;
-const MAXFREQ_SCALED: i64 = 500 << 16;
-const TICK_USEC: i64 = 1_000_000 / 100; // USER_HZ
-
-struct Ntp {
-    offset: i64,
-    freq: i64,
-    maxerror: i64,
-    esterror: i64,
-    status: i64,
-    constant: i64,
-    tick: i64,
-    tai: i32,
-}
-
-static NTP: crate::sync::SpinLock<Ntp> = crate::sync::SpinLock::new(Ntp {
-    offset: 0,
-    freq: 0,
-    maxerror: 16_000_000,
-    esterror: 16_000_000,
-    status: STA_UNSYNC,
-    constant: 2,
-    tick: TICK_USEC,
-    tai: 0,
-});
-
 pub fn sys_adjtimex(buf: u64) -> KResult<u64> {
     sys_clock_adjtime(0, buf)
 }
@@ -281,7 +255,7 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
     if !ss && modes & ADJ_TICK != 0 && !(9000..=11000).contains(&g(88)) {
         return Err(EINVAL);
     }
-    let nano_in = |n: &Ntp| {
+    let nano_in = |n: &crate::ntp::Ntp| {
         if ss {
             false
         } else if modes & ADJ_NANO != 0 {
@@ -289,7 +263,7 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
         } else if modes & ADJ_MICRO != 0 {
             false
         } else {
-            n.status & STA_NANO != 0
+            n.time_status & STA_NANO != 0
         }
     };
     if !ss && modes & ADJ_SETOFFSET != 0 {
@@ -305,88 +279,82 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
         let d = s as i128 * 1_000_000_000 + frac as i128 * (1_000_000_000 / lim) as i128;
         step_clock(valid_wall(realtime_ns() as i128 + d)?);
     }
-    let mut old_ss = None;
-    {
-        let mut n = NTP.lock();
-        if ss {
-            let left = crate::arch::time::slew_left();
-            if modes == ADJ_OFFSET_SINGLESHOT {
-                let us = g(8).clamp(-(i64::MAX / 1000), i64::MAX / 1000);
-                crate::arch::time::set_slew(us * 1000);
-            }
-            old_ss = Some(left / 1000);
-        } else {
-            if modes & ADJ_NANO != 0 {
-                n.status |= STA_NANO;
-            }
-            if modes & ADJ_MICRO != 0 {
-                n.status &= !STA_NANO;
-            }
-            if modes & ADJ_STATUS != 0 {
-                let s = g(40) as i32 as i64;
-                n.status = (n.status & STA_RONLY) | (s & !STA_RONLY);
-            }
-            if modes & ADJ_FREQUENCY != 0 {
-                n.freq = g(16).clamp(-MAXFREQ_SCALED, MAXFREQ_SCALED);
-            }
-            if modes & ADJ_MAXERROR != 0 {
-                n.maxerror = g(24);
-            }
-            if modes & ADJ_ESTERROR != 0 {
-                n.esterror = g(32);
-            }
-            if modes & ADJ_TIMECONST != 0 {
-                n.constant = g(48).clamp(0, 10);
-            }
-            if modes & ADJ_TAI != 0 && g(48) >= 0 {
-                n.tai = g(48) as i32;
-            }
-            if modes & ADJ_TICK != 0 {
-                n.tick = g(88);
-            }
-            // They set the adjusted clocks' rate (Linux's tick_length).
-            if modes & (ADJ_TICK | ADJ_FREQUENCY) != 0 {
-                crate::arch::time::set_ntp_rate(n.tick, n.freq);
-            }
-            if modes & ADJ_OFFSET != 0 {
-                // PLL offset: slewed in like adjtime.
-                let o = g(8);
-                let ns = if n.status & STA_NANO != 0 {
-                    o
-                } else {
-                    o * 1000
-                };
-                let ns = ns.clamp(-500_000_000, 500_000_000);
-                crate::arch::time::set_slew(ns);
-                n.offset = o;
-            }
+    let mut n = NTP.lock();
+    let offset = if ss {
+        // adjtime (ADJ_ADJTIME): independent of the PLL.
+        let old = n.time_adjust;
+        if modes == ADJ_OFFSET_SINGLESHOT {
+            n.set_adjust(g(8));
         }
-    }
-    let n = NTP.lock();
-    let nano = n.status & STA_NANO != 0;
+        old
+    } else {
+        // process_adjtimex_modes, in its order.
+        if modes & ADJ_STATUS != 0 {
+            n.set_status(g(40) as i32 as i64);
+        }
+        if modes & ADJ_NANO != 0 {
+            n.time_status |= STA_NANO;
+        }
+        if modes & ADJ_MICRO != 0 {
+            n.time_status &= !STA_NANO;
+        }
+        if modes & ADJ_FREQUENCY != 0 {
+            n.set_freq(g(16));
+        }
+        if modes & ADJ_MAXERROR != 0 {
+            n.time_maxerror = g(24).clamp(0, crate::ntp::NTP_PHASE_LIMIT);
+        }
+        if modes & ADJ_ESTERROR != 0 {
+            n.time_esterror = g(32).clamp(0, crate::ntp::NTP_PHASE_LIMIT);
+        }
+        if modes & ADJ_TIMECONST != 0 {
+            n.set_constant(g(48));
+        }
+        if modes & ADJ_TAI != 0 && (0..=crate::ntp::MAX_TAI_OFFSET).contains(&g(48)) {
+            n.tai = g(48) as i32;
+        }
+        if modes & ADJ_OFFSET != 0 {
+            n.set_offset(g(8));
+        }
+        if modes & ADJ_TICK != 0 {
+            n.tick_usec = g(88);
+        }
+        if modes & (ADJ_TICK | ADJ_FREQUENCY | ADJ_OFFSET) != 0 {
+            n.frequency_changed();
+        }
+        n.offset()
+    };
+    let nano = n.time_status & STA_NANO != 0;
     let now = realtime_ns();
+    let (result, sec, tai) = n.result((now / 1_000_000_000) as i64);
     let put = |t: &mut [u8; 208], o: usize, v: i64| t[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    let left = crate::arch::time::slew_left();
-    put(
-        &mut tx,
-        8,
-        old_ss.unwrap_or(if nano { left } else { left / 1000 }),
-    );
-    put(&mut tx, 16, n.freq);
-    put(&mut tx, 24, n.maxerror);
-    put(&mut tx, 32, n.esterror);
-    tx[40..44].copy_from_slice(&(n.status as i32).to_le_bytes());
-    put(&mut tx, 48, n.constant);
+    put(&mut tx, 8, offset);
+    put(&mut tx, 16, n.freq());
+    put(&mut tx, 24, n.time_maxerror);
+    put(&mut tx, 32, n.time_esterror);
+    tx[40..44].copy_from_slice(&(n.time_status as i32).to_le_bytes());
+    put(&mut tx, 48, n.time_constant);
     put(&mut tx, 56, 1); // precision (us)
-    put(&mut tx, 64, MAXFREQ_SCALED); // tolerance
-    put(&mut tx, 72, (now / 1_000_000_000) as i64);
+    put(&mut tx, 64, 500 << 16); // tolerance: MAXFREQ_SCALED / PPM_SCALE
+    put(&mut tx, 72, sec);
     let frac = now % 1_000_000_000;
     put(&mut tx, 80, if nano { frac } else { frac / 1000 } as i64);
-    put(&mut tx, 88, n.tick);
-    tx[160..164].copy_from_slice(&n.tai.to_le_bytes());
+    put(&mut tx, 88, n.tick_usec);
+    tx[160..164].copy_from_slice(&tai.to_le_bytes());
+    drop(n);
     uaccess::write_bytes(buf, &tx)?;
-    // TIME_ERROR while unsynchronized, else TIME_OK.
-    Ok(if n.status & STA_UNSYNC != 0 { 5 } else { 0 })
+    Ok(result as u64)
+}
+
+/// A leap second from ntp::tick: the wall clock moves by `secs`, and
+/// what depends on it follows (clock_was_set).
+pub fn leap_step(secs: i64) {
+    crate::arch::time::leap(secs);
+    crate::ntp::stepped();
+    crate::timerfd::clock_was_set(secs * 1_000_000_000);
+    crate::task::itimer::clock_was_set(secs * 1_000_000_000);
+    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+    CLOCK_WQ.wake_all();
 }
 
 pub fn sys_gettimeofday(tv: u64, tz: u64) -> KResult<u64> {

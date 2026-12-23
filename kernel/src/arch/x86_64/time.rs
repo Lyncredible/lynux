@@ -17,10 +17,6 @@ static VVAR_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Wall clock adjustment (clock_settime, adjtimex), ns.
 static RT_OFFSET: AtomicI64 = AtomicI64::new(0);
-/// adjtime(3) offset still to slew in, ns.
-static SLEW_LEFT: AtomicI64 = AtomicI64::new(0);
-/// Slew rate: 500 ppm, as Linux (ppb).
-const SLEW_PPB: i64 = 500_000;
 
 /// The adjusted clock (CLOCK_MONOTONIC, and REALTIME and BOOTTIME from
 /// it), as Linux's NTP-steered timekeeping: since `TSC_BASE` it runs at
@@ -30,12 +26,6 @@ static ADJ_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 static TSC_BASE: AtomicU64 = AtomicU64::new(0);
 static NS_BASE: AtomicU64 = AtomicU64::new(0);
 static MULT_ADJ: AtomicU64 = AtomicU64::new(0);
-/// The rate's parts, ppb: adjtimex's tick and frequency, and the slew.
-static TICK_PPB: AtomicI64 = AtomicI64::new(0);
-static FREQ_PPB: AtomicI64 = AtomicI64::new(0);
-static SLEW_RATE: AtomicI64 = AtomicI64::new(0);
-/// The raw time of the last slew_tick.
-static SLEW_LAST: AtomicU64 = AtomicU64::new(0);
 static RATE_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
 pub fn init_pit() {
@@ -118,15 +108,15 @@ pub fn monotonic_ns() -> u64 {
     }
 }
 
-/// Re-base the adjusted clock at the rate TICK_PPB + FREQ_PPB +
-/// SLEW_RATE (ppb faster than calibrated) and publish it.
-fn set_rate() {
+/// Re-base the adjusted clock to run `len` (ns << 32) per calibrated
+/// second (ntp's tick_length times HZ) and publish it.
+pub fn set_second_length(len: i128) {
     let _g = RATE_LOCK.lock();
-    let ppb = 1_000_000_000i128
-        + (TICK_PPB.load(Ordering::Relaxed)
-            + FREQ_PPB.load(Ordering::Relaxed)
-            + SLEW_RATE.load(Ordering::Relaxed)) as i128;
-    let mult = (MULT.load(Ordering::Relaxed) as i128 * ppb / 1_000_000_000).max(1) as u64;
+    let mult =
+        (MULT.load(Ordering::Relaxed) as i128 * len / (1_000_000_000i128 << 32)).max(1) as u64;
+    if mult == MULT_ADJ.load(Ordering::Relaxed) {
+        return;
+    }
     ADJ_SEQ.fetch_add(1, Ordering::AcqRel);
     let now = rdtsc();
     let ns = adj_at(
@@ -140,15 +130,6 @@ fn set_rate() {
     MULT_ADJ.store(mult, Ordering::Relaxed);
     ADJ_SEQ.fetch_add(1, Ordering::AcqRel);
     vvar_publish();
-}
-
-/// adjtimex's tick (µs per USER_HZ tick, 10000 nominal) and frequency
-/// (ppm << 16): Linux's tick_length, tick_usec * 1000 * USER_HZ plus
-/// time_freq ns per second.
-pub fn set_ntp_rate(tick_usec: i64, freq_scaled: i64) {
-    TICK_PPB.store((tick_usec - 10_000) * 100_000, Ordering::Relaxed);
-    FREQ_PPB.store((freq_scaled * 1000) >> 16, Ordering::Relaxed);
-    set_rate();
 }
 
 /// The wall clock at boot (monotonic 0), ns since the epoch.
@@ -219,43 +200,14 @@ pub fn set_realtime(ns: u64) -> i64 {
     let delta = ns as i128 - realtime_ns() as i128;
     let d = delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     RT_OFFSET.fetch_add(d, Ordering::Relaxed);
-    SLEW_LEFT.store(0, Ordering::Relaxed);
-    SLEW_RATE.store(0, Ordering::Relaxed);
-    set_rate();
+    vvar_publish();
     d
 }
 
-/// adjtime(3): slew the wall clock by `ns` (replacing what is left);
-/// returns the old remainder.
-pub fn set_slew(ns: i64) -> i64 {
-    let old = SLEW_LEFT.swap(ns, Ordering::Relaxed);
-    SLEW_LAST.store(monotonic_raw_ns(), Ordering::Relaxed);
-    SLEW_RATE.store(ns.signum() * SLEW_PPB, Ordering::Relaxed);
-    set_rate();
-    old
-}
-
-pub fn slew_left() -> i64 {
-    SLEW_LEFT.load(Ordering::Relaxed)
-}
-
-/// Per tick: count what the slew rate has added since the last tick, and
-/// end it once the adjtime offset is in.
-pub fn slew_tick() {
-    let left = SLEW_LEFT.load(Ordering::Relaxed);
-    if left == 0 {
-        return;
-    }
-    let raw = monotonic_raw_ns();
-    let last = SLEW_LAST.swap(raw, Ordering::Relaxed);
-    let done = (raw.saturating_sub(last) as i128 * SLEW_PPB as i128 / 1_000_000_000) as i64;
-    if done >= left.abs() {
-        SLEW_LEFT.store(0, Ordering::Relaxed);
-        SLEW_RATE.store(0, Ordering::Relaxed);
-        set_rate();
-    } else {
-        SLEW_LEFT.fetch_sub(left.signum() * done, Ordering::Relaxed);
-    }
+/// A leap second: the wall clock moves by `secs`.
+pub fn leap(secs: i64) {
+    RT_OFFSET.fetch_add(secs * 1_000_000_000, Ordering::Relaxed);
+    vvar_publish();
 }
 
 /// The CMOS clock, Unix seconds (UTC).

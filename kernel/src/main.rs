@@ -42,6 +42,7 @@ pub mod mm;
 pub mod mqueue;
 pub mod net;
 pub mod ns;
+pub mod ntp;
 pub mod oom;
 pub mod pci;
 pub mod perf;
@@ -229,7 +230,7 @@ pub fn timer_tick(tf: &mut arch::TrapFrame, bsp: bool) {
         perf::tick(tf);
         task::itimer::tick(arch::time::monotonic_ns());
         timerfd::tick(arch::time::monotonic_ns());
-        arch::time::slew_tick();
+        ntp::tick();
         net::tick();
     }
 }

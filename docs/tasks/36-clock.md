@@ -17,8 +17,17 @@
 - [x] Frequency adjustments: ADJ_FREQUENCY, ADJ_TICK and the adjtime /
   ADJ_OFFSET slew set the rate of CLOCK_MONOTONIC, REALTIME and BOOTTIME
   against MONOTONIC_RAW, in the vDSO too (test `clockfreq`, output as
-  Linux 7.0's). Linux starts and ends a slew at a second boundary;
-  Lynux at once.
+  Linux 7.0's).
+- [x] NTP discipline as Linux 7.0's ntp.c (without PPS): second_overflow
+  at each wall second sets the next second's length (tick, frequency,
+  the PLL offset's share, adjtime's 500 us) and runs the leap-second
+  state machine (applied to the wall clock and TAI offset); ADJ_OFFSET
+  feeds the PLL/FLL (frequency from the next offset); maxerror grows
+  500 us a second to STA_UNSYNC; ADJ_TIMECONST +4 in us mode; STA_RONLY
+  includes STA_NANO; a clock step clears the state (test `ntpstate`,
+  output as Linux 7.0's).
+- [ ] CLOCK_TAI is CLOCK_REALTIME: ADJ_TAI's offset is kept and reported,
+  not added.
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's
