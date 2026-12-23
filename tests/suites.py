@@ -3152,6 +3152,8 @@ def register(test):
         'clock_nanosleep TAI absolute +0.3 s: 0 after 0.25-0.5s',
         'timerfd_create TAI: -1 errno 22',
         'timer TAI absolute +0.3 s: signal 1 after 0.25-0.5s',
+        'timer TAI absolute +2 s, offset +2 s after 0.3 s: after 0.25-0.5s',
+        'clock_nanosleep TAI absolute +2 s, offset +2 s after 0.3 s: after 0.25-0.5s',
         'clock_settime TAI: -1 errno 22',
         'clock_getres TAI: 0.000000001',
         'ADJ_TAI 0: tai 0, TAI - REALTIME vdso 0 syscall 0',

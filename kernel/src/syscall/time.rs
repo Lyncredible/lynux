@@ -101,6 +101,8 @@ static CLOCK_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 pub enum Deadline {
     Mono(u64),
     Wall(u64),
+    /// On CLOCK_TAI: follows clock steps and TAI offset changes.
+    Tai(u64),
 }
 
 /// wait_event with a deadline that may be on the wall clock: woken by a
@@ -116,8 +118,10 @@ pub fn wait_until<T>(
     let t = match dl {
         None => return wait_event(queues, None, interruptible, cond),
         Some(Deadline::Mono(m)) => return wait_event(queues, Some(m), interruptible, cond),
-        Some(Deadline::Wall(t)) => t,
+        Some(Deadline::Wall(t)) => (t, false),
+        Some(Deadline::Tai(t)) => (t, true),
     };
+    let (t, tai) = t;
     let mut qs = queues.to_vec();
     qs.push(&CLOCK_WQ);
     loop {
@@ -126,7 +130,11 @@ pub fn wait_until<T>(
         // wake came before. Acquire pairs with step_clock's Release, so a
         // step this load sees is in the time read next.
         let seq = CLOCK_SEQ.load(Acquire);
-        let now = realtime_ns();
+        let now = if tai {
+            clock_ns(11).unwrap_or(0)
+        } else {
+            realtime_ns()
+        };
         if now >= t {
             return cond().ok_or(WaitError::TimedOut);
         }
@@ -149,7 +157,7 @@ fn step_clock(ns: u64) {
     crate::ntp::NTP.lock().clear();
     crate::ntp::stepped();
     crate::timerfd::clock_was_set(d);
-    crate::task::itimer::clock_was_set(d);
+    crate::task::itimer::clock_was_set(d, 0);
     CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
     CLOCK_WQ.wake_all();
 }
@@ -277,6 +285,7 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
         let d = g(72) as i128 * 1_000_000_000 + g(80) as i128 * (1_000_000_000 / lim) as i128;
         step_clock(valid_wall(realtime_ns() as i128 + d)?);
     }
+    let mut tai_d = 0;
     let mut n = NTP.lock();
     let offset = if ss {
         // adjtime (ADJ_ADJTIME): independent of the PLL.
@@ -309,6 +318,7 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
             n.set_constant(g(48));
         }
         if modes & ADJ_TAI != 0 && (0..=crate::ntp::MAX_TAI_OFFSET).contains(&g(48)) {
+            tai_d = (g(48) - n.tai as i64) * 1_000_000_000;
             n.tai = g(48) as i32;
             crate::arch::time::set_tai(n.tai);
         }
@@ -341,17 +351,30 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
     put(&mut tx, 88, n.tick_usec);
     tx[160..164].copy_from_slice(&tai.to_le_bytes());
     drop(n);
+    if tai_d != 0 {
+        tai_was_set(tai_d);
+    }
     uaccess::write_bytes(buf, &tx)?;
     Ok(result as u64)
 }
 
-/// A leap second from ntp::tick: the wall clock moves by `secs`, and
-/// what depends on it follows (clock_was_set).
-pub fn leap_step(secs: i64) {
-    crate::arch::time::leap(secs);
+/// A leap second from ntp::tick: the wall clock moves by `secs` and the
+/// TAI offset becomes `tai` (CLOCK_TAI doesn't move), in one update; what
+/// depends on the wall clock follows (clock_was_set).
+pub fn leap_step(secs: i64, tai: i32) {
+    crate::arch::time::leap(secs, tai);
     crate::ntp::stepped();
-    crate::timerfd::clock_was_set(secs * 1_000_000_000);
-    crate::task::itimer::clock_was_set(secs * 1_000_000_000);
+    let d = secs * 1_000_000_000;
+    crate::timerfd::clock_was_set(d);
+    crate::task::itimer::clock_was_set(d, -d);
+    CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+    CLOCK_WQ.wake_all();
+}
+
+/// ADJ_TAI changed the offset by `d` ns: CLOCK_TAI timers and sleeps
+/// follow.
+fn tai_was_set(d: i64) {
+    crate::task::itimer::clock_was_set(0, d);
     CLOCK_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
     CLOCK_WQ.wake_all();
 }
@@ -423,13 +446,12 @@ pub fn sys_clock_nanosleep(id: i32, flags: i32, req: u64, rem: u64) -> KResult<u
     }
     if flags & 1 != 0 && matches!(id, 0 | 8 | 11) {
         // Absolute wall-clock time: follows clock steps.
-        // CLOCK_TAI's time on the wall clock.
-        let ns = if id == 11 {
-            ns.saturating_add_signed(-crate::arch::time::tai_ns())
+        let dl = if id == 11 {
+            Deadline::Tai(ns)
         } else {
-            ns
+            Deadline::Wall(ns)
         };
-        return match wait_until(&[], Some(Deadline::Wall(ns)), true, || None::<()>) {
+        return match wait_until(&[], Some(dl), true, || None::<()>) {
             Ok(()) | Err(crate::task::wait::WaitError::TimedOut) => Ok(0),
             // Absolute: restarts as is unless a handler runs.
             Err(_) => Err(ERESTARTNOHAND),

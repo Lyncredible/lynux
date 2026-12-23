@@ -1,7 +1,8 @@
 // CLOCK_TAI, as Linux 7.0: CLOCK_REALTIME plus adjtimex's TAI offset
 // (ADJ_TAI, 0 to 100000; others ignored), through the vDSO and the
 // syscall; absolute sleeps and POSIX timers on CLOCK_TAI wait until that
-// TAI time; timerfd_create and clock_settime refuse it. Durations in buckets.
+// TAI time, and follow a TAI offset change while waiting;
+// timerfd_create and clock_settime refuse it. Durations in buckets.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -11,6 +12,7 @@
 #include <sys/timerfd.h>
 #include <sys/timex.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef CLOCK_TAI
@@ -73,6 +75,37 @@ int main(void) {
     int sig = 0;
     sigwait(&s, &sig);
     printf("timer TAI absolute +0.3 s: signal %d after %s\n", sig == SIGRTMIN, bucket(ns(CLOCK_MONOTONIC, 0) - t0));
+    // A TAI offset change moves waiting CLOCK_TAI timers and sleeps:
+    // armed for TAI + 2 s, the offset grows 2 s after 0.3 s.
+    t0 = ns(CLOCK_MONOTONIC, 0);
+    w = ns(CLOCK_TAI, 0) + 2000000000LL;
+    its.it_value.tv_sec = w / 1000000000LL;
+    its.it_value.tv_nsec = w % 1000000000LL;
+    timer_settime(tm, TIMER_ABSTIME, &its, 0);
+    usleep(300000);
+    struct timex tx = {.modes = ADJ_TAI, .constant = 39};
+    adjtimex(&tx);
+    sigwait(&s, &sig);
+    printf("timer TAI absolute +2 s, offset +2 s after 0.3 s: after %s\n", bucket(ns(CLOCK_MONOTONIC, 0) - t0));
+    tx.constant = 37;
+    adjtimex(&tx);
+    pid_t c = fork();
+    if (c == 0) {
+        t0 = ns(CLOCK_MONOTONIC, 0);
+        w = ns(CLOCK_TAI, 0) + 2000000000LL;
+        d.tv_sec = w / 1000000000LL;
+        d.tv_nsec = w % 1000000000LL;
+        clock_nanosleep(CLOCK_TAI, TIMER_ABSTIME, &d, 0);
+        printf("clock_nanosleep TAI absolute +2 s, offset +2 s after 0.3 s: after %s\n", bucket(ns(CLOCK_MONOTONIC, 0) - t0));
+        fflush(stdout);
+        _exit(0);
+    }
+    usleep(300000);
+    tx.constant = 39;
+    adjtimex(&tx);
+    waitpid(c, 0, 0);
+    tx.constant = 37;
+    adjtimex(&tx);
     struct timespec now;
     clock_gettime(CLOCK_TAI, &now);
     errno = 0;

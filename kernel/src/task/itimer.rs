@@ -259,9 +259,11 @@ pub fn settime(p: &Process, id: i32, value: u64, interval: u64, abs: bool) -> KR
 /// keep their wall-clock deadline, so it moves by -delta in monotonic
 /// terms. One now past is due at the next tick, which counts the periods
 /// missed since it as overruns and keeps its phase.
-pub fn clock_was_set(delta: i64) {
+/// CLOCK_TAI moves by `delta + tai`.
+pub fn clock_was_set(delta: i64, tai: i64) {
     for x in STATE.lock().timers.values_mut() {
-        if !x.wall || x.deadline == 0 {
+        let delta = if x.clock == 11 { delta + tai } else { delta };
+        if !x.wall || x.deadline == 0 || delta == 0 {
             continue;
         }
         let d = x.deadline as i128 - x.behind as i128 - delta as i128;

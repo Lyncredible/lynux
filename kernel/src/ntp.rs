@@ -340,18 +340,15 @@ pub fn tick() {
             return;
         }
         LAST_SEC.store(next, Relaxed);
-        let leap = {
+        let (leap, tai) = {
             let mut n = NTP.lock();
             let l = n.second_overflow(next);
-            if l != 0 {
-                n.tai -= l as i32;
-                crate::arch::time::set_tai(n.tai);
-            }
-            l
+            n.tai -= l as i32;
+            (l, n.tai)
         };
         if leap != 0 {
             // Steps the wall clock and LAST_SEC with it.
-            crate::syscall::time::leap_step(leap);
+            crate::syscall::time::leap_step(leap, tai);
         }
     }
 }

@@ -33,8 +33,9 @@
 - [x] CLOCK_TAI is CLOCK_REALTIME plus ADJ_TAI's offset (vDSO and
   syscall; absolute sleeps and POSIX timers; leap seconds move it), test
   `clocktai`, output as Linux 7.0's.
-- [ ] Changing the TAI offset doesn't re-arm absolute CLOCK_TAI timers
-  and sleeps (Linux's clock_was_set).
+- [x] A TAI offset change moves waiting absolute CLOCK_TAI timers and
+  sleeps; a leap second leaves them (CLOCK_TAI doesn't jump) and updates
+  the wall clock and TAI offset in one vvar update (test `clocktai`).
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's
