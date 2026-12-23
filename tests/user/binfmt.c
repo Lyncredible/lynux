@@ -12,7 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -79,6 +82,56 @@ static void run(const char *path, const char *a0, int uid) {
     int st;
     waitpid(p, &st, 0);
 }
+// Run `path` with fd 3 close-on-exec and fd 4 inherited.
+static void run_cloexec(const char *path) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        close(3);
+        close(4);
+        if (open("/dev/null", O_RDONLY | O_CLOEXEC) != 3 || open("/dev/null", O_RDONLY) != 4) _exit(8);
+        char *av[] = {"c", 0};
+        char *ev[] = {"BM_INTERP=1", "BM_FD4=1", 0};
+        execve(path, av, ev);
+        printf("exec %s: errno %d\n", path, errno);
+        fflush(stdout);
+        _exit(9);
+    }
+    int st;
+    waitpid(p, &st, 0);
+}
+static atomic_int *opened;
+static void *opener(void *a) {
+    (void)a;
+    // Steadily, for longer than an exec takes.
+    for (int i = 0; i < 900; i++) {
+        if (open("/dev/null", O_RDONLY) >= 0) atomic_fetch_add(opened, 1);
+        for (volatile int j = 0; j < 3000; j++) {}
+    }
+    return 0;
+}
+// Run `path` while another thread opens files: whether none is lost to
+// AT_EXECFD.
+static int run_threads(const char *path) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        int c = open("/bm/count", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ftruncate(c, 4096);
+        opened = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+        close(c);
+        pthread_t t;
+        pthread_create(&t, 0, opener, 0);
+        while (atomic_load(opened) < 5) {}
+        char *av[] = {"t", 0};
+        char *ev[] = {"BM_INTERP=1", "BM_COUNT=/bm/count", 0};
+        execve(path, av, ev);
+        _exit(9);
+    }
+    int st;
+    waitpid(p, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
 static void mk(const char *p, const char *content, int mode) {
     int f = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     write(f, content, strlen(content));
@@ -98,6 +151,25 @@ static void reg(const char *what, const char *line) {
 }
 
 static int interp(int argc, char **argv) {
+    // run_threads: no file the thread opened is lost; the exit status says.
+    char *cnt = getenv("BM_COUNT");
+    if (cnt) {
+        int c = open(cnt, O_RDONLY), done = 0;
+        read(c, &done, sizeof done);
+        close(c);
+        errno = 0;
+        long fd = getauxval(AT_EXECFD);
+        if (errno) return 2;
+        int nulls = 0, bins = 0;
+        for (int i = 3; i < 1024; i++) {
+            char l[64] = "", p[32];
+            snprintf(p, sizeof p, "/proc/self/fd/%d", i);
+            if (readlink(p, l, sizeof l - 1) < 0) continue;
+            if (!strcmp(l, "/dev/null")) nulls++;
+            else if (i == fd && !strcmp(l, "/bm/openme")) bins++;
+        }
+        return bins == 1 && nulls >= done ? 0 : 1;
+    }
     char exe[256] = "", comm[32] = "";
     readlink("/proc/self/exe", exe, sizeof exe - 1);
     int f = open("/proc/self/comm", O_RDONLY);
@@ -116,6 +188,8 @@ static int interp(int argc, char **argv) {
         printf(" execfd %ld reads %s cloexec %d", fd, b, fl & FD_CLOEXEC);
     }
     printf("\n");
+    // run_cloexec: fd 4 inherited.
+    if (getenv("BM_FD4")) printf("  fd 4 open %d\n", fcntl(4, F_GETFD) >= 0);
     return 0;
 }
 
@@ -181,6 +255,8 @@ int main(int argc, char **argv) {
     memset(big, 'a', sizeof big);
     memcpy(big, ":big:E::", 8);
     printf("register short %d long %d\n", wr(B "/register", ":a:E::b::", 9), wr(B "/register", big, sizeof big));
+    reg("named status", ":status:E::st1::/bm/interp:");
+    reg("named register", ":register:E::st2::/bm/interp:");
     reg("missing interp", ":gone:E::zzz::/nonexistent:");
     reg("F missing interp", ":gonef:E::yyy::/nonexistent:F");
     reg("script", ":script:M::#!/bm::/bm/interp:");
@@ -224,6 +300,12 @@ int main(int argc, char **argv) {
     run("/bm/script", "s", -1);
     printf("run openme (O):\n");
     run("/bm/openme", "o", -1);
+    printf("run openme, fd 3 close-on-exec (O):\n");
+    run_cloexec("/bm/openme");
+    printf("run openme while a thread opens files (O):\n");
+    int good = 0;
+    for (int i = 0; i < 20; i++) good += run_threads("/bm/openme");
+    printf("  %d of 20 kept every file\n", good);
     printf("run suid as 1000 (C):\n");
     run("/bm/suid", "s", 1000);
     printf("run chain (interpreter a script):\n");

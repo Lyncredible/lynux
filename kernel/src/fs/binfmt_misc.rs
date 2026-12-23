@@ -495,7 +495,9 @@ impl Node for File {
                     e.file = Some(open_interp(&e.interp)?);
                 }
                 let mut l = self.inst.entries.lock();
-                if l.iter().any(|x| x.name == e.name) {
+                // The fixed files' names are taken too (simple_start_creating).
+                if e.name == "status" || e.name == "register" || l.iter().any(|x| x.name == e.name)
+                {
                     return Err(EEXIST);
                 }
                 l.insert(0, Arc::new(e));

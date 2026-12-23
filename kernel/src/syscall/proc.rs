@@ -438,8 +438,9 @@ pub fn sys_execve(
                 path,
             );
             let limit = current().process.rlimits.lock()[7].0 as usize;
-            let fd = current().inner.lock().files.lock().free_after_exec(limit)?;
-            Some((fd, f))
+            let files = current().inner.lock().files.clone();
+            let fd = files.lock().reserve_after_exec(limit)?;
+            Some((ExecFd { files, fd }, f))
         }
         None => None,
     };
@@ -450,7 +451,7 @@ pub fn sys_execve(
         &envp,
         &next,
         secure,
-        execfd.as_ref().map(|e| e.0),
+        execfd.as_ref().map(|e| e.0.fd),
     )?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
@@ -462,6 +463,18 @@ pub fn sys_execve(
     exec_commit(tf, img, exe, &comm, &next, readable, &old, execfd)?;
     crate::task::ptrace::on_exec(tf);
     Ok(0)
+}
+
+/// AT_EXECFD's descriptor, reserved in the shared table until exec ends.
+struct ExecFd {
+    files: Arc<crate::sync::SpinLock<crate::fd::FdTable>>,
+    fd: i32,
+}
+
+impl Drop for ExecFd {
+    fn drop(&mut self) {
+        self.files.lock().unreserve(self.fd);
+    }
 }
 
 fn restricted_exec() -> bool {
@@ -490,7 +503,7 @@ fn exec_commit(
     next: &crate::task::cred::Cred,
     readable: bool,
     old: &crate::task::cred::Cred,
-    execfd: Option<(i32, Arc<crate::fd::File>)>,
+    execfd: Option<(ExecFd, Arc<crate::fd::File>)>,
 ) -> KResult<()> {
     let me = current();
     let others: alloc::vec::Vec<_> = {
@@ -554,8 +567,10 @@ fn exec_commit(
         i.comm.truncate(15);
         let mut t: FdTable = i.files.lock().clone();
         let closed = t.close_on_exec();
-        if let Some((fd, f)) = execfd {
-            t.set(fd, f, false);
+        // The copy holds no reservation; the slot was kept free of
+        // inherited files, and close-on-exec ones are gone.
+        if let Some((r, f)) = &execfd {
+            t.set(r.fd, f.clone(), false);
         }
         let old = core::mem::replace(&mut i.files, Arc::new(SpinLock::new(t)));
         (old, closed)
