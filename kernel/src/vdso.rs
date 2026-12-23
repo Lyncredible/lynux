@@ -20,8 +20,11 @@ core::arch::global_asm!(
     ".globl lynux_vdso_getcpu, lynux_vdso_clock_getres",
     ".p2align 4",
     "lynux_vdso_start:",
-    // ns of clock kind edi (0 realtime, 1 monotonic, 2 boottime) in rax,
-    // at least 0. Clobbers rcx, rdx, r8, r9, r10.
+    // ns of clock kind edi (0 realtime, 1 monotonic, 2 boottime, 3
+    // monotonic raw) in rax, at least 0. Clobbers rcx, rdx, r8, r9, r10.
+    // The raw clock runs at the calibrated rate from boot; the others at
+    // the adjusted rate from its base (signed: another CPU's TSC may be
+    // just behind the base).
     "lynux_vdso_ns:",
     "lea r8, [rip + lynux_vdso_start - {dist}]",
     "2:",
@@ -32,9 +35,18 @@ core::arch::global_asm!(
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
+    "cmp edi, 3",
+    "je 10f",
+    "sub rax, qword ptr [r8 + {tbase}]",
+    "imul qword ptr [r8 + {madj}]",
+    "shrd rax, rdx, 32",
+    "add rax, qword ptr [r8 + {nbase}]",
+    "jmp 11f",
+    "10:",
     "sub rax, qword ptr [r8 + {boot}]",
     "mul qword ptr [r8 + {mult}]",
     "shrd rax, rdx, 32",
+    "11:",
     "mov r10, qword ptr [r8 + {rt}]",
     "cmp r9d, dword ptr [r8]",
     "jne 2b",
@@ -43,8 +55,8 @@ core::arch::global_asm!(
     "add rax, r10",
     "jmp 5f",
     "4:",
-    "cmp edi, 1",
-    "jne 6f",
+    "cmp edi, 2",
+    "je 6f",
     "add rax, qword ptr [r8 + 4096 + 8]",
     "jmp 5f",
     "6:",
@@ -69,11 +81,15 @@ core::arch::global_asm!(
     "jnc 9f",
     "mov ecx, edi",
     "xor edi, edi",
-    "mov eax, 0x52", // MONOTONIC, _RAW, _COARSE
+    "mov eax, 0x42", // MONOTONIC, _COARSE
     "bt eax, ecx",
     "jnc 1f",
     "mov edi, 1",
     "1:",
+    "cmp ecx, 4", // MONOTONIC_RAW
+    "jne 12f",
+    "mov edi, 3",
+    "12:",
     "cmp ecx, 7",
     "jne 2f",
     "mov edi, 2",
@@ -174,6 +190,9 @@ core::arch::global_asm!(
     dist = const VVAR_DIST,
     boot = const crate::arch::time::VVAR_TSC_BOOT,
     mult = const crate::arch::time::VVAR_MULT,
+    tbase = const crate::arch::time::VVAR_TSC_BASE,
+    nbase = const crate::arch::time::VVAR_NS_BASE,
+    madj = const crate::arch::time::VVAR_MULT_ADJ,
     rt = const crate::arch::time::VVAR_RT_BASE,
     tz = const crate::arch::time::VVAR_TZ,
 );

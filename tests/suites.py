@@ -3089,6 +3089,26 @@ def register(test):
         'zero window, none: poll 0 revents 0 after 3-8s, SO_ERROR 0',
         'TEST PASS tcpusertimeout',
     ], initrd="build/rootfs-base.cpio", timeout=90),
+    # Output as Linux 7.0's.
+    test("clockfreq", "init=/tests/clockfreq", [
+        'no adjustment (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'no adjustment (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'freq +500ppm rc 5',
+        'freq +500ppm (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'freq +500ppm (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'freq -250ppm (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'freq -250ppm (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'tick 10100 rc 5',
+        'tick 10100 (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'tick 10100 (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'adjtime +200ms rc 0',
+        'slewing (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'slewing (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'left after cancel > 0: 1',
+        'after cancel (vdso): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'after cancel (syscall): monotonic ~expected, realtime ~expected, boottime ~expected',
+        'TEST PASS clockfreq',
+    ], initrd="build/rootfs-base.cpio", timeout=90),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

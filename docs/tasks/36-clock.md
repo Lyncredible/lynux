@@ -14,7 +14,11 @@
   `timerstep`, as Linux 7.0).
 - [x] Absolute CLOCK_REALTIME futex waits (FUTEX_CLOCK_REALTIME,
   LOCK_PI, futex_wait/waitv) follow steps (test `futexstep`, as Linux 7.0).
-- [ ] Frequency adjustments are recorded only.
+- [x] Frequency adjustments: ADJ_FREQUENCY, ADJ_TICK and the adjtime /
+  ADJ_OFFSET slew set the rate of CLOCK_MONOTONIC, REALTIME and BOOTTIME
+  against MONOTONIC_RAW, in the vDSO too (test `clockfreq`, output as
+  Linux 7.0's). Linux starts and ends a slew at a second boundary;
+  Lynux at once.
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's

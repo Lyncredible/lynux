@@ -8,7 +8,11 @@ pub fn clock_ns(id: i32) -> KResult<u64> {
     match id {
         0 | 5 | 8 | 11 => Ok(realtime_ns()), // REALTIME(_COARSE,_ALARM), TAI
         // MONOTONIC(_RAW,_COARSE), BOOTTIME(_ALARM): offset by the time namespace.
-        1 | 4 | 6 | 7 | 9 => Ok(crate::ns::clock_to_ns(id, monotonic_ns())),
+        4 => Ok(crate::ns::clock_to_ns(
+            id,
+            crate::arch::time::monotonic_raw_ns(),
+        )),
+        1 | 6 | 7 | 9 => Ok(crate::ns::clock_to_ns(id, monotonic_ns())),
         2 => {
             let (u, s) = crate::task::acct::process_times(&current().process);
             Ok(u + s)
@@ -339,6 +343,10 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
             }
             if modes & ADJ_TICK != 0 {
                 n.tick = g(88);
+            }
+            // They set the adjusted clocks' rate (Linux's tick_length).
+            if modes & (ADJ_TICK | ADJ_FREQUENCY) != 0 {
+                crate::arch::time::set_ntp_rate(n.tick, n.freq);
             }
             if modes & ADJ_OFFSET != 0 {
                 // PLL offset: slewed in like adjtime.
