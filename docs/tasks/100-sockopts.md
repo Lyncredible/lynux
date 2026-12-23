@@ -46,7 +46,11 @@ setsockopt accepted and forgot them.
 - [x] SO_LINGER with a timeout: the last close of a TCP socket waits
   for its FIN to be acknowledged, up to the timeout or a signal, even
   nonblocking; not on exit (test `solinger`, output as Linux 7.0's).
-- [ ] Still kept, not acted on: user timeout, KEEPCNT.
+- [x] TCP_USER_TIMEOUT: while a connection attempt, data or a FIN waits
+  for the peer (a zero window included), the connection is given up after
+  that long without hearing from it: ETIMEDOUT, the peer reset (test
+  `tcpusertimeout`, output as Linux 7.0's).
+- [ ] Still kept, not acted on: KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
 - [x] close(): RST instead of FIN with SO_LINGER {1, 0} or unread data

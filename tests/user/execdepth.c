@@ -1,8 +1,8 @@
 // How many interpreter rewrites one exec allows, as Linux 7.0's
 // exec_binprm (depth > 5: ELOOP): a chain of n #! scripts ending in this
-// program runs for n <= 5; with 6 it fails with ELOOP, also when the last
-// script's interpreter is missing (the sixth is never opened), while a
-// missing interpreter within the limit gives ENOENT.
+// program runs for n <= 5; with 6 it fails with ELOOP. A missing last
+// interpreter gives ENOENT with 5 scripts and with 6: the sixth rewrite
+// opens its interpreter before the ELOOP.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
