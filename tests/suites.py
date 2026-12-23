@@ -3157,6 +3157,29 @@ def register(test):
         'ADJ_TAI 0: tai 0, TAI - REALTIME vdso 0 syscall 0',
         'TEST PASS clocktai',
     ], initrd="build/rootfs-base.cpio"),
+    # Output as Linux 7.0's.
+    test("ntpvalid", "init=/tests/ntpvalid", [
+        'freq LLONG_MAX/PPM_SCALE+1 with maxerror: -1 errno 22',
+        'after: rc 5 freq 0 maxerror 16000000 status 0x40',
+        'freq LLONG_MIN/PPM_SCALE-1: -1 errno 22',
+        'freq LLONG_MAX/PPM_SCALE: 0 errno 0',
+        'after: rc 5 freq 32768000 maxerror 16000000 status 0x40',
+        'freq LLONG_MIN/PPM_SCALE: rc 5 freq -32768000 maxerror 16000000 status 0x40',
+        'ADJ_NANO: rc 5 freq 0 maxerror 16000000 status 0x2040',
+        'STA_NANO, frac 1500000 (us): -1 errno 22 moved 0 ms',
+        'STA_NANO, frac 500000 (us): 0 errno 0 moved 500 ms',
+        'STA_NANO, ADJ_NANO frac 500000000: 0 errno 0 moved 500 ms',
+        'STA_NANO, ADJ_NANO frac 1000000000: -1 errno 22 moved 0 ms',
+        'ADJ_NANO frac 500000000 in us mode: 0 errno 0 moved 500 ms',
+        'after: rc 5 freq 0 maxerror 16000000 status 0x2040',
+        'frac -1: -1 errno 22 moved 0 ms',
+        'bad setoffset with maxerror: -1 errno 22',
+        'after: rc 5 freq 0 maxerror 16000000 status 0x40',
+        'STA_PPSFREQ: rc 0 freq 0 maxerror 16000000 status 0x2',
+        'STA_PPSTIME: rc 0 freq 0 maxerror 16000000 status 0x4',
+        'restored: rc 5 freq 0 maxerror 16000000 status 0x40',
+        'TEST PASS ntpvalid',
+    ], initrd="build/rootfs-base.cpio"),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
     test("procsmaps", "init=/tests/procsmaps", ["smaps ok", "rollup ok", "numa_maps ok", "TEST PASS procsmaps"], initrd="build/rootfs-base.cpio")
     test("vdsouser", "init=/tests/vdsouser", ['symbols 1', 'clock 0 ordered 1', 'clock 1 ordered 1', 'clock 4 ordered 1', 'clock 7 ordered 1', 'clock 11 ordered 1', 'coarse not ahead 1', 'getres 0: vdso 0 1 sys 0 1', 'getres 1: vdso 0 1 sys 0 1', 'getres 2: vdso 0 1 sys 0 1', 'getres 3: vdso 0 1 sys 0 1', 'getres 4: vdso 0 1 sys 0 1', 'getres 5: vdso 0 1000000 sys 0 1000000', 'getres 6: vdso 0 1000000 sys 0 1000000', 'getres 7: vdso 0 1 sys 0 1', 'getres 8: vdso 0 1 sys 0 1', 'getres 9: vdso 0 1 sys 0 1', 'getres 10: vdso -EINVAL -1 sys -1 -1', 'getres 11: vdso 0 1 sys 0 1', 'getcpu, lsl 0x7b, rdtscp agree on every cpu 1', 'seccomp clock_gettime 0: 0', 'seccomp clock_gettime 1: 0', 'seccomp clock_gettime 2: -EPERM', 'seccomp clock_gettime 3: -EPERM', 'seccomp clock_gettime 4: 0', 'seccomp clock_gettime 5: 0', 'seccomp clock_gettime 6: 0', 'seccomp clock_gettime 7: 0', 'seccomp clock_gettime 8: -EPERM', 'seccomp clock_gettime 9: -EPERM', 'seccomp clock_gettime 11: 0', 'seccomp gettimeofday: 0', 'seccomp gettimeofday tz: 0 minuteswest 0 dst 0', 'seccomp time: 1', 'seccomp getcpu: 0', 'seccomp getres 1: 0 getres 2: -EPERM', 'seccomp libc clock_gettime: 0', 'settime: 0', 'vdso after step: +100000s 1', 'settimeofday tz: 0', 'vdso tz: -60 0', 'offsets: 1', 'own ns unchanged 1', 'child mono +1000s 1 boot +2000s 1 syscall agrees 1', 'grandchild mono +1000s 1', 'TEST PASS vdsouser'], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

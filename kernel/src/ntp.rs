@@ -326,25 +326,33 @@ impl Ntp {
 /// The wall second last seen by `tick`.
 static LAST_SEC: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
 
-/// Per timer tick: second_overflow when the wall clock enters a new
-/// second, applying a leap second.
+/// Per timer tick: second_overflow for each wall second entered since
+/// the last tick, as Linux's accumulation does, applying a leap second.
 pub fn tick() {
-    let s = wall_secs();
-    let last = LAST_SEC.swap(s, core::sync::atomic::Ordering::Relaxed);
-    if last < 0 || s == last {
+    use core::sync::atomic::Ordering::Relaxed;
+    if LAST_SEC.load(Relaxed) < 0 {
+        stepped();
         return;
     }
-    let leap = {
-        let mut n = NTP.lock();
-        let l = n.second_overflow(s);
-        if l != 0 {
-            n.tai -= l as i32;
-            crate::arch::time::set_tai(n.tai);
+    loop {
+        let next = LAST_SEC.load(Relaxed) + 1;
+        if wall_secs() < next {
+            return;
         }
-        l
-    };
-    if leap != 0 {
-        crate::syscall::time::leap_step(leap);
+        LAST_SEC.store(next, Relaxed);
+        let leap = {
+            let mut n = NTP.lock();
+            let l = n.second_overflow(next);
+            if l != 0 {
+                n.tai -= l as i32;
+                crate::arch::time::set_tai(n.tai);
+            }
+            l
+        };
+        if leap != 0 {
+            // Steps the wall clock and LAST_SEC with it.
+            crate::syscall::time::leap_step(leap);
+        }
     }
 }
 

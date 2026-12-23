@@ -26,6 +26,10 @@
   500 us a second to STA_UNSYNC; ADJ_TIMECONST +4 in us mode; STA_RONLY
   includes STA_NANO; a clock step clears the state (test `ntpstate`,
   output as Linux 7.0's).
+- [x] adjtimex validation as timekeeping_validate_timex: ADJ_FREQUENCY
+  overflow is EINVAL before anything applies; ADJ_SETOFFSET's fraction is
+  ns only with ADJ_NANO in modes; second_overflow runs for each second a
+  stalled tick crossed (test `ntpvalid`, output as Linux 7.0's).
 - [x] CLOCK_TAI is CLOCK_REALTIME plus ADJ_TAI's offset (vDSO and
   syscall; absolute sleeps and POSIX timers; leap seconds move it), test
   `clocktai`, output as Linux 7.0's.

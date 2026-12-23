@@ -256,28 +256,25 @@ pub fn sys_clock_adjtime(id: i32, buf: u64) -> KResult<u64> {
     if !ss && modes & ADJ_TICK != 0 && !(9000..=11000).contains(&g(88)) {
         return Err(EINVAL);
     }
-    let nano_in = |n: &crate::ntp::Ntp| {
-        if ss {
-            false
-        } else if modes & ADJ_NANO != 0 {
-            true
-        } else if modes & ADJ_MICRO != 0 {
-            false
-        } else {
-            n.time_status & STA_NANO != 0
-        }
+    // ADJ_SETOFFSET's fraction is ns only with ADJ_NANO in modes.
+    let lim = if modes & ADJ_NANO != 0 {
+        1_000_000_000
+    } else {
+        1_000_000
     };
+    if !ss && modes & ADJ_SETOFFSET != 0 && !(0..lim).contains(&g(80)) {
+        return Err(EINVAL);
+    }
+    // freq times PPM_SCALE must fit.
+    const PPM_SCALE: i64 = 1000 << 16;
+    if !ss
+        && modes & ADJ_FREQUENCY != 0
+        && !(i64::MIN / PPM_SCALE..=i64::MAX / PPM_SCALE).contains(&g(16))
+    {
+        return Err(EINVAL);
+    }
     if !ss && modes & ADJ_SETOFFSET != 0 {
-        let (s, frac) = (g(72), g(80));
-        let lim = if nano_in(&NTP.lock()) {
-            1_000_000_000
-        } else {
-            1_000_000
-        };
-        if !(0..lim).contains(&frac) {
-            return Err(EINVAL);
-        }
-        let d = s as i128 * 1_000_000_000 + frac as i128 * (1_000_000_000 / lim) as i128;
+        let d = g(72) as i128 * 1_000_000_000 + g(80) as i128 * (1_000_000_000 / lim) as i128;
         step_clock(valid_wall(realtime_ns() as i128 + d)?);
     }
     let mut n = NTP.lock();
