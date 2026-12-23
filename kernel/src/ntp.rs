@@ -337,10 +337,14 @@ pub fn tick() {
     let leap = {
         let mut n = NTP.lock();
         let l = n.second_overflow(s);
+<<<<<<< HEAD
         if l != 0 {
             n.tai -= l as i32;
             crate::arch::time::set_tai(n.tai);
         }
+=======
+        n.tai -= l as i32;
+>>>>>>> origin/main
         l
     };
     if leap != 0 {

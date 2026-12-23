@@ -26,11 +26,16 @@
   500 us a second to STA_UNSYNC; ADJ_TIMECONST +4 in us mode; STA_RONLY
   includes STA_NANO; a clock step clears the state (test `ntpstate`,
   output as Linux 7.0's).
+<<<<<<< HEAD
 - [x] CLOCK_TAI is CLOCK_REALTIME plus ADJ_TAI's offset (vDSO and
   syscall; absolute sleeps and POSIX timers; leap seconds move it), test
   `clocktai`, output as Linux 7.0's.
 - [ ] Changing the TAI offset doesn't re-arm absolute CLOCK_TAI timers
   and sleeps (Linux's clock_was_set).
+=======
+- [ ] CLOCK_TAI is CLOCK_REALTIME: ADJ_TAI's offset is kept and reported,
+  not added.
+>>>>>>> origin/main
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's

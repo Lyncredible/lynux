@@ -207,6 +207,7 @@ pub fn set_realtime(ns: u64) -> i64 {
     d
 }
 
+<<<<<<< HEAD
 /// CLOCK_TAI - CLOCK_REALTIME, ns (adjtimex's TAI offset).
 static TAI_NS: AtomicI64 = AtomicI64::new(0);
 
@@ -220,6 +221,8 @@ pub fn set_tai(secs: i32) {
     vvar_publish();
 }
 
+=======
+>>>>>>> origin/main
 /// A leap second: the wall clock moves by `secs`.
 pub fn leap(secs: i64) {
     RT_OFFSET.fetch_add(secs * 1_000_000_000, Ordering::Relaxed);
