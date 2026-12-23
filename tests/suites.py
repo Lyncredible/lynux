@@ -3274,6 +3274,7 @@ def register(test):
         'v4 get IPV6_MULTICAST_HOPS: -1 EOPNOTSUPP',
         'v4 IPV6_V6ONLY: -1 ENOPROTOOPT',
         'joins until error: 2341 ENOMEM',
+        'at the limit, bad ifindex: -1 ENOMEM',
         'TEST PASS mcast6',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=90),
     test("procmaps", "init=/tests/procmaps", ["TEST PASS procmaps"], initrd="build/rootfs-base.cpio")
