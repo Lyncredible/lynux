@@ -221,8 +221,11 @@ pub fn set_tai(secs: i32) {
 }
 
 /// A leap second: the wall clock moves by `secs`.
-pub fn leap(secs: i64) {
+/// And the TAI offset becomes `tai`: one vvar update, so CLOCK_TAI
+/// readers never see one without the other.
+pub fn leap(secs: i64, tai: i32) {
     RT_OFFSET.fetch_add(secs * 1_000_000_000, Ordering::Relaxed);
+    TAI_NS.store(tai as i64 * 1_000_000_000, Ordering::Relaxed);
     vvar_publish();
 }
 

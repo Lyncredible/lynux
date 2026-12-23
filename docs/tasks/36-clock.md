@@ -26,11 +26,16 @@
   500 us a second to STA_UNSYNC; ADJ_TIMECONST +4 in us mode; STA_RONLY
   includes STA_NANO; a clock step clears the state (test `ntpstate`,
   output as Linux 7.0's).
+- [x] adjtimex validation as timekeeping_validate_timex: ADJ_FREQUENCY
+  overflow is EINVAL before anything applies; ADJ_SETOFFSET's fraction is
+  ns only with ADJ_NANO in modes; second_overflow runs for each second a
+  stalled tick crossed (test `ntpvalid`, output as Linux 7.0's).
 - [x] CLOCK_TAI is CLOCK_REALTIME plus ADJ_TAI's offset (vDSO and
   syscall; absolute sleeps and POSIX timers; leap seconds move it), test
   `clocktai`, output as Linux 7.0's.
-- [ ] Changing the TAI offset doesn't re-arm absolute CLOCK_TAI timers
-  and sleeps (Linux's clock_was_set).
+- [x] A TAI offset change moves waiting absolute CLOCK_TAI timers and
+  sleeps; a leap second leaves them (CLOCK_TAI doesn't jump) and updates
+  the wall clock and TAI offset in one vvar update (test `clocktai`).
 - Tests: `clock` (vs reference Linux); `clocktools` (`date -s`, `hwclock
   --systohc/--show/--hctosys`, Python `time.clock_settime`).
 - [x] Review fix: a forward step past a periodic absolute realtime timer's
