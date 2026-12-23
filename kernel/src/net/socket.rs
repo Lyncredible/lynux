@@ -404,9 +404,23 @@ pub struct Tune {
     /// dual-stack listener's spare doesn't know the peer's yet).
     tos4: u8,
     tos6: u8,
+    /// TCP_USER_TIMEOUT in ms (None: unset or 0).
+    user_timeout: Option<u64>,
 }
 
 impl Tune {
+    /// Record this TCP_USER_TIMEOUT for smoltcp socket `h`.
+    pub fn note_user_timeout(
+        &self,
+        map: &mut alloc::collections::BTreeMap<SocketHandle, u64>,
+        h: SocketHandle,
+    ) {
+        match self.user_timeout {
+            Some(v) => map.insert(h, v),
+            None => map.remove(&h),
+        };
+    }
+
     // Mapped addresses have already been normalized to IPv4.
     fn for_tcp(st: &St, v6: bool) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
@@ -426,6 +440,9 @@ impl Tune {
             .map(|v| v.max(1) as u8),
             tos4: get(0, IP_TOS).unwrap_or(0) as u8,
             tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
+            user_timeout: get(IPPROTO_TCP, TCP_USER_TIMEOUT)
+                .filter(|&v| v > 0)
+                .map(|v| v as u64),
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
                 get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
                     as u64
@@ -980,6 +997,7 @@ impl InetSocket {
         self.ns.with(|s| {
             if let Some(h) = st.handle {
                 tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
+                tune.note_user_timeout(&mut s.user_to, h);
             }
             if let Some(q) = s.listen_q.get_mut(&ino) {
                 q.tune = tune;
@@ -987,6 +1005,7 @@ impl InetSocket {
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
                     if t.state() == tcp::State::Listen {
                         tune.tcp(t);
+                        tune.note_user_timeout(&mut s.user_to, h);
                     }
                 }
             }
@@ -1964,7 +1983,9 @@ impl SocketOps for InetSocket {
                         tcp::ConnectError::Unaddressable => ENETUNREACH,
                         _ => EINVAL,
                     })?;
-                Ok(s.sockets.add(t))
+                let h = s.sockets.add(t);
+                tune.note_user_timeout(&mut s.user_to, h);
+                Ok(h)
             })?;
             st.handle = Some(h);
             st.remote = Some(remote);
@@ -2031,6 +2052,7 @@ impl SocketOps for InetSocket {
                 let mut t = Self::new_tcp(tune);
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = s.sockets.add(t);
+                tune.note_user_timeout(&mut s.user_to, h);
                 s.listen_q.insert(
                     ino,
                     super::ListenQ {
@@ -2111,8 +2133,10 @@ impl SocketOps for InetSocket {
             st.linger = linger;
             // Its connection was tuned as a spare: match it to these.
             let tune = Tune::for_tcp(&st, self.v6);
-            self.ns
-                .with(|s| tune.tcp(s.sockets.get_mut::<tcp::Socket>(h)));
+            self.ns.with(|s| {
+                tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
+                tune.note_user_timeout(&mut s.user_to, h);
+            });
         }
         let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
         Ok((c, addr))
@@ -2254,7 +2278,7 @@ impl SocketOps for InetSocket {
                     (0, IP_TTL | IP_TOS)
                         | (IPPROTO_IPV6, IPV6_UNICAST_HOPS | IPV6_TCLASS)
                         | (SOL_SOCKET, SO_KEEPALIVE)
-                        | (IPPROTO_TCP, TCP_KEEPIDLE)
+                        | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_USER_TIMEOUT)
                 ) {
                     self.retune(&st);
                 }

@@ -68,6 +68,9 @@ pub struct Stack {
     /// UDP and TCP sockets with data queued: when it began arriving
     /// (CLOCK_REALTIME ns), for receive timestamps.
     pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
+    /// TCP_USER_TIMEOUT (ms) of the TCP sockets that set one, set whenever
+    /// a socket is added or retuned (see tcp_timeouts).
+    pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
@@ -219,6 +222,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
         arrival: alloc::collections::BTreeMap::new(),
+        user_to: alloc::collections::BTreeMap::new(),
     }
 }
 
@@ -692,6 +696,7 @@ impl Stack {
     pub fn refill(&mut self) {
         use smoltcp::socket::tcp;
         let socks = &mut self.sockets;
+        let user_to = &mut self.user_to;
         for q in self.listen_q.values_mut() {
             let idle = |s: &SocketSet<'static>, h: SocketHandle| {
                 s.get::<tcp::Socket>(h).state() == tcp::State::Listen
@@ -723,7 +728,9 @@ impl Stack {
                 if t.listen(q.ep).is_err() {
                     break;
                 }
-                q.handles.push(socks.add(t));
+                let h = socks.add(t);
+                q.tune.note_user_timeout(user_to, h);
+                q.handles.push(h);
             }
         }
     }
@@ -733,14 +740,32 @@ impl Stack {
     /// connection attempt gives up after the SYN retries (tcp_syn_retries,
     /// ~127 s) and unacknowledged data or FIN after the retransmissions
     /// (tcp_retries2, ~15 min); an idle connection never times out.
+    ///
+    /// TCP_USER_TIMEOUT replaces the retries' limits: while a connection
+    /// attempt, data or a FIN waits for the peer, it gives up after that
+    /// long without hearing from it (tcp_write_timeout's user timeout).
     fn tcp_timeouts(&mut self) {
         use smoltcp::socket::tcp::State;
         use smoltcp::time::Duration;
-        for (_, s) in self.sockets.iter_mut() {
+        let live: alloc::collections::BTreeSet<SocketHandle> =
+            self.sockets.iter().map(|(h, _)| h).collect();
+        self.user_to.retain(|h, _| live.contains(h));
+        for (h, s) in self.sockets.iter_mut() {
             let smoltcp::socket::Socket::Tcp(t) = s else {
                 continue;
             };
+            let waits = matches!(
+                t.state(),
+                State::SynSent
+                    | State::SynReceived
+                    | State::FinWait1
+                    | State::Closing
+                    | State::LastAck
+            ) || (t.state() == State::Established || t.state() == State::CloseWait)
+                && t.send_queue() > 0;
+            let user = self.user_to.get(&h).copied().filter(|_| waits);
             let want = match t.state() {
+                _ if user.is_some() => user.map(Duration::from_millis),
                 State::SynSent | State::SynReceived => Some(Duration::from_secs(127)),
                 State::FinWait1 | State::Closing | State::LastAck => Some(Duration::from_secs(925)),
                 _ if t.send_queue() > 0 => Some(Duration::from_secs(925)),
