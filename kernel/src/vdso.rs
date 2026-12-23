@@ -21,7 +21,7 @@ core::arch::global_asm!(
     ".p2align 4",
     "lynux_vdso_start:",
     // ns of clock kind edi (0 realtime, 1 monotonic, 2 boottime, 3
-    // monotonic raw) in rax, at least 0. Clobbers rcx, rdx, r8, r9, r10.
+    // monotonic raw, 4 TAI) in rax, at least 0. Clobbers rcx, rdx, r8, r9, r10.
     // The raw clock runs at the calibrated rate from boot; the others at
     // the adjusted rate from its base (signed: another CPU's TSC may be
     // just behind the base).
@@ -48,10 +48,17 @@ core::arch::global_asm!(
     "shrd rax, rdx, 32",
     "11:",
     "mov r10, qword ptr [r8 + {rt}]",
+    "cmp edi, 4",
+    "jne 13f",
+    "add r10, qword ptr [r8 + {tai}]",
+    "13:",
     "cmp r9d, dword ptr [r8]",
     "jne 2b",
     "test edi, edi",
-    "jnz 4f",
+    "jz 14f",
+    "cmp edi, 4",
+    "jne 4f",
+    "14:",
     "add rax, r10",
     "jmp 5f",
     "4:",
@@ -94,6 +101,10 @@ core::arch::global_asm!(
     "jne 2f",
     "mov edi, 2",
     "2:",
+    "cmp ecx, 11",
+    "jne 15f",
+    "mov edi, 4",
+    "15:",
     "call lynux_vdso_ns",
     "xor edx, edx",
     "mov ecx, 1000000000",
@@ -193,6 +204,7 @@ core::arch::global_asm!(
     tbase = const crate::arch::time::VVAR_TSC_BASE,
     nbase = const crate::arch::time::VVAR_NS_BASE,
     madj = const crate::arch::time::VVAR_MULT_ADJ,
+    tai = const crate::arch::time::VVAR_TAI,
     rt = const crate::arch::time::VVAR_RT_BASE,
     tz = const crate::arch::time::VVAR_TZ,
 );

@@ -155,6 +155,8 @@ pub const VVAR_TZ: usize = 32;
 pub const VVAR_TSC_BASE: usize = 40;
 pub const VVAR_NS_BASE: usize = 48;
 pub const VVAR_MULT_ADJ: usize = 56;
+/// CLOCK_TAI - CLOCK_REALTIME, ns.
+pub const VVAR_TAI: usize = 64;
 
 /// settimeofday's timezone, for the vDSO's gettimeofday.
 pub fn vvar_set_tz(tz: [i32; 2]) {
@@ -192,6 +194,7 @@ fn vvar_publish() {
     vvar_w64(page, VVAR_TSC_BASE, TSC_BASE.load(Ordering::Relaxed));
     vvar_w64(page, VVAR_NS_BASE, NS_BASE.load(Ordering::Relaxed));
     vvar_w64(page, VVAR_MULT_ADJ, MULT_ADJ.load(Ordering::Relaxed));
+    vvar_w64(page, VVAR_TAI, TAI_NS.load(Ordering::Relaxed) as u64);
     seq.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -202,6 +205,19 @@ pub fn set_realtime(ns: u64) -> i64 {
     RT_OFFSET.fetch_add(d, Ordering::Relaxed);
     vvar_publish();
     d
+}
+
+/// CLOCK_TAI - CLOCK_REALTIME, ns (adjtimex's TAI offset).
+static TAI_NS: AtomicI64 = AtomicI64::new(0);
+
+pub fn tai_ns() -> i64 {
+    TAI_NS.load(Ordering::Relaxed)
+}
+
+/// Set the TAI offset (seconds) and publish it.
+pub fn set_tai(secs: i32) {
+    TAI_NS.store(secs as i64 * 1_000_000_000, Ordering::Relaxed);
+    vvar_publish();
 }
 
 /// A leap second: the wall clock moves by `secs`.
