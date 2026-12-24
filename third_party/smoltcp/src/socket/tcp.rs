@@ -194,6 +194,16 @@ impl RttEstimator {
         Duration::from_millis(self.rto as _)
     }
 
+    /// Lynux: the wait before the first zero window probe, Linux's RTO:
+    /// the variance term at least 200 ms (TCP_RTO_MIN), not the whole 1 s.
+    fn probe_delay(&self) -> Duration {
+        if !self.have_measurement {
+            return self.retransmission_timeout();
+        }
+        let rto = self.srtt + (self.rttvar * RTTE_K).max(200);
+        Duration::from_millis(rto.min(RTTE_MAX_RTO) as _)
+    }
+
     #[cfg(feature = "socket-tcp-cubic")]
     fn smoothed_rtt(&self) -> u32 {
         if self.have_measurement { self.srtt } else { 0 }
@@ -517,6 +527,11 @@ pub struct Socket<'a> {
     remote_mss: usize,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
+    /// Lynux: with the send window zero, `timeout` gives way to this one,
+    /// counted from the first window probe, answered or not.
+    probe_timeout: Option<Duration>,
+    /// When the first probe of the current zero window was sent.
+    probe_start: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
     local_rx_last_seq: Option<TcpSeqNumber>,
     /// The ACK number of the last packet received.
@@ -615,6 +630,8 @@ impl<'a> Socket<'a> {
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
             remote_last_ts: None,
+            probe_timeout: None,
+            probe_start: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
@@ -787,6 +804,12 @@ impl<'a> Socket<'a> {
         let last_win_adjusted = last_ack + last_win - next_ack;
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
+    }
+
+    /// Lynux: give up `duration` after the first zero window probe, even
+    /// if the peer answers them (None: by the timeout, as other states).
+    pub fn set_probe_timeout(&mut self, duration: Option<Duration>) {
+        self.probe_timeout = duration
     }
 
     /// Set the timeout duration.
@@ -1274,12 +1297,13 @@ impl<'a> Socket<'a> {
             // if remote win is zero and we go from having no data to some data pending to
             // send, start the zero window probe timer.
             if self.remote_win_len == 0 && self.timer.is_idle() {
-                let delay = self.rtte.retransmission_timeout();
+                let delay = self.rtte.probe_delay();
                 tcp_trace!("starting zero-window-probe timer for t+{}", delay);
 
                 // We don't have access to the current time here, so use Instant::ZERO instead.
                 // this will cause the first ZWP to be sent immediately, but that's okay.
                 self.timer.set_for_zero_window_probe(Instant::ZERO, delay);
+                self.probe_start = None;
             }
 
             #[cfg(any(test, feature = "verbose"))]
@@ -2212,9 +2236,10 @@ impl<'a> Socket<'a> {
             && !self.tx_buffer.is_empty()
             && (self.timer.is_idle() || ack_len > 0)
         {
-            let delay = self.rtte.retransmission_timeout();
+            let delay = self.rtte.probe_delay();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
             self.timer.set_for_zero_window_probe(cx.now(), delay);
+            self.probe_start = None;
         }
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
@@ -2307,11 +2332,17 @@ impl<'a> Socket<'a> {
         }
     }
 
-    fn timed_out(&self, timestamp: Instant) -> bool {
-        match (self.remote_last_ts, self.timeout) {
-            (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
-            (_, _) => false,
+    /// When the connection is given up unless the peer is heard from (or,
+    /// with probe_timeout, opens its window) before.
+    fn timeout_at(&self) -> Option<Instant> {
+        match self.probe_timeout {
+            Some(t) if self.timer.is_zero_window_probe() => self.probe_start.map(|s| s + t),
+            _ => Some(self.remote_last_ts? + self.timeout?),
         }
+    }
+
+    fn timed_out(&self, timestamp: Instant) -> bool {
+        self.timeout_at().is_some_and(|t| timestamp >= t)
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
@@ -2825,6 +2856,7 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
+            self.probe_start.get_or_insert(cx.now());
             return Ok(());
         }
 
@@ -2900,13 +2932,8 @@ impl<'a> Socket<'a> {
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
-                // If we're transmitting or retransmitting data, we need to poll at the moment
-                // when the timeout would expire.
-                (Some(remote_last_ts), Some(timeout)) => PollAt::Time(remote_last_ts + timeout),
-                // Otherwise we have no timeout.
-                (_, _) => PollAt::Ingress,
-            };
+            // Poll at the moment when the timeout would expire, if any.
+            let timeout_poll_at = self.timeout_at().map_or(PollAt::Ingress, PollAt::Time);
 
             // We wait for the earliest of our timers to fire.
             *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]

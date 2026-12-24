@@ -50,9 +50,13 @@ setsockopt accepted and forgot them.
   for the peer (a zero window included), the connection is given up after
   that long without hearing from it: ETIMEDOUT, the peer reset (test
   `tcpusertimeout`, output as Linux 7.0's).
-- [ ] TCP_USER_TIMEOUT counts from the peer's last packet (smoltcp), not
-  from the oldest unacknowledged data or first window probe: a peer that
-  keeps sending without acknowledging ours lasts longer.
+- [x] TCP_USER_TIMEOUT with a zero window counts from the first probe,
+  whether or not the peer answers them.
+- [ ] TCP_USER_TIMEOUT otherwise counts from the peer's last packet
+  (smoltcp), not from the oldest unacknowledged data: a peer that keeps
+  sending without acknowledging ours lasts longer.
+- [ ] Lost segments are retransmitted after at least 1 s (smoltcp's
+  minimum), Linux's 200 ms; window probes do use Linux's.
 - [ ] Still kept, not acted on: KEEPCNT.
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).

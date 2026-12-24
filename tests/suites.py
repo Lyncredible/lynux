@@ -3085,6 +3085,7 @@ def register(test):
         'set 1234',
         'zero window, 500ms: poll 1 revents 19 after 0.3-1s, SO_ERROR 110, write -1 errno 32, peer read data 1 then -1 errno 104',
         'zero window, 2000ms: poll 1 revents 19 after 1-3s, SO_ERROR 110, write -1 errno 32, peer read data 1 then -1 errno 104',
+        'zero window, 3500ms: poll 1 revents 19 after 3-8s, SO_ERROR 110, write -1 errno 32, peer read data 1 then -1 errno 104',
         'zero window, 500ms set later: poll 1 revents 19 after 0.3-1s, SO_ERROR 110, write -1 errno 32, peer read data 1 then -1 errno 104',
         'zero window, none: poll 0 revents 0 after 3-8s, SO_ERROR 0',
         'TEST PASS tcpusertimeout',

@@ -743,10 +743,11 @@ impl Stack {
     ///
     /// TCP_USER_TIMEOUT replaces the retries' limits: while a connection
     /// attempt, data or a FIN waits for the peer, it gives up after that
-    /// long without hearing from it (tcp_write_timeout's user timeout).
+    /// long without hearing from it (tcp_write_timeout's user timeout), or
+    /// after the first probe of a zero window (tcp_probe_timer's).
     /// smoltcp counts from the peer's last packet, Linux from the oldest
-    /// unacknowledged data or the first window probe: a peer that keeps
-    /// sending without acknowledging ours lasts longer here.
+    /// unacknowledged data: a peer that keeps sending without
+    /// acknowledging ours lasts longer here.
     fn tcp_timeouts(&mut self) {
         use smoltcp::socket::tcp::State;
         use smoltcp::time::Duration;
@@ -777,6 +778,7 @@ impl Stack {
             if t.timeout() != want {
                 t.set_timeout(want);
             }
+            t.set_probe_timeout(user.map(Duration::from_millis));
         }
     }
 
