@@ -250,7 +250,10 @@ const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 /// Parse cmsgs: SCM_RIGHTS fds become open files in flight.
 /// `unix`: other levels are skipped (no protocol control messages);
 /// elsewhere they go to the socket in `extra`, which judges them.
-fn read_control(h: &MsgHdr, unix: bool) -> KResult<Ancillary> {
+/// `inet`: as Linux's ip_cmsg_send / ip6_datagram_send_ctl, SCM_RIGHTS
+/// and SCM_CREDENTIALS are ignored, and the other SOL_SOCKET ones go to
+/// the socket too (__sock_cmsg_send).
+fn read_control(h: &MsgHdr, unix: bool, inet: bool) -> KResult<Ancillary> {
     let mut anc = Ancillary::default();
     if h.control == 0 || h.controllen == 0 {
         return Ok(anc);
@@ -265,7 +268,12 @@ fn read_control(h: &MsgHdr, unix: bool) -> KResult<Ancillary> {
         if clen < 16 || off + clen > len {
             return Err(EINVAL);
         }
-        if level == SOL_SOCKET && ty == SCM_RIGHTS {
+        if inet && level == SOL_SOCKET {
+            if ty != SCM_RIGHTS && ty != SCM_CREDENTIALS {
+                anc.extra
+                    .push((level, ty, c[off + 16..off + clen].to_vec()));
+            }
+        } else if level == SOL_SOCKET && ty == SCM_RIGHTS {
             for k in (off + 16..off + clen).step_by(4) {
                 if k + 4 > off + clen {
                     break;
@@ -425,8 +433,9 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
         None
     };
     // AF_UNIX (SO_DOMAIN): as Linux's __scm_send, other levels are skipped.
-    let unix = ops(f).getsockopt(SOL_SOCKET, 39).ok() == Some(1i32.to_le_bytes().to_vec());
-    let anc = read_control(&h, unix)?;
+    let dom = ops(f).getsockopt(SOL_SOCKET, 39).ok();
+    let is = |d: i32| dom.as_deref() == Some(&d.to_le_bytes()[..]);
+    let anc = read_control(&h, is(1), is(2) || is(10))?;
     send_anc(f, &data, flags, to, anc)
 }
 
