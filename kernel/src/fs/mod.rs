@@ -471,16 +471,26 @@ pub fn kdev(dev: u64) -> u64 {
 /// split and forked ones, hold it).
 pub struct MappedPages {
     pages: Vec<u64>,
+    /// The file page the first of `pages` is at.
+    first: u64,
     st: Stat,
 }
 
 impl MappedPages {
     pub fn new(pages: &[u64], st: Stat) -> Arc<MappedPages> {
+        Self::at(pages, st, 0)
+    }
+    /// The `i`th frame.
+    pub fn page(&self, i: usize) -> u64 {
+        self.pages[i]
+    }
+    pub fn at(pages: &[u64], st: Stat, first: u64) -> Arc<MappedPages> {
         for &p in pages {
             crate::mm::frame::incref(p);
         }
         Arc::new(MappedPages {
             pages: pages.to_vec(),
+            first,
             st,
         })
     }
@@ -502,7 +512,8 @@ impl Node for MappedPages {
         Ok(self)
     }
     fn get_page(&self, idx: u64) -> KResult<u64> {
-        self.pages.get(idx as usize).copied().ok_or(EINVAL)
+        let i = idx.checked_sub(self.first).ok_or(EINVAL)?;
+        self.pages.get(i as usize).copied().ok_or(EINVAL)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self

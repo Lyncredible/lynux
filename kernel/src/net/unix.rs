@@ -393,6 +393,13 @@ impl Drop for UnixSocket {
 }
 
 impl SocketOps for UnixSocket {
+    fn inq(&self) -> Option<usize> {
+        if self.ty != STREAM {
+            return None;
+        }
+        let q = self.rx.st.lock();
+        Some(q.msgs.iter().map(|m| m.data.len() - m.off).sum())
+    }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
