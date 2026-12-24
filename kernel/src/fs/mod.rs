@@ -1,5 +1,6 @@
 //! Virtual filesystem layer.
 pub mod acl;
+pub mod attr;
 pub mod binfmt_misc;
 pub mod cpio;
 pub mod ext2;
@@ -420,6 +421,18 @@ pub trait Node: Send + Sync {
     /// (Linux's test_perm; no DAC override).
     fn sysctl_perm(&self) -> bool {
         false
+    }
+    /// The inode flags (FS_*_FL) in effect: immutable, append-only, ...
+    fn inode_flags(&self) -> u32 {
+        0
+    }
+    /// Whether the flags can be read and set (Linux i_op->fileattr_get).
+    fn has_fileattr(&self) -> bool {
+        false
+    }
+    /// Set the flags; EOPNOTSUPP for ones the filesystem doesn't keep.
+    fn set_inode_flags(&self, _flags: u32) -> KResult<()> {
+        Err(EOPNOTSUPP)
     }
     /// POSIX ACLs (system.posix_acl_*) are supported and enforced.
     fn posix_acl(&self) -> bool {

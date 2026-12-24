@@ -56,6 +56,8 @@ pub struct TmpNode {
     /// Pipe backing a FIFO node, created on first open.
     pub fifo: SpinLock<Option<Arc<dyn Node>>>,
     xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
+    /// Inode flags (FS_*_FL).
+    iflags: core::sync::atomic::AtomicU32,
     /// An O_TMPFILE file that linkat may still give a name (I_LINKABLE).
     linkable: core::sync::atomic::AtomicBool,
     /// File seals (F_SEAL_*): F_SEAL_SEAL unless a memfd allows sealing.
@@ -141,6 +143,7 @@ impl TmpNode {
             linkable: core::sync::atomic::AtomicBool::new(false),
             seals: core::sync::atomic::AtomicU32::new(F_SEAL_SEAL),
             xattrs: SpinLock::new(BTreeMap::new()),
+            iflags: core::sync::atomic::AtomicU32::new(0),
             store: SpinLock::new(None),
             show: SpinLock::new(None),
         });
@@ -527,6 +530,13 @@ pub fn unseal(dev: u64) -> Option<StatFs> {
 }
 
 impl TmpNode {
+    /// SHMEM_FL_INHERITED.
+    fn inherit_flags(&self, n: &TmpNode) {
+        use crate::fs::attr::{NOATIME_FL, NODUMP_FL};
+        let f = self.iflags.load(Ordering::Relaxed) & (NODUMP_FL | NOATIME_FL);
+        n.iflags.store(f, Ordering::Relaxed);
+    }
+
     fn sealed(&self) -> bool {
         SEALED.lock().contains_key(&self.dev)
     }
@@ -871,6 +881,7 @@ impl Node for TmpNode {
             }
             charge_inode(self.dev)?;
             let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone(), self.sysfs);
+            self.inherit_flags(&n);
             entries.insert(name.to_string(), n.clone());
             order.insert(name.to_string(), link_seq());
             n
@@ -888,6 +899,7 @@ impl Node for TmpNode {
         let n = TmpNode::new(self.dev, Kind::File, mode, 0, Weak::new(), self.sysfs);
         n.meta.lock().nlink = 0;
         n.linkable.store(linkable, Ordering::Relaxed);
+        self.inherit_flags(&n);
         Ok(n)
     }
 
@@ -1076,6 +1088,23 @@ impl Node for TmpNode {
             .collect())
     }
 
+    fn inode_flags(&self) -> u32 {
+        self.iflags.load(Ordering::Relaxed)
+    }
+    fn has_fileattr(&self) -> bool {
+        matches!(self.kind(), Kind::File | Kind::Dir)
+            && !self.sysfs
+            && ramfs_mode(self.dev).is_none()
+    }
+    fn set_inode_flags(&self, flags: u32) -> KResult<()> {
+        use crate::fs::attr::{APPEND_FL, IMMUTABLE_FL, NOATIME_FL, NODUMP_FL};
+        if flags & !(IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        self.iflags.store(flags, Ordering::Relaxed);
+        self.meta.lock().ctime = Timespec::now();
+        Ok(())
+    }
     fn set_mode(&self, mode: u32) -> KResult<()> {
         self.check_exec_seal(mode)?;
         let mut m = self.meta.lock();

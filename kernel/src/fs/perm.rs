@@ -134,6 +134,10 @@ fn overridden(kind: Kind, mode: u32, mask: u32, caps: u64) -> bool {
 
 /// `mask` (MAY_*) access to `n` as `uid`/`gid` with capabilities `caps`.
 pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResult<()> {
+    // Before any capability (inode_permission).
+    if mask & MAY_WRITE != 0 && super::attr::immutable(n) {
+        return Err(EPERM);
+    }
     if n.sysctl_perm() {
         let m = n.stat().mode;
         let bits = if uid == 0 {
@@ -198,6 +202,8 @@ pub fn owner(n: &dyn Node) -> KResult<()> {
 /// a sticky directory only the file's or directory's owner may (EPERM).
 pub fn may_delete(dir: &dyn Node, victim: &dyn Node) -> KResult<()> {
     check(dir, MAY_WRITE | MAY_EXEC)?;
+    super::attr::deny_append(dir)?;
+    super::attr::deny_change(victim)?;
     let u = fs_ids().0;
     let d = dir.stat();
     let v = victim.stat();
