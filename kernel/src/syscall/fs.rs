@@ -1900,6 +1900,9 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             None => f.node.ioctl(cmd, arg),
         },
         _ => {
+            if let Some(r) = crate::net::socket::ioctl(&f, cmd, arg) {
+                return r;
+            }
             // Landlock: device ioctls need IOCTL_DEV when the file was opened
             // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ, the
             // filesystem UUID and sysfs path and the
