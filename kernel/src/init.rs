@@ -67,6 +67,11 @@ pub fn sync_block_nodes() {
     }
 }
 
+/// The device directory made at boot (what devtmpfs mounts show).
+pub fn dev_dir() -> Option<Arc<dyn Node>> {
+    DEV.lock().clone()
+}
+
 pub fn setup_dev() {
     let root = path::root();
     let disk_root = path::root_info().is_some();

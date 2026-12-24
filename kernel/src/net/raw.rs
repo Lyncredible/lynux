@@ -8,7 +8,8 @@ use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::icmp::{checksum, parse_ip};
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
+    next_len, wait,
 };
 use crate::errno::*;
 use crate::fs::*;
@@ -402,6 +403,14 @@ impl Drop for RawSocket {
 }
 
 impl SocketOps for RawSocket {
+    /// raw_ioctl. Sends go straight to the stack, so none are queued.
+    fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
+        match cmd {
+            SIOCINQ => Ok(next_len(self)),
+            SIOCOUTQ => Ok(0),
+            _ => Err(ENOTTY),
+        }
+    }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
@@ -513,6 +522,9 @@ impl SocketOps for RawSocket {
                 None => None,
             }
         })?;
+        if !peek {
+            self.timeouts.received(crate::arch::time::realtime_ns());
+        }
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         let mf = if pkt.len() > buf.len() { MSG_TRUNC } else { 0 };

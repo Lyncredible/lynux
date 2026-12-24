@@ -186,6 +186,15 @@ pub trait SocketOps: Send + Sync {
     fn rx_stamp(&self) -> Option<u64> {
         None
     }
+    /// SIOCINQ, SIOCOUTQ, SIOCOUTQNSD and SIOCATMARK.
+    fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
+        let _ = cmd;
+        Err(ENOTTY)
+    }
+    /// Whether SIOCGSTAMP works (inet and packet sockets).
+    fn stamps(&self) -> bool {
+        true
+    }
     fn sendmsg(
         &self,
         buf: &[u8],
@@ -234,6 +243,43 @@ pub trait SocketOps: Send + Sync {
     fn filter(&self) -> Option<&super::filter::SockFilter> {
         None
     }
+}
+
+pub const SIOCINQ: u32 = 0x541b; // FIONREAD
+pub const SIOCOUTQ: u32 = 0x5411; // TIOCOUTQ
+pub const SIOCOUTQNSD: u32 = 0x894b;
+pub const SIOCATMARK: u32 = 0x8905;
+
+/// The ioctls every socket has (sock_ioctl): its queues, owner and last
+/// packet's time. None: not one of them.
+pub fn ioctl(f: &crate::fd::File, cmd: u32, arg: u64) -> Option<KResult<u64>> {
+    use crate::fasync::{OwnerType, getown, setown};
+    use crate::uaccess;
+    let s = f.node.as_socket()?;
+    Some(match cmd {
+        SIOCINQ | SIOCOUTQ | SIOCOUTQNSD | SIOCATMARK => s
+            .queue_ioctl(cmd)
+            .and_then(|n| uaccess::write(arg, n.min(i32::MAX as usize) as i32))
+            .map(|_| 0),
+        // FIOSETOWN, SIOCSPGRP
+        0x8901 | 0x8902 => uaccess::read::<i32>(arg).and_then(|who| match who {
+            i32::MIN => Err(EINVAL),
+            w if w < 0 => setown(f, OwnerType::Pgrp, -w).map(|_| 0),
+            w => setown(f, OwnerType::Pid, w).map(|_| 0),
+        }),
+        // FIOGETOWN, SIOCGPGRP
+        0x8903 | 0x8904 => uaccess::write(arg, getown(f) as i32).map(|_| 0),
+        // SIOCGSTAMP and SIOCGSTAMPNS, old and new
+        0x8906 | 0x8010_8906 if s.stamps() => s.timeouts().gstamp(false, arg),
+        0x8907 | 0x8010_8907 if s.stamps() => s.timeouts().gstamp(true, arg),
+        _ => return None,
+    })
+}
+
+/// The next datagram's length, for SIOCINQ.
+pub fn next_len(s: &dyn SocketOps) -> usize {
+    s.recvfrom(&mut [], MSG_PEEK | MSG_TRUNC, true)
+        .map_or(0, |r| r.0)
 }
 
 pub(super) fn wait<T>(
@@ -2055,10 +2101,48 @@ impl InetSocket {
                 }
             })
         })
+        .inspect(|_| {
+            if flags & MSG_PEEK == 0 {
+                self.timeouts.received(self.rx_stamp().unwrap_or(1));
+            }
+        })
     }
 }
 
 impl SocketOps for InetSocket {
+    /// tcp_ioctl and udp_ioctl.
+    fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
+        let (h, listening) = {
+            let st = self.st.lock();
+            (st.handle, st.listening)
+        };
+        if !self.stream {
+            return match (cmd, h) {
+                (SIOCINQ | SIOCOUTQ, None) => Ok(0),
+                (SIOCINQ, _) => Ok(next_len(self)),
+                (SIOCOUTQ, Some(h)) => Ok(self
+                    .ns
+                    .with(|s| s.sockets.get::<udp::Socket>(h).send_queue())),
+                _ => Err(ENOTTY),
+            };
+        }
+        // No out-of-band mark is kept.
+        if cmd == SIOCATMARK {
+            return Ok(0);
+        }
+        if listening {
+            return Err(EINVAL);
+        }
+        let Some(h) = h else { return Ok(0) };
+        Ok(self.ns.with(|s| {
+            let t = s.sockets.get::<tcp::Socket>(h);
+            match cmd {
+                SIOCINQ => t.recv_queue(),
+                SIOCOUTQ => t.send_queue(),
+                _ => t.unsent_queue(),
+            }
+        }))
+    }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
