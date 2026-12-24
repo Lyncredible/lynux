@@ -41,8 +41,14 @@ machine, time or pids are left out).
   Vulnerable); gds and mds as in a guest or on bare metal; old_microcode
   Unknown on bare metal (test `cpuvulns`; equal to Linux's
   mitigations=off files on the reference host but for l1tf, spectre_v1).
-- [ ] filesystems: Linux also has ramfs, bpf, debugfs, tracefs, configfs,
-  hugetlbfs, securityfs, fuse, pstore, efivarfs, vfat, squashfs and more.
+- [x] filesystems in Linux 7.0's registration order, with sockfs and
+  pipefs (internal: mounting them is EINVAL) and devtmpfs (mounts the
+  device directory made at boot, Linux's single instance) (test
+  `fstypes`, as Linux 7.0's for the types Lynux has).
+- [ ] filesystems: Linux also has cgroup (v1), configfs, debugfs,
+  tracefs, securityfs, bpf, hugetlbfs, squashfs, vfat, ecryptfs, fuse,
+  fuseblk, fusectl, efivarfs and pstore. devtmpfs mounts show no size,
+  nr_inodes or mode options.
 - [x] interrupts (per-CPU counts of the legacy lines, local timer,
   spurious, rescheduling and TLB interrupts; Linux's other rows read 0),
   softirqs (TIMER follows the local timer), pressure/{cpu,memory,io}.
