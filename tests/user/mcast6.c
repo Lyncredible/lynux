@@ -171,6 +171,7 @@ int main(void) {
         r = join(big, IPV6_JOIN_GROUP, g, 1);
     }
     printf("joins until error: %d %s\n", n, r ? strerrorname_np(errno) : "");
+    show("at the limit, bad ifindex", join(big, IPV6_JOIN_GROUP, "ff02::2:1", 99));
     close(big);
     printf("TEST PASS mcast6\n");
     return 0;

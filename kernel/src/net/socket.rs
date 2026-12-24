@@ -1606,16 +1606,23 @@ impl InetSocket {
             return Err(EINVAL);
         }
         let mut m = self.mc.st.lock();
+        // Linux's list is newest first: a leave with ifindex 0 drops the
+        // newest matching join.
         let pos = m
             .groups6
             .iter()
-            .position(|&(g, d)| g == group && (ifindex == 0 || d == ifindex));
+            .rposition(|&(g, d)| g == group && (ifindex == 0 || d == ifindex));
         if !join {
             m.groups6.remove(pos.ok_or(EADDRNOTAVAIL)?);
             return Ok(());
         }
         if pos.is_some() {
             return Err(EADDRINUSE);
+        }
+        // sock_kmalloc of 56 bytes each within optmem_max (131072), before
+        // the interface lookup.
+        if m.groups6.len() >= 2340 {
+            return Err(ENOMEM);
         }
         // ip6_mc_find_dev: the interface, or by route (an up interface
         // other than lo: the ff00::/8 route).
@@ -1631,10 +1638,6 @@ impl InetSocket {
             }
         }
         .ok_or(ENODEV)?;
-        // sock_kmalloc of 56 bytes each within optmem_max (131072).
-        if m.groups6.len() >= 2340 {
-            return Err(ENOMEM);
-        }
         // Not holding this socket's state while joining6 looks at the
         // others'; a concurrent join of the same group is caught after.
         drop(m);
