@@ -51,6 +51,8 @@ pub struct Epoll {
     /// Round-robin scan start (index into `items`).
     cursor: AtomicUsize,
     ino: u64,
+    /// EPIOCSPARAMS: kept, but there is no busy polling.
+    params: SpinLock<[u8; 8]>,
 }
 
 impl Epoll {
@@ -78,6 +80,7 @@ impl Epoll {
     pub fn new() -> Arc<Epoll> {
         Arc::new(Epoll {
             items: SpinLock::new(Vec::new()),
+            params: SpinLock::new([0; 8]),
             cursor: AtomicUsize::new(0),
             ino: procfs_ino(),
         })
@@ -326,6 +329,31 @@ impl Node for Epoll {
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
+    }
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        const EPIOCSPARAMS: u32 = 0x4008_8a01;
+        const EPIOCGPARAMS: u32 = 0x8008_8a02;
+        match cmd {
+            EPIOCSPARAMS => {
+                // busy_poll_usecs, busy_poll_budget, prefer_busy_poll, pad.
+                let p: [u8; 8] = crate::uaccess::read(arg)?;
+                let budget = u16::from_le_bytes([p[4], p[5]]);
+                if p[7] != 0 || p[3] & 0x80 != 0 || p[6] > 1 {
+                    return Err(EINVAL);
+                }
+                // NAPI_POLL_WEIGHT.
+                if budget > 64 && !crate::task::cred::capable(crate::task::cred::CAP_NET_ADMIN) {
+                    return Err(EPERM);
+                }
+                *self.params.lock() = p;
+            }
+            EPIOCGPARAMS => {
+                let p = *self.params.lock();
+                crate::uaccess::write(arg, p)?;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(0)
     }
     fn is_stream(&self) -> bool {
         true

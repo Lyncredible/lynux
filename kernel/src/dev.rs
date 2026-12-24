@@ -48,9 +48,60 @@ impl Node for Simple {
             Ok(buf.len())
         }
     }
+    fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+        match self.rdev {
+            0x108 | 0x109 => random_ioctl(cmd, arg),
+            _ => Err(ENOTTY),
+        }
+    }
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
+}
+
+/// Linux random_ioctl. The pool is always full, and added entropy unused.
+fn random_ioctl(cmd: u32, arg: u64) -> KResult<u64> {
+    use crate::uaccess;
+    const RNDGETENTCNT: u32 = 0x8004_5200;
+    const RNDADDTOENTCNT: u32 = 0x4004_5201;
+    const RNDADDENTROPY: u32 = 0x4008_5203;
+    const RNDZAPENTCNT: u32 = 0x5204;
+    const RNDCLEARPOOL: u32 = 0x5206;
+    const RNDRESEEDCRNG: u32 = 0x5207;
+    let admin = || {
+        if crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN) {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    };
+    match cmd {
+        RNDGETENTCNT => uaccess::write::<i32>(arg, 256)?,
+        RNDADDTOENTCNT => {
+            admin()?;
+            if uaccess::read::<i32>(arg)? < 0 {
+                return Err(EINVAL);
+            }
+        }
+        RNDADDENTROPY => {
+            admin()?;
+            if uaccess::read::<i32>(arg)? < 0 {
+                return Err(EINVAL);
+            }
+            let len: i32 = uaccess::read(arg + 4)?;
+            if len < 0 {
+                return Err(EFAULT);
+            }
+            let mut b = [0u8; 256];
+            for off in (0..len as usize).step_by(b.len()) {
+                let n = b.len().min(len as usize - off);
+                uaccess::read_bytes(arg + 8 + off as u64, &mut b[..n])?;
+            }
+        }
+        RNDZAPENTCNT | RNDCLEARPOOL | RNDRESEEDCRNG => admin()?,
+        _ => return Err(EINVAL),
+    }
+    Ok(0)
 }
 
 /// Open device `rdev`; `inode` is the device file (its stat is reported, as on Linux).

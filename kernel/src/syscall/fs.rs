@@ -1864,7 +1864,7 @@ pub fn sys_flock(fd: i32, op: i32) -> KResult<u64> {
 }
 
 pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
-    let f = file(fd)?;
+    let f = io_file(fd)?;
     match cmd {
         0x5451 => {
             current().files().lock().entry_mut(fd)?.cloexec = true;
@@ -1910,11 +1910,9 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             None => f.node.ioctl(cmd, arg),
         },
         _ => {
-            if let Some(r) = crate::net::socket::ioctl(&f, cmd, arg) {
-                return r;
-            }
             // Landlock: device ioctls need IOCTL_DEV when the file was opened
-            // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ and the
+            // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ, the
+            // filesystem UUID and sysfs path and the
             // clone/dedupe ioctls are always allowed).
             if matches!(f.node.kind(), Kind::CharDev | Kind::BlockDev)
                 && f.landlock_denied
@@ -1929,12 +1927,19 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
                         | 0xc0045878
                         | 0xc020660b
                         | 0x2
+                        | 0x8011_1500
+                        | 0x8081_1501
                         | 0x40049409
                         | 0x4020940d
                         | 0xc0189436
                 )
             {
                 return Err(EACCES);
+            }
+            if let Some(r) = super::fileioctl::ioctl(&f, cmd, arg)
+                .or_else(|| crate::net::socket::ioctl(&f, cmd, arg))
+            {
+                return r;
             }
             f.node.ioctl(cmd, arg)
         }
