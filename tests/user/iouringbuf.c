@@ -16,6 +16,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Newer than some distros' <linux/io_uring.h>: struct io_uring_buf_reg with
+// min_left, IOU_PBUF_RING_INC and IORING_ACCEPT_DONTWAIT.
+struct buf_reg {
+    __u64 ring_addr;
+    __u32 ring_entries;
+    __u16 bgid;
+    __u16 flags;
+    __u32 min_left;
+    __u32 resv[5];
+};
+#define PBUF_INC 2
+#define ACCEPT_DONTWAIT 2
+
 struct ring {
     int fd;
     unsigned *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask, *sq_flags, *cq_flags, *cq_overflow;
@@ -264,7 +277,7 @@ static void rings(void) {
     int pp[2];
     pipe(pp);
     struct io_uring_buf_ring *br = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    struct io_uring_buf_reg q = {.ring_addr = (unsigned long)br, .ring_entries = 4, .bgid = 10};
+    struct buf_reg q = {.ring_addr = (unsigned long)br, .ring_entries = 4, .bgid = 10};
     show("pbuf nr 2", reg(IORING_REGISTER_PBUF_RING, &q, 2));
     show("pbuf null", reg(IORING_REGISTER_PBUF_RING, 0, 1));
     q.ring_entries = 3;
@@ -282,7 +295,7 @@ static void rings(void) {
     q.resv[1] = 0;
     q.min_left = 1;
     show("pbuf min_left without inc", reg(IORING_REGISTER_PBUF_RING, &q, 1));
-    show("  unregister", reg(IORING_UNREGISTER_PBUF_RING, &(struct io_uring_buf_reg){.bgid = 10}, 1));
+    show("  unregister", reg(IORING_UNREGISTER_PBUF_RING, &(struct buf_reg){.bgid = 10}, 1));
     q.min_left = 0;
     q.ring_addr += 16;
     show("pbuf unaligned", reg(IORING_REGISTER_PBUF_RING, &q, 1));
@@ -329,7 +342,7 @@ static void rings(void) {
     show("pbuf over empty group", reg(IORING_REGISTER_PBUF_RING, &q, 1));
 
     // Kernel memory, incremental.
-    struct io_uring_buf_reg k = {.ring_entries = 8, .bgid = 12, .flags = IOU_PBUF_RING_MMAP | IOU_PBUF_RING_INC};
+    struct buf_reg k = {.ring_entries = 8, .bgid = 12, .flags = IOU_PBUF_RING_MMAP | PBUF_INC};
     show("pbuf mmap", reg(IORING_REGISTER_PBUF_RING, &k, 1));
     struct io_uring_buf_ring *kb = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, r.fd,
                                         IORING_OFF_PBUF_RING | (12ull << IORING_OFF_PBUF_SHIFT));
@@ -354,8 +367,8 @@ static void rings(void) {
         status("  status", 12);
     }
     printf("pool %.10s\n", pool[0]);
-    show("unregister mmap", reg(IORING_UNREGISTER_PBUF_RING, &(struct io_uring_buf_reg){.bgid = 12}, 1));
-    show("unregister 11", reg(IORING_UNREGISTER_PBUF_RING, &(struct io_uring_buf_reg){.bgid = 11}, 1));
+    show("unregister mmap", reg(IORING_UNREGISTER_PBUF_RING, &(struct buf_reg){.bgid = 12}, 1));
+    show("unregister 11", reg(IORING_UNREGISTER_PBUF_RING, &(struct buf_reg){.bgid = 11}, 1));
     close(pp[0]);
     close(pp[1]);
 }
@@ -474,7 +487,7 @@ static void sockets(void) {
     go("accept bad ioprio", 1, 1);
     e = get(&r, IORING_OP_ACCEPT, 101);
     e->fd = l;
-    e->ioprio = IORING_ACCEPT_DONTWAIT;
+    e->ioprio = ACCEPT_DONTWAIT;
     go("accept dontwait", 1, 1);
     e = get(&r, IORING_OP_ACCEPT, 102);
     e->fd = l;
@@ -608,7 +621,7 @@ static void sends(void) {
     e->ioprio = IORING_RECV_MULTISHOT;
     sendto(v, "hi", 2, 0, (void *)&a, sizeof a);
     go("mshot header too big", 1, 1);
-    struct io_uring_buf_reg k = {.ring_entries = 8, .bgid = 32, .flags = IOU_PBUF_RING_MMAP | IOU_PBUF_RING_INC, .min_left = 1};
+    struct buf_reg k = {.ring_entries = 8, .bgid = 32, .flags = IOU_PBUF_RING_MMAP | PBUF_INC, .min_left = 1};
     k.min_left = 4;
     show("pbuf min_left", reg(IORING_REGISTER_PBUF_RING, &k, 1));
     struct io_uring_buf_ring *kb = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, r.fd,
@@ -626,7 +639,7 @@ static void sends(void) {
         status("  status", 32);
     }
     // Sends and failures with a ring.
-    struct io_uring_buf_reg q = {.ring_entries = 8, .bgid = 33, .flags = IOU_PBUF_RING_MMAP};
+    struct buf_reg q = {.ring_entries = 8, .bgid = 33, .flags = IOU_PBUF_RING_MMAP};
     show("pbuf", reg(IORING_REGISTER_PBUF_RING, &q, 1));
     struct io_uring_buf_ring *qb = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, r.fd,
                                         IORING_OFF_PBUF_RING | (33ull << IORING_OFF_PBUF_SHIFT));
