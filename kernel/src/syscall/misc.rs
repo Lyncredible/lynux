@@ -1042,9 +1042,11 @@ pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
     Ok(0)
 }
 
-/// Filesystem types in /proc/filesystems order, for sysfs(2).
-const FS_TYPES: [&str; 10] = [
-    "sysfs", "tmpfs", "proc", "cgroup2", "ramfs", "mqueue", "devpts", "ext2", "ext3", "ext4",
+/// Filesystem types in /proc/filesystems order (Linux 7.0's registration
+/// order, of those Lynux has), for sysfs(2).
+const FS_TYPES: [&str; 13] = [
+    "sysfs", "tmpfs", "proc", "cgroup2", "devtmpfs", "sockfs", "pipefs", "ramfs", "devpts", "ext3",
+    "ext2", "ext4", "mqueue",
 ];
 
 /// FS_TYPES, then binfmt_misc once mounted (Linux's module registers it

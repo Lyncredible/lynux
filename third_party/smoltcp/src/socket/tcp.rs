@@ -1411,6 +1411,12 @@ impl<'a> Socket<'a> {
         self.tx_buffer.len()
     }
 
+    /// Return the amount of octets queued in the transmit buffer and not
+    /// transmitted yet.
+    pub fn unsent_queue(&self) -> usize {
+        self.tx_buffer.len().saturating_sub(self.flight_size())
+    }
+
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no

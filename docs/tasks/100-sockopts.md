@@ -69,4 +69,11 @@ setsockopt accepted and forgot them.
   v4-mapped peer gives ENETUNREACH for all three. smoltcp used to panic
   on the mixed source. Test: `udp6mix` (Linux output, Ubuntu
   7.0.0-44-generic).
+- [x] Socket ioctls (they gave ENOTTY): FIONREAD/SIOCINQ, SIOCOUTQ (unix:
+  Linux's skb truesize), SIOCOUTQNSD, SIOCATMARK (always 0), FIOSETOWN,
+  SIOCSPGRP and their getters, SIOCGSTAMP(NS); FIOASYNC on every file
+  type (test `sockioctl`, Linux output).
+- [ ] SIOCATMARK's out-of-band mark (urgent data is not tracked); after
+  the first SIOCGSTAMP, raw and packet sockets give the time of the read,
+  not of arrival.
 - Test: `tcpopts` (Linux output).

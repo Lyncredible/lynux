@@ -121,9 +121,46 @@ pub struct Timeouts {
     /// Receive timestamps (kept here with the other generic SOL_SOCKET
     /// state every socket has).
     pub tstamp: Tstamp,
+    stamp: Stamp,
+}
+
+/// SIOCGSTAMP: the time of the last packet read (Linux sk_stamp).
+#[derive(Default)]
+struct Stamp {
+    /// ns; 0: none read, 1: read before anyone asked.
+    at: AtomicU64,
+    /// Linux stamps packets only once a query has asked for it.
+    asked: core::sync::atomic::AtomicBool,
 }
 
 impl Timeouts {
+    /// A packet that arrived at `at` was read.
+    pub fn received(&self, at: u64) {
+        let asked = self.stamp.asked.load(Ordering::Relaxed);
+        self.stamp
+            .at
+            .store(if asked { at.max(1) } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// SIOCGSTAMP and SIOCGSTAMPNS (each in its old and new form, the same
+    /// on x86-64): ENOENT before the first packet; the first query of one
+    /// that was not stamped gives the present.
+    pub fn gstamp(&self, nano: bool, arg: u64) -> KResult<u64> {
+        self.stamp.asked.store(true, Ordering::Relaxed);
+        let mut at = self.stamp.at.load(Ordering::Relaxed);
+        if at == 0 {
+            return Err(ENOENT);
+        }
+        if at == 1 {
+            at = crate::arch::time::realtime_ns();
+            self.stamp.at.store(at, Ordering::Relaxed);
+        }
+        let frac = at % 1_000_000_000;
+        let frac = if nano { frac } else { frac / 1000 };
+        crate::uaccess::write(arg, [at / 1_000_000_000, frac])?;
+        Ok(0)
+    }
+
     pub fn option(&self, level: i32, name: i32) -> Option<&Timeout> {
         match (level, name) {
             (1, 20 | 66) => Some(&self.recv),

@@ -1886,6 +1886,20 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             f.flags.store(n, core::sync::atomic::Ordering::Relaxed);
             Ok(0)
         }
+        0x5452 => {
+            // FIOASYNC: like F_SETFL's O_ASYNC, but ENOTTY where the file
+            // has no signal-driven I/O.
+            let on = uaccess::read::<i32>(arg)? != 0;
+            let old = f.flags();
+            if on != (old & O_ASYNC != 0) {
+                if !crate::fasync::set_async(&f, fd, on) {
+                    return Err(ENOTTY);
+                }
+                f.flags
+                    .store(old ^ O_ASYNC, core::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(0)
+        }
         0x541b if f.node.kind() == Kind::File && !f.node.is_stream() => {
             let pos = *f.pos.lock();
             uaccess::write::<i32>(arg, f.node.stat().size.saturating_sub(pos) as i32)?;
@@ -1896,6 +1910,9 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             None => f.node.ioctl(cmd, arg),
         },
         _ => {
+            if let Some(r) = crate::net::socket::ioctl(&f, cmd, arg) {
+                return r;
+            }
             // Landlock: device ioctls need IOCTL_DEV when the file was opened
             // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ and the
             // clone/dedupe ioctls are always allowed).

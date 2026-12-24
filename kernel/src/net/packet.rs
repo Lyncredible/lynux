@@ -6,7 +6,7 @@
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
-use super::socket::{int_opt, wait};
+use super::socket::{SIOCINQ, SIOCOUTQ, int_opt, next_len, wait};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -772,6 +772,14 @@ fn martian(f: &[u8]) -> bool {
 }
 
 impl SocketOps for PacketSocket {
+    /// packet_ioctl. Frames are sent at once, so none are queued.
+    fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
+        match cmd {
+            SIOCINQ => Ok(next_len(self)),
+            SIOCOUTQ => Ok(0),
+            _ => Err(ENOTTY),
+        }
+    }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
@@ -893,6 +901,9 @@ impl SocketOps for PacketSocket {
             Some(r) => r?,
             None => wait(self.timeouts.recv.deadline(), take)?,
         };
+        if flags & MSG_PEEK == 0 {
+            self.timeouts.received(crate::arch::time::realtime_ns());
+        }
         let n = f.data.len().min(buf.len());
         buf[..n].copy_from_slice(&f.data[..n]);
         let mf = if f.data.len() > buf.len() {

@@ -3,7 +3,8 @@
 //! SCM_CREDENTIALS and SO_PEERCRED.
 use super::socket::wait_on as wait;
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SockAddr, SocketOps, int_opt,
+    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SIOCATMARK, SIOCINQ, SIOCOUTQ,
+    SockAddr, SocketOps, int_opt,
 };
 use crate::errno::*;
 use crate::fd::File;
@@ -14,6 +15,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const STREAM: u32 = 1;
 const DGRAM: u32 = 2;
@@ -60,6 +62,23 @@ struct Msg {
     cred: Cred,
     /// When it was queued (CLOCK_REALTIME ns), for receive timestamps.
     stamp: u64,
+    /// Datagrams: its memory, charged to the sender until it is freed.
+    _charge: Option<Charge>,
+}
+
+struct Charge(Arc<AtomicUsize>, usize);
+
+impl Charge {
+    fn new(wmem: &Arc<AtomicUsize>, n: usize) -> Charge {
+        wmem.fetch_add(n, Ordering::Relaxed);
+        Charge(wmem.clone(), n)
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +153,8 @@ pub struct UnixSocket {
     /// Counted in /proc/slabinfo's sock_inode_cache.
     _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
+    /// What its unread datagrams take (sk_wmem_alloc).
+    wmem: Arc<AtomicUsize>,
     ty: u32,
     rx: Arc<Queue>,
     inner: SpinLock<Inner>,
@@ -230,6 +251,7 @@ impl UnixSocket {
         Arc::new_cyclic(|me| UnixSocket {
             _live: super::SockLive::new(),
             timeouts: Default::default(),
+            wmem: Default::default(),
             ty,
             rx: Queue::new(),
             inner: SpinLock::new(Inner {
@@ -392,6 +414,37 @@ impl Drop for UnixSocket {
     }
 }
 
+/// The memory Linux charges the sender for a message (skb truesize): an
+/// sk_buff, the linear head with skb_shared_info rounded to its kmalloc
+/// size, and page fragments for what is past the head. A stream's data is
+/// cut into several; those before `off` have been read and freed.
+fn truesize(len: usize, off: usize, stream: bool) -> usize {
+    const PAGE: usize = 4096;
+    const SHINFO: usize = 320;
+    // SKB_MAX_ALLOC, and UNIX_SKB_FRAGS_SZ's fragments.
+    const MAX_ALLOC: usize = 4 * PAGE - SHINFO;
+    const FRAGS: usize = 8 * PAGE;
+    let head = if stream { PAGE - SHINFO } else { MAX_ALLOC };
+    let mut at = 0;
+    let mut sum = 0;
+    loop {
+        let size = if stream {
+            (len - at).min(MAX_ALLOC + FRAGS)
+        } else {
+            len
+        };
+        let frags = size.saturating_sub(head).next_multiple_of(PAGE);
+        let linear = size - size.min(frags);
+        at += size;
+        if !stream || at > off {
+            sum += 256 + (linear + SHINFO).next_power_of_two() + frags;
+        }
+        if at >= len {
+            return sum;
+        }
+    }
+}
+
 impl SocketOps for UnixSocket {
     fn inq(&self) -> Option<usize> {
         if self.ty != STREAM {
@@ -399,6 +452,42 @@ impl SocketOps for UnixSocket {
         }
         let q = self.rx.st.lock();
         Some(q.msgs.iter().map(|m| m.data.len() - m.off).sum())
+    }
+    fn stamps(&self) -> bool {
+        false
+    }
+    /// unix_ioctl.
+    fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
+        match cmd {
+            SIOCINQ => {
+                if matches!(self.inner.lock().conn, Conn::Listening { .. }) {
+                    return Err(EINVAL);
+                }
+                let q = self.rx.st.lock();
+                let mut left = q.msgs.iter().map(|m| m.data.len() - m.off);
+                Ok(if self.ty == DGRAM {
+                    left.next().unwrap_or(0)
+                } else {
+                    left.sum()
+                })
+            }
+            SIOCOUTQ if self.ty != STREAM => Ok(self.wmem.load(Ordering::Relaxed)),
+            SIOCOUTQ => {
+                let tx = match &self.inner.lock().conn {
+                    Conn::Connected { tx, .. } => tx.clone(),
+                    _ => return Ok(0),
+                };
+                let q = tx.st.lock();
+                Ok(q.msgs
+                    .iter()
+                    .map(|m| truesize(m.data.len(), m.off, true))
+                    .sum())
+            }
+            // No out-of-band mark is kept.
+            SIOCATMARK if self.ty == STREAM => Ok(0),
+            SIOCATMARK => Err(EOPNOTSUPP),
+            _ => Err(ENOTTY),
+        }
     }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
@@ -601,6 +690,7 @@ impl SocketOps for UnixSocket {
                     from: from.clone(),
                     cred,
                     stamp: crate::arch::time::realtime_ns(),
+                    _charge: Some(Charge::new(&self.wmem, truesize(buf.len(), 0, false))),
                 });
                 drop(s);
                 q.ready();
@@ -629,6 +719,7 @@ impl SocketOps for UnixSocket {
                     from: String::new(),
                     cred,
                     stamp: crate::arch::time::realtime_ns(),
+                    _charge: None,
                 });
                 drop(s);
                 q.ready();
