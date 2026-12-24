@@ -48,8 +48,17 @@
   interface; arrival interfaces reported by the address's owner (test
   `pktinfoif`, lo and eth0 up, output as Linux 7.0's with
   `LYNUX_REF_NIC=1 tools/linux-ref.sh`).
-- [ ] Other send control messages (IP_RETOPTS, IPV6_RTHDR, IPV6_DSTOPTS,
-  IPV6_NEXTHOP...) fail with EINVAL.
+- [x] SOL_SOCKET send control messages on UDP and TCP as Linux's
+  __sock_cmsg_send: SO_MARK (CAP_NET_RAW/ADMIN, else EPERM), SO_PRIORITY
+  (above 6 needs them), SO_TIMESTAMPING TX flags, SCM_DEVMEM_DMABUF
+  accepted; SCM_TXTIME and SCM_TS_OPT_ID EINVAL (no SO_TXTIME or
+  SO_TIMESTAMPING here); others EINVAL; SCM_RIGHTS and SCM_CREDENTIALS
+  ignored. IPV6_DONTFRAG (0 or 1) and IPV6_FLOWINFO accepted. TCP takes
+  only SOL_SOCKET ones (any error EINVAL) and ignores the rest (test
+  `sendcmsg`, output as Linux 7.0's). None of these change the packet.
+- [ ] IP options and IPv6 extension headers on sends (IP_RETOPTS,
+  IPV6_HOPOPTS, IPV6_DSTOPTS, IPV6_RTHDRDSTOPTS, IPV6_RTHDR type 2) fail
+  with EINVAL; Linux sends them and the receiver reports them.
 
 Test `cmsgsize` compares a single descriptor, credentials alone and
 credentials followed by three descriptors for every buffer size from
