@@ -35,7 +35,7 @@ fn mount_tmpfs(at: &Arc<dyn Node>, target: &str, mode: u32) -> Arc<dyn Node> {
                 "tmpfs".into()
             },
             ro: false,
-            nosuid: false,
+            attrs: 0,
             dev,
         },
     );

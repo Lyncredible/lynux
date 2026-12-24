@@ -346,7 +346,7 @@ pub fn sys_execve(
         let r = lookup_at(dirfd, &p, true)?;
         (r.node, r.path)
     };
-    crate::fs::perm::may_exec(&*node)?;
+    crate::fs::perm::may_exec(&*node, &canon)?;
     crate::landlock::check_path(
         &canon,
         Some(&node),
@@ -386,7 +386,7 @@ pub fn sys_execve(
     let st = cnode.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
-    let nosuid = crate::fs::path::nosuid_at(&cpath);
+    let nosuid = crate::fs::path::attrs_at(&cpath) & crate::fs::path::ATTR_NOSUID != 0;
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0

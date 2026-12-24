@@ -21,10 +21,8 @@ use alloc::vec::Vec;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_RECURSIVE: u32 = 0x8000;
-const MOUNT_ATTR_RDONLY: u64 = 1;
-const MOUNT_ATTR_NOSUID: u64 = 2;
 /// RDONLY, NOSUID, NODEV, NOEXEC, the atime field, NODIRATIME,
-/// NOSYMFOLLOW (accepted; RDONLY and NOSUID are enforced).
+/// NOSYMFOLLOW.
 const MOUNT_ATTR_KNOWN: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x70 | 0x80 | 0x20_0000;
 
 /// Mounts made by fsmount/open_tree(OPEN_TREE_CLONE), not yet attached.
@@ -50,7 +48,7 @@ fn set_detached(f: &Arc<File>, info: Option<MountInfo>) {
 /// under no mount point (path::detached_path), so that what is opened
 /// through it is known to be in that mount.
 fn detached_file(root: Arc<dyn Node>, info: MountInfo) -> Arc<File> {
-    let id = path::new_mnt_ref(info.ro, info.nosuid, info.dev);
+    let id = path::new_mnt_ref(info.ro, info.attrs, info.dev);
     let f = File::new(root, O_PATH, path::detached_path(id));
     set_detached(&f, Some(info));
     f
@@ -468,7 +466,7 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
 /// fsmount(2): a detached mount of the context's filesystem.
 pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
     admin()?;
-    if flags & !1 != 0 || attrs & !MOUNT_ATTR_KNOWN != 0 {
+    if flags & !1 != 0 || attrs & !MOUNT_ATTR_KNOWN != 0 || !atime_ok(attrs) {
         return Err(EINVAL);
     }
     let cf = ctx_of(fd)?;
@@ -479,8 +477,8 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
         source: s.source.clone().unwrap_or_else(|| s.fstype.clone()),
         target: String::new(),
         fstype: s.fstype.clone(),
-        ro: ro || attrs & MOUNT_ATTR_RDONLY != 0,
-        nosuid: attrs & MOUNT_ATTR_NOSUID != 0,
+        ro: ro || attrs & path::ATTR_RDONLY != 0,
+        attrs: attrs & !path::ATTR_RDONLY,
         dev,
     };
     drop(s);
@@ -509,30 +507,25 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     if flags & CLONE == 0 {
         return install_fd(File::new(node, O_PATH, rel), cloexec);
     }
-    let nosuid = path::nosuid_at(&rel);
     let dev = node.stat().dev;
     let info = match src.as_ref().and_then(detached_info) {
         Some(i) => MountInfo {
             target: String::new(),
-            nosuid,
             dev,
             ..i
         },
-        None => {
-            let ro = path::mount_of(&node).is_some_and(|i| i.ro);
-            match ns_path(&rel) {
-                Some(abs) => MountInfo::bind_of(&abs, String::new(), ro, nosuid, dev),
-                None => MountInfo {
-                    root: "/".into(),
-                    source: path::display_path(&rel),
-                    target: String::new(),
-                    fstype: "none".into(),
-                    ro,
-                    nosuid,
-                    dev,
-                },
-            }
-        }
+        None => match ns_path(&rel) {
+            Some(abs) => MountInfo::bind_of(&abs, String::new(), dev),
+            None => MountInfo {
+                root: "/".into(),
+                source: path::display_path(&rel),
+                target: String::new(),
+                fstype: "none".into(),
+                ro: path::attrs_at(&rel) & path::ATTR_RDONLY != 0,
+                attrs: path::attrs_at(&rel) & !path::ATTR_RDONLY,
+                dev,
+            },
+        },
     };
     install_fd(detached_file(node, info), cloexec)
 }
@@ -580,8 +573,31 @@ pub fn sys_move_mount(fdfd: i32, fp: u64, tdfd: i32, tp: u64, flags: u32) -> KRe
     Ok(0)
 }
 
-/// mount_setattr(2): MOUNT_ATTR_RDONLY set or cleared; the other known
-/// attributes and propagation types are accepted.
+/// The access time field holds one of its values.
+fn atime_ok(a: u64) -> bool {
+    matches!(
+        a & path::ATTR_ATIME,
+        0 | path::ATTR_NOATIME | path::ATTR_STRICTATIME
+    )
+}
+
+/// The access time field changes only as a whole: all of it cleared, then
+/// one value set (Linux build_mount_kattr).
+fn atime_change_ok(set: u64, clr: u64) -> bool {
+    match clr & path::ATTR_ATIME {
+        0 => set & path::ATTR_ATIME == 0,
+        path::ATTR_ATIME => atime_ok(set),
+        _ => false,
+    }
+}
+
+/// A mount's read-only state and flags with `clr` cleared, then `set` set.
+fn apply_attrs(m: &MountInfo, set: u64, clr: u64) -> (bool, u64) {
+    let a = (m.attrs | m.ro as u64) & !clr | set;
+    (a & path::ATTR_RDONLY != 0, a & !path::ATTR_RDONLY)
+}
+
+/// mount_setattr(2); propagation types are accepted.
 pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) -> KResult<u64> {
     if flags & !(AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
         return Err(EINVAL);
@@ -599,7 +615,7 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     }
     let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
     let (set, clr, prop) = (w(0), w(1), w(2));
-    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || !atime_change_ok(set, clr) {
         return Err(EINVAL);
     }
     if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
@@ -612,34 +628,23 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         flags & AT_EMPTY_PATH != 0,
         flags & AT_SYMLINK_NOFOLLOW == 0,
     )?;
-    // Cleared, then set (both: set).
-    let ro = if set & MOUNT_ATTR_RDONLY != 0 {
-        Some(true)
-    } else if clr & MOUNT_ATTR_RDONLY != 0 {
-        Some(false)
-    } else {
-        None
-    };
-    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
     if let Some(f) = f.as_ref()
         && let Some(mut info) = detached_info(f)
     {
-        if ro == Some(true)
+        let (ro, attrs) = apply_attrs(&info, set, clr);
+        if ro
             && !info.ro
             && path::detached_id(&f.path).is_some_and(|(id, _)| path::detached_has_writers(id))
         {
             return Err(EBUSY);
         }
-        info.nosuid = nosuid(info.nosuid);
-        if let Some(ro) = ro {
-            info.ro = ro;
-        }
+        (info.ro, info.attrs) = (ro, attrs);
         if let Some((id, _)) = path::detached_id(&f.path) {
             path::set_mnt_ref(
                 id,
                 path::MntRef::Detached {
                     ro: info.ro,
-                    nosuid: info.nosuid,
+                    attrs: info.attrs,
                     dev: info.dev,
                 },
             );
@@ -655,10 +660,11 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         .rev()
         .find(|m| m.target == target)
         .ok_or(EINVAL)?;
-    if ro == Some(true) && !cur.ro && path::mount_has_writers(&target) {
+    let (ro, attrs) = apply_attrs(&cur, set, clr);
+    if ro && !cur.ro && path::mount_has_writers(&target) {
         return Err(EBUSY);
     }
-    path::set_mount_flags_at(&target, ro.unwrap_or(cur.ro), nosuid(cur.nosuid))?;
+    path::set_mount_flags_at(&target, ro, attrs)?;
     Ok(0)
 }
 
@@ -692,7 +698,7 @@ pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize)
         if set | clr | prop == 0 {
             return Ok((0, 0, 0));
         }
-        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || !atime_change_ok(set, clr) {
             return Err(EINVAL);
         }
         if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
@@ -713,27 +719,16 @@ pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize)
     if flags & 1 == 0 {
         return Ok(fd);
     }
-    let ro = if set & MOUNT_ATTR_RDONLY != 0 {
-        Some(true)
-    } else if clr & MOUNT_ATTR_RDONLY != 0 {
-        Some(false)
-    } else {
-        None
-    };
-    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
     if let Ok(f) = file(fd as i32)
         && let Some(mut info) = detached_info(&f)
     {
-        info.nosuid = nosuid(info.nosuid);
-        if let Some(ro) = ro {
-            info.ro = ro;
-        }
+        (info.ro, info.attrs) = apply_attrs(&info, set, clr);
         if let Some((id, _)) = path::detached_id(&f.path) {
             path::set_mnt_ref(
                 id,
                 path::MntRef::Detached {
                     ro: info.ro,
-                    nosuid: info.nosuid,
+                    attrs: info.attrs,
                     dev: info.dev,
                 },
             );

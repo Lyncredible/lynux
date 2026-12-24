@@ -694,8 +694,8 @@ impl Node for End {
     fn btime(&self) -> Option<Timespec> {
         self.inode.as_ref().and_then(|i| i.btime())
     }
-    fn atime_due(&self, now: Timespec) -> bool {
-        self.inode.as_ref().is_some_and(|i| i.atime_due(now))
+    fn access_times(&self) -> Option<[Timespec; 3]> {
+        self.inode.as_ref()?.access_times()
     }
     fn set_atime(&self, now: Timespec) {
         if let Some(i) = &self.inode {

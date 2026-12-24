@@ -3180,20 +3180,14 @@ impl Node for Inode {
         e.iwrite(self.ino)
     }
 
-    fn atime_due(&self, now: Timespec) -> bool {
+    fn access_times(&self) -> Option<[Timespec; 3]> {
         let mut e = self.ext();
         if e.ro {
-            return false;
+            return None;
         }
-        e.raw(self.ino).is_ok_and(|r| {
-            g32(r, I_FLAGS) & NOATIME_FL == 0
-                && relatime_due(
-                    get_time(r, I_ATIME),
-                    get_time(r, I_MTIME),
-                    get_time(r, I_CTIME),
-                    now,
-                )
-        })
+        let r = e.raw(self.ino).ok()?;
+        (g32(r, I_FLAGS) & NOATIME_FL == 0)
+            .then(|| [I_ATIME, I_MTIME, I_CTIME].map(|o| get_time(r, o)))
     }
     fn set_atime(&self, now: Timespec) {
         let mut e = self.ext();

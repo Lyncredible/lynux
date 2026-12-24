@@ -330,7 +330,7 @@ pub fn load(
         let fsx = t.fs().lock().clone();
         let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?;
         let inode = r.node;
-        crate::fs::perm::may_exec(&*inode)?;
+        crate::fs::perm::may_exec(&*inode, &r.path)?;
         crate::fs::touch_atime(&*inode, || r.path);
         let ielf = parse(&inode)?;
         let (ilo, ihi) = load_bias_span(&ielf);
@@ -615,7 +615,7 @@ pub fn resolve_script(
             }
         };
         node = inode;
-        crate::fs::perm::may_exec(&*node)?;
+        crate::fs::perm::may_exec(&*node, &ipath)?;
         crate::landlock::check_path(
             &ipath,
             Some(&node),

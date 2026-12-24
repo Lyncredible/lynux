@@ -385,10 +385,10 @@ pub trait Node: Send + Sync {
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
     }
-    /// Whether an access at `now` is recorded in the access time, by the
-    /// relatime rule; false where the filesystem never records one.
-    fn atime_due(&self, now: Timespec) -> bool {
-        false
+    /// Access, modification and change time, where the filesystem records
+    /// accesses to this inode.
+    fn access_times(&self) -> Option<[Timespec; 3]> {
+        None
     }
     fn set_atime(&self, now: Timespec) {}
     // ---- extended attributes (full names, e.g. "user.foo") ----
@@ -515,20 +515,27 @@ impl Node for MappedPages {
     }
 }
 
-/// The relatime rule (Linux relatime_need_update): the access time is
-/// not newer than the others, or a day old.
-pub fn relatime_due(atime: Timespec, mtime: Timespec, ctime: Timespec, now: Timespec) -> bool {
-    let k = |t: Timespec| (t.sec, t.nsec);
-    k(mtime) >= k(atime) || k(ctime) >= k(atime) || now.sec - atime.sec >= 86400
-}
-
-/// Record an access of `node` (Linux touch_atime); `path` is asked for,
-/// to see whether its mount is read-only, only when one is due.
+/// Record an access of `node` (Linux touch_atime), as its mount's flags
+/// say; `path` is asked for only when they matter.
 pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
+    let Some(times) = node.access_times() else {
+        return;
+    };
     let now = Timespec::now();
-    if node.atime_due(now) && !path::ro_at(&path()) {
-        node.set_atime(now);
+    let [a, m, c] = times.map(|t| (t.sec, t.nsec));
+    // relatime_need_update: not newer than the others, or a day old.
+    let due = m >= a || c >= a || now.sec - a.0 >= 86400;
+    if !due && !path::attr_used(path::ATTR_STRICTATIME) || a == (now.sec, now.nsec) {
+        return;
     }
+    let f = path::attrs_at(&path());
+    if f & (path::ATTR_RDONLY | path::ATTR_NOATIME) != 0
+        || f & path::ATTR_NODIRATIME != 0 && node.kind() == Kind::Dir
+        || f & path::ATTR_STRICTATIME == 0 && !due
+    {
+        return;
+    }
+    node.set_atime(now);
 }
 
 /// For a device's open node that wraps the inode it was opened from:

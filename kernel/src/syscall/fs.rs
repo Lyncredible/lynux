@@ -251,6 +251,12 @@ fn open_node_r(
     {
         perm::may_create_in_sticky(&**d, &*r.node)?;
     }
+    if flags & O_PATH == 0
+        && matches!(kind, Kind::CharDev | Kind::BlockDev)
+        && path::attrs_at(&r.path) & path::ATTR_NODEV != 0
+    {
+        return Err(EACCES);
+    }
     // A file this call created is opened as requested regardless of its mode.
     if !created && flags & O_PATH == 0 {
         let mut mask = match flags & O_ACCMODE {
@@ -1001,7 +1007,17 @@ pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> 
     // One identity for the walk and the final check: the real ids, or the
     // ordinary fs credentials with AT_EACCESS.
     let run = || -> KResult<u64> {
-        let n = lookup_flags(dirfd, p, flags & !0x200)?;
+        let (n, via) = lookup_flags_path(dirfd, p, flags & !0x200)?;
+        if mode & MAY_EXEC != 0
+            && n.kind() == Kind::File
+            && match &via {
+                Via::Entry(r) => perm::noexec(&r.path),
+                Via::Fd(f) => perm::noexec(&f.cur_path()),
+                Via::Cwd => false,
+            }
+        {
+            return Err(EACCES);
+        }
         if mode != 0 {
             perm::check(&*n, mode)?;
         }

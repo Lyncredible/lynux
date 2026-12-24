@@ -351,7 +351,7 @@ fn open_interp(path: &str) -> KResult<(Arc<dyn Node>, Arc<crate::fs::live::LiveP
     let t = crate::task::current();
     let fsx = t.fs().lock().clone();
     let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, path, true)?;
-    crate::fs::perm::may_exec(&*r.node)?;
+    crate::fs::perm::may_exec(&*r.node, &r.path)?;
     Ok((r.node, crate::fs::live::LivePath::new(r.path)))
 }
 

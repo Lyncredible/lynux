@@ -5,6 +5,58 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::ToString;
 
+// Mount flags (MOUNT_ATTR_*).
+pub const ATTR_RDONLY: u64 = 1;
+pub const ATTR_NOSUID: u64 = 2;
+pub const ATTR_NODEV: u64 = 4;
+pub const ATTR_NOEXEC: u64 = 8;
+/// The access time field: relatime (0), noatime or strictatime.
+pub const ATTR_ATIME: u64 = 0x70;
+pub const ATTR_NOATIME: u64 = 0x10;
+pub const ATTR_STRICTATIME: u64 = 0x20;
+pub const ATTR_NODIRATIME: u64 = 0x80;
+pub const ATTR_NOSYMFOLLOW: u64 = 0x20_0000;
+
+/// Flags ever given to a mount: lookups and reads that only matter with a
+/// rare one (nosymfollow, strictatime) need not look for it before.
+static ATTRS_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn attr_used(a: u64) -> bool {
+    ATTRS_USED.load(core::sync::atomic::Ordering::Relaxed) & a != 0
+}
+
+fn note_attrs(a: u64) {
+    ATTRS_USED.fetch_or(a, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Each flag's name in /proc/mounts and statfs bit, in Linux's order.
+const ATTR_NAMES: [(u64, &str, u64); 5] = [
+    (ATTR_NOSUID, ",nosuid", 2),
+    (ATTR_NODEV, ",nodev", 4),
+    (ATTR_NOEXEC, ",noexec", 8),
+    (ATTR_NOATIME, ",noatime", 0x400),
+    (ATTR_NODIRATIME, ",nodiratime", 0x800),
+];
+
+fn shown_attrs(attrs: u64) -> impl Iterator<Item = (&'static str, u64)> {
+    ATTR_NAMES
+        .into_iter()
+        .filter(move |x| attrs & x.0 != 0)
+        .map(|x| (x.1, x.2))
+        .chain((attrs & ATTR_ATIME == 0).then_some((",relatime", 0x1000)))
+        .chain((attrs & ATTR_NOSYMFOLLOW != 0).then_some((",nosymfollow", 0x2000)))
+}
+
+/// The flags as /proc/mounts lists them (after "rw" or "ro").
+pub fn attr_opts(attrs: u64) -> String {
+    shown_attrs(attrs).map(|x| x.0).collect()
+}
+
+/// The flags as statfs's f_flags has them.
+pub fn attr_statfs(attrs: u64) -> u64 {
+    attrs & ATTR_RDONLY | shown_attrs(attrs).map(|x| x.1).sum::<u64>()
+}
+
 /// What /proc/mounts shows for a mount.
 #[derive(Clone)]
 pub struct MountInfo {
@@ -12,7 +64,8 @@ pub struct MountInfo {
     pub target: String,
     pub fstype: String,
     pub ro: bool,
-    pub nosuid: bool,
+    /// Its other flags, as MOUNT_ATTR_ bits.
+    pub attrs: u64,
     /// st_dev of the mounted filesystem.
     pub dev: u64,
     /// The directory of the filesystem mounted here ("/" unless a bind of
@@ -23,8 +76,8 @@ pub struct MountInfo {
 impl MountInfo {
     /// A bind mount of namespace path `abs` at `target`: the source,
     /// filesystem type and root of the mount `abs` is on, as Linux reports
-    /// a bind (it shares that mount's superblock).
-    pub fn bind_of(abs: &str, target: String, ro: bool, nosuid: bool, dev: u64) -> MountInfo {
+    /// a bind (it shares that mount's superblock and starts with its flags).
+    pub fn bind_of(abs: &str, target: String, dev: u64) -> MountInfo {
         let m = mount_entry_at(abs).info;
         let rel = beneath(abs, &m.target).unwrap_or_else(|| "/".into());
         MountInfo {
@@ -32,8 +85,8 @@ impl MountInfo {
             source: m.source,
             fstype: m.fstype,
             target,
-            ro,
-            nosuid,
+            ro: m.ro,
+            attrs: m.attrs,
             dev,
         }
     }
@@ -66,6 +119,9 @@ struct Mount {
     locked: bool,
     /// Read-only when locked: it can't be made writable (MNT_LOCK_READONLY).
     lock_ro: bool,
+    /// Other flags it had when locked, which can't be dropped, nor its
+    /// access time flags changed (MNT_LOCK_NODEV, ..._ATIME).
+    lock_attrs: u64,
 }
 
 /// The mount namespace path `abs` is on in `ns`: its root node and mount
@@ -147,7 +203,10 @@ impl MntNs {
         }
         if !Arc::ptr_eq(&owner, &self.owner) {
             for x in m.iter_mut() {
-                x.lock_ro |= !x.locked && x.info.ro;
+                if !x.locked {
+                    x.lock_ro = x.info.ro;
+                    x.lock_attrs = x.info.attrs & (ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC);
+                }
                 x.locked = true;
             }
         }
@@ -169,7 +228,7 @@ impl MntNs {
                     target: "/".into(),
                     fstype: "rootfs".into(),
                     ro: false,
-                    nosuid: false,
+                    attrs: 0,
                     dev: 0,
                 })
             },
@@ -233,6 +292,7 @@ pub fn root() -> Arc<dyn Node> {
 
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
+    note_attrs(info.attrs);
     table().mounts.lock().push(Mount {
         id: next_mnt_id(),
         point,
@@ -240,6 +300,7 @@ pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
         info,
         locked: false,
         lock_ro: false,
+        lock_attrs: 0,
     });
 }
 
@@ -338,13 +399,15 @@ pub fn ro_at(abs: &str) -> bool {
     })
 }
 
-/// Look up the final executable's mount, including detached mount FDs.
-pub fn nosuid_at(rel: &str) -> bool {
+/// The flags (MOUNT_ATTR_*, read-only as `ro_at`) of the mount that path
+/// `rel`, as the caller's root sees it, is on; detached mounts included.
+pub fn attrs_at(rel: &str) -> u64 {
+    let bits = |ro: bool, attrs: u64, dev: u64| attrs | (ro || sb_ro(dev)) as u64;
     let abs = if let Some((id, rest)) = detached_id(rel) {
         match mnt_ref(id) {
-            Some(MntRef::Detached { nosuid, .. }) => return nosuid,
+            Some(MntRef::Detached { ro, attrs, dev }) => return bits(ro, attrs, dev),
             Some(MntRef::Attached(t)) => abs_path(&t, &rest),
-            None => return true,
+            None => return ATTR_NOSUID,
         }
     } else {
         abs_path(&root_path(), rel)
@@ -356,8 +419,12 @@ pub fn nosuid_at(rel: &str) -> bool {
         .iter()
         .filter(|x| beneath(&abs, &x.info.target).is_some())
         .max_by_key(|x| x.info.target.len())
-        .map(|x| x.info.nosuid);
-    best.unwrap_or_else(|| ns.root_info().nosuid)
+        .map(|x| (x.info.ro, x.info.attrs, x.info.dev));
+    let (ro, attrs, dev) = best.unwrap_or_else(|| {
+        let r = ns.root_info();
+        (r.ro, r.attrs, r.dev)
+    });
+    bits(ro, attrs, dev)
 }
 
 /// A mount made by fsmount or open_tree(OPEN_TREE_CLONE): paths under it
@@ -367,7 +434,7 @@ pub fn nosuid_at(rel: &str) -> bool {
 pub enum MntRef {
     Detached {
         ro: bool,
-        nosuid: bool,
+        attrs: u64,
         dev: u64,
     },
     /// Attached since (move_mount) at this namespace path.
@@ -382,15 +449,19 @@ static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, (MntRef, usize)>> =
 static NEXT_MNT_REF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// A new detached mount reference.
-pub fn new_mnt_ref(ro: bool, nosuid: bool, dev: u64) -> u64 {
+pub fn new_mnt_ref(ro: bool, attrs: u64, dev: u64) -> u64 {
+    note_attrs(attrs);
     let id = NEXT_MNT_REF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     MNT_REFS
         .lock()
-        .insert(id, (MntRef::Detached { ro, nosuid, dev }, 0));
+        .insert(id, (MntRef::Detached { ro, attrs, dev }, 0));
     id
 }
 
 pub fn set_mnt_ref(id: u64, r: MntRef) {
+    if let MntRef::Detached { attrs, .. } = r {
+        note_attrs(attrs);
+    }
     if let Some(e) = MNT_REFS.lock().get_mut(&id) {
         e.0 = r;
     }
@@ -495,9 +566,9 @@ pub fn sb_admin(dev: u64) -> KResult<()> {
     }
 }
 
-/// Set the mount at namespace path `target` read-only or writable; EINVAL
-/// if nothing is mounted there.
-pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
+/// Set the flags of the mount at namespace path `target`; EINVAL if
+/// nothing is mounted there, EPERM for a change to a locked one.
+pub fn set_mount_flags_at(target: &str, ro: bool, attrs: u64) -> KResult<()> {
     let ns = table();
     let mut m = ns.mounts.lock();
     let x = m
@@ -505,11 +576,16 @@ pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
         .rev()
         .find(|x| x.info.target == target)
         .ok_or(EINVAL)?;
-    if (x.lock_ro && !ro) || (x.locked && x.info.nosuid && !nosuid) {
+    const TIMES: u64 = ATTR_ATIME | ATTR_NODIRATIME;
+    if (x.lock_ro && !ro)
+        || x.lock_attrs & !attrs != 0
+        || (x.locked && (x.info.attrs ^ attrs) & TIMES != 0)
+    {
         return Err(EPERM);
     }
     x.info.ro = ro;
-    x.info.nosuid = nosuid;
+    x.info.attrs = attrs;
+    note_attrs(attrs);
     Ok(())
 }
 
@@ -997,8 +1073,12 @@ fn walk(
             if last {
                 super::perm::may_follow(&*cur, &*child)?;
             }
+            let here = || format!("/{}/{c}", comps.join("/"));
+            if attr_used(ATTR_NOSYMFOLLOW) && attrs_at(&here()) & ATTR_NOSYMFOLLOW != 0 {
+                return Err(ELOOP);
+            }
             let target = child.readlink()?;
-            super::touch_atime(&*child, || format!("/{}/{c}", comps.join("/")));
+            super::touch_atime(&*child, here);
             let mut front: Vec<String> = split(&target).map(|s| s.to_string()).collect();
             while let Some(f) = front.pop() {
                 queue.push_front(f);
@@ -1267,6 +1347,7 @@ pub fn pivot_root(
             },
             locked: false,
             lock_ro: false,
+            lock_attrs: 0,
         });
         for (i, mut x) in m.drain(..).enumerate() {
             if i == ni || (key(&x.root) == ok && x.info.target == old_abs) {

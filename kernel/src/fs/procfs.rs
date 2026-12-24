@@ -1659,7 +1659,7 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
         (shared && maywrite, "sh"),
         (true, "mr"),
         (maywrite, "mw"),
-        (true, "me"),
+        (vm & VM_NOMAYEXEC == 0, "me"),
         (shared, "ms"),
         (v.flags & MAP_GROWSDOWN != 0, "gd"),
         (vm & VM_LOCKED != 0, "lo"),
@@ -2863,7 +2863,7 @@ fn mounts(pid: u32) -> String {
             continue;
         }
         s += &format!(
-            "{} {} {} {}{},relatime{} 0 0\n",
+            "{} {} {} {}{}{} 0 0\n",
             m.source,
             m.target,
             m.fstype,
@@ -2872,7 +2872,7 @@ fn mounts(pid: u32) -> String {
             } else {
                 "rw"
             },
-            if m.nosuid { ",nosuid" } else { "" },
+            path::attr_opts(m.attrs),
             fs_options(&m.fstype, m.dev, &root)
         );
     }
@@ -2902,7 +2902,7 @@ fn mountinfo(pid: u32) -> String {
         // gives it (some mount records carry none).
         let dev = m.root.stat().dev;
         s += &format!(
-            "{} {} {}:{} {} {} {}{},relatime - {} {} {}{}\n",
+            "{} {} {}:{} {} {} {}{} - {} {} {}{}\n",
             m.id,
             m.parent_id,
             (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
@@ -2910,7 +2910,7 @@ fn mountinfo(pid: u32) -> String {
             m.info.root,
             target,
             o,
-            if m.info.nosuid { ",nosuid" } else { "" },
+            path::attr_opts(m.info.attrs),
             m.info.fstype,
             m.info.source,
             so,
@@ -8088,7 +8088,7 @@ pub fn mount_proc() {
                 target: "/proc".into(),
                 fstype: "proc".into(),
                 ro: false,
-                nosuid: false,
+                attrs: 0,
                 dev: 0,
             },
         );

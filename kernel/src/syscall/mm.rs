@@ -131,6 +131,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if ty == MAP_SHARED && (!f.writable() || write_sealed) {
                 flags |= MAP_NOMAYWRITE;
             }
+            if k == Kind::File && crate::fs::perm::noexec(&f.cur_path()) {
+                if prot & PROT_EXEC != 0 {
+                    return Err(EPERM);
+                }
+                flags |= crate::mm::vm::MAP_NOMAYEXEC;
+            }
             if f.readable() {
                 flags |= crate::mm::vm::MAP_FREAD;
             }
@@ -258,6 +264,7 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
         let Some(v) = m.find(a) else { break };
         if super::prctl::mdwe_denies(v.prot, prot & 7)
             || v.vm & VM_NOMAYWRITE != 0 && prot & PROT_WRITE != 0
+            || v.vm & VM_NOMAYEXEC != 0 && prot & PROT_EXEC != 0
         {
             (stop, res) = (a, Err(EACCES));
             break;

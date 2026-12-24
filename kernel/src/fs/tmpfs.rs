@@ -1105,9 +1105,9 @@ impl Node for TmpNode {
         Ok(())
     }
 
-    fn atime_due(&self, now: Timespec) -> bool {
+    fn access_times(&self) -> Option<[Timespec; 3]> {
         let m = self.meta.lock();
-        !self.sysfs && relatime_due(m.atime, m.mtime, m.ctime, now)
+        (!self.sysfs).then_some([m.atime, m.mtime, m.ctime])
     }
     fn set_atime(&self, now: Timespec) {
         self.meta.lock().atime = now;
