@@ -12,13 +12,24 @@ use crate::uaccess;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 // c_iflag
 const ICRNL: u32 = 0o400;
 const INLCR: u32 = 0o100;
 const IGNCR: u32 = 0o200;
 const ISTRIP: u32 = 0o40;
+const IUCLC: u32 = 0o1000;
+const IXON: u32 = 0o2000;
+const IXANY: u32 = 0o4000;
+const IUTF8: u32 = 0o40000;
+// c_cflag
+const CS8: u32 = 0o60;
+const CREAD: u32 = 0o200;
+const PARENB: u32 = 0o400;
+const CLOCAL: u32 = 0o4000;
+const CBAUD: u32 = 0o10017;
+const BOTHER: u32 = 0o10000;
 // c_oflag
 const OPOST: u32 = 1;
 const ONLCR: u32 = 4;
@@ -34,6 +45,7 @@ const TOSTOP: u32 = 0o400;
 const ECHOCTL: u32 = 0o1000;
 const ECHOKE: u32 = 0o4000;
 const IEXTEN: u32 = 0o100000;
+const EXTPROC: u32 = 0o200000;
 
 const VINTR: usize = 0;
 const VQUIT: usize = 1;
@@ -42,11 +54,35 @@ const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VTIME: usize = 5;
 const VMIN: usize = 6;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
 const VSUSP: usize = 10;
 const VEOL: usize = 11;
 const VWERASE: usize = 14;
 const VLNEXT: usize = 15;
 const VEOL2: usize = 16;
+
+// TIOCPKT status bits.
+const PKT_FLUSHREAD: u8 = 1;
+const PKT_FLUSHWRITE: u8 = 2;
+const PKT_STOP: u8 = 4;
+const PKT_START: u8 = 8;
+const PKT_NOSTOP: u8 = 16;
+const PKT_DOSTOP: u8 = 32;
+const PKT_IOCTL: u8 = 64;
+
+/// The speed a CBAUD code stands for.
+fn baud(code: u32) -> u32 {
+    const LOW: [u32; 16] = [
+        0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+    ];
+    const HIGH: [u32; 16] = [
+        0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+        2000000, 2500000, 3000000, 3500000, 4000000,
+    ];
+    let t = if code & BOTHER != 0 { HIGH } else { LOW };
+    t[(code & 15) as usize]
+}
 
 #[derive(Clone, Copy)]
 struct Termios {
@@ -61,6 +97,16 @@ struct Termios {
 }
 
 impl Termios {
+    const ZERO: Termios = Termios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        line: 0,
+        cc: [0; 19],
+        ispeed: 0,
+        ospeed: 0,
+    };
     fn default() -> Termios {
         let mut cc = [0u8; 19];
         let init = [
@@ -91,7 +137,8 @@ impl Termios {
         }
         b
     }
-    fn from_bytes(b: &[u8], v2: bool) -> Termios {
+    /// The struct termios (or termios2) in `b`, on top of `self`.
+    fn with_bytes(self, b: &[u8], v2: bool) -> Termios {
         let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let mut cc = [0u8; 19];
         cc.copy_from_slice(&b[17..36]);
@@ -102,16 +149,83 @@ impl Termios {
             lflag: u(12),
             line: b[16],
             cc,
-            ispeed: if v2 { u(36) } else { 38400 },
-            ospeed: if v2 { u(40) } else { 38400 },
+            ispeed: if v2 { u(36) } else { self.ispeed },
+            ospeed: if v2 { u(40) } else { self.ospeed },
         }
+    }
+    /// The old struct termio: 16-bit flags and 8 characters.
+    fn to_termio(self) -> [u8; 17] {
+        let mut b = [0u8; 17];
+        for (i, f) in [self.iflag, self.oflag, self.cflag, self.lflag]
+            .iter()
+            .enumerate()
+        {
+            b[i * 2..i * 2 + 2].copy_from_slice(&(*f as u16).to_le_bytes());
+        }
+        b[8] = self.line;
+        b[9..].copy_from_slice(&self.cc[..8]);
+        b
+    }
+    fn with_termio(mut self, b: &[u8; 17]) -> Termios {
+        let f = [
+            &mut self.iflag,
+            &mut self.oflag,
+            &mut self.cflag,
+            &mut self.lflag,
+        ];
+        for (i, f) in f.into_iter().enumerate() {
+            *f = *f & 0xffff_0000 | u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]) as u32;
+        }
+        self.line = b[8];
+        self.cc[..8].copy_from_slice(&b[9..]);
+        self
+    }
+    /// The speeds the cflag asks for (BOTHER: the numbers given).
+    fn set_speeds(&mut self) {
+        let (o, i) = (self.cflag & CBAUD, self.cflag >> 16 & CBAUD);
+        if o != BOTHER {
+            self.ospeed = baud(o);
+        }
+        if i == 0 {
+            self.ispeed = self.ospeed;
+        } else if i != BOTHER {
+            self.ispeed = baud(i);
+        }
+    }
+    /// Keep `old`'s value where `lock` has a bit (or character) set.
+    fn keep_locked(&mut self, old: &Termios, lock: &Termios) {
+        let mix = |new: u32, old: u32, l: u32| new & !l | old & l;
+        self.iflag = mix(self.iflag, old.iflag, lock.iflag);
+        self.oflag = mix(self.oflag, old.oflag, lock.oflag);
+        self.cflag = mix(self.cflag, old.cflag, lock.cflag);
+        self.lflag = mix(self.lflag, old.lflag, lock.lflag);
+        if lock.line != 0 {
+            self.line = old.line;
+        }
+        for i in 0..self.cc.len() {
+            if lock.cc[i] != 0 {
+                self.cc[i] = old.cc[i];
+            }
+        }
+    }
+    /// Input is edited by lines (EXTPROC leaves that to the master).
+    fn canon(&self) -> bool {
+        self.lflag & (ICANON | EXTPROC) == ICANON
+    }
+    /// ^S and ^Q, as packet mode reports it.
+    fn std_flow(&self) -> bool {
+        self.iflag & IXON != 0 && self.cc[VSTOP] == 0x13 && self.cc[VSTART] == 0x11
     }
 }
 
 struct State {
     termios: Termios,
+    /// TIOCSLCKTRMIOS: bits and characters that keep their value.
+    locks: Termios,
     rows: u16,
     cols: u16,
+    /// Window size in pixels.
+    pixels: [u16; 2],
     /// Bytes ready for read().
     ready: VecDeque<u8>,
     /// Canonical line being edited.
@@ -140,6 +254,11 @@ pub struct Pty {
     /// the instance's uid=/gid=/mode= options (else the ptmx opener's
     /// fsuid/fsgid); chown/chmod change them (sshd, login).
     pub owner: SpinLock<(u32, u32, u32)>,
+    /// TIOCPKT on the master, and the status byte waiting for it.
+    pub packet: AtomicBool,
+    pub pktstatus: AtomicU8,
+    /// TCOOFF on the master: its writes stop.
+    pub master_stopped: AtomicBool,
 }
 
 /// Slave indices per devpts instance: majors 136..143, 256 minors each.
@@ -162,24 +281,27 @@ pub struct Tty {
     /// atomic_write_lock: one write(2) at a time reaches the terminal.
     writing: core::sync::atomic::AtomicBool,
     write_wq: WaitQueue,
+    /// Output stopped (^S or TCOOFF), and whether by TCOOFF, which ^Q does
+    /// not undo.
+    stopped: AtomicBool,
+    tco_stopped: AtomicBool,
+    /// Echoes (and racing writes) held back while stopped.
+    held: SpinLock<Vec<u8>>,
+    /// TIOCEXCL on the tty side and on a pty's master.
+    excl: [AtomicBool; 2],
+    /// Open files of a terminal that is not a pty.
+    opens: AtomicUsize,
 }
 
 /// A terminal (not a pty) with zeroed settings (`init` sets them).
 const fn fixed_tty(vt: u8, rows: u16) -> Tty {
     Tty {
         st: SpinLock::new(State {
-            termios: Termios {
-                iflag: 0,
-                oflag: 0,
-                cflag: 0,
-                lflag: 0,
-                line: 0,
-                cc: [0; 19],
-                ispeed: 0,
-                ospeed: 0,
-            },
+            termios: Termios::ZERO,
+            locks: Termios::ZERO,
             rows,
             cols: 80,
+            pixels: [0; 2],
             ready: VecDeque::new(),
             line: Vec::new(),
             eof_pending: 0,
@@ -195,6 +317,11 @@ const fn fixed_tty(vt: u8, rows: u16) -> Tty {
         echoed: core::sync::atomic::AtomicBool::new(false),
         writing: core::sync::atomic::AtomicBool::new(false),
         write_wq: WaitQueue::new(),
+        stopped: AtomicBool::new(false),
+        tco_stopped: AtomicBool::new(false),
+        held: SpinLock::new(Vec::new()),
+        excl: [const { AtomicBool::new(false) }; 2],
+        opens: AtomicUsize::new(0),
     }
 }
 
@@ -235,8 +362,10 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
         .ok_or(ENOSPC)?;
     let mut st = State {
         termios: Termios::default(),
+        locks: Termios::ZERO,
         rows: 0,
         cols: 0,
+        pixels: [0; 2],
         ready: VecDeque::new(),
         line: Vec::new(),
         eof_pending: 0,
@@ -245,8 +374,8 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
         session: 0,
         pgrp: 0,
     };
-    st.termios.ispeed = 38400;
-    st.termios.ospeed = 38400;
+    st.termios.iflag &= !IUTF8;
+    st.termios.cflag = 0o277; // B38400 | CS8 | CREAD
     let t = Arc::new(Tty {
         st: SpinLock::new(st),
         wq: WaitQueue::new(),
@@ -259,12 +388,20 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
             slaves: AtomicUsize::new(0),
             slave_opened: AtomicBool::new(false),
             owner: SpinLock::new(owner),
+            packet: AtomicBool::new(false),
+            pktstatus: AtomicU8::new(0),
+            master_stopped: AtomicBool::new(false),
         }),
         vt: 0,
         batch: core::sync::atomic::AtomicU32::new(0),
         echoed: core::sync::atomic::AtomicBool::new(false),
         writing: core::sync::atomic::AtomicBool::new(false),
         write_wq: WaitQueue::new(),
+        stopped: AtomicBool::new(false),
+        tco_stopped: AtomicBool::new(false),
+        held: SpinLock::new(Vec::new()),
+        excl: [const { AtomicBool::new(false) }; 2],
+        opens: AtomicUsize::new(0),
     });
     v.push(Arc::downgrade(&t));
     Ok(t)
@@ -310,6 +447,61 @@ pub fn init(cmdline: &str) {
 
 impl Tty {
     fn out_raw(&self, b: &[u8]) {
+        if self.stopped.load(Ordering::SeqCst) {
+            self.held.lock().extend_from_slice(b);
+        } else {
+            self.out_held();
+            self.out_now(b);
+        }
+    }
+
+    /// Output the held echoes (Linux process_echoes), unless stopped.
+    fn out_held(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let held = core::mem::take(&mut *self.held.lock());
+        if !held.is_empty() {
+            self.out_now(&held);
+        }
+    }
+
+    /// Stop output (^S, TCOOFF). The caller wakes `wq`.
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::SeqCst) {
+            self.packet_status(PKT_START, PKT_STOP);
+        }
+    }
+
+    /// Restart output, unless TCOOFF stopped it. The caller wakes `wq`;
+    /// held echoes go out with `out_held` or the next output.
+    fn start(&self) {
+        if self.tco_stopped.load(Ordering::SeqCst) || !self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stopped.store(false, Ordering::SeqCst);
+        self.packet_status(PKT_STOP, PKT_START);
+    }
+
+    /// Change the status byte a master in packet mode reads next.
+    fn packet_status(&self, clear: u8, set: u8) {
+        if let Some(p) = &self.pty
+            && p.packet.load(Ordering::SeqCst)
+        {
+            let _ = p
+                .pktstatus
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v & !clear | set)
+                });
+        }
+    }
+
+    fn wake(&self) {
+        self.wq.wake_all();
+        poll_wake();
+    }
+
+    fn out_now(&self, b: &[u8]) {
         if self.vt != 0 {
             crate::vt::write(self.vt as usize, b);
             return;
@@ -372,7 +564,7 @@ pub fn sti_check(own: bool) -> KResult<()> {
     Ok(())
 }
 
-fn signal_pgrp(pgrp: u32, sig: u32) {
+pub fn signal_pgrp(pgrp: u32, sig: u32) {
     if pgrp != 0 {
         let _ = kill_pid(-(pgrp as i32), sig);
     }
@@ -433,7 +625,29 @@ impl Tty {
             if t.iflag & ISTRIP != 0 {
                 c &= 0x7f;
             }
-            if c == b'\r' {
+            // EXTPROC: the master has done the editing.
+            let ext = t.lflag & EXTPROC != 0
+                && t.iflag & ISTRIP == 0
+                && !(t.iflag & IUCLC != 0 && t.lflag & IEXTEN != 0);
+            let lnext = core::mem::take(&mut s.lnext);
+            let mut flow = ext;
+            if ext {
+                s.ready.push_back(c);
+            } else if !lnext && t.iflag & IXON != 0 {
+                if c != 0 && c == t.cc[VSTART] {
+                    self.start();
+                    self.out_held();
+                    flow = true;
+                } else if c != 0 && c == t.cc[VSTOP] {
+                    self.stop();
+                    flow = true;
+                } else if t.iflag & IXANY != 0 {
+                    self.start();
+                    self.out_held();
+                }
+            }
+            if flow {
+            } else if c == b'\r' {
                 if t.iflag & IGNCR != 0 {
                     return;
                 }
@@ -443,8 +657,9 @@ impl Tty {
             } else if c == b'\n' && t.iflag & INLCR != 0 {
                 c = b'\r';
             }
-            let lnext = core::mem::take(&mut s.lnext);
-            if !lnext && t.lflag & ISIG != 0 {
+            if flow {
+                // consumed above
+            } else if !lnext && t.lflag & ISIG != 0 {
                 let s_ = if c == t.cc[VINTR] && c != 0 {
                     Some(SIGINT)
                 } else if c == t.cc[VQUIT] && c != 0 {
@@ -459,6 +674,11 @@ impl Tty {
                         s.ready.clear();
                         s.line.clear();
                         s.eof_pending = 0;
+                        self.held.lock().clear();
+                        self.packet_status(0, PKT_FLUSHREAD | PKT_FLUSHWRITE);
+                    }
+                    if t.iflag & IXON != 0 {
+                        self.start();
                     }
                     if t.lflag & ECHO != 0 {
                         self.echo_char(&t, c);
@@ -466,8 +686,8 @@ impl Tty {
                     sig = Some((s.pgrp, sg));
                 }
             }
-            if sig.is_none() {
-                if t.lflag & ICANON != 0 {
+            if sig.is_none() && !flow {
+                if t.canon() {
                     if !lnext && t.lflag & IEXTEN != 0 && c == t.cc[VLNEXT] && c != 0 {
                         s.lnext = true;
                     } else if !lnext && c == t.cc[VERASE] && c != 0 || !lnext && c == 0x08 {
@@ -545,12 +765,13 @@ impl Tty {
         self.st.lock().ready.len() < PTY_CAP
     }
 
-    pub fn set_winsize(&self, r: u16, c: u16) {
+    /// `w`: rows, columns, and the width and height in pixels.
+    pub fn set_winsize(&self, w: [u16; 4]) {
         let pg = {
             let mut s = self.st.lock();
-            let changed = s.rows != r || s.cols != c;
-            s.rows = r;
-            s.cols = c;
+            let changed = [s.rows, s.cols, s.pixels[0], s.pixels[1]] != w;
+            [s.rows, s.cols] = [w[0], w[1]];
+            s.pixels = [w[2], w[3]];
             if changed { s.pgrp } else { 0 }
         };
         signal_pgrp(pg, SIGWINCH);
@@ -622,7 +843,7 @@ impl Tty {
         let (canon, vmin, vtime) = {
             let s = self.st.lock();
             (
-                s.termios.lflag & ICANON != 0,
+                s.termios.canon(),
                 s.termios.cc[VMIN] as usize,
                 s.termios.cc[VTIME] as u64,
             )
@@ -735,8 +956,87 @@ impl Tty {
         r
     }
 
+    /// Room for pty output: none while it is stopped.
+    fn output_room(&self, p: &Pty) -> usize {
+        if self.stopped.load(Ordering::SeqCst) {
+            return 0;
+        }
+        PTY_CAP.saturating_sub(p.out.lock().len())
+    }
+
+    /// Apply new settings (Linux tty_set_termios); `flush` drops the input.
+    fn set_termios(&self, mut new: Termios, flush: bool) {
+        new.set_speeds();
+        let mut s = self.st.lock();
+        let old = s.termios;
+        if flush {
+            self.flush_input(&mut s);
+        }
+        new.keep_locked(&old, &s.locks);
+        if self.pty.is_some() {
+            new.cflag = new.cflag & !(CS8 | PARENB) | CS8 | CREAD;
+        }
+        s.termios = new;
+        // Leaving canonical mode: pending partial line becomes readable.
+        if old.canon() && !new.canon() {
+            let l = core::mem::take(&mut s.line);
+            s.ready.extend(l);
+        }
+        drop(s);
+        match (old.std_flow(), new.std_flow()) {
+            (true, false) => self.packet_status(PKT_DOSTOP, PKT_NOSTOP),
+            (false, true) => self.packet_status(PKT_NOSTOP, PKT_DOSTOP),
+            _ => {}
+        }
+        if (old.lflag | new.lflag) & EXTPROC != 0 {
+            self.packet_status(0, PKT_IOCTL);
+        }
+        if old.iflag & IXON != 0 && new.iflag & IXON == 0 {
+            self.start();
+            self.out_held();
+        }
+        self.wake();
+    }
+
+    fn flush_input(&self, s: &mut State) {
+        s.ready.clear();
+        s.line.clear();
+        s.eof_pending = 0;
+        self.packet_status(0, PKT_FLUSHREAD);
+    }
+
+    /// The device number of the tty side.
+    fn rdev(&self) -> u32 {
+        match &self.pty {
+            Some(p) => crate::pty::slave_rdev(p.index) as u32,
+            None if self.vt != 0 => 0x400 | self.vt as u32,
+            None => 0x440,
+        }
+    }
+
+    /// TIOCEXCL: another open needs CAP_SYS_ADMIN.
+    pub fn check_excl(&self) -> KResult<()> {
+        if self.excl[0].load(Ordering::SeqCst)
+            && !crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN)
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
     fn write_locked(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
         let Some(p) = &self.pty else {
+            if self.stopped.load(Ordering::SeqCst) {
+                if nonblock {
+                    return Err(EAGAIN);
+                }
+                let r = wait_event(&[&self.wq], None, true, || {
+                    (!self.stopped.load(Ordering::SeqCst)).then_some(())
+                });
+                if r.is_err() {
+                    return Err(ERESTARTSYS);
+                }
+            }
             let t = self.st.lock().termios;
             self.out_post(&t, buf);
             return Ok(buf.len());
@@ -746,13 +1046,13 @@ impl Tty {
             if self.hung_up() {
                 return if done > 0 { Ok(done) } else { Err(EIO) };
             }
-            let room = PTY_CAP.saturating_sub(p.out.lock().len());
+            let room = self.output_room(p);
             if room == 0 {
                 if done > 0 || nonblock {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                 }
                 let r = wait_event(&[&self.wq], None, true, || {
-                    (p.out.lock().len() < PTY_CAP || self.hung_up()).then_some(())
+                    (self.output_room(p) > 0 || self.hung_up()).then_some(())
                 });
                 if r.is_err() {
                     return Err(ERESTARTSYS);
@@ -769,7 +1069,9 @@ impl Tty {
         Ok(done)
     }
 
-    pub fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
+    /// `master`: called on a pty's master. As on Linux most commands act on
+    /// the slave then; exclusive mode, flow control and flushing do not.
+    pub fn ioctl(&self, cmd: u32, arg: u64, master: bool) -> KResult<u64> {
         let p = current().process.clone();
         match cmd {
             0x5401 | 0x802c542a => {
@@ -779,23 +1081,78 @@ impl Tty {
             }
             0x5402..=0x5404 | 0x402c542b..=0x402c542d => {
                 let v2 = cmd > 0x5404;
+                self.ctl_check()?;
                 let mut b = [0u8; 44];
                 uaccess::read_bytes(arg, &mut b[..if v2 { 44 } else { 36 }])?;
+                let t = self.st.lock().termios.with_bytes(&b, v2);
+                self.set_termios(t, cmd == 0x5404 || cmd == 0x402c542d);
+                Ok(0)
+            }
+            // TCGETA
+            0x5405 => {
+                let t = self.st.lock().termios;
+                uaccess::write_bytes(arg, &t.to_termio())?;
+                Ok(0)
+            }
+            // TCSETA, TCSETAW, TCSETAF
+            0x5406..=0x5408 => {
                 self.ctl_check()?;
-                let mut s = self.st.lock();
-                let old_canon = s.termios.lflag & ICANON != 0;
-                s.termios = Termios::from_bytes(&b, v2);
-                if cmd == 0x5404 || cmd == 0x402c542d {
-                    s.ready.clear();
-                    s.line.clear();
+                let mut b = [0u8; 17];
+                uaccess::read_bytes(arg, &mut b)?;
+                let t = self.st.lock().termios.with_termio(&b);
+                self.set_termios(t, cmd == 0x5408);
+                Ok(0)
+            }
+            // TIOCGLCKTRMIOS, TIOCSLCKTRMIOS
+            0x5456 => {
+                let t = self.st.lock().locks;
+                uaccess::write_bytes(arg, &t.to_bytes(false))?;
+                Ok(0)
+            }
+            0x5457 => {
+                if !crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN) {
+                    return Err(EPERM);
                 }
-                // Leaving canonical mode: pending partial line becomes readable.
-                if old_canon && s.termios.lflag & ICANON == 0 {
-                    let l = core::mem::take(&mut s.line);
-                    s.ready.extend(l);
-                }
-                drop(s);
-                self.wq.wake_all();
+                let mut b = [0u8; 36];
+                uaccess::read_bytes(arg, &mut b)?;
+                self.st.lock().locks = Termios::ZERO.with_bytes(&b, false);
+                Ok(0)
+            }
+            // TIOCEXCL, TIOCNXCL, TIOCGEXCL
+            0x540c | 0x540d => {
+                self.excl[master as usize].store(cmd == 0x540c, Ordering::SeqCst);
+                Ok(0)
+            }
+            0x8004_5440 => {
+                let v = self.excl[master as usize].load(Ordering::SeqCst);
+                uaccess::write::<i32>(arg, v as i32)?;
+                Ok(0)
+            }
+            // TIOCGETD, TIOCSETD: only N_TTY.
+            0x5424 => {
+                uaccess::write::<i32>(arg, 0)?;
+                Ok(0)
+            }
+            0x5423 => match uaccess::read::<i32>(arg)? {
+                0 => Ok(0),
+                _ => Err(EINVAL),
+            },
+            // TIOCGDEV
+            0x8004_5432 => {
+                uaccess::write::<u32>(arg, self.rdev())?;
+                Ok(0)
+            }
+            // TIOCGSOFTCAR, TIOCSSOFTCAR
+            0x5419 => {
+                let t = self.st.lock().termios;
+                uaccess::write::<i32>(arg, (t.cflag & CLOCAL != 0) as i32)?;
+                Ok(0)
+            }
+            0x541a => {
+                let on: i32 = uaccess::read(arg)?;
+                let mut t = self.st.lock().termios;
+                t.cflag = t.cflag & !CLOCAL | if on != 0 { CLOCAL } else { 0 };
+                self.set_termios(t, false);
                 Ok(0)
             }
             0x5412 => {
@@ -811,17 +1168,16 @@ impl Tty {
             }
             0x5413 => {
                 let s = self.st.lock();
-                uaccess::write::<[u16; 4]>(arg, [s.rows, s.cols, 0, 0])?;
+                uaccess::write::<[u16; 4]>(arg, [s.rows, s.cols, s.pixels[0], s.pixels[1]])?;
                 Ok(0)
             }
             0x5414 => {
-                let [r, c, _, _]: [u16; 4] = uaccess::read(arg)?;
-                self.set_winsize(r, c);
+                self.set_winsize(uaccess::read(arg)?);
                 Ok(0)
             }
             0x540f => {
                 let s = self.st.lock();
-                if s.session == 0 || s.session != p.sid() {
+                if !master && (s.session == 0 || s.session != p.sid()) {
                     return Err(ENOTTY);
                 }
                 // Process group and session ids in the caller's PID namespace.
@@ -829,28 +1185,30 @@ impl Tty {
                 Ok(0)
             }
             0x5410 => {
+                self.ctl_check()?;
                 let pg: i32 = uaccess::read(arg)?;
-                if pg <= 0 {
+                if pg < 0 {
                     return Err(EINVAL);
                 }
-                let pg = crate::pidns::global_id(pg as u32) as i32;
                 let s = self.st.lock().session;
                 if s == 0 || s != p.sid() {
                     return Err(ENOTTY);
                 }
-                self.ctl_check()?;
-                if !crate::task::all_processes()
-                    .iter()
-                    .any(|q| q.pgid() == pg as u32 && q.sid() == p.sid())
-                {
+                let pg = crate::pidns::global_id(pg as u32);
+                let all = crate::task::all_processes();
+                let mut group = all.iter().filter(|q| pg != 0 && q.pgid() == pg).peekable();
+                if group.peek().is_none() {
+                    return Err(ESRCH);
+                }
+                if !group.any(|q| q.sid() == s) {
                     return Err(EPERM);
                 }
-                self.st.lock().pgrp = pg as u32;
+                self.st.lock().pgrp = pg;
                 Ok(0)
             }
             0x5429 => {
                 let s = self.st.lock().session;
-                if s == 0 || s != p.sid() {
+                if s == 0 || !master && s != p.sid() {
                     return Err(ENOTTY);
                 }
                 uaccess::write::<i32>(arg, crate::pidns::vnr(s) as i32)?;
@@ -878,7 +1236,10 @@ impl Tty {
             0x5422 => {
                 // TIOCNOTTY
                 let mut s = self.st.lock();
-                if s.session == p.sid() && p.sid() == p.pid {
+                if master || s.session == 0 || s.session != p.sid() {
+                    return Err(ENOTTY);
+                }
+                if p.sid() == p.pid {
                     let pg = s.pgrp;
                     s.session = 0;
                     s.pgrp = 0;
@@ -897,25 +1258,83 @@ impl Tty {
                 uaccess::write::<i32>(arg, 0)?;
                 Ok(0)
             } // TIOCOUTQ
+            // TCFLSH: input, output, both.
             0x540b => {
-                // TCFLSH
                 self.ctl_check()?;
-                if arg != 1 {
-                    let mut s = self.st.lock();
-                    s.ready.clear();
-                    s.line.clear();
+                if arg > 2 {
+                    return Err(EINVAL);
                 }
+                let out = |p: &Pty| p.out.lock().clear();
+                match &self.pty {
+                    // The master's input is the slave's output.
+                    Some(p) if master => {
+                        if arg != 1 {
+                            out(p);
+                        }
+                    }
+                    pty => {
+                        if arg != 1 {
+                            self.flush_input(&mut self.st.lock());
+                        }
+                        if let (Some(p), 1 | 2) = (pty, arg) {
+                            out(p);
+                            self.packet_status(0, PKT_FLUSHWRITE);
+                        }
+                    }
+                }
+                self.wake();
                 Ok(0)
             }
-            0x5409 | 0x540a | 0x5425 | 0x5427 | 0x5428 => Ok(0), // TCSBRK, TCXONC, TCSBRKP, TIOCSBRK, TIOCCBRK
-            0x5415..=0x5418 => {
+            // TCXONC: stop and restart output, send ^S or ^Q.
+            0x540a => {
+                self.ctl_check()?;
+                if arg > 3 {
+                    return Err(EINVAL);
+                }
+                match &self.pty {
+                    Some(p) if master => match arg {
+                        0 | 1 => p.master_stopped.store(arg == 0, Ordering::SeqCst),
+                        // The master's own characters are the default ones.
+                        _ => self.input(if arg == 2 { 0x13 } else { 0x11 }),
+                    },
+                    _ => match arg {
+                        0 => {
+                            self.tco_stopped.store(true, Ordering::SeqCst);
+                            self.stop();
+                        }
+                        1 => {
+                            if self.tco_stopped.swap(false, Ordering::SeqCst) {
+                                self.start();
+                            }
+                        }
+                        _ => {
+                            let c =
+                                self.st.lock().termios.cc[if arg == 2 { VSTOP } else { VSTART }];
+                            if c != 0 {
+                                self.out_now(&[c]);
+                            }
+                        }
+                    },
+                }
+                self.wake();
+                Ok(0)
+            }
+            0x5409 | 0x5425 | 0x5427 | 0x5428 => Ok(0), // TCSBRK, TCSBRKP, TIOCSBRK, TIOCCBRK
+            0x5415..=0x5418 if self.pty.is_none() && self.vt == 0 => {
                 // modem control
                 if cmd == 0x5415 {
                     uaccess::write::<i32>(arg, 0x002 | 0x004 | 0x020 | 0x100)?;
                 }
                 Ok(0)
             }
-            0x5437 | 0x5432 => Err(EINVAL), // TIOCVHANGUP, TIOCGLCKTRMIOS
+            // TIOCVHANGUP
+            0x5437 => {
+                if !crate::task::cred::capable(crate::task::cred::CAP_SYS_ADMIN) {
+                    return Err(EPERM);
+                }
+                self.hangup();
+                Ok(0)
+            }
             _ => Err(ENOTTY),
         }
     }
@@ -1030,6 +1449,8 @@ impl TtyNode {
             let p = t.pty.as_ref().unwrap();
             p.slaves.fetch_add(1, Ordering::SeqCst);
             p.slave_opened.store(true, Ordering::SeqCst);
+        } else {
+            tty.get().opens.fetch_add(1, Ordering::SeqCst);
         }
         Arc::new(TtyNode { tty, inode })
     }
@@ -1045,6 +1466,12 @@ impl Drop for TtyNode {
                 .fetch_sub(1, Ordering::SeqCst);
             t.wq.wake_all();
             poll_wake();
+        } else {
+            // The last close ends exclusive mode.
+            let t = self.tty.get();
+            if t.opens.fetch_sub(1, Ordering::SeqCst) == 1 {
+                t.excl[0].store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -1085,11 +1512,12 @@ impl Node for TtyNode {
             m |= POLLIN;
         }
         match &t.pty {
+            None if t.stopped.load(Ordering::SeqCst) => {}
             None => m |= POLLOUT,
             Some(p) => {
                 if t.hung_up() {
                     m |= POLLHUP;
-                } else if p.out.lock().len() < PTY_CAP {
+                } else if t.output_room(p) > 0 {
                     m |= POLLOUT;
                 }
             }
@@ -1108,7 +1536,7 @@ impl Node for TtyNode {
         }
         match cmd {
             0x5430 if t.pty.is_none() => Err(ENOTTY), // TIOCGPTN
-            _ => t.ioctl(cmd, arg),
+            _ => t.ioctl(cmd, arg, false),
         }
     }
     fn as_any(&self) -> &dyn core::any::Any {
@@ -1136,23 +1564,34 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
         0x500 => {
             // /dev/tty: the controlling terminal.
             let t = ctty(current().process.sid()).ok_or(ENXIO)?;
+            t.get().check_excl()?;
             Ok(TtyNode::new(t, inode))
         }
         // /dev/console and /dev/tty0 never become a controlling terminal
         // on open (Linux tty_open's noctty); TIOCSCTTY still works on them.
         0x501 if crate::vt::CONSOLE_VT.load(Ordering::Relaxed) != 0 => {
             let n = crate::vt::CONSOLE_VT.load(Ordering::Relaxed);
+            VTS[n - 1].check_excl()?;
             Ok(TtyNode::new(TtyRef::Vt(n), inode))
         }
-        0x501 => Ok(TtyNode::new(TtyRef::Console, inode)),
+        0x501 => {
+            CONSOLE.check_excl()?;
+            Ok(TtyNode::new(TtyRef::Console, inode))
+        }
         0x440 => {
+            CONSOLE.check_excl()?;
             CONSOLE.acquire_on_open(flags);
             Ok(TtyNode::new(TtyRef::Console, inode))
         }
         0x400..=0x406 => {
             let n = match (rdev & 0xff) as usize {
-                0 => crate::vt::active(),
+                0 => {
+                    let n = crate::vt::active();
+                    VTS[n - 1].check_excl()?;
+                    n
+                }
                 n => {
+                    VTS[n - 1].check_excl()?;
                     VTS[n - 1].acquire_on_open(flags);
                     n
                 }
@@ -1169,6 +1608,7 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
 
 /// Open pty slave `t` through its devpts inode.
 pub fn open_slave(inode: Arc<dyn Node>, t: Arc<Tty>, flags: u32) -> KResult<Arc<dyn Node>> {
+    t.check_excl()?;
     if t.pty.as_ref().unwrap().locked.load(Ordering::SeqCst) {
         return Err(EIO);
     }
