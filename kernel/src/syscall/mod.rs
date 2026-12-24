@@ -1,4 +1,5 @@
 //! System call entry and dispatch (x86_64 Linux ABI).
+pub mod fileioctl;
 pub mod fs;
 pub mod futex;
 pub mod mempolicy;

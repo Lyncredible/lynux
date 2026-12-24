@@ -648,13 +648,15 @@ impl Node for TmpNode {
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
         let (size, blocks) = match &*self.data.lock() {
+            // simple_getattr on ramfs: nothing accounted.
+            Data::File { size, .. } if ramfs_mode(self.dev).is_some() => (*size, 0),
             // Allocated pages only: holes in sparse files take no space.
             Data::File { .. } if self.sealed() => (4096, 0), // sysfs attribute
             Data::File { size, pages } => {
                 (*size, pages.iter().filter(|&&p| p != 0).count() as u64 * 8)
             }
             Data::Symlink(s) => (s.len() as u64, 0),
-            Data::Dir { entries, .. } => ((entries.len() as u64 + 2) * 32, 8),
+            Data::Dir { entries, .. } => ((entries.len() as u64 + 2) * 32, 0),
             Data::Special => (0, 0),
         };
         Stat {
