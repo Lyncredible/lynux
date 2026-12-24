@@ -15,10 +15,12 @@ type x command):
 | setsockopt | 1533 | 1180 | 6 | 1219 |
 | ioctl | 196 | 1 | 150 | 5 |
 
-- [ ] getsockopt and setsockopt of an unknown name or level succeed (value
-  0) on TCP, UDP and unix sockets. Linux: ENOPROTOOPT for the name,
-  EOPNOTSUPP for a level of another protocol. Programs that probe for a
-  feature believe it is there.
+- [x] getsockopt and setsockopt of an unknown name or level succeeded (value
+  0) on TCP, UDP and unix sockets. They fail now: ENOPROTOOPT, or
+  EOPNOTSUPP for a level of another protocol (net/optnames.rs; test
+  `optnames`, Linux output).
+- [ ] Options that exist but Lynux ignores are still accepted, and read
+  back as 0.
 - [ ] SOL_SOCKET options kept for TCP and UDP only: raw, packet and netlink
   sockets accept them and forget them (SO_REUSEADDR, SO_KEEPALIVE,
   SO_PRIORITY, SO_MARK, SO_BINDTODEVICE, ...). IP and IPv6 options on raw

@@ -604,8 +604,18 @@ pub fn sys_getpeername(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
     Ok(0)
 }
 
+/// ENOPROTOOPT or EOPNOTSUPP for options that don't exist; setting a
+/// SOL_SOCKET one with a short value is EINVAL first (sk_setsockopt).
+fn check_name(f: &File, set: bool, level: i32, name: i32, len: i32) -> KResult<()> {
+    match crate::net::optnames::check(ops(f), set, level, name) {
+        Err(ENOPROTOOPT) if level == SOL_SOCKET && len < 4 => Err(EINVAL),
+        r => r,
+    }
+}
+
 pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
     let f = sock(fd)?;
+    check_name(&f, true, level, name, len as i32)?;
     if crate::net::timeout::Tstamp::is_option(level, name) {
         if (len as i32) < 4 {
             return Err(EINVAL);
@@ -645,6 +655,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
 
 pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KResult<u64> {
     let f = sock(fd)?;
+    check_name(&f, false, level, name, 4)?;
     // PACKET_HDRLEN reads its argument, the TPACKET version.
     if level == 263
         && name == 11
