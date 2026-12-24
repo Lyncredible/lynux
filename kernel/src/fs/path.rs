@@ -1196,6 +1196,9 @@ pub fn beneath(p: &str, base: &str) -> Option<String> {
 
 /// The caller's root in namespace path space.
 pub fn root_path() -> String {
+    if !crate::task::has_current() {
+        return "/".into(); // the kernel itself, at boot
+    }
     crate::task::current().fs().lock().root_path.clone()
 }
 
