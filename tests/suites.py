@@ -3304,6 +3304,8 @@ def register(test):
         'mounts: none /tmp/m devtmpfs',
         'umount: 0',
         'TEST PASS fstypes',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60),
+    # Output as Linux 7.0's.
     test("sendcmsg", "init=/tests/sendcmsg", [
         'v4 none: 2 ',
         '   rx: 2 flags 0 [0/1 len 1:00]',
