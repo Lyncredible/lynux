@@ -1081,6 +1081,8 @@ def register(test):
         'ns signals: exit 0 signal 0',
         'ns fault: exit 0 signal 11',
         'ns abort: exit 0 signal 11',
+        'ns selector: exit 0 signal 31',
+        'ns bad selector: exit 0 signal 11',
         'init signal 1: kill 0 pending 1',
         'init signal 1: survived, pending 0',
         'init signal 3: kill 0 pending 1',

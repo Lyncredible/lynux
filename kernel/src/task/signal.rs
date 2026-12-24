@@ -539,11 +539,6 @@ pub fn fatal_pending(t: &Task) -> bool {
         || t.process.sig.lock().shared_pending & bit(SIGKILL) != 0
 }
 
-/// The init of its PID namespace (Linux SIGNAL_UNKILLABLE).
-fn is_ns_init(p: &Process) -> bool {
-    p.ns.lock().pid.nr(p.pid) == 1
-}
-
 /// A signal sent by the current process that the init of a PID namespace
 /// drops (Linux SIGNAL_UNKILLABLE): one it has no handler for, unless
 /// SIGKILL or SIGSTOP from an ancestor namespace (the initial namespace's
@@ -742,7 +737,13 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             // A namespace's init gets no signal it has no handler for, even
             // one queued while blocked (init_drops); a fault still kills it.
             // SIGKILL and SIGSTOP are only queued if they may act.
-            SIG_DFL if fault.is_none() && sig != SIGSTOP && is_ns_init(&t.process) => continue,
+            SIG_DFL
+                if fault.is_none()
+                    && sig != SIGSTOP
+                    && crate::syscall::proc::is_ns_init(&t.process) =>
+            {
+                continue;
+            }
             SIG_DFL => match default_action(sig) {
                 Default_::Ign | Default_::Cont => continue,
                 Default_::Stop => {

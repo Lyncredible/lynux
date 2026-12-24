@@ -6,6 +6,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -62,12 +65,32 @@ static void in_ns(const char *name, void (*fn)(void)) {
 static void ns_all(void) { all("ns init"); }
 static void ns_fault(void) { *(volatile int *)8 = 1; }
 static void ns_abort(void) { abort(); }
+// A bad syscall user dispatch selector forces SIGSYS, an unreadable one
+// SIGSEGV.
+static void ns_selector(void) {
+    static volatile char sel;
+    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0, 0, &sel);
+    sel = 2;
+    for (int i = 0; i < 1000; i++)
+        syscall(SYS_getpid);
+    __builtin_trap();
+}
+static void ns_badsel(void) {
+    char *sel = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0, 0, sel);
+    munmap(sel, 4096);
+    for (int i = 0; i < 1000; i++)
+        syscall(SYS_getpid);
+    __builtin_trap();
+}
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     in_ns("ns signals", ns_all);
     in_ns("ns fault", ns_fault);
     in_ns("ns abort", ns_abort);
+    in_ns("ns selector", ns_selector);
+    in_ns("ns bad selector", ns_badsel);
     if (getpid() == 1)
         all("init");
     puts("TEST PASS initsig");
