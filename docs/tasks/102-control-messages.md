@@ -56,6 +56,10 @@
   ignored. IPV6_DONTFRAG (0 or 1) and IPV6_FLOWINFO accepted. TCP takes
   only SOL_SOCKET ones (any error EINVAL) and ignores the rest (test
   `sendcmsg`, output as Linux 7.0's). None of these change the packet.
+- [ ] IPV6_FLOWINFO's label is not sent (smoltcp's flow label is 0), so
+  a receiver with IPV6_FLOWINFO on reads 0. SCM_TXTIME and SCM_TS_OPT_ID
+  stay EINVAL only while SO_TXTIME and SO_TIMESTAMPING's OPT_ID are not
+  supported.
 - [ ] IP options and IPv6 extension headers on sends (IP_RETOPTS,
   IPV6_HOPOPTS, IPV6_DSTOPTS, IPV6_RTHDRDSTOPTS, IPV6_RTHDR type 2) fail
   with EINVAL; Linux sends them and the receiver reports them.

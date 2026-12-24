@@ -353,6 +353,15 @@ pub(super) fn new_fs(
             (r, dev)
         }
         "binfmt_misc" => crate::fs::binfmt_misc::mount(),
+        // Linux's one devtmpfs instance: here the device directory made at
+        // boot (/dev).
+        "devtmpfs" => {
+            let d = crate::init::dev_dir().ok_or(ENODEV)?;
+            let dev = d.stat().dev;
+            (d, dev)
+        }
+        // Kernel-internal (SB_NOUSER).
+        "sockfs" | "pipefs" => return Err(EINVAL),
         "proc" => (crate::fs::procfs::new_instance(opts.proc), 0),
         "sysfs" => (crate::fs::sysfs::build(), 0),
         "cgroup2" => (crate::cgroup::mount_root(), 0),
