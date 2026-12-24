@@ -2584,6 +2584,9 @@ impl<'a> Socket<'a> {
             tcp_trace!("keep-alive timer expired");
         } else if self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
+            // Lynux: now, whether or not the probe can go out (the
+            // neighbor may be gone), as Linux's tcp_probe_timer.
+            self.probe_start.get_or_insert(cx.now());
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
@@ -2856,7 +2859,6 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
-            self.probe_start.get_or_insert(cx.now());
             return Ok(());
         }
 
@@ -8287,6 +8289,32 @@ mod test {
         s.send_slice(b"abcdef123456!@#$%^").unwrap();
 
         assert!(s.timer.is_zero_window_probe());
+    }
+
+    #[test]
+    fn test_probe_timeout_probe_not_sent() {
+        let mut s = socket_established();
+        s.set_probe_timeout(Some(Duration::from_secs(2)));
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: 0,
+                ..SEND_TEMPL
+            }
+        );
+        s.send_slice(b"abcdef").unwrap();
+        // The neighbor is gone: no probe can be sent.
+        for t in [1000, 2000, 2999] {
+            s.cx.set_now(Instant::from_millis(t));
+            let r = s.socket.dispatch(&mut s.cx, |_, _, _| Err(()));
+            assert_eq!(r, Err(()));
+            assert_eq!(s.state, State::Established);
+        }
+        s.cx.set_now(Instant::from_millis(3000));
+        let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Err(()));
+        assert_eq!(s.state, State::Closed);
     }
 
     #[test]
