@@ -932,8 +932,8 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     };
     p32(&mut b, 0, got);
     p32(&mut b, 4, 4096);
-    // IMMUTABLE, APPEND and NODUMP have the inode flags' values.
-    let shown = n.inode_flags() as u64 & fs_attrs & 0x70;
+    // The attributes from COMPRESSED to VERITY have the flags' values.
+    let shown = n.inode_flags() as u64 & fs_attrs;
     p64(
         &mut b,
         8,

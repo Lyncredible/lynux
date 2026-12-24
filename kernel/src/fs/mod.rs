@@ -430,6 +430,10 @@ pub trait Node: Send + Sync {
     fn has_fileattr(&self) -> bool {
         false
     }
+    /// Setting an extent size is accepted, without effect (ext4).
+    fn ignores_extsize(&self) -> bool {
+        false
+    }
     /// Set the flags; EOPNOTSUPP for ones the filesystem doesn't keep.
     fn set_inode_flags(&self, _flags: u32) -> KResult<()> {
         Err(EOPNOTSUPP)

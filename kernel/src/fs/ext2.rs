@@ -67,6 +67,26 @@ const BG_BLOCK_UNINIT: u16 = 2;
 
 const INDEX_FL: u32 = 0x1000;
 const EXTENTS_FL: u32 = 0x80000;
+const JOURNAL_DATA_FL: u32 = 0x4000;
+const CASEFOLD_FL: u32 = 0x4000_0000;
+const DAX_FL: u32 = 0x200_0000;
+/// Flags that exclude DAX: verity, encrypt, journal_data, inline_data.
+const DAX_EXCL: u32 = 0x1010_0800 | JOURNAL_DATA_FL;
+/// EXT4_FL_USER_VISIBLE and EXT4_FL_USER_MODIFIABLE.
+const FL_VISIBLE: u32 = 0x725b_dfff;
+const FL_MODIFIABLE: u32 = 0x624b_c0ff;
+/// EXT4_FL_INHERITED.
+const FL_INHERITED: u32 = 0x6201_c4cf;
+
+/// The flags a file of `kind` can have (ext4_mask_flags).
+fn mask_flags(kind: Kind, flags: u32) -> u32 {
+    match kind {
+        Kind::Dir => flags,
+        // Not DIRSYNC, TOPDIR, PROJINHERIT and CASEFOLD.
+        Kind::File => flags & !0x6003_0000,
+        _ => flags & (super::attr::NODUMP_FL | super::attr::NOATIME_FL),
+    }
+}
 const STATE_VALID: u16 = 1;
 
 // Superblock field offsets.
@@ -2063,6 +2083,8 @@ impl Ext {
         if fits(&raw, I_CRTIME) {
             put_time(&mut raw, I_CRTIME, t);
         }
+        let inherited = g32(self.raw(parent)?, I_FLAGS) & FL_INHERITED;
+        p32(&mut raw, I_FLAGS, mask_flags(kind, inherited));
         // A reused inode keeps its generation incremented, as Linux does.
         let old = self.iread_disk(ino)?;
         p32(&mut raw, 100, g32(&old, 100).wrapping_add(1));
@@ -2669,6 +2691,10 @@ impl Node for Inode {
             if e.kind(self.ino)? != Kind::File {
                 return Err(EINVAL);
             }
+            // Even through a descriptor from before (ext4_write_checks).
+            if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
+                return Err(EPERM);
+            }
             match e.write(self.ino, off + done as u64, &buf[done..done + k]) {
                 Ok(n) => {
                     done += n;
@@ -2685,6 +2711,9 @@ impl Node for Inode {
 
     fn truncate(&self, len: u64) -> KResult<()> {
         let mut e = self.ext();
+        if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
+            return Err(EPERM);
+        }
         match e.kind(self.ino)? {
             Kind::Dir => Err(EISDIR),
             Kind::File => e.truncate(self.ino, len),
@@ -3126,6 +3155,57 @@ impl Node for Inode {
             .collect())
     }
 
+    fn inode_flags(&self) -> u32 {
+        let mut e = self.ext();
+        e.raw(self.ino).map_or(0, |r| g32(r, I_FLAGS) & FL_VISIBLE)
+    }
+    fn has_fileattr(&self) -> bool {
+        matches!(self.ext().kind(self.ino), Ok(Kind::File | Kind::Dir))
+    }
+    fn ignores_extsize(&self) -> bool {
+        true
+    }
+    /// ext4_fileattr_set and ext4_ioctl_setflags. SYNC, DIRSYNC,
+    /// JOURNAL_DATA and DAX are kept, without effect.
+    fn set_inode_flags(&self, flags: u32) -> KResult<()> {
+        let mut e = self.ext();
+        if e.ro {
+            return Err(EROFS);
+        }
+        let kind = e.kind(self.ino)?;
+        if flags & !FL_VISIBLE != 0 || mask_flags(kind, flags) != flags {
+            return Err(EOPNOTSUPP);
+        }
+        let old = g32(e.raw(self.ino)?, I_FLAGS);
+        let new = flags & FL_MODIFIABLE | old & !FL_MODIFIABLE;
+        if (new ^ old) & JOURNAL_DATA_FL != 0
+            && !crate::task::cred::capable(crate::task::cred::CAP_SYS_RESOURCE)
+        {
+            return Err(EPERM);
+        }
+        if new & DAX_FL != 0 && old & DAX_EXCL != 0
+            || old & DAX_FL != 0 && new & DAX_EXCL != 0
+            || (new ^ old) & CASEFOLD_FL != 0
+        {
+            return Err(EOPNOTSUPP);
+        }
+        // The block map's format stays: Linux converts it last, with this
+        // error where it can't.
+        let convert = (new ^ old) & EXTENTS_FL != 0;
+        let extents = e.extents;
+        p32(
+            e.raw(self.ino)?,
+            I_FLAGS,
+            new & !EXTENTS_FL | old & EXTENTS_FL,
+        );
+        e.touch(self.ino, false, true)?;
+        e.iwrite(self.ino)?;
+        match (convert, extents) {
+            (false, _) => Ok(()),
+            (true, true) => Err(EOPNOTSUPP),
+            (true, false) => Err(EINVAL),
+        }
+    }
     fn set_mode(&self, mode: u32) -> KResult<()> {
         let mut e = self.ext();
         if e.ro {
@@ -3142,6 +3222,10 @@ impl Node for Inode {
         let mut e = self.ext();
         if e.ro {
             return Err(EROFS);
+        }
+        // Even one that changes neither id (ext4_setattr).
+        if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
+            return Err(EPERM);
         }
         let r = e.raw(self.ino)?;
         if let Some(u) = uid {
