@@ -500,6 +500,23 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
 }
 
 fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
+    let r = read_chunks(f, buf, len, off);
+    let accessed = match f.node.kind() {
+        // Reading at the end counts, and on tmpfs reading 0 bytes.
+        Kind::File => match r {
+            Ok(_) => len > 0 || f.node.as_any().is::<crate::fs::tmpfs::TmpNode>(),
+            Err(e) => e == EFAULT,
+        },
+        Kind::Fifo => matches!(r, Ok(1..)),
+        _ => false,
+    };
+    if accessed {
+        f.accessed();
+    }
+    r
+}
+
+fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
     if len < f.node.io_min() {
@@ -1023,6 +1040,7 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     // The cursor is the last (cookie, name) returned: entries are visited
     // in that order (the filesystem's own, else by name).
     let mut list = node.readdir()?;
+    f.accessed();
     list.retain(|e| e.name != "." && e.name != "..");
     list.sort_by(|a, b| (a.cookie, &a.name).cmp(&(b.cookie, &b.name)));
     // Explicit seeks clear the name cursor. Resume at the requested
@@ -1358,12 +1376,15 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
     }
     let size = size as i32 as u64;
     let s = user_path(p)?;
-    let n = if s.is_empty() {
-        file(dirfd)?.node.clone()
+    let (n, path) = if s.is_empty() {
+        let f = file(dirfd)?;
+        (f.node.clone(), f.cur_path())
     } else {
-        lookup_at(dirfd, &s, false)?.node
+        let r = lookup_at(dirfd, &s, false)?;
+        (r.node, r.path)
     };
     let t = n.readlink()?;
+    crate::fs::touch_atime(&*n, || path);
     let b = &t.as_bytes()[..t.len().min(size as usize)];
     uaccess::write_bytes(buf, b)?;
     Ok(b.len() as u64)
@@ -2076,6 +2097,9 @@ pub fn sys_splice(
                 None if src.node.is_stream() => src.node.read_at(0, &mut buf, nonblock)?,
                 None => src.read(&mut buf)?,
             };
+            if src.node.kind() == Kind::File {
+                src.accessed();
+            }
             if n > 0 {
                 splice_pipe_err(b.put(&buf[..n]).map(|_| n))?;
             }
@@ -2568,6 +2592,7 @@ pub fn sys_copy_file_range(
     }
     let mut buf = vec![0; len.min(CHUNK as u64) as usize];
     let n = src.node.read_at(x, &mut buf, false)?;
+    src.accessed();
     if n == 0 {
         return Ok(0);
     }
@@ -2650,6 +2675,9 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
             Some(o) => fi.node.read_at(o, &mut buf[..want], false)?,
             None => fi.read(&mut buf[..want])?,
         };
+        if fi.node.kind() == Kind::File {
+            fi.accessed();
+        }
         if n == 0 {
             break;
         }

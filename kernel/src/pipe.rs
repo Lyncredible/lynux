@@ -205,10 +205,18 @@ pub struct End {
     write: bool,
     /// Writes make packets (O_DIRECT, which F_SETFL can change).
     packet: core::sync::atomic::AtomicBool,
+    /// The file of a named FIFO, whose attributes these are.
+    inode: Option<Arc<dyn Node>>,
 }
 
 impl End {
-    fn new(pipe: Arc<Pipe>, read: bool, write: bool, packet: bool) -> Arc<End> {
+    fn new(
+        pipe: Arc<Pipe>,
+        read: bool,
+        write: bool,
+        packet: bool,
+        inode: Option<Arc<dyn Node>>,
+    ) -> Arc<End> {
         {
             let mut s = pipe.st.lock();
             s.readers += read as usize;
@@ -222,6 +230,7 @@ impl End {
             read,
             write,
             packet: core::sync::atomic::AtomicBool::new(packet),
+            inode,
         })
     }
 
@@ -481,6 +490,9 @@ impl Node for End {
         })
     }
     fn stat(&self) -> Stat {
+        if let Some(i) = &self.inode {
+            return i.stat();
+        }
         Stat {
             dev: 9,
             ino: self.pipe.ino,
@@ -595,6 +607,9 @@ impl Node for End {
             }
             Ok(done)
         })();
+        if let (Ok(1..), Some(i)) = (&r, &self.inode) {
+            let _ = i.set_times(None, Some(Timespec::now()));
+        }
         // pipe_write: readers hear of every write attempt (even EAGAIN).
         if self.write && !buf.is_empty() {
             crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
@@ -663,6 +678,30 @@ impl Node for End {
         }
     }
     fn release(&self) {}
+    fn set_mode(&self, mode: u32) -> KResult<()> {
+        self.inode.as_ref().map_or(Ok(()), |i| i.set_mode(mode))
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        self.inode
+            .as_ref()
+            .map_or(Ok(()), |i| i.set_owner(uid, gid))
+    }
+    fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
+        self.inode
+            .as_ref()
+            .map_or(Ok(()), |i| i.set_times(atime, mtime))
+    }
+    fn btime(&self) -> Option<Timespec> {
+        self.inode.as_ref().and_then(|i| i.btime())
+    }
+    fn atime_due(&self, now: Timespec) -> bool {
+        self.inode.as_ref().is_some_and(|i| i.atime_due(now))
+    }
+    fn set_atime(&self, now: Timespec) {
+        if let Some(i) = &self.inode {
+            i.set_atime(now);
+        }
+    }
     fn fasync_keys(&self) -> Vec<usize> {
         let mut v = Vec::new();
         if self.read {
@@ -697,8 +736,8 @@ impl Drop for End {
 pub fn new_pair(packet: bool, notify: bool) -> KResult<(Arc<dyn Node>, Arc<dyn Node>)> {
     let p = Pipe::new(notify)?;
     Ok((
-        End::new(p.clone(), true, false, false),
-        End::new(p, false, true, packet),
+        End::new(p.clone(), true, false, false, None),
+        End::new(p, false, true, packet, None),
     ))
 }
 
@@ -707,7 +746,7 @@ static FIFOS: SpinLock<alloc::vec::Vec<((u64, u64), Arc<Pipe>)>> =
     SpinLock::new(alloc::vec::Vec::new());
 
 /// Open a named FIFO: blocks until the other side is opened (unless O_NONBLOCK).
-pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
+pub fn open_fifo(n: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
     let st = n.stat();
     let ino = (st.dev, st.ino);
     let pipe = {
@@ -731,7 +770,13 @@ pub fn open_fifo(n: &dyn Node, flags: u32) -> KResult<Arc<dyn Node>> {
         let s = pipe.st.lock();
         (s.r_opens, s.w_opens)
     };
-    let end = End::new(pipe.clone(), read, write, flags & crate::fd::O_DIRECT != 0);
+    let end = End::new(
+        pipe.clone(),
+        read,
+        write,
+        flags & crate::fd::O_DIRECT != 0,
+        Some(n),
+    );
     // O_RDWR never blocks: the opener is both reader and writer.
     if flags & O_NONBLOCK == 0 && !(read && write) {
         wait_event(&[&pipe.rq, &pipe.wq], None, true, || {

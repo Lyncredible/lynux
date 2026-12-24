@@ -385,6 +385,12 @@ pub trait Node: Send + Sync {
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
     }
+    /// Whether an access at `now` is recorded in the access time, by the
+    /// relatime rule; false where the filesystem never records one.
+    fn atime_due(&self, now: Timespec) -> bool {
+        false
+    }
+    fn set_atime(&self, now: Timespec) {}
     // ---- extended attributes (full names, e.g. "user.foo") ----
     /// ENODATA if absent; EOPNOTSUPP if the filesystem has none.
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
@@ -506,6 +512,22 @@ impl Node for MappedPages {
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+/// The relatime rule (Linux relatime_need_update): the access time is
+/// not newer than the others, or a day old.
+pub fn relatime_due(atime: Timespec, mtime: Timespec, ctime: Timespec, now: Timespec) -> bool {
+    let k = |t: Timespec| (t.sec, t.nsec);
+    k(mtime) >= k(atime) || k(ctime) >= k(atime) || now.sec - atime.sec >= 86400
+}
+
+/// Record an access of `node` (Linux touch_atime); `path` is asked for,
+/// to see whether its mount is read-only, only when one is due.
+pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
+    let now = Timespec::now();
+    if node.atime_due(now) && !path::ro_at(&path()) {
+        node.set_atime(now);
     }
 }
 
