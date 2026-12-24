@@ -375,6 +375,8 @@ const IPV6_MULTICAST_LOOP: i32 = 19;
 const IPV6_ADD_MEMBERSHIP: i32 = 20;
 const IPV6_DROP_MEMBERSHIP: i32 = 21;
 const IPV6_MULTICAST_ALL: i32 = 29;
+const IPV6_FLOWINFO: i32 = 11;
+const IPV6_DONTFRAG: i32 = 62;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
@@ -1306,6 +1308,52 @@ impl InetSocket {
         Ok(r)
     }
 
+    /// A SOL_SOCKET control message on a send, as Linux's
+    /// __sock_cmsg_send. Lynux has no SO_TXTIME or SO_TIMESTAMPING state,
+    /// so SCM_TXTIME and SCM_TS_OPT_ID always find them unset.
+    fn sock_cmsg(&self, ty: i32, d: &[u8]) -> KResult<()> {
+        use crate::task::cred::{CAP_NET_ADMIN, CAP_NET_RAW, ns_capable};
+        let net =
+            || ns_capable(&self.ns.owner, CAP_NET_RAW) || ns_capable(&self.ns.owner, CAP_NET_ADMIN);
+        let u32_of = || -> KResult<u32> {
+            if d.len() != 4 {
+                return Err(EINVAL);
+            }
+            Ok(u32::from_ne_bytes(d[..4].try_into().unwrap()))
+        };
+        match ty {
+            // SO_MARK.
+            36 => {
+                if !net() {
+                    return Err(EPERM);
+                }
+                u32_of()?;
+            }
+            // SO_TIMESTAMPING_OLD / _NEW: only the TX record flags.
+            37 | 65 => {
+                const TX_RECORD: u32 = 1 | 2 | 1 << 8 | 1 << 9 | 1 << 18;
+                if u32_of()? & !TX_RECORD != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            // SCM_TXTIME (needs SO_TXTIME), SCM_TS_OPT_ID (needs
+            // SOF_TIMESTAMPING_OPT_ID; never on TCP).
+            61 | 81 => return Err(EINVAL),
+            // SO_PRIORITY: 0..6 without CAP_NET_RAW / CAP_NET_ADMIN.
+            12 => {
+                if u32_of()? > 6 && !net() {
+                    return Err(EPERM);
+                }
+            }
+            // SCM_DEVMEM_DMABUF.
+            79 => {
+                u32_of()?;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(())
+    }
+
     /// What a datagram goes out with: the socket's IP_TOS and IP_TTL (or
     /// IPV6_TCLASS and IPV6_UNICAST_HOPS for an IPv6 destination), unless
     /// a control message gives them, and a source address from
@@ -1415,6 +1463,19 @@ impl InetSocket {
                         ctl.src = Some(IpAddress::Ipv6(a));
                     }
                 }
+                (true, IPPROTO_IPV6, IPV6_DONTFRAG) => {
+                    if !(0..=1).contains(&int()?) {
+                        return Err(EINVAL);
+                    }
+                }
+                // The flow information (taken, not sent: smoltcp's flow
+                // label is 0).
+                (true, IPPROTO_IPV6, IPV6_FLOWINFO) => {
+                    if d.len() < 4 {
+                        return Err(EINVAL);
+                    }
+                }
+                (_, SOL_SOCKET, ty) => self.sock_cmsg(ty, d)?,
                 (false, 0, _) | (true, IPPROTO_IPV6, _) => return Err(EINVAL),
                 _ => {}
             }
@@ -2296,8 +2357,18 @@ impl SocketOps for InetSocket {
         nonblock: bool,
         anc: Ancillary,
     ) -> KResult<usize> {
-        if !anc.fds.is_empty() || self.stream && !anc.extra.is_empty() {
+        if !anc.fds.is_empty() {
             return Err(EINVAL);
+        }
+        if self.stream {
+            // tcp_sendmsg's sock_cmsg_send: SOL_SOCKET only, any error
+            // EINVAL; the other levels are ignored.
+            for (level, ty, d) in &anc.extra {
+                if *level == SOL_SOCKET && self.sock_cmsg(*ty, d).is_err() {
+                    return Err(EINVAL);
+                }
+            }
+            return self.send_with(buf, flags, to, nonblock, &[]);
         }
         self.send_with(buf, flags, to, nonblock, &anc.extra)
     }
