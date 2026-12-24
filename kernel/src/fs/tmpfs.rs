@@ -692,7 +692,7 @@ impl Node for TmpNode {
                 let rdev = self.rdev();
                 crate::dev::open(self, rdev, flags)
             }
-            Kind::Fifo => crate::pipe::open_fifo(&*self, flags),
+            Kind::Fifo => crate::pipe::open_fifo(self, flags),
             Kind::Socket => Err(ENXIO),
             _ => Ok(self),
         }
@@ -1105,6 +1105,14 @@ impl Node for TmpNode {
         }
         m.ctime = Timespec::now();
         Ok(())
+    }
+
+    fn atime_due(&self, now: Timespec) -> bool {
+        let m = self.meta.lock();
+        !self.sysfs && relatime_due(m.atime, m.mtime, m.ctime, now)
+    }
+    fn set_atime(&self, now: Timespec) {
+        self.meta.lock().atime = now;
     }
 
     fn as_any(&self) -> &dyn core::any::Any {

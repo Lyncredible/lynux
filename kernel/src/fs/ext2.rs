@@ -109,6 +109,8 @@ const I_GID: usize = 24;
 const I_LINKS: usize = 26;
 const I_BLOCKS: usize = 28;
 const I_FLAGS: usize = 32;
+/// i_flags: accesses are not recorded.
+const NOATIME_FL: u32 = 0x80;
 const I_BLOCK: usize = 40;
 const I_FILE_ACL: usize = 104;
 const I_SIZE_HIGH: usize = 108;
@@ -2611,7 +2613,7 @@ impl Node for Inode {
         };
         match kind {
             Kind::CharDev | Kind::BlockDev => crate::dev::open(self, rdev, flags),
-            Kind::Fifo => crate::pipe::open_fifo(&*self, flags),
+            Kind::Fifo => crate::pipe::open_fifo(self, flags),
             Kind::Socket => Err(ENXIO),
             _ => Ok(self),
         }
@@ -3170,6 +3172,29 @@ impl Node for Inode {
         }
         e.touch(self.ino, false, true)?;
         e.iwrite(self.ino)
+    }
+
+    fn atime_due(&self, now: Timespec) -> bool {
+        let mut e = self.ext();
+        if e.ro {
+            return false;
+        }
+        e.raw(self.ino).is_ok_and(|r| {
+            g32(r, I_FLAGS) & NOATIME_FL == 0
+                && relatime_due(
+                    get_time(r, I_ATIME),
+                    get_time(r, I_MTIME),
+                    get_time(r, I_CTIME),
+                    now,
+                )
+        })
+    }
+    fn set_atime(&self, now: Timespec) {
+        let mut e = self.ext();
+        if let Ok(r) = e.raw(self.ino) {
+            put_time(r, I_ATIME, now);
+            let _ = e.iwrite(self.ino);
+        }
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
