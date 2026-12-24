@@ -149,15 +149,19 @@ impl SockAddr {
     }
     /// Store into a user sockaddr buffer with value-result length.
     pub fn to_user(&self, addr: u64, lenp: u64) -> KResult<()> {
-        if addr == 0 || lenp == 0 {
-            return Ok(());
-        }
-        let b = self.to_bytes();
-        let len: u32 = crate::uaccess::read(lenp)?;
-        let n = (len as usize).min(b.len());
-        crate::uaccess::write_bytes(addr, &b[..n])?;
-        crate::uaccess::write::<u32>(lenp, b.len() as u32)
+        name_to_user(&self.to_bytes(), addr, lenp)
     }
+}
+
+/// Store a sockaddr's bytes with a value-result length.
+pub fn name_to_user(b: &[u8], addr: u64, lenp: u64) -> KResult<()> {
+    if addr == 0 || lenp == 0 {
+        return Ok(());
+    }
+    let len: u32 = crate::uaccess::read(lenp)?;
+    let n = (len as usize).min(b.len());
+    crate::uaccess::write_bytes(addr, &b[..n])?;
+    crate::uaccess::write::<u32>(lenp, b.len() as u32)
 }
 
 /// Ancillary data carried by sendmsg/recvmsg.
@@ -185,6 +189,14 @@ pub trait SocketOps: Send + Sync {
     /// sockets that do not put it in their Ancillary.
     fn rx_stamp(&self) -> Option<u64> {
         None
+    }
+    /// Bytes left to read, for sockets that report it with a receive
+    /// (Linux's msg_get_inq: TCP and unix streams).
+    fn inq(&self) -> Option<usize> {
+        None
+    }
+    fn is_tcp(&self) -> bool {
+        false
     }
     /// SIOCINQ, SIOCOUTQ, SIOCOUTQNSD and SIOCATMARK.
     fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
@@ -2110,6 +2122,27 @@ impl InetSocket {
 }
 
 impl SocketOps for InetSocket {
+    fn is_tcp(&self) -> bool {
+        self.stream
+    }
+    /// tcp_inq_hint: a FIN counts as one byte once the data is read.
+    fn inq(&self) -> Option<usize> {
+        if !self.stream {
+            return None;
+        }
+        let h = self.st.lock().handle?;
+        Some(self.ns.with(|s| {
+            let t = s.sockets.get::<tcp::Socket>(h);
+            let fin = matches!(
+                t.state(),
+                tcp::State::CloseWait
+                    | tcp::State::LastAck
+                    | tcp::State::Closing
+                    | tcp::State::TimeWait
+            );
+            t.recv_queue().max(fin as usize)
+        }))
+    }
     /// tcp_ioctl and udp_ioctl.
     fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
         let (h, listening) = {
