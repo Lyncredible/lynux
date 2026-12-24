@@ -964,6 +964,9 @@ fn route_body(r: &Route) -> Vec<u8> {
 }
 
 impl SocketOps for NetlinkSocket {
+    fn stamps(&self) -> bool {
+        false
+    }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
