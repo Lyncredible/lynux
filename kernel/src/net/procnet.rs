@@ -429,7 +429,7 @@ fn v6_tables(ns: &NetNs) -> [Vec<(Ipv6Addr, u8, &'static str)>; 2] {
     let mut local = Vec::new();
     for l in links.iter().filter(|l| l.up) {
         for c in &l.addrs {
-            if let IpCidr::Ipv6(c) = c {
+            if let IpCidr::Ipv6(c) = c.cidr {
                 local.push((c.address(), 128, l.name));
             }
         }
@@ -502,7 +502,7 @@ fn fib(ns: &NetNs) -> super::fibtrie::Trie {
         // primary's prefix and broadcast routes (Linux fib_add_ifaddr).
         let mut prefixes: Vec<(u32, u8)> = Vec::new();
         for c in &l.addrs {
-            let IpCidr::Ipv4(c) = c else { continue };
+            let IpCidr::Ipv4(c) = c.cidr else { continue };
             let a = u32::from_be_bytes(c.address().octets());
             let plen = c.prefix_len();
             let mask = if plen == 0 {
@@ -602,7 +602,7 @@ fn v6_groups(ns: u64, l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
     let mut g: Vec<(Ipv6Addr, u32, u32)> = Vec::new();
     if l.flags & super::IFF_LOOPBACK == 0 {
         for c in l.addrs.iter().rev() {
-            let IpCidr::Ipv6(c6) = c else { continue };
+            let IpCidr::Ipv6(c6) = c.cidr else { continue };
             let o = c6.address().octets();
             let sol = Ipv6Addr::new(
                 0xff02,
@@ -693,7 +693,7 @@ pub fn if_inet6(ns: &NetNs) -> String {
     let links = ns.links.lock().clone();
     for l in links.iter() {
         for c in &l.addrs {
-            let IpCidr::Ipv6(c6) = c else { continue };
+            let IpCidr::Ipv6(c6) = c.cidr else { continue };
             let a: Ipv6Addr = c6.address();
             let scope = if a.is_loopback() {
                 0x10

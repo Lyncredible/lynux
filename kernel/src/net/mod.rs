@@ -3,6 +3,7 @@
 //! one has `lo` and `eth0` (the NIC); a new one only `lo`, down and without
 //! addresses until first brought up, as Linux. Only up interfaces' addresses
 //! are on the stack.
+pub mod addr;
 pub mod fibtrie;
 pub mod filter;
 pub mod icmp;
@@ -168,7 +169,7 @@ pub struct Link {
     pub flags: u16,
     pub mac: [u8; 6],
     pub mtu: u32,
-    pub addrs: Vec<IpCidr>,
+    pub addrs: Vec<addr::Addr>,
 }
 
 pub struct NetNs {
@@ -192,21 +193,11 @@ static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
 /// in the interrupt; ones only this list holds go when another is made.
 static ALL: SpinLock<Vec<alloc::sync::Arc<NetNs>>> = SpinLock::new(Vec::new());
 
-/// The broadcast address of an interface address's subnet.
-fn broadcast_of(c: &IpCidr) -> Option<Ipv4Addr> {
-    match c {
-        IpCidr::Ipv4(c) if c.prefix_len() < 31 => {
-            Some((c.address().to_bits() | u32::MAX >> c.prefix_len()).into())
-        }
-        _ => None,
-    }
-}
-
 /// Loopback addresses, which lo gets when first brought up (as Linux).
-fn lo_addrs() -> Vec<IpCidr> {
+fn lo_addrs() -> Vec<addr::Addr> {
     alloc::vec![
-        IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8),
-        IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128),
+        addr::Addr::new(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8), "lo"),
+        addr::Addr::new(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128), ""),
     ]
 }
 
@@ -370,7 +361,7 @@ impl NetNs {
             .iter()
             .filter(|l| l.up)
             .flat_map(|l| l.addrs.iter())
-            .filter_map(|c| match c {
+            .filter_map(|c| match c.cidr {
                 IpCidr::Ipv4(c) if IpAddress::Ipv4(c.address()).is_unicast() => {
                     Some(c.address().octets())
                 }
@@ -381,7 +372,7 @@ impl NetNs {
             .iter()
             .filter(|l| l.up)
             .flat_map(|l| l.addrs.iter())
-            .filter_map(|c| match c {
+            .filter_map(|c| match c.cidr {
                 IpCidr::Ipv6(c) if IpAddress::Ipv6(c.address()).is_unicast() => {
                     Some(c.address().octets())
                 }
@@ -390,7 +381,7 @@ impl NetNs {
             .collect();
         let mut v4: Vec<[u8; 4]> = v4;
         let up = links.iter().filter(|l| l.up);
-        let broadcast = up.flat_map(|l| l.addrs.iter().filter_map(broadcast_of));
+        let broadcast = up.flat_map(|l| l.addrs.iter().flat_map(|a| a.broadcasts()));
         let broadcast = broadcast.collect::<Vec<_>>();
         self.with(|s| {
             let extra: Vec<[u8; 4]> = s.lo_extra.keys().copied().collect();
@@ -399,7 +390,7 @@ impl NetNs {
                 // smoltcp holds unicast addresses only (it panics on others).
                 for l in links.iter().filter(|l| l.up) {
                     for c in l.addrs.iter().filter(|c| c.address().is_unicast()) {
-                        let _ = a.push(*c);
+                        let _ = a.push(c.cidr);
                     }
                 }
                 // Further 127/8 addresses, while lo has 127.0.0.1/8 (as
@@ -425,8 +416,13 @@ impl NetNs {
                 return;
             };
             l.up = up;
-            if up && l.flags & IFF_LOOPBACK != 0 && l.addrs.is_empty() {
-                l.addrs = lo_addrs();
+            // lo gets its own addresses (inetdev_event, init_loopback).
+            if up && l.flags & IFF_LOOPBACK != 0 {
+                for a in lo_addrs() {
+                    if !l.addrs.iter().any(|o| o.address() == a.address()) {
+                        let _ = addr::insert(&mut l.addrs, a);
+                    }
+                }
             }
             if up {
                 l.flags |= IFF_UP | IFF_RUNNING;
@@ -535,7 +531,7 @@ impl NetNs {
     pub fn select_v4(&self, index: u32) -> Option<Ipv4Addr> {
         let links = self.links.lock();
         let usable = |l: &Link| {
-            l.addrs.iter().find_map(|c| match c {
+            l.addrs.iter().find_map(|c| match c.cidr {
                 IpCidr::Ipv4(c) if !c.address().is_loopback() => Some(c.address()),
                 _ => None,
             })
@@ -547,7 +543,7 @@ impl NetNs {
                 .find(|l| l.index == index)?
                 .addrs
                 .iter()
-                .find_map(|c| match c {
+                .find_map(|c| match c.cidr {
                     IpCidr::Ipv4(c) => Some(c.address()),
                     _ => None,
                 })
@@ -587,7 +583,7 @@ impl NetNs {
             .find(|l| l.index == index && l.up)?
             .addrs
             .iter()
-            .find_map(|c| match c {
+            .find_map(|c| match c.cidr {
                 IpCidr::Ipv4(c) => Some(c.address()),
                 _ => None,
             })
@@ -618,7 +614,7 @@ impl NetNs {
             return self.mc_dev(ip, Ipv4Addr::UNSPECIFIED, 0);
         }
         let links = self.links.lock();
-        let has = |l: &&Link| l.addrs.iter().any(|c| broadcast_of(c) == Some(ip));
+        let has = |l: &&Link| l.addrs.iter().any(|a| a.broadcasts().any(|b| b == ip));
         links.iter().find(|l| l.up && has(l)).map(|l| l.index)
     }
 
@@ -703,6 +699,8 @@ pub fn init() {
         UP.store(true, Ordering::Release);
         return;
     };
+    let mut eth = addr::Addr::new(IpCidr::new(LOCAL_IP.into(), 24), "eth0");
+    eth.broadcast = eth.subnet_broadcast().unwrap_or(eth.broadcast);
     let eth0 = Link {
         name: "eth0",
         index: 2,
@@ -710,7 +708,7 @@ pub fn init() {
         flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST,
         mac: dev.mac,
         mtu: 1500,
-        addrs: alloc::vec![IpCidr::new(LOCAL_IP.into(), 24)],
+        addrs: alloc::vec![eth],
     };
     let n = NetNs::new(
         crate::ns::INIT_NET_ID,

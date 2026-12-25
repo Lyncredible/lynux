@@ -1,13 +1,15 @@
 //! Netlink sockets: NETLINK_ROUTE in the socket's network namespace. Link,
 //! address and route dumps and lookups; links up/down and MTU, addresses
 //! added and removed, the default route set (rtnetlink(7)).
+use super::addr::{self, Addr};
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{int_opt, wait};
-use super::{IFF_BROADCAST, IFF_LOOPBACK, IFF_UP, Link, NetNs};
+use super::{IFF_LOOPBACK, IFF_UP, Link, NetNs};
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use alloc::collections::{BTreeSet, VecDeque};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
@@ -54,6 +56,8 @@ const IFA_BROADCAST: u16 = 4;
 const IFA_CACHEINFO: u16 = 6;
 const IFA_FLAGS: u16 = 8;
 const IFA_F_PERMANENT: u32 = 0x80;
+const IFA_F_SECONDARY: u32 = 1;
+const NLM_F_REPLACE: u16 = 0x100;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
@@ -520,32 +524,55 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
             if !links.iter().any(|l| l.index == index) {
                 return Err(ENODEV);
             }
+            let label = find(&a, IFA_LABEL).map(|n| String::from_utf8_lossy(name(n)));
+            let v4 = |ty| match find(&a, ty).map(|v| ip_of(2, v)) {
+                Some(Ok(IpAddress::Ipv4(v))) if fam == 2 => Ok(Some(v)),
+                Some(Err(e)) if fam == 2 => Err(e),
+                _ => Ok(None),
+            };
             {
                 let mut ls = ns.links.lock();
                 let total: usize = ls.iter().map(|l| l.addrs.len()).sum();
                 let l = ls.iter_mut().find(|l| l.index == index).unwrap();
-                let pos = l.addrs.iter().position(|c| c.address() == ip);
                 if h.ty == RTM_DELADDR {
-                    // Matched by address and prefix length.
-                    let pos = pos.filter(|&p| l.addrs[p].prefix_len() == plen);
-                    l.addrs.remove(pos.ok_or(EADDRNOTAVAIL)?);
+                    // By address, label and prefix length.
+                    let pos = l.addrs.iter().position(|c| {
+                        c.address() == ip
+                            && c.prefix_len() == plen
+                            && (fam != 2 || label.as_ref().is_none_or(|n| c.label == **n))
+                    });
+                    addr::remove(&mut l.addrs, pos.ok_or(EADDRNOTAVAIL)?);
                 } else {
                     if plen > max {
                         return Err(EINVAL);
                     }
                     // IPv6 refuses multicast and ::, as Linux. IPv4 takes
                     // any address; only unicast ones go on the stack.
-                    if let IpAddress::Ipv6(x) = ip {
-                        if x.is_multicast() || x.is_unspecified() {
-                            return Err(EADDRNOTAVAIL);
-                        }
+                    if let IpAddress::Ipv6(x) = ip
+                        && (x.is_multicast() || x.is_unspecified())
+                    {
+                        return Err(EADDRNOTAVAIL);
                     }
-                    let cidr = IpCidr::new(ip, plen);
+                    let mut new =
+                        Addr::new(IpCidr::new(ip, plen), label.as_deref().unwrap_or(l.name));
+                    if fam == 2 {
+                        new.scope = b[3];
+                        new.broadcast = v4(IFA_BROADCAST)?.unwrap_or(new.broadcast);
+                        new.peer = v4(IFA_ADDRESS)?.unwrap_or(new.peer);
+                    }
+                    // IPv4: the same subnet too, as find_matching_ifa.
+                    let pos = l
+                        .addrs
+                        .iter()
+                        .position(|c| c.address() == ip && (fam != 2 || c.same_subnet(&new)));
                     match pos {
-                        Some(_) if h.flags & NLM_F_EXCL != 0 => return Err(EEXIST),
-                        Some(p) => l.addrs[p] = cidr,
-                        None if total >= 8 => return Err(ENOSPC),
-                        None => l.addrs.push(cidr),
+                        Some(_) if h.flags & (NLM_F_EXCL | NLM_F_REPLACE) != NLM_F_REPLACE => {
+                            return Err(EEXIST);
+                        }
+                        // Only its lifetime and flags would change.
+                        Some(_) => {}
+                        None if total >= addr::MAX_ADDRS => return Err(ENOBUFS),
+                        None => addr::insert(&mut l.addrs, new)?,
                     }
                 }
             }
@@ -692,30 +719,25 @@ fn link_body(ns: &NetNs, l: &Link) -> Vec<u8> {
     b
 }
 
-fn addr_body(l: &Link, c: &IpCidr) -> Vec<u8> {
+fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
     let a = c.address();
-    let scope = match a {
-        IpAddress::Ipv4(x) if x.is_loopback() => RT_SCOPE_HOST,
-        IpAddress::Ipv6(x) if x.is_loopback() => RT_SCOPE_HOST,
-        IpAddress::Ipv6(x) if x.is_unicast_link_local() => RT_SCOPE_LINK,
-        _ => RT_SCOPE_UNIVERSE,
-    };
-    let mut b = alloc::vec![family(&a), c.prefix_len(), IFA_F_PERMANENT as u8, scope];
+    let flags = IFA_F_PERMANENT | if c.secondary { IFA_F_SECONDARY } else { 0 };
+    let mut b = alloc::vec![family(&a), c.prefix_len(), flags as u8, c.scope];
     b.extend_from_slice(&l.index.to_le_bytes());
     let ab = ip_bytes(&a);
-    attr(&mut b, IFA_ADDRESS, &ab);
-    if let IpAddress::Ipv4(x) = a {
+    if c.v4().is_none() {
+        attr(&mut b, IFA_ADDRESS, &ab);
+    } else {
+        attr(&mut b, IFA_ADDRESS, &c.peer.octets());
         attr(&mut b, IFA_LOCAL, &ab);
-        let p = c.prefix_len();
-        if l.flags & IFF_BROADCAST != 0 && p < 31 {
-            let bc = u32::from(x) | (u32::MAX >> p);
-            attr(&mut b, IFA_BROADCAST, &bc.to_be_bytes());
+        if !c.broadcast.is_unspecified() {
+            attr(&mut b, IFA_BROADCAST, &c.broadcast.octets());
         }
-        let mut n = l.name.as_bytes().to_vec();
+        let mut n = c.label.as_bytes().to_vec();
         n.push(0);
         attr(&mut b, IFA_LABEL, &n);
     }
-    attr(&mut b, IFA_FLAGS, &IFA_F_PERMANENT.to_le_bytes());
+    attr(&mut b, IFA_FLAGS, &flags.to_le_bytes());
     let mut ci = Vec::new();
     for v in [u32::MAX, u32::MAX, 0, 0] {
         ci.extend_from_slice(&v.to_le_bytes());
@@ -838,7 +860,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
     for l in links.iter().filter(|l| l.up) {
         let mut prefixes = Vec::new();
         for c in &l.addrs {
-            match c {
+            match c.cidr {
                 IpCidr::Ipv4(c) => {
                     let a = c.address();
                     let host = IpCidr::new(IpAddress::Ipv4(a), 32);
