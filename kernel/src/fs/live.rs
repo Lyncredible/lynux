@@ -28,7 +28,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 struct Mnt {
     root: Weak<dyn Node>,
     target: String,
-    flags: Arc<MntFlags>,
+    /// None in the event log, which mustn't keep the mount alive.
+    flags: Option<Arc<MntFlags>>,
 }
 
 impl Mnt {
@@ -117,7 +118,7 @@ fn mount_of(ns: &Option<Arc<super::path::MntNs>>, abs: &str) -> Option<Mnt> {
     Some(Mnt {
         root: Arc::downgrade(&root),
         target,
-        flags,
+        flags: Some(flags),
     })
 }
 
@@ -149,7 +150,7 @@ impl LivePath {
         }
         match (&self.detached, &self.mnt) {
             (Some(d), _) => super::path::flags_abs(d),
-            (_, Some(m)) => m.flags.clone(),
+            (_, Some(Mnt { flags: Some(f), .. })) => f.clone(),
             _ => super::path::flags_abs(&self.abs.lock().clone()),
         }
     }
@@ -295,7 +296,7 @@ fn event(old: &str, new: Option<(&str, bool)>) {
     let o = super::path::abs_path(&root, old);
     // The entry is on its parent directory's mount (a mount point itself
     // can't be renamed or removed).
-    let mnt = mount_of(&ns, parent(&o));
+    let mnt = mount_of(&ns, parent(&o)).map(|m| Mnt { flags: None, ..m });
     let e = {
         let mut log = LOG.lock();
         let e = Event {
