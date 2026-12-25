@@ -183,10 +183,10 @@ impl Opts {
         };
         Some((1, ty, v))
     }
-    fn get(&self, name: i32) -> Option<i64> {
+    pub fn get(&self, name: i32) -> Option<i64> {
         self.vals.lock().0.get(&name).copied()
     }
-    fn put(&self, name: i32, v: i64) {
+    pub fn put(&self, name: i32, v: i64) {
         self.vals.lock().0.insert(name, v);
     }
     /// SO_COOKIE: unique, given on first use.

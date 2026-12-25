@@ -402,6 +402,9 @@ static void wire(void) {
     leaves("fd71:0:0:4::1");
     leaves("fd71:0:0:5::1");
     leaves("ff05::1234");
+    ADD(NEW, "fd71:0:0:6::/64 type 9 table 255");
+    leaves("fd71:0:0:6::1");
+    DEL("fd71:0:0:6::/64 table 255");
     DEL("fd71:0:0:2::/64");
     leaves("fd71:0:0:2::1");
     DEL("fd71:0:0:5::/64");
@@ -556,6 +559,21 @@ int main(void) {
     ADD(NEW, "fd44::/64 type 7");
     ADD(NEW, "fd45::/64 type 7 dev 1");
     ADD(NEW, "fd46::/64 type 2 dev 1");
+    // An IPv4 address that changes leaves those alone.
+    struct ifreq q = {.ifr_name = "lo"};
+    struct sockaddr_in x4 = {AF_INET, 0, {inet_addr("127.0.0.3")}};
+    memcpy(&q.ifr_addr, &x4, sizeof x4);
+    printf("add 127.0.0.3: %s\n", name(ioctl(s, SIOCSIFADDR, &q) ? errno : 0));
+    // Many tables, each for a while.
+    int bad = 0;
+    for (int i = 1000; i < 1600; i++) {
+        char b[64];
+        sprintf(b, "fd48::/64 type 7 table %d", i);
+        bad += rt(RTM_NEWROUTE, NEW, b) != 0;
+        bad += rt(RTM_DELROUTE, 0, b) != 0;
+    }
+    listen6();
+    printf("add and del in 600 tables: %d failed\n", bad);
     dump();
     seteuid(1000);
     ADD(NEW, "fd50::/64 dev 1");

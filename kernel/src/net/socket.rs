@@ -758,6 +758,15 @@ fn family_mismatch(bound: Option<IpAddress>, dest: IpAddress) -> Option<Errno> {
 }
 
 /// Linux: sending/connecting to the unspecified address means the local host.
+/// Whether an address says nothing without an interface
+/// (__ipv6_addr_needs_scope_id): of link or interface scope.
+fn needs_scope(a: Ipv6Addr) -> bool {
+    match a.octets() {
+        [0xff, s, ..] => matches!(s & 15, 1 | 2),
+        _ => a.is_unicast_link_local(),
+    }
+}
+
 fn dest_ep(ip: IpAddress, port: u16) -> IpEndpoint {
     IpEndpoint::new(
         if ip.is_unspecified() {
@@ -1314,6 +1323,52 @@ impl InetSocket {
         )
     }
 
+    /// The interface it is bound to; 0: none.
+    fn dev(&self) -> u32 {
+        (self.timeouts.opts.get(super::sockopt::BINDTOIFINDEX)).unwrap_or(0) as u32
+    }
+
+    fn set_dev(&self, index: u32) {
+        (self.timeouts.opts).put(super::sockopt::BINDTOIFINDEX, index as i64);
+    }
+
+    /// Before a bind or `connect` to `a` with scope id `scope`: an address
+    /// of link scope binds the socket to its interface, and needs one.
+    fn take_scope(&self, a: Ipv6Addr, scope: u32, connect: bool) -> KResult<()> {
+        if !needs_scope(a) {
+            return Ok(());
+        }
+        let dev = self.dev();
+        if scope != 0 {
+            if connect && dev != 0 && dev != scope {
+                return Err(EINVAL);
+            }
+            self.set_dev(scope);
+        } else if connect && dev == 0 && a.is_multicast() {
+            self.set_dev(self.mc.st.lock().oif6);
+        }
+        match self.dev() {
+            0 => Err(EINVAL),
+            _ => Ok(()),
+        }
+    }
+
+    /// The address to send from to `a` out of `oif` (0: any).
+    fn source6(&self, a: Ipv6Addr, oif: u32) -> KResult<IpAddress> {
+        let e = self.ns.route6(a, oif)?;
+        e.src.map(IpAddress::Ipv6).ok_or(EADDRNOTAVAIL)
+    }
+
+    /// `a` with the scope id that getsockname and getpeername give it.
+    fn scoped(&self, a: SockAddr) -> SockAddr {
+        match a {
+            SockAddr::Inet6(ip, port, _) if needs_scope(ip) => {
+                SockAddr::Inet6(ip, port, self.dev())
+            }
+            a => a,
+        }
+    }
+
     /// Whether there is a route to `ip`, under SO_DONTROUTE a direct one.
     fn reachable(&self, ip: IpAddress) -> KResult<()> {
         self.ns.routable(ip)?;
@@ -1424,8 +1479,14 @@ impl InetSocket {
         if self.stream {
             return self.tcp_send(buf, flags, nonblock);
         }
+        let mut scope = 0;
         let dest = match to {
             Some(a) => {
+                if let SockAddr::Inet6(a, _, s) = a
+                    && needs_scope(a)
+                {
+                    scope = s;
+                }
                 let (ip, port) = self.ip_of(a)?;
                 let ep = dest_ep(ip, port);
                 self.lo.take(&self.ns, ep.addr)?;
@@ -1446,6 +1507,14 @@ impl InetSocket {
             // Connected: from the address picked then (inet_saddr).
             let local = self.st.lock().local;
             ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
+        }
+        if v6 {
+            let group = match dest.addr.is_multicast() {
+                true => self.mc.st.lock().oif6,
+                false => 0,
+            };
+            let given = [ctl.oif, scope, self.dev(), group];
+            ctl.oif = given.into_iter().find(|&i| i != 0).unwrap_or(0);
         }
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
@@ -1508,12 +1577,12 @@ impl InetSocket {
         }
         if ctl.oif == 0 {
             self.reachable(dest.addr)?;
-            if let IpAddress::Ipv6(a) = dest.addr
-                && ctl.src.is_none()
-                && bound.is_none()
-            {
-                ctl.src = self.ns.route6(a, 0)?.src.map(IpAddress::Ipv6);
-            }
+        }
+        if let IpAddress::Ipv6(a) = dest.addr
+            && ctl.src.is_none()
+            && bound.is_none_or(|b| self.is_group(b))
+        {
+            ctl.src = Some(self.source6(a, ctl.oif)?);
         }
         if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
             return Err(EINVAL);
@@ -1607,7 +1676,7 @@ impl InetSocket {
     fn routed_by(&self, dst: IpAddress, oif: u32) -> bool {
         match dst {
             IpAddress::Ipv4(a) => self.ns.route(a, 0).is_ok_and(|h| h.oif == oif),
-            IpAddress::Ipv6(a) => self.ns.route6(a, oif).is_ok(),
+            _ => false,
         }
     }
 
@@ -1620,13 +1689,13 @@ impl InetSocket {
     /// another interface, a local address (lo's) is lost on the wire. A
     /// source is then picked on the interface (inet_select_addr).
     fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl) -> KResult<OifRoute> {
+        if let IpAddress::Ipv6(a) = dst {
+            self.ns.route6(a, ctl.oif)?;
+            return Ok(OifRoute::Normal);
+        }
         let owner = self.ns.owner(dst);
         if owner == Some(ctl.oif) || owner.is_none() && self.routed_by(dst, ctl.oif) {
             return Ok(OifRoute::Normal);
-        }
-        if let IpAddress::Ipv6(a) = dst {
-            self.ns.route6(a, ctl.oif)?;
-            return Err(ENETUNREACH);
         }
         let lo = self.ns.is_loopback_link(ctl.oif);
         let r = match (owner.is_some(), lo) {
@@ -2628,9 +2697,22 @@ impl SocketOps for InetSocket {
     }
 
     fn bind(&self, addr: SockAddr) -> KResult<()> {
+        let scope = match addr {
+            SockAddr::Inet6(_, _, s) => s,
+            _ => 0,
+        };
         let (ip, port) = self.ip_of(addr)?;
         if self.stream {
             crate::landlock::check_port(port, crate::landlock::NET_BIND_TCP)?;
+        }
+        if let IpAddress::Ipv6(a) = ip
+            && !a.is_unspecified()
+        {
+            if self.stream && a.is_multicast() {
+                return Err(EINVAL);
+            }
+            self.take_scope(a, scope, false)?;
+            self.ns.check_own6(a, self.dev())?;
         }
         let local =
             self.ns.is_local(ip) || (!self.stream && ip.is_multicast()) || self.ns.is_broadcast(ip);
@@ -2654,18 +2736,19 @@ impl SocketOps for InetSocket {
     }
 
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
-        if let SockAddr::Inet6(a, _, 0) = addr {
-            // Of link scope, so on which one?
-            let group = a.is_multicast() && !self.stream && a.octets()[1] & 15 <= 2;
-            if (group || a.is_unicast_link_local())
-                && !self.timeouts.opts.on(super::sockopt::BINDTOIFINDEX)
-            {
-                return Err(EINVAL);
+        if let SockAddr::Inet6(a, _, scope) = addr {
+            if self.stream && a.is_multicast() {
+                return Err(ENETUNREACH);
             }
+            self.take_scope(a, scope, true)?;
         }
         if !self.stream {
             let remote = match addr {
-                SockAddr::Unspec => None,
+                SockAddr::Unspec => {
+                    // __udp_disconnect.
+                    self.set_dev(0);
+                    None
+                }
                 a => {
                     let (ip, port) = self.ip_of(a)?;
                     let ep = dest_ep(ip, port);
@@ -2678,6 +2761,7 @@ impl SocketOps for InetSocket {
                             self.mc_out(g, self.st.lock().bound)?;
                         }
                         _ if self.broadcast(ep.addr, 0)?.is_some() => {}
+                        IpAddress::Ipv6(_) => {}
                         _ => {
                             self.reachable(ep.addr)?;
                             if self.martian(src, ep.addr) {
@@ -2702,7 +2786,23 @@ impl SocketOps for InetSocket {
                 _ => None,
             };
             let from = match remote.map(|r| r.addr) {
-                Some(IpAddress::Ipv6(a)) => self.ns.route6(a, 0)?.src.map(IpAddress::Ipv6),
+                Some(IpAddress::Ipv6(a)) => {
+                    let oif = match (self.dev(), a.is_multicast()) {
+                        (0, true) => self.mc.st.lock().oif6,
+                        (i, _) => i,
+                    };
+                    let src = self.source6(a, oif);
+                    // Kept until a disconnect.
+                    let was = self
+                        .st
+                        .lock()
+                        .local
+                        .filter(|l| matches!(l, IpAddress::Ipv6(_)));
+                    match (src, was.or(bound)) {
+                        (Ok(_) | Err(EADDRNOTAVAIL), Some(s)) => Some(s),
+                        (r, _) => Some(r?),
+                    }
+                }
                 _ => many.map(IpAddress::Ipv4),
             };
             let mut st = self.st.lock();
@@ -2745,7 +2845,9 @@ impl SocketOps for InetSocket {
                     port: st.port,
                 },
             );
-            self.reachable(remote.addr)?;
+            if !matches!(remote.addr, IpAddress::Ipv6(_)) {
+                self.reachable(remote.addr)?;
+            }
             if self.is_group(remote.addr) {
                 return Err(ENETUNREACH);
             }
@@ -2756,8 +2858,11 @@ impl SocketOps for InetSocket {
                 return Err(EAFNOSUPPORT);
             }
             let mut local = local;
-            if let (None, IpAddress::Ipv6(a)) = (st.bound, remote.addr) {
-                local.addr = self.ns.route6(a, 0)?.src.map(IpAddress::Ipv6);
+            if let IpAddress::Ipv6(a) = remote.addr {
+                match st.bound {
+                    None => local.addr = Some(self.source6(a, self.dev())?),
+                    Some(_) => _ = self.ns.route6(a, self.dev())?,
+                }
             }
             let h = self.ns.with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(tune);
@@ -3031,7 +3136,7 @@ impl SocketOps for InetSocket {
             (_, Some(_)) if !self.stream && st.bound.is_none() => st.local.unwrap_or(unspec),
             _ => unspec,
         };
-        Ok(self.sa(ip, st.port))
+        Ok(self.scoped(self.sa(ip, st.port)))
     }
 
     fn peername(&self) -> KResult<SockAddr> {
@@ -3040,12 +3145,14 @@ impl SocketOps for InetSocket {
             if let Some(h) = st.handle {
                 let est = self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
                 if est {
-                    return st.remote.map(|e| self.ep_addr(e)).ok_or(ENOTCONN);
+                    let peer = st.remote.map(|e| self.scoped(self.ep_addr(e)));
+                    return peer.ok_or(ENOTCONN);
                 }
             }
             return Err(ENOTCONN);
         }
-        st.remote.map(|e| self.ep_addr(e)).ok_or(ENOTCONN)
+        let peer = st.remote.map(|e| self.scoped(self.ep_addr(e)));
+        peer.ok_or(ENOTCONN)
     }
 
     fn filter(&self) -> Option<&super::filter::SockFilter> {

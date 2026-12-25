@@ -29,6 +29,8 @@ const THROW: u8 = 9;
 
 /// The most routes per namespace: a dump must fit a netlink socket's queue.
 const MAX_ROUTES: usize = 1024;
+/// The most tables: empty ones go to make room.
+const MAX_TABLES: usize = 256;
 
 #[derive(Clone, PartialEq)]
 pub struct Entry {
@@ -162,7 +164,7 @@ pub struct Fib6 {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
     own: Vec<Entry>,
-    /// The tables made for routes; they stay.
+    /// The tables made for routes; they stay as long as there is room.
     tables: Vec<u32>,
     /// How many routes were removed (fib_discarded_routes).
     gone: usize,
@@ -311,10 +313,14 @@ impl Fib6 {
         if how.replace && !how.create {
             return Err(ENOENT);
         }
-        if self.list.len() >= MAX_ROUTES {
-            return Err(ENOMEM);
-        }
         if !self.tables.contains(&new.table) {
+            if self.tables.len() >= MAX_TABLES {
+                let used = |t: &u32| self.list.iter().any(|e| e.table == *t);
+                self.tables.retain(used);
+            }
+            if self.tables.len() >= MAX_TABLES {
+                return Err(ENOMEM);
+            }
             self.tables.push(new.table);
         }
         self.list.insert(at, new);
@@ -360,7 +366,9 @@ impl Fib6 {
             let mut last = None;
             for e in self.list.iter().filter(|e| e.table == table) {
                 // The stack knows its addresses, and has one link for groups.
+                // A local table's THROW leaves it to main.
                 if e.dst.address().is_multicast()
+                    || e.ty == THROW && table != MAIN
                     || e.ty == LOCAL && e.proto == PROTO_KERNEL
                     || last.replace(e.dst) == Some(e.dst)
                     || table == MAIN && near.iter().any(|n| n.contains_subnet(&e.dst))
@@ -591,6 +599,10 @@ impl NetNs {
             let links = self.links.lock();
             let mut fib = self.fib6.lock();
             check(&links, &fib, &mut e)?;
+            // The kernel's own always have room.
+            if fib.list.len() >= MAX_ROUTES {
+                return Err(ENOMEM);
+            }
             let (i, flags) = fib.insert(e, how)?;
             let r = fib.list[i].route(fib.hops(i));
             self.note_route(true, flags, &r, by);
@@ -617,11 +629,29 @@ impl NetNs {
         fib.list.iter().any(|e| e.route(Vec::new()) == *r)
     }
 
-    /// The routes out of interface `oif`, hop by hop.
-    pub(super) fn routes6_by(&self, oif: u32) -> Vec<Route> {
-        let fib = self.fib6.lock();
+    /// Interface `oif` goes down: take its routes, hop by hop (fib6_ifdown).
+    pub(super) fn take_routes6(&self, oif: u32) -> Vec<Route> {
+        let mut fib = self.fib6.lock();
         let by = fib.list.iter().filter(|e| e.oif == oif);
-        by.map(|e| e.route(Vec::new())).collect()
+        let v: Vec<Route> = by.map(|e| e.route(Vec::new())).collect();
+        fib.list.retain(|e| e.oif != oif);
+        // Put in again by the next `sync_routes6` that finds it up.
+        fib.own.retain(|e| e.oif != oif);
+        fib.gone += v.len();
+        v
+    }
+
+    /// Whether a socket on `dev` (0: any) may bind to `ip`.
+    pub fn check_own6(&self, ip: Ipv6Addr, dev: u32) -> KResult<()> {
+        let links = self.links.lock();
+        if dev != 0 && !links.iter().any(|l| l.index == dev) {
+            return Err(ENODEV);
+        }
+        let near = ip.is_unicast_link_local();
+        match ip.is_multicast() || !near || is_own(&links, ip, dev) {
+            true => Ok(()),
+            false => Err(EADDRNOTAVAIL),
+        }
     }
 
     /// Bring the routes in line with the interfaces and their addresses.
@@ -633,8 +663,6 @@ impl NetNs {
         for o in old.iter().filter(|o| !own.contains(o)) {
             fib.list.retain(|e| e != o);
         }
-        // fib6_ifdown.
-        (fib.list).retain(|e| links.iter().any(|l| l.index == e.oif && l.up));
         fib.gone += n - fib.list.len();
         // rt6_remove_prefsrc.
         for e in fib.list.iter_mut() {
