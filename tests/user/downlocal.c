@@ -210,6 +210,38 @@ int main(void) {
     use("10.4.9.1"), use("10.4.9.7"), use("fd04:9::1"), use("10.4.8.1"), use("fd04:8::1");
     addr(1, "10.4.9.1", 24, 1), addr(1, "10.4.8.1", 24, 1), addr(1, "fd04:9::1", 64, 1), addr(1, "fd04:8::1", 64, 1);
     dump();
+    // Added to an interface, or removed, while a socket has it.
+    addr(0, "10.4.9.1", 24, 1);
+    link_("eth0", 1);
+    static const struct {
+        const char *what;
+        int plen, dev;
+    } way[] = {{"lo /32", 32, 1}, {"lo /24", 24, 1}, {"eth0 /32", 32, 2}, {"eth0 down /24", 24, 2}};
+    for (unsigned i = 0; i < 4; i++) {
+        printf("on %s\n", way[i].what);
+        if (i == 3)
+            link_("eth0", 0);
+        for (int first = 0; first < 2; first++) {
+            socklen_t l;
+            struct sockaddr_storage d = at("10.4.9.7", 7300 + i * 2 + first, &l);
+            if (first)
+                addr(0, "10.4.9.7", way[i].plen, way[i].dev);
+            int a = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_DGRAM, 0);
+            printf("  bind %s\n", err(bind(a, (void *)&d, l)));
+            addr(first, "10.4.9.7", way[i].plen, way[i].dev);
+            struct pollfd p = {a, POLLIN, 0};
+            int r = sendto(c, "x", 1, 0, (void *)&d, l);
+            printf("  it: send %s", err(r));
+            printf(", arrives %d\n", poll(&p, 1, 200));
+            close(a), close(c);
+            use("10.4.9.7");
+            if (!first)
+                addr(1, "10.4.9.7", way[i].plen, way[i].dev);
+        }
+    }
+    use("10.4.9.7");
+    addr(1, "10.4.9.1", 24, 1);
+    use("10.4.9.7");
     printf("done\n");
     return 0;
 }

@@ -70,7 +70,7 @@ pub struct Stack {
     /// 127/8 addresses besides 127.0.0.1 held by sockets, with counts: the
     /// stack takes them as its own (not shown on lo) while lo has
     /// 127.0.0.1/8 and there is room.
-    lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
+    lo_extra: alloc::collections::BTreeMap<[u8; 4], Hold>,
     /// Which of `fib::push_routes`' lists it has.
     routes_made: u64,
     /// Which of `sync_addrs`' lists it has.
@@ -453,7 +453,7 @@ impl NetNs {
                 return;
             }
             s.addrs_made = made;
-            let extra: Vec<[u8; 4]> = s.lo_extra.keys().copied().collect();
+            let extra = &mut s.lo_extra;
             s.iface.update_ip_addrs(|a| {
                 a.clear();
                 // smoltcp holds unicast addresses only (it panics on others).
@@ -474,18 +474,14 @@ impl NetNs {
                         });
                     }
                 }
-                // Further 127/8 addresses, while lo has 127.0.0.1/8 (as
-                // many as the stack has room for).
-                // The same for those of its other subnets.
-                let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
-                let has8 = a.contains(&lo8);
-                for k in extra.iter() {
+                // Further addresses of lo's subnets, as many as the stack
+                // has room for.
+                for (k, hold) in extra.iter_mut() {
                     let ip = Ipv4Addr::from(*k);
-                    let on = match ip.is_loopback() {
-                        true => has8,
-                        false => lo_up && addr::on_lo(&links, ip) && !v4.contains(k),
-                    };
-                    if on && a.push(held(ip)).is_ok() {
+                    // Not one that an interface has itself by now.
+                    let on = lo_up && addr::on_lo(&links, ip) && !v4.contains(k);
+                    hold.placed = on && a.push(held(ip)).is_ok();
+                    if hold.placed {
                         v4.push(*k);
                     }
                 }
@@ -620,6 +616,11 @@ impl NetNs {
         links
             .iter()
             .find(|l| l.addrs.iter().any(|c| c.address() == ip && c.usable()))
+            // All of lo's subnets are its.
+            .or_else(|| match ip {
+                IpAddress::Ipv4(a) if addr::on_lo(&links, a) => links.iter().find(lo),
+                _ => None,
+            })
             .map(|l| l.index)
     }
 
@@ -943,14 +944,14 @@ impl Stack {
     /// Take a hold on 127/8 address `a` (not 127.0.0.1): the first puts it
     /// on the stack, or fails with EADDRNOTAVAIL when the stack has no
     /// room (smoltcp's address list is fixed-size).
-    pub(crate) fn hold_lo(&mut self, a: Ipv4Addr) -> crate::errno::KResult<()> {
+    pub(crate) fn hold_lo(&mut self, a: Ipv4Addr, on: bool) -> crate::errno::KResult<()> {
         let k = a.octets();
-        if let Some(n) = self.lo_extra.get_mut(&k) {
-            *n += 1;
+        if let Some(h) = self.lo_extra.get_mut(&k) {
+            h.count += 1;
             return Ok(());
         }
-        let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
-        if self.iface.ip_addrs().contains(&lo8) {
+        let placed = on && !self.iface.has_ip_addr(a);
+        if placed {
             let mut ok = false;
             self.iface.update_ip_addrs(|v| {
                 ok = v.push(held(a)).is_ok();
@@ -960,22 +961,25 @@ impl Stack {
             }
             self.dev.add_local(k);
         }
-        self.lo_extra.insert(k, 1);
+        self.lo_extra.insert(k, Hold { count: 1, placed });
         Ok(())
     }
 
-    /// Drop a hold taken by hold_lo; the last takes it off the stack.
+    /// Drop a hold taken by hold_lo; the last takes the address off the stack
+    /// again, unless an interface has it.
     pub(crate) fn release_lo(&mut self, a: Ipv4Addr) {
         let k = a.octets();
-        match self.lo_extra.get_mut(&k) {
-            Some(n) if *n > 1 => *n -= 1,
-            Some(_) => {
-                self.lo_extra.remove(&k);
-                let c = held(a);
-                self.iface.update_ip_addrs(|v| v.retain(|x| *x != c));
-                self.dev.remove_local(k);
-            }
-            None => {}
+        let Some(h) = self.lo_extra.get_mut(&k) else {
+            return;
+        };
+        h.count -= 1;
+        if h.count > 0 {
+            return;
+        }
+        if self.lo_extra.remove(&k).is_some_and(|h| h.placed) {
+            let c = held(a);
+            self.iface.update_ip_addrs(|v| v.retain(|x| *x != c));
+            self.dev.remove_local(k);
         }
     }
 
@@ -1164,6 +1168,13 @@ pub fn tick() {
     }
 }
 
+/// Sockets' holds on an address of lo's subnets.
+struct Hold {
+    count: usize,
+    /// It is on the stack for them, not as an interface's own.
+    placed: bool,
+}
+
 /// How the stack has a held address of lo's subnets.
 fn held(a: Ipv4Addr) -> IpCidr {
     IpCidr::new(a.into(), if a.is_loopback() { 8 } else { 32 })
@@ -1182,18 +1193,20 @@ impl LoHolds {
         if a == Ipv4Addr::LOCALHOST {
             return Ok(());
         }
-        if !a.is_loopback() {
+        // Also one that an interface has: it may lose it.
+        let on = {
             let links = ns.links.lock();
-            let own = |l: &Link| l.addrs.iter().any(|o| o.address() == ip);
-            if links.iter().any(own) || !addr::on_lo(&links, a) {
+            let has = addr::on_lo(&links, a);
+            if !a.is_loopback() && !has {
                 return Ok(());
             }
-        }
+            has && links.iter().any(|l| l.up && l.flags & IFF_LOOPBACK != 0)
+        };
         let mut v = self.0.lock();
         if v.contains(&a) {
             return Ok(());
         }
-        ns.with(|s| s.hold_lo(a))?;
+        ns.with(|s| s.hold_lo(a, on))?;
         v.push(a);
         Ok(())
     }
