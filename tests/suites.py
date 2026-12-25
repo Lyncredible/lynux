@@ -5103,6 +5103,8 @@ def register(test):
         'small: unacked 8 notsent 0 delivered 1 rate 0 out 8',
         'small: unacked 0 acked 81',
         'small: the end delivered 1',
+        'small: before the reset unacked 1',
+        'small: reset state 7 unacked 0 lost 0 retrans 0',
         'after resets: 0 wrong, 0 without rtt',
         'TEST PASS tcpinfo',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

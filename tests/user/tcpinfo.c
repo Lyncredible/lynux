@@ -143,6 +143,24 @@ static void small(int l, struct sockaddr_in *a) {
     printf("small: the end delivered %u\n", get(c).tcpi_delivered - was);
     close(c);
     close(s);
+    // Reset with something unacknowledged: nothing is outstanding.
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)a, sizeof *a);
+    s = accept(l, 0, 0);
+    usleep(50000);
+    setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &f, sizeof f);
+    send(c, "0123456789", 10, 0);
+    struct linger g = {1, 0};
+    setsockopt(s, SOL_SOCKET, SO_LINGER, &g, sizeof g);
+    printf("small: before the reset unacked %u\n", get(c).tcpi_unacked);
+    close(s);
+    usleep(50000);
+    i = get(c);
+    printf("small: reset state %u unacked %u lost %u retrans %u\n", i.tcpi_state, i.tcpi_unacked, i.tcpi_lost,
+           i.tcpi_retrans);
+    s = -1;
+    close(c);
+    close(s);
 }
 
 static unsigned short sum(const void *p, int n, unsigned s) {

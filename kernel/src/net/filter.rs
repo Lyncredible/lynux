@@ -589,16 +589,18 @@ impl SockFilter {
     }
 }
 
+pub fn is_loopback(a: smoltcp::wire::IpAddress) -> bool {
+    match a {
+        smoltcp::wire::IpAddress::Ipv4(a) => a.is_loopback(),
+        smoltcp::wire::IpAddress::Ipv6(a) => a.is_loopback(),
+    }
+}
+
 /// The receiving device Linux would report for a packet from `src` to
 /// `dst`: loopback (ifindex 1, ARPHRD_LOOPBACK), also for what a host sends
 /// itself, or the NIC (2, ARPHRD_ETHER).
 pub fn dev_for(src: smoltcp::wire::IpAddress, dst: smoltcp::wire::IpAddress) -> (u32, u16) {
-    use smoltcp::wire::IpAddress;
-    let lo = |a| match a {
-        IpAddress::Ipv4(a) => a.is_loopback(),
-        IpAddress::Ipv6(a) => a.is_loopback(),
-    };
-    if lo(src) || lo(dst) || src == dst {
+    if is_loopback(src) || is_loopback(dst) || src == dst {
         (1, 772)
     } else {
         (2, 1)
