@@ -187,6 +187,16 @@ int main(void) {
     printf("\n");
     STEP("mcast filter", setsockopt(s, IPPROTO_IP, MCAST_MSFILTER, b, GROUP_FILTER_SIZE(1)));
     STEP("mcast filter short", setsockopt(s, IPPROTO_IP, MCAST_MSFILTER, b, GROUP_FILTER_SIZE(1) - 1));
+    int two = sock();
+    src(two, IP_ADD_SOURCE_MEMBERSHIP, G, A2, LO);
+    src(two, IP_ADD_SOURCE_MEMBERSHIP, G, A3, LO);
+    join(two, IP_ADD_MEMBERSHIP, "239.9.9.9");
+    src(two, IP_BLOCK_SOURCE, "239.9.9.9", A1, LO);
+    char line[200];
+    FILE *mf = fopen("/proc/net/mcfilter", "r");
+    while (fgets(line, sizeof line, mf))
+        printf("|%s", line);
+    fclose(mf);
     int t = socket(AF_INET, SOCK_STREAM, 0);
     printf("tcp: %s", err(src(t, IP_ADD_SOURCE_MEMBERSHIP, G, A1, LO)));
     printf(", %s\n", err(src(t, IP_BLOCK_SOURCE, G, A1, LO)));

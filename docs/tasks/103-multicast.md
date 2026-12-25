@@ -36,7 +36,7 @@ memberships and a queue of received multicast datagrams.
 - [ ] No IGMP reports or queries on the wire.
 - [x] IPv4 source filters: IP_{ADD,DROP}_SOURCE_MEMBERSHIP,
   IP_{BLOCK,UNBLOCK}_SOURCE, IP_MSFILTER and the MCAST_ forms (test
-  `mcsrc` matches Linux).
+  `mcsrc` matches Linux), listed in /proc/net/mcfilter.
 - [ ] IPv6 source filters.
 - [ ] Fragmented IPv4 multicast (over 1472 bytes on eth0) is dropped.
 - [x] IPv6 multicast options as Linux's ipv6_setsockopt: IPV6_MULTICAST_

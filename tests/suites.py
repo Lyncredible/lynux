@@ -5283,6 +5283,10 @@ def register(test):
         'get filter 3: ok mode 1 num 10 len 528',
         "mcast filter: ok [ok include 1 len 20: 127.0.0.2] got '2'",
         "mcast filter short: EINVAL [ok include 1 len 20: 127.0.0.2] got '2'",
+        '|Idx Device        MCA        SRC    INC    EXC',
+        '|  1     lo 0xef090909 0x7f000001      0      1',
+        '|  1     lo 0xef010203 0x7f000002      2      0',
+        '|  1     lo 0xef010203 0x7f000003      1      0',
         'tcp: ok, EINVAL',
         'TEST PASS mcsrc',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

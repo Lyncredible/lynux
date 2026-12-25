@@ -313,6 +313,34 @@ pub fn host_groups(ns: u64, ifindex: u32, up: bool) -> Vec<(Ipv4Addr, usize)> {
     out
 }
 
+/// The sources sockets named for the groups on interface `ifindex`, with
+/// how many want each and how many refuse it.
+pub fn host_sources(ns: u64, ifindex: u32) -> Vec<(Ipv4Addr, Ipv4Addr, u32, u32)> {
+    let socks = members(ns);
+    let mut out = Vec::new();
+    for (addr, _) in host_groups(ns, ifindex, false) {
+        let first = out.len();
+        for m in &socks {
+            let mut st = m.st.lock();
+            let Some(g) = st.group(addr, ifindex) else {
+                continue;
+            };
+            for &src in g.srcs.iter().flatten() {
+                let i = match out[first..].iter().position(|e: &(_, _, _, _)| e.1 == src) {
+                    Some(i) => first + i,
+                    None => {
+                        out.push((addr, src, 0, 0));
+                        out.len() - 1
+                    }
+                };
+                out[i].2 += g.include as u32;
+                out[i].3 += !g.include as u32;
+            }
+        }
+    }
+    out
+}
+
 /// Whether the host is a member of `group` on interface `ifindex`, for
 /// datagrams from `src` (ip_check_mc_rcu).
 fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bool {

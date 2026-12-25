@@ -551,6 +551,22 @@ fn fib_triestat(ns: &NetNs) -> String {
     out
 }
 
+/// /proc/net/mcfilter: the sources of multicast memberships.
+fn mcfilter(ns: &NetNs) -> String {
+    let mut s = String::from("Idx Device        MCA        SRC    INC    EXC\n");
+    for l in ns.links.lock().clone() {
+        for (g, src, inc, exc) in super::mcast::host_sources(ns.id, l.index) {
+            let (g, src) = (g.to_bits(), src.to_bits());
+            let _ = writeln!(
+                s,
+                "{:3} {:>6} {g:#010x} {src:#010x} {inc:6} {exc:6}",
+                l.index, l.name
+            );
+        }
+    }
+    s
+}
+
 /// igmp as Linux's igmp_mc_seq_show: per interface its IPv4 groups,
 /// newest first. No reports are sent, so timers and reporter stay 0.
 fn igmp(ns: &NetNs) -> String {
@@ -1309,7 +1325,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "ip6_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags\n".into(),
         "ip_mr_cache" => "Group    Origin   Iif     Pkts    Bytes    Wrong Oifs\n".into(),
         "ip_mr_vif" => "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags Local    Remote\n".into(),
-        "mcfilter" => "Idx Device        MCA        SRC    INC    EXC\n".into(),
+        "mcfilter" => mcfilter(ns),
         "mcfilter6" => "Idx Device                Multicast Address                   Source Address    INC    EXC\n".into(),
         "wireless" => "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n".into(),
         _ => return None,
