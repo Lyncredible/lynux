@@ -113,6 +113,8 @@ struct QState {
     closed: bool,
     /// The owner shut down reading: sends fail with EPIPE.
     no_read: bool,
+    /// The peer closed with data unread: the owner's ECONNRESET, once.
+    reset: bool,
 }
 
 /// Receive queue of one socket.
@@ -134,6 +136,10 @@ impl Queue {
     fn wake(&self) {
         self.wq.wake_all();
         poll_wake();
+    }
+    /// Take the pending ECONNRESET.
+    fn take_reset(&self) -> bool {
+        core::mem::take(&mut self.st.lock().reset)
     }
     /// The owning socket's fasync list.
     fn key(&self) -> usize {
@@ -385,9 +391,29 @@ impl UnixSocket {
         }
     }
 
+    /// A send found the datagram peer dead: no longer connected, and what
+    /// it sent is dropped (unix_dgram_disconnected).
+    fn peer_gone(&self) {
+        let mut i = self.inner.lock();
+        if i.dgram_peer
+            .as_ref()
+            .is_none_or(|(w, _)| w.strong_count() > 0)
+        {
+            return;
+        }
+        i.dgram_peer = None;
+        let mut q = self.rx.st.lock();
+        q.bytes = 0;
+        let old = core::mem::take(&mut q.msgs);
+        drop(q);
+        drop(i);
+        drop(old);
+        self.rx.wake();
+    }
+
     /// Destination queue and our name for a send.
     fn target(&self, to: Option<SockAddr>) -> KResult<(Arc<Queue>, Option<Arc<UnixSocket>>)> {
-        let mut i = self.inner.lock();
+        let i = self.inner.lock();
         if self.ty != DGRAM {
             if i.shut_wr {
                 return Err(EPIPE);
@@ -411,7 +437,8 @@ impl UnixSocket {
                     Some(d) => d,
                     // Gone: refused once, then no longer connected.
                     None => {
-                        i.dgram_peer = None;
+                        drop(i);
+                        self.peer_gone();
                         return Err(ECONNREFUSED);
                     }
                 },
@@ -428,20 +455,31 @@ impl UnixSocket {
 impl Drop for UnixSocket {
     fn drop(&mut self) {
         let me = self as *const UnixSocket;
+        let unread = !self.rx.st.lock().msgs.is_empty();
+        let i = self.inner.get_mut();
+        // The peer first: a sender waiting for room looks for its reset
+        // once it sees `closed`.
+        if let Conn::Connected { tx, .. } = &i.conn {
+            let mut t = tx.st.lock();
+            t.eof = true;
+            t.reset |= unread;
+            drop(t);
+            tx.wake();
+            crate::fasync::kill(tx.key(), crate::fasync::POLL_HUP);
+        }
         let mut q = self.rx.st.lock();
         q.closed = true;
         let dropped: Vec<Msg> = q.msgs.drain(..).collect();
         q.bytes = 0;
         drop(q);
         drop(dropped); // in-flight fds closed here
-        let i = self.inner.get_mut();
-        if let Conn::Connected { tx, .. } = &i.conn {
-            tx.st.lock().eof = true;
-            tx.wake();
-            crate::fasync::kill(tx.key(), crate::fasync::POLL_HUP);
-        }
         if let Conn::Listening { backlog, .. } = &mut i.conn {
-            backlog.clear(); // pending connections see EOF/ECONNRESET
+            // Connections never accepted are reset.
+            for s in backlog.drain(..) {
+                if let Conn::Connected { tx, .. } = &s.inner.lock().conn {
+                    tx.st.lock().reset = true;
+                }
+            }
         }
         if i.name.starts_with('@') {
             let k = alloc::format!("{:x}:{}", self.net.id, i.name);
@@ -698,7 +736,10 @@ impl SocketOps for UnixSocket {
         anc: Ancillary,
     ) -> KResult<usize> {
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        // `dst` keeps the receiving socket alive while queueing.
+        if self.ty != STREAM && self.rx.take_reset() {
+            return Err(ECONNRESET);
+        }
+        let named = to.is_some();
         let (q, dst) = self.target(to)?;
         // A stream has no empty messages, not even for descriptors.
         if self.ty == STREAM && buf.is_empty() {
@@ -718,6 +759,8 @@ impl SocketOps for UnixSocket {
         if no_rights {
             return Err(EPERM);
         }
+        // Not kept while waiting: its closing ends the wait.
+        drop(dst);
         let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
             if buf.len() > CAP {
@@ -731,11 +774,14 @@ impl SocketOps for UnixSocket {
                 Some(k) => &buf[..k],
             };
             let mut anc = Some(anc);
-            return wait(&[&q.wq], dl, || {
+            let r = wait(&[&q.wq], dl, || {
                 let mut s = q.st.lock();
                 if s.closed {
+                    drop(s);
                     return Some(Err(if self.ty == DGRAM {
                         ECONNREFUSED
+                    } else if self.rx.take_reset() {
+                        ECONNRESET
                     } else {
                         EPIPE
                     }));
@@ -762,22 +808,33 @@ impl SocketOps for UnixSocket {
                 q.ready();
                 Some(Ok(sent))
             });
+            if r == Err(ECONNREFUSED) && !named {
+                self.peer_gone();
+            }
+            return r;
         }
         // Stream: queue as much as fits, blocking for the rest unless non-blocking.
         let mut done = 0;
         let mut fds = Some(anc.fds);
+        // Past the start, a reset is reported before EPIPE.
+        let mut waited = false;
         loop {
             let r = wait(&[&q.wq], dl, || {
                 let shut_wr = self.inner.lock().shut_wr;
                 let mut s = q.st.lock();
                 if s.closed || s.no_read || shut_wr {
-                    return Some(Err(EPIPE));
+                    drop(s);
+                    let reset = (waited || done > 0) && self.rx.take_reset();
+                    return Some(Err(if reset { ECONNRESET } else { EPIPE }));
                 }
-                let room = CAP.saturating_sub(s.bytes);
-                if room == 0 {
+                // With any room left a whole piece goes in, as large as
+                // Linux's buffers (SKB_MAX_HEAD and UNIX_SKB_FRAGS_SZ).
+                const PIECE: usize = 4096 - 320 + 32768;
+                if s.bytes >= CAP {
+                    waited = true;
                     return if nb { Some(Err(EAGAIN)) } else { None };
                 }
-                let k = room.min(buf.len() - done);
+                let k = PIECE.min(buf.len() - done);
                 s.bytes += k;
                 s.msgs.push_back(Msg {
                     data: buf[done..done + k].to_vec(),
@@ -839,6 +896,9 @@ impl SocketOps for UnixSocket {
                 // `inner` before the queue, as poll (lock order).
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
+                if core::mem::take(&mut s.reset) {
+                    return Some(Err(ECONNRESET));
+                }
                 // SO_PEEK_OFF: past what earlier peeks saw.
                 let from_off = opts.peek_off().filter(|_| peek);
                 let mut skip = from_off.unwrap_or(0);
@@ -907,6 +967,9 @@ impl SocketOps for UnixSocket {
                     i += 1;
                 }
                 if i == s.msgs.len() {
+                    if done == 0 && core::mem::take(&mut s.reset) {
+                        return Some(Err(ECONNRESET));
+                    }
                     if s.eof || shut_rd || done > 0 && !waitall {
                         return Some(Ok(true));
                     }
@@ -1042,8 +1105,10 @@ impl SocketOps for UnixSocket {
         let peer = self.peer_of();
         let i = self.inner.lock();
         Ok(match (level, name) {
-            (1, 3) => int_opt(self.ty as i32),      // SO_TYPE
-            (1, 4) => int_opt(0),                   // SO_ERROR
+            (1, 3) => int_opt(self.ty as i32), // SO_TYPE
+            // SO_ERROR
+            (1, 4) if self.rx.take_reset() => int_opt(ECONNRESET.0),
+            (1, 4) => int_opt(0),
             (1, 7) | (1, 8) => int_opt(CAP as i32), // SO_SNDBUF/RCVBUF
             (1, 16) => int_opt(i.passcred as i32),  // SO_PASSCRED
             (1, 17) => {
@@ -1116,12 +1181,12 @@ impl Node for UnixSocket {
         // both, or two ends polling at once on two CPUs deadlock.
         // `no_rd`: Linux's RCV_SHUTDOWN. As SEND_SHUTDOWN, the peer's
         // shutdown sets it too, the other way round, on a connection.
-        let (readable, no_rd) = {
+        let (readable, no_rd, reset) = {
             let rx = self.rx.st.lock();
             let no_rd = rx.eof || i.shut_rd;
-            (!rx.msgs.is_empty() || no_rd, no_rd)
+            (!rx.msgs.is_empty() || no_rd, no_rd, rx.reset)
         };
-        let mut ev = 0;
+        let mut ev = if reset { POLLERR } else { 0 };
         match &i.conn {
             Conn::Listening { backlog, .. } => {
                 if !backlog.is_empty() {

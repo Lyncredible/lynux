@@ -275,7 +275,12 @@ fn discards(f: &File, flags: u32) -> bool {
 /// unix senders (Linux leaves msg_namelen 0).
 fn source(f: &File, from: &SockAddr, flags: u32) -> Vec<u8> {
     const MSG_ERRQUEUE: u32 = 0x2000;
-    let unnamed = matches!(from, SockAddr::Unix(p) if p.is_empty());
+    let unnamed = match from {
+        SockAddr::Unix(p) => p.is_empty(),
+        // A UDP receive ended by shutdown.
+        SockAddr::Unspec => flags & MSG_ERRQUEUE == 0,
+        _ => false,
+    };
     if unnamed || ops(f).is_tcp() && flags & MSG_ERRQUEUE == 0 {
         return Vec::new();
     }
