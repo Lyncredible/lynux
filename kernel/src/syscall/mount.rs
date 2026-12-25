@@ -222,9 +222,11 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         if !path::is_ours(&t.mnt) {
             return Err(EINVAL);
         }
-        let info = path::mount_of(&t.node).ok_or(EINVAL)?;
+        if !t.mnt.is_root(&t.node) {
+            return Err(EINVAL);
+        }
+        let info = path::mount_with_flags(&t.mnt).ok_or(EINVAL)?;
         let dev = t.mnt.dev();
-        let target = path::abs_path(&path::root_path(), &t.path);
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
         if flags & MS_BIND == 0 {
             path::sb_admin(dev)?;
@@ -250,21 +252,17 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(dev, ro);
         }
-        let was = path::mounts()
-            .into_iter()
-            .rev()
-            .find(|m| m.target == target);
-        if ro && !was.as_ref().is_some_and(|m| m.ro) && path::mount_has_writers(&target) {
+        if ro && !info.ro && path::mount_has_writers(&info.target) {
             return Err(EBUSY);
         }
         // The access time flags stay unless one is given.
         const TIMES: u64 = path::ATTR_ATIME | path::ATTR_NODIRATIME;
         let attrs = if flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0 {
-            attrs & !TIMES | was.map_or(0, |m| m.attrs) & TIMES
+            attrs & !TIMES | info.attrs & TIMES
         } else {
             attrs
         };
-        path::set_mount_flags_at(&target, ro, attrs)?;
+        path::set_mount_flags(&t.mnt, ro, attrs)?;
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {

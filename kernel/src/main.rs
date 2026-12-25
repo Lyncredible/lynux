@@ -177,7 +177,7 @@ fn init_rootfs(boot: &BootInfo) {
     }
 }
 
-/// `root=/dev/vdX [ro]`: use an ext2/3 volume as the root filesystem
+/// `root=/dev/vdX [ro]`: use an ext2/3/4 volume as the root filesystem
 /// (replacing the initramfs, which is then only a fallback).
 fn mount_disk_root(cmdline: &str) {
     let Some(dev) = cmdline.split(' ').find_map(|a| a.strip_prefix("root=")) else {
@@ -201,7 +201,7 @@ fn mount_disk_root(cmdline: &str) {
                 root: "/".into(),
                 source: dev.into(),
                 target: "/".into(),
-                fstype: "ext3".into(),
+                fstype: f.auto_type().into(),
                 ro,
                 attrs: 0,
                 dev: rdev,
