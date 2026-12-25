@@ -2809,8 +2809,13 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     while total < count {
         let want = ((count - total) as usize).min(CHUNK);
         let n = match off {
-            Some(o) => fi.node.read_at(o, &mut buf[..want], false)?,
-            None => fi.read(&mut buf[..want])?,
+            Some(o) => fi.node.read_at(o, &mut buf[..want], false),
+            None => fi.read(&mut buf[..want]),
+        };
+        // What was sent before an error counts.
+        let n = match n {
+            Err(_) if total > 0 => break,
+            n => n?,
         };
         if fi.node.kind() == Kind::File {
             fi.accessed();
@@ -2818,7 +2823,22 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
         if n == 0 {
             break;
         }
-        let w = fo.write(&buf[..n])?;
+        let sent = fo.write(&buf[..n]);
+        let w = *sent.as_ref().unwrap_or(&0);
+        if off.is_none() && w < n && !fi.node.is_stream() {
+            // Only what was sent is read.
+            let mut p = fi.pos.lock();
+            *p = p.saturating_sub((n - w) as u64);
+        }
+        if let Err(e) = sent {
+            if total > 0 {
+                break;
+            }
+            if e == EPIPE {
+                super::net::sigpipe(&fo);
+            }
+            return Err(e);
+        }
         total += w as u64;
         if let Some(o) = off.as_mut() {
             *o += w as u64;

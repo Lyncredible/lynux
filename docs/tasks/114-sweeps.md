@@ -29,8 +29,8 @@ type x command):
 - [x] net.core.{r,w}mem_{default,max} set the buffer sizes and their limits;
   shutdown of unix sockets reaches the peer both ways. Test: `sockbuf`
   (matches Linux).
-- [ ] A UDP socket's own shutdown: sends after SHUT_WR (EPIPE), poll, and
-  ENOTCONN when unconnected.
+- [x] A UDP socket's own shutdown; unix sockets closed with data unread give
+  ECONNRESET once. Test: `sockshut` (matches Linux).
 - [ ] Still without their effect: SO_BINDTODEVICE (but for binding and
   loopback, `sockbuf`), buffer sizes (but packet sockets'), SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE,
   SO_TIMESTAMPING's transmit times, SO_RCVMARK and SO_RCVPRIORITY on raw and

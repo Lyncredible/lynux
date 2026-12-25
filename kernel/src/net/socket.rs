@@ -826,6 +826,8 @@ pub struct InetSocket {
     errors: Arc<super::icmperr::Errors>,
     /// St.shut_rd, for a receive holding the stack's lock.
     shut_rd: core::sync::atomic::AtomicBool,
+    /// Shut down for writing (UDP; a TCP socket's state tells).
+    shut_wr: core::sync::atomic::AtomicBool,
     lo: super::LoHolds,
     /// IPv4 multicast state (AF_INET sockets).
     mc: Arc<super::mcast::Mc>,
@@ -987,6 +989,7 @@ impl InetSocket {
             filter,
             errors: Arc::new(super::icmperr::Errors::new(v6)),
             shut_rd: Default::default(),
+            shut_wr: Default::default(),
             lo: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
@@ -1318,6 +1321,9 @@ impl InetSocket {
             if let Some(e) = self.errors.take() {
                 return Err(e);
             }
+            if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(EPIPE);
+            }
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
         let mut via_lo = false;
@@ -1348,6 +1354,9 @@ impl InetSocket {
         wait(self.timeouts.send.deadline(), || {
             if let Some(e) = self.errors.take() {
                 return Some(Err(e));
+            }
+            if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+                return Some(Err(EPIPE));
             }
             let mut st = self.st.lock();
             self.ns.with(|s| {
@@ -2243,6 +2252,10 @@ impl InetSocket {
                             return Some(Ok((len, self.ep_addr(from), fl, meta)));
                         }
                         Err(_) if nonblock => return Some(Err(EAGAIN)),
+                        // Shut down: ends a wait.
+                        Err(_) if self.shut_rd.load(core::sync::atomic::Ordering::Relaxed) => {
+                            return Some(Ok((0, SockAddr::Unspec, 0, RxMeta::default())));
+                        }
                         Err(_) => return None,
                     }
                 }
@@ -2670,14 +2683,26 @@ impl SocketOps for InetSocket {
 
     fn shutdown(&self, how: u32) -> KResult<()> {
         let mut st = self.st.lock();
-        let h = st.handle.ok_or(ENOTCONN)?;
+        if !self.stream && how != 0 {
+            self.shut_wr
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+            super::wake();
+        }
+        let h = match st.handle {
+            None if self.stream => return Err(ENOTCONN),
+            h => h,
+        };
         if how == 0 || how == 2 {
             st.shut_rd = true;
             self.shut_rd
                 .store(true, core::sync::atomic::Ordering::Relaxed);
             super::wake(); // a blocked reader
         }
-        if self.stream && (how == 1 || how == 2) {
+        let Some(h) = h.filter(|_| self.stream) else {
+            // Shut down even so (inet_shutdown).
+            return st.remote.map(|_| ()).ok_or(ENOTCONN);
+        };
+        if how == 1 || how == 2 {
             self.ns
                 .with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
         }
@@ -3079,7 +3104,13 @@ impl Node for InetSocket {
             });
             return if ready { POLLIN } else { 0 };
         }
-        let err = if self.errors.any() { POLLERR } else { 0 };
+        let mut err = if self.errors.any() { POLLERR } else { 0 };
+        if !self.stream && st.shut_rd {
+            err |= POLLIN | POLLRDHUP;
+            if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+                err |= POLLHUP;
+            }
+        }
         let Some(h) = st.handle else {
             return if self.stream {
                 POLLOUT | POLLHUP
