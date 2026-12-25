@@ -90,9 +90,9 @@ const RT_TABLE_LOCAL: u32 = 255;
 const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_CACHEINFO: u16 = 12;
-const RTAX_HOPLIMIT: u16 = 10;
-const RTA_METRICS: u16 = 8;
+pub(super) const RTA_METRICS: u16 = 8;
 const RTA_PREF: u16 = 20;
+const RTA_EXPIRES: u16 = 23;
 const RTNH_F_ONLINK: u32 = 4;
 const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 const RTM_F_FIB_MATCH: u32 = 0x2000;
@@ -583,7 +583,8 @@ pub(super) fn attrs(body: &[u8], hdr: usize) -> Vec<(u16, &[u8])> {
 }
 
 fn find<'a>(a: &[(u16, &'a [u8])], ty: u16) -> Option<&'a [u8]> {
-    a.iter().find(|x| x.0 == ty).map(|x| x.1)
+    // The last one counts.
+    a.iter().rfind(|x| x.0 == ty).map(|x| x.1)
 }
 
 pub(super) fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -910,9 +911,6 @@ fn route(
                 return Err(says(EINVAL, m));
             }
             let a = attrs(b, 12);
-            if find(&a, RTA_MULTIPATH).is_some() {
-                return Err(EOPNOTSUPP.into());
-            }
             nlcheck::least_scope(b[7])?;
             if b[1] > 32 {
                 return Err(says(EINVAL, "Invalid prefix length"));
@@ -935,6 +933,23 @@ fn route(
             e.gw = ip(RTA_GATEWAY)?.filter(|g| !g.is_unspecified());
             e.src = ip(RTA_PREFSRC)?.filter(|s| !s.is_unspecified());
             e.onlink = u32_at(b, 8) & RTNH_F_ONLINK != 0;
+            e.metrics = metrics(&a, b)?;
+            let (hops, whole) = nlcheck::next_hops(find(&a, RTA_MULTIPATH).unwrap_or(&[]));
+            if !whole {
+                let m = "Invalid nexthop configuration - extra data after nexthops";
+                return Err(says(EINVAL, m));
+            }
+            for h in &hops {
+                let gw = match find(&h.attrs, RTA_GATEWAY) {
+                    Some(v) => match ip_of(2, cut(v, 4)?)? {
+                        IpAddress::Ipv4(g) => Some(g).filter(|g| !g.is_unspecified()),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let onlink = h.flags as u32 & RTNH_F_ONLINK != 0;
+                e.ways.push(fib::Way::new(h.oif, gw, onlink, h.weight));
+            }
             if h.ty == RTM_DELROUTE {
                 ns.del_route(
                     &fib::Match {
@@ -948,6 +963,8 @@ fn route(
                         gw: e.gw,
                         oif: e.oif,
                         src: e.src,
+                        ways: e.ways.iter().map(|w| (w.oif, w.gw)).collect(),
+                        metrics: e.metrics,
                     },
                     by,
                 )?;
@@ -958,6 +975,25 @@ fn route(
             if !host && nlcheck::least_scope(e.ty)? <= e.scope && u32_at(b, 8) & 0x11 != 0 {
                 let m = "Invalid rtm_flags - can not contain DEAD or LINKDOWN";
                 return Err(says(EINVAL, m));
+            }
+            if hops.iter().any(|h| h.flags & 0x11 != 0) {
+                let m = "Invalid flags for nexthop - can not contain DEAD or LINKDOWN";
+                return Err(says(EINVAL, m));
+            }
+            if let Some(w) = e.ways.first() {
+                if e.oif != 0 && e.oif != w.oif {
+                    let m = "Nexthop device index does not match RTA_OIF";
+                    return Err(says(EINVAL, m));
+                }
+                if e.gw.is_some() && e.gw != w.gw {
+                    let m = "Nexthop gateway does not match RTA_GATEWAY or RTA_VIA";
+                    return Err(says(EINVAL, m));
+                }
+                (e.oif, e.gw, e.onlink) = (w.oif, w.gw, w.onlink);
+            }
+            // A single one isn't told of as such.
+            if e.ways.len() == 1 {
+                e.ways.clear();
             }
             let how = fib::How {
                 create: h.flags & NLM_F_CREATE != 0,
@@ -1148,6 +1184,10 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
         (r.from, r.src) = (from, None);
     }
     let mut v = route_body(&r);
+    if !none && !matches!(r.ty, RTN_LOCAL | RTN_BROADCAST) {
+        let e = ns.fib.lock().find(dst, oif)?.map(|e| e.metrics.clone());
+        e.unwrap_or_default().put(&mut v);
+    }
     let uid = int(RTA_UID).unwrap_or_else(|| {
         let c = *crate::task::current().process.cred.lock();
         crate::userns::munge(c.fsuid, false)
@@ -1286,6 +1326,31 @@ pub(super) fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
     b
 }
 
+/// One way of a multipath route.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Hop {
+    pub(crate) oif: u32,
+    /// RTNH_F_*
+    pub(crate) flags: u8,
+    /// One less than its share of the traffic.
+    pub(crate) weight: u8,
+    pub(crate) gw: Option<IpAddress>,
+}
+
+impl Hop {
+    /// Add a struct rtnexthop.
+    fn put(&self, v: &mut Vec<u8>) {
+        let mut a = Vec::new();
+        if let Some(g) = self.gw {
+            attr(&mut a, RTA_GATEWAY, &ip_bytes(&g));
+        }
+        v.extend_from_slice(&(8 + a.len() as u16).to_le_bytes());
+        v.extend_from_slice(&[self.flags, self.weight]);
+        v.extend_from_slice(&self.oif.to_le_bytes());
+        v.extend_from_slice(&a);
+    }
+}
+
 #[derive(PartialEq)]
 pub(crate) struct Route {
     pub(crate) family: u8,
@@ -1300,11 +1365,11 @@ pub(crate) struct Route {
     pub(crate) oif: u32,
     pub(crate) metric: u32,
     /// IPv6: the ways of a multipath route.
-    pub(crate) hops: Vec<fib6::Hop>,
+    pub(crate) hops: Vec<Hop>,
     /// IPv6: when it goes, in ms since boot; RTA_PREF; RTAX_HOPLIMIT or 0.
     pub(crate) expires: Option<u64>,
     pub(crate) pref: u8,
-    pub(crate) hop_limit: u8,
+    pub(crate) metrics: nlcheck::Metrics,
     /// The source asked for, in the answer to a lookup.
     pub(crate) from: Option<IpAddress>,
 }
@@ -1317,16 +1382,20 @@ pub(super) fn fib_route(e: &fib::Entry) -> Route {
         proto: e.proto,
         scope: e.scope,
         ty: e.ty,
-        flags: if e.onlink { RTNH_F_ONLINK } else { 0 },
+        flags: if e.onlink && e.ways.is_empty() {
+            RTNH_F_ONLINK
+        } else {
+            0
+        },
         dst: (e.dst.prefix_len() != 0).then_some(IpCidr::Ipv4(e.dst)),
         gw: e.gw.map(IpAddress::Ipv4),
         src: e.src.map(IpAddress::Ipv4),
         oif: e.oif,
         metric: e.metric,
-        hops: Vec::new(),
+        hops: e.hops(),
         expires: None,
         pref: 0,
-        hop_limit: 0,
+        metrics: e.metrics.clone(),
         from: None,
     }
 }
@@ -1351,7 +1420,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
         hops: Vec::new(),
         expires: None,
         pref: 0,
-        hop_limit: 0,
+        metrics: Default::default(),
         from: None,
     };
     let mut v4 = Vec::new();
@@ -1442,7 +1511,7 @@ pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Rout
         hops: Vec::new(),
         expires: None,
         pref: 0,
-        hop_limit: 0,
+        metrics: Default::default(),
         from: None,
     };
     let h = ns.route(a, oif)?;
@@ -1465,11 +1534,7 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
     if let Some(s) = r.src {
         attr(b, RTA_PREFSRC, &ip_bytes(&s));
     }
-    if r.hop_limit != 0 {
-        let mut v = Vec::new();
-        attr(&mut v, RTAX_HOPLIMIT, &(r.hop_limit as u32).to_le_bytes());
-        attr(b, RTA_METRICS, &v);
-    }
+    r.metrics.put(b);
     attr(b, RTA_PRIORITY, &r.metric.to_le_bytes());
     if r.hops.is_empty() {
         if let Some(g) = r.gw {
@@ -1479,11 +1544,7 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
     } else {
         let mut v = Vec::new();
         for h in &r.hops {
-            // struct rtnexthop, with its gateway.
-            v.extend_from_slice(&28u16.to_le_bytes());
-            v.extend_from_slice(&[(h.onlink as u32 * RTNH_F_ONLINK) as u8, 0]);
-            v.extend_from_slice(&h.oif.to_le_bytes());
-            attr(&mut v, RTA_GATEWAY, &h.gw.octets());
+            h.put(&mut v);
         }
         attr(b, RTA_MULTIPATH, &v);
     }
@@ -1491,8 +1552,9 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
     let mut info = [0; 32];
     if let Some(t) = r.expires {
         // In USER_HZ.
-        let left = t.saturating_sub(super::addr::now_ms()) / 10;
-        info[8..12].copy_from_slice(&(left.min(i32::MAX as u64) as i32).to_le_bytes());
+        let left = (t as i64 - super::addr::now_ms() as i64) / 10;
+        let left = left.clamp(-(i32::MAX as i64), i32::MAX as i64) as i32;
+        info[8..12].copy_from_slice(&left.to_le_bytes());
     }
     attr(b, RTA_CACHEINFO, &info);
     attr(b, RTA_PREF, &[r.pref]);
@@ -1512,9 +1574,6 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
     // Routes by source aren't there.
     if b[1] > 128 || b[2] != 0 {
         return Err(EINVAL.into());
-    }
-    if find(&a, RTA_MULTIPATH).is_some() {
-        return Err(EOPNOTSUPP.into());
     }
     let ip = |ty| match find(&a, ty).map(|v| ip_of(10, cut(v, 16)?)) {
         Some(Ok(IpAddress::Ipv6(a))) => Ok(Some(a)),
@@ -1543,6 +1602,20 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
     e.gw = ip(RTA_GATEWAY)?;
     e.oif = int(RTA_OIF).unwrap_or(0);
     let metric = int(RTA_PRIORITY).unwrap_or(0);
+    // Without RTA_MULTIPATH: none.
+    let several = find(&a, RTA_MULTIPATH);
+    let (hops, _) = nlcheck::next_hops(several.unwrap_or(&[]));
+    if several.is_some() && hops.is_empty() {
+        let m = "Invalid nexthop configuration - no valid nexthops";
+        return Err(says(EINVAL, m));
+    }
+    let way_gw = |h: &nlcheck::NextHop| match find(&h.attrs, RTA_GATEWAY) {
+        Some(v) => match ip_of(10, cut(v, 16)?)? {
+            IpAddress::Ipv6(g) => KResult::Ok(Some(g)),
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    };
     if h.ty == RTM_DELROUTE {
         let m = fib6::Match {
             table: e.table,
@@ -1553,7 +1626,20 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
             oif: e.oif,
             all: true,
         };
-        return ns.del_route6(&m, by);
+        if hops.is_empty() {
+            return ns.del_route6(&m, by);
+        }
+        // One by one; the last failure counts (ip6_route_multipath_del).
+        let mut last = Ok(());
+        for h in &hops {
+            let gw = way_gw(h)?.or(m.gw);
+            let oif = if h.oif != 0 { h.oif } else { m.oif };
+            let one = fib6::Match { gw, oif, ..m };
+            if let Err(f) = ns.del_route6(&one, by) {
+                last = Err(f);
+            }
+        }
+        return last;
     }
     if flags & RTM_F_CLONED != 0 {
         return Err(says(EINVAL, "Userspace can not set RTF_CACHE"));
@@ -1570,7 +1656,37 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
         replace: h.flags & NLM_F_REPLACE != 0,
         append: h.flags & NLM_F_APPEND != 0,
     };
-    ns.add_route6(e, how, by)
+    e.metrics = metrics(&a, b)?;
+    // Medium unless it is high or low.
+    e.pref = match find(&a, RTA_PREF) {
+        Some(&[p @ (1 | 3), ..]) => p,
+        _ => 0,
+    };
+    e.expires = (int(RTA_EXPIRES).filter(|&t| t != u32::MAX))
+        .map(|t| super::addr::now_ms() + t as u64 * 1000);
+    if hops.is_empty() {
+        return ns.add_route6(e, how, by);
+    }
+    let mut ways = Vec::new();
+    for h in &hops {
+        ways.push(fib6::Entry {
+            gw: way_gw(h)?.or(e.gw),
+            oif: if h.oif != 0 { h.oif } else { e.oif },
+            onlink: e.onlink || h.flags as u32 & RTNH_F_ONLINK != 0,
+            weight: h.weight,
+            ..e.clone()
+        });
+    }
+    ns.add_ways6(ways, how, by)
+}
+
+/// RTA_METRICS among the attributes `a` of `b`.
+fn metrics(a: &[(u16, &[u8])], b: &[u8]) -> Result<nlcheck::Metrics, Fail> {
+    match find(a, RTA_METRICS) {
+        // Its place in the message.
+        Some(v) => nlcheck::Metrics::parse(v, 16 + v.as_ptr() as usize - b.as_ptr() as usize),
+        None => Ok(Default::default()),
+    }
 }
 
 pub(super) fn route_body(r: &Route) -> Vec<u8> {
@@ -1611,8 +1727,17 @@ pub(super) fn route_body(r: &Route) -> Vec<u8> {
     if r.metric != 0 {
         attr(&mut b, RTA_PRIORITY, &r.metric.to_le_bytes());
     }
+    r.metrics.put(&mut b);
     if let Some(s) = r.src {
         attr(&mut b, RTA_PREFSRC, &ip_bytes(&s));
+    }
+    if !r.hops.is_empty() {
+        let mut v = Vec::new();
+        for h in &r.hops {
+            h.put(&mut v);
+        }
+        attr(&mut b, RTA_MULTIPATH, &v);
+        return b;
     }
     if let Some(g) = r.gw {
         attr(&mut b, RTA_GATEWAY, &ip_bytes(&g));

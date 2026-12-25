@@ -6,8 +6,8 @@
 
 use super::addr::{Addr, NOPREFIXROUTE};
 use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
-use super::netlink::Route;
-use super::nlcheck::{Fail, says};
+use super::netlink::{Hop, Route};
+use super::nlcheck::{Fail, Metrics, says};
 use super::rtnotify::Cause;
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
@@ -59,8 +59,9 @@ pub struct Entry {
     pub expires: Option<u64>,
     /// RTA_PREF.
     pub pref: u8,
-    /// RTAX_HOPLIMIT, if not 0.
-    pub hop_limit: u8,
+    pub metrics: Metrics,
+    /// As a hop of a multipath route: one less than its share.
+    pub weight: u8,
 }
 
 fn bits(plen: u8) -> u128 {
@@ -98,7 +99,8 @@ impl Entry {
             ra: false,
             expires: None,
             pref: 0,
-            hop_limit: 0,
+            metrics: Metrics::default(),
+            weight: 0,
         }
     }
 
@@ -110,6 +112,24 @@ impl Entry {
     fn sibling(&self, o: &Entry) -> bool {
         let hop = |e: &Entry| e.gw.is_some() && !e.ra;
         hop(self) && hop(o) && (self.place(), self.metric) == (o.place(), o.metric)
+    }
+
+    /// Whether its time is over. One made by hand still shows for a while.
+    fn expired(&self) -> bool {
+        self.expires.is_some_and(|t| t <= super::addr::now_ms())
+    }
+
+    /// When it goes. Linux's collector comes by every 30 s.
+    fn end(&self) -> Option<u64> {
+        self.expires.map(|t| if self.ra { t } else { t + 30_000 })
+    }
+
+    /// As netlink tells of it once it is gone.
+    fn past(&self) -> Route {
+        Route {
+            expires: None,
+            ..self.route(Vec::new())
+        }
     }
 
     /// Its RTF_* flags.
@@ -174,18 +194,10 @@ impl Entry {
             hops,
             expires: self.expires,
             pref: self.pref,
-            hop_limit: self.hop_limit,
+            metrics: self.metrics.clone(),
             from: None,
         }
     }
-}
-
-/// One way of a multipath route.
-#[derive(Clone, PartialEq)]
-pub struct Hop {
-    pub oif: u32,
-    pub onlink: bool,
-    pub gw: Ipv6Addr,
 }
 
 /// What a route to be deleted must match; 0 or None: anything.
@@ -264,8 +276,9 @@ impl Fib6 {
             let o = &self.list[k];
             o.gw.filter(|_| o.sibling(e)).map(|gw| Hop {
                 oif: o.oif,
-                onlink: o.onlink,
-                gw,
+                flags: o.onlink as u8 * 4,
+                weight: o.weight,
+                gw: Some(gw.into()),
             })
         };
         let span = self.span(e.place());
@@ -292,10 +305,26 @@ impl Fib6 {
     fn best(&self, table: u32, dst: Ipv6Addr, oif: u32) -> Option<&Entry> {
         // Longer prefixes come before those that contain them.
         let fits = |e: &&Entry| {
-            e.table == table && e.dst.contains_addr(&dst) && (oif == 0 || e.oif == oif)
+            e.table == table
+                && e.dst.contains_addr(&dst)
+                && (oif == 0 || e.oif == oif)
+                && !e.expired()
         };
         let e = self.list.iter().find(fits)?;
-        Some(self.preferred(e, fits))
+        let e = self.preferred(e, fits);
+        let ways: Vec<&Entry> = self.ways(e).into_iter().filter(fits).collect();
+        let share = ways.iter().map(|e| e.weight as u32 + 1);
+        match ways.len() {
+            0 | 1 => Some(e),
+            _ => Some(ways[smoltcp::iface::spread(&dst.into(), share)]),
+        }
+    }
+
+    /// The hops of the multipath route that `e` is one of, else `e`.
+    fn ways<'a>(&'a self, e: &'a Entry) -> Vec<&'a Entry> {
+        let all = self.list[self.span(e.place())].iter();
+        let v: Vec<&Entry> = all.filter(|o| e.sibling(o)).collect();
+        if v.is_empty() { alloc::vec![e] } else { v }
     }
 
     /// Of the routes like `e` that `fits` finds, the first of the highest
@@ -438,7 +467,16 @@ impl Fib6 {
             self.list.retain(|e| !e.sibling(&old));
         }
         self.gone += n - self.list.len();
-        Ok(old.route(hops))
+        Ok(match hops.is_empty() {
+            true => old.past(),
+            false => old.route(hops),
+        })
+    }
+
+    /// When the first route goes out of use, or is to be removed.
+    fn next_end(&self) -> u64 {
+        let next = |e: &Entry| e.expires.filter(|_| !e.expired()).or(e.end());
+        self.list.iter().filter_map(next).min().unwrap_or(u64::MAX)
     }
 
     /// The best route per prefix, for the stack.
@@ -447,7 +485,7 @@ impl Fib6 {
         let mut near: Vec<Ipv6Cidr> = Vec::new();
         for table in [LOCAL_TABLE, MAIN] {
             let mut last = None;
-            for e in self.list.iter().filter(|e| e.table == table) {
+            for e in (self.list.iter()).filter(|e| e.table == table && !e.expired()) {
                 // The stack knows its addresses, and has one link for groups.
                 // A local table's THROW leaves it to main.
                 if e.dst.address().is_multicast()
@@ -461,16 +499,18 @@ impl Fib6 {
                 if table != MAIN {
                     near.push(e.dst);
                 }
-                let e = self.preferred(e, |_| true);
-                out.push(smoltcp::iface::Route {
+                let e = self.preferred(e, |o| !o.expired());
+                let live = self.ways(e).into_iter().filter(|e| !e.expired());
+                out.extend(live.map(|e| smoltcp::iface::Route {
                     cidr: IpCidr::Ipv6(e.dst),
                     via_router: e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
                     direct: e.gw.is_none(),
                     discard: e.refuse || matches!(e.ty, LOCAL | ANYCAST),
+                    weight: e.weight as u32 + 1,
                     source: e.src.map(IpAddress::Ipv6),
                     preferred_until: None,
                     expires_at: None,
-                });
+                }));
             }
         }
         out
@@ -725,12 +765,92 @@ impl NetNs {
             let links = self.links.lock();
             let mut fib = self.fib6.lock();
             check(&links, &fib, &mut e)?;
-            let (i, flags) = fib.insert(e, how, false).map_err(|e| match e {
+            let done = fib.insert(e, how, false);
+            // Even a refused one may have given another a new time.
+            self.note_end(fib.next_end());
+            let (i, flags) = done.map_err(|e| match e {
                 ENOENT => says(e, "Can not replace route - no match found"),
                 e => e.into(),
             })?;
             let r = fib.list[i].route(fib.hops(i));
             self.note_route(true, flags, &r, by);
+        }
+        self.push_routes();
+        self.send_notes();
+        Ok(())
+    }
+
+    /// Add the hops of a multipath route, all or none
+    /// (ip6_route_multipath_add).
+    pub fn add_ways6(&self, mut ways: Vec<Entry>, how: How, by: Cause) -> Result<(), Fail> {
+        {
+            let links = self.links.lock();
+            let mut fib = self.fib6.lock();
+            for i in 0..ways.len() {
+                check(&links, &fib, &mut ways[i])?;
+                let e = &ways[i];
+                if e.gw.is_none() {
+                    let m = "Device only routes can not be added for IPv6 using the multipath API.";
+                    return Err(says(EINVAL, m));
+                }
+                if ways[..i].iter().any(|o| (o.oif, o.gw) == (e.oif, e.gw)) {
+                    return Err(EEXIST.into());
+                }
+            }
+            let replaced = how.replace;
+            let mut added: Vec<Entry> = Vec::new();
+            let mut failed = None;
+            for (k, e) in ways.into_iter().enumerate() {
+                // Only the first replaces, or minds that there is one.
+                let how = match k {
+                    0 => how,
+                    _ => How {
+                        create: true,
+                        excl: false,
+                        replace: false,
+                        append: how.append,
+                    },
+                };
+                match fib.insert(e.clone(), how, false) {
+                    Ok(_) => added.push(e),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            self.note_end(fib.next_end());
+            let Some(new) = added.first() else {
+                return Err(match failed.unwrap_or(EINVAL) {
+                    ENOENT => says(ENOENT, "Can not replace route - no match found"),
+                    e => e.into(),
+                });
+            };
+            // Told of from its first new hop on, even if some are to go again.
+            // Appended ones are, from the route's first.
+            let first = (fib.list.iter())
+                .position(|e| e == new || how.append && e.sibling(new))
+                .ok_or(ESRCH)?;
+            let hops = fib.hops(first);
+            // NLM_F_REPLACE; CREATE, maybe with APPEND.
+            let flags = match (replaced, how.append) {
+                (true, _) => 0x100,
+                (_, true) => 0xc00,
+                _ => 0x400,
+            };
+            self.note_route(true, flags, &fib.list[first].route(hops), by);
+            if let Some(e) = failed {
+                for e in &added {
+                    fib.list.retain(|o| o != e);
+                    self.note_route(false, 0, &e.past(), by);
+                }
+                fib.gone += added.len();
+                drop(fib);
+                drop(links);
+                self.push_routes();
+                self.send_notes();
+                return Err(e.into());
+            }
         }
         self.push_routes();
         self.send_notes();
@@ -807,7 +927,7 @@ impl NetNs {
             ra: true,
             expires: Some(super::addr::now_ms() + life as u64 * 1000),
             pref,
-            hop_limit,
+            metrics: Metrics::hop_limit(hop_limit),
             ..Entry::new(Ipv6Addr::UNSPECIFIED, 0)
         };
         self.ra_route(new, life != 0);
@@ -841,7 +961,7 @@ impl NetNs {
             }
             let old = fib.list.remove(i);
             fib.gone += 1;
-            self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+            self.note_route(false, 0, &old.past(), Cause::default());
         }
         let how = How {
             create: true,
@@ -868,7 +988,7 @@ impl NetNs {
             if gone(&fib.list[i]) {
                 let old = fib.list.remove(i);
                 fib.gone += 1;
-                self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+                self.note_route(false, 0, &old.past(), Cause::default());
             } else {
                 i += 1;
             }
@@ -877,7 +997,7 @@ impl NetNs {
 
     /// Remove the routes whose time is over.
     pub(super) fn expire_routes6(&self, now: u64) {
-        self.drop_routes6(|e| e.expires.is_some_and(|t| t <= now));
+        self.drop_routes6(|e| e.end().is_some_and(|t| t <= now));
     }
 
     /// `oif` is a router now: it follows no others (rt6_purge_dflt_routers).
@@ -887,9 +1007,7 @@ impl NetNs {
 
     /// When the first route goes, in ms since boot.
     pub(super) fn routes6_end(&self) -> u64 {
-        let fib = self.fib6.lock();
-        let ends = fib.list.iter().filter_map(|e| e.expires);
-        ends.min().unwrap_or(u64::MAX)
+        self.fib6.lock().next_end()
     }
 
     /// For tests: the seconds left of the advertised default and prefix

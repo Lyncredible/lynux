@@ -29,6 +29,9 @@ pub struct Route {
     pub direct: bool,
     /// Lynux: packets by this route are dropped.
     pub discard: bool,
+    /// Of several routes to one prefix each takes this share of the
+    /// destinations, see [`spread`].
+    pub weight: u32,
     /// Lynux: the source address for packets by this route.
     pub source: Option<IpAddress>,
     /// `None` means "forever".
@@ -52,6 +55,7 @@ impl Route {
             via_router: gateway.into(),
             direct: false,
             discard: false,
+            weight: 1,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -66,6 +70,7 @@ impl Route {
             via_router: gateway.into(),
             direct: false,
             discard: false,
+            weight: 1,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -86,6 +91,34 @@ impl Route {
 }
 
 /// A routing table.
+/// Which of several ways with these `weights` packets to `addr` take. Always
+/// the same one, so that a connection stays on its way.
+pub fn spread(addr: &IpAddress, weights: impl Iterator<Item = u32> + Clone) -> usize {
+    let mut h = 0x811c_9dc5u32;
+    let mut add = |b: &[u8]| {
+        for &b in b {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+    };
+    match addr {
+        #[cfg(feature = "proto-ipv4")]
+        IpAddress::Ipv4(a) => add(&a.octets()),
+        #[cfg(feature = "proto-ipv6")]
+        IpAddress::Ipv6(a) => add(&a.octets()),
+    }
+    h = (h ^ h >> 16).wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    let total: u64 = weights.clone().map(u64::from).sum();
+    let mut at = (h as u64 * total) >> 32;
+    for (i, w) in weights.enumerate() {
+        if at < w as u64 {
+            return i;
+        }
+        at -= w as u64;
+    }
+    0
+}
+
 #[derive(Debug)]
 pub struct Routes {
     storage: Vec<Route>,
@@ -195,19 +228,18 @@ impl Routes {
     pub(crate) fn best(&self, addr: &IpAddress, timestamp: Instant) -> Option<&Route> {
         assert!(addr.is_unicast());
 
-        self.storage
-            .iter()
-            // Keep only matching routes
-            .filter(|route| {
-                if let Some(expires_at) = route.expires_at
-                    && timestamp > expires_at
-                {
-                    return false;
-                }
-                route.cidr.contains_addr(addr)
-            })
-            // pick the most specific one (highest prefix_len)
-            .max_by_key(|route| route.cidr.prefix_len())
+        let valid = |r: &&Route| !r.expires_at.is_some_and(|t| timestamp > t);
+        let fits = (self.storage.iter())
+            .filter(valid)
+            .filter(|r| r.cidr.contains_addr(addr));
+        // The most specific prefix, and of its routes one.
+        let best = fits.clone().max_by_key(|r| r.cidr.prefix_len())?;
+        let mut same = fits.filter(|r| r.cidr.prefix_len() == best.cidr.prefix_len());
+        let i = match same.clone().nth(1) {
+            Some(_) => spread(addr, same.clone().map(|r| r.weight)),
+            None => 0,
+        };
+        same.nth(i)
     }
 }
 
@@ -280,6 +312,7 @@ mod test {
             via_router: ADDR_1A.into(),
             direct: false,
             discard: false,
+            weight: 1,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -314,6 +347,7 @@ mod test {
             via_router: ADDR_2A.into(),
             direct: false,
             discard: false,
+            weight: 1,
             source: None,
             preferred_until: Some(Instant::from_millis(10)),
             expires_at: Some(Instant::from_millis(10)),

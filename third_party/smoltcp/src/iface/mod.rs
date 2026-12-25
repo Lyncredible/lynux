@@ -25,7 +25,7 @@ pub use self::interface::{
     Config, Interface, InterfaceInner as Context, PollIngressSingleResult, PollResult,
 };
 
-pub use self::route::{Route, RouteTableFull, Routes};
+pub use self::route::{Route, RouteTableFull, Routes, spread};
 #[cfg(feature = "proto-ipv6-slaac")]
 pub use self::slaac::Slaac;
 pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage};

@@ -357,6 +357,141 @@ pub(super) fn route_get(v6: bool, b: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A route's metrics (RTAX_*), by type; Linux's TCP and path MTU would take
+/// them from there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Metrics {
+    list: Vec<(u16, u32)>,
+    /// RTAX_CC_ALGO
+    cc: Option<&'static str>,
+}
+
+const RTAX_MTU: u16 = 2;
+const RTAX_ADVMSS: u16 = 8;
+const RTAX_HOPLIMIT: u16 = 10;
+const RTAX_FEATURES: u16 = 12;
+const RTAX_CC_ALGO: u16 = 16;
+const RTAX_MAX: u16 = 17;
+
+impl Metrics {
+    pub fn hop_limit(n: u8) -> Metrics {
+        let mut m = Metrics::default();
+        m.set(RTAX_HOPLIMIT, n as u32);
+        m
+    }
+
+    fn set(&mut self, ty: u16, v: u32) {
+        self.list.retain(|x| x.0 != ty);
+        if v != 0 {
+            let i = self.list.partition_point(|x| x.0 < ty);
+            self.list.insert(i, (ty, v));
+        }
+    }
+
+    /// Those of RTA_METRICS `v`, which is `at` bytes into the message
+    /// (ip_metrics_convert).
+    pub(super) fn parse(v: &[u8], at: usize) -> Result<Metrics, Fail> {
+        let mut m = Metrics::default();
+        let mut off = 0;
+        while let Some(h) = v.get(off..off + 4) {
+            let len = u16::from_le_bytes([h[0], h[1]]) as usize;
+            let Some(d) = v.get(off + 4..off + len) else {
+                break;
+            };
+            let ty = u16::from_le_bytes([h[2], h[3]]) & 0x3fff;
+            match ty {
+                0 => {}
+                RTAX_CC_ALGO => {
+                    let d = d.split(|&c| c == 0).next().unwrap_or(d);
+                    let known = ["reno", "cubic"].into_iter().find(|c| c.as_bytes() == d);
+                    let none = || says(EINVAL, "Unknown tcp congestion algorithm");
+                    m.cc = Some(known.ok_or_else(none)?);
+                }
+                1..=RTAX_MAX => {
+                    let Ok(d) = d.try_into() else {
+                        return Err(Fail {
+                            at: Some((at + off) as u32),
+                            ..says(EINVAL, "Invalid attribute in metrics")
+                        });
+                    };
+                    let x = u32::from_le_bytes(d);
+                    if ty == RTAX_FEATURES && x & !0x1f != 0 {
+                        let e = "Unknown flag set in feature mask in metrics attribute";
+                        return Err(says(EINVAL, e));
+                    }
+                    let most = match ty {
+                        RTAX_MTU => 65535 - 15,
+                        RTAX_ADVMSS => 65535 - 40,
+                        RTAX_HOPLIMIT => 255,
+                        _ => u32::MAX,
+                    };
+                    m.set(ty, x.min(most));
+                }
+                _ => return Err(says(EINVAL, "Invalid metric type")),
+            }
+            off += len.next_multiple_of(4);
+        }
+        Ok(m)
+    }
+
+    /// Whether `o` has all of these, as a route to be deleted must.
+    pub(super) fn within(&self, o: &Metrics) -> bool {
+        self.list.iter().all(|x| o.list.contains(x)) && (self.cc.is_none() || self.cc == o.cc)
+    }
+
+    /// Add RTA_METRICS, if there are any (rtnetlink_put_metrics).
+    pub(super) fn put(&self, b: &mut Vec<u8>) {
+        let mut v = Vec::new();
+        let last = self.list.partition_point(|x| x.0 < RTAX_CC_ALGO);
+        let mut some = |l: &[(u16, u32)]| {
+            for (ty, x) in l {
+                attr(&mut v, *ty, &x.to_le_bytes());
+            }
+        };
+        some(&self.list[..last]);
+        if let Some(c) = self.cc {
+            let mut c = c.as_bytes().to_vec();
+            c.push(0);
+            attr(&mut v, RTAX_CC_ALGO, &c);
+        }
+        for (ty, x) in &self.list[last..] {
+            attr(&mut v, *ty, &x.to_le_bytes());
+        }
+        if !v.is_empty() {
+            attr(b, super::netlink::RTA_METRICS, &v);
+        }
+    }
+}
+
+/// A next hop of RTA_MULTIPATH (struct rtnexthop).
+pub(super) struct NextHop<'a> {
+    pub(super) flags: u8,
+    /// Of the traffic, one less than its share.
+    pub(super) weight: u8,
+    pub(super) oif: u32,
+    pub(super) attrs: Vec<(u16, &'a [u8])>,
+}
+
+/// The next hops in RTA_MULTIPATH `v`, and whether nothing else is there.
+pub(super) fn next_hops(v: &[u8]) -> (Vec<NextHop<'_>>, bool) {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while let Some(h) = v.get(off..off + 8) {
+        let len = u16::from_le_bytes([h[0], h[1]]) as usize;
+        let Some(b) = v.get(off..off + len).filter(|b| b.len() >= 8) else {
+            break;
+        };
+        out.push(NextHop {
+            flags: h[2],
+            weight: h[3],
+            oif: super::netlink::u32_at(h, 4),
+            attrs: super::netlink::attrs(b, 8),
+        });
+        off += len.next_multiple_of(4);
+    }
+    (out, off >= v.len())
+}
+
 /// The scope a route of type `ty` needs at least (fib_props).
 pub(super) fn least_scope(ty: u8) -> Result<u8, Fail> {
     Ok(match ty {
