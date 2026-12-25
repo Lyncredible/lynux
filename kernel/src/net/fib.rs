@@ -479,6 +479,19 @@ pub(super) fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
     None
 }
 
+/// The length of the local table's prefix by which `h` was found for `dst`.
+fn own_len(links: &[Link], dst: Ipv4Addr, h: &Hit) -> u8 {
+    if h.ty != LOCAL || links.iter().flat_map(v4s).any(|(a, _)| a == dst) {
+        return 32;
+    }
+    let lo = links.iter().filter(|l| l.flags & IFF_LOOPBACK != 0);
+    (lo.flat_map(v4s))
+        .filter(|(_, a)| a.routed && a.spreads() && a.contains_addr(&dst.into()))
+        .map(|(_, a)| a.prefix_len())
+        .max()
+        .unwrap_or(32)
+}
+
 pub(super) fn lo(links: &[Link]) -> Option<u32> {
     let lo = links.iter().find(|l| l.flags & IFF_LOOPBACK != 0)?;
     Some(lo.index)
@@ -499,7 +512,7 @@ impl NetNs {
         let fib = self.fib.lock();
         rules.walk(links, f, |r: &Rule| {
             if r.table == 255 {
-                let h = local(links, dst, f.oif).filter(|_| !r.suppresses(32));
+                let h = local(links, dst, f.oif).filter(|h| !r.suppresses(own_len(links, dst, h)));
                 return Ok(h.map(Found::Own));
             }
             let e = fib.within(r.table, dst, f.oif, SCOPE_UNIVERSE, f.tos)?;

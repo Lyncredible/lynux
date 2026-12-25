@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -285,6 +286,13 @@ static void tries(int fam) {
     get(fam, own, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     get(fam, near, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
+static void set(const char *what, const char *v) {
+    char p[128];
+    snprintf(p, sizeof p, "/proc/sys/net/%s", what);
+    FILE *f = fopen(p, "w");
+    if (f)
+        fputs(v, f), fclose(f);
+}
 int main(void) {
     setbuf(stdout, NULL);
     nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -317,7 +325,7 @@ int main(void) {
         route(a, "::", 0, 0, 0, 101, 7);
         route(a, "::", 0, 0, 0, 102, 9);
         puts("adding");
-        static const char *const bad[] = {"", "table 0", "table 100 action 0", "action 9", "action 2", "action 3", "action 4", "action 5", "action 6 table 100", "action 7 table 100", "action 8 table 100", "goto 5", "goto 5 action 2", "goto 5 action 2 prio 5", "goto 5 action 2 prio 6", "goto 5 action 2 prio 4", "action 2 prio 3", "table 100 iif nosuch", "table 100 oif nosuch", "table 100 iif averyveryverylongname", "table 100 iif eth0 oif lo prio 9", "table 100 tos 0x10 prio 10", "table 100 tos 0x11", "table 100 tos 0x40", "table 100 slen 33", "table 100 slen 129", "table 100 slen 8", "table 100 uid 5-4", "table 100 uid 0-4294967295", "table 100 uid 7-9 prio 11", "table 100 sport 5-4", "table 100 sport 0-4", "table 100 sport 5", "table 100 dport 1-65535 prio 12", "table 100 ipproto 0", "table 100 ipproto 200 prio 13", "table 100 mark 5/0xff prio 14", "table 100 mark 5 prio 15", "table 100 mark 0/0xf prio 16", "table 1000 sup 0 prio 17", "table 1000 sup 40 supg 3 prio 18", "table 100 sup 1 action 6", "action 6 sup 1 prio 19", "table 100 l3 1", "l3 1", "l3 2", "l3 1 tab 0 action 1", "table 100 proto 77 prio 20", "table 100 tun 7 prio 21", "table 100 dscp 10 prio 22", "table 100 dscp 64", "table 100 dscp 10 tos 0x10", "table 100 flow 7 prio 23", "table 100 flags 2 prio 25", "table 100 flags 0x10000 prio 26", "tab 100 prio 27", "tab 100 table 101 prio 28", "prio 29", "table 253 prio 30", "table 4000000000 prio 31",
+        static const char *const bad[] = {"", "table 0", "table 100 action 0", "action 9", "action 2", "action 3", "action 4", "action 5", "action 6 table 100", "action 7 table 100", "action 8 table 100", "goto 5", "goto 5 action 2", "goto 5 action 2 prio 5", "goto 5 action 2 prio 6", "goto 5 action 2 prio 4", "action 2 prio 3", "goto 5 action 2 prio 6 uid 5-4", "goto 5 action 2 prio 6 l3 1 table 9", "goto 5 action 2 prio 6 sport 5-4", "table 100 iif nosuch", "table 100 oif nosuch", "table 100 iif averyveryverylongname", "table 100 iif eth0 oif lo prio 9", "table 100 tos 0x10 prio 10", "table 100 tos 0x11", "table 100 tos 0x40", "table 100 slen 33", "table 100 slen 129", "table 100 slen 8", "table 100 uid 5-4", "table 100 uid 0-4294967295", "table 100 uid 7-9 prio 11", "table 100 sport 5-4", "table 100 sport 0-4", "table 100 sport 5", "table 100 dport 1-65535 prio 12", "table 100 ipproto 0", "table 100 ipproto 200 prio 13", "table 100 mark 5/0xff prio 14", "table 100 mark 5 prio 15", "table 100 mark 0/0xf prio 16", "table 1000 sup 0 prio 17", "table 1000 sup 40 supg 3 prio 18", "table 100 sup 1 action 6", "action 6 sup 1 prio 19", "table 100 l3 1", "l3 1", "l3 2", "l3 1 tab 0 action 1", "table 100 proto 77 prio 20", "table 100 tun 7 prio 21", "table 100 dscp 10 prio 22", "table 100 dscp 64", "table 100 dscp 10 tos 0x10", "table 100 flow 7 prio 23", "table 100 flags 2 prio 25", "table 100 flags 0x10000 prio 26", "tab 100 prio 27", "tab 100 table 101 prio 28", "prio 29", "table 253 prio 30", "table 4000000000 prio 31",
             "table 100 dscp 8 dscpm 56 prio 32", "table 100 dscpm 56 prio 33", "table 100 dscp 9 dscpm 56 prio 33", "table 100 dscp 8 dscpm 64 prio 33", "table 100 sport 16 sportm 0xf0 prio 33", "table 100 dport 17 dportm 0xf0 prio 34", "table 100 sport 16-20 sportm 0xf0 prio 35", "table 100 sportm 0xf0 prio 35", "table 100 dport 16-20 dportm 0xffff prio 35", "table 100 dport 80 prio 36",
             "table 100 label 5 prio 37", "table 100 label 5 labelm 0xff prio 38", "table 100 labelm 0xff prio 39", "table 100 label 0x1ff labelm 0xff prio 39", "table 100 label 0x100000 prio 39", "table 100 label 5 labelm 0x100000 prio 39",
             "iif lo oif eth0 mark 1 sup 1 supg 2 tun 3 uid 4-5 proto 6 ipproto 17 sport 7 dport 8-9 dscp 10 flow 11 table 12 prio 40", 0};
@@ -358,7 +366,7 @@ int main(void) {
         DEL(a, "prio 10");
         DEL(a, "prio 10");
         more = RTM_F_LOOKUP_TABLE;
-        static const char *const by[] = {"table 100 prio 10", "table 1000 prio 10", "mark 5 table 100 prio 10", "mark 5/0xff table 100 prio 10", "iif eth0 table 100 prio 10", "iif lo table 100 prio 10", "oif eth0 table 100 prio 10", "tos 0x10 table 100 prio 10", "ipproto 6 table 100 prio 10", "sport 1000 table 100 prio 10", "dport 70-80 table 100 prio 10", "uid 1000-1000 table 100 prio 10", "flags 2 mark 5 table 100 prio 10", "action 6 prio 10", "action 7 prio 10", "action 8 prio 10", "action 2 goto 32766 prio 10", "action 2 goto 40000 prio 10", "action 3 prio 10", "table 101 prio 10", "table 102 prio 10", "table 254 sup 0 prio 10", "table 100 prio 40000", "table 77 prio 10", "action 4 prio 10", "action 0 table 100 prio 10", "action 9 prio 10", "action 4 mark 7 prio 10", "tun 7 table 100 prio 10", "l3 1 prio 10", "supg 0 table 100 prio 10", "supg 1 table 100 prio 10", "sup 15 table 1000 prio 10", "sup 32 table 1000 prio 10", "sup 128 table 101 prio 10", "sport 1001 sportm 0xfffe table 100 prio 10", "sport 1000 sportm 0xfffe table 100 prio 10", "dscp 4 table 100 prio 10", "dscp 0 table 100 prio 10", "dscp 4 dscpm 0x3c table 100 prio 10", "flags 2 table 100 prio 10", "action 2 goto 20 prio 10", 0};
+        static const char *const by[] = {"table 100 prio 10", "table 1000 prio 10", "mark 5 table 100 prio 10", "mark 5/0xff table 100 prio 10", "iif eth0 table 100 prio 10", "iif lo table 100 prio 10", "oif eth0 table 100 prio 10", "tos 0x10 table 100 prio 10", "ipproto 6 table 100 prio 10", "ipproto 17 table 100 prio 10", "ipproto 17 flags 2 table 100 prio 10", "uid 0-0 table 100 prio 10", "sport 1000 table 100 prio 10", "dport 70-80 table 100 prio 10", "uid 1000-1000 table 100 prio 10", "flags 2 mark 5 table 100 prio 10", "action 6 prio 10", "action 7 prio 10", "action 8 prio 10", "action 2 goto 32766 prio 10", "action 2 goto 40000 prio 10", "action 3 prio 10", "table 101 prio 10", "table 102 prio 10", "table 254 sup 0 prio 10", "table 100 prio 40000", "table 77 prio 10", "action 4 prio 10", "action 0 table 100 prio 10", "action 9 prio 10", "action 4 mark 7 prio 10", "tun 7 table 100 prio 10", "l3 1 prio 10", "supg 0 table 100 prio 10", "supg 1 table 100 prio 10", "sup 15 table 1000 prio 10", "sup 32 table 1000 prio 10", "sup 128 table 101 prio 10", "sport 1001 sportm 0xfffe table 100 prio 10", "sport 1000 sportm 0xfffe table 100 prio 10", "dscp 4 table 100 prio 10", "dscp 0 table 100 prio 10", "dscp 4 dscpm 0x3c table 100 prio 10", "flags 2 table 100 prio 10", "action 2 goto 20 prio 10", 0};
         for (int k = 0; by[k]; k++) {
             ADD(a, by[k]);
             tries(a);
@@ -371,6 +379,27 @@ int main(void) {
             DEL(a, "prio 10");
         }
     }
+    puts("as answers would go");
+    set("ipv4/conf/eth0/rp_filter", "1");
+    static const char *const back[] = {"to 10.0.2.64/26 sport 80 action 8 prio 10", "to 10.0.2.64/26 sport 1000 action 8 prio 10", "to 10.0.2.64/26 dport 80 action 8 prio 10", "to 10.0.2.64/26 dport 1000 action 8 prio 10", "to 10.0.2.64/26 ipproto 17 action 8 prio 10", "to 10.0.2.64/26 uid 0-0 action 8 prio 10", "to 10.0.2.64/26 mark 5 action 8 prio 10", "from 10.0.2.15 action 8 prio 10", 0};
+    for (int k = 0; back[k]; k++) {
+        ADD(AF_INET, back[k]);
+        get(AF_INET, "8.8.8.8", "10.0.2.77", 2, 0, 5, 0, 6, 1000, 80, 0);
+        get(AF_INET, "10.0.2.15", "10.0.2.77", 2, 0, 0, 0, 0, 0, 0, 0);
+        DEL(AF_INET, "prio 10");
+    }
+    set("ipv4/conf/eth0/rp_filter", "0");
+    DEL(AF_INET, "prio 0");
+    static const char *const sup[] = {"table 255 sup 7 prio 10", "table 255 sup 8 prio 10", "table 255 sup 31 prio 10", "table 255 sup 32 prio 10", 0};
+    for (int k = 0; sup[k]; k++) {
+        ADD(AF_INET, sup[k]);
+        get(AF_INET, "127.0.0.5", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        get(AF_INET, "127.0.0.1", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        get(AF_INET, "10.0.2.15", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        get(AF_INET, "10.0.2.255", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        DEL(AF_INET, "prio 10");
+    }
+    ADD(AF_INET, "table 255 prio 0");
     puts("elsewhere");
     ADD(AF_INET, "table 100 flags 1 prio 24"); // FIB_RULE_PERMANENT
     DEL(AF_INET, "prio 24");
@@ -403,5 +432,42 @@ int main(void) {
         _exit(0);
     }
     usleep(300000);
+    // A namespace of another user namespace: its own ids, seen from both.
+    int up[2], down[2];
+    char c;
+    (void)!pipe(up), (void)!pipe(down);
+    int pid = fork();
+    if (!pid) {
+        unshare(CLONE_NEWUSER | CLONE_NEWNET);
+        (void)!write(up[1], "x", 1);
+        (void)!read(down[0], &c, 1);
+        nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        setsockopt(nl, SOL_NETLINK, NETLINK_EXT_ACK, &one, sizeof one);
+        puts("elsewhere, as its root");
+        ADD(AF_INET, "uid 0-5 table 100 prio 9");
+        ADD(AF_INET, "uid 0-50 table 100 prio 9");
+        list(AF_INET);
+        (void)!write(up[1], "x", 1);
+        (void)!read(down[0], &c, 1);
+        _exit(0);
+    }
+    (void)!read(up[0], &c, 1);
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/uid_map", pid);
+    f = fopen(p, "w");
+    fputs("0 1000 10", f), fclose(f);
+    (void)!write(down[1], "x", 1);
+    (void)!read(up[0], &c, 1);
+    snprintf(p, sizeof p, "/proc/%d/ns/net", pid);
+    if (setns(open(p, O_RDONLY), CLONE_NEWNET))
+        perror("setns");
+    nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    setsockopt(nl, SOL_NETLINK, NETLINK_EXT_ACK, &one, sizeof one);
+    puts("elsewhere, from outside");
+    ADD(AF_INET, "uid 5-4 table 100 prio 8");
+    DEL(AF_INET, "uid 1000-1005 table 100");
+    ADD(AF_INET, "table 100 prio 8");
+    list(AF_INET);
+    (void)!write(down[1], "x", 1);
     puts("TEST PASS iprule");
 }

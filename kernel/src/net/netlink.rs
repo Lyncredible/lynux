@@ -1139,7 +1139,9 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
     // One that isn't mapped is nobody's.
     let uid = match int(RTA_UID) {
         Some(u) => crate::userns::down(u, false).unwrap_or(u32::MAX),
-        None => crate::task::current().process.cred.lock().fsuid,
+        // Nobody sent what came in.
+        None if iif != 0 => u32::MAX,
+        None => crate::task::current().process.cred.lock().uid,
     };
     let flow = Flow {
         iif: match iif {
@@ -1149,7 +1151,12 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
         oif,
         mark: int(RTA_MARK).unwrap_or(0),
         tos: b[3],
-        proto: find(&a, RTA_IP_PROTO).map_or(0, |v| v[0]),
+        // UDP unless told, but for IPv6.
+        proto: match find(&a, RTA_IP_PROTO) {
+            Some(v) => v[0],
+            None if b[0] == 2 => 17,
+            None => 0,
+        },
         sport: port(RTA_SPORT),
         dport: port(RTA_DPORT),
         uid,
@@ -1250,9 +1257,12 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
         let near = |r: &Route| {
             r.dst.is_some_and(|d| d.contains_addr(&dst.into())) && (oif == 0 || r.oif == oif)
         };
-        let found = match ns.find4(links, &flow) {
-            Err(_) if oif != 0 => None,
-            r => r?,
+        let found = match input {
+            Some(i) => i.found,
+            None => match ns.find4(links, &flow) {
+                Err(_) if oif != 0 => None,
+                r => r?,
+            },
         };
         let r = match found.ok_or(missing)? {
             Found::Own(_) => (local_routes(links).into_iter().filter(near))
@@ -1292,13 +1302,11 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
     };
     r.dst = Some(IpCidr::new(dst.into(), 32));
     if flags & RTM_F_LOOKUP_TABLE != 0 {
-        r.table = match r.ty {
+        r.table = match &found {
             _ if none => 0,
-            RTN_LOCAL | RTN_BROADCAST => local_table,
-            _ => match &found {
-                Some(Found::Route(e)) => e.table,
-                _ => 0,
-            },
+            Some(Found::Route(e)) => e.table,
+            Some(Found::Own(_)) => local_table,
+            None => 0,
         };
     }
     if from.is_some() {

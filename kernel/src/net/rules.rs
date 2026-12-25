@@ -53,8 +53,9 @@ pub const FIND_SADDR: u32 = 0x10000;
 const HDR: usize = 12;
 const NONE: u32 = u32::MAX;
 
-/// The most rules of a family, so that a dump fits a socket's queue.
-const MAX_RULES: usize = 1024;
+/// The most rules of a family, so that a dump fits a socket's queue even if
+/// they have every attribute.
+const MAX_RULES: usize = 512;
 
 /// What is known of a packet whose route is looked for.
 #[derive(Clone, Copy, Default)]
@@ -153,6 +154,11 @@ pub fn within((net, len): (u128, u8), a: u128, width: u8) -> bool {
     len == 0 || (net ^ a) >> (width - len) == 0
 }
 
+/// An interface name; empty: none.
+fn dev(n: &Option<Vec<u8>>) -> &[u8] {
+    n.as_deref().unwrap_or_default()
+}
+
 fn width(fam: u8) -> u8 {
     if matches!(fam, 10 | 129) { 128 } else { 32 }
 }
@@ -217,8 +223,8 @@ impl Rule {
         (!given(PRIORITY) || self.pref == w.pref)
             && (w.action == 0 || self.action == w.action)
             && (w.table == 0 || self.table == w.table)
-            && (w.iif.is_none() || self.iif == w.iif)
-            && (w.oif.is_none() || self.oif == w.oif)
+            && (dev(&w.iif).is_empty() || self.iif == w.iif)
+            && (dev(&w.oif).is_empty() || self.oif == w.oif)
             && (w.mark == 0 || self.mark == w.mark)
             && (w.mask == 0 || self.mask == w.mask)
             && (w.ifgroup == NONE || self.ifgroup == w.ifgroup)
@@ -242,7 +248,7 @@ impl Rule {
             )
         };
         key(self) == key(w)
-            && (&self.iif, &self.oif) == (&w.iif, &w.oif)
+            && (dev(&self.iif), dev(&self.oif)) == (dev(&w.iif), dev(&w.oif))
             && (self.sport, self.dport) == (w.sport, w.dport)
             && self.alike(w, a, fam)
     }
@@ -474,7 +480,7 @@ fn ports(b: &[u8], range: u16, mask: u16, bad: &'static str) -> Result<Ports, Fa
 
 /// The rule a request is about (fib_nl2rule), but for what `own_part`
 /// checks.
-fn parse(b: &[u8], rules: &Rules) -> Result<Rule, Fail> {
+fn parse(b: &[u8], rules: &Rules, ns: &NetNs) -> Result<Rule, Fail> {
     let a = attrs(b, HDR);
     let int = |ty| find(&a, ty).map(|v| u32_at(v, 0));
     let byte = |ty| find(&a, ty).map(|v| v[0]);
@@ -523,9 +529,6 @@ fn parse(b: &[u8], rules: &Rules) -> Result<Rule, Fail> {
     }
     match int(GOTO) {
         Some(_) if r.action != JUMP => return Err(says(EINVAL, "Unexpected goto")),
-        Some(t) if t <= r.pref => {
-            return Err(says(EINVAL, "Backward goto not supported"));
-        }
         None if r.action == JUMP => {
             let m = "Missing goto target for action goto";
             return Err(says(EINVAL, m));
@@ -537,6 +540,9 @@ fn parse(b: &[u8], rules: &Rules) -> Result<Rule, Fail> {
         return Err(says(EINVAL, m));
     }
     if let Some(v) = find(&a, UID_RANGE) {
+        if userns::current().id != ns.owner.id {
+            return Err(says(EPERM, "No permission to set uid"));
+        }
         let id = |at| userns::down(u32_at(v, at), false);
         let range = id(0).zip(id(4)).filter(|(a, b)| a <= b && *b != u32::MAX);
         r.uid = Some(range.ok_or_else(|| says(EINVAL, "Invalid uid range"))?);
@@ -548,6 +554,9 @@ fn parse(b: &[u8], rules: &Rules) -> Result<Rule, Fail> {
     r.dscp = byte(DSCP).map(|d| (d << 2, all));
     let be = |ty| find(&a, ty).map_or(0, |v| u32_at(v, 0).swap_bytes());
     r.label = (be(FLOWLABEL), be(FLOWLABEL_MASK));
+    if r.action == JUMP && r.target <= r.pref {
+        return Err(says(EINVAL, "Backward goto not supported"));
+    }
     Ok(r)
 }
 
@@ -612,7 +621,7 @@ impl NetNs {
             .ok_or_else(|| says(EAFNOSUPPORT, "Rule family not supported"))?;
         nlcheck::attributes(32, fam == 10, b, HDR).map_err(|f| f.reword("Error parsing msg"))?;
         let a = attrs(b, HDR);
-        let mut r = parse(b, rules)?;
+        let mut r = parse(b, rules, self)?;
         if new {
             if excl && rules.list.iter().any(|o| o.same(&r, &a, fam)) {
                 return Err(EEXIST.into());

@@ -69,7 +69,10 @@ impl Packet<'_> {
             dst: self.src.to_bits().into(),
             iif: if out != 0 { out } else { lo },
             mark: if valid { self.flow.mark } else { 0 },
-            uid: 0,
+            uid: self.ns.owner.root(),
+            // As the answer would have them.
+            sport: self.flow.dport,
+            dport: self.flow.sport,
             ..self.flow
         };
         let found = self.ns.find4(self.links, &back);
@@ -84,7 +87,7 @@ impl Packet<'_> {
         } else {
             match found {
                 Ok(Some(Found::Route(e))) => {
-                    if e.ty != UNICAST {
+                    if e.ty != UNICAST && (e.ty != LOCAL || !accept) {
                         return Err(EINVAL);
                     }
                     if e.uses(self.dev.index) {
@@ -110,12 +113,12 @@ impl Packet<'_> {
 
     pub fn route(&self) -> KResult<Input> {
         let (src, dst) = (self.src, self.dst);
-        let here = |ty, flags| {
+        let here = |ty, flags, found| {
             Ok(Input {
                 ty,
                 flags: TO_US | flags,
                 on: None,
-                found: None,
+                found,
             })
         };
         let odd = src.is_multicast() || src.is_broadcast();
@@ -134,11 +137,12 @@ impl Packet<'_> {
             if !src.is_unspecified() {
                 self.source(0)?;
             }
-            return here(MULTICAST, TO_GROUP);
+            return here(MULTICAST, TO_GROUP, None);
         }
         if odd {
             return Err(EINVAL);
         }
+        let mut all = None;
         let nobody = src.is_unspecified() && dst.is_unspecified();
         if !dst.is_broadcast() && !nobody {
             if src.is_unspecified()
@@ -153,7 +157,7 @@ impl Packet<'_> {
                 dst: dst.to_bits().into(),
                 iif: self.dev.index,
                 oif: 0,
-                uid: 0,
+                uid: self.ns.owner.root(),
                 ..self.flow
             };
             let (h, found) = match self.ns.route_by(&to) {
@@ -161,10 +165,10 @@ impl Packet<'_> {
                 r => r?,
             };
             match h.ty {
-                BROADCAST => {}
+                BROADCAST => all = found,
                 LOCAL => {
                     self.source(0)?;
-                    return here(LOCAL, 0);
+                    return here(LOCAL, 0, found);
                 }
                 _ if !forward => return Err(EHOSTUNREACH),
                 _ => {
@@ -186,7 +190,7 @@ impl Packet<'_> {
         if !src.is_unspecified() {
             self.source(0)?;
         }
-        here(BROADCAST, TO_ALL)
+        here(BROADCAST, TO_ALL, all)
     }
 
     /// Whether the source and `gw` are on one subnet of `dev`
