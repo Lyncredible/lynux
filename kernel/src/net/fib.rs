@@ -8,6 +8,7 @@ use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
 use super::netlink::Hop;
 use super::nlcheck::{Fail, Metrics, least_scope, says};
 use super::rtnotify::Cause;
+use super::rules::{Flow, Rule};
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
@@ -33,6 +34,7 @@ pub const PROTO_BOOT: u8 = 3;
 /// The most next hops of all routes together per namespace, so that a dump
 /// fits a netlink socket's queue (unless the routes have many metrics).
 const MAX_ROUTES: usize = 2048;
+const MAX_TABLES: usize = 256;
 
 #[derive(Clone, PartialEq)]
 pub struct Entry {
@@ -274,33 +276,53 @@ impl Fib {
             || self.list.iter().any(|e| e.table == table)
     }
 
-    /// The route of a table that one to `dst` through `oif` (0: any) follows.
-    pub(super) fn find(&self, dst: Ipv4Addr, oif: u32, tos: u8) -> KResult<Option<&Entry>> {
-        self.lookup(dst, oif, SCOPE_UNIVERSE, tos)
+    /// The lowest table there is none of; it is made (fib_empty_table).
+    pub(super) fn unused(&mut self) -> Option<u32> {
+        if self.tables.len() >= MAX_TABLES {
+            return None;
+        }
+        let t = (1..DEFAULT).find(|&t| !self.has_table(t))?;
+        self.tables.push(t);
+        Some(t)
     }
 
-    /// The best route to `dst` through `oif` (0: any), of a scope of at
-    /// least `scope`, for packets with `tos`. None: no route.
+    /// The best route in `table` to `dst` through `oif` (0: any), of a scope
+    /// of at least `scope`, for packets with `tos`. None: look further.
+    fn within(
+        &self,
+        table: u32,
+        dst: Ipv4Addr,
+        oif: u32,
+        scope: u8,
+        tos: u8,
+    ) -> KResult<Option<&Entry>> {
+        let mut fits: Vec<&Entry> = (self.list.iter())
+            .filter(|e| e.table == table && e.dst.contains_addr(&dst))
+            // IPTOS_RT_MASK
+            .filter(|e| e.tos == 0 || e.tos == tos & 0x1c)
+            .filter(|e| e.scope >= scope)
+            .collect();
+        // Stable: equal ones stay in order.
+        fits.sort_by_key(|e| (Reverse((e.dst.prefix_len(), e.tos)), e.metric));
+        for e in fits {
+            if let Some(err) = refusal(e.ty) {
+                return Err(err);
+            }
+            if e.ty == THROW {
+                break;
+            }
+            if oif == 0 || e.uses(oif) {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The same by the first policy rules, but for the local table.
     fn lookup(&self, dst: Ipv4Addr, oif: u32, scope: u8, tos: u8) -> KResult<Option<&Entry>> {
         for table in [MAIN, DEFAULT] {
-            let mut fits: Vec<&Entry> = (self.list.iter())
-                .filter(|e| e.table == table && e.dst.contains_addr(&dst))
-                // IPTOS_RT_MASK
-                .filter(|e| e.tos == 0 || e.tos == tos & 0x1c)
-                .filter(|e| e.scope >= scope)
-                .collect();
-            // Stable: equal ones stay in order.
-            fits.sort_by_key(|e| (Reverse((e.dst.prefix_len(), e.tos)), e.metric));
-            for e in fits {
-                if let Some(err) = refusal(e.ty) {
-                    return Err(err);
-                }
-                if e.ty == THROW {
-                    break;
-                }
-                if oif == 0 || e.uses(oif) {
-                    return Ok(Some(e));
-                }
+            if let Some(e) = self.within(table, dst, oif, scope, tos)? {
+                return Ok(Some(e));
             }
         }
         Ok(None)
@@ -457,20 +479,67 @@ pub(super) fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
     None
 }
 
-fn lo(links: &[Link]) -> Option<u32> {
+pub(super) fn lo(links: &[Link]) -> Option<u32> {
     let lo = links.iter().find(|l| l.flags & IFF_LOOPBACK != 0)?;
     Some(lo.index)
 }
 
+/// What a lookup comes to (struct fib_result).
+pub(super) enum Found {
+    /// Of the local table.
+    Own(Hit),
+    Route(Entry),
+}
+
 impl NetNs {
+    /// Look for the route of `f` by the policy rules (fib_lookup).
+    pub(super) fn find4(&self, links: &[Link], f: &Flow) -> KResult<Option<Found>> {
+        let (dst, all) = (f.to4(), self.rules.lock());
+        let rules = all.iter().find(|r| r.fam() == 2).unwrap();
+        let fib = self.fib.lock();
+        rules.walk(links, f, |r: &Rule| {
+            if r.table == 255 {
+                let h = local(links, dst, f.oif).filter(|_| !r.suppresses(32));
+                return Ok(h.map(Found::Own));
+            }
+            let e = fib.within(r.table, dst, f.oif, SCOPE_UNIVERSE, f.tos)?;
+            let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
+            Ok(e.cloned().map(Found::Route))
+        })
+    }
+
+    /// Whether IPv4's rules were ever changed.
+    pub(super) fn custom4(&self) -> bool {
+        let all = self.rules.lock();
+        all.iter().any(|r| r.fam() == 2 && r.custom)
+    }
+
     /// The route to `dst` out of interface `oif` (0: any), as
     /// ip_route_output_key.
     pub fn route(&self, dst: Ipv4Addr, oif: u32) -> KResult<Hit> {
-        self.route_tos(dst, oif, 0)
+        self.route_as(dst, oif, |links| {
+            if let Some(h) = local(links, dst, oif) {
+                return Ok(Some(Found::Own(h)));
+            }
+            let fib = self.fib.lock();
+            let e = fib.lookup(dst, oif, SCOPE_UNIVERSE, 0)?;
+            Ok(e.cloned().map(Found::Route))
+        })
+        .map(|r| r.0)
     }
 
-    /// `route` for packets with `tos`.
-    pub fn route_tos(&self, dst: Ipv4Addr, oif: u32, tos: u8) -> KResult<Hit> {
+    /// `route` by the policy rules; also what was found.
+    pub(super) fn route_by(&self, f: &Flow) -> KResult<(Hit, Option<Found>)> {
+        self.route_as(f.to4(), f.oif, |links| self.find4(links, f))
+    }
+
+    /// The route to `dst` that `look` finds.
+    fn route_as(
+        &self,
+        dst: Ipv4Addr,
+        oif: u32,
+        look: impl FnOnce(&[Link]) -> KResult<Option<Found>>,
+    ) -> KResult<(Hit, Option<Found>)> {
         let links = self.links.lock();
         if oif != 0 && !links.iter().any(|l| l.index == oif && l.up) {
             return Err(ENETUNREACH);
@@ -483,31 +552,38 @@ impl NetNs {
         };
         if group && oif != 0 {
             let src = select(&links, oif, None, SCOPE_LINK);
-            return Ok(Hit {
+            let h = Hit {
                 ty: ty(UNICAST),
                 oif,
                 gw: None,
                 src,
-            });
+            };
+            return Ok((h, None));
         }
-        if let Some(mut h) = local(&links, dst, oif) {
-            if h.ty == LOCAL {
-                h.oif = lo(&links).unwrap_or(h.oif);
-            }
-            return Ok(h);
-        }
-        let fib = self.fib.lock();
-        let Some(e) = fib.lookup(dst, oif, SCOPE_UNIVERSE, tos)? else {
-            if oif == 0 {
-                return Err(ENETUNREACH);
-            }
+        let found = match look(&links) {
             // An interface was given: assumed to be on its link.
-            return Ok(Hit {
-                ty: UNICAST,
-                oif,
-                gw: None,
-                src: select(&links, oif, None, SCOPE_LINK),
-            });
+            Err(_) if oif != 0 => None,
+            r => r?,
+        };
+        let e = match &found {
+            Some(Found::Own(h)) => {
+                let mut h = *h;
+                if h.ty == LOCAL {
+                    h.oif = lo(&links).unwrap_or(h.oif);
+                }
+                return Ok((h, found));
+            }
+            Some(Found::Route(e)) => e,
+            None if oif == 0 => return Err(ENETUNREACH),
+            None => {
+                let h = Hit {
+                    ty: UNICAST,
+                    oif,
+                    gw: None,
+                    src: select(&links, oif, None, SCOPE_LINK),
+                };
+                return Ok((h, None));
+            }
         };
         let way = e.way(dst, oif);
         let src = e.src.or_else(|| match e.ty {
@@ -517,7 +593,7 @@ impl NetNs {
         if src.is_some_and(|s| s.is_loopback()) && Some(way.oif) != lo(&links) {
             return Err(EINVAL);
         }
-        Ok(Hit {
+        let h = Hit {
             ty: ty(e.ty),
             oif: match e.ty {
                 LOCAL => lo(&links).unwrap_or(way.oif),
@@ -525,7 +601,8 @@ impl NetNs {
             },
             gw: way.gateway().filter(|_| !group),
             src,
-        })
+        };
+        Ok((h, found))
     }
 
     /// inet_addr_type: what kind of address `ip` is.
@@ -652,7 +729,7 @@ impl NetNs {
             // Its table is there from now on, but for those past so many.
             let mut fib = self.fib.lock();
             let known = matches!(e.table, MAIN | 255) || fib.tables.contains(&e.table);
-            if !known && fib.tables.len() < 256 {
+            if !known && fib.tables.len() < MAX_TABLES {
                 fib.tables.push(e.table);
             }
         }

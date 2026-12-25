@@ -253,6 +253,34 @@ int main(void) {
         if (k)
             sysctl_(kn[k], kz[k]);
     }
+    puts("both, on lo");
+    for (int k = 0; k < 3; k++) {
+        sysctl_("ipv4/conf/all/accept_local", "1");
+        sysctl_("ipv4/conf/all/rp_filter", k == 0 ? "0" : k == 1 ? "1" : "2");
+        static const char *const from[] = {"10.0.2.15", "127.0.0.1", "10.0.2.77", "10.0.2.255", "8.8.8.8"};
+        for (int i = 0; i < 5; i++)
+            for (int d = 1; d < 3; d++) {
+                get(AF_INET, "10.0.2.15", from[i], d, 0, 0, 0, 0, 0, 0, 0, 0);
+                get(AF_INET, "10.0.2.78", from[i], d, 0, 0, 0, 0, 0, 0, 0, 0);
+            }
+    }
+    puts("no address");
+    begin(RTM_DELADDR, NLM_F_ACK, AF_INET);
+    h->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+    *(struct ifaddrmsg *)NLMSG_DATA(h) = (struct ifaddrmsg){AF_INET, 24, 0, 0, 2};
+    ip(IFA_LOCAL, AF_INET, "10.0.2.15");
+    talk();
+    add(AF_INET, "10.7.0.0", 16, 0, 1, 1, 0);
+    add(AF_INET, "10.8.0.0", 16, 0, 2, 1, 0);
+    for (int k = 0; k < 3; k++) {
+        sysctl_("ipv4/conf/all/rp_filter", k == 0 ? "0" : k == 1 ? "1" : "2");
+        static const char *const from[] = {"10.7.1.1", "10.8.1.1", "10.9.1.1"};
+        for (int i = 0; i < 3; i++) {
+            get(AF_INET, "255.255.255.255", from[i], 2, 0, 0, 0, 0, 0, 0, 0, 0);
+            get(AF_INET, "10.8.1.2", from[i], 2, 0, 0, 0, 0, 0, 0, 0, 0);
+            get(AF_INET, "10.8.1.2", from[i], 1, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+    }
     puts("down");
     struct ifreq q = {.ifr_flags = 0};
     strcpy(q.ifr_name, "eth0");

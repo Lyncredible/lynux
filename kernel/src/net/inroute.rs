@@ -1,6 +1,7 @@
 //! Where a packet from the wire would go: lookups with RTA_IIF
 //! (ip_route_input_rcu). Lynux forwards nothing; the answers are as if it did.
-use super::fib::{self, BROADCAST, LOCAL, MULTICAST, UNICAST};
+use super::fib::{self, BROADCAST, Found, LOCAL, MULTICAST, UNICAST};
+use super::rules::Flow;
 use super::{Link, NetNs};
 use crate::errno::*;
 use core::net::Ipv4Addr;
@@ -16,6 +17,8 @@ pub struct Input {
     pub flags: u32,
     /// Where it goes on to; None: here.
     pub on: Option<(u32, Option<Ipv4Addr>)>,
+    /// The route by which it goes on.
+    pub found: Option<Found>,
 }
 
 /// A packet that came in on `dev`.
@@ -25,7 +28,8 @@ pub struct Packet<'a> {
     pub dev: &'a Link,
     pub src: Ipv4Addr,
     pub dst: Ipv4Addr,
-    pub tos: u8,
+    /// What else is known of it.
+    pub flow: Flow,
 }
 
 impl Packet<'_> {
@@ -47,8 +51,9 @@ impl Packet<'_> {
         let [all, own] = self.conf("rp_filter", 0);
         let strict = all.max(own);
         let accept = self.either("accept_local", 0);
-        let local = fib::local(self.links, self.src, 0);
-        if strict == 0 && (self.dev.index != out || !self.either("send_redirects", 1)) {
+        let near = self.dev.index == out && self.either("send_redirects", 1);
+        // Policy rules may know better than the addresses.
+        if strict == 0 && !near && (accept || !self.ns.custom4()) {
             // An address of this host's, not all of lo's subnets.
             let ours = |l: &Link| l.addrs.iter().any(|a| a.address() == self.src.into());
             return match !accept && self.links.iter().any(ours) {
@@ -56,30 +61,51 @@ impl Packet<'_> {
                 false => Ok(false),
             };
         }
-        if let Some(h) = local {
+        // One to its source, as if from here.
+        let lo = fib::lo(self.links).unwrap_or(0);
+        let valid = self.either("src_valid_mark", 0);
+        let mut back = Flow {
+            src: self.dst.to_bits().into(),
+            dst: self.src.to_bits().into(),
+            iif: if out != 0 { out } else { lo },
+            mark: if valid { self.flow.mark } else { 0 },
+            uid: 0,
+            ..self.flow
+        };
+        let found = self.ns.find4(self.links, &back);
+        if let Ok(Some(Found::Own(h))) = found {
             if h.ty != LOCAL || !accept {
                 return Err(EINVAL);
             }
-            if h.oif == self.dev.index {
+            // On lo, whichever interface has it.
+            if h.oif == self.dev.index || self.dev.flags & super::IFF_LOOPBACK != 0 {
                 return Ok(true);
             }
         } else {
-            let fib = self.ns.fib.lock();
-            match fib.find(self.src, 0, self.tos) {
-                Ok(Some(e)) if e.ty != UNICAST => return Err(EINVAL),
-                Ok(Some(e)) if e.uses(self.dev.index) => return Ok(e.direct()),
-                Ok(Some(_)) => {}
+            match found {
+                Ok(Some(Found::Route(e))) => {
+                    if e.ty != UNICAST {
+                        return Err(EINVAL);
+                    }
+                    if e.uses(self.dev.index) {
+                        return Ok(e.direct());
+                    }
+                }
                 _ if strict != 0 => return Err(EINVAL),
                 _ => return Ok(false),
             }
         }
         // It is reached by another interface.
-        if strict == 1 {
+        let bare = !self.dev.addrs.iter().any(|a| a.v4().is_some());
+        if strict == 1 || bare && strict != 0 {
             return Err(EINVAL);
         }
-        let fib = self.ns.fib.lock();
-        let back = fib.find(self.src, self.dev.index, self.tos);
-        Ok(matches!(back, Ok(Some(e)) if e.ty == UNICAST && e.direct()))
+        if bare {
+            return Ok(false);
+        }
+        back.oif = self.dev.index;
+        let back = self.ns.find4(self.links, &back);
+        Ok(matches!(back, Ok(Some(Found::Route(e))) if e.ty == UNICAST && e.direct()))
     }
 
     pub fn route(&self) -> KResult<Input> {
@@ -89,6 +115,7 @@ impl Packet<'_> {
                 ty,
                 flags: TO_US | flags,
                 on: None,
+                found: None,
             })
         };
         let odd = src.is_multicast() || src.is_broadcast();
@@ -121,7 +148,15 @@ impl Packet<'_> {
                 return Err(EINVAL);
             }
             let forward = self.conf("forwarding", 0)[1] != 0;
-            let h = match self.ns.route_tos(dst, 0, self.tos) {
+            let to = Flow {
+                src: src.to_bits().into(),
+                dst: dst.to_bits().into(),
+                iif: self.dev.index,
+                oif: 0,
+                uid: 0,
+                ..self.flow
+            };
+            let (h, found) = match self.ns.route_by(&to) {
                 Err(_) if !forward => return Err(EHOSTUNREACH),
                 r => r?,
             };
@@ -143,6 +178,7 @@ impl Packet<'_> {
                         ty: UNICAST,
                         flags: if tell { REDIRECT } else { 0 },
                         on: Some((h.oif, h.gw)),
+                        found,
                     });
                 }
             }

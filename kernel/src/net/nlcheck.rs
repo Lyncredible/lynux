@@ -38,6 +38,18 @@ pub fn says(err: Errno, msg: &'static str) -> Fail {
 }
 
 impl Fail {
+    /// The same about the attribute at `at` in the message.
+    pub(super) fn at(self, at: u32) -> Fail {
+        Fail {
+            at: Some(at),
+            ..self
+        }
+    }
+
+    pub(super) fn reword(self, msg: &'static str) -> Fail {
+        Fail { msg, ..self }
+    }
+
     /// The attributes that tell of it (netlink_ack_tlv_fill).
     pub(super) fn attrs(&self) -> Vec<u8> {
         let mut v = Vec::new();
@@ -71,6 +83,10 @@ enum Kind {
     Exact(usize),
     /// The same without saying so.
     Plain(usize),
+    /// A byte up to this.
+    Upto(u8),
+    /// A byte of these bits.
+    Bits(u8),
     Never,
     Any,
 }
@@ -83,6 +99,8 @@ impl Kind {
             Text(n) => !v.is_empty() && v.len() - usize::from(v.ends_with(&[0])) <= n,
             Nest => v.is_empty() || v.len() >= 4,
             Exact(n) | Plain(n) => v.len() == n,
+            Upto(n) => v.len() == 1 && v[0] <= n,
+            Bits(n) => v.len() == 1 && v[0] & !n == 0,
             Never => false,
             Any => true,
         }
@@ -102,6 +120,15 @@ impl Kind {
                 11 // NL_ATTR_TYPE_STRING
             }
             Nest => 13,
+            Upto(n) => {
+                attr(&mut v, 4, &0u64.to_le_bytes());
+                attr(&mut v, 5, &(n as u64).to_le_bytes());
+                2
+            }
+            Bits(n) => {
+                attr(&mut v, 12, &(n as u64).to_le_bytes()); // MASK
+                2
+            }
             _ => return v,
         };
         attr(&mut v, 1, &ty.to_le_bytes());
@@ -135,6 +162,17 @@ fn policy(ty: u16, v6: bool, a: u16) -> Kind {
         (24, _, 30) => Exact(4),          // RTA_NH_ID
         (24, true, 31) => Plain(4),       // RTA_FLOWLABEL
         (24, false, 31) => Never,
+        (32, _, 3 | 17) => Text(15), // FRA_IIFNAME, OIFNAME
+        // FRA_GOTO, PRIORITY, FWMARK, FLOW, SUPPRESS_*, TABLE and FWMASK
+        (32, _, 4 | 6 | 10 | 11 | 13..=16) => Uint(4),
+        (32, _, 12) => Uint(8),           // FRA_TUN_ID
+        (32, _, 19 | 21 | 22) => Uint(1), // FRA_L3MDEV, PROTOCOL, IP_PROTO
+        (32, _, 20) => Bytes(8),          // FRA_UID_RANGE
+        (32, _, 23 | 24) => Bytes(4),     // FRA_SPORT_RANGE, DPORT_RANGE
+        (32, _, 25) => Upto(63),          // FRA_DSCP
+        (32, _, 26 | 27) => Exact(4),     // FRA_FLOWLABEL, its mask
+        (32, _, 28 | 29) => Exact(2),     // FRA_SPORT_MASK, DPORT_MASK
+        (32, _, 30) => Bits(63),          // FRA_DSCP_MASK
         _ => Any,
     }
 }
@@ -153,6 +191,7 @@ pub(super) fn attributes(ty: u16, v6: bool, b: &[u8], hdr: usize) -> Result<(), 
             let what = match kind {
                 Exact(_) | Plain(_) => says(EINVAL, "invalid attribute length"),
                 Never => says(EINVAL, "Unsupported attribute"),
+                Bits(_) => says(EINVAL, "reserved bit set"),
                 _ => says(ERANGE, "Attribute failed policy validation"),
             };
             return Err(Fail {

@@ -9,6 +9,7 @@ use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
 use super::netlink::{Hop, Route};
 use super::nlcheck::{Fail, Metrics, says};
 use super::rtnotify::Cause;
+use super::rules::{FIND_SADDR, Flow, Rule, within};
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
@@ -344,26 +345,45 @@ impl Fib6 {
         all.fold(e, |a, b| if rank(b) > rank(a) { b } else { a })
     }
 
-    /// The route a packet to `dst` takes, or why none (ip6_rt_type_to_error).
+    /// The route in `table` that a packet to `dst` takes, or why it is
+    /// refused (ip6_rt_type_to_error). None: look further.
+    fn within(&self, table: u32, dst: Ipv6Addr, oif: u32) -> KResult<Option<&Entry>> {
+        match self.best(table, dst, oif) {
+            Some(e) => match e.ty {
+                BLACKHOLE => Err(EINVAL),
+                UNREACHABLE => Err(EHOSTUNREACH),
+                PROHIBIT => Err(EACCES),
+                THROW => Ok(None),
+                _ => Ok(Some(e)),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// The same by the first policy rules.
     fn lookup(&self, dst: Ipv6Addr, oif: u32) -> KResult<&Entry> {
         for table in [LOCAL_TABLE, MAIN] {
-            match self.best(table, dst, oif) {
-                Some(e) => match e.ty {
-                    BLACKHOLE => return Err(EINVAL),
-                    UNREACHABLE => return Err(EHOSTUNREACH),
-                    PROHIBIT => return Err(EACCES),
-                    THROW => continue,
-                    _ => return Ok(e),
-                },
-                None => continue,
+            if let Some(e) = self.within(table, dst, oif)? {
+                return Ok(e);
             }
         }
         Err(ENETUNREACH)
     }
 
-    /// The route of a table that one to `dst` through `oif` (0: any) follows.
-    pub(super) fn find(&self, dst: Ipv6Addr, oif: u32) -> KResult<Route> {
-        self.lookup(dst, oif).map(|e| e.route(Vec::new()))
+    /// Have a table there (fib6_new_table).
+    pub(super) fn make(&mut self, table: u32) -> KResult<()> {
+        if matches!(table, MAIN | LOCAL_TABLE) || self.tables.contains(&table) {
+            return Ok(());
+        }
+        if self.tables.len() >= MAX_TABLES {
+            let used = |t: &u32| self.list.iter().any(|e| e.table == *t);
+            self.tables.retain(used);
+        }
+        if self.tables.len() >= MAX_TABLES {
+            return Err(ENOMEM);
+        }
+        self.tables.push(table);
+        Ok(())
     }
 
     /// fib6_add_rt2node, after the checks of the route itself. Gives its
@@ -427,16 +447,7 @@ impl Fib6 {
         if !own && self.list.len() >= MAX_ROUTES {
             return Err(ENOMEM);
         }
-        if !matches!(new.table, MAIN | LOCAL_TABLE) && !self.tables.contains(&new.table) {
-            if self.tables.len() >= MAX_TABLES {
-                let used = |t: &u32| self.list.iter().any(|e| e.table == *t);
-                self.tables.retain(used);
-            }
-            if self.tables.len() >= MAX_TABLES {
-                return Err(ENOMEM);
-            }
-            self.tables.push(new.table);
-        }
+        self.make(new.table)?;
         self.list.insert(at, new);
         Ok((at, flags))
     }
@@ -749,17 +760,48 @@ fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> Result<(), Fail> {
     }
 }
 
+/// Route `e` as one to `dst` takes it.
+fn sent(links: &[Link], dst: Ipv6Addr, mut e: Entry) -> Entry {
+    e.src = e.src.or_else(|| select(links, e.oif, dst));
+    if e.ty == LOCAL {
+        e.oif = lo(links);
+    }
+    e
+}
+
 impl NetNs {
     /// The route to `dst` out of interface `oif` (0: any), with the source
     /// address to use, if there is any (ip6_route_output, ip6_route_get_saddr).
     pub fn route6(&self, dst: Ipv6Addr, oif: u32) -> KResult<Entry> {
         let links = self.links.lock();
-        let mut e = self.fib6.lock().lookup(dst, oif)?.clone();
-        e.src = e.src.or_else(|| select(&links, e.oif, dst));
-        if e.ty == LOCAL {
-            e.oif = lo(&links);
-        }
-        Ok(e)
+        let e = self.fib6.lock().lookup(dst, oif)?.clone();
+        Ok(sent(&links, dst, e))
+    }
+
+    /// The route of a table that `f` follows by the policy rules.
+    pub(super) fn find6(&self, f: &Flow) -> KResult<Entry> {
+        let links = self.links.lock();
+        let (dst, rules) = (f.to6(), self.rules.lock());
+        let rules = rules.iter().find(|r| r.fam() == 10).unwrap();
+        let fib = self.fib6.lock();
+        let look = |r: &Rule| {
+            let e = fib.within(r.table, dst, f.oif)?;
+            // The source it would get is what counts (fib6_rule_saddr).
+            let from = |e: &&Entry| {
+                let any = r.flags & FIND_SADDR == 0 || r.src.1 == 0 || f.src != 0;
+                let own = || select(&links, e.oif, dst);
+                any || own().is_some_and(|s| within(r.src, s.to_bits(), 128))
+            };
+            let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
+            Ok(e.filter(from).cloned())
+        };
+        rules.walk(&links, f, look)?.ok_or(ENETUNREACH)
+    }
+
+    /// `route6` by the policy rules.
+    pub(super) fn route6_by(&self, f: &Flow) -> KResult<Entry> {
+        let e = self.find6(f)?;
+        Ok(sent(&self.links.lock(), f.to6(), e))
     }
 
     /// `route6` for a packet without a source address, which Linux looks for

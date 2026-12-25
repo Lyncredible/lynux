@@ -10,12 +10,16 @@ use alloc::vec::Vec;
 const RTNLGRP_LINK: u32 = 1;
 const RTNLGRP_IPV4_IFADDR: u32 = 5;
 const RTNLGRP_IPV4_ROUTE: u32 = 7;
+const RTNLGRP_IPV4_RULE: u32 = 8;
+const RTNLGRP_IPV6_RULE: u32 = 19;
 const RTNLGRP_IPV6_IFADDR: u32 = 9;
 const RTNLGRP_IPV6_ROUTE: u32 = 11;
 
 const RTM_NEWLINK: u16 = 16;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
 
 /// NLM_F_CREATE | NLM_F_EXCL: how the kernel's own routes are told of.
 const NEW: u16 = 0x600;
@@ -100,6 +104,16 @@ impl NetNs {
     pub(super) fn note_link(&self, l: &Link, change: u32) {
         let b = netlink::link_body(self, l, change);
         self.note(RTNLGRP_LINK, RTM_NEWLINK, 0, Cause::default(), &b);
+    }
+
+    /// A policy rule of family `fam` came or went.
+    pub(super) fn note_rule(&self, new: bool, fam: u8, by: Cause, body: &[u8]) {
+        let group = match fam {
+            2 | 128 => RTNLGRP_IPV4_RULE,
+            _ => RTNLGRP_IPV6_RULE,
+        };
+        let ty = if new { RTM_NEWRULE } else { RTM_DELRULE };
+        self.note(group, ty, 0, by, body);
     }
 
     fn note_addr(&self, l: &Link, a: &Addr, ty: u16, by: Cause) {
