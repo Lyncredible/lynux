@@ -132,8 +132,12 @@ impl Addr {
         if self.life.valid == FOREVER {
             f |= PERMANENT;
         }
-        // An IPv4 address valid for ever stays preferred.
-        if self.life.left().0 == 0 && (self.life.valid != FOREVER || self.v4().is_none()) {
+        // An IPv4 address valid for ever stays preferred, unless it never was.
+        let preferred = match self.life.valid {
+            FOREVER if self.v4().is_some() => self.life.preferred,
+            _ => self.life.left().0,
+        };
+        if preferred == 0 {
             f |= DEPRECATED;
         }
         f
@@ -331,12 +335,13 @@ impl NetNs {
 }
 
 impl NetNs {
+    /// Whether an address's time is over.
+    pub(super) fn addrs_due(&self) -> bool {
+        now_ms() >= self.addrs_end.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Remove the addresses whose time is over (timer interrupt).
     pub(super) fn expire_addrs(&self) {
-        use core::sync::atomic::Ordering::Relaxed;
-        if now_ms() < self.addrs_end.load(Relaxed) {
-            return;
-        }
         {
             let Some(mut links) = self.links.try_lock() else {
                 return;

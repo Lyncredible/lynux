@@ -66,6 +66,8 @@ pub struct Stack {
     lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
     /// Which of `fib::push_routes`' lists it has.
     routes_made: u64,
+    /// Which of `sync_addrs`' lists it has.
+    addrs_made: u64,
     /// How recent TCP connections ended, by (remote address, remote port,
     /// local port): the peer's FIN or RST (newest last, at most 256).
     ends: alloc::collections::VecDeque<((IpAddress, u16, u16), TcpEnd)>,
@@ -184,6 +186,8 @@ pub struct NetNs {
     pub links: SpinLock<Vec<Link>>,
     /// When the next address ends (`addr::Life`), in ms since boot.
     addrs_end: core::sync::atomic::AtomicU64,
+    /// Counts the address lists made for the stack, under `links`.
+    addrs_made: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
     fib: SpinLock<fib::Fib>,
     /// Its inet sockets, for /proc/net.
@@ -236,6 +240,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
         routes_made: 0,
+        addrs_made: 0,
         ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
@@ -337,6 +342,7 @@ impl NetNs {
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
             addrs_end: core::sync::atomic::AtomicU64::new(u64::MAX),
+            addrs_made: core::sync::atomic::AtomicU64::new(0),
             fib: SpinLock::new(fib::Fib::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
@@ -369,10 +375,11 @@ impl NetNs {
 
     /// Put the addresses of up interfaces on the stack.
     pub(crate) fn sync_addrs(&self) {
-        let links = {
+        let (links, made) = {
             let links = self.links.lock();
             self.note_ends(&links);
-            links.clone()
+            let made = self.addrs_made.fetch_add(1, Ordering::Relaxed) + 1;
+            (links.clone(), made)
         };
         let v4 = links
             .iter()
@@ -401,6 +408,11 @@ impl NetNs {
         let broadcast = up.flat_map(|l| l.addrs.iter().flat_map(|a| a.broadcasts()));
         let broadcast = broadcast.collect::<Vec<_>>();
         self.with(|s| {
+            // Not over a newer list.
+            if made < s.addrs_made {
+                return;
+            }
+            s.addrs_made = made;
             let extra: Vec<[u8; 4]> = s.lo_extra.keys().copied().collect();
             s.iface.update_ip_addrs(|a| {
                 a.clear();
@@ -1019,13 +1031,21 @@ pub fn tick() {
     packet::tick();
     let Some(all) = ALL.try_lock() else { return };
     let mut changed = false;
+    // `all` keeps these from being freed here, too: it drops only what
+    // nobody else holds.
+    let mut due = Vec::new();
     for n in all.iter() {
-        n.expire_addrs();
+        if n.addrs_due() {
+            due.push(n.clone());
+        }
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
         }
     }
     drop(all);
+    for n in due {
+        n.expire_addrs();
+    }
     if changed {
         wake();
     } else {

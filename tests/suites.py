@@ -7,6 +7,8 @@ def register(test):
     test("vfs", "test=vfs", ["TEST PASS vfs"], initrd="build/vfs.cpio")
     test("icmp-validate", "test=icmp", ["TEST PASS icmp"])
     test("ip6-reasm", "test=reasm", ["TEST PASS reasm"])
+    # Forged frames from the wire: loopback, own and IPv4-mapped sources.
+    test("martian", "test=martian", ["TEST PASS martian"])
     test("kcore-overlap", "test=kcore", ["kcore overlap ok", "TEST PASS kcore"])
     test("klog-ring", "test=klog", ["TEST PASS klog"])
     test("pci-config", "test=pci", ["pci config transactions ok", "TEST PASS pci"])
@@ -5350,12 +5352,14 @@ def register(test):
         'add 600 10.5.0.1 life 1000 pref 500: ok',
         'add 600 10.5.0.2 life 1000 pref 0: ok',
         'add 600 10.5.0.3 pref 700: ok',
+        'add 600 10.5.0.6 pref 0: ok',
         'add 600 10.5.0.4 flags 0x200: ok',
         'add 600 10.5.0.5 metric 5 proto 3: ok',
         '  /16 scope 0 flags 80 address 10.1.0.1 local 10.1.0.1 label lo f80',
         '  /24 scope 0 flags 0 address 10.5.0.1 local 10.5.0.1 label lo f0 pref 50 valid 100',
         '  /24 scope 0 flags 21 address 10.5.0.2 local 10.5.0.2 label lo f21 pref 0 valid 100',
         '  /24 scope 0 flags 81 address 10.5.0.3 local 10.5.0.3 label lo f81',
+        '  /24 scope 0 flags a1 address 10.5.0.6 local 10.5.0.6 label lo fa1',
         '  /24 scope 0 flags 81 address 10.5.0.4 local 10.5.0.4 label lo f281',
         '  /24 scope 0 flags 81 address 10.5.0.5 local 10.5.0.5 label lo [11: 3] f81 [9: 5]',
         '  /128 scope 254 flags 80 address ::1 f80 [11: 1]',
@@ -5367,6 +5371,7 @@ def register(test):
         '  /24 scope 0 flags 80 address 10.5.0.1 local 10.5.0.1 label lo f80',
         '  /24 scope 0 flags 21 address 10.5.0.2 local 10.5.0.2 label lo f21 pref 0 valid 100',
         '  /24 scope 0 flags 81 address 10.5.0.3 local 10.5.0.3 label lo f81',
+        '  /24 scope 0 flags a1 address 10.5.0.6 local 10.5.0.6 label lo fa1',
         '  /24 scope 0 flags 1 address 10.5.0.4 local 10.5.0.4 label lo f201 pref 1 valid 1',
         '  /24 scope 0 flags 81 address 10.5.0.5 local 10.5.0.5 label lo [11: 4] f81 [9: 9]',
         '  /128 scope 254 flags 80 address ::1 f80 [11: 1]',
@@ -5376,6 +5381,7 @@ def register(test):
         '  /24 scope 0 flags 80 address 10.5.0.1 local 10.5.0.1 label lo f80',
         '  /24 scope 0 flags 21 address 10.5.0.2 local 10.5.0.2 label lo f21 pref 0 valid 100',
         '  /24 scope 0 flags 81 address 10.5.0.3 local 10.5.0.3 label lo f81',
+        '  /24 scope 0 flags a1 address 10.5.0.6 local 10.5.0.6 label lo fa1',
         '  /24 scope 0 flags 81 address 10.5.0.5 local 10.5.0.5 label lo [11: 4] f81 [9: 9]',
         '  /128 scope 254 flags 80 address ::1 f80 [11: 1]',
         'del 0 10.5.0.1: ok',

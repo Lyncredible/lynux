@@ -243,23 +243,70 @@ impl TxQueue {
     }
 }
 
-impl TxQueue {
-    /// Whether a frame from the wire claims to be from this host, or is to
-    /// or from a loopback address (ip_route_input_slow,
-    /// fib_validate_source; ip6_rcv_core).
-    fn martian(&self, f: &[u8]) -> bool {
-        const V6_LO: [u8; 16] = core::net::Ipv6Addr::LOCALHOST.octets();
-        if is_ip4(f) {
-            return f.len() >= ETH + 20
-                && (f[ETH + 12] == 127
-                    || f[ETH + 16] == 127
-                    || self.local.iter().any(|a| *a == f[ETH + 12..ETH + 16]));
-        }
-        f.len() >= ETH + 40
-            && f[12..14] == [0x86, 0xdd]
-            && (f[ETH + 8..ETH + 24] == V6_LO || f[ETH + 24..ETH + 40] == V6_LO)
+/// Whether a frame from the wire claims to be from this host (addresses
+/// `local`), or is to or from a loopback address (ip_route_input_slow,
+/// fib_validate_source). IPv6 (ip6_rcv_core): nor from an IPv4 address.
+fn martian(f: &[u8], local: &[[u8; 4]]) -> bool {
+    const LO: [u8; 16] = core::net::Ipv6Addr::LOCALHOST.octets();
+    const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+    if is_ip4(f) {
+        return f.len() >= ETH + 20
+            && (f[ETH + 12] == 127
+                || f[ETH + 16] == 127
+                || local.iter().any(|a| *a == f[ETH + 12..ETH + 16]));
     }
+    if f.len() < ETH + 40 || f[12..14] != [0x86, 0xdd] {
+        return false;
+    }
+    let (src, dst) = (&f[ETH + 8..ETH + 24], &f[ETH + 24..ETH + 40]);
+    *src == LO || *dst == LO || src.starts_with(&MAPPED)
+}
 
+/// In-kernel test (`test=martian`): forged frames from the wire.
+pub fn ktest_martian() {
+    let own = [[10, 0, 2, 15], [127, 0, 0, 1]];
+    let v4 = |src: [u8; 4], dst: [u8; 4]| {
+        let mut f = alloc::vec![0u8; ETH + 28];
+        f[12..14].copy_from_slice(&[8, 0]);
+        f[ETH] = 0x45;
+        f[ETH + 12..ETH + 16].copy_from_slice(&src);
+        f[ETH + 16..ETH + 20].copy_from_slice(&dst);
+        martian(&f, &own)
+    };
+    let me = [10, 0, 2, 15];
+    assert!(!v4([10, 0, 2, 2], me));
+    assert!(!v4([0; 4], [255; 4])); // DHCP
+    assert!(!v4([10, 0, 2, 2], [224, 0, 0, 1]));
+    assert!(v4([127, 0, 0, 1], me));
+    assert!(v4([127, 9, 9, 9], [255; 4]));
+    assert!(v4([10, 0, 2, 2], [127, 0, 0, 1]));
+    assert!(v4(me, me));
+    assert!(v4(me, [224, 0, 0, 1]));
+    let v6 = |src: &str, dst: &str| {
+        let ip = |s: &str| s.parse::<core::net::Ipv6Addr>().unwrap().octets();
+        let mut f = alloc::vec![0u8; ETH + 40];
+        f[12..14].copy_from_slice(&[0x86, 0xdd]);
+        f[ETH] = 0x60;
+        f[ETH + 8..ETH + 24].copy_from_slice(&ip(src));
+        f[ETH + 24..ETH + 40].copy_from_slice(&ip(dst));
+        martian(&f, &own)
+    };
+    assert!(!v6("fe80::2", "fe80::1"));
+    assert!(!v6("::", "ff02::1")); // duplicate address detection
+    assert!(!v6("::2", "fe80::1"));
+    assert!(v6("::1", "fe80::1"));
+    assert!(v6("fe80::2", "::1"));
+    assert!(v6("::ffff:127.0.0.1", "fe80::1"));
+    assert!(v6("::ffff:8.8.8.8", "fe80::1"));
+    // Cut short.
+    assert!(!martian(&[], &own));
+    assert!(!martian(
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0x45],
+        &own
+    ));
+}
+
+impl TxQueue {
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
     fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
         if via_lo || sent.mark != 0 || sent.prio != 0 {
@@ -969,7 +1016,7 @@ impl phy::Device for VirtioNet {
                 if is_ip4(&data) {
                     super::bump(&self.tx.stats.ip_in);
                 }
-                if self.tx.martian(&data) {
+                if martian(&data, &self.tx.local) {
                     continue;
                 }
                 data

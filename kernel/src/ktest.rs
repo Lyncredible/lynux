@@ -12,6 +12,7 @@ pub fn run(name: &str) -> ! {
         "vfs" => vfs(),
         "klog" => crate::console::ktest(),
         "reasm" => crate::net::virtio::ktest(),
+        "martian" => crate::net::virtio::ktest_martian(),
         "pci" => pci(),
         "kcore" => crate::kcore::ktest(),
         "icmp" => {

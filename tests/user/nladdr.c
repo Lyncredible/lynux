@@ -199,6 +199,7 @@ int main(void) {
     ADD(NEW, "10.5.0.1 life 1000 pref 500");
     ADD(NEW, "10.5.0.2 life 1000 pref 0");
     ADD(NEW, "10.5.0.3 pref 700");
+    ADD(NEW, "10.5.0.6 pref 0");
     ADD(NEW, "10.5.0.4 flags 0x200");
     ADD(NEW, "10.5.0.5 metric 5 proto 3");
     dump();
