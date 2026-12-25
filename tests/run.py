@@ -1,15 +1,42 @@
 #!/usr/bin/env python3
 """Lynux integration tests: boot the kernel in QEMU and check serial output.
 
-Usage: tests/run.py [-k PATTERN] [-v]
+Usage: tests/run.py [-k PATTERN[,PATTERN...]] [--changed [BASE]] [-j JOBS] [-v]
 """
-import argparse, os, subprocess, sys, time
+import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, time
 import suites
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+from mkcpio import main as mkcpio
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL = os.path.join(ROOT, "target/x86_64-unknown-none/release/lynux")
 QEMU = os.path.join(ROOT, "tools/qemu.sh")
 QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
+
+# Tests that need the machine to themselves: they measure time or CPU use, or
+# take gigabytes. The others run in parallel.
+ALONE = {"highmem", "proctools", "acct", "vt"}
+
+# --changed: a kernel path (prefix) -> the tests (name patterns) it runs. Any
+# other kernel change runs everything.
+AREAS = {
+    "kernel/src/net/": "net,sock,tcp,udp,ip,raw,packet,unix,ping,icmp,cmsg,recv,opt,route,fib,rst,sshd,uring",
+    "third_party/smoltcp/": "net,sock,tcp,udp,ip,recv,rst,sshd",
+    "kernel/src/syscall/net.rs": "net,sock,tcp,udp,unix,cmsg,recv,opt,sshd",
+    "kernel/src/fs/procfs": "proc,sysctl,stat,tools",
+    "kernel/src/fs/ext2.rs": "ext",
+    "kernel/src/fs/": "fs,ext,stat,mount,mnt,atime,exec,inode,file,perm,xattr,notify,proc",
+    "kernel/src/tty.rs": "tty,pty,vt,console,zsh,sshd",
+    "kernel/src/pty.rs": "tty,pty,sshd",
+    "kernel/src/vt.rs": "tty,vt,console",
+    "kernel/src/task/signal.rs": "sig,sleep,ptrace,gdb,pidns,cputimers",
+    "kernel/src/io_uring.rs": "uring",
+    "kernel/src/bpf/": "bpf,filter",
+    "kernel/src/perf/": "perf",
+}
+SMOKE = "boot,mm,irq,vfs,basic,dynamic,workloads"
+TIMES = os.path.join(ROOT, "build/test-times.json")
 
 # name -> dict(cmdline, initrd, expect, timeout)
 TESTS = {}
@@ -42,7 +69,49 @@ test("boot", "test=boot", ["TEST PASS boot"])
 test("mm", "test=mm", ["TEST PASS mm"])
 test("irq", "test=irq", ["TEST PASS irq"])
 
+BUILTIN = set(TESTS)
 suites.register(test)
+
+
+def programs(t):
+    """The test programs `t` may run: those its command line, typed input and
+    their sources name. And whether they use the distro's files."""
+    text = "%s %r" % (t["cmdline"], t["script"])
+    found, distro = set(), not re.match(r"init=/tests/\w+( |$)", t["cmdline"]) or bool(t["script"])
+    while True:
+        new = set(re.findall(r"/tests/([\w.-]+)", text)) - found
+        if not new:
+            return found, distro
+        found |= new
+        text = ""
+        for n in new:
+            for src in ("tests/user/%s.c" % n, "tests/scripts/%s" % n):
+                if os.path.exists(os.path.join(ROOT, src)):
+                    with open(os.path.join(ROOT, src)) as f:
+                        text += f.read()
+        distro |= bool(re.search(r'"/(bin|usr|etc|lib|sbin|root|home)|system\(|popen|"sh"|// cflags', text))
+
+
+def slim_initrd(name, t, initrd):
+    """An image with only the test programs `t` uses: the full one holds all
+    of them, 200 MB that each boot would load and unpack."""
+    base = initrd[:-len(".cpio")]
+    progs, distro = programs(t)
+    sys_ = base + "-sys.cpio"
+    if not distro and os.path.exists(base + "-bare.cpio"):
+        sys_ = base + "-bare.cpio"
+    have = [p for p in progs if os.path.isfile(os.path.join(base, "tests", p)) and "." not in p]
+    if not os.path.exists(sys_) or not progs:
+        return initrd
+    out = os.path.join(ROOT, "build/initrd-%s.cpio" % name)
+    # The programs last: their directory is in the first archive.
+    mkcpio(base, out + ".t", r"(?!tests/(%s)$)" % "|".join(map(re.escape, have or ["-"])))
+    with open(out, "wb") as o:
+        for p in (sys_, out + ".t"):
+            with open(p, "rb") as f:
+                shutil.copyfileobj(f, o, 1 << 20)
+    os.unlink(out + ".t")
+    return out
 
 
 def run_one(name, t, verbose):
@@ -59,6 +128,16 @@ def run_one(name, t, verbose):
         return False, "missing %s (run tests/build.sh)" % needs
     if initrd and not os.path.isfile(initrd):
         return False, "missing %s (run tests/build.sh)" % initrd
+    slim = initrd and slim_initrd(name, t, initrd)
+    if slim != initrd:
+        try:
+            return boot_test(name, t, verbose, slim)
+        finally:
+            os.unlink(slim)
+    return boot_test(name, t, verbose, initrd)
+
+
+def boot_test(name, t, verbose, initrd):
     cmdline, server = t["cmdline"], None
     if t["fixture"] == "https":
         f = os.path.join(ROOT, "build/fixture")
@@ -88,7 +167,7 @@ def run_one(name, t, verbose):
             if r.returncode:
                 return False, "disk prepare failed: %s" % (r.stdout + r.stderr)[-2000:]
         imgs.append(img)
-        extra += ["-drive", "file=%s,if=none,id=d%d,format=raw" % (img, i),
+        extra += ["-drive", "file=%s,if=none,id=d%d,format=raw,cache=unsafe" % (img, i),
                   "-device", "virtio-blk-pci,drive=d%d,disable-modern=on" % i]
     start = time.time()
     out, ok = "", True
@@ -122,12 +201,58 @@ def run_one(name, t, verbose):
             if r.returncode:
                 ok = False
                 out += "\ndisk check failed:\n" + (r.stdout + r.stderr)[-3000:]
-    if verbose or not ok:
-        sys.stdout.write(out[-int(os.environ.get("LYNUX_TAIL", "6000")):] + "\n")
     msg = "%.1fs exit=%s" % (dt, code)
     if missing:
         msg += " missing=%r" % missing
+    if verbose or not ok:
+        # Printed with the result, as tests run in parallel.
+        msg += "\n" + out[-int(os.environ.get("LYNUX_TAIL", "6000")):]
     return ok, msg
+
+
+def changed_patterns(base):
+    """The name patterns for what differs from `base` (None: everything)."""
+    git = lambda *a: subprocess.run(["git", *a], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    fork = git("merge-base", base, "HEAD").strip()
+    files = git("diff", "--name-only", "--no-renames", fork).split()
+    files += git("ls-files", "-o", "--exclude-standard").split()
+    pats = set(SMOKE.split(","))
+    for f in files:
+        m = re.fullmatch(r"tests/(?:user/(\w+)\.c|scripts/(.+))", f)
+        if m:
+            pats |= {n for n, t in TESTS.items() if (m[1] or m[2]) in programs(t)[0]}
+        elif f == "tests/suites.py":
+            old, now = {}, TESTS.copy()
+            mod = {}
+            exec(git("show", "%s:%s" % (fork, f)), mod)
+            TESTS.clear()
+            try:
+                mod["register"](test)
+                old = TESTS.copy()
+            finally:
+                TESTS.clear()
+                TESTS.update(now)
+            pats |= {n for n, t in now.items() if n in old and old[n] != t or n not in old and n not in BUILTIN}
+        elif f.endswith(".md") or f == "tests/test_runner.py":
+            continue
+        else:
+            area = max((a for a in AREAS if f.startswith(a)), key=len, default=None)
+            if not area:
+                return None
+            pats |= set(AREAS[area].split(","))
+    return sorted(pats)
+
+
+def default_jobs():
+    """As many VMs (2 CPUs, up to 2 GiB each, mostly idle) as fit."""
+    if os.environ.get("LYNUX_JOBS"):
+        return int(os.environ["LYNUX_JOBS"])
+    try:
+        with open("/proc/meminfo") as f:
+            free = int(re.search(r"MemAvailable:\s*(\d+)", f.read())[1]) >> 20
+    except (OSError, TypeError):
+        free = 4
+    return max(1, min(os.cpu_count() or 1, free))
 
 
 class Qmp:
@@ -239,7 +364,11 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="")
+    sel = ap.add_mutually_exclusive_group()
+    sel.add_argument("-k", default="", help="only names containing one of these (comma-separated)")
+    sel.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE",
+                    help="only the tests for what differs from BASE (origin/main)")
+    ap.add_argument("-j", type=int, default=default_jobs(), help="VMs at once (default: %(default)s)")
     ap.add_argument("-v", action="store_true")
     ap.add_argument("--live", action="store_true", help="run only live (Internet) tests")
     a = ap.parse_args(argv)
@@ -249,18 +378,54 @@ def main(argv=None):
     script = os.path.join(ROOT, "tools/kallsyms.py")
     if os.path.exists(KERNEL) and os.path.exists(script):
         subprocess.run([sys.executable, script, KERNEL], check=True)
+    pats = a.k.split(",")
+    if a.changed:
+        pats = changed_patterns(a.changed) or [""]
+    todo = [n for n, t in TESTS.items() if any(p in n for p in pats) and (t["live"] or not a.live)]
+    try:
+        with open(TIMES) as f:
+            times = json.load(f)
+    except (OSError, ValueError):
+        times = {}
+    # Longest first, so that none is left running alone at the end.
+    par = [n for n in todo if n not in ALONE]
+    par.sort(key=lambda n: -times.get(n, TESTS[n]["timeout"] / 10))
     passed = failed = skipped = 0
-    for name, t in TESTS.items():
-        if a.k not in name or (a.live and not t["live"]):
-            continue
-        ok, msg = run_one(name, t, a.v)
+    bad = []
+
+    def report(name, start, res):
+        nonlocal passed, failed, skipped
+        ok, msg = res
         status = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
         print("[%s] %s: %s" % (status, name, msg), flush=True)
         passed += ok is True
         failed += ok is False
         skipped += ok is None
+        if ok is False:
+            bad.append(name)
+        if ok:
+            times[name] = round(time.time() - start, 1)
+
+    def timed(name):
+        start = time.time()
+        t = TESTS[name]
+        if a.j > 1 and name not in ALONE:
+            t = dict(t, timeout=3 * t["timeout"])  # sharing the CPUs
+        return name, start, run_one(name, t, a.v)
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, a.j)) as ex:
+        for f in concurrent.futures.as_completed([ex.submit(timed, n) for n in par]):
+            report(*f.result())
+    for n in todo:
+        if n in ALONE:
+            report(*timed(n))
+    if os.path.isdir(os.path.dirname(TIMES)):
+        with open(TIMES, "w") as f:
+            json.dump(times, f)
     if not (passed or failed):
         ap.error("no tests ran (%d skipped, filter %r)" % (skipped, a.k))
+    if bad:
+        print("failed: " + " ".join(bad))
     print("%d passed, %d skipped, %d failed" % (passed, skipped, failed))
     return 1 if failed else 0
 

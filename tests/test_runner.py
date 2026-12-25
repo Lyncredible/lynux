@@ -13,7 +13,8 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        for p in (patch.object(run, "ROOT", temp.name), patch.dict(run.TESTS, clear=True),
+        for p in (patch.object(run, "ROOT", temp.name),
+                  patch.object(run, "TIMES", os.path.join(temp.name, "times")), patch.dict(run.TESTS, clear=True),
                   patch.dict(os.environ, LYNUX_LIVE="0")):
             p.start()
             self.addCleanup(p.stop)
@@ -45,6 +46,16 @@ class RunnerTests(unittest.TestCase):
         code, output = self.invoke()
         self.assertEqual(code, 1)
         self.assertIn("2 failed", output)
+
+    def test_programs(self):
+        # Of the test programs, only those a test names are in its image.
+        run.test("one", "init=/tests/one")
+        run.test("sh", "init=/bin/sh -- /tests/a.sh", script=[("$", "/tests/two x\n")])
+        os.makedirs(os.path.join(run.ROOT, "tests/user"))
+        with open(os.path.join(run.ROOT, "tests/user/one.c"), "w") as f:
+            f.write('execl("/tests/three", 0);')
+        self.assertEqual(run.programs(run.TESTS["one"]), ({"one", "three"}, False))
+        self.assertEqual(run.programs(run.TESTS["sh"]), ({"a.sh", "two"}, True))
 
     def test_skips_alone_do_not_pass(self):
         run.test("optional", "", needs=os.path.join(run.ROOT, "tool"))

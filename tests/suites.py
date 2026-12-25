@@ -5315,14 +5315,13 @@ def register(test):
     test("server", "root=/dev/vda init=/sbin/lynux-init",
          ["lynux server ready", "ssh dev ok", "chsh dev ok", "node ok", "git ok"] +
          (["rust build ok"] if RUST else []) + ["TEST PASS server"],
-         timeout=600, needs=X,
+         timeout=600, needs=X, cpus=4,
          disks=[(6144, "CLAUDE=none HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
-    # The same with the host's Claude Code, run against a mock API.
+    # Without Rust, with the host's Claude Code, run against a mock API.
     test("server-claude", "root=/dev/vda init=/sbin/lynux-init",
-         ["lynux server ready", "ssh dev ok", "chsh dev ok"] + (["rust build ok"] if RUST else []) +
-         ["claude ok", "claude tui ok", "TEST PASS server"],
+         ["lynux server ready", "ssh dev ok", "chsh dev ok", "claude ok", "claude tui ok", "TEST PASS server"],
          timeout=600, needs=shutil.which("claude") or "/nonexistent/claude", fixture="anthropic",
-         disks=[(6144, "HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
+         disks=[(6144, "RUST=none HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
     # Partitions: a GPT disk made on the host (vda2: ext4 at sector 67584),
     # and a blank one partitioned in the guest (MBR, logical, BLKRRPART).
     GPT = ("printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584,size=131072\\n' | sfdisk -q $IMG"
