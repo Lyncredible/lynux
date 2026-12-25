@@ -175,6 +175,9 @@ pub struct PacketMeta {
     pub mark: u32,
     pub priority: u32,
 
+    /// Lynux: what its route depends on besides its addresses and ports.
+    pub flow: FlowMeta,
+
     /// Segmentation offload size.
     ///
     /// If the network device advertised support for segmentation offload, the
@@ -457,4 +460,19 @@ pub trait TxToken {
     /// The Packet ID to be associated with the frame to be transmitted by this [`TxToken`].
     #[allow(unused_variables)]
     fn set_meta(&mut self, meta: PacketMeta) {}
+}
+
+/// Lynux: what a packet's sender says for [`crate::iface::Policy`].
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
+pub struct FlowMeta {
+    pub mark: u32,
+    /// None: no socket's.
+    pub uid: Option<u32>,
+    /// The IPv4 TOS and the IPv6 traffic class.
+    pub tos: [u8; 2],
+    /// The interface it must leave by; 0: any.
+    pub oif: u32,
+    /// Its source came from its route, which was looked for without.
+    pub no_source: bool,
 }

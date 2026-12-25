@@ -9,7 +9,7 @@ use crate::sync::SpinLock;
 use crate::task::cred::{capable, ns_capable};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 const DEBUG: i32 = 1;
 pub const DONTROUTE: i32 = 5;
@@ -107,6 +107,8 @@ pub struct Opts {
     cookie: AtomicU64,
     /// SO_SNDBUF and SO_RCVBUF it was made with, but TCP's.
     bufs: (i64, i64),
+    /// The user and group (kernel ids): who made it, or was given it.
+    owner: [AtomicU32; 2],
 }
 
 impl Default for Opts {
@@ -118,6 +120,13 @@ impl Default for Opts {
                 WMEM_DEFAULT.load(Ordering::Relaxed),
                 RMEM_DEFAULT.load(Ordering::Relaxed),
             ),
+            owner: match crate::task::has_current() {
+                true => {
+                    let c = crate::task::cred::current_cred().0;
+                    [c.fsuid.into(), c.fsgid.into()]
+                }
+                false => Default::default(),
+            },
         }
     }
 }
@@ -153,6 +162,27 @@ impl Opts {
     fn move_peek(&self, f: impl FnOnce(i64) -> i64) {
         if let Some(v) = self.vals.lock().0.get_mut(&PEEK_OFF).filter(|v| **v >= 0) {
             *v = f(*v);
+        }
+    }
+    pub fn owner(&self) -> (u32, u32) {
+        let [u, g] = &self.owner;
+        (u.load(Ordering::Relaxed), g.load(Ordering::Relaxed))
+    }
+    /// fchown.
+    pub fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) {
+        for (o, id) in self.owner.iter().zip([uid, gid]) {
+            if let Some(id) = id {
+                o.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+    /// What routes of its packets depend on; the rest is up to the caller.
+    pub fn flow(&self) -> super::rules::Flow {
+        super::rules::Flow {
+            iif: 1,
+            mark: self.sent().mark,
+            uid: self.owner().0,
+            ..Default::default()
         }
     }
     /// SO_MARK and SO_PRIORITY.

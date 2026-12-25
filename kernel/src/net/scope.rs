@@ -2,6 +2,7 @@
 //! interface; a bind or connect to one binds the socket to that interface
 //! (sk_bound_dev_if, also set by SO_BINDTODEVICE).
 
+use super::rules::Flow;
 use super::socket::SockAddr;
 use super::sockopt::{BINDTOIFINDEX, Opts};
 use super::{IFF_LOOPBACK, NetNs};
@@ -107,8 +108,8 @@ impl NetNs {
     }
 
     /// The address to send from to `a` out of `oif` (0: any).
-    pub fn source6(&self, a: Ipv6Addr, oif: u32) -> KResult<IpAddress> {
-        let src = self.way6(a, oif)?.src;
+    pub fn source6(&self, f: &Flow) -> KResult<IpAddress> {
+        let src = self.way6(f)?.src;
         src.map(IpAddress::Ipv6).ok_or(EADDRNOTAVAIL)
     }
 }

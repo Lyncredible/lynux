@@ -85,6 +85,8 @@ pub struct Socket<'a> {
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// Lynux: see `set_flow`.
+    flow: crate::phy::FlowMeta,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -92,6 +94,15 @@ pub struct Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
+    /// Lynux: what the routes of its packets depend on.
+    pub fn set_flow(&mut self, flow: crate::phy::FlowMeta) {
+        self.flow = flow
+    }
+
+    pub fn flow(&self) -> crate::phy::FlowMeta {
+        self.flow
+    }
+
     /// Create a raw IP socket bound to the given IP version and datagram protocol,
     /// with the given buffers.
     pub fn new(
@@ -105,6 +116,7 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
+            flow: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]

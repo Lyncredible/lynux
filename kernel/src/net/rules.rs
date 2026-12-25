@@ -1,14 +1,16 @@
 //! Policy routing rules (Linux fib_rules.c, fib_rules of IPv4 and IPv6):
-//! which tables a lookup goes through. Route lookups over netlink follow
-//! them; what is sent doesn't yet.
+//! which tables a lookup goes through. Once they change, the stack follows
+//! them by a copy (`Policy`).
 use super::netlink::{attr, attrs, find, name, u32_at};
 use super::nlcheck::{self, Fail, says};
 use super::rtnotify::Cause;
-use super::{Link, NetNs};
+use super::{Link, NetNs, fib, fib6};
 use crate::errno::*;
 use crate::userns;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
+use smoltcp::iface::{PacketFlow, Route};
+use smoltcp::wire::IpAddress;
 
 const DST: u16 = 1;
 const SRC: u16 = 2;
@@ -76,7 +78,26 @@ pub struct Flow {
     pub label: u32,
 }
 
+/// An address as in a `Flow`.
+pub fn bits(a: IpAddress) -> u128 {
+    match a {
+        IpAddress::Ipv4(a) => a.to_bits().into(),
+        IpAddress::Ipv6(a) => a.to_bits(),
+    }
+}
+
 impl Flow {
+    /// For the stack.
+    pub fn meta(&self) -> smoltcp::phy::FlowMeta {
+        smoltcp::phy::FlowMeta {
+            mark: self.mark,
+            uid: Some(self.uid),
+            tos: [self.tos; 2],
+            oif: self.oif,
+            no_source: self.src == 0,
+        }
+    }
+
     pub fn to4(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.dst as u32)
     }
@@ -366,6 +387,7 @@ impl Rule {
 }
 
 /// The rules of a family, by priority.
+#[derive(Clone)]
 pub struct Rules {
     fam: u8,
     list: Vec<Rule>,
@@ -653,6 +675,7 @@ impl NetNs {
         rules.custom = true;
         self.note_rule(new, fam, by, &rules.body(&r, links));
         drop(all);
+        self.push_routes();
         self.send_notes();
         Ok(())
     }
@@ -663,5 +686,82 @@ impl NetNs {
         let own = all.iter().filter(|r| fam == 0 || r.fam == fam);
         own.flat_map(|s| s.list.iter().map(|r| s.body(r, links)))
             .collect()
+    }
+}
+
+/// The rules, routes and interfaces as the stack goes by them.
+pub struct Policy {
+    pub links: Vec<Link>,
+    pub v4: Rules,
+    pub v6: Rules,
+    pub fib: fib::Fib,
+    pub fib6: fib6::Fib6,
+    /// The kernel id of the namespace's root: who sends without a socket.
+    pub root: u32,
+}
+
+impl core::fmt::Debug for Policy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Policy")
+    }
+}
+
+impl smoltcp::iface::Policy for Policy {
+    fn route(&self, p: &PacketFlow) -> Option<Route> {
+        let on_link = Route {
+            cidr: smoltcp::wire::IpCidr::new(p.dst, 0),
+            via_router: p.dst,
+            direct: true,
+            discard: false,
+            weight: 1,
+            source: None,
+            preferred_until: None,
+            expires_at: None,
+        };
+        if p.near {
+            return Some(on_link);
+        }
+        let v6 = matches!(p.dst, IpAddress::Ipv6(_));
+        let f = Flow {
+            src: p.src.filter(|_| !p.meta.no_source).map_or(0, bits),
+            dst: bits(p.dst),
+            iif: fib::lo(&self.links).unwrap_or(0),
+            oif: p.meta.oif,
+            mark: p.meta.mark,
+            tos: p.meta.tos[v6 as usize],
+            proto: p.proto,
+            sport: p.sport,
+            dport: p.dport,
+            uid: p.meta.uid.unwrap_or(self.root),
+            label: 0,
+        };
+        if v6 {
+            let e = fib6::follow(&self.links, &self.v6, &self.fib6, &f).ok()?;
+            return Some(e.for_stack());
+        }
+        match fib::follow(&self.links, &self.v4, &self.fib, &f) {
+            Ok(Some(fib::Found::Route(e))) => {
+                Some(e.for_stack(&self.links, &e.way(f.to4(), f.oif)))
+            }
+            // An address of lo's subnets; this host's own aren't asked for.
+            Ok(Some(fib::Found::Own(h))) => Some(Route {
+                discard: true,
+                source: h.src.map(IpAddress::Ipv4),
+                ..on_link
+            }),
+            // As route_as.
+            _ if f.oif != 0 => Some(Route {
+                discard: Some(f.oif) == fib::lo(&self.links),
+                ..on_link
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_near(&self, a: &IpAddress) -> bool {
+        match a {
+            IpAddress::Ipv4(a) => self.fib.is_near(*a),
+            IpAddress::Ipv6(a) => self.fib6.iter().any(|e| e.gw == Some(*a)),
+        }
     }
 }

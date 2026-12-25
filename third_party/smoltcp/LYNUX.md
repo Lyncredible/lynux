@@ -56,6 +56,11 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/{mod,tcp}.rs`: a route's router may be a group or
   broadcast address; TCP to or from those is dropped.
 - `src/iface/interface/{mod,ipv4}.rs`: `set_noarp` (IFF_NOARP).
+- `src/iface/route.rs`, `src/phy/mod.rs`, `src/iface/interface/{mod,tcp}.rs`,
+  `src/socket/{raw,tcp}.rs`: `Routes::set_policy` picks routes by the whole
+  packet (`PacketFlow`) and what its socket says (`PacketMeta::flow`,
+  `set_flow`). A neighbour is asked for by the packet's own source.
+- `src/iface/neighbor.rs`: requests are limited per address, not in all.
 
 Check against the release:
 

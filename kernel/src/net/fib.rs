@@ -8,7 +8,7 @@ use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
 use super::netlink::Hop;
 use super::nlcheck::{Fail, Metrics, least_scope, says};
 use super::rtnotify::Cause;
-use super::rules::{Flow, Rule};
+use super::rules::{Flow, Policy, Rule, Rules};
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
@@ -136,7 +136,7 @@ impl Entry {
     }
 
     /// The way to `dst`, through `oif` if not 0 (fib_select_path).
-    fn way(&self, dst: Ipv4Addr, oif: u32) -> Way {
+    pub(super) fn way(&self, dst: Ipv4Addr, oif: u32) -> Way {
         let mut live = self.live(oif);
         let share = live.iter().map(|w| w.weight as u32 + 1);
         let i = match live.len() {
@@ -145,6 +145,26 @@ impl Entry {
             _ => smoltcp::iface::spread(&dst.into(), share),
         };
         live.swap_remove(i)
+    }
+
+    /// This route by `w`, for the stack.
+    pub(super) fn for_stack(&self, links: &[Link], w: &Way) -> smoltcp::iface::Route {
+        let src = match refusal(self.ty) {
+            Some(_) => None,
+            None => (self.src).or_else(|| select(links, w.oif, w.gw, self.scope)),
+        };
+        // One of host scope is there without its interface.
+        let up = links.iter().any(|l| l.index == w.oif && l.up);
+        smoltcp::iface::Route {
+            cidr: IpCidr::Ipv4(self.dst),
+            via_router: w.gateway().unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
+            direct: w.gateway().is_none(),
+            discard: self.ty != UNICAST || Some(w.oif) == lo(links) || !up,
+            weight: w.weight as u32 + 1,
+            source: src.map(IpAddress::Ipv4),
+            preferred_until: None,
+            expires_at: None,
+        }
     }
 
     /// The ways as netlink tells of them.
@@ -185,7 +205,7 @@ const HOST_BITS: &str = "Invalid prefix for given prefix length";
 pub(super) const NO_TABLE: &str = "FIB table does not exist";
 
 /// The routes, sorted by `Entry::key`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Fib {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
@@ -268,6 +288,14 @@ impl Fib {
 
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.list.iter()
+    }
+
+    /// Whether `a` is a router, or on a link by a route.
+    pub(super) fn is_near(&self, a: Ipv4Addr) -> bool {
+        self.list.iter().filter(|e| e.ty == UNICAST).any(|e| {
+            let on = e.dst.contains_addr(&a);
+            (e.live(0).iter()).any(|w| w.gateway().map_or(on, |g| g == a))
+        })
     }
 
     pub fn has_table(&self, table: u32) -> bool {
@@ -504,27 +532,37 @@ pub(super) enum Found {
     Route(Entry),
 }
 
+/// The route of `f` by `rules`.
+pub(super) fn follow(links: &[Link], rules: &Rules, fib: &Fib, f: &Flow) -> KResult<Option<Found>> {
+    let dst = f.to4();
+    rules.walk(links, f, |r: &Rule| {
+        if r.table == 255 {
+            let h = local(links, dst, f.oif).filter(|h| !r.suppresses(own_len(links, dst, h)));
+            return Ok(h.map(Found::Own));
+        }
+        let e = fib.within(r.table, dst, f.oif, SCOPE_UNIVERSE, f.tos)?;
+        let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
+        Ok(e.cloned().map(Found::Route))
+    })
+}
+
 impl NetNs {
     /// Look for the route of `f` by the policy rules (fib_lookup).
     pub(super) fn find4(&self, links: &[Link], f: &Flow) -> KResult<Option<Found>> {
-        let (dst, all) = (f.to4(), self.rules.lock());
+        let all = self.rules.lock();
         let rules = all.iter().find(|r| r.fam() == 2).unwrap();
-        let fib = self.fib.lock();
-        rules.walk(links, f, |r: &Rule| {
-            if r.table == 255 {
-                let h = local(links, dst, f.oif).filter(|h| !r.suppresses(own_len(links, dst, h)));
-                return Ok(h.map(Found::Own));
-            }
-            let e = fib.within(r.table, dst, f.oif, SCOPE_UNIVERSE, f.tos)?;
-            let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
-            Ok(e.cloned().map(Found::Route))
-        })
+        follow(links, rules, &self.fib.lock(), f)
     }
 
     /// Whether IPv4's rules were ever changed.
     pub(super) fn custom4(&self) -> bool {
         let all = self.rules.lock();
         all.iter().any(|r| r.fam() == 2 && r.custom)
+    }
+
+    /// The route `f` takes as sent from here: `route` by the policy rules.
+    pub fn route_of(&self, f: &Flow) -> KResult<Hit> {
+        self.route_by(f).map(|r| r.0)
     }
 
     /// The route to `dst` out of interface `oif` (0: any), as
@@ -844,8 +882,9 @@ impl NetNs {
     /// Give the stack the best route per prefix. What a route sends to lo or
     /// refuses is dropped there, rather than sent by a shorter prefix.
     pub(super) fn push_routes(&self) {
-        let (routes, made) = {
+        let (routes, policy, made) = {
             let links = self.links.lock();
+            let rules = self.rules.lock();
             let mut fib = self.fib.lock();
             fib.made += 1;
             let route = |cidr| smoltcp::iface::Route {
@@ -893,31 +932,31 @@ impl NetNs {
                         main.push(e.dst);
                     }
                     for w in e.live(0) {
-                        let src = match refusal(e.ty) {
-                            Some(_) => None,
-                            None => e.src.or_else(|| select(&links, w.oif, w.gw, e.scope)),
-                        };
-                        // One of host scope is there without its interface.
-                        let up = links.iter().any(|l| l.index == w.oif && l.up);
-                        out.push(smoltcp::iface::Route {
-                            via_router: w.gateway().unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
-                            direct: w.gateway().is_none(),
-                            discard: e.ty != UNICAST || Some(w.oif) == lo(&links) || !up,
-                            weight: w.weight as u32 + 1,
-                            source: src.map(IpAddress::Ipv4),
-                            ..route(e.dst)
-                        });
+                        out.push(e.for_stack(&links, &w));
                     }
                 }
             }
-            out.extend(self.fib6.lock().for_stack());
-            (out, fib.made)
+            let fib6 = self.fib6.lock();
+            out.extend(fib6.for_stack());
+            let of = |fam| rules.iter().find(|r| r.fam() == fam).unwrap();
+            let policy = (of(2).custom || of(10).custom).then(|| {
+                alloc::sync::Arc::new(Policy {
+                    links: links.clone(),
+                    v4: of(2).clone(),
+                    v6: of(10).clone(),
+                    fib: fib.clone(),
+                    fib6: fib6.clone(),
+                    root: self.owner.root(),
+                }) as alloc::sync::Arc<dyn smoltcp::iface::Policy>
+            });
+            (out, policy, fib.made)
         };
         self.with(|s| {
             // Not over a newer list.
             if made > s.routes_made {
                 s.routes_made = made;
                 s.iface.routes_mut().update(|r| *r = routes);
+                s.iface.routes_mut().set_policy(policy);
             }
         });
     }

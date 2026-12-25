@@ -27,7 +27,7 @@ pub use self::interface::{
 };
 
 pub use self::choose::Choose;
-pub use self::route::{Route, RouteTableFull, Routes, spread};
+pub use self::route::{PacketFlow, Policy, Route, RouteTableFull, Routes, spread};
 #[cfg(feature = "proto-ipv6-slaac")]
 pub use self::slaac::Slaac;
 pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage};

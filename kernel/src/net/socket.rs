@@ -1,5 +1,6 @@
 //! BSD socket objects: AF_INET/AF_INET6 TCP/UDP over smoltcp.
 use super::reuse::Member;
+use super::rules::{Flow, bits};
 use super::{NET_WQ, NetNs, Stack};
 use crate::errno::*;
 use crate::fs::*;
@@ -547,6 +548,8 @@ pub struct Tune {
     tos6: u8,
     /// TCP_USER_TIMEOUT in ms (None: unset or 0).
     user_timeout: Option<u64>,
+    /// The mark, user and interface its routes depend on.
+    flow: smoltcp::phy::FlowMeta,
 }
 
 impl Tune {
@@ -563,9 +566,24 @@ impl Tune {
     }
 
     // Mapped addresses have already been normalized to IPv4.
-    fn for_tcp(st: &St, v6: bool) -> Tune {
+    fn for_tcp(st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
-        Self::of(st, addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_))))
+        let v6 = addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_)));
+        let mut tune = Self::of(st, v6).with(opts);
+        tune.flow.no_source = st.picked;
+        tune
+    }
+
+    fn with(mut self, opts: &super::sockopt::Opts) -> Tune {
+        let f = opts.flow();
+        self.flow = smoltcp::phy::FlowMeta {
+            mark: f.mark,
+            uid: Some(f.uid),
+            tos: [self.tos4, self.tos6],
+            oif: opts.dev(),
+            no_source: false,
+        };
+        self
     }
 
     fn of(st: &St, v6: bool) -> Tune {
@@ -588,6 +606,7 @@ impl Tune {
                 get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
                     as u64
             }),
+            flow: Default::default(),
         }
     }
 
@@ -595,6 +614,7 @@ impl Tune {
         t.set_nagle_enabled(!self.nodelay);
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
+        t.set_flow(self.flow);
         // Only on a change: smoltcp winds its timer up on each call.
         let ka = self.keepalive.map(smoltcp::time::Duration::from_secs);
         if t.keep_alive() != ka {
@@ -873,6 +893,8 @@ struct St {
     remote: Option<IpEndpoint>,
     /// A connected socket's address (UDP: if not bound to one).
     local: Option<IpAddress>,
+    /// An IPv6 connect chose it, after finding the route.
+    picked: bool,
     /// TCP listen: sockets live in the stack's `listen_q` under our inode.
     listening: bool,
     /// The handshake isn't known to be over.
@@ -917,8 +939,6 @@ pub struct InetSocket {
     ino: u64,
     /// The network namespace it was created in.
     ns: Arc<NetNs>,
-    /// The creator's fsuid (kernel id), shown in /proc/net.
-    uid: u32,
     member: Arc<Member>,
     filter: Arc<super::filter::SockFilter>,
     /// A UDP socket's ICMP errors.
@@ -1130,7 +1150,6 @@ impl InetSocket {
             st: SpinLock::new(St::default()),
             ino,
             ns: ns.clone(),
-            uid,
             member: Member::new(ino, uid, v6),
             filter,
             errors: Arc::new(super::icmperr::Errors::new(v6)),
@@ -1225,7 +1244,7 @@ impl InetSocket {
     }
 
     pub(super) fn proc_ids(&self) -> (u32, u64) {
-        (self.uid, self.ino)
+        (self.timeouts.opts.owner().0, self.ino)
     }
 
     /// A user address for this socket's family; v4-mapped becomes IPv4.
@@ -1256,7 +1275,7 @@ impl InetSocket {
     /// Apply the socket's options to its smoltcp socket(s): the
     /// connection, or a listener's spares.
     fn retune(&self, st: &St) {
-        let tune = Tune::for_tcp(st, self.v6);
+        let tune = Tune::for_tcp(st, self.v6, &self.timeouts.opts);
         let ino = self.ino;
         let stream = self.stream;
         if !stream {
@@ -1437,9 +1456,35 @@ impl InetSocket {
         self.timeouts.opts.dev()
     }
 
+    /// What the route of a packet to `to` depends on, out of `oif` (0: any).
+    fn flow(&self, st: &St, to: IpEndpoint, oif: u32) -> Flow {
+        let v6 = matches!(to.addr, IpAddress::Ipv6(_));
+        let tos = if v6 {
+            (IPPROTO_IPV6, IPV6_TCLASS)
+        } else {
+            (0, IP_TOS)
+        };
+        // Bound to a group: not a source. The route an IPv6 connect found
+        // before it had one stays.
+        let src = st.bound.filter(|b| !self.is_group(*b)).or(st.local);
+        let src = src.filter(|s| {
+            matches!(s, IpAddress::Ipv6(_)) == v6 && !(st.picked && st.remote == Some(to))
+        });
+        Flow {
+            src: src.map_or(0, bits),
+            dst: bits(to.addr),
+            oif,
+            tos: st.opts.get(&tos).copied().unwrap_or(0) as u8,
+            proto: if self.stream { 6 } else { 17 },
+            sport: st.port,
+            dport: to.port,
+            ..self.timeouts.opts.flow()
+        }
+    }
+
     /// Whether there is a route to `ip`, under SO_DONTROUTE a direct one.
-    fn reachable(&self, ip: IpAddress) -> KResult<()> {
-        self.ns.routable(ip)?;
+    fn reachable(&self, ip: IpAddress, f: &Flow) -> KResult<()> {
+        self.ns.routable(ip, f)?;
         match self.timeouts.opts.on(super::sockopt::DONTROUTE) {
             true => self.direct(ip),
             false => Ok(()),
@@ -1456,10 +1501,10 @@ impl InetSocket {
 
     /// Whether `src` is a loopback address and `dst` not on this host:
     /// no packet may leave so.
-    fn martian(&self, src: Option<IpAddress>, dst: IpAddress) -> bool {
+    fn martian(&self, src: Option<IpAddress>, dst: IpAddress, f: &Flow) -> bool {
         matches!(src, Some(IpAddress::Ipv4(a)) if a.is_loopback())
-            && matches!(dst, IpAddress::Ipv4(a) if !a.is_loopback() && self.ns.route(a, 0)
-                .is_ok_and(|h| !self.ns.is_loopback_link(h.oif)))
+            && matches!(dst, IpAddress::Ipv4(a) if !a.is_loopback())
+            && (self.ns.route_of(f)).is_ok_and(|h| !self.ns.is_loopback_link(h.oif))
     }
 
     /// Whether `ip` names many hosts.
@@ -1567,19 +1612,18 @@ impl InetSocket {
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
+        let given = ctl.src;
         if ctl.src.is_none() && ctl.oif == 0 {
             // Connected: from the address picked then (inet_saddr).
             let local = self.st.lock().local;
             ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
         }
-        if v6 {
-            let group = match dest.addr.is_multicast() {
-                true => self.mc.st.lock().oif6,
-                false => 0,
-            };
-            let given = [ctl.oif, scope, self.dev(), group];
-            ctl.oif = given.into_iter().find(|&i| i != 0).unwrap_or(0);
-        }
+        let group = match v6 && dest.addr.is_multicast() {
+            true => self.mc.st.lock().oif6,
+            false => 0,
+        };
+        let oifs = [ctl.oif, scope, self.dev(), group];
+        ctl.oif = oifs.into_iter().find(|&i| i != 0).unwrap_or(0);
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
         }
@@ -1629,17 +1673,15 @@ impl InetSocket {
             let src = self.ns.route(to, 0).ok().and_then(|h| h.src);
             ctl.src = src.map(IpAddress::Ipv4);
         }
-        if ctl.src.is_none()
-            && let IpAddress::Ipv4(to) = dest.addr
-            && bound.is_some_and(|b| self.is_group(b))
-        {
-            // Bound to a group or broadcast address: not a source.
-            let src = (self.ns).with(|s| s.iface.get_source_address_ipv4(&to));
-            ctl.src = src.map(IpAddress::Ipv4);
+        let mut flow = self.flow(&self.st.lock(), dest, ctl.oif);
+        (flow.tos, flow.mark) = (ctl.tos, ctl.sent.mark);
+        flow.src = given.map_or(flow.src, bits);
+        if self.martian(ctl.src.or(bound), dest.addr, &flow) {
+            return Err(EINVAL);
         }
         let mut via_lo = false;
         if ctl.oif != 0 {
-            match self.oif_route(dest.addr, &mut ctl)? {
+            match self.oif_route(dest.addr, &mut ctl, &flow)? {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
                 OifRoute::Lost => return self.send_lost(buf.len()),
@@ -1649,21 +1691,19 @@ impl InetSocket {
             }
         }
         if ctl.oif == 0 {
-            self.reachable(dest.addr)?;
+            self.reachable(dest.addr, &flow)?;
         }
-        if let IpAddress::Ipv6(a) = dest.addr
-            && ctl.src.is_none()
-            && bound.is_none_or(|b| self.is_group(b))
-        {
-            ctl.src = Some(self.ns.source6(a, ctl.oif)?);
-        }
-        if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
-            return Err(EINVAL);
+        if ctl.src.is_none() && bound.is_none_or(|b| self.is_group(b)) {
+            ctl.src = match dest.addr {
+                IpAddress::Ipv6(_) => Some(self.ns.source6(&flow)?),
+                IpAddress::Ipv4(_) if flow.src != 0 => self.st.lock().local,
+                IpAddress::Ipv4(_) => self.ns.route_of(&flow)?.src.map(IpAddress::Ipv4),
+            };
         }
         if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
-        if ctl.oif == 0 && self.ns.lost(dest.addr) {
+        if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
             return self.send_lost(buf.len());
         }
         wait(self.timeouts.send.deadline(), || {
@@ -1715,6 +1755,7 @@ impl InetSocket {
                     meta: super::rxmeta::send_meta_via(tos, tos, Some(ctl.ttl), via_lo),
                 };
                 (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
+                meta.meta.flow = flow.meta();
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
@@ -1746,9 +1787,11 @@ impl InetSocket {
     }
 
     /// (Non-local) `dst` is routed through interface `oif` anyway.
-    fn routed_by(&self, dst: IpAddress, oif: u32) -> bool {
+    fn routed_by(&self, dst: IpAddress, f: &Flow) -> bool {
         match dst {
-            IpAddress::Ipv4(a) => self.ns.route(a, 0).is_ok_and(|h| h.oif == oif),
+            IpAddress::Ipv4(_) => {
+                (self.ns.route_of(&Flow { oif: 0, ..*f })).is_ok_and(|h| h.oif == f.oif)
+            }
             _ => false,
         }
     }
@@ -1761,9 +1804,9 @@ impl InetSocket {
     /// local address is received there and anything else dropped; out
     /// another interface, a local address (lo's) is lost on the wire. A
     /// source is then picked on the interface (inet_select_addr).
-    fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl) -> KResult<OifRoute> {
-        if let IpAddress::Ipv6(a) = dst {
-            let e = self.ns.way6(a, ctl.oif)?;
+    fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl, flow: &Flow) -> KResult<OifRoute> {
+        if let IpAddress::Ipv6(_) = dst {
+            let e = self.ns.way6(flow)?;
             // This host's address by another's route: lost on the wire.
             let lost = e.ty != super::fib::LOCAL && self.ns.is_local(dst);
             return Ok(if lost {
@@ -1773,17 +1816,15 @@ impl InetSocket {
             });
         }
         let owner = self.ns.owner(dst);
-        if owner == Some(ctl.oif) || owner.is_none() && self.routed_by(dst, ctl.oif) {
+        if owner == Some(ctl.oif) || owner.is_none() && self.routed_by(dst, flow) {
             return Ok(OifRoute::Normal);
         }
         let lo = self.ns.is_loopback_link(ctl.oif);
         let r = match (owner.is_some(), lo) {
             (true, true) => OifRoute::ViaLo,
             // Without a route the stack can't send it.
-            (false, false) if self.ns.routable(dst).is_err() => {
-                if let IpAddress::Ipv4(a) = dst {
-                    self.ns.route(a, ctl.oif)?;
-                }
+            (false, false) if self.ns.routable(dst, &Flow { oif: 0, ..*flow }).is_err() => {
+                self.ns.route_of(flow)?;
                 OifRoute::Lost
             }
             (false, false) => OifRoute::Normal,
@@ -2413,6 +2454,7 @@ impl InetSocket {
             st.stale = true;
         }
         (st.remote, st.local, st.snap) = (None, None, None);
+        st.picked = false;
         (st.listening, st.connecting, st.over) = (false, false, false);
         (st.shut_rd, st.shut_wr) = (false, false);
         self.shut_rd
@@ -2917,6 +2959,8 @@ impl SocketOps for InetSocket {
     }
     fn options_changed(&self) {
         let st = self.st.lock();
+        // SO_MARK, SO_BINDTODEVICE.
+        self.retune(&st);
         if let Some(s) = &st.snap {
             *s.lock() = self.snap_of(&st);
         }
@@ -3047,8 +3091,9 @@ impl SocketOps for InetSocket {
                         _ if self.broadcast(ep.addr, 0)?.is_some() => {}
                         IpAddress::Ipv6(_) => {}
                         _ => {
-                            self.reachable(ep.addr)?;
-                            if self.martian(src, ep.addr) {
+                            let f = self.flow(&self.st.lock(), ep, self.dev());
+                            self.reachable(ep.addr, &f)?;
+                            if self.martian(src, ep.addr, &f) {
                                 return Err(EINVAL);
                             }
                         }
@@ -3066,22 +3111,32 @@ impl SocketOps for InetSocket {
                 Some(IpAddress::Ipv4(g)) if g.is_multicast() && !self.v6 => {
                     Some(self.mc_out(g, named)?.1)
                 }
-                Some(IpAddress::Ipv4(a)) => self.ns.route(a, 0)?.src,
+                Some(IpAddress::Ipv4(_)) => {
+                    let f = self.flow(&self.st.lock(), remote.unwrap(), self.dev());
+                    self.ns.route_of(&f)?.src
+                }
                 _ => None,
             };
+            let mut picked = false;
             let from = match remote.map(|r| r.addr) {
                 Some(IpAddress::Ipv6(a)) => {
                     let oif = match (self.dev(), a.is_multicast()) {
                         (0, true) => self.mc.st.lock().oif6,
                         (i, _) => i,
                     };
-                    let src = self.ns.source6(a, oif);
+                    let f = {
+                        let mut st = self.st.lock();
+                        st.picked = false;
+                        self.flow(&st, remote.unwrap(), oif)
+                    };
+                    let src = self.ns.source6(&f);
                     // Kept until a disconnect.
                     let was = self
                         .st
                         .lock()
                         .local
                         .filter(|l| matches!(l, IpAddress::Ipv6(_)));
+                    picked = was.or(bound).is_none();
                     match (src, was.or(bound)) {
                         (Ok(_) | Err(EADDRNOTAVAIL), Some(s)) => Some(s),
                         (r, _) => Some(r?),
@@ -3090,6 +3145,7 @@ impl SocketOps for InetSocket {
                 _ => many.map(IpAddress::Ipv4),
             };
             let mut st = self.st.lock();
+            st.picked = picked;
             st.local = self.ns.with(|s| -> KResult<_> {
                 if remote.is_none() {
                     let Some(h) = st.handle else {
@@ -3135,21 +3191,22 @@ impl SocketOps for InetSocket {
             let remote = dest_ep(st.mapped, ip, port);
             self.lo.take(&self.ns, remote.addr)?;
             self.take_port(&mut st)?;
-            let (tune, local) = (
-                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
+            let (mut tune, local) = (
+                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))).with(&self.timeouts.opts),
                 IpListenEndpoint {
                     // A group isn't a source.
                     addr: st.bound.filter(|b| !self.is_group(*b)),
                     port: st.port,
                 },
             );
+            let flow = self.flow(&st, remote, self.dev());
             if !matches!(remote.addr, IpAddress::Ipv6(_)) {
-                self.reachable(remote.addr)?;
+                self.reachable(remote.addr, &flow)?;
             }
             if self.is_group(remote.addr) {
                 return Err(ENETUNREACH);
             }
-            if self.martian(st.bound, remote.addr) {
+            if self.martian(st.bound, remote.addr, &flow) {
                 return Err(EINVAL);
             }
             if let Some(e) = family_mismatch(self.only(&st), remote.addr) {
@@ -3157,17 +3214,19 @@ impl SocketOps for InetSocket {
             }
             let mut local = local;
             // The route's source, also if the stack has no way there now.
-            if let (IpAddress::Ipv4(a), None) = (remote.addr, local.addr) {
-                let r = self
-                    .ns
-                    .route(a, self.dev())
-                    .or_else(|_| self.ns.route(a, 0));
+            if let (IpAddress::Ipv4(_), None) = (remote.addr, local.addr) {
+                let any = Flow { oif: 0, ..flow };
+                let r = (self.ns.route_of(&flow)).or_else(|_| self.ns.route_of(&any));
                 local.addr = r.ok().and_then(|r| r.src).map(IpAddress::Ipv4);
             }
-            if let IpAddress::Ipv6(a) = remote.addr {
+            if let IpAddress::Ipv6(_) = remote.addr {
                 match st.bound {
-                    None => local.addr = Some(self.ns.source6(a, self.dev())?),
-                    Some(_) => _ = self.ns.way6(a, self.dev())?,
+                    None => {
+                        local.addr = Some(self.ns.source6(&flow)?);
+                        st.picked = true;
+                        tune.flow.no_source = true;
+                    }
+                    Some(_) => _ = self.ns.way6(&flow)?,
                 }
             }
             let port = st.port;
@@ -3218,7 +3277,7 @@ impl SocketOps for InetSocket {
             port: st.port,
         };
         let only = self.only(&st);
-        let tune = Tune::for_tcp(&st, self.v6);
+        let tune = Tune::for_tcp(&st, self.v6, &self.timeouts.opts);
         let ino = self.ino;
         let cur = self.snap_of(&st);
         let snap = st
@@ -3312,6 +3371,13 @@ impl SocketOps for InetSocket {
         if let Some(l) = local {
             let _ = c.lo.take(&self.ns, l.addr);
         }
+        let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
+        let addr = self.ns.sender(addr);
+        // Bound to the interface of a peer of link scope (ir_iif).
+        match super::scope::scope_of(&addr) {
+            0 => {}
+            dev => c.timeouts.opts.set_dev(dev),
+        }
         {
             let mut st = c.st.lock();
             st.handle = Some(h);
@@ -3324,20 +3390,14 @@ impl SocketOps for InetSocket {
             st.opts = opts;
             st.linger = linger;
             // Its connection was tuned as a spare: match it to these.
-            let tune = Tune::for_tcp(&st, self.v6);
+            let mut tune = Tune::for_tcp(&st, self.v6, &c.timeouts.opts);
+            tune.flow.uid = Some(self.timeouts.opts.owner().0);
             self.ns.with(|s| {
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 tune.tcp(t);
                 t.set_filter(c.filter.for_tcp());
                 tune.note_user_timeout(&mut s.user_to, h);
             });
-        }
-        let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
-        let addr = self.ns.sender(addr);
-        // Bound to the interface of a peer of link scope (ir_iif).
-        match super::scope::scope_of(&addr) {
-            0 => {}
-            dev => c.timeouts.opts.set_dev(dev),
         }
         Ok((c, addr))
     }
@@ -3795,12 +3855,20 @@ impl Node for InetSocket {
             crate::fs::Wait::Write => None,
         }
     }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        self.timeouts.opts.set_owner(uid, gid);
+        self.retune(&self.st.lock());
+        Ok(())
+    }
     fn stat(&self) -> Stat {
+        let (uid, gid) = self.timeouts.opts.owner();
         Stat {
             dev: 8,
             ino: self.ino,
             mode: S_IFSOCK | 0o777,
             nlink: 1,
+            uid,
+            gid,
             ..Default::default()
         }
     }

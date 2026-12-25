@@ -7,6 +7,7 @@
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::icmp::{checksum, parse_ip};
+use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
     next_len, wait,
@@ -71,8 +72,6 @@ pub struct RawSocket {
     proto: u8,
     ns: Arc<NetNs>,
     ino: u64,
-    /// The creator's fsuid (kernel id), shown in /proc/net/raw.
-    uid: u32,
     st: SpinLock<St>,
     /// Packets taken from the stack that passed the socket's checks:
     /// (data as read, source).
@@ -117,7 +116,7 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> String {
             if remote.is_some() { 1 } else { 7 },
             0,
             rx,
-            crate::userns::munge(s.uid, false),
+            crate::userns::munge(s.timeouts.opts.owner().0, false),
             0,
             s.ino,
             0,
@@ -149,7 +148,6 @@ impl RawSocket {
             proto,
             ns,
             ino: crate::fs::procfs_ino(),
-            uid: crate::task::cred::current_cred().0.fsuid,
             st: SpinLock::new(St {
                 hdrincl: proto == IPPROTO_RAW,
                 ttl: TTL,
@@ -290,12 +288,27 @@ impl RawSocket {
         if let Some(a) = st.bound.or(st.local).filter(|&b| !self.ns.is_broadcast(b)) {
             return Ok(a);
         }
-        if let IpAddress::Ipv6(a) = dest {
-            return self.ns.source6(a, oif);
+        let f = self.flow(st, dest, oif);
+        if let IpAddress::Ipv6(_) = dest {
+            return self.ns.source6(&f);
         }
-        super::netlink::lookup_route(&self.ns, dest, 0)?
-            .src
-            .ok_or(ENETUNREACH)
+        let src = self.ns.route_of(&f)?.src;
+        src.map(IpAddress::Ipv4).ok_or(ENETUNREACH)
+    }
+
+    /// What the route of a packet to `dest` depends on.
+    fn flow(&self, st: &St, dest: IpAddress, oif: u32) -> Flow {
+        let src = (st.bound)
+            .filter(|&b| !self.ns.is_broadcast(b))
+            .or(st.local);
+        Flow {
+            src: src.map_or(0, bits),
+            dst: bits(dest),
+            oif,
+            // Whatever the header it brings says.
+            proto: if st.hdrincl { IPPROTO_RAW } else { self.proto },
+            ..self.timeouts.opts.flow()
+        }
     }
 
     /// The MTU of the link packets to `dest` leave by.
@@ -461,10 +474,11 @@ impl SocketOps for RawSocket {
         if let IpAddress::Ipv6(a) = ip {
             let dev = self.timeouts.opts.dev();
             let mut st = self.st.lock();
+            let f = self.flow(&st, a.into(), dev);
             match st.bound.or(st.local) {
-                Some(_) => _ = self.ns.way6(a, dev)?,
+                Some(_) => _ = self.ns.way6(&f)?,
                 // Kept until a disconnect.
-                None => st.local = Some(self.ns.source6(a, dev)?),
+                None => st.local = Some(self.ns.source6(&f)?),
             }
         }
         self.lo.take(&self.ns, ip)?;
@@ -510,7 +524,8 @@ impl SocketOps for RawSocket {
             },
             (true, i) => i,
         };
-        super::netlink::lookup_route(&self.ns, dest, oif)?;
+        let flow = self.flow(&self.st.lock(), dest, oif);
+        self.ns.routable(dest, &flow)?;
         if direct && matches!(dest, IpAddress::Ipv4(a) if !self.ns.on_link(a)) {
             return Err(ENETUNREACH);
         }
@@ -530,6 +545,7 @@ impl SocketOps for RawSocket {
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
+                u.set_flow(flow.meta());
                 match u.send_slice(&pkt) {
                     Ok(()) => {
                         if echo {
@@ -713,12 +729,19 @@ impl SocketOps for RawSocket {
 }
 
 impl Node for RawSocket {
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        self.timeouts.opts.set_owner(uid, gid);
+        Ok(())
+    }
     fn stat(&self) -> Stat {
+        let (uid, gid) = self.timeouts.opts.owner();
         Stat {
             dev: 8,
             ino: self.ino,
             mode: S_IFSOCK | 0o777,
             nlink: 1,
+            uid,
+            gid,
             ..Default::default()
         }
     }
