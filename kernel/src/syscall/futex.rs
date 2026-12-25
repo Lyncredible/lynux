@@ -94,10 +94,13 @@ fn get(k: (u64, u64)) -> Arc<Futex> {
 
 fn gc(k: (u64, u64)) {
     let mut m = FUTEXES.lock();
-    if let Some(f) = m.get(&k) {
-        if f.queue.lock().is_empty() && Arc::strong_count(f) == 1 {
-            m.remove(&k);
-        }
+    // The count first: at 1, nobody has the futex or can get it, so its
+    // queue stays empty. The other way round, a waiter could queue between
+    // the two checks and be lost.
+    if m.get(&k)
+        .is_some_and(|f| Arc::strong_count(f) == 1 && f.queue.lock().is_empty())
+    {
+        m.remove(&k);
     }
 }
 

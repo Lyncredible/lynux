@@ -211,12 +211,17 @@ pub fn init_bsp_gdt() {
 
 // ------------------------------------------------------------------ IPIs
 
-/// Ask idle CPUs to look at the run queue (a task became runnable).
-pub fn kick_idle() {
+/// Ask an idle CPU of `cpus` to look at the run queue (a task that may run
+/// on those became runnable).
+pub fn kick_idle(cpus: u64) {
     let me = cpu_id() as usize;
     for i in 0..ncpus() {
         let c = &PERCPU[i];
-        if i != me && c.idle_now.load(Ordering::SeqCst) && c.online.load(Ordering::Relaxed) {
+        if i != me
+            && cpus & 1 << i != 0
+            && c.idle_now.load(Ordering::SeqCst)
+            && c.online.load(Ordering::Relaxed)
+        {
             apic::send_ipi(c.apic_id.load(Ordering::Relaxed), apic::VEC_RESCHED);
             return;
         }
