@@ -33,8 +33,11 @@ enum St {
     Replied,
 }
 
+/// What became of an ADDFD request, for the supervisor waiting on it.
+type Res = Arc<SpinLock<Option<KResult<u64>>>>;
+
 struct AddFd {
-    seq: u64,
+    res: Res,
     file: Arc<File>,
     fd: u32,
     setfd: bool,
@@ -53,12 +56,25 @@ struct Notif {
     addfd: Vec<AddFd>,
 }
 
+impl Notif {
+    /// It is over: requests still queued fail.
+    fn refuse(&self) {
+        for a in &self.addfd {
+            *a.res.lock() = Some(Err(ESRCH));
+        }
+    }
+    fn outcome(&self) -> Outcome {
+        if self.cont {
+            Outcome::Run
+        } else {
+            Outcome::Ret(self.ret)
+        }
+    }
+}
+
 struct Inner {
     next_id: u64,
-    next_seq: u64,
     notifs: Vec<Notif>,
-    /// Finished ADDFD requests: sequence number and result.
-    done: Vec<(u64, KResult<u64>)>,
     /// The listener file was closed: new notifications fail with ENOSYS.
     closed: bool,
 }
@@ -86,9 +102,7 @@ impl Listener {
         Arc::new(Listener {
             inner: SpinLock::new(Inner {
                 next_id: crate::dev::random_u64(),
-                next_seq: 0,
                 notifs: Vec::new(),
-                done: Vec::new(),
                 closed: false,
             }),
             wq: WaitQueue::new(),
@@ -132,7 +146,7 @@ impl Listener {
         self.changed();
         enum Ev {
             Add(AddFd),
-            Done(bool, u64),
+            Done(Notif),
             /// Received by the supervisor: wait killably from now on.
             Sent,
         }
@@ -146,9 +160,7 @@ impl Listener {
                     return Some(Ev::Add(n.addfd.remove(0)));
                 }
                 if n.state == St::Replied {
-                    let r = Ev::Done(n.cont, n.ret);
-                    i.notifs.remove(pos);
-                    return Some(r);
+                    return Some(Ev::Done(i.notifs.remove(pos)));
                 }
                 if killable && !sent && n.state == St::Sent {
                     return Some(Ev::Sent);
@@ -165,34 +177,42 @@ impl Listener {
                 Ok(Ev::Add(a)) => {
                     let res = install(&a);
                     let mut i = self.inner.lock();
+                    let closed = i.closed;
+                    let pos = i.notifs.iter().position(|n| n.id == id);
                     if a.send
-                        && let Some(n) = i.notifs.iter_mut().find(|n| n.id == id)
+                        && let Some(n) = pos.map(|p| &mut i.notifs[p])
                     {
-                        n.ret = match res {
-                            Ok(fd) => fd,
-                            Err(e) => err(e),
-                        };
+                        match res {
+                            Ok(fd) => n.ret = fd,
+                            // Not a reply after all: the supervisor may
+                            // still give one.
+                            Err(_) if !closed => n.state = St::Sent,
+                            Err(_) => n.ret = err(ENOSYS),
+                        }
                     }
-                    i.done.push((a.seq, res));
+                    *a.res.lock() = Some(res);
+                    // Once replied to, it takes no more descriptors.
+                    let end = pos
+                        .filter(|&p| i.notifs[p].state == St::Replied)
+                        .map(|p| i.notifs.remove(p));
                     drop(i);
+                    if let Some(n) = &end {
+                        n.refuse();
+                    }
                     self.changed();
+                    if let Some(n) = end {
+                        return n.outcome();
+                    }
                 }
-                Ok(Ev::Done(cont, ret)) => {
+                Ok(Ev::Done(n)) => {
                     self.changed();
-                    return if cont {
-                        Outcome::Run
-                    } else {
-                        Outcome::Ret(ret)
-                    };
+                    return n.outcome();
                 }
                 Err(_) => {
                     // Interrupted: withdrawn; the syscall restarts.
                     let mut i = self.inner.lock();
                     if let Some(pos) = i.notifs.iter().position(|n| n.id == id) {
-                        let n = i.notifs.remove(pos);
-                        for a in n.addfd {
-                            i.done.push((a.seq, Err(ESRCH)));
-                        }
+                        i.notifs.remove(pos).refuse();
                     }
                     drop(i);
                     self.changed();
@@ -290,10 +310,9 @@ impl Listener {
             return Err(EINVAL);
         }
         let file = crate::syscall::fs::file(srcfd as i32)?;
-        let seq = {
+        let res: Res = Default::default();
+        {
             let mut i = self.inner.lock();
-            let seq = i.next_seq;
-            i.next_seq += 1;
             let n = i.notifs.iter_mut().find(|n| n.id == id).ok_or(ENOENT)?;
             if n.state != St::Sent {
                 return Err(EINPROGRESS);
@@ -305,33 +324,29 @@ impl Listener {
                 n.state = St::Replied;
             }
             n.addfd.push(AddFd {
-                seq,
+                res: res.clone(),
                 file,
                 fd: newfd,
                 setfd: flags & ADDFD_SETFD != 0,
                 cloexec: newfd_flags & O_CLOEXEC != 0,
                 send: flags & ADDFD_SEND != 0,
             });
-            seq
-        };
+        }
         self.changed();
-        let r = wait_event(&[&self.wq], None, true, || {
-            let mut i = self.inner.lock();
-            let pos = i.done.iter().position(|d| d.0 == seq)?;
-            Some(i.done.remove(pos).1)
-        });
-        match r {
-            Ok(r) => r,
-            Err(_) => {
-                // Withdraw it if the task has not taken it yet.
-                let mut i = self.inner.lock();
-                for n in i.notifs.iter_mut() {
-                    n.addfd.retain(|a| a.seq != seq);
-                }
-                i.done.retain(|d| d.0 != seq);
-                Err(ERESTARTSYS)
+        let done = || res.lock().take();
+        if let Ok(r) = wait_event(&[&self.wq], None, true, done) {
+            return r;
+        }
+        // Withdraw it, unless the task has taken it already.
+        let mut i = self.inner.lock();
+        for n in i.notifs.iter_mut() {
+            if let Some(p) = n.addfd.iter().position(|a| Arc::ptr_eq(&a.res, &res)) {
+                n.addfd.remove(p);
+                return Err(ERESTARTSYS);
             }
         }
+        drop(i);
+        wait_event(&[&self.wq], None, false, done)?
     }
 }
 
