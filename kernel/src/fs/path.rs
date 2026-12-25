@@ -138,23 +138,36 @@ const TIMES: u64 = ATTR_ATIME | ATTR_NODIRATIME;
 
 impl MntFlags {
     fn new(bits: u64, locks: u64, dev: u64, top: Option<Top>) -> Arc<MntFlags> {
+        MntFlags::counted(bits, locks, dev, top).0
+    }
+    /// The record, and whether it is its filesystem's first.
+    fn counted(bits: u64, locks: u64, dev: u64, top: Option<Top>) -> (Arc<MntFlags>, bool) {
         note_attrs(bits);
+        let mut first = false;
         if dev != 0 {
-            *SB_USERS.lock().entry(dev).or_insert(0) += 1;
+            let mut u = SB_USERS.lock();
+            let n = u.entry(dev).or_insert(0);
+            first = *n == 0;
+            *n += 1;
         }
-        Arc::new(MntFlags {
+        let f = MntFlags {
             bits: bits.into(),
             locks,
             dev,
             top,
-        })
+        };
+        (Arc::new(f), first)
     }
     pub fn of(i: &MountInfo, root: &Arc<dyn Node>) -> Arc<MntFlags> {
         MntFlags::new(i.attrs | i.ro as u64, 0, i.dev, Some(Top::of(root)))
     }
     /// The kernel's own mount of filesystem `dev`, which keeps it alive.
     pub fn kernel(dev: u64) -> Arc<MntFlags> {
-        MntFlags::new(ATTR_INTERNAL, 0, dev, None)
+        MntFlags::hold(dev).0
+    }
+    /// The same, and whether nothing used it before.
+    pub fn hold(dev: u64) -> (Arc<MntFlags>, bool) {
+        MntFlags::counted(ATTR_INTERNAL, 0, dev, None)
     }
     /// `n`, on this mount, is its root.
     pub fn is_root(&self, n: &Arc<dyn Node>) -> bool {
@@ -220,11 +233,6 @@ impl MntFlags {
 /// filesystem has; it ends with the last, as Linux's superblock.
 static SB_USERS: SpinLock<alloc::collections::BTreeMap<u64, usize>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
-
-/// Filesystem `dev` is mounted, or was and is still used.
-pub fn sb_live(dev: u64) -> bool {
-    SB_USERS.lock().contains_key(&dev)
-}
 
 impl Drop for MntFlags {
     fn drop(&mut self) {

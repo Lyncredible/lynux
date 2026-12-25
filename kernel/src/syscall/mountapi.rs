@@ -120,7 +120,7 @@ struct Ctx {
     opts: FsOpts,
     /// fspick: the filesystem being reconfigured, and its number.
     pick: Option<(Arc<dyn Node>, u64)>,
-    /// Keeps the superblock's state; dropped after both.
+    /// Keeps the filesystem made or picked, and its state.
     hold: Option<Arc<MntFlags>>,
     failed: bool,
     /// Messages for read(2) ("e ...", "w ...", "i ...").
@@ -473,9 +473,9 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 return Err(EINVAL);
             }
             match new_fs(&ty, &src, s.ro.unwrap_or(false), init, &s.opts) {
-                Ok(m) => {
-                    s.hold = Some(MntFlags::kernel(m.1));
-                    s.made = Some(m);
+                Ok((root, dev, ro, hold)) => {
+                    s.hold = Some(hold);
+                    s.made = Some((root, dev, ro));
                     Ok(0)
                 }
                 Err(e) => {

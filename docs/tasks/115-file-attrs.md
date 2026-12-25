@@ -18,8 +18,8 @@
   as Linux where it can't); SYNC, DIRSYNC, JOURNAL_DATA and DAX are kept
   without effect; project ids are refused.
 - [ ] ext4: FIEMAP, FIFREEZE and FITHAW.
-- [ ] statfs falls back to tmpfs's type and counts for every node without
-  its own (sysfs; to check: pipes, sockets, anonymous inodes).
-- [ ] Fixed device numbers (mqueue 0x13, devpts 0x1d, cgroup 0x1e) lie in
-  the range `tmpfs::new_dev` hands out from 0x10, so st_dev can clash.
-- [ ] st_blksize is always 4096 (Linux: 1024 on proc).
+- [x] statfs types of every filesystem, pipes, sockets and anonymous inodes;
+  st_blksize (1024 on proc and devpts); directory sizes. Test: `statfs`.
+- [x] Fixed device numbers don't clash with the ones handed out.
+- [ ] Not there to mount: securityfs, debugfs, tracefs, bpf, configfs,
+  fusectl, pstore, hugetlbfs. A MFD_HUGETLB memfd reports tmpfs's type.
