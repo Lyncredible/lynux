@@ -244,6 +244,22 @@ impl TxQueue {
 }
 
 impl TxQueue {
+    /// Whether a frame from the wire claims to be from this host, or is to
+    /// or from a loopback address (ip_route_input_slow,
+    /// fib_validate_source; ip6_rcv_core).
+    fn martian(&self, f: &[u8]) -> bool {
+        const V6_LO: [u8; 16] = core::net::Ipv6Addr::LOCALHOST.octets();
+        if is_ip4(f) {
+            return f.len() >= ETH + 20
+                && (f[ETH + 12] == 127
+                    || f[ETH + 16] == 127
+                    || self.local.iter().any(|a| *a == f[ETH + 12..ETH + 16]));
+        }
+        f.len() >= ETH + 40
+            && f[12..14] == [0x86, 0xdd]
+            && (f[ETH + 8..ETH + 24] == V6_LO || f[ETH + 24..ETH + 40] == V6_LO)
+    }
+
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
     fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
         if via_lo || sent.mark != 0 || sent.prio != 0 {
@@ -952,6 +968,9 @@ impl phy::Device for VirtioNet {
                 super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
                 if is_ip4(&data) {
                     super::bump(&self.tx.stats.ip_in);
+                }
+                if self.tx.martian(&data) {
+                    continue;
                 }
                 data
             };

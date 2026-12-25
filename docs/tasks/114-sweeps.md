@@ -54,6 +54,9 @@ type x command):
   `rtioctl` match Linux.
 - [x] Addresses over netlink: what adding, replacing and deleting match,
   lifetimes, metrics, origins, IPv6 peers. Test `nladdr` matches Linux.
+- [x] Packets from the wire from or to a loopback address, or from one of
+  this host's own, are dropped. (No test: found as `bcast` failing under load,
+  when QEMU passed on the host's ICMP errors from 127.0.0.1.)
 - [ ] No IPv6 duplicate address detection (no tentative addresses), no
   IFA_F_MCAUTOJOIN or temporary addresses, no address notifications; the
   source choice ignores deprecated addresses.
