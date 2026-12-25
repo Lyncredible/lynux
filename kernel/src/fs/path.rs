@@ -164,7 +164,7 @@ impl MntFlags {
         MntFlags::new(ATTR_INTERNAL, 0, 0, None)
     }
     /// For a mount that is gone: the safest.
-    fn gone() -> Arc<MntFlags> {
+    pub fn gone() -> Arc<MntFlags> {
         MntFlags::new(ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC, 0, 0, None)
     }
     /// The mount's own flags, whatever its superblock's.
