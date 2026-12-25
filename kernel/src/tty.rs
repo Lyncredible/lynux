@@ -154,8 +154,8 @@ impl Termios {
         }
     }
     /// The old struct termio: 16-bit flags and 8 characters.
-    fn to_termio(self) -> [u8; 17] {
-        let mut b = [0u8; 17];
+    fn to_termio(self) -> [u8; 18] {
+        let mut b = [0u8; 18]; // the last is padding
         for (i, f) in [self.iflag, self.oflag, self.cflag, self.lflag]
             .iter()
             .enumerate()
@@ -163,7 +163,7 @@ impl Termios {
             b[i * 2..i * 2 + 2].copy_from_slice(&(*f as u16).to_le_bytes());
         }
         b[8] = self.line;
-        b[9..].copy_from_slice(&self.cc[..8]);
+        b[9..17].copy_from_slice(&self.cc[..8]);
         b
     }
     fn with_termio(mut self, b: &[u8; 17]) -> Termios {
@@ -445,10 +445,19 @@ pub fn init(cmdline: &str) {
     }
 }
 
+/// The most held back while output is stopped; later echoes are lost.
+const HELD_MAX: usize = 64 * 1024;
+
 impl Tty {
     fn out_raw(&self, b: &[u8]) {
         if self.stopped.load(Ordering::SeqCst) {
-            self.held.lock().extend_from_slice(b);
+            let mut h = self.held.lock();
+            if h.len() + b.len() <= HELD_MAX {
+                h.extend_from_slice(b);
+            }
+            drop(h);
+            // Restarted meanwhile: out_held may have come too early.
+            self.out_held();
         } else {
             self.out_held();
             self.out_now(b);
@@ -649,6 +658,9 @@ impl Tty {
             if flow {
             } else if c == b'\r' {
                 if t.iflag & IGNCR != 0 {
+                    // IXANY may have restarted the output.
+                    drop(s);
+                    self.wake();
                     return;
                 }
                 if t.iflag & ICRNL != 0 {
@@ -682,6 +694,8 @@ impl Tty {
                     }
                     if t.lflag & ECHO != 0 {
                         self.echo_char(&t, c);
+                    } else {
+                        self.out_held();
                     }
                     sig = Some((s.pgrp, sg));
                 }
@@ -1260,7 +1274,10 @@ impl Tty {
             } // TIOCOUTQ
             // TCFLSH: input, output, both.
             0x540b => {
-                self.ctl_check()?;
+                // A master is nobody's controlling terminal.
+                if !master {
+                    self.ctl_check()?;
+                }
                 if arg > 2 {
                     return Err(EINVAL);
                 }
@@ -1287,7 +1304,10 @@ impl Tty {
             }
             // TCXONC: stop and restart output, send ^S or ^Q.
             0x540a => {
-                self.ctl_check()?;
+                // A master is nobody's controlling terminal.
+                if !master {
+                    self.ctl_check()?;
+                }
                 if arg > 3 {
                     return Err(EINVAL);
                 }
@@ -1467,10 +1487,16 @@ impl Drop for TtyNode {
             t.wq.wake_all();
             poll_wake();
         } else {
-            // The last close ends exclusive mode.
+            // The last close ends exclusive mode, flow control and locks:
+            // Linux frees the tty.
             let t = self.tty.get();
             if t.opens.fetch_sub(1, Ordering::SeqCst) == 1 {
                 t.excl[0].store(false, Ordering::SeqCst);
+                t.st.lock().locks = Termios::ZERO;
+                t.tco_stopped.store(false, Ordering::SeqCst);
+                t.stopped.store(false, Ordering::SeqCst);
+                t.held.lock().clear();
+                t.wake();
             }
         }
     }

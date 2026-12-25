@@ -1243,6 +1243,18 @@ def register(test):
         'leader TIOCNOTTY: 0',
         'leader TIOCNOTTY again: ENOTTY',
         'slave TIOCVHANGUP: 0',
+        'blocked, ^Q: early 0 exit 0 signal 0',
+        'blocked, ^C: early 0 exit 0 signal 0',
+        'blocked, other key: early 0 exit 0 signal 14',
+        'blocked, IXANY key: early 0 exit 0 signal 0',
+        'blocked, IXANY IGNCR enter: early 0 exit 0 signal 0',
+        'blocked, TCOON: early 0 exit 0 signal 0',
+        'blocked, TCOOFF then ^Q: early 0 exit 0 signal 14',
+        'blocked, IXON off: early 0 exit 0 signal 0',
+        'blocked, master close: early 0 exit 1 signal 0',
+        'blocked, SIGTERM: early 0 exit 0 signal 15',
+        'vt write 1 stop 0 write -1 lock 0 reopened: write 1 lock 0',
+        'vt write 1 stop 0 write -1 lock 0 reopened: write 1 lock 0',
         'TEST PASS ttyioctl',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("pty", "init=/tests/pty", ["TEST PASS pty"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

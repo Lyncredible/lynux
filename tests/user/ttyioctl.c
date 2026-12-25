@@ -68,6 +68,81 @@ struct termio_ { unsigned short i, o, c, l; unsigned char line, cc[8]; };
 #define TIOCGICOUNT 0x545D
 
 static int m, s, m2, s2;
+static void newpty(int *, int *);
+
+// A writer blocked on stopped output, and what lets it go on.
+static void blocked(const char *what, unsigned iflag, int stop, const char *key, int how) {
+    int a, b;
+    newpty(&a, &b);
+    fcntl(b, F_SETFL, 0);
+    struct termios t;
+    ioctl(b, TCGETS, &t);
+    t.c_iflag |= iflag;
+    ioctl(b, TCSETS, &t);
+    if (stop)
+        ioctl(b, TCXONC, 0);
+    else
+        write(a, "\x13", 1);
+    pid_t c = fork();
+    if (c == 0) {
+        signal(SIGALRM, SIG_DFL);
+        alarm(3);
+        close(a);
+        _exit(write(b, "x", 1) == 1 ? 0 : 1);
+    }
+    usleep(100000);
+    int st, early = waitpid(c, &st, WNOHANG) == c;
+    if (key)
+        write(a, key, 1);
+    else if (how == 1)
+        ioctl(b, TCXONC, 1);
+    else if (how == 2) {
+        t.c_iflag &= ~IXON;
+        ioctl(b, TCSETS, &t);
+    } else if (how == 3)
+        close(a);
+    else if (how == 4)
+        kill(c, SIGTERM);
+    if (!early)
+        waitpid(c, &st, 0);
+    printf("blocked, %s: early %d exit %d signal %d\n", what, early, WEXITSTATUS(st),
+           WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    close(a);
+    close(b);
+}
+
+static void flow_tests(void) {
+    signal(SIGHUP, SIG_IGN);
+    blocked("^Q", 0, 0, "\x11", 0);
+    blocked("^C", 0, 0, "\x03", 0);
+    blocked("other key", 0, 0, "a", 0);
+    blocked("IXANY key", IXANY, 0, "a", 0);
+    blocked("IXANY IGNCR enter", IXANY | IGNCR, 0, "\r", 0);
+    blocked("TCOON", 0, 1, NULL, 1);
+    blocked("TCOOFF then ^Q", 0, 1, "\x11", 0);
+    blocked("IXON off", 0, 0, NULL, 2);
+    blocked("master close", 0, 0, NULL, 3);
+    blocked("SIGTERM", 0, 0, NULL, 4);
+    // The last close of a virtual terminal forgets that it was stopped.
+    for (int i = 0; i < 2; i++) {
+        int fd = open("/dev/tty3", O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (fd < 0) {
+            printf("vt: %s\n", strerrorname_np(errno));
+            break;
+        }
+        printf("vt write %d", (int)write(fd, "x", 1));
+        printf(" stop %d", ioctl(fd, TCXONC, 0));
+        printf(" write %d", (int)write(fd, "x", 1));
+        struct termios k = {0}, g;
+        memset(&k, 0xff, sizeof k);
+        printf(" lock %d", ioctl(fd, TIOCSLCKTRMIOS, &k));
+        close(fd);
+        fd = open("/dev/tty3", O_RDWR | O_NOCTTY | O_NONBLOCK);
+        ioctl(fd, TIOCGLCKTRMIOS, &g);
+        printf(" reopened: write %d lock %x\n", (int)write(fd, "x", 1), g.c_iflag);
+        close(fd);
+    }
+}
 static char name[64];
 
 static void res(const char *who, const char *what, long r) {
@@ -430,6 +505,7 @@ int main(void) {
     waitpid(c, NULL, 0);
     newpty(&m2, &s2);
     res("slave", "TIOCVHANGUP", ioctl(s2, TIOCVHANGUP, 0));
+    flow_tests();
     puts("TEST PASS ttyioctl");
     return 0;
 }
