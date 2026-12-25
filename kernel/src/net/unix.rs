@@ -6,9 +6,11 @@ use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SIOCATMARK, SIOCINQ, SIOCOUTQ,
     SockAddr, SocketOps, int_opt,
 };
+use super::sockopt::{INQ, PASSPIDFD};
 use crate::errno::*;
 use crate::fd::File;
 use crate::fs::*;
+use crate::pidfd::PidRef;
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitQueue, poll_wake};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -22,35 +24,52 @@ const DGRAM: u32 = 2;
 /// Bytes queued per receiving socket before senders block.
 const CAP: usize = 256 * 1024;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Cred {
     pid: u32,
     uid: u32,
     gid: u32,
 }
 
-/// SO_PEERCRED: the process and its effective ids (Linux's peer cred).
-fn my_cred() -> Cred {
-    let c = *crate::task::current().process.cred.lock();
-    Cred {
-        pid: crate::task::current().pid(),
-        uid: c.euid,
-        gid: c.egid,
-    }
+/// The other end's opener: SO_PEERCRED (the process and its effective ids,
+/// Linux's peer cred), SO_PEERGROUPS and SO_PEERPIDFD.
+struct Peer {
+    cred: Cred,
+    groups: Vec<u32>,
+    pid: PidRef,
+}
+
+fn my_cred() -> Arc<Peer> {
+    let p = &crate::task::current().process;
+    let c = *p.cred.lock();
+    let mut groups = p.groups.lock().clone();
+    groups.sort_unstable();
+    Arc::new(Peer {
+        cred: Cred {
+            pid: p.pid,
+            uid: c.euid,
+            gid: c.egid,
+        },
+        groups,
+        pid: PidRef::of(p),
+    })
 }
 
 /// What a message carries: explicit SCM_CREDENTIALS, else the sender's
 /// process and real ids (Linux's scm_send default).
-fn scm_cred(anc: &Ancillary) -> Cred {
+fn scm_cred(anc: &Ancillary) -> (Cred, PidRef) {
     if let Some([pid, uid, gid]) = anc.cred {
-        return Cred { pid, uid, gid };
+        let p = crate::task::find_process(pid).map(|p| PidRef::of(&p));
+        return (Cred { pid, uid, gid }, p.unwrap_or_default());
     }
-    let c = *crate::task::current().process.cred.lock();
-    Cred {
-        pid: crate::task::current().pid(),
+    let p = &crate::task::current().process;
+    let c = *p.cred.lock();
+    let cred = Cred {
+        pid: p.pid,
         uid: c.uid,
         gid: c.gid,
-    }
+    };
+    (cred, PidRef::of(p))
 }
 
 struct Msg {
@@ -60,6 +79,7 @@ struct Msg {
     fds: Vec<Arc<File>>,
     from: String,
     cred: Cred,
+    pid: PidRef,
     /// When it was queued (CLOCK_REALTIME ns), for receive timestamps.
     stamp: u64,
     /// Datagrams: its memory, charged to the sender until it is freed.
@@ -131,7 +151,7 @@ enum Conn {
     Connected {
         tx: Arc<Queue>,
         peer: Weak<UnixSocket>,
-        peer_cred: Cred,
+        peer_cred: Arc<Peer>,
         peer_name: String,
     },
 }
@@ -144,9 +164,9 @@ struct Inner {
     shut_rd: bool,
     shut_wr: bool,
     passcred: bool,
-    listen_cred: Cred,
+    listen_cred: Option<Arc<Peer>>,
     /// SO_PEERCRED of a datagram socketpair (set by socketpair only).
-    pair_cred: Option<Cred>,
+    pair_cred: Option<Arc<Peer>>,
 }
 
 pub struct UnixSocket {
@@ -261,7 +281,7 @@ impl UnixSocket {
                 shut_rd: false,
                 shut_wr: false,
                 passcred: false,
-                listen_cred: Cred::default(),
+                listen_cred: None,
                 pair_cred: None,
             }),
             accept_wq: WaitQueue::new(),
@@ -277,7 +297,7 @@ impl UnixSocket {
         alloc::format!("{:x}:{}", self.net.id, name)
     }
 
-    fn connect_to(a: &Arc<UnixSocket>, b: &Arc<UnixSocket>, a_cred: Cred, b_cred: Cred) {
+    fn connect_to(a: &Arc<UnixSocket>, b: &Arc<UnixSocket>, a_cred: Arc<Peer>, b_cred: Arc<Peer>) {
         let bn = b.inner.lock().name.clone();
         let an = a.inner.lock().name.clone();
         a.inner.lock().conn = Conn::Connected {
@@ -302,10 +322,10 @@ impl UnixSocket {
             for (x, y) in [(&a, &b), (&b, &a)] {
                 let mut i = x.inner.lock();
                 i.dgram_peer = Some((Arc::downgrade(y), String::new()));
-                i.pair_cred = Some(c);
+                i.pair_cred = Some(c.clone());
             }
         } else {
-            Self::connect_to(&a, &b, c, c);
+            Self::connect_to(&a, &b, c.clone(), c);
         }
         (a, b)
     }
@@ -350,6 +370,15 @@ impl UnixSocket {
             }
         }
         Err(EADDRINUSE)
+    }
+
+    fn peer_of(&self) -> Option<Arc<Peer>> {
+        let i = self.inner.lock();
+        match &i.conn {
+            Conn::Connected { peer_cred, .. } => Some(peer_cred.clone()),
+            Conn::Listening { .. } => i.listen_cred.clone(),
+            Conn::None => i.pair_cred.clone(),
+        }
     }
 
     /// Destination queue and our name for a send.
@@ -566,10 +595,11 @@ impl SocketOps for UnixSocket {
         let dl = self.timeouts.send.deadline();
         wait(&[&dst.accept_wq], dl, || {
             let mut di = dst.inner.lock();
-            let lcred = di.listen_cred;
+            let lcred = di.listen_cred.clone();
             let dname = di.name.clone();
             match &mut di.conn {
                 Conn::Listening { backlog, max } => {
+                    let lcred = lcred.unwrap_or_else(my_cred);
                     if backlog.len() >= *max {
                         return if nonblock { Some(Err(EAGAIN)) } else { None };
                     }
@@ -610,7 +640,7 @@ impl SocketOps for UnixSocket {
                     backlog: VecDeque::new(),
                     max,
                 };
-                i.listen_cred = my_cred();
+                i.listen_cred = Some(my_cred());
             }
             Conn::Listening { max: m, .. } => *m = max,
             Conn::Connected { .. } => return Err(EINVAL),
@@ -654,9 +684,17 @@ impl SocketOps for UnixSocket {
         anc: Ancillary,
     ) -> KResult<usize> {
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        // `_dst` keeps the receiving socket alive while queueing.
-        let (q, _dst) = self.target(to)?;
-        let (from, cred) = (self.inner.lock().name.clone(), scm_cred(&anc));
+        // `dst` keeps the receiving socket alive while queueing.
+        let (q, dst) = self.target(to)?;
+        let (from, (cred, pid)) = (self.inner.lock().name.clone(), scm_cred(&anc));
+        // SO_PASSRIGHTS off: it takes no descriptors.
+        let no_rights = !anc.fds.is_empty()
+            && dst
+                .as_ref()
+                .is_some_and(|d| !d.timeouts.opts.passes_rights());
+        if no_rights {
+            return Err(EPERM);
+        }
         let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
             if buf.len() > CAP {
@@ -689,6 +727,7 @@ impl SocketOps for UnixSocket {
                     fds: anc.take().unwrap().fds,
                     from: from.clone(),
                     cred,
+                    pid: pid.clone(),
                     stamp: crate::arch::time::realtime_ns(),
                     _charge: Some(Charge::new(&self.wmem, truesize(buf.len(), 0, false))),
                 });
@@ -718,6 +757,7 @@ impl SocketOps for UnixSocket {
                     fds: fds.take().unwrap_or_default(),
                     from: String::new(),
                     cred,
+                    pid: pid.clone(),
                     stamp: crate::arch::time::realtime_ns(),
                     _charge: None,
                 });
@@ -763,21 +803,29 @@ impl SocketOps for UnixSocket {
         let q = &self.rx;
         let dl = self.timeouts.recv.deadline();
         let mut anc = Ancillary::default();
+        let opts = &self.timeouts.opts;
+        let passpidfd = opts.on(PASSPIDFD);
         if self.ty != STREAM {
             let r = wait(&[&q.wq], dl, || {
                 // `inner` before the queue, as poll (lock order).
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
-                if s.msgs.is_empty() {
+                // SO_PEEK_OFF: past what earlier peeks saw.
+                let mut skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
+                let mut at = 0;
+                while let Some(m) = s.msgs.get(at).filter(|m| skip > 0 && skip >= m.data.len()) {
+                    skip -= m.data.len();
+                    at += 1;
+                }
+                let Some(m) = s.msgs.get(at) else {
                     if s.eof || shut_rd {
                         return Some(Ok((0, SockAddr::Unix(String::new()), 0)));
                     }
                     return if nb { Some(Err(EAGAIN)) } else { None };
-                }
-                let m = s.msgs.front().unwrap();
-                let n = m.data.len().min(buf.len());
-                buf[..n].copy_from_slice(&m.data[..n]);
-                let full = m.data.len();
+                };
+                let full = m.data.len() - skip;
+                let n = full.min(buf.len());
+                buf[..n].copy_from_slice(&m.data[skip..skip + n]);
                 let from = SockAddr::Unix(m.from.clone());
                 let mut mflags = 0;
                 if full > buf.len() {
@@ -786,14 +834,17 @@ impl SocketOps for UnixSocket {
                 if passcred {
                     anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
                 }
+                anc.pidfd = passpidfd.then(|| m.pid.clone());
                 anc.stamp = Some(m.stamp);
                 if peek {
                     // Each peek installs new descriptors for the files in
                     // flight, leaving them queued (Linux's unix_peek_fds).
                     anc.fds = m.fds.clone();
+                    opts.peeked(n);
                 } else {
                     let m = s.msgs.pop_front().unwrap();
                     s.bytes -= m.data.len();
+                    opts.consumed(m.data.len());
                     anc.fds = m.fds;
                 }
                 let ret = if flags & MSG_TRUNC != 0 { full } else { n };
@@ -803,38 +854,48 @@ impl SocketOps for UnixSocket {
             return Ok((r.0, r.1, r.2, anc));
         }
         let waitall = flags & MSG_WAITALL != 0 && !peek;
+        let mut sender: Option<Cred> = None;
         let mut done = 0;
         loop {
             let r = wait(&[&q.wq], dl, || {
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
-                if s.msgs.is_empty() {
+                let mut skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
+                let mut i = 0;
+                while let Some(m) = s.msgs.get(i).filter(|m| skip >= m.data.len() - m.off) {
+                    skip -= m.data.len() - m.off;
+                    i += 1;
+                }
+                if i == s.msgs.len() {
                     if s.eof || shut_rd || done > 0 && !waitall {
                         return Some(Ok(true));
                     }
                     return if nb { Some(Err(EAGAIN)) } else { None };
                 }
-                // Copy across queued chunks; stop at a chunk carrying fds
-                // after the first one (file descriptors mark a boundary).
-                let mut i = 0;
-                let mut first = true;
+                // Copy across queued chunks, up to one that carried
+                // descriptors, or before one of another sender if the
+                // receiver asked who sent it.
                 while done < buf.len() && i < s.msgs.len() {
                     let m = &s.msgs[i];
-                    if !first && !m.fds.is_empty() {
-                        break;
+                    if passcred || passpidfd {
+                        if sender.is_some_and(|c| c != m.cred) {
+                            return Some(Ok(true));
+                        }
+                        if sender.is_none() {
+                            sender = Some(m.cred);
+                            anc.cred = passcred.then_some([m.cred.pid, m.cred.uid, m.cred.gid]);
+                            anc.pidfd = passpidfd.then(|| m.pid.clone());
+                        }
                     }
-                    if first && passcred {
-                        anc.cred = Some([m.cred.pid, m.cred.uid, m.cred.gid]);
-                    }
-                    if first {
-                        anc.stamp = Some(m.stamp);
-                    }
-                    let avail = &m.data[m.off..];
+                    anc.stamp.get_or_insert(m.stamp);
+                    let avail = &m.data[m.off + skip..];
+                    skip = 0;
                     let k = avail.len().min(buf.len() - done);
                     buf[done..done + k].copy_from_slice(&avail[..k]);
                     done += k;
                     if peek {
                         anc.fds.extend(m.fds.iter().cloned());
+                        opts.peeked(k);
                         i += 1;
                     } else {
                         let m = &mut s.msgs[i];
@@ -844,10 +905,10 @@ impl SocketOps for UnixSocket {
                             s.msgs.pop_front();
                         }
                         s.bytes -= k;
+                        opts.consumed(k);
                     }
-                    first = false;
                     if !anc.fds.is_empty() {
-                        break;
+                        return Some(Ok(true));
                     }
                 }
                 Some(Ok(!waitall || done == buf.len()))
@@ -864,6 +925,9 @@ impl SocketOps for UnixSocket {
             }
         }
         q.wake();
+        if opts.on(INQ) {
+            anc.inq = self.inq().map(|n| n as u32);
+        }
         Ok((done, SockAddr::Unix(String::new()), 0, anc))
     }
 
@@ -913,6 +977,11 @@ impl SocketOps for UnixSocket {
         }
     }
 
+    fn peer(&self) -> Option<(Vec<u32>, PidRef)> {
+        let p = self.peer_of()?;
+        Some((p.groups.clone(), p.pid.clone()))
+    }
+
     fn filter(&self) -> Option<&super::filter::SockFilter> {
         Some(&self.rx.filter)
     }
@@ -929,6 +998,7 @@ impl SocketOps for UnixSocket {
     }
 
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        let peer = self.peer_of();
         let i = self.inner.lock();
         Ok(match (level, name) {
             (1, 3) => int_opt(self.ty as i32),      // SO_TYPE
@@ -937,18 +1007,11 @@ impl SocketOps for UnixSocket {
             (1, 16) => int_opt(i.passcred as i32),  // SO_PASSCRED
             (1, 17) => {
                 // SO_PEERCRED
-                let c = match &i.conn {
-                    Conn::Connected { peer_cred, .. } => *peer_cred,
-                    Conn::Listening { .. } => i.listen_cred,
-                    Conn::None => match i.pair_cred {
-                        Some(c) => c,
-                        // No peer: pid 0, ids -1 (Linux's cred_to_ucred).
-                        None => {
-                            let mut v = 0i32.to_le_bytes().to_vec();
-                            v.extend_from_slice(&[0xff; 8]);
-                            return Ok(v);
-                        }
-                    },
+                let Some(c) = peer.map(|p| p.cred) else {
+                    // No peer: pid 0, ids -1 (Linux's cred_to_ucred).
+                    let mut v = 0i32.to_le_bytes().to_vec();
+                    v.extend_from_slice(&[0xff; 8]);
+                    return Ok(v);
                 };
                 let mut v = (crate::pidns::vnr(c.pid) as i32).to_le_bytes().to_vec();
                 v.extend_from_slice(&crate::userns::munge(c.uid, false).to_le_bytes());

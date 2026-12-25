@@ -13,15 +13,39 @@ pub struct PidFd {
 
 impl PidFd {
     pub fn new(p: &Arc<Process>) -> Arc<PidFd> {
-        Arc::new(PidFd {
-            proc: Arc::downgrade(p),
-            pid: p.pid,
-            ino: procfs_ino(),
-        })
+        PidRef::of(p).pidfd()
     }
     /// The process, unless it has exited.
     pub fn live(&self) -> Option<Arc<Process>> {
         self.proc.upgrade().filter(|p| p.zombie.lock().is_none())
+    }
+}
+
+/// A process a pidfd can be made for later, even once it has exited.
+#[derive(Clone, Default)]
+pub struct PidRef {
+    proc: Weak<Process>,
+    pid: u32,
+}
+
+impl PidRef {
+    pub fn of(p: &Arc<Process>) -> PidRef {
+        PidRef {
+            proc: Arc::downgrade(p),
+            pid: p.pid,
+        }
+    }
+    fn pidfd(&self) -> Arc<PidFd> {
+        Arc::new(PidFd {
+            proc: self.proc.clone(),
+            pid: self.pid,
+            ino: procfs_ino(),
+        })
+    }
+    /// A pidfd, installed with O_CLOEXEC.
+    pub fn install(&self) -> KResult<i32> {
+        let f = crate::fd::File::new(self.pidfd(), crate::fd::O_RDWR, "anon_inode:[pidfd]".into());
+        crate::syscall::fs::install_fd(f, true).map(|fd| fd as i32)
     }
 }
 
