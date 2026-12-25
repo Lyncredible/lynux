@@ -17,6 +17,10 @@
   Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
 - [ ] Creating a file needs the caller's IDs mapped in the filesystem's user
   namespace (EOVERFLOW).
-- [ ] A copy with MS_REC or AT_RECURSIVE has no submounts yet; read-only
-  checks (EROFS) still go by the path under the caller's root.
+- [ ] A mount covers its directory in every mount that shows it, where on
+  Linux only in its parent. So copies need no submounts (MS_REC,
+  AT_RECURSIVE), but binds can form a loop, and a copy shows what a locked
+  mount covers once pivot_root drops that mount.
+- [ ] Read-only checks (EROFS) go by the path under the caller's root;
+  remount of a covered mount changes the one on top.
 - [ ] Terminals update their inode's times (at most every 8 seconds).

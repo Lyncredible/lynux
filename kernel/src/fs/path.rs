@@ -1091,6 +1091,10 @@ impl Restrict {
     }
 }
 
+/// Mounts followed from one directory: binds can form a loop here, as a
+/// mount covers its directory in every mount that shows it.
+const MAX_STACK: usize = 64;
+
 /// The flags of the mount `root` is on: the caller's root, or the kernel's.
 fn root_flags_of(root: &Arc<dyn Node>) -> Arc<MntFlags> {
     if crate::task::has_current() {
@@ -1209,20 +1213,37 @@ fn walk(
             if no_xdev && mount_point_of(&cur, Some(&mnt)).is_some() {
                 return Err(EXDEV); // ".." out of a mount's root
             }
-            let mut n = cur.clone();
-            while let Some((p, parent)) = mount_point_of(&n, Some(&mnt)) {
-                n = p;
-                mnt = parent;
-            }
-            cur = n.lookup("..")?;
-            comps.pop();
-            // Into what covers it, as for any other name.
-            while let Some((m, f)) = mounted_on(&cur) {
-                if key(&m) == key(&cur) {
+            // Up through the mounts rooted here, but never above the root,
+            // which a mount may cover (Linux choose_mountpoint).
+            let (mut n, mut up) = (cur.clone(), mnt.clone());
+            let mut at_root = false;
+            for _ in 0..MAX_STACK {
+                let Some((p, parent)) = mount_point_of(&n, Some(&up)) else {
+                    break;
+                };
+                (n, up) = (p, parent);
+                if key(&n) == key(root) {
+                    at_root = true;
                     break;
                 }
-                cur = m;
-                mnt = f;
+            }
+            if at_root {
+                if beneath {
+                    return Err(EXDEV);
+                }
+                continue;
+            }
+            cur = n.lookup("..")?;
+            mnt = up;
+            comps.pop();
+            // Into what covers it, as for any other name.
+            for _ in 0..MAX_STACK {
+                match mounted_on(&cur) {
+                    Some((m, _)) if key(&m) == key(&cur) => break,
+                    Some(_) if no_xdev => return Err(EXDEV),
+                    Some((m, f)) => (cur, mnt) = (m, f),
+                    None => break,
+                }
             }
             continue;
         }
@@ -1288,7 +1309,10 @@ fn walk(
             }
             continue;
         }
-        while let Some((m, f)) = mounted_on(&child) {
+        for _ in 0..MAX_STACK {
+            let Some((m, f)) = mounted_on(&child) else {
+                break;
+            };
             if no_xdev {
                 return Err(EXDEV); // into a mount
             }

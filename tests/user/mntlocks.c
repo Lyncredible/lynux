@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/mount.h>
+#include <linux/openat2.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
@@ -317,6 +318,42 @@ int main(int argc, char **argv) {
         unshare(CLONE_NEWNS);
         run("dotdot below in a copy", AT_FDCWD, "../prog", 0);
         run("dotdot in a copy", AT_FDCWD, "../../prog", 0));
+    // ".." never leaves the root, though a mount covers it.
+    mkdir(N "/jail", 0755);
+    mkdir(N "/jail/d", 0755);
+    mkdir(N "/jail/old", 0755);
+    close(open(N "/marker", O_CREAT | O_WRONLY, 0644));
+    CHILD(
+        unshare(CLONE_NEWNS);
+        int d = open(N "/jail", O_PATH);
+        chroot(N "/jail");
+        mount("t", "/", "tmpfs", 0, NULL);
+        res("jail", open("/d/../../marker", O_RDONLY));
+        res("jail, more", open("/d/../../../../marker", O_RDONLY));
+        chdir("/d");
+        res("jail, cwd", open("../../marker", O_RDONLY));
+        for (int i = 0; i < 2; i++) {
+            struct open_how h = {.resolve = i ? RESOLVE_IN_ROOT : RESOLVE_BENEATH};
+            res("openat2 below", syscall(SYS_openat2, d, "d/../../marker", &h, sizeof h));
+            res("openat2 up", syscall(SYS_openat2, d, "../marker", &h, sizeof h));
+        });
+    CHILD(
+        unshare(CLONE_NEWNS);
+        chroot(M);
+        mount("t", "/", "tmpfs", 0, NULL);
+        res("jail on a mount", open("/a/../../mm/marker", O_RDONLY));
+        res("its own root", open("/a/../null", O_RDONLY)));
+    CHILD(
+        unshare(CLONE_NEWNS);
+        mount(N "/jail", N "/jail", NULL, MS_BIND, NULL);
+        chdir(N "/jail");
+        res("jail pivot", syscall(SYS_pivot_root, ".", "old"));
+        chdir("/");
+        umount2("/old", MNT_DETACH);
+        newuser();
+        mount("t", "/", "tmpfs", 0, NULL);
+        res("pivoted jail", open("/d/../../marker", O_RDONLY));
+        res("pivoted jail d", open("/d/..", O_RDONLY)));
     // A bind's root goes up to the bind's own parent.
     CHILD(
         unshare(CLONE_NEWNS);
