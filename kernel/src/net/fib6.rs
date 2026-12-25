@@ -196,6 +196,8 @@ impl Entry {
             pref: self.pref,
             metrics: self.metrics.clone(),
             from: None,
+            iif: 0,
+            tos: 0,
         }
     }
 }

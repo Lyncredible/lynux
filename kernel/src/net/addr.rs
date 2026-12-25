@@ -207,9 +207,9 @@ impl Addr {
     }
 
     /// IPv4: whether it brings routes for its subnet along, not only for itself:
-    /// not for 0.0.0.0/8 or if it is a group (fib_add_ifaddr, fib_create_info).
+    /// not for 0.0.0.0/x or if it is a group (fib_add_ifaddr, fib_create_info).
     pub fn spreads(&self) -> bool {
-        let net = |(_, p): (Ipv4Addr, u8)| self.peer.to_bits() & mask(p) >> 24 << 24;
+        let net = |(_, p): (Ipv4Addr, u8)| self.peer.to_bits() & mask(p);
         self.v4().is_some_and(|a| net(a) != 0) && self.address().is_unicast()
     }
 
