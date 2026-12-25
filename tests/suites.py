@@ -5227,6 +5227,51 @@ def register(test):
         'user: force EPERM, device ok, again EPERM',
         'TEST PASS sockbuf',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Broadcast sends and who hears them; SO_DONTROUTE. Linux's output with a NIC (LYNUX_REF_NIC=1). Output as Linux 7.0's.
+    test("bcast", "init=/tests/bcast", [
+        'bind 0.0.0.0: ok',
+        'bind 10.0.2.15: ok',
+        'bind 10.0.2.255: ok',
+        'broadcast 0 to 255.255.255.255: send EACCES, connect EACCES from 0.0.0.0, send EDESTADDRREQ, heard',
+        'broadcast 0 to 10.0.2.255: send EACCES, connect EACCES from 0.0.0.0, send EDESTADDRREQ, heard',
+        'broadcast 0 to 10.0.2.0: send ok, connect ok from 10.0.2.15, send ok, heard',
+        'broadcast 0 to 127.255.255.255: send EACCES, connect EACCES from 0.0.0.0, send EDESTADDRREQ, heard',
+        'broadcast 0 to 0.0.0.0: send ok, connect ok from 127.0.0.1, send ok, heard 0x 0y',
+        'broadcast 0 to 10.0.2.15: send ok, connect ok from 10.0.2.15, send ok, heard 1x 1y',
+        'broadcast 1 to 255.255.255.255: send ok, connect ok from 10.0.2.15, send ok, heard 0x 0y',
+        'broadcast 1 to 10.0.2.255: send ok, connect ok from 10.0.2.15, send ok, heard 0x 0y 2x 2y',
+        'broadcast 1 to 10.0.2.0: send ok, connect ok from 10.0.2.15, send ok, heard',
+        'broadcast 1 to 127.255.255.255: send ok, connect ok from 127.0.0.1, send ok, heard 0x 0y',
+        'broadcast 1 to 0.0.0.0: send ok, connect ok from 127.0.0.1, send ok, heard 0x 0y',
+        'broadcast 1 to 10.0.2.15: send ok, connect ok from 10.0.2.15, send ok, heard 1x 1y',
+        'raw: EACCES, EACCES, with it ok',
+        'tcp: ENETUNREACH, ENETUNREACH, bind ok, EINVAL',
+        'dontroute ok: far ENETUNREACH, near ok, flag ENETUNREACH',
+        'off subnet ok from 10.0.2.15, unknown option, length -1: EINVAL',
+        'off its peer: ok, connected EAGAIN, other ok',
+        'TEST PASS bcast',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Which UDP socket of several on a port gets a datagram. Output as Linux 7.0's.
+    test("udpwho", "init=/tests/udpwho", [
+        'any then specific, to 127.0.0.1: b1 b2',
+        'same, to 127.0.0.2: a1 a2',
+        'specific then any, to 127.0.0.1: a1 a2',
+        'same, to 127.0.0.2: b1 b2',
+        'three alike, to 127.0.0.1: c1 c2',
+        'first connected, to 127.0.0.1: a1 c2',
+        'second too, to 127.0.0.1: a1 b2',
+        'third closed, to 127.0.0.1: a1 b2',
+        'first disconnected, to 127.0.0.1: a1 b2',
+        'specific, any connected, to 127.0.0.1: a2 b1',
+        'specific, any connected, to 127.0.0.2:',
+        'connected alone, to 127.0.0.1: a1',
+        'v4 then v6, to 127.0.0.1: a1 a2',
+        'v6 alone, to 127.0.0.1: a1 a2',
+        'v6 then v4, to 127.0.0.1: a1 a2',
+        'queued, then connected: 1 2',
+        'not its peer: send ok, again ECONNREFUSED',
+        'TEST PASS udpwho',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # IPv4 multicast source filters: IP_*_SOURCE*, IP_MSFILTER and the MCAST_ forms. Output as Linux 7.0's.
     test("mcsrc", "init=/tests/mcsrc", [
         'bind ok if ok',

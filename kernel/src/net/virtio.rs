@@ -157,6 +157,8 @@ pub struct TxQueue {
     local: Vec<[u8; 4]>,
     /// IPv6 addresses on the stack.
     local6: Vec<[u8; 16]>,
+    /// The subnets' broadcast addresses.
+    broadcast: Vec<core::net::Ipv4Addr>,
     pub stats: Arc<super::Stats>,
     /// The namespace it belongs to (packet socket taps).
     pub ns_id: u64,
@@ -292,7 +294,13 @@ impl VirtioNet {
         self.announce();
     }
 
-    pub fn set_local(&mut self, v: Vec<[u8; 4]>, v6: Vec<[u8; 16]>) {
+    pub fn set_local(
+        &mut self,
+        v: Vec<[u8; 4]>,
+        v6: Vec<[u8; 16]>,
+        broadcast: Vec<core::net::Ipv4Addr>,
+    ) {
+        self.tx.broadcast = broadcast;
         self.tx.local = v;
         self.tx.local6 = v6;
         self.announce();
@@ -399,6 +407,7 @@ impl VirtioNet {
                 looped: VecDeque::new(),
                 local: Vec::new(),
                 local6: Vec::new(),
+                broadcast: Vec::new(),
                 stats: Arc::default(),
                 ns_id: 0,
                 tos: None,
@@ -459,6 +468,7 @@ impl VirtioNet {
                     looped: VecDeque::new(),
                     local: Vec::new(),
                     local6: Vec::new(),
+                    broadcast: Vec::new(),
                     stats: Arc::default(),
                     ns_id: 0,
                     tos: None,
@@ -946,7 +956,8 @@ impl phy::Device for VirtioNet {
             if let Some(f) = self.tx.reasm.offer(f) {
                 // Multicast UDP goes to every member socket, not to smoltcp
                 // (each copy carrying its header fields).
-                if super::mcast::intercept(self.tx.ns_id, &f, if looped { 1 } else { 2 }, sent) {
+                let dev = if looped { 1 } else { 2 };
+                if super::mcast::intercept(self.tx.ns_id, &f, dev, sent, &self.tx.broadcast) {
                     continue;
                 }
                 let id = super::rxmeta::record(&f, via_lo, sent);

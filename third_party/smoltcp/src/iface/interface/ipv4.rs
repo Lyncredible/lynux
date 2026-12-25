@@ -41,6 +41,9 @@ impl InterfaceInner {
     /// This function tries to find the first IPv4 address from the interface
     /// that is in the same subnet as the destination address. If no such
     /// address is found, the first IPv4 address from the interface is returned.
+    ///
+    /// Lynux: before that, the address on the subnet of the route's router,
+    /// then the first that is not a loopback one.
     #[allow(unused)]
     pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
         let mut first_ipv4 = None;
@@ -53,8 +56,21 @@ impl InterfaceInner {
                 }
 
                 // Remember the first IPv4 address as fallback
-                if first_ipv4.is_none() {
+                if first_ipv4.is_none_or(|a: Ipv4Address| a.is_loopback()) {
                     first_ipv4 = Some(cidr.address());
+                }
+            }
+        }
+        let dst = IpAddress::Ipv4(*dst_addr);
+        if dst.is_unicast()
+            && let Some(via) = self.routes.lookup(&dst, self.now)
+        {
+            for cidr in self.ip_addrs.iter() {
+                #[allow(irrefutable_let_patterns)]
+                if let IpCidr::Ipv4(own) = cidr
+                    && cidr.contains_addr(&via)
+                {
+                    return Some(own.address());
                 }
             }
         }

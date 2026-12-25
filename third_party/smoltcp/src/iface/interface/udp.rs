@@ -25,11 +25,14 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "socket-udp")]
-        for udp_socket in sockets
-            .items_mut()
-            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
         {
-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
+            // Lynux: the socket that matches best, not the first.
+            let best = sockets
+                .items_mut()
+                .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
+                .filter_map(|u| Some((u.score(&ip_repr, &udp_repr)?, u)))
+                .max_by_key(|(score, _)| *score);
+            if let Some((_, udp_socket)) = best {
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
             }
