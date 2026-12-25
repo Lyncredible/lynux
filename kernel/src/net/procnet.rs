@@ -694,6 +694,8 @@ pub fn if_inet6(ns: &NetNs) -> String {
                 0x10
             } else if a.is_unicast_link_local() {
                 0x20
+            } else if a.segments()[0] & 0xffc0 == 0xfec0 {
+                0x40
             } else {
                 0
             };

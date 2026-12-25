@@ -26,11 +26,16 @@ const BLACKHOLE: u8 = 6;
 const UNREACHABLE: u8 = 7;
 const PROHIBIT: u8 = 8;
 const THROW: u8 = 9;
+const ANYCAST: u8 = 4;
+/// RTPROT_RA.
+const PROTO_RA: u8 = 9;
 
 /// The most routes per namespace: a dump must fit a netlink socket's queue.
 const MAX_ROUTES: usize = 1024;
 /// The most tables: empty ones go to make room.
 const MAX_TABLES: usize = 256;
+/// The most of them from router advertisements.
+const MAX_RA: usize = 64;
 
 #[derive(Clone, PartialEq)]
 pub struct Entry {
@@ -47,6 +52,14 @@ pub struct Entry {
     pub onlink: bool,
     /// RTF_REJECT: takes no packets. By its type, or because it leads to lo.
     pub refuse: bool,
+    /// By a router advertisement (RTF_ADDRCONF).
+    pub ra: bool,
+    /// When it goes, in ms since boot.
+    pub expires: Option<u64>,
+    /// RTA_PREF.
+    pub pref: u8,
+    /// RTAX_HOPLIMIT, if not 0.
+    pub hop_limit: u8,
 }
 
 fn bits(plen: u8) -> u128 {
@@ -81,6 +94,10 @@ impl Entry {
             src: None,
             onlink: false,
             refuse: false,
+            ra: false,
+            expires: None,
+            pref: 0,
+            hop_limit: 0,
         }
     }
 
@@ -90,7 +107,8 @@ impl Entry {
 
     /// Whether `o` is a hop of the same multipath route.
     fn sibling(&self, o: &Entry) -> bool {
-        self.gw.is_some() && o.gw.is_some() && (self.place(), self.metric) == (o.place(), o.metric)
+        let hop = |e: &Entry| e.gw.is_some() && !e.ra;
+        hop(self) && hop(o) && (self.place(), self.metric) == (o.place(), o.metric)
     }
 
     /// Its RTF_* flags.
@@ -99,6 +117,11 @@ impl Entry {
         const GATEWAY: u32 = 2;
         const REJECT: u32 = 0x200;
         const NONEXTHOP: u32 = 0x20_0000;
+        const DEFAULT: u32 = 0x1_0000;
+        const ADDRCONF: u32 = 0x4_0000;
+        const PREFIX_RT: u32 = 0x8_0000;
+        const RTF_ANYCAST: u32 = 0x10_0000;
+        const EXPIRES: u32 = 0x40_0000;
         const RTF_LOCAL: u32 = 0x8000_0000;
         if self.refuse {
             return REJECT | NONEXTHOP;
@@ -106,6 +129,20 @@ impl Entry {
         let mut f = UP | (self.onlink as u32) << 2;
         if self.gw.is_some() {
             f |= GATEWAY;
+        }
+        if self.ra {
+            f |= ADDRCONF
+                | if self.gw.is_some() {
+                    DEFAULT
+                } else {
+                    PREFIX_RT
+                };
+        }
+        if self.expires.is_some() {
+            f |= EXPIRES;
+        }
+        if self.ty == ANYCAST {
+            f |= RTF_ANYCAST | NONEXTHOP;
         }
         if self.ty == LOCAL {
             f |= RTF_LOCAL;
@@ -134,6 +171,9 @@ impl Entry {
             oif: self.oif,
             metric: self.metric,
             hops,
+            expires: self.expires,
+            pref: self.pref,
+            hop_limit: self.hop_limit,
         }
     }
 }
@@ -243,9 +283,26 @@ impl Fib6 {
     /// The best route to `dst` through `oif` (0: any) in `table`.
     fn best(&self, table: u32, dst: Ipv6Addr, oif: u32) -> Option<&Entry> {
         // Longer prefixes come before those that contain them.
-        (self.list.iter())
-            .filter(|e| e.table == table && e.dst.contains_addr(&dst))
-            .find(|e| oif == 0 || e.oif == oif)
+        let fits = |e: &&Entry| {
+            e.table == table && e.dst.contains_addr(&dst) && (oif == 0 || e.oif == oif)
+        };
+        let e = self.list.iter().find(fits)?;
+        Some(self.preferred(e, fits))
+    }
+
+    /// Of the routes like `e` that `fits` finds, the first of the highest
+    /// router preference (rt6_score_route).
+    fn preferred<'a>(&'a self, e: &'a Entry, fits: impl Fn(&&'a Entry) -> bool) -> &'a Entry {
+        // RTA_PREF: 0 is medium, 1 high, 3 low.
+        let rank = |e: &Entry| match e.pref {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        let alike = |o: &&Entry| (o.dst, o.table, o.metric) == (e.dst, e.table, e.metric);
+        let all = self.list[self.span(e.place())].iter();
+        let all = all.filter(alike).filter(fits);
+        all.fold(e, |a, b| if rank(b) > rank(a) { b } else { a })
     }
 
     /// The route a packet to `dst` takes, or why none (ip6_rt_type_to_error).
@@ -298,6 +355,13 @@ impl Fib6 {
                     other = other.or(Some(i));
                 }
             } else if (o.oif, o.gw) == (new.oif, new.gw) {
+                // The one there lasts as long as either, and is no longer
+                // the advertisements' if it was added otherwise.
+                let o = &mut self.list[i];
+                if o.expires.is_some() {
+                    o.expires = new.expires;
+                    o.ra &= new.ra || new.expires.is_some();
+                }
                 return Err(EEXIST);
             }
         }
@@ -382,11 +446,12 @@ impl Fib6 {
                 if table != MAIN {
                     near.push(e.dst);
                 }
+                let e = self.preferred(e, |_| true);
                 out.push(smoltcp::iface::Route {
                     cidr: IpCidr::Ipv6(e.dst),
                     via_router: e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
                     direct: e.gw.is_none(),
-                    discard: e.refuse || e.ty == LOCAL,
+                    discard: e.refuse || matches!(e.ty, LOCAL | ANYCAST),
                     source: e.src.map(IpAddress::Ipv6),
                     preferred_until: None,
                     expires_at: None,
@@ -402,6 +467,15 @@ fn v6s(l: &Link) -> impl Iterator<Item = (Ipv6Addr, &Addr)> {
         IpAddress::Ipv6(ip) => Some((ip, a)),
         _ => None,
     })
+}
+
+/// When the last address that `l` made from advertised prefix `dst` ends;
+/// None if there is none.
+fn auto_end(l: &Link, dst: &Ipv6Cidr) -> Option<u64> {
+    v6s(l)
+        .filter(|(ip, a)| a.auto && network(*ip, a.prefix_len()) == *dst)
+        .map(|(_, a)| a.life.end())
+        .max()
 }
 
 fn is_lo(l: &Link) -> bool {
@@ -440,6 +514,7 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
             let shared = |o: &Entry| (o.table, o.dst, o.oif) == (e.table, e.dst, e.oif);
             if !(ip.is_loopback() && is_lo(l))
                 && a.given & NOPREFIXROUTE == 0
+                && !a.auto
                 && !v.iter().any(shared)
             {
                 v.push(e);
@@ -453,6 +528,17 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
                 metric: 0,
                 ..own(ip, 128)
             });
+            // addrconf_join_anycast: a router's address for the subnet.
+            let subnet = Entry {
+                table: LOCAL_TABLE,
+                ty: ANYCAST,
+                metric: 0,
+                ..own(network(ip, a.prefix_len()).address(), 128)
+            };
+            let router = l.forwarding && !is_lo(l) && a.prefix_len() < 127;
+            if router && !subnet.dst.address().is_unspecified() && !v.contains(&subnet) {
+                v.push(subnet);
+            }
         }
     }
     v
@@ -636,6 +722,22 @@ impl NetNs {
     }
 
     /// Whether a route is there, as one of its own.
+    /// Whether subnet route `r` of an address needn't be told of: when it is
+    /// added, as there is one already; when removed, as it stays for an
+    /// advertised address of `l`.
+    pub(super) fn quiet6(&self, l: &Link, r: &Route, new: bool) -> bool {
+        let Some(IpCidr::Ipv6(dst)) = r.dst.filter(|_| r.ty == UNICAST) else {
+            return false;
+        };
+        if !new {
+            return auto_end(l, &dst).is_some();
+        }
+        let fib = self.fib6.lock();
+        let key = (r.table, dst, r.metric, r.oif);
+        let same = |e: &Entry| e.gw.is_none() && (e.table, e.dst, e.metric, e.oif) == key;
+        fib.list.iter().any(same)
+    }
+
     pub(super) fn has_route6(&self, r: &Route) -> bool {
         let fib = self.fib6.lock();
         fib.list.iter().any(|e| e.route(Vec::new()) == *r)
@@ -651,6 +753,124 @@ impl NetNs {
         fib.own.retain(|e| e.oif != oif);
         fib.gone += v.len();
         v
+    }
+
+    /// Router `gw` on `oif` is a default one for `life` seconds (0: no more).
+    pub(super) fn ra_default(
+        &self,
+        oif: u32,
+        gw: Ipv6Addr,
+        life: u32,
+        metric: u32,
+        pref: u8,
+        hop_limit: u8,
+    ) {
+        let new = Entry {
+            metric,
+            proto: PROTO_RA,
+            gw: Some(gw),
+            oif,
+            ra: true,
+            expires: Some(super::addr::now_ms() + life as u64 * 1000),
+            pref,
+            hop_limit,
+            ..Entry::new(Ipv6Addr::UNSPECIFIED, 0)
+        };
+        self.ra_route(new, life != 0);
+    }
+
+    /// `ip`/`plen` is on link `oif` for `valid` seconds (u32::MAX: for ever).
+    pub(super) fn ra_prefix(&self, oif: u32, ip: Ipv6Addr, plen: u8, valid: u32) {
+        let until = super::addr::now_ms() + valid as u64 * 1000;
+        let new = Entry {
+            metric: OWN_METRIC,
+            proto: PROTO_KERNEL,
+            oif,
+            ra: true,
+            expires: (valid != u32::MAX).then_some(until),
+            ..Entry::new(ip, plen)
+        };
+        self.ra_route(new, valid != 0);
+    }
+
+    /// Bring the route an advertisement gave in line with `new`; remove it
+    /// unless it is to `stay`.
+    fn ra_route(&self, new: Entry, stay: bool) {
+        let mut fib = self.fib6.lock();
+        let same = |o: &Entry| {
+            o.ra && (o.table, o.dst, o.oif, o.gw) == (new.table, new.dst, new.oif, new.gw)
+        };
+        if let Some(i) = fib.list.iter().position(same) {
+            if stay && fib.list[i].metric == new.metric {
+                fib.list[i] = new;
+                return;
+            }
+            let old = fib.list.remove(i);
+            fib.gone += 1;
+            self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+        }
+        let how = How {
+            create: true,
+            excl: false,
+            replace: false,
+            append: false,
+        };
+        let r = new.route(Vec::new());
+        let room = fib.list.iter().filter(|e| e.ra).count() < MAX_RA;
+        if stay
+            && room
+            && let Ok((_, flags)) = fib.insert(new, how, false)
+        {
+            self.note_route(true, flags, &r, Cause::default());
+        }
+    }
+
+    /// Remove the routes that `gone` finds.
+    fn drop_routes6(&self, gone: impl Fn(&Entry) -> bool) {
+        let mut fib = self.fib6.lock();
+        let mut i = 0;
+        while i < fib.list.len() {
+            if gone(&fib.list[i]) {
+                let old = fib.list.remove(i);
+                fib.gone += 1;
+                self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Remove the routes whose time is over.
+    pub(super) fn expire_routes6(&self, now: u64) {
+        self.drop_routes6(|e| e.expires.is_some_and(|t| t <= now));
+    }
+
+    /// `oif` is a router now: it follows no others (rt6_purge_dflt_routers).
+    pub(super) fn drop_ra_defaults(&self, oif: u32) {
+        self.drop_routes6(|e| e.ra && e.gw.is_some() && e.oif == oif);
+    }
+
+    /// When the first route goes, in ms since boot.
+    pub(super) fn routes6_end(&self) -> u64 {
+        let fib = self.fib6.lock();
+        let ends = fib.list.iter().filter_map(|e| e.expires);
+        ends.min().unwrap_or(u64::MAX)
+    }
+
+    /// For tests: the seconds left of the advertised default and prefix
+    /// route on `oif` (u32::MAX: no end).
+    pub(super) fn ra_lives(&self, oif: u32) -> (Option<u32>, Option<u32>) {
+        let fib = self.fib6.lock();
+        let now = super::addr::now_ms();
+        let left = |router: bool| {
+            let mut own = fib.list.iter().filter(|e| e.ra && e.oif == oif);
+            let e = own.find(|e| e.gw.is_some() == router)?;
+            Some(
+                e.expires
+                    .map_or(u32::MAX, |t| (t.saturating_sub(now)).div_ceil(1000) as u32),
+            )
+        };
+        (left(true), left(false))
     }
 
     /// Whether a socket on `dev` (0: any) may bind to `ip`.
@@ -673,6 +893,17 @@ impl NetNs {
         let old = core::mem::take(&mut fib.own);
         let n = fib.list.len();
         for o in old.iter().filter(|o| !own.contains(o)) {
+            // As long as an advertised address needs it
+            // (check_cleanup_prefix_route).
+            let l = links.iter().find(|l| l.index == o.oif && l.up && l.ipv6);
+            if let Some(t) = l.and_then(|l| auto_end(l, &o.dst))
+                && o.ty == UNICAST
+            {
+                for e in fib.list.iter_mut().filter(|e| *e == o) {
+                    e.expires = (t != u64::MAX).then_some(t);
+                }
+                continue;
+            }
             fib.list.retain(|e| e != o);
         }
         fib.gone += n - fib.list.len();

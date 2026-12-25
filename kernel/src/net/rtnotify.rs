@@ -140,7 +140,9 @@ impl NetNs {
         let v6 = a.v4().is_none();
         let subnet = |r: &&Route| v6 && r.ty == fib::UNICAST;
         for r in new.iter().filter(subnet) {
-            self.note_auto(true, r);
+            if !self.quiet6(l, r, true) {
+                self.note_auto(true, r);
+            }
         }
         self.note_addr(l, a, netlink::RTM_NEWADDR, by);
         let named = !a.broadcast.is_unspecified();
@@ -163,7 +165,8 @@ impl NetNs {
             gone.sort_by_key(|r| r.ty == fib::UNICAST);
         }
         // Unless it was deleted by hand.
-        for r in gone.iter().filter(|r| r.family == 2 || self.has_route6(r)) {
+        let told = |r: &&Route| r.family == 2 || self.has_route6(r) && !self.quiet6(l, r, false);
+        for r in gone.iter().filter(told) {
             self.note_auto(false, r);
         }
     }
@@ -191,6 +194,7 @@ impl NetNs {
     /// `l` went down, or has no IPv6 any more. Its IPv6 routes and addresses go
     /// (addrconf_ifdown). Nothing is said of the IPv4 routes, as on Linux.
     pub(super) fn note_down(&self, l: &mut Link) {
+        l.solicit = None;
         for r in &self.take_routes6(l.index) {
             self.note_auto(false, r);
         }

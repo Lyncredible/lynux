@@ -17,6 +17,7 @@ pub mod netlink;
 pub mod optnames;
 pub mod packet;
 pub mod procnet;
+pub mod ra;
 pub mod rtnotify;
 pub mod scope;
 
@@ -180,6 +181,10 @@ pub struct Link {
     pub mtu: u32,
     /// Not disabled (conf/DEV/disable_ipv6).
     pub ipv6: bool,
+    /// An IPv6 router (conf/DEV/forwarding).
+    pub forwarding: bool,
+    /// Router solicitations to be sent.
+    pub solicit: Option<ra::Solicit>,
     pub addrs: Vec<addr::Addr>,
 }
 
@@ -239,6 +244,8 @@ fn lo_link(up: bool) -> Link {
         mac: [0; 6],
         mtu: 65536,
         ipv6: true,
+        forwarding: false,
+        solicit: None,
         addrs: if up { lo_addrs() } else { Vec::new() },
     }
 }
@@ -750,6 +757,8 @@ pub fn init() {
         mac: dev.mac,
         mtu: 1500,
         ipv6: true,
+        forwarding: false,
+        solicit: None,
         addrs: alloc::vec![eth],
     };
     let n = NetNs::new(
@@ -1105,7 +1114,7 @@ pub fn tick() {
         let mut claims = false;
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
-            claims = !s.dev.tx.claims.is_empty();
+            claims = !s.dev.tx.claims.is_empty() || !s.dev.tx.adverts.is_empty();
         }
         if claims || n.addrs_due() {
             due.push(n.clone());

@@ -61,9 +61,15 @@ type x command):
   (`net/addrconf.rs`), with conf's `disable_ipv6`, `accept_dad`,
   `dad_transmits` and `addr_gen_mode`. Test `addrconf` matches Linux,
   in-kernel test `dad`.
-- [ ] No router solicitations, router advertisements, IFA_F_MCAUTOJOIN,
-  optimistic, stable-privacy or temporary addresses; an address that fails
-  the check doesn't disable IPv6 (`accept_dad` 2).
+- [x] Router solicitations and advertisements (`net/ra.rs`): default routes,
+  prefixes and their addresses, expiry, a router's subnet anycast addresses.
+  Test `radv` matches Linux, in-kernel test `dad` has crafted ones.
+  At most 64 routes come from them.
+- [ ] No IFA_F_MCAUTOJOIN, optimistic, stable-privacy or temporary addresses;
+  an address that fails the check doesn't disable IPv6 (`accept_dad` 2).
+  Advertisements: route information and RDNSS are ignored, the hop limit and
+  MTU are shown but not used, a dead router isn't avoided; `anycast6` is
+  empty and anycast addresses take no packets.
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.

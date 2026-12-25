@@ -223,7 +223,7 @@ fn store(path: &str, new: String) -> KResult<()> {
     let key = path
         .strip_prefix("ipv6/conf/")
         .and_then(|p| p.split_once('/'));
-    if let Some((dev, key @ ("disable_ipv6" | "addr_gen_mode"))) = key {
+    if let Some((dev, key @ ("disable_ipv6" | "addr_gen_mode" | "forwarding"))) = key {
         let fresh = m.get(path).map_or("0", |v| v.as_str()) != new;
         if dev == "all" {
             for d in &dirs {

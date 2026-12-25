@@ -78,6 +78,8 @@ const RT_TABLE_LOCAL: u32 = 255;
 const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_CACHEINFO: u16 = 12;
+const RTAX_HOPLIMIT: u16 = 10;
+const RTA_METRICS: u16 = 8;
 const RTA_PREF: u16 = 20;
 const RTNH_F_ONLINK: u32 = 4;
 const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
@@ -989,6 +991,10 @@ pub(crate) struct Route {
     pub(crate) metric: u32,
     /// IPv6: the ways of a multipath route.
     pub(crate) hops: Vec<fib6::Hop>,
+    /// IPv6: when it goes, in ms since boot; RTA_PREF; RTAX_HOPLIMIT or 0.
+    pub(crate) expires: Option<u64>,
+    pub(crate) pref: u8,
+    pub(crate) hop_limit: u8,
 }
 
 /// An entry of the IPv4 table as a `Route`.
@@ -1006,6 +1012,9 @@ pub(super) fn fib_route(e: &fib::Entry) -> Route {
         oif: e.oif,
         metric: e.metric,
         hops: Vec::new(),
+        expires: None,
+        pref: 0,
+        hop_limit: 0,
     }
 }
 
@@ -1027,6 +1036,9 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
         oif,
         metric: 0,
         hops: Vec::new(),
+        expires: None,
+        pref: 0,
+        hop_limit: 0,
     };
     let mut v4 = Vec::new();
     for l in links.iter().filter(|l| l.up) {
@@ -1114,6 +1126,9 @@ pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Rout
         oif: 0,
         metric: 0,
         hops: Vec::new(),
+        expires: None,
+        pref: 0,
+        hop_limit: 0,
     };
     let h = ns.route(a, oif)?;
     r.ty = h.ty;
@@ -1135,6 +1150,11 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
     if let Some(s) = r.src {
         attr(b, RTA_PREFSRC, &ip_bytes(&s));
     }
+    if r.hop_limit != 0 {
+        let mut v = Vec::new();
+        attr(&mut v, RTAX_HOPLIMIT, &(r.hop_limit as u32).to_le_bytes());
+        attr(b, RTA_METRICS, &v);
+    }
     attr(b, RTA_PRIORITY, &r.metric.to_le_bytes());
     if r.hops.is_empty() {
         if let Some(g) = r.gw {
@@ -1153,9 +1173,14 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
         attr(b, RTA_MULTIPATH, &v);
     }
     // Struct rta_cacheinfo: no use counted, no error.
-    attr(b, RTA_CACHEINFO, &[0; 32]);
-    // Medium.
-    attr(b, RTA_PREF, &[0]);
+    let mut info = [0; 32];
+    if let Some(t) = r.expires {
+        // In USER_HZ.
+        let left = t.saturating_sub(super::addr::now_ms()) / 10;
+        info[8..12].copy_from_slice(&(left.min(i32::MAX as u64) as i32).to_le_bytes());
+    }
+    attr(b, RTA_CACHEINFO, &info);
+    attr(b, RTA_PREF, &[r.pref]);
 }
 
 /// Add or delete an IPv6 route (rtm_to_fib6_config).

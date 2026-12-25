@@ -1,7 +1,7 @@
 //! IPv6 addresses an interface gives itself, and the check that no other
 //! host has an address (net/ipv6/addrconf.c): link-local addresses,
-//! duplicate address detection, and the conf settings for them. Not done:
-//! router solicitations and what routers advertise.
+//! duplicate address detection, and the conf settings for them. What routers
+//! advertise is in `ra`.
 
 use super::addr::{self, Addr, NODAD};
 use super::rtnotify::{self, Cause};
@@ -81,32 +81,41 @@ pub fn claimed(f: &[u8]) -> Option<(Ipv6Addr, Option<Nonce>)> {
         return None;
     }
     let target = <[u8; 16]>::try_from(&body[8..24]).unwrap();
-    let (mut opts, mut nonce) = (&body[24..], None);
-    while !opts.is_empty() {
-        let n = 8 * *opts.get(1)? as usize;
-        let o = opts.get(..n).filter(|o| !o.is_empty())?;
+    let mut nonce = None;
+    for o in options(&body[24..])? {
         match o[0] {
             OPT_LLADDR if asks => return None,
-            OPT_NONCE if asks && n == 8 => nonce = o[2..].try_into().ok(),
+            OPT_NONCE if asks && o.len() == 8 => nonce = o[2..].try_into().ok(),
             _ => {}
         }
-        opts = &opts[n..];
     }
     (!asks || ip[24..40] == group_of(target)).then(|| (target.into(), nonce))
 }
 
+/// The options of a neighbour discovery message; None if they are cut short
+/// (ndisc_parse_options).
+pub fn options(mut b: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut v = Vec::new();
+    while !b.is_empty() {
+        let n = 8 * *b.get(1)? as usize;
+        v.push(b.get(..n).filter(|o| !o.is_empty())?);
+        b = &b[n..];
+    }
+    Some(v)
+}
+
 /// The interface identifier made from a MAC address (addrconf_ifid_eui48).
-fn eui64(m: [u8; 6]) -> u64 {
+pub fn eui64(m: [u8; 6]) -> u64 {
     u64::from_be_bytes([m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]])
 }
 
 impl NetNs {
-    fn conf6(&self, dev: &str, key: &str, def: i64) -> i64 {
+    pub(super) fn conf6(&self, dev: &str, key: &str, def: i64) -> i64 {
         self.sysctl_ints(&alloc::format!("ipv6/conf/{dev}/{key}"), [def])[0]
     }
 
     /// The first step of the check for an address of `l`, which is up.
-    fn first(&self, l: &Link) -> Dad {
+    pub(super) fn first(&self, l: &Link) -> Dad {
         let on =
             self.conf6("all", "accept_dad", 0) >= 1 || self.conf6(l.name, "accept_dad", 1) >= 1;
         if !on {
@@ -196,6 +205,9 @@ impl NetNs {
                     l.addrs[i].dad = Dad::Done;
                     self.note_changed(l, &l.addrs[i], Cause::default());
                     self.note_routes(l, was);
+                    if ip.is_unicast_link_local() {
+                        self.start_solicit(l);
+                    }
                 }
                 Dad::Ask { at, left, nonce } if at <= now => {
                     let f = question(l.mac, ip, nonce);
@@ -222,7 +234,7 @@ impl NetNs {
             if !matches!(l.addrs[i].dad, Dad::Ask { .. }) {
                 continue;
             }
-            if l.addrs[i].life.valid == addr::FOREVER {
+            if l.addrs[i].life.valid == addr::FOREVER && !l.addrs[i].auto {
                 l.addrs[i].dad = Dad::Failed;
                 self.note_changed(l, &l.addrs[i], Cause::default());
                 crate::kprintln!("IPv6: {}: IPv6 duplicate address {} detected!", l.name, ip);
@@ -232,12 +244,21 @@ impl NetNs {
         }
     }
 
-    /// conf/DEV/disable_ipv6 or addr_gen_mode was written; `fresh`: the
-    /// latter has a new value.
+    /// conf/DEV/disable_ipv6, forwarding or addr_gen_mode was written;
+    /// `fresh`: the last has a new value.
     pub fn conf6_changed(&self, fresh: bool) {
         {
             let mut links = self.links.lock();
             for l in links.iter_mut() {
+                let router = self.conf6(l.name, "forwarding", 0) != 0;
+                if router != l.forwarding {
+                    let was = rtnotify::routes_of(l);
+                    l.forwarding = router;
+                    self.note_routes(l, was);
+                    if router && self.conf6(l.name, "accept_ra", 1) != 2 {
+                        self.drop_ra_defaults(l.index);
+                    }
+                }
                 let on = self.conf6(l.name, "disable_ipv6", 0) == 0;
                 if on != l.ipv6 {
                     if l.ipv6 {
@@ -256,7 +277,7 @@ impl NetNs {
     }
 }
 
-trait LinkLocal {
+pub trait LinkLocal {
     fn is_link_local6(&self) -> bool;
 }
 
@@ -371,4 +392,5 @@ pub fn ktest() {
         assert_eq!(state(None) == Dad::Failed, fails);
         assert!(knows(), "the neighbour cache was flushed");
     }
+    super::ra::ktest(&ns);
 }
