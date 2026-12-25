@@ -150,6 +150,8 @@ pub struct TxQueue {
     rsts: Vec<(IpAddress, u16, u16)>,
     /// IPv6 addresses other hosts say they have, since last taken.
     pub claims: Vec<core::net::Ipv6Addr>,
+    /// Router advertisements, since last taken.
+    pub adverts: Vec<Vec<u8>>,
     /// The addresses being checked for duplicates, whose claims count.
     pub checking: Vec<(core::net::Ipv6Addr, super::addrconf::Nonce)>,
     q: Option<Queue>,
@@ -201,7 +203,7 @@ impl TxQueue {
         }
         if let Some((ip, nonce)) = super::addrconf::claimed(f)
             && let Some((_, ours)) = self.checking.iter().find(|c| c.0 == ip)
-            && nonce != Some(*ours)
+            && (*ours == [0; 6] || nonce != Some(*ours))
             && !self.claims.contains(&ip)
         {
             self.claims.push(ip);
@@ -409,6 +411,7 @@ impl VirtioNet {
                 rsts: Vec::new(),
                 claims: Vec::new(),
                 checking: Vec::new(),
+                adverts: Vec::new(),
                 q: None,
                 free: Vec::new(),
                 mac,
@@ -472,6 +475,7 @@ impl VirtioNet {
                     rsts: Vec::new(),
                     claims: Vec::new(),
                     checking: Vec::new(),
+                    adverts: Vec::new(),
                     q: Some(tq),
                     free,
                     mac,
@@ -956,6 +960,9 @@ impl phy::Device for VirtioNet {
                 self.tx.stats.link[1].rx(data.len());
                 super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
                 self.tx.note_claim(&data);
+                if super::ra::is_advert(&data) && self.tx.adverts.len() < super::ra::MAX {
+                    self.tx.adverts.push(data.clone());
+                }
                 if is_ip4(&data) {
                     super::bump(&self.tx.stats.ip_in);
                 }

@@ -11,6 +11,7 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::{IpAddress, IpCidr};
 
 pub const SCOPE_UNIVERSE: u8 = 0;
+pub const SCOPE_SITE: u8 = 200;
 pub const SCOPE_LINK: u8 = 253;
 pub const SCOPE_HOST: u8 = 254;
 
@@ -92,6 +93,8 @@ pub struct Addr {
     pub proto: u8,
     /// IPv6: whether other hosts were asked for it.
     pub dad: Dad,
+    /// IPv6: made from an advertised prefix, whose route isn't its own.
+    pub auto: bool,
 }
 
 impl core::ops::Deref for Addr {
@@ -111,6 +114,7 @@ impl Addr {
             IpAddress::Ipv4(a) if a.is_loopback() => SCOPE_HOST,
             IpAddress::Ipv6(a) if a.is_loopback() => SCOPE_HOST,
             IpAddress::Ipv6(a) if a.is_unicast_link_local() => SCOPE_LINK,
+            IpAddress::Ipv6(a) if a.segments()[0] & 0xffc0 == 0xfec0 => SCOPE_SITE,
             _ => SCOPE_UNIVERSE,
         };
         let life = Life::new(FOREVER, FOREVER);
@@ -128,6 +132,7 @@ impl Addr {
             metric: 0,
             proto: 0,
             dad: Dad::Done,
+            auto: false,
         }
     }
 
@@ -361,20 +366,34 @@ impl NetNs {
     /// new ones (timer interrupt).
     pub(super) fn expire_addrs(&self) {
         {
-            let mut claims = self.with(|s| core::mem::take(&mut s.dev.tx.claims));
+            let (mut claims, mut adverts) = self.with(|s| {
+                let t = &mut s.dev.tx;
+                (
+                    core::mem::take(&mut t.claims),
+                    core::mem::take(&mut t.adverts),
+                )
+            });
             let Some(mut links) = self.links.try_lock() else {
-                self.with(|s| s.dev.tx.claims.append(&mut claims));
+                self.with(|s| {
+                    s.dev.tx.claims.append(&mut claims);
+                    s.dev.tx.adverts.append(&mut adverts);
+                });
                 return;
             };
             let now = now_ms();
+            self.expire_routes6(now);
             for l in links.iter_mut() {
                 while let Some(i) = l.addrs.iter().position(|a| a.life.end() <= now) {
                     self.take_addr(l, i, Cause::default());
                 }
                 if l.flags & IFF_BROADCAST != 0 {
                     self.fail_dad(l, &claims);
+                    for f in &adverts {
+                        self.take_advert(l, f);
+                    }
                 }
                 self.step_dad(l);
+                self.step_solicit(l);
             }
         }
         self.sync_addrs();
@@ -422,7 +441,12 @@ impl NetNs {
     /// When the next address ends.
     pub(super) fn note_ends(&self, links: &[Link]) {
         let ends = links.iter().flat_map(|l| &l.addrs).map(|a| a.due());
-        let first = ends.min().unwrap_or(u64::MAX);
+        let asks = links
+            .iter()
+            .filter_map(|l| l.solicit.as_ref())
+            .map(|s| s.at);
+        let first = ends.chain(asks).min().unwrap_or(u64::MAX);
+        let first = first.min(self.routes6_end());
         (self.addrs_end).store(first, core::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -191,6 +191,7 @@ impl NetNs {
     /// `l` went down, or has no IPv6 any more. Its IPv6 routes and addresses go
     /// (addrconf_ifdown). Nothing is said of the IPv4 routes, as on Linux.
     pub(super) fn note_down(&self, l: &mut Link) {
+        l.solicit = None;
         for r in &self.take_routes6(l.index) {
             self.note_auto(false, r);
         }

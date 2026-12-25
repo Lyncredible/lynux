@@ -26,6 +26,9 @@ const BLACKHOLE: u8 = 6;
 const UNREACHABLE: u8 = 7;
 const PROHIBIT: u8 = 8;
 const THROW: u8 = 9;
+const ANYCAST: u8 = 4;
+/// RTPROT_RA.
+const PROTO_RA: u8 = 9;
 
 /// The most routes per namespace: a dump must fit a netlink socket's queue.
 const MAX_ROUTES: usize = 1024;
@@ -47,6 +50,14 @@ pub struct Entry {
     pub onlink: bool,
     /// RTF_REJECT: takes no packets. By its type, or because it leads to lo.
     pub refuse: bool,
+    /// By a router advertisement (RTF_ADDRCONF).
+    pub ra: bool,
+    /// When it goes, in ms since boot.
+    pub expires: Option<u64>,
+    /// RTA_PREF.
+    pub pref: u8,
+    /// RTAX_HOPLIMIT, if not 0.
+    pub hop_limit: u8,
 }
 
 fn bits(plen: u8) -> u128 {
@@ -81,6 +92,10 @@ impl Entry {
             src: None,
             onlink: false,
             refuse: false,
+            ra: false,
+            expires: None,
+            pref: 0,
+            hop_limit: 0,
         }
     }
 
@@ -99,6 +114,11 @@ impl Entry {
         const GATEWAY: u32 = 2;
         const REJECT: u32 = 0x200;
         const NONEXTHOP: u32 = 0x20_0000;
+        const DEFAULT: u32 = 0x1_0000;
+        const ADDRCONF: u32 = 0x4_0000;
+        const PREFIX_RT: u32 = 0x8_0000;
+        const RTF_ANYCAST: u32 = 0x10_0000;
+        const EXPIRES: u32 = 0x40_0000;
         const RTF_LOCAL: u32 = 0x8000_0000;
         if self.refuse {
             return REJECT | NONEXTHOP;
@@ -106,6 +126,20 @@ impl Entry {
         let mut f = UP | (self.onlink as u32) << 2;
         if self.gw.is_some() {
             f |= GATEWAY;
+        }
+        if self.ra {
+            f |= ADDRCONF
+                | if self.gw.is_some() {
+                    DEFAULT
+                } else {
+                    PREFIX_RT
+                };
+        }
+        if self.expires.is_some() {
+            f |= EXPIRES;
+        }
+        if self.ty == ANYCAST {
+            f |= RTF_ANYCAST | NONEXTHOP;
         }
         if self.ty == LOCAL {
             f |= RTF_LOCAL;
@@ -134,6 +168,9 @@ impl Entry {
             oif: self.oif,
             metric: self.metric,
             hops,
+            expires: self.expires,
+            pref: self.pref,
+            hop_limit: self.hop_limit,
         }
     }
 }
@@ -386,7 +423,7 @@ impl Fib6 {
                     cidr: IpCidr::Ipv6(e.dst),
                     via_router: e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
                     direct: e.gw.is_none(),
-                    discard: e.refuse || e.ty == LOCAL,
+                    discard: e.refuse || matches!(e.ty, LOCAL | ANYCAST),
                     source: e.src.map(IpAddress::Ipv6),
                     preferred_until: None,
                     expires_at: None,
@@ -440,6 +477,7 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
             let shared = |o: &Entry| (o.table, o.dst, o.oif) == (e.table, e.dst, e.oif);
             if !(ip.is_loopback() && is_lo(l))
                 && a.given & NOPREFIXROUTE == 0
+                && !a.auto
                 && !v.iter().any(shared)
             {
                 v.push(e);
@@ -453,6 +491,17 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
                 metric: 0,
                 ..own(ip, 128)
             });
+            // addrconf_join_anycast: a router's address for the subnet.
+            let subnet = Entry {
+                table: LOCAL_TABLE,
+                ty: ANYCAST,
+                metric: 0,
+                ..own(network(ip, a.prefix_len()).address(), 128)
+            };
+            let router = l.forwarding && !is_lo(l) && a.prefix_len() < 127;
+            if router && !subnet.dst.address().is_unspecified() && !v.contains(&subnet) {
+                v.push(subnet);
+            }
         }
     }
     v
@@ -651,6 +700,123 @@ impl NetNs {
         fib.own.retain(|e| e.oif != oif);
         fib.gone += v.len();
         v
+    }
+
+    /// Router `gw` on `oif` is a default one for `life` seconds (0: no more).
+    pub(super) fn ra_default(
+        &self,
+        oif: u32,
+        gw: Ipv6Addr,
+        life: u32,
+        metric: u32,
+        pref: u8,
+        hop_limit: u8,
+    ) {
+        let new = Entry {
+            metric,
+            proto: PROTO_RA,
+            gw: Some(gw),
+            oif,
+            ra: true,
+            expires: Some(super::addr::now_ms() + life as u64 * 1000),
+            pref,
+            hop_limit,
+            ..Entry::new(Ipv6Addr::UNSPECIFIED, 0)
+        };
+        self.ra_route(new, life != 0, |o, n| {
+            (o.metric, o.pref) == (n.metric, n.pref)
+        });
+    }
+
+    /// `ip`/`plen` is on link `oif` for `valid` seconds (u32::MAX: for ever).
+    pub(super) fn ra_prefix(&self, oif: u32, ip: Ipv6Addr, plen: u8, valid: u32) {
+        let until = super::addr::now_ms() + valid as u64 * 1000;
+        let new = Entry {
+            metric: OWN_METRIC,
+            proto: PROTO_KERNEL,
+            oif,
+            ra: true,
+            expires: (valid != u32::MAX).then_some(until),
+            ..Entry::new(ip, plen)
+        };
+        self.ra_route(new, valid != 0, |_, _| true);
+    }
+
+    /// Bring the route an advertisement gave in line with `new`: only its
+    /// time if they are `alike`; remove it unless it is to `stay`.
+    fn ra_route(&self, new: Entry, stay: bool, alike: fn(&Entry, &Entry) -> bool) {
+        let mut fib = self.fib6.lock();
+        let same = |o: &Entry| {
+            o.ra && (o.table, o.dst, o.oif, o.gw) == (new.table, new.dst, new.oif, new.gw)
+        };
+        if let Some(i) = fib.list.iter().position(same) {
+            if stay && alike(&fib.list[i], &new) {
+                let o = &mut fib.list[i];
+                (o.expires, o.hop_limit) = (new.expires, new.hop_limit);
+                return;
+            }
+            let old = fib.list.remove(i);
+            fib.gone += 1;
+            self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+        }
+        let how = How {
+            create: true,
+            excl: false,
+            replace: false,
+            append: false,
+        };
+        let r = new.route(Vec::new());
+        if stay && let Ok((_, flags)) = fib.insert(new, how, false) {
+            self.note_route(true, flags, &r, Cause::default());
+        }
+    }
+
+    /// Remove the routes that `gone` finds.
+    fn drop_routes6(&self, gone: impl Fn(&Entry) -> bool) {
+        let mut fib = self.fib6.lock();
+        let mut i = 0;
+        while i < fib.list.len() {
+            if gone(&fib.list[i]) {
+                let old = fib.list.remove(i);
+                fib.gone += 1;
+                self.note_route(false, 0, &old.route(Vec::new()), Cause::default());
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Remove the routes whose time is over.
+    pub(super) fn expire_routes6(&self, now: u64) {
+        self.drop_routes6(|e| e.expires.is_some_and(|t| t <= now));
+    }
+
+    /// `oif` is a router now: it follows no others (rt6_purge_dflt_routers).
+    pub(super) fn drop_ra_defaults(&self, oif: u32) {
+        self.drop_routes6(|e| e.ra && e.gw.is_some() && e.oif == oif);
+    }
+
+    /// When the first route goes, in ms since boot.
+    pub(super) fn routes6_end(&self) -> u64 {
+        let fib = self.fib6.lock();
+        let ends = fib.list.iter().filter_map(|e| e.expires);
+        ends.min().unwrap_or(u64::MAX)
+    }
+
+    /// For tests: the seconds left of the advertised default and prefix
+    /// route on `oif` (u32::MAX: no end).
+    pub(super) fn ra_lives(&self, oif: u32) -> (Option<u32>, Option<u32>) {
+        let fib = self.fib6.lock();
+        let now = super::addr::now_ms();
+        let left = |router: bool| {
+            let mut own = fib.list.iter().filter(|e| e.ra && e.oif == oif);
+            let e = own.find(|e| e.gw.is_some() == router)?;
+            Some(
+                e.expires
+                    .map_or(u32::MAX, |t| (t.saturating_sub(now)).div_ceil(1000) as u32),
+            )
+        };
+        (left(true), left(false))
     }
 
     /// Whether a socket on `dev` (0: any) may bind to `ip`.
