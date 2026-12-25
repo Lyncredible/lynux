@@ -73,6 +73,8 @@ static int rt(int cmd, int fl, const char *spec) {
             scope = n;
         else if (!strcmp(t, "type"))
             r->rtm_type = n;
+        else if (!strcmp(t, "flags"))
+            r->rtm_flags = n;
         else if (!strcmp(t, "table"))
             r->rtm_table = n;
         else if (!strcmp(t, "proto"))
@@ -204,6 +206,26 @@ static void leaks(const char *to) {
 #define NEW (NLM_F_CREATE | NLM_F_EXCL)
 #define ADD(f, x) printf("add %x %s: %s\n", f, x, name(rt(RTM_NEWROUTE, f, x)))
 #define DEL(x) printf("del %s: %s\n", x, name(rt(RTM_DELROUTE, 0, x)))
+// The hardware address a datagram goes to.
+static void frame(const char *to) {
+    int p = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)), c = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(9)};
+    inet_pton(AF_INET, to, &a.sin_addr);
+    int e = sendto(c, "x", 1, 0, (void *)&a, sizeof a) < 0 ? errno : 0;
+    printf("%s: send %s", to, name(e));
+    unsigned char f[2048];
+    struct timeval tv = {0, 300000};
+    setsockopt(p, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    int n;
+    for (int i = 0; i < 50 && (n = recv(p, f, sizeof f, 0)) > 0; i++)
+        if (n >= 34 && f[12] == 8 && !f[13] && !memcmp(f + 30, &a.sin_addr, 4)) {
+            printf(", to %02x:%02x:%02x:%02x:%02x:%02x", f[0], f[1], f[2], f[3], f[4], f[5]);
+            break;
+        }
+    puts("");
+    close(p), close(c);
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -312,5 +334,22 @@ int main(void) {
     ADD(NEW, "8.8.8.8/32 dev 1");
     leaks("8.8.8.8");
     leaks("10.9.0.77");
+    puts("odd gateways");
+    static const char *const odd[] = {"255.255.255.255", "224.0.0.5", "0.1.2.3", "240.1.1.1", "10.0.2.255"};
+    char b[128];
+    for (int i = 0; i < 5; i++) {
+        sprintf(b, "10.%d.0.0/16 via %s dev 2 flags 4", 70 + i, odd[i]);
+        ADD(NEW, b);
+    }
+    // On the link by a route.
+    ADD(NEW, "255.255.255.255/32 dev 2 scope 253");
+    ADD(NEW, "224.0.0.5/32 dev 2 scope 253");
+    ADD(NEW, "0.1.2.0/24 dev 2 scope 253");
+    for (int i = 0; i < 3; i++) {
+        sprintf(b, "10.%d.0.0/16 via %s", 80 + i, odd[i]);
+        ADD(NEW, b);
+        sprintf(b, "10.%d.0.1", 80 + i);
+        frame(b);
+    }
     puts("TEST PASS routes");
 }

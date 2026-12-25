@@ -555,7 +555,8 @@ impl NetNs {
                 down = "Nexthop device is not up";
                 let none = || says(ENODEV, "Nexthop device required for onlink");
                 let up = link(w.oif).ok_or_else(none)?.up;
-                if up && (local(links, gw, 0).is_some() || gw.is_multicast()) {
+                let odd = gw.is_multicast() || gw.is_broadcast();
+                if up && (odd || local(links, gw, 0).is_some()) {
                     return Err(bad_gw(EINVAL));
                 }
             } else {

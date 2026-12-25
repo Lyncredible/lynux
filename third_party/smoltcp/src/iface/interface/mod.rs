@@ -1132,6 +1132,8 @@ impl InterfaceInner {
             return true;
         }
         match self.route(addr, self.now) {
+            // Lynux: these need no neighbor.
+            Some(via) if via.is_broadcast() || via.is_multicast() => true,
             Some(_routed_addr) => match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
@@ -1225,6 +1227,11 @@ impl InterfaceInner {
         let dst_addr = self
             .route(dst_addr, self.now)
             .ok_or(DispatchError::NoRoute)?;
+
+        // Lynux: a route may have a group or broadcast address as its router.
+        if dst_addr.is_broadcast() || dst_addr.is_multicast() {
+            return self.lookup_hardware_addr(tx_token, &dst_addr, fragmenter);
+        }
 
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),

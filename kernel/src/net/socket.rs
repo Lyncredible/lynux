@@ -2356,7 +2356,9 @@ impl InetSocket {
     /// A socket bound to ::ffff:0.0.0.0 keeps the address it connected from
     /// (SOCK_BINDADDR_LOCK).
     fn keep_local(&self, st: &mut St) {
-        if !st.mapped || st.bound.is_some() || st.local.is_none() {
+        // So does a TCP one bound to a group.
+        let group = self.stream && st.bound.is_some_and(|b| self.is_group(b));
+        if !(group || st.mapped && st.bound.is_none()) || st.local.is_none() {
             return;
         }
         st.bound = st.local;
