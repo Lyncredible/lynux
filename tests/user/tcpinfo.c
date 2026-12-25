@@ -117,6 +117,52 @@ static void vanish(int l, struct sockaddr_in *a) {
     close(s);
 }
 
+// Small segments, each counted, to a peer that is deaf from the start.
+static void small(int l, struct sockaddr_in *a) {
+    struct sock_filter none = BPF_STMT(BPF_RET | BPF_K, 0);
+    struct sock_fprog f = {1, &none};
+    int c = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(c, 6, TCP_NODELAY, &one, sizeof one);
+    connect(c, (void *)a, sizeof *a);
+    int s = accept(l, 0, 0);
+    usleep(50000);
+    setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &f, sizeof f);
+    for (int k = 0; k < 8; k++)
+        send(c, "0123456789", 10, 0);
+    struct tcp_info i = get(c);
+    printf("small: unacked %u notsent %u delivered %u rate %d out %u\n", i.tcpi_unacked, i.tcpi_notsent_bytes,
+           i.tcpi_delivered, i.tcpi_delivery_rate > 0, i.tcpi_data_segs_out);
+    setsockopt(s, SOL_SOCKET, SO_DETACH_FILTER, &f, sizeof f);
+    for (int k = 0; k < 1000 && get(c).tcpi_unacked; k++)
+        usleep(10000);
+    i = get(c);
+    printf("small: unacked %u acked %llu\n", i.tcpi_unacked, (unsigned long long)i.tcpi_bytes_acked);
+    shutdown(c, SHUT_WR);
+    usleep(50000);
+    unsigned was = i.tcpi_delivered;
+    printf("small: the end delivered %u\n", get(c).tcpi_delivered - was);
+    close(c);
+    close(s);
+    // Reset with something unacknowledged: nothing is outstanding.
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)a, sizeof *a);
+    s = accept(l, 0, 0);
+    usleep(50000);
+    setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &f, sizeof f);
+    send(c, "0123456789", 10, 0);
+    struct linger g = {1, 0};
+    setsockopt(s, SOL_SOCKET, SO_LINGER, &g, sizeof g);
+    printf("small: before the reset unacked %u\n", get(c).tcpi_unacked);
+    close(s);
+    usleep(50000);
+    i = get(c);
+    printf("small: reset state %u unacked %u lost %u retrans %u\n", i.tcpi_state, i.tcpi_unacked, i.tcpi_lost,
+           i.tcpi_retrans);
+    s = -1;
+    close(c);
+    close(s);
+}
+
 static unsigned short sum(const void *p, int n, unsigned s) {
     for (const unsigned short *w = p; n > 0; n -= 2)
         s += *w++;
@@ -224,6 +270,7 @@ int main(void) {
     close(c);
     close(s);
     vanish(l, &a);
+    small(l, &a);
     half_open();
     puts("TEST PASS tcpinfo");
     return 0;

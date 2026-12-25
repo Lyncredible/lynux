@@ -84,7 +84,6 @@ pub fn connection(s: State, i: &Info, pmtu: u32, hdr: u32, now: Instant) -> Vec<
     } else {
         MSS_DEFAULT
     };
-    let segs = |n: usize| (n as u32).div_ceil(mss);
     let since = |t: Option<Instant>| t.map_or(0, |t| (now - t).total_millis() as u32);
 
     let lost = st.retransmits > 0;
@@ -112,11 +111,10 @@ pub fn connection(s: State, i: &Info, pmtu: u32, hdr: u32, now: Instant) -> Vec<
     o.u32(12, if received { 40_000 } else { 0 });
     o.u32(16, mss);
     o.u32(20, (st.max_seg_in as u32).max(MSS_DEFAULT));
-    let unacked = segs(i.in_flight);
-    o.u32(24, unacked);
+    o.u32(24, i.in_flight);
     if lost {
-        o.u32(32, unacked);
-        o.u32(36, segs(i.resent));
+        o.u32(32, i.in_flight);
+        o.u32(36, i.resent);
     }
     o.u32(44, since(st.last_data_sent));
     o.u32(52, since(st.last_data_recv));
@@ -144,14 +142,13 @@ pub fn connection(s: State, i: &Info, pmtu: u32, hdr: u32, now: Instant) -> Vec<
     o.u32(148, if st.min_rtt > 0 { st.min_rtt } else { u32::MAX });
     o.u32(152, st.data_segs_in);
     o.u32(156, st.data_segs_out);
-    let delivered = (st.data_segs_out - st.data_segs_again).saturating_sub(unacked);
     // What one round trip delivers, once data was acknowledged.
-    if delivered > 0 && st.min_rtt > 0 {
+    if st.delivered > 0 && st.min_rtt > 0 {
         let sent = st.bytes_sent - st.bytes_retrans;
         o.u64(160, sent.min(mss as u64) * 1_000_000 / st.min_rtt as u64);
     }
     let syn = st.opened as u32;
-    o.u32(192, delivered + syn);
+    o.u32(192, st.delivered + syn);
     o.u64(200, st.bytes_sent);
     o.u64(208, st.bytes_retrans);
     o.u32(224, st.out_of_order);

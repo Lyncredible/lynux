@@ -1831,7 +1831,7 @@ impl InetSocket {
             data: &pkt,
             net: &net,
             protocol: proto,
-            dev: Some(super::filter::dev_for(d.from.addr)),
+            dev: Some(super::filter::dev_for(d.from.addr, d.to.into())),
         };
         self.filter.accept(&p, 8).map(|k| k - 8)
     }
@@ -2091,7 +2091,10 @@ impl InetSocket {
                                 data: &pkt,
                                 net: &net,
                                 protocol: proto,
-                                dev: Some(super::filter::dev_for(from.addr)),
+                                dev: Some(super::filter::dev_for(
+                                    from.addr,
+                                    dst.or(to.addr).unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
+                                )),
                             };
                             match self.filter.accept(&p, 8) {
                                 None => {
@@ -2109,7 +2112,7 @@ impl InetSocket {
                         Ok((d, from, dst)) => {
                             // Received on the interface that owns the
                             // address (lo when sent out lo to it).
-                            let lo = super::filter::dev_for(from.addr).0 == 1
+                            let lo = super::filter::is_loopback(from.addr)
                                 || s.iface.has_ip_addr(from.addr);
                             let guess = if lo { 1 } else { 2 };
                             let ifindex = |a| match via_lo {
