@@ -277,6 +277,22 @@ int main(void) {
         q.ifr_mtu = 2000 + i;
         ioctl(s, SIOCSIFMTU, &q);
     }
+    // NETLINK_NO_ENOBUFS ends that at once.
+    for (int i = 0; i < 20; i++)
+        recv(mon, d, sizeof d, MSG_DONTWAIT);
+    setsockopt(mon, SOL_NETLINK, NETLINK_NO_ENOBUFS, &on, 4);
+    q.ifr_mtu = 6000;
+    ioctl(s, SIOCSIFMTU, &q);
+    int found = 0, r;
+    while ((r = recv(mon, d, sizeof d, MSG_DONTWAIT)) > 0)
+        found |= memmem(d, r, &q.ifr_mtu, 4) != 0;
+    printf("option NO_ENOBUFS: %s\n", found ? "heard" : "missed");
+    int off = 0;
+    setsockopt(mon, SOL_NETLINK, NETLINK_NO_ENOBUFS, &off, 4);
+    for (int i = 0; i < 2000; i++) {
+        q.ifr_mtu = 2000 + i;
+        ioctl(s, SIOCSIFMTU, &q);
+    }
     int se;
     socklen_t sl = sizeof se;
     getsockopt(mon, SOL_SOCKET, SO_ERROR, &se, &sl);

@@ -5278,6 +5278,13 @@ def register(test):
         'user: EPERM, EPERM, EPERM',
         'TEST PASS rtioctl',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Notifications stay in order and come before the ack. Output as Linux 7.0's.
+    test("rtorder", "init=/tests/rtorder", [
+        'after the ack: 0',
+        'out of order: 0',
+        'last heard: right',
+        'TEST PASS rtorder',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # rtnetlink's notifications and netlink options. Linux's output with a NIC (LYNUX_REF_NIC=1). Output as Linux 7.0's.
     test("rtmon", "init=/tests/rtmon", [
         'eth0 address: ok',
@@ -5432,6 +5439,7 @@ def register(test):
         'option overrun: poll 9, first ENOBUFS, then ok',
         'option change 0: missed, errors 0',
         'option change 1: heard, errors 0',
+        'option NO_ENOBUFS: heard',
         'option SO_ERROR: ENOBUFS, recv ok',
         'option user joins 29: ok, binds ok',
         'option user joins 30: EPERM, binds EPERM',

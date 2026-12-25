@@ -381,6 +381,8 @@ impl NetlinkSocket {
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let take = || {
             let mut i = self.inner.lock();
+            // netlink_rcv_wake, on every receive.
+            i.congested &= !i.rx.is_empty();
             if core::mem::take(&mut i.overrun) {
                 return Some(Err(ENOBUFS));
             }
@@ -1358,6 +1360,9 @@ impl SocketOps for NetlinkSocket {
                 match val {
                     0 => i.opts &= !(1 << n),
                     _ => i.opts |= 1 << n,
+                }
+                if n == NETLINK_NO_ENOBUFS && val != 0 {
+                    i.congested = false;
                 }
             }
             _ => return Err(ENOPROTOOPT),
