@@ -371,8 +371,13 @@ static void futexfifo(void) {
     atomic_store(&fdone[0], 0);
     CHECK(pthread_create(&t[0], NULL, fwaiter, &w[0]) == 0);
     CHECK(pthread_create(&t[1], NULL, fwaiter, &w[1]) == 0);
-    usleep(50000);
-    CHECK(futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 2) == 1);
+    // Until the second one waits (it can take a while on a busy host).
+    long woken = 0;
+    for (int n = 0; n < 200 && woken == 0; n++) {
+        usleep(50000);
+        woken = futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 2);
+    }
+    CHECK(woken == 1);
     waitdone(1);
     CHECK(atomic_load(&fdone[0]) == 0);
     CHECK(futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 1) == 1);

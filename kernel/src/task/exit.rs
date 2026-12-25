@@ -85,6 +85,7 @@ pub fn do_exit_thread() -> ! {
         th.retain(|x| x.tid != t.tid);
         (th.is_empty(), th.first().map(|x| x.tid))
     };
+    release_fs(t);
     // Children this thread created now belong to another thread of the
     // group (Linux's real_parent is a thread): their parent-death signal.
     if let Some(heir) = heir {
@@ -138,6 +139,24 @@ fn release_mm(t: &Task) {
     // empty one, and the old stays alive until loaded no more.
     let old = core::mem::replace(&mut t.inner.lock().mm, empty.clone());
     crate::mm::vm::activate(&empty);
+    drop(old);
+}
+
+/// Drop the thread's root and working directory before the parent can see
+/// it exit, as Linux exit_fs: a zombie keeps no filesystem alive. Called
+/// once the thread is off its process's list, so no mount change sees the
+/// stand-in.
+fn release_fs(t: &Task) {
+    use crate::fs::path::{Base, MntFlags, root};
+    let gone = MntFlags::gone();
+    let none = Arc::new(crate::sync::SpinLock::new(super::FsCtx {
+        root: root(),
+        root_path: "/".into(),
+        root_mnt: gone.clone(),
+        cwd: Base::new_in(root(), "/".into(), 0, "/", gone),
+        umask: 0o022,
+    }));
+    let old = core::mem::replace(&mut t.inner.lock().fs, none);
     drop(old);
 }
 
