@@ -29,8 +29,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   the ICMP errors received (for UDP sockets).
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
-  `peek_slice_at` (SO_PEEK_OFF); `fin_received` and
-  `synchronized`.
+  `peek_slice_at` (SO_PEEK_OFF); `fin_received`,
+  `synchronized` and `last_endpoints`.
 - `src/socket/udp.rs`, `src/iface/interface/udp.rs`: `set_peer` and
   `set_rank`; a datagram goes to the socket that matches best, and one to a
   broadcast address not to sockets bound to another.

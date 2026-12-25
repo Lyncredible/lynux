@@ -415,6 +415,33 @@ int main(void) {
         if (k)
             close(l);
     }
+    puts("reset before accept");
+    for (int k = 0; k < 4; k++) {
+        int l = lis(), x = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+        struct sockaddr_in to = {AF_INET, htons(port), {htonl(INADDR_LOOPBACK)}}, me, p = {0};
+        struct linger g = {k < 2, 0};
+        socklen_t n = sizeof me;
+        connect(x, (void *)&to, sizeof to);
+        getsockname(x, (void *)&me, &n);
+        if (k & 1)
+            send(x, "ab", 2, 0);
+        setsockopt(x, SOL_SOCKET, SO_LINGER, &g, sizeof g);
+        close(x);
+        usleep(20000);
+        n = sizeof p;
+        close(u);
+        u = accept(l, (void *)&p, &n);
+        ioctl(u, FIONBIO, &on);
+        printf("  accept: peer %d %s", p.sin_port == me.sin_port, inet_ntoa(p.sin_addr));
+        printf(", port %d", sport() == port);
+        state();
+        for (int i = 0; i < 3; i++) {
+            char b[8];
+            int r = read(u, b, 8);
+            printf("  read: %d %s\n", r, name(r < 0 ? errno : 0));
+        }
+        close(l);
+    }
     puts("families");
     for (int k = 0; k < 6; k++) {
         struct sockaddr_in6 w = {AF_INET6, htons(9), 0, IN6ADDR_ANY_INIT, k % 3 ? 1 : 0};

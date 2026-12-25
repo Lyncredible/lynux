@@ -596,6 +596,8 @@ pub struct Socket<'a> {
     listen_endpoint: IpListenEndpoint,
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
+    /// Lynux: see `last_endpoints`.
+    last_tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
     /// I.e. an ACK(local_seq_no+n) packet removes n bytes from the transmit buffer.
     local_seq_no: TcpSeqNumber,
@@ -720,6 +722,7 @@ impl<'a> Socket<'a> {
             unacked: Default::default(),
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
+            last_tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
@@ -1219,6 +1222,7 @@ impl<'a> Socket<'a> {
             local: local_endpoint,
             remote: remote_endpoint,
         });
+        self.last_tuple = self.tuple;
         self.set_state(State::SynSent);
 
         let seq = Self::random_seq_no(cx);
@@ -1557,6 +1561,13 @@ impl<'a> Socket<'a> {
     /// Lynux: take connections over this IP version only.
     pub fn set_only(&mut self, only: Option<IpVersion>) {
         self.only = only;
+    }
+
+    /// Lynux: the local and remote endpoints of the connection, also once it
+    /// was reset.
+    pub fn last_endpoints(&self) -> Option<(IpEndpoint, IpEndpoint)> {
+        let t = self.last_tuple?;
+        Some((t.local, t.remote))
     }
 
     /// Lynux: the peer answered the SYN; else a closed socket never was
@@ -2148,6 +2159,7 @@ impl<'a> Socket<'a> {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
                 });
+                self.last_tuple = self.tuple;
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
