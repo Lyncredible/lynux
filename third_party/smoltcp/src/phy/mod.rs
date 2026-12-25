@@ -171,6 +171,10 @@ pub struct PacketMeta {
     #[cfg(feature = "packetmeta-id")]
     pub id: u32,
 
+    /// Lynux: SO_MARK's and SO_PRIORITY's values, for the driver.
+    pub mark: u32,
+    pub priority: u32,
+
     /// Segmentation offload size.
     ///
     /// If the network device advertised support for segmentation offload, the

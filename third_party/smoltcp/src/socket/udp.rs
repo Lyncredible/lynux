@@ -437,6 +437,12 @@ impl<'a> Socket<'a> {
         )
     }
 
+    /// Lynux: as `peek`, the `n`th packet queued.
+    pub fn peek_nth(&mut self, n: usize) -> Result<(&[u8], &UdpMetadata), RecvError> {
+        let r = self.rx_buffer.peek_nth(n);
+        r.map(|(m, d)| (d, m)).map_err(|_| RecvError::Exhausted)
+    }
+
     /// Peek at a packet received from a remote endpoint, copy the payload into the given slice,
     /// and return the amount of octets copied as well as the endpoint without removing the
     /// packet from the receive buffer.

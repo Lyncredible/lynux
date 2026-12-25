@@ -232,6 +232,29 @@ impl<'a, H> PacketBuffer<'a, H> {
         }
     }
 
+    /// Lynux: the `n`th packet, without dequeueing any.
+    pub fn peek_nth(&mut self, n: usize) -> Result<(&H, &[u8]), Empty> {
+        self.dequeue_padding();
+        let (mut at, mut left, mut i) = (0, n, 0);
+        loop {
+            let size = match self.metadata_ring.get_allocated(i, 1).first() {
+                None => return Err(Empty),
+                Some(m) if !m.is_padding() && left == 0 => break,
+                Some(m) => {
+                    left -= !m.is_padding() as usize;
+                    m.size
+                }
+            };
+            at += size;
+            i += 1;
+        }
+        let m = &self.metadata_ring.get_allocated(i, 1)[0];
+        Ok((
+            m.header.as_ref().unwrap(),
+            self.payload_ring.get_allocated(at, m.size),
+        ))
+    }
+
     /// Return the maximum number packets that can be stored.
     pub fn packet_capacity(&self) -> usize {
         self.metadata_ring.capacity()

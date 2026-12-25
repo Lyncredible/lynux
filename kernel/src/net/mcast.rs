@@ -32,6 +32,7 @@ pub struct Dgram {
     pub hops: (u8, u8),
     /// The interface it arrived on.
     pub ifindex: u32,
+    pub sent: super::rxmeta::Sent,
 }
 
 pub struct State {
@@ -225,6 +226,7 @@ pub fn deliver(
     ifindex: u32,
     data: &[u8],
     hops: (u8, u8),
+    sent: super::rxmeta::Sent,
 ) -> usize {
     let socks = members(ns);
     if !joined(&socks, group, ifindex) {
@@ -247,6 +249,7 @@ pub fn deliver(
             to: group,
             hops,
             ifindex,
+            sent,
         });
         n += 1;
     }
@@ -259,7 +262,7 @@ pub fn deliver(
 /// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
 /// for a multicast group: deliver it and return true (the stack never
 /// sees it). `ifindex`: the interface it arrived on.
-pub fn intercept(ns: u64, f: &[u8], ifindex: u32) -> bool {
+pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> bool {
     const ETH: usize = 14;
     if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
         return false;
@@ -294,6 +297,7 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32) -> bool {
         ifindex,
         &udp[8..ulen],
         (ip[8], ip[1]),
+        sent,
     );
     true
 }
