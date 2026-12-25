@@ -135,6 +135,8 @@ pub struct InterfaceInner {
     reply_meta_id: u32,
     /// Lynux: see `Interface::take_icmp_errors`.
     icmp_errors: alloc::vec::Vec<IcmpError>,
+    /// Lynux: see `Interface::set_listeners`.
+    listeners: alloc::vec::Vec<crate::wire::IpListenEndpoint>,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -227,6 +229,13 @@ impl Interface {
         core::mem::take(&mut self.inner.icmp_errors)
     }
 
+    /// Lynux: where connections are listened for. A SYN to one of these that
+    /// no socket takes is dropped, not refused: the queue is full.
+    pub fn set_listeners(&mut self, at: impl Iterator<Item = crate::wire::IpListenEndpoint>) {
+        self.inner.listeners.clear();
+        self.inner.listeners.extend(at);
+    }
+
     /// Create a network interface using the previously provided configuration.
     ///
     /// # Panics
@@ -303,6 +312,7 @@ impl Interface {
                 #[cfg(feature = "packetmeta-id")]
                 reply_meta_id: 0,
                 icmp_errors: alloc::vec::Vec::new(),
+                listeners: alloc::vec::Vec::new(),
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,

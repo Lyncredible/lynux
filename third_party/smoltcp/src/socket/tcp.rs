@@ -1551,6 +1551,12 @@ impl<'a> Socket<'a> {
         self.rx_fin_received
     }
 
+    /// Lynux: the peer answered the SYN; else a closed socket never was
+    /// connected.
+    pub fn synchronized(&self) -> bool {
+        self.remote_last_ack.is_some()
+    }
+
     /// Lynux: as `peek_slice`, from `offset` octets on.
     pub fn peek_slice_at(&mut self, offset: usize, data: &mut [u8]) -> usize {
         self.rx_buffer.read_allocated(offset, data)

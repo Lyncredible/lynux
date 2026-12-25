@@ -49,6 +49,17 @@ impl InterfaceInner {
             }
         }
 
+        // Lynux: see `Interface::set_listeners`.
+        let full = |l: &IpListenEndpoint| {
+            l.port == tcp_repr.dst_port && l.addr.is_none_or(|a| a == dst_addr)
+        };
+        if tcp_repr.control == TcpControl::Syn
+            && tcp_repr.ack_number.is_none()
+            && self.listeners.iter().any(full)
+        {
+            return None;
+        }
+
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
             || ip_repr.src_addr().is_unspecified()
