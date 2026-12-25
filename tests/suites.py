@@ -4311,6 +4311,25 @@ def register(test):
         'device of /t/bind: 1 1 1',
         'TEST PASS sbro',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Several proc mounts, one over another. Output as Linux 7.0's.
+    test("procstack", "init=/tests/procstack", [
+        'move 0',
+        'fsmount: proc none rw,hidepid=invisible',
+        'mount: proc proc rw,hidepid=invisible',
+        'set 0 reconf 0',
+        'fd: proc none rw',
+        'reconf 0',
+        'path: proc none rw,hidepid=noaccess',
+        'remount 0',
+        'remount: proc none rw,hidepid=ptraceable',
+        'set 0 reconf 0',
+        'fd: proc proc rw',
+        'reconf 0',
+        'path: proc proc rw,hidepid=noaccess',
+        'remount 0',
+        'remount: proc proc rw,hidepid=ptraceable',
+        'TEST PASS procstack',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Remounting the /proc mounted at boot with options. Output as Linux 7.0's.
     test("procboot", "init=/tests/procboot", [
         '/proc/1/status: ok',

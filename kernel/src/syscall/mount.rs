@@ -434,7 +434,7 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     let tpath = uaccess::read_cstr(target, 4096)?;
     let mut t = lookup_at(AT_FDCWD, &tpath, true)?;
     // The topmost mount there (pivot_root(".", ".") stacks the old root).
-    t.node = path::topmost(t.node);
+    t.node = path::topmost(t.node, &t.mnt);
     path::mount_of(&t.node).ok_or(EINVAL)?;
     let at = path::abs_path(&path::root_path(), &t.path);
     let detach = flags & MNT_DETACH != 0;

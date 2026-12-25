@@ -963,14 +963,18 @@ fn key(n: &Arc<dyn Node>) -> (u64, u64) {
     (s.dev, s.ino)
 }
 
-fn mounted_on(n: &Arc<dyn Node>) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
+/// The topmost mount on directory `n` of filesystem `dev` (`MntFlags::dev`:
+/// the nodes of all proc mounts look the same).
+fn mounted_on(n: &Arc<dyn Node>, dev: u64) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
     let k = key(n);
+    // 0: not known.
+    let on = |p: u64| p == dev || p == 0 || dev == 0;
     table()
         .mounts
         .lock()
         .iter()
         .rev()
-        .find(|m| key(&m.point) == k)
+        .find(|m| on(m.parent.dev) && key(&m.point) == k)
         .map(|m| (m.root.clone(), m.flags.clone()))
 }
 
@@ -1350,7 +1354,9 @@ fn walk(
             comps.pop();
             // Into what covers it, as for any other name.
             let mut hops = Hops::default();
-            while let Some((m, f)) = mounted_on(&cur).filter(|(_, f)| !Arc::ptr_eq(f, &mnt)) {
+            while let Some((m, f)) =
+                mounted_on(&cur, mnt.dev).filter(|(_, f)| !Arc::ptr_eq(f, &mnt))
+            {
                 if no_xdev {
                     return Err(EXDEV);
                 }
@@ -1422,12 +1428,13 @@ fn walk(
             continue;
         }
         let mut hops = Hops::default();
-        while let Some((m, f)) = mounted_on(&child) {
+        while let Some((m, f)) = mounted_on(&child, mnt.dev) {
             if no_xdev {
                 return Err(EXDEV); // into a mount
             }
+            let own = f.dev == mnt.dev && key(&m) == key(&child);
             mnt = f;
-            if key(&m) == key(&child) {
+            if own {
                 break; // stacked on itself
             }
             hops.next()?;
@@ -1533,12 +1540,13 @@ pub fn root_path() -> String {
     crate::task::current().fs().lock().root_path.clone()
 }
 
-/// The topmost mount stacked on `n` (umount's LOOKUP_MOUNTPOINT).
-pub fn topmost(n: Arc<dyn Node>) -> Arc<dyn Node> {
-    let mut n = n;
+/// The topmost mount stacked on `n`, which is on `mnt` (umount's
+/// LOOKUP_MOUNTPOINT).
+pub fn topmost(n: Arc<dyn Node>, mnt: &MntFlags) -> Arc<dyn Node> {
+    let (mut n, mut dev) = (n, mnt.dev);
     for _ in 0..64 {
-        match mounted_on(&n) {
-            Some((r, _)) if key(&r) != key(&n) => n = r,
+        match mounted_on(&n, dev) {
+            Some((r, f)) if f.dev != dev || key(&r) != key(&n) => (n, dev) = (r, f.dev),
             _ => break,
         }
     }

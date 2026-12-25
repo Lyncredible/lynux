@@ -490,7 +490,7 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
     let (root, dev, ro) = s.made.clone().ok_or(EINVAL)?;
     let info = MountInfo {
         root: "/".into(),
-        source: s.source.clone().unwrap_or_else(|| s.fstype.clone()),
+        source: s.source.clone().unwrap_or_else(|| "none".into()),
         target: String::new(),
         fstype: s.fstype.clone(),
         ro: ro || attrs & path::ATTR_RDONLY != 0,
