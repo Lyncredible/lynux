@@ -566,6 +566,8 @@ struct SendCtl {
     src: Option<IpAddress>,
     /// The interface they chose (0: none).
     oif: u32,
+    /// The mark and priority.
+    sent: super::rxmeta::Sent,
 }
 
 /// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
@@ -822,6 +824,8 @@ pub struct InetSocket {
     filter: Arc<super::filter::SockFilter>,
     /// A UDP socket's ICMP errors.
     errors: Arc<super::icmperr::Errors>,
+    /// St.shut_rd, for a receive holding the stack's lock.
+    shut_rd: core::sync::atomic::AtomicBool,
     lo: super::LoHolds,
     /// IPv4 multicast state (AF_INET sockets).
     mc: Arc<super::mcast::Mc>,
@@ -837,6 +841,7 @@ struct RxMeta {
     port: u16,
     /// TTL (hop limit) and TOS (traffic class), when seen arriving.
     hops: Option<(u8, u8)>,
+    sent: super::rxmeta::Sent,
 }
 
 impl InetSocket {
@@ -856,7 +861,17 @@ impl InetSocket {
     /// datagram IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR
     /// (ip_cmsg_recv_offset), for an IPv6 one IPV6_HOPLIMIT, IPV6_TCLASS,
     /// IPV6_ORIGDSTADDR.
+    /// SO_RCVMARK's and SO_RCVPRIORITY's come first (sock_recv_cmsgs).
     fn pktinfo(&self, anc: &mut Ancillary, m: &RxMeta) {
+        use super::sockopt::{MARK, PRIORITY, RCVMARK, RCVPRIORITY};
+        for (on, ty, v) in [
+            (RCVMARK, MARK, m.sent.mark),
+            (RCVPRIORITY, PRIORITY, m.sent.prio),
+        ] {
+            if self.timeouts.opts.on(on) {
+                anc.extra.push((SOL_SOCKET, ty, v.to_ne_bytes().to_vec()));
+            }
+        }
         let Some((dst, spec, ifindex)) = m.dst else {
             return;
         };
@@ -971,6 +986,7 @@ impl InetSocket {
             uid,
             filter,
             errors: Arc::new(super::icmperr::Errors::new(v6)),
+            shut_rd: Default::default(),
             lo: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
@@ -1233,11 +1249,12 @@ impl InetSocket {
                 if dev != 1 && ttl > 0 {
                     let u = s.sockets.get_mut::<udp::Socket>(h);
                     u.set_hop_limit(Some(ttl));
-                    let meta = udp::UdpMetadata {
+                    let mut meta = udp::UdpMetadata {
                         endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
                         local_address: Some(IpAddress::Ipv4(src)),
                         meta: super::rxmeta::send_meta(tos, tos, Some(ttl)),
                     };
+                    (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
                     let r = u.send_slice(buf, meta);
                     Tune::of(&st, false).udp(u);
                     match r {
@@ -1249,7 +1266,7 @@ impl InetSocket {
                 }
                 if dev == 1 || mc_loop {
                     // The looped copy carries IP_MULTICAST_TTL and the TOS.
-                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, tos));
+                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, tos), ctl.sent);
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
@@ -1362,17 +1379,18 @@ impl InetSocket {
                         payload_len: udp.header_len() + buf.len(),
                         hop_limit: ctl.ttl,
                     };
-                    s.dev.loop_udp6(ip, udp, buf, tos);
+                    s.dev.loop_udp6(ip, udp, buf, tos, ctl.sent);
                     return Some(Ok(buf.len()));
                 }
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 // A dual-stack sender can alternate families on each send.
                 tune.udp(u);
-                let meta = udp::UdpMetadata {
+                let mut meta = udp::UdpMetadata {
                     endpoint: dest,
                     local_address: ctl.src,
                     meta: super::rxmeta::send_meta_via(tos, tos, Some(ctl.ttl), via_lo),
                 };
+                (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
                 match u.send_slice(buf, meta) {
                     Ok(()) => {
                         // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
@@ -1420,7 +1438,7 @@ impl InetSocket {
     /// A SOL_SOCKET control message on a send, as Linux's
     /// __sock_cmsg_send. Lynux has no SO_TXTIME or SO_TIMESTAMPING state,
     /// so SCM_TXTIME and SCM_TS_OPT_ID always find them unset.
-    fn sock_cmsg(&self, ty: i32, d: &[u8]) -> KResult<()> {
+    fn sock_cmsg(&self, ty: i32, d: &[u8], sent: &mut super::rxmeta::Sent) -> KResult<()> {
         use crate::task::cred::{CAP_NET_ADMIN, CAP_NET_RAW, ns_capable};
         let net =
             || ns_capable(&self.ns.owner, CAP_NET_RAW) || ns_capable(&self.ns.owner, CAP_NET_ADMIN);
@@ -1436,7 +1454,7 @@ impl InetSocket {
                 if !net() {
                     return Err(EPERM);
                 }
-                u32_of()?;
+                sent.mark = u32_of()?;
             }
             // SO_TIMESTAMPING_OLD / _NEW: only the TX record flags.
             37 | 65 => {
@@ -1450,9 +1468,11 @@ impl InetSocket {
             61 | 81 => return Err(EINVAL),
             // SO_PRIORITY: 0..6 without CAP_NET_RAW / CAP_NET_ADMIN.
             12 => {
-                if u32_of()? > 6 && !net() {
+                let v = u32_of()?;
+                if v > 6 && !net() {
                     return Err(EPERM);
                 }
+                sent.prio = v;
             }
             // SCM_DEVMEM_DMABUF.
             79 => {
@@ -1486,6 +1506,7 @@ impl InetSocket {
                 mc_ttl: false,
                 src: None,
                 oif: 0,
+                sent: self.timeouts.opts.sent(),
             }
         };
         let link = |idx: u32| idx == 0 || self.ns.links.lock().iter().any(|l| l.index == idx);
@@ -1501,6 +1522,7 @@ impl InetSocket {
                         return Err(EINVAL);
                     }
                     ctl.tos = v as u8;
+                    ctl.sent.prio = super::sockopt::tos_to_prio(v as u8);
                 }
                 (false, 0, IP_TTL) => {
                     let v = int()?;
@@ -1584,7 +1606,7 @@ impl InetSocket {
                         return Err(EINVAL);
                     }
                 }
-                (_, SOL_SOCKET, ty) => self.sock_cmsg(ty, d)?,
+                (_, SOL_SOCKET, ty) => self.sock_cmsg(ty, d, &mut ctl.sent)?,
                 (false, 0, _) | (true, IPPROTO_IPV6, _) => return Err(EINVAL),
                 _ => {}
             }
@@ -1909,30 +1931,43 @@ impl InetSocket {
     }
 
     fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
+        let n = self.tcp_read(buf, flags, nonblock)?;
+        if flags & MSG_PEEK != 0 {
+            self.timeouts.opts.peeked(n);
+        } else {
+            self.timeouts.opts.consumed(n);
+        }
+        Ok(n)
+    }
+
+    fn tcp_read(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
         let h = {
             let mut st = self.st.lock();
-            if st.shut_rd {
-                return Ok(0);
-            }
             if self.refused_now(&mut st) {
                 return Err(ECONNREFUSED);
             }
-            st.handle.ok_or(ENOTCONN)?
+            match st.handle {
+                None if st.shut_rd => return Ok(0),
+                h => h.ok_or(ENOTCONN)?,
+            }
         };
         let peek = flags & MSG_PEEK != 0;
+        let opts = &self.timeouts.opts;
+        // SO_PEEK_OFF: past what earlier peeks saw.
+        let skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
         let mut done = 0;
         let dl = self.timeouts.recv.deadline();
         let r = wait(dl, || {
             self.ns.with(|s| {
                 let at = s.arrival.get(&h).copied().unwrap_or(0);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
-                if t.can_recv() {
+                if t.can_recv() && (skip == 0 || t.recv_queue() > skip) {
                     if done == 0 {
                         self.rx_stamp
                             .store(at, core::sync::atomic::Ordering::Relaxed);
                     }
                     let r = if peek {
-                        t.peek_slice(&mut buf[done..])
+                        Ok(t.peek_slice_at(skip, &mut buf[done..]))
                     } else {
                         t.recv_slice(&mut buf[done..])
                     };
@@ -1947,7 +1982,11 @@ impl InetSocket {
                 {
                     // Closed with no FIN taken: sorted out below.
                     Some(Err(ECONNRESET))
-                } else if !t.may_recv() || (done > 0 && flags & MSG_WAITALL == 0) {
+                } else if !t.may_recv()
+                    || (done > 0 && flags & MSG_WAITALL == 0)
+                    || self.shut_rd.load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    // What came before (or after) SHUT_RD is still read.
                     Some(Ok(done))
                 } else if nonblock {
                     Some(Err(EAGAIN))
@@ -2048,7 +2087,8 @@ impl InetSocket {
     }
 
     /// Receive a UDP datagram, with what was learned about it.
-    /// `report`: a pending error first.
+    /// `report`: a pending error first, and SO_PEEK_OFF goes (not for
+    /// FIONREAD).
     fn udp_recv(
         &self,
         buf: &mut [u8],
@@ -2094,6 +2134,7 @@ impl InetSocket {
                             dst: Some((d.to.into(), spec.into(), d.ifindex)),
                             port: to.port,
                             hops,
+                            sent: d.sent,
                         };
                         if flags & MSG_PEEK == 0 {
                             m.pop();
@@ -2102,27 +2143,32 @@ impl InetSocket {
                         return Some(Ok((len, self.ep_addr(from), fl, meta)));
                     }
                 }
+                // SO_PEEK_OFF: past what earlier peeks saw, so maybe in a
+                // later datagram.
+                let peek = flags & MSG_PEEK != 0;
+                let off = self.timeouts.opts.peek_off().filter(|_| peek && report);
+                let (mut skip, mut nth) = (off.unwrap_or(0), 0);
                 loop {
                     // Connected: datagrams from other peers are dropped (for peeks too).
-                    if let Ok((_, m)) = u.peek() {
+                    if let Ok((_, m)) = u.peek_nth(nth) {
                         if remote.is_some_and(|r| r != m.endpoint) {
-                            discard(u);
+                            match nth {
+                                0 => discard(u),
+                                _ => nth += 1,
+                            }
                             continue;
                         }
                     }
-                    let r = if flags & MSG_PEEK != 0 {
-                        u.peek()
+                    let r = if peek {
+                        u.peek_nth(nth)
                             .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     } else {
                         u.recv()
                             .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     };
-                    let note = r
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| super::rxmeta::take_full(r.3, flags & MSG_PEEK != 0));
-                    let hops = note.map(|(t, s, _)| (t, s));
-                    let via_lo = note.is_some_and(|n| n.2);
+                    let note = r.as_ref().ok().and_then(|r| super::rxmeta::take(r.3, peek));
+                    let hops = note.map(|n| (n.ttl, n.tos));
+                    let via_lo = note.is_some_and(|n| n.via_lo);
                     let r = r.map(|(d, from, dst, _)| (d, from, dst));
                     let r = match r {
                         // The filter sees the UDP header and payload.
@@ -2141,8 +2187,9 @@ impl InetSocket {
                             };
                             match self.filter.accept(&p, 8) {
                                 None => {
-                                    if flags & MSG_PEEK != 0 {
-                                        discard(u);
+                                    match nth {
+                                        0 if peek => discard(u),
+                                        _ => nth += peek as usize,
                                     }
                                     continue;
                                 }
@@ -2152,6 +2199,10 @@ impl InetSocket {
                         r => r,
                     };
                     match r {
+                        Ok((d, _, _)) if skip > 0 && skip >= d.len() => {
+                            skip -= d.len();
+                            nth += 1;
+                        }
                         Ok((d, from, dst)) => {
                             // Received on the interface that owns the
                             // address (lo when sent out lo to it).
@@ -2167,15 +2218,20 @@ impl InetSocket {
                                 dst: dst.map(|a| (a, spec.unwrap_or(a), ifindex(a))),
                                 port: to.port,
                                 hops,
+                                sent: note.map(|n| n.sent).unwrap_or_default(),
                             };
                             if flags & MSG_PEEK == 0
                                 && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
                             {
                                 super::bump(&self.ns.stats.udp_in);
                             }
-                            let n = d.len().min(buf.len());
-                            buf[..n].copy_from_slice(&d[..n]);
-                            let fl = if d.len() > buf.len() { MSG_TRUNC } else { 0 };
+                            let n = (d.len() - skip).min(buf.len());
+                            buf[..n].copy_from_slice(&d[skip..skip + n]);
+                            let fl = if d.len() > buf.len() && d.len() - skip >= buf.len() {
+                                MSG_TRUNC
+                            } else {
+                                0
+                            };
                             let len = if flags & MSG_TRUNC != 0 { d.len() } else { n };
                             return Some(Ok((len, self.ep_addr(from), fl, meta)));
                         }
@@ -2185,9 +2241,12 @@ impl InetSocket {
                 }
             })
         })
-        .inspect(|_| {
+        .inspect(|r| {
             if flags & MSG_PEEK == 0 {
                 self.timeouts.received(self.rx_stamp().unwrap_or(1));
+                self.timeouts.opts.consumed(r.0);
+            } else if report {
+                self.timeouts.opts.peeked(r.0);
             }
         })
     }
@@ -2568,7 +2627,8 @@ impl SocketOps for InetSocket {
             // tcp_sendmsg's sock_cmsg_send: SOL_SOCKET only, any error
             // EINVAL; the other levels are ignored.
             for (level, ty, d) in &anc.extra {
-                if *level == SOL_SOCKET && self.sock_cmsg(*ty, d).is_err() {
+                if *level == SOL_SOCKET && self.sock_cmsg(*ty, d, &mut Default::default()).is_err()
+                {
                     return Err(EINVAL);
                 }
             }
@@ -2606,6 +2666,8 @@ impl SocketOps for InetSocket {
         let h = st.handle.ok_or(ENOTCONN)?;
         if how == 0 || how == 2 {
             st.shut_rd = true;
+            self.shut_rd
+                .store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if self.stream && (how == 1 || how == 2) {
             self.ns
@@ -2702,6 +2764,7 @@ impl SocketOps for InetSocket {
                 return self.mc6_setsockopt(name, val);
             }
             _ if stored_opt(self.stream, level, name) => {
+                let was = st.opts.get(&(level, name)).copied().unwrap_or(0);
                 set_stored(&mut st, self.stream, level, name, val)?;
                 if matches!(
                     (level, name),
@@ -2714,6 +2777,9 @@ impl SocketOps for InetSocket {
                 }
                 let v = st.opts.get(&(level, name)).copied().unwrap_or(0);
                 self.errors.option(level, name, v);
+                if (level, name) == (0, IP_TOS) && v != was {
+                    self.timeouts.opts.tos_priority(v as u8);
+                }
                 return Ok(());
             }
             // Levels neither the socket, IP nor the transport handle.

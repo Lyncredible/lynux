@@ -1545,6 +1545,11 @@ impl<'a> Socket<'a> {
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
+    /// Lynux: as `peek_slice`, from `offset` octets on.
+    pub fn peek_slice_at(&mut self, offset: usize, data: &mut [u8]) -> usize {
+        self.rx_buffer.read_allocated(offset, data)
+    }
+
     /// Return the amount of octets queued in the transmit buffer.
     ///
     /// Note that the Berkeley sockets interface does not have an equivalent of this API.

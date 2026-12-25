@@ -7,9 +7,27 @@ use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Recent notes, oldest first: (packet id, TTL, TOS). Notes of datagrams
+/// The sending socket's SO_MARK and SO_PRIORITY, which a datagram keeps
+/// through loopback (0 from the wire).
+#[derive(Clone, Copy, Default)]
+pub struct Sent {
+    pub mark: u32,
+    pub prio: u32,
+}
+
+/// What is known of a received datagram.
+#[derive(Clone, Copy)]
+pub struct Note {
+    pub ttl: u8,
+    pub tos: u8,
+    /// It arrived through lo for an address lo doesn't own.
+    pub via_lo: bool,
+    pub sent: Sent,
+}
+
+/// Recent notes, oldest first, by packet id. Notes of datagrams
 /// no socket took, or that wait unread past MAX newer ones, age out.
-static RECENT: SpinLock<VecDeque<(u32, u8, u8, bool)>> = SpinLock::new(VecDeque::new());
+static RECENT: SpinLock<VecDeque<(u32, Note)>> = SpinLock::new(VecDeque::new());
 const MAX: usize = 4096;
 /// Packet ids; 0 is "none" (frames that carry no UDP datagram). 31 bits:
 /// on the way out, bit 31 marks TOS values to set (`tos_meta`).
@@ -19,7 +37,7 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 /// whole UDP datagram, else 0.
 /// `via_lo`: it was sent out through lo for a destination lo doesn't own
 /// (IP_PKTINFO's interface), so it arrives on lo.
-pub fn record(f: &[u8], via_lo: bool) -> u32 {
+pub fn record(f: &[u8], via_lo: bool, sent: Sent) -> u32 {
     let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
     if f.len() < 14 {
         return 0;
@@ -48,24 +66,24 @@ pub fn record(f: &[u8], via_lo: bool) -> u32 {
     if q.len() >= MAX {
         q.pop_front();
     }
-    q.push_back((id, ttl, tos, via_lo));
+    let n = Note {
+        ttl,
+        tos,
+        via_lo,
+        sent,
+    };
+    q.push_back((id, n));
     id
 }
 
-/// The (TTL, TOS) noted for packet `id`, removed unless `peek`.
-pub fn take(id: u32, peek: bool) -> Option<(u8, u8)> {
-    take_full(id, peek).map(|(t, s, _)| (t, s))
-}
-
-/// The (TTL, TOS, arrived through lo) noted for packet `id`, removed
-/// unless `peek`.
-pub fn take_full(id: u32, peek: bool) -> Option<(u8, u8, bool)> {
+/// The note for packet `id`, removed unless `peek`.
+pub fn take(id: u32, peek: bool) -> Option<Note> {
     if id == 0 {
         return None;
     }
     let mut q = RECENT.lock();
     let i = q.iter().position(|e| e.0 == id)?;
-    let r = (q[i].1, q[i].2, q[i].3);
+    let r = q[i].1;
     if !peek {
         q.remove(i);
     }

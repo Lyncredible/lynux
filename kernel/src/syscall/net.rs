@@ -253,9 +253,16 @@ pub fn recvfrom_file(
     is_sock(f)?;
     let mut data = vec![0u8; (len as usize).min(1 << 20)];
     let (n, from, _) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
-    uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
+    if !discards(f, flags) {
+        uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
+    }
     name_to_user(&source(f, &from, flags), addr, lenp)?;
     Ok(n as u64)
+}
+
+/// MSG_TRUNC on TCP: the data is counted (and read), not copied.
+fn discards(f: &File, flags: u32) -> bool {
+    flags & super::super::net::socket::MSG_TRUNC != 0 && ops(f).is_tcp()
 }
 
 /// The source address a receive reports: none for TCP data and unnamed
@@ -528,8 +535,14 @@ fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
             .or_else(|| ops(f).rx_stamp())
             .unwrap_or_else(crate::arch::time::realtime_ns)
     };
-    if let Some(c) = ops(f).timeouts().tstamp.cmsg(at()) {
-        anc.extra.insert(0, c);
+    let t = ops(f).timeouts();
+    let ts = [
+        t.tstamp.cmsg(at()),
+        t.opts.timestamping(at(), t.tstamp.is_new()),
+    ];
+    anc.extra.splice(0..0, ts.into_iter().flatten());
+    if discards(f, flags) {
+        data.clear();
     }
     let (clen, cflags, fds) = write_control(h, anc, flags)?;
     Ok(Received {
