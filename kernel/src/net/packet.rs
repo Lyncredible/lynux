@@ -543,7 +543,8 @@ impl PacketSocket {
         let ifindex = u32::from_le_bytes(b[..4].try_into().unwrap());
         let word = |i| u16::from_le_bytes([b[i], b[i + 1]]);
         let (ty, len) = (word(4), word(6) as usize);
-        let addr = v.get(8..8 + len).ok_or(EINVAL)?;
+        // At most a packet_mreq_max.
+        let addr = v[..v.len().min(40)].get(8..8 + len).ok_or(EINVAL)?;
         if add {
             self.link(ifindex).ok_or(ENODEV)?;
             if len > 6 {
@@ -1145,7 +1146,8 @@ impl Node for PacketSocket {
     /// Its memberships end with the last close, not in `drop`, which may run
     /// in `tap` with the stack locked. The newest first (packet_flush_mclist).
     fn release(&self) {
-        for m in core::mem::take(&mut *self.members.lock()).iter().rev() {
+        let ms = core::mem::take(&mut *self.members.lock());
+        for m in ms.iter().rev() {
             m.tell(&self.ns, false);
         }
     }
