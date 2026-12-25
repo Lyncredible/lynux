@@ -2473,6 +2473,17 @@ impl Fs {
 
     pub fn remount(&self, ro: bool) -> KResult<()> {
         if ro {
+            // A deleted file still in use has yet to be freed (Linux
+            // s_remove_count).
+            let live: Vec<u32> = (self.nodes.lock().iter())
+                .filter(|(_, w)| w.strong_count() > 0)
+                .map(|(&i, _)| i)
+                .collect();
+            let mut e = self.e.lock();
+            if !e.ro && live.iter().any(|&i| e.links(i).is_ok_and(|l| l == 0)) {
+                return Err(EBUSY);
+            }
+            drop(e);
             self.unmount()?;
             self.e.lock().ro = true;
         } else {

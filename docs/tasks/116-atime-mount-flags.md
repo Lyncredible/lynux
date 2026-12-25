@@ -35,3 +35,6 @@
   directory go (Linux: after).
 - [ ] A context past FSCONFIG_CMD_CREATE doesn't count as a user of its
   filesystem before fsmount.
+- [ ] ext: a ro boot leaves the orphan list alone (Linux cleans it), also when
+  remounted rw later; remounting a tmpfs ro with a deleted file in use is
+  EBUSY on Linux.

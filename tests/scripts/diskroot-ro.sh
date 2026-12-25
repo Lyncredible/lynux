@@ -12,6 +12,11 @@ grep -q ' / ext4 rw,noatime' /proc/mounts || fail "$(cat /proc/mounts)"
 exec 3>>/new
 mount -o remount,ro / 2>/dev/null && fail "ro with a file open for writing"
 exec 3>&-
+echo deleted > /old
+exec 4</old
+rm /old
+mount -o remount,ro / 2>/dev/null && fail "ro with a deleted file in use"
+exec 4<&-
 mount -o remount,ro / || fail "remount ro"
 touch /new2 2>/dev/null && fail "written after ro"
 [ "$(cat /new)" = written ] || fail content

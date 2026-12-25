@@ -102,5 +102,17 @@ int main(void) {
     wait(0);
     printf("umount /t %s\n", err(umount2("/t", MNT_DETACH)));
     show("last");
+    // By a descriptor from before a chroot into another mount.
+    printf("tmpfs %s\n", err(mount("none", "/t", "tmpfs", 0, 0)));
+    int top = open("/", O_PATH);
+    if (fork() == 0) {
+        unsigned long a[4] = {1, 0, 0, 0};
+        chroot("/t");
+        printf("by descriptor %s", err(syscall(SYS_mount_setattr, top, "", AT_EMPTY_PATH, a, sizeof a)));
+        printf(", create in the chroot %s\n", err(mkdir("/new3", 0755)));
+        _exit(0);
+    }
+    wait(0);
+    show("after it");
     puts("TEST PASS rootmnt");
 }

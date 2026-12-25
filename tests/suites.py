@@ -4282,6 +4282,9 @@ def register(test):
         'create EROFS, rw ok, create ok',
         'umount /t ok',
         'last: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'tmpfs ok',
+        'by descriptor ok, create in the chroot ok',
+        'after it: ro,noatime, rw, statvfs 1, create EROFS, chmod EROFS',
         'TEST PASS rootmnt',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Filesystem numbers and what outlives an unmount. Output as Linux 7.0's.
