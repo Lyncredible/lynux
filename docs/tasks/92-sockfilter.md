@@ -17,5 +17,7 @@ Was: SO_ATTACH_FILTER and friends were accepted and ignored.
   Unix streams are not filtered, as Linux.
 - [x] SO_ATTACH_BPF's checks: optlen 4, EPERM when locked, then the fd
   (no bpf(2): EBADF/EINVAL).
-- [ ] TCP segments; eBPF programs; reuseport groups.
-- Tests: `sockfilter`, `filteropts` (Linux output).
+- [x] TCP: each segment (header and payload, cap the header), before it is
+  processed; accepted connections copy the listener's.
+- [ ] Reuseport groups.
+- Tests: `sockfilter`, `filteropts`, `tcpfilter` (Linux output).

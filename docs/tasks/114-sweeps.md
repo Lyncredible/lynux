@@ -32,8 +32,13 @@ type x command):
   SO_DONTROUTE. IP_TOS doesn't set SO_PRIORITY; SO_MEMINFO counts no memory
   in use; net.core.{r,w}mem_max don't change the limits.
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
-- [ ] TCP_INFO returns 4 zero bytes; also TCP_CC_INFO, TCP_ULP,
-  TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and TCP_WINDOW_CLAMP's neighbours.
+- [x] TCP_INFO, from counts smoltcp keeps (`net/tcpinfo.rs`). Test: `tcpinfo`
+  (matches Linux).
+- [ ] TCP itself differs in what it shows: no timestamps, windows scaled by 3
+  (Linux 8), a minimum timeout of 1 s (200 ms). Not kept: the slow start
+  threshold, pacing, busy and limited times.
+- [ ] TCP_CC_INFO, TCP_ULP, TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and
+  TCP_WINDOW_CLAMP's neighbours.
 - [ ] ioctls: FIGETBSZ, FIOQSIZE, FS_IOC_GETVERSION, FS_IOC_FIEMAP's
   EOPNOTSUPP, the filesystem UUID; every ioctl on an O_PATH descriptor is
   EBADF (FIOCLEX too); epoll and urandom give EINVAL for unknown ones;

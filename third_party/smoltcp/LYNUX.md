@@ -17,6 +17,11 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`: `Socket::set_probe_timeout`, a timeout counted from
   the first zero window probe (TCP_USER_TIMEOUT); the first probe goes
   after Linux's RTO (`RttEstimator::probe_delay`).
+- `src/socket/tcp.rs`: `Socket::info` and its `Stats`, the counts TCP_INFO
+  shows.
+- `src/socket/tcp.rs`, `src/iface/interface/tcp.rs`: `Socket::set_filter`
+  (SO_ATTACH_FILTER); a segment for no socket is reset even if a raw
+  socket got a copy.
 
 Check against the release:
 

@@ -35,6 +35,7 @@ pub mod raw;
 pub mod rxmeta;
 pub mod socket;
 pub mod sockopt;
+pub mod tcpinfo;
 pub mod timeout;
 pub mod tpacket;
 pub mod unix;
@@ -626,7 +627,7 @@ const STACK_MTU: usize = u16::MAX as usize;
 
 pub const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
-fn now() -> Instant {
+pub(super) fn now() -> Instant {
     Instant::from_micros((crate::arch::time::monotonic_ns() / 1000) as i64)
 }
 
@@ -722,11 +723,16 @@ impl Stack {
             // Connections just established copy the listener's options.
             for &h in &q.handles {
                 if !q.snaps.contains_key(&h) && ListenQ::ready(socks, h) {
-                    q.snaps.insert(h, q.snap.lock().clone());
+                    let own = q.snap.lock().clone().own();
+                    socks
+                        .get_mut::<tcp::Socket>(h)
+                        .set_filter(own.filter.for_tcp());
+                    q.snaps.insert(h, own);
                 }
             }
             for _ in listening..want {
                 let mut t = socket::InetSocket::new_tcp(q.tune);
+                t.set_filter(q.snap.lock().filter.for_tcp());
                 if t.listen(q.ep).is_err() {
                     break;
                 }
