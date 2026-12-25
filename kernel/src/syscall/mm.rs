@@ -60,7 +60,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     // The top bits are MAP_HUGE_* sizes from the caller; inside they mark
     // the descriptor's access, so they are cleared here.
     let sizelog = flags >> 26;
-    let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
+    let mut flags =
+        flags & !(MAP_NOMAYWRITE | crate::mm::vm::MAP_NOMAYEXEC | MAP_FREAD | MAP_FWRITE);
     // Linux's order: the offset (x86 sys_mmap), the fd of a file mapping
     // (ksys_mmap_pgoff, EBADF), then the length and type (do_mmap).
     if off & (PAGE - 1) != 0 {
@@ -110,6 +111,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if let Some(m) = f.node.as_any().downcast_ref::<crate::bpf::map::MapNode>() {
                 m.mmap_prep(ty == MAP_SHARED, prot & PROT_WRITE != 0)?;
             }
+            if k == Kind::File && f.mnt().get() & crate::fs::path::ATTR_NOEXEC != 0 {
+                if prot & PROT_EXEC != 0 {
+                    return Err(EPERM);
+                }
+                flags |= crate::mm::vm::MAP_NOMAYEXEC;
+            }
             f.node.mmap_check(off, len)?;
             let node = f
                 .node
@@ -130,12 +137,6 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             }
             if ty == MAP_SHARED && (!f.writable() || write_sealed) {
                 flags |= MAP_NOMAYWRITE;
-            }
-            if k == Kind::File && crate::fs::perm::noexec(&f.cur_path()) {
-                if prot & PROT_EXEC != 0 {
-                    return Err(EPERM);
-                }
-                flags |= crate::mm::vm::MAP_NOMAYEXEC;
             }
             if f.readable() {
                 flags |= crate::mm::vm::MAP_FREAD;

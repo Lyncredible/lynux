@@ -444,7 +444,7 @@ pub trait Node: Send + Sync {
         None
     }
     /// "Magic" symlinks (/proc/PID/fd/N) resolve directly to an object.
-    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+    fn magic_link(&self) -> Option<MagicTarget> {
         None
     }
     /// A symlink that refuses to be followed (get_link's error).
@@ -526,9 +526,12 @@ impl Node for MappedPages {
     }
 }
 
+/// What a magic link leads to: the object, its path and mount's flags.
+pub type MagicTarget = (Arc<dyn Node>, String, Arc<path::MntFlags>);
+
 /// Record an access of `node` (Linux touch_atime), as its mount's flags
-/// say; `path` is asked for only when they matter.
-pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
+/// (`mnt`, asked for only when they matter) say.
+pub fn touch_atime(node: &dyn Node, mnt: impl FnOnce() -> u64) {
     let Some(times) = node.access_times() else {
         return;
     };
@@ -539,7 +542,7 @@ pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
     if !due && !path::attr_used(path::ATTR_STRICTATIME) || a == (now.sec, now.nsec) {
         return;
     }
-    let f = path::attrs_at(&path());
+    let f = mnt();
     if f & (path::ATTR_RDONLY | path::ATTR_NOATIME) != 0
         || f & path::ATTR_NODIRATIME != 0 && node.kind() == Kind::Dir
         || f & path::ATTR_STRICTATIME == 0 && !due

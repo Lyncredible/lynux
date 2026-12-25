@@ -339,14 +339,14 @@ pub fn sys_execve(
     flags: u32,
 ) -> KResult<u64> {
     let p = uaccess::read_cstr(path, 4096)?;
-    let (node, canon) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    let (node, canon, mnt) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let f = file(dirfd)?;
-        (f.node.clone(), f.cur_path())
+        (f.node.clone(), f.cur_path(), f.mnt().get())
     } else {
         let r = lookup_at(dirfd, &p, true)?;
-        (r.node, r.path)
+        (r.node, r.path, r.mnt.get())
     };
-    crate::fs::perm::may_exec(&*node, &canon)?;
+    crate::fs::perm::may_exec(&*node, mnt)?;
     crate::landlock::check_path(
         &canon,
         Some(&node),
@@ -375,18 +375,19 @@ pub fn sys_execve(
         exe_live,
         execfd,
         creds,
-    } = crate::exec::resolve_script(node, shown, canon.clone(), argv)?;
+        mnt,
+    } = crate::exec::resolve_script(node, shown, canon.clone(), mnt, argv)?;
     // Only the final interpreter can confer set-ID credentials, or a
     // binfmt_misc C entry's binary (bprm_creds_from_file). Stage them
     // privately for the ELF auxv, including on load failure.
-    let (cnode, cpath) = match &creds {
-        Some((n, p)) => (n.clone(), p.clone()),
-        None => (node.clone(), exe.clone().unwrap_or(canon.clone())),
+    let (cnode, cmnt) = match &creds {
+        Some((n, m)) => (n.clone(), *m),
+        None => (node.clone(), mnt),
     };
     let st = cnode.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
-    let nosuid = crate::fs::path::attrs_at(&cpath) & crate::fs::path::ATTR_NOSUID != 0;
+    let nosuid = cmnt & crate::fs::path::ATTR_NOSUID != 0;
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0

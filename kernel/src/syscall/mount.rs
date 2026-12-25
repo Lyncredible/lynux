@@ -16,6 +16,7 @@ const MS_NODIRATIME: u64 = 2048;
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
 const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
 const MS_MOVE: u64 = 8192;
 /// Propagation changes (MS_SHARED/PRIVATE/SLAVE/UNBINDABLE): accepted, no-op.
 const MS_PROPAGATION: u64 = (1 << 20) | (1 << 18) | (1 << 19) | (1 << 17);
@@ -279,12 +280,16 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
-        let info = MountInfo::bind_of(
-            &path::abs_path(&rp, &s.path),
-            path::abs_path(&rp, &t.path),
-            dev,
-        );
-        path::mount(t.node, s.node, info);
+        let from = super::mountapi::ns_path(&s.path);
+        if flags & MS_REC == 0 && from.as_deref().is_some_and(path::has_locked_below) {
+            return Err(EINVAL);
+        }
+        let info = super::mountapi::clone_info(from, &s.path, dev, &s.mnt);
+        let info = MountInfo {
+            target: path::abs_path(&rp, &t.path),
+            ..info
+        };
+        path::mount_with(t.node, s.node, info, s.mnt.copy());
         return Ok(0);
     }
     let opts = data_opts(&ty, data)?;
@@ -328,6 +333,9 @@ pub(super) fn new_fs(
             let st = s.node.stat();
             if Kind::from_mode(st.mode) != Kind::BlockDev {
                 return Err(ENOTBLK);
+            }
+            if s.mnt.get() & path::ATTR_NODEV != 0 {
+                return Err(EACCES);
             }
             let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
             // One live filesystem per disk, including lazily detached ones.
@@ -513,7 +521,7 @@ pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
 }
 
 /// `path`: how the caller got to `node`, for its mount's flags.
-fn put_statfs(node: &Arc<dyn Node>, path: &str, buf: u64) -> KResult<u64> {
+fn put_statfs(node: &Arc<dyn Node>, mnt: u64, buf: u64) -> KResult<u64> {
     let s = statfs_of(node);
     let mut b = [0u8; 120];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -528,7 +536,7 @@ fn put_statfs(node: &Arc<dyn Node>, path: &str, buf: u64) -> KResult<u64> {
     put(64, s.namelen);
     put(72, s.bsize); // f_frsize
     const ST_VALID: u64 = 0x20;
-    let mnt = path::attr_statfs(path::attrs_at(path));
+    let mnt = path::attr_statfs(mnt);
     put(80, s.flags | mnt | ST_VALID);
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
@@ -537,12 +545,12 @@ fn put_statfs(node: &Arc<dyn Node>, path: &str, buf: u64) -> KResult<u64> {
 pub fn sys_statfs(p: u64, buf: u64) -> KResult<u64> {
     let s = uaccess::read_cstr(p, 4096)?;
     let n = lookup_at(AT_FDCWD, &s, true)?;
-    put_statfs(&n.node, &n.path, buf)
+    put_statfs(&n.node, n.mnt.get(), buf)
 }
 
 pub fn sys_fstatfs(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
-    put_statfs(&f.node, &f.cur_path(), buf)
+    put_statfs(&f.node, f.mnt().get(), buf)
 }
 
 /// reboot(2): power off / restart / halt end the VM after flushing filesystems.
