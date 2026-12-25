@@ -4311,6 +4311,8 @@ def register(test):
         'cgroup2 readonly: rw ro',
         'cgroup2 after fsmount: rw rw',
         'reconfigure ok',
+        'cgroup2 after rmdir: rw rw',
+        'reconfigure ok',
         'cgroup2 after with a file open: rw ro',
         'cgroup2 after without: rw rw',
         'reconfigure ok',

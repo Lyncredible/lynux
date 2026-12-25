@@ -79,6 +79,13 @@ static void users(void) {
     umount(at);
     attach("cgroup2", at);
     show("cgroup2 after fsmount", at);
+    // Nor does having removed something there.
+    mkdir("/t/cgroup2/x", 0755);
+    rmdir("/t/cgroup2/x");
+    readonly(at);
+    umount(at);
+    attach("cgroup2", at);
+    show("cgroup2 after rmdir", at);
     readonly(at);
     int f = open("/t/cgroup2/cgroup.procs", O_RDONLY);
     umount2(at, MNT_DETACH);
