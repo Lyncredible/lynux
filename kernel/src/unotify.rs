@@ -212,9 +212,13 @@ impl Listener {
                     // Interrupted: withdrawn; the syscall restarts.
                     let mut i = self.inner.lock();
                     if let Some(pos) = i.notifs.iter().position(|n| n.id == id) {
-                        i.notifs.remove(pos).refuse();
+                        let n = i.notifs.remove(pos);
+                        // Its files are closed without the lock.
+                        drop(i);
+                        n.refuse();
+                    } else {
+                        drop(i);
                     }
-                    drop(i);
                     self.changed();
                     return Outcome::Ret(err(ERESTARTSYS));
                 }
@@ -341,7 +345,9 @@ impl Listener {
         let mut i = self.inner.lock();
         for n in i.notifs.iter_mut() {
             if let Some(p) = n.addfd.iter().position(|a| Arc::ptr_eq(&a.res, &res)) {
-                n.addfd.remove(p);
+                let a = n.addfd.remove(p);
+                drop(i);
+                drop(a); // closes its file, perhaps: not under the lock
                 return Err(ERESTARTSYS);
             }
         }

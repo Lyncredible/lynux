@@ -1,5 +1,5 @@
-// SECCOMP_IOCTL_NOTIF_ADDFD with SEND when the descriptor can't be installed,
-// and several of them queued.
+// SECCOMP_IOCTL_NOTIF_ADDFD, with and without SEND, when the descriptor can't
+// be installed: the notification still takes a reply.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
