@@ -244,8 +244,8 @@ int main(void) {
     addr(1, "10.4.9.1", 24, 1);
     use("10.4.9.7");
     // Groups and broadcast addresses in lo's subnets are neither.
-    static const char *const wide[][2] = {{"224.0.0.1", "24"}, {"10.4.3.1", "0"}};
-    for (int i = 0; i < 2; i++) {
+    static const char *const wide[][2] = {{"224.0.0.1", "24"}, {"10.4.3.1", "0"}, {"0.1.2.3", "24"}};
+    for (int i = 0; i < 3; i++) {
         addr(0, wide[i][0], atoi(wide[i][1]), 1);
         for (int down = 0; down < 2; down++) {
             if (down)

@@ -86,8 +86,11 @@ type x command):
   and its dump filters, NLM_F_ECHO, RTM_F_FIB_MATCH (`net/nlcheck.rs`). Test
   `nlopts` matches Linux.
 - [ ] NETLINK_BROADCAST_ERROR and LISTEN_ALL_NSID are kept, not acted on.
-  IPv6 routes by source are refused; lookups ignore RTA_IIF, the mark and
-  the ports; bulk deletes aren't known for any type.
+  IPv6 routes by source are refused; bulk deletes aren't known for any
+  type.
+- [x] Route lookups with RTA_IIF (`net/inroute.rs`), a mark and a TOS. Test
+  `rtlookup` matches Linux.
+- [ ] Policy rules: the first ones are listed, none can be added or removed.
 - [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
   gateways, types that refuse, preferred sources, notifications. Test
   `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
@@ -108,7 +111,7 @@ type x command):
   netlink socket's queue (ENOBUFS).
 - [ ] IPv4 routes: what Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
-  At most 2048 routes; ones with a TOS, and a THROW in main with routes in
+  At most 2048 routes; ones with a TOS (but in lookups), and a THROW in main with routes in
   table 253, aren't followed as Linux does.
 - [ ] ARP: one request a second for all neighbours together (smoltcp), and a
   datagram whose neighbour doesn't answer holds up the socket's later ones.

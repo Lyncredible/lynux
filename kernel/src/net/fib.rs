@@ -121,7 +121,12 @@ impl Entry {
         self.ways.iter().filter(fits).cloned().collect()
     }
 
-    fn uses(&self, oif: u32) -> bool {
+    /// Without a gateway.
+    pub(super) fn direct(&self) -> bool {
+        self.gw.is_none() && self.ways.iter().all(|w| w.gw.is_none())
+    }
+
+    pub(super) fn uses(&self, oif: u32) -> bool {
         match self.ways.is_empty() {
             true => self.oif == oif,
             false => self.ways.iter().any(|w| w.oif == oif && !w.dead),
@@ -270,20 +275,22 @@ impl Fib {
     }
 
     /// The route of a table that one to `dst` through `oif` (0: any) follows.
-    pub(super) fn find(&self, dst: Ipv4Addr, oif: u32) -> KResult<Option<&Entry>> {
-        self.lookup(dst, oif, SCOPE_UNIVERSE)
+    pub(super) fn find(&self, dst: Ipv4Addr, oif: u32, tos: u8) -> KResult<Option<&Entry>> {
+        self.lookup(dst, oif, SCOPE_UNIVERSE, tos)
     }
 
     /// The best route to `dst` through `oif` (0: any), of a scope of at
-    /// least `scope`. None: no route.
-    fn lookup(&self, dst: Ipv4Addr, oif: u32, scope: u8) -> KResult<Option<&Entry>> {
+    /// least `scope`, for packets with `tos`. None: no route.
+    fn lookup(&self, dst: Ipv4Addr, oif: u32, scope: u8, tos: u8) -> KResult<Option<&Entry>> {
         for table in [MAIN, DEFAULT] {
             let mut fits: Vec<&Entry> = (self.list.iter())
-                .filter(|e| e.table == table && e.tos == 0 && e.dst.contains_addr(&dst))
+                .filter(|e| e.table == table && e.dst.contains_addr(&dst))
+                // IPTOS_RT_MASK
+                .filter(|e| e.tos == 0 || e.tos == tos & 0x1c)
                 .filter(|e| e.scope >= scope)
                 .collect();
             // Stable: equal ones stay in order.
-            fits.sort_by_key(|e| (Reverse(e.dst.prefix_len()), e.metric));
+            fits.sort_by_key(|e| (Reverse((e.dst.prefix_len(), e.tos)), e.metric));
             for e in fits {
                 if let Some(err) = refusal(e.ty) {
                     return Err(err);
@@ -418,7 +425,7 @@ fn select(links: &[Link], oif: u32, dst: Option<Ipv4Addr>, scope: u8) -> Option<
 
 /// What the local table says of `ip`: this host's (with the address to
 /// send from), or a broadcast address; and on which interface.
-fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
+pub(super) fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
     let on = links.iter().filter(|l| oif == 0 || l.index == oif);
     let hit = |ty, l: &Link, src| Hit {
         ty,
@@ -459,6 +466,11 @@ impl NetNs {
     /// The route to `dst` out of interface `oif` (0: any), as
     /// ip_route_output_key.
     pub fn route(&self, dst: Ipv4Addr, oif: u32) -> KResult<Hit> {
+        self.route_tos(dst, oif, 0)
+    }
+
+    /// `route` for packets with `tos`.
+    pub fn route_tos(&self, dst: Ipv4Addr, oif: u32, tos: u8) -> KResult<Hit> {
         let links = self.links.lock();
         if oif != 0 && !links.iter().any(|l| l.index == oif && l.up) {
             return Err(ENETUNREACH);
@@ -485,7 +497,7 @@ impl NetNs {
             return Ok(h);
         }
         let fib = self.fib.lock();
-        let Some(e) = fib.lookup(dst, oif, SCOPE_UNIVERSE)? else {
+        let Some(e) = fib.lookup(dst, oif, SCOPE_UNIVERSE, tos)? else {
             if oif == 0 {
                 return Err(ENETUNREACH);
             }
@@ -528,7 +540,7 @@ impl NetNs {
         if let Some(h) = local(&links, ip, 0) {
             return h.ty;
         }
-        match self.fib.lock().lookup(ip, 0, SCOPE_UNIVERSE) {
+        match self.fib.lock().lookup(ip, 0, SCOPE_UNIVERSE, 0) {
             Ok(Some(e)) => e.ty,
             _ => UNICAST,
         }
@@ -539,7 +551,7 @@ impl NetNs {
     pub fn on_link(&self, dst: Ipv4Addr) -> bool {
         let links = self.links.lock();
         local(&links, dst, 0).is_some()
-            || matches!(self.fib.lock().lookup(dst, 0, SCOPE_LINK), Ok(Some(_)))
+            || matches!(self.fib.lock().lookup(dst, 0, SCOPE_LINK, 0), Ok(Some(_)))
     }
 
     /// Check a way of a new route of scope `scope` (fib_check_nh).
@@ -564,7 +576,7 @@ impl NetNs {
                 let far = (scope + 1).max(SCOPE_LINK);
                 let hit = match local(links, gw, w.oif) {
                     Some(h) => Some((h.ty, h.oif)),
-                    None => (self.fib.lock().lookup(gw, w.oif, far))
+                    None => (self.fib.lock().lookup(gw, w.oif, far, 0))
                         .map_err(bad_gw)?
                         .map(|r| (r.ty, r.oif)),
                 };
