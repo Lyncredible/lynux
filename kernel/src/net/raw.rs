@@ -50,6 +50,8 @@ struct St {
     tx: Option<SocketHandle>,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
+    /// IPv6: the source since a connect.
+    local: Option<IpAddress>,
     hdrincl: bool,
     ttl: u8,
     icmp_filter: u32,
@@ -281,9 +283,12 @@ impl RawSocket {
 
     /// The source address for packets to `dest`: the bound address, else
     /// the route's.
-    fn source(&self, bound: Option<IpAddress>, dest: IpAddress) -> KResult<IpAddress> {
-        if let Some(a) = bound.filter(|&b| !self.ns.is_broadcast(b)) {
+    fn source(&self, st: &St, dest: IpAddress, oif: u32) -> KResult<IpAddress> {
+        if let Some(a) = st.bound.or(st.local).filter(|&b| !self.ns.is_broadcast(b)) {
             return Ok(a);
+        }
+        if let IpAddress::Ipv6(a) = dest {
+            return self.ns.source6(a, oif);
         }
         super::netlink::lookup_route(&self.ns, dest, 0)?
             .src
@@ -291,29 +296,29 @@ impl RawSocket {
     }
 
     /// The MTU of the link packets to `dest` leave by.
-    fn mtu(&self, dest: IpAddress) -> u32 {
+    fn mtu(&self, dest: IpAddress, oif: u32) -> u32 {
         let links = self.ns.links.lock().clone();
-        super::netlink::lookup_route(&self.ns, dest, 0)
+        super::netlink::lookup_route(&self.ns, dest, oif)
             .ok()
             .and_then(|r| links.iter().find(|l| l.index == r.oif).map(|l| l.mtu))
             .unwrap_or(u32::MAX)
     }
 
     /// The packet to send for `buf` to `dest`; `proto`: the IPv6 next
-    /// header.
-    fn build(&self, st: &St, buf: &[u8], dest: IpAddress, proto: u8) -> KResult<Vec<u8>> {
+    /// header; `oif`: the interface it leaves by (0: any).
+    fn build(&self, st: &St, buf: &[u8], dest: IpAddress, proto: u8, oif: u32) -> KResult<Vec<u8>> {
         if self.v6 && st.hdrincl {
             // The caller's IPv6 header, sent as is (rawv6_send_hdrinc).
             if buf.len() < 40 {
                 return Err(EINVAL);
             }
-            if buf.len() as u64 > self.mtu(dest) as u64 {
+            if buf.len() as u64 > self.mtu(dest, oif) as u64 {
                 return Err(EMSGSIZE);
             }
             return Ok(buf.to_vec());
         }
         if self.v6 {
-            let (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) = (self.source(st.bound, dest)?, dest)
+            let (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) = (self.source(st, dest, oif)?, dest)
             else {
                 return Err(EAFNOSUPPORT);
             };
@@ -343,7 +348,7 @@ impl RawSocket {
         if st.hdrincl {
             // The caller's header; the kernel fills in the total length,
             // the source if 0, the identification if 0 and the checksum.
-            if buf.len() > 65535 || buf.len() as u64 > self.mtu(dest) as u64 {
+            if buf.len() > 65535 || buf.len() as u64 > self.mtu(dest, oif) as u64 {
                 return Err(EMSGSIZE);
             }
             let ihl = buf.first().map_or(0, |b| (b & 15) as usize * 4);
@@ -354,7 +359,7 @@ impl RawSocket {
             let tot = (p.len() as u16).to_be_bytes();
             p[2..4].copy_from_slice(&tot);
             if p[12..16] == [0; 4]
-                && let IpAddress::Ipv4(s) = self.source(st.bound, dest)?
+                && let IpAddress::Ipv4(s) = self.source(st, dest, oif)?
             {
                 p[12..16].copy_from_slice(&s.octets());
             }
@@ -370,7 +375,7 @@ impl RawSocket {
         if buf.len() + 20 > 65535 {
             return Err(EMSGSIZE);
         }
-        let (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) = (self.source(st.bound, dest)?, dest) else {
+        let (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) = (self.source(st, dest, oif)?, dest) else {
             return Err(EAFNOSUPPORT);
         };
         let mut p = Vec::with_capacity(20 + buf.len());
@@ -419,6 +424,12 @@ impl SocketOps for RawSocket {
     }
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let ip = self.ip_of(&addr)?;
+        if let IpAddress::Ipv6(a) = ip
+            && !a.is_unspecified()
+        {
+            self.timeouts.opts.take_scope(&addr, false, 0)?;
+            self.ns.check_own6(a, self.timeouts.opts.dev())?;
+        }
         if !ip.is_unspecified() && !self.ns.is_local(ip) && !self.ns.is_broadcast(ip) {
             return Err(EADDRNOTAVAIL);
         }
@@ -430,10 +441,22 @@ impl SocketOps for RawSocket {
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
         if let SockAddr::Unspec = addr {
-            self.st.lock().remote = None;
+            self.timeouts.opts.set_dev(0);
+            let mut st = self.st.lock();
+            (st.remote, st.local) = (None, None);
             return Ok(());
         }
         let ip = self.ip_of(&addr)?;
+        if self.v6 {
+            // ip6_datagram_connect
+            self.timeouts.opts.take_scope(&addr, true, 0)?;
+        }
+        // Kept until a disconnect.
+        if let IpAddress::Ipv6(a) = ip {
+            let src = self.ns.source6(a, self.timeouts.opts.dev())?;
+            let mut st = self.st.lock();
+            st.local = st.local.or(Some(src));
+        }
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.rx(&mut st);
@@ -476,7 +499,12 @@ impl SocketOps for RawSocket {
         use super::sockopt::{BROADCAST, DONTROUTE};
         let on = |o| self.timeouts.opts.on(o);
         let direct = f & 4 != 0 || on(DONTROUTE); // MSG_DONTROUTE
-        self.ns.routable(dest)?;
+        let oif = match (self.v6, to.as_ref().map_or(0, super::scope::scope_of)) {
+            (false, _) => 0,
+            (true, 0) => self.timeouts.opts.dev(),
+            (true, i) => i,
+        };
+        super::netlink::lookup_route(&self.ns, dest, oif)?;
         if direct && matches!(dest, IpAddress::Ipv4(a) if !self.ns.on_link(a)) {
             return Err(ENETUNREACH);
         }
@@ -485,7 +513,7 @@ impl SocketOps for RawSocket {
         }
         let (pkt, h) = {
             let mut st = self.st.lock();
-            let pkt = self.build(&st, buf, dest, proto)?;
+            let pkt = self.build(&st, buf, dest, proto, oif)?;
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
         };
@@ -538,7 +566,7 @@ impl SocketOps for RawSocket {
         let ret = if flags & MSG_TRUNC != 0 { pkt.len() } else { n };
         let addr = match from {
             IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
-            IpAddress::Ipv6(a) => SockAddr::Inet6(a, 0, 0),
+            IpAddress::Ipv6(a) => self.ns.sender(SockAddr::Inet6(a, 0, 0)),
         };
         Ok((ret, addr, mf))
     }
@@ -561,15 +589,15 @@ impl SocketOps for RawSocket {
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
         let port = self.proto as u16;
-        Ok(match st.bound.unwrap_or_else(|| self.any()) {
+        Ok(match st.bound.or(st.local).unwrap_or_else(|| self.any()) {
             IpAddress::Ipv4(a) => SockAddr::Inet(a, port),
-            IpAddress::Ipv6(a) => SockAddr::Inet6(a, port, 0),
+            IpAddress::Ipv6(a) => self.timeouts.opts.scoped(SockAddr::Inet6(a, port, 0)),
         })
     }
     fn peername(&self) -> KResult<SockAddr> {
         match self.st.lock().remote.ok_or(ENOTCONN)? {
             IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, 0)),
-            IpAddress::Ipv6(a) => Ok(SockAddr::Inet6(a, 0, 0)),
+            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, 0, 0))),
         }
     }
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {

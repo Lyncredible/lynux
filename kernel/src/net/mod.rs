@@ -17,6 +17,7 @@ pub mod optnames;
 pub mod packet;
 pub mod procnet;
 pub mod rtnotify;
+pub mod scope;
 
 /// Live sockets of every kind (Linux's sock_inode_cache objects).
 pub static SOCKETS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

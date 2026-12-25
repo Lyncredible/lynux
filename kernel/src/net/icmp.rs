@@ -41,6 +41,8 @@ struct St {
     ident: u16,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
+    /// IPv6: the source since a connect.
+    local: Option<IpAddress>,
     recvttl: bool,
 }
 
@@ -300,7 +302,23 @@ impl SocketOps for IcmpSocket {
         self.ns.clone()
     }
     fn bind(&self, addr: SockAddr) -> KResult<()> {
+        let given = addr.clone();
         let (ip, ident) = self.ip_of(addr)?;
+        // ping_check_bind_addr: only a bind that works sets the device.
+        let scope = super::scope::scope_of(&given);
+        if let IpAddress::Ipv6(a) = ip
+            && !a.is_unspecified()
+        {
+            if a.is_multicast() || scope == 0 && super::scope::needs_scope(a) {
+                return Err(EINVAL);
+            }
+            let dev = if scope != 0 {
+                scope
+            } else {
+                self.timeouts.opts.dev()
+            };
+            self.ns.check_own6(a, dev)?;
+        }
         if !ip.is_unspecified() && !self.ns.is_local(ip) {
             return Err(EADDRNOTAVAIL);
         }
@@ -312,15 +330,32 @@ impl SocketOps for IcmpSocket {
         st.ident = ident;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
+        if scope != 0 {
+            self.timeouts.opts.set_dev(scope);
+        }
         Ok(())
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
         if let SockAddr::Unspec = addr {
-            self.st.lock().remote = None;
+            self.timeouts.opts.set_dev(0);
+            let mut st = self.st.lock();
+            (st.remote, st.local) = (None, None);
             return Ok(());
         }
+        if self.v6 {
+            // ip6_datagram_connect
+            self.timeouts.opts.take_scope(&addr, true, 0)?;
+        }
         let (ip, _) = self.ip_of(addr)?;
-        self.ns.routable(ip)?;
+        if !self.v6 {
+            self.ns.routable(ip)?;
+        }
+        // Kept until a disconnect.
+        if let IpAddress::Ipv6(a) = ip {
+            let src = self.ns.source6(a, self.timeouts.opts.dev())?;
+            let mut st = self.st.lock();
+            st.local = st.local.or(Some(src));
+        }
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.handle(&mut st)?;
@@ -335,8 +370,12 @@ impl SocketOps for IcmpSocket {
     }
     fn sendto(&self, buf: &[u8], flags: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
         let nb = nb || flags & MSG_DONTWAIT != 0;
+        let mut oif = 0;
         let dest = match to {
-            Some(a) => self.ip_of(a)?.0,
+            Some(a) => {
+                oif = super::scope::scope_of(&a);
+                self.ip_of(a)?.0
+            }
             None => self.st.lock().remote.ok_or(EDESTADDRREQ)?,
         };
         self.lo.take(&self.ns, dest)?;
@@ -355,16 +394,27 @@ impl SocketOps for IcmpSocket {
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
         }
-        self.ns.routable(dest)?;
+        if let IpAddress::Ipv6(a) = dest {
+            if oif == 0 {
+                oif = self.timeouts.opts.dev();
+            }
+            if oif == 0 && super::scope::needs_scope(a) {
+                return Err(EINVAL);
+            }
+            self.ns.route6(a, oif)?;
+        } else {
+            self.ns.routable(dest)?;
+        }
         let h = self.handle(&mut self.st.lock())?;
         let (ident, bound) = {
             let st = self.st.lock();
-            (st.ident, st.bound)
+            (st.ident, st.bound.or(st.local))
         };
         // The bound address, else the route's preferred source.
-        let src = match bound {
-            Some(a) => a,
-            None => super::netlink::lookup_route(&self.ns, dest, 0)?
+        let src = match (bound, dest) {
+            (Some(a), _) => a,
+            (None, IpAddress::Ipv6(a)) => self.ns.source6(a, oif)?,
+            _ => super::netlink::lookup_route(&self.ns, dest, 0)?
                 .src
                 .ok_or(ENETUNREACH)?,
         };
@@ -414,7 +464,7 @@ impl SocketOps for IcmpSocket {
         let ret = if flags & MSG_TRUNC != 0 { pkt.len() } else { n };
         let addr = match from {
             IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
-            IpAddress::Ipv6(a) => SockAddr::Inet6(a, 0, 0),
+            IpAddress::Ipv6(a) => self.ns.sender(SockAddr::Inet6(a, 0, 0)),
         };
         let mut anc = Ancillary::default();
         if recvttl {
@@ -430,16 +480,16 @@ impl SocketOps for IcmpSocket {
     }
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
-        let ip = st.bound.unwrap_or_else(|| self.any());
+        let ip = st.bound.or(st.local).unwrap_or_else(|| self.any());
         Ok(match ip {
             IpAddress::Ipv4(a) => SockAddr::Inet(a, st.ident),
-            IpAddress::Ipv6(a) => SockAddr::Inet6(a, st.ident, 0),
+            IpAddress::Ipv6(a) => self.timeouts.opts.scoped(SockAddr::Inet6(a, st.ident, 0)),
         })
     }
     fn peername(&self) -> KResult<SockAddr> {
         match self.st.lock().remote.ok_or(ENOTCONN)? {
             IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, 0)),
-            IpAddress::Ipv6(a) => Ok(SockAddr::Inet6(a, 0, 0)),
+            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, 0, 0))),
         }
     }
     fn filter(&self) -> Option<&super::filter::SockFilter> {

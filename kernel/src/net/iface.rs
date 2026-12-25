@@ -18,6 +18,7 @@ const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
 const SIOCGIFADDR: u32 = 0x8915;
 const SIOCSIFADDR: u32 = 0x8916;
+const SIOCDIFADDR: u32 = 0x8936;
 const SIOCGIFDSTADDR: u32 = 0x8917;
 const SIOCSIFDSTADDR: u32 = 0x8918;
 const SIOCGIFBRDADDR: u32 = 0x8919;
@@ -43,6 +44,7 @@ pub fn is_ifreq(cmd: u32) -> bool {
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
                 | SIOCETHTOOL
+                | SIOCDIFADDR
                 | SIOCADDRT
                 | SIOCDELRT
     )
@@ -59,9 +61,61 @@ fn name_of(r: &[u8; IFREQ]) -> &[u8] {
     &r[..n]
 }
 
+/// The ioctls of IPv4 addresses, which only AF_INET and AF_PACKET sockets
+/// have; an IPv6 one has SIOCSIFADDR and SIOCDIFADDR of its own.
+pub fn is_addr(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        SIOCGIFADDR | SIOCDIFADDR | SIOCSIFADDR..=SIOCSIFNETMASK
+    )
+}
+
+/// SIOCSIFADDR and SIOCDIFADDR on an IPv6 socket, with a struct in6_ifreq
+/// (addrconf_add_ifaddr, addrconf_del_ifaddr).
+pub fn ioctl6(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
+    if !matches!(cmd, SIOCSIFADDR | SIOCDIFADDR) {
+        return Err(ENOTTY);
+    }
+    if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+        return Err(EPERM);
+    }
+    let r: [u8; 24] = uaccess::read(arg)?;
+    let ip = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&r[..16]).unwrap());
+    let int = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+    let plen = u8::try_from(int(16)).ok().filter(|p| *p <= 128);
+    let plen = plen.ok_or(EINVAL)?;
+    {
+        let mut links = ns.links.lock();
+        let total: usize = links.iter().map(|l| l.addrs.len()).sum();
+        let l = (links.iter_mut().find(|l| l.index == int(20))).ok_or(ENODEV)?;
+        let at = l.addrs.iter().position(|a| a.address() == ip.into());
+        if cmd == SIOCDIFADDR {
+            let i = at.filter(|&i| l.addrs[i].prefix_len() == plen);
+            ns.take_addr(l, i.ok_or(EADDRNOTAVAIL)?, Default::default());
+        } else {
+            if ip.is_multicast() || ip.is_unspecified() {
+                return Err(EADDRNOTAVAIL);
+            }
+            if at.is_some() {
+                return Err(EEXIST);
+            }
+            if total >= addr::MAX_ADDRS {
+                return Err(ENOBUFS);
+            }
+            let new = addr::Addr::new(smoltcp::wire::IpCidr::new(ip.into(), plen), l.name);
+            ns.put_addr(l, new, Default::default())?;
+        }
+    }
+    ns.sync_addrs();
+    Ok(0)
+}
+
 pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
     if cmd == SIOCGIFCONF {
         return ifconf(ns, arg);
+    }
+    if cmd == SIOCDIFADDR {
+        return Err(ENOTTY);
     }
     let mut r: [u8; IFREQ] = uaccess::read(arg)?;
     let admin = || match crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN)

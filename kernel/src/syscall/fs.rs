@@ -2050,6 +2050,11 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
                 10 => crate::net::fib6::ioctl(&s.netns(), c == 0x890b, arg),
                 _ => Err(ENOTTY),
             },
+            Some(s) if crate::net::iface::is_addr(c) => match s.domain() {
+                2 | 17 => crate::net::iface::ioctl(&s.netns(), cmd, arg),
+                10 => crate::net::iface::ioctl6(&s.netns(), cmd, arg),
+                _ => Err(ENOTTY),
+            },
             Some(s) => crate::net::iface::ioctl(&s.netns(), cmd, arg),
             None => f.node.ioctl(cmd, arg),
         },

@@ -758,15 +758,6 @@ fn family_mismatch(bound: Option<IpAddress>, dest: IpAddress) -> Option<Errno> {
 }
 
 /// Linux: sending/connecting to the unspecified address means the local host.
-/// Whether an address says nothing without an interface
-/// (__ipv6_addr_needs_scope_id): of link or interface scope.
-fn needs_scope(a: Ipv6Addr) -> bool {
-    match a.octets() {
-        [0xff, s, ..] => matches!(s & 15, 1 | 2),
-        _ => a.is_unicast_link_local(),
-    }
-}
-
 fn dest_ep(ip: IpAddress, port: u16) -> IpEndpoint {
     IpEndpoint::new(
         if ip.is_unspecified() {
@@ -1325,48 +1316,7 @@ impl InetSocket {
 
     /// The interface it is bound to; 0: none.
     fn dev(&self) -> u32 {
-        (self.timeouts.opts.get(super::sockopt::BINDTOIFINDEX)).unwrap_or(0) as u32
-    }
-
-    fn set_dev(&self, index: u32) {
-        (self.timeouts.opts).put(super::sockopt::BINDTOIFINDEX, index as i64);
-    }
-
-    /// Before a bind or `connect` to `a` with scope id `scope`: an address
-    /// of link scope binds the socket to its interface, and needs one.
-    fn take_scope(&self, a: Ipv6Addr, scope: u32, connect: bool) -> KResult<()> {
-        if !needs_scope(a) {
-            return Ok(());
-        }
-        let dev = self.dev();
-        if scope != 0 {
-            if connect && dev != 0 && dev != scope {
-                return Err(EINVAL);
-            }
-            self.set_dev(scope);
-        } else if connect && dev == 0 && a.is_multicast() {
-            self.set_dev(self.mc.st.lock().oif6);
-        }
-        match self.dev() {
-            0 => Err(EINVAL),
-            _ => Ok(()),
-        }
-    }
-
-    /// The address to send from to `a` out of `oif` (0: any).
-    fn source6(&self, a: Ipv6Addr, oif: u32) -> KResult<IpAddress> {
-        let e = self.ns.route6(a, oif)?;
-        e.src.map(IpAddress::Ipv6).ok_or(EADDRNOTAVAIL)
-    }
-
-    /// `a` with the scope id that getsockname and getpeername give it.
-    fn scoped(&self, a: SockAddr) -> SockAddr {
-        match a {
-            SockAddr::Inet6(ip, port, _) if needs_scope(ip) => {
-                SockAddr::Inet6(ip, port, self.dev())
-            }
-            a => a,
-        }
+        self.timeouts.opts.dev()
     }
 
     /// Whether there is a route to `ip`, under SO_DONTROUTE a direct one.
@@ -1482,11 +1432,7 @@ impl InetSocket {
         let mut scope = 0;
         let dest = match to {
             Some(a) => {
-                if let SockAddr::Inet6(a, _, s) = a
-                    && needs_scope(a)
-                {
-                    scope = s;
-                }
+                scope = super::scope::scope_of(&a);
                 let (ip, port) = self.ip_of(a)?;
                 let ep = dest_ep(ip, port);
                 self.lo.take(&self.ns, ep.addr)?;
@@ -1582,7 +1528,7 @@ impl InetSocket {
             && ctl.src.is_none()
             && bound.is_none_or(|b| self.is_group(b))
         {
-            ctl.src = Some(self.source6(a, ctl.oif)?);
+            ctl.src = Some(self.ns.source6(a, ctl.oif)?);
         }
         if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
             return Err(EINVAL);
@@ -2428,13 +2374,26 @@ impl InetSocket {
         let cut = if e.data.len() > n { MSG_TRUNC } else { 0 };
         let mut anc = Ancillary::default();
         anc.extra.push(e.cmsg(self.v6));
-        Ok((n, self.ep_addr(e.to), MSG_ERRQUEUE | cut, anc))
+        let from = self.ns.sender(self.ep_addr(e.to));
+        Ok((n, from, MSG_ERRQUEUE | cut, anc))
+    }
+
+    /// `udp_take`, with the sender's scope id.
+    fn udp_recv(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+        report: bool,
+    ) -> KResult<(usize, SockAddr, u32, RxMeta)> {
+        let (n, from, f, m) = self.udp_take(buf, flags, nonblock, report)?;
+        Ok((n, self.ns.sender(from), f, m))
     }
 
     /// Receive a UDP datagram, with what was learned about it.
     /// `report`: a pending error first, and SO_PEEK_OFF goes (not for
     /// FIONREAD).
-    fn udp_recv(
+    fn udp_take(
         &self,
         buf: &mut [u8],
         flags: u32,
@@ -2697,10 +2656,7 @@ impl SocketOps for InetSocket {
     }
 
     fn bind(&self, addr: SockAddr) -> KResult<()> {
-        let scope = match addr {
-            SockAddr::Inet6(_, _, s) => s,
-            _ => 0,
-        };
+        let given = addr.clone();
         let (ip, port) = self.ip_of(addr)?;
         if self.stream {
             crate::landlock::check_port(port, crate::landlock::NET_BIND_TCP)?;
@@ -2711,7 +2667,10 @@ impl SocketOps for InetSocket {
             if self.stream && a.is_multicast() {
                 return Err(EINVAL);
             }
-            self.take_scope(a, scope, false)?;
+            if self.st.lock().port != 0 {
+                return Err(EINVAL);
+            }
+            self.timeouts.opts.take_scope(&given, false, 0)?;
             self.ns.check_own6(a, self.dev())?;
         }
         let local =
@@ -2736,17 +2695,30 @@ impl SocketOps for InetSocket {
     }
 
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
-        if let SockAddr::Inet6(a, _, scope) = addr {
+        if self.stream {
+            let (_, port) = self.ip_of(addr.clone())?;
+            crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
+            // Refused before anything changes.
+            let st = self.st.lock();
+            if st.connecting {
+                return Err(EALREADY);
+            }
+            if st.handle.is_some() || st.listening {
+                return Err(EISCONN);
+            }
+        }
+        if let SockAddr::Inet6(a, ..) = addr {
             if self.stream && a.is_multicast() {
                 return Err(ENETUNREACH);
             }
-            self.take_scope(a, scope, true)?;
+            let group = self.mc.st.lock().oif6;
+            self.timeouts.opts.take_scope(&addr, true, group)?;
         }
         if !self.stream {
             let remote = match addr {
                 SockAddr::Unspec => {
                     // __udp_disconnect.
-                    self.set_dev(0);
+                    self.timeouts.opts.set_dev(0);
                     None
                 }
                 a => {
@@ -2791,7 +2763,7 @@ impl SocketOps for InetSocket {
                         (0, true) => self.mc.st.lock().oif6,
                         (i, _) => i,
                     };
-                    let src = self.source6(a, oif);
+                    let src = self.ns.source6(a, oif);
                     // Kept until a disconnect.
                     let was = self
                         .st
@@ -2824,7 +2796,6 @@ impl SocketOps for InetSocket {
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
-        crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
         self.lo.take(&self.ns, dest_ep(ip, port).addr)?;
         let h = {
             let mut st = self.st.lock();
@@ -2860,7 +2831,7 @@ impl SocketOps for InetSocket {
             let mut local = local;
             if let IpAddress::Ipv6(a) = remote.addr {
                 match st.bound {
-                    None => local.addr = Some(self.source6(a, self.dev())?),
+                    None => local.addr = Some(self.ns.source6(a, self.dev())?),
                     Some(_) => _ = self.ns.route6(a, self.dev())?,
                 }
             }
@@ -3032,6 +3003,12 @@ impl SocketOps for InetSocket {
             });
         }
         let addr = remote.map(|e| self.ep_addr(e)).unwrap_or(SockAddr::Unspec);
+        let addr = self.ns.sender(addr);
+        // Bound to the interface of a peer of link scope (ir_iif).
+        match super::scope::scope_of(&addr) {
+            0 => {}
+            dev => c.timeouts.opts.set_dev(dev),
+        }
         Ok((c, addr))
     }
 
@@ -3083,7 +3060,7 @@ impl SocketOps for InetSocket {
                 .st
                 .lock()
                 .remote
-                .map(|e| self.ep_addr(e))
+                .map(|e| self.timeouts.opts.scoped(self.ep_addr(e)))
                 .unwrap_or(SockAddr::Unspec);
             return Ok((n, peer, 0));
         }
@@ -3136,7 +3113,7 @@ impl SocketOps for InetSocket {
             (_, Some(_)) if !self.stream && st.bound.is_none() => st.local.unwrap_or(unspec),
             _ => unspec,
         };
-        Ok(self.scoped(self.sa(ip, st.port)))
+        Ok(self.timeouts.opts.scoped(self.sa(ip, st.port)))
     }
 
     fn peername(&self) -> KResult<SockAddr> {
@@ -3145,13 +3122,17 @@ impl SocketOps for InetSocket {
             if let Some(h) = st.handle {
                 let est = self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
                 if est {
-                    let peer = st.remote.map(|e| self.scoped(self.ep_addr(e)));
+                    let peer = st
+                        .remote
+                        .map(|e| self.timeouts.opts.scoped(self.ep_addr(e)));
                     return peer.ok_or(ENOTCONN);
                 }
             }
             return Err(ENOTCONN);
         }
-        let peer = st.remote.map(|e| self.scoped(self.ep_addr(e)));
+        let peer = st
+            .remote
+            .map(|e| self.timeouts.opts.scoped(self.ep_addr(e)));
         peer.ok_or(ENOTCONN)
     }
 

@@ -164,7 +164,7 @@ pub struct Fib6 {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
     own: Vec<Entry>,
-    /// The tables made for routes; they stay as long as there is room.
+    /// The other tables made for routes; they stay as long as there is room.
     tables: Vec<u32>,
     /// How many routes were removed (fib_discarded_routes).
     gone: usize,
@@ -267,7 +267,8 @@ impl Fib6 {
 
     /// fib6_add_rt2node, after the checks of the route itself. Gives its
     /// place in the list and the NLM_F_* flags to tell of it with.
-    fn insert(&mut self, new: Entry, how: How) -> KResult<(usize, u16)> {
+    /// The kernel's `own` always have room.
+    fn insert(&mut self, new: Entry, how: How, own: bool) -> KResult<(usize, u16)> {
         const REPLACE: u16 = 0x100;
         const EXCL: u16 = 0x200;
         const CREATE: u16 = 0x400;
@@ -313,7 +314,10 @@ impl Fib6 {
         if how.replace && !how.create {
             return Err(ENOENT);
         }
-        if !self.tables.contains(&new.table) {
+        if !own && self.list.len() >= MAX_ROUTES {
+            return Err(ENOMEM);
+        }
+        if !matches!(new.table, MAIN | LOCAL_TABLE) && !self.tables.contains(&new.table) {
             if self.tables.len() >= MAX_TABLES {
                 let used = |t: &u32| self.list.iter().any(|e| e.table == *t);
                 self.tables.retain(used);
@@ -599,11 +603,7 @@ impl NetNs {
             let links = self.links.lock();
             let mut fib = self.fib6.lock();
             check(&links, &fib, &mut e)?;
-            // The kernel's own always have room.
-            if fib.list.len() >= MAX_ROUTES {
-                return Err(ENOMEM);
-            }
-            let (i, flags) = fib.insert(e, how)?;
+            let (i, flags) = fib.insert(e, how, false)?;
             let r = fib.list[i].route(fib.hops(i));
             self.note_route(true, flags, &r, by);
         }
@@ -675,7 +675,7 @@ impl NetNs {
                 replace: false,
                 append: false,
             };
-            let _ = fib.insert(n.clone(), how);
+            let _ = fib.insert(n.clone(), how, true);
         }
         fib.own = own;
     }

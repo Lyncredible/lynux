@@ -73,9 +73,9 @@ type x command):
   `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
 - [x] IPv6 scope ids: bind and connect take the interface from one, sends go
   by it. Test `scope6` (with a NIC).
-- [ ] recvfrom gives no scope id for a link-local sender.
-- [ ] SIOCSIFADDR and SIOCDIFADDR on an IPv6 socket take a struct in6_ifreq on
-  Linux; here they are IPv4's.
+- [x] Link-local senders and peers have a scope id (`net/scope.rs`), and an
+  IPv6 socket's SIOCSIFADDR and SIOCDIFADDR take a struct in6_ifreq. Test
+  `inet6io` (with a NIC); `fib6max`: Lynux's limits on routes.
 - [ ] IPv6 routes: packets take the first hop of a multipath route, even if
   its router doesn't answer (Linux hashes flows and avoids it);
   RTA_MULTIPATH, RTA_EXPIRES, RTA_PREF and RTA_METRICS aren't taken;
