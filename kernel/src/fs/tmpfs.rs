@@ -9,7 +9,8 @@ use alloc::sync::Weak;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(2);
-static NEXT_DEV: AtomicU64 = AtomicU64::new(0x10);
+/// Those below are fixed (procfs, pipefs, devpts, cgroup2...).
+static NEXT_DEV: AtomicU64 = AtomicU64::new(0x20);
 
 pub fn new_dev() -> u64 {
     NEXT_DEV.fetch_add(1, Ordering::Relaxed)

@@ -115,11 +115,6 @@ fn user_path(p: u64) -> KResult<String> {
     uaccess::read_cstr(p, 4096)
 }
 
-/// Resolve a path argument that may be empty with AT_EMPTY_PATH.
-fn lookup_flags(dirfd: i32, p: u64, flags: u32) -> KResult<Arc<dyn Node>> {
-    Ok(lookup_flags_path(dirfd, p, flags)?.0)
-}
-
 /// How a syscall reached its node (for inotify's directory events).
 pub(crate) enum Via {
     Entry(Resolved),
@@ -127,7 +122,22 @@ pub(crate) enum Via {
     Cwd,
 }
 
-/// As lookup_flags, also returning how the node was reached.
+impl Via {
+    /// st_dev of the node reached, `dev` by its own account.
+    fn seen_dev(&self, dev: u64) -> u64 {
+        match self {
+            Via::Entry(r) => r.mnt.seen_dev(dev),
+            Via::Fd(f) => f.mnt().seen_dev(dev),
+            Via::Cwd => {
+                let cwd = current().fs().lock().cwd.clone();
+                cwd.mnt().seen_dev(dev)
+            }
+        }
+    }
+}
+
+/// Resolve a path argument that may be empty with AT_EMPTY_PATH: the node
+/// and how it was reached.
 fn lookup_flags_path(dirfd: i32, p: u64, flags: u32) -> KResult<(Arc<dyn Node>, Via)> {
     let s = user_path(p)?;
     if s.is_empty() {
@@ -931,7 +941,9 @@ pub fn stat_bytes(s: &Stat) -> [u8; 144] {
 
 pub fn sys_fstat(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
-    uaccess::write_bytes(buf, &stat_bytes(&f.node.stat()))?;
+    let mut s = f.node.stat();
+    s.dev = f.mnt().seen_dev(s.dev);
+    uaccess::write_bytes(buf, &stat_bytes(&s))?;
     Ok(0)
 }
 
@@ -946,8 +958,10 @@ fn stat_flags(flags: u32) -> KResult<()> {
 
 pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
     stat_flags(flags)?;
-    let n = lookup_flags(dirfd, p, flags)?;
-    uaccess::write_bytes(buf, &stat_bytes(&n.stat()))?;
+    let (n, via) = lookup_flags_path(dirfd, p, flags)?;
+    let mut s = n.stat();
+    s.dev = via.seen_dev(s.dev);
+    uaccess::write_bytes(buf, &stat_bytes(&s))?;
     Ok(0)
 }
 
@@ -973,7 +987,8 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
         Via::Cwd => current().fs().lock().cwd.path(),
     };
     let m = crate::fs::path::file_mount(&path, &n);
-    let s = n.stat();
+    let mut s = n.stat();
+    s.dev = via.seen_dev(s.dev);
     let mut b = [0u8; 256];
     let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
     let p64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
