@@ -95,6 +95,15 @@ impl Opts {
     pub fn on(&self, name: i32) -> bool {
         self.get(name).unwrap_or(0) != 0
     }
+    /// A connection starts with its unix listener's SO_PASS* options.
+    pub fn take_scm(&self, listener: &Opts) {
+        let from = listener.vals.lock();
+        let all = [PASSCRED, PASSSEC, PASSPIDFD, PASSRIGHTS];
+        let mut to = self.vals.lock();
+        for (k, v) in all.iter().filter_map(|k| Some((k, from.0.get(k)?))) {
+            to.0.insert(*k, *v);
+        }
+    }
     pub fn passes_rights(&self) -> bool {
         self.get(PASSRIGHTS) != Some(0)
     }

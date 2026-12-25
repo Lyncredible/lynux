@@ -76,6 +76,8 @@ struct Msg {
     data: Vec<u8>,
     /// Stream: bytes of `data` already read.
     off: usize,
+    /// Datagrams: empty and peeked at, so SO_PEEK_OFF is past it.
+    peeked: bool,
     fds: Vec<Arc<File>>,
     from: String,
     cred: Cred,
@@ -383,7 +385,7 @@ impl UnixSocket {
 
     /// Destination queue and our name for a send.
     fn target(&self, to: Option<SockAddr>) -> KResult<(Arc<Queue>, Option<Arc<UnixSocket>>)> {
-        let i = self.inner.lock();
+        let mut i = self.inner.lock();
         if self.ty != DGRAM {
             if i.shut_wr {
                 return Err(EPIPE);
@@ -403,7 +405,14 @@ impl UnixSocket {
             }
             Some(_) => return Err(EINVAL),
             None => match &i.dgram_peer {
-                Some((w, _)) => w.upgrade().ok_or(ECONNREFUSED)?,
+                Some((w, _)) => match w.upgrade() {
+                    Some(d) => d,
+                    // Gone: refused once, then no longer connected.
+                    None => {
+                        i.dgram_peer = None;
+                        return Err(ECONNREFUSED);
+                    }
+                },
                 None => return Err(ENOTCONN),
             },
         };
@@ -596,6 +605,7 @@ impl SocketOps for UnixSocket {
         wait(&[&dst.accept_wq], dl, || {
             let mut di = dst.inner.lock();
             let lcred = di.listen_cred.clone();
+            let passcred = di.passcred;
             let dname = di.name.clone();
             match &mut di.conn {
                 Conn::Listening { backlog, max } => {
@@ -608,6 +618,8 @@ impl SocketOps for UnixSocket {
                     // half set up (SO_PEERCRED would fail).
                     let s = UnixSocket::new_in(self.ty, self.net.clone());
                     s.inner.lock().name = dname.clone();
+                    s.inner.lock().passcred = passcred;
+                    s.timeouts.opts.take_scm(&dst.timeouts.opts);
                     Self::connect_to(&me, &s, my_cred(), lcred);
                     if let Conn::Connected { peer_name, .. } = &mut me.inner.lock().conn {
                         *peer_name = dname;
@@ -686,6 +698,14 @@ impl SocketOps for UnixSocket {
         let nb = nb || flags & MSG_DONTWAIT != 0;
         // `dst` keeps the receiving socket alive while queueing.
         let (q, dst) = self.target(to)?;
+        // A stream has no empty messages, not even for descriptors.
+        if self.ty == STREAM && buf.is_empty() {
+            return if q.st.lock().closed {
+                Err(EPIPE)
+            } else {
+                Ok(0)
+            };
+        }
         let (from, (cred, pid)) = (self.inner.lock().name.clone(), scm_cred(&anc));
         // SO_PASSRIGHTS off: it takes no descriptors.
         let no_rights = !anc.fds.is_empty()
@@ -724,6 +744,7 @@ impl SocketOps for UnixSocket {
                 s.msgs.push_back(Msg {
                     data: buf.to_vec(),
                     off: 0,
+                    peeked: false,
                     fds: anc.take().unwrap().fds,
                     from: from.clone(),
                     cred,
@@ -754,6 +775,7 @@ impl SocketOps for UnixSocket {
                 s.msgs.push_back(Msg {
                     data: buf[done..done + k].to_vec(),
                     off: 0,
+                    peeked: false,
                     fds: fds.take().unwrap_or_default(),
                     from: String::new(),
                     cred,
@@ -811,9 +833,12 @@ impl SocketOps for UnixSocket {
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
                 // SO_PEEK_OFF: past what earlier peeks saw.
-                let mut skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
+                let from_off = opts.peek_off().filter(|_| peek);
+                let mut skip = from_off.unwrap_or(0);
                 let mut at = 0;
-                while let Some(m) = s.msgs.get(at).filter(|m| skip > 0 && skip >= m.data.len()) {
+                while let Some(m) = s.msgs.get(at).filter(|m| {
+                    skip >= m.data.len() && (skip > 0 || from_off.is_some() && m.peeked)
+                }) {
                     skip -= m.data.len();
                     at += 1;
                 }
@@ -841,6 +866,9 @@ impl SocketOps for UnixSocket {
                     // flight, leaving them queued (Linux's unix_peek_fds).
                     anc.fds = m.fds.clone();
                     opts.peeked(n);
+                    if full == 0 {
+                        s.msgs[at].peeked = true;
+                    }
                 } else {
                     let m = s.msgs.pop_front().unwrap();
                     s.bytes -= m.data.len();
@@ -862,7 +890,11 @@ impl SocketOps for UnixSocket {
                 let mut s = q.st.lock();
                 let mut skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
                 let mut i = 0;
-                while let Some(m) = s.msgs.get(i).filter(|m| skip >= m.data.len() - m.off) {
+                while let Some(m) = s
+                    .msgs
+                    .get(i)
+                    .filter(|m| skip > 0 && skip >= m.data.len() - m.off)
+                {
                     skip -= m.data.len() - m.off;
                     i += 1;
                 }

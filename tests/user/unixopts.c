@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +127,119 @@ static void peer(const char *what, int fd) {
     printf("\n");
 }
 
+static void ready(const char *what, int fd) {
+    struct pollfd p = {fd, POLLIN, 0};
+    printf("%s: %d\n", what, poll(&p, 1, 0));
+}
+
+static void empty(int ty) {
+    int sv[2];
+    socketpair(AF_UNIX, ty, 0, sv);
+    put("empty", sv[1], "", 1);
+    ready("ready", sv[0]);
+    get("empty", sv[0], 9, 0, 256);
+    put(0, sv[1], "x", 0);
+    get("x", sv[0], 9, 0, 0);
+    ready("ready after", sv[0]);
+    put(0, sv[1], "ab", 0);
+    put(0, sv[1], "", 0);
+    put(0, sv[1], "cd", 0);
+    get("peek", sv[0], 9, MSG_PEEK, 0);
+    set(sv[0], SO_PEEK_OFF, 0);
+    for (int i = 0; i < 5; i++)
+        get("peek", sv[0], 9, MSG_PEEK, 0);
+    for (int i = 0; i < 4; i++)
+        get("read", sv[0], 9, 0, 0);
+    set(sv[0], PASSRIGHTS, 0);
+    put("empty, no rights", sv[1], "", 1);
+    // Its own descriptor in flight, then closed: freed by the reader.
+    int own[2];
+    socketpair(AF_UNIX, ty, 0, own);
+    int keep = dup(1);
+    dup2(own[1], 1);
+    put(0, own[1], "", 1);
+    put(0, own[1], "y", 1);
+    dup2(keep, 1);
+    close(keep);
+    close(own[1]);
+    get("own", own[0], 9, 0, 0);
+    get("own", own[0], 9, 0, 0);
+    get("own", own[0], 9, 0, 0);
+    close(own[0]);
+    close(sv[0]);
+    if (ty != SOCK_DGRAM)
+        signal(SIGPIPE, SIG_IGN);
+    put("empty, closed", sv[1], "", 0);
+    put("closed", sv[1], "z", 0);
+    close(sv[1]);
+}
+
+static int getint(int fd, int name) {
+    int v = -1;
+    socklen_t l = 4;
+    getsockopt(fd, SOL_SOCKET, name, &v, &l);
+    return v;
+}
+
+// What a connection takes from its listener.
+static void inherit(int ty) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "\0unixinh"};
+    int l = socket(AF_UNIX, ty, 0), c = socket(AF_UNIX, ty, 0), d = socket(AF_UNIX, ty, 0);
+    bind(l, (void *)&a, 10);
+    listen(l, 5);
+    set(l, SO_PASSCRED, 1);
+    set(l, PASSPIDFD, 1);
+    set(l, PASSRIGHTS, 0);
+    set(l, INQ, 1);
+    set(l, SO_PEEK_OFF, 3);
+    set(l, SO_PRIORITY, 3);
+    connect(c, (void *)&a, 10);
+    put("rights to a listener's", c, "r", 1);
+    put(0, c, "s", 0);
+    set(l, SO_PASSCRED, 0);
+    set(l, PASSPIDFD, 0);
+    set(l, PASSRIGHTS, 1);
+    connect(d, (void *)&a, 10);
+    for (int i = 0; i < 2; i++) {
+        int s = accept(l, 0, 0);
+        printf("accepted: %d %d %d %d %d %d\n", getint(s, SO_PASSCRED), getint(s, PASSPIDFD),
+               getint(s, PASSRIGHTS), getint(s, INQ), getint(s, SO_PEEK_OFF), getint(s, SO_PRIORITY));
+        get("got", s, 9, 0, 256);
+        close(s);
+    }
+    close(l);
+    close(c);
+    close(d);
+}
+
+// waitid on the pidfd of a child that is running, dead and reaped.
+static void waiting(void) {
+    int sv[2], p = -1;
+    socklen_t l = 4;
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "\0unixwait"};
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    bind(s, (void *)&a, 11);
+    listen(s, 5);
+    pipe(sv);
+    pid_t k = fork();
+    if (k == 0) {
+        char c;
+        close(sv[1]);
+        connect(socket(AF_UNIX, SOCK_STREAM, 0), (void *)&a, 11);
+        read(sv[0], &c, 1);
+        _exit(3);
+    }
+    int f = accept(s, 0, 0);
+    getsockopt(f, SOL_SOCKET, PEERPIDFD, &p, &l);
+    siginfo_t i = {0};
+    printf("waitid running: %s", err(waitid(P_PIDFD, p, &i, WEXITED | WNOHANG)));
+    printf(" %d\n", i.si_pid);
+    close(sv[1]);
+    printf("waitid: %s", err(waitid(P_PIDFD, p, &i, WEXITED)));
+    printf(" %d %d\n", i.si_pid == k, i.si_status);
+    printf("waitid reaped: %s\n", err(waitid(P_PIDFD, p, &i, WEXITED | WNOHANG)));
+}
+
 int main(void) {
     static const struct { int ty; const char *n; } T[] = {
         {SOCK_STREAM, "stream"}, {SOCK_DGRAM, "dgram"}, {SOCK_SEQPACKET, "seqpacket"}};
@@ -200,6 +314,9 @@ int main(void) {
         close(sv[0]);
         close(sv[1]);
         close(lone);
+        empty(T[i].ty);
+        if (T[i].ty != SOCK_DGRAM)
+            inherit(T[i].ty);
         fflush(stdout);
     }
     // A listener and its connection, whose client has exited.
@@ -220,6 +337,7 @@ int main(void) {
     waitpid(kid, 0, 0);
     peer("accepted", accept(l, 0, 0));
 
+    waiting();
     int n = socket(AF_NETLINK, SOCK_RAW, 0);
     set(n, SO_PASSCRED, 1);
     struct { int len; short ty, fl; int seq, pid, fam, z[8]; } rq = {.len = 32, .ty = 18, .fl = 0x301, .seq = 1};
