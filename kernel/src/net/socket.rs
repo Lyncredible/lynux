@@ -941,7 +941,7 @@ pub struct InetSocket {
     ns: Arc<NetNs>,
     member: Arc<Member>,
     filter: Arc<super::filter::SockFilter>,
-    /// A UDP socket's ICMP errors.
+    /// Its ICMP errors (TCP: only those queued).
     errors: Arc<super::icmperr::Errors>,
     /// St.shut_rd, for a receive holding the stack's lock.
     shut_rd: core::sync::atomic::AtomicBool,
@@ -1504,7 +1504,7 @@ impl InetSocket {
     fn martian(&self, src: Option<IpAddress>, dst: IpAddress, f: &Flow) -> bool {
         matches!(src, Some(IpAddress::Ipv4(a)) if a.is_loopback())
             && matches!(dst, IpAddress::Ipv4(a) if !a.is_loopback())
-            && (self.ns.route_of(f)).is_ok_and(|h| !self.ns.is_loopback_link(h.oif))
+            && matches!(self.ns.route_of(f), Err(EINVAL))
     }
 
     /// Whether `ip` names many hosts.
@@ -2374,6 +2374,7 @@ impl InetSocket {
             Some(super::TcpEnd::Fin) => return,
             Some(super::TcpEnd::Rst) if refused => ECONNREFUSED.0,
             Some(super::TcpEnd::Rst) => ECONNRESET.0,
+            Some(super::TcpEnd::Error(e)) => e.0,
             None => ETIMEDOUT.0,
         };
     }
@@ -2971,12 +2972,12 @@ impl SocketOps for InetSocket {
         flags: u32,
         nonblock: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        if flags & super::icmperr::MSG_ERRQUEUE != 0 {
+            return self.recv_error(buf);
+        }
         if self.stream {
             let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
             return Ok((n, a, f, Ancillary::default()));
-        }
-        if flags & super::icmperr::MSG_ERRQUEUE != 0 {
-            return self.recv_error(buf);
         }
         let (n, a, f, m) = self.udp_recv(buf, flags, nonblock, true)?;
         let mut anc = Ancillary::default();
@@ -3223,7 +3224,6 @@ impl SocketOps for InetSocket {
                 match st.bound {
                     None => {
                         local.addr = Some(self.ns.source6(&flow)?);
-                        st.picked = true;
                         tune.flow.no_source = true;
                     }
                     Some(_) => _ = self.ns.way6(&flow)?,
@@ -3242,11 +3242,13 @@ impl SocketOps for InetSocket {
                 let from = t.local_endpoint();
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
+                s.tcp_errors.insert(h, Arc::downgrade(&self.errors));
                 Ok((h, from))
             })?;
             st.handle = Some(h);
             st.remote = Some(remote);
             st.local = from.map(|e| e.addr);
+            st.picked = tune.flow.no_source;
             (st.err, st.over, st.connecting) = (0, false, true);
             st.phase = Phase::Connecting;
             super::bump(&self.ns.stats.tcp_active);

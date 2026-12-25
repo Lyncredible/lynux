@@ -7,6 +7,7 @@ use crate::socket::PollAt;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 
+use crate::phy::PacketMeta;
 use crate::storage::Empty;
 use crate::wire::{IpProtocol, IpRepr, IpVersion};
 #[cfg(feature = "proto-ipv4")]
@@ -70,10 +71,10 @@ impl core::fmt::Display for RecvError {
 impl core::error::Error for RecvError {}
 
 /// A UDP packet metadata.
-pub type PacketMetadata = crate::storage::PacketMetadata<()>;
+pub type PacketMetadata = crate::storage::PacketMetadata<PacketMeta>;
 
 /// A UDP packet ring buffer.
-pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, ()>;
+pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, PacketMeta>;
 
 /// A raw IP socket.
 ///
@@ -85,8 +86,6 @@ pub struct Socket<'a> {
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
-    /// Lynux: see `set_flow`.
-    flow: crate::phy::FlowMeta,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -94,15 +93,6 @@ pub struct Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
-    /// Lynux: what the routes of its packets depend on.
-    pub fn set_flow(&mut self, flow: crate::phy::FlowMeta) {
-        self.flow = flow
-    }
-
-    pub fn flow(&self) -> crate::phy::FlowMeta {
-        self.flow
-    }
-
     /// Create a raw IP socket bound to the given IP version and datagram protocol,
     /// with the given buffers.
     pub fn new(
@@ -116,7 +106,6 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
-            flow: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -221,7 +210,7 @@ impl<'a> Socket<'a> {
     pub fn send(&mut self, size: usize) -> Result<&mut [u8], SendError> {
         let packet_buf = self
             .tx_buffer
-            .enqueue(size, ())
+            .enqueue(size, PacketMeta::default())
             .map_err(|_| SendError::BufferFull)?;
 
         net_trace!(
@@ -243,7 +232,7 @@ impl<'a> Socket<'a> {
     {
         let size = self
             .tx_buffer
-            .enqueue_with_infallible(max_size, (), f)
+            .enqueue_with_infallible(max_size, PacketMeta::default(), f)
             .map_err(|_| SendError::BufferFull)?;
 
         net_trace!(
@@ -264,6 +253,13 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// Lynux: `send_slice` with what goes to the device and picks the route.
+    pub fn send_slice_as(&mut self, data: &[u8], meta: PacketMeta) -> Result<(), SendError> {
+        let buf = (self.tx_buffer.enqueue(data.len(), meta)).map_err(|_| SendError::BufferFull)?;
+        buf.copy_from_slice(data);
+        Ok(())
+    }
+
     /// Dequeue a packet, and return a pointer to the payload.
     ///
     /// This function returns `Err(Error::Exhausted)` if the receive buffer is empty.
@@ -271,7 +267,7 @@ impl<'a> Socket<'a> {
     /// **Note:** The IP header is parsed and re-serialized, and may not match
     /// the header actually received bit for bit.
     pub fn recv(&mut self) -> Result<&[u8], RecvError> {
-        let ((), packet_buf) = self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
+        let (_, packet_buf) = self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
 
         net_trace!(
             "raw:{:?}:{:?}: receive {} buffered octets",
@@ -305,7 +301,7 @@ impl<'a> Socket<'a> {
     ///
     /// It returns `Err(Error::Exhausted)` if the receive buffer is empty.
     pub fn peek(&mut self) -> Result<&[u8], RecvError> {
-        let ((), packet_buf) = self.rx_buffer.peek().map_err(|_| RecvError::Exhausted)?;
+        let (_, packet_buf) = self.rx_buffer.peek().map_err(|_| RecvError::Exhausted)?;
 
         net_trace!(
             "raw:{:?}:{:?}: receive {} buffered octets",
@@ -377,7 +373,7 @@ impl<'a> Socket<'a> {
             total_len
         );
 
-        match self.rx_buffer.enqueue(total_len, ()) {
+        match self.rx_buffer.enqueue(total_len, PacketMeta::default()) {
             Ok(buf) => {
                 ip_repr.emit(&mut buf[..header_len], &cx.checksum_caps());
                 buf[header_len..].copy_from_slice(payload);
@@ -395,12 +391,12 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
-        F: FnOnce(&mut Context, (IpRepr, &[u8])) -> Result<(), E>,
+        F: FnOnce(&mut Context, PacketMeta, (IpRepr, &[u8])) -> Result<(), E>,
     {
         let ip_protocol = self.ip_protocol;
         let ip_version = self.ip_version;
         let _checksum_caps = &cx.checksum_caps();
-        let res = self.tx_buffer.dequeue_with(|&mut (), buffer| {
+        let res = self.tx_buffer.dequeue_with(|meta, buffer| {
             match IpVersion::of_packet(buffer) {
                 #[cfg(feature = "proto-ipv4")]
                 Ok(IpVersion::Ipv4) => {
@@ -432,7 +428,7 @@ impl<'a> Socket<'a> {
                         }
                     };
                     net_trace!("raw:{:?}:{:?}: sending", ip_version, ip_protocol);
-                    emit(cx, (IpRepr::Ipv4(ipv4_repr), packet.payload()))
+                    emit(cx, *meta, (IpRepr::Ipv4(ipv4_repr), packet.payload()))
                 }
                 #[cfg(feature = "proto-ipv6")]
                 Ok(IpVersion::Ipv6) => {
@@ -457,7 +453,7 @@ impl<'a> Socket<'a> {
                     };
 
                     net_trace!("raw:{:?}:{:?}: sending", ip_version, ip_protocol);
-                    emit(cx, (IpRepr::Ipv6(ipv6_repr), packet.payload()))
+                    emit(cx, *meta, (IpRepr::Ipv6(ipv6_repr), packet.payload()))
                 }
                 Err(_) => {
                     net_trace!("raw: sent packet with invalid IP version, dropping.");

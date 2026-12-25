@@ -95,7 +95,8 @@ type x command):
 - [x] What is sent follows policy rules: once they change the stack has a copy
   of them and the routes (`rules::Policy`). fchown on a socket changes the
   user it sends as. Test `ruletx` matches Linux (LYNUX_REF_NIC=1).
-- [ ] Policy rules: TOS routes without any rule changed; a lookup may scan
+- [ ] Policy rules: SO_DONTROUTE and the device multicast leaves by ignore
+  them; a lookup may scan
   every table for each rule with interrupts off; a dump of all families may
   give ENOBUFS when several are nearly full; the IPv6 flow label isn't sent.
 - [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
@@ -118,10 +119,15 @@ type x command):
   netlink socket's queue (ENOBUFS).
 - [ ] IPv4 routes: what Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
-  At most 2048 routes. Routes with a TOS are used only by netlink lookups;
-  a THROW in main with routes in table 253 isn't followed as Linux does.
-- [ ] ARP: a datagram whose neighbour doesn't answer holds up the socket's
-  later ones.
+  At most 2048 routes.
+- [x] IPv4 routes with a TOS and ones that throw, for what is sent; IP_TTL,
+  IP_TOS, IPV6_UNICAST_HOPS, IPV6_TCLASS and SO_BINDTODEVICE on raw and ping
+  sockets. Test `tostx` matches Linux (LYNUX_REF_NIC=1).
+- [x] Neighbours that don't answer: asked for three times, their packets wait
+  apart from others, then EHOSTUNREACH; ICMP errors end a TCP connect. Test
+  `nohost` matches Linux (LYNUX_REF_NIC=1).
+- [ ] ICMP errors: a connected TCP socket ignores them; raw and ping sockets
+  have no error queue, and raw ones don't hear those this host sends itself.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.

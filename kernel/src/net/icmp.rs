@@ -10,6 +10,7 @@ use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
 };
+use super::sockopt::Header;
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -26,8 +27,6 @@ const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
 const ECHO_REQUEST6: u8 = 128;
 const ECHO_REPLY6: u8 = 129;
-/// The hop limit of sent packets.
-const TTL: u8 = 64;
 
 /// Identifiers in use, with their socket counts: (namespace, IPv6,
 /// identifier). Autobind avoids them; an explicit bind may share one, as
@@ -42,11 +41,12 @@ struct St {
     ident: u16,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
-    /// IPv6: the source since a connect.
+    /// The source since a connect.
     local: Option<IpAddress>,
     /// IPV6_MULTICAST_IF.
     group: u32,
     recvttl: bool,
+    head: Header,
 }
 
 pub struct IcmpSocket {
@@ -74,6 +74,7 @@ impl IcmpSocket {
             src: src.map_or(0, bits),
             dst: bits(dest),
             oif,
+            tos: st.head.tos,
             proto: if self.v6 { 58 } else { 1 },
             ..self.timeouts.opts.flow()
         }
@@ -254,16 +255,16 @@ pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
 
 /// An IP packet from `src` to `dst` carrying ICMP message `icmp` (its
 /// checksum filled in here).
-pub(crate) fn packet(src: IpAddress, dst: IpAddress, icmp: &mut [u8]) -> Vec<u8> {
+pub(crate) fn packet(src: IpAddress, dst: IpAddress, head: Header, icmp: &mut [u8]) -> Vec<u8> {
     icmp[2..4].fill(0);
     let mut p = Vec::with_capacity(40 + icmp.len());
     match (src, dst) {
         (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => {
             let c = checksum(&[icmp]);
             icmp[2..4].copy_from_slice(&c.to_be_bytes());
-            p.extend_from_slice(&[0x45, 0]);
+            p.extend_from_slice(&[0x45, head.tos]);
             p.extend_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
-            p.extend_from_slice(&[0, 0, 0x40, 0, TTL, 1, 0, 0]);
+            p.extend_from_slice(&[0, 0, 0x40, 0, head.ttl, 1, 0, 0]);
             p.extend_from_slice(&s.octets());
             p.extend_from_slice(&d.octets());
             let c = checksum(&[&p]);
@@ -273,9 +274,9 @@ pub(crate) fn packet(src: IpAddress, dst: IpAddress, icmp: &mut [u8]) -> Vec<u8>
             let len = (icmp.len() as u32).to_be_bytes();
             let c = checksum(&[&s.octets(), &d.octets(), &len, &[0, 0, 0, 58], icmp]);
             icmp[2..4].copy_from_slice(&c.to_be_bytes());
-            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            p.extend_from_slice(&[0x60 | head.tos >> 4, head.tos << 4, 0, 0]);
             p.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
-            p.extend_from_slice(&[58, TTL]);
+            p.extend_from_slice(&[58, head.ttl]);
             p.extend_from_slice(&s.octets());
             p.extend_from_slice(&d.octets());
         }
@@ -365,23 +366,33 @@ impl SocketOps for IcmpSocket {
             self.timeouts.opts.take_scope(&addr, true, group)?;
         }
         let ip = super::scope::or_loopback(self.ip_of(addr)?.0);
+        // Kept until a disconnect.
+        let mut local = None;
         if !self.v6 {
-            let f = self.flow(&self.st.lock(), ip, 0);
-            self.ns.routable(ip, &f)?;
+            let st = self.st.lock();
+            let hit = self
+                .ns
+                .route_of(&self.flow(&st, ip, self.timeouts.opts.dev()))?;
+            if self.ns.is_broadcast(ip) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
+                return Err(EACCES);
+            }
+            if st.bound.is_none() && st.local.is_none() {
+                local = hit.src.map(IpAddress::Ipv4);
+            }
         }
         if let IpAddress::Ipv6(_) = ip {
             let dev = self.timeouts.opts.dev();
-            let mut st = self.st.lock();
+            let st = self.st.lock();
             let f = self.flow(&st, ip, dev);
             match st.bound.or(st.local) {
                 Some(_) => _ = self.ns.way6(&f)?,
-                // Kept until a disconnect.
-                None => st.local = Some(self.ns.source6(&f)?),
+                None => local = Some(self.ns.source6(&f)?),
             }
         }
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.handle(&mut st)?;
+        st.local = st.local.or(local);
         st.remote = Some(ip);
         Ok(())
     }
@@ -410,10 +421,10 @@ impl SocketOps for IcmpSocket {
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
         }
+        if oif == 0 {
+            oif = self.timeouts.opts.dev();
+        }
         if let IpAddress::Ipv6(a) = dest {
-            if oif == 0 {
-                oif = self.timeouts.opts.dev();
-            }
             if oif == 0 && a.is_multicast() {
                 oif = self.st.lock().group;
             }
@@ -424,9 +435,9 @@ impl SocketOps for IcmpSocket {
         let flow = self.flow(&self.st.lock(), dest, oif);
         self.ns.routable(dest, &flow)?;
         let h = self.handle(&mut self.st.lock())?;
-        let (ident, bound) = {
+        let (ident, bound, head) = {
             let st = self.st.lock();
-            (st.ident, st.bound.or(st.local))
+            (st.ident, st.bound.or(st.local), st.head)
         };
         // The bound address, else the route's preferred source.
         let src = match (bound, dest) {
@@ -436,12 +447,12 @@ impl SocketOps for IcmpSocket {
         };
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
-        let pkt = packet(src, dest, &mut icmp);
+        let pkt = packet(src, dest, head, &mut icmp);
+        let meta = super::rxmeta::raw_meta(&pkt, &flow, self.timeouts.opts.sent());
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
-                u.set_flow(flow.meta());
-                match u.send_slice(&pkt) {
+                match u.send_slice_as(&pkt, meta) {
                     Ok(()) => {
                         if !self.v6 {
                             super::bump(&self.ns.stats.icmp_out_echo);
@@ -518,6 +529,13 @@ impl SocketOps for IcmpSocket {
             .get(..4)
             .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut st = self.st.lock();
+        let was = st.head.tos;
+        if let Some(r) = st.head.set(self.v6, level, name, v) {
+            if !self.v6 && st.head.tos != was {
+                self.timeouts.opts.tos_priority(st.head.tos);
+            }
+            return r;
+        }
         match (level, name) {
             (41, 17) if self.v6 => st.group = self.ns.group_if(v)?, // IPV6_MULTICAST_IF
             (0, 12) | (41, 51) => st.recvttl = iv != 0,             // IP_RECVTTL, IPV6_RECVHOPLIMIT
@@ -528,6 +546,9 @@ impl SocketOps for IcmpSocket {
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
         let st = self.st.lock();
+        if let Some(v) = st.head.get(self.v6, level, name) {
+            return Ok(v);
+        }
         Ok(match (level, name) {
             (1, 3) => int_opt(2), // SO_TYPE: SOCK_DGRAM
             (1, 4) => int_opt(0), // SO_ERROR
@@ -536,7 +557,6 @@ impl SocketOps for IcmpSocket {
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }), // SO_DOMAIN
             (41, 17) if self.v6 => int_opt(st.group as i32),
             (0, 12) | (41, 51) => int_opt(st.recvttl as i32),
-            (0, 2) | (41, 16) => int_opt(TTL as i32), // IP_TTL, IPV6_UNICAST_HOPS
             _ => int_opt(0),
         })
     }
@@ -605,7 +625,7 @@ pub fn ktest() {
             icmp.extend_from_slice(&777u16.to_be_bytes());
             icmp.extend_from_slice(&[0, 1]);
             icmp.extend_from_slice(b"ktest");
-            let mut p = packet(lo, lo, &mut icmp);
+            let mut p = packet(lo, lo, Header::default(), &mut icmp);
             if corrupt {
                 let n = p.len();
                 p[n - 1] ^= 0xff;

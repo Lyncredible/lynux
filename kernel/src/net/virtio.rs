@@ -178,6 +178,8 @@ pub struct TxQueue {
     pushed: u64,
     popped: u64,
     notes: VecDeque<(u64, bool, Sent)>,
+    /// Frames for neighbours that haven't answered yet, by `waiting_id`.
+    waiting: alloc::collections::BTreeMap<u32, VecDeque<Vec<u8>>>,
 }
 
 /// An IPv4 frame?
@@ -214,6 +216,49 @@ impl TxQueue {
 impl TxQueue {
     /// Whether an outgoing frame must be looped back instead of sent:
     /// unicast to our own MAC, or an ARP request for one of our addresses.
+    /// Keep a frame until its neighbour answers (__neigh_event_send): as many
+    /// as fit unres_qlen_bytes, without the oldest.
+    fn hold(&mut self, id: u32, frame: Vec<u8>) {
+        const ROOM: usize = 212992;
+        let q = self.waiting.entry(id).or_default();
+        q.push_back(frame);
+        let size = |f: &Vec<u8>| f.len() + 768;
+        let mut all: usize = q.iter().map(size).sum();
+        while all > ROOM && q.len() > 1 {
+            all -= q.pop_front().map_or(0, |f| size(&f));
+        }
+    }
+
+    /// The neighbour of the frames held as `id` is `to`: send them; None:
+    /// it didn't answer, take them.
+    pub fn settle(&mut self, id: u32, to: Option<[u8; 6]>) -> VecDeque<Vec<u8>> {
+        let q = self.waiting.remove(&id).unwrap_or_default();
+        let Some(to) = to else {
+            return q;
+        };
+        self.reclaim();
+        for mut f in q {
+            f[..6].copy_from_slice(&to);
+            self.out(f);
+        }
+        VecDeque::new()
+    }
+
+    /// Put a frame on the wire, in fragments if need be.
+    fn out(&mut self, frame: Vec<u8>) {
+        let frames = if frame.len() > ETH + WIRE_MTU {
+            fragment(&frame, WIRE_MTU)
+        } else {
+            alloc::vec![frame]
+        };
+        for f in frames {
+            if self.q.is_some() {
+                super::packet::tap(self.ns_id, &f, false, true, self.mac);
+            }
+            self.wire(&f);
+        }
+    }
+
     fn is_loop(&self, f: &[u8]) -> bool {
         if f.len() < 14 {
             return false;
@@ -425,6 +470,7 @@ impl VirtioNet {
                 pushed: 0,
                 popped: 0,
                 notes: VecDeque::new(),
+                waiting: Default::default(),
                 sent: Sent::default(),
             },
         }
@@ -489,6 +535,7 @@ impl VirtioNet {
                     pushed: 0,
                     popped: 0,
                     notes: VecDeque::new(),
+                    waiting: Default::default(),
                     sent: Sent::default(),
                 },
             })
@@ -557,16 +604,9 @@ impl phy::TxToken for TxToken<'_> {
             frame[..6].copy_from_slice(&t.mac);
         }
         clamp_mss(&mut frame);
-        let frames = if frame.len() > ETH + WIRE_MTU {
-            fragment(&frame, WIRE_MTU)
-        } else {
-            alloc::vec![frame]
-        };
-        for f in frames {
-            if t.q.is_some() {
-                super::packet::tap(t.ns_id, &f, false, true, t.mac);
-            }
-            t.wire(&f);
+        match smoltcp::iface::waiting_id(&frame) {
+            Some(id) => t.hold(id, frame),
+            None => t.out(frame),
         }
         r
     }

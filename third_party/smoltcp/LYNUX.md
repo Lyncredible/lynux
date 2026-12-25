@@ -58,9 +58,13 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/{mod,ipv4}.rs`: `set_noarp` (IFF_NOARP).
 - `src/iface/route.rs`, `src/phy/mod.rs`, `src/iface/interface/{mod,tcp}.rs`,
   `src/socket/{raw,tcp}.rs`: `Routes::set_policy` picks routes by the whole
-  packet (`PacketFlow`) and what its socket says (`PacketMeta::flow`,
-  `set_flow`). A neighbour is asked for by the packet's own source.
-- `src/iface/neighbor.rs`: requests are limited per address, not in all.
+  packet (`PacketFlow`) and what its socket says (`PacketMeta::flow`, for
+  TCP `set_flow`, for raw sockets `send_slice_as`). A neighbour is asked for by the packet's own source.
+- `src/iface/neighbor.rs`, `src/iface/interface/mod.rs`: a packet for a
+  neighbour still asked for goes to the device at once, to a stand-in address
+  (`waiting_id`), and waits there until `Interface::take_settled` tells of it;
+  each is asked for three times, a second apart.
+- `src/socket/tcp.rs`: `give_up`, for ICMP errors about a SYN.
 
 Check against the release:
 

@@ -113,6 +113,18 @@ pub fn tos_meta(tos4: u8, tos6: u8) -> smoltcp::phy::PacketMeta {
     send_meta(tos4, tos6, None)
 }
 
+/// For a raw or ping socket's `packet`, whose own TOS goes out.
+pub fn raw_meta(packet: &[u8], f: &super::rules::Flow, sent: Sent) -> smoltcp::phy::PacketMeta {
+    let tos = match packet {
+        [a, tos, ..] if a >> 4 == 4 => *tos,
+        [a, b, ..] => a << 4 | b >> 4,
+        _ => 0,
+    };
+    let mut m = tos_meta(tos, tos);
+    (m.mark, m.priority, m.flow) = (sent.mark, sent.prio, f.meta());
+    m
+}
+
 /// As `tos_meta`, and the TTL (hop limit) `ttl` if given: a datagram's
 /// own (IP_TTL / IPV6_HOPLIMIT control messages, or the socket's when
 /// it was sent), which smoltcp would take from the socket when it goes

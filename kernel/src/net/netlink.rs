@@ -1624,23 +1624,6 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
     v4
 }
 
-/// `ip route get`: the route a packet to `dst` takes out of interface
-/// `oif` (0: any).
-pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Route> {
-    let a = match dst {
-        IpAddress::Ipv4(a) => a,
-        IpAddress::Ipv6(a) => {
-            let e = ns.route6(a, oif)?;
-            return Ok(Route {
-                dst: Some(IpCidr::new(dst, 128)),
-                flags: 0,
-                ..e.route(Vec::new())
-            });
-        }
-    };
-    Ok(route4(ns, a, ns.route(a, oif)?))
-}
-
 /// The frame of an answer about IPv4 `dst`.
 fn found4(dst: Ipv4Addr) -> Route {
     Route {

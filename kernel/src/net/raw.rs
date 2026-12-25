@@ -12,6 +12,7 @@ use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
     next_len, wait,
 };
+use super::sockopt::Header;
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -36,13 +37,11 @@ const IPV6_MULTICAST_IF: i32 = 17;
 const SOL_RAW: i32 = 255;
 const SOL_ICMPV6: i32 = 58;
 const IP_HDRINCL: i32 = 3;
-const IP_TTL: i32 = 2;
 const IPV6_HDRINCL: i32 = 36;
 const MSG_OOB: u32 = 1;
 const IPV6_CHECKSUM: i32 = 7;
 const ICMP_FILTER: i32 = 1;
 const ICMP6_FILTER: i32 = 1;
-const TTL: u8 = 64;
 const RCVBUF: usize = 212992;
 
 #[derive(Default)]
@@ -52,12 +51,12 @@ struct St {
     tx: Option<SocketHandle>,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
-    /// IPv6: the source since a connect.
+    /// The source since a connect.
     local: Option<IpAddress>,
     /// IPV6_MULTICAST_IF.
     group: u32,
     hdrincl: bool,
-    ttl: u8,
+    head: Header,
     icmp_filter: u32,
     icmp6_filter: [u32; 8],
     /// IPV6_CHECKSUM offset, or -1.
@@ -103,7 +102,7 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> String {
         let rx: usize = s.pending.lock().iter().map(|(d, _)| d.len()).sum();
         let (bound, remote) = {
             let st = s.st.lock();
-            (st.bound.unwrap_or_else(|| s.any()), st.remote)
+            (st.bound.or(st.local).unwrap_or_else(|| s.any()), st.remote)
         };
         let _ = writeln!(
             out,
@@ -150,7 +149,6 @@ impl RawSocket {
             ino: crate::fs::procfs_ino(),
             st: SpinLock::new(St {
                 hdrincl: proto == IPPROTO_RAW,
-                ttl: TTL,
                 csum_off: if v6 && proto == IPPROTO_ICMPV6 { 2 } else { -1 },
                 ..Default::default()
             }),
@@ -231,7 +229,13 @@ impl RawSocket {
         let (h, bound, remote, icmpf, icmp6f) = {
             let mut st = self.st.lock();
             let Some(h) = self.rx(&mut st) else { return };
-            (h, st.bound, st.remote, st.icmp_filter, st.icmp6_filter)
+            (
+                h,
+                st.bound.or(st.local),
+                st.remote,
+                st.icmp_filter,
+                st.icmp6_filter,
+            )
         };
         let mut got = Vec::new();
         self.ns.with(|s| {
@@ -305,6 +309,7 @@ impl RawSocket {
             src: src.map_or(0, bits),
             dst: bits(dest),
             oif,
+            tos: st.head.tos,
             // Whatever the header it brings says.
             proto: if st.hdrincl { IPPROTO_RAW } else { self.proto },
             ..self.timeouts.opts.flow()
@@ -312,11 +317,14 @@ impl RawSocket {
     }
 
     /// The MTU of the link packets to `dest` leave by.
-    fn mtu(&self, dest: IpAddress, oif: u32) -> u32 {
+    fn mtu(&self, st: &St, dest: IpAddress, oif: u32) -> u32 {
         let links = self.ns.links.lock().clone();
-        super::netlink::lookup_route(&self.ns, dest, oif)
-            .ok()
-            .and_then(|r| links.iter().find(|l| l.index == r.oif).map(|l| l.mtu))
+        let f = self.flow(st, dest, oif);
+        let dev = match dest {
+            IpAddress::Ipv4(_) => self.ns.route_of(&f).ok().map(|h| h.oif),
+            IpAddress::Ipv6(_) => self.ns.way6(&f).ok().map(|e| e.oif),
+        };
+        dev.and_then(|i| links.iter().find(|l| l.index == i).map(|l| l.mtu))
             .unwrap_or(u32::MAX)
     }
 
@@ -328,7 +336,7 @@ impl RawSocket {
             if buf.len() < 40 {
                 return Err(EINVAL);
             }
-            if buf.len() as u64 > self.mtu(dest, oif) as u64 {
+            if buf.len() as u64 > self.mtu(st, dest, oif) as u64 {
                 return Err(EMSGSIZE);
             }
             return Ok(buf.to_vec());
@@ -353,9 +361,9 @@ impl RawSocket {
                 body[o..o + 2].copy_from_slice(&c.to_be_bytes());
             }
             let mut p = Vec::with_capacity(40 + body.len());
-            p.extend_from_slice(&[0x60, 0, 0, 0]);
+            p.extend_from_slice(&[0x60 | st.head.tos >> 4, st.head.tos << 4, 0, 0]);
             p.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            p.extend_from_slice(&[proto, st.ttl]);
+            p.extend_from_slice(&[proto, st.head.ttl]);
             p.extend_from_slice(&s.octets());
             p.extend_from_slice(&d.octets());
             p.extend_from_slice(&body);
@@ -364,7 +372,7 @@ impl RawSocket {
         if st.hdrincl {
             // The caller's header; the kernel fills in the total length,
             // the source if 0, the identification if 0 and the checksum.
-            if buf.len() > 65535 || buf.len() as u64 > self.mtu(dest, oif) as u64 {
+            if buf.len() > 65535 || buf.len() as u64 > self.mtu(st, dest, oif) as u64 {
                 return Err(EMSGSIZE);
             }
             let ihl = buf.first().map_or(0, |b| (b & 15) as usize * 4);
@@ -395,9 +403,9 @@ impl RawSocket {
             return Err(EAFNOSUPPORT);
         };
         let mut p = Vec::with_capacity(20 + buf.len());
-        p.extend_from_slice(&[0x45, 0]);
+        p.extend_from_slice(&[0x45, st.head.tos]);
         p.extend_from_slice(&((20 + buf.len()) as u16).to_be_bytes());
-        p.extend_from_slice(&[0, 0, 0x40, 0, st.ttl, self.proto, 0, 0]);
+        p.extend_from_slice(&[0, 0, 0x40, 0, st.head.ttl, self.proto, 0, 0]);
         p.extend_from_slice(&s.octets());
         p.extend_from_slice(&d.octets());
         let c = checksum(&[&p]);
@@ -471,19 +479,33 @@ impl SocketOps for RawSocket {
             let group = self.st.lock().group;
             self.timeouts.opts.take_scope(&addr, true, group)?;
         }
+        // Kept until a disconnect.
+        let mut local = None;
         if let IpAddress::Ipv6(a) = ip {
             let dev = self.timeouts.opts.dev();
-            let mut st = self.st.lock();
+            let st = self.st.lock();
             let f = self.flow(&st, a.into(), dev);
             match st.bound.or(st.local) {
                 Some(_) => _ = self.ns.way6(&f)?,
-                // Kept until a disconnect.
-                None => st.local = Some(self.ns.source6(&f)?),
+                None => local = Some(self.ns.source6(&f)?),
+            }
+        } else {
+            // ip4_datagram_connect
+            let st = self.st.lock();
+            let hit = self
+                .ns
+                .route_of(&self.flow(&st, ip, self.timeouts.opts.dev()))?;
+            if self.ns.is_broadcast(ip) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
+                return Err(EACCES);
+            }
+            if st.bound.is_none() && st.local.is_none() {
+                local = hit.src.map(IpAddress::Ipv4);
             }
         }
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.rx(&mut st);
+        st.local = st.local.or(local);
         st.remote = Some(ip);
         Ok(())
     }
@@ -517,7 +539,7 @@ impl SocketOps for RawSocket {
         let on = |o| self.timeouts.opts.on(o);
         let direct = f & 4 != 0 || on(DONTROUTE); // MSG_DONTROUTE
         let oif = match (self.v6, to.as_ref().map_or(0, super::scope::scope_of)) {
-            (false, _) => 0,
+            (false, _) => self.timeouts.opts.dev(),
             (true, 0) => match self.timeouts.opts.dev() {
                 0 if dest.is_multicast() => self.st.lock().group,
                 dev => dev,
@@ -542,11 +564,11 @@ impl SocketOps for RawSocket {
         // (icmp_out_count): ping falls back to a raw socket.
         let ihl = (pkt[0] & 15) as usize * 4;
         let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
+        let meta = super::rxmeta::raw_meta(&pkt, &flow, self.timeouts.opts.sent());
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
-                u.set_flow(flow.meta());
-                match u.send_slice(&pkt) {
+                match u.send_slice_as(&pkt, meta) {
                     Ok(()) => {
                         if echo {
                             super::bump(&self.ns.stats.icmp_out_echo);
@@ -633,6 +655,13 @@ impl SocketOps for RawSocket {
             .get(..4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut st = self.st.lock();
+        let was = st.head.tos;
+        if let Some(r) = st.head.set(self.v6, level, name, v) {
+            if !self.v6 && st.head.tos != was {
+                self.timeouts.opts.tos_priority(st.head.tos);
+            }
+            return r;
+        }
         match (level, name) {
             (SOL_IP, IP_HDRINCL) if !self.v6 => {
                 if self.proto != IPPROTO_RAW {
@@ -640,14 +669,6 @@ impl SocketOps for RawSocket {
                 }
             }
             (SOL_IPV6, IPV6_HDRINCL) if self.v6 => st.hdrincl = iv.ok_or(EINVAL)? != 0,
-            (SOL_IP, IP_TTL) if !self.v6 => {
-                let t = iv.ok_or(EINVAL)?;
-                st.ttl = match t {
-                    -1 => TTL,
-                    1..=255 => t as u8,
-                    _ => return Err(EINVAL),
-                };
-            }
             (SOL_RAW, ICMP_FILTER) if !self.v6 => {
                 if self.proto != IPPROTO_ICMP {
                     return Err(EOPNOTSUPP);
@@ -694,6 +715,9 @@ impl SocketOps for RawSocket {
             level
         };
         let st = self.st.lock();
+        if let Some(v) = st.head.get(self.v6, level, name) {
+            return Ok(v);
+        }
         Ok(match (level, name) {
             (1, 3) => int_opt(3), // SO_TYPE: SOCK_RAW
             (1, 4) => int_opt(0),
@@ -702,7 +726,6 @@ impl SocketOps for RawSocket {
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }),
             (SOL_IP, IP_HDRINCL) if !self.v6 => int_opt(st.hdrincl as i32),
             (SOL_IPV6, IPV6_HDRINCL) if self.v6 => int_opt(st.hdrincl as i32),
-            (SOL_IP, IP_TTL) if !self.v6 => int_opt(st.ttl as i32),
             (SOL_RAW, ICMP_FILTER) if !self.v6 => {
                 if self.proto != IPPROTO_ICMP {
                     return Err(EOPNOTSUPP);
