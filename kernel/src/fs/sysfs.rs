@@ -80,14 +80,7 @@ fn net(r: &Arc<dyn Node>) {
                 l.name
             )
         };
-        let mac = l
-            .mac
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<alloc::vec::Vec<_>>()
-            .join(":");
-        let fixed: [(&str, String); 13] = [
-            ("address", mac),
+        let fixed: [(&str, String); 11] = [
             ("addr_len", "6".into()),
             (
                 "broadcast",
@@ -101,7 +94,6 @@ fn net(r: &Arc<dyn Node>) {
             ("ifindex", format!("{}", l.index)),
             ("iflink", format!("{}", l.index)),
             ("type", if lo { "772" } else { "1" }.into()),
-            ("mtu", format!("{}", l.mtu)),
             ("tx_queue_len", "1000".into()),
             ("dev_id", "0x0".into()),
             ("dev_port", "0".into()),
@@ -124,6 +116,15 @@ fn net(r: &Arc<dyn Node>) {
                     .unwrap_or_default()
             })
         };
+        attr_live(
+            r,
+            &format!("{p}/address"),
+            state(|l| {
+                let mac = l.mac.map(|b| format!("{b:02x}"));
+                format!("{}\n", mac.join(":"))
+            }),
+        );
+        attr_live(r, &format!("{p}/mtu"), state(|l| format!("{}\n", l.mtu)));
         attr_live(
             r,
             &format!("{p}/flags"),

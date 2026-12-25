@@ -2924,10 +2924,10 @@ fn mountinfo(pid: u32) -> String {
         let Some(target) = super::path::beneath(&m.info.target, &rp) else {
             continue;
         };
-        // Mount options: the mount's or its superblock's read-only flag;
-        // superblock options: the superblock's.
+        // The mount's own read-only flag, then its superblock's
+        // (/proc/mounts shows either).
         let sb = path::sb_ro(m.info.dev);
-        let o = if m.info.ro || sb { "ro" } else { "rw" };
+        let o = if m.info.ro { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
         let dev = m.info.dev;
         s += &format!(
