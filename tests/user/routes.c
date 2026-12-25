@@ -3,7 +3,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/if_packet.h>
 #include <linux/rtnetlink.h>
+#include <net/ethernet.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -174,6 +176,31 @@ static int addr(const char *n, int cmd, const char *a) {
     memcpy(&q.ifr_addr, &x, sizeof x);
     return ioctl(s, cmd, &q) ? errno : 0;
 }
+// How many IPv4 packets to `to` leave by eth0.
+static void leaks(const char *to) {
+    int c = socket(AF_PACKET, SOCK_DGRAM | SOCK_NONBLOCK, htons(ETH_P_ALL)), n = 0;
+    struct sockaddr_ll on = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = 2};
+    bind(c, (void *)&on, sizeof on);
+    int t = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), r = socket(AF_INET, SOCK_RAW, 253);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in x = {AF_INET, htons(9)};
+    x.sin_addr.s_addr = inet_addr(to);
+    connect(t, (void *)&x, sizeof x);
+    sendto(r, "x", 1, 0, (void *)&x, sizeof x);
+    sendto(u, "x", 1, 0, (void *)&x, sizeof x);
+    usleep(2000000); // Lynux asks for one neighbour a second.
+    unsigned char b[2000];
+    struct sockaddr_ll f;
+    for (;;) {
+        socklen_t l = sizeof f;
+        int k = recvfrom(c, b, sizeof b, 0, (void *)&f, &l);
+        if (k < 0)
+            break;
+        n += k >= 20 && f.sll_protocol == htons(ETH_P_IP) && !memcmp(b + 16, &x.sin_addr, 4);
+    }
+    printf("leave for %s: %s\n", to, n ? "some" : "none");
+    close(c), close(t), close(r), close(u);
+}
 #define NEW (NLM_F_CREATE | NLM_F_EXCL)
 #define ADD(f, x) printf("add %x %s: %s\n", f, x, name(rt(RTM_NEWROUTE, f, x)))
 #define DEL(x) printf("del %s: %s\n", x, name(rt(RTM_DELROUTE, 0, x)))
@@ -270,5 +297,20 @@ int main(void) {
     flags("eth0", 0, IFF_UP);
     puts("down");
     dump();
+    puts("no address, lo changes");
+    flags("eth0", IFF_UP, 0);
+    addr("eth0", SIOCSIFADDR, "0.0.0.0");
+    ADD(NEW, "10.0.2.2/32 dev 2");
+    addr("lo:1", SIOCSIFADDR, "10.9.0.1");
+    addr("lo:1", SIOCSIFNETMASK, "255.255.255.0");
+    dump();
+    puts("to lo, not to the gateway");
+    addr("eth0", SIOCSIFADDR, "10.0.2.15");
+    addr("eth0", SIOCSIFNETMASK, "255.255.255.0");
+    ADD(NEW, "0.0.0.0/0 via 10.0.2.2");
+    leaks("8.8.4.4");
+    ADD(NEW, "8.8.8.8/32 dev 1");
+    leaks("8.8.8.8");
+    leaks("10.9.0.77");
     puts("TEST PASS routes");
 }

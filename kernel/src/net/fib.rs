@@ -27,8 +27,8 @@ const THROW: u8 = 9;
 const PROTO_KERNEL: u8 = 2;
 pub const PROTO_BOOT: u8 = 3;
 
-/// The most routes per namespace.
-const MAX_ROUTES: usize = 4096;
+/// The most routes per namespace: a dump must fit a netlink socket's queue.
+const MAX_ROUTES: usize = 2048;
 
 #[derive(Clone, PartialEq)]
 pub struct Entry {
@@ -93,6 +93,10 @@ pub struct Fib {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
     own: Vec<Entry>,
+    /// The interfaces that had an address then.
+    had: Vec<u32>,
+    /// Counts the lists made for the stack.
+    made: u64,
 }
 
 /// How to add a route (NLM_F_*).
@@ -470,12 +474,22 @@ impl NetNs {
             for o in old.iter().filter(|o| !own.contains(o)) {
                 fib.list.retain(|e| e != o);
             }
-            // fib_sync_down_dev, fib_sync_down_addr.
+            let has: Vec<u32> = (links.iter())
+                .filter(|l| v4s(l).next().is_some())
+                .map(|l| l.index)
+                .collect();
+            let had = core::mem::replace(&mut fib.had, has.clone());
+            let bare = |i: u32| had.contains(&i) && !has.contains(&i);
+            // fib_sync_down_dev (down, or its last address went),
+            // fib_sync_down_addr.
             fib.list.retain(|e| {
                 let dev = links.iter().find(|l| l.index == e.oif);
-                let alive = e.oif == 0 || dev.is_some_and(|l| l.up && v4s(l).next().is_some());
+                let alive = e.oif == 0 || dev.is_some_and(|l| l.up && !bare(l.index));
                 let src = e.src.is_none_or(|s| {
-                    s.is_loopback() || links.iter().any(|l| v4s(l).any(|(a, _)| a == s))
+                    s.is_loopback()
+                        || e.ty == LOCAL && s == e.dst.address()
+                        || links.iter().any(|l| v4s(l).any(|(a, _)| a == s))
+                        || local(&links, s, 0).is_some()
                 });
                 alive && src
             });
@@ -493,37 +507,75 @@ impl NetNs {
         self.push_routes();
     }
 
-    /// Give the stack the best unicast route per prefix.
+    /// Give the stack the best route per prefix. What a route sends to lo or
+    /// refuses is dropped there, rather than sent by a shorter prefix.
     fn push_routes(&self) {
-        let routes: Vec<smoltcp::iface::Route> = {
+        let (routes, made) = {
             let links = self.links.lock();
-            let fib = self.fib.lock();
-            let mut seen: Vec<Ipv4Cidr> = Vec::new();
-            let mut out = Vec::new();
+            let mut fib = self.fib.lock();
+            fib.made += 1;
+            let route = |cidr| smoltcp::iface::Route {
+                cidr: IpCidr::Ipv4(cidr),
+                via_router: Ipv4Addr::UNSPECIFIED.into(),
+                direct: true,
+                discard: true,
+                source: None,
+                preferred_until: None,
+                expires_at: None,
+            };
+            // lo's subnets are in the local table, before all others.
+            let los: Vec<(Ipv4Cidr, Ipv4Addr)> = (links.iter())
+                .filter(|l| l.up && l.flags & IFF_LOOPBACK != 0)
+                .flat_map(v4s)
+                .filter_map(|(ip, a)| Some((Ipv4Cidr::new(ip, a.v4()?.1).network(), ip)))
+                .collect();
+            let mut out: Vec<smoltcp::iface::Route> = Vec::new();
+            for &(net, ip) in &los {
+                out.push(smoltcp::iface::Route {
+                    source: Some(ip.into()),
+                    ..route(net)
+                });
+            }
+            // As `fib.list` is sorted, equal prefixes are neighbours.
+            let order = |c: &Ipv4Cidr| (c.address().to_bits(), Reverse(c.prefix_len()));
+            let mut main: Vec<Ipv4Cidr> = Vec::new();
             for table in [MAIN, DEFAULT] {
+                let mut last = None;
                 for e in fib.list.iter().filter(|e| e.table == table && e.tos == 0) {
-                    if seen.contains(&e.dst) {
+                    let known = table == DEFAULT
+                        && main.binary_search_by_key(&order(&e.dst), order).is_ok();
+                    if last.replace(e.dst) == Some(e.dst)
+                        || known
+                        || los.iter().any(|(net, _)| net.contains_subnet(&e.dst))
+                    {
                         continue;
                     }
-                    seen.push(e.dst);
-                    if e.ty != UNICAST || Some(e.oif) == lo(&links) {
-                        continue;
+                    if table == MAIN {
+                        main.push(e.dst);
                     }
-                    let src = e.src.or_else(|| select(&links, e.oif, e.gw, e.scope));
+                    let src = match refusal(e.ty) {
+                        Some(_) => None,
+                        None => e.src.or_else(|| select(&links, e.oif, e.gw, e.scope)),
+                    };
                     let gw = gateway(&links, e);
                     out.push(smoltcp::iface::Route {
-                        cidr: IpCidr::Ipv4(e.dst),
                         via_router: gw.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
                         direct: gw.is_none(),
+                        discard: e.ty != UNICAST || Some(e.oif) == lo(&links),
                         source: src.map(IpAddress::Ipv4),
-                        preferred_until: None,
-                        expires_at: None,
+                        ..route(e.dst)
                     });
                 }
             }
-            out
+            (out, fib.made)
         };
-        self.with(|s| s.iface.routes_mut().update(|r| *r = routes));
+        self.with(|s| {
+            // Not over a newer list.
+            if made > s.routes_made {
+                s.routes_made = made;
+                s.iface.routes_mut().update(|r| *r = routes);
+            }
+        });
     }
 }
 

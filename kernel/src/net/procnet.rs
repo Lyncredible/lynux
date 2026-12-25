@@ -390,7 +390,8 @@ pub fn route(ns: &NetNs) -> String {
     };
     for r in netlink::routes(ns, &links)
         .iter()
-        .filter(|r| r.family == 2 && r.table == 254)
+        // Not broadcast and multicast ones.
+        .filter(|r| r.family == 2 && r.table == 254 && !matches!(r.ty, 3 | 5))
     {
         let name = links
             .iter()

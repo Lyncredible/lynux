@@ -45,9 +45,10 @@ impl InterfaceInner {
     /// Lynux: before all that, the route's source.
     #[allow(unused)]
     pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
-        // Lynux: this host's own address, then the route's source.
+        // Lynux: this host's own address (127/8: the first on lo), then the
+        // route's source.
         let dst = IpAddress::Ipv4(*dst_addr);
-        if self.has_ip_addr(dst) {
+        if self.has_ip_addr(dst) && !dst_addr.is_loopback() {
             return Some(*dst_addr);
         }
         if dst.is_unicast()
@@ -298,7 +299,9 @@ impl InterfaceInner {
                     return None;
                 }
 
-                if !self.in_same_network(&IpAddress::Ipv4(source_protocol_addr)) {
+                // Lynux: or by a route.
+                let source = IpAddress::Ipv4(source_protocol_addr);
+                if !self.in_same_network(&source) && !self.routes.is_near(&source, self.now) {
                     net_debug!("arp: source IP address not in same network as us");
                     return None;
                 }

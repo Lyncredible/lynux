@@ -256,10 +256,15 @@ pub trait SocketOps: Send + Sync {
     fn shutdown(&self, how: u32) -> KResult<()>;
     fn sockname(&self) -> KResult<SockAddr>;
     fn peername(&self) -> KResult<SockAddr>;
-    /// An AF_INET socket.
-    fn is_inet4(&self) -> bool {
+    /// Whether it takes AF_INET's route ioctls: an AF_INET or AF_PACKET one.
+    fn routes_v4(&self) -> bool {
+        const AF_PACKET: u32 = 17;
         let v = self.getsockopt(SOL_SOCKET, SO_DOMAIN);
-        v.is_ok_and(|v| v[..] == (AF_INET as u32).to_le_bytes())
+        v.is_ok_and(|v| {
+            [AF_INET as u32, AF_PACKET]
+                .iter()
+                .any(|f| v[..] == f.to_le_bytes())
+        })
     }
     fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()>;
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>>;
@@ -1624,6 +1629,13 @@ impl InetSocket {
         let lo = self.ns.is_loopback_link(ctl.oif);
         let r = match (owner.is_some(), lo) {
             (true, true) => OifRoute::ViaLo,
+            // Without a route the stack can't send it.
+            (false, false) if self.ns.routable(dst).is_err() => {
+                if let IpAddress::Ipv4(a) = dst {
+                    self.ns.route(a, ctl.oif)?;
+                }
+                OifRoute::Lost
+            }
             (false, false) => OifRoute::Normal,
             _ => OifRoute::Lost,
         };

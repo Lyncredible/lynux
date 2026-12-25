@@ -64,6 +64,8 @@ pub struct Stack {
     /// stack takes them as its own (not shown on lo) while lo has
     /// 127.0.0.1/8 and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
+    /// Which of `fib::push_routes`' lists it has.
+    routes_made: u64,
     /// How recent TCP connections ended, by (remote address, remote port,
     /// local port): the peer's FIN or RST (newest last, at most 256).
     ends: alloc::collections::VecDeque<((IpAddress, u16, u16), TcpEnd)>,
@@ -228,6 +230,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
+        routes_made: 0,
         ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
@@ -470,7 +473,8 @@ impl NetNs {
     }
 
     /// The interface for IPv4 multicast to `group` (ip_mc_find_dev): by
-    /// index, else by one of its addresses, else the route's. None: no such interface or no route.
+    /// index, else by one of its addresses, else the route's. None: no such
+    /// interface or no route.
     pub fn mc_dev(&self, group: Ipv4Addr, addr: Ipv4Addr, ifindex: u32) -> Option<u32> {
         let links = self.links.lock();
         if ifindex != 0 {

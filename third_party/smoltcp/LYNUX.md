@@ -31,8 +31,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
   `set_rank`; a datagram goes to the socket that matches best, and one to a
   broadcast address not to sockets bound to another.
 - `src/iface/route.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: any number
-  of routes, `Route::direct` and `Route::source`; a route counts before the
-  interface's networks. `get_source_address_ipv4` gives the route's source,
+  of routes, `Route::direct`, `Route::source` and `Route::discard` (sent to
+  the zero hardware address, which the device drops); a route counts before the
+  interface's networks, and ARP replies from what it reaches are taken. `get_source_address_ipv4` gives the route's source,
   and never a loopback address if there is another.
 
 Check against the release:

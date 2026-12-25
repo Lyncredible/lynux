@@ -55,6 +55,10 @@ type x command):
 - [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
   on) or route notifications. What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
+  At most 2048 routes; ones with a TOS, and a THROW in main with routes in
+  table 253, aren't followed as Linux does.
+- [ ] ARP: one request a second for all neighbours together (smoltcp), and a
+  datagram whose neighbour doesn't answer holds up the socket's later ones.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.

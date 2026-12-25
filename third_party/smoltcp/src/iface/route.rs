@@ -27,6 +27,8 @@ pub struct Route {
     pub via_router: IpAddress,
     /// Lynux: no router, the addresses are on the link.
     pub direct: bool,
+    /// Lynux: packets by this route are dropped.
+    pub discard: bool,
     /// Lynux: the source address for packets by this route.
     pub source: Option<IpAddress>,
     /// `None` means "forever".
@@ -49,6 +51,7 @@ impl Route {
             cidr: IPV4_DEFAULT,
             via_router: gateway.into(),
             direct: false,
+            discard: false,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -62,6 +65,7 @@ impl Route {
             cidr: IPV6_DEFAULT,
             via_router: gateway.into(),
             direct: false,
+            discard: false,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -177,6 +181,17 @@ impl Routes {
         Some(if route.direct { *addr } else { route.via_router })
     }
 
+    /// Whether packets to `addr` are to be dropped.
+    pub(crate) fn discards(&self, addr: &IpAddress, timestamp: Instant) -> bool {
+        addr.is_unicast() && self.best(addr, timestamp).is_some_and(|r| r.discard)
+    }
+
+    /// Whether `addr` is a router, or on the link by a route.
+    pub(crate) fn is_near(&self, addr: &IpAddress, timestamp: Instant) -> bool {
+        (self.storage.iter()).any(|r| !r.direct && !r.discard && r.via_router == *addr)
+            || (self.best(addr, timestamp)).is_some_and(|r| r.direct && !r.discard)
+    }
+
     pub(crate) fn best(&self, addr: &IpAddress, timestamp: Instant) -> Option<&Route> {
         assert!(addr.is_unicast());
 
@@ -264,6 +279,7 @@ mod test {
             cidr: cidr_1().into(),
             via_router: ADDR_1A.into(),
             direct: false,
+            discard: false,
             source: None,
             preferred_until: None,
             expires_at: None,
@@ -297,6 +313,7 @@ mod test {
             cidr: cidr_2().into(),
             via_router: ADDR_2A.into(),
             direct: false,
+            discard: false,
             source: None,
             preferred_until: Some(Instant::from_millis(10)),
             expires_at: Some(Instant::from_millis(10)),
