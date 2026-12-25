@@ -298,6 +298,8 @@ pub struct Stats {
     pub segs_out: u32,
     pub segs_in: u32,
     pub data_segs_out: u32,
+    /// Of those, sent again.
+    pub data_segs_again: u32,
     pub data_segs_in: u32,
     /// Sequence space acknowledged, SYN (of an active open) and FIN too.
     pub bytes_acked: u64,
@@ -352,7 +354,11 @@ pub struct Info {
     pub stats: Stats,
     /// Milliseconds.
     pub rto: u32,
+    /// Sent and not acknowledged, whether or not a timeout has since
+    /// started sending it again; and how much of that was.
     pub in_flight: usize,
+    pub resent: usize,
+    /// Never sent.
     pub unsent: usize,
     /// Congestion window, in octets.
     pub cwnd: usize,
@@ -1514,11 +1520,18 @@ impl<'a> Socket<'a> {
 
     /// Lynux: what TCP_INFO shows.
     pub fn info(&self) -> Info {
+        // A timeout rewinds remote_last_seq, so flight_size() isn't it.
+        let in_flight = match self.rtte.max_seq_sent {
+            Some(max) if max > self.remote_last_seq => max - self.local_seq_no,
+            _ => self.flight_size(),
+        };
+        let lost = self.stats.retransmits > 0;
         Info {
             stats: self.stats,
             rto: self.rtte.retransmission_timeout().total_millis() as u32,
-            in_flight: self.flight_size(),
-            unsent: self.unsent_queue(),
+            in_flight,
+            resent: if lost { self.flight_size() } else { 0 },
+            unsent: self.tx_buffer.len().saturating_sub(in_flight),
             cwnd: self.congestion_controller.inner().window(),
             remote_window: self.remote_win_len,
             local_window: self.rx_buffer.window(),
@@ -2032,6 +2045,9 @@ impl<'a> Socket<'a> {
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
                 self.tuple = None;
+                // Lynux: the next connection starts afresh.
+                self.stats = Stats::default();
+                self.rtte = RttEstimator::default();
                 self.set_state(State::Listen);
                 return None;
             }
@@ -2207,6 +2223,8 @@ impl<'a> Socket<'a> {
         // Lynux: what was agreed on as the connection opened.
         if !self.stats.opened && self.state != State::SynReceived {
             self.stats.opened = true;
+            self.stats.last_data_sent = Some(cx.now());
+            self.stats.last_data_recv = Some(cx.now());
             self.stats.timestamps = self.tsval_generator.is_some();
             self.stats.sack = self.remote_has_sack;
             self.stats.remote_win_scale = self.remote_win_scale;
@@ -3014,6 +3032,7 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a keep-alive packet, since those
         // carry a fake segment.
         if is_keep_alive {
+            self.stats.probes = self.stats.probes.saturating_add(1);
             return Ok(());
         }
 
@@ -3038,6 +3057,7 @@ impl<'a> Socket<'a> {
         }
         if !repr.payload.is_empty() {
             self.stats.data_segs_out += 1;
+            self.stats.data_segs_again += again as u32;
             self.stats.bytes_sent += repr.payload.len() as u64;
             self.stats.last_data_sent = Some(cx.now());
         }

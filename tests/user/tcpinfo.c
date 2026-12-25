@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/filter.h>
 #include <linux/tcp.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -67,6 +68,93 @@ static void lens(int fd) {
     }
 }
 
+static struct tcp_info get(int fd) {
+    struct tcp_info i;
+    socklen_t n = sizeof i;
+    memset(&i, 0, sizeof i);
+    getsockopt(fd, 6, TCP_INFO, &i, &n);
+    return i;
+}
+
+// The peer stops hearing us: what is lost isn't delivered, nor unsent.
+static void vanish(int l, struct sockaddr_in *a) {
+    static char b[1000];
+    struct sock_filter none = BPF_STMT(BPF_RET | BPF_K, 0);
+    struct sock_fprog f = {1, &none};
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)a, sizeof *a);
+    int s = accept(l, 0, 0);
+    usleep(50000);
+    printf("filter: %d\n", setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &f, sizeof f));
+    send(c, b, sizeof b, 0);
+    struct tcp_info i = get(c);
+    printf("gone: unacked %u notsent %u delivered %u acked %llu\n", i.tcpi_unacked, i.tcpi_notsent_bytes,
+           i.tcpi_delivered, (unsigned long long)i.tcpi_bytes_acked);
+    for (int k = 0; k < 800 && i.tcpi_retransmits < 2; k++) {
+        usleep(10000);
+        i = get(c);
+    }
+    printf("lost: ca %u rexm %u backoff %u unacked %u lost %u retrans %u notsent %u delivered %u rate %d acked %llu\n",
+           i.tcpi_ca_state, i.tcpi_retransmits, i.tcpi_backoff, i.tcpi_unacked, i.tcpi_lost, i.tcpi_retrans,
+           i.tcpi_notsent_bytes, i.tcpi_delivered, i.tcpi_delivery_rate > 0, (unsigned long long)i.tcpi_bytes_acked);
+    printf("again: %d %d %d rto %u\n", i.tcpi_total_retrans >= 2, i.tcpi_bytes_retrans == 1000ull * i.tcpi_total_retrans,
+           i.tcpi_bytes_sent == 1000 + i.tcpi_bytes_retrans, i.tcpi_total_rto);
+    // It hears again.
+    setsockopt(s, SOL_SOCKET, SO_DETACH_FILTER, &f, sizeof f);
+    for (int k = 0; k < 1000 && get(c).tcpi_unacked; k++)
+        usleep(10000);
+    i = get(c);
+    printf("back: ca %d rexm %u backoff %u unacked %u lost %u retrans %u notsent %u delivered %u acked %llu\n",
+           i.tcpi_ca_state <= 4, i.tcpi_retransmits, i.tcpi_backoff, i.tcpi_unacked, i.tcpi_lost, i.tcpi_retrans,
+           i.tcpi_notsent_bytes, i.tcpi_delivered, (unsigned long long)i.tcpi_bytes_acked);
+    printf("received %llu\n", (unsigned long long)get(s).tcpi_bytes_received);
+    close(c);
+    close(s);
+}
+
+static unsigned short sum(const void *p, int n, unsigned s) {
+    for (const unsigned short *w = p; n > 0; n -= 2)
+        s += *w++;
+    while (s >> 16)
+        s = (s & 0xffff) + (s >> 16);
+    return ~s;
+}
+
+// Half-open connections that are reset leave nothing to the next one.
+static void half_open(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(4002), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int l = socket(AF_INET, SOCK_STREAM, 0), raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    char b[100];
+    int bad = 0, no_rtt = 0;
+    bind(l, (void *)&a, sizeof a);
+    listen(l, 1);
+    for (int k = 0; k < 12; k++) {
+        // A bare SYN: the answer meets no socket, and a reset.
+        struct {
+            unsigned src, dst;
+            unsigned short proto, len;
+            struct tcphdr t;
+        } p = {a.sin_addr.s_addr, a.sin_addr.s_addr, htons(6), htons(20),
+               {.source = htons(5000 + k), .dest = a.sin_port, .seq = htonl(k * 1000), .doff = 5, .syn = 1, .window = htons(1000)}};
+        p.t.check = sum(&p, sizeof p, 0);
+        sendto(raw, &p.t, 20, 0, (void *)&a, sizeof a);
+        usleep(10000);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        connect(c, (void *)&a, sizeof a);
+        int s = accept(l, 0, 0);
+        send(s, b, sizeof b, 0);
+        recv(c, b, sizeof b, MSG_WAITALL);
+        usleep(20000);
+        struct tcp_info i = get(s);
+        bad += i.tcpi_segs_in > 3 || i.tcpi_total_retrans || i.tcpi_bytes_retrans || i.tcpi_total_rto || i.tcpi_bytes_acked != 100;
+        no_rtt += !i.tcpi_rtt;
+        close(c);
+        close(s);
+    }
+    printf("after resets: %d wrong, %d without rtt\n", bad, no_rtt);
+    close(l);
+}
+
 int main(void) {
     struct ifreq r = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &r);
@@ -128,6 +216,10 @@ int main(void) {
     getsockopt(c, 6, TCP_INFO, &i, &n);
     printf("full: notsent %d probes %d backoff %d window %u\n", i.tcpi_notsent_bytes > 0, i.tcpi_probes > 0,
            i.tcpi_backoff > 0, i.tcpi_snd_wnd);
+    close(c);
+    close(s);
+    vanish(l, &a);
+    half_open();
     puts("TEST PASS tcpinfo");
     return 0;
 }
