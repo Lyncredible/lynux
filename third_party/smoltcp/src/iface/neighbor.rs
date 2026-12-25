@@ -167,6 +167,11 @@ impl Cache {
         }
     }
 
+    /// Lynux: whether `addr` was asked for and hasn't answered.
+    pub(crate) fn was_asked(&self, addr: &IpAddress) -> bool {
+        self.asked.contains_key(addr)
+    }
+
     pub(crate) fn limit_rate(&mut self, addr: IpAddress, timestamp: Instant) {
         if self.asked.len() == self.asked.capacity() && !self.asked.contains_key(&addr) {
             let first = self.asked.iter().min_by_key(|(_, t)| **t).map(|(a, _)| *a);

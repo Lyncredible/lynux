@@ -314,7 +314,10 @@ impl InterfaceInner {
 
                 // Lynux: or by a route.
                 let source = IpAddress::Ipv4(source_protocol_addr);
-                if !self.in_same_network(&source) && !self.routes.is_near(&source, self.now) {
+                if !self.in_same_network(&source)
+                    && !self.routes.is_near(&source, self.now)
+                    && !self.neighbor_cache.was_asked(&source)
+                {
                     net_debug!("arp: source IP address not in same network as us");
                     return None;
                 }

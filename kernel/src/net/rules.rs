@@ -750,7 +750,10 @@ impl smoltcp::iface::Policy for Policy {
                 ..on_link
             }),
             // As route_as.
-            _ if f.oif != 0 => Some(on_link),
+            _ if f.oif != 0 => Some(Route {
+                discard: Some(f.oif) == fib::lo(&self.links),
+                ..on_link
+            }),
             _ => None,
         }
     }

@@ -213,7 +213,7 @@ int main(void) {
         rule(f, -1, &sixteen, 4, 1, 100, 0), all(f, "by tos"), norule(f);
         rule(f, FRA_UID_RANGE, uid, 8, 1, 100, 0), all(f, "by user"), norule(f);
         rule(f, 0, 0, 0, 1, 100, i ? "fec0::16" : "10.0.2.16"), all(f, "by source"), norule(f);
-        rule(f, 0, 0, 0, 1, 100, i ? "fec0::15" : "10.0.2.15"), all(f, "by the usual source"), norule(f);
+        rule(f, 0, 0, 0, 1, 100, i ? "fec0::17" : "10.0.2.15"), all(f, "by the usual source"), norule(f);
         rule(f, FRA_IP_PROTO, &tcp, 1, 1, 100, 0), all(f, "tcp"), norule(f);
         rule(f, FRA_IP_PROTO, &udp, 1, 1, 100, 0), all(f, "udp"), norule(f);
         rule(f, FRA_SPORT_RANGE, port, 4, 1, 100, 0), all(f, "by port"), norule(f);
@@ -223,6 +223,24 @@ int main(void) {
         rule(f, 0, 0, 0, 1, 102, 0), all(f, "refusing route"), norule(f);
         rule(f, 0, 0, 0, 8, 0, 0), all(f, "prohibited"), norule(f);
         rule(f, FRA_FWMARK, &five, 4, 6, 0, 0), all(f, "blackhole by mark"), norule(f);
+    }
+    // From a loopback address, out of an interface or not.
+    puts("from loopback");
+    static const char *const to[] = {"198.51.100.1", "10.0.2.15", "10.0.2.9"};
+    for (int i = 0; i < 18; i++) {
+        int t = i / 6 == 1 ? SOCK_STREAM : SOCK_DGRAM, c = i / 6 > 0, d = i % 2;
+        struct sockaddr_in a = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}, b = {AF_INET, htons(80)};
+        int s = socket(AF_INET, t | SOCK_NONBLOCK, 0);
+        inet_aton(to[i % 6 / 2], &b.sin_addr);
+        bind(s, (void *)&a, sizeof a);
+        if (d)
+            setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, "eth0", 5);
+        flush();
+        int e = (c ? connect(s, (void *)&b, sizeof b) : sendto(s, "x", 1, 0, (void *)&b, sizeof b)) < 0 ? errno : 0;
+        printf("  %s to %s%s: %s", t == SOCK_STREAM ? "tcp" : c ? "udp connect" : "udp", to[i % 6 / 2], d ? " dev" : "", name(e));
+        asked(AF_INET, &b.sin_addr);
+        puts("");
+        close(s);
     }
     puts("TEST PASS ruletx");
 }

@@ -750,10 +750,10 @@ impl NetNs {
     }
 
     /// Whether `ip` is non-local and goes out of lo, that is nowhere.
-    pub fn lost(&self, ip: IpAddress) -> bool {
+    pub fn lost(&self, ip: IpAddress, f: &rules::Flow) -> bool {
         match ip {
             IpAddress::Ipv4(a) if !a.is_loopback() && self.owner(ip).is_none() => {
-                (self.route(a, 0)).is_ok_and(|h| h.ty != fib::LOCAL && self.is_loopback_link(h.oif))
+                (self.route_of(f)).is_ok_and(|h| h.ty != fib::LOCAL && self.is_loopback_link(h.oif))
             }
             _ => false,
         }
