@@ -99,6 +99,12 @@ int main(void) {
     watch("zero window, 2000ms", c, s, 10, 1);
     close(c);
     close(s);
+    // Longer than a probe interval: answered probes don't restart it.
+    c = pair(&s, 3500);
+    fill(c);
+    watch("zero window, 3500ms", c, s, 15, 1);
+    close(c);
+    close(s);
     // Set after the window closed.
     c = pair(&s, -1);
     fill(c);

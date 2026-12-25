@@ -2,7 +2,7 @@
 //! descriptor and I/O mode ones of sys_ioctl.
 use crate::errno::*;
 use crate::fd::File;
-use crate::fs::Kind;
+use crate::fs::{Kind, attr};
 use crate::sync::SpinLock;
 use crate::task::cred::{CAP_SYS_ADMIN, CAP_SYS_RAWIO, capable};
 use crate::uaccess;
@@ -15,6 +15,10 @@ const FIFREEZE: u32 = 0xc004_5877;
 const FITHAW: u32 = 0xc004_5878;
 const FS_IOC_FIEMAP: u32 = 0xc020_660b;
 const FS_IOC_GETFSUUID: u32 = 0x8011_1500;
+const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+const FS_IOC_FSGETXATTR: u32 = 0x801c_581f;
+const FS_IOC_FSSETXATTR: u32 = 0x401c_5820;
 const FS_IOC_GETFSSYSFSPATH: u32 = 0x8081_1501;
 
 /// None: left to the file's own ioctl.
@@ -52,8 +56,44 @@ pub fn ioctl(f: &File, cmd: u32, arg: u64) -> Option<KResult<u64>> {
             None => Err(ENOTTY),
         },
         FS_IOC_GETFSSYSFSPATH => Err(ENOTTY),
+        // On other files, the file's own ioctl answers.
+        FS_IOC_GETFLAGS | FS_IOC_SETFLAGS | FS_IOC_FSGETXATTR | FS_IOC_FSSETXATTR
+            if f.node.has_fileattr() =>
+        {
+            fileattr(f, cmd, arg).map(|_| 0)
+        }
         _ => return None,
     })
+}
+
+fn fileattr(f: &File, cmd: u32, arg: u64) -> KResult<()> {
+    let n = &f.node;
+    let want_write = || super::fs::deny_ro(&f.cur_path());
+    match cmd {
+        FS_IOC_GETFLAGS => uaccess::write::<u32>(arg, n.inode_flags()),
+        FS_IOC_SETFLAGS => {
+            let flags = uaccess::read::<u32>(arg)?;
+            want_write()?;
+            attr::set_flags(&**n, flags)
+        }
+        FS_IOC_FSGETXATTR => {
+            uaccess::write::<[u32; 7]>(arg, [attr::xflags(&**n), 0, 0, 0, 0, 0, 0])
+        }
+        _ => {
+            let [xflags, extsize, _, projid, cowextsize, ..]: [u32; 7] = uaccess::read(arg)?;
+            if !attr::xflags_known(xflags as u64) {
+                return Err(EOPNOTSUPP);
+            }
+            want_write()?;
+            let a = attr::Xattr {
+                xflags,
+                extsize,
+                projid,
+                cowextsize,
+            };
+            attr::set_xattr(&**n, &a)
+        }
+    }
 }
 
 /// ioctl_fibmap: the block number is written back, as 0, even on failure

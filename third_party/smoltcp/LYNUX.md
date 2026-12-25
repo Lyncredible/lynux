@@ -14,6 +14,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/{mod,tcp}.rs`: a TCP socket's immediate reply to
   a received segment (`process_tcp`, then `dispatch`) carries the
   socket's packet id too (`InterfaceInner::reply_meta_id`).
+- `src/socket/tcp.rs`: `Socket::set_probe_timeout`, a timeout counted from
+  the first zero window probe (TCP_USER_TIMEOUT); the first probe goes
+  after Linux's RTO (`RttEstimator::probe_delay`).
 
 Check against the release:
 

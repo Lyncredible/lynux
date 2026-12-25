@@ -566,6 +566,12 @@ impl SocketOps for RawSocket {
         }
     }
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        // rawv6_setsockopt and getsockopt take SOL_RAW too.
+        let level = if self.v6 && level == SOL_RAW {
+            SOL_IPV6
+        } else {
+            level
+        };
         let iv = v
             .get(..4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
@@ -623,6 +629,12 @@ impl SocketOps for RawSocket {
         Ok(())
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        // rawv6_setsockopt and getsockopt take SOL_RAW too.
+        let level = if self.v6 && level == SOL_RAW {
+            SOL_IPV6
+        } else {
+            level
+        };
         let st = self.st.lock();
         Ok(match (level, name) {
             (1, 3) => int_opt(3), // SO_TYPE: SOCK_RAW
