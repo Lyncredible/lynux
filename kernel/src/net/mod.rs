@@ -4,6 +4,7 @@
 //! addresses until first brought up, as Linux. Only up interfaces' addresses
 //! are on the stack.
 pub mod addr;
+pub mod addrconf;
 pub mod fib;
 pub mod fib6;
 pub mod fibtrie;
@@ -76,8 +77,6 @@ pub struct Stack {
     ends: alloc::collections::VecDeque<((IpAddress, u16, u16), TcpEnd)>,
     /// TCP listeners by socket inode.
     pub listen_q: alloc::collections::BTreeMap<u64, ListenQ>,
-    /// When local addresses were last announced (see VirtioNet::announce).
-    announced: Instant,
     /// UDP and TCP sockets with data queued: when it began arriving
     /// (CLOCK_REALTIME ns), for receive timestamps.
     pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
@@ -179,6 +178,8 @@ pub struct Link {
     pub flags: u16,
     pub mac: [u8; 6],
     pub mtu: u32,
+    /// Not disabled (conf/DEV/disable_ipv6).
+    pub ipv6: bool,
     pub addrs: Vec<addr::Addr>,
 }
 
@@ -196,6 +197,8 @@ pub struct NetNs {
     /// Held while sending those, so that they stay in order. Taken before
     /// `notes`, never with `links`, `fib` or the stack locked.
     sending: SpinLock<()>,
+    /// Frames to put on the wire once `links` is free (sync_addrs).
+    asks: SpinLock<Vec<Vec<u8>>>,
     /// Counts the address lists made for the stack, under `links`.
     addrs_made: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
@@ -235,6 +238,7 @@ fn lo_link(up: bool) -> Link {
         flags: IFF_LOOPBACK | if up { IFF_UP | IFF_RUNNING } else { 0 },
         mac: [0; 6],
         mtu: 65536,
+        ipv6: true,
         addrs: if up { lo_addrs() } else { Vec::new() },
     }
 }
@@ -255,7 +259,6 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         addrs_made: 0,
         ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
-        announced: now(),
         arrival: alloc::collections::BTreeMap::new(),
         errors: alloc::collections::BTreeMap::new(),
         user_to: alloc::collections::BTreeMap::new(),
@@ -356,6 +359,7 @@ impl NetNs {
             addrs_end: core::sync::atomic::AtomicU64::new(u64::MAX),
             addrs_made: core::sync::atomic::AtomicU64::new(0),
             notes: SpinLock::new(Vec::new()),
+            asks: SpinLock::new(Vec::new()),
             sending: SpinLock::new(()),
             fib: SpinLock::new(fib::Fib::default()),
             fib6: SpinLock::new(fib6::Fib6::default()),
@@ -412,8 +416,8 @@ impl NetNs {
             .filter(|l| l.up)
             .flat_map(|l| l.addrs.iter())
             .filter_map(|c| match c.cidr {
-                IpCidr::Ipv6(c) if IpAddress::Ipv6(c.address()).is_unicast() => {
-                    Some(c.address().octets())
+                IpCidr::Ipv6(v) if c.usable() && IpAddress::Ipv6(v.address()).is_unicast() => {
+                    Some(v.address().octets())
                 }
                 _ => None,
             })
@@ -433,7 +437,11 @@ impl NetNs {
                 a.clear();
                 // smoltcp holds unicast addresses only (it panics on others).
                 for l in links.iter().filter(|l| l.up) {
-                    for c in l.addrs.iter().filter(|c| c.address().is_unicast()) {
+                    for c in l
+                        .addrs
+                        .iter()
+                        .filter(|c| c.usable() && c.address().is_unicast())
+                    {
                         let _ = a.push(c.cidr);
                     }
                 }
@@ -450,6 +458,14 @@ impl NetNs {
             });
             s.dev.set_local(v4, v6, broadcast);
         });
+        let asks = core::mem::take(&mut *self.asks.lock());
+        if !asks.is_empty() {
+            self.with(|s| {
+                for f in asks {
+                    s.dev.send_frame(f, false, |_| false);
+                }
+            });
+        }
         self.sync_routes();
         self.send_notes();
     }
@@ -476,11 +492,12 @@ impl NetNs {
                 // lo gets its own addresses (inetdev_event, init_loopback).
                 if l.flags & IFF_LOOPBACK != 0 {
                     for a in lo_addrs() {
-                        if !l.addrs.iter().any(|o| o.cidr == a.cidr) {
+                        if a.v4().is_some() && !l.addrs.iter().any(|o| o.cidr == a.cidr) {
                             let _ = self.put_addr(l, a, Default::default());
                         }
                     }
                 }
+                self.own_addrs(l);
             } else {
                 self.note_down(l);
             }
@@ -725,6 +742,7 @@ pub fn init() {
         flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST,
         mac: dev.mac,
         mtu: 1500,
+        ipv6: true,
         addrs: alloc::vec![eth],
     };
     let n = NetNs::new(
@@ -743,6 +761,7 @@ pub fn init() {
     };
     n.add_route(default, how, Default::default())
         .expect("default route");
+    n.conf6_changed(true);
     *INIT.lock() = Some(n);
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
@@ -978,11 +997,12 @@ impl Stack {
             // The socket a datagram back would go to.
             let mut to: Option<(u32, alloc::sync::Arc<icmperr::Errors>)> = None;
             for (&h, w) in &self.errors {
-                let at = self
-                    .sockets
-                    .get::<smoltcp::socket::udp::Socket>(h)
-                    .endpoint();
-                if at.port != e.from.port || at.addr.is_some_and(|a| a != e.from.addr) {
+                let u = self.sockets.get::<smoltcp::socket::udp::Socket>(h);
+                let at = u.endpoint();
+                if u.is_unbound()
+                    || at.port != e.from.port
+                    || at.addr.is_some_and(|a| a != e.from.addr)
+                {
                     continue;
                 }
                 if let Some(s) = w.upgrade()
@@ -1021,11 +1041,6 @@ impl Stack {
     fn poll(&mut self) -> bool {
         let mut changed = false;
         self.tcp_timeouts();
-        // Neighbor entries last 60 s; refresh our own well before.
-        if now() - self.announced > smoltcp::time::Duration::from_secs(30) {
-            self.announced = now();
-            self.dev.announce();
-        }
         self.refill();
         for _ in 0..64 {
             let r = self.iface.poll(now(), &mut self.dev, &mut self.sockets);
@@ -1080,11 +1095,13 @@ pub fn tick() {
     // nobody else holds.
     let mut due = Vec::new();
     for n in all.iter() {
-        if n.addrs_due() {
-            due.push(n.clone());
-        }
+        let mut claims = false;
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
+            claims = !s.dev.tx.claims.is_empty();
+        }
+        if claims || n.addrs_due() {
+            due.push(n.clone());
         }
     }
     drop(all);

@@ -165,7 +165,7 @@ impl InterfaceInner {
                 IpCidr::Ipv6(cidr) if cidr.address() != Ipv6Address::LOCALHOST => {
                     // Take the lower order 24 bits of the IPv6 address and
                     // append those bits to FF02:0:0:0:0:1:FF00::/104.
-                    addr.octets()[14..] == cidr.address().octets()[14..]
+                    addr == cidr.address().solicited_node()
                 }
                 _ => false,
             }
@@ -207,7 +207,11 @@ impl InterfaceInner {
     ) -> Option<Packet<'frame>> {
         let ipv6_repr = check!(Ipv6Repr::parse(ipv6_packet));
 
-        if !ipv6_repr.src_addr.x_is_unicast() {
+        // Lynux: a neighbour solicitation from nobody (RFC 4862, 5.4.2).
+        let probe = ipv6_repr.src_addr.is_unspecified()
+            && ipv6_repr.next_header == IpProtocol::Icmpv6
+            && ipv6_packet.payload().first() == Some(&Icmpv6Message::NeighborSolicit.into());
+        if !ipv6_repr.src_addr.x_is_unicast() && !probe {
             // Discard packets with non-unicast source addresses.
             net_debug!("non-unicast source address");
             return None;
@@ -477,7 +481,8 @@ impl InterfaceInner {
                 target_addr,
                 flags,
             } => {
-                let ip_addr = ip_repr.src_addr.into();
+                // Lynux: the address told of, not the sender's.
+                let ip_addr = target_addr.into();
                 if let Some(lladdr) = lladdr {
                     let lladdr = check!(lladdr.parse(self.caps.medium));
                     if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
@@ -496,7 +501,9 @@ impl InterfaceInner {
                 lladdr,
                 ..
             } => {
-                if let Some(lladdr) = lladdr {
+                // Lynux: from nobody, it asks whether the address is free.
+                let probe = ip_repr.src_addr.is_unspecified();
+                if let Some(lladdr) = lladdr.filter(|_| !probe) {
                     let lladdr = check!(lladdr.parse(self.caps.medium));
                     if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
                         return None;
@@ -505,16 +512,24 @@ impl InterfaceInner {
                         .fill(ip_repr.src_addr.into(), lladdr, self.now);
                 }
 
-                if self.has_solicited_node(ip_repr.dst_addr) && self.has_ip_addr(target_addr) {
+                if (self.has_solicited_node(ip_repr.dst_addr) || self.has_ip_addr(ip_repr.dst_addr))
+                    && self.has_ip_addr(target_addr)
+                {
                     let advert = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
-                        flags: NdiscNeighborFlags::SOLICITED,
+                        flags: match probe {
+                            true => NdiscNeighborFlags::OVERRIDE,
+                            false => NdiscNeighborFlags::SOLICITED,
+                        },
                         target_addr,
                         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                         lladdr: Some(self.hardware_addr.into()),
                     });
                     let ip_repr = Ipv6Repr {
                         src_addr: target_addr,
-                        dst_addr: ip_repr.src_addr,
+                        dst_addr: match probe {
+                            true => IPV6_LINK_LOCAL_ALL_NODES,
+                            false => ip_repr.src_addr,
+                        },
                         next_header: IpProtocol::Icmpv6,
                         hop_limit: 0xff,
                         payload_len: advert.buffer_len(),

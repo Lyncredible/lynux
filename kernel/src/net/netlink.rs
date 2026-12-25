@@ -63,7 +63,7 @@ const IFA_PROTO: u16 = 11;
 const IFA_F_WORKED_OUT: u32 = 0xa1;
 /// Those IPv6 takes: no DAD, optimistic, home address, managing temporary
 /// ones, no prefix route, joining multicast groups.
-const IFA_F_SETTABLE6: u32 = 0x716;
+const IFA_F_SETTABLE6: u32 = 0x712;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_APPEND: u16 = 0x800;
@@ -750,7 +750,8 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                         ns.note_changed(l, &a, by);
                     }
                     None if total >= addr::MAX_ADDRS => return Err(ENOBUFS),
-                    None => ns.put_addr(l, new, by)?,
+                    None if fam == 2 => ns.put_addr(l, new, by)?,
+                    None => ns.put_addr6(l, new, by)?,
                 }
             }
             ns.sync_addrs();

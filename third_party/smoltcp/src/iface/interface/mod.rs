@@ -1110,7 +1110,7 @@ impl InterfaceInner {
     }
 
     fn has_neighbor(&self, addr: &IpAddress) -> bool {
-        if self.discards(addr) {
+        if self.discards(addr) || self.has_ip_addr(*addr) {
             return true;
         }
         match self.route(addr, self.now) {
@@ -1190,6 +1190,11 @@ impl InterfaceInner {
             };
 
             return Ok((hardware_addr, tx_token));
+        }
+
+        // Lynux: no need to ask for its own.
+        if self.has_ip_addr(*dst_addr) {
+            return Ok((self.hardware_addr, tx_token));
         }
 
         // Lynux: the device drops frames to the zero address.

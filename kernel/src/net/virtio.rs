@@ -148,6 +148,8 @@ pub struct TxQueue {
     reasm: Reasm6,
     /// TCP resets received: (remote address, remote port, local port).
     rsts: Vec<(IpAddress, u16, u16)>,
+    /// IPv6 addresses other hosts say they have, since last taken.
+    pub claims: Vec<core::net::Ipv6Addr>,
     q: Option<Queue>,
     free: Vec<u16>,
     mac: [u8; 6],
@@ -186,44 +188,6 @@ fn count_loop(s: &super::Stats, f: &[u8]) {
         s.link[0].tx(f.len() - 14);
         s.link[0].rx(f.len() - 14);
     }
-}
-
-/// Fill in the ICMPv6 checksum of an Ethernet+IPv6 frame with payload
-/// length `plen`: pseudo-header (src, dst, length, next header) + payload.
-fn icmp6_checksum(f: &mut [u8], plen: usize) {
-    f[56..58].fill(0);
-    let mut sum: u32 = 0;
-    let mut add = |b: &[u8]| {
-        for c in b.chunks(2) {
-            sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
-        }
-    };
-    add(&f[22..54]);
-    add(&(plen as u32).to_be_bytes());
-    add(&[0, 0, 0, 58]);
-    add(&f[54..54 + plen]);
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    f[56..58].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-}
-
-/// A neighbor solicitation for ::1 (smoltcp never answers those): retarget it
-/// to ::1 itself and loop it back, so the stack learns its own MAC from the
-/// source link-layer option.
-fn ndp_loop(f: &mut [u8]) -> bool {
-    const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    if f.len() < 78 || f[12..14] != [0x86, 0xdd] || f[20] != 58 || f[54] != 135 || f[62..78] != LO6
-    {
-        return false;
-    }
-    f[38..54].copy_from_slice(&LO6);
-    let plen = u16::from_be_bytes([f[18], f[19]]) as usize;
-    if 54 + plen > f.len() {
-        return false;
-    }
-    icmp6_checksum(f, plen);
-    true
 }
 
 impl TxQueue {
@@ -346,15 +310,11 @@ impl VirtioNet {
     pub fn add_local(&mut self, a: [u8; 4]) {
         if !self.tx.local.contains(&a) {
             self.tx.local.push(a);
-            self.announce();
         }
     }
 
-    /// Called after the address left the stack, which flushed its
-    /// neighbor cache: the others are announced again.
     pub fn remove_local(&mut self, a: [u8; 4]) {
         self.tx.local.retain(|x| *x != a);
-        self.announce();
     }
 
     pub fn set_local(
@@ -366,42 +326,6 @@ impl VirtioNet {
         self.tx.broadcast = broadcast;
         self.tx.local = v;
         self.tx.local6 = v6;
-        self.announce();
-    }
-
-    /// Loop back an ARP reply from ourselves for each local address and
-    /// 127.0.0.1, so the stack's neighbor cache knows them without asking:
-    /// smoltcp sends one ARP request per second at most, which would stall
-    /// the next lookup (and a socket closed meanwhile lose its datagrams).
-    /// smoltcp ignores those outside its networks (127.0.0.1 with lo down).
-    pub fn announce(&mut self) {
-        let m = self.tx.mac;
-        for ip in core::iter::once([127, 0, 0, 1]).chain(self.tx.local.clone()) {
-            let mut f = Vec::with_capacity(42);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2]);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&ip);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&ip);
-            self.tx.push_looped(f, false, Sent::default());
-        }
-        // IPv6: a neighbor advertisement (solicited, override) from each.
-        for ip in self.tx.local6.clone() {
-            let mut f = Vec::with_capacity(86);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&m);
-            f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 32, 58, 255]);
-            f.extend_from_slice(&ip);
-            f.extend_from_slice(&ip);
-            f.extend_from_slice(&[136, 0, 0, 0, 0x60, 0, 0, 0]);
-            f.extend_from_slice(&ip);
-            f.extend_from_slice(&[2, 1]);
-            f.extend_from_slice(&m);
-            icmp6_checksum(&mut f, 32);
-            self.tx.push_looped(f, false, Sent::default());
-        }
     }
 
     /// smoltcp drops IPv6 packets over the stack MTU before the driver
@@ -464,6 +388,7 @@ impl VirtioNet {
             tx: TxQueue {
                 reasm: Reasm6::default(),
                 rsts: Vec::new(),
+                claims: Vec::new(),
                 q: None,
                 free: Vec::new(),
                 mac,
@@ -525,6 +450,7 @@ impl VirtioNet {
                 tx: TxQueue {
                     reasm: Reasm6::default(),
                     rsts: Vec::new(),
+                    claims: Vec::new(),
                     q: Some(tq),
                     free,
                     mac,
@@ -600,11 +526,6 @@ impl phy::TxToken for TxToken<'_> {
                 super::packet::tap(t.ns_id, &frame, true, true, t.mac);
                 t.push_looped(frame, via_lo, sent);
             }
-            return r;
-        }
-        // Our own neighbor solicitation for ::1 (Linux sends none on lo).
-        if ndp_loop(&mut frame) {
-            t.push_looped(frame, false, sent);
             return r;
         }
         clamp_mss(&mut frame);
@@ -1013,6 +934,11 @@ impl phy::Device for VirtioNet {
                 rx.notify();
                 self.tx.stats.link[1].rx(data.len());
                 super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
+                if let Some(ip) = super::addrconf::claimed(&data)
+                    && self.tx.claims.len() < 64
+                {
+                    self.tx.claims.push(ip);
+                }
                 if is_ip4(&data) {
                     super::bump(&self.tx.stats.ip_in);
                 }

@@ -15,6 +15,10 @@ pub fn run(name: &str) -> ! {
         "martian" => crate::net::virtio::ktest_martian(),
         "pci" => pci(),
         "kcore" => crate::kcore::ktest(),
+        "dad" => {
+            crate::net::init();
+            crate::net::addrconf::ktest()
+        }
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()

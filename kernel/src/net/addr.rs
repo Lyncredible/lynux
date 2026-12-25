@@ -1,6 +1,7 @@
 //! Interface addresses, as Linux's in_ifaddr lists (net/ipv4/devinet.c):
 //! their order, labels, secondary addresses, and the ioctls that set them.
 
+use super::addrconf::Dad;
 use super::rtnotify::{self, Cause};
 use super::{IFF_BROADCAST, Link, NetNs};
 use crate::errno::*;
@@ -17,7 +18,10 @@ pub const FOREVER: u32 = u32::MAX;
 
 /// IFA_F_*.
 pub const SECONDARY: u32 = 1;
+pub const NODAD: u32 = 2;
+pub const DADFAILED: u32 = 8;
 pub const DEPRECATED: u32 = 0x20;
+pub const TENTATIVE: u32 = 0x40;
 pub const PERMANENT: u32 = 0x80;
 pub const NOPREFIXROUTE: u32 = 0x200;
 
@@ -30,7 +34,7 @@ pub struct Life {
     pub since: u64,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     crate::arch::time::monotonic_ns() / 1_000_000
 }
 
@@ -86,6 +90,8 @@ pub struct Addr {
     pub metric: u32,
     /// IFA_PROTO.
     pub proto: u8,
+    /// IPv6: whether other hosts were asked for it.
+    pub dad: Dad,
 }
 
 impl core::ops::Deref for Addr {
@@ -121,6 +127,7 @@ impl Addr {
             given: 0,
             metric: 0,
             proto: 0,
+            dad: Dad::Done,
         }
     }
 
@@ -133,6 +140,11 @@ impl Addr {
         if self.life.valid == FOREVER {
             f |= PERMANENT;
         }
+        f |= match self.dad {
+            Dad::Done => 0,
+            Dad::Failed => TENTATIVE | DADFAILED,
+            _ => TENTATIVE,
+        };
         // An IPv4 address valid for ever stays preferred, unless it never was.
         let preferred = match self.life.valid {
             FOREVER if self.v4().is_some() => self.life.preferred,
@@ -142,6 +154,19 @@ impl Addr {
             f |= DEPRECATED;
         }
         f
+    }
+
+    /// Whether it can be used: no other host has it.
+    pub fn usable(&self) -> bool {
+        self.dad == Dad::Done
+    }
+
+    /// When something is to be done about it, in ms since boot.
+    fn due(&self) -> u64 {
+        match self.dad {
+            Dad::Ask { at, .. } => at.min(self.life.end()),
+            _ => self.life.end(),
+        }
     }
 
     /// Take over what NLM_F_REPLACE changes: how long it lasts, metric and
@@ -194,7 +219,7 @@ pub fn mask(prefix: u8) -> u32 {
 /// __inet_insert_ifa: a primary address goes behind the primaries of its
 /// scope or a narrower one, a secondary one last. IPv6 (ipv6_link_dev_addr):
 /// before those of its scope and narrower ones.
-fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
+pub(super) fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
     let Some((a, _)) = new.v4() else {
         let later = |o: &Addr| o.v4().is_none() && o.scope >= new.scope;
         let at = list.iter().position(later).unwrap_or(list.len());
@@ -332,10 +357,13 @@ impl NetNs {
         now_ms() >= self.addrs_end.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Remove the addresses whose time is over (timer interrupt).
+    /// Remove the addresses whose time is over, and check for duplicates of
+    /// new ones (timer interrupt).
     pub(super) fn expire_addrs(&self) {
         {
+            let mut claims = self.with(|s| core::mem::take(&mut s.dev.tx.claims));
             let Some(mut links) = self.links.try_lock() else {
+                self.with(|s| s.dev.tx.claims.append(&mut claims));
                 return;
             };
             let now = now_ms();
@@ -343,6 +371,10 @@ impl NetNs {
                 while let Some(i) = l.addrs.iter().position(|a| a.life.end() <= now) {
                     self.take_addr(l, i, Cause::default());
                 }
+                if l.flags & IFF_BROADCAST != 0 {
+                    self.fail_dad(l, &claims);
+                }
+                self.step_dad(l);
             }
         }
         self.sync_addrs();
@@ -389,7 +421,7 @@ impl NetNs {
 
     /// When the next address ends.
     pub(super) fn note_ends(&self, links: &[Link]) {
-        let ends = links.iter().flat_map(|l| &l.addrs).map(|a| a.life.end());
+        let ends = links.iter().flat_map(|l| &l.addrs).map(|a| a.due());
         let first = ends.min().unwrap_or(u64::MAX);
         (self.addrs_end).store(first, core::sync::atomic::Ordering::Relaxed);
     }

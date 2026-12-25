@@ -57,9 +57,14 @@ type x command):
 - [x] Packets from the wire from or to a loopback address, or from one of
   this host's own, are dropped; IPv6 ones from an IPv4-mapped address, too.
   In-kernel test `martian`.
-- [ ] No IPv6 duplicate address detection (no tentative addresses), no
-  IFA_F_MCAUTOJOIN or temporary addresses, no link-local addresses or router
-  advertisements on eth0.
+- [x] IPv6 link-local addresses and duplicate address detection
+  (`net/addrconf.rs`), with conf's `disable_ipv6`, `accept_dad`,
+  `dad_transmits` and `addr_gen_mode`. Test `addrconf` matches Linux,
+  in-kernel test `dad`.
+- [ ] No router solicitations, router advertisements, IFA_F_MCAUTOJOIN,
+  optimistic, stable-privacy or temporary addresses; an address that fails
+  the check doesn't disable IPv6 (`accept_dad` 2); a nonce seen again (our
+  own question looped back by the network) counts as another host.
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.

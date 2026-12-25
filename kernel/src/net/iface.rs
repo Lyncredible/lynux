@@ -106,7 +106,7 @@ pub fn ioctl6(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
                 return Err(ENOBUFS);
             }
             let new = addr::Addr::new(smoltcp::wire::IpCidr::new(ip.into(), plen), l.name);
-            ns.put_addr(l, new, Default::default())?;
+            ns.put_addr6(l, new, Default::default())?;
         }
     }
     ns.sync_addrs();

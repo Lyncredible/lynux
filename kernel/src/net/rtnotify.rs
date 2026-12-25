@@ -123,6 +123,17 @@ impl NetNs {
         self.note_addr(l, a, netlink::RTM_NEWADDR, by);
     }
 
+    /// `l`, which had the routes `was`, has others now.
+    pub(super) fn note_routes(&self, l: &Link, was: Vec<Route>) {
+        let now = routes_of(l);
+        for r in was.iter().filter(|r| !now.contains(r)) {
+            self.note_auto(false, r);
+        }
+        for r in &less(now, &was) {
+            self.note_auto(true, r);
+        }
+    }
+
     /// Address `a` is new on `l`, which had the routes `was`.
     pub(super) fn note_put(&self, l: &Link, a: &Addr, was: Vec<Route>, by: Cause) {
         let mut new = less(routes_of(l), &was);
@@ -177,7 +188,7 @@ impl NetNs {
         }
     }
 
-    /// `l` went down. Its IPv6 routes and addresses go
+    /// `l` went down, or has no IPv6 any more. Its IPv6 routes and addresses go
     /// (addrconf_ifdown). Nothing is said of the IPv4 routes, as on Linux.
     pub(super) fn note_down(&self, l: &mut Link) {
         for r in &self.take_routes6(l.index) {
