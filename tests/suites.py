@@ -3925,7 +3925,7 @@ def register(test):
     test("fileadvice", "init=/tests/fileadvice", ["TEST PASS fileadvice"], initrd="build/rootfs-base.cpio")
     test("pseudofsync", "init=/tests/pseudofsync", ["TEST PASS pseudofsync"], initrd="build/rootfs-base.cpio")
     test("robust", "init=/tests/robust", ["TEST PASS robust"], initrd="build/rootfs-base.cpio")
-    test("smp", "init=/tests/smp -- 4", ["cpus ok", "spread ok", "affinity ok", "contention ok", "shootdown ok", "forks ok", "remote affinity ok", "corerace ok", "pollwake ok", "unixpoll ok", "futexfifo ok", "TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
+    test("smp", "init=/tests/smp -- 4", ["cpus ok", "spread ok", "affinity ok", "contention ok", "shootdown ok", "forks ok", "remote affinity ok", "corerace ok", "pollwake ok", "unixpoll ok", "futexfifo ok", "pinnedwake ok", "TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
     # xAPIC (MMIO ICR) IPIs instead of x2APIC.
     test("smp-xapic", "nox2apic init=/tests/smp -- 4", ["TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=4)
     test("smp2", "init=/tests/smp -- 2", ["TEST PASS smp"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120, cpus=2)
@@ -5036,6 +5036,7 @@ def register(test):
         'locked: detach EPERM',
         'closed port: connect ECONNREFUSED',
         'raw saw 1 syn 1 rst',
+        'closed udp port: raw 29, icmp 57 type 3 code 3',
         'TEST PASS tcpfilter',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # TCP_INFO over a connection's life. Output as Linux 7.0's.
@@ -5139,6 +5140,11 @@ def register(test):
         'again: 1 1 1 rto 2',
         'back: ca 1 rexm 0 backoff 0 unacked 0 lost 0 retrans 0 notsent 0 delivered 2 acked 1001',
         'received 1000',
+        'small: unacked 8 notsent 0 delivered 1 rate 0 out 8',
+        'small: unacked 0 acked 81',
+        'small: the end delivered 1',
+        'small: before the reset unacked 1',
+        'small: reset state 7 unacked 0 lost 0 retrans 0',
         'after resets: 0 wrong, 0 without rtt',
         'TEST PASS tcpinfo',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

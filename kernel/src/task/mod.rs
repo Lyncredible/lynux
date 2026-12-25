@@ -801,7 +801,7 @@ pub fn wake(t: &Arc<Task>) {
             _ => return,
         }
     }
-    crate::smp::kick_idle();
+    crate::smp::kick_idle(t.affinity.load(Ordering::Relaxed));
 }
 
 /// Make a task running on another CPU enter the kernel soon (to notice a
@@ -818,8 +818,9 @@ pub fn kick_running(t: &Task) {
 pub fn spawn(t: Arc<Task>) {
     t.set_state(State::Runnable);
     t.queued();
+    let cpus = t.affinity.load(Ordering::Relaxed);
     SCHED.lock().runq.push_back(t);
-    crate::smp::kick_idle();
+    crate::smp::kick_idle(cpus);
 }
 
 /// The current task stays on the CPU after deciding not to sleep (its
@@ -980,9 +981,10 @@ fn finish_switch() {
     prev.on_cpu.store(false, Ordering::Release);
     if requeue || prev.state() == State::Runnable {
         // Preempted, or woken while switching away.
+        let cpus = prev.affinity.load(Ordering::Relaxed);
         s.runq.push_back(prev);
         drop(s);
-        crate::smp::kick_idle();
+        crate::smp::kick_idle(cpus);
     }
 }
 

@@ -492,6 +492,10 @@ pub fn sys_sched_setaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
         spins += 1;
         crate::task::yield_now();
     }
+    // Queued: a CPU it may run on now takes it.
+    if t.state() == crate::task::State::Runnable {
+        crate::smp::kick_idle(m);
+    }
     Ok(0)
 }
 

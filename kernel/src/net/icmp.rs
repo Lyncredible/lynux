@@ -168,7 +168,7 @@ impl IcmpSocket {
                             data: icmp,
                             net: &b[..b.len() - icmp.len()],
                             protocol: if self.v6 { 0x86dd } else { 0x0800 },
-                            dev: Some(super::filter::dev_for(src)),
+                            dev: Some(super::filter::dev_for(src, dst)),
                         };
                         if let Some(k) = self.filter.accept(&p, 1) {
                             q.push_back((icmp[..k].to_vec(), src, hops));

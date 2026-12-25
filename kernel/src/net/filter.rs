@@ -454,7 +454,7 @@ impl SockFilter {
                 data: seg,
                 net: &net,
                 protocol,
-                dev: Some(dev_for(ip.src_addr())),
+                dev: Some(dev_for(ip.src_addr(), ip.dst_addr())),
             };
             me.accept(&p, header).map(|k| k - header)
         }))
@@ -589,12 +589,20 @@ impl SockFilter {
     }
 }
 
-/// The receiving device Linux would report for a packet from `src`:
-/// loopback (ifindex 1, ARPHRD_LOOPBACK) or the NIC (2, ARPHRD_ETHER).
-pub fn dev_for(src: smoltcp::wire::IpAddress) -> (u32, u16) {
-    let lo = match src {
+pub fn is_loopback(a: smoltcp::wire::IpAddress) -> bool {
+    match a {
         smoltcp::wire::IpAddress::Ipv4(a) => a.is_loopback(),
         smoltcp::wire::IpAddress::Ipv6(a) => a.is_loopback(),
-    };
-    if lo { (1, 772) } else { (2, 1) }
+    }
+}
+
+/// The receiving device Linux would report for a packet from `src` to
+/// `dst`: loopback (ifindex 1, ARPHRD_LOOPBACK), also for what a host sends
+/// itself, or the NIC (2, ARPHRD_ETHER).
+pub fn dev_for(src: smoltcp::wire::IpAddress, dst: smoltcp::wire::IpAddress) -> (u32, u16) {
+    if is_loopback(src) || is_loopback(dst) || src == dst {
+        (1, 772)
+    } else {
+        (2, 1)
+    }
 }

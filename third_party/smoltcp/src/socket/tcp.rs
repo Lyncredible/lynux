@@ -298,8 +298,8 @@ pub struct Stats {
     pub segs_out: u32,
     pub segs_in: u32,
     pub data_segs_out: u32,
-    /// Of those, sent again.
-    pub data_segs_again: u32,
+    /// Segments with data or a FIN that were acknowledged.
+    pub delivered: u32,
     pub data_segs_in: u32,
     /// Sequence space acknowledged, SYN (of an active open) and FIN too.
     pub bytes_acked: u64,
@@ -354,10 +354,10 @@ pub struct Info {
     pub stats: Stats,
     /// Milliseconds.
     pub rto: u32,
-    /// Sent and not acknowledged, whether or not a timeout has since
+    /// Segments sent and not acknowledged, whether or not a timeout has since
     /// started sending it again; and how much of that was.
-    pub in_flight: usize,
-    pub resent: usize,
+    pub in_flight: u32,
+    pub resent: u32,
     /// Never sent.
     pub unsent: usize,
     /// Congestion window, in octets.
@@ -581,6 +581,9 @@ pub struct Socket<'a> {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Lynux: where each segment not yet acknowledged ends, and whether it
+    /// is a SYN.
+    unacked: alloc::collections::VecDeque<(TcpSeqNumber, bool)>,
     /// Lynux: see `set_filter`.
     filter: Option<Filter>,
     /// Lynux: the packet id given with each segment (`set_meta_id`).
@@ -711,6 +714,7 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
             filter: None,
+            unacked: Default::default(),
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
@@ -1015,6 +1019,8 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn filtered(&self, ip: &IpRepr, segment: &[u8]) -> Option<usize> {
         match &self.filter {
+            // Linux handles these before the filter.
+            _ if self.state == State::TimeWait => Some(usize::MAX),
             Some(f) => (f.0)(ip, segment),
             None => Some(usize::MAX),
         }
@@ -1057,6 +1063,7 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
+        self.unacked.clear();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1556,8 +1563,13 @@ impl<'a> Socket<'a> {
         Info {
             stats: self.stats,
             rto: self.rtte.retransmission_timeout().total_millis() as u32,
-            in_flight,
-            resent: if lost { self.flight_size() } else { 0 },
+            in_flight: self.unacked.len() as u32,
+            resent: if lost {
+                let resent = |&&(end, _): &&(TcpSeqNumber, bool)| end <= self.remote_last_seq;
+                self.unacked.iter().take_while(resent).count() as u32
+            } else {
+                0
+            },
             unsent: self.tx_buffer.len().saturating_sub(in_flight),
             cwnd: self.congestion_controller.inner().window(),
             remote_window: self.remote_win_len,
@@ -1599,6 +1611,10 @@ impl<'a> Socket<'a> {
         }
 
         self.state = state;
+        if state == State::Closed {
+            // Lynux: nothing more is waited for (TCP_INFO).
+            self.unacked.clear();
+        }
 
         #[cfg(feature = "async")]
         {
@@ -2075,6 +2091,7 @@ impl<'a> Socket<'a> {
                 // Lynux: the next connection starts afresh.
                 self.stats = Stats::default();
                 self.rtte = RttEstimator::default();
+                self.unacked.clear();
                 self.set_state(State::Listen);
                 return None;
             }
@@ -2360,6 +2377,12 @@ impl<'a> Socket<'a> {
             };
 
             // A passive open doesn't count the acknowledged SYN, as Linux.
+            while let Some(&(end, syn)) = self.unacked.front()
+                && end <= ack_number
+            {
+                self.unacked.pop_front();
+                self.stats.delivered += !syn as u32;
+            }
             if ack_number > self.local_seq_no {
                 if opening != State::SynReceived {
                     self.stats.bytes_acked += (ack_number - self.local_seq_no) as u64;
@@ -3082,9 +3105,12 @@ impl<'a> Socket<'a> {
             self.stats.total_retrans += 1;
             self.stats.bytes_retrans += repr.payload.len() as u64;
         }
+        let end = repr.seq_number + repr.segment_len();
+        if repr.segment_len() > 0 && self.rtte.max_seq_sent.is_none_or(|max| end > max) {
+            self.unacked.push_back((end, repr.control == TcpControl::Syn));
+        }
         if !repr.payload.is_empty() {
             self.stats.data_segs_out += 1;
-            self.stats.data_segs_again += again as u32;
             self.stats.bytes_sent += repr.payload.len() as u64;
             self.stats.last_data_sent = Some(cx.now());
         }
