@@ -2668,6 +2668,7 @@ impl SocketOps for InetSocket {
             st.shut_rd = true;
             self.shut_rd
                 .store(true, core::sync::atomic::Ordering::Relaxed);
+            super::wake(); // a blocked reader
         }
         if self.stream && (how == 1 || how == 2) {
             self.ns

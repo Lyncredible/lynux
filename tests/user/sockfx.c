@@ -151,6 +151,17 @@ int main(void) {
     printf(", read %d", (int)recv(p, z, 9, MSG_DONTWAIT));
     printf(", then %d\n", (int)recv(p, z, 9, MSG_DONTWAIT));
     printf("poll-free read of an empty one %d\n", (int)recv(p, z, 9, 0));
+    int t2 = socket(AF_INET, SOCK_STREAM, 0);
+    connect(t2, (void *)&b, sizeof b);
+    int p2 = accept(l, 0, 0);
+    if (fork() == 0) {
+        usleep(200000);
+        shutdown(p2, SHUT_RD);
+        _exit(0);
+    }
+    alarm(20);
+    printf("shut rd while blocked: read %d\n", (int)recv(p2, z, 9, 0));
+    alarm(0);
     // Control messages on the send win over the options.
     struct { struct cmsghdr h; int v; } cm[2] = {{{CMSG_LEN(4), SOL_SOCKET, SO_MARK}, 9}, {{CMSG_LEN(4), SOL_SOCKET, SO_PRIORITY}, 3}};
     struct iovec v = {"y", 1};

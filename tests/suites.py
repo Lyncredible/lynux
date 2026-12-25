@@ -5068,6 +5068,7 @@ def register(test):
         'all: ok 1, cmsg 1/35 len 16, cmsg 1/37 len 48 now 0 0, cmsg 1/36 len 4 = 0, cmsg 1/12 len 4 = 4, cmsg 0/2 len 4 = 64',
         'shut rd ok, peer sends ok, again ok, read 9, then 1',
         'poll-free read of an empty one 0',
+        'shut rd while blocked: read 0',
         'by cmsg ok',
         'mark and priority: ok 1, cmsg 1/36 len 4 = 9, cmsg 1/12 len 4 = 3, cmsg 0/2 len 4 = 64',
         'by tos ok',
