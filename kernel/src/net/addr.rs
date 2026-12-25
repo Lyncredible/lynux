@@ -1,6 +1,7 @@
 //! Interface addresses, as Linux's in_ifaddr lists (net/ipv4/devinet.c):
 //! their order, labels, secondary addresses, and the ioctls that set them.
 
+use super::rtnotify::{self, Cause};
 use super::{IFF_BROADCAST, Link, NetNs};
 use crate::errno::*;
 use alloc::string::String;
@@ -193,7 +194,7 @@ pub fn mask(prefix: u8) -> u32 {
 /// __inet_insert_ifa: a primary address goes behind the primaries of its
 /// scope or a narrower one, a secondary one last. IPv6 (ipv6_link_dev_addr):
 /// before those of its scope and narrower ones.
-pub fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
+fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
     let Some((a, _)) = new.v4() else {
         let later = |o: &Addr| o.v4().is_none() && o.scope >= new.scope;
         let at = list.iter().position(later).unwrap_or(list.len());
@@ -224,15 +225,6 @@ pub fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
     }
     list.insert(at, new);
     Ok(())
-}
-
-/// __inet_del_ifa: a primary address takes its secondaries along.
-fn remove(list: &mut Vec<Addr>, i: usize) -> Addr {
-    let old = list.remove(i);
-    if old.v4().is_some() && !old.secondary {
-        list.retain(|o| !(o.secondary && o.same_subnet(&old)));
-    }
-    old
 }
 
 /// inet_abc_len: the prefix length of an address's class.
@@ -312,10 +304,10 @@ impl NetNs {
                     return Ok(());
                 }
                 // As Linux, which deletes the old one first.
-                self.take_addr(l, i);
+                self.take_addr(l, i, Cause::default());
             }
             // On failure the old one is gone all the same, as on Linux.
-            insert(&mut l.addrs, a)
+            self.put_addr(l, a, Cause::default())
         };
         self.sync_addrs();
         r
@@ -327,7 +319,7 @@ impl NetNs {
             let mut links = self.links.lock();
             let l = links.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
             let i = find(l, label).ok_or(EADDRNOTAVAIL)?;
-            self.take_addr(l, i);
+            self.take_addr(l, i, Cause::default());
         }
         self.sync_addrs();
         Ok(())
@@ -349,17 +341,47 @@ impl NetNs {
             let now = now_ms();
             for l in links.iter_mut() {
                 while let Some(i) = l.addrs.iter().position(|a| a.life.end() <= now) {
-                    self.take_addr(l, i);
+                    self.take_addr(l, i, Cause::default());
                 }
             }
         }
         self.sync_addrs();
     }
 
-    /// Remove the `i`th address of `l`, and with its last IPv4 one its
-    /// routes. `sync_addrs` is to follow.
-    pub(super) fn take_addr(&self, l: &mut Link, i: usize) {
-        let v4 = remove(&mut l.addrs, i).v4().is_some();
+    /// Add an address to `l`. `sync_addrs` is to follow.
+    pub(super) fn put_addr(&self, l: &mut Link, a: Addr, by: Cause) -> KResult<()> {
+        let was = rtnotify::routes_of(l);
+        let (cidr, peer, n) = (a.cidr, a.peer, l.addrs.len());
+        insert(&mut l.addrs, a)?;
+        // 0.0.0.0 isn't kept.
+        if l.addrs.len() > n {
+            let new = |o: &&Addr| o.cidr == cidr && o.peer == peer;
+            if let Some(a) = l.addrs.iter().find(new) {
+                self.note_put(l, a, was, by);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the `i`th address of `l` (a primary one takes its secondaries
+    /// along, __inet_del_ifa), and with its last IPv4 one its routes.
+    /// `sync_addrs` is to follow.
+    pub(super) fn take_addr(&self, l: &mut Link, mut i: usize, by: Cause) {
+        let old = l.addrs[i].clone();
+        let v4 = old.v4().is_some();
+        let one = |l: &mut Link, i: usize| {
+            let was = rtnotify::routes_of(l);
+            let gone = l.addrs.remove(i);
+            self.note_take(l, &gone, was, by);
+        };
+        if v4 && !old.secondary {
+            let along = |o: &Addr| o.secondary && o.same_subnet(&old);
+            while let Some(k) = l.addrs.iter().position(along) {
+                one(l, k);
+                i -= (k < i) as usize;
+            }
+        }
+        one(l, i);
         if v4 && l.addrs.iter().all(|a| a.v4().is_none()) {
             self.fib.lock().lose(l.index);
         }

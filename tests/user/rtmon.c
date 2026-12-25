@@ -4,9 +4,11 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/if_addr.h>
+#include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <net/route.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
@@ -123,8 +125,46 @@ static void ifr(const char *w, int cmd, int v, const char *ip) {
     show(b);
 }
 
+static void eth(const char *w, int cmd, int v, const char *ip) {
+    struct ifreq r = {.ifr_name = "eth0"};
+    struct sockaddr_in a = {AF_INET};
+    if (ip) {
+        a.sin_addr.s_addr = inet_addr(ip);
+        memcpy(&r.ifr_addr, &a, sizeof a);
+    } else
+        r.ifr_flags = v;
+    long e = ioctl(s, cmd, &r);
+    if (w)
+        printf("eth0 %s: %s\n", w, err(e));
+}
+static void ether(void) {
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    mon = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    eth(0, SIOCSIFFLAGS, 0, 0);
+    eth(0, SIOCSIFADDR, 0, "0.0.0.0");
+    eth(0, SIOCSIFFLAGS, IFF_UP | IFF_BROADCAST | IFF_MULTICAST, 0);
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE};
+    bind(mon, (void *)&a, sizeof a);
+    eth("address", SIOCSIFADDR, 0, "10.4.0.1");
+    show("eth0 has it");
+    eth("mask", SIOCSIFNETMASK, 0, "255.255.0.0");
+    show("eth0 has it");
+    eth("no address", SIOCSIFADDR, 0, "0.0.0.0");
+    show("eth0 lost it");
+    eth("address", SIOCSIFADDR, 0, "10.4.0.1");
+    show("eth0 has it");
+    eth("down", SIOCSIFFLAGS, IFF_BROADCAST | IFF_MULTICAST, 0);
+    show("eth0 is down");
+    eth("up", SIOCSIFFLAGS, IFF_UP | IFF_BROADCAST | IFF_MULTICAST, 0);
+    show("eth0 is up");
+    close(mon);
+    close(s);
+}
+
 int main(void) {
     setbuf(stdout, NULL);
+    // A broadcast address that is set comes before the subnet (eth0).
+    ether();
     unshare(CLONE_NEWNET);
     s = socket(AF_INET, SOCK_DGRAM, 0);
     nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -141,9 +181,13 @@ int main(void) {
     addr(0, NLM_F_REPLACE, "10.1.0.1", 24);
     addr(0, NLM_F_CREATE, "10.1.0.2", 24);
     addr(0, NLM_F_CREATE, "fd00::1", 64);
+    addr(0, NLM_F_REPLACE, "fd00::1", 64);
+    addr(0, NLM_F_CREATE, "fd00::2", 64);
+    addr(1, 0, "fd00::2", 64);
     route(0, NLM_F_CREATE | NLM_F_EXCL, "10.2.0.0", 16);
     route(0, NLM_F_CREATE | NLM_F_EXCL, "10.2.0.0", 16);
     route(0, NLM_F_REPLACE, "10.2.0.0", 16);
+    route(0, NLM_F_CREATE | NLM_F_APPEND, "10.3.0.0", 16);
     route(0, NLM_F_CREATE | NLM_F_APPEND, "10.3.0.0", 16);
     route(1, 0, "10.2.0.0", 16);
     route(1, 0, "10.2.0.0", 16);
@@ -152,14 +196,61 @@ int main(void) {
     addr(1, 0, "fd00::1", 64);
     addr(1, 0, "10.1.0.1", 24);
     ifr("down", SIOCSIFFLAGS, 0, 0);
-    // One's own changes come back, too, and NETLINK_ADD_MEMBERSHIP.
+    // A socket that isn't bound hears nothing, even in a group.
     int g = RTNLGRP_LINK;
     int m2 = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     printf("join %s\n", err(setsockopt(m2, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, sizeof g)));
     close(mon);
     mon = m2;
-    ifr("up, links only", SIOCSIFFLAGS, IFF_UP, 0);
+    ifr("up, not bound", SIOCSIFFLAGS, IFF_UP, 0);
+    a.nl_groups = 1;
+    printf("bind: %s\n", err(bind(mon, (void *)&a, sizeof a)));
+    ifr("down, links only", SIOCSIFFLAGS, 0, 0);
     printf("leave %s\n", err(setsockopt(m2, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &g, sizeof g)));
     ifr("down, nobody", SIOCSIFFLAGS, 0, 0);
+    ifr("up, nobody", SIOCSIFFLAGS, IFF_UP, 0);
+    // Options, and what they read back as.
+    for (int o = 0; o < 15; o++) {
+        int v = 1, w = -1;
+        socklen_t l = sizeof w;
+        printf("option %d: set %s", o, err(setsockopt(mon, SOL_NETLINK, o, &v, sizeof v)));
+        int e = getsockopt(mon, SOL_NETLINK, o, &w, &l);
+        printf(", get %s", err(e));
+        printf(" %x len %d\n", o == 9 ? 0 : w, o == 9 ? 0 : l);
+        if (o != 1 && o != 2)
+            v = 0, setsockopt(mon, SOL_NETLINK, o, &v, sizeof v);
+    }
+    int bad[] = {0, -1, 1000};
+    for (int i = 0; i < 3; i++)
+        printf("option group %d: %s\n", bad[i], err(setsockopt(mon, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &bad[i], 4)));
+    printf("option short: %s\n", err(setsockopt(mon, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, 2)));
+    // The group in a control message.
+    int on = 1;
+    setsockopt(mon, SOL_NETLINK, NETLINK_PKTINFO, &on, 4);
+    setsockopt(mon, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, 4);
+    struct sockaddr_nl me;
+    socklen_t ml = sizeof me;
+    getsockname(mon, (void *)&me, &ml);
+    printf("option name: groups %x\n", me.nl_groups);
+    ifr("mtu for all", SIOCSIFMTU, 1000, 0) ;
+    struct ifreq q = {.ifr_name = "lo", .ifr_mtu = 1001};
+    ioctl(s, SIOCSIFMTU, &q);
+    char d[8192], cb[128];
+    struct iovec io = {d, sizeof d};
+    struct msghdr mh = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb};
+    int n = recvmsg(mon, &mh, MSG_DONTWAIT);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+    printf("option pktinfo: %s", n > 0 ? "message" : "none");
+    if (c)
+        printf(" level %d type %d len %d group %d", c->cmsg_level, c->cmsg_type, (int)c->cmsg_len, *(int *)CMSG_DATA(c));
+    // Too many to keep: ENOBUFS once, then what was kept.
+    for (int i = 0; i < 2000; i++) {
+        q.ifr_mtu = 2000 + i;
+        ioctl(s, SIOCSIFMTU, &q);
+    }
+    struct pollfd pf = {mon, POLLIN};
+    poll(&pf, 1, 0);
+    printf("\noption overrun: poll %x, first %s", pf.revents, err(recv(mon, d, sizeof d, MSG_DONTWAIT)));
+    printf(", then %s\n", err(recv(mon, d, sizeof d, MSG_DONTWAIT)));
     puts("TEST PASS rtmon");
 }

@@ -58,10 +58,18 @@ type x command):
   this host's own, are dropped; IPv6 ones from an IPv4-mapped address, too.
   In-kernel test `martian`.
 - [ ] No IPv6 duplicate address detection (no tentative addresses), no
-  IFA_F_MCAUTOJOIN or temporary addresses, no address notifications; the
-  source choice ignores deprecated addresses.
+  IFA_F_MCAUTOJOIN or temporary addresses, no link-local addresses or router
+  advertisements on eth0; the source choice ignores deprecated addresses.
+- [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
+  or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
+  Linux.
+- [ ] An address's local routes are gone while its interface is down (Linux
+  keeps them, and tells of one added meanwhile).
+- [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
+  others). NETLINK_CAP_ACK, EXT_ACK, GET_STRICT_CHK, BROADCAST_ERROR and
+  LISTEN_ALL_NSID are kept, not acted on.
 - [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
-  on) or route notifications. What Linux receives by a local route in the main
+  on). What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
   At most 2048 routes; ones with a TOS, and a THROW in main with routes in
   table 253, aren't followed as Linux does.
