@@ -146,6 +146,43 @@ int main(void) {
         res("umount old", umount2("/old", MNT_DETACH));
         see("pivoted, alone", AT_FDCWD);
         res("old root up", openat(old, "../tmp", O_PATH)));
+    // Moved out from under a bind's root: no way up.
+    CHILD(
+        mount(D "/src/data", D "/jail/d", NULL, MS_BIND, NULL);
+        chroot(D "/jail");
+        mkdir("/d/a", 0755); mkdir("/d/a/x", 0755); mkdir("/d/a/x/y", 0755);
+        res("bind a", mount("/d/a", "/e", NULL, MS_BIND, NULL));
+        chdir("/e/x"); see("in it", AT_FDCWD);
+        int y = open("y", O_PATH);
+        res("move out", rename("/d/a/x", "/d/x"));
+        see("moved out", AT_FDCWD);
+        see("moved out, below", y);
+        res("up", chdir(".."));
+        res("far up", open("../../in-src", O_RDONLY));
+        res("inside", open("y", O_PATH));
+        res("move back", rename("/d/x", "/d/a/x"));
+        see("back", AT_FDCWD);
+        rmdir("/d/a/x/y"); rmdir("/d/a/x"); rmdir("/d/a"));
+    // Renames and links stay on one mount.
+    CHILD(
+        mount(D "/src/data", D "/jail/d", NULL, MS_BIND, NULL);
+        touch(D "/jail/d/f");
+        res("rename to another", rename(D "/jail/d/f", D "/src/f"));
+        res("to the source", rename(D "/jail/d/f", D "/src/data/g"));
+        res("within", rename(D "/jail/d/f", D "/jail/d/g"));
+        res("link to another", link(D "/jail/d/g", D "/src/g"));
+        res("link over", link(D "/jail/d/g", D "/src/in-src"));
+        res("link within", link(D "/jail/d/g", D "/jail/d/h"));
+        int fd = open(D "/jail/d/g", O_RDONLY);
+        chdir(D "/jail/d");
+        res("link by fd", linkat(fd, "", AT_FDCWD, "i", AT_EMPTY_PATH));
+        res("link by fd to another", linkat(fd, "", AT_FDCWD, D "/src/i", AT_EMPTY_PATH));
+        int t = open(D "/jail/d", O_TMPFILE | O_RDWR, 0644);
+        char p[64];
+        mount("p", "/proc", "proc", 0, NULL);
+        snprintf(p, sizeof p, "/proc/self/fd/%d", t);
+        res("link by /proc", linkat(AT_FDCWD, p, AT_FDCWD, "j", AT_SYMLINK_FOLLOW));
+        unlink("g"); unlink("h"); unlink("i"); unlink("j"));
     umount2(D, MNT_DETACH);
     puts("TEST PASS dotdot");
     return 0;

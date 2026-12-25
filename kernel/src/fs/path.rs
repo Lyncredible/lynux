@@ -106,7 +106,26 @@ pub struct MntFlags {
     locks: u64,
     dev: u64,
     /// The mount's root directory; None if internal.
-    top: Option<(u64, u64)>,
+    top: Option<Top>,
+}
+
+/// A mount's root directory.
+#[derive(Clone, Copy)]
+struct Top {
+    key: (u64, u64),
+    /// It is its filesystem's root, so nothing can be moved out of it.
+    whole: bool,
+}
+
+impl Top {
+    fn of(root: &Arc<dyn Node>) -> Top {
+        let key = key(root);
+        let up = |r: Arc<dyn Node>| self::key(&r) != key;
+        Top {
+            key,
+            whole: root.kind() != Kind::Dir || !root.lookup("..").is_ok_and(up),
+        }
+    }
 }
 
 /// A kernel-internal mount (memfds, pipes, sockets): no flags to show.
@@ -114,7 +133,7 @@ pub const ATTR_INTERNAL: u64 = 1 << 63;
 const TIMES: u64 = ATTR_ATIME | ATTR_NODIRATIME;
 
 impl MntFlags {
-    fn new(bits: u64, locks: u64, dev: u64, top: Option<(u64, u64)>) -> Arc<MntFlags> {
+    fn new(bits: u64, locks: u64, dev: u64, top: Option<Top>) -> Arc<MntFlags> {
         note_attrs(bits);
         Arc::new(MntFlags {
             bits: bits.into(),
@@ -124,7 +143,7 @@ impl MntFlags {
         })
     }
     pub fn of(i: &MountInfo, root: &Arc<dyn Node>) -> Arc<MntFlags> {
-        MntFlags::new(i.attrs | i.ro as u64, 0, i.dev, Some(key(root)))
+        MntFlags::new(i.attrs | i.ro as u64, 0, i.dev, Some(Top::of(root)))
     }
     pub fn internal() -> Arc<MntFlags> {
         MntFlags::new(ATTR_INTERNAL, 0, 0, None)
@@ -144,7 +163,7 @@ impl MntFlags {
     /// A copy for a bind of the directory `root`.
     pub fn copy(&self, root: &Arc<dyn Node>) -> Arc<MntFlags> {
         let a = self.own() & !ATTR_INTERNAL;
-        MntFlags::new(a, self.locks, self.dev, Some(key(root)))
+        MntFlags::new(a, self.locks, self.dev, Some(Top::of(root)))
     }
     /// The same mount's in another namespace.
     fn again(&self) -> Arc<MntFlags> {
@@ -955,7 +974,7 @@ fn above(n: &Arc<dyn Node>, mnt: &Arc<MntFlags>) -> Above {
     let Some(top) = mnt.top else {
         return mount_point_of(n).map_or(Above::Parent, |(p, f)| Above::Point(p, f));
     };
-    if top != key(n) {
+    if top.key != key(n) {
         return Above::Parent;
     }
     let find = |ns: &MntNs| {
@@ -969,6 +988,25 @@ fn above(n: &Arc<dyn Node>, mnt: &Arc<MntFlags>) -> Above {
     // A directory of another namespace, held open.
     let all: Vec<Arc<MntNs>> = ALL_MNT.lock().iter().filter_map(|w| w.upgrade()).collect();
     all.iter().find_map(|ns| find(ns)).unwrap_or(Above::Nothing)
+}
+
+/// The parent directory of `n`, on the mount with flags `mnt`: ENOENT if it
+/// is not below the mount's root, as `n` was moved out from under it (Linux
+/// path_connected).
+fn parent_within(n: &Arc<dyn Node>, mnt: &MntFlags) -> KResult<Arc<dyn Node>> {
+    let p = n.lookup("..")?;
+    let Some(top) = mnt.top.filter(|t| !t.whole) else {
+        return Ok(p);
+    };
+    let mut at = p.clone();
+    while key(&at) != top.key {
+        let up = at.lookup("..")?;
+        if key(&up) == key(&at) {
+            return Err(ENOENT);
+        }
+        at = up;
+    }
+    Ok(p)
 }
 
 /// Where a mount rooted at `root` is attached: the directory and its
@@ -1046,7 +1084,7 @@ impl Base {
     }
 
     /// The flags of its mount.
-    fn mnt(&self) -> Arc<MntFlags> {
+    pub fn mnt(&self) -> Arc<MntFlags> {
         self.mnt.clone().unwrap_or_else(|| self.live.mnt())
     }
 
@@ -1139,10 +1177,13 @@ struct Hops(usize);
 impl Hops {
     fn next(&mut self) -> KResult<()> {
         self.0 += 1;
-        if self.0 > table().mounts.lock().len() {
-            return Err(ELOOP);
+        if self.0 <= table().mounts.lock().len() {
+            return Ok(());
         }
-        Ok(())
+        // A directory held open can lead through another namespace's.
+        let all: Vec<Arc<MntNs>> = ALL_MNT.lock().iter().filter_map(|w| w.upgrade()).collect();
+        let n: usize = all.iter().map(|ns| ns.mounts.lock().len()).sum();
+        if self.0 > n { Err(ELOOP) } else { Ok(()) }
     }
 }
 
@@ -1279,7 +1320,7 @@ fn walk(
                 }
                 continue;
             }
-            cur = n.lookup("..")?;
+            cur = parent_within(&n, &up)?;
             mnt = up;
             // Out of a mount that was detached: by the path it is at now.
             if comps.len() == 1
