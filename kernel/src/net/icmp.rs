@@ -320,9 +320,7 @@ impl SocketOps for IcmpSocket {
             return Ok(());
         }
         let (ip, _) = self.ip_of(addr)?;
-        if !self.ns.routable(ip) {
-            return Err(ENETUNREACH);
-        }
+        self.ns.routable(ip)?;
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         self.handle(&mut st)?;
@@ -357,9 +355,7 @@ impl SocketOps for IcmpSocket {
         if buf.len() > 65507 {
             return Err(EMSGSIZE);
         }
-        if !self.ns.routable(dest) {
-            return Err(ENETUNREACH);
-        }
+        self.ns.routable(dest)?;
         let h = self.handle(&mut self.st.lock())?;
         let (ident, bound) = {
             let st = self.st.lock();
@@ -368,12 +364,9 @@ impl SocketOps for IcmpSocket {
         // The bound address, else the route's preferred source.
         let src = match bound {
             Some(a) => a,
-            None => {
-                let links = self.ns.links.lock().clone();
-                super::netlink::lookup_route(&self.ns, &links, dest)
-                    .and_then(|r| r.src)
-                    .ok_or(ENETUNREACH)?
-            }
+            None => super::netlink::lookup_route(&self.ns, dest, 0)?
+                .src
+                .ok_or(ENETUNREACH)?,
         };
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());

@@ -696,6 +696,8 @@ impl Interface {
                         let _ = routes.push(Route {
                             cidr: route.cidr.into(),
                             via_router: route.via_router.into(),
+                            direct: false,
+                            source: None,
                             preferred_until: None,
                             expires_at: None,
                         });

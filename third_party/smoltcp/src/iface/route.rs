@@ -1,6 +1,5 @@
-use heapless::Vec;
+use alloc::vec::Vec;
 
-use crate::config::IFACE_MAX_ROUTE_COUNT;
 use crate::time::Instant;
 use crate::wire::{IpAddress, IpCidr};
 #[cfg(feature = "proto-ipv4")]
@@ -26,6 +25,10 @@ impl core::error::Error for RouteTableFull {}
 pub struct Route {
     pub cidr: IpCidr,
     pub via_router: IpAddress,
+    /// Lynux: no router, the addresses are on the link.
+    pub direct: bool,
+    /// Lynux: the source address for packets by this route.
+    pub source: Option<IpAddress>,
     /// `None` means "forever".
     pub preferred_until: Option<Instant>,
     /// `None` means "forever".
@@ -45,6 +48,8 @@ impl Route {
         Route {
             cidr: IPV4_DEFAULT,
             via_router: gateway.into(),
+            direct: false,
+            source: None,
             preferred_until: None,
             expires_at: None,
         }
@@ -56,6 +61,8 @@ impl Route {
         Route {
             cidr: IPV6_DEFAULT,
             via_router: gateway.into(),
+            direct: false,
+            source: None,
             preferred_until: None,
             expires_at: None,
         }
@@ -77,7 +84,7 @@ impl Route {
 /// A routing table.
 #[derive(Debug)]
 pub struct Routes {
-    storage: Vec<Route, IFACE_MAX_ROUTE_COUNT>,
+    storage: Vec<Route>,
 }
 
 impl Routes {
@@ -89,7 +96,7 @@ impl Routes {
     }
 
     /// Update the routes of this node.
-    pub fn update<F: FnOnce(&mut Vec<Route, IFACE_MAX_ROUTE_COUNT>)>(&mut self, f: F) {
+    pub fn update<F: FnOnce(&mut Vec<Route>)>(&mut self, f: F) {
         f(&mut self.storage);
     }
 
@@ -102,9 +109,7 @@ impl Routes {
         gateway: Ipv4Address,
     ) -> Result<Option<Route>, RouteTableFull> {
         let old = self.remove_default_ipv4_route();
-        self.storage
-            .push(Route::new_ipv4_gateway(gateway))
-            .map_err(|_| RouteTableFull)?;
+        self.storage.push(Route::new_ipv4_gateway(gateway));
         Ok(old)
     }
 
@@ -117,9 +122,7 @@ impl Routes {
         gateway: Ipv6Address,
     ) -> Result<Option<Route>, RouteTableFull> {
         let old = self.remove_default_ipv6_route();
-        self.storage
-            .push(Route::new_ipv6_gateway(gateway))
-            .map_err(|_| RouteTableFull)?;
+        self.storage.push(Route::new_ipv6_gateway(gateway));
         Ok(old)
     }
 
@@ -170,6 +173,11 @@ impl Routes {
     }
 
     pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
+        let route = self.best(addr, timestamp)?;
+        Some(if route.direct { *addr } else { route.via_router })
+    }
+
+    pub(crate) fn best(&self, addr: &IpAddress, timestamp: Instant) -> Option<&Route> {
         assert!(addr.is_unicast());
 
         self.storage
@@ -185,7 +193,6 @@ impl Routes {
             })
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
-            .map(|route| route.via_router)
     }
 }
 
@@ -256,6 +263,8 @@ mod test {
         let route = Route {
             cidr: cidr_1().into(),
             via_router: ADDR_1A.into(),
+            direct: false,
+            source: None,
             preferred_until: None,
             expires_at: None,
         };
@@ -287,6 +296,8 @@ mod test {
         let route2 = Route {
             cidr: cidr_2().into(),
             via_router: ADDR_2A.into(),
+            direct: false,
+            source: None,
             preferred_until: Some(Instant::from_millis(10)),
             expires_at: Some(Instant::from_millis(10)),
         };

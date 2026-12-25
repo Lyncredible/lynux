@@ -256,6 +256,11 @@ pub trait SocketOps: Send + Sync {
     fn shutdown(&self, how: u32) -> KResult<()>;
     fn sockname(&self) -> KResult<SockAddr>;
     fn peername(&self) -> KResult<SockAddr>;
+    /// An AF_INET socket.
+    fn is_inet4(&self) -> bool {
+        let v = self.getsockopt(SOL_SOCKET, SO_DOMAIN);
+        v.is_ok_and(|v| v[..] == (AF_INET as u32).to_le_bytes())
+    }
     fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()>;
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>>;
     /// Its peer's supplementary groups and process (SO_PEERGROUPS,
@@ -1310,17 +1315,28 @@ impl InetSocket {
     }
 
     /// Whether there is a route to `ip`, under SO_DONTROUTE a direct one.
-    fn reachable(&self, ip: IpAddress) -> bool {
-        self.ns.routable(ip)
-            && (!self.timeouts.opts.on(super::sockopt::DONTROUTE) || self.ns.on_link(ip))
+    fn reachable(&self, ip: IpAddress) -> KResult<()> {
+        self.ns.routable(ip)?;
+        match self.timeouts.opts.on(super::sockopt::DONTROUTE) {
+            true => self.direct(ip),
+            false => Ok(()),
+        }
+    }
+
+    /// ENETUNREACH if IPv4 address `ip` is behind a gateway.
+    fn direct(&self, ip: IpAddress) -> KResult<()> {
+        match ip {
+            IpAddress::Ipv4(a) if !self.ns.on_link(a) => Err(ENETUNREACH),
+            _ => Ok(()),
+        }
     }
 
     /// Whether `src` is a loopback address and `dst` not on this host:
     /// no packet may leave so.
     fn martian(&self, src: Option<IpAddress>, dst: IpAddress) -> bool {
         matches!(src, Some(IpAddress::Ipv4(a)) if a.is_loopback())
-            && !matches!(dst, IpAddress::Ipv4(a) if a.is_loopback())
-            && self.ns.owner(dst).is_none()
+            && matches!(dst, IpAddress::Ipv4(a) if !a.is_loopback() && self.ns.route(a, 0)
+                .is_ok_and(|h| !self.ns.is_loopback_link(h.oif)))
     }
 
     /// Whether `ip` names many hosts.
@@ -1467,8 +1483,8 @@ impl InetSocket {
             let to = (a, dest.port);
             return self.send_many(buf, to, (dev, src), (ctl.ttl, true), nonblock, &ctl);
         }
-        if flags & MSG_DONTROUTE != 0 && !self.ns.on_link(dest.addr) {
-            return Err(ENETUNREACH);
+        if flags & MSG_DONTROUTE != 0 {
+            self.direct(dest.addr)?;
         }
         let bound = self.st.lock().bound;
         if ctl.src.is_none()
@@ -1484,28 +1500,23 @@ impl InetSocket {
             match self.oif_route(dest.addr, &mut ctl)? {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
-                OifRoute::Lost => {
-                    if let Some(e) = self.errors.take() {
-                        return Err(e);
-                    }
-                    // Gone, but the send still autobinds the socket.
-                    let mut st = self.st.lock();
-                    self.ns.with(|s| self.udp_handle(s, &mut st))?;
-                    return Ok(buf.len());
-                }
+                OifRoute::Lost => return self.send_lost(buf.len()),
             }
             if let Some(a) = ctl.src {
                 self.lo.take(&self.ns, a)?;
             }
         }
-        if !self.reachable(dest.addr) {
-            return Err(ENETUNREACH);
+        if ctl.oif == 0 {
+            self.reachable(dest.addr)?;
         }
         if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
             return Err(EINVAL);
         }
         if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
             return Err(e);
+        }
+        if ctl.oif == 0 && self.ns.lost(dest.addr) {
+            return self.send_lost(buf.len());
         }
         wait(self.timeouts.send.deadline(), || {
             if let Some(e) = self.errors.take() {
@@ -1572,6 +1583,28 @@ impl InetSocket {
         })
     }
 
+    /// A datagram of `len` bytes that goes out of an interface where nobody
+    /// takes it: gone, but the send still autobinds the socket.
+    fn send_lost(&self, len: usize) -> KResult<usize> {
+        if let Some(e) = self.errors.take() {
+            return Err(e);
+        }
+        if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(EPIPE);
+        }
+        let mut st = self.st.lock();
+        self.ns.with(|s| self.udp_handle(s, &mut st))?;
+        Ok(len)
+    }
+
+    /// (Non-local) `dst` is routed through interface `oif` anyway.
+    fn routed_by(&self, dst: IpAddress, oif: u32) -> bool {
+        match dst {
+            IpAddress::Ipv4(a) => self.ns.route(a, 0).is_ok_and(|h| h.oif == oif),
+            _ => self.ns.v6_on(dst, oif),
+        }
+    }
+
     /// A unicast datagram to `dst` out interface `ctl.oif` (IP_PKTINFO /
     /// IPV6_PKTINFO), as Linux's route lookup with an output interface:
     /// a local address the interface owns, or one routed through it, goes
@@ -1582,7 +1615,7 @@ impl InetSocket {
     /// source is then picked on the interface (inet_select_addr).
     fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl) -> KResult<OifRoute> {
         let owner = self.ns.owner(dst);
-        if owner == Some(ctl.oif) || owner.is_none() && self.ns.routes_via(dst, ctl.oif) {
+        if owner == Some(ctl.oif) || owner.is_none() && self.routed_by(dst, ctl.oif) {
             return Ok(OifRoute::Normal);
         }
         if matches!(dst, IpAddress::Ipv6(_)) {
@@ -2622,9 +2655,12 @@ impl SocketOps for InetSocket {
                             self.mc_out(g, self.st.lock().bound)?;
                         }
                         _ if self.broadcast(ep.addr, 0)?.is_some() => {}
-                        _ if !self.reachable(ep.addr) => return Err(ENETUNREACH),
-                        _ if self.martian(src, ep.addr) => return Err(EINVAL),
-                        _ => {}
+                        _ => {
+                            self.reachable(ep.addr)?;
+                            if self.martian(src, ep.addr) {
+                                return Err(EINVAL);
+                            }
+                        }
                     }
                     if let Some(e) = family_mismatch(self.st.lock().bound, ep.addr) {
                         return Err(e);
@@ -2639,8 +2675,8 @@ impl SocketOps for InetSocket {
                 Some(IpAddress::Ipv4(g)) if g.is_multicast() && !self.v6 => {
                     Some(self.mc_out(g, named)?.1)
                 }
-                Some(ip) => (self.broadcast(ip, 0)?).and_then(|dev| self.ns.link_v4(dev)),
-                None => None,
+                Some(IpAddress::Ipv4(a)) => self.ns.route(a, 0)?.src,
+                _ => None,
             };
             let mut st = self.st.lock();
             st.local = self.ns.with(|s| -> KResult<_> {
@@ -2684,7 +2720,8 @@ impl SocketOps for InetSocket {
                     port: st.port,
                 },
             );
-            if !self.reachable(remote.addr) || self.is_group(remote.addr) {
+            self.reachable(remote.addr)?;
+            if self.is_group(remote.addr) {
                 return Err(ENETUNREACH);
             }
             if self.martian(st.bound, remote.addr) {

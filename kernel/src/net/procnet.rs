@@ -388,25 +388,34 @@ pub fn route(ns: &NetNs) -> String {
         Some(IpAddress::Ipv4(x)) => u32::from_le_bytes(x.octets()),
         _ => 0,
     };
-    for r in netlink::routes(ns, &links).iter().filter(|r| r.family == 2) {
+    for r in netlink::routes(ns, &links)
+        .iter()
+        .filter(|r| r.family == 2 && r.table == 254)
+    {
         let name = links
             .iter()
             .find(|l| l.index == r.oif)
-            .map_or("", |l| l.name);
+            .map_or("*", |l| l.name);
         let plen = r.dst.map_or(0, |c| c.prefix_len());
         let mask = if plen == 0 {
             0
         } else {
             u32::MAX << (32 - plen)
         };
-        let flags = 1 | if r.gw.is_some() { 2 } else { 0 };
+        // RTF_UP, RTF_GATEWAY, RTF_HOST, RTF_REJECT
+        let refuses = matches!(r.ty, super::fib::UNREACHABLE | 8);
+        let flags = 1
+            | if r.gw.is_some() { 2 } else { 0 }
+            | if plen == 32 { 4 } else { 0 }
+            | if refuses { 0x200 } else { 0 };
         let _ = write!(
             out,
-            "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t0\t{:08X}\t0\t0\t0",
+            "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t{}\t{:08X}\t0\t0\t0",
             name,
             le(r.dst.map(|c| c.address())),
             le(r.gw),
             flags,
+            r.metric,
             u32::from_le_bytes(mask.to_be_bytes()),
         );
         pad(&mut out, 127);
@@ -482,7 +491,10 @@ fn rt6_stats(ns: &NetNs) -> String {
 fn fib(ns: &NetNs) -> super::fibtrie::Trie {
     let links = ns.links.lock().clone();
     let mut t = super::fibtrie::Trie::new();
-    for r in netlink::routes(ns, &links).iter().filter(|r| r.family == 2) {
+    for r in netlink::routes(ns, &links)
+        .iter()
+        .filter(|r| r.family == 2 && r.table == 254)
+    {
         let (key, plen) = match r.dst {
             Some(IpCidr::Ipv4(c)) => (
                 u32::from_be_bytes(c.network().address().octets()),

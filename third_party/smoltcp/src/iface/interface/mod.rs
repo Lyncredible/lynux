@@ -1078,12 +1078,14 @@ impl InterfaceInner {
         // Send directly.
         // note: no need to use `self.is_broadcast()` to check for subnet-local broadcast addrs
         //       here because `in_same_network` will already return true.
-        if self.in_same_network(addr) || addr.is_broadcast() {
-            return Some(*addr);
+        // Lynux: the routes first, as one may be longer than the network.
+        if self.has_ip_addr(*addr) || self.is_broadcast(addr) || !addr.is_unicast() {
+            return (addr.is_broadcast() || self.in_same_network(addr)).then_some(*addr);
         }
-
-        // Route via a router.
-        self.routes.lookup(addr, timestamp)
+        if let Some(via) = self.routes.lookup(addr, timestamp) {
+            return Some(via);
+        }
+        self.in_same_network(addr).then_some(*addr)
     }
 
     fn has_neighbor(&self, addr: &IpAddress) -> bool {

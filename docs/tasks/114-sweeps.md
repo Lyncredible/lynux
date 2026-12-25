@@ -48,8 +48,13 @@ type x command):
 - [x] ifconfig's ioctls (SIOCSIFADDR, NETMASK, BRDADDR, DSTADDR, aliases);
   addresses keep Linux's order, labels, scope and peer (`net/addr.rs`, test
   `ifaddr` matches Linux).
-- [ ] route's ioctls (SIOCADDRT, SIOCDELRT); netlink takes only the IPv4
-  default route.
+- [x] IPv4 routes (`net/fib.rs`): netlink and SIOCADDRT/SIOCDELRT, metrics,
+  scopes, refusing types, other tables (kept, not used: no policy rules), and
+  what goes with an address or interface. Tests `routes`, `rtioctl` match
+  Linux.
+- [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
+  on) or route notifications. What Linux receives by a local route in the main
+  table is dropped. A custom broadcast address isn't one to smoltcp.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.

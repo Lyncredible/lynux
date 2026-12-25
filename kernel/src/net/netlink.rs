@@ -2,6 +2,7 @@
 //! address and route dumps and lookups; links up/down and MTU, addresses
 //! added and removed, the default route set (rtnetlink(7)).
 use super::addr::{self, Addr};
+use super::fib;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{int_opt, wait};
 use super::{IFF_LOOPBACK, IFF_UP, Link, NetNs};
@@ -13,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
-use smoltcp::wire::{IpAddress, IpCidr};
+use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
 
 pub const AF_NETLINK: u16 = 16;
 const NETLINK_ROUTE: u32 = 0;
@@ -58,16 +59,21 @@ const IFA_FLAGS: u16 = 8;
 const IFA_F_PERMANENT: u32 = 0x80;
 const IFA_F_SECONDARY: u32 = 1;
 const NLM_F_REPLACE: u16 = 0x100;
+const NLM_F_CREATE: u16 = 0x400;
+const NLM_F_APPEND: u16 = 0x800;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
-const RT_TABLE_MAIN: u8 = 254;
-const RT_TABLE_LOCAL: u8 = 255;
+const RT_TABLE_MAIN: u32 = 254;
+const RT_TABLE_LOCAL: u32 = 255;
+const RTA_PRIORITY: u16 = 6;
+const RTA_MULTIPATH: u16 = 9;
+const RTNH_F_ONLINK: u32 = 4;
+const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 const RTPROT_KERNEL: u8 = 2;
-const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RT_SCOPE_HOST: u8 = 254;
@@ -525,6 +531,9 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 return Err(ENODEV);
             }
             let label = find(&a, IFA_LABEL).map(|n| String::from_utf8_lossy(name(n)));
+            if label.as_ref().is_some_and(|l| l.len() > 15) {
+                return Err(ERANGE);
+            }
             let v4 = |ty| match find(&a, ty).map(|v| ip_of(2, v)) {
                 Some(Ok(IpAddress::Ipv4(v))) if fam == 2 => Ok(Some(v)),
                 Some(Err(e)) if fam == 2 => Err(e),
@@ -596,39 +605,66 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
             let a = attrs(b, 12);
             let fam = b.first().copied().unwrap_or(0);
             let dst = ip_of(fam, find(&a, RTA_DST).ok_or(EINVAL)?)?;
-            let r = lookup_route(ns, &links, dst).ok_or(ENETUNREACH)?;
+            let oif = find(&a, RTA_OIF).filter(|v| v.len() >= 4);
+            let mut r = lookup_route(ns, dst, oif.map_or(0, |v| u32_at(v, 0)))?;
+            if u32_at(b, 8) & RTM_F_LOOKUP_TABLE != 0 && matches!(r.ty, RTN_LOCAL | RTN_BROADCAST) {
+                r.table = RT_TABLE_LOCAL;
+            }
             out.push(msg(RTM_NEWROUTE, 0, h, &route_body(&r)));
             Ok(false)
         }
         RTM_NEWROUTE | RTM_DELROUTE => {
-            // Only the IPv4 default route.
-            if b.len() < 12 || b[0] != 2 || b[1] != 0 {
+            // IPv4 only.
+            if b.len() < 12 || b[0] != 2 {
                 return Err(EOPNOTSUPP);
             }
             let a = attrs(b, 12);
-            if h.ty == RTM_DELROUTE {
-                let old = ns.with(|s| s.iface.routes_mut().remove_default_ipv4_route());
-                return old.map(|_| false).ok_or(ESRCH);
+            if find(&a, RTA_MULTIPATH).is_some() {
+                return Err(EOPNOTSUPP);
             }
-            let gw = find(&a, RTA_GATEWAY).ok_or(EOPNOTSUPP)?;
-            let IpAddress::Ipv4(gw) = ip_of(2, gw)? else {
-                unreachable!()
-            };
-            if !IpAddress::Ipv4(gw).is_unicast() {
+            if b[1] > 32 {
                 return Err(EINVAL);
             }
-            let reachable = links.iter().any(|l| {
-                l.up && l.index != 1 && l.addrs.iter().any(|c| c.contains_addr(&gw.into()))
-            });
-            if !reachable {
-                return Err(ENETUNREACH);
+            let ip = |ty| match find(&a, ty).map(|v| ip_of(2, v)) {
+                Some(Ok(IpAddress::Ipv4(a))) => Ok(Some(a)),
+                Some(Err(e)) => Err(e),
+                _ => Ok(None),
+            };
+            let int = |ty| find(&a, ty).filter(|v| v.len() >= 4).map(|v| u32_at(v, 0));
+            let dst = ip(RTA_DST)?.unwrap_or(Ipv4Addr::UNSPECIFIED);
+            let mut e = fib::Entry::new(Ipv4Cidr::new(dst, b[1]));
+            e.table = match int(RTA_TABLE).unwrap_or(b[4] as u32) {
+                0 => fib::MAIN,
+                t => t,
+            };
+            (e.tos, e.proto, e.scope, e.ty) = (b[3], b[5], b[6], b[7]);
+            e.metric = int(RTA_PRIORITY).unwrap_or(0);
+            e.oif = int(RTA_OIF).unwrap_or(0);
+            e.gw = ip(RTA_GATEWAY)?.filter(|g| !g.is_unspecified());
+            e.src = ip(RTA_PREFSRC)?.filter(|s| !s.is_unspecified());
+            e.onlink = u32_at(b, 8) & RTNH_F_ONLINK != 0;
+            if h.ty == RTM_DELROUTE {
+                ns.del_route(&fib::Match {
+                    table: e.table,
+                    dst: e.dst,
+                    tos: e.tos,
+                    metric: e.metric,
+                    ty: e.ty,
+                    scope: Some(e.scope).filter(|&s| s != 255),
+                    proto: e.proto,
+                    gw: e.gw,
+                    oif: e.oif,
+                    src: e.src,
+                })?;
+                return Ok(false);
             }
-            let had = default_gw(ns).is_some();
-            if had && h.flags & NLM_F_EXCL != 0 {
-                return Err(EEXIST);
-            }
-            ns.with(|s| s.iface.routes_mut().add_default_ipv4_route(gw))
-                .map_err(|_| ENOSPC)?;
+            let how = fib::How {
+                create: h.flags & NLM_F_CREATE != 0,
+                excl: h.flags & NLM_F_EXCL != 0,
+                replace: h.flags & NLM_F_REPLACE != 0,
+                append: h.flags & NLM_F_APPEND != 0,
+            };
+            ns.add_route(e, how)?;
             Ok(false)
         }
         _ => Err(EOPNOTSUPP),
@@ -748,7 +784,7 @@ fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
 
 pub(crate) struct Route {
     pub(crate) family: u8,
-    pub(crate) table: u8,
+    pub(crate) table: u32,
     pub(crate) proto: u8,
     pub(crate) scope: u8,
     pub(crate) ty: u8,
@@ -757,83 +793,53 @@ pub(crate) struct Route {
     pub(crate) gw: Option<IpAddress>,
     pub(crate) src: Option<IpAddress>,
     pub(crate) oif: u32,
+    pub(crate) metric: u32,
 }
 
-fn default_gw(ns: &NetNs) -> Option<Ipv4Addr> {
-    ns.with(|s| {
-        let mut gw = None;
-        s.iface.routes_mut().update(|r| {
-            gw = r.iter().find_map(|r| match (r.cidr, r.via_router) {
-                (IpCidr::Ipv4(c), IpAddress::Ipv4(g)) if c.prefix_len() == 0 => Some(g),
-                _ => None,
-            })
-        });
-        gw
-    })
-}
-
-/// The main table: a subnet route per prefix of an up interface, from its
-/// first (primary) address in it (IPv4 prefixes on lo and ::1 are
-/// local-table only, as Linux 7.0), and the default route.
+/// The routes but the local table's: the IPv4 ones, and an IPv6 one for
+/// each subnet of an up interface (::1 is in the local table only).
 pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
-    let mut v = Vec::new();
+    let mut v: Vec<Route> = (ns.fib.lock().iter())
+        .map(|e| Route {
+            family: 2,
+            table: e.table,
+            proto: e.proto,
+            scope: e.scope,
+            ty: e.ty,
+            flags: if e.onlink { RTNH_F_ONLINK } else { 0 },
+            dst: (e.dst.prefix_len() != 0).then_some(IpCidr::Ipv4(e.dst)),
+            gw: e.gw.map(IpAddress::Ipv4),
+            src: e.src.map(IpAddress::Ipv4),
+            oif: e.oif,
+            metric: e.metric,
+        })
+        .collect();
     for l in links.iter().filter(|l| l.up) {
         for c in &l.addrs {
-            let a = c.address();
-            // On a loopback interface IPv4 prefixes are local-table routes
-            // (RTN_LOCAL), as is ::1.
-            let lo_addr = match a {
-                IpAddress::Ipv4(_) => true,
-                IpAddress::Ipv6(x) => x.is_loopback(),
+            let IpAddress::Ipv6(a) = c.address() else {
+                continue;
             };
-            if lo_addr && l.flags & IFF_LOOPBACK != 0 {
-                continue;
-            }
-            let max = if family(&a) == 2 { 32 } else { 128 };
-            if c.prefix_len() == max {
-                continue;
-            }
+            let dst = Some(network(c));
             // A secondary address shares its primary's route.
-            let dst = network(c);
-            if v.iter()
-                .any(|r: &Route| r.oif == l.index && r.dst == Some(dst))
+            if a.is_loopback() && l.flags & IFF_LOOPBACK != 0
+                || c.prefix_len() == 128
+                || v.iter().any(|r| r.oif == l.index && r.dst == dst)
             {
                 continue;
             }
             v.push(Route {
-                family: family(&a),
+                family: 10,
                 table: RT_TABLE_MAIN,
                 proto: RTPROT_KERNEL,
                 scope: RT_SCOPE_LINK,
                 ty: RTN_UNICAST,
                 flags: 0,
-                dst: Some(dst),
+                dst,
                 gw: None,
-                src: (family(&a) == 2).then_some(a),
+                src: None,
                 oif: l.index,
+                metric: 0,
             });
-        }
-    }
-    if let Some(gw) = default_gw(ns) {
-        let oif = links
-            .iter()
-            .find(|l| l.up && l.index != 1 && l.addrs.iter().any(|c| c.contains_addr(&gw.into())));
-        if let Some(l) = oif {
-            v.insert(
-                0,
-                Route {
-                    family: 2,
-                    table: RT_TABLE_MAIN,
-                    proto: RTPROT_BOOT,
-                    scope: RT_SCOPE_UNIVERSE,
-                    ty: RTN_UNICAST,
-                    flags: 0,
-                    dst: None,
-                    gw: Some(gw.into()),
-                    src: None,
-                    oif: l.index,
-                },
-            );
         }
     }
     v
@@ -855,6 +861,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
         gw: None,
         src,
         oif,
+        metric: 0,
     };
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
     for l in links.iter().filter(|l| l.up) {
@@ -920,9 +927,9 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
     v4
 }
 
-/// `ip route get`: the route a packet to `dst` takes.
-pub(crate) fn lookup_route(ns: &NetNs, links: &[Link], dst: IpAddress) -> Option<Route> {
-    let host = IpCidr::new(dst, if family(&dst) == 2 { 32 } else { 128 });
+/// `ip route get`: the route a packet to `dst` takes out of interface
+/// `oif` (0: any).
+pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Route> {
     let mut r = Route {
         family: family(&dst),
         table: RT_TABLE_MAIN,
@@ -930,50 +937,76 @@ pub(crate) fn lookup_route(ns: &NetNs, links: &[Link], dst: IpAddress) -> Option
         scope: RT_SCOPE_UNIVERSE,
         ty: RTN_UNICAST,
         flags: RTM_F_CLONED,
-        dst: Some(host),
+        dst: Some(IpCidr::new(dst, if family(&dst) == 2 { 32 } else { 128 })),
         gw: None,
         src: None,
         oif: 0,
+        metric: 0,
     };
+    if let IpAddress::Ipv4(a) = dst {
+        let h = ns.route(a, oif)?;
+        r.ty = h.ty;
+        r.oif = h.oif;
+        r.gw = h.gw.map(IpAddress::Ipv4);
+        r.src = h.src.map(IpAddress::Ipv4);
+        // RTCF_LOCAL, RTCF_BROADCAST, RTCF_MULTICAST
+        r.flags |= match h.ty {
+            fib::BROADCAST => 0x9000_0000,
+            fib::MULTICAST => 0x2000_0000,
+            _ if ns.is_loopback_link(h.oif) => 0x8000_0000,
+            _ => 0,
+        };
+        return Ok(r);
+    }
+    let links = ns.links.lock().clone();
     let up = || links.iter().filter(|l| l.up);
-    let loopback = matches!(dst, IpAddress::Ipv4(x) if x.is_loopback());
-    if loopback || up().any(|l| l.addrs.iter().any(|c| c.address() == dst)) {
+    if up().any(|l| l.addrs.iter().any(|c| c.address() == dst)) {
         r.table = RT_TABLE_LOCAL;
         r.ty = RTN_LOCAL;
         r.scope = RT_SCOPE_HOST;
-        r.oif = links
-            .iter()
-            .find(|l| l.flags & IFF_LOOPBACK != 0 && l.up)?
-            .index;
+        let lo = up().find(|l| l.flags & IFF_LOOPBACK != 0);
+        r.oif = lo.ok_or(ENETUNREACH)?.index;
         r.src = Some(dst);
-        return Some(r);
+        return Ok(r);
     }
-    let src4 = |l: &Link| {
-        l.addrs
-            .iter()
-            .map(|c| c.address())
-            .find(|a| family(a) == family(&dst))
-    };
-    if let Some(l) = up().find(|l| l.addrs.iter().any(|c| c.contains_addr(&dst))) {
-        r.oif = l.index;
-        r.src = src4(l);
-        return Some(r);
-    }
-    let gw = default_gw(ns).filter(|_| family(&dst) == 2)?;
-    let l = up().find(|l| l.index != 1 && l.addrs.iter().any(|c| c.contains_addr(&gw.into())))?;
+    let on = up().find(|l| l.addrs.iter().any(|c| c.contains_addr(&dst)));
+    let l = on.ok_or(ENETUNREACH)?;
     r.oif = l.index;
-    r.gw = Some(gw.into());
-    r.src = src4(l);
-    Some(r)
+    let mut own = l.addrs.iter().map(|c| c.address());
+    r.src = own.find(|a| family(a) == family(&dst));
+    Ok(r)
 }
 
 fn route_body(r: &Route) -> Vec<u8> {
     let dlen = r.dst.map_or(0, |c| c.prefix_len());
-    let mut b = alloc::vec![r.family, dlen, 0, 0, r.table, r.proto, r.scope, r.ty];
+    let mut b = alloc::vec![
+        r.family,
+        dlen,
+        0,
+        0,
+        u8::try_from(r.table).unwrap_or(252),
+        r.proto,
+        r.scope,
+        r.ty
+    ];
     b.extend_from_slice(&r.flags.to_le_bytes());
-    attr(&mut b, RTA_TABLE, &(r.table as u32).to_le_bytes());
+    attr(&mut b, RTA_TABLE, &r.table.to_le_bytes());
     if let Some(d) = r.dst {
         attr(&mut b, RTA_DST, &ip_bytes(&d.address()));
+    }
+    let oif = |b: &mut Vec<u8>| {
+        if r.oif != 0 {
+            attr(b, RTA_OIF, &r.oif.to_le_bytes());
+        }
+    };
+    // A looked up route names the interface first (rt_fill_info), one of
+    // a table last (fib_dump_info).
+    let found = r.flags & RTM_F_CLONED != 0;
+    if found {
+        oif(&mut b);
+    }
+    if r.metric != 0 {
+        attr(&mut b, RTA_PRIORITY, &r.metric.to_le_bytes());
     }
     if let Some(s) = r.src {
         attr(&mut b, RTA_PREFSRC, &ip_bytes(&s));
@@ -981,7 +1014,9 @@ fn route_body(r: &Route) -> Vec<u8> {
     if let Some(g) = r.gw {
         attr(&mut b, RTA_GATEWAY, &ip_bytes(&g));
     }
-    attr(&mut b, RTA_OIF, &r.oif.to_le_bytes());
+    if !found {
+        oif(&mut b);
+    }
     b
 }
 

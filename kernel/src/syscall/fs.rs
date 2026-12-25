@@ -2044,6 +2044,8 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             Ok(0)
         }
         c if crate::net::iface::is_ifreq(c) => match f.node.as_socket() {
+            // IPv6 sockets' take a struct in6_rtmsg; others have none.
+            Some(s) if matches!(c, 0x890b | 0x890c) && !s.is_inet4() => Err(ENOTTY),
             Some(s) => crate::net::iface::ioctl(&s.netns(), cmd, arg),
             None => f.node.ioctl(cmd, arg),
         },
