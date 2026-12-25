@@ -113,7 +113,16 @@ fn force_exit_sig(sig: u32) {
         s.actions[sig as usize] = Default::default();
     }
     t.inner.lock().sigmask &= !(1u64 << (sig - 1));
-    crate::task::signal::send_thread(&t, sig);
+    // Forced: it kills a namespace's init too.
+    crate::force_signal_info(
+        &t,
+        crate::task::signal::Fault {
+            sig,
+            code: 0x80, // SI_KERNEL
+            addr: 0,
+            seccomp: None,
+        },
+    );
 }
 
 /// The speculation control state for `which` (PR_GET_SPECULATION_CTRL).

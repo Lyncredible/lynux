@@ -2,6 +2,7 @@
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
+use crate::task::signal::{SIGINT, SIGQUIT, SIGTSTP};
 use crate::task::wait::{WaitError, poll_wake, wait_event};
 use crate::tty::{Tty, TtyNode, TtyRef};
 use crate::uaccess;
@@ -151,6 +152,7 @@ const TIOCSPTLCK: u32 = 0x4004_5431;
 const TIOCGPTLCK: u32 = 0x8004_5439;
 const TIOCPKT: u32 = 0x5420;
 const TIOCGPKT: u32 = 0x8004_5438;
+const TIOCSIG: u32 = 0x4004_5436;
 const TIOCGPTPEER: u32 = 0x5441;
 const FIONREAD: u32 = 0x541b;
 
@@ -196,6 +198,17 @@ pub fn ptmx_instance(node: &Arc<dyn Node>, path: &str) -> KResult<Arc<Devpts>> {
 }
 
 impl Master {
+    /// Whether the slave takes input (and TCOOFF has not stopped ours).
+    fn room(&self) -> bool {
+        self.tty.input_room()
+            && !self
+                .tty
+                .pty
+                .as_ref()
+                .unwrap()
+                .master_stopped
+                .load(Ordering::SeqCst)
+    }
     fn other_closed(&self) -> bool {
         let p = self.tty.pty.as_ref().unwrap();
         p.slave_opened.load(Ordering::SeqCst) && p.slaves.load(Ordering::SeqCst) == 0
@@ -236,14 +249,25 @@ impl Node for Master {
             return Ok(0);
         }
         let p = self.tty.pty.as_ref().unwrap();
+        // Packet mode: a status byte alone, or a zero byte and then data.
+        let packet = p.packet.load(Ordering::SeqCst);
         let r = wait_event(&[&self.tty.wq], None, true, || {
+            if packet {
+                let st = p.pktstatus.swap(0, Ordering::SeqCst);
+                if st != 0 {
+                    buf[0] = st;
+                    return Some(Ok(1));
+                }
+            }
             let mut q = p.out.lock();
             if !q.is_empty() {
-                let n = buf.len().min(q.len());
-                for (d, s) in buf.iter_mut().zip(q.drain(..n)) {
+                let head = packet as usize;
+                buf[..head].fill(0);
+                let n = (buf.len() - head).min(q.len());
+                for (d, s) in buf[head..].iter_mut().zip(q.drain(..n)) {
                     *d = s;
                 }
-                return Some(Ok(n));
+                return Some(Ok(head + n));
             }
             if self.other_closed() {
                 return Some(Err(EIO));
@@ -266,13 +290,11 @@ impl Node for Master {
         let before = self.tty.input_level();
         let r = (|| -> KResult<()> {
             for &c in buf {
-                if !self.tty.input_room() {
+                if !self.room() {
                     if n > 0 || nb {
                         break;
                     }
-                    let r = wait_event(&[&self.tty.wq], None, true, || {
-                        self.tty.input_room().then_some(())
-                    });
+                    let r = wait_event(&[&self.tty.wq], None, true, || self.room().then_some(()));
                     if r.is_err() {
                         return Err(ERESTARTSYS);
                     }
@@ -295,10 +317,13 @@ impl Node for Master {
         if !p.out.lock().is_empty() {
             m |= POLLIN;
         }
+        if p.packet.load(Ordering::SeqCst) && p.pktstatus.load(Ordering::SeqCst) != 0 {
+            m |= POLLIN | POLLPRI;
+        }
         if self.other_closed() {
             m |= POLLHUP;
         }
-        if self.tty.input_room() {
+        if self.room() {
             m |= POLLOUT;
         }
         m
@@ -321,10 +346,24 @@ impl Node for Master {
             }
             TIOCPKT => {
                 let v: i32 = uaccess::read(arg)?;
-                if v != 0 { Err(EINVAL) } else { Ok(0) }
+                if v == 0 {
+                    p.packet.store(false, Ordering::SeqCst);
+                } else if !p.packet.load(Ordering::SeqCst) {
+                    p.pktstatus.store(0, Ordering::SeqCst);
+                    p.packet.store(true, Ordering::SeqCst);
+                }
+                Ok(0)
             }
             TIOCGPKT => {
-                uaccess::write::<i32>(arg, 0)?;
+                uaccess::write::<i32>(arg, p.packet.load(Ordering::SeqCst) as i32)?;
+                Ok(0)
+            }
+            TIOCSIG => {
+                let sig = arg as u32;
+                if ![SIGINT, SIGQUIT, SIGTSTP].contains(&sig) {
+                    return Err(EINVAL);
+                }
+                crate::tty::signal_pgrp(self.tty.fg_pgrp(), sig);
                 Ok(0)
             }
             FIONREAD => {
@@ -332,6 +371,7 @@ impl Node for Master {
                 Ok(0)
             }
             TIOCGPTPEER => {
+                self.tty.check_excl()?;
                 if p.locked.load(Ordering::SeqCst) {
                     return Err(EIO);
                 }
@@ -358,9 +398,7 @@ impl Node for Master {
                 crate::task::wait::poll_wake();
                 Ok(0)
             }
-            // TIOCSCTTY / TIOCNOTTY / job control belong to the slave side.
-            0x540e | 0x5422 | 0x540f | 0x5410 | 0x5429 => Err(ENOTTY),
-            _ => self.tty.ioctl(cmd, arg),
+            _ => self.tty.ioctl(cmd, arg, true),
         }
     }
     fn as_any(&self) -> &dyn core::any::Any {

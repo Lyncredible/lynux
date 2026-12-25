@@ -2621,7 +2621,6 @@ impl Node for Inode {
 
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
         const FIBMAP: u32 = 1;
-        const FIGETBSZ: u32 = 2;
         match cmd {
             FIBMAP => {
                 // The physical block of a logical block (0 for a hole).
@@ -2638,11 +2637,6 @@ impl Node for Inode {
                 }
                 let b = e.bmap(self.ino, lb as u64, false)?;
                 crate::uaccess::write::<i32>(arg, b as i32)?;
-                Ok(0)
-            }
-            FIGETBSZ => {
-                let bs = self.ext().bs as i32;
-                crate::uaccess::write::<i32>(arg, bs)?;
                 Ok(0)
             }
             _ => Err(ENOTTY),
@@ -3232,6 +3226,14 @@ pub fn register(fs: &Arc<Fs>) {
     let mut m = MOUNTED.lock();
     m.retain(|w| w.strong_count() > 0);
     m.push(Arc::downgrade(fs));
+}
+
+/// The UUID of the mounted filesystem with device number `dev`.
+pub fn uuid(dev: u64) -> Option<[u8; 16]> {
+    let v: Vec<Arc<Fs>> = MOUNTED.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let fs = v.into_iter().find(|f| f.dev == dev)?;
+    let e = fs.e.lock();
+    e.sb[S_UUID..S_UUID + 16].try_into().ok()
 }
 
 pub fn sync_all() {

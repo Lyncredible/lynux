@@ -1532,7 +1532,14 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     if len < 0 {
         return Err(EINVAL);
     }
-    let f = file(fd)?;
+    ftruncate_file(&file(fd)?, len)
+}
+
+/// The *_file forms work on an open file, for io_uring's registered files.
+pub fn ftruncate_file(f: &Arc<File>, len: i64) -> KResult<u64> {
+    if len < 0 {
+        return Err(EINVAL);
+    }
     if !f.writable() {
         return Err(EINVAL);
     }
@@ -1545,13 +1552,17 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     }
     perm::kill_priv(&*f.node);
     f.node.truncate(len as u64)?;
-    crate::inotify::file_event(&f, crate::inotify::IN_MODIFY);
+    crate::inotify::file_event(f, crate::inotify::IN_MODIFY);
     Ok(0)
 }
 
 /// fallocate(2) with vfs_fallocate's checks, in its order; the filesystem
 /// decides which modes it supports.
 pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
+    fallocate_file(&*file(fd)?, mode, off, len)
+}
+
+pub fn fallocate_file(f: &File, mode: i32, off: i64, len: i64) -> KResult<u64> {
     const PUNCH: u32 = 0x02;
     const COLLAPSE: u32 = 0x08;
     const ZERO: u32 = 0x10;
@@ -1559,7 +1570,6 @@ pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
     const UNSHARE: u32 = 0x40;
     const WRITE_ZEROES: u32 = 0x80;
     const MODES: u32 = PUNCH | COLLAPSE | ZERO | INSERT | UNSHARE | WRITE_ZEROES;
-    let f = file(fd)?;
     let mode = mode as u32;
     let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
     if off < 0 || len <= 0 {
@@ -1891,7 +1901,7 @@ pub fn sys_flock(fd: i32, op: i32) -> KResult<u64> {
 }
 
 pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
-    let f = file(fd)?;
+    let f = io_file(fd)?;
     match cmd {
         0x5451 => {
             current().files().lock().entry_mut(fd)?.cloexec = true;
@@ -1937,11 +1947,9 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             None => f.node.ioctl(cmd, arg),
         },
         _ => {
-            if let Some(r) = crate::net::socket::ioctl(&f, cmd, arg) {
-                return r;
-            }
             // Landlock: device ioctls need IOCTL_DEV when the file was opened
-            // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ and the
+            // (FIOASYNC, FIOQSIZE, FIFREEZE/FITHAW, FIEMAP, FIGETBSZ, the
+            // filesystem UUID and sysfs path and the
             // clone/dedupe ioctls are always allowed).
             if matches!(f.node.kind(), Kind::CharDev | Kind::BlockDev)
                 && f.landlock_denied
@@ -1956,12 +1964,19 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
                         | 0xc0045878
                         | 0xc020660b
                         | 0x2
+                        | 0x8011_1500
+                        | 0x8081_1501
                         | 0x40049409
                         | 0x4020940d
                         | 0xc0189436
                 )
             {
                 return Err(EACCES);
+            }
+            if let Some(r) = super::fileioctl::ioctl(&f, cmd, arg)
+                .or_else(|| crate::net::socket::ioctl(&f, cmd, arg))
+            {
+                return r;
             }
             f.node.ioctl(cmd, arg)
         }
@@ -2980,7 +2995,10 @@ pub fn to_string(s: &str) -> String {
 /// Linux accepts negative offsets and ranges extending past EOF. The
 /// six standard hints are advisory. We have no adaptive readahead policy.
 pub fn sys_fadvise64(fd: i32, _off: i64, len: i64, advice: i32) -> KResult<u64> {
-    let f = io_file(fd)?;
+    fadvise_file(&*io_file(fd)?, len, advice)
+}
+
+pub fn fadvise_file(f: &File, len: i64, advice: i32) -> KResult<u64> {
     if f.node.kind() == Kind::Fifo {
         return Err(ESPIPE);
     }
@@ -3002,7 +3020,10 @@ pub fn sys_readahead(fd: i32) -> KResult<u64> {
 /// sync_file_range: data is written through, so only the checks remain.
 pub fn sys_sync_file_range(fd: i32, off: i64, n: i64, flags: u32) -> KResult<u64> {
     // The descriptor comes first in Linux.
-    let f = io_file(fd)?;
+    sync_file_range_file(&*io_file(fd)?, off, n, flags)
+}
+
+pub fn sync_file_range_file(f: &File, off: i64, n: i64, flags: u32) -> KResult<u64> {
     if flags & !7 != 0 || off < 0 || n < 0 || off.checked_add(n).is_none() {
         return Err(EINVAL);
     }

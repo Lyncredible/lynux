@@ -16,10 +16,12 @@ const SOCK_CLOEXEC: u32 = 0o2000000;
 
 fn sock(fd: i32) -> KResult<Arc<File>> {
     let f = file(fd)?;
-    if f.node.as_socket().is_none() {
-        return Err(ENOTSOCK);
-    }
+    is_sock(&f)?;
     Ok(f)
+}
+
+fn is_sock(f: &File) -> KResult<()> {
+    f.node.as_socket().map(|_| ()).ok_or(ENOTSOCK)
 }
 
 fn ops(f: &File) -> &dyn SocketOps {
@@ -122,17 +124,26 @@ pub fn sys_socketpair(domain: u32, ty: u32, _proto: u32, sv: u64) -> KResult<u64
     Ok(0)
 }
 
+// The *_file forms work on an open file, for io_uring's registered files.
+
 pub fn sys_bind(fd: i32, addr: u64, len: u32) -> KResult<u64> {
-    let f = sock(fd)?;
-    ops(&f).bind(SockAddr::from_user(addr, len)?)?;
+    bind_file(&*file(fd)?, addr, len)
+}
+
+pub fn bind_file(f: &File, addr: u64, len: u32) -> KResult<u64> {
+    is_sock(f)?;
+    ops(f).bind(SockAddr::from_user(addr, len)?)?;
     Ok(0)
 }
 
 pub fn sys_connect(fd: i32, addr: u64, len: u32) -> KResult<u64> {
+    connect_file(&*file(fd)?, addr, len)
+}
+
+pub fn connect_file(f: &File, addr: u64, len: u32) -> KResult<u64> {
     // Linux looks up the fd (EBADF), copies the address in
     // (move_addr_to_kernel: a length past sockaddr_storage is EINVAL, a bad
     // pointer EFAULT), and only then wants a socket (ENOTSOCK).
-    file(fd)?;
     if len as i32 > 128 || (len as i32) < 0 {
         return Err(EINVAL);
     }
@@ -140,27 +151,34 @@ pub fn sys_connect(fd: i32, addr: u64, len: u32) -> KResult<u64> {
         let mut b = [0u8; 128];
         uaccess::read_bytes(addr, &mut b[..len as usize])?;
     }
-    let f = sock(fd)?;
-    ops(&f).connect(SockAddr::from_user(addr, len)?, f.nonblock())?;
+    is_sock(f)?;
+    ops(f).connect(SockAddr::from_user(addr, len)?, f.nonblock())?;
     Ok(0)
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> KResult<u64> {
-    let f = sock(fd)?;
+    listen_file(&*file(fd)?, backlog)
+}
+
+pub fn listen_file(f: &File, backlog: i32) -> KResult<u64> {
+    is_sock(f)?;
     // Negative means the system maximum, as on Linux.
-    ops(&f).listen(if backlog < 0 { 4096 } else { backlog as usize })?;
+    ops(f).listen(if backlog < 0 { 4096 } else { backlog as usize })?;
     Ok(0)
 }
 
 pub fn sys_accept4(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<u64> {
+    accept_file(&*file(fd)?, addr, lenp, flags)
+}
+
+pub fn accept_file(f: &File, addr: u64, lenp: u64, flags: u32) -> KResult<u64> {
     // Only SOCK_CLOEXEC and SOCK_NONBLOCK, checked after the fd is found
     // (EBADF) and before it must be a socket (ENOTSOCK).
-    file(fd)?;
     if flags & !(crate::fd::O_CLOEXEC | crate::fd::O_NONBLOCK) != 0 {
         return Err(EINVAL);
     }
-    let f = sock(fd)?;
-    let (n, peer) = ops(&f).accept(f.nonblock())?;
+    is_sock(f)?;
+    let (n, peer) = ops(f).accept(f.nonblock())?;
     peer.to_user(addr, lenp)?;
     install(n, flags)
 }
@@ -180,14 +198,19 @@ fn ubuf(buf: u64, len: u64) -> KResult<u64> {
 
 pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
     let len = ubuf(buf, len)?;
-    let f = sock(fd)?;
+    sendto_file(&*file(fd)?, buf, len, flags, addr, alen)
+}
+
+pub fn sendto_file(f: &File, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
+    let len = ubuf(buf, len)?;
+    is_sock(f)?;
     let data = uaccess::read_vec(buf, len as usize)?;
     let to = if addr != 0 {
         Some(SockAddr::from_user(addr, alen)?)
     } else {
         None
     };
-    send(&f, &data, flags, to)
+    send(f, &data, flags, to)
 }
 
 fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64> {
@@ -215,12 +238,35 @@ fn send_anc(
 
 pub fn sys_recvfrom(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, lenp: u64) -> KResult<u64> {
     let len = ubuf(buf, len)?;
-    let f = sock(fd)?;
+    recvfrom_file(&*file(fd)?, buf, len, flags, addr, lenp)
+}
+
+pub fn recvfrom_file(
+    f: &File,
+    buf: u64,
+    len: u64,
+    flags: u32,
+    addr: u64,
+    lenp: u64,
+) -> KResult<u64> {
+    let len = ubuf(buf, len)?;
+    is_sock(f)?;
     let mut data = vec![0u8; (len as usize).min(1 << 20)];
-    let (n, from, _) = ops(&f).recvfrom(&mut data, flags, f.nonblock())?;
+    let (n, from, _) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
     uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
-    from.to_user(addr, lenp)?;
+    name_to_user(&source(f, &from, flags), addr, lenp)?;
     Ok(n as u64)
+}
+
+/// The source address a receive reports: none for TCP data and unnamed
+/// unix senders (Linux leaves msg_namelen 0).
+fn source(f: &File, from: &SockAddr, flags: u32) -> Vec<u8> {
+    const MSG_ERRQUEUE: u32 = 0x2000;
+    let unnamed = matches!(from, SockAddr::Unix(p) if p.is_empty());
+    if unnamed || ops(f).is_tcp() && flags & MSG_ERRQUEUE == 0 {
+        return Vec::new();
+    }
+    from.to_bytes()
 }
 
 struct MsgHdr {
@@ -439,13 +485,20 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     send_anc(f, &data, flags, to, anc)
 }
 
-/// One recvmsg. `mmsg`: also store msg_len (recvmmsg). Received fds are kept
-/// only if every copy to userspace succeeds.
-fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
-    let h = read_msghdr(m)?;
+/// What one receive gave: control data and descriptors already stored.
+struct Received {
+    n: usize,
+    data: Vec<u8>,
+    from: Vec<u8>,
+    clen: u64,
+    flags: u32,
+    fds: Vec<i32>,
+}
+
+fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
     let mut data = vec![0u8; (total as usize).min(1 << 20)];
-    let (n, from, mut mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    let (n, from, mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
     // A receive timestamp comes first, as Linux's sock_recv_timestamp.
     let at = || {
         anc.stamp
@@ -455,13 +508,102 @@ fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
     if let Some(c) = ops(f).timeouts().tstamp.cmsg(at()) {
         anc.extra.insert(0, c);
     }
-    let (clen, cflags, fds) = write_control(&h, anc, flags)?;
-    mflags |= cflags;
-    let r = recvmsg_copyout(&h, m, n, &data, &from, clen, mflags, mmsg);
-    if r.is_err() {
-        close_fds(&fds);
+    let (clen, cflags, fds) = write_control(h, anc, flags)?;
+    Ok(Received {
+        n,
+        data,
+        from: source(f, &from, flags),
+        clen,
+        flags: mflags | cflags,
+        fds,
+    })
+}
+
+/// One recvmsg. `mmsg`: also store msg_len (recvmmsg). Received fds are kept
+/// only if every copy to userspace succeeds.
+fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
+    recvmsg_hdr(f, m, &read_msghdr(m)?, flags, mmsg)
+}
+
+fn recvmsg_hdr(f: &File, m: u64, h: &MsgHdr, flags: u32, mmsg: bool) -> KResult<u64> {
+    let r = receive(f, h, flags)?;
+    let c = recvmsg_copyout(h, m, r.n, &r.data, &r.from, r.clen, r.flags, mmsg);
+    if c.is_err() {
+        close_fds(&r.fds);
     }
-    r.map(|_| n as u64)
+    c.map(|_| r.n as u64)
+}
+
+/// The length a buffer-selecting recvmsg asks for: its only iovec's (0,
+/// meaning the buffer's, without one).
+pub fn msghdr_len(m: u64) -> KResult<u64> {
+    match uaccess::read::<u64>(m + 24)? {
+        0 => Ok(0),
+        1 => Ok(iovecs(uaccess::read(m + 16)?, 1)?[0].1),
+        _ => Err(EINVAL),
+    }
+}
+
+/// recvmsg into `buf` instead of the message's iovec (io_uring's provided
+/// buffers).
+pub fn recvmsg_into(f: &File, m: u64, flags: u32, buf: (u64, u64)) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
+    is_sock(f)?;
+    let h = MsgHdr {
+        name: uaccess::read(m)?,
+        namelen: uaccess::read(m + 8)?,
+        iov: vec![buf],
+        control: uaccess::read(m + 32)?,
+        controllen: uaccess::read(m + 40)?,
+    };
+    recvmsg_hdr(f, m, &h, flags, false)
+}
+
+/// io_uring's multishot recvmsg: `buf` gets struct io_uring_recvmsg_out,
+/// room for the name and the control data (`m`'s lengths), then the
+/// payload. Returns the payload's length and the total.
+pub fn recvmsg_multishot(f: &File, m: u64, flags: u32, buf: (u64, u64)) -> KResult<(u64, u64)> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
+    is_sock(f)?;
+    let namelen: u32 = uaccess::read(m + 8)?;
+    let controllen: u64 = uaccess::read(m + 40)?;
+    if (namelen as i32) < 0 {
+        return Err(EINVAL);
+    }
+    let control = 16 + namelen as u64;
+    let hdr = control
+        .checked_add(controllen)
+        .filter(|&h| h <= i32::MAX as u64)
+        .ok_or(EOVERFLOW)?;
+    if buf.1 < hdr {
+        return Err(EFAULT);
+    }
+    let h = MsgHdr {
+        name: 0,
+        namelen,
+        iov: vec![(buf.0 + hdr, buf.1 - hdr)],
+        control: if controllen > 0 { buf.0 + control } else { 0 },
+        controllen,
+    };
+    let r = receive(f, &h, flags)?;
+    let n = r.n.min(r.data.len());
+    let copy = || -> KResult<()> {
+        uaccess::write_bytes(h.iov[0].0, &r.data[..n])?;
+        let name = &r.from;
+        let k = name.len().min(namelen as usize);
+        uaccess::write_bytes(buf.0 + 16, &name[..k])?;
+        let named = if namelen > 0 { name.len() as u32 } else { 0 };
+        uaccess::write::<[u32; 4]>(buf.0, [named, r.clen as u32, n as u32, r.flags])
+    };
+    if let Err(e) = copy() {
+        close_fds(&r.fds);
+        return Err(e);
+    }
+    Ok((r.n as u64, hdr + n as u64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,7 +612,7 @@ fn recvmsg_copyout(
     m: u64,
     n: usize,
     data: &[u8],
-    from: &SockAddr,
+    b: &[u8],
     clen: u64,
     mflags: u32,
     mmsg: bool,
@@ -485,7 +627,6 @@ fn recvmsg_copyout(
         off += k;
     }
     if h.name != 0 {
-        let b = from.to_bytes();
         let k = (h.namelen as usize).min(b.len());
         uaccess::write_bytes(h.name, &b[..k])?;
         uaccess::write::<u32>(m + 8, b.len() as u32)?;
@@ -502,16 +643,30 @@ pub fn sys_sendmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
     if flags & MSG_CMSG_COMPAT != 0 {
         return Err(EINVAL);
     }
-    let f = sock(fd)?;
-    sendmsg_one(&f, m, flags)
+    sendmsg_file(&*file(fd)?, m, flags)
+}
+
+pub fn sendmsg_file(f: &File, m: u64, flags: u32) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
+    is_sock(f)?;
+    sendmsg_one(f, m, flags)
 }
 
 pub fn sys_recvmsg(fd: i32, m: u64, flags: u32) -> KResult<u64> {
     if flags & MSG_CMSG_COMPAT != 0 {
         return Err(EINVAL);
     }
-    let f = sock(fd)?;
-    recvmsg_one(&f, m, flags, false)
+    recvmsg_file(&*file(fd)?, m, flags)
+}
+
+pub fn recvmsg_file(f: &File, m: u64, flags: u32) -> KResult<u64> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(EINVAL);
+    }
+    is_sock(f)?;
+    recvmsg_one(f, m, flags, false)
 }
 
 pub fn sys_sendmmsg(fd: i32, v: u64, n: u32, flags: u32) -> KResult<u64> {
@@ -584,11 +739,15 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResul
 }
 
 pub fn sys_shutdown(fd: i32, how: u32) -> KResult<u64> {
-    let f = sock(fd)?;
+    shutdown_file(&*file(fd)?, how)
+}
+
+pub fn shutdown_file(f: &File, how: u32) -> KResult<u64> {
+    is_sock(f)?;
     if how > 2 {
         return Err(EINVAL);
     }
-    ops(&f).shutdown(how)?;
+    ops(f).shutdown(how)?;
     Ok(0)
 }
 
@@ -604,8 +763,18 @@ pub fn sys_getpeername(fd: i32, addr: u64, lenp: u64) -> KResult<u64> {
     Ok(0)
 }
 
+/// ENOPROTOOPT or EOPNOTSUPP for options that don't exist; setting a
+/// SOL_SOCKET one with a short value is EINVAL first (sk_setsockopt).
+fn check_name(f: &File, set: bool, level: i32, name: i32, len: i32) -> KResult<()> {
+    match crate::net::optnames::check(ops(f), set, level, name) {
+        Err(ENOPROTOOPT) if level == SOL_SOCKET && len < 4 => Err(EINVAL),
+        r => r,
+    }
+}
+
 pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
     let f = sock(fd)?;
+    check_name(&f, true, level, name, len as i32)?;
     if crate::net::timeout::Tstamp::is_option(level, name) {
         if (len as i32) < 4 {
             return Err(EINVAL);
@@ -645,6 +814,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
 
 pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KResult<u64> {
     let f = sock(fd)?;
+    check_name(&f, false, level, name, 4)?;
     // PACKET_HDRLEN reads its argument, the TPACKET version.
     if level == 263
         && name == 11
