@@ -2,6 +2,7 @@
 use super::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::ToString;
 
 /// What /proc/mounts shows for a mount.
@@ -997,6 +998,7 @@ fn walk(
                 super::perm::may_follow(&*cur, &*child)?;
             }
             let target = child.readlink()?;
+            super::touch_atime(&*child, || format!("/{}/{c}", comps.join("/")));
             let mut front: Vec<String> = split(&target).map(|s| s.to_string()).collect();
             while let Some(f) = front.pop() {
                 queue.push_front(f);

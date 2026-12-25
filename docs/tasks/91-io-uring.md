@@ -30,7 +30,16 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   `iouringbg` (Linux output). No kernel worker: a submitter blocked
   uninterruptibly doesn't run it. Multishot polls re-fire only in
   io_uring_enter and ring polls (the poll generation is global).
-- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, provided buffers
-  (BUFFER_SELECT), personalities, fixed-file install ops, futex/waitid
-  ops, zero-copy send, uring_cmd.
-- Tests: `iouring`, `iouring2` (Linux output).
+- [x] Provided buffers: PROVIDE_BUFFERS/REMOVE_BUFFERS, IOSQE_BUFFER_SELECT
+  on READ, READV, RECV, RECVMSG and SEND; buffer rings (user or
+  IOU_PBUF_RING_MMAP memory, INC with min_left), PBUF_STATUS. Multishot
+  RECV, RECVMSG, READ and ACCEPT; SOCK_NONEMPTY; SEND's destination
+  address; no SIGPIPE from sends (test `iouringbuf`, Linux output).
+- [x] Registered files on the socket operations, SYNC_FILE_RANGE,
+  FALLOCATE, FADVISE and FTRUNCATE (they took the slot for a descriptor).
+- [ ] Registered files on SPLICE, TEE and F*ETXATTR (EINVAL); send and
+  recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises them);
+  the I/O priority of reads and writes is ignored.
+- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, fixed-file
+  install ops, futex/waitid ops, zero-copy send, uring_cmd.
+- Tests: `iouring`, `iouring2`, `iouringbg`, `iouringbuf` (Linux output).

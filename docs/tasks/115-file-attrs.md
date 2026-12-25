@@ -17,7 +17,6 @@
 - [ ] ext: changing the extents flag doesn't convert the file (EOPNOTSUPP,
   as Linux where it can't); SYNC, DIRSYNC, JOURNAL_DATA and DAX are kept
   without effect; project ids are refused.
-- [ ] Reads never update atime (relatime, noatime, O_NOATIME).
 - [ ] ext4: FIEMAP, FIFREEZE and FITHAW.
 - [ ] statfs falls back to tmpfs's type and counts for every node without
   its own (sysfs; to check: pipes, sockets, anonymous inodes).

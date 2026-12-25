@@ -141,6 +141,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
                 flags |= crate::mm::vm::MAP_FWRITE;
             }
             live = f.live.clone();
+            if k == Kind::File {
+                f.accessed();
+            }
             (Some(node), f.path.clone())
         }
     };
