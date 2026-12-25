@@ -4,29 +4,56 @@ on:
   push:
     branches: [main]
 
+# A newer push to a pull request makes the run of the older one pointless;
+# on main every commit is tested.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # A pull request that changes only documentation (HEAD^1 is its base)
+      # needs no build or tests.
+      - name: Look for code changes
+        id: diff
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            echo "$files"
+            if [ -n "$files" ] && ! echo "$files" | grep -qv '\.md$'; then
+              exit 0
+            fi
+          fi
+          echo code=1 >>"$GITHUB_OUTPUT"
       - name: Enable KVM
+        if: steps.diff.outputs.code
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Install packages
+        if: steps.diff.outputs.code
         run: |
           # Only Ubuntu's archive is needed; third-party repos on the runner
           # (e.g. packages.microsoft.com) sometimes fail and abort update.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           tools/host-packages.sh
       - name: Toolchain
+        if: steps.diff.outputs.code
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+        if: steps.diff.outputs.code
       - name: Lint
+        if: steps.diff.outputs.code
         run: make lint
       - name: Test
+        if: steps.diff.outputs.code
         env:
           LYNUX_ACCEL: kvm
         run: make test

@@ -160,10 +160,15 @@ static void t_events(void) {
         unsigned long msg = 0;
         if (ev == PTRACE_EVENT_FORK) {
             CHECK(w == c && ptrace(PTRACE_GETEVENTMSG, c, 0, &msg) == 0);
+            CHECK(g == 0 || g == (pid_t)msg);
             g = msg;
             got_fork = 1;
         } else if (ev == PTRACE_EVENT_STOP && w != c) {
-            got_gstart = 1; // auto-attached child starts stopped
+            // The auto-attached child starts stopped; it may be seen, and
+            // go on, before its parent's fork event.
+            CHECK(g == 0 || g == w);
+            g = w;
+            got_gstart = 1;
         } else if (ev == PTRACE_EVENT_EXEC) {
             CHECK(w == g);
             got_exec = 1;

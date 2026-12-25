@@ -14,8 +14,8 @@
 #      HOOKS  directory of extra startup scripts for /etc/lynux/rc.d
 set -e
 IMG=${1:-build/server.img}
-R=build/rootfs-server
-A=build/rootfs-server-add
+R=build/rootfs-server-$(basename "$IMG" .img)  # its own: images are made in parallel
+A=$R-add
 [ -d build/rootfs-extra ] || { echo "build/rootfs-extra missing: run tests/build.sh" >&2; exit 1; }
 rm -rf $R $A
 cp -a build/rootfs-extra $R
@@ -33,11 +33,11 @@ for n in init poweroff reboot halt; do ln -sf lynux-init $R/usr/sbin/$n; done
 [ -n "$NODE" ] && NODE=$(readlink -f "$NODE")
 [ -n "$CLAUDE" ] && CLAUDE=$(readlink -f "$CLAUDE")
 if [ -n "$NODE$CLAUDE" ]; then
-  printf '%s\n' $NODE $CLAUDE > build/server-add.txt
-  python3 tools/mkrootfs.py build/server-add.txt $A
+  printf '%s\n' $NODE $CLAUDE > $A.txt
+  python3 tools/mkrootfs.py $A.txt $A
   [ -d $A/usr/lib ] && cp -a $A/usr/lib/. $R/usr/lib/
   [ -d $A/lib ] && [ ! -L $A/lib ] && cp -a $A/lib/. $R/usr/lib/
-  rm -rf $A build/server-add.txt
+  rm -rf $A $A.txt
 fi
 if [ -n "$NODE" ]; then
   cp "$NODE" $R/usr/local/bin/node
@@ -117,7 +117,7 @@ if [ -n "$RUST" ]; then
   mkdir -p $R/home/dev/lynux
   (cd "$REPO" && git ls-files -z) | tar --null -C "$REPO" -cf - -T - |
     tar -xf - -C $R/home/dev/lynux
-  (cd $R/home/dev/lynux && cargo vendor vendor >/dev/null)
+  (cd $R/home/dev/lynux && cargo vendor --quiet vendor >/dev/null)
   # cargo resolves the vendor directory relative to the .cargo directory's
   # parent, i.e. the project root.
   cat >> $R/home/dev/lynux/.cargo/config.toml <<EOF
@@ -154,7 +154,7 @@ for p in sys.stdin:
     i = 1000 if p == "/home/dev" or p.startswith("/home/dev/") else 0
     print("sif \"%s\" uid %d\nsif \"%s\" gid %d" % (p, i, p, i))
 print("sif / uid 0\nsif / gid 0")
-' > build/server-owners.cmd
-debugfs -w -f build/server-owners.cmd "$IMG" >/dev/null 2>&1
-rm -f build/server-owners.cmd
+' > $R.cmd
+debugfs -w -f $R.cmd "$IMG" >/dev/null
+rm -rf $R.cmd $R
 echo "built $IMG"

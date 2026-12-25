@@ -68,7 +68,8 @@ pub fn set_flags(n: &dyn Node, flags: u32) -> KResult<()> {
 }
 
 /// vfs_fileattr_set with the FS_XFLAG_* form. Extent sizes and project ids
-/// are kept by no filesystem here.
+/// are kept by no filesystem here: tmpfs refuses both (and flags only this
+/// form has), ext only project ids.
 pub fn set_xattr(n: &dyn Node, a: &Xattr) -> KResult<()> {
     perm::owner(n)?;
     let mut x = a.xflags & !X_RDONLY;
@@ -96,7 +97,8 @@ pub fn set_xattr(n: &dyn Node, a: &Xattr) -> KResult<()> {
         x &= !X_COWEXTSIZE;
     }
     let known: u32 = COMMON.iter().map(|(_, xf)| xf).sum();
-    if x & !known != 0 || a.extsize != 0 || a.cowextsize != 0 || a.projid != 0 {
+    let sized = x & !known != 0 || a.extsize != 0 || a.cowextsize != 0;
+    if a.projid != 0 || sized && !n.ignores_extsize() {
         return Err(EOPNOTSUPP);
     }
     n.set_inode_flags(new)
