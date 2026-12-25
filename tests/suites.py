@@ -4249,6 +4249,41 @@ def register(test):
         'link by /proc: ok',
         'TEST PASS dotdot',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # The root mount is remounted like any other. Output as Linux 7.0's.
+    test("rootmnt", "init=/tests/rootmnt", [
+        'at first: rw, rw, statvfs 0, create ok, chmod ok',
+        'remount ro ok',
+        'ro: ro, ro, statvfs 1, create EROFS, chmod EROFS',
+        'remount rw ok',
+        'rw: rw, rw, statvfs 0, create ok, chmod ok',
+        'busy ro EBUSY, bind EBUSY',
+        'bind ro,nosuid ok',
+        'bind ro: ro,nosuid, rw, statvfs 3, create EROFS, chmod EROFS',
+        'remount noatime,nodev ok',
+        'flags: rw,nodev,noatime, rw, statvfs 4, create ok, chmod ok',
+        'remount plain ok',
+        'plain: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'setattr ok',
+        'attr ro,noexec: ro,noexec,noatime, rw, statvfs 9, create EROFS, chmod EROFS',
+        'setattr ok',
+        'attr cleared: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'fsconfig ro ok',
+        'sb ro: rw,noatime, ro, statvfs 1, create EROFS, chmod EROFS',
+        'fsconfig rw ok',
+        'sb rw: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'unshare ok',
+        'there bind ro ok',
+        'there: ro,noatime, rw, statvfs 1, create EROFS, chmod EROFS',
+        'here: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'bind / ok',
+        'ro there ok',
+        'create there EROFS, here ok',
+        'chroot ok',
+        'create EROFS, rw ok, create ok',
+        'umount /t ok',
+        'last: rw,noatime, rw, statvfs 0, create ok, chmod ok',
+        'TEST PASS rootmnt',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Filesystem numbers and what outlives an unmount. Output as Linux 7.0's.
     test("sbnew", "init=/tests/sbnew", [
         'mount proc ok, again ok',
@@ -7205,6 +7240,13 @@ def register(test):
          timeout=120, needs=B, boots=2,
          disks=[(512, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
                  FSCK + " && debugfs -R 'cat /root/marker' $IMG 2>/dev/null | tr '\\n' ' ' | grep -qx 'boot1 boot2 '")])
+    # Booted ro, then remounted: written to only while rw, and left clean.
+    test("diskroot-ro", "root=/dev/vda ro init=/bin/sh -- /tests/diskroot-ro.sh", ["TEST PASS diskroot-ro"],
+         timeout=120, needs=B,
+         disks=[(512, "mkfs.ext4 -q -F -d build/rootfs-base $IMG"
+                 " && for d in dev proc sys tmp run; do debugfs -w -R \"mkdir $d\" $IMG 2>/dev/null; done"
+                 " && debugfs -w -R 'sif /usr/bin/mount uid 0' $IMG 2>/dev/null",  # it is setuid
+                 FSCK + " && debugfs -R 'cat /new' $IMG 2>/dev/null | grep -qx written")])
     test("unix-py", "init=/bin/sh -- /tests/unix-py.sh", ["mp forkserver ok", "py-unix ok", "TEST PASS unix-py"],
          initrd=X, needs=X, timeout=120)
     test("pty-tools", "init=/bin/sh -- /tests/pty.sh", ["script ok", "python pty ok", "tmux ok", "TEST PASS pty-tools"],

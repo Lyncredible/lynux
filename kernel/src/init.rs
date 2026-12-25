@@ -175,15 +175,18 @@ pub fn start(cmdline: &str) {
             crate::qemu::exit(crate::qemu::EXIT_FAILURE);
         }
     };
-    let console = path::resolve(&root, &base, "/dev/console", true)
-        .unwrap()
-        .node
-        .open(O_RDWR)
-        .unwrap();
-    let cf = File::new(console, O_RDWR, "/dev/console".into());
+    let console =
+        path::resolve(&root, &base, "/dev/console", true).and_then(|r| r.node.open(O_RDWR));
     let mut fds = FdTable::default();
-    for fd in 0..3 {
-        fds.set(fd, cf.clone(), false);
+    match console {
+        Ok(c) => {
+            let f = File::new(c, O_RDWR, "/dev/console".into());
+            for fd in 0..3 {
+                fds.set(fd, f.clone(), false);
+            }
+        }
+        // As Linux; a root without /dev, mounted read-only.
+        Err(_) => kprintln!("Warning: unable to open an initial console."),
     }
     // As on Linux, init starts in the kernel's session and process group
     // 0, with no controlling terminal.

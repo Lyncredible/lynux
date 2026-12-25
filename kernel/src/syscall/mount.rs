@@ -222,7 +222,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         if !path::is_ours(&t.mnt) {
             return Err(EINVAL);
         }
-        let info = path::mount_of(&t.node).ok_or(EINVAL)?;
+        let info = path::mount_or_root(&t.node).ok_or(EINVAL)?;
         let dev = t.mnt.dev();
         let target = path::abs_path(&path::root_path(), &t.path);
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
@@ -250,10 +250,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(dev, ro);
         }
-        let was = path::mounts()
-            .into_iter()
-            .rev()
-            .find(|m| m.target == target);
+        let was = path::mount_at(&target);
         if ro && !was.as_ref().is_some_and(|m| m.ro) && path::mount_has_writers(&target) {
             return Err(EBUSY);
         }

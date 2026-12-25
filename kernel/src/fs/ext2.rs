@@ -2451,6 +2451,26 @@ impl Fs {
         self.e.lock().finish()
     }
 
+    /// The type Linux mounts it as when none is named, trying ext3, ext2
+    /// and ext4 in turn (ext3_feature_set_ok, ext2_feature_set_ok).
+    pub fn auto_type(&self) -> &'static str {
+        const INCOMPAT_META_BG: u32 = 0x10;
+        const RO_BTREE_DIR: u32 = 0x4;
+        let e = self.e.lock();
+        let incompat = g32(&e.sb, S_INCOMPAT) & !(INCOMPAT_FILETYPE | INCOMPAT_META_BG);
+        let ro = g32(&e.sb, S_RO_COMPAT) & !(RO_SPARSE_SUPER | RO_LARGE_FILE | RO_BTREE_DIR);
+        let journal = g32(&e.sb, S_COMPAT) & COMPAT_HAS_JOURNAL != 0;
+        if ro != 0 || incompat & !INCOMPAT_RECOVER != 0 {
+            "ext4"
+        } else if journal {
+            "ext3"
+        } else if incompat == 0 {
+            "ext2"
+        } else {
+            "ext4"
+        }
+    }
+
     pub fn remount(&self, ro: bool) -> KResult<()> {
         if ro {
             self.unmount()?;

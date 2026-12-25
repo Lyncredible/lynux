@@ -284,7 +284,7 @@ pub fn sys_fspick(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     let node = r.node;
     let info = match f.as_ref().and_then(detached_info) {
         Some(i) => i,
-        None => path::mount_of(&node).ok_or(EINVAL)?,
+        None => path::mount_or_root(&node).ok_or(EINVAL)?,
     };
     new_ctx(
         Ctx {
@@ -663,14 +663,10 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     if !path::is_ours(&r.mnt) {
         return Err(EINVAL);
     }
-    path::mount_of(&r.node).ok_or(EINVAL)?;
+    path::mount_or_root(&r.node).ok_or(EINVAL)?;
     // The mount the path or file names (clones share their root node).
     let target = ns_path(&r.path).ok_or(EINVAL)?;
-    let cur = path::mounts()
-        .into_iter()
-        .rev()
-        .find(|m| m.target == target)
-        .ok_or(EINVAL)?;
+    let cur = path::mount_at(&target).ok_or(EINVAL)?;
     let (ro, attrs) = apply_attrs(&cur, set, clr);
     if ro && !cur.ro && path::mount_has_writers(&target) {
         return Err(EBUSY);

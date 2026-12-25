@@ -17,7 +17,9 @@
   to where that one is attached, or nowhere once unmounted. Test: `dotdot`
   (matches Linux). proc, cgroup and devpts directories know their real
   parents. Test: `pseudodd` (matches Linux).
-- [ ] The root mount can't be remounted; proc and sysfs never allow exec on
+- [x] The root mount is remounted like any other, from a `ro` boot too. Tests:
+  `rootmnt` (matches Linux), `diskroot-ro`.
+- [ ] proc and sysfs never allow exec on
   Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
 - [ ] Creating a file needs the caller's IDs mapped in the filesystem's user
   namespace (EOVERFLOW).
@@ -28,3 +30,8 @@
 - [ ] Read-only checks (EROFS) go by the path under the caller's root;
   remount of a covered mount changes the one on top.
 - [ ] Terminals update their inode's times (at most every 8 seconds).
+- [ ] A zombie keeps its private mount namespace, and so its filesystems,
+  until it is reaped; a tracer hears of an exit before the root and working
+  directory go (Linux: after).
+- [ ] A context past FSCONFIG_CMD_CREATE doesn't count as a user of its
+  filesystem before fsmount.
