@@ -911,7 +911,18 @@ fn seen_ids(s: &Stat) -> (u32, u32) {
     (ns.munge(s.uid, false), ns.munge(s.gid, true))
 }
 
-pub fn stat_bytes(s: &Stat) -> [u8; 144] {
+/// What the stat system calls show of `n`, and st_blksize: proc and devpts
+/// keep the default superblock's 1024.
+fn getattr(n: &Arc<dyn Node>) -> (Stat, u32) {
+    let mut s = n.stat();
+    if let Some(z) = n.shown_size() {
+        s.size = z;
+    }
+    let small = s.dev == crate::fs::procfs::PROC_DEV || crate::pty::is_devpts(&s);
+    (s, if small { 1024 } else { 4096 })
+}
+
+fn stat_bytes(s: &Stat, blksize: u32) -> [u8; 144] {
     let (uid, gid) = seen_ids(s);
     let mut b = [0u8; 144];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -922,7 +933,7 @@ pub fn stat_bytes(s: &Stat) -> [u8; 144] {
     put(32, gid as u64);
     put(40, s.rdev);
     put(48, s.size);
-    put(56, 4096);
+    put(56, blksize as u64);
     put(64, s.blocks);
     put(72, s.atime.sec as u64);
     put(80, s.atime.nsec as u64);
@@ -935,9 +946,9 @@ pub fn stat_bytes(s: &Stat) -> [u8; 144] {
 
 pub fn sys_fstat(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
-    let mut s = f.node.stat();
+    let (mut s, bs) = getattr(&f.node);
     s.dev = f.mnt().seen_dev(s.dev);
-    uaccess::write_bytes(buf, &stat_bytes(&s))?;
+    uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
     Ok(0)
 }
 
@@ -953,9 +964,9 @@ fn stat_flags(flags: u32) -> KResult<()> {
 pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
     stat_flags(flags)?;
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
-    let mut s = n.stat();
+    let (mut s, bs) = getattr(&n);
     s.dev = via.seen_dev(s.dev);
-    uaccess::write_bytes(buf, &stat_bytes(&s))?;
+    uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
     Ok(0)
 }
 
@@ -981,7 +992,7 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
         Via::Cwd => current().fs().lock().cwd.path(),
     };
     let m = crate::fs::path::file_mount(&path, &n);
-    let mut s = n.stat();
+    let (mut s, bs) = getattr(&n);
     s.dev = via.seen_dev(s.dev);
     let mut b = [0u8; 256];
     let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -1004,7 +1015,7 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
         STATX_MNT_ID
     };
     p32(&mut b, 0, got);
-    p32(&mut b, 4, 4096);
+    p32(&mut b, 4, bs);
     // The attributes from COMPRESSED to VERITY have the flags' values.
     let shown = n.inode_flags() as u64 & fs_attrs;
     p64(

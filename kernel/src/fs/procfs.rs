@@ -573,6 +573,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: true,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -774,6 +775,8 @@ struct Dir {
     /// The process itself may always enter it (fd, map_files; Linux
     /// proc_fd_permission), even when not dumpable.
     self_access: bool,
+    /// stat(2) shows the number of entries as its size (/proc/PID/fd).
+    sized: bool,
     /// The directory it was looked up in (`lookup` fills it in), so that ".."
     /// stays in the same mount, with its options.
     parent: Option<Arc<dyn Node>>,
@@ -807,6 +810,9 @@ impl Dir {
 impl Node for Dir {
     fn own_access(&self) -> bool {
         self.self_access && self.owner == Some(task::current().process.pid)
+    }
+    fn shown_size(&self) -> Option<u64> {
+        self.sized.then(|| (self.list)().len() as u64)
     }
     fn stat(&self) -> Stat {
         let subdirs = if self.count_subdirs {
@@ -934,6 +940,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: true,
+        sized: true,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -976,6 +983,7 @@ fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -2423,6 +2431,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
 
             count_subdirs: false,
             self_access: false,
+            sized: false,
             parent: None,
             root: None,
             list: Arc::new(move || {
@@ -2474,6 +2483,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -2741,6 +2751,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -3036,6 +3047,7 @@ fn small_dir(
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -4229,6 +4241,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -4272,6 +4285,7 @@ fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
         owner: Some(pid),
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -5318,6 +5332,7 @@ fn ddebug_dir(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| alloc::vec![("control".into(), Kind::File)]),
@@ -5429,6 +5444,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             owner: None,
             count_subdirs: true,
             self_access: false,
+            sized: false,
             parent: None,
             root: None,
             list: Arc::new(move || {
@@ -5463,6 +5479,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             owner: None,
             count_subdirs: true,
             self_access: false,
+            sized: false,
             parent: None,
             root: None,
             list: Arc::new(move || {
@@ -5492,6 +5509,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| alloc::vec![("pci".into(), Kind::Dir), ("input".into(), Kind::Dir)]),
@@ -5505,6 +5523,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
                 owner: None,
                 count_subdirs: true,
                 self_access: false,
+                sized: false,
                 parent: None,
                 root: None,
                 list: Arc::new(|| {
@@ -5641,6 +5660,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| {
@@ -5659,6 +5679,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
                 owner: None,
                 count_subdirs: true,
                 self_access: false,
+                sized: false,
                 parent: None,
                 root: None,
                 list: Arc::new(|| {
@@ -5863,6 +5884,7 @@ fn empty_dir(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(Vec::new),
@@ -5880,6 +5902,7 @@ fn irq_dir(irq: usize) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || {
@@ -5914,6 +5937,7 @@ fn irq_root(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| {
@@ -6304,6 +6328,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| {
@@ -6334,6 +6359,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
                     owner: None,
                     count_subdirs: false,
                     self_access: false,
+                    sized: false,
                     parent: None,
                     root: None,
                     list: Arc::new(Vec::new),
@@ -6418,6 +6444,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
+        sized: false,
         parent: None,
         list: Arc::new(move || {
             let o = lo();
@@ -6494,6 +6521,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
 
                     count_subdirs: false,
                     self_access: false,
+                    sized: false,
                     parent: None,
                     root: None,
                     list: Arc::new(|| {
@@ -6592,6 +6620,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     owner: None,
                     count_subdirs: false,
                     self_access: false,
+                    sized: false,
                     parent: None,
                     root: None,
                     list: Arc::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
@@ -7753,6 +7782,7 @@ fn generic_dir(path: String, ino: u64) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: false,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || generic_children(&path)),
@@ -7769,6 +7799,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| {
@@ -7796,6 +7827,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 owner: None,
                 count_subdirs: false,
                 self_access: false,
+                sized: false,
                 parent: None,
                 root: None,
                 list: Arc::new(|| {
@@ -7821,6 +7853,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
                 count_subdirs: false,
                 self_access: false,
+                sized: false,
                 parent: None,
                 root: None,
                 list: Arc::new(|| {
@@ -7849,6 +7882,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
                             count_subdirs: false,
                             self_access: false,
+                            sized: false,
                             parent: None,
                             root: None,
                             list: Arc::new(Vec::new),
@@ -7865,6 +7899,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
                             count_subdirs: false,
                             self_access: false,
+                            sized: false,
                             parent: None,
                             root: None,
                             list: Arc::new(|| {
@@ -7928,6 +7963,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
                 count_subdirs: false,
                 self_access: false,
+                sized: false,
                 parent: None,
                 root: None,
                 list: Arc::new(|| {
@@ -8132,6 +8168,7 @@ fn sys_dir() -> Arc<dyn Node> {
 
                                 count_subdirs: false,
                                 self_access: false,
+                                sized: false,
                                 parent: None,
                                 root: None,
                                 list: Arc::new(|| {
@@ -8224,6 +8261,7 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(|| {

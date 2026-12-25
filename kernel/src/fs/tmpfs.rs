@@ -669,7 +669,9 @@ impl Node for TmpNode {
                 (*size, pages.iter().filter(|&&p| p != 0).count() as u64 * 8)
             }
             Data::Symlink(s) => (s.len() as u64, 0),
-            Data::Dir { entries, .. } => ((entries.len() as u64 + 2) * 32, 0),
+            // Only tmpfs counts entries (BOGO_DIRENT_SIZE).
+            Data::Dir { .. } if self.sealed() || ramfs_mode(self.dev).is_some() => (0, 0),
+            Data::Dir { entries, .. } => ((entries.len() as u64 + 2) * 20, 0),
             Data::Special => (0, 0),
         };
         Stat {

@@ -299,7 +299,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         return Ok(0);
     }
     let opts = data_opts(&ty, data)?;
-    let (root, dev, ro) = new_fs(&ty, &spath, ro, init, &opts)?;
+    let (root, dev, ro, _hold) = new_fs(&ty, &spath, ro, init, &opts)?;
     let source = if spath.is_empty() { ty.clone() } else { spath };
     let info = MountInfo {
         root: "/".into(),
@@ -320,15 +320,16 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
 }
 
 /// A new instance of filesystem `ty` from `spath` (a block device for
-/// ext*): its root, number (MountInfo.dev) and whether it is read-only. `init`: the caller
-/// is admin in the initial user namespace.
+/// ext*): its root, number (MountInfo.dev), whether it is read-only, and a
+/// record that keeps it alive until it is mounted. `init`: the caller is
+/// admin in the initial user namespace.
 pub(super) fn new_fs(
     ty: &str,
     spath: &str,
     ro: bool,
     init: bool,
     opts: &FsOpts,
-) -> KResult<(Arc<dyn Node>, u64, bool)> {
+) -> KResult<(Arc<dyn Node>, u64, bool, Arc<path::MntFlags>)> {
     // A user namespace may mount only filesystems without a backing device
     // or global state (FS_USERNS_MOUNT); proc needs the PID namespace's
     // owner, which is always the initial user namespace here.
@@ -426,10 +427,13 @@ pub(super) fn new_fs(
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
     // A new filesystem starts as asked; one mounted already stays as it is.
-    if ty.starts_with("ext") || !path::sb_live(dev) {
+    // Before its state is set: the last record of the disk's previous
+    // filesystem may yet drop, and take the state with it.
+    let (hold, first) = path::MntFlags::hold(dev);
+    if ty.starts_with("ext") || first {
         path::set_sb_ro(dev, ro);
     }
-    Ok((root, dev, ro))
+    Ok((root, dev, ro, hold))
 }
 
 pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
@@ -506,19 +510,26 @@ pub fn sys_fsync(fd: i32) -> KResult<u64> {
 }
 
 pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
-    if node.stat().dev == crate::fs::procfs::PROC_DEV {
-        // Pseudo filesystems report no blocks or inodes.
-        return StatFs {
-            magic: 0x9fa0, // PROC_SUPER_MAGIC
-            bsize: 4096,
-            blocks: 0,
-            bfree: 0,
-            bavail: 0,
-            files: 0,
-            ffree: 0,
-            namelen: 255,
-            flags: 0,
-        };
+    // Pseudo filesystems report no blocks or inodes (simple_statfs).
+    let simple = |magic| StatFs {
+        magic,
+        bsize: 4096,
+        namelen: 255,
+        ..Default::default()
+    };
+    let st = node.stat();
+    let magic = match st.dev {
+        crate::fs::procfs::PROC_DEV => 0x9fa0, // PROC_SUPER_MAGIC
+        crate::ns::NSFS_DEV => 0x6e73_6673,    // NSFS_MAGIC
+        8 => 0x534f_434b,                      // SOCKFS_MAGIC
+        9 => 0x5049_5045,                      // PIPEFS_MAGIC
+        10 if node.as_any().is::<crate::pidfd::PidFd>() => 0x5049_4446, // PID_FS_MAGIC
+        10 => 0x0904_1934,                     // ANON_INODE_FS_MAGIC
+        _ if crate::pty::is_devpts(&st) => 0x1cd1, // DEVPTS_SUPER_MAGIC
+        _ => 0,
+    };
+    if magic != 0 {
+        return simple(magic);
     }
     node.statfs().unwrap_or_else(|| {
         let (free, total) = crate::mm::frame::stats();
@@ -538,7 +549,16 @@ pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
 
 /// `mnt`: the mount the caller got to `node` by.
 fn put_statfs(node: &Arc<dyn Node>, mnt: &path::MntFlags, buf: u64) -> KResult<u64> {
-    let s = statfs_of(node);
+    let mut s = statfs_of(node);
+    if mnt.get() & path::ATTR_INTERNAL != 0 && s.magic == 0x0102_1994 {
+        // The kernel's own tmpfs mount (memfds) has no limits to show.
+        s = StatFs {
+            magic: s.magic,
+            bsize: s.bsize,
+            namelen: s.namelen,
+            ..Default::default()
+        };
+    }
     let mut b = [0u8; 120];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
     put(0, s.magic);
