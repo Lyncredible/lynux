@@ -16,7 +16,7 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 
 # Tests that need the machine to themselves: they measure time or CPU use, or
 # take gigabytes. The others run in parallel.
-ALONE = {"highmem", "proctools"}
+ALONE = {"highmem", "proctools", "acct", "vt"}
 
 # --changed: a kernel path (prefix) -> the tests (name patterns) it runs. Any
 # other kernel change runs everything.
@@ -408,7 +408,10 @@ def main(argv=None):
 
     def timed(name):
         start = time.time()
-        return name, start, run_one(name, TESTS[name], a.v)
+        t = TESTS[name]
+        if a.j > 1 and name not in ALONE:
+            t = dict(t, timeout=3 * t["timeout"])  # sharing the CPUs
+        return name, start, run_one(name, t, a.v)
 
     with concurrent.futures.ThreadPoolExecutor(max(1, a.j)) as ex:
         for f in concurrent.futures.as_completed([ex.submit(timed, n) for n in par]):
