@@ -751,6 +751,25 @@ pub fn is_up() -> bool {
 }
 
 impl Stack {
+    /// A listener is gone: reset the connections nobody accepted.
+    pub(crate) fn drop_listener(&mut self, ino: u64) {
+        use smoltcp::socket::tcp;
+        for h in self
+            .listen_q
+            .remove(&ino)
+            .into_iter()
+            .flat_map(|q| q.handles)
+        {
+            let t = self.sockets.get_mut::<tcp::Socket>(h);
+            if matches!(t.state(), tcp::State::Listen | tcp::State::Closed) {
+                self.sockets.remove(h);
+            } else {
+                t.abort();
+                self.orphan(h, Vec::new()); // until the RST is out
+            }
+        }
+    }
+
     /// Keep listeners' Listen-state sockets in line with their backlog:
     /// up to SPARE of them, but never more than the free accept-queue room,
     /// so a full queue admits no new connection (queued ones are kept).
