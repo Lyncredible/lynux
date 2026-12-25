@@ -21,7 +21,7 @@ impl InterfaceInner {
             return None;
         }
         // Lynux: nor is there TCP with a group (tcp_v4_rcv: PACKET_HOST).
-        if !src_addr.is_unicast() || !dst_addr.is_unicast() || self.is_broadcast(&dst_addr) {
+        if !src_addr.is_unicast() || !dst_addr.is_unicast() || self.is_broadcast(&dst_addr) && !self.has_ip_addr(dst_addr) {
             return None;
         }
 

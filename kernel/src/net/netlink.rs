@@ -6,7 +6,7 @@ use super::nlcheck::{self, Fail, Filter, says};
 use super::rtnotify::Cause;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{int_opt, wait};
-use super::{IFF_LOOPBACK, IFF_UP, Link, NetNs};
+use super::{IFF_LOOPBACK, Link, NetNs};
 use super::{fib, fib6};
 use crate::errno::*;
 use crate::fs::*;
@@ -59,6 +59,8 @@ const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
 const IFLA_STATS64: u16 = 23;
 const IFLA_GROUP: u16 = 27;
+const IFLA_PROMISCUITY: u16 = 30;
+const IFLA_ALLMULTI: u16 = 61;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -725,12 +727,7 @@ fn route(
             let (flags, change) = (u32_at(b, 8), u32_at(b, 12));
             if flags != 0 || change != 0 {
                 let mask = if change == 0 { u32::MAX } else { change };
-                if mask & IFF_UP as u32 != 0 {
-                    let up = flags & IFF_UP as u32 != 0;
-                    if up != l.up {
-                        ns.set_up(l.index, up);
-                    }
-                }
+                ns.set_flags(l.index, flags as u16, mask as u16);
             }
         }
         RTM_DELLINK => {
@@ -1239,6 +1236,8 @@ pub(super) fn link_body(ns: &NetNs, l: &Link, change: u32) -> Vec<u8> {
     attr(&mut b, IFLA_LINKMODE, &[0]);
     attr(&mut b, IFLA_MTU, &l.mtu.to_le_bytes());
     attr(&mut b, IFLA_GROUP, &0u32.to_le_bytes());
+    attr(&mut b, IFLA_PROMISCUITY, &l.promisc.to_le_bytes());
+    attr(&mut b, IFLA_ALLMULTI, &l.allmulti.to_le_bytes());
     let q: &[u8] = match (l.up, lo) {
         (false, _) => b"noop\0",
         (true, true) => b"noqueue\0",

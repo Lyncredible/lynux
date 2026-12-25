@@ -163,9 +163,7 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
                 }
                 return Ok(0);
             }
-            if (f & super::IFF_UP != 0) != l.up {
-                ns.set_up(l.index, f & super::IFF_UP != 0);
-            }
+            ns.set_flags(l.index, f, !0);
             return Ok(0);
         }
         SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFDSTADDR => {

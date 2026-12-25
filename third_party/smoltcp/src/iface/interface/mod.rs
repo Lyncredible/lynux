@@ -137,6 +137,8 @@ pub struct InterfaceInner {
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
     listeners: alloc::vec::Vec<Listener>,
+    /// Lynux: see `Interface::set_noarp`.
+    noarp: Option<HardwareAddress>,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -240,6 +242,15 @@ impl Interface {
         core::mem::take(&mut self.inner.icmp_errors)
     }
 
+    /// Lynux: neighbors aren't asked for (IFF_NOARP): frames for all of them
+    /// go to `to`.
+    pub fn set_noarp(&mut self, to: Option<HardwareAddress>) {
+        if self.inner.noarp != to {
+            self.inner.noarp = to;
+            self.inner.flush_neighbor_cache();
+        }
+    }
+
     /// Lynux: where connections are listened for. A SYN goes to the best of
     /// these; if that has no socket for it, it is dropped, not refused: the
     /// queue is full.
@@ -325,6 +336,7 @@ impl Interface {
                 reply_meta_id: 0,
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
+                noarp: None,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
@@ -1133,7 +1145,7 @@ impl InterfaceInner {
         }
         match self.route(addr, self.now) {
             // Lynux: these need no neighbor.
-            Some(via) if via.is_broadcast() || via.is_multicast() => true,
+            Some(via) if self.noarp.is_some() || via.is_broadcast() || via.is_multicast() => true,
             Some(_routed_addr) => match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
@@ -1231,6 +1243,11 @@ impl InterfaceInner {
         // Lynux: a route may have a group or broadcast address as its router.
         if dst_addr.is_broadcast() || dst_addr.is_multicast() {
             return self.lookup_hardware_addr(tx_token, &dst_addr, fragmenter);
+        }
+
+        // Lynux: IFF_NOARP.
+        if let Some(to) = self.noarp {
+            return Ok((to, tx_token));
         }
 
         match self.neighbor_cache.lookup(&dst_addr, self.now) {

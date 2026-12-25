@@ -55,6 +55,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`: a reset for any segment without ACK acknowledges it.
 - `src/iface/interface/{mod,tcp}.rs`: a route's router may be a group or
   broadcast address; TCP to or from those is dropped.
+- `src/iface/interface/{mod,ipv4}.rs`: `set_noarp` (IFF_NOARP).
 
 Check against the release:
 

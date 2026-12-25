@@ -5,7 +5,7 @@
 
 use super::addr::{self, Addr, NODAD};
 use super::rtnotify::{self, Cause};
-use super::{IFF_LOOPBACK, Link, NetNs};
+use super::{IFF_LOOPBACK, IFF_NOARP, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
 use core::net::Ipv6Addr;
@@ -116,8 +116,9 @@ impl NetNs {
 
     /// The first step of the check for an address of `l`, which is up.
     pub(super) fn first(&self, l: &Link) -> Dad {
-        let on =
-            self.conf6("all", "accept_dad", 0) >= 1 || self.conf6(l.name, "accept_dad", 1) >= 1;
+        let on = l.flags & IFF_NOARP == 0
+            && (self.conf6("all", "accept_dad", 0) >= 1
+                || self.conf6(l.name, "accept_dad", 1) >= 1);
         if !on {
             return Dad::Ask {
                 at: 0,
@@ -144,7 +145,7 @@ impl NetNs {
         if !l.ipv6 {
             return Err(EACCES);
         }
-        if l.flags & IFF_LOOPBACK == 0 && a.given & NODAD == 0 {
+        if l.flags & (IFF_LOOPBACK | IFF_NOARP) == 0 && a.given & NODAD == 0 {
             a.dad = if l.up { self.first(l) } else { Dad::Wait };
         }
         self.put_addr(l, a, by)?;

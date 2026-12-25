@@ -553,6 +553,9 @@ impl phy::TxToken for TxToken<'_> {
             }
             return r;
         }
+        if frame.starts_with(&OWN) {
+            frame[..6].copy_from_slice(&t.mac);
+        }
         clamp_mss(&mut frame);
         let frames = if frame.len() > ETH + WIRE_MTU {
             fragment(&frame, WIRE_MTU)
@@ -568,6 +571,10 @@ impl phy::TxToken for TxToken<'_> {
         r
     }
 }
+
+/// Stands for the NIC's own address in frames for the wire (IFF_NOARP): those
+/// with the real one go to lo. No neighbour has it, being a group's.
+pub const OWN: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xfe];
 
 const ETH: usize = 14;
 const LO_MTU: usize = 65536;
