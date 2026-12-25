@@ -143,7 +143,7 @@ fn release_mm(t: &Task) {
 }
 
 /// Drop the thread's root and working directory before the parent can see
-/// it exit, as Linux exit_fs: a zombie keeps no filesystem alive. Called
+/// it exit, as Linux exit_fs, so they keep no filesystem alive. Called
 /// once the thread is off its process's list, so no mount change sees the
 /// stand-in.
 fn release_fs(t: &Task) {
