@@ -20,4 +20,3 @@
 - [ ] A copy with MS_REC or AT_RECURSIVE has no submounts yet; read-only
   checks (EROFS) still go by the path under the caller's root.
 - [ ] Terminals update their inode's times (at most every 8 seconds).
-- [ ] tmpfs's noatime inode flag (kept by task 115) does not prevent it yet.

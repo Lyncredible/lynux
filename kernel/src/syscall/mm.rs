@@ -111,6 +111,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             if let Some(m) = f.node.as_any().downcast_ref::<crate::bpf::map::MapNode>() {
                 m.mmap_prep(ty == MAP_SHARED, prot & PROT_WRITE != 0)?;
             }
+            if ty == MAP_SHARED && f.writable() && crate::fs::attr::append_only(&*f.node) {
+                return Err(EACCES);
+            }
             if k == Kind::File && f.mnt().get() & crate::fs::path::ATTR_NOEXEC != 0 {
                 if prot & PROT_EXEC != 0 {
                     return Err(EPERM);

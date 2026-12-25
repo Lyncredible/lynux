@@ -80,6 +80,9 @@ fn trusted_visible() -> bool {
 /// namespace of attributes is limited to ordinary files and directories.
 fn check_access(node: &dyn Node, name: &str, mask: u32) -> KResult<()> {
     let writing = mask == perm::MAY_WRITE;
+    if writing {
+        crate::fs::attr::deny_change(node)?;
+    }
     if name.starts_with("trusted.") && !trusted_visible() {
         return Err(if writing { EPERM } else { ENODATA });
     }

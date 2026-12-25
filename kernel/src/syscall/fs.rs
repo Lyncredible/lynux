@@ -72,7 +72,7 @@ pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, 
 }
 
 /// EROFS if resolved path `p` is on a read-only mount.
-fn deny_ro(p: &str) -> KResult<()> {
+pub(super) fn deny_ro(p: &str) -> KResult<()> {
     if p.is_empty() {
         return Ok(()); // anonymous (memfd, pipes): in no mount
     }
@@ -270,6 +270,10 @@ fn open_node_r(
             mask |= MAY_WRITE;
         }
         perm::check(&*r.node, mask)?;
+        // may_open: an append-only file is written with O_APPEND only.
+        if flags & O_TRUNC != 0 || flags & O_ACCMODE != O_RDONLY && flags & O_APPEND == 0 {
+            attr::deny_append(&*r.node)?;
+        }
         if mask & MAY_WRITE != 0 && matches!(kind, Kind::File | Kind::Dir) {
             deny_ro(&r.path)?;
         }
@@ -646,8 +650,50 @@ pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     modified(&f, r)
 }
 
+/// Write at `off` (None: the file position, which moves), or at the end:
+/// by O_APPEND, even at an explicit offset, unless RWF_NOAPPEND, or by
+/// RWF_APPEND. `vec`: `addr`/`len` are an iovec array.
+fn write_flags(
+    f: &Arc<File>,
+    vec: bool,
+    addr: u64,
+    len: u64,
+    off: Option<i64>,
+    flags: u32,
+) -> KResult<u64> {
+    let put = |at: Option<i64>| {
+        if vec {
+            writev(f, addr, len, at)
+        } else {
+            do_write(f, addr, len, at)
+        }
+    };
+    let o_append = f.flags() & O_APPEND != 0;
+    if o_append && flags & RWF_NOAPPEND != 0 {
+        attr::deny_append(&*f.node)?;
+    }
+    if f.node.is_stream() && !f.node.pread_ok() {
+        return put(None);
+    }
+    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
+    match off {
+        None if append != o_append => {
+            // At the end, or at the position despite O_APPEND; then move
+            // the position past the data.
+            let mut pos = f.pos.lock();
+            let at = if append { f.node.stat().size } else { *pos };
+            let n = put(Some(at as i64))?;
+            *pos = at + n;
+            Ok(n)
+        }
+        Some(_) if append => put(Some(f.node.stat().size as i64)),
+        o => put(o),
+    }
+}
+
 /// io_uring reads and writes on an open file: at `off`, else (and for
-/// streams) at the file position. `vec`: `addr`/`len` are an iovec array.
+/// streams) at the file position, with RWF_* flags. `vec`: `addr`/`len`
+/// are an iovec array.
 pub fn file_rw(
     f: &Arc<File>,
     write: bool,
@@ -655,6 +701,7 @@ pub fn file_rw(
     addr: u64,
     len: u64,
     off: Option<i64>,
+    flags: u32,
 ) -> KResult<u64> {
     let off = if f.node.is_stream() && !f.node.pread_ok() {
         None
@@ -667,11 +714,7 @@ pub fn file_rw(
         return Err(EINVAL);
     }
     if write {
-        let r = if vec {
-            writev(f, addr, len, off)
-        } else {
-            do_write(f, addr, len, off)
-        };
+        let r = write_flags(f, vec, addr, len, off, flags);
         rw_acct(true, &r);
         modified(f, r)
     } else {
@@ -953,7 +996,13 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     };
     p32(&mut b, 0, got);
     p32(&mut b, 4, 4096);
-    p64(&mut b, 8, if m.root { STATX_ATTR_MOUNT_ROOT } else { 0 });
+    // IMMUTABLE, APPEND and NODUMP have the inode flags' values.
+    let shown = n.inode_flags() as u64 & fs_attrs & 0x70;
+    p64(
+        &mut b,
+        8,
+        shown | if m.root { STATX_ATTR_MOUNT_ROOT } else { 0 },
+    );
     p64(&mut b, 56, STATX_ATTR_GENERIC | fs_attrs);
     p64(
         &mut b,
@@ -1367,6 +1416,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
     };
     crate::landlock::check_reparent(src_dir, &dpath, target.kind(), false, None)?;
     perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
+    attr::deny_change(&*target)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);
     crate::inotify::dir_event(&*dir, &name, Some(&*target), crate::inotify::IN_CREATE, 0);
@@ -1439,6 +1489,7 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<u64> {
 /// chmod: owner or privileged; an unprivileged caller outside the file's
 /// group can't set setgid on a non-directory (silently dropped, as Linux).
 fn chmod_mode(n: &dyn Node, mode: u32) -> KResult<u32> {
+    attr::deny_change(n)?;
     perm::owner(n)?;
     let s = n.stat();
     if n.kind() != Kind::Dir && !perm::may_keep_sgid(&s) {
@@ -1459,6 +1510,9 @@ fn chown(n: &dyn Node, uid: u32, gid: u32) -> KResult<()> {
         }
     };
     let (u, g) = (id(uid, false)?, id(gid, true)?);
+    if u.is_some() || g.is_some() {
+        attr::deny_change(n)?;
+    }
     let s = n.stat();
     perm::may_chown(&s, u, g)?;
     n.set_owner(u, g)?;
@@ -1518,6 +1572,7 @@ pub fn sys_truncate(p: u64, len: i64) -> KResult<u64> {
         deny_ro(&r.path)?;
     }
     perm::check(&*r.node, MAY_WRITE)?;
+    attr::deny_append(&*r.node)?;
     crate::landlock::check_path(&r.path, Some(&r.node), crate::landlock::FS_TRUNCATE)?;
     crate::fs::locks::break_lease(&r.node, O_WRONLY)?;
     perm::kill_priv(&*r.node);
@@ -1546,6 +1601,7 @@ pub fn ftruncate_file(f: &Arc<File>, len: i64) -> KResult<u64> {
     if !f.writable() {
         return Err(EINVAL);
     }
+    attr::deny_append(&*f.node)?;
     if f.landlock_denied
         .load(core::sync::atomic::Ordering::Relaxed)
         & crate::landlock::FS_TRUNCATE
@@ -1590,6 +1646,13 @@ pub fn fallocate_file(f: &File, mode: i32, off: i64, len: i64) -> KResult<u64> {
     if !f.writable() {
         return Err(EBADF);
     }
+    // Growing the file is an append.
+    if mode & MODES != 0 {
+        attr::deny_append(&*f.node)?;
+    }
+    if attr::immutable(&*f.node) {
+        return Err(EPERM);
+    }
     match f.node.kind() {
         Kind::Fifo => return Err(ESPIPE),
         Kind::Dir => return Err(EISDIR),
@@ -1606,7 +1669,13 @@ pub fn fallocate_file(f: &File, mode: i32, off: i64, len: i64) -> KResult<u64> {
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
-fn may_set_times(n: &dyn Node, explicit: bool) -> KResult<()> {
+/// `given`: times were passed at all, even as now or omitted (ATTR_TIMES_SET).
+fn may_set_times(n: &dyn Node, given: bool, explicit: bool) -> KResult<()> {
+    if given {
+        attr::deny_change(n)?;
+    } else if attr::immutable(n) {
+        return Err(EPERM);
+    }
     match perm::owner(n) {
         Ok(()) => Ok(()),
         Err(e) if explicit => Err(e),
@@ -1643,7 +1712,7 @@ fn do_utimes(dirfd: i32, p: u64, times: Option<[(i64, i64); 2]>, flags: u32) -> 
     let now = Timespec::now();
     let (a, m) = match times {
         None => {
-            may_set_times(&*n, false)?;
+            may_set_times(&*n, false, false)?;
             (Some(now), Some(now))
         }
         Some([(asec, ans), (msec, mns)]) => {
@@ -1653,7 +1722,7 @@ fn do_utimes(dirfd: i32, p: u64, times: Option<[(i64, i64); 2]>, flags: u32) -> 
                 _ => Some(Timespec { sec, nsec }),
             };
             let explicit = |ns: i64| ns != UTIME_NOW && ns != UTIME_OMIT;
-            may_set_times(&*n, explicit(ans) || explicit(mns))?;
+            may_set_times(&*n, true, explicit(ans) || explicit(mns))?;
             (conv(asec, ans), conv(msec, mns))
         }
     };
@@ -1693,19 +1762,13 @@ pub fn sys_utimes(dirfd: i32, p: u64, times: u64) -> KResult<u64> {
 }
 
 pub fn sys_utime(p: u64, times: u64) -> KResult<u64> {
-    let n = lookup_flags(AT_FDCWD, p, 0)?;
-    may_set_times(&*n, times != 0)?;
-    if times == 0 {
-        n.set_times(Some(Timespec::now()), Some(Timespec::now()))?;
+    let t = if times == 0 {
+        None
     } else {
-        let a: i64 = uaccess::read(times)?;
-        let m: i64 = uaccess::read(times + 8)?;
-        n.set_times(
-            Some(Timespec { sec: a, nsec: 0 }),
-            Some(Timespec { sec: m, nsec: 0 }),
-        )?;
-    }
-    Ok(0)
+        let [a, m]: [i64; 2] = uaccess::read(times)?;
+        Some([(a, 0), (m, 0)])
+    };
+    do_utimes(AT_FDCWD, p, t, 0)
 }
 
 // ---- descriptors ----
@@ -2457,6 +2520,9 @@ fn setfl(f: &Arc<File>, fd: i32, arg: u32) -> KResult<u64> {
     const MASK: u32 = O_APPEND | O_NONBLOCK | O_ASYNC | O_DIRECT | O_NOATIME;
     let old = f.flags();
     let mut arg = arg & MASK;
+    if (arg ^ old) & O_APPEND != 0 {
+        attr::deny_append(&*f.node)?;
+    }
     if arg & O_NOATIME != 0 && old & O_NOATIME == 0 {
         perm::owner(&*f.node)?;
     }
@@ -2604,6 +2670,9 @@ pub fn sys_copy_file_range(
     let b = dst.node.stat();
     if a.dev != b.dev {
         return Err(EXDEV);
+    }
+    if attr::immutable(&*dst.node) {
+        return Err(EPERM);
     }
     if x.checked_add(count).is_none() || y.checked_add(count).is_none() {
         return Err(EOVERFLOW);
@@ -3055,6 +3124,8 @@ pub fn rwf_check(flags: u32) -> KResult<()> {
     let all = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
     if flags & !all != 0 {
         Err(EOPNOTSUPP)
+    } else if flags & RWF_APPEND != 0 && flags & RWF_NOAPPEND != 0 {
+        Err(EINVAL)
     } else {
         Ok(())
     }
@@ -3082,12 +3153,16 @@ pub fn sys_file_getattr(
     } else {
         uaccess::read_cstr(filename, 4096)?
     };
-    let _node = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
+    let node = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
         file(dfd)?.node.clone()
     } else {
         lookup_at(dfd, &name, at_flags & AT_SYMLINK_NOFOLLOW == 0)?.node
     };
-    let out = alloc::vec![0u8; usize];
+    if !node.has_fileattr() {
+        return Err(EOPNOTSUPP);
+    }
+    let mut out = alloc::vec![0u8; usize];
+    out[..4].copy_from_slice(&attr::xflags(&*node).to_le_bytes());
     uaccess::write_bytes(ufattr, &out)?;
     Ok(0)
 }
@@ -3113,16 +3188,35 @@ pub fn sys_file_setattr(
     if raw[24..].iter().any(|&b| b != 0) {
         return Err(E2BIG);
     }
+    if !attr::xflags_known(u64::from_le_bytes(raw[..8].try_into().unwrap())) {
+        return Err(EINVAL);
+    }
     let name = if filename == 0 {
         String::new()
     } else {
         uaccess::read_cstr(filename, 4096)?
     };
-    let _node = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
-        file(dfd)?.node.clone()
+    let (node, path) = if name.is_empty() && at_flags & AT_EMPTY_PATH != 0 {
+        let f = file(dfd)?;
+        (f.node.clone(), f.cur_path())
     } else {
-        lookup_at(dfd, &name, at_flags & AT_SYMLINK_NOFOLLOW == 0)?.node
+        let r = lookup_at(dfd, &name, at_flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        (r.node, r.path)
     };
+    deny_ro(&path)?;
+    if !node.has_fileattr() {
+        return Err(EOPNOTSUPP);
+    }
+    // struct file_attr: xflags (64 bits), extsize, nextents, projid,
+    // cowextsize.
+    let w = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let a = attr::Xattr {
+        xflags: w(0),
+        extsize: w(8),
+        projid: w(16),
+        cowextsize: w(20),
+    };
+    attr::set_xattr(&*node, &a)?;
     Ok(0)
 }
 
@@ -3180,25 +3274,7 @@ pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResul
     }
     iovecs(iov, cnt)?;
     rwf_check(flags)?;
-    // Append unless RWF_NOAPPEND: by O_APPEND (even at an explicit offset,
-    // as Linux pwrite), or by RWF_APPEND.
-    let o_append = f.flags() & O_APPEND != 0;
-    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
-    let r = match off {
-        _ if stream => writev(&f, iov, cnt, None),
-        -1 if append != o_append => {
-            // At the end, or at the position despite O_APPEND; then move
-            // the position past the data.
-            let mut pos = f.pos.lock();
-            let at = if append { f.node.stat().size } else { *pos };
-            let n = writev(&f, iov, cnt, Some(at as i64))?;
-            *pos = at + n;
-            Ok(n)
-        }
-        -1 => writev(&f, iov, cnt, None),
-        _ if append => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
-        o => writev(&f, iov, cnt, Some(o)),
-    };
+    let r = write_flags(&f, true, iov, cnt, (off != -1).then_some(off), flags);
     crate::task::acct::rw_syscall(true, &r);
     modified(&f, r)
 }
