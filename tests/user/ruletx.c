@@ -147,7 +147,8 @@ static void one(int fam, int type, int how) {
             printf(" bind %s", name(errno));
     }
     flush();
-    unsigned char b[8] = {v6 ? 128 : 8};
+    // IPv6: an experimental type, as some QEMUs complain about echoes.
+    unsigned char b[8] = {v6 ? 200 : 8};
     if (type == SOCK_RAW)
         ((struct sockaddr_in *)&to)->sin_port = 0;
     if (type == SOCK_STREAM || how & CON) {
@@ -178,7 +179,7 @@ static void set(const char *p, const char *v) {
         fputs(v, f), fclose(f);
 }
 int main(void) {
-    setbuf(stdout, NULL);
+    setvbuf(stdout, NULL, _IOLBF, 1024);
     nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     set("/proc/sys/net/ipv6/conf/eth0/accept_ra", "0");
