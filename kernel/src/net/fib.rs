@@ -234,7 +234,8 @@ fn own_routes(links: &[Link]) -> Vec<Entry> {
     for l in links.iter().filter(|l| l.up && l.flags & IFF_LOOPBACK == 0) {
         for a in &l.addrs {
             let Some((ip, p)) = a.v4() else { continue };
-            if a.secondary || p == 32 && a.peer == ip {
+            let none = a.given & super::addr::NOPREFIXROUTE != 0;
+            if a.secondary || none || p == 32 && a.peer == ip {
                 continue;
             }
             let mut e = Entry::new(Ipv4Cidr::new(a.peer, p).network());
@@ -242,6 +243,7 @@ fn own_routes(links: &[Link]) -> Vec<Entry> {
             e.proto = PROTO_KERNEL;
             e.oif = l.index;
             e.src = Some(ip);
+            e.metric = a.metric;
             if !v.iter().any(|o| o.dst == e.dst && o.oif == e.oif) {
                 v.push(e);
             }

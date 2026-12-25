@@ -5,12 +5,61 @@ use super::{IFF_BROADCAST, Link, NetNs};
 use crate::errno::*;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::{IpAddress, IpCidr};
 
 pub const SCOPE_UNIVERSE: u8 = 0;
 pub const SCOPE_LINK: u8 = 253;
 pub const SCOPE_HOST: u8 = 254;
+
+pub const FOREVER: u32 = u32::MAX;
+
+/// IFA_F_*.
+pub const SECONDARY: u32 = 1;
+const DEPRECATED: u32 = 0x20;
+pub const PERMANENT: u32 = 0x80;
+pub const NOPREFIXROUTE: u32 = 0x200;
+
+/// How long an address is valid and preferred, in seconds from `since`.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Life {
+    pub valid: u32,
+    pub preferred: u32,
+    /// Milliseconds since boot.
+    pub since: u64,
+}
+
+fn now_ms() -> u64 {
+    crate::arch::time::monotonic_ns() / 1_000_000
+}
+
+impl Life {
+    pub fn new(valid: u32, preferred: u32) -> Life {
+        Life {
+            valid,
+            preferred,
+            since: now_ms(),
+        }
+    }
+
+    /// When it ends, in milliseconds since boot (u64::MAX: never).
+    fn end(&self) -> u64 {
+        match self.valid {
+            FOREVER => u64::MAX,
+            v => self.since + v as u64 * 1000,
+        }
+    }
+
+    /// The seconds left of being preferred and valid.
+    pub fn left(&self) -> (u32, u32) {
+        let gone = (now_ms().saturating_sub(self.since) / 1000) as u32;
+        let left = |t| match t {
+            FOREVER => FOREVER,
+            t => t.saturating_sub(gone),
+        };
+        (left(self.preferred), left(self.valid))
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Addr {
@@ -25,6 +74,17 @@ pub struct Addr {
     pub peer: Ipv4Addr,
     /// IPv4: an earlier address has the same subnet.
     pub secondary: bool,
+    /// IPv6: the other end.
+    pub peer6: Option<Ipv6Addr>,
+    pub life: Life,
+    /// When it was made, in milliseconds since boot.
+    pub made: u64,
+    /// The IFA_F_* flags it was given, less those that `flags` works out.
+    pub given: u32,
+    /// IFA_RT_PRIORITY: its subnet route's metric.
+    pub metric: u32,
+    /// IFA_PROTO.
+    pub proto: u8,
 }
 
 impl core::ops::Deref for Addr {
@@ -46,6 +106,7 @@ impl Addr {
             IpAddress::Ipv6(a) if a.is_unicast_link_local() => SCOPE_LINK,
             _ => SCOPE_UNIVERSE,
         };
+        let life = Life::new(FOREVER, FOREVER);
         Addr {
             cidr,
             scope,
@@ -53,6 +114,40 @@ impl Addr {
             broadcast: Ipv4Addr::UNSPECIFIED,
             peer,
             secondary: false,
+            peer6: None,
+            made: life.since,
+            life,
+            given: 0,
+            metric: 0,
+            proto: 0,
+        }
+    }
+
+    /// Its IFA_F_* flags.
+    pub fn flags(&self) -> u32 {
+        let mut f = self.given;
+        if self.secondary {
+            f |= SECONDARY;
+        }
+        if self.life.valid == FOREVER {
+            f |= PERMANENT;
+        }
+        // An IPv4 address valid for ever stays preferred.
+        if self.life.left().0 == 0 && (self.life.valid != FOREVER || self.v4().is_none()) {
+            f |= DEPRECATED;
+        }
+        f
+    }
+
+    /// Take over what NLM_F_REPLACE changes: how long it lasts, metric and
+    /// origin; for IPv6 also flags and peer.
+    pub fn update(&mut self, new: &Addr) {
+        self.life = new.life;
+        self.metric = new.metric;
+        self.proto = new.proto;
+        if self.v4().is_none() {
+            self.given = new.given;
+            self.peer6 = new.peer6;
         }
     }
 
@@ -92,10 +187,13 @@ pub fn mask(prefix: u8) -> u32 {
 }
 
 /// __inet_insert_ifa: a primary address goes behind the primaries of its
-/// scope or a narrower one, a secondary one last.
+/// scope or a narrower one, a secondary one last. IPv6 (ipv6_link_dev_addr):
+/// before those of its scope and narrower ones.
 pub fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
     let Some((a, _)) = new.v4() else {
-        list.push(new);
+        let later = |o: &Addr| o.v4().is_none() && o.scope >= new.scope;
+        let at = list.iter().position(later).unwrap_or(list.len());
+        list.insert(at, new);
         return Ok(());
     };
     if a.is_unspecified() {
@@ -125,7 +223,7 @@ pub fn insert(list: &mut Vec<Addr>, mut new: Addr) -> KResult<()> {
 }
 
 /// __inet_del_ifa: a primary address takes its secondaries along.
-pub fn remove(list: &mut Vec<Addr>, i: usize) -> Addr {
+fn remove(list: &mut Vec<Addr>, i: usize) -> Addr {
     let old = list.remove(i);
     if old.v4().is_some() && !old.secondary {
         list.retain(|o| !(o.secondary && o.same_subnet(&old)));
@@ -209,11 +307,8 @@ impl NetNs {
                 {
                     return Ok(());
                 }
-                remove(&mut l.addrs, i);
-                if l.addrs.iter().all(|a| a.v4().is_none()) {
-                    // As Linux, which deletes the old one first.
-                    self.fib.lock().lose(l.index);
-                }
+                // As Linux, which deletes the old one first.
+                self.take_addr(l, i);
             }
             // On failure the old one is gone all the same, as on Linux.
             insert(&mut l.addrs, a)
@@ -228,10 +323,48 @@ impl NetNs {
             let mut links = self.links.lock();
             let l = links.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
             let i = find(l, label).ok_or(EADDRNOTAVAIL)?;
-            remove(&mut l.addrs, i);
+            self.take_addr(l, i);
         }
         self.sync_addrs();
         Ok(())
+    }
+}
+
+impl NetNs {
+    /// Remove the addresses whose time is over (timer interrupt).
+    pub(super) fn expire_addrs(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if now_ms() < self.addrs_end.load(Relaxed) {
+            return;
+        }
+        {
+            let Some(mut links) = self.links.try_lock() else {
+                return;
+            };
+            let now = now_ms();
+            for l in links.iter_mut() {
+                while let Some(i) = l.addrs.iter().position(|a| a.life.end() <= now) {
+                    self.take_addr(l, i);
+                }
+            }
+        }
+        self.sync_addrs();
+    }
+
+    /// Remove the `i`th address of `l`, and with its last IPv4 one its
+    /// routes. `sync_addrs` is to follow.
+    pub(super) fn take_addr(&self, l: &mut Link, i: usize) {
+        let v4 = remove(&mut l.addrs, i).v4().is_some();
+        if v4 && l.addrs.iter().all(|a| a.v4().is_none()) {
+            self.fib.lock().lose(l.index);
+        }
+    }
+
+    /// When the next address ends.
+    pub(super) fn note_ends(&self, links: &[Link]) {
+        let ends = links.iter().flat_map(|l| &l.addrs).map(|a| a.life.end());
+        let first = ends.min().unwrap_or(u64::MAX);
+        (self.addrs_end).store(first, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
