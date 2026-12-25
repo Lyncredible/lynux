@@ -665,6 +665,7 @@ pub(super) fn dir(path: String) -> Arc<dyn Node> {
         count_subdirs: false,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(move || children(&path)),
         get: Arc::new(move |n| {
             let sub = if p2.is_empty() {
