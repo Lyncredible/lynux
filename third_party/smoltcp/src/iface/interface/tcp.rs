@@ -6,7 +6,7 @@ impl InterfaceInner {
     pub(crate) fn process_tcp<'frame>(
         &mut self,
         sockets: &mut SocketSet,
-        handled_by_raw_socket: bool,
+        _handled_by_raw_socket: bool,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
@@ -22,7 +22,7 @@ impl InterfaceInner {
         }
 
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
-        let tcp_repr = check!(TcpRepr::parse(
+        let mut tcp_repr = check!(TcpRepr::parse(
             &tcp_packet,
             &src_addr,
             &dst_addr,
@@ -34,6 +34,11 @@ impl InterfaceInner {
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
         {
             if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+                // Lynux: the socket's filter.
+                match tcp_socket.filtered(&ip_repr, ip_payload) {
+                    None => return None,
+                    Some(k) => tcp_repr.payload = &tcp_repr.payload[..k.min(tcp_repr.payload.len())],
+                }
                 let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
                 // Lynux: the reply goes with the socket's packet id.
                 #[cfg(feature = "packetmeta-id")]
@@ -47,11 +52,10 @@ impl InterfaceInner {
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
             || ip_repr.src_addr().is_unspecified()
-            || handled_by_raw_socket
         {
             // Never reply to a TCP RST packet with another TCP RST packet.
             // Never send a TCP RST packet with unspecified addresses.
-            // Never send a TCP RST when packet has been handled by raw socket.
+            // Lynux: a raw socket that got a copy doesn't change that, as Linux.
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.

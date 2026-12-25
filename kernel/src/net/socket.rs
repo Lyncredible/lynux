@@ -753,6 +753,16 @@ pub struct Snap {
     opts: alloc::collections::BTreeMap<(i32, i32), i32>,
     linger: (i32, i32),
     timeouts: super::timeout::Copied,
+    /// The listener's own; each connection gets a copy.
+    pub filter: Arc<super::filter::SockFilter>,
+}
+
+impl Snap {
+    /// For a connection: with a filter of its own.
+    pub fn own(mut self) -> Snap {
+        self.filter = Arc::new(self.filter.copy());
+        self
+    }
 }
 
 #[derive(Default)]
@@ -802,7 +812,7 @@ pub struct InetSocket {
     ns: Arc<NetNs>,
     /// The creator's fsuid (kernel id), shown in /proc/net.
     uid: u32,
-    filter: super::filter::SockFilter,
+    filter: Arc<super::filter::SockFilter>,
     lo: super::LoHolds,
     /// IPv4 multicast state (AF_INET sockets).
     mc: Arc<super::mcast::Mc>,
@@ -824,6 +834,7 @@ impl InetSocket {
     /// What a connection completing now copies from this listener.
     fn snap_of(&self, st: &St) -> Snap {
         Snap {
+            filter: self.filter.clone(),
             nodelay: st.nodelay,
             opts: st.opts.clone(),
             linger: st.linger,
@@ -925,10 +936,15 @@ impl InetSocket {
 
     /// A socket in the caller's network namespace.
     pub fn new(stream: bool, v6: bool) -> Arc<InetSocket> {
-        Self::new_in(super::current(), stream, v6)
+        Self::new_in(super::current(), stream, v6, Default::default())
     }
 
-    fn new_in(ns: Arc<NetNs>, stream: bool, v6: bool) -> Arc<InetSocket> {
+    fn new_in(
+        ns: Arc<NetNs>,
+        stream: bool,
+        v6: bool,
+        filter: Arc<super::filter::SockFilter>,
+    ) -> Arc<InetSocket> {
         let uid = if crate::task::has_current() {
             crate::task::cred::current_cred().0.fsuid
         } else {
@@ -944,7 +960,7 @@ impl InetSocket {
             ino: crate::fs::procfs_ino(),
             ns: ns.clone(),
             uid,
-            filter: Default::default(),
+            filter,
             lo: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
@@ -2302,6 +2318,7 @@ impl SocketOps for InetSocket {
             }
             let h = self.ns.with(|s| -> KResult<SocketHandle> {
                 let mut t = Self::new_tcp(tune);
+                t.set_filter(self.filter.for_tcp());
                 t.connect(s.iface.context(), remote, local)
                     .map_err(|e| match e {
                         tcp::ConnectError::Unaddressable => ENETUNREACH,
@@ -2374,6 +2391,7 @@ impl SocketOps for InetSocket {
                 q.max = max; // listen() again just changes the backlog
             } else {
                 let mut t = Self::new_tcp(tune);
+                t.set_filter(self.filter.for_tcp());
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
@@ -2429,18 +2447,19 @@ impl SocketOps for InetSocket {
         // belong to its accept queue and aren't inherited.
         let (port, snap) = {
             let st = self.st.lock();
-            (st.port, snap.unwrap_or_else(|| self.snap_of(&st)))
+            (st.port, snap.unwrap_or_else(|| self.snap_of(&st).own()))
         };
         let Snap {
             nodelay,
             mut opts,
             linger,
             timeouts,
+            filter,
         } = snap;
         opts.remove(&(IPPROTO_TCP, TCP_DEFER_ACCEPT));
         opts.remove(&(IPPROTO_TCP, 23));
         super::bump(&self.ns.stats.tcp_passive);
-        let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
+        let c = InetSocket::new_in(self.ns.clone(), true, self.v6, filter);
         c.timeouts.inherit(timeouts);
         // Its own hold on a 127/8 address it was reached at.
         if let Some(l) = local {
@@ -2458,7 +2477,9 @@ impl SocketOps for InetSocket {
             // Its connection was tuned as a spare: match it to these.
             let tune = Tune::for_tcp(&st, self.v6);
             self.ns.with(|s| {
-                tune.tcp(s.sockets.get_mut::<tcp::Socket>(h));
+                let t = s.sockets.get_mut::<tcp::Socket>(h);
+                tune.tcp(t);
+                t.set_filter(c.filter.for_tcp());
                 tune.note_user_timeout(&mut s.user_to, h);
             });
         }
@@ -3046,39 +3067,44 @@ fn udp_headers(
     to: Option<IpAddress>,
     len: usize,
 ) -> ([u8; 8], Vec<u8>, u16) {
+    use smoltcp::wire::{Ipv4Address, Ipv6Address};
     let mut h = [0u8; 8];
     h[0..2].copy_from_slice(&from.port.to_be_bytes());
     h[2..4].copy_from_slice(&port.to_be_bytes());
     h[4..6].copy_from_slice(&((len + 8) as u16).to_be_bytes());
+    let dst = match (from.addr, to) {
+        (IpAddress::Ipv4(_), Some(a @ IpAddress::Ipv4(_)))
+        | (IpAddress::Ipv6(_), Some(a @ IpAddress::Ipv6(_))) => a,
+        (IpAddress::Ipv4(s), _) if !s.is_loopback() => Ipv4Address::UNSPECIFIED.into(),
+        (IpAddress::Ipv6(s), _) if !s.is_loopback() => Ipv6Address::UNSPECIFIED.into(),
+        (s, _) => s,
+    };
+    let (ip, proto) = ip_header(from.addr, dst, 17, len + 8);
+    (h, ip, proto)
+}
+
+/// An IP header for `len` bytes of protocol `proto`, and its ETH_P_*.
+pub(super) fn ip_header(src: IpAddress, dst: IpAddress, proto: u8, len: usize) -> (Vec<u8>, u16) {
     let mut ip = Vec::new();
-    match from.addr {
-        IpAddress::Ipv4(src) => {
-            let dst = match to {
-                Some(IpAddress::Ipv4(a)) => a,
-                _ if src.is_loopback() => src,
-                _ => smoltcp::wire::Ipv4Address::UNSPECIFIED,
-            };
+    match (src, dst) {
+        (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) => {
             ip.extend_from_slice(&[0x45, 0]);
-            ip.extend_from_slice(&((len + 28) as u16).to_be_bytes());
-            ip.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+            ip.extend_from_slice(&((len + 20) as u16).to_be_bytes());
+            ip.extend_from_slice(&[0, 0, 0x40, 0, 64, proto, 0, 0]);
             ip.extend_from_slice(&src.octets());
             ip.extend_from_slice(&dst.octets());
             let sum = super::icmp::checksum(&[&ip]);
             ip[10..12].copy_from_slice(&sum.to_be_bytes());
-            (h, ip, 0x0800)
+            (ip, 0x0800)
         }
-        IpAddress::Ipv6(src) => {
-            let dst = match to {
-                Some(IpAddress::Ipv6(a)) => a,
-                _ if src.is_loopback() => src,
-                _ => smoltcp::wire::Ipv6Address::UNSPECIFIED,
-            };
+        (IpAddress::Ipv6(src), IpAddress::Ipv6(dst)) => {
             ip.extend_from_slice(&[0x60, 0, 0, 0]);
-            ip.extend_from_slice(&((len + 8) as u16).to_be_bytes());
-            ip.extend_from_slice(&[17, 64]);
+            ip.extend_from_slice(&(len as u16).to_be_bytes());
+            ip.extend_from_slice(&[proto, 64]);
             ip.extend_from_slice(&src.octets());
             ip.extend_from_slice(&dst.octets());
-            (h, ip, 0x86dd)
+            (ip, 0x86dd)
         }
+        _ => (ip, 0),
     }
 }

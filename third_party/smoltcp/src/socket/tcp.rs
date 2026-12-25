@@ -549,6 +549,16 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// Lynux: a segment filter (`Socket::set_filter`).
+#[derive(Clone)]
+pub struct Filter(pub alloc::sync::Arc<dyn Fn(&IpRepr, &[u8]) -> Option<usize> + Send + Sync>);
+
+impl core::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Filter")
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -571,6 +581,8 @@ pub struct Socket<'a> {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Lynux: see `set_filter`.
+    filter: Option<Filter>,
     /// Lynux: the packet id given with each segment (`set_meta_id`).
     #[cfg(feature = "packetmeta-id")]
     meta_id: u32,
@@ -698,6 +710,7 @@ impl<'a> Socket<'a> {
             hop_limit: None,
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
+            filter: None,
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
@@ -991,6 +1004,20 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "packetmeta-id")]
     pub fn set_meta_id(&mut self, id: u32) {
         self.meta_id = id
+    }
+
+    /// Lynux: ask `f` about each segment received (the IP header, and the
+    /// TCP header and payload): how much payload to keep, or None to drop
+    /// the segment.
+    pub fn set_filter(&mut self, f: Filter) {
+        self.filter = Some(f)
+    }
+
+    pub(crate) fn filtered(&self, ip: &IpRepr, segment: &[u8]) -> Option<usize> {
+        match &self.filter {
+            Some(f) => (f.0)(ip, segment),
+            None => Some(usize::MAX),
+        }
     }
 
     /// Lynux: the packet id set by `set_meta_id`.
