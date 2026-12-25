@@ -2316,6 +2316,18 @@ impl InetSocket {
         Ok(())
     }
 
+    /// The connection connect was called for before, if it still is to tell
+    /// how that went.
+    fn begun(&self, st: &St) -> KResult<Option<Conn>> {
+        match st.phase {
+            Phase::Connecting => self.conn(st).ok_or(EINVAL).map(Some),
+            Phase::Connected => Err(EISCONN),
+            Phase::Stuck => Err(EINVAL),
+            Phase::Unconnected if st.listening => Err(EISCONN),
+            Phase::Unconnected => Ok(None),
+        }
+    }
+
     /// The rest of connect, first called or called again: wait for the
     /// handshake and tell how it went.
     fn finish_connect(&self, c: Conn, nonblock: bool, busy: Errno) -> KResult<()> {
@@ -2862,17 +2874,9 @@ impl SocketOps for InetSocket {
                 crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
             }
             // Refused before anything changes.
-            let st = self.st.lock();
-            match st.phase {
-                Phase::Connecting => {
-                    let c = self.conn(&st).ok_or(EINVAL)?;
-                    drop(st);
-                    return self.finish_connect(c, nonblock, EALREADY);
-                }
-                Phase::Connected => return Err(EISCONN),
-                Phase::Stuck => return Err(EINVAL),
-                Phase::Unconnected if st.listening => return Err(EISCONN),
-                Phase::Unconnected => {}
+            let begun = self.begun(&self.st.lock())?;
+            if let Some(c) = begun {
+                return self.finish_connect(c, nonblock, EALREADY);
             }
         }
         if !matches!(addr, SockAddr::Unspec) {
@@ -2966,13 +2970,13 @@ impl SocketOps for InetSocket {
             self.mc_sync(&st);
             return Ok(());
         }
-        let (ip, port) = self.ip_of(addr.clone())?;
+        let (ip, port) = self.ip_of(addr)?;
         let c = {
             let mut st = self.st.lock();
-            if st.phase != Phase::Unconnected || st.listening {
+            if let Some(c) = self.begun(&st)? {
                 // Another thread was first.
                 drop(st);
-                return self.connect(addr, nonblock);
+                return self.finish_connect(c, nonblock, EALREADY);
             }
             let remote = dest_ep(ip, port);
             self.lo.take(&self.ns, remote.addr)?;
@@ -3116,9 +3120,10 @@ impl SocketOps for InetSocket {
             }
         })?;
         let (h, snap) = h;
-        let (remote, local) = self.ns.with(|s| {
+        let (local, remote) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
-            (t.remote_endpoint(), t.local_endpoint())
+            // Even if it was reset meanwhile.
+            t.last_endpoints().unzip()
         });
         // The listener's options as the connection was established (now,
         // if it wasn't copied then); TCP_DEFER_ACCEPT and TCP_FASTOPEN
