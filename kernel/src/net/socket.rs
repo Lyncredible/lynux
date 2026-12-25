@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{tcp, udp};
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
 
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
@@ -343,6 +343,8 @@ pub(crate) struct Claim {
     port: u16,
     reuse: u8,
     listening: bool,
+    /// The IP version it takes, if not both.
+    only: Option<IpVersion>,
     ino: u64,
 }
 
@@ -361,6 +363,7 @@ fn clashes(t: &[Claim], n: &Claim) -> bool {
         e.stream == n.stream
             && e.port == n.port
             && e.ino != n.ino
+            && (e.only.is_none() || n.only.is_none() || e.only == n.only)
             && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
             && !compatible(e, n)
     })
@@ -370,7 +373,7 @@ fn clashes(t: &[Claim], n: &Claim) -> bool {
 fn reserve(
     ns: &NetNs,
     stream: bool,
-    addr: Option<IpAddress>,
+    (addr, only): (Option<IpAddress>, Option<IpVersion>),
     port: u16,
     reuse: u8,
     ino: u64,
@@ -382,6 +385,7 @@ fn reserve(
         port,
         reuse,
         listening: false,
+        only,
         ino,
     };
     if port == 0 {
@@ -755,17 +759,22 @@ fn loopback(ip: IpAddress) -> IpAddress {
 /// family. Bound to a v4-mapped address, a native IPv6 destination fails
 /// with EAFNOSUPPORT (Linux `ip6_dst_lookup_tail`); bound to a native IPv6
 /// address, an IPv4 destination has no route, ENETUNREACH (smoltcp would
-/// panic on the mixed families).
-fn family_mismatch(bound: Option<IpAddress>, dest: IpAddress) -> Option<Errno> {
-    match (bound?, dest) {
-        (IpAddress::Ipv4(_), IpAddress::Ipv6(_)) => Some(EAFNOSUPPORT),
-        (IpAddress::Ipv6(_), IpAddress::Ipv4(_)) => Some(ENETUNREACH),
+/// panic on the mixed families), nor has one with IPV6_V6ONLY.
+fn family_mismatch(only: Option<IpVersion>, dest: IpAddress) -> Option<Errno> {
+    match (only?, dest) {
+        (IpVersion::Ipv4, IpAddress::Ipv6(_)) => Some(EAFNOSUPPORT),
+        (IpVersion::Ipv6, IpAddress::Ipv4(_)) => Some(ENETUNREACH),
         _ => None,
     }
 }
 
 /// Linux: sending/connecting to the unspecified address means the local host.
-fn dest_ep(ip: IpAddress, port: u16) -> IpEndpoint {
+/// (`mapped`: IPv4's, bound to an IPv4-mapped address).
+fn dest_ep(mapped: bool, ip: IpAddress, port: u16) -> IpEndpoint {
+    let ip = match ip.is_unspecified() && mapped {
+        true => IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED),
+        false => ip,
+    };
     IpEndpoint::new(
         if ip.is_unspecified() {
             loopback(ip)
@@ -823,6 +832,8 @@ struct St {
     /// Address given to bind (None: any).
     bound: Option<IpAddress>,
     v6only: bool,
+    /// IPv6: bound to an IPv4-mapped address, maybe ::ffff:0.0.0.0.
+    mapped: bool,
     remote: Option<IpEndpoint>,
     /// A connected socket's address (UDP: if not bound to one).
     local: Option<IpAddress>,
@@ -1121,10 +1132,10 @@ impl InetSocket {
                         .count()
                 })
             });
-            let local = IpEndpoint::new(bound.unwrap_or_else(any), port);
+            let local = IpEndpoint::new(bound.unwrap_or(self.any_of(&st)), port);
             return Some(Row::new(self, local, unspec, 0x0a, 0, rx));
         }
-        let h = h?;
+        let h = h.filter(|_| port != 0)?;
         if self.stream {
             let (l, r, state, tx, rx) = self.ns.with(|s| {
                 let t = s.sockets.get::<tcp::Socket>(h);
@@ -1156,7 +1167,7 @@ impl InetSocket {
                 let u = s.sockets.get::<udp::Socket>(h);
                 (u.endpoint(), u.send_queue(), u.recv_queue())
             });
-            let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or_else(any), ep.port);
+            let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or(self.any_of(&st)), ep.port);
             // A connected UDP socket is ESTABLISHED, else CLOSE.
             let code = if remote.is_some() { 1 } else { 7 };
             Some(Row::new(
@@ -1230,6 +1241,27 @@ impl InetSocket {
         });
     }
 
+    /// The IP version it takes connections and datagrams of; None: both.
+    fn only(&self, st: &St) -> Option<IpVersion> {
+        self.only_at(st, st.bound)
+    }
+
+    fn only_at(&self, st: &St, bound: Option<IpAddress>) -> Option<IpVersion> {
+        match bound {
+            _ if !self.v6 || st.mapped => Some(IpVersion::Ipv4),
+            Some(_) => Some(IpVersion::Ipv6),
+            None => st.v6only.then_some(IpVersion::Ipv6),
+        }
+    }
+
+    /// The address it has, bound to none.
+    fn any_of(&self, st: &St) -> IpAddress {
+        match st.mapped {
+            true => IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED),
+            false => self.any(),
+        }
+    }
+
     fn any(&self) -> IpAddress {
         if self.v6 {
             IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
@@ -1257,21 +1289,33 @@ impl InetSocket {
 
     /// UDP: make sure a smoltcp socket exists and is bound.
     fn udp_handle(&self, s: &mut Stack, st: &mut St) -> KResult<SocketHandle> {
-        if let Some(h) = st.handle {
+        if let Some(h) = st.handle
+            && !s.sockets.get::<udp::Socket>(h).is_unbound()
+        {
             return Ok(h);
         }
         if st.port == 0 {
-            st.port = reserve(&self.ns, false, st.bound, 0, st.reuse, self.ino)?;
+            let at = (st.bound, self.only(st));
+            st.port = reserve(&self.ns, false, at, 0, st.reuse, self.ino)?;
         }
-        let mut u = Self::new_udp();
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
         };
+        if let Some(h) = st.handle {
+            // It lost its port to a disconnect.
+            let u = s.sockets.get_mut::<udp::Socket>(h);
+            u.rebind(ep);
+            u.set_only(self.only(st));
+            self.mc_sync(st);
+            return Ok(h);
+        }
+        let mut u = Self::new_udp();
         u.bind(ep).map_err(|_| EADDRINUSE)?;
         // Alike sockets: an IPv4 one first, then the newest.
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        u.set_only(self.only(st));
         u.set_rank((!self.v6 as u64) << 63 | seq);
         let h = s.sockets.add(u);
         s.errors.insert(h, Arc::downgrade(&self.errors));
@@ -1470,7 +1514,7 @@ impl InetSocket {
             Some(a) => {
                 scope = super::scope::scope_of(&a);
                 let (ip, port) = self.ip_of(a)?;
-                let ep = dest_ep(ip, port);
+                let ep = dest_ep(self.st.lock().mapped, ip, port);
                 self.lo.take(&self.ns, ep.addr)?;
                 ep
             }
@@ -1524,7 +1568,7 @@ impl InetSocket {
                 return Err(EPIPE);
             }
             let bound = self.st.lock().bound;
-            if let Some(e) = family_mismatch(bound, dest.addr) {
+            if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
                 return Err(e);
             }
             let src = match ctl.src.or(bound.filter(|b| !self.is_group(*b))) {
@@ -1569,7 +1613,7 @@ impl InetSocket {
         if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
             return Err(EINVAL);
         }
-        if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
+        if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
         if ctl.oif == 0 && self.ns.lost(dest.addr) {
@@ -2258,9 +2302,23 @@ impl InetSocket {
 
     /// tcp_disconnect: a fresh socket again, but for its options, a port
     /// given to bind, and an error to report.
+    /// A socket bound to ::ffff:0.0.0.0 keeps the address it connected from
+    /// (SOCK_BINDADDR_LOCK).
+    fn keep_local(&self, st: &mut St) {
+        if !st.mapped || st.bound.is_some() || st.local.is_none() {
+            return;
+        }
+        st.bound = st.local;
+        let mut ports = self.ns.ports.lock();
+        for e in ports.iter_mut().filter(|e| e.ino == self.ino) {
+            e.addr = st.bound;
+        }
+    }
+
     fn disconnect(&self, st: &mut St) {
         self.settle(st);
         let mut held = self.lo.take_all();
+        self.keep_local(st);
         if let Some(a) = st.bound {
             let _ = self.lo.take(&self.ns, a); // held already: can't fail
         }
@@ -2308,9 +2366,10 @@ impl InetSocket {
     }
 
     /// Claim a port for connect or listen, unless it has one.
-    fn take_port(&self, st: &mut St, addr: Option<IpAddress>) -> KResult<()> {
+    fn take_port(&self, st: &mut St) -> KResult<()> {
         if st.port == 0 || st.stale {
-            st.port = reserve(&self.ns, true, addr, 0, st.reuse, self.ino)?;
+            let at = (st.bound, self.only(st));
+            st.port = reserve(&self.ns, true, at, 0, st.reuse, self.ino)?;
             st.stale = false;
         }
         Ok(())
@@ -2571,7 +2630,7 @@ impl InetSocket {
             }
             let mut st = self.st.lock();
             self.ns.with(|s| {
-                let h = match self.udp_handle(s, &mut st) {
+                let h = match st.handle.map_or_else(|| self.udp_handle(s, &mut st), Ok) {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
@@ -2839,6 +2898,10 @@ impl SocketOps for InetSocket {
             self.timeouts.opts.take_scope(&given, false, 0)?;
             self.ns.check_own6(a, self.dev())?;
         }
+        let mapped = self.v6 && matches!(ip, IpAddress::Ipv4(_));
+        if mapped && self.st.lock().v6only {
+            return Err(EINVAL);
+        }
         let local =
             self.ns.is_local(ip) || (!self.stream && ip.is_multicast()) || self.ns.is_broadcast(ip);
         if !ip.is_unspecified() && !local {
@@ -2846,12 +2909,18 @@ impl SocketOps for InetSocket {
         }
         self.ns.check_bind_port(port)?;
         let mut st = self.st.lock();
-        if st.port != 0 && !st.stale || st.handle.is_some() {
+        if st.port != 0 && !st.stale || self.stream && st.handle.is_some() {
             return Err(EINVAL);
         }
         self.lo.take(&self.ns, ip)?;
         let bound = (!ip.is_unspecified()).then_some(ip);
-        st.port = reserve(&self.ns, self.stream, bound, port, st.reuse, self.ino)?;
+        st.mapped = mapped;
+        let at = (bound, self.only_at(&st, bound));
+        st.port = reserve(&self.ns, self.stream, at, port, st.reuse, self.ino)
+            // The old address is gone all the same, as on Linux.
+            .inspect_err(|_| (st.bound, st.mapped) = (None, false))?;
+        st.v6only |= self.v6 && !mapped && bound.is_some();
+        self.errors.set_only(self.only_at(&st, bound));
         st.fixed = port != 0;
         st.bound = bound;
         st.stale = false;
@@ -2898,7 +2967,7 @@ impl SocketOps for InetSocket {
                 }
                 a => {
                     let (ip, port) = self.ip_of(a)?;
-                    let ep = dest_ep(ip, port);
+                    let ep = dest_ep(self.st.lock().mapped, ip, port);
                     let src = {
                         let st = self.st.lock();
                         st.bound.or(st.local)
@@ -2916,7 +2985,7 @@ impl SocketOps for InetSocket {
                             }
                         }
                     }
-                    if let Some(e) = family_mismatch(self.st.lock().bound, ep.addr) {
+                    if let Some(e) = family_mismatch(self.only(&self.st.lock()), ep.addr) {
                         return Err(e);
                     }
                     self.lo.take(&self.ns, ep.addr)?;
@@ -2954,7 +3023,24 @@ impl SocketOps for InetSocket {
             };
             let mut st = self.st.lock();
             st.local = self.ns.with(|s| -> KResult<_> {
-                if remote.is_none() && st.handle.is_none() {
+                if remote.is_none() {
+                    let Some(h) = st.handle else {
+                        return Ok(None);
+                    };
+                    self.keep_local(&mut st);
+                    let u = s.sockets.get_mut::<udp::Socket>(h);
+                    u.set_peer(None);
+                    if st.fixed {
+                        u.rebind(IpListenEndpoint {
+                            addr: st.bound,
+                            port: st.port,
+                        });
+                    } else {
+                        // One it was given goes.
+                        u.unbind();
+                        release(&self.ns, self.ino);
+                        st.port = 0;
+                    }
                     return Ok(None);
                 }
                 // connect autobinds a local port, as Linux.
@@ -2978,10 +3064,9 @@ impl SocketOps for InetSocket {
                 drop(st);
                 return self.finish_connect(c, nonblock, EALREADY);
             }
-            let remote = dest_ep(ip, port);
+            let remote = dest_ep(st.mapped, ip, port);
             self.lo.take(&self.ns, remote.addr)?;
-            let bound = st.bound;
-            self.take_port(&mut st, bound)?;
+            self.take_port(&mut st)?;
             let (tune, local) = (
                 Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
                 IpListenEndpoint {
@@ -2998,8 +3083,8 @@ impl SocketOps for InetSocket {
             if self.martian(st.bound, remote.addr) {
                 return Err(EINVAL);
             }
-            if family_mismatch(st.bound, remote.addr) == Some(EAFNOSUPPORT) {
-                return Err(EAFNOSUPPORT);
+            if let Some(e) = family_mismatch(self.only(&st), remote.addr) {
+                return Err(e);
             }
             let mut local = local;
             if let IpAddress::Ipv6(a) = remote.addr {
@@ -3045,8 +3130,7 @@ impl SocketOps for InetSocket {
         if st.handle.is_some() {
             return Err(EINVAL);
         }
-        let bound = st.bound;
-        self.take_port(&mut st, bound)?;
+        self.take_port(&mut st)?;
         if !st.listening {
             claim_listen(&self.ns, self.ino)?;
         }
@@ -3056,6 +3140,7 @@ impl SocketOps for InetSocket {
             addr: st.bound,
             port: st.port,
         };
+        let only = self.only(&st);
         let tune = Tune::for_tcp(&st, self.v6);
         let ino = self.ino;
         let cur = self.snap_of(&st);
@@ -3071,12 +3156,14 @@ impl SocketOps for InetSocket {
                 let mut t = Self::new_tcp(tune);
                 t.set_filter(self.filter.for_tcp());
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
+                t.set_only(only);
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
                 s.listen_q.insert(
                     ino,
                     super::ListenQ {
                         ep,
+                        only,
                         tune,
                         max,
                         handles: alloc::vec![h],
@@ -3285,7 +3372,7 @@ impl SocketOps for InetSocket {
 
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
-        let unspec = st.bound.unwrap_or(self.any());
+        let unspec = st.bound.unwrap_or_else(|| self.any_of(&st));
         let ip = match (st.handle, st.remote) {
             (Some(_), _) if self.stream => st.local.unwrap_or(unspec),
             (_, Some(_)) if !self.stream && st.bound.is_none() => st.local.unwrap_or(unspec),
@@ -3342,6 +3429,9 @@ impl SocketOps for InetSocket {
                 }
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => {
+                if st.port != 0 && !st.stale {
+                    return Err(EINVAL);
+                }
                 st.v6only = iv != 0;
                 self.errors.option(level, name, iv);
             }

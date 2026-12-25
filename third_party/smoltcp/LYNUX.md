@@ -22,6 +22,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`, `src/iface/interface/tcp.rs`: `Socket::set_filter`
   (SO_ATTACH_FILTER); a segment for no socket is reset even if a raw
   socket got a copy (`udp.rs`: likewise the port unreachable).
+- `src/socket/{tcp,udp}.rs`: `set_only`, the one IP version a socket takes.
+- `src/socket/udp.rs`: `unbind` and `rebind`, for a disconnect.
 - `src/iface/interface/{mod,tcp}.rs`: `Interface::set_listeners`; a SYN to a
   full listener is dropped.
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `Interface::take_icmp_errors`,
