@@ -170,6 +170,12 @@ pub const IFF_LOOPBACK: u16 = 8;
 pub const IFF_RUNNING: u16 = 0x40;
 pub const IFF_BROADCAST: u16 = 2;
 pub const IFF_MULTICAST: u16 = 0x1000;
+pub const IFF_NOARP: u16 = 0x80;
+pub const IFF_PROMISC: u16 = 0x100;
+pub const IFF_ALLMULTI: u16 = 0x200;
+/// Kept as set: IFF_DEBUG, NOTRAILERS, NOARP, MULTICAST, PORTSEL, AUTOMEDIA
+/// and DYNAMIC (__dev_change_flags).
+const IFF_PLAIN: u16 = 0xf0a4;
 
 /// A network interface. Every interface of a namespace shares its stack;
 /// an interface's addresses are on the stack while it is up.
@@ -178,7 +184,12 @@ pub struct Link {
     pub name: &'static str,
     pub index: u32,
     pub up: bool,
+    /// IFF_PROMISC and IFF_ALLMULTI only as set by hand.
     pub flags: u16,
+    /// How many want all frames, and all multicast ones: those flags and
+    /// packet sockets.
+    pub promisc: u32,
+    pub allmulti: u32,
     pub mac: [u8; 6],
     pub mtu: u32,
     /// Not disabled (conf/DEV/disable_ipv6).
@@ -188,6 +199,16 @@ pub struct Link {
     /// Router solicitations to be sent.
     pub solicit: Option<ra::Solicit>,
     pub addrs: Vec<addr::Addr>,
+}
+
+impl Link {
+    /// The device's own flags, as sysfs shows them.
+    pub fn raw_flags(&self) -> u16 {
+        let on = |n: u32, f| if n > 0 { f } else { 0 };
+        self.flags & !(IFF_RUNNING | IFF_PROMISC | IFF_ALLMULTI)
+            | on(self.promisc, IFF_PROMISC)
+            | on(self.allmulti, IFF_ALLMULTI)
+    }
 }
 
 pub struct NetNs {
@@ -246,6 +267,8 @@ fn lo_link(up: bool) -> Link {
         index: 1,
         up,
         flags: IFF_LOOPBACK | if up { IFF_UP | IFF_RUNNING } else { 0 },
+        promisc: 0,
+        allmulti: 0,
         mac: [0; 6],
         mtu: 65536,
         ipv6: true,
@@ -443,6 +466,7 @@ impl NetNs {
                 _ => None,
             })
             .collect();
+        let noarp = (links.iter()).any(|l| l.flags & (IFF_NOARP | IFF_LOOPBACK) == IFF_NOARP);
         let up = links.iter().filter(|l| l.up);
         let broadcast = up.flat_map(|l| l.addrs.iter().flat_map(|a| a.broadcasts()));
         let broadcast = broadcast.collect::<Vec<_>>();
@@ -486,6 +510,8 @@ impl NetNs {
                 }
             });
             s.dev.set_local(v4, v6, broadcast);
+            let to = HardwareAddress::Ethernet(EthernetAddress(virtio::OWN));
+            s.iface.set_noarp(noarp.then_some(to));
             s.dev.tx.checking = checking;
         });
         let asks = core::mem::take(&mut *self.asks.lock());
@@ -502,22 +528,41 @@ impl NetNs {
 
     /// Bring an interface up or down (SIOCSIFFLAGS).
     pub fn set_up(&self, index: u32, up: bool) {
+        self.set_flags(index, if up { IFF_UP } else { 0 }, IFF_UP);
+    }
+
+    /// Set the flags in `mask` to those in `new` (dev_change_flags); ones
+    /// that can't be changed stay.
+    pub fn set_flags(&self, index: u32, new: u16, mask: u16) {
         {
             let mut links = self.links.lock();
             let Some(l) = links.iter_mut().find(|l| l.index == index) else {
                 return;
             };
-            if l.up == up {
+            let mask = mask & (IFF_PLAIN | IFF_UP | IFF_PROMISC | IFF_ALLMULTI);
+            let change = (l.flags ^ new) & mask;
+            if change == 0 {
                 return;
             }
+            l.flags ^= change;
+            let count = |n: &mut u32, f| {
+                if change & f != 0 {
+                    *n = if new & f != 0 { *n + 1 } else { *n - 1 };
+                }
+            };
+            count(&mut l.promisc, IFF_PROMISC);
+            count(&mut l.allmulti, IFF_ALLMULTI);
+            let up = l.flags & IFF_UP != 0;
             l.up = up;
             if up {
-                l.flags |= IFF_UP | IFF_RUNNING;
+                l.flags |= IFF_RUNNING;
             } else {
-                l.flags &= !(IFF_UP | IFF_RUNNING);
+                l.flags &= !IFF_RUNNING;
             }
-            self.note_link(l, IFF_UP as u32);
-            if up {
+            self.note_link(l, change as u32);
+            if change & IFF_UP == 0 {
+                // Nothing goes with the others.
+            } else if up {
                 self.note_up(l);
                 // lo gets its own addresses (inetdev_event, init_loopback).
                 if l.flags & IFF_LOOPBACK != 0 {
@@ -533,6 +578,26 @@ impl NetNs {
             }
         }
         self.sync_addrs();
+    }
+
+    /// A packet socket wants all frames of an interface, or all multicast
+    /// ones (`flag`), or no longer (packet_dev_mc).
+    pub(super) fn want_all(&self, index: u32, flag: u16, on: bool) {
+        {
+            let mut links = self.links.lock();
+            let Some(l) = links.iter_mut().find(|l| l.index == index) else {
+                return;
+            };
+            let n = match flag {
+                IFF_PROMISC => &mut l.promisc,
+                _ => &mut l.allmulti,
+            };
+            *n = if on { *n + 1 } else { *n - 1 };
+            if flag == IFF_PROMISC {
+                self.note_link(l, flag as u32);
+            }
+        }
+        self.send_notes();
     }
 
     /// Whether `ip` may be bound: an address of this namespace, or any of
@@ -781,6 +846,8 @@ pub fn init() {
         index: 2,
         up: true,
         flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST,
+        promisc: 0,
+        allmulti: 0,
         mac: dev.mac,
         mtu: 1500,
         ipv6: true,

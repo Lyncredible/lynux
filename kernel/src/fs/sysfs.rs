@@ -128,7 +128,7 @@ fn net(r: &Arc<dyn Node>) {
         attr_live(
             r,
             &format!("{p}/flags"),
-            state(|l| format!("{:#x}\n", l.flags)),
+            state(|l| format!("{:#x}\n", l.raw_flags())),
         );
         attr_live(
             r,

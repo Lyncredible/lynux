@@ -163,6 +163,7 @@ pub struct PacketSocket {
     /// The creator's fsuid (kernel id), shown in /proc/net/packet.
     uid: u32,
     inner: SpinLock<Inner>,
+    members: SpinLock<Vec<Member>>,
     filter: SockFilter,
     /// Set while this socket transmits: its own frame isn't tapped back
     /// to it as outgoing (Linux skips the sending socket).
@@ -241,6 +242,7 @@ impl PacketSocket {
                 fanout: None,
                 rollover: None,
             }),
+            members: SpinLock::new(Vec::new()),
             filter: SockFilter::default(),
             sending: AtomicU32::new(0),
         });
@@ -511,6 +513,68 @@ impl PacketSocket {
             }
             _ => Err(EINVAL),
         }
+    }
+}
+
+/// A struct packet_mreq and how often it was added.
+struct Member {
+    ifindex: u32,
+    ty: u16,
+    addr: Vec<u8>,
+    count: u32,
+}
+
+impl Member {
+    fn tell(&self, ns: &NetNs, on: bool) {
+        match self.ty {
+            1 => ns.want_all(self.ifindex, super::IFF_PROMISC, on),
+            2 => ns.want_all(self.ifindex, super::IFF_ALLMULTI, on),
+            // Every frame is received anyway.
+            _ => {}
+        }
+    }
+}
+
+impl PacketSocket {
+    /// PACKET_ADD_MEMBERSHIP and PACKET_DROP_MEMBERSHIP (packet_mc_add,
+    /// packet_mc_drop).
+    fn member(&self, v: &[u8], add: bool) -> KResult<()> {
+        let b = v.get(..16).ok_or(EINVAL)?;
+        let ifindex = u32::from_le_bytes(b[..4].try_into().unwrap());
+        let word = |i| u16::from_le_bytes([b[i], b[i + 1]]);
+        let (ty, len) = (word(4), word(6) as usize);
+        let addr = v.get(8..8 + len).ok_or(EINVAL)?;
+        if add {
+            self.link(ifindex).ok_or(ENODEV)?;
+            if len > 6 {
+                return Err(EINVAL);
+            }
+        }
+        // Held throughout, so that the counts agree.
+        let mut ms = self.members.lock();
+        let same = |m: &Member| m.ifindex == ifindex && m.ty == ty && m.addr == addr;
+        let at = ms.iter().position(same);
+        match (at, add) {
+            (Some(k), true) => ms[k].count += 1,
+            (None, true) => {
+                // PACKET_MR_MULTICAST and PACKET_MR_UNICAST.
+                if matches!(ty, 0 | 3) && len != 6 {
+                    return Err(EINVAL);
+                }
+                let m = Member {
+                    ifindex,
+                    ty,
+                    addr: addr.to_vec(),
+                    count: 1,
+                };
+                m.tell(&self.ns, true);
+                ms.push(m);
+            }
+            (Some(k), false) if ms[k].count > 1 => ms[k].count -= 1,
+            (Some(k), false) => ms.remove(k).tell(&self.ns, false),
+            (None, false) => {}
+        }
+        Ok(())
     }
 }
 
@@ -976,13 +1040,8 @@ impl SocketOps for PacketSocket {
             }
             (1, _) => {}
             (SOL_PACKET, PACKET_ADD_MEMBERSHIP | PACKET_DROP_MEMBERSHIP) => {
-                // struct packet_mreq: the interface must exist.
-                if v.len() < 8 {
-                    return Err(EINVAL);
-                }
-                let ifindex = i32::from_le_bytes(v[..4].try_into().unwrap());
                 drop(i);
-                self.link(ifindex as u32).ok_or(ENODEV)?;
+                return self.member(v, name == PACKET_ADD_MEMBERSHIP);
             }
             (SOL_PACKET, PACKET_AUXDATA) => i.auxdata = iv.ok_or(EINVAL)? != 0,
             (SOL_PACKET, PACKET_ORIGDEV) => i.origdev = iv.ok_or(EINVAL)? != 0,
@@ -1083,6 +1142,13 @@ impl SocketOps for PacketSocket {
 }
 
 impl Node for PacketSocket {
+    /// Its memberships end with the last close, not in `drop`, which may run
+    /// in `tap` with the stack locked. The newest first (packet_flush_mclist).
+    fn release(&self) {
+        for m in core::mem::take(&mut *self.members.lock()).iter().rev() {
+            m.tell(&self.ns, false);
+        }
+    }
     fn stat(&self) -> Stat {
         Stat {
             dev: 8,

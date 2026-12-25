@@ -79,8 +79,9 @@ type x command):
   Linux.
 - [x] An address stays local while its interface is down, and all of lo's
   subnets are. Test `downlocal` matches Linux.
-- [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
-  others).
+- [x] Interface flags: all that Linux lets change, by ioctl and netlink;
+  promiscuity counts with packet socket memberships. Test `ifflags` matches
+  Linux.
 - [x] NETLINK_CAP_ACK, EXT_ACK (texts, offsets, policies), GET_STRICT_CHK
   and its dump filters, NLM_F_ECHO, RTM_F_FIB_MATCH (`net/nlcheck.rs`). Test
   `nlopts` matches Linux.
