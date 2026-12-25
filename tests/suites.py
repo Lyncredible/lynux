@@ -6453,7 +6453,7 @@ def register(test):
         'add 600 fd45::/64 type 7 dev 1: ok',
         '  > new 600 by us t254 7 p3 s0 f0 metric 1024 dev 1 pref 0 to fd45::/64',
         'add 600 fd46::/64 type 2 dev 1: ENETDOWN',
-        'add 127.0.0.3: ENODEV',
+        'add 127.0.0.3: ok',
         'add and del in 600 tables: 0 failed',
         '  t254 7 p3 s0 f0 metric 1024 dev 1 pref 0 to fd44::/64',
         '  t254 7 p3 s0 f0 metric 1024 dev 1 pref 0 to fd45::/64',

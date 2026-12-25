@@ -563,7 +563,7 @@ int main(void) {
     struct ifreq q = {.ifr_name = "lo"};
     struct sockaddr_in x4 = {AF_INET, 0, {inet_addr("127.0.0.3")}};
     memcpy(&q.ifr_addr, &x4, sizeof x4);
-    printf("add 127.0.0.3: %s\n", name(ioctl(s, SIOCSIFADDR, &q) ? errno : 0));
+    printf("add 127.0.0.3: %s\n", name(ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFADDR, &q) ? errno : 0));
     // Many tables, each for a while.
     int bad = 0;
     for (int i = 1000; i < 1600; i++) {

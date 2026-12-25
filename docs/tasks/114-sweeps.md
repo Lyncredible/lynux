@@ -74,6 +74,8 @@ type x command):
 - [x] IPv6 scope ids: bind and connect take the interface from one, sends go
   by it. Test `scope6` (with a NIC).
 - [ ] recvfrom gives no scope id for a link-local sender.
+- [ ] SIOCSIFADDR and SIOCDIFADDR on an IPv6 socket take a struct in6_ifreq on
+  Linux; here they are IPv4's.
 - [ ] IPv6 routes: packets take the first hop of a multipath route, even if
   its router doesn't answer (Linux hashes flows and avoids it);
   RTA_MULTIPATH, RTA_EXPIRES, RTA_PREF and RTA_METRICS aren't taken;
