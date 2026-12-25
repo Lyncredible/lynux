@@ -19,25 +19,37 @@ pub enum Dad {
     /// To start once the interface is up.
     Wait,
     /// Next, at `at` ms since boot: ask if `left`, else it passed.
-    Ask { at: u64, left: u32 },
+    Ask { at: u64, left: u32, nonce: Nonce },
     /// Another host has the address.
     Failed,
 }
 
+/// What tells our own questions from others' (RFC 7527); zeros: not used.
+pub type Nonce = [u8; 6];
+
 /// Between two questions (RETRANS_TIMER).
 const RETRANS_MS: u64 = 1000;
+const OPT_LLADDR: u8 = 1;
+const OPT_NONCE: u8 = 14;
 const PROTO_KERNEL_LL: u8 = 3;
 
-/// A neighbour solicitation for `ip` from nobody (ndisc_send_ns), with a
-/// nonce (RFC 7527).
-fn question(mac: [u8; 6], ip: Ipv6Addr) -> Vec<u8> {
-    let ip = ip.octets();
+/// The solicited-node group of `ip`.
+fn group_of(ip: [u8; 16]) -> [u8; 16] {
     let mut to = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 0).octets();
     to[13..].copy_from_slice(&ip[13..]);
+    to
+}
+
+/// A neighbour solicitation for `ip` from nobody (ndisc_send_ns).
+fn question(mac: [u8; 6], ip: Ipv6Addr, nonce: Nonce) -> Vec<u8> {
+    let ip = ip.octets();
+    let to = group_of(ip);
     let mut body = alloc::vec![135u8, 0, 0, 0, 0, 0, 0, 0];
     body.extend_from_slice(&ip);
-    body.extend_from_slice(&[14, 1]);
-    body.extend_from_slice(&crate::dev::random_u64().to_be_bytes()[..6]);
+    if nonce != [0; 6] {
+        body.extend_from_slice(&[OPT_NONCE, 1]);
+        body.extend_from_slice(&nonce);
+    }
     let len = (body.len() as u32).to_be_bytes();
     let c = super::icmp::checksum(&[&[0; 16], &to, &len, &[0, 0, 0, 58], &body]);
     body[2..4].copy_from_slice(&c.to_be_bytes());
@@ -50,9 +62,10 @@ fn question(mac: [u8; 6], ip: Ipv6Addr) -> Vec<u8> {
     f
 }
 
-/// The address a frame claims: a neighbour advertisement's target, or that
-/// of a solicitation from nobody, another host's own check.
-pub fn claimed(f: &[u8]) -> Option<Ipv6Addr> {
+/// The address a frame claims, and the nonce: a neighbour advertisement's
+/// target, or that of a solicitation from nobody, another host's own check
+/// (ndisc_recv_na, ndisc_recv_ns).
+pub fn claimed(f: &[u8]) -> Option<(Ipv6Addr, Option<Nonce>)> {
     let ip = f.get(14..54)?;
     if f[12..14] != [0x86, 0xdd] || ip[6] != 58 || ip[7] != 255 {
         return None;
@@ -67,7 +80,19 @@ pub fn claimed(f: &[u8]) -> Option<Ipv6Addr> {
     if super::icmp::checksum(&[&ip[8..40], &n, &[0, 0, 0, 58], body]) != 0 {
         return None;
     }
-    Some(<[u8; 16]>::try_from(&body[8..24]).unwrap().into())
+    let target = <[u8; 16]>::try_from(&body[8..24]).unwrap();
+    let (mut opts, mut nonce) = (&body[24..], None);
+    while !opts.is_empty() {
+        let n = 8 * *opts.get(1)? as usize;
+        let o = opts.get(..n).filter(|o| !o.is_empty())?;
+        match o[0] {
+            OPT_LLADDR if asks => return None,
+            OPT_NONCE if asks && n == 8 => nonce = o[2..].try_into().ok(),
+            _ => {}
+        }
+        opts = &opts[n..];
+    }
+    (!asks || ip[24..40] == group_of(target)).then(|| (target.into(), nonce))
 }
 
 /// The interface identifier made from a MAC address (addrconf_ifid_eui48).
@@ -85,9 +110,20 @@ impl NetNs {
         let on =
             self.conf6("all", "accept_dad", 0) >= 1 || self.conf6(l.name, "accept_dad", 1) >= 1;
         if !on {
-            return Dad::Ask { at: 0, left: 0 };
+            return Dad::Ask {
+                at: 0,
+                left: 0,
+                nonce: [0; 6],
+            };
+        }
+        let enhanced =
+            self.conf6("all", "enhanced_dad", 1) != 0 || self.conf6(l.name, "enhanced_dad", 1) != 0;
+        let mut nonce = [0; 6];
+        while enhanced && nonce == [0; 6] {
+            nonce.copy_from_slice(&crate::dev::random_u64().to_be_bytes()[..6]);
         }
         Dad::Ask {
+            nonce,
             at: addr::now_ms() + crate::dev::random_u64() % 1000,
             left: self.conf6(l.name, "dad_transmits", 1).max(0) as u32,
         }
@@ -155,18 +191,19 @@ impl NetNs {
                 continue;
             };
             match l.addrs[i].dad {
-                Dad::Ask { at, left: 0 } if at <= now => {
+                Dad::Ask { at, left: 0, .. } if at <= now => {
                     let was = rtnotify::routes_of(l);
                     l.addrs[i].dad = Dad::Done;
                     self.note_changed(l, &l.addrs[i], Cause::default());
                     self.note_routes(l, was);
                 }
-                Dad::Ask { at, left } if at <= now => {
-                    let f = question(l.mac, ip);
+                Dad::Ask { at, left, nonce } if at <= now => {
+                    let f = question(l.mac, ip, nonce);
                     self.asks.lock().push(f);
                     l.addrs[i].dad = Dad::Ask {
                         at: now + RETRANS_MS,
                         left: left - 1,
+                        nonce,
                     };
                 }
                 _ => {}
@@ -247,24 +284,91 @@ pub fn ktest() {
     }
     ns.sync_addrs();
     let peer = [0x52, 0x54, 0, 1, 2, 3];
+    let theirs = [1, 2, 3, 4, 5, 6];
     let sent = || {
         let n = &ns.stats.link[1].tx_packets;
         n.load(core::sync::atomic::Ordering::Relaxed)
     };
     for (ip, answers) in [(ours, 1), (alike, 0), (near, 0)] {
-        let f = question(peer, ip);
-        assert_eq!(claimed(&f), Some(ip));
+        let f = question(peer, ip, theirs);
+        assert_eq!(claimed(&f), Some((ip, Some(theirs))));
         let was = sent();
         ns.with(|s| s.dev.inject_ip(&f[14..]));
         ns.with(|_| {}); // poll the stack
         assert_eq!(sent() - was, answers, "answers for {ip}");
     }
-    let good = question(peer, ours);
-    // Truncated, a wrong checksum, hop limit, code, or type; not from nobody.
+    let good = question(peer, ours, [0; 6]);
+    assert_eq!(claimed(&good), Some((ours, None)));
+    // Truncated; then a wrong checksum, hop limit, code or type, not from
+    // nobody, another group.
     assert_eq!(claimed(&good[..good.len() - 1]), None);
-    for (i, v) in [(85, good[85] ^ 1), (21, 254), (55, 1), (54, 128), (23, 1)] {
+    let last = good[77] ^ 1;
+    for (i, v) in [(77, last), (21, 254), (55, 1), (54, 128), (23, 1), (53, 0)] {
         let mut f = good.clone();
         f[i] = v;
         assert_eq!(claimed(&f), None, "byte {i}");
+    }
+
+    // A neighbour stays known, whatever others claim.
+    let host = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x99);
+    let advert = |ip: Ipv6Addr| {
+        let mut b = alloc::vec![136u8, 0, 0, 0, 0x20, 0, 0, 0];
+        b.extend_from_slice(&ip.octets());
+        b.extend_from_slice(&[2, 1]);
+        b.extend_from_slice(&peer);
+        let (src, dst) = (host.octets(), ours.octets());
+        let c = super::icmp::checksum(&[&src, &dst, &[0, 0, 0, 32, 0, 0, 0, 58], &b]);
+        b[2..4].copy_from_slice(&c.to_be_bytes());
+        let mut f = alloc::vec![0u8; 12];
+        f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 32, 58, 255]);
+        f.extend_from_slice(&src);
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&b);
+        f
+    };
+    ns.with(|s| s.dev.inject_ip(&advert(host)[14..]));
+    ns.with(|_| {});
+    let knows = || ns.with(|s| s.iface.has_neighbor(host.into()));
+    assert!(knows());
+    let nonce = [6, 5, 4, 3, 2, 1];
+    let ask = Dad::Ask {
+        at: u64::MAX,
+        left: 1,
+        nonce,
+    };
+    let state = |new: Option<Dad>| {
+        let mut links = ns.links.lock();
+        let l = links.iter_mut().find(|l| l.name == "eth0").unwrap();
+        let is = |a: &&mut Addr| a.address() == IpAddress::Ipv6(alike);
+        let a = l.addrs.iter_mut().find(is).unwrap();
+        a.dad = new.unwrap_or(a.dad);
+        a.dad
+    };
+    {
+        let mut links = ns.links.lock();
+        let l = links.iter_mut().find(|l| l.name == "eth0").unwrap();
+        let mut a = Addr::new(IpCidr::new(alike.into(), 64), "eth0");
+        a.dad = ask;
+        ns.put_addr(l, a, Cause::default()).unwrap();
+    }
+    // What comes from the wire, and whether it is a claim.
+    for (f, fails) in [
+        (advert(host), false),
+        (question(peer, ours, theirs), false),
+        (question(peer, alike, nonce), false),
+        (question(peer, alike, theirs), true),
+        (question(peer, alike, [0; 6]), true),
+        (advert(alike), true),
+    ] {
+        state(Some(ask));
+        ns.sync_addrs();
+        let n = ns.with(|s| {
+            s.dev.tx.note_claim(&f);
+            s.dev.tx.claims.len()
+        });
+        assert_eq!(n, fails as usize);
+        ns.expire_addrs();
+        assert_eq!(state(None) == Dad::Failed, fails);
+        assert!(knows(), "the neighbour cache was flushed");
     }
 }

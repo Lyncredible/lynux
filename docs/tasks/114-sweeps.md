@@ -63,8 +63,7 @@ type x command):
   in-kernel test `dad`.
 - [ ] No router solicitations, router advertisements, IFA_F_MCAUTOJOIN,
   optimistic, stable-privacy or temporary addresses; an address that fails
-  the check doesn't disable IPv6 (`accept_dad` 2); a nonce seen again (our
-  own question looped back by the network) counts as another host.
+  the check doesn't disable IPv6 (`accept_dad` 2).
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.

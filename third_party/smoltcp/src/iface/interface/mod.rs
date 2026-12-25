@@ -441,7 +441,12 @@ impl Interface {
     /// # Panics
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
+        // Lynux: no change, no flush.
+        let old = self.inner.ip_addrs.clone();
         f(&mut self.inner.ip_addrs);
+        if self.inner.ip_addrs == old {
+            return;
+        }
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
@@ -458,6 +463,11 @@ impl Interface {
     /// Check whether the interface has the given IP address assigned.
     pub fn has_ip_addr<T: Into<IpAddress>>(&self, addr: T) -> bool {
         self.inner.has_ip_addr(addr)
+    }
+
+    /// Lynux: whether a packet to `addr` could go out at once.
+    pub fn has_neighbor(&self, addr: IpAddress) -> bool {
+        self.inner.has_neighbor(&addr)
     }
 
     pub fn routes(&self) -> &Routes {

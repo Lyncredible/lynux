@@ -150,6 +150,8 @@ pub struct TxQueue {
     rsts: Vec<(IpAddress, u16, u16)>,
     /// IPv6 addresses other hosts say they have, since last taken.
     pub claims: Vec<core::net::Ipv6Addr>,
+    /// The addresses being checked for duplicates, whose claims count.
+    pub checking: Vec<(core::net::Ipv6Addr, super::addrconf::Nonce)>,
     q: Option<Queue>,
     free: Vec<u16>,
     mac: [u8; 6],
@@ -187,6 +189,23 @@ fn count_loop(s: &super::Stats, f: &[u8]) {
     if is_ip4(f) || (f.len() >= 14 && f[12..14] == [0x86, 0xdd]) {
         s.link[0].tx(f.len() - 14);
         s.link[0].rx(f.len() - 14);
+    }
+}
+
+impl TxQueue {
+    /// Keep what frame `f` from the wire claims, if it is an address of ours
+    /// that is being checked.
+    pub fn note_claim(&mut self, f: &[u8]) {
+        if self.checking.is_empty() {
+            return;
+        }
+        if let Some((ip, nonce)) = super::addrconf::claimed(f)
+            && let Some((_, ours)) = self.checking.iter().find(|c| c.0 == ip)
+            && nonce != Some(*ours)
+            && !self.claims.contains(&ip)
+        {
+            self.claims.push(ip);
+        }
     }
 }
 
@@ -389,6 +408,7 @@ impl VirtioNet {
                 reasm: Reasm6::default(),
                 rsts: Vec::new(),
                 claims: Vec::new(),
+                checking: Vec::new(),
                 q: None,
                 free: Vec::new(),
                 mac,
@@ -451,6 +471,7 @@ impl VirtioNet {
                     reasm: Reasm6::default(),
                     rsts: Vec::new(),
                     claims: Vec::new(),
+                    checking: Vec::new(),
                     q: Some(tq),
                     free,
                     mac,
@@ -934,11 +955,7 @@ impl phy::Device for VirtioNet {
                 rx.notify();
                 self.tx.stats.link[1].rx(data.len());
                 super::packet::tap(self.tx.ns_id, &data, false, false, self.tx.mac);
-                if let Some(ip) = super::addrconf::claimed(&data)
-                    && self.tx.claims.len() < 64
-                {
-                    self.tx.claims.push(ip);
-                }
+                self.tx.note_claim(&data);
                 if is_ip4(&data) {
                     super::bump(&self.tx.stats.ip_in);
                 }

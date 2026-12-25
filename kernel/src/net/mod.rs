@@ -423,6 +423,12 @@ impl NetNs {
             })
             .collect();
         let mut v4: Vec<[u8; 4]> = v4;
+        let checking = (links.iter().flat_map(|l| &l.addrs))
+            .filter_map(|a| match (a.address(), a.dad) {
+                (IpAddress::Ipv6(ip), addrconf::Dad::Ask { nonce, .. }) => Some((ip, nonce)),
+                _ => None,
+            })
+            .collect();
         let up = links.iter().filter(|l| l.up);
         let broadcast = up.flat_map(|l| l.addrs.iter().flat_map(|a| a.broadcasts()));
         let broadcast = broadcast.collect::<Vec<_>>();
@@ -457,6 +463,7 @@ impl NetNs {
                 }
             });
             s.dev.set_local(v4, v6, broadcast);
+            s.dev.tx.checking = checking;
         });
         let asks = core::mem::take(&mut *self.asks.lock());
         if !asks.is_empty() {
@@ -579,7 +586,7 @@ impl NetNs {
         }
         links
             .iter()
-            .find(|l| l.addrs.iter().any(|c| c.address() == ip))
+            .find(|l| l.addrs.iter().any(|c| c.address() == ip && c.usable()))
             .map(|l| l.index)
     }
 

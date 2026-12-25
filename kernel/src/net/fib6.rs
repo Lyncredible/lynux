@@ -465,6 +465,12 @@ fn is_own(links: &[Link], ip: Ipv6Addr, oif: u32) -> bool {
     (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(o, a)| o == ip && a.usable()))
 }
 
+/// The same, but `ip` may still be in the check for duplicates.
+fn is_given(links: &[Link], ip: Ipv6Addr, oif: u32) -> bool {
+    let near = ip.is_unicast_link_local() || ip.is_loopback();
+    (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(o, _)| o == ip))
+}
+
 /// The scope of an address, as __ipv6_addr_src_scope.
 fn scope(ip: Ipv6Addr) -> i32 {
     match ip.octets() {
@@ -521,7 +527,7 @@ fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
 /// Check a new route's gateway and give its interface (ip6_validate_gw).
 fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32> {
     let mut oif = e.oif;
-    if oif != 0 && is_own(links, gw, oif) {
+    if oif != 0 && is_given(links, gw, oif) {
         return Err(EINVAL);
     }
     if !gw.is_unicast_link_local() {
@@ -546,7 +552,7 @@ fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32>
         }
     }
     let l = links.iter().find(|l| l.index == oif).ok_or(EINVAL)?;
-    if is_lo(l) || is_own(links, gw, oif) {
+    if is_lo(l) || is_given(links, gw, oif) {
         return Err(EINVAL);
     }
     Ok(oif)
