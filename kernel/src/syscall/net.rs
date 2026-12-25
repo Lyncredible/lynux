@@ -835,10 +835,10 @@ fn check_name(f: &File, set: bool, level: i32, name: i32, len: i32) -> KResult<(
 
 pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KResult<u64> {
     let f = sock(fd)?;
-    check_name(&f, true, level, name, len as i32)?;
     if (len as i32) < 0 {
         return Err(EINVAL);
     }
+    check_name(&f, true, level, name, len as i32)?;
     if crate::net::timeout::Tstamp::is_option(level, name) {
         if (len as i32) < 4 {
             return Err(EINVAL);

@@ -5247,6 +5247,8 @@ def register(test):
         'raw: EACCES, EACCES, with it ok',
         'tcp: ENETUNREACH, ENETUNREACH, bind ok, EINVAL',
         'dontroute ok: far ENETUNREACH, near ok, flag ENETUNREACH',
+        'off subnet ok from 10.0.2.15, unknown option, length -1: EINVAL',
+        'off its peer: ok, connected EAGAIN, other ok',
         'TEST PASS bcast',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Which UDP socket of several on a port gets a datagram. Output as Linux 7.0's.

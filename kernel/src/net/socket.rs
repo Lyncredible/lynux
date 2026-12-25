@@ -1060,7 +1060,8 @@ impl InetSocket {
         use super::procnet::Row;
         let (h, port, bound, remote, listening) = {
             let st = self.st.lock();
-            (st.handle, st.port, st.bound, st.remote, st.listening)
+            let bound = st.bound.or(st.local);
+            (st.handle, st.port, bound, st.remote, st.listening)
         };
         let any = || {
             if self.v6 {
@@ -1244,7 +1245,7 @@ impl InetSocket {
         self.errors.set_remote(st.remote);
         let mut m = self.mc.st.lock();
         m.port = st.port;
-        m.bound = st.bound;
+        m.bound = st.bound.or(st.local);
         m.remote = st.remote;
     }
 
@@ -1417,6 +1418,11 @@ impl InetSocket {
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
+        if ctl.src.is_none() {
+            // Connected: from the address picked then (inet_saddr).
+            let local = self.st.lock().local;
+            ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
+        }
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
         }

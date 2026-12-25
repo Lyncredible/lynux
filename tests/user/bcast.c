@@ -101,5 +101,32 @@ int main(void) {
     printf(": far %s", err(to(d, "8.8.8.8")));
     printf(", near %s", err(to(d, "10.0.2.2")));
     printf(", flag %s\n", (a = ad("8.8.8.8", 7001), err(sendto(d, "x", 1, MSG_DONTROUTE, (void *)&a, sizeof a))));
+    // Off the subnet: the address the route picks, and it stays.
+    d = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("off subnet %s", err(conn(d, "8.8.8.8")));
+    struct sockaddr_in me;
+    socklen_t l = sizeof me;
+    getsockname(d, (void *)&me, &l);
+    printf(" from %s", inet_ntoa(me.sin_addr));
+    printf(", unknown option, length -1: %s\n", err(setsockopt(d, IPPROTO_IP, 999, &on, -1)));
+    // A socket connected to a sender doesn't hear its broadcasts.
+    int p = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int w = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    setsockopt(p, SOL_SOCKET, SO_REUSEADDR, &on, 4);
+    setsockopt(w, SOL_SOCKET, SO_REUSEADDR, &on, 4);
+    a = ad("0.0.0.0", 7009);
+    bind(p, (void *)&a, sizeof a);
+    bind(w, (void *)&a, sizeof a);
+    d = socket(AF_INET, SOCK_DGRAM, 0);
+    setsockopt(d, SOL_SOCKET, SO_BROADCAST, &on, 4);
+    a = ad("127.0.0.1", 7010);
+    bind(d, (void *)&a, sizeof a);
+    connect(p, (void *)&a, sizeof a);
+    a = ad("127.255.255.255", 7009);
+    printf("off its peer: %s", err(sendto(d, "x", 1, 0, (void *)&a, sizeof a)));
+    usleep(20000);
+    char z[4];
+    printf(", connected %s", err(recv(p, z, 4, 0)));
+    printf(", other %s\n", err(recv(w, z, 4, 0)));
     puts("TEST PASS bcast");
 }

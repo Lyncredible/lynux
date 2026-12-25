@@ -192,6 +192,16 @@ static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
 /// in the interrupt; ones only this list holds go when another is made.
 static ALL: SpinLock<Vec<alloc::sync::Arc<NetNs>>> = SpinLock::new(Vec::new());
 
+/// The broadcast address of an interface address's subnet.
+fn broadcast_of(c: &IpCidr) -> Option<Ipv4Addr> {
+    match c {
+        IpCidr::Ipv4(c) if c.prefix_len() < 31 => {
+            Some((c.address().to_bits() | u32::MAX >> c.prefix_len()).into())
+        }
+        _ => None,
+    }
+}
+
 /// Loopback addresses, which lo gets when first brought up (as Linux).
 fn lo_addrs() -> Vec<IpCidr> {
     alloc::vec![
@@ -379,6 +389,9 @@ impl NetNs {
             })
             .collect();
         let mut v4: Vec<[u8; 4]> = v4;
+        let up = links.iter().filter(|l| l.up);
+        let broadcast = up.flat_map(|l| l.addrs.iter().filter_map(broadcast_of));
+        let broadcast = broadcast.collect::<Vec<_>>();
         self.with(|s| {
             let extra: Vec<[u8; 4]> = s.lo_extra.keys().copied().collect();
             s.iface.update_ip_addrs(|a| {
@@ -400,7 +413,7 @@ impl NetNs {
                     }
                 }
             });
-            s.dev.set_local(v4, v6);
+            s.dev.set_local(v4, v6, broadcast);
         });
     }
 
@@ -605,15 +618,7 @@ impl NetNs {
             return self.mc_dev(ip, Ipv4Addr::UNSPECIFIED, 0);
         }
         let links = self.links.lock();
-        let has = |l: &&Link| {
-            l.addrs.iter().any(|c| match c {
-                IpCidr::Ipv4(c) if c.prefix_len() < 31 => {
-                    let host = u32::MAX.checked_shr(c.prefix_len() as u32).unwrap_or(0);
-                    ip.to_bits() == c.address().to_bits() | host
-                }
-                _ => false,
-            })
-        };
+        let has = |l: &&Link| l.addrs.iter().any(|c| broadcast_of(c) == Some(ip));
         links.iter().find(|l| l.up && has(l)).map(|l| l.index)
     }
 

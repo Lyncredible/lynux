@@ -354,7 +354,7 @@ fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bo
 
 /// Deliver a datagram for `group` (or a broadcast address, which needs no
 /// membership) and `port` that arrived on (or was looped
-/// back from) interface `ifindex`. Returns the number of sockets it went to.
+/// back from) interface `ifindex`. Returns the number of sockets it was for.
 pub fn deliver(
     ns: u64,
     from: IpEndpoint,
@@ -383,7 +383,11 @@ pub fn deliver(
             && (!member
                 || (st.groups.iter().find(|g| g.is(group, ifindex)))
                     .map_or(st.all, |g| g.wants(src)));
-        if !ok || st.qbytes + data.len() > QUEUE_BYTES {
+        if !ok {
+            continue;
+        }
+        n += 1;
+        if st.qbytes + data.len() > QUEUE_BYTES {
             continue;
         }
         st.qbytes += data.len();
@@ -395,7 +399,6 @@ pub fn deliver(
             ifindex,
             sent,
         });
-        n += 1;
     }
     if n > 0 {
         super::wake();
@@ -406,7 +409,14 @@ pub fn deliver(
 /// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
 /// for a multicast group: deliver it and return true (the stack never
 /// sees it). A broadcast one is left to the stack if no socket took it. `ifindex`: the interface it arrived on.
-pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> bool {
+/// `broadcast`: the subnets' broadcast addresses.
+pub fn intercept(
+    ns: u64,
+    f: &[u8],
+    ifindex: u32,
+    sent: super::rxmeta::Sent,
+    broadcast: &[Ipv4Addr],
+) -> bool {
     const ETH: usize = 14;
     if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
         return false;
@@ -418,8 +428,7 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> 
         return false;
     }
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-    // Broadcast, by the frame's destination.
-    let all = f[..6] == [0xff; 6];
+    let all = dst.is_broadcast() || broadcast.contains(&dst);
     if !dst.is_multicast() && !all {
         return false;
     }
