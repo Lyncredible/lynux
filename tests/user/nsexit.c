@@ -109,6 +109,27 @@ int main(void) {
     close(fd);
     attach("/t");
     printf(", closed: %s\n", state("/t"));
+    // Another of its namespaces doesn't hold it.
+    umount2("/t", MNT_DETACH);
+    if ((p = fork()) == 0) {
+        unshare(CLONE_NEWNS | CLONE_NEWNET);
+        attach("/t");
+        makero("/t");
+        write(fds[1], "x", 1);
+        pause();
+    }
+    read(fds[0], b, 1);
+    snprintf(l, sizeof l, "/proc/%d/ns/net", p);
+    fd = open(l, O_RDONLY);
+    int pf = syscall(SYS_pidfd_open, p, 0);
+    kill(p, SIGKILL);
+    siginfo_t dead;
+    waitid(P_PID, p, &dead, WEXITED | WNOWAIT);
+    attach("/t");
+    printf("only its net held: %s %s", err(fd), state("/t"));
+    printf(", setns by pidfd %s", err(setns(pf, CLONE_NEWNS)));
+    waitpid(p, 0, 0);
+    printf(", net file %s\n", err(setns(fd, CLONE_NEWNET)));
     // Contexts count as users once created.
     makero("/t");
     int c = ctx();

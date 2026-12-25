@@ -4257,6 +4257,7 @@ def register(test):
         'its net/dev: ENOENT, mounts EINVAL, timens_offsets ok 0',
         'open mountinfo after death: ok, has /t: 1',
         'held by a descriptor: ro, closed: rw',
+        'only its net held: ok rw, setns by pidfd ESRCH, net file ok',
         'a context kept it: ro, then rw',
         'bind ok, fspick its source EINVAL, itself ok',
         'TEST PASS nsexit',

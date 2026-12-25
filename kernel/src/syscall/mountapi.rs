@@ -116,12 +116,12 @@ struct Ctx {
     /// ro/rw given (None: unchanged on reconfigure).
     ro: Option<bool>,
     made: Option<(Arc<dyn Node>, u64, bool)>,
-    /// Keeps the filesystem made or picked alive.
-    hold: Option<Arc<MntFlags>>,
     /// Parameters for the filesystem to create.
     opts: FsOpts,
     /// fspick: the filesystem being reconfigured, and its number.
     pick: Option<(Arc<dyn Node>, u64)>,
+    /// Keeps the superblock's state; dropped after both.
+    hold: Option<Arc<MntFlags>>,
     failed: bool,
     /// Messages for read(2) ("e ...", "w ...", "i ...").
     log: VecDeque<String>,
