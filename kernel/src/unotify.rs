@@ -393,11 +393,12 @@ impl Node for Listener {
             _ => Err(EINVAL),
         }
     }
-    /// Closing the listener answers every pending notification ENOSYS.
+    /// Closing the listener answers every pending notification ENOSYS;
+    /// replies already sent stand.
     fn release(&self) {
         let mut i = self.inner.lock();
         i.closed = true;
-        for n in i.notifs.iter_mut() {
+        for n in i.notifs.iter_mut().filter(|n| n.state != St::Replied) {
             n.state = St::Replied;
             n.cont = false;
             n.ret = err(ENOSYS);
