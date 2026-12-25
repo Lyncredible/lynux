@@ -862,7 +862,8 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         return Err(EINVAL);
     }
     let v = if val != 0 || level == SOL_SOCKET && len > 0 {
-        uaccess::read_vec(val, (len as usize).min(256))?
+        // The longest option: MCAST_MSFILTER with its ten sources.
+        uaccess::read_vec(val, (len as usize).min(144 + 10 * 128))?
     } else {
         Vec::new()
     };
@@ -895,6 +896,21 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
         let ver: i32 = uaccess::read(val)?;
         uaccess::write::<u32>(val, p.hdrlen(ver)?)?;
         uaccess::write::<u32>(lenp, 4)?;
+        return Ok(0);
+    }
+    // The multicast filters name a membership in the buffer.
+    use crate::net::socket::{IP_MSFILTER, InetSocket, MCAST_MSFILTER};
+    if level == 0
+        && matches!(name, IP_MSFILTER | MCAST_MSFILTER)
+        && let Some(s) = f.node.as_any().downcast_ref::<InetSocket>()
+    {
+        let len: i32 = uaccess::read(lenp)?;
+        let head = if name == IP_MSFILTER { 16 } else { 144 };
+        let v = uaccess::read_vec(val, (len.max(0) as usize).min(head))?;
+        // As long as the caller's count allows, not `len` (as Linux).
+        let v = s.mc_filter(name, &v)?;
+        uaccess::write_bytes(val, &v)?;
+        uaccess::write::<u32>(lenp, v.len() as u32)?;
         return Ok(0);
     }
     if level == SOL_SOCKET {
