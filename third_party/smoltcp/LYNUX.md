@@ -21,7 +21,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   shows.
 - `src/socket/tcp.rs`, `src/iface/interface/tcp.rs`: `Socket::set_filter`
   (SO_ATTACH_FILTER); a segment for no socket is reset even if a raw
-  socket got a copy.
+  socket got a copy (`udp.rs`: likewise the port unreachable).
 
 Check against the release:
 

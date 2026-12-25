@@ -265,7 +265,7 @@ impl RawSocket {
                 data,
                 net: &b,
                 protocol: if self.v6 { 0x86dd } else { 0x0800 },
-                dev: Some(super::filter::dev_for(src)),
+                dev: Some(super::filter::dev_for(src, dst)),
             };
             let Some(k) = self.filter.accept(&p, 1) else {
                 continue;

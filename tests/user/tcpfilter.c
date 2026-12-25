@@ -178,5 +178,12 @@ int main(void) {
         rst += h->rst;
     }
     printf("raw saw %d syn %d rst\n", syn, rst);
+    // Nor the port unreachable a datagram is due.
+    int ru = socket(AF_INET, SOCK_RAW, IPPROTO_UDP), u = socket(AF_INET, SOCK_DGRAM, 0);
+    connect(u, (void *)&a, sizeof a);
+    send(u, "x", 1, 0);
+    usleep(50000);
+    printf("closed udp port: %s", err(recv(u, b, sizeof b, MSG_DONTWAIT)));
+    printf(", raw %d\n", (int)recv(ru, b, sizeof b, MSG_DONTWAIT));
     puts("TEST PASS tcpfilter");
 }
