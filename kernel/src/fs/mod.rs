@@ -386,6 +386,12 @@ pub trait Node: Send + Sync {
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
     }
+    /// Whether an access at `now` is recorded in the access time, by the
+    /// relatime rule; false where the filesystem never records one.
+    fn atime_due(&self, now: Timespec) -> bool {
+        false
+    }
+    fn set_atime(&self, now: Timespec) {}
     // ---- extended attributes (full names, e.g. "user.foo") ----
     /// ENODATA if absent; EOPNOTSUPP if the filesystem has none.
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
@@ -484,16 +490,26 @@ pub fn kdev(dev: u64) -> u64 {
 /// split and forked ones, hold it).
 pub struct MappedPages {
     pages: Vec<u64>,
+    /// The file page the first of `pages` is at.
+    first: u64,
     st: Stat,
 }
 
 impl MappedPages {
     pub fn new(pages: &[u64], st: Stat) -> Arc<MappedPages> {
+        Self::at(pages, st, 0)
+    }
+    /// The `i`th frame.
+    pub fn page(&self, i: usize) -> u64 {
+        self.pages[i]
+    }
+    pub fn at(pages: &[u64], st: Stat, first: u64) -> Arc<MappedPages> {
         for &p in pages {
             crate::mm::frame::incref(p);
         }
         Arc::new(MappedPages {
             pages: pages.to_vec(),
+            first,
             st,
         })
     }
@@ -515,10 +531,27 @@ impl Node for MappedPages {
         Ok(self)
     }
     fn get_page(&self, idx: u64) -> KResult<u64> {
-        self.pages.get(idx as usize).copied().ok_or(EINVAL)
+        let i = idx.checked_sub(self.first).ok_or(EINVAL)?;
+        self.pages.get(i as usize).copied().ok_or(EINVAL)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+}
+
+/// The relatime rule (Linux relatime_need_update): the access time is
+/// not newer than the others, or a day old.
+pub fn relatime_due(atime: Timespec, mtime: Timespec, ctime: Timespec, now: Timespec) -> bool {
+    let k = |t: Timespec| (t.sec, t.nsec);
+    k(mtime) >= k(atime) || k(ctime) >= k(atime) || now.sec - atime.sec >= 86400
+}
+
+/// Record an access of `node` (Linux touch_atime); `path` is asked for,
+/// to see whether its mount is read-only, only when one is due.
+pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
+    let now = Timespec::now();
+    if node.atime_due(now) && !path::ro_at(&path()) {
+        node.set_atime(now);
     }
 }
 

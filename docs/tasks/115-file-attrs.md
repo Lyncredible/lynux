@@ -13,7 +13,6 @@
   `inodeflags` (Linux output).
 - [ ] Inode flags on ext: the ioctls are ENOTTY, file_getattr and
   file_setattr EOPNOTSUPP, and flags on disk are not enforced.
-- [ ] Reads never update atime (relatime, noatime, O_NOATIME).
 - [ ] ext4: FIEMAP, FIFREEZE and FITHAW.
 - [ ] statfs falls back to tmpfs's type and counts for every node without
   its own (sysfs; to check: pipes, sockets, anonymous inodes).

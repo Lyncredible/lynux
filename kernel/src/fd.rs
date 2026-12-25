@@ -89,6 +89,13 @@ impl File {
             .map_or_else(|| self.path.clone(), |l| l.get())
     }
 
+    /// Record a read in the access time, unless O_NOATIME.
+    pub fn accessed(&self) {
+        if self.flags() & O_NOATIME == 0 {
+            crate::fs::touch_atime(&*self.node, || self.cur_path());
+        }
+    }
+
     /// Its entry was removed (unlink, rmdir, renamed over).
     pub fn unlinked(&self) -> bool {
         self.live.as_ref().is_some_and(|l| l.deleted())

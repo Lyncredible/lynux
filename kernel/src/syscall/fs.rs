@@ -504,6 +504,23 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
 }
 
 fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
+    let r = read_chunks(f, buf, len, off);
+    let accessed = match f.node.kind() {
+        // Reading at the end counts, and on tmpfs reading 0 bytes.
+        Kind::File => match r {
+            Ok(_) => len > 0 || f.node.as_any().is::<crate::fs::tmpfs::TmpNode>(),
+            Err(e) => e == EFAULT,
+        },
+        Kind::Fifo => matches!(r, Ok(1..)),
+        _ => false,
+    };
+    if accessed {
+        f.accessed();
+    }
+    r
+}
+
+fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
     let len = len as usize;
     if len < f.node.io_min() {
@@ -1033,6 +1050,7 @@ pub fn sys_getdents(fd: i32, buf: u64, len: u32, legacy: bool) -> KResult<u64> {
     // The cursor is the last (cookie, name) returned: entries are visited
     // in that order (the filesystem's own, else by name).
     let mut list = node.readdir()?;
+    f.accessed();
     list.retain(|e| e.name != "." && e.name != "..");
     list.sort_by(|a, b| (a.cookie, &a.name).cmp(&(b.cookie, &b.name)));
     // Explicit seeks clear the name cursor. Resume at the requested
@@ -1369,12 +1387,15 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
     }
     let size = size as i32 as u64;
     let s = user_path(p)?;
-    let n = if s.is_empty() {
-        file(dirfd)?.node.clone()
+    let (n, path) = if s.is_empty() {
+        let f = file(dirfd)?;
+        (f.node.clone(), f.cur_path())
     } else {
-        lookup_at(dirfd, &s, false)?.node
+        let r = lookup_at(dirfd, &s, false)?;
+        (r.node, r.path)
     };
     let t = n.readlink()?;
+    crate::fs::touch_atime(&*n, || path);
     let b = &t.as_bytes()[..t.len().min(size as usize)];
     uaccess::write_bytes(buf, b)?;
     Ok(b.len() as u64)
@@ -1511,7 +1532,14 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     if len < 0 {
         return Err(EINVAL);
     }
-    let f = file(fd)?;
+    ftruncate_file(&file(fd)?, len)
+}
+
+/// The *_file forms work on an open file, for io_uring's registered files.
+pub fn ftruncate_file(f: &Arc<File>, len: i64) -> KResult<u64> {
+    if len < 0 {
+        return Err(EINVAL);
+    }
     if !f.writable() {
         return Err(EINVAL);
     }
@@ -1525,13 +1553,17 @@ pub fn sys_ftruncate(fd: i32, len: i64) -> KResult<u64> {
     }
     perm::kill_priv(&*f.node);
     f.node.truncate(len as u64)?;
-    crate::inotify::file_event(&f, crate::inotify::IN_MODIFY);
+    crate::inotify::file_event(f, crate::inotify::IN_MODIFY);
     Ok(0)
 }
 
 /// fallocate(2) with vfs_fallocate's checks, in its order; the filesystem
 /// decides which modes it supports.
 pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
+    fallocate_file(&*file(fd)?, mode, off, len)
+}
+
+pub fn fallocate_file(f: &File, mode: i32, off: i64, len: i64) -> KResult<u64> {
     const PUNCH: u32 = 0x02;
     const COLLAPSE: u32 = 0x08;
     const ZERO: u32 = 0x10;
@@ -1539,7 +1571,6 @@ pub fn sys_fallocate(fd: i32, mode: i32, off: i64, len: i64) -> KResult<u64> {
     const UNSHARE: u32 = 0x40;
     const WRITE_ZEROES: u32 = 0x80;
     const MODES: u32 = PUNCH | COLLAPSE | ZERO | INSERT | UNSHARE | WRITE_ZEROES;
-    let f = file(fd)?;
     let mode = mode as u32;
     let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
     if off < 0 || len <= 0 {
@@ -2105,6 +2136,9 @@ pub fn sys_splice(
                 None if src.node.is_stream() => src.node.read_at(0, &mut buf, nonblock)?,
                 None => src.read(&mut buf)?,
             };
+            if src.node.kind() == Kind::File {
+                src.accessed();
+            }
             if n > 0 {
                 splice_pipe_err(b.put(&buf[..n]).map(|_| n))?;
             }
@@ -2603,6 +2637,7 @@ pub fn sys_copy_file_range(
     }
     let mut buf = vec![0; len.min(CHUNK as u64) as usize];
     let n = src.node.read_at(x, &mut buf, false)?;
+    src.accessed();
     if n == 0 {
         return Ok(0);
     }
@@ -2685,6 +2720,9 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
             Some(o) => fi.node.read_at(o, &mut buf[..want], false)?,
             None => fi.read(&mut buf[..want])?,
         };
+        if fi.node.kind() == Kind::File {
+            fi.accessed();
+        }
         if n == 0 {
             break;
         }
@@ -2971,7 +3009,10 @@ pub fn to_string(s: &str) -> String {
 /// Linux accepts negative offsets and ranges extending past EOF. The
 /// six standard hints are advisory. We have no adaptive readahead policy.
 pub fn sys_fadvise64(fd: i32, _off: i64, len: i64, advice: i32) -> KResult<u64> {
-    let f = io_file(fd)?;
+    fadvise_file(&*io_file(fd)?, len, advice)
+}
+
+pub fn fadvise_file(f: &File, len: i64, advice: i32) -> KResult<u64> {
     if f.node.kind() == Kind::Fifo {
         return Err(ESPIPE);
     }
@@ -2993,7 +3034,10 @@ pub fn sys_readahead(fd: i32) -> KResult<u64> {
 /// sync_file_range: data is written through, so only the checks remain.
 pub fn sys_sync_file_range(fd: i32, off: i64, n: i64, flags: u32) -> KResult<u64> {
     // The descriptor comes first in Linux.
-    let f = io_file(fd)?;
+    sync_file_range_file(&*io_file(fd)?, off, n, flags)
+}
+
+pub fn sync_file_range_file(f: &File, off: i64, n: i64, flags: u32) -> KResult<u64> {
     if flags & !7 != 0 || off < 0 || n < 0 || off.checked_add(n).is_none() {
         return Err(EINVAL);
     }

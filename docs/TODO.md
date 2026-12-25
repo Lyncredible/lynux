@@ -127,9 +127,11 @@ The SSH development workflow is one regression target. Unchecked interfaces rema
 | 106 | [proc mount options: hidepid=, gid=, subset=pid](tasks/106-proc-options.md) | [~] |
 | 107 | [Syscalls with bad arguments fail as Linux](tasks/107-bad-args.md) | [~] |
 | 108 | [CPU-time timers](tasks/108-cpu-timers.md) | [~] |
+| 116 | [Access times and per-mount flags](tasks/116-atime-mount-flags.md) | [~] |
 | 109 | [/proc/sys as Linux lays it out](tasks/109-sysctl.md) | [~] |
 | 110 | [Process tools as on Linux](tasks/110-proc-tools.md) | [~] |
 | 112 | [/proc file layouts as Linux 7.0](tasks/112-proc-files.md) | [~] |
 | 111 | [Namespace ids as Linux 7.0](tasks/111-ns-ids.md) | [~] |
 | 113 | [ramfs](tasks/113-ramfs.md) | [x] |
 | 115 | [Generic file ioctls, inode flags, statfs types](tasks/115-file-attrs.md) | [~] |
+| 114 | [Option and ioctl sweeps against Linux](tasks/114-sweeps.md) | [ ] |

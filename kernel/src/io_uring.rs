@@ -7,16 +7,18 @@
 //! to io-wq (fsync, statx, ...), and as pending when a stream isn't ready
 //! (retried on poll wakeups while the owner waits in io_uring_enter or
 //! polls the ring). Links, timeouts, polls, cancellation, registered files
-//! and buffers, eventfd notification and the probe are supported.
+//! and buffers, provided buffers (legacy groups and buffer rings), eventfd
+//! notification and the probe are supported.
 use crate::errno::*;
 use crate::fd::File;
-use crate::fs::{Node, POLLERR, POLLHUP, POLLIN, POLLOUT, Stat};
+use crate::fs::{MappedPages, Node, POLLERR, POLLHUP, POLLIN, POLLOUT, Stat};
 use crate::mm::frame;
 use crate::sync::SpinLock;
 use crate::syscall::fs as sfs;
+use crate::syscall::net;
 use crate::task::wait::{POLL_WAIT, WaitError, WaitQueue, poll_wake, wait_event};
 use crate::uaccess;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
@@ -28,6 +30,8 @@ const MAX_CQ_ENTRIES: u32 = 2 * MAX_ENTRIES;
 const OFF_SQ_RING: u64 = 0;
 const OFF_CQ_RING: u64 = 0x800_0000;
 const OFF_SQES: u64 = 0x1000_0000;
+const OFF_PBUF_RING: u64 = 0x8000_0000;
+const OFF_PBUF_SHIFT: u32 = 16;
 const OFF_MASK: u64 = 0xf800_0000;
 
 // Setup flags.
@@ -69,7 +73,24 @@ const SQE_ASYNC: u8 = 16;
 const SQE_BUFFER_SELECT: u8 = 32;
 const SQE_CQE_SKIP_SUCCESS: u8 = 64;
 
+const CQE_F_BUFFER: u32 = 1;
 const CQE_F_MORE: u32 = 2;
+const CQE_F_SOCK_NONEMPTY: u32 = 4;
+const CQE_F_BUF_MORE: u32 = 16;
+
+// sqe->ioprio of socket requests.
+const RECVSEND_POLL_FIRST: u16 = 1;
+const RECV_MULTISHOT: u16 = 2;
+const ACCEPT_MULTISHOT: u16 = 1;
+const ACCEPT_DONTWAIT: u16 = 2;
+const ACCEPT_POLL_FIRST: u16 = 4;
+
+const MSG_DONTWAIT: u32 = 0x40;
+const MSG_WAITALL: u32 = 0x100;
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+/// MAX_BIDS_PER_BGID.
+const MAX_BIDS: u64 = 1 << 16;
 const SQ_CQ_OVERFLOW: u32 = 2;
 const CQ_EVENTFD_DISABLED: u32 = 1;
 
@@ -120,6 +141,8 @@ const OP_RECV: u8 = 27;
 const OP_OPENAT2: u8 = 28;
 const OP_EPOLL_CTL: u8 = 29;
 const OP_SPLICE: u8 = 30;
+const OP_PROVIDE_BUFFERS: u8 = 31;
+const OP_REMOVE_BUFFERS: u8 = 32;
 const OP_TEE: u8 = 33;
 const OP_SHUTDOWN: u8 = 34;
 const OP_RENAMEAT: u8 = 35;
@@ -133,6 +156,7 @@ const OP_SETXATTR: u8 = 42;
 const OP_FGETXATTR: u8 = 43;
 const OP_GETXATTR: u8 = 44;
 const OP_SOCKET: u8 = 45;
+const OP_READ_MULTISHOT: u8 = 49;
 const OP_FTRUNCATE: u8 = 55;
 const OP_BIND: u8 = 56;
 const OP_LISTEN: u8 = 57;
@@ -172,6 +196,8 @@ const SUPPORTED: &[u8] = &[
     OP_OPENAT2,
     OP_EPOLL_CTL,
     OP_SPLICE,
+    OP_PROVIDE_BUFFERS,
+    OP_REMOVE_BUFFERS,
     OP_TEE,
     OP_SHUTDOWN,
     OP_RENAMEAT,
@@ -185,6 +211,7 @@ const SUPPORTED: &[u8] = &[
     OP_FGETXATTR,
     OP_GETXATTR,
     OP_SOCKET,
+    OP_READ_MULTISHOT,
     OP_FTRUNCATE,
     OP_BIND,
     OP_LISTEN,
@@ -218,6 +245,7 @@ fn always_async(op: u8) -> bool {
 struct Sqe {
     opcode: u8,
     flags: u8,
+    ioprio: u16,
     fd: i32,
     off: u64,
     addr: u64,
@@ -238,6 +266,7 @@ impl Sqe {
         Sqe {
             opcode: b[0],
             flags: b[1],
+            ioprio: u16_(2),
             fd: u32_(4) as i32,
             off: u64_(8),
             addr: u64_(16),
@@ -252,6 +281,80 @@ impl Sqe {
     }
     fn linked(&self) -> bool {
         self.flags & (SQE_IO_LINK | SQE_IO_HARDLINK) != 0
+    }
+    fn select(&self) -> bool {
+        self.flags & SQE_BUFFER_SELECT != 0
+    }
+
+    /// The checks Linux makes before a request is queued (io_init_req and
+    /// the operation's prep); failing one ends the submission batch.
+    fn validate(&self) -> KResult<()> {
+        if self.opcode >= OP_LAST || !SUPPORTED.contains(&self.opcode) || self.flags & 0x80 != 0 {
+            return Err(EINVAL);
+        }
+        if self.select()
+            && !matches!(
+                self.opcode,
+                OP_READ | OP_READV | OP_READ_MULTISHOT | OP_RECV | OP_RECVMSG | OP_SEND
+            )
+        {
+            return Err(EOPNOTSUPP);
+        }
+        let prio = match self.opcode {
+            OP_READ | OP_WRITE | OP_READV | OP_WRITEV | OP_READ_FIXED | OP_WRITE_FIXED => u16::MAX,
+            OP_SEND | OP_SENDMSG => RECVSEND_POLL_FIRST,
+            OP_RECV | OP_RECVMSG => RECVSEND_POLL_FIRST | RECV_MULTISHOT,
+            OP_ACCEPT => ACCEPT_MULTISHOT | ACCEPT_DONTWAIT | ACCEPT_POLL_FIRST,
+            _ => 0,
+        };
+        if self.ioprio & !prio != 0 || self.personality != 0 {
+            return Err(EINVAL);
+        }
+        match self.opcode {
+            OP_PROVIDE_BUFFERS => {
+                if self.op_flags != 0 || self.file_index != 0 {
+                    return Err(EINVAL);
+                }
+                let n = self.fd as u32 as u64;
+                if n == 0 || n > MAX_BIDS {
+                    return Err(E2BIG);
+                }
+                let size = n * self.len as u64;
+                self.addr.checked_add(size).ok_or(EOVERFLOW)?;
+                if !uaccess::access_ok(self.addr, size) {
+                    return Err(EFAULT);
+                }
+                if self.off >= MAX_BIDS {
+                    return Err(E2BIG);
+                }
+                if self.off + n > MAX_BIDS || self.len == 0 {
+                    return Err(EINVAL);
+                }
+            }
+            OP_REMOVE_BUFFERS => {
+                let n = self.fd as u32 as u64;
+                if self.op_flags != 0
+                    || self.addr != 0
+                    || self.len != 0
+                    || self.off != 0
+                    || self.file_index != 0
+                    || n == 0
+                    || n > MAX_BIDS
+                {
+                    return Err(EINVAL);
+                }
+            }
+            OP_READ_MULTISHOT if !self.select() || self.len != 0 => return Err(EINVAL),
+            OP_READV if self.select() && self.len != 1 => return Err(EINVAL),
+            OP_RECV | OP_RECVMSG
+                if self.ioprio & RECV_MULTISHOT != 0
+                    && (!self.select() || self.op_flags & MSG_WAITALL != 0) =>
+            {
+                return Err(EINVAL);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -273,6 +376,109 @@ struct Pending {
     chain: VecDeque<Sqe>,
 }
 
+/// A buffer group (sqe->buf_group).
+enum Group {
+    /// IORING_OP_PROVIDE_BUFFERS: (address, length, id), taken in order.
+    List(VecDeque<(u64, u32, u16)>),
+    Ring(BufRing),
+}
+
+/// A ring of buffers the process fills (struct io_uring_buf_ring).
+#[derive(Clone)]
+struct BufRing {
+    mem: BufMem,
+    entries: u16,
+    head: u16,
+    /// IOU_PBUF_RING_INC: a buffer is used up a part at a time.
+    inc: bool,
+    /// With `inc`, a buffer with less than this left counts as used up.
+    min_left: u32,
+}
+
+#[derive(Clone)]
+enum BufMem {
+    User(u64),
+    /// IOU_PBUF_RING_MMAP.
+    Kernel(Arc<MappedPages>),
+}
+
+impl BufRing {
+    /// The entry at `head`, if the process has added it.
+    fn peek(&self) -> KResult<Option<(u64, u32, u16)>> {
+        let tail = match &self.mem {
+            BufMem::User(a) => uaccess::read::<u16>(a + 14)?,
+            BufMem::Kernel(p) => unsafe {
+                core::ptr::read_volatile(crate::phys_to_virt(p.page(0)).add(14) as *const u16)
+            },
+        };
+        if tail == self.head {
+            return Ok(None);
+        }
+        fence(Ordering::Acquire);
+        let [addr, w] = match &self.mem {
+            BufMem::User(a) => uaccess::read::<[u64; 2]>(a + self.at())?,
+            BufMem::Kernel(p) => unsafe { core::ptr::read_volatile(kptr(p, self.at())) },
+        };
+        Ok(Some((addr, w as u32, (w >> 32) as u16)))
+    }
+
+    /// Offset of the entry at `head`.
+    fn at(&self) -> u64 {
+        (self.head & (self.entries - 1)) as u64 * 16
+    }
+
+    /// Use `n` bytes of the entry at `head`; whether it is used up.
+    fn consume(&mut self, n: u32) -> KResult<bool> {
+        if self.inc {
+            let Some((addr, len, _)) = self.peek()? else {
+                return Ok(true);
+            };
+            let used = n.min(len);
+            let left = match len - used {
+                left if left < self.min_left => 0,
+                left => left,
+            };
+            let at = self.at();
+            // A used-up buffer keeps its address.
+            let addr = if left > 0 { addr + used as u64 } else { addr };
+            match &self.mem {
+                BufMem::User(a) => {
+                    uaccess::write::<u64>(a + at, addr)?;
+                    uaccess::write::<u32>(a + at + 8, left)?;
+                }
+                BufMem::Kernel(p) => unsafe {
+                    let e = kptr(p, at) as *mut u64;
+                    core::ptr::write_volatile(e, addr);
+                    core::ptr::write_volatile(e.add(1) as *mut u32, left);
+                },
+            }
+            if left > 0 {
+                return Ok(false);
+            }
+        }
+        self.head = self.head.wrapping_add(1);
+        Ok(true)
+    }
+}
+
+fn kptr(p: &MappedPages, off: u64) -> *const [u64; 2] {
+    unsafe {
+        crate::phys_to_virt(p.page((off / PAGE) as usize)).add((off % PAGE) as usize)
+            as *const [u64; 2]
+    }
+}
+
+/// A provided buffer picked for a request.
+#[derive(Clone, Copy)]
+struct Picked {
+    addr: u64,
+    /// What the request may use of it, and its whole length.
+    len: u64,
+    full: u32,
+    bid: u16,
+    ring: bool,
+}
+
 struct Inner {
     sq_head: u32,
     cq_tail: u32,
@@ -282,6 +488,7 @@ struct Inner {
     pending: Vec<Pending>,
     bufs: Vec<(u64, u64)>,
     files: Option<Vec<Option<Arc<File>>>>,
+    groups: BTreeMap<u16, Group>,
     eventfd: Option<(Arc<File>, bool)>,
     /// Completions since the eventfd was last signalled (once per commit).
     efd_due: bool,
@@ -531,7 +738,8 @@ impl Ring {
     /// blocking.
     fn needs(&self, sqe: &Sqe) -> Option<u16> {
         match sqe.opcode {
-            OP_READ | OP_READV | OP_READ_FIXED | OP_RECV | OP_RECVMSG | OP_ACCEPT => Some(POLLIN),
+            OP_READ | OP_READV | OP_READ_FIXED | OP_READ_MULTISHOT | OP_RECV | OP_RECVMSG
+            | OP_ACCEPT => Some(POLLIN),
             OP_WRITE | OP_WRITEV | OP_WRITE_FIXED | OP_SEND | OP_SENDMSG => Some(POLLOUT),
             _ => None,
         }
@@ -549,7 +757,8 @@ fn read_timespec(addr: u64) -> KResult<u64> {
 }
 
 enum Outcome {
-    Done(i32),
+    /// The result and the completion's flags.
+    Done(i32, u32),
     /// Not ready: wait for this, then retry.
     Later(Wait),
 }
@@ -560,24 +769,331 @@ impl Ring {
     fn issue(&self, sqe: &Sqe) -> Outcome {
         match self.issue_inner(sqe) {
             Ok(o) => o,
-            Err(e) => Outcome::Done(-e.0),
+            Err(e) => Outcome::Done(-e.0, 0),
         }
     }
 
-    fn issue_inner(&self, sqe: &Sqe) -> KResult<Outcome> {
-        let done = |r: KResult<u64>| -> KResult<Outcome> { Ok(Outcome::Done(r? as i32)) };
-        let fd = sqe.fd;
-        // A stream that isn't ready: wait (poll-armed retry), unless the
-        // file is non-blocking (-EAGAIN, as Linux).
-        if let Some(ev) = self.needs(sqe) {
-            let f = self.file(&self.inner.lock(), sqe)?;
-            if f.node.is_stream() && f.node.poll() & (ev | POLLERR | POLLHUP) == 0 {
-                let dontwait = sqe.op_flags & 0x40 != 0 && matches!(sqe.opcode, OP_RECV | OP_SEND);
-                if f.nonblock() || dontwait {
+    /// Whether the request must wait for its file first (None: it can run
+    /// now): armed on poll, or EAGAIN for a non-blocking file, as Linux.
+    fn unready(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Option<Outcome>> {
+        let Some(ev) = self.needs(sqe) else {
+            return Ok(None);
+        };
+        // Not open for this: the read or write itself fails (EBADF).
+        let mode = if ev == POLLIN {
+            f.readable()
+        } else {
+            f.writable()
+        };
+        if !mode || !f.node.is_stream() || f.node.poll() & (ev | POLLERR | POLLHUP) != 0 {
+            return Ok(None);
+        }
+        let dontwait = match sqe.opcode {
+            OP_RECV | OP_SEND | OP_RECVMSG | OP_SENDMSG => sqe.op_flags & MSG_DONTWAIT != 0,
+            OP_ACCEPT => sqe.ioprio & ACCEPT_DONTWAIT != 0,
+            _ => false,
+        };
+        if f.nonblock() || dontwait {
+            return Err(EAGAIN);
+        }
+        Ok(Some(Outcome::Later(Wait::Ready(f.clone(), ev))))
+    }
+
+    /// Take a buffer from `sqe`'s group for up to `len` bytes (0: all of
+    /// it). Ring buffers stay in the ring until `used`.
+    fn pick(&self, sqe: &Sqe, len: u64) -> KResult<Picked> {
+        let ring = {
+            let mut i = self.inner.lock();
+            match i.groups.get_mut(&sqe.buf_index).ok_or(ENOBUFS)? {
+                Group::List(l) => Err(l.pop_front().ok_or(ENOBUFS)?),
+                Group::Ring(r) => Ok(r.clone()),
+            }
+        };
+        let (from_ring, (addr, full, bid)) = match ring {
+            Err(b) => (false, b),
+            // Unlocked: reading the process's memory may fault.
+            Ok(r) => (true, r.peek()?.ok_or(ENOBUFS)?),
+        };
+        let len = if len == 0 || len > full as u64 {
+            full as u64
+        } else {
+            len
+        };
+        Ok(Picked {
+            addr,
+            len,
+            full,
+            bid,
+            ring: from_ring,
+        })
+    }
+
+    /// Give back a buffer the request did not use.
+    fn unpick(&self, sqe: &Sqe, b: Picked) {
+        if let Some(Group::List(l)) = self.inner.lock().groups.get_mut(&sqe.buf_index) {
+            l.push_front((b.addr, b.full, b.bid));
+        }
+    }
+
+    /// The request used `n` bytes of its buffer: the completion's flags.
+    fn used(&self, sqe: &Sqe, b: Picked, n: u32) -> u32 {
+        let flags = CQE_F_BUFFER | (b.bid as u32) << 16;
+        let ring = match self.inner.lock().groups.get(&sqe.buf_index) {
+            Some(Group::Ring(r)) => Some(r.clone()),
+            _ => None,
+        };
+        let Some(mut r) = ring else { return flags };
+        let whole = r.consume(n).unwrap_or(true);
+        if let Some(Group::Ring(g)) = self.inner.lock().groups.get_mut(&sqe.buf_index) {
+            g.head = r.head;
+        }
+        if whole { flags } else { flags | CQE_F_BUF_MORE }
+    }
+
+    /// Post a multishot request's completion with more to come; false when
+    /// the CQ is full, which ends the request.
+    fn post_more(&self, sqe: &Sqe, res: i32, flags: u32) -> bool {
+        let mut i = self.inner.lock();
+        if !i.overflow.is_empty() || self.cq_ready(&i) >= self.cq_entries {
+            return false;
+        }
+        self.post(&mut i, sqe.user_data, res, flags | CQE_F_MORE);
+        true
+    }
+
+    /// RECV and RECVMSG: with their own or a provided buffer, once or
+    /// multishot.
+    fn recv(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        let sock = f.node.as_socket().ok_or(ENOTSOCK)?;
+        let msg = sqe.opcode == OP_RECVMSG;
+        let multi = sqe.ioprio & RECV_MULTISHOT != 0;
+        let want = if msg && sqe.select() {
+            net::msghdr_len(sqe.addr)?
+        } else {
+            sqe.len as u64
+        };
+        loop {
+            // The buffer comes first: none is ENOBUFS even with no data.
+            let b = if sqe.select() {
+                Some(self.pick(sqe, want)?)
+            } else {
+                None
+            };
+            let back = || {
+                if let Some(b) = b {
+                    self.unpick(sqe, b);
+                }
+            };
+            match self.unready(sqe, f) {
+                Ok(None) => {}
+                r => {
+                    back();
+                    return r.map(|o| o.unwrap());
+                }
+            }
+            // The received length, and the completion's (multishot
+            // recvmsg adds its header).
+            let r = match b {
+                Some(b) if msg && multi => {
+                    net::recvmsg_multishot(f, sqe.addr, sqe.op_flags, (b.addr, b.len))
+                }
+                Some(b) if msg => {
+                    net::recvmsg_into(f, sqe.addr, sqe.op_flags, (b.addr, b.len)).map(|n| (n, n))
+                }
+                None if msg => net::recvmsg_file(f, sqe.addr, sqe.op_flags).map(|n| (n, n)),
+                _ => {
+                    let (addr, len) = b.map_or((sqe.addr, want), |b| (b.addr, b.len));
+                    net::recvfrom_file(f, addr, len, sqe.op_flags, 0, 0).map(|n| (n, n))
+                }
+            };
+            let (n, res) = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    back();
+                    return Err(e);
+                }
+            };
+            let inq = sock.inq();
+            let mut flags = if inq.is_some_and(|q| q > 0) {
+                CQE_F_SOCK_NONEMPTY
+            } else {
+                0
+            };
+            if n == 0 && res == 0 {
+                back();
+                return Ok(Outcome::Done(0, flags));
+            }
+            if let Some(b) = b {
+                flags |= self.used(sqe, b, res as u32);
+            }
+            if !multi || n == 0 || !self.post_more(sqe, res as i32, flags) {
+                return Ok(Outcome::Done(res as i32, flags));
+            }
+            // Known to be empty: wait. Unknown (datagrams): try again.
+            if inq == Some(0) {
+                if f.nonblock() || sqe.op_flags & MSG_DONTWAIT != 0 {
                     return Err(EAGAIN);
                 }
-                return Ok(Outcome::Later(Wait::Ready(f, ev)));
+                return Ok(Outcome::Later(Wait::Ready(f.clone(), POLLIN)));
             }
+        }
+    }
+
+    /// Reads into a provided buffer (READ, READV, READ_MULTISHOT).
+    fn read_picked(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        let multi = sqe.opcode == OP_READ_MULTISHOT;
+        if multi && !f.node.is_stream() {
+            return Err(EBADFD);
+        }
+        sfs::rwf_check(sqe.op_flags)?;
+        let want = if sqe.opcode == OP_READV {
+            uaccess::read::<u64>(sqe.addr + 8)?
+        } else {
+            sqe.len as u64
+        };
+        let b = self.pick(sqe, want)?;
+        match self.unready(sqe, f) {
+            Ok(None) => {}
+            r => {
+                self.unpick(sqe, b);
+                return r.map(|o| o.unwrap());
+            }
+        }
+        let off = (sqe.off != u64::MAX).then_some(sqe.off as i64);
+        match sfs::file_rw(f, false, false, b.addr, b.len, off) {
+            Ok(n) if !multi => Ok(Outcome::Done(n as i32, self.used(sqe, b, n as u32))),
+            Ok(n) if n > 0 => {
+                let flags = self.used(sqe, b, n as u32);
+                if !self.post_more(sqe, n as i32, flags) {
+                    return Ok(Outcome::Done(n as i32, flags));
+                }
+                if f.nonblock() {
+                    return Err(EAGAIN);
+                }
+                Ok(Outcome::Later(Wait::Ready(f.clone(), POLLIN)))
+            }
+            // A failed read reports and loses a list's buffer; a ring's
+            // stays, unreported.
+            Err(e) if !multi && e != EAGAIN && !b.ring => {
+                Ok(Outcome::Done(-e.0, self.used(sqe, b, 0)))
+            }
+            r => {
+                self.unpick(sqe, b);
+                r.map(|n| Outcome::Done(n as i32, 0))
+            }
+        }
+    }
+
+    fn send(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        f.node.as_socket().ok_or(ENOTSOCK)?;
+        let b = if sqe.select() {
+            Some(self.pick(sqe, sqe.len as u64)?)
+        } else {
+            None
+        };
+        match self.unready(sqe, f) {
+            Ok(None) => {}
+            r => {
+                if let Some(b) = b {
+                    self.unpick(sqe, b);
+                }
+                return r.map(|o| o.unwrap());
+            }
+        }
+        let (addr, len) = match b {
+            // Linux sends all of a list's buffer, whatever the length.
+            Some(b) if !b.ring => (b.addr, b.full as u64),
+            Some(b) => (b.addr, b.len),
+            None => (sqe.addr, sqe.len as u64),
+        };
+        // addr2 and addr_len: a destination.
+        let flags = sqe.op_flags | MSG_NOSIGNAL;
+        let alen = sqe.file_index as u16 as u32;
+        let res = match net::sendto_file(f, addr, len, flags, sqe.off, alen) {
+            Ok(n) => n as i32,
+            Err(e) => -e.0,
+        };
+        // Sent or failed, the buffer is used.
+        let flags = b.map_or(0, |b| self.used(sqe, b, res.max(0) as u32));
+        Ok(Outcome::Done(res, flags))
+    }
+
+    fn accept(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        if sqe.file_index != 0 {
+            return Err(EINVAL);
+        }
+        let more = || {
+            let left =
+                f.node.as_socket().is_some_and(|s| s.is_tcp()) && f.node.poll() & POLLIN != 0;
+            if left { CQE_F_SOCK_NONEMPTY } else { 0 }
+        };
+        loop {
+            if let Some(o) = self.unready(sqe, f)? {
+                return Ok(o);
+            }
+            let fd = net::accept_file(f, sqe.addr, sqe.off, sqe.op_flags)? as i32;
+            let flags = more();
+            if sqe.ioprio & ACCEPT_MULTISHOT == 0 || !self.post_more(sqe, fd, flags) {
+                return Ok(Outcome::Done(fd, flags));
+            }
+        }
+    }
+
+    /// PROVIDE_BUFFERS and REMOVE_BUFFERS.
+    fn buffers(&self, sqe: &Sqe) -> KResult<u64> {
+        let mut i = self.inner.lock();
+        let n = sqe.fd as u32;
+        if sqe.opcode == OP_REMOVE_BUFFERS {
+            return match i.groups.get_mut(&sqe.buf_index).ok_or(ENOENT)? {
+                Group::List(l) => {
+                    let n = l.len().min(n as usize);
+                    l.drain(..n);
+                    Ok(n as u64)
+                }
+                Group::Ring(_) => Err(EINVAL),
+            };
+        }
+        let g = i
+            .groups
+            .entry(sqe.buf_index)
+            .or_insert_with(|| Group::List(VecDeque::new()));
+        let Group::List(l) = g else {
+            return Err(EINVAL);
+        };
+        let len = sqe.len.min(uaccess::MAX_RW_COUNT as u32);
+        for k in 0..n {
+            // struct io_buffer_list counts them in 16 bits.
+            if l.len() >= u16::MAX as usize {
+                return if k > 0 { Ok(0) } else { Err(EOVERFLOW) };
+            }
+            let addr = sqe.addr + k as u64 * sqe.len as u64;
+            l.push_back((addr, len, (sqe.off + k as u64) as u16));
+        }
+        Ok(0)
+    }
+
+    fn issue_inner(&self, sqe: &Sqe) -> KResult<Outcome> {
+        let done = |r: KResult<u64>| -> KResult<Outcome> { Ok(Outcome::Done(r? as i32, 0)) };
+        let fd = sqe.fd;
+        let file = || self.file(&self.inner.lock(), sqe);
+        if self.needs(sqe).is_some() {
+            let f = file()?;
+            match sqe.opcode {
+                OP_RECV | OP_RECVMSG => return self.recv(sqe, &f),
+                OP_SEND => return self.send(sqe, &f),
+                OP_ACCEPT => return self.accept(sqe, &f),
+                _ if sqe.select() => return self.read_picked(sqe, &f),
+                _ => {}
+            }
+            if let Some(o) = self.unready(sqe, &f)? {
+                return Ok(o);
+            }
+        }
+        // These would take the slot number for a descriptor.
+        if sqe.flags & SQE_FIXED_FILE != 0
+            && matches!(sqe.opcode, OP_SPLICE | OP_TEE | OP_FGETXATTR | OP_FSETXATTR)
+        {
+            return Err(EINVAL);
         }
         match sqe.opcode {
             OP_NOP => {
@@ -614,14 +1130,14 @@ impl Ring {
                 f.node.fsync()?;
                 done(Ok(0))
             }
-            OP_SYNC_FILE_RANGE => done(crate::syscall::fs::sys_sync_file_range(
-                fd,
+            OP_SYNC_FILE_RANGE => done(sfs::sync_file_range_file(
+                &*file()?,
                 sqe.off as i64,
                 sqe.len as i64,
                 sqe.op_flags,
             )),
-            OP_FALLOCATE => done(sfs::sys_fallocate(
-                fd,
+            OP_FALLOCATE => done(sfs::fallocate_file(
+                &*file()?,
                 sqe.len as i32,
                 sqe.off as i64,
                 sqe.addr as i64,
@@ -659,9 +1175,8 @@ impl Ring {
                 done(sfs::sys_close(fd))
             }
             OP_STATX => done(sfs::sys_statx(fd, sqe.addr, sqe.op_flags, sqe.len, sqe.off)),
-            OP_FADVISE => done(sfs::sys_fadvise64(
-                fd,
-                sqe.off as i64,
+            OP_FADVISE => done(sfs::fadvise_file(
+                &*file()?,
                 sqe.len as i64,
                 sqe.op_flags as i32,
             )),
@@ -691,7 +1206,7 @@ impl Ring {
                 if sqe.addr != 0 || sqe.len != 0 || sqe.op_flags != 0 {
                     return Err(EINVAL);
                 }
-                done(sfs::sys_ftruncate(fd, sqe.off as i64))
+                done(sfs::ftruncate_file(&file()?, sqe.off as i64))
             }
             OP_FGETXATTR | OP_GETXATTR | OP_FSETXATTR | OP_SETXATTR => {
                 use crate::syscall::xattr::{Target, sys_getxattr, sys_setxattr};
@@ -712,53 +1227,21 @@ impl Ring {
                     ))
                 }
             }
-            OP_SEND => done(crate::syscall::net::sys_sendto(
-                fd,
+            OP_SENDMSG => done(net::sendmsg_file(
+                &*file()?,
                 sqe.addr,
-                sqe.len as u64,
-                sqe.op_flags,
-                0,
-                0,
+                sqe.op_flags | MSG_NOSIGNAL,
             )),
-            OP_RECV => done(crate::syscall::net::sys_recvfrom(
-                fd,
-                sqe.addr,
-                sqe.len as u64,
-                sqe.op_flags,
-                0,
-                0,
-            )),
-            OP_SENDMSG => done(crate::syscall::net::sys_sendmsg(fd, sqe.addr, sqe.op_flags)),
-            OP_RECVMSG => done(crate::syscall::net::sys_recvmsg(fd, sqe.addr, sqe.op_flags)),
-            OP_ACCEPT => {
-                if sqe.file_index != 0 {
-                    return Err(EINVAL);
-                }
-                done(crate::syscall::net::sys_accept4(
-                    fd,
-                    sqe.addr,
-                    sqe.off,
-                    sqe.op_flags,
-                ))
-            }
-            OP_CONNECT => done(crate::syscall::net::sys_connect(
-                fd,
-                sqe.addr,
-                sqe.off as u32,
-            )),
-            OP_SHUTDOWN => done(crate::syscall::net::sys_shutdown(fd, sqe.len)),
+            OP_CONNECT => done(net::connect_file(&*file()?, sqe.addr, sqe.off as u32)),
+            OP_SHUTDOWN => done(net::shutdown_file(&*file()?, sqe.len)),
             OP_SOCKET => {
                 if sqe.op_flags != 0 || sqe.file_index != 0 {
                     return Err(EINVAL);
                 }
-                done(crate::syscall::net::sys_socket(
-                    fd as u32,
-                    sqe.off as u32,
-                    sqe.len,
-                ))
+                done(net::sys_socket(fd as u32, sqe.off as u32, sqe.len))
             }
-            OP_BIND => done(crate::syscall::net::sys_bind(fd, sqe.addr, sqe.off as u32)),
-            OP_LISTEN => done(crate::syscall::net::sys_listen(fd, sqe.len as i32)),
+            OP_BIND => done(net::bind_file(&*file()?, sqe.addr, sqe.off as u32)),
+            OP_LISTEN => done(net::listen_file(&*file()?, sqe.len as i32)),
             OP_EPOLL_CTL => done(sfs::sys_epoll_ctl(
                 fd,
                 sqe.len as i32,
@@ -785,6 +1268,7 @@ impl Ring {
                     sqe.op_flags,
                 ))
             }
+            OP_PROVIDE_BUFFERS | OP_REMOVE_BUFFERS => done(self.buffers(sqe)),
             OP_PIPE => done(sfs::sys_pipe2(sqe.addr, sqe.op_flags)),
             OP_FILES_UPDATE => {
                 let mut i = self.inner.lock();
@@ -939,7 +1423,7 @@ impl Ring {
     fn finish(
         &self,
         sqe: Sqe,
-        res: i32,
+        (res, flags): (i32, u32),
         mut chain: VecDeque<Sqe>,
         deferred: &mut VecDeque<VecDeque<Sqe>>,
         link_timeout: Option<u64>,
@@ -947,7 +1431,7 @@ impl Ring {
         {
             let mut i = self.inner.lock();
             if !(res >= 0 && sqe.flags & SQE_CQE_SKIP_SUCCESS != 0) {
-                self.post(&mut i, sqe.user_data, res, 0);
+                self.post(&mut i, sqe.user_data, res, flags);
             }
             // Its link timeout, armed or not, is cancelled.
             let armed = i.pending.iter().position(|p| {
@@ -995,7 +1479,7 @@ impl Ring {
                         }
                         _ => None,
                     };
-                    self.finish(sqe, -e.0, chain, deferred, lt);
+                    self.finish(sqe, (-e.0, 0), chain, deferred, lt);
                     return;
                 }
                 Ok(punt) if punt || sqe.flags & SQE_ASYNC != 0 => {
@@ -1012,9 +1496,13 @@ impl Ring {
             _ => None,
         };
         match self.issue(&sqe) {
-            Outcome::Done(r) => {
-                self.finish(sqe, r, chain, deferred, link_timeout.map(|t| t.user_data))
-            }
+            Outcome::Done(r, flags) => self.finish(
+                sqe,
+                (r, flags),
+                chain,
+                deferred,
+                link_timeout.map(|t| t.user_data),
+            ),
             Outcome::Later(w) => {
                 let mut i = self.inner.lock();
                 if let Some(t) = link_timeout {
@@ -1109,7 +1597,7 @@ impl Ring {
                             chain: next.chain,
                         });
                     } else {
-                        self.finish(next.sqe, m as i32, next.chain, &mut deferred, None);
+                        self.finish(next.sqe, (m as i32, 0), next.chain, &mut deferred, None);
                     }
                 }
                 Wait::Timeout(..) => {
@@ -1130,7 +1618,7 @@ impl Ring {
                             }
                         }
                     } else {
-                        self.finish(next.sqe, etime, next.chain, &mut deferred, None);
+                        self.finish(next.sqe, (etime, 0), next.chain, &mut deferred, None);
                     }
                 }
             }
@@ -1191,15 +1679,9 @@ impl Ring {
             submitted += 1;
             // io_init_req: a bad request fails at submission, ending it
             // (unless IORING_SETUP_SUBMIT_ALL).
-            let bad = sqe.opcode >= OP_LAST
-                || !SUPPORTED.contains(&sqe.opcode)
-                || sqe.flags & 0x80 != 0
-                || sqe.flags & SQE_BUFFER_SELECT != 0
-                || sqe.personality != 0;
-            if bad {
+            if let Err(e) = sqe.validate() {
                 let mut i = self.inner.lock();
-                let res = -EINVAL.0;
-                self.post(&mut i, sqe.user_data, res, 0);
+                self.post(&mut i, sqe.user_data, -e.0, 0);
                 for s in chain.drain(..) {
                     self.post(&mut i, s.user_data, -ECANCELED.0, 0);
                 }
@@ -1259,9 +1741,23 @@ impl Node for Ring {
         }
         m
     }
+    fn mmap_node(&self, off: u64, _l: u64, _p: u32, _s: bool) -> KResult<Option<Arc<dyn Node>>> {
+        if off & OFF_MASK != OFF_PBUF_RING {
+            return Ok(None);
+        }
+        let bgid = ((off & !OFF_MASK) >> OFF_PBUF_SHIFT) as u16;
+        match self.inner.lock().groups.get(&bgid) {
+            Some(Group::Ring(BufRing {
+                mem: BufMem::Kernel(p),
+                ..
+            })) => Ok(Some(p.clone())),
+            // From io_uring_get_unmapped_area.
+            _ => Err(ENOMEM),
+        }
+    }
     fn mmap_check(&self, off: u64, _len: u64) -> KResult<()> {
         match off & OFF_MASK {
-            OFF_SQ_RING | OFF_CQ_RING | OFF_SQES => Ok(()),
+            OFF_SQ_RING | OFF_CQ_RING | OFF_SQES | OFF_PBUF_RING => Ok(()),
             _ => Err(EINVAL),
         }
     }
@@ -1404,6 +1900,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
             pending: Vec::new(),
             bufs: Vec::new(),
             files: None,
+            groups: BTreeMap::new(),
             eventfd: None,
             efd_due: false,
             later: Vec::new(),
@@ -1587,6 +2084,104 @@ const REG_FILES_UPDATE: u32 = 6;
 const REG_EVENTFD_ASYNC: u32 = 7;
 const REG_PROBE: u32 = 8;
 const REG_ENABLE_RINGS: u32 = 12;
+const REG_PBUF_RING: u32 = 22;
+const UNREG_PBUF_RING: u32 = 23;
+const REG_PBUF_STATUS: u32 = 26;
+
+const PBUF_RING_MMAP: u16 = 1;
+const PBUF_RING_INC: u16 = 2;
+
+impl Ring {
+    /// IORING_REGISTER_PBUF_RING (struct io_uring_buf_reg).
+    fn register_pbuf(&self, arg: u64) -> KResult<u64> {
+        let r: [u64; 5] = uaccess::read(arg)?;
+        let (addr, entries) = (r[0], r[1] as u32);
+        let (bgid, flags) = ((r[1] >> 32) as u16, (r[1] >> 48) as u16);
+        let min_left = r[2] as u32;
+        if r[2] >> 32 != 0
+            || r[3..].iter().any(|&x| x != 0)
+            || min_left != 0 && flags & PBUF_RING_INC == 0
+            || flags & !(PBUF_RING_MMAP | PBUF_RING_INC) != 0
+            || !entries.is_power_of_two()
+            || entries >= 65536
+        {
+            return Err(EINVAL);
+        }
+        let taken = |i: &Inner| match i.groups.get(&bgid) {
+            Some(Group::Ring(_)) => true,
+            Some(Group::List(l)) => !l.is_empty(),
+            None => false,
+        };
+        if taken(&self.inner.lock()) {
+            return Err(EEXIST);
+        }
+        let size = entries as u64 * 16;
+        let mem = if flags & PBUF_RING_MMAP != 0 {
+            let pages = alloc_frames(size.div_ceil(PAGE))?;
+            let first = (OFF_PBUF_RING | (bgid as u64) << OFF_PBUF_SHIFT) / PAGE;
+            let m = MappedPages::at(&pages, self.stat(), first);
+            // The node holds its own references.
+            for p in pages {
+                frame::decref(p);
+            }
+            BufMem::Kernel(m)
+        } else {
+            if addr == 0 {
+                return Err(EFAULT);
+            }
+            if addr % PAGE != 0 {
+                return Err(EINVAL);
+            }
+            // Linux pins the pages here: each must be there and writable.
+            for k in 0..size.div_ceil(PAGE) {
+                let b: u8 = uaccess::read(addr + k * PAGE)?;
+                uaccess::write(addr + k * PAGE, b)?;
+            }
+            BufMem::User(addr)
+        };
+        let mut i = self.inner.lock();
+        if taken(&i) {
+            return Err(EEXIST);
+        }
+        let ring = BufRing {
+            mem,
+            entries: entries as u16,
+            head: 0,
+            inc: flags & PBUF_RING_INC != 0,
+            min_left,
+        };
+        i.groups.insert(bgid, Group::Ring(ring));
+        Ok(0)
+    }
+
+    fn unregister_pbuf(&self, arg: u64) -> KResult<u64> {
+        let r: [u64; 5] = uaccess::read(arg)?;
+        let (bgid, flags) = ((r[1] >> 32) as u16, (r[1] >> 48) as u16);
+        if r[2..].iter().any(|&x| x != 0) || flags != 0 {
+            return Err(EINVAL);
+        }
+        let mut i = self.inner.lock();
+        match i.groups.get(&bgid).ok_or(ENOENT)? {
+            Group::Ring(_) => i.groups.remove(&bgid),
+            Group::List(_) => return Err(EINVAL),
+        };
+        Ok(0)
+    }
+
+    /// IORING_REGISTER_PBUF_STATUS (struct io_uring_buf_status).
+    fn pbuf_status(&self, arg: u64) -> KResult<u64> {
+        let r: [u32; 10] = uaccess::read(arg)?;
+        if r[2..].iter().any(|&x| x != 0) {
+            return Err(EINVAL);
+        }
+        let head = match self.inner.lock().groups.get(&(r[0] as u16)).ok_or(ENOENT)? {
+            Group::Ring(b) => b.head,
+            Group::List(_) => return Err(EINVAL),
+        };
+        uaccess::write::<u32>(arg + 4, head as u32)?;
+        Ok(0)
+    }
+}
 
 /// io_uring_register(2).
 pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64> {
@@ -1598,6 +2193,16 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
     }
     let (f, ()) = ring_of(fd)?;
     let ring = f.node.as_any().downcast_ref::<Ring>().unwrap();
+    if matches!(op, REG_PBUF_RING | UNREG_PBUF_RING | REG_PBUF_STATUS) {
+        if arg == 0 || nr != 1 {
+            return Err(EINVAL);
+        }
+        return match op {
+            REG_PBUF_RING => ring.register_pbuf(arg),
+            UNREG_PBUF_RING => ring.unregister_pbuf(arg),
+            _ => ring.pbuf_status(arg),
+        };
+    }
     let mut i = ring.inner.lock();
     match op {
         REG_BUFFERS => {

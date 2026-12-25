@@ -328,8 +328,10 @@ pub fn load(
             .to_string();
         let t = crate::task::current();
         let fsx = t.fs().lock().clone();
-        let inode = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?.node;
+        let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?;
+        let inode = r.node;
         crate::fs::perm::may_exec(&*inode)?;
+        crate::fs::touch_atime(&*inode, || r.path);
         let ielf = parse(&inode)?;
         let (ilo, ihi) = load_bias_span(&ielf);
         let ibase = if ielf.ty == ET_DYN {
@@ -543,6 +545,7 @@ pub fn resolve_script(
     for _ in 0..6 {
         let mut head = [0u8; crate::fs::binfmt_misc::BUF];
         let n = node.read_at(0, &mut head, false)?;
+        crate::fs::touch_atime(&*node, || cur.clone());
         let misc = crate::fs::binfmt_misc::find(&head, &path);
         if misc.is_none() && (n < 2 || &head[..2] != b"#!") {
             return Ok(Script {
