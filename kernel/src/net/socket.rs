@@ -423,6 +423,7 @@ const TCP_LINGER2: i32 = 8;
 const TCP_DEFER_ACCEPT: i32 = 9;
 const TCP_WINDOW_CLAMP: i32 = 10;
 const TCP_QUICKACK: i32 = 12;
+const TCP_INFO: i32 = 11;
 const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
 const IP_TTL: i32 = 2;
@@ -2685,6 +2686,36 @@ impl SocketOps for InetSocket {
                 let mut v = int_opt(st.linger.0);
                 v.extend_from_slice(&st.linger.1.to_le_bytes());
                 v
+            }
+            (IPPROTO_TCP, TCP_INFO) => {
+                let ino = self.ino;
+                if st.listening {
+                    return Ok(self.ns.with(|s| {
+                        s.listen_q
+                            .get(&ino)
+                            .map_or_else(super::tcpinfo::unused, |q| {
+                                let ready = q
+                                    .handles
+                                    .iter()
+                                    .filter(|&&h| super::ListenQ::ready(&s.sockets, h));
+                                super::tcpinfo::listener(ready.count(), q.max)
+                            })
+                    }));
+                }
+                let Some(h) = st.handle else {
+                    return Ok(super::tcpinfo::unused());
+                };
+                let (pmtu, hdr) = match st.remote {
+                    Some(r) if r.addr.version() == smoltcp::wire::IpVersion::Ipv6 => {
+                        (self.path_mtu(r.addr), 60)
+                    }
+                    Some(r) => (self.path_mtu(r.addr), 40),
+                    None => (1500, 40),
+                };
+                self.ns.with(|s| {
+                    let t = s.sockets.get::<tcp::Socket>(h);
+                    super::tcpinfo::connection(t.state(), &t.info(), pmtu, hdr, super::now())
+                })
             }
             (IPPROTO_TCP, TCP_CONGESTION) => {
                 // TCP_CA_NAME_MAX bytes, NUL-padded.

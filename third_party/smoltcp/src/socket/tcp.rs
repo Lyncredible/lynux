@@ -251,13 +251,17 @@ impl RttEstimator {
         }
     }
 
-    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
+    /// Lynux: returns the round trip measured, if any.
+    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) -> Option<Duration> {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            let rtt = timestamp - sent_timestamp;
+            self.sample(rtt.total_millis() as u32);
             self.timestamp = None;
+            return Some(rtt);
         }
+        None
     }
 
     fn on_rto(&mut self) {
@@ -286,6 +290,75 @@ impl RttEstimator {
         }
         self.timestamp = None;
     }
+}
+
+/// Lynux: counts since the connection was opened, for TCP_INFO.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub segs_out: u32,
+    pub segs_in: u32,
+    pub data_segs_out: u32,
+    pub data_segs_in: u32,
+    /// Sequence space acknowledged, SYN (of an active open) and FIN too.
+    pub bytes_acked: u64,
+    /// In order, without the FIN.
+    pub bytes_received: u64,
+    /// With what was sent again.
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    pub total_retrans: u32,
+    /// Timeouts in a row, and since the start.
+    pub retransmits: u8,
+    pub total_rto: u16,
+    /// Zero-window probes not answered yet, and since the window closed.
+    pub probes: u8,
+    pub probe_backoff: u8,
+    pub out_of_order: u32,
+    /// The largest payload received.
+    pub max_seg_in: usize,
+    /// In microseconds; 0: not measured.
+    pub srtt: u32,
+    pub rttvar: u32,
+    pub min_rtt: u32,
+    pub last_data_sent: Option<Instant>,
+    pub last_data_recv: Option<Instant>,
+    pub last_ack_recv: Option<Instant>,
+    /// Negotiated, once `opened`.
+    pub opened: bool,
+    pub timestamps: bool,
+    pub sack: bool,
+    pub remote_win_scale: Option<u8>,
+    pub local_win_scale: u8,
+    /// The largest segment it may send, options taken off.
+    pub mss: usize,
+}
+
+impl Stats {
+    fn sample(&mut self, rtt: Duration) {
+        let rtt = (rtt.total_micros() as u32).max(1);
+        if self.srtt == 0 {
+            (self.srtt, self.rttvar, self.min_rtt) = (rtt, rtt / 2, rtt);
+        } else {
+            self.rttvar = (self.rttvar * 3 + self.srtt.abs_diff(rtt)) / 4;
+            self.srtt = ((self.srtt as u64 * 7 + rtt as u64) / 8).max(1) as u32;
+            self.min_rtt = self.min_rtt.min(rtt);
+        }
+    }
+}
+
+/// Lynux: the state TCP_INFO shows besides the counts.
+#[derive(Debug, Clone, Copy)]
+pub struct Info {
+    pub stats: Stats,
+    /// Milliseconds.
+    pub rto: u32,
+    pub in_flight: usize,
+    pub unsent: usize,
+    /// Congestion window, in octets.
+    pub cwnd: usize,
+    pub remote_window: usize,
+    pub local_window: usize,
+    pub fin_received: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -481,6 +554,7 @@ pub struct Socket<'a> {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
+    stats: Stats,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
@@ -608,6 +682,7 @@ impl<'a> Socket<'a> {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
+            stats: Stats::default(),
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
@@ -1006,6 +1081,7 @@ impl<'a> Socket<'a> {
         }
 
         self.reset();
+        self.stats = Stats::default();
         self.listen_endpoint = local_endpoint;
         self.tuple = None;
         self.set_state(State::Listen);
@@ -1095,6 +1171,7 @@ impl<'a> Socket<'a> {
         }
 
         self.reset();
+        self.stats = Stats::default();
         self.tuple = Some(Tuple {
             local: local_endpoint,
             remote: remote_endpoint,
@@ -1435,6 +1512,20 @@ impl<'a> Socket<'a> {
         self.tx_buffer.len()
     }
 
+    /// Lynux: what TCP_INFO shows.
+    pub fn info(&self) -> Info {
+        Info {
+            stats: self.stats,
+            rto: self.rtte.retransmission_timeout().total_millis() as u32,
+            in_flight: self.flight_size(),
+            unsent: self.unsent_queue(),
+            cwnd: self.congestion_controller.inner().window(),
+            remote_window: self.remote_win_len,
+            local_window: self.rx_buffer.window(),
+            fin_received: self.rx_fin_received,
+        }
+    }
+
     /// Return the amount of octets queued in the transmit buffer and not
     /// transmitted yet.
     pub fn unsent_queue(&self) -> usize {
@@ -1637,6 +1728,12 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+
+        self.stats.segs_in += 1;
+        let opening = self.state;
+        if !repr.payload.is_empty() {
+            self.stats.data_segs_in += 1;
+        }
 
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
@@ -2107,6 +2204,22 @@ impl<'a> Socket<'a> {
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
+        // Lynux: what was agreed on as the connection opened.
+        if !self.stats.opened && self.state != State::SynReceived {
+            self.stats.opened = true;
+            self.stats.timestamps = self.tsval_generator.is_some();
+            self.stats.sack = self.remote_has_sack;
+            self.stats.remote_win_scale = self.remote_win_scale;
+            self.stats.local_win_scale = self.remote_win_shift;
+            let options = if self.stats.timestamps { 12 } else { 0 };
+            let mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            self.stats.mss = mss.min(self.remote_mss) - options;
+        }
+        if repr.ack_number.is_some() {
+            self.stats.last_ack_recv = Some(cx.now());
+            self.stats.probes = 0;
+        }
+
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
         // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
         let scale = match repr.control {
@@ -2188,7 +2301,9 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_ack = Some(ack_number);
 
                     // Notify of fresh ACK
-                    self.rtte.on_ack(cx.now(), ack_number);
+                    if let Some(rtt) = self.rtte.on_ack(cx.now(), ack_number) {
+                        self.stats.sample(rtt);
+                    }
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
                         cx.now(),
@@ -2198,6 +2313,14 @@ impl<'a> Socket<'a> {
                     );
                 }
             };
+
+            // A passive open doesn't count the acknowledged SYN, as Linux.
+            if ack_number > self.local_seq_no {
+                if opening != State::SynReceived {
+                    self.stats.bytes_acked += (ack_number - self.local_seq_no) as u64;
+                }
+                self.stats.retransmits = 0;
+            }
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
@@ -2249,12 +2372,19 @@ impl<'a> Socket<'a> {
         }
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
+            self.stats.probe_backoff = 0;
             self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
 
         let payload_len = payload.len();
         if payload_len == 0 {
             return None;
+        }
+
+        self.stats.last_data_recv = Some(cx.now());
+        self.stats.max_seg_in = self.stats.max_seg_in.max(payload_len);
+        if payload_offset > 0 {
+            self.stats.out_of_order += 1;
         }
 
         let assembler_was_empty = self.assembler.is_empty();
@@ -2289,6 +2419,7 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+            self.stats.bytes_received += contig_len as u64;
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -2544,6 +2675,8 @@ impl<'a> Socket<'a> {
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
+                self.stats.retransmits = self.stats.retransmits.saturating_add(1);
+                self.stats.total_rto = self.stats.total_rto.saturating_add(1);
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2849,6 +2982,10 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+        // Linux counts no SYN|ACK: the connection isn't one yet.
+        if self.state != State::SynReceived {
+            self.stats.segs_out += 1;
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -2869,6 +3006,8 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
+            self.stats.probes = self.stats.probes.saturating_add(1);
+            self.stats.probe_backoff = self.stats.probe_backoff.saturating_add(1);
             return Ok(());
         }
 
@@ -2886,6 +3025,22 @@ impl<'a> Socket<'a> {
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
+
+        // Lynux: a segment starting below what was sent before goes out again.
+        let again = repr.segment_len() > 0
+            && self
+                .rtte
+                .max_seq_sent
+                .is_some_and(|max| repr.seq_number < max);
+        if again {
+            self.stats.total_retrans += 1;
+            self.stats.bytes_retrans += repr.payload.len() as u64;
+        }
+        if !repr.payload.is_empty() {
+            self.stats.data_segs_out += 1;
+            self.stats.bytes_sent += repr.payload.len() as u64;
+            self.stats.last_data_sent = Some(cx.now());
+        }
 
         if repr.segment_len() > 0 {
             self.rtte

@@ -869,6 +869,9 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
         None => ops(&f).getsockopt(level, name)?,
     };
     let len: u32 = uaccess::read(lenp)?;
+    if level == 6 && (len as i32) < 0 {
+        return Err(EINVAL);
+    }
     let n = (len as usize).min(v.len());
     uaccess::write_bytes(val, &v[..n])?;
     uaccess::write::<u32>(lenp, n as u32)?;
