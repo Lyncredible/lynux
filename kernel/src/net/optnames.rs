@@ -16,11 +16,12 @@ const SO_DOMAIN: i32 = 39;
 pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()> {
     let there = |b: bool| if b { Ok(()) } else { Err(ENOPROTOOPT) };
     if level == SOL_SOCKET {
-        // SO_INQ: unix sockets only.
-        if set && name == 84 {
-            return there(domain(s) == AF_UNIX);
-        }
-        return there(if set { sol_set(name) } else { sol_get(name) });
+        // SO_INQ: unix sockets only, as sockopt::set knows.
+        return there(if set {
+            sol_set(name) || name == 84
+        } else {
+            sol_get(name)
+        });
     }
     let dom = domain(s);
     if dom == AF_UNIX {

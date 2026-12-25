@@ -18,9 +18,7 @@ pub const SO_LOCK_FILTER: i32 = 44;
 pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_ATTACH_REUSEPORT_CBPF: i32 = 51;
 pub const SO_ATTACH_REUSEPORT_EBPF: i32 = 52;
-pub const SO_DETACH_REUSEPORT_BPF: i32 = 68;
-
-const SKF_AD_OFF: i32 = -0x1000;
+pub const SKF_AD_OFF: i32 = -0x1000;
 const SKF_NET_OFF: i32 = -0x100000;
 const SKF_LL_OFF: i32 = -0x200000;
 
@@ -452,7 +450,6 @@ impl SockFilter {
                 | SO_ATTACH_BPF
                 | SO_ATTACH_REUSEPORT_CBPF
                 | SO_ATTACH_REUSEPORT_EBPF
-                | SO_DETACH_REUSEPORT_BPF
         ) {
             return None;
         }
@@ -512,7 +509,6 @@ impl SockFilter {
                 let ebpf = self.ebpf.lock().take().is_some();
                 if classic || ebpf { Ok(()) } else { Err(ENOENT) }
             }
-            SO_DETACH_REUSEPORT_BPF => Err(ENOENT),
             _ => {
                 // SO_LOCK_FILTER
                 if self.locked.load(Ordering::SeqCst) && iv == 0 {

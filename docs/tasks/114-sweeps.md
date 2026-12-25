@@ -21,14 +21,15 @@ type x command):
   `optnames`, Linux output).
 - [ ] Options that exist but Lynux ignores are still accepted, and read
   back as 0.
-- [ ] SOL_SOCKET options kept for TCP and UDP only: raw, packet and netlink
-  sockets accept them and forget them (SO_REUSEADDR, SO_KEEPALIVE,
-  SO_PRIORITY, SO_MARK, SO_BINDTODEVICE, ...). IP and IPv6 options on raw
-  sockets likewise.
-- [ ] Wrong values: SO_PEERCRED on non-unix sockets, SO_BINDTODEVICE (empty),
-  SO_PEERNAME, SO_TIMESTAMPING (8 bytes), SO_INCOMING_NAPI_ID,
-  SO_MAX_PACING_RATE (~0), SO_MEMINFO (36 bytes), SO_COOKIE, SO_TXTIME,
-  SO_NETNS_COOKIE, SO_BUF_LOCK, default SO_SNDBUF and SO_RCVBUF.
+- [x] SOL_SOCKET options are checked and kept for every kind of socket
+  (`net/sockopt.rs`). Tests: `sockopts`, `sockvals` (match Linux).
+- [ ] Of those, still without their effect: SO_BINDTODEVICE, buffer sizes
+  (but packet sockets'), SO_PEEK_OFF, SO_PASSPIDFD, SO_PASSRIGHTS, SO_INQ,
+  SO_PASSCRED on netlink, SO_RCVMARK, SO_RCVPRIORITY, SO_TIMESTAMPING,
+  SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE. SO_PEERGROUPS
+  and SO_PEERPIDFD of a connected unix socket give 0; IP_TOS doesn't set
+  SO_PRIORITY; SO_MEMINFO counts no memory in use.
+- [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
 - [ ] TCP_INFO returns 4 zero bytes; also TCP_CC_INFO, TCP_ULP,
   TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and TCP_WINDOW_CLAMP's neighbours.
 - [ ] ioctls: FIGETBSZ, FIOQSIZE, FS_IOC_GETVERSION, FS_IOC_FIEMAP's

@@ -83,6 +83,19 @@ impl Tstamp {
         self.0.store(f, Ordering::Relaxed);
     }
 
+    /// SOCK_TSTAMP_NEW, which SO_TIMESTAMPING sets too.
+    pub fn set_new(&self, new: bool) {
+        if new {
+            self.0.fetch_or(NEW, Ordering::Relaxed);
+        } else {
+            self.0.fetch_and(!NEW, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & NEW != 0
+    }
+
     /// As Linux's sk_getsockopt.
     pub fn get(&self, name: i32) -> bool {
         let f = self.0.load(Ordering::Relaxed);
@@ -122,6 +135,16 @@ pub struct Timeouts {
     /// state every socket has).
     pub tstamp: Tstamp,
     stamp: Stamp,
+    pub opts: super::sockopt::Opts,
+}
+
+/// What an accepted connection copies of these.
+#[derive(Clone)]
+pub struct Copied {
+    recv: u64,
+    send: u64,
+    tstamp: u8,
+    opts: super::sockopt::Vals,
 }
 
 /// SIOCGSTAMP: the time of the last packet read (Linux sk_stamp).
@@ -169,18 +192,19 @@ impl Timeouts {
         }
     }
 
-    /// The receive and send timeouts and timestamp flags, for a copy.
-    pub(super) fn raw(&self) -> (u64, u64, u8) {
-        (
-            self.recv.0.load(Ordering::Relaxed),
-            self.send.0.load(Ordering::Relaxed),
-            self.tstamp.0.load(Ordering::Relaxed),
-        )
+    pub(super) fn copied(&self) -> Copied {
+        Copied {
+            recv: self.recv.0.load(Ordering::Relaxed),
+            send: self.send.0.load(Ordering::Relaxed),
+            tstamp: self.tstamp.0.load(Ordering::Relaxed),
+            opts: self.opts.vals.lock().clone(),
+        }
     }
 
-    pub(super) fn set_raw(&self, (recv, send, tstamp): (u64, u64, u8)) {
-        self.recv.0.store(recv, Ordering::Relaxed);
-        self.send.0.store(send, Ordering::Relaxed);
-        self.tstamp.0.store(tstamp, Ordering::Relaxed);
+    pub(super) fn inherit(&self, c: Copied) {
+        self.recv.0.store(c.recv, Ordering::Relaxed);
+        self.send.0.store(c.send, Ordering::Relaxed);
+        self.tstamp.0.store(c.tstamp, Ordering::Relaxed);
+        *self.opts.vals.lock() = c.opts.inherited();
     }
 }
