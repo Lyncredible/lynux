@@ -408,7 +408,8 @@ pub fn deliver(
 
 /// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
 /// for a multicast group: deliver it and return true (the stack never
-/// sees it). A broadcast one is left to the stack if no socket took it. `ifindex`: the interface it arrived on.
+/// sees it). A broadcast one is left to the stack if no socket took it.
+/// `ifindex`: the interface it arrived on.
 /// `broadcast`: the subnets' broadcast addresses.
 pub fn intercept(
     ns: u64,

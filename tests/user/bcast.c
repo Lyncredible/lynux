@@ -128,5 +128,17 @@ int main(void) {
     char z[4];
     printf(", connected %s", err(recv(p, z, 4, 0)));
     printf(", other %s\n", err(recv(w, z, 4, 0)));
+    // A loopback source doesn't leave by eth0.
+    d = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("loopback source: connect %s", err(conn(d, "127.0.0.1")));
+    printf(", send off %s, connect off %s", err(to(d, "8.8.8.8")), err(conn(d, "8.8.8.8")));
+    printf(", to eth0's %s\n", err(to(d, "10.0.2.15")));
+    for (int i = 0; i < 2; i++) {
+        d = socket(AF_INET, i ? SOCK_STREAM | SOCK_NONBLOCK : SOCK_DGRAM, 0);
+        a = ad("127.0.0.1", 0);
+        bind(d, (void *)&a, sizeof a);
+        printf("loopback bound: connect off %s", err(conn(d, "8.8.8.8")));
+        printf(", near %s\n", err(conn(d, "10.0.2.2")));
+    }
     puts("TEST PASS bcast");
 }

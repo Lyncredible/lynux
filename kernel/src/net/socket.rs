@@ -1315,6 +1315,14 @@ impl InetSocket {
             && (!self.timeouts.opts.on(super::sockopt::DONTROUTE) || self.ns.on_link(ip))
     }
 
+    /// Whether `src` is a loopback address and `dst` not on this host:
+    /// no packet may leave so.
+    fn martian(&self, src: Option<IpAddress>, dst: IpAddress) -> bool {
+        matches!(src, Some(IpAddress::Ipv4(a)) if a.is_loopback())
+            && !matches!(dst, IpAddress::Ipv4(a) if a.is_loopback())
+            && self.ns.owner(dst).is_none()
+    }
+
     /// Whether `ip` names many hosts.
     fn is_group(&self, ip: IpAddress) -> bool {
         ip.is_multicast() || self.ns.is_broadcast(ip)
@@ -1418,7 +1426,7 @@ impl InetSocket {
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
-        if ctl.src.is_none() {
+        if ctl.src.is_none() && ctl.oif == 0 {
             // Connected: from the address picked then (inet_saddr).
             let local = self.st.lock().local;
             ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
@@ -1492,6 +1500,9 @@ impl InetSocket {
         }
         if !self.reachable(dest.addr) {
             return Err(ENETUNREACH);
+        }
+        if ctl.oif == 0 && self.martian(ctl.src.or(bound), dest.addr) {
+            return Err(EINVAL);
         }
         if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
             return Err(e);
@@ -2602,12 +2613,17 @@ impl SocketOps for InetSocket {
                 a => {
                     let (ip, port) = self.ip_of(a)?;
                     let ep = dest_ep(ip, port);
+                    let src = {
+                        let st = self.st.lock();
+                        st.bound.or(st.local)
+                    };
                     match ep.addr {
                         IpAddress::Ipv4(g) if g.is_multicast() && !self.v6 => {
                             self.mc_out(g, self.st.lock().bound)?;
                         }
                         _ if self.broadcast(ep.addr, 0)?.is_some() => {}
                         _ if !self.reachable(ep.addr) => return Err(ENETUNREACH),
+                        _ if self.martian(src, ep.addr) => return Err(EINVAL),
                         _ => {}
                     }
                     if let Some(e) = family_mismatch(self.st.lock().bound, ep.addr) {
@@ -2670,6 +2686,9 @@ impl SocketOps for InetSocket {
             );
             if !self.reachable(remote.addr) || self.is_group(remote.addr) {
                 return Err(ENETUNREACH);
+            }
+            if self.martian(st.bound, remote.addr) {
+                return Err(EINVAL);
             }
             if family_mismatch(st.bound, remote.addr) == Some(EAFNOSUPPORT) {
                 return Err(EAFNOSUPPORT);

@@ -2,19 +2,26 @@
 //! namespace: SIOCGIFCONF, SIOCGIFINDEX/NAME, SIOCG/SIFFLAGS, and the
 //! address, netmask, broadcast, MTU and hardware-address getters; and
 //! SIOCETHTOOL's link, offload and timestamping queries.
+use super::addr::{self, Set};
 use super::{Link, NetNs};
 use crate::errno::*;
 use crate::uaccess;
+use alloc::string::String;
 use alloc::vec::Vec;
-use smoltcp::wire::IpCidr;
+use core::net::Ipv4Addr;
 
 const SIOCGIFNAME: u32 = 0x8910;
 const SIOCGIFCONF: u32 = 0x8912;
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
 const SIOCGIFADDR: u32 = 0x8915;
+const SIOCSIFADDR: u32 = 0x8916;
+const SIOCGIFDSTADDR: u32 = 0x8917;
+const SIOCSIFDSTADDR: u32 = 0x8918;
 const SIOCGIFBRDADDR: u32 = 0x8919;
+const SIOCSIFBRDADDR: u32 = 0x891a;
 const SIOCGIFNETMASK: u32 = 0x891b;
+const SIOCSIFNETMASK: u32 = 0x891c;
 const SIOCGIFMTU: u32 = 0x8921;
 const SIOCSIFMTU: u32 = 0x8922;
 const SIOCGIFHWADDR: u32 = 0x8927;
@@ -27,26 +34,14 @@ const ARPHRD_LOOPBACK: u16 = 772;
 pub fn is_ifreq(cmd: u32) -> bool {
     matches!(
         cmd,
-        SIOCGIFNAME
-            | SIOCGIFCONF
-            | SIOCGIFFLAGS
-            | SIOCSIFFLAGS
-            | SIOCGIFADDR
-            | SIOCGIFBRDADDR
-            | SIOCGIFNETMASK
-            | SIOCGIFMTU
-            | SIOCSIFMTU
-            | SIOCGIFHWADDR
-            | SIOCGIFINDEX
-            | SIOCETHTOOL
+        SIOCGIFNAME | SIOCGIFCONF | SIOCGIFFLAGS | SIOCSIFFLAGS | SIOCGIFADDR | SIOCSIFADDR
+            ..=SIOCSIFNETMASK
+                | SIOCGIFMTU
+                | SIOCSIFMTU
+                | SIOCGIFHWADDR
+                | SIOCGIFINDEX
+                | SIOCETHTOOL
     )
-}
-
-fn v4(l: &Link) -> Option<(core::net::Ipv4Addr, u8)> {
-    l.addrs.iter().find_map(|c| match c {
-        IpCidr::Ipv4(c) => Some((c.address(), c.prefix_len())),
-        _ => None,
-    })
 }
 
 fn sockaddr_in(b: &mut [u8], a: core::net::Ipv4Addr) {
@@ -74,10 +69,15 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
         uaccess::write_bytes(arg, &r)?;
         return Ok(0);
     }
-    let l = links
-        .iter()
-        .find(|l| l.name.as_bytes() == name_of(&r))
-        .ok_or(ENODEV)?;
+    // "eth0:1": an address with that label, on eth0.
+    let label = String::from_utf8_lossy(name_of(&r)).into_owned();
+    let dev = label.split(':').next().unwrap_or("");
+    let l = links.iter().find(|l| l.name == dev).ok_or(ENODEV)?;
+    let admin = || match crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN)
+    {
+        true => Ok(()),
+        false => Err(EPERM),
+    };
     if cmd == SIOCETHTOOL {
         let data = u64::from_le_bytes(r[16..24].try_into().unwrap());
         return ethtool(ns, l, data);
@@ -91,19 +91,46 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
                 return Err(EPERM);
             }
             let f = u16::from_le_bytes([u[0], u[1]]);
+            if label != l.name {
+                addr::find(l, &label).ok_or(EADDRNOTAVAIL)?;
+                if f & super::IFF_UP == 0 {
+                    ns.drop_alias(l.index, &label)?;
+                }
+                return Ok(0);
+            }
             if (f & super::IFF_UP != 0) != l.up {
                 ns.set_up(l.index, f & super::IFF_UP != 0);
             }
             return Ok(0);
         }
-        SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFBRDADDR => {
-            let (a, p) = v4(l).ok_or(EADDRNOTAVAIL)?;
-            let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+        SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFDSTADDR => {
+            admin()?;
+            if u[..2] != 2u16.to_le_bytes() {
+                return Err(EINVAL);
+            }
+            let what = match cmd {
+                SIOCSIFADDR => Set::Addr,
+                SIOCSIFNETMASK => Set::Mask,
+                SIOCSIFBRDADDR => Set::Broadcast,
+                _ => Set::Peer,
+            };
+            ns.set_v4(l.index, &label, what, Ipv4Addr::new(u[4], u[5], u[6], u[7]))?;
+            return Ok(0);
+        }
+        SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFBRDADDR | SIOCGIFDSTADDR => {
+            // An address given (4.4BSD's way) picks among those labelled so.
+            let own = Ipv4Addr::new(u[4], u[5], u[6], u[7]);
+            let given = u[..2] == 2u16.to_le_bytes();
+            let a = (l.addrs.iter())
+                .find(|a| given && a.label == label && a.address() == own.into())
+                .or_else(|| addr::find(l, &label).map(|i| &l.addrs[i]))
+                .ok_or(EADDRNOTAVAIL)?;
+            let (ip, p) = a.v4().ok_or(EADDRNOTAVAIL)?;
             let v = match cmd {
-                SIOCGIFADDR => a,
-                SIOCGIFNETMASK => mask.into(),
-                _ if l.flags & super::IFF_BROADCAST == 0 => return Err(EADDRNOTAVAIL),
-                _ => (u32::from(a) | !mask).into(),
+                SIOCGIFADDR => ip,
+                SIOCGIFNETMASK => addr::mask(p).into(),
+                SIOCGIFBRDADDR => a.broadcast,
+                _ => a.peer,
             };
             sockaddr_in(u, v);
         }
@@ -132,17 +159,19 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
     Ok(0)
 }
 
-/// SIOCGIFCONF: an ifreq (name, IPv4 address) per interface with one; a
+/// SIOCGIFCONF: an ifreq (label, address) per IPv4 address; a
 /// NULL buffer asks for the length needed.
 fn ifconf(ns: &NetNs, arg: u64) -> KResult<u64> {
     let len: i32 = uaccess::read(arg)?;
     let buf: u64 = uaccess::read(arg + 8)?;
     let mut out: Vec<[u8; IFREQ]> = Vec::new();
     for l in ns.links.lock().iter() {
-        if let Some((a, _)) = v4(l) {
+        for a in &l.addrs {
+            let Some((ip, _)) = a.v4() else { continue };
             let mut r = [0u8; IFREQ];
-            r[..l.name.len()].copy_from_slice(l.name.as_bytes());
-            sockaddr_in(&mut r[16..], a);
+            let n = a.label.len().min(15);
+            r[..n].copy_from_slice(&a.label.as_bytes()[..n]);
+            sockaddr_in(&mut r[16..], ip);
             out.push(r);
         }
     }

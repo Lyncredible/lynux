@@ -45,6 +45,13 @@ type x command):
 - [ ] SO_REUSEPORT: the newest socket gets everything (Linux: by hash).
   Dual-stack sockets don't hear IPv4 multicast, nor broadcasts an IPv4
   socket took.
+- [x] ifconfig's ioctls (SIOCSIFADDR, NETMASK, BRDADDR, DSTADDR, aliases);
+  addresses keep Linux's order, labels, scope and peer (`net/addr.rs`, test
+  `ifaddr` matches Linux).
+- [ ] route's ioctls (SIOCADDRT, SIOCDELRT); netlink takes only the IPv4
+  default route.
+- [ ] A UDP socket whose own address was removed still sends from it (Linux:
+  EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
 - [x] TCP_INFO, from counts smoltcp keeps (`net/tcpinfo.rs`). Test: `tcpinfo`
   (matches Linux).
