@@ -574,7 +574,7 @@ fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
         ino: ino_of(&path),
         string,
         mode,
-        get: Box::new(move || {
+        get: Arc::new(move || {
             if mode & 0o444 == 0 {
                 return Ok(Vec::new());
             }
@@ -665,8 +665,8 @@ pub(super) fn dir(path: String) -> Arc<dyn Node> {
         count_subdirs: false,
         self_access: false,
         parent: None,
-        list: Box::new(move || children(&path)),
-        get: Box::new(move |n| {
+        list: Arc::new(move || children(&path)),
+        get: Arc::new(move |n| {
             let sub = if p2.is_empty() {
                 n.to_string()
             } else {
