@@ -5,6 +5,7 @@
 //! are on the stack.
 pub mod addr;
 pub mod fib;
+pub mod fib6;
 pub mod fibtrie;
 pub mod filter;
 pub mod icmp;
@@ -196,6 +197,8 @@ pub struct NetNs {
     addrs_made: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
     fib: SpinLock<fib::Fib>,
+    /// The IPv6 routes. Taken after `links` and `fib`.
+    fib6: SpinLock<fib6::Fib6>,
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
     pub stats: alloc::sync::Arc<Stats>,
@@ -352,6 +355,7 @@ impl NetNs {
             notes: SpinLock::new(Vec::new()),
             sending: SpinLock::new(()),
             fib: SpinLock::new(fib::Fib::default()),
+            fib6: SpinLock::new(fib6::Fib6::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
@@ -457,7 +461,6 @@ impl NetNs {
             if l.up == up {
                 return;
             }
-            let was = rtnotify::routes_of(l);
             l.up = up;
             if up {
                 l.flags |= IFF_UP | IFF_RUNNING;
@@ -476,7 +479,7 @@ impl NetNs {
                     }
                 }
             } else {
-                self.note_down(l, was);
+                self.note_down(l);
             }
         }
         self.sync_addrs();
@@ -612,22 +615,8 @@ impl NetNs {
     pub fn routable(&self, ip: IpAddress) -> crate::errno::KResult<()> {
         match ip {
             IpAddress::Ipv4(a) => self.route(a, 0).map(|_| ()),
-            _ => match self.v6_link(ip) {
-                true => Ok(()),
-                false => Err(crate::errno::ENETUNREACH),
-            },
+            IpAddress::Ipv6(a) => self.route6(a, 0).map(|_| ()),
         }
-    }
-
-    /// Whether an IPv6 address is on an up interface's subnet.
-    fn v6_link(&self, ip: IpAddress) -> bool {
-        (self.links.lock().iter()).any(|l| l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
-    }
-
-    /// Whether an IPv6 address is on interface `index`'s subnet.
-    pub fn v6_on(&self, ip: IpAddress, index: u32) -> bool {
-        (self.links.lock().iter())
-            .any(|l| l.index == index && l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
     }
 
     /// Whether `ip` is non-local and goes out of lo, that is nowhere.

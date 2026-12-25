@@ -59,7 +59,7 @@ type x command):
   In-kernel test `martian`.
 - [ ] No IPv6 duplicate address detection (no tentative addresses), no
   IFA_F_MCAUTOJOIN or temporary addresses, no link-local addresses or router
-  advertisements on eth0; the source choice ignores deprecated addresses.
+  advertisements on eth0.
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.
@@ -68,7 +68,21 @@ type x command):
 - [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
   others). NETLINK_CAP_ACK, EXT_ACK, GET_STRICT_CHK, BROADCAST_ERROR and
   LISTEN_ALL_NSID are kept, not acted on; NLM_F_ECHO is ignored.
-- [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
+- [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
+  gateways, types that refuse, preferred sources, notifications. Test
+  `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
+- [x] IPv6 scope ids: bind and connect take the interface from one, sends go
+  by it. Test `scope6` (with a NIC).
+- [ ] recvfrom gives no scope id for a link-local sender.
+- [ ] SIOCSIFADDR and SIOCDIFADDR on an IPv6 socket take a struct in6_ifreq on
+  Linux; here they are IPv4's.
+- [ ] IPv6 routes: packets take the first hop of a multipath route, even if
+  its router doesn't answer (Linux hashes flows and avoids it);
+  RTA_MULTIPATH, RTA_EXPIRES, RTA_PREF and RTA_METRICS aren't taken;
+  packets that a route on lo refuses get no ICMP error; a peer's own route
+  is missing. At most 1024 routes; a dump of all families can overrun a
+  netlink socket's queue (ENOBUFS).
+- [ ] IPv4 routes: no multipath, metrics (MTU and so
   on). What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
   At most 2048 routes; ones with a TOS, and a THROW in main with routes in

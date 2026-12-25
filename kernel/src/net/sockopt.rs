@@ -48,7 +48,7 @@ const COOKIE: i32 = 57;
 pub const PEERGROUPS: i32 = 59;
 const ZEROCOPY: i32 = 60;
 const TXTIME: i32 = 61;
-const BINDTOIFINDEX: i32 = 62;
+pub const BINDTOIFINDEX: i32 = 62;
 const TIMESTAMPING_NEW: i32 = 65;
 const DETACH_REUSEPORT_BPF: i32 = 68;
 const PREFER_BUSY_POLL: i32 = 69;
@@ -183,10 +183,10 @@ impl Opts {
         };
         Some((1, ty, v))
     }
-    fn get(&self, name: i32) -> Option<i64> {
+    pub fn get(&self, name: i32) -> Option<i64> {
         self.vals.lock().0.get(&name).copied()
     }
-    fn put(&self, name: i32, v: i64) {
+    pub fn put(&self, name: i32, v: i64) {
         self.vals.lock().0.insert(name, v);
     }
     /// SO_COOKIE: unique, given on first use.

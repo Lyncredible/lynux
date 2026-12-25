@@ -388,10 +388,11 @@ pub fn route(ns: &NetNs) -> String {
         Some(IpAddress::Ipv4(x)) => u32::from_le_bytes(x.octets()),
         _ => 0,
     };
-    for r in netlink::routes(ns, &links)
+    let routes: Vec<_> = ns.fib.lock().iter().map(netlink::fib_route).collect();
+    for r in routes
         .iter()
         // Not broadcast and multicast ones.
-        .filter(|r| r.family == 2 && r.table == 254 && !matches!(r.ty, 3 | 5))
+        .filter(|r| r.table == 254 && !matches!(r.ty, 3 | 5))
     {
         let name = links
             .iter()
@@ -424,56 +425,39 @@ pub fn route(ns: &NetNs) -> String {
     out
 }
 
-/// The IPv6 routes per table, as Linux's fib6 tables: main (kernel and
-/// gateway routes) and local (each address of an up interface).
-fn v6_tables(ns: &NetNs) -> [Vec<(Ipv6Addr, u8, &'static str)>; 2] {
-    let links = ns.links.lock().clone();
-    let name = |i: u32| links.iter().find(|l| l.index == i).map_or("", |l| l.name);
-    let mut main: Vec<(Ipv6Addr, u8, &'static str)> = netlink::routes(ns, &links)
-        .iter()
-        .filter_map(|r| match r.dst {
-            Some(IpCidr::Ipv6(c)) => Some((c.address(), c.prefix_len(), name(r.oif))),
-            _ => None,
-        })
-        .collect();
-    let mut local = Vec::new();
-    for l in links.iter().filter(|l| l.up) {
-        for c in &l.addrs {
-            if let IpCidr::Ipv6(c) = c.cidr {
-                local.push((c.address(), 128, l.name));
-            }
-        }
-    }
-    main.sort();
-    local.sort();
-    [main, local]
-}
-
 /// ipv6_route as Linux's ipv6_route_native_seq_show: each table's routes,
-/// then its root's null (reject) entry.
+/// and its root's null (reject) entry unless there is a default route.
 fn ipv6_route(ns: &NetNs) -> String {
     let hex = |a: Ipv6Addr| -> String { a.octets().iter().map(|b| format!("{:02x}", b)).collect() };
     let z = hex(Ipv6Addr::UNSPECIFIED);
+    let links = ns.links.lock().clone();
+    let fib = ns.fib6.lock();
     let mut out = String::new();
-    for (t, routes) in v6_tables(ns).iter().enumerate() {
-        // Main: metric 256, RTF_UP; local: metric 0, RTF_LOCAL|NONEXTHOP|UP.
-        let (metric, refcnt, flags) = if t == 0 {
-            (0x100, 1, 0x1)
-        } else {
-            (0, 2, 0x8020_0001u32)
-        };
-        for (a, plen, dev) in routes {
+    for t in fib.tables() {
+        let mut default = false;
+        for e in fib.iter().filter(|e| e.table == t) {
+            default |= e.dst.prefix_len() == 0;
+            let dev = links.iter().find(|l| l.index == e.oif);
             let _ = writeln!(
                 out,
-                "{} {plen:02x} {z} 00 {z} {metric:08x} {refcnt:08x} 00000000 {flags:08x} {dev:>8}",
-                hex(*a)
+                "{} {:02x} {z} 00 {} {:08x} {:08x} 00000000 {:08x} {:>8}",
+                hex(e.dst.address()),
+                e.dst.prefix_len(),
+                hex(e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED)),
+                e.metric,
+                // References.
+                if t == 255 { 2 } else { 1 },
+                e.flags(),
+                dev.map_or("", |l| l.name),
             );
         }
-        let _ = writeln!(
-            out,
-            "{z} 00 {z} 00 {z} ffffffff 00000001 00000000 00200200 {:>8}",
-            "lo"
-        );
+        if !default {
+            let _ = writeln!(
+                out,
+                "{z} 00 {z} 00 {z} ffffffff 00000001 00000000 00200200 {:>8}",
+                "lo"
+            );
+        }
     }
     out
 }
@@ -481,8 +465,8 @@ fn ipv6_route(ns: &NetNs) -> String {
 /// rt6_stats: fib nodes, route nodes, allocated, entries, cache, dst
 /// entries, discarded (Linux's fib6_stats).
 fn rt6_stats(ns: &NetNs) -> String {
-    let n: usize = v6_tables(ns).iter().map(|t| t.len()).sum();
-    format!("{n:04x} {n:04x} 0000 {n:04x} 0000 0000 0000\n")
+    let [nodes, with, n, gone] = ns.fib6.lock().stats();
+    format!("{nodes:04x} {with:04x} 0000 {n:04x} 0000 0000 {gone:04x}\n")
 }
 
 /// The IPv4 FIB trie: the main table's routes and the local table's
@@ -492,10 +476,8 @@ fn rt6_stats(ns: &NetNs) -> String {
 fn fib(ns: &NetNs) -> super::fibtrie::Trie {
     let links = ns.links.lock().clone();
     let mut t = super::fibtrie::Trie::new();
-    for r in netlink::routes(ns, &links)
-        .iter()
-        .filter(|r| r.family == 2 && r.table == 254)
-    {
+    let routes: Vec<_> = ns.fib.lock().iter().map(netlink::fib_route).collect();
+    for r in routes.iter().filter(|r| r.table == 254) {
         let (key, plen) = match r.dst {
             Some(IpCidr::Ipv4(c)) => (
                 u32::from_be_bytes(c.network().address().octets()),

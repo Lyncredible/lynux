@@ -17,7 +17,7 @@ pub const FOREVER: u32 = u32::MAX;
 
 /// IFA_F_*.
 pub const SECONDARY: u32 = 1;
-const DEPRECATED: u32 = 0x20;
+pub const DEPRECATED: u32 = 0x20;
 pub const PERMANENT: u32 = 0x80;
 pub const NOPREFIXROUTE: u32 = 0x200;
 

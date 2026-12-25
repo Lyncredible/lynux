@@ -35,7 +35,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   the zero hardware address, which the device drops); a route counts before
   the interface's networks, and ARP replies from what it reaches are taken,
   but none that claim this host's own addresses. `get_source_address_ipv4`
-  gives the route's source, and never a loopback address if there is another.
+  gives the route's source, and never a loopback address if there is another;
+  `get_source_address_ipv6` this host's own address, or the route's source.
 
 Check against the release:
 
