@@ -311,6 +311,54 @@ int main(void) {
             printf("  %s %s: answer %x seq %d ack %d\n", open ? "open" : "closed", seg[i].name, flags, seq, ack);
         }
     close(t);
+    // Nor to a group.
+    p = ++port;
+    t = sock(AF_INET, SOCK_STREAM, "0.0.0.0", p, 0);
+    listen(t, 8);
+    struct ip_mreqn lo = {.imr_ifindex = 1};
+    setsockopt(raw, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof lo);
+    for (int i = 0; i < 2; i++) {
+        const char *ip = i ? "127.0.0.1" : "224.0.0.1";
+        unsigned char h[20] = {0x30, 0x39, p >> 8, p, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 1}, d4[4];
+        inet_pton(AF_INET, ip, d4);
+        unsigned sum = 0x7f00 + 1 + (d4[0] << 8 | d4[1]) + (d4[2] << 8 | d4[3]) + 6 + 20;
+        for (int k = 0; k < 20; k += 2)
+            sum += h[k] << 8 | h[k + 1];
+        sum = (sum & 0xffff) + (sum >> 16), sum += sum >> 16, sum = ~sum;
+        h[16] = sum >> 8, h[17] = sum;
+        d = at(AF_INET, ip, 0, &l);
+        printf("  SYN to %s: %s", ip, err(sendto(raw, h, 20, 0, (void *)&d, l)));
+        int flags = -1;
+        struct pollfd q = {raw, POLLIN, 0};
+        while (poll(&q, 1, 100) > 0) {
+            unsigned char r[128];
+            if (recv(raw, r, sizeof r, 0) >= 40 && r[22] == 0x30 && r[23] == 0x39 && flags < 0)
+                flags = r[33];
+        }
+        printf(", answer %x\n", flags);
+    }
+    close(t);
+    // A socket bound to a group: connects from an address of the route's.
+    t = sock(AF_INET, SOCK_STREAM, "127.0.0.1", ++port, 0);
+    listen(t, 8);
+    int g1 = sock(AF_INET, SOCK_STREAM, "224.0.0.1", port + 1, 0);
+    printf("  bound to a group: %s", err(g1));
+    d = at(AF_INET, "127.0.0.1", port++, &l);
+    connect(g1, (void *)&d, l);
+    struct pollfd gp = {t, POLLIN, 0};
+    printf(", arrives %d", poll(&gp, 1, 200));
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_in me = {0};
+        socklen_t n = sizeof me;
+        char x[32];
+        getsockname(g1, (void *)&me, &n);
+        printf(", name %s", inet_ntop(AF_INET, &me.sin_addr, x, sizeof x));
+        struct sockaddr none = {.sa_family = AF_UNSPEC};
+        if (!i)
+            printf(", disconnect %s", err(connect(g1, &none, sizeof none)));
+    }
+    printf(", listen %s\n", err(listen(g1, 1)));
+    close(g1), close(t);
     // Another listen after a shutdown.
     p = ++port;
     int two[2];

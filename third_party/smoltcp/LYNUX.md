@@ -53,6 +53,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   among sockets that match alike (SO_REUSEPORT); a SYN goes to the best
   listener of `Interface::set_listeners`, not the first.
 - `src/socket/tcp.rs`: a reset for any segment without ACK acknowledges it.
+- `src/iface/interface/{mod,tcp}.rs`: a route's router may be a group or
+  broadcast address; TCP to or from those is dropped.
 
 Check against the release:
 

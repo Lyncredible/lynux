@@ -20,6 +20,10 @@ impl InterfaceInner {
         if src_addr.is_unspecified() || dst_addr.is_unspecified() {
             return None;
         }
+        // Lynux: nor is there TCP with a group (tcp_v4_rcv: PACKET_HOST).
+        if !src_addr.is_unicast() || !dst_addr.is_unicast() || self.is_broadcast(&dst_addr) {
+            return None;
+        }
 
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
         let mut tcp_repr = check!(TcpRepr::parse(
