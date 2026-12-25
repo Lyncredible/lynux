@@ -15,7 +15,8 @@
   (match Linux).
 - [x] `..` from a mount's root goes by the mount it was reached through:
   to where that one is attached, or nowhere once unmounted. Test: `dotdot`
-  (matches Linux).
+  (matches Linux). proc, cgroup and devpts directories know their real
+  parents. Test: `pseudodd` (matches Linux).
 - [ ] The root mount can't be remounted; proc and sysfs never allow exec on
   Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
 - [ ] Creating a file needs the caller's IDs mapped in the filesystem's user
