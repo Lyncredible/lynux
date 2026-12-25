@@ -6,7 +6,7 @@ use super::socket::SockAddr;
 use super::sockopt::{BINDTOIFINDEX, Opts};
 use super::{IFF_LOOPBACK, NetNs};
 use crate::errno::*;
-use core::net::Ipv6Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::IpAddress;
 
 /// Whether an address needs an interface (__ipv6_addr_needs_scope_id).
@@ -22,6 +22,15 @@ pub fn scope_of(a: &SockAddr) -> u32 {
     match a {
         SockAddr::Inet6(ip, _, s) if needs_scope(*ip) => *s,
         _ => 0,
+    }
+}
+
+/// Connecting or sending to the unspecified address means this host.
+pub fn or_loopback(ip: IpAddress) -> IpAddress {
+    match ip {
+        IpAddress::Ipv4(a) if a.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddress::Ipv6(a) if a.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
     }
 }
 
@@ -85,6 +94,16 @@ impl NetNs {
                 l.map_or(0, |l| l.index)
             })
         })
+    }
+
+    /// The value of IPV6_MULTICAST_IF: an interface, or 0.
+    pub fn group_if(&self, val: &[u8]) -> KResult<u32> {
+        let v = val.get(..4).ok_or(EINVAL)?;
+        let v = u32::from_le_bytes(v.try_into().unwrap());
+        if v != 0 && !self.links.lock().iter().any(|l| l.index == v) {
+            return Err(ENODEV);
+        }
+        Ok(v)
     }
 
     /// The address to send from to `a` out of `oif` (0: any).

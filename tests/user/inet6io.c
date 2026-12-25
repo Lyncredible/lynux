@@ -258,5 +258,44 @@ int main(void) {
             bnd("fe80::1", k);
             close(u);
         }
+    puts("raw and ping");
+    for (int raw = 0; raw < 2; raw++) {
+        int ty = raw ? SOCK_RAW : SOCK_DGRAM;
+        unsigned char echo[8] = {128, 0, 0, 0, 0, 9, 0, 1};
+        u = socket(AF_INET6, ty, IPPROTO_ICMPV6);
+        con("::", 0);
+        int r = send(u, echo, 8, 0);
+        printf("  echo: %s\n", name(r < 0 ? errno : 0));
+        got("answer", u);
+        bnd("fe80::1", eth);
+        con("fd00:1::1", 0);
+        con("fd00:9::1", 0);
+        close(u);
+        u = socket(AF_INET6, ty, IPPROTO_ICMPV6);
+        bnd("::1", 0);
+        con("ff05::1", 0);
+        con("fd00:9::1", 0);
+        close(u);
+        for (int k = 0; k < 4; k++) {
+            int dev = k == 3 ? 77 : k;
+            u = socket(AF_INET6, ty, IPPROTO_ICMPV6);
+            r = setsockopt(u, IPPROTO_IPV6, IPV6_MULTICAST_IF, &dev, sizeof dev);
+            printf("  IPV6_MULTICAST_IF %d: %s", dev, name(r ? errno : 0));
+            socklen_t l = sizeof dev;
+            r = getsockopt(u, IPPROTO_IPV6, IPV6_MULTICAST_IF, &dev, &l);
+            printf(", get %s %d\n", name(r ? errno : 0), dev);
+            struct sockaddr_in6 to = at("ff02::1", 0, 0);
+            r = sendto(u, echo, 8, 0, (void *)&to, sizeof to);
+            printf("  send: %s\n", name(r < 0 ? errno : 0));
+            con("ff02::1", 0);
+            close(u);
+        }
+    }
+    puts("::1 elsewhere");
+    ifa(s, SIOCSIFADDR, "::1", 128, eth);
+    ifa(s, SIOCSIFADDR, "::1", 128, 1);
+    ifa(s, SIOCDIFADDR, "::1", 128, 1);
+    ifa(s, SIOCSIFADDR, "::1", 128, eth);
+    ifa(s, SIOCSIFADDR, "::1", 128, 1);
     puts("TEST PASS inet6io");
 }

@@ -2056,10 +2056,7 @@ impl InetSocket {
                 if self.stream {
                     return Err(ENOPROTOOPT);
                 }
-                let v = int()? as u32;
-                if v != 0 && !self.ns.links.lock().iter().any(|l| l.index == v) {
-                    return Err(ENODEV);
-                }
+                let v = self.ns.group_if(val)?;
                 self.mc.st.lock().oif6 = v;
                 return Ok(());
             }

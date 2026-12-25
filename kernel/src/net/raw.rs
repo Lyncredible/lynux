@@ -31,6 +31,7 @@ const IPPROTO_ICMPV6: u8 = 58;
 const IPPROTO_RAW: u8 = 255;
 const SOL_IP: i32 = 0;
 const SOL_IPV6: i32 = 41;
+const IPV6_MULTICAST_IF: i32 = 17;
 const SOL_RAW: i32 = 255;
 const SOL_ICMPV6: i32 = 58;
 const IP_HDRINCL: i32 = 3;
@@ -52,6 +53,8 @@ struct St {
     remote: Option<IpAddress>,
     /// IPv6: the source since a connect.
     local: Option<IpAddress>,
+    /// IPV6_MULTICAST_IF.
+    group: u32,
     hdrincl: bool,
     ttl: u8,
     icmp_filter: u32,
@@ -424,6 +427,9 @@ impl SocketOps for RawSocket {
     }
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let ip = self.ip_of(&addr)?;
+        if self.st.lock().remote.is_some() {
+            return Err(EINVAL);
+        }
         if let IpAddress::Ipv6(a) = ip
             && !a.is_unspecified()
         {
@@ -446,16 +452,20 @@ impl SocketOps for RawSocket {
             (st.remote, st.local) = (None, None);
             return Ok(());
         }
-        let ip = self.ip_of(&addr)?;
+        let ip = super::scope::or_loopback(self.ip_of(&addr)?);
         if self.v6 {
             // ip6_datagram_connect
-            self.timeouts.opts.take_scope(&addr, true, 0)?;
+            let group = self.st.lock().group;
+            self.timeouts.opts.take_scope(&addr, true, group)?;
         }
-        // Kept until a disconnect.
         if let IpAddress::Ipv6(a) = ip {
-            let src = self.ns.source6(a, self.timeouts.opts.dev())?;
+            let dev = self.timeouts.opts.dev();
             let mut st = self.st.lock();
-            st.local = st.local.or(Some(src));
+            match st.bound.or(st.local) {
+                Some(_) => _ = self.ns.route6(a, dev)?,
+                // Kept until a disconnect.
+                None => st.local = Some(self.ns.source6(a, dev)?),
+            }
         }
         self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
@@ -488,20 +498,16 @@ impl SocketOps for RawSocket {
             }
             _ => self.proto,
         };
-        let dest = if dest.is_unspecified() {
-            match dest {
-                IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
-                IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Addr::LOCALHOST),
-            }
-        } else {
-            dest
-        };
+        let dest = super::scope::or_loopback(dest);
         use super::sockopt::{BROADCAST, DONTROUTE};
         let on = |o| self.timeouts.opts.on(o);
         let direct = f & 4 != 0 || on(DONTROUTE); // MSG_DONTROUTE
         let oif = match (self.v6, to.as_ref().map_or(0, super::scope::scope_of)) {
             (false, _) => 0,
-            (true, 0) => self.timeouts.opts.dev(),
+            (true, 0) => match self.timeouts.opts.dev() {
+                0 if dest.is_multicast() => self.st.lock().group,
+                dev => dev,
+            },
             (true, i) => i,
         };
         super::netlink::lookup_route(&self.ns, dest, oif)?;
@@ -648,6 +654,7 @@ impl SocketOps for RawSocket {
                     *w = u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
                 }
             }
+            (SOL_IPV6, IPV6_MULTICAST_IF) if self.v6 => st.group = self.ns.group_if(v)?,
             (SOL_IPV6, IPV6_CHECKSUM) if self.v6 => {
                 if self.proto == IPPROTO_ICMPV6 {
                     return Err(EINVAL);
@@ -695,6 +702,7 @@ impl SocketOps for RawSocket {
                     .flat_map(|w| w.to_le_bytes())
                     .collect()
             }
+            (SOL_IPV6, IPV6_MULTICAST_IF) if self.v6 => int_opt(st.group as i32),
             (SOL_IPV6, IPV6_CHECKSUM) if self.v6 => int_opt(st.csum_off),
             _ => return Err(ENOPROTOOPT),
         })

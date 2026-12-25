@@ -96,6 +96,9 @@ pub fn ioctl6(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
             if ip.is_multicast() || ip.is_unspecified() {
                 return Err(EADDRNOTAVAIL);
             }
+            if ip.is_loopback() && l.flags & super::IFF_LOOPBACK == 0 {
+                return Err(EADDRNOTAVAIL);
+            }
             if at.is_some() {
                 return Err(EEXIST);
             }
