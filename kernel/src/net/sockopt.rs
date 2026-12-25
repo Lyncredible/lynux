@@ -9,7 +9,7 @@ use crate::sync::SpinLock;
 use crate::task::cred::{capable, ns_capable};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const DEBUG: i32 = 1;
 const REUSEADDR: i32 = 2;
@@ -66,10 +66,14 @@ pub const INQ: i32 = 84;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_NET_RAW: u32 = 13;
 
-/// SOCK_MIN_SNDBUF, SOCK_MIN_RCVBUF, and net.core.{w,r}mem_max.
+/// SOCK_MIN_SNDBUF and SOCK_MIN_RCVBUF.
 const MIN_SNDBUF: i64 = 4608;
 const MIN_RCVBUF: i64 = 2304;
-const MEM_MAX: i64 = 4194304;
+/// net.core.{wmem,rmem}_{default,max}.
+pub static WMEM_DEFAULT: AtomicI64 = AtomicI64::new(212992);
+pub static RMEM_DEFAULT: AtomicI64 = AtomicI64::new(212992);
+pub static WMEM_MAX: AtomicI64 = AtomicI64::new(4194304);
+pub static RMEM_MAX: AtomicI64 = AtomicI64::new(4194304);
 /// Linux's (int)(MAX_SCHEDULE_TIMEOUT / HZ), how an endless linger reads.
 const LINGER_MAX: i32 = (i64::MAX / 1000) as i32;
 
@@ -92,10 +96,24 @@ pub fn tos_to_prio(tos: u8) -> u32 {
     [0, 2, 6, 4][(tos >> 3 & 3) as usize]
 }
 
-#[derive(Default)]
 pub struct Opts {
     pub(super) vals: SpinLock<Vals>,
     cookie: AtomicU64,
+    /// SO_SNDBUF and SO_RCVBUF it was made with, but TCP's.
+    bufs: (i64, i64),
+}
+
+impl Default for Opts {
+    fn default() -> Opts {
+        Opts {
+            vals: Default::default(),
+            cookie: AtomicU64::new(0),
+            bufs: (
+                WMEM_DEFAULT.load(Ordering::Relaxed),
+                RMEM_DEFAULT.load(Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 impl Opts {
@@ -225,12 +243,13 @@ impl Kind {
     fn may_scm(self) -> bool {
         self.unix() || self.dom == AF_NETLINK
     }
-    fn default(self, name: i32) -> i64 {
+    fn default(self, name: i32, bufs: (i64, i64)) -> i64 {
         match name {
             REUSEADDR => (self.inet() && self.ty == 3) as i64,
             SNDBUF if self.tcp() => 16384,
             RCVBUF if self.tcp() => 131072,
-            SNDBUF | RCVBUF => 212992,
+            SNDBUF => bufs.0,
+            RCVBUF => bufs.1,
             RCVLOWAT | SNDLOWAT | TXREHASH | PASSRIGHTS => 1,
             PEEK_OFF | INCOMING_CPU | MAX_PACING_RATE => -1,
             _ => 0,
@@ -342,16 +361,16 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
             if force && !init_admin() {
                 return Some(Err(EPERM));
             }
+            let (name, min, lock, max) = if matches!(name, SNDBUF | SNDBUFFORCE) {
+                (SNDBUF, MIN_SNDBUF, 1, &WMEM_MAX)
+            } else {
+                (RCVBUF, MIN_RCVBUF, 2, &RMEM_MAX)
+            };
             // Negative ones are huge, or with FORCE nothing.
             let n = if force {
                 x.max(0) as i64
             } else {
-                (x as u32 as i64).min(MEM_MAX)
-            };
-            let (name, min, lock) = if matches!(name, SNDBUF | SNDBUFFORCE) {
-                (SNDBUF, MIN_SNDBUF, 1)
-            } else {
-                (RCVBUF, MIN_RCVBUF, 2)
+                (x as u32 as i64).min(max.load(Ordering::Relaxed))
             };
             o.put(name, (n.min(i32::MAX as i64 / 2) * 2).max(min));
             o.put(BUF_LOCK, o.get(BUF_LOCK).unwrap_or(0) | lock);
@@ -465,7 +484,7 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
 pub fn get(s: &dyn SocketOps, name: i32, len: usize) -> Option<KResult<Vec<u8>>> {
     let k = Kind::of(s);
     let o = &s.timeouts().opts;
-    let val = |n| o.get(n).unwrap_or(k.default(n));
+    let val = |n| o.get(n).unwrap_or(k.default(n, o.bufs));
     if let Err(e) = k.has(name) {
         return Some(Err(e));
     }

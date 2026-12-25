@@ -111,6 +111,8 @@ struct QState {
     eof: bool,
     /// The owner closed: sends fail.
     closed: bool,
+    /// The owner shut down reading: sends fail with EPIPE.
+    no_read: bool,
 }
 
 /// Receive queue of one socket.
@@ -700,7 +702,8 @@ impl SocketOps for UnixSocket {
         let (q, dst) = self.target(to)?;
         // A stream has no empty messages, not even for descriptors.
         if self.ty == STREAM && buf.is_empty() {
-            return if q.st.lock().closed {
+            let s = q.st.lock();
+            return if s.closed || s.no_read {
                 Err(EPIPE)
             } else {
                 Ok(0)
@@ -737,6 +740,9 @@ impl SocketOps for UnixSocket {
                         EPIPE
                     }));
                 }
+                if s.no_read {
+                    return Some(Err(EPIPE));
+                }
                 if s.bytes + buf.len() > CAP && !s.msgs.is_empty() {
                     return if nb { Some(Err(EAGAIN)) } else { None };
                 }
@@ -763,7 +769,7 @@ impl SocketOps for UnixSocket {
         loop {
             let r = wait(&[&q.wq], dl, || {
                 let mut s = q.st.lock();
-                if s.closed {
+                if s.closed || s.no_read {
                     return Some(Err(EPIPE));
                 }
                 let room = CAP.saturating_sub(s.bytes);
@@ -843,7 +849,8 @@ impl SocketOps for UnixSocket {
                     at += 1;
                 }
                 let Some(m) = s.msgs.get(at) else {
-                    if s.eof || shut_rd {
+                    // A datagram socket shut down only ends a wait.
+                    if (s.eof || shut_rd) && !(nb && self.ty == DGRAM) {
                         return Some(Ok((0, SockAddr::Unix(String::new()), 0)));
                     }
                     return if nb { Some(Err(EAGAIN)) } else { None };
@@ -970,6 +977,7 @@ impl SocketOps for UnixSocket {
         }
         if how == 0 || how == 2 {
             i.shut_rd = true;
+            self.rx.st.lock().no_read = true;
             self.rx.wake();
         }
         if how == 1 || how == 2 {
@@ -1105,9 +1113,12 @@ impl Node for UnixSocket {
         let i = self.inner.lock();
         // Our receive queue is the peer's send queue (`tx` there): never hold
         // both, or two ends polling at once on two CPUs deadlock.
-        let (readable, rx_eof) = {
+        // `no_rd`, `no_wr`: Linux's RCV_SHUTDOWN and SEND_SHUTDOWN, which
+        // the peer's shutdown sets the other way round on a connection.
+        let (readable, no_rd) = {
             let rx = self.rx.st.lock();
-            (!rx.msgs.is_empty() || rx.eof || i.shut_rd, rx.eof)
+            let no_rd = rx.eof || i.shut_rd;
+            (!rx.msgs.is_empty() || no_rd, no_rd)
         };
         let mut ev = 0;
         match &i.conn {
@@ -1120,22 +1131,28 @@ impl Node for UnixSocket {
                 if readable {
                     ev |= POLLIN;
                 }
-                if rx_eof {
+                if no_rd {
                     ev |= POLLRDHUP;
                 }
                 let t = tx.st.lock();
                 if t.closed {
                     ev |= POLLOUT | POLLHUP;
-                } else if t.bytes < CAP && !i.shut_wr {
+                } else if t.bytes < CAP {
                     ev |= POLLOUT;
                 }
-                if rx_eof && i.shut_wr {
+                if no_rd && (i.shut_wr || t.no_read) {
                     ev |= POLLHUP;
                 }
             }
             Conn::None if self.ty == DGRAM => {
                 if readable {
                     ev |= POLLIN;
+                }
+                if no_rd {
+                    ev |= POLLRDHUP;
+                }
+                if no_rd && i.shut_wr {
+                    ev |= POLLHUP;
                 }
                 ev |= POLLOUT;
             }

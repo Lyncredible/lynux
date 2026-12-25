@@ -62,10 +62,8 @@ const FANOUT_MAX: u32 = 65536;
 fn truesize(len: usize) -> usize {
     (len + 64 + 320).next_power_of_two() + 256
 }
-/// Smallest SO_RCVBUF (SOCK_MIN_RCVBUF), and the cap on a set value
-/// (net.core.rmem_max).
+/// Smallest SO_RCVBUF (SOCK_MIN_RCVBUF).
 const MIN_RCVBUF: usize = 2304;
-const RMEM_MAX: usize = 4194304;
 
 pub const PACKET_HOST: u8 = 0;
 pub const PACKET_BROADCAST: u8 = 1;
@@ -962,11 +960,11 @@ impl SocketOps for PacketSocket {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
         let mut i = self.inner.lock();
         match (level, name) {
-            // SO_RCVBUF: doubled for overhead, within [MIN_RCVBUF, 2 * rmem_max].
+            // SO_RCVBUF: doubled for overhead; capped by `sockopt::set`.
             (1, 8) => {
                 // An unsigned value: negative ones are huge (rmem_max).
                 let x = iv.ok_or(EINVAL)? as u32 as usize;
-                i.rcvbuf = (x.min(RMEM_MAX) * 2).max(MIN_RCVBUF);
+                i.rcvbuf = (x * 2).max(MIN_RCVBUF);
             }
             (SOL_PACKET, PACKET_FANOUT) => {
                 drop(i);
