@@ -1,6 +1,7 @@
 # 25 sysfs
 
-- [x] `/sys` (sysfs) mounted at boot; `mount -t sysfs` gives a fresh one.
+- [x] `/sys` (sysfs) mounted at boot; `mount -t sysfs`
+  gives the network namespace's, as Linux.
   A snapshot built at mount from tmpfs nodes, then sealed (`tmpfs::seal`):
   as Linux sysfs for root, write opens and file creation give EACCES, other
   namespace changes EPERM, truncation is a no-op, chmod/chown/utimes work.

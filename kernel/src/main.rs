@@ -206,6 +206,7 @@ fn mount_disk_root(cmdline: &str) {
                 attrs: 0,
                 dev: rdev,
             });
+            fs::path::set_sb_ro(rdev, ro);
             kprintln!("root: {} ({})", dev, if ro { "ro" } else { "rw" });
         }
         Err(e) => kprintln!("root: mounting {} failed: {:?}", dev, e),

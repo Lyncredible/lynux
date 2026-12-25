@@ -336,13 +336,14 @@ static void *unix_end(void *a) {
 // ---- futexfifo: a wake goes to a waiter queued before it (not to one
 // arriving after), and only to waiters whose bitset matches.
 static _Atomic unsigned fword;
-static atomic_int fdone[2];
+static atomic_int fdone[2], ftid[2];
 struct fw { int i; unsigned bits; };
 static long futex(void *a, int op, unsigned v, struct timespec *t, unsigned v3) {
     return syscall(SYS_futex, a, op, v, t, NULL, v3);
 }
 static void *fwaiter(void *a) {
     struct fw *w = a;
+    atomic_store(&ftid[w->i], gettid());
     long r = futex(&fword, FUTEX_WAIT_BITSET_PRIVATE, 0, NULL, w->bits);
     atomic_store(&fdone[w->i], r == 0 ? 1 : -1);
     return NULL;
@@ -351,6 +352,20 @@ static void waitdone(int i) {
     for (int n = 0; n < 200 && !atomic_load(&fdone[i]); n++)
         usleep(5000);
     CHECK(atomic_load(&fdone[i]) == 1);
+}
+// Waiter i sleeps; on a busy host it can take a second to even start.
+static void waitasleep(int i) {
+    char p[64], state = 0;
+    for (int n = 0; n < 2000 && state != 'S'; n++) {
+        usleep(5000);
+        snprintf(p, sizeof p, "/proc/self/task/%d/stat", atomic_load(&ftid[i]));
+        FILE *f = fopen(p, "r");
+        if (f) {
+            if (fscanf(f, "%*d (%*[^)]) %c", &state) != 1) state = 0;
+            fclose(f);
+        }
+    }
+    CHECK(state == 'S');
 }
 static void futexfifo(void) {
     cpu_set_t one, all;
@@ -362,16 +377,18 @@ static void futexfifo(void) {
     pthread_t t[2];
     struct fw w[2] = {{0, 1}, {1, 2}};
     CHECK(pthread_create(&t[0], NULL, fwaiter, &w[0]) == 0);
-    usleep(50000);
+    waitasleep(0);
     CHECK(futex(&fword, FUTEX_WAKE_PRIVATE, 1, NULL, 0) == 1);
     struct timespec to = {0, 100000000};
     CHECK(futex(&fword, FUTEX_WAIT_PRIVATE, 0, &to, 0) == -1 && errno == ETIMEDOUT);
     waitdone(0);
     pthread_join(t[0], NULL);
     atomic_store(&fdone[0], 0);
+    atomic_store(&ftid[0], 0);
     CHECK(pthread_create(&t[0], NULL, fwaiter, &w[0]) == 0);
     CHECK(pthread_create(&t[1], NULL, fwaiter, &w[1]) == 0);
-    usleep(50000);
+    waitasleep(0);
+    waitasleep(1);
     CHECK(futex(&fword, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, 2) == 1);
     waitdone(1);
     CHECK(atomic_load(&fdone[0]) == 0);
