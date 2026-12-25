@@ -2578,6 +2578,8 @@ impl SocketOps for InetSocket {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             // ip_setsockopt: not its level.
             (IPPROTO_IPV6, _) if !self.v6 => return Err(ENOPROTOOPT),
+            // UDP_ENCAP: none, UDP_ENCAP_ESPINUDP or _L2TPINUDP (ignored).
+            (17, 100) if !matches!(iv, 0 | 2 | 3) => return Err(ENOPROTOOPT),
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
                 self.retune(&st);

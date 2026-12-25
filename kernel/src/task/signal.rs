@@ -734,6 +734,16 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         let act = t.process.sig.lock().actions[sig as usize];
         match act.handler {
             SIG_IGN => continue,
+            // A namespace's init gets no signal it has no handler for, even
+            // one queued while blocked (init_drops); a fault still kills it.
+            // SIGKILL and SIGSTOP are only queued if they may act.
+            SIG_DFL
+                if fault.is_none()
+                    && sig != SIGSTOP
+                    && crate::syscall::proc::is_ns_init(&t.process) =>
+            {
+                continue;
+            }
             SIG_DFL => match default_action(sig) {
                 Default_::Ign | Default_::Cont => continue,
                 Default_::Stop => {

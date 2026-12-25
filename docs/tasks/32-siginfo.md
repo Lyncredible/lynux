@@ -14,6 +14,9 @@ and real-time signals queue as on Linux.
   kill still delivers without details.
 - [x] The details in signal frames, sigwaitinfo/sigtimedwait, signalfd
   (ssi_pid, ssi_uid, ssi_int/ptr) and PTRACE_GETSIGINFO.
+- [x] A PID namespace's init drops a signal it has no handler for at delivery
+  too, not only when sent: one queued while blocked no longer kills it
+  (test `initsig`).
 - Tests: `siginfo` (C, matches Linux); `strace` checks si_pid/si_uid in
   strace's signal line and python's sigqueue + sigwaitinfo.
 - Limits: the limit counts per pending set, not per user; kernel-sent
