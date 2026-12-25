@@ -428,7 +428,8 @@ impl MntNs {
                     target: "/".into(),
                     fstype: "rootfs".into(),
                     ro: false,
-                    attrs: 0,
+                    // Mounted by the kernel, so not relatime by default.
+                    attrs: ATTR_STRICTATIME,
                     dev: root().stat().dev,
                 })
             },
@@ -529,6 +530,23 @@ pub fn mount_of(root: &Arc<dyn Node>) -> Option<MountInfo> {
         .rev()
         .find(|m| key(&m.root) == k)
         .map(|m| m.info.clone())
+}
+
+/// The same, the namespace's root mount too.
+pub fn mount_or_root(root: &Arc<dyn Node>) -> Option<MountInfo> {
+    let ns = table();
+    mount_of(root).or_else(|| (key(&ns.root_node()) == key(root)).then(|| ns.root_info()))
+}
+
+/// The caller's namespace's mount with flags `f`: the one a path or file is
+/// on, whatever its path is by now.
+pub fn mount_with_flags(f: &Arc<MntFlags>) -> Option<MountInfo> {
+    let ns = table();
+    let m = ns.mounts.lock();
+    if let Some(x) = m.iter().find(|x| Arc::ptr_eq(&x.flags, f)) {
+        return Some(x.info.clone());
+    }
+    Arc::ptr_eq(&ns.root_flags(), f).then(|| ns.root_info())
 }
 
 /// The mount rooted at `root`: the one at namespace path `at` if there is
@@ -787,19 +805,26 @@ pub fn sb_admin(dev: u64) -> KResult<()> {
     }
 }
 
-/// Set the flags of the mount at namespace path `target`; EINVAL if
-/// nothing is mounted there, EPERM for a change to a locked one.
-pub fn set_mount_flags_at(target: &str, ro: bool, attrs: u64) -> KResult<()> {
+/// Set the flags of the caller's namespace's mount with flags `f`; EINVAL
+/// if it has none, EPERM for a change to a locked one.
+pub fn set_mount_flags(f: &Arc<MntFlags>, ro: bool, attrs: u64) -> KResult<()> {
     let ns = table();
+    // Held to the end: a pivot_root changes the root under it.
     let mut m = ns.mounts.lock();
-    let x = m
-        .iter_mut()
-        .rev()
-        .find(|x| x.info.target == target)
-        .ok_or(EINVAL)?;
-    x.flags.set(ro, attrs)?;
-    x.info.ro = ro;
-    x.info.attrs = attrs;
+    if let Some(x) = m.iter_mut().find(|x| Arc::ptr_eq(&x.flags, f)) {
+        f.set(ro, attrs)?;
+        x.info.ro = ro;
+        x.info.attrs = attrs;
+        return Ok(());
+    }
+    if !Arc::ptr_eq(&ns.root_flags(), f) {
+        return Err(EINVAL);
+    }
+    let (node, mut info) = (ns.root_node(), ns.root_info());
+    f.set(ro, attrs)?;
+    info.ro = ro;
+    info.attrs = attrs;
+    *ns.root.lock() = Some((node, info));
     Ok(())
 }
 
