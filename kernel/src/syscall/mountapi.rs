@@ -8,7 +8,7 @@ use super::mount::{FsOpts, admin, fs_param, new_fs};
 use crate::errno::*;
 use crate::fd::{File, O_CLOEXEC, O_PATH};
 use crate::fs::ext2;
-use crate::fs::path::{self, MountInfo};
+use crate::fs::path::{self, MntFlags, MountInfo, Resolved};
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::uaccess;
@@ -21,10 +21,8 @@ use alloc::vec::Vec;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_RECURSIVE: u32 = 0x8000;
-const MOUNT_ATTR_RDONLY: u64 = 1;
-const MOUNT_ATTR_NOSUID: u64 = 2;
 /// RDONLY, NOSUID, NODEV, NOEXEC, the atime field, NODIRATIME,
-/// NOSYMFOLLOW (accepted; RDONLY and NOSUID are enforced).
+/// NOSYMFOLLOW.
 const MOUNT_ATTR_KNOWN: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x70 | 0x80 | 0x20_0000;
 
 /// Mounts made by fsmount/open_tree(OPEN_TREE_CLONE), not yet attached.
@@ -49,8 +47,8 @@ fn set_detached(f: &Arc<File>, info: Option<MountInfo>) {
 /// A detached mount: an O_PATH file on its root whose path places it
 /// under no mount point (path::detached_path), so that what is opened
 /// through it is known to be in that mount.
-fn detached_file(root: Arc<dyn Node>, info: MountInfo) -> Arc<File> {
-    let id = path::new_mnt_ref(info.ro, info.nosuid, info.dev);
+fn detached_file(root: Arc<dyn Node>, info: MountInfo, flags: Arc<MntFlags>) -> Arc<File> {
+    let id = path::new_mnt_ref(flags);
     let f = File::new(root, O_PATH, path::detached_path(id));
     set_detached(&f, Some(info));
     f
@@ -58,7 +56,7 @@ fn detached_file(root: Arc<dyn Node>, info: MountInfo) -> Arc<File> {
 
 /// The namespace path of a path from `resolve` (None: in a mount that is
 /// still detached).
-fn ns_path(p: &str) -> Option<String> {
+pub(super) fn ns_path(p: &str) -> Option<String> {
     if path::detached_id(p).is_some() {
         path::attached_path(p)
     } else {
@@ -69,27 +67,45 @@ fn ns_path(p: &str) -> Option<String> {
 /// A path argument, or with `empty` and "" the file `dfd`: the node, its
 /// path as the caller's root sees it (for a file, the one it was opened
 /// by, which names the mount it holds), and the file when it came from one.
-fn resolve(
-    dfd: i32,
-    p: u64,
-    empty: bool,
-    follow: bool,
-) -> KResult<(Arc<dyn Node>, String, Option<Arc<File>>)> {
+fn resolve(dfd: i32, p: u64, empty: bool, follow: bool) -> KResult<(Resolved, Option<Arc<File>>)> {
     let s = uaccess::read_cstr(p, 4096)?;
     if s.is_empty() {
         if !empty {
             return Err(ENOENT);
         }
         if dfd == AT_FDCWD {
-            let c = crate::task::current().fs().lock().cwd.clone();
-            return Ok((c.node.clone(), c.path(), None));
+            let base = crate::task::current().fs().lock().cwd.clone();
+            return Ok((path::resolve(&path::root(), &base, ".", true)?, None));
         }
         let f = file(dfd)?;
-        let p = f.path.clone();
-        return Ok((f.node.clone(), p, Some(f)));
+        let r = Resolved {
+            node: f.node.clone(),
+            path: f.path.clone(),
+            parent: None,
+            mnt: f.mnt(),
+        };
+        return Ok((r, Some(f)));
     }
-    let r = lookup_at(dfd, &s, follow)?;
-    Ok((r.node, r.path, None))
+    Ok((lookup_at(dfd, &s, follow)?, None))
+}
+
+/// The entry of a copy of the mount that `rel` (at namespace path `from`,
+/// None if in a mount still detached) with flags `mnt` is on, without its
+/// target.
+pub(super) fn clone_info(from: Option<String>, rel: &str, dev: u64, mnt: &MntFlags) -> MountInfo {
+    match from {
+        Some(abs) => MountInfo::bind_of(&abs, String::new(), dev),
+        None => MountInfo {
+            root: "/".into(),
+            source: path::display_path(rel),
+            target: String::new(),
+            fstype: "none".into(),
+            ro: false,
+            attrs: 0,
+            dev,
+        },
+    }
+    .flagged(mnt)
 }
 
 // ---------------------------------------------------------------- fs context
@@ -264,7 +280,8 @@ pub fn sys_fspick(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     if flags & !0xf != 0 {
         return Err(EINVAL);
     }
-    let (node, _, f) = resolve(dfd, p, flags & 8 != 0, flags & 2 == 0)?;
+    let (r, f) = resolve(dfd, p, flags & 8 != 0, flags & 2 == 0)?;
+    let node = r.node;
     let info = match f.as_ref().and_then(detached_info) {
         Some(i) => i,
         None => path::mount_of(&node).ok_or(EINVAL)?,
@@ -468,7 +485,7 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
 /// fsmount(2): a detached mount of the context's filesystem.
 pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
     admin()?;
-    if flags & !1 != 0 || attrs & !MOUNT_ATTR_KNOWN != 0 {
+    if flags & !1 != 0 || attrs & !MOUNT_ATTR_KNOWN != 0 || !atime_ok(attrs) {
         return Err(EINVAL);
     }
     let cf = ctx_of(fd)?;
@@ -479,12 +496,13 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
         source: s.source.clone().unwrap_or_else(|| s.fstype.clone()),
         target: String::new(),
         fstype: s.fstype.clone(),
-        ro: ro || attrs & MOUNT_ATTR_RDONLY != 0,
-        nosuid: attrs & MOUNT_ATTR_NOSUID != 0,
+        ro: ro || attrs & path::ATTR_RDONLY != 0,
+        attrs: attrs & !path::ATTR_RDONLY,
         dev,
     };
     drop(s);
-    install_fd(detached_file(root, info), flags & 1 != 0)
+    let mnt = MntFlags::of(&info);
+    install_fd(detached_file(root, info, mnt), flags & 1 != 0)
 }
 
 /// open_tree(2): an O_PATH file, or with OPEN_TREE_CLONE a detached copy of
@@ -499,7 +517,7 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     if flags & CLONE != 0 {
         admin()?;
     }
-    let (node, rel, src) = resolve(
+    let (r, src) = resolve(
         dfd,
         p,
         flags & AT_EMPTY_PATH != 0,
@@ -507,34 +525,25 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     )?;
     let cloexec = flags & O_CLOEXEC != 0;
     if flags & CLONE == 0 {
-        return install_fd(File::new(node, O_PATH, rel), cloexec);
+        return install_fd(File::new_on(r.node, O_PATH, r.path, r.mnt), cloexec);
     }
-    let nosuid = path::nosuid_at(&rel);
-    let dev = node.stat().dev;
+    let from = ns_path(&r.path);
+    if !path::is_ours(&r.mnt) {
+        return Err(EINVAL);
+    }
+    if flags & AT_RECURSIVE == 0 && from.as_deref().is_some_and(path::has_locked_below) {
+        return Err(EINVAL);
+    }
+    let dev = r.node.stat().dev;
     let info = match src.as_ref().and_then(detached_info) {
         Some(i) => MountInfo {
             target: String::new(),
-            nosuid,
             dev,
             ..i
         },
-        None => {
-            let ro = path::mount_of(&node).is_some_and(|i| i.ro);
-            match ns_path(&rel) {
-                Some(abs) => MountInfo::bind_of(&abs, String::new(), ro, nosuid, dev),
-                None => MountInfo {
-                    root: "/".into(),
-                    source: path::display_path(&rel),
-                    target: String::new(),
-                    fstype: "none".into(),
-                    ro,
-                    nosuid,
-                    dev,
-                },
-            }
-        }
+        None => clone_info(from, &r.path, dev, &r.mnt),
     };
-    install_fd(detached_file(node, info), cloexec)
+    install_fd(detached_file(r.node, info, r.mnt.copy()), cloexec)
 }
 
 /// move_mount(2): attach a detached mount, or move an attached one.
@@ -551,37 +560,63 @@ pub fn sys_move_mount(fdfd: i32, fp: u64, tdfd: i32, tp: u64, flags: u32) -> KRe
         return Err(EINVAL); // not supported
     }
     admin()?;
-    let (snode, srel, sfile) =
-        resolve(fdfd, fp, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
-    let (tnode, trel, _) = resolve(tdfd, tp, flags & T_EMPTY_PATH != 0, flags & T_SYMLINKS != 0)?;
-    if tnode.kind() != Kind::Dir {
+    let (s, sfile) = resolve(fdfd, fp, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
+    let (snode, srel) = (s.node, s.path);
+    let (t, _) = resolve(tdfd, tp, flags & T_EMPTY_PATH != 0, flags & T_SYMLINKS != 0)?;
+    if t.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
     // Onto a mount that is itself still detached: not supported.
-    let tabs = ns_path(&trel).ok_or(EINVAL)?;
+    let tabs = ns_path(&t.path).ok_or(EINVAL)?;
     if let Some(f) = sfile.as_ref()
         && let Some(mut info) = detached_info(f)
     {
         info.target = tabs.clone();
-        path::mount(tnode, snode, info);
+        path::mount_with(t.node, snode, info, s.mnt, t.mnt);
         set_detached(f, None);
         if let Some((id, _)) = path::detached_id(&f.path) {
-            path::set_mnt_ref(id, path::MntRef::Attached(tabs));
+            path::mnt_ref_attached(id, tabs);
         }
         return Ok(0);
+    }
+    if !path::is_ours(&s.mnt) {
+        return Err(EINVAL);
     }
     path::mount_of(&snode).ok_or(EINVAL)?;
     // The mount the path or file names (clones share their root node).
     let from = ns_path(&srel).ok_or(EINVAL)?;
-    path::move_mount(&snode, tnode, &from, &tabs)?;
+    path::move_mount(&snode, &t, &from, &tabs)?;
     if let Some((id, _)) = sfile.as_ref().and_then(|f| path::detached_id(&f.path)) {
-        path::set_mnt_ref(id, path::MntRef::Attached(tabs));
+        path::mnt_ref_attached(id, tabs);
     }
     Ok(0)
 }
 
-/// mount_setattr(2): MOUNT_ATTR_RDONLY set or cleared; the other known
-/// attributes and propagation types are accepted.
+/// The access time field holds one of its values.
+fn atime_ok(a: u64) -> bool {
+    matches!(
+        a & path::ATTR_ATIME,
+        0 | path::ATTR_NOATIME | path::ATTR_STRICTATIME
+    )
+}
+
+/// The access time field changes only as a whole: all of it cleared, then
+/// one value set (Linux build_mount_kattr).
+fn atime_change_ok(set: u64, clr: u64) -> bool {
+    match clr & path::ATTR_ATIME {
+        0 => set & path::ATTR_ATIME == 0,
+        path::ATTR_ATIME => atime_ok(set),
+        _ => false,
+    }
+}
+
+/// A mount's read-only state and flags with `clr` cleared, then `set` set.
+fn apply_attrs(m: &MountInfo, set: u64, clr: u64) -> (bool, u64) {
+    let a = (m.attrs | m.ro as u64) & !clr | set;
+    (a & path::ATTR_RDONLY != 0, a & !path::ATTR_RDONLY)
+}
+
+/// mount_setattr(2); propagation types are accepted.
 pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) -> KResult<u64> {
     if flags & !(AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
         return Err(EINVAL);
@@ -599,66 +634,50 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     }
     let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
     let (set, clr, prop) = (w(0), w(1), w(2));
-    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+    if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || !atime_change_ok(set, clr) {
         return Err(EINVAL);
     }
     if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
         return Err(EINVAL);
     }
     admin()?;
-    let (node, rel, f) = resolve(
+    let (r, f) = resolve(
         dfd,
         p,
         flags & AT_EMPTY_PATH != 0,
         flags & AT_SYMLINK_NOFOLLOW == 0,
     )?;
-    // Cleared, then set (both: set).
-    let ro = if set & MOUNT_ATTR_RDONLY != 0 {
-        Some(true)
-    } else if clr & MOUNT_ATTR_RDONLY != 0 {
-        Some(false)
-    } else {
-        None
-    };
-    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
     if let Some(f) = f.as_ref()
         && let Some(mut info) = detached_info(f)
     {
-        if ro == Some(true)
+        let (ro, attrs) = apply_attrs(&info, set, clr);
+        if ro
             && !info.ro
             && path::detached_id(&f.path).is_some_and(|(id, _)| path::detached_has_writers(id))
         {
             return Err(EBUSY);
         }
-        info.nosuid = nosuid(info.nosuid);
-        if let Some(ro) = ro {
-            info.ro = ro;
-        }
-        if let Some((id, _)) = path::detached_id(&f.path) {
-            path::set_mnt_ref(
-                id,
-                path::MntRef::Detached {
-                    ro: info.ro,
-                    nosuid: info.nosuid,
-                    dev: info.dev,
-                },
-            );
-        }
+        r.mnt.set(ro, attrs)?;
+        (info.ro, info.attrs) = (ro, attrs);
         set_detached(f, Some(info));
         return Ok(0);
     }
-    path::mount_of(&node).ok_or(EINVAL)?;
+    if !path::is_ours(&r.mnt) {
+        return Err(EINVAL);
+    }
+    path::mount_of(&r.node).ok_or(EINVAL)?;
     // The mount the path or file names (clones share their root node).
-    let target = ns_path(&rel).ok_or(EINVAL)?;
+    let target = ns_path(&r.path).ok_or(EINVAL)?;
     let cur = path::mounts()
         .into_iter()
         .rev()
         .find(|m| m.target == target)
         .ok_or(EINVAL)?;
-    if ro == Some(true) && !cur.ro && path::mount_has_writers(&target) {
+    let (ro, attrs) = apply_attrs(&cur, set, clr);
+    if ro && !cur.ro && path::mount_has_writers(&target) {
         return Err(EBUSY);
     }
-    path::set_mount_flags_at(&target, ro.unwrap_or(cur.ro), nosuid(cur.nosuid))?;
+    path::set_mount_flags_at(&target, ro, attrs)?;
     Ok(0)
 }
 
@@ -692,7 +711,7 @@ pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize)
         if set | clr | prop == 0 {
             return Ok((0, 0, 0));
         }
-        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 {
+        if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || !atime_change_ok(set, clr) {
             return Err(EINVAL);
         }
         if prop != 0 && ![1 << 17, 1 << 18, 1 << 19, 1 << 20].contains(&prop) {
@@ -713,30 +732,13 @@ pub fn sys_open_tree_attr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize)
     if flags & 1 == 0 {
         return Ok(fd);
     }
-    let ro = if set & MOUNT_ATTR_RDONLY != 0 {
-        Some(true)
-    } else if clr & MOUNT_ATTR_RDONLY != 0 {
-        Some(false)
-    } else {
-        None
-    };
-    let nosuid = |old: bool| set & MOUNT_ATTR_NOSUID != 0 || (old && clr & MOUNT_ATTR_NOSUID == 0);
     if let Ok(f) = file(fd as i32)
         && let Some(mut info) = detached_info(&f)
     {
-        info.nosuid = nosuid(info.nosuid);
-        if let Some(ro) = ro {
-            info.ro = ro;
-        }
-        if let Some((id, _)) = path::detached_id(&f.path) {
-            path::set_mnt_ref(
-                id,
-                path::MntRef::Detached {
-                    ro: info.ro,
-                    nosuid: info.nosuid,
-                    dev: info.dev,
-                },
-            );
+        (info.ro, info.attrs) = apply_attrs(&info, set, clr);
+        if let Err(e) = f.mnt().set(info.ro, info.attrs) {
+            let _ = crate::task::current().files().lock().close(fd as i32);
+            return Err(e);
         }
         set_detached(&f, Some(info));
     }

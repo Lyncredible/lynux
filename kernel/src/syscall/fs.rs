@@ -51,7 +51,7 @@ fn base_for_r(dirfd: i32, p: &str, r: Option<path::Restrict>) -> KResult<(Arc<dy
     if file.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    Ok((root, Base::new(file.node.clone(), file.cur_path())))
+    Ok((root, Base::of_file(&file)))
 }
 
 pub fn lookup_at(dirfd: i32, p: &str, follow: bool) -> KResult<Resolved> {
@@ -66,9 +66,9 @@ fn lookup_at_r(dirfd: i32, p: &str, follow: bool, r: Option<path::Restrict>) -> 
 /// The parent of an entry to create, remove or rename: EROFS on a
 /// read-only mount.
 pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, String)> {
-    let r = lookup_parent_at_r(dirfd, p, None)?;
-    deny_ro(&r.1)?;
-    Ok(r)
+    let (dir, dpath, name, _) = lookup_parent_at_r(dirfd, p, None)?;
+    deny_ro(&dpath)?;
+    Ok((dir, dpath, name))
 }
 
 /// EROFS if resolved path `p` is on a read-only mount.
@@ -106,7 +106,7 @@ fn lookup_parent_at_r(
     dirfd: i32,
     p: &str,
     r: Option<path::Restrict>,
-) -> KResult<(Arc<dyn Node>, String, String)> {
+) -> KResult<(Arc<dyn Node>, String, String, Arc<path::MntFlags>)> {
     let (root, base) = base_for_r(dirfd, p, r)?;
     path::resolve_parent_with(&root, &base, p, r)
 }
@@ -173,7 +173,7 @@ fn open_node_r(
     let follow = flags & O_NOFOLLOW == 0;
     let mut created = false;
     let r = if flags & O_CREAT != 0 {
-        let (dir, dpath, name) = lookup_parent_at_r(dirfd, p, restrict)?;
+        let (dir, dpath, name, mnt) = lookup_parent_at_r(dirfd, p, restrict)?;
         match dir.lookup(&name) {
             Ok(n) => {
                 if flags & O_EXCL != 0 {
@@ -186,8 +186,8 @@ fn open_node_r(
                     lookup_at_r(dirfd, p, follow, restrict)?
                 } else if n.kind() == Kind::Symlink && follow {
                     let root = current().fs().lock().root.clone();
-                    let target =
-                        path::resolve(&root, &Base::new(dir.clone(), dpath.clone()), &name, true);
+                    let base = Base::on(dir.clone(), dpath.clone(), mnt);
+                    let target = path::resolve(&root, &base, &name, true);
                     match target {
                         Ok(r) => r,
                         Err(ENOENT) => {
@@ -208,6 +208,7 @@ fn open_node_r(
                         node: n,
                         path: path::path_join(&dpath, &name),
                         parent: Some(dir.clone()),
+                        mnt,
                     }
                 }
             }
@@ -228,6 +229,7 @@ fn open_node_r(
                     node: n,
                     path: path::path_join(&dpath, &name),
                     parent: Some(dir.clone()),
+                    mnt,
                 }
             }
             Err(e) => return Err(e),
@@ -250,6 +252,12 @@ fn open_node_r(
         && let Some(d) = &r.parent
     {
         perm::may_create_in_sticky(&**d, &*r.node)?;
+    }
+    if flags & O_PATH == 0
+        && matches!(kind, Kind::CharDev | Kind::BlockDev)
+        && r.mnt.get() & path::ATTR_NODEV != 0
+    {
+        return Err(EACCES);
     }
     // A file this call created is opened as requested regardless of its mode.
     if !created && flags & O_PATH == 0 {
@@ -307,7 +315,7 @@ fn open_node_r(
         r.node.clone().open(flags)?
     };
     let d = crate::inotify::opened(&*node, r.parent.as_deref(), &r.path);
-    let f = File::new(node, file_flags(flags), r.path);
+    let f = File::new_on(node, file_flags(flags), r.path, r.mnt);
     f.created
         .store(created, core::sync::atomic::Ordering::Relaxed);
     *f.dentry.lock() = d;
@@ -459,7 +467,7 @@ fn open_tmpfile(dir: &Resolved, flags: u32, mode: u32) -> KResult<u64> {
         n.stat().ino
     );
     install_fd(
-        File::new(n, file_flags(flags), path),
+        File::new_on(n, file_flags(flags), path, dir.mnt.clone()),
         flags & O_CLOEXEC != 0,
     )
 }
@@ -1050,7 +1058,17 @@ pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> 
     // One identity for the walk and the final check: the real ids, or the
     // ordinary fs credentials with AT_EACCESS.
     let run = || -> KResult<u64> {
-        let n = lookup_flags(dirfd, p, flags & !0x200)?;
+        let (n, via) = lookup_flags_path(dirfd, p, flags & !0x200)?;
+        if mode & MAY_EXEC != 0
+            && n.kind() == Kind::File
+            && match &via {
+                Via::Entry(r) => r.mnt.get() & path::ATTR_NOEXEC != 0,
+                Via::Fd(f) => f.mnt().get() & path::ATTR_NOEXEC != 0,
+                Via::Cwd => false,
+            }
+        {
+            return Err(EACCES);
+        }
         if mode != 0 {
             perm::check(&*n, mode)?;
         }
@@ -1169,7 +1187,7 @@ fn set_cwd(r: Resolved) -> KResult<u64> {
     if r.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    let b = Base::new(r.node, r.path);
+    let b = Base::on(r.node, r.path, r.mnt);
     current().fs().lock().cwd = b;
     Ok(0)
 }
@@ -1185,6 +1203,7 @@ pub fn sys_fchdir(fd: i32) -> KResult<u64> {
         node: f.node.clone(),
         path: f.cur_path(),
         parent: None,
+        mnt: f.mnt(),
     })
 }
 
@@ -1202,6 +1221,7 @@ pub fn sys_chroot(p: u64) -> KResult<u64> {
     let mut c = f.lock();
     c.root_path = crate::fs::path::abs_path(&c.root_path, &r.path);
     c.root = r.node;
+    c.root_mnt = r.mnt;
     Ok(0)
 }
 
@@ -1426,15 +1446,15 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
     }
     let size = size as i32 as u64;
     let s = user_path(p)?;
-    let (n, path) = if s.is_empty() {
+    let (n, mnt) = if s.is_empty() {
         let f = file(dirfd)?;
-        (f.node.clone(), f.cur_path())
+        (f.node.clone(), f.mnt())
     } else {
         let r = lookup_at(dirfd, &s, false)?;
-        (r.node, r.path)
+        (r.node, r.mnt)
     };
     let t = n.readlink()?;
-    crate::fs::touch_atime(&*n, || path);
+    crate::fs::touch_atime(&*n, || mnt.get());
     let b = &t.as_bytes()[..t.len().min(size as usize)];
     uaccess::write_bytes(buf, b)?;
     Ok(b.len() as u64)
@@ -2605,7 +2625,12 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> KResult<u64> {
     let (u, g, _) = perm::fs_ids();
     node.set_owner(Some(u), Some(g))?;
     install_fd(
-        File::new(node, O_RDWR | O_LARGEFILE, alloc::format!("/memfd:{}", n)),
+        File::new_on(
+            node,
+            O_RDWR | O_LARGEFILE,
+            alloc::format!("/memfd:{}", n),
+            path::MntFlags::internal(),
+        ),
         flags & CLOEXEC != 0,
     )
 }

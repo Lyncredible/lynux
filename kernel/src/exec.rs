@@ -330,8 +330,8 @@ pub fn load(
         let fsx = t.fs().lock().clone();
         let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?;
         let inode = r.node;
-        crate::fs::perm::may_exec(&*inode)?;
-        crate::fs::touch_atime(&*inode, || r.path);
+        crate::fs::perm::may_exec(&*inode, r.mnt.get())?;
+        crate::fs::touch_atime(&*inode, || r.mnt.get());
         let ielf = parse(&inode)?;
         let (ilo, ihi) = load_bias_span(&ielf);
         let ibase = if ielf.ty == ET_DYN {
@@ -522,8 +522,10 @@ pub struct Script {
     pub exe_live: Option<Arc<crate::fs::live::LivePath>>,
     /// A binfmt_misc O entry's binary and its path, for AT_EXECFD.
     pub execfd: Option<(Arc<dyn Node>, String)>,
-    /// A C entry's binary and its path: the set-ID credentials come from it.
-    pub creds: Option<(Arc<dyn Node>, String)>,
+    /// A C entry's binary and its mount's flags: the set-ID credentials come from it.
+    pub creds: Option<(Arc<dyn Node>, u64)>,
+    /// The flags of the program's mount.
+    pub mnt: u64,
 }
 
 /// Resolve binfmt_misc entries and `#!` interpreters (Linux's
@@ -533,6 +535,7 @@ pub fn resolve_script(
     mut node: Arc<dyn Node>,
     mut path: String,
     canon: String,
+    mut mnt: u64,
     mut argv: Vec<Vec<u8>>,
 ) -> KResult<Script> {
     let mut exe = None;
@@ -545,7 +548,7 @@ pub fn resolve_script(
     for _ in 0..6 {
         let mut head = [0u8; crate::fs::binfmt_misc::BUF];
         let n = node.read_at(0, &mut head, false)?;
-        crate::fs::touch_atime(&*node, || cur.clone());
+        crate::fs::touch_atime(&*node, || mnt);
         let misc = crate::fs::binfmt_misc::find(&head, &path);
         if misc.is_none() && (n < 2 || &head[..2] != b"#!") {
             return Ok(Script {
@@ -556,6 +559,7 @@ pub fn resolve_script(
                 exe_live,
                 execfd,
                 creds,
+                mnt,
             });
         }
         // After an O entry, the interpreter must be the program itself
@@ -574,7 +578,7 @@ pub fn resolve_script(
                 execfd = Some((node.clone(), cur.clone()));
             }
             if h.credentials {
-                creds = Some((node.clone(), cur.clone()));
+                creds = Some((node.clone(), mnt));
             }
             fixed = h.file;
             interp = h.interp;
@@ -600,22 +604,24 @@ pub fn resolve_script(
             interp = i.to_string();
         }
         exe_live = None;
-        let (inode, ipath) = match fixed {
+        let (inode, ipath, imnt) = match fixed {
             // F: the interpreter opened at registration.
             Some((n, live)) => {
                 let p = live.get();
+                let f = live.mnt().get();
                 exe_live = Some(live);
-                (n, p)
+                (n, p, f)
             }
             None => {
                 let t = crate::task::current();
                 let fsx = t.fs().lock().clone();
                 let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &interp, true)?;
-                (r.node, r.path)
+                (r.node, r.path, r.mnt.get())
             }
         };
         node = inode;
-        crate::fs::perm::may_exec(&*node)?;
+        mnt = imnt;
+        crate::fs::perm::may_exec(&*node, mnt)?;
         crate::landlock::check_path(
             &ipath,
             Some(&node),

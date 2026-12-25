@@ -49,9 +49,9 @@ pub fn as_real_ids<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// exec permission on a program or interpreter: a regular file with
-/// execute permission.
-pub fn may_exec(n: &dyn Node) -> KResult<()> {
-    if n.kind() != Kind::File {
+/// execute permission, on a mount (with flags `mnt`) without noexec.
+pub fn may_exec(n: &dyn Node, mnt: u64) -> KResult<()> {
+    if n.kind() != Kind::File || mnt & super::path::ATTR_NOEXEC != 0 {
         return Err(EACCES);
     }
     check(n, MAY_EXEC)

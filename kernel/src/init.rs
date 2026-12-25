@@ -35,7 +35,7 @@ fn mount_tmpfs(at: &Arc<dyn Node>, target: &str, mode: u32) -> Arc<dyn Node> {
                 "tmpfs".into()
             },
             ro: false,
-            nosuid: false,
+            attrs: 0,
             dev,
         },
     );
@@ -197,7 +197,8 @@ pub fn start(cmdline: &str) {
         argv,
         exe,
         ..
-    } = crate::exec::resolve_script(node, init.clone(), init.clone(), argv).expect("init script");
+    } = crate::exec::resolve_script(node, init.clone(), init.clone(), 0, argv)
+        .expect("init script");
     // PID 1 is spawned with the kernel's (root) credentials; set-id bits on
     // the init binary are not honored, so no secure exec.
     let cred = *crate::task::current().process.cred.lock();
@@ -215,6 +216,7 @@ pub fn start(cmdline: &str) {
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
             root_path: "/".into(),
+            root_mnt: path::flags_abs("/"),
             cwd: Base::new(root, "/".into()),
             umask: 0o022,
         })),

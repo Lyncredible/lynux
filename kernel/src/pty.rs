@@ -609,7 +609,7 @@ pub fn mount_devpts() {
                 target: "/dev/pts".into(),
                 fstype: "devpts".into(),
                 ro: false,
-                nosuid: false,
+                attrs: 0,
                 dev: DEVPTS_DEV,
             },
         );

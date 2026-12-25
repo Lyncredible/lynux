@@ -44,6 +44,8 @@ pub struct FsCtx {
     /// Where `root` is in the mount namespace's path space ("/" unless
     /// chrooted): mount targets are kept in that space.
     pub root_path: alloc::string::String,
+    /// The flags of the mount `root` is on.
+    pub root_mnt: Arc<crate::fs::path::MntFlags>,
     pub cwd: Base,
     pub umask: u32,
 }
@@ -735,6 +737,7 @@ fn make_idle() {
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
             root_path: "/".into(),
+            root_mnt: crate::fs::path::flags_abs("/"),
             cwd: Base::new(root, "/".into()),
             umask: 0o022,
         })),

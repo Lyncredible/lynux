@@ -34,6 +34,8 @@ pub const MAP_NOMAYWRITE: u32 = 1 << 31;
 /// link modes); moved into `Vma::fmode`.
 pub const MAP_FREAD: u32 = 1 << 30;
 pub const MAP_FWRITE: u32 = 1 << 29;
+/// Internal: a file on a noexec mount (no VM_MAYEXEC).
+pub const MAP_NOMAYEXEC: u32 = 1 << 28;
 
 // Vma::vm: Linux VM_ flags beyond protection and mmap flags.
 pub const VM_LOCKED: u32 = 1;
@@ -63,6 +65,8 @@ pub const VM_DONTEXPAND: u32 = 16384;
 /// none free): every touch is SIGBUS; VM_HUGE_1G marks 1 GiB pages.
 pub const VM_HUGETLB: u32 = 32768;
 pub const VM_HUGE_1G: u32 = 65536;
+/// A file on a noexec mount: can never be executable.
+pub const VM_NOMAYEXEC: u32 = 131072;
 
 /// Software PTE bits for soft-dirty tracking: the page was written since
 /// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).
@@ -906,6 +910,9 @@ impl MmInner {
         if flags & MAP_NOMAYWRITE != 0 {
             vm |= VM_NOMAYWRITE;
         }
+        if flags & MAP_NOMAYEXEC != 0 {
+            vm |= VM_NOMAYEXEC;
+        }
         if accountable(prot, flags) {
             vm |= VM_ACCOUNT;
         }
@@ -913,7 +920,7 @@ impl MmInner {
             vm = VM_SPECIAL;
         }
         let fmode = (flags & MAP_FREAD != 0) as u8 | ((flags & MAP_FWRITE != 0) as u8) << 1;
-        let flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
+        let flags = flags & !(MAP_NOMAYWRITE | MAP_NOMAYEXEC | MAP_FREAD | MAP_FWRITE);
         self.insert_new(Vma {
             fmode,
             start,

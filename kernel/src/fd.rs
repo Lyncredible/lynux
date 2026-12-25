@@ -58,7 +58,6 @@ impl Drop for File {
         NR_FILES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         crate::fs::locks::file_closed(self);
         crate::fs::path::writer_closed(self as *const File as usize);
-        crate::fs::path::mnt_ref_release(&self.path);
         use crate::inotify::*;
         if !self.node.is_stream() {
             if self.flags() & O_PATH == 0 {
@@ -89,10 +88,18 @@ impl File {
             .map_or_else(|| self.path.clone(), |l| l.get())
     }
 
+    /// The flags of the mount it was opened on.
+    pub fn mnt(&self) -> Arc<crate::fs::path::MntFlags> {
+        match &self.live {
+            Some(l) => l.mnt(),
+            None => crate::fs::path::MntFlags::internal(),
+        }
+    }
+
     /// Record a read in the access time, unless O_NOATIME.
     pub fn accessed(&self) {
         if self.flags() & O_NOATIME == 0 {
-            crate::fs::touch_atime(&*self.node, || self.cur_path());
+            crate::fs::touch_atime(&*self.node, || self.mnt().get());
         }
     }
 
@@ -102,33 +109,32 @@ impl File {
     }
 
     pub fn new(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
-        crate::fs::path::mnt_ref_hold(&path);
-        let live = path
-            .starts_with('/')
-            .then(|| crate::fs::live::LivePath::new(path.clone()));
-        let f = Arc::new(File {
-            node,
-            pos: SpinLock::new(0),
-            flags: AtomicU32::new(flags & !O_CLOEXEC),
-            path,
-            live,
-            dir_cursor: SpinLock::new(None),
-            dentry: SpinLock::new(None),
-            landlock_denied: core::sync::atomic::AtomicU64::new(0),
-            fown: SpinLock::new(crate::fasync::Fown::default()),
-            created: core::sync::atomic::AtomicBool::new(false),
-            nonotify: false,
-        });
-        crate::fs::locks::file_opened(&f);
-        f.track_writer();
-        NR_FILES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        f
+        Self::make(node, flags, path, None, false)
+    }
+    /// A file on the mount of `mnt`.
+    pub fn new_on(
+        node: Arc<dyn Node>,
+        flags: u32,
+        path: String,
+        mnt: Arc<crate::fs::path::MntFlags>,
+    ) -> Arc<File> {
+        Self::make(node, flags, path, Some(mnt), false)
     }
     pub fn new_nonotify(node: Arc<dyn Node>, flags: u32, path: String) -> Arc<File> {
-        crate::fs::path::mnt_ref_hold(&path);
-        let live = path
-            .starts_with('/')
-            .then(|| crate::fs::live::LivePath::new(path.clone()));
+        Self::make(node, flags, path, None, true)
+    }
+    fn make(
+        node: Arc<dyn Node>,
+        flags: u32,
+        path: String,
+        mnt: Option<Arc<crate::fs::path::MntFlags>>,
+        nonotify: bool,
+    ) -> Arc<File> {
+        use crate::fs::live::LivePath;
+        let live = path.starts_with('/').then(|| match mnt {
+            Some(m) => LivePath::new_on(path.clone(), m),
+            None => LivePath::new(path.clone()),
+        });
         let f = Arc::new(File {
             node,
             pos: SpinLock::new(0),
@@ -140,7 +146,7 @@ impl File {
             landlock_denied: core::sync::atomic::AtomicU64::new(0),
             fown: SpinLock::new(crate::fasync::Fown::default()),
             created: core::sync::atomic::AtomicBool::new(false),
-            nonotify: true,
+            nonotify,
         });
         crate::fs::locks::file_opened(&f);
         f.track_writer();

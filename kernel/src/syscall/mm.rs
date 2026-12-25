@@ -60,7 +60,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     // The top bits are MAP_HUGE_* sizes from the caller; inside they mark
     // the descriptor's access, so they are cleared here.
     let sizelog = flags >> 26;
-    let mut flags = flags & !(MAP_NOMAYWRITE | MAP_FREAD | MAP_FWRITE);
+    let mut flags =
+        flags & !(MAP_NOMAYWRITE | crate::mm::vm::MAP_NOMAYEXEC | MAP_FREAD | MAP_FWRITE);
     // Linux's order: the offset (x86 sys_mmap), the fd of a file mapping
     // (ksys_mmap_pgoff, EBADF), then the length and type (do_mmap).
     if off & (PAGE - 1) != 0 {
@@ -112,6 +113,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
             }
             if ty == MAP_SHARED && f.writable() && crate::fs::attr::append_only(&*f.node) {
                 return Err(EACCES);
+            }
+            if k == Kind::File && f.mnt().get() & crate::fs::path::ATTR_NOEXEC != 0 {
+                if prot & PROT_EXEC != 0 {
+                    return Err(EPERM);
+                }
+                flags |= crate::mm::vm::MAP_NOMAYEXEC;
             }
             f.node.mmap_check(off, len)?;
             let node = f
@@ -261,6 +268,7 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
         let Some(v) = m.find(a) else { break };
         if super::prctl::mdwe_denies(v.prot, prot & 7)
             || v.vm & VM_NOMAYWRITE != 0 && prot & PROT_WRITE != 0
+            || v.vm & VM_NOMAYEXEC != 0 && prot & PROT_EXEC != 0
         {
             (stop, res) = (a, Err(EACCES));
             break;

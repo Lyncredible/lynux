@@ -15,6 +15,7 @@
 //! from a short log of recent events (those since the registering
 //! syscall began).
 use super::Node;
+use super::path::MntFlags;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -22,11 +23,12 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The mount a name is on: its root node and its mount point.
+/// The mount a name is on: its root node, mount point and flags.
 #[derive(Clone)]
 struct Mnt {
     root: Weak<dyn Node>,
     target: String,
+    flags: Arc<MntFlags>,
 }
 
 impl Mnt {
@@ -41,6 +43,10 @@ pub struct LivePath {
     /// The holder's root in the namespace ("/" unless chrooted).
     root: String,
     mnt: Option<Mnt>,
+    /// The flags of its mount, when given rather than found by the path.
+    flags: Option<Arc<MntFlags>>,
+    /// The path given names a detached mount, which this keeps alive.
+    detached: Option<String>,
     /// Namespace-wide path.
     abs: SpinLock<String>,
     deleted: AtomicBool,
@@ -107,10 +113,11 @@ fn context() -> (u64, Option<Arc<super::path::MntNs>>, String) {
 /// The mount namespace path `abs` is on (None if that can't be told
 /// without blocking).
 fn mount_of(ns: &Option<Arc<super::path::MntNs>>, abs: &str) -> Option<Mnt> {
-    let (root, target) = super::path::mount_at_nowait(ns.as_ref()?, abs)?;
+    let (root, target, flags) = super::path::mount_at_nowait(ns.as_ref()?, abs)?;
     Some(Mnt {
         root: Arc::downgrade(&root),
         target,
+        flags,
     })
 }
 
@@ -126,11 +133,29 @@ impl LivePath {
     /// `path` as the caller sees it (relative to its root).
     pub fn new(path: String) -> Arc<LivePath> {
         let (id, ns, root) = context();
-        Self::make(id, ns, root, path)
+        Self::make(id, ns, root, path, None)
+    }
+
+    /// The same, on the mount of `flags`.
+    pub fn new_on(path: String, flags: Arc<MntFlags>) -> Arc<LivePath> {
+        let (id, ns, root) = context();
+        Self::make(id, ns, root, path, Some(flags))
+    }
+
+    /// The flags of the mount it is on.
+    pub fn mnt(&self) -> Arc<MntFlags> {
+        if let Some(f) = &self.flags {
+            return f.clone();
+        }
+        match (&self.detached, &self.mnt) {
+            (Some(d), _) => super::path::flags_abs(d),
+            (_, Some(m)) => m.flags.clone(),
+            _ => super::path::flags_abs(&self.abs.lock().clone()),
+        }
     }
 
     pub fn new_in(ns: u64, root: String, path: String) -> Arc<LivePath> {
-        Self::make(ns, None, root, path)
+        Self::make(ns, None, root, path, None)
     }
 
     fn make(
@@ -138,11 +163,18 @@ impl LivePath {
         ns: Option<Arc<super::path::MntNs>>,
         root: String,
         path: String,
+        flags: Option<Arc<MntFlags>>,
     ) -> Arc<LivePath> {
+        let detached = super::path::detached_id(&path).map(|_| path.clone());
+        if let Some(d) = &detached {
+            super::path::mnt_ref_hold(d);
+        }
         let abs = super::path::abs_path(&root, &path);
         let l = Arc::new(LivePath {
             ns: id,
             mnt: mount_of(&ns, &abs),
+            flags,
+            detached,
             root,
             abs: SpinLock::new(abs),
             deleted: AtomicBool::new(false),
@@ -234,6 +266,14 @@ impl LivePath {
                 };
                 *a = to;
             }
+        }
+    }
+}
+
+impl Drop for LivePath {
+    fn drop(&mut self) {
+        if let Some(d) = &self.detached {
+            super::path::mnt_ref_release(d);
         }
     }
 }

@@ -2,8 +2,62 @@
 use super::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::ToString;
+
+// Mount flags (MOUNT_ATTR_*).
+pub const ATTR_RDONLY: u64 = 1;
+pub const ATTR_NOSUID: u64 = 2;
+pub const ATTR_NODEV: u64 = 4;
+pub const ATTR_NOEXEC: u64 = 8;
+/// The access time field: relatime (0), noatime or strictatime.
+pub const ATTR_ATIME: u64 = 0x70;
+pub const ATTR_NOATIME: u64 = 0x10;
+pub const ATTR_STRICTATIME: u64 = 0x20;
+pub const ATTR_NODIRATIME: u64 = 0x80;
+pub const ATTR_NOSYMFOLLOW: u64 = 0x20_0000;
+
+/// Flags ever given to a mount: lookups and reads that only matter with a
+/// rare one (nosymfollow, strictatime) need not look for it before.
+static ATTRS_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn attr_used(a: u64) -> bool {
+    ATTRS_USED.load(core::sync::atomic::Ordering::Relaxed) & a != 0
+}
+
+fn note_attrs(a: u64) {
+    ATTRS_USED.fetch_or(a, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Each flag's name in /proc/mounts and statfs bit, in Linux's order.
+const ATTR_NAMES: [(u64, &str, u64); 5] = [
+    (ATTR_NOSUID, ",nosuid", 2),
+    (ATTR_NODEV, ",nodev", 4),
+    (ATTR_NOEXEC, ",noexec", 8),
+    (ATTR_NOATIME, ",noatime", 0x400),
+    (ATTR_NODIRATIME, ",nodiratime", 0x800),
+];
+
+fn shown_attrs(attrs: u64) -> impl Iterator<Item = (&'static str, u64)> {
+    ATTR_NAMES
+        .into_iter()
+        .filter(move |x| attrs & x.0 != 0)
+        .map(|x| (x.1, x.2))
+        .chain((attrs & ATTR_ATIME == 0).then_some((",relatime", 0x1000)))
+        .chain((attrs & ATTR_NOSYMFOLLOW != 0).then_some((",nosymfollow", 0x2000)))
+}
+
+/// The flags as /proc/mounts lists them (after "rw" or "ro").
+pub fn attr_opts(attrs: u64) -> String {
+    shown_attrs(attrs).map(|x| x.0).collect()
+}
+
+/// The flags as statfs's f_flags has them.
+pub fn attr_statfs(attrs: u64) -> u64 {
+    if attrs & ATTR_INTERNAL != 0 {
+        return 0;
+    }
+    attrs & ATTR_RDONLY | shown_attrs(attrs).map(|x| x.1).sum::<u64>()
+}
 
 /// What /proc/mounts shows for a mount.
 #[derive(Clone)]
@@ -12,7 +66,8 @@ pub struct MountInfo {
     pub target: String,
     pub fstype: String,
     pub ro: bool,
-    pub nosuid: bool,
+    /// Its other flags, as MOUNT_ATTR_ bits.
+    pub attrs: u64,
     /// st_dev of the mounted filesystem.
     pub dev: u64,
     /// The directory of the filesystem mounted here ("/" unless a bind of
@@ -23,8 +78,8 @@ pub struct MountInfo {
 impl MountInfo {
     /// A bind mount of namespace path `abs` at `target`: the source,
     /// filesystem type and root of the mount `abs` is on, as Linux reports
-    /// a bind (it shares that mount's superblock).
-    pub fn bind_of(abs: &str, target: String, ro: bool, nosuid: bool, dev: u64) -> MountInfo {
+    /// a bind (it shares that mount's superblock and starts with its flags).
+    pub fn bind_of(abs: &str, target: String, dev: u64) -> MountInfo {
         let m = mount_entry_at(abs).info;
         let rel = beneath(abs, &m.target).unwrap_or_else(|| "/".into());
         MountInfo {
@@ -32,10 +87,87 @@ impl MountInfo {
             source: m.source,
             fstype: m.fstype,
             target,
-            ro,
-            nosuid,
+            ro: m.ro,
+            attrs: m.attrs,
             dev,
         }
+    }
+}
+
+/// A mount's flags now. Files and directories opened on the mount share
+/// the record, so they know its flags wherever the mount is moved, after it
+/// is unmounted, and whatever root or namespace their holder has by then.
+pub struct MntFlags {
+    /// MOUNT_ATTR_* bits, or ATTR_INTERNAL.
+    bits: core::sync::atomic::AtomicU64,
+    /// Those that can't be dropped (MNT_LOCK_*), from when a less privileged
+    /// user namespace got the mount; the access time field stands for all
+    /// the access time flags, which can't change at all. Copies keep them.
+    locks: u64,
+    dev: u64,
+}
+
+/// A kernel-internal mount (memfds, pipes, sockets): no flags to show.
+pub const ATTR_INTERNAL: u64 = 1 << 63;
+const TIMES: u64 = ATTR_ATIME | ATTR_NODIRATIME;
+
+impl MntFlags {
+    fn new(bits: u64, locks: u64, dev: u64) -> Arc<MntFlags> {
+        note_attrs(bits);
+        Arc::new(MntFlags {
+            bits: bits.into(),
+            locks,
+            dev,
+        })
+    }
+    pub fn of(i: &MountInfo) -> Arc<MntFlags> {
+        MntFlags::new(i.attrs | i.ro as u64, 0, i.dev)
+    }
+    pub fn internal() -> Arc<MntFlags> {
+        MntFlags::new(ATTR_INTERNAL, 0, 0)
+    }
+    /// For a mount that is gone: the safest.
+    fn gone() -> Arc<MntFlags> {
+        MntFlags::new(ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC, 0, 0)
+    }
+    /// The mount's own flags, whatever its superblock's.
+    fn own(&self) -> u64 {
+        self.bits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// The flags in effect: read-only too if the superblock is.
+    pub fn get(&self) -> u64 {
+        self.own() | sb_ro(self.dev) as u64
+    }
+    /// A copy for a bind or another namespace.
+    pub fn copy(&self) -> Arc<MntFlags> {
+        MntFlags::new(self.own() & !ATTR_INTERNAL, self.locks, self.dev)
+    }
+    /// The same, locked as it is now.
+    fn copy_locked(&self) -> Arc<MntFlags> {
+        let a = self.own();
+        let l = a & (ATTR_RDONLY | ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC) | ATTR_ATIME;
+        MntFlags::new(a & !ATTR_INTERNAL, self.locks | l, self.dev)
+    }
+    /// EPERM for a change to a locked flag.
+    pub fn set(&self, ro: bool, attrs: u64) -> KResult<()> {
+        let (old, new) = (self.own(), attrs | ro as u64);
+        if self.locks & !ATTR_ATIME & !new != 0
+            || self.locks & ATTR_ATIME != 0 && (old ^ new) & TIMES != 0
+        {
+            return Err(EPERM);
+        }
+        note_attrs(attrs);
+        self.bits.store(new, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl MountInfo {
+    /// With the flags of `m`.
+    pub fn flagged(mut self, m: &MntFlags) -> MountInfo {
+        self.ro = m.own() & ATTR_RDONLY != 0;
+        self.attrs = m.own() & !(ATTR_RDONLY | ATTR_INTERNAL);
+        self
     }
 }
 
@@ -64,13 +196,15 @@ struct Mount {
     /// Inherited by a less privileged namespace (Linux MNT_LOCKED): it
     /// can't be unmounted there, so nothing it covers is revealed.
     locked: bool,
-    /// Read-only when locked: it can't be made writable (MNT_LOCK_READONLY).
-    lock_ro: bool,
+    /// Its flags (`info` has a copy).
+    flags: Arc<MntFlags>,
+    /// Those of the mount that `point` is on.
+    parent: Arc<MntFlags>,
 }
 
-/// The mount namespace path `abs` is on in `ns`: its root node and mount
-/// point; None when the table is locked by the caller.
-pub fn mount_at_nowait(ns: &MntNs, abs: &str) -> Option<(Arc<dyn Node>, String)> {
+/// The mount namespace path `abs` is on in `ns`: its root node, mount
+/// point and flags; None when the table is locked by the caller.
+pub fn mount_at_nowait(ns: &MntNs, abs: &str) -> Option<(Arc<dyn Node>, String, Arc<MntFlags>)> {
     {
         let ms = ns.mounts.lock_unless_held()?;
         if let Some(m) = ms
@@ -78,14 +212,11 @@ pub fn mount_at_nowait(ns: &MntNs, abs: &str) -> Option<(Arc<dyn Node>, String)>
             .filter(|m| beneath(abs, &m.info.target).is_some())
             .max_by_key(|m| m.info.target.len())
         {
-            return Some((m.root.clone(), m.info.target.clone()));
+            return Some((m.root.clone(), m.info.target.clone(), m.flags.clone()));
         }
     }
-    let r = ns.root.lock_unless_held()?;
-    Some((
-        r.as_ref().map_or_else(root, |r| r.0.clone()),
-        String::from("/"),
-    ))
+    let (node, flags) = ns.root_nowait()?;
+    Some((node, String::from("/"), flags))
 }
 
 /// Snapshot of a mounted filesystem for statmount(2) and listmount(2).
@@ -108,6 +239,17 @@ pub struct MntNs {
     mounts: SpinLock<Vec<Mount>>,
     /// The namespace's root after pivot_root (None: the global root).
     root: SpinLock<Option<(Arc<dyn Node>, MountInfo)>>,
+    /// The root mount's flags, once asked for.
+    root_flags: SpinLock<Option<Arc<MntFlags>>>,
+    /// Until `enter`: the flags of the mounts copied, and their copies'.
+    copied: SpinLock<Vec<(Arc<MntFlags>, Arc<MntFlags>)>>,
+}
+
+fn copy_of(copied: &[(Arc<MntFlags>, Arc<MntFlags>)], f: &Arc<MntFlags>) -> Option<Arc<MntFlags>> {
+    copied
+        .iter()
+        .find(|(o, _)| Arc::ptr_eq(o, f))
+        .map(|(_, n)| n.clone())
 }
 
 /// Every live mount namespace (for "still mounted elsewhere" checks).
@@ -127,6 +269,8 @@ impl MntNs {
             owner,
             mounts: SpinLock::new(mounts),
             root: SpinLock::new(None),
+            root_flags: SpinLock::new(None),
+            copied: SpinLock::new(Vec::new()),
         });
         let mut all = ALL_MNT.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -141,23 +285,57 @@ impl MntNs {
         // The root is copied first, so it has the lowest id (as Linux's
         // copy_tree): listmount lists by id.
         let root_id = next_mnt_id();
+        let other = !Arc::ptr_eq(&owner, &self.owner);
+        let flags = |f: &MntFlags| if other { f.copy_locked() } else { f.copy() };
         let mut m = self.mounts.lock().clone();
+        let old_root = self.root_flags();
+        let root_flags = flags(&old_root);
+        let mut copied = alloc::vec![(old_root, root_flags.clone())];
         for x in m.iter_mut() {
             x.id = next_mnt_id();
+            x.locked |= other;
+            let new = flags(&x.flags);
+            copied.push((core::mem::replace(&mut x.flags, new.clone()), new));
         }
-        if !Arc::ptr_eq(&owner, &self.owner) {
-            for x in m.iter_mut() {
-                x.lock_ro |= !x.locked && x.info.ro;
-                x.locked = true;
+        for x in m.iter_mut() {
+            if let Some(n) = copy_of(&copied, &x.parent) {
+                x.parent = n;
             }
         }
         let ns = MntNs::with(crate::ns::new_id(), root_id, owner, m);
         *ns.root.lock() = self.root.lock().clone();
+        *ns.root_flags.lock() = Some(root_flags);
+        *ns.copied.lock() = copied;
         ns
     }
     /// The namespace's root directory.
     pub fn root_node(&self) -> Arc<dyn Node> {
         self.root.lock().as_ref().map_or_else(root, |r| r.0.clone())
+    }
+    /// The task with context `c` starts in this namespace, just copied: its
+    /// root and working directory move to the copies of their mounts.
+    pub fn enter(&self, c: &mut crate::task::FsCtx) {
+        let copied = core::mem::take(&mut *self.copied.lock());
+        if let Some(n) = copy_of(&copied, &c.root_mnt) {
+            c.root_mnt = n;
+        }
+        if let Some(n) = copy_of(&copied, &c.cwd.mnt()) {
+            c.cwd.mnt = Some(n);
+        }
+    }
+    pub fn root_flags(&self) -> Arc<MntFlags> {
+        let i = self.root_info();
+        self.root_flags
+            .lock()
+            .get_or_insert_with(|| MntFlags::of(&i))
+            .clone()
+    }
+    /// The root directory and its mount's flags; None if locked by the
+    /// caller.
+    fn root_nowait(&self) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
+        drop(self.root.lock_unless_held()?);
+        drop(self.root_flags.lock_unless_held()?);
+        Some((self.root_node(), self.root_flags()))
     }
     /// The root's /proc/mounts entry.
     pub fn root_info(&self) -> MountInfo {
@@ -169,7 +347,7 @@ impl MntNs {
                     target: "/".into(),
                     fstype: "rootfs".into(),
                     ro: false,
-                    nosuid: false,
+                    attrs: 0,
                     dev: 0,
                 })
             },
@@ -215,6 +393,7 @@ static ROOT_INFO: SpinLock<Option<MountInfo>> = SpinLock::new(None);
 
 pub fn set_root_info(i: MountInfo) {
     *ROOT_INFO.lock() = Some(i);
+    *init_mnt().root_flags.lock() = None;
 }
 
 /// The root filesystem's entry (None: initramfs rootfs).
@@ -233,13 +412,28 @@ pub fn root() -> Arc<dyn Node> {
 
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
+    let flags = MntFlags::of(&info);
+    let parent = flags_abs(&info.target);
+    mount_with(point, fs_root, info, flags, parent);
+}
+
+/// mount, sharing the flags record `flags`; `parent`: the flags of the
+/// mount that `point` is on.
+pub fn mount_with(
+    point: Arc<dyn Node>,
+    fs_root: Arc<dyn Node>,
+    info: MountInfo,
+    flags: Arc<MntFlags>,
+    parent: Arc<MntFlags>,
+) {
     table().mounts.lock().push(Mount {
         id: next_mnt_id(),
         point,
         root: fs_root,
         info,
         locked: false,
-        lock_ro: false,
+        flags,
+        parent,
     });
 }
 
@@ -312,52 +506,68 @@ pub fn umount(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
     Ok(m.remove(i).info)
 }
 
-/// Whether the mount holding namespace path `abs` (the topmost of those
-/// with the longest target above it, else the namespace's root) is
-/// read-only. A path under a mount made by the new mount API carries that
-/// mount instead (see `detached_path`).
+/// Whether the mount holding namespace path `abs` is read-only.
 pub fn ro_at(abs: &str) -> bool {
-    if let Some((id, rest)) = detached_id(abs) {
-        return match mnt_ref(id) {
-            Some(MntRef::Detached { ro, dev, .. }) => ro || sb_ro(dev),
-            Some(MntRef::Attached(t)) => ro_at(&abs_path(&t, &rest)),
-            None => false,
-        };
-    }
-    let ns = table();
-    let best = {
-        let m = ns.mounts.lock();
-        m.iter()
-            .filter(|x| beneath(abs, &x.info.target).is_some())
-            .max_by_key(|x| x.info.target.len())
-            .map(|x| x.info.ro || sb_ro(x.info.dev))
-    };
-    best.unwrap_or_else(|| {
-        let r = ns.root_info();
-        r.ro || sb_ro(r.dev)
-    })
+    flags_abs(abs).get() & ATTR_RDONLY != 0
 }
 
-/// Look up the final executable's mount, including detached mount FDs.
-pub fn nosuid_at(rel: &str) -> bool {
-    let abs = if let Some((id, rest)) = detached_id(rel) {
-        match mnt_ref(id) {
-            Some(MntRef::Detached { nosuid, .. }) => return nosuid,
-            Some(MntRef::Attached(t)) => abs_path(&t, &rest),
-            None => return true,
-        }
-    } else {
-        abs_path(&root_path(), rel)
+/// The flags of the mount holding namespace path `abs`: the topmost of
+/// those with the longest target above it, else the namespace's root. A
+/// path under a mount made by the new mount API names that mount (see
+/// `detached_path`), unless another is mounted below.
+pub fn flags_abs(abs: &str) -> Arc<MntFlags> {
+    flags_in(&table(), abs)
+}
+
+fn flags_in(ns: &MntNs, abs: &str) -> Arc<MntFlags> {
+    let (abs, at) = match detached_id(abs) {
+        None => (abs.to_string(), None),
+        Some((id, rest)) => match MNT_REFS.lock().get(&id) {
+            None => return MntFlags::gone(),
+            Some(e) => match &e.0 {
+                MntRef::Detached => (abs.to_string(), Some((detached_path(id), e.2.clone()))),
+                MntRef::Attached(t) => (abs_path(t, &rest), Some((t.clone(), e.2.clone()))),
+            },
+        },
     };
-    let ns = table();
     let best = ns
         .mounts
         .lock()
         .iter()
         .filter(|x| beneath(&abs, &x.info.target).is_some())
         .max_by_key(|x| x.info.target.len())
-        .map(|x| x.info.nosuid);
-    best.unwrap_or_else(|| ns.root_info().nosuid)
+        .map(|x| (x.info.target.len(), x.flags.clone()));
+    match (best, at) {
+        (Some((n, f)), Some((t, _))) if n > t.len() => f,
+        (_, Some((_, f))) => f,
+        (Some((_, f)), None) => f,
+        (None, None) => ns.root_flags(),
+    }
+}
+
+/// The mount with flags `f` is in the caller's namespace or still detached
+/// (Linux check_mnt, may_copy_tree): it can be copied and changed.
+pub fn is_ours(f: &Arc<MntFlags>) -> bool {
+    let ns = table();
+    if Arc::ptr_eq(&ns.root_flags(), f) || ns.mounts.lock().iter().any(|x| Arc::ptr_eq(&x.flags, f))
+    {
+        return true;
+    }
+    MNT_REFS
+        .lock()
+        .values()
+        .any(|e| matches!(e.0, MntRef::Detached) && Arc::ptr_eq(&e.2, f))
+}
+
+/// The flags of the mount that path `rel`, as the caller's root sees it, is
+/// on. A lookup's result or an open file knows its mount better
+/// (`Resolved::mnt`, `File::mnt`).
+pub fn flags_at(rel: &str) -> Arc<MntFlags> {
+    if detached_id(rel).is_some() {
+        flags_abs(rel)
+    } else {
+        flags_abs(&abs_path(&root_path(), rel))
+    }
 }
 
 /// A mount made by fsmount or open_tree(OPEN_TREE_CLONE): paths under it
@@ -365,34 +575,29 @@ pub fn nosuid_at(rel: &str) -> bool {
 /// lookups through it still know which mount they are in.
 #[derive(Clone)]
 pub enum MntRef {
-    Detached {
-        ro: bool,
-        nosuid: bool,
-        dev: u64,
-    },
+    Detached,
     /// Attached since (move_mount) at this namespace path.
     Attached(String),
 }
 
-/// Each detached mount reference and how many open files are under it
-/// (it goes when the last does: fsmount + close in a loop must not grow
-/// the map).
-static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, (MntRef, usize)>> =
+/// Each detached mount reference, how many names (open files, working
+/// directories) are under it (it goes when the last does: fsmount + close
+/// in a loop must not grow the map) and the mount's flags.
+static MNT_REFS: SpinLock<alloc::collections::BTreeMap<u64, (MntRef, usize, Arc<MntFlags>)>> =
     SpinLock::new(alloc::collections::BTreeMap::new());
 static NEXT_MNT_REF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// A new detached mount reference.
-pub fn new_mnt_ref(ro: bool, nosuid: bool, dev: u64) -> u64 {
+pub fn new_mnt_ref(flags: Arc<MntFlags>) -> u64 {
     let id = NEXT_MNT_REF.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    MNT_REFS
-        .lock()
-        .insert(id, (MntRef::Detached { ro, nosuid, dev }, 0));
+    MNT_REFS.lock().insert(id, (MntRef::Detached, 0, flags));
     id
 }
 
-pub fn set_mnt_ref(id: u64, r: MntRef) {
+/// The mount `id` refers to is at namespace path `at` now.
+pub fn mnt_ref_attached(id: u64, at: String) {
     if let Some(e) = MNT_REFS.lock().get_mut(&id) {
-        e.0 = r;
+        e.0 = MntRef::Attached(at);
     }
 }
 
@@ -400,8 +605,8 @@ pub fn mnt_ref(id: u64) -> Option<MntRef> {
     MNT_REFS.lock().get(&id).map(|e| e.0.clone())
 }
 
-/// A file opened at `path` (File::new): it keeps its detached mount's
-/// reference alive.
+/// A name at `path` (LivePath): it keeps its detached mount's reference
+/// alive.
 pub fn mnt_ref_hold(path: &str) {
     if let Some((id, _)) = detached_id(path)
         && let Some(e) = MNT_REFS.lock().get_mut(&id)
@@ -410,8 +615,8 @@ pub fn mnt_ref_hold(path: &str) {
     }
 }
 
-/// The file at `path` is gone; the last one under a detached mount
-/// drops its reference.
+/// The name at `path` is gone; the last one under a detached mount drops
+/// its reference.
 pub fn mnt_ref_release(path: &str) {
     if let Some((id, _)) = detached_id(path) {
         let mut m = MNT_REFS.lock();
@@ -447,7 +652,7 @@ pub fn attached_path(p: &str) -> Option<String> {
         None => Some(p.into()),
         Some((id, rest)) => match mnt_ref(id)? {
             MntRef::Attached(t) => Some(abs_path(&t, &rest)),
-            MntRef::Detached { .. } => None,
+            MntRef::Detached => None,
         },
     }
 }
@@ -495,9 +700,9 @@ pub fn sb_admin(dev: u64) -> KResult<()> {
     }
 }
 
-/// Set the mount at namespace path `target` read-only or writable; EINVAL
-/// if nothing is mounted there.
-pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
+/// Set the flags of the mount at namespace path `target`; EINVAL if
+/// nothing is mounted there, EPERM for a change to a locked one.
+pub fn set_mount_flags_at(target: &str, ro: bool, attrs: u64) -> KResult<()> {
     let ns = table();
     let mut m = ns.mounts.lock();
     let x = m
@@ -505,11 +710,9 @@ pub fn set_mount_flags_at(target: &str, ro: bool, nosuid: bool) -> KResult<()> {
         .rev()
         .find(|x| x.info.target == target)
         .ok_or(EINVAL)?;
-    if (x.lock_ro && !ro) || (x.locked && x.info.nosuid && !nosuid) {
-        return Err(EPERM);
-    }
+    x.flags.set(ro, attrs)?;
     x.info.ro = ro;
-    x.info.nosuid = nosuid;
+    x.info.attrs = attrs;
     Ok(())
 }
 
@@ -577,23 +780,6 @@ pub fn set_sb_ro(dev: u64, ro: bool) {
     if ro {
         s.push(dev);
     }
-}
-
-pub fn set_mount_ro(root: &Arc<dyn Node>, ro: bool) -> KResult<()> {
-    let k = key(root);
-    if let Some(x) = table()
-        .mounts
-        .lock()
-        .iter_mut()
-        .rev()
-        .find(|x| key(&x.root) == k)
-    {
-        if x.lock_ro && !ro {
-            return Err(EPERM);
-        }
-        x.info.ro = ro;
-    }
-    Ok(())
 }
 
 /// Every live mount namespace.
@@ -728,7 +914,7 @@ fn key(n: &Arc<dyn Node>) -> (u64, u64) {
     (s.dev, s.ino)
 }
 
-fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
+fn mounted_on(n: &Arc<dyn Node>) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
     let k = key(n);
     table()
         .mounts
@@ -736,21 +922,28 @@ fn mounted_on(n: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
         .iter()
         .rev()
         .find(|m| key(&m.point) == k)
-        .map(|m| m.root.clone())
+        .map(|m| (m.root.clone(), m.flags.clone()))
 }
 
-/// Where the mount rooted at `root` is attached. Mounts of a filesystem on
-/// its own root (proc over /proc: one instance, the same nodes) are
-/// skipped, giving the underlying mount's point.
-fn mount_point_of(root: &Arc<dyn Node>) -> Option<Arc<dyn Node>> {
+/// Where the mount rooted at `root` is attached: the directory and its
+/// mount's flags. `mnt`: the flags of the mount meant, as binds share their
+/// root. Mounts of a filesystem on its own root (proc over /proc: one
+/// instance, the same nodes) are skipped, giving the underlying mount's
+/// point.
+fn mount_point_of(
+    root: &Arc<dyn Node>,
+    mnt: Option<&Arc<MntFlags>>,
+) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
     let k = key(root);
-    table()
-        .mounts
-        .lock()
-        .iter()
+    let ns = table();
+    let ms = ns.mounts.lock();
+    let at = |m: &&Mount| key(&m.root) == k && key(&m.point) != k;
+    let same = |m: &&Mount| mnt.is_some_and(|f| Arc::ptr_eq(f, &m.flags)) && at(m);
+    ms.iter()
         .rev()
-        .find(|m| key(&m.root) == k && key(&m.point) != k)
-        .map(|m| m.point.clone())
+        .find(same)
+        .or_else(|| ms.iter().rev().find(at))
+        .map(|m| (m.point.clone(), m.parent.clone()))
 }
 
 /// Root directory of the mount containing directory `n`: climb ".." until
@@ -759,7 +952,7 @@ fn mount_root(n: &Arc<dyn Node>) -> (u64, u64) {
     let top = key(&table().root_node());
     let mut n = n.clone();
     for _ in 0..4096 {
-        if key(&n) == top || mount_point_of(&n).is_some() {
+        if key(&n) == top || mount_point_of(&n, None).is_some() {
             break;
         }
         match n.lookup("..") {
@@ -787,22 +980,58 @@ pub struct Base {
     pub node: Arc<dyn Node>,
     /// Its path, following renames.
     live: Arc<super::live::LivePath>,
+    /// Its mount's flags, when known otherwise than by the path.
+    mnt: Option<Arc<MntFlags>>,
 }
 
 impl Base {
+    /// An open directory.
+    pub fn of_file(f: &crate::fd::File) -> Base {
+        match &f.live {
+            Some(l) => Base {
+                node: f.node.clone(),
+                live: l.clone(),
+                mnt: Some(f.mnt()),
+            },
+            None => Base::new(f.node.clone(), f.cur_path()),
+        }
+    }
+
+    /// `path` on the mount of `mnt`.
+    pub fn on(node: Arc<dyn Node>, path: String, mnt: Arc<MntFlags>) -> Base {
+        Base {
+            node,
+            live: super::live::LivePath::new_on(path, mnt),
+            mnt: None,
+        }
+    }
+
+    /// The flags of its mount.
+    fn mnt(&self) -> Arc<MntFlags> {
+        self.mnt.clone().unwrap_or_else(|| self.live.mnt())
+    }
+
     pub fn new(node: Arc<dyn Node>, path: String) -> Base {
         Base {
             node,
             live: super::live::LivePath::new(path),
+            mnt: None,
         }
     }
 
-    /// With the mount namespace and root given (callers holding the
-    /// task's fs context).
-    pub fn new_in(node: Arc<dyn Node>, path: String, ns: u64, root: &str) -> Base {
+    /// With the mount namespace, root and mount's flags given (callers
+    /// holding the task's fs context).
+    pub fn new_in(
+        node: Arc<dyn Node>,
+        path: String,
+        ns: u64,
+        root: &str,
+        mnt: Arc<MntFlags>,
+    ) -> Base {
         Base {
             node,
             live: super::live::LivePath::new_in(ns, root.into(), path),
+            mnt: Some(mnt),
         }
     }
 
@@ -821,6 +1050,8 @@ pub struct Resolved {
     pub path: String,
     /// Directory holding the final entry, when it has one (for inotify).
     pub parent: Option<Arc<dyn Node>>,
+    /// The flags of the mount it is on.
+    pub mnt: Arc<MntFlags>,
 }
 
 fn split(p: &str) -> impl Iterator<Item = &str> {
@@ -860,16 +1091,46 @@ impl Restrict {
     }
 }
 
+/// Counts mounts followed from one directory: ELOOP past the number there
+/// are. Binds can form a loop here, as a mount covers its directory in every
+/// mount that shows it.
+#[derive(Default)]
+struct Hops(usize);
+
+impl Hops {
+    fn next(&mut self) -> KResult<()> {
+        self.0 += 1;
+        if self.0 > table().mounts.lock().len() {
+            return Err(ELOOP);
+        }
+        Ok(())
+    }
+}
+
+/// The flags of the mount `root` is on: the caller's root, or the kernel's.
+fn root_flags_of(root: &Arc<dyn Node>) -> Arc<MntFlags> {
+    if crate::task::has_current() {
+        let fs = crate::task::current().fs();
+        let c = fs.lock();
+        if Arc::ptr_eq(&c.root, root) {
+            return c.root_mnt.clone();
+        }
+    }
+    flags_abs(&root_path())
+}
+
 /// Walk `path` from `base` (or `root` if absolute).
 /// Returns the parent directory, canonical components of the parent,
 /// and the final component (None if the path names the start dir or root);
 /// when resolving fully, the node, its components and the directory holding
-/// its final entry (None for ".", "..", "/" and magic links).
+/// its final entry (None for ".", "..", "/" and magic links). Last, the
+/// flags of the mount the returned node is on.
 type Walked = (
     Arc<dyn Node>,
     Vec<String>,
     Option<String>,
     Option<Arc<dyn Node>>,
+    Arc<MntFlags>,
 );
 
 fn walk(
@@ -920,6 +1181,18 @@ fn walk(
             split(&base.path()).map(|s| s.to_string()).collect(),
         )
     };
+    let root_mnt = || {
+        if anchored {
+            base.mnt()
+        } else {
+            root_flags_of(root)
+        }
+    };
+    let mut mnt = if path.starts_with('/') {
+        root_mnt()
+    } else {
+        base.mnt()
+    };
     let trailing_slash = path.ends_with('/');
     let mut queue: VecDeque<String> = split(path).map(|s| s.to_string()).collect();
     let mut links = 0;
@@ -931,7 +1204,7 @@ fn walk(
         // Search permission on every directory walked through.
         super::perm::check(&*cur, super::perm::MAY_EXEC)?;
         if last && stop_before_last && c != "." && c != ".." {
-            return Ok((cur, comps, Some(c), None));
+            return Ok((cur, comps, Some(c), None, mnt));
         }
         if c == "." {
             continue;
@@ -949,15 +1222,40 @@ fn walk(
             {
                 continue;
             }
-            if no_xdev && mount_point_of(&cur).is_some() {
+            if no_xdev && mount_point_of(&cur, Some(&mnt)).is_some() {
                 return Err(EXDEV); // ".." out of a mount's root
             }
-            let mut n = cur.clone();
-            while let Some(p) = mount_point_of(&n) {
-                n = p;
+            // Up through the mounts rooted here, but never above the root,
+            // which a mount may cover (Linux choose_mountpoint).
+            let (mut n, mut up) = (cur.clone(), mnt.clone());
+            let mut at_root = false;
+            let mut hops = Hops::default();
+            while let Some((p, parent)) = mount_point_of(&n, Some(&up)) {
+                hops.next()?;
+                (n, up) = (p, parent);
+                if key(&n) == key(root) {
+                    at_root = true;
+                    break;
+                }
+            }
+            if at_root {
+                if beneath {
+                    return Err(EXDEV);
+                }
+                continue;
             }
             cur = n.lookup("..")?;
+            mnt = up;
             comps.pop();
+            // Into what covers it, as for any other name.
+            let mut hops = Hops::default();
+            while let Some((m, f)) = mounted_on(&cur).filter(|(m, _)| key(m) != key(&cur)) {
+                if no_xdev {
+                    return Err(EXDEV);
+                }
+                hops.next()?;
+                (cur, mnt) = (m, f);
+            }
             continue;
         }
         let mut child = cur.lookup(&c)?;
@@ -968,7 +1266,10 @@ fn walk(
             if let Some(e) = child.follow_error() {
                 return Err(e);
             }
-            if let Some((target, tpath)) = child.magic_link() {
+            if mnt.get() & ATTR_NOSYMFOLLOW != 0 {
+                return Err(ELOOP);
+            }
+            if let Some((target, tpath, tmnt)) = child.magic_link() {
                 if has(RESOLVE_NO_MAGICLINKS) || anchored {
                     // Magic links can jump anywhere (Linux: ELOOP / EXDEV).
                     return Err(if anchored && !has(RESOLVE_NO_MAGICLINKS) {
@@ -983,8 +1284,9 @@ fn walk(
                     return Err(ELOOP);
                 }
                 comps = split(&tpath).map(|s| s.to_string()).collect();
+                mnt = tmnt;
                 if queue.is_empty() {
-                    return Ok((target, comps, None, None));
+                    return Ok((target, comps, None, None, mnt));
                 }
                 cur = target;
                 continue;
@@ -998,7 +1300,7 @@ fn walk(
                 super::perm::may_follow(&*cur, &*child)?;
             }
             let target = child.readlink()?;
-            super::touch_atime(&*child, || format!("/{}/{c}", comps.join("/")));
+            super::touch_atime(&*child, || mnt.get());
             let mut front: Vec<String> = split(&target).map(|s| s.to_string()).collect();
             while let Some(f) = front.pop() {
                 queue.push_front(f);
@@ -1009,6 +1311,7 @@ fn walk(
                 }
                 jump(&cur, root)?;
                 cur = root.clone();
+                mnt = root_mnt();
                 comps = root_comps.clone();
             }
             if queue.is_empty() {
@@ -1017,23 +1320,26 @@ fn walk(
             }
             continue;
         }
-        while let Some(m) = mounted_on(&child) {
+        let mut hops = Hops::default();
+        while let Some((m, f)) = mounted_on(&child) {
             if no_xdev {
                 return Err(EXDEV); // into a mount
             }
             if key(&m) == key(&child) {
                 break; // stacked on itself
             }
+            hops.next()?;
             child = m;
+            mnt = f;
         }
         if last && !stop_before_last {
             comps.push(c);
-            return Ok((child, comps, None, Some(cur)));
+            return Ok((child, comps, None, Some(cur), mnt));
         }
         comps.push(c);
         cur = child;
     }
-    Ok((cur, comps, None, None))
+    Ok((cur, comps, None, None, mnt))
 }
 
 /// Resolve a path to a node.
@@ -1048,7 +1354,7 @@ pub fn resolve_with(
     follow: bool,
     r: Option<Restrict>,
 ) -> KResult<Resolved> {
-    let (n, comps, _, parent) = walk(root, base, path, follow, false, r)?;
+    let (n, comps, _, parent, mnt) = walk(root, base, path, follow, false, r)?;
     if path.ends_with('/') && n.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
@@ -1056,6 +1362,7 @@ pub fn resolve_with(
         node: n,
         path: join(&comps),
         parent,
+        mnt,
     })
 }
 
@@ -1066,20 +1373,23 @@ pub fn resolve_parent(
     base: &Base,
     path: &str,
 ) -> KResult<(Arc<dyn Node>, String, String)> {
-    resolve_parent_with(root, base, path, None)
+    let (dir, dpath, last, _) = resolve_parent_with(root, base, path, None)?;
+    Ok((dir, dpath, last))
 }
 
+/// resolve_parent, with the flags of the directory's mount.
 pub fn resolve_parent_with(
     root: &Arc<dyn Node>,
     base: &Base,
     path: &str,
     r: Option<Restrict>,
-) -> KResult<(Arc<dyn Node>, String, String)> {
-    let (dir, comps, last, _) = walk(root, base, path, true, true, r)?;
+) -> KResult<(Arc<dyn Node>, String, String, Arc<MntFlags>)> {
+    let (dir, comps, last, _, mnt) = walk(root, base, path, true, true, r)?;
     if dir.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    Ok((dir, join(&comps), last.unwrap_or_else(|| ".".to_string())))
+    let last = last.unwrap_or_else(|| ".".to_string());
+    Ok((dir, join(&comps), last, mnt))
 }
 
 pub fn path_join(dir: &str, name: &str) -> String {
@@ -1116,6 +1426,9 @@ pub fn beneath(p: &str, base: &str) -> Option<String> {
 
 /// The caller's root in namespace path space.
 pub fn root_path() -> String {
+    if !crate::task::has_current() {
+        return "/".into(); // the kernel itself, at boot
+    }
     crate::task::current().fs().lock().root_path.clone()
 }
 
@@ -1124,7 +1437,7 @@ pub fn topmost(n: Arc<dyn Node>) -> Arc<dyn Node> {
     let mut n = n;
     for _ in 0..64 {
         match mounted_on(&n) {
-            Some(r) if key(&r) != key(&n) => n = r,
+            Some((r, _)) if key(&r) != key(&n) => n = r,
             _ => break,
         }
     }
@@ -1166,14 +1479,15 @@ fn rebase(
         c.root_path = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
         if !fix(&mut c) {
             let p = beneath(&cwd, &c.root_path).unwrap_or_else(|| "/".into());
-            c.cwd = Base::new_in(c.cwd.node.clone(), p, ns.id, &c.root_path);
+            let mnt = c.cwd.mnt();
+            c.cwd = Base::new_in(c.cwd.node.clone(), p, ns.id, &c.root_path, mnt);
         }
     }
 }
 
 /// mount(MS_MOVE): move the mount rooted at `src` (at absolute `from`)
 /// onto `point` (absolute `to`), with everything mounted below it.
-pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &str) -> KResult<()> {
+pub fn move_mount(src: &Arc<dyn Node>, point: &Resolved, from: &str, to: &str) -> KResult<()> {
     let ns = table();
     {
         let mut m = ns.mounts.lock();
@@ -1200,7 +1514,8 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
             let rest = beneath(&x.info.target, &t).unwrap();
             x.info.target = abs_path(to, &rest);
             if n == 0 {
-                x.point = point.clone();
+                x.point = point.node.clone();
+                x.parent = point.mnt.clone();
             }
             m.push(x);
         }
@@ -1223,17 +1538,18 @@ pub fn pivot_root(
     old_abs: &str,
     new_root: &Arc<dyn Node>,
     new_abs: &str,
-    put_old: Arc<dyn Node>,
+    put_old: Resolved,
     put_abs: &str,
 ) -> KResult<()> {
     let ns = table();
     let ok = key(old_root);
     let nk = key(new_root);
     // Neither may be on the current root's mount.
-    if ok == nk || mount_root(new_root) == ok || mount_root(&put_old) == ok {
+    if ok == nk || mount_root(new_root) == ok || mount_root(&put_old.node) == ok {
         return Err(EBUSY);
     }
     let put_rel = beneath(put_abs, new_abs).ok_or(EINVAL)?;
+    let new_flags;
     {
         let mut m = ns.mounts.lock();
         let ni = m
@@ -1245,28 +1561,30 @@ pub fn pivot_root(
         }
         // The old root must be a mount: the namespace root (the initramfs
         // too, as Linux since rootfs sits on nullfs) or one chrooted into.
-        let old_info = if old_abs == "/" && key(&ns.root_node()) == ok {
-            ns.root_info()
+        let (old_info, old_flags) = if old_abs == "/" && key(&ns.root_node()) == ok {
+            (ns.root_info(), ns.root_flags())
         } else {
             let oi = m
                 .iter()
                 .rposition(|x| key(&x.root) == ok && x.info.target == old_abs)
                 .ok_or(EINVAL)?;
-            m[oi].info.clone()
+            (m[oi].info.clone(), m[oi].flags.clone())
         };
+        new_flags = m[ni].flags.clone();
         let mut new_info = m[ni].info.clone();
         new_info.target = "/".into();
         let mut out = Vec::new();
         out.push(Mount {
             id: next_mnt_id(),
-            point: put_old,
+            point: put_old.node,
             root: old_root.clone(),
             info: MountInfo {
                 target: put_rel.clone(),
                 ..old_info
             },
             locked: false,
-            lock_ro: false,
+            flags: old_flags,
+            parent: put_old.mnt,
         });
         for (i, mut x) in m.drain(..).enumerate() {
             if i == ni || (key(&x.root) == ok && x.info.target == old_abs) {
@@ -1291,6 +1609,7 @@ pub fn pivot_root(
         m.extend(first);
         m.extend(others);
         *ns.root.lock() = Some((new_root.clone(), new_info));
+        *ns.root_flags.lock() = Some(new_flags.clone());
     }
     let (o, n, pr) = (old_abs.to_string(), new_abs.to_string(), put_rel.clone());
     let nr = new_root.clone();
@@ -1302,15 +1621,25 @@ pub fn pivot_root(
             if key(&c.root) == ok {
                 c.root = nr.clone();
                 c.root_path = "/".into();
+                c.root_mnt = new_flags.clone();
             }
             if key(&c.cwd.node) == ok {
-                c.cwd = Base::new_in(nr.clone(), "/".into(), nsid, "/");
+                c.cwd = Base::new_in(nr.clone(), "/".into(), nsid, "/", new_flags.clone());
                 return true;
             }
             false
         },
     );
     Ok(())
+}
+
+/// A locked mount is below namespace path `abs`: a copy without it would
+/// reveal what it covers.
+pub fn has_locked_below(abs: &str) -> bool {
+    let ns = table();
+    let m = ns.mounts.lock();
+    m.iter()
+        .any(|x| x.locked && x.info.target != abs && beneath(&x.info.target, abs).is_some())
 }
 
 /// umount2(MNT_DETACH): the mount rooted at `root` and everything below it.

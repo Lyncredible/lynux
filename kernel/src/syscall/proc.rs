@@ -138,7 +138,11 @@ fn do_clone(
     let fs = if flags & CLONE_FS != 0 {
         fs
     } else {
-        Arc::new(SpinLock::new(fs.lock().clone()))
+        let mut c = fs.lock().clone();
+        if flags & crate::ns::CLONE_NEWNS != 0 {
+            child_ns.mnt.enter(&mut c);
+        }
+        Arc::new(SpinLock::new(c))
     };
     // PID-namespace numbers are taken only once nothing else can fail, so
     // every number given out (above all a namespace's 1) names a task.
@@ -339,14 +343,14 @@ pub fn sys_execve(
     flags: u32,
 ) -> KResult<u64> {
     let p = uaccess::read_cstr(path, 4096)?;
-    let (node, canon) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    let (node, canon, mnt) = if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let f = file(dirfd)?;
-        (f.node.clone(), f.cur_path())
+        (f.node.clone(), f.cur_path(), f.mnt().get())
     } else {
         let r = lookup_at(dirfd, &p, true)?;
-        (r.node, r.path)
+        (r.node, r.path, r.mnt.get())
     };
-    crate::fs::perm::may_exec(&*node)?;
+    crate::fs::perm::may_exec(&*node, mnt)?;
     crate::landlock::check_path(
         &canon,
         Some(&node),
@@ -375,18 +379,19 @@ pub fn sys_execve(
         exe_live,
         execfd,
         creds,
-    } = crate::exec::resolve_script(node, shown, canon.clone(), argv)?;
+        mnt,
+    } = crate::exec::resolve_script(node, shown, canon.clone(), mnt, argv)?;
     // Only the final interpreter can confer set-ID credentials, or a
     // binfmt_misc C entry's binary (bprm_creds_from_file). Stage them
     // privately for the ELF auxv, including on load failure.
-    let (cnode, cpath) = match &creds {
-        Some((n, p)) => (n.clone(), p.clone()),
-        None => (node.clone(), exe.clone().unwrap_or(canon.clone())),
+    let (cnode, cmnt) = match &creds {
+        Some((n, m)) => (n.clone(), *m),
+        None => (node.clone(), mnt),
     };
     let st = cnode.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
-    let nosuid = crate::fs::path::nosuid_at(&cpath);
+    let nosuid = cmnt & crate::fs::path::ATTR_NOSUID != 0;
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
     } else if st.mode & 0o6000 != 0
@@ -1084,7 +1089,10 @@ pub fn sys_unshare(flags: u64) -> KResult<u64> {
     // A new mount or user namespace implies a private fs context.
     if flags & (CLONE_FS | crate::ns::CLONE_NEWNS | crate::ns::CLONE_NEWUSER) != 0 {
         let mut i = me.inner.lock();
-        let copy = i.fs.lock().clone();
+        let mut copy = i.fs.lock().clone();
+        if flags & crate::ns::CLONE_NEWNS != 0 {
+            crate::ns::current().mnt.enter(&mut copy);
+        }
         i.fs = Arc::new(SpinLock::new(copy));
     }
     if flags & CLONE_FILES != 0 {

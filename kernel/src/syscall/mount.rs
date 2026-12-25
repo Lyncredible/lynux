@@ -9,9 +9,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 const MS_RDONLY: u64 = 1;
-const MS_NOSUID: u64 = 2;
 const MS_REMOUNT: u64 = 32;
+const MS_NOSYMFOLLOW: u64 = 256;
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
+const MS_RELATIME: u64 = 1 << 21;
+const MS_STRICTATIME: u64 = 1 << 24;
 const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
 const MS_MOVE: u64 = 8192;
 /// Propagation changes (MS_SHARED/PRIVATE/SLAVE/UNBINDABLE): accepted, no-op.
 const MS_PROPAGATION: u64 = (1 << 20) | (1 << 18) | (1 << 19) | (1 << 17);
@@ -176,6 +181,25 @@ fn data_opts(ty: &str, data: Option<&[u8]>) -> KResult<FsOpts> {
     Ok(o)
 }
 
+/// mount(2)'s per-mount flags as MOUNT_ATTR_ bits; relatime is the
+/// default, and MS_STRICTATIME beats MS_NOATIME.
+fn ms_attrs(flags: u64) -> u64 {
+    // NOSUID, NODEV and NOEXEC are the same bits.
+    let mut a = flags & (path::ATTR_NOSUID | path::ATTR_NODEV | path::ATTR_NOEXEC);
+    if flags & MS_STRICTATIME != 0 {
+        a |= path::ATTR_STRICTATIME;
+    } else if flags & MS_NOATIME != 0 {
+        a |= path::ATTR_NOATIME;
+    }
+    if flags & MS_NODIRATIME != 0 {
+        a |= path::ATTR_NODIRATIME;
+    }
+    if flags & MS_NOSYMFOLLOW != 0 {
+        a |= path::ATTR_NOSYMFOLLOW;
+    }
+    a
+}
+
 pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> KResult<u64> {
     // Linux's order: the type and source strings and the data page are
     // copied first (a string past PATH_MAX is EINVAL, as strndup_user),
@@ -193,8 +217,11 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     let t = lookup_at(AT_FDCWD, &tpath, true)?;
     let init = admin()?;
     let ro = flags & MS_RDONLY != 0;
-    let nosuid = flags & MS_NOSUID != 0;
+    let attrs = ms_attrs(flags);
     if flags & MS_REMOUNT != 0 {
+        if !path::is_ours(&t.mnt) {
+            return Err(EINVAL);
+        }
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
         let target = path::abs_path(&path::root_path(), &t.path);
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
@@ -222,15 +249,21 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(info.dev, ro);
         }
-        let was_ro = path::mounts()
+        let was = path::mounts()
             .into_iter()
             .rev()
-            .find(|m| m.target == target)
-            .is_some_and(|m| m.ro);
-        if ro && !was_ro && path::mount_has_writers(&target) {
+            .find(|m| m.target == target);
+        if ro && !was.as_ref().is_some_and(|m| m.ro) && path::mount_has_writers(&target) {
             return Err(EBUSY);
         }
-        path::set_mount_flags_at(&target, ro, nosuid)?;
+        // The access time flags stay unless one is given.
+        const TIMES: u64 = path::ATTR_ATIME | path::ATTR_NODIRATIME;
+        let attrs = if flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0 {
+            attrs & !TIMES | was.map_or(0, |m| m.attrs) & TIMES
+        } else {
+            attrs
+        };
+        path::set_mount_flags_at(&target, ro, attrs)?;
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
@@ -244,39 +277,41 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         path::mount_of(&s.node).ok_or(EINVAL)?;
         let (from, to) = (path::abs_path(&rp, &s.path), path::abs_path(&rp, &t.path));
-        path::move_mount(&s.node, t.node, &from, &to)?;
+        path::move_mount(&s.node, &t, &from, &to)?;
         return Ok(0);
     }
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
-        let nosuid = path::nosuid_at(&s.path);
-        let info = MountInfo::bind_of(
-            &path::abs_path(&rp, &s.path),
-            path::abs_path(&rp, &t.path),
-            ro,
-            nosuid,
-            dev,
-        );
-        path::mount(t.node, s.node, info);
+        let from = super::mountapi::ns_path(&s.path);
+        if !path::is_ours(&s.mnt) {
+            return Err(EINVAL);
+        }
+        if flags & MS_REC == 0 && from.as_deref().is_some_and(path::has_locked_below) {
+            return Err(EINVAL);
+        }
+        let info = super::mountapi::clone_info(from, &s.path, dev, &s.mnt);
+        let info = MountInfo {
+            target: path::abs_path(&rp, &t.path),
+            ..info
+        };
+        path::mount_with(t.node, s.node, info, s.mnt.copy(), t.mnt);
         return Ok(0);
     }
     let opts = data_opts(&ty, data)?;
     let (root, dev, ro) = new_fs(&ty, &spath, ro, init, &opts)?;
     let source = if spath.is_empty() { ty.clone() } else { spath };
-    path::mount(
-        t.node,
-        root,
-        MountInfo {
-            root: "/".into(),
-            source,
-            target: path::abs_path(&rp, &t.path),
-            fstype: ty,
-            nosuid,
-            ro,
-            dev,
-        },
-    );
+    let info = MountInfo {
+        root: "/".into(),
+        source,
+        target: path::abs_path(&rp, &t.path),
+        fstype: ty,
+        attrs,
+        ro,
+        dev,
+    };
+    let mnt = path::MntFlags::of(&info);
+    path::mount_with(t.node, root, info, mnt, t.mnt);
     Ok(0)
 }
 
@@ -302,6 +337,9 @@ pub(super) fn new_fs(
             let st = s.node.stat();
             if Kind::from_mode(st.mode) != Kind::BlockDev {
                 return Err(ENOTBLK);
+            }
+            if s.mnt.get() & path::ATTR_NODEV != 0 {
+                return Err(EACCES);
             }
             let disk = crate::blk::by_rdev(st.rdev).ok_or(ENXIO)?;
             // One live filesystem per disk, including lazily detached ones.
@@ -436,7 +474,7 @@ pub fn sys_pivot_root(new: u64, old: u64) -> KResult<u64> {
         (c.root.clone(), c.root_path.clone())
     };
     let (na, oa) = (path::abs_path(&rp, &n.path), path::abs_path(&rp, &o.path));
-    path::pivot_root(&root, &rp, &n.node, &na, o.node, &oa)?;
+    path::pivot_root(&root, &rp, &n.node, &na, o, &oa)?;
     Ok(0)
 }
 
@@ -486,7 +524,8 @@ pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
     })
 }
 
-fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
+/// `path`: how the caller got to `node`, for its mount's flags.
+fn put_statfs(node: &Arc<dyn Node>, mnt: u64, buf: u64) -> KResult<u64> {
     let s = statfs_of(node);
     let mut b = [0u8; 120];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -500,7 +539,9 @@ fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
     put(56, node.stat().dev); // f_fsid
     put(64, s.namelen);
     put(72, s.bsize); // f_frsize
-    put(80, s.flags | 0x1020); // ST_RELATIME | ST_VALID
+    const ST_VALID: u64 = 0x20;
+    let mnt = path::attr_statfs(mnt);
+    put(80, s.flags | mnt | ST_VALID);
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }
@@ -508,11 +549,12 @@ fn put_statfs(node: &Arc<dyn Node>, buf: u64) -> KResult<u64> {
 pub fn sys_statfs(p: u64, buf: u64) -> KResult<u64> {
     let s = uaccess::read_cstr(p, 4096)?;
     let n = lookup_at(AT_FDCWD, &s, true)?;
-    put_statfs(&n.node, buf)
+    put_statfs(&n.node, n.mnt.get(), buf)
 }
 
 pub fn sys_fstatfs(fd: i32, buf: u64) -> KResult<u64> {
-    put_statfs(&file(fd)?.node, buf)
+    let f = file(fd)?;
+    put_statfs(&f.node, f.mnt().get(), buf)
 }
 
 /// reboot(2): power off / restart / halt end the VM after flushing filesystems.
@@ -764,13 +806,7 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
         put32(&mut out, 32, if entry.info.ro { 1 } else { 0 });
     }
     if mask & STATMOUNT_MNT_BASIC != 0 {
-        let mut attr = 0u64;
-        if entry.info.ro {
-            attr |= 1; // MOUNT_ATTR_RDONLY
-        }
-        if entry.info.nosuid {
-            attr |= 2; // MOUNT_ATTR_NOSUID
-        }
+        let attr = entry.info.attrs | entry.info.ro as u64;
         put64(&mut out, 40, path::unique_mnt_id(entry.id));
         put64(&mut out, 48, path::unique_mnt_id(entry.parent_id));
         put32(&mut out, 56, entry.id as u32);

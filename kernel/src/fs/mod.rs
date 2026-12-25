@@ -386,10 +386,10 @@ pub trait Node: Send + Sync {
     fn set_times(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> KResult<()> {
         Ok(())
     }
-    /// Whether an access at `now` is recorded in the access time, by the
-    /// relatime rule; false where the filesystem never records one.
-    fn atime_due(&self, now: Timespec) -> bool {
-        false
+    /// Access, modification and change time, where the filesystem records
+    /// accesses to this inode.
+    fn access_times(&self) -> Option<[Timespec; 3]> {
+        None
     }
     fn set_atime(&self, now: Timespec) {}
     // ---- extended attributes (full names, e.g. "user.foo") ----
@@ -461,7 +461,7 @@ pub trait Node: Send + Sync {
         None
     }
     /// "Magic" symlinks (/proc/PID/fd/N) resolve directly to an object.
-    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+    fn magic_link(&self) -> Option<MagicTarget> {
         None
     }
     /// A symlink that refuses to be followed (get_link's error).
@@ -543,20 +543,30 @@ impl Node for MappedPages {
     }
 }
 
-/// The relatime rule (Linux relatime_need_update): the access time is
-/// not newer than the others, or a day old.
-pub fn relatime_due(atime: Timespec, mtime: Timespec, ctime: Timespec, now: Timespec) -> bool {
-    let k = |t: Timespec| (t.sec, t.nsec);
-    k(mtime) >= k(atime) || k(ctime) >= k(atime) || now.sec - atime.sec >= 86400
-}
+/// What a magic link leads to: the object, its path and mount's flags.
+pub type MagicTarget = (Arc<dyn Node>, String, Arc<path::MntFlags>);
 
-/// Record an access of `node` (Linux touch_atime); `path` is asked for,
-/// to see whether its mount is read-only, only when one is due.
-pub fn touch_atime(node: &dyn Node, path: impl FnOnce() -> String) {
+/// Record an access of `node` (Linux touch_atime), as its mount's flags
+/// (`mnt`, asked for only when they matter) say.
+pub fn touch_atime(node: &dyn Node, mnt: impl FnOnce() -> u64) {
+    let Some(times) = node.access_times() else {
+        return;
+    };
     let now = Timespec::now();
-    if node.atime_due(now) && !path::ro_at(&path()) {
-        node.set_atime(now);
+    let [a, m, c] = times.map(|t| (t.sec, t.nsec));
+    // relatime_need_update: not newer than the others, or a day old.
+    let due = m >= a || c >= a || now.sec - a.0 >= 86400;
+    if !due && !path::attr_used(path::ATTR_STRICTATIME) || a == (now.sec, now.nsec) {
+        return;
     }
+    let f = mnt();
+    if f & (path::ATTR_RDONLY | path::ATTR_NOATIME) != 0
+        || f & path::ATTR_NODIRATIME != 0 && node.kind() == Kind::Dir
+        || f & path::ATTR_STRICTATIME == 0 && !due
+    {
+        return;
+    }
+    node.set_atime(now);
 }
 
 /// For a device's open node that wraps the inode it was opened from:

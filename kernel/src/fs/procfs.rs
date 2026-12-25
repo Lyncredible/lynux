@@ -618,6 +618,10 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
                 mode,
                 target,
                 node,
+                mnt: v
+                    .live
+                    .as_ref()
+                    .map_or_else(super::path::MntFlags::internal, |l| l.mnt()),
             }) as Arc<dyn Node>)
         }),
     })
@@ -629,6 +633,7 @@ struct MapFileLink {
     mode: u32,
     target: String,
     node: Arc<dyn Node>,
+    mnt: Arc<super::path::MntFlags>,
 }
 
 impl Node for MapFileLink {
@@ -646,8 +651,8 @@ impl Node for MapFileLink {
     fn readlink(&self) -> KResult<String> {
         Ok(self.target.clone())
     }
-    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
-        Some((self.node.clone(), self.target.clone()))
+    fn magic_link(&self) -> Option<super::MagicTarget> {
+        Some((self.node.clone(), self.target.clone(), self.mnt.clone()))
     }
     /// Following the link (proc_map_files_get_link) needs CAP_SYS_ADMIN
     /// or CAP_CHECKPOINT_RESTORE.
@@ -737,7 +742,7 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
 struct Link {
     ino: u64,
     target: Box<dyn Fn() -> KResult<String> + Send + Sync>,
-    magic: Option<Box<dyn Fn() -> Option<(Arc<dyn Node>, String)> + Send + Sync>>,
+    magic: Option<Box<dyn Fn() -> Option<super::MagicTarget> + Send + Sync>>,
 }
 
 impl Node for Link {
@@ -750,7 +755,7 @@ impl Node for Link {
     fn readlink(&self) -> KResult<String> {
         (self.target)()
     }
-    fn magic_link(&self) -> Option<(Arc<dyn Node>, String)> {
+    fn magic_link(&self) -> Option<super::MagicTarget> {
         self.magic.as_ref().and_then(|m| m())
     }
     fn as_any(&self) -> &dyn core::any::Any {
@@ -934,7 +939,9 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
             Ok(Arc::new(Link {
                 ino: sel.ino(2, fd as u32),
                 target: Box::new(move || Ok(file_desc(&f))),
-                magic: Some(Box::new(move || Some((f2.node.clone(), f2.cur_path())))),
+                magic: Some(Box::new(move || {
+                    Some((f2.node.clone(), f2.cur_path(), f2.mnt()))
+                })),
             }) as Arc<dyn Node>)
         }),
     })
@@ -1659,7 +1666,7 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
         (shared && maywrite, "sh"),
         (true, "mr"),
         (maywrite, "mw"),
-        (true, "me"),
+        (vm & VM_NOMAYEXEC == 0, "me"),
         (shared, "ms"),
         (v.flags & MAP_GROWSDOWN != 0, "gd"),
         (vm & VM_LOCKED != 0, "lo"),
@@ -2863,7 +2870,7 @@ fn mounts(pid: u32) -> String {
             continue;
         }
         s += &format!(
-            "{} {} {} {}{},relatime{} 0 0\n",
+            "{} {} {} {}{}{} 0 0\n",
             m.source,
             m.target,
             m.fstype,
@@ -2872,7 +2879,7 @@ fn mounts(pid: u32) -> String {
             } else {
                 "rw"
             },
-            if m.nosuid { ",nosuid" } else { "" },
+            path::attr_opts(m.attrs),
             fs_options(&m.fstype, m.dev, &root)
         );
     }
@@ -2902,7 +2909,7 @@ fn mountinfo(pid: u32) -> String {
         // gives it (some mount records carry none).
         let dev = m.root.stat().dev;
         s += &format!(
-            "{} {} {}:{} {} {} {}{},relatime - {} {} {}{}\n",
+            "{} {} {}:{} {} {} {}{} - {} {} {}{}\n",
             m.id,
             m.parent_id,
             (dev >> 8) & 0xfff | (dev >> 32) & !0xfff,
@@ -2910,7 +2917,7 @@ fn mountinfo(pid: u32) -> String {
             m.info.root,
             target,
             o,
-            if m.info.nosuid { ",nosuid" } else { "" },
+            path::attr_opts(m.info.attrs),
             m.info.fstype,
             m.info.source,
             so,
@@ -8088,7 +8095,7 @@ pub fn mount_proc() {
                 target: "/proc".into(),
                 fstype: "proc".into(),
                 ro: false,
-                nosuid: false,
+                attrs: 0,
                 dev: 0,
             },
         );
@@ -8148,7 +8155,11 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
                 magic: Some(Box::new(move || {
                     let n = ns_of(pid)?;
                     let name = crate::ns::NsFile::name(kind, &n);
-                    Some((crate::ns::NsFile::node(kind, n), name))
+                    Some((
+                        crate::ns::NsFile::node(kind, n),
+                        name,
+                        super::path::MntFlags::internal(),
+                    ))
                 })),
             }) as Arc<dyn Node>)
         }),

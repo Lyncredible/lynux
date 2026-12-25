@@ -6,8 +6,21 @@
   flag prevent it. Tests: `atime`, `atime-ext4` (match Linux).
 - [x] An open FIFO has its file's attributes (fstat, fchmod, fchown, times);
   writing to it updates the file's mtime.
-- [ ] Mounts keep only `ro` and `nosuid`: noatime, nodiratime, strictatime,
-  nodev, noexec and nosymfollow are accepted and forgotten, in mount(2),
-  mount_setattr and /proc/mounts alike.
+- [x] Mounts keep nosuid, nodev, noexec, noatime, nodiratime, strictatime
+  and nosymfollow, from mount(2), remount, fsmount and mount_setattr. They
+  are enforced, shown in /proc/mounts, mountinfo, statfs and statmount,
+  copied by binds, and locked in a less privileged user namespace, on copies
+  too. Lookups and open files know their mount (`Resolved::mnt`,
+  `File::mnt`), whatever the root is by then. Tests: `mntflags`, `mntlocks`
+  (match Linux).
+- [ ] The root mount can't be remounted; proc and sysfs never allow exec on
+  Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
+- [ ] Creating a file needs the caller's IDs mapped in the filesystem's user
+  namespace (EOVERFLOW).
+- [ ] A mount covers its directory in every mount that shows it, where on
+  Linux only in its parent. So copies need no submounts (MS_REC,
+  AT_RECURSIVE), but binds can form a loop, and a copy shows what a locked
+  mount covers once pivot_root drops that mount.
+- [ ] Read-only checks (EROFS) go by the path under the caller's root;
+  remount of a covered mount changes the one on top.
 - [ ] Terminals update their inode's times (at most every 8 seconds).
-- [ ] tmpfs's noatime inode flag (kept by task 115) does not prevent it yet.

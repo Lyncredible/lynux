@@ -1136,11 +1136,10 @@ impl Node for TmpNode {
         Ok(())
     }
 
-    fn atime_due(&self, now: Timespec) -> bool {
+    fn access_times(&self) -> Option<[Timespec; 3]> {
         let m = self.meta.lock();
-        !self.sysfs
-            && self.inode_flags() & crate::fs::attr::NOATIME_FL == 0
-            && relatime_due(m.atime, m.mtime, m.ctime, now)
+        (!self.sysfs && self.inode_flags() & crate::fs::attr::NOATIME_FL == 0)
+            .then_some([m.atime, m.mtime, m.ctime])
     }
     fn set_atime(&self, now: Timespec) {
         self.meta.lock().atime = now;
