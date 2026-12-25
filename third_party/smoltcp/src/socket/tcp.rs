@@ -583,6 +583,8 @@ pub struct Socket<'a> {
     hop_limit: Option<u8>,
     /// Lynux: see `set_only`.
     only: Option<IpVersion>,
+    /// Lynux: see `set_listener`.
+    listener: u64,
     /// Lynux: where each segment not yet acknowledged ends, and whether it
     /// is a SYN.
     unacked: alloc::collections::VecDeque<(TcpSeqNumber, bool)>,
@@ -716,6 +718,7 @@ impl<'a> Socket<'a> {
             keep_alive: None,
             hop_limit: None,
             only: None,
+            listener: 0,
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
             filter: None,
@@ -1556,6 +1559,16 @@ impl<'a> Socket<'a> {
     /// gave up, even if data is still queued.
     pub fn fin_received(&self) -> bool {
         self.rx_fin_received
+    }
+
+    /// Lynux: this socket listens for listener `id` (`Interface::set_listeners`).
+    pub fn set_listener(&mut self, id: u64) {
+        self.listener = id;
+    }
+
+    /// The listener it waits for a connection for.
+    pub(crate) fn listener(&self) -> Option<u64> {
+        (self.state == State::Listen).then_some(self.listener)
     }
 
     /// Lynux: take connections over this IP version only.

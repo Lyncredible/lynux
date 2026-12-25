@@ -49,6 +49,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
   but none that claim this host's own addresses. `get_source_address_ipv4`
   gives the route's source, and never a loopback address if there is another;
   `get_source_address_ipv6` this host's own address, or the route's source.
+- `src/iface/choose.rs`, `src/iface/interface/{tcp,udp}.rs`: `Choose` decides
+  among sockets that match alike (SO_REUSEPORT); a SYN goes to the best
+  listener of `Interface::set_listeners`, not the first.
 
 Check against the release:
 

@@ -29,10 +29,32 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        // Lynux: the listener for a new connection (inet_lhash2_lookup): one on
+        // the address, then an IPv4 one, then the newest.
+        let mut listener = None;
+        if tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none() {
+            let takes = |l: &&Listener| {
+                l.at.port == tcp_repr.dst_port
+                    && l.at.addr.is_none_or(|a| a == dst_addr)
+                    && l.only.is_none_or(|v| v == dst_addr.version())
+            };
+            let score = |l: &&Listener| (l.at.addr.is_some(), l.only.is_some(), l.id);
+            let all = || self.listeners.iter().filter(takes);
+            if let Some(best) = all().max_by_key(score) {
+                let header = tcp_packet.header_len() as usize;
+                let alike = |id| all().any(|l| l.id == id);
+                let id = (best.choose).choose(&ip_repr, ip_payload, header, &alike);
+                listener = Some(id.unwrap_or(best.id));
+            }
+        }
+
         for tcp_socket in sockets
             .items_mut()
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
         {
+            if tcp_socket.listener().is_some_and(|id| listener != Some(id)) {
+                continue;
+            }
             if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
                 // Lynux: the socket's filter.
                 match tcp_socket.filtered(&ip_repr, ip_payload) {
@@ -50,15 +72,7 @@ impl InterfaceInner {
         }
 
         // Lynux: see `Interface::set_listeners`.
-        let full = |(l, only): &(IpListenEndpoint, Option<IpVersion>)| {
-            l.port == tcp_repr.dst_port
-                && l.addr.is_none_or(|a| a == dst_addr)
-                && only.is_none_or(|v| v == dst_addr.version())
-        };
-        if tcp_repr.control == TcpControl::Syn
-            && tcp_repr.ack_number.is_none()
-            && self.listeners.iter().any(full)
-        {
+        if listener.is_some() {
             return None;
         }
 

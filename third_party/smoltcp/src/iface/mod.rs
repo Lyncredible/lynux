@@ -8,6 +8,7 @@ mod fragmentation;
 mod interface;
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 mod neighbor;
+mod choose;
 mod route;
 #[cfg(feature = "proto-rpl")]
 mod rpl;
@@ -20,11 +21,12 @@ mod packet;
 
 #[cfg(feature = "multicast")]
 pub use self::interface::multicast::MulticastError;
-pub use self::interface::IcmpError;
+pub use self::interface::{IcmpError, Listener};
 pub use self::interface::{
     Config, Interface, InterfaceInner as Context, PollIngressSingleResult, PollResult,
 };
 
+pub use self::choose::Choose;
 pub use self::route::{Route, RouteTableFull, Routes, spread};
 #[cfg(feature = "proto-ipv6-slaac")]
 pub use self::slaac::Slaac;

@@ -51,6 +51,10 @@ const TXTIME: i32 = 61;
 pub const BINDTOIFINDEX: i32 = 62;
 const TIMESTAMPING_NEW: i32 = 65;
 const DETACH_REUSEPORT_BPF: i32 = 68;
+use super::filter::{
+    SO_ATTACH_REUSEPORT_CBPF as ATTACH_REUSEPORT_CBPF,
+    SO_ATTACH_REUSEPORT_EBPF as ATTACH_REUSEPORT_EBPF,
+};
 const PREFER_BUSY_POLL: i32 = 69;
 const BUSY_POLL_BUDGET: i32 = 70;
 const NETNS_COOKIE: i32 = 71;
@@ -449,9 +453,9 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
                 keep((f as i64) << 32 | x as i64)
             }
         }
-        // No program is ever attached.
-        DETACH_REUSEPORT_BPF if o.get(REUSEPORT).unwrap_or(0) != 0 => Err(ENOENT),
-        DETACH_REUSEPORT_BPF => Err(EINVAL),
+        ATTACH_REUSEPORT_CBPF | ATTACH_REUSEPORT_EBPF | DETACH_REUSEPORT_BPF => (s.filter())
+            .map_or(Ok(None), |f| f.steer(name, v))
+            .and_then(|p| s.steer(p)),
         PREFER_BUSY_POLL if x != 0 && !init_admin() => Err(EPERM),
         PREFER_BUSY_POLL => keep(on),
         BUSY_POLL_BUDGET => {

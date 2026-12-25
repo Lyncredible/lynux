@@ -392,6 +392,14 @@ pub fn run_prog(prog: &[Insn], p: &Packet) -> u32 {
     run(prog, p)
 }
 
+/// Run an eBPF socket filter on `p`.
+pub fn run_ebpf(prog: &crate::bpf::prog::Prog, p: Packet) -> u32 {
+    let ifindex = p.dev.map_or(0, |d| d.0);
+    // No socket in the packet's context: the overflow uid.
+    let mut ctx = crate::bpf::interp::SkbRun::new(p, 0, ifindex, 0, 65534);
+    prog.run(&mut ctx) as u32
+}
+
 /// A socket's filter state.
 #[derive(Default)]
 pub struct SockFilter {
@@ -411,10 +419,7 @@ impl SockFilter {
                 protocol: p.protocol,
                 dev: p.dev,
             };
-            let ifindex = p.dev.map_or(0, |d| d.0);
-            // No socket in the packet's context: the overflow uid.
-            let mut ctx = crate::bpf::interp::SkbRun::new(pkt, 0, ifindex, 0, 65534);
-            let k = e.run(&mut ctx) as u32 as usize;
+            let k = run_ebpf(&e, pkt) as usize;
             if k == 0 {
                 return None;
             }
@@ -474,16 +479,46 @@ impl SockFilter {
     pub fn setsockopt(&self, name: i32, val: &[u8]) -> Option<KResult<()>> {
         if !matches!(
             name,
-            SO_ATTACH_FILTER
-                | SO_DETACH_FILTER
-                | SO_LOCK_FILTER
-                | SO_ATTACH_BPF
-                | SO_ATTACH_REUSEPORT_CBPF
-                | SO_ATTACH_REUSEPORT_EBPF
+            SO_ATTACH_FILTER | SO_DETACH_FILTER | SO_LOCK_FILTER | SO_ATTACH_BPF
         ) {
             return None;
         }
         Some(self.set(name, val))
+    }
+
+    /// The classic program in struct sock_fprog `val`.
+    fn classic(&self, val: &[u8]) -> KResult<Arc<Vec<Insn>>> {
+        if val.len() != 16 {
+            return Err(EINVAL);
+        }
+        if self.locked() {
+            return Err(EPERM);
+        }
+        load_fprog(val)
+    }
+
+    /// The eBPF program whose fd is `val`.
+    fn extended(&self, val: &[u8]) -> KResult<Arc<crate::bpf::prog::Prog>> {
+        let fd = val.try_into().map_err(|_| EINVAL)?;
+        if self.locked() {
+            return Err(EPERM);
+        }
+        let p = crate::bpf::prog::prog_of(i32::from_le_bytes(fd))?;
+        if p.ty != crate::bpf::prog::SOCKET_FILTER {
+            return Err(EINVAL);
+        }
+        Ok(p)
+    }
+
+    /// What option `name` (SO_*_REUSEPORT_*) has choose in a reuseport group.
+    pub fn steer(&self, name: i32, val: &[u8]) -> KResult<Option<super::reuse::Steer>> {
+        use super::reuse::Steer;
+        match name {
+            SO_ATTACH_REUSEPORT_CBPF => self.classic(val).map(|p| Some(Steer::Classic(p))),
+            SO_ATTACH_REUSEPORT_EBPF => self.extended(val).map(|p| Some(Steer::Ebpf(p))),
+            _ if self.locked() => Err(EPERM),
+            _ => Ok(None),
+        }
     }
 
     fn set(&self, name: i32, val: &[u8]) -> KResult<()> {
@@ -492,43 +527,15 @@ impl SockFilter {
         }
         let iv = i32::from_le_bytes(val[..4].try_into().unwrap());
         match name {
-            SO_ATTACH_FILTER | SO_ATTACH_REUSEPORT_CBPF => {
-                // struct sock_fprog { u16 len; struct sock_filter *filter; }
-                if val.len() != 16 {
-                    return Err(EINVAL);
-                }
-                let n = u16::from_le_bytes([val[0], val[1]]) as usize;
-                let ptr = u64::from_le_bytes(val[8..16].try_into().unwrap());
-                if self.locked.load(Ordering::SeqCst) {
-                    return Err(EPERM);
-                }
-                if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
-                    return Err(EINVAL);
-                }
-                let prog = load(n, ptr)?;
-                if name == SO_ATTACH_FILTER {
-                    *self.prog.lock() = Some(Arc::new(prog));
-                    *self.ebpf.lock() = None;
-                }
-                // Reuseport groups (one socket per port here): accepted.
+            SO_ATTACH_FILTER => {
+                *self.prog.lock() = Some(self.classic(val)?);
+                *self.ebpf.lock() = None;
                 Ok(())
             }
             // An eBPF program fd: bpf(2) isn't available, so no fd is one.
-            SO_ATTACH_BPF | SO_ATTACH_REUSEPORT_EBPF => {
-                if val.len() != 4 {
-                    return Err(EINVAL);
-                }
-                if self.locked.load(Ordering::SeqCst) {
-                    return Err(EPERM);
-                }
-                let p = crate::bpf::prog::prog_of(iv)?;
-                if p.ty != crate::bpf::prog::SOCKET_FILTER {
-                    return Err(EINVAL);
-                }
-                if name == SO_ATTACH_BPF {
-                    *self.ebpf.lock() = Some(p);
-                    *self.prog.lock() = None;
-                }
+            SO_ATTACH_BPF => {
+                *self.ebpf.lock() = Some(self.extended(val)?);
+                *self.prog.lock() = None;
                 Ok(())
             }
             SO_DETACH_FILTER => {

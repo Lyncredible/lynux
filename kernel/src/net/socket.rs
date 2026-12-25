@@ -1,4 +1,5 @@
 //! BSD socket objects: AF_INET/AF_INET6 TCP/UDP over smoltcp.
+use super::reuse::Member;
 use super::{NET_WQ, NetNs, Stack};
 use crate::errno::*;
 use crate::fs::*;
@@ -268,6 +269,11 @@ pub trait SocketOps: Send + Sync {
     fn peer(&self) -> Option<(Vec<u32>, crate::pidfd::PidRef)> {
         None
     }
+    /// Choose with this among the sockets on its port, None: by hash
+    /// (SO_ATTACH_REUSEPORT_CBPF and so on).
+    fn steer(&self, _: Option<super::reuse::Steer>) -> KResult<()> {
+        Err(EINVAL)
+    }
     /// Its socket filter (SO_ATTACH_FILTER).
     fn filter(&self) -> Option<&super::filter::SockFilter> {
         None
@@ -336,7 +342,7 @@ const REUSEADDR: u8 = 1;
 const REUSEPORT: u8 = 2;
 
 /// A local endpoint claimed by bind/autobind/listen.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Claim {
     stream: bool,
     addr: Option<IpAddress>, // None = INADDR_ANY / in6addr_any
@@ -345,14 +351,32 @@ pub(crate) struct Claim {
     listening: bool,
     /// The IP version it takes, if not both.
     only: Option<IpVersion>,
-    ino: u64,
+    who: Arc<Member>,
+}
+
+impl Claim {
+    /// Receive as one of those alike, if it is to share the port
+    /// (udp_reuseport_add_sock, inet_reuseport_add_sock).
+    fn join(&self, t: &[Claim]) {
+        if self.reuse & REUSEPORT == 0 {
+            return;
+        }
+        let alike = |e: &&Claim| {
+            (e.stream, e.port, e.addr, e.only) == (self.stream, self.port, self.addr, self.only)
+                && e.listening == self.listening
+                && e.reuse & REUSEPORT != 0
+                && (e.who.uid, e.who.v6) == (self.who.uid, self.who.v6)
+                && e.who.ino != self.who.ino
+        };
+        self.who.join(t.iter().find(alike).map(|e| &*e.who));
+    }
 }
 
 /// Whether claim `n` may coexist with existing claim `e` on the same port (socket(7)):
-/// SO_REUSEPORT on both always; for TCP, SO_REUSEADDR on both unless `e` listens;
+/// SO_REUSEPORT on both if one user has them; for TCP, SO_REUSEADDR on both unless `e` listens;
 /// for UDP, SO_REUSEADDR on both.
 fn compatible(e: &Claim, n: &Claim) -> bool {
-    if e.reuse & n.reuse & REUSEPORT != 0 {
+    if e.reuse & n.reuse & REUSEPORT != 0 && e.who.uid == n.who.uid {
         return true;
     }
     e.reuse & n.reuse & REUSEADDR != 0 && !(n.stream && e.listening)
@@ -362,7 +386,7 @@ fn clashes(t: &[Claim], n: &Claim) -> bool {
     t.iter().any(|e| {
         e.stream == n.stream
             && e.port == n.port
-            && e.ino != n.ino
+            && e.who.ino != n.who.ino
             && (e.only.is_none() || n.only.is_none() || e.only == n.only)
             && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
             && !compatible(e, n)
@@ -376,7 +400,7 @@ fn reserve(
     (addr, only): (Option<IpAddress>, Option<IpVersion>),
     port: u16,
     reuse: u8,
-    ino: u64,
+    who: &Arc<Member>,
 ) -> KResult<u16> {
     let mut t = ns.ports.lock();
     let mut c = Claim {
@@ -386,7 +410,7 @@ fn reserve(
         reuse,
         listening: false,
         only,
-        ino,
+        who: who.clone(),
     };
     if port == 0 {
         c.port = (0..16384)
@@ -397,7 +421,7 @@ fn reserve(
                     &Claim {
                         port: p,
                         reuse: 0,
-                        ..c
+                        ..c.clone()
                     },
                 )
             })
@@ -405,33 +429,45 @@ fn reserve(
     } else if clashes(&t, &c) {
         return Err(EADDRINUSE);
     }
+    // A TCP socket receives once it listens.
+    if !stream {
+        c.join(&t);
+    }
+    let port = c.port;
     t.push(c);
-    Ok(c.port)
+    Ok(port)
 }
 
 /// Mark a TCP socket's claim as listening; EADDRINUSE if another socket on the
 /// endpoint listens (or is bound) without SO_REUSEPORT on both.
 fn claim_listen(ns: &NetNs, ino: u64) -> KResult<()> {
     let mut t = ns.ports.lock();
-    let i = t.iter().position(|e| e.ino == ino).ok_or(EINVAL)?;
+    let i = t.iter().position(|e| e.who.ino == ino).ok_or(EINVAL)?;
     let n = Claim {
         listening: true,
-        ..t[i]
+        ..t[i].clone()
     };
     if clashes(&t, &n) {
         return Err(EADDRINUSE);
     }
+    n.join(&t);
     t[i].listening = true;
     Ok(())
 }
 
 fn release(ns: &NetNs, ino: u64) {
-    ns.ports.lock().retain(|e| e.ino != ino);
+    ns.ports.lock().retain(|e| {
+        if e.who.ino == ino {
+            e.who.leave();
+        }
+        e.who.ino != ino
+    });
 }
 
 /// No longer listening, but the port stays claimed.
 fn unclaim_listen(ns: &NetNs, ino: u64) {
-    for e in ns.ports.lock().iter_mut().filter(|e| e.ino == ino) {
+    for e in ns.ports.lock().iter_mut().filter(|e| e.who.ino == ino) {
+        e.who.leave();
         e.listening = false;
     }
 }
@@ -883,6 +919,7 @@ pub struct InetSocket {
     ns: Arc<NetNs>,
     /// The creator's fsuid (kernel id), shown in /proc/net.
     uid: u32,
+    member: Arc<Member>,
     filter: Arc<super::filter::SockFilter>,
     /// A UDP socket's ICMP errors.
     errors: Arc<super::icmperr::Errors>,
@@ -1083,6 +1120,7 @@ impl InetSocket {
         } else {
             0
         };
+        let ino = crate::fs::procfs_ino();
         let s = Arc::new(InetSocket {
             _live: super::SockLive::new(),
             timeouts: Default::default(),
@@ -1090,9 +1128,10 @@ impl InetSocket {
             stream,
             v6,
             st: SpinLock::new(St::default()),
-            ino: crate::fs::procfs_ino(),
+            ino,
             ns: ns.clone(),
             uid,
+            member: Member::new(ino, uid, v6),
             filter,
             errors: Arc::new(super::icmperr::Errors::new(v6)),
             shut_rd: Default::default(),
@@ -1296,7 +1335,7 @@ impl InetSocket {
         }
         if st.port == 0 {
             let at = (st.bound, self.only(st));
-            st.port = reserve(&self.ns, false, at, 0, st.reuse, self.ino)?;
+            st.port = reserve(&self.ns, false, at, 0, st.reuse, &self.member)?;
         }
         let ep = IpListenEndpoint {
             addr: st.bound,
@@ -1316,6 +1355,7 @@ impl InetSocket {
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         u.set_only(self.only(st));
+        u.set_choose(self.ino, self.member.clone());
         u.set_rank((!self.v6 as u64) << 63 | seq);
         self.errors.set_only(self.only(st));
         self.mc_sync(st);
@@ -2306,7 +2346,7 @@ impl InetSocket {
         }
         st.bound = st.local;
         let mut ports = self.ns.ports.lock();
-        for e in ports.iter_mut().filter(|e| e.ino == self.ino) {
+        for e in ports.iter_mut().filter(|e| e.who.ino == self.ino) {
             e.addr = st.bound;
         }
     }
@@ -2367,7 +2407,7 @@ impl InetSocket {
     fn take_port(&self, st: &mut St) -> KResult<()> {
         if st.port == 0 || st.stale {
             let at = (st.bound, self.only(st));
-            st.port = reserve(&self.ns, true, at, 0, st.reuse, self.ino)?;
+            st.port = reserve(&self.ns, true, at, 0, st.reuse, &self.member)?;
             st.stale = false;
         }
         Ok(())
@@ -2781,6 +2821,18 @@ impl InetSocket {
 }
 
 impl SocketOps for InetSocket {
+    fn steer(&self, new: Option<super::reuse::Steer>) -> KResult<()> {
+        let st = self.st.lock();
+        // sk_unhashed
+        let idle = match self.stream {
+            true => !st.listening && st.handle.is_none(),
+            false => st.port == 0,
+        };
+        // Nobody joins or leaves meanwhile.
+        let _ports = self.ns.ports.lock();
+        self.member.steer(new, st.reuse & REUSEPORT != 0, idle)
+    }
+
     fn is_tcp(&self) -> bool {
         self.stream
     }
@@ -2914,7 +2966,7 @@ impl SocketOps for InetSocket {
         let bound = (!ip.is_unspecified()).then_some(ip);
         st.mapped = mapped;
         let at = (bound, self.only_at(&st, bound));
-        st.port = reserve(&self.ns, self.stream, at, port, st.reuse, self.ino)
+        st.port = reserve(&self.ns, self.stream, at, port, st.reuse, &self.member)
             // The old address is gone all the same, as on Linux.
             .inspect_err(|_| (st.bound, st.mapped) = (None, false))?;
         st.v6only |= self.v6 && !mapped && bound.is_some();
@@ -3154,6 +3206,7 @@ impl SocketOps for InetSocket {
                 t.set_filter(self.filter.for_tcp());
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
                 t.set_only(only);
+                t.set_listener(ino);
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
                 s.listen_q.insert(
@@ -3162,6 +3215,7 @@ impl SocketOps for InetSocket {
                         ep,
                         only,
                         tune,
+                        member: self.member.clone(),
                         max,
                         handles: alloc::vec![h],
                         snap: snap.clone(),
@@ -3423,6 +3477,10 @@ impl SocketOps for InetSocket {
                     st.reuse |= bit;
                 } else {
                     st.reuse &= !bit;
+                }
+                let mut ports = self.ns.ports.lock();
+                for e in ports.iter_mut().filter(|e| e.who.ino == self.ino) {
+                    e.reuse = st.reuse;
                 }
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => {

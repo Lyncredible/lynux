@@ -42,8 +42,12 @@ type x command):
 - [x] SO_BROADCAST and SO_DONTROUTE; broadcasts reach every matching IPv4 socket
   of this host (test `bcast`). A datagram goes to the best matching socket
   on its port, not the first (test `udpwho`). Both match Linux.
-- [ ] SO_REUSEPORT: the newest socket gets everything (Linux: by hash).
-  Dual-stack sockets don't hear IPv4 multicast, nor broadcasts an IPv4
+- [x] SO_REUSEPORT: one user's sockets share a port, by hash or as a filter
+  (SO_ATTACH_REUSEPORT_CBPF, _EBPF) says; a connection goes to the best
+  matching listener. Test `reuseport` matches Linux.
+- [ ] SO_REUSEPORT: BPF_PROG_TYPE_SK_REUSEPORT, and handing a closed
+  listener's connections on (net.ipv4.tcp_migrate_req).
+- [ ] Dual-stack sockets don't hear IPv4 multicast, nor broadcasts an IPv4
   socket took.
 - [x] ifconfig's ioctls (SIOCSIFADDR, NETMASK, BRDADDR, DSTADDR, aliases);
   addresses keep Linux's order, labels, scope and peer (`net/addr.rs`, test
