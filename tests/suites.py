@@ -4249,6 +4249,35 @@ def register(test):
         'link by /proc: ok',
         'TEST PASS dotdot',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Socket filters on TCP connections. Output as Linux 7.0's.
+    test("tcpfilter", "init=/tests/tcpfilter", [
+        'attach ok',
+        'dropping: nothing',
+        'detach ok',
+        "detached: 5 'hello' ok",
+        'attach ok',
+        "seen: 4 'seen' ok",
+        'attach ok',
+        "trimmed: 4 'abcd' ok",
+        "rest: 4 'efgh' ok",
+        'header only: nothing',
+        "then: 4 'ijkl' ok",
+        'end dropped: nothing',
+        "end: 0 '' ok",
+        'deaf connect EINPROGRESS',
+        'connect EINPROGRESS',
+        'filters: listener 0 first 2 second 0',
+        'first: nothing',
+        "second: 3 'two' ok",
+        'detach first ok',
+        'again ENOENT',
+        'second ENOENT',
+        "first: 3 'one' ok",
+        'locked: detach EPERM',
+        'closed port: connect ECONNREFUSED',
+        'raw saw 1 syn 1 rst',
+        'TEST PASS tcpfilter',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Remounting the /proc mounted at boot with options. Output as Linux 7.0's.
     test("procboot", "init=/tests/procboot", [
         '/proc/1/status: ok',
