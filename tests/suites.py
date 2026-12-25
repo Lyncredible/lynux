@@ -4085,6 +4085,10 @@ def register(test):
         'jail pivot: ok',
         'pivoted jail: ENOENT',
         'pivoted jail d: ok',
+        'stack, up: ok',
+        'stack, up: ok',
+        'stack, up: ok',
+        'stack, up: ok',
         'up from a bind exec: ok',
         'TEST PASS mntlocks',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

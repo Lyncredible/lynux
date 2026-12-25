@@ -176,6 +176,7 @@ int main(void) {
     CHECK(ufd >= 0 && ioctl(ufd, NS_GET_ID, &v) == 0);
     kill(holder, SIGKILL);
     waitpid(holder, NULL, 0);
+    settle(CLONE_NEWUTS, 2); // those of the first test may linger
     CHECK(listns(CLONE_NEWUTS, 0, 0, ids) == 2 && ids[1] == v);
     close(ufd);
     settle(CLONE_NEWUTS, 1);

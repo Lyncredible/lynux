@@ -1091,9 +1091,21 @@ impl Restrict {
     }
 }
 
-/// Mounts followed from one directory: binds can form a loop here, as a
-/// mount covers its directory in every mount that shows it.
-const MAX_STACK: usize = 64;
+/// Counts mounts followed from one directory: ELOOP past the number there
+/// are. Binds can form a loop here, as a mount covers its directory in every
+/// mount that shows it.
+#[derive(Default)]
+struct Hops(usize);
+
+impl Hops {
+    fn next(&mut self) -> KResult<()> {
+        self.0 += 1;
+        if self.0 > table().mounts.lock().len() {
+            return Err(ELOOP);
+        }
+        Ok(())
+    }
+}
 
 /// The flags of the mount `root` is on: the caller's root, or the kernel's.
 fn root_flags_of(root: &Arc<dyn Node>) -> Arc<MntFlags> {
@@ -1217,10 +1229,9 @@ fn walk(
             // which a mount may cover (Linux choose_mountpoint).
             let (mut n, mut up) = (cur.clone(), mnt.clone());
             let mut at_root = false;
-            for _ in 0..MAX_STACK {
-                let Some((p, parent)) = mount_point_of(&n, Some(&up)) else {
-                    break;
-                };
+            let mut hops = Hops::default();
+            while let Some((p, parent)) = mount_point_of(&n, Some(&up)) {
+                hops.next()?;
                 (n, up) = (p, parent);
                 if key(&n) == key(root) {
                     at_root = true;
@@ -1237,13 +1248,13 @@ fn walk(
             mnt = up;
             comps.pop();
             // Into what covers it, as for any other name.
-            for _ in 0..MAX_STACK {
-                match mounted_on(&cur) {
-                    Some((m, _)) if key(&m) == key(&cur) => break,
-                    Some(_) if no_xdev => return Err(EXDEV),
-                    Some((m, f)) => (cur, mnt) = (m, f),
-                    None => break,
+            let mut hops = Hops::default();
+            while let Some((m, f)) = mounted_on(&cur).filter(|(m, _)| key(m) != key(&cur)) {
+                if no_xdev {
+                    return Err(EXDEV);
                 }
+                hops.next()?;
+                (cur, mnt) = (m, f);
             }
             continue;
         }
@@ -1309,16 +1320,15 @@ fn walk(
             }
             continue;
         }
-        for _ in 0..MAX_STACK {
-            let Some((m, f)) = mounted_on(&child) else {
-                break;
-            };
+        let mut hops = Hops::default();
+        while let Some((m, f)) = mounted_on(&child) {
             if no_xdev {
                 return Err(EXDEV); // into a mount
             }
             if key(&m) == key(&child) {
                 break; // stacked on itself
             }
+            hops.next()?;
             child = m;
             mnt = f;
         }

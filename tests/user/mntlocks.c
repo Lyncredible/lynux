@@ -354,6 +354,24 @@ int main(int argc, char **argv) {
         mount("t", "/", "tmpfs", 0, NULL);
         res("pivoted jail", open("/d/../../marker", O_RDONLY));
         res("pivoted jail d", open("/d/..", O_RDONLY)));
+    // Nor through a stack of mounts, whatever its height.
+    mkdir(N "/src", 0755);
+    mkdir(N "/src/data", 0755);
+    close(open(N "/src/secret", O_CREAT | O_WRONLY, 0644));
+    CHILD(
+        unshare(CLONE_NEWNS);
+        mount(N "/src/data", N "/jail/d", NULL, MS_BIND, NULL);
+        chroot(N "/jail");
+        chdir("/");
+        for (int i = 1; i <= 130; i++) {
+            if (mount("t", "/d", "tmpfs", 0, NULL) < 0)
+                res("stack", -1);
+            int k = open("/d/../secret", O_RDONLY);
+            if (k >= 0 || errno != ENOENT)
+                printf("stack of %d: %s\n", i, k >= 0 ? "ok" : strerrorname_np(errno));
+            if (i % 32 == 0)
+                res("stack, up", open("/d/../old", O_RDONLY));
+        });
     // A bind's root goes up to the bind's own parent.
     CHILD(
         unshare(CLONE_NEWNS);
