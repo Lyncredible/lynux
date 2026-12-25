@@ -1,11 +1,12 @@
 // Heads up! Before working on this file you should read, at least,
 // the parts of RFC 1122 that discuss ARP.
 
+use alloc::vec::Vec;
 use heapless::LinearMap;
 
 use crate::config::IFACE_NEIGHBOR_CACHE_COUNT;
 use crate::time::{Duration, Instant};
-use crate::wire::{HardwareAddress, IpAddress};
+use crate::wire::{EthernetAddress, HardwareAddress, IpAddress};
 
 /// A cached neighbor.
 ///
@@ -45,8 +46,41 @@ impl Answer {
 #[derive(Debug)]
 pub struct Cache {
     storage: LinearMap<IpAddress, Neighbor, IFACE_NEIGHBOR_CACHE_COUNT>,
-    /// Lynux: the addresses asked for, each silent until then.
-    asked: LinearMap<IpAddress, Instant, IFACE_NEIGHBOR_CACHE_COUNT>,
+    /// Lynux: the addresses asked for.
+    asked: Vec<Asked>,
+    /// Lynux: those answered, or given up, since last taken.
+    settled: Vec<(IpAddress, Settled)>,
+    last: u32,
+}
+
+/// Lynux: an address being asked for.
+#[derive(Debug)]
+struct Asked {
+    addr: IpAddress,
+    id: u32,
+    /// Whose packet is waiting.
+    by: Option<IpAddress>,
+    times: u8,
+    next: Instant,
+}
+
+/// Lynux: what became of the packets for `waiting(id)`: they go to the
+/// address, or nobody answered.
+pub type Settled = (u32, Option<HardwareAddress>);
+
+const WAITING: [u8; 3] = [0x03, 0x4c, 0x59];
+
+/// Lynux: stands for the hardware address that is being asked for as `id`; a
+/// group's, so no neighbor's.
+fn waiting(id: u32) -> EthernetAddress {
+    let b = id.to_be_bytes();
+    EthernetAddress([WAITING[0], WAITING[1], WAITING[2], b[1], b[2], b[3]])
+}
+
+/// Lynux: the id of a frame to such an address.
+pub fn waiting_id(frame: &[u8]) -> Option<u32> {
+    let id = frame.strip_prefix(&WAITING)?;
+    Some(u32::from_be_bytes([0, *id.first()?, *id.get(1)?, *id.get(2)?]))
 }
 
 impl Cache {
@@ -60,7 +94,9 @@ impl Cache {
     pub fn new() -> Self {
         Self {
             storage: LinearMap::new(),
-            asked: LinearMap::new(),
+            asked: Vec::new(),
+            settled: Vec::new(),
+            last: 0,
         }
     }
 
@@ -102,7 +138,10 @@ impl Cache {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
-        self.asked.remove(&protocol_addr);
+        if let Some(i) = self.asked.iter().position(|a| a.addr == protocol_addr) {
+            let id = self.asked.remove(i).id;
+            self.settled.push((protocol_addr, (id, Some(hardware_addr))));
+        }
         let neighbor = Neighbor {
             expires_at,
             hardware_addr,
@@ -160,7 +199,7 @@ impl Cache {
             return Answer::Found(hardware_addr);
         }
 
-        if (self.asked.get(protocol_addr)).is_some_and(|&t| timestamp < t) {
+        if self.was_asked(protocol_addr) {
             Answer::RateLimited
         } else {
             Answer::NotFound
@@ -169,15 +208,66 @@ impl Cache {
 
     /// Lynux: whether `addr` was asked for and hasn't answered.
     pub(crate) fn was_asked(&self, addr: &IpAddress) -> bool {
-        self.asked.contains_key(addr)
+        self.asked.iter().any(|a| a.addr == *addr)
     }
 
-    pub(crate) fn limit_rate(&mut self, addr: IpAddress, timestamp: Instant) {
-        if self.asked.len() == self.asked.capacity() && !self.asked.contains_key(&addr) {
-            let first = self.asked.iter().min_by_key(|(_, t)| **t).map(|(a, _)| *a);
-            first.map(|a| self.asked.remove(&a));
+    /// Lynux: ask for `addr`, for a packet from `by` that is to wait at the
+    /// address returned. As Linux: three times, a second apart.
+    pub(crate) fn ask(
+        &mut self,
+        addr: IpAddress,
+        by: Option<IpAddress>,
+        timestamp: Instant,
+    ) -> EthernetAddress {
+        if let Some(a) = self.asked.iter().find(|a| a.addr == addr) {
+            return waiting(a.id);
         }
-        let _ = self.asked.insert(addr, timestamp + Self::SILENT_TIME);
+        if self.asked.len() >= 1024 {
+            let a = self.asked.remove(0);
+            self.settled.push((a.addr, (a.id, None)));
+        }
+        self.last = (self.last + 1) & 0xff_ffff;
+        self.asked.push(Asked {
+            addr,
+            id: self.last,
+            by,
+            times: 0,
+            next: timestamp,
+        });
+        waiting(self.last)
+    }
+
+    /// Lynux: where packets wait to go to `addr` that settled, but whose
+    /// frames may not have left: later ones go behind them.
+    pub(crate) fn behind(&self, addr: &IpAddress) -> Option<EthernetAddress> {
+        let s = self.settled.iter().rev().find(|s| s.0 == *addr)?;
+        Some(waiting(s.1.0))
+    }
+
+    /// Lynux: an address to ask for now, and for whom.
+    pub(crate) fn due(&mut self, timestamp: Instant) -> Option<(IpAddress, Option<IpAddress>)> {
+        let settled = &mut self.settled;
+        self.asked.retain(|a| {
+            let over = a.times == 3 && a.next <= timestamp;
+            if over {
+                settled.push((a.addr, (a.id, None)));
+            }
+            !over
+        });
+        let a = self.asked.iter_mut().find(|a| a.next <= timestamp)?;
+        a.times += 1;
+        a.next = timestamp + Self::SILENT_TIME;
+        Some((a.addr, a.by))
+    }
+
+    /// Lynux: when `due` has something next.
+    pub(crate) fn poll_at(&self) -> Option<Instant> {
+        self.asked.iter().map(|a| a.next).min()
+    }
+
+    pub(crate) fn take_settled(&mut self) -> Vec<Settled> {
+        let s = core::mem::take(&mut self.settled);
+        s.into_iter().map(|s| s.1).collect()
     }
 
     pub(crate) fn flush(&mut self) {
@@ -316,15 +406,22 @@ mod test {
             Answer::NotFound
         );
 
-        cache.limit_rate(MOCK_IP_ADDR_1.into(), Instant::from_millis(0));
+        let ip = MOCK_IP_ADDR_1.into();
+        cache.ask(ip, None, Instant::from_millis(0));
+        assert_eq!(cache.due(Instant::from_millis(0)), Some((ip, None)));
         assert_eq!(
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(100)),
             Answer::RateLimited
         );
         assert_eq!(
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(2000)),
-            Answer::NotFound
+            Answer::RateLimited
         );
+        for t in [1000, 2000] {
+            assert_eq!(cache.due(Instant::from_millis(t)), Some((ip, None)));
+        }
+        assert_eq!(cache.due(Instant::from_millis(3000)), None);
+        assert_eq!(cache.take_settled(), [(1, None)]);
     }
 
     #[test]

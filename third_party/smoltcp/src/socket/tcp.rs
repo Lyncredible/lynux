@@ -1595,6 +1595,17 @@ impl<'a> Socket<'a> {
         Some((t.local, t.remote))
     }
 
+    /// Lynux: an ICMP error about the SYN numbered `seq` ends the attempt to
+    /// connect, without a reset. False: there is none.
+    pub fn give_up(&mut self, seq: u32) -> bool {
+        if self.state != State::SynSent || self.local_seq_no.0 as u32 != seq {
+            return false;
+        }
+        self.tuple = None;
+        self.set_state(State::Closed);
+        true
+    }
+
     /// Lynux: the peer answered the SYN; else a closed socket never was
     /// connected.
     pub fn synchronized(&self) -> bool {

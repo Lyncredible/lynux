@@ -506,34 +506,6 @@ impl Fib6 {
         let next = |e: &Entry| e.expires.filter(|_| !e.expired()).or(e.end());
         self.list.iter().filter_map(next).min().unwrap_or(u64::MAX)
     }
-
-    /// The best route per prefix, for the stack.
-    pub(super) fn for_stack(&self) -> Vec<smoltcp::iface::Route> {
-        let mut out: Vec<smoltcp::iface::Route> = Vec::new();
-        let mut near: Vec<Ipv6Cidr> = Vec::new();
-        for table in [LOCAL_TABLE, MAIN] {
-            let mut last = None;
-            for e in (self.list.iter()).filter(|e| e.table == table && !e.expired()) {
-                // The stack knows its addresses, and has one link for groups.
-                // A local table's THROW leaves it to main.
-                if e.dst.address().is_multicast()
-                    || e.ty == THROW && table != MAIN
-                    || e.ty == LOCAL && e.proto == PROTO_KERNEL
-                    || last.replace(e.dst) == Some(e.dst)
-                    || table == MAIN && near.iter().any(|n| n.contains_subnet(&e.dst))
-                {
-                    continue;
-                }
-                if table != MAIN {
-                    near.push(e.dst);
-                }
-                let e = self.preferred(e, |o| !o.expired());
-                let live = self.ways(e).into_iter().filter(|e| !e.expired());
-                out.extend(live.map(Entry::for_stack));
-            }
-        }
-        out
-    }
 }
 
 fn v6s(l: &Link) -> impl Iterator<Item = (Ipv6Addr, &Addr)> {

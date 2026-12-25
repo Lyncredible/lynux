@@ -83,7 +83,25 @@ struct State {
     queue: VecDeque<Entry>,
 }
 
-/// A UDP socket's errors.
+impl State {
+    fn push(&mut self, e: &Report) {
+        let v6 = matches!(e.to.addr, IpAddress::Ipv6(_));
+        if self.queue.len() < MAX {
+            self.queue.push_back(Entry {
+                errno: e.errno,
+                origin: if v6 { ORIGIN_ICMP6 } else { ORIGIN_ICMP },
+                ty: e.ty,
+                code: e.code,
+                info: e.info,
+                to: e.to,
+                offender: Some(e.offender),
+                data: e.data.clone(),
+            });
+        }
+    }
+}
+
+/// A UDP socket's errors; a TCP socket's error queue.
 pub struct Errors {
     /// sk_err
     pending: AtomicI32,
@@ -220,6 +238,15 @@ impl Errors {
         Some(4 * st.remote.is_some() as u32 + 2 * bound as u32 + (st.v6 == v6) as u32)
     }
 
+    /// The error `e` ended a TCP socket's attempt to connect: queued over
+    /// IPv4 without IP_RECVERR, too.
+    pub fn connect_failed(&self, e: &Report) {
+        let mut st = self.st.lock();
+        if matches!(e.to.addr, IpAddress::Ipv4(_)) || st.on[1] {
+            st.push(e);
+        }
+    }
+
     /// The error `e` about a datagram it sent.
     pub fn deliver(&self, e: &Report) {
         let mut st = self.st.lock();
@@ -238,18 +265,7 @@ impl Errors {
             hard = d != PMTUDISC_DONT;
         }
         if st.on[v6 as usize] {
-            if st.queue.len() < MAX {
-                st.queue.push_back(Entry {
-                    errno: e.errno,
-                    origin: if v6 { ORIGIN_ICMP6 } else { ORIGIN_ICMP },
-                    ty: e.ty,
-                    code: e.code,
-                    info: e.info,
-                    to: e.to,
-                    offender: Some(e.offender),
-                    data: e.data.clone(),
-                });
-            }
+            st.push(e);
         } else if !hard || st.remote.is_none() {
             return;
         }
@@ -257,12 +273,14 @@ impl Errors {
     }
 }
 
-/// An ICMP error about a UDP datagram sent from here.
+/// An ICMP error about a UDP datagram or TCP segment sent from here.
 pub struct Report {
     pub from: IpEndpoint,
     pub to: IpEndpoint,
     offender: IpAddress,
-    errno: Errno,
+    pub errno: Errno,
+    /// About a TCP segment: its sequence number.
+    pub seq: Option<u32>,
     /// Reported to a connected socket without IP_RECVERR.
     hard: bool,
     ty: u8,
@@ -302,24 +320,48 @@ const V6: [(Errno, bool); 7] = [
     (EACCES, true),
 ];
 
-/// What ICMP message `m` reports; None unless about a UDP datagram.
+/// The error this host reports to itself for IP packet `p`, whose next hop
+/// doesn't answer.
+pub fn no_host(p: &[u8]) -> Option<IcmpError> {
+    // As much as an ICMP message holds (icmp_send, icmp6_send).
+    let (src, ty, code, room): (IpAddress, _, _, _) = match p.first()? >> 4 {
+        4 => {
+            let a = <[u8; 4]>::try_from(p.get(12..16)?).ok()?;
+            (Ipv4Address::from(a).into(), 3, 1, 548)
+        }
+        6 => {
+            let a = <[u8; 16]>::try_from(p.get(8..24)?).ok()?;
+            (Ipv6Address::from(a).into(), 1, 3, 1232)
+        }
+        _ => return None,
+    };
+    let mut message = alloc::vec![ty, code, 0, 0, 0, 0, 0, 0];
+    message.extend_from_slice(&p[..p.len().min(room)]);
+    Some(IcmpError { src, message })
+}
+
+/// What ICMP message `m` reports; None unless about a UDP datagram or a TCP
+/// segment.
 pub fn parse(m: &IcmpError) -> Option<Report> {
     const UDP: u8 = 17;
+    const TCP: u8 = 6;
     let b = &m.message[..];
     let (ty, code) = (*b.first()?, *b.get(1)?);
     let rest = u32::from_be_bytes(b.get(4..8)?.try_into().unwrap());
     let ip = b.get(8..)?;
-    let (src, dst, header): (IpAddress, IpAddress, usize) = match m.src {
+    let (proto, src, dst, header): (u8, IpAddress, IpAddress, usize) = match m.src {
         IpAddress::Ipv4(_) => {
             let a = |o: usize| {
                 Some(Ipv4Address::from(
                     <[u8; 4]>::try_from(ip.get(o..o + 4)?).ok()?,
                 ))
             };
-            if *ip.get(9)? != UDP {
-                return None;
-            }
-            (a(12)?.into(), a(16)?.into(), (ip[0] & 15) as usize * 4)
+            (
+                *ip.get(9)?,
+                a(12)?.into(),
+                a(16)?.into(),
+                (ip[0] & 15) as usize * 4,
+            )
         }
         IpAddress::Ipv6(_) => {
             let a = |o: usize| {
@@ -327,15 +369,20 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
                     <[u8; 16]>::try_from(ip.get(o..o + 16)?).ok()?,
                 ))
             };
-            if *ip.get(6)? != UDP {
-                return None;
-            }
-            (a(8)?.into(), a(24)?.into(), 40)
+            (*ip.get(6)?, a(8)?.into(), a(24)?.into(), 40)
         }
     };
     let udp = ip.get(header..)?;
     let port = |o: usize| u16::from_be_bytes([udp[o], udp[o + 1]]);
-    let data = udp.get(8..)?.to_vec();
+    // Of a segment the header comes back, too.
+    let (data, seq) = match proto {
+        UDP => (udp.get(8..)?.to_vec(), None),
+        TCP => {
+            let seq = u32::from_be_bytes(udp.get(4..8)?.try_into().unwrap());
+            (udp.to_vec(), Some(seq))
+        }
+        _ => return None,
+    };
     let (errno, hard, info) = match (m.src, ty) {
         (IpAddress::Ipv4(_), 3) => {
             let (e, hard) = V4
@@ -360,6 +407,7 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
         to: IpEndpoint::new(dst, port(2)),
         offender: m.src,
         errno,
+        seq,
         hard,
         ty,
         code,

@@ -102,6 +102,53 @@ pub fn tos_to_prio(tos: u8) -> u32 {
     [0, 2, 6, 4][(tos >> 3 & 3) as usize]
 }
 
+/// What raw and ping sockets put in the IP headers they make.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub ttl: u8,
+    pub tos: u8,
+}
+
+impl Default for Header {
+    fn default() -> Header {
+        Header { ttl: 64, tos: 0 }
+    }
+}
+
+impl Header {
+    /// IP_TTL and IP_TOS, or for IPv6 IPV6_UNICAST_HOPS and IPV6_TCLASS;
+    /// None: another option.
+    pub fn set(&mut self, v6: bool, level: i32, name: i32, v: &[u8]) -> Option<KResult<()>> {
+        let x = match (v.first_chunk(), v.first()) {
+            (Some(b), _) => Some(i32::from_le_bytes(*b)),
+            (None, b) => (!v6).then(|| b.map_or(0, |b| *b as i32)),
+        };
+        let field = match (v6, level, name) {
+            (false, 0, 2) | (true, 41, 16) => &mut self.ttl,
+            (false, 0, 1) | (true, 41, 67) => &mut self.tos,
+            _ => return None,
+        };
+        *field = match (x, v6, name) {
+            (None, ..) => return Some(Err(EINVAL)),
+            (Some(x), false, 1) => x as u8,
+            (Some(-1), true, 67) => 0,
+            (Some(-1), ..) => 64,
+            (Some(0), false, _) => return Some(Err(EINVAL)),
+            (Some(x @ 0..=255), ..) => x as u8,
+            _ => return Some(Err(EINVAL)),
+        };
+        Some(Ok(()))
+    }
+
+    pub fn get(&self, v6: bool, level: i32, name: i32) -> Option<Vec<u8>> {
+        match (v6, level, name) {
+            (false, 0, 2) | (true, 41, 16) => Some(int_opt(self.ttl as i32)),
+            (false, 0, 1) | (true, 41, 67) => Some(int_opt(self.tos as i32)),
+            _ => None,
+        }
+    }
+}
+
 pub struct Opts {
     pub(super) vals: SpinLock<Vals>,
     cookie: AtomicU64,

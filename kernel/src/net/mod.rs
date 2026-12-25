@@ -86,6 +86,10 @@ pub struct Stack {
     pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
     /// The UDP sockets' ICMP errors.
     pub errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
+    /// The error queues of connecting TCP sockets.
+    pub tcp_errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
+    /// ICMP errors from this host itself.
+    unreached: Vec<smoltcp::iface::IcmpError>,
     /// TCP_USER_TIMEOUT (ms) of the TCP sockets that set one, set whenever
     /// a socket is added or retuned (see tcp_timeouts).
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
@@ -300,6 +304,8 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         listen_q: alloc::collections::BTreeMap::new(),
         arrival: alloc::collections::BTreeMap::new(),
         errors: alloc::collections::BTreeMap::new(),
+        tcp_errors: alloc::collections::BTreeMap::new(),
+        unreached: Vec::new(),
         user_to: alloc::collections::BTreeMap::new(),
     }
 }
@@ -1109,15 +1115,37 @@ impl Stack {
         self.orphans.push((h, held));
     }
 
-    /// Give the ICMP errors received to the UDP sockets they are for.
+    /// Send what waited for neighbours that have answered; what waited for
+    /// the others comes back as ICMP errors from this host (arp_error_report,
+    /// ndisc_error_report).
+    fn neighbours(&mut self) {
+        for (id, to) in self.iface.take_settled() {
+            let to = to.and_then(|a| match a {
+                smoltcp::wire::HardwareAddress::Ethernet(a) => Some(a.0),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            });
+            for f in self.dev.tx.settle(id, to) {
+                self.unreached.extend(icmperr::no_host(&f[14..]));
+            }
+        }
+    }
+
+    /// Give the ICMP errors received to the sockets they are for.
     fn icmp_errors(&mut self) -> bool {
-        let got = self.iface.take_icmp_errors();
+        let mut got = self.iface.take_icmp_errors();
+        got.append(&mut self.unreached);
         if got.is_empty() {
             return false;
         }
         self.errors.retain(|_, w| w.strong_count() > 0);
         let mut any = false;
+        self.tcp_errors.retain(|_, w| w.strong_count() > 0);
         for e in got.iter().filter_map(icmperr::parse) {
+            if let Some(seq) = e.seq {
+                any |= self.tcp_error(&e, seq);
+                continue;
+            }
             // The socket a datagram back would go to.
             let mut to: Option<(u32, alloc::sync::Arc<icmperr::Errors>)> = None;
             for (&h, w) in &self.errors {
@@ -1144,6 +1172,30 @@ impl Stack {
         any
     }
 
+    /// An error about a TCP segment: it ends an attempt to connect
+    /// (tcp_v4_err, tcp_v6_err).
+    fn tcp_error(&mut self, e: &icmperr::Report, seq: u32) -> bool {
+        if e.errno == crate::errno::EMSGSIZE {
+            return false;
+        }
+        let ended = self.sockets.iter_mut().find_map(|(h, s)| match s {
+            smoltcp::socket::Socket::Tcp(t) => (t.local_endpoint() == Some(e.from)
+                && t.remote_endpoint() == Some(e.to)
+                && t.give_up(seq))
+            .then_some(h),
+            _ => None,
+        });
+        let Some(h) = ended else {
+            return false;
+        };
+        if let Some(s) = self.tcp_errors.get(&h).and_then(|w| w.upgrade()) {
+            s.connect_failed(e);
+        }
+        let k = (e.to.addr, e.to.port, e.from.port);
+        self.note_end(k, TcpEnd::Error(e.errno));
+        true
+    }
+
     /// Stamp sockets whose receive queue has become non-empty; forget the
     /// empty and the removed ones.
     fn note_arrivals(&mut self) {
@@ -1168,6 +1220,7 @@ impl Stack {
         self.refill();
         for _ in 0..64 {
             let r = self.iface.poll(now(), &mut self.dev, &mut self.sockets);
+            self.neighbours();
             self.refill();
             match r {
                 PollResult::SocketStateChanged => changed = true,
@@ -1302,4 +1355,6 @@ impl LoHolds {
 pub(crate) enum TcpEnd {
     Fin,
     Rst,
+    /// It never began.
+    Error(crate::errno::Errno),
 }

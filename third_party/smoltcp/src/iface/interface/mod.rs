@@ -135,8 +135,6 @@ pub struct InterfaceInner {
     reply_meta_id: u32,
     /// Lynux: and what its route depends on.
     reply_flow: FlowMeta,
-    /// Lynux: the neighbor the last packet is held up for.
-    missing: Option<IpAddress>,
     /// Lynux: see `Interface::take_icmp_errors`.
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
@@ -339,7 +337,6 @@ impl Interface {
                 #[cfg(feature = "packetmeta-id")]
                 reply_meta_id: 0,
                 reply_flow: FlowMeta::default(),
-                missing: None,
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
                 noarp: None,
@@ -587,7 +584,21 @@ impl Interface {
             }
         }
 
+        // Lynux: ask for neighbors.
+        while let Some((addr, by)) = self.inner.neighbor_cache.due(timestamp) {
+            let Some(tx) = device.transmit(timestamp) else {
+                break;
+            };
+            let _ = self.inner.ask(tx, addr, by, &mut self.fragmenter);
+        }
+
         res
+    }
+
+    /// Lynux: the neighbors that answered, or didn't, since the last call:
+    /// what becomes of frames to their `waiting_id`.
+    pub fn take_settled(&mut self) -> alloc::vec::Vec<crate::iface::Settled> {
+        self.inner.neighbor_cache.take_settled()
     }
 
     /// Transmit packets queued in the sockets.
@@ -680,6 +691,7 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
+        let asks = self.inner.neighbor_cache.poll_at();
         #[allow(unused_mut)]
         let mut res = sockets
             .items()
@@ -695,6 +707,7 @@ impl Interface {
                     PollAt::Now => Some(Instant::from_millis(0)),
                 }
             })
+            .chain(asks)
             .min();
 
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -835,13 +848,9 @@ impl Interface {
 
             let result = match &mut item.socket {
                 #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => {
-                    let mut meta = PacketMeta::default();
-                    meta.flow = socket.flow();
-                    socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Raw(raw)))
-                    })
-                }
+                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, meta, (ip, raw)| {
+                    respond(inner, meta, Packet::new(ip, IpPayload::Raw(raw)))
+                }),
                 #[cfg(feature = "socket-icmp")]
                 Socket::Icmp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, response| match response {
@@ -900,12 +909,9 @@ impl Interface {
                     // requests from the socket. However, without an additional rate limiting
                     // mechanism, we would spin on every socket that has yet to discover its
                     // neighbor.
-                    // Lynux: with a policy the hop, as others may go elsewhere.
-                    let hop = (self.inner.missing.take())
-                        .filter(|_| self.inner.routes.policy.is_some());
                     item.meta.neighbor_missing(
                         self.inner.now,
-                        hop.or(neighbor_addr).expect("non-IP response packet"),
+                        neighbor_addr.expect("non-IP response packet"),
                     );
                 }
                 Ok(()) => {}
@@ -1276,19 +1282,30 @@ impl InterfaceInner {
             return Ok((to, tx_token));
         }
 
-        match self.neighbor_cache.lookup(&dst_addr, self.now) {
-            NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
-            NeighborAnswer::RateLimited => {
-                self.missing = Some(dst_addr);
-                return Err(DispatchError::NeighborPending);
-            }
-            _ => (), // XXX
+        // Lynux: a packet for an address that is asked for doesn't stay in its
+        // socket: it goes to the device, to wait there (`waiting_id`).
+        if let Some(to) = self.neighbor_cache.behind(&dst_addr) {
+            return Ok((to.into(), tx_token));
         }
+        if let NeighborAnswer::Found(to) = self.neighbor_cache.lookup(&dst_addr, self.now) {
+            return Ok((to, tx_token));
+        }
+        let by = self.routes.flow.and_then(|f| f.src);
+        let to = self.neighbor_cache.ask(dst_addr, by, self.now);
+        Ok((to.into(), tx_token))
+    }
 
-        let hop = dst_addr;
-        // Lynux: asked by the packet's own source (arp_solicit, ndisc_solicit).
-        let asker = (self.routes.flow.and_then(|f| f.src))
-            .filter(|s| !s.is_unspecified() && !self.is_loopback(s) && self.has_ip_addr(*s));
+    /// Lynux: ask for `dst_addr`, by the address of the packet that waits if
+    /// that is one of ours (arp_solicit, ndisc_solicit).
+    fn ask<Tx: TxToken>(
+        &mut self,
+        tx_token: Tx,
+        dst_addr: IpAddress,
+        by: Option<IpAddress>,
+        fragmenter: &mut Fragmenter,
+    ) -> Result<(), DispatchError> {
+        let asker =
+            by.filter(|s| !s.is_unspecified() && !self.is_loopback(s) && self.has_ip_addr(*s));
         match dst_addr {
             #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
             IpAddress::Ipv4(dst_addr) if matches!(self.caps.medium, Medium::Ethernet) => {
@@ -1362,10 +1379,7 @@ impl InterfaceInner {
             _ => (),
         }
 
-        // The request got dispatched, limit the rate on the cache.
-        self.missing = Some(hop);
-        self.neighbor_cache.limit_rate(hop, self.now);
-        Err(DispatchError::NeighborPending)
+        Ok(())
     }
 
     fn flush_neighbor_cache(&mut self) {

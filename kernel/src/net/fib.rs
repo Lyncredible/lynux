@@ -562,7 +562,13 @@ impl NetNs {
 
     /// The route `f` takes as sent from here: `route` by the policy rules.
     pub fn route_of(&self, f: &Flow) -> KResult<Hit> {
-        self.route_by(f).map(|r| r.0)
+        let hit = self.route_by(f)?.0;
+        // No packet leaves from a loopback address (__mkroute_output).
+        let src = Ipv4Addr::from_bits(f.src as u32);
+        if src.is_loopback() && !self.is_loopback_link(hit.oif) {
+            return Err(EINVAL);
+        }
+        Ok(hit)
     }
 
     /// The route to `dst` out of interface `oif` (0: any), as
@@ -882,81 +888,27 @@ impl NetNs {
     /// Give the stack the best route per prefix. What a route sends to lo or
     /// refuses is dropped there, rather than sent by a shorter prefix.
     pub(super) fn push_routes(&self) {
-        let (routes, policy, made) = {
+        let (policy, made) = {
             let links = self.links.lock();
             let rules = self.rules.lock();
             let mut fib = self.fib.lock();
             fib.made += 1;
-            let route = |cidr| smoltcp::iface::Route {
-                cidr: IpCidr::Ipv4(cidr),
-                via_router: Ipv4Addr::UNSPECIFIED.into(),
-                direct: true,
-                discard: true,
-                weight: 1,
-                source: None,
-                preferred_until: None,
-                expires_at: None,
-            };
-            // lo's subnets are in the local table, before all others.
-            let los: Vec<(Ipv4Cidr, Ipv4Addr)> = (links.iter())
-                .filter(|l| l.up && l.flags & IFF_LOOPBACK != 0)
-                .flat_map(v4s)
-                .filter_map(|(ip, a)| Some((Ipv4Cidr::new(ip, a.v4()?.1).network(), ip)))
-                .collect();
-            let mut out: Vec<smoltcp::iface::Route> = Vec::new();
-            for (i, &(net, ip)) in los.iter().enumerate() {
-                // A subnet's first address is its route's.
-                if los[..i].iter().any(|o| o.0 == net) {
-                    continue;
-                }
-                out.push(smoltcp::iface::Route {
-                    source: Some(ip.into()),
-                    ..route(net)
-                });
-            }
-            // As `fib.list` is sorted, equal prefixes are neighbours.
-            let order = |c: &Ipv4Cidr| (c.address().to_bits(), Reverse(c.prefix_len()));
-            let mut main: Vec<Ipv4Cidr> = Vec::new();
-            for table in [MAIN, DEFAULT] {
-                let mut last = None;
-                for e in fib.list.iter().filter(|e| e.table == table && e.tos == 0) {
-                    let known = table == DEFAULT
-                        && main.binary_search_by_key(&order(&e.dst), order).is_ok();
-                    if last.replace(e.dst) == Some(e.dst)
-                        || known
-                        || los.iter().any(|(net, _)| net.contains_subnet(&e.dst))
-                    {
-                        continue;
-                    }
-                    if table == MAIN {
-                        main.push(e.dst);
-                    }
-                    for w in e.live(0) {
-                        out.push(e.for_stack(&links, &w));
-                    }
-                }
-            }
-            let fib6 = self.fib6.lock();
-            out.extend(fib6.for_stack());
-            let of = |fam| rules.iter().find(|r| r.fam() == fam).unwrap();
-            let policy = (of(2).custom || of(10).custom).then(|| {
-                alloc::sync::Arc::new(Policy {
-                    links: links.clone(),
-                    v4: of(2).clone(),
-                    v6: of(10).clone(),
-                    fib: fib.clone(),
-                    fib6: fib6.clone(),
-                    root: self.owner.root(),
-                }) as alloc::sync::Arc<dyn smoltcp::iface::Policy>
+            let of = |fam| rules.iter().find(|r| r.fam() == fam).unwrap().clone();
+            let policy = alloc::sync::Arc::new(Policy {
+                links: links.clone(),
+                v4: of(2),
+                v6: of(10),
+                fib: fib.clone(),
+                fib6: self.fib6.lock().clone(),
+                root: self.owner.root(),
             });
-            (out, policy, fib.made)
+            (policy, fib.made)
         };
         self.with(|s| {
             // Not over a newer list.
             if made > s.routes_made {
                 s.routes_made = made;
-                s.iface.routes_mut().update(|r| *r = routes);
-                s.iface.routes_mut().set_policy(policy);
+                s.iface.routes_mut().set_policy(Some(policy));
             }
         });
     }

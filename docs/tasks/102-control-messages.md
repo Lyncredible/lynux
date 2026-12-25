@@ -35,8 +35,8 @@
   neighbor cache, so the next send waited a second on ARP for 127.0.0.1
   and a close meanwhile dropped it. 127.0.0.1 and the other local
   addresses are announced again after any change (test `udpclose`).
-- [ ] A UDP socket closed while its datagrams wait on ARP for a remote
-  host drops them (Linux sends them when the neighbor resolves).
+- [x] A UDP socket closed while its datagrams wait on ARP for a remote
+  host: they are sent when the neighbour answers (test `nohost`).
 - [x] IP_TTL, IP_PKTINFO, IPV6_HOPLIMIT and IPV6_PKTINFO on UDP sends:
   per-datagram TTL / hop limit (0 included; IP_TTL also overrides
   IP_MULTICAST_TTL), source address from spec_dst / ipi6_addr, Linux's
