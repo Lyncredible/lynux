@@ -120,6 +120,10 @@ fn instance(dev: u64) -> Option<Arc<Devpts>> {
         .find(|f| f.dev == dev)
 }
 
+pub fn is_devpts(dev: u64) -> bool {
+    dev == DEVPTS_DEV || instance(dev).is_some()
+}
+
 /// Replace the options of the instance with st_dev `dev` (remount).
 pub fn reconfigure(dev: u64, opts: Opts) {
     if let Some(f) = instance(dev) {

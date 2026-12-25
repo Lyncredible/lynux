@@ -664,6 +664,7 @@ pub(super) fn dir(path: String) -> Arc<dyn Node> {
         owner: None,
         count_subdirs: false,
         self_access: false,
+        sized: false,
         parent: None,
         root: None,
         list: Arc::new(move || children(&path)),

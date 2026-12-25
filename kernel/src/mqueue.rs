@@ -311,6 +311,7 @@ impl Node for Root {
             ino: self.0.ino,
             mode: S_IFDIR | 0o1777,
             nlink: 2,
+            size: (self.0.dir.lock().len() as u64 + 2) * 20,
             atime: self.0.born,
             mtime: self.0.born,
             ctime: self.0.born,
