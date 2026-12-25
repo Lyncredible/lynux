@@ -229,6 +229,71 @@ static void with(const char *k, const char *v, const char *back) {
     events(100);
 }
 
+// Add or delete fec0::/64 on eth0, with a metric.
+static void prefix(int type, int flags, int metric) {
+    struct { struct nlmsghdr h; struct rtmsg r; char b[100]; } q = {{NLMSG_LENGTH(sizeof(struct rtmsg)), type, NLM_F_REQUEST | NLM_F_ACK | flags, 1}, {.rtm_family = AF_INET6, .rtm_dst_len = 64, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT, .rtm_type = RTN_UNICAST}};
+    if (type == RTM_DELROUTE)
+        q.r.rtm_protocol = q.r.rtm_type = 0;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    struct { int type; const void *v; int n; } at[] = {{RTA_DST, 0, 16}, {RTA_OIF, &eth, 4}, {RTA_PRIORITY, &metric, 4}};
+    char ip[16], b[1000];
+    inet_pton(AF_INET6, "fec0::", ip);
+    at[0].v = ip;
+    for (int i = 0; i < 3; i++) {
+        struct rtattr *r = (void *)((char *)&q + NLMSG_ALIGN(q.h.nlmsg_len));
+        r->rta_type = at[i].type;
+        r->rta_len = RTA_LENGTH(at[i].n);
+        memcpy(RTA_DATA(r), at[i].v, at[i].n);
+        q.h.nlmsg_len = NLMSG_ALIGN(q.h.nlmsg_len) + r->rta_len;
+    }
+    send(s, &q, q.h.nlmsg_len, 0);
+    recv(s, b, sizeof b, 0);
+    printf(" %s route %x: %s\n", type == RTM_NEWROUTE ? "add" : "del", flags, name(-((struct nlmsgerr *)NLMSG_DATA((struct nlmsghdr *)b))->error));
+    close(s);
+}
+
+// What an advertised route becomes when told of by hand, too, and which
+// ones a router keeps.
+static void both(void) {
+    up(1);
+    events(4500);
+    puts(" == static address");
+    addr(RTM_NEWADDR, "fec0::5", IFA_F_NODAD);
+    routes("added");
+    addr(RTM_DELADDR, "fec0::5", 0);
+    routes("deleted");
+    show("deleted");
+    up(0);
+    up(1);
+    events(4500);
+    puts(" == static route");
+    prefix(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, 256);
+    routes("exclusive");
+    prefix(RTM_NEWROUTE, NLM_F_CREATE, 256);
+    routes("again");
+    show("again");
+    prefix(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, 256);
+    routes("replaced");
+    prefix(RTM_DELROUTE, 0, 256);
+    routes("gone");
+    for (int v = 1; v < 3; v++) {
+        printf(" == a router, accept_ra %d\n", v);
+        up(0);
+        up(1);
+        events(4500);
+        conf("eth0/accept_ra", v == 1 ? "1" : "2");
+        conf("eth0/forwarding", "1");
+        usleep(100000);
+        routes("forwarding");
+        conf("eth0/forwarding", "0");
+        usleep(100000);
+        routes("not");
+    }
+    conf("eth0/accept_ra", "1");
+    up(0);
+    events(100);
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     mkdir("/proc", 0755);
@@ -265,5 +330,6 @@ int main(void) {
     with("eth0/ra_defrtr_metric", "77", "1024");
     with("eth0/accept_ra_min_lft", "3000", "0");
     with("eth0/forwarding", "1", "0");
+    both();
     puts("TEST PASS radv");
 }

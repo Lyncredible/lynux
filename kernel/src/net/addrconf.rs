@@ -234,7 +234,7 @@ impl NetNs {
             if !matches!(l.addrs[i].dad, Dad::Ask { .. }) {
                 continue;
             }
-            if l.addrs[i].life.valid == addr::FOREVER {
+            if l.addrs[i].life.valid == addr::FOREVER && !l.addrs[i].auto {
                 l.addrs[i].dad = Dad::Failed;
                 self.note_changed(l, &l.addrs[i], Cause::default());
                 crate::kprintln!("IPv6: {}: IPv6 duplicate address {} detected!", l.name, ip);
@@ -255,7 +255,7 @@ impl NetNs {
                     let was = rtnotify::routes_of(l);
                     l.forwarding = router;
                     self.note_routes(l, was);
-                    if router {
+                    if router && self.conf6(l.name, "accept_ra", 1) != 2 {
                         self.drop_ra_defaults(l.index);
                     }
                 }

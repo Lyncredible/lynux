@@ -17,6 +17,7 @@ const MANAGETEMP: u32 = 0x100;
 /// MIN_VALID_LIFETIME: an advertisement can't cut an address's life below
 /// this (RFC 4862, 5.5.3), in seconds.
 const MIN_VALID: u32 = 7200;
+const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 /// Advertisements kept until the next tick.
 pub const MAX: usize = 8;
 
@@ -34,6 +35,7 @@ pub struct Solicit {
 /// A checked advertisement.
 struct Advert<'a> {
     from: Ipv6Addr,
+    to: Ipv6Addr,
     hop_limit: u8,
     /// RTA_PREF.
     pref: u8,
@@ -55,7 +57,8 @@ fn parse(f: &[u8]) -> Option<Advert<'_>> {
     let ip = &f[14..54];
     let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
     let body = f.get(54..54 + len).filter(|b| b.len() >= 16)?;
-    let from = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).unwrap());
+    let addr = |i: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&ip[i..i + 16]).unwrap());
+    let (from, to) = (addr(8), addr(24));
     let n = (len as u32).to_be_bytes();
     if ip[7] != 255
         || body[1] != 0
@@ -66,6 +69,7 @@ fn parse(f: &[u8]) -> Option<Advert<'_>> {
     }
     Some(Advert {
         from,
+        to,
         hop_limit: body[4],
         // Reserved counts as medium.
         pref: match body[5] >> 3 & 3 {
@@ -147,10 +151,14 @@ impl NetNs {
         let Some(a) = parse(f).filter(|_| l.up && l.ipv6 && self.accepts_ra(l)) else {
             return;
         };
+        let own = |ip: Ipv6Addr| l.addrs.iter().any(|o| o.address() == ip.into());
+        // Not one a bridge passed on for another host.
+        let mine = f[0] & 1 != 0 || f[..6] == l.mac;
+        if !mine || a.to != ALL_NODES && !own(a.to) {
+            return;
+        }
         let conf = |key, def| self.conf6(l.name, key, def);
-        if l.addrs.iter().any(|o| o.address() == a.from.into())
-            && conf("accept_ra_from_local", 0) == 0
-        {
+        if own(a.from) && conf("accept_ra_from_local", 0) == 0 {
             return;
         }
         let set = |key: &str, v: u32| {
@@ -258,11 +266,11 @@ pub(super) fn ktest(ns: &NetNs) {
         b.extend_from_slice(&prefix.octets());
         b.extend_from_slice(&[5, 1, 0, 0]);
         b.extend_from_slice(&1400u32.to_be_bytes());
-        let to = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets();
+        let to = ALL_NODES.octets();
         let n = (b.len() as u32).to_be_bytes();
         let c = super::icmp::checksum(&[&router.octets(), &to, &n, &[0, 0, 0, 58], &b]);
         b[2..4].copy_from_slice(&c.to_be_bytes());
-        let mut f = alloc::vec![0u8; 12];
+        let mut f = alloc::vec![0x33, 0x33, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, b.len() as u8, 58, 255]);
         f.extend_from_slice(&router.octets());
         f.extend_from_slice(&to);
@@ -298,8 +306,16 @@ pub(super) fn ktest(ns: &NetNs) {
     };
     let none = (None, None);
     let good = advert(1800, 86400, 14400);
-    // Hop limit, code, checksum, sender, a cut option, no length.
-    for (i, v) in [(21, 254), (55, 1), (60, 1), (22, 0x20), (71, 9), (71, 0)] {
+    // Another host's frame, hop limit, code, checksum, sender, a cut option, no length.
+    for (i, v) in [
+        (0, 0),
+        (21, 254),
+        (55, 1),
+        (60, 1),
+        (22, 0x20),
+        (71, 9),
+        (71, 0),
+    ] {
         let mut f = good.clone();
         f[i] = v;
         expect(&f, None, none);
@@ -331,4 +347,31 @@ pub(super) fn ktest(ns: &NetNs) {
     expect(&advert(1, 1, 1), Some((7200, 1)), (Some(1), Some(1)));
     ns.expire_routes6(addr::now_ms() + 1500);
     assert_eq!(ns.ra_lives(2), none);
+
+    // An address by hand in the prefix makes its route last.
+    expect(&good, Some((86400, 14400)), (Some(1800), Some(86400)));
+    let fixed = Ipv6Addr::from_bits(prefix.to_bits() | 5);
+    {
+        let mut links = ns.links.lock();
+        let l = links.iter_mut().find(|l| l.name == "eth0").unwrap();
+        let a = Addr::new(IpCidr::new(fixed.into(), 64), "eth0");
+        ns.put_addr(l, a, Cause::default()).unwrap();
+    }
+    ns.sync_addrs();
+    expect(&advert(0, 0, 0), Some((86400 - 79200, 0)), none);
+    ns.expire_routes6(u64::MAX);
+    let host = Ipv6Addr::from_bits(prefix.to_bits() | 9);
+    assert!(ns.route6(host, 0).is_ok_and(|e| e.gw.is_none()));
+
+    // Of two routers the preferred one; no more than so many routes.
+    let far = Ipv6Addr::new(0x2001, 0xdb8, 6, 0, 0, 0, 0, 1);
+    let gw = |n| Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
+    for (n, pref, best) in [(1, 3, 1), (2, 0, 2), (3, 1, 3), (4, 0, 3), (3, 3, 2)] {
+        ns.ra_default(2, gw(n), 100, 1024, pref, 0);
+        assert_eq!(ns.route6(far, 0).unwrap().gw, Some(gw(best)));
+    }
+    for n in 0..200 {
+        ns.ra_prefix(2, Ipv6Addr::new(0x2001, 0xdb8, 7, n, 0, 0, 0, 0), 64, 100);
+    }
+    assert_eq!(ns.fib6.lock().iter().filter(|e| e.ra).count(), 64);
 }

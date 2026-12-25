@@ -64,6 +64,7 @@ type x command):
 - [x] Router solicitations and advertisements (`net/ra.rs`): default routes,
   prefixes and their addresses, expiry, a router's subnet anycast addresses.
   Test `radv` matches Linux, in-kernel test `dad` has crafted ones.
+  At most 64 routes come from them.
 - [ ] No IFA_F_MCAUTOJOIN, optimistic, stable-privacy or temporary addresses;
   an address that fails the check doesn't disable IPv6 (`accept_dad` 2).
   Advertisements: route information and RDNSS are ignored, the hop limit and

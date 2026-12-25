@@ -49,7 +49,7 @@ impl Life {
     }
 
     /// When it ends, in milliseconds since boot (u64::MAX: never).
-    fn end(&self) -> u64 {
+    pub(super) fn end(&self) -> u64 {
         match self.valid {
             FOREVER => u64::MAX,
             v => self.since + v as u64 * 1000,
@@ -142,7 +142,7 @@ impl Addr {
         if self.secondary {
             f |= SECONDARY;
         }
-        if self.life.valid == FOREVER {
+        if self.life.valid == FOREVER && !self.auto {
             f |= PERMANENT;
         }
         f |= match self.dad {
@@ -376,7 +376,9 @@ impl NetNs {
             let Some(mut links) = self.links.try_lock() else {
                 self.with(|s| {
                     s.dev.tx.claims.append(&mut claims);
-                    s.dev.tx.adverts.append(&mut adverts);
+                    adverts.append(&mut s.dev.tx.adverts);
+                    adverts.truncate(super::ra::MAX);
+                    s.dev.tx.adverts = core::mem::take(&mut adverts);
                 });
                 return;
             };
