@@ -30,8 +30,8 @@ const THROW: u8 = 9;
 const PROTO_KERNEL: u8 = 2;
 pub const PROTO_BOOT: u8 = 3;
 
-/// The most routes per namespace: a dump must fit a netlink socket's queue.
-/// Next hops of all routes together.
+/// The most next hops of all routes together per namespace, so that a dump
+/// fits a netlink socket's queue (unless the routes have many metrics).
 const MAX_ROUTES: usize = 2048;
 
 #[derive(Clone, PartialEq)]
@@ -218,7 +218,7 @@ pub struct Match {
 }
 
 impl Match {
-    /// Whether the ways of `e` begin with these (fib_nh_match).
+    /// Whether these begin with the ways of `e`, or are none (fib_nh_match).
     fn leads(&self, e: &Entry) -> bool {
         let of = match e.ways.is_empty() {
             true => e.live(0),
@@ -245,7 +245,16 @@ impl Fib {
     /// Interface `oif` lost its last address, if only for now: all its
     /// routes go (fib_disable_ip).
     pub(super) fn lose(&mut self, oif: u32) {
-        self.list.retain(|e| e.oif != oif);
+        self.list.retain_mut(|e| {
+            if e.ways.is_empty() {
+                return e.oif != oif;
+            }
+            // Of several ways the others stay.
+            for w in e.ways.iter_mut().filter(|w| w.oif == oif) {
+                w.dead = true;
+            }
+            e.ways.iter().any(|w| !w.dead)
+        });
         // Put in again by the next `sync_routes`.
         self.own.retain(|e| e.oif != oif);
     }
@@ -311,7 +320,7 @@ impl Fib {
                     Some(0) => Ok(None),
                     Some(_) => Err(EEXIST),
                     None => {
-                        if !self.room(&new) {
+                        if !self.room(&new, Some(&self.list[from])) {
                             return Err(ENOBUFS);
                         }
                         self.list[from] = new;
@@ -327,17 +336,18 @@ impl Fib {
         if !how.create {
             return Err(ENOENT);
         }
-        if !self.room(&new) {
+        if !self.room(&new, None) {
             return Err(ENOBUFS);
         }
         self.list.insert(if how.append { to } else { from }, new);
         Ok(Some(flags))
     }
 
-    /// Whether there is room for `new`.
-    fn room(&self, new: &Entry) -> bool {
+    /// Whether there is room for `new` in place of `old`.
+    fn room(&self, new: &Entry, old: Option<&Entry>) -> bool {
         let hops = |e: &Entry| e.ways.len().max(1);
-        self.list.iter().map(hops).sum::<usize>() + hops(new) <= MAX_ROUTES
+        let all: usize = self.list.iter().map(hops).sum();
+        all + hops(new) - old.map_or(0, hops) <= MAX_ROUTES
     }
 
     /// fib_table_delete.
@@ -633,6 +643,10 @@ impl NetNs {
         if e.dst.network() != e.dst {
             return Err(says(EINVAL, HOST_BITS));
         }
+        // Checking each takes a while.
+        if e.ways.len() > MAX_ROUTES {
+            return Err(ENOBUFS.into());
+        }
         self.check_route(&mut e)?;
         {
             let mut fib = self.fib.lock();
@@ -745,7 +759,11 @@ impl NetNs {
                 .filter_map(|(ip, a)| Some((Ipv4Cidr::new(ip, a.v4()?.1).network(), ip)))
                 .collect();
             let mut out: Vec<smoltcp::iface::Route> = Vec::new();
-            for &(net, ip) in &los {
+            for (i, &(net, ip)) in los.iter().enumerate() {
+                // A subnet's first address is its route's.
+                if los[..i].iter().any(|o| o.0 == net) {
+                    continue;
+                }
                 out.push(smoltcp::iface::Route {
                     source: Some(ip.into()),
                     ..route(net)

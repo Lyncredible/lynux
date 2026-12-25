@@ -90,7 +90,6 @@ impl Route {
     }
 }
 
-/// A routing table.
 /// Which of several ways with these `weights` packets to `addr` take. Always
 /// the same one, so that a connection stays on its way.
 pub fn spread(addr: &IpAddress, weights: impl Iterator<Item = u32> + Clone) -> usize {
@@ -119,6 +118,7 @@ pub fn spread(addr: &IpAddress, weights: impl Iterator<Item = u32> + Clone) -> u
     0
 }
 
+/// A routing table.
 #[derive(Debug)]
 pub struct Routes {
     storage: Vec<Route>,

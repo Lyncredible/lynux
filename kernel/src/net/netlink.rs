@@ -1364,9 +1364,9 @@ pub(crate) struct Route {
     pub(crate) src: Option<IpAddress>,
     pub(crate) oif: u32,
     pub(crate) metric: u32,
-    /// IPv6: the ways of a multipath route.
+    /// The ways of a multipath route.
     pub(crate) hops: Vec<Hop>,
-    /// IPv6: when it goes, in ms since boot; RTA_PREF; RTAX_HOPLIMIT or 0.
+    /// IPv6: when it goes, in ms since boot; RTA_PREF.
     pub(crate) expires: Option<u64>,
     pub(crate) pref: u8,
     pub(crate) metrics: nlcheck::Metrics,
