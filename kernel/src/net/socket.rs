@@ -2302,11 +2302,7 @@ impl InetSocket {
         let reset = self.ns.with(|s| {
             self.epoch
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if let Some(q) = s.listen_q.remove(&self.ino) {
-                for b in q.handles {
-                    s.sockets.remove(b);
-                }
-            }
+            s.drop_listener(self.ino);
             use tcp::State::*;
             let mut reset = false;
             if let Some(h) = h {
@@ -2873,21 +2869,21 @@ impl SocketOps for InetSocket {
             return Err(EADDRNOTAVAIL);
         }
         self.ns.check_bind_port(port)?;
-        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
         if st.port != 0 && !st.stale || st.handle.is_some() {
             return Err(EINVAL);
         }
+        self.lo.take(&self.ns, ip)?;
         let bound = (!ip.is_unspecified()).then_some(ip);
         if self.v6 && st.v6only && matches!(ip, IpAddress::Ipv4(_)) {
             return Err(EINVAL);
         }
-        st.fixed = port != 0;
         // Taken back if the port isn't free.
         st.mapped = self.v6 && matches!(ip, IpAddress::Ipv4(_));
         let at = (bound, self.only_at(&st, bound));
         st.port = reserve(&self.ns, self.stream, at, port, st.reuse, self.ino)
             .inspect_err(|_| st.mapped = false)?;
+        st.fixed = port != 0;
         st.bound = bound;
         st.stale = false;
         if !self.stream {
@@ -2921,6 +2917,9 @@ impl SocketOps for InetSocket {
                 Phase::Unconnected if st.listening => return Err(EISCONN),
                 Phase::Unconnected => {}
             }
+        }
+        if !matches!(addr, SockAddr::Unspec) {
+            self.ip_of(addr.clone())?; // of its family
         }
         if let SockAddr::Inet6(a, ..) = addr {
             if self.stream && a.is_multicast() {
@@ -3010,15 +3009,16 @@ impl SocketOps for InetSocket {
             self.mc_sync(&st);
             return Ok(());
         }
-        let (ip, port) = self.ip_of(addr)?;
-        let mapped = self.st.lock().mapped;
-        self.lo.take(&self.ns, dest_ep(mapped, ip, port).addr)?;
+        let (ip, port) = self.ip_of(addr.clone())?;
         let c = {
             let mut st = self.st.lock();
-            if st.handle.is_some() || st.listening {
-                return Err(EISCONN); // another thread was first
+            if st.phase != Phase::Unconnected || st.listening {
+                // Another thread was first.
+                drop(st);
+                return self.connect(addr, nonblock);
             }
             let remote = dest_ep(st.mapped, ip, port);
+            self.lo.take(&self.ns, remote.addr)?;
             self.take_port(&mut st)?;
             let (tune, local) = (
                 Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
@@ -3167,10 +3167,8 @@ impl SocketOps for InetSocket {
         // The listener's options as the connection was established (now,
         // if it wasn't copied then); TCP_DEFER_ACCEPT and TCP_FASTOPEN
         // belong to its accept queue and aren't inherited.
-        let (port, snap) = {
-            let st = self.st.lock();
-            (st.port, snap.unwrap_or_else(|| self.snap_of(&st).own()))
-        };
+        let port = local.map_or(0, |e| e.port);
+        let snap = snap.unwrap_or_else(|| self.snap_of(&self.st.lock()).own());
         let Snap {
             nodelay,
             mut opts,
@@ -3779,11 +3777,7 @@ impl Drop for InetSocket {
         }
         let ino = self.ino;
         self.ns.with(|s| {
-            if let Some(q) = s.listen_q.remove(&ino) {
-                for b in q.handles {
-                    s.sockets.remove(b);
-                }
-            }
+            s.drop_listener(ino);
             if let Some(h) = h {
                 if stream {
                     let t = s.sockets.get_mut::<tcp::Socket>(h);

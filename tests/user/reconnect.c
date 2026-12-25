@@ -17,6 +17,9 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef SO_BINDTOIFINDEX
+#define SO_BINDTOIFINDEX 62
+#endif
 static int u, port;
 static const char *name(int e) { return e ? strerrorname_np(e) : "ok"; }
 static void state(void) {
@@ -394,6 +397,45 @@ int main(void) {
     struct pollfd pf = {u, POLLOUT, 0};
     printf("  poll %d", poll(&pf, 1, 5000));
     con("", AF_INET, "127.0.0.1", 80);
+    puts("not accepted");
+    for (int k = 0; k < 3; k++) {
+        int l = lis(), n = 0;
+        struct sockaddr_in un = {AF_UNSPEC};
+        char b[4];
+        new(0);
+        con("connect", AF_INET, "127.0.0.1", port);
+        if (k == 0)
+            close(l);
+        else if (k == 1)
+            connect(l, (void *)&un, sizeof un);
+        else
+            shutdown(l, SHUT_RD);
+        n = read(u, b, 1);
+        printf("  read: %s\n", name(n < 0 ? errno : 0));
+        if (k)
+            close(l);
+    }
+    puts("families");
+    for (int k = 0; k < 6; k++) {
+        struct sockaddr_in6 w = {AF_INET6, htons(9), 0, IN6ADDR_ANY_INIT, k % 3 ? 1 : 0};
+        inet_pton(AF_INET6, k % 3 == 1 ? "ff02::1" : "fe80::1", &w.sin6_addr);
+        int x = socket(AF_INET, k < 3 ? SOCK_STREAM : SOCK_DGRAM, 0), dev = -1;
+        int e = connect(x, (void *)&w, sizeof w) ? errno : 0;
+        socklen_t l = sizeof dev;
+        getsockopt(x, SOL_SOCKET, SO_BINDTOIFINDEX, &dev, &l);
+        printf("  connect: %s, dev %d\n", name(e), dev);
+        close(x);
+    }
+    puts("a bind that fails");
+    a = (struct sockaddr_in){AF_INET, htons(80), {htonl(INADDR_LOOPBACK)}};
+    s = lis();
+    new(0);
+    printf("  bind: %s\n", name(bind(u, (void *)&a, sizeof a) ? errno : 0));
+    con("connect", AF_INET, "127.0.0.1", port);
+    was = sport();
+    unspec();
+    con("connect", AF_INET, "127.0.0.1", port);
+    printf("  another port %d\n", sport() != was);
     puts("IPv6");
     for (int k = 0; k < 2; k++) {
         int l6 = socket(AF_INET6, SOCK_STREAM, 0);

@@ -96,7 +96,8 @@ type x command):
   (matches Linux).
 - [x] TCP connect called again, disconnects (connect to AF_UNSPEC), shutdown
   at each stage; a SYN to a full accept queue is dropped. Test `reconnect`.
-- [ ] A listener on 0.0.0.0 takes IPv6 connections, and an IPV6_V6ONLY one IPv4's.
+- [x] IPv4 and IPv6 sockets side by side: which binds clash, IPV6_V6ONLY,
+  IPv4-mapped addresses. Test `families`.
 - [ ] TCP itself differs in what it shows: no timestamps, windows scaled by 3
   (Linux 8), a minimum timeout of 1 s (200 ms). Not kept: the slow start
   threshold, pacing, busy and limited times.
