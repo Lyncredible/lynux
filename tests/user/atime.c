@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/sendfile.h>
@@ -213,6 +214,30 @@ int main(int argc, char **argv) {
     }
     wait(&ws);
     show(ws ? "script failed" : "script");
+
+    // The inode's noatime flag, inherited from the directory too.
+    int fl = 0x80;
+    old("f");
+    ioctl(fd, 0x40086602, &fl); // FS_IOC_SETFLAGS
+    lstat("f", &b);
+    pread(fd, buf, 2, 0);
+    show("read with noatime flag");
+    fl = 0;
+    ioctl(fd, 0x40086602, &fl);
+    lstat("f", &b);
+    pread(fd, buf, 2, 0);
+    show("read without noatime flag");
+    fl = 0x80;
+    ioctl(d, 0x40086602, &fl);
+    put("d/y", "y");
+    int y = open("d/y", O_RDONLY);
+    old("d/y");
+    read(y, buf, 1);
+    show("read of inherited noatime");
+    close(y);
+    old("d");
+    closedir(({ DIR *q = opendir("d"); readdir(q); q; }));
+    show("list with noatime flag");
 
     // Read-only: nothing is written.
     old("f");
