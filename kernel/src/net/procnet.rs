@@ -130,7 +130,8 @@ pub fn dev(ns: &NetNs) -> String {
     let mut out = String::from(
         "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     );
-    for l in ns.links.lock().iter() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         let s = ns.link_stats(l);
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let v = [
@@ -554,7 +555,8 @@ fn fib_triestat(ns: &NetNs) -> String {
 /// /proc/net/mcfilter: the sources of multicast memberships.
 fn mcfilter(ns: &NetNs) -> String {
     let mut s = String::from("Idx Device        MCA        SRC    INC    EXC\n");
-    for l in ns.links.lock().clone() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         for (g, src, inc, exc) in super::mcast::host_sources(ns.id, l.index) {
             let (g, src) = (g.to_bits(), src.to_bits());
             let _ = writeln!(
@@ -571,7 +573,8 @@ fn mcfilter(ns: &NetNs) -> String {
 /// newest first. No reports are sent, so timers and reporter stay 0.
 fn igmp(ns: &NetNs) -> String {
     let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
-    for l in ns.links.lock().iter() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         let groups = super::mcast::host_groups(ns.id, l.index, l.up);
         let _ = writeln!(
             out,
@@ -635,7 +638,8 @@ fn v6_groups(ns: u64, l: &super::Link) -> Vec<(Ipv6Addr, u32, u32)> {
 /// igmp6 as Linux's igmp6_mc_seq_show.
 fn igmp6(ns: &NetNs) -> String {
     let mut out = String::new();
-    for l in ns.links.lock().iter() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         for (a, users, flags) in v6_groups(ns.id, l) {
             let h: String = a.octets().iter().map(|b| format!("{:02x}", b)).collect();
             let _ = writeln!(
@@ -652,7 +656,8 @@ fn igmp6(ns: &NetNs) -> String {
 /// addresses of each Ethernet interface (none on lo).
 fn dev_mcast(ns: &NetNs) -> String {
     let mut out = String::new();
-    for l in ns.links.lock().iter() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         if l.flags & super::IFF_LOOPBACK != 0 {
             continue;
         }
@@ -685,7 +690,8 @@ fn dev_mcast(ns: &NetNs) -> String {
 /// IPv6 addresses: address, index, prefix, scope, flags (permanent), name.
 pub fn if_inet6(ns: &NetNs) -> String {
     let mut out = String::new();
-    for l in ns.links.lock().iter() {
+    let links = ns.links.lock().clone();
+    for l in links.iter() {
         for c in &l.addrs {
             let IpCidr::Ipv6(c6) = c else { continue };
             let a: Ipv6Addr = c6.address();

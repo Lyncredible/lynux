@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const DEBUG: i32 = 1;
+pub const DONTROUTE: i32 = 5;
+pub const BROADCAST: i32 = 6;
 const REUSEADDR: i32 = 2;
 const TYPE: i32 = 3;
 const SNDBUF: i32 = 7;
@@ -349,11 +351,11 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
         }
         BINDTOIFINDEX => bind_to(s, o, x),
         DEBUG if x != 0 && !init_admin() => Err(EACCES),
-        // SO_DONTROUTE, SO_BROADCAST, SO_OOBINLINE, SO_NO_CHECK,
+        // SO_OOBINLINE, SO_NO_CHECK,
         // SO_PASSSEC, SO_RXQ_OVFL, SO_WIFI_STATUS, SO_NOFCS,
         // SO_SELECT_ERR_QUEUE, SO_RCVMARK, SO_RCVPRIORITY.
-        DEBUG | 5 | 6 | 10 | 11 | PASSSEC | 40 | 41 | 43 | 45 | RCVMARK | PASSPIDFD
-        | RCVPRIORITY | PASSRIGHTS => keep(on),
+        DEBUG | DONTROUTE | BROADCAST | 10 | 11 | PASSSEC | 40 | 41 | 43 | 45 | RCVMARK
+        | PASSPIDFD | RCVPRIORITY | PASSRIGHTS => keep(on),
         REUSEPORT if x != 0 && !k.inet() => Err(EOPNOTSUPP),
         REUSEADDR | KEEPALIVE | REUSEPORT | PASSCRED => pass(on),
         SNDBUF | RCVBUF | SNDBUFFORCE | RCVBUFFORCE => {

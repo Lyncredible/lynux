@@ -352,7 +352,8 @@ fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bo
         })
 }
 
-/// Deliver a datagram for `group`:`port` that arrived on (or was looped
+/// Deliver a datagram for `group` (or a broadcast address, which needs no
+/// membership) and `port` that arrived on (or was looped
 /// back from) interface `ifindex`. Returns the number of sockets it went to.
 pub fn deliver(
     ns: u64,
@@ -369,7 +370,8 @@ pub fn deliver(
         IpAddress::Ipv4(a) => a,
         _ => Ipv4Addr::UNSPECIFIED,
     };
-    if !joined(&socks, group, ifindex, src) {
+    let member = group.is_multicast();
+    if member && !joined(&socks, group, ifindex, src) {
         return 0;
     }
     let mut n = 0;
@@ -378,7 +380,9 @@ pub fn deliver(
         let ok = st.port == port
             && st.bound.is_none_or(|b| b == IpAddress::Ipv4(group))
             && st.remote.is_none_or(|r| r == from)
-            && (st.groups.iter().find(|g| g.is(group, ifindex))).map_or(st.all, |g| g.wants(src));
+            && (!member
+                || (st.groups.iter().find(|g| g.is(group, ifindex)))
+                    .map_or(st.all, |g| g.wants(src)));
         if !ok || st.qbytes + data.len() > QUEUE_BYTES {
             continue;
         }
@@ -401,7 +405,7 @@ pub fn deliver(
 
 /// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
 /// for a multicast group: deliver it and return true (the stack never
-/// sees it). `ifindex`: the interface it arrived on.
+/// sees it). A broadcast one is left to the stack if no socket took it. `ifindex`: the interface it arrived on.
 pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> bool {
     const ETH: usize = 14;
     if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
@@ -414,7 +418,9 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> 
         return false;
     }
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-    if !dst.is_multicast() {
+    // Broadcast, by the frame's destination.
+    let all = f[..6] == [0xff; 6];
+    if !dst.is_multicast() && !all {
         return false;
     }
     // Fragments: left to the stack's reassembly (and then dropped).
@@ -429,7 +435,7 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> 
     }
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
-    deliver(
+    let n = deliver(
         ns,
         IpEndpoint::new(IpAddress::Ipv4(src), sport),
         dst,
@@ -439,7 +445,7 @@ pub fn intercept(ns: u64, f: &[u8], ifindex: u32, sent: super::rxmeta::Sent) -> 
         (ip[8], ip[1]),
         sent,
     );
-    true
+    n > 0 || !all
 }
 
 /// struct ip_mreqn from IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP /

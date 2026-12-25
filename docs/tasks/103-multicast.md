@@ -37,7 +37,7 @@ memberships and a queue of received multicast datagrams.
 - [x] IPv4 source filters: IP_{ADD,DROP}_SOURCE_MEMBERSHIP,
   IP_{BLOCK,UNBLOCK}_SOURCE, IP_MSFILTER and the MCAST_ forms (test
   `mcsrc` matches Linux), listed in /proc/net/mcfilter.
-- [ ] IPv6 source filters.
+- [ ] IPv6 source filters, and the IPv4 ones on AF_INET6 sockets.
 - [ ] Fragmented IPv4 multicast (over 1472 bytes on eth0) is dropped.
 - [x] IPv6 multicast options as Linux's ipv6_setsockopt: IPV6_MULTICAST_
   HOPS (default 1; -1..255), LOOP (0 or 1), IF (an existing ifindex, else

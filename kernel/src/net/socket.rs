@@ -21,6 +21,7 @@ pub const SOCK_DGRAM: u32 = 2;
 pub const MSG_PEEK: u32 = 2;
 pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
+const MSG_DONTROUTE: u32 = 4;
 pub const MSG_WAITALL: u32 = 0x100;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const POLLRDHUP: u16 = 0x2000;
@@ -791,6 +792,8 @@ struct St {
     bound: Option<IpAddress>,
     v6only: bool,
     remote: Option<IpEndpoint>,
+    /// A connected UDP socket's address, if not bound to one.
+    local: Option<IpAddress>,
     /// TCP listen: sockets live in the stack's `listen_q` under our inode.
     listening: bool,
     connecting: bool,
@@ -867,7 +870,7 @@ impl InetSocket {
             return Err(EINVAL);
         }
         if !old && u16::from_le_bytes([val[8], val[9]]) != AF_INET {
-            return Err(EADDRNOTAVAIL);
+            return Err(EINVAL);
         }
         let (g, a, i) = match old {
             true => (ip(0), ip(4), 0),
@@ -1224,6 +1227,10 @@ impl InetSocket {
             port: st.port,
         };
         u.bind(ep).map_err(|_| EADDRINUSE)?;
+        // Alike sockets: an IPv4 one first, then the newest.
+        static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        u.set_rank((!self.v6 as u64) << 63 | seq);
         let h = s.sockets.add(u);
         s.errors.insert(h, Arc::downgrade(&self.errors));
         st.handle = Some(h);
@@ -1286,12 +1293,60 @@ impl InetSocket {
         if let Some(IpAddress::Ipv4(a)) = ctl.src {
             src = a;
         }
-        let tos = ctl.tos;
         // An IP_TTL control message counts for multicast too.
         let (ttl, mc_loop) = {
             let m = self.mc.st.lock();
             (if ctl.mc_ttl { ctl.ttl } else { m.ttl }, m.mc_loop)
         };
+        self.send_many(
+            buf,
+            (group, port),
+            (dev, src),
+            (ttl, mc_loop),
+            nonblock,
+            ctl,
+        )
+    }
+
+    /// Whether there is a route to `ip`, under SO_DONTROUTE a direct one.
+    fn reachable(&self, ip: IpAddress) -> bool {
+        self.ns.routable(ip)
+            && (!self.timeouts.opts.on(super::sockopt::DONTROUTE) || self.ns.on_link(ip))
+    }
+
+    /// Whether `ip` names many hosts.
+    fn is_group(&self, ip: IpAddress) -> bool {
+        ip.is_multicast() || self.ns.is_broadcast(ip)
+    }
+
+    /// The interface to send to broadcast address `ip` on; EACCES without
+    /// SO_BROADCAST. None: not a broadcast address.
+    fn broadcast(&self, ip: IpAddress, oif: u32) -> KResult<Option<u32>> {
+        let IpAddress::Ipv4(a) = ip else {
+            return Ok(None);
+        };
+        let dev = match a.is_broadcast() && oif != 0 {
+            true => Some(oif),
+            false => self.ns.broadcast_dev(a),
+        };
+        if dev.is_some() && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
+            return Err(EACCES);
+        }
+        Ok(dev)
+    }
+
+    /// Send to a multicast group or broadcast address: on the wire, and if
+    /// `looped` to this host's sockets.
+    fn send_many(
+        &self,
+        buf: &[u8],
+        (group, port): (Ipv4Addr, u16),
+        (dev, src): (u32, Ipv4Addr),
+        (ttl, looped): (u8, bool),
+        nonblock: bool,
+        ctl: &SendCtl,
+    ) -> KResult<usize> {
+        let tos = ctl.tos;
         let ns_id = self.ns.id;
         wait(self.timeouts.send.deadline(), || {
             let mut st = self.st.lock();
@@ -1319,7 +1374,7 @@ impl InetSocket {
                         Err(_) => return Some(Err(ENETUNREACH)),
                     }
                 }
-                if dev == 1 || mc_loop {
+                if dev == 1 || looped {
                     // The looped copy carries IP_MULTICAST_TTL and the TOS.
                     super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, tos), ctl.sent);
                 }
@@ -1378,6 +1433,38 @@ impl InetSocket {
             }
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
+        if let Some(dev) = self.broadcast(dest.addr, ctl.oif)?
+            && let IpAddress::Ipv4(a) = dest.addr
+        {
+            if let Some(e) = self.errors.take() {
+                return Err(e);
+            }
+            if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(EPIPE);
+            }
+            let bound = self.st.lock().bound;
+            if let Some(e) = family_mismatch(bound, dest.addr) {
+                return Err(e);
+            }
+            let src = match ctl.src.or(bound.filter(|b| !self.is_group(*b))) {
+                Some(IpAddress::Ipv4(s)) => s,
+                _ => self.ns.link_v4(dev).ok_or(ENETUNREACH)?,
+            };
+            let to = (a, dest.port);
+            return self.send_many(buf, to, (dev, src), (ctl.ttl, true), nonblock, &ctl);
+        }
+        if flags & MSG_DONTROUTE != 0 && !self.ns.on_link(dest.addr) {
+            return Err(ENETUNREACH);
+        }
+        let bound = self.st.lock().bound;
+        if ctl.src.is_none()
+            && let IpAddress::Ipv4(to) = dest.addr
+            && bound.is_some_and(|b| self.is_group(b))
+        {
+            // Bound to a group or broadcast address: not a source.
+            let src = (self.ns).with(|s| s.iface.get_source_address_ipv4(&to));
+            ctl.src = src.map(IpAddress::Ipv4);
+        }
         let mut via_lo = false;
         if ctl.oif != 0 {
             match self.oif_route(dest.addr, &mut ctl)? {
@@ -1397,7 +1484,7 @@ impl InetSocket {
                 self.lo.take(&self.ns, a)?;
             }
         }
-        if !self.ns.routable(dest.addr) {
+        if !self.reachable(dest.addr) {
             return Err(ENETUNREACH);
         }
         if let Some(e) = family_mismatch(self.st.lock().bound, dest.addr) {
@@ -2227,7 +2314,6 @@ impl InetSocket {
                 return Some(Err(e));
             }
             let mut st = self.st.lock();
-            let remote = st.remote;
             self.ns.with(|s| {
                 let h = match self.udp_handle(s, &mut st) {
                     Ok(h) => h,
@@ -2274,16 +2360,6 @@ impl InetSocket {
                 let off = self.timeouts.opts.peek_off().filter(|_| peek && report);
                 let (mut skip, mut nth) = (off.unwrap_or(0), 0);
                 loop {
-                    // Connected: datagrams from other peers are dropped (for peeks too).
-                    if let Ok((_, m)) = u.peek_nth(nth) {
-                        if remote.is_some_and(|r| r != m.endpoint) {
-                            match nth {
-                                0 => discard(u),
-                                _ => nth += 1,
-                            }
-                            continue;
-                        }
-                    }
                     let r = if peek {
                         u.peek_nth(nth)
                             .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
@@ -2492,7 +2568,8 @@ impl SocketOps for InetSocket {
         if self.stream {
             crate::landlock::check_port(port, crate::landlock::NET_BIND_TCP)?;
         }
-        let local = self.ns.is_local(ip) || (!self.stream && ip.is_multicast());
+        let local =
+            self.ns.is_local(ip) || (!self.stream && ip.is_multicast()) || self.ns.is_broadcast(ip);
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
@@ -2523,7 +2600,8 @@ impl SocketOps for InetSocket {
                         IpAddress::Ipv4(g) if g.is_multicast() && !self.v6 => {
                             self.mc_out(g, self.st.lock().bound)?;
                         }
-                        _ if !self.ns.routable(ep.addr) => return Err(ENETUNREACH),
+                        _ if self.broadcast(ep.addr, 0)?.is_some() => {}
+                        _ if !self.reachable(ep.addr) => return Err(ENETUNREACH),
                         _ => {}
                     }
                     if let Some(e) = family_mismatch(self.st.lock().bound, ep.addr) {
@@ -2533,11 +2611,31 @@ impl SocketOps for InetSocket {
                     Some(ep)
                 }
             };
+            let named = self.st.lock().bound;
+            let bound = named.filter(|b| !self.is_group(*b));
+            let many = match remote.map(|r| r.addr) {
+                Some(IpAddress::Ipv4(g)) if g.is_multicast() && !self.v6 => {
+                    Some(self.mc_out(g, named)?.1)
+                }
+                Some(ip) => (self.broadcast(ip, 0)?).and_then(|dev| self.ns.link_v4(dev)),
+                None => None,
+            };
             let mut st = self.st.lock();
-            if remote.is_some() {
+            st.local = self.ns.with(|s| -> KResult<_> {
+                if remote.is_none() && st.handle.is_none() {
+                    return Ok(None);
+                }
                 // connect autobinds a local port, as Linux.
-                self.ns.with(|s| self.udp_handle(s, &mut st))?;
-            }
+                let h = self.udp_handle(s, &mut st)?;
+                // It receives at the address it would send from.
+                let local = remote.and_then(|r| {
+                    (bound.or(many.map(IpAddress::Ipv4)))
+                        .or_else(|| s.iface.get_source_address(&r.addr))
+                });
+                let u = s.sockets.get_mut::<udp::Socket>(h);
+                u.set_peer(remote.map(|r| (r, st.bound.or(local))));
+                Ok(local)
+            })?;
             st.remote = remote;
             self.mc_sync(&st);
             return Ok(());
@@ -2564,7 +2662,7 @@ impl SocketOps for InetSocket {
                     port: st.port,
                 },
             );
-            if !self.ns.routable(remote.addr) {
+            if !self.reachable(remote.addr) || self.is_group(remote.addr) {
                 return Err(ENETUNREACH);
             }
             if family_mismatch(st.bound, remote.addr) == Some(EAFNOSUPPORT) {
@@ -2839,16 +2937,7 @@ impl SocketOps for InetSocket {
                     .map(|e| e.addr)
                     .unwrap_or(unspec)
             }),
-            (_, Some(r)) if !self.stream && st.bound.is_none() => {
-                if matches!(r.addr, IpAddress::Ipv4(a) if a.is_loopback())
-                    || matches!(r.addr, IpAddress::Ipv6(a) if a.is_loopback())
-                    || r.addr.is_unspecified()
-                {
-                    loopback(r.addr)
-                } else {
-                    IpAddress::Ipv4(super::LOCAL_IP)
-                }
-            }
+            (_, Some(_)) if !self.stream && st.bound.is_none() => st.local.unwrap_or(unspec),
             _ => unspec,
         };
         Ok(self.sa(ip, st.port))

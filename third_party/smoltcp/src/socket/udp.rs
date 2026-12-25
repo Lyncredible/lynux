@@ -116,6 +116,10 @@ impl core::error::Error for RecvError {}
 #[derive(Debug)]
 pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
+    /// Lynux: the peer and local address of a connected socket.
+    peer: Option<(IpEndpoint, Option<IpAddress>)>,
+    /// Lynux: which of equally good sockets gets a datagram: the highest.
+    rank: u64,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -131,6 +135,8 @@ impl<'a> Socket<'a> {
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {
             endpoint: IpListenEndpoint::default(),
+            peer: None,
+            rank: 0,
             rx_buffer,
             tx_buffer,
             hop_limit: None,
@@ -174,6 +180,16 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "async")]
     pub fn register_send_waker(&mut self, waker: &Waker) {
         self.tx_waker.register(waker)
+    }
+
+    /// Take datagrams only from `peer`, sent to the local address given.
+    pub fn set_peer(&mut self, peer: Option<(IpEndpoint, Option<IpAddress>)>) {
+        self.peer = peer;
+    }
+
+    /// Rank this socket among those that match a datagram equally well.
+    pub fn set_rank(&mut self, rank: u64) {
+        self.rank = rank;
     }
 
     /// Return the bound endpoint.
@@ -480,13 +496,29 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
-    pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
+    /// How well this socket matches a datagram: by local address, then
+    /// peer, then rank (Linux compute_score). None: not at all.
+    pub(crate) fn score(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> Option<(bool, bool, u64)> {
+        if !self.accepts(ip_repr, repr) {
+            return None;
+        }
+        let local = self.peer.and_then(|p| p.1).or(self.endpoint.addr);
+        Some((local.is_some(), self.peer.is_some(), self.rank))
+    }
+
+    pub(crate) fn accepts(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
+        if let Some((from, to)) = self.peer
+            && (from.addr != ip_repr.src_addr()
+                || from.port != repr.src_port
+                || to.is_some_and(|a| a != ip_repr.dst_addr()))
+        {
+            return false;
+        }
         if self.endpoint.port != repr.dst_port {
             return false;
         }
         if self.endpoint.addr.is_some()
             && self.endpoint.addr != Some(ip_repr.dst_addr())
-            && !cx.is_broadcast(&ip_repr.dst_addr())
             && !ip_repr.dst_addr().is_multicast()
         {
             return false;
@@ -503,7 +535,7 @@ impl<'a> Socket<'a> {
         repr: &UdpRepr,
         payload: &[u8],
     ) {
-        debug_assert!(self.accepts(cx, ip_repr, repr));
+        debug_assert!(self.accepts(ip_repr, repr));
 
         let size = payload.len();
 

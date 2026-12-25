@@ -282,7 +282,7 @@ impl RawSocket {
     /// The source address for packets to `dest`: the bound address, else
     /// the route's.
     fn source(&self, bound: Option<IpAddress>, dest: IpAddress) -> KResult<IpAddress> {
-        if let Some(a) = bound {
+        if let Some(a) = bound.filter(|&b| !self.ns.is_broadcast(b)) {
             return Ok(a);
         }
         let links = self.ns.links.lock().clone();
@@ -419,7 +419,7 @@ impl SocketOps for RawSocket {
     }
     fn bind(&self, addr: SockAddr) -> KResult<()> {
         let ip = self.ip_of(&addr)?;
-        if !ip.is_unspecified() && !self.ns.is_local(ip) {
+        if !ip.is_unspecified() && !self.ns.is_local(ip) && !self.ns.is_broadcast(ip) {
             return Err(EADDRNOTAVAIL);
         }
         self.lo.take(&self.ns, ip)?;
@@ -473,8 +473,14 @@ impl SocketOps for RawSocket {
         } else {
             dest
         };
-        if !self.ns.routable(dest) {
+        use super::sockopt::{BROADCAST, DONTROUTE};
+        let on = |o| self.timeouts.opts.on(o);
+        let direct = f & 4 != 0 || on(DONTROUTE); // MSG_DONTROUTE
+        if !self.ns.routable(dest) || direct && !self.ns.on_link(dest) {
             return Err(ENETUNREACH);
+        }
+        if self.ns.is_broadcast(dest) && !on(BROADCAST) {
+            return Err(EACCES);
         }
         let (pkt, h) = {
             let mut st = self.st.lock();

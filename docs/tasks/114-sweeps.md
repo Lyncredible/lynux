@@ -32,13 +32,19 @@ type x command):
 - [x] A UDP socket's own shutdown; unix sockets closed with data unread give
   ECONNRESET once. Test: `sockshut` (matches Linux).
 - [ ] Still without their effect: SO_BINDTODEVICE (but for binding and
-  loopback, `sockbuf`), buffer sizes (but packet sockets'), SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE,
+  loopback, `sockbuf`), buffer sizes (but packet sockets'), SO_TXTIME, SO_MAX_PACING_RATE,
   SO_TIMESTAMPING's transmit times, SO_RCVMARK and SO_RCVPRIORITY on raw and
   packet sockets, SO_PEEK_OFF over multicast; SO_MEMINFO counts no memory
   in use.
 - [x] SO_PEEK_OFF, SO_RCVMARK, SO_RCVPRIORITY, SO_TIMESTAMPING's receive
   times, IP_TOS's priority; TCP data after SHUT_RD. Test: `sockfx` (matches
   Linux).
+- [x] SO_BROADCAST and SO_DONTROUTE; broadcasts reach every matching IPv4 socket
+  of this host (test `bcast`). A datagram goes to the best matching socket
+  on its port, not the first (test `udpwho`). Both match Linux.
+- [ ] SO_REUSEPORT: the newest socket gets everything (Linux: by hash).
+  Dual-stack sockets don't hear IPv4 multicast, nor broadcasts an IPv4
+  socket took.
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
 - [x] TCP_INFO, from counts smoltcp keeps (`net/tcpinfo.rs`). Test: `tcpinfo`
   (matches Linux).

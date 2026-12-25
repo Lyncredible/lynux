@@ -27,6 +27,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
   `peek_slice_at` (SO_PEEK_OFF); `fin_received`.
+- `src/socket/udp.rs`, `src/iface/interface/udp.rs`: `set_peer` and
+  `set_rank`; a datagram goes to the socket that matches best, and one to a
+  broadcast address not to sockets bound to another.
 
 Check against the release:
 

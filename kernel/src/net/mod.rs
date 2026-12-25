@@ -598,6 +598,38 @@ impl NetNs {
             })
     }
 
+    /// The interface that `ip` is a broadcast address of: an up one with
+    /// that address range, or the default route's for 255.255.255.255.
+    pub fn broadcast_dev(&self, ip: Ipv4Addr) -> Option<u32> {
+        if ip.is_broadcast() {
+            return self.mc_dev(ip, Ipv4Addr::UNSPECIFIED, 0);
+        }
+        let links = self.links.lock();
+        let has = |l: &&Link| {
+            l.addrs.iter().any(|c| match c {
+                IpCidr::Ipv4(c) if c.prefix_len() < 31 => {
+                    let host = u32::MAX.checked_shr(c.prefix_len() as u32).unwrap_or(0);
+                    ip.to_bits() == c.address().to_bits() | host
+                }
+                _ => false,
+            })
+        };
+        links.iter().find(|l| l.up && has(l)).map(|l| l.index)
+    }
+
+    /// Whether a socket may bind to `ip` as a broadcast address.
+    pub fn is_broadcast(&self, ip: IpAddress) -> bool {
+        matches!(ip, IpAddress::Ipv4(a) if a.is_broadcast() || self.broadcast_dev(a).is_some())
+    }
+
+    /// Whether `ip` is this host's or on an up interface's subnet: what
+    /// SO_DONTROUTE allows (IPv4).
+    pub fn on_link(&self, ip: IpAddress) -> bool {
+        matches!(ip, IpAddress::Ipv6(_))
+            || (self.links.lock().iter())
+                .any(|l| l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
+    }
+
     /// Run `f` on the stack, then push any resulting packets out.
     pub fn with<R>(&self, f: impl FnOnce(&mut Stack) -> R) -> R {
         let (r, changed) = {
