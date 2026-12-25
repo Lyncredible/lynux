@@ -71,25 +71,49 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
 struct State {
     /// IP_RECVERR and IPV6_RECVERR.
     on: [bool; 2],
-    /// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER are IP_PMTUDISC_DONT.
-    dont: [bool; 2],
+    /// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER.
+    discover: [i32; 2],
+    v6: bool,
+    v6only: bool,
     remote: Option<IpEndpoint>,
     queue: VecDeque<Entry>,
 }
 
 /// A UDP socket's errors.
-#[derive(Default)]
 pub struct Errors {
     /// sk_err
     pending: AtomicI32,
     st: SpinLock<State>,
 }
 
+const PMTUDISC_DONT: i32 = 0;
+const PMTUDISC_WANT: i32 = 1;
+const PMTUDISC_INTERFACE: i32 = 4;
+
 impl Errors {
+    /// For a new socket, an AF_INET6 one if `v6`.
+    pub fn new(v6: bool) -> Errors {
+        Errors {
+            pending: AtomicI32::new(0),
+            st: SpinLock::new(State {
+                on: [false; 2],
+                discover: [PMTUDISC_WANT; 2],
+                v6,
+                v6only: false,
+                remote: None,
+                queue: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Make `e` pending.
+    pub fn put(&self, e: Errno) {
+        self.pending.store(e.0, Ordering::Relaxed);
+    }
+
     /// The pending error, reported once (Linux sock_error).
     pub fn take(&self) -> Option<Errno> {
         // Mostly there is none: don't write.
@@ -99,13 +123,13 @@ impl Errors {
         Some(Errno(self.pending.swap(0, Ordering::Relaxed))).filter(|e| e.0 != 0)
     }
 
+    pub fn take_if(&self, report: bool) -> Option<Errno> {
+        if report { self.take() } else { None }
+    }
+
     /// Poll's POLLERR.
     pub fn any(&self) -> bool {
         self.pending.load(Ordering::Relaxed) != 0 || !self.st.lock().queue.is_empty()
-    }
-
-    pub fn connected(&self) -> bool {
-        self.st.lock().remote.is_some()
     }
 
     pub fn set_remote(&self, r: Option<IpEndpoint>) {
@@ -119,11 +143,15 @@ impl Errors {
             (0, IP_RECVERR) => st.on[0] = v != 0,
             (41, IPV6_RECVERR) => st.on[1] = v != 0,
             (0, 10) => {
-                st.dont[0] = v == 0;
+                st.discover[0] = v;
                 return;
             }
             (41, 23) => {
-                st.dont[1] = v == 0;
+                st.discover[1] = v;
+                return;
+            }
+            (41, 26) => {
+                st.v6only = v != 0;
                 return;
             }
             _ => return,
@@ -133,13 +161,15 @@ impl Errors {
         }
     }
 
-    /// The oldest error queued. The pending one goes with it unless the
-    /// next is from ICMP too (Linux sock_dequeue_err_skb).
+    /// The oldest error queued. If the next is from ICMP too, it becomes
+    /// the pending one; else that goes (Linux sock_dequeue_err_skb).
     pub fn dequeue(&self) -> Option<Entry> {
         let mut st = self.st.lock();
         let e = st.queue.pop_front()?;
-        if e.icmp() && !st.queue.front().is_some_and(Entry::icmp) {
-            self.pending.store(0, Ordering::Relaxed);
+        match st.queue.front() {
+            Some(n) if n.icmp() => self.put(n.errno),
+            _ if e.icmp() => self.pending.store(0, Ordering::Relaxed),
+            _ => {}
         }
         Some(e)
     }
@@ -170,9 +200,15 @@ impl Errors {
         });
     }
 
-    /// Whether an answer from `to` would be for this socket.
-    pub fn peer(&self, to: IpEndpoint) -> bool {
-        self.st.lock().remote.is_none_or(|r| r == to)
+    /// How well this socket, bound to an address of its own if `bound`,
+    /// fits an answer from `to` (Linux compute_score); None: not at all.
+    pub fn score(&self, to: IpEndpoint, bound: bool) -> Option<u32> {
+        let st = self.st.lock();
+        let v6 = matches!(to.addr, IpAddress::Ipv6(_));
+        if st.remote.is_some_and(|r| r != to) || v6 && !st.v6 || !v6 && st.v6only {
+            return None;
+        }
+        Some(4 * st.remote.is_some() as u32 + 2 * bound as u32 + (st.v6 == v6) as u32)
     }
 
     /// The error `e` about a datagram it sent.
@@ -181,10 +217,16 @@ impl Errors {
         let v6 = matches!(e.to.addr, IpAddress::Ipv6(_));
         let mut hard = e.hard;
         if e.errno == EMSGSIZE {
-            if st.dont[v6 as usize] && !v6 {
+            let d = st.discover[v6 as usize];
+            // IPv6: INTERFACE and OMIT ignore it (ip6_sk_accept_pmtu).
+            if if v6 {
+                d >= PMTUDISC_INTERFACE
+            } else {
+                d == PMTUDISC_DONT
+            } {
                 return;
             }
-            hard = !st.dont[v6 as usize];
+            hard = d != PMTUDISC_DONT;
         }
         if st.on[v6 as usize] {
             if st.queue.len() < MAX {

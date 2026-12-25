@@ -189,6 +189,8 @@ pub trait SocketOps: Send + Sync {
     /// A setsockopt succeeded (listeners refresh what new connections
     /// copy).
     fn options_changed(&self) {}
+    /// Make `e` the pending error.
+    fn set_error(&self, _e: Errno) {}
     /// When the data of the last receive arrived (CLOCK_REALTIME ns), for
     /// sockets that do not put it in their Ancillary.
     fn rx_stamp(&self) -> Option<u64> {
@@ -968,7 +970,7 @@ impl InetSocket {
             ns: ns.clone(),
             uid,
             filter,
-            errors: Default::default(),
+            errors: Arc::new(super::icmperr::Errors::new(v6)),
             lo: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
@@ -1296,6 +1298,9 @@ impl InetSocket {
             && g.is_multicast()
             && !self.v6
         {
+            if let Some(e) = self.errors.take() {
+                return Err(e);
+            }
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
         let mut via_lo = false;
@@ -1304,6 +1309,9 @@ impl InetSocket {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
                 OifRoute::Lost => {
+                    if let Some(e) = self.errors.take() {
+                        return Err(e);
+                    }
                     // Gone, but the send still autobinds the socket.
                     let mut st = self.st.lock();
                     self.ns.with(|s| self.udp_handle(s, &mut st))?;
@@ -2040,15 +2048,17 @@ impl InetSocket {
     }
 
     /// Receive a UDP datagram, with what was learned about it.
+    /// `report`: a pending error first.
     fn udp_recv(
         &self,
         buf: &mut [u8],
         flags: u32,
         nonblock: bool,
+        report: bool,
     ) -> KResult<(usize, SockAddr, u32, RxMeta)> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
         wait(self.timeouts.recv.deadline(), || {
-            if let Some(e) = self.errors.take() {
+            if let Some(e) = self.errors.take_if(report) {
                 return Some(Err(e));
             }
             let mut st = self.st.lock();
@@ -2187,6 +2197,11 @@ impl SocketOps for InetSocket {
     fn is_tcp(&self) -> bool {
         self.stream
     }
+    fn set_error(&self, e: Errno) {
+        if !self.stream {
+            self.errors.put(e);
+        }
+    }
     /// tcp_inq_hint: a FIN counts as one byte once the data is read.
     fn inq(&self) -> Option<usize> {
         if !self.stream {
@@ -2214,7 +2229,9 @@ impl SocketOps for InetSocket {
         if !self.stream {
             return match (cmd, h) {
                 (SIOCINQ | SIOCOUTQ, None) => Ok(0),
-                (SIOCINQ, _) => Ok(next_len(self)),
+                (SIOCINQ, _) => Ok(self
+                    .udp_recv(&mut [], MSG_PEEK | MSG_TRUNC, true, false)
+                    .map_or(0, |r| r.0)),
                 (SIOCOUTQ, Some(h)) => Ok(self
                     .ns
                     .with(|s| s.sockets.get::<udp::Socket>(h).send_queue())),
@@ -2260,7 +2277,7 @@ impl SocketOps for InetSocket {
         if flags & super::icmperr::MSG_ERRQUEUE != 0 {
             return self.recv_error(buf);
         }
-        let (n, a, f, m) = self.udp_recv(buf, flags, nonblock)?;
+        let (n, a, f, m) = self.udp_recv(buf, flags, nonblock, true)?;
         let mut anc = Ancillary::default();
         self.pktinfo(&mut anc, &m);
         Ok((n, a, f, anc))
@@ -2580,7 +2597,7 @@ impl SocketOps for InetSocket {
         if flags & super::icmperr::MSG_ERRQUEUE != 0 {
             return self.recv_error(buf).map(|(n, a, f, _)| (n, a, f));
         }
-        self.udp_recv(buf, flags, nonblock)
+        self.udp_recv(buf, flags, nonblock, true)
             .map(|(n, a, f, _)| (n, a, f))
     }
 
@@ -2666,7 +2683,10 @@ impl SocketOps for InetSocket {
                     st.reuse &= !bit;
                 }
             }
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
+            (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => {
+                st.v6only = iv != 0;
+                self.errors.option(level, name, iv);
+            }
             (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
                 drop(st);
                 return self.mc_setsockopt(name, val);

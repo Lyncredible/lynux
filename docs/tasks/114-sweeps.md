@@ -46,3 +46,8 @@ type x command):
   queries (see the diff).
 
 Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
+- [x] ICMP errors reach UDP sockets: the pending error, and
+  IP_RECVERR/IPV6_RECVERR's error queue (`udperr`).
+- [ ] UDP errors: a local EMSGSIZE always reports 65535/65536, not the
+  route's MTU; IPv6 extension headers in the quoted packet aren't skipped;
+  raw and ping sockets get no errors.

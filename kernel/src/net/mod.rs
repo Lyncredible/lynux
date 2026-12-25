@@ -891,8 +891,8 @@ impl Stack {
         self.errors.retain(|_, w| w.strong_count() > 0);
         let mut any = false;
         for e in got.iter().filter_map(icmperr::parse) {
-            // The socket a datagram back would go to: a connected one first.
-            let mut to: Option<alloc::sync::Arc<icmperr::Errors>> = None;
+            // The socket a datagram back would go to.
+            let mut to: Option<(u32, alloc::sync::Arc<icmperr::Errors>)> = None;
             for (&h, w) in &self.errors {
                 let at = self
                     .sockets
@@ -901,13 +901,14 @@ impl Stack {
                 if at.port != e.from.port || at.addr.is_some_and(|a| a != e.from.addr) {
                     continue;
                 }
-                if let Some(s) = w.upgrade().filter(|s| s.peer(e.to))
-                    && (to.is_none() || s.connected())
+                if let Some(s) = w.upgrade()
+                    && let Some(n) = s.score(e.to, at.addr.is_some())
+                    && to.as_ref().is_none_or(|t| n > t.0)
                 {
-                    to = Some(s);
+                    to = Some((n, s));
                 }
             }
-            if let Some(s) = to {
+            if let Some((_, s)) = to {
                 s.deliver(&e);
                 any = true;
             }

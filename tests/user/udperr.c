@@ -5,6 +5,8 @@
 #include <linux/errqueue.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -84,6 +86,11 @@ static void family(int f, void *to, int len) {
     printf(", next %s", err(send(s, "x", 1, 0)));
     usleep(20000);
     printf(", SO_ERROR %d, then %d\n", soerr(s), soerr(s));
+    int q = -1;
+    sendx(s, "by FIONREAD");
+    printf(" %s", err(ioctl(s, FIONREAD, &q)));
+    printf(" %d", q);
+    printf(", SO_ERROR %d\n", soerr(s));
     sendx(s, "by peek");
     printf(", %s", err(recv(s, b, 10, MSG_DONTWAIT | MSG_PEEK)));
     printf(", then %s\n", err(recv(s, b, 10, MSG_DONTWAIT)));
@@ -116,6 +123,17 @@ static void family(int f, void *to, int len) {
     usleep(20000);
     printf("two: recv %s", err(recv(s, b, 10, MSG_DONTWAIT)));
     printf(", again %s\n", err(recv(s, b, 10, MSG_DONTWAIT)));
+    queue(s, "one", 0);
+    printf("pending %d\n", soerr(s));
+    queue(s, "two", 0);
+    printf("pending %d\n", soerr(s));
+    // Both queued: the next one's error becomes pending again.
+    sendto(s, "one", 3, 0, to, len);
+    usleep(20000);
+    printf("both queued: %d", soerr(s));
+    sendto(s, "two2", 4, 0, to, len);
+    usleep(20000);
+    printf(", %d\n", soerr(s));
     queue(s, "one", 0);
     printf("pending %d\n", soerr(s));
     queue(s, "two", 0);
@@ -186,5 +204,27 @@ int main(void) {
     printf("both: poll %x, recv %s", ev(c), err(recv(c, b, 10, MSG_DONTWAIT)));
     int n = recv(c, b, 10, MSG_DONTWAIT);
     printf(", then %d %s\n", n, err(n));
+    // Sockets closing while errors arrive for others.
+    pid_t kid = fork();
+    if (kid == 0) {
+        for (;;) {
+            int c = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in any = {.sin_family = AF_INET};
+            bind(c, (void *)&any, sizeof any);
+            close(c);
+        }
+    }
+    struct sockaddr_in gone = {.sin_family = AF_INET, .sin_port = htons(4999), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int refused = 0;
+    for (int k = 0; k < 20000; k++) {
+        int c = socket(AF_INET, SOCK_DGRAM, 0);
+        connect(c, (void *)&gone, sizeof gone);
+        send(c, "x", 1, 0);
+        refused += soerr(c) == ECONNREFUSED;
+        close(c);
+    }
+    kill(kid, SIGKILL);
+    waitpid(kid, 0, 0);
+    printf("both at once: refused %s\n", refused > 19000 ? "ok" : "too few");
     puts("TEST PASS udperr");
 }
