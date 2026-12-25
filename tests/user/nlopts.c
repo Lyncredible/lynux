@@ -71,7 +71,7 @@ static void ask(const char *w) {
     if (send(nl, &q, q.h.nlmsg_len, 0) < 0)
         printf(" send %s", name(errno));
     int last = -1, count = 0;
-    while (poll(&p, 1, 50) > 0) {
+    while (poll(&p, 1, 1) > 0) {
         int n = recv(nl, b, sizeof b, 0);
         if (n < 0) {
             printf(" recv %s", name(errno));
@@ -272,6 +272,18 @@ static void all(void) {
         HEAD(RTM_GETROUTE, NLM_F_ACK, r); ip(RTA_DST, r.rtm_family, d); put(RTA_OIF, &no, 4); ask("get by link 77");
         HEAD(RTM_GETROUTE, NLM_F_ACK, (struct rtgenmsg){r.rtm_family}); ask("get, short header");
     }
+    // Lookups with each attribute empty or short.
+    for (int f = 0; f < 2; f++)
+        for (int t = 1; t < 32; t++)
+            for (int n = 0; n < 4; n += 2) {
+                char w[40];
+                HEAD(RTM_GETROUTE, 0, (struct rtmsg){.rtm_family = f ? AF_INET6 : AF_INET, .rtm_dst_len = f ? 128 : 32, .rtm_src_len = t == RTA_SRC ? f ? 128 : 32 : 0});
+                if (t != RTA_DST)
+                    ip(RTA_DST, f ? AF_INET6 : AF_INET, f ? "::1" : "127.0.0.1");
+                put(t, "\0\0", n);
+                sprintf(w, "%s attribute %d of %d", f ? "IPv6" : "IPv4", t, n);
+                ask(w);
+            }
     li.ifi_change = 0, li.ifi_index = 1, li.ifi_flags = 1;
     HEAD(RTM_GETLINK, NLM_F_ACK, li); ask("get link, flags"); li.ifi_flags = 0;
     HEAD(RTM_GETLINK, NLM_F_ACK, li); put(IFLA_MTU, &one, 4); ask("get link, mtu");

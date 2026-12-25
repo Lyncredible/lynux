@@ -157,7 +157,9 @@ impl Fib {
     }
 
     pub fn has_table(&self, table: u32) -> bool {
-        matches!(table, MAIN | 255) || self.tables.contains(&table)
+        matches!(table, MAIN | 255)
+            || self.tables.contains(&table)
+            || self.list.iter().any(|e| e.table == table)
     }
 
     /// The route of a table that one to `dst` through `oif` (0: any) follows.
@@ -629,10 +631,12 @@ impl NetNs {
                         None => e.src.or_else(|| select(&links, e.oif, e.gw, e.scope)),
                     };
                     let gw = gateway(e);
+                    // One of host scope is there without its interface.
+                    let up = links.iter().any(|l| l.index == e.oif && l.up);
                     out.push(smoltcp::iface::Route {
                         via_router: gw.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
                         direct: gw.is_none(),
-                        discard: e.ty != UNICAST || Some(e.oif) == lo(&links),
+                        discard: e.ty != UNICAST || Some(e.oif) == lo(&links) || !up,
                         source: src.map(IpAddress::Ipv4),
                         ..route(e.dst)
                     });

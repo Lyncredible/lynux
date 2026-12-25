@@ -80,6 +80,7 @@ const NLM_F_APPEND: u16 = 0x800;
 const RTA_DST: u16 = 1;
 const RTA_SRC: u16 = 2;
 const RTA_UID: u16 = 25;
+const RTA_IP_PROTO: u16 = 27;
 pub(super) const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
@@ -590,6 +591,11 @@ pub(super) fn u32_at(b: &[u8], off: usize) -> u32 {
         .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 
+/// The first `n` bytes of an attribute, which may be longer.
+fn cut(v: &[u8], n: usize) -> KResult<&[u8]> {
+    v.get(..n).ok_or(EINVAL)
+}
+
 fn ip_of(family: u8, b: &[u8]) -> KResult<IpAddress> {
     match (family, b.len()) {
         (2, 4) => Ok(IpAddress::Ipv4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))),
@@ -736,7 +742,7 @@ fn route(
             let ip = find(&a, IFA_LOCAL)
                 .or(find(&a, IFA_ADDRESS))
                 .ok_or(EINVAL)?;
-            let (ip, on) = (ip_of(10, &ip[..16])?, u32_at(b, 4));
+            let (ip, on) = (ip_of(10, cut(ip, 16)?)?, u32_at(b, 4));
             // Any interface if there is none such.
             let any = !links.iter().any(|l| l.index == on);
             let (l, c) = (links.iter().filter(|l| any || l.index == on))
@@ -752,7 +758,7 @@ fn route(
             let label = find(&a, IFA_LABEL).filter(|_| !v6);
             let label = label.map(|n| String::from_utf8_lossy(name(n)));
             let width = if v6 { 16 } else { 4 };
-            let ip = |ty| find(&a, ty).map(|v| ip_of(fam, &v[..width])).transpose();
+            let ip = |ty| find(&a, ty).map(|v| ip_of(fam, cut(v, width)?)).transpose();
             let no_link = || match v6 {
                 false => says(ENODEV, "ipv4: Device not found"),
                 true => says(ENODEV, "ipv6: Unable to find the interface"),
@@ -911,7 +917,7 @@ fn route(
             if b[1] > 32 {
                 return Err(says(EINVAL, "Invalid prefix length"));
             }
-            let ip = |ty| match find(&a, ty).map(|v| ip_of(2, &v[..4])) {
+            let ip = |ty| match find(&a, ty).map(|v| ip_of(2, cut(v, 4)?)) {
                 Some(Ok(IpAddress::Ipv4(a))) => Ok(Some(a)),
                 Some(Err(e)) => Err(e),
                 _ => Ok(None),
@@ -1050,14 +1056,21 @@ fn dump(
 }
 
 /// The answer to lookup `b` (inet_rtm_getroute, inet6_rtm_getroute).
-fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> KResult<Vec<u8>> {
+fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
     let a = attrs(b, 12);
+    // Ports are of TCP, UDP or ICMP (rtm_getroute_parse_ip_proto).
+    let icmp = if b[0] == 10 { 58 } else { 1 };
+    if let Some(&[p, ..]) = find(&a, RTA_IP_PROTO)
+        && ![6, 17, icmp].contains(&p)
+    {
+        return Err(says(EOPNOTSUPP, "Unsupported ip proto"));
+    }
     let int = |ty| find(&a, ty).map(|v| u32_at(v, 0));
     let (flags, oif) = (u32_at(b, 8), int(RTA_OIF).unwrap_or(0));
     let table = flags & RTM_F_FIB_MATCH != 0;
     if b[0] == 10 {
         let ip = |ty| match find(&a, ty) {
-            Some(v) => ip_of(10, v.get(..16).ok_or(EINVAL)?),
+            Some(v) => ip_of(10, cut(v, 16)?),
             None => Ok(Ipv6Addr::UNSPECIFIED.into()),
         };
         let (dst, src) = (ip(RTA_DST)?, ip(RTA_SRC)?);
@@ -1070,12 +1083,15 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> KResult<Vec<u8>> {
         }));
     }
     let ip = |ty| match find(&a, ty) {
-        Some(v) => Ipv4Addr::from(<[u8; 4]>::try_from(&v[..4]).unwrap()),
-        None => Ipv4Addr::UNSPECIFIED,
+        Some(v) => match ip_of(2, cut(v, 4)?)? {
+            IpAddress::Ipv4(a) => Ok(a),
+            _ => Err(EINVAL),
+        },
+        None => Ok(Ipv4Addr::UNSPECIFIED),
     };
-    let (dst, src) = (ip(RTA_DST), ip(RTA_SRC));
+    let (dst, src) = (ip(RTA_DST)?, ip(RTA_SRC)?);
     if oif != 0 && !links.iter().any(|l| l.index == oif) {
-        return Err(ENODEV);
+        return Err(ENODEV.into());
     }
     let from = (!src.is_unspecified()).then_some(IpAddress::Ipv4(src));
     let own = |ip| {
@@ -1084,14 +1100,14 @@ fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> KResult<Vec<u8>> {
             .any(|l| l.addrs.iter().any(|c| c.address() == ip))
     };
     if from.is_some_and(|s| !own(s)) {
-        return Err(ENETUNREACH);
+        return Err(ENETUNREACH.into());
     }
     // Where no table is asked: to nowhere is to this host, and an interface
     // named is enough for these.
     let none = dst.is_unspecified() || oif != 0 && (dst.is_multicast() || dst.is_broadcast());
     if table {
         if none {
-            return Err(EHOSTUNREACH);
+            return Err(EHOSTUNREACH.into());
         }
         // An interface named passes for a route.
         let missing = if oif != 0 { EHOSTUNREACH } else { ENETUNREACH };
@@ -1500,7 +1516,7 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
     if find(&a, RTA_MULTIPATH).is_some() {
         return Err(EOPNOTSUPP.into());
     }
-    let ip = |ty| match find(&a, ty).map(|v| ip_of(10, &v[..16])) {
+    let ip = |ty| match find(&a, ty).map(|v| ip_of(10, cut(v, 16)?)) {
         Some(Ok(IpAddress::Ipv6(a))) => Ok(Some(a)),
         Some(Err(e)) => Err(e),
         _ => Ok(None),

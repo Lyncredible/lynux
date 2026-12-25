@@ -65,6 +65,13 @@ enum Kind {
     Bytes(usize),
     /// A string of at most so many.
     Text(usize),
+    /// Attributes, or nothing.
+    Nest,
+    /// As Uint, but no longer either: those of late.
+    Exact(usize),
+    /// The same without saying so.
+    Plain(usize),
+    Never,
     Any,
 }
 use Kind::*;
@@ -74,6 +81,9 @@ impl Kind {
         match self {
             Uint(n) | Bytes(n) => v.len() >= n,
             Text(n) => !v.is_empty() && v.len() - usize::from(v.ends_with(&[0])) <= n,
+            Nest => v.is_empty() || v.len() >= 4,
+            Exact(n) | Plain(n) => v.len() == n,
+            Never => false,
             Any => true,
         }
     }
@@ -82,7 +92,7 @@ impl Kind {
     fn tell(self) -> Vec<u8> {
         let mut v = Vec::new();
         let ty = match self {
-            Uint(n) => {
+            Uint(n) | Exact(n) => {
                 attr(&mut v, 4, &0u64.to_le_bytes()); // MIN_VALUE_U
                 attr(&mut v, 5, &(u64::MAX >> (64 - 8 * n)).to_le_bytes()); // MAX_VALUE_U
                 n.ilog2() + 2 // NL_ATTR_TYPE_U8 and on
@@ -91,6 +101,7 @@ impl Kind {
                 attr(&mut v, 7, &(n as u32).to_le_bytes()); // MAX_LENGTH
                 11 // NL_ATTR_TYPE_STRING
             }
+            Nest => 13,
             _ => return v,
         };
         attr(&mut v, 1, &ty.to_le_bytes());
@@ -110,12 +121,20 @@ fn policy(ty: u16, v6: bool, a: u16) -> Kind {
         (20, false, 1 | 2 | 4 | 8 | 9) => Uint(4), // and IFA_BROADCAST
         (20, _, 6) => Bytes(16),                   // IFA_CACHEINFO
         (20, _, 11) => Uint(1),                    // IFA_PROTO
-        (24, false, 1 | 5 | 7) => Uint(4),         // RTA_DST, GATEWAY, PREFSRC
+        (24, false, 1 | 2 | 5 | 7) => Uint(4),     // RTA_DST, SRC, GATEWAY, PREFSRC
         (24, true, 5 | 7) => Bytes(16),
-        (24, true, 20) => Uint(1),      // RTA_PREF
-        (24, true, 23) => Uint(4),      // RTA_EXPIRES
-        (24, _, 4 | 6 | 15) => Uint(4), // RTA_OIF, PRIORITY, TABLE
-        (24, _, 9) => Bytes(8),         // RTA_MULTIPATH
+        (24, true, 20) => Uint(1), // RTA_PREF
+        (24, true, 23) => Uint(4), // RTA_EXPIRES
+        // RTA_IIF, OIF, PRIORITY, TABLE, MARK and UID
+        (24, _, 3 | 4 | 6 | 15 | 16 | 25) => Uint(4),
+        (24, _, 21 | 28 | 29) => Uint(2), // RTA_ENCAP_TYPE, SPORT, DPORT
+        (24, _, 27) => Uint(1),           // RTA_IP_PROTO
+        (24, _, 9) => Bytes(8),           // RTA_MULTIPATH
+        (24, _, 8 | 22) => Nest,          // RTA_METRICS, ENCAP
+        (24, false, 11) => Uint(4),       // RTA_FLOW
+        (24, _, 30) => Exact(4),          // RTA_NH_ID
+        (24, true, 31) => Plain(4),       // RTA_FLOWLABEL
+        (24, false, 31) => Never,
         _ => Any,
     }
 }
@@ -131,10 +150,15 @@ pub(super) fn attributes(ty: u16, v6: bool, b: &[u8], hdr: usize) -> Result<(), 
         }
         let kind = policy(ty, v6, u16::from_le_bytes([h[2], h[3]]) & 0x3fff);
         if !kind.takes(&b[off + 4..off + len]) {
+            let what = match kind {
+                Exact(_) | Plain(_) => says(EINVAL, "invalid attribute length"),
+                Never => says(EINVAL, "Unsupported attribute"),
+                _ => says(ERANGE, "Attribute failed policy validation"),
+            };
             return Err(Fail {
                 at: Some(16 + off as u32),
                 policy: kind.tell(),
-                ..says(ERANGE, "Attribute failed policy validation")
+                ..what
             });
         }
         off += len.next_multiple_of(4);
