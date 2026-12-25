@@ -4588,7 +4588,7 @@ def register(test):
     test("server", "root=/dev/vda init=/sbin/lynux-init",
          ["lynux server ready", "ssh dev ok", "chsh dev ok", "node ok", "git ok"] +
          (["rust build ok"] if RUST else []) + ["TEST PASS server"],
-         timeout=600, needs=X,
+         timeout=600, needs=X, cpus=4,
          disks=[(6144, "CLAUDE=none HOOKS=tests/server KEYS=/dev/null tools/mkserver.sh $IMG", FSCK)])
     # Without Rust, with the host's Claude Code, run against a mock API.
     test("server-claude", "root=/dev/vda init=/sbin/lynux-init",
