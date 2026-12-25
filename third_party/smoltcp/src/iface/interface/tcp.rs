@@ -32,7 +32,8 @@ impl InterfaceInner {
         // Lynux: the listener for a new connection (inet_lhash2_lookup): one on
         // the address, then an IPv4 one, then the newest.
         let mut listener = None;
-        if tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none() {
+        // Without SYN or ACK a segment gets no answer there either.
+        if tcp_repr.ack_number.is_none() {
             let takes = |l: &&Listener| {
                 l.at.port == tcp_repr.dst_port
                     && l.at.addr.is_none_or(|a| a == dst_addr)

@@ -52,6 +52,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/choose.rs`, `src/iface/interface/{tcp,udp}.rs`: `Choose` decides
   among sockets that match alike (SO_REUSEPORT); a SYN goes to the best
   listener of `Interface::set_listeners`, not the first.
+- `src/socket/tcp.rs`: a reset for any segment without ACK acknowledges it.
 
 Check against the release:
 

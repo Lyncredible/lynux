@@ -280,6 +280,54 @@ int main(void) {
     while (recv(g[1], b, 8, 0) > 0)
         n++;
     printf("  others' to it: %d\n", n);
+    // Odd segments to a listener, and to a closed port.
+    printf("segments\n");
+    int raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    p = ++port;
+    int t = sock(AF_INET, SOCK_STREAM, "127.0.0.1", p, 1);
+    listen(t, 8);
+    static const struct {
+        const char *name;
+        int flags;
+    } seg[] = {{"none", 0}, {"FIN", 1}, {"PSH", 8}, {"FIN PSH URG", 0x29}, {"RST", 4}, {"ACK", 0x10}, {"FIN ACK", 0x11}};
+    for (int open = 1; open >= 0; open--)
+        for (unsigned i = 0; i < sizeof seg / sizeof *seg; i++) {
+            unsigned char h[20] = {0x30, 0x39, (p + !open) >> 8, p + !open, 0, 0, 0, 1, 0, 0, 0, 2, 0x50, seg[i].flags, 1};
+            unsigned sum = 0x7f00 + 1 + 0x7f00 + 1 + 6 + 20;
+            for (int k = 0; k < 20; k += 2)
+                sum += h[k] << 8 | h[k + 1];
+            sum = (sum & 0xffff) + (sum >> 16), sum += sum >> 16, sum = ~sum;
+            h[16] = sum >> 8, h[17] = sum;
+            d = at(AF_INET, "127.0.0.1", 0, &l);
+            sendto(raw, h, 20, 0, (void *)&d, l);
+            int flags = -1, seq = 0, ack = 0;
+            struct pollfd q = {raw, POLLIN, 0};
+            while (poll(&q, 1, 100) > 0) {
+                unsigned char r[128];
+                // Not the copy of what was sent.
+                if (recv(raw, r, sizeof r, 0) >= 40 && r[22] == 0x30 && r[23] == 0x39)
+                    flags = r[33], seq = r[27], ack = r[31];
+            }
+            printf("  %s %s: answer %x seq %d ack %d\n", open ? "open" : "closed", seg[i].name, flags, seq, ack);
+        }
+    close(t);
+    // Another listen after a shutdown.
+    p = ++port;
+    int two[2];
+    for (int i = 0; i < 2; i++)
+        two[i] = sock(AF_INET, SOCK_STREAM, "127.0.0.1", p, 1), listen(two[i], 64);
+    printf("  shutdown: %s\n", err(shutdown(two[1], SHUT_RDWR)));
+    for (int again = 0; again < 2; again++) {
+        int c[8];
+        choose(two[0], 0, 1);
+        for (int i = 0; i < 8; i++)
+            c[i] = to(AF_INET, SOCK_STREAM, "127.0.0.1", p);
+        who(again ? "both again" : "one left", two, again ? 2 : 1, 1);
+        for (int i = 0; i < 8; i++)
+            close(c[i]);
+        if (!again)
+            printf("  listen: %s\n", err(listen(two[1], 64)));
+    }
     printf("done\n");
     return 0;
 }
