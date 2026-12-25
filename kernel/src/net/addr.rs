@@ -156,7 +156,7 @@ pub enum Set {
 impl NetNs {
     /// SIOCSIF{ADDR,NETMASK,BRDADDR,DSTADDR} on the address `label`.
     pub fn set_v4(&self, index: u32, label: &str, what: Set, v: Ipv4Addr) -> KResult<()> {
-        {
+        let r = {
             let mut links = self.links.lock();
             let total: usize = links.iter().map(|l| l.addrs.len()).sum();
             let l = links.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
@@ -211,10 +211,11 @@ impl NetNs {
                 }
                 remove(&mut l.addrs, i);
             }
-            insert(&mut l.addrs, a)?;
-        }
+            // On failure the old one is gone all the same, as on Linux.
+            insert(&mut l.addrs, a)
+        };
         self.sync_addrs();
-        Ok(())
+        r
     }
 
     /// An alias brought down is deleted (SIOCSIFFLAGS).

@@ -285,16 +285,16 @@ impl RawSocket {
         if let Some(a) = bound.filter(|&b| !self.ns.is_broadcast(b)) {
             return Ok(a);
         }
-        let links = self.ns.links.lock().clone();
-        super::netlink::lookup_route(&self.ns, &links, dest)
-            .and_then(|r| r.src)
+        super::netlink::lookup_route(&self.ns, dest, 0)?
+            .src
             .ok_or(ENETUNREACH)
     }
 
     /// The MTU of the link packets to `dest` leave by.
     fn mtu(&self, dest: IpAddress) -> u32 {
         let links = self.ns.links.lock().clone();
-        super::netlink::lookup_route(&self.ns, &links, dest)
+        super::netlink::lookup_route(&self.ns, dest, 0)
+            .ok()
             .and_then(|r| links.iter().find(|l| l.index == r.oif).map(|l| l.mtu))
             .unwrap_or(u32::MAX)
     }
@@ -476,7 +476,8 @@ impl SocketOps for RawSocket {
         use super::sockopt::{BROADCAST, DONTROUTE};
         let on = |o| self.timeouts.opts.on(o);
         let direct = f & 4 != 0 || on(DONTROUTE); // MSG_DONTROUTE
-        if !self.ns.routable(dest) || direct && !self.ns.on_link(dest) {
+        self.ns.routable(dest)?;
+        if direct && matches!(dest, IpAddress::Ipv4(a) if !self.ns.on_link(a)) {
             return Err(ENETUNREACH);
         }
         if self.ns.is_broadcast(dest) && !on(BROADCAST) {

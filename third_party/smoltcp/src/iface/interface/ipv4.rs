@@ -42,10 +42,21 @@ impl InterfaceInner {
     /// that is in the same subnet as the destination address. If no such
     /// address is found, the first IPv4 address from the interface is returned.
     ///
-    /// Lynux: before that, the address on the subnet of the route's router,
-    /// then the first that is not a loopback one.
+    /// Lynux: before all that, the route's source.
     #[allow(unused)]
     pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
+        // Lynux: this host's own address (127/8: the first on lo), then the
+        // route's source.
+        let dst = IpAddress::Ipv4(*dst_addr);
+        if self.has_ip_addr(dst) && !dst_addr.is_loopback() {
+            return Some(*dst_addr);
+        }
+        if dst.is_unicast()
+            && let Some(route) = self.routes.best(&dst, self.now)
+            && let Some(IpAddress::Ipv4(source)) = route.source
+        {
+            return Some(source);
+        }
         let mut first_ipv4 = None;
         for cidr in self.ip_addrs.iter() {
             #[allow(irrefutable_let_patterns)] // if only ipv4 is enabled
@@ -58,19 +69,6 @@ impl InterfaceInner {
                 // Remember the first IPv4 address as fallback
                 if first_ipv4.is_none_or(|a: Ipv4Address| a.is_loopback()) {
                     first_ipv4 = Some(cidr.address());
-                }
-            }
-        }
-        let dst = IpAddress::Ipv4(*dst_addr);
-        if dst.is_unicast()
-            && let Some(via) = self.routes.lookup(&dst, self.now)
-        {
-            for cidr in self.ip_addrs.iter() {
-                #[allow(irrefutable_let_patterns)]
-                if let IpCidr::Ipv4(own) = cidr
-                    && cidr.contains_addr(&via)
-                {
-                    return Some(own.address());
                 }
             }
         }
@@ -301,7 +299,9 @@ impl InterfaceInner {
                     return None;
                 }
 
-                if !self.in_same_network(&IpAddress::Ipv4(source_protocol_addr)) {
+                // Lynux: or by a route.
+                let source = IpAddress::Ipv4(source_protocol_addr);
+                if !self.in_same_network(&source) && !self.routes.is_near(&source, self.now) {
                     net_debug!("arp: source IP address not in same network as us");
                     return None;
                 }

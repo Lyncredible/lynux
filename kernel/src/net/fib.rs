@@ -1,0 +1,682 @@
+//! IPv4 routes, as Linux's fib (net/ipv4/fib_frontend.c, fib_semantics.c,
+//! fib_trie.c): the tables other than local, whose routes follow from the
+//! interface addresses. The kernel's own subnet routes come and go with
+//! addresses and interfaces (`NetNs::sync_routes`), which also takes along
+//! the routes that needed them. smoltcp gets the best route per prefix.
+
+use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
+use super::{IFF_LOOPBACK, Link, NetNs};
+use crate::errno::*;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+use core::net::Ipv4Addr;
+use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
+
+pub const MAIN: u32 = 254;
+const DEFAULT: u32 = 253;
+
+pub const UNICAST: u8 = 1;
+pub const LOCAL: u8 = 2;
+pub const BROADCAST: u8 = 3;
+pub const MULTICAST: u8 = 5;
+const BLACKHOLE: u8 = 6;
+pub const UNREACHABLE: u8 = 7;
+const PROHIBIT: u8 = 8;
+const THROW: u8 = 9;
+
+const PROTO_KERNEL: u8 = 2;
+pub const PROTO_BOOT: u8 = 3;
+
+/// The most routes per namespace: a dump must fit a netlink socket's queue.
+const MAX_ROUTES: usize = 2048;
+
+#[derive(Clone, PartialEq)]
+pub struct Entry {
+    pub table: u32,
+    /// Its host bits are zero.
+    pub dst: Ipv4Cidr,
+    pub tos: u8,
+    pub metric: u32,
+    pub ty: u8,
+    pub scope: u8,
+    pub proto: u8,
+    pub gw: Option<Ipv4Addr>,
+    /// 0: none (the types that refuse).
+    pub oif: u32,
+    pub src: Option<Ipv4Addr>,
+    /// RTNH_F_ONLINK.
+    pub onlink: bool,
+}
+
+impl Entry {
+    pub fn new(dst: Ipv4Cidr) -> Entry {
+        Entry {
+            table: MAIN,
+            dst,
+            tos: 0,
+            metric: 0,
+            ty: UNICAST,
+            scope: SCOPE_UNIVERSE,
+            proto: PROTO_BOOT,
+            gw: None,
+            oif: 0,
+            src: None,
+            onlink: false,
+        }
+    }
+
+    /// Order in a table: address, longer prefixes, higher TOS, metric.
+    fn key(&self) -> (u32, u32, Reverse<u8>, Reverse<u8>, u32) {
+        (
+            self.table,
+            self.dst.address().to_bits(),
+            Reverse(self.dst.prefix_len()),
+            Reverse(self.tos),
+            self.metric,
+        )
+    }
+}
+
+/// Why a type of route refuses (fib_props).
+fn refusal(ty: u8) -> Option<Errno> {
+    match ty {
+        BLACKHOLE => Some(EINVAL),
+        UNREACHABLE => Some(EHOSTUNREACH),
+        PROHIBIT => Some(EACCES),
+        _ => None,
+    }
+}
+
+/// The routes, sorted by `Entry::key`.
+#[derive(Default)]
+pub struct Fib {
+    list: Vec<Entry>,
+    /// The kernel's own routes, as last put in.
+    own: Vec<Entry>,
+    /// The interfaces that had an address then.
+    had: Vec<u32>,
+    /// Counts the lists made for the stack.
+    made: u64,
+}
+
+/// How to add a route (NLM_F_*).
+#[derive(Clone, Copy)]
+pub struct How {
+    pub create: bool,
+    pub excl: bool,
+    pub replace: bool,
+    pub append: bool,
+}
+
+/// What a route to be deleted must match; None: anything.
+pub struct Match {
+    pub table: u32,
+    pub dst: Ipv4Cidr,
+    pub tos: u8,
+    pub metric: u32,
+    pub ty: u8,
+    pub scope: Option<u8>,
+    pub proto: u8,
+    pub gw: Option<Ipv4Addr>,
+    pub oif: u32,
+    pub src: Option<Ipv4Addr>,
+}
+
+/// The route a packet takes.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub ty: u8,
+    pub oif: u32,
+    pub gw: Option<Ipv4Addr>,
+    /// None: no interface has an address.
+    pub src: Option<Ipv4Addr>,
+}
+
+impl Fib {
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+        self.list.iter()
+    }
+
+    /// The best route to `dst` through `oif` (0: any), of a scope of at
+    /// least `scope`. None: no route.
+    fn lookup(&self, dst: Ipv4Addr, oif: u32, scope: u8) -> KResult<Option<&Entry>> {
+        for table in [MAIN, DEFAULT] {
+            let mut fits: Vec<&Entry> = (self.list.iter())
+                .filter(|e| e.table == table && e.tos == 0 && e.dst.contains_addr(&dst))
+                .filter(|e| e.scope >= scope)
+                .collect();
+            // Stable: equal ones stay in order.
+            fits.sort_by_key(|e| (Reverse(e.dst.prefix_len()), e.metric));
+            for e in fits {
+                if let Some(err) = refusal(e.ty) {
+                    return Err(err);
+                }
+                if e.ty == THROW {
+                    break;
+                }
+                if oif == 0 || e.oif == oif {
+                    return Ok(Some(e));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// fib_table_insert, after the checks of the route itself.
+    fn insert(&mut self, new: Entry, how: How) -> KResult<()> {
+        let key = new.key();
+        let from = self.list.partition_point(|e| e.key() < key);
+        let to = self.list.partition_point(|e| e.key() <= key);
+        if from < to {
+            if how.excl {
+                return Err(EEXIST);
+            }
+            let same = self.list[from..to].iter().position(|e| *e == new);
+            if how.replace {
+                return match same {
+                    Some(0) => Ok(()),
+                    Some(_) => Err(EEXIST),
+                    None => {
+                        self.list[from] = new;
+                        Ok(())
+                    }
+                };
+            }
+            if same.is_some() {
+                return Err(EEXIST);
+            }
+        }
+        if !how.create {
+            return Err(ENOENT);
+        }
+        if self.list.len() >= MAX_ROUTES {
+            return Err(ENOBUFS);
+        }
+        self.list.insert(if how.append { to } else { from }, new);
+        Ok(())
+    }
+
+    /// fib_table_delete.
+    fn remove(&mut self, m: &Match) -> KResult<()> {
+        let i = (self.list.iter())
+            .position(|e| {
+                (e.table, e.dst, e.tos) == (m.table, m.dst, m.tos)
+                    && (m.metric == 0 || m.metric == e.metric)
+                    && (m.ty == 0 || m.ty == e.ty)
+                    && m.scope.is_none_or(|s| s == e.scope)
+                    && (m.proto == 0 || m.proto == e.proto)
+                    && (m.gw.is_none() || m.gw == e.gw)
+                    && (m.oif == 0 || m.oif == e.oif)
+                    && (m.src.is_none() || m.src == e.src)
+            })
+            .ok_or(ESRCH)?;
+        self.list.remove(i);
+        Ok(())
+    }
+}
+
+/// The kernel's route for each address of an up interface but lo: to its
+/// subnet, or its peer (fib_add_ifaddr).
+fn own_routes(links: &[Link]) -> Vec<Entry> {
+    let mut v: Vec<Entry> = Vec::new();
+    for l in links.iter().filter(|l| l.up && l.flags & IFF_LOOPBACK == 0) {
+        for a in &l.addrs {
+            let Some((ip, p)) = a.v4() else { continue };
+            if a.secondary || p == 32 && a.peer == ip {
+                continue;
+            }
+            let mut e = Entry::new(Ipv4Cidr::new(a.peer, p).network());
+            e.scope = SCOPE_LINK;
+            e.proto = PROTO_KERNEL;
+            e.oif = l.index;
+            e.src = Some(ip);
+            if !v.iter().any(|o| o.dst == e.dst && o.oif == e.oif) {
+                v.push(e);
+            }
+        }
+    }
+    v
+}
+
+fn v4s(l: &Link) -> impl Iterator<Item = (Ipv4Addr, &Addr)> {
+    l.addrs.iter().filter_map(|a| Some((a.v4()?.0, a)))
+}
+
+/// inet_select_addr: a source address on interface `oif` for `dst`, of a
+/// scope up to `scope`; else another interface's.
+fn select(links: &[Link], oif: u32, dst: Option<Ipv4Addr>, scope: u8) -> Option<Ipv4Addr> {
+    let own = links.iter().find(|l| l.index == oif);
+    let near: Vec<(Ipv4Addr, &Addr)> = (own.into_iter().flat_map(v4s))
+        .filter(|(_, a)| !a.secondary && a.scope <= scope)
+        .collect();
+    let first = near.first().copied();
+    let on = |a: &Addr| dst.is_some_and(|d| a.contains_addr(&d.into()));
+    let on_subnet = near.iter().find(|(_, a)| on(a)).copied();
+    let far = || {
+        (links.iter().flat_map(v4s))
+            .find(|(_, a)| !a.secondary && a.scope != SCOPE_LINK && a.scope <= scope)
+    };
+    on_subnet.or(first).or_else(far).map(|(ip, _)| ip)
+}
+
+/// What the local table says of `ip`: this host's (with the address to
+/// send from), or a broadcast address; and on which interface.
+fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
+    let up = links
+        .iter()
+        .filter(|l| l.up && (oif == 0 || l.index == oif));
+    let hit = |ty, l: &Link, src| Hit {
+        ty,
+        oif: l.index,
+        gw: None,
+        src: Some(src),
+    };
+    for l in up.clone() {
+        if v4s(l).any(|(a, _)| a == ip) {
+            return Some(hit(LOCAL, l, ip));
+        }
+    }
+    for l in up {
+        for (a, rec) in v4s(l) {
+            if rec.broadcasts().any(|b| b == ip) {
+                return Some(hit(BROADCAST, l, a));
+            }
+            // lo's subnets are local throughout.
+            if l.flags & IFF_LOOPBACK != 0 && rec.contains_addr(&ip.into()) {
+                return Some(hit(LOCAL, l, a));
+            }
+        }
+    }
+    None
+}
+
+/// The router of a route. One that is this host itself is none: the
+/// addresses are then on the link.
+fn gateway(links: &[Link], e: &Entry) -> Option<Ipv4Addr> {
+    e.gw.filter(|&g| !matches!(local(links, g, 0), Some(h) if h.ty == LOCAL))
+}
+
+fn lo(links: &[Link]) -> Option<u32> {
+    let lo = links.iter().find(|l| l.flags & IFF_LOOPBACK != 0)?;
+    Some(lo.index)
+}
+
+impl NetNs {
+    /// The route to `dst` out of interface `oif` (0: any), as
+    /// ip_route_output_key.
+    pub fn route(&self, dst: Ipv4Addr, oif: u32) -> KResult<Hit> {
+        let links = self.links.lock();
+        if oif != 0 && !links.iter().any(|l| l.index == oif && l.up) {
+            return Err(ENETUNREACH);
+        }
+        let group = dst.is_multicast() || dst.is_broadcast();
+        let ty = |t| match t {
+            _ if dst.is_broadcast() => BROADCAST,
+            _ if dst.is_multicast() => MULTICAST,
+            t => t,
+        };
+        if group && oif != 0 {
+            let src = select(&links, oif, None, SCOPE_LINK);
+            return Ok(Hit {
+                ty: ty(UNICAST),
+                oif,
+                gw: None,
+                src,
+            });
+        }
+        if let Some(mut h) = local(&links, dst, oif) {
+            if h.ty == LOCAL {
+                h.oif = lo(&links).unwrap_or(h.oif);
+            }
+            return Ok(h);
+        }
+        let fib = self.fib.lock();
+        let Some(e) = fib.lookup(dst, oif, SCOPE_UNIVERSE)? else {
+            if oif == 0 {
+                return Err(ENETUNREACH);
+            }
+            // An interface was given: assumed to be on its link.
+            return Ok(Hit {
+                ty: UNICAST,
+                oif,
+                gw: None,
+                src: select(&links, oif, None, SCOPE_LINK),
+            });
+        };
+        let src = e.src.or_else(|| match e.ty {
+            LOCAL => Some(dst),
+            _ => select(&links, e.oif, e.gw, e.scope),
+        });
+        if src.is_some_and(|s| s.is_loopback()) && Some(e.oif) != lo(&links) {
+            return Err(EINVAL);
+        }
+        Ok(Hit {
+            ty: ty(e.ty),
+            oif: match e.ty {
+                LOCAL => lo(&links).unwrap_or(e.oif),
+                _ => e.oif,
+            },
+            gw: gateway(&links, e).filter(|_| !group),
+            src,
+        })
+    }
+
+    /// inet_addr_type: what kind of address `ip` is.
+    fn addr_type(&self, ip: Ipv4Addr) -> u8 {
+        if ip.is_broadcast() {
+            return BROADCAST;
+        }
+        if ip.is_multicast() {
+            return MULTICAST;
+        }
+        let links = self.links.lock();
+        if let Some(h) = local(&links, ip, 0) {
+            return h.ty;
+        }
+        match self.fib.lock().lookup(ip, 0, SCOPE_UNIVERSE) {
+            Ok(Some(e)) => e.ty,
+            _ => UNICAST,
+        }
+    }
+
+    /// Whether `dst` is this host's or on a link, without a gateway: what
+    /// SO_DONTROUTE allows.
+    pub fn on_link(&self, dst: Ipv4Addr) -> bool {
+        let links = self.links.lock();
+        local(&links, dst, 0).is_some()
+            || matches!(self.fib.lock().lookup(dst, 0, SCOPE_LINK), Ok(Some(_)))
+    }
+
+    /// Check a new route and fill in its interface (fib_create_info).
+    fn check_route(&self, e: &mut Entry) -> KResult<()> {
+        let links = self.links.lock();
+        let least = match e.ty {
+            UNICAST | MULTICAST | BLACKHOLE | UNREACHABLE | PROHIBIT | THROW => SCOPE_UNIVERSE,
+            LOCAL => SCOPE_HOST,
+            BROADCAST | 4 => SCOPE_LINK,
+            _ => return Err(EINVAL),
+        };
+        if least > e.scope {
+            return Err(EINVAL);
+        }
+        if matches!(e.ty, BLACKHOLE | UNREACHABLE | PROHIBIT | THROW) {
+            if e.gw.is_some() || e.oif != 0 {
+                return Err(EINVAL);
+            }
+        } else if e.scope >= SCOPE_HOST {
+            if e.gw.is_some() {
+                return Err(EINVAL);
+            }
+            if !links.iter().any(|l| l.index == e.oif) {
+                return Err(ENODEV);
+            }
+        } else {
+            if let Some(gw) = e.gw {
+                if e.onlink {
+                    if e.scope >= SCOPE_LINK || local(&links, gw, 0).is_some() || gw.is_multicast()
+                    {
+                        return Err(EINVAL);
+                    }
+                } else {
+                    let scope = (e.scope + 1).max(SCOPE_LINK);
+                    let hit = match local(&links, gw, e.oif) {
+                        Some(h) => Some((h.ty, h.oif)),
+                        None => (self.fib.lock().lookup(gw, e.oif, scope)?).map(|r| (r.ty, r.oif)),
+                    };
+                    let (ty, oif) = hit.ok_or(ENETUNREACH)?;
+                    if !matches!(ty, UNICAST | LOCAL) {
+                        return Err(EINVAL);
+                    }
+                    e.oif = oif;
+                }
+            }
+            let l = links.iter().find(|l| l.index == e.oif).ok_or(ENODEV)?;
+            if !l.up {
+                return Err(ENETDOWN);
+            }
+        }
+        if let Some(src) = e.src {
+            let own = e.ty == LOCAL && src == e.dst.address();
+            if !own && !matches!(local(&links, src, 0), Some(h) if h.ty == LOCAL) {
+                return Err(EINVAL);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_route(&self, mut e: Entry, how: How) -> KResult<()> {
+        if e.dst.network() != e.dst {
+            return Err(EINVAL);
+        }
+        self.check_route(&mut e)?;
+        self.fib.lock().insert(e, how)?;
+        self.push_routes();
+        Ok(())
+    }
+
+    pub fn del_route(&self, m: &Match) -> KResult<()> {
+        if m.dst.network() != m.dst {
+            return Err(EINVAL);
+        }
+        self.fib.lock().remove(m)?;
+        self.push_routes();
+        Ok(())
+    }
+
+    /// Bring the routes in line with the interfaces and their addresses:
+    /// the kernel's own, and the others that lost what they need.
+    pub(super) fn sync_routes(&self) {
+        {
+            let links = self.links.lock();
+            let mut fib = self.fib.lock();
+            let own = own_routes(&links);
+            let old = core::mem::take(&mut fib.own);
+            for o in old.iter().filter(|o| !own.contains(o)) {
+                fib.list.retain(|e| e != o);
+            }
+            let has: Vec<u32> = (links.iter())
+                .filter(|l| v4s(l).next().is_some())
+                .map(|l| l.index)
+                .collect();
+            let had = core::mem::replace(&mut fib.had, has.clone());
+            let bare = |i: u32| had.contains(&i) && !has.contains(&i);
+            // fib_sync_down_dev (down, or its last address went),
+            // fib_sync_down_addr.
+            fib.list.retain(|e| {
+                let dev = links.iter().find(|l| l.index == e.oif);
+                let alive = e.oif == 0 || dev.is_some_and(|l| l.up && !bare(l.index));
+                let src = e.src.is_none_or(|s| {
+                    s.is_loopback()
+                        || e.ty == LOCAL && s == e.dst.address()
+                        || links.iter().any(|l| v4s(l).any(|(a, _)| a == s))
+                        || local(&links, s, 0).is_some()
+                });
+                alive && src
+            });
+            for n in own.iter().filter(|n| !old.contains(n)) {
+                let how = How {
+                    create: true,
+                    excl: false,
+                    replace: false,
+                    append: true,
+                };
+                let _ = fib.insert(n.clone(), how);
+            }
+            fib.own = own;
+        }
+        self.push_routes();
+    }
+
+    /// Give the stack the best route per prefix. What a route sends to lo or
+    /// refuses is dropped there, rather than sent by a shorter prefix.
+    fn push_routes(&self) {
+        let (routes, made) = {
+            let links = self.links.lock();
+            let mut fib = self.fib.lock();
+            fib.made += 1;
+            let route = |cidr| smoltcp::iface::Route {
+                cidr: IpCidr::Ipv4(cidr),
+                via_router: Ipv4Addr::UNSPECIFIED.into(),
+                direct: true,
+                discard: true,
+                source: None,
+                preferred_until: None,
+                expires_at: None,
+            };
+            // lo's subnets are in the local table, before all others.
+            let los: Vec<(Ipv4Cidr, Ipv4Addr)> = (links.iter())
+                .filter(|l| l.up && l.flags & IFF_LOOPBACK != 0)
+                .flat_map(v4s)
+                .filter_map(|(ip, a)| Some((Ipv4Cidr::new(ip, a.v4()?.1).network(), ip)))
+                .collect();
+            let mut out: Vec<smoltcp::iface::Route> = Vec::new();
+            for &(net, ip) in &los {
+                out.push(smoltcp::iface::Route {
+                    source: Some(ip.into()),
+                    ..route(net)
+                });
+            }
+            // As `fib.list` is sorted, equal prefixes are neighbours.
+            let order = |c: &Ipv4Cidr| (c.address().to_bits(), Reverse(c.prefix_len()));
+            let mut main: Vec<Ipv4Cidr> = Vec::new();
+            for table in [MAIN, DEFAULT] {
+                let mut last = None;
+                for e in fib.list.iter().filter(|e| e.table == table && e.tos == 0) {
+                    let known = table == DEFAULT
+                        && main.binary_search_by_key(&order(&e.dst), order).is_ok();
+                    if last.replace(e.dst) == Some(e.dst)
+                        || known
+                        || los.iter().any(|(net, _)| net.contains_subnet(&e.dst))
+                    {
+                        continue;
+                    }
+                    if table == MAIN {
+                        main.push(e.dst);
+                    }
+                    let src = match refusal(e.ty) {
+                        Some(_) => None,
+                        None => e.src.or_else(|| select(&links, e.oif, e.gw, e.scope)),
+                    };
+                    let gw = gateway(&links, e);
+                    out.push(smoltcp::iface::Route {
+                        via_router: gw.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
+                        direct: gw.is_none(),
+                        discard: e.ty != UNICAST || Some(e.oif) == lo(&links),
+                        source: src.map(IpAddress::Ipv4),
+                        ..route(e.dst)
+                    });
+                }
+            }
+            (out, fib.made)
+        };
+        self.with(|s| {
+            // Not over a newer list.
+            if made > s.routes_made {
+                s.routes_made = made;
+                s.iface.routes_mut().update(|r| *r = routes);
+            }
+        });
+    }
+}
+
+/// struct rtentry of SIOCADDRT and SIOCDELRT.
+const RTENTRY: usize = 120;
+const RTF_GATEWAY: u16 = 2;
+const RTF_HOST: u16 = 4;
+const RTF_REJECT: u16 = 0x200;
+
+/// SIOCADDRT and SIOCDELRT (rtentry_to_fib_config).
+pub fn ioctl(ns: &NetNs, add: bool, arg: u64) -> KResult<u64> {
+    if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+        return Err(EPERM);
+    }
+    let r: [u8; RTENTRY] = crate::uaccess::read(arg)?;
+    let family = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+    let ip = |o: usize| Ipv4Addr::new(r[o + 4], r[o + 5], r[o + 6], r[o + 7]);
+    const INET: u16 = 2;
+    const DST: usize = 8;
+    const GATEWAY: usize = 24;
+    const MASK: usize = 40;
+    let flags = u16::from_le_bytes([r[56], r[57]]);
+    if family(DST) != INET {
+        return Err(EAFNOSUPPORT);
+    }
+    let mut plen = 32;
+    if flags & RTF_HOST == 0 {
+        let mask = ip(MASK).to_bits();
+        if family(MASK) != INET && (mask != 0 || family(MASK) != 0) {
+            return Err(EAFNOSUPPORT);
+        }
+        plen = mask.leading_ones() as u8;
+        if super::addr::mask(plen) != mask || ip(DST).to_bits() & !mask != 0 {
+            return Err(EINVAL);
+        }
+    }
+    let mut e = Entry::new(Ipv4Cidr::new(ip(DST), plen));
+    let metric = i16::from_le_bytes([r[80], r[81]]);
+    e.metric = match metric {
+        0 => 0,
+        m => (m as i32 - 1) as u32,
+    };
+    let mut scope = None;
+    if flags & RTF_REJECT != 0 {
+        e.ty = UNREACHABLE;
+        scope = Some(SCOPE_HOST);
+    } else {
+        let name = u64::from_le_bytes(r[88..96].try_into().unwrap());
+        if name != 0 {
+            let mut n = [0u8; 16];
+            for (i, b) in n.iter_mut().take(15).enumerate() {
+                *b = crate::uaccess::read(name + i as u64)?;
+                if *b == 0 {
+                    break;
+                }
+            }
+            let end = n.iter().position(|&c| c == 0).unwrap_or(15);
+            let label = core::str::from_utf8(&n[..end]).map_err(|_| ENODEV)?;
+            let dev = label.split(':').next().unwrap_or("");
+            let links = ns.links.lock();
+            let l = links.iter().find(|l| l.name == dev).ok_or(ENODEV)?;
+            e.oif = l.index;
+            if label != dev {
+                let i = super::addr::find(l, label).ok_or(ENODEV)?;
+                e.src = l.addrs[i].v4().map(|a| a.0);
+            }
+        }
+        if family(GATEWAY) == INET && !ip(GATEWAY).is_unspecified() {
+            let gw = ip(GATEWAY);
+            e.gw = Some(gw);
+            // One of this host's own leaves it at link scope.
+            if flags & RTF_GATEWAY != 0 && ns.addr_type(gw) == UNICAST {
+                scope = Some(SCOPE_UNIVERSE);
+            }
+        }
+    }
+    if !add {
+        ns.del_route(&Match {
+            table: MAIN,
+            dst: e.dst,
+            tos: 0,
+            metric: e.metric,
+            ty: e.ty,
+            scope,
+            proto: 0,
+            gw: e.gw,
+            oif: e.oif,
+            src: e.src,
+        })?;
+        return Ok(0);
+    }
+    if flags & RTF_GATEWAY != 0 && e.gw.is_none() && e.ty == UNICAST {
+        return Err(EINVAL);
+    }
+    e.scope = scope.unwrap_or(SCOPE_LINK);
+    let how = How {
+        create: true,
+        excl: false,
+        replace: false,
+        append: false,
+    };
+    ns.add_route(e, how)?;
+    Ok(0)
+}

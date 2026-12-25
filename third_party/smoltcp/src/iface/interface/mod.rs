@@ -1078,15 +1078,27 @@ impl InterfaceInner {
         // Send directly.
         // note: no need to use `self.is_broadcast()` to check for subnet-local broadcast addrs
         //       here because `in_same_network` will already return true.
-        if self.in_same_network(addr) || addr.is_broadcast() {
-            return Some(*addr);
+        // Lynux: the routes first, as one may be longer than the network.
+        if self.has_ip_addr(*addr) || self.is_broadcast(addr) || !addr.is_unicast() {
+            return (addr.is_broadcast() || self.in_same_network(addr)).then_some(*addr);
         }
+        if let Some(via) = self.routes.lookup(addr, timestamp) {
+            return Some(via);
+        }
+        self.in_same_network(addr).then_some(*addr)
+    }
 
-        // Route via a router.
-        self.routes.lookup(addr, timestamp)
+    /// Lynux: whether a route drops packets to `addr`.
+    fn discards(&self, addr: &IpAddress) -> bool {
+        !self.has_ip_addr(*addr)
+            && !self.is_broadcast(addr)
+            && self.routes.discards(addr, self.now)
     }
 
     fn has_neighbor(&self, addr: &IpAddress) -> bool {
+        if self.discards(addr) {
+            return true;
+        }
         match self.route(addr, self.now) {
             Some(_routed_addr) => match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
@@ -1164,6 +1176,13 @@ impl InterfaceInner {
             };
 
             return Ok((hardware_addr, tx_token));
+        }
+
+        // Lynux: the device drops frames to the zero address.
+        #[cfg(feature = "medium-ethernet")]
+        if matches!(self.caps.medium, Medium::Ethernet) && self.discards(dst_addr) {
+            let nowhere = HardwareAddress::Ethernet(EthernetAddress([0; 6]));
+            return Ok((nowhere, tx_token));
         }
 
         let dst_addr = self

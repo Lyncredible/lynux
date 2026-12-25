@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
+const SIOCADDRT: u32 = 0x890b;
+const SIOCDELRT: u32 = 0x890c;
 const SIOCGIFNAME: u32 = 0x8910;
 const SIOCGIFCONF: u32 = 0x8912;
 const SIOCGIFFLAGS: u32 = 0x8913;
@@ -41,6 +43,8 @@ pub fn is_ifreq(cmd: u32) -> bool {
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
                 | SIOCETHTOOL
+                | SIOCADDRT
+                | SIOCDELRT
     )
 }
 
@@ -59,7 +63,22 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
     if cmd == SIOCGIFCONF {
         return ifconf(ns, arg);
     }
+    if matches!(cmd, SIOCADDRT | SIOCDELRT) {
+        return super::fib::ioctl(ns, cmd == SIOCADDRT, arg);
+    }
     let mut r: [u8; IFREQ] = uaccess::read(arg)?;
+    let admin = || match crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN)
+    {
+        true => Ok(()),
+        false => Err(EPERM),
+    };
+    if matches!(
+        cmd,
+        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFADDR | SIOCSIFNETMASK
+    ) || matches!(cmd, SIOCSIFBRDADDR | SIOCSIFDSTADDR)
+    {
+        admin()?;
+    }
     let links = ns.links.lock().clone();
     if cmd == SIOCGIFNAME {
         let idx = i32::from_le_bytes(r[16..20].try_into().unwrap());
@@ -73,11 +92,6 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
     let label = String::from_utf8_lossy(name_of(&r)).into_owned();
     let dev = label.split(':').next().unwrap_or("");
     let l = links.iter().find(|l| l.name == dev).ok_or(ENODEV)?;
-    let admin = || match crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN)
-    {
-        true => Ok(()),
-        false => Err(EPERM),
-    };
     if cmd == SIOCETHTOOL {
         let data = u64::from_le_bytes(r[16..24].try_into().unwrap());
         return ethtool(ns, l, data);
@@ -87,9 +101,6 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
         SIOCGIFINDEX => u[..4].copy_from_slice(&l.index.to_le_bytes()),
         SIOCGIFFLAGS => u[..2].copy_from_slice(&l.flags.to_le_bytes()),
         SIOCSIFFLAGS => {
-            if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
-                return Err(EPERM);
-            }
             let f = u16::from_le_bytes([u[0], u[1]]);
             if label != l.name {
                 addr::find(l, &label).ok_or(EADDRNOTAVAIL)?;
@@ -104,7 +115,6 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
             return Ok(0);
         }
         SIOCSIFADDR | SIOCSIFNETMASK | SIOCSIFBRDADDR | SIOCSIFDSTADDR => {
-            admin()?;
             if u[..2] != 2u16.to_le_bytes() {
                 return Err(EINVAL);
             }
@@ -136,9 +146,6 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
         }
         SIOCGIFMTU => u[..4].copy_from_slice(&l.mtu.to_le_bytes()),
         SIOCSIFMTU => {
-            if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
-                return Err(EPERM);
-            }
             let mtu = i32::from_le_bytes(u[..4].try_into().unwrap());
             ns.set_mtu(l.index, mtu as i64)?;
             return Ok(0);

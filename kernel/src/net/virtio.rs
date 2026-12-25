@@ -521,6 +521,9 @@ impl phy::TxToken for TxToken<'_> {
         if is_ip4(&frame) {
             super::bump(&t.stats.ip_out);
         }
+        if frame.starts_with(&[0; 6]) {
+            return r; // By a route that leads nowhere (`fib::push_routes`).
+        }
         if t.is_loop(&frame) {
             // Past lo's MTU only IPv6 (its payload length excludes the
             // header): fragmented as ip6_fragment does.

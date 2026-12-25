@@ -4,6 +4,7 @@
 //! addresses until first brought up, as Linux. Only up interfaces' addresses
 //! are on the stack.
 pub mod addr;
+pub mod fib;
 pub mod fibtrie;
 pub mod filter;
 pub mod icmp;
@@ -50,7 +51,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cidr};
 
 pub struct Stack {
     pub iface: Interface,
@@ -63,6 +64,8 @@ pub struct Stack {
     /// stack takes them as its own (not shown on lo) while lo has
     /// 127.0.0.1/8 and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], usize>,
+    /// Which of `fib::push_routes`' lists it has.
+    routes_made: u64,
     /// How recent TCP connections ended, by (remote address, remote port,
     /// local port): the peer's FIN or RST (newest last, at most 256).
     ends: alloc::collections::VecDeque<((IpAddress, u16, u16), TcpEnd)>,
@@ -179,6 +182,8 @@ pub struct NetNs {
     stack: SpinLock<Stack>,
     pub(crate) ports: SpinLock<Vec<socket::Claim>>,
     pub links: SpinLock<Vec<Link>>,
+    /// Taken after `links`.
+    fib: SpinLock<fib::Fib>,
     /// Its inet sockets, for /proc/net.
     pub(crate) inet: SpinLock<Vec<alloc::sync::Weak<socket::InetSocket>>>,
     pub stats: alloc::sync::Arc<Stats>,
@@ -225,6 +230,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
+        routes_made: 0,
         ends: alloc::collections::VecDeque::new(),
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
@@ -325,6 +331,7 @@ impl NetNs {
             stack: SpinLock::new(new_stack(dev)),
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
+            fib: SpinLock::new(fib::Fib::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
         });
@@ -406,6 +413,7 @@ impl NetNs {
             });
             s.dev.set_local(v4, v6, broadcast);
         });
+        self.sync_routes();
     }
 
     /// Bring an interface up or down (SIOCSIFFLAGS).
@@ -419,7 +427,7 @@ impl NetNs {
             // lo gets its own addresses (inetdev_event, init_loopback).
             if up && l.flags & IFF_LOOPBACK != 0 {
                 for a in lo_addrs() {
-                    if !l.addrs.iter().any(|o| o.address() == a.address()) {
+                    if !l.addrs.iter().any(|o| o.cidr == a.cidr) {
                         let _ = addr::insert(&mut l.addrs, a);
                     }
                 }
@@ -465,8 +473,8 @@ impl NetNs {
     }
 
     /// The interface for IPv4 multicast to `group` (ip_mc_find_dev): by
-    /// index, else by one of its addresses, else the route's (the default
-    /// route's interface, up). None: no such interface or no route.
+    /// index, else by one of its addresses, else the route's. None: no such
+    /// interface or no route.
     pub fn mc_dev(&self, group: Ipv4Addr, addr: Ipv4Addr, ifindex: u32) -> Option<u32> {
         let links = self.links.lock();
         if ifindex != 0 {
@@ -484,18 +492,8 @@ impl NetNs {
                 })
                 .map(|l| l.index);
         }
-        let eth = links
-            .iter()
-            .find(|l| l.up && l.flags & IFF_LOOPBACK == 0)?
-            .index;
         drop(links);
-        let _ = group;
-        let routed = self.with(|s| {
-            let mut any = false;
-            s.iface.routes_mut().update(|r| any = !r.is_empty());
-            any
-        });
-        routed.then_some(eth)
+        self.route(group, 0).ok().map(|h| h.oif)
     }
 
     /// The interface that owns local address `ip` (127/8 and ::1: lo),
@@ -550,31 +548,6 @@ impl NetNs {
         })
     }
 
-    /// Whether non-local `ip` routes through interface `index`: on one of
-    /// its subnets, or (IPv4) by the default route, whose interface is the
-    /// up non-loopback one.
-    pub fn routes_via(&self, ip: IpAddress, index: u32) -> bool {
-        let links = self.links.lock().clone();
-        let Some(l) = links.iter().find(|l| l.index == index && l.up) else {
-            return false;
-        };
-        if l.addrs.iter().any(|c| c.contains_addr(&ip)) {
-            return true;
-        }
-        let on_other = links
-            .iter()
-            .filter(|o| o.up && o.index != index)
-            .any(|o| o.addrs.iter().any(|c| c.contains_addr(&ip)));
-        matches!(ip, IpAddress::Ipv4(_))
-            && !on_other
-            && l.flags & IFF_LOOPBACK == 0
-            && self.with(|s| {
-                let mut any = false;
-                s.iface.routes_mut().update(|r| any = !r.is_empty());
-                any
-            })
-    }
-
     /// An up interface's first IPv4 address.
     pub fn link_v4(&self, index: u32) -> Option<Ipv4Addr> {
         self.links
@@ -589,22 +562,36 @@ impl NetNs {
             })
     }
 
-    pub fn routable(&self, ip: smoltcp::wire::IpAddress) -> bool {
-        let links = self.links.lock().clone();
-        let up = links.iter().filter(|l| l.up);
-        if up
-            .clone()
-            .any(|l| l.addrs.iter().any(|c| c.contains_addr(&ip)))
-        {
-            return true;
+    /// Whether there is a route to `ip`, else why not.
+    pub fn routable(&self, ip: IpAddress) -> crate::errno::KResult<()> {
+        match ip {
+            IpAddress::Ipv4(a) => self.route(a, 0).map(|_| ()),
+            _ => match self.v6_link(ip) {
+                true => Ok(()),
+                false => Err(crate::errno::ENETUNREACH),
+            },
         }
-        let v4 = matches!(ip, smoltcp::wire::IpAddress::Ipv4(_));
-        v4 && links.iter().any(|l| l.up && l.index != 1)
-            && self.with(|s| {
-                let mut any = false;
-                s.iface.routes_mut().update(|r| any = !r.is_empty());
-                any
-            })
+    }
+
+    /// Whether an IPv6 address is on an up interface's subnet.
+    fn v6_link(&self, ip: IpAddress) -> bool {
+        (self.links.lock().iter()).any(|l| l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
+    }
+
+    /// Whether an IPv6 address is on interface `index`'s subnet.
+    pub fn v6_on(&self, ip: IpAddress, index: u32) -> bool {
+        (self.links.lock().iter())
+            .any(|l| l.index == index && l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
+    }
+
+    /// Whether `ip` is non-local and goes out of lo, that is nowhere.
+    pub fn lost(&self, ip: IpAddress) -> bool {
+        match ip {
+            IpAddress::Ipv4(a) if !a.is_loopback() && self.owner(ip).is_none() => {
+                (self.route(a, 0)).is_ok_and(|h| self.is_loopback_link(h.oif))
+            }
+            _ => false,
+        }
     }
 
     /// The interface that `ip` is a broadcast address of: an up one with
@@ -621,14 +608,6 @@ impl NetNs {
     /// Whether a socket may bind to `ip` as a broadcast address.
     pub fn is_broadcast(&self, ip: IpAddress) -> bool {
         matches!(ip, IpAddress::Ipv4(a) if a.is_broadcast() || self.broadcast_dev(a).is_some())
-    }
-
-    /// Whether `ip` is this host's or on an up interface's subnet: what
-    /// SO_DONTROUTE allows (IPv4).
-    pub fn on_link(&self, ip: IpAddress) -> bool {
-        matches!(ip, IpAddress::Ipv6(_))
-            || (self.links.lock().iter())
-                .any(|l| l.up && l.addrs.iter().any(|c| c.contains_addr(&ip)))
     }
 
     /// Run `f` on the stack, then push any resulting packets out.
@@ -716,12 +695,15 @@ pub fn init() {
         dev,
         alloc::vec![lo_link(true), eth0],
     );
-    n.with(|s| {
-        s.iface
-            .routes_mut()
-            .add_default_ipv4_route(Ipv4Addr::new(10, 0, 2, 2))
-            .unwrap();
-    });
+    let mut default = fib::Entry::new(Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0));
+    default.gw = Some(Ipv4Addr::new(10, 0, 2, 2));
+    let how = fib::How {
+        create: true,
+        excl: false,
+        replace: false,
+        append: false,
+    };
+    n.add_route(default, how).expect("default route");
     *INIT.lock() = Some(n);
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
