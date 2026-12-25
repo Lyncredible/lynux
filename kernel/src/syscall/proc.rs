@@ -721,7 +721,7 @@ fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144], u
                 sel_global(-id)?
             }
         }
-        P_PIDFD if id >= 0 => crate::pidfd::pid_of(id)? as i32,
+        P_PIDFD if id >= 0 => crate::pidfd::waitable(id)? as i32,
         _ => return Err(EINVAL),
     };
     // A PIDFD_NONBLOCK pidfd never blocks: EAGAIN while the child runs.

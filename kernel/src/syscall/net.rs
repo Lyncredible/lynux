@@ -291,6 +291,8 @@ const SOL_SOCKET: i32 = 1;
 const SO_BINDTODEVICE: i32 = 25;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
+const SCM_PIDFD: i32 = 4;
+const SO_INQ: i32 = 84;
 const MSG_CTRUNC: u32 = 8;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
@@ -464,6 +466,26 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
             close_fds(&installed);
             return Err(e);
         }
+    }
+    if let Some(p) = anc.pidfd {
+        if out.room <= 16 {
+            out.flags |= MSG_CTRUNC;
+        } else {
+            // Without a free descriptor the error takes its place.
+            let fd = p.install();
+            installed.extend(fd.ok());
+            let v = fd.unwrap_or_else(|e| -e.0);
+            if let Err(e) = out.push(SOL_SOCKET, SCM_PIDFD, &v.to_le_bytes()) {
+                close_fds(&installed);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(n) = anc.inq
+        && let Err(e) = out.push(SOL_SOCKET, SO_INQ, &n.to_le_bytes())
+    {
+        close_fds(&installed);
+        return Err(e);
     }
     Ok((out.used as u64, out.flags, installed))
 }
@@ -849,6 +871,28 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
             let (v, out) = r?;
             uaccess::write_bytes(val, &v)?;
             uaccess::write::<u32>(lenp, out)?;
+            return Ok(0);
+        }
+        use crate::net::sockopt::{PEERGROUPS, PEERPIDFD};
+        if matches!(name, PEERGROUPS | PEERPIDFD) {
+            let (groups, peer) = ops(&f).peer().ok_or(ENODATA)?;
+            if name == PEERPIDFD {
+                let fd = peer.install()?;
+                let n = (len as usize).min(4);
+                let r = uaccess::write_bytes(val, &fd.to_le_bytes()[..n])
+                    .and_then(|_| uaccess::write::<u32>(lenp, n as u32));
+                if r.is_err() {
+                    close_fds(&[fd]);
+                }
+                return r.map(|_| 0);
+            }
+            uaccess::write::<u32>(lenp, groups.len() as u32 * 4)?;
+            if (len as usize) < groups.len() * 4 {
+                return Err(ERANGE);
+            }
+            for (i, g) in groups.iter().enumerate() {
+                uaccess::write::<u32>(val + 4 * i as u64, crate::userns::munge(*g, true))?;
+            }
             return Ok(0);
         }
         if let Some(r) = crate::net::sockopt::get(ops(&f), name, len as usize) {
