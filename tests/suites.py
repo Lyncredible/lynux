@@ -1062,6 +1062,43 @@ def register(test):
     test("xattrat", "init=/tests/xattrat", ["TEST PASS xattrat"], initrd="build/rootfs-base.cpio")
     test("xattr", "init=/tests/xattr -- /tmp", ["TEST PASS xattr"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("timer", "init=/tests/timer", ["TEST PASS timer"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Output as Linux 7.0's.
+    test("initsig", "init=/tests/initsig", [
+        'ns init signal 1: kill 0 pending 1',
+        'ns init signal 1: survived, pending 0',
+        'ns init signal 3: kill 0 pending 1',
+        'ns init signal 3: survived, pending 0',
+        'ns init signal 15: kill 0 pending 1',
+        'ns init signal 15: survived, pending 0',
+        'ns init signal 20: kill 0 pending 1',
+        'ns init signal 20: survived, pending 0',
+        'ns init signal 10: kill 0 pending 1',
+        'ns init signal 10: survived, pending 0',
+        'ns init signal 35: kill 0 pending 1',
+        'ns init signal 35: survived, pending 0',
+        'ns init raise: 0',
+        'ns init alarm: slept, left 0',
+        'ns signals: exit 0 signal 0',
+        'ns fault: exit 0 signal 11',
+        'ns abort: exit 0 signal 11',
+        'ns selector: exit 0 signal 31',
+        'ns bad selector: exit 0 signal 11',
+        'init signal 1: kill 0 pending 1',
+        'init signal 1: survived, pending 0',
+        'init signal 3: kill 0 pending 1',
+        'init signal 3: survived, pending 0',
+        'init signal 15: kill 0 pending 1',
+        'init signal 15: survived, pending 0',
+        'init signal 20: kill 0 pending 1',
+        'init signal 20: survived, pending 0',
+        'init signal 10: kill 0 pending 1',
+        'init signal 10: survived, pending 0',
+        'init signal 35: kill 0 pending 1',
+        'init signal 35: survived, pending 0',
+        'init raise: 0',
+        'init alarm: slept, left 0',
+        'TEST PASS initsig',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("badargs", "init=/tests/badargs", ["behavior done", "all -1: 0 differ", "all 0: 0 differ", "TEST PASS badargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("cputimers", "init=/tests/cputimers", ["virtual ok", "prof ok", "process clock ok", "thread clock ok", "rlimit ok", "cpu nanosleep ok", "TEST PASS cputimers"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("epoll", "init=/tests/epoll", ["TEST PASS epoll"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
