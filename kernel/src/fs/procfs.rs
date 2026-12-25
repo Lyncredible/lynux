@@ -669,11 +669,7 @@ impl Node for MapFileLink {
 
 /// /proc/<pid>/timens_offsets: the process's time namespace for children.
 fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
-    let ns_of = move || {
-        task::find_process(pid)
-            .map(|p| p.ns.lock().time_children.clone())
-            .ok_or(ESRCH)
-    };
+    let ns_of = move || live_ns(pid).map(|n| n.time_children).ok_or(ESRCH);
     Arc::new(CtlFile {
         ino,
         pos: CtlPos::Stream,
@@ -2385,8 +2381,8 @@ fn nice_weight(nice: i32) -> u32 {
 }
 
 /// /proc/PID/mountstats: one line per mount (no per-fs statistics).
-fn mountstats(pid: u32) -> String {
-    mounts(pid)
+fn mountstats(v: &MntView) -> String {
+    mounts(v)
         .lines()
         .filter_map(|l| {
             let mut w = l.split(' ');
@@ -2593,8 +2589,18 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                         .map(|t| pid_numa_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
-                "mounts" => pidf(pid, ino, mode, move || mounts(pid).into_bytes()),
-                "mountinfo" => pidf(pid, ino, mode, move || mountinfo(pid).into_bytes()),
+                "mounts" => Arc::new(MntFile {
+                    pid,
+                    ino,
+                    mode,
+                    show: mounts,
+                }),
+                "mountinfo" => Arc::new(MntFile {
+                    pid,
+                    ino,
+                    mode,
+                    show: mountinfo,
+                }),
                 "ns" => ns_dir(pid),
                 "net" => net_dir(pid),
                 "pagemap" => Arc::new(Pagemap {
@@ -2649,7 +2655,12 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 }),
                 "sched" => ctl(pid, ino, mode, move || sched_text(sel), |_, b| Ok(b.len())),
                 "autogroup" => ctl(pid, ino, mode, || Ok(Vec::new()), |_, _| Err(EINVAL)),
-                "mountstats" => pidf(pid, ino, mode, move || mountstats(pid).into_bytes()),
+                "mountstats" => Arc::new(MntFile {
+                    pid,
+                    ino,
+                    mode,
+                    show: mountstats,
+                }),
                 "attr" => attr_dir(sel),
                 "io" => guarded(pid, false, pidf(pid, ino, mode, move || io_text(sel))),
                 "syscall" => guarded(
@@ -2846,21 +2857,66 @@ fn limits_text(p: &Process) -> String {
     s
 }
 
-/// The mounts of `pid`'s mount namespace that `pid` can reach from its
-/// root, relative to it (its root entry first).
-fn ns_mounts(pid: u32) -> Vec<(super::path::MountInfo, Arc<dyn Node>)> {
-    let p = task::find_process(pid).unwrap_or_else(|| task::current().process.clone());
-    let ns = p.ns.lock().mnt.clone();
-    let rp = p
-        .threads
-        .lock()
-        .first()
-        .map(|t| t.fs().lock().root_path.clone())
-        .unwrap_or_else(|| "/".into());
-    super::path::mount_entries_in(&ns)
+/// A process's mount namespace, and its root there.
+#[derive(Clone)]
+struct MntView {
+    ns: Arc<super::path::MntNs>,
+    root: String,
+}
+
+/// None for a dead process.
+fn mnt_view(pid: u32) -> Option<MntView> {
+    let ns = live_ns(pid)?.mnt;
+    let p = task::find_process(pid)?;
+    let t = p.threads.lock().first().cloned()?;
+    let root = t.fs().lock().root_path.clone();
+    Some(MntView { ns, root })
+}
+
+/// /proc/PID/{mounts,mountinfo,mountstats}: opened, it stays with the
+/// namespace and root the process had then.
+struct MntFile {
+    pid: u32,
+    ino: u64,
+    mode: u32,
+    show: fn(&MntView) -> String,
+}
+
+impl MntFile {
+    fn pinned(&self) -> KResult<Arc<GenFile>> {
+        let (v, show) = (mnt_view(self.pid).ok_or(EINVAL)?, self.show);
+        Ok(Arc::new(GenFile {
+            ino: self.ino,
+            mode: self.mode,
+            owner: Some(self.pid),
+            genf: Box::new(move || show(&v).into_bytes()),
+        }))
+    }
+}
+
+impl Node for MntFile {
+    fn stat(&self) -> Stat {
+        owned(stat_of(self.ino, S_IFREG | self.mode, 0), Some(self.pid))
+    }
+    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
+        self.pinned()?.open(f)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.pinned()?.read_at(off, buf, nb)
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// The mounts that can be reached from the view's root, relative to it (its
+/// root entry first).
+fn ns_mounts(v: &MntView) -> Vec<(super::path::MountInfo, Arc<dyn Node>)> {
+    let rp = &v.root;
+    super::path::mount_entries_in(&v.ns)
         .into_iter()
         .filter_map(|m| {
-            let t = super::path::beneath(&m.info.target, &rp)?;
+            let t = super::path::beneath(&m.info.target, rp)?;
             Some((
                 super::path::MountInfo {
                     target: t,
@@ -2886,9 +2942,9 @@ fn fs_options(fstype: &str, dev: u64) -> String {
     }
 }
 
-fn mounts(pid: u32) -> String {
+fn mounts(v: &MntView) -> String {
     let mut s = String::new();
-    for (m, _) in ns_mounts(pid) {
+    for (m, _) in ns_mounts(v) {
         if m.target == "/" && m.fstype == "rootfs" {
             s += "rootfs / rootfs rw 0 0\n";
             continue;
@@ -2910,18 +2966,10 @@ fn mounts(pid: u32) -> String {
     s
 }
 
-fn mountinfo(pid: u32) -> String {
-    let p = task::find_process(pid).unwrap_or_else(|| task::current().process.clone());
-    let ns = p.ns.lock().mnt.clone();
-    let rp = p
-        .threads
-        .lock()
-        .first()
-        .map(|t| t.fs().lock().root_path.clone())
-        .unwrap_or_else(|| "/".into());
+fn mountinfo(v: &MntView) -> String {
     let mut s = String::new();
-    for m in super::path::mount_entries_in(&ns) {
-        let Some(target) = super::path::beneath(&m.info.target, &rp) else {
+    for m in super::path::mount_entries_in(&v.ns) {
+        let Some(target) = super::path::beneath(&m.info.target, &v.root) else {
             continue;
         };
         // The mount's own read-only flag, then its superblock's
@@ -4137,8 +4185,7 @@ struct NetFile {
 
 impl NetFile {
     fn pinned(&self) -> KResult<Arc<GenFile>> {
-        let p = task::find_process(self.pid).ok_or(ENOENT)?;
-        let ns = p.ns.lock().net.clone();
+        let ns = live_ns(self.pid).ok_or(ENOENT)?.net;
         let (name, dir) = (self.name, self.dir);
         Ok(Arc::new(GenFile {
             ino: self.ino,
@@ -4184,7 +4231,10 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
         self_access: false,
         parent: None,
         root: None,
-        list: Arc::new(|| {
+        list: Arc::new(move || {
+            if live_ns(pid).is_none() {
+                return Vec::new();
+            }
             FILES
                 .iter()
                 .map(|n| (n.to_string(), Kind::File))
@@ -4192,7 +4242,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
                 .collect()
         }),
         get: Arc::new(move |name| {
-            task::find_process(pid).ok_or(ENOENT)?;
+            live_ns(pid).ok_or(ENOENT)?;
             if let Some(d) = DIRS.iter().position(|n| *n == name) {
                 return Ok(net_subdir(pid, d));
             }
@@ -4211,8 +4261,8 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
     use crate::net::procnet::{DIRS, dir_files};
     let files = move || {
-        task::find_process(pid)
-            .map(|p| dir_files(&p.ns.lock().net.clone(), DIRS[d]))
+        live_ns(pid)
+            .map(|n| dir_files(&n.net, DIRS[d]))
             .unwrap_or_default()
     };
     Arc::new(Dir {
@@ -6479,7 +6529,11 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     )
                     .into_bytes()
                 }),
-                "mounts" => genf(ino, || mounts(task::current().pid()).into_bytes()),
+                "mounts" => genf(ino, || {
+                    mnt_view(task::current().pid())
+                        .map_or_else(String::new, |v| mounts(&v))
+                        .into_bytes()
+                }),
                 "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
                     // The same order as sysfs(2) indexes.
@@ -8154,6 +8208,12 @@ fn ns_of(pid: u32) -> Option<crate::ns::Namespaces> {
     task::find_process(pid).map(|p| p.ns.lock().clone())
 }
 
+/// As ns_of, None for a dead process, which has only a user and a PID
+/// namespace.
+fn live_ns(pid: u32) -> Option<crate::ns::Namespaces> {
+    ns_of(pid).filter(|n| !n.gone)
+}
+
 /// /proc/<pid>/ns: one magic link per namespace type.
 fn ns_dir(pid: u32) -> Arc<dyn Node> {
     Arc::new(Dir {
@@ -8194,11 +8254,13 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
             Ok(Arc::new(Link {
                 ino: ino_for(pid, 5, 1 + i as u32),
                 target: Box::new(move || {
-                    let n = ns_of(pid).ok_or(ENOENT)?;
+                    let n = ns_of(pid)
+                        .filter(|n| !n.gone || matches!(kind, "user" | "pid"))
+                        .ok_or(ENOENT)?;
                     Ok(crate::ns::NsFile::name(kind, &n))
                 }),
                 magic: Some(Box::new(move || {
-                    let n = ns_of(pid)?;
+                    let n = ns_of(pid).filter(|n| !n.gone || matches!(kind, "user" | "pid"))?;
                     let name = crate::ns::NsFile::name(kind, &n);
                     Some((
                         crate::ns::NsFile::node(kind, n),

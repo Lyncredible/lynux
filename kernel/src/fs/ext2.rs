@@ -2475,17 +2475,15 @@ impl Fs {
         if ro {
             // A deleted file still in use has yet to be freed (Linux
             // s_remove_count).
-            let live: Vec<u32> = (self.nodes.lock().iter())
-                .filter(|(_, w)| w.strong_count() > 0)
-                .map(|(&i, _)| i)
-                .collect();
+            // Its data stays loaded until then. Locked throughout, so none
+            // is deleted or written after the check.
             let mut e = self.e.lock();
-            if !e.ro && live.iter().any(|&i| e.links(i).is_ok_and(|l| l == 0)) {
+            let used: Vec<u32> = e.idata.keys().copied().collect();
+            if !e.ro && used.iter().any(|&i| e.links(i).is_ok_and(|l| l == 0)) {
                 return Err(EBUSY);
             }
-            drop(e);
-            self.unmount()?;
-            self.e.lock().ro = true;
+            e.finish()?;
+            e.ro = true;
         } else {
             let mut e = self.e.lock();
             if e.ro {

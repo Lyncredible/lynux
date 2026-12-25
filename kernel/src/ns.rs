@@ -310,6 +310,8 @@ pub struct Namespaces {
     /// The process's time namespace, and the one for its children.
     pub time: Arc<TimeNs>,
     pub time_children: Arc<TimeNs>,
+    /// The process is dead: all but `user` and `pid` are stand-ins.
+    pub gone: bool,
 }
 
 static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
@@ -345,6 +347,7 @@ pub fn init() -> Namespaces {
                 net: crate::net::init_ns(),
                 time: time.clone(),
                 time_children: time,
+                gone: false,
             };
             let owner = n.user.id;
             register(&n.uts, CLONE_NEWUTS, n.uts.id, owner);
@@ -353,6 +356,22 @@ pub fn init() -> Namespaces {
             n
         })
         .clone()
+}
+
+/// A dead process keeps only its user and PID namespaces, even before it is
+/// reaped (Linux exit_task_namespaces).
+pub fn release(p: &crate::task::Process) {
+    let none = init();
+    let mut n = p.ns.lock();
+    let none = Namespaces {
+        user: n.user.clone(),
+        pid: n.pid.clone(),
+        gone: true,
+        ..none
+    };
+    let old = core::mem::replace(&mut *n, none);
+    drop(n);
+    drop(old);
 }
 
 impl Namespaces {
