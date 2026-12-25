@@ -182,6 +182,8 @@ pub struct NetNs {
     stack: SpinLock<Stack>,
     pub(crate) ports: SpinLock<Vec<socket::Claim>>,
     pub links: SpinLock<Vec<Link>>,
+    /// When the next address ends (`addr::Life`), in ms since boot.
+    addrs_end: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
     fib: SpinLock<fib::Fib>,
     /// Its inet sockets, for /proc/net.
@@ -200,9 +202,12 @@ static ALL: SpinLock<Vec<alloc::sync::Arc<NetNs>>> = SpinLock::new(Vec::new());
 
 /// Loopback addresses, which lo gets when first brought up (as Linux).
 fn lo_addrs() -> Vec<addr::Addr> {
+    const IFAPROT_KERNEL_LO: u8 = 1;
+    let mut v6 = addr::Addr::new(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128), "");
+    v6.proto = IFAPROT_KERNEL_LO;
     alloc::vec![
         addr::Addr::new(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8), "lo"),
-        addr::Addr::new(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128), ""),
+        v6,
     ]
 }
 
@@ -331,6 +336,7 @@ impl NetNs {
             stack: SpinLock::new(new_stack(dev)),
             ports: SpinLock::new(Vec::new()),
             links: SpinLock::new(links),
+            addrs_end: core::sync::atomic::AtomicU64::new(u64::MAX),
             fib: SpinLock::new(fib::Fib::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
@@ -363,7 +369,11 @@ impl NetNs {
 
     /// Put the addresses of up interfaces on the stack.
     pub(crate) fn sync_addrs(&self) {
-        let links = self.links.lock().clone();
+        let links = {
+            let links = self.links.lock();
+            self.note_ends(&links);
+            links.clone()
+        };
         let v4 = links
             .iter()
             .filter(|l| l.up)
@@ -1010,6 +1020,7 @@ pub fn tick() {
     let Some(all) = ALL.try_lock() else { return };
     let mut changed = false;
     for n in all.iter() {
+        n.expire_addrs();
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
         }

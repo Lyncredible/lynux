@@ -718,11 +718,12 @@ pub fn if_inet6(ns: &NetNs) -> String {
             let h: String = a.octets().iter().map(|b| format!("{:02x}", b)).collect();
             let _ = writeln!(
                 out,
-                "{} {:02x} {:02x} {:02x} 80 {:>8}",
+                "{} {:02x} {:02x} {:02x} {:02x} {:>8}",
                 h,
                 l.index,
                 c6.prefix_len(),
                 scope,
+                c.flags() as u8,
                 l.name
             );
         }
