@@ -768,8 +768,9 @@ impl SocketOps for UnixSocket {
         let mut fds = Some(anc.fds);
         loop {
             let r = wait(&[&q.wq], dl, || {
+                let shut_wr = self.inner.lock().shut_wr;
                 let mut s = q.st.lock();
-                if s.closed || s.no_read {
+                if s.closed || s.no_read || shut_wr {
                     return Some(Err(EPIPE));
                 }
                 let room = CAP.saturating_sub(s.bytes);
@@ -1113,8 +1114,8 @@ impl Node for UnixSocket {
         let i = self.inner.lock();
         // Our receive queue is the peer's send queue (`tx` there): never hold
         // both, or two ends polling at once on two CPUs deadlock.
-        // `no_rd`, `no_wr`: Linux's RCV_SHUTDOWN and SEND_SHUTDOWN, which
-        // the peer's shutdown sets the other way round on a connection.
+        // `no_rd`: Linux's RCV_SHUTDOWN. As SEND_SHUTDOWN, the peer's
+        // shutdown sets it too, the other way round, on a connection.
         let (readable, no_rd) = {
             let rx = self.rx.st.lock();
             let no_rd = rx.eof || i.shut_rd;

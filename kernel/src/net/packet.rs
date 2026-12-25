@@ -237,7 +237,7 @@ impl PacketSocket {
                 packets: 0,
                 drops: 0,
                 ring: None,
-                rcvbuf: RCVBUF,
+                rcvbuf: super::sockopt::RMEM_DEFAULT.load(Ordering::Relaxed) as usize,
                 fanout: None,
                 rollover: None,
             }),

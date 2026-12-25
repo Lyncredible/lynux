@@ -13,6 +13,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -95,6 +96,9 @@ static void un(const char *what, int ty, int how, int ours) {
     close(s[1]);
 }
 
+static volatile int pipes;
+static void on_pipe(int s) { pipes++; }
+
 int main(void) {
     setbuf(stdout, NULL);
     mkdir("/proc", 0755);
@@ -149,23 +153,48 @@ int main(void) {
         for (int ours = 0; ours < 2; ours++)
             for (int how = 0; how < 3; how++)
                 un(ty[t], t, how, ours);
+    // SIGPIPE comes from streams only.
+    signal(SIGPIPE, on_pipe);
+    for (int t = 1; t <= 5; t += t == 1 ? 1 : 3)
+        for (int k = 0; k < 3; k++) {
+            int v[2];
+            socketpair(AF_UNIX, t, 0, v);
+            if (k == 2)
+                close(v[1]);
+            else
+                shutdown(v[k ? 0 : 1], k ? SHUT_WR : SHUT_RD);
+            static const char *const how[] = {"peer won't read", "own shut", "peer closed"};
+            pipes = 0;
+            printf("signals, %s, %s:", ty[t], how[k]);
+            printf(" send %s", err(send(v[0], "x", 1, 0)));
+            printf(" %d, empty %s", pipes, err(send(v[0], "", 0, 0)));
+            printf(" %d, write %s", pipes, err(write(v[0], "x", 1)));
+            struct iovec io[2] = {{"a", 1}, {"b", 1}};
+            printf(" %d, writev %s", pipes, err(writev(v[0], io, 2)));
+            int pp[2];
+            pipe(pp);
+            write(pp[1], "z", 1);
+            printf(" %d, splice %s", pipes, err(splice(pp[0], 0, v[0], 0, 1, 0)));
+            printf(" %d\n", pipes);
+            close(pp[0]);
+        }
     // Waiting when it happens.
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         static char big[4 << 20];
         int v[2];
         socketpair(AF_UNIX, k == 1 ? SOCK_DGRAM : SOCK_STREAM, 0, v);
         if (fork() == 0) {
             usleep(200000);
-            shutdown(k == 3 ? v[1] : v[0], k == 2 ? SHUT_WR : SHUT_RD);
+            shutdown(k == 3 ? v[1] : v[0], k == 2 || k == 4 ? SHUT_WR : SHUT_RD);
             _exit(0);
         }
         alarm(20);
         // A reader shut down by itself (stream, dgram), or whose peer won't
-        // write; a sender whose peer won't read.
-        long r = k == 3 ? send(v[0], big, sizeof big, MSG_NOSIGNAL) : recv(v[k == 2], z, 8, 0);
+        // write; a sender whose peer won't read, or that won't write itself.
+        long r = k >= 3 ? send(v[0], big, sizeof big, MSG_NOSIGNAL) : recv(v[k == 2], z, 8, 0);
         alarm(0);
         printf("waiting %d: %s %d\n", k, err(r), r > 0 && r < sizeof big);
-        if (k == 3)
+        if (k >= 3)
             printf("then: %s\n", err(send(v[0], big, 1, MSG_NOSIGNAL)));
     }
     if (fork() == 0) {

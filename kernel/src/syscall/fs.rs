@@ -599,10 +599,7 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
         let n = match n {
             Ok(n) => n,
             Err(EPIPE) => {
-                crate::task::signal::send_thread(
-                    &crate::task::current_arc(),
-                    crate::task::signal::SIGPIPE,
-                );
+                super::net::sigpipe(f);
                 if total > 0 {
                     break;
                 }
@@ -851,10 +848,7 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
         };
         return match r {
             Err(EPIPE) => {
-                crate::task::signal::send_thread(
-                    &crate::task::current_arc(),
-                    crate::task::signal::SIGPIPE,
-                );
+                super::net::sigpipe(f);
                 Err(EPIPE)
             }
             r => r.map(|n| n as u64),
@@ -2200,7 +2194,12 @@ pub fn sys_splice(
                 }
             }
             match err {
-                Some(e) if done == 0 => splice_pipe_err(Err(e)),
+                Some(e) if done == 0 => {
+                    if e == EPIPE {
+                        super::net::sigpipe(&dst);
+                    }
+                    Err(e)
+                }
                 _ => Ok(done as u64),
             }
         }
