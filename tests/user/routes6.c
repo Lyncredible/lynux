@@ -248,6 +248,13 @@ static void proc(void) {
         printf("  P %.32s %.2s %.32s %.8s %s", b, b + 33, b + 72, b + 105, b + 132);
     if (f)
         fclose(f);
+    // Not the allocations and dst entries. Before the new namespace, routes
+    // may have been discarded at boot.
+    f = fopen("/proc/net/rt6_stats", "r");
+    if (f && fgets(b, sizeof b, f))
+        printf("  P %.9s %.4s %.4s\n", b, b + 15, dev == 1 ? b + 30 : "");
+    if (f)
+        fclose(f);
 }
 #define NEW (NLM_F_CREATE | NLM_F_EXCL)
 #define ADD(f, x) printf("add %x %s: %s\n", f, x, name(rt(RTM_NEWROUTE, f, x))), news()
@@ -415,6 +422,7 @@ static void wire(void) {
     puts("eth0 up");
     news();
     dump();
+    proc();
     dev = 1;
 }
 
@@ -539,6 +547,7 @@ int main(void) {
     addr(RTM_DELADDR, "fd00::1", 64);
     puts("without any");
     dump();
+    proc();
     ADD(NEW, "fd43::/64 type 7");
     ADD(NEW, "fd43::/64 type 7 metric 9 via 2001:db8::1");
     flags("lo", 0, IFF_UP);

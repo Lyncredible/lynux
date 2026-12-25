@@ -465,8 +465,8 @@ fn ipv6_route(ns: &NetNs) -> String {
 /// rt6_stats: fib nodes, route nodes, allocated, entries, cache, dst
 /// entries, discarded (Linux's fib6_stats).
 fn rt6_stats(ns: &NetNs) -> String {
-    let n = ns.fib6.lock().iter().count();
-    format!("{n:04x} {n:04x} 0000 {n:04x} 0000 0000 0000\n")
+    let [nodes, with, n, gone] = ns.fib6.lock().stats();
+    format!("{nodes:04x} {with:04x} 0000 {n:04x} 0000 0000 {gone:04x}\n")
 }
 
 /// The IPv4 FIB trie: the main table's routes and the local table's

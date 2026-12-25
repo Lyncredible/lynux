@@ -164,6 +164,8 @@ pub struct Fib6 {
     own: Vec<Entry>,
     /// The tables made for routes; they stay.
     tables: Vec<u32>,
+    /// How many routes were removed (fib_discarded_routes).
+    gone: usize,
 }
 
 impl Fib6 {
@@ -178,6 +180,32 @@ impl Fib6 {
         v.sort_by_key(|t| (t & 0xff, *t));
         v.dedup();
         v
+    }
+
+    /// rt6_stats: the nodes of the tables' trees but for their roots, those
+    /// with routes, the routes, and the removed ones.
+    pub fn stats(&self) -> [usize; 4] {
+        let (mut nodes, mut with) = (0, 0);
+        for t in self.tables() {
+            let mut own: Vec<(u128, u8)> = (self.list.iter())
+                .filter(|e| e.table == t && e.dst.prefix_len() != 0)
+                .map(|e| (e.dst.address().to_bits(), e.dst.prefix_len()))
+                .collect();
+            own.sort();
+            own.dedup();
+            with += own.len();
+            // Where two branches meet there is a node, too.
+            let mut all = own.clone();
+            all.extend(own.windows(2).filter_map(|w| {
+                let common = (w[0].0 ^ w[1].0).leading_zeros() as u8;
+                let plen = common.min(w[0].1).min(w[1].1);
+                (plen != 0).then_some((w[0].0 & bits(plen), plen))
+            }));
+            all.sort();
+            all.dedup();
+            nodes += all.len();
+        }
+        [nodes, with, self.list.len(), self.gone]
     }
 
     fn span(&self, p: Place) -> core::ops::Range<usize> {
@@ -315,10 +343,12 @@ impl Fib6 {
         };
         let whole = m.all && m.gw.is_none();
         let hops = if whole { self.hops(i) } else { Vec::new() };
+        let n = self.list.len();
         let old = self.list.remove(i);
         if whole {
             self.list.retain(|e| !e.sibling(&old));
         }
+        self.gone += n - self.list.len();
         Ok(old.route(hops))
     }
 
@@ -599,11 +629,13 @@ impl NetNs {
         let mut fib = self.fib6.lock();
         let own = own_routes(links);
         let old = core::mem::take(&mut fib.own);
+        let n = fib.list.len();
         for o in old.iter().filter(|o| !own.contains(o)) {
             fib.list.retain(|e| e != o);
         }
         // fib6_ifdown.
         (fib.list).retain(|e| links.iter().any(|l| l.index == e.oif && l.up));
+        fib.gone += n - fib.list.len();
         // rt6_remove_prefsrc.
         for e in fib.list.iter_mut() {
             e.src = e.src.filter(|s| is_own(links, *s, e.oif));
