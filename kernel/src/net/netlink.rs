@@ -709,6 +709,11 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 let mut ls = ns.links.lock();
                 let total: usize = ls.iter().map(|l| l.addrs.len()).sum();
                 let l = ls.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
+                if own == IpAddress::Ipv6(core::net::Ipv6Addr::LOCALHOST)
+                    && l.flags & super::IFF_LOOPBACK == 0
+                {
+                    return Err(EADDRNOTAVAIL);
+                }
                 let mut new = Addr::new(IpCidr::new(own, plen), label.as_deref().unwrap_or(l.name));
                 new.life = life;
                 new.metric = int(IFA_RT_PRIORITY).unwrap_or(0);
