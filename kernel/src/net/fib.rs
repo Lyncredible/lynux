@@ -419,27 +419,26 @@ fn select(links: &[Link], oif: u32, dst: Option<Ipv4Addr>, scope: u8) -> Option<
 /// What the local table says of `ip`: this host's (with the address to
 /// send from), or a broadcast address; and on which interface.
 fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
-    let up = links
-        .iter()
-        .filter(|l| l.up && (oif == 0 || l.index == oif));
+    let on = links.iter().filter(|l| oif == 0 || l.index == oif);
     let hit = |ty, l: &Link, src| Hit {
         ty,
         oif: l.index,
         gw: None,
         src: Some(src),
     };
-    for l in up.clone() {
-        if v4s(l).any(|(a, _)| a == ip) {
-            return Some(hit(LOCAL, l, ip));
+    // An address stays this host's while its interface is down.
+    for l in on.clone() {
+        if let Some((_, a)) = v4s(l).find(|(a, _)| *a == ip) {
+            return Some(hit(LOCAL, l, super::addr::primary(l, a).unwrap_or(ip)));
         }
     }
-    for l in up {
+    for l in on {
         for (a, rec) in v4s(l) {
-            if rec.broadcasts().any(|b| b == ip) {
+            if l.up && rec.broadcasts().any(|b| b == ip) {
                 return Some(hit(BROADCAST, l, a));
             }
             // lo's subnets are local throughout.
-            if l.flags & IFF_LOOPBACK != 0 && rec.contains_addr(&ip.into()) {
+            if l.flags & IFF_LOOPBACK != 0 && rec.routed && rec.contains_addr(&ip.into()) {
                 return Some(hit(LOCAL, l, a));
             }
         }

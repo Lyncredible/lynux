@@ -233,7 +233,10 @@ fn lo_addrs() -> Vec<addr::Addr> {
     let mut v6 = addr::Addr::new(IpCidr::new(core::net::Ipv6Addr::LOCALHOST.into(), 128), "");
     v6.proto = IFAPROT_KERNEL_LO;
     alloc::vec![
-        addr::Addr::new(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8), "lo"),
+        addr::Addr {
+            routed: true,
+            ..addr::Addr::new(IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8), "lo")
+        },
         v6,
     ]
 }
@@ -402,7 +405,8 @@ impl NetNs {
         )
     }
 
-    /// Put the addresses of up interfaces on the stack.
+    /// Put the interfaces' addresses on the stack. This host reaches those of
+    /// a down one too, by lo.
     pub(crate) fn sync_addrs(&self) {
         let (links, made) = {
             let links = self.links.lock();
@@ -410,9 +414,10 @@ impl NetNs {
             let made = self.addrs_made.fetch_add(1, Ordering::Relaxed) + 1;
             (links.clone(), made)
         };
+        let lo_up = (links.iter()).any(|l| l.up && l.flags & IFF_LOOPBACK != 0);
         let v4 = links
             .iter()
-            .filter(|l| l.up)
+            .filter(|l| l.up || lo_up)
             .flat_map(|l| l.addrs.iter())
             .filter_map(|c| match c.cidr {
                 IpCidr::Ipv4(c) if IpAddress::Ipv4(c.address()).is_unicast() => {
@@ -423,7 +428,7 @@ impl NetNs {
             .collect();
         let v6 = links
             .iter()
-            .filter(|l| l.up)
+            .filter(|l| l.up || lo_up)
             .flat_map(|l| l.addrs.iter())
             .filter_map(|c| match c.cidr {
                 IpCidr::Ipv6(v) if c.usable() && IpAddress::Ipv6(v.address()).is_unicast() => {
@@ -452,23 +457,36 @@ impl NetNs {
             s.iface.update_ip_addrs(|a| {
                 a.clear();
                 // smoltcp holds unicast addresses only (it panics on others).
-                for l in links.iter().filter(|l| l.up) {
+                for l in links.iter().filter(|l| l.up || lo_up) {
                     for c in l
                         .addrs
                         .iter()
                         .filter(|c| c.usable() && c.address().is_unicast())
                     {
-                        let _ = a.push(c.cidr);
+                        // Not its subnet, if it is down.
+                        let whole = match c.address() {
+                            IpAddress::Ipv4(_) => 32,
+                            IpAddress::Ipv6(_) => 128,
+                        };
+                        let _ = a.push(match l.up {
+                            true => c.cidr,
+                            false => IpCidr::new(c.address(), whole),
+                        });
                     }
                 }
                 // Further 127/8 addresses, while lo has 127.0.0.1/8 (as
                 // many as the stack has room for).
+                // The same for those of its other subnets.
                 let lo8 = IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8);
-                if a.contains(&lo8) {
-                    for k in extra.iter() {
-                        if a.push(IpCidr::new(Ipv4Addr::from(*k).into(), 8)).is_ok() {
-                            v4.push(*k);
-                        }
+                let has8 = a.contains(&lo8);
+                for k in extra.iter() {
+                    let ip = Ipv4Addr::from(*k);
+                    let on = match ip.is_loopback() {
+                        true => has8,
+                        false => lo_up && addr::on_lo(&links, ip) && !v4.contains(k),
+                    };
+                    if on && a.push(held(ip)).is_ok() {
+                        v4.push(*k);
                     }
                 }
             });
@@ -527,6 +545,11 @@ impl NetNs {
     pub fn is_local(&self, ip: smoltcp::wire::IpAddress) -> bool {
         match ip {
             smoltcp::wire::IpAddress::Ipv4(a) if a.is_loopback() => true,
+            IpAddress::Ipv4(a) => {
+                let links = self.links.lock();
+                let own = |l: &Link| l.addrs.iter().any(|o| o.address() == ip);
+                links.iter().any(own) || addr::on_lo(&links, a)
+            }
             _ => self.with(|s| s.iface.has_ip_addr(ip)),
         }
     }
@@ -652,7 +675,7 @@ impl NetNs {
     pub fn routable(&self, ip: IpAddress) -> crate::errno::KResult<()> {
         match ip {
             IpAddress::Ipv4(a) => self.route(a, 0).map(|_| ()),
-            IpAddress::Ipv6(a) => self.route6(a, 0).map(|_| ()),
+            IpAddress::Ipv6(a) => self.way6(a, 0).map(|_| ()),
         }
     }
 
@@ -660,7 +683,7 @@ impl NetNs {
     pub fn lost(&self, ip: IpAddress) -> bool {
         match ip {
             IpAddress::Ipv4(a) if !a.is_loopback() && self.owner(ip).is_none() => {
-                (self.route(a, 0)).is_ok_and(|h| self.is_loopback_link(h.oif))
+                (self.route(a, 0)).is_ok_and(|h| h.ty != fib::LOCAL && self.is_loopback_link(h.oif))
             }
             _ => false,
         }
@@ -752,6 +775,7 @@ pub fn init() {
     };
     let mut eth = addr::Addr::new(IpCidr::new(LOCAL_IP.into(), 24), "eth0");
     eth.broadcast = eth.subnet_broadcast().unwrap_or(eth.broadcast);
+    eth.routed = true;
     let eth0 = Link {
         name: "eth0",
         index: 2,
@@ -929,7 +953,7 @@ impl Stack {
         if self.iface.ip_addrs().contains(&lo8) {
             let mut ok = false;
             self.iface.update_ip_addrs(|v| {
-                ok = v.push(IpCidr::new(a.into(), 8)).is_ok();
+                ok = v.push(held(a)).is_ok();
             });
             if !ok {
                 return Err(crate::errno::EADDRNOTAVAIL);
@@ -947,7 +971,7 @@ impl Stack {
             Some(n) if *n > 1 => *n -= 1,
             Some(_) => {
                 self.lo_extra.remove(&k);
-                let c = IpCidr::new(a.into(), 8);
+                let c = held(a);
                 self.iface.update_ip_addrs(|v| v.retain(|x| *x != c));
                 self.dev.remove_local(k);
             }
@@ -1140,7 +1164,12 @@ pub fn tick() {
     }
 }
 
-/// A socket's holds on 127/8 addresses besides 127.0.0.1 (Stack::hold_lo):
+/// How the stack has a held address of lo's subnets.
+fn held(a: Ipv4Addr) -> IpCidr {
+    IpCidr::new(a.into(), if a.is_loopback() { 8 } else { 32 })
+}
+
+/// A socket's holds on addresses in lo's subnets besides its own (Stack::hold_lo):
 /// taken when it binds, connects or sends to one, kept while it lives.
 #[derive(Default)]
 pub(crate) struct LoHolds(SpinLock<Vec<Ipv4Addr>>);
@@ -1150,8 +1179,15 @@ impl LoHolds {
         let IpAddress::Ipv4(a) = ip else {
             return Ok(());
         };
-        if !a.is_loopback() || a == Ipv4Addr::LOCALHOST {
+        if a == Ipv4Addr::LOCALHOST {
             return Ok(());
+        }
+        if !a.is_loopback() {
+            let links = ns.links.lock();
+            let own = |l: &Link| l.addrs.iter().any(|o| o.address() == ip);
+            if links.iter().any(own) || !addr::on_lo(&links, a) {
+                return Ok(());
+            }
         }
         let mut v = self.0.lock();
         if v.contains(&a) {

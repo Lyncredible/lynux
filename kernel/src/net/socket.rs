@@ -1754,8 +1754,14 @@ impl InetSocket {
     /// source is then picked on the interface (inet_select_addr).
     fn oif_route(&self, dst: IpAddress, ctl: &mut SendCtl) -> KResult<OifRoute> {
         if let IpAddress::Ipv6(a) = dst {
-            self.ns.route6(a, ctl.oif)?;
-            return Ok(OifRoute::Normal);
+            let e = self.ns.way6(a, ctl.oif)?;
+            // This host's address by another's route: lost on the wire.
+            let lost = e.ty != super::fib::LOCAL && self.ns.is_local(dst);
+            return Ok(if lost {
+                OifRoute::Lost
+            } else {
+                OifRoute::Normal
+            });
         }
         let owner = self.ns.owner(dst);
         if owner == Some(ctl.oif) || owner.is_none() && self.routed_by(dst, ctl.oif) {
@@ -3136,10 +3142,18 @@ impl SocketOps for InetSocket {
                 return Err(e);
             }
             let mut local = local;
+            // The route's source, also if the stack has no way there now.
+            if let (IpAddress::Ipv4(a), None) = (remote.addr, st.bound) {
+                let r = self
+                    .ns
+                    .route(a, self.dev())
+                    .or_else(|_| self.ns.route(a, 0));
+                local.addr = r.ok().and_then(|r| r.src).map(IpAddress::Ipv4);
+            }
             if let IpAddress::Ipv6(a) = remote.addr {
                 match st.bound {
                     None => local.addr = Some(self.ns.source6(a, self.dev())?),
-                    Some(_) => _ = self.ns.route6(a, self.dev())?,
+                    Some(_) => _ = self.ns.way6(a, self.dev())?,
                 }
             }
             let port = st.port;

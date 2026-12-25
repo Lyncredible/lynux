@@ -357,7 +357,7 @@ impl SocketOps for IcmpSocket {
             let dev = self.timeouts.opts.dev();
             let mut st = self.st.lock();
             match st.bound.or(st.local) {
-                Some(_) => _ = self.ns.route6(a, dev)?,
+                Some(_) => _ = self.ns.way6(a, dev)?,
                 // Kept until a disconnect.
                 None => st.local = Some(self.ns.source6(a, dev)?),
             }
@@ -403,7 +403,7 @@ impl SocketOps for IcmpSocket {
             if oif == 0 && super::scope::needs_scope(a) {
                 return Err(EINVAL);
             }
-            self.ns.route6(a, oif)?;
+            self.ns.way6(a, oif)?;
         } else {
             self.ns.routable(dest)?;
         }

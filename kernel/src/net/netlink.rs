@@ -1400,8 +1400,8 @@ pub(super) fn fib_route(e: &fib::Entry) -> Route {
     }
 }
 
-/// The IPv4 local table: for each up interface's IPv4 address its host route,
-/// and once per prefix the broadcast route (and on lo the prefix as
+/// The IPv4 local table: for each IPv4 address its host route, and once per
+/// prefix the broadcast route, if the interface is up (and on lo the prefix as
 /// local). In key order, longer prefixes first (Linux fib_add_ifaddr,
 /// fib_table_dump).
 pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
@@ -1424,28 +1424,22 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
         from: None,
     };
     let mut v4 = Vec::new();
-    for l in links.iter().filter(|l| l.up) {
+    for l in links {
         let mut prefixes = Vec::new();
         for c in &l.addrs {
+            let (addr, src) = (c, super::addr::primary(l, c).map(IpAddress::Ipv4));
             match c.cidr {
                 IpCidr::Ipv4(c) => {
                     let a = c.address();
                     let host = IpCidr::new(IpAddress::Ipv4(a), 32);
-                    v4.push(route(
-                        2,
-                        RTN_LOCAL,
-                        RT_SCOPE_HOST,
-                        host,
-                        Some(a.into()),
-                        l.index,
-                    ));
+                    v4.push(route(2, RTN_LOCAL, RT_SCOPE_HOST, host, src, l.index));
                     let net = c.network();
                     if prefixes.contains(&net) {
                         continue;
                     }
                     prefixes.push(net);
                     let plen = c.prefix_len();
-                    if l.flags & IFF_LOOPBACK != 0 && plen < 32 {
+                    if l.flags & IFF_LOOPBACK != 0 && plen < 32 && addr.routed {
                         let n = IpCidr::Ipv4(net);
                         v4.push(route(
                             2,
@@ -1456,7 +1450,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
                             l.index,
                         ));
                     }
-                    if plen < 31 {
+                    if plen < 31 && l.up {
                         let m = u32::MAX >> plen;
                         let b = Ipv4Addr::from(u32::from_be_bytes(a.octets()) | m);
                         let bc = IpCidr::new(IpAddress::Ipv4(b), 32);

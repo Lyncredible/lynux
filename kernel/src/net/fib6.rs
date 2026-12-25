@@ -542,18 +542,18 @@ fn lo(links: &[Link]) -> u32 {
 }
 
 /// The kernel's routes for the up interfaces: multicast, and for each
-/// address its subnet and itself (addrconf_add_mroute, addrconf_prefix_route,
+/// address its subnet and itself, which also a down interface has (addrconf_add_mroute, addrconf_prefix_route,
 /// addrconf_f6i_alloc).
 pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
     let mut v: Vec<Entry> = Vec::new();
-    for l in links.iter().filter(|l| l.up && l.ipv6) {
+    for l in links.iter().filter(|l| l.ipv6) {
         let own = |ip, plen| Entry {
             proto: PROTO_KERNEL,
             metric: OWN_METRIC,
             oif: l.index,
             ..Entry::new(ip, plen)
         };
-        if !is_lo(l) {
+        if !is_lo(l) && l.up {
             v.push(Entry {
                 table: LOCAL_TABLE,
                 ty: MULTICAST,
@@ -567,7 +567,8 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
             }
             e.refuse = is_lo(l);
             let shared = |o: &Entry| (o.table, o.dst, o.oif) == (e.table, e.dst, e.oif);
-            if !(ip.is_loopback() && is_lo(l))
+            if l.up
+                && !(ip.is_loopback() && is_lo(l))
                 && a.given & NOPREFIXROUTE == 0
                 && !a.auto
                 && !v.iter().any(shared)
@@ -590,7 +591,7 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
                 metric: 0,
                 ..own(network(ip, a.prefix_len()).address(), 128)
             };
-            let router = l.forwarding && !is_lo(l) && a.prefix_len() < 127;
+            let router = l.up && l.forwarding && !is_lo(l) && a.prefix_len() < 127;
             if router && !subnet.dst.address().is_unspecified() && !v.contains(&subnet) {
                 v.push(subnet);
             }
@@ -644,7 +645,7 @@ fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
     let near = dst.is_multicast() || dst.is_unicast_link_local();
     let want = scope(dst);
     let mut best = None;
-    for l in (links.iter()).filter(|l| l.up && (!near || l.index == oif)) {
+    for l in (links.iter()).filter(|l| !near || l.index == oif) {
         for (ip, a) in v6s(l).filter(|(_, a)| a.usable()) {
             let s = scope(ip);
             let common = (ip.to_bits() ^ dst.to_bits()).leading_zeros();
@@ -757,6 +758,18 @@ impl NetNs {
             e.oif = lo(&links);
         }
         Ok(e)
+    }
+
+    /// `route6` for a packet without a source address, which Linux looks for
+    /// first (ip6_dst_lookup_tail): EADDRNOTAVAIL if there is none at all.
+    pub fn way6(&self, dst: Ipv6Addr, oif: u32) -> KResult<Entry> {
+        self.route6(dst, oif).map_err(|e| {
+            let links = self.links.lock();
+            match links.iter().any(|l| v6s(l).any(|(_, a)| a.usable())) {
+                true => e,
+                false => EADDRNOTAVAIL,
+            }
+        })
     }
 
     pub fn add_route6(&self, mut e: Entry, how: How, by: Cause) -> Result<(), Fail> {

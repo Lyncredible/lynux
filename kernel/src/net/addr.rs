@@ -95,6 +95,9 @@ pub struct Addr {
     pub dad: Dad,
     /// IPv6: made from an advertised prefix, whose route isn't its own.
     pub auto: bool,
+    /// IPv4: it was there with its interface up, which gave it more than the
+    /// route to itself (fib_add_ifaddr). lo's subnets then stay local.
+    pub routed: bool,
 }
 
 impl core::ops::Deref for Addr {
@@ -133,6 +136,7 @@ impl Addr {
             proto: 0,
             dad: Dad::Done,
             auto: false,
+            routed: false,
         }
     }
 
@@ -404,7 +408,8 @@ impl NetNs {
     }
 
     /// Add an address to `l`. `sync_addrs` is to follow.
-    pub(super) fn put_addr(&self, l: &mut Link, a: Addr, by: Cause) -> KResult<()> {
+    pub(super) fn put_addr(&self, l: &mut Link, mut a: Addr, by: Cause) -> KResult<()> {
+        a.routed = l.up;
         let was = rtnotify::routes_of(l);
         let (cidr, peer, n) = (a.cidr, a.peer, l.addrs.len());
         insert(&mut l.addrs, a)?;
@@ -458,6 +463,20 @@ impl NetNs {
         let first = first.min(self.routes6_end());
         (self.addrs_end).store(first, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// The primary address of `a`'s subnet on `l`, maybe itself.
+pub(super) fn primary(l: &Link, a: &Addr) -> Option<Ipv4Addr> {
+    let first = |o: &&Addr| !o.secondary && o.same_subnet(a);
+    let p = l.addrs.iter().filter(|_| a.secondary).find(first);
+    Some(p.unwrap_or(a).v4()?.0)
+}
+
+/// Whether `ip` is in a subnet of lo's, all of which is local.
+pub(super) fn on_lo(links: &[Link], ip: Ipv4Addr) -> bool {
+    let lo = links.iter().filter(|l| l.flags & super::IFF_LOOPBACK != 0);
+    let has = |a: &Addr| a.routed && a.v4().is_some() && a.contains_addr(&ip.into());
+    lo.flat_map(|l| &l.addrs).any(has)
 }
 
 /// The first IPv4 address labelled so.
