@@ -59,7 +59,7 @@ type x command):
   In-kernel test `martian`.
 - [ ] No IPv6 duplicate address detection (no tentative addresses), no
   IFA_F_MCAUTOJOIN or temporary addresses, no link-local addresses or router
-  advertisements on eth0; the source choice ignores deprecated addresses.
+  advertisements on eth0.
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.
