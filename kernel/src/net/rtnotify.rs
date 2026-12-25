@@ -69,14 +69,18 @@ impl NetNs {
         self.notes.lock().push(Note(group, m));
     }
 
-    /// Send what was noted. Not with `links` or `fib` locked.
+    /// Send what was noted. Not with `links` or `fib` locked. Once back, the
+    /// caller's own are out, even if another thread took them.
     pub(super) fn send_notes(&self) {
-        let notes = core::mem::take(&mut *self.notes.lock());
-        if notes.is_empty() {
-            return;
-        }
-        for Note(group, m) in notes {
-            netlink::publish(self.id, group, &m);
+        {
+            let _order = self.sending.lock();
+            let notes = core::mem::take(&mut *self.notes.lock());
+            if notes.is_empty() {
+                return;
+            }
+            for Note(group, m) in notes {
+                netlink::publish(self.id, group, &m);
+            }
         }
         super::wake();
     }

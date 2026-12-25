@@ -189,6 +189,9 @@ pub struct NetNs {
     addrs_end: core::sync::atomic::AtomicU64,
     /// Notifications to send once the locks above are free.
     notes: SpinLock<Vec<rtnotify::Note>>,
+    /// Held while sending those, so that they stay in order. Taken before
+    /// `notes`, never with `links`, `fib` or the stack locked.
+    sending: SpinLock<()>,
     /// Counts the address lists made for the stack, under `links`.
     addrs_made: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
@@ -347,6 +350,7 @@ impl NetNs {
             addrs_end: core::sync::atomic::AtomicU64::new(u64::MAX),
             addrs_made: core::sync::atomic::AtomicU64::new(0),
             notes: SpinLock::new(Vec::new()),
+            sending: SpinLock::new(()),
             fib: SpinLock::new(fib::Fib::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),

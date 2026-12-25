@@ -220,8 +220,8 @@ int main(void) {
         if (o != 1 && o != 2)
             v = 0, setsockopt(mon, SOL_NETLINK, o, &v, sizeof v);
     }
-    int bad[] = {0, -1, 1000};
-    for (int i = 0; i < 3; i++)
+    int bad[] = {0, -1, 1000, 40, 39, 37, 36, 33};
+    for (int i = 0; i < 8; i++)
         printf("option group %d: %s\n", bad[i], err(setsockopt(mon, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &bad[i], 4)));
     printf("option short: %s\n", err(setsockopt(mon, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, 2)));
     // The group in a control message.
@@ -252,5 +252,46 @@ int main(void) {
     poll(&pf, 1, 0);
     printf("\noption overrun: poll %x, first %s", pf.revents, err(recv(mon, d, sizeof d, MSG_DONTWAIT)));
     printf(", then %s\n", err(recv(mon, d, sizeof d, MSG_DONTWAIT)));
+    // Nothing more until all of it is read, though there is room again.
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; k == 0 && i < 20; i++)
+            recv(mon, d, sizeof d, MSG_DONTWAIT);
+        q.ifr_mtu = 5000 + k;
+        ioctl(s, SIOCSIFMTU, &q);
+        int last = 0, bad = 0, r;
+        while ((r = recv(mon, d, sizeof d, MSG_DONTWAIT)) > 0 || errno == ENOBUFS) {
+            if (r < 0) {
+                bad++;
+                continue;
+            }
+            struct nlmsghdr *h = (void *)d;
+            struct ifinfomsg *m = NLMSG_DATA(h);
+            int l = h->nlmsg_len - NLMSG_LENGTH(sizeof *m);
+            for (struct rtattr *t = IFLA_RTA(m); RTA_OK(t, l); t = RTA_NEXT(t, l))
+                if (t->rta_type == IFLA_MTU)
+                    last = *(int *)RTA_DATA(t);
+        }
+        printf("option change %d: %s, errors %d\n", k, last == q.ifr_mtu ? "heard" : "missed", bad);
+    }
+    for (int i = 0; i < 2000; i++) {
+        q.ifr_mtu = 2000 + i;
+        ioctl(s, SIOCSIFMTU, &q);
+    }
+    int se;
+    socklen_t sl = sizeof se;
+    getsockopt(mon, SOL_SOCKET, SO_ERROR, &se, &sl);
+    printf("option SO_ERROR: %s", se ? strerrorname_np(se) : "0");
+    printf(", recv %s\n", err(recv(mon, d, sizeof d, MSG_DONTWAIT)));
+    // Groups that need CAP_NET_ADMIN.
+    seteuid(1000);
+    for (g = 29; g <= 32; g++) {
+        int u = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        printf("option user joins %d: %s", g, err(setsockopt(u, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, 4)));
+        struct sockaddr_nl b = {.nl_family = AF_NETLINK, .nl_groups = 1u << (g - 1)};
+        close(u);
+        u = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        printf(", binds %s\n", err(bind(u, (void *)&b, sizeof b)));
+        close(u);
+    }
     puts("TEST PASS rtmon");
 }

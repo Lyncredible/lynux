@@ -67,7 +67,7 @@ type x command):
   keeps them, and tells of one added meanwhile).
 - [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
   others). NETLINK_CAP_ACK, EXT_ACK, GET_STRICT_CHK, BROADCAST_ERROR and
-  LISTEN_ALL_NSID are kept, not acted on.
+  LISTEN_ALL_NSID are kept, not acted on; NLM_F_ECHO is ignored.
 - [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
   on). What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.

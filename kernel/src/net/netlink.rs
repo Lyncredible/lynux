@@ -114,8 +114,10 @@ const NETLINK_LIST_MEMBERSHIPS: i32 = 9;
 /// The options that are on or off: PKTINFO, BROADCAST_ERROR, NO_ENOBUFS,
 /// LISTEN_ALL_NSID, CAP_ACK, EXT_ACK and GET_STRICT_CHK.
 const NETLINK_FLAGS: [i32; 7] = [3, 4, 5, 8, 10, 11, 12];
-/// The last rtnetlink multicast group (RTNLGRP_STATS).
-const RTNLGRP_MAX: u32 = 36;
+/// The last rtnetlink multicast group (RTNLGRP_IPV6_ACADDR).
+const RTNLGRP_MAX: u32 = 39;
+/// The groups that need CAP_NET_ADMIN: RTNLGRP_IPV4_MROUTE_R and IPV6's.
+const RTNLGRP_ADMIN: u64 = 1 << 29 | 1 << 30;
 
 /// Give `d` to each bound socket of namespace `net_id` in `group`
 /// (netlink_broadcast). One without room for it is told so instead. As on
@@ -138,8 +140,12 @@ pub(super) fn publish(net_id: u64, group: u32, d: &[u8]) {
         };
         let d = d[..k.min(d.len())].to_vec();
         let mut i = s.inner.lock();
-        if i.queued + i.reserved + d.len() > RCVBUF {
-            i.overrun |= i.opts & 1 << NETLINK_NO_ENOBUFS == 0;
+        if i.congested || i.queued + i.reserved + d.len() > RCVBUF {
+            // netlink_overrun
+            if i.opts & 1 << NETLINK_NO_ENOBUFS == 0 && !i.congested {
+                i.congested = true;
+                i.overrun = true;
+            }
         } else {
             i.queued += d.len();
             i.rx.push_back((d, group));
@@ -244,6 +250,8 @@ struct Inner {
     rx: VecDeque<(Vec<u8>, u32)>,
     /// Notifications were lost: the next receive says ENOBUFS.
     overrun: bool,
+    /// Since then the queue hasn't been empty; no more are taken.
+    congested: bool,
     /// NETLINK_PKTINFO and other options that are on, by number.
     opts: u32,
     queued: usize,
@@ -283,6 +291,7 @@ impl NetlinkSocket {
                 groups: 0,
                 rx: VecDeque::new(),
                 overrun: false,
+                congested: false,
                 opts: 0,
                 queued: 0,
                 reserved: 0,
@@ -384,6 +393,7 @@ impl NetlinkSocket {
                     // limit: wake it when this read is what frees room.
                     let full = i.queued + i.reserved > RCVBUF;
                     i.queued = i.queued.saturating_sub(m.len());
+                    i.congested &= !i.rx.is_empty();
                     if full {
                         drop(i);
                         super::wake();
@@ -1228,6 +1238,9 @@ impl SocketOps for NetlinkSocket {
         let SockAddr::Netlink(pid, groups) = addr else {
             return Err(EINVAL);
         };
+        if groups as u64 & RTNLGRP_ADMIN != 0 {
+            admin(&self.ns)?;
+        }
         let mut i = self.inner.lock();
         self.bind_pid(&mut i, pid)?;
         // The groups past 32 are only joined one by one.
@@ -1327,6 +1340,9 @@ impl SocketOps for NetlinkSocket {
                     return Err(EINVAL);
                 }
                 let bit = 1u64 << (val - 1);
+                if name == NETLINK_ADD_MEMBERSHIP && bit & RTNLGRP_ADMIN != 0 {
+                    admin(&self.ns)?;
+                }
                 let mut i = self.inner.lock();
                 match name {
                     NETLINK_ADD_MEMBERSHIP => i.groups |= bit,
@@ -1350,8 +1366,12 @@ impl SocketOps for NetlinkSocket {
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
         Ok(match (level, name) {
-            (1, 3) => int_opt(self.ty as i32),         // SO_TYPE
-            (1, 4) => int_opt(0),                      // SO_ERROR
+            (1, 3) => int_opt(self.ty as i32), // SO_TYPE
+            // SO_ERROR
+            (1, 4) => match core::mem::take(&mut self.inner.lock().overrun) {
+                true => int_opt(ENOBUFS.0),
+                false => int_opt(0),
+            },
             (1, 7) | (1, 8) => int_opt(RCVBUF as i32), // SO_SNDBUF/RCVBUF
             (1, 38) => int_opt(self.proto as i32),     // SO_PROTOCOL
             (1, 39) => int_opt(AF_NETLINK as i32),     // SO_DOMAIN
