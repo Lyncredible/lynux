@@ -3954,7 +3954,7 @@ def register(test):
         'pivoted, alone: [ in-data ] [ in-jail ] [ in-jail ] xdev EXDEV beneath EXDEV',
         'old root up: ok',
         'TEST PASS dotdot',
-    ])
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0's.
     test("mntlocks", "init=/tests/mntlocks", [
         'noexec mmap exec: EPERM',
