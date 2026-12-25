@@ -3,6 +3,7 @@
 //! added and removed, the default route set (rtnetlink(7)).
 use super::addr::{self, Addr};
 use super::fib;
+use super::rtnotify::Cause;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{int_opt, wait};
 use super::{IFF_LOOPBACK, IFF_UP, Link, NetNs};
@@ -31,8 +32,8 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_SETLINK: u16 = 19;
-const RTM_NEWADDR: u16 = 20;
-const RTM_DELADDR: u16 = 21;
+pub(super) const RTM_NEWADDR: u16 = 20;
+pub(super) const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
@@ -103,6 +104,55 @@ pub fn count(net_id: u64) -> usize {
     PORTS.lock().iter().filter(|p| p.0 == net_id).count()
 }
 
+const SOL_NETLINK: i32 = 270;
+const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+const NETLINK_DROP_MEMBERSHIP: i32 = 2;
+const NETLINK_PKTINFO: i32 = 3;
+const NETLINK_NO_ENOBUFS: i32 = 5;
+const NETLINK_LISTEN_ALL_NSID: i32 = 8;
+const NETLINK_LIST_MEMBERSHIPS: i32 = 9;
+/// The options that are on or off: PKTINFO, BROADCAST_ERROR, NO_ENOBUFS,
+/// LISTEN_ALL_NSID, CAP_ACK, EXT_ACK and GET_STRICT_CHK.
+const NETLINK_FLAGS: [i32; 7] = [3, 4, 5, 8, 10, 11, 12];
+/// The last rtnetlink multicast group (RTNLGRP_IPV6_ACADDR).
+const RTNLGRP_MAX: u32 = 39;
+/// The groups that need CAP_NET_ADMIN: RTNLGRP_IPV4_MROUTE_R and IPV6's.
+const RTNLGRP_ADMIN: u64 = 1 << 29 | 1 << 30;
+
+/// Give `d` to each bound socket of namespace `net_id` in `group`
+/// (netlink_broadcast). One without room for it is told so instead. As on
+/// Linux, one without a port id gets nothing.
+pub(super) fn publish(net_id: u64, group: u32, d: &[u8]) {
+    let socks: Vec<_> = (SOCKS.lock().iter())
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.ns.id == net_id)
+        .collect();
+    for s in socks {
+        let heard = {
+            let i = s.inner.lock();
+            i.pid != 0 && i.groups & 1 << (group - 1) != 0
+        };
+        if !heard {
+            continue;
+        }
+        let Some(k) = (s.filter).accept(&super::filter::Packet::plain(d), 1) else {
+            continue;
+        };
+        let d = d[..k.min(d.len())].to_vec();
+        let mut i = s.inner.lock();
+        if i.congested || i.queued + i.reserved + d.len() > RCVBUF {
+            // netlink_overrun
+            if i.opts & 1 << NETLINK_NO_ENOBUFS == 0 && !i.congested {
+                i.congested = true;
+                i.overrun = true;
+            }
+        } else {
+            i.queued += d.len();
+            i.rx.push_back((d, group));
+        }
+    }
+}
+
 /// Every netlink socket, for /proc/net/netlink.
 static SOCKS: SpinLock<Vec<alloc::sync::Weak<NetlinkSocket>>> = SpinLock::new(Vec::new());
 
@@ -118,7 +168,7 @@ pub fn proc_net(net_id: u64) -> alloc::string::String {
     for s in SOCKS.lock().iter().filter_map(|w| w.upgrade()) {
         let i = s.inner.lock();
         if s.ns.id == net_id && i.pid != 0 {
-            rows.push((s.proto, i.pid, i.groups, i.queued, s.ino));
+            rows.push((s.proto, i.pid, i.groups as u32, i.queued, s.ino));
         }
     }
     rows.sort_by_key(|r| (r.0, r.4 != 0, r.1));
@@ -176,7 +226,7 @@ impl Charged {
             let mut i = self.nl().inner.lock();
             i.reserved -= self.len;
             i.queued += d.len();
-            i.rx.push_back(d);
+            i.rx.push_back((d, 0));
         }
         self.sent = true;
         super::wake();
@@ -194,8 +244,16 @@ impl Drop for Charged {
 
 struct Inner {
     pid: u32,
-    groups: u32,
-    rx: VecDeque<Vec<u8>>,
+    /// Multicast groups: bit n - 1 for group n.
+    groups: u64,
+    /// Datagrams, with the group each was for (0: none).
+    rx: VecDeque<(Vec<u8>, u32)>,
+    /// Notifications were lost: the next receive says ENOBUFS.
+    overrun: bool,
+    /// Since then the queue hasn't been empty; no more are taken.
+    congested: bool,
+    /// NETLINK_PKTINFO and other options that are on, by number.
+    opts: u32,
     queued: usize,
     /// Bytes charged to datagrams not yet queued (mq_notify cookies).
     reserved: usize,
@@ -232,6 +290,9 @@ impl NetlinkSocket {
                 pid: 0,
                 groups: 0,
                 rx: VecDeque::new(),
+                overrun: false,
+                congested: false,
+                opts: 0,
                 queued: 0,
                 reserved: 0,
             }),
@@ -309,10 +370,56 @@ impl NetlinkSocket {
                 return Err(ENOBUFS);
             }
             i.queued += n;
-            i.rx.extend(dgrams);
+            i.rx.extend(dgrams.into_iter().map(|d| (d, 0)));
         }
         super::wake();
         Ok(())
+    }
+
+    /// Receive: the length, sender, flags and group.
+    fn take(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32, u32)> {
+        let nb = nb || flags & MSG_DONTWAIT != 0;
+        let take = || {
+            let mut i = self.inner.lock();
+            if core::mem::take(&mut i.overrun) {
+                return Some(Err(ENOBUFS));
+            }
+            let m = if flags & MSG_PEEK != 0 {
+                i.rx.front().cloned()
+            } else {
+                let m = i.rx.pop_front();
+                if let Some((m, _)) = &m {
+                    // Charged::new waits only while the buffer is over its
+                    // limit: wake it when this read is what frees room.
+                    let full = i.queued + i.reserved > RCVBUF;
+                    i.queued = i.queued.saturating_sub(m.len());
+                    i.congested &= !i.rx.is_empty();
+                    if full {
+                        drop(i);
+                        super::wake();
+                    }
+                }
+                m
+            };
+            match m {
+                Some(m) => Some(Ok(m)),
+                None if nb => Some(Err(EAGAIN)),
+                None => None,
+            }
+        };
+        let (m, group) = match take() {
+            Some(r) => r?,
+            None => wait(self.timeouts.recv.deadline(), take)?,
+        };
+        let n = m.len().min(buf.len());
+        buf[..n].copy_from_slice(&m[..n]);
+        let mf = if m.len() > buf.len() { MSG_TRUNC } else { 0 };
+        let r = if flags & MSG_TRUNC != 0 { m.len() } else { n };
+        let mask = match group {
+            1..=32 => 1 << (group - 1),
+            _ => 0,
+        };
+        Ok((r, SockAddr::Netlink(0, mask), mf, group))
     }
 
     /// Handle every message of a request datagram, queueing the replies.
@@ -367,14 +474,14 @@ impl Drop for NetlinkSocket {
     }
 }
 
-struct Hdr {
-    ty: u16,
-    flags: u16,
-    seq: u32,
-    pid: u32,
+pub(super) struct Hdr {
+    pub(super) ty: u16,
+    pub(super) flags: u16,
+    pub(super) seq: u32,
+    pub(super) pid: u32,
 }
 
-fn msg(ty: u16, flags: u16, h: &Hdr, body: &[u8]) -> Vec<u8> {
+pub(super) fn msg(ty: u16, flags: u16, h: &Hdr, body: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + body.len());
     v.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
     v.extend_from_slice(&ty.to_le_bytes());
@@ -461,6 +568,10 @@ fn admin(ns: &NetNs) -> KResult<()> {
 fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool> {
     let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
     let multi = if dump { NLM_F_MULTI } else { 0 };
+    let by = Cause {
+        seq: h.seq,
+        pid: h.pid,
+    };
     // Everything but the GET kinds changes state (as rtnetlink_rcv_msg).
     if h.ty & 3 != 2 {
         admin(ns)?;
@@ -470,11 +581,11 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
         RTM_GETLINK => {
             if dump {
                 for l in &links {
-                    out.push(msg(RTM_NEWLINK, multi, h, &link_body(ns, l)));
+                    out.push(msg(RTM_NEWLINK, multi, h, &link_body(ns, l, 0)));
                 }
             } else {
                 let l = lookup(&links, b)?;
-                out.push(msg(RTM_NEWLINK, 0, h, &link_body(ns, l)));
+                out.push(msg(RTM_NEWLINK, 0, h, &link_body(ns, l, 0)));
             }
             Ok(dump)
         }
@@ -559,7 +670,7 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 let mut ls = ns.links.lock();
                 let l = ls.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
                 let i = l.addrs.iter().position(gone).ok_or(EADDRNOTAVAIL)?;
-                ns.take_addr(l, i);
+                ns.take_addr(l, i, by);
                 drop(ls);
                 ns.sync_addrs();
                 return Ok(false);
@@ -624,9 +735,13 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                     Some(_) if h.flags & (NLM_F_EXCL | NLM_F_REPLACE) != NLM_F_REPLACE => {
                         return Err(EEXIST);
                     }
-                    Some(old) => old.update(&new),
+                    Some(old) => {
+                        old.update(&new);
+                        let a = old.clone();
+                        ns.note_changed(l, &a, by);
+                    }
                     None if total >= addr::MAX_ADDRS => return Err(ENOBUFS),
-                    None => addr::insert(&mut l.addrs, new)?,
+                    None => ns.put_addr(l, new, by)?,
                 }
             }
             ns.sync_addrs();
@@ -688,18 +803,21 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
             e.src = ip(RTA_PREFSRC)?.filter(|s| !s.is_unspecified());
             e.onlink = u32_at(b, 8) & RTNH_F_ONLINK != 0;
             if h.ty == RTM_DELROUTE {
-                ns.del_route(&fib::Match {
-                    table: e.table,
-                    dst: e.dst,
-                    tos: e.tos,
-                    metric: e.metric,
-                    ty: e.ty,
-                    scope: Some(e.scope).filter(|&s| s != 255),
-                    proto: e.proto,
-                    gw: e.gw,
-                    oif: e.oif,
-                    src: e.src,
-                })?;
+                ns.del_route(
+                    &fib::Match {
+                        table: e.table,
+                        dst: e.dst,
+                        tos: e.tos,
+                        metric: e.metric,
+                        ty: e.ty,
+                        scope: Some(e.scope).filter(|&s| s != 255),
+                        proto: e.proto,
+                        gw: e.gw,
+                        oif: e.oif,
+                        src: e.src,
+                    },
+                    by,
+                )?;
                 return Ok(false);
             }
             let how = fib::How {
@@ -708,7 +826,7 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 replace: h.flags & NLM_F_REPLACE != 0,
                 append: h.flags & NLM_F_APPEND != 0,
             };
-            ns.add_route(e, how)?;
+            ns.add_route(e, how, by)?;
             Ok(false)
         }
         _ => Err(EOPNOTSUPP),
@@ -747,7 +865,7 @@ fn lookup<'a>(links: &'a [Link], b: &[u8]) -> KResult<&'a Link> {
         .ok_or(ENODEV)
 }
 
-fn link_body(ns: &NetNs, l: &Link) -> Vec<u8> {
+pub(super) fn link_body(ns: &NetNs, l: &Link, change: u32) -> Vec<u8> {
     let lo = l.flags & IFF_LOOPBACK != 0;
     let mut b = Vec::new();
     b.extend_from_slice(&[0, 0]); // family, pad
@@ -755,7 +873,7 @@ fn link_body(ns: &NetNs, l: &Link) -> Vec<u8> {
     b.extend_from_slice(&l.index.to_le_bytes());
     let flags = l.flags as u32 | if l.up { IFF_LOWER_UP } else { 0 };
     b.extend_from_slice(&flags.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes()); // change
+    b.extend_from_slice(&change.to_le_bytes());
     let mut n = l.name.as_bytes().to_vec();
     n.push(0);
     attr(&mut b, IFLA_IFNAME, &n);
@@ -799,7 +917,7 @@ fn link_body(ns: &NetNs, l: &Link) -> Vec<u8> {
     b
 }
 
-fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
+pub(super) fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
     let a = c.address();
     let flags = c.flags();
     let mut b = alloc::vec![family(&a), c.prefix_len(), flags as u8, c.scope];
@@ -857,6 +975,7 @@ fn addr_body(l: &Link, c: &Addr) -> Vec<u8> {
     b
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Route {
     pub(crate) family: u8,
     pub(crate) table: u32,
@@ -874,21 +993,31 @@ pub(crate) struct Route {
 /// The routes but the local table's: the IPv4 ones, and an IPv6 one for
 /// each subnet of an up interface (::1 is in the local table only).
 pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
-    let mut v: Vec<Route> = (ns.fib.lock().iter())
-        .map(|e| Route {
-            family: 2,
-            table: e.table,
-            proto: e.proto,
-            scope: e.scope,
-            ty: e.ty,
-            flags: if e.onlink { RTNH_F_ONLINK } else { 0 },
-            dst: (e.dst.prefix_len() != 0).then_some(IpCidr::Ipv4(e.dst)),
-            gw: e.gw.map(IpAddress::Ipv4),
-            src: e.src.map(IpAddress::Ipv4),
-            oif: e.oif,
-            metric: e.metric,
-        })
-        .collect();
+    let mut v: Vec<Route> = ns.fib.lock().iter().map(fib_route).collect();
+    v.extend(v6_subnets(links));
+    v
+}
+
+/// An entry of the IPv4 table as a `Route`.
+pub(super) fn fib_route(e: &fib::Entry) -> Route {
+    Route {
+        family: 2,
+        table: e.table,
+        proto: e.proto,
+        scope: e.scope,
+        ty: e.ty,
+        flags: if e.onlink { RTNH_F_ONLINK } else { 0 },
+        dst: (e.dst.prefix_len() != 0).then_some(IpCidr::Ipv4(e.dst)),
+        gw: e.gw.map(IpAddress::Ipv4),
+        src: e.src.map(IpAddress::Ipv4),
+        oif: e.oif,
+        metric: e.metric,
+    }
+}
+
+/// The IPv6 routes to each subnet of the up interfaces among `links`.
+pub(super) fn v6_subnets(links: &[Link]) -> Vec<Route> {
+    let mut v: Vec<Route> = Vec::new();
     for l in links.iter().filter(|l| l.up) {
         for c in &l.addrs {
             let IpAddress::Ipv6(a) = c.address() else {
@@ -906,7 +1035,7 @@ pub(crate) fn routes(ns: &NetNs, links: &[Link]) -> Vec<Route> {
                 family: 10,
                 table: RT_TABLE_MAIN,
                 proto: RTPROT_KERNEL,
-                scope: RT_SCOPE_LINK,
+                scope: RT_SCOPE_UNIVERSE,
                 ty: RTN_UNICAST,
                 flags: 0,
                 dst,
@@ -1052,7 +1181,7 @@ pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Rout
     Ok(r)
 }
 
-fn route_body(r: &Route) -> Vec<u8> {
+pub(super) fn route_body(r: &Route) -> Vec<u8> {
     let dlen = r.dst.map_or(0, |c| c.prefix_len());
     let mut b = alloc::vec![
         r.family,
@@ -1109,9 +1238,13 @@ impl SocketOps for NetlinkSocket {
         let SockAddr::Netlink(pid, groups) = addr else {
             return Err(EINVAL);
         };
+        if groups as u64 & RTNLGRP_ADMIN != 0 {
+            admin(&self.ns)?;
+        }
         let mut i = self.inner.lock();
         self.bind_pid(&mut i, pid)?;
-        i.groups = groups;
+        // The groups past 32 are only joined one by one.
+        i.groups = i.groups >> 32 << 32 | groups as u64;
         Ok(())
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
@@ -1144,40 +1277,8 @@ impl SocketOps for NetlinkSocket {
         Ok(buf.len())
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
-        let nb = nb || flags & MSG_DONTWAIT != 0;
-        let take = || {
-            let mut i = self.inner.lock();
-            let m = if flags & MSG_PEEK != 0 {
-                i.rx.front().cloned()
-            } else {
-                let m = i.rx.pop_front();
-                if let Some(m) = &m {
-                    // Charged::new waits only while the buffer is over its
-                    // limit: wake it when this read is what frees room.
-                    let full = i.queued + i.reserved > RCVBUF;
-                    i.queued = i.queued.saturating_sub(m.len());
-                    if full {
-                        drop(i);
-                        super::wake();
-                    }
-                }
-                m
-            };
-            match m {
-                Some(m) => Some(Ok(m)),
-                None if nb => Some(Err(EAGAIN)),
-                None => None,
-            }
-        };
-        let m = match take() {
-            Some(r) => r?,
-            None => wait(self.timeouts.recv.deadline(), take)?,
-        };
-        let n = m.len().min(buf.len());
-        buf[..n].copy_from_slice(&m[..n]);
-        let mf = if m.len() > buf.len() { MSG_TRUNC } else { 0 };
-        let r = if flags & MSG_TRUNC != 0 { m.len() } else { n };
-        Ok((r, SockAddr::Netlink(0, 0), mf))
+        let (n, a, f, _) = self.take(buf, flags, nb)?;
+        Ok((n, a, f))
     }
     fn recvmsg(
         &self,
@@ -1185,13 +1286,17 @@ impl SocketOps for NetlinkSocket {
         flags: u32,
         nb: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
-        let (n, a, f) = self.recvfrom(buf, flags, nb)?;
+        let (n, a, f, group) = self.take(buf, flags, nb)?;
         // All from the kernel.
         let cred = self.timeouts.opts.on(super::sockopt::PASSCRED);
-        let anc = Ancillary {
+        let mut anc = Ancillary {
             cred: cred.then_some([0; 3]),
             ..Default::default()
         };
+        if self.inner.lock().opts & 1 << NETLINK_PKTINFO != 0 {
+            let g = group.to_le_bytes().to_vec();
+            anc.extra.push((SOL_NETLINK, NETLINK_PKTINFO, g));
+        }
         Ok((n, a, f, anc))
     }
     fn sendmsg(
@@ -1212,7 +1317,7 @@ impl SocketOps for NetlinkSocket {
     }
     fn sockname(&self) -> KResult<SockAddr> {
         let i = self.inner.lock();
-        Ok(SockAddr::Netlink(i.pid, i.groups))
+        Ok(SockAddr::Netlink(i.pid, i.groups as u32))
     }
     fn peername(&self) -> KResult<SockAddr> {
         Ok(SockAddr::Netlink(0, 0))
@@ -1221,21 +1326,61 @@ impl SocketOps for NetlinkSocket {
         Some(&self.filter)
     }
 
-    fn setsockopt(&self, level: i32, name: i32, _v: &[u8]) -> KResult<()> {
-        match (level, name) {
-            (1, _) | (270, _) => {} // SOL_NETLINK
+    fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        if level == 1 {
+            return Ok(());
+        }
+        if level != SOL_NETLINK {
+            return Err(ENOPROTOOPT);
+        }
+        let val = u32_at(v, 0);
+        match name {
+            NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                if !(1..=RTNLGRP_MAX).contains(&val) {
+                    return Err(EINVAL);
+                }
+                let bit = 1u64 << (val - 1);
+                if name == NETLINK_ADD_MEMBERSHIP && bit & RTNLGRP_ADMIN != 0 {
+                    admin(&self.ns)?;
+                }
+                let mut i = self.inner.lock();
+                match name {
+                    NETLINK_ADD_MEMBERSHIP => i.groups |= bit,
+                    _ => i.groups &= !bit,
+                }
+            }
+            n if NETLINK_FLAGS.contains(&n) => {
+                use crate::task::cred::{CAP_NET_BROADCAST, ns_capable};
+                if n == NETLINK_LISTEN_ALL_NSID && !ns_capable(&self.ns.owner, CAP_NET_BROADCAST) {
+                    return Err(EPERM);
+                }
+                let mut i = self.inner.lock();
+                match val {
+                    0 => i.opts &= !(1 << n),
+                    _ => i.opts |= 1 << n,
+                }
+            }
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
         Ok(match (level, name) {
-            (1, 3) => int_opt(self.ty as i32),         // SO_TYPE
-            (1, 4) => int_opt(0),                      // SO_ERROR
+            (1, 3) => int_opt(self.ty as i32), // SO_TYPE
+            // SO_ERROR
+            (1, 4) => match core::mem::take(&mut self.inner.lock().overrun) {
+                true => int_opt(ENOBUFS.0),
+                false => int_opt(0),
+            },
             (1, 7) | (1, 8) => int_opt(RCVBUF as i32), // SO_SNDBUF/RCVBUF
             (1, 38) => int_opt(self.proto as i32),     // SO_PROTOCOL
             (1, 39) => int_opt(AF_NETLINK as i32),     // SO_DOMAIN
-            (270, _) => int_opt(0),
+            (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) => {
+                self.inner.lock().groups.to_le_bytes().to_vec()
+            }
+            (SOL_NETLINK, n) if NETLINK_FLAGS.contains(&n) => {
+                int_opt((self.inner.lock().opts >> n & 1) as i32)
+            }
             _ => return Err(ENOPROTOOPT),
         })
     }
@@ -1265,8 +1410,12 @@ impl Node for NetlinkSocket {
     }
     fn poll(&self) -> u16 {
         let mut ev = POLLOUT;
-        if !self.inner.lock().rx.is_empty() {
+        let i = self.inner.lock();
+        if !i.rx.is_empty() {
             ev |= POLLIN;
+        }
+        if i.overrun {
+            ev |= crate::fs::POLLERR;
         }
         ev
     }

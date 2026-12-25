@@ -5,6 +5,7 @@
 //! the routes that needed them. smoltcp gets the best route per prefix.
 
 use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
+use super::rtnotify::Cause;
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
@@ -174,8 +175,14 @@ impl Fib {
         Ok(None)
     }
 
-    /// fib_table_insert, after the checks of the route itself.
-    fn insert(&mut self, new: Entry, how: How) -> KResult<()> {
+    /// fib_table_insert, after the checks of the route itself. Gives the
+    /// NLM_F_* flags to tell of it with; None: nothing changed.
+    fn insert(&mut self, new: Entry, how: How) -> KResult<Option<u16>> {
+        const REPLACE: u16 = 0x100;
+        const EXCL: u16 = 0x200;
+        const CREATE: u16 = 0x400;
+        const APPEND: u16 = 0x800;
+        let mut flags = CREATE | EXCL;
         let key = new.key();
         let from = self.list.partition_point(|e| e.key() < key);
         let to = self.list.partition_point(|e| e.key() <= key);
@@ -186,17 +193,18 @@ impl Fib {
             let same = self.list[from..to].iter().position(|e| *e == new);
             if how.replace {
                 return match same {
-                    Some(0) => Ok(()),
+                    Some(0) => Ok(None),
                     Some(_) => Err(EEXIST),
                     None => {
                         self.list[from] = new;
-                        Ok(())
+                        Ok(Some(CREATE | REPLACE))
                     }
                 };
             }
             if same.is_some() {
                 return Err(EEXIST);
             }
+            flags = CREATE | if how.append { APPEND } else { 0 };
         }
         if !how.create {
             return Err(ENOENT);
@@ -205,11 +213,11 @@ impl Fib {
             return Err(ENOBUFS);
         }
         self.list.insert(if how.append { to } else { from }, new);
-        Ok(())
+        Ok(Some(flags))
     }
 
     /// fib_table_delete.
-    fn remove(&mut self, m: &Match) -> KResult<()> {
+    fn remove(&mut self, m: &Match) -> KResult<Entry> {
         let i = (self.list.iter())
             .position(|e| {
                 (e.table, e.dst, e.tos) == (m.table, m.dst, m.tos)
@@ -222,14 +230,13 @@ impl Fib {
                     && (m.src.is_none() || m.src == e.src)
             })
             .ok_or(ESRCH)?;
-        self.list.remove(i);
-        Ok(())
+        Ok(self.list.remove(i))
     }
 }
 
 /// The kernel's route for each address of an up interface but lo: to its
 /// subnet, or its peer (fib_add_ifaddr).
-fn own_routes(links: &[Link]) -> Vec<Entry> {
+pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
     let mut v: Vec<Entry> = Vec::new();
     for l in links.iter().filter(|l| l.up && l.flags & IFF_LOOPBACK == 0) {
         for a in &l.addrs {
@@ -458,22 +465,33 @@ impl NetNs {
         Ok(())
     }
 
-    pub fn add_route(&self, mut e: Entry, how: How) -> KResult<()> {
+    pub fn add_route(&self, mut e: Entry, how: How, by: Cause) -> KResult<()> {
         if e.dst.network() != e.dst {
             return Err(EINVAL);
         }
         self.check_route(&mut e)?;
-        self.fib.lock().insert(e, how)?;
+        {
+            let mut fib = self.fib.lock();
+            if let Some(flags) = fib.insert(e.clone(), how)? {
+                self.note_route(true, flags, &e, by);
+            }
+        }
         self.push_routes();
+        self.send_notes();
         Ok(())
     }
 
-    pub fn del_route(&self, m: &Match) -> KResult<()> {
+    pub fn del_route(&self, m: &Match, by: Cause) -> KResult<()> {
         if m.dst.network() != m.dst {
             return Err(EINVAL);
         }
-        self.fib.lock().remove(m)?;
+        {
+            let mut fib = self.fib.lock();
+            let e = fib.remove(m)?;
+            self.note_route(false, 0, &e, by);
+        }
         self.push_routes();
+        self.send_notes();
         Ok(())
     }
 
@@ -667,18 +685,21 @@ pub fn ioctl(ns: &NetNs, add: bool, arg: u64) -> KResult<u64> {
         }
     }
     if !add {
-        ns.del_route(&Match {
-            table: MAIN,
-            dst: e.dst,
-            tos: 0,
-            metric: e.metric,
-            ty: e.ty,
-            scope,
-            proto: 0,
-            gw: e.gw,
-            oif: e.oif,
-            src: e.src,
-        })?;
+        ns.del_route(
+            &Match {
+                table: MAIN,
+                dst: e.dst,
+                tos: 0,
+                metric: e.metric,
+                ty: e.ty,
+                scope,
+                proto: 0,
+                gw: e.gw,
+                oif: e.oif,
+                src: e.src,
+            },
+            Cause::default(),
+        )?;
         return Ok(0);
     }
     if flags & RTF_GATEWAY != 0 && e.gw.is_none() && e.ty == UNICAST {
@@ -691,6 +712,6 @@ pub fn ioctl(ns: &NetNs, add: bool, arg: u64) -> KResult<u64> {
         replace: false,
         append: false,
     };
-    ns.add_route(e, how)?;
+    ns.add_route(e, how, Cause::default())?;
     Ok(0)
 }

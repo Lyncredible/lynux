@@ -15,6 +15,7 @@ pub mod netlink;
 pub mod optnames;
 pub mod packet;
 pub mod procnet;
+pub mod rtnotify;
 
 /// Live sockets of every kind (Linux's sock_inode_cache objects).
 pub static SOCKETS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -186,6 +187,11 @@ pub struct NetNs {
     pub links: SpinLock<Vec<Link>>,
     /// When the next address ends (`addr::Life`), in ms since boot.
     addrs_end: core::sync::atomic::AtomicU64,
+    /// Notifications to send once the locks above are free.
+    notes: SpinLock<Vec<rtnotify::Note>>,
+    /// Held while sending those, so that they stay in order. Taken before
+    /// `notes`, never with `links`, `fib` or the stack locked.
+    sending: SpinLock<()>,
     /// Counts the address lists made for the stack, under `links`.
     addrs_made: core::sync::atomic::AtomicU64,
     /// Taken after `links`.
@@ -343,6 +349,8 @@ impl NetNs {
             links: SpinLock::new(links),
             addrs_end: core::sync::atomic::AtomicU64::new(u64::MAX),
             addrs_made: core::sync::atomic::AtomicU64::new(0),
+            notes: SpinLock::new(Vec::new()),
+            sending: SpinLock::new(()),
             fib: SpinLock::new(fib::Fib::default()),
             inet: SpinLock::new(Vec::new()),
             sysctl: SpinLock::new(alloc::collections::BTreeMap::new()),
@@ -436,6 +444,7 @@ impl NetNs {
             s.dev.set_local(v4, v6, broadcast);
         });
         self.sync_routes();
+        self.send_notes();
     }
 
     /// Bring an interface up or down (SIOCSIFFLAGS).
@@ -445,19 +454,29 @@ impl NetNs {
             let Some(l) = links.iter_mut().find(|l| l.index == index) else {
                 return;
             };
-            l.up = up;
-            // lo gets its own addresses (inetdev_event, init_loopback).
-            if up && l.flags & IFF_LOOPBACK != 0 {
-                for a in lo_addrs() {
-                    if !l.addrs.iter().any(|o| o.cidr == a.cidr) {
-                        let _ = addr::insert(&mut l.addrs, a);
-                    }
-                }
+            if l.up == up {
+                return;
             }
+            let was = rtnotify::routes_of(l);
+            l.up = up;
             if up {
                 l.flags |= IFF_UP | IFF_RUNNING;
             } else {
                 l.flags &= !(IFF_UP | IFF_RUNNING);
+            }
+            self.note_link(l, IFF_UP as u32);
+            if up {
+                self.note_up(l);
+                // lo gets its own addresses (inetdev_event, init_loopback).
+                if l.flags & IFF_LOOPBACK != 0 {
+                    for a in lo_addrs() {
+                        if !l.addrs.iter().any(|o| o.cidr == a.cidr) {
+                            let _ = self.put_addr(l, a, Default::default());
+                        }
+                    }
+                }
+            } else {
+                self.note_down(l, was);
             }
         }
         self.sync_addrs();
@@ -490,7 +509,12 @@ impl NetNs {
         if !ok {
             return Err(crate::errno::EINVAL);
         }
-        l.mtu = mtu as u32;
+        if l.mtu != mtu as u32 {
+            l.mtu = mtu as u32;
+            self.note_link(l, 0);
+        }
+        drop(links);
+        self.send_notes();
         Ok(())
     }
 
@@ -725,7 +749,8 @@ pub fn init() {
         replace: false,
         append: false,
     };
-    n.add_route(default, how).expect("default route");
+    n.add_route(default, how, Default::default())
+        .expect("default route");
     *INIT.lock() = Some(n);
     UP.store(true, Ordering::Release);
     crate::kprintln!("net: {}/24 via 10.0.2.2", LOCAL_IP);
