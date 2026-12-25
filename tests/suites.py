@@ -3975,6 +3975,35 @@ def register(test):
         'TEST PASS dotdot',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0's.
+    test("pseudodd", "init=/tests/pseudodd", [
+        '/proc/sys/kernel/random: ok ok ok',
+        '/proc/sys/net/ipv4/conf/lo: ok ok ok ok ok',
+        '/proc/sys/fs/mqueue: ok ok ok',
+        '/proc/sys/vm: ok ok',
+        '/proc/self/ns: ok ok',
+        '/proc/self/fd: ok ok',
+        '/proc/self/net: ok ok',
+        '/proc/self/task: ok ok',
+        '/proc/tty/driver: ok ok',
+        '/proc/bus/pci: ok ok',
+        '/proc/irq/0: ok ok',
+        '/proc/fs: ok',
+        '/proc/driver: ok',
+        '/proc/sysvipc: ok',
+        '/sys/devices/virtual/net/lo: ok ok ok ok',
+        'cgroup2: ok',
+        '/tmp/cg/a/b: ok ok ok',
+        'bind /proc/sys: ok',
+        '/proc/sys/net/ipv4/conf: ok ok ok ok',
+        '/proc/sys/kernel/random: ok ok ok',
+        'bind a cgroup: ok',
+        '/tmp/cg/a/b: ok ok ok',
+        'devpts: ok',
+        '/tmp/pts: ok',
+        'up, unmounted: ok',
+        'TEST PASS pseudodd',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Output as Linux 7.0's.
     test("sockopts", "init=/tests/sockopts", [
         'get 1 tcp tcp6 udp raw unix unixd netlink packet: 4:00000000 4:00000000 3:000000',
         'get 2 tcp tcp6 udp unix unixd netlink packet: 4:00000000 4:00000000 3:000000',
