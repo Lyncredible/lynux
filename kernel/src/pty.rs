@@ -545,8 +545,7 @@ impl Node for PtsDir {
     }
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
         match name {
-            "." => Ok(root(self.fs.clone())),
-            ".." => crate::fs::path::root().lookup("dev"),
+            "." | ".." => Ok(root(self.fs.clone())),
             "ptmx" => Ok(Arc::new(PtmxInode {
                 fs: self.fs.clone(),
             })),

@@ -625,6 +625,10 @@ impl Node for Dir {
         })
     }
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
+        if name == ".." {
+            let cg = self.cg.parent().unwrap_or_else(|| self.cg.clone());
+            return Ok(Arc::new(Dir { cg }));
+        }
         if let Some(c) = self.cg.children.lock().get(name) {
             return Ok(Arc::new(Dir { cg: c.clone() }));
         }

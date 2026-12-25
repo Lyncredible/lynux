@@ -120,11 +120,13 @@ struct Top {
 impl Top {
     fn of(root: &Arc<dyn Node>) -> Top {
         let key = key(root);
-        let up = |r: Arc<dyn Node>| self::key(&r) != key;
-        Top {
-            key,
-            whole: root.kind() != Kind::Dir || !root.lookup("..").is_ok_and(up),
-        }
+        let whole = root.kind() != Kind::Dir
+            || match root.lookup("..") {
+                Ok(up) => self::key(&up) == key,
+                // Some of the kernel's own have no entry for it.
+                Err(e) => e == ENOENT,
+            };
+        Top { key, whole }
     }
 }
 
