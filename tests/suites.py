@@ -4249,6 +4249,19 @@ def register(test):
         'link by /proc: ok',
         'TEST PASS dotdot',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A dead process's namespaces, contexts holding a filesystem, fspick. Output as Linux 7.0's.
+    test("nsexit", "init=/tests/nsexit", [
+        'unshare ok, ro ok, there ro',
+        'while a zombie: rw',
+        'its namespace: ENOENT, mountinfo EINVAL, net ENOENT, pid ok, user ok',
+        'its net/dev: ENOENT, mounts EINVAL, timens_offsets ok 0',
+        'open mountinfo after death: ok, has /t: 1',
+        'held by a descriptor: ro, closed: rw',
+        'only its net held: ok rw, setns by pidfd ESRCH, net file ok',
+        'a context kept it: ro, then rw',
+        'bind ok, fspick its source EINVAL, itself ok',
+        'TEST PASS nsexit',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # The root mount is remounted like any other. Output as Linux 7.0's.
     test("rootmnt", "init=/tests/rootmnt", [
         'at first: rw, rw, statvfs 0, create ok, chmod ok',

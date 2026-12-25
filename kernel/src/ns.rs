@@ -310,6 +310,8 @@ pub struct Namespaces {
     /// The process's time namespace, and the one for its children.
     pub time: Arc<TimeNs>,
     pub time_children: Arc<TimeNs>,
+    /// The process is dead: all but `user` and `pid` are stand-ins.
+    pub gone: bool,
 }
 
 static INIT: SpinLock<Option<Namespaces>> = SpinLock::new(None);
@@ -345,6 +347,7 @@ pub fn init() -> Namespaces {
                 net: crate::net::init_ns(),
                 time: time.clone(),
                 time_children: time,
+                gone: false,
             };
             let owner = n.user.id;
             register(&n.uts, CLONE_NEWUTS, n.uts.id, owner);
@@ -353,6 +356,22 @@ pub fn init() -> Namespaces {
             n
         })
         .clone()
+}
+
+/// A dead process keeps only its user and PID namespaces, even before it is
+/// reaped (Linux exit_task_namespaces).
+pub fn release(p: &crate::task::Process) {
+    let none = init();
+    let mut n = p.ns.lock();
+    let none = Namespaces {
+        user: n.user.clone(),
+        pid: n.pid.clone(),
+        gone: true,
+        ..none
+    };
+    let old = core::mem::replace(&mut *n, none);
+    drop(n);
+    drop(old);
 }
 
 impl Namespaces {
@@ -572,7 +591,21 @@ impl NsFile {
     }
 
     pub fn node(kind: &'static str, ns: Namespaces) -> Arc<dyn Node> {
-        Arc::new(NsFile { kind, ns })
+        // Only that one is kept alive.
+        let mut only = init();
+        match kind {
+            "user" => only.user = ns.user,
+            "uts" => only.uts = ns.uts,
+            "mnt" => only.mnt = ns.mnt,
+            "ipc" => only.ipc = ns.ipc,
+            "pid" => only.pid = ns.pid,
+            "pid_for_children" => only.pid_children = ns.pid_children,
+            "net" => only.net = ns.net,
+            "time" => only.time = ns.time,
+            "time_for_children" => only.time_children = ns.time_children,
+            _ => {}
+        }
+        Arc::new(NsFile { kind, ns: only })
     }
     /// The readlink text, e.g. "uts:[4026531838]".
     pub fn name(kind: &str, ns: &Namespaces) -> String {
@@ -813,6 +846,9 @@ pub fn setns_process(target: &crate::task::Process, nstype: u64) -> KResult<()> 
         return Err(EINVAL);
     }
     let mut ns = target.ns.lock().clone();
+    if ns.gone {
+        return Err(ESRCH);
+    }
     // A pidfd names the process's own.
     ns.pid_children = ns.pid.clone();
     ns.time_children = ns.time.clone();

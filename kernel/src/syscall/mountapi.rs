@@ -120,6 +120,8 @@ struct Ctx {
     opts: FsOpts,
     /// fspick: the filesystem being reconfigured, and its number.
     pick: Option<(Arc<dyn Node>, u64)>,
+    /// Keeps the superblock's state; dropped after both.
+    hold: Option<Arc<MntFlags>>,
     failed: bool,
     /// Messages for read(2) ("e ...", "w ...", "i ...").
     log: VecDeque<String>,
@@ -265,6 +267,7 @@ pub fn sys_fsopen(name: u64, flags: u32) -> KResult<u64> {
             source: None,
             ro: None,
             made: None,
+            hold: None,
             opts: FsOpts::default(),
             pick: None,
             failed: false,
@@ -284,7 +287,11 @@ pub fn sys_fspick(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     let node = r.node;
     let info = match f.as_ref().and_then(detached_info) {
         Some(i) => i,
-        None => path::mount_or_root(&node).ok_or(EINVAL)?,
+        None if !r.mnt.is_root(&node) => return Err(EINVAL),
+        // By node for a mount of another namespace.
+        None => path::mount_with_flags(&r.mnt)
+            .or_else(|| path::mount_or_root(&node))
+            .ok_or(EINVAL)?,
     };
     new_ctx(
         Ctx {
@@ -292,6 +299,7 @@ pub fn sys_fspick(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
             source: Some(info.source),
             ro: None,
             made: None,
+            hold: Some(MntFlags::kernel(r.mnt.dev())),
             opts: FsOpts::default(),
             pick: Some((node, r.mnt.dev())),
             failed: false,
@@ -466,6 +474,7 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             match new_fs(&ty, &src, s.ro.unwrap_or(false), init, &s.opts) {
                 Ok(m) => {
+                    s.hold = Some(MntFlags::kernel(m.1));
                     s.made = Some(m);
                     Ok(0)
                 }

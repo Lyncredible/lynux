@@ -30,11 +30,15 @@
 - [ ] Read-only checks (EROFS) go by the path under the caller's root;
   remount of a covered mount changes the one on top.
 - [ ] Terminals update their inode's times (at most every 8 seconds).
-- [ ] A zombie keeps its private mount namespace, and so its filesystems,
-  until it is reaped; a tracer hears of an exit before the root and working
-  directory go (Linux: after).
-- [ ] A context past FSCONFIG_CMD_CREATE doesn't count as a user of its
-  filesystem before fsmount.
+- [x] A dead process gives up its namespaces but the user and PID ones before
+  it is reaped; `/proc/PID/mounts` stays with the namespace it was opened in;
+  contexts keep their filesystem alive; fspick needs a mount's root
+  (`nsexit`).
+- [ ] A tracer hears of an exit before the root, working directory and
+  namespaces go (Linux: after). A zombie's `/proc/PID/net` lists `.` and `..`
+  (Linux: nothing).
+- [ ] An ext filesystem mounted ro without a type: Linux skips the unknown
+  ro_compat features when it picks one.
 - [ ] ext: a ro boot leaves the orphan list alone (Linux cleans it), also when
   remounted rw later; remounting a tmpfs ro with a deleted file in use is
   EBUSY on Linux.

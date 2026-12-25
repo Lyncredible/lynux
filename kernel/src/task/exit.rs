@@ -202,6 +202,7 @@ fn process_exit(p: &Arc<Process>) {
             }
         }
     }
+    crate::ns::release(p);
     *p.zombie.lock() = Some(status);
     super::wait::poll_wake(); // pidfd readiness
     let parent = p.parent();
