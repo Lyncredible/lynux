@@ -295,7 +295,8 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             target: path::abs_path(&rp, &t.path),
             ..info
         };
-        path::mount_with(t.node, s.node, info, s.mnt.copy(), t.mnt);
+        let mnt = s.mnt.copy(&s.node);
+        path::mount_with(t.node, s.node, info, mnt, t.mnt);
         return Ok(0);
     }
     let opts = data_opts(&ty, data)?;
@@ -310,7 +311,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         ro,
         dev,
     };
-    let mnt = path::MntFlags::of(&info);
+    let mnt = path::MntFlags::of(&info, &root);
     path::mount_with(t.node, root, info, mnt, t.mnt);
     Ok(0)
 }

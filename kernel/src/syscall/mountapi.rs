@@ -501,7 +501,7 @@ pub fn sys_fsmount(fd: i32, flags: u32, attrs: u64) -> KResult<u64> {
         dev,
     };
     drop(s);
-    let mnt = MntFlags::of(&info);
+    let mnt = MntFlags::of(&info, &root);
     install_fd(detached_file(root, info, mnt), flags & 1 != 0)
 }
 
@@ -543,7 +543,8 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
         },
         None => clone_info(from, &r.path, dev, &r.mnt),
     };
-    install_fd(detached_file(r.node, info, r.mnt.copy()), cloexec)
+    let mnt = r.mnt.copy(&r.node);
+    install_fd(detached_file(r.node, info, mnt), cloexec)
 }
 
 /// move_mount(2): attach a detached mount, or move an attached one.
