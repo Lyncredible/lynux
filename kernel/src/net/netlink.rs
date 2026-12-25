@@ -1434,7 +1434,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
                     let host = IpCidr::new(IpAddress::Ipv4(a), 32);
                     v4.push(route(2, RTN_LOCAL, RT_SCOPE_HOST, host, src, l.index));
                     let net = c.network();
-                    if prefixes.contains(&net) {
+                    if !addr.spreads() || prefixes.contains(&net) {
                         continue;
                     }
                     prefixes.push(net);

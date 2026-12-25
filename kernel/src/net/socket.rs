@@ -1620,6 +1620,15 @@ impl InetSocket {
             self.direct(dest.addr)?;
         }
         let bound = self.st.lock().bound;
+        // To another address of a subnet of lo's: from lo's own.
+        if ctl.src.is_none()
+            && bound.is_none()
+            && let IpAddress::Ipv4(to) = dest.addr
+            && self.lo.has(to)
+        {
+            let src = self.ns.route(to, 0).ok().and_then(|h| h.src);
+            ctl.src = src.map(IpAddress::Ipv4);
+        }
         if ctl.src.is_none()
             && let IpAddress::Ipv4(to) = dest.addr
             && bound.is_some_and(|b| self.is_group(b))
@@ -2958,8 +2967,9 @@ impl SocketOps for InetSocket {
         if mapped && self.st.lock().v6only {
             return Err(EINVAL);
         }
-        let local =
-            self.ns.is_local(ip) || (!self.stream && ip.is_multicast()) || self.ns.is_broadcast(ip);
+        let local = self.ns.is_local(ip)
+            || (ip.is_multicast() && !(self.stream && matches!(ip, IpAddress::Ipv6(_))))
+            || self.ns.is_broadcast(ip);
         if !ip.is_unspecified() && !local {
             return Err(EADDRNOTAVAIL);
         }
@@ -3125,7 +3135,8 @@ impl SocketOps for InetSocket {
             let (tune, local) = (
                 Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
                 IpListenEndpoint {
-                    addr: st.bound,
+                    // A group isn't a source.
+                    addr: st.bound.filter(|b| !self.is_group(*b)),
                     port: st.port,
                 },
             );
@@ -3143,7 +3154,7 @@ impl SocketOps for InetSocket {
             }
             let mut local = local;
             // The route's source, also if the stack has no way there now.
-            if let (IpAddress::Ipv4(a), None) = (remote.addr, st.bound) {
+            if let (IpAddress::Ipv4(a), None) = (remote.addr, local.addr) {
                 let r = self
                     .ns
                     .route(a, self.dev())

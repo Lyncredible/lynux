@@ -378,7 +378,7 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
         for a in &l.addrs {
             let Some((ip, p)) = a.v4() else { continue };
             let none = a.given & super::addr::NOPREFIXROUTE != 0;
-            if a.secondary || none || p == 32 && a.peer == ip {
+            if a.secondary || none || !a.spreads() || p == 32 && a.peer == ip {
                 continue;
             }
             let mut e = Entry::new(Ipv4Cidr::new(a.peer, p).network());
@@ -438,7 +438,11 @@ fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
                 return Some(hit(BROADCAST, l, a));
             }
             // lo's subnets are local throughout.
-            if l.flags & IFF_LOOPBACK != 0 && rec.routed && rec.contains_addr(&ip.into()) {
+            if l.flags & IFF_LOOPBACK != 0
+                && rec.routed
+                && rec.spreads()
+                && rec.contains_addr(&ip.into())
+            {
                 return Some(hit(LOCAL, l, a));
             }
         }

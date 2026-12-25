@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -242,6 +243,35 @@ int main(void) {
     use("10.4.9.7");
     addr(1, "10.4.9.1", 24, 1);
     use("10.4.9.7");
+    // Groups and broadcast addresses in lo's subnets are neither.
+    static const char *const wide[][2] = {{"224.0.0.1", "24"}, {"10.4.3.1", "0"}};
+    for (int i = 0; i < 2; i++) {
+        addr(0, wide[i][0], atoi(wide[i][1]), 1);
+        for (int down = 0; down < 2; down++) {
+            if (down)
+                link_("lo", 0);
+            static const char *const to[] = {"224.0.0.1", "224.0.0.5", "255.255.255.255", "10.4.3.9"};
+            for (int k = 0; k < 4; k++) {
+                socklen_t l;
+                struct sockaddr_storage d = at(to[k], 7400, &l);
+                printf("  %s:", to[k]);
+                for (int tcp = 0; tcp < 2; tcp++) {
+                    int s = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+                    printf(" %s bind %s", tcp ? "tcp" : "udp", err(bind(s, (void *)&d, l)));
+                    close(s);
+                }
+                int s = socket(AF_INET, SOCK_DGRAM, 0), on = 1;
+                printf(", send %s", err(sendto(s, "x", 1, 0, (void *)&d, l)));
+                setsockopt(s, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+                printf(", %s\n", err(sendto(s, "x", 1, 0, (void *)&d, l)));
+                if (down)
+                    link_("lo", 1), link_("lo", 0);
+                close(s);
+            }
+        }
+        link_("lo", 1);
+        addr(1, wide[i][0], atoi(wide[i][1]), 1);
+    }
     printf("done\n");
     return 0;
 }

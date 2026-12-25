@@ -67,9 +67,8 @@ pub struct Stack {
     /// Closed-by-user TCP sockets finishing their shutdown, with the 127/8
     /// addresses they still hold.
     orphans: Vec<(SocketHandle, Vec<Ipv4Addr>)>,
-    /// 127/8 addresses besides 127.0.0.1 held by sockets, with counts: the
-    /// stack takes them as its own (not shown on lo) while lo has
-    /// 127.0.0.1/8 and there is room.
+    /// Addresses in lo's subnets held by sockets: the stack takes them as its
+    /// own (not shown on lo) while lo is up with the subnet and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], Hold>,
     /// Which of `fib::push_routes`' lists it has.
     routes_made: u64,
@@ -544,7 +543,7 @@ impl NetNs {
             IpAddress::Ipv4(a) => {
                 let links = self.links.lock();
                 let own = |l: &Link| l.addrs.iter().any(|o| o.address() == ip);
-                links.iter().any(own) || addr::on_lo(&links, a)
+                ip.is_unicast() && links.iter().any(own) || addr::on_lo(&links, a)
             }
             _ => self.with(|s| s.iface.has_ip_addr(ip)),
         }
@@ -941,9 +940,9 @@ impl Stack {
         }
     }
 
-    /// Take a hold on 127/8 address `a` (not 127.0.0.1): the first puts it
-    /// on the stack, or fails with EADDRNOTAVAIL when the stack has no
-    /// room (smoltcp's address list is fixed-size).
+    /// Take a hold on `a`, an address of lo's subnets: the first puts it on
+    /// the stack if lo is up (`on`), or fails with EADDRNOTAVAIL when the
+    /// stack has no room (smoltcp's address list is fixed-size).
     pub(crate) fn hold_lo(&mut self, a: Ipv4Addr, on: bool) -> crate::errno::KResult<()> {
         let k = a.octets();
         if let Some(h) = self.lo_extra.get_mut(&k) {
@@ -1209,6 +1208,10 @@ impl LoHolds {
         ns.with(|s| s.hold_lo(a, on))?;
         v.push(a);
         Ok(())
+    }
+
+    pub(crate) fn has(&self, a: Ipv4Addr) -> bool {
+        self.0.lock().contains(&a)
     }
 
     /// `drain`, for a socket that lives on.

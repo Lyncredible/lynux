@@ -206,10 +206,18 @@ impl Addr {
         (p < 31).then(|| (a.to_bits() | u32::MAX >> p).into())
     }
 
+    /// IPv4: whether it brings routes for its subnet along, not only for itself:
+    /// not for 0.0.0.0/8 or if it is a group (fib_add_ifaddr, fib_create_info).
+    pub fn spreads(&self) -> bool {
+        let net = |(_, p): (Ipv4Addr, u8)| self.peer.to_bits() & mask(p) >> 24 << 24;
+        self.v4().is_some_and(|a| net(a) != 0) && self.address().is_unicast()
+    }
+
     /// The broadcast addresses it stands for: its subnet's and its own.
     pub fn broadcasts(&self) -> impl Iterator<Item = Ipv4Addr> {
         let own = (!self.broadcast.is_unspecified()).then_some(self.broadcast);
-        self.subnet_broadcast().into_iter().chain(own)
+        let subnet = self.subnet_broadcast().filter(|_| self.spreads());
+        subnet.into_iter().chain(own)
     }
 
     /// Same prefix length, and both ends on one subnet.
@@ -472,11 +480,12 @@ pub(super) fn primary(l: &Link, a: &Addr) -> Option<Ipv4Addr> {
     Some(p.unwrap_or(a).v4()?.0)
 }
 
-/// Whether `ip` is in a subnet of lo's, all of which is local.
+/// Whether `ip` is in a subnet of lo's, all of which is local but for groups
+/// and the like.
 pub(super) fn on_lo(links: &[Link], ip: Ipv4Addr) -> bool {
     let lo = links.iter().filter(|l| l.flags & super::IFF_LOOPBACK != 0);
-    let has = |a: &Addr| a.routed && a.v4().is_some() && a.contains_addr(&ip.into());
-    lo.flat_map(|l| &l.addrs).any(has)
+    let has = |a: &Addr| a.routed && a.spreads() && a.contains_addr(&ip.into());
+    IpAddress::Ipv4(ip).is_unicast() && lo.flat_map(|l| &l.addrs).any(has)
 }
 
 /// The first IPv4 address labelled so.

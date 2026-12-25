@@ -497,7 +497,7 @@ fn fib(ns: &NetNs) -> super::fibtrie::Trie {
         // primary's prefix and broadcast routes (Linux fib_add_ifaddr).
         let mut prefixes: Vec<(u32, u8)> = Vec::new();
         for c in &l.addrs {
-            let routed = c.routed;
+            let (routed, spreads) = (c.routed, c.spreads());
             let IpCidr::Ipv4(c) = c.cidr else { continue };
             let a = u32::from_be_bytes(c.address().octets());
             let plen = c.prefix_len();
@@ -507,7 +507,7 @@ fn fib(ns: &NetNs) -> super::fibtrie::Trie {
                 u32::MAX << (32 - plen)
             };
             t.insert(a, 32, "host LOCAL");
-            if prefixes.contains(&(a & mask, plen)) {
+            if !spreads || prefixes.contains(&(a & mask, plen)) {
                 continue;
             }
             prefixes.push((a & mask, plen));
