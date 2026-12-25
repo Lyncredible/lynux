@@ -1,4 +1,4 @@
-// Inode flags on tmpfs and memfds: FS_IOC_GETFLAGS, SETFLAGS, FSGETXATTR,
+// Inode flags on tmpfs, ext4 and memfds: FS_IOC_GETFLAGS, SETFLAGS, FSGETXATTR,
 // FSSETXATTR, file_getattr and file_setattr, statx's attributes, and what
 // immutable and append-only files refuse.
 #define _GNU_SOURCE
@@ -17,7 +17,14 @@
 struct fattr { unsigned long long xflags; unsigned ext, next, proj, cow; };
 static int line;
 #define R(e) do { errno = 0; long r = (e); printf("%03d %s: %s\n", ++line, #e, r < 0 ? strerrorname_np(errno) : "ok"); } while (0)
-static int setfl(int fd, unsigned f) { return ioctl(fd, FS_IOC_SETFLAGS, &f); }
+// As chattr, passing back the extents flag: without it ext4 converts the
+// file to indirect blocks.
+static int setfl(int fd, unsigned f) {
+    unsigned old = 0;
+    ioctl(fd, FS_IOC_GETFLAGS, &old);
+    f |= old & FS_EXTENT_FL;
+    return ioctl(fd, FS_IOC_SETFLAGS, &f);
+}
 static int setx(int fd, unsigned x, unsigned ext, unsigned proj) {
     struct fsxattr a = {.fsx_xflags = x, .fsx_extsize = ext, .fsx_projid = proj};
     return ioctl(fd, FS_IOC_FSSETXATTR, &a);
@@ -104,7 +111,9 @@ int main(void) {
     setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
     printf("start\n");
     mkdir("/tmp/m", 0755);
-    mount("t", "/tmp/m", "tmpfs", 0, 0);
+    // With a disk, on ext4; else on tmpfs.
+    if (mount("/dev/vda", "/tmp/m", "ext4", 0, 0) < 0)
+        mount("t", "/tmp/m", "tmpfs", 0, 0);
     chdir("/tmp/m");
     mk("f"); mk("other"); mkdir("d", 0755); symlink("f", "s"); mkfifo("p", 0600);
     show("file", "f"); show("dir", "d"); show("symlink", "s"); show("fifo", "p"); show("proc", "/proc/self");

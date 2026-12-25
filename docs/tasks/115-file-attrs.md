@@ -11,8 +11,12 @@
   attributes; immutable and append-only enforced in the generic layer;
   nodump and noatime inherited. utime() refuses read-only mounts. Test:
   `inodeflags` (Linux output).
-- [ ] Inode flags on ext: the ioctls are ENOTTY, file_getattr and
-  file_setattr EOPNOTSUPP, and flags on disk are not enforced.
+- [x] The same on ext: flags on disk enforced, kept and inherited; writes
+  through descriptors from before a file became immutable fail too. Test:
+  `inodeflags-ext4` (Linux output).
+- [ ] ext: changing the extents flag doesn't convert the file (EOPNOTSUPP,
+  as Linux where it can't); SYNC, DIRSYNC, JOURNAL_DATA and DAX are kept
+  without effect; project ids are refused.
 - [ ] ext4: FIEMAP, FIFREEZE and FITHAW.
 - [ ] statfs falls back to tmpfs's type and counts for every node without
   its own (sysfs; to check: pipes, sockets, anonymous inodes).
