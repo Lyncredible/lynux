@@ -402,7 +402,7 @@ static void futexfifo(void) {
 
 // A task bound to another CPU runs as soon as it is woken, not at that
 // CPU's next tick (1 ms): the best of 20 batches, for busy hosts.
-static void pinned(void) {
+static void pinnedwake(void) {
     int cpu = ncpu - 1, a[2], b[2];
     cpu_set_t all, s;
     char x = 0;
@@ -433,9 +433,9 @@ static void pinned(void) {
     close(a[1]), close(b[0]), close(b[1]);
     CHECK(waitpid(p, NULL, 0) == p);
     CHECK(sched_setaffinity(0, sizeof all, &all) == 0);
-    if (best >= 500000) printf("pinned: %ld ns a round trip\n", best);
+    if (best >= 500000) printf("pinnedwake: %ld ns a round trip\n", best);
     CHECK(best < 500000);
-    printf("pinned ok\n");
+    printf("pinnedwake ok\n");
 }
 
 static void unixpoll(void) {
@@ -503,7 +503,7 @@ int main(int argc, char **argv) {
     pollwake();
     unixpoll();
     futexfifo();
-    pinned();
+    pinnedwake();
     printf("TEST PASS smp\n");
     return 0;
 }
