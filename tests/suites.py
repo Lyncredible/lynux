@@ -5276,6 +5276,37 @@ def register(test):
         'user: EPERM, EPERM, EPERM',
         'TEST PASS rtioctl',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Routes when an address is replaced. Linux's output with a NIC (LYNUX_REF_NIC=1). Output as Linux 7.0's.
+    test("readdr", "init=/tests/readdr", [
+        'add 600 0.0.0.0/0 via 10.0.2.2: ok',
+        'same address',
+        '  t254 1 p3 s0 f0 via 10.0.2.2 dev 2 to 0.0.0.0/0',
+        '  t254 1 p2 s253 f0 src 10.0.2.15 dev 2 to 10.0.2.0/24',
+        'other address',
+        '  t254 1 p2 s253 f0 src 10.0.2.16 dev 2 to 10.0.0.0/8',
+        'add 600 0.0.0.0/0 via 10.0.2.2: ok',
+        'same mask',
+        '  t254 1 p3 s0 f0 via 10.0.2.2 dev 2 to 0.0.0.0/0',
+        '  t254 1 p2 s253 f0 src 10.0.2.16 dev 2 to 10.0.2.0/24',
+        'other mask',
+        '  t254 1 p2 s253 f0 src 10.0.2.16 dev 2 to 10.0.0.0/16',
+        'add 600 0.0.0.0/0 via 10.0.2.2: ok',
+        'other broadcast',
+        '  t254 1 p2 s253 f0 src 10.0.2.16 dev 2 to 10.0.0.0/16',
+        "gateway becomes lo's",
+        'add 600 10.50.0.0/16 via 10.0.2.3: ok',
+        '  t254 1 p2 s253 f0 src 10.0.2.16 dev 2 to 10.0.0.0/16',
+        '  t254 1 p3 s0 f0 via 10.0.2.3 dev 2 to 10.50.0.0/16',
+        'get 10.50.0.1 dev 0: t254 1 p0 s0 f200 dev 2 src 10.0.2.16 via 10.0.2.3 to 10.50.0.1/32',
+        'gateway off the subnet',
+        'add 600 10.0.2.2/32 dev 2: ok',
+        'add 600 0.0.0.0/0 via 10.0.2.2: ok',
+        '  t254 1 p3 s0 f0 via 10.0.2.2 dev 2 to 0.0.0.0/0',
+        '  t254 1 p3 s253 f0 dev 2 to 10.0.2.2/32',
+        '  t254 1 p2 s253 f0 src 10.9.9.1 dev 2 to 10.9.9.0/24',
+        'leave for 8.8.4.4: some',
+        'TEST PASS readdr',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # IPv4 routes over netlink. Linux's output with a NIC (LYNUX_REF_NIC=1). Output as Linux 7.0's.
     test("routes", "init=/tests/routes", [
         'down',

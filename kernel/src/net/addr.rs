@@ -210,6 +210,10 @@ impl NetNs {
                     return Ok(());
                 }
                 remove(&mut l.addrs, i);
+                if l.addrs.iter().all(|a| a.v4().is_none()) {
+                    // As Linux, which deletes the old one first.
+                    self.fib.lock().lose(l.index);
+                }
             }
             // On failure the old one is gone all the same, as on Linux.
             insert(&mut l.addrs, a)

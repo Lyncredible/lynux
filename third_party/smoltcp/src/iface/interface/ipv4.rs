@@ -299,6 +299,15 @@ impl InterfaceInner {
                     return None;
                 }
 
+                // Lynux: this host's own addresses are nobody else's (its own
+                // requests come back to it, too).
+                if (source_protocol_addr.is_loopback() || self.has_ip_addr(source_protocol_addr))
+                    && HardwareAddress::from(source_hardware_addr) != self.hardware_addr
+                {
+                    net_debug!("arp: source IP address is ours");
+                    return None;
+                }
+
                 // Lynux: or by a route.
                 let source = IpAddress::Ipv4(source_protocol_addr);
                 if !self.in_same_network(&source) && !self.routes.is_near(&source, self.now) {

@@ -46,6 +46,9 @@ pub struct Entry {
     pub src: Option<Ipv4Addr>,
     /// RTNH_F_ONLINK.
     pub onlink: bool,
+    /// The gateway was this host itself when the route was made: the
+    /// addresses are on the link.
+    own_gw: bool,
 }
 
 impl Entry {
@@ -62,6 +65,7 @@ impl Entry {
             oif: 0,
             src: None,
             onlink: false,
+            own_gw: false,
         }
     }
 
@@ -133,6 +137,14 @@ pub struct Hit {
 }
 
 impl Fib {
+    /// Interface `oif` lost its last address, if only for now: all its
+    /// routes go (fib_disable_ip).
+    pub(super) fn lose(&mut self, oif: u32) {
+        self.list.retain(|e| e.oif != oif);
+        // Put in again by the next `sync_routes`.
+        self.own.retain(|e| e.oif != oif);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.list.iter()
     }
@@ -290,10 +302,9 @@ fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
     None
 }
 
-/// The router of a route. One that is this host itself is none: the
-/// addresses are then on the link.
-fn gateway(links: &[Link], e: &Entry) -> Option<Ipv4Addr> {
-    e.gw.filter(|&g| !matches!(local(links, g, 0), Some(h) if h.ty == LOCAL))
+/// The router of a route.
+fn gateway(e: &Entry) -> Option<Ipv4Addr> {
+    e.gw.filter(|_| !e.own_gw)
 }
 
 fn lo(links: &[Link]) -> Option<u32> {
@@ -356,7 +367,7 @@ impl NetNs {
                 LOCAL => lo(&links).unwrap_or(e.oif),
                 _ => e.oif,
             },
-            gw: gateway(&links, e).filter(|_| !group),
+            gw: gateway(e).filter(|_| !group),
             src,
         })
     }
@@ -428,6 +439,7 @@ impl NetNs {
                         return Err(EINVAL);
                     }
                     e.oif = oif;
+                    e.own_gw = ty == LOCAL;
                 }
             }
             let l = links.iter().find(|l| l.index == e.oif).ok_or(ENODEV)?;
@@ -557,7 +569,7 @@ impl NetNs {
                         Some(_) => None,
                         None => e.src.or_else(|| select(&links, e.oif, e.gw, e.scope)),
                     };
-                    let gw = gateway(&links, e);
+                    let gw = gateway(e);
                     out.push(smoltcp::iface::Route {
                         via_router: gw.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
                         direct: gw.is_none(),
