@@ -1,8 +1,8 @@
 //! IPv6 routes, as Linux's (net/ipv6/ip6_fib.c, route.c): every table,
 //! local ones included. The kernel's own come and go with addresses and
 //! interfaces (`NetNs::sync_routes6`). Routes to one prefix with the same
-//! metric and a gateway each are the hops of one multipath route; packets
-//! take the first.
+//! metric and a gateway each are the hops of one multipath route; the
+//! destination decides which one packets take.
 
 use super::addr::{Addr, NOPREFIXROUTE};
 use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
@@ -783,6 +783,10 @@ impl NetNs {
     /// Add the hops of a multipath route, all or none
     /// (ip6_route_multipath_add).
     pub fn add_ways6(&self, mut ways: Vec<Entry>, how: How, by: Cause) -> Result<(), Fail> {
+        // Checking each takes a while.
+        if ways.len() > MAX_ROUTES {
+            return Err(ENOMEM.into());
+        }
         {
             let links = self.links.lock();
             let mut fib = self.fib6.lock();

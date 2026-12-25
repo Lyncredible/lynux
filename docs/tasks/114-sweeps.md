@@ -96,6 +96,8 @@ type x command):
 - [ ] A multipath route's hop is chosen by the destination alone (Linux: also
   the source), even if its router doesn't answer. Metrics are kept and
   told, but the MTU, hop limit, windows and so on aren't used.
+  A socket bound to a device may be given a hop on another, and its packet
+  dropped, if the route has hops on both.
 - [ ] IPv6 routes: packets that a route on lo refuses get no ICMP error; a peer's own route
   is missing. At most 1024 routes; a dump of all families can overrun a
   netlink socket's queue (ENOBUFS).
