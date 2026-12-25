@@ -6,6 +6,7 @@
 #include <linux/if_addr.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -14,9 +15,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define ROUNDS 3000
-static int late, order, lost, on = -1;
+// Changes each thread makes: few enough for the monitor's queue to hold
+// them all, should it stall.
+#define CHANGES 1000
+static int late, order, lost, changes, on = -1;
 static volatile int done;
+static pthread_barrier_t both;
 
 static int sock(int groups) {
     int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -52,11 +56,15 @@ static void *worker(void *add) {
     struct sockaddr_nl a;
     socklen_t l = sizeof a;
     getsockname(s, (void *)&a, &l);
-    for (int i = 1; i <= ROUNDS; i++) {
-        if (change(s, add != 0, i) == 0 && !heard(m, a.nl_pid, i))
-            __sync_fetch_and_add(&late, 1);
-        else
-            heard(m, 0, 0);
+    pthread_barrier_wait(&both);
+    // Each waits for the other's change: they alternate.
+    for (int i = 1, n = 0; n < CHANGES; i++) {
+        int ok = change(s, add != 0, i) == 0, h = heard(m, a.nl_pid, i);
+        n += ok;
+        __sync_fetch_and_add(&changes, ok);
+        __sync_fetch_and_add(&late, ok && !h);
+        if (!ok)
+            sched_yield();
     }
     return 0;
 }
@@ -64,10 +72,13 @@ static void *monitor(void *p) {
     int m = *(int *)p;
     char b[4096];
     for (;;) {
-        int n = recv(m, b, sizeof b, MSG_DONTWAIT);
+        struct pollfd f = {m, POLLIN};
+        poll(&f, 1, 10);
+        // All was sent before `done`: look at that first.
+        int last = done, n = recv(m, b, sizeof b, MSG_DONTWAIT);
         if (n < 0 && errno == ENOBUFS)
             lost++;
-        else if (n < 0 && done)
+        else if (n < 0 && last)
             return 0;
         else if (n > 0) {
             int now = ((struct nlmsghdr *)b)->nlmsg_type == RTM_NEWADDR;
@@ -83,6 +94,7 @@ int main(void) {
     ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &r);
     int m = sock(RTMGRP_IPV4_IFADDR);
     pthread_t t[3];
+    pthread_barrier_init(&both, 0, 2);
     pthread_create(&t[2], 0, monitor, &m);
     pthread_create(&t[0], 0, worker, (void *)1);
     pthread_create(&t[1], 0, worker, 0);
@@ -91,7 +103,7 @@ int main(void) {
     done = 1;
     pthread_join(t[2], 0);
     int s = sock(0), left = change(s, 0, 1) == 0;
-    printf("after the ack: %d\nout of order: %d\nlost: %d\nlast heard: %s\n", late, order, lost,
-           on == left ? "right" : "wrong");
+    printf("lost: %d, changes: %d\n", lost, changes);
+    printf("after the ack: %d\nout of order: %d\nlast heard: %s\n", late, order, on == left ? "right" : "wrong");
     puts(late || order || on != left ? "TEST FAIL rtorder" : "TEST PASS rtorder");
 }
