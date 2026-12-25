@@ -55,7 +55,7 @@ static void ext(struct nlmsghdr *h, int off) {
         else if (t == NLMSGERR_ATTR_OFFS || t == NLMSGERR_ATTR_MISS_TYPE || t == NLMSGERR_ATTR_MISS_NEST)
             printf(" %s %d", t == NLMSGERR_ATTR_OFFS ? "at" : t == NLMSGERR_ATTR_MISS_TYPE ? "missing" : "nest", *(int *)(p + 4));
         else {
-            printf(" policy ");
+            printf(" policy%s ", a->nla_type & NLA_F_NESTED ? "" : ", not nested");
             for (int i = 4; i < a->nla_len; i++)
                 printf("%02x", (unsigned char)p[i]);
         }
@@ -98,6 +98,22 @@ static void ask(const char *w) {
                 count++;
                 if (h->nlmsg_flags & ~NLM_F_MULTI)
                     printf(" (flags %x)", h->nlmsg_flags);
+                // A lookup's answer: the header and the attributes.
+                struct rtmsg *m = NLMSG_DATA(h);
+                if (h->nlmsg_type == RTM_NEWROUTE && !(h->nlmsg_flags & (NLM_F_MULTI | NLM_F_CREATE))) {
+                    printf(" {/%d from /%d table %d proto %d scope %d type %d flags %x:", m->rtm_dst_len, m->rtm_src_len, m->rtm_table, m->rtm_protocol, m->rtm_scope, m->rtm_type, m->rtm_flags);
+                    int k = h->nlmsg_len - NLMSG_LENGTH(sizeof *m);
+                    for (struct rtattr *r = RTM_RTA(m); RTA_OK(r, k); r = RTA_NEXT(r, k)) {
+                        printf(" %d=", r->rta_type);
+                        for (unsigned i = 0; i < RTA_PAYLOAD(r); i++)
+                            // Not the uses and times.
+                            if (r->rta_type == RTA_CACHEINFO && (i < 8 || i >= 24))
+                                printf("..");
+                            else
+                                printf("%02x", ((unsigned char *)RTA_DATA(r))[i]);
+                    }
+                    printf("}");
+                }
             }
         }
     }
@@ -354,6 +370,26 @@ static void refused(struct ifreq *lo) {
     route("dead flag", AF_INET, R(1, 24, 253, .rtm_flags = RTNH_F_DEAD), "10.2.1.0", 0, 1, 0);
     route("cloned", AF_INET, R(1, 24, 253, .rtm_flags = RTM_F_CLONED), "10.2.7.0", 0, 1, 0);
     route("source length", AF_INET, R(1, 24, 253, .rtm_src_len = 8), "10.2.6.0", 0, 1, 0);
+    route("by gateway", AF_INET, R(1, 24, 0), "10.4.0.0", "10.1.1.2", 0, 0);
+    for (int f = 0; f < 3; f++) {
+        struct rtmsg g = {.rtm_family = AF_INET, .rtm_dst_len = 32, .rtm_flags = f == 1 ? RTM_F_LOOKUP_TABLE : f == 2 ? RTM_F_FIB_MATCH : 0};
+        int uid = 5;
+        printf("  flags %x\n", g.rtm_flags);
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "10.4.0.9"); ask("get by gateway");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "10.4.0.9"); ip(RTA_SRC, AF_INET, "127.0.0.1"); ask("get from 127.0.0.1");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "10.4.0.9"); ip(RTA_SRC, AF_INET, "9.9.9.9"); ask("get from 9.9.9.9");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "10.1.1.255"); put(RTA_UID, &uid, 4); ask("get broadcast, uid 5");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "224.1.1.1"); put(RTA_OIF, (int[]){1}, 4); ask("get multicast");
+        HEAD(RTM_GETROUTE, 0, g); ask("get nothing");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "255.255.255.255"); put(RTA_OIF, (int[]){1}, 4); ask("get 255.255.255.255");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "127.3.3.3"); ask("get 127.3.3.3");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET, "88.1.1.1"); ask("get unreachable");
+        g.rtm_family = AF_INET6, g.rtm_dst_len = 128;
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET6, "fd01::1"); ask("get fd01::1");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET6, "fd01::1"); ip(RTA_SRC, AF_INET6, "::1"); ask("get from ::1");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET6, "fd01::1"); ip(RTA_SRC, AF_INET6, "fd99::1"); ask("get from fd99::1");
+        HEAD(RTM_GETROUTE, 0, g); ip(RTA_DST, AF_INET6, "2001:db8::1"); ask("get unreachable");
+    }
     puts("  IPv6");
     for (int t = 5; t < 13; t++) {
         char w[20];
@@ -375,7 +411,6 @@ static void refused(struct ifreq *lo) {
     route("onlink, own", AF_INET6, R(1, 64, 0, .rtm_flags = RTNH_F_ONLINK), "fd04::", "fd01::1", 1, 0);
     route("onlink, lo", AF_INET6, R(1, 64, 0, .rtm_flags = RTNH_F_ONLINK), "fd04::", "fd55::1", 1, 0);
     route("tos", AF_INET6, R(1, 64, 0, .rtm_tos = 4), "fd04::", 0, 1, 0);
-    route("source length", AF_INET6, R(1, 64, 0, .rtm_src_len = 8), "fd04::", 0, 1, 0);
     route("source length 129", AF_INET6, R(1, 64, 0, .rtm_src_len = 129), "fd04::", 0, 1, 0);
     route("cloned", AF_INET6, R(1, 64, 0, .rtm_flags = RTM_F_CLONED), "fd04::", 0, 1, 0);
     route("dead flag", AF_INET6, R(1, 64, 0, .rtm_flags = RTNH_F_DEAD), "fd04::", 0, 1, 0);
@@ -408,8 +443,8 @@ static void refused(struct ifreq *lo) {
     ioctl(c, SIOCSIFFLAGS, lo);
     usleep(100000);
     puts("  lo down");
+    HEAD(RTM_GETROUTE, NLM_F_ACK, (struct rtmsg){.rtm_family = AF_INET, .rtm_dst_len = 32}); ip(RTA_DST, AF_INET, "10.7.7.7"); ask("get");
     route("link", AF_INET, R(1, 24, 253), "10.2.1.0", 0, 1, 0);
-    route("gateway", AF_INET, R(1, 24, 0), "10.2.1.0", "10.1.1.2", 1, 0);
     route("onlink", AF_INET, R(1, 24, 0, .rtm_flags = RTNH_F_ONLINK), "10.2.1.0", "10.1.1.2", 1, 0);
     route("IPv6 link", AF_INET6, R(1, 64, 0), "fd04::", 0, 1, 0);
     route("IPv6 onlink", AF_INET6, R(1, 64, 0, .rtm_flags = RTNH_F_ONLINK), "fd04::", "fd01::2", 1, 0);

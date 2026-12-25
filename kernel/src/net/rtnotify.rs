@@ -21,13 +21,15 @@ const RTM_DELROUTE: u16 = 25;
 const NEW: u16 = 0x600;
 
 /// A group and a message for it.
-pub struct Note(u32, Vec<u8>);
+pub struct Note(u32, Vec<u8>, Option<u32>);
 
 /// The netlink request that made a change; zeros: none did.
 #[derive(Clone, Copy, Default)]
 pub struct Cause {
     pub seq: u32,
     pub pid: u32,
+    /// It asked to be told as well (NLM_F_ECHO).
+    pub echo: bool,
 }
 
 /// The routes that come with the addresses of `l`: in the local table and,
@@ -74,7 +76,8 @@ impl NetNs {
             pid: by.pid,
         };
         let m = netlink::msg(ty, flags, &h, body);
-        self.notes.lock().push(Note(group, m));
+        let echo = by.echo.then_some(by.pid);
+        self.notes.lock().push(Note(group, m, echo));
     }
 
     /// Send what was noted. Not with `links` or `fib` locked. Once back, the
@@ -86,8 +89,8 @@ impl NetNs {
             if notes.is_empty() {
                 return;
             }
-            for Note(group, m) in notes {
-                netlink::publish(self.id, group, &m);
+            for Note(group, m, echo) in notes {
+                netlink::publish(self.id, group, &m, echo);
             }
         }
         super::wake();

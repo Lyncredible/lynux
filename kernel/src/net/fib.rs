@@ -5,6 +5,7 @@
 //! the routes that needed them. smoltcp gets the best route per prefix.
 
 use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
+use super::nlcheck::{Fail, least_scope, says};
 use super::rtnotify::Cause;
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
@@ -92,12 +93,17 @@ fn refusal(ty: u8) -> Option<Errno> {
     }
 }
 
+const HOST_BITS: &str = "Invalid prefix for given prefix length";
+pub(super) const NO_TABLE: &str = "FIB table does not exist";
+
 /// The routes, sorted by `Entry::key`.
 #[derive(Default)]
 pub struct Fib {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
     own: Vec<Entry>,
+    /// The tables that ever had a route, but main and local.
+    tables: Vec<u32>,
     /// The interfaces that had an address then.
     had: Vec<u32>,
     /// Counts the lists made for the stack.
@@ -148,6 +154,15 @@ impl Fib {
 
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.list.iter()
+    }
+
+    pub fn has_table(&self, table: u32) -> bool {
+        matches!(table, MAIN | 255) || self.tables.contains(&table)
+    }
+
+    /// The route of a table that one to `dst` through `oif` (0: any) follows.
+    pub(super) fn find(&self, dst: Ipv4Addr, oif: u32) -> KResult<Option<&Entry>> {
+        self.lookup(dst, oif, SCOPE_UNIVERSE)
     }
 
     /// The best route to `dst` through `oif` (0: any), of a scope of at
@@ -408,71 +423,89 @@ impl NetNs {
     }
 
     /// Check a new route and fill in its interface (fib_create_info).
-    fn check_route(&self, e: &mut Entry) -> KResult<()> {
+    fn check_route(&self, e: &mut Entry) -> Result<(), Fail> {
         let links = self.links.lock();
-        let least = match e.ty {
-            UNICAST | MULTICAST | BLACKHOLE | UNREACHABLE | PROHIBIT | THROW => SCOPE_UNIVERSE,
-            LOCAL => SCOPE_HOST,
-            BROADCAST | 4 => SCOPE_LINK,
-            _ => return Err(EINVAL),
-        };
-        if least > e.scope {
-            return Err(EINVAL);
+        if least_scope(e.ty)? > e.scope {
+            return Err(says(EINVAL, "Invalid scope"));
         }
         if matches!(e.ty, BLACKHOLE | UNREACHABLE | PROHIBIT | THROW) {
             if e.gw.is_some() || e.oif != 0 {
-                return Err(EINVAL);
+                let m = "Gateway, device and multipath can not be specified for this route type";
+                return Err(says(EINVAL, m));
             }
-        } else if e.scope >= SCOPE_HOST {
+        } else if matches!(e.ty, 0 | 10 | 11) {
+            return Err(says(EINVAL, "Invalid route type"));
+        } else if e.scope > SCOPE_HOST {
+            return Err(says(EINVAL, "Invalid scope"));
+        } else if e.scope == SCOPE_HOST {
             if e.gw.is_some() {
-                return Err(EINVAL);
+                let m = "Route with host scope can not have a gateway";
+                return Err(says(EINVAL, m));
             }
             if !links.iter().any(|l| l.index == e.oif) {
-                return Err(ENODEV);
+                return Err(ENODEV.into());
             }
         } else {
+            let link = |i: u32| links.iter().find(|l| l.index == i);
+            let bad_gw = |err| says(err, "Nexthop has invalid gateway");
+            let mut down = "Device for nexthop is not up";
             if let Some(gw) = e.gw {
                 if e.onlink {
-                    if e.scope >= SCOPE_LINK || local(&links, gw, 0).is_some() || gw.is_multicast()
-                    {
-                        return Err(EINVAL);
+                    if e.scope >= SCOPE_LINK {
+                        return Err(says(EINVAL, "Nexthop has invalid scope"));
+                    }
+                    down = "Nexthop device is not up";
+                    let none = || says(ENODEV, "Nexthop device required for onlink");
+                    let up = link(e.oif).ok_or_else(none)?.up;
+                    if up && (local(&links, gw, 0).is_some() || gw.is_multicast()) {
+                        return Err(bad_gw(EINVAL));
                     }
                 } else {
+                    down = "";
                     let scope = (e.scope + 1).max(SCOPE_LINK);
                     let hit = match local(&links, gw, e.oif) {
                         Some(h) => Some((h.ty, h.oif)),
-                        None => (self.fib.lock().lookup(gw, e.oif, scope)?).map(|r| (r.ty, r.oif)),
+                        None => (self.fib.lock().lookup(gw, e.oif, scope))
+                            .map_err(bad_gw)?
+                            .map(|r| (r.ty, r.oif)),
                     };
-                    let (ty, oif) = hit.ok_or(ENETUNREACH)?;
+                    let (ty, oif) = hit.ok_or_else(|| bad_gw(ENETUNREACH))?;
                     if !matches!(ty, UNICAST | LOCAL) {
-                        return Err(EINVAL);
+                        return Err(bad_gw(EINVAL));
                     }
                     e.oif = oif;
                     e.own_gw = ty == LOCAL;
                 }
+            } else if e.onlink {
+                let m = "Invalid flags for nexthop - PERVASIVE and ONLINK can not be set";
+                return Err(says(EINVAL, m));
             }
-            let l = links.iter().find(|l| l.index == e.oif).ok_or(ENODEV)?;
-            if !l.up {
-                return Err(ENETDOWN);
+            if !link(e.oif).ok_or(ENODEV)?.up {
+                return Err(says(ENETDOWN, down));
             }
         }
         if let Some(src) = e.src {
             let own = e.ty == LOCAL && src == e.dst.address();
             if !own && !matches!(local(&links, src, 0), Some(h) if h.ty == LOCAL) {
-                return Err(EINVAL);
+                return Err(says(EINVAL, "Invalid prefsrc address"));
             }
         }
         Ok(())
     }
 
-    pub fn add_route(&self, mut e: Entry, how: How, by: Cause) -> KResult<()> {
+    pub fn add_route(&self, mut e: Entry, how: How, by: Cause) -> Result<(), Fail> {
         if e.dst.network() != e.dst {
-            return Err(EINVAL);
+            return Err(says(EINVAL, HOST_BITS));
         }
         self.check_route(&mut e)?;
         {
             let mut fib = self.fib.lock();
-            if let Some(flags) = fib.insert(e.clone(), how)? {
+            let done = fib.insert(e.clone(), how)?;
+            // Past so many, one that is empty again counts as missing.
+            if !fib.has_table(e.table) && fib.tables.len() < 256 {
+                fib.tables.push(e.table);
+            }
+            if let Some(flags) = done {
                 self.note_route(true, flags, &super::netlink::fib_route(&e), by);
             }
         }
@@ -481,13 +514,16 @@ impl NetNs {
         Ok(())
     }
 
-    pub fn del_route(&self, m: &Match, by: Cause) -> KResult<()> {
+    pub fn del_route(&self, m: &Match, by: Cause) -> Result<(), Fail> {
         if m.dst.network() != m.dst {
-            return Err(EINVAL);
+            return Err(says(EINVAL, HOST_BITS));
         }
         {
             let mut fib = self.fib.lock();
-            let e = fib.remove(m)?;
+            let e = match fib.remove(m) {
+                Err(e) if !fib.has_table(m.table) => return Err(says(e, NO_TABLE)),
+                r => r?,
+            };
             self.note_route(false, 0, &super::netlink::fib_route(&e), by);
         }
         self.push_routes();
@@ -517,7 +553,9 @@ impl NetNs {
             // fib_sync_down_addr.
             fib.list.retain(|e| {
                 let dev = links.iter().find(|l| l.index == e.oif);
-                let alive = e.oif == 0 || dev.is_some_and(|l| l.up && !bare(l.index));
+                // One of host scope stays when its interface goes down.
+                let up = |l: &Link| l.up || e.scope == SCOPE_HOST;
+                let alive = e.oif == 0 || dev.is_some_and(|l| up(l) && !bare(l.index));
                 let src = e.src.is_none_or(|s| {
                     s.is_loopback()
                         || e.ty == LOCAL && s == e.dst.address()

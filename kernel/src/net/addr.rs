@@ -182,6 +182,8 @@ impl Addr {
         self.proto = new.proto;
         if self.v4().is_none() {
             self.given = new.given;
+            // No longer the advertisements' once it lasts.
+            self.auto &= new.life.valid != FOREVER;
             self.peer6 = new.peer6;
         }
     }
