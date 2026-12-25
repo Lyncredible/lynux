@@ -17,13 +17,18 @@
 static int segs = 1;
 
 static void info(const char *what, int fd) {
-    struct tcp_info i;
-    memset(&i, 0x55, sizeof i);
-    socklen_t l = sizeof i;
-    if (getsockopt(fd, 6, TCP_INFO, &i, &l)) {
+    // The size in Linux 7.0; the header's may be smaller.
+    union {
+        struct tcp_info i;
+        char size[280];
+    } u;
+    memset(&u, 0x55, sizeof u);
+    socklen_t l = sizeof u;
+    if (getsockopt(fd, 6, TCP_INFO, &u, &l)) {
         printf("%s: %s\n", what, strerrorname_np(errno));
         return;
     }
+    struct tcp_info i = u.i;
     int conn = i.tcpi_snd_wscale != 0;
     printf("%s: len %u state %u ca %u rexm %u probes %u backoff %u sack+wscale %x scaled %d fastopen %u\n", what, l,
            i.tcpi_state, i.tcpi_ca_state, i.tcpi_retransmits, i.tcpi_probes, i.tcpi_backoff, i.tcpi_options & 6,
