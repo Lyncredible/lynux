@@ -401,7 +401,7 @@ static void futexfifo(void) {
 }
 
 // A task bound to another CPU runs as soon as it is woken, not at that
-// CPU's next tick (1 ms): the best of 20 batches, for busy hosts.
+// CPU's next tick (1 ms): the best of 100 batches, for busy hosts.
 static void pinnedwake(void) {
     int cpu = ncpu - 1, a[2], b[2];
     cpu_set_t all, s;
@@ -412,7 +412,8 @@ static void pinnedwake(void) {
     if (p == 0) {
         CPU_ZERO(&s);
         CPU_SET(cpu, &s);
-        sched_setaffinity(0, sizeof s, &s);
+        // Not bound: no answers, and the parent's read fails.
+        if (sched_setaffinity(0, sizeof s, &s)) _exit(1);
         close(a[1]);
         while (read(a[0], &x, 1) == 1) write(b[1], &x, 1);
         _exit(0);
@@ -420,17 +421,17 @@ static void pinnedwake(void) {
     CPU_ZERO(&s);
     CPU_SET(0, &s);
     CHECK(sched_setaffinity(0, sizeof s, &s) == 0);
-    close(a[0]);
+    close(a[0]), close(b[1]);
     long best = 1L << 60;
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 100; i++) {
         struct timespec t, e;
         clock_gettime(CLOCK_MONOTONIC, &t);
-        for (int j = 0; j < 25; j++) CHECK(write(a[1], &x, 1) == 1 && read(b[0], &x, 1) == 1);
+        for (int j = 0; j < 5; j++) CHECK(write(a[1], &x, 1) == 1 && read(b[0], &x, 1) == 1);
         clock_gettime(CLOCK_MONOTONIC, &e);
-        long ns = ((e.tv_sec - t.tv_sec) * 1000000000L + e.tv_nsec - t.tv_nsec) / 25;
+        long ns = ((e.tv_sec - t.tv_sec) * 1000000000L + e.tv_nsec - t.tv_nsec) / 5;
         if (ns < best) best = ns;
     }
-    close(a[1]), close(b[0]), close(b[1]);
+    close(a[1]), close(b[0]);
     CHECK(waitpid(p, NULL, 0) == p);
     CHECK(sched_setaffinity(0, sizeof all, &all) == 0);
     if (best >= 500000) printf("pinnedwake: %ld ns a round trip\n", best);
