@@ -14,6 +14,13 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+// Newer than some headers.
+#define FRA_DSCP 25
+#define FRA_FLOWLABEL 26
+#define FRA_FLOWLABEL_MASK 27
+#define FRA_SPORT_MASK 28
+#define FRA_DPORT_MASK 29
+#define FRA_DSCP_MASK 30
 static int nl, ev, more = RTM_F_LOOKUP_TABLE;
 static char m[1024], r[32768];
 static struct nlmsghdr *h = (void *)m;
