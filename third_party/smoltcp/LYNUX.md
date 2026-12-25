@@ -25,8 +25,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `Interface::take_icmp_errors`,
   the ICMP errors received (for UDP sockets).
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
-- `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth` and
-  `peek_slice_at` (SO_PEEK_OFF).
+- `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
+  `peek_slice_at` (SO_PEEK_OFF); `fin_received`.
 
 Check against the release:
 

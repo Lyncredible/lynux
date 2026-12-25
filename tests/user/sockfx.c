@@ -6,6 +6,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -148,6 +149,7 @@ int main(void) {
     usleep(50000);
     printf(", again %s", err(send(t, "abc", 3, MSG_NOSIGNAL)));
     char z[9];
+    int r;
     printf(", read %d", (int)recv(p, z, 9, MSG_DONTWAIT));
     printf(", then %d\n", (int)recv(p, z, 9, MSG_DONTWAIT));
     printf("poll-free read of an empty one %d\n", (int)recv(p, z, 9, 0));
@@ -162,6 +164,42 @@ int main(void) {
     alarm(20);
     printf("shut rd while blocked: read %d\n", (int)recv(p2, z, 9, 0));
     alarm(0);
+    // Peeks past the last byte: the end, or a reset. And empty datagrams.
+    for (int how = 0; how < 3; how++) {
+        t2 = socket(AF_INET, SOCK_STREAM, 0);
+        connect(t2, (void *)&b, sizeof b);
+        p2 = accept(l, 0, 0);
+        opt(p2, SOL_SOCKET, SO_PEEK_OFF, 0);
+        send(t2, "abcd", 4, 0);
+        if (how == 2)
+            setsockopt(t2, SOL_SOCKET, SO_LINGER, &(struct linger){1, 0}, sizeof(struct linger));
+        if (how)
+            close(t2);
+        usleep(50000);
+        struct pollfd pf = {p2, POLLIN | POLLRDHUP, 0};
+        poll(&pf, 1, 0);
+        printf("%s: poll %x", how == 0 ? "open" : how == 1 ? "closed" : "reset", pf.revents);
+        for (int k = 0; k < 3; k++) {
+            r = recv(p2, z, 9, MSG_PEEK | (how ? 0 : MSG_DONTWAIT));
+            printf(", peek %s %d", err(r), r);
+        }
+        r = recv(p2, z, 9, 0);
+        printf(", read %s %d\n", err(r), r);
+    }
+    int e = socket(AF_INET, SOCK_DGRAM, 0);
+    a = at(4007);
+    bind(e, (void *)&a, sizeof a);
+    opt(e, SOL_SOCKET, SO_PEEK_OFF, 0);
+    static const char *const bits[] = {"ab", "", "", "xy"};
+    for (int k = 0; k < 4; k++)
+        sendto(c, bits[k], strlen(bits[k]), 0, (void *)&a, sizeof a);
+    for (int k = 0; k < 6; k++)
+        peek("with empty ones", e, 9, MSG_PEEK);
+    int u[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, u);
+    opt(u[1], SOL_SOCKET, SO_TIMESTAMPING, 0x18);
+    send(u[0], "x", 1, 0);
+    show("unix", u[1]);
     // Control messages on the send win over the options.
     struct { struct cmsghdr h; int v; } cm[2] = {{{CMSG_LEN(4), SOL_SOCKET, SO_MARK}, 9}, {{CMSG_LEN(4), SOL_SOCKET, SO_PRIORITY}, 3}};
     struct iovec v = {"y", 1};

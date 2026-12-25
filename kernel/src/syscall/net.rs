@@ -523,6 +523,8 @@ struct Received {
     clen: u64,
     flags: u32,
     fds: Vec<i32>,
+    /// `data` isn't copied out.
+    discard: bool,
 }
 
 fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
@@ -536,14 +538,16 @@ fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
             .unwrap_or_else(crate::arch::time::realtime_ns)
     };
     let t = ops(f).timeouts();
+    // Unix and netlink sockets' data never passed a device.
+    let dom = ops(f).getsockopt(SOL_SOCKET, 39);
+    let local = dom.is_ok_and(|d| [1i32, 16].iter().any(|x| d[..] == x.to_le_bytes()));
     let ts = [
         t.tstamp.cmsg(at()),
-        t.opts.timestamping(at(), t.tstamp.is_new()),
+        t.opts
+            .timestamping(at(), t.tstamp.is_new())
+            .filter(|_| !local),
     ];
     anc.extra.splice(0..0, ts.into_iter().flatten());
-    if discards(f, flags) {
-        data.clear();
-    }
     let (clen, cflags, fds) = write_control(h, anc, flags)?;
     Ok(Received {
         n,
@@ -552,6 +556,7 @@ fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
         clen,
         flags: mflags | cflags,
         fds,
+        discard: discards(f, flags),
     })
 }
 
@@ -563,7 +568,8 @@ fn recvmsg_one(f: &File, m: u64, flags: u32, mmsg: bool) -> KResult<u64> {
 
 fn recvmsg_hdr(f: &File, m: u64, h: &MsgHdr, flags: u32, mmsg: bool) -> KResult<u64> {
     let r = receive(f, h, flags)?;
-    let c = recvmsg_copyout(h, m, r.n, &r.data, &r.from, r.clen, r.flags, mmsg);
+    let data = if r.discard { &[][..] } else { &r.data };
+    let c = recvmsg_copyout(h, m, r.n, data, &r.from, r.clen, r.flags, mmsg);
     if c.is_err() {
         close_fds(&r.fds);
     }
@@ -628,7 +634,9 @@ pub fn recvmsg_multishot(f: &File, m: u64, flags: u32, buf: (u64, u64)) -> KResu
     let r = receive(f, &h, flags)?;
     let n = r.n.min(r.data.len());
     let copy = || -> KResult<()> {
-        uaccess::write_bytes(h.iov[0].0, &r.data[..n])?;
+        if !r.discard {
+            uaccess::write_bytes(h.iov[0].0, &r.data[..n])?;
+        }
         let name = &r.from;
         let k = name.len().min(namelen as usize);
         uaccess::write_bytes(buf.0 + 16, &name[..k])?;

@@ -23,6 +23,8 @@ pub struct Note {
     /// It arrived through lo for an address lo doesn't own.
     pub via_lo: bool,
     pub sent: Sent,
+    /// Peeked at (kept for empty ones, which SO_PEEK_OFF can't tell).
+    pub peeked: bool,
 }
 
 /// Recent notes, oldest first, by packet id. Notes of datagrams
@@ -71,9 +73,17 @@ pub fn record(f: &[u8], via_lo: bool, sent: Sent) -> u32 {
         tos,
         via_lo,
         sent,
+        peeked: false,
     };
     q.push_back((id, n));
     id
+}
+
+/// Packet `id` was peeked at.
+pub fn peeked(id: u32) {
+    if let Some(e) = RECENT.lock().iter_mut().find(|e| id != 0 && e.0 == id) {
+        e.1.peeked = true;
+    }
 }
 
 /// The note for packet `id`, removed unless `peek`.

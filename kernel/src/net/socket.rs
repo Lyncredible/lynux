@@ -1894,9 +1894,7 @@ impl InetSocket {
         self.ns.with(|s| {
             let t = s.sockets.get_mut::<tcp::Socket>(h);
             // Closed and no FIN taken: smoltcp reset it.
-            if t.state() != tcp::State::Closed
-                || !matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState))
-            {
+            if t.state() != tcp::State::Closed || t.fin_received() {
                 return None;
             }
             match s.tcp_end(remote, port) {
@@ -1931,16 +1929,6 @@ impl InetSocket {
     }
 
     fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
-        let n = self.tcp_read(buf, flags, nonblock)?;
-        if flags & MSG_PEEK != 0 {
-            self.timeouts.opts.peeked(n);
-        } else {
-            self.timeouts.opts.consumed(n);
-        }
-        Ok(n)
-    }
-
-    fn tcp_read(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
         let h = {
             let mut st = self.st.lock();
             if self.refused_now(&mut st) {
@@ -1953,15 +1941,17 @@ impl InetSocket {
         };
         let peek = flags & MSG_PEEK != 0;
         let opts = &self.timeouts.opts;
-        // SO_PEEK_OFF: past what earlier peeks saw.
-        let skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
         let mut done = 0;
         let dl = self.timeouts.recv.deadline();
         let r = wait(dl, || {
             self.ns.with(|s| {
                 let at = s.arrival.get(&h).copied().unwrap_or(0);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
-                if t.can_recv() && (skip == 0 || t.recv_queue() > skip) {
+                // SO_PEEK_OFF: past what earlier peeks saw. Read and moved
+                // under the stack's lock.
+                let skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
+                let past = skip > 0 && t.recv_queue() <= skip;
+                if t.can_recv() && !past {
                     if done == 0 {
                         self.rx_stamp
                             .store(at, core::sync::atomic::Ordering::Relaxed);
@@ -1971,18 +1961,25 @@ impl InetSocket {
                     } else {
                         t.recv_slice(&mut buf[done..])
                     };
-                    done += r.unwrap_or(0);
+                    let n = r.unwrap_or(0);
+                    if peek {
+                        opts.peeked(n);
+                    } else {
+                        opts.consumed(n);
+                    }
+                    done += n;
                     if flags & MSG_WAITALL != 0 && !peek && done < buf.len() && t.may_recv() {
                         return None;
                     }
                     Some(Ok(done))
                 } else if done == 0
                     && t.state() == tcp::State::Closed
-                    && matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState))
+                    && (past || matches!(t.recv_slice(&mut []), Err(tcp::RecvError::InvalidState)))
                 {
                     // Closed with no FIN taken: sorted out below.
                     Some(Err(ECONNRESET))
                 } else if !t.may_recv()
+                    || past && fin_seen(t.state())
                     || (done > 0 && flags & MSG_WAITALL == 0)
                     || self.shut_rd.load(core::sync::atomic::Ordering::Relaxed)
                 {
@@ -2169,6 +2166,7 @@ impl InetSocket {
                     let note = r.as_ref().ok().and_then(|r| super::rxmeta::take(r.3, peek));
                     let hops = note.map(|n| (n.ttl, n.tos));
                     let via_lo = note.is_some_and(|n| n.via_lo);
+                    let id = r.as_ref().map_or(0, |r| r.3);
                     let r = r.map(|(d, from, dst, _)| (d, from, dst));
                     let r = match r {
                         // The filter sees the UDP header and payload.
@@ -2199,7 +2197,13 @@ impl InetSocket {
                         r => r,
                     };
                     match r {
-                        Ok((d, _, _)) if skip > 0 && skip >= d.len() => {
+                        // An empty one is passed once peeked at.
+                        Ok((d, _, _))
+                            if skip > 0 && skip >= d.len()
+                                || off.is_some()
+                                    && d.is_empty()
+                                    && note.is_some_and(|n| n.peeked) =>
+                        {
                             skip -= d.len();
                             nth += 1;
                         }
@@ -2224,6 +2228,9 @@ impl InetSocket {
                                 && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))
                             {
                                 super::bump(&self.ns.stats.udp_in);
+                            }
+                            if peek && report && d.is_empty() {
+                                super::rxmeta::peeked(id);
                             }
                             let n = (d.len() - skip).min(buf.len());
                             buf[..n].copy_from_slice(&d[skip..skip + n]);
@@ -3090,6 +3097,7 @@ impl Node for InetSocket {
             });
         }
         let shut_rd = st.shut_rd;
+        let fin = |s| shut_rd || fin_seen(s);
         let (state, can_recv, may_recv, can_send) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.state(), t.can_recv(), t.may_recv(), t.can_send())
@@ -3110,7 +3118,7 @@ impl Node for InetSocket {
         if can_recv || !may_recv || shut_rd {
             m |= POLLIN;
         }
-        if !may_recv {
+        if !may_recv || fin(state) {
             m |= POLLRDHUP;
         }
         if can_send {
@@ -3186,6 +3194,13 @@ impl Drop for InetSocket {
             held.into_iter().for_each(|a| s.release_lo(a));
         });
     }
+}
+
+/// No more data will come: the peer's FIN was taken, or the connection is
+/// over. (`may_recv` waits for what is queued to be read.)
+fn fin_seen(s: tcp::State) -> bool {
+    use tcp::State::*;
+    matches!(s, CloseWait | Closing | LastAck | TimeWait | Closed)
 }
 
 /// Drop the next datagram queued on `u`, with its header note.
