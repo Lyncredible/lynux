@@ -164,7 +164,7 @@ impl File {
     fn track_writer(&self) {
         if self.writable() && self.node.kind() == crate::fs::Kind::File {
             let key = self as *const File as usize;
-            crate::fs::path::writer_opened(key, &self.path, self.node.stat().dev);
+            crate::fs::path::writer_opened(key, &self.path, self.mnt().dev());
         }
     }
     pub fn writable(&self) -> bool {

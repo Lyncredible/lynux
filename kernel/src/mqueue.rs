@@ -32,13 +32,14 @@ const SIGEV_SIGNAL: i32 = 0;
 const SIGEV_NONE: i32 = 1;
 const SIGEV_THREAD: i32 = 2;
 const SI_MESGQ: i32 = -3;
-const DEV: u64 = 0x13;
 
 /// Bytes charged per uid (RLIMIT_MSGQUEUE).
 static USAGE: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
 
 /// An IPC namespace's queues.
 pub struct Fs {
+    /// Its st_dev: each namespace has its own filesystem.
+    pub dev: u64,
     dir: SpinLock<BTreeMap<String, Arc<Queue>>>,
     ino: u64,
     born: Timespec,
@@ -49,6 +50,7 @@ pub struct Fs {
 impl Fs {
     pub fn new() -> Arc<Fs> {
         Arc::new(Fs {
+            dev: crate::fs::tmpfs::new_dev(),
             dir: SpinLock::new(BTreeMap::new()),
             ino: procfs_ino(),
             born: Timespec::now(),
@@ -136,6 +138,7 @@ struct Msgs {
 }
 
 pub struct Queue {
+    dev: u64,
     ino: u64,
     maxmsg: i64,
     msgsize: i64,
@@ -196,7 +199,7 @@ impl Node for Queue {
     fn stat(&self) -> Stat {
         let m = self.meta.lock();
         Stat {
-            dev: DEV,
+            dev: self.dev,
             ino: self.ino,
             mode: S_IFREG | m.mode,
             nlink: self.linked.load(core::sync::atomic::Ordering::Relaxed) as u32,
@@ -300,7 +303,7 @@ impl Node for Root {
     }
     fn stat(&self) -> Stat {
         Stat {
-            dev: DEV,
+            dev: self.0.dev,
             ino: self.0.ino,
             mode: S_IFDIR | 0o1777,
             nlink: 2,
@@ -413,6 +416,7 @@ fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KRes
     let umask = current().inner.lock().fs.lock().umask;
     let now = Timespec::now();
     let q = Arc::new(Queue {
+        dev: fs.dev,
         ino: procfs_ino(),
         maxmsg,
         msgsize,

@@ -5,9 +5,11 @@
 //! links). Enough for lscpu, lsblk and nproc-style readers. The
 //! tmpfs instance is sealed once built: see `tmpfs::seal`.
 use super::{Kind, Node};
+use crate::sync::SpinLock;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 
 /// Directory `path` under `root`, created with its parents.
 fn dir(root: &Arc<dyn Node>, path: &str) -> Arc<dyn Node> {
@@ -394,7 +396,7 @@ pub fn sync_block() {
 }
 
 /// A new sysfs tree.
-pub fn build() -> Arc<dyn Node> {
+fn build() -> Arc<dyn Node> {
     let root: Arc<dyn Node> = super::tmpfs::TmpNode::new_sysfs_root();
     let r = &root;
     for d in [
@@ -497,13 +499,37 @@ pub fn build() -> Arc<dyn Node> {
     root
 }
 
-/// Mount a fresh sysfs on /sys at boot.
+/// The sysfs of the caller's network namespace: its mounts are all of one
+/// filesystem, while there are any.
+pub fn instance() -> Arc<dyn Node> {
+    static ALL: SpinLock<Vec<(u64, Weak<dyn Node>)>> = SpinLock::new(Vec::new());
+    let ns = crate::net::current().id;
+    let find = |all: &mut Vec<(u64, Weak<dyn Node>)>| {
+        all.retain(|(_, w)| w.strong_count() > 0);
+        all.iter()
+            .find(|(n, _)| *n == ns)
+            .and_then(|(_, w)| w.upgrade())
+    };
+    if let Some(r) = find(&mut ALL.lock()) {
+        return r;
+    }
+    let new = build();
+    let mut all = ALL.lock();
+    find(&mut all).unwrap_or_else(|| {
+        all.push((ns, Arc::downgrade(&new)));
+        new
+    })
+}
+
+/// Mount sysfs on /sys at boot.
 pub fn mount_sys() {
     let r = super::path::root();
     if let Ok(dir) = r.lookup("sys") {
+        let fs = instance();
+        let dev = fs.stat().dev;
         super::path::mount(
             dir,
-            build(),
+            fs,
             super::path::MountInfo {
                 root: "/".into(),
                 source: "sysfs".into(),
@@ -511,7 +537,7 @@ pub fn mount_sys() {
                 fstype: "sysfs".into(),
                 ro: false,
                 attrs: 0,
-                dev: 0,
+                dev,
             },
         );
     }

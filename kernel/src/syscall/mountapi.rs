@@ -118,8 +118,8 @@ struct Ctx {
     made: Option<(Arc<dyn Node>, u64, bool)>,
     /// Parameters for the filesystem to create.
     opts: FsOpts,
-    /// fspick: the mount being reconfigured.
-    pick: Option<Arc<dyn Node>>,
+    /// fspick: the filesystem being reconfigured, and its number.
+    pick: Option<(Arc<dyn Node>, u64)>,
     failed: bool,
     /// Messages for read(2) ("e ...", "w ...", "i ...").
     log: VecDeque<String>,
@@ -293,7 +293,7 @@ pub fn sys_fspick(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
             ro: None,
             made: None,
             opts: FsOpts::default(),
-            pick: Some(node),
+            pick: Some((node, r.mnt.dev())),
             failed: false,
             log: VecDeque::new(),
         },
@@ -415,13 +415,12 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 return Err(EBUSY);
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
-                let node = s.pick.clone().ok_or(EBUSY)?;
+                let (node, dev) = s.pick.clone().ok_or(EBUSY)?;
                 if s.fstype == "tmpfs"
                     && (s.opts.pages.is_some()
                         || s.opts.inodes.is_some()
                         || s.opts.inode64.is_some())
                 {
-                    let dev = node.stat().dev;
                     path::sb_admin(dev)?;
                     let r = crate::fs::tmpfs::reconfigure(
                         dev,
@@ -436,17 +435,15 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                 }
                 // devpts takes the options set here, defaults for the rest.
                 if s.fstype == "devpts" {
-                    let dev = node.stat().dev;
                     path::sb_admin(dev)?;
                     crate::pty::reconfigure(dev, s.opts.pts);
                 }
                 // proc takes the options set here and keeps the rest.
                 if s.fstype == "proc" {
-                    path::sb_admin(node.stat().dev)?;
-                    crate::fs::procfs::reconfigure(&node, s.opts.proc);
+                    path::sb_admin(dev)?;
+                    crate::fs::procfs::reconfigure(dev, s.opts.proc);
                 }
                 if let Some(ro) = s.ro {
-                    let dev = node.stat().dev;
                     path::sb_admin(dev)?;
                     if ro && !path::sb_ro(dev) && path::sb_has_writers(dev) {
                         return Err(EBUSY);
@@ -534,7 +531,7 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
     if flags & AT_RECURSIVE == 0 && from.as_deref().is_some_and(path::has_locked_below) {
         return Err(EINVAL);
     }
-    let dev = r.node.stat().dev;
+    let dev = r.mnt.dev();
     let info = match src.as_ref().and_then(detached_info) {
         Some(i) => MountInfo {
             target: String::new(),

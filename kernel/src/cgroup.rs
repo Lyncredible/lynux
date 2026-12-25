@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
-const DEV: u64 = 0x1e;
+pub const DEV: u64 = 0x1e;
 const MAX: u64 = u64::MAX;
 
 /// Controllers, as bits of `subtree`.

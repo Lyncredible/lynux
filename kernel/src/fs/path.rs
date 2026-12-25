@@ -68,7 +68,8 @@ pub struct MountInfo {
     pub ro: bool,
     /// Its other flags, as MOUNT_ATTR_ bits.
     pub attrs: u64,
-    /// st_dev of the mounted filesystem.
+    /// Which filesystem (superblock) is mounted: its st_dev; mounts of the
+    /// same one share it.
     pub dev: u64,
     /// The directory of the filesystem mounted here ("/" unless a bind of
     /// a subdirectory): mountinfo's root field.
@@ -104,6 +105,7 @@ pub struct MntFlags {
     /// user namespace got the mount; the access time field stands for all
     /// the access time flags, which can't change at all. Copies keep them.
     locks: u64,
+    /// MountInfo.dev; 0 if internal.
     dev: u64,
     /// The mount's root directory; None if internal.
     top: Option<Top>,
@@ -157,6 +159,18 @@ impl MntFlags {
     /// The mount's own flags, whatever its superblock's.
     fn own(&self) -> u64 {
         self.bits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn dev(&self) -> u64 {
+        self.dev
+    }
+    /// st_dev of a file found on this mount to have `dev`: every proc mount
+    /// is a filesystem of its own, over the same files.
+    pub fn seen_dev(&self, dev: u64) -> u64 {
+        if dev == super::procfs::PROC_DEV && self.dev != 0 {
+            self.dev
+        } else {
+            dev
+        }
     }
     /// The flags in effect: read-only too if the superblock is.
     pub fn get(&self) -> u64 {
@@ -377,7 +391,7 @@ impl MntNs {
                     fstype: "rootfs".into(),
                     ro: false,
                     attrs: 0,
-                    dev: 0,
+                    dev: root().stat().dev,
                 })
             },
             |r| r.1.clone(),
