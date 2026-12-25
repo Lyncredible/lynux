@@ -2,6 +2,7 @@
 // devices, the read-only state, the same filesystem twice in one place.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *err(long r) { return r < 0 ? strerrorname_np(errno) : "ok"; }
@@ -48,6 +50,54 @@ static void mtu(const char *what, const char *at) {
     if (f && fgets(b, sizeof b, f))
         fclose(f);
     printf("%s: mtu %s", what, b);
+}
+
+// Mounted the way mount(8) does.
+static void attach(const char *ty, const char *at) {
+    int f = syscall(SYS_fsopen, ty, 0);
+    syscall(SYS_fsconfig, f, 6, 0, 0, 0);
+    int m = syscall(SYS_fsmount, f, 0, 0);
+    syscall(SYS_move_mount, m, "", AT_FDCWD, at, 4);
+    close(m);
+    close(f);
+}
+
+static void readonly(const char *at) {
+    int t = syscall(SYS_open_tree, AT_FDCWD, at, O_CLOEXEC), p = syscall(SYS_fspick, t, "", 8);
+    syscall(SYS_fsconfig, p, 0, "ro", 0, 0);
+    printf("reconfigure %s\n", err(syscall(SYS_fsconfig, p, 7, 0, 0, 0)));
+    close(p);
+    close(t);
+}
+
+// The filesystem ends with its last user: a mount, a file or a directory.
+static void users(void) {
+    const char *at = "/t/cgroup2";
+    attach("cgroup2", at);
+    readonly(at);
+    show("cgroup2 readonly", at);
+    umount(at);
+    attach("cgroup2", at);
+    show("cgroup2 after fsmount", at);
+    readonly(at);
+    int f = open("/t/cgroup2/cgroup.procs", O_RDONLY);
+    umount2(at, MNT_DETACH);
+    attach("cgroup2", at);
+    show("cgroup2 after with a file open", at);
+    umount(at);
+    close(f);
+    attach("cgroup2", at);
+    show("cgroup2 after without", at);
+    readonly(at);
+    if (fork() == 0) {
+        chdir(at);
+        umount2(at, MNT_DETACH);
+        _exit(0);
+    }
+    wait(0);
+    attach("cgroup2", at);
+    show("cgroup2 after a process", at);
+    umount(at);
 }
 
 int main(void) {
@@ -100,6 +150,7 @@ int main(void) {
         umount(at2);
         umount(at);
     }
+    users();
     // Anonymous devices have major number 0, however many there were.
     int bad = 0;
     for (int k = 0; k < 600; k++) {

@@ -428,7 +428,7 @@ pub(super) fn new_fs(
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
     // A new filesystem starts as asked; one mounted already stays as it is.
-    if !path::sb_live(dev) {
+    if ty.starts_with("ext") || !path::sb_live(dev) {
         path::set_sb_ro(dev, ro);
     }
     Ok((root, dev, ro))
