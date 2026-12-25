@@ -17,6 +17,7 @@ def register(test):
     test("slabsock", "init=/tests/slabsock", [
         "open +7 udp +1", "netlink closed +6", "all closed +0", "TEST PASS slabsock",
     ], initrd="build/rootfs-base.cpio")
+    test("fiforace", "init=/tests/fiforace", ["opens ok", "signals ok", "TEST PASS fiforace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0"s.
     test("psitrig", "init=/tests/psitrig", [
         "mode 666",

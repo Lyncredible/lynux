@@ -766,9 +766,12 @@ pub fn open_fifo(n: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
     if mode == O_WRONLY && flags & O_NONBLOCK != 0 && pipe.st.lock().readers == 0 {
         return Err(ENXIO);
     }
-    let (r0, w0) = {
+    // A partner there now counts even if it leaves before this end is
+    // noticed: seeing this end, it may write and close at once.
+    let (r0, w0, there) = {
         let s = pipe.st.lock();
-        (s.r_opens, s.w_opens)
+        let there = if write { s.readers > 0 } else { s.writers > 0 };
+        (s.r_opens, s.w_opens, there)
     };
     let end = End::new(
         pipe.clone(),
@@ -778,21 +781,20 @@ pub fn open_fifo(n: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
         Some(n),
     );
     // O_RDWR never blocks: the opener is both reader and writer.
-    if flags & O_NONBLOCK == 0 && !(read && write) {
-        wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
+    if flags & O_NONBLOCK == 0 && !(read && write) && !there {
+        let opened = || {
             let s = pipe.st.lock();
-            let other_opened = if write {
-                s.r_opens != r0
+            let other = if write {
+                s.readers > 0 || s.r_opens != r0
             } else {
-                s.w_opens != w0
+                s.writers > 0 || s.w_opens != w0
             };
-            if (write && s.readers > 0) || (read && s.writers > 0) || other_opened {
-                Some(())
-            } else {
-                None
-            }
-        })
-        .map_err(|_| ERESTARTSYS)?;
+            other.then_some(())
+        };
+        // A signal doesn't undo an open that a partner already saw.
+        wait_event(&[&pipe.rq, &pipe.wq], None, true, opened)
+            .or_else(|e| opened().ok_or(e))
+            .map_err(|_| ERESTARTSYS)?;
     }
     Ok(end)
 }
