@@ -91,14 +91,15 @@ type x command):
 - [x] Link-local senders and peers have a scope id (`net/scope.rs`), and an
   IPv6 socket's SIOCSIFADDR and SIOCDIFADDR take a struct in6_ifreq. Test
   `inet6io` (with a NIC); `fib6max`: Lynux's limits on routes.
-- [ ] IPv6 routes: packets take the first hop of a multipath route, even if
-  its router doesn't answer (Linux hashes flows and avoids it);
-  RTA_MULTIPATH, RTA_EXPIRES, RTA_PREF and RTA_METRICS aren't taken;
-  packets that a route on lo refuses get no ICMP error; a peer's own route
+- [x] Routes with several next hops and with metrics, IPv6 routes' lifetimes
+  and preference. Test `rtattr` matches Linux.
+- [ ] A multipath route's hop is chosen by the destination alone (Linux: also
+  the source), even if its router doesn't answer. Metrics are kept and
+  told, but the MTU, hop limit, windows and so on aren't used.
+- [ ] IPv6 routes: packets that a route on lo refuses get no ICMP error; a peer's own route
   is missing. At most 1024 routes; a dump of all families can overrun a
   netlink socket's queue (ENOBUFS).
-- [ ] IPv4 routes: no multipath, metrics (MTU and so
-  on). What Linux receives by a local route in the main
+- [ ] IPv4 routes: what Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
   At most 2048 routes; ones with a TOS, and a THROW in main with routes in
   table 253, aren't followed as Linux does.

@@ -43,7 +43,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   broadcast address not to sockets bound to another.
 - `src/iface/route.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: any number
   of routes, `Route::direct`, `Route::source` and `Route::discard` (sent to
-  the zero hardware address, which the device drops); a route counts before
+  the zero hardware address, which the device drops), `Route::weight` and
+  `spread` (several routes to one prefix share it); a route counts before
   the interface's networks, and ARP replies from what it reaches are taken,
   but none that claim this host's own addresses. `get_source_address_ipv4`
   gives the route's source, and never a loopback address if there is another;

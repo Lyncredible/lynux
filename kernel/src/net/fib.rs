@@ -5,7 +5,8 @@
 //! the routes that needed them. smoltcp gets the best route per prefix.
 
 use super::addr::{Addr, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
-use super::nlcheck::{Fail, least_scope, says};
+use super::netlink::Hop;
+use super::nlcheck::{Fail, Metrics, least_scope, says};
 use super::rtnotify::Cause;
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
@@ -30,6 +31,7 @@ const PROTO_KERNEL: u8 = 2;
 pub const PROTO_BOOT: u8 = 3;
 
 /// The most routes per namespace: a dump must fit a netlink socket's queue.
+/// Next hops of all routes together.
 const MAX_ROUTES: usize = 2048;
 
 #[derive(Clone, PartialEq)]
@@ -51,6 +53,40 @@ pub struct Entry {
     /// The gateway was this host itself when the route was made: the
     /// addresses are on the link.
     own_gw: bool,
+    pub metrics: Metrics,
+    /// All ways of a multipath route; the first is also above.
+    pub ways: Vec<Way>,
+}
+
+/// One way of a route.
+#[derive(Clone, PartialEq)]
+pub struct Way {
+    pub gw: Option<Ipv4Addr>,
+    pub oif: u32,
+    pub onlink: bool,
+    /// One less than its share of the traffic.
+    pub weight: u8,
+    own_gw: bool,
+    /// Its interface is down.
+    dead: bool,
+}
+
+impl Way {
+    pub fn new(oif: u32, gw: Option<Ipv4Addr>, onlink: bool, weight: u8) -> Way {
+        Way {
+            gw,
+            oif,
+            onlink,
+            weight,
+            own_gw: false,
+            dead: false,
+        }
+    }
+
+    /// The router.
+    fn gateway(&self) -> Option<Ipv4Addr> {
+        self.gw.filter(|_| !self.own_gw)
+    }
 }
 
 impl Entry {
@@ -68,7 +104,52 @@ impl Entry {
             src: None,
             onlink: false,
             own_gw: false,
+            metrics: Metrics::default(),
+            ways: Vec::new(),
         }
+    }
+
+    /// Its ways that are of use, through `oif` if not 0.
+    fn live(&self, oif: u32) -> Vec<Way> {
+        if self.ways.is_empty() {
+            return alloc::vec![Way {
+                own_gw: self.own_gw,
+                ..Way::new(self.oif, self.gw, self.onlink, 0)
+            }];
+        }
+        let fits = |w: &&Way| !w.dead && (oif == 0 || w.oif == oif);
+        self.ways.iter().filter(fits).cloned().collect()
+    }
+
+    fn uses(&self, oif: u32) -> bool {
+        match self.ways.is_empty() {
+            true => self.oif == oif,
+            false => self.ways.iter().any(|w| w.oif == oif && !w.dead),
+        }
+    }
+
+    /// The way to `dst`, through `oif` if not 0 (fib_select_path).
+    fn way(&self, dst: Ipv4Addr, oif: u32) -> Way {
+        let mut live = self.live(oif);
+        let share = live.iter().map(|w| w.weight as u32 + 1);
+        let i = match live.len() {
+            0 => return Way::new(self.oif, self.gw, self.onlink, 0),
+            1 => 0,
+            _ => smoltcp::iface::spread(&dst.into(), share),
+        };
+        live.swap_remove(i)
+    }
+
+    /// The ways as netlink tells of them.
+    pub(super) fn hops(&self) -> Vec<Hop> {
+        let hop = |w: &Way| Hop {
+            oif: w.oif,
+            // RTNH_F_ONLINK; DEAD and LINKDOWN
+            flags: (w.onlink as u8 * 4) | (w.dead as u8 * 0x11),
+            weight: w.weight,
+            gw: w.gw.map(IpAddress::Ipv4),
+        };
+        self.ways.iter().map(hop).collect()
     }
 
     /// Order in a table: address, longer prefixes, higher TOS, metric.
@@ -131,6 +212,23 @@ pub struct Match {
     pub gw: Option<Ipv4Addr>,
     pub oif: u32,
     pub src: Option<Ipv4Addr>,
+    pub metrics: Metrics,
+    /// Interface and gateway of its first ways, 0 and None: any.
+    pub ways: Vec<(u32, Option<Ipv4Addr>)>,
+}
+
+impl Match {
+    /// Whether the ways of `e` begin with these (fib_nh_match).
+    fn leads(&self, e: &Entry) -> bool {
+        let of = match e.ways.is_empty() {
+            true => e.live(0),
+            false => e.ways.clone(),
+        };
+        let same = |((oif, gw), w): (&(u32, Option<Ipv4Addr>), &Way)| {
+            (*oif == 0 || *oif == w.oif) && (gw.is_none() || *gw == w.gw)
+        };
+        self.ways.is_empty() || self.ways.len() >= of.len() && self.ways.iter().zip(&of).all(same)
+    }
 }
 
 /// The route a packet takes.
@@ -184,7 +282,7 @@ impl Fib {
                 if e.ty == THROW {
                     break;
                 }
-                if oif == 0 || e.oif == oif {
+                if oif == 0 || e.uses(oif) {
                     return Ok(Some(e));
                 }
             }
@@ -213,8 +311,11 @@ impl Fib {
                     Some(0) => Ok(None),
                     Some(_) => Err(EEXIST),
                     None => {
+                        if !self.room(&new) {
+                            return Err(ENOBUFS);
+                        }
                         self.list[from] = new;
-                        Ok(Some(CREATE | REPLACE))
+                        Ok(Some(REPLACE))
                     }
                 };
             }
@@ -226,11 +327,17 @@ impl Fib {
         if !how.create {
             return Err(ENOENT);
         }
-        if self.list.len() >= MAX_ROUTES {
+        if !self.room(&new) {
             return Err(ENOBUFS);
         }
         self.list.insert(if how.append { to } else { from }, new);
         Ok(Some(flags))
+    }
+
+    /// Whether there is room for `new`.
+    fn room(&self, new: &Entry) -> bool {
+        let hops = |e: &Entry| e.ways.len().max(1);
+        self.list.iter().map(hops).sum::<usize>() + hops(new) <= MAX_ROUTES
     }
 
     /// fib_table_delete.
@@ -245,6 +352,8 @@ impl Fib {
                     && (m.gw.is_none() || m.gw == e.gw)
                     && (m.oif == 0 || m.oif == e.oif)
                     && (m.src.is_none() || m.src == e.src)
+                    && m.metrics.within(&e.metrics)
+                    && m.leads(e)
             })
             .ok_or(ESRCH)?;
         Ok(self.list.remove(i))
@@ -328,11 +437,6 @@ fn local(links: &[Link], ip: Ipv4Addr, oif: u32) -> Option<Hit> {
     None
 }
 
-/// The router of a route.
-fn gateway(e: &Entry) -> Option<Ipv4Addr> {
-    e.gw.filter(|_| !e.own_gw)
-}
-
 fn lo(links: &[Link]) -> Option<u32> {
     let lo = links.iter().find(|l| l.flags & IFF_LOOPBACK != 0)?;
     Some(lo.index)
@@ -380,20 +484,21 @@ impl NetNs {
                 src: select(&links, oif, None, SCOPE_LINK),
             });
         };
+        let way = e.way(dst, oif);
         let src = e.src.or_else(|| match e.ty {
             LOCAL => Some(dst),
-            _ => select(&links, e.oif, e.gw, e.scope),
+            _ => select(&links, way.oif, way.gw, e.scope),
         });
-        if src.is_some_and(|s| s.is_loopback()) && Some(e.oif) != lo(&links) {
+        if src.is_some_and(|s| s.is_loopback()) && Some(way.oif) != lo(&links) {
             return Err(EINVAL);
         }
         Ok(Hit {
             ty: ty(e.ty),
             oif: match e.ty {
-                LOCAL => lo(&links).unwrap_or(e.oif),
-                _ => e.oif,
+                LOCAL => lo(&links).unwrap_or(way.oif),
+                _ => way.oif,
             },
-            gw: gateway(e).filter(|_| !group),
+            gw: way.gateway().filter(|_| !group),
             src,
         })
     }
@@ -424,6 +529,48 @@ impl NetNs {
             || matches!(self.fib.lock().lookup(dst, 0, SCOPE_LINK), Ok(Some(_)))
     }
 
+    /// Check a way of a new route of scope `scope` (fib_check_nh).
+    fn check_way(&self, links: &[Link], scope: u8, w: &mut Way) -> Result<(), Fail> {
+        let link = |i: u32| links.iter().find(|l| l.index == i);
+        let bad_gw = |err| says(err, "Nexthop has invalid gateway");
+        let mut down = "Device for nexthop is not up";
+        if let Some(gw) = w.gw {
+            if w.onlink {
+                if scope >= SCOPE_LINK {
+                    return Err(says(EINVAL, "Nexthop has invalid scope"));
+                }
+                down = "Nexthop device is not up";
+                let none = || says(ENODEV, "Nexthop device required for onlink");
+                let up = link(w.oif).ok_or_else(none)?.up;
+                if up && (local(links, gw, 0).is_some() || gw.is_multicast()) {
+                    return Err(bad_gw(EINVAL));
+                }
+            } else {
+                down = "";
+                let far = (scope + 1).max(SCOPE_LINK);
+                let hit = match local(links, gw, w.oif) {
+                    Some(h) => Some((h.ty, h.oif)),
+                    None => (self.fib.lock().lookup(gw, w.oif, far))
+                        .map_err(bad_gw)?
+                        .map(|r| (r.ty, r.oif)),
+                };
+                let (ty, oif) = hit.ok_or_else(|| bad_gw(ENETUNREACH))?;
+                if !matches!(ty, UNICAST | LOCAL) {
+                    return Err(bad_gw(EINVAL));
+                }
+                w.oif = oif;
+                w.own_gw = ty == LOCAL;
+            }
+        } else if w.onlink {
+            let m = "Invalid flags for nexthop - PERVASIVE and ONLINK can not be set";
+            return Err(says(EINVAL, m));
+        }
+        if !link(w.oif).ok_or(ENODEV)?.up {
+            return Err(says(ENETDOWN, down));
+        }
+        Ok(())
+    }
+
     /// Check a new route and fill in its interface (fib_create_info).
     fn check_route(&self, e: &mut Entry) -> Result<(), Fail> {
         let links = self.links.lock();
@@ -431,7 +578,7 @@ impl NetNs {
             return Err(says(EINVAL, "Invalid scope"));
         }
         if matches!(e.ty, BLACKHOLE | UNREACHABLE | PROHIBIT | THROW) {
-            if e.gw.is_some() || e.oif != 0 {
+            if e.gw.is_some() || e.oif != 0 || !e.ways.is_empty() {
                 let m = "Gateway, device and multipath can not be specified for this route type";
                 return Err(says(EINVAL, m));
             }
@@ -440,6 +587,10 @@ impl NetNs {
         } else if e.scope > SCOPE_HOST {
             return Err(says(EINVAL, "Invalid scope"));
         } else if e.scope == SCOPE_HOST {
+            if !e.ways.is_empty() {
+                let m = "Route with host scope can not have multiple nexthops";
+                return Err(says(EINVAL, m));
+            }
             if e.gw.is_some() {
                 let m = "Route with host scope can not have a gateway";
                 return Err(says(EINVAL, m));
@@ -448,42 +599,17 @@ impl NetNs {
                 return Err(ENODEV.into());
             }
         } else {
-            let link = |i: u32| links.iter().find(|l| l.index == i);
-            let bad_gw = |err| says(err, "Nexthop has invalid gateway");
-            let mut down = "Device for nexthop is not up";
-            if let Some(gw) = e.gw {
-                if e.onlink {
-                    if e.scope >= SCOPE_LINK {
-                        return Err(says(EINVAL, "Nexthop has invalid scope"));
-                    }
-                    down = "Nexthop device is not up";
-                    let none = || says(ENODEV, "Nexthop device required for onlink");
-                    let up = link(e.oif).ok_or_else(none)?.up;
-                    if up && (local(&links, gw, 0).is_some() || gw.is_multicast()) {
-                        return Err(bad_gw(EINVAL));
-                    }
-                } else {
-                    down = "";
-                    let scope = (e.scope + 1).max(SCOPE_LINK);
-                    let hit = match local(&links, gw, e.oif) {
-                        Some(h) => Some((h.ty, h.oif)),
-                        None => (self.fib.lock().lookup(gw, e.oif, scope))
-                            .map_err(bad_gw)?
-                            .map(|r| (r.ty, r.oif)),
-                    };
-                    let (ty, oif) = hit.ok_or_else(|| bad_gw(ENETUNREACH))?;
-                    if !matches!(ty, UNICAST | LOCAL) {
-                        return Err(bad_gw(EINVAL));
-                    }
-                    e.oif = oif;
-                    e.own_gw = ty == LOCAL;
-                }
-            } else if e.onlink {
-                let m = "Invalid flags for nexthop - PERVASIVE and ONLINK can not be set";
-                return Err(says(EINVAL, m));
+            let mut ways = match e.ways.is_empty() {
+                true => e.live(0),
+                false => e.ways.clone(),
+            };
+            for w in &mut ways {
+                self.check_way(&links, e.scope, w)?;
             }
-            if !link(e.oif).ok_or(ENODEV)?.up {
-                return Err(says(ENETDOWN, down));
+            (e.oif, e.gw) = (ways[0].oif, ways[0].gw);
+            (e.onlink, e.own_gw) = (ways[0].onlink, ways[0].own_gw);
+            if !e.ways.is_empty() {
+                e.ways = ways;
             }
         }
         if let Some(src) = e.src {
@@ -496,6 +622,14 @@ impl NetNs {
     }
 
     pub fn add_route(&self, mut e: Entry, how: How, by: Cause) -> Result<(), Fail> {
+        {
+            // Its table is there from now on, but for those past so many.
+            let mut fib = self.fib.lock();
+            let known = matches!(e.table, MAIN | 255) || fib.tables.contains(&e.table);
+            if !known && fib.tables.len() < 256 {
+                fib.tables.push(e.table);
+            }
+        }
         if e.dst.network() != e.dst {
             return Err(says(EINVAL, HOST_BITS));
         }
@@ -503,10 +637,6 @@ impl NetNs {
         {
             let mut fib = self.fib.lock();
             let done = fib.insert(e.clone(), how)?;
-            // Past so many, one that is empty again counts as missing.
-            if !fib.has_table(e.table) && fib.tables.len() < 256 {
-                fib.tables.push(e.table);
-            }
             if let Some(flags) = done {
                 self.note_route(true, flags, &super::netlink::fib_route(&e), by);
             }
@@ -553,11 +683,22 @@ impl NetNs {
             let bare = |i: u32| had.contains(&i) && !has.contains(&i);
             // fib_sync_down_dev (down, or its last address went),
             // fib_sync_down_addr.
-            fib.list.retain(|e| {
-                let dev = links.iter().find(|l| l.index == e.oif);
+            fib.list.retain_mut(|e| {
                 // One of host scope stays when its interface goes down.
-                let up = |l: &Link| l.up || e.scope == SCOPE_HOST;
-                let alive = e.oif == 0 || dev.is_some_and(|l| up(l) && !bare(l.index));
+                let host = e.scope == SCOPE_HOST;
+                let up = |i: u32| {
+                    let mut dev = links.iter().filter(|l| l.index == i);
+                    dev.any(|l| (l.up || host) && !bare(i))
+                };
+                // Several ways stay while there is one.
+                for w in &mut e.ways {
+                    // One without an address waits for a new one.
+                    w.dead = !up(w.oif) || w.dead && !has.contains(&w.oif);
+                }
+                let alive = match e.ways.is_empty() {
+                    true => e.oif == 0 || up(e.oif),
+                    false => e.ways.iter().any(|w| !w.dead),
+                };
                 let src = e.src.is_none_or(|s| {
                     s.is_loopback()
                         || e.ty == LOCAL && s == e.dst.address()
@@ -592,6 +733,7 @@ impl NetNs {
                 via_router: Ipv4Addr::UNSPECIFIED.into(),
                 direct: true,
                 discard: true,
+                weight: 1,
                 source: None,
                 preferred_until: None,
                 expires_at: None,
@@ -626,20 +768,22 @@ impl NetNs {
                     if table == MAIN {
                         main.push(e.dst);
                     }
-                    let src = match refusal(e.ty) {
-                        Some(_) => None,
-                        None => e.src.or_else(|| select(&links, e.oif, e.gw, e.scope)),
-                    };
-                    let gw = gateway(e);
-                    // One of host scope is there without its interface.
-                    let up = links.iter().any(|l| l.index == e.oif && l.up);
-                    out.push(smoltcp::iface::Route {
-                        via_router: gw.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
-                        direct: gw.is_none(),
-                        discard: e.ty != UNICAST || Some(e.oif) == lo(&links) || !up,
-                        source: src.map(IpAddress::Ipv4),
-                        ..route(e.dst)
-                    });
+                    for w in e.live(0) {
+                        let src = match refusal(e.ty) {
+                            Some(_) => None,
+                            None => e.src.or_else(|| select(&links, w.oif, w.gw, e.scope)),
+                        };
+                        // One of host scope is there without its interface.
+                        let up = links.iter().any(|l| l.index == w.oif && l.up);
+                        out.push(smoltcp::iface::Route {
+                            via_router: w.gateway().unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
+                            direct: w.gateway().is_none(),
+                            discard: e.ty != UNICAST || Some(w.oif) == lo(&links) || !up,
+                            weight: w.weight as u32 + 1,
+                            source: src.map(IpAddress::Ipv4),
+                            ..route(e.dst)
+                        });
+                    }
                 }
             }
             out.extend(self.fib6.lock().for_stack());
@@ -741,6 +885,8 @@ pub fn ioctl(ns: &NetNs, add: bool, arg: u64) -> KResult<u64> {
                 gw: e.gw,
                 oif: e.oif,
                 src: e.src,
+                metrics: Metrics::default(),
+                ways: Vec::new(),
             },
             Cause::default(),
         )?;

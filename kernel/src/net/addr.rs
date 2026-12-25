@@ -442,6 +442,11 @@ impl NetNs {
         }
     }
 
+    /// Something ends at `t`. The caller has the links locked.
+    pub(super) fn note_end(&self, t: u64) {
+        (self.addrs_end).fetch_min(t, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// When the next address ends.
     pub(super) fn note_ends(&self, links: &[Link]) {
         let ends = links.iter().flat_map(|l| &l.addrs).map(|a| a.due());

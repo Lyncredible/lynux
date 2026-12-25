@@ -381,4 +381,43 @@ pub(super) fn ktest(ns: &NetNs) {
             .count(),
         64
     );
+
+    // The timer knows of a route made with an end.
+    let brief = super::fib6::Entry {
+        gw: Some(gw(1)),
+        oif: 2,
+        expires: Some(addr::now_ms()),
+        ..super::fib6::Entry::new(Ipv6Addr::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 0), 48)
+    };
+    let how = super::fib::How {
+        create: true,
+        excl: true,
+        replace: false,
+        append: false,
+    };
+    (ns.addrs_end).store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    ns.add_route6(brief, how, Cause::default()).unwrap();
+    let end = (ns.addrs_end).load(core::sync::atomic::Ordering::Relaxed);
+    assert!(end <= addr::now_ms() + 30_000);
+
+    // Two ways share the destinations as they weigh.
+    let way = |n, weight| super::fib6::Entry {
+        gw: Some(gw(n)),
+        oif: 2,
+        weight,
+        ..super::fib6::Entry::new(Ipv6Addr::new(0x2001, 0xdb8, 8, 0, 0, 0, 0, 0), 48)
+    };
+    let how = super::fib::How {
+        create: true,
+        excl: true,
+        replace: false,
+        append: false,
+    };
+    (ns.add_ways6(alloc::vec![way(1, 0), way(2, 2)], how, Cause::default())).unwrap();
+    let to = |n| Ipv6Addr::new(0x2001, 0xdb8, 8, 0, 0, 0, 1, n);
+    let via = |n| ns.route6(to(n), 0).unwrap().gw;
+    let first = (0..3000).filter(|&n| via(n) == Some(gw(1))).count();
+    // Shares of 1 and 3.
+    assert!((650..850).contains(&first), "{first} of 3000");
+    assert!((0..3000).all(|n| via(n) == Some(gw(1)) || via(n) == Some(gw(2))));
 }
