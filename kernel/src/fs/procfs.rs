@@ -572,8 +572,9 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         owner: Some(sel.pid),
 
         count_subdirs: false,
-        self_access: false,
-        parent: Some(Arc::new(move || sel.dir())),
+        self_access: true,
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             if access().is_err() {
                 return Vec::new();
@@ -774,12 +775,14 @@ struct Dir {
     /// nlink is 2 + the subdirectories (/proc, /proc/PID, task, net), as
     /// Linux; else 2.
     count_subdirs: bool,
-    /// The process itself may always enter it (/proc/PID/fd, Linux
+    /// The process itself may always enter it (fd, map_files; Linux
     /// proc_fd_permission), even when not dumpable.
     self_access: bool,
-    /// None: the directory it was looked up in (`lookup` fills it in), else
-    /// the root.
-    parent: Option<Arc<dyn Fn() -> Arc<dyn Node> + Send + Sync>>,
+    /// The directory it was looked up in (`lookup` fills it in), so that ".."
+    /// stays in the same mount, with its options.
+    parent: Option<Arc<dyn Node>>,
+    /// The root of a mount: itself, as INSTANCES knows it by its address.
+    root: Option<alloc::sync::Weak<Dir>>,
     list: Arc<dyn Fn() -> Vec<(String, Kind)> + Send + Sync>,
     get: Arc<dyn Fn(&str) -> KResult<Arc<dyn Node>> + Send + Sync>,
     order: DirOrder,
@@ -794,6 +797,15 @@ enum DirOrder {
     List,
     /// By name length, then name (proc_dir_entry trees: /proc/net).
     LenName,
+}
+
+impl Dir {
+    fn itself(&self) -> Arc<dyn Node> {
+        match self.root.as_ref().and_then(|w| w.upgrade()) {
+            Some(r) => r,
+            None => Arc::new(self.clone()),
+        }
+    }
 }
 
 impl Node for Dir {
@@ -824,19 +836,16 @@ impl Node for Dir {
         match name {
             "." | "" => Err(ENOENT), // handled by path walk
             ".." => Ok(match &self.parent {
-                Some(p) => p(),
-                None => root(),
+                Some(p) => p.clone(),
+                None => self.itself(),
             }),
             _ => {
                 let n = (self.get)(name)?;
                 match n.as_any().downcast_ref::<Dir>() {
-                    Some(d) if d.parent.is_none() && self.ino != 1 => {
-                        let me: Arc<dyn Node> = Arc::new(self.clone());
-                        Ok(Arc::new(Dir {
-                            parent: Some(Arc::new(move || me.clone())),
-                            ..d.clone()
-                        }))
-                    }
+                    Some(d) => Ok(Arc::new(Dir {
+                        parent: Some(self.itself()),
+                        ..d.clone()
+                    })),
                     _ => Ok(n),
                 }
             }
@@ -918,9 +927,6 @@ impl Sel {
             Some(tid) => ino_for(tid, kind + 16, extra),
         }
     }
-    fn dir(&self) -> Arc<dyn Node> {
-        task_dir(*self)
-    }
 }
 
 fn fd_dir(sel: Sel) -> Arc<dyn Node> {
@@ -932,7 +938,8 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: true,
-        parent: Some(Arc::new(move || sel.dir())),
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             let Ok(t) = sel.thread() else {
                 return Vec::new();
@@ -973,7 +980,8 @@ fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: false,
         self_access: false,
-        parent: Some(Arc::new(move || sel.dir())),
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             let Ok(t) = sel.thread() else {
                 return Vec::new();
@@ -2420,6 +2428,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
             count_subdirs: false,
             self_access: false,
             parent: None,
+            root: None,
             list: Arc::new(move || {
                 let mut v: Vec<_> = files
                     .iter()
@@ -2469,9 +2478,8 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
-        parent: sel.tid.map(|_| {
-            Arc::new(move || task_list_dir(pid)) as Arc<dyn Fn() -> Arc<dyn Node> + Send + Sync>
-        }),
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             NAMES
                 .iter()
@@ -2722,7 +2730,8 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
-        parent: Some(Arc::new(move || pid_dir(pid))),
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             task::find_process(pid)
                 .map(|p| {
@@ -2982,6 +2991,7 @@ fn small_dir(
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(move || {
             names
                 .iter()
@@ -4174,7 +4184,8 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
 
         count_subdirs: true,
         self_access: false,
-        parent: Some(Arc::new(move || pid_dir(pid))),
+        parent: None,
+        root: None,
         list: Arc::new(|| {
             FILES
                 .iter()
@@ -4213,7 +4224,8 @@ fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
         owner: Some(pid),
         count_subdirs: true,
         self_access: false,
-        parent: Some(Arc::new(move || net_dir(pid))),
+        parent: None,
+        root: None,
         list: Arc::new(move || {
             files()
                 .into_iter()
@@ -5260,6 +5272,7 @@ fn ddebug_dir(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| alloc::vec![("control".into(), Kind::File)]),
         get: Arc::new(|n| {
             if n == "control" {
@@ -5370,6 +5383,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             count_subdirs: true,
             self_access: false,
             parent: None,
+            root: None,
             list: Arc::new(move || {
                 funcs()
                     .iter()
@@ -5403,6 +5417,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             count_subdirs: true,
             self_access: false,
             parent: None,
+            root: None,
             list: Arc::new(move || {
                 let mut v: Vec<(String, Kind)> = buses()
                     .iter()
@@ -5431,6 +5446,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| alloc::vec![("pci".into(), Kind::Dir), ("input".into(), Kind::Dir)]),
         get: Arc::new(move |n| match n {
             "pci" => Ok(pci()),
@@ -5443,6 +5459,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
                 count_subdirs: true,
                 self_access: false,
                 parent: None,
+                root: None,
                 list: Arc::new(|| {
                     alloc::vec![
                         ("devices".into(), Kind::File),
@@ -5578,6 +5595,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| {
             let mut v: Vec<(String, Kind)> = alloc::vec![("sg".into(), Kind::Dir)];
             v.extend(TOP.iter().map(|n| (n.to_string(), Kind::File)));
@@ -5595,6 +5613,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
                 count_subdirs: true,
                 self_access: false,
                 parent: None,
+                root: None,
                 list: Arc::new(|| {
                     SG_FILES
                         .iter()
@@ -5798,6 +5817,7 @@ fn empty_dir(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(Vec::new),
         get: Arc::new(|_| Err(ENOENT)),
     })
@@ -5814,6 +5834,7 @@ fn irq_dir(irq: usize) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(move || {
             let mut v: Vec<(String, Kind)> = IRQ_FILES
                 .iter()
@@ -5847,6 +5868,7 @@ fn irq_root(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| {
             let mut v: Vec<(String, Kind)> = (0..16).map(|i| (format!("{i}"), Kind::Dir)).collect();
             v.push(("default_smp_affinity".into(), Kind::File));
@@ -6236,6 +6258,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
         count_subdirs: true,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| {
             NAMES
                 .iter()
@@ -6265,6 +6288,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
                     count_subdirs: false,
                     self_access: false,
                     parent: None,
+                    root: None,
                     list: Arc::new(Vec::new),
                     get: Arc::new(|_| Err(ENOENT)),
                 }) as Arc<dyn Node>,
@@ -6342,7 +6366,8 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
         "kallsyms",
         "kcore",
     ];
-    Arc::new(Dir {
+    Arc::new_cyclic(|me| Dir {
+        root: Some(me.clone()),
         order: DirOrder::List,
         ino: 1,
         mode: 0o555,
@@ -6427,6 +6452,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     count_subdirs: false,
                     self_access: false,
                     parent: None,
+                    root: None,
                     list: Arc::new(|| {
                         ["msg", "sem", "shm"]
                             .iter()
@@ -6520,6 +6546,7 @@ fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
                     count_subdirs: false,
                     self_access: false,
                     parent: None,
+                    root: None,
                     list: Arc::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
                     get: Arc::new(|n| {
                         let i = PSI.iter().position(|x| *x == n).ok_or(ENOENT)?;
@@ -7680,6 +7707,7 @@ fn generic_dir(path: String, ino: u64) -> Arc<dyn Node> {
         count_subdirs: false,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(move || generic_children(&path)),
         get: Arc::new(move |n| generic_get(&p2, n).ok_or(ENOENT)),
     })
@@ -7695,6 +7723,7 @@ fn sys_dir() -> Arc<dyn Node> {
         count_subdirs: false,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| {
             alloc::vec![
                 ("abi".to_string(), Kind::Dir),
@@ -7721,6 +7750,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 count_subdirs: false,
                 self_access: false,
                 parent: None,
+                root: None,
                 list: Arc::new(|| {
                     VM_SYSCTL
                         .iter()
@@ -7745,6 +7775,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 count_subdirs: false,
                 self_access: false,
                 parent: None,
+                root: None,
                 list: Arc::new(|| {
                     let mut v: Vec<(String, Kind)> = FS_SYSCTL
                         .iter()
@@ -7772,6 +7803,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             count_subdirs: false,
                             self_access: false,
                             parent: None,
+                            root: None,
                             list: Arc::new(Vec::new),
                             get: Arc::new(|_| Err(ENOENT)),
                         }) as Arc<dyn Node>);
@@ -7787,6 +7819,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             count_subdirs: false,
                             self_access: false,
                             parent: None,
+                            root: None,
                             list: Arc::new(|| {
                                 SYSCTLS
                                     .iter()
@@ -7849,6 +7882,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 count_subdirs: false,
                 self_access: false,
                 parent: None,
+                root: None,
                 list: Arc::new(|| {
                     [
                         "osrelease",
@@ -8052,6 +8086,7 @@ fn sys_dir() -> Arc<dyn Node> {
                                 count_subdirs: false,
                                 self_access: false,
                                 parent: None,
+                                root: None,
                                 list: Arc::new(|| {
                                     RANDOM_SYSCTL
                                         .iter()
@@ -8136,6 +8171,7 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
         count_subdirs: false,
         self_access: false,
         parent: None,
+        root: None,
         list: Arc::new(|| {
             // Linux's ns_entries order.
             [
