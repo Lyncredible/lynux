@@ -6,7 +6,7 @@ use super::socket::{AF_INET, AF_INET6, AF_UNIX, SocketOps, int_opt};
 use super::timeout::Tstamp;
 use crate::errno::*;
 use crate::sync::SpinLock;
-use crate::task::cred::ns_capable;
+use crate::task::cred::{capable, ns_capable};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -225,7 +225,10 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
     let (x, k) = (int(0), Kind::of(s));
     let on = (x != 0) as i64;
     let ns = s.netns();
+    // sockopt_ns_capable and, for what concerns the whole machine,
+    // sockopt_capable.
     let admin = || ns_capable(&ns.owner, CAP_NET_ADMIN);
+    let init_admin = || capable(CAP_NET_ADMIN);
     let o = &s.timeouts().opts;
     let keep = |v: i64| {
         o.put(name, v);
@@ -254,7 +257,7 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
             index.ok_or(ENODEV).and_then(|i| bind_to(s, o, i))
         }
         BINDTOIFINDEX => bind_to(s, o, x),
-        DEBUG if x != 0 && !admin() => Err(EACCES),
+        DEBUG if x != 0 && !init_admin() => Err(EACCES),
         // SO_DONTROUTE, SO_BROADCAST, SO_OOBINLINE, SO_NO_CHECK,
         // SO_PASSSEC, SO_RXQ_OVFL, SO_WIFI_STATUS, SO_NOFCS,
         // SO_SELECT_ERR_QUEUE, SO_RCVMARK, SO_RCVPRIORITY.
@@ -264,7 +267,7 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
         REUSEADDR | KEEPALIVE | REUSEPORT | PASSCRED => pass(on),
         SNDBUF | RCVBUF | SNDBUFFORCE | RCVBUFFORCE => {
             let force = matches!(name, SNDBUFFORCE | RCVBUFFORCE);
-            if force && !admin() {
+            if force && !init_admin() {
                 return Some(Err(EPERM));
             }
             // Negative ones are huge, or with FORCE nothing.
@@ -353,11 +356,13 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
                 keep((f as i64) << 32 | x as i64)
             }
         }
+        // No program is ever attached.
+        DETACH_REUSEPORT_BPF if o.get(REUSEPORT).unwrap_or(0) != 0 => Err(ENOENT),
         DETACH_REUSEPORT_BPF => Err(EINVAL),
-        PREFER_BUSY_POLL if x != 0 && !admin() => Err(EPERM),
+        PREFER_BUSY_POLL if x != 0 && !init_admin() => Err(EPERM),
         PREFER_BUSY_POLL => keep(on),
         BUSY_POLL_BUDGET => {
-            if x as i64 > o.get(name).unwrap_or(8) && !admin() || (1..=8).contains(&x) && !admin() {
+            if x as i64 > o.get(name).unwrap_or(0) && !init_admin() {
                 Err(EPERM)
             } else if !(0..=65535).contains(&x) {
                 Err(EINVAL)
@@ -468,9 +473,8 @@ pub fn get(s: &dyn SocketOps, name: i32, len: usize) -> Option<KResult<Vec<u8>>>
         COOKIE => o.cookie().to_le_bytes().to_vec(),
         NETNS_COOKIE if len != 8 => return Some(Err(EINVAL)),
         NETNS_COOKIE => (s.netns().id + 1).to_le_bytes().to_vec(),
-        PEERGROUPS | PEERPIDFD if !k.unix() || s.peername().is_err() => {
-            return Some(Err(ENODATA));
-        }
+        // Of a unix socket's peer, not yet.
+        PEERGROUPS | PEERPIDFD => return Some(Err(ENODATA)),
         TXTIME => val(name).to_le_bytes().to_vec(),
         _ if Tstamp::is_option(1, name) || matches!(name, 20 | 21 | 66 | 67) => return None,
         _ => int_opt(val(name) as i32),

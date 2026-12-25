@@ -2,6 +2,7 @@
 // what an accepted connection takes over.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <net/if.h>
 #include <linux/filter.h>
 #include <netinet/in.h>
@@ -82,7 +83,13 @@ int main(void) {
     get("reuse", ac, 2, 4);
     printf("tcp tsid %s\n", err(setsockopt(ac, 1, 37, &(int){1 << 7}, 4)));
     { unsigned long c1, c2; socklen_t l = 8; getsockopt(s, 1, 57, &c1, &l); getsockopt(t, 1, 57, &c2, &l); printf("cookies differ %d ", c1 != c2); getsockopt(s, 1, 57, &c2, &l); printf("stable %d ", c1 == c2 && c1); getsockopt(s, 1, 71, &c1, &l); getsockopt(t, 1, 71, &c2, &l); printf("netns same %d nonzero %d\n", c1 == c2, c1 != 0); }
+    int rp = socket(AF_INET, SOCK_DGRAM, 0);
+    setsockopt(rp, 1, 15, &on, 4);
+    printf("detach: reuseport %s\n", err(setsockopt(rp, 1, 68, &on, 4)));
+    setsockopt(rp, 1, 70, &(int){64}, 4);
     setresuid(1000, 1000, 1000);
+    printf("budget: down %s", err(setsockopt(rp, 1, 70, &(int){5}, 4)));
+    printf(" up %s\n", err(setsockopt(rp, 1, 70, &(int){6}, 4)));
     struct sock_filter f = BPF_STMT(BPF_RET | BPF_K, 0xffff);
     struct sock_fprog p = {1, &f};
     printf("user filter udp %s tcp %s\n", err(setsockopt(a, 1, 26, &p, 16)), err(setsockopt(t, 1, 26, &p, 16)));
@@ -91,6 +98,15 @@ int main(void) {
     printf("user lock %s", err(setsockopt(us, 1, 44, &on, 4)));
     printf(" then filter %s len4 %s\n", err(setsockopt(us, 1, 26, &p, 16)), err(setsockopt(us, 1, 26, &p, 4)));
     { int x[2] = {0, 0}; printf("user txtime real %s", err(setsockopt(us, 1, 61, x, 8))); x[0] = 1; printf(" mono %s", err(setsockopt(us, 1, 61, x, 8))); x[0] = 3; printf(" bad %s\n", err(setsockopt(us, 1, 61, x, 8))); }
+    // Root in namespaces of one's own: enough for some.
+    printf("unshare: %s\n", err(unshare(CLONE_NEWUSER | CLONE_NEWNET)));
+    int own = socket(AF_INET, SOCK_STREAM, 0);
+    static const int names[] = {1, 12, 32, 33, 36, 69, 70, 62, 7};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+        printf("own namespace %d: %s\n", names[i], err(setsockopt(own, 1, names[i], &(int){9}, 4)));
+    printf("own namespace txtime: %s\n", err(setsockopt(own, 1, 61, (int[]){0, 0}, 8)));
+    printf("own namespace filter: %s\n", err(setsockopt(own, 1, 26, &p, 16)));
+    printf("old socket mark: %s\n", err(setsockopt(us, 1, 36, &on, 4)));
     printf("TEST PASS sockvals\n");
     return 0;
 }

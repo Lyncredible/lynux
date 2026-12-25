@@ -1321,8 +1321,12 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
         return Err(EINVAL);
     }
     let (os, ns) = (user_path(op)?, user_path(np)?);
-    let (odir, opath, oname) = lookup_parent_at(od, &os)?;
-    let (ndir, npath, nname) = lookup_parent_at(nd, &ns)?;
+    let (odir, opath, oname, omnt) = lookup_parent_at_r(od, &os, None)?;
+    let (ndir, npath, nname, nmnt) = lookup_parent_at_r(nd, &ns, None)?;
+    if !Arc::ptr_eq(&omnt, &nmnt) {
+        return Err(EXDEV);
+    }
+    deny_ro(&opath)?;
     if oname == "." || oname == ".." || nname == "." || nname == ".." {
         return Err(EBUSY);
     }
@@ -1401,9 +1405,18 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         },
     )?;
     let ns = user_path(np)?;
-    let (dir, dpath, name) = lookup_parent_at(nd, &ns)?;
+    let (dir, dpath, name, dmnt) = lookup_parent_at_r(nd, &ns, None)?;
+    deny_ro(&dpath)?;
     if dir.lookup(&name).is_ok() {
         return Err(EEXIST);
+    }
+    let mnt = match &via {
+        Via::Entry(r) => r.mnt.clone(),
+        Via::Fd(f) => f.mnt(),
+        Via::Cwd => current().fs().lock().cwd.mnt(),
+    };
+    if !Arc::ptr_eq(&mnt, &dmnt) {
+        return Err(EXDEV);
     }
     perm::may_link(&*target)?;
     let src = match &via {

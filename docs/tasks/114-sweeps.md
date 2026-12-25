@@ -27,7 +27,7 @@ type x command):
   (but packet sockets'), SO_PEEK_OFF, SO_PASSPIDFD, SO_PASSRIGHTS, SO_INQ,
   SO_PASSCRED on netlink, SO_RCVMARK, SO_RCVPRIORITY, SO_TIMESTAMPING,
   SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE. SO_PEERGROUPS
-  and SO_PEERPIDFD of a connected unix socket give 0; IP_TOS doesn't set
+  and SO_PEERPIDFD of a connected unix socket give ENODATA; IP_TOS doesn't set
   SO_PRIORITY; SO_MEMINFO counts no memory in use.
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
 - [ ] TCP_INFO returns 4 zero bytes; also TCP_CC_INFO, TCP_ULP,
