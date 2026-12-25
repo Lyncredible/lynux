@@ -219,6 +219,9 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     let ro = flags & MS_RDONLY != 0;
     let attrs = ms_attrs(flags);
     if flags & MS_REMOUNT != 0 {
+        if !path::is_ours(&t.mnt) {
+            return Err(EINVAL);
+        }
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
         let target = path::abs_path(&path::root_path(), &t.path);
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
@@ -274,13 +277,16 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         path::mount_of(&s.node).ok_or(EINVAL)?;
         let (from, to) = (path::abs_path(&rp, &s.path), path::abs_path(&rp, &t.path));
-        path::move_mount(&s.node, t.node, &from, &to)?;
+        path::move_mount(&s.node, &t, &from, &to)?;
         return Ok(0);
     }
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
         let dev = s.node.stat().dev;
         let from = super::mountapi::ns_path(&s.path);
+        if !path::is_ours(&s.mnt) {
+            return Err(EINVAL);
+        }
         if flags & MS_REC == 0 && from.as_deref().is_some_and(path::has_locked_below) {
             return Err(EINVAL);
         }
@@ -289,25 +295,23 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             target: path::abs_path(&rp, &t.path),
             ..info
         };
-        path::mount_with(t.node, s.node, info, s.mnt.copy());
+        path::mount_with(t.node, s.node, info, s.mnt.copy(), t.mnt);
         return Ok(0);
     }
     let opts = data_opts(&ty, data)?;
     let (root, dev, ro) = new_fs(&ty, &spath, ro, init, &opts)?;
     let source = if spath.is_empty() { ty.clone() } else { spath };
-    path::mount(
-        t.node,
-        root,
-        MountInfo {
-            root: "/".into(),
-            source,
-            target: path::abs_path(&rp, &t.path),
-            fstype: ty,
-            attrs,
-            ro,
-            dev,
-        },
-    );
+    let info = MountInfo {
+        root: "/".into(),
+        source,
+        target: path::abs_path(&rp, &t.path),
+        fstype: ty,
+        attrs,
+        ro,
+        dev,
+    };
+    let mnt = path::MntFlags::of(&info);
+    path::mount_with(t.node, root, info, mnt, t.mnt);
     Ok(0)
 }
 
@@ -470,7 +474,7 @@ pub fn sys_pivot_root(new: u64, old: u64) -> KResult<u64> {
         (c.root.clone(), c.root_path.clone())
     };
     let (na, oa) = (path::abs_path(&rp, &n.path), path::abs_path(&rp, &o.path));
-    path::pivot_root(&root, &rp, &n.node, &na, o.node, &oa)?;
+    path::pivot_root(&root, &rp, &n.node, &na, o, &oa)?;
     Ok(0)
 }
 

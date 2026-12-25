@@ -608,7 +608,7 @@ pub fn resolve_script(
             // F: the interpreter opened at registration.
             Some((n, live)) => {
                 let p = live.get();
-                let f = live.mnt(false).get();
+                let f = live.mnt().get();
                 exe_live = Some(live);
                 (n, p, f)
             }

@@ -621,7 +621,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
                 mnt: v
                     .live
                     .as_ref()
-                    .map_or_else(super::path::MntFlags::internal, |l| l.mnt(false)),
+                    .map_or_else(super::path::MntFlags::internal, |l| l.mnt()),
             }) as Arc<dyn Node>)
         }),
     })

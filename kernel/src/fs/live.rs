@@ -142,17 +142,14 @@ impl LivePath {
         Self::make(id, ns, root, path, Some(flags))
     }
 
-    /// The flags of the mount it is on. `here`: if found by the path, of
-    /// that path in the caller's namespace.
-    pub fn mnt(&self, here: bool) -> Arc<MntFlags> {
+    /// The flags of the mount it is on.
+    pub fn mnt(&self) -> Arc<MntFlags> {
         if let Some(f) = &self.flags {
             return f.clone();
         }
-        if let Some(d) = &self.detached {
-            return super::path::flags_abs(d);
-        }
-        match &self.mnt {
-            Some(m) if !here || self.ns == super::path::mnt_ns().id => m.flags.clone(),
+        match (&self.detached, &self.mnt) {
+            (Some(d), _) => super::path::flags_abs(d),
+            (_, Some(m)) => m.flags.clone(),
             _ => super::path::flags_abs(&self.abs.lock().clone()),
         }
     }

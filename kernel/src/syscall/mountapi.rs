@@ -528,6 +528,9 @@ pub fn sys_open_tree(dfd: i32, p: u64, flags: u32) -> KResult<u64> {
         return install_fd(File::new_on(r.node, O_PATH, r.path, r.mnt), cloexec);
     }
     let from = ns_path(&r.path);
+    if !path::is_ours(&r.mnt) {
+        return Err(EINVAL);
+    }
     if flags & AT_RECURSIVE == 0 && from.as_deref().is_some_and(path::has_locked_below) {
         return Err(EINVAL);
     }
@@ -560,27 +563,29 @@ pub fn sys_move_mount(fdfd: i32, fp: u64, tdfd: i32, tp: u64, flags: u32) -> KRe
     let (s, sfile) = resolve(fdfd, fp, flags & F_EMPTY_PATH != 0, flags & F_SYMLINKS != 0)?;
     let (snode, srel) = (s.node, s.path);
     let (t, _) = resolve(tdfd, tp, flags & T_EMPTY_PATH != 0, flags & T_SYMLINKS != 0)?;
-    let (tnode, trel) = (t.node, t.path);
-    if tnode.kind() != Kind::Dir {
+    if t.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
     // Onto a mount that is itself still detached: not supported.
-    let tabs = ns_path(&trel).ok_or(EINVAL)?;
+    let tabs = ns_path(&t.path).ok_or(EINVAL)?;
     if let Some(f) = sfile.as_ref()
         && let Some(mut info) = detached_info(f)
     {
         info.target = tabs.clone();
-        path::mount_with(tnode, snode, info, s.mnt);
+        path::mount_with(t.node, snode, info, s.mnt, t.mnt);
         set_detached(f, None);
         if let Some((id, _)) = path::detached_id(&f.path) {
             path::mnt_ref_attached(id, tabs);
         }
         return Ok(0);
     }
+    if !path::is_ours(&s.mnt) {
+        return Err(EINVAL);
+    }
     path::mount_of(&snode).ok_or(EINVAL)?;
     // The mount the path or file names (clones share their root node).
     let from = ns_path(&srel).ok_or(EINVAL)?;
-    path::move_mount(&snode, tnode, &from, &tabs)?;
+    path::move_mount(&snode, &t, &from, &tabs)?;
     if let Some((id, _)) = sfile.as_ref().and_then(|f| path::detached_id(&f.path)) {
         path::mnt_ref_attached(id, tabs);
     }
@@ -656,6 +661,9 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         (info.ro, info.attrs) = (ro, attrs);
         set_detached(f, Some(info));
         return Ok(0);
+    }
+    if !path::is_ours(&r.mnt) {
+        return Err(EINVAL);
     }
     path::mount_of(&r.node).ok_or(EINVAL)?;
     // The mount the path or file names (clones share their root node).

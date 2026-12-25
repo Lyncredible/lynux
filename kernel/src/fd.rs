@@ -91,7 +91,7 @@ impl File {
     /// The flags of the mount it was opened on.
     pub fn mnt(&self) -> Arc<crate::fs::path::MntFlags> {
         match &self.live {
-            Some(l) => l.mnt(false),
+            Some(l) => l.mnt(),
             None => crate::fs::path::MntFlags::internal(),
         }
     }

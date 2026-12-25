@@ -138,7 +138,11 @@ fn do_clone(
     let fs = if flags & CLONE_FS != 0 {
         fs
     } else {
-        Arc::new(SpinLock::new(fs.lock().clone()))
+        let mut c = fs.lock().clone();
+        if flags & crate::ns::CLONE_NEWNS != 0 {
+            child_ns.mnt.enter(&mut c);
+        }
+        Arc::new(SpinLock::new(c))
     };
     // PID-namespace numbers are taken only once nothing else can fail, so
     // every number given out (above all a namespace's 1) names a task.
@@ -1085,7 +1089,10 @@ pub fn sys_unshare(flags: u64) -> KResult<u64> {
     // A new mount or user namespace implies a private fs context.
     if flags & (CLONE_FS | crate::ns::CLONE_NEWNS | crate::ns::CLONE_NEWUSER) != 0 {
         let mut i = me.inner.lock();
-        let copy = i.fs.lock().clone();
+        let mut copy = i.fs.lock().clone();
+        if flags & crate::ns::CLONE_NEWNS != 0 {
+            crate::ns::current().mnt.enter(&mut copy);
+        }
         i.fs = Arc::new(SpinLock::new(copy));
     }
     if flags & CLONE_FILES != 0 {

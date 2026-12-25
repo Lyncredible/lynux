@@ -245,11 +245,86 @@ int main(int argc, char **argv) {
         res("unshare for pivot", newuser());
         res("pivot locked", syscall(SYS_pivot_root, ".", "old"));
         mkdir("/tmp/mm/r", 0755);
-        res("bind new root", mount(N, N "/r", NULL, MS_BIND, NULL));
+        res("bind new root", mount(N, N "/r", NULL, MS_BIND | MS_REC, NULL));
         chdir(N "/r");
         res("pivot", syscall(SYS_pivot_root, ".", "old"));
         chdir("/");
         res("old mounts: drop noexec", remount("/old/tmp/ml", MS_NODEV | MS_RDONLY)));
+    // A working directory, root or descriptor from before the namespace.
+    remount(M, MS_NOEXEC | MS_NODEV);
+    CHILD(
+        chdir(M);
+        int d = open(M, O_RDONLY | O_DIRECTORY);
+        char self[40];
+        snprintf(self, sizeof self, "/proc/self/fd/%d", d);
+        newuser();
+        mount("t", "/tmp", "tmpfs", 0, NULL);
+        mkdir("/tmp/x", 0755);
+        res("old cwd: bind", mount(".", "/tmp/x", NULL, MS_BIND, NULL));
+        res("old cwd: drop all", remount("/tmp/x", 0));
+        res("old fd: bind", mount(self, "/tmp/x", NULL, MS_BIND, NULL));
+        res("old fd: open_tree", syscall(SYS_open_tree, d, "", OPEN_TREE_CLONE | AT_EMPTY_PATH));
+        res("old fd: setattr", setattr(d, "", MOUNT_ATTR_NOSUID, 0));
+        res("old fd: remount", remount(self, 0)));
+    CHILD(
+        chdir(N);
+        int d = open(N, O_RDONLY | O_DIRECTORY);
+        unshare(CLONE_NEWNS);
+        res("copy: noexec", remount(N, MS_NOEXEC));
+        run("copy: cwd", AT_FDCWD, "prog", 0);
+        run("copy: old fd", d, "prog", 0));
+    run("copy: outside", AT_FDCWD, N "/prog", 0);
+    // Mounts over the root don't change what is under them.
+    CHILD(
+        unshare(CLONE_NEWNS);
+        chroot(M);
+        chdir("/");
+        res("over root", mount("t", "/", "tmpfs", 0, NULL));
+        run("over root", AT_FDCWD, "/prog", 0);
+        int f = open("/null", O_RDONLY);
+        res("over root device", f));
+    CHILD(
+        unshare(CLONE_NEWNS);
+        chroot(M);
+        chdir("/");
+        res("root unmounted", umount2("/", MNT_DETACH));
+        run("root unmounted", AT_FDCWD, "/prog", 0);
+        run("root unmounted, cwd", AT_FDCWD, "prog", 0));
+    // Other mounts moving.
+    CHILD(
+        unshare(CLONE_NEWNS);
+        mkdir("/tmp/p", 0755);
+        mkdir("/tmp/q", 0755);
+        mount("t", "/tmp/p", "tmpfs", 0, NULL);
+        chdir(M);
+        umount2(M, MNT_DETACH);
+        res("move another", mount("/tmp/p", "/tmp/q", NULL, 8192, NULL));
+        run("after a move", AT_FDCWD, "prog", 0);
+        res("after a move device", open("null", O_RDONLY)));
+    // ".." leads to the parent mount, whatever covers it.
+    mkdir(M "/a", 0755);
+    mkdir(M "/a/b", 0755);
+    fill(M "/a");
+    CHILD(
+        unshare(CLONE_NEWNS);
+        mount("t", M "/a/b", "tmpfs", 0, NULL);
+        chdir(M "/a/b");
+        mount("t", M, "tmpfs", 0, NULL);
+        run("dotdot below", AT_FDCWD, "../prog", 0);
+        res("dotdot below device", open("../null", O_RDONLY));
+        run("dotdot", AT_FDCWD, "../../prog", 0);
+        res("dotdot device", open("../../null", O_RDONLY));
+        unshare(CLONE_NEWNS);
+        run("dotdot below in a copy", AT_FDCWD, "../prog", 0);
+        run("dotdot in a copy", AT_FDCWD, "../../prog", 0));
+    // A bind's root goes up to the bind's own parent.
+    CHILD(
+        unshare(CLONE_NEWNS);
+        mkdir(N "/c", 0755);
+        mount(M, N "/c", NULL, MS_BIND, NULL);
+        chdir(N "/c");
+        mount(M, "/tmp/p", NULL, MS_BIND, NULL);
+        run("up from a bind", AT_FDCWD, "../prog", 0));
     puts("TEST PASS mntlocks");
     return 0;
 }

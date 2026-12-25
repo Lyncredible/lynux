@@ -1221,6 +1221,7 @@ pub fn sys_chroot(p: u64) -> KResult<u64> {
     let mut c = f.lock();
     c.root_path = crate::fs::path::abs_path(&c.root_path, &r.path);
     c.root = r.node;
+    c.root_mnt = r.mnt;
     Ok(0)
 }
 

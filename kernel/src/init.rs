@@ -216,6 +216,7 @@ pub fn start(cmdline: &str) {
         fs: Arc::new(SpinLock::new(FsCtx {
             root: root.clone(),
             root_path: "/".into(),
+            root_mnt: path::flags_abs("/"),
             cwd: Base::new(root, "/".into()),
             umask: 0o022,
         })),

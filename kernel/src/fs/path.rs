@@ -198,6 +198,8 @@ struct Mount {
     locked: bool,
     /// Its flags (`info` has a copy).
     flags: Arc<MntFlags>,
+    /// Those of the mount that `point` is on.
+    parent: Arc<MntFlags>,
 }
 
 /// The mount namespace path `abs` is on in `ns`: its root node, mount
@@ -239,6 +241,15 @@ pub struct MntNs {
     root: SpinLock<Option<(Arc<dyn Node>, MountInfo)>>,
     /// The root mount's flags, once asked for.
     root_flags: SpinLock<Option<Arc<MntFlags>>>,
+    /// Until `enter`: the flags of the mounts copied, and their copies'.
+    copied: SpinLock<Vec<(Arc<MntFlags>, Arc<MntFlags>)>>,
+}
+
+fn copy_of(copied: &[(Arc<MntFlags>, Arc<MntFlags>)], f: &Arc<MntFlags>) -> Option<Arc<MntFlags>> {
+    copied
+        .iter()
+        .find(|(o, _)| Arc::ptr_eq(o, f))
+        .map(|(_, n)| n.clone())
 }
 
 /// Every live mount namespace (for "still mounted elsewhere" checks).
@@ -259,6 +270,7 @@ impl MntNs {
             mounts: SpinLock::new(mounts),
             root: SpinLock::new(None),
             root_flags: SpinLock::new(None),
+            copied: SpinLock::new(Vec::new()),
         });
         let mut all = ALL_MNT.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -276,21 +288,42 @@ impl MntNs {
         let other = !Arc::ptr_eq(&owner, &self.owner);
         let flags = |f: &MntFlags| if other { f.copy_locked() } else { f.copy() };
         let mut m = self.mounts.lock().clone();
+        let old_root = self.root_flags();
+        let root_flags = flags(&old_root);
+        let mut copied = alloc::vec![(old_root, root_flags.clone())];
         for x in m.iter_mut() {
             x.id = next_mnt_id();
             x.locked |= other;
-            x.flags = flags(&x.flags);
+            let new = flags(&x.flags);
+            copied.push((core::mem::replace(&mut x.flags, new.clone()), new));
+        }
+        for x in m.iter_mut() {
+            if let Some(n) = copy_of(&copied, &x.parent) {
+                x.parent = n;
+            }
         }
         let ns = MntNs::with(crate::ns::new_id(), root_id, owner, m);
         *ns.root.lock() = self.root.lock().clone();
-        *ns.root_flags.lock() = Some(flags(&self.root_flags()));
+        *ns.root_flags.lock() = Some(root_flags);
+        *ns.copied.lock() = copied;
         ns
     }
     /// The namespace's root directory.
     pub fn root_node(&self) -> Arc<dyn Node> {
         self.root.lock().as_ref().map_or_else(root, |r| r.0.clone())
     }
-    fn root_flags(&self) -> Arc<MntFlags> {
+    /// The task with context `c` starts in this namespace, just copied: its
+    /// root and working directory move to the copies of their mounts.
+    pub fn enter(&self, c: &mut crate::task::FsCtx) {
+        let copied = core::mem::take(&mut *self.copied.lock());
+        if let Some(n) = copy_of(&copied, &c.root_mnt) {
+            c.root_mnt = n;
+        }
+        if let Some(n) = copy_of(&copied, &c.cwd.mnt()) {
+            c.cwd.mnt = Some(n);
+        }
+    }
+    pub fn root_flags(&self) -> Arc<MntFlags> {
         let i = self.root_info();
         self.root_flags
             .lock()
@@ -380,15 +413,18 @@ pub fn root() -> Arc<dyn Node> {
 /// Mount `fs_root` on top of directory `point`.
 pub fn mount(point: Arc<dyn Node>, fs_root: Arc<dyn Node>, info: MountInfo) {
     let flags = MntFlags::of(&info);
-    mount_with(point, fs_root, info, flags);
+    let parent = flags_abs(&info.target);
+    mount_with(point, fs_root, info, flags, parent);
 }
 
-/// mount, sharing the flags record `flags`.
+/// mount, sharing the flags record `flags`; `parent`: the flags of the
+/// mount that `point` is on.
 pub fn mount_with(
     point: Arc<dyn Node>,
     fs_root: Arc<dyn Node>,
     info: MountInfo,
     flags: Arc<MntFlags>,
+    parent: Arc<MntFlags>,
 ) {
     table().mounts.lock().push(Mount {
         id: next_mnt_id(),
@@ -397,6 +433,7 @@ pub fn mount_with(
         info,
         locked: false,
         flags,
+        parent,
     });
 }
 
@@ -506,6 +543,20 @@ fn flags_in(ns: &MntNs, abs: &str) -> Arc<MntFlags> {
         (Some((_, f)), None) => f,
         (None, None) => ns.root_flags(),
     }
+}
+
+/// The mount with flags `f` is in the caller's namespace or still detached
+/// (Linux check_mnt, may_copy_tree): it can be copied and changed.
+pub fn is_ours(f: &Arc<MntFlags>) -> bool {
+    let ns = table();
+    if Arc::ptr_eq(&ns.root_flags(), f) || ns.mounts.lock().iter().any(|x| Arc::ptr_eq(&x.flags, f))
+    {
+        return true;
+    }
+    MNT_REFS
+        .lock()
+        .values()
+        .any(|e| matches!(e.0, MntRef::Detached) && Arc::ptr_eq(&e.2, f))
 }
 
 /// The flags of the mount that path `rel`, as the caller's root sees it, is
@@ -875,18 +926,24 @@ fn mounted_on(n: &Arc<dyn Node>) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
 }
 
 /// Where the mount rooted at `root` is attached: the directory and its
-/// namespace path. Mounts of a filesystem on
-/// its own root (proc over /proc: one instance, the same nodes) are
-/// skipped, giving the underlying mount's point.
-fn mount_point_of(root: &Arc<dyn Node>) -> Option<(Arc<dyn Node>, String)> {
+/// mount's flags. `mnt`: the flags of the mount meant, as binds share their
+/// root. Mounts of a filesystem on its own root (proc over /proc: one
+/// instance, the same nodes) are skipped, giving the underlying mount's
+/// point.
+fn mount_point_of(
+    root: &Arc<dyn Node>,
+    mnt: Option<&Arc<MntFlags>>,
+) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
     let k = key(root);
-    table()
-        .mounts
-        .lock()
-        .iter()
+    let ns = table();
+    let ms = ns.mounts.lock();
+    let at = |m: &&Mount| key(&m.root) == k && key(&m.point) != k;
+    let same = |m: &&Mount| mnt.is_some_and(|f| Arc::ptr_eq(f, &m.flags)) && at(m);
+    ms.iter()
         .rev()
-        .find(|m| key(&m.root) == k && key(&m.point) != k)
-        .map(|m| (m.point.clone(), m.info.target.clone()))
+        .find(same)
+        .or_else(|| ms.iter().rev().find(at))
+        .map(|m| (m.point.clone(), m.parent.clone()))
 }
 
 /// Root directory of the mount containing directory `n`: climb ".." until
@@ -895,7 +952,7 @@ fn mount_root(n: &Arc<dyn Node>) -> (u64, u64) {
     let top = key(&table().root_node());
     let mut n = n.clone();
     for _ in 0..4096 {
-        if key(&n) == top || mount_point_of(&n).is_some() {
+        if key(&n) == top || mount_point_of(&n, None).is_some() {
             break;
         }
         match n.lookup("..") {
@@ -949,10 +1006,9 @@ impl Base {
         }
     }
 
-    /// The flags of its mount. One found by path is the current
-    /// namespace's (a working directory moves to the copy of its mount).
+    /// The flags of its mount.
     fn mnt(&self) -> Arc<MntFlags> {
-        self.mnt.clone().unwrap_or_else(|| self.live.mnt(true))
+        self.mnt.clone().unwrap_or_else(|| self.live.mnt())
     }
 
     pub fn new(node: Arc<dyn Node>, path: String) -> Base {
@@ -963,13 +1019,19 @@ impl Base {
         }
     }
 
-    /// With the mount namespace and root given (callers holding the
-    /// task's fs context).
-    pub fn new_in(node: Arc<dyn Node>, path: String, ns: u64, root: &str) -> Base {
+    /// With the mount namespace, root and mount's flags given (callers
+    /// holding the task's fs context).
+    pub fn new_in(
+        node: Arc<dyn Node>,
+        path: String,
+        ns: u64,
+        root: &str,
+        mnt: Arc<MntFlags>,
+    ) -> Base {
         Base {
             node,
             live: super::live::LivePath::new_in(ns, root.into(), path),
-            mnt: None,
+            mnt: Some(mnt),
         }
     }
 
@@ -1027,6 +1089,18 @@ impl Restrict {
     fn has(r: Option<Restrict>, f: u64) -> bool {
         r.is_some_and(|r| r.flags & f != 0)
     }
+}
+
+/// The flags of the mount `root` is on: the caller's root, or the kernel's.
+fn root_flags_of(root: &Arc<dyn Node>) -> Arc<MntFlags> {
+    if crate::task::has_current() {
+        let fs = crate::task::current().fs();
+        let c = fs.lock();
+        if Arc::ptr_eq(&c.root, root) {
+            return c.root_mnt.clone();
+        }
+    }
+    flags_abs(&root_path())
 }
 
 /// Walk `path` from `base` (or `root` if absolute).
@@ -1095,7 +1169,7 @@ fn walk(
         if anchored {
             base.mnt()
         } else {
-            flags_abs(&root_path())
+            root_flags_of(root)
         }
     };
     let mut mnt = if path.starts_with('/') {
@@ -1132,17 +1206,24 @@ fn walk(
             {
                 continue;
             }
-            if no_xdev && mount_point_of(&cur).is_some() {
+            if no_xdev && mount_point_of(&cur, Some(&mnt)).is_some() {
                 return Err(EXDEV); // ".." out of a mount's root
             }
             let mut n = cur.clone();
-            while let Some((p, at)) = mount_point_of(&n) {
+            while let Some((p, parent)) = mount_point_of(&n, Some(&mnt)) {
                 n = p;
-                let up = at.rfind('/').filter(|&i| i > 0).map_or("/", |i| &at[..i]);
-                mnt = flags_abs(up);
+                mnt = parent;
             }
             cur = n.lookup("..")?;
             comps.pop();
+            // Into what covers it, as for any other name.
+            while let Some((m, f)) = mounted_on(&cur) {
+                if key(&m) == key(&cur) {
+                    break;
+                }
+                cur = m;
+                mnt = f;
+            }
             continue;
         }
         let mut child = cur.lookup(&c)?;
@@ -1364,14 +1445,15 @@ fn rebase(
         c.root_path = map(&c.root_path).unwrap_or_else(|| c.root_path.clone());
         if !fix(&mut c) {
             let p = beneath(&cwd, &c.root_path).unwrap_or_else(|| "/".into());
-            c.cwd = Base::new_in(c.cwd.node.clone(), p, ns.id, &c.root_path);
+            let mnt = c.cwd.mnt();
+            c.cwd = Base::new_in(c.cwd.node.clone(), p, ns.id, &c.root_path, mnt);
         }
     }
 }
 
 /// mount(MS_MOVE): move the mount rooted at `src` (at absolute `from`)
 /// onto `point` (absolute `to`), with everything mounted below it.
-pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &str) -> KResult<()> {
+pub fn move_mount(src: &Arc<dyn Node>, point: &Resolved, from: &str, to: &str) -> KResult<()> {
     let ns = table();
     {
         let mut m = ns.mounts.lock();
@@ -1398,7 +1480,8 @@ pub fn move_mount(src: &Arc<dyn Node>, point: Arc<dyn Node>, from: &str, to: &st
             let rest = beneath(&x.info.target, &t).unwrap();
             x.info.target = abs_path(to, &rest);
             if n == 0 {
-                x.point = point.clone();
+                x.point = point.node.clone();
+                x.parent = point.mnt.clone();
             }
             m.push(x);
         }
@@ -1421,17 +1504,18 @@ pub fn pivot_root(
     old_abs: &str,
     new_root: &Arc<dyn Node>,
     new_abs: &str,
-    put_old: Arc<dyn Node>,
+    put_old: Resolved,
     put_abs: &str,
 ) -> KResult<()> {
     let ns = table();
     let ok = key(old_root);
     let nk = key(new_root);
     // Neither may be on the current root's mount.
-    if ok == nk || mount_root(new_root) == ok || mount_root(&put_old) == ok {
+    if ok == nk || mount_root(new_root) == ok || mount_root(&put_old.node) == ok {
         return Err(EBUSY);
     }
     let put_rel = beneath(put_abs, new_abs).ok_or(EINVAL)?;
+    let new_flags;
     {
         let mut m = ns.mounts.lock();
         let ni = m
@@ -1452,13 +1536,13 @@ pub fn pivot_root(
                 .ok_or(EINVAL)?;
             (m[oi].info.clone(), m[oi].flags.clone())
         };
+        new_flags = m[ni].flags.clone();
         let mut new_info = m[ni].info.clone();
         new_info.target = "/".into();
-        let new_flags = m[ni].flags.clone();
         let mut out = Vec::new();
         out.push(Mount {
             id: next_mnt_id(),
-            point: put_old,
+            point: put_old.node,
             root: old_root.clone(),
             info: MountInfo {
                 target: put_rel.clone(),
@@ -1466,6 +1550,7 @@ pub fn pivot_root(
             },
             locked: false,
             flags: old_flags,
+            parent: put_old.mnt,
         });
         for (i, mut x) in m.drain(..).enumerate() {
             if i == ni || (key(&x.root) == ok && x.info.target == old_abs) {
@@ -1490,7 +1575,7 @@ pub fn pivot_root(
         m.extend(first);
         m.extend(others);
         *ns.root.lock() = Some((new_root.clone(), new_info));
-        *ns.root_flags.lock() = Some(new_flags);
+        *ns.root_flags.lock() = Some(new_flags.clone());
     }
     let (o, n, pr) = (old_abs.to_string(), new_abs.to_string(), put_rel.clone());
     let nr = new_root.clone();
@@ -1502,9 +1587,10 @@ pub fn pivot_root(
             if key(&c.root) == ok {
                 c.root = nr.clone();
                 c.root_path = "/".into();
+                c.root_mnt = new_flags.clone();
             }
             if key(&c.cwd.node) == ok {
-                c.cwd = Base::new_in(nr.clone(), "/".into(), nsid, "/");
+                c.cwd = Base::new_in(nr.clone(), "/".into(), nsid, "/", new_flags.clone());
                 return true;
             }
             false

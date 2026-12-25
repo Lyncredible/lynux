@@ -913,15 +913,14 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     }
     if flags & CLONE_NEWNS != 0 {
         // As Linux: root and cwd move to the namespace's root.
-        let (root, nsid) = {
-            let n = t.process.ns.lock();
-            (n.mnt.root_node(), n.mnt.id)
-        };
+        let mnt = t.process.ns.lock().mnt.clone();
+        let (root, flags) = (mnt.root_node(), mnt.root_flags());
         let fs = t.fs();
         let mut f = fs.lock();
         f.root = root.clone();
         f.root_path = "/".into();
-        f.cwd = path::Base::new_in(root, "/".into(), nsid, "/");
+        f.root_mnt = flags.clone();
+        f.cwd = path::Base::new_in(root, "/".into(), mnt.id, "/", flags);
     }
     Ok(())
 }
