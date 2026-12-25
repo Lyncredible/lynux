@@ -742,7 +742,7 @@ pub struct Snap {
     nodelay: bool,
     opts: alloc::collections::BTreeMap<(i32, i32), i32>,
     linger: (i32, i32),
-    timeouts: (u64, u64, u8),
+    timeouts: super::timeout::Copied,
 }
 
 #[derive(Default)]
@@ -817,7 +817,7 @@ impl InetSocket {
             nodelay: st.nodelay,
             opts: st.opts.clone(),
             linger: st.linger,
-            timeouts: self.timeouts.raw(),
+            timeouts: self.timeouts.copied(),
         }
     }
 
@@ -2431,7 +2431,7 @@ impl SocketOps for InetSocket {
         opts.remove(&(IPPROTO_TCP, 23));
         super::bump(&self.ns.stats.tcp_passive);
         let c = InetSocket::new_in(self.ns.clone(), true, self.v6);
-        c.timeouts.set_raw(timeouts);
+        c.timeouts.inherit(timeouts);
         // Its own hold on a 127/8 address it was reached at.
         if let Some(l) = local {
             let _ = c.lo.take(&self.ns, l.addr);

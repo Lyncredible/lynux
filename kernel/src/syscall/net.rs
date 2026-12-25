@@ -288,6 +288,7 @@ fn read_msghdr(m: u64) -> KResult<MsgHdr> {
 }
 
 const SOL_SOCKET: i32 = 1;
+const SO_BINDTODEVICE: i32 = 25;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 const MSG_CTRUNC: u32 = 8;
@@ -797,17 +798,21 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         ops(&f).options_changed();
         return Ok(0);
     }
-    let v = if val != 0 {
+    if level == SOL_SOCKET && (len as i32) < if name == SO_BINDTODEVICE { 0 } else { 4 } {
+        return Err(EINVAL);
+    }
+    let v = if val != 0 || level == SOL_SOCKET && len > 0 {
         uaccess::read_vec(val, (len as usize).min(256))?
     } else {
         Vec::new()
     };
-    if level == SOL_SOCKET
-        && let Some(r) = ops(&f).filter().and_then(|fl| fl.setsockopt(name, &v))
-    {
-        return r.map(|_| 0);
-    }
-    ops(&f).setsockopt(level, name, &v)?;
+    let shared = if level == SOL_SOCKET {
+        crate::net::sockopt::set(ops(&f), name, &v)
+            .or_else(|| ops(&f).filter()?.setsockopt(name, &v))
+    } else {
+        None
+    };
+    shared.unwrap_or_else(|| ops(&f).setsockopt(level, name, &v))?;
     ops(&f).options_changed();
     Ok(0)
 }
@@ -844,6 +849,13 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
             let (v, out) = r?;
             uaccess::write_bytes(val, &v)?;
             uaccess::write::<u32>(lenp, out)?;
+            return Ok(0);
+        }
+        if let Some(r) = crate::net::sockopt::get(ops(&f), name, len as usize) {
+            let v = r?;
+            let n = (len as usize).min(v.len());
+            uaccess::write_bytes(val, &v[..n])?;
+            uaccess::write::<u32>(lenp, n as u32)?;
             return Ok(0);
         }
     }
