@@ -960,7 +960,7 @@ impl Ring {
             }
         }
         let off = (sqe.off != u64::MAX).then_some(sqe.off as i64);
-        match sfs::file_rw(f, false, false, b.addr, b.len, off) {
+        match sfs::file_rw(f, false, false, b.addr, b.len, off, 0) {
             Ok(n) if !multi => Ok(Outcome::Done(n as i32, self.used(sqe, b, n as u32))),
             Ok(n) if n > 0 => {
                 let flags = self.used(sqe, b, n as u32);
@@ -1120,7 +1120,15 @@ impl Ring {
                 } else {
                     Some(sqe.off as i64)
                 };
-                done(sfs::file_rw(&f, write, vec, sqe.addr, sqe.len as u64, off))
+                done(sfs::file_rw(
+                    &f,
+                    write,
+                    vec,
+                    sqe.addr,
+                    sqe.len as u64,
+                    off,
+                    sqe.op_flags,
+                ))
             }
             OP_FSYNC => {
                 if sqe.op_flags & !1 != 0 {
