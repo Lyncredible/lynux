@@ -71,6 +71,7 @@ impl InterfaceInner {
                 #[cfg(feature = "packetmeta-id")]
                 if reply.is_some() {
                     self.reply_meta_id = tcp_socket.meta_id();
+                    self.reply_flow = tcp_socket.flow();
                 }
                 return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }

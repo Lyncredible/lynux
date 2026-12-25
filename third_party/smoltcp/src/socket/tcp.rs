@@ -593,6 +593,8 @@ pub struct Socket<'a> {
     /// Lynux: the packet id given with each segment (`set_meta_id`).
     #[cfg(feature = "packetmeta-id")]
     meta_id: u32,
+    /// Lynux: see `set_flow`.
+    flow: crate::phy::FlowMeta,
     /// Address passed to listen(). Listen address is set when listen() is called and
     /// used every time the socket is reset back to the LISTEN state.
     listen_endpoint: IpListenEndpoint,
@@ -721,6 +723,7 @@ impl<'a> Socket<'a> {
             listener: 0,
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
+            flow: Default::default(),
             filter: None,
             unacked: Default::default(),
             listen_endpoint: IpListenEndpoint::default(),
@@ -1017,6 +1020,15 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "packetmeta-id")]
     pub fn set_meta_id(&mut self, id: u32) {
         self.meta_id = id
+    }
+
+    /// Lynux: what the routes of its segments depend on.
+    pub fn set_flow(&mut self, flow: crate::phy::FlowMeta) {
+        self.flow = flow
+    }
+
+    pub fn flow(&self) -> crate::phy::FlowMeta {
+        self.flow
     }
 
     /// Lynux: ask `f` about each segment received (the IP header, and the
@@ -2898,6 +2910,7 @@ impl<'a> Socket<'a> {
         {
             packet_meta.id = self.meta_id;
         }
+        packet_meta.flow = self.flow;
 
         match self.state {
             // We transmit an RST in the CLOSED state. If we ended up in the CLOSED state

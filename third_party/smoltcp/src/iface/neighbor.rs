@@ -45,7 +45,8 @@ impl Answer {
 #[derive(Debug)]
 pub struct Cache {
     storage: LinearMap<IpAddress, Neighbor, IFACE_NEIGHBOR_CACHE_COUNT>,
-    silent_until: Instant,
+    /// Lynux: the addresses asked for, each silent until then.
+    asked: LinearMap<IpAddress, Instant, IFACE_NEIGHBOR_CACHE_COUNT>,
 }
 
 impl Cache {
@@ -59,7 +60,7 @@ impl Cache {
     pub fn new() -> Self {
         Self {
             storage: LinearMap::new(),
-            silent_until: Instant::from_millis(0),
+            asked: LinearMap::new(),
         }
     }
 
@@ -101,6 +102,7 @@ impl Cache {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
+        self.asked.remove(&protocol_addr);
         let neighbor = Neighbor {
             expires_at,
             hardware_addr,
@@ -158,15 +160,19 @@ impl Cache {
             return Answer::Found(hardware_addr);
         }
 
-        if timestamp < self.silent_until {
+        if (self.asked.get(protocol_addr)).is_some_and(|&t| timestamp < t) {
             Answer::RateLimited
         } else {
             Answer::NotFound
         }
     }
 
-    pub(crate) fn limit_rate(&mut self, timestamp: Instant) {
-        self.silent_until = timestamp + Self::SILENT_TIME;
+    pub(crate) fn limit_rate(&mut self, addr: IpAddress, timestamp: Instant) {
+        if self.asked.len() == self.asked.capacity() && !self.asked.contains_key(&addr) {
+            let first = self.asked.iter().min_by_key(|(_, t)| **t).map(|(a, _)| *a);
+            first.map(|a| self.asked.remove(&a));
+        }
+        let _ = self.asked.insert(addr, timestamp + Self::SILENT_TIME);
     }
 
     pub(crate) fn flush(&mut self) {
@@ -305,7 +311,7 @@ mod test {
             Answer::NotFound
         );
 
-        cache.limit_rate(Instant::from_millis(0));
+        cache.limit_rate(MOCK_IP_ADDR_1.into(), Instant::from_millis(0));
         assert_eq!(
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(100)),
             Answer::RateLimited

@@ -1,5 +1,7 @@
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::phy::FlowMeta;
 use crate::time::Instant;
 use crate::wire::{IpAddress, IpCidr};
 #[cfg(feature = "proto-ipv4")]
@@ -118,10 +120,48 @@ pub fn spread(addr: &IpAddress, weights: impl Iterator<Item = u32> + Clone) -> u
     0
 }
 
+/// Lynux: the packet a route is looked for.
+#[derive(Debug, Clone, Copy)]
+pub struct PacketFlow {
+    pub src: Option<IpAddress>,
+    pub dst: IpAddress,
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+    /// Neighbour discovery: always on the link.
+    pub near: bool,
+    pub meta: FlowMeta,
+}
+
+impl PacketFlow {
+    pub fn to(dst: IpAddress) -> Self {
+        Self {
+            src: None,
+            dst,
+            proto: 0,
+            sport: 0,
+            dport: 0,
+            near: false,
+            meta: FlowMeta::default(),
+        }
+    }
+}
+
+/// Lynux: picks routes by more than the destination, in place of the table.
+pub trait Policy: core::fmt::Debug + Send + Sync {
+    /// None: there is none, the packet is dropped.
+    fn route(&self, flow: &PacketFlow) -> Option<Route>;
+    /// Whether `addr` is a router, or on the link by a route.
+    fn is_near(&self, addr: &IpAddress) -> bool;
+}
+
 /// A routing table.
 #[derive(Debug)]
 pub struct Routes {
     storage: Vec<Route>,
+    pub(crate) policy: Option<Arc<dyn Policy>>,
+    /// The packet being sent.
+    pub(crate) flow: Option<PacketFlow>,
 }
 
 impl Routes {
@@ -129,7 +169,14 @@ impl Routes {
     pub fn new() -> Self {
         Self {
             storage: Vec::new(),
+            policy: None,
+            flow: None,
         }
+    }
+
+    /// Lynux: use `policy` instead of the table.
+    pub fn set_policy(&mut self, policy: Option<Arc<dyn Policy>>) {
+        self.policy = policy;
     }
 
     /// Update the routes of this node.
@@ -221,12 +268,29 @@ impl Routes {
 
     /// Whether `addr` is a router, or on the link by a route.
     pub(crate) fn is_near(&self, addr: &IpAddress, timestamp: Instant) -> bool {
+        if let Some(p) = &self.policy {
+            return p.is_near(addr);
+        }
         (self.storage.iter()).any(|r| !r.direct && !r.discard && r.via_router == *addr)
             || (self.best(addr, timestamp)).is_some_and(|r| r.direct && !r.discard)
     }
 
-    pub(crate) fn best(&self, addr: &IpAddress, timestamp: Instant) -> Option<&Route> {
+    pub(crate) fn best(&self, addr: &IpAddress, timestamp: Instant) -> Option<Route> {
         assert!(addr.is_unicast());
+        if let Some(p) = &self.policy {
+            let flow = self.flow.filter(|f| f.dst == *addr);
+            let flow = flow.unwrap_or_else(|| PacketFlow::to(*addr));
+            return Some(p.route(&flow).unwrap_or(Route {
+                cidr: IpCidr::new(*addr, 0),
+                via_router: *addr,
+                direct: true,
+                discard: true,
+                weight: 1,
+                source: None,
+                preferred_until: None,
+                expires_at: None,
+            }));
+        }
 
         let valid = |r: &&Route| !r.expires_at.is_some_and(|t| timestamp > t);
         let fits = (self.storage.iter())
@@ -239,7 +303,7 @@ impl Routes {
             Some(_) => spread(addr, same.clone().map(|r| r.weight)),
             None => 0,
         };
-        same.nth(i)
+        same.nth(i).copied()
     }
 }
 

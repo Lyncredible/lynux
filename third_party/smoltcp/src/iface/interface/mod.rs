@@ -41,10 +41,10 @@ use super::socket_set::SocketSet;
 use crate::config::{
     IFACE_MAX_ADDR_COUNT, IFACE_MAX_PREFIX_COUNT, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
 };
-use crate::iface::Routes;
+use crate::iface::{PacketFlow, Routes};
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::iface::Slaac;
-use crate::phy::PacketMeta;
+use crate::phy::{FlowMeta, PacketMeta};
 use crate::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use crate::rand::Rand;
 use crate::socket::*;
@@ -133,6 +133,10 @@ pub struct InterfaceInner {
     /// being processed, for its immediate reply (`dispatch`).
     #[cfg(feature = "packetmeta-id")]
     reply_meta_id: u32,
+    /// Lynux: and what its route depends on.
+    reply_flow: FlowMeta,
+    /// Lynux: the neighbor the last packet is held up for.
+    missing: Option<IpAddress>,
     /// Lynux: see `Interface::take_icmp_errors`.
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
@@ -334,6 +338,8 @@ impl Interface {
                 caps,
                 #[cfg(feature = "packetmeta-id")]
                 reply_meta_id: 0,
+                reply_flow: FlowMeta::default(),
+                missing: None,
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
                 noarp: None,
@@ -729,6 +735,7 @@ impl Interface {
         {
             self.inner.reply_meta_id = 0;
         }
+        self.inner.reply_flow = FlowMeta::default();
         rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;
@@ -828,13 +835,13 @@ impl Interface {
 
             let result = match &mut item.socket {
                 #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Raw(raw)),
-                    )
-                }),
+                Socket::Raw(socket) => {
+                    let mut meta = PacketMeta::default();
+                    meta.flow = socket.flow();
+                    socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
+                        respond(inner, meta, Packet::new(ip, IpPayload::Raw(raw)))
+                    })
+                }
                 #[cfg(feature = "socket-icmp")]
                 Socket::Icmp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, response| match response {
@@ -893,9 +900,12 @@ impl Interface {
                     // requests from the socket. However, without an additional rate limiting
                     // mechanism, we would spin on every socket that has yet to discover its
                     // neighbor.
+                    // Lynux: with a policy the hop, as others may go elsewhere.
+                    let hop = (self.inner.missing.take())
+                        .filter(|_| self.inner.routes.policy.is_some());
                     item.meta.neighbor_missing(
                         self.inner.now,
-                        neighbor_addr.expect("non-IP response packet"),
+                        hop.or(neighbor_addr).expect("non-IP response packet"),
                     );
                 }
                 Ok(()) => {}
@@ -1109,8 +1119,19 @@ impl InterfaceInner {
                 {
                     meta.id = core::mem::take(&mut self.reply_meta_id);
                 }
+                meta.flow = core::mem::take(&mut self.reply_flow);
                 self.dispatch_ip(tx_token, meta, packet, frag)
             }
+        }
+    }
+
+    /// Lynux: whether `addr` is a loopback address.
+    fn is_loopback(&self, addr: &IpAddress) -> bool {
+        match addr {
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(a) => a.is_loopback(),
+            #[cfg(feature = "proto-ipv6")]
+            IpAddress::Ipv6(a) => a.is_loopback(),
         }
     }
 
@@ -1140,6 +1161,11 @@ impl InterfaceInner {
     }
 
     fn has_neighbor(&self, addr: &IpAddress) -> bool {
+        // Lynux: the way there depends on the packet; `addr` is a hop.
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        if self.routes.policy.is_some() {
+            return self.noarp.is_some() || self.neighbor_cache.lookup(addr, self.now).found();
+        }
         if self.discards(addr) || self.has_ip_addr(*addr) {
             return true;
         }
@@ -1252,10 +1278,17 @@ impl InterfaceInner {
 
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
-            NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
+            NeighborAnswer::RateLimited => {
+                self.missing = Some(dst_addr);
+                return Err(DispatchError::NeighborPending);
+            }
             _ => (), // XXX
         }
 
+        let hop = dst_addr;
+        // Lynux: asked by the packet's own source (arp_solicit, ndisc_solicit).
+        let asker = (self.routes.flow.and_then(|f| f.src))
+            .filter(|s| !s.is_unspecified() && !self.is_loopback(s) && self.has_ip_addr(*s));
         match dst_addr {
             #[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
             IpAddress::Ipv4(dst_addr) if matches!(self.caps.medium, Medium::Ethernet) => {
@@ -1268,9 +1301,12 @@ impl InterfaceInner {
                 let arp_repr = ArpRepr::EthernetIpv4 {
                     operation: ArpOperation::Request,
                     source_hardware_addr: src_hardware_addr,
-                    source_protocol_addr: self
-                        .get_source_address_ipv4(&dst_addr)
-                        .ok_or(DispatchError::NoRoute)?,
+                    source_protocol_addr: match asker {
+                        Some(IpAddress::Ipv4(a)) => a,
+                        _ => self
+                            .get_source_address_ipv4(&dst_addr)
+                            .ok_or(DispatchError::NoRoute)?,
+                    },
                     target_hardware_addr: EthernetAddress::BROADCAST,
                     target_protocol_addr: dst_addr,
                 };
@@ -1302,7 +1338,10 @@ impl InterfaceInner {
 
                 let packet = Packet::new_ipv6(
                     Ipv6Repr {
-                        src_addr: self.get_source_address_ipv6(&dst_addr),
+                        src_addr: match asker {
+                            Some(IpAddress::Ipv6(a)) => a,
+                            _ => self.get_source_address_ipv6(&dst_addr),
+                        },
                         dst_addr: dst_addr.solicited_node(),
                         next_header: IpProtocol::Icmpv6,
                         payload_len: solicit.buffer_len(),
@@ -1324,7 +1363,8 @@ impl InterfaceInner {
         }
 
         // The request got dispatched, limit the rate on the cache.
-        self.neighbor_cache.limit_rate(self.now);
+        self.missing = Some(hop);
+        self.neighbor_cache.limit_rate(hop, self.now);
         Err(DispatchError::NeighborPending)
     }
 
@@ -1344,6 +1384,27 @@ impl InterfaceInner {
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
         assert!(!ip_repr.dst_addr().is_unspecified());
+
+        // Lynux: what a policy picks its route by.
+        let (sport, dport) = match packet.payload() {
+            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
+            IpPayload::Udp(u, _) => (u.src_port, u.dst_port),
+            #[cfg(feature = "socket-tcp")]
+            IpPayload::Tcp(t) => (t.src_port, t.dst_port),
+            _ => (0, 0),
+        };
+        self.routes.flow = Some(PacketFlow {
+            src: Some(ip_repr.src_addr()),
+            dst: ip_repr.dst_addr(),
+            proto: ip_repr.next_header().into(),
+            sport,
+            dport,
+            #[cfg(feature = "proto-ipv6")]
+            near: matches!(packet.payload(), IpPayload::Icmpv6(Icmpv6Repr::Ndisc(_))),
+            #[cfg(not(feature = "proto-ipv6"))]
+            near: false,
+            meta: meta.flow,
+        });
 
         // Dispatch IEEE802.15.4:
 

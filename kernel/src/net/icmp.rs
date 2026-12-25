@@ -6,6 +6,7 @@
 //! control message. Built on raw IP sockets of the stack, so the source
 //! address and the received destination and hop limit are ours to see.
 use super::NetNs;
+use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
 };
@@ -64,6 +65,20 @@ pub struct IcmpSocket {
 }
 
 impl IcmpSocket {
+    /// What the route of a packet to `dest` depends on.
+    fn flow(&self, st: &St, dest: IpAddress, oif: u32) -> Flow {
+        let src = (st.bound)
+            .filter(|&b| !self.ns.is_broadcast(b))
+            .or(st.local);
+        Flow {
+            src: src.map_or(0, bits),
+            dst: bits(dest),
+            oif,
+            proto: if self.v6 { 58 } else { 1 },
+            ..self.timeouts.opts.flow()
+        }
+    }
+
     pub fn new(v6: bool) -> Arc<IcmpSocket> {
         Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
@@ -351,15 +366,17 @@ impl SocketOps for IcmpSocket {
         }
         let ip = super::scope::or_loopback(self.ip_of(addr)?.0);
         if !self.v6 {
-            self.ns.routable(ip)?;
+            let f = self.flow(&self.st.lock(), ip, 0);
+            self.ns.routable(ip, &f)?;
         }
-        if let IpAddress::Ipv6(a) = ip {
+        if let IpAddress::Ipv6(_) = ip {
             let dev = self.timeouts.opts.dev();
             let mut st = self.st.lock();
+            let f = self.flow(&st, ip, dev);
             match st.bound.or(st.local) {
-                Some(_) => _ = self.ns.way6(a, dev)?,
+                Some(_) => _ = self.ns.way6(&f)?,
                 // Kept until a disconnect.
-                None => st.local = Some(self.ns.source6(a, dev)?),
+                None => st.local = Some(self.ns.source6(&f)?),
             }
         }
         self.lo.take(&self.ns, ip)?;
@@ -403,10 +420,9 @@ impl SocketOps for IcmpSocket {
             if oif == 0 && super::scope::needs_scope(a) {
                 return Err(EINVAL);
             }
-            self.ns.way6(a, oif)?;
-        } else {
-            self.ns.routable(dest)?;
         }
+        let flow = self.flow(&self.st.lock(), dest, oif);
+        self.ns.routable(dest, &flow)?;
         let h = self.handle(&mut self.st.lock())?;
         let (ident, bound) = {
             let st = self.st.lock();
@@ -415,10 +431,8 @@ impl SocketOps for IcmpSocket {
         // The bound address, else the route's preferred source.
         let src = match (bound, dest) {
             (Some(a), _) => a,
-            (None, IpAddress::Ipv6(a)) => self.ns.source6(a, oif)?,
-            _ => super::netlink::lookup_route(&self.ns, dest, 0)?
-                .src
-                .ok_or(ENETUNREACH)?,
+            (None, IpAddress::Ipv6(_)) => self.ns.source6(&flow)?,
+            _ => self.ns.route_of(&flow)?.src.ok_or(ENETUNREACH)?.into(),
         };
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
@@ -426,6 +440,7 @@ impl SocketOps for IcmpSocket {
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
+                u.set_flow(flow.meta());
                 match u.send_slice(&pkt) {
                     Ok(()) => {
                         if !self.v6 {
@@ -528,12 +543,19 @@ impl SocketOps for IcmpSocket {
 }
 
 impl Node for IcmpSocket {
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> KResult<()> {
+        self.timeouts.opts.set_owner(uid, gid);
+        Ok(())
+    }
     fn stat(&self) -> Stat {
+        let (uid, gid) = self.timeouts.opts.owner();
         Stat {
             dev: 8,
             ino: self.ino,
             mode: S_IFSOCK | 0o777,
             nlink: 1,
+            uid,
+            gid,
             ..Default::default()
         }
     }

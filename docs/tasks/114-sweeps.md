@@ -92,8 +92,12 @@ type x command):
   `rtlookup` matches Linux.
 - [x] Policy rules (`net/rules.rs`): adding, removing, listing and telling of
   them, and route lookups over netlink by them. Test `iprule` matches Linux.
-- [ ] Traffic doesn't follow policy rules: the stack picks routes by
-  destination, in the local, main and default tables.
+- [x] What is sent follows policy rules: once they change the stack has a copy
+  of them and the routes (`rules::Policy`). fchown on a socket changes the
+  user it sends as. Test `ruletx` matches Linux (LYNUX_REF_NIC=1).
+- [ ] Policy rules: TOS routes without any rule changed; a lookup may scan
+  every table for each rule with interrupts off; a dump of all families may
+  give ENOBUFS when several are nearly full; the IPv6 flow label isn't sent.
 - [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
   gateways, types that refuse, preferred sources, notifications. Test
   `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
@@ -116,8 +120,8 @@ type x command):
   table is dropped. A custom broadcast address isn't one to smoltcp.
   At most 2048 routes. Routes with a TOS are used only by netlink lookups;
   a THROW in main with routes in table 253 isn't followed as Linux does.
-- [ ] ARP: one request a second for all neighbours together (smoltcp), and a
-  datagram whose neighbour doesn't answer holds up the socket's later ones.
+- [ ] ARP: a datagram whose neighbour doesn't answer holds up the socket's
+  later ones.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.

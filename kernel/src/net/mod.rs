@@ -22,7 +22,7 @@ pub mod procnet;
 pub mod ra;
 pub mod reuse;
 pub mod rtnotify;
-mod rules;
+pub mod rules;
 pub mod scope;
 
 /// Live sockets of every kind (Linux's sock_inode_cache objects).
@@ -741,11 +741,11 @@ impl NetNs {
             })
     }
 
-    /// Whether there is a route to `ip`, else why not.
-    pub fn routable(&self, ip: IpAddress) -> crate::errno::KResult<()> {
+    /// Whether there is a route to `ip` for `f`, which goes there, else why not.
+    pub fn routable(&self, ip: IpAddress, f: &rules::Flow) -> crate::errno::KResult<()> {
         match ip {
-            IpAddress::Ipv4(a) => self.route(a, 0).map(|_| ()),
-            IpAddress::Ipv6(a) => self.way6(a, 0).map(|_| ()),
+            IpAddress::Ipv4(_) => self.route_of(f).map(|_| ()),
+            IpAddress::Ipv6(_) => self.way6(f).map(|_| ()),
         }
     }
 

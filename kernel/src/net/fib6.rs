@@ -9,7 +9,7 @@ use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
 use super::netlink::{Hop, Route};
 use super::nlcheck::{Fail, Metrics, says};
 use super::rtnotify::Cause;
-use super::rules::{FIND_SADDR, Flow, Rule, within};
+use super::rules::{FIND_SADDR, Flow, Rule, Rules, within};
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
@@ -216,7 +216,7 @@ pub struct Match {
 }
 
 /// The routes, sorted by place and metric.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Fib6 {
     list: Vec<Entry>,
     /// The kernel's own routes, as last put in.
@@ -225,6 +225,21 @@ pub struct Fib6 {
     tables: Vec<u32>,
     /// How many routes were removed (fib_discarded_routes).
     gone: usize,
+}
+
+impl Entry {
+    pub(super) fn for_stack(&self) -> smoltcp::iface::Route {
+        smoltcp::iface::Route {
+            cidr: IpCidr::Ipv6(self.dst),
+            via_router: self.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
+            direct: self.gw.is_none(),
+            discard: self.refuse || matches!(self.ty, LOCAL | ANYCAST),
+            weight: self.weight as u32 + 1,
+            source: self.src.map(IpAddress::Ipv6),
+            preferred_until: None,
+            expires_at: None,
+        }
+    }
 }
 
 impl Fib6 {
@@ -514,16 +529,7 @@ impl Fib6 {
                 }
                 let e = self.preferred(e, |o| !o.expired());
                 let live = self.ways(e).into_iter().filter(|e| !e.expired());
-                out.extend(live.map(|e| smoltcp::iface::Route {
-                    cidr: IpCidr::Ipv6(e.dst),
-                    via_router: e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
-                    direct: e.gw.is_none(),
-                    discard: e.refuse || matches!(e.ty, LOCAL | ANYCAST),
-                    weight: e.weight as u32 + 1,
-                    source: e.src.map(IpAddress::Ipv6),
-                    preferred_until: None,
-                    expires_at: None,
-                }));
+                out.extend(live.map(Entry::for_stack));
             }
         }
         out
@@ -760,6 +766,23 @@ fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> Result<(), Fail> {
     }
 }
 
+/// The route of `f` by `rules`.
+pub(super) fn follow(links: &[Link], rules: &Rules, fib: &Fib6, f: &Flow) -> KResult<Entry> {
+    let dst = f.to6();
+    let look = |r: &Rule| {
+        let e = fib.within(r.table, dst, f.oif)?;
+        // The source it would get is what counts (fib6_rule_saddr).
+        let from = |e: &&Entry| {
+            let any = r.flags & FIND_SADDR == 0 || r.src.1 == 0 || f.src != 0;
+            let own = || select(links, e.oif, dst);
+            any || own().is_some_and(|s| within(r.src, s.to_bits(), 128))
+        };
+        let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
+        Ok(e.filter(from).cloned())
+    };
+    rules.walk(links, f, look)?.ok_or(ENETUNREACH)
+}
+
 /// Route `e` as one to `dst` takes it.
 fn sent(links: &[Link], dst: Ipv6Addr, mut e: Entry) -> Entry {
     e.src = e.src.or_else(|| select(links, e.oif, dst));
@@ -781,21 +804,9 @@ impl NetNs {
     /// The route of a table that `f` follows by the policy rules.
     pub(super) fn find6(&self, f: &Flow) -> KResult<Entry> {
         let links = self.links.lock();
-        let (dst, rules) = (f.to6(), self.rules.lock());
+        let rules = self.rules.lock();
         let rules = rules.iter().find(|r| r.fam() == 10).unwrap();
-        let fib = self.fib6.lock();
-        let look = |r: &Rule| {
-            let e = fib.within(r.table, dst, f.oif)?;
-            // The source it would get is what counts (fib6_rule_saddr).
-            let from = |e: &&Entry| {
-                let any = r.flags & FIND_SADDR == 0 || r.src.1 == 0 || f.src != 0;
-                let own = || select(&links, e.oif, dst);
-                any || own().is_some_and(|s| within(r.src, s.to_bits(), 128))
-            };
-            let e = e.filter(|e| !r.suppresses(e.dst.prefix_len()));
-            Ok(e.filter(from).cloned())
-        };
-        rules.walk(&links, f, look)?.ok_or(ENETUNREACH)
+        follow(&links, rules, &self.fib6.lock(), f)
     }
 
     /// `route6` by the policy rules.
@@ -806,8 +817,8 @@ impl NetNs {
 
     /// `route6` for a packet without a source address, which Linux looks for
     /// first (ip6_dst_lookup_tail): EADDRNOTAVAIL if there is none at all.
-    pub fn way6(&self, dst: Ipv6Addr, oif: u32) -> KResult<Entry> {
-        self.route6(dst, oif).map_err(|e| {
+    pub fn way6(&self, f: &Flow) -> KResult<Entry> {
+        self.route6_by(f).map_err(|e| {
             let links = self.links.lock();
             match links.iter().any(|l| v6s(l).any(|(_, a)| a.usable())) {
                 true => e,
