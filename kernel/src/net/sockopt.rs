@@ -17,7 +17,7 @@ const TYPE: i32 = 3;
 const SNDBUF: i32 = 7;
 const RCVBUF: i32 = 8;
 const KEEPALIVE: i32 = 9;
-const PRIORITY: i32 = 12;
+pub const PRIORITY: i32 = 12;
 const LINGER: i32 = 13;
 const BSDCOMPAT: i32 = 14;
 const REUSEPORT: i32 = 15;
@@ -32,7 +32,7 @@ const ACCEPTCONN: i32 = 30;
 const SNDBUFFORCE: i32 = 32;
 const RCVBUFFORCE: i32 = 33;
 const PASSSEC: i32 = 34;
-const MARK: i32 = 36;
+pub const MARK: i32 = 36;
 const TIMESTAMPING_OLD: i32 = 37;
 const PROTOCOL: i32 = 38;
 const DOMAIN: i32 = 39;
@@ -55,9 +55,11 @@ const NETNS_COOKIE: i32 = 71;
 const BUF_LOCK: i32 = 72;
 const RESERVE_MEM: i32 = 73;
 const TXREHASH: i32 = 74;
+pub const RCVMARK: i32 = 75;
 pub const PASSPIDFD: i32 = 76;
 pub const PEERPIDFD: i32 = 77;
 const DEVMEM_DONTNEED: i32 = 80;
+pub const RCVPRIORITY: i32 = 82;
 const PASSRIGHTS: i32 = 83;
 pub const INQ: i32 = 84;
 
@@ -82,6 +84,12 @@ impl Vals {
         self.0.remove(&PRIORITY);
         self
     }
+}
+
+/// Linux rt_tos2priority: besteffort, bulk, interactive, or both bulk and
+/// interactive.
+pub fn tos_to_prio(tos: u8) -> u32 {
+    [0, 2, 6, 4][(tos >> 3 & 3) as usize]
 }
 
 #[derive(Default)]
@@ -122,6 +130,38 @@ impl Opts {
         if let Some(v) = self.vals.lock().0.get_mut(&PEEK_OFF).filter(|v| **v >= 0) {
             *v = f(*v);
         }
+    }
+    /// SO_MARK and SO_PRIORITY.
+    pub fn sent(&self) -> super::rxmeta::Sent {
+        let v = |n| self.get(n).unwrap_or(0) as u32;
+        super::rxmeta::Sent {
+            mark: v(MARK),
+            prio: v(PRIORITY),
+        }
+    }
+    /// IP_TOS became `tos`.
+    pub fn tos_priority(&self, tos: u8) {
+        self.put(PRIORITY, tos_to_prio(tos) as i64);
+    }
+    /// SO_TIMESTAMPING's control message for data that arrived at `ns`, if
+    /// it asks for software receive times and to report them. The times:
+    /// software, none, hardware (none).
+    pub fn timestamping(&self, ns: u64, new: bool) -> Option<(i32, i32, Vec<u8>)> {
+        const RX_SOFTWARE: i64 = 1 << 3;
+        const SOFTWARE: i64 = 1 << 4;
+        let f = self.get(TIMESTAMPING_OLD).unwrap_or(0);
+        if f & RX_SOFTWARE == 0 || f & SOFTWARE == 0 {
+            return None;
+        }
+        let mut v = (ns / 1_000_000_000).to_le_bytes().to_vec();
+        v.extend_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+        v.resize(48, 0);
+        let ty = if new {
+            TIMESTAMPING_NEW
+        } else {
+            TIMESTAMPING_OLD
+        };
+        Some((1, ty, v))
     }
     fn get(&self, name: i32) -> Option<i64> {
         self.vals.lock().0.get(&name).copied()
@@ -293,8 +333,8 @@ pub fn set(s: &dyn SocketOps, name: i32, v: &[u8]) -> Option<KResult<()>> {
         // SO_DONTROUTE, SO_BROADCAST, SO_OOBINLINE, SO_NO_CHECK,
         // SO_PASSSEC, SO_RXQ_OVFL, SO_WIFI_STATUS, SO_NOFCS,
         // SO_SELECT_ERR_QUEUE, SO_RCVMARK, SO_RCVPRIORITY.
-        DEBUG | 5 | 6 | 10 | 11 | PASSSEC | 40 | 41 | 43 | 45 | 75 | PASSPIDFD | 82
-        | PASSRIGHTS => keep(on),
+        DEBUG | 5 | 6 | 10 | 11 | PASSSEC | 40 | 41 | 43 | 45 | RCVMARK | PASSPIDFD
+        | RCVPRIORITY | PASSRIGHTS => keep(on),
         REUSEPORT if x != 0 && !k.inet() => Err(EOPNOTSUPP),
         REUSEADDR | KEEPALIVE | REUSEPORT | PASSCRED => pass(on),
         SNDBUF | RCVBUF | SNDBUFFORCE | RCVBUFFORCE => {

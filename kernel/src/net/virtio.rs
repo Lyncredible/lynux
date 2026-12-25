@@ -1,4 +1,5 @@
 //! Legacy (0.9.5) virtio-net driver over the PCI I/O BAR, polled.
+use super::rxmeta::Sent;
 use crate::arch::io::*;
 use crate::mm::frame;
 use crate::phys_to_virt;
@@ -161,11 +162,14 @@ pub struct TxQueue {
     pub ns_id: u64,
     /// The TOS values and TTL for the frame being sent (`rxmeta::send_meta`).
     tos: Option<(u8, u8, Option<u8>, bool)>,
-    /// Looped frames pushed and taken so far, and the push numbers of
-    /// those sent through lo for an address lo doesn't own.
+    /// The mark and priority of the frame being sent.
+    sent: Sent,
+    /// Looped frames pushed and taken so far, and by push number what the
+    /// receiver is to know of them: sent through lo for an address lo
+    /// doesn't own, their mark and priority.
     pushed: u64,
     popped: u64,
-    via_lo: VecDeque<u64>,
+    notes: VecDeque<(u64, bool, Sent)>,
 }
 
 /// An IPv4 frame?
@@ -239,26 +243,23 @@ impl TxQueue {
 
 impl TxQueue {
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
-    fn push_looped(&mut self, f: Vec<u8>, via_lo: bool) {
-        if via_lo {
-            self.via_lo.push_back(self.pushed);
+    fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
+        if via_lo || sent.mark != 0 || sent.prio != 0 {
+            self.notes.push_back((self.pushed, via_lo, sent));
         }
         self.pushed += 1;
         self.looped.push_back(f);
     }
 
-    fn pop_looped(&mut self) -> Option<(Vec<u8>, bool)> {
+    fn pop_looped(&mut self) -> Option<(Vec<u8>, bool, Sent)> {
         let f = self.looped.pop_front()?;
         let n = self.popped;
         self.popped += 1;
-        while self.via_lo.front().is_some_and(|&k| k < n) {
-            self.via_lo.pop_front();
+        while self.notes.front().is_some_and(|k| k.0 < n) {
+            self.notes.pop_front();
         }
-        let lo = self.via_lo.front() == Some(&n);
-        if lo {
-            self.via_lo.pop_front();
-        }
-        Some((f, lo))
+        let (_, lo, sent) = (self.notes.pop_front_if(|k| k.0 == n)).unwrap_or_default();
+        Some((f, lo, sent))
     }
 
     fn reclaim(&mut self) {
@@ -313,7 +314,7 @@ impl VirtioNet {
             f.extend_from_slice(&ip);
             f.extend_from_slice(&m);
             f.extend_from_slice(&ip);
-            self.tx.push_looped(f, false);
+            self.tx.push_looped(f, false, Sent::default());
         }
         // IPv6: a neighbor advertisement (solicited, override) from each.
         for ip in self.tx.local6.clone() {
@@ -328,7 +329,7 @@ impl VirtioNet {
             f.extend_from_slice(&[2, 1]);
             f.extend_from_slice(&m);
             icmp6_checksum(&mut f, 32);
-            self.tx.push_looped(f, false);
+            self.tx.push_looped(f, false, Sent::default());
         }
     }
 
@@ -341,10 +342,12 @@ impl VirtioNet {
         udp: smoltcp::wire::UdpRepr,
         data: &[u8],
         tclass: u8,
+        sent: Sent,
     ) {
         use smoltcp::wire::{Ipv6Packet, UdpPacket};
         let mac = self.mac;
         let len = ETH + ip.buffer_len() + ip.payload_len;
+        self.tx.sent = sent;
         phy::TxToken::consume(TxToken(&mut self.tx), len, |f| {
             f[..6].copy_from_slice(&mac);
             f[6..12].copy_from_slice(&mac);
@@ -374,7 +377,7 @@ impl VirtioNet {
             &[0x08, 0x00]
         });
         f.extend_from_slice(p);
-        self.tx.push_looped(f, false);
+        self.tx.push_looped(f, false, Sent::default());
     }
 
     pub fn looped_pending(&self) -> bool {
@@ -401,7 +404,8 @@ impl VirtioNet {
                 tos: None,
                 pushed: 0,
                 popped: 0,
-                via_lo: VecDeque::new(),
+                notes: VecDeque::new(),
+                sent: Sent::default(),
             },
         }
     }
@@ -460,7 +464,8 @@ impl VirtioNet {
                     tos: None,
                     pushed: 0,
                     popped: 0,
-                    via_lo: VecDeque::new(),
+                    notes: VecDeque::new(),
+                    sent: Sent::default(),
                 },
             })
         }
@@ -485,6 +490,10 @@ impl phy::RxToken for RxToken {
 impl phy::TxToken for TxToken<'_> {
     fn set_meta(&mut self, meta: phy::PacketMeta) {
         self.0.tos = super::rxmeta::meta_fields(meta.id);
+        self.0.sent = Sent {
+            mark: meta.mark,
+            prio: meta.priority,
+        };
     }
 
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
@@ -493,6 +502,7 @@ impl phy::TxToken for TxToken<'_> {
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
         let fields = t.tos.take();
+        let sent = core::mem::take(&mut t.sent);
         let via_lo = fields.is_some_and(|f| f.3);
         if let Some((tos4, tos6, ttl, _)) = fields {
             let tos = if is_ip4(&frame) { tos4 } else { tos6 };
@@ -512,13 +522,13 @@ impl phy::TxToken for TxToken<'_> {
             for frame in frames {
                 count_loop(&t.stats, &frame);
                 super::packet::tap(t.ns_id, &frame, true, true, t.mac);
-                t.push_looped(frame, via_lo);
+                t.push_looped(frame, via_lo, sent);
             }
             return r;
         }
         // Our own neighbor solicitation for ::1 (Linux sends none on lo).
         if ndp_loop(&mut frame) {
-            t.push_looped(frame, false);
+            t.push_looped(frame, false, sent);
             return r;
         }
         clamp_mss(&mut frame);
@@ -896,7 +906,7 @@ impl VirtioNet {
         }
         // lo takes any destination: address it to the stack.
         frame[..6].copy_from_slice(&t.mac);
-        t.push_looped(frame, false);
+        t.push_looped(frame, false, Sent::default());
     }
 }
 
@@ -908,7 +918,9 @@ impl phy::Device for VirtioNet {
         loop {
             let looped = !self.tx.looped.is_empty();
             let mut via_lo = false;
-            let f = if let Some((f, lo)) = self.tx.pop_looped() {
+            let mut sent = Sent::default();
+            let f = if let Some((f, lo, by)) = self.tx.pop_looped() {
+                sent = by;
                 via_lo = lo;
                 if is_ip4(&f) {
                     super::bump(&self.tx.stats.ip_in);
@@ -934,10 +946,10 @@ impl phy::Device for VirtioNet {
             if let Some(f) = self.tx.reasm.offer(f) {
                 // Multicast UDP goes to every member socket, not to smoltcp
                 // (each copy carrying its header fields).
-                if super::mcast::intercept(self.tx.ns_id, &f, if looped { 1 } else { 2 }) {
+                if super::mcast::intercept(self.tx.ns_id, &f, if looped { 1 } else { 2 }, sent) {
                     continue;
                 }
-                let id = super::rxmeta::record(&f, via_lo);
+                let id = super::rxmeta::record(&f, via_lo, sent);
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
