@@ -207,6 +207,11 @@ int main(void) {
             printf("icmp6 %d: none %s\n", i, strerrorname_np(errno));
             break;
         }
+        // Not what the network says, such as a router.
+        if (b[0] >= 133 && b[0] <= 136) {
+            i--;
+            continue;
+        }
         char t[64];
         inet_ntop(AF_INET6, &a6.sin6_addr, t, sizeof t);
         printf("icmp6 %d: len %d namelen %u from %s port %d type %d code %d\n", i, n, a6l, t, ntohs(a6.sin6_port), b[0], b[1]);

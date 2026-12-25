@@ -2,6 +2,7 @@
 //! address and route dumps and lookups; links up/down and MTU, addresses
 //! added and removed, the default route set (rtnetlink(7)).
 use super::addr::{self, Addr};
+use super::nlcheck::{self, Fail, Filter, says};
 use super::rtnotify::Cause;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{int_opt, wait};
@@ -25,6 +26,14 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
+const NLM_F_ECHO: u16 = 8;
+/// In answers: a dump of only what was asked for; an ack without the
+/// request's body, and one with attributes.
+const NLM_F_DUMP_FILTERED: u16 = 0x20;
+const NLM_F_CAPPED: u16 = 0x100;
+const NLM_F_ACK_TLVS: u16 = 0x200;
+/// Of a RTM_DEL*: all that match.
+const NLM_F_BULK: u16 = 0x200;
 const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_EXCL: u16 = 0x200;
 
@@ -69,10 +78,13 @@ const NLM_F_CREATE: u16 = 0x400;
 const NLM_F_APPEND: u16 = 0x800;
 
 const RTA_DST: u16 = 1;
-const RTA_OIF: u16 = 4;
+const RTA_SRC: u16 = 2;
+const RTA_UID: u16 = 25;
+const RTA_IP_PROTO: u16 = 27;
+pub(super) const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
-const RTA_TABLE: u16 = 15;
+pub(super) const RTA_TABLE: u16 = 15;
 const RT_TABLE_MAIN: u32 = 254;
 const RT_TABLE_LOCAL: u32 = 255;
 const RTA_PRIORITY: u16 = 6;
@@ -83,6 +95,7 @@ const RTA_METRICS: u16 = 8;
 const RTA_PREF: u16 = 20;
 const RTNH_F_ONLINK: u32 = 4;
 const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+const RTM_F_FIB_MATCH: u32 = 0x2000;
 const RTPROT_KERNEL: u8 = 2;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
@@ -90,7 +103,7 @@ const RT_SCOPE_HOST: u8 = 254;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
 const RTN_BROADCAST: u8 = 3;
-const RTM_F_CLONED: u32 = 0x200;
+pub(super) const RTM_F_CLONED: u32 = 0x200;
 
 const IFF_LOWER_UP: u32 = 0x10000;
 const ARPHRD_ETHER: u16 = 1;
@@ -115,6 +128,9 @@ const NETLINK_PKTINFO: i32 = 3;
 const NETLINK_NO_ENOBUFS: i32 = 5;
 const NETLINK_LISTEN_ALL_NSID: i32 = 8;
 const NETLINK_LIST_MEMBERSHIPS: i32 = 9;
+const NETLINK_CAP_ACK: i32 = 10;
+const NETLINK_EXT_ACK: i32 = 11;
+const NETLINK_GET_STRICT_CHK: i32 = 12;
 /// The options that are on or off: PKTINFO, BROADCAST_ERROR, NO_ENOBUFS,
 /// LISTEN_ALL_NSID, CAP_ACK, EXT_ACK and GET_STRICT_CHK.
 const NETLINK_FLAGS: [i32; 7] = [3, 4, 5, 8, 10, 11, 12];
@@ -125,16 +141,20 @@ const RTNLGRP_ADMIN: u64 = 1 << 29 | 1 << 30;
 
 /// Give `d` to each bound socket of namespace `net_id` in `group`
 /// (netlink_broadcast). One without room for it is told so instead. As on
-/// Linux, one without a port id gets nothing.
-pub(super) fn publish(net_id: u64, group: u32, d: &[u8]) {
+/// Linux, one without a port id gets nothing. The rtnetlink socket with port
+/// id `echo` gets it whatever its groups (nlmsg_notify).
+pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
     let socks: Vec<_> = (SOCKS.lock().iter())
         .filter_map(|w| w.upgrade())
         .filter(|s| s.ns.id == net_id)
         .collect();
     for s in socks {
-        let heard = {
+        let (heard, group) = {
             let i = s.inner.lock();
-            i.pid != 0 && i.groups & 1 << (group - 1) != 0
+            match s.proto == NETLINK_ROUTE && echo == Some(i.pid) {
+                true => (true, 0),
+                false => (i.pid != 0 && i.groups & 1 << (group - 1) != 0, group),
+            }
         };
         if !heard {
             continue;
@@ -430,7 +450,10 @@ impl NetlinkSocket {
 
     /// Handle every message of a request datagram, queueing the replies.
     fn request(&self, buf: &[u8]) -> KResult<()> {
-        let pid = self.inner.lock().pid;
+        let (pid, opts) = {
+            let i = self.inner.lock();
+            (i.pid, i.opts)
+        };
         let mut off = 0;
         let mut out = Vec::new();
         while off + 16 <= buf.len() {
@@ -448,20 +471,22 @@ impl NetlinkSocket {
             if h.flags & NLM_F_REQUEST == 0 || h.ty < 16 {
                 // Not a request, or a control message: only acked.
                 if h.flags & NLM_F_ACK != 0 {
-                    out.push((error(&h, &m[..16], 0), false));
+                    out.push((error(&h, m, None, opts), false));
                 }
             } else {
                 let mut r = Vec::new();
-                let res = route(&self.ns, &h, &m[16..], &mut r);
-                let ack = h.flags & NLM_F_ACK != 0;
-                let dump = matches!(res, Ok(true));
-                if dump {
-                    r.push(msg(NLMSG_DONE, NLM_F_MULTI, &h, &0i32.to_le_bytes()));
+                let strict = opts & 1 << NETLINK_GET_STRICT_CHK != 0;
+                let res = route(&self.ns, &h, &m[16..], strict, &mut r);
+                let dump = matches!(res, Ok(Done::Dump(..)));
+                if let Ok(Done::Dump(flags, f)) = &res {
+                    r.push(done(&h, *flags, f.as_ref(), opts));
                 }
                 out.extend(r.into_iter().map(|m| (m, dump)));
                 match res {
-                    Err(e) => out.push((error(&h, m, -e.0), false)),
-                    Ok(_) if ack => out.push((error(&h, &m[..16], 0), false)),
+                    Err(f) => out.push((error(&h, m, Some(&f), opts), false)),
+                    Ok(Done::Ack) if h.flags & NLM_F_ACK != 0 => {
+                        out.push((error(&h, m, None, opts), false));
+                    }
                     _ => {}
                 }
             }
@@ -499,14 +524,42 @@ pub(super) fn msg(ty: u16, flags: u16, h: &Hdr, body: &[u8]) -> Vec<u8> {
     v
 }
 
-/// NLMSG_ERROR: `err` (0 is an ack) and the request (its header for an ack).
-fn error(h: &Hdr, req: &[u8], err: i32) -> Vec<u8> {
-    let mut b = err.to_le_bytes().to_vec();
-    b.extend_from_slice(req);
-    msg(NLMSG_ERROR, 0, h, &b)
+/// NLMSG_ERROR for request `req`, which failed for `f` or (None) is acked:
+/// the error and the request, or only its header if that is enough
+/// (netlink_ack).
+fn error(h: &Hdr, req: &[u8], f: Option<&Fail>, opts: u32) -> Vec<u8> {
+    let mut b = f.map_or(0, |f| -f.err.0).to_le_bytes().to_vec();
+    let mut flags = 0;
+    if f.is_none() || opts & 1 << NETLINK_CAP_ACK != 0 {
+        flags |= NLM_F_CAPPED;
+        b.extend_from_slice(&req[..16]);
+    } else {
+        b.extend_from_slice(req);
+        b.resize(b.len().next_multiple_of(4), 0);
+    }
+    flags |= tell(&mut b, f, opts);
+    msg(NLMSG_ERROR, flags, h, &b)
 }
 
-fn attr(v: &mut Vec<u8>, ty: u16, data: &[u8]) {
+/// NLMSG_DONE, for a dump that `f` ended if any did.
+fn done(h: &Hdr, flags: u16, f: Option<&Fail>, opts: u32) -> Vec<u8> {
+    let mut b = f.map_or(0, |f| -f.err.0).to_le_bytes().to_vec();
+    let flags = NLM_F_MULTI | flags | tell(&mut b, f, opts);
+    msg(NLMSG_DONE, flags, h, &b)
+}
+
+/// Add what `f` has to tell, if NETLINK_EXT_ACK asked for it. Gives the flags
+/// for that.
+fn tell(b: &mut Vec<u8>, f: Option<&Fail>, opts: u32) -> u16 {
+    let a = match f {
+        Some(f) if opts & 1 << NETLINK_EXT_ACK != 0 => f.attrs(),
+        _ => return 0,
+    };
+    b.extend_from_slice(&a);
+    if a.is_empty() { 0 } else { NLM_F_ACK_TLVS }
+}
+
+pub(super) fn attr(v: &mut Vec<u8>, ty: u16, data: &[u8]) {
     v.extend_from_slice(&((4 + data.len()) as u16).to_le_bytes());
     v.extend_from_slice(&ty.to_le_bytes());
     v.extend_from_slice(data);
@@ -514,7 +567,7 @@ fn attr(v: &mut Vec<u8>, ty: u16, data: &[u8]) {
 }
 
 /// The attributes after a fixed header of `hdr` bytes: (type, payload).
-fn attrs(body: &[u8], hdr: usize) -> Vec<(u16, &[u8])> {
+pub(super) fn attrs(body: &[u8], hdr: usize) -> Vec<(u16, &[u8])> {
     let mut r = Vec::new();
     let mut off = hdr.next_multiple_of(4);
     while off + 4 <= body.len() {
@@ -533,9 +586,14 @@ fn find<'a>(a: &[(u16, &'a [u8])], ty: u16) -> Option<&'a [u8]> {
     a.iter().find(|x| x.0 == ty).map(|x| x.1)
 }
 
-fn u32_at(b: &[u8], off: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], off: usize) -> u32 {
     b.get(off..off + 4)
         .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// The first `n` bytes of an attribute, which may be longer.
+fn cut(v: &[u8], n: usize) -> KResult<&[u8]> {
+    v.get(..n).ok_or(EINVAL)
 }
 
 fn ip_of(family: u8, b: &[u8]) -> KResult<IpAddress> {
@@ -570,44 +628,98 @@ fn admin(ns: &NetNs) -> KResult<()> {
     }
 }
 
-/// Process one request; replies go to `out`. Ok(true): a dump (needs DONE).
-fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool> {
-    let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
-    let multi = if dump { NLM_F_MULTI } else { 0 };
+/// How a request ended that didn't fail.
+enum Done {
+    Ack,
+    /// A dump: flags for its end, and what cut it short.
+    Dump(u16, Option<Fail>),
+}
+
+const RTM_MAX: u16 = 123;
+
+/// Process one request; replies go to `out` (rtnetlink_rcv_msg). `strict`:
+/// check dumps and lookups fully.
+fn route(
+    ns: &NetNs,
+    h: &Hdr,
+    b: &[u8],
+    strict: bool,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<Done, Fail> {
+    let get = h.ty & 3 == 2;
     let by = Cause {
         seq: h.seq,
         pid: h.pid,
+        echo: h.flags & NLM_F_ECHO != 0,
     };
-    // Everything but the GET kinds changes state (as rtnetlink_rcv_msg).
-    if h.ty & 3 != 2 {
+    if h.ty > RTM_MAX {
+        return Err(EOPNOTSUPP.into());
+    }
+    let Some(&fam) = b.first() else {
+        return Ok(Done::Ack);
+    };
+    // Everything but the GET kinds changes state.
+    if !get {
         admin(ns)?;
     }
     let links = ns.links.lock().clone();
+    if get && h.flags & NLM_F_DUMP != 0 {
+        return Ok(match dump(ns, h, b, strict, &links, out) {
+            Ok(flags) => Done::Dump(flags, None),
+            // One that isn't of what was asked for hasn't begun.
+            Err((EOPNOTSUPP, _, f)) => return Err(f),
+            Err((_, flags, f)) => Done::Dump(flags, Some(f)),
+        });
+    }
+    let link = matches!(h.ty, RTM_NEWLINK | RTM_DELLINK | RTM_GETLINK | RTM_SETLINK);
+    if !link && !matches!(fam, 2 | 10) || h.ty > RTM_GETROUTE {
+        return Err(EOPNOTSUPP.into());
+    }
+    if h.ty & 3 == 1 && h.flags & NLM_F_BULK != 0 {
+        return Err(says(EOPNOTSUPP, "Bulk delete is not supported"));
+    }
+    let v6 = fam == 10;
+    let (hdr, short) = match h.ty {
+        RTM_GETLINK => (16, "Invalid header for get link"),
+        _ if link => (16, "Invalid header length"),
+        RTM_NEWADDR | RTM_DELADDR | RTM_GETADDR => (8, "Invalid header length"),
+        RTM_GETROUTE if v6 => (12, "ipv6: Invalid header for get route request"),
+        RTM_GETROUTE => (12, "ipv4: Invalid header for route get request"),
+        _ if v6 => (12, "Invalid header length"),
+        _ => (12, ""),
+    };
+    if b.len() < hdr {
+        return Err(says(EINVAL, short));
+    }
+    match h.ty {
+        RTM_GETLINK if strict => nlcheck::link_get(b)?,
+        RTM_GETROUTE if strict => nlcheck::route_get(v6, b)?,
+        _ => nlcheck::attributes(h.ty, v6, b, hdr)?,
+    }
     match h.ty {
         RTM_GETLINK => {
-            if dump {
-                for l in &links {
-                    out.push(msg(RTM_NEWLINK, multi, h, &link_body(ns, l, 0)));
-                }
-            } else {
-                let l = lookup(&links, b)?;
-                out.push(msg(RTM_NEWLINK, 0, h, &link_body(ns, l, 0)));
-            }
-            Ok(dump)
+            let l = lookup(&links, b)?;
+            out.push(msg(RTM_NEWLINK, 0, h, &link_body(ns, l, 0)));
         }
         RTM_NEWLINK | RTM_SETLINK => {
             let l = match lookup(&links, b) {
-                Err(ENODEV) if h.ty == RTM_NEWLINK && h.flags & 0x400 != 0 => {
-                    return Err(EOPNOTSUPP); // NLM_F_CREATE: no new devices
+                Err(_) if h.ty == RTM_NEWLINK && h.flags & NLM_F_CREATE != 0 => {
+                    return Err(says(EOPNOTSUPP, "Unknown device type")); // No new ones.
                 }
+                Err(_) if h.ty == RTM_NEWLINK => return Err(ENODEV.into()),
                 r => r?,
             };
             let a = attrs(b, 16);
             if find(&a, IFLA_IFNAME).is_some_and(|n| name(n) != l.name.as_bytes()) {
-                return Err(EOPNOTSUPP); // renaming
+                return Err(EOPNOTSUPP.into()); // renaming
             }
             if let Some(m) = find(&a, IFLA_MTU) {
-                ns.set_mtu(l.index, u32_at(m, 0) as i32 as i64)?;
+                let m = u32_at(m, 0) as i32 as i64;
+                ns.set_mtu(l.index, m).map_err(|e| match e {
+                    EINVAL if m < 68 => says(e, "mtu less than device minimum"),
+                    EINVAL => says(e, "mtu greater than device maximum"),
+                    e => e.into(),
+                })?;
             }
             let (flags, change) = (u32_at(b, 8), u32_at(b, 12));
             if flags != 0 || change != 0 {
@@ -619,44 +731,54 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                     }
                 }
             }
-            Ok(false)
         }
         RTM_DELLINK => {
             lookup(&links, b)?;
-            Err(EOPNOTSUPP)
+            return Err(EOPNOTSUPP.into());
         }
-        RTM_GETADDR => {
-            let fam = b.first().copied().unwrap_or(0);
-            // One family after the other (rtnl_dump_all).
-            for f in [2, 10].into_iter().filter(|&f| fam == 0 || fam == f) {
-                for l in &links {
-                    for c in l.addrs.iter().filter(|c| family(&c.address()) == f) {
-                        out.push(msg(RTM_NEWADDR, multi, h, &addr_body(l, c)));
-                    }
-                }
-            }
-            Ok(true)
-        }
-        RTM_NEWADDR | RTM_DELADDR => {
-            if b.len() < 8 {
-                return Err(EINVAL);
-            }
-            let (fam, plen, index) = (b[0], b[1], u32_at(b, 4));
+        RTM_GETADDR if v6 => {
+            // inet6_rtm_getaddr
             let a = attrs(b, 8);
-            let label = find(&a, IFA_LABEL).map(|n| String::from_utf8_lossy(name(n)));
-            if label.as_ref().is_some_and(|l| l.len() > 15) {
-                return Err(ERANGE);
-            }
-            let ip = |ty| find(&a, ty).map(|v| ip_of(fam, v)).transpose();
+            let ip = find(&a, IFA_LOCAL)
+                .or(find(&a, IFA_ADDRESS))
+                .ok_or(EINVAL)?;
+            let (ip, on) = (ip_of(10, cut(ip, 16)?)?, u32_at(b, 4));
+            // Any interface if there is none such.
+            let any = !links.iter().any(|l| l.index == on);
+            let (l, c) = (links.iter().filter(|l| any || l.index == on))
+                .flat_map(|l| l.addrs.iter().map(move |c| (l, c)))
+                .find(|(_, c)| c.address() == ip)
+                .ok_or(EADDRNOTAVAIL)?;
+            out.push(msg(RTM_NEWADDR, 0, h, &addr_body(l, c)));
+        }
+        RTM_GETADDR => return Err(EOPNOTSUPP.into()),
+        RTM_NEWADDR | RTM_DELADDR => {
+            let (plen, index) = (b[1], u32_at(b, 4));
+            let a = attrs(b, 8);
+            let label = find(&a, IFA_LABEL).filter(|_| !v6);
+            let label = label.map(|n| String::from_utf8_lossy(name(n)));
+            let width = if v6 { 16 } else { 4 };
+            let ip = |ty| find(&a, ty).map(|v| ip_of(fam, cut(v, width)?)).transpose();
+            let no_link = || match v6 {
+                false => says(ENODEV, "ipv4: Device not found"),
+                true => says(ENODEV, "ipv6: Unable to find the interface"),
+            };
+            let too_long = || match v6 {
+                false => says(EINVAL, "ipv4: Invalid prefix length"),
+                true => says(EINVAL, "ipv6: Invalid prefix length"),
+            };
             let int = |ty| find(&a, ty).filter(|v| v.len() >= 4).map(|v| u32_at(v, 0));
             let (local, address) = (ip(IFA_LOCAL)?, ip(IFA_ADDRESS)?);
             let known = links.iter().any(|l| l.index == index);
             if h.ty == RTM_DELADDR {
-                if fam != 2 && (local.or(address).is_none() || plen > 128) {
-                    return Err(EINVAL);
+                if v6 && local.or(address).is_none() {
+                    return Err(EINVAL.into());
+                }
+                if v6 && plen > 128 {
+                    return Err(too_long());
                 }
                 if !known {
-                    return Err(ENODEV);
+                    return Err(no_link());
                 }
                 // IPv4: whatever of these is given (inet_rtm_deladdr).
                 let gone = |c: &Addr| {
@@ -674,47 +796,62 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                         })
                 };
                 let mut ls = ns.links.lock();
-                let l = ls.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
-                let i = l.addrs.iter().position(gone).ok_or(EADDRNOTAVAIL)?;
+                let l = (ls.iter_mut().find(|l| l.index == index)).ok_or_else(no_link)?;
+                let i = l.addrs.iter().position(gone).ok_or_else(|| match v6 {
+                    false => says(EADDRNOTAVAIL, "ipv4: Address not found"),
+                    true => says(EADDRNOTAVAIL, "ipv6: address not found"),
+                })?;
                 ns.take_addr(l, i, by);
                 drop(ls);
                 ns.sync_addrs();
-                return Ok(false);
+                return Ok(Done::Ack);
             }
             // IPv4 needs IFA_LOCAL.
             let own = match fam {
                 2 => local,
                 _ => local.or(address),
             };
-            let own = own.ok_or(EINVAL)?;
-            if plen > if fam == 2 { 32 } else { 128 } {
-                return Err(EINVAL);
+            if plen > if fam == 2 { 32 } else { 128 } && (own.is_some() || !v6) {
+                return Err(too_long());
             }
-            if !known {
-                return Err(ENODEV);
-            }
+            let own = own.ok_or_else(|| match v6 {
+                false => says(EINVAL, "ipv4: Local address is not supplied"),
+                true => EINVAL.into(),
+            })?;
             let life = match find(&a, IFA_CACHEINFO).filter(|v| v.len() >= 16) {
                 Some(v) => addr::Life::new(u32_at(v, 4), u32_at(v, 0)),
                 None => addr::Life::new(addr::FOREVER, addr::FOREVER),
             };
             if life.valid == 0 || life.preferred > life.valid {
-                return Err(EINVAL);
+                return Err(match v6 {
+                    false => says(EINVAL, "ipv4: address lifetime invalid"),
+                    true => says(EINVAL, "ipv6: address lifetime invalid"),
+                });
+            }
+            if !known {
+                return Err(no_link());
             }
             // IPv6 refuses multicast and ::, as Linux. IPv4 takes any
             // address; only unicast ones go on the stack.
-            if let IpAddress::Ipv6(x) = own
-                && (x.is_multicast() || x.is_unspecified())
-            {
-                return Err(EADDRNOTAVAIL);
+            let invalid = || says(EADDRNOTAVAIL, "ipv6: Invalid address");
+            if let IpAddress::Ipv6(x) = own {
+                if x.is_multicast() {
+                    let m =
+                        "ipv6: Cannot assign multicast address without \"IFA_F_MCAUTOJOIN\" flag";
+                    return Err(says(EADDRNOTAVAIL, m));
+                }
+                if x.is_unspecified() {
+                    return Err(invalid());
+                }
             }
             {
                 let mut ls = ns.links.lock();
                 let total: usize = ls.iter().map(|l| l.addrs.len()).sum();
-                let l = ls.iter_mut().find(|l| l.index == index).ok_or(ENODEV)?;
+                let l = (ls.iter_mut().find(|l| l.index == index)).ok_or_else(no_link)?;
                 if own == IpAddress::Ipv6(core::net::Ipv6Addr::LOCALHOST)
                     && l.flags & super::IFF_LOOPBACK == 0
                 {
-                    return Err(EADDRNOTAVAIL);
+                    return Err(invalid());
                 }
                 let mut new = Addr::new(IpCidr::new(own, plen), label.as_deref().unwrap_or(l.name));
                 new.life = life;
@@ -744,61 +881,43 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                     .find(|c| c.address() == own && (fam != 2 || c.same_subnet(&new)));
                 match old {
                     Some(_) if h.flags & (NLM_F_EXCL | NLM_F_REPLACE) != NLM_F_REPLACE => {
-                        return Err(EEXIST);
+                        return Err(match v6 {
+                            false => says(EEXIST, "ipv4: Address already assigned"),
+                            true => says(EEXIST, "ipv6: address already assigned"),
+                        });
                     }
                     Some(old) => {
                         old.update(&new);
                         let a = old.clone();
                         ns.note_changed(l, &a, by);
                     }
-                    None if total >= addr::MAX_ADDRS => return Err(ENOBUFS),
+                    None if total >= addr::MAX_ADDRS => return Err(ENOBUFS.into()),
                     None if fam == 2 => ns.put_addr(l, new, by)?,
                     None => ns.put_addr6(l, new, by)?,
                 }
             }
             ns.sync_addrs();
-            Ok(false)
-        }
-        RTM_GETROUTE if dump => {
-            let fam = b.first().copied().unwrap_or(0);
-            // Every table, as Linux: iproute2 picks main unless told.
-            let mut all: Vec<Route> = ns.fib.lock().iter().map(fib_route).collect();
-            all.extend(local_routes(&links));
-            all.extend(ns.fib6.lock().dump());
-            for r in all {
-                if fam == 0 || fam == r.family {
-                    out.push(msg(RTM_NEWROUTE, multi, h, &route_body(&r)));
-                }
-            }
-            Ok(true)
         }
         RTM_GETROUTE => {
-            let a = attrs(b, 12);
-            let fam = b.first().copied().unwrap_or(0);
-            let dst = ip_of(fam, find(&a, RTA_DST).ok_or(EINVAL)?)?;
-            let oif = find(&a, RTA_OIF).filter(|v| v.len() >= 4);
-            let mut r = lookup_route(ns, dst, oif.map_or(0, |v| u32_at(v, 0)))?;
-            if u32_at(b, 8) & RTM_F_LOOKUP_TABLE != 0 && matches!(r.ty, RTN_LOCAL | RTN_BROADCAST) {
-                r.table = RT_TABLE_LOCAL;
-            }
-            out.push(msg(RTM_NEWROUTE, 0, h, &route_body(&r)));
-            Ok(false)
+            out.push(msg(RTM_NEWROUTE, 0, h, &found(ns, b, &links)?));
         }
         RTM_NEWROUTE | RTM_DELROUTE => {
-            if b.len() >= 12 && b[0] == 10 {
-                return route6(ns, h, b, by).map(|_| false);
+            if v6 {
+                return route6(ns, h, b, by).map(|_| Done::Ack);
             }
-            if b.len() < 12 || b[0] != 2 {
-                return Err(EOPNOTSUPP);
+            if b[3] & 3 != 0 {
+                let m = "Invalid dsfield (tos): ECN bits must be 0";
+                return Err(says(EINVAL, m));
             }
             let a = attrs(b, 12);
             if find(&a, RTA_MULTIPATH).is_some() {
-                return Err(EOPNOTSUPP);
+                return Err(EOPNOTSUPP.into());
             }
+            nlcheck::least_scope(b[7])?;
             if b[1] > 32 {
-                return Err(EINVAL);
+                return Err(says(EINVAL, "Invalid prefix length"));
             }
-            let ip = |ty| match find(&a, ty).map(|v| ip_of(2, v)) {
+            let ip = |ty| match find(&a, ty).map(|v| ip_of(2, cut(v, 4)?)) {
                 Some(Ok(IpAddress::Ipv4(a))) => Ok(Some(a)),
                 Some(Err(e)) => Err(e),
                 _ => Ok(None),
@@ -832,7 +951,13 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                     },
                     by,
                 )?;
-                return Ok(false);
+                return Ok(Done::Ack);
+            }
+            // RTNH_F_DEAD and LINKDOWN
+            let host = e.dst.network() != e.dst;
+            if !host && nlcheck::least_scope(e.ty)? <= e.scope && u32_at(b, 8) & 0x11 != 0 {
+                let m = "Invalid rtm_flags - can not contain DEAD or LINKDOWN";
+                return Err(says(EINVAL, m));
             }
             let how = fib::How {
                 create: h.flags & NLM_F_CREATE != 0,
@@ -841,10 +966,195 @@ fn route(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> KResult<bool>
                 append: h.flags & NLM_F_APPEND != 0,
             };
             ns.add_route(e, how, by)?;
-            Ok(false)
         }
-        _ => Err(EOPNOTSUPP),
+        _ => return Err(EOPNOTSUPP.into()),
     }
+    Ok(Done::Ack)
+}
+
+/// Dump what request `h` asks for into `out`. Gives the flags for its end; on
+/// failure also the error as such.
+fn dump(
+    ns: &NetNs,
+    h: &Hdr,
+    b: &[u8],
+    strict: bool,
+    links: &[Link],
+    out: &mut Vec<Vec<u8>>,
+) -> Result<u16, (Errno, u16, Fail)> {
+    let fail = |flags| move |f: Fail| (f.err, flags, f);
+    let fam = b[0];
+    // One family after the other (rtnl_dump_all).
+    let all = !matches!(fam, 2 | 10);
+    match h.ty {
+        RTM_GETLINK => {
+            if strict {
+                nlcheck::link_dump(b).map_err(fail(0))?;
+            }
+            for l in links {
+                out.push(msg(RTM_NEWLINK, NLM_F_MULTI, h, &link_body(ns, l, 0)));
+            }
+            Ok(0)
+        }
+        RTM_GETADDR => {
+            let mut flags = 0;
+            for f in [2, 10].into_iter().filter(|&f| all || fam == f) {
+                let on = match strict {
+                    true => nlcheck::addr_dump(f == 10, b).map_err(fail(0))?,
+                    false => 0,
+                };
+                if on != 0 {
+                    flags = NLM_F_DUMP_FILTERED;
+                    if !links.iter().any(|l| l.index == on) {
+                        return Err(fail(flags)(ENODEV.into()));
+                    }
+                }
+                for l in links.iter().filter(|l| on == 0 || l.index == on) {
+                    for c in l.addrs.iter().filter(|c| family(&c.address()) == f) {
+                        out.push(msg(RTM_NEWADDR, NLM_F_MULTI | flags, h, &addr_body(l, c)));
+                    }
+                }
+            }
+            Ok(flags)
+        }
+        RTM_GETROUTE => {
+            let (f, mark) = match strict {
+                true => (
+                    Filter::strict(b, links).map_err(fail(0))?,
+                    NLM_F_DUMP_FILTERED,
+                ),
+                false => (Filter::loose(b), 0),
+            };
+            let end = if strict && f.is_set() { mark } else { 0 };
+            // Every table unless told, as Linux: iproute2 picks main.
+            let mut v = Vec::new();
+            if fam != 10 {
+                let fib = ns.fib.lock();
+                if fam == 2 && f.table != 0 && !fib.has_table(f.table) {
+                    let f = says(ENOENT, "ipv4: FIB table does not exist");
+                    return Err(fail(end)(f));
+                }
+                v.extend(fib.iter().map(fib_route));
+                drop(fib);
+                v.extend(local_routes(links));
+            }
+            if fam != 2 {
+                let fib = ns.fib6.lock();
+                if fam == 10 && f.table != 0 && !fib.tables().contains(&f.table) {
+                    let f = says(ENOENT, "ipv6: FIB table does not exist");
+                    return Err(fail(end)(f));
+                }
+                v.extend(fib.dump(f.prefix));
+            }
+            for r in v.iter().filter(|r| f.takes(r)) {
+                out.push(msg(RTM_NEWROUTE, NLM_F_MULTI | mark, h, &route_body(r)));
+            }
+            Ok(end)
+        }
+        _ => Err(fail(0)(EOPNOTSUPP.into())),
+    }
+}
+
+/// The answer to lookup `b` (inet_rtm_getroute, inet6_rtm_getroute).
+fn found(ns: &NetNs, b: &[u8], links: &[Link]) -> Result<Vec<u8>, Fail> {
+    let a = attrs(b, 12);
+    // Ports are of TCP, UDP or ICMP (rtm_getroute_parse_ip_proto).
+    let icmp = if b[0] == 10 { 58 } else { 1 };
+    if let Some(&[p, ..]) = find(&a, RTA_IP_PROTO)
+        && ![6, 17, icmp].contains(&p)
+    {
+        return Err(says(EOPNOTSUPP, "Unsupported ip proto"));
+    }
+    let int = |ty| find(&a, ty).map(|v| u32_at(v, 0));
+    let (flags, oif) = (u32_at(b, 8), int(RTA_OIF).unwrap_or(0));
+    let table = flags & RTM_F_FIB_MATCH != 0;
+    if b[0] == 10 {
+        let ip = |ty| match find(&a, ty) {
+            Some(v) => ip_of(10, cut(v, 16)?),
+            None => Ok(Ipv6Addr::UNSPECIFIED.into()),
+        };
+        let (dst, src) = (ip(RTA_DST)?, ip(RTA_SRC)?);
+        if table && let IpAddress::Ipv6(d) = dst {
+            return Ok(route_body(&ns.fib6.lock().find(d, oif)?));
+        }
+        return Ok(route_body(&Route {
+            from: Some(src),
+            ..lookup_route(ns, dst, oif)?
+        }));
+    }
+    let ip = |ty| match find(&a, ty) {
+        Some(v) => match ip_of(2, cut(v, 4)?)? {
+            IpAddress::Ipv4(a) => Ok(a),
+            _ => Err(EINVAL),
+        },
+        None => Ok(Ipv4Addr::UNSPECIFIED),
+    };
+    let (dst, src) = (ip(RTA_DST)?, ip(RTA_SRC)?);
+    if oif != 0 && !links.iter().any(|l| l.index == oif) {
+        return Err(ENODEV.into());
+    }
+    let from = (!src.is_unspecified()).then_some(IpAddress::Ipv4(src));
+    let own = |ip| {
+        links
+            .iter()
+            .any(|l| l.addrs.iter().any(|c| c.address() == ip))
+    };
+    if from.is_some_and(|s| !own(s)) {
+        return Err(ENETUNREACH.into());
+    }
+    // Where no table is asked: to nowhere is to this host, and an interface
+    // named is enough for these.
+    let none = dst.is_unspecified() || oif != 0 && (dst.is_multicast() || dst.is_broadcast());
+    if table {
+        if none {
+            return Err(EHOSTUNREACH.into());
+        }
+        // An interface named passes for a route.
+        let missing = if oif != 0 { EHOSTUNREACH } else { ENETUNREACH };
+        let near = |r: &Route| {
+            r.dst.is_some_and(|d| d.contains_addr(&dst.into())) && (oif == 0 || r.oif == oif)
+        };
+        let local = (local_routes(links).into_iter().filter(near))
+            .max_by_key(|r| r.dst.map(|d| d.prefix_len()));
+        let r = match local {
+            Some(r) => r,
+            None => fib_route(ns.fib.lock().find(dst, oif)?.ok_or(missing)?),
+        };
+        // Main and local are one here (fib_trie_unmerge).
+        return Ok(route_body(&Route {
+            table: if r.table == RT_TABLE_LOCAL {
+                RT_TABLE_MAIN
+            } else {
+                r.table
+            },
+            ..r
+        }));
+    }
+    let to = if dst.is_unspecified() {
+        Ipv4Addr::LOCALHOST
+    } else {
+        dst
+    };
+    let mut r = lookup_route(ns, to.into(), oif)?;
+    r.dst = Some(IpCidr::new(dst.into(), 32));
+    if flags & RTM_F_LOOKUP_TABLE != 0 {
+        r.table = match r.ty {
+            _ if none => 0,
+            RTN_LOCAL | RTN_BROADCAST => RT_TABLE_MAIN,
+            _ => ns.fib.lock().find(dst, oif)?.map_or(0, |e| e.table),
+        };
+    }
+    if from.is_some() {
+        (r.from, r.src) = (from, None);
+    }
+    let mut v = route_body(&r);
+    let uid = int(RTA_UID).unwrap_or_else(|| {
+        let c = *crate::task::current().process.cred.lock();
+        crate::userns::munge(c.fsuid, false)
+    });
+    attr(&mut v, RTA_UID, &uid.to_le_bytes());
+    attr(&mut v, RTA_CACHEINFO, &[0; 32]);
+    Ok(v)
 }
 
 /// An interface name attribute without its NUL.
@@ -995,6 +1305,8 @@ pub(crate) struct Route {
     pub(crate) expires: Option<u64>,
     pub(crate) pref: u8,
     pub(crate) hop_limit: u8,
+    /// The source asked for, in the answer to a lookup.
+    pub(crate) from: Option<IpAddress>,
 }
 
 /// An entry of the IPv4 table as a `Route`.
@@ -1015,6 +1327,7 @@ pub(super) fn fib_route(e: &fib::Entry) -> Route {
         expires: None,
         pref: 0,
         hop_limit: 0,
+        from: None,
     }
 }
 
@@ -1039,6 +1352,7 @@ pub(crate) fn local_routes(links: &[Link]) -> Vec<Route> {
         expires: None,
         pref: 0,
         hop_limit: 0,
+        from: None,
     };
     let mut v4 = Vec::new();
     for l in links.iter().filter(|l| l.up) {
@@ -1129,6 +1443,7 @@ pub(crate) fn lookup_route(ns: &NetNs, dst: IpAddress, oif: u32) -> KResult<Rout
         expires: None,
         pref: 0,
         hop_limit: 0,
+        from: None,
     };
     let h = ns.route(a, oif)?;
     r.ty = h.ty;
@@ -1184,17 +1499,24 @@ fn route6_attrs(b: &mut Vec<u8>, r: &Route) {
 }
 
 /// Add or delete an IPv6 route (rtm_to_fib6_config).
-fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: super::rtnotify::Cause) -> KResult<()> {
+fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: Cause) -> Result<(), Fail> {
     let a = attrs(b, 12);
     let flags = u32_at(b, 8);
-    // Neither the TOS nor the source counts here.
-    if b[3] != 0 || b[1] > 128 || b[2] != 0 {
-        return Err(EINVAL);
+    if b[3] != 0 {
+        let m = "Invalid dsfield (tos): option not available for IPv6";
+        return Err(says(EINVAL, m));
+    }
+    if b[2] > 128 {
+        return Err(says(EINVAL, "Invalid source address length"));
+    }
+    // Routes by source aren't there.
+    if b[1] > 128 || b[2] != 0 {
+        return Err(EINVAL.into());
     }
     if find(&a, RTA_MULTIPATH).is_some() {
-        return Err(EOPNOTSUPP);
+        return Err(EOPNOTSUPP.into());
     }
-    let ip = |ty| match find(&a, ty).map(|v| ip_of(10, v)) {
+    let ip = |ty| match find(&a, ty).map(|v| ip_of(10, cut(v, 16)?)) {
         Some(Ok(IpAddress::Ipv6(a))) => Ok(Some(a)),
         Some(Err(e)) => Err(e),
         _ => Ok(None),
@@ -1204,7 +1526,7 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: super::rtnotify::Cause) -> KResult<
         Some(v) => {
             // Only as much as the prefix needs.
             if v.len() < (b[1] as usize).div_ceil(8) {
-                return Err(EINVAL);
+                return Err(EINVAL.into());
             }
             let mut o = [0; 16];
             let n = v.len().min(16);
@@ -1234,7 +1556,7 @@ fn route6(ns: &NetNs, h: &Hdr, b: &[u8], by: super::rtnotify::Cause) -> KResult<
         return ns.del_route6(&m, by);
     }
     if flags & RTM_F_CLONED != 0 {
-        return Err(EINVAL);
+        return Err(says(EINVAL, "Userspace can not set RTF_CACHE"));
     }
     if metric != 0 {
         e.metric = metric;
@@ -1256,7 +1578,7 @@ pub(super) fn route_body(r: &Route) -> Vec<u8> {
     let mut b = alloc::vec![
         r.family,
         dlen,
-        0,
+        r.from.map_or(0, |s| ip_bytes(&s).len() as u8 * 8),
         0,
         u8::try_from(r.table).unwrap_or(252),
         r.proto,
@@ -1267,6 +1589,9 @@ pub(super) fn route_body(r: &Route) -> Vec<u8> {
     attr(&mut b, RTA_TABLE, &r.table.to_le_bytes());
     if let Some(d) = r.dst {
         attr(&mut b, RTA_DST, &ip_bytes(&d.address()));
+    }
+    if let Some(s) = r.from {
+        attr(&mut b, RTA_SRC, &ip_bytes(&s));
     }
     let oif = |b: &mut Vec<u8>| {
         if r.oif != 0 {

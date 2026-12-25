@@ -373,5 +373,12 @@ pub(super) fn ktest(ns: &NetNs) {
     for n in 0..200 {
         ns.ra_prefix(2, Ipv6Addr::new(0x2001, 0xdb8, 7, n, 0, 0, 0, 0), 64, 100);
     }
-    assert_eq!(ns.fib6.lock().iter().filter(|e| e.ra).count(), 64);
+    assert_eq!(
+        ns.fib6
+            .lock()
+            .iter()
+            .filter(|e| e.ra && e.gw.is_none())
+            .count(),
+        64
+    );
 }

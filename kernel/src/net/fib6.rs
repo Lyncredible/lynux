@@ -7,6 +7,7 @@
 use super::addr::{Addr, NOPREFIXROUTE};
 use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
 use super::netlink::Route;
+use super::nlcheck::{Fail, says};
 use super::rtnotify::Cause;
 use super::{IFF_LOOPBACK, Link, NetNs};
 use crate::errno::*;
@@ -34,7 +35,7 @@ const PROTO_RA: u8 = 9;
 const MAX_ROUTES: usize = 1024;
 /// The most tables: empty ones go to make room.
 const MAX_TABLES: usize = 256;
-/// The most of them from router advertisements.
+/// The most routers, and the most prefixes, from advertisements.
 const MAX_RA: usize = 64;
 
 #[derive(Clone, PartialEq)]
@@ -174,6 +175,7 @@ impl Entry {
             expires: self.expires,
             pref: self.pref,
             hop_limit: self.hop_limit,
+            from: None,
         }
     }
 }
@@ -271,11 +273,17 @@ impl Fib6 {
         if v.len() > 1 { v } else { Vec::new() }
     }
 
-    /// The routes for a dump, multipath ones once.
-    pub(super) fn dump(&self) -> Vec<Route> {
-        let first = |&i: &usize| i == 0 || !self.list[i].sibling(&self.list[i - 1]);
+    /// The routes for a dump, multipath ones once; only those of advertised
+    /// prefixes if `prefix`.
+    pub(super) fn dump(&self, prefix: bool) -> Vec<Route> {
+        let first = |&i: &usize| {
+            let e = &self.list[i];
+            let mut before = self.list[self.span(e.place()).start..i].iter();
+            !before.any(|o| e.sibling(o))
+        };
         (0..self.list.len())
             .filter(first)
+            .filter(|&i| !prefix || self.list[i].ra && self.list[i].gw.is_none())
             .map(|i| self.list[i].route(self.hops(i)))
             .collect()
     }
@@ -322,6 +330,11 @@ impl Fib6 {
         Err(ENETUNREACH)
     }
 
+    /// The route of a table that one to `dst` through `oif` (0: any) follows.
+    pub(super) fn find(&self, dst: Ipv6Addr, oif: u32) -> KResult<Route> {
+        self.lookup(dst, oif).map(|e| e.route(Vec::new()))
+    }
+
     /// fib6_add_rt2node, after the checks of the route itself. Gives its
     /// place in the list and the NLM_F_* flags to tell of it with.
     /// The kernel's `own` always have room.
@@ -349,7 +362,9 @@ impl Fib6 {
             }
             flags &= !EXCL;
             if how.replace {
-                if o.gw.is_some() == new.gw.is_some() {
+                // An advertised one isn't a hop of others.
+                let hop = |e: &Entry| e.gw.is_some() && !e.ra;
+                if hop(o) == hop(&new) {
                     like = like.or(Some(i));
                 } else {
                     other = other.or(Some(i));
@@ -611,14 +626,15 @@ fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
 }
 
 /// Check a new route's gateway and give its interface (ip6_validate_gw).
-fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32> {
+fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> Result<u32, Fail> {
+    let own = || Err(says(EINVAL, "Gateway can not be a local address"));
     let mut oif = e.oif;
     if oif != 0 && is_given(links, gw, oif) {
-        return Err(EINVAL);
+        return own();
     }
     if !gw.is_unicast_link_local() {
         if gw.is_multicast() || gw.is_unspecified() {
-            return Err(EINVAL);
+            return Err(says(EINVAL, "Invalid gateway address"));
         }
         if e.onlink {
             if let Some(r) = fib.best(MAIN, gw, oif)
@@ -626,7 +642,8 @@ fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32>
                 && !r.dst.address().is_unspecified()
                 && r.ty != UNICAST
             {
-                return Err(EINVAL);
+                let m = "Nexthop has invalid gateway or device mismatch";
+                return Err(says(EINVAL, m));
             }
         } else {
             let near = |r: &&Entry| !r.refuse && r.gw.is_none();
@@ -637,27 +654,34 @@ fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32>
             oif = r.oif;
         }
     }
-    let l = links.iter().find(|l| l.index == oif).ok_or(EINVAL)?;
-    if is_lo(l) || is_given(links, gw, oif) {
-        return Err(EINVAL);
+    let none = || says(EINVAL, "Egress device not specified");
+    let l = links.iter().find(|l| l.index == oif).ok_or_else(none)?;
+    if is_lo(l) {
+        let m = "Egress device can not be loopback device for this route";
+        return Err(says(EINVAL, m));
+    }
+    if is_given(links, gw, oif) {
+        return own();
     }
     Ok(oif)
 }
 
 /// Check a new route and complete it (ip6_route_info_create, fib6_nh_init).
-fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> KResult<()> {
+fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> Result<(), Fail> {
+    let down = || Err(says(ENETDOWN, "Nexthop device is not up"));
     let link = |i: u32| links.iter().find(|l| l.index == i);
     if e.ty > TYPES {
-        return Err(EINVAL);
+        return Err(says(EINVAL, "Invalid route type"));
     }
     if e.ty == 0 {
         e.ty = UNICAST;
     }
     if e.oif != 0 && link(e.oif).is_none() {
-        return Err(ENODEV);
+        return Err(ENODEV.into());
     }
-    if e.onlink && !link(e.oif).ok_or(EINVAL)?.up {
-        return Err(ENETDOWN);
+    let none = || says(ENODEV, "Nexthop device required for onlink");
+    if e.onlink && !link(e.oif).ok_or_else(none)?.up {
+        return down();
     }
     e.refuse |= matches!(e.ty, BLACKHOLE | UNREACHABLE | PROHIBIT | THROW);
     if e.refuse {
@@ -669,15 +693,15 @@ fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> KResult<()> {
         }
         let l = link(e.oif).ok_or(ENODEV)?;
         if !l.ipv6 {
-            return Err(EACCES);
+            return Err(says(EACCES, "IPv6 is disabled on nexthop device"));
         }
         if !l.up {
-            return Err(ENETDOWN);
+            return down();
         }
         e.refuse = is_lo(l) && e.ty != LOCAL && !e.dst.address().is_loopback();
     }
     match e.src {
-        Some(s) if !is_own(links, s, e.oif) => Err(EINVAL),
+        Some(s) if !is_own(links, s, e.oif) => Err(says(EINVAL, "Invalid source address")),
         _ => Ok(()),
     }
 }
@@ -695,13 +719,16 @@ impl NetNs {
         Ok(e)
     }
 
-    pub fn add_route6(&self, mut e: Entry, how: How, by: Cause) -> KResult<()> {
+    pub fn add_route6(&self, mut e: Entry, how: How, by: Cause) -> Result<(), Fail> {
         {
             // Kept, so that the interface can't go down meanwhile.
             let links = self.links.lock();
             let mut fib = self.fib6.lock();
             check(&links, &fib, &mut e)?;
-            let (i, flags) = fib.insert(e, how, false)?;
+            let (i, flags) = fib.insert(e, how, false).map_err(|e| match e {
+                ENOENT => says(e, "Can not replace route - no match found"),
+                e => e.into(),
+            })?;
             let r = fib.list[i].route(fib.hops(i));
             self.note_route(true, flags, &r, by);
         }
@@ -710,10 +737,17 @@ impl NetNs {
         Ok(())
     }
 
-    pub fn del_route6(&self, m: &Match, by: Cause) -> KResult<()> {
+    pub fn del_route6(&self, m: &Match, by: Cause) -> Result<(), Fail> {
         {
             let links = self.links.lock();
-            let r = self.fib6.lock().remove(m, lo(&links))?;
+            let mut fib = self.fib6.lock();
+            let r = match fib.remove(m, lo(&links)) {
+                Err(e) if !fib.tables().contains(&m.table) => {
+                    return Err(says(e, super::fib::NO_TABLE));
+                }
+                r => r?,
+            };
+            drop(fib);
             self.note_route(false, 0, &r, by);
         }
         self.push_routes();
@@ -721,7 +755,6 @@ impl NetNs {
         Ok(())
     }
 
-    /// Whether a route is there, as one of its own.
     /// Whether subnet route `r` of an address needn't be told of: when it is
     /// added, as there is one already; when removed, as it stays for an
     /// advertised address of `l`.
@@ -730,7 +763,7 @@ impl NetNs {
             return false;
         };
         if !new {
-            return auto_end(l, &dst).is_some();
+            return auto_end(l, &dst).is_some_and(|t| t > super::addr::now_ms());
         }
         let fib = self.fib6.lock();
         let key = (r.table, dst, r.metric, r.oif);
@@ -738,6 +771,7 @@ impl NetNs {
         fib.list.iter().any(same)
     }
 
+    /// Whether a route is there, as one of its own.
     pub(super) fn has_route6(&self, r: &Route) -> bool {
         let fib = self.fib6.lock();
         fib.list.iter().any(|e| e.route(Vec::new()) == *r)
@@ -816,7 +850,8 @@ impl NetNs {
             append: false,
         };
         let r = new.route(Vec::new());
-        let room = fib.list.iter().filter(|e| e.ra).count() < MAX_RA;
+        let alike = |e: &&Entry| e.ra && e.gw.is_some() == new.gw.is_some();
+        let room = fib.list.iter().filter(alike).count() < MAX_RA;
         if stay
             && room
             && let Ok((_, flags)) = fib.insert(new, how, false)

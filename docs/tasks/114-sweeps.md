@@ -76,8 +76,13 @@ type x command):
 - [ ] An address's local routes are gone while its interface is down (Linux
   keeps them, and tells of one added meanwhile).
 - [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
-  others). NETLINK_CAP_ACK, EXT_ACK, GET_STRICT_CHK, BROADCAST_ERROR and
-  LISTEN_ALL_NSID are kept, not acted on; NLM_F_ECHO is ignored.
+  others).
+- [x] NETLINK_CAP_ACK, EXT_ACK (texts, offsets, policies), GET_STRICT_CHK
+  and its dump filters, NLM_F_ECHO, RTM_F_FIB_MATCH (`net/nlcheck.rs`). Test
+  `nlopts` matches Linux.
+- [ ] NETLINK_BROADCAST_ERROR and LISTEN_ALL_NSID are kept, not acted on.
+  IPv6 routes by source are refused; lookups ignore RTA_IIF, the mark and
+  the ports; bulk deletes aren't known for any type.
 - [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
   gateways, types that refuse, preferred sources, notifications. Test
   `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).

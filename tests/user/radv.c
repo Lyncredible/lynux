@@ -44,6 +44,7 @@ static void up(int on) {
     printf(" %s: %s\n", on ? "up" : "down", name(ioctl(s, SIOCSIFFLAGS, &r) ? errno : 0));
     close(s);
 }
+static int how = NLM_F_CREATE;
 static void addr(int cmd, const char *a, int flags) {
     struct {
         struct nlmsghdr h;
@@ -52,7 +53,7 @@ static void addr(int cmd, const char *a, int flags) {
         struct in6_addr ip;
         struct rtattr f;
         int flags;
-    } q = {{sizeof q, cmd, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, 1}, {AF_INET6, 64, 0, 0, eth}, {20, IFA_LOCAL}, {}, {8, IFA_FLAGS}, flags};
+    } q = {{sizeof q, cmd, NLM_F_REQUEST | NLM_F_ACK | how, 1}, {AF_INET6, 64, 0, 0, eth}, {20, IFA_LOCAL}, {}, {8, IFA_FLAGS}, flags};
     char b[1000];
     inet_pton(AF_INET6, a, &q.ip);
     int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -263,6 +264,18 @@ static void both(void) {
     addr(RTM_DELADDR, "fec0::5", 0);
     routes("deleted");
     show("deleted");
+    up(0);
+    up(1);
+    events(4500);
+    puts(" == made permanent");
+    how = NLM_F_REPLACE;
+    addr(RTM_NEWADDR, "fec0::5054:ff:fe12:3456", 0);
+    how = NLM_F_CREATE;
+    routes("permanent");
+    show("permanent");
+    events(100);
+    addr(RTM_DELADDR, "fec0::5054:ff:fe12:3456", 0);
+    routes("deleted");
     up(0);
     up(1);
     events(4500);
