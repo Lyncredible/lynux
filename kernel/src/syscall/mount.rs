@@ -312,6 +312,10 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         ro,
         dev,
     };
+    // Not the same filesystem twice in one place (Linux do_add_mount).
+    if t.mnt.dev() == dev && t.mnt.is_root(&t.node) {
+        return Err(EBUSY);
+    }
     let mnt = path::MntFlags::of(&info, &root);
     path::mount_with(t.node, root, info, mnt, t.mnt);
     Ok(0)
@@ -423,6 +427,10 @@ pub(super) fn new_fs(
         _ => return Err(ENODEV),
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
+    // A new filesystem starts as asked; one mounted already stays as it is.
+    if !path::sb_live(dev) {
+        path::set_sb_ro(dev, ro);
+    }
     Ok((root, dev, ro))
 }
 
@@ -530,8 +538,8 @@ pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
     })
 }
 
-/// `path`: how the caller got to `node`, for its mount's flags.
-fn put_statfs(node: &Arc<dyn Node>, mnt: u64, buf: u64) -> KResult<u64> {
+/// `mnt`: the mount the caller got to `node` by.
+fn put_statfs(node: &Arc<dyn Node>, mnt: &path::MntFlags, buf: u64) -> KResult<u64> {
     let s = statfs_of(node);
     let mut b = [0u8; 120];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -542,11 +550,19 @@ fn put_statfs(node: &Arc<dyn Node>, mnt: u64, buf: u64) -> KResult<u64> {
     put(32, s.bavail);
     put(40, s.files);
     put(48, s.ffree);
-    put(56, node.stat().dev); // f_fsid
+    // f_fsid: the device, or for these a random UUID's.
+    let dev = mnt.seen_dev(node.stat().dev);
+    const UUID: [u64; 3] = [0x0102_1994, 0x6265_6572, 0x6367_7270]; // tmpfs, sysfs, cgroup2
+    let fsid = if UUID.contains(&s.magic) {
+        dev.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    } else {
+        dev
+    };
+    put(56, fsid);
     put(64, s.namelen);
     put(72, s.bsize); // f_frsize
     const ST_VALID: u64 = 0x20;
-    let mnt = path::attr_statfs(mnt);
+    let mnt = path::attr_statfs(mnt.get());
     put(80, s.flags | mnt | ST_VALID);
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
@@ -555,12 +571,12 @@ fn put_statfs(node: &Arc<dyn Node>, mnt: u64, buf: u64) -> KResult<u64> {
 pub fn sys_statfs(p: u64, buf: u64) -> KResult<u64> {
     let s = uaccess::read_cstr(p, 4096)?;
     let n = lookup_at(AT_FDCWD, &s, true)?;
-    put_statfs(&n.node, n.mnt.get(), buf)
+    put_statfs(&n.node, &n.mnt, buf)
 }
 
 pub fn sys_fstatfs(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
-    put_statfs(&f.node, f.mnt().get(), buf)
+    put_statfs(&f.node, &f.mnt(), buf)
 }
 
 /// reboot(2): power off / restart / halt end the VM after flushing filesystems.

@@ -1025,14 +1025,10 @@ pub fn sys_process_mrelease(pidfd: i32, flags: u32) -> KResult<u64> {
 
 /// ustat(2): free blocks and inodes of the mounted filesystem on `dev`.
 pub fn sys_ustat(dev: u32, buf: u64) -> KResult<u64> {
-    // Compare each mount's real device (some mount records carry none).
-    let node = crate::fs::path::mounts()
+    let node = crate::fs::path::mount_entries()
         .into_iter()
-        .filter_map(|m| {
-            crate::syscall::fs::lookup_at(crate::syscall::fs::AT_FDCWD, &m.target, true).ok()
-        })
-        .map(|r| r.node)
-        .find(|n| n.stat().dev == dev as u64 && dev != 0)
+        .find(|m| dev != 0 && m.info.dev == dev as u64)
+        .map(|m| m.root)
         .ok_or(EINVAL)?;
     let s = crate::syscall::mount::statfs_of(&node);
     let mut b = [0u8; 32];
