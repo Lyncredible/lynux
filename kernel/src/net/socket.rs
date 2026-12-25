@@ -1132,10 +1132,10 @@ impl InetSocket {
                         .count()
                 })
             });
-            let local = IpEndpoint::new(bound.unwrap_or_else(any), port);
+            let local = IpEndpoint::new(bound.unwrap_or(self.any_of(&st)), port);
             return Some(Row::new(self, local, unspec, 0x0a, 0, rx));
         }
-        let h = h?;
+        let h = h.filter(|_| port != 0)?;
         if self.stream {
             let (l, r, state, tx, rx) = self.ns.with(|s| {
                 let t = s.sockets.get::<tcp::Socket>(h);
@@ -1167,7 +1167,7 @@ impl InetSocket {
                 let u = s.sockets.get::<udp::Socket>(h);
                 (u.endpoint(), u.send_queue(), u.recv_queue())
             });
-            let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or_else(any), ep.port);
+            let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or(self.any_of(&st)), ep.port);
             // A connected UDP socket is ESTABLISHED, else CLOSE.
             let code = if remote.is_some() { 1 } else { 7 };
             Some(Row::new(
@@ -1289,18 +1289,28 @@ impl InetSocket {
 
     /// UDP: make sure a smoltcp socket exists and is bound.
     fn udp_handle(&self, s: &mut Stack, st: &mut St) -> KResult<SocketHandle> {
-        if let Some(h) = st.handle {
+        if let Some(h) = st.handle
+            && !s.sockets.get::<udp::Socket>(h).is_unbound()
+        {
             return Ok(h);
         }
         if st.port == 0 {
             let at = (st.bound, self.only(st));
             st.port = reserve(&self.ns, false, at, 0, st.reuse, self.ino)?;
         }
-        let mut u = Self::new_udp();
         let ep = IpListenEndpoint {
             addr: st.bound,
             port: st.port,
         };
+        if let Some(h) = st.handle {
+            // It lost its port to a disconnect.
+            let u = s.sockets.get_mut::<udp::Socket>(h);
+            u.rebind(ep);
+            u.set_only(self.only(st));
+            self.mc_sync(st);
+            return Ok(h);
+        }
+        let mut u = Self::new_udp();
         u.bind(ep).map_err(|_| EADDRINUSE)?;
         // Alike sockets: an IPv4 one first, then the newest.
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -2292,9 +2302,23 @@ impl InetSocket {
 
     /// tcp_disconnect: a fresh socket again, but for its options, a port
     /// given to bind, and an error to report.
+    /// A socket bound to ::ffff:0.0.0.0 keeps the address it connected from
+    /// (SOCK_BINDADDR_LOCK).
+    fn keep_local(&self, st: &mut St) {
+        if !st.mapped || st.bound.is_some() || st.local.is_none() {
+            return;
+        }
+        st.bound = st.local;
+        let mut ports = self.ns.ports.lock();
+        for e in ports.iter_mut().filter(|e| e.ino == self.ino) {
+            e.addr = st.bound;
+        }
+    }
+
     fn disconnect(&self, st: &mut St) {
         self.settle(st);
         let mut held = self.lo.take_all();
+        self.keep_local(st);
         if let Some(a) = st.bound {
             let _ = self.lo.take(&self.ns, a); // held already: can't fail
         }
@@ -2333,7 +2357,6 @@ impl InetSocket {
             st.stale = true;
         }
         (st.remote, st.local, st.snap) = (None, None, None);
-        st.mapped &= st.bound.is_some();
         (st.listening, st.connecting, st.over) = (false, false, false);
         (st.shut_rd, st.shut_wr) = (false, false);
         self.shut_rd
@@ -2607,7 +2630,7 @@ impl InetSocket {
             }
             let mut st = self.st.lock();
             self.ns.with(|s| {
-                let h = match self.udp_handle(s, &mut st) {
+                let h = match st.handle.map_or_else(|| self.udp_handle(s, &mut st), Ok) {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
@@ -2875,6 +2898,10 @@ impl SocketOps for InetSocket {
             self.timeouts.opts.take_scope(&given, false, 0)?;
             self.ns.check_own6(a, self.dev())?;
         }
+        let mapped = self.v6 && matches!(ip, IpAddress::Ipv4(_));
+        if mapped && self.st.lock().v6only {
+            return Err(EINVAL);
+        }
         let local =
             self.ns.is_local(ip) || (!self.stream && ip.is_multicast()) || self.ns.is_broadcast(ip);
         if !ip.is_unspecified() && !local {
@@ -2882,19 +2909,18 @@ impl SocketOps for InetSocket {
         }
         self.ns.check_bind_port(port)?;
         let mut st = self.st.lock();
-        if st.port != 0 && !st.stale || st.handle.is_some() {
+        if st.port != 0 && !st.stale || self.stream && st.handle.is_some() {
             return Err(EINVAL);
         }
         self.lo.take(&self.ns, ip)?;
         let bound = (!ip.is_unspecified()).then_some(ip);
-        if self.v6 && st.v6only && matches!(ip, IpAddress::Ipv4(_)) {
-            return Err(EINVAL);
-        }
-        // Taken back if the port isn't free.
-        st.mapped = self.v6 && matches!(ip, IpAddress::Ipv4(_));
+        st.mapped = mapped;
         let at = (bound, self.only_at(&st, bound));
         st.port = reserve(&self.ns, self.stream, at, port, st.reuse, self.ino)
-            .inspect_err(|_| st.mapped = false)?;
+            // The old address is gone all the same, as on Linux.
+            .inspect_err(|_| (st.bound, st.mapped) = (None, false))?;
+        st.v6only |= self.v6 && !mapped && bound.is_some();
+        self.errors.set_only(self.only_at(&st, bound));
         st.fixed = port != 0;
         st.bound = bound;
         st.stale = false;
@@ -2997,7 +3023,24 @@ impl SocketOps for InetSocket {
             };
             let mut st = self.st.lock();
             st.local = self.ns.with(|s| -> KResult<_> {
-                if remote.is_none() && st.handle.is_none() {
+                if remote.is_none() {
+                    let Some(h) = st.handle else {
+                        return Ok(None);
+                    };
+                    self.keep_local(&mut st);
+                    let u = s.sockets.get_mut::<udp::Socket>(h);
+                    u.set_peer(None);
+                    if st.fixed {
+                        u.rebind(IpListenEndpoint {
+                            addr: st.bound,
+                            port: st.port,
+                        });
+                    } else {
+                        // One it was given goes.
+                        u.unbind();
+                        release(&self.ns, self.ino);
+                        st.port = 0;
+                    }
                     return Ok(None);
                 }
                 // connect autobinds a local port, as Linux.

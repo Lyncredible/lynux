@@ -7,7 +7,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
 use smoltcp::iface::IcmpError;
-use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
 pub const MSG_ERRQUEUE: u32 = 0x2000;
 pub const IP_RECVERR: i32 = 11;
@@ -77,7 +77,8 @@ struct State {
     /// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER.
     discover: [i32; 2],
     v6: bool,
-    v6only: bool,
+    /// The only IP version it is for.
+    only: Option<IpVersion>,
     remote: Option<IpEndpoint>,
     queue: VecDeque<Entry>,
 }
@@ -102,7 +103,7 @@ impl Errors {
                 on: [false; 2],
                 discover: [PMTUDISC_WANT; 2],
                 v6,
-                v6only: false,
+                only: None,
                 remote: None,
                 queue: VecDeque::new(),
             }),
@@ -136,6 +137,11 @@ impl Errors {
         self.st.lock().remote = r;
     }
 
+    /// Once bound: the only IP version it is for.
+    pub fn set_only(&self, only: Option<IpVersion>) {
+        self.st.lock().only = only;
+    }
+
     /// Note an option set.
     pub fn option(&self, level: i32, name: i32, v: i32) {
         let mut st = self.st.lock();
@@ -151,7 +157,7 @@ impl Errors {
                 return;
             }
             (41, 26) => {
-                st.v6only = v != 0;
+                st.only = (v != 0).then_some(IpVersion::Ipv6);
                 return;
             }
             _ => return,
@@ -205,7 +211,10 @@ impl Errors {
     pub fn score(&self, to: IpEndpoint, bound: bool) -> Option<u32> {
         let st = self.st.lock();
         let v6 = matches!(to.addr, IpAddress::Ipv6(_));
-        if st.remote.is_some_and(|r| r != to) || v6 && !st.v6 || !v6 && st.v6only {
+        if st.remote.is_some_and(|r| r != to)
+            || v6 && !st.v6
+            || st.only.is_some_and(|o| o != to.addr.version())
+        {
             return None;
         }
         Some(4 * st.remote.is_some() as u32 + 2 * bound as u32 + (st.v6 == v6) as u32)

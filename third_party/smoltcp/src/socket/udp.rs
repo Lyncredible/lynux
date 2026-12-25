@@ -126,6 +126,8 @@ pub struct Socket<'a> {
     hop_limit: Option<u8>,
     /// Lynux: see `set_only`.
     only: Option<IpVersion>,
+    /// Lynux: see `unbind`.
+    unbound: bool,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -143,6 +145,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             hop_limit: None,
             only: None,
+            unbound: false,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -193,6 +196,21 @@ impl<'a> Socket<'a> {
     /// Lynux: take datagrams over this IP version only.
     pub fn set_only(&mut self, only: Option<IpVersion>) {
         self.only = only;
+    }
+
+    /// Lynux: take no more datagrams, but keep those received.
+    pub fn unbind(&mut self) {
+        self.unbound = true;
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        self.unbound
+    }
+
+    /// Lynux: bind an open socket to `endpoint` instead.
+    pub fn rebind(&mut self, endpoint: IpListenEndpoint) {
+        self.endpoint = endpoint;
+        self.unbound = false;
     }
 
     /// Rank this socket among those that match a datagram equally well.
@@ -522,7 +540,7 @@ impl<'a> Socket<'a> {
         {
             return false;
         }
-        if self.endpoint.port != repr.dst_port {
+        if self.unbound || self.endpoint.port != repr.dst_port {
             return false;
         }
         if self.only.is_some_and(|v| v != ip_repr.version()) {
