@@ -122,7 +122,7 @@ fn instance(dev: u64) -> Option<Arc<Devpts>> {
 
 /// `s` is of a devpts node: its root, ptmx or a terminal.
 pub fn is_devpts(s: &Stat) -> bool {
-    let looks = s.rdev == 0x502 || s.rdev >> 8 == 136 || s.ino == 1 && s.rdev == 0;
+    let looks = s.rdev == 0x502 || (136..144).contains(&(s.rdev >> 8)) || s.ino == 1 && s.rdev == 0;
     looks && (s.dev == DEVPTS_DEV || instance(s.dev).is_some())
 }
 

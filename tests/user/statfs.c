@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -177,6 +178,18 @@ int main(int argc, char **argv) {
         waitpid(kid, &st, 0);
         printf(", exit %x\n", st);
     }
+    // Terminals past the first major number.
+    struct rlimit many = {1024, 4096};
+    setrlimit(RLIMIT_NOFILE, &many);
+    int last = 0;
+    for (int k = 0; k < 257; k++) {
+        int f = open("/m/devpts/ptmx", O_RDWR | O_NOCTTY);
+        if (f >= 0)
+            ioctl(f, TIOCGPTN, &last);
+    }
+    printf("last terminal %d\n", last);
+    path("/m/devpts/255");
+    path("/m/devpts/256");
     struct statx x;
     statx(AT_FDCWD, "/m/proc/self", 0, STATX_BASIC_STATS, &x);
     printf("statx: blksize %d\n", x.stx_blksize);
