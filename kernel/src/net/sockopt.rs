@@ -21,7 +21,7 @@ const PRIORITY: i32 = 12;
 const LINGER: i32 = 13;
 const BSDCOMPAT: i32 = 14;
 const REUSEPORT: i32 = 15;
-const PASSCRED: i32 = 16;
+pub const PASSCRED: i32 = 16;
 const PEERCRED: i32 = 17;
 const RCVLOWAT: i32 = 18;
 const SNDLOWAT: i32 = 19;
@@ -43,7 +43,7 @@ const BPF_EXTENSIONS: i32 = 48;
 const INCOMING_CPU: i32 = 49;
 const MEMINFO: i32 = 55;
 const COOKIE: i32 = 57;
-const PEERGROUPS: i32 = 59;
+pub const PEERGROUPS: i32 = 59;
 const ZEROCOPY: i32 = 60;
 const TXTIME: i32 = 61;
 const BINDTOIFINDEX: i32 = 62;
@@ -55,11 +55,11 @@ const NETNS_COOKIE: i32 = 71;
 const BUF_LOCK: i32 = 72;
 const RESERVE_MEM: i32 = 73;
 const TXREHASH: i32 = 74;
-const PASSPIDFD: i32 = 76;
-const PEERPIDFD: i32 = 77;
+pub const PASSPIDFD: i32 = 76;
+pub const PEERPIDFD: i32 = 77;
 const DEVMEM_DONTNEED: i32 = 80;
 const PASSRIGHTS: i32 = 83;
-const INQ: i32 = 84;
+pub const INQ: i32 = 84;
 
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_NET_RAW: u32 = 13;
@@ -91,6 +91,38 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// SO_PASSCRED, SO_PASSPIDFD, SO_INQ: off unless set.
+    pub fn on(&self, name: i32) -> bool {
+        self.get(name).unwrap_or(0) != 0
+    }
+    /// A connection starts with its unix listener's SO_PASS* options.
+    pub fn take_scm(&self, listener: &Opts) {
+        let from = listener.vals.lock();
+        let all = [PASSCRED, PASSSEC, PASSPIDFD, PASSRIGHTS];
+        let mut to = self.vals.lock();
+        for (k, v) in all.iter().filter_map(|k| Some((k, from.0.get(k)?))) {
+            to.0.insert(*k, *v);
+        }
+    }
+    pub fn passes_rights(&self) -> bool {
+        self.get(PASSRIGHTS) != Some(0)
+    }
+    /// SO_PEEK_OFF: where a peek starts, if set.
+    pub fn peek_off(&self) -> Option<usize> {
+        self.get(PEEK_OFF).filter(|&v| v >= 0).map(|v| v as usize)
+    }
+    /// `n` bytes were peeked at, or read (sk_peek_offset_fwd, _bwd).
+    pub fn peeked(&self, n: usize) {
+        self.move_peek(|v| v.saturating_add(n as i64).min(i32::MAX as i64));
+    }
+    pub fn consumed(&self, n: usize) {
+        self.move_peek(|v| v.saturating_sub(n as i64).max(0));
+    }
+    fn move_peek(&self, f: impl FnOnce(i64) -> i64) {
+        if let Some(v) = self.vals.lock().0.get_mut(&PEEK_OFF).filter(|v| **v >= 0) {
+            *v = f(*v);
+        }
+    }
     fn get(&self, name: i32) -> Option<i64> {
         self.vals.lock().0.get(&name).copied()
     }
@@ -473,8 +505,6 @@ pub fn get(s: &dyn SocketOps, name: i32, len: usize) -> Option<KResult<Vec<u8>>>
         COOKIE => o.cookie().to_le_bytes().to_vec(),
         NETNS_COOKIE if len != 8 => return Some(Err(EINVAL)),
         NETNS_COOKIE => (s.netns().id + 1).to_le_bytes().to_vec(),
-        // Of a unix socket's peer, not yet.
-        PEERGROUPS | PEERPIDFD => return Some(Err(ENODATA)),
         TXTIME => val(name).to_le_bytes().to_vec(),
         _ if Tstamp::is_option(1, name) || matches!(name, 20 | 21 | 66 | 67) => return None,
         _ => int_opt(val(name) as i32),

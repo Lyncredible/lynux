@@ -1047,6 +1047,21 @@ impl SocketOps for NetlinkSocket {
         let r = if flags & MSG_TRUNC != 0 { m.len() } else { n };
         Ok((r, SockAddr::Netlink(0, 0), mf))
     }
+    fn recvmsg(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nb: bool,
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        let (n, a, f) = self.recvfrom(buf, flags, nb)?;
+        // All from the kernel.
+        let cred = self.timeouts.opts.on(super::sockopt::PASSCRED);
+        let anc = Ancillary {
+            cred: cred.then_some([0; 3]),
+            ..Default::default()
+        };
+        Ok((n, a, f, anc))
+    }
     fn sendmsg(
         &self,
         buf: &[u8],

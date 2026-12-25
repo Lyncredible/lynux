@@ -23,12 +23,14 @@ type x command):
   back as 0.
 - [x] SOL_SOCKET options are checked and kept for every kind of socket
   (`net/sockopt.rs`). Tests: `sockopts`, `sockvals` (match Linux).
-- [ ] Of those, still without their effect: SO_BINDTODEVICE, buffer sizes
-  (but packet sockets'), SO_PEEK_OFF, SO_PASSPIDFD, SO_PASSRIGHTS, SO_INQ,
-  SO_PASSCRED on netlink, SO_RCVMARK, SO_RCVPRIORITY, SO_TIMESTAMPING,
-  SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE. SO_PEERGROUPS
-  and SO_PEERPIDFD of a connected unix socket give ENODATA; IP_TOS doesn't set
-  SO_PRIORITY; SO_MEMINFO counts no memory in use.
+- [x] On unix sockets SO_PEERGROUPS, SO_PEERPIDFD, SO_PASSPIDFD,
+  SO_PASSRIGHTS, SO_INQ and SO_PEEK_OFF work, and SO_PASSCRED on netlink
+  ones. Test: `unixopts` (matches Linux).
+- [ ] Still without their effect: SO_BINDTODEVICE, buffer sizes (but packet
+  sockets'), SO_PEEK_OFF on TCP and UDP, SO_RCVMARK, SO_RCVPRIORITY,
+  SO_TIMESTAMPING, SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST,
+  SO_DONTROUTE. IP_TOS doesn't set SO_PRIORITY; SO_MEMINFO counts no memory
+  in use; net.core.{r,w}mem_max don't change the limits.
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
 - [ ] TCP_INFO returns 4 zero bytes; also TCP_CC_INFO, TCP_ULP,
   TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and TCP_WINDOW_CLAMP's neighbours.

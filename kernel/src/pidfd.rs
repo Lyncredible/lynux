@@ -7,21 +7,46 @@ use alloc::sync::{Arc, Weak};
 
 pub struct PidFd {
     proc: Weak<Process>,
-    pid: u32,
     ino: u64,
 }
 
 impl PidFd {
     pub fn new(p: &Arc<Process>) -> Arc<PidFd> {
-        Arc::new(PidFd {
-            proc: Arc::downgrade(p),
-            pid: p.pid,
-            ino: procfs_ino(),
-        })
+        PidRef::of(p).pidfd()
+    }
+    fn unreaped(&self) -> Option<Arc<Process>> {
+        self.proc
+            .upgrade()
+            .filter(|p| crate::task::find_process(p.pid).is_some_and(|q| Arc::ptr_eq(&q, p)))
     }
     /// The process, unless it has exited.
     pub fn live(&self) -> Option<Arc<Process>> {
         self.proc.upgrade().filter(|p| p.zombie.lock().is_none())
+    }
+}
+
+/// A process a pidfd can be made for later, even once it has exited.
+#[derive(Clone, Default)]
+pub struct PidRef {
+    proc: Weak<Process>,
+}
+
+impl PidRef {
+    pub fn of(p: &Arc<Process>) -> PidRef {
+        PidRef {
+            proc: Arc::downgrade(p),
+        }
+    }
+    fn pidfd(&self) -> Arc<PidFd> {
+        Arc::new(PidFd {
+            proc: self.proc.clone(),
+            ino: procfs_ino(),
+        })
+    }
+    /// A pidfd, installed with O_CLOEXEC.
+    pub fn install(&self) -> KResult<i32> {
+        let f = crate::fd::File::new(self.pidfd(), crate::fd::O_RDWR, "anon_inode:[pidfd]".into());
+        crate::syscall::fs::install_fd(f, true).map(|fd| fd as i32)
     }
 }
 
@@ -39,19 +64,17 @@ pub fn with<R>(fd: i32, g: impl FnOnce(&PidFd) -> R) -> KResult<R> {
     Ok(g(f.node.as_any().downcast_ref::<PidFd>().unwrap()))
 }
 
-pub fn pid_of(fd: i32) -> KResult<u32> {
-    with(fd, |p| p.pid)
+/// The number of its process, for waiting: ECHILD once that is reaped, as
+/// the number may be another's by then.
+pub fn waitable(fd: i32) -> KResult<u32> {
+    with(fd, |p| p.unreaped())?.map(|p| p.pid).ok_or(ECHILD)
 }
 
 impl Node for PidFd {
     /// Pid and NSpid as the reader sees them: -1 once reaped, 0 when not
     /// visible in the reader's namespace.
     fn fdinfo(&self) -> alloc::string::String {
-        let p = self
-            .proc
-            .upgrade()
-            .filter(|p| crate::task::find_process(p.pid).is_some_and(|q| Arc::ptr_eq(&q, p)));
-        let Some(p) = p else {
+        let Some(p) = self.unreaped() else {
             return "Pid:\t-1\nNSpid:\t-1\n".into();
         };
         if crate::pidns::current().nr(p.pid) == 0 {

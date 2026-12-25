@@ -171,6 +171,10 @@ pub struct Ancillary {
     pub fds: Vec<Arc<crate::fd::File>>,
     /// SCM_CREDENTIALS (pid, uid, gid), delivered when SO_PASSCRED is set.
     pub cred: Option<[u32; 3]>,
+    /// SCM_PIDFD: the sender, when SO_PASSPIDFD is set.
+    pub pidfd: Option<crate::pidfd::PidRef>,
+    /// SCM_INQ, the last one: what is left to read, when SO_INQ is set.
+    pub inq: Option<u32>,
     /// Other control messages, received or to send: (level, type, data).
     pub extra: Vec<(i32, i32, Vec<u8>)>,
     /// When the data received arrived (CLOCK_REALTIME ns), if known.
@@ -251,6 +255,11 @@ pub trait SocketOps: Send + Sync {
     fn peername(&self) -> KResult<SockAddr>;
     fn setsockopt(&self, level: i32, name: i32, val: &[u8]) -> KResult<()>;
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>>;
+    /// Its peer's supplementary groups and process (SO_PEERGROUPS,
+    /// SO_PEERPIDFD).
+    fn peer(&self) -> Option<(Vec<u32>, crate::pidfd::PidRef)> {
+        None
+    }
     /// Its socket filter (SO_ATTACH_FILTER).
     fn filter(&self) -> Option<&super::filter::SockFilter> {
         None
