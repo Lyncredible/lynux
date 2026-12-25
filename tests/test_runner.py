@@ -46,6 +46,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("2 failed", output)
 
+    def test_programs(self):
+        # Of the test programs, only those a test names are in its image.
+        run.test("one", "init=/tests/one")
+        run.test("sh", "init=/bin/sh -- /tests/a.sh", script=[("$", "/tests/two x\n")])
+        os.makedirs(os.path.join(run.ROOT, "tests/user"))
+        with open(os.path.join(run.ROOT, "tests/user/one.c"), "w") as f:
+            f.write('execl("/tests/three", 0);')
+        self.assertEqual(run.programs(run.TESTS["one"]), ({"one", "three"}, False))
+        self.assertEqual(run.programs(run.TESTS["sh"]), ({"a.sh", "two"}, True))
+
     def test_skips_alone_do_not_pass(self):
         run.test("optional", "", needs=os.path.join(run.ROOT, "tool"))
         run.test("online", "", live=True)

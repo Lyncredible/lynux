@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write a cpio newc archive from a directory (hard links share data).
 
-Usage: mkcpio.py SRC_DIR OUT.cpio
+Usage: mkcpio.py SRC_DIR OUT.cpio [SKIP_REGEX]
+Paths (relative to SRC_DIR) that match SKIP_REGEX from the start are left out.
 Ownership is forced to root.
 """
-import os, stat, sys
+import os, re, stat, sys
 
 
 def hdr(ino, mode, nlink, mtime, size, rdev, namesize):
@@ -16,7 +17,7 @@ def pad(n):
     return b"\0" * ((4 - n % 4) % 4)
 
 
-def main(src, out):
+def main(src, out, skip=None):
     seen = {}
     with open(out, "wb") as o:
         def emit(name, st, data, ino, nlink):
@@ -33,6 +34,8 @@ def main(src, out):
             entries += [os.path.normpath(os.path.join(rel, f)) for f in sorted(filenames)]
             entries += [os.path.normpath(os.path.join(rel, d)) for d in dirnames
                         if os.path.islink(os.path.join(dirpath, d))]
+            if skip:
+                entries = [e for e in entries if not re.match(skip, e)]
             for e in entries:
                 p = os.path.join(src, e)
                 st = os.lstat(p)
@@ -54,4 +57,4 @@ def main(src, out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(*sys.argv[1:4])

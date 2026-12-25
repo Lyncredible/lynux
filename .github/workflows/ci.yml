@@ -4,29 +4,50 @@ on:
   push:
     branches: [main]
 
+# A newer push makes the run of an older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # Changes to documentation only (against the merge commit's or the
+      # push's first parent) need no build or tests.
+      - name: Look for code changes
+        id: diff
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qv '\.md$'; then
+            echo code=1 >>"$GITHUB_OUTPUT"
+          fi
       - name: Enable KVM
+        if: steps.diff.outputs.code
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Install packages
+        if: steps.diff.outputs.code
         run: |
           # Only Ubuntu's archive is needed; third-party repos on the runner
           # (e.g. packages.microsoft.com) sometimes fail and abort update.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           tools/host-packages.sh
       - name: Toolchain
+        if: steps.diff.outputs.code
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+        if: steps.diff.outputs.code
       - name: Lint
+        if: steps.diff.outputs.code
         run: make lint
       - name: Test
+        if: steps.diff.outputs.code
         env:
           LYNUX_ACCEL: kvm
         run: make test

@@ -9,7 +9,8 @@ Mounts and boots from ext2/ext3/ext4 on virtio-blk, whole disk or an MBR/GPT par
 ## Quick start
 ```
 make build          # kernel: target/x86_64-unknown-none/release/lynux
-make test           # boot tests in QEMU (KVM if available)
+make test           # boot tests in QEMU (KVM if available), in parallel
+tests/run.py --changed   # after make: only the tests for what differs from main
 make test-abi       # compare chsh and GNU coreutils on Linux and Lynux (KVM)
 make run CMDLINE=…  # boot interactively
 ```

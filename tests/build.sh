@@ -8,12 +8,11 @@ python3 tools/mkcpio.py build/vfs build/vfs.cpio
 
 # Static user test programs -> build/user.cpio
 rm -rf build/user && mkdir -p build/user/bin
-for src in tests/user/*.c; do
-  name=$(basename "$src" .c)
-  # A first line "// cflags: ..." replaces -static (e.g. -static-pie).
-  link=$(sed -n '1s|^// cflags: ||p' "$src")
-  gcc ${link:--static} -O2 -Wall -Wno-unused-result -o "build/user/bin/$name" "$src" -lpthread -lutil
-done
+# A first line "// cflags: ..." replaces -static (e.g. -static-pie).
+printf '%s\n' tests/user/*.c | xargs -P "$(nproc)" -I{} sh -ec '
+  link=$(sed -n "1s|^// cflags: ||p" "$1")
+  gcc ${link:--static} -O2 -Wall -Wno-unused-result -o "build/user/bin/$(basename "$1" .c)" "$1" -lpthread -lutil
+' sh {}
 python3 tools/mkcpio.py build/user build/user.cpio
 
 # Rootfs from host distro binaries -> build/rootfs-base.cpio
@@ -42,6 +41,10 @@ rm -rf $F/src && git init -q -b main $F/src && cp tests/data/zsh-plugin/plugin.z
   git clone -q --bare $F/src $F/www/plugin.git && git -C $F/www/plugin.git update-server-info && rm -rf $F/src
 cp $F/ca.pem build/rootfs-base/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-base build/rootfs-base.cpio
+# The same without the test programs (tests/run.py adds those a test uses),
+# and without the distro's files either.
+python3 tools/mkcpio.py build/rootfs-base build/rootfs-base-sys.cpio 'tests/[^.]*$'
+python3 tools/mkcpio.py build/rootfs-base build/rootfs-base-bare.cpio 'tests/[^.]*$|usr/.*/'
 
 # Extra workloads rootfs (large): reused only if a previous build completed
 # with the same manifests, overlay and builder (stamp: contents, modes, symlink targets).
@@ -56,3 +59,4 @@ rm -rf build/rootfs-extra/tests && mkdir -p build/rootfs-extra/tests
 cp tests/scripts/*.sh tests/scripts/*.py build/user/bin/* build/fixture/ca.pem build/rootfs-extra/tests/
 mv build/rootfs-extra/tests/ca.pem build/rootfs-extra/tests/fixture-ca.pem
 python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra.cpio
+python3 tools/mkcpio.py build/rootfs-extra build/rootfs-extra-sys.cpio 'tests/[^.]*$'
