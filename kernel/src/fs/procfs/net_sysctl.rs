@@ -178,7 +178,7 @@ fn store(path: &str, new: String) -> KResult<()> {
         "ipv6/conf/all/forwarding" => Some("ipv6"),
         _ => None,
     };
-    let dirs = if fam.is_some() {
+    let dirs = if fam.is_some() || path.starts_with("ipv6/conf/all/") {
         devs("conf")
     } else {
         Vec::new()
@@ -218,6 +218,22 @@ fn store(path: &str, new: String) -> KResult<()> {
         if let (Some(m), Ok(v)) = (mem, new.parse()) {
             m.store(v, core::sync::atomic::Ordering::Relaxed);
         }
+    }
+    // addrconf_disable_ipv6, addrconf_sysctl_addr_gen_mode: all is for each.
+    let key = path
+        .strip_prefix("ipv6/conf/")
+        .and_then(|p| p.split_once('/'));
+    if let Some((dev, key @ ("disable_ipv6" | "addr_gen_mode"))) = key {
+        let fresh = m.get(path).map_or("0", |v| v.as_str()) != new;
+        if dev == "all" {
+            for d in &dirs {
+                m.insert(format!("ipv6/conf/{d}/{key}"), new.clone());
+            }
+        }
+        m.insert(path.into(), new);
+        drop(m);
+        ns.conf6_changed(fresh && key == "addr_gen_mode");
+        return Ok(());
     }
     m.insert(path.into(), new);
     Ok(())

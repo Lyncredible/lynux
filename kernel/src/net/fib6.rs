@@ -417,7 +417,7 @@ fn lo(links: &[Link]) -> u32 {
 /// addrconf_f6i_alloc).
 pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
     let mut v: Vec<Entry> = Vec::new();
-    for l in links.iter().filter(|l| l.up) {
+    for l in links.iter().filter(|l| l.up && l.ipv6) {
         let own = |ip, plen| Entry {
             proto: PROTO_KERNEL,
             metric: OWN_METRIC,
@@ -444,6 +444,9 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
             {
                 v.push(e);
             }
+            if !a.usable() {
+                continue;
+            }
             v.push(Entry {
                 table: LOCAL_TABLE,
                 ty: LOCAL,
@@ -459,7 +462,13 @@ pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
 /// on interface `oif` (ipv6_chk_addr).
 fn is_own(links: &[Link], ip: Ipv6Addr, oif: u32) -> bool {
     let near = ip.is_unicast_link_local() || ip.is_loopback();
-    (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(a, _)| a == ip))
+    (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(o, a)| o == ip && a.usable()))
+}
+
+/// The same, but `ip` may still be in the check for duplicates.
+fn is_given(links: &[Link], ip: Ipv6Addr, oif: u32) -> bool {
+    let near = ip.is_unicast_link_local() || ip.is_loopback();
+    (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(o, _)| o == ip))
 }
 
 /// The scope of an address, as __ipv6_addr_src_scope.
@@ -495,7 +504,7 @@ fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
     let want = scope(dst);
     let mut best = None;
     for l in (links.iter()).filter(|l| l.up && (!near || l.index == oif)) {
-        for (ip, a) in v6s(l) {
+        for (ip, a) in v6s(l).filter(|(_, a)| a.usable()) {
             let s = scope(ip);
             let common = (ip.to_bits() ^ dst.to_bits()).leading_zeros();
             let score = (
@@ -518,7 +527,7 @@ fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
 /// Check a new route's gateway and give its interface (ip6_validate_gw).
 fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32> {
     let mut oif = e.oif;
-    if oif != 0 && is_own(links, gw, oif) {
+    if oif != 0 && is_given(links, gw, oif) {
         return Err(EINVAL);
     }
     if !gw.is_unicast_link_local() {
@@ -543,7 +552,7 @@ fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32>
         }
     }
     let l = links.iter().find(|l| l.index == oif).ok_or(EINVAL)?;
-    if is_lo(l) || is_own(links, gw, oif) {
+    if is_lo(l) || is_given(links, gw, oif) {
         return Err(EINVAL);
     }
     Ok(oif)
@@ -573,6 +582,9 @@ fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> KResult<()> {
             e.oif = check_gw(links, fib, e, gw)?;
         }
         let l = link(e.oif).ok_or(ENODEV)?;
+        if !l.ipv6 {
+            return Err(EACCES);
+        }
         if !l.up {
             return Err(ENETDOWN);
         }

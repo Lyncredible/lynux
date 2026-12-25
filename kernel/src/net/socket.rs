@@ -1302,24 +1302,22 @@ impl InetSocket {
             addr: st.bound,
             port: st.port,
         };
-        if let Some(h) = st.handle {
-            // It lost its port to a disconnect.
-            let u = s.sockets.get_mut::<udp::Socket>(h);
-            u.rebind(ep);
-            u.set_only(self.only(st));
-            self.mc_sync(st);
-            return Ok(h);
-        }
-        let mut u = Self::new_udp();
-        u.bind(ep).map_err(|_| EADDRINUSE)?;
+        let h = match st.handle {
+            Some(h) => h, // it lost its port to a disconnect
+            None => {
+                let h = s.sockets.add(Self::new_udp());
+                s.errors.insert(h, Arc::downgrade(&self.errors));
+                *st.handle.insert(h)
+            }
+        };
+        let u = s.sockets.get_mut::<udp::Socket>(h);
+        u.rebind(ep);
         // Alike sockets: an IPv4 one first, then the newest.
         static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         u.set_only(self.only(st));
         u.set_rank((!self.v6 as u64) << 63 | seq);
-        let h = s.sockets.add(u);
-        s.errors.insert(h, Arc::downgrade(&self.errors));
-        st.handle = Some(h);
+        self.errors.set_only(self.only(st));
         self.mc_sync(st);
         Ok(h)
     }
@@ -2300,8 +2298,6 @@ impl InetSocket {
         self.epoch.load(core::sync::atomic::Ordering::Relaxed) == c.epoch
     }
 
-    /// tcp_disconnect: a fresh socket again, but for its options, a port
-    /// given to bind, and an error to report.
     /// A socket bound to ::ffff:0.0.0.0 keeps the address it connected from
     /// (SOCK_BINDADDR_LOCK).
     fn keep_local(&self, st: &mut St) {
@@ -2315,6 +2311,8 @@ impl InetSocket {
         }
     }
 
+    /// tcp_disconnect: a fresh socket again, but for its options, a port
+    /// given to bind, and an error to report.
     fn disconnect(&self, st: &mut St) {
         self.settle(st);
         let mut held = self.lo.take_all();
@@ -2920,7 +2918,6 @@ impl SocketOps for InetSocket {
             // The old address is gone all the same, as on Linux.
             .inspect_err(|_| (st.bound, st.mapped) = (None, false))?;
         st.v6only |= self.v6 && !mapped && bound.is_some();
-        self.errors.set_only(self.only_at(&st, bound));
         st.fixed = port != 0;
         st.bound = bound;
         st.stale = false;

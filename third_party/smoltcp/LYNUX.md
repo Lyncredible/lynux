@@ -23,6 +23,12 @@ Changes, so the driver can set each packet's TOS / traffic class:
   (SO_ATTACH_FILTER); a segment for no socket is reset even if a raw
   socket got a copy (`udp.rs`: likewise the port unreachable).
 - `src/socket/{tcp,udp}.rs`: `set_only`, the one IP version a socket takes.
+- `src/iface/interface/mod.rs`: its own addresses need no neighbour lookup;
+  `update_ip_addrs` keeps the neighbour cache if nothing changed;
+  `Interface::has_neighbor`.
+- `src/iface/interface/ipv6.rs`: duplicate address detection probes are
+  answered, solicited-node groups compared in full, and an advertisement is
+  about its target.
 - `src/socket/udp.rs`: `unbind` and `rebind`, for a disconnect.
 - `src/iface/interface/{mod,tcp}.rs`: `Interface::set_listeners`; a SYN to a
   full listener is dropped.
