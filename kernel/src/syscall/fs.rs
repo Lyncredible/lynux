@@ -1056,8 +1056,9 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     }
     p32(&mut b, 128, (s.rdev >> 8) as u32);
     p32(&mut b, 132, (s.rdev & 0xff) as u32);
-    p32(&mut b, 136, (s.dev >> 8) as u32);
-    p32(&mut b, 140, (s.dev & 0xff) as u32);
+    let dev = crate::fs::kdev(s.dev);
+    p32(&mut b, 136, (dev >> 20) as u32);
+    p32(&mut b, 140, (dev & 0xf_ffff) as u32);
     uaccess::write_bytes(buf, &b)?;
     Ok(0)
 }

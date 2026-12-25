@@ -139,6 +139,9 @@ const TIMES: u64 = ATTR_ATIME | ATTR_NODIRATIME;
 impl MntFlags {
     fn new(bits: u64, locks: u64, dev: u64, top: Option<Top>) -> Arc<MntFlags> {
         note_attrs(bits);
+        if dev != 0 {
+            *SB_USERS.lock().entry(dev).or_insert(0) += 1;
+        }
         Arc::new(MntFlags {
             bits: bits.into(),
             locks,
@@ -148,6 +151,14 @@ impl MntFlags {
     }
     pub fn of(i: &MountInfo, root: &Arc<dyn Node>) -> Arc<MntFlags> {
         MntFlags::new(i.attrs | i.ro as u64, 0, i.dev, Some(Top::of(root)))
+    }
+    /// The kernel's own mount of filesystem `dev`, which keeps it alive.
+    pub fn kernel(dev: u64) -> Arc<MntFlags> {
+        MntFlags::new(ATTR_INTERNAL, 0, dev, None)
+    }
+    /// `n`, on this mount, is its root.
+    pub fn is_root(&self, n: &Arc<dyn Node>) -> bool {
+        self.top.is_some_and(|t| t.key == key(n))
     }
     pub fn internal() -> Arc<MntFlags> {
         MntFlags::new(ATTR_INTERNAL, 0, 0, None)
@@ -202,6 +213,33 @@ impl MntFlags {
         note_attrs(attrs);
         self.bits.store(new, core::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// How many mount records (`MntFlags`, which open files hold too) each
+/// filesystem has; it ends with the last, as Linux's superblock.
+static SB_USERS: SpinLock<alloc::collections::BTreeMap<u64, usize>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Filesystem `dev` is mounted, or was and is still used.
+pub fn sb_live(dev: u64) -> bool {
+    SB_USERS.lock().contains_key(&dev)
+}
+
+impl Drop for MntFlags {
+    fn drop(&mut self) {
+        if self.dev == 0 {
+            return;
+        }
+        let mut u = SB_USERS.lock();
+        if let Some(n) = u.get_mut(&self.dev) {
+            *n -= 1;
+            if *n == 0 {
+                u.remove(&self.dev);
+                // Its read-only state goes with it.
+                set_sb_ro(self.dev, false);
+            }
+        }
     }
 }
 

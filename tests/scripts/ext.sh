@@ -71,6 +71,12 @@ basic)
   mount -t "$ty" /dev/vda /mnt
   [ "$(cat /mnt/persist/lazy)" = late-write ] || fail lazy-data
   rm /mnt/persist/lazy
+  # Read-only until unmounted, not for the next mount.
+  mount -o remount,ro /mnt
+  touch /mnt/ro 2>/dev/null && fail remount-ro
+  umount /mnt
+  mount -t "$ty" /dev/vda /mnt
+  touch /mnt/rw && rm /mnt/rw || fail rw-again
   umount /mnt
   grep -q /mnt /proc/mounts && fail still-mounted
   ;;

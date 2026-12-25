@@ -12,8 +12,10 @@ static NEXT_INO: AtomicU64 = AtomicU64::new(2);
 /// Those below are fixed (procfs, pipefs, devpts, cgroup2...).
 static NEXT_DEV: AtomicU64 = AtomicU64::new(0x20);
 
+/// The st_dev of a new filesystem without a device: major number 0.
 pub fn new_dev() -> u64 {
-    NEXT_DEV.fetch_add(1, Ordering::Relaxed)
+    let minor = NEXT_DEV.fetch_add(1, Ordering::Relaxed);
+    minor & 0xff | (minor & !0xff) << 12
 }
 
 struct Meta {

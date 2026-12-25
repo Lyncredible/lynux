@@ -40,6 +40,8 @@ static USAGE: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
 pub struct Fs {
     /// Its st_dev: each namespace has its own filesystem.
     pub dev: u64,
+    /// As long as the namespace, mounted or not (Linux mq_mnt).
+    _mnt: Arc<crate::fs::path::MntFlags>,
     dir: SpinLock<BTreeMap<String, Arc<Queue>>>,
     ino: u64,
     born: Timespec,
@@ -49,8 +51,10 @@ pub struct Fs {
 
 impl Fs {
     pub fn new() -> Arc<Fs> {
+        let dev = crate::fs::tmpfs::new_dev();
         Arc::new(Fs {
-            dev: crate::fs::tmpfs::new_dev(),
+            dev,
+            _mnt: crate::fs::path::MntFlags::kernel(dev),
             dir: SpinLock::new(BTreeMap::new()),
             ino: procfs_ino(),
             born: Timespec::now(),
