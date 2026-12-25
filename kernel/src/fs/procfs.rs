@@ -2873,7 +2873,7 @@ fn ns_mounts(pid: u32) -> Vec<(super::path::MountInfo, Arc<dyn Node>)> {
 }
 
 /// Filesystem-specific options shown after the generic ones.
-fn fs_options(fstype: &str, dev: u64, root: &Arc<dyn Node>) -> String {
+fn fs_options(fstype: &str, dev: u64) -> String {
     match fstype {
         "devpts" => crate::pty::show_options(dev),
         "tmpfs" => crate::fs::tmpfs::show_options(dev),
@@ -2881,14 +2881,14 @@ fn fs_options(fstype: &str, dev: u64, root: &Arc<dyn Node>) -> String {
             Some(m) if m != 0o755 => alloc::format!(",mode={m:o}"),
             _ => String::new(),
         },
-        "proc" => show_options(root),
+        "proc" => show_options(dev),
         _ => String::new(),
     }
 }
 
 fn mounts(pid: u32) -> String {
     let mut s = String::new();
-    for (m, root) in ns_mounts(pid) {
+    for (m, _) in ns_mounts(pid) {
         if m.target == "/" && m.fstype == "rootfs" {
             s += "rootfs / rootfs rw 0 0\n";
             continue;
@@ -2904,7 +2904,7 @@ fn mounts(pid: u32) -> String {
                 "rw"
             },
             path::attr_opts(m.attrs),
-            fs_options(&m.fstype, m.dev, &root)
+            fs_options(&m.fstype, m.dev)
         );
     }
     s
@@ -2929,9 +2929,7 @@ fn mountinfo(pid: u32) -> String {
         let sb = path::sb_ro(m.info.dev);
         let o = if m.info.ro || sb { "ro" } else { "rw" };
         let so = if sb { "ro" } else { "rw" };
-        // The device stat(2) reports for the mount's root, as statmount
-        // gives it (some mount records carry none).
-        let dev = m.root.stat().dev;
+        let dev = m.info.dev;
         s += &format!(
             "{} {} {}:{} {} {} {}{} - {} {} {}{}\n",
             m.id,
@@ -2945,7 +2943,7 @@ fn mountinfo(pid: u32) -> String {
             m.info.fstype,
             m.info.source,
             so,
-            fs_options(&m.info.fstype, m.info.dev, &m.root)
+            fs_options(&m.info.fstype, m.info.dev)
         );
     }
     s
@@ -4336,42 +4334,41 @@ pub fn parse_opt(key: &str, val: Option<&str>, o: &mut ProcOpts) -> KResult<()> 
     Ok(())
 }
 
-/// The options of each proc mount, by its root directory.
-static INSTANCES: crate::sync::SpinLock<Vec<(usize, alloc::sync::Weak<SpinLock<Opts>>)>> =
+/// The options of each proc filesystem, by its number (MountInfo.dev).
+static INSTANCES: crate::sync::SpinLock<Vec<(u64, alloc::sync::Weak<SpinLock<Opts>>)>> =
     crate::sync::SpinLock::new(Vec::new());
 
-fn instance(root: &Arc<dyn Node>) -> Option<Arc<SpinLock<Opts>>> {
-    let key = Arc::as_ptr(root) as *const () as usize;
+fn instance(dev: u64) -> Option<Arc<SpinLock<Opts>>> {
     let mut v = INSTANCES.lock();
     v.retain(|(_, w)| w.strong_count() > 0);
     v.iter()
-        .find(|(k, _)| *k == key)
+        .find(|(d, _)| *d == dev)
         .and_then(|(_, w)| w.upgrade())
 }
 
-/// A new proc mount with options `o`.
-pub fn new_instance(o: ProcOpts) -> Arc<dyn Node> {
+/// A new proc filesystem with options `o`: its root and number.
+pub fn new_instance(o: ProcOpts) -> (Arc<dyn Node>, u64) {
     let mut opts = Opts::default();
     opts.apply(o);
     let inst = Arc::new(SpinLock::new(opts));
     let r = root_with(inst.clone());
-    let key = Arc::as_ptr(&r) as *const () as usize;
-    INSTANCES.lock().push((key, Arc::downgrade(&inst)));
-    r
+    let dev = super::tmpfs::new_dev();
+    INSTANCES.lock().push((dev, Arc::downgrade(&inst)));
+    (r, dev)
 }
 
-/// remount of the proc mount whose root is `root`: apply the options
+/// remount of the proc filesystem `dev`: apply the options
 /// given, keep the rest (Linux proc_reconfigure).
-pub fn reconfigure(root: &Arc<dyn Node>, o: ProcOpts) {
-    if let Some(i) = instance(root) {
+pub fn reconfigure(dev: u64, o: ProcOpts) {
+    if let Some(i) = instance(dev) {
         i.lock().apply(o);
     }
 }
 
-/// The options of the proc mount whose root is `root`, as /proc/mounts
+/// The options of the proc filesystem `dev`, as /proc/mounts
 /// shows them.
-pub fn show_options(root: &Arc<dyn Node>) -> String {
-    let Some(i) = instance(root) else {
+pub fn show_options(dev: u64) -> String {
+    let Some(i) = instance(dev) else {
         return String::new();
     };
     let o = *i.lock();
@@ -8132,9 +8129,10 @@ fn sys_dir() -> Arc<dyn Node> {
 pub fn mount_proc() {
     let r = super::path::root();
     if let Ok(dir) = r.lookup("proc") {
+        let (fs, dev) = new_instance(ProcOpts::default());
         super::path::mount(
             dir,
-            new_instance(ProcOpts::default()),
+            fs,
             super::path::MountInfo {
                 root: "/".into(),
                 source: "proc".into(),
@@ -8142,7 +8140,7 @@ pub fn mount_proc() {
                 fstype: "proc".into(),
                 ro: false,
                 attrs: 0,
-                dev: 0,
+                dev,
             },
         );
     }

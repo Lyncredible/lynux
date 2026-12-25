@@ -223,17 +223,18 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             return Err(EINVAL);
         }
         let info = path::mount_of(&t.node).ok_or(EINVAL)?;
+        let dev = t.mnt.dev();
         let target = path::abs_path(&path::root_path(), &t.path);
         // MS_BIND: this mount's flag only. Otherwise the superblock too.
         if flags & MS_BIND == 0 {
-            path::sb_admin(info.dev)?;
-            if ro && !path::sb_ro(info.dev) && path::sb_has_writers(info.dev) {
+            path::sb_admin(dev)?;
+            if ro && !path::sb_ro(dev) && path::sb_has_writers(dev) {
                 return Err(EBUSY);
             }
             // tmpfs: new size and inode limits from the data string.
             if crate::fs::tmpfs::is_tmpfs(&t.node) {
                 let o = data_opts("tmpfs", data)?;
-                crate::fs::tmpfs::reconfigure(info.dev, o.pages, o.inodes, o.inode64)
+                crate::fs::tmpfs::reconfigure(dev, o.pages, o.inodes, o.inode64)
                     .map_err(|_| EINVAL)?;
             }
             if let Some(fs) = ext2::fs_of(&t.node) {
@@ -241,13 +242,13 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             // devpts: the options become those given (defaults otherwise).
             if info.fstype == "devpts" {
-                crate::pty::reconfigure(info.dev, data_opts("devpts", data)?.pts);
+                crate::pty::reconfigure(dev, data_opts("devpts", data)?.pts);
             }
             // proc: the options given change, the rest stay.
             if info.fstype == "proc" {
-                crate::fs::procfs::reconfigure(&t.node, data_opts("proc", data)?.proc);
+                crate::fs::procfs::reconfigure(dev, data_opts("proc", data)?.proc);
             }
-            path::set_sb_ro(info.dev, ro);
+            path::set_sb_ro(dev, ro);
         }
         let was = path::mounts()
             .into_iter()
@@ -282,7 +283,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
     }
     if flags & MS_BIND != 0 {
         let s = lookup_at(AT_FDCWD, &spath, true)?;
-        let dev = s.node.stat().dev;
+        let dev = s.mnt.dev();
         let from = super::mountapi::ns_path(&s.path);
         if !path::is_ours(&s.mnt) {
             return Err(EINVAL);
@@ -317,7 +318,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
 }
 
 /// A new instance of filesystem `ty` from `spath` (a block device for
-/// ext*): its root, st_dev and whether it is read-only. `init`: the caller
+/// ext*): its root, number (MountInfo.dev) and whether it is read-only. `init`: the caller
 /// is admin in the initial user namespace.
 pub(super) fn new_fs(
     ty: &str,
@@ -401,12 +402,16 @@ pub(super) fn new_fs(
         }
         // Kernel-internal (SB_NOUSER).
         "sockfs" | "pipefs" => return Err(EINVAL),
-        "proc" => (crate::fs::procfs::new_instance(opts.proc), 0),
-        "sysfs" => (crate::fs::sysfs::build(), 0),
-        "cgroup2" => (crate::cgroup::mount_root(), 0),
+        "proc" => crate::fs::procfs::new_instance(opts.proc),
+        "sysfs" => {
+            let r = crate::fs::sysfs::instance();
+            let dev = r.stat().dev;
+            (r, dev)
+        }
+        "cgroup2" => (crate::cgroup::mount_root(), crate::cgroup::DEV),
         "mqueue" => {
             let fs = t_ipc_mq();
-            (crate::mqueue::root(&fs), 0)
+            (crate::mqueue::root(&fs), fs.dev)
         }
         "devpts" => {
             let dev = crate::fs::tmpfs::new_dev();
@@ -429,7 +434,7 @@ pub fn sys_umount2(target: u64, flags: u32) -> KResult<u64> {
     let tpath = uaccess::read_cstr(target, 4096)?;
     let mut t = lookup_at(AT_FDCWD, &tpath, true)?;
     // The topmost mount there (pivot_root(".", ".") stacks the old root).
-    t.node = path::topmost(t.node);
+    t.node = path::topmost(t.node, &t.mnt);
     path::mount_of(&t.node).ok_or(EINVAL)?;
     let at = path::abs_path(&path::root_path(), &t.path);
     let detach = flags & MNT_DETACH != 0;
@@ -759,7 +764,7 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
             return Err(EINVAL);
         }
         let fp = f.cur_path();
-        let fdev = f.node.stat().dev;
+        let fdev = f.mnt().dev();
         entries
             .iter()
             .rev()
@@ -797,7 +802,7 @@ pub fn sys_statmount(req_ptr: u64, buf: u64, bufsize: usize, flags: u32) -> KRes
     let mask = req.param & STATMOUNT_SUPPORTED;
     put64(&mut out, 8, mask);
     if mask & STATMOUNT_SB_BASIC != 0 {
-        let dev = entry.root.stat().dev;
+        let dev = entry.info.dev;
         let major = ((dev >> 8) & 0xfff | (dev >> 32) & !0xfff) as u32;
         let minor = (dev & 0xff | (dev >> 12) & !0xff) as u32;
         let sf = statfs_of(&entry.root);

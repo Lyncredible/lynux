@@ -68,7 +68,8 @@ pub struct MountInfo {
     pub ro: bool,
     /// Its other flags, as MOUNT_ATTR_ bits.
     pub attrs: u64,
-    /// st_dev of the mounted filesystem.
+    /// Which filesystem (superblock) is mounted: its st_dev; mounts of the
+    /// same one share it.
     pub dev: u64,
     /// The directory of the filesystem mounted here ("/" unless a bind of
     /// a subdirectory): mountinfo's root field.
@@ -104,6 +105,7 @@ pub struct MntFlags {
     /// user namespace got the mount; the access time field stands for all
     /// the access time flags, which can't change at all. Copies keep them.
     locks: u64,
+    /// MountInfo.dev; 0 if internal.
     dev: u64,
     /// The mount's root directory; None if internal.
     top: Option<Top>,
@@ -157,6 +159,18 @@ impl MntFlags {
     /// The mount's own flags, whatever its superblock's.
     fn own(&self) -> u64 {
         self.bits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn dev(&self) -> u64 {
+        self.dev
+    }
+    /// st_dev of a file found on this mount to have `dev`: every proc mount
+    /// is a filesystem of its own, over the same files.
+    pub fn seen_dev(&self, dev: u64) -> u64 {
+        if dev == super::procfs::PROC_DEV && self.dev != 0 {
+            self.dev
+        } else {
+            dev
+        }
     }
     /// The flags in effect: read-only too if the superblock is.
     pub fn get(&self) -> u64 {
@@ -377,7 +391,7 @@ impl MntNs {
                     fstype: "rootfs".into(),
                     ro: false,
                     attrs: 0,
-                    dev: 0,
+                    dev: root().stat().dev,
                 })
             },
             |r| r.1.clone(),
@@ -949,14 +963,18 @@ fn key(n: &Arc<dyn Node>) -> (u64, u64) {
     (s.dev, s.ino)
 }
 
-fn mounted_on(n: &Arc<dyn Node>) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
+/// The topmost mount on directory `n` of filesystem `dev` (`MntFlags::dev`:
+/// the nodes of all proc mounts look the same).
+fn mounted_on(n: &Arc<dyn Node>, dev: u64) -> Option<(Arc<dyn Node>, Arc<MntFlags>)> {
     let k = key(n);
+    // 0: not known.
+    let on = |p: u64| p == dev || p == 0 || dev == 0;
     table()
         .mounts
         .lock()
         .iter()
         .rev()
-        .find(|m| key(&m.point) == k)
+        .find(|m| on(m.parent.dev) && key(&m.point) == k)
         .map(|m| (m.root.clone(), m.flags.clone()))
 }
 
@@ -1336,7 +1354,9 @@ fn walk(
             comps.pop();
             // Into what covers it, as for any other name.
             let mut hops = Hops::default();
-            while let Some((m, f)) = mounted_on(&cur).filter(|(_, f)| !Arc::ptr_eq(f, &mnt)) {
+            while let Some((m, f)) =
+                mounted_on(&cur, mnt.dev).filter(|(_, f)| !Arc::ptr_eq(f, &mnt))
+            {
                 if no_xdev {
                     return Err(EXDEV);
                 }
@@ -1408,12 +1428,13 @@ fn walk(
             continue;
         }
         let mut hops = Hops::default();
-        while let Some((m, f)) = mounted_on(&child) {
+        while let Some((m, f)) = mounted_on(&child, mnt.dev) {
             if no_xdev {
                 return Err(EXDEV); // into a mount
             }
+            let own = f.dev == mnt.dev && key(&m) == key(&child);
             mnt = f;
-            if key(&m) == key(&child) {
+            if own {
                 break; // stacked on itself
             }
             hops.next()?;
@@ -1519,12 +1540,13 @@ pub fn root_path() -> String {
     crate::task::current().fs().lock().root_path.clone()
 }
 
-/// The topmost mount stacked on `n` (umount's LOOKUP_MOUNTPOINT).
-pub fn topmost(n: Arc<dyn Node>) -> Arc<dyn Node> {
-    let mut n = n;
+/// The topmost mount stacked on `n`, which is on `mnt` (umount's
+/// LOOKUP_MOUNTPOINT).
+pub fn topmost(n: Arc<dyn Node>, mnt: &MntFlags) -> Arc<dyn Node> {
+    let (mut n, mut dev) = (n, mnt.dev);
     for _ in 0..64 {
-        match mounted_on(&n) {
-            Some((r, _)) if key(&r) != key(&n) => n = r,
+        match mounted_on(&n, dev) {
+            Some((r, f)) if f.dev != dev || key(&r) != key(&n) => (n, dev) = (r, f.dev),
             _ => break,
         }
     }
