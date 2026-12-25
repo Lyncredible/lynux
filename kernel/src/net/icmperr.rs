@@ -118,8 +118,14 @@ impl Errors {
         match (level, name) {
             (0, IP_RECVERR) => st.on[0] = v != 0,
             (41, IPV6_RECVERR) => st.on[1] = v != 0,
-            (0, 10) => return st.dont[0] = v == 0,
-            (41, 23) => return st.dont[1] = v == 0,
+            (0, 10) => {
+                st.dont[0] = v == 0;
+                return;
+            }
+            (41, 23) => {
+                st.dont[1] = v == 0;
+                return;
+            }
             _ => return,
         }
         if v == 0 {
@@ -254,15 +260,22 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
     let ip = b.get(8..)?;
     let (src, dst, header): (IpAddress, IpAddress, usize) = match m.src {
         IpAddress::Ipv4(_) => {
-            let a = |o: usize| Some(Ipv4Address::from(<[u8; 4]>::try_from(ip.get(o..o + 4)?).ok()?));
+            let a = |o: usize| {
+                Some(Ipv4Address::from(
+                    <[u8; 4]>::try_from(ip.get(o..o + 4)?).ok()?,
+                ))
+            };
             if *ip.get(9)? != UDP {
                 return None;
             }
             (a(12)?.into(), a(16)?.into(), (ip[0] & 15) as usize * 4)
         }
         IpAddress::Ipv6(_) => {
-            let a =
-                |o: usize| Some(Ipv6Address::from(<[u8; 16]>::try_from(ip.get(o..o + 16)?).ok()?));
+            let a = |o: usize| {
+                Some(Ipv6Address::from(
+                    <[u8; 16]>::try_from(ip.get(o..o + 16)?).ok()?,
+                ))
+            };
             if *ip.get(6)? != UDP {
                 return None;
             }
@@ -274,7 +287,10 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
     let data = udp.get(8..)?.to_vec();
     let (errno, hard, info) = match (m.src, ty) {
         (IpAddress::Ipv4(_), 3) => {
-            let (e, hard) = V4.get(code as usize).copied().unwrap_or((EHOSTUNREACH, false));
+            let (e, hard) = V4
+                .get(code as usize)
+                .copied()
+                .unwrap_or((EHOSTUNREACH, false));
             (e, hard, if code == 4 { rest & 0xffff } else { 0 })
         }
         (IpAddress::Ipv4(_), 11) => (EHOSTUNREACH, false, 0),

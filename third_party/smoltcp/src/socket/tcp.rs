@@ -1563,8 +1563,13 @@ impl<'a> Socket<'a> {
         Info {
             stats: self.stats,
             rto: self.rtte.retransmission_timeout().total_millis() as u32,
-            in_flight: self.unacked.len() as u32,
-            resent: if lost {
+            // Closed: nothing more is waited for.
+            in_flight: if self.state == State::Closed {
+                0
+            } else {
+                self.unacked.len() as u32
+            },
+            resent: if lost && self.state != State::Closed {
                 let resent = |&&(end, _): &&(TcpSeqNumber, bool)| end <= self.remote_last_seq;
                 self.unacked.iter().take_while(resent).count() as u32
             } else {
@@ -1611,10 +1616,6 @@ impl<'a> Socket<'a> {
         }
 
         self.state = state;
-        if state == State::Closed {
-            // Lynux: nothing more is waited for (TCP_INFO).
-            self.unacked.clear();
-        }
 
         #[cfg(feature = "async")]
         {

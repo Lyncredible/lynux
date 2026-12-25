@@ -882,8 +882,6 @@ impl Stack {
         self.orphans.push((h, held));
     }
 
-    /// Stamp sockets whose receive queue has become non-empty; forget the
-    /// empty and the removed ones.
     /// Give the ICMP errors received to the UDP sockets they are for.
     fn icmp_errors(&mut self) -> bool {
         let got = self.iface.take_icmp_errors();
@@ -896,7 +894,10 @@ impl Stack {
             // The socket a datagram back would go to: a connected one first.
             let mut to: Option<alloc::sync::Arc<icmperr::Errors>> = None;
             for (&h, w) in &self.errors {
-                let at = self.sockets.get::<smoltcp::socket::udp::Socket>(h).endpoint();
+                let at = self
+                    .sockets
+                    .get::<smoltcp::socket::udp::Socket>(h)
+                    .endpoint();
                 if at.port != e.from.port || at.addr.is_some_and(|a| a != e.from.addr) {
                     continue;
                 }
@@ -914,6 +915,8 @@ impl Stack {
         any
     }
 
+    /// Stamp sockets whose receive queue has become non-empty; forget the
+    /// empty and the removed ones.
     fn note_arrivals(&mut self) {
         use smoltcp::socket::Socket;
         let t = crate::arch::time::realtime_ns();
