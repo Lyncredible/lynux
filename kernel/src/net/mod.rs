@@ -92,6 +92,8 @@ pub struct Stack {
 /// not yet accepted.
 pub struct ListenQ {
     pub ep: smoltcp::wire::IpListenEndpoint,
+    /// The IP version it takes, if not both.
+    pub only: Option<smoltcp::wire::IpVersion>,
     pub tune: socket::Tune,
     /// listen(2) backlog: connections queued before further SYNs are dropped.
     pub max: usize,
@@ -794,13 +796,14 @@ impl Stack {
                 if t.listen(q.ep).is_err() {
                     break;
                 }
+                t.set_only(q.only);
                 let h = socks.add(t);
                 q.tune.note_user_timeout(user_to, h);
                 q.handles.push(h);
             }
         }
         self.iface
-            .set_listeners(self.listen_q.values().map(|q| q.ep));
+            .set_listeners(self.listen_q.values().map(|q| (q.ep, q.only)));
     }
 
     /// Linux TCP timeouts, which smoltcp's single socket timeout (counted

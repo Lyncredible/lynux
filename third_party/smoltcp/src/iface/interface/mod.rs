@@ -136,7 +136,7 @@ pub struct InterfaceInner {
     /// Lynux: see `Interface::take_icmp_errors`.
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
-    listeners: alloc::vec::Vec<crate::wire::IpListenEndpoint>,
+    listeners: alloc::vec::Vec<Listener>,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -223,15 +223,19 @@ impl InterfaceInner {
     }
 }
 
+/// Lynux: see `Interface::set_listeners`.
+type Listener = (crate::wire::IpListenEndpoint, Option<IpVersion>);
+
 impl Interface {
     /// Lynux: the ICMP errors received since the last call.
     pub fn take_icmp_errors(&mut self) -> alloc::vec::Vec<IcmpError> {
         core::mem::take(&mut self.inner.icmp_errors)
     }
 
-    /// Lynux: where connections are listened for. A SYN to one of these that
+    /// Lynux: where connections are listened for, and the only IP version
+    /// taken there, if not both. A SYN to one of these that
     /// no socket takes is dropped, not refused: the queue is full.
-    pub fn set_listeners(&mut self, at: impl Iterator<Item = crate::wire::IpListenEndpoint>) {
+    pub fn set_listeners(&mut self, at: impl Iterator<Item = Listener>) {
         self.inner.listeners.clear();
         self.inner.listeners.extend(at);
     }

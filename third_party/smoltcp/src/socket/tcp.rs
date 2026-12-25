@@ -14,7 +14,7 @@ use crate::socket::{Context, PollAt};
 use crate::storage::{Assembler, RingBuffer};
 use crate::time::{Duration, Instant};
 use crate::wire::{
-    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
+    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, TCP_HEADER_LEN, TcpControl,
     TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
@@ -581,6 +581,8 @@ pub struct Socket<'a> {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Lynux: see `set_only`.
+    only: Option<IpVersion>,
     /// Lynux: where each segment not yet acknowledged ends, and whether it
     /// is a SYN.
     unacked: alloc::collections::VecDeque<(TcpSeqNumber, bool)>,
@@ -711,6 +713,7 @@ impl<'a> Socket<'a> {
             timeout: None,
             keep_alive: None,
             hop_limit: None,
+            only: None,
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
             filter: None,
@@ -1551,6 +1554,11 @@ impl<'a> Socket<'a> {
         self.rx_fin_received
     }
 
+    /// Lynux: take connections over this IP version only.
+    pub fn set_only(&mut self, only: Option<IpVersion>) {
+        self.only = only;
+    }
+
     /// Lynux: the peer answered the SYN; else a closed socket never was
     /// connected.
     pub fn synchronized(&self) -> bool {
@@ -1791,6 +1799,7 @@ impl<'a> Socket<'a> {
                 Some(addr) => ip_repr.dst_addr() == addr,
                 None => true,
             };
+            let addr_ok = addr_ok && self.only.is_none_or(|v| v == ip_repr.version());
             addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
         }
     }

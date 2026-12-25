@@ -8,7 +8,7 @@ use crate::socket::PollAt;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::storage::Empty;
-use crate::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, UdpRepr};
+use crate::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, UdpRepr};
 
 /// Metadata for a sent or received UDP packet.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -124,6 +124,8 @@ pub struct Socket<'a> {
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// Lynux: see `set_only`.
+    only: Option<IpVersion>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -140,6 +142,7 @@ impl<'a> Socket<'a> {
             rx_buffer,
             tx_buffer,
             hop_limit: None,
+            only: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -185,6 +188,11 @@ impl<'a> Socket<'a> {
     /// Take datagrams only from `peer`, sent to the local address given.
     pub fn set_peer(&mut self, peer: Option<(IpEndpoint, Option<IpAddress>)>) {
         self.peer = peer;
+    }
+
+    /// Lynux: take datagrams over this IP version only.
+    pub fn set_only(&mut self, only: Option<IpVersion>) {
+        self.only = only;
     }
 
     /// Rank this socket among those that match a datagram equally well.
@@ -515,6 +523,9 @@ impl<'a> Socket<'a> {
             return false;
         }
         if self.endpoint.port != repr.dst_port {
+            return false;
+        }
+        if self.only.is_some_and(|v| v != ip_repr.version()) {
             return false;
         }
         if self.endpoint.addr.is_some()

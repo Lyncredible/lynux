@@ -50,8 +50,10 @@ impl InterfaceInner {
         }
 
         // Lynux: see `Interface::set_listeners`.
-        let full = |l: &IpListenEndpoint| {
-            l.port == tcp_repr.dst_port && l.addr.is_none_or(|a| a == dst_addr)
+        let full = |(l, only): &(IpListenEndpoint, Option<IpVersion>)| {
+            l.port == tcp_repr.dst_port
+                && l.addr.is_none_or(|a| a == dst_addr)
+                && only.is_none_or(|v| v == dst_addr.version())
         };
         if tcp_repr.control == TcpControl::Syn
             && tcp_repr.ack_number.is_none()
