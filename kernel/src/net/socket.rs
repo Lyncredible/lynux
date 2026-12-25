@@ -3092,6 +3092,7 @@ impl Drop for InetSocket {
                     while u.can_recv() {
                         discard(u);
                     }
+                    s.errors.remove(&h);
                     s.sockets.remove(h);
                 }
             }
