@@ -22,6 +22,7 @@ pub mod procnet;
 pub mod ra;
 pub mod reuse;
 pub mod rtnotify;
+mod rules;
 pub mod scope;
 
 /// Live sockets of every kind (Linux's sock_inode_cache objects).
@@ -230,7 +231,9 @@ pub struct NetNs {
     asks: SpinLock<Vec<Vec<u8>>>,
     /// Counts the address lists made for the stack, under `links`.
     addrs_made: core::sync::atomic::AtomicU64,
-    /// Taken after `links`.
+    /// The policy rules. Taken after `links`.
+    rules: SpinLock<[rules::Rules; 4]>,
+    /// Taken after `links` and `rules`.
     fib: SpinLock<fib::Fib>,
     /// The IPv6 routes. Taken after `links` and `fib`.
     fib6: SpinLock<fib6::Fib6>,
@@ -397,6 +400,7 @@ impl NetNs {
             notes: SpinLock::new(Vec::new()),
             asks: SpinLock::new(Vec::new()),
             sending: SpinLock::new(()),
+            rules: SpinLock::new(rules::first()),
             fib: SpinLock::new(fib::Fib::default()),
             fib6: SpinLock::new(fib6::Fib6::default()),
             inet: SpinLock::new(Vec::new()),

@@ -53,7 +53,7 @@ type x command):
   addresses keep Linux's order, labels, scope and peer (`net/addr.rs`, test
   `ifaddr` matches Linux).
 - [x] IPv4 routes (`net/fib.rs`): netlink and SIOCADDRT/SIOCDELRT, metrics,
-  scopes, refusing types, other tables (kept, not used: no policy rules), and
+  scopes, refusing types, other tables (see policy rules), and
   what goes with an address or interface. Tests `routes`, `readdr`,
   `rtioctl` match Linux.
 - [x] Addresses over netlink: what adding, replacing and deleting match,
@@ -90,7 +90,10 @@ type x command):
   type.
 - [x] Route lookups with RTA_IIF (`net/inroute.rs`), a mark and a TOS. Test
   `rtlookup` matches Linux.
-- [ ] Policy rules: the first ones are listed, none can be added or removed.
+- [x] Policy rules (`net/rules.rs`): adding, removing, listing and telling of
+  them, and route lookups over netlink by them. Test `iprule` matches Linux.
+- [ ] Traffic doesn't follow policy rules: the stack picks routes by
+  destination, in the local, main and default tables.
 - [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
   gateways, types that refuse, preferred sources, notifications. Test
   `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
@@ -111,8 +114,8 @@ type x command):
   netlink socket's queue (ENOBUFS).
 - [ ] IPv4 routes: what Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
-  At most 2048 routes; ones with a TOS (but in lookups), and a THROW in main with routes in
-  table 253, aren't followed as Linux does.
+  At most 2048 routes. Routes with a TOS are used only by netlink lookups;
+  a THROW in main with routes in table 253 isn't followed as Linux does.
 - [ ] ARP: one request a second for all neighbours together (smoltcp), and a
   datagram whose neighbour doesn't answer holds up the socket's later ones.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
