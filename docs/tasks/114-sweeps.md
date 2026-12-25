@@ -50,8 +50,8 @@ type x command):
   `ifaddr` matches Linux).
 - [x] IPv4 routes (`net/fib.rs`): netlink and SIOCADDRT/SIOCDELRT, metrics,
   scopes, refusing types, other tables (kept, not used: no policy rules), and
-  what goes with an address or interface. Tests `routes`, `rtioctl` match
-  Linux.
+  what goes with an address or interface. Tests `routes`, `readdr`,
+  `rtioctl` match Linux.
 - [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
   on) or route notifications. What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
