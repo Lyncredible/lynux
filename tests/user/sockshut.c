@@ -186,5 +186,25 @@ int main(void) {
         printf("listener gone: poll %x, recv %s", ev(c1), err(recv(c1, z, 8, 0)));
         printf(", recv %s, send %s\n", err(recv(c1, z, 8, 0)), err(send(c1, "x", 1, 0)));
     }
+    // A listener closed while a connection waits for room in its backlog.
+    struct sockaddr_un u = {AF_UNIX, "\0sockshu"};
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    bind(l, (void *)&u, 12);
+    listen(l, 0);
+    int c1 = socket(AF_UNIX, SOCK_STREAM, 0);
+    printf("listener full: %s", err(connect(c1, (void *)&u, 12)));
+    fflush(stdout);
+    p = fork();
+    if (!p) {
+        close(l);
+        alarm(5);
+        int c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        printf(", closed while connecting %s\n", err(connect(c2, (void *)&u, 12)));
+        fflush(stdout);
+        _exit(0);
+    }
+    usleep(300000);
+    close(l);
+    waitpid(p, 0, 0);
     puts("TEST PASS sockshut");
 }

@@ -33,8 +33,11 @@ memberships and a queue of received multicast datagrams.
 - [x] Checked against the Linux reference (Ubuntu 7.0.0-44-generic): the
   `mcast` test prints the same 55 lines on both kernels. It runs in a new
   network namespace, where lo is the only interface. Test: `mcast`
-- [ ] No IGMP reports or queries on the wire, and no source filters
-  (IP_ADD_SOURCE_MEMBERSHIP, MCAST_MSFILTER, IP_MSFILTER).
+- [ ] No IGMP reports or queries on the wire.
+- [x] IPv4 source filters: IP_{ADD,DROP}_SOURCE_MEMBERSHIP,
+  IP_{BLOCK,UNBLOCK}_SOURCE, IP_MSFILTER and the MCAST_ forms (test
+  `mcsrc` matches Linux).
+- [ ] IPv6 source filters.
 - [ ] Fragmented IPv4 multicast (over 1472 bytes on eth0) is dropped.
 - [x] IPv6 multicast options as Linux's ipv6_setsockopt: IPV6_MULTICAST_
   HOPS (default 1; -1..255), LOOP (0 or 1), IF (an existing ifindex, else

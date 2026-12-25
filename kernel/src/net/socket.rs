@@ -465,7 +465,16 @@ const IP_MULTICAST_TTL: i32 = 33;
 const IP_MULTICAST_LOOP: i32 = 34;
 const IP_ADD_MEMBERSHIP: i32 = 35;
 const IP_DROP_MEMBERSHIP: i32 = 36;
+const IP_UNBLOCK_SOURCE: i32 = 37;
+const IP_BLOCK_SOURCE: i32 = 38;
+const IP_ADD_SOURCE_MEMBERSHIP: i32 = 39;
+const IP_DROP_SOURCE_MEMBERSHIP: i32 = 40;
+pub const IP_MSFILTER: i32 = 41;
 const MCAST_JOIN_GROUP: i32 = 42;
+const MCAST_BLOCK_SOURCE: i32 = 43;
+const MCAST_UNBLOCK_SOURCE: i32 = 44;
+const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
+pub const MCAST_MSFILTER: i32 = 48;
 const MCAST_LEAVE_GROUP: i32 = 45;
 const IP_MULTICAST_ALL: i32 = 49;
 
@@ -847,6 +856,49 @@ struct RxMeta {
 }
 
 impl InetSocket {
+    /// IP_MSFILTER and MCAST_MSFILTER read: `val` names the membership and
+    /// has room for some of its sources; the bytes that replace it.
+    pub fn mc_filter(&self, name: i32, val: &[u8]) -> KResult<Vec<u8>> {
+        let int = |o: usize| u32::from_le_bytes(val[o..o + 4].try_into().unwrap());
+        let ip = |o: usize| Ipv4Addr::new(val[o], val[o + 1], val[o + 2], val[o + 3]);
+        let old = name == IP_MSFILTER;
+        let (mode, count, list) = if old { (8, 12, 16) } else { (136, 140, 144) };
+        if val.len() < list {
+            return Err(EINVAL);
+        }
+        if !old && u16::from_le_bytes([val[8], val[9]]) != AF_INET {
+            return Err(EADDRNOTAVAIL);
+        }
+        let (g, a, i) = match old {
+            true => (ip(0), ip(4), 0),
+            false => (ip(12), Ipv4Addr::UNSPECIFIED, int(0)),
+        };
+        if !g.is_multicast() {
+            return Err(EINVAL);
+        }
+        let d = match old {
+            true => self.ns.mc_dev(g, a, i).ok_or(ENODEV)?,
+            false => i,
+        };
+        let mut m = self.mc.st.lock();
+        let g = m.group(g, d).ok_or(EADDRNOTAVAIL)?;
+        let srcs = g.srcs.as_deref().unwrap_or_default();
+        let mut out = val[..list].to_vec();
+        out[mode..mode + 4].copy_from_slice(&(g.include as u32).to_le_bytes());
+        out[count..count + 4].copy_from_slice(&(srcs.len() as u32).to_le_bytes());
+        for s in srcs.iter().take(int(count) as usize) {
+            if old {
+                out.extend_from_slice(&s.octets());
+            } else {
+                let at = out.len();
+                out.resize(at + 128, 0);
+                out[at..at + 2].copy_from_slice(&AF_INET.to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&s.octets());
+            }
+        }
+        Ok(out)
+    }
+
     /// What a connection completing now copies from this listener.
     fn snap_of(&self, st: &St) -> Snap {
         Snap {
@@ -1623,9 +1675,82 @@ impl InetSocket {
         Ok(ctl)
     }
 
+    /// The options for the sources of an IPv4 membership.
+    fn mc_source(&self, name: i32, val: &[u8]) -> KResult<()> {
+        use super::mcast::MAX_SOURCES;
+        let ip = |o: usize| Ipv4Addr::new(val[o], val[o + 1], val[o + 2], val[o + 3]);
+        let int = |o: usize| u32::from_le_bytes(val[o..o + 4].try_into().unwrap());
+        // A sockaddr_storage with an IPv4 address.
+        let ss = |o: usize| match u16::from_le_bytes([val[o], val[o + 1]]) {
+            AF_INET => Ok(ip(o + 4)),
+            _ => Err(EADDRNOTAVAIL),
+        };
+        let dev = |g: Ipv4Addr, a: Ipv4Addr, i: u32| {
+            if !g.is_multicast() {
+                return Err(EINVAL);
+            }
+            self.ns.mc_dev(g, a, i).ok_or(ENODEV)
+        };
+        const NONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+        if matches!(name, IP_MSFILTER | MCAST_MSFILTER) {
+            // Where the mode, the count and the list are, and an entry's size.
+            let (mode, count, list, size) = match name {
+                IP_MSFILTER => (8, 12, 16, 4),
+                _ => (136, 140, 144, 128),
+            };
+            if val.len() < list {
+                return Err(EINVAL);
+            }
+            let n = int(count) as usize;
+            if n > MAX_SOURCES {
+                return Err(ENOBUFS);
+            }
+            if list + n * size > val.len() {
+                return Err(EINVAL);
+            }
+            let (g, a, i) = match name {
+                IP_MSFILTER => (ip(0), ip(4), 0),
+                _ => (ss(8)?, NONE, int(0)),
+            };
+            let srcs = (0..n).map(|k| match size {
+                4 => Ok(ip(list + 4 * k)),
+                _ => ss(list + 128 * k),
+            });
+            let srcs = srcs.collect::<KResult<Vec<_>>>()?;
+            if !g.is_multicast() || int(mode) > 1 {
+                return Err(EINVAL);
+            }
+            let d = dev(g, a, i)?;
+            return (self.mc.st.lock()).set_filter(g, d, int(mode) == 1, srcs);
+        }
+        let old = name <= IP_DROP_SOURCE_MEMBERSHIP;
+        if val.len() != if old { 12 } else { 264 } {
+            return Err(EINVAL);
+        }
+        let (g, a, i, src) = match old {
+            true => (ip(0), ip(4), 0, ip(8)),
+            false => (ss(8)?, NONE, int(0), ss(136)?),
+        };
+        let join = matches!(name, IP_ADD_SOURCE_MEMBERSHIP | MCAST_JOIN_SOURCE_GROUP);
+        let (add, include) = match name {
+            IP_BLOCK_SOURCE | MCAST_BLOCK_SOURCE => (true, false),
+            IP_UNBLOCK_SOURCE | MCAST_UNBLOCK_SOURCE => (false, false),
+            _ => (join, true),
+        };
+        let d = dev(g, a, i)?;
+        let mut m = self.mc.st.lock();
+        if join {
+            match m.join(g, d, true) {
+                Err(EADDRINUSE) | Ok(()) => {}
+                r => return r,
+            }
+        }
+        m.source(g, d, src, add, include)
+    }
+
     /// IPv4 multicast options of an AF_INET socket.
     fn mc_setsockopt(&self, name: i32, val: &[u8]) -> KResult<()> {
-        use super::mcast::{MAX_MEMBERSHIPS, mreqn};
+        use super::mcast::mreqn;
         // An int, or a single byte (ip_sockglue's short options).
         let int = || -> KResult<i32> {
             match val.len() {
@@ -1714,18 +1839,12 @@ impl InetSocket {
                 return Err(EINVAL);
             }
             let dev = dev.ok_or(ENODEV)?;
-            if m.groups.contains(&(group, dev)) {
-                return Err(EADDRINUSE);
-            }
-            if m.groups.len() >= MAX_MEMBERSHIPS {
-                return Err(ENOBUFS);
-            }
-            m.groups.push((group, dev));
+            m.join(group, dev, false)?;
         } else {
             let i = m
                 .groups
                 .iter()
-                .position(|&(g, d)| g == group && dev.is_none_or(|x| x == d))
+                .position(|g| g.addr == group && dev.is_none_or(|x| x == g.ifindex))
                 .ok_or(EADDRNOTAVAIL)?;
             m.groups.remove(i);
         }
@@ -2781,6 +2900,13 @@ impl SocketOps for InetSocket {
             (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => {
                 st.v6only = iv != 0;
                 self.errors.option(level, name, iv);
+            }
+            (0, IP_UNBLOCK_SOURCE..=IP_MSFILTER | MCAST_BLOCK_SOURCE | MCAST_UNBLOCK_SOURCE)
+            | (0, MCAST_JOIN_SOURCE_GROUP..=MCAST_MSFILTER)
+                if !self.v6 =>
+            {
+                drop(st);
+                return self.mc_source(name, val);
             }
             (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
                 drop(st);

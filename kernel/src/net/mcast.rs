@@ -8,8 +8,10 @@
 //! host joined on the arriving interface goes to each socket bound to its
 //! port, with no address or that group, not connected elsewhere, and either
 //! a member on that interface or IP_MULTICAST_ALL (the default).
-//! No IGMP reports are sent and source filters are not supported.
+//! A membership may be limited to some sources, or refuse some (Linux
+//! ip_mc_source, ip_mc_msfilter). No IGMP reports are sent.
 
+use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -19,6 +21,8 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// net.ipv4.igmp_max_memberships.
 pub const MAX_MEMBERSHIPS: usize = 20;
+/// net.ipv4.igmp_max_msf.
+pub const MAX_SOURCES: usize = 10;
 /// Bytes queued per socket before further datagrams are dropped.
 const QUEUE_BYTES: usize = 128 * 1024;
 const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
@@ -35,6 +39,25 @@ pub struct Dgram {
     pub sent: super::rxmeta::Sent,
 }
 
+/// A membership.
+pub struct Group {
+    pub addr: Ipv4Addr,
+    pub ifindex: u32,
+    /// Only `srcs` are wanted, else all but them.
+    pub include: bool,
+    /// None: never set, or cleared by a filter without sources.
+    pub srcs: Option<Vec<Ipv4Addr>>,
+}
+
+impl Group {
+    fn is(&self, addr: Ipv4Addr, ifindex: u32) -> bool {
+        self.addr == addr && self.ifindex == ifindex
+    }
+    fn wants(&self, src: Ipv4Addr) -> bool {
+        self.srcs.as_ref().is_some_and(|s| s.contains(&src)) == self.include
+    }
+}
+
 pub struct State {
     /// Mirrors of the socket's bound port, address and peer.
     pub port: u16,
@@ -47,8 +70,7 @@ pub struct State {
     /// by route).
     pub ifindex: u32,
     pub ifaddr: Ipv4Addr,
-    /// (group, interface index).
-    pub groups: Vec<(Ipv4Addr, u32)>,
+    pub groups: Vec<Group>,
     /// IPv6 options (AF_INET6 sockets): IPV6_MULTICAST_HOPS, _LOOP, _IF
     /// and _ALL.
     pub hops6: u8,
@@ -85,6 +107,89 @@ impl Default for State {
 }
 
 impl State {
+    pub fn group(&mut self, addr: Ipv4Addr, ifindex: u32) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|g| g.is(addr, ifindex))
+    }
+
+    /// Become a member, of no source yet if `include`.
+    pub fn join(&mut self, addr: Ipv4Addr, ifindex: u32, include: bool) -> KResult<()> {
+        if self.group(addr, ifindex).is_some() {
+            return Err(EADDRINUSE);
+        }
+        if self.groups.len() >= MAX_MEMBERSHIPS {
+            return Err(ENOBUFS);
+        }
+        self.groups.push(Group {
+            addr,
+            ifindex,
+            include,
+            srcs: None,
+        });
+        Ok(())
+    }
+
+    fn leave(&mut self, addr: Ipv4Addr, ifindex: u32) -> KResult<()> {
+        let n = self.groups.len();
+        self.groups.retain(|g| !g.is(addr, ifindex));
+        (self.groups.len() < n).then_some(()).ok_or(EADDRNOTAVAIL)
+    }
+
+    /// ip_mc_source: add or remove source `src` of a membership, as one
+    /// wanted (`include`) or refused.
+    pub fn source(
+        &mut self,
+        addr: Ipv4Addr,
+        ifindex: u32,
+        src: Ipv4Addr,
+        add: bool,
+        include: bool,
+    ) -> KResult<()> {
+        let g = self.group(addr, ifindex).ok_or(EINVAL)?;
+        if g.include != include {
+            // Only a membership without a source list changes sides.
+            if g.srcs.is_some() {
+                return Err(EINVAL);
+            }
+            g.include = include;
+        }
+        if add {
+            let l = g.srcs.get_or_insert_default();
+            if l.len() >= MAX_SOURCES {
+                return Err(ENOBUFS);
+            }
+            if l.contains(&src) {
+                return Err(EADDRNOTAVAIL);
+            }
+            l.push(src);
+            return Ok(());
+        }
+        let l = g.srcs.as_mut().ok_or(EADDRNOTAVAIL)?;
+        let i = l.iter().position(|&s| s == src).ok_or(EADDRNOTAVAIL)?;
+        if l.len() == 1 && include {
+            // No source wanted: not a member.
+            return self.leave(addr, ifindex);
+        }
+        l.remove(i);
+        Ok(())
+    }
+
+    /// ip_mc_msfilter: replace a membership's sources.
+    pub fn set_filter(
+        &mut self,
+        addr: Ipv4Addr,
+        ifindex: u32,
+        include: bool,
+        srcs: Vec<Ipv4Addr>,
+    ) -> KResult<()> {
+        if include && srcs.is_empty() {
+            return self.leave(addr, ifindex);
+        }
+        let g = self.group(addr, ifindex).ok_or(EINVAL)?;
+        g.include = include;
+        g.srcs = Some(srcs).filter(|s| !s.is_empty());
+        Ok(())
+    }
+
     pub fn pop(&mut self) -> Option<Dgram> {
         let d = self.q.pop_front()?;
         self.qbytes -= d.data.len();
@@ -185,7 +290,7 @@ pub fn host_groups6(ns: u64, ifindex: u32) -> Vec<(Ipv6Addr, u32)> {
 pub fn host_groups(ns: u64, ifindex: u32, up: bool) -> Vec<(Ipv4Addr, usize)> {
     let mut out: Vec<(Ipv4Addr, usize)> = Vec::new();
     for m in members(ns) {
-        for &(g, i) in m.st.lock().groups.iter() {
+        for (g, i) in m.st.lock().groups.iter().map(|g| (g.addr, g.ifindex)) {
             if i != ifindex {
                 continue;
             }
@@ -208,12 +313,15 @@ pub fn host_groups(ns: u64, ifindex: u32, up: bool) -> Vec<(Ipv4Addr, usize)> {
     out
 }
 
-/// Whether the host is a member of `group` on interface `ifindex`.
-fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32) -> bool {
+/// Whether the host is a member of `group` on interface `ifindex`, for
+/// datagrams from `src` (ip_check_mc_rcu).
+fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bool {
     group == ALL_HOSTS
-        || socks
-            .iter()
-            .any(|m| m.st.lock().groups.contains(&(group, ifindex)))
+        || socks.iter().any(|m| {
+            let st = m.st.lock();
+            let mut g = st.groups.iter();
+            g.any(|g| g.is(group, ifindex) && g.wants(src))
+        })
 }
 
 /// Deliver a datagram for `group`:`port` that arrived on (or was looped
@@ -229,7 +337,11 @@ pub fn deliver(
     sent: super::rxmeta::Sent,
 ) -> usize {
     let socks = members(ns);
-    if !joined(&socks, group, ifindex) {
+    let src = match from.addr {
+        IpAddress::Ipv4(a) => a,
+        _ => Ipv4Addr::UNSPECIFIED,
+    };
+    if !joined(&socks, group, ifindex, src) {
         return 0;
     }
     let mut n = 0;
@@ -238,7 +350,7 @@ pub fn deliver(
         let ok = st.port == port
             && st.bound.is_none_or(|b| b == IpAddress::Ipv4(group))
             && st.remote.is_none_or(|r| r == from)
-            && (st.all || st.groups.contains(&(group, ifindex)));
+            && (st.groups.iter().find(|g| g.is(group, ifindex))).map_or(st.all, |g| g.wants(src));
         if !ok || st.qbytes + data.len() > QUEUE_BYTES {
             continue;
         }

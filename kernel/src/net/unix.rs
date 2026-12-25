@@ -189,7 +189,7 @@ pub struct UnixSocket {
     rx: Arc<Queue>,
     inner: SpinLock<Inner>,
     /// Woken when a connection is queued on a listener or the backlog shrinks.
-    accept_wq: WaitQueue,
+    accept_wq: Arc<WaitQueue>,
     ino: u64,
     me: Weak<UnixSocket>,
     /// Abstract names are per network namespace.
@@ -294,7 +294,7 @@ impl UnixSocket {
                 listen_cred: None,
                 pair_cred: None,
             }),
-            accept_wq: WaitQueue::new(),
+            accept_wq: Arc::new(WaitQueue::new()),
             ino: crate::fs::procfs_ino(),
             me: me.clone(),
             net,
@@ -472,7 +472,14 @@ impl Drop for UnixSocket {
         let dropped: Vec<Msg> = q.msgs.drain(..).collect();
         q.bytes = 0;
         drop(q);
+        if !unread && !dropped.is_empty() {
+            // Queued since the look above.
+            if let Conn::Connected { tx, .. } = &i.conn {
+                tx.st.lock().reset = true;
+            }
+        }
         drop(dropped); // in-flight fds closed here
+        self.accept_wq.wake_all();
         if let Conn::Listening { backlog, .. } = &mut i.conn {
             // Connections never accepted are reset.
             for s in backlog.drain(..) {
@@ -642,7 +649,14 @@ impl SocketOps for UnixSocket {
         }
         let me = self.me.upgrade().ok_or(EINVAL)?;
         let dl = self.timeouts.send.deadline();
-        wait(&[&dst.accept_wq], dl, || {
+        // Not kept while waiting for room: the listener's close ends it.
+        let wq = dst.accept_wq.clone();
+        let listener = Arc::downgrade(&dst);
+        drop(dst);
+        wait(&[&wq], dl, || {
+            let Some(dst) = listener.upgrade() else {
+                return Some(Err(ECONNREFUSED));
+            };
             let mut di = dst.inner.lock();
             let lcred = di.listen_cred.clone();
             let passcred = di.passcred;
@@ -672,7 +686,7 @@ impl SocketOps for UnixSocket {
                 _ => Some(Err(ECONNREFUSED)),
             }
         })?;
-        dst.accept_wq.wake_all();
+        wq.wake_all();
         poll_wake();
         Ok(())
     }
