@@ -154,7 +154,7 @@ for p in sys.stdin:
     i = 1000 if p == "/home/dev" or p.startswith("/home/dev/") else 0
     print("sif \"%s\" uid %d\nsif \"%s\" gid %d" % (p, i, p, i))
 print("sif / uid 0\nsif / gid 0")
-' > build/server-owners.cmd
-debugfs -w -f build/server-owners.cmd "$IMG" >/dev/null 2>&1
-rm -f build/server-owners.cmd
+' > $R.cmd
+debugfs -w -f $R.cmd "$IMG" >/dev/null
+rm -rf $R.cmd $R
 echo "built $IMG"

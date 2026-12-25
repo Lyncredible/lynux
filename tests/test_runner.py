@@ -13,7 +13,8 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        for p in (patch.object(run, "ROOT", temp.name), patch.dict(run.TESTS, clear=True),
+        for p in (patch.object(run, "ROOT", temp.name),
+                  patch.object(run, "TIMES", os.path.join(temp.name, "times")), patch.dict(run.TESTS, clear=True),
                   patch.dict(os.environ, LYNUX_LIVE="0")):
             p.start()
             self.addCleanup(p.stop)

@@ -69,6 +69,7 @@ test("boot", "test=boot", ["TEST PASS boot"])
 test("mm", "test=mm", ["TEST PASS mm"])
 test("irq", "test=irq", ["TEST PASS irq"])
 
+BUILTIN = set(TESTS)
 suites.register(test)
 
 
@@ -212,14 +213,27 @@ def boot_test(name, t, verbose, initrd):
 def changed_patterns(base):
     """The name patterns for what differs from `base` (None: everything)."""
     git = lambda *a: subprocess.run(["git", *a], cwd=ROOT, check=True, capture_output=True, text=True).stdout
-    files = git("diff", "--name-only", git("merge-base", base, "HEAD").strip()).split()
+    fork = git("merge-base", base, "HEAD").strip()
+    files = git("diff", "--name-only", "--no-renames", fork).split()
     files += git("ls-files", "-o", "--exclude-standard").split()
     pats = set(SMOKE.split(","))
     for f in files:
-        m = re.fullmatch(r"tests/user/(\w+)\.c", f)
+        m = re.fullmatch(r"tests/(?:user/(\w+)\.c|scripts/(.+))", f)
         if m:
-            pats |= {n for n, t in TESTS.items() if re.search(r"/tests/%s\b" % m[1], t["cmdline"])}
-        elif f.endswith(".md") or f in ("tests/suites.py", "tests/run.py", "tests/test_runner.py"):
+            pats |= {n for n, t in TESTS.items() if (m[1] or m[2]) in programs(t)[0]}
+        elif f == "tests/suites.py":
+            old, now = {}, TESTS.copy()
+            mod = {}
+            exec(git("show", "%s:%s" % (fork, f)), mod)
+            TESTS.clear()
+            try:
+                mod["register"](test)
+                old = TESTS.copy()
+            finally:
+                TESTS.clear()
+                TESTS.update(now)
+            pats |= {n for n, t in now.items() if n in old and old[n] != t or n not in old and n not in BUILTIN}
+        elif f.endswith(".md") or f == "tests/test_runner.py":
             continue
         else:
             area = max((a for a in AREAS if f.startswith(a)), key=len, default=None)
@@ -350,8 +364,9 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="", help="only names containing one of these (comma-separated)")
-    ap.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE",
+    sel = ap.add_mutually_exclusive_group()
+    sel.add_argument("-k", default="", help="only names containing one of these (comma-separated)")
+    sel.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE",
                     help="only the tests for what differs from BASE (origin/main)")
     ap.add_argument("-j", type=int, default=default_jobs(), help="VMs at once (default: %(default)s)")
     ap.add_argument("-v", action="store_true")

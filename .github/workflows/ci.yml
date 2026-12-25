@@ -4,10 +4,11 @@ on:
   push:
     branches: [main]
 
-# A newer push makes the run of an older one pointless.
+# A newer push to a pull request makes the run of the older one pointless;
+# on main every commit is tested.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -17,14 +18,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      # Changes to documentation only (against the merge commit's or the
-      # push's first parent) need no build or tests.
+      # A pull request that changes only documentation (HEAD^1 is its base)
+      # needs no build or tests.
       - name: Look for code changes
         id: diff
         run: |
-          if git diff --name-only HEAD^1 HEAD | grep -qv '\.md$'; then
-            echo code=1 >>"$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            echo "$files"
+            if [ -n "$files" ] && ! echo "$files" | grep -qv '\.md$'; then
+              exit 0
+            fi
           fi
+          echo code=1 >>"$GITHUB_OUTPUT"
       - name: Enable KVM
         if: steps.diff.outputs.code
         run: |
