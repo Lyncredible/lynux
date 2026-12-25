@@ -12,16 +12,17 @@ int main(void) {
     struct { const char *n; int d, t, p; } s[] = {
         {"tcp", AF_INET, SOCK_STREAM, 0}, {"udp", AF_INET, SOCK_DGRAM, 0},
         {"tcp6", AF_INET6, SOCK_STREAM, 0}, {"udp6", AF_INET6, SOCK_DGRAM, 0},
-        {"unix", AF_UNIX, SOCK_STREAM, 0}, {"netlink", AF_NETLINK, SOCK_RAW, 0}};
-    int lv[] = {0, 1, 6, 17, 41, 255, 263, 270};
-    for (int i = 0; i < 6; i++)
-        for (int l = 0; l < 8; l++)
+        {"unix", AF_UNIX, SOCK_STREAM, 0}, {"netlink", AF_NETLINK, SOCK_RAW, 0},
+        {"raw", AF_INET, SOCK_RAW, 1}, {"raw6", AF_INET6, SOCK_RAW, 58}};
+    int lv[] = {0, 1, 6, 17, 41, 58, 255, 263, 270};
+    for (int i = 0; i < 8; i++)
+        for (int l = 0; l < 9; l++)
             for (int set = 0; set < 2; set++) {
-                if (s[i].d == AF_NETLINK && lv[l] == 1 && !set)
+                if (s[i].t == SOCK_RAW && !set && (lv[l] == 1 || lv[l] == (i == 6 ? 0 : 41) && i >= 6))
                     continue;  // task 114: many are still refused
-                char out[512];
+                char out[4096];
                 int k = 0, all = 0;
-                for (int n = 0; n < 90; n++) {
+                for (int n = 0; n < 300; n++) {
                     char b[256] = {1};
                     socklen_t len = sizeof b;
                     int fd = socket(s[i].d, s[i].t, s[i].p);
@@ -34,7 +35,9 @@ int main(void) {
                         all++;
                     k += snprintf(out + k, sizeof out - k, " %d", n);
                 }
-                printf("%s %d %s:%s\n", s[i].n, lv[l], set ? "set" : "get", all == 90 ? " EOPNOTSUPP" : k ? out : " none");
+                if (k > 3600)
+                    return 1;
+                printf("%s %d %s:%s\n", s[i].n, lv[l], set ? "set" : "get", all == 300 ? " EOPNOTSUPP" : k ? out : " none");
             }
     printf("TEST PASS optnames\n");
     return 0;

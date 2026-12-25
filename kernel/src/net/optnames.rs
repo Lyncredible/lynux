@@ -38,9 +38,23 @@ pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()>
     // Raw sockets' protocol is a number of the caller's.
     let (raw, proto) = (own(s, SO_TYPE) == 3, own(s, SO_PROTOCOL));
     let v6 = dom == AF_INET6;
+    // Multicast routing (MRT_*, MRT6_*): not here. Linux gives this too,
+    // unless the socket is a raw IGMP or ICMPv6 one.
+    if (200..=212).contains(&name) && (level == 0 && !(raw && v6) || level == 41 && v6) {
+        let known = if set {
+            name != 206
+        } else {
+            (206..=208).contains(&name)
+        };
+        return Err(if level == 41 && raw && proto == 58 && !known {
+            ENOPROTOOPT
+        } else {
+            EOPNOTSUPP
+        });
+    }
     match level {
         6 if !raw && proto == 6 => there(if set { tcp_set(name) } else { tcp_get(name) }),
-        17 if !raw && proto == 17 => there(name == 1 || !set && matches!(name, 10 | 11)),
+        17 if !raw && proto == 17 => there(udp(set, name)),
         0 if !(raw && v6) => there(if set {
             ip_set(name) || raw && matches!(name, 3 | 22)
         } else {
@@ -48,7 +62,8 @@ pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()>
         }),
         41 if v6 => there(if set {
             ip6_set(name)
-                || raw && matches!(name, 7 | 22 | 36)
+                || raw && matches!(name, 7 | 36)
+                || raw && proto == 255 && name == 22
                 || proto != 6 && matches!(name, 17 | 18)
         } else {
             ip6_get(name) || raw && matches!(name, 7 | 36) || !raw && proto == 6 && name == 6
@@ -81,6 +96,12 @@ fn sol_get(n: i32) -> bool {
 fn sol_set(n: i32) -> bool {
     matches!(n, 1 | 2 | 5..=16 | 18 | 20 | 21 | 25..=27 | 29 | 32..=37 | 40..=47 | 49..=53
         | 60..=70 | 72..=76 | 80 | 82 | 83)
+}
+
+/// UDP_CORK, UDPLITE_*_CSCOV, UDP_ENCAP, UDP_NO_CHECK6_*, UDP_SEGMENT and
+/// UDP_GRO.
+fn udp(set: bool, n: i32) -> bool {
+    matches!(n, 1 | 100..=104) || !set && matches!(n, 10 | 11)
 }
 
 fn ip_get(n: i32) -> bool {
