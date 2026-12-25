@@ -4354,7 +4354,7 @@ pub fn new_instance(o: ProcOpts) -> Arc<dyn Node> {
     let mut opts = Opts::default();
     opts.apply(o);
     let inst = Arc::new(SpinLock::new(opts));
-    let r = root_with(Some(inst.clone()));
+    let r = root_with(inst.clone());
     let key = Arc::as_ptr(&r) as *const () as usize;
     INSTANCES.lock().push((key, Arc::downgrade(&inst)));
     r
@@ -6297,12 +6297,8 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
     })
 }
 
-pub fn root() -> Arc<dyn Node> {
-    root_with(None)
-}
-
-fn root_with(inst: Option<Arc<SpinLock<Opts>>>) -> Arc<dyn Node> {
-    let opts = move || inst.as_ref().map(|i| *i.lock()).unwrap_or_default();
+fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
+    let opts = move || *inst.lock();
     let (lo, go) = (opts.clone(), opts);
     const STATIC: [&str; 60] = [
         "self",
@@ -8138,7 +8134,7 @@ pub fn mount_proc() {
     if let Ok(dir) = r.lookup("proc") {
         super::path::mount(
             dir,
-            root(),
+            new_instance(ProcOpts::default()),
             super::path::MountInfo {
                 root: "/".into(),
                 source: "proc".into(),

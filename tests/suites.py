@@ -3974,6 +3974,34 @@ def register(test):
         'link by /proc: ok',
         'TEST PASS dotdot',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Remounting the /proc mounted at boot with options. Output as Linux 7.0's.
+    test("procboot", "init=/tests/procboot", [
+        '/proc/1/status: ok',
+        '/proc/self/status: ok',
+        '/proc/uptime: ok',
+        'options rw,relatime 0 0',
+        'remount hidepid=2: ok',
+        '/proc/1/status: ENOENT',
+        '/proc/self/status: ok',
+        '/proc/uptime: ok',
+        'options rw,relatime,hidepid=invisible 0 0',
+        'remount hidepid=1: ok',
+        '/proc/1/status: EPERM',
+        '/proc/self/status: ok',
+        '/proc/uptime: ok',
+        'options rw,relatime,hidepid=noaccess 0 0',
+        'remount hidepid=0,subset=pid: ok',
+        '/proc/1/status: ok',
+        '/proc/self/status: ok',
+        '/proc/uptime: ENOENT',
+        'options rw,relatime,subset=pid 0 0',
+        'remount gid=1000,hidepid=invisible: ok',
+        '/proc/1/status: ok',
+        '/proc/self/status: ok',
+        '/proc/uptime: ENOENT',
+        'options rw,relatime,gid=1000,hidepid=invisible,subset=pid 0 0',
+        'TEST PASS procboot',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # ".." stays in a restricted proc mount. Output as Linux 7.0's.
     test("procup", "init=/tests/procup", [
         '== subset=pid',
