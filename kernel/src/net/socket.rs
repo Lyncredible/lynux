@@ -189,6 +189,8 @@ pub trait SocketOps: Send + Sync {
     /// A setsockopt succeeded (listeners refresh what new connections
     /// copy).
     fn options_changed(&self) {}
+    /// Make `e` the pending error.
+    fn set_error(&self, _e: Errno) {}
     /// When the data of the last receive arrived (CLOCK_REALTIME ns), for
     /// sockets that do not put it in their Ancillary.
     fn rx_stamp(&self) -> Option<u64> {
@@ -445,6 +447,7 @@ const IPV6_DROP_MEMBERSHIP: i32 = 21;
 const IPV6_MULTICAST_ALL: i32 = 29;
 const IPV6_FLOWINFO: i32 = 11;
 const IPV6_DONTFRAG: i32 = 62;
+const IPV6_MTU_DISCOVER: i32 = 23;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
 const IPV6_RECVTCLASS: i32 = 66;
@@ -575,6 +578,8 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
         IPPROTO_IPV6 => matches!(
             name,
             IPV6_UNICAST_HOPS
+                | IPV6_MTU_DISCOVER
+                | super::icmperr::IPV6_RECVERR
                 | IPV6_RECVPKTINFO
                 | IPV6_RECVHOPLIMIT
                 | IPV6_RECVTCLASS
@@ -599,7 +604,7 @@ fn opt_default(level: i32, name: i32) -> i32 {
         (0, IP_TTL) => 64,
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => 64,
         // IP_PMTUDISC_WANT.
-        (0, IP_MTU_DISCOVER) => 1,
+        (0, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => 1,
         _ => 0,
     }
 }
@@ -692,14 +697,16 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if v == -1 => 64,
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (0, IP_TTL) if !(1..=255).contains(&v) => return Err(EINVAL),
-        (0, IP_MTU_DISCOVER) if !(0..=5).contains(&v) => return Err(EINVAL),
+        (0, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) if !(0..=5).contains(&v) => {
+            return Err(EINVAL);
+        }
         // TCP keeps the ECN bits its own (none here), as Linux.
         (0, IP_TOS) if stream => v & 0xfc,
         (0, IP_TOS) => v & 0xff,
         (IPPROTO_IPV6, IPV6_TCLASS) if v == -1 => 0,
         (IPPROTO_IPV6, IPV6_TCLASS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (IPPROTO_IPV6, IPV6_TCLASS) if stream => v & 0xfc,
-        (0, 11 | 15 | 19 | 24) => (v != 0) as i32,
+        (0, 11 | 15 | 19 | 24) | (IPPROTO_IPV6, super::icmperr::IPV6_RECVERR) => (v != 0) as i32,
         _ => v,
     };
     st.opts.insert((level, name), v);
@@ -813,6 +820,8 @@ pub struct InetSocket {
     /// The creator's fsuid (kernel id), shown in /proc/net.
     uid: u32,
     filter: Arc<super::filter::SockFilter>,
+    /// A UDP socket's ICMP errors.
+    errors: Arc<super::icmperr::Errors>,
     lo: super::LoHolds,
     /// IPv4 multicast state (AF_INET sockets).
     mc: Arc<super::mcast::Mc>,
@@ -961,6 +970,7 @@ impl InetSocket {
             ns: ns.clone(),
             uid,
             filter,
+            errors: Arc::new(super::icmperr::Errors::new(v6)),
             lo: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
@@ -1144,13 +1154,16 @@ impl InetSocket {
         };
         u.bind(ep).map_err(|_| EADDRINUSE)?;
         let h = s.sockets.add(u);
+        s.errors.insert(h, Arc::downgrade(&self.errors));
         st.handle = Some(h);
         self.mc_sync(st);
         Ok(h)
     }
 
-    /// Mirror the bound port, address and peer for multicast delivery.
+    /// Mirror the bound port, address and peer for multicast delivery and
+    /// ICMP errors.
     fn mc_sync(&self, st: &St) {
+        self.errors.set_remote(st.remote);
         let mut m = self.mc.st.lock();
         m.port = st.port;
         m.bound = st.bound;
@@ -1271,6 +1284,9 @@ impl InetSocket {
         // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
         let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
         if buf.len() > if v6 { 65527 } else { 65507 } {
+            if buf.len() <= 0xffff {
+                self.errors.too_long(dest);
+            }
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
@@ -1282,6 +1298,9 @@ impl InetSocket {
             && g.is_multicast()
             && !self.v6
         {
+            if let Some(e) = self.errors.take() {
+                return Err(e);
+            }
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
         let mut via_lo = false;
@@ -1290,6 +1309,9 @@ impl InetSocket {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
                 OifRoute::Lost => {
+                    if let Some(e) = self.errors.take() {
+                        return Err(e);
+                    }
                     // Gone, but the send still autobinds the socket.
                     let mut st = self.st.lock();
                     self.ns.with(|s| self.udp_handle(s, &mut st))?;
@@ -1307,6 +1329,9 @@ impl InetSocket {
             return Err(e);
         }
         wait(self.timeouts.send.deadline(), || {
+            if let Some(e) = self.errors.take() {
+                return Some(Err(e));
+            }
             let mut st = self.st.lock();
             self.ns.with(|s| {
                 let h = match self.udp_handle(s, &mut st) {
@@ -2009,15 +2034,33 @@ impl InetSocket {
 }
 
 impl InetSocket {
+    /// Read the oldest entry of the error queue (Linux ip_recv_error,
+    /// ipv6_recv_error); never waits, and MSG_PEEK changes nothing.
+    fn recv_error(&self, buf: &mut [u8]) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        use super::icmperr::MSG_ERRQUEUE;
+        let e = self.errors.dequeue().ok_or(EAGAIN)?;
+        let n = e.data.len().min(buf.len());
+        buf[..n].copy_from_slice(&e.data[..n]);
+        let cut = if e.data.len() > n { MSG_TRUNC } else { 0 };
+        let mut anc = Ancillary::default();
+        anc.extra.push(e.cmsg(self.v6));
+        Ok((n, self.ep_addr(e.to), MSG_ERRQUEUE | cut, anc))
+    }
+
     /// Receive a UDP datagram, with what was learned about it.
+    /// `report`: a pending error first.
     fn udp_recv(
         &self,
         buf: &mut [u8],
         flags: u32,
         nonblock: bool,
+        report: bool,
     ) -> KResult<(usize, SockAddr, u32, RxMeta)> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
         wait(self.timeouts.recv.deadline(), || {
+            if let Some(e) = self.errors.take_if(report) {
+                return Some(Err(e));
+            }
             let mut st = self.st.lock();
             let remote = st.remote;
             self.ns.with(|s| {
@@ -2154,6 +2197,11 @@ impl SocketOps for InetSocket {
     fn is_tcp(&self) -> bool {
         self.stream
     }
+    fn set_error(&self, e: Errno) {
+        if !self.stream {
+            self.errors.put(e);
+        }
+    }
     /// tcp_inq_hint: a FIN counts as one byte once the data is read.
     fn inq(&self) -> Option<usize> {
         if !self.stream {
@@ -2181,7 +2229,9 @@ impl SocketOps for InetSocket {
         if !self.stream {
             return match (cmd, h) {
                 (SIOCINQ | SIOCOUTQ, None) => Ok(0),
-                (SIOCINQ, _) => Ok(next_len(self)),
+                (SIOCINQ, _) => Ok(self
+                    .udp_recv(&mut [], MSG_PEEK | MSG_TRUNC, true, false)
+                    .map_or(0, |r| r.0)),
                 (SIOCOUTQ, Some(h)) => Ok(self
                     .ns
                     .with(|s| s.sockets.get::<udp::Socket>(h).send_queue())),
@@ -2224,7 +2274,10 @@ impl SocketOps for InetSocket {
             let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
             return Ok((n, a, f, Ancillary::default()));
         }
-        let (n, a, f, m) = self.udp_recv(buf, flags, nonblock)?;
+        if flags & super::icmperr::MSG_ERRQUEUE != 0 {
+            return self.recv_error(buf);
+        }
+        let (n, a, f, m) = self.udp_recv(buf, flags, nonblock, true)?;
         let mut anc = Ancillary::default();
         self.pktinfo(&mut anc, &m);
         Ok((n, a, f, anc))
@@ -2541,7 +2594,10 @@ impl SocketOps for InetSocket {
                 .unwrap_or(SockAddr::Unspec);
             return Ok((n, peer, 0));
         }
-        self.udp_recv(buf, flags, nonblock)
+        if flags & super::icmperr::MSG_ERRQUEUE != 0 {
+            return self.recv_error(buf).map(|(n, a, f, _)| (n, a, f));
+        }
+        self.udp_recv(buf, flags, nonblock, true)
             .map(|(n, a, f, _)| (n, a, f))
     }
 
@@ -2627,7 +2683,10 @@ impl SocketOps for InetSocket {
                     st.reuse &= !bit;
                 }
             }
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => st.v6only = iv != 0,
+            (IPPROTO_IPV6, IPV6_V6ONLY) if self.v6 => {
+                st.v6only = iv != 0;
+                self.errors.option(level, name, iv);
+            }
             (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
                 drop(st);
                 return self.mc_setsockopt(name, val);
@@ -2653,6 +2712,8 @@ impl SocketOps for InetSocket {
                 ) {
                     self.retune(&st);
                 }
+                let v = st.opts.get(&(level, name)).copied().unwrap_or(0);
+                self.errors.option(level, name, v);
                 return Ok(());
             }
             // Levels neither the socket, IP nor the transport handle.
@@ -2703,6 +2764,9 @@ impl SocketOps for InetSocket {
                 if st.err == 0
                     && let Some(e) = self.take_conn_err(&mut st)
                 {
+                    st.err = e.0;
+                }
+                if let Some(e) = self.errors.take() {
                     st.err = e.0;
                 }
                 int_opt(core::mem::take(&mut st.err))
@@ -2941,11 +3005,12 @@ impl Node for InetSocket {
             });
             return if ready { POLLIN } else { 0 };
         }
+        let err = if self.errors.any() { POLLERR } else { 0 };
         let Some(h) = st.handle else {
             return if self.stream {
                 POLLOUT | POLLHUP
             } else {
-                POLLOUT
+                POLLOUT | err
             };
         };
         if !self.stream {
@@ -2954,6 +3019,7 @@ impl Node for InetSocket {
                 let mc = self.mc.st.lock().queued() > 0;
                 (if u.can_recv() || mc { POLLIN } else { 0 })
                     | if u.can_send() { POLLOUT } else { 0 }
+                    | err
             });
         }
         let shut_rd = st.shut_rd;
@@ -3046,6 +3112,7 @@ impl Drop for InetSocket {
                     while u.can_recv() {
                         discard(u);
                     }
+                    s.errors.remove(&h);
                     s.sockets.remove(h);
                 }
             }

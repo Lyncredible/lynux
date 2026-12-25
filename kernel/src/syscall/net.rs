@@ -740,7 +740,13 @@ pub fn sys_recvmmsg(fd: i32, v: u64, n: u32, flags: u32, timeout: u64) -> KResul
         match recvmsg_one(&f, m, fl, true) {
             Ok(_) => {}
             Err(e) if i == 0 => return Err(e),
-            Err(_) => break,
+            Err(e) => {
+                // Kept for the next call (Linux do_recvmmsg).
+                if e != EAGAIN && e.0 < 512 {
+                    ops(&f).set_error(e);
+                }
+                break;
+            }
         }
         i += 1;
         if fl & 0x10000 != 0 {

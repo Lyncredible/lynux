@@ -133,6 +133,8 @@ pub struct InterfaceInner {
     /// being processed, for its immediate reply (`dispatch`).
     #[cfg(feature = "packetmeta-id")]
     reply_meta_id: u32,
+    /// Lynux: see `Interface::take_icmp_errors`.
+    icmp_errors: alloc::vec::Vec<IcmpError>,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     neighbor_cache: NeighborCache,
@@ -202,7 +204,29 @@ impl Config {
     }
 }
 
+/// Lynux: an ICMP error message received, whole.
+#[derive(Debug)]
+pub struct IcmpError {
+    pub src: IpAddress,
+    pub message: alloc::vec::Vec<u8>,
+}
+
+impl InterfaceInner {
+    /// Lynux: keep a valid ICMP error for `Interface::take_icmp_errors`.
+    pub(crate) fn note_icmp_error(&mut self, src: IpAddress, message: &[u8]) {
+        if self.icmp_errors.len() < 256 {
+            let message = message.to_vec();
+            self.icmp_errors.push(IcmpError { src, message });
+        }
+    }
+}
+
 impl Interface {
+    /// Lynux: the ICMP errors received since the last call.
+    pub fn take_icmp_errors(&mut self) -> alloc::vec::Vec<IcmpError> {
+        core::mem::take(&mut self.inner.icmp_errors)
+    }
+
     /// Create a network interface using the previously provided configuration.
     ///
     /// # Panics
@@ -278,6 +302,7 @@ impl Interface {
                 caps,
                 #[cfg(feature = "packetmeta-id")]
                 reply_meta_id: 0,
+                icmp_errors: alloc::vec::Vec::new(),
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,

@@ -1,0 +1,360 @@
+//! ICMP errors for UDP sockets (Linux __udp4_lib_err, __udp6_lib_err): a
+//! pending error that the next call reports, and with IP_RECVERR or
+//! IPV6_RECVERR the error queue that MSG_ERRQUEUE reads.
+use crate::errno::*;
+use crate::sync::SpinLock;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI32, Ordering};
+use smoltcp::iface::IcmpError;
+use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address};
+
+pub const MSG_ERRQUEUE: u32 = 0x2000;
+pub const IP_RECVERR: i32 = 11;
+pub const IPV6_RECVERR: i32 = 25;
+
+const ORIGIN_LOCAL: u8 = 1;
+const ORIGIN_ICMP: u8 = 2;
+const ORIGIN_ICMP6: u8 = 3;
+/// Errors kept unread (Linux: as many as fit SO_RCVBUF).
+const MAX: usize = 256;
+
+/// An error queued: struct sock_extended_err and what goes with it.
+pub struct Entry {
+    errno: Errno,
+    origin: u8,
+    ty: u8,
+    code: u8,
+    info: u32,
+    /// Where the datagram was sent to.
+    pub to: IpEndpoint,
+    /// Who sent the ICMP message (None: a local error).
+    offender: Option<IpAddress>,
+    /// What came back of the datagram's payload.
+    pub data: Vec<u8>,
+}
+
+impl Entry {
+    fn icmp(&self) -> bool {
+        self.origin != ORIGIN_LOCAL
+    }
+
+    /// The IP_RECVERR (`v6`: IPV6_RECVERR) control message.
+    pub fn cmsg(&self, v6: bool) -> (i32, i32, Vec<u8>) {
+        let mut d = Vec::new();
+        d.extend_from_slice(&self.errno.0.to_le_bytes());
+        d.extend_from_slice(&[self.origin, self.ty, self.code, 0]);
+        d.extend_from_slice(&self.info.to_le_bytes());
+        d.extend_from_slice(&[0; 4]);
+        let mut a = [0u8; 28];
+        match self.offender {
+            Some(o) if v6 => {
+                let o = match o {
+                    IpAddress::Ipv4(o) => o.to_ipv6_mapped(),
+                    IpAddress::Ipv6(o) => o,
+                };
+                a[0] = 10;
+                a[8..24].copy_from_slice(&o.octets());
+            }
+            Some(IpAddress::Ipv4(o)) => {
+                a[0] = 2;
+                a[4..8].copy_from_slice(&o.octets());
+            }
+            _ => {}
+        }
+        d.extend_from_slice(&a[..if v6 { 28 } else { 16 }]);
+        if v6 {
+            (41, IPV6_RECVERR, d)
+        } else {
+            (0, IP_RECVERR, d)
+        }
+    }
+}
+
+struct State {
+    /// IP_RECVERR and IPV6_RECVERR.
+    on: [bool; 2],
+    /// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER.
+    discover: [i32; 2],
+    v6: bool,
+    v6only: bool,
+    remote: Option<IpEndpoint>,
+    queue: VecDeque<Entry>,
+}
+
+/// A UDP socket's errors.
+pub struct Errors {
+    /// sk_err
+    pending: AtomicI32,
+    st: SpinLock<State>,
+}
+
+const PMTUDISC_DONT: i32 = 0;
+const PMTUDISC_WANT: i32 = 1;
+const PMTUDISC_INTERFACE: i32 = 4;
+
+impl Errors {
+    /// For a new socket, an AF_INET6 one if `v6`.
+    pub fn new(v6: bool) -> Errors {
+        Errors {
+            pending: AtomicI32::new(0),
+            st: SpinLock::new(State {
+                on: [false; 2],
+                discover: [PMTUDISC_WANT; 2],
+                v6,
+                v6only: false,
+                remote: None,
+                queue: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Make `e` pending.
+    pub fn put(&self, e: Errno) {
+        self.pending.store(e.0, Ordering::Relaxed);
+    }
+
+    /// The pending error, reported once (Linux sock_error).
+    pub fn take(&self) -> Option<Errno> {
+        // Mostly there is none: don't write.
+        if self.pending.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(Errno(self.pending.swap(0, Ordering::Relaxed))).filter(|e| e.0 != 0)
+    }
+
+    pub fn take_if(&self, report: bool) -> Option<Errno> {
+        if report { self.take() } else { None }
+    }
+
+    /// Poll's POLLERR.
+    pub fn any(&self) -> bool {
+        self.pending.load(Ordering::Relaxed) != 0 || !self.st.lock().queue.is_empty()
+    }
+
+    pub fn set_remote(&self, r: Option<IpEndpoint>) {
+        self.st.lock().remote = r;
+    }
+
+    /// Note an option set.
+    pub fn option(&self, level: i32, name: i32, v: i32) {
+        let mut st = self.st.lock();
+        match (level, name) {
+            (0, IP_RECVERR) => st.on[0] = v != 0,
+            (41, IPV6_RECVERR) => st.on[1] = v != 0,
+            (0, 10) => {
+                st.discover[0] = v;
+                return;
+            }
+            (41, 23) => {
+                st.discover[1] = v;
+                return;
+            }
+            (41, 26) => {
+                st.v6only = v != 0;
+                return;
+            }
+            _ => return,
+        }
+        if v == 0 {
+            st.queue.clear();
+        }
+    }
+
+    /// The oldest error queued. If the next is from ICMP too, it becomes
+    /// the pending one; else that goes (Linux sock_dequeue_err_skb).
+    pub fn dequeue(&self) -> Option<Entry> {
+        let mut st = self.st.lock();
+        let e = st.queue.pop_front()?;
+        match st.queue.front() {
+            Some(n) if n.icmp() => self.put(n.errno),
+            _ if e.icmp() => self.pending.store(0, Ordering::Relaxed),
+            _ => {}
+        }
+        Some(e)
+    }
+
+    /// A datagram for `to` was too long for `mtu` (Linux ip_local_error,
+    /// ipv6_local_error).
+    pub fn too_long(&self, to: IpEndpoint) {
+        let v6 = matches!(to.addr, IpAddress::Ipv6(_));
+        let mut st = self.st.lock();
+        if !st.on[v6 as usize] || st.queue.len() >= MAX {
+            return;
+        }
+        // IPv4 gives the connected peer's port.
+        let port = if v6 {
+            to.port
+        } else {
+            st.remote.map_or(0, |r| r.port)
+        };
+        st.queue.push_back(Entry {
+            errno: EMSGSIZE,
+            origin: ORIGIN_LOCAL,
+            ty: 0,
+            code: 0,
+            info: if v6 { 65536 } else { 65535 },
+            to: IpEndpoint::new(to.addr, port),
+            offender: None,
+            data: Vec::new(),
+        });
+    }
+
+    /// How well this socket, bound to an address of its own if `bound`,
+    /// fits an answer from `to` (Linux compute_score); None: not at all.
+    pub fn score(&self, to: IpEndpoint, bound: bool) -> Option<u32> {
+        let st = self.st.lock();
+        let v6 = matches!(to.addr, IpAddress::Ipv6(_));
+        if st.remote.is_some_and(|r| r != to) || v6 && !st.v6 || !v6 && st.v6only {
+            return None;
+        }
+        Some(4 * st.remote.is_some() as u32 + 2 * bound as u32 + (st.v6 == v6) as u32)
+    }
+
+    /// The error `e` about a datagram it sent.
+    pub fn deliver(&self, e: &Report) {
+        let mut st = self.st.lock();
+        let v6 = matches!(e.to.addr, IpAddress::Ipv6(_));
+        let mut hard = e.hard;
+        if e.errno == EMSGSIZE {
+            let d = st.discover[v6 as usize];
+            // IPv6: INTERFACE and OMIT ignore it (ip6_sk_accept_pmtu).
+            if if v6 {
+                d >= PMTUDISC_INTERFACE
+            } else {
+                d == PMTUDISC_DONT
+            } {
+                return;
+            }
+            hard = d != PMTUDISC_DONT;
+        }
+        if st.on[v6 as usize] {
+            if st.queue.len() < MAX {
+                st.queue.push_back(Entry {
+                    errno: e.errno,
+                    origin: if v6 { ORIGIN_ICMP6 } else { ORIGIN_ICMP },
+                    ty: e.ty,
+                    code: e.code,
+                    info: e.info,
+                    to: e.to,
+                    offender: Some(e.offender),
+                    data: e.data.clone(),
+                });
+            }
+        } else if !hard || st.remote.is_none() {
+            return;
+        }
+        self.pending.store(e.errno.0, Ordering::Relaxed);
+    }
+}
+
+/// An ICMP error about a UDP datagram sent from here.
+pub struct Report {
+    pub from: IpEndpoint,
+    pub to: IpEndpoint,
+    offender: IpAddress,
+    errno: Errno,
+    /// Reported to a connected socket without IP_RECVERR.
+    hard: bool,
+    ty: u8,
+    code: u8,
+    info: u32,
+    data: Vec<u8>,
+}
+
+/// icmp_err_convert: destination unreachable, by code.
+const V4: [(Errno, bool); 16] = [
+    (ENETUNREACH, false),
+    (EHOSTUNREACH, false),
+    (ENOPROTOOPT, true),
+    (ECONNREFUSED, true),
+    (EMSGSIZE, false),
+    (EOPNOTSUPP, false),
+    (ENETUNREACH, true),
+    (EHOSTDOWN, true),
+    (ENONET, true),
+    (ENETUNREACH, true),
+    (EHOSTUNREACH, true),
+    (ENETUNREACH, false),
+    (EHOSTUNREACH, false),
+    (EHOSTUNREACH, true),
+    (EHOSTUNREACH, true),
+    (EHOSTUNREACH, true),
+];
+
+/// tab_unreach of icmpv6_err_convert.
+const V6: [(Errno, bool); 7] = [
+    (ENETUNREACH, false),
+    (EACCES, true),
+    (EHOSTUNREACH, false),
+    (EHOSTUNREACH, false),
+    (ECONNREFUSED, true),
+    (EACCES, true),
+    (EACCES, true),
+];
+
+/// What ICMP message `m` reports; None unless about a UDP datagram.
+pub fn parse(m: &IcmpError) -> Option<Report> {
+    const UDP: u8 = 17;
+    let b = &m.message[..];
+    let (ty, code) = (*b.first()?, *b.get(1)?);
+    let rest = u32::from_be_bytes(b.get(4..8)?.try_into().unwrap());
+    let ip = b.get(8..)?;
+    let (src, dst, header): (IpAddress, IpAddress, usize) = match m.src {
+        IpAddress::Ipv4(_) => {
+            let a = |o: usize| {
+                Some(Ipv4Address::from(
+                    <[u8; 4]>::try_from(ip.get(o..o + 4)?).ok()?,
+                ))
+            };
+            if *ip.get(9)? != UDP {
+                return None;
+            }
+            (a(12)?.into(), a(16)?.into(), (ip[0] & 15) as usize * 4)
+        }
+        IpAddress::Ipv6(_) => {
+            let a = |o: usize| {
+                Some(Ipv6Address::from(
+                    <[u8; 16]>::try_from(ip.get(o..o + 16)?).ok()?,
+                ))
+            };
+            if *ip.get(6)? != UDP {
+                return None;
+            }
+            (a(8)?.into(), a(24)?.into(), 40)
+        }
+    };
+    let udp = ip.get(header..)?;
+    let port = |o: usize| u16::from_be_bytes([udp[o], udp[o + 1]]);
+    let data = udp.get(8..)?.to_vec();
+    let (errno, hard, info) = match (m.src, ty) {
+        (IpAddress::Ipv4(_), 3) => {
+            let (e, hard) = V4
+                .get(code as usize)
+                .copied()
+                .unwrap_or((EHOSTUNREACH, false));
+            (e, hard, if code == 4 { rest & 0xffff } else { 0 })
+        }
+        (IpAddress::Ipv4(_), 11) => (EHOSTUNREACH, false, 0),
+        (IpAddress::Ipv4(_), 12) => (EPROTO, true, rest >> 24),
+        (IpAddress::Ipv6(_), 1) => {
+            let (e, hard) = V6.get(code as usize).copied().unwrap_or((EPROTO, true));
+            (e, hard, rest)
+        }
+        (IpAddress::Ipv6(_), 2) => (EMSGSIZE, false, rest),
+        (IpAddress::Ipv6(_), 3) => (EHOSTUNREACH, false, rest),
+        (IpAddress::Ipv6(_), 4) => (EPROTO, true, rest),
+        _ => return None,
+    };
+    Some(Report {
+        from: IpEndpoint::new(src, port(0)),
+        to: IpEndpoint::new(dst, port(2)),
+        offender: m.src,
+        errno,
+        hard,
+        ty,
+        code,
+        info,
+        data,
+    })
+}

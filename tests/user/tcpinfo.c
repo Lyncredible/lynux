@@ -143,6 +143,20 @@ static void small(int l, struct sockaddr_in *a) {
     printf("small: the end delivered %u\n", get(c).tcpi_delivered - was);
     close(c);
     close(s);
+    // The other end first: the last thing acknowledged counts.
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)a, sizeof *a);
+    s = accept(l, 0, 0);
+    usleep(50000);
+    shutdown(s, SHUT_WR);
+    usleep(50000);
+    was = get(c).tcpi_delivered;
+    shutdown(c, SHUT_WR);
+    usleep(50000);
+    i = get(c);
+    printf("small: the last end state %u delivered %u\n", i.tcpi_state, i.tcpi_delivered - was);
+    close(c);
+    close(s);
     // Reset with something unacknowledged: nothing is outstanding.
     c = socket(AF_INET, SOCK_STREAM, 0);
     connect(c, (void *)a, sizeof *a);
