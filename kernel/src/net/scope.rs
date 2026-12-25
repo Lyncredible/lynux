@@ -108,7 +108,7 @@ impl NetNs {
 
     /// The address to send from to `a` out of `oif` (0: any).
     pub fn source6(&self, a: Ipv6Addr, oif: u32) -> KResult<IpAddress> {
-        let src = self.route6(a, oif)?.src;
+        let src = self.way6(a, oif)?.src;
         src.map(IpAddress::Ipv6).ok_or(EADDRNOTAVAIL)
     }
 }

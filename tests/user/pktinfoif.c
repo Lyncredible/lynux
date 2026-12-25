@@ -7,6 +7,7 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,14 +17,14 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-static void up(const char *name) {
+static void set(const char *name, int up) {
     int c = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq ifr = {0};
     strcpy(ifr.ifr_name, name);
     ioctl(c, SIOCGIFFLAGS, &ifr);
-    ifr.ifr_flags |= IFF_UP;
+    ifr.ifr_flags = up ? ifr.ifr_flags | IFF_UP : ifr.ifr_flags & ~IFF_UP;
     if (ioctl(c, SIOCSIFFLAGS, &ifr))
-        printf("up %s: errno %d\n", name, errno);
+        printf("set %s: errno %d\n", name, errno);
     close(c);
 }
 
@@ -114,8 +115,13 @@ static void pi6(struct in6_pktinfo *p, int idx, const char *a) {
 
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
-    up("lo");
-    up("eth0");
+    // No routes from a router, which may come at any time.
+    FILE *ra = fopen("/proc/sys/net/ipv6/conf/eth0/accept_ra", "w");
+    if (ra)
+        fputs("0", ra), fclose(ra);
+    set("lo", 1);
+    set("eth0", 0);
+    set("eth0", 1);
     // A known eth0: whatever it had goes, then 10.9.0.1/24, fd09::1/64.
     struct ifaddrs *l;
     getifaddrs(&l);
@@ -200,6 +206,25 @@ int main(void) {
     got(rx6, "to ::1 via eth0 from ::1", put(s6, &lo6, sizeof lo6, IPPROTO_IPV6, IPV6_PKTINFO, &q, sizeof q));
     pi6(&q, 2, "fd09::1");
     got(rx6, "to fd09::1 via eth0 from fd09::1", put(s6, &eth6, sizeof eth6, IPPROTO_IPV6, IPV6_PKTINFO, &q, sizeof q));
+    // Another address of a subnet of lo's.
+    struct sockaddr_in lo2 = {.sin_family = AF_INET, .sin_port = htons(45000)};
+    inet_pton(AF_INET, "127.0.0.2", &lo2.sin_addr);
+    got(rx4, "to 127.0.0.2", put(s4, &lo2, sizeof lo2, 0, 0, 0, -1));
+    printf("lo 10.8.0.1/24: %d\n", addr(RTM_NEWADDR, AF_INET, 1, "10.8.0.1", 24));
+    struct sockaddr_in sub = {.sin_family = AF_INET, .sin_port = htons(45000)};
+    inet_pton(AF_INET, "10.8.0.7", &sub.sin_addr);
+    struct in_pktinfo out = {.ipi_ifindex = 2};
+    got(rx4, "to 10.8.0.7", put(s4, &sub, sizeof sub, 0, 0, 0, -1));
+    got(rx4, "to 10.8.0.7 via eth0", put(s4, &sub, sizeof sub, IPPROTO_IP, IP_PKTINFO, &out, sizeof out));
+    out.ipi_ifindex = 1;
+    got(rx4, "to 10.8.0.7 via lo", put(s4, &sub, sizeof sub, IPPROTO_IP, IP_PKTINFO, &out, sizeof out));
+    // With a default route it goes there, and is lost.
+    struct in6_rtmsg rt = {.rtmsg_metric = 1024, .rtmsg_flags = RTF_UP | RTF_GATEWAY, .rtmsg_ifindex = 2};
+    inet_pton(AF_INET6, "fd09::2", &rt.rtmsg_gateway);
+    printf("default route: %d\n", ioctl(s6, SIOCADDRT, &rt));
+    pi6(&q, 2, 0);
+    got(rx6, "to ::1 via eth0 by it", put(s6, &lo6, sizeof lo6, IPPROTO_IPV6, IPV6_PKTINFO, &q, sizeof q));
+    printf("removed: %d\n", ioctl(s6, SIOCDELRT, &rt));
     // Sent where it can't arrive: still a success, and it binds a port.
     int u = socket(AF_INET, SOCK_DGRAM, 0);
     pi4(&p, 2, 0);

@@ -176,7 +176,7 @@ impl NetNs {
 
     /// `l` came up with the addresses it has. Linux kept their local routes
     /// meanwhile, so says nothing of those.
-    pub(super) fn note_up(&self, l: &Link) {
+    pub(super) fn note_up(&self, l: &mut Link) {
         let mut so_far = l.clone();
         so_far.addrs.clear();
         for r in &routes_of(&so_far) {
@@ -184,14 +184,21 @@ impl NetNs {
         }
         for a in &l.addrs {
             let was = routes_of(&so_far);
-            so_far.addrs.push(a.clone());
+            so_far.addrs.push(Addr {
+                routed: true,
+                ..a.clone()
+            });
             let mut new = less(routes_of(&so_far), &was);
             let named = !a.broadcast.is_unspecified();
             new.sort_by_key(|r| rank(r, named));
-            for r in new.iter().filter(|r| r.ty != fib::LOCAL) {
+            // lo's subnets are new if the address came while it was down.
+            let subnet = |r: &Route| !a.routed && r.dst.is_some_and(|d| d.prefix_len() < 32);
+            let told = |r: &&Route| r.ty != fib::LOCAL || r.family == 2 && subnet(r);
+            for r in new.iter().filter(told) {
                 self.note_auto(true, r);
             }
         }
+        l.addrs.iter_mut().for_each(|a| a.routed = true);
     }
 
     /// `l` went down, or has no IPv6 any more. Its IPv6 routes and addresses go

@@ -462,7 +462,7 @@ impl SocketOps for RawSocket {
             let dev = self.timeouts.opts.dev();
             let mut st = self.st.lock();
             match st.bound.or(st.local) {
-                Some(_) => _ = self.ns.route6(a, dev)?,
+                Some(_) => _ = self.ns.way6(a, dev)?,
                 // Kept until a disconnect.
                 None => st.local = Some(self.ns.source6(a, dev)?),
             }

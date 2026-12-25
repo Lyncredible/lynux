@@ -77,8 +77,8 @@ type x command):
 - [x] Notifications (`net/rtnotify.rs`): links, addresses and routes, by bind
   or NETLINK_ADD_MEMBERSHIP; NETLINK_PKTINFO, overruns. Test `rtmon` matches
   Linux.
-- [ ] An address's local routes are gone while its interface is down (Linux
-  keeps them, and tells of one added meanwhile).
+- [x] An address stays local while its interface is down, and all of lo's
+  subnets are. Test `downlocal` matches Linux.
 - [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
   others).
 - [x] NETLINK_CAP_ACK, EXT_ACK (texts, offsets, policies), GET_STRICT_CHK
