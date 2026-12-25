@@ -217,6 +217,15 @@ fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64>
     send_anc(f, data, flags, to, Ancillary::default())
 }
 
+/// SIGPIPE for a write to `f` that gave EPIPE: from pipes and stream
+/// sockets only.
+pub fn sigpipe(f: &File) {
+    let ty = f.node.as_socket().map(|s| s.getsockopt(1, 3)); // SO_TYPE
+    if ty.is_none_or(|t| t.is_ok_and(|v| v[..] == 1i32.to_le_bytes())) {
+        crate::task::signal::send_thread(&crate::task::current_arc(), crate::task::signal::SIGPIPE);
+    }
+}
+
 fn send_anc(
     f: &File,
     data: &[u8],
@@ -226,10 +235,7 @@ fn send_anc(
 ) -> KResult<u64> {
     match ops(f).sendmsg(data, flags | MSG_NOSIGNAL, to, f.nonblock(), anc) {
         Err(EPIPE) if flags & MSG_NOSIGNAL == 0 => {
-            crate::task::signal::send_thread(
-                &crate::task::current_arc(),
-                crate::task::signal::SIGPIPE,
-            );
+            sigpipe(f);
             Err(EPIPE)
         }
         r => r.map(|n| n as u64),

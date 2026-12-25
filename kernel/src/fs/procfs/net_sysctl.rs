@@ -205,6 +205,20 @@ fn store(path: &str, new: String) -> KResult<()> {
         m.insert("ipv4/ip_forward".into(), new.clone());
         m.insert(V4_ALL.into(), new.clone());
     }
+    // The initial namespace's are the ones that count.
+    if alloc::sync::Arc::ptr_eq(&ns, &crate::net::init_ns()) {
+        use crate::net::sockopt as o;
+        let mem = match path {
+            "core/wmem_default" => Some(&o::WMEM_DEFAULT),
+            "core/rmem_default" => Some(&o::RMEM_DEFAULT),
+            "core/wmem_max" => Some(&o::WMEM_MAX),
+            "core/rmem_max" => Some(&o::RMEM_MAX),
+            _ => None,
+        };
+        if let (Some(m), Ok(v)) = (mem, new.parse()) {
+            m.store(v, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     m.insert(path.into(), new);
     Ok(())
 }

@@ -26,11 +26,16 @@ type x command):
 - [x] On unix sockets SO_PEERGROUPS, SO_PEERPIDFD, SO_PASSPIDFD,
   SO_PASSRIGHTS, SO_INQ and SO_PEEK_OFF work, and SO_PASSCRED on netlink
   ones. Test: `unixopts` (matches Linux).
-- [ ] Still without their effect: SO_BINDTODEVICE, buffer sizes (but packet
-  sockets'), SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE,
+- [x] net.core.{r,w}mem_{default,max} set the buffer sizes and their limits;
+  shutdown of unix sockets reaches the peer both ways. Test: `sockbuf`
+  (matches Linux).
+- [ ] A UDP socket's own shutdown: sends after SHUT_WR (EPIPE), poll, and
+  ENOTCONN when unconnected.
+- [ ] Still without their effect: SO_BINDTODEVICE (but for binding and
+  loopback, `sockbuf`), buffer sizes (but packet sockets'), SO_TXTIME, SO_MAX_PACING_RATE, SO_BROADCAST, SO_DONTROUTE,
   SO_TIMESTAMPING's transmit times, SO_RCVMARK and SO_RCVPRIORITY on raw and
   packet sockets, SO_PEEK_OFF over multicast; SO_MEMINFO counts no memory
-  in use; net.core.{r,w}mem_max don't change the limits.
+  in use.
 - [x] SO_PEEK_OFF, SO_RCVMARK, SO_RCVPRIORITY, SO_TIMESTAMPING's receive
   times, IP_TOS's priority; TCP data after SHUT_RD. Test: `sockfx` (matches
   Linux).
