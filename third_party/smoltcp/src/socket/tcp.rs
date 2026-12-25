@@ -2566,6 +2566,13 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        // Lynux: a probe is due. The time counts from now, whether or not it
+        // can go out (the neighbor may be gone) or something else sends a
+        // packet first, as Linux's tcp_probe_timer.
+        if self.timer.should_zero_window_probe(cx.now()) {
+            self.probe_start.get_or_insert(cx.now());
+        }
+
         // Decide whether we're sending a packet.
         if self.seq_to_transmit(cx) {
             // If we have data to transmit and it fits into partner's window, do it.
@@ -2584,9 +2591,6 @@ impl<'a> Socket<'a> {
             tcp_trace!("keep-alive timer expired");
         } else if self.timer.should_zero_window_probe(cx.now()) {
             tcp_trace!("sending zero-window probe");
-            // Lynux: now, whether or not the probe can go out (the
-            // neighbor may be gone), as Linux's tcp_probe_timer.
-            self.probe_start.get_or_insert(cx.now());
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
@@ -8291,8 +8295,7 @@ mod test {
         assert!(s.timer.is_zero_window_probe());
     }
 
-    #[test]
-    fn test_probe_timeout_probe_not_sent() {
+    fn probe_not_sent(window_update: bool) {
         let mut s = socket_established();
         s.set_probe_timeout(Some(Duration::from_secs(2)));
         send!(
@@ -8305,6 +8308,9 @@ mod test {
             }
         );
         s.send_slice(b"abcdef").unwrap();
+        if window_update {
+            s.remote_last_win = 0;
+        }
         // The neighbor is gone: no probe can be sent.
         for t in [1000, 2000, 2999] {
             s.cx.set_now(Instant::from_millis(t));
@@ -8315,6 +8321,16 @@ mod test {
         s.cx.set_now(Instant::from_millis(3000));
         let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Err(()));
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_probe_timeout_probe_not_sent() {
+        probe_not_sent(false);
+    }
+
+    #[test]
+    fn test_probe_timeout_window_update_not_sent() {
+        probe_not_sent(true);
     }
 
     #[test]
