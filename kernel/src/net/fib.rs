@@ -473,7 +473,7 @@ impl NetNs {
         {
             let mut fib = self.fib.lock();
             if let Some(flags) = fib.insert(e.clone(), how)? {
-                self.note_route(true, flags, &e, by);
+                self.note_route(true, flags, &super::netlink::fib_route(&e), by);
             }
         }
         self.push_routes();
@@ -488,7 +488,7 @@ impl NetNs {
         {
             let mut fib = self.fib.lock();
             let e = fib.remove(m)?;
-            self.note_route(false, 0, &e, by);
+            self.note_route(false, 0, &super::netlink::fib_route(&e), by);
         }
         self.push_routes();
         self.send_notes();
@@ -500,6 +500,7 @@ impl NetNs {
     pub(super) fn sync_routes(&self) {
         {
             let links = self.links.lock();
+            self.sync_routes6(&links);
             let mut fib = self.fib.lock();
             let own = own_routes(&links);
             let old = core::mem::take(&mut fib.own);
@@ -541,7 +542,7 @@ impl NetNs {
 
     /// Give the stack the best route per prefix. What a route sends to lo or
     /// refuses is dropped there, rather than sent by a shorter prefix.
-    fn push_routes(&self) {
+    pub(super) fn push_routes(&self) {
         let (routes, made) = {
             let links = self.links.lock();
             let mut fib = self.fib.lock();
@@ -599,6 +600,7 @@ impl NetNs {
                     });
                 }
             }
+            out.extend(self.fib6.lock().for_stack());
             (out, fib.made)
         };
         self.with(|s| {

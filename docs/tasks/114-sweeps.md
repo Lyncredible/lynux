@@ -68,7 +68,15 @@ type x command):
 - [ ] SIOCSIFFLAGS changes only IFF_UP (Linux also IFF_MULTICAST, NOARP and
   others). NETLINK_CAP_ACK, EXT_ACK, GET_STRICT_CHK, BROADCAST_ERROR and
   LISTEN_ALL_NSID are kept, not acted on; NLM_F_ECHO is ignored.
-- [ ] Routes: IPv6 ones can't be changed; no multipath, metrics (MTU and so
+- [x] IPv6 routes (`net/fib6.rs`): netlink and the ioctls, all tables,
+  gateways, types that refuse, preferred sources, notifications. Test
+  `routes6` (Linux's output with a NIC, LYNUX_REF_NIC=1).
+- [ ] IPv6 routes: packets take the first hop of a multipath route, even if
+  its router doesn't answer (Linux hashes flows and avoids it);
+  RTA_MULTIPATH, RTA_EXPIRES, RTA_PREF and RTA_METRICS aren't taken;
+  packets that a route on lo refuses get no ICMP error; a peer's own route
+  is missing. At most 1024 routes.
+- [ ] IPv4 routes: no multipath, metrics (MTU and so
   on). What Linux receives by a local route in the main
   table is dropped. A custom broadcast address isn't one to smoltcp.
   At most 2048 routes; ones with a TOS, and a THROW in main with routes in

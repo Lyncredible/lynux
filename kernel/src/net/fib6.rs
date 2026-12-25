@@ -1,0 +1,678 @@
+//! IPv6 routes, as Linux's (net/ipv6/ip6_fib.c, route.c): every table,
+//! local ones included. The kernel's own come and go with addresses and
+//! interfaces (`NetNs::sync_routes6`). Routes to one prefix with the same
+//! metric and a gateway each are the hops of one multipath route; packets
+//! take the first.
+
+use super::addr::{Addr, NOPREFIXROUTE};
+use super::fib::{How, LOCAL, MAIN, MULTICAST, PROTO_BOOT, UNICAST};
+use super::netlink::Route;
+use super::rtnotify::Cause;
+use super::{IFF_LOOPBACK, Link, NetNs};
+use crate::errno::*;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+use core::net::Ipv6Addr;
+use smoltcp::wire::{IpAddress, IpCidr, Ipv6Cidr};
+
+const LOCAL_TABLE: u32 = 255;
+const PROTO_KERNEL: u8 = 2;
+/// IP6_RT_PRIO_USER, IP6_RT_PRIO_ADDRCONF.
+const USER_METRIC: u32 = 1024;
+const OWN_METRIC: u32 = 256;
+/// RTN_MAX.
+const TYPES: u8 = 11;
+const BLACKHOLE: u8 = 6;
+const UNREACHABLE: u8 = 7;
+const PROHIBIT: u8 = 8;
+const THROW: u8 = 9;
+
+/// The most routes per namespace: a dump must fit a netlink socket's queue.
+const MAX_ROUTES: usize = 1024;
+
+#[derive(Clone, PartialEq)]
+pub struct Entry {
+    pub table: u32,
+    /// Its host bits are zero.
+    pub dst: Ipv6Cidr,
+    pub metric: u32,
+    pub ty: u8,
+    pub proto: u8,
+    pub gw: Option<Ipv6Addr>,
+    pub oif: u32,
+    pub src: Option<Ipv6Addr>,
+    /// RTNH_F_ONLINK; RTF_HOST is the same bit, and Linux mixes them up.
+    pub onlink: bool,
+    /// RTF_REJECT: takes no packets. By its type, or because it leads to lo.
+    pub refuse: bool,
+}
+
+fn bits(plen: u8) -> u128 {
+    u128::MAX.checked_shl(128 - plen as u32).unwrap_or(0)
+}
+
+/// `ip`/`plen` without the host bits.
+fn network(ip: Ipv6Addr, plen: u8) -> Ipv6Cidr {
+    Ipv6Cidr::new((ip.to_bits() & bits(plen)).into(), plen)
+}
+
+/// Where a prefix is in the list: by table as Linux hashes them, then as it
+/// walks a table's tree, what a prefix contains before the prefix itself.
+type Place = (u32, u32, u128, Reverse<u8>);
+
+fn place(table: u32, dst: &Ipv6Cidr) -> Place {
+    let plen = dst.prefix_len();
+    let end = dst.address().to_bits() | !bits(plen);
+    (table & 0xff, table, end, Reverse(plen))
+}
+
+impl Entry {
+    pub fn new(ip: Ipv6Addr, plen: u8) -> Entry {
+        Entry {
+            table: MAIN,
+            dst: network(ip, plen),
+            metric: USER_METRIC,
+            ty: UNICAST,
+            proto: PROTO_BOOT,
+            gw: None,
+            oif: 0,
+            src: None,
+            onlink: false,
+            refuse: false,
+        }
+    }
+
+    fn place(&self) -> Place {
+        place(self.table, &self.dst)
+    }
+
+    /// Whether `o` is a hop of the same multipath route.
+    fn sibling(&self, o: &Entry) -> bool {
+        self.gw.is_some() && o.gw.is_some() && (self.place(), self.metric) == (o.place(), o.metric)
+    }
+
+    /// Its RTF_* flags.
+    pub fn flags(&self) -> u32 {
+        const UP: u32 = 1;
+        const GATEWAY: u32 = 2;
+        const REJECT: u32 = 0x200;
+        const NONEXTHOP: u32 = 0x20_0000;
+        const RTF_LOCAL: u32 = 0x8000_0000;
+        if self.refuse {
+            return REJECT | NONEXTHOP;
+        }
+        let mut f = UP | (self.onlink as u32) << 2;
+        if self.gw.is_some() {
+            f |= GATEWAY;
+        }
+        if self.ty == LOCAL {
+            f |= RTF_LOCAL;
+            if self.proto == PROTO_KERNEL {
+                f |= NONEXTHOP;
+            }
+        }
+        f
+    }
+
+    /// As netlink tells of it, with the `hops` of a multipath route.
+    pub(super) fn route(&self, hops: Vec<Hop>) -> Route {
+        Route {
+            family: 10,
+            table: self.table,
+            proto: self.proto,
+            scope: 0,
+            ty: self.ty,
+            flags: match self.onlink && hops.is_empty() {
+                true => 4,
+                false => 0,
+            },
+            dst: (self.dst.prefix_len() != 0).then_some(IpCidr::Ipv6(self.dst)),
+            gw: self.gw.map(IpAddress::Ipv6),
+            src: self.src.map(IpAddress::Ipv6),
+            oif: self.oif,
+            metric: self.metric,
+            hops,
+        }
+    }
+}
+
+/// One way of a multipath route.
+#[derive(Clone, PartialEq)]
+pub struct Hop {
+    pub oif: u32,
+    pub onlink: bool,
+    pub gw: Ipv6Addr,
+}
+
+/// What a route to be deleted must match; 0 or None: anything.
+pub struct Match {
+    pub table: u32,
+    pub dst: Ipv6Cidr,
+    pub metric: u32,
+    pub proto: u8,
+    pub gw: Option<Ipv6Addr>,
+    pub oif: u32,
+    /// All hops of a multipath route, unless `gw` names one.
+    pub all: bool,
+}
+
+/// The routes, sorted by place and metric.
+#[derive(Default)]
+pub struct Fib6 {
+    list: Vec<Entry>,
+    /// The kernel's own routes, as last put in.
+    own: Vec<Entry>,
+    /// The tables made for routes; they stay.
+    tables: Vec<u32>,
+}
+
+impl Fib6 {
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+        self.list.iter()
+    }
+
+    /// Every table there is, in order.
+    pub fn tables(&self) -> Vec<u32> {
+        let mut v = self.tables.clone();
+        v.extend([MAIN, LOCAL_TABLE]);
+        v.sort_by_key(|t| (t & 0xff, *t));
+        v.dedup();
+        v
+    }
+
+    fn span(&self, p: Place) -> core::ops::Range<usize> {
+        self.list.partition_point(|e| e.place() < p)..self.list.partition_point(|e| e.place() <= p)
+    }
+
+    /// All hops of the route that has the `i`th entry, from that one on;
+    /// none if it is the only one.
+    fn hops(&self, i: usize) -> Vec<Hop> {
+        let e = &self.list[i];
+        let of = |k: usize| {
+            let o = &self.list[k];
+            o.gw.filter(|_| o.sibling(e)).map(|gw| Hop {
+                oif: o.oif,
+                onlink: o.onlink,
+                gw,
+            })
+        };
+        let span = self.span(e.place());
+        let v: Vec<Hop> = (i..span.end).chain(span.start..i).filter_map(of).collect();
+        if v.len() > 1 { v } else { Vec::new() }
+    }
+
+    /// The routes for a dump, multipath ones once.
+    pub(super) fn dump(&self) -> Vec<Route> {
+        let first = |&i: &usize| i == 0 || !self.list[i].sibling(&self.list[i - 1]);
+        (0..self.list.len())
+            .filter(first)
+            .map(|i| self.list[i].route(self.hops(i)))
+            .collect()
+    }
+
+    /// The best route to `dst` through `oif` (0: any) in `table`.
+    fn best(&self, table: u32, dst: Ipv6Addr, oif: u32) -> Option<&Entry> {
+        // Longer prefixes come before those that contain them.
+        (self.list.iter())
+            .filter(|e| e.table == table && e.dst.contains_addr(&dst))
+            .find(|e| oif == 0 || e.oif == oif)
+    }
+
+    /// The route a packet to `dst` takes, or why none (ip6_rt_type_to_error).
+    fn lookup(&self, dst: Ipv6Addr, oif: u32) -> KResult<&Entry> {
+        for table in [LOCAL_TABLE, MAIN] {
+            match self.best(table, dst, oif) {
+                Some(e) => match e.ty {
+                    BLACKHOLE => return Err(EINVAL),
+                    UNREACHABLE => return Err(EHOSTUNREACH),
+                    PROHIBIT => return Err(EACCES),
+                    THROW => continue,
+                    _ => return Ok(e),
+                },
+                None => continue,
+            }
+        }
+        Err(ENETUNREACH)
+    }
+
+    /// fib6_add_rt2node, after the checks of the route itself. Gives its
+    /// place in the list and the NLM_F_* flags to tell of it with.
+    fn insert(&mut self, new: Entry, how: How) -> KResult<(usize, u16)> {
+        const REPLACE: u16 = 0x100;
+        const EXCL: u16 = 0x200;
+        const CREATE: u16 = 0x400;
+        const APPEND: u16 = 0x800;
+        let mut flags = CREATE | EXCL | if how.append { APPEND } else { 0 };
+        let span = self.span(new.place());
+        let mut at = span.end;
+        // To be replaced: one that also has, or hasn't, a gateway; else any.
+        let (mut like, mut other) = (None, None);
+        for i in span.clone() {
+            let o = &self.list[i];
+            if o.metric > new.metric {
+                at = i;
+                break;
+            }
+            if o.metric < new.metric {
+                continue;
+            }
+            if how.excl {
+                return Err(EEXIST);
+            }
+            flags &= !EXCL;
+            if how.replace {
+                if o.gw.is_some() == new.gw.is_some() {
+                    like = like.or(Some(i));
+                } else {
+                    other = other.or(Some(i));
+                }
+            } else if (o.oif, o.gw) == (new.oif, new.gw) {
+                return Err(EEXIST);
+            }
+        }
+        if let Some(i) = like.or(other) {
+            let old = core::mem::replace(&mut self.list[i], new);
+            // The other hops go too; they come after the first.
+            for k in (i + 1..span.end).rev() {
+                if self.list[k].sibling(&old) {
+                    self.list.remove(k);
+                }
+            }
+            return Ok((i, REPLACE));
+        }
+        if how.replace && !how.create {
+            return Err(ENOENT);
+        }
+        if self.list.len() >= MAX_ROUTES {
+            return Err(ENOMEM);
+        }
+        if !self.tables.contains(&new.table) {
+            self.tables.push(new.table);
+        }
+        self.list.insert(at, new);
+        Ok((at, flags))
+    }
+
+    /// ip6_route_del. Gives what to tell of.
+    fn remove(&mut self, m: &Match, lo: u32) -> KResult<Route> {
+        let span = self.span(place(m.table, &m.dst));
+        let fits = |e: &Entry| {
+            (m.oif == 0 || m.oif == e.oif)
+                && (m.gw.is_none() || m.gw == e.gw)
+                && (m.metric == 0 || m.metric == e.metric)
+                && (m.proto == 0 || m.proto == e.proto)
+        };
+        let Some(i) = span.clone().find(|&i| fits(&self.list[i])) else {
+            // The root of a tree without a default route holds a null one.
+            let null = span.is_empty()
+                && m.dst.prefix_len() == 0
+                && self.tables().contains(&m.table)
+                && (m.oif == 0 || m.oif == lo)
+                && m.gw.is_none()
+                && matches!(m.metric, 0 | u32::MAX)
+                && matches!(m.proto, 0 | PROTO_KERNEL);
+            return Err(if null { ENOENT } else { ESRCH });
+        };
+        let whole = m.all && m.gw.is_none();
+        let hops = if whole { self.hops(i) } else { Vec::new() };
+        let old = self.list.remove(i);
+        if whole {
+            self.list.retain(|e| !e.sibling(&old));
+        }
+        Ok(old.route(hops))
+    }
+
+    /// The best route per prefix, for the stack.
+    pub(super) fn for_stack(&self) -> Vec<smoltcp::iface::Route> {
+        let mut out: Vec<smoltcp::iface::Route> = Vec::new();
+        let mut near: Vec<Ipv6Cidr> = Vec::new();
+        for table in [LOCAL_TABLE, MAIN] {
+            let mut last = None;
+            for e in self.list.iter().filter(|e| e.table == table) {
+                // The stack knows its addresses, and has one link for groups.
+                if e.dst.address().is_multicast()
+                    || e.ty == LOCAL && e.proto == PROTO_KERNEL
+                    || last.replace(e.dst) == Some(e.dst)
+                    || table == MAIN && near.iter().any(|n| n.contains_subnet(&e.dst))
+                {
+                    continue;
+                }
+                if table != MAIN {
+                    near.push(e.dst);
+                }
+                out.push(smoltcp::iface::Route {
+                    cidr: IpCidr::Ipv6(e.dst),
+                    via_router: e.gw.unwrap_or(Ipv6Addr::UNSPECIFIED).into(),
+                    direct: e.gw.is_none(),
+                    discard: e.refuse || e.ty == LOCAL,
+                    source: e.src.map(IpAddress::Ipv6),
+                    preferred_until: None,
+                    expires_at: None,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn v6s(l: &Link) -> impl Iterator<Item = (Ipv6Addr, &Addr)> {
+    l.addrs.iter().filter_map(|a| match a.address() {
+        IpAddress::Ipv6(ip) => Some((ip, a)),
+        _ => None,
+    })
+}
+
+fn is_lo(l: &Link) -> bool {
+    l.flags & IFF_LOOPBACK != 0
+}
+
+fn lo(links: &[Link]) -> u32 {
+    links.iter().find(|l| is_lo(l)).map_or(0, |l| l.index)
+}
+
+/// The kernel's routes for the up interfaces: multicast, and for each
+/// address its subnet and itself (addrconf_add_mroute, addrconf_prefix_route,
+/// addrconf_f6i_alloc).
+pub(super) fn own_routes(links: &[Link]) -> Vec<Entry> {
+    let mut v: Vec<Entry> = Vec::new();
+    for l in links.iter().filter(|l| l.up) {
+        let own = |ip, plen| Entry {
+            proto: PROTO_KERNEL,
+            metric: OWN_METRIC,
+            oif: l.index,
+            ..Entry::new(ip, plen)
+        };
+        if !is_lo(l) {
+            v.push(Entry {
+                table: LOCAL_TABLE,
+                ty: MULTICAST,
+                ..own(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8)
+            });
+        }
+        for (ip, a) in v6s(l) {
+            let mut e = own(ip, a.prefix_len());
+            if a.metric != 0 {
+                e.metric = a.metric;
+            }
+            e.refuse = is_lo(l);
+            let shared = |o: &Entry| (o.table, o.dst, o.oif) == (e.table, e.dst, e.oif);
+            if !(ip.is_loopback() && is_lo(l))
+                && a.given & NOPREFIXROUTE == 0
+                && !v.iter().any(shared)
+            {
+                v.push(e);
+            }
+            v.push(Entry {
+                table: LOCAL_TABLE,
+                ty: LOCAL,
+                metric: 0,
+                ..own(ip, 128)
+            });
+        }
+    }
+    v
+}
+
+/// Whether `ip` is an address of this host. A link-local one, or ::1, only
+/// on interface `oif` (ipv6_chk_addr).
+fn is_own(links: &[Link], ip: Ipv6Addr, oif: u32) -> bool {
+    let near = ip.is_unicast_link_local() || ip.is_loopback();
+    (links.iter()).any(|l| (!near || l.index == oif) && v6s(l).any(|(a, _)| a == ip))
+}
+
+/// The scope of an address, as __ipv6_addr_src_scope.
+fn scope(ip: Ipv6Addr) -> i32 {
+    match ip.octets() {
+        [0xff, s, ..] => (s & 15) as i32,
+        _ if ip.is_unicast_link_local() || ip.is_loopback() => 2,
+        [0xfe, 0xc0..=0xff, ..] => 5,
+        _ => 14,
+    }
+}
+
+/// The policy label of an address (ip6addrlbl_init_table).
+fn label(ip: Ipv6Addr) -> u32 {
+    let s = ip.segments();
+    match s {
+        _ if ip.is_loopback() => 0,
+        [0, 0, 0, 0, 0, 0xffff, ..] => 4,
+        [0, 0, 0, 0, 0, 0, ..] => 3,
+        [0x2001, 0, ..] => 6,
+        [0x2001, 0x10..=0x1f, ..] => 7,
+        [0x2002, ..] => 2,
+        [0x3ffe, ..] => 12,
+        [0xfec0..=0xfeff, ..] => 11,
+        [0xfc00..=0xfdff, ..] => 5,
+        _ => 1,
+    }
+}
+
+/// The address to send from to `dst` out of `oif` (ipv6_dev_get_saddr).
+fn select(links: &[Link], oif: u32, dst: Ipv6Addr) -> Option<Ipv6Addr> {
+    let near = dst.is_multicast() || dst.is_unicast_link_local();
+    let want = scope(dst);
+    let mut best = None;
+    for l in (links.iter()).filter(|l| l.up && (!near || l.index == oif)) {
+        for (ip, a) in v6s(l) {
+            let s = scope(ip);
+            let common = (ip.to_bits() ^ dst.to_bits()).leading_zeros();
+            let score = (
+                ip == dst,
+                if s >= want { -s } else { s - 128 },
+                a.flags() & super::addr::DEPRECATED == 0,
+                l.index == oif,
+                label(ip) == label(dst),
+                common.min(a.prefix_len() as u32),
+            );
+            // The first of equals.
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, ip));
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+/// Check a new route's gateway and give its interface (ip6_validate_gw).
+fn check_gw(links: &[Link], fib: &Fib6, e: &Entry, gw: Ipv6Addr) -> KResult<u32> {
+    let mut oif = e.oif;
+    if oif != 0 && is_own(links, gw, oif) {
+        return Err(EINVAL);
+    }
+    if !gw.is_unicast_link_local() {
+        if gw.is_multicast() || gw.is_unspecified() {
+            return Err(EINVAL);
+        }
+        if e.onlink {
+            if let Some(r) = fib.best(MAIN, gw, oif)
+                && !r.refuse
+                && !r.dst.address().is_unspecified()
+                && r.ty != UNICAST
+            {
+                return Err(EINVAL);
+            }
+        } else {
+            let near = |r: &&Entry| !r.refuse && r.gw.is_none();
+            let r = match fib.best(e.table, gw, oif).filter(near) {
+                Some(r) => r,
+                None => (fib.lookup(gw, oif).ok().filter(near)).ok_or(EHOSTUNREACH)?,
+            };
+            oif = r.oif;
+        }
+    }
+    let l = links.iter().find(|l| l.index == oif).ok_or(EINVAL)?;
+    if is_lo(l) || is_own(links, gw, oif) {
+        return Err(EINVAL);
+    }
+    Ok(oif)
+}
+
+/// Check a new route and complete it (ip6_route_info_create, fib6_nh_init).
+fn check(links: &[Link], fib: &Fib6, e: &mut Entry) -> KResult<()> {
+    let link = |i: u32| links.iter().find(|l| l.index == i);
+    if e.ty > TYPES {
+        return Err(EINVAL);
+    }
+    if e.ty == 0 {
+        e.ty = UNICAST;
+    }
+    if e.oif != 0 && link(e.oif).is_none() {
+        return Err(ENODEV);
+    }
+    if e.onlink && !link(e.oif).ok_or(EINVAL)?.up {
+        return Err(ENETDOWN);
+    }
+    e.refuse |= matches!(e.ty, BLACKHOLE | UNREACHABLE | PROHIBIT | THROW);
+    if e.refuse {
+        e.oif = lo(links);
+        e.gw = None;
+    } else {
+        if let Some(gw) = e.gw {
+            e.oif = check_gw(links, fib, e, gw)?;
+        }
+        let l = link(e.oif).ok_or(ENODEV)?;
+        if !l.up {
+            return Err(ENETDOWN);
+        }
+        e.refuse = is_lo(l) && e.ty != LOCAL && !e.dst.address().is_loopback();
+    }
+    match e.src {
+        Some(s) if !is_own(links, s, e.oif) => Err(EINVAL),
+        _ => Ok(()),
+    }
+}
+
+impl NetNs {
+    /// The route to `dst` out of interface `oif` (0: any), with the source
+    /// address to use, if there is any (ip6_route_output, ip6_route_get_saddr).
+    pub fn route6(&self, dst: Ipv6Addr, oif: u32) -> KResult<Entry> {
+        let links = self.links.lock();
+        let mut e = self.fib6.lock().lookup(dst, oif)?.clone();
+        e.src = e.src.or_else(|| select(&links, e.oif, dst));
+        if e.ty == LOCAL {
+            e.oif = lo(&links);
+        }
+        Ok(e)
+    }
+
+    pub fn add_route6(&self, mut e: Entry, how: How, by: Cause) -> KResult<()> {
+        {
+            // Kept, so that the interface can't go down meanwhile.
+            let links = self.links.lock();
+            let mut fib = self.fib6.lock();
+            check(&links, &fib, &mut e)?;
+            let (i, flags) = fib.insert(e, how)?;
+            let r = fib.list[i].route(fib.hops(i));
+            self.note_route(true, flags, &r, by);
+        }
+        self.push_routes();
+        self.send_notes();
+        Ok(())
+    }
+
+    pub fn del_route6(&self, m: &Match, by: Cause) -> KResult<()> {
+        {
+            let links = self.links.lock();
+            let r = self.fib6.lock().remove(m, lo(&links))?;
+            self.note_route(false, 0, &r, by);
+        }
+        self.push_routes();
+        self.send_notes();
+        Ok(())
+    }
+
+    /// Whether a route is there, as one of its own.
+    pub(super) fn has_route6(&self, r: &Route) -> bool {
+        let fib = self.fib6.lock();
+        fib.list.iter().any(|e| e.route(Vec::new()) == *r)
+    }
+
+    /// The routes out of interface `oif`, hop by hop.
+    pub(super) fn routes6_by(&self, oif: u32) -> Vec<Route> {
+        let fib = self.fib6.lock();
+        let by = fib.list.iter().filter(|e| e.oif == oif);
+        by.map(|e| e.route(Vec::new())).collect()
+    }
+
+    /// Bring the routes in line with the interfaces and their addresses.
+    pub(super) fn sync_routes6(&self, links: &[Link]) {
+        let mut fib = self.fib6.lock();
+        let own = own_routes(links);
+        let old = core::mem::take(&mut fib.own);
+        for o in old.iter().filter(|o| !own.contains(o)) {
+            fib.list.retain(|e| e != o);
+        }
+        // fib6_ifdown.
+        (fib.list).retain(|e| links.iter().any(|l| l.index == e.oif && l.up));
+        // rt6_remove_prefsrc.
+        for e in fib.list.iter_mut() {
+            e.src = e.src.filter(|s| is_own(links, *s, e.oif));
+        }
+        for n in own.iter().filter(|n| !old.contains(n)) {
+            let how = How {
+                create: true,
+                excl: false,
+                replace: false,
+                append: false,
+            };
+            let _ = fib.insert(n.clone(), how);
+        }
+        fib.own = own;
+    }
+}
+
+/// struct in6_rtmsg of SIOCADDRT and SIOCDELRT.
+const RTMSG: usize = 80;
+const RTF_GATEWAY: u32 = 2;
+const RTF_HOST: u32 = 4;
+const RTF_REJECT: u32 = 0x200;
+
+/// SIOCADDRT and SIOCDELRT on an IPv6 socket (rtmsg_to_fib6_config).
+pub fn ioctl(ns: &NetNs, add: bool, arg: u64) -> KResult<u64> {
+    if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+        return Err(EPERM);
+    }
+    let r: [u8; RTMSG] = crate::uaccess::read(arg)?;
+    let ip = |o: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&r[o..o + 16]).unwrap());
+    let int = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+    let short = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+    let (ty, plen, src_len) = (int(48), short(52), short(54));
+    let (metric, flags, oif) = (int(56), int(72), int(76));
+    let gw = (flags & RTF_GATEWAY != 0).then(|| ip(32));
+    if !add {
+        if plen > 128 {
+            return Err(ESRCH);
+        }
+        let m = Match {
+            table: MAIN,
+            dst: network(ip(0), plen as u8),
+            metric,
+            proto: 0,
+            gw,
+            oif,
+            all: false,
+        };
+        ns.del_route6(&m, Cause::default())?;
+        return Ok(0);
+    }
+    if plen > 128 || src_len != 0 {
+        return Err(EINVAL);
+    }
+    let mut e = Entry::new(ip(0), plen as u8);
+    if metric != 0 {
+        e.metric = metric;
+    }
+    e.ty = u8::try_from(ty).map_err(|_| EINVAL)?;
+    e.gw = gw;
+    e.oif = oif;
+    e.onlink = flags & RTF_HOST != 0;
+    e.refuse = flags & RTF_REJECT != 0;
+    let how = How {
+        create: true,
+        excl: false,
+        replace: false,
+        append: false,
+    };
+    ns.add_route6(e, how, Cause::default())?;
+    Ok(0)
+}

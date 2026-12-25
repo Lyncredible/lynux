@@ -30,6 +30,18 @@ impl InterfaceInner {
     pub(crate) fn get_source_address_ipv6(&self, dst_addr: &Ipv6Address) -> Ipv6Address {
         assert!(!dst_addr.is_unspecified());
 
+        // Lynux: this host's own address, then the route's source.
+        let dst = IpAddress::Ipv6(*dst_addr);
+        if self.has_ip_addr(dst) {
+            return *dst_addr;
+        }
+        if dst.is_unicast()
+            && let Some(route) = self.routes.best(&dst, self.now)
+            && let Some(IpAddress::Ipv6(source)) = route.source
+        {
+            return source;
+        }
+
         // See RFC 6724 Section 4: Candidate source address
         fn is_candidate_source_address(dst_addr: &Ipv6Address, src_addr: &Ipv6Address) -> bool {
             // For all multicast and link-local destination addresses, the candidate address MUST

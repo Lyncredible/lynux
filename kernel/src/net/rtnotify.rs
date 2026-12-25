@@ -4,7 +4,7 @@
 
 use super::addr::Addr;
 use super::netlink::{self, Hdr, Route};
-use super::{Link, NetNs, fib};
+use super::{Link, NetNs, fib, fib6};
 use alloc::vec::Vec;
 
 const RTNLGRP_LINK: u32 = 1;
@@ -36,7 +36,8 @@ pub(super) fn routes_of(l: &Link) -> Vec<Route> {
     let l = core::slice::from_ref(l);
     let mut v = netlink::local_routes(l);
     v.extend(fib::own_routes(l).iter().map(netlink::fib_route));
-    v.extend(netlink::v6_subnets(l));
+    let v6 = fib6::own_routes(l);
+    v.extend(v6.iter().map(|e| e.route(Vec::new())));
     v
 }
 
@@ -55,6 +56,13 @@ fn rank(r: &Route, named: bool) -> u8 {
 /// The routes in `a` but not in `b`.
 fn less(a: Vec<Route>, b: &[Route]) -> Vec<Route> {
     a.into_iter().filter(|r| !b.contains(r)).collect()
+}
+
+fn group(r: &Route) -> u32 {
+    match r.family {
+        2 => RTNLGRP_IPV4_ROUTE,
+        _ => RTNLGRP_IPV6_ROUTE,
+    }
 }
 
 impl NetNs {
@@ -101,22 +109,13 @@ impl NetNs {
     }
 
     fn note_auto(&self, new: bool, r: &Route) {
-        let group = match r.family {
-            2 => RTNLGRP_IPV4_ROUTE,
-            _ => RTNLGRP_IPV6_ROUTE,
-        };
-        let (ty, flags) = match new {
-            true => (RTM_NEWROUTE, NEW),
-            false => (RTM_DELROUTE, 0),
-        };
-        self.note(group, ty, flags, Cause::default(), &netlink::route_body(r));
+        self.note_route(new, if new { NEW } else { 0 }, r, Cause::default());
     }
 
     /// A route was added or removed by hand.
-    pub(super) fn note_route(&self, new: bool, flags: u16, e: &fib::Entry, by: Cause) {
+    pub(super) fn note_route(&self, new: bool, flags: u16, r: &Route, by: Cause) {
         let ty = if new { RTM_NEWROUTE } else { RTM_DELROUTE };
-        let b = netlink::route_body(&netlink::fib_route(e));
-        self.note(RTNLGRP_IPV4_ROUTE, ty, flags, by, &b);
+        self.note(group(r), ty, flags, by, &netlink::route_body(r));
     }
 
     /// Address `a` of `l` got another lifetime or the like.
@@ -152,7 +151,8 @@ impl NetNs {
         if a.v4().is_none() {
             gone.sort_by_key(|r| r.ty == fib::UNICAST);
         }
-        for r in &gone {
+        // Unless it was deleted by hand.
+        for r in gone.iter().filter(|r| r.family == 2 || self.has_route6(r)) {
             self.note_auto(false, r);
         }
     }
@@ -162,6 +162,9 @@ impl NetNs {
     pub(super) fn note_up(&self, l: &Link) {
         let mut so_far = l.clone();
         so_far.addrs.clear();
+        for r in &routes_of(&so_far) {
+            self.note_auto(true, r);
+        }
         for a in &l.addrs {
             let was = routes_of(&so_far);
             so_far.addrs.push(a.clone());
@@ -174,10 +177,10 @@ impl NetNs {
         }
     }
 
-    /// `l` went down, and had the routes `was`. Its IPv6 addresses go
+    /// `l` went down. Its IPv6 routes and addresses go
     /// (addrconf_ifdown). Nothing is said of the IPv4 routes, as on Linux.
-    pub(super) fn note_down(&self, l: &mut Link, was: Vec<Route>) {
-        for r in was.iter().filter(|r| r.family == 10) {
+    pub(super) fn note_down(&self, l: &mut Link) {
+        for r in &self.routes6_by(l.index) {
             self.note_auto(false, r);
         }
         let (v4, v6) = l.addrs.drain(..).partition(|a| a.v4().is_some());

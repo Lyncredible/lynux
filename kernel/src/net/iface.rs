@@ -63,9 +63,6 @@ pub fn ioctl(ns: &NetNs, cmd: u32, arg: u64) -> KResult<u64> {
     if cmd == SIOCGIFCONF {
         return ifconf(ns, arg);
     }
-    if matches!(cmd, SIOCADDRT | SIOCDELRT) {
-        return super::fib::ioctl(ns, cmd == SIOCADDRT, arg);
-    }
     let mut r: [u8; IFREQ] = uaccess::read(arg)?;
     let admin = || match crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN)
     {
