@@ -430,6 +430,36 @@ impl SockFilter {
         Some(k.max(cap).min(p.data.len()))
     }
 
+    /// An accepted connection's: the listener's as it is now.
+    pub fn copy(&self) -> SockFilter {
+        SockFilter {
+            prog: SpinLock::new(self.prog.lock().clone()),
+            ebpf: SpinLock::new(self.ebpf.lock().clone()),
+            locked: self.locked().into(),
+        }
+    }
+
+    /// For a TCP connection: the filter gets the header and payload, and
+    /// can't trim the header.
+    pub fn for_tcp(self: &Arc<Self>) -> smoltcp::socket::tcp::Filter {
+        let me = self.clone();
+        smoltcp::socket::tcp::Filter(Arc::new(move |ip, seg| {
+            if !me.active() {
+                return Some(usize::MAX);
+            }
+            let header = (seg[12] >> 4) as usize * 4;
+            let (net, protocol) =
+                super::socket::ip_header(ip.src_addr(), ip.dst_addr(), 6, seg.len());
+            let p = Packet {
+                data: seg,
+                net: &net,
+                protocol,
+                dev: Some(dev_for(ip.src_addr())),
+            };
+            me.accept(&p, header).map(|k| k - header)
+        }))
+    }
+
     /// SO_LOCK_FILTER is set.
     pub fn locked(&self) -> bool {
         self.locked.load(Ordering::SeqCst)

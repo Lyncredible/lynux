@@ -722,11 +722,16 @@ impl Stack {
             // Connections just established copy the listener's options.
             for &h in &q.handles {
                 if !q.snaps.contains_key(&h) && ListenQ::ready(socks, h) {
-                    q.snaps.insert(h, q.snap.lock().clone());
+                    let own = q.snap.lock().clone().own();
+                    socks
+                        .get_mut::<tcp::Socket>(h)
+                        .set_filter(own.filter.for_tcp());
+                    q.snaps.insert(h, own);
                 }
             }
             for _ in listening..want {
                 let mut t = socket::InetSocket::new_tcp(q.tune);
+                t.set_filter(q.snap.lock().filter.for_tcp());
                 if t.listen(q.ep).is_err() {
                     break;
                 }
