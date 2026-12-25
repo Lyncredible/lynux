@@ -35,6 +35,7 @@ pub mod raw;
 pub mod rxmeta;
 pub mod socket;
 pub mod sockopt;
+pub mod tcpinfo;
 pub mod timeout;
 pub mod tpacket;
 pub mod unix;
@@ -626,7 +627,7 @@ const STACK_MTU: usize = u16::MAX as usize;
 
 pub const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 
-fn now() -> Instant {
+pub(super) fn now() -> Instant {
     Instant::from_micros((crate::arch::time::monotonic_ns() / 1000) as i64)
 }
 
