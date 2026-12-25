@@ -85,6 +85,12 @@ struct State {
 }
 
 impl State {
+    fn join(&mut self, read: bool, write: bool) {
+        self.readers += read as usize;
+        self.writers += write as usize;
+        self.r_opens += read as u64;
+        self.w_opens += write as u64;
+    }
     fn full(&self) -> bool {
         self.bufs.len() >= self.slots
     }
@@ -207,6 +213,8 @@ pub struct End {
     packet: core::sync::atomic::AtomicBool,
     /// The file of a named FIFO, whose attributes these are.
     inode: Option<Arc<dyn Node>>,
+    /// No longer counted as an end (an interrupted open).
+    left: bool,
 }
 
 impl End {
@@ -219,10 +227,7 @@ impl End {
     ) -> Arc<End> {
         {
             let mut s = pipe.st.lock();
-            s.readers += read as usize;
-            s.writers += write as usize;
-            s.r_opens += read as u64;
-            s.w_opens += write as u64;
+            s.join(read, write);
         }
         pipe.changed();
         Arc::new(End {
@@ -231,6 +236,7 @@ impl End {
             write,
             packet: core::sync::atomic::AtomicBool::new(packet),
             inode,
+            left: false,
         })
     }
 
@@ -719,7 +725,7 @@ impl Node for End {
 
 impl Drop for End {
     fn drop(&mut self) {
-        {
+        if !self.left {
             let mut s = self.pipe.st.lock();
             s.readers -= self.read as usize;
             s.writers -= self.write as usize;
@@ -763,36 +769,53 @@ pub fn open_fifo(n: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
     };
     let mode = flags & O_ACCMODE;
     let (read, write) = (mode != O_WRONLY, mode != O_RDONLY);
-    if mode == O_WRONLY && flags & O_NONBLOCK != 0 && pipe.st.lock().readers == 0 {
-        return Err(ENXIO);
-    }
-    let (r0, w0) = {
-        let s = pipe.st.lock();
-        (s.r_opens, s.w_opens)
+    // The other side's ends and opens so far.
+    let other = |s: &State| {
+        if write {
+            (s.readers, s.r_opens)
+        } else {
+            (s.writers, s.w_opens)
+        }
     };
-    let end = End::new(
-        pipe.clone(),
+    // Joining and looking for a partner are one step (Linux holds the pipe's
+    // mutex): a partner that sees this end may write and close at once, and
+    // one that gave up before must not count.
+    let (there, opens) = {
+        let mut s = pipe.st.lock();
+        let (n, opens) = other(&s);
+        if mode == O_WRONLY && flags & O_NONBLOCK != 0 && n == 0 {
+            return Err(ENXIO);
+        }
+        s.join(read, write);
+        (n > 0, opens)
+    };
+    pipe.changed();
+    let mut end = End {
+        pipe: pipe.clone(),
         read,
         write,
-        flags & crate::fd::O_DIRECT != 0,
-        Some(n),
-    );
+        packet: core::sync::atomic::AtomicBool::new(flags & crate::fd::O_DIRECT != 0),
+        inode: Some(n),
+        left: false,
+    };
     // O_RDWR never blocks: the opener is both reader and writer.
-    if flags & O_NONBLOCK == 0 && !(read && write) {
-        wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
-            let s = pipe.st.lock();
-            let other_opened = if write {
-                s.r_opens != r0
-            } else {
-                s.w_opens != w0
-            };
-            if (write && s.readers > 0) || (read && s.writers > 0) || other_opened {
-                Some(())
-            } else {
-                None
+    if flags & O_NONBLOCK == 0 && !(read && write) && !there {
+        let r = wait_event(&[&pipe.rq, &pipe.wq], None, true, || {
+            (other(&pipe.st.lock()).1 != opens).then_some(())
+        });
+        if r.is_err() {
+            // A signal doesn't undo an open that a partner already saw; else
+            // none sees it from here on.
+            let mut s = pipe.st.lock();
+            if other(&s).1 == opens {
+                s.readers -= read as usize;
+                s.writers -= write as usize;
+                end.left = true;
+                drop(s);
+                return Err(ERESTARTSYS);
             }
-        })
-        .map_err(|_| ERESTARTSYS)?;
+        }
     }
+    let end = Arc::new(end);
     Ok(end)
 }
