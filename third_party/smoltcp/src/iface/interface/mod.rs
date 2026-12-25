@@ -224,7 +224,15 @@ impl InterfaceInner {
 }
 
 /// Lynux: see `Interface::set_listeners`.
-type Listener = (crate::wire::IpListenEndpoint, Option<IpVersion>);
+pub struct Listener {
+    pub at: crate::wire::IpListenEndpoint,
+    /// The only IP version taken, if not both.
+    pub only: Option<IpVersion>,
+    /// Of its sockets (`tcp::Socket::set_listener`).
+    pub id: u64,
+    /// Among several on one endpoint.
+    pub choose: alloc::sync::Arc<dyn crate::iface::Choose>,
+}
 
 impl Interface {
     /// Lynux: the ICMP errors received since the last call.
@@ -232,9 +240,9 @@ impl Interface {
         core::mem::take(&mut self.inner.icmp_errors)
     }
 
-    /// Lynux: where connections are listened for, and the only IP version
-    /// taken there, if not both. A SYN to one of these that
-    /// no socket takes is dropped, not refused: the queue is full.
+    /// Lynux: where connections are listened for. A SYN goes to the best of
+    /// these; if that has no socket for it, it is dropped, not refused: the
+    /// queue is full.
     pub fn set_listeners(&mut self, at: impl Iterator<Item = Listener>) {
         self.inner.listeners.clear();
         self.inner.listeners.extend(at);

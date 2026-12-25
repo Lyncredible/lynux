@@ -19,6 +19,7 @@ pub mod optnames;
 pub mod packet;
 pub mod procnet;
 pub mod ra;
+pub mod reuse;
 pub mod rtnotify;
 pub mod scope;
 
@@ -96,6 +97,7 @@ pub struct ListenQ {
     /// The IP version it takes, if not both.
     pub only: Option<smoltcp::wire::IpVersion>,
     pub tune: socket::Tune,
+    pub member: alloc::sync::Arc<reuse::Member>,
     /// listen(2) backlog: connections queued before further SYNs are dropped.
     pub max: usize,
     pub handles: Vec<SocketHandle>,
@@ -852,13 +854,19 @@ impl Stack {
                     break;
                 }
                 t.set_only(q.only);
+                t.set_listener(q.member.ino);
                 let h = socks.add(t);
                 q.tune.note_user_timeout(user_to, h);
                 q.handles.push(h);
             }
         }
         self.iface
-            .set_listeners(self.listen_q.values().map(|q| (q.ep, q.only)));
+            .set_listeners(self.listen_q.values().map(|q| smoltcp::iface::Listener {
+                at: q.ep,
+                only: q.only,
+                id: q.member.ino,
+                choose: q.member.clone(),
+            }));
     }
 
     /// Linux TCP timeouts, which smoltcp's single socket timeout (counted

@@ -583,6 +583,8 @@ pub struct Socket<'a> {
     hop_limit: Option<u8>,
     /// Lynux: see `set_only`.
     only: Option<IpVersion>,
+    /// Lynux: see `set_listener`.
+    listener: u64,
     /// Lynux: where each segment not yet acknowledged ends, and whether it
     /// is a SYN.
     unacked: alloc::collections::VecDeque<(TcpSeqNumber, bool)>,
@@ -716,6 +718,7 @@ impl<'a> Socket<'a> {
             keep_alive: None,
             hop_limit: None,
             only: None,
+            listener: 0,
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
             filter: None,
@@ -1558,6 +1561,16 @@ impl<'a> Socket<'a> {
         self.rx_fin_received
     }
 
+    /// Lynux: this socket listens for listener `id` (`Interface::set_listeners`).
+    pub fn set_listener(&mut self, id: u64) {
+        self.listener = id;
+    }
+
+    /// The listener it waits for a connection for.
+    pub(crate) fn listener(&self) -> Option<u64> {
+        (self.state == State::Listen).then_some(self.listener)
+    }
+
     /// Lynux: take connections over this IP version only.
     pub fn set_only(&mut self, only: Option<IpVersion>) {
         self.only = only;
@@ -1697,7 +1710,8 @@ impl<'a> Socket<'a> {
         // of why we sometimes send an RST and sometimes an RST|ACK
         reply_repr.control = TcpControl::Rst;
         reply_repr.seq_number = repr.ack_number.unwrap_or_default();
-        if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
+        // Lynux: for any segment without ACK, as Linux and RFC 9293, 3.10.7.1.
+        if repr.ack_number.is_none() {
             reply_repr.ack_number = Some(repr.seq_number + repr.segment_len());
         }
 

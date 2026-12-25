@@ -26,13 +26,22 @@ impl InterfaceInner {
 
         #[cfg(feature = "socket-udp")]
         {
-            // Lynux: the socket that matches best, not the first.
-            let best = sockets
-                .items_mut()
-                .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
-                .filter_map(|u| Some((u.score(&ip_repr, &udp_repr)?, u)))
-                .max_by_key(|(score, _)| *score);
-            if let Some((_, udp_socket)) = best {
+            // Lynux: the socket that matches best, not the first, or another
+            // of its group.
+            let fits: alloc::vec::Vec<_> = (sockets.items().enumerate())
+                .filter_map(|(i, x)| Some((i, UdpSocket::downcast(&x.socket)?)))
+                .filter_map(|(i, u)| Some((u.score(&ip_repr, &udp_repr)?, i, u)))
+                .collect();
+            let best = fits.iter().max_by_key(|f| f.0).map(|(score, i, u)| {
+                // Not if it is connected.
+                let choose = u.choose.as_ref().filter(|_| !score.1);
+                let find = |id| fits.iter().find(|f| f.2.id() == Some(id));
+                let takes = |id| find(id).is_some_and(|f| !f.0.1);
+                let id = choose.and_then(|c| c.1.choose(&ip_repr, ip_payload, 8, &takes));
+                id.and_then(find).map_or(*i, |f| f.1)
+            });
+            let best = best.and_then(|i| sockets.items_mut().nth(i));
+            if let Some(udp_socket) = best.and_then(|i| UdpSocket::downcast_mut(&mut i.socket)) {
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
             }

@@ -109,6 +109,22 @@ impl core::fmt::Display for RecvError {
 
 impl core::error::Error for RecvError {}
 
+#[derive(Clone)]
+pub(crate) struct Chooser(alloc::sync::Arc<dyn crate::iface::Choose>);
+
+impl core::fmt::Debug for Chooser {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Chooser")
+    }
+}
+
+impl core::ops::Deref for Chooser {
+    type Target = dyn crate::iface::Choose;
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
 /// A User Datagram Protocol socket.
 ///
 /// A UDP socket is bound to a specific endpoint, and owns transmit and receive
@@ -126,6 +142,8 @@ pub struct Socket<'a> {
     hop_limit: Option<u8>,
     /// Lynux: see `set_only`.
     only: Option<IpVersion>,
+    /// Lynux: see `set_choose`.
+    pub(crate) choose: Option<(u64, Chooser)>,
     /// Lynux: see `unbind`.
     unbound: bool,
     #[cfg(feature = "async")]
@@ -145,6 +163,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             hop_limit: None,
             only: None,
+            choose: None,
             unbound: false,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -211,6 +230,16 @@ impl<'a> Socket<'a> {
     pub fn rebind(&mut self, endpoint: IpListenEndpoint) {
         self.endpoint = endpoint;
         self.unbound = false;
+    }
+
+    /// Lynux: this socket is `id` to `by`, which chooses among those that match
+    /// as well as it.
+    pub fn set_choose(&mut self, id: u64, by: alloc::sync::Arc<dyn crate::iface::Choose>) {
+        self.choose = Some((id, Chooser(by)));
+    }
+
+    pub(crate) fn id(&self) -> Option<u64> {
+        self.choose.as_ref().map(|c| c.0)
     }
 
     /// Rank this socket among those that match a datagram equally well.
