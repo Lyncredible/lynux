@@ -642,8 +642,50 @@ pub fn sys_write(fd: i32, buf: u64, len: u64) -> KResult<u64> {
     modified(&f, r)
 }
 
+/// Write at `off` (None: the file position, which moves), or at the end:
+/// by O_APPEND, even at an explicit offset, unless RWF_NOAPPEND, or by
+/// RWF_APPEND. `vec`: `addr`/`len` are an iovec array.
+fn write_flags(
+    f: &Arc<File>,
+    vec: bool,
+    addr: u64,
+    len: u64,
+    off: Option<i64>,
+    flags: u32,
+) -> KResult<u64> {
+    let put = |at: Option<i64>| {
+        if vec {
+            writev(f, addr, len, at)
+        } else {
+            do_write(f, addr, len, at)
+        }
+    };
+    let o_append = f.flags() & O_APPEND != 0;
+    if o_append && flags & RWF_NOAPPEND != 0 {
+        attr::deny_append(&*f.node)?;
+    }
+    if f.node.is_stream() && !f.node.pread_ok() {
+        return put(None);
+    }
+    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
+    match off {
+        None if append != o_append => {
+            // At the end, or at the position despite O_APPEND; then move
+            // the position past the data.
+            let mut pos = f.pos.lock();
+            let at = if append { f.node.stat().size } else { *pos };
+            let n = put(Some(at as i64))?;
+            *pos = at + n;
+            Ok(n)
+        }
+        Some(_) if append => put(Some(f.node.stat().size as i64)),
+        o => put(o),
+    }
+}
+
 /// io_uring reads and writes on an open file: at `off`, else (and for
-/// streams) at the file position. `vec`: `addr`/`len` are an iovec array.
+/// streams) at the file position, with RWF_* flags. `vec`: `addr`/`len`
+/// are an iovec array.
 pub fn file_rw(
     f: &Arc<File>,
     write: bool,
@@ -651,6 +693,7 @@ pub fn file_rw(
     addr: u64,
     len: u64,
     off: Option<i64>,
+    flags: u32,
 ) -> KResult<u64> {
     let off = if f.node.is_stream() && !f.node.pread_ok() {
         None
@@ -663,11 +706,7 @@ pub fn file_rw(
         return Err(EINVAL);
     }
     if write {
-        let r = if vec {
-            writev(f, addr, len, off)
-        } else {
-            do_write(f, addr, len, off)
-        };
+        let r = write_flags(f, vec, addr, len, off, flags);
         rw_acct(true, &r);
         modified(f, r)
     } else {
@@ -3061,6 +3100,8 @@ pub fn rwf_check(flags: u32) -> KResult<()> {
     let all = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
     if flags & !all != 0 {
         Err(EOPNOTSUPP)
+    } else if flags & RWF_APPEND != 0 && flags & RWF_NOAPPEND != 0 {
+        Err(EINVAL)
     } else {
         Ok(())
     }
@@ -3209,25 +3250,7 @@ pub fn sys_pwritev2(fd: i32, iov: u64, cnt: u64, off: i64, flags: u32) -> KResul
     }
     iovecs(iov, cnt)?;
     rwf_check(flags)?;
-    // Append unless RWF_NOAPPEND: by O_APPEND (even at an explicit offset,
-    // as Linux pwrite), or by RWF_APPEND.
-    let o_append = f.flags() & O_APPEND != 0;
-    let append = flags & RWF_APPEND != 0 || (o_append && flags & RWF_NOAPPEND == 0);
-    let r = match off {
-        _ if stream => writev(&f, iov, cnt, None),
-        -1 if append != o_append => {
-            // At the end, or at the position despite O_APPEND; then move
-            // the position past the data.
-            let mut pos = f.pos.lock();
-            let at = if append { f.node.stat().size } else { *pos };
-            let n = writev(&f, iov, cnt, Some(at as i64))?;
-            *pos = at + n;
-            Ok(n)
-        }
-        -1 => writev(&f, iov, cnt, None),
-        _ if append => writev(&f, iov, cnt, Some(f.node.stat().size as i64)),
-        o => writev(&f, iov, cnt, Some(o)),
-    };
+    let r = write_flags(&f, true, iov, cnt, (off != -1).then_some(off), flags);
     crate::task::acct::rw_syscall(true, &r);
     modified(&f, r)
 }
