@@ -6,6 +6,7 @@
 pub mod fibtrie;
 pub mod filter;
 pub mod icmp;
+pub mod icmperr;
 pub mod iface;
 pub mod mcast;
 pub mod netlink;
@@ -71,6 +72,8 @@ pub struct Stack {
     /// UDP and TCP sockets with data queued: when it began arriving
     /// (CLOCK_REALTIME ns), for receive timestamps.
     pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
+    /// The UDP sockets' ICMP errors.
+    pub errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
     /// TCP_USER_TIMEOUT (ms) of the TCP sockets that set one, set whenever
     /// a socket is added or retuned (see tcp_timeouts).
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
@@ -225,6 +228,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         listen_q: alloc::collections::BTreeMap::new(),
         announced: now(),
         arrival: alloc::collections::BTreeMap::new(),
+        errors: alloc::collections::BTreeMap::new(),
         user_to: alloc::collections::BTreeMap::new(),
     }
 }
@@ -880,6 +884,36 @@ impl Stack {
 
     /// Stamp sockets whose receive queue has become non-empty; forget the
     /// empty and the removed ones.
+    /// Give the ICMP errors received to the UDP sockets they are for.
+    fn icmp_errors(&mut self) -> bool {
+        let got = self.iface.take_icmp_errors();
+        if got.is_empty() {
+            return false;
+        }
+        self.errors.retain(|_, w| w.strong_count() > 0);
+        let mut any = false;
+        for e in got.iter().filter_map(icmperr::parse) {
+            // The socket a datagram back would go to: a connected one first.
+            let mut to: Option<alloc::sync::Arc<icmperr::Errors>> = None;
+            for (&h, w) in &self.errors {
+                let at = self.sockets.get::<smoltcp::socket::udp::Socket>(h).endpoint();
+                if at.port != e.from.port || at.addr.is_some_and(|a| a != e.from.addr) {
+                    continue;
+                }
+                if let Some(s) = w.upgrade().filter(|s| s.peer(e.to))
+                    && (to.is_none() || s.connected())
+                {
+                    to = Some(s);
+                }
+            }
+            if let Some(s) = to {
+                s.deliver(&e);
+                any = true;
+            }
+        }
+        any
+    }
+
     fn note_arrivals(&mut self) {
         use smoltcp::socket::Socket;
         let t = crate::arch::time::realtime_ns();
@@ -914,6 +948,7 @@ impl Stack {
                 PollResult::None => break,
             }
         }
+        changed |= self.icmp_errors();
         self.note_ends();
         self.note_arrivals();
         // Reap orphaned sockets once fully closed.
