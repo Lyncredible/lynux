@@ -22,11 +22,14 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`, `src/iface/interface/tcp.rs`: `Socket::set_filter`
   (SO_ATTACH_FILTER); a segment for no socket is reset even if a raw
   socket got a copy (`udp.rs`: likewise the port unreachable).
+- `src/iface/interface/{mod,tcp}.rs`: `Interface::set_listeners`; a SYN to a
+  full listener is dropped.
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `Interface::take_icmp_errors`,
   the ICMP errors received (for UDP sockets).
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
-  `peek_slice_at` (SO_PEEK_OFF); `fin_received`.
+  `peek_slice_at` (SO_PEEK_OFF); `fin_received`,
+  `synchronized` and `last_endpoints`.
 - `src/socket/udp.rs`, `src/iface/interface/udp.rs`: `set_peer` and
   `set_rank`; a datagram goes to the socket that matches best, and one to a
   broadcast address not to sockets bound to another.

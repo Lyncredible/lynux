@@ -152,7 +152,12 @@ pub fn connect_file(f: &File, addr: u64, len: u32) -> KResult<u64> {
         uaccess::read_bytes(addr, &mut b[..len as usize])?;
     }
     is_sock(f)?;
-    ops(f).connect(SockAddr::from_user(addr, len)?, f.nonblock())?;
+    let addr = match SockAddr::from_user(addr, len) {
+        // The socket looks at its state first.
+        Err(EAFNOSUPPORT) => SockAddr::Raw(Default::default()),
+        a => a?,
+    };
+    ops(f).connect(addr, f.nonblock())?;
     Ok(0)
 }
 

@@ -88,12 +88,12 @@ pub struct Stack {
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
 }
 
-/// A TCP listener's sockets: a few spares in Listen state (smoltcp answers
-/// an unmatched SYN with RST) plus connections not yet accepted.
+/// A TCP listener's sockets: a few spares in Listen state plus connections
+/// not yet accepted.
 pub struct ListenQ {
     pub ep: smoltcp::wire::IpListenEndpoint,
     pub tune: socket::Tune,
-    /// listen(2) backlog: connections queued before further SYNs are refused.
+    /// listen(2) backlog: connections queued before further SYNs are dropped.
     pub max: usize,
     pub handles: Vec<SocketHandle>,
     /// The listener's options now, and each established connection's copy
@@ -751,6 +751,25 @@ pub fn is_up() -> bool {
 }
 
 impl Stack {
+    /// A listener is gone: reset the connections nobody accepted.
+    pub(crate) fn drop_listener(&mut self, ino: u64) {
+        use smoltcp::socket::tcp;
+        for h in self
+            .listen_q
+            .remove(&ino)
+            .into_iter()
+            .flat_map(|q| q.handles)
+        {
+            let t = self.sockets.get_mut::<tcp::Socket>(h);
+            if matches!(t.state(), tcp::State::Listen | tcp::State::Closed) {
+                self.sockets.remove(h);
+            } else {
+                t.abort();
+                self.orphan(h, Vec::new()); // until the RST is out
+            }
+        }
+    }
+
     /// Keep listeners' Listen-state sockets in line with their backlog:
     /// up to SPARE of them, but never more than the free accept-queue room,
     /// so a full queue admits no new connection (queued ones are kept).
@@ -799,6 +818,8 @@ impl Stack {
                 q.handles.push(h);
             }
         }
+        self.iface
+            .set_listeners(self.listen_q.values().map(|q| q.ep));
     }
 
     /// Linux TCP timeouts, which smoltcp's single socket timeout (counted
@@ -902,6 +923,12 @@ impl Stack {
     pub(crate) fn tcp_end(&self, remote: smoltcp::wire::IpEndpoint, port: u16) -> Option<TcpEnd> {
         let k = (remote.addr, remote.port, port);
         self.ends.iter().rev().find(|e| e.0 == k).map(|e| e.1)
+    }
+
+    /// A new connection between the two: how the last one ended says nothing.
+    pub(crate) fn forget_end(&mut self, remote: smoltcp::wire::IpEndpoint, port: u16) {
+        self.ends
+            .retain(|e| e.0 != (remote.addr, remote.port, port));
     }
 
     /// Record connections the peer has closed (states past its FIN) and
@@ -1088,6 +1115,11 @@ impl LoHolds {
         ns.with(|s| s.hold_lo(a))?;
         v.push(a);
         Ok(())
+    }
+
+    /// `drain`, for a socket that lives on.
+    pub(crate) fn take_all(&self) -> Vec<Ipv4Addr> {
+        core::mem::take(&mut self.0.lock())
     }
 
     /// The holds, for release (Stack::release_lo) or an orphan.

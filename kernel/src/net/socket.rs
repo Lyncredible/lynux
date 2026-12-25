@@ -425,6 +425,13 @@ fn release(ns: &NetNs, ino: u64) {
     ns.ports.lock().retain(|e| e.ino != ino);
 }
 
+/// No longer listening, but the port stays claimed.
+fn unclaim_listen(ns: &NetNs, ino: u64) {
+    for e in ns.ports.lock().iter_mut().filter(|e| e.ino == ino) {
+        e.listening = false;
+    }
+}
+
 const SO_PROTOCOL: i32 = 38;
 const SO_PASSCRED: i32 = 16;
 const SO_INCOMING_CPU: i32 = 49;
@@ -789,6 +796,26 @@ impl Snap {
     }
 }
 
+/// What connect goes by (sock->state).
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Phase {
+    #[default]
+    Unconnected,
+    /// connect was called, and hasn't yet told how it went.
+    Connecting,
+    Connected,
+    /// Shut down after a failed connect: only AF_UNSPEC helps.
+    Stuck,
+}
+
+/// A TCP connection as found under `st`'s lock. Another thread may since
+/// have disconnected, and the handle be another socket's.
+#[derive(Clone, Copy)]
+struct Conn {
+    h: SocketHandle,
+    epoch: u32,
+}
+
 #[derive(Default)]
 struct St {
     handle: Option<SocketHandle>,
@@ -797,11 +824,13 @@ struct St {
     bound: Option<IpAddress>,
     v6only: bool,
     remote: Option<IpEndpoint>,
-    /// A connected UDP socket's address, if not bound to one.
+    /// A connected socket's address (UDP: if not bound to one).
     local: Option<IpAddress>,
     /// TCP listen: sockets live in the stack's `listen_q` under our inode.
     listening: bool,
+    /// The handshake isn't known to be over.
     connecting: bool,
+    /// sk_err.
     err: i32,
     shut_rd: bool,
     nodelay: bool,
@@ -810,11 +839,16 @@ struct St {
     /// Options kept as set (Linux defaults otherwise).
     opts: alloc::collections::BTreeMap<(i32, i32), i32>,
     linger: (i32, i32),
-    /// A reset was reported: later reads see EOF (Linux's SOCK_DONE after
-    /// sk_err is taken).
-    reset_done: bool,
-    /// The connect was refused: reads get ENOTCONN.
-    refused: bool,
+    phase: Phase,
+    /// The connection is over, and `err` says why if it wasn't a FIN.
+    over: bool,
+    shut_wr: bool,
+    /// Disconnected by connect to AF_UNSPEC, not otherwise.
+    asked: bool,
+    /// The port was given to bind: a disconnect keeps it.
+    fixed: bool,
+    /// The port was given back on disconnect, and is only for getsockname.
+    stale: bool,
     /// TCP_CONGESTION.
     cong: &'static str,
     /// Listening: the options its accept queue copies into connections as
@@ -843,9 +877,11 @@ pub struct InetSocket {
     errors: Arc<super::icmperr::Errors>,
     /// St.shut_rd, for a receive holding the stack's lock.
     shut_rd: core::sync::atomic::AtomicBool,
-    /// Shut down for writing (UDP; a TCP socket's state tells).
+    /// Shut down for writing (UDP; TCP has St.shut_wr).
     shut_wr: core::sync::atomic::AtomicBool,
     lo: super::LoHolds,
+    /// How many connections it gave up (`disconnect`); changes under the stack's lock.
+    epoch: core::sync::atomic::AtomicU32,
     /// IPv4 multicast state (AF_INET sockets).
     mc: Arc<super::mcast::Mc>,
 }
@@ -1051,6 +1087,7 @@ impl InetSocket {
             shut_rd: Default::default(),
             shut_wr: Default::default(),
             lo: Default::default(),
+            epoch: Default::default(),
             mc: super::mcast::Mc::new(ns.id, !stream && !v6),
         });
         let mut all = ns.inet.lock();
@@ -1063,11 +1100,10 @@ impl InetSocket {
     /// or None for a socket Linux would not list (unbound, closed).
     pub(super) fn proc_row(&self) -> Option<super::procnet::Row> {
         use super::procnet::Row;
-        let (h, port, bound, remote, listening) = {
-            let st = self.st.lock();
-            let bound = st.bound.or(st.local);
-            (st.handle, st.port, bound, st.remote, st.listening)
-        };
+        // Locked throughout, or a TCP socket's handle may go.
+        let st = self.st.lock();
+        let bound = st.bound.or(st.local);
+        let (h, port, remote, listening) = (st.handle, st.port, st.remote, st.listening);
         let any = || {
             if self.v6 {
                 IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
@@ -1090,7 +1126,7 @@ impl InetSocket {
         }
         let h = h?;
         if self.stream {
-            let (l, r, st, tx, rx) = self.ns.with(|s| {
+            let (l, r, state, tx, rx) = self.ns.with(|s| {
                 let t = s.sockets.get::<tcp::Socket>(h);
                 (
                     t.local_endpoint(),
@@ -1101,7 +1137,7 @@ impl InetSocket {
                 )
             });
             use tcp::State::*;
-            let code = match st {
+            let code = match state {
                 Established => 1,
                 SynSent => 2,
                 SynReceived => 3,
@@ -2174,68 +2210,194 @@ impl InetSocket {
         self.filter.accept(&p, 8).map(|k| k - 8)
     }
 
-    /// A connection error not yet reported (Linux's sk_err): ECONNRESET
-    /// after the peer's RST, ETIMEDOUT after smoltcp gave up; None for the
-    /// peer's FIN (EOF), or once reported.
-    fn conn_err(&self, st: &St) -> Option<Errno> {
-        if !self.stream || st.reset_done || st.refused || st.connecting {
-            return None;
-        }
-        let (h, remote, port) = (st.handle?, st.remote?, st.port);
-        self.ns.with(|s| {
-            let t = s.sockets.get_mut::<tcp::Socket>(h);
-            // Closed and no FIN taken: smoltcp reset it.
-            if t.state() != tcp::State::Closed || t.fin_received() {
-                return None;
-            }
-            match s.tcp_end(remote, port) {
-                Some(super::TcpEnd::Fin) => None,
-                Some(super::TcpEnd::Rst) => Some(ECONNRESET),
-                None => Some(ETIMEDOUT),
-            }
-        })
-    }
-
-    /// conn_err, reported once (sock_error).
-    fn take_conn_err(&self, st: &mut St) -> Option<Errno> {
-        let e = self.conn_err(st);
-        st.reset_done |= e.is_some();
-        e
-    }
-
-    /// A nonblocking connect that was refused, noticed by read or write
-    /// before poll or SO_ERROR: ECONNREFUSED, once.
-    fn refused_now(&self, st: &mut St) -> bool {
-        let Some(h) = st.handle.filter(|_| st.connecting) else {
-            return false;
+    /// Take note of a handshake or connection that is over.
+    fn settle(&self, st: &mut St) {
+        let Some(h) = st.handle.filter(|_| self.stream && !st.over) else {
+            return;
         };
-        if self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).state()) != tcp::State::Closed {
-            return false;
+        let end = self.ns.with(|s| {
+            let t = s.sockets.get::<tcp::Socket>(h);
+            let end = st.remote.and_then(|r| s.tcp_end(r, st.port));
+            (t.state(), t.fin_received(), t.synchronized(), end)
+        });
+        use tcp::State::*;
+        let (state, fin, synced, end) = end;
+        if matches!(state, SynSent | SynReceived) {
+            return;
         }
-        // Reported here; later reads see EOF (unlike a blocking connect's
-        // refusal, after which they get ENOTCONN).
+        let refused = st.connecting && !synced;
         st.connecting = false;
-        st.reset_done = true;
-        true
+        if state != Closed {
+            return;
+        }
+        st.over = true;
+        st.err = match end {
+            _ if fin => return,
+            Some(super::TcpEnd::Fin) => return,
+            Some(super::TcpEnd::Rst) if refused => ECONNREFUSED.0,
+            Some(super::TcpEnd::Rst) => ECONNRESET.0,
+            None => ETIMEDOUT.0,
+        };
+    }
+
+    /// The pending error, once (sock_error).
+    fn take_err(&self, st: &mut St) -> Option<Errno> {
+        self.settle(st);
+        Some(Errno(core::mem::take(&mut st.err))).filter(|e| e.0 != 0)
+    }
+
+    fn conn(&self, st: &St) -> Option<Conn> {
+        let epoch = self.epoch.load(core::sync::atomic::Ordering::Relaxed);
+        st.handle.map(|h| Conn { h, epoch })
+    }
+
+    /// Whether `c` is still its connection; ask with the stack locked.
+    fn is_now(&self, c: Conn) -> bool {
+        self.epoch.load(core::sync::atomic::Ordering::Relaxed) == c.epoch
+    }
+
+    /// tcp_disconnect: a fresh socket again, but for its options, a port
+    /// given to bind, and an error to report.
+    fn disconnect(&self, st: &mut St) {
+        self.settle(st);
+        let mut held = self.lo.take_all();
+        if let Some(a) = st.bound {
+            let _ = self.lo.take(&self.ns, a); // held already: can't fail
+        }
+        let h = st.handle.take();
+        let reset = self.ns.with(|s| {
+            self.epoch
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            s.drop_listener(self.ino);
+            use tcp::State::*;
+            let mut reset = false;
+            if let Some(h) = h {
+                let t = s.sockets.get_mut::<tcp::Socket>(h);
+                match t.state() {
+                    Established | CloseWait | FinWait1 | FinWait2 | SynReceived => {
+                        reset = true;
+                        t.abort();
+                        // Until the RST is out.
+                        s.orphan(h, core::mem::take(&mut held));
+                    }
+                    state => {
+                        reset = state == SynSent;
+                        s.sockets.remove(h);
+                    }
+                }
+            }
+            held.into_iter().for_each(|a| s.release_lo(a));
+            reset
+        });
+        if reset {
+            st.err = ECONNRESET.0;
+        }
+        if st.fixed {
+            unclaim_listen(&self.ns, self.ino);
+        } else if st.port != 0 {
+            release(&self.ns, self.ino);
+            st.stale = true;
+        }
+        (st.remote, st.local, st.snap) = (None, None, None);
+        (st.listening, st.connecting, st.over) = (false, false, false);
+        (st.shut_rd, st.shut_wr) = (false, false);
+        self.shut_rd
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+        (st.phase, st.asked) = (Phase::Unconnected, false);
+        super::wake();
+    }
+
+    /// Claim a port for connect or listen, unless it has one.
+    fn take_port(&self, st: &mut St, addr: Option<IpAddress>) -> KResult<()> {
+        if st.port == 0 || st.stale {
+            st.port = reserve(&self.ns, true, addr, 0, st.reuse, self.ino)?;
+            st.stale = false;
+        }
+        Ok(())
+    }
+
+    /// The connection connect was called for before, if it still is to tell
+    /// how that went.
+    fn begun(&self, st: &St) -> KResult<Option<Conn>> {
+        match st.phase {
+            Phase::Connecting => self.conn(st).ok_or(EINVAL).map(Some),
+            Phase::Connected => Err(EISCONN),
+            Phase::Stuck => Err(EINVAL),
+            Phase::Unconnected if st.listening => Err(EISCONN),
+            Phase::Unconnected => Ok(None),
+        }
+    }
+
+    /// The rest of connect, first called or called again: wait for the
+    /// handshake and tell how it went.
+    fn finish_connect(&self, c: Conn, nonblock: bool, busy: Errno) -> KResult<()> {
+        let done = || {
+            self.ns.with(|s| {
+                !self.is_now(c)
+                    || !matches!(
+                        s.sockets.get::<tcp::Socket>(c.h).state(),
+                        tcp::State::SynSent | tcp::State::SynReceived
+                    )
+            })
+        };
+        if nonblock {
+            if !done() {
+                return Err(busy);
+            }
+        } else {
+            match wait(self.timeouts.send.deadline(), || done().then_some(Ok(()))) {
+                // The connection continues in the background.
+                Err(ERESTARTSYS | EINTR) => return Err(EINTR),
+                Err(EAGAIN) => return Err(busy),
+                r => r?,
+            }
+        }
+        let mut st = self.st.lock();
+        if !self.ns.with(|_| self.is_now(c)) {
+            // Another thread disconnected, or shut it down.
+            if st.asked {
+                return Err(EPIPE);
+            }
+            return Err(self.take_err(&mut st).unwrap_or(ECONNABORTED));
+        }
+        self.settle(&mut st);
+        let state = |s: &mut Stack| s.sockets.get::<tcp::Socket>(c.h).state();
+        if matches!(
+            self.ns.with(state),
+            tcp::State::Closed | tcp::State::TimeWait
+        ) {
+            let e = self.take_err(&mut st).unwrap_or(ECONNABORTED);
+            self.disconnect(&mut st);
+            return Err(e);
+        }
+        st.phase = Phase::Connected;
+        Ok(())
     }
 
     fn tcp_recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> KResult<usize> {
-        let h = {
+        let c = {
             let mut st = self.st.lock();
-            if self.refused_now(&mut st) {
-                return Err(ECONNREFUSED);
-            }
-            match st.handle {
-                None if st.shut_rd => return Ok(0),
-                h => h.ok_or(ENOTCONN)?,
+            match self.conn(&st) {
+                Some(c) => c,
+                None => {
+                    return match self.take_err(&mut st) {
+                        Some(e) => Err(e),
+                        None if st.shut_rd => Ok(0),
+                        None => Err(ENOTCONN),
+                    };
+                }
             }
         };
+        let h = c.h;
         let peek = flags & MSG_PEEK != 0;
         let opts = &self.timeouts.opts;
         let mut done = 0;
         let dl = self.timeouts.recv.deadline();
         let r = wait(dl, || {
             self.ns.with(|s| {
+                if !self.is_now(c) {
+                    return Some(Err(EPIPE));
+                }
                 let at = s.arrival.get(&h).copied().unwrap_or(0);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 // SO_PEEK_OFF: past what earlier peeks saw. Read and moved
@@ -2270,6 +2432,7 @@ impl InetSocket {
                     // Closed with no FIN taken: sorted out below.
                     Some(Err(ECONNRESET))
                 } else if !t.may_recv()
+                    && !matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived)
                     || past && fin_seen(t.state())
                     || (done > 0 && flags & MSG_WAITALL == 0)
                     || self.shut_rd.load(core::sync::atomic::Ordering::Relaxed)
@@ -2285,47 +2448,51 @@ impl InetSocket {
         });
         match r {
             Err(_) if done > 0 => Ok(done),
-            Err(ECONNRESET) => {
-                let mut st = self.st.lock();
-                if st.refused {
-                    Err(ENOTCONN)
-                } else {
-                    // A reset or timeout once; EOF after that or a FIN.
-                    self.take_conn_err(&mut st).map_or(Ok(0), Err)
-                }
-            }
+            // The error once; EOF after that or a FIN.
+            Err(ECONNRESET) => self.take_err(&mut self.st.lock()).map_or(Ok(0), Err),
             r => r,
         }
     }
 
     fn tcp_send(&self, buf: &[u8], flags: u32, nonblock: bool) -> KResult<usize> {
-        let h = self.st.lock().handle.ok_or(ENOTCONN)?;
         let dl = self.timeouts.send.deadline();
-        if self.st.lock().connecting && !nonblock {
+        let c = {
+            let mut st = self.st.lock();
+            self.settle(&mut st);
+            match self.conn(&st) {
+                Some(c) => c,
+                None => return Err(self.take_err(&mut st).unwrap_or(EPIPE)),
+            }
+        };
+        let h = c.h;
+        let gone = |s: &mut Stack| {
+            !self.is_now(c) || {
+                let state = s.sockets.get::<tcp::Socket>(h).state();
+                !matches!(state, tcp::State::SynSent | tcp::State::SynReceived)
+            }
+        };
+        if !nonblock && !self.ns.with(gone) {
             // Wait for a pending nonblocking connect to finish.
-            wait(dl, || {
-                self.ns
-                    .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
-                        tcp::State::SynSent | tcp::State::SynReceived => None,
-                        _ => Some(Ok(())),
-                    })
-            })?;
+            wait(dl, || self.ns.with(gone).then_some(Ok(())))?;
         }
         {
             // A refused connect or a reset is reported first, without
             // SIGPIPE (sk_err before the EPIPE check).
             let mut st = self.st.lock();
-            if self.refused_now(&mut st) {
-                return Err(ECONNREFUSED);
-            }
-            if let Some(e) = self.take_conn_err(&mut st) {
+            if let Some(e) = self.take_err(&mut st) {
                 return Err(e);
+            }
+            if st.shut_wr {
+                return Err(EPIPE);
             }
         }
         let mut done = 0;
         while done < buf.len() {
             let r = wait(dl, || {
                 self.ns.with(|s| {
+                    if !self.is_now(c) {
+                        return Some(Err(EPIPE));
+                    }
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
                     if !t.may_send() {
                         if matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived) {
@@ -2570,7 +2737,8 @@ impl SocketOps for InetSocket {
         if !self.stream {
             return None;
         }
-        let h = self.st.lock().handle?;
+        let st = self.st.lock();
+        let h = st.handle?;
         Some(self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             let fin = matches!(
@@ -2585,11 +2753,10 @@ impl SocketOps for InetSocket {
     }
     /// tcp_ioctl and udp_ioctl.
     fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
-        let (h, listening) = {
-            let st = self.st.lock();
-            (st.handle, st.listening)
-        };
+        let st = self.st.lock();
+        let (h, listening) = (st.handle, st.listening);
         if !self.stream {
+            drop(st);
             return match (cmd, h) {
                 (SIOCINQ | SIOCOUTQ, None) => Ok(0),
                 (SIOCINQ, _) => Ok(self
@@ -2664,9 +2831,11 @@ impl SocketOps for InetSocket {
             if self.stream && a.is_multicast() {
                 return Err(EINVAL);
             }
-            if self.st.lock().port != 0 {
+            let st = self.st.lock();
+            if st.port != 0 && !st.stale {
                 return Err(EINVAL);
             }
+            drop(st);
             self.timeouts.opts.take_scope(&given, false, 0)?;
             self.ns.check_own6(a, self.dev())?;
         }
@@ -2676,14 +2845,16 @@ impl SocketOps for InetSocket {
             return Err(EADDRNOTAVAIL);
         }
         self.ns.check_bind_port(port)?;
-        self.lo.take(&self.ns, ip)?;
         let mut st = self.st.lock();
-        if st.port != 0 {
+        if st.port != 0 && !st.stale || st.handle.is_some() {
             return Err(EINVAL);
         }
+        self.lo.take(&self.ns, ip)?;
         let bound = (!ip.is_unspecified()).then_some(ip);
         st.port = reserve(&self.ns, self.stream, bound, port, st.reuse, self.ino)?;
+        st.fixed = port != 0;
         st.bound = bound;
+        st.stale = false;
         if !self.stream {
             // Receive from now on, as Linux does once bound.
             self.ns.with(|s| self.udp_handle(s, &mut st))?;
@@ -2693,16 +2864,23 @@ impl SocketOps for InetSocket {
 
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
         if self.stream {
-            let (_, port) = self.ip_of(addr.clone())?;
-            crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
+            if let SockAddr::Unspec = addr {
+                let mut st = self.st.lock();
+                self.disconnect(&mut st);
+                st.asked = true;
+                return Ok(());
+            }
+            if let Ok((_, port)) = self.ip_of(addr.clone()) {
+                crate::landlock::check_port(port, crate::landlock::NET_CONNECT_TCP)?;
+            }
             // Refused before anything changes.
-            let st = self.st.lock();
-            if st.connecting {
-                return Err(EALREADY);
+            let begun = self.begun(&self.st.lock())?;
+            if let Some(c) = begun {
+                return self.finish_connect(c, nonblock, EALREADY);
             }
-            if st.handle.is_some() || st.listening {
-                return Err(EISCONN);
-            }
+        }
+        if !matches!(addr, SockAddr::Unspec) {
+            self.ip_of(addr.clone())?; // of its family
         }
         if let SockAddr::Inet6(a, ..) = addr {
             if self.stream && a.is_multicast() {
@@ -2793,19 +2971,17 @@ impl SocketOps for InetSocket {
             return Ok(());
         }
         let (ip, port) = self.ip_of(addr)?;
-        self.lo.take(&self.ns, dest_ep(ip, port).addr)?;
-        let h = {
+        let c = {
             let mut st = self.st.lock();
-            if st.connecting {
-                return Err(EALREADY);
-            }
-            if st.handle.is_some() || st.listening {
-                return Err(EISCONN);
+            if let Some(c) = self.begun(&st)? {
+                // Another thread was first.
+                drop(st);
+                return self.finish_connect(c, nonblock, EALREADY);
             }
             let remote = dest_ep(ip, port);
-            if st.port == 0 {
-                st.port = reserve(&self.ns, true, st.bound, 0, st.reuse, self.ino)?;
-            }
+            self.lo.take(&self.ns, remote.addr)?;
+            let bound = st.bound;
+            self.take_port(&mut st, bound)?;
             let (tune, local) = (
                 Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))),
                 IpListenEndpoint {
@@ -2832,7 +3008,9 @@ impl SocketOps for InetSocket {
                     Some(_) => _ = self.ns.route6(a, self.dev())?,
                 }
             }
-            let h = self.ns.with(|s| -> KResult<SocketHandle> {
+            let port = st.port;
+            let (h, from) = self.ns.with(|s| -> KResult<_> {
+                s.forget_end(remote, port);
                 let mut t = Self::new_tcp(tune);
                 t.set_filter(self.filter.for_tcp());
                 t.connect(s.iface.context(), remote, local)
@@ -2840,38 +3018,23 @@ impl SocketOps for InetSocket {
                         tcp::ConnectError::Unaddressable => ENETUNREACH,
                         _ => EINVAL,
                     })?;
+                let from = t.local_endpoint();
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
-                Ok(h)
+                Ok((h, from))
             })?;
             st.handle = Some(h);
             st.remote = Some(remote);
-            st.connecting = true;
+            st.local = from.map(|e| e.addr);
+            (st.err, st.over, st.connecting) = (0, false, true);
+            st.phase = Phase::Connecting;
             super::bump(&self.ns.stats.tcp_active);
-            h
+            self.conn(&st).ok_or(EINVAL)?
         };
         if nonblock {
             return Err(EINPROGRESS);
         }
-        let r = wait(self.timeouts.send.deadline(), || {
-            self.ns
-                .with(|s| match s.sockets.get::<tcp::Socket>(h).state() {
-                    tcp::State::SynSent | tcp::State::SynReceived => None,
-                    tcp::State::Closed => Some(Err(ECONNREFUSED)),
-                    _ => Some(Ok(())),
-                })
-        });
-        match r {
-            // The connection continues in the background.
-            Err(ERESTARTSYS | EINTR) => Err(EINTR),
-            Err(EAGAIN) => Err(EINPROGRESS),
-            r => {
-                let mut st = self.st.lock();
-                st.connecting = false;
-                st.refused |= r.is_err();
-                r
-            }
-        }
+        self.finish_connect(c, false, EINPROGRESS)
     }
 
     fn listen(&self, backlog: usize) -> KResult<()> {
@@ -2882,9 +3045,8 @@ impl SocketOps for InetSocket {
         if st.handle.is_some() {
             return Err(EINVAL);
         }
-        if st.port == 0 {
-            st.port = reserve(&self.ns, true, None, 0, st.reuse, self.ino)?;
-        }
+        let bound = st.bound;
+        self.take_port(&mut st, bound)?;
         if !st.listening {
             claim_listen(&self.ns, self.ino)?;
         }
@@ -2936,8 +3098,11 @@ impl SocketOps for InetSocket {
         }
         let ino = self.ino;
         let h = wait(self.timeouts.recv.deadline(), || {
+            let mut stopped = false;
             let found = self.ns.with(|s| {
-                let q = s.listen_q.get_mut(&ino)?;
+                let q = s.listen_q.get_mut(&ino);
+                stopped = q.is_none(); // disconnected meanwhile
+                let q = q?;
                 let i = q
                     .handles
                     .iter()
@@ -2949,22 +3114,22 @@ impl SocketOps for InetSocket {
             });
             match found {
                 Some(h) => Some(Ok(h)),
+                None if stopped => Some(Err(EINVAL)),
                 None if nonblock => Some(Err(EAGAIN)),
                 None => None,
             }
         })?;
         let (h, snap) = h;
-        let (remote, local) = self.ns.with(|s| {
+        let (local, remote) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
-            (t.remote_endpoint(), t.local_endpoint())
+            // Even if it was reset meanwhile.
+            t.last_endpoints().unzip()
         });
         // The listener's options as the connection was established (now,
         // if it wasn't copied then); TCP_DEFER_ACCEPT and TCP_FASTOPEN
         // belong to its accept queue and aren't inherited.
-        let (port, snap) = {
-            let st = self.st.lock();
-            (st.port, snap.unwrap_or_else(|| self.snap_of(&st).own()))
-        };
+        let port = local.map_or(0, |e| e.port);
+        let snap = snap.unwrap_or_else(|| self.snap_of(&self.st.lock()).own());
         let Snap {
             nodelay,
             mut opts,
@@ -2986,6 +3151,8 @@ impl SocketOps for InetSocket {
             st.handle = Some(h);
             st.port = port;
             st.remote = remote;
+            st.local = local.map(|e| e.addr);
+            st.phase = Phase::Connected;
             st.nodelay = nodelay;
             // Options carry over from the listener, as Linux's clone.
             st.opts = opts;
@@ -3075,38 +3242,52 @@ impl SocketOps for InetSocket {
                 .store(true, core::sync::atomic::Ordering::Relaxed);
             super::wake();
         }
-        let h = match st.handle {
-            None if self.stream => return Err(ENOTCONN),
-            h => h,
-        };
-        if how == 0 || how == 2 {
+        if !self.stream {
+            if how != 1 {
+                st.shut_rd = true;
+                self.shut_rd
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+                super::wake(); // a blocked reader
+            }
+            // Shut down even so (inet_shutdown).
+            return st.remote.map(|_| ()).ok_or(ENOTCONN);
+        }
+        self.settle(&mut st);
+        if st.connecting || st.listening && how != 1 {
+            self.disconnect(&mut st);
+            return Ok(());
+        }
+        if st.listening {
+            return Ok(());
+        }
+        let h = st.handle.filter(|_| !st.over);
+        if st.phase == Phase::Connecting {
+            st.phase = match h {
+                Some(_) => Phase::Connected,
+                None => Phase::Stuck,
+            };
+        }
+        // Even if there is no connection.
+        if how != 1 {
             st.shut_rd = true;
             self.shut_rd
                 .store(true, core::sync::atomic::Ordering::Relaxed);
-            super::wake(); // a blocked reader
         }
-        let Some(h) = h.filter(|_| self.stream) else {
-            // Shut down even so (inet_shutdown).
-            return st.remote.map(|_| ()).ok_or(ENOTCONN);
-        };
-        if how == 1 || how == 2 {
+        st.shut_wr |= how != 0;
+        let h = h.ok_or(ENOTCONN);
+        if let (Ok(h), true) = (h, how != 0) {
             self.ns
                 .with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
         }
-        Ok(())
+        super::wake(); // blocked readers and pollers
+        h.map(|_| ())
     }
 
     fn sockname(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
         let unspec = st.bound.unwrap_or(self.any());
         let ip = match (st.handle, st.remote) {
-            (Some(h), _) if self.stream && !st.listening => self.ns.with(|s| {
-                s.sockets
-                    .get::<tcp::Socket>(h)
-                    .local_endpoint()
-                    .map(|e| e.addr)
-                    .unwrap_or(unspec)
-            }),
+            (Some(_), _) if self.stream => st.local.unwrap_or(unspec),
             (_, Some(_)) if !self.stream && st.bound.is_none() => st.local.unwrap_or(unspec),
             _ => unspec,
         };
@@ -3115,17 +3296,15 @@ impl SocketOps for InetSocket {
 
     fn peername(&self) -> KResult<SockAddr> {
         let st = self.st.lock();
-        if self.stream && (st.handle.is_none() || st.connecting) {
-            if let Some(h) = st.handle {
-                let est = self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).may_send());
-                if est {
-                    let peer = st
-                        .remote
-                        .map(|e| self.timeouts.opts.scoped(self.ep_addr(e)));
-                    return peer.ok_or(ENOTCONN);
-                }
+        if self.stream {
+            let open = |h| {
+                use tcp::State::*;
+                let state = |s: &mut Stack| s.sockets.get::<tcp::Socket>(h).state();
+                !matches!(self.ns.with(state), SynSent | Closed | TimeWait)
+            };
+            if !st.handle.is_some_and(open) {
+                return Err(ENOTCONN);
             }
-            return Err(ENOTCONN);
         }
         let peer = st
             .remote
@@ -3238,24 +3417,7 @@ impl SocketOps for InetSocket {
             (IPPROTO_IPV6, IPV6_V6ONLY) => int_opt(st.v6only as i32),
             (SOL_SOCKET, SO_ACCEPTCONN) => int_opt(st.listening as i32),
             (SOL_SOCKET, SO_ERROR) => {
-                if st.connecting {
-                    if let Some(h) = st.handle {
-                        match self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).state()) {
-                            tcp::State::SynSent | tcp::State::SynReceived => {}
-                            tcp::State::Closed => {
-                                st.connecting = false;
-                                st.err = ECONNREFUSED.0;
-                                st.refused = true;
-                            }
-                            _ => st.connecting = false,
-                        }
-                    }
-                }
-                if st.err == 0
-                    && let Some(e) = self.take_conn_err(&mut st)
-                {
-                    st.err = e.0;
-                }
+                self.settle(&mut st);
                 if let Some(e) = self.errors.take() {
                     st.err = e.0;
                 }
@@ -3420,7 +3582,6 @@ impl Node for InetSocket {
         };
         let listening = st.listening;
         let h = st.handle;
-        drop(st);
         let ino = self.ino;
         let Some(mut s) = self.ns.stack.try_lock() else {
             return Level::Busy;
@@ -3502,12 +3663,17 @@ impl Node for InetSocket {
                 err |= POLLHUP;
             }
         }
+        self.settle(&mut st);
+        if self.stream {
+            if st.err != 0 {
+                err |= POLLERR;
+            }
+            if st.shut_rd {
+                err |= POLLIN | POLLRDHUP;
+            }
+        }
         let Some(h) = st.handle else {
-            return if self.stream {
-                POLLOUT | POLLHUP
-            } else {
-                POLLOUT | err
-            };
+            return POLLOUT | if self.stream { POLLHUP | err } else { err };
         };
         if !self.stream {
             return self.ns.with(|s| {
@@ -3525,32 +3691,20 @@ impl Node for InetSocket {
             (t.state(), t.can_recv(), t.may_recv(), t.can_send())
         });
         if st.connecting {
-            match state {
-                tcp::State::SynSent | tcp::State::SynReceived => return 0,
-                tcp::State::Closed => {
-                    st.connecting = false;
-                    st.err = ECONNREFUSED.0;
-                    st.refused = true;
-                    return POLLOUT | POLLERR | POLLHUP;
-                }
-                _ => st.connecting = false,
-            }
+            return err;
         }
-        let mut m = 0;
+        let mut m = err;
         if can_recv || !may_recv || shut_rd {
             m |= POLLIN;
         }
         if !may_recv || fin(state) {
             m |= POLLRDHUP;
         }
-        if can_send {
+        if can_send || st.shut_wr {
             m |= POLLOUT;
         }
-        if state == tcp::State::Closed {
+        if state == tcp::State::Closed || st.shut_wr && fin(state) {
             m |= POLLHUP | POLLOUT;
-            if self.conn_err(&st).is_some() {
-                m |= POLLERR;
-            }
         }
         m
     }
@@ -3581,11 +3735,7 @@ impl Drop for InetSocket {
         }
         let ino = self.ino;
         self.ns.with(|s| {
-            if let Some(q) = s.listen_q.remove(&ino) {
-                for b in q.handles {
-                    s.sockets.remove(b);
-                }
-            }
+            s.drop_listener(ino);
             if let Some(h) = h {
                 if stream {
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
