@@ -1611,6 +1611,10 @@ impl<'a> Socket<'a> {
         }
 
         self.state = state;
+        if state == State::Closed {
+            // Lynux: nothing more is waited for (TCP_INFO).
+            self.unacked.clear();
+        }
 
         #[cfg(feature = "async")]
         {
