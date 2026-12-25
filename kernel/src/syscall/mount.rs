@@ -427,11 +427,10 @@ pub(super) fn new_fs(
     };
     let ro = ro || ext2::fs_of(&root).is_some_and(|f| f.read_only());
     // A new filesystem starts as asked; one mounted already stays as it is.
-    let live = path::sb_live(dev);
     // Before its state is set: the last record of the disk's previous
     // filesystem may yet drop, and take the state with it.
-    let hold = path::MntFlags::kernel(dev);
-    if ty.starts_with("ext") || !live {
+    let (hold, first) = path::MntFlags::hold(dev);
+    if ty.starts_with("ext") || first {
         path::set_sb_ro(dev, ro);
     }
     Ok((root, dev, ro, hold))
@@ -518,15 +517,15 @@ pub fn statfs_of(node: &Arc<dyn Node>) -> StatFs {
         namelen: 255,
         ..Default::default()
     };
-    let dev = node.stat().dev;
-    let magic = match dev {
+    let st = node.stat();
+    let magic = match st.dev {
         crate::fs::procfs::PROC_DEV => 0x9fa0, // PROC_SUPER_MAGIC
         crate::ns::NSFS_DEV => 0x6e73_6673,    // NSFS_MAGIC
         8 => 0x534f_434b,                      // SOCKFS_MAGIC
         9 => 0x5049_5045,                      // PIPEFS_MAGIC
         10 if node.as_any().is::<crate::pidfd::PidFd>() => 0x5049_4446, // PID_FS_MAGIC
         10 => 0x0904_1934,                     // ANON_INODE_FS_MAGIC
-        _ if crate::pty::is_devpts(dev) => 0x1cd1, // DEVPTS_SUPER_MAGIC
+        _ if crate::pty::is_devpts(&st) => 0x1cd1, // DEVPTS_SUPER_MAGIC
         _ => 0,
     };
     if magic != 0 {

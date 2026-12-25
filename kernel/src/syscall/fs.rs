@@ -917,14 +917,15 @@ fn seen_ids(s: &Stat) -> (u32, u32) {
     (ns.munge(s.uid, false), ns.munge(s.gid, true))
 }
 
-/// st_blksize for a node with st_dev `dev` (before `seen_dev`): proc and
-/// devpts keep the default superblock's 1024.
-fn blksize(dev: u64) -> u32 {
-    if dev == crate::fs::procfs::PROC_DEV || crate::pty::is_devpts(dev) {
-        1024
-    } else {
-        4096
+/// What the stat system calls show of `n`, and st_blksize: proc and devpts
+/// keep the default superblock's 1024.
+fn getattr(n: &Arc<dyn Node>) -> (Stat, u32) {
+    let mut s = n.stat();
+    if let Some(z) = n.shown_size() {
+        s.size = z;
     }
+    let small = s.dev == crate::fs::procfs::PROC_DEV || crate::pty::is_devpts(&s);
+    (s, if small { 1024 } else { 4096 })
 }
 
 fn stat_bytes(s: &Stat, blksize: u32) -> [u8; 144] {
@@ -951,8 +952,7 @@ fn stat_bytes(s: &Stat, blksize: u32) -> [u8; 144] {
 
 pub fn sys_fstat(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
-    let mut s = f.node.stat();
-    let bs = blksize(s.dev);
+    let (mut s, bs) = getattr(&f.node);
     s.dev = f.mnt().seen_dev(s.dev);
     uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
     Ok(0)
@@ -970,8 +970,7 @@ fn stat_flags(flags: u32) -> KResult<()> {
 pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
     stat_flags(flags)?;
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
-    let mut s = n.stat();
-    let bs = blksize(s.dev);
+    let (mut s, bs) = getattr(&n);
     s.dev = via.seen_dev(s.dev);
     uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
     Ok(0)
@@ -999,8 +998,7 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
         Via::Cwd => current().fs().lock().cwd.path(),
     };
     let m = crate::fs::path::file_mount(&path, &n);
-    let mut s = n.stat();
-    let bs = blksize(s.dev);
+    let (mut s, bs) = getattr(&n);
     s.dev = via.seen_dev(s.dev);
     let mut b = [0u8; 256];
     let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());

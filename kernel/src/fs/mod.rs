@@ -264,6 +264,11 @@ pub trait Node: Send + Sync {
             last.min(n - 1) - first + 1
         }
     }
+    /// st_size for the stat system calls, where working it out needs locks
+    /// that the kernel's own users of `stat` may hold.
+    fn shown_size(&self) -> Option<u64> {
+        None
+    }
     /// statfs(2) for the filesystem containing this node (None: tmpfs-like defaults).
     fn statfs(&self) -> Option<StatFs> {
         None

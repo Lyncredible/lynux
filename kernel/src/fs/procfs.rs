@@ -775,7 +775,7 @@ struct Dir {
     /// The process itself may always enter it (fd, map_files; Linux
     /// proc_fd_permission), even when not dumpable.
     self_access: bool,
-    /// Its size is the number of entries (/proc/PID/fd).
+    /// stat(2) shows the number of entries as its size (/proc/PID/fd).
     sized: bool,
     /// The directory it was looked up in (`lookup` fills it in), so that ".."
     /// stays in the same mount, with its options.
@@ -811,6 +811,9 @@ impl Node for Dir {
     fn own_access(&self) -> bool {
         self.self_access && self.owner == Some(task::current().process.pid)
     }
+    fn shown_size(&self) -> Option<u64> {
+        self.sized.then(|| (self.list)().len() as u64)
+    }
     fn stat(&self) -> Stat {
         let subdirs = if self.count_subdirs {
             (self.list)()
@@ -823,11 +826,6 @@ impl Node for Dir {
         owned(
             Stat {
                 nlink: 2 + subdirs as u32,
-                size: if self.sized {
-                    (self.list)().len() as u64
-                } else {
-                    0
-                },
                 ..stat_of(self.ino, S_IFDIR | self.mode, 0)
             },
             self.owner,

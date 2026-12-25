@@ -9,11 +9,13 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void line(const char *n, int r, struct statfs *s, struct stat *t) {
@@ -75,7 +77,13 @@ static void sizes(const char *p) {
     puts("");
 }
 
-int main(void) {
+static const char *err(long r) { return r < 0 ? strerrorname_np(errno) : "ok"; }
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        write(1, " again", 6);
+        return 0;
+    }
     setbuf(stdout, NULL);
     static const char *const fs[] = {"proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "ramfs", "cgroup2", "mqueue"};
     mkdir("/m", 0755);
@@ -142,6 +150,33 @@ int main(void) {
     sz("/m/proc/self/fd");
     sz("/m/proc/self/fdinfo");
     puts("");
+    // Descriptors for the directory itself, dropped with the table locked.
+    for (int k = 0; k < 4; k++) {
+        printf("own fd %d:", k);
+        pid_t kid = fork();
+        if (kid == 0) {
+            alarm(10);
+            int w = open("/", O_RDONLY);
+            if (k < 2) {
+                struct rlimit rl = {w + 1, w + 1};
+                setrlimit(RLIMIT_NOFILE, &rl);
+                int r = open("/m/proc/self/fd", O_RDONLY | O_DIRECTORY | (k ? O_PATH : 0));
+                printf(" %s", err(r));
+            } else {
+                printf(" watch %s", err(fcntl(w, F_NOTIFY, DN_CREATE | DN_MULTISHOT)));
+                int d = open("/m/proc/self/fd", O_RDONLY | (k == 3 ? O_CLOEXEC : 0));
+                if (k == 3) {
+                    char *av[] = {"statfs", "again", 0};
+                    execv("/m/proc/self/exe", av);
+                }
+                printf(", close %s", err(close(d)));
+            }
+            _exit(0);
+        }
+        int st;
+        waitpid(kid, &st, 0);
+        printf(", exit %x\n", st);
+    }
     struct statx x;
     statx(AT_FDCWD, "/m/proc/self", 0, STATX_BASIC_STATS, &x);
     printf("statx: blksize %d\n", x.stx_blksize);

@@ -120,8 +120,10 @@ fn instance(dev: u64) -> Option<Arc<Devpts>> {
         .find(|f| f.dev == dev)
 }
 
-pub fn is_devpts(dev: u64) -> bool {
-    dev == DEVPTS_DEV || instance(dev).is_some()
+/// `s` is of a devpts node: its root, ptmx or a terminal.
+pub fn is_devpts(s: &Stat) -> bool {
+    let looks = s.rdev == 0x502 || s.rdev >> 8 == 136 || s.ino == 1 && s.rdev == 0;
+    looks && (s.dev == DEVPTS_DEV || instance(s.dev).is_some())
 }
 
 /// Replace the options of the instance with st_dev `dev` (remount).
