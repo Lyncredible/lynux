@@ -501,6 +501,7 @@ const IPV6_DROP_MEMBERSHIP: i32 = 21;
 const IPV6_MULTICAST_ALL: i32 = 29;
 const IPV6_FLOWINFO: i32 = 11;
 const IPV6_DONTFRAG: i32 = 62;
+const IPV6_MTU: i32 = 24;
 const IPV6_MTU_DISCOVER: i32 = 23;
 const IPV6_RECVPKTINFO: i32 = 49;
 const IPV6_RECVHOPLIMIT: i32 = 51;
@@ -648,6 +649,8 @@ struct SendCtl {
     src: Option<IpAddress>,
     /// The interface they chose (0: none).
     oif: u32,
+    /// IPV6_DONTFRAG, if given.
+    dontfrag: Option<bool>,
     /// The mark and priority.
     sent: super::rxmeta::Sent,
 }
@@ -664,6 +667,7 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
             IPV6_UNICAST_HOPS
                 | IPV6_MTU_DISCOVER
                 | super::icmperr::IPV6_RECVERR
+                | IPV6_DONTFRAG
                 | IPV6_RECVPKTINFO
                 | IPV6_RECVHOPLIMIT
                 | IPV6_RECVTCLASS
@@ -790,7 +794,16 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_IPV6, IPV6_TCLASS) if v == -1 => 0,
         (IPPROTO_IPV6, IPV6_TCLASS) if !(0..=255).contains(&v) => return Err(EINVAL),
         (IPPROTO_IPV6, IPV6_TCLASS) if stream => v & 0xfc,
-        (0, 11 | 15 | 19 | 24) | (IPPROTO_IPV6, super::icmperr::IPV6_RECVERR) => (v != 0) as i32,
+        (0, 8 | 11 | 12 | 13 | 15 | 19 | 20 | 24) => (v != 0) as i32,
+        (
+            IPPROTO_IPV6,
+            super::icmperr::IPV6_RECVERR
+            | IPV6_DONTFRAG
+            | IPV6_RECVPKTINFO
+            | IPV6_RECVHOPLIMIT
+            | IPV6_RECVTCLASS
+            | IPV6_RECVORIGDSTADDR,
+        ) => (v != 0) as i32,
         _ => v,
     };
     st.opts.insert((level, name), v);
@@ -1119,8 +1132,8 @@ impl InetSocket {
         }
     }
 
-    /// IP_MTU: lo's for local destinations (IP_MAX_MTU), else the wire's.
-    fn path_mtu(&self, to: IpAddress) -> u32 {
+    /// What TCP's segments are cut for: the stack's.
+    fn tcp_mtu(&self, to: IpAddress) -> u32 {
         if self.ns.is_local(to) { 65535 } else { 1500 }
     }
 
@@ -1605,13 +1618,13 @@ impl InetSocket {
         };
         // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
         let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
-        if buf.len() > if v6 { 65527 } else { 65507 } {
-            if buf.len() <= 0xffff {
-                self.errors.too_long(dest);
-            }
+        if buf.len() > 0xffff && !v6 {
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
+        let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
+        // With the UDP header.
+        let fits = |mtu: u32| self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag);
         let given = ctl.src;
         if ctl.src.is_none() && ctl.oif == 0 {
             // Connected: from the address picked then (inet_saddr).
@@ -1632,6 +1645,12 @@ impl InetSocket {
             && g.is_multicast()
             && !self.v6
         {
+            let bound = self.st.lock().bound;
+            let dev = match ctl.oif {
+                0 => self.mc_out(g, bound)?.0,
+                dev => dev,
+            };
+            fits(self.ns.dev_mtu(dev, true))?;
             if let Some(e) = self.errors.take() {
                 return Err(e);
             }
@@ -1643,6 +1662,7 @@ impl InetSocket {
         if let Some(dev) = self.broadcast(dest.addr, ctl.oif)?
             && let IpAddress::Ipv4(a) = dest.addr
         {
+            fits(self.ns.dev_mtu(dev, true))?;
             if let Some(e) = self.errors.take() {
                 return Err(e);
             }
@@ -1684,7 +1704,10 @@ impl InetSocket {
             match self.oif_route(dest.addr, &mut ctl, &flow)? {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
-                OifRoute::Lost => return self.send_lost(buf.len()),
+                OifRoute::Lost => {
+                    fits(self.ns.path_mtu(dest.addr, &flow))?;
+                    return self.send_lost(buf.len());
+                }
             }
             if let Some(a) = ctl.src {
                 self.lo.take(&self.ns, a)?;
@@ -1703,6 +1726,7 @@ impl InetSocket {
         if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
+        fits(self.ns.path_mtu(dest.addr, &flow))?;
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
             return self.send_lost(buf.len());
         }
@@ -1894,6 +1918,7 @@ impl InetSocket {
             let st = self.st.lock();
             let get = |l, n| st.opts.get(&(l, n)).copied().unwrap_or(opt_default(l, n));
             SendCtl {
+                dontfrag: None,
                 tos: if v6 {
                     get(IPPROTO_IPV6, IPV6_TCLASS)
                 } else {
@@ -1996,9 +2021,10 @@ impl InetSocket {
                     }
                 }
                 (true, IPPROTO_IPV6, IPV6_DONTFRAG) => {
-                    if !(0..=1).contains(&int()?) {
-                        return Err(EINVAL);
-                    }
+                    ctl.dontfrag = match int()? {
+                        v @ 0..=1 => Some(v == 1),
+                        _ => return Err(EINVAL),
+                    };
                 }
                 // The flow information (taken, not sent: smoltcp's flow
                 // label is 0).
@@ -3715,9 +3741,9 @@ impl SocketOps for InetSocket {
                 };
                 let (pmtu, hdr) = match st.remote {
                     Some(r) if r.addr.version() == smoltcp::wire::IpVersion::Ipv6 => {
-                        (self.path_mtu(r.addr), 60)
+                        (self.tcp_mtu(r.addr), 60)
                     }
-                    Some(r) => (self.path_mtu(r.addr), 40),
+                    Some(r) => (self.tcp_mtu(r.addr), 40),
                     None => (1500, 40),
                 };
                 self.ns.with(|s| {
@@ -3744,7 +3770,7 @@ impl SocketOps for InetSocket {
                         } else {
                             40
                         };
-                        let mtu = self.path_mtu(r.addr) as i32 - hdr - 12;
+                        let mtu = self.tcp_mtu(r.addr) as i32 - hdr - 12;
                         u.filter(|&u| u > 0).map_or(mtu, |u| u.min(mtu))
                     }
                     (None, Some(u)) if u > 0 => u,
@@ -3758,8 +3784,11 @@ impl SocketOps for InetSocket {
                     .copied()
                     .unwrap_or(65535),
             ),
-            (0, IP_MTU) => match st.remote {
-                Some(r) if !st.listening => int_opt(self.path_mtu(r.addr) as i32),
+            (0, IP_MTU) | (IPPROTO_IPV6, IPV6_MTU) => match st.remote {
+                Some(r) if !st.listening => {
+                    let flow = self.flow(&st, r, self.dev());
+                    int_opt(self.ns.path_mtu(r.addr, &flow) as i32)
+                }
                 _ => return Err(ENOTCONN),
             },
             _ if stored_opt(self.stream, level, name) => int_opt(
