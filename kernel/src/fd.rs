@@ -211,16 +211,21 @@ impl File {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> KResult<usize> {
+        self.read_end(buf).map(|r| r.0)
+    }
+
+    /// Read, and tell the position after it.
+    pub fn read_end(&self, buf: &mut [u8]) -> KResult<(usize, u64)> {
         if !self.readable() {
             return Err(EBADF);
         }
         if self.node.is_stream() {
-            return self.node.read_at(0, buf, self.nonblock());
+            return Ok((self.node.read_at(0, buf, self.nonblock())?, 0));
         }
         let mut pos = self.pos.lock();
         let n = self.read_at(*pos, buf, self.nonblock())?;
         *pos += n as u64;
-        Ok(n)
+        Ok((n, *pos))
     }
 
     /// Read at `off`, wherever the file's position is.

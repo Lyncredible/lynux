@@ -839,14 +839,12 @@ impl Ring {
             .and_then(|s| s.getsockopt(1, 3).ok())
             .and_then(|t| t.first().copied());
         // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
-        let all = net
-            && !sqe.select()
-            && sqe.op_flags & MSG_WAITALL != 0
-            && sqe.op_flags & crate::net::socket::MSG_PEEK == 0
-            && matches!(ty, Some(1 | 5));
+        let all =
+            net && !sqe.select() && sqe.op_flags & MSG_WAITALL != 0 && matches!(ty, Some(1 | 5));
         // TODO: a vector's rest; it waits in the call.
         let waits = all && msg;
         let mut again = false;
+        let mut passes = 0;
         let me = crate::task::current();
         loop {
             // First: a wakeup meanwhile counts.
@@ -882,6 +880,16 @@ impl Ring {
                     sqe.addr += n as u64;
                     sqe.len -= n as u32;
                     sqe.done += n as u32;
+                    // MSG_PEEK gets the same bytes again, as on Linux, but
+                    // not forever (APOLL_MAX_RETRY).
+                    passes += 1;
+                    if passes >= 128 && sqe.op_flags & crate::net::socket::MSG_PEEK != 0 {
+                        // No more will come.
+                        if f.poll() & (POLLERR | POLLHUP | crate::fs::POLLRDHUP) != 0 {
+                            return Outcome::Done(sqe.done as i32, 0);
+                        }
+                        return Outcome::Later(Wait::Ready(f, ev, generation));
+                    }
                 }
                 Ok(Outcome::Done(n, fl)) => {
                     let n = if n > 0 || sqe.done == 0 { n } else { 0 };

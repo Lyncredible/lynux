@@ -533,7 +533,11 @@ fn truesize(len: usize, stream: bool) -> usize {
     const SHINFO: usize = 320;
     // SKB_MAX_HEAD(0), SKB_MAX_ALLOC.
     let head = if stream { PAGE } else { 4 * PAGE } - SHINFO;
-    let frags = len.saturating_sub(head).next_multiple_of(PAGE);
+    // MAX_SKB_FRAGS pages.
+    let frags = len
+        .saturating_sub(head)
+        .next_multiple_of(PAGE)
+        .min(17 * PAGE);
     let linear = len - len.min(frags);
     256 + (linear + SHINFO).next_power_of_two() + frags
 }
@@ -548,6 +552,11 @@ impl SocketOps for UnixSocket {
     }
     fn stamps(&self) -> bool {
         false
+    }
+    /// SO_SNDBUF: senders may go on (sk_write_space).
+    fn options_changed(&self) {
+        self.wmem.wq.wake_all();
+        poll_wake();
     }
     /// unix_ioctl.
     fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
@@ -774,7 +783,17 @@ impl SocketOps for UnixSocket {
         // Not kept while waiting: its closing ends the wait.
         drop(dst);
         let sndbuf = self.timeouts.opts.sndbuf();
-        let room = || self.wmem.used.load(Ordering::Relaxed) < sndbuf;
+        // A sender that found none waits until it is writable, by reads or a
+        // larger SO_SNDBUF (sock_alloc_send_pskb, unix_write_space).
+        let mut full = false;
+        let mut room = || {
+            let ok = match full {
+                true => self.writable(),
+                false => self.wmem.used.load(Ordering::Relaxed) < self.timeouts.opts.sndbuf(),
+            };
+            full = !ok;
+            ok
+        };
         let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
             if buf.len() > sndbuf - 32 {

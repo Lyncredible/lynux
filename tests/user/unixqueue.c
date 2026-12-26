@@ -9,11 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <linux/sockios.h>
+#include <time.h>
 #include <unistd.h>
 
 static char big[1 << 20], in[1 << 20];
@@ -119,6 +121,105 @@ int main(void) {
         struct iovec w[3] = {{big, 30}, {big + 30, 0}, {big + 30, 70}}, q[2] = {{in, 50}, {in + 50, 500}};
         memset(in, 0, 600), printf("  writev %ld", res(writev(fds[k], w, 3))), write(fds[k], "second", 6), printf(", readv %ld", res(readv(rds[k], q, 2)));
         printf(" %s", memcmp(in, big, 100) ? "wrong" : "right"), q[1].iov_len = 0, q[0].iov_len = 3, printf(", cut to %ld", res(readv(rds[k], q, 2))), printf(", none left %d\n", pollof(rds[k]) & POLLIN);
+    }
+    puts("case: large");
+    enum { MB = 1 << 20 };
+    char *huge = mmap(0, 40 * MB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *hin = huge + 20 * MB;
+    memset(huge, 'h', 20 * MB), huge[3 * MB - 1] = 'e';
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, s), v = 8 * MB, setsockopt(s[0], SOL_SOCKET, SO_SNDBUFFORCE, &v, 4);
+    write(s[0], huge, 120000), ioctl(s[0], SIOCOUTQ, &v), printf("  120000 bytes are %d\n", v), recv(s[1], hin, 20 * MB, 0);
+    struct iovec hv = {hin, 20 * MB};
+    struct msghdr hm = {.msg_iov = &hv, .msg_iovlen = 1};
+    for (int k = 0; k < 4; k++) {
+        printf("  send %ld", res(send(s[0], huge, 3 * MB, 0))), memset(hin, 0, 3 * MB);
+        long g = k == 0 ? recv(s[1], hin, 20 * MB, 0) : k == 1 ? recvmsg(s[1], &hm, 0) : k == 2 ? read(s[1], hin, 20 * MB) : recv(s[1], hin, 20 * MB, MSG_PEEK);
+        printf(", got %ld %s\n", res(g), hin[3 * MB - 1] == 'e' ? "right" : "wrong");
+    }
+    recv(s[1], hin, 10, 0), printf("  send of 20 MB %ld", res(send(s[0], huge, 20 * MB, 0))), printf(", write %ld\n", res(write(s[0], huge, 20 * MB)));
+    printf("  none there: recv %ld", res(recv(s[1], hin, 20 * MB, MSG_DONTWAIT)));
+    setsockopt(s[1], SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 50000}, sizeof(struct timeval)), printf(", with a timeout %ld\n", res(read(s[1], hin, 20 * MB)));
+    // A receive that waits for it, without using the CPU.
+    for (int k = 0; k < 8; k++) {
+        const char *w[] = {"recv", "recvmsg", "read", "readv", "recv, shut down", "UDP recv", "UDP recv, shut down", "UDP, two readers"};
+        int udp = k > 4, from, to, st;
+        struct timespec t0, t1;
+        if (udp) {
+            struct sockaddr_in i = {AF_INET, htons(7020 + k), {htonl(INADDR_LOOPBACK)}};
+            from = to = socket(AF_INET, SOCK_DGRAM, 0), bind(to, (void *)&i, sizeof i), connect(to, (void *)&i, sizeof i);
+        } else
+            socketpair(AF_UNIX, k & 1 ? SOCK_SEQPACKET : SOCK_DGRAM, 0, s), from = s[0], to = s[1], v = 8 * MB, setsockopt(from, SOL_SOCKET, SO_SNDBUFFORCE, &v, 4);
+        fflush(stdout);
+        pid_t c = fork();
+        if (!c) {
+            for (int j = 0; j < (k == 7 ? 2 : 1); j++)
+                usleep(150000), k == 4 || k == 6 ? shutdown(to, SHUT_RD) : send(from, huge, udp ? 60000 : 3 * MB, 0);
+            _exit(0);
+        }
+        if (k == 7 && !fork())
+            alarm(3), recv(to, hin, 20 * MB, 0), _exit(0);
+        struct iovec two[2] = {{hin, 5}, {hin + 5, 20 * MB - 5}};
+        hm.msg_iov = two, hm.msg_iovlen = 2, memset(hin, 0, 3 * MB), alarm(5);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        long g = k == 1 ? recvmsg(to, &hm, 0) : k == 2 ? read(to, hin, 20 * MB) : k == 3 ? readv(to, two, 2) : recv(to, hin, 20 * MB, 0);
+        g = res(g), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0);
+        printf("  waiting %s: %ld %s, CPU %d\n", w[k], g, udp || k == 4 || hin[3 * MB - 1] == 'e' ? "right" : "wrong", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        while (wait(&st) > 0)
+            ;
+        close(from), udp ? 0 : close(to);
+    }
+    // Ready, but nothing for this receive.
+    for (int k = 0; k < 4; k++) {
+        int from, to, udp = k > 1, off = 0;
+        struct timespec t0, t1;
+        if (udp) {
+            struct sockaddr_in i = {AF_INET, htons(7030 + k), {htonl(INADDR_LOOPBACK)}};
+            from = to = socket(AF_INET, SOCK_DGRAM, 0), bind(to, (void *)&i, sizeof i), connect(to, (void *)&i, sizeof i);
+        } else
+            socketpair(AF_UNIX, SOCK_DGRAM, 0, s), from = s[0], to = s[1];
+        setsockopt(to, SOL_SOCKET, SO_PEEK_OFF, &off, 4), send(from, big, 10, 0), usleep(20000);
+        printf("  %s peek %ld", udp ? "UDP" : "unix", res(recv(to, hin, 100000, MSG_PEEK))), fflush(stdout);
+        if (k & 1)
+            setsockopt(to, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 150000}, sizeof(struct timeval));
+        else if (!fork())
+            usleep(150000), send(from, big, 20, 0), _exit(0);
+        alarm(3), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        printf(", %s %ld", k & 1 ? "with a timeout" : "then", res(recv(to, hin, 100000, MSG_PEEK)));
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0), printf(", CPU %d\n", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        k & 1 ? 0 : wait(0), close(from), udp ? 0 : close(to);
+    }
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), fflush(stdout);
+    if (!fork()) {
+        long t = 0, g;
+        close(s[0]);
+        while ((g = read(s[1], hin, 20 * MB)) > 0)
+            t += g;
+        printf("  a stream gave %ld\n", t), fflush(stdout), _exit(0);
+    }
+    close(s[1]), v = send(s[0], huge, 20 * MB, 0), close(s[0]), wait(0), printf("  sent %d\n", v);
+    puts("case: a sender that waits");
+    for (int k = 0; k < 3; k++) {
+        int o[2], st;
+        unlink("/tmp/uq"), r = socket(AF_UNIX, SOCK_DGRAM, 0), bind(r, (void *)&a, sizeof a), socketpair(AF_UNIX, SOCK_DGRAM, 0, o);
+        v = 4096, setsockopt(o[0], SOL_SOCKET, SO_SNDBUF, &v, 4);
+        while (send(o[0], big, 1000, MSG_DONTWAIT) > 0)
+            ;
+        fflush(stdout);
+        pid_t c = fork();
+        if (!c) {
+            struct pollfd p = {o[0], POLLOUT};
+            alarm(3);
+            if (k == 2)
+                printf("  poll %d", poll(&p, 1, 2000)), printf(" %x\n", p.revents);
+            else
+                printf("  send %ld\n", res(send(o[0], big, 1000, 0)));
+            fflush(stdout), _exit(0);
+        }
+        usleep(100000);
+        if (k == 0)
+            recv(o[1], in, 1000, 0);
+        else
+            v = 100000, setsockopt(o[0], SOL_SOCKET, SO_SNDBUF, &v, 4);
+        waitpid(c, &st, 0), printf("  %s: %s\n", k ? "a larger SO_SNDBUF" : "a read", WIFSIGNALED(st) ? "still waits" : "woken"), close(o[0]), close(o[1]), close(r);
     }
     puts("TEST PASS unixqueue");
 }

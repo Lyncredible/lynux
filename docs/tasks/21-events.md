@@ -52,3 +52,5 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
 `tail -F` across a log rotation, tar round trip of /etc, Python pidfd + waitid).
+- [ ] A read whose buffer faults after a whole pipe buffer or stream message
+  gives EFAULT and keeps all of it; Linux gives the part before.

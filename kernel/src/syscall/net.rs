@@ -209,17 +209,123 @@ pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32)
 pub fn sendto_file(f: &File, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
     let len = ubuf(buf, len)?;
     is_sock(f)?;
-    let data = uaccess::read_vec(buf, len as usize)?;
     let to = if addr != 0 {
         Some(SockAddr::from_user(addr, alen)?)
     } else {
         None
     };
-    send(f, &data, flags, to)
+    send_iov(f, &[(buf, len)], flags, to, Ancillary::default())
 }
 
-fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64> {
-    send_anc(f, data, flags, to, Ancillary::default())
+/// Send what `iov` names: one message, or a stream's bytes in large pieces.
+fn send_iov(
+    f: &File,
+    iov: &[(u64, u64)],
+    flags: u32,
+    to: Option<SockAddr>,
+    mut anc: Ancillary,
+) -> KResult<u64> {
+    use super::fs::{MESSAGE, by_message, gather};
+    let total: u64 = iov.iter().map(|x| x.1).sum();
+    if total <= MESSAGE as u64 {
+        return send_anc(f, &gather(f, iov)?, flags, to, anc);
+    }
+    if by_message(f) {
+        return Err(EMSGSIZE);
+    }
+    let mut done = 0;
+    while done < total {
+        // The next piece of `iov`.
+        let (mut skip, mut room) = (done, MESSAGE as u64);
+        let mut part = Vec::new();
+        for &(b, l) in iov {
+            let off = skip.min(l);
+            let n = (l - off).min(room);
+            skip -= off;
+            room -= n;
+            part.push((b + off, n));
+        }
+        let want = MESSAGE as u64 - room;
+        // Only the last byte of all is urgent.
+        let fl = match done + want < total {
+            true => flags & !MSG_OOB,
+            false => flags,
+        };
+        // SIGPIPE only if nothing was sent.
+        let fl = fl | if done > 0 { MSG_NOSIGNAL } else { 0 };
+        let r = gather(f, &part)
+            .and_then(|d| send_anc(f, &d, fl, to.clone(), core::mem::take(&mut anc)));
+        match r {
+            Err(_) if done > 0 => break,
+            r => {
+                let n = r?;
+                done += n;
+                if n < want {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Receive up to `len` bytes by `get`, given the buffer and whether not to
+/// wait. For a large one the message is waited for first, so that no large
+/// buffer is held meanwhile and it is as large as the message.
+pub fn receive_by<T>(
+    f: &File,
+    len: usize,
+    flags: u32,
+    mut get: impl FnMut(&mut [u8], bool) -> KResult<T>,
+) -> KResult<(Vec<u8>, T)> {
+    use crate::fs::{POLL_SEND, POLLRDHUP};
+    use crate::net::socket::{MSG_DONTWAIT, MSG_PEEK, SIOCINQ};
+    use crate::task::wait::{POLL_WAIT, WaitError, poll_generation, wait_event};
+    const MSG_ERRQUEUE: u32 = 0x2000;
+    const LARGE: usize = 1 << 20;
+    let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
+    let next = || ops(f).queue_ioctl(SIOCINQ);
+    if len <= 64 << 10 || flags & MSG_ERRQUEUE != 0 || !super::fs::by_message(f) || next().is_err()
+    {
+        let mut data = uaccess::zeroed(len.min(LARGE))?;
+        let r = get(&mut data, nb)?;
+        return Ok((data, r));
+    }
+    let opts = ops(f).timeouts();
+    let dl = opts.recv.deadline();
+    // SO_PEEK_OFF may be about a later message.
+    let any = flags & MSG_PEEK != 0 && opts.opts.peek_off().is_some();
+    // The generation of the last attempt: poll may be ready for something
+    // this receive doesn't get (SO_PEEK_OFF, a packet ring).
+    let mut tried = None;
+    loop {
+        if !nb {
+            let ready = || {
+                (tried.is_none_or(|g| g < poll_generation()) && f.poll() & !POLL_SEND != 0)
+                    .then_some(())
+            };
+            match wait_event(&[&POLL_WAIT], dl, true, ready) {
+                Ok(()) => {}
+                Err(WaitError::TimedOut) => return Err(EAGAIN),
+                Err(_) if dl.is_some() => return Err(EINTR),
+                Err(_) => return Err(ERESTARTSYS),
+            }
+        }
+        let generation = poll_generation();
+        tried = Some(generation);
+        // Shut down: a receive that may wait gives what is there, or 0.
+        let end = !nb && f.poll() & POLLRDHUP != 0;
+        let n = match any {
+            true => super::fs::MESSAGE,
+            false => next().unwrap_or(0).max(LARGE),
+        };
+        let mut data = uaccess::zeroed(len.min(n))?;
+        match get(&mut data, !end) {
+            // Another reader had it.
+            Err(EAGAIN) if !nb && !end => {}
+            r => return r.map(|r| (data, r)),
+        }
+    }
 }
 
 /// SIGPIPE for a write to `f` that gave EPIPE: from pipes and stream
@@ -262,8 +368,9 @@ pub fn recvfrom_file(
 ) -> KResult<u64> {
     let len = ubuf(buf, len)?;
     is_sock(f)?;
-    let mut data = vec![0u8; (len as usize).min(1 << 20)];
-    let (n, from, _) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
+    let (data, (n, from, _)) = receive_by(f, len as usize, flags, |b, nb| {
+        ops(f).recvfrom(b, flags, nb)
+    })?;
     if !discards(f, flags) {
         uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
     }
@@ -515,10 +622,6 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
 
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let h = read_msghdr(m)?;
-    let mut data = Vec::new();
-    for (b, l) in &h.iov {
-        data.extend_from_slice(&uaccess::read_vec(*b, *l as usize)?);
-    }
     let to = if h.name != 0 && h.namelen != 0 {
         Some(SockAddr::from_user(h.name, h.namelen)?)
     } else {
@@ -528,7 +631,7 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let dom = ops(f).getsockopt(SOL_SOCKET, 39).ok();
     let is = |d: i32| dom.as_deref() == Some(&d.to_le_bytes()[..]);
     let anc = read_control(&h, is(1), is(2) || is(10))?;
-    send_anc(f, &data, flags, to, anc)
+    send_iov(f, &h.iov, flags, to, anc)
 }
 
 /// What one receive gave: control data and descriptors already stored.
@@ -545,8 +648,9 @@ struct Received {
 
 fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
-    let mut data = vec![0u8; (total as usize).min(1 << 20)];
-    let (n, from, mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    let (data, (n, from, mflags, mut anc)) = receive_by(f, total as usize, flags, |b, nb| {
+        ops(f).recvmsg(b, flags, nb)
+    })?;
     // A receive timestamp comes first, as Linux's sock_recv_timestamp.
     let at = || {
         anc.stamp

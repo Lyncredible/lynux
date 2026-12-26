@@ -25,6 +25,23 @@ pub fn write_bytes(addr: u64, buf: &[u8]) -> KResult<()> {
     Ok(())
 }
 
+/// How much of [addr, addr+len) can be read or written, from its start.
+pub fn accessible(addr: u64, len: usize, write: bool) -> usize {
+    if prepare(addr, len, write).is_ok() {
+        return len;
+    }
+    let mut n = 0;
+    while n < len {
+        let to_page = 4096 - ((addr.wrapping_add(n as u64)) & 4095) as usize;
+        let part = to_page.min(len - n);
+        if prepare(addr.saturating_add(n as u64), part, write).is_err() {
+            break;
+        }
+        n += part;
+    }
+    n
+}
+
 /// Linux's access_ok: whether [addr, addr+len) lies within user space.
 /// Only the range is checked, not whether it is mapped.
 pub fn access_ok(addr: u64, len: u64) -> bool {
@@ -35,12 +52,20 @@ pub fn access_ok(addr: u64, len: u64) -> bool {
 /// Linux's MAX_RW_COUNT: the most one read or write moves.
 pub const MAX_RW_COUNT: u64 = 0x7fff_f000;
 
+/// A buffer of a size the caller chose: failing is not the kernel's end.
+pub fn zeroed(len: usize) -> KResult<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
 pub fn read_vec(addr: u64, len: usize) -> KResult<Vec<u8>> {
     // Refuse a range outside user space before allocating for it.
     if !access_ok(addr, len as u64) {
         return Err(EFAULT);
     }
-    let mut v = alloc::vec![0u8; len];
+    let mut v = zeroed(len)?;
     read_bytes(addr, &mut v)?;
     Ok(v)
 }
