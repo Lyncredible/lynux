@@ -178,6 +178,12 @@ pub struct PacketMeta {
     pub by_lo: bool,
     /// Lynux: received, only for raw sockets: the others have had it.
     pub raw_only: bool,
+    /// Lynux: received, for this host whatever its header says: it sent it
+    /// to itself so.
+    pub ours: bool,
+    /// Lynux: to send, the payload is the packet, header and all: the one
+    /// here only shows the way, and the driver takes it off.
+    pub whole: bool,
 
     /// Lynux: what its route depends on besides its addresses and ports.
     pub flow: FlowMeta,

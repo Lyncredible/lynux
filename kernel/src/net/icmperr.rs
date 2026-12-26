@@ -131,6 +131,7 @@ pub struct Errors {
 const PMTUDISC_DONT: i32 = 0;
 const PMTUDISC_WANT: i32 = 1;
 const PMTUDISC_DO: i32 = 2;
+const PMTUDISC_PROBE: i32 = 3;
 const PMTUDISC_INTERFACE: i32 = 4;
 
 impl Errors {
@@ -347,6 +348,16 @@ impl Errors {
             offender: None,
             data: Vec::new(),
         });
+    }
+
+    /// Whether an IPv4 packet of `len` bytes to a link with `mtu` says not to
+    /// fragment it (__ip_make_skb).
+    pub fn says_whole(&self, len: usize, mtu: u32) -> bool {
+        match self.st.lock().discover[0] {
+            PMTUDISC_DO | PMTUDISC_PROBE => true,
+            PMTUDISC_WANT => len <= mtu as usize,
+            _ => false,
+        }
     }
 
     /// IPV6_DONTFRAG

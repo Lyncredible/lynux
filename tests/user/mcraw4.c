@@ -208,9 +208,21 @@ int main(void) {
             printf("  %d by %s: %d %s", sizes[i], k ? "eth0" : "lo", n, n < 0 ? err(n) : "ok");
             usleep(50000);
             n = recv(u, big, sizeof big, 0), printf(", udp %d", n);
-            n = recv(r, big, sizeof big, 0), printf(", raw %d\n", n);
+            n = recv(r, big, sizeof big, 0), printf(", raw %d", n);
+            printf(n < 0 ? "\n" : ", %s, %s\n", big[6] & 0x40 ? "don't fragment" : "may fragment", big[4] | big[5] ? "numbered" : "not");
         }
     }
+    for (int k = 0; k < 6; k++) {
+        opt(s, IP_MTU_DISCOVER, k);
+        printf("  discover %d:", k);
+        for (int i = 0; i < 2; i++) {
+            int n = sendto(s, big, i ? 2000 : 5, 0, (void *)&al, sizeof al);
+            printf(" %s", err(n)), usleep(30000), recv(u, big, sizeof big, 0);
+            n = recv(r, big, sizeof big, 0), printf(" %d%s", n, n < 0 ? "" : big[6] & 0x40 ? " don't fragment" : " may fragment");
+        }
+        puts("");
+    }
+    opt(s, IP_MTU_DISCOVER, 1);
     opt(s, IP_MULTICAST_TTL, 0);
     printf("  ttl 0: %s\n", err(sendto(s, "hello", 5, 0, (void *)&al, sizeof al)));
     while (recv(p, big, sizeof big, 0) > 0)

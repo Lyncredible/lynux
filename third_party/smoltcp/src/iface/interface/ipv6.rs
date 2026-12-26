@@ -212,7 +212,9 @@ impl InterfaceInner {
         let probe = ipv6_repr.src_addr.is_unspecified()
             && ipv6_repr.next_header == IpProtocol::Icmpv6
             && ipv6_packet.payload().first() == Some(&Icmpv6Message::NeighborSolicit.into());
-        if !ipv6_repr.src_addr.x_is_unicast() && !probe {
+        // Lynux: what this host sends itself is for raw sockets even so.
+        let nobody = meta.ours && ipv6_repr.src_addr.is_unspecified();
+        if !ipv6_repr.src_addr.x_is_unicast() && !probe && !nobody {
             // Discard packets with non-unicast source addresses.
             net_debug!("non-unicast source address");
             return None;
@@ -226,6 +228,15 @@ impl InterfaceInner {
         } else {
             (ipv6_repr.next_header, ipv6_packet.payload())
         };
+
+        #[cfg(feature = "socket-raw")]
+        if meta.ours {
+            let header = &ipv6_packet.as_ref()[..ipv6_repr.buffer_len()];
+            self.raw_socket_filter(sockets, &ipv6_repr.into(), header, ip_payload);
+            if nobody && !probe {
+                return None;
+            }
+        }
 
         if !self.has_ip_addr(ipv6_repr.dst_addr)
             // Lynux: the driver leaves out groups this host isn't in.
@@ -257,7 +268,8 @@ impl InterfaceInner {
         #[cfg(feature = "socket-raw")]
         let handled_by_raw_socket = {
             let header = &ipv6_packet.as_ref()[..ipv6_repr.buffer_len()];
-            self.raw_socket_filter(sockets, &ipv6_repr.into(), header, ip_payload)
+            // Lynux: those of ours have been there.
+            meta.ours || self.raw_socket_filter(sockets, &ipv6_repr.into(), header, ip_payload)
         };
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
@@ -634,6 +646,11 @@ impl InterfaceInner {
     ) -> Option<Packet<'frame>> {
         let src_addr = ipv6_repr.dst_addr;
         let dst_addr = ipv6_repr.src_addr;
+
+        // Lynux: nobody to answer (icmp6_send).
+        if !dst_addr.x_is_unicast() {
+            return None;
+        }
 
         // Lynux: no errors about packets to groups, but for unknown options.
         let error = match icmp_repr {
