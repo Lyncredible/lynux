@@ -42,6 +42,8 @@ const MCAST: u32 = 3;
 /// be (gc_thresh1, 3).
 const FEW: usize = 128;
 const MOST: usize = 1024;
+/// How many of all kinds. Linux has no such limit.
+const ALL: usize = 6144;
 
 /// A neighbor.
 #[derive(Debug, Clone)]
@@ -112,7 +114,7 @@ pub enum Outcome {
 pub type Settled = (u32, Outcome);
 
 /// A neighbor to ask for: on behalf of whose packet, and where it was last.
-pub(crate) type Solicit = (IpAddress, Option<IpAddress>, Option<EthernetAddress>);
+pub type Solicit = (IpAddress, Option<IpAddress>, Option<EthernetAddress>);
 
 const WAITING: [u8; 3] = [0x03, 0x4c, 0x59];
 /// The device drops frames to it.
@@ -306,7 +308,7 @@ impl Neighbors {
         if self.map.contains_key(&addr) {
             return true;
         }
-        if !exempt && !self.room(&addr, now) {
+        if self.map.len() >= ALL || !exempt && !self.room(&addr, now) {
             return false;
         }
         let n = Neighbor {
@@ -471,6 +473,8 @@ impl Neighbors {
         let to = match (n.is_valid(), behind, n.waiting) {
             // The frames before it may not have left.
             (true, Some(id), _) => waiting(id),
+            // An administrator may have set one like these.
+            (true, None, _) if waiting_id(&n.lladdr.0).is_some() => NOWHERE,
             (true, None, _) => n.lladdr,
             (false, _, Some(id)) => waiting(id),
             (false, _, None) => {
@@ -487,16 +491,17 @@ impl Neighbors {
         to
     }
 
-    /// `addr` said that it is at `lladdr` (arp_process, ndisc_recv_na).
+    /// `addr` said that it is at `lladdr`, or still where it was (arp_process,
+    /// ndisc_recv_na).
     pub(crate) fn heard(
         &mut self,
         addr: IpAddress,
-        lladdr: EthernetAddress,
+        lladdr: Option<EthernetAddress>,
         state: u8,
         how: Update,
         now: Instant,
     ) {
-        let _ = self.update(&addr, Some(lladdr), state, how, now);
+        let _ = self.update(&addr, lladdr, state, how, now);
     }
 
     /// Whether what is known of `addr` is old enough to be replaced.
@@ -571,17 +576,14 @@ impl Neighbors {
         }
     }
 
-    /// Run the timers that are due, up to a neighbor to ask for.
-    pub fn due(&mut self, now: Instant) -> Option<Solicit> {
+    /// Run the timers that are due: the neighbors to ask for.
+    pub fn due(&mut self, now: Instant) -> Vec<Solicit> {
+        let mut ask = Vec::new();
         if self.soonest.is_none_or(|s| s > now) {
-            return None;
+            return ask;
         }
         self.chores(now);
-        let mut ask = None;
         for n in self.map.values_mut() {
-            if ask.is_some() {
-                break;
-            }
             if n.timer.is_none_or(|t| t > now) {
                 continue;
             }
@@ -595,7 +597,7 @@ impl Neighbors {
             if asks {
                 n.probes += 1;
                 let at = n.is(nud::PROBE).then_some(n.lladdr);
-                ask = Some((n.addr, n.by, at));
+                ask.push((n.addr, n.by, at));
             }
         }
         // Entries and their upkeep, if any.

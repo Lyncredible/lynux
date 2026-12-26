@@ -339,7 +339,7 @@ impl InterfaceInner {
                     }
                 }
                 if !ours {
-                    let from = source_hardware_addr;
+                    let from = Some(source_hardware_addr);
                     (self.neighbor_cache).heard(source, from, state, how, timestamp);
                 }
                 if !for_us {

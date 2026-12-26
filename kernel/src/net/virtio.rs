@@ -228,10 +228,11 @@ impl TxQueue {
         const ROOM: usize = 212992;
         const ALL: usize = 4 << 20;
         let size = held_size(&frame);
-        if self.held + size > ALL {
-            return;
-        }
         let q = self.waiting.entry(id).or_default();
+        while self.held + size > ALL {
+            let Some(f) = q.pop_front() else { return };
+            self.held -= held_size(&f);
+        }
         q.push_back(frame);
         self.held += size;
         let mut all: usize = q.iter().map(|f| held_size(f)).sum();

@@ -1279,11 +1279,14 @@ pub fn tick() {
     let (mut due, mut told) = (Vec::new(), Vec::new());
     for n in all.iter() {
         let mut claims = false;
+        let links = n.links.try_lock().map(|l| neigh::indexes(&l));
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
-            let t = s.neigh_told();
-            if t.iter().any(|t| !t.is_empty()) {
-                told.push((n.clone(), t));
+            // Else the next time.
+            if let Some(links) = links
+                && n.note_neighs(&mut s, links)
+            {
+                told.push(n.clone());
             }
             claims = !s.dev.tx.claims.is_empty() || !s.dev.tx.adverts.is_empty();
         }
@@ -1292,8 +1295,8 @@ pub fn tick() {
         }
     }
     drop(all);
-    for (n, t) in told {
-        n.tell_neigh(t);
+    for n in told {
+        n.send_notes();
     }
     for n in due {
         n.expire_addrs();

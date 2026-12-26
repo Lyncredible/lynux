@@ -101,6 +101,12 @@ fn is_lo(l: &Link) -> bool {
     l.flags & IFF_LOOPBACK != 0
 }
 
+/// The indexes of lo and the other link.
+pub(super) fn indexes(links: &[Link]) -> [Option<u32>; 2] {
+    let of = |lo| links.iter().find(|l| is_lo(l) == lo).map(|l| l.index);
+    [of(true), of(false)]
+}
+
 /// neigh_fill_info
 fn body(dev: u32, n: &Neighbor) -> Vec<u8> {
     let mut b = alloc::vec![family(&n.addr), 0, 0, 0];
@@ -178,9 +184,9 @@ impl Stack {
     }
 
     /// What changed, by link: lo's and the other's.
-    pub(super) fn neigh_told(&mut self) -> [Vec<Told>; 2] {
+    fn neigh_told(&mut self) -> [Vec<Told>; 2] {
         // Nobody is asked on lo.
-        while self.others.lo.due(now()).is_some() {}
+        self.others.lo.due(now());
         [
             self.others.lo.take_told(),
             self.iface.neighbors().take_told(),
@@ -197,27 +203,25 @@ struct Change {
 }
 
 impl NetNs {
-    /// Tell of `told`. Not with the locks of `send_notes` held.
-    pub(super) fn tell_neigh(&self, told: [Vec<Told>; 2]) {
-        if told.iter().all(|t| t.is_empty()) {
-            return;
-        }
-        let index = |lo: bool| {
-            let links = self.links.lock();
-            links.iter().find(|l| is_lo(l) == lo).map(|l| l.index)
-        };
-        for (t, lo) in told.into_iter().zip([true, false]) {
-            let Some(dev) = index(lo) else { continue };
-            for t in t {
+    /// Note what changed on `links`, with the stack still locked, so that it
+    /// is told of in order. Whether anything did: `send_notes` is to follow.
+    pub(super) fn note_neighs(&self, s: &mut Stack, links: [Option<u32>; 2]) -> bool {
+        let mut any = false;
+        for (told, dev) in s.neigh_told().into_iter().zip(links) {
+            let Some(dev) = dev else { continue };
+            for t in told {
                 self.note_neigh(t.gone, t.pid, &body(dev, &t.neighbor));
+                any = true;
             }
         }
-        self.send_notes();
+        any
     }
 
     fn tell_changes(&self) {
-        let told = self.with(|s| s.neigh_told());
-        self.tell_neigh(told);
+        let links = indexes(&self.links.lock());
+        if self.with(|s| self.note_neighs(s, links)) {
+            self.send_notes();
+        }
     }
 
     /// What a new entry for `addr` on `l` is: its key, kind (RTN_*) and
