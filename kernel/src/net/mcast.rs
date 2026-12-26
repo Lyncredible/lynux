@@ -931,7 +931,9 @@ pub fn send_whole(
     };
     let (by, to) = match way {
         Whole::Here => {
-            s.dev.loop_as(pkt, v6, 1, sent, true);
+            // Sent by lo, received by the interface that has the address.
+            let by_lo = !s.iface.off_lo().contains(&dest);
+            s.dev.loop_as(pkt, v6, 1, sent, Some(by_lo));
             return Ok(());
         }
         Whole::Out(to) => (None, to),
@@ -976,7 +978,8 @@ pub fn send_whole(
         u.send_slice_as(&p, meta)?;
     }
     if here {
-        s.dev.loop_as(pkt, v6, by.map_or(1, |b| b.0), sent, true);
+        let on = by.map_or(1, |b| b.0);
+        s.dev.loop_as(pkt, v6, on, sent, Some(on == 1));
     }
     Ok(())
 }

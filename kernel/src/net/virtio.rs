@@ -161,7 +161,7 @@ pub struct TxQueue {
     pub looped: VecDeque<Vec<u8>>,
     /// Frames to groups and broadcast addresses for this host, as if heard on
     /// the interface.
-    groups: VecDeque<(Vec<u8>, u32, Sent, bool)>,
+    groups: VecDeque<(Vec<u8>, u32, Sent, Option<bool>)>,
     /// The frame to come is `PacketMeta::whole`.
     whole: bool,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
@@ -458,19 +458,19 @@ impl VirtioNet {
     /// Queue a copy of packet `p` to a group or broadcast address for
     /// ourselves (ip6_dev_loopback_xmit, ip_mc_output).
     pub fn loop_group(&mut self, p: &[u8], ifindex: u32, sent: Sent) {
-        self.loop_as(p, p[0] >> 4 == 6, ifindex, sent, false);
+        self.loop_as(p, p[0] >> 4 == 6, ifindex, sent, None);
     }
 
     /// Queue packet `p`, of family `v6` whatever it says, for ourselves; `own`
     /// if its header may be any (`PacketMeta::ours`).
-    pub fn loop_as(&mut self, p: &[u8], v6: bool, ifindex: u32, sent: Sent, own: bool) {
+    pub fn loop_as(&mut self, p: &[u8], v6: bool, ifindex: u32, sent: Sent, own: Option<bool>) {
         let mut f = Vec::with_capacity(ETH + p.len());
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(if v6 { &[0x86, 0xdd] } else { &[0x08, 0x00] });
         f.extend_from_slice(p);
         if ifindex == 1 {
-            if own {
+            if own.is_some() {
                 count_loop(&self.tx.stats, &f);
                 if !v6 {
                     super::bump(&self.tx.stats.ip_out);
@@ -1101,7 +1101,7 @@ impl phy::Device for VirtioNet {
                 super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
                 f
             } else if let Some((f, on, by, own)) = self.tx.groups.pop_front() {
-                (dev, ours) = (on, own);
+                (dev, ours) = (on, own.is_some());
                 if on == 1 {
                     super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
                 }
@@ -1109,6 +1109,9 @@ impl phy::Device for VirtioNet {
                     super::bump(&self.tx.stats.ip_in);
                 }
                 sent = by;
+                if let Some(lo) = own {
+                    dev = if lo { 1 } else { 2 };
+                }
                 f
             } else {
                 let rx = self.rx.as_mut()?;

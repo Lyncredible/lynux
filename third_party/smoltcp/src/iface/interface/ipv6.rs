@@ -647,6 +647,11 @@ impl InterfaceInner {
         let src_addr = ipv6_repr.dst_addr;
         let dst_addr = ipv6_repr.src_addr;
 
+        // Lynux: nobody to answer (icmp6_send).
+        if !dst_addr.x_is_unicast() {
+            return None;
+        }
+
         // Lynux: no errors about packets to groups, but for unknown options.
         let error = match icmp_repr {
             Icmpv6Repr::DstUnreachable { .. } => true,

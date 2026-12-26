@@ -350,7 +350,6 @@ impl Errors {
         });
     }
 
-    /// IPV6_DONTFRAG
     /// Whether an IPv4 packet of `len` bytes to a link with `mtu` says not to
     /// fragment it (__ip_make_skb).
     pub fn says_whole(&self, len: usize, mtu: u32) -> bool {
@@ -361,6 +360,7 @@ impl Errors {
         }
     }
 
+    /// IPV6_DONTFRAG
     pub fn dontfrag(&self) -> bool {
         self.st.lock().dontfrag
     }
