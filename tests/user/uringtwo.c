@@ -228,6 +228,43 @@ static void asks(void) {
     struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
     q->addr = (long)c, q->len = 8, enter(&b, 1, 0), write(s[1], "x", 1), enter(&b, 0, 0), look(" entered", &b), next(&b, IORING_OP_NOP, -1, 2), enter(&b, 1, 0), look(", submitted", &b), get(&b), look(", asked", &b), puts(""), close(b.fd);
 }
+static long count(int e) {
+    unsigned long v = 0;
+    return read(e, &v, 8) == 8 ? (long)v : 0;
+}
+// The eventfd of a ring tells of deferred work, before it is done.
+static void told(void) {
+    static char c[8];
+    static struct __kernel_timespec ts = {0, 50000000};
+    for (int k = 0; k < 4; k++) {
+        struct ring b;
+        int s[2], e = eventfd(0, EFD_NONBLOCK);
+        socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER);
+        syscall(SYS_io_uring_register, b.fd, IORING_REGISTER_EVENTFD, &e, 1);
+        struct io_uring_sqe *q = next(&b, k == 2 ? IORING_OP_TIMEOUT : IORING_OP_RECV, s[0], 1);
+        q->addr = k == 2 ? (long)&ts : (long)c, q->len = 1, enter(&b, 1, 0);
+        printf("  %s: submitted %ld,", (char *[]){"entered", "asleep", "asleep, a timeout", "disabled"}[k], count(e));
+        if (k == 3)
+            *U(&b, cq_off.flags) |= IORING_CQ_EVENTFD_DISABLED;
+        pid_t pid = k == 1 ? fork() : 0;
+        if (k == 1 && !pid)
+            usleep(50000), write(s[1], "x", 1), _exit(0);
+        if (k != 1 && k != 2)
+            write(s[1], "x", 1), enter(&b, 0, 0);
+        struct pollfd f = {e, POLLIN};
+        int p = poll(&f, 1, k == 3 ? 100 : 1000);
+        printf(" polls %d,", p);
+        long v = count(e);
+        enter(&b, 0, 0);
+        long w = count(e);
+        get(&b);
+        long x = count(e);
+        printf(" counts %ld, again %ld, asked %ld;", v, w, x), look("has", &b), puts("");
+        if (k == 1)
+            waitpid(pid, 0, 0);
+        close(b.fd), close(e), close(s[0]), close(s[1]);
+    }
+}
 static volatile int pausing, stop, stale;
 static struct ring busy;
 static void *watches(void *p) {
@@ -306,6 +343,6 @@ int main(int argc, char **argv) {
             alarm(0), t = ms() - t, printf("  %s: %d%s,", what[how], n, t > 500 ? " late" : ""), look("this", &a), look("the other", &b), puts("");
             (void)ev, waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(e), close(ep), munmap(a.q, 8192), munmap(b.q, 8192), munmap(a.s, 4096), munmap(b.s, 4096);
         }
-    idle(), tells(), puts("case: a ring shared with a child"), shared(), issuers(), puts("case: the submitter exits"), gone(0), puts("case: it executes a program"), gone(1), linked(), puts("case: entered without IORING_ENTER_GETEVENTS"), asks(), puts("case: a look as the work runs"), raced();
+    idle(), tells(), puts("case: a ring shared with a child"), shared(), issuers(), puts("case: the submitter exits"), gone(0), puts("case: it executes a program"), gone(1), linked(), puts("case: entered without IORING_ENTER_GETEVENTS"), asks(), puts("case: its eventfd"), told(), puts("case: a look as the work runs"), raced();
     puts("TEST PASS uringtwo");
 }

@@ -957,6 +957,8 @@ struct Inner {
     eventfd: Option<(Arc<File>, bool)>,
     /// Completions since the eventfd was last signalled (once per commit).
     efd_due: bool,
+    /// The eventfd was told of the deferred work that waits.
+    efd_told: bool,
     /// Completions of cancelled requests, posted after the request that
     /// cancelled them (Linux completes those from task work).
     later: Vec<(u64, i32, Info)>,
@@ -992,7 +994,7 @@ static NRINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// The caller's rings (it last submitted to them), unless it's already
 /// running io_uring work; `sleep`: only those whose work interrupts
-/// sleeps (not COOP_TASKRUN or DEFER_TASKRUN).
+/// sleeps (not COOP_TASKRUN or DEFER_TASKRUN) or signals an eventfd then.
 fn mine(sleep: bool) -> Vec<Arc<Ring>> {
     if NRINGS.load(Ordering::Relaxed) == 0 || !crate::task::has_current() {
         return Vec::new();
@@ -1001,11 +1003,10 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
     if t.in_uring.load(Ordering::Relaxed) || !t.uses_uring.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    used(if sleep {
-        SETUP_COOP_TASKRUN | SETUP_DEFER_TASKRUN
-    } else {
-        0
-    })
+    let lazy = SETUP_COOP_TASKRUN | SETUP_DEFER_TASKRUN;
+    let mut v = used(0);
+    v.retain(|r| !sleep || r.flags & lazy == 0 || r.tells());
+    v
 }
 
 /// The rings the caller has work on, without those with a flag of `skip`.
@@ -1035,13 +1036,19 @@ pub fn interrupts() -> bool {
 }
 
 /// Whether the caller has io_uring work ready (sleep-interrupting rings).
+/// The eventfds of others are told of theirs.
 pub fn work_ready() -> bool {
-    mine(true).iter().any(|r| r.ready())
+    let (tell, run): (Vec<_>, Vec<_>) = mine(true).into_iter().partition(|r| r.tells());
+    note_work(&tell);
+    run.iter().any(|r| r.ready())
 }
 
 /// The earliest timeout deadline of the caller's rings.
 pub fn next_deadline() -> Option<u64> {
-    mine(true).iter().filter_map(|r| r.next_deadline()).min()
+    let now = crate::arch::time::monotonic_ns();
+    // What is due on a DEFER_TASKRUN ring stays so.
+    let next = |r: &Arc<Ring>| r.next_deadline().filter(|&d| d > now || !r.tells());
+    mine(true).iter().filter_map(next).min()
 }
 
 /// On the way back to user mode: run the caller's ready io_uring work
@@ -1053,8 +1060,9 @@ pub fn task_work() {
         t.in_uring.store(true, Ordering::Relaxed);
         for r in rings {
             if r.flags & SETUP_DEFER_TASKRUN != 0 {
-                // Its program may look for IORING_SQ_TASKRUN only.
-                if r.flags & SETUP_TASKRUN_FLAG != 0 {
+                // Its program may look for IORING_SQ_TASKRUN or at its
+                // eventfd only.
+                if r.flags & SETUP_TASKRUN_FLAG != 0 || r.tells() {
                     r.has_work();
                 }
             } else if r.ready() {
@@ -2461,10 +2469,10 @@ impl Ring {
     }
 
     /// Whether a DEFER_TASKRUN ring has work waiting (io_has_work), as its
-    /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring
-    /// locked.
+    /// polls say; IORING_SQ_TASKRUN and the eventfd are for what there is to
+    /// run. With no ring locked.
     fn has_work(&self) -> bool {
-        let i = self.inner.lock();
+        let mut i = self.inner.lock();
         let run = self.may_run(&i, true);
         let has = run || !i.overflow.is_empty();
         // Others see only their own requests: they don't take it back, unless
@@ -2478,11 +2486,22 @@ impl Ring {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
         }
         let new = !self.work.swap(has, Ordering::Relaxed) && has;
+        let tell = run && !core::mem::replace(&mut i.efd_told, run);
+        i.efd_due |= tell;
         drop(i);
         if new {
             crate::task::wait::poll_wake();
         }
+        if tell {
+            self.commit();
+        }
         has
+    }
+
+    /// Whether an eventfd is to be told of deferred work.
+    fn tells(&self) -> bool {
+        self.flags & SETUP_DEFER_TASKRUN != 0
+            && matches!(self.inner.lock().eventfd, Some((_, false)))
     }
 
     /// The caller, whose requests were cancelled, submits no more.
@@ -2526,6 +2545,7 @@ impl Ring {
     fn progress(&self) {
         // First, as more may come meanwhile.
         self.work.store(false, Ordering::Relaxed);
+        self.inner.lock().efd_told = false;
         if self.flags & SETUP_TASKRUN_FLAG != 0 {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, false);
         }
@@ -3008,6 +3028,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
             groups: BTreeMap::new(),
             eventfd: None,
             efd_due: false,
+            efd_told: false,
             later: Vec::new(),
             resume: VecDeque::new(),
             disabled: flags & SETUP_R_DISABLED != 0,
@@ -3131,6 +3152,8 @@ pub fn sys_io_uring_enter(
         // Deferred work waits until events are asked for.
         if flags & ENTER_GETEVENTS != 0 || ring.flags & SETUP_DEFER_TASKRUN == 0 {
             ring.progress();
+        } else {
+            ring.has_work();
         }
         ring.commit();
         return Ok(submitted as u64);
