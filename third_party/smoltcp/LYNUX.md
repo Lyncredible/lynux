@@ -21,6 +21,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   tcp_keepalive_timer; the RTO is the round trip and at least 200 ms, up to
   120 s, and doesn't double for the first four SYNs; timestamps as RFC 7323
   (which one is echoed, PAWS, round trips after a loss); tail loss probes (`tail_probe`);
+  the retries and RTO's bounds are settings (`Limits`), and one that doesn't
+  answer them all gets no reset;
   challenge ACKs each 500 ms, not 1 s.
 - `src/socket/tcp.rs`: `Socket::info` and its `Stats`, the counts TCP_INFO
   shows.

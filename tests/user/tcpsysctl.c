@@ -1,0 +1,189 @@
+// The TCP settings of /proc/sys/net/ipv4 at work: what options read by default,
+// and when segments go again and connections end. Each in a network namespace of
+// its own.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <linux/tcp.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+static void set(const char *name, const char *v) {
+    char p[100];
+    snprintf(p, sizeof p, "/proc/sys/net/ipv4/tcp_%s", name);
+    int f = open(p, O_WRONLY);
+    int r = write(f, v, strlen(v));
+    printf(" %s=%s%s", name, v, r < 0 ? " (failed)" : "");
+    close(f);
+}
+static void deaf(int s, int on) {
+    struct sock_filter none = BPF_STMT(BPF_RET | BPF_K, 0);
+    struct sock_fprog f = {1, &none};
+    setsockopt(s, SOL_SOCKET, on ? SO_ATTACH_FILTER : SO_DETACH_FILTER, &f, sizeof f);
+}
+static const struct { const char *name; int n; } opts[] = {
+    {"KEEPIDLE", 4}, {"KEEPINTVL", 5}, {"KEEPCNT", 6}, {"SYNCNT", 7}, {"LINGER2", 8}, {"USER_TIMEOUT", 18}, {"RTO_MAX_MS", 44}, {"RTO_MIN_US", 45}, {"DELACK_MAX_US", 46},
+};
+static void show(int s) {
+    for (int i = 0; i < 9; i++) {
+        int v = -1;
+        socklen_t n = sizeof v;
+        int r = getsockopt(s, IPPROTO_TCP, opts[i].n, &v, &n);
+        printf(" %s %d", opts[i].name, r ? -errno : v);
+    }
+    puts("");
+}
+static int nominal(double ms) {
+    static const int all[] = {200, 400, 800, 1000, 1600, 2000, 3000, 4000};
+    for (int i = 0; i < 8; i++)
+        if (ms > all[i] * 0.95 && ms < all[i] * 1.12)
+            return all[i];
+    return ms < 50 ? 0 : (int)ms;
+}
+// What goes to `port`, until `c` ends.
+static void watch(int p, int port, int c, double lim) {
+    double t = now(), last = 0;
+    int ended = 0;
+    printf("  sent at");
+    while (now() - t < lim && !ended) {
+        struct pollfd q[] = {{p, POLLIN, 0}, {c, 0, 0}};
+        poll(q, 2, 10);
+        ended = q[1].revents & (POLLERR | POLLHUP);
+        if (!(q[0].revents & POLLIN))
+            continue;
+        unsigned char b[2000];
+        struct sockaddr_ll a;
+        socklen_t n = sizeof a;
+        int len = recvfrom(p, b, sizeof b, 0, (void *)&a, &n);
+        if (len < 40 || a.sll_pkttype == PACKET_OUTGOING || b[9] != 6 || (b[22] << 8 | b[23]) != port)
+            continue;
+        double x = now();
+        printf(" %d", last ? nominal(x - last) : 0);
+        last = x;
+    }
+    int e = 0;
+    socklen_t n = sizeof e;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &n);
+    printf("; %s at %.0f s, error %d\n", ended ? "ended" : "alive", (now() - t) / 1000, e);
+}
+static struct sockaddr_in a;
+static int listener(void) {
+    socklen_t n = sizeof a;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    a = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    bind(l, (void *)&a, sizeof a), listen(l, 5), getsockname(l, (void *)&a, &n);
+    return l;
+}
+static void opt(int s, int n, int v) {
+    int r = setsockopt(s, IPPROTO_TCP, n, &v, sizeof v), e = errno;
+    socklen_t l = sizeof v;
+    printf(" set %d: %d", v, r ? -e : 0);
+    getsockopt(s, IPPROTO_TCP, n, &v, &l);
+    printf(" is %d;", v);
+}
+// Data to a peer that hears nothing, unless the name says otherwise.
+enum { READ, KEEP, KEEPLATE, SYN, SYNLIN, SYNSET, RETR, RETR8, MIN, MAX, OMAX, OMIN, BOUNDS, CASES };
+static void run(int k) {
+    unshare(CLONE_NEWNET);
+    struct ifreq i = {.ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING};
+    int l, c, s, one = 1, p = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
+    ioctl(p, SIOCSIFFLAGS, &i);
+    set("early_retrans", "0");
+    if (k == READ || k == BOUNDS) {
+        c = socket(AF_INET, SOCK_STREAM, 0);
+        puts(""), printf("  before:"), show(c);
+        if (k == BOUNDS) {
+            printf("  RTO_MAX_MS:"), opt(c, 44, 999), opt(c, 44, 1000), opt(c, 44, 120000), opt(c, 44, 120001), opt(c, 44, 0), opt(c, 44, -1), puts("");
+            printf("  RTO_MIN_US:"), opt(c, 45, 0), opt(c, 45, 1), opt(c, 45, 999), opt(c, 45, 1000), opt(c, 45, 1001), opt(c, 45, 2000), opt(c, 45, 2001), opt(c, 45, 7999), opt(c, 45, 8000), opt(c, 45, 8001), opt(c, 45, 123456), opt(c, 45, 200000), opt(c, 45, 200001), opt(c, 45, -1), puts("");
+            printf("  DELACK_MAX_US:"), opt(c, 46, 0), opt(c, 46, 1), opt(c, 46, 1000), opt(c, 46, 1001), opt(c, 46, 2000), opt(c, 46, 4001), opt(c, 46, 200000), opt(c, 46, 200001), puts("");
+            printf("  LINGER2:"), opt(c, 8, 0), opt(c, 8, -1), opt(c, 8, 30), opt(c, 8, 120), opt(c, 8, 121), opt(c, 8, 1000), puts("");
+            return;
+        }
+        printf(" "), set("keepalive_time", "11"), set("keepalive_intvl", "12"), set("keepalive_probes", "13"), set("syn_retries", "4"), set("fin_timeout", "15"), set("rto_max_ms", "16000"), set("rto_min_us", "170000"), puts("");
+        printf("  now:"), show(c);
+        printf("  new:"), show(socket(AF_INET, SOCK_STREAM, 0));
+        return;
+    }
+    if (k == KEEP)
+        set("keepalive_time", "1"), set("keepalive_intvl", "1"), set("keepalive_probes", "2");
+    if (k == SYN)
+        set("syn_retries", "1");
+    if (k == SYNLIN)
+        set("syn_linear_timeouts", "0"), set("syn_retries", "2");
+    if (k == SYNSET)
+        set("syn_retries", "1");
+    if (k == RETR)
+        set("retries2", "3");
+    if (k == RETR8)
+        set("retries2", "1");
+    if (k == MIN)
+        set("rto_min_us", "1000000");
+    if (k == MAX)
+        set("rto_max_ms", "1000");
+    puts("");
+    l = listener(), c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (k == SYN || k == SYNLIN || k == SYNSET) {
+        deaf(l, 1);
+        int two = 2;
+        if (k == SYNSET)
+            setsockopt(c, IPPROTO_TCP, TCP_SYNCNT, &two, sizeof two);
+        connect(c, (void *)&a, sizeof a);
+        watch(p, ntohs(a.sin_port), c, 9000);
+        return;
+    }
+    connect(c, (void *)&a, sizeof a), s = accept(l, 0, 0);
+    if (k == OMAX)
+        printf(" "), opt(c, 44, 1000), puts("");
+    if (k == OMIN)
+        printf(" "), opt(c, 45, 50000), puts("");
+    usleep(50000);
+    for (char b[2000]; recv(p, b, sizeof b, MSG_DONTWAIT) >= 0;)
+        ;
+    if (k == KEEP || k == KEEPLATE)
+        setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    if (k == KEEPLATE)
+        printf(" "), set("keepalive_time", "1"), set("keepalive_intvl", "1"), set("keepalive_probes", "2"), puts("");
+    deaf(s, 1);
+    if (k != KEEP && k != KEEPLATE)
+        send(c, "x", 1, 0);
+    watch(p, ntohs(a.sin_port), c, 4900);
+}
+int main(void) {
+    int p[CASES][2];
+    signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, 0, _IOFBF, 65536);
+    for (int k = 0; k < CASES; k++) {
+        pipe(p[k]);
+        if (!fork()) {
+            dup2(p[k][1], 1), run(k), fflush(stdout), _exit(0);
+        }
+        close(p[k][1]);
+    }
+    for (int k = 0; k < CASES; k++) {
+        char b[4000];
+        printf("case %d:", k);
+        for (ssize_t n; (n = read(p[k][0], b, sizeof b)) > 0;)
+            fwrite(b, 1, n, stdout);
+    }
+    while (wait(0) > 0)
+        ;
+    puts("TEST PASS tcpsysctl");
+}

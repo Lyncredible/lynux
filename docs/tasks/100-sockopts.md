@@ -57,8 +57,14 @@ setsockopt accepted and forgot them.
   a loss, and old duplicates dropped (test `tcpstamps`).
 - [x] Tail loss probes, unless tcp_early_retrans is 0: the last segment goes
   once more before the RTO (test `tcptail`, output as Linux 7.0's).
-- [ ] tcp_rto_min_us, tcp_syn_linear_timeouts and the other retry sysctls
-  change nothing, nor does the listener's SYN-ACK count.
+- [x] The sysctls behind TCP options (keepalive's, tcp_syn_retries,
+  tcp_fin_timeout, tcp_rto_min_us, tcp_rto_max_ms), tcp_syn_linear_timeouts
+  and tcp_retries2 take effect; TCP_RTO_MAX_MS, TCP_RTO_MIN_US (test
+  `tcpsysctl`, output as Linux 7.0's).
+- [ ] TCP_DELACK_MAX_US is kept but not used; tcp_synack_retries,
+  tcp_orphan_retries and tcp_retries1 change nothing.
+- [ ] Data to a connection closed by its program is taken silently: Linux
+  resets it. TCP_LINGER2 is kept but not used.
 - [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
   TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with
   ETIMEDOUT (test `keepcnt`, output as Linux 7.0's).
