@@ -84,3 +84,6 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   `uringtwo`, output as Linux 7.0's).
 - [ ] poll(2) or epoll on a DEFER_TASKRUN ring isn't woken when one of its
   timeouts is due, but by the next other wakeup.
+- [ ] While a thread waits for one ring, multishot polls on its other rings
+  don't fire (unless DEFER_TASKRUN, whose polls tell of them), and a request there
+  that blocks as it is issued, as an open of a FIFO, holds up the wait.

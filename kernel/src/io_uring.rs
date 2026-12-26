@@ -97,6 +97,7 @@ const MSG_NOSIGNAL: u32 = 0x4000;
 
 /// MAX_BIDS_PER_BGID.
 const MAX_BIDS: u64 = 1 << 16;
+const SQ_TASKRUN: u32 = 1 << 2;
 const SQ_CQ_OVERFLOW: u32 = 2;
 const CQ_EVENTFD_DISABLED: u32 = 1;
 
@@ -1000,7 +1001,7 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
     used(if sleep {
         SETUP_COOP_TASKRUN | SETUP_DEFER_TASKRUN
     } else {
-        SETUP_DEFER_TASKRUN
+        0
     })
 }
 
@@ -1048,7 +1049,12 @@ pub fn task_work() {
     if !rings.is_empty() {
         t.in_uring.store(true, Ordering::Relaxed);
         for r in rings {
-            if r.ready() {
+            if r.flags & SETUP_DEFER_TASKRUN != 0 {
+                // Its program may look for IORING_SQ_TASKRUN only.
+                if r.flags & SETUP_TASKRUN_FLAG != 0 {
+                    r.has_work();
+                }
+            } else if r.ready() {
                 r.run_pending(true);
             }
         }
@@ -1062,7 +1068,7 @@ pub fn task_work() {
 fn note_work(rings: &[Arc<Ring>]) {
     for r in rings {
         if r.flags & SETUP_DEFER_TASKRUN != 0 {
-            r.work.store(r.ready(), Ordering::Relaxed);
+            r.has_work();
         }
     }
 }
@@ -2431,6 +2437,25 @@ impl Ring {
     /// polls (the poll generation is global: any wakeup, e.g. a write to
     /// the console, would re-fire them on every return to user mode).
     fn ready(&self) -> bool {
+        self.may_run(false)
+    }
+
+    /// Whether a DEFER_TASKRUN ring has work waiting (io_has_work), as its
+    /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring locked.
+    fn has_work(&self) -> bool {
+        let run = self.may_run(true);
+        if self.flags & SETUP_TASKRUN_FLAG != 0 {
+            self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
+        }
+        let has = run || !self.inner.lock().overflow.is_empty();
+        if !self.work.swap(has, Ordering::Relaxed) && has {
+            crate::task::wait::poll_wake();
+        }
+        has
+    }
+
+    /// `multi`: also what makes a multishot poll fire again.
+    fn may_run(&self, multi: bool) -> bool {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let i = self.inner.lock();
@@ -2441,7 +2466,7 @@ impl Ring {
         waiting.any(|p| match &p.wait {
             Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
             Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
-            Wait::Poll(_, _, true, _) => false,
+            Wait::Poll(f, ev, true, g) => multi && *g != generation && p.poll(f, *ev) != 0,
             Wait::Timeout(Some(d), _) => *d <= now,
             Wait::Timeout(None, _) => false,
             Wait::Futex(h) => h.woken().is_some(),
@@ -2453,6 +2478,9 @@ impl Ring {
     fn progress(&self) {
         self.run_pending(false);
         self.work.store(false, Ordering::Relaxed);
+        if self.flags & SETUP_TASKRUN_FLAG != 0 {
+            self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, false);
+        }
     }
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
@@ -2744,7 +2772,7 @@ impl Node for Ring {
         if !t.uring_check.load(Ordering::Relaxed) && !t.in_uring.load(Ordering::Relaxed) {
             if self.flags & SETUP_DEFER_TASKRUN == 0 {
                 self.progress();
-            } else if self.ready() {
+            } else if self.has_work() {
                 m |= POLLIN | crate::fs::POLLRDNORM;
             }
         } else if self.work.load(Ordering::Relaxed) {
@@ -3058,25 +3086,36 @@ pub fn sys_io_uring_enter(
     let me = crate::task::current();
     let was = me.in_uring.swap(true, Ordering::Relaxed);
     // Also of its other rings, which may be what it waits for.
-    let mut others = used(0);
-    others.retain(|r| !core::ptr::eq(Arc::as_ptr(r), ring));
+    // Not kept from being closed.
+    let mut others = Vec::new();
+    if me.uses_uring.load(Ordering::Relaxed) {
+        others.extend(used(0).iter().map(Arc::downgrade));
+        others.retain(|r| !core::ptr::eq(r.as_ptr(), ring));
+    }
+    let open = || others.iter().filter_map(|r| r.upgrade());
+    // What is due on a DEFER_TASKRUN ring stays so.
+    let next = || {
+        let now = crate::arch::time::monotonic_ns();
+        let due = open().filter_map(|r| {
+            let defers = r.flags & SETUP_DEFER_TASKRUN != 0;
+            r.next_deadline().filter(|&d| !defers || d > now)
+        });
+        due.chain(ring.next_deadline()).chain(user_deadline).min()
+    };
     let r = sfs::with_sigmask(sigmask, || {
         loop {
-            // What is due on a DEFER_TASKRUN ring stays so.
-            let now = crate::arch::time::monotonic_ns();
-            let due = others.iter().filter_map(|r| {
-                let defers = r.flags & SETUP_DEFER_TASKRUN != 0;
-                r.next_deadline().filter(|&d| !defers || d > now)
-            });
-            let deadline = due.chain(ring.next_deadline()).chain(user_deadline).min();
+            let deadline = next();
             let r = wait_event(&[&ring.wq, &POLL_WAIT], deadline, true, || {
-                for r in &others {
+                let rings: Vec<Arc<Ring>> = open().collect();
+                for r in &rings {
                     if r.flags & SETUP_DEFER_TASKRUN == 0 && r.ready() {
                         r.run_pending(true);
                     }
                 }
-                note_work(&others);
+                note_work(&rings);
+                drop(rings);
                 ring.progress();
+                let sooner = next().is_some_and(|d| deadline.is_none_or(|was| d < was));
                 let i = ring.inner.lock();
                 let ready = ring.cq_ready(&i) + i.overflow.len() as u32;
                 if ready >= want {
@@ -3089,6 +3128,9 @@ pub fn sys_io_uring_enter(
                 if deadline.is_some_and(|d| d <= t) {
                     // A ring timeout is due: progress fires it next round.
                     return Some(Err(EAGAIN));
+                }
+                if sooner {
+                    return Some(Err(EAGAIN)); // a new one, that the work began
                 }
                 None
             });

@@ -4,6 +4,7 @@
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,6 +78,61 @@ static void idle(void) {
     struct pollfd p = {b.fd, POLLIN};
     printf(", poll %d", poll(&p, 1, 0)), printf(" %x,", p.revents), look("still", &b), enter(&b, 0, 1), look("then", &b), printf(", poll %d\n", poll(&p, 1, 0)), wait(0);
 }
+#define DEFER (IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN)
+static void says(const char *what, struct ring *r) {
+    struct pollfd p = {r->fd, POLLIN};
+    int n = poll(&p, 1, 0);
+    printf(" %s: poll %d %x, flags %x;", what, n, p.revents, *U(r, sq_off.flags));
+}
+static int closer(void *fd) { return usleep(50000), close(*(int *)fd); }
+// What polls of a DEFER_TASKRUN ring and its flags tell.
+static void tells(void) {
+    static struct __kernel_timespec t30 = {0, 30000000};
+    static char c[8], d[8];
+    struct io_uring_sqe *q;
+    struct ring a, b;
+    int s[2], v[2];
+    for (int flag = 0; flag < 2; flag++) {
+        printf("case: a DEFER_TASKRUN ring%s\n ", flag ? " with TASKRUN_FLAG" : "");
+        socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER | (flag ? IORING_SETUP_TASKRUN_FLAG : 0));
+        q = next(&b, IORING_OP_RECV, s[0], 1), q->addr = (long)c, q->len = 8, enter(&b, 1, 0), says("new", &b), write(s[1], "x", 1), says("written", &b);
+        syscall(SYS_io_uring_enter, b.fd, 0, 0, IORING_ENTER_GETEVENTS, 0, 0), says("run", &b), look("", &b), says(" read", &b), puts("");
+        printf("  multishot poll:"), q = next(&b, IORING_OP_POLL_ADD, s[0], 2), q->poll32_events = POLLIN, q->len = IORING_POLL_ADD_MULTI, enter(&b, 1, 0), says("new", &b), write(s[1], "x", 1), says("written", &b), enter(&b, 0, 1), look("", &b), puts("");
+        printf("  without polls:"), write(s[1], "x", 1), usleep(20000), printf(" flags %x\n", *U(&b, sq_off.flags));
+        close(b.fd), close(s[0]), close(s[1]);
+        setup(&b, DEFER | (flag ? IORING_SETUP_TASKRUN_FLAG : 0)), printf("  overflow:");
+        for (int k = 0; k < 3; k++) {
+            for (int j = 0; j < 8; j++)
+                next(&b, IORING_OP_NOP, -1, k * 8 + j);
+            enter(&b, 8, 0);
+        }
+        says("full", &b), look("", &b), says(" read", &b), enter(&b, 0, 1), look("", &b), says(" read", &b), puts(""), close(b.fd);
+    }
+    puts("case: the other is closed during the wait");
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&a, 0), setup(&b, 0);
+    q = next(&b, IORING_OP_RECV, s[0], 1), q->addr = (long)c, q->len = 8, enter(&b, 1, 0), close(s[0]), munmap(b.q, 8192), munmap(b.s, 4096);
+    q = next(&a, IORING_OP_RECV, s[1], 4), q->addr = (long)d, q->len = 8;
+    static char stack[65536] __attribute__((aligned(16)));
+    clone(closer, stack + sizeof stack, CLONE_FILES | SIGCHLD, &b.fd);
+    alarm(1);
+    int n = enter(&a, 1, 1);
+    alarm(0), printf("  %d,", n), look("this", &a), puts(""), close(a.fd), close(s[1]), waitpid(-1, 0, __WALL);
+    puts("case: a timeout that the wait begins");
+    for (int other = 0; other < 2; other++) {
+        socketpair(AF_UNIX, SOCK_STREAM, 0, s), socketpair(AF_UNIX, SOCK_STREAM, 0, v), setup(&a, 0), setup(&b, 0);
+        struct ring *r = other ? &b : &a;
+        q = next(r, IORING_OP_RECV, s[0], 1), q->addr = (long)c, q->len = 8, q->flags = IOSQE_IO_LINK;
+        q = next(r, IORING_OP_TIMEOUT, -1, 2), q->addr = (long)&t30, q->len = 1;
+        if (other)
+            enter(&b, 2, 0), next(&a, IORING_OP_POLL_ADD, b.fd, 5)->poll32_events = POLLIN | EPOLLET, enter(&a, 1, 0);
+        pid_t pid = fork();
+        if (!pid)
+            usleep(40000), write(s[1], "x", 1), usleep(600000), _exit(0);
+        long t = ms();
+        alarm(1), n = enter(&a, other ? 0 : 2, other ? 1 : 2), alarm(0), t = ms() - t;
+        printf("  %d%s,", n, t > 500 ? " late" : ""), look("this", &a), other ? look("the other", &b) : (void)0, puts(""), waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(v[0]), close(v[1]);
+    }
+}
 int main(void) {
     static const struct {
         const char *name;
@@ -119,6 +175,6 @@ int main(void) {
             alarm(0), t = ms() - t, printf("  %s: %d%s,", what[how], n, t > 500 ? " late" : ""), look("this", &a), look("the other", &b), puts("");
             (void)ev, waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(e), close(ep), munmap(a.q, 8192), munmap(b.q, 8192), munmap(a.s, 4096), munmap(b.s, 4096);
         }
-    idle();
+    idle(), tells();
     puts("TEST PASS uringtwo");
 }
