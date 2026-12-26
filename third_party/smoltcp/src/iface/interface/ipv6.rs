@@ -255,7 +255,10 @@ impl InterfaceInner {
         }
 
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(sockets, &ipv6_repr.into(), ip_payload);
+        let handled_by_raw_socket = {
+            let header = &ipv6_packet.as_ref()[..ipv6_repr.buffer_len()];
+            self.raw_socket_filter(sockets, &ipv6_repr.into(), header, ip_payload)
+        };
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 

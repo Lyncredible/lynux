@@ -1,4 +1,5 @@
 //! BSD socket objects: AF_INET/AF_INET6 TCP/UDP over smoltcp.
+use super::cmsg::SendCtl;
 use super::reuse::Member;
 use super::rules::{Flow, bits};
 use super::{NET_WQ, NetNs, Stack};
@@ -28,7 +29,7 @@ pub const MSG_WAITALL: u32 = 0x100;
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const POLLRDHUP: u16 = 0x2000;
 
-const SOL_SOCKET: i32 = 1;
+pub const SOL_SOCKET: i32 = 1;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
 const SO_SNDBUF: i32 = 7;
@@ -36,7 +37,7 @@ const SO_RCVBUF: i32 = 8;
 const SO_DOMAIN: i32 = 39;
 const SO_ACCEPTCONN: i32 = 30;
 const IPPROTO_TCP: i32 = 6;
-const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: i32 = 26;
 const TCP_NODELAY: i32 = 1;
 
@@ -496,22 +497,22 @@ const TCP_QUICKACK: i32 = 12;
 const TCP_INFO: i32 = 11;
 const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
-const IP_TTL: i32 = 2;
+pub const IP_TTL: i32 = 2;
 const IPV6_UNICAST_HOPS: i32 = 16;
-const IPV6_FLOWINFO: i32 = 11;
-const IPV6_DONTFRAG: i32 = 62;
+pub const IPV6_FLOWINFO: i32 = 11;
+pub const IPV6_DONTFRAG: i32 = 62;
 const IPV6_MTU: i32 = 24;
 const IPV6_MTU_DISCOVER: i32 = 23;
-const IPV6_RECVPKTINFO: i32 = 49;
-const IPV6_RECVHOPLIMIT: i32 = 51;
-const IPV6_RECVTCLASS: i32 = 66;
-const IPV6_TCLASS: i32 = 67;
-const IP_TOS: i32 = 1;
-const IP_PKTINFO: i32 = 8;
-const IPV6_PKTINFO: i32 = 50;
-const IPV6_HOPLIMIT: i32 = 52;
-const IPV6_RECVORIGDSTADDR: i32 = 74;
-const IP_RECVORIGDSTADDR: i32 = 20;
+pub const IPV6_RECVPKTINFO: i32 = 49;
+pub const IPV6_RECVHOPLIMIT: i32 = 51;
+pub const IPV6_RECVTCLASS: i32 = 66;
+pub const IPV6_TCLASS: i32 = 67;
+pub const IP_TOS: i32 = 1;
+pub const IP_PKTINFO: i32 = 8;
+pub const IPV6_PKTINFO: i32 = 50;
+pub const IPV6_HOPLIMIT: i32 = 52;
+pub const IPV6_RECVORIGDSTADDR: i32 = 74;
+pub const IP_RECVORIGDSTADDR: i32 = 20;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 const IP_MULTICAST_IF: i32 = 32;
@@ -634,24 +635,6 @@ enum OifRoute {
     ViaLo,
     /// Dropped (sent where it can't arrive).
     Lost,
-}
-
-/// What one datagram goes out with (`InetSocket::send_ctl`).
-struct SendCtl {
-    tos: u8,
-    /// The TTL / hop limit, 0 included (IPv6).
-    ttl: u8,
-    /// `ttl` came from an IP_TTL or IPV6_HOPLIMIT control message (multicast
-    /// takes it over IP_MULTICAST_TTL and IPV6_MULTICAST_HOPS).
-    mc_ttl: bool,
-    /// The source address IP_PKTINFO / IPV6_PKTINFO chose.
-    src: Option<IpAddress>,
-    /// The interface they chose (0: none).
-    oif: u32,
-    /// IPV6_DONTFRAG, if given.
-    dontfrag: Option<bool>,
-    /// The mark and priority.
-    sent: super::rxmeta::Sent,
 }
 
 /// Options kept per socket: SOL_SOCKET flags and values, TCP's (stream
@@ -1632,6 +1615,11 @@ impl InetSocket {
             return Err(EMSGSIZE);
         }
         let mut ctl = self.send_ctl(v6, extra)?;
+        // IPv6's has to agree with the address's, or the socket's.
+        let dev = if scope != 0 { scope } else { self.dev() };
+        if v6 && dev != 0 && ctl.oif != 0 && ctl.oif != dev {
+            return Err(EINVAL);
+        }
         let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
         // With the UDP header.
         let fits = |mtu: u32| self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag);
@@ -1902,54 +1890,6 @@ impl InetSocket {
         Ok(r)
     }
 
-    /// A SOL_SOCKET control message on a send, as Linux's
-    /// __sock_cmsg_send. Lynux has no SO_TXTIME or SO_TIMESTAMPING state,
-    /// so SCM_TXTIME and SCM_TS_OPT_ID always find them unset.
-    fn sock_cmsg(&self, ty: i32, d: &[u8], sent: &mut super::rxmeta::Sent) -> KResult<()> {
-        use crate::task::cred::{CAP_NET_ADMIN, CAP_NET_RAW, ns_capable};
-        let net =
-            || ns_capable(&self.ns.owner, CAP_NET_RAW) || ns_capable(&self.ns.owner, CAP_NET_ADMIN);
-        let u32_of = || -> KResult<u32> {
-            if d.len() != 4 {
-                return Err(EINVAL);
-            }
-            Ok(u32::from_ne_bytes(d[..4].try_into().unwrap()))
-        };
-        match ty {
-            // SO_MARK.
-            36 => {
-                if !net() {
-                    return Err(EPERM);
-                }
-                sent.mark = u32_of()?;
-            }
-            // SO_TIMESTAMPING_OLD / _NEW: only the TX record flags.
-            37 | 65 => {
-                const TX_RECORD: u32 = 1 | 2 | 1 << 8 | 1 << 9 | 1 << 18;
-                if u32_of()? & !TX_RECORD != 0 {
-                    return Err(EINVAL);
-                }
-            }
-            // SCM_TXTIME (needs SO_TXTIME), SCM_TS_OPT_ID (needs
-            // SOF_TIMESTAMPING_OPT_ID; never on TCP).
-            61 | 81 => return Err(EINVAL),
-            // SO_PRIORITY: 0..6 without CAP_NET_RAW / CAP_NET_ADMIN.
-            12 => {
-                let v = u32_of()?;
-                if v > 6 && !net() {
-                    return Err(EPERM);
-                }
-                sent.prio = v;
-            }
-            // SCM_DEVMEM_DMABUF.
-            79 => {
-                u32_of()?;
-            }
-            _ => return Err(EINVAL),
-        }
-        Ok(())
-    }
-
     /// What a datagram goes out with: the socket's IP_TOS and IP_TTL (or
     /// IPV6_TCLASS and IPV6_UNICAST_HOPS for an IPv6 destination), unless
     /// a control message gives them, and a source address from
@@ -1977,109 +1917,7 @@ impl InetSocket {
                 sent: self.timeouts.opts.sent(),
             }
         };
-        let link = |idx: u32| idx == 0 || self.ns.links.lock().iter().any(|l| l.index == idx);
-        for (level, ty, d) in extra {
-            let int = || match d.len() {
-                4 => Ok(i32::from_ne_bytes(d[..4].try_into().unwrap())),
-                _ => Err(EINVAL),
-            };
-            match (v6, *level, *ty) {
-                (false, 0, IP_TOS) => {
-                    let v = if d.len() == 1 { d[0] as i32 } else { int()? };
-                    if !(0..=255).contains(&v) {
-                        return Err(EINVAL);
-                    }
-                    ctl.tos = v as u8;
-                    ctl.sent.prio = super::sockopt::tos_to_prio(v as u8);
-                }
-                (false, 0, IP_TTL) => {
-                    let v = int()?;
-                    if !(1..=255).contains(&v) {
-                        return Err(EINVAL);
-                    }
-                    ctl.ttl = v as u8;
-                    ctl.mc_ttl = true;
-                }
-                // struct in_pktinfo: ifindex, spec_dst (the source), addr.
-                (false, 0, IP_PKTINFO) => {
-                    if d.len() != 12 {
-                        return Err(EINVAL);
-                    }
-                    let idx = u32::from_ne_bytes(d[..4].try_into().unwrap());
-                    if !link(idx) {
-                        return Err(ENODEV);
-                    }
-                    ctl.oif = idx;
-                    let a = Ipv4Addr::from(<[u8; 4]>::try_from(&d[4..8]).unwrap());
-                    if !a.is_unspecified() {
-                        if !self.ns.is_local(IpAddress::Ipv4(a)) {
-                            return Err(ENETUNREACH);
-                        }
-                        // A loopback source only goes out a loopback interface.
-                        if a.is_loopback() && idx != 0 && !self.ns.is_loopback_link(idx) {
-                            return Err(EINVAL);
-                        }
-                        ctl.src = Some(IpAddress::Ipv4(a));
-                    }
-                }
-                // -1 goes out as 0xff, as Linux 7.0 sends it.
-                (true, IPPROTO_IPV6, IPV6_TCLASS) => {
-                    let v = int()?;
-                    if !(-1..=255).contains(&v) {
-                        return Err(EINVAL);
-                    }
-                    ctl.tos = v as u8;
-                }
-                // -1: the socket's.
-                (true, IPPROTO_IPV6, IPV6_HOPLIMIT) => match int()? {
-                    -1 => {}
-                    v @ 0..=255 => (ctl.ttl, ctl.mc_ttl) = (v as u8, true),
-                    _ => return Err(EINVAL),
-                },
-                // struct in6_pktinfo: the source, ifindex.
-                (true, IPPROTO_IPV6, IPV6_PKTINFO) => {
-                    if d.len() != 20 {
-                        return Err(EINVAL);
-                    }
-                    let idx = u32::from_ne_bytes(d[16..20].try_into().unwrap());
-                    if !link(idx) {
-                        return Err(ENODEV);
-                    }
-                    ctl.oif = idx;
-                    let a = Ipv6Addr::from(<[u8; 16]>::try_from(&d[..16]).unwrap());
-                    if !a.is_unspecified() {
-                        // Loopback and link-local sources must be on the
-                        // interface given (ipv6_chk_addr's strict check).
-                        let strict = a.is_loopback() || a.is_unicast_link_local();
-                        let ok = if strict && idx != 0 {
-                            self.ns.owner(IpAddress::Ipv6(a)) == Some(idx)
-                        } else {
-                            self.ns.is_local(IpAddress::Ipv6(a))
-                        };
-                        if !ok {
-                            return Err(EINVAL);
-                        }
-                        ctl.src = Some(IpAddress::Ipv6(a));
-                    }
-                }
-                (true, IPPROTO_IPV6, IPV6_DONTFRAG) => {
-                    ctl.dontfrag = match int()? {
-                        v @ 0..=1 => Some(v == 1),
-                        _ => return Err(EINVAL),
-                    };
-                }
-                // The flow information (taken, not sent: smoltcp's flow
-                // label is 0).
-                (true, IPPROTO_IPV6, IPV6_FLOWINFO) => {
-                    if d.len() < 4 {
-                        return Err(EINVAL);
-                    }
-                }
-                (_, SOL_SOCKET, ty) => self.sock_cmsg(ty, d, &mut ctl.sent)?,
-                (false, 0, _) | (true, IPPROTO_IPV6, _) => return Err(EINVAL),
-                _ => {}
-            }
-        }
+        ctl.read(&self.ns, v6, extra)?;
         Ok(ctl)
     }
 
@@ -3396,7 +3234,8 @@ impl SocketOps for InetSocket {
             // tcp_sendmsg's sock_cmsg_send: SOL_SOCKET only, any error
             // EINVAL; the other levels are ignored.
             for (level, ty, d) in &anc.extra {
-                if *level == SOL_SOCKET && self.sock_cmsg(*ty, d, &mut Default::default()).is_err()
+                if *level == SOL_SOCKET
+                    && super::cmsg::sock_cmsg(&self.ns, *ty, d, &mut Default::default()).is_err()
                 {
                     return Err(EINVAL);
                 }

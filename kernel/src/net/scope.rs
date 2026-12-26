@@ -97,6 +97,13 @@ impl NetNs {
         })
     }
 
+    /// The interface of a packet that came by lo, or not.
+    pub fn iif(&self, by_lo: bool) -> u32 {
+        let links = self.links.lock();
+        let l = links.iter().find(|l| l.up && l.flags & IFF_LOOPBACK == 0);
+        l.filter(|_| !by_lo).map_or(1, |l| l.index)
+    }
+
     /// The value of IPV6_MULTICAST_IF: an interface, or 0.
     pub fn group_if(&self, val: &[u8]) -> KResult<u32> {
         let v = val.get(..4).ok_or(EINVAL)?;

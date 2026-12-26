@@ -77,6 +77,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/ipv6.rs`, `src/socket/raw.rs`: packets to any IPv6
   group are taken (the driver leaves out those this host isn't in), by raw
   sockets bound to other addresses too; TCP ones and errors about them aren't.
+- `src/socket/raw.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: raw sockets
+  get the IP header as it came, and are told whether by lo (`recv_by`).
 
 Check against the release:
 
