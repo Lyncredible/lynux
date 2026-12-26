@@ -491,6 +491,9 @@ const TCP_KEEPINTVL: i32 = 5;
 const TCP_KEEPCNT: i32 = 6;
 const TCP_SYNCNT: i32 = 7;
 const TCP_LINGER2: i32 = 8;
+const TCP_RTO_MAX_MS: i32 = 44;
+const TCP_RTO_MIN_US: i32 = 45;
+const TCP_DELACK_MAX_US: i32 = 46;
 const TCP_DEFER_ACCEPT: i32 = 9;
 const TCP_WINDOW_CLAMP: i32 = 10;
 const TCP_QUICKACK: i32 = 12;
@@ -539,8 +542,7 @@ pub struct Tune {
     tos6: u8,
     /// TCP_USER_TIMEOUT in ms (None: unset or 0).
     user_timeout: Option<u64>,
-    /// TCP_SYNCNT
-    syn_retries: u8,
+    limits: tcp::Limits,
     /// net.ipv4.tcp_timestamps
     pub stamps: bool,
     /// net.ipv4.tcp_early_retrans
@@ -566,12 +568,15 @@ impl Tune {
     fn for_tcp(ns: &super::NetNs, st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
         let v6 = addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_)));
-        let mut tune = Self::of(st, v6).with(opts).stamped(ns);
+        let mut tune = Self::of(ns, st, v6).with(opts).stamped(ns);
         tune.flow.no_source = st.picked;
         tune
     }
 
     fn stamped(mut self, ns: &super::NetNs) -> Tune {
+        let get = |name, def| ns.sysctl_ints(name, [def])[0];
+        self.limits.syn_linear = get("ipv4/tcp_syn_linear_timeouts", 4) as u8;
+        self.limits.retries = get("ipv4/tcp_retries2", 15).clamp(0, 255) as u8;
         self.stamps = ns.sysctl_ints("ipv4/tcp_timestamps", [1]) != [0];
         self.tail = matches!(ns.sysctl_ints("ipv4/tcp_early_retrans", [3]), [3 | 4]);
         self
@@ -589,12 +594,13 @@ impl Tune {
         self
     }
 
-    fn of(st: &St, v6: bool) -> Tune {
+    fn of(ns: &super::NetNs, st: &St, v6: bool) -> Tune {
         let get = |l, n| st.opts.get(&(l, n)).copied();
         let user_timeout = get(IPPROTO_TCP, TCP_USER_TIMEOUT)
             .filter(|&v| v > 0)
             .map(|v| v as u64);
-        let tcp = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
+        let tcp = |n| get(IPPROTO_TCP, n).unwrap_or_else(|| opt_default(ns, IPPROTO_TCP, n)) as u64;
+        let secs = |n| Duration::from_secs((tcp(n) as i64).max(0) as u64);
         use smoltcp::time::Duration;
         Tune {
             nodelay: st.nodelay,
@@ -608,15 +614,21 @@ impl Tune {
             tos4: get(0, IP_TOS).unwrap_or(0) as u8,
             tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
             user_timeout,
-            syn_retries: tcp(TCP_SYNCNT) as u8,
+            limits: tcp::Limits {
+                rto_min: tcp(TCP_RTO_MIN_US).div_ceil(1000).max(1) as u32,
+                rto_max: tcp(TCP_RTO_MAX_MS) as u32,
+                syn_retries: tcp(TCP_SYNCNT) as u8,
+                ..Default::default()
+            },
             stamps: false,
             tail: false,
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
                 .filter(|&v| v != 0)
                 .map(|_| tcp::Keep {
-                    idle: Duration::from_secs(tcp(TCP_KEEPIDLE)),
-                    interval: Duration::from_secs(tcp(TCP_KEEPINTVL)),
-                    count: tcp(TCP_KEEPCNT) as u8,
+                    // The settings can be negative: at once.
+                    idle: secs(TCP_KEEPIDLE),
+                    interval: secs(TCP_KEEPINTVL),
+                    count: tcp(TCP_KEEPCNT).min(255) as u8,
                     user_timeout: user_timeout.map(Duration::from_millis),
                 }),
             flow: Default::default(),
@@ -633,7 +645,7 @@ impl Tune {
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         t.set_flow(self.flow);
-        t.syn_retries = self.syn_retries;
+        t.limits = self.limits;
         self.stamp(t);
         t.tail_probe = self.tail;
         t.set_keep(super::now(), self.keepalive);
@@ -658,7 +670,9 @@ enum OifRoute {
 fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
     match level {
         SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
-        IPPROTO_TCP => stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37),
+        IPPROTO_TCP => {
+            stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37 | 44..=46)
+        }
         0 => matches!(name, 1 | 2 | 8 | 10 | 11 | 12 | 13 | 15 | 19 | 20 | 24),
         IPPROTO_IPV6 => matches!(
             name,
@@ -676,16 +690,30 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
     }
 }
 
+/// The entry of /proc/sys/net an option never set follows, and its default.
+fn tcp_setting(name: i32) -> Option<(&'static str, i32)> {
+    Some(match name {
+        TCP_KEEPIDLE => ("ipv4/tcp_keepalive_time", 7200),
+        TCP_KEEPINTVL => ("ipv4/tcp_keepalive_intvl", 75),
+        TCP_KEEPCNT => ("ipv4/tcp_keepalive_probes", 9),
+        TCP_SYNCNT => ("ipv4/tcp_syn_retries", 6),
+        TCP_LINGER2 => ("ipv4/tcp_fin_timeout", 60),
+        TCP_RTO_MAX_MS => ("ipv4/tcp_rto_max_ms", 120_000),
+        TCP_RTO_MIN_US => ("ipv4/tcp_rto_min_us", 200_000),
+        _ => return None,
+    })
+}
+
 /// Linux's value for an option never set.
-fn opt_default(level: i32, name: i32) -> i32 {
+fn opt_default(ns: &super::NetNs, level: i32, name: i32) -> i32 {
+    if level == IPPROTO_TCP
+        && let Some((path, def)) = tcp_setting(name)
+    {
+        return ns.sysctl_ints(path, [def as i64])[0] as i32;
+    }
     match (level, name) {
         (SOL_SOCKET, SO_RCVLOWAT | SO_SNDLOWAT) => 1,
-        (IPPROTO_TCP, TCP_KEEPIDLE) => 7200,
-        (IPPROTO_TCP, TCP_KEEPINTVL) => 75,
-        (IPPROTO_TCP, TCP_KEEPCNT) => 9,
-        (IPPROTO_TCP, TCP_SYNCNT) => 6,
-        // tcp_fin_timeout.
-        (IPPROTO_TCP, TCP_LINGER2) => 60,
+        (IPPROTO_TCP, TCP_DELACK_MAX_US) => 200_000,
         (IPPROTO_TCP, TCP_QUICKACK) => 1,
         (0, IP_TTL) => 64,
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => 64,
@@ -765,6 +793,14 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_TCP, TCP_KEEPCNT | TCP_SYNCNT) if !(1..=127).contains(&v) => return Err(EINVAL),
         (IPPROTO_TCP, TCP_MAXSEG) if v != 0 && !(88..=32767).contains(&v) => return Err(EINVAL),
         (IPPROTO_TCP, TCP_USER_TIMEOUT) if v < 0 => return Err(EINVAL),
+        (IPPROTO_TCP, TCP_RTO_MAX_MS) if !(1000..=120_000).contains(&v) => return Err(EINVAL),
+        // Whole ms (jiffies), at least two.
+        (IPPROTO_TCP, TCP_RTO_MIN_US | TCP_DELACK_MAX_US) => {
+            if !(1001..=200_000).contains(&v) {
+                return Err(EINVAL);
+            }
+            (v as u32).div_ceil(1000) as i32 * 1000
+        }
         (IPPROTO_TCP, TCP_DEFER_ACCEPT) => retrans_to_secs(secs_to_retrans(v)),
         // TCP_FIN_TIMEOUT_MAX is 120 s; 0 means the default.
         (IPPROTO_TCP, TCP_LINGER2) => {
@@ -1166,7 +1202,16 @@ impl InetSocket {
             rx_stamp: Default::default(),
             stream,
             v6,
-            st: SpinLock::new(St::default()),
+            st: SpinLock::new(St {
+                opts: match stream {
+                    // Taken as they are now (tcp_init_sock).
+                    true => [TCP_RTO_MAX_MS, TCP_RTO_MIN_US]
+                        .map(|n| ((IPPROTO_TCP, n), opt_default(&ns, IPPROTO_TCP, n)))
+                        .into(),
+                    false => Default::default(),
+                },
+                ..Default::default()
+            }),
             ino,
             ns: ns.clone(),
             member: Member::new(ino, uid, v6, device.clone()),
@@ -1579,7 +1624,7 @@ impl InetSocket {
                     };
                     (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
                     let r = u.send_slice(buf, meta);
-                    Tune::of(&st, false).udp(u);
+                    Tune::of(&self.ns, &st, false).udp(u);
                     match r {
                         Ok(()) => {}
                         Err(udp::SendError::BufferFull) if nonblock => return Some(Err(EAGAIN)),
@@ -1799,7 +1844,7 @@ impl InetSocket {
                 if !wire {
                     return copy(s);
                 }
-                let tune = Tune::of(&st, v6);
+                let tune = Tune::of(&self.ns, &st, v6);
                 if let IpAddress::Ipv6(dst) = dest.addr
                     && buf.len() + 48 > super::STACK_MTU
                 {
@@ -1924,7 +1969,12 @@ impl InetSocket {
     fn send_ctl(&self, v6: bool, extra: &[(i32, i32, Vec<u8>)]) -> KResult<SendCtl> {
         let mut ctl = {
             let st = self.st.lock();
-            let get = |l, n| st.opts.get(&(l, n)).copied().unwrap_or(opt_default(l, n));
+            let get = |l, n| {
+                st.opts
+                    .get(&(l, n))
+                    .copied()
+                    .unwrap_or_else(|| opt_default(&self.ns, l, n))
+            };
             SendCtl {
                 dontfrag: None,
                 tos: if v6 {
@@ -2830,7 +2880,7 @@ impl SocketOps for InetSocket {
             self.lo.take(&self.ns, remote.addr)?;
             self.take_port(&mut st)?;
             let (mut tune, local) = (
-                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_)))
+                Tune::of(&self.ns, &st, matches!(remote.addr, IpAddress::Ipv6(_)))
                     .with(&self.timeouts.opts)
                     .stamped(&self.ns),
                 IpListenEndpoint {
@@ -3250,7 +3300,12 @@ impl SocketOps for InetSocket {
                         | (SOL_SOCKET, SO_KEEPALIVE)
                         | (
                             IPPROTO_TCP,
-                            TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_USER_TIMEOUT
+                            TCP_KEEPIDLE
+                                | TCP_KEEPINTVL
+                                | TCP_KEEPCNT
+                                | TCP_USER_TIMEOUT
+                                | TCP_RTO_MAX_MS
+                                | TCP_RTO_MIN_US
                         )
                 ) {
                     self.retune(&st);
@@ -3385,7 +3440,7 @@ impl SocketOps for InetSocket {
                 st.opts
                     .get(&(level, name))
                     .copied()
-                    .unwrap_or_else(|| opt_default(level, name)),
+                    .unwrap_or_else(|| opt_default(&self.ns, level, name)),
             ),
             _ => int_opt(0),
         })

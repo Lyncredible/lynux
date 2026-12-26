@@ -1088,19 +1088,19 @@ impl Stack {
             ) || (t.state() == State::Established || t.state() == State::CloseWait)
                 && t.send_queue() > 0;
             let user = self.user_to.get(&h).copied().filter(|_| waits);
+            // The first wait, and what is left of the last.
+            let longest = Duration::from_millis(2 * t.limits.rto_max as u64);
             let want = match t.state() {
                 _ if user.is_some() => user.map(Duration::from_millis),
-                // tcp_write_timeout: at the first timer after 2^(n+1) - 1
-                // seconds. They end each second until 5 s, then after twice
-                // as long each time, 120 s at most.
-                State::SynSent => Some(Duration::from_secs(match t.syn_retries as u64 {
-                    n @ 0..=2 => (2 << n) - 1,
-                    n @ 3..=6 => (2 << n) + 3,
-                    n => 131 + 120 * (n - 6),
-                })),
+                // The stack counts the retries and probes; this is for what
+                // it doesn't.
+                State::SynSent => Some(t.limits.end(true) + longest),
                 State::SynReceived => Some(Duration::from_secs(127)),
-                State::FinWait1 | State::Closing | State::LastAck => Some(Duration::from_secs(925)),
-                _ if t.send_queue() > 0 => Some(Duration::from_secs(925)),
+                State::FinWait1 | State::Closing | State::LastAck if !t.is_probing() => {
+                    Some(t.limits.end(false) + longest)
+                }
+                _ if t.is_probing() => None,
+                _ if t.send_queue() > 0 => Some(t.limits.end(false) + longest),
                 _ => None,
             };
             if t.timeout() != want {
