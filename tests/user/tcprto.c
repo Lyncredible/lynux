@@ -154,5 +154,21 @@ int main(void) {
     }
     while (wait(0) > 0)
         ;
+    // Now that nothing else wakes anyone.
+    for (int k = 0; k < 2; k++) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t n = sizeof a;
+        int one = 1, l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM | (k ? SOCK_NONBLOCK : 0), 0);
+        bind(l, (void *)&a, sizeof a), listen(l, 1), getsockname(l, (void *)&a, &n), deaf(l, 1);
+        setsockopt(c, IPPROTO_TCP, TCP_SYNCNT, &one, sizeof one);
+        double t = now();
+        errno = 0;
+        int r = connect(c, (void *)&a, sizeof a);
+        struct pollfd q = {c, POLLOUT, 0};
+        if (k)
+            r = poll(&q, 1, 8000);
+        printf("%s: %d errno %d after %.0f s\n", k ? "poll" : "blocking connect", r, errno, (now() - t) / 1000);
+        close(c), close(l);
+    }
     puts("TEST PASS tcprto");
 }

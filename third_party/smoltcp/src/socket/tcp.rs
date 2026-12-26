@@ -199,7 +199,7 @@ impl RttEstimator {
             return self.retransmission_timeout();
         }
         let rto = self.srtt + (self.rttvar * RTTE_K).max(RTTE_MIN_VAR);
-        Duration::from_millis(rto.min(RTTE_MAX_RTO) as _)
+        Duration::from_millis(rto.clamp(RTTE_MIN_VAR, RTTE_MAX_RTO) as _)
     }
 
     #[cfg(feature = "socket-tcp-cubic")]
@@ -222,7 +222,7 @@ impl RttEstimator {
 
         // RFC 6298 (2.2), (2.3)
         let margin = RTTE_MIN_VAR.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).min(RTTE_MAX_RTO);
+        self.rto = (self.srtt + margin).clamp(RTTE_MIN_VAR, RTTE_MAX_RTO);
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -347,7 +347,8 @@ impl Stats {
         if self.srtt == 0 {
             (self.srtt, self.rttvar, self.min_rtt) = (rtt, rtt / 2, rtt);
         } else {
-            self.rttvar = (self.rttvar * 3 + self.srtt.abs_diff(rtt)) / 4;
+            let var = self.rttvar as u64 * 3 + self.srtt.abs_diff(rtt) as u64;
+            self.rttvar = (var / 4) as u32;
             self.srtt = ((self.srtt as u64 * 7 + rtt as u64) / 8).max(1) as u32;
             self.min_rtt = self.min_rtt.min(rtt);
         }
@@ -816,7 +817,11 @@ impl<'a> Socket<'a> {
     fn stamped_rtt(&self, ts: Option<TcpTimestampRepr>) -> Option<Duration> {
         let sent = ts.map(|t| t.tsecr).filter(|&t| t != 0)?;
         let ms = self.tsval_generator?().wrapping_sub(sent) as i32;
-        (ms >= 0).then(|| Duration::from_millis(ms.max(1) as u64))
+        // The peer may echo anything: Linux takes none of 2147483 ms or more
+        // (tcp_rtt_tsopt_us), and `sample` has room for the rest.
+        (0..i32::MAX / 1000)
+            .contains(&ms)
+            .then(|| Duration::from_millis(ms.max(1) as u64))
     }
 
     /// Return whether TCP Timestamp is enabled.

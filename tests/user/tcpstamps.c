@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/tcp.h>
@@ -87,17 +88,19 @@ static int listener(void) {
     return l;
 }
 // A segment as from the client, `off` after what it sent, `age` before its
-// last stamp (or without one: -1).
+// last stamp (or without one: -1); `less`: what it doesn't acknowledge, and
+// how long before the server's last stamp it echoes.
+static struct { int ack; unsigned echo; } less;
 static void forge(int off, long age, int flags, const char *data) {
     u8 b[100] = {0x45}, ps[100] = {0};
     int len = strlen(data), hl = age == -1 ? 20 : 32, all = 20 + hl + len;
     b[3] = all, b[8] = 64, b[9] = 6;
     memcpy(b + 12, &cl.sin_addr, 4), memcpy(b + 16, &cl.sin_addr, 4);
     b[20] = ntohs(cl.sin_port) >> 8, b[21] = ntohs(cl.sin_port), b[22] = port >> 8, b[23] = port;
-    put32(b + 24, last[0].seq + off), put32(b + 28, last[1].seq);
+    put32(b + 24, last[0].seq + off), put32(b + 28, last[1].seq - less.ack);
     b[32] = hl / 4 << 4, b[33] = flags, b[34] = 1;
     if (age != -1)
-        b[40] = b[41] = 1, b[42] = 8, b[43] = 10, put32(b + 44, last[0].val - age), put32(b + 48, last[1].val);
+        b[40] = b[41] = 1, b[42] = 8, b[43] = 10, put32(b + 44, last[0].val - age), put32(b + 48, last[1].val - less.echo);
     memcpy(b + 20 + hl, data, len);
     memcpy(ps, b + 12, 8), ps[9] = 6, ps[11] = hl + len, memcpy(ps + 12, b + 20, hl + len);
     unsigned sum = 0;
@@ -162,5 +165,19 @@ int main(void) {
     send(c, "late", 4, 0), got("then the client's own", s);
     pair(l, &c, &s), send(c, "a", 1, 0), wire(0), recv(s, b, 1, 0);
     forge(0, 1000, 0x14, ""), got("old RST", s);
+    puts("round trips of weeks");
+    unsigned long_ago[] = {2147483, 100000000, 2142294604, 2022948863, 2107843307, 2147483647};
+    pair(l, &c, &s), send(c, "a", 1, 0), wire(0), recv(s, b, 1, 0);
+    struct sock_filter none = BPF_STMT(BPF_RET | BPF_K, 0);
+    struct sock_fprog f = {1, &none};
+    setsockopt(c, SOL_SOCKET, SO_ATTACH_FILTER, &f, sizeof f);
+    send(s, "0123456789", 10, 0), usleep(300000), wire(0);
+    for (int i = 0; i < 6; i++) {
+        struct tcp_info t = {0};
+        socklen_t n = sizeof t;
+        less.ack = 9 - i, less.echo = long_ago[i], forge(0, 0, 0x10, ""), usleep(20000);
+        getsockopt(s, IPPROTO_TCP, TCP_INFO, &t, &n);
+        printf("  %u ms: acknowledged %llu, rtt under 1 s: %d, rto from 200 ms to 2 s: %d\n", long_ago[i], (unsigned long long)t.tcpi_bytes_acked, t.tcpi_rtt < 1000000, t.tcpi_rto >= 200000 && t.tcpi_rto < 2000000);
+    }
     puts("TEST PASS tcpstamps");
 }

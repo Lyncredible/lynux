@@ -30,6 +30,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/mod.rs`: its own addresses need no neighbour lookup;
   `update_ip_addrs` keeps the neighbours;
   `Interface::has_neighbor`.
+- `src/iface/interface/mod.rs`: `poll` tells of a TCP state that changed
+  without a packet sent.
 - `src/iface/interface/ipv6.rs`: duplicate address detection probes are
   answered, solicited-node groups compared in full, and an advertisement is
   about its target.

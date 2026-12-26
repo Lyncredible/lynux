@@ -3489,6 +3489,8 @@ def register(test):
         '  7 s',
         '  timeouts 5, backoff 0, sent again 5, total 5, rto 1600',
         '  ended 1, error 110',
+        'blocking connect: -1 errno 110 after 3 s',
+        'poll: 1 errno 115 after 3 s',
         'TEST PASS tcprto',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # TCP timestamps: what is echoed, the sysctl, old duplicates. Output as Linux 7.0's.
@@ -3542,6 +3544,13 @@ def register(test):
         '  5 s ahead: 3 new',
         "  then the client's own: -1 errno 11",
         '  old RST: -1 errno 104',
+        'round trips of weeks',
+        '  2147483 ms: acknowledged 1, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
+        '  100000000 ms: acknowledged 2, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
+        '  2142294604 ms: acknowledged 3, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
+        '  2022948863 ms: acknowledged 4, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
+        '  2107843307 ms: acknowledged 5, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
+        '  2147483647 ms: acknowledged 6, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
         'TEST PASS tcpstamps',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0's.
