@@ -11420,6 +11420,8 @@ def register(test):
         '    on eth0 to 01:00:5e:00:00:63, protocol 1, ttl 1',
         '  to 224.0.0.97: ok',
         '    on eth0 to 01:00:5e:00:00:61, protocol 200, ttl 0',
+        '  UDP: ok',
+        '    on eth0 to 01:00:5e:00:00:61, protocol 17, ttl 0',
         'answers',
         '  14 bytes on lo: ok',
         '  19 bytes on lo: ok',

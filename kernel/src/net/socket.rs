@@ -1540,7 +1540,8 @@ impl InetSocket {
                 let (_, wire) = super::mcast::ways(s, group.into(), (dev, looped), ttl);
                 if wire {
                     let u = s.sockets.get_mut::<udp::Socket>(h);
-                    u.set_hop_limit(Some(ttl));
+                    // smoltcp has no 0: the driver sets the real one.
+                    u.set_hop_limit(Some(ttl.max(1)));
                     let mut meta = udp::UdpMetadata {
                         endpoint: IpEndpoint::new(IpAddress::Ipv4(group), port),
                         local_address: Some(IpAddress::Ipv4(src)),

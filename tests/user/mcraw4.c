@@ -172,6 +172,10 @@ int main(void) {
     // Not joined, TTL 0: still goes out.
     r = make(SOCK_RAW, 200), group(r, IP_MULTICAST_IF, "0.0.0.0", eth), opt(r, IP_MULTICAST_TTL, 0);
     say(r, "224.0.0.97", "hello", 5), wire(), close(r);
+    r = make(SOCK_DGRAM, 0), group(r, IP_MULTICAST_IF, "0.0.0.0", eth), opt(r, IP_MULTICAST_TTL, 0);
+    in.sin_addr.s_addr = inet_addr("224.0.0.97"), in.sin_port = htons(900);
+    printf("  UDP: %s\n", err(sendto(r, "hello", 5, 0, (void *)&in, sizeof in)));
+    usleep(50000), wire(), close(r);
     puts("answers");
     // Too short for its header: an echo request by what is there.
     struct sockaddr_ll sl = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_IP), .sll_ifindex = lo};
