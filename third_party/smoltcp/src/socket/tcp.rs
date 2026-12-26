@@ -162,6 +162,9 @@ pub struct Limits {
     pub syn_retries: u8,
     /// For data and a FIN.
     pub retries: u8,
+    /// Once the program closed the connection, instead of `retries`
+    /// (tcp_orphan_retries).
+    pub orphan: Option<u8>,
 }
 
 impl Default for Limits {
@@ -172,6 +175,7 @@ impl Default for Limits {
             syn_linear: 4,
             syn_retries: 6,
             retries: 15,
+            orphan: None,
         }
     }
 }
@@ -195,7 +199,7 @@ impl Limits {
     pub fn end(&self, syn: bool) -> Duration {
         match syn {
             true => self.lasts(self.syn_retries, RTTE_INITIAL_RTO),
-            false => self.lasts(self.retries, RTO_MIN),
+            false => self.lasts(self.orphan.unwrap_or(self.retries), RTO_MIN),
         }
     }
 }
@@ -2992,6 +2996,14 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: whether the wait between window probes is as long as it gets.
+    fn probed_long(&self) -> bool {
+        let base = self.rtte.probe_delay(&self.limits).total_millis();
+        let most = self.limits.rto_max as u64;
+        base.checked_shl(self.stats.probe_backoff as u32)
+            .is_none_or(|d| d >= most || self.stats.probe_backoff >= 32)
+    }
+
     /// Lynux: whether the peer's window is closed and asked about.
     pub fn is_probing(&self) -> bool {
         self.timer.is_zero_window_probe()
@@ -3205,8 +3217,12 @@ impl<'a> Socket<'a> {
                     self.timer.should_retransmit(cx.now()) && self.out_of_retries(cx.now())
                 }
                 Timer::ZeroWindowProbe { .. } => {
+                    // A closed one isn't kept by answers alone.
                     self.timer.should_zero_window_probe(cx.now())
-                        && self.stats.probes >= self.limits.retries
+                        && match self.limits.orphan {
+                            Some(most) => self.stats.probes >= most || self.probed_long(),
+                            None => self.stats.probes >= self.limits.retries,
+                        }
                 }
                 _ => false,
             };

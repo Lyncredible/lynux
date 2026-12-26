@@ -48,7 +48,13 @@ static void row(const char *when) {
         if (st != 10)
             sprintf(lp == ntohs(a.sin_port) ? peer : closer, " %s %u (uid %u, inode %d)", lp == ntohs(a.sin_port) ? "peer" : "closer", st, uid, ino != 0);
     }
-    printf("  %s:%s%s%s\n", when, closer, peer, *closer || *peer ? "" : " none");
+    printf("  %s:%s%s%s", when, closer, peer, *closer || *peer ? "" : " none");
+    fclose(f);
+    int use, orphan, tw;
+    f = fopen("/proc/net/sockstat", "r");
+    while (fgets(l, sizeof l, f))
+        if (sscanf(l, "TCP: inuse %d orphan %d tw %d", &use, &orphan, &tw) == 3)
+            printf("; in use %d, orphans %d, waiting %d\n", use, orphan, tw);
     fclose(f);
 }
 static void state(int s, const char *who) {
@@ -67,9 +73,9 @@ static void set(const char *name, const char *v) {
     write(f, v, strlen(v)), close(f);
 }
 static const char *names[] = {
-    "data after the close", "data after both ways are shut", "data in flight at the close", "TCP_LINGER2 1", "TCP_LINGER2 -1", "tcp_fin_timeout 1", "shut down, not closed", "FIN after the close", "to a peer that hears nothing", "data to one shut down for reading", "closed with data to read", "more than the window, then closed",
+    "data after the close", "data after both ways are shut", "data in flight at the close", "TCP_LINGER2 1", "TCP_LINGER2 -1", "tcp_fin_timeout 1", "shut down, not closed", "FIN after the close", "to a peer that hears nothing", "data to one shut down for reading", "closed with data to read", "more than the window, then closed", "closed, and the peer never reads",
 };
-enum { AFTER, SHUT, FLIGHT, LINGER, NEVER, TIMEOUT, HALF, PEERFIN, DEAF, SHUTRD, UNREAD, FULL, CASES };
+enum { AFTER, SHUT, FLIGHT, LINGER, NEVER, TIMEOUT, HALF, PEERFIN, DEAF, SHUTRD, UNREAD, FULL, STUCK, CASES };
 static void run(int k) {
     int l, c, s, v;
     socklen_t n = sizeof a;
@@ -81,6 +87,8 @@ static void run(int k) {
     set("early_retrans", "0");
     if (k == TIMEOUT)
         set("fin_timeout", "1");
+    if (k == STUCK) // the longest wait between probes
+        set("rto_max_ms", "1000");
     if (k == DEAF)
         set("orphan_retries", "2");
     seteuid(1000);
@@ -103,12 +111,18 @@ static void run(int k) {
     }
     if (k == UNREAD)
         send(s, "abc", 3, 0), usleep(50000);
-    if (k == FULL) {
+    if (k == FULL || k == STUCK) {
         fcntl(c, F_SETFL, O_NONBLOCK);
         long all = 0, got = 0;
         for (ssize_t r; (r = send(c, big, sizeof big, 0)) > 0;)
             all += r;
+        for (int full = 0; k == STUCK && full < 5;) // the window too
+            send(c, big, sizeof big, 0) > 0 ? (full = 0) : (usleep(50000), full++);
         close(c);
+        if (k == STUCK) {
+            usleep(500000), row("after 0.5 s"), usleep(4500000), row("after 5 s");
+            return;
+        }
         usleep(100000);
         for (ssize_t r; (r = recv(s, big, sizeof big, 0)) > 0;)
             got += r;
@@ -138,6 +152,8 @@ static void run(int k) {
     if (k == DEAF) {
         usleep(700000), row("after 0.8 s");
         usleep(3000000), row("after 3.8 s");
+        // It hears the reset for its own FIN.
+        setsockopt(s, SOL_SOCKET, SO_DETACH_FILTER, &v, sizeof v);
         return;
     }
     state(s, "peer"), wire(100), row("then");

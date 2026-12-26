@@ -803,15 +803,11 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         }
         (IPPROTO_TCP, TCP_DEFER_ACCEPT) => retrans_to_secs(secs_to_retrans(v)),
         // TCP_FIN_TIMEOUT_MAX is 120 s; 0 means the default.
-        (IPPROTO_TCP, TCP_LINGER2) => {
-            if v < 0 {
-                -1
-            } else if v == 0 {
-                60
-            } else {
-                v.min(120)
-            }
+        (IPPROTO_TCP, TCP_LINGER2) if v == 0 => {
+            st.opts.remove(&(level, name));
+            return Ok(());
         }
+        (IPPROTO_TCP, TCP_LINGER2) => v.clamp(-1, 120),
         // At least half of SOCK_MIN_RCVBUF.
         (IPPROTO_TCP, TCP_WINDOW_CLAMP) if v != 0 => v.max(1152),
         (IPPROTO_TCP, 3 | 12 | 16) => (v != 0) as i32,
@@ -3681,10 +3677,10 @@ impl Drop for InetSocket {
         let who = (self.timeouts.opts.owner().0, self.v6);
         let linger2 = (st.opts.get(&(IPPROTO_TCP, TCP_LINGER2)).copied())
             .unwrap_or_else(|| opt_default(&self.ns, IPPROTO_TCP, TCP_LINGER2));
-        // Negative: no wait at all.
-        let fin_wait = u64::try_from(linger2)
-            .ok()
-            .map(smoltcp::time::Duration::from_secs);
+        // Negative: no wait at all. Not the setting's, though.
+        let own = st.opts.contains_key(&(IPPROTO_TCP, TCP_LINGER2));
+        let fin_wait = (linger2 >= 0 || !own)
+            .then(|| smoltcp::time::Duration::from_secs(linger2.max(0) as u64));
         // 0: 8 (tcp_orphan_retries).
         let orphan_retries = match self.ns.sysctl_ints("ipv4/tcp_orphan_retries", [0])[0] {
             0 => 8,
@@ -3705,7 +3701,7 @@ impl Drop for InetSocket {
                         if reset || t.recv_queue() > 0 {
                             t.abort();
                         } else {
-                            t.limits.retries = orphan_retries;
+                            t.limits.orphan = Some(orphan_retries);
                             t.close_orphan(now, fin_wait);
                         }
                         // Its addresses stay until the FIN exchange ends (or
