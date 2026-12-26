@@ -202,7 +202,7 @@ impl AioCtx {
             let mut st = self.state.lock();
             let mut i = 0;
             while i < st.polls.len() {
-                let ready = st.polls[i].file.node.poll();
+                let ready = st.polls[i].file.poll();
                 let rev = ready & (st.polls[i].mask | POLLERR | POLLHUP | POLLNVAL);
                 if rev != 0 {
                     let p = st.polls.remove(i);
@@ -493,7 +493,7 @@ fn submit_one(ctx: &Arc<AioCtx>, cb_ptr: u64) -> KResult<()> {
             }
             ctx.reserve_slot()?;
             let mask = cb.buf as u16;
-            let rev = f.node.poll() & (mask | POLLERR | POLLHUP | POLLNVAL);
+            let rev = f.poll() & (mask | POLLERR | POLLHUP | POLLNVAL);
             if rev != 0 {
                 ctx.complete_reserved(
                     IoEvent {

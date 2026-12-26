@@ -36,7 +36,9 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] poll and epoll tell what Linux's drivers do (POLLRDNORM, POLLWRNORM,
   POLLWRBAND), and epoll takes the files that have a poll operation there:
   proc's but /proc/PID's, sysfs's, cgroups', not /dev/null (test `pollnorm`,
-  output as Linux 7.0's).
+  output as Linux 7.0's). io_uring tries a write before it waits for
+  POLLOUT (test `pollfirst`); a blocking one to /dev/kmsg, that Linux keeps
+  waiting, is done at once.
 - [ ] No events for changes: of mounts (/proc/PID/mounts, mountinfo), of
   cgroup.events, of the host name's sysctls.
 - [ ] A connected datagram unix socket is writable even if its peer has

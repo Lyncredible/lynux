@@ -106,7 +106,7 @@ impl Node for PidFd {
         // pidfd_poll: POLLHUP once it was waited for.
         match self.proc.upgrade() {
             Some(p) if p.zombie.lock().is_none() => 0,
-            Some(p) if crate::task::find_process(p.pid).is_some() => POLL_READ,
+            Some(_) if self.unreaped().is_some() => POLL_READ,
             _ => POLL_READ | POLLHUP,
         }
     }

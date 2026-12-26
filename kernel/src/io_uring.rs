@@ -785,7 +785,11 @@ impl Ring {
         } else {
             f.writable()
         };
-        if !mode || !f.node.is_stream() || f.node.poll() & (ev | POLLERR | POLLHUP) != 0 {
+        let ready = || match ev {
+            POLLOUT => f.node.takes_write(),
+            _ => f.poll() & (ev | POLLERR | POLLHUP) != 0,
+        };
+        if !mode || !f.node.is_stream() || ready() {
             return Ok(None);
         }
         let dontwait = match sqe.opcode {
@@ -1303,7 +1307,7 @@ impl Ring {
                     return Err(EINVAL);
                 }
                 let ev = sqe.op_flags as u16;
-                let m = f.node.poll() & (ev | POLLERR | POLLHUP);
+                let m = f.poll() & (ev | POLLERR | POLLHUP);
                 if m != 0 && !multi {
                     return done(Ok(m as u64));
                 }
@@ -1548,7 +1552,7 @@ impl Ring {
         let i = self.inner.lock();
         i.pending.iter().any(|p| match &p.wait {
             Wait::Ready(f, ev) | Wait::Poll(f, ev, false, _) => {
-                f.node.poll() & (ev | POLLERR | POLLHUP) != 0
+                f.poll() & (ev | POLLERR | POLLHUP) != 0
             }
             Wait::Poll(_, _, true, _) => false,
             Wait::Timeout(Some(d), _) => *d <= now,
@@ -1575,9 +1579,9 @@ impl Ring {
                 let mut i = self.inner.lock();
                 self.flush_overflow(&mut i);
                 let k = i.pending.iter().position(|p| match &p.wait {
-                    Wait::Ready(f, ev) => f.node.poll() & (ev | POLLERR | POLLHUP) != 0,
+                    Wait::Ready(f, ev) => f.poll() & (ev | POLLERR | POLLHUP) != 0,
                     Wait::Poll(f, ev, multi, g) => {
-                        f.node.poll() & (ev | POLLERR | POLLHUP) != 0
+                        f.poll() & (ev | POLLERR | POLLHUP) != 0
                             && (!multi || (!task_work && *g != generation))
                     }
                     Wait::Timeout(Some(d), _) => *d <= now,
@@ -1595,7 +1599,7 @@ impl Ring {
                     self.run_chain(chain, &mut deferred, true);
                 }
                 Wait::Poll(f, ev, multi, _) => {
-                    let m = f.node.poll() & (ev | POLLERR | POLLHUP);
+                    let m = f.poll() & (ev | POLLERR | POLLHUP);
                     if multi {
                         let mut i = self.inner.lock();
                         self.post(&mut i, next.sqe.user_data, m as i32, CQE_F_MORE);

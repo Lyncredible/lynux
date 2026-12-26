@@ -61,7 +61,7 @@ enum Polls {
 
 /// Whether this is the number of an entry of /proc/PID (pid_ino).
 pub fn is_pid_ino(ino: u64) -> bool {
-    ino >= 0x1000_0000
+    (0x1000_0000..IRQ_INO).contains(&ino)
 }
 
 /// Owner of /proc/PID entries: the process's dump owner (root when not
