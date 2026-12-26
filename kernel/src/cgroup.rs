@@ -61,6 +61,10 @@ pub struct Cgroup {
     /// children.
     cpu_ns: [AtomicU64; 2],
     born: Timespec,
+    /// Whether it or one below has a process, and how often that changed
+    /// (cgroup.events).
+    populated: AtomicBool,
+    events: AtomicU64,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -93,6 +97,8 @@ impl Cgroup {
             cpu_weight: AtomicU64::new(100),
             cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             born: Timespec::now(),
+            populated: AtomicBool::new(false),
+            events: AtomicU64::new(0),
         })
     }
 
@@ -219,6 +225,26 @@ impl Cgroup {
                 if all { g.within(self) } else { g.id == self.id }
             })
             .collect()
+    }
+
+    /// A process came or went: note where that changed `populated`.
+    pub fn update_populated(&self) {
+        static ONE: SpinLock<()> = SpinLock::new(());
+        let mut changed = false;
+        let one = ONE.lock();
+        let mut c = Some(self.arc());
+        while let Some(g) = c.filter(|g| !g.is_root()) {
+            let now = !g.procs(true).is_empty();
+            if g.populated.swap(now, Relaxed) != now {
+                g.events.fetch_add(1, Relaxed);
+                changed = true;
+            }
+            c = g.parent();
+        }
+        drop(one);
+        if changed {
+            crate::task::wait::poll_wake();
+        }
     }
 
     fn tasks(&self) -> u64 {
@@ -494,8 +520,9 @@ fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
             if c.euid != 0 && c.euid != o.uid && c.euid != o.suid {
                 return Err(EACCES);
             }
-            *p.cgroup.lock() = cg.arc();
-            crate::task::wait::poll_wake();
+            let old = core::mem::replace(&mut *p.cgroup.lock(), cg.arc());
+            cg.update_populated();
+            old.update_populated();
             Ok(())
         }
         "cgroup.subtree_control" => {
@@ -645,6 +672,7 @@ impl Node for Dir {
             writable: w,
             text: None,
             seen: false.into(),
+            events: 0.into(),
         }))
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
@@ -727,6 +755,8 @@ struct File {
     text: Option<SpinLock<String>>,
     /// Something of it was read: an empty list was not (kernfs_seq_show).
     seen: core::sync::atomic::AtomicBool,
+    /// The cgroup's `events` when it was read.
+    events: AtomicU64,
 }
 
 impl Node for File {
@@ -741,6 +771,7 @@ impl Node for File {
             writable: self.writable,
             text: Some(SpinLock::new(read(&self.cg, self.name))),
             seen: false.into(),
+            events: 0.into(),
         }))
     }
     fn can_poll(&self) -> bool {
@@ -750,8 +781,8 @@ impl Node for File {
     /// cgroup.events tells of changes.
     fn poll(&self) -> u16 {
         let changed = || {
-            let t = self.text.as_ref().map(|t| t.lock().clone());
-            self.name == "cgroup.events" && t != Some(read(&self.cg, self.name))
+            self.name == "cgroup.events"
+                && self.events.load(Relaxed) != self.cg.events.load(Relaxed)
         };
         match !self.seen.load(Relaxed) || changed() {
             true => POLL_READ | POLL_WRITE | POLLERR | POLLPRI,
@@ -763,6 +794,8 @@ impl Node for File {
             Some(t) => {
                 let mut t = t.lock();
                 if off == 0 {
+                    // First: a change meanwhile is told again.
+                    self.events.store(self.cg.events.load(Relaxed), Relaxed);
                     *t = read(&self.cg, self.name);
                 }
                 t.clone()

@@ -387,7 +387,7 @@ impl Node for NameFile {
     }
     fn poll(&self) -> u16 {
         match self.changes.since(&self.seen) {
-            true => POLLERR | POLLPRI,
+            true => POLL_READ | POLLERR | POLLPRI,
             false => POLL_READ | POLL_WRITE,
         }
     }
