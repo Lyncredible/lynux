@@ -1114,14 +1114,14 @@ impl Tty {
             }
             let room = self.output_room(p);
             if room == 0 {
-                if done > 0 || nonblock {
+                if nonblock {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                 }
                 let r = wait_event(&[&self.wq], None, true, || {
                     (self.output_room(p) > 0 || self.hung_up()).then_some(())
                 });
                 if r.is_err() {
-                    return Err(ERESTARTSYS);
+                    return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
                 }
                 continue;
             }

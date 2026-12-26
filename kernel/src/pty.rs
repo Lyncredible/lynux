@@ -297,7 +297,7 @@ impl Node for Master {
         let r = (|| -> KResult<()> {
             for &c in buf {
                 if !self.room() {
-                    if n > 0 || nb {
+                    if nb {
                         break;
                     }
                     // Who reads must hear of what is there.
@@ -305,6 +305,9 @@ impl Node for Master {
                     let r = wait_event(&[&self.tty.wq], None, true, || self.room().then_some(()));
                     before = self.tty.input_level();
                     if r.is_err() {
+                        if n > 0 {
+                            break;
+                        }
                         return Err(ERESTARTSYS);
                     }
                 }
