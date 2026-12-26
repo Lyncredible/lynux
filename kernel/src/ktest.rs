@@ -9,6 +9,7 @@ pub fn run(name: &str) -> ! {
         "boot" => {}
         "mm" => mm(),
         "irq" => irq(),
+        "stack" => crate::mm::kstack::ktest(),
         "vfs" => vfs(),
         "klog" => crate::console::ktest(),
         "reasm" => crate::net::virtio::ktest(),

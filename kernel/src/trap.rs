@@ -110,6 +110,13 @@ fn exception(tf: &mut TrapFrame) {
         }
     }
     let cr2 = read_cr2();
+    if tf.vector == 8 && crate::mm::kstack::is_guard(cr2) {
+        kprintln!("kernel stack overrun at {:#x}", tf.rip);
+        if crate::mm::kstack::OVERRUN.load(core::sync::atomic::Ordering::Relaxed) {
+            kprintln!("TEST PASS stack");
+            crate::qemu::exit(crate::qemu::EXIT_SUCCESS);
+        }
+    }
     if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
         return;
     }
