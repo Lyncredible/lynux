@@ -2602,6 +2602,7 @@ impl<'a> Socket<'a> {
 
                     if self.local_rx_dup_acks == 3 {
                         self.timer.set_for_fast_retransmit();
+                        self.tail_at = None;
                         net_debug!("started fast retransmit");
                     }
 
@@ -2844,7 +2845,11 @@ impl<'a> Socket<'a> {
         {
             // One segment alone may wait for a delayed ACK.
             let more = if self.unacked.len() == 1 { 200 } else { 8 };
-            let wait = Duration::from_millis(2 * self.rtte.srtt as u64 + more);
+            let wait = match self.rtte.have_measurement {
+                true => 2 * self.rtte.srtt as u64 + more,
+                false => RTTE_INITIAL_RTO as u64,
+            };
+            let wait = Duration::from_millis(wait);
             self.tail_at = Some(expires_at.min(now + wait));
         }
     }
@@ -3029,10 +3034,15 @@ impl<'a> Socket<'a> {
         let keep_due = self.keep_due(cx.now());
         if self.tail_at.is_some_and(|at| cx.now() >= at) {
             self.tail_at = None;
-            if self.timer.is_retransmit() && !self.unacked.is_empty() {
-                // Only one is out at a time.
-                self.tail_due = self.tail_high.is_none();
-                self.tail_high = Some(self.remote_last_seq);
+            // Only one is out at a time; the RTO is left alone then, or steady
+            // new data would put it off for good.
+            let last = self.unacked.back().map(|s| s.0);
+            if matches!(self.timer, Timer::Retransmit { .. })
+                && self.tail_high.is_none()
+                && last == Some(self.remote_last_seq)
+            {
+                self.tail_due = true;
+                self.tail_high = last;
                 let rto = self.rtte.retransmission_timeout();
                 self.timer.set_for_retransmit(cx.now(), rto);
                 self.rtte.on_retransmit();

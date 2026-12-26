@@ -73,8 +73,8 @@ static void drain(int p) {
     while (recv(p, b, sizeof b, MSG_DONTWAIT) >= 0)
         ;
 }
-static const char *names[] = {"two segments", "one segment", "after 20 exchanges", "end", "heard again, and lost again", "connecting", "connecting, TCP_SYNCNT 1", "connecting, TCP_SYNCNT 2"};
-enum { TWO, ONE, TALKED, END, AGAIN, SYN, SYN1, SYN2, CASES };
+static const char *names[] = {"two segments", "one segment", "after 20 exchanges", "end", "heard again, and lost again", "a byte each 50 ms", "connecting", "connecting, TCP_SYNCNT 1", "connecting, TCP_SYNCNT 2"};
+enum { TWO, ONE, TALKED, END, AGAIN, STEADY, SYN, SYN1, SYN2, CASES };
 static void run(int k) {
     static char b[3000];
     int p = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP)), room = 1 << 20;
@@ -112,14 +112,28 @@ static void run(int k) {
     printf("  rto %d\n", nominal(info(c).tcpi_rto / 1000.0));
     drain(p);
     deaf(s, 1);
+    if (k == STEADY) {
+        for (int i = 0; i < 40; i++)
+            send(c, "x", 1, 0), usleep(50000);
+        struct tcp_info i = info(c);
+        printf("  the timer ends all the same: timeouts %d, backoff %d, total %d\n", i.tcpi_retransmits >= 2, i.tcpi_backoff >= 2, i.tcpi_total_rto >= 2);
+        deaf(s, 0);
+        int got = 0;
+        for (struct pollfd q = {s, POLLIN, 0}; got < 40 && poll(&q, 1, 5000) == 1;)
+            got += recv(s, b, sizeof b, 0);
+        printf("  all heard: %d\n", got);
+        return;
+    }
     if (k == END)
         shutdown(c, SHUT_WR);
     else
         send(c, b, 100, 0);
     if (k == TWO)
         send(c, b, 200, 0);
-    wire(p, 3700, -1);
+    wire(p, k == TWO ? 120 : 3700, -1);
     timers(c);
+    if (k == TWO) // then both or the first go again
+        return;
     deaf(s, 0);
     printf("  heard again: %zd\n", recv(s, b, sizeof b, 0));
     usleep(100000);
