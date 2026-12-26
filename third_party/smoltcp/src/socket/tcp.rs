@@ -552,9 +552,9 @@ impl Timer {
         }
     }
 
-    fn rewind_zero_window_probe(&mut self, timestamp: Instant, limits: &Limits) {
+    fn rewind_zero_window_probe(&mut self, timestamp: Instant, longer: bool, limits: &Limits) {
         if let Timer::ZeroWindowProbe { mut delay, .. } = *self {
-            delay = (delay * 2).min(Duration::from_millis(limits.rto_max as _));
+            delay = (delay * if longer { 2 } else { 1 }).min(Duration::from_millis(limits.rto_max as _));
             *self = Timer::ZeroWindowProbe {
                 expires_at: timestamp + delay,
                 delay,
@@ -2923,6 +2923,11 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: whether the peer's window is closed and asked about.
+    pub fn is_probing(&self) -> bool {
+        self.timer.is_zero_window_probe()
+    }
+
     /// Lynux: whether what wasn't answered isn't sent again.
     fn out_of_retries(&self, now: Instant) -> bool {
         let syn = self.state == State::SynSent;
@@ -3116,11 +3121,19 @@ impl<'a> Socket<'a> {
             .pre_transmit(cx.now());
 
         let keep_due = self.keep_due(cx.now());
-        // tcp_write_timeout; TCP_USER_TIMEOUT has a rule of its own.
-        let over = matches!(self.timer, Timer::Retransmit { .. })
-            && self.timer.should_retransmit(cx.now())
-            && self.probe_timeout.is_none()
-            && self.out_of_retries(cx.now());
+        // tcp_write_timeout, and tcp_probe_timer: so many probes weren't
+        // answered. TCP_USER_TIMEOUT has a rule of its own.
+        let over = self.probe_timeout.is_none()
+            && match self.timer {
+                Timer::Retransmit { .. } => {
+                    self.timer.should_retransmit(cx.now()) && self.out_of_retries(cx.now())
+                }
+                Timer::ZeroWindowProbe { .. } => {
+                    self.timer.should_zero_window_probe(cx.now())
+                        && self.stats.probes >= self.limits.retries
+                }
+                _ => false,
+            };
         if self.tail_at.is_some_and(|at| cx.now() >= at) {
             self.tail_at = None;
             // Only one is out at a time; the RTO is left alone then, or steady
@@ -3523,9 +3536,12 @@ impl<'a> Socket<'a> {
 
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
-            self.timer.rewind_zero_window_probe(cx.now(), &self.limits);
+            // Lynux: doubled `retries` times at most (tcp_send_probe0).
+            let longer = self.stats.probe_backoff < self.limits.retries;
+            self.timer
+                .rewind_zero_window_probe(cx.now(), longer, &self.limits);
             self.stats.probes = self.stats.probes.saturating_add(1);
-            self.stats.probe_backoff = self.stats.probe_backoff.saturating_add(1);
+            self.stats.probe_backoff += longer as u8;
             return Ok(());
         }
 
