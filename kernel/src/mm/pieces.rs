@@ -1,6 +1,6 @@
 //! Large kernel allocations made of single frames, for when memory has no
 //! piece as large (vmalloc). Each size, a power of two of pages, has its own
-//! part of the addresses.
+//! part of the addresses, and each allocation a hole after it.
 
 use super::{frame, paging};
 use crate::sync::SpinLock;
@@ -25,19 +25,25 @@ fn order(n: usize) -> usize {
     n.next_power_of_two().trailing_zeros() as usize
 }
 
+fn stride(k: usize) -> u64 {
+    2 * (PAGE << k)
+}
+
 fn address(k: usize, slot: usize) -> u64 {
-    BASE + k as u64 * PART + slot as u64 * (PAGE << k)
+    BASE + k as u64 * PART + slot as u64 * stride(k)
 }
 
 /// `n` pages, aligned to `n` rounded up to a power of two.
 pub fn alloc(n: usize) -> Option<usize> {
     let k = order(n);
-    if k >= SIZES {
+    // One that can't be had doesn't take what there is meanwhile.
+    if k >= SIZES || !frame::spare(n + n / 512 + 3) {
         return None;
     }
-    let slots = ((PART / (PAGE << k)) as usize).min(WORDS * 64);
+    let slots = ((PART / stride(k)) as usize).min(WORDS * 64);
     let mut used = USED.lock();
     let slot = (0..slots).find(|s| used[k][s / 64] & 1 << (s % 64) == 0)?;
+    used[k][slot / 64] |= 1 << (slot % 64);
     let (root, at) = (paging::kernel_root(), address(k, slot));
     for i in 0..n as u64 {
         let ok = frame::alloc().is_some_and(|p| {
@@ -48,14 +54,12 @@ pub fn alloc(n: usize) -> Option<usize> {
             ok
         });
         if !ok {
-            // Never used, so no CPU knows the pages.
-            (0..i)
-                .filter_map(|i| paging::unmap(root, at + i * PAGE))
-                .for_each(|e| frame::decref(e & paging::ADDR_MASK));
+            drop(used);
+            unmap(at, i as usize);
+            USED.lock()[k][slot / 64] &= !(1 << (slot % 64));
             return None;
         }
     }
-    used[k][slot / 64] |= 1 << (slot % 64);
     Some(at as usize)
 }
 
@@ -64,22 +68,27 @@ pub fn has(at: usize) -> bool {
     (BASE..BASE + SIZES as u64 * PART).contains(&(at as u64))
 }
 
-/// Give back `n` pages. It takes no memory.
-pub fn free(at: usize, n: usize) {
+/// Unmap and free `n` pages. It takes no memory.
+fn unmap(at: u64, n: usize) {
     const BATCH: usize = 128;
     let root = paging::kernel_root();
     for first in (0..n).step_by(BATCH) {
         let mut frames = [None; BATCH];
         for (i, f) in (first..n).zip(frames.iter_mut()) {
-            let va = at as u64 + i as u64 * PAGE;
+            let va = at + i as u64 * PAGE;
             *f = paging::unmap(root, va).map(|e| e & paging::ADDR_MASK);
         }
         paging::flush_all();
         crate::smp::flush_tlb_others(!0);
         frames.into_iter().flatten().for_each(frame::decref);
     }
+}
+
+/// Give back what `alloc(n)` gave.
+pub fn free(at: usize, n: usize) {
+    unmap(at as u64, n);
     let k = order(n);
-    let slot = ((at as u64 - address(k, 0)) / (PAGE << k)) as usize;
+    let slot = ((at as u64 - address(k, 0)) / stride(k)) as usize;
     USED.lock()[k][slot / 64] &= !(1 << (slot % 64));
 }
 
@@ -109,6 +118,7 @@ pub fn ktest() {
     };
     let kept = give(0, last);
     assert!(frame::alloc_contig(2, PAGE as usize).is_none());
+    assert!(alloc(frame::stats().0).is_none());
     let mut before = 0;
     for round in 0..40usize {
         let sizes = [5000, 8192, 300_000, 5_000_000];
