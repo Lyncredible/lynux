@@ -205,6 +205,6 @@ impl Timeouts {
         self.recv.0.store(c.recv, Ordering::Relaxed);
         self.send.0.store(c.send, Ordering::Relaxed);
         self.tstamp.0.store(c.tstamp, Ordering::Relaxed);
-        *self.opts.vals.lock() = c.opts.inherited();
+        self.opts.set_all(c.opts.inherited());
     }
 }

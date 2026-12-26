@@ -10818,6 +10818,10 @@ def register(test):
         '    lo error ECONNREFUSED, queue 12 00 00 00 00 00 00 00 00 00 00 00 00 ECONNREFUSED origin 2 3/3',
         '  two, own 10.9.9.1: any error ECONNREFUSED, queue 12 00 00 00 00 00 00 00 00 00 00 00 00 ECONNREFUSED origin 2 3/3',
         '    eth0 error 0, queue -1',
+        "  accepted on '', own 127.0.0.1: connect ok, accept ok, device 0, error ECONNREFUSED, queue -1",
+        "  accepted on 'lo', own 127.0.0.1: connect ok, accept ok, device 1, error ECONNREFUSED, queue -1",
+        "  accepted on '', own 10.9.9.1: connect ok, accept ok, device 0, error ECONNREFUSED, queue -1",
+        "  accepted on 'eth0', own 10.9.9.1: connect ok, accept ok, device 2, error ECONNREFUSED, queue -1",
         'ipv4 nobody',
         '  udp send ok',
         '  udp send ok',
@@ -10832,6 +10836,7 @@ def register(test):
         "  ping on 'eth0': error EHOSTUNREACH, queue 20 08 00 f4 f6 03 09 00 00 00 00 00 00 EHOSTUNREACH origin 2 3/1",
         "  tcp on '': EINPROGRESS, poll 1 1c, EHOSTUNREACH",
         "  tcp on 'eth0': EINPROGRESS, poll 1 1c, EHOSTUNREACH",
+        '  protocol 255: error 0, queue -1',
         'ipv6 devices',
         "  udp on '', own ::1: error ECONNREFUSED, queue 12 00 00 00 00 00 00 00 00 00 00 00 00 ECONNREFUSED origin 3 1/4",
         "  udp on '', own fd09::1: error ECONNREFUSED, queue 12 00 00 00 00 00 00 00 00 00 00 00 00 ECONNREFUSED origin 3 1/4",
@@ -10871,6 +10876,10 @@ def register(test):
         '    lo error 0, queue -1',
         '  two, own fd09::1: any error 0, queue -1',
         '    eth0 error ECONNREFUSED, queue 12 00 00 00 00 00 00 00 00 00 00 00 00 ECONNREFUSED origin 3 1/4',
+        "  accepted on '', own ::1: connect ok, accept ok, device 0, error ECONNREFUSED, queue -1",
+        "  accepted on 'lo', own ::1: connect ok, accept ok, device 1, error ECONNREFUSED, queue -1",
+        "  accepted on '', own fd09::1: connect ok, accept ok, device 0, error ECONNREFUSED, queue -1",
+        "  accepted on 'eth0', own fd09::1: connect ok, accept ok, device 2, error 0, queue -1",
         'ipv6 nobody',
         '  udp send ok',
         '  udp send ok',
@@ -10885,6 +10894,8 @@ def register(test):
         "  ping on 'eth0': error EHOSTUNREACH, queue 20 80 00 82 91 03 09 00 00 00 00 00 00 EHOSTUNREACH origin 3 1/3",
         "  tcp on '': EINPROGRESS, poll 1 1c, EHOSTUNREACH",
         "  tcp on 'eth0': EINPROGRESS, poll 0 0, 0",
+        '  tcp to a link-local address: EINPROGRESS, poll 0 0, 0',
+        '  protocol 255: error 0, queue -1',
         'ipv6 headers',
         '  before 17',
         '  none, 20 bytes: error ECONNREFUSED, queue 12 64 61 74 61 00 00 00 00 00 00 00 00 ECONNREFUSED origin 3 1/4',
@@ -10999,7 +11010,7 @@ def register(test):
         '  twice, 12 bytes: error 0, queue -1',
         '  twice, 36 bytes with header: error ECONNREFUSED, queue 76 60 00 00 00 00 24 00 40 00 00 00 00 ECONNREFUSED origin 3 1/4',
         'TEST PASS icmpdev',
-    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     # Neighbours that don't answer: what sockets are told and when, and that other packets aren't held up. Output as Linux 7.0's.
     test("nohost", "init=/tests/nohost", [
         'family 2',

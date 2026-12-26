@@ -1234,14 +1234,16 @@ impl Stack {
         use icmperr::Sends;
         let echo = if e.is_v6() { 58 } else { 1 };
         let (mut any, mut found) = (false, false);
-        // Of ping sockets with one identifier the newest hears it.
+        // Of ping sockets with one identifier the newest hears it (Linux:
+        // the last bound).
         for (sends, v6, w) in self.raw_errors.values().rev() {
             let Some(s) = w.upgrade().filter(|_| *v6 == e.is_v6()) else {
                 continue;
             };
             match *sends {
-                // Nothing is for IPPROTO_RAW (icmp_socket_deliver).
-                Sends::Raw(255) if !v6 => {}
+                // Nothing is for IPPROTO_RAW (icmp_socket_deliver,
+                // icmpv6_notify).
+                Sends::Raw(255) => {}
                 Sends::Raw(p) if p == e.proto && !e.for_ping() => any |= s.raw(e),
                 Sends::Pings if e.proto == echo && !found => found = s.ping(e),
                 _ => {}

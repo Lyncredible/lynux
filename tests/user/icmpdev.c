@@ -9,6 +9,7 @@
 #include <net/if.h>
 #include <net/route.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -135,6 +136,52 @@ static void devices(const char *lo, const char *eth) {
             close(a), close(b);
         }
 }
+static unsigned short port(int s, int far) {
+    struct sockaddr_in6 a;
+    socklen_t n = sizeof a;
+    far ? getpeername(s, (void *)&a, &n) : getsockname(s, (void *)&a, &n);
+    return a.sin6_port;
+}
+// An accepted connection is on its listener's device.
+static void accepted(const char *own, const char *dev) {
+    const char *devs[] = {"", dev};
+    for (int d = 0; d < 2; d++) {
+        int raw = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, IPPROTO_TCP);
+        int l = make(TCP, devs[d], own, own), c = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+        opt(l, v6 ? 41 : 0, v6 ? 25 : 11, 1);
+        struct sockaddr_storage a;
+        socklen_t n = addr(&a, own, 777);
+        listen(l, 5);
+        struct timeval t = {1};
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+        printf("  accepted on '%s', own %s: connect %s", devs[d], own, err(connect(c, (void *)&a, n)));
+        int s = accept(l, 0, 0);
+        printf(", accept %s", err(s));
+        if (s >= 0) {
+            int on = -1;
+            n = sizeof on;
+            getsockopt(s, SOL_SOCKET, 62, &on, &n);
+            write(s, "one", 3), usleep(50000);
+            unsigned char b[2048], q[20] = {0};
+            unsigned at = 0;
+            int r;
+            while ((r = recv(raw, b, sizeof b, MSG_DONTWAIT)) > 0) {
+                int h = v6 ? 0 : (b[0] & 15) * 4;
+                struct tcphdr *t = (void *)(b + h);
+                if (t->source == port(s, 0) && t->dest == port(s, 1))
+                    at = ntohl(t->seq) + (r - h - t->doff * 4) + t->syn + t->fin;
+            }
+            struct tcphdr *t = (void *)q;
+            t->source = port(s, 0), t->dest = port(s, 1), t->seq = htonl(at), t->doff = 5, t->ack = 1;
+            inject(6, own, own, q, 20);
+            printf(", device %d, ", on), tell(s);
+        } else
+            puts("");
+        close(s), close(c), close(l), close(raw);
+        // The port is free again once both ends are gone.
+        usleep(50000);
+    }
+}
 // Errors of this host: nobody answers for the address.
 static void nobody(const char *own, const char *peer) {
     const char *devs[] = {"", "eth0"};
@@ -162,6 +209,22 @@ static void nobody(const char *own, const char *peer) {
         printf(" %x, %s\n", p.revents, name(soerr(t)));
         close(t);
     }
+    if (v6) { // The scope id is a device, too.
+        int t = socket(AF_INET6, SOCK_STREAM, 0);
+        fcntl(t, F_SETFL, O_NONBLOCK);
+        struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(7777), .sin6_scope_id = if_nametoindex("eth0")};
+        inet_pton(AF_INET6, "fe80::99", &a.sin6_addr);
+        printf("  tcp to a link-local address: %s", err(connect(t, (void *)&a, sizeof a)));
+        struct pollfd p = {t, POLLOUT, 0};
+        printf(", poll %d", poll(&p, 1, 6000));
+        printf(" %x, %s\n", p.revents, name(soerr(t)));
+        close(t);
+    }
+    // One of no protocol but its own.
+    int r = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, 255);
+    opt(r, v6 ? 41 : 0, v6 ? 25 : 11, 1);
+    inject(255, own, own, "twenty bytes of data", 20);
+    printf("  protocol 255: "), tell(r), close(r);
 }
 // A chain of headers, each named by the one before.
 static void chain(const char *what, const unsigned char *kind, const unsigned char *bytes, int n, int last) {
@@ -221,6 +284,7 @@ int main(void) {
         icmp = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
         printf("ipv%d devices\n", v6 ? 6 : 4);
         devices(lo, eth);
+        accepted(lo, "lo"), accepted(eth, "eth0");
         printf("ipv%d nobody\n", v6 ? 6 : 4);
         nobody(eth, v6 ? "fd09::2" : "10.9.9.2");
         close(icmp);
