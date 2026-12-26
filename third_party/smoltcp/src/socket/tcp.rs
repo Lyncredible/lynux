@@ -1640,6 +1640,7 @@ impl<'a> Socket<'a> {
                 // this will cause the first ZWP to be sent immediately, but that's okay.
                 self.timer.set_for_zero_window_probe(Instant::ZERO, delay);
                 self.probe_start = None;
+                self.stats.probe_backoff = 0;
             }
 
             #[cfg(any(test, feature = "verbose"))]
@@ -2570,7 +2571,11 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
+                } else if ack_len == 0
+                    && self.remote_last_seq > self.local_seq_no + self.tx_buffer.len()
+                {
+                    // Lynux: not before the FIN went: it answers a window
+                    // probe, or opens the window.
                     // Duplicate ACK; our FIN has not been acknowledged.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
                     return self.challenge_ack_reply(cx, ip_repr, repr);
@@ -2789,8 +2794,12 @@ impl<'a> Socket<'a> {
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
             self.timer.set_for_zero_window_probe(cx.now(), delay);
             self.probe_start = None;
+            self.stats.probe_backoff = 0;
         }
-        if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
+        // Lynux: also with nothing left to send.
+        if (self.remote_win_len != 0 || self.tx_buffer.is_empty())
+            && self.timer.is_zero_window_probe()
+        {
             tcp_trace!("stopping zero-window-probe timer");
             self.stats.probe_backoff = 0;
             self.timer.set_for_idle(cx.now(), self.keep_alive);

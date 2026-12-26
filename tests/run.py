@@ -17,7 +17,7 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 # Tests that need the machine to themselves: they measure time or CPU use, or
 # take gigabytes. The others run in parallel.
 ALONE = {"highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
-         "cgroup-tools"}
+         "cgroup-tools", "tcprto", "tcpsysctl", "tcptail"}
 
 # --changed: a kernel path (prefix) -> the tests (name patterns) it runs. Any
 # other kernel change runs everything.

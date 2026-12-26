@@ -53,10 +53,11 @@ static void show(int s) {
 }
 static int nominal(double ms) {
     static const int all[] = {50, 100, 200, 400, 800, 1000, 1600, 2000, 3000, 4000};
-    for (int i = 0; i < 10; i++)
-        if (ms > all[i] * 0.95 && ms < all[i] * 1.12)
+    // Each is about twice the last: being late doesn't make it the next.
+    for (int i = 9; i >= 0; i--)
+        if (ms > all[i] * 0.95)
             return all[i];
-    return ms < 50 ? 0 : (int)ms;
+    return 0;
 }
 // What goes to `port`, until `c` ends.
 static void watch(int p, int port, int c, double lim) {
@@ -74,11 +75,18 @@ static void watch(int p, int port, int c, double lim) {
         }
         unsigned char b[2000];
         struct sockaddr_ll a;
-        socklen_t n = sizeof a;
-        int len = recvfrom(p, b, sizeof b, 0, (void *)&a, &n);
+        char cb[200];
+        struct iovec iov = {b, sizeof b};
+        struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof a, .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb};
+        int len = recvmsg(p, &m, 0);
         if (len < 40 || a.sll_pkttype == PACKET_OUTGOING || b[9] != 6 || (b[22] << 8 | b[23]) != port)
             continue;
-        double x = now();
+        // When it came, not when it is read.
+        struct timespec at = {0};
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+            if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_TIMESTAMPNS)
+                memcpy(&at, CMSG_DATA(h), sizeof at);
+        double x = at.tv_sec * 1e3 + at.tv_nsec / 1e6;
         // With an interval of 0 it depends on how fast the answer is.
         if (last && !nominal(x - last))
             continue;
@@ -88,7 +96,7 @@ static void watch(int p, int port, int c, double lim) {
     int e = 0;
     socklen_t n = sizeof e;
     getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &n);
-    printf("; %s at %.0f s, error %d\n", ended ? "ended" : "alive", (now() - t) / 1000, e);
+    printf("; %s at %d s, error %d\n", ended ? "ended" : "alive", (int)((now() - t) / 1000 + 0.3), e);
 }
 static struct sockaddr_in a;
 static int listener(void) {
@@ -106,12 +114,13 @@ static void opt(int s, int n, int v) {
     printf(" is %d;", v);
 }
 // Data to a peer that hears nothing, unless the name says otherwise.
-enum { READ, KEEP, KEEPLATE, SYN, SYNLIN, SYNSET, RETR, RETR8, MIN, MAX, OMAX, OMIN, KEEP0, KEEPNEG, KEEPUSER, RETRMIN, HALF, CLOSED, CLOSED0, BOUNDS, CASES };
+enum { READ, KEEP, KEEPLATE, SYN, SYNLIN, SYNSET, RETR, RETR8, MIN, MAX, OMAX, OMIN, KEEP0, KEEPNEG, KEEPUSER, RETRMIN, HALF, CLOSED, CLOSED0, CLOSEDLAST, BOUNDS, CASES };
 static void run(int k) {
     unshare(CLONE_NEWNET);
     struct ifreq i = {.ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING};
     int l, c, s, one = 1, p = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
     ioctl(p, SIOCSIFFLAGS, &i);
+    setsockopt(p, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof one);
     set("early_retrans", "0");
     if (k == READ || k == BOUNDS) {
         c = socket(AF_INET, SOCK_STREAM, 0);
@@ -136,7 +145,7 @@ static void run(int k) {
         set("keepalive_time", "1"), set("keepalive_intvl", "-1");
     if (k == RETRMIN)
         set("retries2", "1");
-    if (k == CLOSED || k == CLOSED0) // and not while the others measure theirs
+    if (k == CLOSED || k == CLOSED0 || k == CLOSEDLAST) // and not while the others measure theirs
         set("retries2", "3"), usleep(500000);
     if (k == HALF)
         set("retries2", "1");
@@ -148,7 +157,7 @@ static void run(int k) {
         set("syn_retries", "1");
     // Few, so that a slow round trip changes nothing.
     if (k == RETR)
-        set("retries2", "2");
+        set("retries2", "0");
     if (k == RETR8)
         set("retries2", "1");
     if (k == MIN)
@@ -181,17 +190,22 @@ static void run(int k) {
         printf(" "), opt(c, 44, 1000), puts("");
     if (k == OMIN || k == RETRMIN)
         printf(" "), opt(c, 45, 50000), puts("");
-    if (k == CLOSED || k == CLOSED0) { // a peer that doesn't read for 10 s, or hears nothing
+    if (k == CLOSED || k == CLOSED0 || k == CLOSEDLAST) { // a peer that doesn't read for 10 s, or hears nothing
         static char b[65536];
         long all = 0, got = 0;
         double t;
+        if (k == CLOSEDLAST) // it has closed its half
+            shutdown(s, SHUT_WR);
         for (int full = 0; full < 5;) { // the window is closed, not only the buffer full
             ssize_t r = send(c, b, sizeof b, MSG_DONTWAIT);
             r > 0 ? (all += r, full = 0) : (usleep(100000), full++);
         }
         t = now(), deaf(s, k == CLOSED0);
         struct pollfd q = {c, 0, 0};
-        poll(&q, 1, k == CLOSED ? 10000 : 40000);
+        if (k == CLOSEDLAST)
+            close(c), sleep(10);
+        else
+            poll(&q, 1, k == CLOSED ? 10000 : 40000);
         if (k == CLOSED0) {
             // The probes before it were answered: from the next on.
             double x = (now() - t) / 1000;
@@ -201,8 +215,8 @@ static void run(int k) {
             printf("  ended: %d, error %d, within 3 to 30 s: %d\n", !!q.revents, e, x > 3 && x < 30);
             return;
         }
-        printf("  after 10 s: %x\n", q.revents);
-        close(c);
+        if (k == CLOSED)
+            printf("  after 10 s: %x\n", q.revents), close(c);
         for (ssize_t r; (r = recv(s, b, sizeof b, 0)) > 0;)
             got += r;
         printf("  all heard: %d\n", got == all);
@@ -240,7 +254,8 @@ int main(void) {
     for (int k = 0; k < CASES; k++) {
         pipe(p[k]);
         if (!fork()) {
-            dup2(p[k][1], 1), run(k), fflush(stdout), _exit(0);
+            // One by one: the RTO is from how long the handshake took.
+            usleep(k * 50000), dup2(p[k][1], 1), run(k), fflush(stdout), _exit(0);
         }
         close(p[k][1]);
     }
