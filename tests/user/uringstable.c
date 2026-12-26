@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #define U(o) ((unsigned *)(rq + (o)))
+#define OP_BIND 56 // IORING_OP_BIND, not in older headers
 static struct io_uring_params p;
 static struct io_uring_sqe *sqes;
 static char *rq, in[300], out[300], big[1 << 20];
@@ -132,7 +133,7 @@ int main(void) {
     hold(), msg(out, 10, 100), q = next(IORING_OP_WRITEV, s[0], 2), q->addr = (long)A.v, q->len = 2, q->off = -1, printf("  writev %d\n", freed());
     int l = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {AF_INET, htons(7050), {htonl(INADDR_LOOPBACK)}};
-    hold(), A.a = a, q = next(IORING_OP_BIND, l, 2), q->addr = (long)&A.a, q->addr2 = sizeof a, printf("  bind %d\n", freed());
+    hold(), A.a = a, q = next(OP_BIND, l, 2), q->addr = (long)&A.a, q->addr2 = sizeof a, printf("  bind %d\n", freed());
     listen(l, 5), hold(), A.a = a, q = next(IORING_OP_CONNECT, c, 2), q->addr = (long)&A.a, q->addr2 = sizeof a, printf("  connect %d\n", freed());
     hold(), A.a = a, q = next(IORING_OP_SEND, u, 2), q->addr = (long)out, q->len = 10, q->addr2 = (long)&A.a, q->addr_len = sizeof a, printf("  send to %d\n", freed());
     hold(), strcpy(A.path, "f"), q = next(IORING_OP_OPENAT, AT_FDCWD, 2), q->addr = (long)A.path, q->open_flags = O_CREAT | O_RDWR, q->len = 0600, printf("  openat %s\n", freed() > 0 ? "done" : "failed");
