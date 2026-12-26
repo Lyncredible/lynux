@@ -176,6 +176,49 @@ static void calls(int recverr) {
     printf("  closed: poll %x, error %s, state %d\n", ev(c), name(soerr(c)), state(c));
     close(c);
 }
+// An error nobody asked for is gone with the connection.
+static void again(int off) {
+    int c, a, d, b;
+    if (pair(&c, &a))
+        return;
+    int l = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    ((struct sockaddr_in *)&peer)->sin_port = 0;
+    bind(l, (void *)&peer, plen), listen(l, 5);
+    socklen_t n = sizeof peer;
+    getsockname(l, (void *)&peer, &n);
+    opt(c, v6 ? 41 : 0, v6 ? 25 : 11, 1);
+    icmperr(c, v6 ? 1 : 3, 0, 0, next(c));
+    struct sockaddr none = {AF_UNSPEC};
+    printf("  poll %x, disconnect %s", ev(c), err(connect(c, &none, sizeof none)));
+    if (off)
+        printf(", error %s, then %s", name(soerr(c)), name(soerr(c)));
+    printf(", connect %s", err(connect(c, (void *)&peer, plen)));
+    b = accept(l, 0, 0);
+    printf(", poll %x, error %s, send %s\n", ev(c), name(soerr(c)), err(send(c, "x", 1, MSG_NOSIGNAL)));
+    close(l), close(a), close(b), close(c);
+    // MSG_WAITALL ends with what there is.
+    if (off || pair(&d, &a))
+        return;
+    opt(d, v6 ? 41 : 0, v6 ? 25 : 11, 1);
+    unsigned seq = next(d);
+    if (write(a, "abc", 3) != 3)
+        return;
+    if (!fork()) {
+        usleep(300000);
+        icmperr(d, v6 ? 1 : 3, 0, 0, seq);
+        _exit(0);
+    }
+    struct timeval t = {2, 0};
+    setsockopt(d, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+    char buf[9];
+    struct timespec x, y;
+    clock_gettime(CLOCK_MONOTONIC, &x);
+    int r = recv(d, buf, 9, MSG_WAITALL);
+    clock_gettime(CLOCK_MONOTONIC, &y);
+    printf("  waitall %d, %s, error %s\n", r, y.tv_sec * 10 + y.tv_nsec / 100000000 - x.tv_sec * 10 - x.tv_nsec / 100000000 < 15 ? "at once" : "late", name(soerr(d)));
+    wait(0);
+    close(d), close(a);
+}
 // One that waits is woken; what an accepted socket gets of its listener.
 static void waits(int inherit) {
     int l = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0), c, a;
@@ -252,6 +295,10 @@ int main(void) {
         for (int i = 0; i < 2; i++) {
             printf("waits, recverr %d\n", i);
             waits(i);
+        }
+        for (int i = 0; i < 2; i++) {
+            printf("again, asked %d\n", i);
+            again(i);
         }
         for (int i = 0; i < 4; i++) {
             printf("gone, recverr %d, icmp %d, asked %d\n", i == 3, i > 0, i == 2);

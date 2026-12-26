@@ -2453,6 +2453,7 @@ impl InetSocket {
             reset
         });
         if reset {
+            self.errors.take();
             st.err = ECONNRESET.0;
         }
         if st.fixed {
@@ -2586,7 +2587,8 @@ impl InetSocket {
                         opts.consumed(n);
                     }
                     done += n;
-                    if flags & MSG_WAITALL != 0 && !peek && done < buf.len() && t.may_recv() {
+                    let more = flags & MSG_WAITALL != 0 && !self.errors.is_pending();
+                    if more && !peek && done < buf.len() && t.may_recv() {
                         return None;
                     }
                     Some(Ok(done))
@@ -2603,7 +2605,7 @@ impl InetSocket {
                 } else if !t.may_recv()
                     && !matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived)
                     || past && fin_seen(t.state())
-                    || (done > 0 && flags & MSG_WAITALL == 0)
+                    || (done > 0 && (flags & MSG_WAITALL == 0 || self.errors.is_pending()))
                     || self.shut_rd.load(core::sync::atomic::Ordering::Relaxed)
                 {
                     // What came before (or after) SHUT_RD is still read.
@@ -3248,6 +3250,7 @@ impl SocketOps for InetSocket {
             let port = st.port;
             let (h, from) = self.ns.with(|s| -> KResult<_> {
                 s.forget_end(remote, port);
+                self.errors.take(); // tcp_connect_init
                 let mut t = Self::new_tcp(tune);
                 t.set_filter(self.filter.for_tcp());
                 t.connect(s.iface.context(), remote, local)
