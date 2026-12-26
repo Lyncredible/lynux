@@ -369,13 +369,16 @@ impl InterfaceInner {
         ip_repr: Ipv4Repr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
-        let icmp_packet = check!(Icmpv4Packet::new_checked(ip_payload));
         // Lynux: errors are for the socket that caused them (destination
-        // unreachable, time exceeded, parameter problem).
-        if matches!(u8::from(icmp_packet.msg_type()), 3 | 11 | 12) && icmp_packet.verify_checksum()
+        // unreachable, source quench, redirect, time exceeded, parameter
+        // problem).
+        if ip_payload.len() >= 8
+            && matches!(ip_payload[0], 3 | 4 | 5 | 11 | 12)
+            && Icmpv4Packet::new_unchecked(ip_payload).verify_checksum()
         {
             self.note_icmp_error(ip_repr.src_addr.into(), ip_payload);
         }
+        let icmp_packet = check!(Icmpv4Packet::new_checked(ip_payload));
         let icmp_repr = check!(Icmpv4Repr::parse(&icmp_packet, &self.caps.checksum));
 
         #[cfg(feature = "socket-icmp")]

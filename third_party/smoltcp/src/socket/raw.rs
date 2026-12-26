@@ -9,7 +9,7 @@ use crate::socket::WakerRegistration;
 
 use crate::phy::PacketMeta;
 use crate::storage::Empty;
-use crate::wire::{IpProtocol, IpRepr, IpVersion};
+use crate::wire::{IpAddress, IpProtocol, IpRepr, IpVersion};
 #[cfg(feature = "proto-ipv4")]
 use crate::wire::{Ipv4Packet, Ipv4Repr};
 #[cfg(feature = "proto-ipv6")]
@@ -82,6 +82,10 @@ pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, PacketMeta>;
 /// transmit and receive packet buffers.
 #[derive(Debug)]
 pub struct Socket<'a> {
+    /// Lynux: see `set_ends` and `set_send_only`.
+    own: Option<IpAddress>,
+    peer: Option<IpAddress>,
+    send_only: bool,
     ip_version: Option<IpVersion>,
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
@@ -102,6 +106,9 @@ impl<'a> Socket<'a> {
         tx_buffer: PacketBuffer<'a>,
     ) -> Socket<'a> {
         Socket {
+            own: None,
+            peer: None,
+            send_only: false,
             ip_version,
             ip_protocol,
             rx_buffer,
@@ -342,7 +349,24 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// Lynux: receive only what is sent to `own` and by `peer`, if given.
+    pub fn set_ends(&mut self, own: Option<IpAddress>, peer: Option<IpAddress>) {
+        (self.own, self.peer) = (own, peer);
+    }
+
+    /// Lynux: receive nothing.
+    pub fn set_send_only(&mut self) {
+        self.send_only = true;
+    }
+
     pub(crate) fn accepts(&self, ip_repr: &IpRepr) -> bool {
+        if self.send_only
+            || self.own.is_some_and(|a| a != ip_repr.dst_addr())
+            || self.peer.is_some_and(|a| a != ip_repr.src_addr())
+        {
+            return false;
+        }
+
         if self
             .ip_version
             .is_some_and(|version| version != ip_repr.version())

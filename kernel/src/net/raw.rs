@@ -7,6 +7,7 @@
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::icmp::{checksum, parse_ip};
+use super::icmperr::{Errors, MSG_ERRQUEUE, Sends};
 use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
@@ -78,6 +79,7 @@ pub struct RawSocket {
     filter: SockFilter,
     drops: AtomicU32,
     lo: super::LoHolds,
+    errors: Arc<Errors>,
 }
 
 /// Every raw socket, for /proc/net/raw.
@@ -156,7 +158,11 @@ impl RawSocket {
             filter: SockFilter::default(),
             drops: AtomicU32::new(0),
             lo: Default::default(),
+            errors: Arc::new(Errors::new(v6)),
         });
+        s.errors.set_header(proto == IPPROTO_RAW);
+        let w = Arc::downgrade(&s.errors);
+        s.ns.with(|k| k.raw_errors.insert(s.ino, (Sends::Raw(proto), v6, w)));
         // Receiving starts now.
         s.rx(&mut s.st.lock());
         let mut all = ALL.lock();
@@ -202,6 +208,18 @@ impl RawSocket {
         })
     }
 
+    /// Its addresses changed.
+    fn set_ends(&self, st: &St) {
+        let own = st.bound.or(st.local);
+        self.errors.set_ends(own, st.remote);
+        if let Some(h) = st.rx {
+            self.ns.with(|s| {
+                let u = s.sockets.get_mut::<raw::Socket>(h);
+                u.set_ends(own, st.remote);
+            });
+        }
+    }
+
     /// The receiving handle (IPPROTO_RAW receives protocol 255).
     fn rx(&self, st: &mut St) -> Option<SocketHandle> {
         if st.rx.is_none() {
@@ -219,7 +237,10 @@ impl RawSocket {
         }
         if st.tx.is_none() {
             // Any protocol; what it receives is never read (one slot).
-            st.tx = Some(self.new_handle(None, 0));
+            let h = self.new_handle(None, 0);
+            self.ns
+                .with(|s| s.sockets.get_mut::<raw::Socket>(h).set_send_only());
+            st.tx = Some(h);
         }
         st.tx.unwrap()
     }
@@ -420,14 +441,13 @@ impl Drop for RawSocket {
         let st = self.st.get_mut();
         let hs: Vec<SocketHandle> = st.rx.iter().chain(st.tx.iter()).copied().collect();
         let held = self.lo.drain();
-        if !hs.is_empty() || !held.is_empty() {
-            self.ns.with(|s| {
-                for h in hs {
-                    s.sockets.remove(h);
-                }
-                held.into_iter().for_each(|a| s.release_lo(a));
-            });
-        }
+        self.ns.with(|s| {
+            s.raw_errors.remove(&self.ino);
+            for h in hs {
+                s.sockets.remove(h);
+            }
+            held.into_iter().for_each(|a| s.release_lo(a));
+        });
     }
 }
 
@@ -464,6 +484,7 @@ impl SocketOps for RawSocket {
         let mut st = self.st.lock();
         self.rx(&mut st);
         st.bound = (!ip.is_unspecified()).then_some(ip);
+        self.set_ends(&st);
         Ok(())
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
@@ -471,6 +492,7 @@ impl SocketOps for RawSocket {
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
             (st.remote, st.local) = (None, None);
+            self.set_ends(&st);
             return Ok(());
         }
         let ip = super::scope::or_loopback(self.ip_of(&addr)?);
@@ -507,6 +529,7 @@ impl SocketOps for RawSocket {
         self.rx(&mut st);
         st.local = st.local.or(local);
         st.remote = Some(ip);
+        self.set_ends(&st);
         Ok(())
     }
     fn listen(&self, _b: usize) -> KResult<()> {
@@ -556,6 +579,10 @@ impl SocketOps for RawSocket {
         }
         let (pkt, h) = {
             let mut st = self.st.lock();
+            // sock_alloc_send_skb; else the packet's room is had otherwise.
+            if let Some(e) = self.errors.take_if(st.hdrincl) {
+                return Err(e);
+            }
             let pkt = self.build(&st, buf, dest, proto, oif)?;
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
@@ -585,9 +612,16 @@ impl SocketOps for RawSocket {
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
         }
+        if flags & MSG_ERRQUEUE != 0 {
+            let (n, a, f, _) = self.errors.read_plain(&self.ns, buf)?;
+            return Ok((n, a, f));
+        }
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
         let (pkt, from) = wait(self.timeouts.recv.deadline(), || {
+            if let Some(e) = self.errors.take() {
+                return Some(Err(e));
+            }
             self.pull();
             let mut q = self.pending.lock();
             let p = if peek {
@@ -613,6 +647,18 @@ impl SocketOps for RawSocket {
             IpAddress::Ipv6(a) => self.ns.sender(SockAddr::Inet6(a, 0, 0)),
         };
         Ok((ret, addr, mf))
+    }
+    fn recvmsg(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nb: bool,
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        if flags & MSG_ERRQUEUE != 0 && flags & MSG_OOB == 0 {
+            return self.errors.read_plain(&self.ns, buf);
+        }
+        let (n, a, f) = self.recvfrom(buf, flags, nb)?;
+        Ok((n, a, f, Ancillary::default()))
     }
     fn sendmsg(
         &self,
@@ -666,9 +712,13 @@ impl SocketOps for RawSocket {
             (SOL_IP, IP_HDRINCL) if !self.v6 => {
                 if self.proto != IPPROTO_RAW {
                     st.hdrincl = iv.ok_or(EINVAL)? != 0;
+                    self.errors.set_header(st.hdrincl);
                 }
             }
-            (SOL_IPV6, IPV6_HDRINCL) if self.v6 => st.hdrincl = iv.ok_or(EINVAL)? != 0,
+            (SOL_IPV6, IPV6_HDRINCL) if self.v6 => {
+                st.hdrincl = iv.ok_or(EINVAL)? != 0;
+                self.errors.set_header(st.hdrincl);
+            }
             (SOL_RAW, ICMP_FILTER) if !self.v6 => {
                 if self.proto != IPPROTO_ICMP {
                     return Err(EOPNOTSUPP);
@@ -702,7 +752,11 @@ impl SocketOps for RawSocket {
                 }
                 st.csum_off = if o < 0 { -1 } else { o };
             }
-            (1, _) | (SOL_IP, _) | (SOL_IPV6, _) => {}
+            (1, _) => {}
+            (SOL_IP, _) | (SOL_IPV6, _) => {
+                let v = iv.unwrap_or(v.first().map_or(0, |&b| b as i32));
+                self.errors.option(level, name, v);
+            }
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())
@@ -718,9 +772,12 @@ impl SocketOps for RawSocket {
         if let Some(v) = st.head.get(self.v6, level, name) {
             return Ok(v);
         }
+        if let Some(v) = self.errors.get_option(level, name) {
+            return Ok(int_opt(v));
+        }
         Ok(match (level, name) {
             (1, 3) => int_opt(3), // SO_TYPE: SOCK_RAW
-            (1, 4) => int_opt(0),
+            (1, 4) => int_opt(self.errors.take().map_or(0, |e| e.0)),
             (1, 7) | (1, 8) => int_opt(RCVBUF as i32),
             (1, 38) => int_opt(self.proto as i32), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }),
@@ -782,7 +839,7 @@ impl Node for RawSocket {
     }
     fn poll(&self) -> u16 {
         self.pull();
-        let mut ev = POLLOUT;
+        let mut ev = POLLOUT | if self.errors.any() { POLLERR } else { 0 };
         if !self.pending.lock().is_empty() {
             ev |= POLLIN;
         }

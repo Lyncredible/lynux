@@ -2707,15 +2707,9 @@ impl InetSocket {
     /// Read the oldest entry of the error queue (Linux ip_recv_error,
     /// ipv6_recv_error); never waits, and MSG_PEEK changes nothing.
     fn recv_error(&self, buf: &mut [u8]) -> KResult<(usize, SockAddr, u32, Ancillary)> {
-        use super::icmperr::MSG_ERRQUEUE;
-        let e = self.errors.dequeue().ok_or(EAGAIN)?;
-        let n = e.data.len().min(buf.len());
-        buf[..n].copy_from_slice(&e.data[..n]);
-        let cut = if e.data.len() > n { MSG_TRUNC } else { 0 };
-        let mut anc = Ancillary::default();
-        anc.extra.push(e.cmsg(self.v6));
-        let from = self.ns.sender(self.ep_addr(e.to));
-        Ok((n, from, MSG_ERRQUEUE | cut, anc))
+        let (n, to, flags, anc) = self.errors.read(buf)?;
+        let from = self.ns.sender(self.ep_addr(to));
+        Ok((n, from, flags, anc))
     }
 
     /// `udp_take`, with the sender's scope id.
