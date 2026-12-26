@@ -1,0 +1,180 @@
+// io_uring never blocks its submitter: an operation is tried without
+// blocking, then waits for poll.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
+#include <termios.h>
+#include <unistd.h>
+
+static int ring, shown, stray;
+static struct io_uring_params p;
+static char *rq, big[1 << 20], in[1 << 20];
+static struct io_uring_sqe *sqes;
+#define U(o) ((unsigned *)(rq + (o)))
+
+static void blocked(int s) { (void)s, write(1, "  (the submitter was blocked)\n", 30); }
+static void put(int op, int fd, const void *b, unsigned len, int fl) {
+    unsigned t = *U(p.sq_off.tail), i = t & *U(p.sq_off.ring_mask);
+    sqes[i] = (struct io_uring_sqe){.opcode = op, .fd = fd, .addr = (unsigned long)b, .len = len, .msg_flags = fl, .off = op == IORING_OP_READ || op == IORING_OP_WRITE ? -1ULL : 0};
+    if (stray == 1)
+        sqes[i].addr2 = 1;
+    if (stray == 2)
+        sqes[i].file_index = 1;
+    U(p.sq_off.array)[i] = i;
+    __atomic_store_n(U(p.sq_off.tail), t + 1, __ATOMIC_RELEASE);
+    fflush(stdout), alarm(2);
+    syscall(SYS_io_uring_enter, ring, 1, 0, 0, 0, 0);
+    alarm(0);
+}
+static int result(void);
+static int done(const char *what) {
+    printf("  %s:", what), shown = 1;
+    int r = result();
+    puts(""), shown = 0;
+    return r;
+}
+static int result(void) {
+    int r = -1;
+    for (int w = 0; w < 15 && *U(p.cq_off.head) == __atomic_load_n(U(p.cq_off.tail), __ATOMIC_ACQUIRE); w++)
+        usleep(10000), syscall(SYS_io_uring_enter, ring, 0, 0, IORING_ENTER_GETEVENTS, 0, 0);
+    unsigned h = *U(p.cq_off.head);
+    if (h == __atomic_load_n(U(p.cq_off.tail), __ATOMIC_ACQUIRE))
+        shown && printf(" waits");
+    for (; h != __atomic_load_n(U(p.cq_off.tail), __ATOMIC_ACQUIRE); h++)
+        r = ((struct io_uring_cqe *)(rq + p.cq_off.cqes))[h & *U(p.cq_off.ring_mask)].res, shown && printf(" %d", r);
+    __atomic_store_n(U(p.cq_off.head), h, __ATOMIC_RELEASE);
+    return r;
+}
+// Closed both: what still waits ends.
+static void end(int a, int b) { close(a), close(b), done("closed"); }
+static void drain(int fd) {
+    int f = fcntl(fd, F_GETFL);
+    long n, t = 0;
+    fcntl(fd, F_SETFL, f | O_NONBLOCK);
+    while ((n = read(fd, in, sizeof in)) > 0)
+        t += n;
+    fcntl(fd, F_SETFL, f);
+    printf("  drained %s\n", t > 0 ? "some" : "none");
+}
+static void pairs(const char *name, int a, int b, int sock, unsigned len) {
+    struct iovec v = {big, len};
+    struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+    printf("case: %s\n", name);
+    // Fill it.
+    int f = fcntl(a, F_GETFL);
+    fcntl(a, F_SETFL, f | O_NONBLOCK);
+    while (write(a, big, len) > 0)
+        ;
+    fcntl(a, F_SETFL, f);
+    put(IORING_OP_WRITE, a, big, len, 0), done("write, full"), drain(b), done("then"), drain(b), done("then"), drain(b);
+    fcntl(a, F_SETFL, f | O_NONBLOCK);
+    while (write(a, big, len) > 0)
+        ;
+    put(IORING_OP_WRITE, a, big, len, 0), done("write, full, O_NONBLOCK");
+    fcntl(a, F_SETFL, f), drain(b), done("then"), drain(b);
+    if (sock) {
+        while (send(a, big, len, MSG_DONTWAIT) > 0)
+            ;
+        put(IORING_OP_SEND, a, big, len, MSG_DONTWAIT), done("send, full, MSG_DONTWAIT");
+        put(IORING_OP_SEND, a, big, len, 0), done("send, full"), put(IORING_OP_SENDMSG, a, &m, 1, 0), done("sendmsg, full"), drain(b), done("then"), drain(b), done("then"), drain(b);
+    }
+    put(IORING_OP_READ, b, in, 100, 0), done("read, empty"), write(a, "abc", 3), done("then");
+    fcntl(b, F_SETFL, fcntl(b, F_GETFL) | O_NONBLOCK), put(IORING_OP_READ, b, in, 100, 0), done("read, empty, O_NONBLOCK"), write(a, "abc", 3), done("then");
+    if (sock)
+        put(IORING_OP_RECV, b, in, 100, 0), done("recv, empty, O_NONBLOCK"), write(a, "abc", 3), done("then"), put(IORING_OP_RECV, b, in, 100, MSG_DONTWAIT), done("recv, empty, MSG_DONTWAIT");
+    end(a, b);
+}
+static void bigone(const char *name, int a, int b, int op, int fl) {
+    printf("case: %s\n", name);
+    fcntl(b, F_SETFL, O_NONBLOCK);
+    put(op, a, big, sizeof big, fl);
+    int n = result();
+    printf("  %s\n", n < 0 ? "waits" : n < (int)sizeof big ? "a part" : "all");
+    long t = 0, r;
+    for (int i = 0; i < 100; i++, usleep(2000), syscall(SYS_io_uring_enter, ring, 0, 0, IORING_ENTER_GETEVENTS, 0, 0))
+        while ((r = read(b, in, sizeof in)) > 0)
+            t += r;
+    if (n < 0)
+        n = done("then");
+    printf("  read as told %d\n", t == n);
+    end(a, b);
+}
+static void nb(const char *what, int fd) {
+    printf(" %s", what), put(IORING_OP_READ, fd, in, 4096, 0), done("");
+    put(IORING_OP_ASYNC_CANCEL, -1, 0, 0, IORING_ASYNC_CANCEL_ANY), result(), usleep(5000), *U(p.cq_off.head) = *U(p.cq_off.tail), close(fd);
+}
+static void more(void) {
+    puts("case: empty and O_NONBLOCK, a read");
+    int m, t, s[2];
+    sigset_t g;
+    sigemptyset(&g), sigaddset(&g, SIGUSR1);
+    nb("eventfd", eventfd(0, EFD_NONBLOCK)), nb("timerfd", timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)), nb("signalfd", signalfd(-1, &g, SFD_NONBLOCK)), nb("inotify", inotify_init1(IN_NONBLOCK));
+    openpty(&m, &t, 0, 0, 0), fcntl(t, F_SETFL, O_NONBLOCK), nb("terminal", t);
+    openpty(&m, &t, 0, 0, 0), fcntl(m, F_SETFL, O_NONBLOCK), nb("pty master", m);
+    m = open("/dev/kmsg", O_RDONLY | O_NONBLOCK), lseek(m, 0, SEEK_END), nb("kmsg", m);
+    mkfifo("/tmp/uf", 0600), m = open("/tmp/uf", O_RDWR | O_NONBLOCK), nb("fifo", m), unlink("/tmp/uf");
+    nb("UDP", socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)), nb("netlink", socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0));
+    nb("userfaultfd", syscall(SYS_userfaultfd, O_NONBLOCK));
+    socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s), nb("socket", s[0]);
+    struct sockaddr_in a = {AF_INET, htons(7001), {htonl(INADDR_LOOPBACK)}};
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    bind(l, (void *)&a, sizeof a), listen(l, 5), put(IORING_OP_ACCEPT, l, 0, 0, 0), done("accept, O_NONBLOCK");
+    puts("case: closed while it waits");
+    int c = socket(AF_INET, SOCK_STREAM, 0), q[2], o[2];
+    close(l), connect(c, (void *)&a, sizeof a), printf("  accepted %d\n", done("then") > 0), close(c), close(s[1]);
+    pipe(q), pipe(o), put(IORING_OP_READ, q[0], in, 100, 0), dup2(o[0], q[0]), write(o[1], "wrong", 5), done("another file has its number"), write(q[1], "abc", 3), done("then");
+    puts("case: fields without a use");
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    struct msghdr mh = {0};
+    for (int op = 0; op < 3; op++) {
+        int ops[] = {IORING_OP_RECV, IORING_OP_RECVMSG, IORING_OP_SENDMSG};
+        stray = 1, put(ops[op], s[0], &mh, 1, MSG_DONTWAIT), done("addr2"), stray = 2, put(ops[op], s[0], &mh, 1, MSG_DONTWAIT), done("file_index"), stray = 0;
+    }
+}
+int main(void) {
+    int s[2], ty[] = {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM};
+    const char *nm[] = {"stream", "seqpacket", "datagram"};
+    setvbuf(stdout, 0, _IOFBF, 65536);
+    sigaction(SIGALRM, &(struct sigaction){.sa_handler = blocked}, 0), signal(SIGPIPE, SIG_IGN);
+    ring = syscall(SYS_io_uring_setup, 8, &p);
+    rq = mmap(0, p.cq_off.cqes + p.cq_entries * 16 + 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQ_RING);
+    sqes = mmap(0, p.sq_entries * sizeof *sqes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQES);
+    for (int i = 0; i < 3; i++)
+        socketpair(AF_UNIX, ty[i], 0, s), pairs(nm[i], s[0], s[1], 1, 60000);
+    pipe(s), pairs("pipe", s[1], s[0], 0, 4096);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), bigone("send of 1 MB", s[0], s[1], IORING_OP_SEND, 0);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), bigone("send of 1 MB, MSG_WAITALL", s[0], s[1], IORING_OP_SEND, MSG_WAITALL);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), bigone("write of 1 MB", s[0], s[1], IORING_OP_WRITE, 0);
+    pipe(s), bigone("write of 1 MB to a pipe", s[1], s[0], IORING_OP_WRITE, 0);
+    puts("case: others");
+    unsigned long long v = -2ULL;
+    int e = eventfd(0, 0), m, t;
+    write(e, &v, 8), v = 5, put(IORING_OP_WRITE, e, &v, 8, 0), done("eventfd, full"), read(e, in, 8), done("then"), read(e, in, 8), put(IORING_OP_READ, e, in, 8, 0), done("eventfd, empty"), write(e, &v, 8), done("then");
+    e = timerfd_create(CLOCK_MONOTONIC, 0), put(IORING_OP_READ, e, in, 8, 0), done("timerfd"), timerfd_settime(e, 0, &(struct itimerspec){.it_value.tv_nsec = 1000000}, 0), done("then");
+    openpty(&m, &t, 0, 0, 0), put(IORING_OP_READ, t, in, 100, 0), done("terminal"), write(m, "ab", 2), done("part of a line"), write(m, "c\n", 2), done("then");
+    struct sockaddr_in a = {AF_INET, htons(7000), {htonl(INADDR_LOOPBACK)}};
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    bind(l, (void *)&a, sizeof a), listen(l, 5), put(IORING_OP_ACCEPT, l, 0, 0, 0), done("accept"), connect(c, (void *)&a, sizeof a);
+    int k = done("then") ;
+    put(IORING_OP_RECV, k, in, 100, MSG_WAITALL), done("recv, MSG_WAITALL"), send(c, big, 40, 0), done("some of it"), send(c, big, 60, 0), done("the rest");
+    put(IORING_OP_RECV, k, in, 100, 0), done("recv"), shutdown(c, SHUT_WR), done("the end"), end(c, k), close(l);
+    more();
+    puts("TEST PASS uringfirst");
+}

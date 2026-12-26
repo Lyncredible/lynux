@@ -3191,7 +3191,7 @@ pub fn sync_file_range_file(f: &File, off: i64, n: i64, flags: u32) -> KResult<u
 const RWF_HIPRI: u32 = 1;
 const RWF_DSYNC: u32 = 2;
 const RWF_SYNC: u32 = 4;
-const RWF_NOWAIT: u32 = 8;
+pub const RWF_NOWAIT: u32 = 8;
 const RWF_APPEND: u32 = 0x10;
 const RWF_NOAPPEND: u32 = 0x20;
 

@@ -158,6 +158,9 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Its file operations do not wait, whatever O_NONBLOCK says: it tries
+    /// one for io_uring.
+    pub nowait: AtomicBool,
     /// Path-event generation at syscall entry (fs::live).
     pub live_gen: AtomicU64,
     /// In an uninterruptible sleep that SIGKILL ends (TASK_KILLABLE).
@@ -683,6 +686,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        nowait: AtomicBool::new(false),
         live_gen: AtomicU64::new(0),
         killable: AtomicBool::new(false),
         exiting: AtomicBool::new(false),

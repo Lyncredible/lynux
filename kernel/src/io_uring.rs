@@ -256,6 +256,8 @@ struct Sqe {
     personality: u16,
     file_index: u32,
     addr3: u64,
+    /// Not of the sqe: what a MSG_WAITALL request got done so far.
+    done: u32,
 }
 
 impl Sqe {
@@ -277,6 +279,7 @@ impl Sqe {
             personality: u16_(42),
             file_index: u32_(44),
             addr3: u64_(48),
+            done: 0,
         }
     }
     fn linked(&self) -> bool {
@@ -360,8 +363,10 @@ impl Sqe {
 
 /// What a request is waiting for.
 enum Wait {
-    /// A stream to become ready (events), then the request is retried.
-    Ready(Arc<File>, u16),
+    /// A stream to become ready (events), then the request is retried. One
+    /// that poll called ready but that would block: after the next wakeup
+    /// past this generation.
+    Ready(Arc<File>, u16, u64),
     /// A poll request: complete when ready (multishot: on every change).
     Poll(Arc<File>, u16, bool, u64),
     /// A timeout: at `deadline` (ns, monotonic), or after `count` more
@@ -752,6 +757,12 @@ impl Ring {
             let f = self.file(&self.inner.lock(), sqe)?;
             return Ok(!f.node.is_stream());
         }
+        // io_recvmsg_prep, io_sendmsg_prep: a destination is SEND's alone.
+        if matches!(sqe.opcode, OP_RECV | OP_RECVMSG | OP_SENDMSG)
+            && (sqe.off != 0 || sqe.file_index != 0)
+        {
+            return Err(EINVAL);
+        }
         Ok(always_async(sqe.opcode))
     }
 
@@ -785,43 +796,70 @@ enum Outcome {
 }
 
 impl Ring {
-    /// Run one request now. `retry`: from the pending list (not a first
-    /// attempt).
-    fn issue(&self, sqe: &Sqe) -> Outcome {
-        match self.issue_inner(sqe) {
+    /// Run one request now. Like Linux, never wait for a stream: what would
+    /// block is tried again once poll says so, also with O_NONBLOCK (only
+    /// the request's own flag gives EAGAIN). `sqe` keeps what was done.
+    /// `held`: the file of an earlier attempt; its descriptor may be closed.
+    fn issue(&self, sqe: &mut Sqe, held: Option<Arc<File>>) -> Outcome {
+        let once = |sqe: &Sqe| match self.issue_inner(sqe, None) {
             Ok(o) => o,
             Err(e) => Outcome::Done(-e.0, 0),
-        }
-    }
-
-    /// Whether the request must wait for its file first (None: it can run
-    /// now): armed on poll, or EAGAIN for a non-blocking file, as Linux.
-    fn unready(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Option<Outcome>> {
+        };
         let Some(ev) = self.needs(sqe) else {
-            return Ok(None);
+            return once(sqe);
         };
-        // Not open for this: the read or write itself fails (EBADF).
-        let mode = if ev == POLLIN {
-            f.readable()
-        } else {
-            f.writable()
+        let file = held.map_or_else(|| self.file(&self.inner.lock(), sqe), Ok);
+        let f = match file {
+            Ok(f) if f.node.is_stream() => f,
+            _ => return once(sqe),
         };
-        let ready = || match ev {
-            POLLOUT => f.node.takes_write(),
-            _ => f.poll() & (ev | POLLERR | POLLHUP) != 0,
+        let msg = matches!(sqe.opcode, OP_RECVMSG | OP_SENDMSG);
+        let net = msg || matches!(sqe.opcode, OP_RECV | OP_SEND);
+        let (first, dontwait) = match sqe.opcode {
+            OP_ACCEPT => (ACCEPT_POLL_FIRST, sqe.ioprio & ACCEPT_DONTWAIT != 0),
+            _ if net => (RECVSEND_POLL_FIRST, sqe.op_flags & MSG_DONTWAIT != 0),
+            _ => (0, sqe.op_flags & sfs::RWF_NOWAIT != 0),
         };
-        if !mode || !f.node.is_stream() || ready() {
-            return Ok(None);
+        if sqe.ioprio & first != 0 {
+            sqe.ioprio &= !first;
+            return Outcome::Later(Wait::Ready(f, ev, 0));
         }
-        let dontwait = match sqe.opcode {
-            OP_RECV | OP_SEND | OP_RECVMSG | OP_SENDMSG => sqe.op_flags & MSG_DONTWAIT != 0,
-            OP_ACCEPT => sqe.ioprio & ACCEPT_DONTWAIT != 0,
-            _ => false,
-        };
-        if f.nonblock() || dontwait {
-            return Err(EAGAIN);
+        // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
+        let all = net
+            && !sqe.select()
+            && sqe.op_flags & MSG_WAITALL != 0
+            && (f.node.as_socket())
+                .and_then(|s| s.getsockopt(1, 3).ok())
+                .is_some_and(|t| matches!(t.first(), Some(1 | 5)));
+        // TODO: a vector's rest; it waits in the call.
+        let waits = all && msg;
+        let me = crate::task::current();
+        loop {
+            // First: a wakeup meanwhile counts.
+            let generation = crate::task::wait::poll_generation();
+            me.nowait.store(!waits, Ordering::Relaxed);
+            let r = self.issue_inner(sqe, Some(&f));
+            me.nowait.store(false, Ordering::Relaxed);
+            match r {
+                Err(EAGAIN) if !dontwait => {
+                    let ready = f.poll() & (ev | POLLERR | POLLHUP) != 0;
+                    let after = if ready { generation } else { 0 };
+                    return Outcome::Later(Wait::Ready(f, ev, after));
+                }
+                Ok(Outcome::Done(n, _)) if n > 0 && all && !msg && (n as u32) < sqe.len => {
+                    sqe.addr += n as u64;
+                    sqe.len -= n as u32;
+                    sqe.done += n as u32;
+                }
+                Ok(Outcome::Done(n, fl)) => {
+                    let n = if n > 0 || sqe.done == 0 { n } else { 0 };
+                    return Outcome::Done(n + sqe.done as i32, fl);
+                }
+                Ok(o) => return o,
+                Err(_) if sqe.done > 0 => return Outcome::Done(sqe.done as i32, 0),
+                Err(e) => return Outcome::Done(-e.0, 0),
+            }
         }
-        Ok(Some(Outcome::Later(Wait::Ready(f.clone(), ev))))
     }
 
     /// Take a buffer from `sqe`'s group for up to `len` bytes (0: all of
@@ -909,13 +947,6 @@ impl Ring {
                     self.unpick(sqe, b);
                 }
             };
-            match self.unready(sqe, f) {
-                Ok(None) => {}
-                r => {
-                    back();
-                    return r.map(|o| o.unwrap());
-                }
-            }
             // The received length, and the completion's (multishot
             // recvmsg adds its header).
             let r = match b {
@@ -956,10 +987,7 @@ impl Ring {
             }
             // Known to be empty: wait. Unknown (datagrams): try again.
             if inq == Some(0) {
-                if f.nonblock() || sqe.op_flags & MSG_DONTWAIT != 0 {
-                    return Err(EAGAIN);
-                }
-                return Ok(Outcome::Later(Wait::Ready(f.clone(), POLLIN)));
+                return Err(EAGAIN);
             }
         }
     }
@@ -977,13 +1005,6 @@ impl Ring {
             sqe.len as u64
         };
         let b = self.pick(sqe, want)?;
-        match self.unready(sqe, f) {
-            Ok(None) => {}
-            r => {
-                self.unpick(sqe, b);
-                return r.map(|o| o.unwrap());
-            }
-        }
         let off = (sqe.off != u64::MAX).then_some(sqe.off as i64);
         match sfs::file_rw(f, false, false, b.addr, b.len, off, 0) {
             Ok(n) if !multi => Ok(Outcome::Done(n as i32, self.used(sqe, b, n as u32))),
@@ -992,10 +1013,7 @@ impl Ring {
                 if !self.post_more(sqe, n as i32, flags) {
                     return Ok(Outcome::Done(n as i32, flags));
                 }
-                if f.nonblock() {
-                    return Err(EAGAIN);
-                }
-                Ok(Outcome::Later(Wait::Ready(f.clone(), POLLIN)))
+                Err(EAGAIN)
             }
             // A failed read reports and loses a list's buffer; a ring's
             // stays, unreported.
@@ -1016,15 +1034,6 @@ impl Ring {
         } else {
             None
         };
-        match self.unready(sqe, f) {
-            Ok(None) => {}
-            r => {
-                if let Some(b) = b {
-                    self.unpick(sqe, b);
-                }
-                return r.map(|o| o.unwrap());
-            }
-        }
         let (addr, len) = match b {
             // Linux sends all of a list's buffer, whatever the length.
             Some(b) if !b.ring => (b.addr, b.full as u64),
@@ -1036,6 +1045,12 @@ impl Ring {
         let alen = sqe.file_index as u16 as u32;
         let res = match net::sendto_file(f, addr, len, flags, sqe.off, alen) {
             Ok(n) => n as i32,
+            Err(EAGAIN) => {
+                if let Some(b) = b {
+                    self.unpick(sqe, b);
+                }
+                return Err(EAGAIN);
+            }
             Err(e) => -e.0,
         };
         // Sent or failed, the buffer is used.
@@ -1053,9 +1068,6 @@ impl Ring {
             if left { CQE_F_SOCK_NONEMPTY } else { 0 }
         };
         loop {
-            if let Some(o) = self.unready(sqe, f)? {
-                return Ok(o);
-            }
             let fd = net::accept_file(f, sqe.addr, sqe.off, sqe.op_flags)? as i32;
             let flags = more();
             if sqe.ioprio & ACCEPT_MULTISHOT == 0 || !self.post_more(sqe, fd, flags) {
@@ -1097,10 +1109,13 @@ impl Ring {
         Ok(0)
     }
 
-    fn issue_inner(&self, sqe: &Sqe) -> KResult<Outcome> {
+    fn issue_inner(&self, sqe: &Sqe, held: Option<&Arc<File>>) -> KResult<Outcome> {
         let done = |r: KResult<u64>| -> KResult<Outcome> { Ok(Outcome::Done(r? as i32, 0)) };
         let fd = sqe.fd;
-        let file = || self.file(&self.inner.lock(), sqe);
+        let file = || match held {
+            Some(f) => Ok(f.clone()),
+            None => self.file(&self.inner.lock(), sqe),
+        };
         if self.needs(sqe).is_some() {
             let f = file()?;
             match sqe.opcode {
@@ -1109,9 +1124,6 @@ impl Ring {
                 OP_ACCEPT => return self.accept(sqe, &f),
                 _ if sqe.select() => return self.read_picked(sqe, &f),
                 _ => {}
-            }
-            if let Some(o) = self.unready(sqe, &f)? {
-                return Ok(o);
             }
         }
         // These would take the slot number for a descriptor.
@@ -1128,7 +1140,7 @@ impl Ring {
                 done(Ok(0))
             }
             OP_READ | OP_WRITE | OP_READV | OP_WRITEV | OP_READ_FIXED | OP_WRITE_FIXED => {
-                let f = self.file(&self.inner.lock(), sqe)?;
+                let f = file()?;
                 sfs::rwf_check(sqe.op_flags)?;
                 let write = matches!(sqe.opcode, OP_WRITE | OP_WRITEV | OP_WRITE_FIXED);
                 let vec = matches!(sqe.opcode, OP_READV | OP_WRITEV);
@@ -1159,7 +1171,7 @@ impl Ring {
                 if sqe.op_flags & !1 != 0 {
                     return Err(EINVAL);
                 }
-                let f = self.file(&self.inner.lock(), sqe)?;
+                let f = file()?;
                 f.node.fsync()?;
                 done(Ok(0))
             }
@@ -1322,7 +1334,7 @@ impl Ring {
                 done(Ok(0))
             }
             OP_POLL_ADD => {
-                let f = self.file(&self.inner.lock(), sqe)?;
+                let f = file()?;
                 let multi = sqe.len & 1 != 0;
                 if sqe.len & !1 != 0 {
                     return Err(EINVAL);
@@ -1485,7 +1497,7 @@ impl Ring {
             }
         }
         if !chain.is_empty() {
-            self.run_chain(chain, deferred, true);
+            self.run_chain(chain, deferred, true, None);
         }
     }
 
@@ -1495,8 +1507,9 @@ impl Ring {
         mut chain: VecDeque<Sqe>,
         deferred: &mut VecDeque<VecDeque<Sqe>>,
         now: bool,
+        held: Option<Arc<File>>,
     ) {
-        let Some(sqe) = chain.pop_front() else {
+        let Some(mut sqe) = chain.pop_front() else {
             return;
         };
         if !now {
@@ -1525,7 +1538,7 @@ impl Ring {
             Some(t) if t.opcode == OP_LINK_TIMEOUT => chain.pop_front(),
             _ => None,
         };
-        match self.issue(&sqe) {
+        match self.issue(&mut sqe, held) {
             Outcome::Done(r, flags) => self.finish(
                 sqe,
                 (r, flags),
@@ -1563,9 +1576,11 @@ impl Ring {
     /// the console, would re-fire them on every return to user mode).
     fn ready(&self) -> bool {
         let now = crate::arch::time::monotonic_ns();
+        let generation = crate::task::wait::poll_generation();
         let i = self.inner.lock();
         i.pending.iter().any(|p| match &p.wait {
-            Wait::Ready(f, ev) | Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
+            Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
+            Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
             Wait::Poll(_, _, true, _) => false,
             Wait::Timeout(Some(d), _) => *d <= now,
             Wait::Timeout(None, _) => false,
@@ -1591,7 +1606,7 @@ impl Ring {
                 let mut i = self.inner.lock();
                 self.flush_overflow(&mut i);
                 let k = i.pending.iter().position(|p| match &p.wait {
-                    Wait::Ready(f, ev) => p.poll(f, *ev) != 0,
+                    Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
                     Wait::Poll(f, ev, multi, g) => {
                         // The generation first: a check may use up the event.
                         (!multi || (!task_work && *g != generation)) && p.poll(f, *ev) != 0
@@ -1605,10 +1620,10 @@ impl Ring {
                 }
             };
             match next.wait {
-                Wait::Ready(..) => {
+                Wait::Ready(f, ..) => {
                     let mut chain = next.chain;
                     chain.push_front(next.sqe);
-                    self.run_chain(chain, &mut deferred, true);
+                    self.run_chain(chain, &mut deferred, true, Some(f));
                 }
                 Wait::Poll(ref f, ev, multi, _) => {
                     let (m, f) = (next.poll(f, ev), f.clone());
@@ -1648,7 +1663,7 @@ impl Ring {
             }
         }
         while let Some(c) = deferred.pop_front() {
-            self.run_chain(c, &mut deferred, true);
+            self.run_chain(c, &mut deferred, true, None);
         }
         self.post_later(&mut self.inner.lock());
         self.commit();
@@ -1718,17 +1733,17 @@ impl Ring {
             chain.push_back(sqe);
             if !sqe.linked() {
                 let c = core::mem::take(&mut chain);
-                self.run_chain(c, &mut deferred, false);
+                self.run_chain(c, &mut deferred, false, None);
             }
         }
         // A chain still open at the end of the batch runs as it is.
         if !chain.is_empty() {
-            self.run_chain(chain, &mut deferred, false);
+            self.run_chain(chain, &mut deferred, false, None);
         }
         // Task work: what the batch cancelled.
         self.post_later(&mut self.inner.lock());
         while let Some(c) = deferred.pop_front() {
-            self.run_chain(c, &mut deferred, true);
+            self.run_chain(c, &mut deferred, true, None);
         }
         Ok(submitted)
     }
