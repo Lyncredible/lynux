@@ -125,6 +125,15 @@ const OP_TIMEOUT: u8 = 11;
 const OP_TIMEOUT_REMOVE: u8 = 12;
 const OP_ACCEPT: u8 = 13;
 const OP_ASYNC_CANCEL: u8 = 14;
+// IORING_ASYNC_CANCEL_*
+const CANCEL_ALL: u32 = 1;
+const CANCEL_FD: u32 = 2;
+const CANCEL_ANY: u32 = 4;
+const CANCEL_FD_FIXED: u32 = 8;
+const CANCEL_USERDATA: u32 = 16;
+const CANCEL_OP: u32 = 32;
+const CANCEL_FLAGS: u32 = 63;
+const REG_SYNC_CANCEL: u32 = 24;
 const OP_LINK_TIMEOUT: u8 = 15;
 const OP_CONNECT: u8 = 16;
 const OP_FALLOCATE: u8 = 17;
@@ -351,6 +360,16 @@ impl Sqe {
                     || self.file_index != 0
                     || n == 0
                     || n > MAX_BIDS
+                {
+                    return Err(EINVAL);
+                }
+            }
+            OP_ASYNC_CANCEL => {
+                let f = self.op_flags;
+                if self.off != 0
+                    || self.file_index != 0
+                    || f & !CANCEL_FLAGS != 0
+                    || f & CANCEL_ANY != 0 && f & (CANCEL_FD | CANCEL_OP) != 0
                 {
                     return Err(EINVAL);
                 }
@@ -1436,29 +1455,9 @@ impl Ring {
                 )
             }
             OP_ASYNC_CANCEL => {
-                // IORING_ASYNC_CANCEL_ALL / FD / ANY.
-                let all = sqe.op_flags & 1 != 0;
-                let by_fd = sqe.op_flags & 2 != 0;
-                let any = sqe.op_flags & 4 != 0;
-                if sqe.op_flags & !7 != 0 {
-                    return Err(EINVAL);
-                }
-                let m = |p: &Pending| {
-                    any || if by_fd {
-                        p.sqe.fd == fd
-                    } else {
-                        p.sqe.user_data == sqe.addr
-                    }
-                };
-                if all || any {
-                    let mut n = 0;
-                    while self.cancel(m).is_ok() {
-                        n += 1;
-                    }
-                    done(Ok(n))
-                } else {
-                    done(self.cancel(m))
-                }
+                let fixed = sqe.flags & SQE_FIXED_FILE != 0;
+                let flags = sqe.op_flags | if fixed { CANCEL_FD_FIXED } else { 0 };
+                done(self.cancel_by(flags, sqe.addr, sqe.fd, sqe.len as u8))
             }
             OP_LINK_TIMEOUT => {
                 // Reached only when not linked behind a request.
@@ -1473,13 +1472,92 @@ impl Ring {
     fn cancel(&self, mut m: impl FnMut(&Pending) -> bool) -> KResult<u64> {
         let mut i = self.inner.lock();
         let k = i.pending.iter().position(&mut m).ok_or(ENOENT)?;
+        self.cancel_at(&mut i, k);
+        Ok(0)
+    }
+
+    /// Cancel by IORING_ASYNC_CANCEL_* keys (io_try_cancel): the number of
+    /// requests with ALL or ANY, else 0 for the first.
+    fn cancel_by(&self, flags: u32, addr: u64, fd: i32, op: u8) -> KResult<u64> {
+        let mut i = self.inner.lock();
+        let file = match flags & (CANCEL_FD | CANCEL_FD_FIXED) {
+            CANCEL_FD => Some(sfs::file(fd)?),
+            f if f & CANCEL_FD != 0 => Some(
+                (i.files.as_ref())
+                    .and_then(|t| t.get(fd as u32 as usize)?.clone())
+                    .ok_or(EBADF)?,
+            ),
+            _ => None,
+        };
+        // As Linux's table goes: by a hash of the user data, the newest
+        // first in each bucket; then timeouts, which have no file.
+        let bits = (self.cq_entries.ilog2().saturating_sub(5)).clamp(1, 8);
+        let bucket = |u: u64| u.wrapping_mul(0x61c8_8646_80b5_83eb) >> (64 - bits);
+        let by_data = flags & (CANCEL_FD | CANCEL_OP) == 0 || flags & CANCEL_USERDATA != 0;
+        let mut found = Vec::new();
+        for (k, p) in i.pending.iter().enumerate() {
+            let on = match &p.wait {
+                Wait::Ready(f, ..) | Wait::Poll(f, ..) => Some(f),
+                Wait::Timeout(..) => None,
+            };
+            let hit = match (flags & CANCEL_ANY != 0, &file, on) {
+                (_, Some(_), None) => false,
+                (true, ..) => true,
+                (_, Some(want), Some(f)) if !Arc::ptr_eq(want, f) => false,
+                _ => {
+                    (flags & CANCEL_OP == 0 || p.sqe.opcode == op)
+                        && (!by_data || p.sqe.user_data == addr)
+                }
+            };
+            if hit {
+                let order = match on {
+                    Some(_) => (0, bucket(p.sqe.user_data), usize::MAX - k),
+                    None => (1, 0, k),
+                };
+                found.push((order, k));
+            }
+        }
+        found.sort_unstable();
+        if flags & (CANCEL_ALL | CANCEL_ANY) == 0 {
+            let &(_, k) = found.first().ok_or(ENOENT)?;
+            self.cancel_at(&mut i, k);
+            return Ok(0);
+        }
+        let mut at: Vec<usize> = found.iter().map(|x| x.1).collect();
+        for n in 0..at.len() {
+            let k = at[n];
+            self.cancel_at(&mut i, k);
+            for x in &mut at[n + 1..] {
+                *x -= (*x > k) as usize;
+            }
+        }
+        Ok(at.len() as u64)
+    }
+
+    /// IORING_REGISTER_SYNC_CANCEL (struct io_uring_sync_cancel_reg).
+    /// Nothing is ever running that it would have to wait for.
+    fn sync_cancel(&self, arg: u64) -> KResult<u64> {
+        let r: [u64; 8] = uaccess::read(arg)?;
+        let (fd, flags) = (r[1] as i32, (r[1] >> 32) as u32);
+        if flags & !CANCEL_FLAGS != 0 || r[4] >> 8 != 0 || r[5..].iter().any(|&x| x != 0) {
+            return Err(EINVAL);
+        }
+        let n = self.cancel_by(flags, r[0], fd, r[4] as u8)?;
+        // Else by the submitter, when it asks for events.
+        if self.flags & SETUP_DEFER_TASKRUN == 0 {
+            self.post_later(&mut self.inner.lock());
+            self.commit();
+        }
+        Ok(n)
+    }
+
+    fn cancel_at(&self, i: &mut Inner, k: usize) {
         let p = i.pending.remove(k);
         let res = -ECANCELED.0;
         i.later.push((p.sqe.user_data, p.sqe.cancelled()));
         for s in p.chain {
             i.later.push((s.user_data, res));
         }
-        Ok(0)
     }
 
     fn files_update(&self, i: &mut Inner, off: u32, fds: u64, n: u32) -> KResult<u64> {
@@ -2281,6 +2359,12 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
             UNREG_PBUF_RING => ring.unregister_pbuf(arg),
             _ => ring.pbuf_status(arg),
         };
+    }
+    if op == REG_SYNC_CANCEL {
+        if arg == 0 || nr != 1 {
+            return Err(EINVAL);
+        }
+        return ring.sync_cancel(arg);
     }
     let mut i = ring.inner.lock();
     match op {
