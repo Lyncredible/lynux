@@ -27,7 +27,7 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::raw;
-use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpProtocol, IpVersion};
 
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_ICMPV6: u8 = 58;
@@ -52,6 +52,8 @@ struct St {
     tx: Option<SocketHandle>,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
+    /// The port given with it: only told.
+    port: u16,
     /// The source since a connect.
     local: Option<IpAddress>,
     /// IPV6_MULTICAST_IF.
@@ -211,7 +213,8 @@ impl RawSocket {
     /// Its addresses changed.
     fn set_ends(&self, st: &St) {
         let own = st.bound.or(st.local);
-        self.errors.set_ends(own, st.remote);
+        let peer = st.remote.map(|r| IpEndpoint::new(r, st.port));
+        self.errors.set_ends(own, peer);
         if let Some(h) = st.rx {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
@@ -339,14 +342,27 @@ impl RawSocket {
 
     /// The MTU of the link packets to `dest` leave by.
     fn mtu(&self, st: &St, dest: IpAddress, oif: u32) -> u32 {
-        let links = self.ns.links.lock().clone();
-        let f = self.flow(st, dest, oif);
-        let dev = match dest {
-            IpAddress::Ipv4(_) => self.ns.route_of(&f).ok().map(|h| h.oif),
-            IpAddress::Ipv6(_) => self.ns.way6(&f).ok().map(|e| e.oif),
+        self.ns.path_mtu(dest, &self.flow(st, dest, oif))
+    }
+
+    /// Whether `buf`, with an IP header in it or not, may go to `dest`.
+    fn fits(&self, st: &St, buf: &[u8], dest: IpAddress, oif: u32) -> KResult<()> {
+        // An IPv6 flow has an ICMP message's type and code for a port.
+        let port = match (self.proto, buf) {
+            (IPPROTO_ICMPV6, [ty, code, ..]) => u16::from_be_bytes([*ty, *code]),
+            _ => 0,
         };
-        dev.and_then(|i| links.iter().find(|l| l.index == i).map(|l| l.mtu))
-            .unwrap_or(u32::MAX)
+        let (to, mtu) = (IpEndpoint::new(dest, port), self.mtu(st, dest, oif));
+        if st.hdrincl {
+            if buf.len() > mtu as usize {
+                self.errors.too_long(to, mtu);
+                return Err(EMSGSIZE);
+            }
+            return Ok(());
+        }
+        let dontfrag = matches!(self.proto, 17 | IPPROTO_ICMPV6 | IPPROTO_RAW);
+        self.errors
+            .fits(to, buf.len(), mtu, dontfrag && self.errors.dontfrag())
     }
 
     /// The packet to send for `buf` to `dest`; `proto`: the IPv6 next
@@ -357,9 +373,7 @@ impl RawSocket {
             if buf.len() < 40 {
                 return Err(EINVAL);
             }
-            if buf.len() as u64 > self.mtu(st, dest, oif) as u64 {
-                return Err(EMSGSIZE);
-            }
+            self.fits(st, buf, dest, oif)?;
             return Ok(buf.to_vec());
         }
         if self.v6 {
@@ -367,9 +381,7 @@ impl RawSocket {
             else {
                 return Err(EAFNOSUPPORT);
             };
-            if buf.len() > 65535 {
-                return Err(EMSGSIZE);
-            }
+            self.fits(st, buf, dest, oif)?;
             let mut body = buf.to_vec();
             if st.csum_off >= 0 {
                 let o = st.csum_off as usize;
@@ -390,12 +402,13 @@ impl RawSocket {
             p.extend_from_slice(&body);
             return Ok(p);
         }
+        if buf.len() > 65535 {
+            return Err(EMSGSIZE);
+        }
+        self.fits(st, buf, dest, oif)?;
         if st.hdrincl {
             // The caller's header; the kernel fills in the total length,
             // the source if 0, the identification if 0 and the checksum.
-            if buf.len() > 65535 || buf.len() as u64 > self.mtu(st, dest, oif) as u64 {
-                return Err(EMSGSIZE);
-            }
             let ihl = buf.first().map_or(0, |b| (b & 15) as usize * 4);
             if buf.len() < 20 || ihl < 20 || buf.len() < ihl {
                 return Err(EINVAL);
@@ -416,9 +429,6 @@ impl RawSocket {
             let c = checksum(&[&p[..ihl]]);
             p[10..12].copy_from_slice(&c.to_be_bytes());
             return Ok(p);
-        }
-        if buf.len() + 20 > 65535 {
-            return Err(EMSGSIZE);
         }
         let (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) = (self.source(st, dest, oif)?, dest) else {
             return Err(EAFNOSUPPORT);
@@ -496,6 +506,10 @@ impl SocketOps for RawSocket {
             return Ok(());
         }
         let ip = super::scope::or_loopback(self.ip_of(&addr)?);
+        let port = match addr {
+            SockAddr::Inet(_, p) | SockAddr::Inet6(_, p, _) => p,
+            _ => 0,
+        };
         if self.v6 {
             // ip6_datagram_connect
             let group = self.st.lock().group;
@@ -528,7 +542,7 @@ impl SocketOps for RawSocket {
         let mut st = self.st.lock();
         self.rx(&mut st);
         st.local = st.local.or(local);
-        st.remote = Some(ip);
+        (st.remote, st.port) = (Some(ip), port);
         self.set_ends(&st);
         Ok(())
     }
@@ -685,9 +699,10 @@ impl SocketOps for RawSocket {
         })
     }
     fn peername(&self) -> KResult<SockAddr> {
-        match self.st.lock().remote.ok_or(ENOTCONN)? {
-            IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, 0)),
-            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, 0, 0))),
+        let st = self.st.lock();
+        match st.remote.ok_or(ENOTCONN)? {
+            IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, st.port)),
+            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, st.port, 0))),
         }
     }
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
@@ -753,10 +768,7 @@ impl SocketOps for RawSocket {
                 st.csum_off = if o < 0 { -1 } else { o };
             }
             (1, _) => {}
-            (SOL_IP, _) | (SOL_IPV6, _) => {
-                let v = iv.unwrap_or(v.first().map_or(0, |&b| b as i32));
-                self.errors.option(level, name, v);
-            }
+            (SOL_IP, _) | (SOL_IPV6, _) => self.errors.set_option(level, name, v)?,
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())
@@ -774,6 +786,12 @@ impl SocketOps for RawSocket {
         }
         if let Some(v) = self.errors.get_option(level, name) {
             return Ok(int_opt(v));
+        }
+        // IP_MTU and IPV6_MTU
+        if matches!((level, name), (0, 14) | (41, 24)) && (level == 41) == self.v6 {
+            let to = st.remote.ok_or(ENOTCONN)?;
+            let flow = self.flow(&st, to, self.timeouts.opts.dev());
+            return Ok(int_opt(self.ns.path_mtu(to, &flow) as i32));
         }
         Ok(match (level, name) {
             (1, 3) => int_opt(3), // SO_TYPE: SOCK_RAW

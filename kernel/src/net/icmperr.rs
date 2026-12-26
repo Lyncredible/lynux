@@ -81,6 +81,8 @@ struct State {
     on: [bool; 2],
     /// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER.
     discover: [i32; 2],
+    /// IPV6_DONTFRAG
+    dontfrag: bool,
     v6: bool,
     /// The only IP version it is for.
     only: Option<IpVersion>,
@@ -137,6 +139,7 @@ impl Errors {
             st: SpinLock::new(State {
                 on: [false; 2],
                 discover: [PMTUDISC_WANT; 2],
+                dontfrag: false,
                 v6,
                 only: None,
                 remote: None,
@@ -177,10 +180,10 @@ impl Errors {
     }
 
     /// A raw or ping socket's own address and its peer's.
-    pub fn set_ends(&self, own: Option<IpAddress>, remote: Option<IpAddress>) {
+    pub fn set_ends(&self, own: Option<IpAddress>, remote: Option<IpEndpoint>) {
         let mut st = self.st.lock();
         st.own = own;
-        st.remote = remote.map(|r| IpEndpoint::new(r, 0));
+        st.remote = remote;
     }
 
     pub fn set_ident(&self, ident: u16) {
@@ -191,6 +194,19 @@ impl Errors {
         self.st.lock().header = on;
     }
 
+    /// Set an option of a raw or ping socket: 4 bytes, or 1 for IPv4.
+    pub fn set_option(&self, level: i32, name: i32, val: &[u8]) -> KResult<()> {
+        let v = match val.first_chunk() {
+            Some(b) => i32::from_le_bytes(*b),
+            None => val.first().map_or(0, |&b| b as i32),
+        };
+        if matches!((level, name), (0, 10) | (41, 23)) && !(0..=5).contains(&v) {
+            return Err(EINVAL);
+        }
+        self.option(level, name, v);
+        Ok(())
+    }
+
     /// An option of a raw or ping socket.
     pub fn get_option(&self, level: i32, name: i32) -> Option<i32> {
         let st = self.st.lock();
@@ -199,6 +215,7 @@ impl Errors {
             (41, IPV6_RECVERR) => st.on[1] as i32,
             (0, 10) => st.discover[0],
             (41, 23) => st.discover[1],
+            (41, 62) => st.dontfrag as i32,
             _ => return None,
         })
     }
@@ -224,8 +241,8 @@ impl Errors {
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
         let (n, to, flags, anc) = self.read(buf)?;
         let from = match to.addr {
-            IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
-            IpAddress::Ipv6(a) => ns.sender(SockAddr::Inet6(a, 0, 0)),
+            IpAddress::Ipv4(a) => SockAddr::Inet(a, to.port),
+            IpAddress::Ipv6(a) => ns.sender(SockAddr::Inet6(a, to.port, 0)),
         };
         Ok((n, from, flags, anc))
     }
@@ -253,6 +270,10 @@ impl Errors {
                 st.discover[1] = v;
                 return;
             }
+            (41, 62) => {
+                st.dontfrag = v != 0;
+                return;
+            }
             (41, 26) => {
                 st.only = (v != 0).then_some(IpVersion::Ipv6);
                 return;
@@ -277,9 +298,31 @@ impl Errors {
         Some(e)
     }
 
+    /// Whether `len` bytes after the IP header may go to `to` by a device
+    /// that takes `mtu` (__ip_append_data, __ip6_append_data). `dontfrag`:
+    /// IPV6_DONTFRAG.
+    pub fn fits(&self, to: IpEndpoint, len: usize, mtu: u32, dontfrag: bool) -> KResult<()> {
+        let v6 = matches!(to.addr, IpAddress::Ipv6(_));
+        let whole = matches!(
+            self.st.lock().discover[v6 as usize],
+            PMTUDISC_DO..=PMTUDISC_INTERFACE
+        );
+        let (head, any) = if v6 { (40, 40 + 65535) } else { (20, 65535) };
+        let most = if whole || dontfrag && v6 {
+            (mtu as usize).min(any)
+        } else {
+            any
+        };
+        if head + len <= most {
+            return Ok(());
+        }
+        self.too_long(to, mtu);
+        Err(EMSGSIZE)
+    }
+
     /// A datagram for `to` was too long for `mtu` (Linux ip_local_error,
     /// ipv6_local_error).
-    pub fn too_long(&self, to: IpEndpoint) {
+    pub fn too_long(&self, to: IpEndpoint, mtu: u32) {
         let v6 = matches!(to.addr, IpAddress::Ipv6(_));
         let mut st = self.st.lock();
         if !st.on[v6 as usize] || st.queue.len() >= MAX {
@@ -296,11 +339,16 @@ impl Errors {
             origin: ORIGIN_LOCAL,
             ty: 0,
             code: 0,
-            info: if v6 { 65536 } else { 65535 },
+            info: mtu,
             to: IpEndpoint::new(to.addr, port),
             offender: None,
             data: Vec::new(),
         });
+    }
+
+    /// IPV6_DONTFRAG
+    pub fn dontfrag(&self) -> bool {
+        self.st.lock().dontfrag
     }
 
     /// How well this socket, bound to an address of its own if `bound`,

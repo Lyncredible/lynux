@@ -155,6 +155,8 @@ type x command):
 Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
 - [x] ICMP errors reach UDP sockets: the pending error, and
   IP_RECVERR/IPV6_RECVERR's error queue (`udperr`).
-- [ ] UDP errors: a local EMSGSIZE always reports 65535/65536, not the
-  route's MTU; IPv6 extension headers in the quoted packet aren't skipped;
-  raw and ping sockets get no errors.
+- [x] Datagrams longer than the device takes: IP_MTU_DISCOVER, IPV6_DONTFRAG
+  and IP_MTU on UDP, raw and ping sockets. Test `udpmtu` matches Linux. No
+  path MTU is learnt from ICMP errors or taken from a route's metrics.
+- [ ] IPv6 extension headers in the packet an ICMP error quotes aren't
+  skipped.

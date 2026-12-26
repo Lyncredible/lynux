@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::raw;
-use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpProtocol, IpVersion};
 
 const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
@@ -42,6 +42,8 @@ struct St {
     ident: u16,
     bound: Option<IpAddress>,
     remote: Option<IpAddress>,
+    /// The port given with it: only told.
+    port: u16,
     /// The source since a connect.
     local: Option<IpAddress>,
     /// IPV6_MULTICAST_IF.
@@ -145,7 +147,7 @@ impl IcmpSocket {
         };
         let h = self.ns.with(|s| {
             let buf = || {
-                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 64 * 1024])
+                raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 66 * 1024])
             };
             let who = (Sends::Pings, self.v6, w);
             s.raw_errors.insert(self.ino, who);
@@ -375,7 +377,8 @@ impl SocketOps for IcmpSocket {
             let group = self.st.lock().group;
             self.timeouts.opts.take_scope(&addr, true, group)?;
         }
-        let ip = super::scope::or_loopback(self.ip_of(addr)?.0);
+        let (ip, port) = self.ip_of(addr)?;
+        let ip = super::scope::or_loopback(ip);
         // Kept until a disconnect.
         let mut local = None;
         if !self.v6 {
@@ -403,8 +406,9 @@ impl SocketOps for IcmpSocket {
         let mut st = self.st.lock();
         self.handle(&mut st)?;
         st.local = st.local.or(local);
-        st.remote = Some(ip);
-        self.errors.set_ends(st.bound.or(st.local), st.remote);
+        (st.remote, st.port) = (Some(ip), port);
+        let peer = IpEndpoint::new(ip, port);
+        self.errors.set_ends(st.bound.or(st.local), Some(peer));
         Ok(())
     }
     fn listen(&self, _b: usize) -> KResult<()> {
@@ -429,7 +433,7 @@ impl SocketOps for IcmpSocket {
         if buf.len() < 8 || buf[0] != req || buf[1] != 0 {
             return Err(EINVAL);
         }
-        if buf.len() > 65507 {
+        if buf.len() > 65535 {
             return Err(EMSGSIZE);
         }
         if oif == 0 {
@@ -456,6 +460,11 @@ impl SocketOps for IcmpSocket {
             (None, IpAddress::Ipv6(_)) => self.ns.source6(&flow)?,
             _ => self.ns.route_of(&flow)?.src.ok_or(ENETUNREACH)?.into(),
         };
+        // An IPv6 flow has the type and code for a port.
+        let to = IpEndpoint::new(dest, (req as u16) << 8);
+        let mtu = self.ns.path_mtu(dest, &flow);
+        self.errors
+            .fits(to, buf.len(), mtu, self.errors.dontfrag())?;
         if let Some(e) = self.errors.take() {
             return Err(e);
         }
@@ -537,9 +546,10 @@ impl SocketOps for IcmpSocket {
         })
     }
     fn peername(&self) -> KResult<SockAddr> {
-        match self.st.lock().remote.ok_or(ENOTCONN)? {
-            IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, 0)),
-            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, 0, 0))),
+        let st = self.st.lock();
+        match st.remote.ok_or(ENOTCONN)? {
+            IpAddress::Ipv4(a) => Ok(SockAddr::Inet(a, st.port)),
+            IpAddress::Ipv6(a) => Ok(self.timeouts.opts.scoped(SockAddr::Inet6(a, st.port, 0))),
         }
     }
     fn filter(&self) -> Option<&super::filter::SockFilter> {
@@ -561,14 +571,7 @@ impl SocketOps for IcmpSocket {
         match (level, name) {
             (41, 17) if self.v6 => st.group = self.ns.group_if(v)?, // IPV6_MULTICAST_IF
             (0, 12) | (41, 51) => st.recvttl = iv != 0,             // IP_RECVTTL, IPV6_RECVHOPLIMIT
-            (0, _) | (41, _) => {
-                let v = if v.len() < 4 {
-                    v.first().map_or(0, |&b| b as i32)
-                } else {
-                    iv
-                };
-                self.errors.option(level, name, v);
-            }
+            (0, _) | (41, _) => self.errors.set_option(level, name, v)?,
             (1, _) => {} // accepted, no effect
             _ => return Err(ENOPROTOOPT),
         }
@@ -581,6 +584,12 @@ impl SocketOps for IcmpSocket {
         }
         if let Some(v) = self.errors.get_option(level, name) {
             return Ok(int_opt(v));
+        }
+        // IP_MTU and IPV6_MTU
+        if matches!((level, name), (0, 14) | (41, 24)) && (level == 41) == self.v6 {
+            let to = st.remote.ok_or(ENOTCONN)?;
+            let flow = self.flow(&st, to, self.timeouts.opts.dev());
+            return Ok(int_opt(self.ns.path_mtu(to, &flow) as i32));
         }
         Ok(match (level, name) {
             (1, 3) => int_opt(2),                                     // SO_TYPE: SOCK_DGRAM

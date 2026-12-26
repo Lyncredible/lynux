@@ -812,6 +812,19 @@ impl NetNs {
     }
 }
 
+impl NetNs {
+    /// The MTU of the device that `flow` to `dest` leaves by.
+    pub(crate) fn path_mtu(&self, dest: IpAddress, flow: &rules::Flow) -> u32 {
+        let (dev, most) = match dest {
+            IpAddress::Ipv4(_) => (self.route_of(flow).ok().map(|h| h.oif), 65535),
+            IpAddress::Ipv6(_) => (self.way6(flow).ok().map(|e| e.oif), u32::MAX),
+        };
+        let links = self.links.lock();
+        dev.and_then(|i| links.iter().find(|l| l.index == i).map(|l| l.mtu))
+            .map_or(65535, |m| m.min(most))
+    }
+}
+
 /// The initial network namespace.
 pub fn init_ns() -> alloc::sync::Arc<NetNs> {
     INIT.lock().clone().expect("network not initialized")
