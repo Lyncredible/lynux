@@ -14,8 +14,6 @@ pub struct EventFd {
     wq: WaitQueue,
     head: crate::epoll::PollHead,
     ino: u64,
-    /// Last signalled by an io_uring ring.
-    pub by_ring: core::sync::atomic::AtomicBool,
     /// fdinfo eventfd-id: the smallest unused, as Linux's IDA.
     id: u32,
 }
@@ -44,7 +42,6 @@ impl EventFd {
             wq: WaitQueue::new(),
             head: crate::epoll::PollHead::new(),
             ino: procfs_ino(),
-            by_ring: Default::default(),
             id: alloc_id(),
         })
     }
@@ -54,13 +51,21 @@ impl EventFd {
     }
     /// Non-blocking increment from kernel context (AIO `IOCB_FLAG_RESFD`).
     pub fn signal(&self, v: u64) {
-        {
-            let mut c = self.count.lock();
-            if MAX - *c >= v {
-                *c += v;
-            }
-        }
+        self.add(v);
         self.changed(POLLIN);
+    }
+    /// The same, by a ring's completions.
+    pub fn signal_by_ring(&self) {
+        self.add(1);
+        self.wq.wake_all();
+        self.head.tell_by_ring(POLLIN);
+        crate::task::wait::poll_wake();
+    }
+    fn add(&self, v: u64) {
+        let mut c = self.count.lock();
+        if MAX - *c >= v {
+            *c += v;
+        }
     }
 }
 
@@ -138,8 +143,6 @@ impl Node for EventFd {
             Some(Ok(8))
         }));
         if r.is_ok() {
-            self.by_ring
-                .store(false, core::sync::atomic::Ordering::Relaxed);
             self.changed(POLLIN);
         }
         r

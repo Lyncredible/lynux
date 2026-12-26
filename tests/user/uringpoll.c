@@ -48,7 +48,7 @@ static void look(const char *what, struct ring *r) {
     unsigned h = *U(r, cq_off.head);
     for (; h != __atomic_load_n(U(r, cq_off.tail), __ATOMIC_ACQUIRE); h++) {
         struct io_uring_cqe *c = &((struct io_uring_cqe *)(r->q + r->p.cq_off.cqes))[h & *U(r, cq_off.ring_mask)];
-        printf(" %llu:%d", c->user_data, c->res);
+        printf(" %llu:%d%s", c->user_data, c->res, c->flags & IORING_CQE_F_MORE ? "+" : "");
     }
     *U(r, cq_off.head) = h;
 }
@@ -132,6 +132,11 @@ int main(void) {
         pipe(s), ep = epoll_create1(0), epoll_ctl(ep, EPOLL_CTL_ADD, s[0], &(struct epoll_event){.events = EPOLLIN});
         setup(&r, f[i]), watch(&r, ep, POLLIN, 1), look(" epoll", &r), write(s[1], "x", 1), usleep(20000), get(&r), look(", written", &r), write(s[1], "x", 1), usleep(20000), get(&r), look(", again", &r), puts(""), close(r.fd), close(ep), close(s[0]), close(s[1]);
         t = timerfd_create(CLOCK_MONOTONIC, 0), setup(&r, f[i]), watch(&r, t, POLLIN, 1), timerfd_settime(t, 0, &(struct itimerspec){{0, 0}, {0, 50000000}}, 0), look(" timerfd", &r), usleep(150000), get(&r), look(", expired", &r), get(&r), look(", then", &r), puts(""), close(r.fd), close(t);
+        // An eventfd that another ring signals.
+        struct ring q;
+        e = eventfd(0, EFD_NONBLOCK), setup(&q, f[i]), syscall(SYS_io_uring_register, q.fd, IORING_REGISTER_EVENTFD, &e, 1), next(&q, IORING_OP_NOP, -1, 2), enter(&q, 1, 0), get(&q);
+        setup(&r, f[i]), watch(&r, e, POLLIN, 1), get(&r), look(" signalled before", &r), eventfd_write(e, 1), usleep(20000), get(&r), look(", written", &r), next(&q, IORING_OP_NOP, -1, 2), enter(&q, 1, 0), get(&q), usleep(20000), get(&r), look(", signalled", &r), eventfd_write(e, 1), get(&r), look(", then", &r), puts("");
+        watch(&r, e, POLLOUT, 1), get(&r), look(" room", &r), read(e, &(long){0}, 8), usleep(20000), get(&r), look(", read", &r), puts(""), close(r.fd), close(q.fd);
         // While it sleeps, and with more to tell than there is room for.
         socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&r, f[i]), watch(&r, s[0], POLLIN, 1);
         pid_t p = fork();

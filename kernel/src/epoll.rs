@@ -108,6 +108,14 @@ impl PollHead {
                 .all(|i| (i.ep.upgrade()).is_none_or(|e| e.head.few_paths(depth + 1, count)))
     }
 
+    /// The same, by a ring's completion.
+    pub fn tell_by_ring(&self, key: u16) {
+        for i in self.watch.lock().iter().filter_map(|w| w.upgrade()) {
+            i.by_ring.store(true, Ordering::Relaxed);
+        }
+        self.tell(key);
+    }
+
     /// `tell`, and wake everyone who polls.
     pub fn wake(&self, key: u16) {
         self.tell(key);
@@ -160,6 +168,8 @@ struct Item {
     hook: Hook,
     /// Not hung: the poll generation when last asked.
     seen: AtomicU64,
+    /// Told by an io_uring ring, for `Watch::take`.
+    by_ring: AtomicBool,
 }
 
 impl Item {
@@ -236,6 +246,7 @@ impl Watch {
             seq: AtomicU64::new(0),
             hook: Hook::Hung,
             seen: AtomicU64::new(u64::MAX),
+            by_ring: AtomicBool::new(false),
         });
         f.poll_heads(&mut |h| h.add(&item));
         ep.queue(&item);
@@ -256,13 +267,15 @@ impl Watch {
     }
 
     /// Before the file is asked: later changes fire again. `seq`: unless
-    /// there was one since.
-    pub fn take(&self, seq: Option<u64>) {
+    /// there was one since. Whether a ring told of one.
+    pub fn take(&self, seq: Option<u64>) -> bool {
         let mut l = self.ep.list.lock();
         if seq.is_none_or(|s| s == self.item.seq.load(Ordering::Relaxed)) {
             l.clear();
             self.item.queued.store(false, Ordering::Relaxed);
+            return self.item.by_ring.swap(false, Ordering::Relaxed);
         }
+        false
     }
 }
 
@@ -380,6 +393,7 @@ impl Epoll {
                     seq: AtomicU64::new(0),
                     hook,
                     seen: AtomicU64::new(u64::MAX),
+                    by_ring: AtomicBool::new(false),
                 });
                 v.push(i.clone());
                 Some(i)

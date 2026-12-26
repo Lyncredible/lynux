@@ -84,6 +84,7 @@ fn do_clone(
     if crate::task::nr_threads() >= crate::task::threads_max() as usize {
         return Err(EAGAIN);
     }
+    let kstack = crate::mm::kstack::Stack::new().ok_or(ENOMEM)?;
     let cgroup = me.process.cgroup.lock().clone();
     crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
@@ -281,7 +282,7 @@ fn do_clone(
     }
     let mut fpu = switch::FpuState::new();
     fpu.save();
-    let child = new_task(tid, process.clone(), inner, &ctf, fpu);
+    let child = new_task(kstack, tid, process.clone(), inner, &ctf, fpu);
     child.attrs.inherit(&me.attrs);
     child
         .affinity
