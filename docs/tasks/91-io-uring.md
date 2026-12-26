@@ -77,9 +77,15 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [x] Message headers, iovecs, addresses, paths, xattr names and values,
   epoll events and timeouts are copied at submission (`uaccess::Kept`); a bad
   one fails there, ending the batch (test `uringstable`, output as Linux's).
-- [ ] SINGLE_ISSUER isn't enforced (EEXIST for other threads). What waiting
-  requests hold of the kernel's memory has no limit. RECVMSG with MSG_WAITALL
-  writes the control data of each part over the last.
+- [x] SINGLE_ISSUER: EEXIST for others that submit, register or (DEFER_TASKRUN)
+  get events (test `uringtwo`).
+- [x] The eventfd is signalled when deferred work comes, before it is done (test
+  `uringtwo`).
+- [ ] IORING_REGISTER_EVENTFD_ASYNC also signals for what no worker did. The
+  issuer is known by its tid, which can be reused. A thread that sleeps doesn't
+  see to the eventfd of a ring that another thread submitted to.
+- [ ] What waiting requests hold of the kernel's memory has no limit. RECVMSG
+  with MSG_WAITALL writes the control data of each part over the last.
 - [x] A thread that waits in io_uring_enter also does its other rings' work (test
   `uringtwo`, output as Linux 7.0's).
 - [ ] poll(2) or epoll on a DEFER_TASKRUN ring isn't woken when one of its

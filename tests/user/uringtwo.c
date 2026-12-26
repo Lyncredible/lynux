@@ -4,6 +4,7 @@
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -133,7 +134,174 @@ static void tells(void) {
         printf("  %d%s,", n, t > 500 ? " late" : ""), look("this", &a), other ? look("the other", &b) : (void)0, puts(""), waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(v[0]), close(v[1]);
     }
 }
-int main(void) {
+static long cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+// A child polls the ring that its parent has work on, and waits.
+static void shared(void) {
+    static char c[8], d[8];
+    struct ring a, b;
+    int s[2], v[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), socketpair(AF_UNIX, SOCK_STREAM, 0, v), setup(&a, 0), setup(&b, DEFER | IORING_SETUP_TASKRUN_FLAG);
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, enter(&b, 1, 0), q = next(&a, IORING_OP_RECV, v[0], 2), q->addr = (long)d, q->len = 8;
+    pid_t pid = fork();
+    if (!pid) {
+        struct pollfd p = {b.fd, POLLIN};
+        long t = ms(), used = cpu();
+        int n = poll(&p, 1, 700);
+        used = cpu() - used, t = ms() - t, printf("  the child: poll %d %x%s%s\n", n, p.revents, t > 400 ? " late" : "", used > 100 ? " busy" : "");
+        poll(&p, 1, 0), usleep(500000), write(v[1], "x", 1), _exit(0);
+    }
+    if (!fork())
+        usleep(100000), write(s[1], "x", 1), usleep(900000), _exit(0);
+    long used = cpu();
+    int n = enter(&a, 1, 1);
+    used = cpu() - used, printf("  the parent: %d%s,", n, used > 100 ? " busy" : ""), look("this", &a), printf(", flags %x\n", *U(&b, sq_off.flags)), wait(0), wait(0);
+}
+static int get(struct ring *r) { return syscall(SYS_io_uring_enter, r->fd, 0, 0, IORING_ENTER_GETEVENTS, 0, 0) < 0 ? -errno : 0; }
+static int reg(struct ring *r, int op) { return syscall(SYS_io_uring_register, r->fd, op, 0, 0) < 0 ? -errno : 0; }
+static void *tries(void *p) {
+    struct ring *r = p;
+    next(r, IORING_OP_NOP, -1, 1);
+    int k = enter(r, 1, 0), g = get(r);
+    return printf(" submits %d, gets events %d, registers %d %d;", k, g, reg(r, IORING_UNREGISTER_FILES), reg(r, IORING_REGISTER_ENABLE_RINGS)), look("has", r), puts(""), (void *)0;
+}
+// Who may use a ring with SINGLE_ISSUER.
+static void issuers(void) {
+    static const unsigned f[] = {0, IORING_SETUP_SINGLE_ISSUER, DEFER, IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_R_DISABLED};
+    for (int k = 0; k < 4; k++) {
+        struct ring r;
+        pthread_t t;
+        setup(&r, f[k]), printf("case: flags %x\n  a thread", f[k]), pthread_create(&t, 0, tries, &r), pthread_join(t, 0);
+        if (!fork())
+            printf("  a child"), tries(&r), _exit(0);
+        wait(0), printf("  the maker"), tries(&r), close(r.fd);
+    }
+}
+// The submitter goes, with work waiting that others were told of.
+static void gone(int how) {
+    static char c[8];
+    struct ring b;
+    int s[2];
+    struct pollfd p = {.events = POLLIN};
+    pid_t pid = fork();
+    if (pid) {
+        waitpid(pid, 0, 0), usleep(600000);
+        return;
+    }
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER | IORING_SETUP_TASKRUN_FLAG), p.fd = b.fd;
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, enter(&b, 1, 0);
+    if (!fork()) {
+        usleep(200000), printf("  polls %d,", poll(&p, 1, 0)), look("has", &b), printf(", polls %d\n", poll(&p, 1, 0)), _exit(0);
+    }
+    write(s[1], "x", 1), poll(&p, 1, 0);
+    how ? execl("/proc/self/exe", "uringtwo", "sleep", (char *)0) : 0;
+    _exit(0);
+}
+// What is linked behind what is done as it executes a program may not sleep.
+static void linked(void) {
+    static char c[8];
+    struct ring b;
+    int s[2], v[2], w[2];
+    pid_t pid = fork();
+    if (pid) {
+        waitpid(pid, 0, 0);
+        return;
+    }
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), pipe(v), pipe(w), setup(&b, DEFER);
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, q->flags = IOSQE_IO_LINK;
+    q = next(&b, IORING_OP_SPLICE, w[1], 2), q->splice_fd_in = v[0], q->len = 8, q->off = -1, q->splice_off_in = -1;
+    enter(&b, 2, 0), write(s[1], "x", 1), signal(SIGALRM, SIG_DFL), alarm(2), execl("/proc/self/exe", "uringtwo", "say", (char *)0);
+    _exit(0);
+}
+// Only who asks for events has deferred work done.
+static void asks(void) {
+    static char c[8];
+    struct ring b;
+    int s[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER);
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, enter(&b, 1, 0), write(s[1], "x", 1), enter(&b, 0, 0), look(" entered", &b), next(&b, IORING_OP_NOP, -1, 2), enter(&b, 1, 0), look(", submitted", &b), get(&b), look(", asked", &b), puts(""), close(b.fd);
+}
+static long count(int e) {
+    unsigned long v = 0;
+    return read(e, &v, 8) == 8 ? (long)v : 0;
+}
+// The eventfd of a ring tells of deferred work, before it is done.
+static void told(void) {
+    static char c[8];
+    static struct __kernel_timespec ts = {0, 50000000};
+    for (int k = 0; k < 4; k++) {
+        struct ring b;
+        int s[2], e = eventfd(0, EFD_NONBLOCK);
+        socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER);
+        syscall(SYS_io_uring_register, b.fd, IORING_REGISTER_EVENTFD, &e, 1);
+        struct io_uring_sqe *q = next(&b, k == 2 ? IORING_OP_TIMEOUT : IORING_OP_RECV, s[0], 1);
+        q->addr = k == 2 ? (long)&ts : (long)c, q->len = 1, enter(&b, 1, 0);
+        printf("  %s: submitted %ld,", (char *[]){"entered", "asleep", "asleep, a timeout", "disabled"}[k], count(e));
+        if (k == 3)
+            *U(&b, cq_off.flags) |= IORING_CQ_EVENTFD_DISABLED;
+        pid_t pid = k == 1 ? fork() : 0;
+        if (k == 1 && !pid)
+            usleep(50000), write(s[1], "x", 1), _exit(0);
+        if (k != 1 && k != 2)
+            write(s[1], "x", 1), enter(&b, 0, 0);
+        struct pollfd f = {e, POLLIN};
+        int p = poll(&f, 1, k == 3 ? 100 : 1000);
+        printf(" polls %d,", p);
+        long v = count(e);
+        enter(&b, 0, 0);
+        long w = count(e);
+        get(&b);
+        long x = count(e);
+        printf(" counts %ld, again %ld, asked %ld;", v, w, x), look("has", &b), puts("");
+        if (k == 1)
+            waitpid(pid, 0, 0);
+        close(b.fd), close(e), close(s[0]), close(s[1]);
+    }
+}
+static volatile int pausing, stop, stale;
+static struct ring busy;
+static void *watches(void *p) {
+    struct pollfd f = {busy.fd, POLLIN};
+    while (!stop) {
+        poll(&f, 1, 20);
+        // `pausing` counts the rounds; 0 outside of pauses.
+        int was = pausing;
+        if (was && (usleep(1000), pausing == was) && poll(&f, 1, 0) && pausing == was)
+            stale++;
+    }
+    return p;
+}
+static void raced(void) {
+    static char c[8];
+    int s[2];
+    pthread_t t;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&busy, DEFER), pthread_create(&t, 0, watches, 0);
+    for (int i = 0; i < 150; i++) {
+        struct io_uring_sqe *q = next(&busy, IORING_OP_RECV, s[0], 1);
+        q->addr = (long)c, q->len = 1;
+        if (i % 50 == 0 && !fork()) {
+            for (int j = 0; j < 50; j++)
+                usleep(7000), write(s[1], "x", 1);
+            _exit(0);
+        }
+        enter(&busy, 1, 1), __atomic_store_n(U(&busy, cq_off.head), *U(&busy, cq_off.tail), __ATOMIC_RELEASE), pausing = i + 1, usleep(4000), pausing = 0;
+    }
+    stop = 1, pthread_join(t, 0), printf("  another thread's polls with nothing there: %s\n", stale ? "some" : "none"), close(busy.fd);
+    while (wait(0) > 0)
+        ;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "sleep"))
+        return usleep(500000);
+    if (argc > 1 && !strcmp(argv[1], "say"))
+        return puts("  the program runs");
     static const struct {
         const char *name;
         unsigned a, b;
@@ -175,6 +343,6 @@ int main(void) {
             alarm(0), t = ms() - t, printf("  %s: %d%s,", what[how], n, t > 500 ? " late" : ""), look("this", &a), look("the other", &b), puts("");
             (void)ev, waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(e), close(ep), munmap(a.q, 8192), munmap(b.q, 8192), munmap(a.s, 4096), munmap(b.s, 4096);
         }
-    idle(), tells();
+    idle(), tells(), puts("case: a ring shared with a child"), shared(), issuers(), puts("case: the submitter exits"), gone(0), puts("case: it executes a program"), gone(1), linked(), puts("case: entered without IORING_ENTER_GETEVENTS"), asks(), puts("case: its eventfd"), told(), puts("case: a look as the work runs"), raced();
     puts("TEST PASS uringtwo");
 }
