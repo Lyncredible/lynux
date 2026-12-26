@@ -7,6 +7,7 @@
 //! address and the received destination and hop limit are ours to see.
 use super::NetNs;
 use super::icmperr::{Errors, MSG_ERRQUEUE, Sends};
+use super::mcast::Mc;
 use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
@@ -46,8 +47,6 @@ struct St {
     port: u16,
     /// The source since a connect.
     local: Option<IpAddress>,
-    /// IPV6_MULTICAST_IF.
-    group: u32,
     recvttl: bool,
     head: Header,
 }
@@ -60,6 +59,8 @@ pub struct IcmpSocket {
     ns: Arc<NetNs>,
     ino: u64,
     st: SpinLock<St>,
+    /// Its IPv6 groups and options for them.
+    mc: Arc<Mc>,
     /// Echo replies taken from the stack, not yet read: ICMP message,
     /// source, hop limit.
     pending: SpinLock<VecDeque<Reply>>,
@@ -87,11 +88,13 @@ impl IcmpSocket {
     pub fn new(v6: bool) -> Arc<IcmpSocket> {
         let timeouts = super::timeout::Timeouts::default();
         let errors = Arc::new(Errors::new(v6, &timeouts.opts));
+        let ns = super::current();
         Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
-            timeouts,
             v6,
-            ns: super::current(),
+            mc: Mc::new(ns.id, false, v6, timeouts.opts.bound.clone()),
+            timeouts,
+            ns,
             ino: crate::fs::procfs_ino(),
             st: SpinLock::new(St::default()),
             pending: SpinLock::new(VecDeque::new()),
@@ -377,7 +380,7 @@ impl SocketOps for IcmpSocket {
         }
         if self.v6 {
             // ip6_datagram_connect
-            let group = self.st.lock().group;
+            let group = self.mc.st.lock().oif6;
             self.timeouts.opts.take_scope(&addr, true, group)?;
         }
         let (ip, port) = self.ip_of(addr)?;
@@ -444,7 +447,7 @@ impl SocketOps for IcmpSocket {
         }
         if let IpAddress::Ipv6(a) = dest {
             if oif == 0 && a.is_multicast() {
-                oif = self.st.lock().group;
+                oif = self.mc.st.lock().oif6;
             }
             if oif == 0 && super::scope::needs_scope(a) {
                 return Err(EINVAL);
@@ -476,8 +479,16 @@ impl SocketOps for IcmpSocket {
         }
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
+        let mut head = head;
+        if self.v6 && dest.is_multicast() {
+            head.ttl = self.mc.st.lock().hops6;
+        }
         let pkt = packet(src, dest, head, &mut icmp);
-        let meta = super::rxmeta::raw_meta(&pkt, &flow, self.timeouts.opts.sent());
+        let sent = self.timeouts.opts.sent();
+        let meta = super::rxmeta::raw_meta(&pkt, &flow, sent);
+        if !self.mc.send6(&self.ns, dest, &pkt, &flow, sent)? {
+            return Ok(buf.len());
+        }
         wait(self.timeouts.send.deadline(), || {
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
@@ -563,6 +574,9 @@ impl SocketOps for IcmpSocket {
     }
 
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        if self.v6 && level == 41 && super::mcast::is_opt6(name) {
+            return self.mc.set6(&self.ns, false, name, v);
+        }
         let iv = v
             .get(..4)
             .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
@@ -575,8 +589,7 @@ impl SocketOps for IcmpSocket {
             return r;
         }
         match (level, name) {
-            (41, 17) if self.v6 => st.group = self.ns.group_if(v)?, // IPV6_MULTICAST_IF
-            (0, 12) | (41, 51) => st.recvttl = iv != 0,             // IP_RECVTTL, IPV6_RECVHOPLIMIT
+            (0, 12) | (41, 51) => st.recvttl = iv != 0, // IP_RECVTTL, IPV6_RECVHOPLIMIT
             (0, _) | (41, _) => self.errors.set_option(level, name, v)?,
             (1, _) => {} // accepted, no effect
             _ => return Err(ENOPROTOOPT),
@@ -584,6 +597,9 @@ impl SocketOps for IcmpSocket {
         Ok(())
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        if self.v6 && level == 41 && super::mcast::is_opt6(name) {
+            return self.mc.get6(name);
+        }
         let st = self.st.lock();
         if let Some(v) = st.head.get(self.v6, level, name) {
             return Ok(v);
@@ -603,7 +619,6 @@ impl SocketOps for IcmpSocket {
             (1, 7) | (1, 8) => int_opt(64 * 1024),
             (1, 38) => int_opt(if self.v6 { 58 } else { 1 }), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }), // SO_DOMAIN
-            (41, 17) if self.v6 => int_opt(st.group as i32),
             (0, 12) | (41, 51) => int_opt(st.recvttl as i32),
             _ => int_opt(0),
         })

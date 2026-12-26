@@ -15,6 +15,7 @@
 //! For IPv6 it is the same, but a member on any interface hears the group.
 //! An AF_INET6 socket also takes IPv4's, unless it is limited to IPv6.
 
+use super::socket::{AF_INET6, int_opt};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -30,6 +31,14 @@ pub const MAX_MEMBERSHIPS: usize = 20;
 pub const MAX_SOURCES: usize = 10;
 /// Bytes queued per socket before further datagrams are dropped.
 const QUEUE_BYTES: usize = 128 * 1024;
+const IPV6_MULTICAST_IF: i32 = 17;
+const IPV6_MULTICAST_HOPS: i32 = 18;
+const IPV6_MULTICAST_LOOP: i32 = 19;
+const IPV6_ADD_MEMBERSHIP: i32 = 20;
+const IPV6_DROP_MEMBERSHIP: i32 = 21;
+const IPV6_MULTICAST_ALL: i32 = 29;
+const MCAST_JOIN_GROUP: i32 = 42;
+const MCAST_LEAVE_GROUP: i32 = 45;
 const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
 
 pub struct Dgram {
@@ -214,7 +223,7 @@ impl State {
 /// path (under the stack lock) can reach it without the socket's locks.
 pub struct Mc {
     ns: u64,
-    /// A UDP socket; others only keep options.
+    /// A UDP socket; others get nothing from here.
     udp: bool,
     device: Device,
     pub st: SpinLock<State>,
@@ -240,13 +249,169 @@ impl Mc {
         all.push(Arc::downgrade(&m));
         m
     }
+
+    /// IPv6 multicast options of an AF_INET6 socket, as Linux's
+    /// ipv6_setsockopt and ipv6_sock_mc_join / _drop. Memberships are kept
+    /// (and listed in /proc/net/igmp6).
+    pub fn set6(&self, ns: &super::NetNs, stream: bool, name: i32, val: &[u8]) -> KResult<()> {
+        let int = || -> KResult<i32> {
+            if val.len() < 4 {
+                return Err(EINVAL);
+            }
+            Ok(i32::from_le_bytes(val[..4].try_into().unwrap()))
+        };
+        let (join, group, ifindex) = match name {
+            IPV6_MULTICAST_LOOP => {
+                let v = int()?;
+                if v != 0 && v != 1 {
+                    return Err(EINVAL);
+                }
+                self.st.lock().loop6 = v == 1;
+                return Ok(());
+            }
+            IPV6_MULTICAST_HOPS => {
+                if stream {
+                    return Err(ENOPROTOOPT);
+                }
+                let v = int()?;
+                if !(-1..=255).contains(&v) {
+                    return Err(EINVAL);
+                }
+                self.st.lock().hops6 = if v == -1 { 1 } else { v as u8 };
+                return Ok(());
+            }
+            IPV6_MULTICAST_ALL => {
+                let v = int()?;
+                self.st.lock().all6 = v != 0;
+                return Ok(());
+            }
+            IPV6_MULTICAST_IF => {
+                if stream {
+                    return Err(ENOPROTOOPT);
+                }
+                let v = ns.group_if(val)?;
+                self.st.lock().oif6 = v;
+                return Ok(());
+            }
+            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
+                // struct ipv6_mreq.
+                if val.len() < 20 {
+                    return Err(EINVAL);
+                }
+                if stream {
+                    return Err(EPROTO);
+                }
+                let g: [u8; 16] = val[..16].try_into().unwrap();
+                let i = u32::from_le_bytes(val[16..20].try_into().unwrap());
+                (name == IPV6_ADD_MEMBERSHIP, Ipv6Addr::from(g), i)
+            }
+            // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: struct group_req.
+            _ => {
+                if val.len() < 136 {
+                    return Err(EINVAL);
+                }
+                if u16::from_le_bytes([val[8], val[9]]) != AF_INET6 {
+                    return Err(EADDRNOTAVAIL);
+                }
+                let i = u32::from_le_bytes(val[..4].try_into().unwrap());
+                let g: [u8; 16] = val[16..32].try_into().unwrap();
+                (name == MCAST_JOIN_GROUP, Ipv6Addr::from(g), i)
+            }
+        };
+        if !group.is_multicast() {
+            return Err(EINVAL);
+        }
+        let mut m = self.st.lock();
+        // Linux's list is newest first: a leave with ifindex 0 drops the
+        // newest matching join.
+        let pos = m
+            .groups6
+            .iter()
+            .rposition(|&(g, d)| g == group && (ifindex == 0 || d == ifindex));
+        if !join {
+            m.groups6.remove(pos.ok_or(EADDRNOTAVAIL)?);
+            return Ok(());
+        }
+        if pos.is_some() {
+            return Err(EADDRINUSE);
+        }
+        // sock_kmalloc of 56 bytes each within optmem_max (131072), before
+        // the interface lookup.
+        if m.groups6.len() >= 2340 {
+            return Err(ENOMEM);
+        }
+        // ip6_mc_find_dev: the interface, or by route (an up interface
+        // other than lo: the ff00::/8 route).
+        let dev = {
+            let links = ns.links.lock();
+            if ifindex != 0 {
+                links.iter().find(|l| l.index == ifindex).map(|l| l.index)
+            } else {
+                links
+                    .iter()
+                    .find(|l| l.up && l.flags & super::IFF_LOOPBACK == 0)
+                    .map(|l| l.index)
+            }
+        }
+        .ok_or(ENODEV)?;
+        // Not holding this socket's state while joining6 looks at the
+        // others'; a concurrent join of the same group is caught after.
+        drop(m);
+        joining6(ns.id, dev, group);
+        let mut m = self.st.lock();
+        if m.groups6.iter().any(|&(g, d)| g == group && d == dev) {
+            return Err(EADDRINUSE);
+        }
+        m.groups6.push((group, dev));
+        Ok(())
+    }
+
+    pub fn get6(&self, name: i32) -> KResult<Vec<u8>> {
+        let m = self.st.lock();
+        Ok(match name {
+            IPV6_MULTICAST_HOPS => int_opt(m.hops6 as i32),
+            IPV6_MULTICAST_LOOP => int_opt(m.loop6 as i32),
+            IPV6_MULTICAST_IF => int_opt(m.oif6 as i32),
+            IPV6_MULTICAST_ALL => int_opt(m.all6 as i32),
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+}
+
+impl Mc {
+    /// Before raw or ping packet `pkt` goes to `dest`: loop it back if it is
+    /// for an IPv6 group. Returns whether it goes on the wire.
+    pub fn send6(
+        &self,
+        ns: &super::NetNs,
+        dest: IpAddress,
+        pkt: &[u8],
+        flow: &super::rules::Flow,
+        sent: super::rxmeta::Sent,
+    ) -> KResult<bool> {
+        if !matches!(dest, IpAddress::Ipv6(g) if g.is_multicast()) {
+            return Ok(true);
+        }
+        let dev = ns.way6(flow)?.oif;
+        let looped = self.st.lock().loop6;
+        Ok(ns.with(|s| loop_packet(s, pkt, dev, looped, sent)))
+    }
+}
+
+/// Whether `name` is an IPv6 option for `Mc::set6` and `get6`.
+pub fn is_opt6(name: i32) -> bool {
+    matches!(
+        name,
+        IPV6_MULTICAST_IF
+            ..=IPV6_DROP_MEMBERSHIP | IPV6_MULTICAST_ALL | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP
+    )
 }
 
 fn members(ns: u64) -> Vec<Arc<Mc>> {
     ALL.lock()
         .iter()
         .filter_map(|w| w.upgrade())
-        .filter(|m| m.ns == ns && m.udp)
+        .filter(|m| m.ns == ns)
         .collect()
 }
 
@@ -401,7 +566,8 @@ pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     let mut n = 0;
     for m in &socks {
         let mut st = m.st.lock();
-        let ok = st.port == d.port
+        let ok = m.udp
+            && st.port == d.port
             && (m.device.get() == 0 || m.device.get() == d.ifindex)
             && st.only.is_none_or(|v| v == d.to.version())
             && st.bound.is_none_or(|b| b == d.to)
@@ -436,7 +602,29 @@ pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     Some(n)
 }
 
-/// `intercept` for IPv6. Extension headers are left to the stack.
+/// Queue a copy of a raw or ping socket's IPv6 packet to a group, sent out of
+/// interface `ifindex`, for this host if `looped` and it hears the group.
+/// Returns whether the packet goes on the wire too (ip6_finish_output2).
+pub fn loop_packet(
+    s: &mut super::Stack,
+    pkt: &[u8],
+    ifindex: u32,
+    looped: bool,
+    sent: super::rxmeta::Sent,
+) -> bool {
+    let g = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap());
+    if !g.is_multicast() {
+        return true; // The caller's own header (IPV6_HDRINCL) says so.
+    }
+    let looped = looped && joined6(&members(s.dev.tx.ns_id), g, ifindex, &s.dev.tx.local6);
+    if looped {
+        s.dev.loop_group(pkt, sent);
+    }
+    ifindex != 1 && g.octets()[1] & 15 > 1 && !(looped && pkt[7] == 0)
+}
+
+/// `intercept` for IPv6: also takes what is for groups this host doesn't
+/// hear. UDP behind extension headers is left to the stack.
 fn intercept6(
     ns: u64,
     ip: &[u8],
@@ -447,8 +635,11 @@ fn intercept6(
     let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
     let addr = |o: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&ip[o..o + 16]).unwrap());
     let (src, dst) = (addr(8), addr(24));
-    if ip[0] >> 4 != 6 || ip[6] != 17 || !dst.is_multicast() || src.is_multicast() {
+    if ip[0] >> 4 != 6 || !dst.is_multicast() || src.is_multicast() {
         return false;
+    }
+    if ip[6] != 17 {
+        return !joined6(&members(ns), dst, ifindex, own);
     }
     let Some(udp) = ip.get(40..40 + len).filter(|u| u.len() >= 8) else {
         return true;

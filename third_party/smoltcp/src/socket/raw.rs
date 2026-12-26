@@ -98,6 +98,16 @@ pub struct Socket<'a> {
     tx_waker: WakerRegistration,
 }
 
+/// Lynux: IPv6 to a group, which who reads the socket sorts out.
+fn to_group(ip_repr: &IpRepr) -> bool {
+    match ip_repr.dst_addr() {
+        #[cfg(feature = "proto-ipv6")]
+        IpAddress::Ipv6(a) => a.is_multicast(),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
 impl<'a> Socket<'a> {
     /// Create a raw IP socket bound to the given IP version and datagram protocol,
     /// with the given buffers.
@@ -369,7 +379,7 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn accepts(&self, ip_repr: &IpRepr) -> bool {
         if self.send_only
-            || self.own.is_some_and(|a| a != ip_repr.dst_addr())
+            || (self.own).is_some_and(|a| a != ip_repr.dst_addr() && !to_group(ip_repr))
             || self.peer.is_some_and(|a| a != ip_repr.src_addr())
         {
             return false;

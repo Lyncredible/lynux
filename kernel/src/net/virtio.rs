@@ -159,6 +159,8 @@ pub struct TxQueue {
     mac: [u8; 6],
     /// Frames addressed to ourselves, delivered back to the stack (loopback).
     pub looped: VecDeque<Vec<u8>>,
+    /// Frames to IPv6 groups for this host, as if heard on the NIC.
+    groups: VecDeque<(Vec<u8>, Sent)>,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
     /// IPv6 addresses on the stack.
@@ -444,6 +446,17 @@ impl VirtioNet {
         });
     }
 
+    /// Queue a copy of IPv6 packet `p` to a group for ourselves
+    /// (ip6_dev_loopback_xmit).
+    pub fn loop_group(&mut self, p: &[u8], sent: Sent) {
+        let mut f = Vec::with_capacity(ETH + p.len());
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(&self.mac);
+        f.extend_from_slice(&[0x86, 0xdd]);
+        f.extend_from_slice(p);
+        self.tx.groups.push_back((f, sent));
+    }
+
     /// Test hook: deliver IP packet `p` to the stack as if it had arrived.
     pub fn inject_ip(&mut self, p: &[u8]) {
         let mut f = Vec::with_capacity(14 + p.len());
@@ -459,7 +472,7 @@ impl VirtioNet {
     }
 
     pub fn looped_pending(&self) -> bool {
-        !self.tx.looped.is_empty()
+        !self.tx.looped.is_empty() || !self.tx.groups.is_empty()
     }
 
     /// A device that only loops back frames to itself (a namespace's lo).
@@ -478,6 +491,7 @@ impl VirtioNet {
                 free: Vec::new(),
                 mac,
                 looped: VecDeque::new(),
+                groups: VecDeque::new(),
                 local: Vec::new(),
                 local6: Vec::new(),
                 broadcast: Vec::new(),
@@ -545,6 +559,7 @@ impl VirtioNet {
                     free,
                     mac,
                     looped: VecDeque::new(),
+                    groups: VecDeque::new(),
                     local: Vec::new(),
                     local6: Vec::new(),
                     broadcast: Vec::new(),
@@ -1017,6 +1032,9 @@ impl phy::Device for VirtioNet {
                 }
                 super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
                 f
+            } else if let Some((f, by)) = self.tx.groups.pop_front() {
+                sent = by;
+                f
             } else {
                 let rx = self.rx.as_mut()?;
                 let (id, len) = rx.pop_used()?;
@@ -1041,7 +1059,7 @@ impl phy::Device for VirtioNet {
             };
             // IPv6 fragments are reassembled here (smoltcp doesn't).
             if let Some(f) = self.tx.reasm.offer(f) {
-                // Multicast UDP goes to every member socket, not to smoltcp
+                // Multicast for nobody here ends here, and UDP goes to every member socket, not to smoltcp
                 // (each copy carrying its header fields).
                 let dev = if looped { 1 } else { 2 };
                 let (all, own) = (&self.tx.broadcast, &self.tx.local6);
