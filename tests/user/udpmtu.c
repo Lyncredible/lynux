@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/errqueue.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
@@ -138,10 +139,52 @@ static void others(void) {
     }
     close(s);
 }
+// By a device that isn't the route's; lo still has its own MTU.
+static void devices(void) {
+    int sizes[] = {1472, 1473, 3000, 65507, 65508};
+    const char *to[] = {"224.0.0.1", "224.0.0.1", "224.0.0.1", "127.0.0.1", "127.0.0.1", "10.0.2.15"};
+    const char *by[] = {"", "lo", "eth0", "", "bound to eth0", ""};
+    for (int i = 0; i < 6; i++)
+        for (int d = 0; d < 3; d += 2) {
+            int s = make(UDP, 0, 0);
+            struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7777), .sin_addr = {inet_addr(to[i])}};
+            struct ip_mreqn m = {.imr_ifindex = i < 3 && *by[i] ? if_nametoindex(by[i]) : 0};
+            if (m.imr_ifindex)
+                setsockopt(s, 0, IP_MULTICAST_IF, &m, sizeof m);
+            if (i > 3 && *by[i] && setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, "eth0", 5))
+                printf("  bind %s\n", err(-1));
+            opt(s, 0, 10, d), opt(s, 0, 11, 1);
+            printf("  %s, %s, discover %d:", to[i], by[i], d);
+            for (int k = 0; k < 5; k++) {
+                printf(" %s", err(sendto(s, big, sizes[k], 0, (void *)&a, sizeof a)));
+                usleep(5000);
+            }
+            puts("");
+            queue(s);
+            close(s);
+        }
+}
 int main(void) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     struct ifreq q = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     ioctl(s, SIOCSIFFLAGS, &q);
+    // A device other than lo; its address is 10.0.2.15 on both kernels.
+    struct ifreq e = {.ifr_name = "eth0"};
+    if (!ioctl(s, SIOCGIFFLAGS, &e)) {
+        e.ifr_flags |= IFF_UP;
+        ioctl(s, SIOCSIFFLAGS, &e);
+        struct sockaddr_in in = {.sin_family = AF_INET, .sin_addr = {inet_addr("10.0.2.15")}};
+        memcpy(&e.ifr_addr, &in, sizeof in), ioctl(s, SIOCSIFADDR, &e);
+        in.sin_addr.s_addr = inet_addr("255.255.255.0");
+        memcpy(&e.ifr_netmask, &in, sizeof in), ioctl(s, SIOCSIFNETMASK, &e);
+        struct rtentry r = {.rt_flags = RTF_UP | RTF_GATEWAY};
+        struct sockaddr_in *g = (void *)&r.rt_gateway;
+        r.rt_dst.sa_family = r.rt_genmask.sa_family = g->sin_family = AF_INET, g->sin_addr.s_addr = inet_addr("10.0.2.2");
+        ioctl(s, SIOCADDRT, &r);
+        usleep(200000);
+        puts("devices");
+        devices();
+    }
     q.ifr_mtu = 1500;
     printf("mtu %s\n", err(ioctl(s, SIOCSIFMTU, &q)));
     int f = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);

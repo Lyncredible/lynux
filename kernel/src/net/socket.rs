@@ -1624,10 +1624,7 @@ impl InetSocket {
         let mut ctl = self.send_ctl(v6, extra)?;
         let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
         // With the UDP header.
-        let fits = |flow: &Flow| {
-            let mtu = self.ns.path_mtu(dest.addr, flow);
-            self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag)
-        };
+        let fits = |mtu: u32| self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag);
         let given = ctl.src;
         if ctl.src.is_none() && ctl.oif == 0 {
             // Connected: from the address picked then (inet_saddr).
@@ -1648,7 +1645,12 @@ impl InetSocket {
             && g.is_multicast()
             && !self.v6
         {
-            fits(&self.flow(&self.st.lock(), dest, ctl.oif))?;
+            let bound = self.st.lock().bound;
+            let dev = match ctl.oif {
+                0 => self.mc_out(g, bound)?.0,
+                dev => dev,
+            };
+            fits(self.ns.dev_mtu(dev, true))?;
             if let Some(e) = self.errors.take() {
                 return Err(e);
             }
@@ -1660,7 +1662,7 @@ impl InetSocket {
         if let Some(dev) = self.broadcast(dest.addr, ctl.oif)?
             && let IpAddress::Ipv4(a) = dest.addr
         {
-            fits(&self.flow(&self.st.lock(), dest, dev))?;
+            fits(self.ns.dev_mtu(dev, true))?;
             if let Some(e) = self.errors.take() {
                 return Err(e);
             }
@@ -1702,7 +1704,10 @@ impl InetSocket {
             match self.oif_route(dest.addr, &mut ctl, &flow)? {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
-                OifRoute::Lost => return self.send_lost(buf.len()),
+                OifRoute::Lost => {
+                    fits(self.ns.path_mtu(dest.addr, &flow))?;
+                    return self.send_lost(buf.len());
+                }
             }
             if let Some(a) = ctl.src {
                 self.lo.take(&self.ns, a)?;
@@ -1721,7 +1726,7 @@ impl InetSocket {
         if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
-        fits(&flow)?;
+        fits(self.ns.path_mtu(dest.addr, &flow))?;
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
             return self.send_lost(buf.len());
         }

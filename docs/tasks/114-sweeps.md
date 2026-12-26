@@ -159,4 +159,4 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   and IP_MTU on UDP, raw and ping sockets. Test `udpmtu` matches Linux. No
   path MTU is learnt from ICMP errors or taken from a route's metrics.
 - [ ] IPv6 extension headers in the packet an ICMP error quotes aren't
-  skipped.
+  skipped. SO_BINDTODEVICE isn't looked at when an error finds its socket.

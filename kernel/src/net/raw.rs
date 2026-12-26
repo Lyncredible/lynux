@@ -354,7 +354,8 @@ impl RawSocket {
         };
         let (to, mtu) = (IpEndpoint::new(dest, port), self.mtu(st, dest, oif));
         if st.hdrincl {
-            if buf.len() > mtu as usize {
+            // More than a packet can have never fits the stack's buffer.
+            if buf.len() > (mtu as usize).min(40 + 65535) {
                 self.errors.too_long(to, mtu);
                 return Err(EMSGSIZE);
             }
