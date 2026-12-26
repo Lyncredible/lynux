@@ -250,6 +250,8 @@ pub struct NetNs {
     /// (fs::procfs's net table); every namespace starts at the defaults.
     pub sysctl:
         SpinLock<alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>>,
+    /// The interfaces' neighbour settings that were set themselves.
+    neigh_own: SpinLock<alloc::collections::BTreeSet<alloc::string::String>>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -408,6 +410,7 @@ impl NetNs {
             addrs_made: core::sync::atomic::AtomicU64::new(0),
             notes: SpinLock::new(Vec::new()),
             asks: SpinLock::new(Vec::new()),
+            neigh_own: Default::default(),
             sending: SpinLock::new(()),
             rules: SpinLock::new(rules::first()),
             fib: SpinLock::new(fib::Fib::default()),

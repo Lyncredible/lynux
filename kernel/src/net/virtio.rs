@@ -182,6 +182,8 @@ pub struct TxQueue {
     waiting: alloc::collections::BTreeMap<u32, VecDeque<Vec<u8>>>,
     /// The size of all of them.
     held: usize,
+    /// How much may wait for an IPv4 and an IPv6 neighbour (unres_qlen_bytes).
+    pub unres: [usize; 2],
 }
 
 /// What a frame that waits counts for (about its truesize).
@@ -225,7 +227,7 @@ impl TxQueue {
     /// as fit unres_qlen_bytes, without the oldest. All together get no more
     /// than `ALL`; on Linux it is the sockets' send buffers that end it.
     fn hold(&mut self, id: u32, frame: Vec<u8>) {
-        const ROOM: usize = 212992;
+        let room = self.unres[!is_ip4(&frame) as usize];
         const ALL: usize = 4 << 20;
         let size = held_size(&frame);
         let q = self.waiting.entry(id).or_default();
@@ -236,7 +238,7 @@ impl TxQueue {
         q.push_back(frame);
         self.held += size;
         let mut all: usize = q.iter().map(|f| held_size(f)).sum();
-        while all > ROOM && q.len() > 1 {
+        while all > room && q.len() > 1 {
             let size = q.pop_front().map_or(0, |f| held_size(&f));
             all -= size;
             self.held -= size;
@@ -487,6 +489,7 @@ impl VirtioNet {
                 notes: VecDeque::new(),
                 waiting: Default::default(),
                 held: 0,
+                unres: [212992; 2],
                 sent: Sent::default(),
             },
         }
@@ -553,6 +556,7 @@ impl VirtioNet {
                     notes: VecDeque::new(),
                     waiting: Default::default(),
                     held: 0,
+                    unres: [212992; 2],
                     sent: Sent::default(),
                 },
             })

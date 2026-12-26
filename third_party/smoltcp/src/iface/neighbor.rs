@@ -28,20 +28,53 @@ pub const LEARNED: u32 = 0x10;
 pub const ROUTER: u32 = 0x80;
 pub const MANAGED: u32 = 0x100;
 
-const REACHABLE_TIME: Duration = Duration::from_secs(30);
-const DELAY_PROBE_TIME: Duration = Duration::from_secs(5);
-const RETRANS_TIME: Duration = Duration::from_secs(1);
-const LOCKTIME: Duration = Duration::from_secs(1);
-const STALE_TIME: Duration = Duration::from_secs(60);
-const MANAGED_TIME: Duration = Duration::from_secs(5);
-const GC_TIME: Duration = Duration::from_secs(15);
-/// Requests to the known address, then to all.
-const UCAST: u32 = 3;
-const MCAST: u32 = 3;
-/// From how many entries of a family on old ones go, and how many there may
-/// be (gc_thresh1, 3).
-const FEW: usize = 128;
-const MOST: usize = 1024;
+/// The settings of a family (struct neigh_parms, and the table's own).
+#[derive(Debug, Clone, Copy)]
+pub struct Params {
+    pub reachable: Duration,
+    pub delay: Duration,
+    pub retrans: Duration,
+    pub locktime: Duration,
+    pub stale: Duration,
+    /// How often managed ones are asked for.
+    pub interval: Duration,
+    /// Requests to the known address, by the listeners of notifications, to
+    /// all, and to all for one that was known.
+    pub ucast: u32,
+    pub app: u32,
+    pub mcast: u32,
+    pub mcast_again: u32,
+    /// From how many entries on old ones go in time, go at once, and none
+    /// is added (gc_thresh1, 2, 3).
+    pub limits: [usize; 3],
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            reachable: Duration::from_secs(30),
+            delay: Duration::from_secs(5),
+            retrans: Duration::from_secs(1),
+            locktime: Duration::from_secs(1),
+            stale: Duration::from_secs(60),
+            interval: Duration::from_secs(5),
+            ucast: 3,
+            app: 0,
+            mcast: 3,
+            mcast_again: 0,
+            limits: [128, 512, 1024],
+        }
+    }
+}
+
+fn of(addr: &IpAddress) -> usize {
+    match addr {
+        IpAddress::Ipv4(_) => 0,
+        #[allow(unreachable_patterns)]
+        _ => 1,
+    }
+}
+
 /// How many of all kinds. Linux has no such limit.
 const ALL: usize = 6144;
 
@@ -72,6 +105,8 @@ pub struct Neighbor {
 pub struct Told {
     /// It is gone.
     pub gone: bool,
+    /// The listeners are asked for it (neigh_app_ns).
+    pub asks: bool,
     pub neighbor: Neighbor,
     /// Who made it.
     pub pid: u32,
@@ -143,10 +178,12 @@ pub struct Neighbors {
     last: u32,
     /// No timer is due before.
     soonest: Option<Instant>,
-    managed: Instant,
-    gc: Instant,
-    /// How long one is reachable: random, so that hosts don't ask in step.
-    reachable: Duration,
+    /// Of each family from here: IPv4, IPv6.
+    managed: [Instant; 2],
+    gc: [Instant; 2],
+    forced: [Instant; 2],
+    params: [Params; 2],
+    seed: u32,
 }
 
 impl Neighbor {
@@ -173,13 +210,14 @@ impl Neighbor {
     fn tell(&self, told: &mut Vec<Told>, gone: bool, pid: u32) {
         told.push(Told {
             gone,
+            asks: false,
             neighbor: self.clone(),
             pid,
         });
     }
 
     /// Something is sent to it (neigh_event_send).
-    fn event(&mut self, now: Instant) {
+    fn event(&mut self, now: Instant, p: &Params) {
         self.used = now;
         if self.is(nud::CONNECTED | nud::DELAY | nud::PROBE | nud::INCOMPLETE) {
             return;
@@ -187,30 +225,32 @@ impl Neighbor {
         self.updated = now;
         if self.is(nud::STALE) {
             self.state = nud::DELAY;
-            self.timer = Some(now + DELAY_PROBE_TIME);
+            self.timer = Some(now + p.delay);
+        } else if p.mcast == 0 && p.app == 0 {
+            self.state = nud::FAILED;
         } else {
             self.state = nud::INCOMPLETE;
-            self.probes = UCAST;
+            self.probes = p.ucast;
             self.timer = Some(now);
         }
     }
 
     /// Its timer ran out (neigh_timer_handler). Whether to ask for it, and
     /// whether to tell of a change.
-    fn expire(&mut self, now: Instant, reachable: Duration) -> (bool, bool) {
+    fn expire(&mut self, now: Instant, reachable: Duration, p: &Params) -> (bool, bool) {
         self.timer = None;
         let mut tell = false;
         if !self.is(nud::IN_TIMER) {
             return (false, false);
         }
-        let mut next = now + RETRANS_TIME;
+        let mut next = now + p.retrans;
         if self.is(nud::REACHABLE) {
             if now <= self.confirmed + reachable {
                 next = self.confirmed + reachable;
-            } else if now <= self.used + DELAY_PROBE_TIME {
+            } else if now <= self.used + p.delay {
                 self.state = nud::DELAY;
                 self.updated = now;
-                next = now + DELAY_PROBE_TIME;
+                next = now + p.delay;
             } else {
                 self.state = nud::STALE;
                 self.updated = now;
@@ -219,7 +259,7 @@ impl Neighbor {
         } else if self.is(nud::DELAY) {
             self.updated = now;
             tell = true;
-            if now <= self.confirmed + DELAY_PROBE_TIME {
+            if now <= self.confirmed + p.delay {
                 self.state = nud::REACHABLE;
                 next = self.confirmed + reachable;
             } else {
@@ -228,10 +268,11 @@ impl Neighbor {
             }
         }
         let most = if self.is(nud::PROBE) {
-            UCAST
+            p.mcast_again
         } else {
-            UCAST + MCAST
+            p.mcast
         };
+        let most = (p.ucast.saturating_add(p.app)).saturating_add(most);
         let asks = self.is(nud::INCOMPLETE | nud::PROBE);
         if asks && self.probes >= most {
             self.state = nud::FAILED;
@@ -245,17 +286,35 @@ impl Neighbor {
 impl Neighbors {
     /// `seed`: any number.
     pub fn new(seed: u32) -> Self {
-        let base = REACHABLE_TIME.total_millis();
         Self {
             map: BTreeMap::new(),
             told: Vec::new(),
             settled: Vec::new(),
             last: 0,
             soonest: None,
-            managed: Instant::ZERO,
-            gc: Instant::ZERO,
-            reachable: Duration::from_millis(base / 2 + seed as u64 % base),
+            managed: [Instant::ZERO; 2],
+            gc: [Instant::ZERO; 2],
+            forced: [Instant::ZERO; 2],
+            params: Default::default(),
+            seed,
         }
+    }
+
+    /// The settings for IPv4 and IPv6.
+    pub fn set_params(&mut self, params: [Params; 2]) {
+        self.params = params;
+        if !self.map.is_empty() {
+            // An interval may have become shorter.
+            self.managed = [Instant::ZERO; 2];
+            self.wake(Some(Instant::ZERO));
+        }
+    }
+
+    /// How long one is reachable: random, so that hosts don't ask in step
+    /// (neigh_rand_reach_time).
+    fn reachable(&self, addr: &IpAddress) -> Duration {
+        let base = self.params[of(addr)].reachable.total_millis();
+        Duration::from_millis(base / 2 + self.seed as u64 % base.max(1))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Neighbor> {
@@ -280,19 +339,32 @@ impl Neighbors {
         self.soonest = [self.soonest, at].into_iter().flatten().min();
     }
 
-    /// Make room for another of the family of `addr` (neigh_forced_gc).
+    /// Make room for another of the family of `addr` (neigh_alloc,
+    /// neigh_forced_gc).
     fn room(&mut self, addr: &IpAddress, now: Instant) -> bool {
-        let v = addr.version();
-        let spare = |n: &Neighbor| n.addr.version() == v && n.is_spare();
-        if self.map.len() < MOST || self.map.values().filter(|n| spare(n)).count() < MOST {
+        const RECENT: Duration = Duration::from_secs(5);
+        let v = of(addr);
+        let [_, some, most] = self.params[v].limits;
+        let spare = |n: &Neighbor| of(&n.addr) == v && n.is_spare();
+        if self.map.len() < some.min(most) {
             return true;
         }
+        let count = self.map.values().filter(|n| spare(n)).count();
+        let full = count >= most;
+        if !full && (count < some || now <= self.forced[v] + RECENT) {
+            return true;
+        }
+        let mut left = count.saturating_sub(some);
         self.drop_if(|n| {
-            spare(n)
+            let go = left > 0
+                && spare(n)
                 && !n.is(nud::IN_TIMER)
-                && (n.is(nud::FAILED | nud::NOARP) || n.updated + Duration::from_secs(5) < now)
+                && (n.is(nud::FAILED | nud::NOARP) || n.updated + RECENT < now);
+            left -= go as usize;
+            go
         });
-        self.map.values().filter(|n| spare(n)).count() < MOST
+        self.forced[v] = now;
+        !full || left < count.saturating_sub(some)
     }
 
     /// Add `addr`, unless it is there. `fixed`: it is always at that address.
@@ -323,7 +395,7 @@ impl Neighbors {
             protocol: 0,
             kind,
             probes: 0,
-            confirmed: now - self.reachable * 2,
+            confirmed: now - self.reachable(&addr) * 2,
             used: now,
             updated: now,
             timer: None,
@@ -331,8 +403,7 @@ impl Neighbors {
             by: None,
         };
         self.map.insert(addr, n);
-        let chores = self.managed.min(self.gc);
-        self.wake(Some(chores));
+        self.wake(Some(self.chores_at()));
         true
     }
 
@@ -346,6 +417,7 @@ impl Neighbors {
         how: Update,
         now: Instant,
     ) -> Result<(), Refused> {
+        let (reachable, params) = (self.reachable(addr), self.params[of(addr)]);
         let Some(n) = self.map.get_mut(addr) else {
             return Ok(());
         };
@@ -412,7 +484,7 @@ impl Neighbors {
                 }
                 n.timer = match new {
                     _ if new & nud::IN_TIMER == 0 => None,
-                    _ if new & nud::REACHABLE != 0 => Some(now + self.reachable),
+                    _ if new & nud::REACHABLE != 0 => Some(now + reachable),
                     _ => Some(now),
                 };
                 n.state = new;
@@ -421,7 +493,7 @@ impl Neighbors {
             if to != n.lladdr {
                 n.lladdr = to;
                 if new & nud::CONNECTED == 0 {
-                    n.confirmed = now - REACHABLE_TIME * 2;
+                    n.confirmed = now - params.reachable * 2;
                 }
                 tell = true;
             }
@@ -445,8 +517,9 @@ impl Neighbors {
 
     /// Use `addr` without a packet (NTF_USE).
     pub fn touch(&mut self, addr: &IpAddress, now: Instant) {
+        let params = self.params[of(addr)];
         if let Some(n) = self.map.get_mut(addr) {
-            n.event(now);
+            n.event(now, &params);
             let timer = n.timer;
             self.wake(timer);
         }
@@ -469,13 +542,15 @@ impl Neighbors {
             .map(|s| s.1.0);
         let n = self.map.get_mut(&addr).unwrap();
         let was = n.timer;
-        n.event(now);
+        n.event(now, &self.params[of(&addr)]);
         let to = match (n.is_valid(), behind, n.waiting) {
             // The frames before it may not have left.
             (true, Some(id), _) => waiting(id),
             // An administrator may have set one like these.
             (true, None, _) if waiting_id(&n.lladdr.0).is_some() => NOWHERE,
             (true, None, _) => n.lladdr,
+            // Nobody may be asked.
+            (false, ..) if n.state == nud::FAILED => NOWHERE,
             (false, _, Some(id)) => waiting(id),
             (false, _, None) => {
                 self.last = (self.last + 1) & 0xff_ffff;
@@ -506,7 +581,7 @@ impl Neighbors {
 
     /// Whether what is known of `addr` is old enough to be replaced.
     pub(crate) fn is_settled(&self, addr: &IpAddress, now: Instant) -> bool {
-        self.get(addr).is_none_or(|n| now > n.updated + LOCKTIME)
+        self.get(addr).is_none_or(|n| now > n.updated + self.params[of(addr)].locktime)
     }
 
     /// A connection through the neighbor at `lladdr` works (dst_confirm).
@@ -551,28 +626,35 @@ impl Neighbors {
         self.drop_if(|n| !v4 || matches!(n.addr, IpAddress::Ipv4(_)));
     }
 
+    fn chores_at(&self) -> Instant {
+        *self.managed.iter().chain(&self.gc).min().unwrap()
+    }
+
     /// The periodic work: drop old entries, and look after managed ones.
     fn chores(&mut self, now: Instant) {
-        if now >= self.managed {
-            self.managed = now + MANAGED_TIME;
-            for n in self.map.values_mut().filter(|n| n.flags & MANAGED != 0) {
-                n.event(now);
-            }
-        }
-        if now >= self.gc {
-            self.gc = now + GC_TIME;
-            for v4 in [true, false] {
-                let of = |n: &Neighbor| matches!(n.addr, IpAddress::Ipv4(_)) == v4;
-                if self.map.values().filter(|n| of(n)).count() < FEW {
-                    continue;
+        const LEAST: Duration = Duration::from_millis(10);
+        for v in 0..2 {
+            let p = self.params[v];
+            if now >= self.managed[v] {
+                self.managed[v] = now + p.interval.max(LEAST);
+                let of = self.map.values_mut().filter(|n| of(&n.addr) == v);
+                for n in of.filter(|n| n.flags & MANAGED != 0) {
+                    n.event(now, &p);
                 }
-                self.drop_if(|n| {
-                    of(n)
-                        && n.is_spare()
-                        && !n.is(nud::IN_TIMER)
-                        && (n.is(nud::FAILED) || now > n.used.max(n.confirmed) + STALE_TIME)
-                });
             }
+            if now < self.gc[v] {
+                continue;
+            }
+            self.gc[v] = now + (p.reachable / 2).max(Duration::from_secs(1));
+            if self.map.values().filter(|n| of(&n.addr) == v).count() < p.limits[0] {
+                continue;
+            }
+            self.drop_if(|n| {
+                of(&n.addr) == v
+                    && n.is_spare()
+                    && !n.is(nud::IN_TIMER)
+                    && (n.is(nud::FAILED) || now > n.used.max(n.confirmed) + p.stale)
+            });
         }
     }
 
@@ -583,11 +665,18 @@ impl Neighbors {
             return ask;
         }
         self.chores(now);
+        let params = self.params;
+        let reach = params.map(|p| {
+            let base = p.reachable.total_millis();
+            Duration::from_millis(base / 2 + self.seed as u64 % base.max(1))
+        });
         for n in self.map.values_mut() {
             if n.timer.is_none_or(|t| t > now) {
                 continue;
             }
-            let (asks, tell) = n.expire(now, self.reachable);
+            let v = of(&n.addr);
+            let p = &params[v];
+            let (asks, tell) = n.expire(now, reach[v], p);
             if n.is(nud::FAILED) {
                 n.settle(&mut self.settled, Outcome::Unreached);
             }
@@ -595,16 +684,42 @@ impl Neighbors {
                 n.tell(&mut self.told, false, 0);
             }
             if asks {
+                let known = n.probes < p.ucast;
+                let app = !known && n.probes - p.ucast < p.app;
                 n.probes += 1;
-                let at = n.is(nud::PROBE).then_some(n.lladdr);
-                ask.push((n.addr, n.by, at));
+                if app {
+                    self.told.push(Told {
+                        gone: false,
+                        asks: true,
+                        neighbor: n.clone(),
+                        pid: 0,
+                    });
+                    continue;
+                }
+                let at = (known && n.is(nud::PROBE)).then_some(n.lladdr);
+                // One that an administrator made up: nobody is there.
+                if at.is_none_or(|a| waiting_id(&a.0).is_none()) {
+                    ask.push((n.addr, n.by, at));
+                }
             }
         }
         // Entries and their upkeep, if any.
-        let chores = (!self.map.is_empty()).then(|| self.managed.min(self.gc));
+        let chores = (!self.map.is_empty()).then(|| self.chores_at());
         let timers = self.map.values().filter_map(|n| n.timer);
         self.soonest = timers.chain(chores).min();
         ask
+    }
+
+    /// These of `due` couldn't be asked for: try again soon.
+    pub(crate) fn unasked(&mut self, asks: &[Solicit], now: Instant) {
+        let soon = now + Duration::from_millis(10);
+        for (addr, ..) in asks {
+            if let Some(n) = self.map.get_mut(addr) {
+                n.probes = n.probes.saturating_sub(1);
+                n.timer = Some(soon);
+            }
+        }
+        self.wake(Some(soon));
     }
 
     pub(crate) fn poll_at(&self) -> Option<Instant> {

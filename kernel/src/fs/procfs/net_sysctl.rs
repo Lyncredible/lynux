@@ -184,6 +184,12 @@ fn store(path: &str, new: String) -> KResult<()> {
         Vec::new()
     };
     let ns = crate::net::current();
+    let parts: Vec<&str> = path.split('/').collect();
+    if let [fam, "neigh", dev, key] = parts[..] {
+        let v = new.parse().map_err(|_| EINVAL)?;
+        crate::net::neigh::set_conf(&ns, fam, dev, key, v, true);
+        return Ok(());
+    }
     let mut m = ns.sysctl.lock();
     if path == "netfilter/nf_hooks_lwtunnel"
         && m.get(path).map(|v| v.as_str()) == Some("1")
@@ -277,6 +283,8 @@ fn check(path: &str, mut v: Vec<i64>) -> KResult<Vec<i64>> {
     Ok(v)
 }
 
+const MS_MOST: i128 = 18446744071562067967;
+
 /// The values a net number entry takes, as Linux 7.0's handlers check them
 /// (as sysctl_range; bisected on the reference kernel with lo and eth0).
 /// An interface's ipv6 mtu runs from IPV6_MIN_MTU to the link's MTU.
@@ -311,7 +319,7 @@ fn range(path: &str) -> (i128, i128, bool) {
         | "ipv6/icmp/ratelimit"
         | "ipv6/neigh/*/base_reachable_time_ms"
         | "ipv6/neigh/*/retrans_time_ms"
-        | "ipv6/route/gc_min_interval_ms" => (-(1i128 << 63) - 1, 18446744071562067967, false),
+        | "ipv6/route/gc_min_interval_ms" => (-(1i128 << 63) - 1, MS_MOST, false),
         "ipv4/neigh/*/anycast_delay"
         | "ipv4/neigh/*/locktime"
         | "ipv4/neigh/*/proxy_delay"
@@ -558,6 +566,30 @@ fn range(path: &str) -> (i128, i128, bool) {
     }
 }
 
+/// What `v` is to an entry in milliseconds: it only has 32 bits
+/// (msecs_to_jiffies).
+fn milliseconds(path: &str, v: i128) -> Option<i128> {
+    let probe = path.ends_with("/interval_probe_time_ms");
+    let other = range(path).1 == MS_MOST;
+    if !probe && !other {
+        return Some(v);
+    }
+    let ms = (v.unsigned_abs() as u32 as i128) * v.signum();
+    let ok = match probe {
+        true => (1..=86_400_000).contains(&ms),
+        false => ms.abs() <= i32::MAX as i128,
+    };
+    ok.then_some(ms)
+}
+
+/// The value of neighbour setting `key` in `ns`.
+pub fn neigh_conf(ns: &crate::net::NetNs, fam: &str, dev: &str, key: &str) -> i64 {
+    let table = dev_table(fam, "neigh").unwrap_or(&[]);
+    let def = table.iter().find(|e| e.0 == key).map_or("0", |e| e.2);
+    let def = def.parse().unwrap_or(0);
+    ns.sysctl_ints(&format!("{fam}/neigh/{dev}/{key}"), [def])[0]
+}
+
 /// The writer of a net number entry: Linux's parse and range
 /// (sysctl_nums), the checks between values (check), and the entries
 /// Linux moves along (store).
@@ -581,7 +613,7 @@ fn numbers(path: String, mode: u32, def: String) -> Option<super::PutLen> {
             return Err(EINVAL);
         }
         for (k, v) in vals.into_iter().enumerate() {
-            cur[k] = v;
+            cur[k] = milliseconds(&path, v).ok_or(EINVAL)?;
         }
         // check's entries hold ints and gids, which fit an i64.
         if checked {

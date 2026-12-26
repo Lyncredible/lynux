@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::net::{Ipv4Addr, Ipv6Addr};
-use smoltcp::iface::{LEARNED, MANAGED, Neighbor, Neighbors, Refused, Told, Update, nud};
+use smoltcp::iface::{LEARNED, MANAGED, Neighbor, Neighbors, Params, Refused, Told, Update, nud};
 use smoltcp::wire::{EthernetAddress, IpAddress};
 
 const RTM_NEWNEIGH: u16 = 28;
@@ -210,7 +210,7 @@ impl NetNs {
         for (told, dev) in s.neigh_told().into_iter().zip(links) {
             let Some(dev) = dev else { continue };
             for t in told {
-                self.note_neigh(t.gone, t.pid, &body(dev, &t.neighbor));
+                self.note_neigh(t.gone, t.asks, t.pid, &body(dev, &t.neighbor));
                 any = true;
             }
         }
@@ -219,9 +219,9 @@ impl NetNs {
 
     fn tell_changes(&self) {
         let links = indexes(&self.links.lock());
-        if self.with(|s| self.note_neighs(s, links)) {
-            self.send_notes();
-        }
+        self.with(|s| self.note_neighs(s, links));
+        // Also what the timer noted of them meanwhile.
+        self.send_notes();
     }
 
     /// What a new entry for `addr` on `l` is: its key, kind (RTN_*) and
@@ -773,3 +773,281 @@ pub fn proc_net(ns: &NetNs) -> String {
     });
     out
 }
+
+/// SKB_TRUESIZE(ETH_FRAME_LEN): what unres_qlen counts in unres_qlen_bytes.
+const FRAME: i64 = 2090;
+
+/// The setting that `key` is another view of, and how much of that one is.
+fn twin(fam: &str, key: &str) -> Option<(&'static str, i64)> {
+    Some(match key {
+        "base_reachable_time" => ("base_reachable_time_ms", 1000),
+        "retrans_time" => ("retrans_time_ms", if fam == "ipv4" { 10 } else { 1 }),
+        "unres_qlen" => ("unres_qlen_bytes", FRAME),
+        _ => return None,
+    })
+}
+
+const VIEWS: [&str; 3] = ["base_reachable_time", "retrans_time", "unres_qlen"];
+
+/// Set `FAM/neigh/DEV/KEY` to `v` (neigh_proc_update). `spread`: the default
+/// goes to the interfaces that have no value of their own, which all are
+/// given with their first address (neigh_parms_data_state_setall).
+pub fn set_conf(ns: &NetNs, fam: &str, dev: &str, key: &str, v: i64, spread: bool) {
+    let (key, v) = match twin(fam, key) {
+        Some((of, n)) => (of, v.saturating_mul(n)),
+        None => (key, v),
+    };
+    let id = |dev: &str| alloc::format!("{fam}/neigh/{dev}/{key}");
+    let mut to = alloc::vec![String::from(dev)];
+    if dev != "default" {
+        ns.neigh_own.lock().insert(id(dev));
+    } else if spread && !key.starts_with("gc_thresh") && key != "gc_interval" {
+        let v4 = fam == "ipv4";
+        let links = ns.links.lock();
+        let bare = links
+            .iter()
+            .filter(|l| !l.addrs.iter().any(|a| a.v4().is_some() == v4));
+        to.extend(bare.map(|l| String::from(l.name)));
+        drop(links);
+        let own = ns.neigh_own.lock();
+        to.retain(|d| !own.contains(&id(d)));
+    }
+    let view = VIEWS
+        .iter()
+        .find_map(|k| twin(fam, k).filter(|t| t.0 == key).map(|t| (k, t.1)));
+    {
+        let mut m = ns.sysctl.lock();
+        for d in &to {
+            m.insert(id(d), alloc::format!("{v}"));
+            if let Some((k, n)) = view {
+                let k = alloc::format!("{fam}/neigh/{d}/{k}");
+                m.insert(k, alloc::format!("{}", v / n));
+            }
+        }
+    }
+    ns.apply_conf();
+}
+
+const FAMILIES: [(&str, u8, &str); 2] = [("ipv4", 2, "arp_cache"), ("ipv6", 10, "ndisc_cache")];
+
+impl NetNs {
+    /// Give the stack the settings as they are now.
+    fn apply_conf(&self) {
+        use crate::fs::procfs::neigh_conf;
+        let links = self.links.lock().clone();
+        for l in &links {
+            let of = |fam: &str| {
+                let get = |dev: &str, key: &str| neigh_conf(self, fam, dev, key).max(0) as u64;
+                let ms = |dev, key, n| {
+                    let v = get(dev, key).saturating_mul(n).min(i32::MAX as u64);
+                    smoltcp::time::Duration::from_millis(v)
+                };
+                let count = |key| get(l.name, key).min(u32::MAX as u64) as u32;
+                let limit = |key| get("default", key) as usize;
+                let p = Params {
+                    reachable: ms(l.name, "base_reachable_time_ms", 1),
+                    delay: ms(l.name, "delay_first_probe_time", 1000),
+                    retrans: ms(l.name, "retrans_time_ms", 1),
+                    locktime: ms(l.name, "locktime", 10),
+                    stale: ms(l.name, "gc_stale_time", 1000),
+                    interval: ms("default", "interval_probe_time_ms", 1),
+                    ucast: count("ucast_solicit"),
+                    app: count("app_solicit"),
+                    mcast: count("mcast_solicit"),
+                    mcast_again: count("mcast_resolicit"),
+                    limits: ["gc_thresh1", "gc_thresh2", "gc_thresh3"].map(limit),
+                };
+                (p, get(l.name, "unres_qlen_bytes") as usize)
+            };
+            let [a, b] = FAMILIES.map(|f| of(f.0));
+            self.with(|s| {
+                s.known(is_lo(l)).set_params([a.0, b.0]);
+                if !is_lo(l) {
+                    s.dev.tx.unres = [a.1, b.1];
+                }
+            });
+        }
+    }
+
+    /// The settings of `dev` as attributes (neightbl_fill_parms). `link`: its
+    /// index, and how many neighbours have them.
+    fn conf_attrs(&self, fam: &str, dev: &str, link: Option<(u32, u32)>) -> Vec<u8> {
+        use crate::fs::procfs::neigh_conf;
+        let get = |key: &str| neigh_conf(self, fam, dev, key);
+        let mut b = Vec::new();
+        if let Some((i, _)) = link {
+            attr(&mut b, 1, &i.to_le_bytes());
+        }
+        let refs = 1 + link.map_or(0, |l| l.1);
+        attr(&mut b, 2, &refs.to_le_bytes()); // NDTPA_REFCNT
+        let base = get("base_reachable_time_ms");
+        for (ty, key) in [
+            (16, "unres_qlen_bytes"),
+            (8, "unres_qlen"),
+            (14, "proxy_qlen"),
+            (9, "app_solicit"),
+            (10, "ucast_solicit"),
+            (11, "mcast_solicit"),
+            (17, "mcast_resolicit"),
+        ] {
+            attr(&mut b, ty, &(get(key) as u32).to_le_bytes());
+        }
+        // What it is now is random; about this.
+        attr(&mut b, 3, &(base as u64).to_le_bytes());
+        for (ty, key, n) in TIMES {
+            let v = get(key).saturating_mul(n) as u64;
+            attr(&mut b, ty, &v.to_le_bytes());
+        }
+        b
+    }
+
+    /// neightbl_dump_info
+    pub(super) fn neigh_tables(
+        &self,
+        h: &Hdr,
+        b: &[u8],
+        strict: bool,
+        links: &[Link],
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Fail> {
+        use crate::fs::procfs::neigh_conf;
+        const NEW: u16 = 64;
+        if strict {
+            // neightbl_valid_dump_info
+            let bad = |m| Err(says(EINVAL, m));
+            if b.len() < 4 {
+                return bad("Invalid header for neighbor table dump request");
+            }
+            if b[1..4].iter().any(|&x| x != 0) {
+                return bad("Invalid values in header for neighbor table dump request");
+            }
+            if b.len() > 4 {
+                return bad("Invalid data after header in neighbor table dump request");
+            }
+        }
+        for (fam, af, name) in FAMILIES {
+            if b[0] != 0 && b[0] != af {
+                continue;
+            }
+            let head = || {
+                let mut v = alloc::vec![af, 0, 0, 0];
+                attr(&mut v, 1, &[name.as_bytes(), &[0]].concat());
+                v
+            };
+            let get = |key| neigh_conf(self, fam, "default", key);
+            let mut v = head();
+            attr(&mut v, 8, &(get("gc_interval") as u64 * 1000).to_le_bytes());
+            for (ty, key) in [(2, "gc_thresh1"), (3, "gc_thresh2"), (4, "gc_thresh3")] {
+                attr(&mut v, ty, &(get(key) as u32).to_le_bytes());
+            }
+            // struct ndt_config
+            let of = |n: &&Neighbor| family(&n.addr) == af;
+            let count =
+                self.with(|s| [false, true].map(|lo| s.known(lo).iter().filter(of).count()));
+            let entries = count[0] + count[1];
+            let key = if af == 2 { 4u16 } else { 16 };
+            let mut config = [0u8; 32];
+            config[..2].copy_from_slice(&key.to_le_bytes());
+            let size = core::mem::size_of::<Neighbor>() as u16;
+            config[2..4].copy_from_slice(&size.to_le_bytes());
+            config[4..8].copy_from_slice(&(entries as u32).to_le_bytes());
+            attr(&mut v, 5, &config);
+            attr(&mut v, 7, &[0; 88]); // struct ndt_stats: not counted
+            attr(&mut v, 6, &self.conf_attrs(fam, "default", None));
+            out.push(netlink::msg(NEW, NLM_F_MULTI, h, &v));
+            for l in links.iter().rev() {
+                let mut v = head();
+                attr(
+                    &mut v,
+                    6,
+                    &self.conf_attrs(
+                        fam,
+                        l.name,
+                        Some((l.index, count[is_lo(l) as usize] as u32)),
+                    ),
+                );
+                out.push(netlink::msg(NEW, NLM_F_MULTI, h, &v));
+            }
+        }
+        Ok(())
+    }
+
+    /// neightbl_set
+    pub(super) fn neigh_table_set(&self, b: &[u8], links: &[Link]) -> Result<(), Fail> {
+        if b.len() < 4 {
+            return Err(says(EINVAL, "Invalid header length"));
+        }
+        let all = attrs(b, 4);
+        let get = |ty: u16| all.iter().rfind(|a| a.0 == ty).map(|a| a.1);
+        let name = get(1).ok_or(EINVAL)?;
+        let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+        let known = |f: &&(&str, u8, &str)| (b[0] == 0 || b[0] == f.1) && f.2.as_bytes() == name;
+        let &(fam, ..) = FAMILIES.iter().find(known).ok_or(ENOENT)?;
+        let int = |v: &[u8]| v.first_chunk().map(|v| u32::from_le_bytes(*v) as i64);
+        let long = |v: &[u8]| {
+            let v = u64::from_le_bytes(*v.first_chunk()?);
+            Some(v.min(i32::MAX as u64) as i64)
+        };
+        // Everything is looked at before anything is set.
+        let mut set: Vec<(&str, &str, i64)> = Vec::new();
+        if let Some(p) = get(6) {
+            let p = attrs(p, 0);
+            let dev = p.iter().rfind(|a| a.0 == 1).and_then(|a| int(a.1));
+            let dev = match dev {
+                None | Some(0) => "default",
+                Some(i) => {
+                    let l = links.iter().find(|l| l.index as i64 == i);
+                    l.ok_or(ENOENT)?.name
+                }
+            };
+            for (ty, v) in p {
+                let count = match ty {
+                    8 => "unres_qlen",
+                    16 => "unres_qlen_bytes",
+                    14 => "proxy_qlen",
+                    9 => "app_solicit",
+                    10 => "ucast_solicit",
+                    11 => "mcast_solicit",
+                    17 => "mcast_resolicit",
+                    _ => "",
+                };
+                if !count.is_empty() {
+                    let v = int(v).ok_or(ERANGE)?;
+                    set.push((dev, count, v.min(i32::MAX as i64)));
+                } else if let Some(&(_, key, n)) = TIMES.iter().find(|t| t.0 == ty) {
+                    set.push((dev, key, long(v).ok_or(ERANGE)? / n));
+                }
+            }
+        }
+        for (ty, key) in [(2, "gc_thresh1"), (3, "gc_thresh2"), (4, "gc_thresh3")] {
+            if let Some(v) = get(ty) {
+                let v = int(v).ok_or(ERANGE)?;
+                set.push(("default", key, v.min(i32::MAX as i64)));
+            }
+        }
+        if let Some(v) = get(8) {
+            set.push(("default", "gc_interval", long(v).ok_or(ERANGE)? / 1000));
+        }
+        // The table itself is the initial namespace's.
+        let table = [2, 3, 4, 8].iter().any(|&t| get(t).is_some());
+        if table && !core::ptr::eq(self, &*super::init_ns()) {
+            return Err(ENOENT.into());
+        }
+        for (dev, key, v) in set {
+            set_conf(self, fam, dev, key, v, false);
+        }
+        Ok(())
+    }
+}
+
+/// The times among NDTPA_*, in ms: the setting, and what one of it is.
+const TIMES: [(u16, &str, i64); 8] = [
+    (4, "base_reachable_time_ms", 1),
+    (6, "gc_stale_time", 1000),
+    (7, "delay_first_probe_time", 1000),
+    (5, "retrans_time_ms", 1),
+    (12, "anycast_delay", 10),
+    (13, "proxy_delay", 10),
+    (15, "locktime", 10),
+    (19, "interval_probe_time_ms", 1),
+];
