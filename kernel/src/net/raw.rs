@@ -991,9 +991,9 @@ impl Node for RawSocket {
     }
     fn poll(&self) -> u16 {
         self.pull();
-        let mut ev = POLLOUT | if self.errors.any() { POLLERR } else { 0 };
+        let mut ev = POLL_SEND | if self.errors.any() { POLLERR } else { 0 };
         if !self.pending.lock().is_empty() {
-            ev |= POLLIN;
+            ev |= POLL_READ;
         }
         ev
     }

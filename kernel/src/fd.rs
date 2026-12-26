@@ -1,6 +1,6 @@
 //! Open files and per-process descriptor tables.
 use crate::errno::*;
-use crate::fs::Node;
+use crate::fs::{Kind, Node, POLLERR, POLLPRI, Stat, procfs};
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -48,10 +48,42 @@ pub struct File {
     pub fown: SpinLock<crate::fasync::Fown>,
     /// The open created the file (F_CREATED_QUERY).
     pub created: core::sync::atomic::AtomicBool,
+    /// It was read, at whatever offset (kernfs_open_file.event).
+    was_read: core::sync::atomic::AtomicBool,
 }
 
 /// Open file descriptions (fs.file-nr's first field, Linux nr_files).
 pub static NR_FILES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl File {
+    /// An attribute of sysfs or a cgroup (kernfs).
+    fn is_kernfs(&self) -> bool {
+        const SYSFS_MAGIC: u64 = 0x6265_6572;
+        const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+        // The kind first: statfs may be slow.
+        self.node.kind() == Kind::File
+            && (self.node.statfs())
+                .is_some_and(|s| matches!(s.magic, SYSFS_MAGIC | CGROUP2_SUPER_MAGIC))
+    }
+
+    /// What it is ready for, and what else poll(2) tells.
+    pub fn poll(&self) -> u16 {
+        let m = self.node.poll();
+        // Changed since it was read (kernfs_generic_poll): never read is.
+        if !self.was_read.load(core::sync::atomic::Ordering::Relaxed) && self.is_kernfs() {
+            return m | POLLERR | POLLPRI;
+        }
+        m
+    }
+
+    /// Whether epoll takes it (file_can_poll).
+    pub fn can_poll(&self) -> bool {
+        let proc = |st: Stat| st.dev == procfs::PROC_DEV && !procfs::is_pid_ino(st.ino);
+        self.node.can_poll()
+            || self.node.kind() == Kind::File && proc(self.node.stat())
+            || self.is_kernfs()
+    }
+}
 
 impl Drop for File {
     fn drop(&mut self) {
@@ -146,6 +178,7 @@ impl File {
             landlock_denied: core::sync::atomic::AtomicU64::new(0),
             fown: SpinLock::new(crate::fasync::Fown::default()),
             created: core::sync::atomic::AtomicBool::new(false),
+            was_read: core::sync::atomic::AtomicBool::new(false),
             nonotify,
         });
         crate::fs::locks::file_opened(&f);
@@ -182,8 +215,16 @@ impl File {
             return self.node.read_at(0, buf, self.nonblock());
         }
         let mut pos = self.pos.lock();
-        let n = self.node.read_at(*pos, buf, self.nonblock())?;
+        let n = self.read_at(*pos, buf, self.nonblock())?;
         *pos += n as u64;
+        Ok(n)
+    }
+
+    /// Read at `off`, wherever the file's position is.
+    pub fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        let n = self.node.read_at(off, buf, nb)?;
+        self.was_read
+            .store(true, core::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
 

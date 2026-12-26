@@ -766,6 +766,12 @@ impl Node for Vcs {
     fn is_stream(&self) -> bool {
         false // positioned reads, as Linux's vcs
     }
+    fn poll(&self) -> u16 {
+        POLL_READ | POLL_WRITE | POLLPRI
+    }
+    fn can_poll(&self) -> bool {
+        true
+    }
     fn seek_end(&self) -> u64 {
         (if self.attrs {
             4 + 2 * ROWS * COLS

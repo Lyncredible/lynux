@@ -1173,14 +1173,14 @@ impl Node for PacketSocket {
         self.sendto(buf, 0, None, nb)
     }
     fn poll(&self) -> u16 {
-        let mut ev = POLLOUT;
+        let mut ev = POLL_SEND;
         let i = self.inner.lock();
         let ready = match &i.ring {
             Some(r) => r.readable(),
             None => !i.rx.is_empty(),
         };
         if ready {
-            ev |= POLLIN;
+            ev |= POLL_READ;
         }
         ev
     }

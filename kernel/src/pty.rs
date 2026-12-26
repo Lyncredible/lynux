@@ -321,16 +321,16 @@ impl Node for Master {
         let p = self.tty.pty.as_ref().unwrap();
         let mut m = 0;
         if !p.out.lock().is_empty() {
-            m |= POLLIN;
+            m |= POLL_READ;
         }
         if p.packet.load(Ordering::SeqCst) && p.pktstatus.load(Ordering::SeqCst) != 0 {
-            m |= POLLIN | POLLPRI;
+            m |= POLL_READ | POLLPRI;
         }
         if self.other_closed() {
             m |= POLLHUP;
         }
         if self.room() {
-            m |= POLLOUT;
+            m |= POLL_WRITE;
         }
         m
     }

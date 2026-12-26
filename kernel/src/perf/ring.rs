@@ -5,7 +5,7 @@
 //! overwritten. With attr.write_backward, records are written downward
 //! from data_head (newest first when read forward from it).
 use crate::errno::*;
-use crate::fs::{Node, POLLIN, Stat};
+use crate::fs::{Node, POLL_READ, Stat};
 use crate::mm::frame;
 use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
@@ -211,7 +211,7 @@ impl Ring {
         }
         drop(st);
         if wake {
-            self.poll.store(POLLIN, Ordering::Relaxed);
+            self.poll.store(POLL_READ, Ordering::Relaxed);
             crate::task::wait::poll_wake();
         }
         true

@@ -735,7 +735,7 @@ impl Node for IcmpSocket {
         let h = self.st.lock().handle;
         let readable = h.is_some_and(|h| self.next(h, true).is_some());
         let err = if self.errors.any() { POLLERR } else { 0 };
-        POLLOUT | err | if readable { POLLIN } else { 0 }
+        POLL_SEND | err | if readable { POLL_READ } else { 0 }
     }
     fn as_socket(&self) -> Option<&dyn SocketOps> {
         Some(self)

@@ -1535,16 +1535,17 @@ impl Node for TtyNode {
         let t = self.tty.get();
         let mut m = 0;
         if t.readable() {
-            m |= POLLIN;
+            m |= POLL_READ;
         }
         match &t.pty {
             None if t.stopped.load(Ordering::SeqCst) => {}
-            None => m |= POLLOUT,
+            None => m |= POLL_WRITE,
             Some(p) => {
                 if t.hung_up() {
-                    m |= POLLHUP;
+                    // hung_up_tty_poll
+                    return POLL_READ | POLL_WRITE | POLLERR | POLLHUP;
                 } else if t.output_room(p) > 0 {
-                    m |= POLLOUT;
+                    m |= POLL_WRITE;
                 }
             }
         }

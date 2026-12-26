@@ -21,6 +21,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 const STREAM: u32 = 1;
 const DGRAM: u32 = 2;
+/// net.core.wmem_default
+const SNDBUF: usize = 212992;
 /// Bytes queued per receiving socket before senders block.
 const CAP: usize = 256 * 1024;
 
@@ -1189,6 +1191,15 @@ impl Node for UnixSocket {
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
     }
+    fn takes_write(&self) -> bool {
+        match &self.inner.lock().conn {
+            Conn::Connected { tx, .. } => {
+                let t = tx.st.lock();
+                t.closed || t.bytes < CAP
+            }
+            _ => true,
+        }
+    }
     fn poll(&self) -> u16 {
         let i = self.inner.lock();
         // Our receive queue is the peer's send queue (`tx` there): never hold
@@ -1204,21 +1215,22 @@ impl Node for UnixSocket {
         match &i.conn {
             Conn::Listening { backlog, .. } => {
                 if !backlog.is_empty() {
-                    ev |= POLLIN;
+                    ev |= POLL_READ;
                 }
             }
             Conn::Connected { tx, .. } => {
                 if readable {
-                    ev |= POLLIN;
+                    ev |= POLL_READ;
                 }
                 if no_rd {
                     ev |= POLLRDHUP;
                 }
                 let t = tx.st.lock();
                 if t.closed {
-                    ev |= POLLOUT | POLLHUP;
-                } else if t.bytes < CAP {
-                    ev |= POLLOUT;
+                    ev |= POLL_SEND | POLLHUP;
+                } else if t.bytes <= CAP / 4 {
+                    // unix_writable
+                    ev |= POLL_SEND;
                 }
                 if no_rd && (i.shut_wr || t.no_read) {
                     ev |= POLLHUP;
@@ -1226,7 +1238,7 @@ impl Node for UnixSocket {
             }
             Conn::None if self.ty == DGRAM => {
                 if readable {
-                    ev |= POLLIN;
+                    ev |= POLL_READ;
                 }
                 if no_rd {
                     ev |= POLLRDHUP;
@@ -1234,9 +1246,12 @@ impl Node for UnixSocket {
                 if no_rd && i.shut_wr {
                     ev |= POLLHUP;
                 }
-                ev |= POLLOUT;
+                // unix_writable
+                if self.wmem.load(Ordering::Relaxed) <= SNDBUF / 4 {
+                    ev |= POLL_SEND;
+                }
             }
-            Conn::None => ev |= POLLOUT | POLLHUP,
+            Conn::None => ev |= POLL_SEND | POLLHUP,
         }
         ev
     }

@@ -2110,10 +2110,10 @@ impl Node for NetlinkSocket {
         self.sendto(buf, 0, None, nb)
     }
     fn poll(&self) -> u16 {
-        let mut ev = POLLOUT;
+        let mut ev = POLL_SEND;
         let i = self.inner.lock();
         if !i.rx.is_empty() {
-            ev |= POLLIN;
+            ev |= POLL_READ;
         }
         if i.overrun {
             ev |= crate::fs::POLLERR;

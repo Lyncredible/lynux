@@ -154,13 +154,15 @@ impl Node for Kmsg {
         console::log_record(fac << 3 | level, text);
         Ok(buf.len())
     }
+    fn takes_write(&self) -> bool {
+        true
+    }
     fn poll(&self) -> u16 {
-        let r = match self.next(false) {
-            Some(Ok(_)) => POLLIN,
-            Some(Err(_)) => POLLIN | POLLERR | POLLPRI,
+        match self.next(false) {
+            Some(Ok(_)) => POLL_READ,
+            Some(Err(_)) => POLL_READ | POLLERR | POLLPRI,
             None => 0,
-        };
-        r | POLLOUT
+        }
     }
     fn seek(&self, off: i64, whence: u32) -> Option<KResult<u64>> {
         if off != 0 {

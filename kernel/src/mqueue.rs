@@ -234,6 +234,9 @@ impl Node for Queue {
     fn truncate(&self, _len: u64) -> KResult<()> {
         Ok(())
     }
+    fn can_poll(&self) -> bool {
+        true
+    }
     fn poll(&self) -> u16 {
         let m = self.msgs.lock();
         (if m.q.is_empty() {

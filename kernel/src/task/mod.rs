@@ -653,6 +653,8 @@ pub fn unregister_process(pid: u32) {
     if let Some(p) = p {
         let ns = p.ns.lock().pid.clone();
         crate::pidns::detach(&ns, pid);
+        // Its pidfds hang up.
+        wait::poll_wake();
     }
 }
 

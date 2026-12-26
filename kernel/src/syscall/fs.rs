@@ -555,8 +555,7 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
                 if !f.readable() {
                     return Err(EBADF);
                 }
-                f.node
-                    .read_at(o as u64 + total as u64, &mut kbuf[..want], f.nonblock())
+                f.read_at(o as u64 + total as u64, &mut kbuf[..want], f.nonblock())
             }
             None => f.read(&mut kbuf[..want]),
         };
@@ -2246,7 +2245,7 @@ pub fn sys_splice(
             let mut buf = vec![0u8; len.min(space)];
             let nonblock = nb || dst.nonblock() || src.nonblock();
             let n = match off {
-                Some(o) => src.node.read_at(o, &mut buf, nonblock)?,
+                Some(o) => src.read_at(o, &mut buf, nonblock)?,
                 None if src.node.is_stream() => src.node.read_at(0, &mut buf, nonblock)?,
                 None => src.read(&mut buf)?,
             };
@@ -2755,7 +2754,7 @@ pub fn sys_copy_file_range(
         return Err(EINVAL);
     }
     let mut buf = vec![0; len.min(CHUNK as u64) as usize];
-    let n = src.node.read_at(x, &mut buf, false)?;
+    let n = src.read_at(x, &mut buf, false)?;
     src.accessed();
     if n == 0 {
         return Ok(0);
@@ -2836,7 +2835,7 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
     while total < count {
         let want = ((count - total) as usize).min(CHUNK);
         let n = match off {
-            Some(o) => fi.node.read_at(o, &mut buf[..want], false),
+            Some(o) => fi.read_at(o, &mut buf[..want], false),
             None => fi.read(&mut buf[..want]),
         };
         // What was sent before an error counts.
@@ -2884,7 +2883,7 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
 
 fn poll_fd(fd: i32, events: u16) -> u16 {
     match file(fd) {
-        Ok(f) => f.node.poll() & (events | POLLERR | POLLHUP | POLLNVAL),
+        Ok(f) => f.poll() & (events | POLLERR | POLLHUP | POLLNVAL),
         Err(_) => POLLNVAL,
     }
 }

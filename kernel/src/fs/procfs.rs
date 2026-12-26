@@ -44,7 +44,24 @@ struct GenFile {
     /// Permission bits; owned by process `owner`'s dump owner, else root.
     mode: u32,
     owner: Option<u32>,
+    polls: Polls,
     genf: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
+}
+
+/// The poll operation a file has on Linux.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Polls {
+    /// None, or that of all but /proc/PID's (proc_reg_poll).
+    AsOthers,
+    /// That one, though its number is of /proc/PID.
+    Always,
+    /// Its own, that says it can be read.
+    Reads,
+}
+
+/// Whether this is the number of an entry of /proc/PID (pid_ino).
+pub fn is_pid_ino(ino: u64) -> bool {
+    (0x1000_0000..IRQ_INO).contains(&ino)
 }
 
 /// Owner of /proc/PID entries: the process's dump owner (root when not
@@ -111,14 +128,33 @@ impl Node for Snapshot {
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
         Ok(buf.len())
     }
+    fn poll(&self) -> u16 {
+        match self.src.polls {
+            Polls::Reads => POLL_READ,
+            _ => POLL_READ | POLL_WRITE,
+        }
+    }
+    fn can_poll(&self) -> bool {
+        self.src.polls != Polls::AsOthers
+    }
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 }
 
 fn genf(ino: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Arc<dyn Node> {
+    gen_with(ino, Polls::AsOthers, f)
+}
+
+/// `genf`, `polls` as in `GenFile`.
+fn gen_with(
+    ino: u64,
+    polls: Polls,
+    f: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+) -> Arc<dyn Node> {
     Arc::new(GenFile {
         ino,
+        polls,
         mode: 0o444,
         owner: None,
         genf: Box::new(f),
@@ -141,6 +177,7 @@ fn pidf(
 ) -> Arc<dyn Node> {
     Arc::new(GenFile {
         ino,
+        polls: Polls::AsOthers,
         mode,
         owner: Some(pid),
         genf: Box::new(f),
@@ -2604,12 +2641,14 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     pid,
                     ino,
                     mode,
+                    polls: Polls::Reads,
                     show: mounts,
                 }),
                 "mountinfo" => Arc::new(MntFile {
                     pid,
                     ino,
                     mode,
+                    polls: Polls::Reads,
                     show: mountinfo,
                 }),
                 "ns" => ns_dir(pid),
@@ -2670,6 +2709,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     pid,
                     ino,
                     mode,
+                    polls: Polls::AsOthers,
                     show: mountstats,
                 }),
                 "attr" => attr_dir(sel),
@@ -2891,6 +2931,7 @@ struct MntFile {
     pid: u32,
     ino: u64,
     mode: u32,
+    polls: Polls,
     show: fn(&MntView) -> String,
 }
 
@@ -2899,6 +2940,7 @@ impl MntFile {
         let (v, show) = (mnt_view(self.pid).ok_or(EINVAL)?, self.show);
         Ok(Arc::new(GenFile {
             ino: self.ino,
+            polls: self.polls,
             mode: self.mode,
             owner: Some(self.pid),
             genf: Box::new(move || show(&v).into_bytes()),
@@ -3187,7 +3229,7 @@ impl Node for Kmsg {
     }
     fn poll(&self) -> u16 {
         if crate::console::log().unread() > 0 {
-            POLLIN | POLLRDNORM
+            POLL_READ
         } else {
             0
         }
@@ -4202,6 +4244,7 @@ impl NetFile {
         let (name, dir) = (self.name, self.dir);
         Ok(Arc::new(GenFile {
             ino: self.ino,
+            polls: Polls::Always,
             mode: 0o444,
             owner: None,
             genf: Box::new(move || {
@@ -6456,7 +6499,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     let k = match *n {
                         "sys" | "sysvipc" | "pressure" | "irq" | "scsi" | "bus"
                         | "dynamic_debug" | "tty" | "acpi" | "driver" | "fs" => Kind::Dir,
-                        "self" | "thread-self" | "net" => Kind::Symlink,
+                        "self" | "thread-self" | "net" | "mounts" => Kind::Symlink,
                         _ => Kind::File,
                     };
                     (n.to_string(), k)
@@ -6558,10 +6601,10 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     )
                     .into_bytes()
                 }),
-                "mounts" => genf(ino, || {
-                    mnt_view(task::current().pid())
-                        .map_or_else(String::new, |v| mounts(&v))
-                        .into_bytes()
+                "mounts" => Arc::new(Link {
+                    ino,
+                    target: Box::new(|| Ok("self/mounts".into())),
+                    magic: None,
                 }),
                 "cgroups" => genf(ino, || crate::cgroup::proc_cgroups().into_bytes()),
                 "filesystems" => genf(ino, || {
@@ -6577,7 +6620,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "locks" => genf(ino, || crate::fs::locks::proc_locks().into_bytes()),
                 "stat" => genf(ino, || proc_stat().into_bytes()),
                 "cmdline" => genf(ino, || b"lynux\n".to_vec()),
-                "swaps" => genf(ino, || {
+                "swaps" => gen_with(ino, Polls::Reads, || {
                     b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".to_vec()
                 }),
                 "modules" => genf(ino, Vec::new),
@@ -6587,6 +6630,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "mtrr" => Arc::new(MtrrFile { ino }),
                 "timer_list" => Arc::new(GenFile {
                     ino,
+                    polls: Polls::AsOthers,
                     mode: 0o400,
                     owner: None,
                     genf: Box::new(|| timer_list().into_bytes()),
@@ -6594,6 +6638,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 // No vmalloc: the kernel heap is in the direct map.
                 "vmallocinfo" => Arc::new(GenFile {
                     ino,
+                    polls: Polls::AsOthers,
                     mode: 0o400,
                     owner: None,
                     genf: Box::new(Vec::new),
@@ -6608,6 +6653,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "ioports" => Arc::new(ResFile { ino, io: true }),
                 "pagetypeinfo" => Arc::new(GenFile {
                     ino,
+                    polls: Polls::AsOthers,
                     mode: 0o400,
                     owner: None,
                     genf: Box::new(|| pagetypeinfo().into_bytes()),
@@ -6635,6 +6681,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 }),
                 "slabinfo" => Arc::new(GenFile {
                     ino,
+                    polls: Polls::AsOthers,
                     mode: 0o400,
                     owner: None,
                     genf: Box::new(|| slabinfo().into_bytes()),
@@ -6653,7 +6700,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                 "dma" => genf(ino, || b" 4: cascade\n".to_vec()),
                 // No framebuffers, boot configuration or md arrays.
                 "fb" | "bootconfig" => genf(ino, Vec::new),
-                "mdstat" => genf(ino, || {
+                "mdstat" => gen_with(ino, Polls::Reads, || {
                     b"Personalities : \nunused devices: <none>\n".to_vec()
                 }),
                 // LatencyTOP is off: the header only; writes (clear) are taken.
@@ -7097,6 +7144,9 @@ struct Sysctl {
 }
 
 impl Node for Sysctl {
+    fn can_poll(&self) -> bool {
+        true
+    }
     fn stat(&self) -> Stat {
         stat_of(self.ino, S_IFREG | self.mode, 0)
     }

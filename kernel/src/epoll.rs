@@ -73,7 +73,7 @@ impl Epoll {
 
 /// Readiness of `f` for epoll: poll bits widened to epoll's u32 (same values).
 fn ready(f: &File, events: u32) -> u32 {
-    f.node.poll() as u32 & (events | EPOLLERR | EPOLLHUP)
+    f.poll() as u32 & (events | EPOLLERR | EPOLLHUP)
 }
 
 impl Epoll {
@@ -100,8 +100,7 @@ impl Epoll {
         ) {
             return Err(EINVAL);
         }
-        // Regular files, directories and block devices don't support epoll.
-        if !f.node.is_stream() {
+        if !f.can_poll() {
             return Err(EPERM);
         }
         if let Some(e) = f.node.as_any().downcast_ref::<Epoll>() {
@@ -368,7 +367,7 @@ impl Node for Epoll {
             .filter_map(|i| Some((i.file.upgrade()?, i.events)))
             .collect();
         if files.iter().any(|(f, ev)| ready(f, *ev) != 0) {
-            POLLIN
+            POLL_READ
         } else {
             0
         }

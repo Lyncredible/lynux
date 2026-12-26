@@ -175,7 +175,13 @@ pub const POLLHUP: u16 = 0x10;
 pub const POLLNVAL: u16 = 0x20;
 pub const POLLRDNORM: u16 = 0x40;
 pub const POLLWRNORM: u16 = 0x100;
+pub const POLLWRBAND: u16 = 0x200;
 pub const POLLRDHUP: u16 = 0x2000;
+/// What Linux's drivers report for "can be read" and "can be written", and its
+/// sockets for the latter.
+pub const POLL_READ: u16 = POLLIN | POLLRDNORM;
+pub const POLL_WRITE: u16 = POLLOUT | POLLWRNORM;
+pub const POLL_SEND: u16 = POLL_WRITE | POLLWRBAND;
 
 /// What a syscall blocked on a file waits for (Node::wchan).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,8 +348,19 @@ pub trait Node: Send + Sync {
             Kind::File | Kind::Dir | Kind::Symlink | Kind::BlockDev
         )
     }
+    /// `File::poll`, but for what depends on the open file. DEFAULT_POLLMASK.
     fn poll(&self) -> u16 {
-        POLLIN | POLLOUT
+        POLL_READ | POLL_WRITE
+    }
+    /// Whether a write would be taken now, which poll may deny: io_uring
+    /// waits for POLLOUT only after an attempt that got EAGAIN.
+    fn takes_write(&self) -> bool {
+        self.poll() & (POLLOUT | POLLERR | POLLHUP) != 0
+    }
+    /// Whether Linux's file has a poll operation: else epoll refuses it
+    /// (file_can_poll). `File::can_poll` knows about proc and sysfs.
+    fn can_poll(&self) -> bool {
+        self.is_stream()
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {
         Err(ENOTTY)

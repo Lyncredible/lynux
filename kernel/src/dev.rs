@@ -23,6 +23,19 @@ impl Node for Simple {
     fn is_stream(&self) -> bool {
         true
     }
+    fn takes_write(&self) -> bool {
+        true
+    }
+    fn poll(&self) -> u16 {
+        // random_poll: it never fills up.
+        match self.rdev {
+            0x108 => POLL_READ,
+            _ => POLL_READ | POLL_WRITE,
+        }
+    }
+    fn can_poll(&self) -> bool {
+        self.rdev == 0x108
+    }
     /// lseek succeeds and stays at 0 (Linux null_lseek/noop_llseek), so
     /// appending to /dev/null works.
     fn seek(&self, _off: i64, _whence: u32) -> Option<KResult<u64>> {
