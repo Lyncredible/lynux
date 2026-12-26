@@ -134,6 +134,11 @@ impl Node for Snapshot {
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
         Ok(buf.len())
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        if let Some(c) = &self.src.changes {
+            f(c.head());
+        }
+    }
     fn poll(&self) -> u16 {
         if let Some(c) = &self.src.changes
             && c.since(&self.seen)
@@ -384,6 +389,9 @@ impl Node for NameFile {
     }
     fn truncate(&self, len: u64) -> KResult<()> {
         self.file.truncate(len)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(self.changes.head())
     }
     fn poll(&self) -> u16 {
         match self.changes.since(&self.seen) {

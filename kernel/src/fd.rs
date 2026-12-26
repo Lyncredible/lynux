@@ -76,6 +76,11 @@ impl File {
         m
     }
 
+    /// `Node::poll_heads`.
+    pub fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        self.node.poll_heads(f)
+    }
+
     /// Whether epoll takes it (file_can_poll).
     pub fn can_poll(&self) -> bool {
         let proc = |st: Stat| st.dev == procfs::PROC_DEV && !procfs::is_pid_ino(st.ino);

@@ -380,6 +380,8 @@ pub struct Process {
     pub pgid: AtomicU32,
     pub sid: AtomicU32,
     pub sig: SpinLock<SigState>,
+    /// Who polls a signalfd as this process (signalfd_wqh).
+    pub sig_head: crate::epoll::PollHead,
     /// Wait status once all threads have exited (zombie).
     pub zombie: SpinLock<Option<i32>>,
     /// Pending stop/continue notification for the parent's wait4.
@@ -482,6 +484,7 @@ impl Process {
             threads: SpinLock::new(Vec::new()),
             pgid: AtomicU32::new(pgid),
             sid: AtomicU32::new(sid),
+            sig_head: crate::epoll::PollHead::new(),
             sig: SpinLock::new(SigState {
                 actions: [SigAction::default(); 65],
                 shared_pending: 0,

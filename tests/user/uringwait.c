@@ -229,11 +229,8 @@ static struct io_uring_sqe *epw(int ep, int n, unsigned long ud) {
 }
 static void evs(void) {
     printf("    events");
-    // By their data: Lynux has no ready list, and so another order.
-    for (int d = 1; d < 9; d++)
-        for (int i = 0; i < 4; i++)
-            if (ev[i].data.u32 == d)
-                printf(" %x/%d", ev[i].events, d);
+    for (int i = 0; i < 4 && ev[i].data.u32; i++)
+        printf(" %x/%d", ev[i].events, ev[i].data.u32);
     puts("");
 }
 static void epolls(void) {

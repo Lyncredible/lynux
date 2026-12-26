@@ -7,4 +7,6 @@
 - [x] Signals: rt_sigaction/procmask/sigreturn (Linux rt_sigframe), SA_RESTART, altstack, stop/cont.
 - [x] Pipes, FIFOs, poll/ppoll/select/pselect6, POSIX record locks (whole-file).
 - [x] alarm/setitimer(ITIMER_REAL).
+- [ ] PT_GNU_STACK is ignored: a program that needs an executable stack (GCC's
+  nested functions) gets SIGSEGV.
 - [ ] Ptrace, process accounting (not needed).

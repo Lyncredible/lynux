@@ -1,5 +1,6 @@
 //! TTYs (serial console, virtual terminals, pty slaves) with a
 //! Linux-compatible line discipline.
+use crate::epoll::PollHead;
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -232,6 +233,8 @@ struct State {
     line: Vec<u8>,
     /// Number of complete lines (or EOF markers) in `ready` for canonical reads.
     eof_pending: usize,
+    /// Counts bytes and lines that became readable.
+    arrived: usize,
     lnext: bool,
     /// Time of the last received byte (VTIME interbyte timer).
     last_rx: u64,
@@ -271,6 +274,9 @@ pub struct Tty {
     st: SpinLock<State>,
     /// Woken on any state change (input, output, open/close).
     pub wq: WaitQueue,
+    /// Who polls the terminal, and a pty's master.
+    pub head: PollHead,
+    pub master_head: PollHead,
     pub pty: Option<Pty>,
     /// A virtual terminal: its number (1-based); 0: not one.
     pub vt: u8,
@@ -307,12 +313,15 @@ const fn fixed_tty(vt: u8, rows: u16) -> Tty {
             ready: VecDeque::new(),
             line: Vec::new(),
             eof_pending: 0,
+            arrived: 0,
             lnext: false,
             last_rx: 0,
             session: 0,
             pgrp: 0,
         }),
         wq: WaitQueue::new(),
+        head: PollHead::new(),
+        master_head: PollHead::new(),
         pty: None,
         vt,
         batch: core::sync::atomic::AtomicU32::new(0),
@@ -372,6 +381,7 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
         ready: VecDeque::new(),
         line: Vec::new(),
         eof_pending: 0,
+        arrived: 0,
         lnext: false,
         last_rx: 0,
         session: 0,
@@ -382,6 +392,8 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
     let t = Arc::new(Tty {
         st: SpinLock::new(st),
         wq: WaitQueue::new(),
+        head: PollHead::new(),
+        master_head: PollHead::new(),
         pty: Some(Pty {
             fs,
             index,
@@ -494,6 +506,7 @@ impl Tty {
         }
         self.stopped.store(false, Ordering::SeqCst);
         self.packet_status(PKT_STOP, PKT_START);
+        self.head.tell(POLL_WRITE);
     }
 
     /// Change the status byte a master in packet mode reads next.
@@ -506,11 +519,20 @@ impl Tty {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                     Some(v & !clear | set)
                 });
+            self.master_head.tell(POLL_READ | POLLPRI);
         }
     }
 
-    fn wake(&self) {
+    fn rouse(&self) {
         self.wq.wake_all();
+        poll_wake();
+    }
+
+    /// An end closed or hung up.
+    pub fn wake(&self) {
+        self.wq.wake_all();
+        self.head.tell(0);
+        self.master_head.tell(0);
         poll_wake();
     }
 
@@ -526,6 +548,7 @@ impl Tty {
                 if self.batch.load(Acquire) > 0 {
                     self.echoed.store(true, Release);
                 } else {
+                    self.master_head.tell(POLL_READ);
                     crate::fasync::kill(self.key() + 1, crate::fasync::POLL_IN);
                 }
             }
@@ -603,7 +626,7 @@ impl Tty {
         self.batch
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let s = self.st.lock();
-        s.ready.len() + s.eof_pending
+        s.arrived
     }
 
     /// End an input batch: signal O_ASYNC readers if readable input grew
@@ -612,10 +635,14 @@ impl Tty {
         use core::sync::atomic::Ordering::AcqRel;
         let grew = {
             let s = self.st.lock();
-            s.ready.len() + s.eof_pending > before
+            s.arrived != before
         };
         self.batch.fetch_sub(1, AcqRel);
+        if grew {
+            self.head.wake(POLL_READ);
+        }
         if self.echoed.swap(false, AcqRel) {
+            self.master_head.wake(POLL_READ);
             crate::fasync::kill(self.key() + 1, crate::fasync::POLL_IN);
         }
         if grew {
@@ -646,6 +673,7 @@ impl Tty {
             let mut flow = ext;
             if ext {
                 s.ready.push_back(c);
+                s.arrived += 1;
             } else if !lnext && t.iflag & IXON != 0 {
                 if c != 0 && c == t.cc[VSTART] {
                     self.start();
@@ -664,7 +692,7 @@ impl Tty {
                 if t.iflag & IGNCR != 0 {
                     // IXANY may have restarted the output.
                     drop(s);
-                    self.wake();
+                    self.rouse();
                     return;
                 }
                 if t.iflag & ICRNL != 0 {
@@ -737,6 +765,7 @@ impl Tty {
                             s.eof_pending += 1;
                         }
                         s.ready.extend(l);
+                        s.arrived += 1;
                     } else {
                         let eol = c == b'\n'
                             || (!lnext && c != 0 && (c == t.cc[VEOL] || c == t.cc[VEOL2]));
@@ -747,10 +776,12 @@ impl Tty {
                         if eol {
                             let l = core::mem::take(&mut s.line);
                             s.ready.extend(l);
+                            s.arrived += 1;
                         }
                     }
                 } else {
                     s.ready.push_back(c);
+                    s.arrived += 1;
                     if t.lflag & ECHO != 0 {
                         self.echo_char(&t, c);
                     }
@@ -825,8 +856,7 @@ impl Tty {
                 let _ = kill_pid(-target, SIGCONT);
             }
         }
-        self.wq.wake_all();
-        poll_wake();
+        self.wake();
     }
 
     /// Job control check for background processes.
@@ -947,7 +977,7 @@ impl Tty {
                     if self.pty.is_some() {
                         // Room for the master's blocked writes.
                         self.wq.wake_all();
-                        poll_wake();
+                        self.master_head.wake(POLL_WRITE);
                     }
                     return v;
                 }
@@ -1030,7 +1060,8 @@ impl Tty {
             self.start();
             self.out_held();
         }
-        self.wake();
+        self.head.tell(0);
+        self.rouse();
     }
 
     fn flush_input(&self, s: &mut State) {
@@ -1099,7 +1130,7 @@ impl Tty {
             self.out_post(&t, &buf[done..done + n]);
             done += n;
             self.wq.wake_all();
-            poll_wake();
+            self.master_head.wake(POLL_READ);
         }
         Ok(done)
     }
@@ -1320,7 +1351,9 @@ impl Tty {
                         }
                     }
                 }
-                self.wake();
+                self.head.tell(POLL_WRITE);
+                self.master_head.tell(POLL_WRITE);
+                self.rouse();
                 Ok(0)
             }
             // TCXONC: stop and restart output, send ^S or ^Q.
@@ -1334,7 +1367,12 @@ impl Tty {
                 }
                 match &self.pty {
                     Some(p) if master => match arg {
-                        0 | 1 => p.master_stopped.store(arg == 0, Ordering::SeqCst),
+                        0 | 1 => {
+                            p.master_stopped.store(arg == 0, Ordering::SeqCst);
+                            if arg == 1 {
+                                self.master_head.tell(POLL_WRITE);
+                            }
+                        }
                         // The master's own characters are the default ones.
                         _ => self.input(if arg == 2 { 0x13 } else { 0x11 }),
                     },
@@ -1357,7 +1395,7 @@ impl Tty {
                         }
                     },
                 }
-                self.wake();
+                self.rouse();
                 Ok(0)
             }
             0x5409 | 0x5425 | 0x5427 | 0x5428 => Ok(0), // TCSBRK, TCSBRKP, TIOCSBRK, TIOCCBRK
@@ -1505,8 +1543,7 @@ impl Drop for TtyNode {
                 .unwrap()
                 .slaves
                 .fetch_sub(1, Ordering::SeqCst);
-            t.wq.wake_all();
-            poll_wake();
+            t.wake();
         } else {
             // The last close ends exclusive mode, flow control and locks:
             // Linux frees the tty.
@@ -1551,6 +1588,9 @@ impl Node for TtyNode {
             vt_input(n, &reply);
         }
         r
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.tty.get().head)
     }
     fn poll(&self) -> u16 {
         let t = self.tty.get();

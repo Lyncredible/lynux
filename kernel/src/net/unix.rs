@@ -7,6 +7,7 @@ use super::socket::{
     SockAddr, SocketOps, int_opt,
 };
 use super::sockopt::{INQ, PASSPIDFD};
+use crate::epoll::PollHead;
 use crate::errno::*;
 use crate::fd::File;
 use crate::fs::*;
@@ -92,6 +93,16 @@ struct Sent {
     used: AtomicUsize,
     /// Senders waiting for room.
     wq: WaitQueue,
+    /// SO_SNDBUF, as it was when it last sent or was asked.
+    sndbuf: AtomicUsize,
+    head: Arc<PollHead>,
+}
+
+impl Sent {
+    /// unix_writable.
+    fn writable(&self) -> bool {
+        self.used.load(Ordering::Relaxed) * 4 <= self.sndbuf.load(Ordering::Relaxed)
+    }
 }
 
 /// Dropped with no queue locked: it wakes senders.
@@ -108,6 +119,10 @@ impl Drop for Charge {
     fn drop(&mut self) {
         self.0.used.fetch_sub(self.1, Ordering::Relaxed);
         self.0.wq.wake_all();
+        // unix_write_space.
+        if self.0.writable() {
+            self.0.head.wake(POLL_SEND);
+        }
     }
 }
 
@@ -128,6 +143,10 @@ struct QState {
 struct Queue {
     st: SpinLock<QState>,
     wq: WaitQueue,
+    /// Who polls the socket.
+    head: Arc<PollHead>,
+    /// Who polls sockets that found this queue full (peer_wait).
+    senders: SpinLock<Vec<Weak<PollHead>>>,
     /// The receiving socket's filter (datagrams only, as Linux).
     filter: super::filter::SockFilter,
 }
@@ -137,12 +156,24 @@ impl Queue {
         Arc::new(Queue {
             st: SpinLock::new(QState::default()),
             wq: WaitQueue::new(),
+            head: Arc::new(PollHead::new()),
+            senders: SpinLock::new(Vec::new()),
             filter: Default::default(),
         })
     }
+    /// Something changed about the connection.
     fn wake(&self) {
         self.wq.wake_all();
-        poll_wake();
+        self.head.wake(0);
+        self.room();
+    }
+    /// Something was read: senders may go on.
+    fn room(&self) {
+        self.wq.wake_all();
+        let senders = core::mem::take(&mut *self.senders.lock());
+        for h in senders.iter().filter_map(|h| h.upgrade()) {
+            h.wake(POLL_WRITE);
+        }
     }
     /// Take the pending ECONNRESET.
     fn take_reset(&self) -> bool {
@@ -154,7 +185,8 @@ impl Queue {
     }
     /// Data or a connection arrived (sk_data_ready).
     fn ready(&self) {
-        self.wake();
+        self.wq.wake_all();
+        self.head.wake(POLL_READ | POLLPRI | POLLRDBAND);
         crate::fasync::kill(self.key(), crate::fasync::POLL_IN);
     }
 }
@@ -287,16 +319,19 @@ impl UnixSocket {
     }
 
     fn make(ty: u32, net: Arc<crate::net::NetNs>) -> Arc<UnixSocket> {
+        let rx = Queue::new();
         Arc::new_cyclic(|me| UnixSocket {
             _live: super::SockLive::new(),
             timeouts: Default::default(),
             wmem: Arc::new(Sent {
                 used: AtomicUsize::new(0),
                 wq: WaitQueue::new(),
+                sndbuf: AtomicUsize::new(usize::MAX),
+                head: rx.head.clone(),
             }),
             qlen: net.sysctl_ints("unix/max_dgram_qlen", [10])[0] as usize,
             ty,
-            rx: Queue::new(),
+            rx,
             inner: SpinLock::new(Inner {
                 name: String::new(),
                 conn: Conn::None,
@@ -435,7 +470,9 @@ impl UnixSocket {
 
     /// unix_writable.
     fn writable(&self) -> bool {
-        self.wmem.used.load(Ordering::Relaxed) * 4 <= self.timeouts.opts.sndbuf()
+        let n = self.timeouts.opts.sndbuf();
+        self.wmem.sndbuf.store(n, Ordering::Relaxed);
+        self.wmem.writable()
     }
 
     /// Destination queue and our name for a send.
@@ -556,7 +593,9 @@ impl SocketOps for UnixSocket {
     /// SO_SNDBUF: senders may go on (sk_write_space).
     fn options_changed(&self) {
         self.wmem.wq.wake_all();
-        poll_wake();
+        if self.writable() {
+            self.wmem.head.wake(POLL_SEND);
+        }
     }
     /// unix_ioctl.
     fn queue_ioctl(&self, cmd: u32) -> KResult<usize> {
@@ -633,6 +672,7 @@ impl SocketOps for UnixSocket {
         let SockAddr::Unix(name) = addr else {
             if self.ty == DGRAM && addr == SockAddr::Unspec {
                 self.inner.lock().dgram_peer = None;
+                self.rx.head.wake(POLL_SEND);
                 return Ok(());
             }
             return Err(EINVAL);
@@ -646,6 +686,8 @@ impl SocketOps for UnixSocket {
         }
         if self.ty == DGRAM {
             self.inner.lock().dgram_peer = Some((Arc::downgrade(&dst), name));
+            // The one before may have been full.
+            self.rx.head.wake(POLL_SEND);
             return Ok(());
         }
         match self.inner.lock().conn {
@@ -979,7 +1021,7 @@ impl SocketOps for UnixSocket {
                 Some(Ok((ret, from, mflags)))
             })?;
             drop(freed);
-            q.wake();
+            q.room();
             return Ok((r.0, r.1, r.2, anc));
         }
         let waitall = flags & MSG_WAITALL != 0 && !peek;
@@ -1056,12 +1098,12 @@ impl SocketOps for UnixSocket {
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
             }
-            q.wake();
+            q.room();
             if peek {
                 break;
             }
         }
-        q.wake();
+        q.room();
         if opts.on(INQ) {
             anc.inq = self.inq().map(|n| n as u32);
         }
@@ -1076,14 +1118,17 @@ impl SocketOps for UnixSocket {
         if how == 0 || how == 2 {
             i.shut_rd = true;
             self.rx.st.lock().no_read = true;
-            self.rx.wake();
         }
         if how == 1 || how == 2 {
             i.shut_wr = true;
             if let Conn::Connected { tx, .. } = &i.conn {
                 tx.st.lock().eof = true;
-                tx.wake();
             }
+        }
+        // Both ends' sk_state_change.
+        self.rx.wake();
+        if let Conn::Connected { tx, .. } = &i.conn {
+            tx.wake();
         }
         // The peer of a connected socket hears of it (unix_shutdown):
         // POLL_HUP if shut both ways, POLL_IN if it can no longer receive.
@@ -1208,6 +1253,9 @@ impl Node for UnixSocket {
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&PollHead)) {
+        f(&self.rx.head)
+    }
     fn poll(&self) -> u16 {
         let i = self.inner.lock();
         // Our receive queue is the peer's send queue (`tx` there): never hold
@@ -1258,7 +1306,18 @@ impl Node for UnixSocket {
                 // Its locks without ours: it may be polling us.
                 drop(i);
                 let full = peer.is_some_and(|d| {
-                    (self.qlen_of(&d)).is_some_and(|n| d.rx.st.lock().msgs.len() > n)
+                    (self.qlen_of(&d)).is_some_and(|n| {
+                        let q = d.rx.st.lock();
+                        let full = q.msgs.len() > n;
+                        // Told once there is room.
+                        let me = Arc::as_ptr(&self.rx.head);
+                        let mut s = d.rx.senders.lock();
+                        if full && !s.iter().any(|h| core::ptr::eq(h.as_ptr(), me)) {
+                            s.retain(|h| h.strong_count() > 0);
+                            s.push(Arc::downgrade(&self.rx.head));
+                        }
+                        full
+                    })
                 });
                 if !full && self.writable() {
                     ev |= POLL_SEND;
