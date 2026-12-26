@@ -181,6 +181,10 @@ pub struct Task {
     /// Inside io_uring_enter's wait or io_uring task work: waits aren't
     /// interrupted for io_uring work.
     pub in_uring: AtomicBool,
+    /// Used io_uring: its rings are looked for.
+    pub uses_uring: AtomicBool,
+    /// Ending: past `io_uring::exit`'s start.
+    pub left_uring: AtomicBool,
     /// Checking what a ring waits for, with its lock held.
     pub uring_check: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
@@ -449,6 +453,12 @@ pub struct Process {
 }
 
 impl Process {
+    /// A child's state changed: wait4 and io_uring's WAITID look again.
+    pub fn child_changed(&self) {
+        self.child_wait.wake_all();
+        wait::poll_wake();
+    }
+
     pub fn new(pid: u32, parent: Weak<Process>, pgid: u32, sid: u32) -> Arc<Process> {
         let inf = u64::MAX;
         let mut rl = [(inf, inf); 16];
@@ -701,6 +711,8 @@ pub fn new_task(
         rseq_notify: AtomicBool::new(false),
         notify: AtomicBool::new(false),
         in_uring: AtomicBool::new(false),
+        uses_uring: AtomicBool::new(false),
+        left_uring: AtomicBool::new(false),
         uring_check: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),

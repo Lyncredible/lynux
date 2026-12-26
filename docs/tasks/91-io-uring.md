@@ -53,10 +53,17 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   had when it submitted them.
 - [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
   has waiting.
+- [x] FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAITV, WAITID and EPOLL_WAIT (test
+  `uringwait`, output as Linux 7.0's but for the order of epoll events).
+- [x] Chains as long as the ring, and requests that wait for their own ring,
+  don't nest on the kernel stack (test `uringdeep`).
+- [ ] While one thread retries another's request, that thread may go to sleep
+  without watching for it.
+- [ ] Many WAITIDs with many children: each check walks all children.
 - [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
   them); the I/O priority of reads and writes is ignored.
-- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, futex/waitid ops,
-  zero-copy send, uring_cmd; TIMEOUT_REMOVE with UPDATE.
+- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, zero-copy
+  send, uring_cmd; TIMEOUT_REMOVE with UPDATE.
 - [ ] While one thread retries a request, its link timeout may expire in
   another without finding it. Cancelling many scans the list for each.
 - Tests: `iouring`, `iouring2`, `iouringbg`, `iouringbuf` (Linux output).

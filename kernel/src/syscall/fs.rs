@@ -2638,14 +2638,26 @@ fn epoll_wait_common(
         uaccess::read::<u64>(sigmask)?;
     }
     let f = file(epfd)?;
+    epoll_events(&f, evs, max, |ep, n| {
+        with_sigmask(sigmask, || ep.wait(n, timeout))
+    })
+}
+
+/// Tell what `wait` gets of the epoll file `f`, `max` events at most.
+pub fn epoll_events(
+    f: &Arc<File>,
+    evs: u64,
+    max: i32,
+    wait: impl FnOnce(&crate::epoll::Epoll, usize) -> KResult<Vec<crate::epoll::Hit>>,
+) -> KResult<u64> {
     if max <= 0 || max > (i32::MAX / 12) {
         return Err(EINVAL);
     }
     if !uaccess::access_ok(evs, max as u64 * 12) {
         return Err(EFAULT);
     }
-    let ep = epoll_of(&f)?;
-    let v = with_sigmask(sigmask, || ep.wait(max as usize, timeout))?;
+    let ep = epoll_of(f)?;
+    let v = wait(&ep, max as usize)?;
     for (k, h) in v.iter().enumerate() {
         let p = evs + k as u64 * 12;
         let r =

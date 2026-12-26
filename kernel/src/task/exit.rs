@@ -194,7 +194,7 @@ fn process_exit(p: &Arc<Process>) {
             c.parent_tid.store(init.pid, Ordering::Relaxed);
         }
         init.children.lock().extend(children.iter().cloned());
-        init.child_wait.wake_all();
+        init.child_changed();
         for c in children.iter() {
             send_pdeathsig(c);
             // A zombie tells its new parent (or is reaped if it ignores SIGCHLD).
@@ -221,7 +221,7 @@ fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>) {
     if a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0 {
         parent.children.lock().retain(|c| c.pid != p.pid);
         unregister_process(p.pid);
-        parent.child_wait.wake_all();
+        parent.child_changed();
     } else {
         signal::notify_parent(p, SIGCHLD);
     }

@@ -683,9 +683,17 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
             uaccess::write_bytes(rusage, ru)?;
         }
     }
+    tell_waitid(&r, infop)?;
+    r.map(|_| 0)
+}
+
+type Waited = (u32, i32, [u8; 144], u32);
+
+/// waitid's siginfo: zeros but for a child.
+pub fn tell_waitid(r: &KResult<Waited>, infop: u64) -> KResult<()> {
     if infop != 0 {
         let mut b = [0u8; 128];
-        if let Ok((cpid, st, _, uid)) = r {
+        if let &Ok((cpid, st, _, uid)) = r {
             if cpid != 0 {
                 let (code, status): (i32, i32) = if st == 0xffff {
                     (6, crate::task::signal::SIGCONT as i32) // CLD_CONTINUED
@@ -707,10 +715,58 @@ pub fn sys_waitid(idtype: i32, id: i32, infop: u64, options: i32, rusage: u64) -
         }
         uaccess::write_bytes(infop, &b[..32])?;
     }
-    r.map(|_| 0)
+    Ok(())
 }
 
-fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144], u32)> {
+/// What io_uring waits for: a child of `parent` by `sel`, as `options` say.
+pub struct ChildWait {
+    parent: alloc::sync::Weak<Process>,
+    sel: i32,
+    options: i32,
+}
+
+impl ChildWait {
+    pub fn start(idtype: i32, id: i32, options: i32) -> KResult<ChildWait> {
+        let (sel, nb) = waitid_who(idtype, id, options)?;
+        Ok(ChildWait {
+            parent: Arc::downgrade(&current().process),
+            sel,
+            options: if nb { options | WNOHANG } else { options },
+        })
+    }
+
+    /// Whether `take` has something to tell.
+    pub fn ready(&self) -> bool {
+        self.parent.upgrade().is_some_and(|p| {
+            let o = self.options;
+            look(&p, self.sel, o, o & WEXITED != 0, false).is_some()
+        })
+    }
+
+    /// The result, if there is one. Only by the process itself.
+    pub fn take(&self) -> Option<KResult<Waited>> {
+        let o = self.options;
+        let r = wait_common(self.sel, o | WNOHANG, o & WEXITED != 0, o & WNOWAIT != 0);
+        match r {
+            Ok((0, ..)) if o & WNOHANG == 0 => None,
+            r => Some(r),
+        }
+    }
+}
+
+fn waitid(idtype: i32, id: i32, options: i32) -> KResult<Waited> {
+    let (sel, nb) = waitid_who(idtype, id, options)?;
+    let opts = if nb { options | WNOHANG } else { options };
+    let r = wait_common(sel, opts, options & WEXITED != 0, options & WNOWAIT != 0)?;
+    if nb && r.0 == 0 {
+        return Err(EAGAIN);
+    }
+    Ok(r)
+}
+
+/// The children waitid's arguments name (as `wait_common` has them), and
+/// whether a PIDFD_NONBLOCK pidfd says not to block: EAGAIN while it runs.
+fn waitid_who(idtype: i32, id: i32, options: i32) -> KResult<(i32, bool)> {
     const VALID: i32 =
         WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x2000_0000 | 0x4000_0000 | i32::MIN;
     if options & !VALID != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
@@ -729,15 +785,8 @@ fn waitid(idtype: i32, id: i32, options: i32) -> KResult<(u32, i32, [u8; 144], u
         P_PIDFD if id >= 0 => crate::pidfd::waitable(id)? as i32,
         _ => return Err(EINVAL),
     };
-    // A PIDFD_NONBLOCK pidfd never blocks: EAGAIN while the child runs.
     let nb = idtype == P_PIDFD && options & WNOHANG == 0 && super::fs::file(id)?.nonblock();
-    let opts = if nb { options | WNOHANG } else { options };
-    let (cpid, st, ru, uid) =
-        wait_common(sel, opts, options & WEXITED != 0, options & WNOWAIT != 0)?;
-    if nb && cpid == 0 {
-        return Err(EAGAIN);
-    }
-    Ok((cpid, st, ru, uid))
+    Ok((sel, nb))
 }
 
 pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
@@ -849,6 +898,67 @@ pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
     super::fs::install_fd(f, true)
 }
 
+/// A look at `me`'s children for `wait_common`; None: nothing yet. `take`:
+/// a stop or continue told isn't told again.
+fn look(
+    me: &Process,
+    pid: i32,
+    options: i32,
+    exited: bool,
+    take: bool,
+) -> Option<KResult<(u32, i32)>> {
+    let matches = |c: &Process| -> bool {
+        match pid {
+            -1 => true,
+            0 => c.pgid() == me.pgid(),
+            p if p > 0 => c.pid == p as u32,
+            p => c.pgid() == (-p) as u32,
+        }
+    };
+    let mut any = false;
+    if let Some(v) = crate::task::ptrace::wait_tracees(me, pid, &mut any, take) {
+        return Some(Ok(v));
+    }
+    let children = me.children.lock();
+    for c in children.iter() {
+        if !matches(c) {
+            continue;
+        }
+        // A zombie can only report exit. Counting it for a stop
+        // or continue wait would sleep for an impossible event.
+        if let Some(st) = *c.zombie.lock() {
+            if exited {
+                return Some(Ok((c.pid, st)));
+            }
+            continue;
+        }
+        any = true;
+        let mut ev = c.event.lock();
+        match *ev {
+            ChildEvent::Stopped(sig) if options & WUNTRACED != 0 => {
+                if take {
+                    *ev = ChildEvent::None;
+                }
+                return Some(Ok((c.pid, (sig << 8) | 0x7f)));
+            }
+            ChildEvent::Continued if options & WCONTINUED != 0 => {
+                if take {
+                    *ev = ChildEvent::None;
+                }
+                return Some(Ok((c.pid, 0xffff)));
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return Some(Err(ECHILD));
+    }
+    if options & WNOHANG != 0 {
+        return Some(Ok((0, 0)));
+    }
+    None
+}
+
 /// Wait for a child matching `pid` (wait4 encoding). `exited`: report
 /// terminated children; `nowait`: leave the child waitable (WNOWAIT).
 /// Returns (pid in the caller's PID namespace, wait status, rusage); pid 0
@@ -860,65 +970,9 @@ fn wait_common(
     nowait: bool,
 ) -> KResult<(u32, i32, [u8; 144], u32)> {
     let me = current().process.clone();
-    let matches = |c: &Process| -> bool {
-        match pid {
-            -1 => true,
-            0 => c.pgid() == me.pgid(),
-            p if p > 0 => c.pid == p as u32,
-            p => c.pgid() == (-p) as u32,
-        }
-    };
-    let r = wait_event(
-        &[&me.child_wait],
-        None,
-        true,
-        || -> Option<KResult<(u32, i32)>> {
-            let mut any = false;
-            if !nowait {
-                if let Some(v) = crate::task::ptrace::wait_tracees(&me, pid, &mut any) {
-                    return Some(Ok(v));
-                }
-            }
-            let children = me.children.lock();
-            for c in children.iter() {
-                if !matches(c) {
-                    continue;
-                }
-                // A zombie can only report exit. Counting it for a stop
-                // or continue wait would sleep for an impossible event.
-                if let Some(st) = *c.zombie.lock() {
-                    if exited {
-                        return Some(Ok((c.pid, st)));
-                    }
-                    continue;
-                }
-                any = true;
-                let mut ev = c.event.lock();
-                match *ev {
-                    ChildEvent::Stopped(sig) if options & WUNTRACED != 0 => {
-                        if !nowait {
-                            *ev = ChildEvent::None;
-                        }
-                        return Some(Ok((c.pid, (sig << 8) | 0x7f)));
-                    }
-                    ChildEvent::Continued if options & WCONTINUED != 0 => {
-                        if !nowait {
-                            *ev = ChildEvent::None;
-                        }
-                        return Some(Ok((c.pid, 0xffff)));
-                    }
-                    _ => {}
-                }
-            }
-            if !any {
-                return Some(Err(ECHILD));
-            }
-            if options & WNOHANG != 0 {
-                return Some(Ok((0, 0)));
-            }
-            None
-        },
-    );
+    let r = wait_event(&[&me.child_wait], None, true, || {
+        look(&me, pid, options, exited, !nowait)
+    });
     let (cpid, st) = match r {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(e),
