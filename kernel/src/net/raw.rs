@@ -287,15 +287,15 @@ impl RawSocket {
             let Some((src, dst, _, payload)) = parse_ip(&b) else {
                 continue;
             };
-            // Bound elsewhere it hears groups still, as a UDP socket.
-            let group = match dst {
-                IpAddress::Ipv6(g) if g.is_multicast() => {
-                    let m = self.mc.st.lock();
-                    m.all6 || m.groups6.iter().any(|x| x.0 == g)
-                }
-                _ => false,
+            // An IPv6 socket bound elsewhere hears groups still.
+            let ifindex = self.ns.iif(by_lo);
+            let hears = match (self.mc.hears(src, dst, ifindex), bound) {
+                (Some(true), Some(a)) => self.v6 || a == dst,
+                // An IPv6 one bound to it, or to none, asks no further.
+                (Some(false), a) => self.v6 && a.is_none_or(|a| a == dst),
+                (_, a) => a.is_none_or(|a| a == dst),
             };
-            if bound.is_some_and(|a| a != dst && !group) || remote.is_some_and(|a| a != src) {
+            if !hears || remote.is_some_and(|a| a != src) {
                 continue;
             }
             let t = payload.first().copied().unwrap_or(0);
@@ -324,12 +324,16 @@ impl RawSocket {
                 continue;
             }
             bytes += k;
-            let Some(mut g) = Got::of(&b, self.ns.iif(by_lo)) else {
+            let Some(mut g) = Got::of(&b, ifindex) else {
                 continue;
             };
             g.spec = match dst {
                 IpAddress::Ipv4(a) if !self.is_group(dst) => a,
-                _ => self.ns.link_v4(g.ifindex).unwrap_or(g.spec),
+                _ => match g.src {
+                    // fib_compute_spec_dst: the route back's source.
+                    IpAddress::Ipv4(a) if self.ns.is_local(g.src) => a,
+                    _ => self.ns.link_v4(g.ifindex).unwrap_or(g.spec),
+                },
             };
             q.push_back((data[..k].to_vec(), g));
         }
@@ -572,15 +576,24 @@ impl SocketOps for RawSocket {
             }
         } else {
             // ip4_datagram_connect
+            // To a group: from IP_MULTICAST_IF's interface and address.
+            let (mut oif, mut via) = (self.timeouts.opts.dev(), None);
+            if ip.is_multicast() {
+                let m = self.mc.st.lock();
+                oif = if oif != 0 { oif } else { m.ifindex };
+                via = Some(m.ifaddr).filter(|a| !a.is_unspecified());
+            }
             let st = self.st.lock();
-            let hit = self
-                .ns
-                .route_of(&self.flow(&st, ip, self.timeouts.opts.dev()))?;
+            let mut flow = self.flow(&st, ip, oif);
+            if let (Some(a), 0) = (via, flow.src) {
+                flow.src = bits(a.into());
+            }
+            let hit = self.ns.route_of(&flow)?;
             if self.ns.is_broadcast(ip) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
                 return Err(EACCES);
             }
             if st.bound.is_none() && st.local.is_none() {
-                local = hit.src.map(IpAddress::Ipv4);
+                local = via.or(hit.src).map(IpAddress::Ipv4);
             }
         }
         self.lo.take(&self.ns, ip)?;
@@ -640,8 +653,16 @@ impl SocketOps for RawSocket {
         let head = self.st.lock().head;
         let mut ctl = SendCtl::new(head, oif, self.timeouts.opts.sent());
         ctl.read(&self.ns, self.v6, &anc.extra)?;
-        if self.v6 && ctl.oif == 0 && dest.is_multicast() {
-            ctl.oif = self.mc.st.lock().oif6;
+        let mut via = None;
+        if dest.is_multicast() {
+            let m = self.mc.st.lock();
+            if ctl.oif == 0 {
+                ctl.oif = if self.v6 { m.oif6 } else { m.ifindex };
+            }
+            if !self.v6 {
+                via = Some(m.ifaddr).filter(|a| !a.is_unspecified());
+                ctl.ttl = if ctl.mc_ttl { ctl.ttl } else { m.ttl };
+            }
         }
         let oif = ctl.oif;
         let mut flow = self.flow(&self.st.lock(), dest, oif);
@@ -649,6 +670,9 @@ impl SocketOps for RawSocket {
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
             flow.src = bits(a);
+        } else if let (Some(a), 0) = (via, flow.src) {
+            ctl.src = Some(a.into());
+            flow.src = bits(a.into());
         }
         self.ns.routable(dest, &flow)?;
         if direct && matches!(dest, IpAddress::Ipv4(a) if !self.ns.on_link(a)) {
@@ -675,7 +699,7 @@ impl SocketOps for RawSocket {
         let ihl = (pkt[0] & 15) as usize * 4;
         let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
         let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
-        let group = self.mc.group6(&self.ns, dest, &flow)?;
+        let group = self.mc.group(&self.ns, dest, &flow)?;
         wait(self.timeouts.send.deadline(), || {
             self.ns
                 .with(|s| match super::mcast::send_raw(s, h, &pkt, meta, group) {
@@ -770,6 +794,9 @@ impl SocketOps for RawSocket {
         let iv = v
             .get(..4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+        if !self.v6 && level == 0 && super::mcast::is_opt4(name) {
+            return self.mc.set4(&self.ns, false, name, v);
+        }
         if self.v6 && level == SOL_IPV6 && super::mcast::is_opt6(name) {
             return self.mc.set6(&self.ns, false, name, v);
         }
@@ -842,6 +869,9 @@ impl SocketOps for RawSocket {
         } else {
             level
         };
+        if !self.v6 && level == 0 && super::mcast::is_opt4(name) {
+            return self.mc.get4(name);
+        }
         if self.v6 && level == SOL_IPV6 && super::mcast::is_opt6(name) {
             return self.mc.get6(name);
         }

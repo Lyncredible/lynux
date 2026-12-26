@@ -241,7 +241,22 @@ fn store(path: &str, new: String) -> KResult<()> {
         ns.conf6_changed(fresh && key == "addr_gen_mode");
         return Ok(());
     }
+    let echo = [
+        "ipv4/icmp_echo_ignore_all",
+        "ipv4/icmp_echo_ignore_broadcasts",
+        "ipv6/icmp/echo_ignore_all",
+        "ipv6/icmp/echo_ignore_multicast",
+    ];
+    let echo = echo.iter().position(|&p| p == path);
     m.insert(path.into(), new);
+    drop(m);
+    if let Some(i) = echo {
+        // As it is by then: others may be writing too.
+        ns.with(|s| {
+            let on = ns.sysctl.lock().get(path).is_some_and(|v| v != "0");
+            s.iface.set_no_echo(i, on);
+        });
+    }
     Ok(())
 }
 

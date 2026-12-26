@@ -34,9 +34,12 @@ Changes, so the driver can set each packet's TOS / traffic class:
   full listener is dropped.
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `Interface::take_icmp_errors`,
   the ICMP errors received (for UDP sockets).
+- `src/iface/interface/{mod,ipv4,ipv6}.rs`: `set_no_echo`, which echo requests
+  aren't answered.
+- `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver;
+  `by_lo`, told by it for groups.
 - `src/iface/interface/mod.rs`: a packet without a destination is dropped, not
   a panic.
-- `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
   `peek_slice_at` (SO_PEEK_OFF); `fin_received`,
   `synchronized` and `last_endpoints`.
@@ -76,7 +79,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   `src/socket/{raw,tcp,udp}.rs`: `set_device` (SO_BINDTODEVICE) limits what a
   socket receives to what `came_by_lo`, or didn't; `find` walks the sockets on
   a port in Linux's order.
-- `src/iface/interface/ipv6.rs`, `src/socket/raw.rs`: packets to any IPv6
+- `src/iface/interface/{ipv4,ipv6}.rs`, `src/socket/raw.rs`: packets to any
   group are taken (the driver leaves out those this host isn't in), by raw
   sockets bound to other addresses too; TCP ones and errors about them aren't.
 - `src/socket/raw.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: raw sockets

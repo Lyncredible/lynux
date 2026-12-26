@@ -159,7 +159,8 @@ pub struct TxQueue {
     mac: [u8; 6],
     /// Frames addressed to ourselves, delivered back to the stack (loopback).
     pub looped: VecDeque<Vec<u8>>,
-    /// Frames to IPv6 groups for this host, as if heard on the interface.
+    /// Frames to groups and broadcast addresses for this host, as if heard on
+    /// the interface.
     groups: VecDeque<(Vec<u8>, u32, Sent)>,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
@@ -452,14 +453,20 @@ impl VirtioNet {
         });
     }
 
-    /// Queue a copy of IPv6 packet `p` to a group for ourselves
-    /// (ip6_dev_loopback_xmit).
+    /// Queue a copy of packet `p` to a group or broadcast address for
+    /// ourselves (ip6_dev_loopback_xmit, ip_mc_output).
     pub fn loop_group(&mut self, p: &[u8], ifindex: u32, sent: Sent) {
         let mut f = Vec::with_capacity(ETH + p.len());
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(&self.mac);
-        f.extend_from_slice(&[0x86, 0xdd]);
+        f.extend_from_slice(match p[0] >> 4 {
+            4 => &[0x08, 0x00],
+            _ => &[0x86, 0xdd],
+        });
         f.extend_from_slice(p);
+        if ifindex == 1 {
+            super::packet::tap(self.tx.ns_id, &f, true, true, self.mac);
+        }
         self.tx.groups.push_back((f, ifindex, sent));
     }
 
@@ -586,7 +593,7 @@ impl VirtioNet {
 }
 
 /// A received frame and its packet id (rxmeta's note).
-pub struct RxToken(Vec<u8>, u32);
+pub struct RxToken(Vec<u8>, u32, bool);
 /// Where to send a frame, and the TOS of the echo request it may answer.
 pub struct TxToken<'a>(&'a mut TxQueue, Option<u8>);
 
@@ -597,6 +604,7 @@ impl phy::RxToken for RxToken {
     fn meta(&self) -> phy::PacketMeta {
         let mut m = phy::PacketMeta::default();
         m.id = self.1;
+        m.by_lo = self.2;
         m
     }
 }
@@ -664,6 +672,9 @@ fn echo(f: &[u8]) -> Option<(bool, u8)> {
     let ip = f.get(ETH..)?;
     if is_ip4(f) {
         let (tos, ihl) = (*ip.get(1)?, (ip[0] & 15) as usize * 4);
+        if ihl < 20 {
+            return None;
+        }
         let ty = *ip.get(ihl)?;
         let whole = u16::from_be_bytes([*ip.get(6)?, *ip.get(7)?]) & 0x1fff == 0;
         return (*ip.get(9)? == 1 && whole && matches!(ty, 0 | 8)).then_some((ty == 8, tos));
@@ -1061,6 +1072,12 @@ impl phy::Device for VirtioNet {
                 f
             } else if let Some((f, on, by)) = self.tx.groups.pop_front() {
                 dev = on;
+                if on == 1 {
+                    super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
+                }
+                if is_ip4(&f) {
+                    super::bump(&self.tx.stats.ip_in);
+                }
                 sent = by;
                 f
             } else {
@@ -1099,7 +1116,7 @@ impl phy::Device for VirtioNet {
                     self.tx.rsts.push(r);
                 }
                 let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
-                return Some((RxToken(f, id), TxToken(&mut self.tx, tos)));
+                return Some((RxToken(f, id, dev == 1), TxToken(&mut self.tx, tos)));
             }
         }
     }

@@ -211,7 +211,8 @@ impl InterfaceInner {
         }
 
         if !self.has_ip_addr(ipv4_repr.dst_addr)
-            && !self.has_multicast_group(ipv4_repr.dst_addr)
+            // Lynux: the driver leaves out groups this host isn't in.
+            && !ipv4_repr.dst_addr.is_multicast()
             && !self.is_broadcast_v4(ipv4_repr.dst_addr)
         {
             // Ignore IP packets not directed at us, or broadcast, or any of the multicast groups.
@@ -246,6 +247,9 @@ impl InterfaceInner {
         }
 
         match ipv4_repr.next_header {
+            // Lynux: the driver has taken it, but for fragments.
+            IpProtocol::Udp if ipv4_repr.dst_addr.is_multicast() => None,
+
             IpProtocol::Icmp => self.process_icmpv4(sockets, ipv4_repr, ip_payload),
 
             #[cfg(feature = "multicast")]
@@ -416,6 +420,10 @@ impl InterfaceInner {
                 seq_no,
                 data,
             } => {
+                // Lynux
+                if self.no_echo[0] || self.no_echo[1] && !self.is_unicast_v4(ip_repr.dst_addr) {
+                    return None;
+                }
                 let icmp_reply_repr = Icmpv4Repr::EchoReply {
                     ident,
                     seq_no,
@@ -459,10 +467,10 @@ impl InterfaceInner {
                 ipv4_reply_repr,
                 IpPayload::Icmpv4(icmp_repr),
             ))
-        } else if self.is_broadcast_v4(ipv4_repr.dst_addr) {
+        } else if self.is_broadcast_v4(ipv4_repr.dst_addr) || ipv4_repr.dst_addr.is_multicast() {
             // Only reply to broadcasts for echo replies and not other ICMP messages
             match icmp_repr {
-                Icmpv4Repr::EchoReply { .. } => match self.ipv4_addr() {
+                Icmpv4Repr::EchoReply { .. } => match self.get_source_address_ipv4(&ipv4_repr.src_addr) {
                     Some(src_addr) => {
                         let ipv4_reply_repr = Ipv4Repr {
                             src_addr,

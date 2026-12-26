@@ -15,7 +15,10 @@
 //! For IPv6 it is the same, but a member on any interface hears the group.
 //! An AF_INET6 socket also takes IPv4's, unless it is limited to IPv6.
 
-use super::socket::{AF_INET6, int_opt};
+use super::socket::{
+    AF_INET, AF_INET6, IP_MSFILTER, IP_MULTICAST_IF, IP_MULTICAST_LOOP, IP_MULTICAST_TTL,
+    MCAST_MSFILTER, int_opt,
+};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -37,8 +40,18 @@ const IPV6_MULTICAST_LOOP: i32 = 19;
 const IPV6_ADD_MEMBERSHIP: i32 = 20;
 const IPV6_DROP_MEMBERSHIP: i32 = 21;
 const IPV6_MULTICAST_ALL: i32 = 29;
+const IP_MULTICAST_ALL: i32 = 49;
 const MCAST_JOIN_GROUP: i32 = 42;
 const MCAST_LEAVE_GROUP: i32 = 45;
+const IP_ADD_MEMBERSHIP: i32 = 35;
+const IP_DROP_MEMBERSHIP: i32 = 36;
+const IP_UNBLOCK_SOURCE: i32 = 37;
+const IP_BLOCK_SOURCE: i32 = 38;
+const IP_ADD_SOURCE_MEMBERSHIP: i32 = 39;
+const IP_DROP_SOURCE_MEMBERSHIP: i32 = 40;
+const MCAST_BLOCK_SOURCE: i32 = 43;
+const MCAST_UNBLOCK_SOURCE: i32 = 44;
+const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
 const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
 
 pub struct Dgram {
@@ -380,20 +393,234 @@ impl Mc {
 }
 
 impl Mc {
-    /// The interface packets to `dest` leave by and IPV6_MULTICAST_LOOP, if it
-    /// is an IPv6 group.
-    pub fn group6(
+    /// The options for the sources of an IPv4 membership.
+    fn source4(&self, ns: &super::NetNs, name: i32, val: &[u8]) -> KResult<()> {
+        let ip = |o: usize| Ipv4Addr::new(val[o], val[o + 1], val[o + 2], val[o + 3]);
+        let int = |o: usize| u32::from_le_bytes(val[o..o + 4].try_into().unwrap());
+        // A sockaddr_storage with an IPv4 address.
+        let ss = |o: usize| match u16::from_le_bytes([val[o], val[o + 1]]) {
+            AF_INET => Ok(ip(o + 4)),
+            _ => Err(EADDRNOTAVAIL),
+        };
+        let dev = |g: Ipv4Addr, a: Ipv4Addr, i: u32| {
+            if !g.is_multicast() {
+                return Err(EINVAL);
+            }
+            ns.mc_dev(g, a, i).ok_or(ENODEV)
+        };
+        const NONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+        if matches!(name, IP_MSFILTER | MCAST_MSFILTER) {
+            // Where the mode, the count and the list are, and an entry's size.
+            let (mode, count, list, size) = match name {
+                IP_MSFILTER => (8, 12, 16, 4),
+                _ => (136, 140, 144, 128),
+            };
+            if val.len() < list {
+                return Err(EINVAL);
+            }
+            let n = int(count) as usize;
+            if n > MAX_SOURCES {
+                return Err(ENOBUFS);
+            }
+            if list + n * size > val.len() {
+                return Err(EINVAL);
+            }
+            let (g, a, i) = match name {
+                IP_MSFILTER => (ip(0), ip(4), 0),
+                _ => (ss(8)?, NONE, int(0)),
+            };
+            let srcs = (0..n).map(|k| match size {
+                4 => Ok(ip(list + 4 * k)),
+                _ => ss(list + 128 * k),
+            });
+            let srcs = srcs.collect::<KResult<Vec<_>>>()?;
+            if !g.is_multicast() || int(mode) > 1 {
+                return Err(EINVAL);
+            }
+            let d = dev(g, a, i)?;
+            return (self.st.lock()).set_filter(g, d, int(mode) == 1, srcs);
+        }
+        let old = name <= IP_DROP_SOURCE_MEMBERSHIP;
+        if val.len() != if old { 12 } else { 264 } {
+            return Err(EINVAL);
+        }
+        let (g, a, i, src) = match old {
+            true => (ip(0), ip(4), 0, ip(8)),
+            false => (ss(8)?, NONE, int(0), ss(136)?),
+        };
+        let join = matches!(name, IP_ADD_SOURCE_MEMBERSHIP | MCAST_JOIN_SOURCE_GROUP);
+        let (add, include) = match name {
+            IP_BLOCK_SOURCE | MCAST_BLOCK_SOURCE => (true, false),
+            IP_UNBLOCK_SOURCE | MCAST_UNBLOCK_SOURCE => (false, false),
+            _ => (join, true),
+        };
+        let d = dev(g, a, i)?;
+        let mut m = self.st.lock();
+        if join {
+            match m.join(g, d, true) {
+                Err(EADDRINUSE) | Ok(()) => {}
+                r => return r,
+            }
+        }
+        m.source(g, d, src, add, include)
+    }
+
+    /// IPv4 multicast options (do_ip_setsockopt).
+    pub fn set4(&self, ns: &super::NetNs, stream: bool, name: i32, val: &[u8]) -> KResult<()> {
+        if matches!(name, 37..=41 | 43 | 44 | 46..=48) {
+            return self.source4(ns, name, val);
+        }
+        // An int, or a single byte (ip_sockglue's short options).
+        let int = || -> KResult<i32> {
+            match val.len() {
+                0 => Err(EINVAL),
+                1..=3 => Ok(val[0] as i32),
+                _ => Ok(i32::from_le_bytes(val[..4].try_into().unwrap())),
+            }
+        };
+        let (join, group, addr, ifindex) = match name {
+            IP_MULTICAST_TTL => {
+                if stream {
+                    return Err(EINVAL);
+                }
+                let v = match int()? {
+                    -1 => 1,
+                    v => v,
+                };
+                if !(0..=255).contains(&v) {
+                    return Err(EINVAL);
+                }
+                self.st.lock().ttl = v as u8;
+                return Ok(());
+            }
+            IP_MULTICAST_LOOP => {
+                self.st.lock().mc_loop = int()? != 0;
+                return Ok(());
+            }
+            IP_MULTICAST_ALL => {
+                let v = int()?;
+                if v != 0 && v != 1 {
+                    return Err(EINVAL);
+                }
+                self.st.lock().all = v == 1;
+                return Ok(());
+            }
+            IP_MULTICAST_IF => {
+                if stream || val.len() < 4 {
+                    return Err(EINVAL);
+                }
+                // ip_mreqn, ip_mreq (imr_interface) or an in_addr.
+                let (addr, ifindex) = if val.len() >= 8 {
+                    let (_, a, i) = mreqn(val);
+                    (a, i)
+                } else {
+                    (Ipv4Addr::new(val[0], val[1], val[2], val[3]), 0)
+                };
+                let dev = if ifindex == 0 && addr.is_unspecified() {
+                    0
+                } else {
+                    ns.mc_dev(Ipv4Addr::UNSPECIFIED, addr, ifindex)
+                        .ok_or(EADDRNOTAVAIL)?
+                };
+                let mut m = self.st.lock();
+                m.ifindex = dev;
+                m.ifaddr = addr;
+                return Ok(());
+            }
+            IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP => {
+                if stream {
+                    return Err(EPROTO);
+                }
+                if val.len() < 8 {
+                    return Err(EINVAL);
+                }
+                let (g, a, i) = mreqn(val);
+                (name == IP_ADD_MEMBERSHIP, g, a, i)
+            }
+            // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: struct group_req.
+            _ => {
+                if stream {
+                    return Err(EPROTO);
+                }
+                if val.len() < 136 || u16::from_le_bytes([val[8], val[9]]) != AF_INET {
+                    return Err(EINVAL);
+                }
+                let i = u32::from_le_bytes(val[..4].try_into().unwrap());
+                let g = Ipv4Addr::new(val[12], val[13], val[14], val[15]);
+                (name == MCAST_JOIN_GROUP, g, Ipv4Addr::UNSPECIFIED, i)
+            }
+        };
+        let dev = ns.mc_dev(group, addr, ifindex);
+        let mut m = self.st.lock();
+        if join {
+            if !group.is_multicast() {
+                return Err(EINVAL);
+            }
+            let dev = dev.ok_or(ENODEV)?;
+            m.join(group, dev, false)?;
+        } else {
+            let i = m
+                .groups
+                .iter()
+                .position(|g| g.addr == group && dev.is_none_or(|x| x == g.ifindex))
+                .ok_or(EADDRNOTAVAIL)?;
+            m.groups.remove(i);
+        }
+        Ok(())
+    }
+
+    pub fn get4(&self, name: i32) -> KResult<Vec<u8>> {
+        let m = self.st.lock();
+        Ok(match name {
+            IP_MULTICAST_IF => m.ifaddr.octets().to_vec(),
+            IP_MULTICAST_TTL => int_opt(m.ttl as i32),
+            IP_MULTICAST_LOOP => int_opt(m.mc_loop as i32),
+            IP_MULTICAST_ALL => int_opt(m.all as i32),
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+
+    /// The interface packets to `dest` leave by, and whether they are looped
+    /// back, if it is a group or broadcast address.
+    pub fn group(
         &self,
         ns: &super::NetNs,
         dest: IpAddress,
         flow: &super::rules::Flow,
     ) -> KResult<Option<(u32, bool)>> {
-        if !matches!(dest, IpAddress::Ipv6(g) if g.is_multicast()) {
-            return Ok(None);
-        }
-        let dev = ns.way6(flow)?.oif;
-        Ok(Some((dev, self.st.lock().loop6)))
+        Ok(match dest {
+            IpAddress::Ipv6(g) if g.is_multicast() => {
+                Some((ns.way6(flow)?.oif, self.st.lock().loop6))
+            }
+            IpAddress::Ipv4(g) if g.is_multicast() => {
+                Some((ns.route_of(flow)?.oif, self.st.lock().mc_loop))
+            }
+            IpAddress::Ipv4(_) if ns.is_broadcast(dest) => Some((ns.route_of(flow)?.oif, true)),
+            _ => None,
+        })
     }
+
+    /// Whether a raw socket hears a packet from `src` to `dst` that came by
+    /// interface `ifindex`: Some if `dst` is a group (inet6_mc_check,
+    /// ip_mc_sf_allow).
+    pub fn hears(&self, src: IpAddress, dst: IpAddress, ifindex: u32) -> Option<bool> {
+        let st = self.st.lock();
+        match (src, dst) {
+            (_, IpAddress::Ipv6(g)) if g.is_multicast() => {
+                Some(st.all6 || st.groups6.iter().any(|x| x.0 == g))
+            }
+            (IpAddress::Ipv4(src), IpAddress::Ipv4(g)) if g.is_multicast() => {
+                let mine = st.groups.iter().find(|x| x.is(g, ifindex));
+                Some(mine.map_or(st.all, |x| x.wants(src)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `name` is an IPv4 option for `Mc::set4`.
+pub fn is_opt4(name: i32) -> bool {
+    matches!(name, 32..=49)
 }
 
 /// Whether `name` is an IPv6 option for `Mc::set6` and `get6`.
@@ -513,12 +740,12 @@ pub fn host_sources(ns: u64, ifindex: u32) -> Vec<(Ipv4Addr, Ipv4Addr, u32, u32)
 
 /// Whether the host is a member of `group` on interface `ifindex`, for
 /// datagrams from `src` (ip_check_mc_rcu).
-fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bool {
+fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Option<Ipv4Addr>) -> bool {
     group == ALL_HOSTS
         || socks.iter().any(|m| {
             let st = m.st.lock();
             let mut g = st.groups.iter();
-            g.any(|g| g.is(group, ifindex) && g.wants(src))
+            g.any(|g| g.is(group, ifindex) && src.is_none_or(|s| g.wants(s)))
         })
 }
 
@@ -555,7 +782,7 @@ pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
         _ => Ipv4Addr::UNSPECIFIED,
     };
     let host = match d.to {
-        IpAddress::Ipv4(g) => !g.is_multicast() || joined(&socks, g, d.ifindex, src),
+        IpAddress::Ipv4(g) => !g.is_multicast() || joined(&socks, g, d.ifindex, Some(src)),
         IpAddress::Ipv6(g) => joined6(&socks, g, d.ifindex, own),
     };
     if !host {
@@ -600,17 +827,27 @@ pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     Some(n)
 }
 
-/// Where a packet sent to IPv6 group `g` goes (ip6_finish_output2): to this
-/// host, and on the wire. `by`: the interface it leaves by, and whether the
-/// socket loops it back.
-pub fn ways(s: &super::Stack, g: Ipv6Addr, by: (u32, bool), hops: u8) -> (bool, bool) {
+/// Where a packet sent to group or broadcast address `to` goes
+/// (ip6_finish_output2, ip_mc_output): to this host, and on the wire. `by`:
+/// the interface it leaves by, and whether the socket loops it back.
+pub fn ways(s: &super::Stack, to: IpAddress, by: (u32, bool), hops: u8) -> (bool, bool) {
     let lo = by.0 == 1;
-    let here = (by.1 || lo) && joined6(&members(s.dev.tx.ns_id), g, by.0, &s.dev.tx.local6);
-    let wire = !lo && g.octets()[1] & 15 > 1 && !(here && hops == 0);
-    (here, wire)
+    let socks = || members(s.dev.tx.ns_id);
+    let (here, far) = match to {
+        IpAddress::Ipv6(g) => {
+            let here = (by.1 || lo) && joined6(&socks(), g, by.0, &s.dev.tx.local6);
+            (here, g.octets()[1] & 15 > 1 && !(here && hops == 0))
+        }
+        IpAddress::Ipv4(g) if g.is_multicast() => {
+            let member = joined(&socks(), g, by.0, None);
+            ((by.1 || lo) && member, !(member && hops == 0))
+        }
+        IpAddress::Ipv4(_) => (true, hops > 0),
+    };
+    (here, far && !lo)
 }
 
-/// Send a raw or ping socket's packet; `group` as from `Mc::group6`.
+/// Send a raw or ping socket's packet; `group` as from `Mc::group`.
 pub fn send_raw(
     s: &mut super::Stack,
     h: smoltcp::iface::SocketHandle,
@@ -618,20 +855,18 @@ pub fn send_raw(
     meta: smoltcp::phy::PacketMeta,
     group: Option<(u32, bool)>,
 ) -> Result<(), smoltcp::socket::raw::SendError> {
-    let to = group.map(|by| {
-        let g = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap());
+    let ((here, wire), dev) = match (group, super::icmp::parse_ip(pkt)) {
         // The caller's own header (IPV6_HDRINCL) may say another address.
-        match g.is_multicast() {
-            true => (ways(s, g, by, pkt[7]), by.0),
-            false => ((false, true), 0),
-        }
-    });
-    let ((here, wire), dev) = to.unwrap_or(((false, true), 0));
+        (Some(by), Some((_, IpAddress::Ipv6(g), ..))) if !g.is_multicast() => ((false, true), by.0),
+        (Some(by), Some((_, to, hops, _))) => (ways(s, to, by, hops), by.0),
+        _ => ((false, true), 0),
+    };
     if wire {
         let u = s.sockets.get_mut::<smoltcp::socket::raw::Socket>(h);
         u.send_slice_as(pkt, meta)?;
     }
-    if here {
+    // What goes out of lo comes back by it, whoever listens.
+    if here || dev == 1 && !wire {
         let sent = super::rxmeta::Sent {
             mark: meta.mark,
             prio: meta.priority,
@@ -710,10 +945,17 @@ pub fn intercept(
     let ip = &f[ETH..];
     let ihl = (ip[0] & 0xf) as usize * 4;
     let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    if ip[0] >> 4 != 4 || ip[9] != 17 || ihl < 20 || total < ihl + 8 || total > ip.len() {
+    if ip[0] >> 4 != 4 {
         return false;
     }
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+    let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+    if dst.is_multicast() && !joined(&members(ns), dst, ifindex, Some(src)) {
+        return true;
+    }
+    if ip[9] != 17 || ihl < 20 || total < ihl + 8 || total > ip.len() {
+        return false;
+    }
     let all = dst.is_broadcast() || broadcast.contains(&dst);
     if !dst.is_multicast() && !all {
         return false;
@@ -722,7 +964,6 @@ pub fn intercept(
     if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
         return false;
     }
-    let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
     let udp = &ip[ihl..total];
     let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
     if ulen < 8 || ulen > udp.len() {

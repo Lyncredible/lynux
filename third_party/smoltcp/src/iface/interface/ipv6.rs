@@ -434,6 +434,10 @@ impl InterfaceInner {
                 seq_no,
                 data,
             } => {
+                // Lynux
+                if self.no_echo[2] || self.no_echo[3] && ip_repr.dst_addr.is_multicast() {
+                    return None;
+                }
                 let icmp_reply_repr = Icmpv6Repr::EchoReply {
                     ident,
                     seq_no,

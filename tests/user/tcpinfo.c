@@ -211,7 +211,13 @@ static void half_open(void) {
         recv(c, b, sizeof b, MSG_WAITALL);
         usleep(20000);
         struct tcp_info i = get(s);
-        bad += i.tcpi_segs_in > 3 || i.tcpi_total_retrans || i.tcpi_bytes_retrans || i.tcpi_total_rto || i.tcpi_bytes_acked != 100;
+        for (int w = 0; w < 100 && i.tcpi_bytes_acked < 100; w++)
+            usleep(10000), i = get(s);
+        if (i.tcpi_segs_in > 3 || i.tcpi_total_retrans || i.tcpi_bytes_retrans || i.tcpi_total_rto || i.tcpi_bytes_acked != 100) {
+            printf("%d: segments in %u, retransmitted %u (%llu bytes), timeouts %u, acked %llu\n", k, i.tcpi_segs_in, i.tcpi_total_retrans,
+                   (unsigned long long)i.tcpi_bytes_retrans, i.tcpi_total_rto, (unsigned long long)i.tcpi_bytes_acked);
+            bad++;
+        }
         no_rtt += !i.tcpi_rtt;
         close(c);
         close(s);
@@ -276,9 +282,14 @@ int main(void) {
             idle = 0;
         usleep(10000);
     }
-    usleep(700000);
-    n = sizeof i;
-    getsockopt(c, 6, TCP_INFO, &i, &n);
+    // The first probe: after some 200 ms, or more on a busy host.
+    for (int k = 0; k < 100; k++) {
+        usleep(50000);
+        n = sizeof i;
+        getsockopt(c, 6, TCP_INFO, &i, &n);
+        if (i.tcpi_backoff && !i.tcpi_probes)
+            break;
+    }
     printf("full: notsent %d probes %d backoff %d window %u\n", i.tcpi_notsent_bytes > 0, i.tcpi_probes > 0,
            i.tcpi_backoff > 0, i.tcpi_snd_wnd);
     close(c);

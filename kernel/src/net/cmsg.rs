@@ -113,11 +113,11 @@ impl SendCtl {
                         return Err(EINVAL);
                     }
                     let idx = u32::from_ne_bytes(d[16..20].try_into().unwrap());
-                    if !link(idx) {
-                        return Err(ENODEV);
-                    }
                     if idx != 0 && self.oif != 0 && idx != self.oif {
                         return Err(EINVAL);
+                    }
+                    if !link(idx) {
+                        return Err(ENODEV);
                     }
                     self.oif = if idx != 0 { idx } else { self.oif };
                     let a = Ipv6Addr::from(<[u8; 16]>::try_from(&d[..16]).unwrap());
@@ -125,8 +125,8 @@ impl SendCtl {
                         // Loopback and link-local sources must be on the
                         // interface given (ipv6_chk_addr's strict check).
                         let strict = a.is_loopback() || a.is_unicast_link_local();
-                        let ok = if strict && idx != 0 {
-                            ns.owner(IpAddress::Ipv6(a)) == Some(idx)
+                        let ok = if strict && self.oif != 0 {
+                            ns.owner(IpAddress::Ipv6(a)) == Some(self.oif)
                         } else {
                             ns.is_local(IpAddress::Ipv6(a))
                         };
