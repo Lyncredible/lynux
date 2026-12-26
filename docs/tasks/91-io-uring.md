@@ -28,8 +28,10 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   restartable calls restart, epoll_wait gives EINTR. COOP_TASKRUN: no
   interrupting sleeps; DEFER_TASKRUN: only io_uring_enter runs it. Test
   `iouringbg` (Linux output). No kernel worker: a submitter blocked
-  uninterruptibly doesn't run it. Multishot polls re-fire only in
-  io_uring_enter and ring polls (the poll generation is global).
+  uninterruptibly doesn't run it.
+- [x] Multishot polls fire when their file changes (test `uringpoll`, output as
+  Linux 7.0's). Files without a `PollHead` don't say so: theirs fire after any
+  wakeup, only in io_uring_enter and ring polls.
 - [x] Provided buffers: PROVIDE_BUFFERS/REMOVE_BUFFERS, IOSQE_BUFFER_SELECT
   on READ, READV, RECV, RECVMSG and SEND; buffer rings (user or
   IOU_PBUF_RING_MMAP memory, INC with min_left), PBUF_STATUS. Multishot
@@ -90,6 +92,5 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   `uringtwo`, output as Linux 7.0's).
 - [ ] poll(2) or epoll on a DEFER_TASKRUN ring isn't woken when one of its
   timeouts is due, but by the next other wakeup.
-- [ ] While a thread waits for one ring, multishot polls on its other rings
-  don't fire (unless DEFER_TASKRUN, whose polls tell of them), and a request there
-  that blocks as it is issued, as an open of a FIFO, holds up the wait.
+- [ ] While a thread waits for one ring, a request on its other rings that
+  blocks as it is issued, as an open of a FIFO, holds up the wait.

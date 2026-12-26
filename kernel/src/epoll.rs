@@ -80,6 +80,7 @@ impl PollHead {
         w.iter()
             .filter_map(|w| w.upgrade())
             .filter(|i| i.file.strong_count() > 0 && !i.gone.load(Ordering::Relaxed))
+            .filter(|i| i.fd != Watch::FD)
             .collect()
     }
 
@@ -203,6 +204,65 @@ impl Item {
             return 0;
         }
         (self.file.upgrade()).map_or(0, |f| f.poll() as u32 & (events | EPOLLERR | EPOLLHUP))
+    }
+}
+
+/// An edge-triggered entry of its own, for io_uring's multishot polls.
+pub struct Watch {
+    ep: Arc<Epoll>,
+    item: Arc<Item>,
+}
+
+impl Watch {
+    /// Epoll files' limits don't count these.
+    const FD: i32 = -1;
+
+    /// None if `f` doesn't say when it changes. It fires at first, too.
+    pub fn new(f: &Arc<File>, events: u16) -> Option<Watch> {
+        let mut heads = false;
+        f.poll_heads(&mut |_| heads = true);
+        if !heads || f.node.as_any().is::<Epoll>() {
+            return None;
+        }
+        let ep = Epoll::new();
+        let item = Arc::new(Item {
+            fd: Self::FD,
+            file: Arc::downgrade(f),
+            ep: Arc::downgrade(&ep),
+            events: AtomicU32::new(events as u32 | EPOLLET),
+            data: AtomicU64::new(0),
+            queued: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            hook: Hook::Hung,
+            seen: AtomicU64::new(u64::MAX),
+        });
+        f.poll_heads(&mut |h| h.add(&item));
+        ep.queue(&item);
+        Some(Watch { ep, item })
+    }
+
+    /// What `ask` finds on the file, if that changed.
+    pub fn fired(&self, ask: impl FnOnce() -> u16) -> u16 {
+        if !self.item.queued.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let seq = self.item.seq.load(Ordering::Relaxed);
+        let m = ask();
+        if m == 0 {
+            self.take(Some(seq));
+        }
+        m
+    }
+
+    /// Before the file is asked: later changes fire again. `seq`: unless
+    /// there was one since.
+    pub fn take(&self, seq: Option<u64>) {
+        let mut l = self.ep.list.lock();
+        if seq.is_none_or(|s| s == self.item.seq.load(Ordering::Relaxed)) {
+            l.clear();
+            self.item.queued.store(false, Ordering::Relaxed);
+        }
     }
 }
 

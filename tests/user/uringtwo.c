@@ -235,7 +235,7 @@ static long count(int e) {
 // The eventfd of a ring tells of deferred work, before it is done.
 static void told(void) {
     static char c[8];
-    static struct __kernel_timespec ts = {0, 50000000};
+    static struct __kernel_timespec ts = {0, 300000000};
     for (int k = 0; k < 4; k++) {
         struct ring b;
         int s[2], e = eventfd(0, EFD_NONBLOCK);
@@ -248,7 +248,7 @@ static void told(void) {
             *U(&b, cq_off.flags) |= IORING_CQ_EVENTFD_DISABLED;
         pid_t pid = k == 1 ? fork() : 0;
         if (k == 1 && !pid)
-            usleep(50000), write(s[1], "x", 1), _exit(0);
+            usleep(300000), write(s[1], "x", 1), _exit(0);
         if (k != 1 && k != 2)
             write(s[1], "x", 1), enter(&b, 0, 0);
         struct pollfd f = {e, POLLIN};
