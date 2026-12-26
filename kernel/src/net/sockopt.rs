@@ -271,6 +271,10 @@ impl Opts {
     pub fn get(&self, name: i32) -> Option<i64> {
         self.vals.lock().0.get(&name).copied()
     }
+    /// What it may have on its way (sk_sndbuf), but TCP.
+    pub fn sndbuf(&self) -> usize {
+        self.get(SNDBUF).unwrap_or(self.bufs.0) as usize
+    }
     pub fn put(&self, name: i32, v: i64) {
         let mut vals = self.vals.lock();
         vals.0.insert(name, v);

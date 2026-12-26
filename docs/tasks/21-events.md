@@ -43,10 +43,11 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   mountinfo), of cgroup.events, of the host and domain names (test
   `pollchg`, output as Linux 7.0's). Not of other cgroup files (memory.events,
   pids.events), nor of sysfs attributes.
-- [ ] A connected datagram unix socket is writable even if its peer has
-  max_dgram_qlen messages queued.
-- [ ] read() cuts a unix datagram to 64 KB; the largest one sent is 256 KB, on
-  Linux the send buffer's.
+- [x] Unix sockets take what the sender's SO_SNDBUF allows, by the memory of
+  each message (truesize), and max_dgram_qlen + 1 datagrams from sockets the
+  receiver isn't connected to; poll follows. A read or write of any size or
+  number of buffers is one message, for all sockets but streams (test
+  `unixqueue`, output as Linux 7.0's).
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
