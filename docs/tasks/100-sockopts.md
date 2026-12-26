@@ -20,11 +20,6 @@ setsockopt accepted and forgot them.
   IP_TTL and SO_KEEPALIVE apply to a listener's pending connections, and
   accepted sockets inherit the listener's options. Test: `ttlopt` (Linux
   output).
-- [x] SO_KEEPALIVE probes every TCP_KEEPIDLE (smoltcp has one interval,
-  not KEEPIDLE then KEEPINTVL/KEEPCNT). Enabling it on an idle connection
-  probes at once, and disabling it lets an already-due probe go (smoltcp's
-  timer can't be cleared). Probes never abort the connection (no
-  KEEPCNT), so a dead peer isn't detected.
 - [x] IPV6_UNICAST_HOPS (default 64, -1 resets, 0..255) sets the hop
   limit of IPv6 packets, inherited by accept; on AF_INET
   sockets set gives ENOPROTOOPT, get EOPNOTSUPP. A hop limit of 0 goes
@@ -57,7 +52,9 @@ setsockopt accepted and forgot them.
   sending without acknowledging ours lasts longer.
 - [ ] Lost segments are retransmitted after at least 1 s (smoltcp's
   minimum), Linux's 200 ms; window probes do use Linux's.
-- [ ] Still kept, not acted on: KEEPCNT.
+- [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
+  TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with
+  ETIMEDOUT (test `keepcnt`, output as Linux 7.0's).
 - [ ] TCP_MAXSEG and TCP_WINDOW_CLAMP of a connection don't follow
   Linux's TCP state (e.g. 32741 on lo, bound to half the peer window).
 - [x] close(): RST instead of FIN with SO_LINGER {1, 0} or unread data

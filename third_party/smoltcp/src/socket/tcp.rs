@@ -325,6 +325,8 @@ pub struct Stats {
     pub last_data_sent: Option<Instant>,
     pub last_data_recv: Option<Instant>,
     pub last_ack_recv: Option<Instant>,
+    /// The peer was given up, unheard for too long.
+    pub gave_up: bool,
     /// Negotiated, once `opened`.
     pub opened: bool,
     pub timestamps: bool,
@@ -335,7 +337,25 @@ pub struct Stats {
     pub mss: usize,
 }
 
+/// Lynux: when a quiet peer is asked whether it is there, and given up, as
+/// Linux's tcp_keepalive_timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    /// Unheard for this long, it is sent a probe; then one each `interval`.
+    pub idle: Duration,
+    pub interval: Duration,
+    /// It is given up after this many unanswered,
+    pub count: u8,
+    /// or, if set, unheard for this long (and a probe unanswered).
+    pub user_timeout: Option<Duration>,
+}
+
 impl Stats {
+    /// When the peer was last heard.
+    fn heard(&self) -> Option<Instant> {
+        self.last_ack_recv.max(self.last_data_recv)
+    }
+
     fn sample(&mut self, rtt: Duration) {
         let rtt = (rtt.total_micros() as u32).max(1);
         if self.srtt == 0 {
@@ -579,6 +599,9 @@ pub struct Socket<'a> {
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
     keep_alive: Option<Duration>,
+    /// Lynux: used in place of `keep_alive`, and when it looks next.
+    keep: Option<Keep>,
+    keep_at: Option<Instant>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     /// Lynux: see `set_only`.
@@ -722,6 +745,8 @@ impl<'a> Socket<'a> {
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
+            keep: None,
+            keep_at: None,
             hop_limit: None,
             only: None,
             listener: 0,
@@ -994,6 +1019,68 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: whether the peer was given up, unheard for too long.
+    pub fn gave_up(&self) -> bool {
+        self.stats.gave_up
+    }
+
+    /// Lynux: set or stop keepalive probes. Counted from now if they were off
+    /// (tcp_set_keepalive), from when the peer was last heard if `idle`
+    /// changed (tcp_sock_set_keepidle); the rest shows at the next one.
+    pub fn set_keep(&mut self, now: Instant, keep: Option<Keep>) {
+        let was = core::mem::replace(&mut self.keep, keep);
+        self.keep_at = match (was, keep) {
+            (_, Some(_)) if !self.stats.opened => None,
+            (_, None) => None,
+            (None, Some(k)) => Some(now + k.idle),
+            (Some(w), Some(k)) if w.idle != k.idle => {
+                Some(now.max(self.stats.heard().unwrap_or(now) + k.idle))
+            }
+            _ => self.keep_at,
+        };
+    }
+
+    /// Whether a keepalive probe is to go now (Some(true)), or the peer is
+    /// given up (Some(false)).
+    fn keep_due(&mut self, now: Instant) -> Option<bool> {
+        let k = self.keep?;
+        self.keep_at.filter(|at| now >= *at)?;
+        self.keep_at = None;
+        // The rest are connections no longer or not yet.
+        if !matches!(
+            self.state,
+            State::Established
+                | State::CloseWait
+                | State::FinWait1
+                | State::FinWait2
+                | State::Closing
+                | State::LastAck
+        ) {
+            return None;
+        }
+        // What waits for an answer has timers of its own.
+        if self.remote_last_seq != self.local_seq_no || !self.tx_buffer.is_empty() {
+            self.keep_at = Some(now + k.idle);
+            return None;
+        }
+        let heard = self.stats.heard().unwrap_or(now);
+        if now < heard + k.idle {
+            self.keep_at = Some(heard + k.idle);
+            return None;
+        }
+        let over = match k.user_timeout {
+            Some(t) => self.stats.probes > 0 && now >= heard + t,
+            None => self.stats.probes >= k.count,
+        };
+        if over {
+            return Some(false);
+        }
+        // Counted whether or not it can go out: the neighbor may be gone.
+        self.stats.probes = self.stats.probes.saturating_add(1);
+        self.keep_at = Some(now + k.interval);
+        Some(true)
+    }
+
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     ///
     /// See also the [set_hop_limit](#method.set_hop_limit) method
@@ -1109,6 +1196,7 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.keep_at = None;
 
         #[cfg(feature = "async")]
         {
@@ -1848,8 +1936,9 @@ impl<'a> Socket<'a> {
             return None;
         }
 
-        // Rate-limit to 1 per second max.
-        self.challenge_ack_timer = cx.now() + Duration::from_secs(1);
+        // Lynux: as Linux's tcp_invalid_ratelimit; keepalive probes are
+        // answered from here, and may come each second.
+        self.challenge_ack_timer = cx.now() + Duration::from_millis(500);
 
         Some(self.ack_reply(ip_repr, repr))
     }
@@ -2395,6 +2484,9 @@ impl<'a> Socket<'a> {
             self.stats.last_ack_recv = Some(cx.now());
             self.stats.probes = 0;
         }
+        if self.stats.opened && self.keep_at.is_none() {
+            self.keep_at = self.keep.map(|k| cx.now() + k.idle);
+        }
 
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
         // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
@@ -2834,10 +2926,13 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        let keep_due = self.keep_due(cx.now());
+
         // Check if any state needs to be changed because of a timer.
-        if self.timed_out(cx.now()) {
+        if self.timed_out(cx.now()) || keep_due == Some(false) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
+            self.stats.gave_up = true;
             self.set_state(State::Closed);
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
@@ -2907,7 +3002,7 @@ impl<'a> Socket<'a> {
         } else if self.state == State::Closed {
             // If we need to abort the connection, do it.
             tcp_trace!("outgoing segment will abort connection");
-        } else if self.timer.should_keep_alive(cx.now()) {
+        } else if self.timer.should_keep_alive(cx.now()) || keep_due == Some(true) {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
         } else if self.timer.should_zero_window_probe(cx.now()) {
@@ -3123,6 +3218,10 @@ impl<'a> Socket<'a> {
             repr.seq_number = repr.seq_number - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
+        } else if keep_due == Some(true) && repr.is_empty() {
+            // Without data, as Linux's.
+            repr.seq_number = repr.seq_number - 1;
+            is_keep_alive = true;
         } else {
             is_keep_alive = false;
         }
@@ -3197,7 +3296,6 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a keep-alive packet, since those
         // carry a fake segment.
         if is_keep_alive {
-            self.stats.probes = self.stats.probes.saturating_add(1);
             return Ok(());
         }
 
@@ -3291,8 +3389,14 @@ impl<'a> Socket<'a> {
             let timeout_poll_at = self.timeout_at().map_or(PollAt::Ingress, PollAt::Time);
 
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
-                .iter()
+            let keep_poll_at = self.keep_at.map_or(PollAt::Ingress, PollAt::Time);
+            *[
+                self.timer.poll_at(),
+                timeout_poll_at,
+                delayed_ack_poll_at,
+                keep_poll_at,
+            ]
+            .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
         }
