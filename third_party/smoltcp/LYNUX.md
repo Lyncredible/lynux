@@ -34,6 +34,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   full listener is dropped.
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `Interface::take_icmp_errors`,
   the ICMP errors received (for UDP sockets).
+- `src/iface/interface/mod.rs`: a packet without a destination is dropped, not
+  a panic.
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,
   `peek_slice_at` (SO_PEEK_OFF); `fin_received`,
