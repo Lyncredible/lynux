@@ -56,6 +56,8 @@ pub struct Capture<'a> {
 }
 
 pub struct Ring {
+    /// There is more for the program to read, a frame or (V3) a block.
+    pub fresh: bool,
     pub ver: i32,
     pages: Vec<u64>,
     block_size: u32,
@@ -153,6 +155,7 @@ impl Ring {
             }
         }
         let mut r = Ring {
+            fresh: false,
             ver,
             pages,
             block_size,
@@ -275,6 +278,7 @@ impl Ring {
             self.w32(base, status);
         }
         self.head = (self.head + 1) % self.frame_nr;
+        self.fresh = true;
         true
     }
 
@@ -321,6 +325,7 @@ impl Ring {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         let st = TP_STATUS_USER | if tmo { TP_STATUS_BLK_TMO } else { 0 };
         self.w32(base + 8, st);
+        self.fresh = true;
         let next = (self.head + 1) % self.block_nr;
         self.head = next;
         self.pkts = 0;

@@ -361,7 +361,8 @@ impl Errors {
             offender: None,
             data: Vec::new(),
         });
-        self.head.tell(POLLERR);
+        drop(st);
+        self.head.wake(POLLERR);
     }
 
     /// Whether an IPv4 packet of `len` bytes to a link with `mtu` says not to

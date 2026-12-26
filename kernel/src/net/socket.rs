@@ -3293,19 +3293,18 @@ impl SocketOps for InetSocket {
 
     fn shutdown(&self, how: u32) -> KResult<()> {
         let mut st = self.st.lock();
-        if !self.stream && how != 0 {
-            self.shut_wr
-                .store(true, core::sync::atomic::Ordering::Relaxed);
-            super::wake();
-        }
         if !self.stream {
+            if how != 0 {
+                self.shut_wr
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+            }
             if how != 1 {
                 st.shut_rd = true;
                 self.shut_rd
                     .store(true, core::sync::atomic::Ordering::Relaxed);
-                super::wake(); // a blocked reader
             }
             self.errors.head.tell(0);
+            super::wake(); // a blocked reader
             // Shut down even so (inet_shutdown).
             return st.remote.map(|_| ()).ok_or(ENOTCONN);
         }

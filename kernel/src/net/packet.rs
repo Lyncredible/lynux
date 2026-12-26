@@ -320,9 +320,12 @@ impl PacketSocket {
             let losing = i.drops != 0;
             if i.ring.as_mut().unwrap().store(&c, losing) {
                 i.packets = i.packets.wrapping_add(1);
-                self.head.tell(DATA_READY);
             } else {
                 i.drops = i.drops.wrapping_add(1);
+            }
+            // Maybe a block that this one didn't fit in.
+            if core::mem::take(&mut i.ring.as_mut().unwrap().fresh) {
+                self.head.tell(DATA_READY);
             }
             return;
         }
@@ -1248,6 +1251,7 @@ pub fn tick() {
             && let Some(r) = i.ring.as_mut()
         {
             if r.retire(now) {
+                r.fresh = false;
                 s.head.tell(DATA_READY);
                 woke = true;
             }

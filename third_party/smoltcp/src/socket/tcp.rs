@@ -1484,6 +1484,7 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
+        self.events.state |= self.state != State::Closed;
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
 

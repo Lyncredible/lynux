@@ -170,3 +170,5 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   packet it quotes, and by SO_BINDTODEVICE. Test `icmpdev` matches Linux.
 - [ ] An echo reply goes to every ping socket with its identifier, on Linux
   to the newest alone.
+- [ ] Removing a TCP connection's local address ends it; Linux keeps it, and it
+  goes on once the address is back.

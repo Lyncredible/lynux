@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
+#include <time.h>
 #include <termios.h>
 #include <sys/un.h>
 #include <linux/if_packet.h>
@@ -79,8 +80,59 @@ static int udp(int port, int to) {
     return u;
 }
 #define ALL (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLPRI | EPOLLET)
+// Someone sleeps in epoll_wait as `how` happens; nothing else does for 700 ms.
+static void sleeper(const char *what, int how, int events) {
+    int l = listener(7200), s = conn(7200), c = accept(l, 0, 0), u = udp(7201, 7202), v = udp(7202, 7201), w = udp(7203, 7998), n = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), p = socket(AF_PACKET, SOCK_DGRAM, 0), r = socket(AF_PACKET, SOCK_DGRAM, 0);
+    struct tpacket_req3 q = {.tp_block_size = 4096, .tp_block_nr = 1, .tp_frame_size = 2048, .tp_frame_nr = 2, .tp_retire_blk_tov = 10000};
+    struct sockaddr_ll ll = {.sll_family = AF_PACKET, .sll_protocol = htons(0x88b6), .sll_ifindex = 1, .sll_halen = 6};
+    setsockopt(r, SOL_PACKET, PACKET_VERSION, &(int){TPACKET_V3}, 4), setsockopt(r, SOL_PACKET, PACKET_RX_RING, &q, sizeof q), bind(r, (void *)&ll, sizeof ll);
+    int on[] = {s, s, s, s, l, u, u, u, w, n, r};
+    if (how == 1)
+        for (int i = fcntl(s, F_SETFL, O_NONBLOCK); i < 30; i++, usleep(3000))
+            while (write(s, buf, 65536) > 0)
+                ;
+    ep = epoll_create1(0), add(on[how], events, 1);
+    pid_t pid = fork();
+    if (!pid) {
+        struct {
+            struct nlmsghdr h;
+            struct ifinfomsg i;
+        } g = {{sizeof g, RTM_GETLINK, NLM_F_REQUEST, 1, 0}, {.ifi_index = 1}};
+        usleep(40000), fcntl(c, F_SETFL, O_NONBLOCK);
+        if (how == 0)
+            write(c, "x", 1);
+        for (int i = 0; how == 1 && i < 60; i++, usleep(3000))
+            while (read(c, buf, sizeof buf) > 0)
+                ;
+        if (how == 2)
+            shutdown(c, SHUT_WR);
+        if (how == 3)
+            connect(c, &(struct sockaddr){AF_UNSPEC}, sizeof(struct sockaddr));
+        if (how == 4)
+            conn(7200);
+        if (how == 5)
+            send(v, "x", 1, 0);
+        if (how == 6 || how == 7)
+            shutdown(u, how == 6 ? SHUT_RD : SHUT_RDWR);
+        if (how == 8)
+            send(w, "x", 1, 0);
+        if (how == 9)
+            send(n, &g, sizeof g, 0);
+        for (int i = 0; how == 10 && i < 30; i++)
+            sendto(p, buf, 200, 0, (void *)&ll, sizeof ll);
+        usleep(700000), _exit(0);
+    }
+    struct epoll_event e = {0};
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int k = epoll_wait(ep, &e, 1, 2000);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    printf("  %s: %d %x%s\n", what, k, k > 0 ? e.events : 0, ms > 500 ? " late" : ms < 20 ? " early" : "");
+    waitpid(pid, 0, 0), close(l), close(s), close(c), close(u), close(v), close(w), close(n), close(p), close(r), close(ep);
+}
 int main(void) {
-    setvbuf(stdout, 0, _IONBF, 0), alarm(40), signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, 0, _IONBF, 0), alarm(60), signal(SIGPIPE, SIG_IGN);
     int l = listener(7100), c = conn(7100), u, v, s;
     et("TCP", accept(l, 0, 0), c, 100);
     u = udp(7100, 7101), v = udp(7101, 7100), et("UDP", u, v, 100);
@@ -155,6 +207,12 @@ int main(void) {
         snprintf(name, sizeof name, "/dev/pts/%d", no), s = open(name, O_RDWR | O_NOCTTY);
         ep = epoll_create1(0), add(m, EPOLLIN | EPOLLOUT | EPOLLET, 1), add(s, EPOLLIN | EPOLLOUT | EPOLLET, 2), take("added", 8), ioctl(k < 3 ? s : m, TCFLSH, flush[k % 3]);
         printf(" %s %s\n", k < 3 ? "the slave's" : "the master's", k % 3 ? k % 3 > 1 ? "both" : "output" : "input"), take("flushed", 8), close(m), close(s), close(ep);
+    }
+    static const char *hows[] = {"data", "room", "the peer's end", "a reset", "a connection", "a datagram", "shutdown", "shutdown both ways", "an ICMP error", "netlink's answer", "a full block"};
+    for (int k = 0; k < 2; k++) {
+        printf("case: asleep in epoll_wait%s\n", k ? ", EPOLLET" : "");
+        for (int i = 0; i < 11; i++)
+            sleeper(hows[i], i, (i == 1 ? EPOLLOUT : EPOLLIN | EPOLLRDHUP) | (k ? EPOLLET : 0));
     }
     puts("TEST PASS epollnet");
 }

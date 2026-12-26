@@ -356,17 +356,16 @@ impl Epoll {
                 let mut ok =
                     nested.is_none_or(few) && tree.files.iter().all(|f| of(f).is_none_or(few));
                 if nested.is_none() {
-                    let mut its: Vec<Arc<Item>> = Vec::new();
+                    let mut its = BTreeMap::new();
                     f.poll_heads(&mut |h| {
                         for x in h.items() {
-                            let new = !its.iter().any(|y| Arc::ptr_eq(&x, y));
-                            if new && core::ptr::eq(x.file.as_ptr(), Arc::as_ptr(f)) {
-                                its.push(x);
+                            if core::ptr::eq(x.file.as_ptr(), Arc::as_ptr(f)) {
+                                its.insert(Arc::as_ptr(&x) as usize, x);
                             }
                         }
                     });
                     let mut count = [0; MAX_NESTS + 1];
-                    ok = (its.iter())
+                    ok = (its.values())
                         .all(|i| (i.ep.upgrade()).is_none_or(|e| e.head.few_paths(1, &mut count)));
                 }
                 if !ok {
