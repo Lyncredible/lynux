@@ -85,9 +85,11 @@ impl IcmpSocket {
     }
 
     pub fn new(v6: bool) -> Arc<IcmpSocket> {
+        let timeouts = super::timeout::Timeouts::default();
+        let errors = Arc::new(Errors::new(v6, &timeouts.opts));
         Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
-            timeouts: Default::default(),
+            timeouts,
             v6,
             ns: super::current(),
             ino: crate::fs::procfs_ino(),
@@ -95,7 +97,7 @@ impl IcmpSocket {
             pending: SpinLock::new(VecDeque::new()),
             filter: Default::default(),
             lo: Default::default(),
-            errors: Arc::new(Errors::new(v6)),
+            errors,
         })
     }
 

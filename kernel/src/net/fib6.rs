@@ -1076,7 +1076,7 @@ impl NetNs {
         if dev != 0 && !links.iter().any(|l| l.index == dev) {
             return Err(ENODEV);
         }
-        let near = ip.is_unicast_link_local();
+        let near = ip.is_unicast_link_local() || dev != 0 && ip.is_loopback();
         match ip.is_multicast() || !near || is_own(&links, ip, dev) {
             true => Ok(()),
             false => Err(EADDRNOTAVAIL),

@@ -1154,9 +1154,11 @@ impl InetSocket {
             0
         };
         let ino = crate::fs::procfs_ino();
+        let timeouts = super::timeout::Timeouts::default();
+        let errors = Arc::new(super::icmperr::Errors::new(v6, &timeouts.opts));
         let s = Arc::new(InetSocket {
             _live: super::SockLive::new(),
-            timeouts: Default::default(),
+            timeouts,
             rx_stamp: Default::default(),
             stream,
             v6,
@@ -1165,7 +1167,7 @@ impl InetSocket {
             ns: ns.clone(),
             member: Member::new(ino, uid, v6),
             filter,
-            errors: Arc::new(super::icmperr::Errors::new(v6)),
+            errors,
             shut_rd: Default::default(),
             shut_wr: Default::default(),
             lo: Default::default(),

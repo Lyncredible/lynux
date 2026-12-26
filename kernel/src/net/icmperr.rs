@@ -5,8 +5,9 @@ use super::socket::{Ancillary, MSG_TRUNC, SockAddr};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use smoltcp::iface::IcmpError;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
@@ -123,6 +124,8 @@ impl State {
 pub struct Errors {
     /// sk_err
     pending: AtomicI32,
+    /// The interface the socket is bound to; 0: none.
+    dev: Arc<AtomicU32>,
     st: SpinLock<State>,
 }
 
@@ -132,9 +135,10 @@ const PMTUDISC_DO: i32 = 2;
 const PMTUDISC_INTERFACE: i32 = 4;
 
 impl Errors {
-    /// For a new socket, an AF_INET6 one if `v6`.
-    pub fn new(v6: bool) -> Errors {
+    /// For a new socket with these options, an AF_INET6 one if `v6`.
+    pub fn new(v6: bool, opts: &super::sockopt::Opts) -> Errors {
         Errors {
+            dev: opts.bound.clone(),
             pending: AtomicI32::new(0),
             st: SpinLock::new(State {
                 on: [false; 2],
@@ -351,9 +355,29 @@ impl Errors {
         self.st.lock().dontfrag
     }
 
+    /// Whether the interface the socket is bound to, if any, lets it hear of
+    /// what came by lo, or by another.
+    fn hears(&self, by_lo: bool) -> bool {
+        match self.dev.load(Ordering::Relaxed) {
+            0 => true,
+            dev => (dev == 1) == by_lo,
+        }
+    }
+
+    /// Whether `e` is for a connected TCP socket like this
+    /// (__inet_lookup_established, __inet6_lookup_established).
+    pub fn hears_tcp(&self, e: &Report) -> bool {
+        self.hears(if e.is_v6() { e.came_by_lo } else { e.own_on_lo })
+    }
+
     /// How well this socket, bound to an address of its own if `bound`,
-    /// fits an answer from `to` (Linux compute_score); None: not at all.
-    pub fn score(&self, to: IpEndpoint, bound: bool) -> Option<u32> {
+    /// fits the error `e` (Linux compute_score); None: not at all.
+    pub fn score(&self, e: &Report, bound: bool) -> Option<u32> {
+        let to = e.to;
+        if !self.hears(if e.is_v6() { e.own_on_lo } else { e.came_by_lo }) {
+            return None;
+        }
+        let dev = self.dev.load(Ordering::Relaxed) != 0;
         let st = self.st.lock();
         let v6 = matches!(to.addr, IpAddress::Ipv6(_));
         if st.remote.is_some_and(|r| r != to)
@@ -362,7 +386,8 @@ impl Errors {
         {
             return None;
         }
-        Some(4 * st.remote.is_some() as u32 + 2 * bound as u32 + (st.v6 == v6) as u32)
+        let fits = [st.remote.is_some(), bound, dev, st.v6 == v6];
+        Some(fits.iter().fold(0, |n, f| n * 2 + *f as u32))
     }
 
     /// The error `e` ended a TCP socket's attempt to connect: queued over
@@ -387,6 +412,9 @@ impl Errors {
     /// The error `e` about a packet that a raw socket for its protocol may
     /// have sent (raw_err, rawv6_err). Whether it is reported.
     pub fn raw(&self, e: &Report) -> bool {
+        if !self.hears(if e.is_v6() { e.own_on_lo } else { e.came_by_lo }) {
+            return false;
+        }
         let mut st = self.st.lock();
         if st.own.is_some_and(|a| a != e.from.addr)
             || st.remote.is_some_and(|r| r.addr != e.to.addr)
@@ -405,6 +433,9 @@ impl Errors {
     /// The error `e` about an echo request that this ping socket may have
     /// sent (ping_err). Whether it did.
     pub fn ping(&self, e: &Report) -> bool {
+        if !self.hears(e.own_on_lo) {
+            return false;
+        }
         let mut st = self.st.lock();
         let echo = &e.ip[e.header..];
         let request = if st.v6 { 128 } else { 8 };
@@ -484,6 +515,10 @@ pub struct Report {
     /// 8 bytes follow.
     ip: Vec<u8>,
     header: usize,
+    /// Linux takes an error this host sent itself to have come by lo, or by
+    /// the interface that has the address, as the protocol looks at it.
+    pub came_by_lo: bool,
+    pub own_on_lo: bool,
 }
 
 impl Report {
@@ -578,7 +613,8 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
                     <[u8; 16]>::try_from(ip.get(o..o + 16)?).ok()?,
                 ))
             };
-            (*ip.get(6)?, a(8)?.into(), a(24)?.into(), 40)
+            let (proto, header) = past_headers(ip)?;
+            (proto, a(8)?.into(), a(24)?.into(), header)
         }
     };
     let udp = ip.get(header..).filter(|p| p.len() >= 8)?;
@@ -628,5 +664,24 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
         code,
         info,
         data,
+        came_by_lo: false,
+        own_on_lo: false,
     })
+}
+
+/// The protocol of the IPv6 packet `ip` and where it starts, past the
+/// extension headers (ipv6_skip_exthdr). A later fragment's is unknown.
+fn past_headers(ip: &[u8]) -> Option<(u8, usize)> {
+    let (mut next, mut at) = (*ip.get(6)?, 40);
+    while matches!(next, 0 | 43 | 44 | 51 | 60) {
+        let h = ip.get(at..at + 2)?;
+        let len = match next {
+            44 if u16::from_be_bytes([*ip.get(at + 2)?, *ip.get(at + 3)?]) & !7 != 0 => break,
+            44 => 8,
+            51 => (h[1] as usize + 2) * 4,
+            _ => (h[1] as usize + 1) * 8,
+        };
+        (next, at) = (h[0], at + len);
+    }
+    (next != 59).then_some((next, at))
 }
