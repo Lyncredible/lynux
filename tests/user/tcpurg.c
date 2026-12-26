@@ -96,11 +96,17 @@ int main(void) {
     pair("alone");
     tx("X", MSG_OOB), look("sent"), rd(10, 0, "plain"), rd(10, MSG_OOB, "urgent"), look("taken"), rd(10, 0, "plain");
     pair("then closed");
-    tx("abX", MSG_OOB), shutdown(c, SHUT_WR), look("sent"), rd(10, 0, "plain"), rd(10, 0, "plain"), rd(10, MSG_OOB, "urgent"), rd(10, 0, "plain"), look("end"), rd(10, MSG_OOB, "urgent");
+    tx("abX", MSG_OOB), shutdown(c, SHUT_WR), look("sent"), rd(10, 0, "plain"), look("at it"), rd(10, 0, "plain"), rd(10, MSG_OOB, "urgent"), rd(10, 0, "plain"), look("end"), rd(10, MSG_OOB, "urgent");
+    pair("taken, then closed");
+    tx("abX", MSG_OOB), shutdown(c, SHUT_WR), look("sent"), rd(10, MSG_OOB, "urgent"), rd(10, 0, "plain"), look("at it"), rd(10, MSG_PEEK, "peeking"), rd(10, 0, "plain"), look("end");
     pair("nothing");
     tx("", MSG_OOB), look("sent");
     pair("truncated");
     tx("aX", MSG_OOB), look("sent"), msg(MSG_OOB | MSG_TRUNC, "urgent, MSG_TRUNC"), rd(0, MSG_OOB, "urgent, no room");
+    pair("while data is unacknowledged");
+    for (int k = 0; k < 3; k++)
+        tx("a", 0);
+    tx("X", MSG_OOB), look("sent"), rd(10, 0, "plain");
     pair("epoll");
     int e = epoll_create1(0);
     struct epoll_event v = {.events = EPOLLPRI | EPOLLET};

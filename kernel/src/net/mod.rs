@@ -1327,7 +1327,7 @@ impl Stack {
     ) -> Result<Option<u32>, ()> {
         use smoltcp::socket::Socket;
         let same = |s: &Socket| match s {
-            Socket::Tcp(t) if t.is_open() => {
+            Socket::Tcp(t) if t.state() != smoltcp::socket::tcp::State::Closed => {
                 (t.local_endpoint(), t.remote_endpoint()) == (Some(local), Some(remote))
             }
             _ => false,

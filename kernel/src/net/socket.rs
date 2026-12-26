@@ -3773,7 +3773,8 @@ impl Node for InetSocket {
             return err;
         }
         let mut m = err;
-        if can_recv || !may_recv || shut_rd {
+        // Its end can be read, also past an urgent byte that is left.
+        if can_recv || !may_recv || fin(state) {
             m |= POLLIN;
         }
         if !may_recv || fin(state) {

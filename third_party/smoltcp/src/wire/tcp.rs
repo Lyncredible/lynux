@@ -865,8 +865,8 @@ pub struct Repr<'a> {
     pub sack_permitted: bool,
     pub sack_ranges: [Option<(u32, u32)>; 3],
     pub timestamp: Option<TcpTimestampRepr>,
-    /// Lynux: the urgent pointer, 0 if there is none.
-    pub urgent: u16,
+    /// Lynux: the urgent pointer.
+    pub urgent: Option<u16>,
     pub payload: &'a [u8],
 }
 
@@ -986,7 +986,7 @@ impl<'a> Repr<'a> {
             sack_permitted: sack_permitted,
             sack_ranges: sack_ranges,
             timestamp: timestamp,
-            urgent: if packet.urg() { packet.urgent_at() } else { 0 },
+            urgent: packet.urg().then(|| packet.urgent_at()),
             payload: packet.payload(),
         })
     }
@@ -1053,9 +1053,7 @@ impl<'a> Repr<'a> {
             Control::Rst => packet.set_rst(true),
         }
         packet.set_ack(self.ack_number.is_some());
-        if self.urgent != 0 {
-            packet.set_urg(true);
-        }
+        packet.set_urg(self.urgent.is_some());
         {
             let mut options = packet.options_mut();
             if let Some(value) = self.max_seg_size {
@@ -1086,7 +1084,7 @@ impl<'a> Repr<'a> {
                 TcpOption::EndOfList.emit(options);
             }
         }
-        packet.set_urgent_at(self.urgent);
+        packet.set_urgent_at(self.urgent.unwrap_or(0));
         packet.payload_mut()[..self.payload.len()].copy_from_slice(self.payload);
 
         if checksum_caps.tcp.tx() {

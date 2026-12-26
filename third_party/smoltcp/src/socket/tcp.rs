@@ -2099,14 +2099,16 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// The segment at `seq` with `payload` and the urgent pointer `ptr`, 0 if
-    /// none (tcp_urg, tcp_check_urg).
-    fn hear_urgent(&mut self, seq: TcpSeqNumber, ptr: u16, payload: &[u8], last: bool) {
+    /// The segment at `seq` with `payload` and the urgent pointer `ptr`, if any
+    /// (tcp_urg, tcp_check_urg).
+    fn hear_urgent(&mut self, seq: TcpSeqNumber, ptr: Option<u16>, payload: &[u8], last: bool) {
         let next = self.next_read() + self.rx_buffer.len();
         // It points past the byte, if not to it as RFC 1122 has it.
-        let at = seq + (ptr as usize).saturating_sub(!last as usize);
-        let newer = self.urgent.is_none_or(|(was, _)| at > was);
-        if ptr != 0 && at >= next && newer {
+        let at = ptr.map(|p| seq + (p as usize).saturating_sub(!last as usize));
+        if let Some(at) = at
+            && at >= next
+            && self.urgent.is_none_or(|(was, _)| at > was)
+        {
             self.urgent_count = self.urgent_count.wrapping_add(1);
             // One before that comes next is lost: it isn't part of the stream.
             if self.at_mark() && !self.urgent_inline && !self.rx_buffer.is_empty() {
@@ -2279,7 +2281,7 @@ impl<'a> Socket<'a> {
             sack_permitted: false,
             sack_ranges: [None, None, None],
             timestamp: None,
-            urgent: 0,
+            urgent: None,
             payload: &[],
         };
         let ip_reply_repr = IpRepr::new(
@@ -3174,7 +3176,7 @@ impl<'a> Socket<'a> {
             }
         }
 
-        if repr.control != TcpControl::Syn && (repr.urgent != 0 || self.urgent_coming()) {
+        if repr.control != TcpControl::Syn && (repr.urgent.is_some() || self.urgent_coming()) {
             self.hear_urgent(repr.seq_number, repr.urgent, repr.payload, cx.urgent_last);
         }
 
@@ -3404,7 +3406,9 @@ impl<'a> Socket<'a> {
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
-        if self.nagle && data_in_flight && !can_send_full && !want_fin {
+        // * Lynux: some of it is urgent (tcp_nagle_test)
+        let urgent = self.urgent_out.is_some();
+        if self.nagle && data_in_flight && !can_send_full && !want_fin && !urgent {
             can_send = false;
         }
 
@@ -3681,7 +3685,7 @@ impl<'a> Socket<'a> {
                 self.tsval_generator,
                 self.last_remote_tsval,
             ),
-            urgent: 0,
+            urgent: None,
             payload: &[],
         };
 
@@ -3912,7 +3916,7 @@ impl<'a> Socket<'a> {
             && !matches!(repr.control, TcpControl::Syn | TcpControl::Rst)
             && repr.seq_number < up
         {
-            repr.urgent = (up - repr.seq_number).min(0xffff) as u16;
+            repr.urgent = Some((up - repr.seq_number).min(0xffff) as u16);
         }
 
         // Actually send the packet. If this succeeds, it means the packet is in
@@ -4177,7 +4181,7 @@ mod test {
         sack_permitted: false,
         sack_ranges: [None, None, None],
         timestamp: None,
-        urgent: 0,
+        urgent: None,
         payload: &[],
     };
     const _RECV_IP_TEMPL: IpRepr = IpReprIpvX(IpvXRepr {
@@ -4199,7 +4203,7 @@ mod test {
         sack_permitted: false,
         sack_ranges: [None, None, None],
         timestamp: None,
-        urgent: 0,
+        urgent: None,
         payload: &[],
     };
 
