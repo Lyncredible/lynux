@@ -88,6 +88,11 @@ pub struct Stack {
     /// The UDP sockets' ICMP errors.
     pub errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
     /// The error queues of connecting TCP sockets.
+    /// Raw and ping sockets, by inode number.
+    pub raw_errors: alloc::collections::BTreeMap<
+        u64,
+        (icmperr::Sends, bool, alloc::sync::Weak<icmperr::Errors>),
+    >,
     pub tcp_errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
     /// ICMP errors from this host itself.
     unreached: Vec<smoltcp::iface::IcmpError>,
@@ -313,6 +318,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         arrival: alloc::collections::BTreeMap::new(),
         errors: alloc::collections::BTreeMap::new(),
         tcp_errors: alloc::collections::BTreeMap::new(),
+        raw_errors: alloc::collections::BTreeMap::new(),
         unreached: Vec::new(),
         user_to: alloc::collections::BTreeMap::new(),
     }
@@ -1155,8 +1161,15 @@ impl Stack {
         let mut any = false;
         self.tcp_errors.retain(|_, w| w.strong_count() > 0);
         for e in got.iter().filter_map(icmperr::parse) {
+            any |= self.raw_error(&e);
+            if e.for_ping() {
+                continue;
+            }
             if let Some(seq) = e.seq {
                 any |= self.tcp_error(&e, seq);
+                continue;
+            }
+            if e.proto != icmperr::UDP {
                 continue;
             }
             // The socket a datagram back would go to.
@@ -1183,6 +1196,24 @@ impl Stack {
             }
         }
         any
+    }
+
+    /// Tell raw sockets of an error, and the ping socket that sent it.
+    fn raw_error(&self, e: &icmperr::Report) -> bool {
+        use icmperr::Sends;
+        let echo = if e.is_v6() { 58 } else { 1 };
+        let (mut any, mut found) = (false, false);
+        for (sends, v6, w) in self.raw_errors.values() {
+            let Some(s) = w.upgrade().filter(|_| *v6 == e.is_v6()) else {
+                continue;
+            };
+            match *sends {
+                Sends::Raw(p) if p == e.proto && !e.for_ping() => any |= s.raw(e),
+                Sends::Pings if e.proto == echo && !found => found = s.ping(e),
+                _ => {}
+            }
+        }
+        any || found
     }
 
     /// An error about a TCP segment: it ends an attempt to connect. A

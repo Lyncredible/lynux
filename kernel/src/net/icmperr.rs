@@ -1,6 +1,7 @@
-//! ICMP errors for UDP sockets (Linux __udp4_lib_err, __udp6_lib_err): a
+//! ICMP errors for sockets (Linux __udp4_lib_err, __udp6_lib_err and others): a
 //! pending error that the next call reports, and with IP_RECVERR or
 //! IPV6_RECVERR the error queue that MSG_ERRQUEUE reads.
+use super::socket::{Ancillary, MSG_TRUNC, SockAddr};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
@@ -10,6 +11,8 @@ use smoltcp::iface::IcmpError;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
 pub const MSG_ERRQUEUE: u32 = 0x2000;
+pub const UDP: u8 = 17;
+pub const TCP: u8 = 6;
 pub const IP_RECVERR: i32 = 11;
 pub const IPV6_RECVERR: i32 = 25;
 
@@ -80,11 +83,21 @@ struct State {
     /// The only IP version it is for.
     only: Option<IpVersion>,
     remote: Option<IpEndpoint>,
+    /// A raw or ping socket's own address, if it has one.
+    own: Option<IpAddress>,
+    /// A ping socket's echo id.
+    ident: u16,
+    /// IP_HDRINCL or IPV6_HDRINCL: errors come with the IP header.
+    header: bool,
     queue: VecDeque<Entry>,
 }
 
 impl State {
     fn push(&mut self, e: &Report) {
+        self.push_as(e, e.to.port, &e.data);
+    }
+
+    fn push_as(&mut self, e: &Report, port: u16, data: &[u8]) {
         let v6 = matches!(e.to.addr, IpAddress::Ipv6(_));
         if self.queue.len() < MAX {
             self.queue.push_back(Entry {
@@ -93,15 +106,15 @@ impl State {
                 ty: e.ty,
                 code: e.code,
                 info: e.info,
-                to: e.to,
+                to: IpEndpoint::new(e.to.addr, port),
                 offender: Some(e.offender),
-                data: e.data.clone(),
+                data: data.to_vec(),
             });
         }
     }
 }
 
-/// A UDP socket's errors; a TCP socket's error queue.
+/// A socket's errors; of a TCP socket that one that IP_RECVERR reports.
 pub struct Errors {
     /// sk_err
     pending: AtomicI32,
@@ -110,6 +123,7 @@ pub struct Errors {
 
 const PMTUDISC_DONT: i32 = 0;
 const PMTUDISC_WANT: i32 = 1;
+const PMTUDISC_DO: i32 = 2;
 const PMTUDISC_INTERFACE: i32 = 4;
 
 impl Errors {
@@ -123,6 +137,9 @@ impl Errors {
                 v6,
                 only: None,
                 remote: None,
+                own: None,
+                ident: 0,
+                header: false,
                 queue: VecDeque::new(),
             }),
         }
@@ -154,6 +171,60 @@ impl Errors {
     /// Poll's POLLERR.
     pub fn any(&self) -> bool {
         self.pending.load(Ordering::Relaxed) != 0 || !self.st.lock().queue.is_empty()
+    }
+
+    /// A raw or ping socket's own address and its peer's.
+    pub fn set_ends(&self, own: Option<IpAddress>, remote: Option<IpAddress>) {
+        let mut st = self.st.lock();
+        st.own = own;
+        st.remote = remote.map(|r| IpEndpoint::new(r, 0));
+    }
+
+    pub fn set_ident(&self, ident: u16) {
+        self.st.lock().ident = ident;
+    }
+
+    pub fn set_header(&self, on: bool) {
+        self.st.lock().header = on;
+    }
+
+    /// An option of a raw or ping socket.
+    pub fn get_option(&self, level: i32, name: i32) -> Option<i32> {
+        let st = self.st.lock();
+        Some(match (level, name) {
+            (0, IP_RECVERR) => st.on[0] as i32,
+            (41, IPV6_RECVERR) => st.on[1] as i32,
+            (0, 10) => st.discover[0],
+            (41, 23) => st.discover[1],
+            _ => return None,
+        })
+    }
+
+    /// Read the oldest entry of the queue (Linux ip_recv_error,
+    /// ipv6_recv_error); never waits, and MSG_PEEK changes nothing.
+    pub fn read(&self, buf: &mut [u8]) -> KResult<(usize, IpEndpoint, u32, Ancillary)> {
+        let e = self.dequeue().ok_or(EAGAIN)?;
+        let n = e.data.len().min(buf.len());
+        buf[..n].copy_from_slice(&e.data[..n]);
+        let cut = if e.data.len() > n { MSG_TRUNC } else { 0 };
+        let mut anc = Ancillary::default();
+        let v6 = self.st.lock().v6;
+        anc.extra.push(e.cmsg(v6));
+        Ok((n, e.to, MSG_ERRQUEUE | cut, anc))
+    }
+
+    /// As `read`, for a raw or ping socket.
+    pub fn read_plain(
+        &self,
+        ns: &super::NetNs,
+        buf: &mut [u8],
+    ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        let (n, to, flags, anc) = self.read(buf)?;
+        let from = match to.addr {
+            IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
+            IpAddress::Ipv6(a) => ns.sender(SockAddr::Inet6(a, 0, 0)),
+        };
+        Ok((n, from, flags, anc))
     }
 
     pub fn set_remote(&self, r: Option<IpEndpoint>) {
@@ -262,6 +333,53 @@ impl Errors {
         on
     }
 
+    /// The error `e` about a packet that a raw socket for its protocol may
+    /// have sent (raw_err, rawv6_err). Whether it is reported.
+    pub fn raw(&self, e: &Report) -> bool {
+        let mut st = self.st.lock();
+        if st.own.is_some_and(|a| a != e.from.addr)
+            || st.remote.is_some_and(|r| r.addr != e.to.addr)
+        {
+            return false;
+        }
+        let hard = match (e.errno, st.v6) {
+            (EMSGSIZE, true) => st.discover[1] == PMTUDISC_DO,
+            (EMSGSIZE, false) => st.discover[0] != PMTUDISC_DONT,
+            _ => e.hard,
+        };
+        let at = if st.header { 0 } else { e.header };
+        self.of_packet(&mut st, e, hard, &e.ip[at..])
+    }
+
+    /// The error `e` about an echo request that this ping socket may have
+    /// sent (ping_err). Whether it did.
+    pub fn ping(&self, e: &Report) -> bool {
+        let mut st = self.st.lock();
+        let echo = &e.ip[e.header..];
+        let request = if st.v6 { 128 } else { 8 };
+        if echo[..2] != [request, 0]
+            || echo[4..6] != st.ident.to_be_bytes()
+            || st.own.is_some_and(|a| a != e.from.addr)
+        {
+            return false;
+        }
+        let v4_long = e.errno == EMSGSIZE && !st.v6;
+        if !(v4_long && st.discover[0] == PMTUDISC_DONT) {
+            self.of_packet(&mut st, e, e.hard || v4_long, echo);
+        }
+        true
+    }
+
+    fn of_packet(&self, st: &mut State, e: &Report, hard: bool, data: &[u8]) -> bool {
+        if st.on[st.v6 as usize] {
+            st.push_as(e, 0, data);
+        } else if !hard || st.remote.is_none() {
+            return false;
+        }
+        self.put(e.errno);
+        true
+    }
+
     /// The error `e` about a datagram it sent.
     pub fn deliver(&self, e: &Report) {
         let mut st = self.st.lock();
@@ -288,8 +406,17 @@ impl Errors {
     }
 }
 
-/// An ICMP error about a UDP datagram or TCP segment sent from here.
+/// Which packets a raw or ping socket sends.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sends {
+    Raw(u8),
+    Pings,
+}
+
+/// An ICMP error about a packet sent from here.
 pub struct Report {
+    /// The packet's protocol; the ports are those of UDP and TCP.
+    pub proto: u8,
     pub from: IpEndpoint,
     pub to: IpEndpoint,
     offender: IpAddress,
@@ -302,6 +429,21 @@ pub struct Report {
     code: u8,
     info: u32,
     data: Vec<u8>,
+    /// What came back of the packet, and how long its IP header is; at least
+    /// 8 bytes follow.
+    ip: Vec<u8>,
+    header: usize,
+}
+
+impl Report {
+    pub fn is_v6(&self) -> bool {
+        matches!(self.to.addr, IpAddress::Ipv6(_))
+    }
+
+    /// Only ping sockets hear of it.
+    pub fn for_ping(&self) -> bool {
+        self.errno == EREMOTEIO
+    }
 }
 
 /// icmp_err_convert: destination unreachable, by code.
@@ -358,8 +500,6 @@ pub fn no_host(p: &[u8]) -> Option<IcmpError> {
 /// What ICMP message `m` reports; None unless about a UDP datagram or a TCP
 /// segment.
 pub fn parse(m: &IcmpError) -> Option<Report> {
-    const UDP: u8 = 17;
-    const TCP: u8 = 6;
     let b = &m.message[..];
     let (ty, code) = (*b.first()?, *b.get(1)?);
     let rest = u32::from_be_bytes(b.get(4..8)?.try_into().unwrap());
@@ -387,22 +527,25 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
             (*ip.get(6)?, a(8)?.into(), a(24)?.into(), 40)
         }
     };
-    let udp = ip.get(header..)?;
+    let udp = ip.get(header..).filter(|p| p.len() >= 8)?;
     let port = |o: usize| u16::from_be_bytes([udp[o], udp[o + 1]]);
     // Of a segment the header comes back, too.
     let (data, seq) = match proto {
-        UDP => (udp.get(8..)?.to_vec(), None),
+        UDP => (udp[8..].to_vec(), None),
         TCP => {
             let seq = u32::from_be_bytes(udp.get(4..8)?.try_into().unwrap());
             (udp.to_vec(), Some(seq))
         }
-        _ => return None,
+        _ => (Vec::new(), None),
     };
     let (errno, hard, info) = match (m.src, ty) {
         (IpAddress::Ipv4(_), 3) => {
             let (e, hard) = *V4.get(code as usize)?;
             (e, hard, if code == 4 { rest & 0xffff } else { 0 })
         }
+        // Source quench and redirect
+        (IpAddress::Ipv4(_), 4) => (EREMOTEIO, false, 0),
+        (IpAddress::Ipv4(_), 5) => (EREMOTEIO, false, rest),
         // Not one about reassembly (icmp_unreach).
         (IpAddress::Ipv4(_), 11) if code == 1 => return None,
         (IpAddress::Ipv4(_), 11) => (EHOSTUNREACH, false, 0),
@@ -418,6 +561,9 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
         _ => return None,
     };
     Some(Report {
+        proto,
+        ip: ip.to_vec(),
+        header,
         from: IpEndpoint::new(src, port(0)),
         to: IpEndpoint::new(dst, port(2)),
         offender: m.src,

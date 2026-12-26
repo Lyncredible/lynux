@@ -68,6 +68,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   address (`waiting_id`), and waits there until `Interface::take_settled`
   tells of it.
 - `src/socket/tcp.rs`: `give_up`, `hears_error` and `soft_error`, for ICMP errors.
+- `src/socket/raw.rs`: `set_ends`, `set_send_only`: what it receives, and so
+  whether a protocol nobody hears is answered with an ICMP error.
 
 Check against the release:
 

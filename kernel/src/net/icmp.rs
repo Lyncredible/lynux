@@ -6,6 +6,7 @@
 //! control message. Built on raw IP sockets of the stack, so the source
 //! address and the received destination and hop limit are ours to see.
 use super::NetNs;
+use super::icmperr::{Errors, MSG_ERRQUEUE, Sends};
 use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps, int_opt, wait,
@@ -62,6 +63,7 @@ pub struct IcmpSocket {
     pending: SpinLock<VecDeque<Reply>>,
     filter: super::filter::SockFilter,
     lo: super::LoHolds,
+    errors: Arc<Errors>,
 }
 
 impl IcmpSocket {
@@ -91,6 +93,7 @@ impl IcmpSocket {
             pending: SpinLock::new(VecDeque::new()),
             filter: Default::default(),
             lo: Default::default(),
+            errors: Arc::new(Errors::new(v6)),
         })
     }
 
@@ -133,6 +136,8 @@ impl IcmpSocket {
             }
             *ids.entry(key(st.ident)).or_insert(0) += 1;
         }
+        self.errors.set_ident(st.ident);
+        let w = Arc::downgrade(&self.errors);
         let (ver, proto) = if self.v6 {
             (IpVersion::Ipv6, IpProtocol::Icmpv6)
         } else {
@@ -142,6 +147,8 @@ impl IcmpSocket {
             let buf = || {
                 raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 64 * 1024])
             };
+            let who = (Sends::Pings, self.v6, w);
+            s.raw_errors.insert(self.ino, who);
             s.sockets
                 .add(raw::Socket::new(Some(ver), Some(proto), buf(), buf()))
         });
@@ -304,6 +311,7 @@ impl Drop for IcmpSocket {
         if h.is_some() || !held.is_empty() {
             self.ns.with(|s| {
                 if let Some(h) = h {
+                    s.raw_errors.remove(&self.ino);
                     s.sockets.remove(h);
                 }
                 held.into_iter().for_each(|a| s.release_lo(a));
@@ -351,6 +359,7 @@ impl SocketOps for IcmpSocket {
         st.ident = ident;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
+        self.errors.set_ends(st.bound, None);
         Ok(())
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
@@ -358,6 +367,7 @@ impl SocketOps for IcmpSocket {
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
             (st.remote, st.local) = (None, None);
+            self.errors.set_ends(st.bound, None);
             return Ok(());
         }
         if self.v6 {
@@ -394,6 +404,7 @@ impl SocketOps for IcmpSocket {
         self.handle(&mut st)?;
         st.local = st.local.or(local);
         st.remote = Some(ip);
+        self.errors.set_ends(st.bound.or(st.local), st.remote);
         Ok(())
     }
     fn listen(&self, _b: usize) -> KResult<()> {
@@ -445,6 +456,9 @@ impl SocketOps for IcmpSocket {
             (None, IpAddress::Ipv6(_)) => self.ns.source6(&flow)?,
             _ => self.ns.route_of(&flow)?.src.ok_or(ENETUNREACH)?.into(),
         };
+        if let Some(e) = self.errors.take() {
+            return Err(e);
+        }
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
         let pkt = packet(src, dest, head, &mut icmp);
@@ -475,16 +489,24 @@ impl SocketOps for IcmpSocket {
         flags: u32,
         nb: bool,
     ) -> KResult<(usize, SockAddr, u32, Ancillary)> {
+        if flags & MSG_ERRQUEUE != 0 {
+            return self.errors.read_plain(&self.ns, buf);
+        }
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let (h, recvttl) = {
             let mut st = self.st.lock();
             (self.handle(&mut st)?, st.recvttl)
         };
         let peek = flags & MSG_PEEK != 0;
-        let (pkt, from, hops) = wait(self.timeouts.recv.deadline(), || match self.next(h, peek) {
-            Some(p) => Some(Ok(p)),
-            None if nb => Some(Err(EAGAIN)),
-            None => None,
+        let (pkt, from, hops) = wait(self.timeouts.recv.deadline(), || {
+            if let Some(e) = self.errors.take() {
+                return Some(Err(e));
+            }
+            match self.next(h, peek) {
+                Some(p) => Some(Ok(p)),
+                None if nb => Some(Err(EAGAIN)),
+                None => None,
+            }
         })?;
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
@@ -539,7 +561,15 @@ impl SocketOps for IcmpSocket {
         match (level, name) {
             (41, 17) if self.v6 => st.group = self.ns.group_if(v)?, // IPV6_MULTICAST_IF
             (0, 12) | (41, 51) => st.recvttl = iv != 0,             // IP_RECVTTL, IPV6_RECVHOPLIMIT
-            (1, _) | (0, _) | (41, _) => {}                         // accepted, no effect
+            (0, _) | (41, _) => {
+                let v = if v.len() < 4 {
+                    v.first().map_or(0, |&b| b as i32)
+                } else {
+                    iv
+                };
+                self.errors.option(level, name, v);
+            }
+            (1, _) => {} // accepted, no effect
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())
@@ -549,9 +579,12 @@ impl SocketOps for IcmpSocket {
         if let Some(v) = st.head.get(self.v6, level, name) {
             return Ok(v);
         }
+        if let Some(v) = self.errors.get_option(level, name) {
+            return Ok(int_opt(v));
+        }
         Ok(match (level, name) {
-            (1, 3) => int_opt(2), // SO_TYPE: SOCK_DGRAM
-            (1, 4) => int_opt(0), // SO_ERROR
+            (1, 3) => int_opt(2),                                     // SO_TYPE: SOCK_DGRAM
+            (1, 4) => int_opt(self.errors.take().map_or(0, |e| e.0)), // SO_ERROR
             (1, 7) | (1, 8) => int_opt(64 * 1024),
             (1, 38) => int_opt(if self.v6 { 58 } else { 1 }), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }), // SO_DOMAIN
@@ -594,7 +627,8 @@ impl Node for IcmpSocket {
     fn poll(&self) -> u16 {
         let h = self.st.lock().handle;
         let readable = h.is_some_and(|h| self.next(h, true).is_some());
-        POLLOUT | if readable { POLLIN } else { 0 }
+        let err = if self.errors.any() { POLLERR } else { 0 };
+        POLLOUT | err | if readable { POLLIN } else { 0 }
     }
     fn as_socket(&self) -> Option<&dyn SocketOps> {
         Some(self)

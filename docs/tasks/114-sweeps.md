@@ -130,8 +130,8 @@ type x command):
 - [x] ICMP errors about a connected TCP socket: kept until something is
   acknowledged, for SO_ERROR or a timeout; reported at once with IP_RECVERR.
   Test `tcpicmp` matches Linux. They don't shorten the wait to send again.
-- [ ] ICMP errors: raw and ping sockets have no error queue, and raw ones
-  don't hear those this host sends itself.
+- [x] ICMP errors for raw and ping sockets: pending and in the error queue.
+  Test `rawerr` matches Linux.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
