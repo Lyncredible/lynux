@@ -1101,6 +1101,15 @@ pub fn exec() {
             // What a DEFER_TASKRUN ring has waiting is done, as the memory is
             // still that of the old program.
             if r.flags & SETUP_DEFER_TASKRUN != 0 && r.allowed().is_ok() {
+                {
+                    // None that would sleep, though.
+                    let mut i = r.inner.lock();
+                    let i = &mut *i;
+                    let linked = i.pending.iter_mut().flat_map(|p| p.chain.iter_mut());
+                    (linked.chain(i.resume.iter_mut().flatten()))
+                        .filter(|s| s.own())
+                        .for_each(|s| s.leaving = true);
+                }
                 r.progress();
             }
             r.cancel_all(&Sqe::own, &|_| true);
@@ -3119,7 +3128,10 @@ pub fn sys_io_uring_enter(
         0
     };
     if flags & ENTER_GETEVENTS == 0 || min_complete == 0 {
-        ring.progress();
+        // Deferred work waits until events are asked for.
+        if flags & ENTER_GETEVENTS != 0 || ring.flags & SETUP_DEFER_TASKRUN == 0 {
+            ring.progress();
+        }
         ring.commit();
         return Ok(submitted as u64);
     }
