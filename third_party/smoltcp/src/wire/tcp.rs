@@ -865,6 +865,8 @@ pub struct Repr<'a> {
     pub sack_permitted: bool,
     pub sack_ranges: [Option<(u32, u32)>; 3],
     pub timestamp: Option<TcpTimestampRepr>,
+    /// Lynux: the urgent pointer, 0 if there is none.
+    pub urgent: u16,
     pub payload: &'a [u8],
 }
 
@@ -931,9 +933,6 @@ impl<'a> Repr<'a> {
             false => None,
         };
         // The PSH flag is ignored.
-        // The URG flag and the urgent field is ignored. This behavior is standards-compliant,
-        // however, most deployed systems (e.g. Linux) are *not* standards-compliant, and would
-        // cut the byte at the urgent pointer from the stream.
 
         let mut max_seg_size = None;
         let mut window_scale = None;
@@ -987,6 +986,7 @@ impl<'a> Repr<'a> {
             sack_permitted: sack_permitted,
             sack_ranges: sack_ranges,
             timestamp: timestamp,
+            urgent: if packet.urg() { packet.urgent_at() } else { 0 },
             payload: packet.payload(),
         })
     }
@@ -1053,6 +1053,9 @@ impl<'a> Repr<'a> {
             Control::Rst => packet.set_rst(true),
         }
         packet.set_ack(self.ack_number.is_some());
+        if self.urgent != 0 {
+            packet.set_urg(true);
+        }
         {
             let mut options = packet.options_mut();
             if let Some(value) = self.max_seg_size {
@@ -1083,7 +1086,7 @@ impl<'a> Repr<'a> {
                 TcpOption::EndOfList.emit(options);
             }
         }
-        packet.set_urgent_at(0);
+        packet.set_urgent_at(self.urgent);
         packet.payload_mut()[..self.payload.len()].copy_from_slice(self.payload);
 
         if checksum_caps.tcp.tx() {

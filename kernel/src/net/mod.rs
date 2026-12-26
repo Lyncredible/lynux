@@ -70,6 +70,8 @@ pub struct Stack {
     pub dev: virtio::VirtioNet,
     pub sockets: SocketSet<'static>,
     orphans: Vec<Orphan>,
+    /// How many urgent bytes were announced to the connections that had any.
+    urgents: alloc::collections::BTreeMap<SocketHandle, u32>,
     /// net.ipv4.tcp_max_tw_buckets
     pub tw_max: usize,
     /// Addresses in lo's subnets held by sockets: the stack takes them as its
@@ -315,6 +317,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        urgents: Default::default(),
         tw_max: 8192,
         lo_extra: alloc::collections::BTreeMap::new(),
         others: neigh::Others::new(),
@@ -1236,6 +1239,33 @@ impl Stack {
         tie
     }
 
+    /// Tell owners of new urgent data (sk_send_sigurg), once the stack isn't
+    /// locked.
+    fn note_urgents(&mut self) -> bool {
+        use smoltcp::socket::Socket;
+        let mut any = false;
+        let old = core::mem::take(&mut self.urgents);
+        for (h, s) in self.sockets.iter() {
+            let Socket::Tcp(t) = s else { continue };
+            if t.urgent_count == 0 {
+                continue;
+            }
+            self.urgents.insert(h, t.urgent_count);
+            if old.get(&h) == Some(&t.urgent_count) {
+                continue;
+            }
+            any = true;
+            let Some(e) = self.tcp_errors.get(&h).and_then(|w| w.upgrade()) else {
+                continue;
+            };
+            let o = *e.owner.lock();
+            if o.id != 0 {
+                URGENT.lock().push(o);
+            }
+        }
+        any
+    }
+
     /// Leave of connections in TIME-WAIT only what `TimeWait` has, as Linux,
     /// whether or not their programs have closed them.
     fn time_waits(&mut self) {
@@ -1297,7 +1327,7 @@ impl Stack {
     ) -> Result<Option<u32>, ()> {
         use smoltcp::socket::Socket;
         let same = |s: &Socket| match s {
-            Socket::Tcp(t) => {
+            Socket::Tcp(t) if t.is_open() => {
                 (t.local_endpoint(), t.remote_endpoint()) == (Some(local), Some(remote))
             }
             _ => false,
@@ -1495,6 +1525,7 @@ impl Stack {
         changed |= self.icmp_errors();
         self.note_ends();
         self.note_arrivals();
+        changed |= self.note_urgents();
         self.time_waits();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
@@ -1516,7 +1547,12 @@ impl Stack {
     }
 }
 
+/// Owners to get SIGURG.
+static URGENT: SpinLock<Vec<crate::fasync::Fown>> = SpinLock::new(Vec::new());
+
 pub(crate) fn wake() {
+    let urgent = core::mem::take(&mut *URGENT.lock());
+    urgent.iter().for_each(crate::fasync::send_sigurg);
     NET_WQ.wake_all();
     poll_wake();
     crate::fasync::recheck();

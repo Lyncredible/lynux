@@ -99,6 +99,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`, `src/iface/interface/{mod,tcp}.rs`: a connection in
   TIME-WAIT leaves its socket for a small `TimeWait` in the interface. Initial
   sequence numbers follow a clock (`set_isn_key`), as Linux's.
+- `src/wire/tcp.rs`, `src/socket/tcp.rs`: urgent data (`mark_urgent`,
+  `urgent_byte`); `read` stops at the mark.
 
 Check against the release:
 

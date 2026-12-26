@@ -21,6 +21,7 @@ pub const AF_INET6: u16 = 10;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 
+pub const MSG_OOB: u32 = 1;
 pub const MSG_PEEK: u32 = 2;
 pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
@@ -213,6 +214,8 @@ pub trait SocketOps: Send + Sync {
         let _ = cmd;
         Err(ENOTTY)
     }
+    /// Its file has a new owner (F_SETOWN).
+    fn owned(&self, _: crate::fasync::Fown) {}
     /// Whether SIOCGSTAMP works (inet and packet sockets).
     fn stamps(&self) -> bool {
         true
@@ -591,6 +594,8 @@ pub struct Tune {
     tail: bool,
     /// The mark, user and interface its routes depend on.
     flow: smoltcp::phy::FlowMeta,
+    /// SO_OOBINLINE
+    urgent_inline: bool,
 }
 
 impl Tune {
@@ -633,6 +638,7 @@ impl Tune {
             oif: opts.dev(),
             no_source: false,
         };
+        self.urgent_inline = opts.get(10).is_some_and(|v| v != 0);
         self
     }
 
@@ -674,6 +680,7 @@ impl Tune {
                     user_timeout: user_timeout.map(Duration::from_millis),
                 }),
             flow: Default::default(),
+            urgent_inline: false,
         }
     }
 
@@ -690,6 +697,7 @@ impl Tune {
         t.limits = self.limits;
         self.stamp(t);
         t.tail_probe = self.tail;
+        t.urgent_inline = self.urgent_inline;
         t.set_keep(super::now(), self.keepalive);
     }
 
@@ -2288,17 +2296,18 @@ impl InetSocket {
                 // under the stack's lock.
                 let skip = opts.peek_off().filter(|_| peek).unwrap_or(0);
                 let past = skip > 0 && t.recv_queue() <= skip;
-                if t.can_recv() && !past {
+                let at_mark = done > 0 && t.at_mark();
+                let (n, stop) = match t.can_recv() && !past && !at_mark {
+                    true => t.read(&mut buf[done..], peek.then_some(skip)),
+                    false => (0, at_mark),
+                };
+                // Of an urgent byte alone nothing is read.
+                let past = past || n == 0 && t.can_recv();
+                if n > 0 || t.can_recv() && buf.is_empty() {
                     if done == 0 {
                         self.rx_stamp
                             .store(at, core::sync::atomic::Ordering::Relaxed);
                     }
-                    let r = if peek {
-                        Ok(t.peek_slice_at(skip, &mut buf[done..]))
-                    } else {
-                        t.recv_slice(&mut buf[done..])
-                    };
-                    let n = r.unwrap_or(0);
                     if peek {
                         opts.peeked(n);
                     } else {
@@ -2306,7 +2315,7 @@ impl InetSocket {
                     }
                     done += n;
                     let more = flags & MSG_WAITALL != 0 && !self.errors.is_pending();
-                    if more && !peek && done < buf.len() && t.may_recv() {
+                    if more && !peek && !stop && done < buf.len() && t.may_recv() {
                         return None;
                     }
                     Some(Ok(done))
@@ -2320,6 +2329,8 @@ impl InetSocket {
                     && let Some(e) = self.errors.take()
                 {
                     Some(Err(e))
+                } else if stop && done > 0 {
+                    Some(Ok(done))
                 } else if !t.may_recv()
                     && !matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived)
                     || past && fin_seen(t.state())
@@ -2341,6 +2352,38 @@ impl InetSocket {
             Err(ECONNRESET) => self.take_err(&mut self.st.lock()).map_or(Ok(0), Err),
             r => r,
         }
+    }
+
+    /// Take the urgent byte (tcp_recv_urg): never waits.
+    fn recv_urgent(&self, buf: &mut [u8], flags: u32) -> KResult<(usize, u32)> {
+        let st = self.st.lock();
+        if st.listening {
+            return Err(ENOTCONN);
+        }
+        let h = st.handle.ok_or(EINVAL)?;
+        self.ns.with(|s| {
+            let t = s.sockets.get_mut::<tcp::Socket>(h);
+            if t.urgent_inline {
+                return Err(EINVAL);
+            }
+            let Some(b) = t.urgent_byte() else {
+                return match t.urgent_coming() {
+                    true if st.shut_rd || fin_seen(t.state()) => Ok((0, 0)),
+                    true => Err(EAGAIN),
+                    false => Err(EINVAL),
+                };
+            };
+            if flags & MSG_PEEK == 0 {
+                t.take_urgent();
+            }
+            Ok(match buf.first_mut() {
+                Some(to) => {
+                    *to = b;
+                    (1, MSG_OOB)
+                }
+                None => (0, MSG_OOB | MSG_TRUNC),
+            })
+        })
     }
 
     fn tcp_send(&self, buf: &[u8], flags: u32, nonblock: bool) -> KResult<usize> {
@@ -2389,7 +2432,11 @@ impl InetSocket {
                         }
                         Some(Err(EPIPE))
                     } else if t.can_send() {
-                        Some(Ok(t.send_slice(&buf[done..]).unwrap_or(0)))
+                        let n = t.send_slice(&buf[done..]).unwrap_or(0);
+                        if n > 0 && flags & MSG_OOB != 0 {
+                            t.mark_urgent();
+                        }
+                        Some(Ok(n))
                     } else if done == 0
                         && let Some(e) = self.errors.take()
                     {
@@ -2629,6 +2676,9 @@ impl SocketOps for InetSocket {
     fn is_tcp(&self) -> bool {
         self.stream
     }
+    fn owned(&self, o: crate::fasync::Fown) {
+        *self.errors.owner.lock() = o;
+    }
     fn set_error(&self, e: Errno) {
         if !self.stream {
             self.errors.put(e);
@@ -2670,9 +2720,12 @@ impl SocketOps for InetSocket {
                 _ => Err(ENOTTY),
             };
         }
-        // No out-of-band mark is kept.
         if cmd == SIOCATMARK {
-            return Ok(0);
+            let at = |h| {
+                self.ns
+                    .with(|s| s.sockets.get::<tcp::Socket>(h).at_mark() as usize)
+            };
+            return Ok(h.map_or(0, at));
         }
         if listening {
             return Err(EINVAL);
@@ -2681,7 +2734,7 @@ impl SocketOps for InetSocket {
         Ok(self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             match cmd {
-                SIOCINQ => t.recv_queue(),
+                SIOCINQ => t.recv_before_mark(),
                 SIOCOUTQ => t.send_queue(),
                 _ => t.unsent_queue(),
             }
@@ -3216,14 +3269,17 @@ impl SocketOps for InetSocket {
     ) -> KResult<(usize, SockAddr, u32)> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
         if self.stream {
-            let n = self.tcp_recv(buf, flags, nonblock)?;
+            let (n, told) = match flags & MSG_OOB {
+                0 => (self.tcp_recv(buf, flags, nonblock)?, 0),
+                _ => self.recv_urgent(buf, flags)?,
+            };
             let peer = self
                 .st
                 .lock()
                 .remote
                 .map(|e| self.timeouts.opts.scoped(self.ep_addr(e)))
                 .unwrap_or(SockAddr::Unspec);
-            return Ok((n, peer, 0));
+            return Ok((n, peer, told));
         }
         if flags & super::icmperr::MSG_ERRQUEUE != 0 {
             return self.recv_error(buf).map(|(n, a, f, _)| (n, a, f));
@@ -3701,7 +3757,10 @@ impl Node for InetSocket {
         let fin = |s| shut_rd || fin_seen(s);
         let (state, can_recv, may_recv, can_send) = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
-            (t.state(), t.can_recv(), t.may_recv(), t.can_send())
+            if t.urgent_byte().is_some() {
+                err |= POLLPRI;
+            }
+            (t.state(), t.is_readable(), t.may_recv(), t.can_send())
         });
         // It may have ended since: a hangup comes with its error.
         if state == tcp::State::Closed && !st.over {
@@ -3725,6 +3784,12 @@ impl Node for InetSocket {
         }
         if state == tcp::State::Closed || st.shut_wr && fin(state) {
             m |= POLLHUP | POLLOUT;
+        }
+        if m & POLLIN != 0 {
+            m |= POLLRDNORM;
+        }
+        if m & POLLOUT != 0 {
+            m |= POLLWRNORM;
         }
         m
     }

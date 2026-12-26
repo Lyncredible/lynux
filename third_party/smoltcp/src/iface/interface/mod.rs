@@ -151,6 +151,8 @@ pub struct InterfaceInner {
     pub(crate) isn_key: [u64; 2],
     /// Lynux: see `Interface::keep_from_reset`.
     time_waits_stay: bool,
+    /// Lynux: see `Interface::point_to_urgent`.
+    pub(crate) urgent_last: bool,
     /// Lynux: see `Interface::set_off_lo`.
     off_lo: alloc::vec::Vec<IpAddress>,
     /// Lynux: whether the packet being processed came by the loopback
@@ -333,6 +335,12 @@ impl Interface {
         self.inner.isn_key = key;
     }
 
+    /// Lynux: whether urgent pointers point to the last urgent byte, not past
+    /// it (net.ipv4.tcp_stdurg).
+    pub fn point_to_urgent(&mut self, on: bool) {
+        self.inner.urgent_last = on;
+    }
+
     /// Lynux: whether resets don't end TIME-WAIT (net.ipv4.tcp_rfc1337).
     pub fn keep_from_reset(&mut self, on: bool) {
         self.inner.time_waits_stay = on;
@@ -442,6 +450,7 @@ impl Interface {
                 next_isn: None,
                 isn_key: [0; 2],
                 time_waits_stay: false,
+                urgent_last: false,
                 off_lo: alloc::vec::Vec::new(),
                 group_by_lo: false,
                 ours: false,
