@@ -53,6 +53,8 @@ const RTM_NEWNEIGH: u16 = 28;
 const RTM_DELNEIGH: u16 = 29;
 const RTM_GETNEIGH: u16 = 30;
 const RTM_NEWRULE: u16 = 32;
+const RTM_GETNEIGHTBL: u16 = 66;
+const RTM_SETNEIGHTBL: u16 = 67;
 const RTM_DELRULE: u16 = 33;
 const RTM_GETRULE: u16 = 34;
 
@@ -190,6 +192,17 @@ pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
             i.rx.push_back((d, group));
         }
     }
+}
+
+/// Whether a socket of the namespace is in rtnetlink's `group`.
+pub(super) fn is_heard(net_id: u64, group: u32) -> bool {
+    // Dropped once the list is free: the last reference may be among them.
+    let socks: Vec<_> = SOCKS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    socks.iter().any(|s| {
+        s.ns.id == net_id
+            && s.proto == NETLINK_ROUTE
+            && s.inner.lock().groups & 1 << (group - 1) != 0
+    })
 }
 
 /// Every netlink socket, for /proc/net/netlink.
@@ -703,6 +716,10 @@ fn route(
         ns.neigh_request(h, b, &links, by, out)?;
         return Ok(Done::Ack);
     }
+    if h.ty == RTM_SETNEIGHTBL {
+        ns.neigh_table_set(b, &links)?;
+        return Ok(Done::Ack);
+    }
     let link = matches!(h.ty, RTM_NEWLINK | RTM_DELLINK | RTM_GETLINK | RTM_SETLINK);
     if !link && !matches!(fam, 2 | 10) || h.ty > RTM_GETROUTE {
         return Err(EOPNOTSUPP.into());
@@ -1115,6 +1132,10 @@ fn dump(
         }
         RTM_GETNEIGH if fam != 7 => {
             ns.neigh_dump(h, b, strict, links, out).map_err(fail(0))?;
+            Ok(0)
+        }
+        RTM_GETNEIGHTBL => {
+            ns.neigh_tables(h, b, strict, links, out).map_err(fail(0))?;
             Ok(0)
         }
         RTM_GETRULE => {

@@ -18,8 +18,10 @@
   Linux's states and timers, RTM_*NEIGH with notifications, SIOCSARP and its
   like, /proc/net/arp. Tests: `neigh` (matches Linux, LYNUX_REF_NIC=1),
   `iptools` (`ip neigh`, `arp`).
-- [ ] `/proc/sys/net/*/neigh`, RTM_*NEIGHTBL (`ip ntable`), a bridge's fdb;
-  the entries Linux makes for packets through lo and to groups; proxy entries
+- [x] The tables' settings: `/proc/sys/net/*/neigh`, RTM_*NEIGHTBL
+  (`ip ntable`). Test `neighconf` matches Linux (LYNUX_REF_NIC=1). The
+  table's statistics are zeros; `anycast_delay` and `proxy_*` are only kept.
+- [ ] A bridge's fdb; the entries Linux makes for packets through lo and to groups; proxy entries
   are only kept.
 - Tests: `ping` (C; also passes on real Linux), `loopback` (iputils ping to
   127.0.0.1, 10.0.2.2 and ::1, and as uid 1000).

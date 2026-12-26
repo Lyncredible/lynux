@@ -25,4 +25,8 @@ ping -c 1 -W 5 10.0.2.2 >/dev/null && ip -color=never neigh show 10.0.2.2
 ip -color=never neigh flush dev eth0
 echo "flush rc $?"
 ip -color=never neigh show nud permanent
+ip ntable change name arp_cache dev eth0 retrans 1500 queue 7
+echo "ntable rc $?"
+# How long one is reachable is random.
+ip ntable show name arp_cache | sed 's/ reachable [0-9]*//; s/^ */ntable /'
 echo "TEST PASS iptools"

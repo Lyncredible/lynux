@@ -581,8 +581,10 @@ impl Interface {
         }
 
         // Lynux: ask for neighbors.
-        for (addr, by, at) in self.inner.neighbor_cache.due(timestamp) {
+        let asks = self.inner.neighbor_cache.due(timestamp);
+        for (i, &(addr, by, at)) in asks.iter().enumerate() {
             let Some(tx) = device.transmit(timestamp) else {
+                self.inner.neighbor_cache.unasked(&asks[i..], timestamp);
                 break;
             };
             let _ = self.inner.ask(tx, addr, by, at);

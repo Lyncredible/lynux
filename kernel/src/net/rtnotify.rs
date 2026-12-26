@@ -21,6 +21,7 @@ const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_NEWNEIGH: u16 = 28;
 const RTM_DELNEIGH: u16 = 29;
+const RTM_GETNEIGH: u16 = 30;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 
@@ -90,17 +91,27 @@ impl NetNs {
     /// Send what was noted. Not with `links` or `fib` locked. Once back, the
     /// caller's own are out, even if another thread took them.
     pub(super) fn send_notes(&self) {
+        let mut sent = false;
         {
             let _order = self.sending.lock();
             let notes = core::mem::take(&mut *self.notes.lock());
             if notes.is_empty() {
                 return;
             }
+            // There may be many of neighbours, in the timer interrupt.
+            let neighs = notes.iter().any(|n| n.0 == RTNLGRP_NEIGH)
+                && netlink::is_heard(self.id, RTNLGRP_NEIGH);
             for Note(group, m, echo) in notes {
+                if group == RTNLGRP_NEIGH && !neighs {
+                    continue;
+                }
                 netlink::publish(self.id, group, &m, echo);
+                sent = true;
             }
         }
-        super::wake();
+        if sent {
+            super::wake();
+        }
     }
 
     /// Link `l` changed: `change` are the IFF_* flags that did.
@@ -109,14 +120,18 @@ impl NetNs {
         self.note(RTNLGRP_LINK, RTM_NEWLINK, 0, Cause::default(), &b);
     }
 
-    /// A neighbour changed or is gone (__neigh_notify).
-    pub(super) fn note_neigh(&self, gone: bool, pid: u32, body: &[u8]) {
-        let ty = if gone { RTM_DELNEIGH } else { RTM_NEWNEIGH };
+    /// A neighbour changed, is gone or is asked for (__neigh_notify).
+    pub(super) fn note_neigh(&self, gone: bool, asks: bool, pid: u32, body: &[u8]) {
+        let (ty, flags) = match (gone, asks) {
+            (true, _) => (RTM_DELNEIGH, 0),
+            (_, true) => (RTM_GETNEIGH, 1), // NLM_F_REQUEST
+            _ => (RTM_NEWNEIGH, 0),
+        };
         let by = Cause {
             pid,
             ..Cause::default()
         };
-        self.note(RTNLGRP_NEIGH, ty, 0, by, body);
+        self.note(RTNLGRP_NEIGH, ty, flags, by, body);
     }
 
     /// A policy rule of family `fam` came or went.
