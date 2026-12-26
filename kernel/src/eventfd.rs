@@ -14,6 +14,8 @@ pub struct EventFd {
     wq: WaitQueue,
     head: crate::epoll::PollHead,
     ino: u64,
+    /// Last signalled by an io_uring ring.
+    pub by_ring: core::sync::atomic::AtomicBool,
     /// fdinfo eventfd-id: the smallest unused, as Linux's IDA.
     id: u32,
 }
@@ -42,6 +44,7 @@ impl EventFd {
             wq: WaitQueue::new(),
             head: crate::epoll::PollHead::new(),
             ino: procfs_ino(),
+            by_ring: Default::default(),
             id: alloc_id(),
         })
     }
@@ -135,6 +138,8 @@ impl Node for EventFd {
             Some(Ok(8))
         }));
         if r.is_ok() {
+            self.by_ring
+                .store(false, core::sync::atomic::Ordering::Relaxed);
             self.changed(POLLIN);
         }
         r

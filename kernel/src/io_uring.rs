@@ -708,14 +708,27 @@ impl Sqe {
     }
 }
 
+/// When a poll request completes.
+enum Shots {
+    One,
+    /// On every change of the file.
+    Told(crate::epoll::Watch),
+    /// The same, for a file that doesn't say when it changes: after any
+    /// wakeup past this generation, when it last did.
+    Any(u64),
+}
+
+/// Polls tell of these unasked.
+const UNASKED: u16 = POLLERR | POLLHUP;
+
 /// What a request is waiting for.
 enum Wait {
     /// A stream to become ready (events), then the request is retried. One
     /// that poll called ready but that would block: after the next wakeup
     /// past this generation.
     Ready(Arc<File>, u16, u64),
-    /// A poll request: complete when ready (multishot: on every change).
-    Poll(Arc<File>, u16, bool, u64),
+    /// A poll request: complete when ready.
+    Poll(Arc<File>, u16, Shots),
     /// A timeout: at `deadline` (ns, monotonic), or after `count` more
     /// completions (target CQ sequence).
     Timeout(Option<u64>, Option<u64>),
@@ -806,6 +819,20 @@ impl Pending {
             _ => None,
         }
     }
+    /// Whether a poll request has something to tell. `any`: whether one that
+    /// last did so in that generation may again.
+    fn polled(&self, any: impl Fn(u64) -> bool) -> bool {
+        let Wait::Poll(f, ev, shots) = &self.wait else {
+            return false;
+        };
+        let ask = || self.poll(f, *ev);
+        match shots {
+            Shots::One => ask() != 0,
+            // The generation first: a check may use up the event.
+            Shots::Any(g) => any(*g) && ask() != 0,
+            Shots::Told(w) => w.fired(ask) != 0,
+        }
+    }
     /// The index of the futex woken.
     fn result(&self) -> i32 {
         match &self.wait {
@@ -828,7 +855,7 @@ impl Pending {
     }
     /// What `f` is ready for, of `ev`.
     fn poll(&self, f: &File, ev: u16) -> u16 {
-        let m = poll_only(f) & (ev | POLLERR | POLLHUP);
+        let m = poll_only(f) & ev;
         let once = m & (POLLERR | crate::fs::POLLPRI);
         m | self
             .told
@@ -1241,6 +1268,7 @@ impl Ring {
             && self.r32(R_CQ_FLAGS) & CQ_EVENTFD_DISABLED == 0
             && let Some(e) = efd.node.as_any().downcast_ref::<crate::eventfd::EventFd>()
         {
+            e.by_ring.store(true, Ordering::Relaxed);
             e.signal(1);
         }
     }
@@ -2054,17 +2082,25 @@ impl Ring {
                 if sqe.len & !1 != 0 {
                     return Err(EINVAL);
                 }
-                let ev = sqe.op_flags as u16;
+                let ev = sqe.op_flags as u16 | UNASKED | crate::fs::POLLRDHUP;
+                if multi && let Some(w) = crate::epoll::Watch::new(&f, ev) {
+                    return Ok(Outcome::Later(Wait::Poll(f, ev, Shots::Told(w))));
+                }
                 // First: a change meanwhile is looked for again.
                 let generation = crate::task::wait::poll_generation();
-                let m = f.poll() & (ev | POLLERR | POLLHUP);
+                let m = f.poll() & ev;
                 if m != 0 && !multi {
                     return done(Ok(m as u64));
                 }
                 if m != 0 && !self.post_more(sqe, m as i32, 0) {
                     return done(Ok(m as u64));
                 }
-                Ok(Outcome::Later(Wait::Poll(f, ev, multi, generation)))
+                let shots = if multi {
+                    Shots::Any(generation)
+                } else {
+                    Shots::One
+                };
+                Ok(Outcome::Later(Wait::Poll(f, ev, shots)))
             }
             OP_POLL_REMOVE => {
                 if sqe.len != 0 || sqe.op_flags != 0 {
@@ -2486,7 +2522,9 @@ impl Ring {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
         }
         let new = !self.work.swap(has, Ordering::Relaxed) && has;
-        let tell = run && !core::mem::replace(&mut i.efd_told, run);
+        let tell = run && !i.efd_told;
+        // Only the submitter knows that nothing waits.
+        i.efd_told = run || i.efd_told && !its;
         i.efd_due |= tell;
         drop(i);
         if new {
@@ -2531,9 +2569,8 @@ impl Ring {
         }
         let mut waiting = i.pending.iter().filter(|p| p.sqe.ours());
         waiting.any(|p| match &p.wait {
-            Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
-            Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
-            Wait::Poll(f, ev, true, g) => multi && *g != generation && p.poll(f, *ev) != 0,
+            Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev | UNASKED) != 0,
+            Wait::Poll(..) => p.polled(|g| multi && g != generation),
             Wait::Timeout(Some(d), _) => *d <= now,
             Wait::Timeout(None, _) => false,
             Wait::Futex(h) => h.woken().is_some(),
@@ -2571,11 +2608,8 @@ impl Ring {
                 let mut i = self.inner.lock();
                 self.flush_overflow(&mut i);
                 let ready = |p: &Pending| match &p.wait {
-                    Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
-                    Wait::Poll(f, ev, multi, g) => {
-                        // The generation first: a check may use up the event.
-                        (!multi || (!task_work && *g != generation)) && p.poll(f, *ev) != 0
-                    }
+                    Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev | UNASKED) != 0,
+                    Wait::Poll(..) => p.polled(|g| !task_work && g != generation),
                     Wait::Timeout(Some(d), _) => *d <= now,
                     Wait::Timeout(None, _) => false,
                     Wait::Futex(h) => h.woken().is_some(),
@@ -2605,14 +2639,29 @@ impl Ring {
                     chain.push_front(next.sqe);
                     self.run_chain(chain, &mut deferred, true, Some(f));
                 }
-                Wait::Poll(ref f, ev, multi, _) => {
-                    let (m, f) = (next.poll(f, ev), f.clone());
-                    if multi && self.post_more(&next.sqe, m as i32, 0) {
-                        self.inner.lock().pending.push(Pending::new(
-                            next.sqe,
-                            Wait::Poll(f, ev, true, generation),
-                            next.chain,
-                        ));
+                Wait::Poll(ref f, ev, ref shots) => {
+                    // Told by a ring's completion, it could go on for ever.
+                    let e = f.node.as_any().downcast_ref::<crate::eventfd::EventFd>();
+                    let last = e.is_some_and(|e| e.by_ring.load(Ordering::Relaxed));
+                    let (mut multi, mut none) = (!last, false);
+                    match shots {
+                        Shots::One => multi = false,
+                        Shots::Any(_) => {}
+                        Shots::Told(w) => {
+                            w.take(None);
+                            none = true;
+                        }
+                    }
+                    let m = next.poll(f, ev);
+                    none &= m == 0;
+                    if none || multi && self.post_more(&next.sqe, m as i32, 0) {
+                        let wait = match next.wait {
+                            Wait::Poll(f, ev, Shots::Any(_)) => {
+                                Wait::Poll(f, ev, Shots::Any(generation))
+                            }
+                            w => w,
+                        };
+                        (self.inner.lock().pending).push(Pending::new(next.sqe, wait, next.chain));
                     } else {
                         self.finish(next.sqe, (m as i32, 0), next.chain, &mut deferred, None);
                     }

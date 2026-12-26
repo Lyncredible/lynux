@@ -2695,14 +2695,7 @@ impl SocketOps for InetSocket {
         let h = st.handle?;
         Some(self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
-            let fin = matches!(
-                t.state(),
-                tcp::State::CloseWait
-                    | tcp::State::LastAck
-                    | tcp::State::Closing
-                    | tcp::State::TimeWait
-            );
-            t.recv_queue().max(fin as usize)
+            t.recv_queue().max(t.fin_received() as usize)
         }))
     }
     /// tcp_ioctl and udp_ioctl.
