@@ -135,6 +135,11 @@ const PMTUDISC_PROBE: i32 = 3;
 const PMTUDISC_INTERFACE: i32 = 4;
 
 impl Errors {
+    /// Whether its socket is an AF_INET6 one.
+    pub fn v6(&self) -> bool {
+        self.st.lock().v6
+    }
+
     /// For a new socket with these options, an AF_INET6 one if `v6`.
     pub fn new(v6: bool, opts: &super::sockopt::Opts) -> Errors {
         Errors {

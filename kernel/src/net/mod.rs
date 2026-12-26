@@ -306,7 +306,10 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
     crate::dev::fill_random(&mut seed);
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac)));
     cfg.random_seed = u64::from_le_bytes(seed);
-    let iface = Interface::new(cfg, &mut dev, now());
+    let mut iface = Interface::new(cfg, &mut dev, now());
+    let mut key = [[0u8; 8]; 2];
+    key.iter_mut().for_each(|k| crate::dev::fill_random(k));
+    iface.set_isn_key(key.map(u64::from_ne_bytes));
     Stack {
         iface,
         dev,
@@ -1243,11 +1246,11 @@ impl Stack {
             if t.state() != State::TimeWait {
                 continue;
             }
-            let v6 = matches!(t.remote_endpoint(), Some(r) if r.addr.version() == smoltcp::wire::IpVersion::Ipv6);
             let Some(mut w) = t.time_wait(now()) else {
                 continue;
             };
-            w.v6 = v6;
+            let of = self.tcp_errors.get(&h).and_then(|w| w.upgrade());
+            w.v6 = of.is_some_and(|e| e.v6());
             if let Some(o) = self.orphans.iter().find(|o| o.h == h) {
                 (w.v6, w.tie) = (o.who.1, o.tie.clone());
             }
@@ -1284,28 +1287,34 @@ impl Stack {
         busy
     }
 
-    /// Make way for a connection between the two: false if one is ending
-    /// and its successor couldn't be told from it.
+    /// Make way for a connection between the two: false if there is one, or
+    /// one in TIME-WAIT its successor couldn't be told from; else where to
+    /// start, if it follows one.
     pub(crate) fn take_over(
         &mut self,
         local: smoltcp::wire::IpEndpoint,
         remote: smoltcp::wire::IpEndpoint,
-    ) -> bool {
-        use smoltcp::socket::tcp::Socket;
-        let k = (local, remote);
-        let same = |o: &Orphan| {
-            let t = self.sockets.get::<Socket>(o.h);
-            (t.local_endpoint(), t.remote_endpoint()) == (Some(local), Some(remote))
+    ) -> Result<Option<u32>, ()> {
+        use smoltcp::socket::Socket;
+        let same = |s: &Socket| match s {
+            Socket::Tcp(t) => {
+                (t.local_endpoint(), t.remote_endpoint()) == (Some(local), Some(remote))
+            }
+            _ => false,
         };
-        if self.orphans.iter().any(same) {
-            return false;
+        if self.sockets.iter().any(|(_, s)| same(s)) {
+            return Err(());
         }
-        let waits = self.iface.time_waits();
-        if waits.get(&k).is_some_and(|w| !w.stamped()) {
-            return false;
+        let (k, waits) = ((local, remote), self.iface.time_waits());
+        match waits.get(&k) {
+            None => Ok(None),
+            Some(w) if !w.stamped() => Err(()),
+            Some(w) => {
+                let isn = w.next_isn();
+                waits.remove(&k);
+                Ok(Some(isn))
+            }
         }
-        waits.remove(&k);
-        true
     }
 
     /// The connections closed by their programs that aren't over, with their

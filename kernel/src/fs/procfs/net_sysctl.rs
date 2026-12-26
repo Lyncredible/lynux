@@ -259,7 +259,8 @@ fn store(path: &str, new: String) -> KResult<()> {
     }
     if path == "ipv4/tcp_max_tw_buckets" {
         let [max] = ns.sysctl_ints(path, [8192]);
-        ns.with(|s| s.tw_max = max.max(0) as usize);
+        // Any user can set it in a namespace; all are looked at at times.
+        ns.with(|s| s.tw_max = max.clamp(0, 16384) as usize);
     }
     if path == "ipv4/tcp_rfc1337" {
         let on = ns.sysctl_ints(path, [0]) != [0];

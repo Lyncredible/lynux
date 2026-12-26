@@ -2923,6 +2923,7 @@ impl SocketOps for InetSocket {
             }
             let remote = dest_ep(st.mapped, ip, port);
             self.lo.take(&self.ns, remote.addr)?;
+            let picked = st.port == 0 || st.stale;
             self.take_port(&mut st, Some(remote))?;
             let (mut tune, local) = (
                 Tune::of(&self.ns, &st, matches!(remote.addr, IpAddress::Ipv6(_)))
@@ -2964,7 +2965,7 @@ impl SocketOps for InetSocket {
                 }
             }
             let port = st.port;
-            let (h, from) = self.ns.with(|s| -> KResult<_> {
+            let made = self.ns.with(|s| -> KResult<_> {
                 s.forget_end(remote, port);
                 self.errors.take(); // tcp_connect_init
                 let mut t = Self::new_tcp(tune);
@@ -2976,14 +2977,21 @@ impl SocketOps for InetSocket {
                         _ => EINVAL,
                     })?;
                 let from = t.local_endpoint();
-                if from.is_some_and(|l| !s.take_over(l, remote)) {
-                    return Err(EADDRNOTAVAIL);
+                let after = from.map(|l| s.take_over(l, remote));
+                if let Some(isn) = after.transpose().map_err(|_| EADDRNOTAVAIL)?.flatten() {
+                    t.set_isn(isn);
                 }
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
                 s.tcp_errors.insert(h, Arc::downgrade(&self.errors));
                 Ok((h, from))
-            })?;
+            });
+            if made.is_err() && picked {
+                // Another is picked next time.
+                release(&self.ns, self.ino);
+                st.port = 0;
+            }
+            let (h, from) = made?;
             st.handle = Some(h);
             st.remote = Some(remote);
             st.local = from.map(|e| e.addr);

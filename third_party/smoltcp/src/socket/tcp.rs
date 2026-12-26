@@ -654,7 +654,7 @@ pub(crate) enum Waited {
     Reply((IpRepr, TcpRepr<'static>)),
     /// It is over, by a reset.
     Over,
-    /// It is over, by a new connection's SYN.
+    /// A new connection's SYN: it is over if somebody listens.
     New,
 }
 
@@ -711,7 +711,19 @@ impl TimeWait {
         if bare && self.last_ack.is_some_and(|t| now < t + soon) {
             return Waited::Taken;
         }
-        self.last_ack = Some(now);
+        if bare {
+            self.last_ack = Some(now);
+        }
+        Waited::Reply(self.answer(ip, repr))
+    }
+
+    /// What a connection that follows it starts from, so that its peer
+    /// can't take that for this one's.
+    pub fn next_isn(&self) -> u32 {
+        (self.seq.0 as u32).wrapping_add(65537).max(1)
+    }
+
+    pub(crate) fn answer(&self, ip: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         let (ip, mut reply) = Socket::reply(ip, repr);
         reply.seq_number = self.seq;
         reply.ack_number = Some(self.ack);
@@ -721,7 +733,7 @@ impl TimeWait {
         }
         let mut ip = ip;
         ip.set_payload_len(reply.buffer_len());
-        Waited::Reply((ip, reply))
+        (ip, reply)
     }
 }
 
@@ -1227,6 +1239,12 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: start from `n`, right after `connect`.
+    pub fn set_isn(&mut self, n: u32) {
+        self.local_seq_no = TcpSeqNumber(n as i32);
+        self.remote_last_seq = self.local_seq_no;
+    }
+
     /// Lynux: close a connection in TIME-WAIT, once the peer's FIN is
     /// acknowledged and all was read: what is to be kept of it.
     pub fn time_wait(&mut self, now: Instant) -> Option<TimeWait> {
@@ -1601,27 +1619,35 @@ impl<'a> Socket<'a> {
 
         self.reset();
         self.stats = Stats::default();
-        self.tuple = Some(Tuple {
+        let ends = Tuple {
             local: local_endpoint,
             remote: remote_endpoint,
-        });
+        };
+        self.tuple = Some(ends);
         self.last_tuple = self.tuple;
         self.set_state(State::SynSent);
 
-        let seq = Self::random_seq_no(cx);
+        let seq = Self::random_seq_no(cx, ends);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
         Ok(())
     }
 
     #[cfg(test)]
-    fn random_seq_no(_cx: &mut Context) -> TcpSeqNumber {
+    fn random_seq_no(_cx: &mut Context, _ends: Tuple) -> TcpSeqNumber {
         TcpSeqNumber(10000)
     }
 
     #[cfg(not(test))]
-    fn random_seq_no(cx: &mut Context) -> TcpSeqNumber {
-        TcpSeqNumber(cx.rand().rand_u32() as i32)
+    fn random_seq_no(cx: &mut Context, ends: Tuple) -> TcpSeqNumber {
+        // Lynux: one between the same ends starts past the one before, or it
+        // would be taken for that (RFC 6528, secure_tcp_seq).
+        use core::hash::{Hash, Hasher};
+        #[allow(deprecated)]
+        let mut h = core::hash::SipHasher::new_with_keys(cx.isn_key[0], cx.isn_key[1]);
+        (ends.local, ends.remote).hash(&mut h);
+        let clock = (cx.now().total_micros() as u64).wrapping_mul(1000) >> 6;
+        TcpSeqNumber((h.finish() as u32).wrapping_add(clock as u32) as i32)
     }
 
     /// Close the transmit half of the full-duplex connection.
@@ -2624,12 +2650,16 @@ impl<'a> Socket<'a> {
                     }
                 }
 
-                self.tuple = Some(Tuple {
+                let ends = Tuple {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
-                });
+                };
+                self.tuple = Some(ends);
                 self.last_tuple = self.tuple;
-                self.local_seq_no = Self::random_seq_no(cx);
+                self.local_seq_no = match cx.next_isn.take() {
+                    Some(n) => TcpSeqNumber(n as i32),
+                    None => Self::random_seq_no(cx, ends),
+                };
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;

@@ -144,6 +144,11 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     time_waits: alloc::collections::BTreeMap<(IpEndpoint, IpEndpoint), crate::socket::tcp::TimeWait>,
     time_waits_until: Option<Instant>,
+    /// Lynux: where the connection of the SYN being processed is to start, if
+    /// it follows one in TIME-WAIT.
+    pub(crate) next_isn: Option<u32>,
+    /// Lynux: see `Interface::set_isn_key`.
+    pub(crate) isn_key: [u64; 2],
     /// Lynux: see `Interface::keep_from_reset`.
     time_waits_stay: bool,
     /// Lynux: see `Interface::set_off_lo`.
@@ -323,6 +328,11 @@ impl Interface {
         &mut self.inner.time_waits
     }
 
+    /// Lynux: the secret TCP's initial sequence numbers are made with.
+    pub fn set_isn_key(&mut self, key: [u64; 2]) {
+        self.inner.isn_key = key;
+    }
+
     /// Lynux: whether resets don't end TIME-WAIT (net.ipv4.tcp_rfc1337).
     pub fn keep_from_reset(&mut self, on: bool) {
         self.inner.time_waits_stay = on;
@@ -429,6 +439,8 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 time_waits: Default::default(),
                 time_waits_until: None,
+                next_isn: None,
+                isn_key: [0; 2],
                 time_waits_stay: false,
                 off_lo: alloc::vec::Vec::new(),
                 group_by_lo: false,
