@@ -81,6 +81,34 @@ static long sync_cancel(struct io_uring_sync_cancel_reg *r, int n) {
     long x = syscall(SYS_io_uring_register, ring, IORING_REGISTER_SYNC_CANCEL, r, n);
     return x < 0 ? -errno : x;
 }
+// A receive (7) with a link timeout (8), and a nop (9) behind them.
+static void timed(void) {
+    static struct __kernel_timespec w = {0, 300000000};
+    static const struct { const char *name; int op, flags; unsigned long addr; int key; } c[] = {
+        {"nothing", IORING_OP_NOP, 0, 0, 0}, {"any", IORING_OP_ASYNC_CANCEL, ANY, 0, 0}, {"the receive", IORING_OP_ASYNC_CANCEL, 0, 7, 0}, {"the timeout", IORING_OP_ASYNC_CANCEL, 0, 8, 0},
+        {"link timeouts, all", IORING_OP_ASYNC_CANCEL, OP | ALL, 0, IORING_OP_LINK_TIMEOUT}, {"receives, all", IORING_OP_ASYNC_CANCEL, OP | ALL, 0, IORING_OP_RECV}, {"timeouts, all", IORING_OP_ASYNC_CANCEL, OP | ALL, 0, IORING_OP_TIMEOUT},
+        {"TIMEOUT_REMOVE of 8", IORING_OP_TIMEOUT_REMOVE, 0, 8, 0}, {"TIMEOUT_REMOVE of 7", IORING_OP_TIMEOUT_REMOVE, 0, 7, 0}, {"POLL_REMOVE of 7", IORING_OP_POLL_REMOVE, 0, 7, 0}, {"SYNC_CANCEL of any", -1, ANY, 0, 0},
+        {"SYNC_CANCEL of 7", -1, 0, 7, 0}, {"SYNC_CANCEL of 8", -1, 0, 8, 0}, {"data", -2, 0, 0, 0},
+    };
+    for (int k = 0; k < (int)(sizeof c / sizeof *c); k++)
+        for (int two = 0; two < 2; two++) {
+            struct io_uring_sqe *s;
+            for (int j = 0; j <= two; j++) {
+                s = next(IORING_OP_RECV, b[j], 7 + 10 * j), s->addr = (long)in, s->len = 10, s->flags = IOSQE_IO_LINK;
+                s = next(IORING_OP_LINK_TIMEOUT, -1, 8 + 10 * j), s->addr = (long)&w, s->len = 1, s->flags = IOSQE_IO_LINK;
+                next(IORING_OP_NOP, -1, 9 + 10 * j);
+            }
+            go(), printf("  %s%s:", c[k].name, two ? ", two of them" : "");
+            if (c[k].op == -1) {
+                struct io_uring_sync_cancel_reg r = {.addr = c[k].addr, .fd = -1, .flags = c[k].flags, .timeout = {-1, -1}};
+                printf(" (%ld)", sync_cancel(&r, 1));
+            } else if (c[k].op == -2)
+                write(b[1], "x", 1);
+            else
+                s = next(c[k].op, -1, 50), s->addr = c[k].addr, s->cancel_flags = c[k].flags, s->len = c[k].key, go();
+            results(), usleep(330000), go(), printf("    later"), results();
+        }
+}
 int main(void) {
     setvbuf(stdout, 0, _IOFBF, 65536);
     ring = syscall(SYS_io_uring_setup, 32, &p);
@@ -116,5 +144,6 @@ int main(void) {
     printf("  two %ld", sync_cancel(&r, 2)), printf(", none %ld", sync_cancel(&r, 0)), printf(", null %ld", sync_cancel(0, 1)), printf(", bad %ld", sync_cancel((void *)8, 1));
     r.pad[3] = 1, printf(", pad %ld", sync_cancel(&r, 1)), r.pad[3] = 0, r.pad2[1] = 1, printf(", pad2 %ld", sync_cancel(&r, 1)), r.pad2[1] = 0;
     r.timeout.tv_sec = 0, r.timeout.tv_nsec = 2000000000, printf(", bad time %ld", sync_cancel(&r, 1)), r.timeout.tv_nsec = 1000, printf(", short time %ld\n", sync_cancel(&r, 1));
+    puts("case: link timeouts"), timed();
     puts("TEST PASS uringcancel");
 }

@@ -53,3 +53,6 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [x] Message headers, iovecs, addresses, paths, xattr names and values,
   epoll events and timeouts are copied at submission (`uaccess::Kept`); a bad
   one fails there, ending the batch (test `uringstable`, output as Linux's).
+- [ ] SINGLE_ISSUER isn't enforced (EEXIST for other threads). What waiting
+  requests hold of the kernel's memory has no limit. RECVMSG with MSG_WAITALL
+  writes the control data of each part over the last.

@@ -32,6 +32,17 @@ impl Kept {
         }
         Ok(())
     }
+    /// Run `f` with its reads getting these copies, not what the memory has
+    /// by now.
+    pub fn read<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let slot = &current().kept;
+        let old = slot.set(Some(Arc::new(core::mem::take(self))));
+        let r = f();
+        if let Some(k) = slot.set(old) {
+            *self = Arc::try_unwrap(k).unwrap_or_else(|k| (*k).clone());
+        }
+        r
+    }
     /// Copy a string of at most `max` bytes with its NUL.
     pub fn keep_str(&mut self, addr: u64, max: usize) -> KResult<()> {
         let mut v = read_cbytes(addr, max)?;

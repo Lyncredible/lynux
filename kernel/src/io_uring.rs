@@ -269,6 +269,8 @@ struct Sqe {
     done: u32,
     /// What its pointers named when it was submitted.
     kept: Option<Arc<uaccess::Kept>>,
+    /// Which request it is; user data may be used again.
+    uid: u64,
 }
 
 impl Sqe {
@@ -290,21 +292,21 @@ impl Sqe {
             OP_READV | OP_WRITEV if self.len <= 1024 => {
                 k.keep(self.addr, self.len as usize * 16)?;
                 if !self.select() {
-                    sfs::iovecs(self.addr, self.len as u64)?;
+                    k.read(|| sfs::iovecs(self.addr, self.len as u64))?;
                 }
             }
             OP_SENDMSG | OP_RECVMSG => {
                 k.keep(self.addr, 56)?;
-                let [name, namelen, iov, cnt]: [u64; 4] = uaccess::read(self.addr)?;
+                let [name, namelen, iov, cnt]: [u64; 4] = k.read(|| uaccess::read(self.addr))?;
                 if cnt > 1024 {
                     return Err(EMSGSIZE);
                 }
                 k.keep(iov, cnt as usize * 16)?;
                 if !self.select() {
-                    sfs::iovecs(iov, cnt)?;
+                    k.read(|| sfs::iovecs(iov, cnt))?;
                 }
                 if self.opcode == OP_SENDMSG && name != 0 {
-                    addr(&mut k, name, namelen as u32 as u64)?;
+                    addr(&mut k, name, (namelen as u32).min(128) as u64)?;
                 }
             }
             OP_CONNECT | OP_BIND => {
@@ -348,14 +350,13 @@ impl Sqe {
         if !k.is_empty() {
             self.kept = Some(Arc::new(k));
         }
+        static UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        self.uid = UID.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Run `f` with reads of the user's memory getting what was kept.
     fn stable<T>(&self, f: impl FnOnce() -> T) -> T {
-        if self.kept.is_none() {
-            return f();
-        }
         let slot = &crate::task::current().kept;
         let old = slot.set(self.kept.clone());
         let r = f();
@@ -423,6 +424,7 @@ impl Sqe {
             file_index: u32_(44),
             addr3: u64_(48),
             kept: None,
+            uid: 0,
             done: 0,
         }
     }
@@ -543,6 +545,17 @@ struct Pending {
     chain: VecDeque<Sqe>,
     /// What a check found that the file tells of but once (a change).
     told: core::sync::atomic::AtomicU16,
+    /// An armed link timeout: the `uid` of the request it guards. No key
+    /// finds it (it is on Linux's ltimeout_list). Else 0.
+    guards: u64,
+}
+
+impl Inner {
+    /// Take away the link timeout of request `uid`: its user data.
+    fn disarm(&mut self, uid: u64) -> Option<u64> {
+        let k = self.pending.iter().position(|p| p.guards == uid)?;
+        Some(self.pending.remove(k).sqe.user_data)
+    }
 }
 
 impl Pending {
@@ -552,6 +565,7 @@ impl Pending {
             wait,
             chain,
             told: 0.into(),
+            guards: 0,
         }
     }
     /// What `f` is ready for, of `ev`.
@@ -1619,7 +1633,9 @@ impl Ring {
     /// -ECANCELED (and its chain).
     fn cancel(&self, mut m: impl FnMut(&Pending) -> bool) -> KResult<u64> {
         let mut i = self.inner.lock();
-        let k = i.pending.iter().position(&mut m).ok_or(ENOENT)?;
+        let k = (i.pending.iter())
+            .position(|p| p.guards == 0 && m(p))
+            .ok_or(ENOENT)?;
         self.cancel_at(&mut i, k);
         Ok(0)
     }
@@ -1643,7 +1659,7 @@ impl Ring {
         let bucket = |u: u64| u.wrapping_mul(0x61c8_8646_80b5_83eb) >> (64 - bits);
         let by_data = flags & (CANCEL_FD | CANCEL_OP) == 0 || flags & CANCEL_USERDATA != 0;
         let mut found = Vec::new();
-        for (k, p) in i.pending.iter().enumerate() {
+        for (k, p) in i.pending.iter().enumerate().filter(|x| x.1.guards == 0) {
             let on = match &p.wait {
                 Wait::Ready(f, ..) | Wait::Poll(f, ..) => Some(f),
                 Wait::Timeout(..) => None,
@@ -1662,24 +1678,21 @@ impl Ring {
                     Some(_) => (0, bucket(p.sqe.user_data), usize::MAX - k),
                     None => (1, 0, k),
                 };
-                found.push((order, k));
+                found.push((order, p.sqe.uid));
             }
         }
         found.sort_unstable();
-        if flags & (CANCEL_ALL | CANCEL_ANY) == 0 {
-            let &(_, k) = found.first().ok_or(ENOENT)?;
-            self.cancel_at(&mut i, k);
-            return Ok(0);
+        let all = flags & (CANCEL_ALL | CANCEL_ANY) != 0;
+        if !all {
+            found.truncate(1);
+            found.first().ok_or(ENOENT)?;
         }
-        let mut at: Vec<usize> = found.iter().map(|x| x.1).collect();
-        for n in 0..at.len() {
-            let k = at[n];
-            self.cancel_at(&mut i, k);
-            for x in &mut at[n + 1..] {
-                *x -= (*x > k) as usize;
+        for &(_, uid) in &found {
+            if let Some(k) = i.pending.iter().position(|p| p.sqe.uid == uid) {
+                self.cancel_at(&mut i, k);
             }
         }
-        Ok(at.len() as u64)
+        Ok(if all { found.len() as u64 } else { 0 })
     }
 
     /// IORING_REGISTER_SYNC_CANCEL (struct io_uring_sync_cancel_reg).
@@ -1703,6 +1716,9 @@ impl Ring {
         let p = i.pending.remove(k);
         let res = -ECANCELED.0;
         i.later.push((p.sqe.user_data, p.sqe.cancelled()));
+        if let Some(u) = i.disarm(p.sqe.uid) {
+            i.later.push((u, res));
+        }
         for s in p.chain {
             i.later.push((s.user_data, res));
         }
@@ -1742,15 +1758,7 @@ impl Ring {
                 self.post(&mut i, sqe.user_data, res, flags);
             }
             // Its link timeout, armed or not, is cancelled.
-            let armed = i.pending.iter().position(|p| {
-                p.chain
-                    .front()
-                    .is_some_and(|t| t.opcode == 0xff && t.user_data == sqe.user_data)
-            });
-            let lt = match armed {
-                Some(k) => Some(i.pending.remove(k).sqe.user_data),
-                None => link_timeout,
-            };
+            let lt = i.disarm(sqe.uid).or(link_timeout);
             if let Some(u) = lt {
                 self.post(&mut i, u, -ECANCELED.0, 0);
             }
@@ -1816,18 +1824,13 @@ impl Ring {
                 let mut i = self.inner.lock();
                 if let Some(t) = link_timeout {
                     match t.stable(|| read_timespec(t.addr)) {
-                        Ok(ns) => i.pending.push(Pending::new(
-                            t,
-                            Wait::Timeout(
-                                Some(crate::arch::time::monotonic_ns().saturating_add(ns)),
-                                None,
-                            ),
-                            VecDeque::from([Sqe {
-                                opcode: 0xff,
-                                user_data: sqe.user_data,
-                                ..Sqe::default()
-                            }]),
-                        )),
+                        Ok(ns) => {
+                            let at = crate::arch::time::monotonic_ns().saturating_add(ns);
+                            let w = Wait::Timeout(Some(at), None);
+                            let mut p = Pending::new(t, w, VecDeque::new());
+                            p.guards = sqe.uid;
+                            i.pending.push(p);
+                        }
                         Err(e) => self.post(&mut i, t.user_data, -e.0, 0),
                     }
                 }
@@ -1908,13 +1911,10 @@ impl Ring {
                 Wait::Timeout(..) => {
                     let etime = -ETIME.0;
                     // A link timeout cancels the request it guards.
-                    if let Some(t) = next.chain.front()
-                        && t.opcode == 0xff
-                    {
+                    if next.guards != 0 {
                         let mut i = self.inner.lock();
-                        let target = t.user_data;
                         self.post(&mut i, next.sqe.user_data, etime, 0);
-                        if let Some(k) = i.pending.iter().position(|p| p.sqe.user_data == target) {
+                        if let Some(k) = i.pending.iter().position(|p| p.sqe.uid == next.guards) {
                             let p = i.pending.remove(k);
                             let c = -ECANCELED.0;
                             self.post(&mut i, p.sqe.user_data, p.sqe.cancelled(), 0);
