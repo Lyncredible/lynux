@@ -3,7 +3,7 @@ use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::signal::{SIGINT, SIGQUIT, SIGTSTP};
-use crate::task::wait::{WaitError, poll_wake, wait_event};
+use crate::task::wait::{WaitError, wait_event};
 use crate::tty::{Tty, TtyNode, TtyRef};
 use crate::uaccess;
 use alloc::format;
@@ -284,7 +284,7 @@ impl Node for Master {
             Ok(v) => {
                 // Room for blocked slave writers.
                 self.tty.wq.wake_all();
-                poll_wake();
+                self.tty.head.wake(POLL_WRITE);
                 v
             }
             Err(WaitError::TimedOut) => Err(EAGAIN),
@@ -316,6 +316,9 @@ impl Node for Master {
             return Err(EAGAIN);
         }
         Ok(n)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.tty.master_head)
     }
     fn poll(&self) -> u16 {
         let p = self.tty.pty.as_ref().unwrap();
@@ -401,7 +404,7 @@ impl Node for Master {
                 let c: u8 = uaccess::read(arg)?;
                 p.out.lock().push_back(c);
                 self.tty.wq.wake_all();
-                crate::task::wait::poll_wake();
+                self.tty.master_head.wake(POLL_READ);
                 Ok(0)
             }
             _ => self.tty.ioctl(cmd, arg, true),

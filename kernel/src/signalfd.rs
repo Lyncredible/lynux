@@ -26,6 +26,7 @@ impl SignalFd {
 
     pub fn set_mask(&self, m: u64) {
         *self.mask.lock() = m & !(bit(SIGKILL) | bit(SIGSTOP));
+        current().process.sig_head.wake(0);
     }
 
     /// Dequeue one signal in the mask pending for the caller.
@@ -140,6 +141,10 @@ impl Node for SignalFd {
             };
         }
         Ok(n)
+    }
+    /// Of who asks: signals of another process that has it don't count.
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&current().process.sig_head)
     }
     fn poll(&self) -> u16 {
         if self.pending() { POLLIN } else { 0 }

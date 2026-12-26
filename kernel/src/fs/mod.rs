@@ -175,6 +175,7 @@ pub const POLLHUP: u16 = 0x10;
 pub const POLLNVAL: u16 = 0x20;
 pub const POLLRDNORM: u16 = 0x40;
 pub const POLLWRNORM: u16 = 0x100;
+pub const POLLRDBAND: u16 = 0x80;
 pub const POLLWRBAND: u16 = 0x200;
 pub const POLLRDHUP: u16 = 0x2000;
 /// What Linux's drivers report for "can be read" and "can be written", and its
@@ -185,15 +186,22 @@ pub const POLL_SEND: u16 = POLL_WRITE | POLLWRBAND;
 
 /// How often something changed that open files tell of by POLLPRI
 /// (ns->event, ctl_table_poll).
-pub struct Changes(core::sync::atomic::AtomicU64);
+pub struct Changes(core::sync::atomic::AtomicU64, crate::epoll::PollHead);
 
 impl Changes {
     pub const fn new() -> Changes {
-        Changes(core::sync::atomic::AtomicU64::new(0))
+        Changes(
+            core::sync::atomic::AtomicU64::new(0),
+            crate::epoll::PollHead::new(),
+        )
     }
     pub fn note(&self) {
         self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        crate::task::wait::poll_wake();
+        self.1.wake(POLLERR | POLLPRI);
+    }
+    /// Who polls files that tell of it.
+    pub fn head(&self) -> &crate::epoll::PollHead {
+        &self.1
     }
     pub fn get(&self) -> u64 {
         self.0.load(core::sync::atomic::Ordering::SeqCst)
@@ -374,6 +382,8 @@ pub trait Node: Send + Sync {
     fn poll(&self) -> u16 {
         POLL_READ | POLL_WRITE
     }
+    /// What tells of every change of `poll`, if anything does (poll_wait).
+    fn poll_heads(&self, _f: &mut dyn FnMut(&crate::epoll::PollHead)) {}
     /// Whether Linux's file has a poll operation: else epoll refuses it
     /// (file_can_poll). `File::can_poll` knows about proc and sysfs.
     fn can_poll(&self) -> bool {

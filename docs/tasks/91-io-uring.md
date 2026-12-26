@@ -54,7 +54,7 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
   has waiting.
 - [x] FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAITV, WAITID and EPOLL_WAIT (test
-  `uringwait`, output as Linux 7.0's but for the order of epoll events).
+  `uringwait`, output as Linux 7.0's).
 - [x] Chains as long as the ring, and requests that wait for their own ring,
   don't nest on the kernel stack (test `uringdeep`).
 - [ ] While one thread retries another's request, that thread may go to sleep
@@ -80,3 +80,5 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] SINGLE_ISSUER isn't enforced (EEXIST for other threads). What waiting
   requests hold of the kernel's memory has no limit. RECVMSG with MSG_WAITALL
   writes the control data of each part over the last.
+- [ ] A thread that waits in io_uring_enter runs only that ring's work, not
+  that of its other rings, which it may be waiting for by a poll.

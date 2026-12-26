@@ -2,7 +2,7 @@
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use crate::task::wait::{WaitError, WaitQueue, wait_event};
 use alloc::sync::Arc;
 
 pub const EFD_SEMAPHORE: u32 = 1;
@@ -12,6 +12,7 @@ pub struct EventFd {
     count: SpinLock<u64>,
     semaphore: bool,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
     ino: u64,
     /// fdinfo eventfd-id: the smallest unused, as Linux's IDA.
     id: u32,
@@ -39,13 +40,14 @@ impl EventFd {
             count: SpinLock::new(init),
             semaphore: flags & EFD_SEMAPHORE != 0,
             wq: WaitQueue::new(),
+            head: crate::epoll::PollHead::new(),
             ino: procfs_ino(),
             id: alloc_id(),
         })
     }
-    fn changed(&self) {
+    fn changed(&self, key: u16) {
         self.wq.wake_all();
-        poll_wake();
+        self.head.wake(key);
     }
     /// Non-blocking increment from kernel context (AIO `IOCB_FLAG_RESFD`).
     pub fn signal(&self, v: u64) {
@@ -55,7 +57,7 @@ impl EventFd {
                 *c += v;
             }
         }
-        self.changed();
+        self.changed(POLLIN);
     }
 }
 
@@ -112,7 +114,7 @@ impl Node for EventFd {
             Some(Ok(8))
         }));
         if r.is_ok() {
-            self.changed();
+            self.changed(POLLOUT);
         }
         r
     }
@@ -133,9 +135,12 @@ impl Node for EventFd {
             Some(Ok(8))
         }));
         if r.is_ok() {
-            self.changed();
+            self.changed(POLLIN);
         }
         r
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         let c = *self.count.lock();

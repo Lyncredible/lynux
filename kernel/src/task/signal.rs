@@ -301,7 +301,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 i.notes.push(note);
                 set_bits(&mut i.pending, i.plain, &i.notes);
             }
-            super::wait::poll_wake();
+            p.sig_head.wake(0);
             kick(t, sig);
         }
         None => {
@@ -317,7 +317,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 s.shared_notes.push(note);
                 set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
             }
-            super::wait::poll_wake();
+            p.sig_head.wake(0);
             wake_taker(p, sig);
         }
     }
@@ -432,7 +432,7 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KR
         }
     }
     // signalfd readiness.
-    super::wait::poll_wake();
+    p.sig_head.wake(0);
     wake_taker(p, sig);
     Ok(())
 }
@@ -459,7 +459,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
             return Ok(());
         }
     }
-    super::wait::poll_wake();
+    t.process.sig_head.wake(0);
     kick(t, sig);
     Ok(())
 }

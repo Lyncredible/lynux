@@ -30,6 +30,7 @@ struct State {
 pub struct TimerFd {
     pub clock: i32,
     st: SpinLock<State>,
+    head: crate::epoll::PollHead,
     wq: WaitQueue,
     ino: u64,
 }
@@ -44,6 +45,7 @@ impl TimerFd {
             clock,
             st: SpinLock::new(State::default()),
             wq: WaitQueue::new(),
+            head: crate::epoll::PollHead::new(),
             ino: procfs_ino(),
         })
     }
@@ -92,7 +94,7 @@ impl TimerFd {
         };
         if fired {
             self.wq.wake_all();
-            poll_wake();
+            self.head.wake(POLLIN);
         }
         let me = |w: &Weak<TimerFd>| core::ptr::eq(w.as_ptr(), Arc::as_ptr(self));
         if armed {
@@ -123,7 +125,7 @@ impl TimerFd {
     pub fn set_ticks(&self, n: u64) {
         self.st.lock().ticks = n;
         self.wq.wake_all();
-        poll_wake();
+        self.head.wake(POLLIN);
     }
 }
 
@@ -185,6 +187,7 @@ pub fn clock_was_set(delta: i64) {
             }
         }
         t.wq.wake_all();
+        t.head.tell(POLLIN);
     }
     poll_wake();
 }
@@ -197,7 +200,9 @@ pub fn tick(now: u64) {
             return false;
         };
         let mut s = t.st.lock();
-        if expire(&mut s, now) {
+        // Told once until it is read: Linux's timer only goes on then.
+        let told = s.ticks != 0;
+        if expire(&mut s, now) && !told {
             fired.push(t.clone());
         }
         s.deadline != 0
@@ -205,6 +210,7 @@ pub fn tick(now: u64) {
     if !fired.is_empty() {
         for t in fired {
             t.wq.wake_all();
+            t.head.tell(POLLIN);
         }
         poll_wake();
     }
@@ -282,6 +288,9 @@ impl Node for TimerFd {
         }
         self.set_ticks(n);
         Ok(0)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         let mut s = self.st.lock();

@@ -1,4 +1,5 @@
 //! Pipes and FIFOs.
+use crate::epoll::PollHead;
 use crate::errno::*;
 use crate::fd::{O_ACCMODE, O_NONBLOCK, O_RDONLY, O_WRONLY};
 use crate::fs::*;
@@ -140,6 +141,9 @@ pub struct Pipe {
     st: SpinLock<State>,
     rq: WaitQueue,
     wq: WaitQueue,
+    /// Who polls the read and the write end.
+    r_head: PollHead,
+    w_head: PollHead,
     ino: u64,
     uid: u32,
     gid: u32,
@@ -188,13 +192,31 @@ impl Pipe {
             }),
             rq: WaitQueue::new(),
             wq: WaitQueue::new(),
+            r_head: PollHead::new(),
+            w_head: PollHead::new(),
             ino: PIPE_INO.fetch_add(1, Ordering::Relaxed),
         }))
     }
+    /// An end came or went, or the size changed.
     fn changed(&self) {
         self.rq.wake_all();
         self.wq.wake_all();
+        self.r_head.tell(0);
+        self.w_head.tell(0);
         poll_wake();
+    }
+    /// There is more to read.
+    fn filled(&self) {
+        self.rq.wake_all();
+        self.r_head.wake(POLL_READ);
+    }
+    /// Something was read; writers hear of it if the pipe was full and
+    /// isn't now.
+    fn drained(&self, freed: bool) {
+        self.wq.wake_all();
+        if freed {
+            self.w_head.wake(POLL_WRITE);
+        }
     }
 }
 
@@ -314,6 +336,7 @@ pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool)
     if dst.notify {
         return Err(EXDEV);
     }
+    let mut freed = false;
     let result = wait_event(&[&src.rq, &dst.wq], None, true, || {
         let (mut a, mut b) = if src.ino < dst.ino {
             (src.st.lock(), dst.st.lock())
@@ -332,6 +355,7 @@ pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool)
         }
         let mut moved = 0;
         let mut i = 0;
+        let full = a.full();
         while moved < len && !b.full() {
             let want = len - moved;
             if consume {
@@ -377,14 +401,15 @@ pub fn transfer(from: &End, to: &End, len: usize, nonblock: bool, consume: bool)
                 i += 1;
             }
         }
+        freed = full && !a.full();
         Some(Ok(moved))
     })
     .map_err(|_| ERESTARTSYS)?;
     if matches!(result, Ok(n) if n > 0) {
-        dst.changed();
+        dst.filled();
         crate::fasync::kill(to.key(false), crate::fasync::POLL_IN);
         if consume {
-            src.changed();
+            src.drained(freed);
             crate::fasync::kill(from.key(true), crate::fasync::POLL_OUT);
         }
     }
@@ -401,11 +426,14 @@ impl End {
             return Err(EINVAL);
         }
         let p = &self.pipe;
+        let mut freed = false;
         let r = wait_event(&[&p.rq], None, true, || {
             let mut s = p.st.lock();
             if s.len > 0 {
                 let mut v = alloc::vec![0u8; max.min(s.len)];
+                let full = s.full();
                 let n = s.pop(&mut v);
+                freed = full && !s.full();
                 v.truncate(n);
                 Some(Ok(v))
             } else if s.writers == 0 {
@@ -417,7 +445,7 @@ impl End {
             }
         })
         .map_err(|_| ERESTARTSYS)?;
-        p.changed();
+        p.drained(freed);
         crate::fasync::kill(self.key(true), crate::fasync::POLL_OUT);
         r
     }
@@ -436,7 +464,7 @@ impl End {
         });
         s.len += data.len();
         drop(s);
-        self.pipe.changed();
+        self.pipe.filled();
     }
 
     /// Wait until the pipe has a free slot; return the free space.
@@ -482,7 +510,7 @@ impl End {
             s.len += c.len();
         }
         drop(s);
-        self.pipe.changed();
+        self.pipe.filled();
         crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
         Ok(())
     }
@@ -524,10 +552,14 @@ impl Node for End {
                 return Ok(0);
             }
             let p = &self.pipe;
+            let mut freed = false;
             let r = wait_event(&[&p.rq], None, true, || {
                 let mut s = p.st.lock();
                 if s.len > 0 {
-                    Some(Ok(s.pop(buf)))
+                    let full = s.full();
+                    let n = s.pop(buf);
+                    freed = full && !s.full();
+                    Some(Ok(n))
                 } else if s.writers == 0 {
                     Some(Ok(0))
                 } else if nonblock {
@@ -541,7 +573,7 @@ impl Node for End {
                 Err(WaitError::Interrupted) => Err(ERESTARTSYS),
                 Err(_) => Err(EINTR),
             };
-            p.changed();
+            p.drained(freed);
             r
         })();
         // pipe_read: writers hear of every read attempt (even EAGAIN).
@@ -564,6 +596,7 @@ impl Node for End {
             let p = &self.pipe;
             let total = buf.len();
             let mut done = 0;
+            let more;
             {
                 let mut s = p.st.lock();
                 if s.readers == 0 {
@@ -582,9 +615,11 @@ impl Node for End {
                         }
                     }
                 }
+                more = done < total && !s.full();
             }
-            if done > 0 {
-                p.changed();
+            // Once for all of it.
+            if done > 0 && !more {
+                p.filled();
             }
             while done < total {
                 let r = wait_event(&[&p.wq], None, true, || {
@@ -600,7 +635,7 @@ impl Node for End {
                 match r {
                     Ok(Ok(n)) => {
                         done += n;
-                        p.changed();
+                        p.filled();
                     }
                     Ok(Err(e)) => {
                         return if done > 0 { Ok(done) } else { Err(e) };
@@ -621,6 +656,14 @@ impl Node for End {
             crate::fasync::kill(self.key(false), crate::fasync::POLL_IN);
         }
         r
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&PollHead)) {
+        if self.read {
+            f(&self.pipe.r_head);
+        }
+        if self.write {
+            f(&self.pipe.w_head);
+        }
     }
     fn poll(&self) -> u16 {
         // As Linux pipe_poll: readable and writable with their NORM bits.
