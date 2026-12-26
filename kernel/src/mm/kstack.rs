@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 const PAGE: u64 = 4096;
 pub const SIZE: usize = 64 * 1024;
+const PAGES: usize = SIZE / PAGE as usize;
 /// Within one PML4 entry, which every address space has from the start.
 const BASE: u64 = 0xffff_c900_0000_0000;
 const STRIDE: u64 = 2 * SIZE as u64;
@@ -44,14 +45,19 @@ pub fn init() {
 
 /// The lowest address of a new stack; its contents are any.
 pub fn alloc() -> Option<usize> {
-    trim();
-    let mut s = STACKS.lock();
+    trim(KEEP);
+    let mut guard = STACKS.lock();
+    let s = &mut *guard;
     if let Some(slot) = s.free.pop() {
         return Some(bottom(slot) as usize);
     }
     let slot = match s.holes.pop() {
         Some(slot) => slot,
         None if s.next < SLOTS => {
+            // Room for all, so that giving one back takes no memory.
+            for v in [&mut s.free, &mut s.holes] {
+                v.try_reserve(s.next + 1 - v.len()).ok()?;
+            }
             s.next += 1;
             s.next - 1
         }
@@ -85,25 +91,36 @@ pub fn free(at: usize) {
     STACKS.lock().free.push(slot as usize);
 }
 
-/// Unmap the unused stacks beyond `KEEP`.
-fn trim() {
-    let gone: Vec<usize> = {
-        let mut s = STACKS.lock();
-        let n = s.free.len().saturating_sub(KEEP);
-        s.free.drain(..n).collect()
-    };
-    if gone.is_empty() {
-        return;
-    }
+/// Unmap the unused stacks beyond `keep`: whether there were any. It takes no
+/// memory.
+pub fn trim(keep: usize) -> bool {
+    const BATCH: usize = 16;
     let root = paging::kernel_root();
-    let mut frames = Vec::new();
-    for va in gone.iter().flat_map(|&slot| pages(slot)) {
-        frames.extend(paging::unmap(root, va).map(|e| e & paging::ADDR_MASK));
+    let mut any = false;
+    loop {
+        let mut gone = [0; BATCH];
+        let n = {
+            let mut s = STACKS.lock();
+            let n = s.free.len().saturating_sub(keep).min(BATCH);
+            for (g, slot) in gone.iter_mut().zip(s.free.drain(..n)) {
+                *g = slot;
+            }
+            n
+        };
+        if n == 0 {
+            return any;
+        }
+        any = true;
+        let mut frames = [None; BATCH * PAGES];
+        let all = gone[..n].iter().flat_map(|&slot| pages(slot));
+        for (f, va) in frames.iter_mut().zip(all) {
+            *f = paging::unmap(root, va).map(|e| e & paging::ADDR_MASK);
+        }
+        paging::flush_all();
+        crate::smp::flush_tlb_others(!0);
+        frames.into_iter().flatten().for_each(frame::decref);
+        STACKS.lock().holes.extend_from_slice(&gone[..n]);
     }
-    paging::flush_all();
-    crate::smp::flush_tlb_others(!0);
-    frames.into_iter().for_each(frame::decref);
-    STACKS.lock().holes.extend(gone);
 }
 
 /// Whether `va` is in the hole below a stack.
@@ -127,7 +144,9 @@ pub fn ktest() -> ! {
     assert!(again == all[KEEP + 135]);
     assert!(all.iter().filter(|&&at| mapped(at)).count() == KEEP);
     let (after, _) = frame::stats();
-    let kept = KEEP * SIZE / PAGE as usize;
+    assert!(trim(0) && !trim(0) && frame::stats().0 == after + (KEEP - 1) * PAGES);
+    assert!(mapped(again) && !mapped(all[KEEP + 134]));
+    let kept = KEEP * PAGES;
     // And page tables, one for each 2 MiB.
     assert!(before - after >= kept && before - after < kept + 64);
     crate::kprintln!("kernel stacks ok");

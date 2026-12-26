@@ -6,4 +6,5 @@
 - [x] Drop boot identity map; HHDM at `0xffff800000000000`.
 - [x] VMAs, demand paging, COW fork, shared anonymous memory (task 04/06).
 - [x] Kernel stacks (64 KB) lie above unmapped holes: an overrun stops the kernel
-  (test `kstack`).
+  (test `kstack`). Unused ones are given back when there are many, or no memory.
+- [ ] The stacks the CPUs start on, and idle on, have no such hole.
