@@ -108,23 +108,7 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
     pad(&mut out, width);
     let mut rows: Vec<Row> = socks.iter().filter_map(|s| s.proc_row()).collect();
     if stream {
-        // Those closed by their programs have no inode.
-        rows.extend(ns.with(|s| {
-            let row = |(t, uid): (&smoltcp::socket::tcp::Socket, u32)| {
-                // Linux keeps only a stub of those waiting for a FIN.
-                let stub = t.state() == smoltcp::socket::tcp::State::FinWait2;
-                Some(Row {
-                    local: t.local_endpoint()?,
-                    remote: t.remote_endpoint()?,
-                    state: tcp_code(t.state())?,
-                    tx: t.send_queue(),
-                    rx: t.recv_queue(),
-                    uid: if stub { 0 } else { uid },
-                    ino: 0,
-                })
-            };
-            s.orphans(v6).filter_map(row).collect::<Vec<_>>()
-        }));
+        rows.extend(orphans(ns, v6));
     }
     drop(socks);
     for (i, r) in rows.iter().enumerate() {
@@ -203,13 +187,37 @@ pub fn dev(ns: &NetNs) -> String {
 
 /// TCP state codes as /proc/net/tcp prints them.
 const TCP_ESTABLISHED: u8 = 1;
+const TCP_FIN_WAIT2: u8 = 5;
 const TCP_TIME_WAIT: u8 = 6;
 
-/// (in use, time-wait) sockets of a kind: those /proc/net lists.
-fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize) {
+/// TCP connections closed by their programs: they have no inode.
+fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
+    use smoltcp::socket::tcp::{Socket, State};
+    ns.with(|s| {
+        let row = |(t, uid): (&Socket, u32)| {
+            Some(Row {
+                local: t.local_endpoint()?,
+                remote: t.remote_endpoint()?,
+                state: tcp_code(t.state())?,
+                tx: t.send_queue(),
+                rx: t.recv_queue(),
+                // Linux keeps only a stub of those waiting for a FIN.
+                uid: if t.state() == State::FinWait2 { 0 } else { uid },
+                ino: 0,
+            })
+        };
+        s.orphans(v6).filter_map(row).collect()
+    })
+}
+
+/// (in use, closed by their programs, time-wait) sockets of a kind: those
+/// /proc/net lists. Linux counts those waiting for a FIN with the last.
+fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize, usize) {
     let rows = rows(ns, stream, v6);
+    let orphans = if stream { orphans(ns, v6) } else { Vec::new() };
+    let left = orphans.iter().filter(|r| r.state != TCP_FIN_WAIT2).count();
     let tw = rows.iter().filter(|r| r.state == TCP_TIME_WAIT).count();
-    (rows.len(), tw)
+    (rows.len() - tw + left, left, tw + orphans.len() - left)
 }
 
 fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
@@ -258,20 +266,25 @@ pub fn sockstat(ns: &NetNs) -> String {
                 .count()
         })
         .sum();
-    let (tcp, tw) = inuse(ns, true, false);
-    let (tw6, udp) = (inuse(ns, true, true).1, inuse(ns, false, false).0);
+    let (tcp, _, tw) = inuse(ns, true, false);
+    let ((_, _, tw6), udp) = (inuse(ns, true, true), inuse(ns, false, false).0);
+    // Every namespace's (tcp_orphan_count).
+    let all: Vec<Arc<NetNs>> = super::ALL.lock().clone();
+    let left: usize = (all.iter())
+        .flat_map(|n| [inuse(n, true, false).1, inuse(n, true, true).1])
+        .sum();
     format!(
-        "sockets: used {used}\nTCP: inuse {} orphan 0 tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
-        tcp - tw,
+        "sockets: used {used}\nTCP: inuse {} orphan {} tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+        tcp,
+        left,
         tw + tw6,
     )
 }
 
 pub fn sockstat6(ns: &NetNs) -> String {
-    let (tcp, tw) = inuse(ns, true, true);
     format!(
         "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n",
-        tcp - tw,
+        inuse(ns, true, true).0,
         inuse(ns, false, true).0
     )
 }
