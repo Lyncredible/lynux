@@ -23,7 +23,7 @@ use crate::uaccess;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 
 const PAGE: u64 = 4096;
 const MAX_ENTRIES: u32 = 32768;
@@ -97,6 +97,7 @@ const MSG_NOSIGNAL: u32 = 0x4000;
 
 /// MAX_BIDS_PER_BGID.
 const MAX_BIDS: u64 = 1 << 16;
+const SQ_TASKRUN: u32 = 1 << 2;
 const SQ_CQ_OVERFLOW: u32 = 2;
 const CQ_EVENTFD_DISABLED: u32 = 1;
 
@@ -975,6 +976,8 @@ pub struct Ring {
     /// The thread that last submitted: its task work runs the ring's
     /// waiting requests.
     submitter: AtomicU32,
+    /// DEFER_TASKRUN: work was waiting when last looked (io_has_work).
+    work: AtomicBool,
     inner: SpinLock<Inner>,
     wq: WaitQueue,
     ino: u64,
@@ -995,11 +998,16 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
     if t.in_uring.load(Ordering::Relaxed) || !t.uses_uring.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    let skip = if sleep {
+    used(if sleep {
         SETUP_COOP_TASKRUN | SETUP_DEFER_TASKRUN
     } else {
-        SETUP_DEFER_TASKRUN
-    };
+        0
+    })
+}
+
+/// The rings the caller has work on, without those with a flag of `skip`.
+fn used(skip: u32) -> Vec<Arc<Ring>> {
+    let t = crate::task::current();
     let used = |r: &Arc<Ring>| {
         let its = |s: &Sqe| s.tid == t.tid && s.own();
         r.submitter.load(Ordering::Relaxed) == t.tid || {
@@ -1041,13 +1049,28 @@ pub fn task_work() {
     if !rings.is_empty() {
         t.in_uring.store(true, Ordering::Relaxed);
         for r in rings {
-            if r.ready() {
+            if r.flags & SETUP_DEFER_TASKRUN != 0 {
+                // Its program may look for IORING_SQ_TASKRUN only.
+                if r.flags & SETUP_TASKRUN_FLAG != 0 {
+                    r.has_work();
+                }
+            } else if r.ready() {
                 r.run_pending(true);
             }
         }
         t.in_uring.store(false, Ordering::Relaxed);
     }
     t.notify.store(false, Ordering::Release);
+}
+
+/// Look whether the caller's DEFER_TASKRUN rings have work waiting, of which
+/// their polls tell. With no ring locked.
+fn note_work(rings: &[Arc<Ring>]) {
+    for r in rings {
+        if r.flags & SETUP_DEFER_TASKRUN != 0 {
+            r.has_work();
+        }
+    }
 }
 
 /// Run io_uring work: a request that sleeps isn't ended by more of it.
@@ -2414,6 +2437,25 @@ impl Ring {
     /// polls (the poll generation is global: any wakeup, e.g. a write to
     /// the console, would re-fire them on every return to user mode).
     fn ready(&self) -> bool {
+        self.may_run(false)
+    }
+
+    /// Whether a DEFER_TASKRUN ring has work waiting (io_has_work), as its
+    /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring locked.
+    fn has_work(&self) -> bool {
+        let run = self.may_run(true);
+        if self.flags & SETUP_TASKRUN_FLAG != 0 {
+            self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
+        }
+        let has = run || !self.inner.lock().overflow.is_empty();
+        if !self.work.swap(has, Ordering::Relaxed) && has {
+            crate::task::wait::poll_wake();
+        }
+        has
+    }
+
+    /// `multi`: also what makes a multishot poll fire again.
+    fn may_run(&self, multi: bool) -> bool {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let i = self.inner.lock();
@@ -2424,7 +2466,7 @@ impl Ring {
         waiting.any(|p| match &p.wait {
             Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
             Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
-            Wait::Poll(_, _, true, _) => false,
+            Wait::Poll(f, ev, true, g) => multi && *g != generation && p.poll(f, *ev) != 0,
             Wait::Timeout(Some(d), _) => *d <= now,
             Wait::Timeout(None, _) => false,
             Wait::Futex(h) => h.woken().is_some(),
@@ -2434,7 +2476,11 @@ impl Ring {
 
     /// Retry waiting requests that may now proceed; expire timeouts.
     fn progress(&self) {
-        self.run_pending(false)
+        self.run_pending(false);
+        self.work.store(false, Ordering::Relaxed);
+        if self.flags & SETUP_TASKRUN_FLAG != 0 {
+            self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, false);
+        }
     }
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
@@ -2722,10 +2768,16 @@ impl Node for Ring {
         // Without the lock when another ring asks, or this one; and io_uring
         // work doesn't lead to more, that could go on without end.
         let t = crate::task::current();
-        if !t.uring_check.load(Ordering::Relaxed) && !t.in_uring.load(Ordering::Relaxed) {
-            self.progress();
-        }
         let mut m = 0;
+        if !t.uring_check.load(Ordering::Relaxed) && !t.in_uring.load(Ordering::Relaxed) {
+            if self.flags & SETUP_DEFER_TASKRUN == 0 {
+                self.progress();
+            } else if self.has_work() {
+                m |= POLLIN | crate::fs::POLLRDNORM;
+            }
+        } else if self.work.load(Ordering::Relaxed) {
+            m |= POLLIN | crate::fs::POLLRDNORM;
+        }
         if self.r32(R_CQ_TAIL) != self.r32(R_CQ_HEAD) {
             m |= POLLIN | crate::fs::POLLRDNORM;
         }
@@ -2884,6 +2936,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         flags,
         array_off,
         submitter: AtomicU32::new(0),
+        work: AtomicBool::new(false),
         inner: SpinLock::new(Inner {
             sq_head: 0,
             cq_tail: 0,
@@ -3032,14 +3085,37 @@ pub fn sys_io_uring_enter(
     // signals).
     let me = crate::task::current();
     let was = me.in_uring.swap(true, Ordering::Relaxed);
+    // Also of its other rings, which may be what it waits for.
+    // Not kept from being closed.
+    let mut others = Vec::new();
+    if me.uses_uring.load(Ordering::Relaxed) {
+        others.extend(used(0).iter().map(Arc::downgrade));
+        others.retain(|r| !core::ptr::eq(r.as_ptr(), ring));
+    }
+    let open = || others.iter().filter_map(|r| r.upgrade());
+    // What is due on a DEFER_TASKRUN ring stays so.
+    let next = || {
+        let now = crate::arch::time::monotonic_ns();
+        let due = open().filter_map(|r| {
+            let defers = r.flags & SETUP_DEFER_TASKRUN != 0;
+            r.next_deadline().filter(|&d| !defers || d > now)
+        });
+        due.chain(ring.next_deadline()).chain(user_deadline).min()
+    };
     let r = sfs::with_sigmask(sigmask, || {
         loop {
-            let deadline = match (user_deadline, ring.next_deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let deadline = next();
             let r = wait_event(&[&ring.wq, &POLL_WAIT], deadline, true, || {
+                let rings: Vec<Arc<Ring>> = open().collect();
+                for r in &rings {
+                    if r.flags & SETUP_DEFER_TASKRUN == 0 && r.ready() {
+                        r.run_pending(true);
+                    }
+                }
+                note_work(&rings);
+                drop(rings);
                 ring.progress();
+                let sooner = next().is_some_and(|d| deadline.is_none_or(|was| d < was));
                 let i = ring.inner.lock();
                 let ready = ring.cq_ready(&i) + i.overflow.len() as u32;
                 if ready >= want {
@@ -3052,6 +3128,9 @@ pub fn sys_io_uring_enter(
                 if deadline.is_some_and(|d| d <= t) {
                     // A ring timeout is due: progress fires it next round.
                     return Some(Err(EAGAIN));
+                }
+                if sooner {
+                    return Some(Err(EAGAIN)); // a new one, that the work began
                 }
                 None
             });

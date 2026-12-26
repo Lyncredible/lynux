@@ -51,8 +51,8 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [x] Only the process that submitted a request runs it, also on a shared ring.
 - [ ] Requests run with that process's credentials of the moment, not those it
   had when it submitted them.
-- [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
-  has waiting.
+- [x] Polls of a ring with DEFER_TASKRUN tell of work it has waiting, and don't
+  run it.
 - [x] FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAITV, WAITID and EPOLL_WAIT (test
   `uringwait`, output as Linux 7.0's).
 - [x] Chains as long as the ring, and requests that wait for their own ring,
@@ -80,5 +80,10 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] SINGLE_ISSUER isn't enforced (EEXIST for other threads). What waiting
   requests hold of the kernel's memory has no limit. RECVMSG with MSG_WAITALL
   writes the control data of each part over the last.
-- [ ] A thread that waits in io_uring_enter runs only that ring's work, not
-  that of its other rings, which it may be waiting for by a poll.
+- [x] A thread that waits in io_uring_enter also does its other rings' work (test
+  `uringtwo`, output as Linux 7.0's).
+- [ ] poll(2) or epoll on a DEFER_TASKRUN ring isn't woken when one of its
+  timeouts is due, but by the next other wakeup.
+- [ ] While a thread waits for one ring, multishot polls on its other rings
+  don't fire (unless DEFER_TASKRUN, whose polls tell of them), and a request there
+  that blocks as it is issued, as an open of a FIFO, holds up the wait.
