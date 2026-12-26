@@ -9105,8 +9105,11 @@ def register(test):
         '  10.0.2.104: poll 1 after 1 s, 4 told of, ok',
         '  10.0.2.105: poll 1 after 1 s, 1 told of, ok',
         '  10.0.2.106: poll 0 after 12 s, 0 told of, ok',
+        'the table is full: ENOBUFS',
+        'later: ok',
         'TEST PASS neighconf',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("neighload", "init=/tests/neighload", ["TEST PASS neighload"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Neighbours that don't answer: what sockets are told and when, and that other packets aren't held up. Output as Linux 7.0's.
     test("nohost", "init=/tests/nohost", [
         'family 2',

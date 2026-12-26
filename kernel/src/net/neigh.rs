@@ -793,6 +793,8 @@ const VIEWS: [&str; 3] = ["base_reachable_time", "retrans_time", "unres_qlen"];
 /// goes to the interfaces that have no value of their own, which all are
 /// given with their first address (neigh_parms_data_state_setall).
 pub fn set_conf(ns: &NetNs, fam: &str, dev: &str, key: &str, v: i64, spread: bool) {
+    // What the stack gets is what was stored last.
+    let _order = ns.conf_order.lock();
     let (key, v) = match twin(fam, key) {
         Some((of, n)) => (of, v.saturating_mul(n)),
         None => (key, v),
@@ -851,6 +853,7 @@ impl NetNs {
                     locktime: ms(l.name, "locktime", 10),
                     stale: ms(l.name, "gc_stale_time", 1000),
                     interval: ms("default", "interval_probe_time_ms", 1),
+                    gc: ms("default", "base_reachable_time_ms", 1) / 2,
                     ucast: count("ucast_solicit"),
                     app: count("app_solicit"),
                     mcast: count("mcast_solicit"),
@@ -1012,8 +1015,10 @@ impl NetNs {
                     _ => "",
                 };
                 if !count.is_empty() {
-                    let v = int(v).ok_or(ERANGE)?;
-                    set.push((dev, count, v.min(i32::MAX as i64)));
+                    let v = int(v).ok_or(ERANGE)?.min(i32::MAX as i64);
+                    // No more bytes than an int holds.
+                    let most = i32::MAX as i64 / if ty == 8 { FRAME } else { 1 };
+                    set.push((dev, count, v.min(most)));
                 } else if let Some(&(_, key, n)) = TIMES.iter().find(|t| t.0 == ty) {
                     set.push((dev, key, long(v).ok_or(ERANGE)? / n));
                 }
@@ -1028,12 +1033,16 @@ impl NetNs {
         if let Some(v) = get(8) {
             set.push(("default", "gc_interval", long(v).ok_or(ERANGE)? / 1000));
         }
-        // The table itself is the initial namespace's.
-        let table = [2, 3, 4, 8].iter().any(|&t| get(t).is_some());
-        if table && !core::ptr::eq(self, &*super::init_ns()) {
-            return Err(ENOENT.into());
+        if set.iter().any(|s| s.1.starts_with("interval") && s.2 == 0) {
+            return Err(ERANGE.into());
         }
+        // The table itself is the initial namespace's.
+        let ours = core::ptr::eq(self, &*super::init_ns());
+        let of_table = |key: &str| key.starts_with("gc_thresh") || key == "gc_interval";
         for (dev, key, v) in set {
+            if of_table(key) && !ours {
+                return Err(ENOENT.into());
+            }
             set_conf(self, fam, dev, key, v, false);
         }
         Ok(())

@@ -244,5 +244,23 @@ int main(void) {
     set("eth0", "unres_qlen_bytes", "4000"), silent("10.0.2.104");
     set("eth0", "unres_qlen_bytes", "0"), silent("10.0.2.105");
     set("eth0", "unres_qlen_bytes", "212992"), set("eth0", "mcast_solicit", "0"), silent("10.0.2.106");
+    // Room is made even if the table is full where that begins.
+    set("default", "gc_thresh1", "100000"), set("default", "gc_thresh2", "50"), set("default", "gc_thresh3", "50");
+    for (int i = 0; i < 80; i++) {
+        struct in_addr to = {htonl(0x0a000300 + i)};
+        if (i == 79)
+            sleep(6);
+        start(RTM_NEWNEIGH, NLM_F_ACK | NLM_F_CREATE, 0);
+        struct ndmsg *d = NLMSG_DATA(h);
+        h->nlmsg_len = NLMSG_LENGTH(sizeof *d);
+        d->ndm_family = AF_INET, d->ndm_ifindex = 2, d->ndm_state = NUD_STALE;
+        put(NDA_DST, &to, 4), put(NDA_LLADDR, "\2\0\0\0\0\1", 6);
+        if (i > 77)
+            talk(i == 78 ? "the table is full" : "later");
+        else {
+            char b[512];
+            send(nl, m, h->nlmsg_len, 0), recv(nl, b, sizeof b, 0);
+        }
+    }
     puts("TEST PASS neighconf");
 }

@@ -252,6 +252,9 @@ pub struct NetNs {
         SpinLock<alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>>,
     /// The interfaces' neighbour settings that were set themselves.
     neigh_own: SpinLock<alloc::collections::BTreeSet<alloc::string::String>>,
+    /// Held while neighbour settings are stored and given to the stack.
+    /// Taken before all of these.
+    conf_order: SpinLock<()>,
 }
 
 static INIT: SpinLock<Option<alloc::sync::Arc<NetNs>>> = SpinLock::new(None);
@@ -411,6 +414,7 @@ impl NetNs {
             notes: SpinLock::new(Vec::new()),
             asks: SpinLock::new(Vec::new()),
             neigh_own: Default::default(),
+            conf_order: SpinLock::new(()),
             sending: SpinLock::new(()),
             rules: SpinLock::new(rules::first()),
             fib: SpinLock::new(fib::Fib::default()),

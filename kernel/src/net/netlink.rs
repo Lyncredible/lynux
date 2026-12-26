@@ -194,6 +194,17 @@ pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
     }
 }
 
+/// Whether a socket of the namespace is in rtnetlink's `group`.
+pub(super) fn is_heard(net_id: u64, group: u32) -> bool {
+    // Dropped once the list is free: the last reference may be among them.
+    let socks: Vec<_> = SOCKS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    socks.iter().any(|s| {
+        s.ns.id == net_id
+            && s.proto == NETLINK_ROUTE
+            && s.inner.lock().groups & 1 << (group - 1) != 0
+    })
+}
+
 /// Every netlink socket, for /proc/net/netlink.
 static SOCKS: SpinLock<Vec<alloc::sync::Weak<NetlinkSocket>>> = SpinLock::new(Vec::new());
 

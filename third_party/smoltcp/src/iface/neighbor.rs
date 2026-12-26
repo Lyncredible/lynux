@@ -36,8 +36,9 @@ pub struct Params {
     pub retrans: Duration,
     pub locktime: Duration,
     pub stale: Duration,
-    /// How often managed ones are asked for.
+    /// How often managed ones are asked for, and old ones looked for.
     pub interval: Duration,
+    pub gc: Duration,
     /// Requests to the known address, by the listeners of notifications, to
     /// all, and to all for one that was known.
     pub ucast: u32,
@@ -58,6 +59,7 @@ impl Default for Params {
             locktime: Duration::from_secs(1),
             stale: Duration::from_secs(60),
             interval: Duration::from_secs(5),
+            gc: Duration::from_secs(15),
             ucast: 3,
             app: 0,
             mcast: 3,
@@ -77,6 +79,10 @@ fn of(addr: &IpAddress) -> usize {
 
 /// How many of all kinds. Linux has no such limit.
 const ALL: usize = 6144;
+/// How many timers run in one pass, and when the next is if more are due:
+/// this is done with interrupts off, for tables that any user can fill.
+const PASS: usize = 64;
+const PAUSE: Duration = Duration::from_millis(10);
 
 /// A neighbor.
 #[derive(Debug, Clone)]
@@ -354,7 +360,9 @@ impl Neighbors {
         if !full && (count < some || now <= self.forced[v] + RECENT) {
             return true;
         }
-        let mut left = count.saturating_sub(some);
+        // With the new one; at least one goes.
+        let most = (count + 1).saturating_sub(some).max(1);
+        let mut left = most;
         self.drop_if(|n| {
             let go = left > 0
                 && spare(n)
@@ -364,7 +372,7 @@ impl Neighbors {
             go
         });
         self.forced[v] = now;
-        !full || left < count.saturating_sub(some)
+        !full || left < most
     }
 
     /// Add `addr`, unless it is there. `fixed`: it is always at that address.
@@ -645,7 +653,7 @@ impl Neighbors {
             if now < self.gc[v] {
                 continue;
             }
-            self.gc[v] = now + (p.reachable / 2).max(Duration::from_secs(1));
+            self.gc[v] = now + p.gc.max(Duration::from_secs(1));
             if self.map.values().filter(|n| of(&n.addr) == v).count() < p.limits[0] {
                 continue;
             }
@@ -670,10 +678,19 @@ impl Neighbors {
             let base = p.reachable.total_millis();
             Duration::from_millis(base / 2 + self.seed as u64 % base.max(1))
         });
+        // Those that wait longest, if they are too many.
+        let due = self.map.values().filter_map(|n| n.timer);
+        let mut due: Vec<Instant> = due.filter(|t| *t <= now).collect();
+        let until = match due.len() > PASS {
+            true => *due.select_nth_unstable(PASS - 1).1,
+            false => now,
+        };
+        let mut left = PASS;
         for n in self.map.values_mut() {
-            if n.timer.is_none_or(|t| t > now) {
+            if left == 0 || n.timer.is_none_or(|t| t > until) {
                 continue;
             }
+            left -= 1;
             let v = of(&n.addr);
             let p = &params[v];
             let (asks, tell) = n.expire(now, reach[v], p);
@@ -707,6 +724,9 @@ impl Neighbors {
         let chores = (!self.map.is_empty()).then(|| self.chores_at());
         let timers = self.map.values().filter_map(|n| n.timer);
         self.soonest = timers.chain(chores).min();
+        if due.len() > PASS {
+            self.soonest = Some(now + PAUSE);
+        }
         ask
     }
 

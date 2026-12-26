@@ -97,7 +97,13 @@ impl NetNs {
             if notes.is_empty() {
                 return;
             }
+            // There may be many of neighbours, in the timer interrupt.
+            let neighs = notes.iter().any(|n| n.0 == RTNLGRP_NEIGH)
+                && netlink::is_heard(self.id, RTNLGRP_NEIGH);
             for Note(group, m, echo) in notes {
+                if group == RTNLGRP_NEIGH && !neighs {
+                    continue;
+                }
                 netlink::publish(self.id, group, &m, echo);
             }
         }
