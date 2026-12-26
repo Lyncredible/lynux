@@ -24,7 +24,7 @@ use signal::{SigAction, SigSet};
 use switch::FpuState;
 use wait::WaitQueue;
 
-pub const KSTACK_SIZE: usize = 64 * 1024;
+pub const KSTACK_SIZE: usize = crate::mm::kstack::SIZE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -293,12 +293,7 @@ unsafe impl Send for Task {}
 
 impl Drop for Task {
     fn drop(&mut self) {
-        unsafe {
-            alloc::alloc::dealloc(
-                self.kstack as *mut u8,
-                core::alloc::Layout::from_size_align(KSTACK_SIZE, 4096).unwrap(),
-            )
-        };
+        crate::mm::kstack::free(self.kstack);
     }
 }
 
@@ -688,11 +683,7 @@ pub fn new_task(
     tf: &TrapFrame,
     fpu: FpuState,
 ) -> Arc<Task> {
-    let kstack = unsafe {
-        alloc::alloc::alloc(core::alloc::Layout::from_size_align(KSTACK_SIZE, 4096).unwrap())
-            as usize
-    };
-    assert!(kstack != 0, "out of memory for kernel stack");
+    let kstack = crate::mm::kstack::alloc().expect("out of memory for kernel stack");
     let t = Arc::new(Task {
         tid,
         process,

@@ -12,6 +12,7 @@ def register(test):
     test("martian", "test=martian", ["TEST PASS martian"])
     test("kcore-overlap", "test=kcore", ["kcore overlap ok", "TEST PASS kcore"])
     test("klog-ring", "test=klog", ["TEST PASS klog"])
+    test("kstack", "test=stack", ["kernel stacks ok", "kernel stack overrun", "TEST PASS stack"])
     test("pci-config", "test=pci", ["pci config transactions ok", "TEST PASS pci"])
     test("hello", "init=/bin/hello", ["TEST PASS hello"], initrd="build/user.cpio")
     test("basic", "init=/bin/basic", ["TEST PASS basic"], initrd="build/user.cpio")
