@@ -527,13 +527,12 @@ const IP_MULTICAST_ALL: i32 = 49;
 const SO_KEEPALIVE: i32 = 9;
 
 /// What a socket's options change in its smoltcp socket: Nagle, the hop
-/// limit (IP_TTL) and keepalive probes (SO_KEEPALIVE after TCP_KEEPIDLE,
-/// repeated each TCP_KEEPIDLE: smoltcp has one interval).
+/// limit (IP_TTL) and keepalive probes.
 #[derive(Clone, Copy, Default)]
 pub struct Tune {
     pub nodelay: bool,
     hop: Option<u8>,
-    keepalive: Option<u64>,
+    keepalive: Option<tcp::Keep>,
     /// IP_TOS and IPV6_TCLASS: a packet carries its family's (a
     /// dual-stack listener's spare doesn't know the peer's yet).
     tos4: u8,
@@ -580,6 +579,11 @@ impl Tune {
 
     fn of(st: &St, v6: bool) -> Tune {
         let get = |l, n| st.opts.get(&(l, n)).copied();
+        let user_timeout = get(IPPROTO_TCP, TCP_USER_TIMEOUT)
+            .filter(|&v| v > 0)
+            .map(|v| v as u64);
+        let keep = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
+        use smoltcp::time::Duration;
         Tune {
             nodelay: st.nodelay,
             // smoltcp refuses a hop limit of 0 (Linux sends it): 1.
@@ -591,13 +595,15 @@ impl Tune {
             .map(|v| v.max(1) as u8),
             tos4: get(0, IP_TOS).unwrap_or(0) as u8,
             tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
-            user_timeout: get(IPPROTO_TCP, TCP_USER_TIMEOUT)
-                .filter(|&v| v > 0)
-                .map(|v| v as u64),
-            keepalive: get(SOL_SOCKET, SO_KEEPALIVE).filter(|&v| v != 0).map(|_| {
-                get(IPPROTO_TCP, TCP_KEEPIDLE).unwrap_or(opt_default(IPPROTO_TCP, TCP_KEEPIDLE))
-                    as u64
-            }),
+            user_timeout,
+            keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
+                .filter(|&v| v != 0)
+                .map(|_| tcp::Keep {
+                    idle: Duration::from_secs(keep(TCP_KEEPIDLE)),
+                    interval: Duration::from_secs(keep(TCP_KEEPINTVL)),
+                    count: keep(TCP_KEEPCNT) as u8,
+                    user_timeout: user_timeout.map(Duration::from_millis),
+                }),
             flow: Default::default(),
         }
     }
@@ -607,11 +613,7 @@ impl Tune {
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         t.set_flow(self.flow);
-        // Only on a change: smoltcp winds its timer up on each call.
-        let ka = self.keepalive.map(smoltcp::time::Duration::from_secs);
-        if t.keep_alive() != ka {
-            t.set_keep_alive(ka);
-        }
+        t.set_keep(super::now(), self.keepalive);
     }
 
     fn udp(&self, u: &mut udp::Socket) {
@@ -1949,10 +1951,16 @@ impl InetSocket {
             let t = s.sockets.get::<tcp::Socket>(h);
             let end = st.remote.and_then(|r| s.tcp_end(r, st.port));
             let synced = t.synchronized();
-            (t.state(), t.fin_received(), synced, end, t.soft_error())
+            (
+                t.state(),
+                t.fin_received(),
+                synced,
+                end,
+                (t.soft_error(), t.gave_up()),
+            )
         });
         use tcp::State::*;
-        let (state, fin, synced, end, soft) = end;
+        let (state, fin, synced, end, (soft, gave_up)) = end;
         if matches!(state, SynSent | SynReceived) {
             return;
         }
@@ -1962,8 +1970,8 @@ impl InetSocket {
             return;
         }
         st.over = true;
-        st.err = match end {
-            _ if fin => return,
+        st.err = match end.filter(|_| !gave_up) {
+            _ if fin && !gave_up => return,
             Some(super::TcpEnd::Fin) => return,
             Some(super::TcpEnd::Rst) if refused => ECONNREFUSED.0,
             Some(super::TcpEnd::Rst) => ECONNRESET.0,
@@ -3215,7 +3223,10 @@ impl SocketOps for InetSocket {
                     (0, IP_TTL | IP_TOS)
                         | (IPPROTO_IPV6, IPV6_UNICAST_HOPS | IPV6_TCLASS)
                         | (SOL_SOCKET, SO_KEEPALIVE)
-                        | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_USER_TIMEOUT)
+                        | (
+                            IPPROTO_TCP,
+                            TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_USER_TIMEOUT
+                        )
                 ) {
                     self.retune(&st);
                 }
