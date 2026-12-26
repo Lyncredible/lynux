@@ -1,6 +1,7 @@
 //! Kernel heap: power-of-two size classes carved from frames; large
-//! allocations take contiguous frames directly.
+//! allocations take contiguous frames directly, or `pieces`.
 use super::frame::{self, PAGE_SIZE};
+use super::pieces;
 use crate::phys_to_virt;
 use crate::sync::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
@@ -48,7 +49,8 @@ unsafe impl GlobalAlloc for KHeap {
                 let n = l.size().div_ceil(PAGE_SIZE);
                 match frame::alloc_contig(n, l.align()) {
                     Some(p) => phys_to_virt(p),
-                    None => core::ptr::null_mut(),
+                    None => pieces::alloc(n.max(l.align() / PAGE_SIZE))
+                        .map_or(core::ptr::null_mut(), |p| p as *mut u8),
                 }
             }
         }
@@ -63,6 +65,9 @@ unsafe impl GlobalAlloc for KHeap {
             }
             None => {
                 let n = l.size().div_ceil(PAGE_SIZE);
+                if pieces::has(ptr as usize) {
+                    return pieces::free(ptr as usize, n.max(l.align() / PAGE_SIZE));
+                }
                 let p = ptr as u64 - crate::HHDM;
                 for i in 0..n as u64 {
                     frame::decref(p + i * PAGE_SIZE as u64);
