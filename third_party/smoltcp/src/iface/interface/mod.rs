@@ -1098,6 +1098,8 @@ impl InterfaceInner {
         &mut self,
         sockets: &mut SocketSet,
         ip_repr: &IpRepr,
+        // Lynux: as it came.
+        header: &[u8],
         ip_payload: &[u8],
     ) -> bool {
         let mut handled_by_raw_socket = false;
@@ -1109,7 +1111,7 @@ impl InterfaceInner {
             .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
         {
             if raw_socket.device.takes(by_lo) && raw_socket.accepts(ip_repr) {
-                raw_socket.process(self, ip_repr, ip_payload);
+                raw_socket.process(ip_repr, header, ip_payload, by_lo);
                 handled_by_raw_socket = true;
             }
         }

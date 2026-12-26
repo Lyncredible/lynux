@@ -284,8 +284,7 @@ impl<'a> Socket<'a> {
     ///
     /// This function returns `Err(Error::Exhausted)` if the receive buffer is empty.
     ///
-    /// **Note:** The IP header is parsed and re-serialized, and may not match
-    /// the header actually received bit for bit.
+    /// Lynux: the IP header is the one received.
     pub fn recv(&mut self) -> Result<&[u8], RecvError> {
         let (_, packet_buf) = self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
 
@@ -296,6 +295,12 @@ impl<'a> Socket<'a> {
             packet_buf.len()
         );
         Ok(packet_buf)
+    }
+
+    /// Lynux: `recv`, and whether it came by the loopback interface.
+    pub fn recv_by(&mut self) -> Result<(&[u8], bool), RecvError> {
+        let (meta, packet_buf) = self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
+        Ok((packet_buf, meta.id != 0))
     }
 
     /// Dequeue a packet, and copy the payload into the given slice.
@@ -402,10 +407,11 @@ impl<'a> Socket<'a> {
         true
     }
 
-    pub(crate) fn process(&mut self, cx: &mut Context, ip_repr: &IpRepr, payload: &[u8]) {
+    /// Lynux: with the header as it came, and whether by the loopback interface.
+    pub(crate) fn process(&mut self, ip_repr: &IpRepr, header: &[u8], payload: &[u8], by_lo: bool) {
         debug_assert!(self.accepts(ip_repr));
 
-        let header_len = ip_repr.header_len();
+        let header_len = header.len();
         let total_len = header_len + payload.len();
 
         net_trace!(
@@ -415,9 +421,11 @@ impl<'a> Socket<'a> {
             total_len
         );
 
-        match self.rx_buffer.enqueue(total_len, PacketMeta::default()) {
+        let mut meta = PacketMeta::default();
+        meta.id = by_lo as u32;
+        match self.rx_buffer.enqueue(total_len, meta) {
             Ok(buf) => {
-                ip_repr.emit(&mut buf[..header_len], &cx.checksum_caps());
+                buf[..header_len].copy_from_slice(header);
                 buf[header_len..].copy_from_slice(payload);
             }
             Err(_) => net_trace!(

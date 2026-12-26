@@ -57,6 +57,5 @@ memberships and a queue of received multicast datagrams.
   dgram`).
 - [ ] No MLD.
 - [ ] Raw sockets don't hear UDP to a group, nor what this host sends to an
-  IPv4 one, and use IP_TTL for it. Raw and ping sockets tell no
-  IPV6_PKTINFO, raw ones no IPV6_HOPLIMIT.
+  IPv4 one, and use IP_TTL for it.
 - [ ] UDP to an IPv6 group behind extension headers goes to one socket.

@@ -136,7 +136,13 @@ type x command):
   Test `rawerr` matches Linux.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
+- [x] Control messages on raw and ping sockets, received (packet info, TTL,
+  TOS, flow information, original destination) and sent. Test `rawcmsg`
+  matches Linux. Raw sockets read the IP header as it came; echo replies have
+  the request's TOS.
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
+- [ ] UDP sockets don't tell IPV6_FLOWINFO, IPV6_2292* or IP_CHECKSUM; no
+  socket tells IP options, extension headers or fragment sizes.
 - [x] TCP_INFO, from counts smoltcp keeps (`net/tcpinfo.rs`). Test: `tcpinfo`
   (matches Linux).
 - [x] TCP connect called again, disconnects (connect to AF_UNSPEC), shutdown

@@ -6,6 +6,7 @@
 //! control message. Built on raw IP sockets of the stack, so the source
 //! address and the received destination and hop limit are ours to see.
 use super::NetNs;
+use super::cmsg::{Got, SendCtl, Told};
 use super::icmperr::{Errors, MSG_ERRQUEUE, Sends};
 use super::mcast::Mc;
 use super::rules::{Flow, bits};
@@ -35,7 +36,7 @@ const ECHO_REPLY6: u8 = 129;
 /// Linux allows.
 static IDENTS: SpinLock<BTreeMap<(u64, bool, u16), u32>> = SpinLock::new(BTreeMap::new());
 
-type Reply = (Vec<u8>, IpAddress, u8);
+type Reply = (Vec<u8>, Got);
 
 #[derive(Default)]
 struct St {
@@ -47,7 +48,6 @@ struct St {
     port: u16,
     /// The source since a connect.
     local: Option<IpAddress>,
-    recvttl: bool,
     head: Header,
 }
 
@@ -64,6 +64,7 @@ pub struct IcmpSocket {
     /// Echo replies taken from the stack, not yet read: ICMP message,
     /// source, hop limit.
     pending: SpinLock<VecDeque<Reply>>,
+    told: Told,
     filter: super::filter::SockFilter,
     lo: super::LoHolds,
     errors: Arc<Errors>,
@@ -98,6 +99,7 @@ impl IcmpSocket {
             ino: crate::fs::procfs_ino(),
             st: SpinLock::new(St::default()),
             pending: SpinLock::new(VecDeque::new()),
+            told: Told::default(),
             filter: Default::default(),
             lo: Default::default(),
             errors,
@@ -179,10 +181,11 @@ impl IcmpSocket {
         };
         let mut q = self.pending.lock();
         if q.is_empty() {
+            let mut got = Vec::new();
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
-                while let Ok(b) = u.recv() {
-                    let Some((src, dst, hops, icmp)) = parse_ip(b) else {
+                while let Ok((b, _)) = u.recv_by() {
+                    let Some((src, dst, _, icmp)) = parse_ip(b) else {
                         continue;
                     };
                     let id = icmp.get(4..6).map(|x| u16::from_be_bytes([x[0], x[1]]));
@@ -206,11 +209,24 @@ impl IcmpSocket {
                             dev: Some(super::filter::dev_for(src, dst)),
                         };
                         if let Some(k) = self.filter.accept(&p, 1) {
-                            q.push_back((icmp[..k].to_vec(), src, hops));
+                            got.push((icmp[..k].to_vec(), b.to_vec()));
                         }
                     }
                 }
             });
+            for (data, packet) in got {
+                let Some(mut g) = Got::of(&packet, 0) else {
+                    continue;
+                };
+                // IPv6's is the address's interface, IPv4's the one it came
+                // by, and it has no address of ours for IP_PKTINFO.
+                g.ifindex = match self.v6 {
+                    true => self.ns.owner(g.dst).unwrap_or(1),
+                    false => self.ns.iif(self.ns.is_local(g.src)),
+                };
+                g.sum = Some(sum32(&data));
+                q.push_back((data, g));
+            }
         }
         if peek {
             q.front().cloned()
@@ -252,6 +268,20 @@ fn icmp_valid(src: IpAddress, dst: IpAddress, icmp: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The sum of `b`'s 32-bit words (csum_partial).
+fn sum32(b: &[u8]) -> u32 {
+    let mut sum: u64 = 0;
+    for c in b.chunks(4) {
+        let mut w = [0; 4];
+        w[..c.len()].copy_from_slice(c);
+        sum += u32::from_ne_bytes(w) as u64;
+    }
+    while sum >> 32 != 0 {
+        sum = (sum & 0xffff_ffff) + (sum >> 32);
+    }
+    sum as u32
 }
 
 /// The Internet checksum of `parts`, concatenated.
@@ -424,6 +454,19 @@ impl SocketOps for IcmpSocket {
         Err(EOPNOTSUPP)
     }
     fn sendto(&self, buf: &[u8], flags: u32, to: Option<SockAddr>, nb: bool) -> KResult<usize> {
+        self.sendmsg(buf, flags, to, nb, Ancillary::default())
+    }
+    fn sendmsg(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        to: Option<SockAddr>,
+        nb: bool,
+        anc: Ancillary,
+    ) -> KResult<usize> {
+        if !anc.fds.is_empty() {
+            return Err(EINVAL);
+        }
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let mut oif = 0;
         let dest = match to {
@@ -445,6 +488,10 @@ impl SocketOps for IcmpSocket {
         if oif == 0 {
             oif = self.timeouts.opts.dev();
         }
+        let head = self.st.lock().head;
+        let mut ctl = SendCtl::new(head, oif, self.timeouts.opts.sent());
+        ctl.read(&self.ns, self.v6, &anc.extra)?;
+        oif = ctl.oif;
         if let IpAddress::Ipv6(a) = dest {
             if oif == 0 && a.is_multicast() {
                 oif = self.mc.st.lock().oif6;
@@ -453,12 +500,17 @@ impl SocketOps for IcmpSocket {
                 return Err(EINVAL);
             }
         }
-        let flow = self.flow(&self.st.lock(), dest, oif);
+        let mut flow = self.flow(&self.st.lock(), dest, oif);
+        (flow.tos, flow.mark) = (ctl.tos, ctl.sent.mark);
+        if let Some(a) = ctl.src {
+            self.lo.take(&self.ns, a)?;
+            flow.src = bits(a);
+        }
         self.ns.routable(dest, &flow)?;
         let h = self.handle(&mut self.st.lock())?;
-        let (ident, bound, head) = {
+        let (ident, bound) = {
             let st = self.st.lock();
-            (st.ident, st.bound.or(st.local), st.head)
+            (st.ident, ctl.src.or(st.bound).or(st.local))
         };
         // The bound address, else the route's preferred source.
         let src = match (bound, dest) {
@@ -469,8 +521,8 @@ impl SocketOps for IcmpSocket {
         // An IPv6 flow has the type and code for a port.
         let to = IpEndpoint::new(dest, (req as u16) << 8);
         let mtu = self.ns.path_mtu(dest, &flow);
-        self.errors
-            .fits(to, buf.len(), mtu, self.errors.dontfrag())?;
+        let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
+        self.errors.fits(to, buf.len(), mtu, dontfrag)?;
         if let Some(e) = self.errors.take() {
             return Err(e);
         }
@@ -479,12 +531,13 @@ impl SocketOps for IcmpSocket {
         }
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());
-        let mut head = head;
-        if self.v6 && dest.is_multicast() {
+        let (ttl, tos) = (ctl.ttl, ctl.tos);
+        let mut head = Header { ttl, tos };
+        if self.v6 && dest.is_multicast() && !ctl.mc_ttl {
             head.ttl = self.mc.st.lock().hops6;
         }
         let pkt = packet(src, dest, head, &mut icmp);
-        let meta = super::rxmeta::raw_meta(&pkt, &flow, self.timeouts.opts.sent());
+        let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
         let group = self.mc.group6(&self.ns, dest, &flow)?;
         wait(self.timeouts.send.deadline(), || {
             self.ns
@@ -514,12 +567,9 @@ impl SocketOps for IcmpSocket {
             return self.errors.read_plain(&self.ns, buf);
         }
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let (h, recvttl) = {
-            let mut st = self.st.lock();
-            (self.handle(&mut st)?, st.recvttl)
-        };
+        let h = self.handle(&mut self.st.lock())?;
         let peek = flags & MSG_PEEK != 0;
-        let (pkt, from, hops) = wait(self.timeouts.recv.deadline(), || {
+        let (pkt, got) = wait(self.timeouts.recv.deadline(), || {
             if let Some(e) = self.errors.take() {
                 return Some(Err(e));
             }
@@ -533,17 +583,14 @@ impl SocketOps for IcmpSocket {
         buf[..n].copy_from_slice(&pkt[..n]);
         let mf = if pkt.len() > buf.len() { MSG_TRUNC } else { 0 };
         let ret = if flags & MSG_TRUNC != 0 { pkt.len() } else { n };
-        let addr = match from {
+        let addr = match got.src {
             IpAddress::Ipv4(a) => SockAddr::Inet(a, 0),
             IpAddress::Ipv6(a) => self.ns.sender(SockAddr::Inet6(a, 0, 0)),
         };
-        let mut anc = Ancillary::default();
-        if recvttl {
-            // IP_TTL (SOL_IP) or IPV6_HOPLIMIT (SOL_IPV6).
-            let (level, ty) = if self.v6 { (41, 52) } else { (0, 2) };
-            anc.extra
-                .push((level, ty, (hops as i32).to_le_bytes().to_vec()));
-        }
+        let anc = Ancillary {
+            extra: self.told.tell(&got),
+            ..Default::default()
+        };
         Ok((ret, addr, mf, anc))
     }
     fn shutdown(&self, _how: u32) -> KResult<()> {
@@ -572,9 +619,9 @@ impl SocketOps for IcmpSocket {
         if self.v6 && level == 41 && super::mcast::is_opt6(name) {
             return self.mc.set6(&self.ns, false, name, v);
         }
-        let iv = v
-            .get(..4)
-            .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
+        if let Some(r) = self.told.set(level, name, v) {
+            return r;
+        }
         let mut st = self.st.lock();
         let was = st.head.tos;
         if let Some(r) = st.head.set(self.v6, level, name, v) {
@@ -584,7 +631,6 @@ impl SocketOps for IcmpSocket {
             return r;
         }
         match (level, name) {
-            (0, 12) | (41, 51) => st.recvttl = iv != 0, // IP_RECVTTL, IPV6_RECVHOPLIMIT
             (0, _) | (41, _) => self.errors.set_option(level, name, v)?,
             (1, _) => {} // accepted, no effect
             _ => return Err(ENOPROTOOPT),
@@ -594,6 +640,9 @@ impl SocketOps for IcmpSocket {
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
         if self.v6 && level == 41 && super::mcast::is_opt6(name) {
             return self.mc.get6(name);
+        }
+        if let Some(v) = self.told.get(level, name) {
+            return Ok(int_opt(v));
         }
         let st = self.st.lock();
         if let Some(v) = st.head.get(self.v6, level, name) {
@@ -614,7 +663,6 @@ impl SocketOps for IcmpSocket {
             (1, 7) | (1, 8) => int_opt(64 * 1024),
             (1, 38) => int_opt(if self.v6 { 58 } else { 1 }), // SO_PROTOCOL
             (1, 39) => int_opt(if self.v6 { 10 } else { 2 }), // SO_DOMAIN
-            (0, 12) | (41, 51) => int_opt(st.recvttl as i32),
             _ => int_opt(0),
         })
     }
@@ -707,7 +755,8 @@ pub fn ktest() {
             sock.poll() & POLLIN != 0,
             "valid reply not delivered (v6={v6})"
         );
-        let (m, from, _) = sock.next(h, false).unwrap();
+        let (m, got) = sock.next(h, false).unwrap();
+        let from = got.src;
         assert!(from == lo && &m[8..] == b"ktest");
         assert!(sock.next(h, false).is_none());
     }

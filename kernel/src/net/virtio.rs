@@ -434,7 +434,7 @@ impl VirtioNet {
         }
         let len = ETH + ip.buffer_len() + ip.payload_len;
         self.tx.sent = sent;
-        phy::TxToken::consume(TxToken(&mut self.tx), len, |f| {
+        phy::TxToken::consume(TxToken(&mut self.tx, None), len, |f| {
             f[..6].copy_from_slice(&to);
             f[6..12].copy_from_slice(&mac);
             f[12..ETH].copy_from_slice(&[0x86, 0xdd]);
@@ -587,7 +587,8 @@ impl VirtioNet {
 
 /// A received frame and its packet id (rxmeta's note).
 pub struct RxToken(Vec<u8>, u32);
-pub struct TxToken<'a>(&'a mut TxQueue);
+/// Where to send a frame, and the TOS of the echo request it may answer.
+pub struct TxToken<'a>(&'a mut TxQueue, Option<u8>);
 
 impl phy::RxToken for RxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -614,7 +615,11 @@ impl phy::TxToken for TxToken<'_> {
         t.reclaim();
         let mut frame = alloc::vec![0u8; len];
         let r = f(&mut frame);
-        let fields = t.tos.take();
+        let mut fields = t.tos.take();
+        // icmp_reply, icmpv6_echo_reply.
+        if let Some(tos) = self.1.filter(|_| echo(&frame).is_some_and(|e| !e.0)) {
+            fields = Some((tos, tos, None, false));
+        }
         let sent = core::mem::take(&mut t.sent);
         let via_lo = fields.is_some_and(|f| f.3);
         if let Some((tos4, tos6, ttl, _)) = fields {
@@ -652,6 +657,22 @@ impl phy::TxToken for TxToken<'_> {
         }
         r
     }
+}
+
+/// Whether frame `f` is an ICMP echo request, or a reply, and its TOS.
+fn echo(f: &[u8]) -> Option<(bool, u8)> {
+    let ip = f.get(ETH..)?;
+    if is_ip4(f) {
+        let (tos, ihl) = (*ip.get(1)?, (ip[0] & 15) as usize * 4);
+        let ty = *ip.get(ihl)?;
+        let whole = u16::from_be_bytes([*ip.get(6)?, *ip.get(7)?]) & 0x1fff == 0;
+        return (*ip.get(9)? == 1 && whole && matches!(ty, 0 | 8)).then_some((ty == 8, tos));
+    }
+    if f[12..ETH] != [0x86, 0xdd] || *ip.get(6)? != 58 {
+        return None;
+    }
+    let ty = *ip.get(40)?;
+    matches!(ty, 128 | 129).then_some((ty == 128, ip[0] << 4 | ip[1] >> 4))
 }
 
 /// Stands for the NIC's own address in frames for the wire (IFF_NOARP): those
@@ -1077,7 +1098,8 @@ impl phy::Device for VirtioNet {
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
-                return Some((RxToken(f, id), TxToken(&mut self.tx)));
+                let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
+                return Some((RxToken(f, id), TxToken(&mut self.tx, tos)));
             }
         }
     }
@@ -1087,7 +1109,7 @@ impl phy::Device for VirtioNet {
         if self.tx.q.is_some() && self.tx.free.is_empty() {
             return None;
         }
-        Some(TxToken(&mut self.tx))
+        Some(TxToken(&mut self.tx, None))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

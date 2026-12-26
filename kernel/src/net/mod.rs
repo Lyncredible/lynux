@@ -5,6 +5,7 @@
 //! are on the stack.
 pub mod addr;
 pub mod addrconf;
+pub mod cmsg;
 pub mod fib;
 pub mod fib6;
 pub mod fibtrie;

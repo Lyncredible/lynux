@@ -163,7 +163,20 @@ impl InterfaceInner {
         let ip_repr = IpRepr::Ipv4(ipv4_repr);
 
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(sockets, &ip_repr, ip_payload);
+        let handled_by_raw_socket = {
+            let mut whole = [0; 60];
+            let whole = &mut whole[..ipv4_packet.header_len() as usize];
+            whole.copy_from_slice(&ipv4_packet.as_ref()[..whole.len()]);
+            if ipv4_packet.more_frags() || ipv4_packet.frag_offset() != 0 {
+                let total = (whole.len() + ip_payload.len()) as u16;
+                let mut packet = Ipv4Packet::new_unchecked(&mut *whole);
+                packet.set_total_len(total);
+                packet.clear_flags();
+                packet.set_frag_offset(0);
+                packet.fill_checksum();
+            }
+            self.raw_socket_filter(sockets, &ip_repr, whole, ip_payload)
+        };
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 
