@@ -183,10 +183,18 @@ impl Stack {
         }
     }
 
+    /// Whether timers of lo's neighbours are due.
+    pub(super) fn lo_neighs_due(&self) -> bool {
+        self.others.lo.is_due(now())
+    }
+
+    /// Run them. Nobody is asked on lo.
+    pub(super) fn run_lo_neighs(&mut self) {
+        self.others.lo.due(now());
+    }
+
     /// What changed, by link: lo's and the other's.
     fn neigh_told(&mut self) -> [Vec<Told>; 2] {
-        // Nobody is asked on lo.
-        self.others.lo.due(now());
         [
             self.others.lo.take_told(),
             self.iface.neighbors().take_told(),

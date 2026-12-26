@@ -666,10 +666,15 @@ impl Neighbors {
         }
     }
 
+    /// Whether `due` has something to do.
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.soonest.is_some_and(|s| s <= now)
+    }
+
     /// Run the timers that are due: the neighbors to ask for.
     pub fn due(&mut self, now: Instant) -> Vec<Solicit> {
         let mut ask = Vec::new();
-        if self.soonest.is_none_or(|s| s > now) {
+        if !self.is_due(now) {
             return ask;
         }
         self.chores(now);

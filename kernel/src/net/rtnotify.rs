@@ -91,6 +91,7 @@ impl NetNs {
     /// Send what was noted. Not with `links` or `fib` locked. Once back, the
     /// caller's own are out, even if another thread took them.
     pub(super) fn send_notes(&self) {
+        let mut sent = false;
         {
             let _order = self.sending.lock();
             let notes = core::mem::take(&mut *self.notes.lock());
@@ -105,9 +106,12 @@ impl NetNs {
                     continue;
                 }
                 netlink::publish(self.id, group, &m, echo);
+                sent = true;
             }
         }
-        super::wake();
+        if sent {
+            super::wake();
+        }
     }
 
     /// Link `l` changed: `change` are the IFF_* flags that did.

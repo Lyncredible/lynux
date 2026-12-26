@@ -1273,8 +1273,18 @@ pub(crate) fn wake() {
     crate::fasync::recheck();
 }
 
-/// Timer-tick poll (interrupt context).
+/// How long the timer interrupt may work for the neighbours on the
+/// namespaces' lo, in ns: what is left, and what each tick (1 ms) adds. Any
+/// user can have many namespaces full of them. What a pass takes too long is
+/// made up for before the next.
+static LO_LEFT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+const LO_SHARE: i64 = 50_000;
+/// The namespace that comes first in this.
+static LO_FIRST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Timer-tick poll (interrupt context), on one CPU.
 pub fn tick() {
+    use crate::arch::time::monotonic_raw_ns;
     if !is_up() {
         return;
     }
@@ -1284,16 +1294,32 @@ pub fn tick() {
     // `all` keeps these from being freed here, too: it drops only what
     // nobody else holds.
     let (mut due, mut told) = (Vec::new(), Vec::new());
-    for n in all.iter() {
+    let mut left = (LO_LEFT.load(Ordering::Relaxed) + LO_SHARE).min(LO_SHARE);
+    let first = LO_FIRST.load(Ordering::Relaxed) % all.len().max(1);
+    let mut put_off = None;
+    for i in (first..all.len()).chain(0..first) {
+        let n = &all[i];
         let mut claims = false;
         let links = n.links.try_lock().map(|l| neigh::indexes(&l));
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
+            let lo = s.lo_neighs_due();
+            if lo && left <= 0 {
+                put_off = put_off.or(Some(i));
+            }
+            let lo = lo && left > 0;
+            let start = if lo { monotonic_raw_ns() } else { 0 };
+            if lo {
+                s.run_lo_neighs();
+            }
             // Else the next time.
             if let Some(links) = links
                 && n.note_neighs(&mut s, links)
             {
                 told.push(n.clone());
+            }
+            if lo {
+                left -= (monotonic_raw_ns() - start) as i64;
             }
             claims = !s.dev.tx.claims.is_empty() || !s.dev.tx.adverts.is_empty();
         }
@@ -1302,9 +1328,15 @@ pub fn tick() {
         }
     }
     drop(all);
-    for n in told {
-        n.send_notes();
+    if let Some(i) = put_off {
+        LO_FIRST.store(i, Ordering::Relaxed);
     }
+    if !told.is_empty() {
+        let start = monotonic_raw_ns();
+        told.iter().for_each(|n| n.send_notes());
+        left -= (monotonic_raw_ns() - start) as i64;
+    }
+    LO_LEFT.store(left, Ordering::Relaxed);
     for n in due {
         n.expire_addrs();
     }
