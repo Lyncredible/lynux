@@ -36,12 +36,15 @@ fn address(k: usize, slot: usize) -> u64 {
 /// `n` pages, aligned to `n` rounded up to a power of two.
 pub fn alloc(n: usize) -> Option<usize> {
     let k = order(n);
-    // One that can't be had doesn't take what there is meanwhile.
-    if k >= SIZES || !frame::spare(n + n / 512 + 3) {
+    if k >= SIZES {
         return None;
     }
     let slots = ((PART / stride(k)) as usize).min(WORDS * 64);
     let mut used = USED.lock();
+    // One that can't be had doesn't take what there is meanwhile.
+    if !frame::spare(n + n / 512 + 3, 2) {
+        return None;
+    }
     let slot = (0..slots).find(|s| used[k][s / 64] & 1 << (s % 64) == 0)?;
     used[k][slot / 64] |= 1 << (slot % 64);
     let (root, at) = (paging::kernel_root(), address(k, slot));
@@ -118,7 +121,8 @@ pub fn ktest() {
     };
     let kept = give(0, last);
     assert!(frame::alloc_contig(2, PAGE as usize).is_none());
-    assert!(alloc(frame::stats().0).is_none());
+    let all = frame::stats().0;
+    assert!(alloc(all).is_none() && frame::stats().0 == all);
     let mut before = 0;
     for round in 0..40usize {
         let sizes = [5000, 8192, 300_000, 5_000_000];
