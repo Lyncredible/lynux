@@ -61,6 +61,8 @@ setsockopt accepted and forgot them.
   tcp_fin_timeout, tcp_rto_min_us, tcp_rto_max_ms), tcp_syn_linear_timeouts
   and tcp_retries2 take effect; TCP_RTO_MAX_MS, TCP_RTO_MIN_US (test
   `tcpsysctl`, output as Linux 7.0's).
+- [ ] They are read as a socket is made or an option set, not at each timer:
+  a change doesn't reach connections already there.
 - [ ] TCP_DELACK_MAX_US is kept but not used; tcp_synack_retries,
   tcp_orphan_retries and tcp_retries1 change nothing.
 - [ ] Data to a connection closed by its program is taken silently: Linux

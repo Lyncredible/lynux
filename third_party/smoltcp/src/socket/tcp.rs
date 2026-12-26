@@ -146,6 +146,9 @@ const RTTE_INITIAL_RTO: u32 = 1000;
 /// K, according to RFC 6298
 const RTTE_K: u32 = 4;
 
+/// Lynux: TCP_RTO_MIN in ms, where Linux uses it whatever the settings.
+const RTO_MIN: u32 = 200;
+
 /// Lynux: when segments go again and a connection is given up, as Linux's
 /// settings of the same names say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +167,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            rto_min: 200,
+            rto_min: RTO_MIN,
             rto_max: 120_000,
             syn_linear: 4,
             syn_retries: 6,
@@ -192,7 +195,7 @@ impl Limits {
     pub fn end(&self, syn: bool) -> Duration {
         match syn {
             true => self.lasts(self.syn_retries, RTTE_INITIAL_RTO),
-            false => self.lasts(self.retries, self.rto_min),
+            false => self.lasts(self.retries, RTO_MIN),
         }
     }
 }
@@ -237,7 +240,7 @@ impl RttEstimator {
         if !self.have_measurement {
             return self.retransmission_timeout();
         }
-        Duration::from_millis(self.fresh_rto(limits) as _)
+        Duration::from_millis(self.fresh_rto(limits).max(RTO_MIN) as _)
     }
 
     #[cfg(feature = "socket-tcp-cubic")]
@@ -1117,6 +1120,13 @@ impl<'a> Socket<'a> {
     /// (tcp_set_keepalive), from when the peer was last heard if `idle`
     /// changed (tcp_sock_set_keepidle); the rest shows at the next one.
     pub fn set_keep(&mut self, now: Instant, keep: Option<Keep>) {
+        // A timer ends a tick later at least: else `poll` would never be done.
+        let tick = Duration::from_millis(1);
+        let keep = keep.map(|k| Keep {
+            idle: k.idle.max(tick),
+            interval: k.interval.max(tick),
+            ..k
+        });
         let was = core::mem::replace(&mut self.keep, keep);
         self.keep_at = match (was, keep) {
             (_, Some(_)) if !self.stats.opened => None,
@@ -2916,6 +2926,13 @@ impl<'a> Socket<'a> {
     /// Lynux: whether what wasn't answered isn't sent again.
     fn out_of_retries(&self, now: Instant) -> bool {
         let syn = self.state == State::SynSent;
+        // A closed window ends only the silent ones (tcp_rtx_probe0_timed_out).
+        // SYN-ACKs have a limit of their own.
+        let longest = Duration::from_millis(2 * self.limits.rto_max as u64);
+        let heard = self.remote_last_ts.is_some_and(|t| now < t + longest);
+        if self.state == State::SynReceived || !syn && self.remote_win_len == 0 && heard {
+            return false;
+        }
         let most = self.limits.syn_retries as u16 + self.limits.syn_linear as u16;
         syn && self.stats.retransmits as u16 >= most
             || (self.unheard_since).is_some_and(|t| now >= t + self.limits.end(syn))

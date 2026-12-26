@@ -1088,7 +1088,11 @@ impl Stack {
             ) || (t.state() == State::Established || t.state() == State::CloseWait)
                 && t.send_queue() > 0;
             let user = self.user_to.get(&h).copied().filter(|_| waits);
-            let longest = Duration::from_millis(t.limits.rto_max as u64);
+            // The first wait, and what is left of the last.
+            let longest = match t.info().remote_window {
+                0 if t.state() != State::SynSent => Duration::ZERO,
+                _ => Duration::from_millis(2 * t.limits.rto_max as u64),
+            };
             let want = match t.state() {
                 _ if user.is_some() => user.map(Duration::from_millis),
                 // The stack counts the retries; this is for what it doesn't,

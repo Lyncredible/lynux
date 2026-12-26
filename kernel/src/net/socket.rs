@@ -600,6 +600,7 @@ impl Tune {
             .filter(|&v| v > 0)
             .map(|v| v as u64);
         let tcp = |n| get(IPPROTO_TCP, n).unwrap_or_else(|| opt_default(ns, IPPROTO_TCP, n)) as u64;
+        let secs = |n| Duration::from_secs((tcp(n) as i64).max(0) as u64);
         use smoltcp::time::Duration;
         Tune {
             nodelay: st.nodelay,
@@ -624,9 +625,10 @@ impl Tune {
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
                 .filter(|&v| v != 0)
                 .map(|_| tcp::Keep {
-                    idle: Duration::from_secs(tcp(TCP_KEEPIDLE)),
-                    interval: Duration::from_secs(tcp(TCP_KEEPINTVL)),
-                    count: tcp(TCP_KEEPCNT) as u8,
+                    // The settings can be negative: at once.
+                    idle: secs(TCP_KEEPIDLE),
+                    interval: secs(TCP_KEEPINTVL),
+                    count: tcp(TCP_KEEPCNT).min(255) as u8,
                     user_timeout: user_timeout.map(Duration::from_millis),
                 }),
             flow: Default::default(),

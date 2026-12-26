@@ -52,8 +52,8 @@ static void show(int s) {
     puts("");
 }
 static int nominal(double ms) {
-    static const int all[] = {200, 400, 800, 1000, 1600, 2000, 3000, 4000};
-    for (int i = 0; i < 8; i++)
+    static const int all[] = {50, 100, 200, 400, 800, 1000, 1600, 2000, 3000, 4000};
+    for (int i = 0; i < 10; i++)
         if (ms > all[i] * 0.95 && ms < all[i] * 1.12)
             return all[i];
     return ms < 50 ? 0 : (int)ms;
@@ -63,12 +63,15 @@ static void watch(int p, int port, int c, double lim) {
     double t = now(), last = 0;
     int ended = 0;
     printf("  sent at");
-    while (now() - t < lim && !ended) {
+    while (now() - t < lim && ended < 2) {
         struct pollfd q[] = {{p, POLLIN, 0}, {c, 0, 0}};
         poll(q, 2, 10);
-        ended = q[1].revents & (POLLERR | POLLHUP);
-        if (!(q[0].revents & POLLIN))
+        if (!(q[0].revents & POLLIN)) {
+            // Once more, for what went as it ended.
+            if (q[1].revents & (POLLERR | POLLHUP))
+                ended++, usleep(10000);
             continue;
+        }
         unsigned char b[2000];
         struct sockaddr_ll a;
         socklen_t n = sizeof a;
@@ -100,7 +103,7 @@ static void opt(int s, int n, int v) {
     printf(" is %d;", v);
 }
 // Data to a peer that hears nothing, unless the name says otherwise.
-enum { READ, KEEP, KEEPLATE, SYN, SYNLIN, SYNSET, RETR, RETR8, MIN, MAX, OMAX, OMIN, BOUNDS, CASES };
+enum { READ, KEEP, KEEPLATE, SYN, SYNLIN, SYNSET, RETR, RETR8, MIN, MAX, OMAX, OMIN, KEEP0, KEEPNEG, KEEPUSER, RETRMIN, HALF, BOUNDS, CASES };
 static void run(int k) {
     unshare(CLONE_NEWNET);
     struct ifreq i = {.ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING};
@@ -124,6 +127,14 @@ static void run(int k) {
     }
     if (k == KEEP)
         set("keepalive_time", "1"), set("keepalive_intvl", "1"), set("keepalive_probes", "2");
+    if (k == KEEP0 || k == KEEPUSER)
+        set("keepalive_time", "1"), set("keepalive_intvl", "0");
+    if (k == KEEPNEG)
+        set("keepalive_time", "1"), set("keepalive_intvl", "-1");
+    if (k == RETRMIN)
+        set("retries2", "3");
+    if (k == HALF)
+        set("retries2", "1");
     if (k == SYN)
         set("syn_retries", "1");
     if (k == SYNLIN)
@@ -149,14 +160,37 @@ static void run(int k) {
         watch(p, ntohs(a.sin_port), c, 9000);
         return;
     }
+    if (k == HALF) { // the SYN-ACKs are lost for 4 s
+        char b = 0;
+        deaf(c, 1), connect(c, (void *)&a, sizeof a);
+        sleep(4), deaf(c, 0);
+        struct pollfd q[] = {{c, POLLOUT, 0}, {l, POLLIN, 0}};
+        poll(q, 1, 10000), poll(q + 1, 1, 10000);
+        s = accept(l, 0, 0), send(c, "x", 1, MSG_NOSIGNAL), recv(s, &b, 1, 0);
+        printf("  opened all the same: %d %d\n", q[0].revents, b == 'x');
+        return;
+    }
     connect(c, (void *)&a, sizeof a), s = accept(l, 0, 0);
     if (k == OMAX)
         printf(" "), opt(c, 44, 1000), puts("");
-    if (k == OMIN)
+    if (k == OMIN || k == RETRMIN)
         printf(" "), opt(c, 45, 50000), puts("");
     usleep(50000);
     for (char b[2000]; recv(p, b, sizeof b, MSG_DONTWAIT) >= 0;)
         ;
+    int to = 60000;
+    if (k == KEEPUSER)
+        setsockopt(c, IPPROTO_TCP, TCP_USER_TIMEOUT, &to, sizeof to);
+    if (k == KEEP0 || k == KEEPNEG || k == KEEPUSER) { // to one that answers
+        setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+        if (k == KEEPNEG) { // how many probes go is Linux's secret
+            struct pollfd q = {c, POLLIN, 0};
+            printf("  ended: %d\n", poll(&q, 1, 3500));
+            return;
+        }
+        watch(p, ntohs(a.sin_port), c, 3500);
+        return;
+    }
     if (k == KEEP || k == KEEPLATE)
         setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
     if (k == KEEPLATE)
@@ -164,7 +198,7 @@ static void run(int k) {
     deaf(s, 1);
     if (k != KEEP && k != KEEPLATE)
         send(c, "x", 1, 0);
-    watch(p, ntohs(a.sin_port), c, 4900);
+    watch(p, ntohs(a.sin_port), c, k == RETRMIN ? 9000 : 4900);
 }
 int main(void) {
     int p[CASES][2];
