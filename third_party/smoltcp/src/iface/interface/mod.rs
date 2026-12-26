@@ -144,6 +144,8 @@ pub struct InterfaceInner {
     /// Lynux: whether the packet being processed came by the loopback
     /// interface, if to a group.
     group_by_lo: bool,
+    /// Lynux: `PacketMeta::ours` of the packet being processed.
+    ours: bool,
     /// Lynux: see `Interface::set_no_echo`.
     no_echo: [bool; 4],
     /// Lynux: see `Interface::set_noarp`.
@@ -238,7 +240,7 @@ impl InterfaceInner {
     /// interface that has the address, to a group by the one it left by.
     pub(crate) fn came_by_lo(&self, ip: &IpRepr) -> bool {
         let (src, dst) = (ip.src_addr(), ip.dst_addr());
-        if dst.is_multicast() {
+        if dst.is_multicast() || self.ours {
             return self.group_by_lo;
         }
         let loopback = |a| match a {
@@ -385,6 +387,7 @@ impl Interface {
                 listeners: alloc::vec::Vec::new(),
                 off_lo: alloc::vec::Vec::new(),
                 group_by_lo: false,
+                ours: false,
                 no_echo: [false, true, false, false],
                 noarp: None,
                 hardware_addr: config.hardware_addr,
@@ -803,6 +806,7 @@ impl Interface {
         }
         self.inner.reply_flow = FlowMeta::default();
         self.inner.group_by_lo = rx_meta.by_lo;
+        self.inner.ours = rx_meta.ours;
         rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;

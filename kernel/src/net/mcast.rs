@@ -877,19 +877,21 @@ pub fn send_raw(
 }
 
 /// Send this host's sockets a copy of the UDP datagram `d` it sends to a group
-/// or broadcast address, as a packet.
-pub fn loop_udp(s: &mut super::Stack, d: &Sent) {
+/// or broadcast address, as a packet; IPv4's says not to fragment it if
+/// `whole`.
+pub fn loop_udp(s: &mut super::Stack, d: &Sent, whole: bool) {
     use smoltcp::wire::{Ipv4Packet, UdpPacket};
     let len = 8 + d.data.len();
     let mut p = Vec::with_capacity(40 + len);
     let (ttl, tos) = d.hops;
     match (d.from.addr, d.to) {
         (IpAddress::Ipv4(from), IpAddress::Ipv4(to)) => {
-            // Don't fragment, no identification.
+            let id = super::virtio::next_id() as u16;
             let total = (20 + len) as u16;
             p.extend_from_slice(&[0x45, tos]);
             p.extend_from_slice(&total.to_be_bytes());
-            p.extend_from_slice(&[0, 0, 0x40, 0, ttl, 17, 0, 0]);
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&[if whole { 0x40 } else { 0 }, 0, ttl, 17, 0, 0]);
             p.extend_from_slice(&from.octets());
             p.extend_from_slice(&to.octets());
             Ipv4Packet::new_unchecked(&mut p[..]).fill_checksum();
@@ -910,6 +912,84 @@ pub fn loop_udp(s: &mut super::Stack, d: &Sent) {
     p.extend_from_slice(d.data);
     UdpPacket::new_unchecked(&mut p[at..]).fill_checksum(&d.from.addr, &d.to);
     s.dev.loop_group(&p, d.ifindex, d.sent);
+}
+
+/// Send packet `pkt` with a header of its caller's (IP_HDRINCL) to `dest`,
+/// wherever that header says it goes. `src`, `proto`: for the way there.
+pub fn send_whole(
+    s: &mut super::Stack,
+    h: smoltcp::iface::SocketHandle,
+    pkt: &[u8],
+    (src, dest, proto): (IpAddress, IpAddress, u8),
+    mut meta: smoltcp::phy::PacketMeta,
+    way: Whole,
+) -> Result<(), smoltcp::socket::raw::SendError> {
+    let v6 = matches!(dest, IpAddress::Ipv6(_));
+    let sent = super::rxmeta::Sent {
+        mark: meta.mark,
+        prio: meta.priority,
+    };
+    let (by, to) = match way {
+        Whole::Here => {
+            s.dev.loop_as(pkt, v6, 1, sent, true);
+            return Ok(());
+        }
+        Whole::Out(to) => (None, to),
+        Whole::Group(by, to) => (Some(by), to),
+    };
+    let own = |o: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[o..o + 16]).unwrap());
+    let (here, wire) = match by {
+        None => (false, true),
+        // IPv6 goes by the header here; ::1 isn't heard from elsewhere.
+        Some(by) if v6 => match own(24) {
+            g if !g.is_multicast() => (false, true),
+            g => {
+                let (here, wire) = ways(s, g.into(), by, pkt[7]);
+                (here && !own(8).is_loopback(), wire)
+            }
+        },
+        Some(by) => ways(s, dest, by, pkt[8]),
+    };
+    if let (true, Some(to)) = (wire, to) {
+        let mut p = Vec::with_capacity(40 + pkt.len());
+        let len = pkt.len() as u16;
+        match (src, to) {
+            (IpAddress::Ipv4(from), IpAddress::Ipv4(to)) => {
+                p.extend_from_slice(&[0x45, 0]);
+                p.extend_from_slice(&(20 + len).to_be_bytes());
+                p.extend_from_slice(&[0, 0, 0x40, 0, 64, proto, 0, 0]);
+                p.extend_from_slice(&from.octets());
+                p.extend_from_slice(&to.octets());
+            }
+            (IpAddress::Ipv6(from), IpAddress::Ipv6(to)) => {
+                p.extend_from_slice(&[0x60, 0, 0, 0]);
+                p.extend_from_slice(&len.to_be_bytes());
+                p.extend_from_slice(&[proto, 64]);
+                p.extend_from_slice(&from.octets());
+                p.extend_from_slice(&to.octets());
+            }
+            _ => return Ok(()),
+        }
+        p.extend_from_slice(pkt);
+        meta.whole = true;
+        let u = s.sockets.get_mut::<smoltcp::socket::raw::Socket>(h);
+        u.send_slice_as(&p, meta)?;
+    }
+    if here {
+        s.dev.loop_as(pkt, v6, by.map_or(1, |b| b.0), sent, true);
+    }
+    Ok(())
+}
+
+/// Where `send_whole` sends a packet.
+#[derive(Clone, Copy)]
+pub enum Whole {
+    /// To this host.
+    Here,
+    /// Out, by the way to this address.
+    Out(Option<IpAddress>),
+    /// To a group or broadcast address: as from `Mc::group`, and as `Out`.
+    Group((u32, bool), Option<IpAddress>),
 }
 
 /// Who is still to get a received frame.
@@ -966,7 +1046,7 @@ fn intercept6(
     For::Raws
 }
 
-/// A received Ethernet frame received: what is for a group this host isn't
+/// An Ethernet frame received: what is for a group this host isn't
 /// in is for nobody, and an unfragmented UDP datagram to one or to a broadcast
 /// address is delivered here, but a broadcast one that no socket took.
 /// `ifindex`: the interface it arrived on.

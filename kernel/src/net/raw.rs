@@ -10,6 +10,7 @@ use super::filter::{Packet, SockFilter};
 use super::icmp::{checksum, parse_ip};
 use super::icmperr::{Errors, MSG_ERRQUEUE, Sends};
 use super::mcast::Mc;
+use super::mcast::Whole;
 use super::rules::{Flow, bits};
 use super::socket::{
     Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
@@ -680,7 +681,7 @@ impl SocketOps for RawSocket {
         if self.ns.is_broadcast(dest) && !on(BROADCAST) {
             return Err(EACCES);
         }
-        let (pkt, h) = {
+        let (pkt, h, whole) = {
             let mut st = self.st.lock();
             // sock_alloc_send_skb; else the packet's room is had otherwise.
             if let Some(e) = self.errors.take_if(st.hdrincl) {
@@ -688,7 +689,12 @@ impl SocketOps for RawSocket {
             }
             let pkt = self.build(&st, buf, (dest, proto), &ctl, &flow)?;
             let p = if self.v6 { pkt[6] } else { pkt[9] };
-            (pkt, self.tx(&mut st, p))
+            let src = match st.hdrincl {
+                true => self.source(&st, dest, &ctl, &flow).ok(),
+                false => None,
+            };
+            let whole = st.hdrincl.then(|| (src.unwrap_or(self.any()), dest, p));
+            (pkt, self.tx(&mut st, p), whole)
         };
         if self.ns.astray(dest, oif) {
             return Ok(buf.len());
@@ -699,9 +705,38 @@ impl SocketOps for RawSocket {
         let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
         let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
         let group = self.mc.group(&self.ns, dest, &flow)?;
+        // The caller's header: where it goes is up to `dest`.
+        let way = match group {
+            _ if whole.is_none() => Whole::Here,
+            Some(by) if by.0 == 1 => Whole::Here,
+            None if self.ns.is_local(dest) => Whole::Here,
+            None => Whole::Out(Some(dest)),
+            // To an IPv4 group: the neighbour is the header's.
+            Some(by) if !self.v6 && dest.is_multicast() => {
+                let a = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                let ip = IpAddress::Ipv4(a);
+                Whole::Group(
+                    by,
+                    if a.is_multicast() {
+                        Some(ip)
+                    } else if a.is_unspecified() || self.ns.is_broadcast(ip) {
+                        Some(IpAddress::Ipv4(Ipv4Addr::BROADCAST))
+                    } else {
+                        (self.ns.on_link(a) && !self.ns.is_local(ip)).then_some(ip)
+                    },
+                )
+            }
+            Some(by) => Whole::Group(by, Some(dest)),
+        };
+        if whole.is_some() && !matches!(way, Whole::Here) && pkt.len() > 65535 - 40 {
+            return Err(EMSGSIZE);
+        }
         wait(self.timeouts.send.deadline(), || {
-            self.ns
-                .with(|s| match super::mcast::send_raw(s, h, &pkt, meta, group) {
+            self.ns.with(|s| {
+                match match whole {
+                    Some(to) => super::mcast::send_whole(s, h, &pkt, to, meta, way),
+                    None => super::mcast::send_raw(s, h, &pkt, meta, group),
+                } {
                     Ok(()) => {
                         if echo {
                             super::bump(&self.ns.stats.icmp_out_echo);
@@ -710,7 +745,8 @@ impl SocketOps for RawSocket {
                     }
                     Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
                     Err(raw::SendError::BufferFull) => None,
-                })
+                }
+            })
         })
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {

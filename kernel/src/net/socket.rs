@@ -1533,6 +1533,7 @@ impl InetSocket {
         ctl: &SendCtl,
     ) -> KResult<usize> {
         let tos = ctl.tos;
+        let whole = (self.errors).says_whole(28 + buf.len(), self.ns.dev_mtu(dev, true));
         wait(self.timeouts.send.deadline(), || {
             let mut st = self.st.lock();
             self.ns.with(|s| {
@@ -1572,7 +1573,7 @@ impl InetSocket {
                         hops: (ttl, tos),
                         sent: ctl.sent,
                     };
-                    super::mcast::loop_udp(s, &d);
+                    super::mcast::loop_udp(s, &d, whole);
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
@@ -1766,7 +1767,7 @@ impl InetSocket {
                             hops: (ctl.ttl, tos),
                             sent: ctl.sent,
                         };
-                        super::mcast::loop_udp(s, &d);
+                        super::mcast::loop_udp(s, &d, true);
                     }
                     Some(Ok(buf.len()))
                 };

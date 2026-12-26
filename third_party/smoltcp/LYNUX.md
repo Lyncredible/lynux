@@ -37,8 +37,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/interface/{mod,ipv4,ipv6}.rs`: `set_no_echo`, which echo requests
   aren't answered.
 - `src/phy/mod.rs`: `PacketMeta::mark` and `priority`, passed to the driver;
-  `by_lo`, told by it for groups, and `raw_only`, for what only raw sockets
-  are still to hear.
+  `by_lo`, told by it for groups, `raw_only`, for what only raw sockets are
+  still to hear, `ours`, for what this host sent itself whatever its header
+  says, and `whole`, for a packet inside one that shows the way.
 - `src/iface/interface/mod.rs`: a packet without a destination is dropped, not
   a panic.
 - `src/storage/packet_buffer.rs`, `src/socket/{udp,tcp}.rs`: `peek_nth`,

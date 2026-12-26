@@ -161,7 +161,9 @@ pub struct TxQueue {
     pub looped: VecDeque<Vec<u8>>,
     /// Frames to groups and broadcast addresses for this host, as if heard on
     /// the interface.
-    groups: VecDeque<(Vec<u8>, u32, Sent)>,
+    groups: VecDeque<(Vec<u8>, u32, Sent, bool)>,
+    /// The frame to come is `PacketMeta::whole`.
+    whole: bool,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
     /// IPv6 addresses on the stack.
@@ -456,18 +458,27 @@ impl VirtioNet {
     /// Queue a copy of packet `p` to a group or broadcast address for
     /// ourselves (ip6_dev_loopback_xmit, ip_mc_output).
     pub fn loop_group(&mut self, p: &[u8], ifindex: u32, sent: Sent) {
+        self.loop_as(p, p[0] >> 4 == 6, ifindex, sent, false);
+    }
+
+    /// Queue packet `p`, of family `v6` whatever it says, for ourselves; `own`
+    /// if its header may be any (`PacketMeta::ours`).
+    pub fn loop_as(&mut self, p: &[u8], v6: bool, ifindex: u32, sent: Sent, own: bool) {
         let mut f = Vec::with_capacity(ETH + p.len());
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(&self.mac);
-        f.extend_from_slice(match p[0] >> 4 {
-            4 => &[0x08, 0x00],
-            _ => &[0x86, 0xdd],
-        });
+        f.extend_from_slice(if v6 { &[0x86, 0xdd] } else { &[0x08, 0x00] });
         f.extend_from_slice(p);
         if ifindex == 1 {
+            if own {
+                count_loop(&self.tx.stats, &f);
+                if !v6 {
+                    super::bump(&self.tx.stats.ip_out);
+                }
+            }
             super::packet::tap(self.tx.ns_id, &f, true, true, self.mac);
         }
-        self.tx.groups.push_back((f, ifindex, sent));
+        self.tx.groups.push_back((f, ifindex, sent, own));
     }
 
     /// Test hook: deliver IP packet `p` to the stack as if it had arrived.
@@ -505,6 +516,7 @@ impl VirtioNet {
                 mac,
                 looped: VecDeque::new(),
                 groups: VecDeque::new(),
+                whole: false,
                 local: Vec::new(),
                 local6: Vec::new(),
                 broadcast: Vec::new(),
@@ -573,6 +585,7 @@ impl VirtioNet {
                     mac,
                     looped: VecDeque::new(),
                     groups: VecDeque::new(),
+                    whole: false,
                     local: Vec::new(),
                     local6: Vec::new(),
                     broadcast: Vec::new(),
@@ -592,8 +605,9 @@ impl VirtioNet {
     }
 }
 
-/// A received frame and its packet id (rxmeta's note).
-pub struct RxToken(Vec<u8>, u32, bool, bool);
+/// A received frame, its packet id (rxmeta's note) and what else the stack is
+/// told.
+pub struct RxToken(Vec<u8>, phy::PacketMeta);
 /// Where to send a frame, and the TOS of the echo request it may answer.
 pub struct TxToken<'a>(&'a mut TxQueue, Option<u8>);
 
@@ -602,11 +616,7 @@ impl phy::RxToken for RxToken {
         f(&self.0)
     }
     fn meta(&self) -> phy::PacketMeta {
-        let mut m = phy::PacketMeta::default();
-        m.id = self.1;
-        m.by_lo = self.2;
-        m.raw_only = self.3;
-        m
+        self.1
     }
 }
 
@@ -617,6 +627,7 @@ impl phy::TxToken for TxToken<'_> {
             mark: meta.mark,
             prio: meta.priority,
         };
+        self.0.whole = meta.whole;
     }
 
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
@@ -634,6 +645,11 @@ impl phy::TxToken for TxToken<'_> {
         if let Some((tos4, tos6, ttl, _)) = fields {
             let tos = if is_ip4(&frame) { tos4 } else { tos6 };
             super::rxmeta::set_fields(&mut frame, tos, ttl);
+        }
+        let whole = core::mem::take(&mut t.whole);
+        if whole {
+            let around = if is_ip4(&frame) { 20 } else { 40 };
+            frame.drain(ETH..ETH + around);
         }
         if is_ip4(&frame) {
             super::bump(&t.stats.ip_out);
@@ -659,7 +675,9 @@ impl phy::TxToken for TxToken<'_> {
         if frame.starts_with(&OWN) {
             frame[..6].copy_from_slice(&t.mac);
         }
-        clamp_mss(&mut frame);
+        if !whole {
+            clamp_mss(&mut frame);
+        }
         match smoltcp::iface::waiting_id(&frame) {
             Some(id) => t.hold(id, frame),
             None => t.out(frame),
@@ -699,6 +717,16 @@ const WIRE_MTU: usize = 1500;
 /// Fragment identification (IPv4 and IPv6).
 static FRAG_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+/// The next one; its low half is never 0.
+pub fn next_id() -> u32 {
+    loop {
+        let id = FRAG_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if id as u16 != 0 {
+            return id;
+        }
+    }
+}
+
 /// Split an IP packet in Ethernet frame `f` into fragments of at most `mtu`
 /// bytes (ip_fragment, ip6_fragment): the sending host fragments
 /// regardless of DF. Other frames that don't fit are dropped.
@@ -716,7 +744,7 @@ fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
             // smoltcp sends ident 0: each datagram cut here gets its own,
             // so the receiver doesn't mix two datagrams' fragments.
             let ident = if fo & 0x3fff == 0 {
-                (FRAG_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u16).to_be_bytes()
+                (next_id() as u16).to_be_bytes()
             } else {
                 [f[ETH + 4], f[ETH + 5]]
             };
@@ -743,7 +771,7 @@ fn fragment(f: &[u8], mtu: usize) -> Vec<Vec<u8>> {
         }
         0x86dd if f.len() >= ETH + 40 => {
             let data = &f[ETH + 40..];
-            let id = FRAG_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let id = next_id();
             let step = (mtu - 40 - 8) & !7;
             let mut off = 0;
             while off < data.len() {
@@ -1063,6 +1091,7 @@ impl phy::Device for VirtioNet {
             let mut dev = if self.tx.looped.is_empty() { 2 } else { 1 };
             let mut via_lo = false;
             let mut sent = Sent::default();
+            let mut ours = false;
             let f = if let Some((f, lo, by)) = self.tx.pop_looped() {
                 sent = by;
                 via_lo = lo;
@@ -1071,8 +1100,8 @@ impl phy::Device for VirtioNet {
                 }
                 super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
                 f
-            } else if let Some((f, on, by)) = self.tx.groups.pop_front() {
-                dev = on;
+            } else if let Some((f, on, by, own)) = self.tx.groups.pop_front() {
+                (dev, ours) = (on, own);
                 if on == 1 {
                     super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
                 }
@@ -1111,16 +1140,23 @@ impl phy::Device for VirtioNet {
                 let (all, own) = (&self.tx.broadcast, &self.tx.local6);
                 use super::mcast::{For, intercept};
                 let raws = match intercept(self.tx.ns_id, &f, dev, sent, all, own) {
-                    For::Nobody => continue,
+                    For::Nobody if !ours => continue,
+                    For::Nobody => true,
                     For::Raws => true,
                     For::All => false,
                 };
-                let id = super::rxmeta::record(&f, via_lo, sent);
+                // Nobody would take the note of one that only raw sockets get.
+                let id = match raws {
+                    true => 0,
+                    false => super::rxmeta::record(&f, via_lo, sent),
+                };
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
                 let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
-                return Some((RxToken(f, id, dev == 1, raws), TxToken(&mut self.tx, tos)));
+                let mut m = phy::PacketMeta::default();
+                (m.id, m.by_lo, m.raw_only, m.ours) = (id, dev == 1, raws, ours);
+                return Some((RxToken(f, m), TxToken(&mut self.tx, tos)));
             }
         }
     }
