@@ -98,6 +98,8 @@ pub struct Stack {
     >,
     /// The error queues of connecting TCP sockets.
     pub tcp_errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
+    /// Those of raw and ping sockets.
+    raw_heads: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
     /// ICMP errors from this host itself.
     unreached: Vec<smoltcp::iface::IcmpError>,
     /// TCP_USER_TIMEOUT (ms) of the TCP sockets that set one, set whenever
@@ -114,6 +116,7 @@ pub struct ListenQ {
     pub only: Option<smoltcp::wire::IpVersion>,
     pub tune: socket::Tune,
     pub member: alloc::sync::Arc<reuse::Member>,
+    pub errors: alloc::sync::Weak<icmperr::Errors>,
     pub place: smoltcp::iface::Place,
     /// listen(2) backlog: connections queued before further SYNs are dropped.
     pub max: usize,
@@ -329,6 +332,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         errors: alloc::collections::BTreeMap::new(),
         tcp_errors: alloc::collections::BTreeMap::new(),
         raw_errors: alloc::collections::BTreeMap::new(),
+        raw_heads: alloc::collections::BTreeMap::new(),
         unreached: Vec::new(),
         user_to: alloc::collections::BTreeMap::new(),
     }
@@ -1266,6 +1270,62 @@ impl Stack {
         any
     }
 
+    /// Tell the sockets' epoll files what happened. Whether anything did.
+    fn tell(&mut self) -> bool {
+        use smoltcp::socket::{Events, Socket};
+        let mut any = false;
+        let mut opened = Vec::new();
+        for (h, s) in self.sockets.iter_mut() {
+            let (events, errors) = match s {
+                Socket::Tcp(t) => (&mut t.events, &self.tcp_errors),
+                Socket::Udp(u) => (&mut u.events, &self.errors),
+                Socket::Raw(r) => (&mut r.events, &self.raw_heads),
+                #[allow(unreachable_patterns)]
+                _ => continue,
+            };
+            let e = core::mem::take(events);
+            if e == Events::default() {
+                continue;
+            }
+            any = true;
+            if e.opened {
+                opened.push(h);
+            }
+            let Some(to) = errors.get(&h).and_then(|w| w.upgrade()) else {
+                continue;
+            };
+            if e.state {
+                to.head.tell(0);
+            }
+            if e.data {
+                to.head.tell(DATA_READY);
+            }
+            if e.room {
+                to.head.tell(crate::fs::POLL_SEND);
+            }
+        }
+        for h in opened {
+            let l = self.listen_q.values().find(|q| q.handles.contains(&h));
+            if let Some(e) = l.and_then(|q| q.errors.upgrade()) {
+                e.head.tell(DATA_READY);
+            }
+        }
+        any
+    }
+
+    /// Add a raw or ping socket's handle.
+    pub fn add_raw(
+        &mut self,
+        u: smoltcp::socket::raw::Socket<'static>,
+        errors: &alloc::sync::Arc<icmperr::Errors>,
+    ) -> SocketHandle {
+        let h = self.sockets.add(u);
+        self.raw_heads.retain(|_, w| w.strong_count() > 0);
+        self.raw_heads
+            .insert(h, alloc::sync::Arc::downgrade(errors));
+        h
+    }
+
     /// Leave of connections in TIME-WAIT only what `TimeWait` has, as Linux,
     /// whether or not their programs have closed them.
     fn time_waits(&mut self) {
@@ -1526,6 +1586,7 @@ impl Stack {
         self.note_ends();
         self.note_arrivals();
         changed |= self.note_urgents();
+        changed |= self.tell();
         self.time_waits();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
@@ -1549,6 +1610,9 @@ impl Stack {
 
 /// Owners to get SIGURG.
 static URGENT: SpinLock<Vec<crate::fasync::Fown>> = SpinLock::new(Vec::new());
+
+/// What a socket tells its epoll files when data arrives (sock_def_readable).
+const DATA_READY: u16 = crate::fs::POLL_READ | crate::fs::POLLPRI | crate::fs::POLLRDBAND;
 
 pub(crate) fn wake() {
     let urgent = core::mem::take(&mut *URGENT.lock());

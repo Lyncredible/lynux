@@ -889,6 +889,10 @@ pub struct Socket<'a> {
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
 
+    /// Lynux
+    pub events: super::Events,
+    /// Lynux: there wasn't room for what is to be sent (SOCK_NOSPACE).
+    pub full: bool,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -995,6 +999,8 @@ impl<'a> Socket<'a> {
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
 
+            events: Default::default(),
+            full: false,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -1831,6 +1837,12 @@ impl<'a> Socket<'a> {
         !self.rx_buffer.is_empty()
     }
 
+    /// Lynux: whether polls say that there is room (sk_stream_is_writeable).
+    pub fn has_room(&self) -> bool {
+        let used = self.tx_buffer.len();
+        self.tx_buffer.capacity() - used >= (used / 2).max(1)
+    }
+
     fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
     where
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
@@ -1840,7 +1852,9 @@ impl<'a> Socket<'a> {
         }
 
         let old_length = self.tx_buffer.len();
+        let free = self.tx_buffer.capacity() - old_length;
         let (size, result) = f(&mut self.tx_buffer);
+        self.full |= size == free;
         if size > 0 {
             // The connection might have been idle for a long time, and so remote_last_ts
             // would be far in the past. Unless we clear it here, we'll abort the connection
@@ -2110,6 +2124,7 @@ impl<'a> Socket<'a> {
             && self.urgent.is_none_or(|(was, _)| at > was)
         {
             self.urgent_count = self.urgent_count.wrapping_add(1);
+            self.events.data = true;
             // One before that comes next is lost: it isn't part of the stream.
             if self.at_mark() && !self.urgent_inline && !self.rx_buffer.is_empty() {
                 self.rx_buffer.dequeue_allocated(1);
@@ -2254,6 +2269,8 @@ impl<'a> Socket<'a> {
     fn set_state(&mut self, state: State) {
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
+            self.events.state = true;
+            self.events.opened |= self.state == State::SynReceived && state != State::Listen;
         }
 
         self.state = state;
@@ -2999,6 +3016,10 @@ impl<'a> Socket<'a> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
+            if self.full && self.has_room() {
+                self.full = false;
+                self.events.room = true;
+            }
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -3224,6 +3245,7 @@ impl<'a> Socket<'a> {
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
             self.stats.bytes_received += contig_len as u64;
+            self.events.data = true;
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]

@@ -12,7 +12,7 @@ use crate::fd::File;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::wait::{POLL_WAIT, WaitError, WaitQueue, poll_generation, poll_wake, wait_event};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -119,6 +119,16 @@ const MAX_NESTS: usize = 4;
 /// Held to add entries that lead to more epoll files (epnested_mutex).
 static NESTED: SpinLock<()> = SpinLock::new(());
 
+/// The epoll files below one.
+#[derive(Default)]
+struct Tree {
+    /// How deep each goes, by its node's address.
+    seen: BTreeMap<usize, usize>,
+    files: Vec<Arc<File>>,
+    /// Met again, kept only to be dropped with no lock held.
+    again: Vec<Arc<File>>,
+}
+
 /// How an entry hears of changes.
 #[derive(PartialEq)]
 enum Hook {
@@ -170,7 +180,7 @@ impl Item {
     /// ep_poll_callback. Whether an EXCLUSIVE entry's epoll file took it.
     fn changed(self: &Arc<Self>, key: u32) -> bool {
         let events = self.events.load(Ordering::Relaxed);
-        if events & !FLAGS == 0 || key != 0 && key & events == 0 {
+        if events & !FLAGS == 0 || key != 0 && key & (events | EPOLLERR | EPOLLHUP) == 0 {
             return false;
         }
         let Some(ep) = self.ep.upgrade() else {
@@ -265,7 +275,7 @@ impl Epoll {
             w
         };
         // Files to drop once unlocked.
-        let mut tree = Vec::new();
+        let mut tree = Tree::default();
         let nested = f.node.as_any().downcast_ref::<Epoll>();
         let guard = (op == CTL_ADD && (nested.is_some() || watched())).then(|| NESTED.lock());
         if op == CTL_ADD
@@ -344,10 +354,20 @@ impl Epoll {
             if guard.is_some() {
                 let few = |e: &Epoll| e.head.few_paths(1, &mut [0; MAX_NESTS + 1]);
                 let mut ok =
-                    nested.is_none_or(few) && tree.iter().all(|f| of(&f.0).is_none_or(few));
+                    nested.is_none_or(few) && tree.files.iter().all(|f| of(f).is_none_or(few));
                 if nested.is_none() {
+                    let mut its: Vec<Arc<Item>> = Vec::new();
+                    f.poll_heads(&mut |h| {
+                        for x in h.items() {
+                            let new = !its.iter().any(|y| Arc::ptr_eq(&x, y));
+                            if new && core::ptr::eq(x.file.as_ptr(), Arc::as_ptr(f)) {
+                                its.push(x);
+                            }
+                        }
+                    });
                     let mut count = [0; MAX_NESTS + 1];
-                    f.poll_heads(&mut |h| ok &= h.few_paths(0, &mut count));
+                    ok = (its.iter())
+                        .all(|i| (i.ep.upgrade()).is_none_or(|e| e.head.few_paths(1, &mut count)));
                 }
                 if !ok {
                     self.items.lock().retain(|x| !Arc::ptr_eq(x, &i));
@@ -420,12 +440,7 @@ impl Epoll {
 
     /// How deep the epoll files below go; each is added to `tree` with that.
     /// None if too deep, or if `not` is one.
-    fn depth(
-        &self,
-        not: &Epoll,
-        level: usize,
-        tree: &mut Vec<(Arc<File>, usize)>,
-    ) -> Option<usize> {
+    fn depth(&self, not: &Epoll, level: usize, tree: &mut Tree) -> Option<usize> {
         if core::ptr::eq(self, not) || level > MAX_NESTS {
             return None;
         }
@@ -438,15 +453,19 @@ impl Epoll {
         let mut deepest = 0;
         // Taken off only once in `tree`, so that none is dropped here.
         while let Some(f) = below.last() {
-            let seen = tree.iter().find(|t| Arc::ptr_eq(&t.0.node, &f.node));
-            let d = match (seen.map(|t| t.1), of(f)) {
+            let key = Arc::as_ptr(&f.node) as *const u8 as usize;
+            let d = match (tree.seen.get(&key).copied(), of(f)) {
                 (Some(d), _) => Some(d),
                 (None, Some(e)) => e.depth(not, level + 1, tree),
                 (None, None) => Some(0),
             };
-            tree.push((below.pop()?, d.unwrap_or(0)));
+            let f = below.pop()?;
+            match tree.seen.insert(key, d.unwrap_or(0)) {
+                None => tree.files.push(f),
+                Some(_) => tree.again.push(f),
+            }
             let Some(d) = d else {
-                tree.extend(below.into_iter().map(|f| (f, 0)));
+                tree.again.append(&mut below);
                 return None;
             };
             deepest = deepest.max(d + 1);
@@ -562,7 +581,7 @@ impl Epoll {
         if sleeps {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
-        if r.is_err() {
+        if sleeps && r.as_ref().map_or(true, |v| v.is_empty()) {
             // One that told only us, of an EXCLUSIVE entry.
             let v = self.collect(max);
             if !v.is_empty() {

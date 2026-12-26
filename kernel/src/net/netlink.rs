@@ -1,6 +1,7 @@
 //! Netlink sockets: NETLINK_ROUTE in the socket's network namespace. Link,
 //! address and route dumps and lookups; links up/down and MTU, addresses
 //! added and removed, the default route set (rtnetlink(7)).
+use super::DATA_READY;
 use super::addr::{self, Addr};
 use super::fib::Found;
 use super::nlcheck::{self, Fail, Filter, says};
@@ -10,6 +11,7 @@ use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, Sock
 use super::socket::{int_opt, wait};
 use super::{IFF_LOOPBACK, Link, NetNs, inroute};
 use super::{fib, fib6};
+use crate::epoll::PollHead;
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -186,10 +188,12 @@ pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
             if i.opts & 1 << NETLINK_NO_ENOBUFS == 0 && !i.congested {
                 i.congested = true;
                 i.overrun = true;
+                s.head.tell(crate::fs::POLLERR);
             }
         } else {
             i.queued += d.len();
             i.rx.push_back((d, group));
+            s.head.tell(DATA_READY);
         }
     }
 }
@@ -280,6 +284,7 @@ impl Charged {
             i.queued += d.len();
             i.rx.push_back((d, 0));
         }
+        self.nl().head.tell(DATA_READY);
         self.sent = true;
         super::wake();
     }
@@ -320,6 +325,7 @@ pub struct NetlinkSocket {
     ns: Arc<NetNs>,
     ino: u64,
     inner: SpinLock<Inner>,
+    head: PollHead,
     filter: super::filter::SockFilter,
 }
 
@@ -348,6 +354,7 @@ impl NetlinkSocket {
                 queued: 0,
                 reserved: 0,
             }),
+            head: PollHead::new(),
             filter: Default::default(),
         });
         let mut all = SOCKS.lock();
@@ -424,6 +431,7 @@ impl NetlinkSocket {
             i.queued += n;
             i.rx.extend(dgrams.into_iter().map(|d| (d, 0)));
         }
+        self.head.tell(DATA_READY);
         super::wake();
         Ok(())
     }
@@ -2108,6 +2116,9 @@ impl Node for NetlinkSocket {
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&PollHead)) {
+        f(&self.head);
     }
     fn poll(&self) -> u16 {
         let mut ev = POLL_SEND;

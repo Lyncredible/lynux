@@ -149,7 +149,7 @@ impl RawSocket {
         let proto = proto as u8;
         let timeouts = super::timeout::Timeouts::default();
         let errors = Arc::new(Errors::new(v6, &timeouts.opts));
-        let mc = Mc::new(ns.id, false, v6, timeouts.opts.bound.clone());
+        let mc = Mc::new(ns.id, false, v6, timeouts.opts.bound.clone(), &errors);
         let s = Arc::new(RawSocket {
             _live: super::SockLive::new(),
             timeouts,
@@ -213,11 +213,9 @@ impl RawSocket {
             );
             let txb =
                 raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 128 * 1024]);
-            s.sockets.add({
-                let mut u = raw::Socket::new(Some(self.version()), proto, rxb, txb);
-                u.set_device(self.timeouts.opts.bound.clone());
-                u
-            })
+            let mut u = raw::Socket::new(Some(self.version()), proto, rxb, txb);
+            u.set_device(self.timeouts.opts.bound.clone());
+            s.add_raw(u, &self.errors)
         })
     }
 
@@ -988,6 +986,9 @@ impl Node for RawSocket {
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.errors.head);
     }
     fn poll(&self) -> u16 {
         self.pull();

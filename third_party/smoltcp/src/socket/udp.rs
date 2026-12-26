@@ -148,6 +148,8 @@ pub struct Socket<'a> {
     unbound: bool,
     /// Lynux: see `set_device`.
     pub(crate) device: crate::iface::Device,
+    /// Lynux
+    pub events: super::Events,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -168,6 +170,7 @@ impl<'a> Socket<'a> {
             choose: None,
             unbound: false,
             device: Default::default(),
+            events: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -625,7 +628,10 @@ impl<'a> Socket<'a> {
         };
 
         match self.rx_buffer.enqueue(size, metadata) {
-            Ok(buf) => buf.copy_from_slice(payload),
+            Ok(buf) => {
+                buf.copy_from_slice(payload);
+                self.events.data = true;
+            }
             Err(_) => net_trace!(
                 "udp:{}:{}: buffer full, dropped incoming packet",
                 self.endpoint,
@@ -689,6 +695,7 @@ impl<'a> Socket<'a> {
             Err(Empty) => Ok(()),
             Ok(Err(e)) => Err(e),
             Ok(Ok(())) => {
+                self.events.room = true;
                 #[cfg(feature = "async")]
                 self.tx_waker.wake();
                 Ok(())

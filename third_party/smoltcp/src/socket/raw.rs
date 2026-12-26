@@ -92,6 +92,8 @@ pub struct Socket<'a> {
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// Lynux
+    pub events: super::Events,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -126,6 +128,7 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
+            events: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -427,6 +430,7 @@ impl<'a> Socket<'a> {
             Ok(buf) => {
                 buf[..header_len].copy_from_slice(header);
                 buf[header_len..].copy_from_slice(payload);
+                self.events.data = true;
             }
             Err(_) => net_trace!(
                 "raw:{:?}:{:?}: buffer full, dropped incoming packet",
@@ -515,6 +519,7 @@ impl<'a> Socket<'a> {
             Err(Empty) => Ok(()),
             Ok(Err(e)) => Err(e),
             Ok(Ok(())) => {
+                self.events.room = true;
                 #[cfg(feature = "async")]
                 self.tx_waker.wake();
                 Ok(())
