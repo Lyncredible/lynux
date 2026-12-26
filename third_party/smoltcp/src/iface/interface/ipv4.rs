@@ -1,4 +1,5 @@
 use super::*;
+use crate::iface::neighbor::{Update, nud};
 
 impl Interface {
     /// Process fragments that still need to be sent for IPv4 packets.
@@ -225,12 +226,10 @@ impl InterfaceInner {
         }
 
         #[cfg(feature = "medium-ethernet")]
-        if self.is_unicast_v4(ipv4_repr.dst_addr) {
-            self.neighbor_cache.reset_expiry_if_existing(
-                IpAddress::Ipv4(ipv4_repr.src_addr),
-                source_hardware_addr,
-                self.now,
-            );
+        if ipv4_repr.next_header == IpProtocol::Tcp && self.is_unicast_v4(ipv4_repr.dst_addr) {
+            // Lynux: also a router's.
+            let from = source_hardware_addr.ethernet_or_panic();
+            self.neighbor_cache.confirm(from, self.now);
         }
 
         match ipv4_repr.next_header {
@@ -284,12 +283,8 @@ impl InterfaceInner {
                 source_hardware_addr,
                 source_protocol_addr,
                 target_protocol_addr,
-                ..
+                target_hardware_addr,
             } => {
-                // Only process ARP packets for us.
-                if !self.has_ip_addr(target_protocol_addr) {
-                    return None;
-                }
 
                 // Only process REQUEST and RESPONSE.
                 if let ArpOperation::Unknown(_) = operation {
@@ -305,32 +300,51 @@ impl InterfaceInner {
 
                 // Lynux: this host's own addresses are nobody else's (its own
                 // requests come back to it, too).
-                if (source_protocol_addr.is_loopback() || self.has_ip_addr(source_protocol_addr))
+                let ours = self.has_ip_addr(source_protocol_addr);
+                if (source_protocol_addr.is_loopback() || ours)
                     && HardwareAddress::from(source_hardware_addr) != self.hardware_addr
                 {
                     net_debug!("arp: source IP address is ours");
                     return None;
                 }
 
-                // Lynux: or by a route.
+                // Lynux: as arp_process. A request for one of our addresses
+                // makes its sender known; anything else only updates one that
+                // is, and only an answer to us says that it can be reached.
                 let source = IpAddress::Ipv4(source_protocol_addr);
-                if !self.in_same_network(&source)
-                    && !self.routes.is_near(&source, self.now)
-                    && !self.neighbor_cache.was_asked(&source)
-                {
-                    net_debug!("arp: source IP address not in same network as us");
+                let request = operation == ArpOperation::Request;
+                let for_us = self.has_ip_addr(target_protocol_addr);
+                let mut how = Update {
+                    replace: true,
+                    ..Update::default()
+                };
+                let mut state = nud::STALE;
+                if ours {
+                    // Nobody to learn of.
+                } else if request && for_us {
+                    if !self.in_same_network(&source)
+                        && !self.routes.is_near(&source, self.now)
+                        && self.neighbor_cache.get(&source).is_none()
+                    {
+                        net_debug!("arp: source IP address not in same network as us");
+                        return None;
+                    }
+                    (self.neighbor_cache).create(source, 1, None, false, timestamp);
+                } else {
+                    let announced = source_protocol_addr == target_protocol_addr
+                        && (request || target_hardware_addr == source_hardware_addr);
+                    how.replace = announced || self.neighbor_cache.is_settled(&source, timestamp);
+                    if !request && eth_frame.dst_addr().is_unicast() {
+                        state = nud::REACHABLE;
+                    }
+                }
+                if !ours {
+                    let from = Some(source_hardware_addr);
+                    (self.neighbor_cache).heard(source, from, state, how, timestamp);
+                }
+                if !for_us {
                     return None;
                 }
-
-                // Fill the ARP cache from any ARP packet aimed at us (both request or response).
-                // We fill from requests too because if someone is requesting our address they
-                // are probably going to talk to us, so we avoid having to request their address
-                // when we later reply to them.
-                self.neighbor_cache.fill(
-                    source_protocol_addr.into(),
-                    source_hardware_addr.into(),
-                    timestamp,
-                );
 
                 if operation == ArpOperation::Request {
                     let src_hardware_addr = self.hardware_addr.ethernet_or_panic();

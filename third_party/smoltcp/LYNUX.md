@@ -24,7 +24,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   socket got a copy (`udp.rs`: likewise the port unreachable).
 - `src/socket/{tcp,udp}.rs`: `set_only`, the one IP version a socket takes.
 - `src/iface/interface/mod.rs`: its own addresses need no neighbour lookup;
-  `update_ip_addrs` keeps the neighbour cache if nothing changed;
+  `update_ip_addrs` keeps the neighbours;
   `Interface::has_neighbor`.
 - `src/iface/interface/ipv6.rs`: duplicate address detection probes are
   answered, solicited-node groups compared in full, and an advertisement is
@@ -59,11 +59,14 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/iface/route.rs`, `src/phy/mod.rs`, `src/iface/interface/{mod,tcp}.rs`,
   `src/socket/{raw,tcp}.rs`: `Routes::set_policy` picks routes by the whole
   packet (`PacketFlow`) and what its socket says (`PacketMeta::flow`, for
-  TCP `set_flow`, for raw sockets `send_slice_as`). A neighbour is asked for by the packet's own source.
-- `src/iface/neighbor.rs`, `src/iface/interface/mod.rs`: a packet for a
-  neighbour still asked for goes to the device at once, to a stand-in address
-  (`waiting_id`), and waits there until `Interface::take_settled` tells of it;
-  each is asked for three times, a second apart.
+  TCP `set_flow`, for raw sockets `send_slice_as`). A neighbour is asked for
+  by the packet's own source.
+- `src/iface/neighbor.rs`: rewritten, as Linux's table: states, timers,
+  unicast probes, notifications (`Neighbors`, `Interface::neighbors`). ARP,
+  neighbour discovery and router advertisements feed it as on Linux. A packet
+  for a neighbour still asked for goes to the device at once, to a stand-in
+  address (`waiting_id`), and waits there until `Interface::take_settled`
+  tells of it.
 - `src/socket/tcp.rs`: `give_up`, for ICMP errors about a SYN.
 
 Check against the release:

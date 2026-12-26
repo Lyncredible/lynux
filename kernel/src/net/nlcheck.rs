@@ -14,6 +14,8 @@ pub struct Fail {
     at: Option<u32>,
     /// What was asked of it (NLMSGERR_ATTR_POLICY's attributes).
     policy: Vec<u8>,
+    /// The attribute that isn't there.
+    missing: Option<u32>,
 }
 
 impl From<Errno> for Fail {
@@ -34,6 +36,15 @@ pub fn says(err: Errno, msg: &'static str) -> Fail {
         msg,
         at: None,
         policy: Vec::new(),
+        missing: None,
+    }
+}
+
+/// Attribute `ty` is missing (NL_REQ_ATTR_CHECK).
+pub(super) fn missing(ty: u16) -> Fail {
+    Fail {
+        missing: Some(ty as u32),
+        ..EINVAL.into()
     }
 }
 
@@ -63,6 +74,9 @@ impl Fail {
         }
         if !self.policy.is_empty() {
             attr(&mut v, 4 | 0x8000, &self.policy); // NLMSGERR_ATTR_POLICY
+        }
+        if let Some(ty) = self.missing {
+            attr(&mut v, 5, &ty.to_le_bytes()); // NLMSGERR_ATTR_MISS_TYPE
         }
         v
     }
@@ -162,6 +176,9 @@ fn policy(ty: u16, v6: bool, a: u16) -> Kind {
         (24, _, 30) => Exact(4),          // RTA_NH_ID
         (24, true, 31) => Plain(4),       // RTA_FLOWLABEL
         (24, false, 31) => Never,
+        // NDA_PROBES, IFINDEX, MASTER and FLAGS_EXT
+        (28, _, 4 | 8 | 9 | 15) => Uint(4),
+        (28, _, 12) => Uint(1),      // NDA_PROTOCOL
         (32, _, 3 | 17) => Text(15), // FRA_IIFNAME, OIFNAME
         // FRA_GOTO, PRIORITY, FWMARK, FLOW, SUPPRESS_*, TABLE and FWMASK
         (32, _, 4 | 6 | 10 | 11 | 13..=16) => Uint(4),

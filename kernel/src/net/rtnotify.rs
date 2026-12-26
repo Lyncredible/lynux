@@ -8,6 +8,7 @@ use super::{Link, NetNs, fib, fib6};
 use alloc::vec::Vec;
 
 const RTNLGRP_LINK: u32 = 1;
+const RTNLGRP_NEIGH: u32 = 3;
 const RTNLGRP_IPV4_IFADDR: u32 = 5;
 const RTNLGRP_IPV4_ROUTE: u32 = 7;
 const RTNLGRP_IPV4_RULE: u32 = 8;
@@ -18,6 +19,8 @@ const RTNLGRP_IPV6_ROUTE: u32 = 11;
 const RTM_NEWLINK: u16 = 16;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
+const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 
@@ -104,6 +107,16 @@ impl NetNs {
     pub(super) fn note_link(&self, l: &Link, change: u32) {
         let b = netlink::link_body(self, l, change);
         self.note(RTNLGRP_LINK, RTM_NEWLINK, 0, Cause::default(), &b);
+    }
+
+    /// A neighbour changed or is gone (__neigh_notify).
+    pub(super) fn note_neigh(&self, gone: bool, pid: u32, body: &[u8]) {
+        let ty = if gone { RTM_DELNEIGH } else { RTM_NEWNEIGH };
+        let by = Cause {
+            pid,
+            ..Cause::default()
+        };
+        self.note(RTNLGRP_NEIGH, ty, 0, by, body);
     }
 
     /// A policy rule of family `fam` came or went.

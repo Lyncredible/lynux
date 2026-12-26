@@ -14,17 +14,20 @@
   source is the bound address or the route's, and IP_RECVTTL /
   IPV6_RECVHOPLIMIT report the received hop limit. The stack answers echo
   requests. No raw sockets for users.
-- [x] Local addresses are announced to the stack's neighbor cache (looped
-  ARP replies and neighbor advertisements, refreshed every 30 s). smoltcp's
-  one-request-per-second ARP limit no longer delays the first packet to a
-  second address by 1 s.
+- [x] The neighbour table (`net/neigh.rs`, smoltcp's `iface/neighbor.rs`):
+  Linux's states and timers, RTM_*NEIGH with notifications, SIOCSARP and its
+  like, /proc/net/arp. Tests: `neigh` (matches Linux, LYNUX_REF_NIC=1),
+  `iptools` (`ip neigh`, `arp`).
+- [ ] `/proc/sys/net/*/neigh`, RTM_*NEIGHTBL (`ip ntable`), a bridge's fdb;
+  the entries Linux makes for packets through lo and to groups; proxy entries
+  are only kept.
 - Tests: `ping` (C; also passes on real Linux), `loopback` (iputils ping to
   127.0.0.1, 10.0.2.2 and ::1, and as uid 1000).
 
 /proc/net files as Linux 7.0 (`tests/scripts/proc-net.sh`, compared by
 `make test-abi`):
 - [x] netstat (TcpExt, IpExt, MPTcpExt keys; IpExt octets), snmp6,
-  softnet_stat, psched, ptype, and the arp, udplite(6), icmp(6) and
+  softnet_stat, psched, ptype, arp, and the udplite(6), icmp(6) and
   rt_cache headers.
-- [ ] arp entries, ping sockets in icmp(6), and the other /proc/net files
+- [ ] ping sockets in icmp(6), and the other /proc/net files
   tracked in task 112.

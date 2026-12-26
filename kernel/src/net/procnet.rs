@@ -1305,7 +1305,7 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "softnet_stat" => softnet_stat(),
         // PSCHED_TICKS2NS(1), NSEC_PER_USEC, 1000000, NSEC_PER_SEC
         "psched" => "000003e8 00000040 000f4240 3b9aca00\n".into(),
-        "arp" => "IP address       HW type     Flags       HW address            Mask     Device\n".into(),
+        "arp" => super::neigh::proc_net(ns),
         "ptype" => "Type Device      Function\n0800          ip_rcv\n0806          arp_rcv\n86dd          ipv6_rcv\n".into(),
         "udplite" => UDPLITE_HDR.into(),
         "icmp" => ICMP_HDR.into(),

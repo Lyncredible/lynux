@@ -22,8 +22,8 @@ ALONE = {"highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
 # --changed: a kernel path (prefix) -> the tests (name patterns) it runs. Any
 # other kernel change runs everything.
 AREAS = {
-    "kernel/src/net/": "net,sock,tcp,udp,ip,raw,packet,unix,ping,icmp,cmsg,recv,opt,route,fib,rst,sshd,uring",
-    "third_party/smoltcp/": "net,sock,tcp,udp,ip,recv,rst,sshd",
+    "kernel/src/net/": "neigh,nohost,tostx,rule,iptools,net,sock,tcp,udp,ip,raw,packet,unix,ping,icmp,cmsg,recv,opt,route,fib,rst,sshd,uring",
+    "third_party/smoltcp/": "neigh,nohost,tostx,iptools,net,sock,tcp,udp,ip,recv,rst,sshd",
     "kernel/src/syscall/net.rs": "net,sock,tcp,udp,unix,cmsg,recv,opt,sshd",
     "kernel/src/fs/procfs": "proc,sysctl,stat,tools",
     "kernel/src/fs/ext2.rs": "ext",

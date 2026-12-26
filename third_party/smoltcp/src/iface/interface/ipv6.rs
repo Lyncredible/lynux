@@ -1,4 +1,5 @@
 use super::*;
+use crate::iface::neighbor::{Update, nud};
 
 use crate::iface::Route;
 
@@ -258,12 +259,10 @@ impl InterfaceInner {
         let handled_by_raw_socket = false;
 
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-        if ipv6_repr.dst_addr.x_is_unicast() {
-            self.neighbor_cache.reset_expiry_if_existing(
-                IpAddress::Ipv6(ipv6_repr.src_addr),
-                source_hardware_addr,
-                self.now,
-            );
+        if next_header == IpProtocol::Tcp && ipv6_repr.dst_addr.x_is_unicast() {
+            // Lynux: also a router's.
+            let from = source_hardware_addr.ethernet_or_panic();
+            self.neighbor_cache.confirm(from, self.now);
         }
 
         self.process_nxt_hdr(
@@ -483,17 +482,33 @@ impl InterfaceInner {
             } => {
                 // Lynux: the address told of, not the sender's.
                 let ip_addr = target_addr.into();
-                if let Some(lladdr) = lladdr {
-                    let lladdr = check!(lladdr.parse(self.caps.medium));
-                    if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
-                        return None;
-                    }
-                    if flags.contains(NdiscNeighborFlags::OVERRIDE)
-                        || !self.neighbor_cache.lookup(&ip_addr, self.now).found()
-                    {
-                        self.neighbor_cache.fill(ip_addr, lladdr, self.now)
-                    }
+                if !target_addr.x_is_unicast() {
+                    return None;
                 }
+                // Lynux: an answer to a unicast question may leave it out.
+                let lladdr = match lladdr {
+                    Some(l) => Some(check!(l.parse(self.caps.medium))),
+                    None => None,
+                };
+                if lladdr.is_some_and(|l| !l.is_unicast()) {
+                    return None;
+                }
+                // Lynux: as ndisc_recv_na.
+                if (self.neighbor_cache.get(&ip_addr)).is_none_or(|n| n.state == nud::FAILED) {
+                    return None;
+                }
+                let state = match flags.contains(NdiscNeighborFlags::SOLICITED) {
+                    true => nud::REACHABLE,
+                    false => nud::STALE,
+                };
+                let how = Update {
+                    replace: flags.contains(NdiscNeighborFlags::OVERRIDE),
+                    weak: true,
+                    router: Some(flags.contains(NdiscNeighborFlags::ROUTER)),
+                    ..Update::default()
+                };
+                let lladdr = lladdr.map(|l| l.ethernet_or_panic());
+                (self.neighbor_cache).heard(ip_addr, lladdr, state, how, self.now);
                 None
             }
             NdiscRepr::NeighborSolicit {
@@ -508,8 +523,9 @@ impl InterfaceInner {
                     if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
                         return None;
                     }
-                    self.neighbor_cache
-                        .fill(ip_repr.src_addr.into(), lladdr, self.now);
+                    if self.has_ip_addr(target_addr) && !self.has_ip_addr(ip_repr.src_addr) {
+                        self.learn(ip_repr.src_addr, lladdr, None);
+                    }
                 }
 
                 if (self.has_solicited_node(ip_repr.dst_addr) || self.has_ip_addr(ip_repr.dst_addr))
@@ -564,8 +580,33 @@ impl InterfaceInner {
                 }
                 None
             }
+            // Lynux: a router tells where it is (ndisc_router_discovery).
+            #[cfg(not(feature = "proto-ipv6-slaac"))]
+            NdiscRepr::RouterAdvert {
+                lladdr: Some(lladdr),
+                ..
+            } if ip_repr.src_addr.is_link_local() && ip_repr.hop_limit == 255 => {
+                let lladdr = check!(lladdr.parse(self.caps.medium));
+                if lladdr.is_unicast() && !self.has_ip_addr(ip_repr.src_addr) {
+                    self.learn(ip_repr.src_addr, lladdr, Some(true));
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    /// Lynux: `addr` asked or told something from `lladdr`.
+    fn learn(&mut self, addr: Ipv6Address, lladdr: HardwareAddress, router: Option<bool>) {
+        let how = Update {
+            replace: true,
+            weak: true,
+            router,
+            ..Update::default()
+        };
+        let (addr, lladdr) = (addr.into(), lladdr.ethernet_or_panic());
+        (self.neighbor_cache).create(addr, 1, None, false, self.now);
+        (self.neighbor_cache).heard(addr, Some(lladdr), nud::STALE, how, self.now);
     }
 
     pub(super) fn icmpv6_reply<'frame, 'icmp: 'frame>(

@@ -663,7 +663,7 @@ impl NetNs {
     }
 
     /// inet_addr_type: what kind of address `ip` is.
-    fn addr_type(&self, ip: Ipv4Addr) -> u8 {
+    pub(super) fn addr_type(&self, ip: Ipv4Addr) -> u8 {
         if ip.is_broadcast() {
             return BROADCAST;
         }

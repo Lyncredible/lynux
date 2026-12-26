@@ -49,6 +49,9 @@ const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
+const RTM_GETNEIGH: u16 = 30;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 const RTM_GETRULE: u16 = 34;
@@ -692,6 +695,14 @@ fn route(
         ns.change_rule(h.ty == RTM_NEWRULE, excl, b, &links, by)?;
         return Ok(Done::Ack);
     }
+    // AF_BRIDGE's are of a bridge's ports.
+    if matches!(h.ty, RTM_NEWNEIGH..=RTM_GETNEIGH) && fam != 7 {
+        if h.ty == RTM_DELNEIGH && h.flags & NLM_F_BULK != 0 {
+            return Err(says(EOPNOTSUPP, "Bulk delete is not supported"));
+        }
+        ns.neigh_request(h, b, &links, by, out)?;
+        return Ok(Done::Ack);
+    }
     let link = matches!(h.ty, RTM_NEWLINK | RTM_DELLINK | RTM_GETLINK | RTM_SETLINK);
     if !link && !matches!(fam, 2 | 10) || h.ty > RTM_GETROUTE {
         return Err(EOPNOTSUPP.into());
@@ -1101,6 +1112,10 @@ fn dump(
                 out.push(msg(RTM_NEWROUTE, NLM_F_MULTI | mark, h, &route_body(r)));
             }
             Ok(end)
+        }
+        RTM_GETNEIGH if fam != 7 => {
+            ns.neigh_dump(h, b, strict, links, out).map_err(fail(0))?;
+            Ok(0)
         }
         RTM_GETRULE => {
             if !matches!(fam, 0 | 2 | 10 | 128 | 129) {

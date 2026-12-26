@@ -128,3 +128,6 @@ cmd:patch
 ?/usr/lib/openssh/sftp-server
 ?cmd:scp
 ?cmd:sftp
+# Neighbours (absent hosts skip the iptools test)
+?/usr/sbin/ip
+?/usr/sbin/arp

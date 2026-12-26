@@ -9,6 +9,7 @@ use super::{IFF_LOOPBACK, IFF_NOARP, Link, NetNs};
 use crate::errno::*;
 use alloc::vec::Vec;
 use core::net::Ipv6Addr;
+use smoltcp::iface::nud;
 use smoltcp::wire::{IpAddress, IpCidr};
 
 /// How the check for duplicates of an address stands.
@@ -348,10 +349,44 @@ pub fn ktest() {
         f.extend_from_slice(&b);
         f
     };
-    ns.with(|s| s.dev.inject_ip(&advert(host)[14..]));
-    ns.with(|_| {});
     let knows = || ns.with(|s| s.iface.has_neighbor(host.into()));
+    let tells = || {
+        ns.with(|s| s.dev.inject_ip(&advert(host)[14..]));
+        ns.with(|_| {});
+    };
+    tells();
+    assert!(!knows(), "nobody asked");
+    ns.with(|s| (s.iface.neighbors()).create(host.into(), 1, None, false, super::now()));
+    tells();
     assert!(knows());
+    // It may answer a question to it alone without its address.
+    let state_of = |s: &mut super::Stack| s.iface.neighbors().get(&host.into()).unwrap().state;
+    ns.with(|s| {
+        let how = smoltcp::iface::Update::default();
+        let t = s.iface.neighbors();
+        t.update(&host.into(), None, nud::PROBE, how, super::now())
+    })
+    .unwrap();
+    assert_eq!(ns.with(state_of), nud::PROBE);
+    let mut b = alloc::vec![136u8, 0, 0, 0, 0x40, 0, 0, 0];
+    b.extend_from_slice(&host.octets());
+    let (src, dst) = (host.octets(), ours.octets());
+    let c = super::icmp::checksum(&[&src, &dst, &[0, 0, 0, 24, 0, 0, 0, 58], &b]);
+    b[2..4].copy_from_slice(&c.to_be_bytes());
+    let mut f = alloc::vec![0x60, 0, 0, 0, 0, 24, 58, 255];
+    f.extend_from_slice(&src);
+    f.extend_from_slice(&dst);
+    f.extend_from_slice(&b);
+    ns.with(|s| s.dev.inject_ip(&f));
+    ns.with(|_| {});
+    assert_eq!(ns.with(state_of), nud::REACHABLE);
+    // Not even entries that nothing drops are without end.
+    let mut t = smoltcp::iface::Neighbors::new(0);
+    let mut add = |i: u32| {
+        let a = core::net::Ipv4Addr::from(0x0a00_0000 + i);
+        t.create(a.into(), 1, None, true, super::now())
+    };
+    assert_eq!((0..10000).filter(|&i| add(i)).count(), 6144);
     let nonce = [6, 5, 4, 3, 2, 1];
     let ask = Dad::Ask {
         at: u64::MAX,
