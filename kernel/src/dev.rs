@@ -23,9 +23,6 @@ impl Node for Simple {
     fn is_stream(&self) -> bool {
         true
     }
-    fn takes_write(&self) -> bool {
-        true
-    }
     fn poll(&self) -> u16 {
         // random_poll: it never fills up.
         match self.rdev {

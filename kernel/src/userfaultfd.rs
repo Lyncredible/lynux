@@ -1,7 +1,7 @@
 //! Linux userfaultfd(2): userspace page-fault handling.
 use crate::errno::*;
 use crate::fd::{File, O_CLOEXEC, O_NONBLOCK, O_RDWR};
-use crate::fs::{Node, POLLIN, Stat, procfs_ino};
+use crate::fs::{Node, POLLERR, POLLIN, Stat, procfs_ino};
 use crate::mm::frame;
 use crate::mm::paging::{self, U, USER_TOP};
 use crate::mm::vm::{Mm, PAGE, PROT_WRITE};
@@ -310,6 +310,9 @@ impl Node for UserfaultFd {
         true
     }
     fn read_at(&self, _off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        if !self.state.lock().initialized {
+            return Err(EINVAL);
+        }
         if buf.len() < 32 {
             return Err(EINVAL);
         }
@@ -352,7 +355,10 @@ impl Node for UserfaultFd {
         )
     }
     fn poll(&self) -> u16 {
-        if self.state.lock().msgs.is_empty() {
+        let st = self.state.lock();
+        if !st.initialized {
+            POLLERR
+        } else if st.msgs.is_empty() {
             0
         } else {
             POLLIN

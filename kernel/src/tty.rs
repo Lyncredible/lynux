@@ -280,6 +280,8 @@ pub struct Tty {
     echoed: core::sync::atomic::AtomicBool,
     /// atomic_write_lock: one write(2) at a time reaches the terminal.
     writing: core::sync::atomic::AtomicBool,
+    /// Another writer found it so.
+    write_wanted: AtomicBool,
     write_wq: WaitQueue,
     /// Output stopped (^S or TCOOFF), and whether by TCOOFF, which ^Q does
     /// not undo.
@@ -316,6 +318,7 @@ const fn fixed_tty(vt: u8, rows: u16) -> Tty {
         batch: core::sync::atomic::AtomicU32::new(0),
         echoed: core::sync::atomic::AtomicBool::new(false),
         writing: core::sync::atomic::AtomicBool::new(false),
+        write_wanted: core::sync::atomic::AtomicBool::new(false),
         write_wq: WaitQueue::new(),
         stopped: AtomicBool::new(false),
         tco_stopped: AtomicBool::new(false),
@@ -396,6 +399,7 @@ pub fn new_pty(fs: u64, max: u32, owner: (u32, u32, u32)) -> KResult<Arc<Tty>> {
         batch: core::sync::atomic::AtomicU32::new(0),
         echoed: core::sync::atomic::AtomicBool::new(false),
         writing: core::sync::atomic::AtomicBool::new(false),
+        write_wanted: core::sync::atomic::AtomicBool::new(false),
         write_wq: WaitQueue::new(),
         stopped: AtomicBool::new(false),
         tco_stopped: AtomicBool::new(false),
@@ -764,7 +768,13 @@ impl Tty {
 impl Tty {
     pub fn readable(&self) -> bool {
         let s = self.st.lock();
-        !s.ready.is_empty() || s.eof_pending > 0 || self.hung_up()
+        // input_available_p: VMIN bytes, or any if a timer is set.
+        let t = &s.termios;
+        let min = match t.canon() || t.cc[VTIME] > 0 {
+            true => 1,
+            false => t.cc[VMIN].max(1) as usize,
+        };
+        s.ready.len() >= min || s.eof_pending > 0 || self.hung_up()
     }
 
     /// Pty slave whose master has closed.
@@ -913,7 +923,9 @@ impl Tty {
                     } else {
                         now >= s.last_rx.max(start) + vtime_ns
                     };
-                let enough = s.ready.len() >= want || (vmin == 0 && !s.ready.is_empty());
+                // Without waiting: what there is.
+                let some = !s.ready.is_empty();
+                let enough = s.ready.len() >= want || some && (vmin == 0 || nonblock);
                 if enough || (expired && !s.ready.is_empty()) {
                     let n = buf.len().min(s.ready.len());
                     for b in buf.iter_mut().take(n) {
@@ -949,24 +961,33 @@ impl Tty {
     pub fn write(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
         self.job_check(SIGTTOU)?;
         // tty_write_lock: EAGAIN if busy and O_NONBLOCK, else wait.
-        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
         let take = || {
             self.writing
-                .compare_exchange(false, true, Acquire, Relaxed)
+                .compare_exchange(false, true, SeqCst, Relaxed)
                 .ok()
                 .map(|_| ())
         };
         if take().is_none() {
+            // Said first, so that the writer sees it, or it is done by now.
+            self.write_wanted
+                .store(true, core::sync::atomic::Ordering::SeqCst);
             if nonblock {
-                return Err(EAGAIN);
-            }
-            if wait_event(&[&self.write_wq], None, true, take).is_err() {
+                take().ok_or(EAGAIN)?;
+            } else if wait_event(&[&self.write_wq], None, true, take).is_err() {
                 return Err(ERESTARTSYS);
             }
         }
         let r = self.write_locked(buf, nonblock);
-        self.writing.store(false, Release);
+        self.writing
+            .store(false, core::sync::atomic::Ordering::SeqCst);
         self.write_wq.wake_all();
+        if self
+            .write_wanted
+            .swap(false, core::sync::atomic::Ordering::SeqCst)
+        {
+            poll_wake(); // io_uring's
+        }
         r
     }
 

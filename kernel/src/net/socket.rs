@@ -2315,7 +2315,7 @@ impl InetSocket {
                     }
                     done += n;
                     let more = flags & MSG_WAITALL != 0 && !self.errors.is_pending();
-                    if more && !peek && !stop && done < buf.len() && t.may_recv() {
+                    if more && !peek && !stop && done < buf.len() && t.may_recv() && !nonblock {
                         return None;
                     }
                     Some(Ok(done))

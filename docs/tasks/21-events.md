@@ -45,6 +45,8 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   pids.events), nor of sysfs attributes.
 - [ ] A connected datagram unix socket is writable even if its peer has
   max_dgram_qlen messages queued.
+- [ ] read() cuts a unix datagram to 64 KB; the largest one sent is 256 KB, on
+  Linux the send buffer's.
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,

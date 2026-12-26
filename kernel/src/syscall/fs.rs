@@ -810,7 +810,10 @@ fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
         if total > 0 && f.node.is_stream() && f.node.poll() & crate::fs::POLLIN == 0 {
             break;
         }
-        let n = do_read(f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64))?;
+        let n = match do_read(f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64)) {
+            Err(_) if total > 0 => break,
+            n => n?,
+        };
         total += n;
         if n < l {
             break;
@@ -855,7 +858,10 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     }
     let mut total = 0;
     for (b, l) in v {
-        let n = do_write(f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64))?;
+        let n = match do_write(f, b, l, off.filter(|&o| o >= 0).map(|o| o + total as i64)) {
+            Err(_) if total > 0 => break,
+            n => n?,
+        };
         total += n;
         if n < l {
             break;
@@ -3191,7 +3197,7 @@ pub fn sync_file_range_file(f: &File, off: i64, n: i64, flags: u32) -> KResult<u
 const RWF_HIPRI: u32 = 1;
 const RWF_DSYNC: u32 = 2;
 const RWF_SYNC: u32 = 4;
-const RWF_NOWAIT: u32 = 8;
+pub const RWF_NOWAIT: u32 = 8;
 const RWF_APPEND: u32 = 0x10;
 const RWF_NOAPPEND: u32 = 0x20;
 

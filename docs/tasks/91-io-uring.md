@@ -43,3 +43,10 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, fixed-file
   install ops, futex/waitid ops, zero-copy send, uring_cmd.
 - Tests: `iouring`, `iouring2`, `iouringbg`, `iouringbuf` (Linux output).
+- [x] A stream's operation never blocks the submitter: it is tried without
+  waiting, then again once poll says so, with the file it began with. Only
+  the request's own flag gives EAGAIN, not O_NONBLOCK. MSG_WAITALL goes on
+  where it stopped, and a cancelled one tells what it did (test
+  `uringfirst`, output as Linux 7.0's).
+- [ ] RECVMSG and SENDMSG with MSG_WAITALL still wait in the call.
+- [ ] IORING_REGISTER_SYNC_CANCEL; ASYNC_CANCEL's FD_FIXED, USERDATA and OP.

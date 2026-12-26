@@ -1191,15 +1191,6 @@ impl Node for UnixSocket {
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
     }
-    fn takes_write(&self) -> bool {
-        match &self.inner.lock().conn {
-            Conn::Connected { tx, .. } => {
-                let t = tx.st.lock();
-                t.closed || t.bytes < CAP
-            }
-            _ => true,
-        }
-    }
     fn poll(&self) -> u16 {
         let i = self.inner.lock();
         // Our receive queue is the peer's send queue (`tx` there): never hold

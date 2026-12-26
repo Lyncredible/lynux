@@ -205,6 +205,9 @@ impl File {
     }
     pub fn nonblock(&self) -> bool {
         self.flags() & O_NONBLOCK != 0
+            || crate::task::current()
+                .nowait
+                .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn read(&self, buf: &mut [u8]) -> KResult<usize> {

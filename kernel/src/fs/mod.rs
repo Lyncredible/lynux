@@ -374,11 +374,6 @@ pub trait Node: Send + Sync {
     fn poll(&self) -> u16 {
         POLL_READ | POLL_WRITE
     }
-    /// Whether a write would be taken now, which poll may deny: io_uring
-    /// waits for POLLOUT only after an attempt that got EAGAIN.
-    fn takes_write(&self) -> bool {
-        self.poll() & (POLLOUT | POLLERR | POLLHUP) != 0
-    }
     /// Whether Linux's file has a poll operation: else epoll refuses it
     /// (file_can_poll). `File::can_poll` knows about proc and sysfs.
     fn can_poll(&self) -> bool {

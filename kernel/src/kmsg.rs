@@ -154,9 +154,6 @@ impl Node for Kmsg {
         console::log_record(fac << 3 | level, text);
         Ok(buf.len())
     }
-    fn takes_write(&self) -> bool {
-        true
-    }
     fn poll(&self) -> u16 {
         match self.next(false) {
             Some(Ok(_)) => POLL_READ,
