@@ -163,6 +163,8 @@ pub struct Task {
     pub nowait: AtomicBool,
     /// What an io_uring request it runs copied when it was submitted.
     pub kept: crate::uaccess::KeptSlot,
+    /// Files made for an io_uring table: not to become descriptors.
+    pub direct: SpinLock<Option<Vec<Arc<crate::fd::File>>>>,
     /// Path-event generation at syscall entry (fs::live).
     pub live_gen: AtomicU64,
     /// In an uninterruptible sleep that SIGKILL ends (TASK_KILLABLE).
@@ -690,6 +692,7 @@ pub fn new_task(
         vfork_done: AtomicBool::new(false),
         nowait: AtomicBool::new(false),
         kept: Default::default(),
+        direct: SpinLock::new(None),
         live_gen: AtomicU64::new(0),
         killable: AtomicBool::new(false),
         exiting: AtomicBool::new(false),

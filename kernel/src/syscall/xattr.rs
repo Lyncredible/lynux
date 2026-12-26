@@ -14,6 +14,7 @@ const SIZE_MAX: usize = 65536;
 pub enum Target {
     Path(u64, bool),
     Fd(i32),
+    File(Arc<crate::fd::File>),
     At(i32, u64, u32),
 }
 
@@ -45,8 +46,8 @@ fn node_path(t: Target) -> KResult<(Arc<dyn Node>, super::fs::Via)> {
             let r = lookup_at(fd, &s, flags & AT_SYMLINK_NOFOLLOW == 0)?;
             Ok((r.node.clone(), super::fs::Via::Entry(r)))
         }
-        Target::Fd(fd) => {
-            let f = file(fd)?;
+        Target::Fd(fd) => node_path(Target::File(file(fd)?)),
+        Target::File(f) => {
             if f.flags() & crate::fd::O_PATH != 0 {
                 return Err(EBADF);
             }

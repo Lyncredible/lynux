@@ -109,6 +109,84 @@ static void timed(void) {
             results(), usleep(330000), go(), printf("    later"), results();
         }
 }
+// What is linked behind a request that is cancelled, or a timeout that ends
+// by a number of completions.
+static void behind(void) {
+    static struct __kernel_timespec w = {0, 100000000}, far = {100, 0}, at;
+    struct io_uring_sqe *s;
+    for (int k = 0; k < 6; k++) {
+        const char *n[] = {"linked, cancelled", "hard linked, cancelled", "linked, timed out", "hard linked, timed out", "hard linked, SYNC_CANCEL", "hard linked, any"};
+        int hard = k & 1 || k == 4 ? IOSQE_IO_HARDLINK : IOSQE_IO_LINK;
+        s = next(IORING_OP_RECV, b[0], 7), s->addr = (long)in, s->len = 10, s->flags = hard;
+        if (k == 2 || k == 3)
+            s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)&w, s->len = 1, s->flags = hard;
+        next(IORING_OP_NOP, -1, 9)->flags = IOSQE_IO_LINK, next(IORING_OP_NOP, -1, 10);
+        go(), printf("  %s:", n[k]);
+        struct io_uring_sync_cancel_reg r = {.addr = 7, .fd = -1, .timeout = {-1, -1}};
+        if (k < 2 || k == 5)
+            s = next(IORING_OP_ASYNC_CANCEL, -1, 50), s->addr = 7, s->cancel_flags = k == 5 ? ANY : 0, go();
+        else if (k == 4)
+            sync_cancel(&r, 1);
+        else
+            usleep(130000);
+        results();
+    }
+    for (int k = 0; k < 4; k++) {
+        const char *n[] = {"alone", "linked", "hard linked", "with a link timeout"};
+        s = next(IORING_OP_TIMEOUT, -1, 7), s->addr = (long)&far, s->len = 1, s->off = 2, s->flags = k == 0 ? 0 : k == 2 ? IOSQE_IO_HARDLINK : IOSQE_IO_LINK;
+        if (k == 3)
+            s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)&w, s->len = 1, s->flags = IOSQE_IO_LINK;
+        if (k)
+            next(IORING_OP_NOP, -1, 9);
+        go(), next(IORING_OP_NOP, -1, 50), go(), printf("  after two, %s:", n[k]), results(), next(IORING_OP_NOP, -1, 51), go(), printf("    then"), results(), usleep(k == 3 ? 130000 : 0), printf("    later"), results();
+    }
+    for (int k = 0; k < 3; k++) {
+        clock_gettime(k == 2 ? CLOCK_REALTIME : CLOCK_MONOTONIC, (void *)&at), at.tv_sec += k == 0 ? -1 : 0, at.tv_nsec += k ? 60000000 : 0;
+        if (at.tv_nsec >= 1000000000)
+            at.tv_sec++, at.tv_nsec -= 1000000000;
+        s = next(IORING_OP_RECV, b[0], 7), s->addr = (long)in, s->len = 10, s->flags = IOSQE_IO_LINK;
+        s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)&at, s->len = 1, s->timeout_flags = IORING_TIMEOUT_ABS | (k == 2 ? IORING_TIMEOUT_REALTIME : 0);
+        go(), printf("  absolute, %s:", k == 0 ? "past" : k == 1 ? "60 ms" : "60 ms, CLOCK_REALTIME"), results(), usleep(90000), printf("    later"), results();
+    }
+    for (int k = 0; k < 3; k++) {
+        static struct __kernel_timespec bad = {0, -1};
+        s = next(IORING_OP_RECV, b[0], 7), s->addr = (long)in, s->len = 10, s->flags = IOSQE_IO_LINK;
+        s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)(k == 0 ? &bad : &w), s->len = k == 1 ? 2 : 1, s->timeout_flags = k == 2 ? 64 : 0;
+        go(), printf("  bad %d:", k), results(), end();
+    }
+    s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)&w, s->len = 1, go(), printf("  alone:"), results();
+    s = next(IORING_OP_RECV, b[0], 7), s->addr = (long)in, s->len = 10, s->flags = IOSQE_IO_LINK;
+    for (int i = 0; i < 2; i++)
+        s = next(IORING_OP_LINK_TIMEOUT, -1, 8 + i), s->addr = (long)&w, s->len = 1, s->flags = i ? 0 : IOSQE_IO_LINK;
+    go(), printf("  two on one:"), results(), usleep(130000), printf("    later"), results(), end();
+}
+// IORING_TIMEOUT_ETIME_SUCCESS (32) and MULTISHOT (64).
+static void more(void) {
+    static struct __kernel_timespec w = {0, 40000000};
+    static const struct { const char *name; int flags, off, link; } c[] = {
+        {"plain", 0, 0, 1}, {"success", 32, 0, 1}, {"3 times", 64, 3, 0}, {"3 times, linked", 64, 3, 1}, {"3 times, success, linked", 96, 3, 1}, {"for ever", 64, 0, 0}, {"for ever, linked", 64, 0, 1},
+        {"absolute, 3 times", 65, 3, 0}, {"two clocks", 12, 0, 0}, {"CLOCK_BOOTTIME", 4, 0, 0}, {"UPDATE", 2, 0, 0}, {"flag 16", 16, 0, 0}, {"flag 128", 128, 0, 0},
+    };
+    struct io_uring_sqe *s;
+    for (int k = 0; k < (int)(sizeof c / sizeof *c); k++) {
+        s = next(IORING_OP_TIMEOUT, -1, 7), s->addr = (long)&w, s->len = 1, s->off = c[k].off, s->timeout_flags = c[k].flags, s->flags = c[k].link ? IOSQE_IO_LINK : 0;
+        if (c[k].link)
+            next(IORING_OP_NOP, -1, 9);
+        go(), printf("  %s:", c[k].name), results();
+        for (int i = 0; i < 4; i++) {
+            usleep(i ? 40000 : 20000), go(), printf("   ");
+            for (unsigned h = *U(p.cq_off.head); h != *U(p.cq_off.tail); h++)
+                printf(" flags %x", ((struct io_uring_cqe *)(rq + p.cq_off.cqes))[h & *U(p.cq_off.ring_mask)].flags);
+            results();
+        }
+        end();
+    }
+    for (int k = 0; k < 2; k++) {
+        s = next(IORING_OP_RECV, b[0], 7), s->addr = (long)in, s->len = 10, s->flags = IOSQE_IO_LINK;
+        s = next(IORING_OP_LINK_TIMEOUT, -1, 8), s->addr = (long)&w, s->len = 1, s->timeout_flags = k ? 64 : 32, s->flags = IOSQE_IO_LINK, next(IORING_OP_NOP, -1, 9);
+        go(), usleep(60000), printf("  link timeout, flag %d:", k ? 64 : 32), results(), end();
+    }
+}
 int main(void) {
     setvbuf(stdout, 0, _IOFBF, 65536);
     ring = syscall(SYS_io_uring_setup, 32, &p);
@@ -145,5 +223,7 @@ int main(void) {
     r.pad[3] = 1, printf(", pad %ld", sync_cancel(&r, 1)), r.pad[3] = 0, r.pad2[1] = 1, printf(", pad2 %ld", sync_cancel(&r, 1)), r.pad2[1] = 0;
     r.timeout.tv_sec = 0, r.timeout.tv_nsec = 2000000000, printf(", bad time %ld", sync_cancel(&r, 1)), r.timeout.tv_nsec = 1000, printf(", short time %ld\n", sync_cancel(&r, 1));
     puts("case: link timeouts"), timed();
+    puts("case: behind"), behind();
+    puts("case: timeout flags"), more();
     puts("TEST PASS uringcancel");
 }

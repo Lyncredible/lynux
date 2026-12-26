@@ -10,7 +10,7 @@
 //! and buffers, provided buffers (legacy groups and buffer rings), eventfd
 //! notification and the probe are supported.
 use crate::errno::*;
-use crate::fd::File;
+use crate::fd::{File, O_CLOEXEC, O_PATH};
 use crate::fs::{MappedPages, Node, POLLERR, POLLHUP, POLLIN, POLLOUT, Stat};
 use crate::mm::frame;
 use crate::sync::SpinLock;
@@ -75,6 +75,10 @@ const SQE_CQE_SKIP_SUCCESS: u8 = 64;
 
 const CQE_F_BUFFER: u32 = 1;
 const CQE_F_MORE: u32 = 2;
+/// Expiring doesn't fail what is linked behind.
+const TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
+/// Again and again: `off` times, or for ever with 0.
+const TIMEOUT_MULTISHOT: u32 = 1 << 6;
 const CQE_F_SOCK_NONEMPTY: u32 = 4;
 const CQE_F_BUF_MORE: u32 = 16;
 
@@ -134,6 +138,14 @@ const CANCEL_USERDATA: u32 = 16;
 const CANCEL_OP: u32 = 32;
 const CANCEL_FLAGS: u32 = 63;
 const REG_SYNC_CANCEL: u32 = 24;
+const REG_FILE_ALLOC_RANGE: u32 = 25;
+const OP_FIXED_FD_INSTALL: u8 = 54;
+/// IORING_FILE_INDEX_ALLOC: any free slot.
+const ANY_SLOT: u32 = u32::MAX;
+const MSG_RING_CQE_SKIP: u32 = 1;
+const MSG_RING_FLAGS_PASS: u32 = 2;
+/// SPLICE_F_FD_IN_FIXED: the input is a registered file.
+const SPLICE_IN_FIXED: u32 = 1 << 31;
 const OP_LINK_TIMEOUT: u8 = 15;
 const OP_CONNECT: u8 = 16;
 const OP_FALLOCATE: u8 = 17;
@@ -225,6 +237,7 @@ const SUPPORTED: &[u8] = &[
     OP_BIND,
     OP_LISTEN,
     OP_PIPE,
+    OP_FIXED_FD_INSTALL,
 ];
 
 /// Requests Linux hands to an io-wq worker rather than completing inline:
@@ -321,6 +334,10 @@ impl Sqe {
             OP_OPENAT2 => {
                 path(&mut k, self.addr, false)?;
                 k.keep(self.off, (self.len as usize).min(PATH_MAX))?;
+                let flags = k.read(|| uaccess::read::<u64>(self.off));
+                if self.file_index != 0 && flags.is_ok_and(|f| f & O_CLOEXEC as u64 != 0) {
+                    return Err(EINVAL);
+                }
             }
             OP_RENAMEAT | OP_SYMLINKAT => {
                 path(&mut k, self.addr, false)?;
@@ -344,7 +361,10 @@ impl Sqe {
             }
             // Not EPOLL_CTL_DEL.
             OP_EPOLL_CTL if self.len != 2 => k.keep(self.addr, 12)?,
-            OP_TIMEOUT | OP_LINK_TIMEOUT => k.keep(self.addr, 16)?,
+            OP_TIMEOUT | OP_LINK_TIMEOUT => {
+                k.keep(self.addr, 16)?;
+                k.read(|| read_timespec(self.addr))?;
+            }
             _ => {}
         }
         if !k.is_empty() {
@@ -501,6 +521,79 @@ impl Sqe {
                     return Err(EINVAL);
                 }
             }
+            // A table's entry isn't closed by exec.
+            OP_OPENAT if self.file_index != 0 && self.op_flags & O_CLOEXEC != 0 => {
+                return Err(EINVAL);
+            }
+            OP_ACCEPT if self.file_index != 0 => {
+                let multi = self.ioprio & ACCEPT_MULTISHOT != 0;
+                if self.op_flags & O_CLOEXEC != 0 || multi && self.file_index != ANY_SLOT {
+                    return Err(EINVAL);
+                }
+            }
+            OP_SOCKET => {
+                let cloexec = self.off as u32 & O_CLOEXEC != 0;
+                if self.addr != 0 || self.op_flags != 0 || self.file_index != 0 && cloexec {
+                    return Err(EINVAL);
+                }
+            }
+            OP_PIPE if self.file_index != 0 && self.op_flags & O_CLOEXEC != 0 => {
+                return Err(EINVAL);
+            }
+            OP_CLOSE => {
+                if self.off != 0
+                    || self.addr != 0
+                    || self.len != 0
+                    || self.op_flags != 0
+                    || self.buf_index != 0
+                {
+                    return Err(EINVAL);
+                }
+                if self.flags & SQE_FIXED_FILE != 0 {
+                    return Err(EBADF);
+                }
+                if self.file_index != 0 && self.fd != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            OP_TIMEOUT | OP_LINK_TIMEOUT => {
+                let link = self.opcode == OP_LINK_TIMEOUT;
+                if self.len != 1
+                    || self.buf_index != 0
+                    || self.file_index != 0
+                    || link && self.off != 0
+                    || self.op_flags & !(1 | 0xc | TIMEOUT_ETIME_SUCCESS | TIMEOUT_MULTISHOT) != 0
+                    || self.op_flags & 0xc == 0xc
+                    || self.op_flags & TIMEOUT_MULTISHOT != 0 && self.op_flags & 1 != 0
+                {
+                    return Err(EINVAL);
+                }
+            }
+            OP_FIXED_FD_INSTALL => {
+                if self.off != 0
+                    || self.addr != 0
+                    || self.len != 0
+                    || self.buf_index != 0
+                    || self.file_index != 0
+                    || self.addr3 != 0
+                {
+                    return Err(EINVAL);
+                }
+                if self.flags & SQE_FIXED_FILE == 0 {
+                    return Err(EBADF);
+                }
+                if self.op_flags & !1 != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            OP_TEE | OP_SPLICE => {
+                let tee = self.opcode == OP_TEE;
+                if tee && (self.off != 0 || self.addr != 0)
+                    || self.op_flags & !(0xf | SPLICE_IN_FIXED) != 0
+                {
+                    return Err(EINVAL);
+                }
+            }
             OP_ASYNC_CANCEL => {
                 let f = self.op_flags;
                 if self.off != 0
@@ -551,6 +644,41 @@ struct Pending {
 }
 
 impl Inner {
+    /// Put `f` in the table: at `index` - 1 (0 is told), or in a free slot,
+    /// which is told (io_fixed_fd_install).
+    fn place(&mut self, f: Arc<File>, index: u32) -> KResult<u64> {
+        // Rings could keep each other.
+        if f.node.as_any().is::<Ring>() {
+            return Err(EBADF);
+        }
+        if index != ANY_SLOT {
+            let t = self.files.as_mut().ok_or(ENXIO)?;
+            let k = index as usize - 1;
+            match t.get_mut(k).ok_or(EINVAL)?.replace(f) {
+                Some(old) => self.dead.push(old),
+                None => self.hint = k + 1,
+            }
+            return Ok(0);
+        }
+        let t = self.files.as_mut().ok_or(ENFILE)?;
+        let free = |a: usize, b: usize| (a..b.min(t.len())).find(|&k| t[k].is_none());
+        let k = free(self.hint, self.range.end)
+            .or_else(|| free(self.range.start, self.hint))
+            .ok_or(ENFILE)?;
+        t[k] = Some(f);
+        self.hint = k + 1;
+        Ok(k as u64)
+    }
+
+    /// Empty slot `k` (io_fixed_fd_remove).
+    fn empty(&mut self, k: usize) -> KResult<()> {
+        let t = self.files.as_mut().ok_or(ENXIO)?;
+        let f = t.get_mut(k).ok_or(EINVAL)?.take().ok_or(EBADF)?;
+        self.dead.push(f);
+        self.hint = k;
+        Ok(())
+    }
+
     /// Take away the link timeout of request `uid`: its user data.
     fn disarm(&mut self, uid: u64) -> Option<u64> {
         let k = self.pending.iter().position(|p| p.guards == uid)?;
@@ -690,6 +818,11 @@ struct Inner {
     pending: Vec<Pending>,
     bufs: Vec<(u64, u64)>,
     files: Option<Vec<Option<Arc<File>>>>,
+    /// Files taken out, to be closed without the lock (`Ring::bury`).
+    dead: Vec<Arc<File>>,
+    /// Where the next free slot is looked for, and the slots to use.
+    hint: usize,
+    range: core::ops::Range<usize>,
     groups: BTreeMap<u16, Group>,
     eventfd: Option<(Arc<File>, bool)>,
     /// Completions since the eventfd was last signalled (once per commit).
@@ -697,6 +830,9 @@ struct Inner {
     /// Completions of cancelled requests, posted after the request that
     /// cancelled them (Linux completes those from task work).
     later: Vec<(u64, i32)>,
+    /// What was linked behind requests that ended by a cancel or a count,
+    /// to be run (`Ring::resume`).
+    resume: VecDeque<VecDeque<Sqe>>,
     disabled: bool,
 }
 
@@ -880,6 +1016,18 @@ impl Ring {
         }
     }
 
+    /// Run what a cancelled request or counted timeout held back.
+    fn resume(&self) {
+        let mut deferred = VecDeque::new();
+        loop {
+            let c = self.inner.lock().resume.pop_front();
+            let Some(c) = c.or_else(|| deferred.pop_front()) else {
+                return;
+            };
+            self.run_chain(c, &mut deferred, true, None);
+        }
+    }
+
     /// Timeouts waiting for a number of completions.
     fn count_timeouts(&self, i: &mut Inner) {
         let seq = i.cq_seq;
@@ -889,13 +1037,21 @@ impl Ring {
                 && seq >= target
             {
                 let p = i.pending.remove(k);
-                // Counting itself: post directly, not recursively.
-                i.cq_seq += 1;
-                if !i.overflow.is_empty() || self.cq_ready(i) >= self.cq_entries {
-                    i.overflow.push_back((p.sqe.user_data, 0, 0));
-                } else {
-                    self.write_cqe(i, p.sqe.user_data, 0, 0);
+                let lt = i.disarm(p.sqe.uid).map(|u| (u, -ECANCELED.0));
+                // Counting themselves: post directly, not recursively.
+                for (u, r) in [Some((p.sqe.user_data, 0)), lt].into_iter().flatten() {
+                    i.cq_seq += 1;
+                    if !i.overflow.is_empty() || self.cq_ready(i) >= self.cq_entries {
+                        i.overflow.push_back((u, r, 0));
+                    } else {
+                        self.write_cqe(i, u, r, 0);
+                    }
                 }
+                if !p.chain.is_empty() {
+                    i.resume.push_back(p.chain);
+                }
+                // The link timeout may have been before it.
+                k = 0;
                 continue;
             }
             k += 1;
@@ -951,6 +1107,20 @@ impl Ring {
             OP_WRITE | OP_WRITEV | OP_WRITE_FIXED | OP_SEND | OP_SENDMSG => Some(POLLOUT),
             _ => None,
         }
+    }
+}
+
+impl Sqe {
+    /// When this TIMEOUT or LINK_TIMEOUT is due (CLOCK_MONOTONIC ns).
+    fn deadline(&self) -> KResult<u64> {
+        let ns = self.stable(|| read_timespec(self.addr))?;
+        let now = crate::arch::time::monotonic_ns();
+        // IORING_TIMEOUT_ABS, by CLOCK_MONOTONIC unless _REALTIME.
+        Ok(match (self.op_flags & 1 != 0, self.op_flags & 8 != 0) {
+            (false, _) => now.saturating_add(ns),
+            (true, false) => ns,
+            (true, true) => now.saturating_add(ns.saturating_sub(crate::arch::time::realtime_ns())),
+        })
     }
 }
 
@@ -1276,16 +1446,14 @@ impl Ring {
     }
 
     fn accept(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
-        if sqe.file_index != 0 {
-            return Err(EINVAL);
-        }
         let more = || {
             let left =
                 f.node.as_socket().is_some_and(|s| s.is_tcp()) && f.node.poll() & POLLIN != 0;
             if left { CQE_F_SOCK_NONEMPTY } else { 0 }
         };
         loop {
-            let fd = net::accept_file(f, sqe.addr, sqe.off, sqe.op_flags)? as i32;
+            let take = || net::accept_file(f, sqe.addr, sqe.off, sqe.op_flags);
+            let fd = self.direct(sqe, take)? as i32;
             let flags = more();
             if sqe.ioprio & ACCEPT_MULTISHOT == 0 || !self.post_more(sqe, fd, flags) {
                 return Ok(Outcome::Done(fd, flags));
@@ -1327,7 +1495,15 @@ impl Ring {
     }
 
     fn issue_inner(&self, sqe: &Sqe, held: Option<&Arc<File>>) -> KResult<Outcome> {
-        sqe.stable(|| self.attempt(sqe, held))
+        let r = sqe.stable(|| self.attempt(sqe, held));
+        self.bury();
+        r
+    }
+
+    /// Close the files taken out of the table.
+    fn bury(&self) {
+        let dead = core::mem::take(&mut self.inner.lock().dead);
+        drop(dead);
     }
 
     fn attempt(&self, sqe: &Sqe, held: Option<&Arc<File>>) -> KResult<Outcome> {
@@ -1346,12 +1522,6 @@ impl Ring {
                 _ if sqe.select() => return self.read_picked(sqe, &f),
                 _ => {}
             }
-        }
-        // These would take the slot number for a descriptor.
-        if sqe.flags & SQE_FIXED_FILE != 0
-            && matches!(sqe.opcode, OP_SPLICE | OP_TEE | OP_FGETXATTR | OP_FSETXATTR)
-        {
-            return Err(EINVAL);
         }
         match sqe.opcode {
             OP_NOP => {
@@ -1409,26 +1579,18 @@ impl Ring {
                 sqe.addr as i64,
             )),
             OP_OPENAT => {
-                if sqe.file_index != 0 {
-                    return Err(EINVAL);
-                }
-                done(sfs::sys_openat(
-                    fd,
-                    sqe.addr,
-                    sqe.op_flags | 0o100000,
-                    sqe.len,
-                ))
+                let flags = sqe.op_flags | 0o100000;
+                done(self.direct(sqe, || sfs::sys_openat(fd, sqe.addr, flags, sqe.len)))
             }
             OP_OPENAT2 => {
-                if sqe.file_index != 0 {
-                    return Err(EINVAL);
-                }
-                done(sfs::sys_openat2(fd, sqe.addr, sqe.off, sqe.len as u64))
+                let len = sqe.len as u64;
+                done(self.direct(sqe, || sfs::sys_openat2(fd, sqe.addr, sqe.off, len)))
             }
             OP_CLOSE => {
-                if sqe.flags & SQE_FIXED_FILE != 0 || sqe.off != 0 || sqe.addr != 0 || sqe.len != 0
-                {
-                    return Err(EINVAL);
+                if sqe.file_index != 0 {
+                    let k = sqe.file_index as usize - 1;
+                    self.inner.lock().empty(k)?;
+                    return done(Ok(0));
                 }
                 if sfs::file(fd)?
                     .node
@@ -1477,7 +1639,7 @@ impl Ring {
             OP_FGETXATTR | OP_GETXATTR | OP_FSETXATTR | OP_SETXATTR => {
                 use crate::syscall::xattr::{Target, sys_getxattr, sys_setxattr};
                 let t = if matches!(sqe.opcode, OP_FGETXATTR | OP_FSETXATTR) {
-                    Target::Fd(fd)
+                    Target::File(file()?)
                 } else {
                     Target::Path(sqe.addr3, true)
                 };
@@ -1501,10 +1663,8 @@ impl Ring {
             OP_CONNECT => done(net::connect_file(&*file()?, sqe.addr, sqe.off as u32)),
             OP_SHUTDOWN => done(net::shutdown_file(&*file()?, sqe.len)),
             OP_SOCKET => {
-                if sqe.op_flags != 0 || sqe.file_index != 0 {
-                    return Err(EINVAL);
-                }
-                done(net::sys_socket(fd as u32, sqe.off as u32, sqe.len))
+                let make = || net::sys_socket(fd as u32, sqe.off as u32, sqe.len);
+                done(self.direct(sqe, make))
             }
             OP_BIND => done(net::bind_file(&*file()?, sqe.addr, sqe.off as u32)),
             OP_LISTEN => done(net::listen_file(&*file()?, sqe.len as i32)),
@@ -1514,42 +1674,66 @@ impl Ring {
                 sqe.off as i32,
                 sqe.addr,
             )),
-            OP_TEE => done(sfs::sys_tee(
-                sqe.file_index as i32,
-                fd,
-                sqe.len as usize,
-                sqe.op_flags,
-            )),
-            OP_SPLICE => {
-                // Explicit offsets are not supported here.
-                if sqe.addr != u64::MAX || sqe.off != u64::MAX {
-                    return Err(EINVAL);
+            OP_TEE | OP_SPLICE => {
+                let flags = sqe.op_flags & !SPLICE_IN_FIXED;
+                let mut from = sqe.clone();
+                from.fd = sqe.file_index as i32;
+                from.flags = match sqe.op_flags & SPLICE_IN_FIXED {
+                    0 => 0,
+                    _ => SQE_FIXED_FILE,
+                };
+                let dst = file()?;
+                let src = self.file(&self.inner.lock(), &from)?;
+                if [&src, &dst].iter().any(|f| f.flags() & O_PATH != 0) {
+                    return Err(EBADF);
                 }
-                done(sfs::sys_splice(
-                    sqe.file_index as i32,
-                    0,
-                    fd,
-                    0,
-                    sqe.len as usize,
-                    sqe.op_flags,
-                ))
+                let len = sqe.len as usize;
+                if len == 0 {
+                    return done(Ok(0));
+                }
+                if sqe.opcode == OP_TEE {
+                    return done(sfs::tee_files(&src, &dst, len, flags));
+                }
+                let at = |o: u64| (o != u64::MAX).then_some(o as i64);
+                let mut offs = [at(sqe.addr), at(sqe.off)];
+                done(sfs::splice_files(&src, &dst, &mut offs, len, flags))
             }
+            OP_FIXED_FD_INSTALL => done(sfs::install_fd(file()?, sqe.op_flags & 1 == 0)),
             OP_PROVIDE_BUFFERS | OP_REMOVE_BUFFERS => done(self.buffers(sqe)),
+            OP_PIPE if sqe.file_index != 0 => done(self.pipe_direct(sqe)),
             OP_PIPE => done(sfs::sys_pipe2(sqe.addr, sqe.op_flags)),
             OP_FILES_UPDATE => {
                 let mut i = self.inner.lock();
-                let n = self.files_update(&mut i, sqe.off as u32, sqe.addr, sqe.len)?;
+                let n = match sqe.off as u32 {
+                    ANY_SLOT => self.files_add(&mut i, sqe.addr, sqe.len)?,
+                    off => self.files_update(&mut i, off, sqe.addr, sqe.len)?,
+                };
                 done(Ok(n))
             }
             OP_MSG_RING => {
-                if sqe.op_flags != 0 {
+                let f = file()?;
+                let target = f.node.as_any().downcast_ref::<Ring>().ok_or(EBADFD)?;
+                let fl = sqe.op_flags;
+                if fl & !(MSG_RING_CQE_SKIP | MSG_RING_FLAGS_PASS) != 0 {
                     return Err(EINVAL);
                 }
-                let f = sfs::file(fd)?;
-                let target = f.node.as_any().downcast_ref::<Ring>().ok_or(EBADFD)?;
+                if target.inner.lock().disabled {
+                    return Err(EBADFD);
+                }
+                if sqe.addr == 1 {
+                    let r = self.send_file(sqe, target)?;
+                    target.bury();
+                    target.commit();
+                    return done(Ok(r));
+                }
+                // IORING_MSG_DATA; the flags passed are where the slot is.
+                let pass = fl == MSG_RING_FLAGS_PASS;
+                if sqe.addr != 0 || sqe.addr3 != 0 || !pass && (fl != 0 || sqe.file_index != 0) {
+                    return Err(EINVAL);
+                }
                 {
                     let mut ti = target.inner.lock();
-                    target.post(&mut ti, sqe.off, sqe.len as i32, 0);
+                    target.post(&mut ti, sqe.off, sqe.len as i32, sqe.file_index);
                 }
                 target.commit();
                 done(Ok(0))
@@ -1584,22 +1768,8 @@ impl Ring {
                 )
             }
             OP_TIMEOUT => {
-                if sqe.len != 1 || sqe.op_flags & !0x1f != 0 {
-                    return Err(EINVAL);
-                }
-                let ns = read_timespec(sqe.addr)?;
-                let now = crate::arch::time::monotonic_ns();
-                let deadline = if sqe.op_flags & 1 != 0 {
-                    // IORING_TIMEOUT_ABS: CLOCK_MONOTONIC unless REALTIME.
-                    if sqe.op_flags & 8 != 0 {
-                        now + ns.saturating_sub(crate::arch::time::realtime_ns())
-                    } else {
-                        ns
-                    }
-                } else {
-                    now.saturating_add(ns)
-                };
-                let count = if sqe.off != 0 {
+                let deadline = sqe.deadline()?;
+                let count = if sqe.off != 0 && sqe.op_flags & TIMEOUT_MULTISHOT == 0 {
                     Some(self.inner.lock().cq_seq + sqe.off)
                 } else {
                     None
@@ -1707,6 +1877,7 @@ impl Ring {
         // Else by the submitter, when it asks for events.
         if self.flags & SETUP_DEFER_TASKRUN == 0 {
             self.post_later(&mut self.inner.lock());
+            self.resume();
             self.commit();
         }
         Ok(n)
@@ -1719,27 +1890,127 @@ impl Ring {
         if let Some(u) = i.disarm(p.sqe.uid) {
             i.later.push((u, res));
         }
+        if p.sqe.flags & SQE_IO_HARDLINK != 0 {
+            if !p.chain.is_empty() {
+                i.resume.push_back(p.chain);
+            }
+            return;
+        }
         for s in p.chain {
             i.later.push((s.user_data, res));
         }
     }
 
     fn files_update(&self, i: &mut Inner, off: u32, fds: u64, n: u32) -> KResult<u64> {
-        let table = i.files.as_mut().ok_or(ENXIO)?;
-        let mut done = 0;
-        for k in 0..n {
-            let slot = (off + k) as usize;
-            if slot >= table.len() {
-                return if done > 0 { Ok(done) } else { Err(EINVAL) };
-            }
-            let fd: i32 = uaccess::read(fds + k as u64 * 4)?;
-            table[slot] = match fd {
-                -1 => None,
-                fd => Some(sfs::file(fd)?),
-            };
-            done += 1;
+        const SKIP: i32 = -2;
+        let len = i.files.as_ref().ok_or(ENXIO)?.len();
+        if off.checked_add(n).ok_or(EOVERFLOW)? as usize > len {
+            return Err(EINVAL);
         }
-        Ok(done)
+        for k in 0..n {
+            let r = uaccess::read(fds + k as u64 * 4).and_then(|fd: i32| {
+                let f = match fd {
+                    SKIP => return Ok(()),
+                    -1 => None,
+                    fd => Some(sfs::file(fd)?),
+                };
+                let slot = (off + k) as usize;
+                let _ = i.empty(slot);
+                match f {
+                    Some(f) => i.place(f, slot as u32 + 1).map(|_| ()),
+                    None => Ok(()),
+                }
+            });
+            match r {
+                Err(_) if k > 0 => return Ok(k as u64),
+                r => r?,
+            }
+        }
+        Ok(n as u64)
+    }
+
+    /// FILES_UPDATE with IORING_FILE_INDEX_ALLOC: the slots taken replace
+    /// the descriptors.
+    fn files_add(&self, i: &mut Inner, fds: u64, n: u32) -> KResult<u64> {
+        i.files.as_ref().ok_or(ENXIO)?;
+        for k in 0..n {
+            let at = fds + k as u64 * 4;
+            let r = (uaccess::read(at))
+                .and_then(sfs::file)
+                .and_then(|f| i.place(f, ANY_SLOT))
+                .and_then(|slot| {
+                    uaccess::write::<i32>(at, slot as i32).inspect_err(|_| {
+                        let _ = i.empty(slot as usize);
+                    })
+                });
+            match r {
+                Err(_) if k > 0 => return Ok(k as u64),
+                r => r?,
+            }
+        }
+        Ok(n as u64)
+    }
+
+    /// Run `op`, which makes a file: a descriptor, or with `file_index`
+    /// set, an entry of the table.
+    fn direct(&self, sqe: &Sqe, op: impl FnOnce() -> KResult<u64>) -> KResult<u64> {
+        if sqe.file_index == 0 {
+            return op();
+        }
+        let slot = &crate::task::current().direct;
+        *slot.lock() = Some(Vec::new());
+        let r = op();
+        let f = slot.lock().take().and_then(|mut v| v.pop());
+        r?;
+        self.inner.lock().place(f.ok_or(EBADF)?, sqe.file_index)
+    }
+
+    /// PIPE with `file_index` set: its ends in the table.
+    fn pipe_direct(&self, sqe: &Sqe) -> KResult<u64> {
+        let [r, w] = sfs::pipe_files(sqe.op_flags)?;
+        let ix = sqe.file_index;
+        let mut i = self.inner.lock();
+        let at = |ix: u32, got: u64| match ix {
+            ANY_SLOT => got as i32,
+            _ => ix as i32 - 1,
+        };
+        let a = at(ix, i.place(r, ix)?);
+        let second = if ix == ANY_SLOT { ix } else { ix + 1 };
+        let b = i.place(w, second).map(|got| at(second, got));
+        let r = b.and_then(|b| {
+            uaccess::write::<[i32; 2]>(sqe.addr, [a, b]).inspect_err(|_| {
+                let _ = i.empty(b as usize);
+            })
+        });
+        if r.is_err() {
+            let _ = i.empty(a as usize);
+        }
+        r.map(|_| 0)
+    }
+
+    /// MSG_RING with IORING_MSG_SEND_FD: one of our registered files into
+    /// `target`'s table.
+    fn send_file(&self, sqe: &Sqe, target: &Ring) -> KResult<u64> {
+        if sqe.len != 0 || core::ptr::eq(self, target) {
+            return Err(EINVAL);
+        }
+        let f = {
+            let i = self.inner.lock();
+            let t = i.files.as_ref().ok_or(EBADF)?;
+            t.get(sqe.addr3 as u32 as usize)
+                .and_then(|f| f.clone())
+                .ok_or(EBADF)?
+        };
+        let mut ti = target.inner.lock();
+        // 0 is a slot too many: one before the first.
+        let r = match sqe.file_index {
+            0 => return Err(EINVAL),
+            ix => ti.place(f, ix)?,
+        };
+        if sqe.op_flags & MSG_RING_CQE_SKIP == 0 {
+            target.post(&mut ti, sqe.off, r as i32, 0);
+        }
+        Ok(r)
     }
 
     /// Complete `sqe` with `res`, then continue its chain: a failed link
@@ -1762,7 +2033,10 @@ impl Ring {
             if let Some(u) = lt {
                 self.post(&mut i, u, -ECANCELED.0, 0);
             }
-            let broken = res < 0 && sqe.flags & SQE_IO_HARDLINK == 0;
+            let timed = sqe.opcode == OP_TIMEOUT
+                && res == -ETIME.0
+                && sqe.op_flags & TIMEOUT_ETIME_SUCCESS != 0;
+            let broken = res < 0 && !timed && sqe.flags & SQE_IO_HARDLINK == 0;
             if broken {
                 let c = -ECANCELED.0;
                 for s in chain.drain(..) {
@@ -1823,9 +2097,8 @@ impl Ring {
             Outcome::Later(w) => {
                 let mut i = self.inner.lock();
                 if let Some(t) = link_timeout {
-                    match t.stable(|| read_timespec(t.addr)) {
-                        Ok(ns) => {
-                            let at = crate::arch::time::monotonic_ns().saturating_add(ns);
+                    match t.deadline() {
+                        Ok(at) => {
                             let w = Wait::Timeout(Some(at), None);
                             let mut p = Pending::new(t, w, VecDeque::new());
                             p.guards = sqe.uid;
@@ -1918,10 +2191,24 @@ impl Ring {
                             let p = i.pending.remove(k);
                             let c = -ECANCELED.0;
                             self.post(&mut i, p.sqe.user_data, p.sqe.cancelled(), 0);
-                            for s in p.chain {
-                                self.post(&mut i, s.user_data, c, 0);
+                            if p.sqe.flags & SQE_IO_HARDLINK != 0 {
+                                i.resume.push_back(p.chain);
+                            } else {
+                                for s in p.chain {
+                                    self.post(&mut i, s.user_data, c, 0);
+                                }
                             }
                         }
+                    } else if next.sqe.op_flags & TIMEOUT_MULTISHOT != 0
+                        && next.sqe.off != 1
+                        && let Ok(at) = next.sqe.deadline()
+                    {
+                        let mut next = next;
+                        next.sqe.off = next.sqe.off.saturating_sub(1);
+                        next.wait = Wait::Timeout(Some(at), None);
+                        let mut i = self.inner.lock();
+                        self.post(&mut i, next.sqe.user_data, etime, CQE_F_MORE);
+                        i.pending.push(next);
                     } else {
                         self.finish(next.sqe, (etime, 0), next.chain, &mut deferred, None);
                     }
@@ -1932,6 +2219,7 @@ impl Ring {
             self.run_chain(c, &mut deferred, true, None);
         }
         self.post_later(&mut self.inner.lock());
+        self.resume();
         self.commit();
     }
 
@@ -1984,7 +2272,11 @@ impl Ring {
             submitted += 1;
             // io_init_req: a bad request fails at submission, ending it
             // (unless IORING_SETUP_SUBMIT_ALL).
-            if let Err(e) = sqe.validate().and_then(|_| sqe.prepare()) {
+            // A LINK_TIMEOUT needs a request to guard, that has no other.
+            let alone = sqe.opcode == OP_LINK_TIMEOUT
+                && (chain.back()).is_none_or(|b: &Sqe| b.opcode == OP_LINK_TIMEOUT);
+            let ok = sqe.validate().and_then(|_| sqe.prepare());
+            if let Err(e) = ok.and(if alone { Err(EINVAL) } else { Ok(()) }) {
                 let mut i = self.inner.lock();
                 self.post(&mut i, sqe.user_data, -e.0, 0);
                 for s in chain.drain(..) {
@@ -2012,6 +2304,7 @@ impl Ring {
         while let Some(c) = deferred.pop_front() {
             self.run_chain(c, &mut deferred, true, None);
         }
+        self.resume();
         Ok(submitted)
     }
 }
@@ -2206,10 +2499,14 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
             pending: Vec::new(),
             bufs: Vec::new(),
             files: None,
+            dead: Vec::new(),
+            hint: 0,
+            range: 0..0,
             groups: BTreeMap::new(),
             eventfd: None,
             efd_due: false,
             later: Vec::new(),
+            resume: VecDeque::new(),
             disabled: flags & SETUP_R_DISABLED != 0,
         }),
         wq: WaitQueue::new(),
@@ -2566,13 +2863,15 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
                     }
                 });
             }
+            i.hint = 0;
+            i.range = 0..t.len();
             i.files = Some(t);
             Ok(0)
         }
         UNREG_FILES => {
-            if i.files.take().is_none() {
-                return Err(ENXIO);
-            }
+            let t = i.files.take().ok_or(ENXIO)?;
+            drop(i);
+            drop(t);
             Ok(0)
         }
         REG_FILES_UPDATE => {
@@ -2580,7 +2879,25 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
             if off >> 32 != 0 {
                 return Err(EINVAL);
             }
-            ring.files_update(&mut i, off as u32, fds, nr)
+            let r = ring.files_update(&mut i, off as u32, fds, nr);
+            drop(i);
+            ring.bury();
+            r
+        }
+        REG_FILE_ALLOC_RANGE => {
+            if arg == 0 || nr != 0 {
+                return Err(EINVAL);
+            }
+            // struct io_uring_file_index_range
+            let r: [u32; 4] = uaccess::read(arg)?;
+            let end = r[0].checked_add(r[1]).ok_or(EOVERFLOW)? as usize;
+            let len = i.files.as_ref().map_or(0, |t| t.len());
+            if r[2] != 0 || r[3] != 0 || end > len {
+                return Err(EINVAL);
+            }
+            i.range = r[0] as usize..end;
+            i.hint = i.range.start;
+            Ok(0)
         }
         REG_EVENTFD | REG_EVENTFD_ASYNC => {
             if nr != 1 {
