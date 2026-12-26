@@ -21,6 +21,22 @@ pub const AT_EMPTY_PATH: u32 = 0x1000;
 
 const CHUNK: usize = 64 * 1024;
 
+/// A socket of messages: each read or write is one.
+fn by_message(f: &File) -> bool {
+    let ty = f.node.as_socket().map(|s| s.getsockopt(1, 3)); // SO_TYPE
+    ty.is_some_and(|t| t.is_ok_and(|v| v[..] != 1i32.to_le_bytes()))
+}
+
+/// How much of `len` bytes to read or write at once.
+fn chunk(f: &File, len: usize) -> usize {
+    // More than any socket sends in one message (2 * wmem_max).
+    const MESSAGE: usize = 16 << 20;
+    match len > CHUNK && by_message(f) {
+        true => len.min(MESSAGE),
+        false => len.min(CHUNK),
+    }
+}
+
 pub fn file(fd: i32) -> KResult<Arc<File>> {
     current().files().lock().get(fd)
 }
@@ -547,9 +563,9 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if len == 0 {
         return Ok(0);
     }
-    let mut kbuf = vec![0u8; len.min(CHUNK)];
+    let mut kbuf = vec![0u8; chunk(f, len)];
     while total < len {
-        let want = (len - total).min(CHUNK);
+        let want = (len - total).min(kbuf.len());
         let n = match off {
             Some(o) => {
                 if !f.readable() {
@@ -582,8 +598,9 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if len > 0 && f.writable() {
         perm::kill_priv(&*f.node);
     }
+    let most = chunk(f, len);
     while total < len || len == 0 {
-        let want = (len - total).min(CHUNK);
+        let want = (len - total).min(most);
         let data = uaccess::read_vec(buf + total as u64, want)?;
         let n = match off {
             Some(o) => {
@@ -802,7 +819,21 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> 
 
 fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0;
-    for (b, l) in iovecs(iov, cnt)? {
+    let iov = iovecs(iov, cnt)?;
+    if iov.len() > 1 && by_message(f) {
+        // One message, over all of them.
+        let len: u64 = iov.iter().map(|x| x.1).sum();
+        let mut data = vec![0u8; chunk(f, len as usize)];
+        let n = if len > 0 { f.read(&mut data)? } else { 0 };
+        let mut rest = &data[..n];
+        for (b, l) in iov {
+            let (now, then) = rest.split_at(rest.len().min(l as usize));
+            uaccess::write_bytes(b, now)?;
+            rest = then;
+        }
+        return Ok(n as u64);
+    }
+    for (b, l) in iov {
         if l == 0 {
             continue;
         }
@@ -839,7 +870,7 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     if total_len > 0 {
         perm::kill_priv(&*f.node);
     }
-    if total_len <= CHUNK as u64 {
+    if total_len <= chunk(f, total_len as usize) as u64 {
         let mut data = Vec::with_capacity(total_len as usize);
         for (b, l) in &v {
             data.extend(uaccess::read_vec(*b, *l as usize)?);

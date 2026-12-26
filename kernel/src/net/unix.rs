@@ -21,10 +21,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 const STREAM: u32 = 1;
 const DGRAM: u32 = 2;
-/// net.core.wmem_default
-const SNDBUF: usize = 212992;
-/// Bytes queued per receiving socket before senders block.
-const CAP: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Cred {
@@ -86,29 +82,38 @@ struct Msg {
     pid: PidRef,
     /// When it was queued (CLOCK_REALTIME ns), for receive timestamps.
     stamp: u64,
-    /// Datagrams: its memory, charged to the sender until it is freed.
-    _charge: Option<Charge>,
+    /// Its memory, charged to the sender until it is freed.
+    charge: Charge,
 }
 
-struct Charge(Arc<AtomicUsize>, usize);
+/// What a socket sent that nobody has read yet.
+struct Sent {
+    /// sk_wmem_alloc.
+    used: AtomicUsize,
+    /// Senders waiting for room.
+    wq: WaitQueue,
+}
+
+/// Dropped with no queue locked: it wakes senders.
+struct Charge(Arc<Sent>, usize);
 
 impl Charge {
-    fn new(wmem: &Arc<AtomicUsize>, n: usize) -> Charge {
-        wmem.fetch_add(n, Ordering::Relaxed);
+    fn new(wmem: &Arc<Sent>, n: usize) -> Charge {
+        wmem.used.fetch_add(n, Ordering::Relaxed);
         Charge(wmem.clone(), n)
     }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::Relaxed);
+        self.0.used.fetch_sub(self.1, Ordering::Relaxed);
+        self.0.wq.wake_all();
     }
 }
 
 #[derive(Default)]
 struct QState {
     msgs: VecDeque<Msg>,
-    bytes: usize,
     /// The peer shut down writing or closed (EOF once drained).
     eof: bool,
     /// The owner closed: sends fail.
@@ -185,8 +190,10 @@ pub struct UnixSocket {
     /// Counted in /proc/slabinfo's sock_inode_cache.
     _live: super::SockLive,
     timeouts: super::timeout::Timeouts,
-    /// What its unread datagrams take (sk_wmem_alloc).
-    wmem: Arc<AtomicUsize>,
+    wmem: Arc<Sent>,
+    /// How many datagrams may wait here for those it is not connected to
+    /// (sk_max_ack_backlog).
+    qlen: usize,
     ty: u32,
     rx: Arc<Queue>,
     inner: SpinLock<Inner>,
@@ -283,7 +290,11 @@ impl UnixSocket {
         Arc::new_cyclic(|me| UnixSocket {
             _live: super::SockLive::new(),
             timeouts: Default::default(),
-            wmem: Default::default(),
+            wmem: Arc::new(Sent {
+                used: AtomicUsize::new(0),
+                wq: WaitQueue::new(),
+            }),
+            qlen: net.sysctl_ints("unix/max_dgram_qlen", [10])[0] as usize,
             ty,
             rx: Queue::new(),
             inner: SpinLock::new(Inner {
@@ -405,12 +416,26 @@ impl UnixSocket {
         }
         i.dgram_peer = None;
         let mut q = self.rx.st.lock();
-        q.bytes = 0;
         let old = core::mem::take(&mut q.msgs);
         drop(q);
         drop(i);
         drop(old);
         self.rx.wake();
+    }
+
+    /// The length `d`'s queue may pass by one for our datagrams: none if it
+    /// is connected to us, or us (unix_dgram_sendmsg).
+    fn qlen_of(&self, d: &UnixSocket) -> Option<usize> {
+        let ours = |w: &Weak<UnixSocket>| core::ptr::eq(w.as_ptr(), self);
+        let limited = self.ty == DGRAM
+            && !core::ptr::eq(d, self)
+            && !(d.inner.lock().dgram_peer.as_ref()).is_some_and(|(w, _)| ours(w));
+        limited.then_some(d.qlen)
+    }
+
+    /// unix_writable.
+    fn writable(&self) -> bool {
+        self.wmem.used.load(Ordering::Relaxed) * 4 <= self.timeouts.opts.sndbuf()
     }
 
     /// Destination queue and our name for a send.
@@ -472,7 +497,6 @@ impl Drop for UnixSocket {
         let mut q = self.rx.st.lock();
         q.closed = true;
         let dropped: Vec<Msg> = q.msgs.drain(..).collect();
-        q.bytes = 0;
         drop(q);
         if !unread && !dropped.is_empty() {
             // Queued since the look above.
@@ -501,35 +525,17 @@ impl Drop for UnixSocket {
     }
 }
 
-/// The memory Linux charges the sender for a message (skb truesize): an
-/// sk_buff, the linear head with skb_shared_info rounded to its kmalloc
-/// size, and page fragments for what is past the head. A stream's data is
-/// cut into several; those before `off` have been read and freed.
-fn truesize(len: usize, off: usize, stream: bool) -> usize {
+/// The memory Linux charges the sender for a message, or a piece of a
+/// stream (skb truesize): an sk_buff, the linear head with skb_shared_info
+/// rounded to its kmalloc size, and page fragments for what is past the head.
+fn truesize(len: usize, stream: bool) -> usize {
     const PAGE: usize = 4096;
     const SHINFO: usize = 320;
-    // SKB_MAX_ALLOC, and UNIX_SKB_FRAGS_SZ's fragments.
-    const MAX_ALLOC: usize = 4 * PAGE - SHINFO;
-    const FRAGS: usize = 8 * PAGE;
-    let head = if stream { PAGE - SHINFO } else { MAX_ALLOC };
-    let mut at = 0;
-    let mut sum = 0;
-    loop {
-        let size = if stream {
-            (len - at).min(MAX_ALLOC + FRAGS)
-        } else {
-            len
-        };
-        let frags = size.saturating_sub(head).next_multiple_of(PAGE);
-        let linear = size - size.min(frags);
-        at += size;
-        if !stream || at > off {
-            sum += 256 + (linear + SHINFO).next_power_of_two() + frags;
-        }
-        if at >= len {
-            return sum;
-        }
-    }
+    // SKB_MAX_HEAD(0), SKB_MAX_ALLOC.
+    let head = if stream { PAGE } else { 4 * PAGE } - SHINFO;
+    let frags = len.saturating_sub(head).next_multiple_of(PAGE);
+    let linear = len - len.min(frags);
+    256 + (linear + SHINFO).next_power_of_two() + frags
 }
 
 impl SocketOps for UnixSocket {
@@ -558,18 +564,7 @@ impl SocketOps for UnixSocket {
                     left.sum()
                 })
             }
-            SIOCOUTQ if self.ty != STREAM => Ok(self.wmem.load(Ordering::Relaxed)),
-            SIOCOUTQ => {
-                let tx = match &self.inner.lock().conn {
-                    Conn::Connected { tx, .. } => tx.clone(),
-                    _ => return Ok(0),
-                };
-                let q = tx.st.lock();
-                Ok(q.msgs
-                    .iter()
-                    .map(|m| truesize(m.data.len(), m.off, true))
-                    .sum())
-            }
+            SIOCOUTQ => Ok(self.wmem.used.load(Ordering::Relaxed)),
             // No out-of-band mark is kept.
             SIOCATMARK if self.ty == STREAM => Ok(0),
             SIOCATMARK => Err(EOPNOTSUPP),
@@ -775,11 +770,14 @@ impl SocketOps for UnixSocket {
         if no_rights {
             return Err(EPERM);
         }
+        let qlen = dst.as_ref().and_then(|d| self.qlen_of(d));
         // Not kept while waiting: its closing ends the wait.
         drop(dst);
+        let sndbuf = self.timeouts.opts.sndbuf();
+        let room = || self.wmem.used.load(Ordering::Relaxed) < sndbuf;
         let dl = self.timeouts.send.deadline();
         if self.ty != STREAM {
-            if buf.len() > CAP {
+            if buf.len() > sndbuf - 32 {
                 return Err(EMSGSIZE);
             }
             // The receiver's filter: a dropped datagram still counts as
@@ -790,7 +788,7 @@ impl SocketOps for UnixSocket {
                 Some(k) => &buf[..k],
             };
             let mut anc = Some(anc);
-            let r = wait(&[&q.wq], dl, || {
+            let r = wait(&[&q.wq, &self.wmem.wq], dl, || {
                 let mut s = q.st.lock();
                 if s.closed {
                     drop(s);
@@ -805,10 +803,9 @@ impl SocketOps for UnixSocket {
                 if s.no_read {
                     return Some(Err(EPIPE));
                 }
-                if s.bytes + buf.len() > CAP && !s.msgs.is_empty() {
+                if !room() || qlen.is_some_and(|n| s.msgs.len() > n) {
                     return if nb { Some(Err(EAGAIN)) } else { None };
                 }
-                s.bytes += buf.len();
                 s.msgs.push_back(Msg {
                     data: buf.to_vec(),
                     off: 0,
@@ -818,7 +815,7 @@ impl SocketOps for UnixSocket {
                     cred,
                     pid: pid.clone(),
                     stamp: crate::arch::time::realtime_ns(),
-                    _charge: Some(Charge::new(&self.wmem, truesize(buf.len(), 0, false))),
+                    charge: Charge::new(&self.wmem, truesize(buf.len(), false)),
                 });
                 drop(s);
                 q.ready();
@@ -835,7 +832,7 @@ impl SocketOps for UnixSocket {
         // Past the start, a reset is reported before EPIPE.
         let mut waited = false;
         loop {
-            let r = wait(&[&q.wq], dl, || {
+            let r = wait(&[&q.wq, &self.wmem.wq], dl, || {
                 let shut_wr = self.inner.lock().shut_wr;
                 let mut s = q.st.lock();
                 if s.closed || s.no_read || shut_wr {
@@ -846,12 +843,11 @@ impl SocketOps for UnixSocket {
                 // With any room left a whole piece goes in, as large as
                 // Linux's buffers (SKB_MAX_HEAD and UNIX_SKB_FRAGS_SZ).
                 const PIECE: usize = 4096 - 320 + 32768;
-                if s.bytes >= CAP {
+                if !room() {
                     waited = true;
                     return if nb { Some(Err(EAGAIN)) } else { None };
                 }
-                let k = PIECE.min(buf.len() - done);
-                s.bytes += k;
+                let k = PIECE.min(sndbuf / 2 - 64).min(buf.len() - done);
                 s.msgs.push_back(Msg {
                     data: buf[done..done + k].to_vec(),
                     off: 0,
@@ -861,7 +857,7 @@ impl SocketOps for UnixSocket {
                     cred,
                     pid: pid.clone(),
                     stamp: crate::arch::time::realtime_ns(),
-                    _charge: None,
+                    charge: Charge::new(&self.wmem, truesize(k, true)),
                 });
                 drop(s);
                 q.ready();
@@ -908,6 +904,7 @@ impl SocketOps for UnixSocket {
         let opts = &self.timeouts.opts;
         let passpidfd = opts.on(PASSPIDFD);
         if self.ty != STREAM {
+            let mut freed = None;
             let r = wait(&[&q.wq], dl, || {
                 // `inner` before the queue, as poll (lock order).
                 let shut_rd = self.inner.lock().shut_rd;
@@ -955,13 +952,14 @@ impl SocketOps for UnixSocket {
                     }
                 } else {
                     let m = s.msgs.pop_front().unwrap();
-                    s.bytes -= m.data.len();
                     opts.consumed(m.data.len());
                     anc.fds = m.fds;
+                    freed = Some(m.charge);
                 }
                 let ret = if flags & MSG_TRUNC != 0 { full } else { n };
                 Some(Ok((ret, from, mflags)))
             })?;
+            drop(freed);
             q.wake();
             return Ok((r.0, r.1, r.2, anc));
         }
@@ -969,6 +967,7 @@ impl SocketOps for UnixSocket {
         let mut sender: Option<Cred> = None;
         let mut done = 0;
         loop {
+            let mut freed = Vec::new();
             let r = wait(&[&q.wq], dl, || {
                 let shut_rd = self.inner.lock().shut_rd;
                 let mut s = q.st.lock();
@@ -1021,9 +1020,8 @@ impl SocketOps for UnixSocket {
                         m.off += k;
                         anc.fds.append(&mut m.fds);
                         if m.off == m.data.len() {
-                            s.msgs.pop_front();
+                            freed.extend(s.msgs.pop_front());
                         }
-                        s.bytes -= k;
                         opts.consumed(k);
                     }
                     if !anc.fds.is_empty() {
@@ -1032,6 +1030,7 @@ impl SocketOps for UnixSocket {
                 }
                 Some(Ok(!waitall || done == buf.len()))
             });
+            drop(freed);
             match r {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -1125,8 +1124,7 @@ impl SocketOps for UnixSocket {
             // SO_ERROR
             (1, 4) if self.rx.take_reset() => int_opt(ECONNRESET.0),
             (1, 4) => int_opt(0),
-            (1, 7) | (1, 8) => int_opt(CAP as i32), // SO_SNDBUF/RCVBUF
-            (1, 16) => int_opt(i.passcred as i32),  // SO_PASSCRED
+            (1, 16) => int_opt(i.passcred as i32), // SO_PASSCRED
             (1, 17) => {
                 // SO_PEERCRED
                 let Some(c) = peer.map(|p| p.cred) else {
@@ -1218,9 +1216,9 @@ impl Node for UnixSocket {
                 }
                 let t = tx.st.lock();
                 if t.closed {
-                    ev |= POLL_SEND | POLLHUP;
-                } else if t.bytes <= CAP / 4 {
-                    // unix_writable
+                    ev |= POLLHUP;
+                }
+                if self.writable() {
                     ev |= POLL_SEND;
                 }
                 if no_rd && (i.shut_wr || t.no_read) {
@@ -1237,8 +1235,13 @@ impl Node for UnixSocket {
                 if no_rd && i.shut_wr {
                     ev |= POLLHUP;
                 }
-                // unix_writable
-                if self.wmem.load(Ordering::Relaxed) <= SNDBUF / 4 {
+                let peer = i.dgram_peer.as_ref().and_then(|(w, _)| w.upgrade());
+                // Its locks without ours: it may be polling us.
+                drop(i);
+                let full = peer.is_some_and(|d| {
+                    (self.qlen_of(&d)).is_some_and(|n| d.rx.st.lock().msgs.len() > n)
+                });
+                if !full && self.writable() {
                     ev |= POLL_SEND;
                 }
             }

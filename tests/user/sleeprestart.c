@@ -106,7 +106,8 @@ static long call(int which, int *slept) {
     }
     }
     long dt = now_ms() - t0;
-    *slept = dt >= 290;
+    // The read's end is timed by the writer, which began before `t0`.
+    *slept = dt >= (which == 6 ? 150 : 290);
     return r;
 }
 static const char *names[] = {"nanosleep", "clock_nanosleep abs", "poll", "ppoll", "select", "epoll_wait", "read pipe"};
