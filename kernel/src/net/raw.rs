@@ -207,8 +207,11 @@ impl RawSocket {
             );
             let txb =
                 raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 32], vec![0u8; 128 * 1024]);
-            s.sockets
-                .add(raw::Socket::new(Some(self.version()), proto, rxb, txb))
+            s.sockets.add({
+                let mut u = raw::Socket::new(Some(self.version()), proto, rxb, txb);
+                u.set_device(self.timeouts.opts.bound.clone());
+                u
+            })
         })
     }
 
@@ -604,6 +607,9 @@ impl SocketOps for RawSocket {
             let p = if self.v6 { pkt[6] } else { pkt[9] };
             (pkt, self.tx(&mut st, p))
         };
+        if self.ns.astray(dest, oif) {
+            return Ok(buf.len());
+        }
         // Linux counts the ICMP messages it sends whatever the socket
         // (icmp_out_count): ping falls back to a raw socket.
         let ihl = (pkt[0] & 15) as usize * 4;

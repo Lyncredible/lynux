@@ -585,6 +585,8 @@ pub struct Socket<'a> {
     only: Option<IpVersion>,
     /// Lynux: see `set_listener`.
     listener: u64,
+    /// Lynux: see `set_device`.
+    pub(crate) device: crate::iface::Device,
     /// Lynux: where each segment not yet acknowledged ends, and whether it
     /// is a SYN.
     unacked: alloc::collections::VecDeque<(TcpSeqNumber, bool)>,
@@ -723,6 +725,7 @@ impl<'a> Socket<'a> {
             hop_limit: None,
             only: None,
             listener: 0,
+            device: Default::default(),
             #[cfg(feature = "packetmeta-id")]
             meta_id: 0,
             flow: Default::default(),
@@ -1574,6 +1577,11 @@ impl<'a> Socket<'a> {
     /// gave up, even if data is still queued.
     pub fn fin_received(&self) -> bool {
         self.rx_fin_received
+    }
+
+    /// Lynux: receive only by this interface.
+    pub fn set_device(&mut self, device: crate::iface::Device) {
+        self.device = device;
     }
 
     /// Lynux: this socket listens for listener `id` (`Interface::set_listeners`).

@@ -153,8 +153,9 @@ impl IcmpSocket {
             };
             let who = (Sends::Pings, self.v6, w);
             s.raw_errors.insert(self.ino, who);
-            s.sockets
-                .add(raw::Socket::new(Some(ver), Some(proto), buf(), buf()))
+            let mut u = raw::Socket::new(Some(ver), Some(proto), buf(), buf());
+            u.set_device(self.timeouts.opts.bound.clone());
+            s.sockets.add(u)
         });
         st.handle = Some(h);
         Ok(h)
@@ -469,6 +470,9 @@ impl SocketOps for IcmpSocket {
             .fits(to, buf.len(), mtu, self.errors.dontfrag())?;
         if let Some(e) = self.errors.take() {
             return Err(e);
+        }
+        if self.ns.astray(dest, oif) {
+            return Ok(buf.len());
         }
         let mut icmp = buf.to_vec();
         icmp[4..6].copy_from_slice(&ident.to_be_bytes());

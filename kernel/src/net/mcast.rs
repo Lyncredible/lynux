@@ -17,6 +17,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
+use smoltcp::iface::Device;
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// net.ipv4.igmp_max_memberships.
@@ -208,16 +209,18 @@ pub struct Mc {
     ns: u64,
     /// IPv4 socket (else IPv6: memberships only, no delivery).
     v4: bool,
+    device: Device,
     pub st: SpinLock<State>,
 }
 
 static ALL: SpinLock<Vec<Weak<Mc>>> = SpinLock::new(Vec::new());
 
 impl Mc {
-    pub fn new(ns: u64, v4: bool) -> Arc<Mc> {
+    pub fn new(ns: u64, v4: bool, device: Device) -> Arc<Mc> {
         let m = Arc::new(Mc {
             ns,
             v4,
+            device,
             st: SpinLock::new(State::default()),
         });
         let mut all = ALL.lock();
@@ -378,6 +381,7 @@ pub fn deliver(
     for m in &socks {
         let mut st = m.st.lock();
         let ok = st.port == port
+            && (m.device.get() == 0 || m.device.get() == ifindex)
             && st.bound.is_none_or(|b| b == IpAddress::Ipv4(group))
             && st.remote.is_none_or(|r| r == from)
             && (!member

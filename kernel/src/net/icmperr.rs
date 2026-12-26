@@ -5,10 +5,9 @@ use super::socket::{Ancillary, MSG_TRUNC, SockAddr};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use smoltcp::iface::IcmpError;
+use core::sync::atomic::{AtomicI32, Ordering};
+use smoltcp::iface::{Device, IcmpError};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
 pub const MSG_ERRQUEUE: u32 = 0x2000;
@@ -125,7 +124,7 @@ pub struct Errors {
     /// sk_err
     pending: AtomicI32,
     /// The interface the socket is bound to; 0: none.
-    dev: Arc<AtomicU32>,
+    dev: Device,
     st: SpinLock<State>,
 }
 
@@ -358,10 +357,7 @@ impl Errors {
     /// Whether the interface the socket is bound to, if any, lets it hear of
     /// what came by lo, or by another.
     fn hears(&self, by_lo: bool) -> bool {
-        match self.dev.load(Ordering::Relaxed) {
-            0 => true,
-            dev => (dev == 1) == by_lo,
-        }
+        self.dev.takes(by_lo)
     }
 
     /// Whether `e` is for a connected TCP socket like this
@@ -377,7 +373,7 @@ impl Errors {
         if !self.hears(if e.is_v6() { e.own_on_lo } else { e.came_by_lo }) {
             return None;
         }
-        let dev = self.dev.load(Ordering::Relaxed) != 0;
+        let dev = self.dev.get() != 0;
         let st = self.st.lock();
         let v6 = matches!(to.addr, IpAddress::Ipv6(_));
         if st.remote.is_some_and(|r| r != to)
