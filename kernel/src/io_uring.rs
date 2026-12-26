@@ -250,7 +250,7 @@ fn always_async(op: u8) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Sqe {
     opcode: u8,
     flags: u8,
@@ -267,9 +267,143 @@ struct Sqe {
     addr3: u64,
     /// Not of the sqe: what a MSG_WAITALL request got done so far.
     done: u32,
+    /// What its pointers named when it was submitted.
+    kept: Option<Arc<uaccess::Kept>>,
 }
 
 impl Sqe {
+    /// Copy what Linux does at submission (IORING_FEAT_SUBMIT_STABLE);
+    /// the memory may be used for something else after that.
+    fn prepare(&mut self) -> KResult<()> {
+        const PATH_MAX: usize = 4096;
+        let mut k = uaccess::Kept::default();
+        let path = |k: &mut uaccess::Kept, a: u64, null: bool| match a {
+            0 if null => Ok(()), // AT_EMPTY_PATH
+            _ => k.keep_str(a, PATH_MAX),
+        };
+        // Bad lengths are left for the operation to refuse.
+        let addr = |k: &mut uaccess::Kept, a: u64, len: u64| match len {
+            1..=128 => k.keep(a, len as usize),
+            _ => Ok(()),
+        };
+        match self.opcode {
+            OP_READV | OP_WRITEV if self.len <= 1024 => {
+                k.keep(self.addr, self.len as usize * 16)?;
+                if !self.select() {
+                    sfs::iovecs(self.addr, self.len as u64)?;
+                }
+            }
+            OP_SENDMSG | OP_RECVMSG => {
+                k.keep(self.addr, 56)?;
+                let [name, namelen, iov, cnt]: [u64; 4] = uaccess::read(self.addr)?;
+                if cnt > 1024 {
+                    return Err(EMSGSIZE);
+                }
+                k.keep(iov, cnt as usize * 16)?;
+                if !self.select() {
+                    sfs::iovecs(iov, cnt)?;
+                }
+                if self.opcode == OP_SENDMSG && name != 0 {
+                    addr(&mut k, name, namelen as u32 as u64)?;
+                }
+            }
+            OP_CONNECT | OP_BIND => {
+                if self.len != 0 || self.op_flags != 0 || self.file_index != 0 {
+                    return Err(EINVAL);
+                }
+                addr(&mut k, self.addr, self.off)?;
+            }
+            OP_SEND if self.off != 0 => addr(&mut k, self.off, self.file_index as u16 as u64)?,
+            OP_OPENAT | OP_UNLINKAT | OP_MKDIRAT => path(&mut k, self.addr, false)?,
+            OP_STATX => path(&mut k, self.addr, true)?,
+            OP_OPENAT2 => {
+                path(&mut k, self.addr, false)?;
+                k.keep(self.off, (self.len as usize).min(PATH_MAX))?;
+            }
+            OP_RENAMEAT | OP_SYMLINKAT => {
+                path(&mut k, self.addr, false)?;
+                path(&mut k, self.off, false)?;
+            }
+            OP_LINKAT => {
+                path(&mut k, self.addr, true)?;
+                path(&mut k, self.off, false)?;
+            }
+            OP_GETXATTR | OP_SETXATTR | OP_FGETXATTR | OP_FSETXATTR => {
+                match k.keep_str(self.addr, 256) {
+                    Err(ENAMETOOLONG) => {} // told as ERANGE
+                    r => r?,
+                }
+                if matches!(self.opcode, OP_SETXATTR | OP_FSETXATTR) && self.len <= 65536 {
+                    k.keep(self.off, self.len as usize)?;
+                }
+                if matches!(self.opcode, OP_GETXATTR | OP_SETXATTR) {
+                    path(&mut k, self.addr3, false)?;
+                }
+            }
+            // Not EPOLL_CTL_DEL.
+            OP_EPOLL_CTL if self.len != 2 => k.keep(self.addr, 12)?,
+            OP_TIMEOUT | OP_LINK_TIMEOUT => k.keep(self.addr, 16)?,
+            _ => {}
+        }
+        if !k.is_empty() {
+            self.kept = Some(Arc::new(k));
+        }
+        Ok(())
+    }
+
+    /// Run `f` with reads of the user's memory getting what was kept.
+    fn stable<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.kept.is_none() {
+            return f();
+        }
+        let slot = &crate::task::current().kept;
+        let old = slot.set(self.kept.clone());
+        let r = f();
+        slot.set(old);
+        r
+    }
+
+    /// The bytes a SENDMSG or RECVMSG is for.
+    fn msg_len(&self) -> u32 {
+        let sum = || -> KResult<u64> {
+            let [iov, cnt]: [u64; 2] = uaccess::read(self.addr + 16)?;
+            Ok(sfs::iovecs(iov, cnt)?.iter().map(|x| x.1).sum())
+        };
+        self.stable(sum).unwrap_or(0) as u32
+    }
+
+    /// This one for what is left after `skip` bytes, at most `max`.
+    fn rest(&self, skip: u32, max: u64) -> Sqe {
+        let mut s = self.clone();
+        let mut cut = || {
+            let k = Arc::make_mut(s.kept.as_mut()?);
+            let word = |k: &uaccess::Kept, a: u64| {
+                let v = k.at(a, 8)?;
+                Some(u64::from_le_bytes(v[..8].try_into().unwrap()))
+            };
+            let (iov, cnt) = (word(k, self.addr + 16)?, word(k, self.addr + 24)?);
+            let (mut skip, mut room) = (skip as u64, max);
+            for i in 0..cnt {
+                let at = iov + i * 16;
+                let (b, l) = (word(k, at)?, word(k, at + 8)?);
+                let off = skip.min(l);
+                let n = (l - off).min(room);
+                skip -= off;
+                room -= n;
+                let v = k.at_mut(at, 16)?;
+                v[..8].copy_from_slice(&(b + off).to_le_bytes());
+                v[8..16].copy_from_slice(&n.to_le_bytes());
+            }
+            if self.done > 0 && self.opcode == OP_SENDMSG {
+                // Control data went with the first part.
+                k.at_mut(self.addr + 32, 16)?[..16].fill(0);
+            }
+            Some(())
+        };
+        let _ = cut();
+        s
+    }
+
     fn parse(b: &[u8; 64]) -> Sqe {
         let u16_ = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
         let u32_ = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -288,6 +422,7 @@ impl Sqe {
             personality: u16_(42),
             file_index: u32_(44),
             addr3: u64_(48),
+            kept: None,
             done: 0,
         }
     }
@@ -860,8 +995,11 @@ impl Ring {
         // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
         let all =
             net && !sqe.select() && sqe.op_flags & MSG_WAITALL != 0 && matches!(ty, Some(1 | 5));
-        // TODO: a vector's rest; it waits in the call.
-        let waits = all && msg;
+        // What it goes on until.
+        let goal = match msg {
+            true if all => sqe.msg_len(),
+            _ => sqe.done.saturating_add(sqe.len),
+        };
         let mut again = false;
         let mut passes = 0;
         let me = crate::task::current();
@@ -869,11 +1007,15 @@ impl Ring {
             // First: a wakeup meanwhile counts.
             let generation = crate::task::wait::poll_generation();
             // No more at once than may well fit: it is copied in each time.
-            let mut part = *sqe;
+            const PART: u32 = 1 << 20;
+            let mut part = match all && msg {
+                true => sqe.rest(sqe.done, PART as u64),
+                false => sqe.clone(),
+            };
             if all && !msg {
-                part.len = part.len.min(1 << 20);
+                part.len = part.len.min(PART);
             }
-            me.nowait.store(!waits, Ordering::Relaxed);
+            me.nowait.store(true, Ordering::Relaxed);
             let r = self.issue_inner(&part, Some(&f));
             me.nowait.store(false, Ordering::Relaxed);
             match r {
@@ -895,9 +1037,11 @@ impl Ring {
                     }
                     again = true;
                 }
-                Ok(Outcome::Done(n, _)) if n > 0 && all && !msg && (n as u32) < sqe.len => {
-                    sqe.addr += n as u64;
-                    sqe.len -= n as u32;
+                Ok(Outcome::Done(n, _)) if n > 0 && all && sqe.done + (n as u32) < goal => {
+                    if !msg {
+                        sqe.addr += n as u64;
+                        sqe.len -= n as u32;
+                    }
                     sqe.done += n as u32;
                     // MSG_PEEK gets the same bytes again, as on Linux, but
                     // not forever (APOLL_MAX_RETRY).
@@ -1169,6 +1313,10 @@ impl Ring {
     }
 
     fn issue_inner(&self, sqe: &Sqe, held: Option<&Arc<File>>) -> KResult<Outcome> {
+        sqe.stable(|| self.attempt(sqe, held))
+    }
+
+    fn attempt(&self, sqe: &Sqe, held: Option<&Arc<File>>) -> KResult<Outcome> {
         let done = |r: KResult<u64>| -> KResult<Outcome> { Ok(Outcome::Done(r? as i32, 0)) };
         let fd = sqe.fd;
         let file = || match held {
@@ -1667,7 +1815,7 @@ impl Ring {
             Outcome::Later(w) => {
                 let mut i = self.inner.lock();
                 if let Some(t) = link_timeout {
-                    match read_timespec(t.addr) {
+                    match t.stable(|| read_timespec(t.addr)) {
                         Ok(ns) => i.pending.push(Pending::new(
                             t,
                             Wait::Timeout(
@@ -1832,11 +1980,11 @@ impl Ring {
             let mut b = [0u8; 64];
             let src = ptr(&self.sqes, idx as u64 * 64);
             unsafe { core::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 64) };
-            let sqe = Sqe::parse(&b);
+            let mut sqe = Sqe::parse(&b);
             submitted += 1;
             // io_init_req: a bad request fails at submission, ending it
             // (unless IORING_SETUP_SUBMIT_ALL).
-            if let Err(e) = sqe.validate() {
+            if let Err(e) = sqe.validate().and_then(|_| sqe.prepare()) {
                 let mut i = self.inner.lock();
                 self.post(&mut i, sqe.user_data, -e.0, 0);
                 for s in chain.drain(..) {
@@ -1848,8 +1996,9 @@ impl Ring {
                 continue;
             }
             let _ = SQE_IO_DRAIN;
+            let linked = sqe.linked();
             chain.push_back(sqe);
-            if !sqe.linked() {
+            if !linked {
                 let c = core::mem::take(&mut chain);
                 self.run_chain(c, &mut deferred, false, None);
             }

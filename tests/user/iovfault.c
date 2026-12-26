@@ -93,5 +93,14 @@ int main(void) {
         lseek(u, 0, SEEK_SET), printf("  %s: zero %ld", names[k], res(readv(z, v, c))), printf(", null %ld", res(readv(n, v, c))), printf(" %ld", res(writev(n, v, c)));
         printf(", proc %ld", res(readv(u, v, c))), printf(" at %ld\n", (long)lseek(u, 0, SEEK_CUR));
     }
+    puts("case: recvmsg with an empty buffer");
+    for (int k = 0; k < 2; k++) {
+        int s[2];
+        struct iovec e[4] = {{back, 5}, {0, 0}, {back + 5, 10}, {back + 15, 100}};
+        struct msghdr m = {.msg_iov = e, .msg_iovlen = 4};
+        socketpair(AF_UNIX, k ? SOCK_DGRAM : SOCK_STREAM, 0, s), memset(back, 0, 200), write(s[0], data, 60);
+        long r = res(recvmsg(s[1], &m, 0));
+        printf("  %ld %s\n", r, memcmp(back, data, 60) ? "wrong" : "right"), close(s[0]), close(s[1]);
+    }
     puts("TEST PASS iovfault");
 }

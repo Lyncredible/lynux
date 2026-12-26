@@ -784,9 +784,6 @@ fn recvmsg_copyout(
     let mut off = 0;
     for (b, l) in &h.iov {
         let k = (*l as usize).min(n.min(data.len()) - off);
-        if k == 0 {
-            break;
-        }
         uaccess::write_bytes(*b, &data[off..off + k])?;
         off += k;
     }

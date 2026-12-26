@@ -3,6 +3,7 @@
 use crate::errno::*;
 use crate::task::current;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 fn prepare(addr: u64, len: usize, write: bool) -> KResult<()> {
@@ -13,7 +14,77 @@ fn prepare(addr: u64, len: usize, write: bool) -> KResult<()> {
     mm.inner.lock().prefault(addr, len as u64, write)
 }
 
+/// Copies of user memory, by address: an io_uring request's arguments as
+/// they were when it was submitted. While `KeptSlot::set`, reads that lie
+/// in one of them get the copy.
+#[derive(Clone, Default)]
+pub struct Kept(Vec<(u64, Vec<u8>)>);
+
+impl Kept {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Copy [addr, addr+len).
+    pub fn keep(&mut self, addr: u64, len: usize) -> KResult<()> {
+        if len > 0 {
+            let v = read_vec(addr, len)?;
+            self.0.push((addr, v));
+        }
+        Ok(())
+    }
+    /// Copy a string of at most `max` bytes with its NUL.
+    pub fn keep_str(&mut self, addr: u64, max: usize) -> KResult<()> {
+        let mut v = read_cbytes(addr, max)?;
+        v.push(0);
+        self.0.push((addr, v));
+        Ok(())
+    }
+    /// The copy from `addr` on, if it has `len` bytes.
+    pub fn at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let (i, off) = self.find(addr, len)?;
+        Some(&self.0[i].1[off..])
+    }
+    pub fn at_mut(&mut self, addr: u64, len: usize) -> Option<&mut [u8]> {
+        let (i, off) = self.find(addr, len)?;
+        Some(&mut self.0[i].1[off..])
+    }
+    fn find(&self, addr: u64, len: usize) -> Option<(usize, usize)> {
+        self.0.iter().enumerate().find_map(|(i, (a, v))| {
+            let off = usize::try_from(addr.checked_sub(*a)?).ok()?;
+            (len > 0 && off < v.len() && v.len() - off >= len).then_some((i, off))
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct KeptSlot {
+    on: core::sync::atomic::AtomicBool,
+    kept: crate::sync::SpinLock<Option<Arc<Kept>>>,
+}
+
+impl KeptSlot {
+    /// Use `k` from now on; the one before.
+    pub fn set(&self, k: Option<Arc<Kept>>) -> Option<Arc<Kept>> {
+        let on = k.is_some();
+        let old = core::mem::replace(&mut *self.kept.lock(), k);
+        self.on.store(on, core::sync::atomic::Ordering::Relaxed);
+        old
+    }
+    fn with<T>(&self, f: impl FnOnce(&Kept) -> Option<T>) -> Option<T> {
+        if !self.on.load(core::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let k = self.kept.lock().clone()?;
+        f(&k)
+    }
+}
+
 pub fn read_bytes(addr: u64, buf: &mut [u8]) -> KResult<()> {
+    let n = buf.len();
+    let kept = |k: &Kept| k.at(addr, n).map(|v| buf.copy_from_slice(&v[..n]));
+    if current().kept.with(kept).is_some() {
+        return Ok(());
+    }
     prepare(addr, buf.len(), false)?;
     unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
     Ok(())
@@ -71,7 +142,15 @@ pub fn read_vec(addr: u64, len: usize) -> KResult<Vec<u8>> {
 }
 
 pub fn read<T: Copy>(addr: u64) -> KResult<T> {
-    prepare(addr, core::mem::size_of::<T>(), false)?;
+    let n = core::mem::size_of::<T>();
+    let kept = |k: &Kept| {
+        let v = k.at(addr, n)?;
+        Some(unsafe { core::ptr::read_unaligned(v.as_ptr() as *const T) })
+    };
+    if let Some(v) = current().kept.with(kept) {
+        return Ok(v);
+    }
+    prepare(addr, n, false)?;
     Ok(unsafe { core::ptr::read_unaligned(addr as *const T) })
 }
 
@@ -90,6 +169,17 @@ pub fn read_cstr(addr: u64, max: usize) -> KResult<String> {
 pub fn read_cbytes(addr: u64, max: usize) -> KResult<Vec<u8>> {
     if addr == 0 {
         return Err(EFAULT);
+    }
+    let kept = |k: &Kept| {
+        let v = k.at(addr, 1)?;
+        Some(v[..v.iter().position(|&b| b == 0)?].to_vec())
+    };
+    if let Some(v) = current().kept.with(kept) {
+        return if v.len() < max {
+            Ok(v)
+        } else {
+            Err(ENAMETOOLONG)
+        };
     }
     let mut out = Vec::new();
     let mut a = addr;
