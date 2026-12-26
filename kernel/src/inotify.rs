@@ -502,7 +502,7 @@ impl Node for Inotify {
         if self.st.lock().q.is_empty() {
             0
         } else {
-            POLLIN
+            POLL_READ
         }
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {

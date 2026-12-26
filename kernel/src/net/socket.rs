@@ -3723,11 +3723,11 @@ impl Node for InetSocket {
                         .any(|&h| super::ListenQ::ready(&s.sockets, h))
                 })
             });
-            return if ready { POLLIN } else { 0 };
+            return if ready { POLL_READ } else { 0 };
         }
         let mut err = if self.errors.any() { POLLERR } else { 0 };
         if !self.stream && st.shut_rd {
-            err |= POLLIN | POLLRDHUP;
+            err |= POLL_READ | POLLRDHUP;
             if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
                 err |= POLLHUP;
             }
@@ -3738,18 +3738,21 @@ impl Node for InetSocket {
                 err |= POLLERR;
             }
             if st.shut_rd {
-                err |= POLLIN | POLLRDHUP;
+                err |= POLL_READ | POLLRDHUP;
             }
         }
         let Some(h) = st.handle else {
-            return POLLOUT | if self.stream { POLLHUP | err } else { err };
+            return match self.stream {
+                true => POLL_WRITE | POLLHUP | err,
+                false => POLL_SEND | err,
+            };
         };
         if !self.stream {
             return self.ns.with(|s| {
                 let u = s.sockets.get::<udp::Socket>(h);
                 let mc = self.mc.st.lock().queued() > 0;
-                (if u.can_recv() || mc { POLLIN } else { 0 })
-                    | if u.can_send() { POLLOUT } else { 0 }
+                (if u.can_recv() || mc { POLL_READ } else { 0 })
+                    | if u.can_send() { POLL_SEND } else { 0 }
                     | err
             });
         }
@@ -3775,22 +3778,16 @@ impl Node for InetSocket {
         let mut m = err;
         // Its end can be read, also past an urgent byte that is left.
         if can_recv || !may_recv || fin(state) {
-            m |= POLLIN;
+            m |= POLL_READ;
         }
         if !may_recv || fin(state) {
             m |= POLLRDHUP;
         }
         if can_send || st.shut_wr {
-            m |= POLLOUT;
+            m |= POLL_WRITE;
         }
         if state == tcp::State::Closed || st.shut_wr && fin(state) {
-            m |= POLLHUP | POLLOUT;
-        }
-        if m & POLLIN != 0 {
-            m |= POLLRDNORM;
-        }
-        if m & POLLOUT != 0 {
-            m |= POLLWRNORM;
+            m |= POLLHUP | POLL_WRITE;
         }
         m
     }

@@ -103,7 +103,12 @@ impl Node for PidFd {
         true
     }
     fn poll(&self) -> u16 {
-        if self.live().is_none() { POLLIN } else { 0 }
+        // pidfd_poll: POLLHUP once it was waited for.
+        match self.proc.upgrade() {
+            Some(p) if p.zombie.lock().is_none() => 0,
+            Some(p) if crate::task::find_process(p.pid).is_some() => POLL_READ,
+            _ => POLL_READ | POLLHUP,
+        }
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self

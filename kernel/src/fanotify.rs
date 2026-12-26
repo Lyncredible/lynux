@@ -4,7 +4,7 @@ use crate::errno::*;
 use crate::fd::{
     File, O_ACCMODE, O_APPEND, O_CLOEXEC, O_DSYNC, O_LARGEFILE, O_NOATIME, O_NONBLOCK, O_RDONLY,
 };
-use crate::fs::{Kind, Node, POLLIN, Stat, procfs_ino};
+use crate::fs::{Kind, Node, POLL_READ, Stat, procfs_ino};
 use crate::sync::SpinLock;
 use crate::task::current;
 use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
@@ -391,7 +391,7 @@ impl Node for Fanotify {
         if self.st.lock().q.is_empty() {
             0
         } else {
-            POLLIN
+            POLL_READ
         }
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> KResult<u64> {

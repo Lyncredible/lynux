@@ -155,12 +155,11 @@ impl Node for Kmsg {
         Ok(buf.len())
     }
     fn poll(&self) -> u16 {
-        let r = match self.next(false) {
-            Some(Ok(_)) => POLLIN,
-            Some(Err(_)) => POLLIN | POLLERR | POLLPRI,
+        match self.next(false) {
+            Some(Ok(_)) => POLL_READ,
+            Some(Err(_)) => POLL_READ | POLLERR | POLLPRI,
             None => 0,
-        };
-        r | POLLOUT
+        }
     }
     fn seek(&self, off: i64, whence: u32) -> Option<KResult<u64>> {
         if off != 0 {

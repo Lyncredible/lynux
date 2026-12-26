@@ -155,6 +155,9 @@ impl Node for ProgNode {
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
+    fn can_poll(&self) -> bool {
+        false
+    }
     fn is_stream(&self) -> bool {
         true
     }

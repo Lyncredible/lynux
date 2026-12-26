@@ -2884,7 +2884,7 @@ fn sendfile(out: i32, inp: i32, offp: u64, count: u64) -> KResult<u64> {
 
 fn poll_fd(fd: i32, events: u16) -> u16 {
     match file(fd) {
-        Ok(f) => f.node.poll() & (events | POLLERR | POLLHUP | POLLNVAL),
+        Ok(f) => f.poll() & (events | POLLERR | POLLHUP | POLLNVAL),
         Err(_) => POLLNVAL,
     }
 }

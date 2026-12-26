@@ -101,6 +101,9 @@ impl Node for Rtc {
     fn is_stream(&self) -> bool {
         true
     }
+    fn poll(&self) -> u16 {
+        0
+    }
     fn read_at(&self, _off: u64, _buf: &mut [u8], _nb: bool) -> KResult<usize> {
         Err(EINVAL) // no interrupts to report
     }

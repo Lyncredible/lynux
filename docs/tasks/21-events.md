@@ -33,6 +33,15 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   Linux signal permission rule. RESOLVE_CACHED always gives EAGAIN (no
   cache-only walk). File permissions: task 22.
 
+- [x] poll and epoll tell what Linux's drivers do (POLLRDNORM, POLLWRNORM,
+  POLLWRBAND), and epoll takes the files that have a poll operation there:
+  proc's but /proc/PID's, sysfs's, cgroups', not /dev/null (test `pollnorm`,
+  output as Linux 7.0's).
+- [ ] No events for changes: of mounts (/proc/PID/mounts, mountinfo), of
+  cgroup.events, of the host name's sysctls.
+- [ ] A connected datagram unix socket is writable even if its peer has
+  max_dgram_qlen messages queued.
+
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,
 `tail -F` across a log rotation, tar round trip of /etc, Python pidfd + waitid).

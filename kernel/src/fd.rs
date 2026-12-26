@@ -1,6 +1,6 @@
 //! Open files and per-process descriptor tables.
 use crate::errno::*;
-use crate::fs::Node;
+use crate::fs::{Kind, Node, POLLERR, POLLPRI, Stat, procfs};
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -52,6 +52,34 @@ pub struct File {
 
 /// Open file descriptions (fs.file-nr's first field, Linux nr_files).
 pub static NR_FILES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl File {
+    /// An attribute of sysfs or a cgroup (kernfs).
+    fn is_kernfs(&self) -> bool {
+        const SYSFS_MAGIC: u64 = 0x6265_6572;
+        const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+        let magic = self.node.statfs().map_or(0, |s| s.magic);
+        self.node.kind() == Kind::File && matches!(magic, SYSFS_MAGIC | CGROUP2_SUPER_MAGIC)
+    }
+
+    /// What it is ready for, and what else poll(2) tells.
+    pub fn poll(&self) -> u16 {
+        let m = self.node.poll();
+        // Changed since it was read (kernfs_generic_poll): never read is.
+        if !self.node.is_stream() && self.is_kernfs() && *self.pos.lock() == 0 {
+            return m | POLLERR | POLLPRI;
+        }
+        m
+    }
+
+    /// Whether epoll takes it (file_can_poll).
+    pub fn can_poll(&self) -> bool {
+        let proc = |st: Stat| st.dev == procfs::PROC_DEV && !procfs::is_pid_ino(st.ino);
+        self.node.can_poll()
+            || self.node.kind() == Kind::File && proc(self.node.stat())
+            || self.is_kernfs()
+    }
+}
 
 impl Drop for File {
     fn drop(&mut self) {
