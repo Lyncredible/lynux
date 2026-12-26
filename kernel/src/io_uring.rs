@@ -263,6 +263,16 @@ fn always_async(op: u8) -> bool {
     )
 }
 
+/// Others that may sleep: Linux hands them to a worker then.
+fn may_sleep(op: u8) -> bool {
+    matches!(op, OP_OPENAT | OP_OPENAT2 | OP_CONNECT | OP_SPLICE | OP_TEE)
+}
+
+/// `Sqe::ours` of a chain.
+fn ours(c: &VecDeque<Sqe>) -> bool {
+    c.front().is_none_or(|s| s.ours())
+}
+
 #[derive(Clone, Default)]
 struct Sqe {
     opcode: u8,
@@ -284,12 +294,25 @@ struct Sqe {
     kept: Option<Arc<uaccess::Kept>>,
     /// Which request it is; user data may be used again.
     uid: u64,
-    /// Who submitted it, and whether they ended (`exit`).
+    /// Who submitted it: only that process may run it (`own`).
+    by: Weak<crate::task::Process>,
     tid: u32,
+    /// They ended (`exit`), or are about to execute a program (`exec`).
     gone: bool,
+    leaving: bool,
 }
 
 impl Sqe {
+    /// Submitted by the caller's process. Another's would run with the
+    /// wrong descriptors, memory and credentials.
+    fn own(&self) -> bool {
+        // The weak reference keeps the address from being used again.
+        core::ptr::eq(self.by.as_ptr(), &*crate::task::current().process)
+    }
+    /// Whether the caller may finish it: if it is gone, nothing is run.
+    fn ours(&self) -> bool {
+        self.gone || self.own()
+    }
     /// Copy what Linux does at submission (IORING_FEAT_SUBMIT_STABLE);
     /// the memory may be used for something else after that.
     fn prepare(&mut self) -> KResult<()> {
@@ -376,6 +399,7 @@ impl Sqe {
         static UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         self.uid = UID.fetch_add(1, Ordering::Relaxed);
         self.tid = crate::task::current().tid;
+        self.by = Arc::downgrade(&crate::task::current().process);
         Ok(())
     }
 
@@ -449,8 +473,10 @@ impl Sqe {
             addr3: u64_(48),
             kept: None,
             uid: 0,
+            by: Weak::new(),
             tid: 0,
             gone: false,
+            leaving: false,
             done: 0,
         }
     }
@@ -874,7 +900,6 @@ pub struct Ring {
     cq_entries: u32,
     flags: u32,
     array_off: u64,
-    owner: u32,
     /// The thread that last submitted: its task work runs the ring's
     /// waiting requests.
     submitter: AtomicU32,
@@ -903,15 +928,16 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
     } else {
         SETUP_DEFER_TASKRUN
     };
-    RINGS
-        .lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .filter(|r| {
-            r.owner == t.process.pid
-                && r.submitter.load(Ordering::Relaxed) == t.tid
-                && r.flags & skip == 0
-        })
+    let used = |r: &Arc<Ring>| {
+        let its = |s: &Sqe| s.tid == t.tid && s.own();
+        r.submitter.load(Ordering::Relaxed) == t.tid || {
+            let i = r.inner.lock();
+            i.pending.iter().any(|p| its(&p.sqe)) || i.resume.iter().flatten().any(its)
+        }
+    };
+    rings()
+        .into_iter()
+        .filter(|r| r.flags & skip == 0 && used(r))
         .collect()
 }
 
@@ -919,7 +945,9 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
 pub fn interrupts() -> bool {
     mine(true).iter().any(|r| {
         let i = r.inner.lock();
-        !(i.pending.is_empty() && i.later.is_empty() && i.resume.is_empty())
+        !i.later.is_empty()
+            || i.pending.iter().any(|p| p.sqe.ours())
+            || i.resume.iter().flatten().any(|s| s.ours())
     })
 }
 
@@ -959,32 +987,32 @@ fn working<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// The rings of the caller's process.
-fn owned() -> Vec<Arc<Ring>> {
+/// Every ring.
+fn rings() -> Vec<Arc<Ring>> {
     if NRINGS.load(Ordering::Relaxed) == 0 {
         return Vec::new();
     }
-    let pid = crate::task::current().process.pid;
-    let v: Vec<_> = RINGS.lock().iter().filter_map(|w| w.upgrade()).collect();
-    v.into_iter().filter(|r| r.owner == pid).collect()
+    RINGS.lock().iter().filter_map(|w| w.upgrade()).collect()
 }
 
 /// The caller executes another program: cancel all that waits, so nothing
 /// runs with what that program is given.
 pub fn exec() {
-    working(|| owned().iter().for_each(|r| r.cancel_all()))
+    working(|| rings().iter().for_each(|r| r.cancel_all()))
 }
 
 /// The caller ends. As on Linux, its requests on rings are cancelled (they
 /// could keep the ring), and the others may finish, but not run any more.
 pub fn exit() {
-    let tid = crate::task::current().tid;
-    for r in owned() {
+    let t = crate::task::current();
+    let last = t.process.threads.lock().len() == 1;
+    let its = |s: &Sqe| s.own() && (last || s.tid == t.tid);
+    for r in rings() {
         {
             let mut i = r.inner.lock();
             let on_ring = |p: &Pending| {
                 let ring = |f: &Arc<File>| f.node.as_any().is::<Ring>();
-                p.guards == 0 && p.sqe.tid == tid && p.on().is_some_and(ring)
+                p.guards == 0 && its(&p.sqe) && p.on().is_some_and(ring)
             };
             // Again from the start: a link timeout may go too.
             while let Some(k) = i.pending.iter().position(on_ring) {
@@ -994,7 +1022,7 @@ pub fn exit() {
             let waiting = (i.pending.iter_mut())
                 .flat_map(|p| core::iter::once(&mut p.sqe).chain(p.chain.iter_mut()));
             for s in waiting.chain(i.resume.iter_mut().flatten()) {
-                s.gone |= s.tid == tid;
+                s.gone |= its(s);
             }
         }
         r.post_later(&mut r.inner.lock());
@@ -1101,16 +1129,16 @@ impl Ring {
     }
 
     /// Run what a cancelled request or counted timeout held back.
-    /// Only by the ring's process, whose descriptors they name.
     fn resume(&self) {
-        if crate::task::current().process.pid != self.owner {
-            return;
-        }
         let mut deferred = VecDeque::new();
         working(|| {
             loop {
                 self.post_later(&mut self.inner.lock());
-                let c = self.inner.lock().resume.pop_front();
+                let c = {
+                    let mut i = self.inner.lock();
+                    let k = i.resume.iter().position(ours);
+                    k.and_then(|k| i.resume.remove(k))
+                };
                 let Some(c) = c.or_else(|| deferred.pop_front()) else {
                     return;
                 };
@@ -2146,12 +2174,13 @@ impl Ring {
         let Some(mut sqe) = chain.pop_front() else {
             return;
         };
-        if !now || sqe.gone {
+        if !now || sqe.gone || sqe.leaving {
             // io_prep: errors found preparing the request fail it inline.
-            let ok = if sqe.gone {
-                Err(EFAULT)
-            } else {
-                self.prep(&sqe)
+            let worker = |punt| punt || sqe.flags & SQE_ASYNC != 0 || may_sleep(sqe.opcode);
+            let ok = match self.prep(&sqe) {
+                _ if sqe.gone => Err(EFAULT),
+                Ok(punt) if sqe.leaving && worker(punt) => Err(ECANCELED),
+                r => r,
             };
             match ok {
                 Err(e) => {
@@ -2211,10 +2240,11 @@ impl Ring {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let i = self.inner.lock();
-        if !i.later.is_empty() || !i.resume.is_empty() {
+        if !i.later.is_empty() || i.resume.iter().any(ours) {
             return true;
         }
-        i.pending.iter().any(|p| match &p.wait {
+        let mut waiting = i.pending.iter().filter(|p| p.sqe.ours());
+        waiting.any(|p| match &p.wait {
             Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
             Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
             Wait::Poll(_, _, true, _) => false,
@@ -2230,9 +2260,6 @@ impl Ring {
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
     fn run_pending(&self, task_work: bool) {
-        if crate::task::current().process.pid != self.owner {
-            return;
-        }
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let mut deferred = VecDeque::new();
@@ -2241,14 +2268,17 @@ impl Ring {
             let next = {
                 let mut i = self.inner.lock();
                 self.flush_overflow(&mut i);
-                let k = i.pending.iter().position(|p| match &p.wait {
-                    Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
-                    Wait::Poll(f, ev, multi, g) => {
-                        // The generation first: a check may use up the event.
-                        (!multi || (!task_work && *g != generation)) && p.poll(f, *ev) != 0
-                    }
-                    Wait::Timeout(Some(d), _) => *d <= now,
-                    Wait::Timeout(None, _) => false,
+                let k = i.pending.iter().position(|p| {
+                    p.sqe.ours()
+                        && match &p.wait {
+                            Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
+                            Wait::Poll(f, ev, multi, g) => {
+                                // The generation first: a check may use up the event.
+                                (!multi || (!task_work && *g != generation)) && p.poll(f, *ev) != 0
+                            }
+                            Wait::Timeout(Some(d), _) => *d <= now,
+                            Wait::Timeout(None, _) => false,
+                        }
                 });
                 match k {
                     Some(k) => i.pending.remove(k),
@@ -2318,11 +2348,41 @@ impl Ring {
         self.commit();
     }
 
+    /// Cancel all the caller's process submitted. What is hard-linked behind
+    /// runs, if it needs no worker thread.
+    fn cancel_all(&self) {
+        loop {
+            let mut chains = {
+                let mut i = self.inner.lock();
+                let waits = |p: &Pending| p.guards == 0 && p.sqe.own();
+                while let Some(k) = i.pending.iter().position(waits) {
+                    self.cancel_at(&mut i, k);
+                }
+                self.post_later(&mut i);
+                let (chains, kept): (VecDeque<_>, VecDeque<_>) =
+                    core::mem::take(&mut i.resume).into_iter().partition(ours);
+                i.resume = kept;
+                chains
+            };
+            if chains.is_empty() {
+                break;
+            }
+            for s in chains.iter_mut().flatten() {
+                s.leaving = true;
+            }
+            for c in chains {
+                self.run_chain(c, &mut VecDeque::new(), true, None);
+            }
+        }
+        self.commit();
+    }
+
     fn next_deadline(&self) -> Option<u64> {
         self.inner
             .lock()
             .pending
             .iter()
+            .filter(|p| p.sqe.ours())
             .filter_map(|p| match p.wait {
                 Wait::Timeout(d, _) => d,
                 _ => None,
@@ -2331,40 +2391,6 @@ impl Ring {
     }
 
     /// Consume up to `n` SQEs from the SQ ring.
-    /// Cancel everything. What is hard-linked behind runs, if it needs no
-    /// worker thread.
-    fn cancel_all(&self) {
-        loop {
-            {
-                let mut i = self.inner.lock();
-                while let Some(k) = i.pending.iter().position(|p| p.guards == 0) {
-                    self.cancel_at(&mut i, k);
-                }
-                self.post_later(&mut i);
-            }
-            let chains = core::mem::take(&mut self.inner.lock().resume);
-            if chains.is_empty() {
-                break;
-            }
-            let mut deferred = VecDeque::new();
-            for c in chains {
-                self.run_chain(c, &mut deferred, false, None);
-            }
-            for mut c in deferred {
-                let Some(s) = c.pop_front() else { continue };
-                let mut i = self.inner.lock();
-                i.later.push((s.user_data, -ECANCELED.0));
-                if s.flags & SQE_IO_HARDLINK != 0 && !c.is_empty() {
-                    i.resume.push_back(c);
-                } else {
-                    i.later
-                        .extend(c.iter().map(|s| (s.user_data, -ECANCELED.0)));
-                }
-            }
-        }
-        self.commit();
-    }
-
     fn submit(&self, n: u32) -> KResult<u32> {
         working(|| self.submit_batch(n))
     }
@@ -2624,7 +2650,6 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         cq_entries: cq,
         flags,
         array_off,
-        owner: crate::task::current().process.pid,
         submitter: AtomicU32::new(crate::task::current().tid),
         inner: SpinLock::new(Inner {
             sq_head: 0,

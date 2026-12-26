@@ -48,7 +48,9 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   Linux 7.0's). Rings are refused in SCM_RIGHTS.
 - [x] Exec cancels what waits; what a task leaves when it exits may finish, but
   runs nothing more.
-- [ ] Requests run with the credentials of the moment, not the submitter's.
+- [x] Only the process that submitted a request runs it, also on a shared ring.
+- [ ] Requests run with that process's credentials of the moment, not those it
+  had when it submitted them.
 - [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
   has waiting.
 - [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises

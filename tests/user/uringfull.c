@@ -98,6 +98,7 @@ static void *writer(void *x) {
     usleep(50000), write(*(int *)x, "12345", 5);
     return 0;
 }
+static int empty[2];
 static void queue(void) {
     static struct __kernel_timespec far = {100, 0}, soon = {0, 100000000};
     struct io_uring_sqe *s;
@@ -105,7 +106,9 @@ static void queue(void) {
     s = next(IORING_OP_TIMEOUT, -1, 3), s->addr = (long)&far, s->len = 1, s->flags = IOSQE_IO_HARDLINK, next(IORING_OP_NOP, -1, 4);
     s = next(IORING_OP_POLL_ADD, sp[0], 5), s->poll32_events = POLLIN;
     s = next(IORING_OP_TIMEOUT, -1, 6), s->addr = (long)&soon, s->len = 1, s->flags = IOSQE_IO_HARDLINK, s = next(IORING_OP_MKDIRAT, -100, 7), s->addr = (long)"/tmp/later", s->len = 0755;
-    syscall(SYS_io_uring_enter, ring, 7, 0, 0, 0, 0);
+    s = next(IORING_OP_TIMEOUT, -1, 8), s->addr = (long)&far, s->len = 1, s->flags = IOSQE_IO_HARDLINK, next(IORING_OP_NOP, -1, 9)->flags = IOSQE_IO_HARDLINK, s = next(IORING_OP_MKDIRAT, -100, 10), s->addr = (long)"/tmp/later", s->len = 0755;
+    s = next(IORING_OP_TIMEOUT, -1, 11), s->addr = (long)&far, s->len = 1, s->flags = IOSQE_IO_HARDLINK, s = next(IORING_OP_SPLICE, empty[1], 12), s->splice_fd_in = empty[0], s->len = 5, s->off = s->splice_off_in = -1;
+    syscall(SYS_io_uring_enter, ring, 12, 0, 0, 0, 0);
 }
 static void *submitter(void *x) {
     queue();
@@ -119,6 +122,7 @@ static void ends(void) {
     while ((k = read(in, buf, sizeof buf)) > 0)
         write(out, buf, k);
     close(in), close(out), chmod("/tmp/suid", 04755), chmod("/tmp", 0755);
+    pipe(empty);
     for (k = 0; k < 4; k++) {
         int end[2], c;
         recv(sp[0], buf, 9, MSG_DONTWAIT), pipe(end), rmdir("/tmp/later"), fflush(stdout);
@@ -147,6 +151,12 @@ static void ends(void) {
     }
 }
 int main(int argc, char **argv) {
+    if (argc > 2) {
+        // A set-user-ID program that polls its input, the ring.
+        for (int i = 0; i < 20; i++)
+            poll(&(struct pollfd){0, POLLIN}, 1, 0), usleep(10000);
+        return 0;
+    }
     if (argc > 1) {
         usleep(200000), printf("    in the program, uid %d\n", geteuid());
         return 0;
@@ -260,6 +270,32 @@ int main(int argc, char **argv) {
         next(IORING_OP_NOP, -1, 1), next(IORING_OP_NOP, -1, 2), go();
     s = next(IORING_OP_POLL_ADD, sp[0], 7), s->poll32_events = POLLIN, s->len = IORING_POLL_ADD_MULTI, go(), look("nops"), go(), look("the poll"), close(ring), read(sp[0], &c, 1);
     puts("case: the submitter ends"), ends();
+    puts("case: a ring shared with a child");
+    for (int k = 0; k < 3; k++) {
+        static struct __kernel_timespec w = {0, 50000000};
+        int go2[2], c, d;
+        pipe(go2), rmdir("/tmp/later"), fflush(stdout);
+        if (!(c = fork())) {
+            setgid(1000), setuid(1000), setup(16), fcntl(ring, F_SETFD, 0);
+            if (!fork()) {
+                // Submits after the parent has become another program.
+                prctl(PR_SET_PDEATHSIG, 0), usleep(30000);
+                char name[] = "later";
+                d = open("/tmp", O_PATH);
+                s = next(IORING_OP_TIMEOUT, -1, 1), s->addr = (long)&w, s->len = 1, s->flags = IOSQE_IO_HARDLINK, s = next(IORING_OP_MKDIRAT, d, 2), s->addr = (long)name, s->len = 0755, s->flags = IOSQE_IO_HARDLINK, next(IORING_OP_NOP, -1, 3);
+                syscall(SYS_io_uring_enter, ring, 3, 0, 0, 0, 0);
+                for (int i = 0; i < 12 && k; i++)
+                    usleep(10000);
+                if (!k)
+                    _exit(0);
+                look(k == 1 ? "the child's, parent runs" : "the child's, parent ended"), _exit(0);
+            }
+            if (k < 2)
+                dup2(ring, 0), execl("/tmp/suid", "uringfull", "poll", "0", (char *)0);
+            _exit(0);
+        }
+        waitpid(c, 0, 0), usleep(250000), printf("  %d: mkdir %s\n", k, access("/tmp/later", F_OK) ? "failed" : "ran");
+    }
     puts("case: a ring that polls itself, closed or left");
     for (int k = 0; k < 2; k++) {
         int q[2], c, st = 0;
