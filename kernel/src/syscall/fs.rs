@@ -182,6 +182,10 @@ pub(crate) fn notify(n: &Arc<dyn Node>, v: &Via, mask: u32) {
 }
 
 pub fn install_fd(f: Arc<File>, cloexec: bool) -> KResult<u64> {
+    if let Some(v) = &mut *current().direct.lock() {
+        v.push(f);
+        return Ok(0);
+    }
     let limit = current().process.rlimits.lock()[7].0 as usize;
     Ok(current().files().lock().alloc(f, cloexec, 0, limit)? as u64)
 }
@@ -2272,8 +2276,10 @@ pub fn sys_tee(inp: i32, out: i32, len: usize, flags: u32) -> KResult<u64> {
     if len == 0 {
         return Ok(0);
     }
-    let src = io_file(inp)?;
-    let dst = io_file(out)?;
+    tee_files(&*io_file(inp)?, &*io_file(out)?, len, flags)
+}
+
+pub fn tee_files(src: &File, dst: &File, len: usize, flags: u32) -> KResult<u64> {
     if !src.readable() || !dst.writable() {
         return Err(EBADF);
     }
@@ -2289,11 +2295,10 @@ pub fn sys_tee(inp: i32, out: i32, len: usize, flags: u32) -> KResult<u64> {
 
 /// An explicit splice offset: EINVAL on a file without positional I/O or
 /// for a negative value.
-fn splice_off(f: &File, p: u64, write: bool) -> KResult<Option<u64>> {
-    if p == 0 {
+fn splice_off(f: &File, o: Option<i64>, write: bool) -> KResult<Option<u64>> {
+    let Some(o) = o else {
         return Ok(None);
-    }
-    let o = uaccess::read::<i64>(p)?;
+    };
     let no_pos = (f.node.is_stream() && !f.node.pread_ok()) || (write && f.node.no_pwrite());
     if no_pos || o < 0 {
         return Err(EINVAL);
@@ -2317,17 +2322,42 @@ pub fn sys_splice(
     if flags & !0xf != 0 {
         return Err(EINVAL);
     }
-    let src = io_file(inp)?;
-    let dst = io_file(out)?;
+    let (src, dst) = (io_file(inp)?, io_file(out)?);
+    let at = [offin, offout].map(|p| (p != 0).then_some(p));
+    // Checked before the offsets are read.
+    for (f, p) in [(&src, offin), (&dst, offout)] {
+        if p != 0 && crate::pipe::as_end(&*f.node).is_some() {
+            return Err(ESPIPE);
+        }
+    }
+    let mut off = [None, None];
+    for k in [1, 0] {
+        if let Some(p) = at[k] {
+            off[k] = Some(uaccess::read::<i64>(p)?);
+        }
+    }
+    let n = splice_files(&src, &dst, &mut off, len, flags)?;
+    for k in 0..2 {
+        if let (Some(p), Some(o)) = (at[k], off[k]) {
+            uaccess::write::<i64>(p, o)?;
+        }
+    }
+    Ok(n)
+}
+
+/// Splice between open files, at the offsets given (in, out), which move.
+pub fn splice_files(
+    src: &Arc<File>,
+    dst: &Arc<File>,
+    offs: &mut [Option<i64>; 2],
+    len: usize,
+    flags: u32,
+) -> KResult<u64> {
+    let [offin, offout] = *offs;
     let ipipe = crate::pipe::as_end(&*src.node);
     let opipe = crate::pipe::as_end(&*dst.node);
-    if (ipipe.is_some() && offin != 0) || (opipe.is_some() && offout != 0) {
+    if (ipipe.is_some() && offin.is_some()) || (opipe.is_some() && offout.is_some()) {
         return Err(ESPIPE);
-    }
-    for off in [offout, offin] {
-        if off != 0 {
-            uaccess::read::<i64>(off)?;
-        }
     }
     if !src.readable() || !dst.writable() {
         return Err(EBADF);
@@ -2339,7 +2369,7 @@ pub fn sys_splice(
             splice_pipe_err(crate::pipe::transfer(a, b, len, nonblock, true))
         }
         (Some(a), None) => {
-            let mut off = splice_off(&dst, offout, true)?;
+            let mut off = splice_off(dst, offout, true)?;
             if dst.flags() & O_APPEND != 0 {
                 return Err(EINVAL);
             }
@@ -2371,14 +2401,12 @@ pub fn sys_splice(
             }
             if let Some(o) = off.as_mut() {
                 *o += done as u64;
-                if done > 0 {
-                    uaccess::write::<i64>(offout, *o as i64)?;
-                }
+                offs[1] = Some(*o as i64);
             }
             match err {
                 Some(e) if done == 0 => {
                     if e == EPIPE {
-                        super::net::sigpipe(&dst);
+                        super::net::sigpipe(dst);
                     }
                     Err(e)
                 }
@@ -2386,7 +2414,7 @@ pub fn sys_splice(
             }
         }
         (None, Some(b)) => {
-            let off = splice_off(&src, offin, false)?;
+            let off = splice_off(src, offin, false)?;
             if src.node.kind() == Kind::Dir {
                 return Err(EINVAL);
             }
@@ -2412,15 +2440,15 @@ pub fn sys_splice(
                 splice_pipe_err(b.put(&buf[..n]).map(|_| n))?;
             }
             if let Some(o) = off {
-                uaccess::write::<i64>(offin, (o + n as u64) as i64)?;
+                offs[0] = Some((o + n as u64) as i64);
             }
             Ok(n as u64)
         }
         (None, None) => Err(EINVAL),
     };
     if r.is_ok() {
-        io_event(&src, &r, crate::inotify::IN_ACCESS);
-        io_event(&dst, &r, crate::inotify::IN_MODIFY);
+        io_event(src, &r, crate::inotify::IN_ACCESS);
+        io_event(dst, &r, crate::inotify::IN_MODIFY);
     }
     r
 }
@@ -2485,17 +2513,7 @@ pub fn sys_vmsplice(fd: i32, iov: u64, cnt: u64, flags: u32) -> KResult<u64> {
 }
 
 pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
-    // O_NOTIFICATION_PIPE is O_EXCL's bit.
-    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 {
-        return Err(EINVAL);
-    }
-    let (r, w) = crate::pipe::new_pair(flags & O_DIRECT != 0, flags & O_EXCL != 0)?;
-    let rf = File::new(r, O_RDONLY | (flags & O_NONBLOCK), String::new());
-    let wf = File::new(
-        w,
-        O_WRONLY | (flags & (O_NONBLOCK | O_DIRECT)),
-        String::new(),
-    );
+    let [rf, wf] = pipe_files(flags)?;
     let cloexec = flags & O_CLOEXEC != 0;
     let a = install_fd(rf, cloexec)?;
     let b = match install_fd(wf, cloexec) {
@@ -2507,6 +2525,21 @@ pub fn sys_pipe2(fds: u64, flags: u32) -> KResult<u64> {
     };
     uaccess::write::<[i32; 2]>(fds, [a as i32, b as i32])?;
     Ok(0)
+}
+
+pub fn pipe_files(flags: u32) -> KResult<[Arc<File>; 2]> {
+    // O_NOTIFICATION_PIPE is O_EXCL's bit.
+    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 {
+        return Err(EINVAL);
+    }
+    let (r, w) = crate::pipe::new_pair(flags & O_DIRECT != 0, flags & O_EXCL != 0)?;
+    let rf = File::new(r, O_RDONLY | (flags & O_NONBLOCK), String::new());
+    let wf = File::new(
+        w,
+        O_WRONLY | (flags & (O_NONBLOCK | O_DIRECT)),
+        String::new(),
+    );
+    Ok([rf, wf])
 }
 
 pub fn sys_signalfd4(fd: i32, mask: u64, size: u64, flags: u32) -> KResult<u64> {

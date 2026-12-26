@@ -534,6 +534,7 @@ fn exec_commit(
         return Err(EAGAIN);
     }
     super::futex::exit_robust_list();
+    crate::io_uring::exec();
     crate::mm::vm::activate(&img.mm);
     let mut execfd_no = None;
     let old_files = {

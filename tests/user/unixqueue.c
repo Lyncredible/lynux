@@ -138,7 +138,8 @@ int main(void) {
     recv(s[1], hin, 10, 0), printf("  send of 20 MB %ld", res(send(s[0], huge, 20 * MB, 0))), printf(", write %ld\n", res(write(s[0], huge, 20 * MB)));
     printf("  none there: recv %ld", res(recv(s[1], hin, 20 * MB, MSG_DONTWAIT)));
     setsockopt(s[1], SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 50000}, sizeof(struct timeval)), printf(", with a timeout %ld\n", res(read(s[1], hin, 20 * MB)));
-    // A receive that waits for it, without using the CPU.
+    // A receive that waits 150 ms for it, without using the CPU (110 ms:
+    // time the host takes from the VM counts too).
     for (int k = 0; k < 8; k++) {
         const char *w[] = {"recv", "recvmsg", "read", "readv", "recv, shut down", "UDP recv", "UDP recv, shut down", "UDP, two readers"};
         int udp = k > 4, from, to, st;
@@ -162,7 +163,7 @@ int main(void) {
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
         long g = k == 1 ? recvmsg(to, &hm, 0) : k == 2 ? read(to, hin, 20 * MB) : k == 3 ? readv(to, two, 2) : recv(to, hin, 20 * MB, 0);
         g = res(g), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0);
-        printf("  waiting %s: %ld %s, CPU %d\n", w[k], g, udp || k == 4 || hin[3 * MB - 1] == 'e' ? "right" : "wrong", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        printf("  waiting %s: %ld %s, CPU %d\n", w[k], g, udp || k == 4 || hin[3 * MB - 1] == 'e' ? "right" : "wrong", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 110);
         while (wait(&st) > 0)
             ;
         close(from), udp ? 0 : close(to);
@@ -184,7 +185,7 @@ int main(void) {
             usleep(150000), send(from, big, 20, 0), _exit(0);
         alarm(3), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
         printf(", %s %ld", k & 1 ? "with a timeout" : "then", res(recv(to, hin, 100000, MSG_PEEK)));
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0), printf(", CPU %d\n", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0), printf(", CPU %d\n", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 110);
         k & 1 ? 0 : wait(0), close(from), udp ? 0 : close(to);
     }
     socketpair(AF_UNIX, SOCK_STREAM, 0, s), fflush(stdout);

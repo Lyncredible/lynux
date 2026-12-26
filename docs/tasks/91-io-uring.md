@@ -37,11 +37,28 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   address; no SIGPIPE from sends (test `iouringbuf`, Linux output).
 - [x] Registered files on the socket operations, SYNC_FILE_RANGE,
   FALLOCATE, FADVISE and FTRUNCATE (they took the slot for a descriptor).
-- [ ] Registered files on SPLICE, TEE and F*ETXATTR (EINVAL); send and
-  recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises them);
-  the I/O priority of reads and writes is ignored.
-- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, fixed-file
-  install ops, futex/waitid ops, zero-copy send, uring_cmd.
+- [x] Direct descriptors: OPENAT, OPENAT2, ACCEPT, SOCKET, PIPE and CLOSE on
+  the table (a slot or any, FILE_ALLOC_RANGE), FILES_UPDATE with ALLOC,
+  FIXED_FD_INSTALL, MSG_RING's SEND_FD, and registered files on SPLICE, TEE
+  and F*ETXATTR (test `uringdirect`, output as Linux 7.0's).
+- [x] What is linked behind a hard-linked request that is cancelled, or a
+  TIMEOUT that ends by its count, runs. TIMEOUT's ETIME_SUCCESS and MULTISHOT.
+- [x] Repeating timeouts and polls end when the CQ is full; a ring may poll
+  itself, another ring, or an epoll file with it (test `uringfull`, output as
+  Linux 7.0's). Rings are refused in SCM_RIGHTS.
+- [x] Exec cancels what waits; what a task leaves when it exits may finish, but
+  runs nothing more.
+- [x] Only the process that submitted a request runs it, also on a shared ring.
+- [ ] Requests run with that process's credentials of the moment, not those it
+  had when it submitted them.
+- [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
+  has waiting.
+- [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
+  them); the I/O priority of reads and writes is ignored.
+- [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, futex/waitid ops,
+  zero-copy send, uring_cmd; TIMEOUT_REMOVE with UPDATE.
+- [ ] While one thread retries a request, its link timeout may expire in
+  another without finding it. Cancelling many scans the list for each.
 - Tests: `iouring`, `iouring2`, `iouringbg`, `iouringbuf` (Linux output).
 - [x] A stream's operation never blocks the submitter: it is tried without
   waiting, then again once poll says so, with the file it began with. Only
