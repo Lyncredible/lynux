@@ -91,10 +91,12 @@ setsockopt accepted and forgot them.
   on the mixed source. Test: `udp6mix` (Linux output, Ubuntu
   7.0.0-44-generic).
 - [x] Socket ioctls (they gave ENOTTY): FIONREAD/SIOCINQ, SIOCOUTQ (unix:
-  Linux's skb truesize), SIOCOUTQNSD, SIOCATMARK (always 0), FIOSETOWN,
+  Linux's skb truesize), SIOCOUTQNSD, SIOCATMARK, FIOSETOWN,
   SIOCSPGRP and their getters, SIOCGSTAMP(NS); FIOASYNC on every file
   type (test `sockioctl`, Linux output).
-- [ ] SIOCATMARK's out-of-band mark (urgent data is not tracked); after
-  the first SIOCGSTAMP, raw and packet sockets give the time of the read,
-  not of arrival.
+- [x] TCP urgent data: MSG_OOB, SO_OOBINLINE, SIOCATMARK, SIGURG, POLLPRI and
+  tcp_stdurg (test `tcpurg`, output as Linux 7.0's).
+- [ ] O_ASYNC files get no POLL_PRI signal for urgent data.
+- [ ] After the first SIOCGSTAMP, raw and packet sockets give the time of the
+  read, not of arrival.
 - Test: `tcpopts` (Linux output).

@@ -628,6 +628,15 @@ impl core::fmt::Debug for Filter {
     }
 }
 
+/// Lynux: the peer's urgent byte (tcp_sock's urg_data and urg_seq).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Urgent {
+    /// Announced, still to come.
+    Coming,
+    Here(u8),
+    Taken,
+}
+
 /// Lynux: what is left of a connection both ends have closed, for a minute, by
 /// the end that closed first (inet_timewait_sock).
 #[derive(Debug)]
@@ -751,6 +760,14 @@ pub struct Socket<'a> {
     stats: Stats,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
+    /// Lynux: the end of the urgent data to be sent (snd_up).
+    urgent_out: Option<TcpSeqNumber>,
+    /// Lynux: where the peer's urgent byte is, until read past.
+    urgent: Option<(TcpSeqNumber, Urgent)>,
+    /// Lynux: how many there were.
+    pub urgent_count: u32,
+    /// Lynux: SO_OOBINLINE
+    pub urgent_inline: bool,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
@@ -921,6 +938,10 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            urgent_out: None,
+            urgent: None,
+            urgent_count: 0,
+            urgent_inline: false,
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
@@ -1464,6 +1485,7 @@ impl<'a> Socket<'a> {
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
         self.unacked.clear();
+        (self.urgent, self.urgent_out) = (None, None);
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1978,6 +2000,131 @@ impl<'a> Socket<'a> {
         self.listener = id;
     }
 
+    /// Lynux: the last byte queued to be sent is urgent (tcp_mark_urg).
+    pub fn mark_urgent(&mut self) {
+        self.urgent_out = Some(self.local_seq_no + self.tx_buffer.len());
+    }
+
+    /// Lynux: the peer's urgent byte that waits to be taken out of band.
+    pub fn urgent_byte(&self) -> Option<u8> {
+        match self.urgent {
+            Some((_, Urgent::Here(b))) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Lynux: whether one is announced and not there yet.
+    pub fn urgent_coming(&self) -> bool {
+        matches!(self.urgent, Some((_, Urgent::Coming)))
+    }
+
+    pub fn take_urgent(&mut self) {
+        if let Some((_, u)) = &mut self.urgent {
+            *u = Urgent::Taken;
+        }
+    }
+
+    /// The next byte to be read (copied_seq): `remote_seq_no` is past the FIN
+    /// once that is taken.
+    fn next_read(&self) -> TcpSeqNumber {
+        match self.rx_fin_received {
+            true => self.remote_seq_no - 1,
+            false => self.remote_seq_no,
+        }
+    }
+
+    /// Lynux: whether the next byte is the urgent one (tcp_ioctl's SIOCATMARK).
+    pub fn at_mark(&self) -> bool {
+        self.urgent.is_some_and(|(at, _)| at == self.next_read())
+    }
+
+    /// Lynux: how much there is to read before the mark, else in all
+    /// (tcp_inq).
+    pub fn recv_before_mark(&self) -> usize {
+        let len = self.rx_buffer.len();
+        match self.urgent {
+            Some((at, _)) if !self.urgent_inline && at >= self.next_read() => {
+                len.min(at - self.next_read())
+            }
+            _ => len,
+        }
+    }
+
+    /// Lynux: whether there is something to read, besides an urgent byte that
+    /// comes next (tcp_poll).
+    pub fn is_readable(&self) -> bool {
+        self.rx_buffer.len() > (self.at_mark() && !self.urgent_inline) as usize
+    }
+
+    /// Lynux: read as `recv_slice`, or peek from `skip` on, up to the urgent
+    /// byte; past that if it comes first, itself only if in line (`tcp_recvmsg`).
+    /// Also whether to stop there.
+    pub fn read(&mut self, data: &mut [u8], peek: Option<usize>) -> (usize, bool) {
+        let mut off = peek.unwrap_or(0);
+        let mut n = 0;
+        let mark = self.urgent.map(|(at, _)| at);
+        while n < data.len() && off < self.rx_buffer.len() {
+            let mut end = data.len();
+            if let Some(at) = mark
+                && at >= self.next_read() + off
+            {
+                let left = at - (self.next_read() + off);
+                match left {
+                    0 if n > 0 => break,
+                    0 if !self.urgent_inline => {
+                        off += 1;
+                        continue;
+                    }
+                    0 => {}
+                    _ => end = end.min(n + left),
+                }
+            }
+            let k = self.rx_buffer.read_allocated(off, &mut data[n..end]);
+            (n, off) = (n + k, off + k);
+        }
+        let next = self.next_read() + off;
+        if peek.is_none() {
+            // As much is there.
+            self.rx_buffer.dequeue_allocated(off);
+            self.remote_seq_no += off;
+            self.pass_mark();
+        }
+        (n, mark == Some(next))
+    }
+
+    /// Nothing is urgent once it was read past.
+    fn pass_mark(&mut self) {
+        if self.urgent.is_some_and(|(at, _)| at < self.next_read()) {
+            self.urgent = None;
+        }
+    }
+
+    /// The segment at `seq` with `payload` and the urgent pointer `ptr`, if any
+    /// (tcp_urg, tcp_check_urg).
+    fn hear_urgent(&mut self, seq: TcpSeqNumber, ptr: Option<u16>, payload: &[u8], last: bool) {
+        let next = self.next_read() + self.rx_buffer.len();
+        // It points past the byte, if not to it as RFC 1122 has it.
+        let at = ptr.map(|p| seq + (p as usize).saturating_sub(!last as usize));
+        if let Some(at) = at
+            && at >= next
+            && self.urgent.is_none_or(|(was, _)| at > was)
+        {
+            self.urgent_count = self.urgent_count.wrapping_add(1);
+            // One before that comes next is lost: it isn't part of the stream.
+            if self.at_mark() && !self.urgent_inline && !self.rx_buffer.is_empty() {
+                self.rx_buffer.dequeue_allocated(1);
+                self.remote_seq_no += 1;
+            }
+            self.urgent = Some((at, Urgent::Coming));
+        }
+        if let Some((at, u @ Urgent::Coming)) = &mut self.urgent
+            && *at >= seq
+            && let Some(b) = payload.get(*at - seq)
+        {
+            *u = Urgent::Here(*b);
+        }
+    }
+
     /// The listener it waits for a connection for.
     pub(crate) fn listener(&self) -> Option<u64> {
         (self.state == State::Listen).then_some(self.listener)
@@ -2134,6 +2281,7 @@ impl<'a> Socket<'a> {
             sack_permitted: false,
             sack_ranges: [None, None, None],
             timestamp: None,
+            urgent: None,
             payload: &[],
         };
         let ip_reply_repr = IpRepr::new(
@@ -2952,6 +3100,9 @@ impl<'a> Socket<'a> {
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             self.local_seq_no = ack_number;
+            if self.urgent_out.is_some_and(|up| up <= ack_number) {
+                self.urgent_out = None;
+            }
 
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -3023,6 +3174,10 @@ impl<'a> Socket<'a> {
                 let rto = self.rtte.retransmission_timeout();
                 self.timer.set_for_retransmit(cx.now(), rto);
             }
+        }
+
+        if repr.control != TcpControl::Syn && (repr.urgent.is_some() || self.urgent_coming()) {
+            self.hear_urgent(repr.seq_number, repr.urgent, repr.payload, cx.urgent_last);
         }
 
         let payload_len = payload.len();
@@ -3251,7 +3406,9 @@ impl<'a> Socket<'a> {
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
-        if self.nagle && data_in_flight && !can_send_full && !want_fin {
+        // * Lynux: some of it is urgent (tcp_nagle_test)
+        let urgent = self.urgent_out.is_some();
+        if self.nagle && data_in_flight && !can_send_full && !want_fin && !urgent {
             can_send = false;
         }
 
@@ -3528,6 +3685,7 @@ impl<'a> Socket<'a> {
                 self.tsval_generator,
                 self.last_remote_tsval,
             ),
+            urgent: None,
             payload: &[],
         };
 
@@ -3751,6 +3909,14 @@ impl<'a> Socket<'a> {
             // Fill the MSS option. See RFC 6691 for an explanation of this calculation.
             let max_segment_size = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
             repr.max_seg_size = Some(max_segment_size as u16);
+        }
+
+        // Lynux: urgent data ahead (__tcp_transmit_skb).
+        if let Some(up) = self.urgent_out
+            && !matches!(repr.control, TcpControl::Syn | TcpControl::Rst)
+            && repr.seq_number < up
+        {
+            repr.urgent = Some((up - repr.seq_number).min(0xffff) as u16);
         }
 
         // Actually send the packet. If this succeeds, it means the packet is in
@@ -4015,6 +4181,7 @@ mod test {
         sack_permitted: false,
         sack_ranges: [None, None, None],
         timestamp: None,
+        urgent: None,
         payload: &[],
     };
     const _RECV_IP_TEMPL: IpRepr = IpReprIpvX(IpvXRepr {
@@ -4036,6 +4203,7 @@ mod test {
         sack_permitted: false,
         sack_ranges: [None, None, None],
         timestamp: None,
+        urgent: None,
         payload: &[],
     };
 

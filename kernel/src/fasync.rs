@@ -108,6 +108,11 @@ pub fn setown(f: &File, ty: OwnerType, nr: i32) -> KResult<()> {
     o.id = id;
     o.uid = c.uid;
     o.euid = c.euid;
+    let now = *o;
+    drop(o);
+    if let Some(s) = f.node.as_socket() {
+        s.owned(now);
+    }
     Ok(())
 }
 
@@ -297,24 +302,37 @@ pub fn send_sigio(f: &File, fd: i32, reason: i32) {
             },
         )
     };
+    deliver(&o, sig, info);
+}
+
+/// send_sigurg
+pub fn send_sigurg(o: &Fown) {
+    let info = Sender {
+        code: 0x80, // SI_KERNEL
+        ..Default::default()
+    };
+    deliver(o, signal::SIGURG, info);
+}
+
+fn deliver(o: &Fown, sig: u32, info: Sender) {
     match o.ty {
         OwnerType::Tid => {
             if let Some(t) = crate::task::find_task(o.id)
-                && permitted(&o, &t.process)
+                && permitted(o, &t.process)
             {
                 let _ = signal::send_thread_info(&t, sig, Some(info));
             }
         }
         OwnerType::Pid => {
             if let Some(p) = crate::task::find_process(o.id)
-                && permitted(&o, &p)
+                && permitted(o, &p)
             {
                 let _ = signal::send_process_info(&p, sig, Some(info));
             }
         }
         OwnerType::Pgrp => {
             for p in crate::task::all_processes() {
-                if p.pgid() == o.id && p.zombie.lock().is_none() && permitted(&o, &p) {
+                if p.pgid() == o.id && p.zombie.lock().is_none() && permitted(o, &p) {
                     let _ = signal::send_process_info(&p, sig, Some(info));
                 }
             }

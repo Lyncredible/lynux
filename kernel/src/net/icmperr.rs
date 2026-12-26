@@ -126,6 +126,8 @@ pub struct Errors {
     /// The interface the socket is bound to; 0: none.
     dev: Device,
     st: SpinLock<State>,
+    /// Who gets SIGURG (F_SETOWN).
+    pub owner: SpinLock<crate::fasync::Fown>,
 }
 
 const PMTUDISC_DONT: i32 = 0;
@@ -143,6 +145,7 @@ impl Errors {
     /// For a new socket with these options, an AF_INET6 one if `v6`.
     pub fn new(v6: bool, opts: &super::sockopt::Opts) -> Errors {
         Errors {
+            owner: Default::default(),
             dev: opts.bound.clone(),
             pending: AtomicI32::new(0),
             st: SpinLock::new(State {

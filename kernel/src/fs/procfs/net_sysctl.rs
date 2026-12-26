@@ -262,6 +262,10 @@ fn store(path: &str, new: String) -> KResult<()> {
         // Any user can set it in a namespace; all are looked at at times.
         ns.with(|s| s.tw_max = max.clamp(0, 16384) as usize);
     }
+    if path == "ipv4/tcp_stdurg" {
+        let on = ns.sysctl_ints(path, [0]) != [0];
+        ns.with(|s| s.iface.point_to_urgent(on));
+    }
     if path == "ipv4/tcp_rfc1337" {
         let on = ns.sysctl_ints(path, [0]) != [0];
         ns.with(|s| s.iface.keep_from_reset(on));
