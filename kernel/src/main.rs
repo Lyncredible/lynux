@@ -136,6 +136,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     mm::frame::init(mm, &reserved);
     mm::paging::init();
     mm::kstack::init();
+    mm::pieces::init();
     smp::init_bsp_gdt();
     arch::idt::init();
     arch::pic::init();

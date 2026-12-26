@@ -138,6 +138,9 @@ impl FrameAlloc {
             self.free += 1;
         }
     }
+    fn reserve(&self) -> usize {
+        (self.nframes / 64).max(256)
+    }
     fn alloc(&mut self) -> Option<usize> {
         let words = self.bitmap.len();
         for i in 0..words {
@@ -232,7 +235,14 @@ pub fn set_owner(p: u64, o: usize) {
 pub fn user_reserve_ok() -> bool {
     let g = FA.lock();
     let fa = g.as_ref().unwrap();
-    fa.free >= (fa.nframes / 64).max(256)
+    fa.free >= fa.reserve()
+}
+
+/// Whether the kernel can have `n` frames and leave half of that reserve.
+pub fn spare(n: usize) -> bool {
+    let g = FA.lock();
+    let fa = g.as_ref().unwrap();
+    fa.free >= n + fa.reserve() / 2
 }
 
 /// Allocate `n` contiguous frames aligned to `align` bytes (power of two,

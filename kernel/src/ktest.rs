@@ -10,6 +10,7 @@ pub fn run(name: &str) -> ! {
         "mm" => mm(),
         "irq" => irq(),
         "stack" => crate::mm::kstack::ktest(),
+        "pieces" => crate::mm::pieces::ktest(),
         "vfs" => vfs(),
         "klog" => crate::console::ktest(),
         "reasm" => crate::net::virtio::ktest(),
