@@ -149,7 +149,7 @@ type x command):
   at each stage; a SYN to a full accept queue is dropped. Test `reconnect`.
 - [x] IPv4 and IPv6 sockets side by side: which binds clash, IPV6_V6ONLY,
   IPv4-mapped addresses. Test `families`.
-- [ ] TCP itself differs in what it shows: no timestamps, windows scaled by 3
+- [ ] TCP itself differs in what it shows: windows scaled by 3
   (Linux 8), a minimum timeout of 1 s (200 ms). Not kept: the slow start
   threshold, pacing, busy and limited times.
 - [ ] TCP_CC_INFO, TCP_ULP, TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and

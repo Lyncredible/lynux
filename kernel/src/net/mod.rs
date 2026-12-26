@@ -874,6 +874,21 @@ pub(super) fn now() -> Instant {
     Instant::from_micros((crate::arch::time::monotonic_ns() / 1000) as i64)
 }
 
+/// TCP timestamps: milliseconds from a random start, so as not to tell how
+/// long the machine has been up.
+fn tcp_clock() -> u32 {
+    static START: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if START.load(Ordering::Relaxed) == 0 {
+        let mut b = [0u8; 4];
+        crate::dev::fill_random(&mut b);
+        let new = u32::from_le_bytes(b) | 1;
+        let _ = START.compare_exchange(0, new, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let start = START.load(Ordering::Relaxed);
+    // 0 stands for none.
+    (now().total_millis() as u32).wrapping_add(start).max(1)
+}
+
 pub fn ephemeral_port() -> u16 {
     if NEXT_PORT.load(Ordering::Relaxed) == 0 {
         let mut b = [0u8; 2];
@@ -964,6 +979,16 @@ impl Stack {
             } else {
                 t.abort();
                 self.orphan(h, Vec::new()); // until the RST is out
+            }
+        }
+    }
+
+    /// net.ipv4.tcp_timestamps, which counts as a SYN arrives.
+    pub fn set_stamps(&mut self, on: bool) {
+        for q in self.listen_q.values_mut() {
+            q.tune.stamps = on;
+            for &h in &q.handles {
+                q.tune.stamp(self.sockets.get_mut(h));
             }
         }
     }

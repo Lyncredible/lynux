@@ -53,8 +53,8 @@ setsockopt accepted and forgot them.
 - [x] Lost segments go again after Linux's RTO (200 ms and the round trip,
   then doubled), SYNs after 1 s each for the first four; TCP_SYNCNT (test
   `tcprto`, output as Linux 7.0's).
-- [ ] No timestamps (RFC 7323), so after a loss the RTO stays doubled until a
-  segment is acknowledged that went once, as Linux's with tcp_timestamps 0.
+- [x] TCP timestamps (RFC 7323), unless tcp_timestamps is 0: round trips after
+  a loss, and old duplicates dropped (test `tcpstamps`).
 - [ ] No tail loss probe (tcp_early_retrans): Linux sends the last segment
   once more before the RTO. tcp_rto_min_us, tcp_syn_linear_timeouts and the
   other retry sysctls change nothing, nor does the listener's SYN-ACK count.

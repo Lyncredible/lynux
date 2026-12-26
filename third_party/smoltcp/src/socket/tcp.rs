@@ -677,6 +677,8 @@ pub struct Socket<'a> {
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
+    /// Lynux: the one for the next connection, if the peer has it too.
+    tsval_wanted: Option<TcpTimestampGenerator>,
 
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
@@ -771,6 +773,7 @@ impl<'a> Socket<'a> {
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
+            tsval_wanted: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
 
@@ -785,8 +788,35 @@ impl<'a> Socket<'a> {
     }
 
     /// Enable or disable TCP Timestamp.
+    /// Lynux: from the next connection on; it is agreed on as one opens.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
-        self.tsval_generator = generator;
+        self.tsval_wanted = generator;
+        if matches!(self.state, State::Closed | State::Listen) {
+            self.tsval_generator = generator;
+        }
+    }
+
+    /// Lynux: whether `ts`, of a segment, is older than the peer's last by
+    /// more than `slack` ms: an old duplicate (PAWS, RFC 7323 5;
+    /// tcp_paws_check).
+    fn is_stale(&self, ts: Option<TcpTimestampRepr>, slack: i32, now: Instant) -> bool {
+        // The peer's clock may have wrapped in 24 days.
+        let recent = |h| now < h + Duration::from_secs(24 * 24 * 60 * 60);
+        self.tsval_generator.is_some()
+            && self.stats.opened
+            && self.last_remote_tsval != 0
+            && ts.is_some_and(|t| {
+                self.last_remote_tsval.wrapping_sub(t.tsval) as i32 > slack
+            })
+            && self.stats.heard().is_some_and(recent)
+    }
+
+    /// Lynux: the round trip `ts`, of an acknowledgement, tells: also of what
+    /// was sent again (tcp_ack_update_rtt).
+    fn stamped_rtt(&self, ts: Option<TcpTimestampRepr>) -> Option<Duration> {
+        let sent = ts.map(|t| t.tsecr).filter(|&t| t != 0)?;
+        let ms = self.tsval_generator?().wrapping_sub(sent) as i32;
+        (ms >= 0).then(|| Duration::from_millis(ms.max(1) as u64))
     }
 
     /// Return whether TCP Timestamp is enabled.
@@ -1186,6 +1216,8 @@ impl<'a> Socket<'a> {
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
         self.keep_at = None;
+        self.tsval_generator = self.tsval_wanted;
+        self.last_remote_tsval = 0;
 
         #[cfg(feature = "async")]
         {
@@ -1853,9 +1885,11 @@ impl<'a> Socket<'a> {
 
     fn ack_reply(&mut self, ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
-        reply_repr.timestamp = repr
-            .timestamp
-            .and_then(|tcp_ts| tcp_ts.generate_reply(self.tsval_generator));
+        // Lynux: the stamp of what is acknowledged, not of `repr`.
+        reply_repr.timestamp = TcpTimestampRepr::generate_reply_with_tsval(
+            self.tsval_generator,
+            self.last_remote_tsval,
+        );
 
         // From RFC 793:
         // [...] an empty acknowledgment segment containing the current send-sequence number
@@ -2090,6 +2124,16 @@ impl<'a> Socket<'a> {
             }
         }
 
+        // Lynux: an ACK alone does no harm, and may only have been overtaken.
+        // TCP_PAWS_WINDOW is 1.
+        if self.is_stale(repr.timestamp, 1, cx.now()) && repr.control != TcpControl::Rst {
+            if !repr.payload.is_empty() || repr.control == TcpControl::Fin {
+                return Some(self.ack_reply(ip_repr, repr));
+            } else if repr.control == TcpControl::Syn {
+                return self.challenge_ack_reply(cx, ip_repr, repr);
+            }
+        }
+
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
@@ -2283,6 +2327,8 @@ impl<'a> Socket<'a> {
                 self.stats = Stats::default();
                 self.rtte = RttEstimator::default();
                 self.unacked.clear();
+                self.tsval_generator = self.tsval_wanted;
+                self.last_remote_tsval = 0;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -2558,7 +2604,17 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_ack = Some(ack_number);
 
                     // Notify of fresh ACK
-                    if let Some(rtt) = self.rtte.on_ack(cx.now(), ack_number) {
+                    let mut rtt = self.rtte.on_ack(cx.now(), ack_number);
+                    if rtt.is_none()
+                        && ack_len > 0
+                        && (self.stats.backoff > 0 || self.rtte.timestamp.is_none())
+                    {
+                        rtt = self.stamped_rtt(repr.timestamp);
+                        if let Some(rtt) = rtt {
+                            self.rtte.sample(rtt.total_millis() as u32);
+                        }
+                    }
+                    if let Some(rtt) = rtt {
                         self.stats.sample(rtt);
                         self.stats.backoff = 0;
                     }
@@ -2601,7 +2657,14 @@ impl<'a> Socket<'a> {
         }
 
         // update last remote tsval
-        if let Some(timestamp) = repr.timestamp {
+        // Lynux: only that of the next segment to acknowledge, so that a
+        // delayed ACK counts from the first (tcp_replace_ts_recent), and not
+        // an older one.
+        if let Some(timestamp) = repr.timestamp
+            && (repr.control == TcpControl::Syn
+                || self.remote_last_ack.is_none_or(|ack| repr.seq_number <= ack))
+            && !self.is_stale(repr.timestamp, 0, cx.now())
+        {
             self.last_remote_tsval = timestamp.tsval;
         }
 
