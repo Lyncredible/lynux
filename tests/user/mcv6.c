@@ -276,5 +276,95 @@ int main(void) {
         usleep(30000), hear("got", r);
     }
     close(s), close(r);
+    puts("raw");
+    // Echo requests to all nodes: the socket hears its own, and this host answers.
+    r = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_ICMPV6);
+    struct icmp6_filter flt;
+    ICMP6_FILTER_SETBLOCKALL(&flt);
+    ICMP6_FILTER_SETPASS(128, &flt), ICMP6_FILTER_SETPASS(129, &flt);
+    setsockopt(r, IPPROTO_ICMPV6, ICMP6_FILTER, &flt, sizeof flt);
+    const char *to[] = {"ff02::1", "ff02::99", "ff02::99"};
+    for (int i = 0; i < 3; i++) {
+        if (i == 2)
+            printf("  join %s\n", err(join(r, "ff02::99", eth, 1)));
+        char echo[12] = {128};
+        a = at(to[i], 0, eth);
+        printf("  echo to %s: %s\n", to[i], err(sendto(r, echo, 12, 0, (void *)&a, sizeof a)));
+        usleep(100000);
+        char b2[100], ctl[200];
+        struct sockaddr_in6 from;
+        struct iovec v = {b2, sizeof b2};
+        for (int k = 0; k < 4; k++) {
+            struct msghdr m = {&from, sizeof from, &v, 1, ctl, sizeof ctl, 0};
+            int got = recvmsg(r, &m, 0);
+            if (got < 0)
+                break;
+            printf("    type %d from %s\n", (unsigned char)b2[0], text(&from.sin6_addr));
+        }
+    }
+    // Loop and hop options, a second listener with and without membership.
+    int r3 = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200), r4 = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200), r5 = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200);
+    s = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200);
+    for (int i = 0; i < 6; i++) {
+        if (i == 1)
+            printf("  join %s\n", err(join(r3, "ff02::55", eth, 1)));
+        if (i == 2)
+            printf("  not all %s\n", err(opt(r4, IPV6_MULTICAST_ALL, 0)));
+        if (i == 3)
+            printf("  hops %s\n", err(opt(s, IPV6_MULTICAST_HOPS, 6)));
+        if (i == 4)
+            printf("  no loop %s\n", err(opt(s, IPV6_MULTICAST_LOOP, 0)));
+        if (i == 5) {
+            opt(s, IPV6_MULTICAST_LOOP, 1);
+            a = at("ff02::55", 0, eth);
+            printf("  bind %s\n", err(bind(r5, (void *)&a, sizeof a)));
+        }
+        a = at("ff02::55", 0, i == 5 ? 0 : eth);
+        printf("  protocol 200: %s\n", err(sendto(s, "hello", 5, 0, (void *)&a, sizeof a)));
+        usleep(30000), hear("member", r3), hear("other", r4), hear("third", r5);
+    }
+    close(s), close(r3), close(r4), close(r5), close(r);
+    puts("raw, bound");
+    r = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200), r2 = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200), s = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, 200);
+    a = at("fd09::1", 0, 0);
+    printf("  bind %s", err(bind(r, (void *)&a, sizeof a)));
+    a = at("ff02::56", 0, 0);
+    printf(", group without scope %s", err(bind(r2, (void *)&a, sizeof a)));
+    a = at("ff0e::56", 0, 0);
+    printf(", wide group %s\n", err(bind(r2, (void *)&a, sizeof a)));
+    join(s, "ff02::55", eth, 1);
+    for (int i = 0; i < 3; i++) {
+        if (i)
+            printf("  %s %s\n", i == 1 ? "not all" : "join", err(i == 1 ? opt(r, IPV6_MULTICAST_ALL, 0) : join(r, "ff02::55", eth, 1)));
+        a = at("ff02::55", 0, eth);
+        printf("  send %s\n", err(sendto(s, "hello", 5, 0, (void *)&a, sizeof a)));
+        usleep(30000), hear("bound", r), hear("to another group", r2);
+    }
+    int names[] = {IPV6_MULTICAST_IF, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_LOOP, IPV6_MULTICAST_ALL};
+    for (int i = 0; i < 4; i++) {
+        int v = -1;
+        n = sizeof v;
+        printf("  option %d: %s", names[i], err(getsockopt(r, IPPROTO_IPV6, names[i], &v, &n)));
+        printf(" %d, 300 %s\n", v, err(opt(r, names[i], 300)));
+    }
+    close(r), close(r2), close(s);
+    puts("ping");
+    f = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+    (void)!write(f, "0 100", 5), close(f);
+    s = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMPV6);
+    opt(s, IPV6_RECVHOPLIMIT, 1);
+    for (int i = 0; i < 4; i++) {
+        if (i == 1)
+            printf("  if %s\n", err(opt(s, IPV6_MULTICAST_IF, eth)));
+        if (i == 2)
+            printf("  no loop %s\n", err(opt(s, IPV6_MULTICAST_LOOP, 0)));
+        if (i == 3)
+            opt(s, IPV6_MULTICAST_LOOP, 1), printf("  join %s\n", err(join(s, "ff02::99", eth, 1)));
+        char echo[12] = {128};
+        a = at(i == 3 ? "ff02::99" : "ff02::1", 0, i ? 0 : eth);
+        printf("  ping: %s\n", err(sendto(s, echo, 12, 0, (void *)&a, sizeof a)));
+        usleep(100000), hear("got", s);
+    }
+    close(s);
     puts("TEST PASS mcv6");
 }
