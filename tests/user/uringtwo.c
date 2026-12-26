@@ -4,6 +4,7 @@
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -160,7 +161,79 @@ static void shared(void) {
     int n = enter(&a, 1, 1);
     used = cpu() - used, printf("  the parent: %d%s,", n, used > 100 ? " busy" : ""), look("this", &a), printf(", flags %x\n", *U(&b, sq_off.flags)), wait(0), wait(0);
 }
-int main(void) {
+static int get(struct ring *r) { return syscall(SYS_io_uring_enter, r->fd, 0, 0, IORING_ENTER_GETEVENTS, 0, 0) < 0 ? -errno : 0; }
+static int reg(struct ring *r, int op) { return syscall(SYS_io_uring_register, r->fd, op, 0, 0) < 0 ? -errno : 0; }
+static void *tries(void *p) {
+    struct ring *r = p;
+    next(r, IORING_OP_NOP, -1, 1);
+    int k = enter(r, 1, 0), g = get(r);
+    return printf(" submits %d, gets events %d, registers %d %d;", k, g, reg(r, IORING_UNREGISTER_FILES), reg(r, IORING_REGISTER_ENABLE_RINGS)), look("has", r), puts(""), (void *)0;
+}
+// Who may use a ring with SINGLE_ISSUER.
+static void issuers(void) {
+    static const unsigned f[] = {0, IORING_SETUP_SINGLE_ISSUER, DEFER, IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_R_DISABLED};
+    for (int k = 0; k < 4; k++) {
+        struct ring r;
+        pthread_t t;
+        setup(&r, f[k]), printf("case: flags %x\n  a thread", f[k]), pthread_create(&t, 0, tries, &r), pthread_join(t, 0);
+        if (!fork())
+            printf("  a child"), tries(&r), _exit(0);
+        wait(0), printf("  the maker"), tries(&r), close(r.fd);
+    }
+}
+// The submitter goes, with work waiting that others were told of.
+static void gone(int how) {
+    static char c[8];
+    struct ring b;
+    int s[2];
+    struct pollfd p = {.events = POLLIN};
+    if (fork()) {
+        wait(0), usleep(600000);
+        return;
+    }
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&b, DEFER | IORING_SETUP_TASKRUN_FLAG), p.fd = b.fd;
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, enter(&b, 1, 0);
+    if (!fork()) {
+        usleep(200000), printf("  polls %d,", poll(&p, 1, 0)), look("has", &b), printf(", polls %d\n", poll(&p, 1, 0)), _exit(0);
+    }
+    write(s[1], "x", 1), poll(&p, 1, 0);
+    how ? execl("/proc/self/exe", "uringtwo", "sleep", (char *)0) : 0;
+    _exit(0);
+}
+static volatile int pausing, stop, stale;
+static struct ring busy;
+static void *watches(void *p) {
+    struct pollfd f = {busy.fd, POLLIN};
+    while (!stop) {
+        poll(&f, 1, 20);
+        if (pausing && (usleep(1000), pausing) && poll(&f, 1, 0) && pausing)
+            stale++;
+    }
+    return p;
+}
+static void raced(void) {
+    static char c[8];
+    int s[2];
+    pthread_t t;
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&busy, DEFER), pthread_create(&t, 0, watches, 0);
+    for (int i = 0; i < 150; i++) {
+        struct io_uring_sqe *q = next(&busy, IORING_OP_RECV, s[0], 1);
+        q->addr = (long)c, q->len = 8;
+        if (i % 50 == 0 && !fork()) {
+            for (int j = 0; j < 50; j++)
+                usleep(7000), write(s[1], "x", 1);
+            _exit(0);
+        }
+        enter(&busy, 1, 1), __atomic_store_n(U(&busy, cq_off.head), *U(&busy, cq_off.tail), __ATOMIC_RELEASE), pausing = 1, usleep(4000), pausing = 0;
+    }
+    stop = 1, pthread_join(t, 0), printf("  another thread's polls with nothing there: %s\n", stale ? "some" : "none"), close(busy.fd);
+    while (wait(0) > 0)
+        ;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "sleep"))
+        return usleep(500000);
     static const struct {
         const char *name;
         unsigned a, b;
@@ -202,6 +275,6 @@ int main(void) {
             alarm(0), t = ms() - t, printf("  %s: %d%s,", what[how], n, t > 500 ? " late" : ""), look("this", &a), look("the other", &b), puts("");
             (void)ev, waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(e), close(ep), munmap(a.q, 8192), munmap(b.q, 8192), munmap(a.s, 4096), munmap(b.s, 4096);
         }
-    idle(), tells(), puts("case: a ring shared with a child"), shared();
+    idle(), tells(), puts("case: a ring shared with a child"), shared(), issuers(), puts("case: the submitter exits"), gone(0), puts("case: it executes a program"), gone(1), puts("case: a look as the work runs"), raced();
     puts("TEST PASS uringtwo");
 }

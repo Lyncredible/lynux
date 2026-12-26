@@ -976,6 +976,9 @@ pub struct Ring {
     /// The thread that last submitted: its task work runs the ring's
     /// waiting requests.
     submitter: AtomicU32,
+    /// SINGLE_ISSUER: the only task that may submit (its tid; 0: not known
+    /// until the ring is enabled).
+    issuer: AtomicU32,
     /// DEFER_TASKRUN: work was waiting when last looked (io_has_work).
     work: AtomicBool,
     inner: SpinLock<Inner>,
@@ -1094,9 +1097,15 @@ fn rings() -> Vec<Arc<Ring>> {
 /// runs with what that program is given.
 pub fn exec() {
     working(|| {
-        rings()
-            .iter()
-            .for_each(|r| r.cancel_all(&Sqe::own, &|_| true))
+        for r in rings() {
+            // What a DEFER_TASKRUN ring has waiting is done, as the memory is
+            // still that of the old program.
+            if r.flags & SETUP_DEFER_TASKRUN != 0 && r.allowed().is_ok() {
+                r.progress();
+            }
+            r.cancel_all(&Sqe::own, &|_| true);
+            r.leave();
+        }
     })
 }
 
@@ -1116,13 +1125,15 @@ pub fn exit() {
     };
     for r in rings() {
         working(|| r.cancel_all(&its, &tracked));
-        let mut i = r.inner.lock();
-        let i = &mut *i;
+        let mut guard = r.inner.lock();
+        let i = &mut *guard;
         let waiting = (i.pending.iter_mut())
             .flat_map(|p| core::iter::once(&mut p.sqe).chain(p.chain.iter_mut()));
         for s in waiting.chain(i.resume.iter_mut().flatten()) {
             s.gone |= its(s);
         }
+        drop(guard);
+        r.leave();
     }
 }
 
@@ -2437,34 +2448,56 @@ impl Ring {
     /// polls (the poll generation is global: any wakeup, e.g. a write to
     /// the console, would re-fire them on every return to user mode).
     fn ready(&self) -> bool {
-        self.may_run(false)
+        self.may_run(&self.inner.lock(), false)
     }
 
     /// Whether a DEFER_TASKRUN ring has work waiting (io_has_work), as its
-    /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring locked.
+    /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring
+    /// locked.
     fn has_work(&self) -> bool {
-        let run = self.may_run(true);
-        let has = run || !self.inner.lock().overflow.is_empty();
-        // Others see only their own requests: they don't take it back.
-        let t = crate::task::current();
-        let its = self.submitter.load(Ordering::Relaxed) == t.tid;
+        let i = self.inner.lock();
+        let run = self.may_run(&i, true);
+        let has = run || !i.overflow.is_empty();
+        // Others see only their own requests: they don't take it back, unless
+        // the submitter is gone.
+        let by = self.submitter.load(Ordering::Relaxed);
+        let its = by == 0 || by == crate::task::current().tid;
         if !has && !its {
             return self.work.load(Ordering::Relaxed);
         }
         if self.flags & SETUP_TASKRUN_FLAG != 0 && (run || its) {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
         }
-        if !self.work.swap(has, Ordering::Relaxed) && has {
+        let new = !self.work.swap(has, Ordering::Relaxed) && has;
+        drop(i);
+        if new {
             crate::task::wait::poll_wake();
         }
         has
     }
 
+    /// The caller, whose requests were cancelled, submits no more.
+    fn leave(&self) {
+        let tid = crate::task::current().tid;
+        let was = (self.submitter).compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
+        if was.is_ok() && self.flags & SETUP_DEFER_TASKRUN != 0 {
+            self.has_work();
+        }
+    }
+
+    /// Whether the caller may submit, and on a DEFER_TASKRUN ring run work.
+    fn allowed(&self) -> KResult<()> {
+        match self.issuer.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            t if t == crate::task::current().tid => Ok(()),
+            _ => Err(EEXIST),
+        }
+    }
+
     /// `multi`: also what makes a multishot poll fire again.
-    fn may_run(&self, multi: bool) -> bool {
+    fn may_run(&self, i: &Inner, multi: bool) -> bool {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
-        let i = self.inner.lock();
         if !i.later.is_empty() || i.resume.iter().any(ours) {
             return true;
         }
@@ -2488,6 +2521,10 @@ impl Ring {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, false);
         }
         self.run_pending(false);
+        // Someone else looked meanwhile, maybe at what has run now.
+        if self.work.load(Ordering::Relaxed) {
+            self.has_work();
+        }
     }
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
@@ -2943,6 +2980,10 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         flags,
         array_off,
         submitter: AtomicU32::new(0),
+        issuer: AtomicU32::new(match flags & (SETUP_SINGLE_ISSUER | SETUP_R_DISABLED) {
+            SETUP_SINGLE_ISSUER => crate::task::current().tid,
+            _ => 0,
+        }),
         work: AtomicBool::new(false),
         inner: SpinLock::new(Inner {
             sq_head: 0,
@@ -3064,6 +3105,9 @@ pub fn sys_io_uring_enter(
         }
         (arg, None)
     };
+    if to_submit > 0 || flags & ENTER_GETEVENTS != 0 && ring.flags & SETUP_DEFER_TASKRUN != 0 {
+        ring.allowed()?;
+    }
     let submitted = if to_submit > 0 {
         crate::task::current()
             .uses_uring
@@ -3278,6 +3322,7 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
     }
     let (f, ()) = ring_of(fd)?;
     let ring = f.node.as_any().downcast_ref::<Ring>().unwrap();
+    ring.allowed()?;
     if matches!(op, REG_PBUF_RING | UNREG_PBUF_RING | REG_PBUF_STATUS) {
         if arg == 0 || nr != 1 {
             return Err(EINVAL);
@@ -3430,6 +3475,9 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
                 return Err(EBADFD);
             }
             i.disabled = false;
+            if ring.flags & SETUP_SINGLE_ISSUER != 0 {
+                (ring.issuer).store(crate::task::current().tid, Ordering::Relaxed);
+            }
             Ok(0)
         }
         _ => Err(EINVAL),
