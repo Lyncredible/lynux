@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 // Newer than some headers.
 #define FRA_DSCP 25
@@ -423,7 +424,7 @@ int main(void) {
         list(AF_INET);
         _exit(0);
     }
-    usleep(300000);
+    wait(NULL);
     if (!fork()) {
         unshare(CLONE_NEWNET);
         nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -431,7 +432,7 @@ int main(void) {
         list(AF_UNSPEC);
         _exit(0);
     }
-    usleep(300000);
+    wait(NULL);
     // A namespace of another user namespace: its own ids, seen from both.
     int up[2], down[2];
     char c;
