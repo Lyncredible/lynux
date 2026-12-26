@@ -5149,6 +5149,9 @@ def register(test):
         'case: a timeout that the wait begins',
         '  2, this 1:1 2:-62',
         '  0, this 5:1 the other 1:1',
+        'case: a ring shared with a child',
+        '  the child: poll 1 1',
+        '  the parent: 1, this 2:1, flags 4',
         'TEST PASS uringtwo',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Long io_uring chains, and requests that wait for their own ring. Output as Linux 7.0's.

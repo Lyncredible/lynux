@@ -133,6 +133,33 @@ static void tells(void) {
         printf("  %d%s,", n, t > 500 ? " late" : ""), look("this", &a), other ? look("the other", &b) : (void)0, puts(""), waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(v[0]), close(v[1]);
     }
 }
+static long cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+// A child polls the ring that its parent has work on, and waits.
+static void shared(void) {
+    static char c[8], d[8];
+    struct ring a, b;
+    int s[2], v[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s), socketpair(AF_UNIX, SOCK_STREAM, 0, v), setup(&a, 0), setup(&b, DEFER | IORING_SETUP_TASKRUN_FLAG);
+    struct io_uring_sqe *q = next(&b, IORING_OP_RECV, s[0], 1);
+    q->addr = (long)c, q->len = 8, enter(&b, 1, 0), q = next(&a, IORING_OP_RECV, v[0], 2), q->addr = (long)d, q->len = 8;
+    pid_t pid = fork();
+    if (!pid) {
+        struct pollfd p = {b.fd, POLLIN};
+        long t = ms(), used = cpu();
+        int n = poll(&p, 1, 700);
+        used = cpu() - used, t = ms() - t, printf("  the child: poll %d %x%s%s\n", n, p.revents, t > 400 ? " late" : "", used > 100 ? " busy" : "");
+        poll(&p, 1, 0), usleep(500000), write(v[1], "x", 1), _exit(0);
+    }
+    if (!fork())
+        usleep(100000), write(s[1], "x", 1), usleep(900000), _exit(0);
+    long used = cpu();
+    int n = enter(&a, 1, 1);
+    used = cpu() - used, printf("  the parent: %d%s,", n, used > 100 ? " busy" : ""), look("this", &a), printf(", flags %x\n", *U(&b, sq_off.flags)), wait(0), wait(0);
+}
 int main(void) {
     static const struct {
         const char *name;
@@ -175,6 +202,6 @@ int main(void) {
             alarm(0), t = ms() - t, printf("  %s: %d%s,", what[how], n, t > 500 ? " late" : ""), look("this", &a), look("the other", &b), puts("");
             (void)ev, waitpid(pid, 0, 0), close(a.fd), close(b.fd), close(s[0]), close(s[1]), close(e), close(ep), munmap(a.q, 8192), munmap(b.q, 8192), munmap(a.s, 4096), munmap(b.s, 4096);
         }
-    idle(), tells();
+    idle(), tells(), puts("case: a ring shared with a child"), shared();
     puts("TEST PASS uringtwo");
 }

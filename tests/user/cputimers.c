@@ -43,7 +43,7 @@ static void burn(clockid_t c, long ms, int sig) {
 static void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
     while (nanosleep(&ts, &ts) != 0)
-        ;
+        CHECK(errno == EINTR);
 }
 
 static clockid_t thread_clock;
@@ -77,9 +77,15 @@ int main(void) {
 
     // ITIMER_VIRTUAL does not run while the process sleeps.
     struct itimerval it = {{0, 0}, {0, 50000}}, cur;
+    struct rusage r0, r1;
+    struct timespec t0, t1;
+    getrusage(RUSAGE_SELF, &r0), clock_gettime(CLOCK_MONOTONIC, &t0);
     CHECK(setitimer(ITIMER_VIRTUAL, &it, NULL) == 0);
     sleep_ms(200);
     CHECK(getitimer(ITIMER_VIRTUAL, &cur) == 0);
+    getrusage(RUSAGE_SELF, &r1), clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (got[SIGVTALRM] || cur.it_value.tv_usec <= 30000)
+        printf("user %ld to %ld us, system %ld to %ld, left %ld, fired %d, slept %ld ms\n", (long)r0.ru_utime.tv_usec, (long)r1.ru_utime.tv_usec, (long)r0.ru_stime.tv_usec, (long)r1.ru_stime.tv_usec, (long)cur.it_value.tv_usec, got[SIGVTALRM], (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
     CHECK(got[SIGVTALRM] == 0 && cur.it_value.tv_usec > 30000);
     burn(CLOCK_PROCESS_CPUTIME_ID, 1000, SIGVTALRM);
     CHECK(got[SIGVTALRM] == 1);

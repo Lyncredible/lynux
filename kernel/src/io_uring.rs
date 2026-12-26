@@ -2444,10 +2444,16 @@ impl Ring {
     /// polls say; IORING_SQ_TASKRUN is for what there is to run. With no ring locked.
     fn has_work(&self) -> bool {
         let run = self.may_run(true);
-        if self.flags & SETUP_TASKRUN_FLAG != 0 {
+        let has = run || !self.inner.lock().overflow.is_empty();
+        // Others see only their own requests: they don't take it back.
+        let t = crate::task::current();
+        let its = self.submitter.load(Ordering::Relaxed) == t.tid;
+        if !has && !its {
+            return self.work.load(Ordering::Relaxed);
+        }
+        if self.flags & SETUP_TASKRUN_FLAG != 0 && (run || its) {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, run);
         }
-        let has = run || !self.inner.lock().overflow.is_empty();
         if !self.work.swap(has, Ordering::Relaxed) && has {
             crate::task::wait::poll_wake();
         }
@@ -2476,11 +2482,12 @@ impl Ring {
 
     /// Retry waiting requests that may now proceed; expire timeouts.
     fn progress(&self) {
-        self.run_pending(false);
+        // First, as more may come meanwhile.
         self.work.store(false, Ordering::Relaxed);
         if self.flags & SETUP_TASKRUN_FLAG != 0 {
             self.set_flag(R_SQ_FLAGS, SQ_TASKRUN, false);
         }
+        self.run_pending(false);
     }
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
