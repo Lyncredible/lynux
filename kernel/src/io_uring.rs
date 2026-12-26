@@ -374,6 +374,27 @@ struct Pending {
     wait: Wait,
     /// The rest of its link chain, run once it completes.
     chain: VecDeque<Sqe>,
+    /// What a check found that the file tells of but once (a change).
+    told: core::sync::atomic::AtomicU16,
+}
+
+impl Pending {
+    fn new(sqe: Sqe, wait: Wait, chain: VecDeque<Sqe>) -> Pending {
+        Pending {
+            sqe,
+            wait,
+            chain,
+            told: 0.into(),
+        }
+    }
+    /// What `f` is ready for, of `ev`.
+    fn poll(&self, f: &File, ev: u16) -> u16 {
+        let m = f.poll() & (ev | POLLERR | POLLHUP);
+        let once = m & (POLLERR | crate::fs::POLLPRI);
+        m | self
+            .told
+            .fetch_or(once, core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// A buffer group (sqe->buf_group).
@@ -1307,6 +1328,8 @@ impl Ring {
                     return Err(EINVAL);
                 }
                 let ev = sqe.op_flags as u16;
+                // First: a change meanwhile is looked for again.
+                let generation = crate::task::wait::poll_generation();
                 let m = f.poll() & (ev | POLLERR | POLLHUP);
                 if m != 0 && !multi {
                     return done(Ok(m as u64));
@@ -1315,12 +1338,7 @@ impl Ring {
                     let mut i = self.inner.lock();
                     self.post(&mut i, sqe.user_data, m as i32, CQE_F_MORE);
                 }
-                Ok(Outcome::Later(Wait::Poll(
-                    f,
-                    ev,
-                    multi,
-                    crate::task::wait::poll_generation(),
-                )))
+                Ok(Outcome::Later(Wait::Poll(f, ev, multi, generation)))
             }
             OP_POLL_REMOVE => {
                 if sqe.len != 0 || sqe.op_flags != 0 {
@@ -1519,26 +1537,22 @@ impl Ring {
                 let mut i = self.inner.lock();
                 if let Some(t) = link_timeout {
                     match read_timespec(t.addr) {
-                        Ok(ns) => i.pending.push(Pending {
-                            sqe: t,
-                            wait: Wait::Timeout(
+                        Ok(ns) => i.pending.push(Pending::new(
+                            t,
+                            Wait::Timeout(
                                 Some(crate::arch::time::monotonic_ns().saturating_add(ns)),
                                 None,
                             ),
-                            chain: VecDeque::from([Sqe {
+                            VecDeque::from([Sqe {
                                 opcode: 0xff,
                                 user_data: sqe.user_data,
                                 ..Sqe::default()
                             }]),
-                        }),
+                        )),
                         Err(e) => self.post(&mut i, t.user_data, -e.0, 0),
                     }
                 }
-                i.pending.push(Pending {
-                    sqe,
-                    wait: w,
-                    chain,
-                });
+                i.pending.push(Pending::new(sqe, w, chain));
             }
         }
     }
@@ -1551,9 +1565,7 @@ impl Ring {
         let now = crate::arch::time::monotonic_ns();
         let i = self.inner.lock();
         i.pending.iter().any(|p| match &p.wait {
-            Wait::Ready(f, ev) | Wait::Poll(f, ev, false, _) => {
-                f.poll() & (ev | POLLERR | POLLHUP) != 0
-            }
+            Wait::Ready(f, ev) | Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
             Wait::Poll(_, _, true, _) => false,
             Wait::Timeout(Some(d), _) => *d <= now,
             Wait::Timeout(None, _) => false,
@@ -1579,10 +1591,10 @@ impl Ring {
                 let mut i = self.inner.lock();
                 self.flush_overflow(&mut i);
                 let k = i.pending.iter().position(|p| match &p.wait {
-                    Wait::Ready(f, ev) => f.poll() & (ev | POLLERR | POLLHUP) != 0,
+                    Wait::Ready(f, ev) => p.poll(f, *ev) != 0,
                     Wait::Poll(f, ev, multi, g) => {
-                        f.poll() & (ev | POLLERR | POLLHUP) != 0
-                            && (!multi || (!task_work && *g != generation))
+                        // The generation first: a check may use up the event.
+                        (!multi || (!task_work && *g != generation)) && p.poll(f, *ev) != 0
                     }
                     Wait::Timeout(Some(d), _) => *d <= now,
                     Wait::Timeout(None, _) => false,
@@ -1598,16 +1610,16 @@ impl Ring {
                     chain.push_front(next.sqe);
                     self.run_chain(chain, &mut deferred, true);
                 }
-                Wait::Poll(f, ev, multi, _) => {
-                    let m = f.poll() & (ev | POLLERR | POLLHUP);
+                Wait::Poll(ref f, ev, multi, _) => {
+                    let (m, f) = (next.poll(f, ev), f.clone());
                     if multi {
                         let mut i = self.inner.lock();
                         self.post(&mut i, next.sqe.user_data, m as i32, CQE_F_MORE);
-                        i.pending.push(Pending {
-                            sqe: next.sqe,
-                            wait: Wait::Poll(f, ev, true, generation),
-                            chain: next.chain,
-                        });
+                        i.pending.push(Pending::new(
+                            next.sqe,
+                            Wait::Poll(f, ev, true, generation),
+                            next.chain,
+                        ));
                     } else {
                         self.finish(next.sqe, (m as i32, 0), next.chain, &mut deferred, None);
                     }

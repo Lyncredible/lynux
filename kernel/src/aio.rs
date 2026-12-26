@@ -207,11 +207,13 @@ impl AioCtx {
                 if rev != 0 {
                     let p = st.polls.remove(i);
                     // As Linux's aio_poll_wake, the result is the wakeup's
-                    // mask, not filtered by the requested events.
+                    // mask, not filtered by the requested events; files that
+                    // tell of changes give none (aio_poll_complete_work).
+                    let res = if p.file.node.is_stream() { ready } else { rev };
                     let ev = IoEvent {
                         data: p.data,
                         obj: p.obj,
-                        res: ready as i64,
+                        res: res as i64,
                         res2: 0,
                     };
                     if self.push_event_locked(&st, ev) {

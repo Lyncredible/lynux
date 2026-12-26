@@ -56,21 +56,21 @@ pub struct File {
 pub static NR_FILES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 impl File {
-    /// An attribute of sysfs or a cgroup (kernfs).
-    fn is_kernfs(&self) -> bool {
+    /// An attribute of sysfs (kernfs; a cgroup's file knows itself).
+    fn is_sysfs(&self) -> bool {
         const SYSFS_MAGIC: u64 = 0x6265_6572;
-        const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
         // The kind first: statfs may be slow.
-        self.node.kind() == Kind::File
-            && (self.node.statfs())
-                .is_some_and(|s| matches!(s.magic, SYSFS_MAGIC | CGROUP2_SUPER_MAGIC))
+        self.node.kind() == Kind::File && self.node.statfs().is_some_and(|s| s.magic == SYSFS_MAGIC)
     }
 
     /// What it is ready for, and what else poll(2) tells.
     pub fn poll(&self) -> u16 {
         let m = self.node.poll();
         // Changed since it was read (kernfs_generic_poll): never read is.
-        if !self.was_read.load(core::sync::atomic::Ordering::Relaxed) && self.is_kernfs() {
+        if !self.node.is_stream()
+            && !self.was_read.load(core::sync::atomic::Ordering::Relaxed)
+            && self.is_sysfs()
+        {
             return m | POLLERR | POLLPRI;
         }
         m
@@ -81,7 +81,7 @@ impl File {
         let proc = |st: Stat| st.dev == procfs::PROC_DEV && !procfs::is_pid_ino(st.ino);
         self.node.can_poll()
             || self.node.kind() == Kind::File && proc(self.node.stat())
-            || self.is_kernfs()
+            || self.is_sysfs()
     }
 }
 

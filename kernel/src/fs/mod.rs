@@ -183,6 +183,28 @@ pub const POLL_READ: u16 = POLLIN | POLLRDNORM;
 pub const POLL_WRITE: u16 = POLLOUT | POLLWRNORM;
 pub const POLL_SEND: u16 = POLL_WRITE | POLLWRBAND;
 
+/// How often something changed that open files tell of by POLLPRI
+/// (ns->event, ctl_table_poll).
+pub struct Changes(core::sync::atomic::AtomicU64);
+
+impl Changes {
+    pub const fn new() -> Changes {
+        Changes(core::sync::atomic::AtomicU64::new(0))
+    }
+    pub fn note(&self) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        crate::task::wait::poll_wake();
+    }
+    pub fn get(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::SeqCst)
+    }
+    /// Whether there was one since `seen`, for the poll that asks first.
+    pub fn since(&self, seen: &core::sync::atomic::AtomicU64) -> bool {
+        let now = self.get();
+        seen.swap(now, core::sync::atomic::Ordering::SeqCst) != now
+    }
+}
+
 /// What a syscall blocked on a file waits for (Node::wchan).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Wait {

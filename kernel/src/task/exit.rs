@@ -205,6 +205,8 @@ fn process_exit(p: &Arc<Process>) {
     crate::ns::release(p);
     *p.zombie.lock() = Some(status);
     super::wait::poll_wake(); // pidfd readiness
+    let cg = p.cgroup.lock().clone();
+    cg.update_populated();
     let parent = p.parent();
     if let Some(parent) = parent {
         notify_or_reap(p, &parent);

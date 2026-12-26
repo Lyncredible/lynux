@@ -4,7 +4,9 @@
 //! and clone (EAGAIN); cpu and memory report usage (cpu.stat,
 //! memory.current: pages charged where they were allocated).
 use crate::errno::*;
-use crate::fs::{DirEntry, Kind, Node, Stat, StatFs, Timespec};
+use crate::fs::{
+    DirEntry, Kind, Node, POLL_READ, POLL_WRITE, POLLERR, POLLPRI, Stat, StatFs, Timespec,
+};
 use crate::sync::SpinLock;
 use crate::task::{self, Process};
 use alloc::collections::BTreeMap;
@@ -59,6 +61,10 @@ pub struct Cgroup {
     /// children.
     cpu_ns: [AtomicU64; 2],
     born: Timespec,
+    /// Whether it or one below has a process, and how often that changed
+    /// (cgroup.events).
+    populated: AtomicBool,
+    events: AtomicU64,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -91,6 +97,8 @@ impl Cgroup {
             cpu_weight: AtomicU64::new(100),
             cpu_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             born: Timespec::now(),
+            populated: AtomicBool::new(false),
+            events: AtomicU64::new(0),
         })
     }
 
@@ -219,6 +227,36 @@ impl Cgroup {
             .collect()
     }
 
+    /// A process came or went: note where that changed `populated`.
+    pub fn update_populated(&self) {
+        static ONE: SpinLock<()> = SpinLock::new(());
+        if self.is_root() {
+            return;
+        }
+        let mut changed = false;
+        let one = ONE.lock();
+        // Where there are processes, for all levels at once.
+        let used: Vec<Arc<Cgroup>> = task::all_processes()
+            .into_iter()
+            .filter(|p| !p.threads.lock().is_empty())
+            .map(|p| p.cgroup.lock().clone())
+            .filter(|g| !g.is_root())
+            .collect();
+        let mut c = Some(self.arc());
+        while let Some(g) = c.filter(|g| !g.is_root()) {
+            let now = used.iter().any(|u| u.within(&g));
+            if g.populated.swap(now, Relaxed) != now {
+                g.events.fetch_add(1, Relaxed);
+                changed = true;
+            }
+            c = g.parent();
+        }
+        drop(one);
+        if changed {
+            crate::task::wait::poll_wake();
+        }
+    }
+
     fn tasks(&self) -> u64 {
         self.procs(true)
             .iter()
@@ -231,6 +269,35 @@ pub fn root() -> Arc<Cgroup> {
     ROOT.lock()
         .get_or_insert_with(|| Cgroup::new("", None))
         .clone()
+}
+
+/// Held while processes change cgroup.
+static MOVES: SpinLock<()> = SpinLock::new(());
+
+/// Move `p` to `to`; its former cgroup.
+fn put_in(p: &Process, to: Arc<Cgroup>) -> Arc<Cgroup> {
+    let _moves = MOVES.lock();
+    core::mem::replace(&mut *p.cgroup.lock(), to)
+}
+
+/// `child`, that `parent` forked, has its first thread and is counted from
+/// here on. It was put in `first`: the parent may have moved since, and it
+/// goes along (cgroup_post_fork); or it was moved itself, uncounted.
+pub fn forked(parent: &Process, child: &Process, first: &Arc<Cgroup>) {
+    let cg = {
+        let _moves = MOVES.lock();
+        let now = parent.cgroup.lock().clone();
+        let mut c = child.cgroup.lock();
+        if c.id == first.id {
+            if now.id == first.id {
+                return;
+            }
+            *c = now;
+        }
+        c.clone()
+    };
+    cg.update_populated();
+    first.update_populated();
 }
 
 /// Before creating a task in `p`'s cgroup: EAGAIN when that would pass a
@@ -492,7 +559,9 @@ fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
             if c.euid != 0 && c.euid != o.uid && c.euid != o.suid {
                 return Err(EACCES);
             }
-            *p.cgroup.lock() = cg.arc();
+            let old = put_in(&p, cg.arc());
+            cg.update_populated();
+            old.update_populated();
             Ok(())
         }
         "cgroup.subtree_control" => {
@@ -641,6 +710,8 @@ impl Node for Dir {
             name: n,
             writable: w,
             text: None,
+            seen: false.into(),
+            events: 0.into(),
         }))
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
@@ -721,6 +792,10 @@ struct File {
     /// An open file's text (seq_file): made by a read at offset 0, so
     /// reads that continue it see one consistent version.
     text: Option<SpinLock<String>>,
+    /// Something of it was read: an empty list was not (kernfs_seq_show).
+    seen: core::sync::atomic::AtomicBool,
+    /// The cgroup's `events` when it was read.
+    events: AtomicU64,
 }
 
 impl Node for File {
@@ -734,19 +809,41 @@ impl Node for File {
             name: self.name,
             writable: self.writable,
             text: Some(SpinLock::new(read(&self.cg, self.name))),
+            seen: false.into(),
+            events: 0.into(),
         }))
+    }
+    fn can_poll(&self) -> bool {
+        true
+    }
+    /// kernfs_generic_poll: changed since it was read, or never read. Only
+    /// cgroup.events tells of changes.
+    fn poll(&self) -> u16 {
+        let changed = || {
+            self.name == "cgroup.events"
+                && self.events.load(Relaxed) != self.cg.events.load(Relaxed)
+        };
+        match !self.seen.load(Relaxed) || changed() {
+            true => POLL_READ | POLL_WRITE | POLLERR | POLLPRI,
+            false => POLL_READ | POLL_WRITE,
+        }
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         let s = match &self.text {
             Some(t) => {
                 let mut t = t.lock();
                 if off == 0 {
+                    // First: a change meanwhile is told again.
+                    self.events.store(self.cg.events.load(Relaxed), Relaxed);
                     *t = read(&self.cg, self.name);
                 }
                 t.clone()
             }
             None => read(&self.cg, self.name),
         };
+        if !s.is_empty() {
+            self.seen.store(true, Relaxed);
+        }
         let b = s.as_bytes();
         let o = (off as usize).min(b.len());
         let n = buf.len().min(b.len() - o);

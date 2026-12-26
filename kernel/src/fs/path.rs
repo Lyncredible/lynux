@@ -332,6 +332,8 @@ pub struct MntNs {
     root_flags: SpinLock<Option<Arc<MntFlags>>>,
     /// Until `enter`: the flags of the mounts copied, and their copies'.
     copied: SpinLock<Vec<(Arc<MntFlags>, Arc<MntFlags>)>>,
+    /// To its mounts (touch_mnt_namespace).
+    pub changes: Arc<Changes>,
 }
 
 fn copy_of(copied: &[(Arc<MntFlags>, Arc<MntFlags>)], f: &Arc<MntFlags>) -> Option<Arc<MntFlags>> {
@@ -360,6 +362,7 @@ impl MntNs {
             root: SpinLock::new(None),
             root_flags: SpinLock::new(None),
             copied: SpinLock::new(Vec::new()),
+            changes: Arc::new(Changes::new()),
         });
         let mut all = ALL_MNT.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -517,7 +520,8 @@ pub fn mount_with(
     flags: Arc<MntFlags>,
     parent: Arc<MntFlags>,
 ) {
-    table().mounts.lock().push(Mount {
+    let ns = table();
+    ns.mounts.lock().push(Mount {
         id: next_mnt_id(),
         point,
         root: fs_root,
@@ -526,6 +530,7 @@ pub fn mount_with(
         flags,
         parent,
     });
+    ns.changes.note();
 }
 
 /// The mount whose root is `root` (the node a path to a mount point resolves to).
@@ -611,7 +616,10 @@ pub fn umount(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
     let t = table();
     let mut m = t.mounts.lock();
     let i = umount_index(&m, root, at)?;
-    Ok(m.remove(i).info)
+    let info = m.remove(i).info;
+    drop(m);
+    t.changes.note();
+    Ok(info)
 }
 
 /// Whether the mount holding namespace path `abs` is read-only.
@@ -823,6 +831,8 @@ pub fn set_mount_flags(f: &Arc<MntFlags>, ro: bool, attrs: u64) -> KResult<()> {
         f.set(ro, attrs)?;
         x.info.ro = ro;
         x.info.attrs = attrs;
+        drop(m);
+        ns.changes.note();
         return Ok(());
     }
     if !Arc::ptr_eq(&ns.root_flags(), f) {
@@ -833,6 +843,8 @@ pub fn set_mount_flags(f: &Arc<MntFlags>, ro: bool, attrs: u64) -> KResult<()> {
     info.ro = ro;
     info.attrs = attrs;
     *ns.root.lock() = Some((node, info));
+    drop(m);
+    ns.changes.note();
     Ok(())
 }
 
@@ -1706,6 +1718,7 @@ pub fn move_mount(src: &Arc<dyn Node>, point: &Resolved, from: &str, to: &str) -
         &|p| beneath(p, &from).map(|r| abs_path(&to, &r)),
         &|_| false,
     );
+    ns.changes.note();
     Ok(())
 }
 
@@ -1810,6 +1823,7 @@ pub fn pivot_root(
             false
         },
     );
+    ns.changes.note();
     Ok(())
 }
 
@@ -1840,5 +1854,7 @@ pub fn umount_tree(root: &Arc<dyn Node>, at: &str) -> KResult<MountInfo> {
             j += 1;
         }
     }
+    drop(m);
+    t.changes.note();
     Ok(info)
 }

@@ -961,6 +961,10 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     Ok(())
 }
 
+/// To any namespace's host and domain names (uts_proc_notify).
+pub static NAME_CHANGES: [crate::fs::Changes; 2] =
+    [crate::fs::Changes::new(), crate::fs::Changes::new()];
+
 /// sethostname / setdomainname.
 pub fn set_name(name: &[u8], domain: bool) -> KResult<()> {
     let ns = current();
@@ -976,6 +980,8 @@ pub fn set_name(name: &[u8], domain: bool) -> KResult<()> {
     } else {
         n.0 = name.to_vec()
     }
+    drop(n);
+    NAME_CHANGES[domain as usize].note();
     Ok(())
 }
 

@@ -84,6 +84,7 @@ fn do_clone(
     if crate::task::nr_threads() >= crate::task::threads_max() as usize {
         return Err(EAGAIN);
     }
+    let cgroup = me.process.cgroup.lock().clone();
     crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
     let pidns = if flags & CLONE_THREAD != 0 {
@@ -164,7 +165,7 @@ fn do_clone(
         );
         p.parent_tid.store(me.tid, Ordering::Relaxed);
         p.sig.lock().actions = me.process.sig.lock().actions;
-        *p.cgroup.lock() = me.process.cgroup.lock().clone();
+        *p.cgroup.lock() = cgroup.clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
         *p.exe_live.lock() = me.process.exe_live.lock().clone();
@@ -298,6 +299,9 @@ fn do_clone(
             return Err(EAGAIN);
         }
         threads.push(child.clone());
+    }
+    if flags & CLONE_THREAD == 0 {
+        crate::cgroup::forked(&me.process, &process, &cgroup);
     }
     // The parent sees the child's number in its namespace; the child its own.
     // The child exists now: a fault in these stores is ignored, as Linux.
