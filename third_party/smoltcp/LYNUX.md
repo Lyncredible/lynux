@@ -67,7 +67,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   for a neighbour still asked for goes to the device at once, to a stand-in
   address (`waiting_id`), and waits there until `Interface::take_settled`
   tells of it.
-- `src/socket/tcp.rs`: `give_up`, for ICMP errors about a SYN.
+- `src/socket/tcp.rs`: `give_up`, `hears_error` and `soft_error`, for ICMP errors.
 
 Check against the release:
 

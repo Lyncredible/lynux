@@ -1185,22 +1185,33 @@ impl Stack {
         any
     }
 
-    /// An error about a TCP segment: it ends an attempt to connect
+    /// An error about a TCP segment: it ends an attempt to connect. A
+    /// connection goes on, and the error is kept for when it times out
     /// (tcp_v4_err, tcp_v6_err).
     fn tcp_error(&mut self, e: &icmperr::Report, seq: u32) -> bool {
         if e.errno == crate::errno::EMSGSIZE {
             return false;
         }
-        let ended = self.sockets.iter_mut().find_map(|(h, s)| match s {
+        let of = self.sockets.iter_mut().find_map(|(h, s)| match s {
             smoltcp::socket::Socket::Tcp(t) => (t.local_endpoint() == Some(e.from)
-                && t.remote_endpoint() == Some(e.to)
-                && t.give_up(seq))
-            .then_some(h),
+                && t.remote_endpoint() == Some(e.to))
+            .then_some((h, t)),
             _ => None,
         });
-        let Some(h) = ended else {
+        let Some((h, t)) = of else {
             return false;
         };
+        if t.hears_error(seq) {
+            let errors = self.tcp_errors.get(&h).and_then(|w| w.upgrade());
+            let told = errors.is_some_and(|s| s.connected(e));
+            if !told {
+                t.set_soft_error(e.errno.0);
+            }
+            return told;
+        }
+        if !t.give_up(seq) {
+            return false;
+        }
         if let Some(s) = self.tcp_errors.get(&h).and_then(|w| w.upgrade()) {
             s.connect_failed(e);
         }
