@@ -2356,10 +2356,11 @@ impl InetSocket {
         let end = self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
             let end = st.remote.and_then(|r| s.tcp_end(r, st.port));
-            (t.state(), t.fin_received(), t.synchronized(), end)
+            let synced = t.synchronized();
+            (t.state(), t.fin_received(), synced, end, t.soft_error())
         });
         use tcp::State::*;
-        let (state, fin, synced, end) = end;
+        let (state, fin, synced, end, soft) = end;
         if matches!(state, SynSent | SynReceived) {
             return;
         }
@@ -2375,14 +2376,19 @@ impl InetSocket {
             Some(super::TcpEnd::Rst) if refused => ECONNREFUSED.0,
             Some(super::TcpEnd::Rst) => ECONNRESET.0,
             Some(super::TcpEnd::Error(e)) => e.0,
+            // tcp_write_err
+            None if soft != 0 => soft,
             None => ETIMEDOUT.0,
         };
+        // There is one sk_err.
+        self.errors.take();
     }
 
     /// The pending error, once (sock_error).
     fn take_err(&self, st: &mut St) -> Option<Errno> {
         self.settle(st);
-        Some(Errno(core::mem::take(&mut st.err))).filter(|e| e.0 != 0)
+        let e = Some(Errno(core::mem::take(&mut st.err))).filter(|e| e.0 != 0);
+        e.or_else(|| self.errors.take_if(self.stream))
     }
 
     fn conn(&self, st: &St) -> Option<Conn> {
@@ -2428,6 +2434,7 @@ impl InetSocket {
             use tcp::State::*;
             let mut reset = false;
             if let Some(h) = h {
+                s.tcp_errors.remove(&h);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 match t.state() {
                     Established | CloseWait | FinWait1 | FinWait2 | SynReceived => {
@@ -2589,6 +2596,10 @@ impl InetSocket {
                 {
                     // Closed with no FIN taken: sorted out below.
                     Some(Err(ECONNRESET))
+                } else if done == 0
+                    && let Some(e) = self.errors.take()
+                {
+                    Some(Err(e))
                 } else if !t.may_recv()
                     && !matches!(t.state(), tcp::State::SynSent | tcp::State::SynReceived)
                     || past && fin_seen(t.state())
@@ -2659,7 +2670,12 @@ impl InetSocket {
                         Some(Err(EPIPE))
                     } else if t.can_send() {
                         Some(Ok(t.send_slice(&buf[done..]).unwrap_or(0)))
-                    } else if nonblock {
+                    } else if done == 0
+                        && let Some(e) = self.errors.take()
+                    {
+                        Some(Err(e))
+                    } else if nonblock || self.errors.is_pending() {
+                        // An error after some was sent is for the next call.
                         Some(Err(EAGAIN))
                     } else {
                         None
@@ -3394,7 +3410,14 @@ impl SocketOps for InetSocket {
             // Its connection was tuned as a spare: match it to these.
             let mut tune = Tune::for_tcp(&st, self.v6, &c.timeouts.opts);
             tune.flow.uid = Some(self.timeouts.opts.owner().0);
+            // IP_RECVERR and IPV6_RECVERR
+            for (l, n) in [(0, 11), (41, 25)] {
+                if let Some(&v) = st.opts.get(&(l, n)) {
+                    c.errors.option(l, n, v);
+                }
+            }
             self.ns.with(|s| {
+                s.tcp_errors.insert(h, Arc::downgrade(&c.errors));
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 tune.tcp(t);
                 t.set_filter(c.filter.for_tcp());
@@ -3652,11 +3675,15 @@ impl SocketOps for InetSocket {
             (IPPROTO_IPV6, IPV6_V6ONLY) => int_opt(st.v6only as i32),
             (SOL_SOCKET, SO_ACCEPTCONN) => int_opt(st.listening as i32),
             (SOL_SOCKET, SO_ERROR) => {
-                self.settle(&mut st);
-                if let Some(e) = self.errors.take() {
-                    st.err = e.0;
+                let mut e = self.take_err(&mut st).or_else(|| self.errors.take());
+                if let (None, true, Some(h)) = (e, self.stream, st.handle) {
+                    let soft = |s: &mut Stack| {
+                        let t = s.sockets.get_mut::<tcp::Socket>(h);
+                        t.set_soft_error(0)
+                    };
+                    e = Some(Errno(self.ns.with(soft)));
                 }
-                int_opt(core::mem::take(&mut st.err))
+                int_opt(e.map_or(0, |e| e.0))
             }
             (SOL_SOCKET, SO_SNDBUF) => int_opt(TCP_TX as i32),
             (SOL_SOCKET, SO_RCVBUF) => int_opt(TCP_RX as i32),
@@ -3981,6 +4008,7 @@ impl Drop for InetSocket {
             s.drop_listener(ino);
             if let Some(h) = h {
                 if stream {
+                    s.tcp_errors.remove(&h);
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
                     if t.state() == tcp::State::Closed {
                         s.sockets.remove(h);

@@ -602,6 +602,8 @@ pub struct Socket<'a> {
     tuple: Option<Tuple>,
     /// Lynux: see `last_endpoints`.
     last_tuple: Option<Tuple>,
+    /// Lynux: an error heard of that didn't end the connection (sk_err_soft).
+    soft_error: i32,
     /// The sequence number corresponding to the beginning of the transmit buffer.
     /// I.e. an ACK(local_seq_no+n) packet removes n bytes from the transmit buffer.
     local_seq_no: TcpSeqNumber,
@@ -729,6 +731,7 @@ impl<'a> Socket<'a> {
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             last_tuple: None,
+            soft_error: 0,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
@@ -1606,6 +1609,28 @@ impl<'a> Socket<'a> {
         true
     }
 
+    /// Lynux: whether an ICMP error about the segment numbered `seq` is about
+    /// something the peer hasn't acknowledged yet, or comes next.
+    pub fn hears_error(&self, seq: u32) -> bool {
+        let seq = TcpSeqNumber(seq as i32);
+        let over = matches!(
+            self.state,
+            State::Closed | State::Listen | State::SynSent | State::SynReceived | State::TimeWait
+        );
+        !over && self.local_seq_no <= seq && seq <= self.remote_last_seq
+    }
+
+    /// Lynux: keep error `e` until the peer acknowledges something; what
+    /// there was.
+    pub fn set_soft_error(&mut self, e: i32) -> i32 {
+        core::mem::replace(&mut self.soft_error, e)
+    }
+
+    /// Lynux: the error kept, 0 if none.
+    pub fn soft_error(&self) -> i32 {
+        self.soft_error
+    }
+
     /// Lynux: the peer answered the SYN; else a closed socket never was
     /// connected.
     pub fn synchronized(&self) -> bool {
@@ -2134,6 +2159,11 @@ impl<'a> Socket<'a> {
 
                 ack_all = self.remote_last_seq <= ack_number;
             }
+        }
+
+        // Lynux: something got through (tcp_ack).
+        if repr.control != TcpControl::Rst {
+            self.soft_error = 0;
         }
 
         // Disregard control flags we don't care about or shouldn't act on yet.

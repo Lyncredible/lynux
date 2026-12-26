@@ -146,6 +146,11 @@ impl Errors {
         if report { self.take() } else { None }
     }
 
+    /// Whether there is one.
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Relaxed) != 0
+    }
+
     /// Poll's POLLERR.
     pub fn any(&self) -> bool {
         self.pending.load(Ordering::Relaxed) != 0 || !self.st.lock().queue.is_empty()
@@ -245,6 +250,16 @@ impl Errors {
         if matches!(e.to.addr, IpAddress::Ipv4(_)) || st.on[1] {
             st.push(e);
         }
+    }
+
+    /// The error `e` about a connected TCP socket's segment: whether it is
+    /// reported right away.
+    pub fn connected(&self, e: &Report) -> bool {
+        let on = self.st.lock().on[matches!(e.to.addr, IpAddress::Ipv6(_)) as usize];
+        if on {
+            self.put(e.errno);
+        }
+        on
     }
 
     /// The error `e` about a datagram it sent.
@@ -385,12 +400,11 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
     };
     let (errno, hard, info) = match (m.src, ty) {
         (IpAddress::Ipv4(_), 3) => {
-            let (e, hard) = V4
-                .get(code as usize)
-                .copied()
-                .unwrap_or((EHOSTUNREACH, false));
+            let (e, hard) = *V4.get(code as usize)?;
             (e, hard, if code == 4 { rest & 0xffff } else { 0 })
         }
+        // Not one about reassembly (icmp_unreach).
+        (IpAddress::Ipv4(_), 11) if code == 1 => return None,
         (IpAddress::Ipv4(_), 11) => (EHOSTUNREACH, false, 0),
         (IpAddress::Ipv4(_), 12) => (EPROTO, true, rest >> 24),
         (IpAddress::Ipv6(_), 1) => {
@@ -400,6 +414,7 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
         (IpAddress::Ipv6(_), 2) => (EMSGSIZE, false, rest),
         (IpAddress::Ipv6(_), 3) => (EHOSTUNREACH, false, rest),
         (IpAddress::Ipv6(_), 4) => (EPROTO, true, rest),
+        (IpAddress::Ipv6(_), 0..128) => (EPROTO, false, rest),
         _ => return None,
     };
     Some(Report {

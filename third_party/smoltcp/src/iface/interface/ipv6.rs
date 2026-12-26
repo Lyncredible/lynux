@@ -386,13 +386,14 @@ impl InterfaceInner {
         ip_repr: Ipv6Repr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
-        let icmp_packet = check!(Icmpv6Packet::new_checked(ip_payload));
-        // Lynux: errors are for the socket that caused them.
-        if matches!(u8::from(icmp_packet.msg_type()), 1..=4)
-            && icmp_packet.verify_checksum(&ip_repr.src_addr, &ip_repr.dst_addr)
-        {
-            self.note_icmp_error(ip_repr.src_addr.into(), ip_payload);
+        // Lynux: errors, unknown ones too, are for the socket that caused them.
+        if ip_payload.len() >= 8 && ip_payload[0] < 128 {
+            let error = Icmpv6Packet::new_unchecked(ip_payload);
+            if error.verify_checksum(&ip_repr.src_addr, &ip_repr.dst_addr) {
+                self.note_icmp_error(ip_repr.src_addr.into(), ip_payload);
+            }
         }
+        let icmp_packet = check!(Icmpv6Packet::new_checked(ip_payload));
         let icmp_repr = check!(Icmpv6Repr::parse(
             &ip_repr.src_addr,
             &ip_repr.dst_addr,

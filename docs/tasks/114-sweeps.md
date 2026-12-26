@@ -127,8 +127,11 @@ type x command):
   apart from others, then EHOSTUNREACH; ICMP errors end a TCP connect. Test
   `nohost` matches Linux (LYNUX_REF_NIC=1). All that wait together get 4 MB
   (Linux: what the sockets' send buffers allow).
-- [ ] ICMP errors: a connected TCP socket ignores them; raw and ping sockets
-  have no error queue, and raw ones don't hear those this host sends itself.
+- [x] ICMP errors about a connected TCP socket: kept until something is
+  acknowledged, for SO_ERROR or a timeout; reported at once with IP_RECVERR.
+  Test `tcpicmp` matches Linux. They don't shorten the wait to send again.
+- [ ] ICMP errors: raw and ping sockets have no error queue, and raw ones
+  don't hear those this host sends itself.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:
   EINVAL).
 - [ ] IP and IPv6 options on raw sockets are accepted and forgotten.
