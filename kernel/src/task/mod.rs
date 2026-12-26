@@ -161,6 +161,8 @@ pub struct Task {
     /// Its file operations do not wait, whatever O_NONBLOCK says: it tries
     /// one for io_uring.
     pub nowait: AtomicBool,
+    /// What an io_uring request it runs copied when it was submitted.
+    pub kept: crate::uaccess::KeptSlot,
     /// Path-event generation at syscall entry (fs::live).
     pub live_gen: AtomicU64,
     /// In an uninterruptible sleep that SIGKILL ends (TASK_KILLABLE).
@@ -687,6 +689,7 @@ pub fn new_task(
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
         nowait: AtomicBool::new(false),
+        kept: Default::default(),
         live_gen: AtomicU64::new(0),
         killable: AtomicBool::new(false),
         exiting: AtomicBool::new(false),

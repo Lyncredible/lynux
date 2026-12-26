@@ -48,5 +48,11 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   the request's own flag gives EAGAIN, not O_NONBLOCK. MSG_WAITALL goes on
   where it stopped, and a cancelled one tells what it did (test
   `uringfirst`, output as Linux 7.0's).
-- [ ] RECVMSG and SENDMSG with MSG_WAITALL still wait in the call.
-- [ ] IORING_REGISTER_SYNC_CANCEL; ASYNC_CANCEL's FD_FIXED, USERDATA and OP.
+- [x] ASYNC_CANCEL by every key, in Linux's order, and
+  IORING_REGISTER_SYNC_CANCEL (test `uringcancel`, output as Linux 7.0's).
+- [x] Message headers, iovecs, addresses, paths, xattr names and values,
+  epoll events and timeouts are copied at submission (`uaccess::Kept`); a bad
+  one fails there, ending the batch (test `uringstable`, output as Linux's).
+- [ ] SINGLE_ISSUER isn't enforced (EEXIST for other threads). What waiting
+  requests hold of the kernel's memory has no limit. RECVMSG with MSG_WAITALL
+  writes the control data of each part over the last.
