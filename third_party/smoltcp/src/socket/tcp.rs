@@ -661,6 +661,14 @@ pub struct Socket<'a> {
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
 
+    /// Lynux: whether the last segment goes once more if nothing is heard,
+    /// before the retransmission timer ends (tcp_send_loss_probe): when, that
+    /// it is due, and what was sent by then.
+    pub tail_probe: bool,
+    tail_at: Option<Instant>,
+    tail_due: bool,
+    tail_high: Option<TcpSeqNumber>,
+
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
     /// Delayed ack timer. If set, packets containing exclusively
@@ -769,6 +777,10 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            tail_probe: false,
+            tail_at: None,
+            tail_due: false,
+            tail_high: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1221,6 +1233,7 @@ impl<'a> Socket<'a> {
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
         self.keep_at = None;
+        (self.tail_at, self.tail_due, self.tail_high) = (None, false, None);
         self.tsval_generator = self.tsval_wanted;
         self.last_remote_tsval = 0;
 
@@ -2589,6 +2602,7 @@ impl<'a> Socket<'a> {
 
                     if self.local_rx_dup_acks == 3 {
                         self.timer.set_for_fast_retransmit();
+                        self.tail_at = None;
                         net_debug!("started fast retransmit");
                     }
 
@@ -2613,7 +2627,7 @@ impl<'a> Socket<'a> {
                     // Notify of fresh ACK
                     let mut rtt = self.rtte.on_ack(cx.now(), ack_number);
                     if rtt.is_none()
-                        && ack_len > 0
+                        && (ack_len > 0 || ack_of_fin)
                         && (self.stats.backoff > 0 || self.rtte.timestamp.is_none())
                     {
                         rtt = self.stamped_rtt(repr.timestamp);
@@ -2663,6 +2677,10 @@ impl<'a> Socket<'a> {
             }
         }
 
+        if self.tail_high.is_some_and(|high| self.local_seq_no >= high) {
+            self.tail_high = None;
+        }
+
         // update last remote tsval
         // Lynux: only that of the next segment to acknowledge, so that a
         // delayed ACK counts from the first (tcp_replace_ts_recent), and not
@@ -2681,10 +2699,12 @@ impl<'a> Socket<'a> {
                 if ack_all {
                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
                     self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    (self.tail_at, self.tail_due) = (None, false);
                 } else if ack_len > 0 {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
                     let rto = self.rtte.retransmission_timeout();
                     self.timer.set_for_retransmit(cx.now(), rto);
+                    self.schedule_tail(cx.now());
                 }
             }
             Timer::Idle { .. } => {
@@ -2812,6 +2832,28 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: tcp_schedule_loss_probe, after new data went or was
+    /// acknowledged.
+    fn schedule_tail(&mut self, now: Instant) {
+        self.tail_at = None;
+        let open = self.stats.retransmits == 0 && self.local_rx_dup_acks < 3;
+        if let Timer::Retransmit { expires_at } = self.timer
+            && self.tail_probe
+            && self.stats.opened
+            && self.remote_has_sack
+            && open
+        {
+            // One segment alone may wait for a delayed ACK.
+            let more = if self.unacked.len() == 1 { 200 } else { 8 };
+            let wait = match self.rtte.have_measurement {
+                true => 2 * self.rtte.srtt as u64 + more,
+                false => RTTE_INITIAL_RTO as u64,
+            };
+            let wait = Duration::from_millis(wait);
+            self.tail_at = Some(expires_at.min(now + wait));
+        }
+    }
+
     fn timed_out(&self, timestamp: Instant) -> bool {
         self.timeout_at().is_some_and(|t| timestamp >= t)
     }
@@ -2819,6 +2861,9 @@ impl<'a> Socket<'a> {
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+            return true;
+        }
+        if self.tail_due {
             return true;
         }
 
@@ -2987,6 +3032,22 @@ impl<'a> Socket<'a> {
             .pre_transmit(cx.now());
 
         let keep_due = self.keep_due(cx.now());
+        if self.tail_at.is_some_and(|at| cx.now() >= at) {
+            self.tail_at = None;
+            // Only one is out at a time; the RTO is left alone then, or steady
+            // new data would put it off for good.
+            let last = self.unacked.back().map(|s| s.0);
+            if matches!(self.timer, Timer::Retransmit { .. })
+                && self.tail_high.is_none()
+                && last == Some(self.remote_last_seq)
+            {
+                self.tail_due = true;
+                self.tail_high = last;
+                let rto = self.rtte.retransmission_timeout();
+                self.timer.set_for_retransmit(cx.now(), rto);
+                self.rtte.on_retransmit();
+            }
+        }
 
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) || keep_due == Some(false) {
@@ -3005,6 +3066,7 @@ impl<'a> Socket<'a> {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting after rto");
+                (self.tail_at, self.tail_due) = (None, false);
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
                 let in_flight = self.flight_size();
@@ -3180,6 +3242,19 @@ impl<'a> Socket<'a> {
                     self.pending_fast_retransmit = false;
 
                     0
+                } else if core::mem::take(&mut self.tail_due) {
+                    // The last segment; a FIN alone has no data.
+                    let start = match self.unacked.len() {
+                        0 | 1 => self.local_seq_no,
+                        n => self.unacked[n - 2].0.max(self.local_seq_no),
+                    };
+                    let sent = self.flight_size().min(self.tx_buffer.len());
+                    let offset = (start - self.local_seq_no)
+                        .max(sent.saturating_sub(effective_mss))
+                        .min(sent);
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, sent - offset);
+                    offset
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
@@ -3413,6 +3488,9 @@ impl<'a> Socket<'a> {
             let rto = self.rtte.retransmission_timeout();
             self.timer.set_for_retransmit(cx.now(), rto);
         }
+        if repr.segment_len() > 0 && !again {
+            self.schedule_tail(cx.now());
+        }
 
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
@@ -3465,6 +3543,7 @@ impl<'a> Socket<'a> {
                 timeout_poll_at,
                 delayed_ack_poll_at,
                 keep_poll_at,
+                self.tail_at.map_or(PollAt::Ingress, PollAt::Time),
             ]
             .iter()
                 .min()

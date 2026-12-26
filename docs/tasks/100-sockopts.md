@@ -55,9 +55,10 @@ setsockopt accepted and forgot them.
   `tcprto`, output as Linux 7.0's).
 - [x] TCP timestamps (RFC 7323), unless tcp_timestamps is 0: round trips after
   a loss, and old duplicates dropped (test `tcpstamps`).
-- [ ] No tail loss probe (tcp_early_retrans): Linux sends the last segment
-  once more before the RTO. tcp_rto_min_us, tcp_syn_linear_timeouts and the
-  other retry sysctls change nothing, nor does the listener's SYN-ACK count.
+- [x] Tail loss probes, unless tcp_early_retrans is 0: the last segment goes
+  once more before the RTO (test `tcptail`, output as Linux 7.0's).
+- [ ] tcp_rto_min_us, tcp_syn_linear_timeouts and the other retry sysctls
+  change nothing, nor does the listener's SYN-ACK count.
 - [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
   TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with
   ETIMEDOUT (test `keepcnt`, output as Linux 7.0's).
