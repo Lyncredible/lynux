@@ -39,8 +39,10 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   output as Linux 7.0's). io_uring tries a write before it waits for
   POLLOUT (test `pollfirst`); a blocking one to /dev/kmsg, that Linux keeps
   waiting, is done at once.
-- [ ] No events for changes: of mounts (/proc/PID/mounts, mountinfo), of
-  cgroup.events, of the host name's sysctls.
+- [x] POLLPRI | POLLERR for changes: of the mounts (/proc/PID/mounts,
+  mountinfo), of cgroup.events, of the host and domain names (test
+  `pollchg`, output as Linux 7.0's). Not of other cgroup files (memory.events,
+  pids.events), nor of sysfs attributes.
 - [ ] A connected datagram unix socket is writable even if its peer has
   max_dgram_qlen messages queued.
 

@@ -63,7 +63,9 @@ echo "userns ok"
 # PID namespaces: a shell as pid 1 with its own /proc; ps sees only it.
 [ "$(unshare -pf --mount-proc sh -c 'echo $$')" = 1 ]
 [ "$(unshare -pf --mount-proc ps -e -o pid= | tr -d ' ')" = 1 ]
-[ "$(unshare -pf --mount-proc sh -c 'sleep 5 & ps -e -o pid=,comm=' | tr -s " " | sed "s/^ //")" = "1 sh
+[ "$(unshare -pf --mount-proc sh -c 'sleep 5 &
+    while read -r c </proc/2/comm && [ "$c" != sleep ]; do :; done # its exec
+    ps -e -o pid=,comm=' | tr -s " " | sed "s/^ //")" = "1 sh
 2 sleep
 3 ps" ]
 [ "$(unshare -pf --mount-proc sh -c 'cat /proc/self/stat | cut -d" " -f1,4')" = "2 1" ]

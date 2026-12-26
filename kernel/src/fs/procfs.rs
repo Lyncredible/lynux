@@ -45,6 +45,8 @@ struct GenFile {
     mode: u32,
     owner: Option<u32>,
     polls: Polls,
+    /// What an open file tells of.
+    changes: Option<Arc<Changes>>,
     genf: Box<dyn Fn() -> Vec<u8> + Send + Sync>,
 }
 
@@ -81,6 +83,8 @@ fn owned(st: Stat, owner: Option<u32>) -> Stat {
 struct Snapshot {
     src: Arc<GenFile>,
     data: crate::sync::SpinLock<Vec<u8>>,
+    /// The changes told of.
+    seen: core::sync::atomic::AtomicU64,
 }
 
 fn copy_out(data: &[u8], off: u64, buf: &mut [u8]) -> usize {
@@ -97,9 +101,11 @@ impl Node for GenFile {
         owned(stat_of(self.ino, S_IFREG | self.mode, 0), self.owner)
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        let seen = self.changes.as_ref().map_or(0, |c| c.get());
         let data = (self.genf)();
         Ok(Arc::new(Snapshot {
             src: self,
+            seen: seen.into(),
             data: crate::sync::SpinLock::new(data),
         }))
     }
@@ -129,6 +135,11 @@ impl Node for Snapshot {
         Ok(buf.len())
     }
     fn poll(&self) -> u16 {
+        if let Some(c) = &self.src.changes
+            && c.since(&self.seen)
+        {
+            return POLL_READ | POLLERR | POLLPRI;
+        }
         match self.src.polls {
             Polls::Reads => POLL_READ,
             _ => POLL_READ | POLL_WRITE,
@@ -156,6 +167,7 @@ fn gen_with(
         ino,
         polls,
         mode: 0o444,
+        changes: None,
         owner: None,
         genf: Box::new(f),
     })
@@ -179,6 +191,7 @@ fn pidf(
         ino,
         polls: Polls::AsOthers,
         mode,
+        changes: None,
         owner: Some(pid),
         genf: Box::new(f),
     })
@@ -331,6 +344,52 @@ impl Node for CtlFile {
     }
     fn no_pwrite(&self) -> bool {
         self.pos == CtlPos::Stream
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// The host's or domain's name, that tells when one changes (proc_sys_poll).
+struct NameFile {
+    file: Arc<CtlFile>,
+    changes: &'static Changes,
+    seen: core::sync::atomic::AtomicU64,
+}
+
+fn name_file(domain: bool, file: CtlFile) -> Arc<dyn Node> {
+    Arc::new(NameFile {
+        file: Arc::new(file),
+        changes: &crate::ns::NAME_CHANGES[domain as usize],
+        seen: 0.into(),
+    })
+}
+
+impl Node for NameFile {
+    fn stat(&self) -> Stat {
+        self.file.stat()
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(Arc::new(NameFile {
+            file: self.file.clone(),
+            changes: self.changes,
+            seen: self.changes.get().into(),
+        }))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.file.read_at(off, buf, nb)
+    }
+    fn write_at(&self, off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        self.file.write_at(off, buf, nb)
+    }
+    fn truncate(&self, len: u64) -> KResult<()> {
+        self.file.truncate(len)
+    }
+    fn poll(&self) -> u16 {
+        match self.changes.since(&self.seen) {
+            true => POLLERR | POLLPRI,
+            false => POLL_READ | POLL_WRITE,
+        }
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -2942,6 +3001,7 @@ impl MntFile {
             ino: self.ino,
             polls: self.polls,
             mode: self.mode,
+            changes: (self.polls == Polls::Reads).then(|| v.ns.changes.clone()),
             owner: Some(self.pid),
             genf: Box::new(move || show(&v).into_bytes()),
         }))
@@ -4246,6 +4306,7 @@ impl NetFile {
             ino: self.ino,
             polls: Polls::Always,
             mode: 0o444,
+            changes: None,
             owner: None,
             genf: Box::new(move || {
                 match dir {
@@ -6632,6 +6693,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
+                    changes: None,
                     owner: None,
                     genf: Box::new(|| timer_list().into_bytes()),
                 }),
@@ -6640,6 +6702,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
+                    changes: None,
                     owner: None,
                     genf: Box::new(Vec::new),
                 }),
@@ -6655,6 +6718,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
+                    changes: None,
                     owner: None,
                     genf: Box::new(|| pagetypeinfo().into_bytes()),
                 }),
@@ -6683,6 +6747,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     ino,
                     polls: Polls::AsOthers,
                     mode: 0o400,
+                    changes: None,
                     owner: None,
                     genf: Box::new(|| slabinfo().into_bytes()),
                 }),
@@ -8059,40 +8124,46 @@ fn sys_dir() -> Arc<dyn Node> {
                     Ok(match n {
                         "osrelease" => genf(111, || b"6.8.0-lynux\n".to_vec()),
                         "ostype" => genf(112, || b"Linux\n".to_vec()),
-                        "hostname" => Arc::new(CtlFile {
-                            ino: 113,
-                            pos: CtlPos::SysStr,
-                            mode: 0o644,
-                            owner: Box::new(|| (0, 0)),
-                            get: Arc::new(ok(|| {
-                                let mut v = crate::ns::current().uts.names.lock().0.clone();
-                                v.push(b'\n');
-                                v
-                            })),
-                            // proc_dostring: up to the first newline, at most 64 bytes.
-                            put: Box::new(|_, b| {
-                                let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
-                                crate::ns::set_name(&b[..end.min(64)], false)?;
-                                Ok(b.len())
-                            }),
-                        }),
-                        "domainname" => Arc::new(CtlFile {
-                            ino: 117,
-                            pos: CtlPos::SysStr,
-                            mode: 0o644,
-                            owner: Box::new(|| (0, 0)),
-                            get: Arc::new(ok(|| {
-                                let mut v = crate::ns::current().uts.names.lock().1.clone();
-                                v.push(b'\n');
-                                v
-                            })),
-                            // proc_dostring: up to the first newline, at most 64 bytes.
-                            put: Box::new(|_, b| {
-                                let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
-                                crate::ns::set_name(&b[..end.min(64)], true)?;
-                                Ok(b.len())
-                            }),
-                        }),
+                        "hostname" => name_file(
+                            false,
+                            CtlFile {
+                                ino: 113,
+                                pos: CtlPos::SysStr,
+                                mode: 0o644,
+                                owner: Box::new(|| (0, 0)),
+                                get: Arc::new(ok(|| {
+                                    let mut v = crate::ns::current().uts.names.lock().0.clone();
+                                    v.push(b'\n');
+                                    v
+                                })),
+                                // proc_dostring: up to the first newline, at most 64 bytes.
+                                put: Box::new(|_, b| {
+                                    let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
+                                    crate::ns::set_name(&b[..end.min(64)], false)?;
+                                    Ok(b.len())
+                                }),
+                            },
+                        ),
+                        "domainname" => name_file(
+                            true,
+                            CtlFile {
+                                ino: 117,
+                                pos: CtlPos::SysStr,
+                                mode: 0o644,
+                                owner: Box::new(|| (0, 0)),
+                                get: Arc::new(ok(|| {
+                                    let mut v = crate::ns::current().uts.names.lock().1.clone();
+                                    v.push(b'\n');
+                                    v
+                                })),
+                                // proc_dostring: up to the first newline, at most 64 bytes.
+                                put: Box::new(|_, b| {
+                                    let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
+                                    crate::ns::set_name(&b[..end.min(64)], true)?;
+                                    Ok(b.len())
+                                }),
+                            },
+                        ),
                         "ngroups_max" => genf(114, || b"65536\n".to_vec()),
                         "pid_max" => perf_ctl(115, |v| {
                             use core::sync::atomic::Ordering::Relaxed;

@@ -266,6 +266,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
         return Ok(0);
     }
     if flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_MOVE) == 0 {
+        path::mnt_ns().changes.note();
         return Ok(0);
     }
     if t.node.kind() != Kind::Dir {

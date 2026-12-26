@@ -4,7 +4,9 @@
 //! and clone (EAGAIN); cpu and memory report usage (cpu.stat,
 //! memory.current: pages charged where they were allocated).
 use crate::errno::*;
-use crate::fs::{DirEntry, Kind, Node, Stat, StatFs, Timespec};
+use crate::fs::{
+    DirEntry, Kind, Node, POLL_READ, POLL_WRITE, POLLERR, POLLPRI, Stat, StatFs, Timespec,
+};
 use crate::sync::SpinLock;
 use crate::task::{self, Process};
 use alloc::collections::BTreeMap;
@@ -493,6 +495,7 @@ fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
                 return Err(EACCES);
             }
             *p.cgroup.lock() = cg.arc();
+            crate::task::wait::poll_wake();
             Ok(())
         }
         "cgroup.subtree_control" => {
@@ -641,6 +644,7 @@ impl Node for Dir {
             name: n,
             writable: w,
             text: None,
+            seen: false.into(),
         }))
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
@@ -721,6 +725,8 @@ struct File {
     /// An open file's text (seq_file): made by a read at offset 0, so
     /// reads that continue it see one consistent version.
     text: Option<SpinLock<String>>,
+    /// Something of it was read: an empty list was not (kernfs_seq_show).
+    seen: core::sync::atomic::AtomicBool,
 }
 
 impl Node for File {
@@ -734,7 +740,23 @@ impl Node for File {
             name: self.name,
             writable: self.writable,
             text: Some(SpinLock::new(read(&self.cg, self.name))),
+            seen: false.into(),
         }))
+    }
+    fn can_poll(&self) -> bool {
+        true
+    }
+    /// kernfs_generic_poll: changed since it was read, or never read. Only
+    /// cgroup.events tells of changes.
+    fn poll(&self) -> u16 {
+        let changed = || {
+            let t = self.text.as_ref().map(|t| t.lock().clone());
+            self.name == "cgroup.events" && t != Some(read(&self.cg, self.name))
+        };
+        match !self.seen.load(Relaxed) || changed() {
+            true => POLL_READ | POLL_WRITE | POLLERR | POLLPRI,
+            false => POLL_READ | POLL_WRITE,
+        }
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
         let s = match &self.text {
@@ -747,6 +769,9 @@ impl Node for File {
             }
             None => read(&self.cg, self.name),
         };
+        if !s.is_empty() {
+            self.seen.store(true, Relaxed);
+        }
         let b = s.as_bytes();
         let o = (off as usize).min(b.len());
         let n = buf.len().min(b.len() - o);
