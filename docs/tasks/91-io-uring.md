@@ -43,6 +43,9 @@ Was: io_uring_setup/enter/register returned ENOSYS.
   and F*ETXATTR (test `uringdirect`, output as Linux 7.0's).
 - [x] What is linked behind a hard-linked request that is cancelled, or a
   TIMEOUT that ends by its count, runs. TIMEOUT's ETIME_SUCCESS and MULTISHOT.
+- [x] Repeating timeouts and polls end when the CQ is full; a ring may poll
+  itself, another ring, or an epoll file with it (test `uringfull`, output as
+  Linux 7.0's). Rings are refused in SCM_RIGHTS.
 - [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
   them); the I/O priority of reads and writes is ignored.
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, futex/waitid ops,

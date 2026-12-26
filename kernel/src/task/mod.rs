@@ -181,6 +181,8 @@ pub struct Task {
     /// Inside io_uring_enter's wait or io_uring task work: waits aren't
     /// interrupted for io_uring work.
     pub in_uring: AtomicBool,
+    /// Checking what a ring waits for, with its lock held.
+    pub uring_check: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
     /// returning to user mode.
     pub oom_check: AtomicBool,
@@ -699,6 +701,7 @@ pub fn new_task(
         rseq_notify: AtomicBool::new(false),
         notify: AtomicBool::new(false),
         in_uring: AtomicBool::new(false),
+        uring_check: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),

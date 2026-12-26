@@ -2323,7 +2323,7 @@ pub fn sys_splice(
         return Err(EINVAL);
     }
     let (src, dst) = (io_file(inp)?, io_file(out)?);
-    let mut at = [offin, offout].map(|p| (p != 0).then_some(p));
+    let at = [offin, offout].map(|p| (p != 0).then_some(p));
     // Checked before the offsets are read.
     for (f, p) in [(&src, offin), (&dst, offout)] {
         if p != 0 && crate::pipe::as_end(&*f.node).is_some() {
@@ -2336,17 +2336,13 @@ pub fn sys_splice(
             off[k] = Some(uaccess::read::<i64>(p)?);
         }
     }
-    let old = off;
-    let r = splice_files(&src, &dst, &mut off, len, flags);
+    let n = splice_files(&src, &dst, &mut off, len, flags)?;
     for k in 0..2 {
-        if off[k] == old[k] {
-            at[k] = None;
-        }
         if let (Some(p), Some(o)) = (at[k], off[k]) {
             uaccess::write::<i64>(p, o)?;
         }
     }
-    r
+    Ok(n)
 }
 
 /// Splice between open files, at the offsets given (in, out), which move.

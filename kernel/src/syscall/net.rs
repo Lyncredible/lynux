@@ -458,7 +458,12 @@ fn read_control(h: &MsgHdr, unix: bool, inet: bool) -> KResult<Ancillary> {
                     break;
                 }
                 let fd = i32::from_le_bytes(c[k..k + 4].try_into().unwrap());
-                anc.fds.push(file(fd)?);
+                let f = file(fd)?;
+                // A ring could keep itself (Linux's __scm_send).
+                if f.node.as_any().is::<crate::io_uring::Ring>() {
+                    return Err(EINVAL);
+                }
+                anc.fds.push(f);
             }
             if anc.fds.len() > 253 {
                 return Err(EINVAL);

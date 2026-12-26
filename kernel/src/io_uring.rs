@@ -647,6 +647,14 @@ impl Inner {
     /// Put `f` in the table: at `index` - 1 (0 is told), or in a free slot,
     /// which is told (io_fixed_fd_install).
     fn place(&mut self, f: Arc<File>, index: u32) -> KResult<u64> {
+        let r = self.try_place(&f, index);
+        if r.is_err() {
+            self.dead.push(f);
+        }
+        r
+    }
+
+    fn try_place(&mut self, f: &Arc<File>, index: u32) -> KResult<u64> {
         // Rings could keep each other.
         if f.node.as_any().is::<Ring>() {
             return Err(EBADF);
@@ -654,7 +662,7 @@ impl Inner {
         if index != ANY_SLOT {
             let t = self.files.as_mut().ok_or(ENXIO)?;
             let k = index as usize - 1;
-            match t.get_mut(k).ok_or(EINVAL)?.replace(f) {
+            match t.get_mut(k).ok_or(EINVAL)?.replace(f.clone()) {
                 Some(old) => self.dead.push(old),
                 None => self.hint = k + 1,
             }
@@ -665,7 +673,7 @@ impl Inner {
         let k = free(self.hint, self.range.end)
             .or_else(|| free(self.range.start, self.hint))
             .ok_or(ENFILE)?;
-        t[k] = Some(f);
+        t[k] = Some(f.clone());
         self.hint = k + 1;
         Ok(k as u64)
     }
@@ -698,7 +706,11 @@ impl Pending {
     }
     /// What `f` is ready for, of `ev`.
     fn poll(&self, f: &File, ev: u16) -> u16 {
+        // Which may be, or lead to, a ring: its lock may be held already.
+        let check = &crate::task::current().uring_check;
+        let was = check.swap(true, Ordering::Relaxed);
         let m = f.poll() & (ev | POLLERR | POLLHUP);
+        check.store(was, Ordering::Relaxed);
         let once = m & (POLLERR | crate::fs::POLLPRI);
         m | self
             .told
@@ -886,9 +898,10 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
 
 /// Whether the caller's sleeps watch for its io_uring work.
 pub fn interrupts() -> bool {
-    mine(true)
-        .iter()
-        .any(|r| !r.inner.lock().pending.is_empty())
+    mine(true).iter().any(|r| {
+        let i = r.inner.lock();
+        !(i.pending.is_empty() && i.later.is_empty() && i.resume.is_empty())
+    })
 }
 
 /// Whether the caller has io_uring work ready (sleep-interrupting rings).
@@ -1017,9 +1030,14 @@ impl Ring {
     }
 
     /// Run what a cancelled request or counted timeout held back.
+    /// Only by the ring's process, whose descriptors they name.
     fn resume(&self) {
+        if crate::task::current().process.pid != self.owner {
+            return;
+        }
         let mut deferred = VecDeque::new();
         loop {
+            self.post_later(&mut self.inner.lock());
             let c = self.inner.lock().resume.pop_front();
             let Some(c) = c.or_else(|| deferred.pop_front()) else {
                 return;
@@ -1043,6 +1061,7 @@ impl Ring {
                     i.cq_seq += 1;
                     if !i.overflow.is_empty() || self.cq_ready(i) >= self.cq_entries {
                         i.overflow.push_back((u, r, 0));
+                        self.set_flag(R_SQ_FLAGS, SQ_CQ_OVERFLOW, true);
                     } else {
                         self.write_cqe(i, u, r, 0);
                     }
@@ -1909,17 +1928,15 @@ impl Ring {
         }
         for k in 0..n {
             let r = uaccess::read(fds + k as u64 * 4).and_then(|fd: i32| {
-                let f = match fd {
-                    SKIP => return Ok(()),
-                    -1 => None,
-                    fd => Some(sfs::file(fd)?),
-                };
-                let slot = (off + k) as usize;
-                let _ = i.empty(slot);
-                match f {
-                    Some(f) => i.place(f, slot as u32 + 1).map(|_| ()),
-                    None => Ok(()),
+                if fd == SKIP {
+                    return Ok(());
                 }
+                // Emptied also when the descriptor is bad.
+                let _ = i.empty((off + k) as usize);
+                if fd == -1 {
+                    return Ok(());
+                }
+                i.place(sfs::file(fd)?, off + k + 1).map(|_| ())
             });
             match r {
                 Err(_) if k > 0 => return Ok(k as u64),
@@ -2120,6 +2137,9 @@ impl Ring {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let i = self.inner.lock();
+        if !i.later.is_empty() || !i.resume.is_empty() {
+            return true;
+        }
         i.pending.iter().any(|p| match &p.wait {
             Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev) != 0,
             Wait::Poll(f, ev, false, _) => p.poll(f, *ev) != 0,
@@ -2169,10 +2189,8 @@ impl Ring {
                 }
                 Wait::Poll(ref f, ev, multi, _) => {
                     let (m, f) = (next.poll(f, ev), f.clone());
-                    if multi {
-                        let mut i = self.inner.lock();
-                        self.post(&mut i, next.sqe.user_data, m as i32, CQE_F_MORE);
-                        i.pending.push(Pending::new(
+                    if multi && self.post_more(&next.sqe, m as i32, 0) {
+                        self.inner.lock().pending.push(Pending::new(
                             next.sqe,
                             Wait::Poll(f, ev, true, generation),
                             next.chain,
@@ -2202,13 +2220,12 @@ impl Ring {
                     } else if next.sqe.op_flags & TIMEOUT_MULTISHOT != 0
                         && next.sqe.off != 1
                         && let Ok(at) = next.sqe.deadline()
+                        && self.post_more(&next.sqe, etime, 0)
                     {
                         let mut next = next;
                         next.sqe.off = next.sqe.off.saturating_sub(1);
                         next.wait = Wait::Timeout(Some(at), None);
-                        let mut i = self.inner.lock();
-                        self.post(&mut i, next.sqe.user_data, etime, CQE_F_MORE);
-                        i.pending.push(next);
+                        self.inner.lock().pending.push(next);
                     } else {
                         self.finish(next.sqe, (etime, 0), next.chain, &mut deferred, None);
                     }
@@ -2329,13 +2346,15 @@ impl Node for Ring {
         Err(EINVAL)
     }
     fn poll(&self) -> u16 {
-        self.progress();
-        let i = self.inner.lock();
+        // Without the lock when another ring asks, or this one.
+        if !crate::task::current().uring_check.load(Ordering::Relaxed) {
+            self.progress();
+        }
         let mut m = 0;
-        if self.cq_ready(&i) > 0 {
+        if self.r32(R_CQ_TAIL) != self.r32(R_CQ_HEAD) {
             m |= POLLIN | crate::fs::POLLRDNORM;
         }
-        if i.sq_head.wrapping_add(self.sq_entries) != self.r32(R_SQ_TAIL) {
+        if self.r32(R_SQ_HEAD).wrapping_add(self.sq_entries) != self.r32(R_SQ_TAIL) {
             m |= POLLOUT | crate::fs::POLLWRNORM;
         }
         m
