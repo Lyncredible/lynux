@@ -1454,7 +1454,10 @@ impl InterfaceInner {
         frag: &mut Fragmenter,
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
-        assert!(!ip_repr.dst_addr().is_unspecified());
+        // Lynux: a raw socket's own header may say so.
+        if ip_repr.dst_addr().is_unspecified() {
+            return Ok(());
+        }
 
         // Lynux: what a policy picks its route by.
         let (sport, dport) = match packet.payload() {
