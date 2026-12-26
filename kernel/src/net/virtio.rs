@@ -162,7 +162,7 @@ pub struct TxQueue {
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
     /// IPv6 addresses on the stack.
-    local6: Vec<[u8; 16]>,
+    pub(super) local6: Vec<[u8; 16]>,
     /// The subnets' broadcast addresses.
     broadcast: Vec<core::net::Ipv4Addr>,
     pub stats: Arc<super::Stats>,
@@ -1044,7 +1044,8 @@ impl phy::Device for VirtioNet {
                 // Multicast UDP goes to every member socket, not to smoltcp
                 // (each copy carrying its header fields).
                 let dev = if looped { 1 } else { 2 };
-                if super::mcast::intercept(self.tx.ns_id, &f, dev, sent, &self.tx.broadcast) {
+                let (all, own) = (&self.tx.broadcast, &self.tx.local6);
+                if super::mcast::intercept(self.tx.ns_id, &f, dev, sent, all, own) {
                     continue;
                 }
                 let id = super::rxmeta::record(&f, via_lo, sent);

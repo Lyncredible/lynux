@@ -647,8 +647,8 @@ struct SendCtl {
     tos: u8,
     /// The TTL / hop limit, 0 included (IPv6).
     ttl: u8,
-    /// `ttl` came from an IP_TTL control message (multicast takes it over
-    /// IP_MULTICAST_TTL).
+    /// `ttl` came from an IP_TTL or IPV6_HOPLIMIT control message (multicast
+    /// takes it over IP_MULTICAST_TTL and IPV6_MULTICAST_HOPS).
     mc_ttl: bool,
     /// The source address IP_PKTINFO / IPV6_PKTINFO chose.
     src: Option<IpAddress>,
@@ -1178,7 +1178,7 @@ impl InetSocket {
             shut_wr: Default::default(),
             lo: Default::default(),
             epoch: Default::default(),
-            mc: super::mcast::Mc::new(ns.id, !stream && !v6, device),
+            mc: super::mcast::Mc::new(ns.id, !stream, v6, device),
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -1408,6 +1408,7 @@ impl InetSocket {
         m.port = st.port;
         m.bound = st.bound.or(st.local);
         m.remote = st.remote;
+        m.only = self.only(st);
     }
 
     /// Where IPv4 multicast to `group` goes out: the interface (by
@@ -1588,7 +1589,16 @@ impl InetSocket {
                 }
                 if dev == 1 || looped {
                     // The looped copy carries IP_MULTICAST_TTL and the TOS.
-                    super::mcast::deliver(ns_id, from, group, port, dev, buf, (ttl, tos), ctl.sent);
+                    let d = super::mcast::Sent {
+                        from,
+                        to: group.into(),
+                        port,
+                        ifindex: dev,
+                        data: buf,
+                        hops: (ttl, tos),
+                        sent: ctl.sent,
+                    };
+                    super::mcast::deliver(ns_id, d, &[]);
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
@@ -1649,8 +1659,10 @@ impl InetSocket {
         let tos = ctl.tos;
         if let IpAddress::Ipv4(g) = dest.addr
             && g.is_multicast()
-            && !self.v6
         {
+            if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
+                return Err(e);
+            }
             let bound = self.st.lock().bound;
             let dev = match ctl.oif {
                 0 => self.mc_out(g, bound)?.0,
@@ -1733,6 +1745,22 @@ impl InetSocket {
             return Err(e);
         }
         fits(self.ns.path_mtu(dest.addr, &flow))?;
+        // To an IPv6 group: the interface, and whether sockets of this host
+        // hear it.
+        let group = match dest.addr {
+            IpAddress::Ipv6(g) if g.is_multicast() => {
+                let m = self.mc.st.lock();
+                if !ctl.mc_ttl {
+                    ctl.ttl = m.hops6;
+                }
+                Some((g, m.loop6))
+            }
+            _ => None,
+        };
+        let group = match group {
+            Some((g, looped)) => Some((g, self.ns.way6(&flow)?.oif, looped)),
+            None => None,
+        };
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
             return self.send_lost(buf.len());
         }
@@ -1749,6 +1777,36 @@ impl InetSocket {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
+                if let Some((g, dev, looped)) = group {
+                    let src = ctl
+                        .src
+                        .or(st.bound)
+                        .unwrap_or(IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED));
+                    let mut member = false;
+                    if looped || dev == 1 {
+                        let d = super::mcast::Sent {
+                            from: IpEndpoint::new(src, st.port),
+                            to: dest.addr,
+                            port: dest.port,
+                            ifindex: dev,
+                            data: buf,
+                            hops: (ctl.ttl, tos),
+                            sent: ctl.sent,
+                        };
+                        let n = super::mcast::deliver(self.ns.id, d, &s.dev.tx.local6);
+                        member = n.is_some();
+                    }
+                    // Not for the wire (ip6_finish_output2), nor what the
+                    // stack can't send.
+                    let near = g.octets()[1] & 15 <= 1;
+                    if dev == 1
+                        || near
+                        || member && ctl.ttl == 0
+                        || buf.len() + 48 > super::STACK_MTU
+                    {
+                        return Some(Ok(buf.len()));
+                    }
+                }
                 let tune = Tune::of(&st, v6);
                 if let IpAddress::Ipv6(dst) = dest.addr
                     && buf.len() + 48 > super::STACK_MTU
@@ -1997,7 +2055,7 @@ impl InetSocket {
                 // -1: the socket's.
                 (true, IPPROTO_IPV6, IPV6_HOPLIMIT) => match int()? {
                     -1 => {}
-                    v @ 0..=255 => ctl.ttl = v as u8,
+                    v @ 0..=255 => (ctl.ttl, ctl.mc_ttl) = (v as u8, true),
                     _ => return Err(EINVAL),
                 },
                 // struct in6_pktinfo: the source, ifindex.
@@ -2225,7 +2283,7 @@ impl InetSocket {
 
     /// IPv6 multicast options of an AF_INET6 socket, as Linux's
     /// ipv6_setsockopt and ipv6_sock_mc_join / _drop. Memberships are kept
-    /// (and listed in /proc/net/igmp6); IPv6 multicast isn't delivered.
+    /// (and listed in /proc/net/igmp6).
     fn mc6_setsockopt(&self, name: i32, val: &[u8]) -> KResult<()> {
         let int = || -> KResult<i32> {
             if val.len() < 4 {
@@ -2367,15 +2425,14 @@ impl InetSocket {
         if !self.filter.active() {
             return Some(d.data.len());
         }
-        let (hdr, net, proto) =
-            udp_headers(d.from, port, Some(IpAddress::Ipv4(d.to)), d.data.len());
+        let (hdr, net, proto) = udp_headers(d.from, port, Some(d.to), d.data.len());
         let mut pkt = hdr.to_vec();
         pkt.extend_from_slice(&d.data);
         let p = super::filter::Packet {
             data: &pkt,
             net: &net,
             protocol: proto,
-            dev: Some(super::filter::dev_for(d.from.addr, d.to.into())),
+            dev: Some(super::filter::dev_for(d.from.addr, d.to)),
         };
         self.filter.accept(&p, 8).map(|k| k - 8)
     }
@@ -2798,9 +2855,12 @@ impl InetSocket {
                         let hops = Some(d.hops);
                         // ipi_spec_dst of a multicast datagram: the
                         // receiving interface's address.
-                        let spec = s.iface.ipv4_addr().unwrap_or(d.to);
+                        let spec = match d.to {
+                            IpAddress::Ipv4(_) => s.iface.ipv4_addr().map(IpAddress::Ipv4),
+                            _ => None,
+                        };
                         let meta = RxMeta {
-                            dst: Some((d.to.into(), spec.into(), d.ifindex)),
+                            dst: Some((d.to, spec.unwrap_or(d.to), d.ifindex)),
                             port: to.port,
                             hops,
                             sent: d.sent,
@@ -3637,13 +3697,11 @@ impl SocketOps for InetSocket {
                 self.errors.option(level, name, iv);
             }
             (0, IP_UNBLOCK_SOURCE..=IP_MSFILTER | MCAST_BLOCK_SOURCE | MCAST_UNBLOCK_SOURCE)
-            | (0, MCAST_JOIN_SOURCE_GROUP..=MCAST_MSFILTER)
-                if !self.v6 =>
-            {
+            | (0, MCAST_JOIN_SOURCE_GROUP..=MCAST_MSFILTER) => {
                 drop(st);
                 return self.mc_source(name, val);
             }
-            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
+            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) => {
                 drop(st);
                 return self.mc_setsockopt(name, val);
             }
@@ -3689,7 +3747,7 @@ impl SocketOps for InetSocket {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
             // ip_getsockopt: not its level.
             (IPPROTO_IPV6, _) if !self.v6 => return Err(EOPNOTSUPP),
-            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) if !self.v6 => {
+            (0, 32..=36 | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_MULTICAST_ALL) => {
                 drop(st);
                 return self.mc_getsockopt(name);
             }

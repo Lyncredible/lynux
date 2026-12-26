@@ -1,4 +1,5 @@
-//! IPv4 multicast for UDP sockets (net/ipv4/igmp.c, ip_sockglue.c):
+//! Multicast for UDP sockets (net/ipv4/igmp.c, ip_sockglue.c, for IPv6
+//! mcast.c and ipv6_sockglue.c):
 //! group membership per socket, IP_MULTICAST_{TTL,LOOP,IF,ALL}, and
 //! delivery of a datagram to every matching socket (smoltcp hands a
 //! datagram to one socket only, so multicast UDP never reaches it).
@@ -9,7 +10,10 @@
 //! port, with no address or that group, not connected elsewhere, and either
 //! a member on that interface or IP_MULTICAST_ALL (the default).
 //! A membership may be limited to some sources, or refuse some (Linux
-//! ip_mc_source, ip_mc_msfilter). No IGMP reports are sent.
+//! ip_mc_source, ip_mc_msfilter). No IGMP or MLD reports are sent.
+//!
+//! For IPv6 it is the same, but a member on any interface hears the group.
+//! An AF_INET6 socket also takes IPv4's, unless it is limited to IPv6.
 
 use crate::errno::*;
 use crate::sync::SpinLock;
@@ -18,7 +22,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use smoltcp::iface::Device;
-use smoltcp::wire::{IpAddress, IpEndpoint};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion};
 
 /// net.ipv4.igmp_max_memberships.
 pub const MAX_MEMBERSHIPS: usize = 20;
@@ -32,7 +36,7 @@ pub struct Dgram {
     pub data: Vec<u8>,
     pub from: IpEndpoint,
     /// The group it was sent to.
-    pub to: Ipv4Addr,
+    pub to: IpAddress,
     /// Its IP header's TTL and TOS.
     pub hops: (u8, u8),
     /// The interface it arrived on.
@@ -64,6 +68,8 @@ pub struct State {
     pub port: u16,
     pub bound: Option<IpAddress>,
     pub remote: Option<IpEndpoint>,
+    /// The IP version it takes, if not both.
+    pub only: Option<IpVersion>,
     pub ttl: u8,
     pub mc_loop: bool,
     pub all: bool,
@@ -90,6 +96,7 @@ impl Default for State {
             port: 0,
             bound: None,
             remote: None,
+            only: None,
             ttl: 1,
             mc_loop: true,
             all: true,
@@ -207,8 +214,8 @@ impl State {
 /// path (under the stack lock) can reach it without the socket's locks.
 pub struct Mc {
     ns: u64,
-    /// IPv4 socket (else IPv6: memberships only, no delivery).
-    v4: bool,
+    /// A UDP socket; others only keep options.
+    udp: bool,
     device: Device,
     pub st: SpinLock<State>,
 }
@@ -216,12 +223,17 @@ pub struct Mc {
 static ALL: SpinLock<Vec<Weak<Mc>>> = SpinLock::new(Vec::new());
 
 impl Mc {
-    pub fn new(ns: u64, v4: bool, device: Device) -> Arc<Mc> {
+    /// Of a UDP socket if `udp`, an AF_INET6 one if `v6`.
+    pub fn new(ns: u64, udp: bool, v6: bool, device: Device) -> Arc<Mc> {
         let m = Arc::new(Mc {
             ns,
-            v4,
+            udp,
             device,
-            st: SpinLock::new(State::default()),
+            // inet6_create leaves IP_MULTICAST_ALL off.
+            st: SpinLock::new(State {
+                all: !v6,
+                ..State::default()
+            }),
         });
         let mut all = ALL.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -234,7 +246,7 @@ fn members(ns: u64) -> Vec<Arc<Mc>> {
     ALL.lock()
         .iter()
         .filter_map(|w| w.upgrade())
-        .filter(|m| m.ns == ns && m.v4)
+        .filter(|m| m.ns == ns && m.udp)
         .collect()
 }
 
@@ -244,18 +256,10 @@ static CREATED6: SpinLock<alloc::collections::BTreeMap<(u64, u32, Ipv6Addr), u64
     SpinLock::new(alloc::collections::BTreeMap::new());
 static ORDER6: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn members6(ns: u64) -> Vec<Arc<Mc>> {
-    ALL.lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .filter(|m| m.ns == ns && !m.v4)
-        .collect()
-}
-
 /// Before a socket joins `group` on `ifindex`: a group no socket is in
 /// is created anew.
 pub fn joining6(ns: u64, ifindex: u32, group: Ipv6Addr) {
-    let used = members6(ns)
+    let used = members(ns)
         .iter()
         .any(|m| m.st.lock().groups6.contains(&(group, ifindex)));
     let n = ORDER6.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -271,7 +275,7 @@ pub fn joining6(ns: u64, ifindex: u32, group: Ipv6Addr) {
 /// with how many sockets are members.
 pub fn host_groups6(ns: u64, ifindex: u32) -> Vec<(Ipv6Addr, u32)> {
     let mut out: Vec<(Ipv6Addr, u32)> = Vec::new();
-    for m in members6(ns) {
+    for m in members(ns) {
         for &(g, i) in m.st.lock().groups6.iter() {
             if i != ifindex {
                 continue;
@@ -355,74 +359,142 @@ fn joined(socks: &[Arc<Mc>], group: Ipv4Addr, ifindex: u32, src: Ipv4Addr) -> bo
         })
 }
 
-/// Deliver a datagram for `group` (or a broadcast address, which needs no
-/// membership) and `port` that arrived on (or was looped
-/// back from) interface `ifindex`. Returns the number of sockets it was for.
-pub fn deliver(
-    ns: u64,
-    from: IpEndpoint,
-    group: Ipv4Addr,
-    port: u16,
-    ifindex: u32,
-    data: &[u8],
-    hops: (u8, u8),
-    sent: super::rxmeta::Sent,
-) -> usize {
+/// The same for IPv6, by an interface with these addresses
+/// (ipv6_chk_mcast_addr).
+fn joined6(socks: &[Arc<Mc>], group: Ipv6Addr, ifindex: u32, own: &[[u8; 16]]) -> bool {
+    let g = group.octets();
+    let asked = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff];
+    matches!(group.segments(), [0xff01 | 0xff02, 0, 0, 0, 0, 0, 0, 1])
+        || g[..13] == asked && own.iter().any(|a| a[13..] == g[13..])
+        || (socks.iter()).any(|m| m.st.lock().groups6.contains(&(group, ifindex)))
+}
+
+/// A datagram to a group or a broadcast address.
+pub struct Sent<'a> {
+    pub from: IpEndpoint,
+    pub to: IpAddress,
+    pub port: u16,
+    /// The interface it arrived on, or is looped back from.
+    pub ifindex: u32,
+    pub data: &'a [u8],
+    /// Its IP header's TTL and TOS.
+    pub hops: (u8, u8),
+    pub sent: super::rxmeta::Sent,
+}
+
+/// Deliver `d` (a broadcast one needs no membership). `own`: this host's IPv6
+/// addresses. Returns the number of sockets it was for; None: this host isn't
+/// a member.
+pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     let socks = members(ns);
-    let src = match from.addr {
+    let src = match d.from.addr {
         IpAddress::Ipv4(a) => a,
         _ => Ipv4Addr::UNSPECIFIED,
     };
-    let member = group.is_multicast();
-    if member && !joined(&socks, group, ifindex, src) {
-        return 0;
+    let host = match d.to {
+        IpAddress::Ipv4(g) => !g.is_multicast() || joined(&socks, g, d.ifindex, src),
+        IpAddress::Ipv6(g) => joined6(&socks, g, d.ifindex, own),
+    };
+    if !host {
+        return None;
     }
     let mut n = 0;
     for m in &socks {
         let mut st = m.st.lock();
-        let ok = st.port == port
-            && (m.device.get() == 0 || m.device.get() == ifindex)
-            && st.bound.is_none_or(|b| b == IpAddress::Ipv4(group))
-            && st.remote.is_none_or(|r| r == from)
-            && (!member
-                || (st.groups.iter().find(|g| g.is(group, ifindex)))
-                    .map_or(st.all, |g| g.wants(src)));
+        let ok = st.port == d.port
+            && (m.device.get() == 0 || m.device.get() == d.ifindex)
+            && st.only.is_none_or(|v| v == d.to.version())
+            && st.bound.is_none_or(|b| b == d.to)
+            && st.remote.is_none_or(|r| r == d.from)
+            && match d.to {
+                IpAddress::Ipv4(g) if !g.is_multicast() => true,
+                IpAddress::Ipv4(g) => {
+                    (st.groups.iter().find(|x| x.is(g, d.ifindex))).map_or(st.all, |x| x.wants(src))
+                }
+                IpAddress::Ipv6(g) => st.all6 || st.groups6.iter().any(|x| x.0 == g),
+            };
         if !ok {
             continue;
         }
         n += 1;
-        if st.qbytes + data.len() > QUEUE_BYTES {
+        if st.qbytes + d.data.len() > QUEUE_BYTES {
             continue;
         }
-        st.qbytes += data.len();
+        st.qbytes += d.data.len();
         st.q.push_back(Dgram {
-            data: data.to_vec(),
-            from,
-            to: group,
-            hops,
-            ifindex,
-            sent,
+            data: d.data.to_vec(),
+            from: d.from,
+            to: d.to,
+            hops: d.hops,
+            ifindex: d.ifindex,
+            sent: d.sent,
         });
     }
     if n > 0 {
         super::wake();
     }
-    n
+    Some(n)
 }
 
-/// A received Ethernet frame carrying an unfragmented IPv4 UDP datagram
+/// `intercept` for IPv6. Extension headers are left to the stack.
+fn intercept6(
+    ns: u64,
+    ip: &[u8],
+    ifindex: u32,
+    sent: super::rxmeta::Sent,
+    own: &[[u8; 16]],
+) -> bool {
+    let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let addr = |o: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&ip[o..o + 16]).unwrap());
+    let (src, dst) = (addr(8), addr(24));
+    if ip[0] >> 4 != 6 || ip[6] != 17 || !dst.is_multicast() || src.is_multicast() {
+        return false;
+    }
+    let Some(udp) = ip.get(40..40 + len).filter(|u| u.len() >= 8) else {
+        return true;
+    };
+    let word = |o: usize| u16::from_be_bytes([udp[o], udp[o + 1]]);
+    // Without a checksum it isn't valid (udp6_csum_init).
+    let sum = smoltcp::wire::UdpPacket::new_unchecked(udp);
+    let ulen = word(4) as usize;
+    if ulen < 8
+        || ulen > udp.len()
+        || word(6) == 0
+        || !sum.verify_checksum(&src.into(), &dst.into())
+    {
+        return true;
+    }
+    let d = Sent {
+        from: IpEndpoint::new(src.into(), word(0)),
+        to: dst.into(),
+        port: word(2),
+        ifindex,
+        data: &udp[8..ulen],
+        hops: (ip[7], ip[0] << 4 | ip[1] >> 4),
+        sent,
+    };
+    deliver(ns, d, own);
+    true
+}
+
+/// A received Ethernet frame carrying an unfragmented UDP datagram
 /// for a multicast group: deliver it and return true (the stack never
 /// sees it). A broadcast one is left to the stack if no socket took it.
 /// `ifindex`: the interface it arrived on.
-/// `broadcast`: the subnets' broadcast addresses.
+/// `broadcast`: the subnets' broadcast addresses. `own`: this host's IPv6
+/// addresses.
 pub fn intercept(
     ns: u64,
     f: &[u8],
     ifindex: u32,
     sent: super::rxmeta::Sent,
     broadcast: &[Ipv4Addr],
+    own: &[[u8; 16]],
 ) -> bool {
     const ETH: usize = 14;
+    if f.len() >= ETH + 40 && f[12..14] == [0x86, 0xdd] {
+        return intercept6(ns, &f[ETH..], ifindex, sent, own);
+    }
     if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
         return false;
     }
@@ -449,16 +521,16 @@ pub fn intercept(
     }
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
-    let n = deliver(
-        ns,
-        IpEndpoint::new(IpAddress::Ipv4(src), sport),
-        dst,
-        dport,
+    let d = Sent {
+        from: IpEndpoint::new(IpAddress::Ipv4(src), sport),
+        to: dst.into(),
+        port: dport,
         ifindex,
-        &udp[8..ulen],
-        (ip[8], ip[1]),
+        data: &udp[8..ulen],
+        hops: (ip[8], ip[1]),
         sent,
-    );
+    };
+    let n = deliver(ns, d, own).unwrap_or(0);
     n > 0 || !all
 }
 
