@@ -96,6 +96,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   sockets bound to other addresses too; TCP ones and errors about them aren't.
 - `src/socket/raw.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: raw sockets
   get the IP header as it came, and are told whether by lo (`recv_by`).
+- `src/socket/tcp.rs`, `src/iface/interface/{mod,tcp}.rs`: a connection in
+  TIME-WAIT leaves its socket for a small `TimeWait` in the interface.
 
 Check against the release:
 

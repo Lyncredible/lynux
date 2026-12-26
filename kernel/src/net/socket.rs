@@ -353,10 +353,19 @@ pub(crate) struct Claim {
     listening: bool,
     /// The IP version it takes, if not both.
     only: Option<IpVersion>,
+    /// Given to bind, not picked.
+    fixed: bool,
     who: Arc<Member>,
+    /// Its socket is closed: it lasts as long as the connection
+    /// (`Orphan::tie`, `TimeWait::tie`).
+    left: Option<alloc::sync::Weak<()>>,
 }
 
 impl Claim {
+    fn over(&self) -> bool {
+        self.left.as_ref().is_some_and(|w| w.strong_count() == 0)
+    }
+
     /// Receive as one of those alike, if it is to share the port
     /// (udp_reuseport_add_sock, inet_reuseport_add_sock).
     fn join(&self, t: &[Claim]) {
@@ -385,19 +394,22 @@ fn compatible(e: &Claim, n: &Claim) -> bool {
     e.reuse & n.reuse & REUSEADDR != 0 && !(n.stream && e.listening)
 }
 
+/// Whether `n` can't have a port because `e` has it.
+fn excludes(e: &Claim, n: &Claim) -> bool {
+    e.stream == n.stream
+        && e.who.ino != n.who.ino
+        && !e.over()
+        && (e.only.is_none() || n.only.is_none() || e.only == n.only)
+        && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
+        && match (e.who.device.get(), n.who.device.get()) {
+            (0, _) | (_, 0) => true,
+            (a, b) => a == b,
+        }
+        && !compatible(e, n)
+}
+
 fn clashes(t: &[Claim], n: &Claim) -> bool {
-    t.iter().any(|e| {
-        e.stream == n.stream
-            && e.port == n.port
-            && e.who.ino != n.who.ino
-            && (e.only.is_none() || n.only.is_none() || e.only == n.only)
-            && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
-            && match (e.who.device.get(), n.who.device.get()) {
-                (0, _) | (_, 0) => true,
-                (a, b) => a == b,
-            }
-            && !compatible(e, n)
-    })
+    t.iter().any(|e| e.port == n.port && excludes(e, n))
 }
 
 /// Claim `port` (0: an ephemeral one) for a socket; EADDRINUSE on conflict.
@@ -409,7 +421,22 @@ fn reserve(
     reuse: u8,
     who: &Arc<Member>,
 ) -> KResult<u16> {
+    reserve_but(ns, stream, (addr, only), port, reuse, who, None)
+}
+
+/// As `reserve`, for a connection if there is `busy`: picked ports of
+/// connections that are ending may be used again, unless they are in it.
+fn reserve_but(
+    ns: &NetNs,
+    stream: bool,
+    (addr, only): (Option<IpAddress>, Option<IpVersion>),
+    port: u16,
+    reuse: u8,
+    who: &Arc<Member>,
+    busy: Option<&alloc::collections::BTreeSet<u16>>,
+) -> KResult<u16> {
     let mut t = ns.ports.lock();
+    t.retain(|e| !e.over());
     let mut c = Claim {
         stream,
         addr,
@@ -417,21 +444,28 @@ fn reserve(
         reuse,
         listening: false,
         only,
+        fixed: port != 0,
         who: who.clone(),
+        left: None,
     };
     if port == 0 {
+        let plain = Claim {
+            reuse: 0,
+            ..c.clone()
+        };
+        let taken = |e: &&Claim| match busy {
+            Some(_) => {
+                let ending = e.left.is_some() && !e.fixed;
+                e.stream && e.who.ino != who.ino && !ending
+            }
+            None => excludes(e, &plain),
+        };
+        let mut not: alloc::collections::BTreeSet<_> =
+            t.iter().filter(taken).map(|e| e.port).collect();
+        not.extend(busy.into_iter().flatten());
         c.port = (0..16384)
             .map(|_| ns.local_port())
-            .find(|&p| {
-                !clashes(
-                    &t,
-                    &Claim {
-                        port: p,
-                        reuse: 0,
-                        ..c.clone()
-                    },
-                )
-            })
+            .find(|p| !not.contains(p))
             .ok_or(EADDRINUSE)?;
     } else if clashes(&t, &c) {
         return Err(EADDRINUSE);
@@ -469,6 +503,14 @@ fn release(ns: &NetNs, ino: u64) {
         }
         e.who.ino != ino
     });
+}
+
+/// The socket is closed, but its connection keeps the port until `tie` goes.
+fn leave(ns: &NetNs, ino: u64, tie: &Arc<()>) {
+    for e in ns.ports.lock().iter_mut().filter(|e| e.who.ino == ino) {
+        e.who.leave();
+        (e.listening, e.left) = (false, Some(Arc::downgrade(tie)));
+    }
 }
 
 /// No longer listening, but the port stays claimed.
@@ -2133,10 +2175,26 @@ impl InetSocket {
     }
 
     /// Claim a port for connect or listen, unless it has one.
-    fn take_port(&self, st: &mut St) -> KResult<()> {
+    /// For a connection to `to`, if any.
+    fn take_port(&self, st: &mut St, to: Option<IpEndpoint>) -> KResult<()> {
         if st.port == 0 || st.stale {
             let at = (st.bound, self.only(st));
-            st.port = reserve(&self.ns, true, at, 0, st.reuse, &self.member)?;
+            let busy = to.map(|r| {
+                let get = |name, def| self.ns.sysctl_ints(name, [def])[0];
+                let lo = match r.addr {
+                    IpAddress::Ipv4(a) => a.is_loopback(),
+                    IpAddress::Ipv6(a) => a.is_loopback(),
+                };
+                let reuse = match get("ipv4/tcp_tw_reuse", 2) {
+                    0 => false,
+                    1 => true,
+                    _ => lo,
+                };
+                let delay = get("ipv4/tcp_tw_reuse_delay", 1000).max(0) as u64;
+                self.ns.with(|s| s.busy_ports(r, reuse.then_some(delay)))
+            });
+            st.port = reserve_but(&self.ns, true, at, 0, st.reuse, &self.member, busy.as_ref())
+                .map_err(|e| if to.is_some() { EADDRNOTAVAIL } else { e })?;
             st.stale = false;
         }
         Ok(())
@@ -2865,7 +2923,7 @@ impl SocketOps for InetSocket {
             }
             let remote = dest_ep(st.mapped, ip, port);
             self.lo.take(&self.ns, remote.addr)?;
-            self.take_port(&mut st)?;
+            self.take_port(&mut st, Some(remote))?;
             let (mut tune, local) = (
                 Tune::of(&self.ns, &st, matches!(remote.addr, IpAddress::Ipv6(_)))
                     .with(&self.timeouts.opts)
@@ -2918,6 +2976,9 @@ impl SocketOps for InetSocket {
                         _ => EINVAL,
                     })?;
                 let from = t.local_endpoint();
+                if from.is_some_and(|l| !s.take_over(l, remote)) {
+                    return Err(EADDRNOTAVAIL);
+                }
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
                 s.tcp_errors.insert(h, Arc::downgrade(&self.errors));
@@ -2946,7 +3007,7 @@ impl SocketOps for InetSocket {
         if st.handle.is_some() {
             return Err(EINVAL);
         }
-        self.take_port(&mut st)?;
+        self.take_port(&mut st, None)?;
         if !st.listening {
             claim_listen(&self.ns, self.ino)?;
         }
@@ -3062,6 +3123,17 @@ impl SocketOps for InetSocket {
         }
         {
             let mut st = c.st.lock();
+            // The port is its too (__inet_inherit_port).
+            let reuse = self.st.lock().reuse;
+            let mut ports = self.ns.ports.lock();
+            let of = ports.iter().find(|e| e.who.ino == self.ino).cloned();
+            if let Some(mut e) = of {
+                (e.addr, e.listening) = (local.map(|l| l.addr), false);
+                (e.reuse, e.who) = (reuse, c.member.clone());
+                ports.push(e);
+            }
+            drop(ports);
+            st.reuse = reuse;
             st.handle = Some(h);
             st.port = port;
             st.remote = remote;
@@ -3658,7 +3730,6 @@ impl Node for InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        release(&self.ns, self.ino);
         let mut held = self.lo.drain();
         let st = self.st.get_mut();
         let listening = st.listening;
@@ -3667,6 +3738,7 @@ impl Drop for InetSocket {
         let h = st.handle.take();
         let stream = self.stream;
         if h.is_none() && !listening {
+            release(&self.ns, self.ino);
             if !held.is_empty() {
                 self.ns
                     .with(|s| held.into_iter().for_each(|a| s.release_lo(a)));
@@ -3681,12 +3753,14 @@ impl Drop for InetSocket {
         let own = st.opts.contains_key(&(IPPROTO_TCP, TCP_LINGER2));
         let fin_wait = (linger2 >= 0 || !own)
             .then(|| smoltcp::time::Duration::from_secs(linger2.max(0) as u64));
+        let [orphan_waits] = self.ns.sysctl_ints("ipv4/tcp_orphan_retries", [0]);
+        let orphan_waits = orphan_waits.clamp(0, 255) as u8;
         // 0: 8 (tcp_orphan_retries).
-        let orphan_retries = match self.ns.sysctl_ints("ipv4/tcp_orphan_retries", [0])[0] {
-            0 => 8,
-            n => n.clamp(0, 255) as u8,
-        };
+        let orphan_retries = if orphan_waits == 0 { 8 } else { orphan_waits };
         let now = super::now();
+        let ends = st.local.zip(st.remote);
+        let ends = ends.map(|(l, r)| (IpEndpoint::new(l, st.port), r));
+        let mut tie = None;
         self.ns.with(|s| {
             s.drop_listener(ino);
             if let Some(h) = h {
@@ -3695,6 +3769,10 @@ impl Drop for InetSocket {
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
                     if t.state() == tcp::State::Closed {
                         s.sockets.remove(h);
+                        // In TIME-WAIT, maybe.
+                        tie = ends
+                            .and_then(|k| s.iface.time_waits().get(&k))
+                            .map(|w| w.tie.clone());
                     } else {
                         // Unread data or a zero linger reset the connection
                         // (tcp_close); else the FIN exchange.
@@ -3702,11 +3780,12 @@ impl Drop for InetSocket {
                             t.abort();
                         } else {
                             t.limits.orphan = Some(orphan_retries);
+                            t.limits.orphan_waits = orphan_waits;
                             t.close_orphan(now, fin_wait);
                         }
                         // Its addresses stay until the FIN exchange ends (or
                         // the RST goes out).
-                        s.orphan(h, core::mem::take(&mut held), who);
+                        tie = Some(s.orphan(h, core::mem::take(&mut held), who));
                     }
                 } else {
                     // Unread datagrams go, and their header notes with them.
@@ -3720,6 +3799,10 @@ impl Drop for InetSocket {
             }
             held.into_iter().for_each(|a| s.release_lo(a));
         });
+        match &tie {
+            Some(t) => leave(&self.ns, ino, t),
+            None => release(&self.ns, ino),
+        }
     }
 }
 

@@ -165,6 +165,9 @@ pub struct Limits {
     /// Once the program closed the connection, instead of `retries`
     /// (tcp_orphan_retries).
     pub orphan: Option<u8>,
+    /// How often its wait between window probes doubles at least, if the peer
+    /// answers them.
+    pub orphan_waits: u8,
 }
 
 impl Default for Limits {
@@ -176,6 +179,7 @@ impl Default for Limits {
             syn_retries: 6,
             retries: 15,
             orphan: None,
+            orphan_waits: 0,
         }
     }
 }
@@ -621,6 +625,103 @@ pub struct Filter(pub alloc::sync::Arc<dyn Fn(&IpRepr, &[u8]) -> Option<usize> +
 impl core::fmt::Debug for Filter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Filter")
+    }
+}
+
+/// Lynux: what is left of a connection both ends have closed, for a minute, by
+/// the end that closed first (inet_timewait_sock).
+#[derive(Debug)]
+pub struct TimeWait {
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+    /// Next to be sent, and to be received.
+    seq: TcpSeqNumber,
+    ack: TcpSeqNumber,
+    window: u16,
+    /// Our clock and the peer's last stamp, if the connection had them.
+    stamps: Option<(TcpTimestampGenerator, u32)>,
+    pub since: Instant,
+    pub until: Instant,
+    last_ack: Option<Instant>,
+    /// For the caller: its socket was an IPv6 one, and something to keep.
+    pub v6: bool,
+    pub tie: alloc::sync::Arc<()>,
+}
+
+/// What becomes of a segment for a `TimeWait`.
+pub(crate) enum Waited {
+    Taken,
+    Reply((IpRepr, TcpRepr<'static>)),
+    /// It is over, by a reset.
+    Over,
+    /// It is over, by a new connection's SYN.
+    New,
+}
+
+impl TimeWait {
+    /// TCP_TIMEWAIT_LEN
+    const LEN: Duration = Duration::from_secs(60);
+
+    pub fn stamped(&self) -> bool {
+        self.stamps.is_some()
+    }
+
+    /// tcp_timewait_state_process
+    pub(crate) fn process(
+        &mut self,
+        now: Instant,
+        ip: &IpRepr,
+        repr: &TcpRepr,
+        no_reset: bool,
+    ) -> Waited {
+        let (rst, syn) = (
+            repr.control == TcpControl::Rst,
+            repr.control == TcpControl::Syn,
+        );
+        let newer = match (self.stamps, repr.timestamp) {
+            (Some((_, last)), Some(t)) => Some(t.tsval.wrapping_sub(last) as i32),
+            _ => None,
+        };
+        let old = newer.is_some_and(|n| n < 0);
+        if !old && repr.seq_number == self.ack && (rst || repr.segment_len() == 0) {
+            if rst && !no_reset {
+                return Waited::Over;
+            }
+            if !rst {
+                self.until = now + Self::LEN;
+            }
+            if let (Some((_, last)), Some(t)) = (&mut self.stamps, repr.timestamp) {
+                *last = t.tsval;
+            }
+            return Waited::Taken;
+        }
+        let acks = repr.ack_number.is_some();
+        if syn && !acks && !old && (repr.seq_number > self.ack || newer.is_some_and(|n| n > 0)) {
+            return Waited::New;
+        }
+        if rst {
+            return Waited::Taken;
+        }
+        if old || acks {
+            self.until = now + Self::LEN;
+        }
+        // Data can't make a loop of ACKs (tcp_oow_rate_limited).
+        let bare = repr.segment_len() == 0 || syn;
+        let soon = Duration::from_millis(500);
+        if bare && self.last_ack.is_some_and(|t| now < t + soon) {
+            return Waited::Taken;
+        }
+        self.last_ack = Some(now);
+        let (ip, mut reply) = Socket::reply(ip, repr);
+        reply.seq_number = self.seq;
+        reply.ack_number = Some(self.ack);
+        reply.window_len = self.window;
+        if let Some((clock, last)) = self.stamps {
+            reply.timestamp = TcpTimestampRepr::generate_reply_with_tsval(Some(clock), last);
+        }
+        let mut ip = ip;
+        ip.set_payload_len(reply.buffer_len());
+        Waited::Reply((ip, reply))
     }
 }
 
@@ -1124,6 +1225,31 @@ impl<'a> Socket<'a> {
             // until the next packet, unless we wind up the timer explicitly.
             self.timer.set_keep_alive();
         }
+    }
+
+    /// Lynux: close a connection in TIME-WAIT, once the peer's FIN is
+    /// acknowledged and all was read: what is to be kept of it.
+    pub fn time_wait(&mut self, now: Instant) -> Option<TimeWait> {
+        if self.state != State::TimeWait || self.ack_to_transmit() || !self.rx_buffer.is_empty() {
+            return None;
+        }
+        let ends = self.tuple.take()?;
+        let window = self.scaled_window();
+        self.set_state(State::Closed);
+        self.timer.set_for_idle(now, None);
+        Some(TimeWait {
+            local: ends.local,
+            remote: ends.remote,
+            seq: self.local_seq_no,
+            ack: self.remote_seq_no,
+            window,
+            stamps: self.tsval_generator.map(|g| (g, self.last_remote_tsval)),
+            since: now,
+            until: now + TimeWait::LEN,
+            last_ack: None,
+            v6: false,
+            tie: Default::default(),
+        })
     }
 
     /// Lynux: whether the peer was reset for data nobody would read.
@@ -3002,6 +3128,7 @@ impl<'a> Socket<'a> {
         let most = self.limits.rto_max as u64;
         base.checked_shl(self.stats.probe_backoff as u32)
             .is_none_or(|d| d >= most || self.stats.probe_backoff >= 32)
+            && self.stats.probe_backoff >= self.limits.orphan_waits
     }
 
     /// Lynux: whether the peer's window is closed and asked about.

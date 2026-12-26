@@ -21,6 +21,8 @@ pub struct Row {
     rx: usize,
     uid: u32,
     ino: u64,
+    /// In TIME-WAIT, for so many ms more.
+    left: Option<u64>,
 }
 
 impl Row {
@@ -41,6 +43,7 @@ impl Row {
             rx,
             uid,
             ino,
+            left: None,
         }
     }
 }
@@ -109,13 +112,14 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
     let mut rows: Vec<Row> = socks.iter().filter_map(|s| s.proc_row()).collect();
     if stream {
         rows.extend(orphans(ns, v6));
+        rows.extend(time_waits(ns, v6));
     }
     drop(socks);
     for (i, r) in rows.iter().enumerate() {
         let w = if stream { 4 } else { 5 };
         let _ = write!(
             out,
-            "{:w$}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} ",
+            "{:w$}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} 00000000 {:5} {:8} {} ",
             i,
             hex(r.local.addr, v6),
             r.local.port,
@@ -124,11 +128,15 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
             r.state,
             r.tx,
             r.rx,
+            if r.left.is_some() { 3 } else { 0 },
+            r.left.unwrap_or(0) / 10,
             crate::userns::munge(r.uid, false),
             0,
             r.ino,
         );
-        out.push_str(if stream {
+        out.push_str(if r.left.is_some() {
+            "3 0000000000000000"
+        } else if stream {
             "1 0000000000000000 100 0 0 10 0"
         } else {
             "2 0000000000000000 0"
@@ -204,20 +212,43 @@ fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
                 // Linux keeps only a stub of those waiting for a FIN.
                 uid: if t.state() == State::FinWait2 { 0 } else { uid },
                 ino: 0,
+                left: None,
             })
         };
         s.orphans(v6).filter_map(row).collect()
     })
 }
 
+/// TCP connections in TIME-WAIT.
+fn time_waits(ns: &NetNs, v6: bool) -> Vec<Row> {
+    let now = super::now();
+    ns.with(|s| {
+        let all = s.iface.time_waits().values().filter(|w| w.v6 == v6);
+        let row = |w: &smoltcp::socket::tcp::TimeWait| Row {
+            local: w.local,
+            remote: w.remote,
+            state: TCP_TIME_WAIT,
+            tx: 0,
+            rx: 0,
+            uid: 0,
+            ino: 0,
+            left: Some(w.until.total_millis().saturating_sub(now.total_millis()) as u64),
+        };
+        all.map(row).collect()
+    })
+}
+
 /// (in use, closed by their programs, time-wait) sockets of a kind: those
 /// /proc/net lists. Linux counts those waiting for a FIN with the last.
 fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize, usize) {
-    let rows = rows(ns, stream, v6);
-    let orphans = if stream { orphans(ns, v6) } else { Vec::new() };
+    let used = rows(ns, stream, v6).len();
+    if !stream {
+        return (used, 0, 0);
+    }
+    let orphans = orphans(ns, v6);
     let left = orphans.iter().filter(|r| r.state != TCP_FIN_WAIT2).count();
-    let tw = rows.iter().filter(|r| r.state == TCP_TIME_WAIT).count();
-    (rows.len() - tw + left, left, tw + orphans.len() - left)
+    let tw = ns.with(|s| s.iface.time_waits().values().filter(|w| w.v6 == v6).count());
+    (used + left, left, tw + orphans.len() - left)
 }
 
 fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
@@ -271,8 +302,10 @@ pub fn sockstat(ns: &NetNs) -> String {
     // Every namespace's (tcp_orphan_count).
     let all: Vec<Arc<NetNs>> = super::ALL.lock().clone();
     let left: usize = (all.iter())
-        .flat_map(|n| [inuse(n, true, false).1, inuse(n, true, true).1])
-        .sum();
+        .flat_map(|n| [orphans(n, false), orphans(n, true)])
+        .flatten()
+        .filter(|r| r.state != TCP_FIN_WAIT2)
+        .count();
     format!(
         "sockets: used {used}\nTCP: inuse {} orphan {} tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
         tcp,
