@@ -1537,7 +1537,8 @@ impl InetSocket {
                     Err(e) => return Some(Err(e)),
                 };
                 let from = IpEndpoint::new(IpAddress::Ipv4(src), st.port);
-                if dev != 1 && ttl > 0 {
+                let (_, wire) = super::mcast::ways(s, group.into(), (dev, looped), ttl);
+                if wire {
                     let u = s.sockets.get_mut::<udp::Socket>(h);
                     u.set_hop_limit(Some(ttl));
                     let mut meta = udp::UdpMetadata {
@@ -1720,7 +1721,10 @@ impl InetSocket {
         fits(self.ns.path_mtu(dest.addr, &flow))?;
         // To an IPv6 group: the interface, and whether sockets of this host
         // hear it.
-        let group = self.mc.group(&self.ns, dest.addr, &flow)?;
+        let group = match v6 {
+            true => self.mc.group(&self.ns, dest.addr, &flow)?,
+            false => None,
+        };
         if group.is_some() && !ctl.mc_ttl {
             ctl.ttl = self.mc.st.lock().hops6;
         }

@@ -418,15 +418,24 @@ impl SocketOps for IcmpSocket {
         // Kept until a disconnect.
         let mut local = None;
         if !self.v6 {
+            // To a group: from IP_MULTICAST_IF's interface and address.
+            let (mut oif, mut via) = (self.timeouts.opts.dev(), None);
+            if ip.is_multicast() {
+                let m = self.mc.st.lock();
+                oif = if oif != 0 { oif } else { m.ifindex };
+                via = Some(m.ifaddr).filter(|a| !a.is_unspecified());
+            }
             let st = self.st.lock();
-            let hit = self
-                .ns
-                .route_of(&self.flow(&st, ip, self.timeouts.opts.dev()))?;
+            let mut flow = self.flow(&st, ip, oif);
+            if let (Some(a), 0) = (via, flow.src) {
+                flow.src = bits(a.into());
+            }
+            let hit = self.ns.route_of(&flow)?;
             if self.ns.is_broadcast(ip) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
                 return Err(EACCES);
             }
             if st.bound.is_none() && st.local.is_none() {
-                local = hit.src.map(IpAddress::Ipv4);
+                local = via.or(hit.src).map(IpAddress::Ipv4);
             }
         }
         if let IpAddress::Ipv6(_) = ip {

@@ -152,7 +152,33 @@ int main(void) {
             setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
         say(s, i < 4 ? "224.0.0.99" : "10.0.2.255", echo, 12), hear("ping", s), hear("raw", r), wire();
     }
+    puts("connected");
+    for (int k = 0; k < 2; k++) {
+        int q = k ? make(SOCK_DGRAM, IPPROTO_ICMP) : make(SOCK_RAW, 200);
+        struct sockaddr_in g = {.sin_family = AF_INET, .sin_addr = {inet_addr("224.0.0.99")}}, me = {0};
+        socklen_t n = sizeof me;
+        printf("  %s: %s", k ? "ping" : "raw", err(connect(q, (void *)&g, sizeof g)));
+        struct in_addr via = {inet_addr("10.0.2.15")};
+        if (k)
+            setsockopt(q, 0, IP_MULTICAST_IF, &via, sizeof via);
+        else
+            group(q, IP_MULTICAST_IF, "0.0.0.0", eth);
+        printf(", with an interface %s", err(connect(q, (void *)&g, sizeof g)));
+        getsockname(q, (void *)&me, &n);
+        printf(", from %s, sent %s\n", inet_ntoa(me.sin_addr), err(send(q, echo, 12, 0)));
+        close(q);
+    }
+    usleep(50000), wire();
+    // Not joined, TTL 0: still goes out.
+    r = make(SOCK_RAW, 200), group(r, IP_MULTICAST_IF, "0.0.0.0", eth), opt(r, IP_MULTICAST_TTL, 0);
+    say(r, "224.0.0.97", "hello", 5), wire(), close(r);
     puts("answers");
+    // Too short for its header: an echo request by what is there.
+    struct sockaddr_ll sl = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_IP), .sll_ifindex = lo};
+    unsigned char tiny[24] = {[12] = 8, 0, 0x41, 0, 0, 0, 8, 0, 0, 0, 64, 1};
+    for (int n = 14; n <= 24; n += 5)
+        printf("  %d bytes on lo: %s\n", n, err(sendto(p, tiny, n, 0, (void *)&sl, sizeof sl)));
+    usleep(50000);
     // Who answers what is set.
     const char *keys[] = {"ipv4/icmp_echo_ignore_broadcasts", "ipv4/icmp_echo_ignore_all", "ipv6/icmp/echo_ignore_multicast", "ipv6/icmp/echo_ignore_all"};
     const char *who[] = {"10.0.2.255", "224.0.0.99", "10.0.2.15", "ff02::1", "::1"};

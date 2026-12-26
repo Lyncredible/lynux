@@ -144,6 +144,8 @@ pub struct InterfaceInner {
     /// Lynux: whether the packet being processed came by the loopback
     /// interface, if to a group.
     group_by_lo: bool,
+    /// Lynux: see `Interface::set_no_echo`.
+    no_echo: [bool; 4],
     /// Lynux: see `Interface::set_noarp`.
     noarp: Option<HardwareAddress>,
 
@@ -274,6 +276,12 @@ impl Interface {
         core::mem::take(&mut self.inner.icmp_errors)
     }
 
+    /// Lynux: which echo requests aren't answered: any IPv4 one, those to a
+    /// group or broadcast address, any IPv6 one, those to a group.
+    pub fn set_no_echo(&mut self, which: usize, on: bool) {
+        self.inner.no_echo[which] = on;
+    }
+
     /// Lynux: this host's addresses on other interfaces than the loopback one.
     pub fn set_off_lo(&mut self, addrs: alloc::vec::Vec<IpAddress>) {
         self.inner.off_lo = addrs;
@@ -377,6 +385,7 @@ impl Interface {
                 listeners: alloc::vec::Vec::new(),
                 off_lo: alloc::vec::Vec::new(),
                 group_by_lo: false,
+                no_echo: [false, true, false, false],
                 noarp: None,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),

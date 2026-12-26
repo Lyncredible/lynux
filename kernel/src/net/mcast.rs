@@ -839,7 +839,8 @@ pub fn ways(s: &super::Stack, to: IpAddress, by: (u32, bool), hops: u8) -> (bool
             (here, g.octets()[1] & 15 > 1 && !(here && hops == 0))
         }
         IpAddress::Ipv4(g) if g.is_multicast() => {
-            ((by.1 || lo) && joined(&socks(), g, by.0, None), hops > 0)
+            let member = joined(&socks(), g, by.0, None);
+            ((by.1 || lo) && member, !(member && hops == 0))
         }
         IpAddress::Ipv4(_) => (true, hops > 0),
     };

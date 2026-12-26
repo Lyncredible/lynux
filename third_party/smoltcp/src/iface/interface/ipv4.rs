@@ -420,6 +420,10 @@ impl InterfaceInner {
                 seq_no,
                 data,
             } => {
+                // Lynux
+                if self.no_echo[0] || self.no_echo[1] && !self.is_unicast_v4(ip_repr.dst_addr) {
+                    return None;
+                }
                 let icmp_reply_repr = Icmpv4Repr::EchoReply {
                     ident,
                     seq_no,
