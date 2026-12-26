@@ -251,6 +251,8 @@ fn send_iov(
             true => flags & !MSG_OOB,
             false => flags,
         };
+        // SIGPIPE only if nothing was sent.
+        let fl = fl | if done > 0 { MSG_NOSIGNAL } else { 0 };
         let r = gather(f, &part)
             .and_then(|d| send_anc(f, &d, fl, to.clone(), core::mem::take(&mut anc)));
         match r {
@@ -267,34 +269,58 @@ fn send_iov(
     Ok(done)
 }
 
-/// How large a buffer a receive of `len` bytes needs. For a large one the
-/// message is waited for first, so that none is held meanwhile.
-pub fn receive_len(f: &File, len: usize, flags: u32) -> KResult<usize> {
+/// Receive up to `len` bytes by `get`, given the buffer and whether not to
+/// wait. For a large one the message is waited for first, so that no large
+/// buffer is held meanwhile and it is as large as the message.
+pub fn receive_by<T>(
+    f: &File,
+    len: usize,
+    flags: u32,
+    mut get: impl FnMut(&mut [u8], bool) -> KResult<T>,
+) -> KResult<(Vec<u8>, T)> {
+    use crate::fs::{POLL_SEND, POLLERR, POLLHUP, POLLRDHUP};
     use crate::net::socket::{MSG_DONTWAIT, MSG_PEEK, SIOCINQ};
+    use crate::task::wait::{POLL_WAIT, WaitError, wait_event};
     const MSG_ERRQUEUE: u32 = 0x2000;
     const LARGE: usize = 1 << 20;
-    if len <= 64 << 10 || !super::fs::by_message(f) || flags & MSG_ERRQUEUE != 0 {
-        return Ok(len.min(LARGE));
-    }
+    let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
     let next = || ops(f).queue_ioctl(SIOCINQ);
-    if next().is_ok() && !f.nonblock() && flags & MSG_DONTWAIT == 0 {
-        use crate::task::wait::{POLL_WAIT, WaitError, wait_event};
-        let dl = ops(f).timeouts().recv.deadline();
-        match wait_event(&[&POLL_WAIT], dl, true, || {
-            (f.poll() & !(crate::fs::POLL_WRITE) != 0 || next().is_err()).then_some(())
-        }) {
-            Ok(()) => {}
-            Err(WaitError::TimedOut) => return Err(EAGAIN),
-            Err(_) if dl.is_some() => return Err(EINTR),
-            Err(_) => return Err(ERESTARTSYS),
+    if len <= 64 << 10 || flags & MSG_ERRQUEUE != 0 || !super::fs::by_message(f) || next().is_err()
+    {
+        let mut data = uaccess::zeroed(len.min(LARGE))?;
+        let r = get(&mut data, nb)?;
+        return Ok((data, r));
+    }
+    let opts = ops(f).timeouts();
+    let dl = opts.recv.deadline();
+    // SO_PEEK_OFF may be about a later message.
+    let any = flags & MSG_PEEK != 0 && opts.opts.peek_off().is_some();
+    loop {
+        if !nb {
+            let ready = || (f.poll() & !POLL_SEND != 0).then_some(());
+            match wait_event(&[&POLL_WAIT], dl, true, ready) {
+                Ok(()) => {}
+                Err(WaitError::TimedOut) => return Err(EAGAIN),
+                Err(_) if dl.is_some() => return Err(EINTR),
+                Err(_) => return Err(ERESTARTSYS),
+            }
+        }
+        let n = match any {
+            true => super::fs::MESSAGE,
+            false => next().unwrap_or(0).max(LARGE),
+        };
+        let mut data = uaccess::zeroed(len.min(n))?;
+        match get(&mut data, true) {
+            // Another reader had it.
+            Err(EAGAIN) if !nb => {}
+            r => return r.map(|r| (data, r)),
+        }
+        // Shut down, or an error: a receive that may wait tells of it.
+        if f.poll() & (POLLHUP | POLLERR | POLLRDHUP) != 0 {
+            let r = get(&mut data, false)?;
+            return Ok((data, r));
         }
     }
-    // SO_PEEK_OFF may be about a later one.
-    let n = match flags & MSG_PEEK {
-        0 => next().unwrap_or(0).max(LARGE),
-        _ => super::fs::MESSAGE,
-    };
-    Ok(len.min(n))
 }
 
 /// SIGPIPE for a write to `f` that gave EPIPE: from pipes and stream
@@ -337,8 +363,9 @@ pub fn recvfrom_file(
 ) -> KResult<u64> {
     let len = ubuf(buf, len)?;
     is_sock(f)?;
-    let mut data = uaccess::zeroed(receive_len(f, len as usize, flags)?)?;
-    let (n, from, _) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
+    let (data, (n, from, _)) = receive_by(f, len as usize, flags, |b, nb| {
+        ops(f).recvfrom(b, flags, nb)
+    })?;
     if !discards(f, flags) {
         uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
     }
@@ -616,8 +643,9 @@ struct Received {
 
 fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
-    let mut data = uaccess::zeroed(receive_len(f, total as usize, flags)?)?;
-    let (n, from, mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
+    let (data, (n, from, mflags, mut anc)) = receive_by(f, total as usize, flags, |b, nb| {
+        ops(f).recvmsg(b, flags, nb)
+    })?;
     // A receive timestamp comes first, as Linux's sock_recv_timestamp.
     let at = || {
         anc.stamp

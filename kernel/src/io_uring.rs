@@ -844,6 +844,7 @@ impl Ring {
         // TODO: a vector's rest; it waits in the call.
         let waits = all && msg;
         let mut again = false;
+        let mut passes = 0;
         let me = crate::task::current();
         loop {
             // First: a wakeup meanwhile counts.
@@ -879,9 +880,11 @@ impl Ring {
                     sqe.addr += n as u64;
                     sqe.len -= n as u32;
                     sqe.done += n as u32;
-                    // MSG_PEEK gets the same bytes again, as on Linux.
-                    if crate::task::signal::fatal_pending(me) {
-                        return Outcome::Done(sqe.done as i32, 0);
+                    // MSG_PEEK gets the same bytes again, as on Linux, but
+                    // not forever (APOLL_MAX_RETRY).
+                    passes += 1;
+                    if passes >= 128 && sqe.op_flags & crate::net::socket::MSG_PEEK != 0 {
+                        return Outcome::Later(Wait::Ready(f, ev, generation));
                     }
                 }
                 Ok(Outcome::Done(n, fl)) => {

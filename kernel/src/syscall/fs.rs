@@ -39,14 +39,6 @@ fn chunk(f: &File, len: usize) -> KResult<usize> {
     }
 }
 
-/// How much of `len` bytes to read at once.
-fn read_chunk(f: &File, len: usize) -> KResult<usize> {
-    match len > CHUNK && f.readable() && by_message(f) {
-        true => super::net::receive_len(f, len, 0),
-        false => Ok(len.min(CHUNK)),
-    }
-}
-
 pub fn file(fd: i32) -> KResult<Arc<File>> {
     current().files().lock().get(fd)
 }
@@ -603,9 +595,16 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if f.readable() && keeps(f) && would_fault(f, &[(buf, len as u64)]) {
         return Err(EFAULT);
     }
-    let mut kbuf = uaccess::zeroed(read_chunk(f, len)?)?;
+    if len > CHUNK && f.readable() && by_message(f) {
+        let get = |b: &mut [u8], nb| f.read_at(0, b, nb);
+        let (data, n) = super::net::receive_by(f, len, 0, get)?;
+        uaccess::write_bytes(buf, &data[..n])?;
+        return Ok(n as u64);
+    }
+    let mut kbuf = uaccess::zeroed(len.min(CHUNK))?;
     while total < len {
         let want = (len - total).min(kbuf.len());
+        let mut end = 0;
         let n = match off {
             Some(o) => {
                 if !f.readable() {
@@ -613,7 +612,10 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
                 }
                 f.read_at(o as u64 + total as u64, &mut kbuf[..want], f.nonblock())
             }
-            None => f.read(&mut kbuf[..want]),
+            None => f.read_end(&mut kbuf[..want]).map(|(n, e)| {
+                end = e;
+                n
+            }),
         };
         let n = match n {
             Ok(n) => n,
@@ -626,7 +628,10 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
             let ok = uaccess::accessible(to, n, true);
             if off.is_none() && !f.node.is_stream() {
                 let mut pos = f.pos.lock();
-                *pos = pos.saturating_sub((n - ok) as u64);
+                // Unless another reader moved on from there.
+                if *pos == end {
+                    *pos -= (n - ok) as u64;
+                }
             }
             if matches!(f.node.kind(), Kind::Fifo | Kind::Socket) || total + ok == 0 {
                 return Err(EFAULT);
@@ -928,8 +933,14 @@ fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     if iov.len() > 1 && by_message(f) {
         // One message, over all of them.
         let len: u64 = iov.iter().map(|x| x.1).sum();
-        let mut data = uaccess::zeroed(read_chunk(f, len as usize)?)?;
-        let n = if len > 0 { f.read(&mut data)? } else { 0 };
+        if len == 0 {
+            return Ok(0);
+        }
+        if !f.readable() {
+            return Err(EBADF);
+        }
+        let get = |b: &mut [u8], nb| f.read_at(0, b, nb);
+        let (data, n) = super::net::receive_by(f, len as usize, 0, get)?;
         let mut rest = &data[..n];
         for (b, l) in iov {
             let (now, then) = rest.split_at(rest.len().min(l as usize));

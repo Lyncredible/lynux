@@ -15,6 +15,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <linux/sockios.h>
+#include <time.h>
 #include <unistd.h>
 
 static char big[1 << 20], in[1 << 20];
@@ -137,6 +138,35 @@ int main(void) {
     recv(s[1], hin, 10, 0), printf("  send of 20 MB %ld", res(send(s[0], huge, 20 * MB, 0))), printf(", write %ld\n", res(write(s[0], huge, 20 * MB)));
     printf("  none there: recv %ld", res(recv(s[1], hin, 20 * MB, MSG_DONTWAIT)));
     setsockopt(s[1], SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 50000}, sizeof(struct timeval)), printf(", with a timeout %ld\n", res(read(s[1], hin, 20 * MB)));
+    // A receive that waits for it, without using the CPU.
+    for (int k = 0; k < 8; k++) {
+        const char *w[] = {"recv", "recvmsg", "read", "readv", "recv, shut down", "UDP recv", "UDP recv, shut down", "UDP, two readers"};
+        int udp = k > 4, from, to, st;
+        struct timespec t0, t1;
+        if (udp) {
+            struct sockaddr_in i = {AF_INET, htons(7020 + k), {htonl(INADDR_LOOPBACK)}};
+            from = to = socket(AF_INET, SOCK_DGRAM, 0), bind(to, (void *)&i, sizeof i), connect(to, (void *)&i, sizeof i);
+        } else
+            socketpair(AF_UNIX, k & 1 ? SOCK_SEQPACKET : SOCK_DGRAM, 0, s), from = s[0], to = s[1], v = 8 * MB, setsockopt(from, SOL_SOCKET, SO_SNDBUFFORCE, &v, 4);
+        fflush(stdout);
+        pid_t c = fork();
+        if (!c) {
+            for (int j = 0; j < (k == 7 ? 2 : 1); j++)
+                usleep(150000), k == 4 || k == 6 ? shutdown(to, SHUT_RD) : send(from, huge, udp ? 60000 : 3 * MB, 0);
+            _exit(0);
+        }
+        if (k == 7 && !fork())
+            alarm(3), recv(to, hin, 20 * MB, 0), _exit(0);
+        struct iovec two[2] = {{hin, 5}, {hin + 5, 20 * MB - 5}};
+        hm.msg_iov = two, hm.msg_iovlen = 2, memset(hin, 0, 3 * MB), alarm(5);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        long g = k == 1 ? recvmsg(to, &hm, 0) : k == 2 ? read(to, hin, 20 * MB) : k == 3 ? readv(to, two, 2) : recv(to, hin, 20 * MB, 0);
+        g = res(g), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0);
+        printf("  waiting %s: %ld %s, CPU %d\n", w[k], g, udp || k == 4 || hin[3 * MB - 1] == 'e' ? "right" : "wrong", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        while (wait(&st) > 0)
+            ;
+        close(from), udp ? 0 : close(to);
+    }
     socketpair(AF_UNIX, SOCK_STREAM, 0, s), fflush(stdout);
     if (!fork()) {
         long t = 0, g;

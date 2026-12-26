@@ -243,6 +243,8 @@ static void peeked(void) {
     for (int j = 0; j < 2; j++) {
         pairof(&c, &k, 7030 + j), send(c, big, j ? 100 : 40, 0), usleep(50000), memset(in, 0, 100);
         put(IORING_OP_RECV, k, in, 100, MSG_PEEK | MSG_WAITALL), done(j ? "all there" : "40 of 100");
+        if (!j)
+            put(IORING_OP_RECV, k, big + 100000, 20000, MSG_PEEK | MSG_WAITALL), done("40 of 20000"), send(c, big, 20000, 0), done("then");
         printf("  bytes 39, 40: %d %d\n", (unsigned char)in[39], (unsigned char)in[40]), close(c), close(k), result();
     }
 }
