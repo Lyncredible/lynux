@@ -144,9 +144,11 @@ impl RawSocket {
             return Err(EPROTONOSUPPORT);
         }
         let proto = proto as u8;
+        let timeouts = super::timeout::Timeouts::default();
+        let errors = Arc::new(Errors::new(v6, &timeouts.opts));
         let s = Arc::new(RawSocket {
             _live: super::SockLive::new(),
-            timeouts: Default::default(),
+            timeouts,
             v6,
             proto,
             ns,
@@ -160,7 +162,7 @@ impl RawSocket {
             filter: SockFilter::default(),
             drops: AtomicU32::new(0),
             lo: Default::default(),
-            errors: Arc::new(Errors::new(v6)),
+            errors,
         });
         s.errors.set_header(proto == IPPROTO_RAW);
         let w = Arc::downgrade(&s.errors);

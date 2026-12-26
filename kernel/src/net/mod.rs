@@ -100,6 +100,8 @@ pub struct Stack {
     /// a socket is added or retuned (see tcp_timeouts).
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
     others: neigh::Others,
+    /// This host's addresses on interfaces other than lo.
+    off_lo: Vec<IpAddress>,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state plus connections
@@ -311,6 +313,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
         others: neigh::Others::new(),
+        off_lo: Vec::new(),
         routes_made: 0,
         addrs_made: 0,
         ends: alloc::collections::VecDeque::new(),
@@ -493,6 +496,9 @@ impl NetNs {
                 _ => None,
             })
             .collect();
+        let off_lo = (links.iter().filter(|l| l.flags & IFF_LOOPBACK == 0))
+            .flat_map(|l| l.addrs.iter().map(|a| a.address()))
+            .collect();
         let noarp = (links.iter()).any(|l| l.flags & (IFF_NOARP | IFF_LOOPBACK) == IFF_NOARP);
         let up = links.iter().filter(|l| l.up);
         let broadcast = up.flat_map(|l| l.addrs.iter().flat_map(|a| a.broadcasts()));
@@ -536,6 +542,7 @@ impl NetNs {
                     }
                 }
             });
+            s.off_lo = off_lo;
             s.dev.set_local(v4, v6, broadcast);
             let to = HardwareAddress::Ethernet(EthernetAddress(virtio::OWN));
             s.iface.set_noarp(noarp.then_some(to));
@@ -1178,7 +1185,13 @@ impl Stack {
         self.errors.retain(|_, w| w.strong_count() > 0);
         let mut any = false;
         self.tcp_errors.retain(|_, w| w.strong_count() > 0);
-        for e in got.iter().filter_map(icmperr::parse) {
+        for m in &got {
+            let Some(mut e) = icmperr::parse(m) else {
+                continue;
+            };
+            e.came_by_lo = matches!(m.src, IpAddress::Ipv4(a) if a.is_loopback())
+                || self.iface.ip_addrs().iter().any(|c| c.address() == m.src);
+            e.own_on_lo = e.came_by_lo && !self.off_lo.contains(&e.from.addr);
             any |= self.raw_error(&e);
             if e.for_ping() {
                 continue;
@@ -1202,7 +1215,7 @@ impl Stack {
                     continue;
                 }
                 if let Some(s) = w.upgrade()
-                    && let Some(n) = s.score(e.to, at.addr.is_some())
+                    && let Some(n) = s.score(&e, at.addr.is_some())
                     && to.as_ref().is_none_or(|t| n > t.0)
                 {
                     to = Some((n, s));
@@ -1221,13 +1234,16 @@ impl Stack {
         use icmperr::Sends;
         let echo = if e.is_v6() { 58 } else { 1 };
         let (mut any, mut found) = (false, false);
-        for (sends, v6, w) in self.raw_errors.values() {
+        // Of ping sockets with one identifier the newest hears it (Linux:
+        // the last bound).
+        for (sends, v6, w) in self.raw_errors.values().rev() {
             let Some(s) = w.upgrade().filter(|_| *v6 == e.is_v6()) else {
                 continue;
             };
             match *sends {
-                // Nothing is for IPPROTO_RAW (icmp_socket_deliver).
-                Sends::Raw(255) if !v6 => {}
+                // Nothing is for IPPROTO_RAW (icmp_socket_deliver,
+                // icmpv6_notify).
+                Sends::Raw(255) => {}
                 Sends::Raw(p) if p == e.proto && !e.for_ping() => any |= s.raw(e),
                 Sends::Pings if e.proto == echo && !found => found = s.ping(e),
                 _ => {}
@@ -1252,8 +1268,11 @@ impl Stack {
         let Some((h, t)) = of else {
             return false;
         };
+        let errors = self.tcp_errors.get(&h).and_then(|w| w.upgrade());
+        if errors.as_ref().is_some_and(|s| !s.hears_tcp(e)) {
+            return false;
+        }
         if t.hears_error(seq) {
-            let errors = self.tcp_errors.get(&h).and_then(|w| w.upgrade());
             let told = errors.is_some_and(|s| s.connected(e));
             if !told {
                 t.set_soft_error(e.errno.0);
@@ -1263,7 +1282,7 @@ impl Stack {
         if !t.give_up(seq) {
             return false;
         }
-        if let Some(s) = self.tcp_errors.get(&h).and_then(|w| w.upgrade()) {
+        if let Some(s) = errors {
             s.connect_failed(e);
         }
         let k = (e.to.addr, e.to.port, e.from.port);

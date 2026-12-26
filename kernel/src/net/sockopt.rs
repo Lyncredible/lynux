@@ -8,6 +8,7 @@ use crate::errno::*;
 use crate::sync::SpinLock;
 use crate::task::cred::{capable, ns_capable};
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -156,6 +157,8 @@ pub struct Opts {
     bufs: (i64, i64),
     /// The user and group (kernel ids): who made it, or was given it.
     owner: [AtomicU32; 2],
+    /// BINDTOIFINDEX's value, for the socket's `Errors`.
+    pub bound: Arc<AtomicU32>,
 }
 
 impl Default for Opts {
@@ -174,6 +177,7 @@ impl Default for Opts {
                 }
                 false => Default::default(),
             },
+            bound: Default::default(),
         }
     }
 }
@@ -268,7 +272,18 @@ impl Opts {
         self.vals.lock().0.get(&name).copied()
     }
     pub fn put(&self, name: i32, v: i64) {
-        self.vals.lock().0.insert(name, v);
+        let mut vals = self.vals.lock();
+        vals.0.insert(name, v);
+        if name == BINDTOIFINDEX {
+            self.bound.store(v as u32, Ordering::Relaxed);
+        }
+    }
+    /// Take over all of `new`.
+    pub(super) fn set_all(&self, new: Vals) {
+        let mut vals = self.vals.lock();
+        let dev = new.0.get(&BINDTOIFINDEX).map_or(0, |v| *v as u32);
+        self.bound.store(dev, Ordering::Relaxed);
+        *vals = new;
     }
     /// SO_COOKIE: unique, given on first use.
     fn cookie(&self) -> u64 {

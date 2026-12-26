@@ -157,7 +157,7 @@ static void devices(void) {
             printf("  %s, %s, discover %d:", to[i], by[i], d);
             for (int k = 0; k < 5; k++) {
                 printf(" %s", err(sendto(s, big, sizes[k], 0, (void *)&a, sizeof a)));
-                usleep(5000);
+                usleep(50000); // an answer may come from the network
             }
             puts("");
             queue(s);

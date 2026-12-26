@@ -158,5 +158,7 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
 - [x] Datagrams longer than the device takes: IP_MTU_DISCOVER, IPV6_DONTFRAG
   and IP_MTU on UDP, raw and ping sockets. Test `udpmtu` matches Linux. No
   path MTU is learnt from ICMP errors or taken from a route's metrics.
-- [ ] IPv6 extension headers in the packet an ICMP error quotes aren't
-  skipped. SO_BINDTODEVICE isn't looked at when an error finds its socket.
+- [x] An ICMP error finds its socket past the IPv6 extension headers of the
+  packet it quotes, and by SO_BINDTODEVICE. Test `icmpdev` matches Linux.
+- [ ] An echo reply goes to every ping socket with its identifier, on Linux
+  to the newest alone.
