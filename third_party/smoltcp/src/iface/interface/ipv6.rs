@@ -228,7 +228,8 @@ impl InterfaceInner {
         };
 
         if !self.has_ip_addr(ipv6_repr.dst_addr)
-            && !self.has_multicast_group(ipv6_repr.dst_addr)
+            // Lynux: the driver leaves out groups this host isn't in.
+            && !ipv6_repr.dst_addr.is_multicast()
             && !ipv6_repr.dst_addr.is_loopback()
         {
             if !ipv6_repr.dst_addr.x_is_unicast() {
@@ -355,6 +356,10 @@ impl InterfaceInner {
                 ipv6_repr.into(),
                 ip_payload,
             ),
+
+            // Lynux: TCP has no groups.
+            #[cfg(feature = "socket-tcp")]
+            IpProtocol::Tcp if ipv6_repr.dst_addr.is_multicast() => None,
 
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => {
@@ -617,6 +622,18 @@ impl InterfaceInner {
     ) -> Option<Packet<'frame>> {
         let src_addr = ipv6_repr.dst_addr;
         let dst_addr = ipv6_repr.src_addr;
+
+        // Lynux: no errors about packets to groups, but for unknown options.
+        let error = match icmp_repr {
+            Icmpv6Repr::DstUnreachable { .. } => true,
+            Icmpv6Repr::ParamProblem { reason, .. } => {
+                reason != Icmpv6ParamProblem::UnrecognizedOption
+            }
+            _ => false,
+        };
+        if error && src_addr.is_multicast() {
+            return None;
+        }
 
         let src_addr = if src_addr.x_is_unicast() {
             src_addr

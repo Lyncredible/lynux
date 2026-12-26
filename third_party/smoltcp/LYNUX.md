@@ -74,6 +74,9 @@ Changes, so the driver can set each packet's TOS / traffic class:
   `src/socket/{raw,tcp,udp}.rs`: `set_device` (SO_BINDTODEVICE) limits what a
   socket receives to what `came_by_lo`, or didn't; `find` walks the sockets on
   a port in Linux's order.
+- `src/iface/interface/ipv6.rs`, `src/socket/raw.rs`: packets to any IPv6
+  group are taken (the driver leaves out those this host isn't in), by raw
+  sockets bound to other addresses too; TCP ones and errors about them aren't.
 
 Check against the release:
 

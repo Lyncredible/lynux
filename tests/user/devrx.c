@@ -245,7 +245,7 @@ static void several(const char *lo, const char *eth) {
 static void all(void) {
     const char *to[] = {"127.255.255.255", "10.0.2.255", "255.255.255.255", "224.0.0.99", "224.0.0.99", "224.0.0.99"};
     const char *to6[] = {"ff02::99", "ff02::99"};
-    for (int i = 0; i < (v6 ? 1 : 6); i++) { // no IPv6 loop on eth0 yet
+    for (int i = 0; i < (v6 ? 2 : 6); i++) {
         int s[3], c = make(v6, UDP);
         const char *out = v6 ? devs[i + 1] : i > 2 ? devs[i - 3] : "";
         for (int d = 0; d < 3; d++) {

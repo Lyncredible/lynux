@@ -84,13 +84,13 @@ echo "attach ok"
 cat > crash.c <<'EOF'
 #include <pthread.h>
 #include <unistd.h>
-long total = 1234;
-void *idle(void *a) { for (;;) pause(); }
+long total = 1234; volatile int in;
+void *idle(void *a) { for (in = 1;;) pause(); }
 int deep(int *p, int v) { return *p + v; }
 int main(void) {
     pthread_t t;
     pthread_create(&t, 0, idle, 0);
-    usleep(10000);
+    while (!in || usleep(10000)) usleep(1000);
     return deep(0, 42);
 }
 EOF

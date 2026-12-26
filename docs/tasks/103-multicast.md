@@ -49,8 +49,14 @@ memberships and a queue of received multicast datagrams.
   /proc/net/igmp6 (newest group first, with users) and dev_mcast. IPv6-
   level options on an AF_INET socket give ENOPROTOOPT (get: EOPNOTSUPP).
   Test `mcast6`, output as Linux 7.0's.
-- [ ] IPv6 multicast is not sent or delivered (on eth0; a namespace's lo
-  has no IPv6 multicast route on Linux either), and no MLD.
-- [ ] Received multicast is delivered to sockets only; raw and packet
-  sockets don't see it on eth0. Multicast to eth0 from outside the VM
-  has not been tested.
+- [x] IPv6 groups for UDP, raw and ping sockets: what is sent out of eth0
+  loops back to those that hear it, with their own copies, and this host
+  answers echo requests to its groups; dual-stack sockets hear IPv4 groups
+  and broadcasts, and send to them. Test `mcv6`, output as Linux 7.0's.
+  Received from outside the VM: compared by hand only (QEMU's `-netdev
+  dgram`).
+- [ ] No MLD.
+- [ ] Raw sockets don't hear UDP to a group, nor what this host sends to an
+  IPv4 one, and use IP_TTL for it. Raw and ping sockets tell no
+  IPV6_PKTINFO, raw ones no IPV6_HOPLIMIT.
+- [ ] UDP to an IPv6 group behind extension headers goes to one socket.
