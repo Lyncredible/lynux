@@ -257,6 +257,12 @@ fn store(path: &str, new: String) -> KResult<()> {
             s.iface.set_no_echo(i, on);
         });
     }
+    if path == "ipv4/tcp_timestamps" {
+        ns.with(|s| {
+            let on = ns.sysctl_ints(path, [1]) != [0];
+            s.set_stamps(on);
+        });
+    }
     Ok(())
 }
 

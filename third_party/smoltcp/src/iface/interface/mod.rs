@@ -887,6 +887,14 @@ impl Interface {
                 continue;
             }
 
+            // Lynux: a state may change without a packet (an attempt to
+            // connect given up, the end of TIME-WAIT).
+            #[cfg(feature = "socket-tcp")]
+            let was = match &item.socket {
+                Socket::Tcp(socket) => Some(socket.state()),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            };
             let mut neighbor_addr = None;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
                 neighbor_addr = Some(response.ip_repr().dst_addr());
@@ -904,7 +912,7 @@ impl Interface {
                 Ok(())
             };
 
-            let result = match &mut item.socket {
+            let sent = match &mut item.socket {
                 #[cfg(feature = "socket-raw")]
                 Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, meta, (ip, raw)| {
                     respond(inner, meta, Packet::new(ip, IpPayload::Raw(raw)))
@@ -960,7 +968,14 @@ impl Interface {
                 }),
             };
 
-            match result {
+            #[cfg(feature = "socket-tcp")]
+            if let Socket::Tcp(socket) = &item.socket
+                && was != Some(socket.state())
+            {
+                result = PollResult::SocketStateChanged;
+            }
+
+            match sent {
                 Err(EgressError::Exhausted) => break, // Device buffer full.
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery

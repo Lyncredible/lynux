@@ -874,6 +874,21 @@ pub(super) fn now() -> Instant {
     Instant::from_micros((crate::arch::time::monotonic_ns() / 1000) as i64)
 }
 
+/// TCP timestamps: milliseconds from a random start, so as not to tell how
+/// long the machine has been up.
+fn tcp_clock() -> u32 {
+    static START: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if START.load(Ordering::Relaxed) == 0 {
+        let mut b = [0u8; 4];
+        crate::dev::fill_random(&mut b);
+        let new = u32::from_le_bytes(b) | 1;
+        let _ = START.compare_exchange(0, new, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let start = START.load(Ordering::Relaxed);
+    // 0 stands for none.
+    (now().total_millis() as u32).wrapping_add(start).max(1)
+}
+
 pub fn ephemeral_port() -> u16 {
     if NEXT_PORT.load(Ordering::Relaxed) == 0 {
         let mut b = [0u8; 2];
@@ -968,6 +983,16 @@ impl Stack {
         }
     }
 
+    /// net.ipv4.tcp_timestamps, which counts as a SYN arrives.
+    pub fn set_stamps(&mut self, on: bool) {
+        for q in self.listen_q.values_mut() {
+            q.tune.stamps = on;
+            for &h in &q.handles {
+                q.tune.stamp(self.sockets.get_mut(h));
+            }
+        }
+    }
+
     /// Keep listeners' Listen-state sockets in line with their backlog:
     /// up to SPARE of them, but never more than the free accept-queue room,
     /// so a full queue admits no new connection (queued ones are kept).
@@ -1032,8 +1057,8 @@ impl Stack {
 
     /// Linux TCP timeouts, which smoltcp's single socket timeout (counted
     /// from the last segment received) can only express per state: a
-    /// connection attempt gives up after the SYN retries (tcp_syn_retries,
-    /// ~127 s) and unacknowledged data or FIN after the retransmissions
+    /// connection attempt gives up after the SYN retries (TCP_SYNCNT, or
+    /// tcp_syn_retries: 131 s) and unacknowledged data or FIN after the retransmissions
     /// (tcp_retries2, ~15 min); an idle connection never times out.
     ///
     /// TCP_USER_TIMEOUT replaces the retries' limits: while a connection
@@ -1065,7 +1090,15 @@ impl Stack {
             let user = self.user_to.get(&h).copied().filter(|_| waits);
             let want = match t.state() {
                 _ if user.is_some() => user.map(Duration::from_millis),
-                State::SynSent | State::SynReceived => Some(Duration::from_secs(127)),
+                // tcp_write_timeout: at the first timer after 2^(n+1) - 1
+                // seconds. They end each second until 5 s, then after twice
+                // as long each time, 120 s at most.
+                State::SynSent => Some(Duration::from_secs(match t.syn_retries as u64 {
+                    n @ 0..=2 => (2 << n) - 1,
+                    n @ 3..=6 => (2 << n) + 3,
+                    n => 131 + 120 * (n - 6),
+                })),
+                State::SynReceived => Some(Duration::from_secs(127)),
                 State::FinWait1 | State::Closing | State::LastAck => Some(Duration::from_secs(925)),
                 _ if t.send_queue() > 0 => Some(Duration::from_secs(925)),
                 _ => None,

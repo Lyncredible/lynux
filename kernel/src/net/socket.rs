@@ -539,6 +539,10 @@ pub struct Tune {
     tos6: u8,
     /// TCP_USER_TIMEOUT in ms (None: unset or 0).
     user_timeout: Option<u64>,
+    /// TCP_SYNCNT
+    syn_retries: u8,
+    /// net.ipv4.tcp_timestamps
+    pub stamps: bool,
     /// The mark, user and interface its routes depend on.
     flow: smoltcp::phy::FlowMeta,
 }
@@ -557,12 +561,17 @@ impl Tune {
     }
 
     // Mapped addresses have already been normalized to IPv4.
-    fn for_tcp(st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
+    fn for_tcp(ns: &super::NetNs, st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
         let v6 = addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_)));
-        let mut tune = Self::of(st, v6).with(opts);
+        let mut tune = Self::of(st, v6).with(opts).stamped(ns);
         tune.flow.no_source = st.picked;
         tune
+    }
+
+    fn stamped(mut self, ns: &super::NetNs) -> Tune {
+        self.stamps = ns.sysctl_ints("ipv4/tcp_timestamps", [1]) != [0];
+        self
     }
 
     fn with(mut self, opts: &super::sockopt::Opts) -> Tune {
@@ -582,7 +591,7 @@ impl Tune {
         let user_timeout = get(IPPROTO_TCP, TCP_USER_TIMEOUT)
             .filter(|&v| v > 0)
             .map(|v| v as u64);
-        let keep = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
+        let tcp = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
         use smoltcp::time::Duration;
         Tune {
             nodelay: st.nodelay,
@@ -596,16 +605,23 @@ impl Tune {
             tos4: get(0, IP_TOS).unwrap_or(0) as u8,
             tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
             user_timeout,
+            syn_retries: tcp(TCP_SYNCNT) as u8,
+            stamps: false,
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
                 .filter(|&v| v != 0)
                 .map(|_| tcp::Keep {
-                    idle: Duration::from_secs(keep(TCP_KEEPIDLE)),
-                    interval: Duration::from_secs(keep(TCP_KEEPINTVL)),
-                    count: keep(TCP_KEEPCNT) as u8,
+                    idle: Duration::from_secs(tcp(TCP_KEEPIDLE)),
+                    interval: Duration::from_secs(tcp(TCP_KEEPINTVL)),
+                    count: tcp(TCP_KEEPCNT) as u8,
                     user_timeout: user_timeout.map(Duration::from_millis),
                 }),
             flow: Default::default(),
         }
+    }
+
+    /// Whether the next connection may have timestamps.
+    pub fn stamp(&self, t: &mut tcp::Socket) {
+        t.set_tsval_generator(self.stamps.then_some(super::tcp_clock as fn() -> u32));
     }
 
     pub fn tcp(&self, t: &mut tcp::Socket) {
@@ -613,6 +629,8 @@ impl Tune {
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         t.set_flow(self.flow);
+        t.syn_retries = self.syn_retries;
+        self.stamp(t);
         t.set_keep(super::now(), self.keepalive);
     }
 
@@ -1271,7 +1289,7 @@ impl InetSocket {
     /// Apply the socket's options to its smoltcp socket(s): the
     /// connection, or a listener's spares.
     fn retune(&self, st: &St) {
-        let tune = Tune::for_tcp(st, self.v6, &self.timeouts.opts);
+        let tune = Tune::for_tcp(&self.ns, st, self.v6, &self.timeouts.opts);
         let ino = self.ino;
         let stream = self.stream;
         if !stream {
@@ -2807,7 +2825,9 @@ impl SocketOps for InetSocket {
             self.lo.take(&self.ns, remote.addr)?;
             self.take_port(&mut st)?;
             let (mut tune, local) = (
-                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_))).with(&self.timeouts.opts),
+                Tune::of(&st, matches!(remote.addr, IpAddress::Ipv6(_)))
+                    .with(&self.timeouts.opts)
+                    .stamped(&self.ns),
                 IpListenEndpoint {
                     // A group isn't a source.
                     addr: st.bound.filter(|b| !self.is_group(*b)),
@@ -2895,7 +2915,7 @@ impl SocketOps for InetSocket {
             port: st.port,
         };
         let only = self.only(&st);
-        let tune = Tune::for_tcp(&st, self.v6, &self.timeouts.opts);
+        let tune = Tune::for_tcp(&self.ns, &st, self.v6, &self.timeouts.opts);
         let ino = self.ino;
         let cur = self.snap_of(&st);
         let snap = st
@@ -3010,7 +3030,7 @@ impl SocketOps for InetSocket {
             st.opts = opts;
             st.linger = linger;
             // Its connection was tuned as a spare: match it to these.
-            let mut tune = Tune::for_tcp(&st, self.v6, &c.timeouts.opts);
+            let mut tune = Tune::for_tcp(&self.ns, &st, self.v6, &c.timeouts.opts);
             tune.flow.uid = Some(self.timeouts.opts.owner().0);
             // IP_RECVERR and IPV6_RECVERR
             for (l, n) in [(0, 11), (41, 25)] {
@@ -3551,6 +3571,13 @@ impl Node for InetSocket {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.state(), t.can_recv(), t.may_recv(), t.can_send())
         });
+        // It may have ended since: a hangup comes with its error.
+        if state == tcp::State::Closed && !st.over {
+            self.settle(&mut st);
+            if st.err != 0 {
+                err |= POLLERR;
+            }
+        }
         if st.connecting {
             return err;
         }
