@@ -256,7 +256,8 @@ pub fn start(cmdline: &str) {
         ss: crate::arch::gdt::USER_DS as u64,
         ..Default::default()
     };
-    let t = new_task(tid, p.clone(), inner, &tf, FpuState::new());
+    let stack = crate::mm::kstack::Stack::new().expect("no memory for init");
+    let t = new_task(stack, tid, p.clone(), inner, &tf, FpuState::new());
     // Loaded as if exec'ed: not PF_FORKNOEXEC.
     t.forked.store(false, core::sync::atomic::Ordering::Relaxed);
     p.threads.lock().push(t.clone());

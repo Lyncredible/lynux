@@ -43,8 +43,27 @@ pub fn init() {
     paging::walk(paging::kernel_root(), BASE, true).expect("no memory for kernel stacks");
 }
 
+/// A stack no task runs on yet.
+pub struct Stack(usize);
+
+impl Stack {
+    pub fn new() -> Option<Stack> {
+        alloc().map(Stack)
+    }
+    /// Its lowest address, to be given to `free`.
+    pub fn take(self) -> usize {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        free(self.0);
+    }
+}
+
 /// The lowest address of a new stack; its contents are any.
-pub fn alloc() -> Option<usize> {
+fn alloc() -> Option<usize> {
     trim(KEEP);
     let mut guard = STACKS.lock();
     let s = &mut *guard;

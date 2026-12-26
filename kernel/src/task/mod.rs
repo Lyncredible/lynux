@@ -677,13 +677,13 @@ pub fn unregister_process(pid: u32) {
 
 /// Allocate a task whose kernel stack holds `tf`; it starts in `task_start`.
 pub fn new_task(
+    stack: crate::mm::kstack::Stack,
     tid: u32,
     process: Arc<Process>,
     inner: TaskInner,
     tf: &TrapFrame,
     fpu: FpuState,
 ) -> Arc<Task> {
-    let kstack = crate::mm::kstack::alloc().expect("out of memory for kernel stack");
     let t = Arc::new(Task {
         tid,
         process,
@@ -691,7 +691,7 @@ pub fn new_task(
         on_cpu: AtomicBool::new(false),
         affinity: AtomicU64::new(u64::MAX),
         cpu: AtomicU32::new(0),
-        kstack,
+        kstack: stack.take(),
         ctx_rsp: UnsafeCell::new(0),
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
@@ -783,7 +783,8 @@ fn make_idle() {
         thread_keyring: None,
         arch: Default::default(),
     };
-    let t = new_task(0, p, inner, &TrapFrame::default(), FpuState::new());
+    let stack = crate::mm::kstack::Stack::new().expect("no memory for an idle task");
+    let t = new_task(stack, 0, p, inner, &TrapFrame::default(), FpuState::new());
     t.set_state(State::Running);
     t.on_cpu.store(true, Ordering::Relaxed);
     let c = crate::smp::this_cpu();

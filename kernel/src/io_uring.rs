@@ -1268,8 +1268,7 @@ impl Ring {
             && self.r32(R_CQ_FLAGS) & CQ_EVENTFD_DISABLED == 0
             && let Some(e) = efd.node.as_any().downcast_ref::<crate::eventfd::EventFd>()
         {
-            e.by_ring.store(true, Ordering::Relaxed);
-            e.signal(1);
+            e.signal_by_ring();
         }
     }
 
@@ -2640,17 +2639,12 @@ impl Ring {
                     self.run_chain(chain, &mut deferred, true, Some(f));
                 }
                 Wait::Poll(ref f, ev, ref shots) => {
-                    // Told by a ring's completion, it could go on for ever.
-                    let e = f.node.as_any().downcast_ref::<crate::eventfd::EventFd>();
-                    let last = e.is_some_and(|e| e.by_ring.load(Ordering::Relaxed));
-                    let (mut multi, mut none) = (!last, false);
+                    let (mut multi, mut none) = (true, false);
                     match shots {
                         Shots::One => multi = false,
                         Shots::Any(_) => {}
-                        Shots::Told(w) => {
-                            w.take(None);
-                            none = true;
-                        }
+                        // Told by a completion, it could go on for ever.
+                        Shots::Told(w) => (multi, none) = (!w.take(None), true),
                     }
                     let m = next.poll(f, ev);
                     none &= m == 0;
