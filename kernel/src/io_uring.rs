@@ -839,11 +839,8 @@ impl Ring {
             .and_then(|s| s.getsockopt(1, 3).ok())
             .and_then(|t| t.first().copied());
         // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
-        let all = net
-            && !sqe.select()
-            && sqe.op_flags & MSG_WAITALL != 0
-            && sqe.op_flags & crate::net::socket::MSG_PEEK == 0
-            && matches!(ty, Some(1 | 5));
+        let all =
+            net && !sqe.select() && sqe.op_flags & MSG_WAITALL != 0 && matches!(ty, Some(1 | 5));
         // TODO: a vector's rest; it waits in the call.
         let waits = all && msg;
         let mut again = false;
@@ -882,6 +879,10 @@ impl Ring {
                     sqe.addr += n as u64;
                     sqe.len -= n as u32;
                     sqe.done += n as u32;
+                    // MSG_PEEK gets the same bytes again, as on Linux.
+                    if crate::task::signal::fatal_pending(me) {
+                        return Outcome::Done(sqe.done as i32, 0);
+                    }
                 }
                 Ok(Outcome::Done(n, fl)) => {
                     let n = if n > 0 || sqe.done == 0 { n } else { 0 };

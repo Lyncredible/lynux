@@ -237,6 +237,15 @@ static void partly(void) {
         close(k);
     }
 }
+static void peeked(void) {
+    int c, k;
+    puts("case: MSG_PEEK and MSG_WAITALL");
+    for (int j = 0; j < 2; j++) {
+        pairof(&c, &k, 7030 + j), send(c, big, j ? 100 : 40, 0), usleep(50000), memset(in, 0, 100);
+        put(IORING_OP_RECV, k, in, 100, MSG_PEEK | MSG_WAITALL), done(j ? "all there" : "40 of 100");
+        printf("  bytes 39, 40: %d %d\n", (unsigned char)in[39], (unsigned char)in[40]), close(c), close(k), result();
+    }
+}
 int main(void) {
     int s[2], ty[] = {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM};
     const char *nm[] = {"stream", "seqpacket", "datagram"};
@@ -265,6 +274,6 @@ int main(void) {
     put(IORING_OP_RECV, k, in, 100, MSG_WAITALL), done("recv, MSG_WAITALL"), send(c, big, 40, 0), done("some of it"), send(c, big, 60, 0), done("the rest");
     put(IORING_OP_RECV, k, in, 100, 0), done("recv"), shutdown(c, SHUT_WR), done("the end"), end(c, k), close(l);
     more();
-    partly();
+    partly(), peeked();
     puts("TEST PASS uringfirst");
 }

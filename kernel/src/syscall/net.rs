@@ -209,17 +209,92 @@ pub fn sys_sendto(fd: i32, buf: u64, len: u64, flags: u32, addr: u64, alen: u32)
 pub fn sendto_file(f: &File, buf: u64, len: u64, flags: u32, addr: u64, alen: u32) -> KResult<u64> {
     let len = ubuf(buf, len)?;
     is_sock(f)?;
-    let data = uaccess::read_vec(buf, len as usize)?;
     let to = if addr != 0 {
         Some(SockAddr::from_user(addr, alen)?)
     } else {
         None
     };
-    send(f, &data, flags, to)
+    send_iov(f, &[(buf, len)], flags, to, Ancillary::default())
 }
 
-fn send(f: &File, data: &[u8], flags: u32, to: Option<SockAddr>) -> KResult<u64> {
-    send_anc(f, data, flags, to, Ancillary::default())
+/// Send what `iov` names: one message, or a stream's bytes in large pieces.
+fn send_iov(
+    f: &File,
+    iov: &[(u64, u64)],
+    flags: u32,
+    to: Option<SockAddr>,
+    mut anc: Ancillary,
+) -> KResult<u64> {
+    use super::fs::{MESSAGE, by_message, gather};
+    let total: u64 = iov.iter().map(|x| x.1).sum();
+    if total <= MESSAGE as u64 {
+        return send_anc(f, &gather(f, iov)?, flags, to, anc);
+    }
+    if by_message(f) {
+        return Err(EMSGSIZE);
+    }
+    let mut done = 0;
+    while done < total {
+        // The next piece of `iov`.
+        let (mut skip, mut room) = (done, MESSAGE as u64);
+        let mut part = Vec::new();
+        for &(b, l) in iov {
+            let off = skip.min(l);
+            let n = (l - off).min(room);
+            skip -= off;
+            room -= n;
+            part.push((b + off, n));
+        }
+        let want = MESSAGE as u64 - room;
+        // Only the last byte of all is urgent.
+        let fl = match done + want < total {
+            true => flags & !MSG_OOB,
+            false => flags,
+        };
+        let r = gather(f, &part)
+            .and_then(|d| send_anc(f, &d, fl, to.clone(), core::mem::take(&mut anc)));
+        match r {
+            Err(_) if done > 0 => break,
+            r => {
+                let n = r?;
+                done += n;
+                if n < want {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// How large a buffer a receive of `len` bytes needs. For a large one the
+/// message is waited for first, so that none is held meanwhile.
+pub fn receive_len(f: &File, len: usize, flags: u32) -> KResult<usize> {
+    use crate::net::socket::{MSG_DONTWAIT, MSG_PEEK, SIOCINQ};
+    const MSG_ERRQUEUE: u32 = 0x2000;
+    const LARGE: usize = 1 << 20;
+    if len <= 64 << 10 || !super::fs::by_message(f) || flags & MSG_ERRQUEUE != 0 {
+        return Ok(len.min(LARGE));
+    }
+    let next = || ops(f).queue_ioctl(SIOCINQ);
+    if next().is_ok() && !f.nonblock() && flags & MSG_DONTWAIT == 0 {
+        use crate::task::wait::{POLL_WAIT, WaitError, wait_event};
+        let dl = ops(f).timeouts().recv.deadline();
+        match wait_event(&[&POLL_WAIT], dl, true, || {
+            (f.poll() & !(crate::fs::POLL_WRITE) != 0 || next().is_err()).then_some(())
+        }) {
+            Ok(()) => {}
+            Err(WaitError::TimedOut) => return Err(EAGAIN),
+            Err(_) if dl.is_some() => return Err(EINTR),
+            Err(_) => return Err(ERESTARTSYS),
+        }
+    }
+    // SO_PEEK_OFF may be about a later one.
+    let n = match flags & MSG_PEEK {
+        0 => next().unwrap_or(0).max(LARGE),
+        _ => super::fs::MESSAGE,
+    };
+    Ok(len.min(n))
 }
 
 /// SIGPIPE for a write to `f` that gave EPIPE: from pipes and stream
@@ -262,7 +337,7 @@ pub fn recvfrom_file(
 ) -> KResult<u64> {
     let len = ubuf(buf, len)?;
     is_sock(f)?;
-    let mut data = vec![0u8; (len as usize).min(1 << 20)];
+    let mut data = uaccess::zeroed(receive_len(f, len as usize, flags)?)?;
     let (n, from, _) = ops(f).recvfrom(&mut data, flags, f.nonblock())?;
     if !discards(f, flags) {
         uaccess::write_bytes(buf, &data[..n.min(data.len())])?;
@@ -515,10 +590,6 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
 
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let h = read_msghdr(m)?;
-    let mut data = Vec::new();
-    for (b, l) in &h.iov {
-        data.extend_from_slice(&uaccess::read_vec(*b, *l as usize)?);
-    }
     let to = if h.name != 0 && h.namelen != 0 {
         Some(SockAddr::from_user(h.name, h.namelen)?)
     } else {
@@ -528,7 +599,7 @@ fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let dom = ops(f).getsockopt(SOL_SOCKET, 39).ok();
     let is = |d: i32| dom.as_deref() == Some(&d.to_le_bytes()[..]);
     let anc = read_control(&h, is(1), is(2) || is(10))?;
-    send_anc(f, &data, flags, to, anc)
+    send_iov(f, &h.iov, flags, to, anc)
 }
 
 /// What one receive gave: control data and descriptors already stored.
@@ -545,7 +616,7 @@ struct Received {
 
 fn receive(f: &File, h: &MsgHdr, flags: u32) -> KResult<Received> {
     let total: u64 = h.iov.iter().map(|x| x.1).sum();
-    let mut data = vec![0u8; (total as usize).min(1 << 20)];
+    let mut data = uaccess::zeroed(receive_len(f, total as usize, flags)?)?;
     let (n, from, mflags, mut anc) = ops(f).recvmsg(&mut data, flags, f.nonblock())?;
     // A receive timestamp comes first, as Linux's sock_recv_timestamp.
     let at = || {

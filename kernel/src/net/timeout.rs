@@ -42,7 +42,7 @@ impl Timeout {
         v
     }
 
-    pub(super) fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64> {
         let ticks = self.0.load(Ordering::Relaxed);
         (ticks != INFINITE)
             .then(|| monotonic_ns().saturating_add(ticks.saturating_mul(1_000_000_000 / HZ)))
@@ -129,7 +129,7 @@ impl Tstamp {
 
 #[derive(Default)]
 pub struct Timeouts {
-    pub(super) recv: Timeout,
+    pub recv: Timeout,
     pub(super) send: Timeout,
     /// Receive timestamps (kept here with the other generic SOL_SOCKET
     /// state every socket has).
@@ -141,7 +141,7 @@ pub struct Timeouts {
 /// What an accepted connection copies of these.
 #[derive(Clone)]
 pub struct Copied {
-    recv: u64,
+    pub recv: u64,
     send: u64,
     tstamp: u8,
     opts: super::sockopt::Vals,

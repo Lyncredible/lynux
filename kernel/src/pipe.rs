@@ -723,6 +723,12 @@ impl Node for End {
     }
 }
 
+/// Bytes in the pipe `node` is an end of.
+pub fn queued(node: &dyn Node) -> usize {
+    let end = node.as_any().downcast_ref::<End>();
+    end.map_or(0, |e| e.pipe.st.lock().len)
+}
+
 impl Drop for End {
     fn drop(&mut self) {
         if !self.left {

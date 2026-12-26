@@ -22,18 +22,28 @@ pub const AT_EMPTY_PATH: u32 = 0x1000;
 const CHUNK: usize = 64 * 1024;
 
 /// A socket of messages: each read or write is one.
-fn by_message(f: &File) -> bool {
+pub fn by_message(f: &File) -> bool {
     let ty = f.node.as_socket().map(|s| s.getsockopt(1, 3)); // SO_TYPE
     ty.is_some_and(|t| t.is_ok_and(|v| v[..] != 1i32.to_le_bytes()))
 }
 
-/// How much of `len` bytes to read or write at once.
-fn chunk(f: &File, len: usize) -> usize {
-    // More than any socket sends in one message (2 * wmem_max).
-    const MESSAGE: usize = 16 << 20;
+/// More than sockets send in one message, but with a raised wmem_max.
+pub const MESSAGE: usize = 16 << 20;
+
+/// How much of `len` bytes to write at once.
+fn chunk(f: &File, len: usize) -> KResult<usize> {
     match len > CHUNK && by_message(f) {
-        true => len.min(MESSAGE),
-        false => len.min(CHUNK),
+        true if len > MESSAGE => Err(EMSGSIZE),
+        true => Ok(len),
+        false => Ok(len.min(CHUNK)),
+    }
+}
+
+/// How much of `len` bytes to read at once.
+fn read_chunk(f: &File, len: usize) -> KResult<usize> {
+    match len > CHUNK && f.readable() && by_message(f) {
+        true => super::net::receive_len(f, len, 0),
+        false => Ok(len.min(CHUNK)),
     }
 }
 
@@ -554,8 +564,35 @@ fn do_read(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     r
 }
 
+/// A pipe or stream socket: what a read can't deliver stays in it.
+fn keeps(f: &File) -> bool {
+    matches!(f.node.kind(), Kind::Fifo | Kind::Socket) && !by_message(f)
+}
+
+/// Whether a read into `v` would fault on what is queued in `f`. (What
+/// arrives while the read waits isn't looked at.)
+fn would_fault(f: &File, v: &[(u64, u64)]) -> bool {
+    let mut left = match f.node.as_socket() {
+        Some(s) => s
+            .queue_ioctl(crate::net::socket::SIOCINQ)
+            .unwrap_or_default(),
+        None => crate::pipe::queued(&*f.node),
+    };
+    for &(b, l) in v {
+        let n = left.min(l as usize);
+        if uaccess::accessible(b, n, true) < n {
+            return true;
+        }
+        left -= n;
+    }
+    false
+}
+
 fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     let mut total = 0usize;
+    if f.readable() && !uaccess::access_ok(buf, len) {
+        return Err(EFAULT);
+    }
     let len = len as usize;
     if len < f.node.io_min() {
         return Err(EINVAL);
@@ -563,7 +600,10 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if len == 0 {
         return Ok(0);
     }
-    let mut kbuf = vec![0u8; chunk(f, len)];
+    if f.readable() && keeps(f) && would_fault(f, &[(buf, len as u64)]) {
+        return Err(EFAULT);
+    }
+    let mut kbuf = uaccess::zeroed(read_chunk(f, len)?)?;
     while total < len {
         let want = (len - total).min(kbuf.len());
         let n = match off {
@@ -577,16 +617,57 @@ fn read_chunks(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
         };
         let n = match n {
             Ok(n) => n,
-            Err(e) if total > 0 && e != EFAULT => break,
+            Err(_) if total > 0 => break,
             Err(e) => return Err(e),
         };
-        uaccess::write_bytes(buf + total as u64, &kbuf[..n])?;
+        let to = buf + total as u64;
+        if uaccess::write_bytes(to, &kbuf[..n]).is_err() {
+            // What fits, and the position after that.
+            let ok = uaccess::accessible(to, n, true);
+            if off.is_none() && !f.node.is_stream() {
+                let mut pos = f.pos.lock();
+                *pos = pos.saturating_sub((n - ok) as u64);
+            }
+            if matches!(f.node.kind(), Kind::Fifo | Kind::Socket) || total + ok == 0 {
+                return Err(EFAULT);
+            }
+            uaccess::write_bytes(to, &kbuf[..ok])?;
+            total += ok;
+            break;
+        }
         total += n;
         if n < want || f.node.is_stream() {
             break;
         }
     }
     Ok(total as u64)
+}
+
+/// /dev/null and /dev/zero take anything unread.
+fn is_null(f: &File) -> bool {
+    f.node.kind() == Kind::CharDev && matches!(f.node.stat().rdev, 0x103 | 0x105)
+}
+
+/// The data to write, up to where it faults; for pipes and sockets all of
+/// it or none.
+pub fn gather(f: &File, v: &[(u64, u64)]) -> KResult<Vec<u8>> {
+    let len: u64 = v.iter().map(|x| x.1).sum();
+    let mut data = uaccess::zeroed(len as usize)?;
+    let mut at = 0;
+    for &(b, l) in v {
+        let l = l as usize;
+        if uaccess::read_bytes(b, &mut data[at..at + l]).is_err() {
+            let ok = uaccess::accessible(b, l, false);
+            if at + ok == 0 || matches!(f.node.kind(), Kind::Fifo | Kind::Socket) {
+                return Err(EFAULT);
+            }
+            uaccess::read_bytes(b, &mut data[at..at + ok])?;
+            data.truncate(at + ok);
+            break;
+        }
+        at += l;
+    }
+    Ok(data)
 }
 
 fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
@@ -598,10 +679,20 @@ fn do_write(f: &File, buf: u64, len: u64, off: Option<i64>) -> KResult<u64> {
     if len > 0 && f.writable() {
         perm::kill_priv(&*f.node);
     }
-    let most = chunk(f, len);
+    if f.writable() && !uaccess::access_ok(buf, len as u64) {
+        return Err(EFAULT);
+    }
+    if f.writable() && is_null(f) {
+        return Ok(len as u64);
+    }
+    let most = chunk(f, len)?;
     while total < len || len == 0 {
         let want = (len - total).min(most);
-        let data = uaccess::read_vec(buf + total as u64, want)?;
+        let data = match gather(f, &[(buf + total as u64, want as u64)]) {
+            Err(_) if total > 0 => break,
+            d => d?,
+        };
+        let want = data.len();
         let n = match off {
             Some(o) => {
                 if !f.writable() {
@@ -790,11 +881,25 @@ pub fn sys_pwrite(fd: i32, buf: u64, len: u64, off: i64) -> KResult<u64> {
     modified(&f, r)
 }
 
+/// import_iovec: every range is checked before anything is moved, and the
+/// total is cut to MAX_RW_COUNT.
 pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     if cnt > 1024 {
         return Err(EINVAL);
     }
-    iovecs_any(iov, cnt)
+    let mut v = iovecs_any(iov, cnt)?;
+    if v.iter().any(|x| (x.1 as i64) < 0) {
+        return Err(EINVAL);
+    }
+    if !v.iter().all(|x| uaccess::access_ok(x.0, x.1)) {
+        return Err(EFAULT);
+    }
+    let mut left = uaccess::MAX_RW_COUNT;
+    for x in &mut v {
+        x.1 = x.1.min(left);
+        left -= x.1;
+    }
+    Ok(v)
 }
 
 /// `cnt` iovecs without the UIO_MAXIOV limit (io_uring buffer tables).
@@ -823,7 +928,7 @@ fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     if iov.len() > 1 && by_message(f) {
         // One message, over all of them.
         let len: u64 = iov.iter().map(|x| x.1).sum();
-        let mut data = vec![0u8; chunk(f, len as usize)];
+        let mut data = uaccess::zeroed(read_chunk(f, len as usize)?)?;
         let n = if len > 0 { f.read(&mut data)? } else { 0 };
         let mut rest = &data[..n];
         for (b, l) in iov {
@@ -832,6 +937,9 @@ fn readv(f: &Arc<File>, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
             rest = then;
         }
         return Ok(n as u64);
+    }
+    if iov.len() > 1 && f.readable() && keeps(f) && would_fault(f, &iov) {
+        return Err(EFAULT);
     }
     for (b, l) in iov {
         if l == 0 {
@@ -870,11 +978,11 @@ fn writev(f: &File, iov: u64, cnt: u64, off: Option<i64>) -> KResult<u64> {
     if total_len > 0 {
         perm::kill_priv(&*f.node);
     }
-    if total_len <= chunk(f, total_len as usize) as u64 {
-        let mut data = Vec::with_capacity(total_len as usize);
-        for (b, l) in &v {
-            data.extend(uaccess::read_vec(*b, *l as usize)?);
-        }
+    if is_null(f) {
+        return Ok(total_len);
+    }
+    if total_len <= chunk(f, total_len as usize)? as u64 {
+        let data = gather(f, &v)?;
         let r = match off.filter(|&o| o >= 0) {
             Some(o) => f.node.write_at(o as u64, &data, f.nonblock()),
             None => f.write(&data),
