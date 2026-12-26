@@ -340,6 +340,10 @@ impl Mc {
         if m.groups6.len() >= 2340 {
             return Err(ENOMEM);
         }
+        // Not holding this socket's state for the interfaces' lock, nor while
+        // joining6 looks at the others'; a concurrent join of the same group
+        // is caught after.
+        drop(m);
         // ip6_mc_find_dev: the interface, or by route (an up interface
         // other than lo: the ff00::/8 route).
         let dev = {
@@ -354,9 +358,6 @@ impl Mc {
             }
         }
         .ok_or(ENODEV)?;
-        // Not holding this socket's state while joining6 looks at the
-        // others'; a concurrent join of the same group is caught after.
-        drop(m);
         joining6(ns.id, dev, group);
         let mut m = self.st.lock();
         if m.groups6.iter().any(|&(g, d)| g == group && d == dev) {
@@ -379,22 +380,19 @@ impl Mc {
 }
 
 impl Mc {
-    /// Before raw or ping packet `pkt` goes to `dest`: loop it back if it is
-    /// for an IPv6 group. Returns whether it goes on the wire.
-    pub fn send6(
+    /// The interface packets to `dest` leave by and IPV6_MULTICAST_LOOP, if it
+    /// is an IPv6 group.
+    pub fn group6(
         &self,
         ns: &super::NetNs,
         dest: IpAddress,
-        pkt: &[u8],
         flow: &super::rules::Flow,
-        sent: super::rxmeta::Sent,
-    ) -> KResult<bool> {
+    ) -> KResult<Option<(u32, bool)>> {
         if !matches!(dest, IpAddress::Ipv6(g) if g.is_multicast()) {
-            return Ok(true);
+            return Ok(None);
         }
         let dev = ns.way6(flow)?.oif;
-        let looped = self.st.lock().loop6;
-        Ok(ns.with(|s| loop_packet(s, pkt, dev, looped, sent)))
+        Ok(Some((dev, self.st.lock().loop6)))
     }
 }
 
@@ -602,25 +600,45 @@ pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     Some(n)
 }
 
-/// Queue a copy of a raw or ping socket's IPv6 packet to a group, sent out of
-/// interface `ifindex`, for this host if `looped` and it hears the group.
-/// Returns whether the packet goes on the wire too (ip6_finish_output2).
-pub fn loop_packet(
+/// Where a packet sent to IPv6 group `g` goes (ip6_finish_output2): to this
+/// host, and on the wire. `by`: the interface it leaves by, and whether the
+/// socket loops it back.
+pub fn ways(s: &super::Stack, g: Ipv6Addr, by: (u32, bool), hops: u8) -> (bool, bool) {
+    let lo = by.0 == 1;
+    let here = (by.1 || lo) && joined6(&members(s.dev.tx.ns_id), g, by.0, &s.dev.tx.local6);
+    let wire = !lo && g.octets()[1] & 15 > 1 && !(here && hops == 0);
+    (here, wire)
+}
+
+/// Send a raw or ping socket's packet; `group` as from `Mc::group6`.
+pub fn send_raw(
     s: &mut super::Stack,
+    h: smoltcp::iface::SocketHandle,
     pkt: &[u8],
-    ifindex: u32,
-    looped: bool,
-    sent: super::rxmeta::Sent,
-) -> bool {
-    let g = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap());
-    if !g.is_multicast() {
-        return true; // The caller's own header (IPV6_HDRINCL) says so.
+    meta: smoltcp::phy::PacketMeta,
+    group: Option<(u32, bool)>,
+) -> Result<(), smoltcp::socket::raw::SendError> {
+    let to = group.map(|by| {
+        let g = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap());
+        // The caller's own header (IPV6_HDRINCL) may say another address.
+        match g.is_multicast() {
+            true => (ways(s, g, by, pkt[7]), by.0),
+            false => ((false, true), 0),
+        }
+    });
+    let ((here, wire), dev) = to.unwrap_or(((false, true), 0));
+    if wire {
+        let u = s.sockets.get_mut::<smoltcp::socket::raw::Socket>(h);
+        u.send_slice_as(pkt, meta)?;
     }
-    let looped = looped && joined6(&members(s.dev.tx.ns_id), g, ifindex, &s.dev.tx.local6);
-    if looped {
-        s.dev.loop_group(pkt, sent);
+    if here {
+        let sent = super::rxmeta::Sent {
+            mark: meta.mark,
+            prio: meta.priority,
+        };
+        s.dev.loop_group(pkt, dev, sent);
     }
-    ifindex != 1 && g.octets()[1] & 15 > 1 && !(looped && pkt[7] == 0)
+    Ok(())
 }
 
 /// `intercept` for IPv6: also takes what is for groups this host doesn't

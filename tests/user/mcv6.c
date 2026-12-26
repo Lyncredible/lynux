@@ -51,6 +51,28 @@ static const char *text(struct in6_addr *a) {
         return "link-local"; // made of the device's own
     return inet_ntop(AF_INET6, a, p, 60);
 }
+// Sends as fast as it can: each is heard once at most, however often a full
+// queue had it tried again.
+static void flood(int kind, int flags) {
+    int r = kind ? socket(AF_INET6, SOCK_RAW, 201) : sock("::", 900, 0), s = kind ? socket(AF_INET6, SOCK_RAW, 201) : sock("::", 0, 0);
+    fcntl(s, F_SETFL, 0);
+    join(r, "ff02::99", eth, 1);
+    int last = -1, twice = 0, got = 0, n;
+    struct sockaddr_in6 a = at("ff02::99", kind ? 0 : 900, eth);
+    static int d[15000], b[15000];
+    for (int i = 0; i < 1500; i++) {
+        d[0] = i;
+        while (sendto(s, d, kind ? 1400 : sizeof d, flags, (void *)&a, sizeof a) < 0)
+            if (errno != EAGAIN && errno != ENOBUFS) {
+                printf("  send %s\n", err(-1));
+                return;
+            }
+        while ((n = recv(r, b, sizeof b, MSG_DONTWAIT)) > 0)
+            twice += b[0] <= last, last = b[0], got++;
+    }
+    printf("  %s%s: some heard %d, %d twice\n", kind ? "raw" : "udp", flags ? " without waiting" : "", got > 100, twice);
+    close(r), close(s);
+}
 static void hear(const char *who, int s) {
     static char b[70000];
     char ctl[300];
@@ -366,5 +388,20 @@ int main(void) {
         usleep(100000), hear("got", s);
     }
     close(s);
+    puts("flood");
+    for (int i = 0; i < 4; i++)
+        flood(i / 2, i & 1 ? MSG_DONTWAIT : 0);
+    p = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, htons(ETH_P_ALL));
+    int room = 1 << 20;
+    setsockopt(p, SOL_SOCKET, SO_RCVBUFFORCE, &room, sizeof room);
+    r = sock("::", 900, 0), s = sock("::", 0, 0), join(r, "ff02::99", eth, 1);
+    say(s, "ff02::99", eth, 65500), hear("got", r);
+    unsigned char b3[2000];
+    int frames = 0, bytes = 0, got3;
+    while ((got3 = recv(p, b3, sizeof b3, 0)) > 0)
+        if (b3[12] == 0x86 && b3[20] == 44 && b3[0] == 0x33)
+            frames++, bytes += got3 - 62;
+    printf("  %d fragments of %d bytes\n", frames, bytes);
+    close(p), close(r), close(s);
     puts("TEST PASS mcv6");
 }

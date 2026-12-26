@@ -484,15 +484,11 @@ impl SocketOps for IcmpSocket {
             head.ttl = self.mc.st.lock().hops6;
         }
         let pkt = packet(src, dest, head, &mut icmp);
-        let sent = self.timeouts.opts.sent();
-        let meta = super::rxmeta::raw_meta(&pkt, &flow, sent);
-        if !self.mc.send6(&self.ns, dest, &pkt, &flow, sent)? {
-            return Ok(buf.len());
-        }
+        let meta = super::rxmeta::raw_meta(&pkt, &flow, self.timeouts.opts.sent());
+        let group = self.mc.group6(&self.ns, dest, &flow)?;
         wait(self.timeouts.send.deadline(), || {
-            self.ns.with(|s| {
-                let u = s.sockets.get_mut::<raw::Socket>(h);
-                match u.send_slice_as(&pkt, meta) {
+            self.ns
+                .with(|s| match super::mcast::send_raw(s, h, &pkt, meta, group) {
                     Ok(()) => {
                         if !self.v6 {
                             super::bump(&self.ns.stats.icmp_out_echo);
@@ -501,8 +497,7 @@ impl SocketOps for IcmpSocket {
                     }
                     Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
                     Err(raw::SendError::BufferFull) => None,
-                }
-            })
+                })
         })
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {

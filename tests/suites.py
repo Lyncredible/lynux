@@ -11267,6 +11267,14 @@ def register(test):
         '  join ok',
         '  ping: ok',
         '    got: 12 from link-local scope 2, hops 64',
+        'flood',
+        '  udp: some heard 1, 0 twice',
+        '  udp without waiting: some heard 1, 0 twice',
+        '  raw: some heard 1, 0 twice',
+        '  raw without waiting: some heard 1, 0 twice',
+        '  to ff02::99 scope 2, 65500 bytes: ok',
+        '    got: 65500 from link-local scope 2, to ff02::99 by 2, hops 1, class 0',
+        '  46 fragments of 65508 bytes',
         'TEST PASS mcv6',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # SO_BINDTODEVICE: what a socket receives, and which share a port. Output as Linux 7.0's.

@@ -1741,20 +1741,10 @@ impl InetSocket {
         fits(self.ns.path_mtu(dest.addr, &flow))?;
         // To an IPv6 group: the interface, and whether sockets of this host
         // hear it.
-        let group = match dest.addr {
-            IpAddress::Ipv6(g) if g.is_multicast() => {
-                let m = self.mc.st.lock();
-                if !ctl.mc_ttl {
-                    ctl.ttl = m.hops6;
-                }
-                Some((g, m.loop6))
-            }
-            _ => None,
-        };
-        let group = match group {
-            Some((g, looped)) => Some((g, self.ns.way6(&flow)?.oif, looped)),
-            None => None,
-        };
+        let group = self.mc.group6(&self.ns, dest.addr, &flow)?;
+        if group.is_some() && !ctl.mc_ttl {
+            ctl.ttl = self.mc.st.lock().hops6;
+        }
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
             return self.send_lost(buf.len());
         }
@@ -1771,42 +1761,36 @@ impl InetSocket {
                     Ok(h) => h,
                     Err(e) => return Some(Err(e)),
                 };
-                if let Some((g, dev, looped)) = group {
-                    let src = ctl
-                        .src
-                        .or(st.bound)
-                        .unwrap_or(IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED));
-                    let mut member = false;
-                    if looped || dev == 1 {
+                let (here, wire) = match (group, dest.addr) {
+                    (Some(by), IpAddress::Ipv6(g)) => super::mcast::ways(s, g, by, ctl.ttl),
+                    _ => (false, true),
+                };
+                // Once it is sent.
+                let from = ctl.src.or(st.bound).map(|a| IpEndpoint::new(a, st.port));
+                let copy = |s: &mut super::Stack| {
+                    if let (true, Some((ifindex, _)), Some(from)) = (here, group, from) {
                         let d = super::mcast::Sent {
-                            from: IpEndpoint::new(src, st.port),
+                            from,
                             to: dest.addr,
                             port: dest.port,
-                            ifindex: dev,
+                            ifindex,
                             data: buf,
                             hops: (ctl.ttl, tos),
                             sent: ctl.sent,
                         };
-                        let n = super::mcast::deliver(self.ns.id, d, &s.dev.tx.local6);
-                        member = n.is_some();
+                        super::mcast::deliver(self.ns.id, d, &s.dev.tx.local6);
                     }
-                    // Not for the wire (ip6_finish_output2), nor what the
-                    // stack can't send.
-                    let near = g.octets()[1] & 15 <= 1;
-                    if dev == 1
-                        || near
-                        || member && ctl.ttl == 0
-                        || buf.len() + 48 > super::STACK_MTU
-                    {
-                        return Some(Ok(buf.len()));
-                    }
+                    Some(Ok(buf.len()))
+                };
+                if !wire {
+                    return copy(s);
                 }
                 let tune = Tune::of(&st, v6);
                 if let IpAddress::Ipv6(dst) = dest.addr
                     && buf.len() + 48 > super::STACK_MTU
                 {
                     use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
-                    if !s.iface.has_ip_addr(dest.addr) {
+                    if group.is_none() && !s.iface.has_ip_addr(dest.addr) {
                         return Some(Err(EMSGSIZE));
                     }
                     let src = match ctl.src.or(st.bound) {
@@ -1825,8 +1809,8 @@ impl InetSocket {
                         payload_len: udp.header_len() + buf.len(),
                         hop_limit: ctl.ttl,
                     };
-                    s.dev.loop_udp6(ip, udp, buf, tos, ctl.sent);
-                    return Some(Ok(buf.len()));
+                    s.dev.send_udp6(ip, udp, buf, tos, ctl.sent);
+                    return copy(s);
                 }
                 let u = s.sockets.get_mut::<udp::Socket>(h);
                 // A dual-stack sender can alternate families on each send.
@@ -1844,7 +1828,7 @@ impl InetSocket {
                         if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
                             super::bump(&self.ns.stats.udp_out);
                         }
-                        Some(Ok(buf.len()))
+                        copy(s)
                     }
                     Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
                     Err(udp::SendError::BufferFull) => None,
