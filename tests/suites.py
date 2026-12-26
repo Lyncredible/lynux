@@ -5971,6 +5971,35 @@ def register(test):
         '  slow ones: 0',
         'TEST PASS tcptw',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # TCP data that wasn't read when both sides have closed. Output as Linux 7.0's.
+    test("tcpunread", "init=/tests/tcpunread", [
+        'case: 0',
+        '  soon: queued 100, events 2015, error 0, peek 100 , state 7, its peer -107, the mark 0',
+        'case: 1',
+        '  soon: queued 100, events 2015, error 0, peek 100 , state 7, its peer -107, the mark 0',
+        'case: 2',
+        '  soon: queued 60, events 2015, error 0, peek 60 , state 7, its peer -107, the mark 0',
+        'case: a reader waits',
+        '  a reader that waits for more: 100',
+        '  then: queued 0, events 2015, error 0, peek 0 , state 7, its peer -107, the mark 0',
+        'case: urgent data',
+        '  urgent 1, read 10, mark 1, read 10',
+        'case: in /proc/net/tcp',
+        '  06 00000000:000000',
+        '  open: queued 100, events 2015, error 0, peek 100 , state 7, its peer -107, the mark 0',
+        '  06 00000000:000000',
+        'case: shut down after',
+        '  -107 -107, read 100',
+        '  send -32',
+        'case: 12 s later',
+        '  late: queued 100, events 2015, error 0, peek 100 , state 7, its peer -107, the mark 0',
+        '  reads 100 , then 0',
+        '  late: queued 100, events 2015, error 0, peek 100 , state 7, its peer -107, the mark 0',
+        '  reads 100 , then 0',
+        '  late: queued 60, events 2015, error 0, peek 60 , state 7, its peer -107, the mark 0',
+        '  reads 60 , then 0',
+        'TEST PASS tcpunread',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Connections closed by their programs. Output as Linux 7.0's.
     test("tcporphan", "init=/tests/tcporphan", [
         'case: data after the close',
