@@ -111,7 +111,9 @@ impl Node for EventFd {
             buf[..8].copy_from_slice(&v.to_le_bytes());
             Some(Ok(8))
         }));
-        self.changed();
+        if r.is_ok() {
+            self.changed();
+        }
         r
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
@@ -130,7 +132,9 @@ impl Node for EventFd {
             *c += v;
             Some(Ok(8))
         }));
-        self.changed();
+        if r.is_ok() {
+            self.changed();
+        }
         r
     }
     fn poll(&self) -> u16 {

@@ -285,6 +285,14 @@ impl Sqe {
     fn linked(&self) -> bool {
         self.flags & (SQE_IO_LINK | SQE_IO_HARDLINK) != 0
     }
+    /// Its result when cancelled: what it got done, if anything
+    /// (io_sendrecv_fail).
+    fn cancelled(&self) -> i32 {
+        match self.done {
+            0 => -ECANCELED.0,
+            n => n as i32,
+        }
+    }
     fn select(&self) -> bool {
         self.flags & SQE_BUFFER_SELECT != 0
     }
@@ -824,27 +832,51 @@ impl Ring {
             sqe.ioprio &= !first;
             return Outcome::Later(Wait::Ready(f, ev, 0));
         }
+        if net && !msg {
+            sqe.len = sqe.len.min(uaccess::MAX_RW_COUNT as u32);
+        }
+        let ty = (f.node.as_socket())
+            .and_then(|s| s.getsockopt(1, 3).ok())
+            .and_then(|t| t.first().copied());
         // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
         let all = net
             && !sqe.select()
             && sqe.op_flags & MSG_WAITALL != 0
-            && (f.node.as_socket())
-                .and_then(|s| s.getsockopt(1, 3).ok())
-                .is_some_and(|t| matches!(t.first(), Some(1 | 5)));
+            && sqe.op_flags & crate::net::socket::MSG_PEEK == 0
+            && matches!(ty, Some(1 | 5));
         // TODO: a vector's rest; it waits in the call.
         let waits = all && msg;
+        let mut again = false;
         let me = crate::task::current();
         loop {
             // First: a wakeup meanwhile counts.
             let generation = crate::task::wait::poll_generation();
+            // No more at once than may well fit: it is copied in each time.
+            let mut part = *sqe;
+            if all && !msg {
+                part.len = part.len.min(1 << 20);
+            }
             me.nowait.store(!waits, Ordering::Relaxed);
-            let r = self.issue_inner(sqe, Some(&f));
+            let r = self.issue_inner(&part, Some(&f));
             me.nowait.store(false, Ordering::Relaxed);
             match r {
                 Err(EAGAIN) if !dontwait => {
-                    let ready = f.poll() & (ev | POLLERR | POLLHUP) != 0;
-                    let after = if ready { generation } else { 0 };
-                    return Outcome::Later(Wait::Ready(f, ev, after));
+                    let m = f.poll();
+                    if m & (ev | POLLERR | POLLHUP) == 0 {
+                        return Outcome::Later(Wait::Ready(f, ev, 0));
+                    }
+                    if ty == Some(2) && ev == POLLIN && m & crate::fs::POLLRDHUP != 0 {
+                        // Shut down: a receive that may wait ends at once.
+                        return match self.issue_inner(sqe, Some(&f)) {
+                            Ok(o) => o,
+                            Err(e) => Outcome::Done(-e.0, 0),
+                        };
+                    }
+                    // It may have become ready since, with no wakeup to come.
+                    if again {
+                        return Outcome::Later(Wait::Ready(f, ev, generation));
+                    }
+                    again = true;
                 }
                 Ok(Outcome::Done(n, _)) if n > 0 && all && !msg && (n as u32) < sqe.len => {
                     sqe.addr += n as u64;
@@ -1435,7 +1467,7 @@ impl Ring {
         let k = i.pending.iter().position(&mut m).ok_or(ENOENT)?;
         let p = i.pending.remove(k);
         let res = -ECANCELED.0;
-        i.later.push((p.sqe.user_data, res));
+        i.later.push((p.sqe.user_data, p.sqe.cancelled()));
         for s in p.chain {
             i.later.push((s.user_data, res));
         }
@@ -1651,7 +1683,7 @@ impl Ring {
                         if let Some(k) = i.pending.iter().position(|p| p.sqe.user_data == target) {
                             let p = i.pending.remove(k);
                             let c = -ECANCELED.0;
-                            self.post(&mut i, p.sqe.user_data, c, 0);
+                            self.post(&mut i, p.sqe.user_data, p.sqe.cancelled(), 0);
                             for s in p.chain {
                                 self.post(&mut i, s.user_data, c, 0);
                             }

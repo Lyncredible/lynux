@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <linux/time_types.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -21,9 +22,10 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
-static int ring, shown, stray;
+static int ring, shown, stray, linked;
 static struct io_uring_params p;
 static char *rq, big[1 << 20], in[1 << 20];
 static struct io_uring_sqe *sqes;
@@ -37,10 +39,17 @@ static void put(int op, int fd, const void *b, unsigned len, int fl) {
         sqes[i].addr2 = 1;
     if (stray == 2)
         sqes[i].file_index = 1;
+    static struct __kernel_timespec lt = {0, 50000000};
+    if (linked) {
+        unsigned j = (t + 1) & *U(p.sq_off.ring_mask);
+        sqes[i].flags = IOSQE_IO_LINK;
+        sqes[j] = (struct io_uring_sqe){.opcode = IORING_OP_LINK_TIMEOUT, .addr = (unsigned long)&lt, .len = 1};
+        U(p.sq_off.array)[j] = j;
+    }
     U(p.sq_off.array)[i] = i;
-    __atomic_store_n(U(p.sq_off.tail), t + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(U(p.sq_off.tail), t + 1 + linked, __ATOMIC_RELEASE);
     fflush(stdout), alarm(2);
-    syscall(SYS_io_uring_enter, ring, 1, 0, 0, 0, 0);
+    syscall(SYS_io_uring_enter, ring, 1 + linked, 0, 0, 0, 0);
     alarm(0);
 }
 static int result(void);
@@ -148,6 +157,86 @@ static void more(void) {
         stray = 1, put(ops[op], s[0], &mh, 1, MSG_DONTWAIT), done("addr2"), stray = 2, put(ops[op], s[0], &mh, 1, MSG_DONTWAIT), done("file_index"), stray = 0;
     }
 }
+static long cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static void ringwait(int ms) {
+    struct __kernel_timespec k = {0, ms * 1000000};
+    struct io_uring_getevents_arg a = {.ts = (unsigned long)&k};
+    syscall(SYS_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &a, sizeof a);
+}
+static void pairof(int *c, int *k, int port) {
+    struct sockaddr_in a = {AF_INET, htons(port), {htonl(INADDR_LOOPBACK)}};
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    *c = socket(AF_INET, SOCK_STREAM, 0);
+    bind(l, (void *)&a, sizeof a), listen(l, 5), connect(*c, (void *)&a, sizeof a), *k = accept(l, 0, 0), close(l);
+}
+static void partly(void) {
+    int s[2], c, k, m, t;
+    puts("case: a vector of more than 64 KB");
+    for (int i = 0; i < (int)sizeof big; i++)
+        big[i] = i % 251;
+    struct iovec v[2] = {{big, 65536}, {big + 65536, 5000}};
+    pipe(s), put(IORING_OP_WRITEV, s[1], v, 2, 0), done("writev, a pipe"), drain(s[0]), done("then"), drain(s[0]), end(s[0], s[1]);
+    pipe(s), fcntl(s[1], F_SETFL, O_NONBLOCK), printf("  plain writev, O_NONBLOCK %zd\n", writev(s[1], v, 2)), close(s[0]), close(s[1]);
+    puts("case: ready, but not for this");
+    unsigned long long n = -3ULL;
+    int e = eventfd(0, 0);
+    write(e, &n, 8), n = 5, put(IORING_OP_WRITE, e, &n, 8, 0);
+    long t0 = cpu();
+    ringwait(500), printf("  waiting used CPU: %d\n", cpu() - t0 > 200), done("eventfd"), read(e, in, 8), done("then"), close(e);
+    struct termios o;
+    for (int j = 0; j < 4; j++) {
+        openpty(&m, &t, 0, 0, 0), tcgetattr(t, &o), cfmakeraw(&o), o.c_cc[VMIN] = 5, o.c_cc[VTIME] = j & 1, tcsetattr(t, TCSANOW, &o);
+        printf("  VMIN 5, VTIME %d:", j & 1);
+        if (j < 2)
+            put(IORING_OP_READ, t, in, 100, 0), done(" none"), write(m, "ab", 2), done(" two"), write(m, "cde", 3), done(" five");
+        else
+            write(m, "ab", 2), usleep(1000), fcntl(t, F_SETFL, O_NONBLOCK), printf(" plain read %zd", read(t, in, 100)), printf(" %zd\n", read(t, in, 100));
+        close(m), close(t), result();
+    }
+    puts("case: shut down for reading");
+    struct sockaddr_in a = {AF_INET, htons(7003), {htonl(INADDR_LOOPBACK)}};
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(u, (void *)&a, sizeof a), connect(u, (void *)&a, sizeof a), shutdown(u, SHUT_RD), put(IORING_OP_RECV, u, in, 100, 0), done("UDP recv"), put(IORING_OP_READ, u, in, 100, 0), done("UDP read"), close(u);
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, s), shutdown(s[0], SHUT_RD), put(IORING_OP_RECV, s[0], in, 100, 0), done("unix datagram recv"), end(s[0], s[1]);
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, s), put(IORING_OP_RECV, s[0], in, 100, 0), done("it waits"), shutdown(s[0], SHUT_RD), done("then"), end(s[0], s[1]);
+    puts("case: MSG_WAITALL, partly done");
+    for (int j = 0; j < 7; j++) {
+        const char *w[] = {"cancelled", "link timeout", "the end", "a reset", "nothing yet, cancelled", "MSG_DONTWAIT", "a large send, cancelled"};
+        printf(" %s\n", w[j]);
+        if (j == 6)
+            socketpair(AF_UNIX, SOCK_STREAM, 0, s), c = s[0], k = s[1];
+        else
+            pairof(&c, &k, 7010 + j);
+        if (j != 4)
+            send(c, big, 40, 0), usleep(300000);
+        linked = j == 1;
+        put(j == 6 ? IORING_OP_SEND : IORING_OP_RECV, k, j == 6 ? big : in, j == 6 ? sizeof big : 100, MSG_WAITALL | (j == 5 ? MSG_DONTWAIT : 0)), linked = 0;
+        if (j == 1)
+            done("both");
+        else if (j == 2)
+            shutdown(c, SHUT_WR), done("result");
+        else if (j == 3)
+            setsockopt(c, SOL_SOCKET, SO_LINGER, &(struct linger){1, 0}, 8), close(c), done("result");
+        else if (j == 5)
+            done("result");
+        else {
+            put(IORING_OP_ASYNC_CANCEL, -1, 0, 0, IORING_ASYNC_CANCEL_ANY), usleep(10000);
+            int got = 0;
+            for (unsigned h = *U(p.cq_off.head); h != *U(p.cq_off.tail); h++) {
+                int r = ((struct io_uring_cqe *)(rq + p.cq_off.cqes))[h & *U(p.cq_off.ring_mask)].res;
+                j == 6 && r > 1 ? printf("  a part") : printf("  %d", r), got++;
+            }
+            printf(", %d results\n", got), *U(p.cq_off.head) = *U(p.cq_off.tail);
+        }
+        if (j != 3)
+            close(c);
+        close(k);
+    }
+}
 int main(void) {
     int s[2], ty[] = {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM};
     const char *nm[] = {"stream", "seqpacket", "datagram"};
@@ -176,5 +265,6 @@ int main(void) {
     put(IORING_OP_RECV, k, in, 100, MSG_WAITALL), done("recv, MSG_WAITALL"), send(c, big, 40, 0), done("some of it"), send(c, big, 60, 0), done("the rest");
     put(IORING_OP_RECV, k, in, 100, 0), done("recv"), shutdown(c, SHUT_WR), done("the end"), end(c, k), close(l);
     more();
+    partly();
     puts("TEST PASS uringfirst");
 }
