@@ -3571,6 +3571,13 @@ impl Node for InetSocket {
             let t = s.sockets.get::<tcp::Socket>(h);
             (t.state(), t.can_recv(), t.may_recv(), t.can_send())
         });
+        // It may have ended since: a hangup comes with its error.
+        if state == tcp::State::Closed && !st.over {
+            self.settle(&mut st);
+            if st.err != 0 {
+                err |= POLLERR;
+            }
+        }
         if st.connecting {
             return err;
         }

@@ -3538,6 +3538,7 @@ def register(test):
         "  the client's own: 1 l",
         '  as old as the last: 4 same',
         '  without a stamp: 4 bare',
+        '  the client, told of what it never sent, is quiet: 0',
         '  5 s ahead: 3 new',
         "  then the client's own: -1 errno 11",
         '  old RST: -1 errno 104',

@@ -2119,7 +2119,9 @@ impl<'a> Socket<'a> {
                         ack_min,
                         ack_max
                     );
-                    return self.challenge_ack_reply(cx, ip_repr, repr);
+                    // Lynux: dropped, as by tcp_ack. Answering it, two ends
+                    // out of step would go on forever.
+                    return None;
                 }
             }
         }

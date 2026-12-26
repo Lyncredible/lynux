@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 typedef unsigned char u8;
-static int p, raw, port;
+static int p, raw, port, mine; // mine: the client's, once known
 static unsigned be32(const u8 *b) { return b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]; }
 static void put32(u8 *b, unsigned v) { b[0] = v >> 24, b[1] = v >> 16, b[2] = v >> 8, b[3] = v; }
 // The last seen from the client (0) and the server (1).
@@ -23,7 +23,8 @@ static struct seen {
     int stamped;
 } last[2];
 // Tell of what went by: `all`, or only what carries data or flags.
-static void wire(int show) {
+static int wire(int show) {
+    int went = 0;
     for (struct pollfd q = {p, POLLIN, 0}; poll(&q, 1, 100) == 1;) {
         u8 b[2000];
         struct sockaddr_ll a;
@@ -37,6 +38,9 @@ static void wire(int show) {
             from = 0;
         else
             continue;
+        if (mine && (from ? b[22] << 8 | b[23] : b[20] << 8 | b[21]) != mine)
+            continue;
+        went++;
         int hl = (b[32] >> 4) * 4, data = (b[2] << 8 | b[3]) - 20 - hl, at = 0;
         for (int i = 40; i < 20 + hl && b[i]; i += b[i] == 1 ? 1 : b[i + 1])
             if (b[i] == 8)
@@ -53,6 +57,7 @@ static void wire(int show) {
             me->val = be32(b + at + 2), me->stamped = 1;
         me->seq = be32(b + 24) + data + !!(b[33] & 3), me->ack = be32(b + 28);
     }
+    return went;
 }
 static void sysctl(int on) {
     int f = open("/proc/sys/net/ipv4/tcp_timestamps", O_WRONLY);
@@ -69,11 +74,11 @@ static void pair(int l, int *c, int *s) {
     struct sockaddr_in a;
     socklen_t n = sizeof a;
     getsockname(l, (void *)&a, &n), port = ntohs(a.sin_port);
-    memset(last, 0, sizeof last);
+    memset(last, 0, sizeof last), mine = 0;
     *c = socket(AF_INET, SOCK_STREAM, 0);
     connect(*c, (void *)&a, sizeof a);
     *s = accept(l, 0, 0);
-    getsockname(*c, (void *)&cl, &n);
+    getsockname(*c, (void *)&cl, &n), mine = ntohs(cl.sin_port);
 }
 static int listener(void) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -106,7 +111,10 @@ static void forge(int off, long age, int flags, const char *data) {
 }
 static void got(const char *what, int s) {
     char b[100];
-    usleep(50000);
+    struct pollfd q = {s, POLLIN, 0};
+    int late = 0;
+    while (!poll(&q, 1, 100) && late < 5)
+        late++;
     int n = recv(s, b, sizeof b, MSG_DONTWAIT);
     printf("  %s: %d", what, n);
     if (n < 0)
@@ -147,6 +155,8 @@ int main(void) {
     forge(0, 0, 0x18, "same"), got("as old as the last", s);
     pair(l, &c, &s), send(c, "a", 1, 0), wire(0), recv(s, b, 1, 0);
     forge(0, -1, 0x18, "bare"), got("without a stamp", s);
+    wire(0), sleep(2);
+    printf("  the client, told of what it never sent, is quiet: %d\n", wire(0));
     pair(l, &c, &s), send(c, "a", 1, 0), wire(0), recv(s, b, 1, 0);
     forge(0, -5000, 0x18, "new"), got("5 s ahead", s);
     send(c, "late", 4, 0), got("then the client's own", s);
