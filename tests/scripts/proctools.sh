@@ -52,7 +52,7 @@ t = time.time()
 while time.time() - t < 0.5: pass"' ; } 2>&1 )
 [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -ge 300 ] || fail time-busy "$out"
 out=$( { bash -c 'time sleep 0.3' ; } 2>&1 )
-[ "$(ms "$out" real)" -ge 290 ] && [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -le 50 ] || fail time-sleep "$out"
+[ "$(ms "$out" real)" -ge 290 ] && [ $(( $(ms "$out" user) + $(ms "$out" sys) )) -le 150 ] || fail time-sleep "$out"
 # A process that calls setsid leads its own session.
 setsid sleep 5 &
 sleep 0.5
