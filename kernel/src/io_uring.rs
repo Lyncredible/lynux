@@ -1328,6 +1328,8 @@ impl Ring {
                     return Err(EINVAL);
                 }
                 let ev = sqe.op_flags as u16;
+                // First: a change meanwhile is looked for again.
+                let generation = crate::task::wait::poll_generation();
                 let m = f.poll() & (ev | POLLERR | POLLHUP);
                 if m != 0 && !multi {
                     return done(Ok(m as u64));
@@ -1336,12 +1338,7 @@ impl Ring {
                     let mut i = self.inner.lock();
                     self.post(&mut i, sqe.user_data, m as i32, CQE_F_MORE);
                 }
-                Ok(Outcome::Later(Wait::Poll(
-                    f,
-                    ev,
-                    multi,
-                    crate::task::wait::poll_generation(),
-                )))
+                Ok(Outcome::Later(Wait::Poll(f, ev, multi, generation)))
             }
             OP_POLL_REMOVE => {
                 if sqe.len != 0 || sqe.op_flags != 0 {

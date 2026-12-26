@@ -3553,6 +3553,11 @@ def register(test):
         '  2147483647 ms: acknowledged 6, rtt under 1 s: 1, rto from 200 ms to 2 s: 1',
         'TEST PASS tcpstamps',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A fork racing with a move to another cgroup. Output as Linux 7.0's.
+    test("cgfork", "init=/tests/cgfork", [
+        'lost 0, wrong 0, not told 0, wrong at the end 0',
+        'TEST PASS cgfork',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Files that tell of changes: mounts, cgroup.events, the host name. Output as Linux 7.0's.
     test("pollchg", "init=/tests/pollchg", [
         'case: mounts',

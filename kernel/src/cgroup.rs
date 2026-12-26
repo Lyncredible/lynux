@@ -230,11 +230,21 @@ impl Cgroup {
     /// A process came or went: note where that changed `populated`.
     pub fn update_populated(&self) {
         static ONE: SpinLock<()> = SpinLock::new(());
+        if self.is_root() {
+            return;
+        }
         let mut changed = false;
         let one = ONE.lock();
+        // Where there are processes, for all levels at once.
+        let used: Vec<Arc<Cgroup>> = task::all_processes()
+            .into_iter()
+            .filter(|p| !p.threads.lock().is_empty())
+            .map(|p| p.cgroup.lock().clone())
+            .filter(|g| !g.is_root())
+            .collect();
         let mut c = Some(self.arc());
         while let Some(g) = c.filter(|g| !g.is_root()) {
-            let now = !g.procs(true).is_empty();
+            let now = used.iter().any(|u| u.within(&g));
             if g.populated.swap(now, Relaxed) != now {
                 g.events.fetch_add(1, Relaxed);
                 changed = true;
@@ -259,6 +269,35 @@ pub fn root() -> Arc<Cgroup> {
     ROOT.lock()
         .get_or_insert_with(|| Cgroup::new("", None))
         .clone()
+}
+
+/// Held while processes change cgroup.
+static MOVES: SpinLock<()> = SpinLock::new(());
+
+/// Move `p` to `to`; its former cgroup.
+fn put_in(p: &Process, to: Arc<Cgroup>) -> Arc<Cgroup> {
+    let _moves = MOVES.lock();
+    core::mem::replace(&mut *p.cgroup.lock(), to)
+}
+
+/// `child`, that `parent` forked, has its first thread and is counted from
+/// here on. It was put in `first`: the parent may have moved since, and it
+/// goes along (cgroup_post_fork); or it was moved itself, uncounted.
+pub fn forked(parent: &Process, child: &Process, first: &Arc<Cgroup>) {
+    let cg = {
+        let _moves = MOVES.lock();
+        let now = parent.cgroup.lock().clone();
+        let mut c = child.cgroup.lock();
+        if c.id == first.id {
+            if now.id == first.id {
+                return;
+            }
+            *c = now;
+        }
+        c.clone()
+    };
+    cg.update_populated();
+    first.update_populated();
 }
 
 /// Before creating a task in `p`'s cgroup: EAGAIN when that would pass a
@@ -520,7 +559,7 @@ fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
             if c.euid != 0 && c.euid != o.uid && c.euid != o.suid {
                 return Err(EACCES);
             }
-            let old = core::mem::replace(&mut *p.cgroup.lock(), cg.arc());
+            let old = put_in(&p, cg.arc());
             cg.update_populated();
             old.update_populated();
             Ok(())
