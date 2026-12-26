@@ -3513,16 +3513,6 @@ impl<'a> Socket<'a> {
         // NOTE(unwrap): we check tuple is not None above.
         let tuple = self.tuple.unwrap();
 
-        // Check if the interface still has our source IP address.
-        // If not (e.g. the interface's IP changed), reset the socket.
-        // We use reset() instead of set_state(Closed) to avoid sending
-        // an RST packet with the now-invalid source IP.
-        if !cx.has_ip_addr(tuple.local.addr) {
-            net_debug!("source IP address no longer available, closing socket");
-            self.reset();
-            return Ok(());
-        }
-
         if self.remote_last_ts.is_none() {
             // We get here in exactly two cases:
             //  1) This socket just transitioned into SYN-SENT.
@@ -3950,7 +3940,11 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
-        emit(cx, packet_meta, (ip_repr, repr))?;
+        // Lynux: without our address they are lost, as if on the way: it may
+        // come back before the peer is given up.
+        if cx.has_ip_addr(tuple.local.addr) {
+            emit(cx, packet_meta, (ip_repr, repr))?;
+        }
         // Linux counts no SYN|ACK: the connection isn't one yet.
         if self.state != State::SynReceived {
             self.stats.segs_out += 1;
@@ -11087,7 +11081,7 @@ mod test {
     // =========================================================================================//
 
     #[test]
-    fn test_established_close_on_src_ip_change() {
+    fn test_established_outlives_src_ip_change() {
         let mut s = socket_established();
 
         // Verify socket is working normally
@@ -11108,11 +11102,9 @@ mod test {
         new_addrs.push(IpCidr::new(OTHER_ADDR.into(), 24)).unwrap();
         s.cx.set_ip_addrs(new_addrs);
 
-        // The socket's source IP is no longer on the interface.
-        // When dispatch() runs, it should detect this and reset the socket
-        // silently (no RST sent, since that would use the invalid source IP).
+        // Lynux: what is sent meanwhile is lost.
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
-        assert_eq!(s.state, State::Closed);
+        assert_eq!(s.state, State::Established);
     }
 }
