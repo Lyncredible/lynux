@@ -619,7 +619,7 @@ pub fn notify_parent(p: &Arc<Process>, sig: u32) {
         if is_exit || !nocldstop {
             send_process(&parent, sig);
         }
-        parent.child_wait.wake_all();
+        parent.child_changed();
     }
 }
 

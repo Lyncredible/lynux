@@ -9,7 +9,7 @@ use crate::uaccess;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAKE: i32 = 1;
@@ -45,7 +45,29 @@ struct Waiter {
     /// The futex it is queued on; a requeue changes it while holding both
     /// queue locks.
     key: SpinLock<(u64, u64)>,
+    /// Of an io_uring request: the first of its futexes woken, which this
+    /// is one of.
+    first: Option<(Arc<AtomicUsize>, usize)>,
 }
+
+impl Waiter {
+    /// Dequeued by a wake (with the queue locked).
+    fn mark(&self) {
+        if let Some((first, i)) = &self.first {
+            let _ = first.compare_exchange(NONE, *i, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        self.woken.store(true, Ordering::Release);
+    }
+    /// Tell whoever waits, after `mark`, without locks.
+    fn rouse(&self) {
+        match self.first {
+            Some(_) => crate::task::wait::poll_wake(),
+            None => self.wq.wake_all(),
+        }
+    }
+}
+
+const NONE: usize = usize::MAX;
 
 struct Futex {
     queue: SpinLock<VecDeque<Arc<Waiter>>>,
@@ -123,7 +145,7 @@ fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> KResult<u32> {
         while i < q.len() && (woken.len() as u32) < n {
             if q[i].bitset & bitset != 0 {
                 let w = q.remove(i).unwrap();
-                w.woken.store(true, Ordering::Release);
+                w.mark();
                 woken.push(w);
             } else {
                 i += 1;
@@ -131,7 +153,7 @@ fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> KResult<u32> {
         }
     }
     for w in &woken {
-        w.wq.wake_all();
+        w.rouse();
     }
     drop(f);
     gc(k);
@@ -194,7 +216,7 @@ fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> KRe
         }
         while woken.len() < nr_wake as usize {
             let Some(w) = q1.pop_front() else { break };
-            w.woken.store(true, Ordering::Release);
+            w.mark();
             woken.push(w);
         }
         while moved < nr_requeue {
@@ -212,7 +234,7 @@ fn requeue(k1: (u64, u64), k2: (u64, u64), nr_wake: u32, nr_requeue: u32) -> KRe
         }
     }
     for w in &woken {
-        w.wq.wake_all();
+        w.rouse();
     }
     drop((f1, f2));
     gc(k1);
@@ -230,6 +252,7 @@ fn waiter(key: (u64, u64), bitset: u32, target: Option<(u64, u64)>) -> Arc<Waite
         tid: current().tid,
         target,
         died: AtomicBool::new(false),
+        first: None,
     })
 }
 
@@ -240,6 +263,60 @@ struct Want {
     val: u32,
     bitset: u32,
     target: Option<(u64, u64)>,
+}
+
+/// The futexes an io_uring request waits for, until dropped.
+pub struct Held {
+    ws: Vec<Arc<Waiter>>,
+    first: Arc<AtomicUsize>,
+}
+
+impl Held {
+    fn new(wants: &[Want]) -> KResult<Held> {
+        let first = Arc::new(AtomicUsize::new(NONE));
+        let ws = (wants.iter().enumerate())
+            .map(|(i, a)| {
+                let mut w = waiter(a.key, a.bitset, None);
+                // Not shared yet.
+                Arc::get_mut(&mut w).unwrap().first = Some((first.clone(), i));
+                w
+            })
+            .collect();
+        let h = Held { ws, first };
+        for (w, a) in h.ws.iter().zip(wants) {
+            get(a.key).queue.lock().push_back(w.clone());
+        }
+        // After queueing, so a wake after a change finds us.
+        let check = wants
+            .iter()
+            .try_for_each(|a| match uaccess::read::<u32>(a.addr)? {
+                v if v != a.val => Err(EAGAIN),
+                _ => Ok(()),
+            });
+        match check {
+            Err(e) if h.stop().is_none() => Err(e),
+            _ => Ok(h),
+        }
+    }
+
+    /// The index of the futex woken first.
+    pub fn woken(&self) -> Option<usize> {
+        Some(self.first.load(Ordering::Acquire)).filter(|&i| i != NONE)
+    }
+
+    /// Wait no longer; the index if a wake came first.
+    pub fn stop(&self) -> Option<usize> {
+        self.ws.iter().for_each(|w| {
+            dequeue(w);
+        });
+        self.woken()
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Queue on every futex, then check the values, then sleep until one is
@@ -538,7 +615,7 @@ const FUTEX2_SIZE_U32: u32 = 2;
 const FUTEX2_NUMA: u32 = 4;
 /// SIZE, NUMA, MPOL and PRIVATE.
 const FUTEX2_VALID: u32 = 0x8f;
-const FUTEX_WAITV_MAX: u32 = 128;
+pub const FUTEX_WAITV_MAX: u32 = 128;
 
 /// futex2 flags: (shared, numa). Only 32-bit futexes exist.
 fn flags2(f: u32) -> KResult<(bool, bool)> {
@@ -596,6 +673,53 @@ fn parse_waitv(p: u64, n: u32) -> KResult<Vec<(u64, u32, bool, bool)>> {
         .collect()
 }
 
+/// What io_uring checks of FUTEX_WAIT and FUTEX_WAKE at submission.
+pub fn check2(flags: u32, val: u64, mask: u64) -> KResult<()> {
+    flags2(flags)?;
+    fits(val)?;
+    match fits(mask)? {
+        0 => Err(EINVAL),
+        _ => Ok(()),
+    }
+}
+
+/// And of FUTEX_WAITV.
+pub fn check_waitv(p: u64, n: u32) -> KResult<()> {
+    parse_waitv(p, n).map(|_| ())
+}
+
+/// io_uring's FUTEX_WAIT.
+pub fn hold(addr: u64, val: u64, mask: u64, flags: u32) -> KResult<Held> {
+    let (sh, numa) = flags2(flags)?;
+    Held::new(&[Want {
+        key: key2(addr, sh, numa)?,
+        addr,
+        val: fits(val)?,
+        bitset: fits(mask)?,
+        target: None,
+    }])
+}
+
+/// io_uring's FUTEX_WAITV.
+pub fn holdv(p: u64, n: u32) -> KResult<Held> {
+    Held::new(&wants(p, n)?)
+}
+
+fn wants(waiters: u64, nr: u32) -> KResult<Vec<Want>> {
+    parse_waitv(waiters, nr)?
+        .into_iter()
+        .map(|(addr, val, sh, numa)| {
+            Ok(Want {
+                key: key2(addr, sh, numa)?,
+                addr,
+                val,
+                bitset: u32::MAX,
+                target: None,
+            })
+        })
+        .collect()
+}
+
 pub fn sys_futex_wake(addr: u64, mask: u64, nr: i32, flags: u32) -> KResult<u64> {
     let (sh, numa) = flags2(flags)?;
     let mask = fits(mask)?;
@@ -646,18 +770,7 @@ pub fn sys_futex_waitv(waiters: u64, nr: u32, flags: u32, ts: u64, clockid: i32)
         return Err(EINVAL);
     }
     let deadline = timeout2(ts, clockid)?;
-    let wants = parse_waitv(waiters, nr)?
-        .into_iter()
-        .map(|(addr, val, sh, numa)| {
-            Ok(Want {
-                key: key2(addr, sh, numa)?,
-                addr,
-                val,
-                bitset: u32::MAX,
-                target: None,
-            })
-        })
-        .collect::<KResult<Vec<_>>>()?;
+    let wants = wants(waiters, nr)?;
     match wait_multi(&wants, deadline) {
         Ok(i) => Ok(i as u64),
         Err(EINTR) => Err(ERESTARTSYS),

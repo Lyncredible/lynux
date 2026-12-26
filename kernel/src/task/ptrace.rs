@@ -189,7 +189,7 @@ fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
         s.sys_op = info.sys_op;
         tr
     };
-    tracer.child_wait.wake_all();
+    tracer.child_changed();
     signal::send_process(&tracer, SIGCHLD);
     drop(tracer);
     let r = loop {
@@ -457,7 +457,7 @@ pub fn on_exit(t: &Task, status: i32) {
     if !(leader && is_parent) {
         t.ptrace.st.lock().exit = Some(status);
     }
-    tracer.child_wait.wake_all();
+    tracer.child_changed();
 }
 
 /// The tracer exited: detach (or kill, with PTRACE_O_EXITKILL) its tracees.
@@ -480,7 +480,8 @@ pub fn tracer_exited(p: &Process) {
 
 /// wait4 support: a ptrace stop or tracee exit to report (tid, status).
 /// `any` is set if some tracee matches `pid`.
-pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool) -> Option<(u32, i32)> {
+/// `take`: what is told isn't told again.
+pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool, take: bool) -> Option<(u32, i32)> {
     let mut v = me.tracees.lock();
     for i in 0..v.len() {
         let t = &v[i];
@@ -497,11 +498,14 @@ pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool) -> Option<(u32, i32)
         let mut s = t.ptrace.st.lock();
         if let Some(st) = s.exit {
             drop(s);
-            let t = v.remove(i);
-            return Some((t.tid, st));
+            let tid = t.tid;
+            if take {
+                v.remove(i);
+            }
+            return Some((tid, st));
         }
         if s.stopped && !s.reported {
-            s.reported = true;
+            s.reported = take;
             return Some((t.tid, s.status));
         }
     }
