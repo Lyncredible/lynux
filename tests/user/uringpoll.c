@@ -136,7 +136,7 @@ int main(void) {
         struct ring q;
         e = eventfd(0, EFD_NONBLOCK), setup(&q, f[i]), syscall(SYS_io_uring_register, q.fd, IORING_REGISTER_EVENTFD, &e, 1), next(&q, IORING_OP_NOP, -1, 2), enter(&q, 1, 0), get(&q);
         setup(&r, f[i]), watch(&r, e, POLLIN, 1), get(&r), look(" signalled before", &r), eventfd_write(e, 1), usleep(20000), get(&r), look(", written", &r), next(&q, IORING_OP_NOP, -1, 2), enter(&q, 1, 0), get(&q), usleep(20000), get(&r), look(", signalled", &r), eventfd_write(e, 1), get(&r), look(", then", &r), puts("");
-        watch(&r, e, POLLOUT, 1), get(&r), look(" room", &r), read(e, &(long){0}, 8), usleep(20000), get(&r), look(", read", &r), puts(""), close(r.fd), close(q.fd);
+        watch(&r, e, POLLOUT, 1), get(&r), look(" room", &r), next(&q, IORING_OP_NOP, -1, 2), enter(&q, 1, 0), get(&q), read(e, &(long){0}, 8), usleep(20000), get(&r), look(", read", &r), puts(""), close(r.fd), close(q.fd);
         // While it sleeps, and with more to tell than there is room for.
         socketpair(AF_UNIX, SOCK_STREAM, 0, s), setup(&r, f[i]), watch(&r, s[0], POLLIN, 1);
         pid_t p = fork();
