@@ -4910,6 +4910,38 @@ def register(test):
         '  ring closed, still waiting 0',
         'TEST PASS uringwait',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A thread that waits for one io_uring ring does its others' work meanwhile. Output as Linux 7.0's.
+    test("uringtwo", "init=/tests/uringtwo", [
+        'case: plain',
+        '  a poll of the other: 1, this 5:1 the other 1:1',
+        '  an epoll file with the other: 1, this 5:1 the other 1:1',
+        "  the other's timeout: 1, this 5:1 the other 1:-62",
+        '  its chain writes what this reads: 1, this 5:8 the other 1:1 2:8',
+        '  a message from the other: 0, this 7:5 the other 1:1 2:0',
+        'case: the other COOP_TASKRUN',
+        '  a poll of the other: 1, this 5:1 the other 1:1',
+        '  an epoll file with the other: 1, this 5:1 the other 1:1',
+        "  the other's timeout: 1, this 5:1 the other 1:-62",
+        '  its chain writes what this reads: 1, this 5:8 the other 1:1 2:8',
+        '  a message from the other: 0, this 7:5 the other 1:1 2:0',
+        'case: the other DEFER_TASKRUN',
+        '  a poll of the other: 1, this 5:1 the other',
+        '  an epoll file with the other: 1, this 5:1 the other',
+        "  the other's timeout: 1, this 5:1 the other",
+        '  too long',
+        '  its chain writes what this reads: 1 late, this the other',
+        '  too long',
+        '  a message from the other: -4 late, this the other',
+        'case: this one DEFER_TASKRUN',
+        '  a poll of the other: 1, this 5:1 the other 1:1',
+        '  an epoll file with the other: 1, this 5:1 the other 1:1',
+        "  the other's timeout: 1, this 5:1 the other 1:-62",
+        '  its chain writes what this reads: 1, this 5:8 the other 1:1 2:8',
+        '  a message from the other: 0, this 7:5 the other 1:1 2:0',
+        'case: its timeout due',
+        '  1, this 5:1 the other, poll 1 1, still then 1:-62, poll 0',
+        'TEST PASS uringtwo',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Long io_uring chains, and requests that wait for their own ring. Output as Linux 7.0's.
     test("uringdeep", "init=/tests/uringdeep", [
         'case: a chain',
