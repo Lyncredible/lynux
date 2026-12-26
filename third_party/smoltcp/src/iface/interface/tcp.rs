@@ -33,6 +33,25 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        // Lynux: a connection in TIME-WAIT comes before listeners.
+        let ends = (
+            crate::wire::IpEndpoint::new(dst_addr, tcp_repr.dst_port),
+            crate::wire::IpEndpoint::new(src_addr, tcp_repr.src_port),
+        );
+        let (now, stay) = (self.now, self.time_waits_stay);
+        if let Some(w) = self.time_waits.get_mut(&ends) {
+            use crate::socket::tcp::Waited;
+            match w.process(now, &ip_repr, &tcp_repr, stay) {
+                Waited::Taken => return None,
+                Waited::Reply((ip, tcp)) => return Some(Packet::new(ip, IpPayload::Tcp(tcp))),
+                Waited::Over => {
+                    self.time_waits.remove(&ends);
+                    return None;
+                }
+                Waited::New => _ = self.time_waits.remove(&ends),
+            }
+        }
+
         let by_lo = self.came_by_lo(&ip_repr);
         // Lynux: the listener for a new connection (inet_lhash2_lookup): one on
         // the address, then one on the interface or an IPv4 one, best both.

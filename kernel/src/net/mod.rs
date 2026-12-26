@@ -57,6 +57,7 @@ pub mod virtio;
 
 use crate::sync::SpinLock;
 use crate::task::wait::{WaitQueue, poll_wake};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -69,6 +70,8 @@ pub struct Stack {
     pub dev: virtio::VirtioNet,
     pub sockets: SocketSet<'static>,
     orphans: Vec<Orphan>,
+    /// net.ipv4.tcp_max_tw_buckets
+    pub tw_max: usize,
     /// Addresses in lo's subnets held by sockets: the stack takes them as its
     /// own (not shown on lo) while lo is up with the subnet and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], Hold>,
@@ -309,6 +312,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        tw_max: 8192,
         lo_extra: alloc::collections::BTreeMap::new(),
         others: neigh::Others::new(),
         routes_made: 0,
@@ -967,6 +971,8 @@ struct Orphan {
     /// The 127/8 addresses it still holds.
     held: Vec<Ipv4Addr>,
     who: (u32, bool),
+    /// Keeps its port claimed.
+    tie: Arc<()>,
 }
 
 impl Stack {
@@ -1210,8 +1216,96 @@ impl Stack {
 
     /// An orphaned TCP socket keeps `held` until its shutdown is done.
     /// `who`: its owner, and whether it is an IPv6 one.
-    pub(crate) fn orphan(&mut self, h: SocketHandle, held: Vec<Ipv4Addr>, who: (u32, bool)) {
-        self.orphans.push(Orphan { h, held, who });
+    pub(crate) fn orphan(
+        &mut self,
+        h: SocketHandle,
+        held: Vec<Ipv4Addr>,
+        who: (u32, bool),
+    ) -> Arc<()> {
+        let tie = Arc::new(());
+        let o = Orphan {
+            h,
+            held,
+            who,
+            tie: tie.clone(),
+        };
+        self.orphans.push(o);
+        tie
+    }
+
+    /// Leave of connections in TIME-WAIT only what `TimeWait` has, as Linux,
+    /// whether or not their programs have closed them.
+    fn time_waits(&mut self) {
+        use smoltcp::socket::{Socket, tcp::State};
+        self.iface.end_time_waits(now());
+        for (h, s) in self.sockets.iter_mut() {
+            let Socket::Tcp(t) = s else { continue };
+            if t.state() != State::TimeWait {
+                continue;
+            }
+            let v6 = matches!(t.remote_endpoint(), Some(r) if r.addr.version() == smoltcp::wire::IpVersion::Ipv6);
+            let Some(mut w) = t.time_wait(now()) else {
+                continue;
+            };
+            w.v6 = v6;
+            if let Some(o) = self.orphans.iter().find(|o| o.h == h) {
+                (w.v6, w.tie) = (o.who.1, o.tie.clone());
+            }
+            if self.iface.time_waits().len() < self.tw_max {
+                self.iface.keep_time_wait(w);
+            }
+        }
+    }
+
+    /// Local ports not to be picked for a connection to `remote`: those of
+    /// others to it that are ending, unless their ports may be used again:
+    /// after `reuse` ms (tcp_twsk_unique).
+    pub(crate) fn busy_ports(
+        &mut self,
+        remote: smoltcp::wire::IpEndpoint,
+        reuse: Option<u64>,
+    ) -> alloc::collections::BTreeSet<u16> {
+        use smoltcp::socket::tcp::Socket;
+        let at = now();
+        let again = |w: &smoltcp::socket::tcp::TimeWait| {
+            w.stamped() && reuse.is_some_and(|ms| (at - w.since).total_millis() >= ms)
+        };
+        let ending = self.orphans.iter().filter_map(|o| {
+            let t = self.sockets.get::<Socket>(o.h);
+            (t.remote_endpoint() == Some(remote)).then(|| t.local_endpoint())?
+        });
+        let mut busy: alloc::collections::BTreeSet<_> = ending.map(|e| e.port).collect();
+        let waits = self.iface.time_waits().values();
+        busy.extend(
+            waits
+                .filter(|w| w.remote == remote && !again(w))
+                .map(|w| w.local.port),
+        );
+        busy
+    }
+
+    /// Make way for a connection between the two: false if one is ending
+    /// and its successor couldn't be told from it.
+    pub(crate) fn take_over(
+        &mut self,
+        local: smoltcp::wire::IpEndpoint,
+        remote: smoltcp::wire::IpEndpoint,
+    ) -> bool {
+        use smoltcp::socket::tcp::Socket;
+        let k = (local, remote);
+        let same = |o: &Orphan| {
+            let t = self.sockets.get::<Socket>(o.h);
+            (t.local_endpoint(), t.remote_endpoint()) == (Some(local), Some(remote))
+        };
+        if self.orphans.iter().any(same) {
+            return false;
+        }
+        let waits = self.iface.time_waits();
+        if waits.get(&k).is_some_and(|w| !w.stamped()) {
+            return false;
+        }
+        waits.remove(&k);
+        true
     }
 
     /// The connections closed by their programs that aren't over, with their
@@ -1392,15 +1486,13 @@ impl Stack {
         changed |= self.icmp_errors();
         self.note_ends();
         self.note_arrivals();
+        self.time_waits();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
         let mut freed = Vec::new();
         self.orphans.retain_mut(|Orphan { h, held, .. }| {
             let s = socks.get::<smoltcp::socket::tcp::Socket>(*h);
-            if matches!(
-                s.state(),
-                smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait
-            ) {
+            if matches!(s.state(), smoltcp::socket::tcp::State::Closed) {
                 socks.remove(*h);
                 freed.append(held);
                 false

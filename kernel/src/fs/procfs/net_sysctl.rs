@@ -257,6 +257,14 @@ fn store(path: &str, new: String) -> KResult<()> {
             s.iface.set_no_echo(i, on);
         });
     }
+    if path == "ipv4/tcp_max_tw_buckets" {
+        let [max] = ns.sysctl_ints(path, [8192]);
+        ns.with(|s| s.tw_max = max.max(0) as usize);
+    }
+    if path == "ipv4/tcp_rfc1337" {
+        let on = ns.sysctl_ints(path, [0]) != [0];
+        ns.with(|s| s.iface.keep_from_reset(on));
+    }
     if path == "ipv4/tcp_timestamps" {
         ns.with(|s| {
             let on = ns.sysctl_ints(path, [1]) != [0];

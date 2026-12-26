@@ -139,6 +139,13 @@ pub struct InterfaceInner {
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
     listeners: alloc::vec::Vec<Listener>,
+    /// Lynux: connections in TIME-WAIT, by their ends (ours first), and when
+    /// the next is over, or earlier.
+    #[cfg(feature = "socket-tcp")]
+    time_waits: alloc::collections::BTreeMap<(IpEndpoint, IpEndpoint), crate::socket::tcp::TimeWait>,
+    time_waits_until: Option<Instant>,
+    /// Lynux: see `Interface::keep_from_reset`.
+    time_waits_stay: bool,
     /// Lynux: see `Interface::set_off_lo`.
     off_lo: alloc::vec::Vec<IpAddress>,
     /// Lynux: whether the packet being processed came by the loopback
@@ -307,6 +314,40 @@ impl Interface {
         self.inner.listeners.extend(at);
     }
 
+    /// Lynux: the connections in TIME-WAIT.
+    #[cfg(feature = "socket-tcp")]
+    pub fn time_waits(
+        &mut self,
+    ) -> &mut alloc::collections::BTreeMap<(IpEndpoint, IpEndpoint), crate::socket::tcp::TimeWait>
+    {
+        &mut self.inner.time_waits
+    }
+
+    /// Lynux: whether resets don't end TIME-WAIT (net.ipv4.tcp_rfc1337).
+    pub fn keep_from_reset(&mut self, on: bool) {
+        self.inner.time_waits_stay = on;
+    }
+
+    /// Lynux: keep `w`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn keep_time_wait(&mut self, w: crate::socket::tcp::TimeWait) {
+        let i = &mut self.inner;
+        i.time_waits_until = Some(i.time_waits_until.map_or(w.until, |t| t.min(w.until)));
+        i.time_waits.insert((w.local, w.remote), w);
+    }
+
+    /// Lynux: forget those whose time is over.
+    #[cfg(feature = "socket-tcp")]
+    pub fn end_time_waits(&mut self, now: Instant) {
+        let i = &mut self.inner;
+        if i.time_waits_until.is_some_and(|t| now >= t) {
+            i.time_waits.retain(|_, w| now < w.until);
+            // Not at each one's end, if there are many.
+            let next = i.time_waits.values().map(|w| w.until).min();
+            i.time_waits_until = next.map(|t| t.max(now + Duration::from_millis(100)));
+        }
+    }
+
     /// Create a network interface using the previously provided configuration.
     ///
     /// # Panics
@@ -385,6 +426,10 @@ impl Interface {
                 reply_flow: FlowMeta::default(),
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
+                #[cfg(feature = "socket-tcp")]
+                time_waits: Default::default(),
+                time_waits_until: None,
+                time_waits_stay: false,
                 off_lo: alloc::vec::Vec::new(),
                 group_by_lo: false,
                 ours: false,
@@ -748,6 +793,7 @@ impl Interface {
         }
 
         let asks = self.inner.neighbor_cache.poll_at();
+        let waits = self.inner.time_waits_until;
         #[allow(unused_mut)]
         let mut res = sockets
             .items()
@@ -764,6 +810,7 @@ impl Interface {
                 }
             })
             .chain(asks)
+            .chain(waits)
             .min();
 
         #[cfg(feature = "proto-ipv6-slaac")]
