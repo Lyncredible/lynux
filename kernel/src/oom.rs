@@ -157,6 +157,10 @@ pub fn check_pending() {
 
 /// No free page for a user fault.
 pub fn global() {
+    // Threads that are gone may have left enough.
+    if crate::mm::kstack::trim(0) {
+        return;
+    }
     let total = crate::mm::frame::stats().1 as u64;
     run(task::all_processes(), total, None);
 }
