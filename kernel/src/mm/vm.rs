@@ -1299,7 +1299,7 @@ impl MmInner {
         }
     }
 
-    pub fn set_brk(&mut self, new: u64) -> u64 {
+    pub fn set_brk(&mut self, new: u64, prot: u32) -> u64 {
         // Below the heap's start or past the top of user space (where
         // page_up would wrap to 0 and free the heap): fail, returning the
         // current break, as Linux.
@@ -1321,7 +1321,9 @@ impl MmInner {
                 .range_mut(..old_end)
                 .next_back()
                 .map(|(_, v)| v)
-                .filter(|v| v.end == old_end && v.name == "[heap]" && v.policy.mode == 0);
+                .filter(|v| {
+                    v.end == old_end && v.name == "[heap]" && v.policy.mode == 0 && v.prot == prot
+                });
             match heap {
                 Some(v) => {
                     v.end = new_end;
@@ -1333,7 +1335,7 @@ impl MmInner {
                         fmode: 0,
                         start: old_end,
                         end: new_end,
-                        prot: PROT_READ | PROT_WRITE,
+                        prot,
                         flags: MAP_PRIVATE | MAP_ANONYMOUS,
                         file: None,
                         offset: 0,

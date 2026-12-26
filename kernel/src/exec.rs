@@ -10,12 +10,18 @@ use alloc::vec::Vec;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
+const PT_GNU_STACK: u32 = 0x6474_e551;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 
 const PIE_BASE: u64 = 0x5555_5555_4000;
 /// personality(2) flag: no address-space randomization.
 const ADDR_NO_RANDOMIZE: u32 = 0x0040000;
+/// personality(2) flag: what can be read can be executed.
+pub const READ_IMPLIES_EXEC: u32 = 0x0400000;
+/// With ADDR_COMPAT_LAYOUT and MMAP_PAGE_ZERO: a program that gains
+/// privileges doesn't keep them.
+pub const PER_CLEAR_ON_SETID: u32 = READ_IMPLIES_EXEC | ADDR_NO_RANDOMIZE | 0x0200000 | 0x0100000;
 
 #[derive(Clone, Copy)]
 struct Phdr {
@@ -234,6 +240,7 @@ pub fn load(
     cred: &crate::task::cred::Cred,
     secure: bool,
     execfd: bool,
+    personality: u32,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
@@ -245,10 +252,6 @@ pub fn load(
     let stack_rlimit = crate::task::current().process.rlimits.lock()[3].0;
     // PF_RANDOMIZE: randomize_va_space on and no ADDR_NO_RANDOMIZE.
     let rva = crate::mm::vm::RANDOMIZE_VA_SPACE.load(core::sync::atomic::Ordering::Relaxed) as i32;
-    let personality = crate::task::current()
-        .process
-        .personality
-        .load(core::sync::atomic::Ordering::Relaxed);
     let random = rva != 0 && personality & ADDR_NO_RANDOMIZE == 0;
     let rnd_if = |r: u64| if random { r } else { 0 };
     m.layout.mmap_base =
@@ -375,11 +378,12 @@ pub fn load(
         );
         crate::vdso::set_timens(&mut m, mono, boot);
     }
-    // Stack
+    // Stack: executable if the program says so.
+    let exec = (elf.phdrs.iter().rfind(|p| p.ty == PT_GNU_STACK)).is_some_and(|p| p.flags & 1 != 0);
     m.mmap(
         stack_top - STACK_SIZE,
         STACK_SIZE,
-        PROT_READ | PROT_WRITE,
+        PROT_READ | PROT_WRITE | if exec { PROT_EXEC } else { 0 },
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN,
         None,
         0,
