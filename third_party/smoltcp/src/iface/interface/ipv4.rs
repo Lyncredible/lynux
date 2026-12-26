@@ -180,6 +180,11 @@ impl InterfaceInner {
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 
+        // Lynux
+        if meta.raw_only {
+            return None;
+        }
+
         #[cfg(feature = "socket-dhcpv4")]
         {
             use crate::socket::dhcpv4::Socket as Dhcpv4Socket;

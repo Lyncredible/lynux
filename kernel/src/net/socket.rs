@@ -946,6 +946,9 @@ pub struct InetSocket {
 struct RxMeta {
     /// Destination address, ipi_spec_dst and interface index.
     dst: Option<(IpAddress, IpAddress, u32)>,
+    /// The sender, if to an IPv4 group or broadcast address: its
+    /// ipi_spec_dst depends on it.
+    group_from: Option<Ipv4Addr>,
     /// Destination port (IP_ORIGDSTADDR).
     port: u16,
     /// TTL (hop limit) and TOS (traffic class), when seen arriving.
@@ -1062,6 +1065,8 @@ impl InetSocket {
             if on[0]
                 && let Some(sp) = v4_of(spec)
             {
+                let back = m.group_from.and_then(|a| self.ns.spec_dst(a, ifindex));
+                let sp = back.unwrap_or(sp);
                 let mut d = ifindex.to_le_bytes().to_vec();
                 d.extend_from_slice(&sp.octets());
                 d.extend_from_slice(&a.octets());
@@ -1528,7 +1533,6 @@ impl InetSocket {
         ctl: &SendCtl,
     ) -> KResult<usize> {
         let tos = ctl.tos;
-        let ns_id = self.ns.id;
         wait(self.timeouts.send.deadline(), || {
             let mut st = self.st.lock();
             self.ns.with(|s| {
@@ -1568,7 +1572,7 @@ impl InetSocket {
                         hops: (ttl, tos),
                         sent: ctl.sent,
                     };
-                    super::mcast::deliver(ns_id, d, &[]);
+                    super::mcast::loop_udp(s, &d);
                 }
                 super::bump(&self.ns.stats.udp_out);
                 Some(Ok(buf.len()))
@@ -1762,7 +1766,7 @@ impl InetSocket {
                             hops: (ctl.ttl, tos),
                             sent: ctl.sent,
                         };
-                        super::mcast::deliver(self.ns.id, d, &s.dev.tx.local6);
+                        super::mcast::loop_udp(s, &d);
                     }
                     Some(Ok(buf.len()))
                 };
@@ -2351,14 +2355,12 @@ impl InetSocket {
                         let len = if flags & MSG_TRUNC != 0 { k } else { n };
                         let from = d.from;
                         let hops = Some(d.hops);
-                        // ipi_spec_dst of a multicast datagram: the
-                        // receiving interface's address.
-                        let spec = match d.to {
-                            IpAddress::Ipv4(_) => s.iface.ipv4_addr().map(IpAddress::Ipv4),
-                            _ => None,
-                        };
                         let meta = RxMeta {
-                            dst: Some((d.to, spec.unwrap_or(d.to), d.ifindex)),
+                            dst: Some((d.to, d.to, d.ifindex)),
+                            group_from: match d.from.addr {
+                                IpAddress::Ipv4(a) => Some(a),
+                                _ => None,
+                            },
                             port: to.port,
                             hops,
                             sent: d.sent,
@@ -2443,6 +2445,7 @@ impl InetSocket {
                                 port: to.port,
                                 hops,
                                 sent: note.map(|n| n.sent).unwrap_or_default(),
+                                group_from: None,
                             };
                             if flags & MSG_PEEK == 0
                                 && matches!(from.addr, smoltcp::wire::IpAddress::Ipv4(_))

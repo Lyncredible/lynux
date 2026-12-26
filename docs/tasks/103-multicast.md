@@ -58,6 +58,7 @@ memberships and a queue of received multicast datagrams.
 - [x] IPv4 groups and broadcasts on raw and ping sockets: options, delivery
   and loopback as Linux's; icmp_echo_ignore_all, _broadcasts and IPv6's
   echo_ignore_all, _multicast are honoured (test mcraw4).
-- [ ] Raw sockets don't hear UDP to a group or broadcast address.
+- [x] Raw sockets hear UDP to a group or broadcast address, and packet
+  sockets see it on lo: copies for this host are whole packets.
 - [ ] No MLD is sent.
 - [ ] UDP to an IPv6 group behind extension headers goes to one socket.

@@ -593,7 +593,7 @@ impl VirtioNet {
 }
 
 /// A received frame and its packet id (rxmeta's note).
-pub struct RxToken(Vec<u8>, u32, bool);
+pub struct RxToken(Vec<u8>, u32, bool, bool);
 /// Where to send a frame, and the TOS of the echo request it may answer.
 pub struct TxToken<'a>(&'a mut TxQueue, Option<u8>);
 
@@ -605,6 +605,7 @@ impl phy::RxToken for RxToken {
         let mut m = phy::PacketMeta::default();
         m.id = self.1;
         m.by_lo = self.2;
+        m.raw_only = self.3;
         m
     }
 }
@@ -1105,18 +1106,21 @@ impl phy::Device for VirtioNet {
             // IPv6 fragments are reassembled here (smoltcp doesn't).
             if let Some(f) = self.tx.reasm.offer(f) {
                 // Multicast for nobody here ends here, and UDP goes to every
-                // member socket, not to smoltcp (each copy carrying its
-                // header fields).
+                // member socket (each copy carrying its header fields), then
+                // to smoltcp for raw sockets only.
                 let (all, own) = (&self.tx.broadcast, &self.tx.local6);
-                if super::mcast::intercept(self.tx.ns_id, &f, dev, sent, all, own) {
-                    continue;
-                }
+                use super::mcast::{For, intercept};
+                let raws = match intercept(self.tx.ns_id, &f, dev, sent, all, own) {
+                    For::Nobody => continue,
+                    For::Raws => true,
+                    For::All => false,
+                };
                 let id = super::rxmeta::record(&f, via_lo, sent);
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
                 let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
-                return Some((RxToken(f, id, dev == 1), TxToken(&mut self.tx, tos)));
+                return Some((RxToken(f, id, dev == 1, raws), TxToken(&mut self.tx, tos)));
             }
         }
     }

@@ -775,7 +775,7 @@ pub struct Sent<'a> {
 /// Deliver `d` (a broadcast one needs no membership). `own`: this host's IPv6
 /// addresses. Returns the number of sockets it was for; None: this host isn't
 /// a member.
-pub fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
+fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
     let socks = members(ns);
     let src = match d.from.addr {
         IpAddress::Ipv4(a) => a,
@@ -876,26 +876,71 @@ pub fn send_raw(
     Ok(())
 }
 
-/// `intercept` for IPv6: also takes what is for groups this host doesn't
-/// hear. UDP behind extension headers is left to the stack.
+/// Send this host's sockets a copy of the UDP datagram `d` it sends to a group
+/// or broadcast address, as a packet.
+pub fn loop_udp(s: &mut super::Stack, d: &Sent) {
+    use smoltcp::wire::{Ipv4Packet, UdpPacket};
+    let len = 8 + d.data.len();
+    let mut p = Vec::with_capacity(40 + len);
+    let (ttl, tos) = d.hops;
+    match (d.from.addr, d.to) {
+        (IpAddress::Ipv4(from), IpAddress::Ipv4(to)) => {
+            // Don't fragment, no identification.
+            let total = (20 + len) as u16;
+            p.extend_from_slice(&[0x45, tos]);
+            p.extend_from_slice(&total.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0x40, 0, ttl, 17, 0, 0]);
+            p.extend_from_slice(&from.octets());
+            p.extend_from_slice(&to.octets());
+            Ipv4Packet::new_unchecked(&mut p[..]).fill_checksum();
+        }
+        (IpAddress::Ipv6(from), IpAddress::Ipv6(to)) => {
+            p.extend_from_slice(&[0x60 | tos >> 4, tos << 4, 0, 0]);
+            p.extend_from_slice(&(len as u16).to_be_bytes());
+            p.extend_from_slice(&[17, ttl]);
+            p.extend_from_slice(&from.octets());
+            p.extend_from_slice(&to.octets());
+        }
+        _ => return,
+    }
+    let at = p.len();
+    for w in [d.from.port, d.port, len as u16, 0] {
+        p.extend_from_slice(&w.to_be_bytes());
+    }
+    p.extend_from_slice(d.data);
+    UdpPacket::new_unchecked(&mut p[at..]).fill_checksum(&d.from.addr, &d.to);
+    s.dev.loop_group(&p, d.ifindex, d.sent);
+}
+
+/// Who is still to get a received frame.
+pub enum For {
+    All,
+    Raws,
+    Nobody,
+}
+
+/// `intercept` for IPv6. UDP behind extension headers is left to the stack.
 fn intercept6(
     ns: u64,
     ip: &[u8],
     ifindex: u32,
     sent: super::rxmeta::Sent,
     own: &[[u8; 16]],
-) -> bool {
+) -> For {
     let len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
     let addr = |o: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&ip[o..o + 16]).unwrap());
     let (src, dst) = (addr(8), addr(24));
     if ip[0] >> 4 != 6 || !dst.is_multicast() || src.is_multicast() {
-        return false;
+        return For::All;
+    }
+    if !joined6(&members(ns), dst, ifindex, own) {
+        return For::Nobody;
     }
     if ip[6] != 17 {
-        return !joined6(&members(ns), dst, ifindex, own);
+        return For::All;
     }
     let Some(udp) = ip.get(40..40 + len).filter(|u| u.len() >= 8) else {
-        return true;
+        return For::Raws;
     };
     let word = |o: usize| u16::from_be_bytes([udp[o], udp[o + 1]]);
     // Without a checksum it isn't valid (udp6_csum_init).
@@ -906,7 +951,7 @@ fn intercept6(
         || word(6) == 0
         || !sum.verify_checksum(&src.into(), &dst.into())
     {
-        return true;
+        return For::Raws;
     }
     let d = Sent {
         from: IpEndpoint::new(src.into(), word(0)),
@@ -918,12 +963,12 @@ fn intercept6(
         sent,
     };
     deliver(ns, d, own);
-    true
+    For::Raws
 }
 
-/// A received Ethernet frame carrying an unfragmented UDP datagram
-/// for a multicast group: deliver it and return true (the stack never
-/// sees it). A broadcast one is left to the stack if no socket took it.
+/// A received Ethernet frame received: what is for a group this host isn't
+/// in is for nobody, and an unfragmented UDP datagram to one or to a broadcast
+/// address is delivered here, but a broadcast one that no socket took.
 /// `ifindex`: the interface it arrived on.
 /// `broadcast`: the subnets' broadcast addresses. `own`: this host's IPv6
 /// addresses.
@@ -934,40 +979,41 @@ pub fn intercept(
     sent: super::rxmeta::Sent,
     broadcast: &[Ipv4Addr],
     own: &[[u8; 16]],
-) -> bool {
+) -> For {
     const ETH: usize = 14;
     if f.len() >= ETH + 40 && f[12..14] == [0x86, 0xdd] {
         return intercept6(ns, &f[ETH..], ifindex, sent, own);
     }
     if f.len() < ETH + 20 || f[12..14] != [0x08, 0x00] {
-        return false;
+        return For::All;
     }
     let ip = &f[ETH..];
     let ihl = (ip[0] & 0xf) as usize * 4;
     let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
     if ip[0] >> 4 != 4 {
-        return false;
+        return For::All;
     }
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
     let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
     if dst.is_multicast() && !joined(&members(ns), dst, ifindex, Some(src)) {
-        return true;
+        return For::Nobody;
     }
     if ip[9] != 17 || ihl < 20 || total < ihl + 8 || total > ip.len() {
-        return false;
+        return For::All;
     }
     let all = dst.is_broadcast() || broadcast.contains(&dst);
     if !dst.is_multicast() && !all {
-        return false;
+        return For::All;
     }
     // Fragments: left to the stack's reassembly (and then dropped).
     if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
-        return false;
+        return For::All;
     }
     let udp = &ip[ihl..total];
     let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if ulen < 8 || ulen > udp.len() {
-        return true;
+    let sum = smoltcp::wire::UdpPacket::new_unchecked(udp);
+    if ulen < 8 || ulen > udp.len() || !sum.verify_checksum(&src.into(), &dst.into()) {
+        return For::Raws;
     }
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
@@ -981,7 +1027,10 @@ pub fn intercept(
         sent,
     };
     let n = deliver(ns, d, own).unwrap_or(0);
-    n > 0 || !all
+    match n > 0 || !all {
+        true => For::Raws,
+        false => For::All,
+    }
 }
 
 /// struct ip_mreqn from IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP /

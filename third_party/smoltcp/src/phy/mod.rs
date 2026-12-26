@@ -176,6 +176,8 @@ pub struct PacketMeta {
     pub priority: u32,
     /// Lynux: received by the loopback interface; only told for groups.
     pub by_lo: bool,
+    /// Lynux: received, only for raw sockets: the others have had it.
+    pub raw_only: bool,
 
     /// Lynux: what its route depends on besides its addresses and ports.
     pub flow: FlowMeta,

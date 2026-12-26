@@ -756,6 +756,15 @@ impl NetNs {
         })
     }
 
+    /// ipi_spec_dst of a packet from `src` to a group or broadcast address by
+    /// interface `index`: the source of the route back (fib_compute_spec_dst).
+    pub fn spec_dst(&self, src: Ipv4Addr, index: u32) -> Option<Ipv4Addr> {
+        match self.is_local(IpAddress::Ipv4(src)) {
+            true => Some(src),
+            false => self.link_v4(index),
+        }
+    }
+
     /// An up interface's first IPv4 address.
     pub fn link_v4(&self, index: u32) -> Option<Ipv4Addr> {
         self.links
