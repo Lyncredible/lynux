@@ -45,6 +45,19 @@ pub(crate) enum PollAt {
     Ingress,
 }
 
+/// Lynux: what happened to a socket since it was last taken.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Events {
+    /// Data came.
+    pub data: bool,
+    /// What was sent left, or enough of it if there was no room.
+    pub room: bool,
+    /// TCP: the connection's state changed.
+    pub state: bool,
+    /// TCP: a peer's connection was made.
+    pub opened: bool,
+}
+
 /// A network socket.
 ///
 /// This enumeration abstracts the various types of sockets based on the IP protocol.

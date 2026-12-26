@@ -53,8 +53,11 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   are told once for each event and events come in Linux's order (test
   `epollready`, output as Linux 7.0's). Epoll files nest 4 deep, with Linux's
   limits on paths (test `epollwake`).
-- [ ] The other files (TCP, UDP and other sockets, pidfds, inotify, ...) don't:
-  epoll asks them each time, and unrelated wakeups repeat EPOLLET events.
+- [x] The same for TCP, UDP, raw, ping, netlink and packet sockets (test
+  `epollnet`, output as Linux 7.0's). TCP polls as writable once a third of its
+  buffer is free.
+- [ ] The other files (pidfds, inotify, fanotify, io_uring, userfaultfd, ...)
+  don't: epoll asks them each time, and unrelated wakeups repeat EPOLLET events.
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`
 (asyncio TCP echo with 16 concurrent clients, asyncio subprocess, `tail -f`,

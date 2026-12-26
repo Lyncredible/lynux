@@ -3,6 +3,7 @@
 //! IPV6_RECVERR the error queue that MSG_ERRQUEUE reads.
 use super::socket::{Ancillary, MSG_TRUNC, SockAddr};
 use crate::errno::*;
+use crate::fs::POLLERR;
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -128,6 +129,8 @@ pub struct Errors {
     st: SpinLock<State>,
     /// Who gets SIGURG (F_SETOWN).
     pub owner: SpinLock<crate::fasync::Fown>,
+    /// The epoll files that watch the socket.
+    pub head: crate::epoll::PollHead,
 }
 
 const PMTUDISC_DONT: i32 = 0;
@@ -146,6 +149,7 @@ impl Errors {
     pub fn new(v6: bool, opts: &super::sockopt::Opts) -> Errors {
         Errors {
             owner: Default::default(),
+            head: crate::epoll::PollHead::new(),
             dev: opts.bound.clone(),
             pending: AtomicI32::new(0),
             st: SpinLock::new(State {
@@ -166,6 +170,7 @@ impl Errors {
     /// Make `e` pending.
     pub fn put(&self, e: Errno) {
         self.pending.store(e.0, Ordering::Relaxed);
+        self.head.tell(POLLERR);
     }
 
     /// The pending error, reported once (Linux sock_error).
@@ -356,6 +361,8 @@ impl Errors {
             offender: None,
             data: Vec::new(),
         });
+        drop(st);
+        self.head.wake(POLLERR);
     }
 
     /// Whether an IPv4 packet of `len` bytes to a link with `mtu` says not to
@@ -411,6 +418,7 @@ impl Errors {
         let mut st = self.st.lock();
         if matches!(e.to.addr, IpAddress::Ipv4(_)) || st.on[1] {
             st.push(e);
+            self.head.tell(POLLERR);
         }
     }
 
@@ -499,7 +507,7 @@ impl Errors {
         } else if !hard || st.remote.is_none() {
             return;
         }
-        self.pending.store(e.errno.0, Ordering::Relaxed);
+        self.put(e.errno);
     }
 }
 

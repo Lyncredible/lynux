@@ -93,7 +93,7 @@ impl IcmpSocket {
         Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
             v6,
-            mc: Mc::new(ns.id, false, v6, timeouts.opts.bound.clone()),
+            mc: Mc::new(ns.id, false, v6, timeouts.opts.bound.clone(), &errors),
             timeouts,
             ns,
             ino: crate::fs::procfs_ino(),
@@ -160,7 +160,7 @@ impl IcmpSocket {
             s.raw_errors.insert(self.ino, who);
             let mut u = raw::Socket::new(Some(ver), Some(proto), buf(), buf());
             u.set_device(self.timeouts.opts.bound.clone());
-            s.sockets.add(u)
+            s.add_raw(u, &self.errors)
         });
         st.handle = Some(h);
         Ok(h)
@@ -730,6 +730,9 @@ impl Node for IcmpSocket {
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.errors.head);
     }
     fn poll(&self) -> u16 {
         let h = self.st.lock().handle;

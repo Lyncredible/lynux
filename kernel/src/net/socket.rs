@@ -1242,6 +1242,7 @@ impl InetSocket {
         let timeouts = super::timeout::Timeouts::default();
         let device = timeouts.opts.bound.clone();
         let errors = Arc::new(super::icmperr::Errors::new(v6, &timeouts.opts));
+        let mc = super::mcast::Mc::new(ns.id, !stream, v6, device.clone(), &errors);
         let s = Arc::new(InetSocket {
             _live: super::SockLive::new(),
             timeouts,
@@ -1267,7 +1268,7 @@ impl InetSocket {
             shut_wr: Default::default(),
             lo: Default::default(),
             epoch: Default::default(),
-            mc: super::mcast::Mc::new(ns.id, !stream, v6, device),
+            mc,
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -2179,6 +2180,7 @@ impl InetSocket {
         self.shut_rd
             .store(false, core::sync::atomic::Ordering::Relaxed);
         (st.phase, st.asked) = (Phase::Unconnected, false);
+        self.errors.head.tell(0);
         super::wake();
     }
 
@@ -3106,6 +3108,7 @@ impl SocketOps for InetSocket {
                         only,
                         tune,
                         member: self.member.clone(),
+                        errors: Arc::downgrade(&self.errors),
                         place: self.member.place(),
                         max,
                         handles: alloc::vec![h],
@@ -3290,18 +3293,18 @@ impl SocketOps for InetSocket {
 
     fn shutdown(&self, how: u32) -> KResult<()> {
         let mut st = self.st.lock();
-        if !self.stream && how != 0 {
-            self.shut_wr
-                .store(true, core::sync::atomic::Ordering::Relaxed);
-            super::wake();
-        }
         if !self.stream {
+            if how != 0 {
+                self.shut_wr
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+            }
             if how != 1 {
                 st.shut_rd = true;
                 self.shut_rd
                     .store(true, core::sync::atomic::Ordering::Relaxed);
-                super::wake(); // a blocked reader
             }
+            self.errors.head.tell(0);
+            super::wake(); // a blocked reader
             // Shut down even so (inet_shutdown).
             return st.remote.map(|_| ()).ok_or(ENOTCONN);
         }
@@ -3337,6 +3340,7 @@ impl SocketOps for InetSocket {
                 }
             });
         }
+        self.errors.head.tell(0);
         super::wake(); // blocked readers and pollers
         h.map(|_| ())
     }
@@ -3712,6 +3716,9 @@ impl Node for InetSocket {
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, MSG_NOSIGNAL, None, nb)
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.errors.head);
+    }
     fn poll(&self) -> u16 {
         let mut st = self.st.lock();
         if st.listening {
@@ -3759,11 +3766,14 @@ impl Node for InetSocket {
         let shut_rd = st.shut_rd;
         let fin = |s| shut_rd || fin_seen(s);
         let (state, can_recv, may_recv, can_send) = self.ns.with(|s| {
-            let t = s.sockets.get::<tcp::Socket>(h);
+            let t = s.sockets.get_mut::<tcp::Socket>(h);
             if t.urgent_byte().is_some() {
                 err |= POLLPRI;
             }
-            (t.state(), t.is_readable(), t.may_recv(), t.can_send())
+            // It tells once there is.
+            t.full |= !t.has_room();
+            let room = t.can_send() && t.has_room();
+            (t.state(), t.is_readable(), t.may_recv(), room)
         });
         // It may have ended since: a hangup comes with its error.
         if state == tcp::State::Closed && !st.over {

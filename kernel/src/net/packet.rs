@@ -3,10 +3,12 @@
 //! (`tap`): ETH_P_ALL sockets see both directions, others the frames
 //! received with their protocol. Loopback traffic appears on lo (ifindex
 //! 1, zero MAC addresses) twice, leaving and arriving, as on Linux.
+use super::DATA_READY;
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{SIOCINQ, SIOCOUTQ, int_opt, next_len, wait};
+use crate::epoll::PollHead;
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
@@ -163,6 +165,7 @@ pub struct PacketSocket {
     /// The creator's fsuid (kernel id), shown in /proc/net/packet.
     uid: u32,
     inner: SpinLock<Inner>,
+    head: PollHead,
     members: SpinLock<Vec<Member>>,
     filter: SockFilter,
     /// Set while this socket transmits: its own frame isn't tapped back
@@ -242,6 +245,7 @@ impl PacketSocket {
                 fanout: None,
                 rollover: None,
             }),
+            head: PollHead::new(),
             members: SpinLock::new(Vec::new()),
             filter: SockFilter::default(),
             sending: AtomicU32::new(0),
@@ -319,6 +323,10 @@ impl PacketSocket {
             } else {
                 i.drops = i.drops.wrapping_add(1);
             }
+            // Maybe a block that this one didn't fit in.
+            if core::mem::take(&mut i.ring.as_mut().unwrap().fresh) {
+                self.head.tell(DATA_READY);
+            }
             return;
         }
         // packet_rcv: dropped once what is queued reaches the buffer (the
@@ -341,6 +349,7 @@ impl PacketSocket {
             partial,
             charge,
         });
+        self.head.tell(DATA_READY);
     }
 
     fn sll(
@@ -756,7 +765,7 @@ fn lo_visible(f: &[u8]) -> bool {
                 && f[ETH_HLEN + 6] == 58
                 && (133..=137).contains(&f[ETH_HLEN + 40]))
         }
-        _ => false,
+        proto => proto != 0x0806,
     }
 }
 
@@ -924,6 +933,8 @@ impl SocketOps for PacketSocket {
         };
         let lo = ifindex == 1;
         self.sending.fetch_add(1, Ordering::SeqCst);
+        // lo gives back the room first (skb_orphan).
+        self.head.tell(POLL_SEND);
         self.ns.with(|s| s.dev.send_frame(frame, lo, martian));
         self.sending.fetch_sub(1, Ordering::SeqCst);
         Ok(buf.len())
@@ -1172,6 +1183,9 @@ impl Node for PacketSocket {
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         self.sendto(buf, 0, None, nb)
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&PollHead)) {
+        f(&self.head);
+    }
     fn poll(&self) -> u16 {
         let mut ev = POLL_SEND;
         let i = self.inner.lock();
@@ -1236,7 +1250,11 @@ pub fn tick() {
         if let Some(mut i) = s.inner.try_lock()
             && let Some(r) = i.ring.as_mut()
         {
-            woke |= r.retire(now);
+            if r.retire(now) {
+                r.fresh = false;
+                s.head.tell(DATA_READY);
+                woke = true;
+            }
         }
     }
     drop(all);

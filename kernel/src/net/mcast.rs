@@ -15,6 +15,7 @@
 //! For IPv6 it is the same, but a member on any interface hears the group.
 //! An AF_INET6 socket also takes IPv4's, unless it is limited to IPv6.
 
+use super::icmperr::Errors;
 use super::socket::{
     AF_INET, AF_INET6, IP_MSFILTER, IP_MULTICAST_IF, IP_MULTICAST_LOOP, IP_MULTICAST_TTL,
     MCAST_MSFILTER, int_opt,
@@ -239,6 +240,7 @@ pub struct Mc {
     /// A UDP socket; others get nothing from here.
     udp: bool,
     device: Device,
+    errors: Weak<Errors>,
     pub st: SpinLock<State>,
 }
 
@@ -246,11 +248,12 @@ static ALL: SpinLock<Vec<Weak<Mc>>> = SpinLock::new(Vec::new());
 
 impl Mc {
     /// Of a UDP socket if `udp`, an AF_INET6 one if `v6`.
-    pub fn new(ns: u64, udp: bool, v6: bool, device: Device) -> Arc<Mc> {
+    pub fn new(ns: u64, udp: bool, v6: bool, device: Device, errors: &Arc<Errors>) -> Arc<Mc> {
         let m = Arc::new(Mc {
             ns,
             udp,
             device,
+            errors: Arc::downgrade(errors),
             // inet6_create leaves IP_MULTICAST_ALL off.
             st: SpinLock::new(State {
                 all: !v6,
@@ -820,6 +823,9 @@ fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
             ifindex: d.ifindex,
             sent: d.sent,
         });
+        if let Some(e) = m.errors.upgrade() {
+            e.head.tell(super::DATA_READY);
+        }
     }
     if n > 0 {
         super::wake();

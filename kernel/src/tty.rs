@@ -1351,8 +1351,12 @@ impl Tty {
                         }
                     }
                 }
-                self.head.tell(POLL_WRITE);
-                self.master_head.tell(POLL_WRITE);
+                // The end that wrote it has room.
+                match (arg, master) {
+                    (1, _) => {}
+                    (_, true) => self.head.tell(POLL_WRITE),
+                    (_, false) => self.master_head.tell(POLL_WRITE),
+                }
                 self.rouse();
                 Ok(0)
             }

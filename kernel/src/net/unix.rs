@@ -671,8 +671,10 @@ impl SocketOps for UnixSocket {
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
         let SockAddr::Unix(name) = addr else {
             if self.ty == DGRAM && addr == SockAddr::Unspec {
-                self.inner.lock().dgram_peer = None;
-                self.rx.head.wake(POLL_SEND);
+                let had = self.inner.lock().dgram_peer.take();
+                if had.is_some() {
+                    self.rx.head.wake(POLL_SEND);
+                }
                 return Ok(());
             }
             return Err(EINVAL);
@@ -685,9 +687,12 @@ impl SocketOps for UnixSocket {
             return Err(EPROTOTYPE);
         }
         if self.ty == DGRAM {
-            self.inner.lock().dgram_peer = Some((Arc::downgrade(&dst), name));
+            let new = Some((Arc::downgrade(&dst), name));
+            let had = core::mem::replace(&mut self.inner.lock().dgram_peer, new);
             // The one before may have been full.
-            self.rx.head.wake(POLL_SEND);
+            if had.is_some() {
+                self.rx.head.wake(POLL_SEND);
+            }
             return Ok(());
         }
         match self.inner.lock().conn {
