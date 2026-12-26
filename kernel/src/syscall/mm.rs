@@ -56,7 +56,19 @@ pub fn mark_hugetlb(m: &mut crate::mm::vm::MmInner, start: u64, len: u64, size: 
     m.set_vm(start, start + len, set, 0);
 }
 
-pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
+/// `prot`, with PROT_EXEC if it has PROT_READ and the process has
+/// READ_IMPLIES_EXEC.
+pub fn implied(prot: u32) -> u32 {
+    let p = &current().process.personality;
+    let set = p.load(core::sync::atomic::Ordering::Relaxed) & crate::exec::READ_IMPLIES_EXEC != 0;
+    prot | if set && prot & PROT_READ != 0 {
+        PROT_EXEC
+    } else {
+        0
+    }
+}
+
+pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u64) -> KResult<u64> {
     // The top bits are MAP_HUGE_* sizes from the caller; inside they mark
     // the descriptor's access, so they are cleared here.
     let sizelog = flags >> 26;
@@ -67,8 +79,10 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     if off & (PAGE - 1) != 0 {
         return Err(EINVAL);
     }
-    if flags & MAP_ANONYMOUS == 0 {
-        super::fs::file(fd)?;
+    if flags & MAP_ANONYMOUS != 0
+        || super::fs::file(fd)?.mnt().get() & crate::fs::path::ATTR_NOEXEC == 0
+    {
+        prot = implied(prot);
     }
     // ksys_mmap_pgoff: the huge page size must be one the machine has
     // (EINVAL); none are reserved, so only MAP_NORESERVE goes on.
@@ -264,8 +278,15 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
     // PR_SET_MDWE: stop at the first mapping that would gain execute (or
     // become writable and executable); those before it change.
     let mut a = start;
+    // Where READ_IMPLIES_EXEC adds PROT_EXEC.
+    let mut runs = alloc::vec::Vec::new();
     while a < stop {
         let Some(v) = m.find(a) else { break };
+        let mut prot = prot;
+        if v.vm & VM_NOMAYEXEC == 0 && implied(prot) != prot {
+            prot = implied(prot);
+            runs.push((a, v.end.min(stop)));
+        }
         if super::prctl::mdwe_denies(v.prot, prot & 7)
             || v.vm & VM_NOMAYWRITE != 0 && prot & PROT_WRITE != 0
             || v.vm & VM_NOMAYEXEC != 0 && prot & PROT_EXEC != 0
@@ -277,6 +298,12 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> KResult<u
     }
     if stop > start {
         m.mprotect(start, stop, prot & 7)?;
+    }
+    for (a, b) in runs {
+        let b = b.min(stop);
+        if a < b {
+            m.mprotect(a, b, implied(prot) & 7)?;
+        }
     }
     res.map(|_| 0)
 }
@@ -372,7 +399,7 @@ pub fn sys_brk(addr: u64) -> KResult<u64> {
     if addr == 0 {
         return Ok(m.brk);
     }
-    Ok(m.set_brk(addr))
+    Ok(m.set_brk(addr, implied(PROT_READ | PROT_WRITE)))
 }
 
 /// PAGE_ALIGN as Linux computes it: wraps past the top of the range.

@@ -395,6 +395,8 @@ pub fn sys_execve(
     let st = cnode.stat();
     let (mut next, ns) = crate::task::cred::current_cred();
     let old = next;
+    // The personality(2) flags it doesn't keep (per_clear).
+    let mut unsafe_flags = 0;
     let nosuid = cmnt & crate::fs::path::ATTR_NOSUID != 0;
     if next.no_new_privs {
         (next.euid, next.egid) = (next.uid, next.gid);
@@ -405,9 +407,11 @@ pub fn sys_execve(
     {
         if st.mode & crate::fs::perm::S_ISUID != 0 {
             next.euid = st.uid;
+            unsafe_flags = crate::exec::PER_CLEAR_ON_SETID;
         }
         if st.mode & (crate::fs::perm::S_ISGID | 0o010) == (crate::fs::perm::S_ISGID | 0o010) {
             next.egid = st.gid;
+            unsafe_flags = crate::exec::PER_CLEAR_ON_SETID;
         }
     }
     // Linux records secure execution before the unsafe-exec downgrade.
@@ -452,7 +456,21 @@ pub fn sys_execve(
         }
         None => None,
     };
-    let img = crate::exec::load(&node, &ipath, &argv, &envp, &next, secure, execfd.is_some())?;
+    if next.prm & !old.prm != 0 {
+        unsafe_flags = crate::exec::PER_CLEAR_ON_SETID;
+    }
+    let per = current().process.personality.load(Ordering::Relaxed)
+        & !(unsafe_flags | crate::exec::READ_IMPLIES_EXEC);
+    let img = crate::exec::load(
+        &node,
+        &ipath,
+        &argv,
+        &envp,
+        &next,
+        secure,
+        execfd.is_some(),
+        per,
+    )?;
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
@@ -461,6 +479,7 @@ pub fn sys_execve(
     };
     let exe = (exe.unwrap_or(canon), exe_live);
     exec_commit(tf, img, exe, &comm, &next, readable, &old, execfd)?;
+    current().process.personality.store(per, Ordering::Relaxed);
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }

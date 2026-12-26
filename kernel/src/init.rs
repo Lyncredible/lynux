@@ -205,7 +205,7 @@ pub fn start(cmdline: &str) {
     // PID 1 is spawned with the kernel's (root) credentials; set-id bits on
     // the init binary are not honored, so no secure exec.
     let cred = *crate::task::current().process.cred.lock();
-    let img = match crate::exec::load(&node, &ipath, &argv, &env, &cred, false, false) {
+    let img = match crate::exec::load(&node, &ipath, &argv, &env, &cred, false, false, 0) {
         Ok(i) => i,
         Err(e) => {
             kprintln!("failed to load init {}: {:?}", init, e);

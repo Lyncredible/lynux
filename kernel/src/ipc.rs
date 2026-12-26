@@ -463,6 +463,7 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
         prot |= PROT_EXEC;
         acc |= S_IXUGO;
     }
+    prot = crate::syscall::mm::implied(prot);
     let mut addr = addr;
     if addr & 0xfff != 0 {
         if flg & SHM_RND == 0 {
