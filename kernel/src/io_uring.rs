@@ -284,6 +284,9 @@ struct Sqe {
     kept: Option<Arc<uaccess::Kept>>,
     /// Which request it is; user data may be used again.
     uid: u64,
+    /// Who submitted it, and whether they ended (`exit`).
+    tid: u32,
+    gone: bool,
 }
 
 impl Sqe {
@@ -372,6 +375,7 @@ impl Sqe {
         }
         static UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         self.uid = UID.fetch_add(1, Ordering::Relaxed);
+        self.tid = crate::task::current().tid;
         Ok(())
     }
 
@@ -445,6 +449,8 @@ impl Sqe {
             addr3: u64_(48),
             kept: None,
             uid: 0,
+            tid: 0,
+            gone: false,
             done: 0,
         }
     }
@@ -694,7 +700,24 @@ impl Inner {
     }
 }
 
+/// Poll `f` with a lock held: it may be, or lead to, a ring, which then runs
+/// nothing and takes no lock.
+pub fn poll_only(f: &File) -> u16 {
+    let check = &crate::task::current().uring_check;
+    let was = check.swap(true, Ordering::Relaxed);
+    let m = f.poll();
+    check.store(was, Ordering::Relaxed);
+    m
+}
+
 impl Pending {
+    /// The file it waits for.
+    fn on(&self) -> Option<&Arc<File>> {
+        match &self.wait {
+            Wait::Ready(f, ..) | Wait::Poll(f, ..) => Some(f),
+            Wait::Timeout(..) => None,
+        }
+    }
     fn new(sqe: Sqe, wait: Wait, chain: VecDeque<Sqe>) -> Pending {
         Pending {
             sqe,
@@ -706,11 +729,7 @@ impl Pending {
     }
     /// What `f` is ready for, of `ev`.
     fn poll(&self, f: &File, ev: u16) -> u16 {
-        // Which may be, or lead to, a ring: its lock may be held already.
-        let check = &crate::task::current().uring_check;
-        let was = check.swap(true, Ordering::Relaxed);
-        let m = f.poll() & (ev | POLLERR | POLLHUP);
-        check.store(was, Ordering::Relaxed);
+        let m = poll_only(f) & (ev | POLLERR | POLLHUP);
         let once = m & (POLLERR | crate::fs::POLLPRI);
         m | self
             .told
@@ -931,6 +950,58 @@ pub fn task_work() {
     t.notify.store(false, Ordering::Release);
 }
 
+/// Run io_uring work: a request that sleeps isn't ended by more of it.
+fn working<T>(f: impl FnOnce() -> T) -> T {
+    let on = &crate::task::current().in_uring;
+    let was = on.swap(true, Ordering::Relaxed);
+    let r = f();
+    on.store(was, Ordering::Relaxed);
+    r
+}
+
+/// The rings of the caller's process.
+fn owned() -> Vec<Arc<Ring>> {
+    if NRINGS.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let pid = crate::task::current().process.pid;
+    let v: Vec<_> = RINGS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    v.into_iter().filter(|r| r.owner == pid).collect()
+}
+
+/// The caller executes another program: cancel all that waits, so nothing
+/// runs with what that program is given.
+pub fn exec() {
+    working(|| owned().iter().for_each(|r| r.cancel_all()))
+}
+
+/// The caller ends. As on Linux, its requests on rings are cancelled (they
+/// could keep the ring), and the others may finish, but not run any more.
+pub fn exit() {
+    let tid = crate::task::current().tid;
+    for r in owned() {
+        {
+            let mut i = r.inner.lock();
+            let on_ring = |p: &Pending| {
+                let ring = |f: &Arc<File>| f.node.as_any().is::<Ring>();
+                p.guards == 0 && p.sqe.tid == tid && p.on().is_some_and(ring)
+            };
+            // Again from the start: a link timeout may go too.
+            while let Some(k) = i.pending.iter().position(on_ring) {
+                r.cancel_at(&mut i, k);
+            }
+            let i = &mut *i;
+            let waiting = (i.pending.iter_mut())
+                .flat_map(|p| core::iter::once(&mut p.sqe).chain(p.chain.iter_mut()));
+            for s in waiting.chain(i.resume.iter_mut().flatten()) {
+                s.gone |= s.tid == tid;
+            }
+        }
+        r.post_later(&mut r.inner.lock());
+        r.commit();
+    }
+}
+
 impl Drop for Ring {
     fn drop(&mut self) {
         NRINGS.fetch_sub(1, Ordering::Relaxed);
@@ -1036,14 +1107,16 @@ impl Ring {
             return;
         }
         let mut deferred = VecDeque::new();
-        loop {
-            self.post_later(&mut self.inner.lock());
-            let c = self.inner.lock().resume.pop_front();
-            let Some(c) = c.or_else(|| deferred.pop_front()) else {
-                return;
-            };
-            self.run_chain(c, &mut deferred, true, None);
-        }
+        working(|| {
+            loop {
+                self.post_later(&mut self.inner.lock());
+                let c = self.inner.lock().resume.pop_front();
+                let Some(c) = c.or_else(|| deferred.pop_front()) else {
+                    return;
+                };
+                self.run_chain(c, &mut deferred, true, None);
+            }
+        })
     }
 
     /// Timeouts waiting for a number of completions.
@@ -1740,10 +1813,10 @@ impl Ring {
                     return Err(EBADFD);
                 }
                 if sqe.addr == 1 {
-                    let r = self.send_file(sqe, target)?;
+                    let r = self.send_file(sqe, target);
                     target.bury();
                     target.commit();
-                    return done(Ok(r));
+                    return done(r);
                 }
                 // IORING_MSG_DATA; the flags passed are where the slot is.
                 let pass = fl == MSG_RING_FLAGS_PASS;
@@ -1770,9 +1843,8 @@ impl Ring {
                 if m != 0 && !multi {
                     return done(Ok(m as u64));
                 }
-                if m != 0 {
-                    let mut i = self.inner.lock();
-                    self.post(&mut i, sqe.user_data, m as i32, CQE_F_MORE);
+                if m != 0 && !self.post_more(sqe, m as i32, 0) {
+                    return done(Ok(m as u64));
                 }
                 Ok(Outcome::Later(Wait::Poll(f, ev, multi, generation)))
             }
@@ -1849,10 +1921,7 @@ impl Ring {
         let by_data = flags & (CANCEL_FD | CANCEL_OP) == 0 || flags & CANCEL_USERDATA != 0;
         let mut found = Vec::new();
         for (k, p) in i.pending.iter().enumerate().filter(|x| x.1.guards == 0) {
-            let on = match &p.wait {
-                Wait::Ready(f, ..) | Wait::Poll(f, ..) => Some(f),
-                Wait::Timeout(..) => None,
-            };
+            let on = p.on();
             let hit = match (flags & CANCEL_ANY != 0, &file, on) {
                 (_, Some(_), None) => false,
                 (true, ..) => true,
@@ -2077,9 +2146,14 @@ impl Ring {
         let Some(mut sqe) = chain.pop_front() else {
             return;
         };
-        if !now {
+        if !now || sqe.gone {
             // io_prep: errors found preparing the request fail it inline.
-            match self.prep(&sqe) {
+            let ok = if sqe.gone {
+                Err(EFAULT)
+            } else {
+                self.prep(&sqe)
+            };
+            match ok {
                 Err(e) => {
                     let lt = match chain.front() {
                         Some(t) if t.opcode == OP_LINK_TIMEOUT => {
@@ -2182,6 +2256,10 @@ impl Ring {
                 }
             };
             match next.wait {
+                Wait::Ready(..) | Wait::Poll(..) if next.sqe.gone => {
+                    let r = next.sqe.cancelled();
+                    self.finish(next.sqe, (r, 0), next.chain, &mut deferred, None);
+                }
                 Wait::Ready(f, ..) => {
                     let mut chain = next.chain;
                     chain.push_front(next.sqe);
@@ -2253,7 +2331,45 @@ impl Ring {
     }
 
     /// Consume up to `n` SQEs from the SQ ring.
+    /// Cancel everything. What is hard-linked behind runs, if it needs no
+    /// worker thread.
+    fn cancel_all(&self) {
+        loop {
+            {
+                let mut i = self.inner.lock();
+                while let Some(k) = i.pending.iter().position(|p| p.guards == 0) {
+                    self.cancel_at(&mut i, k);
+                }
+                self.post_later(&mut i);
+            }
+            let chains = core::mem::take(&mut self.inner.lock().resume);
+            if chains.is_empty() {
+                break;
+            }
+            let mut deferred = VecDeque::new();
+            for c in chains {
+                self.run_chain(c, &mut deferred, false, None);
+            }
+            for mut c in deferred {
+                let Some(s) = c.pop_front() else { continue };
+                let mut i = self.inner.lock();
+                i.later.push((s.user_data, -ECANCELED.0));
+                if s.flags & SQE_IO_HARDLINK != 0 && !c.is_empty() {
+                    i.resume.push_back(c);
+                } else {
+                    i.later
+                        .extend(c.iter().map(|s| (s.user_data, -ECANCELED.0)));
+                }
+            }
+        }
+        self.commit();
+    }
+
     fn submit(&self, n: u32) -> KResult<u32> {
+        working(|| self.submit_batch(n))
+    }
+
+    fn submit_batch(&self, n: u32) -> KResult<u32> {
         let mut submitted = 0;
         let mut deferred: VecDeque<VecDeque<Sqe>> = VecDeque::new();
         let mut chain: VecDeque<Sqe> = VecDeque::new();

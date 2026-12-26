@@ -202,7 +202,7 @@ impl AioCtx {
             let mut st = self.state.lock();
             let mut i = 0;
             while i < st.polls.len() {
-                let ready = st.polls[i].file.poll();
+                let ready = crate::io_uring::poll_only(&st.polls[i].file);
                 let rev = ready & (st.polls[i].mask | POLLERR | POLLHUP | POLLNVAL);
                 if rev != 0 {
                     let p = st.polls.remove(i);

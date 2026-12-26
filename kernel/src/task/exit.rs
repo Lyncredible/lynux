@@ -56,6 +56,7 @@ pub fn do_exit_thread() -> ! {
     };
     super::ptrace::exit_event(code);
     crate::syscall::futex::exit_robust_list();
+    crate::io_uring::exit();
     t.exiting.store(true, Ordering::SeqCst);
     crate::syscall::futex::exit_pi(t.tid);
     let ctid = t.inner.lock().clear_child_tid;

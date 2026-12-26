@@ -46,6 +46,11 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [x] Repeating timeouts and polls end when the CQ is full; a ring may poll
   itself, another ring, or an epoll file with it (test `uringfull`, output as
   Linux 7.0's). Rings are refused in SCM_RIGHTS.
+- [x] Exec cancels what waits; what a task leaves when it exits may finish, but
+  runs nothing more.
+- [ ] Requests run with the credentials of the moment, not the submitter's.
+- [ ] A ring with DEFER_TASKRUN that another ring polls doesn't tell of work it
+  has waiting.
 - [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
   them); the I/O priority of reads and writes is ignored.
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, futex/waitid ops,
