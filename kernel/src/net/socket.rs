@@ -543,6 +543,8 @@ pub struct Tune {
     syn_retries: u8,
     /// net.ipv4.tcp_timestamps
     pub stamps: bool,
+    /// net.ipv4.tcp_early_retrans
+    tail: bool,
     /// The mark, user and interface its routes depend on.
     flow: smoltcp::phy::FlowMeta,
 }
@@ -571,6 +573,7 @@ impl Tune {
 
     fn stamped(mut self, ns: &super::NetNs) -> Tune {
         self.stamps = ns.sysctl_ints("ipv4/tcp_timestamps", [1]) != [0];
+        self.tail = matches!(ns.sysctl_ints("ipv4/tcp_early_retrans", [3]), [3 | 4]);
         self
     }
 
@@ -607,6 +610,7 @@ impl Tune {
             user_timeout,
             syn_retries: tcp(TCP_SYNCNT) as u8,
             stamps: false,
+            tail: false,
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
                 .filter(|&v| v != 0)
                 .map(|_| tcp::Keep {
@@ -631,6 +635,7 @@ impl Tune {
         t.set_flow(self.flow);
         t.syn_retries = self.syn_retries;
         self.stamp(t);
+        t.tail_probe = self.tail;
         t.set_keep(super::now(), self.keepalive);
     }
 
