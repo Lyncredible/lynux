@@ -612,6 +612,10 @@ impl SocketOps for RawSocket {
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
         }
+        if flags & MSG_ERRQUEUE != 0 {
+            let (n, a, f, _) = self.errors.read_plain(&self.ns, buf)?;
+            return Ok((n, a, f));
+        }
         let nb = nb || flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
         let (pkt, from) = wait(self.timeouts.recv.deadline(), || {

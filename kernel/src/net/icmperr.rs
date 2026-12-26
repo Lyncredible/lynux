@@ -19,8 +19,10 @@ pub const IPV6_RECVERR: i32 = 25;
 const ORIGIN_LOCAL: u8 = 1;
 const ORIGIN_ICMP: u8 = 2;
 const ORIGIN_ICMP6: u8 = 3;
-/// Errors kept unread (Linux: as many as fit SO_RCVBUF).
+/// Errors kept unread, and bytes of their packets (Linux: as many as fit
+/// SO_RCVBUF).
 const MAX: usize = 256;
+const MAX_BYTES: usize = 212992;
 
 /// An error queued: struct sock_extended_err and what goes with it.
 pub struct Entry {
@@ -99,7 +101,8 @@ impl State {
 
     fn push_as(&mut self, e: &Report, port: u16, data: &[u8]) {
         let v6 = matches!(e.to.addr, IpAddress::Ipv6(_));
-        if self.queue.len() < MAX {
+        let bytes: usize = self.queue.iter().map(|e| e.data.len()).sum();
+        if self.queue.len() < MAX && bytes + data.len() <= MAX_BYTES {
             self.queue.push_back(Entry {
                 errno: e.errno,
                 origin: if v6 { ORIGIN_ICMP6 } else { ORIGIN_ICMP },
@@ -511,6 +514,9 @@ pub fn parse(m: &IcmpError) -> Option<Report> {
                     <[u8; 4]>::try_from(ip.get(o..o + 4)?).ok()?,
                 ))
             };
+            if ip.first()? & 15 < 5 {
+                return None;
+            }
             (
                 *ip.get(9)?,
                 a(12)?.into(),

@@ -87,12 +87,12 @@ pub struct Stack {
     pub arrival: alloc::collections::BTreeMap<SocketHandle, u64>,
     /// The UDP sockets' ICMP errors.
     pub errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
-    /// The error queues of connecting TCP sockets.
     /// Raw and ping sockets, by inode number.
     pub raw_errors: alloc::collections::BTreeMap<
         u64,
         (icmperr::Sends, bool, alloc::sync::Weak<icmperr::Errors>),
     >,
+    /// The error queues of connecting TCP sockets.
     pub tcp_errors: alloc::collections::BTreeMap<SocketHandle, alloc::sync::Weak<icmperr::Errors>>,
     /// ICMP errors from this host itself.
     unreached: Vec<smoltcp::iface::IcmpError>,
@@ -1208,6 +1208,8 @@ impl Stack {
                 continue;
             };
             match *sends {
+                // Nothing is for IPPROTO_RAW (icmp_socket_deliver).
+                Sends::Raw(255) if !v6 => {}
                 Sends::Raw(p) if p == e.proto && !e.for_ping() => any |= s.raw(e),
                 Sends::Pings if e.proto == echo && !found => found = s.ping(e),
                 _ => {}

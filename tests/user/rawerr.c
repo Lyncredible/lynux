@@ -202,6 +202,32 @@ static void options(int kind) {
         printf("  with header: poll %x\n", ev(s));
         queue(s, 300);
     }
+    // Also recv reads the queue, not a packet that waits.
+    if (send(s, echo, 12, 0) != 12)
+        printf("  send %s\n", err(-1));
+    if (kind == RAW) {
+        int o = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, 253);
+        struct sockaddr_storage a;
+        socklen_t n = addr(&a, 1, 0);
+        bind(o, (void *)&a, n);
+        n = addr(&a, v6 ? 1 : 2, 0);
+        if (sendto(o, "a packet of its own, with room for a header", 43, 0, (void *)&a, n) < 0)
+            printf("  sendto %s\n", err(-1));
+        close(o);
+    }
+    usleep(20000);
+    char b[300];
+    while (recv(s, b, sizeof b, MSG_ERRQUEUE) > 0)
+        ;
+    soerr(s);
+    about(kind, v6 ? 1 : 3, v6 ? 4 : 3, 0);
+    printf("  poll %x", ev(s));
+    int r = recv(s, b, sizeof b, MSG_ERRQUEUE);
+    printf(", recv %d %s", r, err(r));
+    r = recv(s, b, sizeof b, MSG_ERRQUEUE);
+    printf(", again %d %s, poll %x", r, err(r), ev(s));
+    r = recv(s, b, sizeof b, 0);
+    printf(", the packet %d %s\n", r, err(r));
     // Clearing the option empties the queue.
     about(kind, v6 ? 1 : 3, v6 ? 4 : 3, 0);
     opt(s, l, names[0], 0);
