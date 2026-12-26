@@ -348,9 +348,15 @@ pub fn ktest() {
         f.extend_from_slice(&b);
         f
     };
-    ns.with(|s| s.dev.inject_ip(&advert(host)[14..]));
-    ns.with(|_| {});
     let knows = || ns.with(|s| s.iface.has_neighbor(host.into()));
+    let tells = || {
+        ns.with(|s| s.dev.inject_ip(&advert(host)[14..]));
+        ns.with(|_| {});
+    };
+    tells();
+    assert!(!knows(), "nobody asked");
+    ns.with(|s| (s.iface.neighbors()).create(host.into(), 1, None, false, super::now()));
+    tells();
     assert!(knows());
     let nonce = [6, 5, 4, 3, 2, 1];
     let ask = Dad::Ask {

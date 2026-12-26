@@ -13,7 +13,3 @@ rustflags = [
 [env]
 # Interface address slots (default 8): room for 127/8 addresses in use.
 SMOLTCP_IFACE_MAX_ADDR_COUNT = "64"
-# Neighbor cache entries (default 8): every local 127/8 address is one
-# (announced by the driver); evicting them makes sends wait on ARP, which
-# smoltcp rate-limits to one request a second.
-SMOLTCP_IFACE_NEIGHBOR_CACHE_COUNT = "128"

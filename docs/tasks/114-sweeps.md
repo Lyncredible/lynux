@@ -125,7 +125,8 @@ type x command):
   sockets. Test `tostx` matches Linux (LYNUX_REF_NIC=1).
 - [x] Neighbours that don't answer: asked for three times, their packets wait
   apart from others, then EHOSTUNREACH; ICMP errors end a TCP connect. Test
-  `nohost` matches Linux (LYNUX_REF_NIC=1).
+  `nohost` matches Linux (LYNUX_REF_NIC=1). All that wait together get 4 MB
+  (Linux: what the sockets' send buffers allow).
 - [ ] ICMP errors: a connected TCP socket ignores them; raw and ping sockets
   have no error queue, and raw ones don't hear those this host sends itself.
 - [ ] A UDP socket whose own address was removed still sends from it (Linux:

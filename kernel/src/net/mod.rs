@@ -14,6 +14,7 @@ pub mod icmperr;
 pub mod iface;
 mod inroute;
 pub mod mcast;
+pub mod neigh;
 pub mod netlink;
 mod nlcheck;
 pub mod optnames;
@@ -93,6 +94,7 @@ pub struct Stack {
     /// TCP_USER_TIMEOUT (ms) of the TCP sockets that set one, set whenever
     /// a socket is added or retuned (see tcp_timeouts).
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
+    others: neigh::Others,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state plus connections
@@ -298,6 +300,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
+        others: neigh::Others::new(),
         routes_made: 0,
         addrs_made: 0,
         ends: alloc::collections::VecDeque::new(),
@@ -523,6 +526,7 @@ impl NetNs {
             s.dev.set_local(v4, v6, broadcast);
             let to = HardwareAddress::Ethernet(EthernetAddress(virtio::OWN));
             s.iface.set_noarp(noarp.then_some(to));
+            s.neigh_links(&links);
             s.dev.tx.checking = checking;
         });
         let asks = core::mem::take(&mut *self.asks.lock());
@@ -1119,14 +1123,16 @@ impl Stack {
     /// the others comes back as ICMP errors from this host (arp_error_report,
     /// ndisc_error_report).
     fn neighbours(&mut self) {
-        for (id, to) in self.iface.take_settled() {
-            let to = to.and_then(|a| match a {
-                smoltcp::wire::HardwareAddress::Ethernet(a) => Some(a.0),
-                #[allow(unreachable_patterns)]
+        use smoltcp::iface::Outcome;
+        for (id, end) in self.iface.take_settled() {
+            let to = match end {
+                Outcome::Send(a) => Some(a.0),
                 _ => None,
-            });
-            for f in self.dev.tx.settle(id, to) {
-                self.unreached.extend(icmperr::no_host(&f[14..]));
+            };
+            let left = self.dev.tx.settle(id, to);
+            if end == Outcome::Unreached {
+                let errors = left.iter().filter_map(|f| icmperr::no_host(&f[14..]));
+                self.unreached.extend(errors);
             }
         }
     }
@@ -1270,11 +1276,15 @@ pub fn tick() {
     let mut changed = false;
     // `all` keeps these from being freed here, too: it drops only what
     // nobody else holds.
-    let mut due = Vec::new();
+    let (mut due, mut told) = (Vec::new(), Vec::new());
     for n in all.iter() {
         let mut claims = false;
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
+            let t = s.neigh_told();
+            if t.iter().any(|t| !t.is_empty()) {
+                told.push((n.clone(), t));
+            }
             claims = !s.dev.tx.claims.is_empty() || !s.dev.tx.adverts.is_empty();
         }
         if claims || n.addrs_due() {
@@ -1282,6 +1292,9 @@ pub fn tick() {
         }
     }
     drop(all);
+    for (n, t) in told {
+        n.tell_neigh(t);
+    }
     for n in due {
         n.expire_addrs();
     }

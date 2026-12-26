@@ -2043,6 +2043,11 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
             uaccess::write::<i32>(arg, f.node.stat().size.saturating_sub(pos) as i32)?;
             Ok(0)
         }
+        c if crate::net::neigh::is_arp(c) => match f.node.as_socket() {
+            Some(s) if matches!(s.domain(), 2 | 17) => crate::net::neigh::ioctl(&s.netns(), c, arg),
+            Some(_) => Err(ENOTTY),
+            None => f.node.ioctl(cmd, arg),
+        },
         c if crate::net::iface::is_ifreq(c) => match f.node.as_socket() {
             Some(s) if matches!(c, 0x890b | 0x890c) => match s.domain() {
                 // AF_PACKET's are AF_INET's.

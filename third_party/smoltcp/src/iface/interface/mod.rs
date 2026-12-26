@@ -36,7 +36,7 @@ use super::fragmentation::PacketAssemblerSet;
 use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
+use super::neighbor::Neighbors as NeighborCache;
 use super::socket_set::SocketSet;
 use crate::config::{
     IFACE_MAX_ADDR_COUNT, IFACE_MAX_PREFIX_COUNT, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
@@ -247,10 +247,7 @@ impl Interface {
     /// Lynux: neighbors aren't asked for (IFF_NOARP): frames for all of them
     /// go to `to`.
     pub fn set_noarp(&mut self, to: Option<HardwareAddress>) {
-        if self.inner.noarp != to {
-            self.inner.noarp = to;
-            self.inner.flush_neighbor_cache();
-        }
+        self.inner.noarp = to;
     }
 
     /// Lynux: where connections are listened for. A SYN goes to the best of
@@ -345,7 +342,7 @@ impl Interface {
                 any_ip: false,
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-                neighbor_cache: NeighborCache::new(),
+                neighbor_cache: NeighborCache::new(config.random_seed as u32),
                 #[cfg(feature = "multicast")]
                 multicast: multicast::State::new(),
                 #[cfg(feature = "medium-ieee802154")]
@@ -470,7 +467,6 @@ impl Interface {
         if self.inner.ip_addrs == old {
             return;
         }
-        InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
         #[cfg(all(
@@ -585,11 +581,11 @@ impl Interface {
         }
 
         // Lynux: ask for neighbors.
-        while let Some((addr, by)) = self.inner.neighbor_cache.due(timestamp) {
+        while let Some((addr, by, at)) = self.inner.neighbor_cache.due(timestamp) {
             let Some(tx) = device.transmit(timestamp) else {
                 break;
             };
-            let _ = self.inner.ask(tx, addr, by, &mut self.fragmenter);
+            let _ = self.inner.ask(tx, addr, by, at);
         }
 
         res
@@ -599,6 +595,11 @@ impl Interface {
     /// what becomes of frames to their `waiting_id`.
     pub fn take_settled(&mut self) -> alloc::vec::Vec<crate::iface::Settled> {
         self.inner.neighbor_cache.take_settled()
+    }
+
+    /// Lynux: the neighbors.
+    pub fn neighbors(&mut self) -> &mut crate::iface::Neighbors {
+        &mut self.inner.neighbor_cache
     }
 
     /// Transmit packets queued in the sockets.
@@ -1170,7 +1171,7 @@ impl InterfaceInner {
         // Lynux: the way there depends on the packet; `addr` is a hop.
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         if self.routes.policy.is_some() {
-            return self.noarp.is_some() || self.neighbor_cache.lookup(addr, self.now).found();
+            return self.noarp.is_some() || self.neighbor_cache.found(addr);
         }
         if self.discards(addr) || self.has_ip_addr(*addr) {
             return true;
@@ -1180,9 +1181,9 @@ impl InterfaceInner {
             Some(via) if self.noarp.is_some() || via.is_broadcast() || via.is_multicast() => true,
             Some(_routed_addr) => match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
-                Medium::Ethernet => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
+                Medium::Ethernet => self.neighbor_cache.found(&_routed_addr),
                 #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
+                Medium::Ieee802154 => self.neighbor_cache.found(&_routed_addr),
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => true,
             },
@@ -1284,25 +1285,20 @@ impl InterfaceInner {
 
         // Lynux: a packet for an address that is asked for doesn't stay in its
         // socket: it goes to the device, to wait there (`waiting_id`).
-        if let Some(to) = self.neighbor_cache.behind(&dst_addr) {
-            return Ok((to.into(), tx_token));
-        }
-        if let NeighborAnswer::Found(to) = self.neighbor_cache.lookup(&dst_addr, self.now) {
-            return Ok((to, tx_token));
-        }
         let by = self.routes.flow.and_then(|f| f.src);
-        let to = self.neighbor_cache.ask(dst_addr, by, self.now);
+        let to = self.neighbor_cache.resolve(dst_addr, by, self.now);
         Ok((to.into(), tx_token))
     }
 
     /// Lynux: ask for `dst_addr`, by the address of the packet that waits if
-    /// that is one of ours (arp_solicit, ndisc_solicit).
+    /// that is one of ours: all, or the one it was last (`at`; arp_solicit,
+    /// ndisc_solicit).
     fn ask<Tx: TxToken>(
         &mut self,
         tx_token: Tx,
         dst_addr: IpAddress,
         by: Option<IpAddress>,
-        fragmenter: &mut Fragmenter,
+        at: Option<EthernetAddress>,
     ) -> Result<(), DispatchError> {
         let asker =
             by.filter(|s| !s.is_unspecified() && !self.is_loopback(s) && self.has_ip_addr(*s));
@@ -1324,13 +1320,13 @@ impl InterfaceInner {
                             .get_source_address_ipv4(&dst_addr)
                             .ok_or(DispatchError::NoRoute)?,
                     },
-                    target_hardware_addr: EthernetAddress::BROADCAST,
+                    target_hardware_addr: EthernetAddress([0; 6]),
                     target_protocol_addr: dst_addr,
                 };
 
                 if let Err(e) =
                     self.dispatch_ethernet(tx_token, arp_repr.buffer_len(), |mut frame| {
-                        frame.set_dst_addr(EthernetAddress::BROADCAST);
+                        frame.set_dst_addr(at.unwrap_or(EthernetAddress::BROADCAST));
                         frame.set_ethertype(EthernetProtocol::Arp);
 
                         arp_repr.emit(&mut ArpPacket::new_unchecked(frame.payload_mut()))
@@ -1353,23 +1349,33 @@ impl InterfaceInner {
                     lladdr: Some(self.hardware_addr.into()),
                 });
 
-                let packet = Packet::new_ipv6(
-                    Ipv6Repr {
-                        src_addr: match asker {
-                            Some(IpAddress::Ipv6(a)) => a,
-                            _ => self.get_source_address_ipv6(&dst_addr),
-                        },
-                        dst_addr: dst_addr.solicited_node(),
-                        next_header: IpProtocol::Icmpv6,
-                        payload_len: solicit.buffer_len(),
-                        hop_limit: 0xff,
+                let group = dst_addr.solicited_node();
+                let ip_repr = Ipv6Repr {
+                    src_addr: match asker {
+                        Some(IpAddress::Ipv6(a)) => a,
+                        _ => self.get_source_address_ipv6(&dst_addr),
                     },
-                    IpPayload::Icmpv6(solicit),
-                );
-
-                if let Err(e) =
-                    self.dispatch_ip(tx_token, PacketMeta::default(), packet, fragmenter)
-                {
+                    dst_addr: at.map_or(group, |_| dst_addr),
+                    next_header: IpProtocol::Icmpv6,
+                    payload_len: solicit.buffer_len(),
+                    hop_limit: 0xff,
+                };
+                let b = group.octets();
+                let to = at.unwrap_or(EthernetAddress([0x33, 0x33, b[12], b[13], b[14], b[15]]));
+                let len = ip_repr.buffer_len() + solicit.buffer_len();
+                let caps = self.caps.checksum.clone();
+                if let Err(e) = self.dispatch_ethernet(tx_token, len, |mut frame| {
+                    frame.set_dst_addr(to);
+                    frame.set_ethertype(EthernetProtocol::Ipv6);
+                    let mut packet = Ipv6Packet::new_unchecked(frame.payload_mut());
+                    ip_repr.emit(&mut packet);
+                    solicit.emit(
+                        &ip_repr.src_addr,
+                        &ip_repr.dst_addr,
+                        &mut Icmpv6Packet::new_unchecked(packet.payload_mut()),
+                        &caps,
+                    );
+                }) {
                     net_debug!("Failed to dispatch NDISC solicit: {:?}", e);
                     return Err(DispatchError::NeighborPending);
                 }
@@ -1380,11 +1386,6 @@ impl InterfaceInner {
         }
 
         Ok(())
-    }
-
-    fn flush_neighbor_cache(&mut self) {
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-        self.neighbor_cache.flush()
     }
 
     fn dispatch_ip<Tx: TxToken>(

@@ -180,6 +180,13 @@ pub struct TxQueue {
     notes: VecDeque<(u64, bool, Sent)>,
     /// Frames for neighbours that haven't answered yet, by `waiting_id`.
     waiting: alloc::collections::BTreeMap<u32, VecDeque<Vec<u8>>>,
+    /// The size of all of them.
+    held: usize,
+}
+
+/// What a frame that waits counts for (about its truesize).
+fn held_size(f: &[u8]) -> usize {
+    f.len() + 768
 }
 
 /// An IPv4 frame?
@@ -214,18 +221,24 @@ impl TxQueue {
 }
 
 impl TxQueue {
-    /// Whether an outgoing frame must be looped back instead of sent:
-    /// unicast to our own MAC, or an ARP request for one of our addresses.
     /// Keep a frame until its neighbour answers (__neigh_event_send): as many
-    /// as fit unres_qlen_bytes, without the oldest.
+    /// as fit unres_qlen_bytes, without the oldest. All together get no more
+    /// than `ALL`; on Linux it is the sockets' send buffers that end it.
     fn hold(&mut self, id: u32, frame: Vec<u8>) {
         const ROOM: usize = 212992;
+        const ALL: usize = 4 << 20;
+        let size = held_size(&frame);
+        if self.held + size > ALL {
+            return;
+        }
         let q = self.waiting.entry(id).or_default();
         q.push_back(frame);
-        let size = |f: &Vec<u8>| f.len() + 768;
-        let mut all: usize = q.iter().map(size).sum();
+        self.held += size;
+        let mut all: usize = q.iter().map(|f| held_size(f)).sum();
         while all > ROOM && q.len() > 1 {
-            all -= q.pop_front().map_or(0, |f| size(&f));
+            let size = q.pop_front().map_or(0, |f| held_size(&f));
+            all -= size;
+            self.held -= size;
         }
     }
 
@@ -233,6 +246,7 @@ impl TxQueue {
     /// it didn't answer, take them.
     pub fn settle(&mut self, id: u32, to: Option<[u8; 6]>) -> VecDeque<Vec<u8>> {
         let q = self.waiting.remove(&id).unwrap_or_default();
+        self.held -= q.iter().map(|f| held_size(f)).sum::<usize>();
         let Some(to) = to else {
             return q;
         };
@@ -259,6 +273,8 @@ impl TxQueue {
         }
     }
 
+    /// Whether an outgoing frame must be looped back instead of sent:
+    /// unicast to our own MAC, or an ARP request for one of our addresses.
     fn is_loop(&self, f: &[u8]) -> bool {
         if f.len() < 14 {
             return false;
@@ -366,8 +382,6 @@ impl TxQueue {
 }
 
 impl VirtioNet {
-    /// Set the IPv4 addresses whose ARP requests are answered locally, and
-    /// announce them.
     /// TCP resets received since the last call.
     pub fn take_rsts(&mut self) -> Vec<(IpAddress, u16, u16)> {
         core::mem::take(&mut self.tx.rsts)
@@ -471,6 +485,7 @@ impl VirtioNet {
                 popped: 0,
                 notes: VecDeque::new(),
                 waiting: Default::default(),
+                held: 0,
                 sent: Sent::default(),
             },
         }
@@ -536,6 +551,7 @@ impl VirtioNet {
                     popped: 0,
                     notes: VecDeque::new(),
                     waiting: Default::default(),
+                    held: 0,
                     sent: Sent::default(),
                 },
             })

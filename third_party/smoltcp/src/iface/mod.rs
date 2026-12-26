@@ -27,7 +27,8 @@ pub use self::interface::{
 };
 
 pub use self::choose::Choose;
-pub use self::neighbor::{Settled, waiting_id};
+pub use self::neighbor::{Neighbor, Neighbors, Outcome, Refused, Settled, Told, Update, waiting_id};
+pub use self::neighbor::{LEARNED, MANAGED, ROUTER, nud};
 pub use self::route::{PacketFlow, Policy, Route, RouteTableFull, Routes, spread};
 #[cfg(feature = "proto-ipv6-slaac")]
 pub use self::slaac::Slaac;
