@@ -1082,7 +1082,10 @@ pub fn exec() {
 /// finish, but not run any more.
 pub fn exit() {
     let t = crate::task::current();
-    let last = t.process.threads.lock().len() == 1;
+    // Of threads that end together the last to say so sees to all requests.
+    t.left_uring.store(true, Ordering::SeqCst);
+    let left = |o: &Arc<crate::task::Task>| o.left_uring.load(Ordering::SeqCst);
+    let last = t.process.threads.lock().iter().all(left);
     let its = |s: &Sqe| s.own() && (last || s.tid == t.tid);
     let tracked = |p: &Pending| {
         let ring = |f: &Arc<File>| f.node.as_any().is::<Ring>();
@@ -2293,14 +2296,13 @@ impl Ring {
 
     /// Complete `sqe` with `res`, then continue its chain: a failed link
     /// (or short read/write) cancels the rest unless hard-linked.
-    fn finish(
+    fn done(
         &self,
         sqe: Sqe,
         (res, flags): (i32, u32),
         mut chain: VecDeque<Sqe>,
-        deferred: &mut VecDeque<VecDeque<Sqe>>,
         link_timeout: Option<u64>,
-    ) {
+    ) -> VecDeque<Sqe> {
         {
             let mut i = self.inner.lock();
             if !(res >= 0 && sqe.flags & SQE_CQE_SKIP_SUCCESS != 0) {
@@ -2322,9 +2324,20 @@ impl Ring {
                 }
             }
         }
-        if !chain.is_empty() {
-            self.run_chain(chain, deferred, true, None);
-        }
+        chain
+    }
+
+    /// `done`, and run what is left of the chain.
+    fn finish(
+        &self,
+        sqe: Sqe,
+        r: (i32, u32),
+        chain: VecDeque<Sqe>,
+        deferred: &mut VecDeque<VecDeque<Sqe>>,
+        link_timeout: Option<u64>,
+    ) {
+        let rest = self.done(sqe, r, chain, link_timeout);
+        self.run_chain(rest, deferred, true, None);
     }
 
     /// Run a chain until it finishes, is deferred (io-wq class), or waits.
@@ -2332,66 +2345,66 @@ impl Ring {
         &self,
         mut chain: VecDeque<Sqe>,
         deferred: &mut VecDeque<VecDeque<Sqe>>,
-        now: bool,
-        held: Option<Arc<File>>,
+        mut now: bool,
+        mut held: Option<Arc<File>>,
     ) {
-        let Some(mut sqe) = chain.pop_front() else {
-            return;
-        };
-        if !now || sqe.gone || sqe.leaving {
-            // io_prep: errors found preparing the request fail it inline.
-            let worker = |punt| punt || sqe.flags & SQE_ASYNC != 0 || may_sleep(sqe.opcode);
-            let ok = match self.prep(&sqe) {
-                _ if sqe.gone => Err(EFAULT),
-                Ok(punt) if sqe.leaving && worker(punt) => Err(ECANCELED),
-                r => r,
-            };
-            match ok {
-                Err(e) => {
-                    let lt = match chain.front() {
-                        Some(t) if t.opcode == OP_LINK_TIMEOUT => {
-                            chain.pop_front().map(|t| t.user_data)
-                        }
-                        _ => None,
-                    };
-                    self.finish(sqe, (-e.0, 0), chain, deferred, lt);
-                    return;
-                }
-                Ok(punt) if punt || sqe.flags & SQE_ASYNC != 0 => {
-                    chain.push_front(sqe);
-                    deferred.push_back(chain);
-                    return;
-                }
-                Ok(_) => {}
-            }
-        }
-        // A LINK_TIMEOUT right behind this request bounds its wait.
-        let link_timeout = match chain.front() {
-            Some(t) if t.opcode == OP_LINK_TIMEOUT => chain.pop_front(),
-            _ => None,
-        };
-        match self.issue(&mut sqe, held) {
-            Outcome::Done(r, flags) => self.finish(
-                sqe,
-                (r, flags),
-                chain,
-                deferred,
-                link_timeout.map(|t| t.user_data),
-            ),
-            Outcome::Later(w) => {
-                let mut i = self.inner.lock();
-                if let Some(t) = link_timeout {
-                    match t.deadline() {
-                        Ok(at) => {
-                            let w = Wait::Timeout(Some(at), None);
-                            let mut p = Pending::new(t, w, VecDeque::new());
-                            p.guards = sqe.uid;
-                            i.pending.push(p);
-                        }
-                        Err(e) => self.post(&mut i, t.user_data, -e.0, 0),
+        // A loop: chains may be as long as the ring.
+        while let Some(mut sqe) = chain.pop_front() {
+            if !now || sqe.gone || sqe.leaving {
+                // io_prep: errors found preparing the request fail it inline.
+                let worker = |punt| punt || sqe.flags & SQE_ASYNC != 0 || may_sleep(sqe.opcode);
+                let ok = match self.prep(&sqe) {
+                    _ if sqe.gone => Err(EFAULT),
+                    Ok(punt) if sqe.leaving && worker(punt) => Err(ECANCELED),
+                    r => r,
+                };
+                match ok {
+                    Err(e) => {
+                        let lt = match chain.front() {
+                            Some(t) if t.opcode == OP_LINK_TIMEOUT => {
+                                chain.pop_front().map(|t| t.user_data)
+                            }
+                            _ => None,
+                        };
+                        chain = self.done(sqe, (-e.0, 0), chain, lt);
+                        (now, held) = (true, None);
+                        continue;
                     }
+                    Ok(punt) if punt || sqe.flags & SQE_ASYNC != 0 => {
+                        chain.push_front(sqe);
+                        deferred.push_back(chain);
+                        return;
+                    }
+                    Ok(_) => {}
                 }
-                i.pending.push(Pending::new(sqe, w, chain));
+            }
+            // A LINK_TIMEOUT right behind this request bounds its wait.
+            let link_timeout = match chain.front() {
+                Some(t) if t.opcode == OP_LINK_TIMEOUT => chain.pop_front(),
+                _ => None,
+            };
+            match self.issue(&mut sqe, held.take()) {
+                Outcome::Done(r, flags) => {
+                    let lt = link_timeout.map(|t| t.user_data);
+                    chain = self.done(sqe, (r, flags), chain, lt);
+                    now = true;
+                }
+                Outcome::Later(w) => {
+                    let mut i = self.inner.lock();
+                    if let Some(t) = link_timeout {
+                        match t.deadline() {
+                            Ok(at) => {
+                                let w = Wait::Timeout(Some(at), None);
+                                let mut p = Pending::new(t, w, VecDeque::new());
+                                p.guards = sqe.uid;
+                                i.pending.push(p);
+                            }
+                            Err(e) => self.post(&mut i, t.user_data, -e.0, 0),
+                        }
+                    }
+                    i.pending.push(Pending::new(sqe, w, chain));
+                    return;
+                }
             }
         }
     }
@@ -2426,6 +2439,10 @@ impl Ring {
 
     /// `task_work`: as task work (no multishot re-fires, see `ready`).
     fn run_pending(&self, task_work: bool) {
+        working(|| self.run_ready(task_work))
+    }
+
+    fn run_ready(&self, task_work: bool) {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let mut deferred = VecDeque::new();
@@ -2502,15 +2519,15 @@ impl Ring {
                     if next.guards != 0 {
                         let guarded = {
                             let mut i = self.inner.lock();
-                            self.post(&mut i, next.sqe.user_data, etime, 0);
                             // One woken meanwhile has its result.
-                            (i.pending.iter())
-                                .position(|p| {
-                                    p.sqe.uid == next.guards
-                                        && !matches!(&p.wait,
-                                            Wait::Futex(h) if h.stop().is_some())
-                                })
-                                .map(|k| i.pending.remove(k))
+                            let k = i.pending.iter().position(|p| {
+                                p.sqe.uid == next.guards
+                                    && !matches!(&p.wait,
+                                        Wait::Futex(h) if h.stop().is_some())
+                            });
+                            let r = if k.is_some() { etime } else { -ENOENT.0 };
+                            self.post(&mut i, next.sqe.user_data, r, 0);
+                            k.map(|k| i.pending.remove(k))
                         };
                         if let Some(p) = guarded {
                             let c = -ECANCELED.0;
@@ -2702,8 +2719,10 @@ impl Node for Ring {
         Err(EINVAL)
     }
     fn poll(&self) -> u16 {
-        // Without the lock when another ring asks, or this one.
-        if !crate::task::current().uring_check.load(Ordering::Relaxed) {
+        // Without the lock when another ring asks, or this one; and io_uring
+        // work doesn't lead to more, that could go on without end.
+        let t = crate::task::current();
+        if !t.uring_check.load(Ordering::Relaxed) && !t.in_uring.load(Ordering::Relaxed) {
             self.progress();
         }
         let mut m = 0;

@@ -183,6 +183,8 @@ pub struct Task {
     pub in_uring: AtomicBool,
     /// Used io_uring: its rings are looked for.
     pub uses_uring: AtomicBool,
+    /// Ending: past `io_uring::exit`'s start.
+    pub left_uring: AtomicBool,
     /// Checking what a ring waits for, with its lock held.
     pub uring_check: AtomicBool,
     /// A limited cgroup crossed a charge batch: check memory.max before
@@ -710,6 +712,7 @@ pub fn new_task(
         notify: AtomicBool::new(false),
         in_uring: AtomicBool::new(false),
         uses_uring: AtomicBool::new(false),
+        left_uring: AtomicBool::new(false),
         uring_check: AtomicBool::new(false),
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),

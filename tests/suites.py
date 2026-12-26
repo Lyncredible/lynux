@@ -4515,6 +4515,31 @@ def register(test):
         '  ring closed, still waiting 0',
         'TEST PASS uringwait',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Long io_uring chains, and requests that wait for their own ring. Output as Linux 7.0's.
+    test("uringdeep", "init=/tests/uringdeep", [
+        'case: a chain',
+        '  linked, 10: 10 of 0',
+        '  hard linked, failing, 10: 10 of -9',
+        '  behind a counted timeout, 10: 12 of 0',
+        '  linked, 100: 100 of 0',
+        '  hard linked, failing, 100: 100 of -9',
+        '  behind a counted timeout, 100: 102 of 0',
+        '  linked, 1000: 1000 of 0',
+        '  hard linked, failing, 1000: 1000 of -9',
+        '  behind a counted timeout, 1000: 1002 of 0',
+        '  linked, 4000: 4000 of 0',
+        '  hard linked, failing, 4000: 4000 of -9',
+        '  behind a counted timeout, 4000: 4002 of 0',
+        'case: polls of the ring itself, linked to more',
+        '  polls, 10: 1 of 0 30 of 1',
+        '  polls, 100: 1 of 0 300 of 1',
+        '  polls, 1000: 1 of 0 3000 of 1',
+        'case: waits for an epoll file with the ring',
+        '  epoll waits, 10: 1 of 0 10 of 1',
+        '  epoll waits, 100: 1 of 0 100 of 1',
+        '  epoll waits, 1000: 1 of 0 1000 of 1',
+        'TEST PASS uringdeep',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # io_uring never blocks its submitter. Output as Linux 7.0's.
     test("uringfirst", "init=/tests/uringfirst", [
         'case: stream',
