@@ -365,6 +365,8 @@ pub struct Stats {
     pub last_ack_recv: Option<Instant>,
     /// The peer was given up, unheard for too long.
     pub gave_up: bool,
+    /// Data came that nobody would read: the peer was reset.
+    pub cut: bool,
     /// Negotiated, once `opened`.
     pub opened: bool,
     pub timestamps: bool,
@@ -643,6 +645,12 @@ pub struct Socket<'a> {
     /// Lynux: since when nothing was answered: the first SYN, or the first
     /// time data went again (retrans_stamp).
     unheard_since: Option<Instant>,
+    /// Lynux: nothing more is read (RCV_SHUTDOWN): once our half is closed
+    /// too, new data is answered with a reset.
+    pub rx_shut: bool,
+    /// Lynux: see `close_orphan`; and when the wait ends.
+    fin_wait: Option<Option<Duration>>,
+    fin_at: Option<Instant>,
     /// Lynux: used in place of `keep_alive`, and when it looks next.
     keep: Option<Keep>,
     keep_at: Option<Instant>,
@@ -801,6 +809,9 @@ impl<'a> Socket<'a> {
             keep_alive: None,
             limits: Limits::default(),
             unheard_since: None,
+            rx_shut: false,
+            fin_wait: None,
+            fin_at: None,
             keep: None,
             keep_at: None,
             hop_limit: None,
@@ -1111,6 +1122,34 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: whether the peer was reset for data nobody would read.
+    pub fn was_cut(&self) -> bool {
+        self.stats.cut
+    }
+
+    /// Lynux: `close` for a socket its program is done with. `fin_wait`: how
+    /// long the peer may take to close its half once it has our FIN
+    /// (tcp_fin_time), or None to reset it at once.
+    pub fn close_orphan(&mut self, now: Instant, fin_wait: Option<Duration>) {
+        self.close();
+        self.rx_shut = true;
+        self.fin_wait = Some(fin_wait);
+        if self.state == State::FinWait2 {
+            match fin_wait {
+                Some(_) => self.wait_for_fin(now),
+                None => self.abort(),
+            }
+        }
+    }
+
+    fn wait_for_fin(&mut self, now: Instant) {
+        if let Some(Some(wait)) = self.fin_wait {
+            // At least 3.5 RTOs.
+            let least = Duration::from_millis(self.rtte.rto as u64 * 7 / 2);
+            self.fin_at = Some(now + wait.max(least));
+        }
+    }
+
     /// Lynux: whether the peer was given up, unheard for too long.
     pub fn gave_up(&self) -> bool {
         self.stats.gave_up
@@ -1297,6 +1336,8 @@ impl<'a> Socket<'a> {
         self.challenge_ack_timer = Instant::from_secs(0);
         self.keep_at = None;
         self.unheard_since = None;
+        self.rx_shut = false;
+        (self.fin_wait, self.fin_at) = (None, None);
         (self.tail_at, self.tail_due, self.tail_high) = (None, false, None);
         self.tsval_generator = self.tsval_wanted;
         self.last_remote_tsval = 0;
@@ -2396,6 +2437,19 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        // Lynux: data nobody will read, or a peer that needn't be waited for
+        // (TCPABORTONDATA, TCPABORTONLINGER).
+        if matches!(self.state, State::FinWait1 | State::FinWait2) && control != TcpControl::Rst {
+            let unread = self.rx_shut && !payload.is_empty();
+            let done = self.fin_wait == Some(None) && (ack_of_fin || self.state == State::FinWait2);
+            if unread || done {
+                self.stats.cut = unread;
+                self.set_state(State::Closed);
+                self.tuple = None;
+                return Some(Self::rst_reply(ip_repr, repr));
+            }
+        }
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
@@ -2529,6 +2583,7 @@ impl<'a> Socket<'a> {
             (State::FinWait1, TcpControl::None) => {
                 if ack_of_fin {
                     self.set_state(State::FinWait2);
+                    self.wait_for_fin(cx.now());
                 }
             }
 
@@ -2803,6 +2858,11 @@ impl<'a> Socket<'a> {
             tcp_trace!("stopping zero-window-probe timer");
             self.stats.probe_backoff = 0;
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+            if self.remote_last_seq != self.local_seq_no {
+                // What went before the window closed may be lost, as the FIN.
+                let rto = self.rtte.retransmission_timeout();
+                self.timer.set_for_retransmit(cx.now(), rto);
+            }
         }
 
         let payload_len = payload.len();
@@ -3128,6 +3188,13 @@ impl<'a> Socket<'a> {
         self.congestion_controller
             .inner_mut()
             .pre_transmit(cx.now());
+
+        // Lynux: the peer keeps its half open (tcp_fin_timeout).
+        if self.state == State::FinWait2 && self.fin_at.is_some_and(|at| cx.now() >= at) {
+            self.set_state(State::Closed);
+            self.tuple = None;
+            return Ok(());
+        }
 
         let keep_due = self.keep_due(cx.now());
         // tcp_write_timeout, and tcp_probe_timer: so many probes weren't
@@ -3663,6 +3730,10 @@ impl<'a> Socket<'a> {
                 delayed_ack_poll_at,
                 keep_poll_at,
                 self.tail_at.map_or(PollAt::Ingress, PollAt::Time),
+                match self.fin_at {
+                    Some(at) if self.state == State::FinWait2 => PollAt::Time(at),
+                    _ => PollAt::Ingress,
+                },
             ]
             .iter()
                 .min()

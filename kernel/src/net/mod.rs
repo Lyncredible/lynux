@@ -68,9 +68,7 @@ pub struct Stack {
     pub iface: Interface,
     pub dev: virtio::VirtioNet,
     pub sockets: SocketSet<'static>,
-    /// Closed-by-user TCP sockets finishing their shutdown, with the 127/8
-    /// addresses they still hold.
-    orphans: Vec<(SocketHandle, Vec<Ipv4Addr>)>,
+    orphans: Vec<Orphan>,
     /// Addresses in lo's subnets held by sockets: the stack takes them as its
     /// own (not shown on lo) while lo is up with the subnet and there is room.
     lo_extra: alloc::collections::BTreeMap<[u8; 4], Hold>,
@@ -963,6 +961,14 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
+/// A TCP socket closed by its program that is finishing its shutdown.
+struct Orphan {
+    h: SocketHandle,
+    /// The 127/8 addresses it still holds.
+    held: Vec<Ipv4Addr>,
+    who: (u32, bool),
+}
+
 impl Stack {
     /// A listener is gone: reset the connections nobody accepted.
     pub(crate) fn drop_listener(&mut self, ino: u64) {
@@ -978,7 +984,7 @@ impl Stack {
                 self.sockets.remove(h);
             } else {
                 t.abort();
-                self.orphan(h, Vec::new()); // until the RST is out
+                self.orphan(h, Vec::new(), (0, false)); // until the RST is out
             }
         }
     }
@@ -1203,8 +1209,19 @@ impl Stack {
     }
 
     /// An orphaned TCP socket keeps `held` until its shutdown is done.
-    pub(crate) fn orphan(&mut self, h: SocketHandle, held: Vec<Ipv4Addr>) {
-        self.orphans.push((h, held));
+    /// `who`: its owner, and whether it is an IPv6 one.
+    pub(crate) fn orphan(&mut self, h: SocketHandle, held: Vec<Ipv4Addr>, who: (u32, bool)) {
+        self.orphans.push(Orphan { h, held, who });
+    }
+
+    /// The connections closed by their programs that aren't over, with their
+    /// owners.
+    pub(crate) fn orphans(
+        &self,
+        v6: bool,
+    ) -> impl Iterator<Item = (&smoltcp::socket::tcp::Socket<'static>, u32)> {
+        let these = self.orphans.iter().filter(move |o| o.who.1 == v6);
+        these.map(|o| (self.sockets.get(o.h), o.who.0))
     }
 
     /// Send what waited for neighbours that have answered; what waited for
@@ -1378,7 +1395,7 @@ impl Stack {
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
         let mut freed = Vec::new();
-        self.orphans.retain_mut(|(h, held)| {
+        self.orphans.retain_mut(|Orphan { h, held, .. }| {
             let s = socks.get::<smoltcp::socket::tcp::Socket>(*h);
             if matches!(
                 s.state(),

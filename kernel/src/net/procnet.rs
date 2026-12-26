@@ -45,6 +45,24 @@ impl Row {
     }
 }
 
+/// Linux's number for a TCP state (TCP_ESTABLISHED...); none once closed.
+pub(super) fn tcp_code(state: smoltcp::socket::tcp::State) -> Option<u8> {
+    use smoltcp::socket::tcp::State::*;
+    Some(match state {
+        Established => 1,
+        SynSent => 2,
+        SynReceived => 3,
+        FinWait1 => 4,
+        FinWait2 => 5,
+        TimeWait => 6,
+        CloseWait => 8,
+        LastAck => 9,
+        Listen => 0x0a,
+        Closing => 0x0b,
+        Closed => return None,
+    })
+}
+
 /// An address as Linux prints it: each 32-bit word in host (little-endian)
 /// order; IPv4 peers of an IPv6 socket as v4-mapped.
 pub(super) fn hex(a: IpAddress, v6: bool) -> String {
@@ -88,7 +106,26 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
         (false, false) => 127,
     };
     pad(&mut out, width);
-    let rows: Vec<Row> = socks.iter().filter_map(|s| s.proc_row()).collect();
+    let mut rows: Vec<Row> = socks.iter().filter_map(|s| s.proc_row()).collect();
+    if stream {
+        // Those closed by their programs have no inode.
+        rows.extend(ns.with(|s| {
+            let row = |(t, uid): (&smoltcp::socket::tcp::Socket, u32)| {
+                // Linux keeps only a stub of those waiting for a FIN.
+                let stub = t.state() == smoltcp::socket::tcp::State::FinWait2;
+                Some(Row {
+                    local: t.local_endpoint()?,
+                    remote: t.remote_endpoint()?,
+                    state: tcp_code(t.state())?,
+                    tx: t.send_queue(),
+                    rx: t.recv_queue(),
+                    uid: if stub { 0 } else { uid },
+                    ino: 0,
+                })
+            };
+            s.orphans(v6).filter_map(row).collect::<Vec<_>>()
+        }));
+    }
     drop(socks);
     for (i, r) in rows.iter().enumerate() {
         let w = if stream { 4 } else { 5 };
