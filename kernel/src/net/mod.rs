@@ -100,8 +100,6 @@ pub struct Stack {
     /// a socket is added or retuned (see tcp_timeouts).
     pub user_to: alloc::collections::BTreeMap<SocketHandle, u64>,
     others: neigh::Others,
-    /// This host's addresses on interfaces other than lo.
-    off_lo: Vec<IpAddress>,
 }
 
 /// A TCP listener's sockets: a few spares in Listen state plus connections
@@ -112,6 +110,7 @@ pub struct ListenQ {
     pub only: Option<smoltcp::wire::IpVersion>,
     pub tune: socket::Tune,
     pub member: alloc::sync::Arc<reuse::Member>,
+    pub place: smoltcp::iface::Place,
     /// listen(2) backlog: connections queued before further SYNs are dropped.
     pub max: usize,
     pub handles: Vec<SocketHandle>,
@@ -313,7 +312,6 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         orphans: Vec::new(),
         lo_extra: alloc::collections::BTreeMap::new(),
         others: neigh::Others::new(),
-        off_lo: Vec::new(),
         routes_made: 0,
         addrs_made: 0,
         ends: alloc::collections::VecDeque::new(),
@@ -542,7 +540,7 @@ impl NetNs {
                     }
                 }
             });
-            s.off_lo = off_lo;
+            s.iface.set_off_lo(off_lo);
             s.dev.set_local(v4, v6, broadcast);
             let to = HardwareAddress::Ethernet(EthernetAddress(virtio::OWN));
             s.iface.set_noarp(noarp.then_some(to));
@@ -789,6 +787,12 @@ impl NetNs {
         }
     }
 
+    /// Whether `ip` is this host's, but sent to by `oif` leaves for the wire,
+    /// where nobody has it.
+    pub fn astray(&self, ip: IpAddress, oif: u32) -> bool {
+        oif != 0 && !self.is_loopback_link(oif) && self.is_local(ip) && self.owner(ip) != Some(oif)
+    }
+
     /// The interface that `ip` is a broadcast address of: an up one with
     /// that address range, or the default route's for 255.255.255.255.
     pub fn broadcast_dev(&self, ip: Ipv4Addr) -> Option<u32> {
@@ -999,6 +1003,7 @@ impl Stack {
                 }
                 t.set_only(q.only);
                 t.set_listener(q.member.ino);
+                t.set_device(q.member.device.clone());
                 let h = socks.add(t);
                 q.tune.note_user_timeout(user_to, h);
                 q.handles.push(h);
@@ -1009,6 +1014,8 @@ impl Stack {
                 at: q.ep,
                 only: q.only,
                 id: q.member.ino,
+                device: q.member.device.clone(),
+                place: q.place,
                 choose: q.member.clone(),
             }));
     }
@@ -1191,7 +1198,7 @@ impl Stack {
             };
             e.came_by_lo = matches!(m.src, IpAddress::Ipv4(a) if a.is_loopback())
                 || self.iface.ip_addrs().iter().any(|c| c.address() == m.src);
-            e.own_on_lo = e.came_by_lo && !self.off_lo.contains(&e.from.addr);
+            e.own_on_lo = e.came_by_lo && !self.iface.off_lo().contains(&e.from.addr);
             any |= self.raw_error(&e);
             if e.for_ping() {
                 continue;

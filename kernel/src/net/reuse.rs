@@ -9,6 +9,7 @@ use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use smoltcp::iface::{Device, Place};
 use smoltcp::wire::{IpAddress, IpRepr};
 
 /// What chooses instead of the hash: gives an index in the group.
@@ -31,17 +32,30 @@ pub struct Member {
     pub uid: u32,
     /// AF_INET6
     pub v6: bool,
+    /// The interface it is bound to.
+    pub device: Device,
     group: SpinLock<Option<Arc<SpinLock<Group>>>>,
 }
 
 impl Member {
-    pub fn new(ino: u64, uid: u32, v6: bool) -> Arc<Member> {
+    pub fn new(ino: u64, uid: u32, v6: bool, device: Device) -> Arc<Member> {
         Arc::new(Member {
             ino,
             uid,
             v6,
+            device,
             group: SpinLock::new(None),
         })
+    }
+
+    /// Its place among those on its port, from now on.
+    pub fn place(&self) -> Place {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        Place {
+            v4: !self.v6,
+            shared: self.group.lock().is_some(),
+            seq: SEQ.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// Its group, a new one if it has none (reuseport_alloc).

@@ -26,7 +26,8 @@ pub use self::interface::{
     Config, Interface, InterfaceInner as Context, PollIngressSingleResult, PollResult,
 };
 
-pub use self::choose::Choose;
+pub(crate) use self::choose::find;
+pub use self::choose::{Choose, Device, Place};
 pub use self::neighbor::{Neighbor, Neighbors, Outcome, Params, Refused, Settled, Told, Update, waiting_id};
 pub use self::neighbor::{LEARNED, MANAGED, ROUTER, nud};
 pub use self::route::{PacketFlow, Policy, Route, RouteTableFull, Routes, spread};

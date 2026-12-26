@@ -135,7 +135,7 @@ pub struct Socket<'a> {
     /// Lynux: the peer and local address of a connected socket.
     peer: Option<(IpEndpoint, Option<IpAddress>)>,
     /// Lynux: which of equally good sockets gets a datagram: the highest.
-    rank: u64,
+    pub(crate) place: crate::iface::Place,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -146,6 +146,8 @@ pub struct Socket<'a> {
     pub(crate) choose: Option<(u64, Chooser)>,
     /// Lynux: see `unbind`.
     unbound: bool,
+    /// Lynux: see `set_device`.
+    pub(crate) device: crate::iface::Device,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -158,13 +160,14 @@ impl<'a> Socket<'a> {
         Socket {
             endpoint: IpListenEndpoint::default(),
             peer: None,
-            rank: 0,
+            place: Default::default(),
             rx_buffer,
             tx_buffer,
             hop_limit: None,
             only: None,
             choose: None,
             unbound: false,
+            device: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -212,6 +215,11 @@ impl<'a> Socket<'a> {
         self.peer = peer;
     }
 
+    /// Lynux: receive only by this interface.
+    pub fn set_device(&mut self, device: crate::iface::Device) {
+        self.device = device;
+    }
+
     /// Lynux: take datagrams over this IP version only.
     pub fn set_only(&mut self, only: Option<IpVersion>) {
         self.only = only;
@@ -242,9 +250,9 @@ impl<'a> Socket<'a> {
         self.choose.as_ref().map(|c| c.0)
     }
 
-    /// Rank this socket among those that match a datagram equally well.
-    pub fn set_rank(&mut self, rank: u64) {
-        self.rank = rank;
+    /// Lynux: where it is among those that match a datagram equally well.
+    pub fn set_place(&mut self, place: crate::iface::Place) {
+        self.place = place;
     }
 
     /// Return the bound endpoint.
@@ -551,14 +559,15 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
-    /// How well this socket matches a datagram: by local address, then
-    /// peer, then rank (Linux compute_score). None: not at all.
-    pub(crate) fn score(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> Option<(bool, bool, u64)> {
+    /// How well this socket matches a datagram: by local address and peer,
+    /// then as Linux's compute_score has it. None: not at all.
+    pub(crate) fn score(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> Option<((bool, bool), u8)> {
         if !self.accepts(ip_repr, repr) {
             return None;
         }
         let local = self.peer.and_then(|p| p.1).or(self.endpoint.addr);
-        Some((local.is_some(), self.peer.is_some(), self.rank))
+        let score = 4 * (self.device.get() != 0) as u8 + self.place.v4 as u8;
+        Some(((local.is_some(), self.peer.is_some()), score))
     }
 
     pub(crate) fn accepts(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {

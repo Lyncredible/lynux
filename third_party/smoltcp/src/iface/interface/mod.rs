@@ -139,6 +139,8 @@ pub struct InterfaceInner {
     icmp_errors: alloc::vec::Vec<IcmpError>,
     /// Lynux: see `Interface::set_listeners`.
     listeners: alloc::vec::Vec<Listener>,
+    /// Lynux: see `Interface::set_off_lo`.
+    off_lo: alloc::vec::Vec<IpAddress>,
     /// Lynux: see `Interface::set_noarp`.
     noarp: Option<HardwareAddress>,
 
@@ -225,6 +227,25 @@ impl InterfaceInner {
             self.icmp_errors.push(IcmpError { src, message });
         }
     }
+
+    /// Lynux: whether Linux takes a packet to have come by the loopback
+    /// interface (inet_iif, inet6_iif): one to this host itself comes by the
+    /// interface that has the address, to a group by the one it left by.
+    pub(crate) fn came_by_lo(&self, ip: &IpRepr) -> bool {
+        let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        let loopback = |a| match a {
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(a) => a.is_loopback(),
+            #[cfg(feature = "proto-ipv6")]
+            IpAddress::Ipv6(a) => a.is_loopback(),
+        };
+        let own = |a| loopback(a) || self.ip_addrs.iter().any(|c| c.address() == a);
+        if loopback(dst) {
+            return true;
+        }
+        let at = if own(dst) { dst } else { src };
+        own(src) && !self.off_lo.contains(&at)
+    }
 }
 
 /// Lynux: see `Interface::set_listeners`.
@@ -234,6 +255,9 @@ pub struct Listener {
     pub only: Option<IpVersion>,
     /// Of its sockets (`tcp::Socket::set_listener`).
     pub id: u64,
+    /// The interface its connections come by.
+    pub device: crate::iface::Device,
+    pub place: crate::iface::Place,
     /// Among several on one endpoint.
     pub choose: alloc::sync::Arc<dyn crate::iface::Choose>,
 }
@@ -242,6 +266,15 @@ impl Interface {
     /// Lynux: the ICMP errors received since the last call.
     pub fn take_icmp_errors(&mut self) -> alloc::vec::Vec<IcmpError> {
         core::mem::take(&mut self.inner.icmp_errors)
+    }
+
+    /// Lynux: this host's addresses on other interfaces than the loopback one.
+    pub fn set_off_lo(&mut self, addrs: alloc::vec::Vec<IpAddress>) {
+        self.inner.off_lo = addrs;
+    }
+
+    pub fn off_lo(&self) -> &[IpAddress] {
+        &self.inner.off_lo
     }
 
     /// Lynux: neighbors aren't asked for (IFF_NOARP): frames for all of them
@@ -336,6 +369,7 @@ impl Interface {
                 reply_flow: FlowMeta::default(),
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
+                off_lo: alloc::vec::Vec::new(),
                 noarp: None,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
@@ -1068,12 +1102,13 @@ impl InterfaceInner {
     ) -> bool {
         let mut handled_by_raw_socket = false;
 
+        let by_lo = self.came_by_lo(ip_repr);
         // Pass every IP packet to all raw sockets we have registered.
         for raw_socket in sockets
             .items_mut()
             .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
         {
-            if raw_socket.accepts(ip_repr) {
+            if raw_socket.device.takes(by_lo) && raw_socket.accepts(ip_repr) {
                 raw_socket.process(self, ip_repr, ip_payload);
                 handled_by_raw_socket = true;
             }

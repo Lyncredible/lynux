@@ -39,7 +39,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   `peek_slice_at` (SO_PEEK_OFF); `fin_received`,
   `synchronized` and `last_endpoints`.
 - `src/socket/udp.rs`, `src/iface/interface/udp.rs`: `set_peer` and
-  `set_rank`; a datagram goes to the socket that matches best, and one to a
+  `set_place`; a datagram goes to the socket that matches best, and one to a
   broadcast address not to sockets bound to another.
 - `src/iface/route.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: any number
   of routes, `Route::direct`, `Route::source` and `Route::discard` (sent to
@@ -70,6 +70,10 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`: `give_up`, `hears_error` and `soft_error`, for ICMP errors.
 - `src/socket/raw.rs`: `set_ends`, `set_send_only`: what it receives, and so
   whether a protocol nobody hears is answered with an ICMP error.
+- `src/iface/choose.rs`, `src/iface/interface/{mod,tcp,udp}.rs`,
+  `src/socket/{raw,tcp,udp}.rs`: `set_device` (SO_BINDTODEVICE) limits what a
+  socket receives to what `came_by_lo`, or didn't; `find` walks the sockets on
+  a port in Linux's order.
 
 Check against the release:
 

@@ -33,8 +33,9 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        let by_lo = self.came_by_lo(&ip_repr);
         // Lynux: the listener for a new connection (inet_lhash2_lookup): one on
-        // the address, then an IPv4 one, then the newest.
+        // the address, then one on the interface or an IPv4 one, best both.
         let mut listener = None;
         // Without SYN or ACK a segment gets no answer there either.
         if tcp_repr.ack_number.is_none() {
@@ -42,10 +43,14 @@ impl InterfaceInner {
                 l.at.port == tcp_repr.dst_port
                     && l.at.addr.is_none_or(|a| a == dst_addr)
                     && l.only.is_none_or(|v| v == dst_addr.version())
+                    && l.device.takes(by_lo)
             };
-            let score = |l: &&Listener| (l.at.addr.is_some(), l.only.is_some(), l.id);
+            let score = |l: &Listener| (l.device.get() != 0) as u8 + l.place.v4 as u8;
             let all = || self.listeners.iter().filter(takes);
-            if let Some(best) = all().max_by_key(score) {
+            let on = all().any(|l| l.at.addr.is_some());
+            let best = all().filter(|l| l.at.addr.is_some() == on);
+            let best = best.map(|l| (l.place, score(l), l)).collect();
+            if let Some(best) = crate::iface::find(best) {
                 let header = tcp_packet.header_len() as usize;
                 let alike = |id| all().any(|l| l.id == id);
                 let id = (best.choose).choose(&ip_repr, ip_payload, header, &alike);
@@ -58,6 +63,9 @@ impl InterfaceInner {
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
         {
             if tcp_socket.listener().is_some_and(|id| listener != Some(id)) {
+                continue;
+            }
+            if !tcp_socket.device.takes(by_lo) {
                 continue;
             }
             if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {

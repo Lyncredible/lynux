@@ -86,6 +86,8 @@ pub struct Socket<'a> {
     own: Option<IpAddress>,
     peer: Option<IpAddress>,
     send_only: bool,
+    /// Lynux: see `set_device`.
+    pub(crate) device: crate::iface::Device,
     ip_version: Option<IpVersion>,
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
@@ -109,6 +111,7 @@ impl<'a> Socket<'a> {
             own: None,
             peer: None,
             send_only: false,
+            device: Default::default(),
             ip_version,
             ip_protocol,
             rx_buffer,
@@ -352,6 +355,11 @@ impl<'a> Socket<'a> {
     /// Lynux: receive only what is sent to `own` and by `peer`, if given.
     pub fn set_ends(&mut self, own: Option<IpAddress>, peer: Option<IpAddress>) {
         (self.own, self.peer) = (own, peer);
+    }
+
+    /// Lynux: receive only by this interface.
+    pub fn set_device(&mut self, device: crate::iface::Device) {
+        self.device = device;
     }
 
     /// Lynux: receive nothing.

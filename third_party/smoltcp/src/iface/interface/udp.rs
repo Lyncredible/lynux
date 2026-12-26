@@ -28,15 +28,20 @@ impl InterfaceInner {
         {
             // Lynux: the socket that matches best, not the first, or another
             // of its group.
+            let by_lo = self.came_by_lo(&ip_repr);
             let fits: alloc::vec::Vec<_> = (sockets.items().enumerate())
                 .filter_map(|(i, x)| Some((i, UdpSocket::downcast(&x.socket)?)))
+                .filter(|(_, u)| u.device.takes(by_lo))
                 .filter_map(|(i, u)| Some((u.score(&ip_repr, &udp_repr)?, i, u)))
                 .collect();
-            let best = fits.iter().max_by_key(|f| f.0).map(|(score, i, u)| {
+            let most = fits.iter().map(|f| f.0.0).max();
+            let best = fits.iter().filter(|f| Some(f.0.0) == most);
+            let best = best.map(|f| (f.2.place, f.0.1, f)).collect();
+            let best = crate::iface::find(best).map(|(score, i, u)| {
                 // Not if it is connected.
-                let choose = u.choose.as_ref().filter(|_| !score.1);
+                let choose = u.choose.as_ref().filter(|_| !score.0.1);
                 let find = |id| fits.iter().find(|f| f.2.id() == Some(id));
-                let takes = |id| find(id).is_some_and(|f| !f.0.1);
+                let takes = |id| find(id).is_some_and(|f| !f.0.0.1);
                 let id = choose.and_then(|c| c.1.choose(&ip_repr, ip_payload, 8, &takes));
                 id.and_then(find).map_or(*i, |f| f.1)
             });

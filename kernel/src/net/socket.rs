@@ -367,6 +367,7 @@ impl Claim {
                 && e.listening == self.listening
                 && e.reuse & REUSEPORT != 0
                 && (e.who.uid, e.who.v6) == (self.who.uid, self.who.v6)
+                && e.who.device.get() == self.who.device.get()
                 && e.who.ino != self.who.ino
         };
         self.who.join(t.iter().find(alike).map(|e| &*e.who));
@@ -390,6 +391,10 @@ fn clashes(t: &[Claim], n: &Claim) -> bool {
             && e.who.ino != n.who.ino
             && (e.only.is_none() || n.only.is_none() || e.only == n.only)
             && (e.addr.is_none() || n.addr.is_none() || e.addr == n.addr)
+            && match (e.who.device.get(), n.who.device.get()) {
+                (0, _) | (_, 0) => true,
+                (a, b) => a == b,
+            }
             && !compatible(e, n)
     })
 }
@@ -1155,6 +1160,7 @@ impl InetSocket {
         };
         let ino = crate::fs::procfs_ino();
         let timeouts = super::timeout::Timeouts::default();
+        let device = timeouts.opts.bound.clone();
         let errors = Arc::new(super::icmperr::Errors::new(v6, &timeouts.opts));
         let s = Arc::new(InetSocket {
             _live: super::SockLive::new(),
@@ -1165,14 +1171,14 @@ impl InetSocket {
             st: SpinLock::new(St::default()),
             ino,
             ns: ns.clone(),
-            member: Member::new(ino, uid, v6),
+            member: Member::new(ino, uid, v6, device.clone()),
             filter,
             errors,
             shut_rd: Default::default(),
             shut_wr: Default::default(),
             lo: Default::default(),
             epoch: Default::default(),
-            mc: super::mcast::Mc::new(ns.id, !stream && !v6),
+            mc: super::mcast::Mc::new(ns.id, !stream && !v6, device),
         });
         let mut all = ns.inet.lock();
         all.retain(|w| w.strong_count() > 0);
@@ -1385,12 +1391,10 @@ impl InetSocket {
         };
         let u = s.sockets.get_mut::<udp::Socket>(h);
         u.rebind(ep);
-        // Alike sockets: an IPv4 one first, then the newest.
-        static SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         u.set_only(self.only(st));
         u.set_choose(self.ino, self.member.clone());
-        u.set_rank((!self.v6 as u64) << 63 | seq);
+        u.set_device(self.member.device.clone());
+        u.set_place(self.member.place());
         self.errors.set_only(self.only(st));
         self.mc_sync(st);
         Ok(h)
@@ -3275,6 +3279,7 @@ impl SocketOps for InetSocket {
                 self.errors.take(); // tcp_connect_init
                 let mut t = Self::new_tcp(tune);
                 t.set_filter(self.filter.for_tcp());
+                t.set_device(self.member.device.clone());
                 t.connect(s.iface.context(), remote, local)
                     .map_err(|e| match e {
                         tcp::ConnectError::Unaddressable => ENETUNREACH,
@@ -3337,6 +3342,7 @@ impl SocketOps for InetSocket {
                 t.listen(ep).map_err(|_| EADDRINUSE)?;
                 t.set_only(only);
                 t.set_listener(ino);
+                t.set_device(self.member.device.clone());
                 let h = s.sockets.add(t);
                 tune.note_user_timeout(&mut s.user_to, h);
                 s.listen_q.insert(
@@ -3346,6 +3352,7 @@ impl SocketOps for InetSocket {
                         only,
                         tune,
                         member: self.member.clone(),
+                        place: self.member.place(),
                         max,
                         handles: alloc::vec![h],
                         snap: snap.clone(),
@@ -3446,6 +3453,7 @@ impl SocketOps for InetSocket {
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
                 tune.tcp(t);
                 t.set_filter(c.filter.for_tcp());
+                t.set_device(c.member.device.clone());
                 tune.note_user_timeout(&mut s.user_to, h);
             });
         }
