@@ -1269,20 +1269,7 @@ impl InetSocket {
                     t.recv_queue(),
                 )
             });
-            use tcp::State::*;
-            let code = match state {
-                Established => 1,
-                SynSent => 2,
-                SynReceived => 3,
-                FinWait1 => 4,
-                FinWait2 => 5,
-                TimeWait => 6,
-                CloseWait => 8,
-                LastAck => 9,
-                Listen => 0x0a,
-                Closing => 0x0b,
-                Closed => return None,
-            };
+            let code = super::procnet::tcp_code(state)?;
             Some(Row::new(self, l?, r.unwrap_or(unspec), code, tx, rx))
         } else {
             let (ep, tx, rx) = self.ns.with(|s| {
@@ -2029,11 +2016,11 @@ impl InetSocket {
                 t.fin_received(),
                 synced,
                 end,
-                (t.soft_error(), t.gave_up()),
+                (t.soft_error(), t.gave_up(), t.was_cut()),
             )
         });
         use tcp::State::*;
-        let (state, fin, synced, end, (soft, gave_up)) = end;
+        let (state, fin, synced, end, (soft, gave_up, cut)) = end;
         if matches!(state, SynSent | SynReceived) {
             return;
         }
@@ -2044,6 +2031,9 @@ impl InetSocket {
         }
         st.over = true;
         st.err = match end.filter(|_| !gave_up) {
+            _ if cut => ECONNRESET.0,
+            // Only our half was open still (tcp_reset).
+            Some(super::TcpEnd::Rst) if fin && !st.shut_wr => EPIPE.0,
             _ if fin && !gave_up => return,
             Some(super::TcpEnd::Fin) => return,
             Some(super::TcpEnd::Rst) if refused => ECONNREFUSED.0,
@@ -2100,6 +2090,7 @@ impl InetSocket {
             let _ = self.lo.take(&self.ns, a); // held already: can't fail
         }
         let h = st.handle.take();
+        let who = (self.timeouts.opts.owner().0, self.v6);
         let reset = self.ns.with(|s| {
             self.epoch
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2114,7 +2105,7 @@ impl InetSocket {
                         reset = true;
                         t.abort();
                         // Until the RST is out.
-                        s.orphan(h, core::mem::take(&mut held));
+                        s.orphan(h, core::mem::take(&mut held), who);
                     }
                     state => {
                         reset = state == SynSent;
@@ -3205,9 +3196,14 @@ impl SocketOps for InetSocket {
         }
         st.shut_wr |= how != 0;
         let h = h.ok_or(ENOTCONN);
-        if let (Ok(h), true) = (h, how != 0) {
-            self.ns
-                .with(|s| s.sockets.get_mut::<tcp::Socket>(h).close());
+        if let Ok(h) = h {
+            self.ns.with(|s| {
+                let t = s.sockets.get_mut::<tcp::Socket>(h);
+                t.rx_shut |= how != 1;
+                if how != 0 {
+                    t.close();
+                }
+            });
         }
         super::wake(); // blocked readers and pollers
         h.map(|_| ())
@@ -3682,6 +3678,19 @@ impl Drop for InetSocket {
             return;
         }
         let ino = self.ino;
+        let who = (self.timeouts.opts.owner().0, self.v6);
+        let linger2 = (st.opts.get(&(IPPROTO_TCP, TCP_LINGER2)).copied())
+            .unwrap_or_else(|| opt_default(&self.ns, IPPROTO_TCP, TCP_LINGER2));
+        // Negative: no wait at all.
+        let fin_wait = u64::try_from(linger2)
+            .ok()
+            .map(smoltcp::time::Duration::from_secs);
+        // 0: 8 (tcp_orphan_retries).
+        let orphan_retries = match self.ns.sysctl_ints("ipv4/tcp_orphan_retries", [0])[0] {
+            0 => 8,
+            n => n.clamp(0, 255) as u8,
+        };
+        let now = super::now();
         self.ns.with(|s| {
             s.drop_listener(ino);
             if let Some(h) = h {
@@ -3696,11 +3705,12 @@ impl Drop for InetSocket {
                         if reset || t.recv_queue() > 0 {
                             t.abort();
                         } else {
-                            t.close();
+                            t.limits.retries = orphan_retries;
+                            t.close_orphan(now, fin_wait);
                         }
                         // Its addresses stay until the FIN exchange ends (or
                         // the RST goes out).
-                        s.orphan(h, core::mem::take(&mut held));
+                        s.orphan(h, core::mem::take(&mut held), who);
                     }
                 } else {
                     // Unread datagrams go, and their header notes with them.

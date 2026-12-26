@@ -63,10 +63,12 @@ setsockopt accepted and forgot them.
   `tcpsysctl`, output as Linux 7.0's).
 - [ ] They are read as a socket is made or an option set, not at each timer:
   a change doesn't reach connections already there.
-- [ ] TCP_DELACK_MAX_US is kept but not used; tcp_synack_retries,
-  tcp_orphan_retries and tcp_retries1 change nothing.
-- [ ] Data to a connection closed by its program is taken silently: Linux
-  resets it. TCP_LINGER2 is kept but not used.
+- [ ] TCP_DELACK_MAX_US is kept but not used; tcp_synack_retries
+  and tcp_retries1 change nothing.
+- [x] Connections closed by their program: new data is answered with a reset,
+  FIN-WAIT-2 ends after TCP_LINGER2 (tcp_fin_timeout), tcp_orphan_retries,
+  and /proc/net/tcp shows them (test `tcporphan`, output as Linux 7.0's).
+- [ ] tcp_max_orphans changes nothing; connections in TIME-WAIT aren't kept.
 - [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
   TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with
   ETIMEDOUT (test `keepcnt`, output as Linux 7.0's).
