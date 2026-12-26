@@ -39,6 +39,8 @@ impl InterfaceInner {
             crate::wire::IpEndpoint::new(src_addr, tcp_repr.src_port),
         );
         let (now, stay) = (self.now, self.time_waits_stay);
+        let mut again = false;
+        self.next_isn = None;
         if let Some(w) = self.time_waits.get_mut(&ends) {
             use crate::socket::tcp::Waited;
             match w.process(now, &ip_repr, &tcp_repr, stay) {
@@ -48,7 +50,7 @@ impl InterfaceInner {
                     self.time_waits.remove(&ends);
                     return None;
                 }
-                Waited::New => _ = self.time_waits.remove(&ends),
+                Waited::New => again = true,
             }
         }
 
@@ -75,6 +77,15 @@ impl InterfaceInner {
                 let id = (best.choose).choose(&ip_repr, ip_payload, header, &alike);
                 listener = Some(id.unwrap_or(best.id));
             }
+        }
+
+        if again && let Some(w) = self.time_waits.get(&ends) {
+            if listener.is_none() {
+                let (ip, tcp) = w.answer(&ip_repr, &tcp_repr);
+                return Some(Packet::new(ip, IpPayload::Tcp(tcp)));
+            }
+            self.next_isn = Some(w.next_isn());
+            self.time_waits.remove(&ends);
         }
 
         for tcp_socket in sockets

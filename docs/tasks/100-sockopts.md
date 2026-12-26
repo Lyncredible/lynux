@@ -68,6 +68,9 @@ setsockopt accepted and forgot them.
 - [x] Connections closed by their program: new data is answered with a reset,
   FIN-WAIT-2 ends after TCP_LINGER2 (tcp_fin_timeout), tcp_orphan_retries,
   and /proc/net/tcp shows them (test `tcporphan`, output as Linux 7.0's).
+- [x] TIME-WAIT: the end that closed first keeps its port for a minute;
+  tcp_tw_reuse, tcp_tw_reuse_delay, tcp_max_tw_buckets (16384 at most) and
+  tcp_rfc1337 (test `tcptw`, output as Linux 7.0's).
 - [ ] tcp_max_orphans changes nothing.
 - [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
   TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with

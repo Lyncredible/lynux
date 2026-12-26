@@ -206,20 +206,74 @@ static void segments(int stamps) {
     answer("a SYN with ACK", 5, TH_SYN | TH_ACK, 0, s);
     if (stamps)
         usleep(600000), answer("an old stamp", 0, TH_ACK, 0, -5);
+    answer("a new SYN, nobody listens", 100000, TH_SYN, 0, s ? 2000 : 0);
     rows("then");
     answer("a reset elsewhere", 1, TH_RST, 0, s), rows("then");
     answer("a reset", 0, TH_RST, 0, s), rows("then");
     set("tcp_rfc1337", "0");
     answer("a reset, tcp_rfc1337 0", 0, TH_RST, 0, s), rows("then");
 }
-static const char *names[] = {"the client closes first", "the server closes first", "both ports again at once", "again after 1.1 s", "again, tcp_tw_reuse 0", "both at once", "shut down, not closed", "tcp_max_tw_buckets 1", "a new SYN to the server's", "after 5 s more", "the peer resets", "connecting again", "segments", "segments with stamps"};
+static void rows6(const char *when) {
+    char l[300];
+    int n[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(i ? "/proc/net/tcp6" : "/proc/net/tcp", "r");
+        while (fgets(l, sizeof l, f))
+            n[i] += strstr(l, " 06 ") != 0;
+        fclose(f);
+    }
+    printf("  %s: tcp %d, tcp6 %d\n", when, n[0], n[1]);
+}
+// An IPv6 connection, or IPv4 ones of an IPv6 socket.
+static void six(int mapped) {
+    char b;
+    struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(5000)}, m = a;
+    inet_pton(AF_INET6, mapped ? "::ffff:127.0.0.1" : "::1", &a.sin6_addr), m = a, m.sin6_port = htons(6000);
+    int l = socket(AF_INET6, SOCK_STREAM, 0), c = socket(AF_INET6, SOCK_STREAM, 0);
+    int x = bind(l, (void *)&a, sizeof a) | listen(l, 5) | bind(c, (void *)&m, sizeof m) | connect(c, (void *)&a, sizeof a);
+    int s = accept(l, 0, 0);
+    shutdown(c, SHUT_WR), recv(s, &b, 1, 0), close(s), usleep(50000);
+    printf("  %s: %d\n", mapped ? "mapped" : "IPv6", x), rows6("shut"), close(c), rows6("closed");
+    s = socket(AF_INET6, SOCK_STREAM, 0);
+    printf("  bind %d\n", bind(s, (void *)&m, sizeof m) ? -errno : 0), close(s), close(l);
+}
+static void more(void) {
+    six(0), six(1);
+    // After a socket that was shut down first.
+    char b;
+    int l = sock(0), c = sock(0);
+    at(l, "127.0.0.1", 5001), listen(l, 5), at(c, "127.0.0.1", 6001), to(c, 5001);
+    int s = accept(l, 0, 0);
+    shutdown(c, SHUT_WR), recv(s, &b, 1, 0), close(s), usleep(50000), close(c), close(l), tries(6001);
+    // The server goes, its connection stays.
+    for (int r = 0; r < 2; r++) {
+        l = sock(r), c = sock(0), at(l, "127.0.0.1", 5002 + r), listen(l, 5), to(c, 5002 + r), s = accept(l, 0, 0), close(l);
+        tries(5002 + r);
+        close(s), close(c);
+    }
+    // Two from one port to one peer.
+    l = sock(0), at(l, "127.0.0.1", 5004), listen(l, 5);
+    c = sock(1), s = sock(1);
+    printf("  two: bind %d", at(c, "127.0.0.1", 6004)), printf(" %d", at(s, "127.0.0.1", 6004));
+    printf(", connect %d", to(c, 5004)), printf(" %d\n", to(s, 5004));
+    // New connections without stamps, from a port the server has in TIME-WAIT.
+    lo_up(), set("tcp_timestamps", "0");
+    int slow = 0;
+    for (int k = 0; k < 8; k++) {
+        struct timespec p, q;
+        clock_gettime(CLOCK_MONOTONIC, &p), once(5005, 1, 1, 0), clock_gettime(CLOCK_MONOTONIC, &q);
+        slow += (q.tv_sec - p.tv_sec) * 1000 + (q.tv_nsec - p.tv_nsec) / 1000000 > 500;
+    }
+    printf("  slow ones: %d\n", slow);
+}
+static const char *names[] = {"the client closes first", "the server closes first", "both ports again at once", "again after 1.1 s", "again, tcp_tw_reuse 0", "both at once", "shut down, not closed", "tcp_max_tw_buckets 1", "a new SYN to the server's", "after 5 s more", "the peer resets", "connecting again", "segments", "segments with stamps", "more"};
 int main(void) {
     struct timespec t;
     setvbuf(stdout, 0, _IOFBF, 65536);
     // Linux takes a peer's stamp from the first second for none.
     while (clock_gettime(CLOCK_MONOTONIC, &t), t.tv_sec < 3)
         usleep(100000);
-    for (int k = 0; k < 14; k++) {
+    for (int k = 0; k < 15; k++) {
         printf("case: %s\n", names[k]), fflush(stdout);
         if (fork()) {
             wait(0);
@@ -228,8 +282,10 @@ int main(void) {
         lo_up();
         if (k == 11)
             again();
-        if (k >= 12)
+        if (k == 12 || k == 13)
             segments(k == 13);
+        if (k == 14)
+            more();
         if (k == 4)
             set("tcp_tw_reuse", "0");
         if (k == 7)

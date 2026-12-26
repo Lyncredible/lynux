@@ -97,7 +97,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/raw.rs`, `src/iface/interface/{mod,ipv4,ipv6}.rs`: raw sockets
   get the IP header as it came, and are told whether by lo (`recv_by`).
 - `src/socket/tcp.rs`, `src/iface/interface/{mod,tcp}.rs`: a connection in
-  TIME-WAIT leaves its socket for a small `TimeWait` in the interface.
+  TIME-WAIT leaves its socket for a small `TimeWait` in the interface. Initial
+  sequence numbers follow a clock (`set_isn_key`), as Linux's.
 
 Check against the release:
 
