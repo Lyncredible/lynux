@@ -18,7 +18,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   the first zero window probe (TCP_USER_TIMEOUT); the first probe goes
   after Linux's RTO (`RttEstimator::probe_delay`).
   `Socket::set_keep`: keepalive with an interval and count of its own, as
-  tcp_keepalive_timer; challenge ACKs each 500 ms, not 1 s.
+  tcp_keepalive_timer; the RTO is the round trip and at least 200 ms, up to
+  120 s, and doesn't double for the first four SYNs; challenge ACKs each 500 ms, not 1 s.
 - `src/socket/tcp.rs`: `Socket::info` and its `Stats`, the counts TCP_INFO
   shows.
 - `src/socket/tcp.rs`, `src/iface/interface/tcp.rs`: `Socket::set_filter`

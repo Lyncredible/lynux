@@ -539,6 +539,8 @@ pub struct Tune {
     tos6: u8,
     /// TCP_USER_TIMEOUT in ms (None: unset or 0).
     user_timeout: Option<u64>,
+    /// TCP_SYNCNT
+    syn_retries: u8,
     /// The mark, user and interface its routes depend on.
     flow: smoltcp::phy::FlowMeta,
 }
@@ -582,7 +584,7 @@ impl Tune {
         let user_timeout = get(IPPROTO_TCP, TCP_USER_TIMEOUT)
             .filter(|&v| v > 0)
             .map(|v| v as u64);
-        let keep = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
+        let tcp = |n| get(IPPROTO_TCP, n).unwrap_or(opt_default(IPPROTO_TCP, n)) as u64;
         use smoltcp::time::Duration;
         Tune {
             nodelay: st.nodelay,
@@ -596,12 +598,13 @@ impl Tune {
             tos4: get(0, IP_TOS).unwrap_or(0) as u8,
             tos6: get(IPPROTO_IPV6, IPV6_TCLASS).unwrap_or(0) as u8,
             user_timeout,
+            syn_retries: tcp(TCP_SYNCNT) as u8,
             keepalive: get(SOL_SOCKET, SO_KEEPALIVE)
                 .filter(|&v| v != 0)
                 .map(|_| tcp::Keep {
-                    idle: Duration::from_secs(keep(TCP_KEEPIDLE)),
-                    interval: Duration::from_secs(keep(TCP_KEEPINTVL)),
-                    count: keep(TCP_KEEPCNT) as u8,
+                    idle: Duration::from_secs(tcp(TCP_KEEPIDLE)),
+                    interval: Duration::from_secs(tcp(TCP_KEEPINTVL)),
+                    count: tcp(TCP_KEEPCNT) as u8,
                     user_timeout: user_timeout.map(Duration::from_millis),
                 }),
             flow: Default::default(),
@@ -613,6 +616,7 @@ impl Tune {
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         t.set_flow(self.flow);
+        t.syn_retries = self.syn_retries;
         t.set_keep(super::now(), self.keepalive);
     }
 

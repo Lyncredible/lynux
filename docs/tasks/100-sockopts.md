@@ -50,8 +50,14 @@ setsockopt accepted and forgot them.
 - [ ] TCP_USER_TIMEOUT otherwise counts from the peer's last packet
   (smoltcp), not from the oldest unacknowledged data: a peer that keeps
   sending without acknowledging ours lasts longer.
-- [ ] Lost segments are retransmitted after at least 1 s (smoltcp's
-  minimum), Linux's 200 ms; window probes do use Linux's.
+- [x] Lost segments go again after Linux's RTO (200 ms and the round trip,
+  then doubled), SYNs after 1 s each for the first four; TCP_SYNCNT (test
+  `tcprto`, output as Linux 7.0's).
+- [ ] No timestamps (RFC 7323), so after a loss the RTO stays doubled until a
+  segment is acknowledged that went once, as Linux's with tcp_timestamps 0.
+- [ ] No tail loss probe (tcp_early_retrans): Linux sends the last segment
+  once more before the RTO. tcp_rto_min_us, tcp_syn_linear_timeouts and the
+  other retry sysctls change nothing, nor does the listener's SYN-ACK count.
 - [x] Keepalive's timer is Linux's: TCP_KEEPIDLE, KEEPINTVL and KEEPCNT, or
   TCP_USER_TIMEOUT, and a peer that doesn't answer is given up with
   ETIMEDOUT (test `keepcnt`, output as Linux 7.0's).

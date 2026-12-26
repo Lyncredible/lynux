@@ -143,20 +143,20 @@ impl fmt::Display for State {
 /// set RTO <- 1 second,
 const RTTE_INITIAL_RTO: u32 = 1000;
 
-// Minimum "safety margin" for the RTO that kicks in when the
-// variance gets very low.
-const RTTE_MIN_MARGIN: u32 = 5;
-
 /// K, according to RFC 6298
 const RTTE_K: u32 = 4;
 
-// RFC 6298 (2.4): Whenever RTO is computed, if it is less than 1 second, then the
-// RTO SHOULD be rounded up to 1 second.
-const RTTE_MIN_RTO: u32 = 1000;
+/// Lynux: the least the variance adds to the RTO, as Linux's TCP_RTO_MIN
+/// (RFC 6298 has the whole RTO at least a second).
+const RTTE_MIN_VAR: u32 = 200;
+
+/// Lynux: SYNs sent again before their RTO doubles, as Linux's
+/// tcp_syn_linear_timeouts.
+pub const SYN_LINEAR: u8 = 4;
 
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
-const RTTE_MAX_RTO: u32 = 60_000;
+const RTTE_MAX_RTO: u32 = 120_000; // Lynux: TCP_RTO_MAX
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -172,7 +172,6 @@ struct RttEstimator {
     rto: u32,
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
-    rto_count: u8,
 }
 
 impl Default for RttEstimator {
@@ -184,7 +183,6 @@ impl Default for RttEstimator {
             rto: RTTE_INITIAL_RTO,
             timestamp: None,
             max_seq_sent: None,
-            rto_count: 0,
         }
     }
 }
@@ -194,13 +192,13 @@ impl RttEstimator {
         Duration::from_millis(self.rto as _)
     }
 
-    /// Lynux: the wait before the first zero window probe, Linux's RTO:
-    /// the variance term at least 200 ms (TCP_RTO_MIN), not the whole 1 s.
+    /// Lynux: the wait before the first zero window probe: the RTO without
+    /// its backoff.
     fn probe_delay(&self) -> Duration {
         if !self.have_measurement {
             return self.retransmission_timeout();
         }
-        let rto = self.srtt + (self.rttvar * RTTE_K).max(200);
+        let rto = self.srtt + (self.rttvar * RTTE_K).max(RTTE_MIN_VAR);
         Duration::from_millis(rto.min(RTTE_MAX_RTO) as _)
     }
 
@@ -223,10 +221,8 @@ impl RttEstimator {
         }
 
         // RFC 6298 (2.2), (2.3)
-        let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
-
-        self.rto_count = 0;
+        let margin = RTTE_MIN_VAR.max(self.rttvar * RTTE_K);
+        self.rto = (self.srtt + margin).min(RTTE_MAX_RTO);
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -270,18 +266,6 @@ impl RttEstimator {
         // an upper bound to this doubling operation.
         self.rto = (self.rto * 2).min(RTTE_MAX_RTO);
         tcp_trace!("rtte: doubling rto to {:?}", self.rto);
-
-        // RFC 6298: a TCP implementation MAY clear SRTT and RTTVAR after
-        // backing off the timer multiple times as it is likely that the current
-        // SRTT and RTTVAR are bogus in this situation.  Once SRTT and RTTVAR
-        // are cleared, they should be initialized with the next RTT sample
-        // taken per (2.2) rather than using (2.3).
-        self.rto_count += 1;
-        if self.rto_count >= 3 {
-            self.rto_count = 0;
-            self.have_measurement = false;
-            tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
-        }
     }
 
     fn on_retransmit(&mut self) {
@@ -312,6 +296,8 @@ pub struct Stats {
     /// Timeouts in a row, and since the start.
     pub retransmits: u8,
     pub total_rto: u16,
+    /// How often the RTO has doubled since the last round trip measured.
+    pub backoff: u8,
     /// Zero-window probes not answered yet, and since the window closed.
     pub probes: u8,
     pub probe_backoff: u8,
@@ -599,6 +585,8 @@ pub struct Socket<'a> {
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
     keep_alive: Option<Duration>,
+    /// Lynux: TCP_SYNCNT, for the caller, who sets the timeout.
+    pub syn_retries: u8,
     /// Lynux: used in place of `keep_alive`, and when it looks next.
     keep: Option<Keep>,
     keep_at: Option<Instant>,
@@ -745,6 +733,7 @@ impl<'a> Socket<'a> {
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
+            syn_retries: 6,
             keep: None,
             keep_at: None,
             hop_limit: None,
@@ -2213,7 +2202,7 @@ impl<'a> Socket<'a> {
                     // the same lost-ACK situation) but not SYN: a SYN in a
                     // synchronized state is a challenge ACK situation (RFC 5961
                     // 4.2), and challenge ACKs should be throttled (RFC 5961 7).
-                    // One per second is ample for a restarted peer to complete
+                    // One per half second is ample for a restarted peer to complete
                     // the challenge exchange, since it retransmits its SYN on
                     // its own timer.
                     if !repr.payload.is_empty()
@@ -2571,6 +2560,7 @@ impl<'a> Socket<'a> {
                     // Notify of fresh ACK
                     if let Some(rtt) = self.rtte.on_ack(cx.now(), ack_number) {
                         self.stats.sample(rtt);
+                        self.stats.backoff = 0;
                     }
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
@@ -2933,6 +2923,13 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.stats.gave_up = true;
+            self.stats.backoff = 0;
+            // Lynux: no reset to one that never answered (tcp_write_err).
+            if self.state == State::SynSent {
+                self.set_state(State::Closed);
+                self.tuple = None;
+                return Ok(());
+            }
             self.set_state(State::Closed);
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
@@ -2950,10 +2947,13 @@ impl<'a> Socket<'a> {
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
 
-                // Inform RTTE, so that it can can handle RTO backoff
-                self.rtte.on_rto();
                 self.stats.retransmits = self.stats.retransmits.saturating_add(1);
                 self.stats.total_rto = self.stats.total_rto.saturating_add(1);
+                // Inform RTTE, so that it can can handle RTO backoff
+                if self.state != State::SynSent || self.stats.retransmits > SYN_LINEAR {
+                    self.rtte.on_rto();
+                    self.stats.backoff = self.stats.backoff.saturating_add(1);
+                }
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");

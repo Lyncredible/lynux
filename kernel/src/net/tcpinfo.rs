@@ -90,7 +90,7 @@ pub fn connection(s: State, i: &Info, pmtu: u32, hdr: u32, now: Instant) -> Vec<
     o.0[1] = if lost { CA_LOSS } else { CA_OPEN };
     o.0[2] = st.retransmits;
     o.0[3] = st.probes;
-    o.0[4] = st.retransmits.max(st.probe_backoff);
+    o.0[4] = st.backoff.max(st.probe_backoff);
     if st.opened {
         let mut opts = 0;
         if st.timestamps {
