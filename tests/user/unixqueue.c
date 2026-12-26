@@ -167,6 +167,26 @@ int main(void) {
             ;
         close(from), udp ? 0 : close(to);
     }
+    // Ready, but nothing for this receive.
+    for (int k = 0; k < 4; k++) {
+        int from, to, udp = k > 1, off = 0;
+        struct timespec t0, t1;
+        if (udp) {
+            struct sockaddr_in i = {AF_INET, htons(7030 + k), {htonl(INADDR_LOOPBACK)}};
+            from = to = socket(AF_INET, SOCK_DGRAM, 0), bind(to, (void *)&i, sizeof i), connect(to, (void *)&i, sizeof i);
+        } else
+            socketpair(AF_UNIX, SOCK_DGRAM, 0, s), from = s[0], to = s[1];
+        setsockopt(to, SOL_SOCKET, SO_PEEK_OFF, &off, 4), send(from, big, 10, 0), usleep(20000);
+        printf("  %s peek %ld", udp ? "UDP" : "unix", res(recv(to, hin, 100000, MSG_PEEK))), fflush(stdout);
+        if (k & 1)
+            setsockopt(to, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){0, 150000}, sizeof(struct timeval));
+        else if (!fork())
+            usleep(150000), send(from, big, 20, 0), _exit(0);
+        alarm(3), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+        printf(", %s %ld", k & 1 ? "with a timeout" : "then", res(recv(to, hin, 100000, MSG_PEEK)));
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1), alarm(0), printf(", CPU %d\n", (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 > 60);
+        k & 1 ? 0 : wait(0), close(from), udp ? 0 : close(to);
+    }
     socketpair(AF_UNIX, SOCK_STREAM, 0, s), fflush(stdout);
     if (!fork()) {
         long t = 0, g;

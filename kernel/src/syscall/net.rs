@@ -278,9 +278,9 @@ pub fn receive_by<T>(
     flags: u32,
     mut get: impl FnMut(&mut [u8], bool) -> KResult<T>,
 ) -> KResult<(Vec<u8>, T)> {
-    use crate::fs::{POLL_SEND, POLLERR, POLLHUP, POLLRDHUP};
+    use crate::fs::{POLL_SEND, POLLRDHUP};
     use crate::net::socket::{MSG_DONTWAIT, MSG_PEEK, SIOCINQ};
-    use crate::task::wait::{POLL_WAIT, WaitError, wait_event};
+    use crate::task::wait::{POLL_WAIT, WaitError, poll_generation, wait_event};
     const MSG_ERRQUEUE: u32 = 0x2000;
     const LARGE: usize = 1 << 20;
     let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
@@ -295,9 +295,15 @@ pub fn receive_by<T>(
     let dl = opts.recv.deadline();
     // SO_PEEK_OFF may be about a later message.
     let any = flags & MSG_PEEK != 0 && opts.opts.peek_off().is_some();
+    // The generation of the last attempt: poll may be ready for something
+    // this receive doesn't get (SO_PEEK_OFF, a packet ring).
+    let mut tried = None;
     loop {
         if !nb {
-            let ready = || (f.poll() & !POLL_SEND != 0).then_some(());
+            let ready = || {
+                (tried.is_none_or(|g| g < poll_generation()) && f.poll() & !POLL_SEND != 0)
+                    .then_some(())
+            };
             match wait_event(&[&POLL_WAIT], dl, true, ready) {
                 Ok(()) => {}
                 Err(WaitError::TimedOut) => return Err(EAGAIN),
@@ -305,20 +311,19 @@ pub fn receive_by<T>(
                 Err(_) => return Err(ERESTARTSYS),
             }
         }
+        let generation = poll_generation();
+        tried = Some(generation);
+        // Shut down: a receive that may wait gives what is there, or 0.
+        let end = !nb && f.poll() & POLLRDHUP != 0;
         let n = match any {
             true => super::fs::MESSAGE,
             false => next().unwrap_or(0).max(LARGE),
         };
         let mut data = uaccess::zeroed(len.min(n))?;
-        match get(&mut data, true) {
+        match get(&mut data, !end) {
             // Another reader had it.
-            Err(EAGAIN) if !nb => {}
+            Err(EAGAIN) if !nb && !end => {}
             r => return r.map(|r| (data, r)),
-        }
-        // Shut down, or an error: a receive that may wait tells of it.
-        if f.poll() & (POLLHUP | POLLERR | POLLRDHUP) != 0 {
-            let r = get(&mut data, false)?;
-            return Ok((data, r));
         }
     }
 }

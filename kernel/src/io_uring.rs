@@ -884,6 +884,10 @@ impl Ring {
                     // not forever (APOLL_MAX_RETRY).
                     passes += 1;
                     if passes >= 128 && sqe.op_flags & crate::net::socket::MSG_PEEK != 0 {
+                        // No more will come.
+                        if f.poll() & (POLLERR | POLLHUP | crate::fs::POLLRDHUP) != 0 {
+                            return Outcome::Done(sqe.done as i32, 0);
+                        }
                         return Outcome::Later(Wait::Ready(f, ev, generation));
                     }
                 }
