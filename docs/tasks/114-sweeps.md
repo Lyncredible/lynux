@@ -29,6 +29,8 @@ type x command):
 - [x] net.core.{r,w}mem_{default,max} set the buffer sizes and their limits;
   shutdown of unix sockets reaches the peer both ways. Test: `sockbuf`
   (matches Linux).
+- [x] TCP data left unread when both sides have closed can be read for as long as
+  the socket is open, not only until its TIME-WAIT ends (test `tcpunread`).
 - [x] A UDP socket's own shutdown; unix sockets closed with data unread give
   ECONNRESET once. Test: `sockshut` (matches Linux).
 - [x] SO_BINDTODEVICE: a socket receives only by its device, and sockets on

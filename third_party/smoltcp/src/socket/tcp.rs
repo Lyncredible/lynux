@@ -1273,9 +1273,9 @@ impl<'a> Socket<'a> {
     }
 
     /// Lynux: close a connection in TIME-WAIT, once the peer's FIN is
-    /// acknowledged and all was read: what is to be kept of it.
+    /// acknowledged: what is to be kept of it. What wasn't read still can be.
     pub fn time_wait(&mut self, now: Instant) -> Option<TimeWait> {
-        if self.state != State::TimeWait || self.ack_to_transmit() || !self.rx_buffer.is_empty() {
+        if self.state != State::TimeWait || self.ack_to_transmit() {
             return None;
         }
         let ends = self.tuple.take()?;
@@ -1286,7 +1286,7 @@ impl<'a> Socket<'a> {
             local: ends.local,
             remote: ends.remote,
             seq: self.local_seq_no,
-            ack: self.remote_seq_no,
+            ack: self.remote_seq_no + self.rx_buffer.len(),
             window,
             stamps: self.tsval_generator.map(|g| (g, self.last_remote_tsval)),
             since: now,
