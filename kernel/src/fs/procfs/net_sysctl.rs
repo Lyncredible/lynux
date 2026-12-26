@@ -241,7 +241,19 @@ fn store(path: &str, new: String) -> KResult<()> {
         ns.conf6_changed(fresh && key == "addr_gen_mode");
         return Ok(());
     }
+    let echo = [
+        "ipv4/icmp_echo_ignore_all",
+        "ipv4/icmp_echo_ignore_broadcasts",
+        "ipv6/icmp/echo_ignore_all",
+        "ipv6/icmp/echo_ignore_multicast",
+    ];
+    let echo = echo.iter().position(|&p| p == path);
+    let on = new != "0";
     m.insert(path.into(), new);
+    drop(m);
+    if let Some(i) = echo {
+        ns.with(|s| s.dev.no_echo(i, on));
+    }
     Ok(())
 }
 

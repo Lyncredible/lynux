@@ -141,6 +141,9 @@ pub struct InterfaceInner {
     listeners: alloc::vec::Vec<Listener>,
     /// Lynux: see `Interface::set_off_lo`.
     off_lo: alloc::vec::Vec<IpAddress>,
+    /// Lynux: whether the packet being processed came by the loopback
+    /// interface, if to a group.
+    group_by_lo: bool,
     /// Lynux: see `Interface::set_noarp`.
     noarp: Option<HardwareAddress>,
 
@@ -233,6 +236,9 @@ impl InterfaceInner {
     /// interface that has the address, to a group by the one it left by.
     pub(crate) fn came_by_lo(&self, ip: &IpRepr) -> bool {
         let (src, dst) = (ip.src_addr(), ip.dst_addr());
+        if dst.is_multicast() {
+            return self.group_by_lo;
+        }
         let loopback = |a| match a {
             #[cfg(feature = "proto-ipv4")]
             IpAddress::Ipv4(a) => a.is_loopback(),
@@ -370,6 +376,7 @@ impl Interface {
                 icmp_errors: alloc::vec::Vec::new(),
                 listeners: alloc::vec::Vec::new(),
                 off_lo: alloc::vec::Vec::new(),
+                group_by_lo: false,
                 noarp: None,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
@@ -786,6 +793,7 @@ impl Interface {
             self.inner.reply_meta_id = 0;
         }
         self.inner.reply_flow = FlowMeta::default();
+        self.inner.group_by_lo = rx_meta.by_lo;
         rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;

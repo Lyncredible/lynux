@@ -174,6 +174,8 @@ pub struct PacketMeta {
     /// Lynux: SO_MARK's and SO_PRIORITY's values, for the driver.
     pub mark: u32,
     pub priority: u32,
+    /// Lynux: received by the loopback interface; only told for groups.
+    pub by_lo: bool,
 
     /// Lynux: what its route depends on besides its addresses and ports.
     pub flow: FlowMeta,

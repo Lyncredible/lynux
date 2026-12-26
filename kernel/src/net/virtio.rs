@@ -159,7 +159,8 @@ pub struct TxQueue {
     mac: [u8; 6],
     /// Frames addressed to ourselves, delivered back to the stack (loopback).
     pub looped: VecDeque<Vec<u8>>,
-    /// Frames to IPv6 groups for this host, as if heard on the interface.
+    /// Frames to groups and broadcast addresses for this host, as if heard on
+    /// the interface.
     groups: VecDeque<(Vec<u8>, u32, Sent)>,
     /// IPv4 addresses on the stack, besides 127.0.0.0/8.
     local: Vec<[u8; 4]>,
@@ -184,6 +185,9 @@ pub struct TxQueue {
     waiting: alloc::collections::BTreeMap<u32, VecDeque<Vec<u8>>>,
     /// The size of all of them.
     held: usize,
+    /// icmp_echo_ignore_all and _broadcasts, IPv6's echo_ignore_all and
+    /// _multicast.
+    no_echo: [bool; 4],
     /// How much may wait for an IPv4 and an IPv6 neighbour (unres_qlen_bytes).
     pub unres: [usize; 2],
 }
@@ -452,14 +456,25 @@ impl VirtioNet {
         });
     }
 
-    /// Queue a copy of IPv6 packet `p` to a group for ourselves
-    /// (ip6_dev_loopback_xmit).
+    /// Set one of `TxQueue::no_echo`.
+    pub fn no_echo(&mut self, i: usize, on: bool) {
+        self.tx.no_echo[i] = on;
+    }
+
+    /// Queue a copy of packet `p` to a group or broadcast address for
+    /// ourselves (ip6_dev_loopback_xmit, ip_mc_output).
     pub fn loop_group(&mut self, p: &[u8], ifindex: u32, sent: Sent) {
         let mut f = Vec::with_capacity(ETH + p.len());
         f.extend_from_slice(&self.mac);
         f.extend_from_slice(&self.mac);
-        f.extend_from_slice(&[0x86, 0xdd]);
+        f.extend_from_slice(match p[0] >> 4 {
+            4 => &[0x08, 0x00],
+            _ => &[0x86, 0xdd],
+        });
         f.extend_from_slice(p);
+        if ifindex == 1 {
+            super::packet::tap(self.tx.ns_id, &f, true, true, self.mac);
+        }
         self.tx.groups.push_back((f, ifindex, sent));
     }
 
@@ -498,6 +513,7 @@ impl VirtioNet {
                 mac,
                 looped: VecDeque::new(),
                 groups: VecDeque::new(),
+                no_echo: [false, true, false, false],
                 local: Vec::new(),
                 local6: Vec::new(),
                 broadcast: Vec::new(),
@@ -566,6 +582,7 @@ impl VirtioNet {
                     mac,
                     looped: VecDeque::new(),
                     groups: VecDeque::new(),
+                    no_echo: [false, true, false, false],
                     local: Vec::new(),
                     local6: Vec::new(),
                     broadcast: Vec::new(),
@@ -586,9 +603,10 @@ impl VirtioNet {
 }
 
 /// A received frame and its packet id (rxmeta's note).
-pub struct RxToken(Vec<u8>, u32);
-/// Where to send a frame, and the TOS of the echo request it may answer.
-pub struct TxToken<'a>(&'a mut TxQueue, Option<u8>);
+pub struct RxToken(Vec<u8>, u32, bool);
+/// Where to send a frame, and the TOS of the echo request it may answer, with
+/// whether not to.
+pub struct TxToken<'a>(&'a mut TxQueue, Option<(u8, bool)>);
 
 impl phy::RxToken for RxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -597,6 +615,7 @@ impl phy::RxToken for RxToken {
     fn meta(&self) -> phy::PacketMeta {
         let mut m = phy::PacketMeta::default();
         m.id = self.1;
+        m.by_lo = self.2;
         m
     }
 }
@@ -617,7 +636,10 @@ impl phy::TxToken for TxToken<'_> {
         let r = f(&mut frame);
         let mut fields = t.tos.take();
         // icmp_reply, icmpv6_echo_reply.
-        if let Some(tos) = self.1.filter(|_| echo(&frame).is_some_and(|e| !e.0)) {
+        if let Some((tos, mute)) = self.1.filter(|_| echo(&frame).is_some_and(|e| !e.0)) {
+            if mute {
+                return r;
+            }
             fields = Some((tos, tos, None, false));
         }
         let sent = core::mem::take(&mut t.sent);
@@ -656,6 +678,22 @@ impl phy::TxToken for TxToken<'_> {
             None => t.out(frame),
         }
         r
+    }
+}
+
+impl TxQueue {
+    /// Whether echo request `f` isn't to be answered.
+    fn mute(&self, f: &[u8]) -> bool {
+        let ip = &f[ETH..];
+        let (all, group) = match is_ip4(f) {
+            true => {
+                let to = core::net::Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+                let many = to.is_multicast() || to.is_broadcast() || self.broadcast.contains(&to);
+                (self.no_echo[0], self.no_echo[1] && many)
+            }
+            false => (self.no_echo[2], self.no_echo[3] && ip[24] == 0xff),
+        };
+        all || group
     }
 }
 
@@ -1061,6 +1099,12 @@ impl phy::Device for VirtioNet {
                 f
             } else if let Some((f, on, by)) = self.tx.groups.pop_front() {
                 dev = on;
+                if on == 1 {
+                    super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
+                }
+                if is_ip4(&f) {
+                    super::bump(&self.tx.stats.ip_in);
+                }
                 sent = by;
                 f
             } else {
@@ -1098,8 +1142,8 @@ impl phy::Device for VirtioNet {
                 if let Some(r) = tcp_rst(&f) {
                     self.tx.rsts.push(r);
                 }
-                let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
-                return Some((RxToken(f, id), TxToken(&mut self.tx, tos)));
+                let tos = echo(&f).filter(|e| e.0).map(|e| (e.1, self.tx.mute(&f)));
+                return Some((RxToken(f, id, dev == 1), TxToken(&mut self.tx, tos)));
             }
         }
     }

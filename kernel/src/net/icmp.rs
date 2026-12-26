@@ -488,10 +488,6 @@ impl SocketOps for IcmpSocket {
         if oif == 0 {
             oif = self.timeouts.opts.dev();
         }
-        let head = self.st.lock().head;
-        let mut ctl = SendCtl::new(head, oif, self.timeouts.opts.sent());
-        ctl.read(&self.ns, self.v6, &anc.extra)?;
-        oif = ctl.oif;
         if let IpAddress::Ipv6(a) = dest {
             if oif == 0 && a.is_multicast() {
                 oif = self.mc.st.lock().oif6;
@@ -500,11 +496,34 @@ impl SocketOps for IcmpSocket {
                 return Err(EINVAL);
             }
         }
+        let head = self.st.lock().head;
+        let mut ctl = SendCtl::new(head, oif, self.timeouts.opts.sent());
+        ctl.read(&self.ns, self.v6, &anc.extra)?;
+        if self.v6 {
+            ctl.src = None; // Checked, but not used (ping_v6_sendmsg).
+        }
+        let mut via = None;
+        if let IpAddress::Ipv4(g) = dest
+            && g.is_multicast()
+        {
+            let m = self.mc.st.lock();
+            ctl.oif = if ctl.oif != 0 { ctl.oif } else { m.ifindex };
+            ctl.ttl = if ctl.mc_ttl { ctl.ttl } else { m.ttl };
+            via = Some(m.ifaddr).filter(|a| !a.is_unspecified());
+        }
+        oif = ctl.oif;
         let mut flow = self.flow(&self.st.lock(), dest, oif);
         (flow.tos, flow.mark) = (ctl.tos, ctl.sent.mark);
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
             flow.src = bits(a);
+        } else if let (Some(a), 0) = (via, flow.src) {
+            ctl.src = Some(a.into());
+            flow.src = bits(a.into());
+        }
+        if self.ns.is_broadcast(dest) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
+            self.ns.routable(dest, &flow)?;
+            return Err(EACCES);
         }
         self.ns.routable(dest, &flow)?;
         let h = self.handle(&mut self.st.lock())?;
@@ -538,7 +557,7 @@ impl SocketOps for IcmpSocket {
         }
         let pkt = packet(src, dest, head, &mut icmp);
         let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
-        let group = self.mc.group6(&self.ns, dest, &flow)?;
+        let group = self.mc.group(&self.ns, dest, &flow)?;
         wait(self.timeouts.send.deadline(), || {
             self.ns
                 .with(|s| match super::mcast::send_raw(s, h, &pkt, meta, group) {
@@ -616,6 +635,9 @@ impl SocketOps for IcmpSocket {
     }
 
     fn setsockopt(&self, level: i32, name: i32, v: &[u8]) -> KResult<()> {
+        if !self.v6 && level == 0 && super::mcast::is_opt4(name) {
+            return self.mc.set4(&self.ns, false, name, v);
+        }
         if self.v6 && level == 41 && super::mcast::is_opt6(name) {
             return self.mc.set6(&self.ns, false, name, v);
         }
@@ -638,6 +660,9 @@ impl SocketOps for IcmpSocket {
         Ok(())
     }
     fn getsockopt(&self, level: i32, name: i32) -> KResult<Vec<u8>> {
+        if !self.v6 && level == 0 && super::mcast::is_opt4(name) {
+            return self.mc.get4(name);
+        }
         if self.v6 && level == 41 && super::mcast::is_opt6(name) {
             return self.mc.get6(name);
         }

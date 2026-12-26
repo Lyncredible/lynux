@@ -211,7 +211,11 @@ static void half_open(void) {
         recv(c, b, sizeof b, MSG_WAITALL);
         usleep(20000);
         struct tcp_info i = get(s);
-        bad += i.tcpi_segs_in > 3 || i.tcpi_total_retrans || i.tcpi_bytes_retrans || i.tcpi_total_rto || i.tcpi_bytes_acked != 100;
+        if (i.tcpi_segs_in > 3 || i.tcpi_total_retrans || i.tcpi_bytes_retrans || i.tcpi_total_rto || i.tcpi_bytes_acked != 100) {
+            printf("%d: segments in %u, retransmitted %u (%llu bytes), timeouts %u, acked %llu\n", k, i.tcpi_segs_in, i.tcpi_total_retrans,
+                   (unsigned long long)i.tcpi_bytes_retrans, i.tcpi_total_rto, (unsigned long long)i.tcpi_bytes_acked);
+            bad++;
+        }
         no_rtt += !i.tcpi_rtt;
         close(c);
         close(s);

@@ -55,7 +55,9 @@ memberships and a queue of received multicast datagrams.
   and broadcasts, and send to them. Test `mcv6`, output as Linux 7.0's.
   Received from outside the VM: compared by hand only (QEMU's `-netdev
   dgram`).
-- [ ] No MLD.
-- [ ] Raw sockets don't hear UDP to a group, nor what this host sends to an
-  IPv4 one, and use IP_TTL for it.
+- [x] IPv4 groups and broadcasts on raw and ping sockets: options, delivery
+  and loopback as Linux's; icmp_echo_ignore_all, _broadcasts and IPv6's
+  echo_ignore_all, _multicast are honoured (test mcraw4).
+- [ ] Raw sockets don't hear UDP to a group or broadcast address.
+- [ ] No MLD is sent.
 - [ ] UDP to an IPv6 group behind extension headers goes to one socket.
