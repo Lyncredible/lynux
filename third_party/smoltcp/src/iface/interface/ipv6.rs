@@ -262,6 +262,11 @@ impl InterfaceInner {
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 
+        // Lynux
+        if meta.raw_only {
+            return None;
+        }
+
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         if next_header == IpProtocol::Tcp && ipv6_repr.dst_addr.x_is_unicast() {
             // Lynux: also a router's.

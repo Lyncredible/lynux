@@ -330,9 +330,8 @@ impl RawSocket {
             g.spec = match dst {
                 IpAddress::Ipv4(a) if !self.is_group(dst) => a,
                 _ => match g.src {
-                    // fib_compute_spec_dst: the route back's source.
-                    IpAddress::Ipv4(a) if self.ns.is_local(g.src) => a,
-                    _ => self.ns.link_v4(g.ifindex).unwrap_or(g.spec),
+                    IpAddress::Ipv4(a) => self.ns.spec_dst(a, g.ifindex).unwrap_or(g.spec),
+                    _ => g.spec,
                 },
             };
             q.push_back((data[..k].to_vec(), g));

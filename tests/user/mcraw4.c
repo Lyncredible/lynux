@@ -176,6 +176,88 @@ int main(void) {
     in.sin_addr.s_addr = inet_addr("224.0.0.97"), in.sin_port = htons(900);
     printf("  UDP: %s\n", err(sendto(r, "hello", 5, 0, (void *)&in, sizeof in)));
     usleep(50000), wire(), close(r);
+    puts("UDP, heard by raw sockets");
+    r = make(SOCK_RAW, IPPROTO_UDP), s = socket(AF_INET, SOCK_DGRAM, 0);
+    int u = make(SOCK_DGRAM, 0);
+    in.sin_addr.s_addr = 0, in.sin_port = htons(900);
+    bind(u, (void *)&in, sizeof in);
+    group(s, IP_MULTICAST_IF, "0.0.0.0", eth), group(u, IP_ADD_MEMBERSHIP, "224.0.0.99", eth);
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    const char *to[] = {"224.0.0.99", "224.0.0.98", "10.0.2.255", "255.255.255.255"};
+    for (int i = 0; i < 4; i++) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(900), .sin_addr = {inet_addr(to[i])}};
+        printf("  to %s: %s\n", to[i], err(sendto(s, "hello", 5, 0, (void *)&a, sizeof a)));
+        usleep(50000), hear("udp", u), hear("raw", r), wire();
+    }
+    printf("  lo %s, join %s\n", err(group(s, IP_MULTICAST_IF, "0.0.0.0", lo)), err(group(u, IP_ADD_MEMBERSHIP, "224.0.0.98", lo)));
+    struct sockaddr_in al = {.sin_family = AF_INET, .sin_port = htons(900), .sin_addr = {inet_addr("224.0.0.98")}};
+    printf("  to lo: %s\n", err(sendto(s, "hello", 5, 0, (void *)&al, sizeof al)));
+    usleep(50000), hear("udp", u), hear("raw", r), wire();
+    al.sin_port = htons(901);
+    printf("  to nobody's port: %s\n", err(sendto(s, "hello", 5, 0, (void *)&al, sizeof al)));
+    usleep(50000), hear("udp", u), hear("raw", r);
+    // Sizes at the limits.
+    static char big[70000];
+    int sizes[] = {0, 1472, 1473, 9000, 65507, 65508, 65535, 65536};
+    int room = 1 << 20;
+    al.sin_port = htons(900), setsockopt(u, SOL_SOCKET, SO_RCVBUF, &room, sizeof room), setsockopt(s, SOL_SOCKET, SO_SNDBUF, &room, sizeof room), setsockopt(r, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+    for (int k = 0; k < 2; k++) {
+        group(s, IP_MULTICAST_IF, "0.0.0.0", k ? eth : lo), al.sin_addr.s_addr = inet_addr(k ? "224.0.0.99" : "224.0.0.98");
+        for (int i = 0; i < 8; i++) {
+            int n = sendto(s, big, sizes[i], 0, (void *)&al, sizeof al);
+            printf("  %d by %s: %d %s", sizes[i], k ? "eth0" : "lo", n, n < 0 ? err(n) : "ok");
+            usleep(50000);
+            n = recv(u, big, sizeof big, 0), printf(", udp %d", n);
+            n = recv(r, big, sizeof big, 0), printf(", raw %d\n", n);
+        }
+    }
+    opt(s, IP_MULTICAST_TTL, 0);
+    printf("  ttl 0: %s\n", err(sendto(s, "hello", 5, 0, (void *)&al, sizeof al)));
+    while (recv(p, big, sizeof big, 0) > 0)
+        ;
+    usleep(50000), hear("udp", u), hear("raw", r), wire();
+    close(r), close(s), close(u);
+    puts("IPv6");
+    r = socket(AF_INET6, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_UDP), s = socket(AF_INET6, SOCK_DGRAM, 0), u = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in6 b6 = {.sin6_family = AF_INET6, .sin6_port = htons(900)};
+    bind(u, (void *)&b6, sizeof b6);
+    struct ipv6_mreq m6 = {.ipv6mr_interface = eth};
+    inet_pton(AF_INET6, "ff02::99", &m6.ipv6mr_multiaddr);
+    setsockopt(u, 41, IPV6_ADD_MEMBERSHIP, &m6, sizeof m6);
+    for (int i = 0; i < 3; i++) {
+        const char *g = i ? i == 1 ? "ff02::98" : "ff02::1" : "ff02::99";
+        b6.sin6_scope_id = eth, inet_pton(AF_INET6, g, &b6.sin6_addr);
+        printf("  to %s: %s\n", g, err(sendto(s, "hello", 5, 0, (void *)&b6, sizeof b6)));
+        usleep(50000);
+        for (int k = 0; k < 2; k++) {
+            unsigned char b[100];
+            int n;
+            for (int c = 0; (n = recv(k ? r : u, b, sizeof b, 0)) > 0 || !c; c++) {
+                printf("    %s: %d%s%s", k ? "raw" : "udp", n, n < 0 ? " " : "", n < 0 ? err(n) : "");
+                if (k && n >= 8)
+                    printf(", to port %d, length %d, checksum %s", b[2] << 8 | b[3], b[4] << 8 | b[5], b[6] | b[7] ? "some" : "none");
+                puts("");
+                if (n < 0)
+                    break;
+            }
+        }
+    }
+    inet_pton(AF_INET6, "ff02::99", &b6.sin6_addr);
+    setsockopt(u, SOL_SOCKET, SO_RCVBUF, &room, sizeof room), setsockopt(s, SOL_SOCKET, SO_SNDBUF, &room, sizeof room), setsockopt(r, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+    int sizes6[] = {0, 1452, 1453, 65487, 65488, 65527, 65528, 65536};
+    for (int i = 0; i < 9; i++) {
+        if (i == 8)
+            setsockopt(s, 41, IPV6_MULTICAST_HOPS, &(int){0}, 4);
+        int n = sendto(s, big, i < 8 ? sizes6[i] : 5, 0, (void *)&b6, sizeof b6);
+        printf("  %d: %d %s", i < 8 ? sizes6[i] : 5, n, n < 0 ? err(n) : "ok");
+        usleep(50000);
+        n = recv(u, big, sizeof big, 0), printf(", udp %d", n);
+        n = recv(r, big, sizeof big, 0), printf(", raw %d\n", n);
+    }
+    close(r), close(s), close(u);
+    s = make(SOCK_DGRAM, IPPROTO_ICMP);
+    group(s, IP_MULTICAST_IF, "0.0.0.0", eth), setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    r = make(SOCK_RAW, IPPROTO_ICMP), group(r, IP_ADD_MEMBERSHIP, "224.0.0.99", eth);
     puts("answers");
     // Too short for its header: an echo request by what is there.
     struct sockaddr_ll sl = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_IP), .sll_ifindex = lo};

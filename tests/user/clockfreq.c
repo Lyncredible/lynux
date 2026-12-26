@@ -15,12 +15,21 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 static long long ns(int id, int sys) { struct timespec t; if (sys) syscall(SYS_clock_gettime, id, &t); else clock_gettime(id, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
-// Over `ms`, how far CLOCK id ran ahead of MONOTONIC_RAW, in us.
+// How far CLOCK id is ahead of MONOTONIC_RAW, in ns: read between two
+// reads of that, as close together as they get in a few tries.
+static long long ahead(int id, int sys) {
+    long long best = 1LL << 62, d = 0;
+    for (int k = 0; k < 20 && best > 2000; k++) {
+        long long r = ns(CLOCK_MONOTONIC_RAW, sys), a = ns(id, sys), r2 = ns(CLOCK_MONOTONIC_RAW, sys);
+        if (r2 - r < best) best = r2 - r, d = a - (r + r2) / 2;
+    }
+    return d;
+}
+// Over `ms`, how far it got further ahead, in us.
 static long lead(int id, int ms, int sys) {
-    long long a = ns(id, sys), r = ns(CLOCK_MONOTONIC_RAW, sys);
+    long long a = ahead(id, sys);
     usleep(ms * 1000);
-    long long b = ns(id, sys), r2 = ns(CLOCK_MONOTONIC_RAW, sys);
-    return ((b - a) - (r2 - r)) / 1000;
+    return (ahead(id, sys) - a) / 1000;
 }
 static const char *bk(long us, long want) { long d = us - want; if (d < 0) d = -d; long tol = (want < 0 ? -want : want) / 5 + 20; return d <= tol ? "~expected" : "off"; }
 static void show(const char *what, int ms, long want) {
