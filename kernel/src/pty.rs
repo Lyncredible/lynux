@@ -293,14 +293,17 @@ impl Node for Master {
     }
     fn write_at(&self, _off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
         let mut n = 0;
-        let before = self.tty.input_level();
+        let mut before = self.tty.input_level();
         let r = (|| -> KResult<()> {
             for &c in buf {
                 if !self.room() {
                     if n > 0 || nb {
                         break;
                     }
+                    // Who reads must hear of what is there.
+                    self.tty.input_notify(before);
                     let r = wait_event(&[&self.tty.wq], None, true, || self.room().then_some(()));
+                    before = self.tty.input_level();
                     if r.is_err() {
                         return Err(ERESTARTSYS);
                     }

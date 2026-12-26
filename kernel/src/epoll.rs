@@ -74,12 +74,50 @@ impl PollHead {
         }
     }
 
+    /// The live entries here.
+    fn items(&self) -> Vec<Arc<Item>> {
+        let w = self.watch.lock();
+        w.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|i| i.file.strong_count() > 0 && !i.gone.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// How far up epoll files watch the one this is of.
+    fn height(&self, depth: usize) -> usize {
+        if depth > MAX_NESTS {
+            return 0;
+        }
+        let up = |i: Arc<Item>| i.ep.upgrade().map_or(0, |e| e.head.height(depth + 1) + 1);
+        self.items().into_iter().map(up).max().unwrap_or(0)
+    }
+
+    /// Whether there aren't too many ways up from here, by length: each is
+    /// told of every change (reverse_path_check).
+    fn few_paths(&self, depth: usize, count: &mut [usize; MAX_NESTS + 1]) -> bool {
+        const LIMITS: [usize; MAX_NESTS + 1] = [usize::MAX, 500, 100, 50, 10];
+        let items = self.items();
+        if items.is_empty() && depth > 0 {
+            count[depth - 1] += 1;
+            return count[depth - 1] <= LIMITS[depth - 1];
+        }
+        depth <= MAX_NESTS
+            && items
+                .iter()
+                .all(|i| (i.ep.upgrade()).is_none_or(|e| e.head.few_paths(depth + 1, count)))
+    }
+
     /// `tell`, and wake everyone who polls.
     pub fn wake(&self, key: u16) {
         self.tell(key);
         poll_wake();
     }
 }
+
+/// EP_MAX_NESTS: how many epoll files may be above one.
+const MAX_NESTS: usize = 4;
+/// Held to add entries that lead to more epoll files (epnested_mutex).
+static NESTED: SpinLock<()> = SpinLock::new(());
 
 /// How an entry hears of changes.
 #[derive(PartialEq)]
@@ -104,6 +142,8 @@ struct Item {
     data: AtomicU64,
     /// On the ready list.
     queued: AtomicBool,
+    /// Deleted: never listed again.
+    gone: AtomicBool,
     /// Counts changes, to see one that comes while the file is asked.
     seq: AtomicU64,
     hook: Hook,
@@ -219,9 +259,22 @@ impl Epoll {
         if !f.can_poll() {
             return Err(EPERM);
         }
-        if let Some(e) = f.node.as_any().downcast_ref::<Epoll>() {
-            // Nested epoll: refuse loops (direct or via a chain).
-            if e.reaches(self, 0) {
+        let watched = || {
+            let mut w = false;
+            f.poll_heads(&mut |h| w |= !h.items().is_empty());
+            w
+        };
+        // Files to drop once unlocked.
+        let mut tree = Vec::new();
+        let nested = f.node.as_any().downcast_ref::<Epoll>();
+        let guard = (op == CTL_ADD && (nested.is_some() || watched())).then(|| NESTED.lock());
+        if op == CTL_ADD
+            && let Some(e) = nested
+        {
+            // Neither a loop nor too deep.
+            let down = e.depth(self, 0, &mut tree).ok_or(ELOOP);
+            if down.map_or(true, |d| d + 1 + self.head.height(0) > MAX_NESTS) {
+                drop(guard);
                 return Err(ELOOP);
             }
         }
@@ -253,6 +306,7 @@ impl Epoll {
                     events: AtomicU32::new(ev),
                     data: AtomicU64::new(data),
                     queued: AtomicBool::new(false),
+                    gone: AtomicBool::new(false),
                     seq: AtomicU64::new(0),
                     hook,
                     seen: AtomicU64::new(u64::MAX),
@@ -282,14 +336,27 @@ impl Epoll {
         let loose = v.iter().filter(|i| i.hook != Hook::Hung).count();
         self.loose.store(loose, Ordering::Relaxed);
         drop(v);
-        if !gone.is_empty() {
-            let mut l = self.list.lock();
-            l.retain(|i| !gone.iter().any(|g| Arc::ptr_eq(g, i)));
-        }
+        self.forget(&gone);
         if let Some(i) = item {
             if op == CTL_ADD {
                 f.poll_heads(&mut |h| h.add(&i));
             }
+            if guard.is_some() {
+                let few = |e: &Epoll| e.head.few_paths(1, &mut [0; MAX_NESTS + 1]);
+                let mut ok =
+                    nested.is_none_or(few) && tree.iter().all(|f| of(&f.0).is_none_or(few));
+                if nested.is_none() {
+                    let mut count = [0; MAX_NESTS + 1];
+                    f.poll_heads(&mut |h| ok &= h.few_paths(0, &mut count));
+                }
+                if !ok {
+                    self.items.lock().retain(|x| !Arc::ptr_eq(x, &i));
+                    self.forget(&[i]);
+                    drop(guard);
+                    return Err(EINVAL);
+                }
+            }
+            drop(guard);
             // Ready already? Those that are asked are, by who waits.
             if i.hung() && i.ready() != 0 {
                 self.queue(&i);
@@ -300,11 +367,23 @@ impl Epoll {
         Ok(())
     }
 
+    /// Entries no longer in `items` leave the ready list for good.
+    fn forget(&self, gone: &[Arc<Item>]) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut l = self.list.lock();
+        for i in gone {
+            i.gone.store(true, Ordering::Relaxed);
+        }
+        l.retain(|i| !i.gone.load(Ordering::Relaxed));
+    }
+
     /// Put `i` on the ready list.
     fn queue(&self, i: &Arc<Item>) {
         let mut l = self.list.lock();
         i.seq.fetch_add(1, Ordering::Relaxed);
-        if !i.queued.swap(true, Ordering::Relaxed) {
+        if !i.gone.load(Ordering::Relaxed) && !i.queued.swap(true, Ordering::Relaxed) {
             l.push_back(i.clone());
         }
     }
@@ -339,23 +418,40 @@ impl Epoll {
         now
     }
 
-    /// True if `target` is reachable from this epoll's interest list.
-    fn reaches(&self, target: &Epoll, depth: u32) -> bool {
-        if core::ptr::eq(self, target) || depth > 5 {
-            return true;
+    /// How deep the epoll files below go; each is added to `tree` with that.
+    /// None if too deep, or if `not` is one.
+    fn depth(
+        &self,
+        not: &Epoll,
+        level: usize,
+        tree: &mut Vec<(Arc<File>, usize)>,
+    ) -> Option<usize> {
+        if core::ptr::eq(self, not) || level > MAX_NESTS {
+            return None;
         }
-        let files: Vec<Arc<File>> = self
-            .items
-            .lock()
-            .iter()
-            .filter_map(|i| i.file.upgrade())
-            .collect();
-        files.iter().any(|f| {
-            f.node
-                .as_any()
-                .downcast_ref::<Epoll>()
-                .is_some_and(|e| e.reaches(target, depth + 1))
-        })
+        let mut below: Vec<Arc<File>> = {
+            let v = self.items.lock();
+            (v.iter().filter(|i| i.hook == Hook::Nested))
+                .filter_map(|i| i.file.upgrade())
+                .collect()
+        };
+        let mut deepest = 0;
+        // Taken off only once in `tree`, so that none is dropped here.
+        while let Some(f) = below.last() {
+            let seen = tree.iter().find(|t| Arc::ptr_eq(&t.0.node, &f.node));
+            let d = match (seen.map(|t| t.1), of(f)) {
+                (Some(d), _) => Some(d),
+                (None, Some(e)) => e.depth(not, level + 1, tree),
+                (None, None) => Some(0),
+            };
+            tree.push((below.pop()?, d.unwrap_or(0)));
+            let Some(d) = d else {
+                tree.extend(below.into_iter().map(|f| (f, 0)));
+                return None;
+            };
+            deepest = deepest.max(d + 1);
+        }
+        Some(deepest)
     }
 
     /// Up to `max` events, in the ready list's order. Level-triggered entries
@@ -381,10 +477,17 @@ impl Epoll {
                 continue;
             };
             l.remove(k);
+            // Another may have disarmed it, or EPOLL_CTL_MOD come, since.
             let events = i.events.load(Ordering::Relaxed);
+            let armed = events & !FLAGS != 0;
+            let r = r & if armed {
+                events | EPOLLERR | EPOLLHUP
+            } else {
+                0
+            };
             let oneshot = events & EPOLLONESHOT != 0;
             // Changed since it was asked.
-            let mut stay = i.seq.load(Ordering::Relaxed) != seq;
+            let mut stay = armed && i.seq.load(Ordering::Relaxed) != seq;
             if r != 0 {
                 if oneshot {
                     i.events.store(events & FLAGS, Ordering::Relaxed);
@@ -418,6 +521,9 @@ impl Epoll {
         let mut l = self.list.lock();
         for h in hits.iter().rev() {
             let i = &h.item;
+            if i.gone.load(Ordering::Relaxed) {
+                continue;
+            }
             if h.asked & EPOLLONESHOT != 0 {
                 // Unless EPOLL_CTL_MOD came meanwhile.
                 let was = h.asked & FLAGS;
@@ -431,6 +537,9 @@ impl Epoll {
             }
             l.push_front(i.clone());
         }
+        drop(l);
+        self.wq.wake_all();
+        self.head.wake(POLLIN);
     }
 
     pub fn wait(&self, max: usize, timeout_ns: Option<u64>) -> KResult<Vec<Hit>> {
@@ -452,6 +561,13 @@ impl Epoll {
         });
         if sleeps {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if r.is_err() {
+            // One that told only us, of an EXCLUSIVE entry.
+            let v = self.collect(max);
+            if !v.is_empty() {
+                return Ok(v);
+            }
         }
         match r {
             Ok(v) => Ok(v),
@@ -571,6 +687,10 @@ impl Node for Epoll {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
+}
+
+fn of(f: &Arc<File>) -> Option<&Epoll> {
+    f.node.as_any().downcast_ref()
 }
 
 pub fn valid_events(ev: u32) -> u32 {

@@ -1352,6 +1352,7 @@ impl Tty {
                     }
                 }
                 self.head.tell(POLL_WRITE);
+                self.master_head.tell(POLL_WRITE);
                 self.rouse();
                 Ok(0)
             }
@@ -1366,7 +1367,12 @@ impl Tty {
                 }
                 match &self.pty {
                     Some(p) if master => match arg {
-                        0 | 1 => p.master_stopped.store(arg == 0, Ordering::SeqCst),
+                        0 | 1 => {
+                            p.master_stopped.store(arg == 0, Ordering::SeqCst);
+                            if arg == 1 {
+                                self.master_head.tell(POLL_WRITE);
+                            }
+                        }
                         // The master's own characters are the default ones.
                         _ => self.input(if arg == 2 { 0x13 } else { 0x11 }),
                     },

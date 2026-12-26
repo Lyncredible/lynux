@@ -672,6 +672,7 @@ impl SocketOps for UnixSocket {
         let SockAddr::Unix(name) = addr else {
             if self.ty == DGRAM && addr == SockAddr::Unspec {
                 self.inner.lock().dgram_peer = None;
+                self.rx.head.wake(POLL_SEND);
                 return Ok(());
             }
             return Err(EINVAL);
@@ -685,6 +686,8 @@ impl SocketOps for UnixSocket {
         }
         if self.ty == DGRAM {
             self.inner.lock().dgram_peer = Some((Arc::downgrade(&dst), name));
+            // The one before may have been full.
+            self.rx.head.wake(POLL_SEND);
             return Ok(());
         }
         match self.inner.lock().conn {

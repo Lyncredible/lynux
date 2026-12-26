@@ -18,6 +18,9 @@ struct State {
     interval: u64,
     /// Expirations not yet read.
     ticks: u64,
+    /// Pollers were told of them: once until they are read, as Linux's timer
+    /// only goes on then.
+    told: bool,
     /// Armed with an absolute wall-clock time: follows clock steps.
     wall: bool,
     /// TFD_TIMER_CANCEL_ON_SET, and a step happened since (ECANCELED).
@@ -90,6 +93,7 @@ impl TimerFd {
                     }
                 }
             };
+            s.told = s.ticks > 0;
             (old, s.deadline != 0, s.ticks > 0)
         };
         if fired {
@@ -200,9 +204,10 @@ pub fn tick(now: u64) {
             return false;
         };
         let mut s = t.st.lock();
-        // Told once until it is read: Linux's timer only goes on then.
-        let told = s.ticks != 0;
-        if expire(&mut s, now) && !told {
+        // Or someone who asked for the time saw it expire first.
+        expire(&mut s, now);
+        if s.ticks != 0 && !s.told {
+            s.told = true;
             fired.push(t.clone());
         }
         s.deadline != 0
@@ -262,13 +267,14 @@ impl Node for TimerFd {
         let r = wait_event(&[&self.wq], None, true, || {
             let mut s = self.st.lock();
             if core::mem::take(&mut s.canceled) {
-                s.ticks = 0;
+                (s.ticks, s.told) = (0, false);
                 return Some(Err(ECANCELED));
             }
             expire(&mut s, crate::arch::time::monotonic_ns());
             if s.ticks == 0 {
                 return if nb { Some(Err(EAGAIN)) } else { None };
             }
+            s.told = false;
             buf[..8].copy_from_slice(&core::mem::take(&mut s.ticks).to_le_bytes());
             Some(Ok(8))
         });

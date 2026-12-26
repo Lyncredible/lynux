@@ -51,7 +51,8 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] epoll's ready list (`PollHead`): pipes, unix sockets, eventfds, timerfds,
   signalfds, terminals and epoll files say what changed, so EPOLLET entries
   are told once for each event and events come in Linux's order (test
-  `epollready`, output as Linux 7.0's).
+  `epollready`, output as Linux 7.0's). Epoll files nest 4 deep, with Linux's
+  limits on paths (test `epollwake`).
 - [ ] The other files (TCP, UDP and other sockets, pidfds, inotify, ...) don't:
   epoll asks them each time, and unrelated wakeups repeat EPOLLET events.
 
