@@ -340,6 +340,7 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             me.process.dumpable.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        *p.mem_ns.lock() = me.process.mem_ns.lock().clone();
         *p.ns.lock() = child_ns;
         p.oom_score_adj.store(
             me.process.oom_score_adj.load(Ordering::Relaxed),
@@ -647,10 +648,19 @@ pub fn sys_execve(
         (next.euid, next.egid) = (next.uid, next.gid);
         (next.suid, next.fsuid, next.sgid, next.fsgid) = (next.uid, next.uid, next.gid, next.gid);
     }
-    let readable = crate::fs::perm::check(&*node, crate::fs::perm::MAY_READ).is_ok()
-        && execfd
-            .as_ref()
-            .is_none_or(|(n, _)| crate::fs::perm::check(&**n, crate::fs::perm::MAY_READ).is_ok());
+    // Where a capability lets one look into it, when it isn't dumpable; None:
+    // here, and every file of it can be read.
+    let mut unread = None;
+    for n in [Some(&node), execfd.as_ref().map(|(n, _)| n)]
+        .into_iter()
+        .flatten()
+    {
+        if crate::fs::perm::check(&**n, crate::fs::perm::MAY_READ).is_err() {
+            let s = n.stat();
+            let ns = unread.unwrap_or_else(crate::userns::current);
+            unread = Some(ns.having(s.uid, s.gid));
+        }
+    }
     // A binfmt_misc O entry: the binary, open for the interpreter in the
     // lowest descriptor free once close-on-exec ones are gone.
     let execfd = match execfd {
@@ -688,7 +698,7 @@ pub fn sys_execve(
         p.clone()
     };
     let exe = (exe.unwrap_or(canon), exe_live);
-    exec_commit(tf, img, exe, &comm, (&next, secure), readable, &old, execfd)?;
+    exec_commit(tf, img, exe, &comm, (&next, secure), unread, &old, execfd)?;
     current().process.personality.store(per, Ordering::Relaxed);
     crate::task::ptrace::on_exec(tf);
     Ok(0)
@@ -718,7 +728,7 @@ fn exec_commit(
     (path, live): (String, Option<Arc<crate::fs::live::LivePath>>),
     name: &str,
     (next, secure): (&crate::task::cred::Cred, bool),
-    readable: bool,
+    unread: Option<Arc<crate::userns::UserNs>>,
     old: &crate::task::cred::Cred,
     execfd: Option<Arc<crate::fd::File>>,
 ) -> KResult<()> {
@@ -845,15 +855,17 @@ fn exec_commit(
     crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.
     // Nor may who started it look into one that gains ids or capabilities.
-    let dumpable =
-        readable && next.euid == next.uid && next.egid == next.gid && next.prm & !old.prm == 0;
+    let gains = crate::task::cred::gains(old, next);
+    let same = (next.euid, next.egid) == (next.uid, next.gid);
+    let dumpable = unread.is_none() && same && !gains;
+    *me.process.mem_ns.lock() = unread.unwrap_or_else(crate::userns::current);
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
     me.process
         .exit_signal
         .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);
     // Before it gains privileges: signals its children were given for it stop.
     me.process.exec_id.fetch_add(1, Ordering::Release);
-    super::prctl::exec(me, secure || next.prm & !old.prm != 0);
+    super::prctl::exec(me, secure || gains);
     crate::task::cred::exec(&me.process, *next);
     if !dumpable {
         // Others' events don't count a program they may not look into.

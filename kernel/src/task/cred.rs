@@ -142,6 +142,20 @@ pub fn cred_ns_capable(c: &Cred, cns: &UserNs, ns: &UserNs, cap: u32) -> bool {
     }
 }
 
+/// Whether `c`, living in `cns`, has every capability in `ns` as the owner of
+/// a namespace between them (that part of Linux's cred_cap_issubset).
+pub fn made_ns(c: &Cred, cns: &UserNs, ns: &UserNs) -> bool {
+    cred_ns_capable(&Cred { eff: 0, ..*c }, cns, ns, CAP_SYS_PTRACE)
+}
+
+/// Whether going from `old` to `new` changes ids or gains capabilities, after
+/// which others may not look into the process and its parent-death signal is
+/// cleared (Linux commit_creds).
+pub fn gains(old: &Cred, new: &Cred) -> bool {
+    (old.euid, old.egid, old.fsuid, old.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid)
+        || new.prm & !old.prm != 0
+}
+
 /// Whether the current process has `cap` in user namespace `ns` (the
 /// kernel itself always does).
 pub fn ns_capable(ns: &UserNs, cap: u32) -> bool {
@@ -564,16 +578,21 @@ fn access_by(caller: &Process, target: &Process, by: impl Fn(&Cred) -> Cred) -> 
     let cns = caller.ns.lock().user.clone();
     let tns = target.ns.lock().user.clone();
     let c = by(&caller.cred.lock());
-    if cred_ns_capable(&c, &cns, &tns, CAP_SYS_PTRACE) {
-        return true;
+    let held = |ns: &UserNs| cred_ns_capable(&c, &cns, ns, CAP_SYS_PTRACE);
+    if !held(&tns) {
+        let t = *target.cred.lock();
+        let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
+            && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
+        // The target may not hold permitted capabilities the caller lacks.
+        if !ids || !Arc::ptr_eq(&cns, &tns) || t.prm & !c.prm != 0 {
+            return false;
+        }
     }
-    let t = *target.cred.lock();
-    let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
-        && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
-    // The target may not hold permitted capabilities the caller lacks.
-    ids && Arc::ptr_eq(&cns, &tns)
-        && t.prm & !c.prm == 0
-        && target.dumpable.load(core::sync::atomic::Ordering::Relaxed)
+    // It may hold what is not for its namespace: what it had before it joined.
+    target.dumpable.load(core::sync::atomic::Ordering::Relaxed) || {
+        let home = target.mem_ns.lock().clone();
+        held(&home)
+    }
 }
 
 /// Whether `caller` may send `sig` to `target` (Linux kill_ok_by_cred):
