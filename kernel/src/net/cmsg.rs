@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::wire::IpAddress;
 
 /// What one datagram goes out with.
+#[derive(Clone)]
 pub struct SendCtl {
     pub tos: u8,
     /// The TTL / hop limit, 0 included (IPv6).
