@@ -390,6 +390,8 @@ pub struct Process {
     pub pid_head: Arc<crate::epoll::PollHead>,
     /// Wait status once all threads have exited (zombie).
     pub zombie: SpinLock<Option<i32>>,
+    /// The signal its parent gets when it ends (0, or past 64: none).
+    pub exit_signal: AtomicU32,
     /// Pending stop/continue notification for the parent's wait4.
     pub event: SpinLock<ChildEvent>,
     /// Woken when a child changes state.
@@ -509,6 +511,7 @@ impl Process {
                 shared_notes: alloc::vec::Vec::new(),
             }),
             zombie: SpinLock::new(None),
+            exit_signal: AtomicU32::new(signal::SIGCHLD),
             event: SpinLock::new(ChildEvent::None),
             child_wait: WaitQueue::new(),
             nice: AtomicI32::new(0),

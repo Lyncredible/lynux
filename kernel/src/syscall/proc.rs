@@ -5,7 +5,7 @@ use crate::errno::*;
 use crate::fd::FdTable;
 use crate::sync::SpinLock;
 use crate::task::exit::{GROUP_EXEC_WAIT, VFORK_WAIT, exit_group, exit_status, release_vfork};
-use crate::task::signal::SigAction;
+use crate::task::signal::{SIGCHLD, SigAction};
 use crate::task::wait::{WaitError, wait_event};
 use crate::task::*;
 use crate::uaccess;
@@ -46,7 +46,9 @@ pub fn sys_clone(
     ctid: u64,
     tls: u64,
 ) -> KResult<u64> {
-    do_clone(tf, flags, stack, ptid, ctid, tls)
+    // CSIGNAL
+    let (flags, sig) = (flags & !0xff, flags as u32 & 0xff);
+    do_clone(tf, (flags, sig), stack, ptid, ctid, tls)
 }
 
 pub fn sys_clone3(tf: &mut TrapFrame, args: u64, size: u64) -> KResult<u64> {
@@ -56,12 +58,16 @@ pub fn sys_clone3(tf: &mut TrapFrame, args: u64, size: u64) -> KResult<u64> {
     let a: [u64; 8] = uaccess::read(args)?;
     // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
     let stack = if a[5] != 0 { a[5] + a[6] } else { 0 };
-    do_clone(tf, a[0] | (a[4] & 0xff), stack, a[3], a[2], a[7])
+    if a[4] > 64 || a[0] & (CLONE_THREAD | CLONE_PARENT) != 0 && a[4] != 0 {
+        return Err(EINVAL);
+    }
+    do_clone(tf, (a[0], a[4] as u32), stack, a[3], a[2], a[7])
 }
 
+/// `sig`: the signal the parent gets when the child ends.
 fn do_clone(
     tf: &mut TrapFrame,
-    flags: u64,
+    (flags, sig): (u64, u32),
     stack: u64,
     ptid: u64,
     ctid: u64,
@@ -176,6 +182,11 @@ fn do_clone(
             me.process.sid(),
         );
         p.parent_tid.store(me.tid, Ordering::Relaxed);
+        let sig = match flags & CLONE_PARENT {
+            0 => sig,
+            _ => me.process.exit_signal.load(Ordering::Relaxed),
+        };
+        p.exit_signal.store(sig, Ordering::Relaxed);
         p.sig.lock().actions = me.process.sig.lock().actions;
         *p.cgroup.lock() = cgroup.clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
@@ -330,7 +341,7 @@ fn do_clone(
     }
     crate::perf::fork(current(), &child, flags & CLONE_THREAD != 0);
     *child.landlock.lock() = current().landlock.lock().clone();
-    let ev = crate::task::ptrace::on_clone(&child, flags);
+    let ev = crate::task::ptrace::on_clone(&child, flags, sig);
     spawn(child.clone());
     if let Some(ev) = ev {
         crate::task::ptrace::event(tf, ev, vtid as u64);
@@ -628,6 +639,9 @@ fn exec_commit(
     // An execute-only image must not be exposed through a core dump.
     let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
+    me.process
+        .exit_signal
+        .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);
     super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
     crate::task::cred::exec(&me.process, *next);
     me.process.exec_task.store(0, Ordering::Release);
@@ -686,8 +700,8 @@ fn sel_global(pid: i32) -> KResult<i32> {
 }
 
 pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u64> {
-    // __WNOTHREAD, __WALL, __WCLONE.
-    const VALID: i32 = WNOHANG | WUNTRACED | WCONTINUED | 0x2000_0000 | 0x4000_0000 | i32::MIN;
+    // __WNOTHREAD
+    const VALID: i32 = WNOHANG | WUNTRACED | WCONTINUED | 0x2000_0000 | WALL | WCLONE;
     if options & !VALID != 0 {
         return Err(EINVAL);
     }
@@ -705,6 +719,9 @@ pub fn sys_wait4(pid: i32, status: u64, options: i32, rusage: u64) -> KResult<u6
 }
 
 const WEXITED: i32 = 4;
+/// __WALL and __WCLONE
+const WALL: i32 = 0x4000_0000;
+const WCLONE: i32 = i32::MIN;
 const WNOWAIT: i32 = 0x0100_0000;
 const P_ALL: i32 = 0;
 const P_PID: i32 = 1;
@@ -806,7 +823,7 @@ fn waitid(idtype: i32, id: i32, options: i32) -> KResult<Waited> {
 /// whether a PIDFD_NONBLOCK pidfd says not to block: EAGAIN while it runs.
 fn waitid_who(idtype: i32, id: i32, options: i32) -> KResult<(i32, bool)> {
     const VALID: i32 =
-        WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x2000_0000 | 0x4000_0000 | i32::MIN;
+        WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x2000_0000 | WALL | WCLONE;
     if options & !VALID != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
         return Err(EINVAL);
     }
@@ -945,7 +962,17 @@ fn look(
     exited: bool,
     take: bool,
 ) -> Option<KResult<(u32, i32)>> {
+    // Children it traces come in their turn, before other tracees.
+    let traced = me.tracees.lock().clone();
     let matches = |c: &Process| -> bool {
+        // eligible_child: those it traces, whatever their exit signal.
+        let clone = c.exit_signal.load(Ordering::Relaxed) != SIGCHLD;
+        if clone != (options & WCLONE != 0)
+            && options & WALL == 0
+            && !traced.iter().any(|t| t.tid == c.pid)
+        {
+            return false;
+        }
         match pid {
             -1 => true,
             0 => c.pgid() == me.pgid(),
@@ -954,8 +981,6 @@ fn look(
         }
     };
     let mut any = false;
-    // Children it traces come in their turn, before other tracees.
-    let traced = me.tracees.lock().clone();
     let children = me.children.lock();
     for c in children.iter() {
         if !matches(c) {

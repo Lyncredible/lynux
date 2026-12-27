@@ -201,6 +201,7 @@ fn process_exit(p: &Arc<Process>) {
         let init = subreaper_for(p, &pidns).unwrap_or_else(|| reaper_for(&pidns, p.pid));
         for c in children.iter() {
             *c.parent.lock() = Arc::downgrade(&init);
+            c.exit_signal.store(SIGCHLD, Ordering::Relaxed);
             c.parent_tid.store(init.pid, Ordering::Relaxed);
         }
         init.children.lock().extend(children.iter().cloned());
@@ -227,17 +228,26 @@ fn process_exit(p: &Arc<Process>) {
     }
 }
 
-/// `p` became a zombie of `parent`: SIGCHLD, or auto-reaped if the parent
-/// ignores SIGCHLD (or set SA_NOCLDWAIT).
+/// `p` became a zombie of `parent`: its exit signal. If that is SIGCHLD and the
+/// parent ignores it, or set SA_NOCLDWAIT, it is reaped.
 fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>) {
     let a = parent.sig.lock().actions[SIGCHLD as usize];
-    if a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0 {
+    let chld = p.exit_signal.load(Ordering::Relaxed) == SIGCHLD;
+    let ignored = chld && a.handler == signal::SIG_IGN;
+    if ignored || chld && a.flags & signal::SA_NOCLDWAIT != 0 {
         parent.children.lock().retain(|c| c.pid != p.pid);
+        if !ignored {
+            signal::notify_exit(p, parent, status_of(p));
+        }
         unregister_process(p.pid);
         parent.child_changed();
     } else {
-        signal::notify_parent(p, SIGCHLD);
+        signal::notify_exit(p, parent, status_of(p));
     }
+}
+
+fn status_of(p: &Process) -> i32 {
+    p.zombie.lock().unwrap_or(0)
 }
 
 /// The parent thread of `c` exited: each of its threads' PR_SET_PDEATHSIG

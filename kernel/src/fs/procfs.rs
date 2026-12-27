@@ -1386,7 +1386,11 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
         low(ign),
         low(caught),
         blocked,
-        if is_main { 17 } else { -1 },
+        if is_main {
+            p.exit_signal.load(Relaxed) as i32
+        } else {
+            -1
+        },
         cpu,
         if policy & 3 != 0 { rtprio } else { 0 },
         policy & !0x4000_0000,

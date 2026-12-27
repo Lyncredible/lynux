@@ -3,7 +3,7 @@ use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::current;
-use crate::task::signal::{SIGCHLD, SIGKILL, SIGSTOP, bit, sigchld_info};
+use crate::task::signal::{SIGCHLD, SIGKILL, SIGSTOP, bit};
 use crate::task::wait::{WaitError, wait_event};
 use alloc::sync::Arc;
 
@@ -116,15 +116,11 @@ impl Node for SignalFd {
                     rec[12..16].copy_from_slice(&a.to_le_bytes()); // ssi_pid
                     rec[16..20].copy_from_slice(&b.to_le_bytes()); // ssi_uid
                 }
-                if !matches!(i, crate::task::signal::Info::Sender(s) if s.poll) {
+                if s == SIGCHLD && code > 0 {
+                    rec[40..44].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_status
+                } else if !matches!(i, crate::task::signal::Info::Sender(s) if s.poll) {
                     rec[44..48].copy_from_slice(&(value as i32).to_le_bytes()); // ssi_int
                     rec[48..56].copy_from_slice(&value.to_le_bytes()); // ssi_ptr
-                }
-            } else if s == SIGCHLD {
-                if let Some((code, pid, status)) = sigchld_info(&t.process) {
-                    rec[8..12].copy_from_slice(&code.to_le_bytes());
-                    rec[12..16].copy_from_slice(&pid.to_le_bytes());
-                    rec[40..44].copy_from_slice(&status.to_le_bytes());
                 }
             } else {
                 rec[8..12].copy_from_slice(&0i32.to_le_bytes()); // SI_USER
