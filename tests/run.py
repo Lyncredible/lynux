@@ -20,6 +20,17 @@ ALONE = {"fatalsig", "stopall", "stoptrace", "stopdet", "unixqueue", "uringfull"
          "cgroup-tools", "tcprto", "tcpsysctl", "tcptail", "tcptw",
          "neighload", "keepcnt", "uringcancel"}
 
+# Tests whose `expect` lists only some of the output, or parts of lines.
+LOOSE = set("""
+    klog-ring kstack prockeys unotify fibtrie fibaddr procscsi badargs cputimers threadsoom oom
+    pivot clock fsgsbase unixqueue tcpunread ldt perf fdinfo procthread procent prctl vmaflags
+    vmaname corefilter setmm fcaps unixperm acl tmpfile rawhdr rtlookup addrconf seals procmem
+    staticpie procraw uprobe stackgrow archprctl landlock https-live zsh-interactive zsh-plugins
+    account-tools fs-tools sysctl sys-tools proc-tools proc-files ramfs proc-net sysnet dotfiles
+    avx cgroup-tools loopback ns-tools tools vt gdb iptools tcpdump mountcli server
+    server-claude unix-py account-tty
+""".split())
+
 # --changed: a kernel path (prefix) -> the tests (name patterns) it runs. Any
 # other kernel change runs everything.
 AREAS = {
@@ -61,7 +72,8 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     exit fails the test). `boots`: boot count; each boot must pass (persistence),
     with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT. `mem`: QEMU memory size
     (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2).
-    `any_order`: the `expect` lines may come in any order."""
+    `any_order`: the `expect` lines may come in any order. Unless the test is in
+    LOOSE, the output has them as whole lines, with no others between."""
     if name in TESTS:
         raise ValueError("duplicate test name: %s" % name)
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
@@ -141,6 +153,22 @@ def run_one(name, t, verbose):
     return boot_test(name, t, verbose, initrd)
 
 
+def differs(expect, out):
+    """None if `out` has the lines `expect` from its first to its last and
+    nothing between, else the first difference."""
+    out = [l.rstrip() for l in out.replace("\r", "").split("\n")]
+    expect = [l.rstrip() for l in expect]
+    if not expect:
+        return None
+    if expect[0] not in out:
+        return "no line %r" % expect[0]
+    got = out[out.index(expect[0]):]
+    for i, e in enumerate(expect):
+        if i >= len(got) or got[i] != e:
+            return "line %d is %r, not %r" % (i, got[i] if i < len(got) else None, e)
+    return None
+
+
 def boot_test(name, t, verbose, initrd):
     cmdline, server = t["cmdline"], None
     if t["fixture"] == "https":
@@ -174,7 +202,7 @@ def boot_test(name, t, verbose, initrd):
         extra += ["-drive", "file=%s,if=none,id=d%d,format=raw,cache=unsafe" % (img, i),
                   "-device", "virtio-blk-pci,drive=d%d,disable-modern=on" % i]
     start = time.time()
-    out, ok = "", True
+    out, said, ok = "", "", True
     try:
         for boot in range(1, t["boots"] + 1):
             cl = cmdline
@@ -186,9 +214,10 @@ def boot_test(name, t, verbose, initrd):
                 env["LYNUX_MEM"] = t["mem"]
             if t["cpus"]:
                 env["LYNUX_SMP"] = str(t["cpus"])
-            o, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [], env,
-                               name)
+            o, s, code = run_qemu([QEMU, KERNEL, initrd, cl] + extra, t["timeout"], t["script"] or [], env,
+                                  name)
             out += o
+            said += s
             if code != QEMU_PASS or "KERNEL PANIC" in o:
                 ok = False
                 break
@@ -207,6 +236,8 @@ def boot_test(name, t, verbose, initrd):
             break
         at = found + len(e)
     ok = ok and not missing and not late
+    diff = name not in LOOSE and not missing and not late and differs(t["expect"], out)
+    ok = ok and not diff
     for (size, _, check), img in zip(t["disks"], imgs):
         if ok and check:
             r = subprocess.run(check, shell=True, env=dict(os.environ, IMG=img), capture_output=True, text=True)
@@ -218,9 +249,11 @@ def boot_test(name, t, verbose, initrd):
         msg += " missing=%r" % missing
     if late:
         msg += " not in order from line %d on: %r" % late
+    if diff:
+        msg += " " + diff
     if verbose or not ok:
         # Printed with the result, as tests run in parallel.
-        msg += "\n" + out[-int(os.environ.get("LYNUX_TAIL", "6000")):]
+        msg += "\n" + out[-int(os.environ.get("LYNUX_TAIL", "6000")):] + said[-1000:]
     return ok, msg
 
 
@@ -318,7 +351,8 @@ class Qmp:
 
 
 def run_qemu(cmd, timeout, script, env=None, name="qemu"):
-    """Run QEMU, feeding `script` interactively. Returns (output, exit code)."""
+    """Run QEMU, feeding `script` interactively. Returns (output, QEMU's own
+    messages, exit code)."""
     import threading
     qmp_path = None
     if any(isinstance(s, tuple) for _, s in script):
@@ -327,7 +361,7 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
             os.unlink(qmp_path)
         cmd = cmd + ["-qmp", "unix:%s,server=on,wait=off" % qmp_path]
     qmp = None
-    # QEMU's own messages go after the output: one could split a line of it.
+    # QEMU's own messages apart: one could split a line of the output.
     said = tempfile.TemporaryFile()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, env=env)
     buf = bytearray()
@@ -376,7 +410,7 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
         code = "timeout"
     th.join(5)
     said.seek(0)
-    return (buf + said.read()).decode("utf-8", "replace"), code
+    return buf.decode("utf-8", "replace"), said.read().decode("utf-8", "replace"), code
 
 
 def main(argv=None):
