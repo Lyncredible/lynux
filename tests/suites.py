@@ -8393,6 +8393,28 @@ def register(test):
         '  SIGKILL 0, a zombie 0, after the end -3',
         'TEST PASS procgone',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # The owner of an open /proc/PID entry is as when its path was last looked up. Output as Linux 7.0's.
+    test("procowner", "init=/tests/procowner", [
+        "case: a user's process ends, opened",
+        '  alive: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 1000 attr 1000 net 1000 map_files 1000',
+        '  ended: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 1000',
+        '  ended, looked up: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 1000 exe 0 cwd 0 fd/0 1000 ns/uts 0 . 1000 task 1000 task/%d 1000 fd 0 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 0',
+        '  gone: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 1000 exe 0 cwd 0 fd/0 1000 ns/uts 0 . 0 task 1000 task/%d 0 fd -2 fdinfo 1000 ns 0 attr 0 net 1000 map_files 0',
+        "case: a user's process ends, opened by O_PATH",
+        '  alive: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 1000 attr 1000 net 1000 map_files 1000',
+        '  ended: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 1000',
+        '  ended, looked up: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 1000 exe 0 cwd 0 fd/0 1000 ns/uts 0 . 1000 task 1000 task/%d 1000 fd 0 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 0',
+        '  gone: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 1000 exe 0 cwd 0 fd/0 1000 ns/uts 0 . 0 task 1000 task/%d 0 fd -2 fdinfo 1000 ns 0 attr 0 net 1000 map_files 0',
+        'case: it changes its user',
+        '  before: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 0 exe 0 cwd 0 fd/0 0 ns/uts 0 . 0 task 0 task/%d 0 fd 0 fdinfo 0 ns 0 attr 0 net 0 map_files 0',
+        '  after: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 0 exe 0 cwd 0 fd/0 0 ns/uts 0 . 1000 task 0 task/%d 1000 fd 0 fdinfo 0 ns 1000 attr 1000 net 0 map_files 0',
+        '  looked up: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 1000 attr 1000 net 1000 map_files 1000',
+        'case: it stops being dumpable',
+        '  before: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 1000 attr 1000 net 1000 map_files 1000',
+        '  after: status 1000 stat 1000 comm 1000 uid_map 1000 mounts 1000 mountinfo 1000 maps 1000 io 1000 environ 1000 clear_refs 1000 timerslack_ns 1000 attr/current 1000 net/dev 0 task/%d/comm 1000 fdinfo/0 1000 exe 1000 cwd 1000 fd/0 1000 ns/uts 1000 . 1000 task 1000 task/%d 1000 fd 1000 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 1000',
+        '  looked up: status 0 stat 0 comm 0 uid_map 0 mounts 0 mountinfo 0 maps 0 io 0 environ 0 clear_refs 0 timerslack_ns 0 attr/current 0 net/dev 0 task/%d/comm 0 fdinfo/0 0 exe 0 cwd 0 fd/0 0 ns/uts 0 . 1000 task 1000 task/%d 1000 fd 0 fdinfo 1000 ns 0 attr 1000 net 1000 map_files 0',
+        'TEST PASS procowner',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Owners of a zombie's /proc entries, its policy, an exec after the first thread ended, held links. Output as Linux 7.0's.
     test("zombown", "init=/tests/zombown", [
         "case: a user's own, alive",
