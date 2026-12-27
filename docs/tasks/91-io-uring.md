@@ -62,8 +62,8 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] While one thread retries another's request, that thread may go to sleep
   without watching for it.
 - [ ] Many WAITIDs with many children: each check walks all children.
-- [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
-  them); the I/O priority of reads and writes is ignored.
+- [x] Send and recv bundles (test `uringbundle`, output as Linux 7.0's).
+- [ ] The I/O priority of reads and writes is ignored.
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, zero-copy
   send, uring_cmd.
 - [x] TIMEOUT_REMOVE with IORING_TIMEOUT_UPDATE or LINK_TIMEOUT_UPDATE (test
