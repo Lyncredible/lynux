@@ -3260,7 +3260,7 @@ impl Node for SysrqTrigger {
 }
 
 /// /proc/kmsg: the kernel log ring read as syslog(2)'s READ, sharing its
-/// unread position; needs CAP_SYSLOG (dmesg_restrict).
+/// unread position; needs CAP_SYSLOG.
 struct Kmsg {
     ino: u64,
 }
@@ -7209,6 +7209,8 @@ struct Sysctl {
     ino: u64,
     /// A string entry (proc_dostring), else a number entry.
     string: bool,
+    /// Its writer is given empty writes too, which it may refuse.
+    empty: bool,
     mode: u32,
     get: Arc<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
     put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
@@ -7232,8 +7234,7 @@ impl Node for Sysctl {
         Ok(copy_out(&(self.get)()?, off, buf))
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        // proc_sys_call_handler: an empty write does nothing.
-        if buf.is_empty() {
+        if buf.is_empty() && !self.empty {
             return Ok(0);
         }
         if let Some(f) = &self.put_len {
@@ -7267,6 +7268,7 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
     Arc::new(Sysctl {
         ino: 201 + i as u64,
         string: !vm_numeric(name, def),
+        empty: false,
         mode,
         get: Arc::new(move || {
             let v = match name {
@@ -7539,7 +7541,7 @@ const GENERIC_SYSCTL: [(&str, u32, &str); 166] = [
     ("kernel/panic_sys_info", 0o644, ""),
     ("kernel/poweroff_cmd", 0o644, "/sbin/poweroff"),
     ("kernel/print-fatal-signals", 0o644, "0"),
-    ("kernel/printk", 0o644, "1 4 1 7"),
+    ("kernel/printk", 0o644, "@printk"),
     ("kernel/printk_delay", 0o644, "0"),
     ("kernel/printk_devkmsg", 0o644, "ratelimit"),
     ("kernel/printk_ratelimit", 0o644, "5"),
@@ -7647,6 +7649,10 @@ fn sysctl_default(def: &str) -> String {
             "{}\t0\t{file_max}",
             crate::fd::NR_FILES.load(core::sync::atomic::Ordering::Relaxed)
         ),
+        "@printk" => crate::console::LEVELS
+            .each_ref()
+            .map(|l| format!("{}", l.load(core::sync::atomic::Ordering::Relaxed)))
+            .join("\t"),
         "@inode-nr" => format!("{inodes}\t0"),
         "@inode-state" => format!("{inodes}\t0\t0\t0\t0\t0\t0"),
         "@dentry-state" => format!("{inodes}\t0\t45\t0\t0\t0"),
@@ -7667,6 +7673,10 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
         ino: 0x0100_0000 + i as u64,
         // By the entry's default, as its writes are parsed.
         string: !numeric_default(&sysctl_default(def)),
+        empty: matches!(
+            name,
+            "kernel/printk_devkmsg" | "kernel/dmesg_restrict" | "kernel/kptr_restrict"
+        ),
         mode,
         get: Arc::new(move || {
             // Reads as nothing at all where the feature is missing.
@@ -7674,7 +7684,7 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 return Ok(Vec::new());
             }
             let v = match GENERIC_VALUES.lock().get(&i) {
-                Some(v) if def != "@ns_last_pid" => v.clone(),
+                Some(v) if !matches!(def, "@ns_last_pid" | "@printk") => v.clone(),
                 _ => sysctl_default(def),
             };
             Ok(format!("{v}\n").into_bytes())
@@ -7726,7 +7736,23 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
                 .insert(i, t.replace(char::is_whitespace, "\t"));
             Ok(())
         }),
-        put_len: generic_numbers(i),
+        put_len: match name {
+            "kernel/printk_devkmsg" => Some(Box::new(move |off, b| {
+                // proc_dostring: a write within the text goes on from there,
+                // up to a newline; one past it changes nothing.
+                let mut all = GENERIC_VALUES.lock();
+                let mut v = all.get(&i).map_or(def, |v| v).as_bytes().to_vec();
+                if !b.is_empty() && off <= v.len() as u64 {
+                    v.truncate(off as usize);
+                    v.extend(b.iter().take_while(|&&c| c != b'\n' && c != 0));
+                    v.truncate(9);
+                }
+                crate::kmsg::set_writes(&v, b.len())?;
+                all.insert(i, String::from_utf8_lossy(&v).into_owned());
+                Ok(b.len())
+            })),
+            _ => generic_numbers(i),
+        },
     })
 }
 
@@ -7751,9 +7777,18 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         return None;
     }
     Some(Box::new(move |off, b| {
+        // proc_dointvec_minmax_sysadmin.
+        if matches!(name, "kernel/dmesg_restrict" | "kernel/kptr_restrict")
+            && !crate::task::cred::ns_capable(
+                &crate::userns::init(),
+                crate::task::cred::CAP_SYS_ADMIN,
+            )
+        {
+            return Err(EPERM);
+        }
         // Past position 0 a number entry ignores the write
         // (sysctl_writes_strict 1).
-        if off != 0 {
+        if off != 0 || b.is_empty() {
             return Ok(b.len());
         }
         // A pair is read, checked and stored as one (Linux's
@@ -7767,8 +7802,8 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
             || name.starts_with("kernel/kexec_load_limit_");
         let _rt = paired.then(|| RT_LOCK.lock());
         let mut cur: Vec<i128> = match GENERIC_VALUES.lock().get(&i) {
-            Some(v) => v.clone(),
-            None => sysctl_default(def),
+            Some(v) if def != "@printk" => v.clone(),
+            _ => sysctl_default(def),
         }
         .split_whitespace()
         .map(|x| x.parse().unwrap_or(0))
@@ -7830,6 +7865,11 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
                 v
             };
         }
+        if def == "@printk" {
+            for (l, v) in crate::console::LEVELS.iter().zip(&cur) {
+                l.store(*v as i32, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
         GENERIC_VALUES.lock().insert(i, s.join("\t"));
         if bad { Err(EINVAL) } else { Ok(used) }
@@ -7840,6 +7880,11 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
 /// period and runtime, the util_clamp and deadline period minimum and
 /// maximum, the kexec load limits (against their own).
 static RT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+/// kernel.dmesg_restrict: reading the log takes CAP_SYSLOG (Ubuntu's default).
+pub fn dmesg_restrict() -> bool {
+    rt_value("kernel/dmesg_restrict", 1) != 0
+}
 
 /// A single-number GENERIC_SYSCTL entry's current value.
 fn rt_value(name: &str, def: i128) -> i128 {

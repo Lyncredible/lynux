@@ -669,6 +669,7 @@ fn file(path: String, mode: u32, def: String) -> Arc<dyn Node> {
     Arc::new(Sysctl {
         ino: ino_of(&path),
         string,
+        empty: false,
         mode,
         get: Arc::new(move || {
             if mode & 0o444 == 0 {

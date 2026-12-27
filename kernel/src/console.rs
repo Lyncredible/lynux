@@ -2,6 +2,7 @@
 //! reads (dmesg). Ring lines carry Linux's "<6>[secs.usecs] " prefix.
 use crate::sync::SpinLock;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 pub const LOG_SIZE: usize = 64 * 1024;
 
@@ -27,6 +28,51 @@ static LOCK: SpinLock<Log> = SpinLock::new(Log {
     clear: 0,
     at_line_start: true,
 });
+
+/// Linux's console_printk, as kernel.printk shows it: the level below which
+/// messages reach the console, that of /dev/kmsg writes without one, the
+/// lowest the first may be set to by syslog(2), and its default.
+pub static LEVELS: [AtomicI32; 4] = [
+    AtomicI32::new(7),
+    AtomicI32::new(4),
+    AtomicI32::new(1),
+    AtomicI32::new(7),
+];
+/// The console's level before SYSLOG_ACTION_CONSOLE_OFF, or -1.
+static SAVED: AtomicI32 = AtomicI32::new(-1);
+
+/// The boot parameters `quiet`, `debug` and `loglevel=`.
+pub fn boot_level(cmdline: &str) {
+    for a in cmdline.split(' ') {
+        let level = match a {
+            "quiet" => Some(4),
+            "debug" => Some(10),
+            _ => a.strip_prefix("loglevel=").and_then(|v| v.parse().ok()),
+        };
+        if a == "--" {
+            break; // the rest is init's
+        }
+        if let Some(l) = level {
+            LEVELS[0].store(l, Relaxed);
+        }
+    }
+}
+
+/// SYSLOG_ACTION_CONSOLE_OFF, _ON and _LEVEL.
+pub fn console_off() {
+    let _ = SAVED.compare_exchange(-1, LEVELS[0].load(Relaxed), Relaxed, Relaxed);
+    LEVELS[0].store(LEVELS[2].load(Relaxed), Relaxed);
+}
+pub fn console_on() {
+    let l = SAVED.swap(-1, Relaxed);
+    if l != -1 {
+        LEVELS[0].store(l, Relaxed);
+    }
+}
+pub fn console_level(l: i32) {
+    LEVELS[0].store(l.max(LEVELS[2].load(Relaxed)), Relaxed);
+    SAVED.store(-1, Relaxed);
+}
 
 /// Readers blocked in SYSLOG_ACTION_READ; `WRITTEN` says to wake them. The
 /// wake is left to the timer interrupt, as printing may happen anywhere
@@ -193,10 +239,11 @@ impl Log {
 /// the record stays one ring line.
 pub fn log_record(pri: u32, text: &[u8]) {
     let mut g = LOCK.lock();
-    let mut out = Out(Some(&mut g), Some(pri));
-    if !out.0.as_ref().unwrap().at_line_start {
-        out.put(b'\n', b'\n');
+    if !g.at_line_start {
+        // The kernel's own unfinished line, shown as it is.
+        Out(Some(&mut g), None, shown(None)).put(b'\n', b'\n');
     }
+    let mut out = Out(Some(&mut g), Some(pri), shown(Some(pri)));
     for &c in text {
         out.put(c, if c == b'\n' { NL_IN_RECORD } else { c });
     }
@@ -214,13 +261,22 @@ pub fn log() -> crate::sync::SpinLockGuard<'static, Log> {
 
 /// Console output, also logged unless the log is None; `.1` is the syslog
 /// priority of the lines written (default 6, kernel info).
-struct Out<'a>(Option<&'a mut Log>, Option<u32>);
+/// `.2`: whether the console shows it, as a panic always.
+struct Out<'a>(Option<&'a mut Log>, Option<u32>, bool);
+
+/// Whether the console shows messages of priority `pri`.
+fn shown(pri: Option<u32>) -> bool {
+    ((pri.unwrap_or(6) & 7) as i32) < LEVELS[0].load(Relaxed)
+}
+
 impl Write for Out<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
             self.put(b, if b == 0 { b' ' } else { b });
         }
-        crate::vt::kwrite(s.as_bytes());
+        if self.2 {
+            crate::vt::kwrite(s.as_bytes());
+        }
         Ok(())
     }
 }
@@ -228,10 +284,12 @@ impl Write for Out<'_> {
 impl Out<'_> {
     /// `b` to the console, `r` to the ring.
     fn put(&mut self, b: u8, r: u8) {
-        if b == b'\n' {
-            crate::serial::write_byte(b'\r');
+        if self.2 {
+            if b == b'\n' {
+                crate::serial::write_byte(b'\r');
+            }
+            crate::serial::write_byte(b);
         }
-        crate::serial::write_byte(b);
         if let Some(log) = self.0.as_deref_mut() {
             if log.at_line_start {
                 log.at_line_start = false;
@@ -270,13 +328,13 @@ impl Write for Prefix {
 
 pub fn _print(args: fmt::Arguments) {
     let mut g = LOCK.lock();
-    let _ = Out(Some(&mut g), None).write_fmt(args);
+    let _ = Out(Some(&mut g), None, shown(None)).write_fmt(args);
     WRITTEN.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Used by the panic handler: bypass the lock.
 pub fn _print_nolock(args: fmt::Arguments) {
-    let _ = Out(None, None).write_fmt(args);
+    let _ = Out(None, None, true).write_fmt(args);
 }
 
 #[macro_export]

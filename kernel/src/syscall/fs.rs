@@ -522,7 +522,10 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> KResult<u64> {
         let mut i = me.inner.lock();
         if Arc::strong_count(&i.files) > 1 {
             let copy = i.files.lock().clone();
-            i.files = Arc::new(crate::sync::SpinLock::new(copy));
+            let new = Arc::new(crate::sync::SpinLock::new(copy));
+            let old = core::mem::replace(&mut i.files, new);
+            drop(i); // a file's end may take it
+            drop(old);
         }
     }
     let files = current().files();

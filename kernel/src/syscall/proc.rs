@@ -770,9 +770,11 @@ fn exec_commit(
     super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);
     let mut execfd_no = None;
+    // Dropped without the lock: a file's end may need it.
+    let mut old_mm = img.mm.clone();
     let old_files = {
         let mut i = me.inner.lock();
-        i.mm = img.mm.clone();
+        core::mem::swap(&mut i.mm, &mut old_mm);
         i.fs_base = 0;
         i.gs_base = 0;
         i.segs = Default::default();
@@ -801,6 +803,7 @@ fn exec_commit(
         (old, closed)
     };
     drop(old_files);
+    drop(old_mm);
     if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
@@ -1415,7 +1418,9 @@ pub fn sys_unshare(flags: u64) -> KResult<u64> {
     if flags & CLONE_FILES != 0 {
         let mut i = me.inner.lock();
         let copy: FdTable = i.files.lock().clone();
-        i.files = Arc::new(SpinLock::new(copy));
+        let old = core::mem::replace(&mut i.files, Arc::new(SpinLock::new(copy)));
+        drop(i); // a file's end may take it
+        drop(old);
     }
     Ok(0)
 }

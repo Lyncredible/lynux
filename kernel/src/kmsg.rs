@@ -2,7 +2,7 @@
 //! returns one record, "PRI,SEQ,USEC,-;TEXT\n", with a cursor per open
 //! file; a reader overtaken by the ring gets EPIPE once and resumes at the
 //! oldest record. Each write adds one record ("<N>" sets the level; the
-//! facility defaults to user). Reading needs CAP_SYSLOG (dmesg_restrict).
+//! facility defaults to user), as kernel.printk_devkmsg lets it.
 use crate::console;
 use crate::errno::*;
 use crate::fs::*;
@@ -11,21 +11,77 @@ use crate::task::wait::{WaitError, wait_event};
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub const RDEV: u64 = 0x10b;
 const CAP_SYSLOG: u32 = 34;
+
+/// kernel.printk_devkmsg: what becomes of writes.
+static WRITES: AtomicU8 = AtomicU8::new(RATELIMIT);
+const RATELIMIT: u8 = 0;
+const ON: u8 = 1;
+const OFF: u8 = 2;
+/// A file's writes within PERIOD that are kept, when limited.
+const BURST: u32 = 10;
+const PERIOD: u64 = 5_000_000_000;
+
+/// Set kernel.printk_devkmsg to `text`: it begins with one of the words, and
+/// the write was of one more byte (devkmsg_sysctl_set_loglvl).
+pub fn set_writes(text: &[u8], written: usize) -> KResult<()> {
+    let words: [(&[u8], u8); 3] = [(b"on", ON), (b"off", OFF), (b"ratelimit", RATELIMIT)];
+    let (_, w) = words
+        .iter()
+        .find(|(n, _)| text.starts_with(n) && written == n.len() + 1)
+        .ok_or(EINVAL)?;
+    WRITES.store(*w, Relaxed);
+    Ok(())
+}
+
+/// Whether the caller may do syslog(2)'s action `ty`: without
+/// kernel.dmesg_restrict anyone reads the log (READ_ALL) and its size.
+pub fn may_syslog(ty: i32) -> KResult<()> {
+    let open = matches!(ty, 3 | 10) && !crate::fs::procfs::dmesg_restrict();
+    if open || crate::task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG) {
+        return Ok(());
+    }
+    Err(EPERM)
+}
 
 pub struct Kmsg {
     inode: Arc<dyn Node>,
     /// Position and sequence number of the next record to read.
     cur: SpinLock<(u64, u64)>,
+    limit: SpinLock<Limit>,
+}
+
+/// The writes of the period begun at `since`, and those not kept in all.
+#[derive(Default)]
+struct Limit {
+    since: u64,
+    kept: u32,
+    missed: u32,
+}
+
+impl Drop for Kmsg {
+    fn drop(&mut self) {
+        let missed = self.limit.lock().missed;
+        if missed > 0 {
+            let mut text = b"printk: ".to_vec();
+            text.extend_from_slice(crate::task::current().inner.lock().comm.as_bytes());
+            text.extend(
+                format!(": {missed} output lines suppressed due to ratelimiting").into_bytes(),
+            );
+            console::log_record(4, &text);
+        }
+    }
 }
 
 pub fn open(inode: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
-    if flags & 3 != crate::fd::O_WRONLY
-        && !crate::task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG)
-    {
+    if WRITES.load(Relaxed) == OFF {
         return Err(EPERM);
+    }
+    if flags & 3 != crate::fd::O_WRONLY {
+        may_syslog(3)?;
     }
     let log = console::log();
     let p = log.kmsg_start();
@@ -34,6 +90,7 @@ pub fn open(inode: Arc<dyn Node>, flags: u32) -> KResult<Arc<dyn Node>> {
     Ok(Arc::new(Kmsg {
         inode,
         cur: SpinLock::new(cur),
+        limit: SpinLock::new(Limit::default()),
     }))
 }
 
@@ -69,6 +126,22 @@ fn format(line: &[u8], seq: u64) -> Vec<u8> {
 }
 
 impl Kmsg {
+    /// Count a write (___ratelimit).
+    fn within_limit(&self) -> bool {
+        let now = crate::arch::time::monotonic_ns();
+        let mut l = self.limit.lock();
+        if l.since == 0 || now > l.since + PERIOD {
+            l.since = now;
+            l.kept = 0;
+        }
+        if l.kept < BURST {
+            l.kept += 1;
+            return true;
+        }
+        l.missed += 1;
+        false
+    }
+
     /// The next record, formatted, or Err(EPIPE) when overtaken. With
     /// `take`, move past it (after EPIPE: to the oldest record kept).
     fn next(&self, take: bool) -> Option<KResult<Vec<u8>>> {
@@ -134,8 +207,13 @@ impl Node for Kmsg {
         }
     }
     fn write_at(&self, _off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
+        let how = WRITES.load(Relaxed);
+        if how == OFF || (how == RATELIMIT && !self.within_limit()) {
+            return Ok(buf.len());
+        }
         // "<N>": level N & 7; its facility, if non-zero (else user).
-        let (mut level, mut fac, mut text) = (4u32, 1u32, buf);
+        let default = console::LEVELS[1].load(Relaxed) as u32 & 7;
+        let (mut level, mut fac, mut text) = (default, 1u32, buf);
         if buf.first() == Some(&b'<')
             && let Some(end) = buf.iter().position(|&c| c == b'>')
             && let Some(n) = core::str::from_utf8(&buf[1..end])
