@@ -195,6 +195,8 @@ pub struct Image {
     /// AT_EXECFD's value: its stack address and its auxv index, for exec to
     /// fill in once it has the descriptor.
     pub execfd_at: Option<(u64, usize)>,
+    /// Its ELF interpreter.
+    pub interp: Option<Arc<dyn Node>>,
 }
 
 const AT_NULL: u64 = 0;
@@ -323,6 +325,7 @@ pub fn load(
         .unwrap_or(bias + lo + elf.phoff);
     let mut entry = bias + elf.entry;
     let mut interp_base = 0;
+    let mut interp = None;
     if let Some(ip) = elf.phdrs.iter().find(|p| p.ty == PT_INTERP) {
         let raw = read_full(node, ip.offset, ip.filesz as usize)?;
         let ipath = core::str::from_utf8(&raw)
@@ -346,6 +349,7 @@ pub fn load(
         m.set_live_node(&inode, &crate::fs::live::LivePath::new(ipath.clone()));
         interp_base = ibase;
         entry = ibase + ielf.entry;
+        interp = Some(inode);
     }
     // map_vdso: [vvar] (4 pages), [vvar_vclock] (2), then the 2-page
     // [vdso] holding the linux-vdso.so.1 image, top-down after the
@@ -510,6 +514,7 @@ pub fn load(
         entry,
         sp,
         execfd_at,
+        interp,
     })
 }
 
