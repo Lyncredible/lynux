@@ -356,28 +356,34 @@ fn wants(t: &Task, sig: u32) -> bool {
             && (t.on_cpu.load(Ordering::Relaxed) || others == 0 || !t.told.load(Ordering::Relaxed))
 }
 
-/// Pick and wake the thread to take process-directed `sig` (complete_signal):
-/// `via`, the one it was sent through (else the first), then from the last
-/// one picked on.
+/// The one of `threads` to take process-directed `sig`: `via`, the one it was
+/// sent through (else the first), then from the last one picked on.
+fn pick<'a>(
+    p: &Process,
+    via: Option<&'a Arc<Task>>,
+    threads: &'a [Arc<Task>],
+    sig: u32,
+) -> Option<&'a Arc<Task>> {
+    let first = via.or_else(|| threads.iter().find(|t| t.tid() == p.pid));
+    first.filter(|t| wants(t, sig)).or_else(|| {
+        let last = p.sig.lock().picked;
+        let at = threads.iter().position(|t| t.tid() == last).unwrap_or(0);
+        let mut ring = threads.iter().cycle().skip(at).take(threads.len());
+        ring.find(|t| wants(t, sig))
+    })
+}
+
+/// Pick and wake the thread to take `sig` (complete_signal).
 fn wake_taker(p: &Process, via: Option<&Arc<Task>>, sig: u32) {
     let open =
         |t: &Arc<Task>| !t.exiting.load(Ordering::SeqCst) && t.inner.lock().sigmask & bit(sig) == 0;
     for _ in 0..8 {
         let threads = p.threads.lock().clone();
-        let first = via.or_else(|| threads.iter().find(|t| t.tid() == p.pid));
-        let t = match first.filter(|t| wants(t, sig)) {
-            Some(t) => Some(t.clone()),
-            None => {
-                let last = p.sig.lock().picked;
-                let at = threads.iter().position(|t| t.tid() == last).unwrap_or(0);
-                let mut ring = threads.iter().cycle().skip(at).take(threads.len());
-                let t = ring.find(|t| wants(t, sig)).cloned();
-                if let Some(t) = &t {
-                    p.sig.lock().picked = t.tid();
-                }
-                t
-            }
-        };
+        let t = pick(p, via, &threads, sig).cloned();
+        let first = via.map_or(p.pid, |t| t.tid());
+        if let Some(t) = t.as_ref().filter(|t| t.tid() != first) {
+            p.sig.lock().picked = t.tid();
+        }
         p.sig.lock().takers[sig as usize] = t.as_ref().map_or(0, |t| t.tid());
         let Some(t) = t else {
             // All have others to look at: any of them may take it, and one
@@ -582,7 +588,8 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32
     };
     let taken = match to {
         Some(t) => ends(t),
-        None => threads.iter().any(ends),
+        None if sig == SIGKILL => threads.iter().any(ends),
+        None => pick(p, via, &threads, sig).is_some_and(ends),
     };
     if taken
         && (p.fatal)
@@ -736,7 +743,10 @@ pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
         .lock()
         .iter()
         .find(|t| t.tid() == target.pid)
-        .is_some_and(|t| t.inner.lock().sigmask & bit(sig) != 0);
+        .is_some_and(|t| {
+            let i = t.inner.lock();
+            (i.sigmask | i.real_blocked) & bit(sig) != 0
+        });
     if leader_blocks {
         return false;
     }

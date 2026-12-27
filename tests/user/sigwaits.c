@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +14,7 @@
 #include <unistd.h>
 static volatile int byh, waited, stop, first, inh, during;
 static volatile int t1, t2;
-static sigset_t u1, all;
+static sigset_t u1, all, none;
 static void h(int s) { byh = gettid(); }
 static void hs(int s) { during = inh; byh = gettid(); }
 static void hu(int s) { inh = 1; for (int i = 0; i < 500 && !byh; i++) usleep(1000); inh = 0; }
@@ -43,6 +44,30 @@ int main() {
         fflush(stdout); int k = fork();
         if (!k) { sigset_t m; sigemptyset(&m), sigaddset(&m, act[i]); signal(act[i], i == 2 ? SIG_IGN : SIG_DFL); pthread_sigmask(SIG_BLOCK, &m, 0); pthread_create(&c, 0, killer, (void *)(long)act[i]); struct timespec t = {0, 300000000}; int q = sigtimedwait(&m, 0, &t); _exit(q < 0 ? 100 : q); }
         int st; waitpid(k, &st, 0); printf("  %s: %x\n", sigabbrev_np(act[i]), st);
+    }
+    puts("case: another has it open, by default");
+    for (int i = 0; i < 6; i++) {
+        fflush(stdout); int k = fork(), sig = act[i % 3 ? 3 : 0];
+        if (!k) {
+            stop = 0; sigset_t m; sigemptyset(&m), sigaddset(&m, sig), signal(sig, SIG_DFL);
+            if (i & 1) pthread_sigmask(SIG_BLOCK, &m, 0); // else the other thread waits
+            u1 = m, sigemptyset(&none), pthread_create(&a, 0, i & 1 ? sleeper : waiter, i & 1 ? &none : 0), usleep(30000);
+            struct timespec t = {0, 300000000}; int q;
+            if (i & 1) pthread_create(&c, 0, killer, (void *)(long)sig), q = sigtimedwait(&m, 0, &t); else kill(getpid(), sig), pthread_join(a, 0), q = waited;
+            _exit(q < 0 ? 100 : q);
+        }
+        int st; waitpid(k, &st, 0); printf("  %s, %s waits: %x\n", sigabbrev_np(sig), i & 1 ? "the first" : "another", st);
+    }
+    puts("case: a namespace's init waits");
+    for (int i = 0; i < 6; i++) {
+        fflush(stdout); int sig = i & 1 ? SIGINT : SIGTERM, k = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+        if (!k) {
+            sigset_t m; sigemptyset(&m), sigaddset(&m, sig), signal(sig, SIG_DFL), sigprocmask(SIG_BLOCK, &m, 0);
+            if (i > 3 && !fork()) usleep(100000), i == 4 ? kill(1, sig) : syscall(SYS_tgkill, 1, 1, sig), _exit(0);
+            struct timespec t = {0, 400000000}; int q = sigtimedwait(&m, 0, &t); _exit(q < 0 ? 100 : q);
+        }
+        if (i < 4) usleep(100000), i < 2 ? kill(k, sig) : syscall(SYS_tgkill, k, k, sig);
+        int st; waitpid(k, &st, 0); printf("  %s by %s from %s: %x\n", sigabbrev_np(sig), i == 2 || i == 3 || i == 5 ? "tgkill" : "kill", i > 3 ? "inside" : "outside", st);
     }
     puts("case: not one it waits for");
     on(SIGUSR2, h, 0), byh = 0, pthread_create(&c, 0, killer, (void *)SIGUSR2), pthread_sigmask(SIG_UNBLOCK, 0, 0);
