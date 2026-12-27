@@ -124,6 +124,8 @@ pub struct Sender {
     pub value: u64,
     /// SIGPOLL details (fasync): si_band in pid/uid, si_fd in value.
     pub poll: bool,
+    /// A child's si_utime and si_stime.
+    pub times: (u64, u64),
 }
 
 /// A signal instance queued with details in a pending set (thread or
@@ -557,6 +559,7 @@ pub fn sender(target: &Process, code: i32) -> Sender {
         uid: me.process.cred.lock().uid,
         value: 0,
         poll: false,
+        times: (0, 0),
     }
 }
 
@@ -576,6 +579,12 @@ pub fn fill_siginfo(sig: u32, info: Option<Info>, fault: Option<Fault>, b: &mut 
         return;
     }
     // Queued details win, whatever the signal number.
+    if let Some(Info::Sender(s)) = info
+        && s.times != (0, 0)
+    {
+        b[32..40].copy_from_slice(&s.times.0.to_le_bytes());
+        b[40..48].copy_from_slice(&s.times.1.to_le_bytes());
+    }
     if let Some((code, a, b2, value)) = info.map(info_fields) {
         b[8..12].copy_from_slice(&code.to_le_bytes());
         b[16..20].copy_from_slice(&a.to_le_bytes());
@@ -666,6 +675,15 @@ pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
     drops
 }
 
+/// The process that `nr`, any of its threads' numbers, names for a signal, and
+/// that thread, which takes it if it can; None: a zombie's.
+pub fn by_number(nr: u32) -> Option<(Arc<Process>, Option<Arc<Task>>)> {
+    if let Some(t) = crate::pidns::find_task(nr) {
+        return Some((t.process.clone(), Some(t)));
+    }
+    Some((crate::pidns::find_process(nr)?, None))
+}
+
 /// kill(2): `pid` in the caller's PID namespace; -1 is every process it
 /// can see except its namespace's init and itself.
 pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
@@ -676,21 +694,30 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     } else if pid < -1 {
         return kill_group(ns.global(pid.unsigned_abs()).ok_or(ESRCH)?, sig);
     }
-    let targets: alloc::vec::Vec<Arc<Process>> = if pid > 0 {
-        alloc::vec![crate::pidns::find_process(pid as u32).ok_or(ESRCH)?]
-    } else {
-        crate::pidns::visible_processes()
-            .into_iter()
-            .filter(|p| ns.nr(p.pid) > 1 && p.pid != me.pid() && p.zombie.lock().is_none())
-            .collect()
-    };
+    if pid > 0 {
+        let (p, via) = by_number(pid as u32).ok_or(ESRCH)?;
+        if sig > 64 {
+            return Err(EINVAL);
+        }
+        if !super::cred::may_signal(&me.process, &p, sig) {
+            return Err(EPERM);
+        }
+        if init_drops(&p, sig) {
+            return Ok(());
+        }
+        return send_process_via(&p, via.as_ref(), sig, Some(sender(&p, SI_USER)));
+    }
+    let targets: alloc::vec::Vec<Arc<Process>> = crate::pidns::visible_processes()
+        .into_iter()
+        .filter(|p| ns.nr(p.pid) > 1 && p.pid != me.pid() && p.zombie.lock().is_none())
+        .collect();
     // kill(-1) in the first pid namespace always has targets on Linux (its
     // kernel threads), so it never gives ESRCH there.
     if targets.is_empty() && !ns.is_init() {
         return Err(ESRCH);
     }
     // kill(-1) ignores EPERM.
-    send_all(targets, sig, pid == -1)
+    send_all(targets, sig, true)
 }
 
 /// Every member of the group `pg` (a global id), even outside the caller's
@@ -728,12 +755,23 @@ fn send_all(targets: alloc::vec::Vec<Arc<Process>>, sig: u32, mut any: bool) -> 
 pub fn tell_stop(to: &Arc<Process>, p: &Process, tid: u32, what: (i32, i32)) {
     let a = to.sig.lock().actions[SIGCHLD as usize];
     if a.handler != SIG_IGN && a.flags & SA_NOCLDSTOP == 0 {
-        let _ = send_process_info(to, SIGCHLD, Some(child_info(to, p, tid, what)));
+        // The thread's own time, unlike at the end.
+        let t = p.threads.lock().iter().find(|t| t.tid() == tid).cloned();
+        let times = t.map_or((0, 0), |t| t.times.get());
+        let _ = send_process_info(to, SIGCHLD, Some(child_info(to, p, tid, what, times)));
     }
 }
 
-/// A child's siginfo for `to`.
-fn child_info(to: &Process, p: &Process, tid: u32, (code, status): (i32, i32)) -> Sender {
+/// A child's siginfo for `to`, with the CPU time (ns) it used.
+fn child_info(
+    to: &Process,
+    p: &Process,
+    tid: u32,
+    (code, status): (i32, i32),
+    (user, sys): (u64, u64),
+) -> Sender {
+    /// Of a clock tick (USER_HZ).
+    const NS: u64 = 10_000_000;
     let ns = to.ns.lock().clone();
     Sender {
         code,
@@ -741,6 +779,7 @@ fn child_info(to: &Process, p: &Process, tid: u32, (code, status): (i32, i32)) -
         uid: ns.user.munge(p.cred.lock().uid, false),
         value: status as u32 as u64,
         poll: false,
+        times: (user / NS, sys / NS),
     }
 }
 
@@ -754,7 +793,22 @@ fn notify_parent(p: &Arc<Process>, what: (i32, i32)) {
 }
 
 /// `p` ended with wait status `st`: `sig` to `parent` (do_notify_parent).
-pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, sig: u32, st: i32) {
+pub fn notify_exit(p: &Process, parent: &Arc<Process>, sig: u32, st: i32) {
+    notify_end(p, p.pid, super::acct::process_times(p), parent, sig, st);
+}
+
+/// Thread `t` ended: SIGCHLD to its tracer.
+pub fn notify_thread_exit(t: &Task, tracer: &Arc<Process>, st: i32) {
+    let (mut user, mut sys) = t.process.dead_times.get();
+    if t.tid() != t.process.pid {
+        // Not among those yet, unlike the first thread's.
+        let own = t.times.get();
+        (user, sys) = (user + own.0, sys + own.1);
+    }
+    notify_end(&t.process, t.tid(), (user, sys), tracer, SIGCHLD, st);
+}
+
+fn notify_end(p: &Process, tid: u32, times: (u64, u64), to: &Arc<Process>, sig: u32, st: i32) {
     let what = if st & 0x7f == 0 {
         (1, (st >> 8) & 0xff) // CLD_EXITED
     } else if st & 0x80 != 0 {
@@ -763,11 +817,11 @@ pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, sig: u32, st: i32) {
         (2, st & 0x7f) // CLD_KILLED
     };
     // A child can't kill or stop the init of a PID namespace.
-    let spared = matches!(sig, SIGKILL | SIGSTOP) && crate::syscall::proc::is_ns_init(parent);
+    let spared = matches!(sig, SIGKILL | SIGSTOP) && crate::syscall::proc::is_ns_init(to);
     if !spared {
-        let _ = send_process_info(parent, sig, Some(child_info(parent, p, p.pid, what)));
+        let _ = send_process_info(to, sig, Some(child_info(to, p, tid, what, times)));
     }
-    parent.child_changed();
+    to.child_changed();
 }
 
 /// The largest signal frame (AT_MINSIGSTKSZ): FPU/XSAVE state with its

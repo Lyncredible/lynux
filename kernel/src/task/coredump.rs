@@ -146,7 +146,7 @@ fn prpsinfo(t: &Task) -> Vec<u8> {
     b[1] = b'R';
     let p = &t.process;
     let c = *p.cred.lock();
-    put(&mut b, 3, &[p.nice.load(Ordering::Relaxed) as i8 as u8]);
+    put(&mut b, 3, &[t.nice.load(Ordering::Relaxed) as i8 as u8]);
     put(&mut b, 16, &c.uid.to_le_bytes());
     put(&mut b, 20, &c.gid.to_le_bytes());
     let vnr = crate::pidns::vnr;

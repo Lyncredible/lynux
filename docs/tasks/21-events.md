@@ -28,6 +28,12 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   WCONTINUED, PIDFD_NONBLOCK (EAGAIN), CLONE_PIDFD, PIDFD_THREAD (test `pidfdthr`).
   Gap: a signal for a process goes to whichever thread looks first; Linux
   picks one as it is sent (complete_signal).
+- [x] A child's CPU times in SIGCHLD; an ended process with a tracer that
+  isn't its parent is the tracer's first, then the parent's (test
+  `childsig`). Any thread's number names its process for kill, prlimit,
+  getpgid, cgroup.procs and the like; nice values and I/O priorities are
+  per thread (test `bytid`).
+- [ ] /proc/TID of a thread that isn't the first (unlisted on Linux).
 - [x] Credentials: per-process real/effective/saved/fs uid and gid with the
   Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.
   pidfd_getfd, process_vm_* and ptrace attach require privilege or matching

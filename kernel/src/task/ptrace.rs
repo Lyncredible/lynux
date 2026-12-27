@@ -597,46 +597,54 @@ pub fn on_exit(t: &Arc<Task>, status: i32) {
     tell_exit(t, status);
 }
 
-/// The process ended with `status`: so did its first thread, for a tracer
-/// that isn't the parent.
-pub fn process_ended(p: &Process, status: i32) {
+/// Who traces the first thread of `p`, whose threads have all ended.
+pub enum Tracer {
+    None,
+    Parent,
+    /// Another, to be told of the end by tell_exit before the parent is.
+    Other(Arc<Task>),
+}
+
+pub fn first_tracer(p: &Process) -> Tracer {
     let first = p.first.lock().take();
     let Some(first) = first else {
-        return;
+        return Tracer::None;
     };
     let tracer = first.ptrace.st.lock().tracer.upgrade();
-    let parent = p.parent();
-    if tracer.is_some_and(|tr| parent.is_none_or(|p| !Arc::ptr_eq(&p, &tr))) {
-        tell_exit(&first, status);
+    match (tracer, p.parent()) {
+        (None, _) => Tracer::None,
+        (Some(tr), Some(parent)) if Arc::ptr_eq(&tr, &parent) => Tracer::Parent,
+        _ => Tracer::Other(first),
     }
 }
 
-fn tell_exit(t: &Task, status: i32) {
+/// Tell the tracer of `t`, which ended with `status`. False: it has none any
+/// more.
+pub fn tell_exit(t: &Task, status: i32) -> bool {
     let tracer = {
         let mut s = t.ptrace.st.lock();
-        s.exit = Some(status);
-        s.tracer.upgrade()
+        let tracer = s.tracer.upgrade();
+        s.exit = tracer.is_some().then_some(status);
+        tracer
     };
-    if let Some(tracer) = tracer {
-        tracer.child_changed();
+    if let Some(tracer) = &tracer {
+        signal::notify_thread_exit(t, tracer, status);
     }
+    tracer.is_some()
 }
 
 /// The tracer exited: detach (or kill, with PTRACE_O_EXITKILL) its tracees.
 pub fn tracer_exited(p: &Process) {
     let v = core::mem::take(&mut *p.tracees.lock());
     for t in v {
-        let (kill, gone) = {
-            let s = t.ptrace.st.lock();
-            (s.options & O_EXITKILL != 0, s.exit.is_some())
-        };
-        if gone {
-            continue;
-        }
-        if kill {
+        if t.ptrace.st.lock().options & O_EXITKILL != 0 {
             signal::send_thread(&t, SIGKILL);
         }
         detach(&t, 0);
+        // It may have ended, told to nobody but this tracer.
+        if t.ptrace.st.lock().exit.is_some() && t.tid() == t.process.pid {
+            super::exit::release_held(&t.process);
+        }
     }
 }
 
@@ -1076,6 +1084,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
                 uid: 0,
                 value: 0,
                 poll: false,
+                times: (0, 0),
             };
             let _ = signal::send_thread_info(&t, SIGSTOP, Some(by));
         }

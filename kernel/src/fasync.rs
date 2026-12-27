@@ -299,6 +299,7 @@ pub fn send_sigio(f: &File, fd: i32, reason: i32) {
                 uid: (b >> 32) as u32,
                 value: fd as u32 as u64,
                 poll: true,
+                times: (0, 0),
             },
         )
     };

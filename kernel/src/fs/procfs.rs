@@ -1328,7 +1328,7 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
             p.child_ctr.get(),
         ),
     };
-    let nice = p.nice.load(Relaxed);
+    let nice = t.map_or(&p.nice, |t| &t.nice).load(Relaxed);
     let m = mem_info(p);
     let (mask, pend) = t
         .map(|t| {
@@ -2443,7 +2443,7 @@ fn sched_text(sel: Sel) -> KResult<Vec<u8>> {
     pv(&mut s, "nr_switches", vol + invol);
     pv(&mut s, "nr_voluntary_switches", vol);
     pv(&mut s, "nr_involuntary_switches", invol);
-    let nice = p.nice.load(Relaxed);
+    let nice = t.nice.load(Relaxed);
     pv(&mut s, "se.load.weight", nice_weight(nice) as i64 * 1024);
     for k in [
         "se.avg.load_sum",

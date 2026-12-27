@@ -36,11 +36,14 @@ fn cpu_clock(id: i32) -> KResult<u64> {
         let t = if pid == 0 {
             Some(crate::task::current_arc())
         } else {
+            // Only the caller's own (pid_for_clock).
             crate::pidns::find_task(pid)
+                .filter(|t| alloc::sync::Arc::ptr_eq(&t.process, &current().process))
         };
         t.ok_or(EINVAL)?.times.get()
     } else {
-        let p = if pid == 0 {
+        // The caller's own thread number names its process, too.
+        let p = if pid == 0 || pid == crate::pidns::vnr(current().tid()) {
             Some(current().process.clone())
         } else {
             crate::pidns::find_process(pid)
@@ -798,6 +801,10 @@ fn cpu_sleep_until(id: i32, target: u64, abs: bool, rem: u64) -> KResult<u64> {
     let mine = pid == 0
         || crate::pidns::find_process(pid)
             .is_some_and(|p| alloc::sync::Arc::ptr_eq(&p, &current().process));
+    // Only reading takes the number of a thread that isn't the first.
+    if id < 0 && id & 4 == 0 && pid != 0 && crate::pidns::find_process(pid).is_none() {
+        return Err(EINVAL);
+    }
     let own0 = own();
     loop {
         // A task gone since is no longer a clock to wait on.

@@ -1,6 +1,7 @@
 //! Miscellaneous syscalls.
 use crate::arch::{gdt, msr};
 use crate::errno::*;
+use alloc::sync::Arc;
 // User-supplied pids are numbers in the caller's PID namespace.
 use crate::pidns::find_process;
 use crate::task::current;
@@ -170,7 +171,7 @@ pub fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> KResult<u64> {
     let p = if pid == 0 {
         current().process.clone()
     } else {
-        find_process(pid).ok_or(ESRCH)?
+        crate::task::signal::by_number(pid).ok_or(ESRCH)?.0
     };
     let me = current().process.clone();
     if !alloc::sync::Arc::ptr_eq(&p, &me) {
@@ -408,7 +409,8 @@ pub fn sys_capget(hdr: u64, data: u64) -> KResult<u64> {
     let c = if pid == 0 || pid as u32 == crate::pidns::vnr(current().pid()) {
         *current().process.cred.lock()
     } else {
-        *find_process(pid as u32).ok_or(ESRCH)?.cred.lock()
+        let (p, _) = crate::task::signal::by_number(pid as u32).ok_or(ESRCH)?;
+        *p.cred.lock()
     };
     if data == 0 {
         return Ok(0);
@@ -499,22 +501,38 @@ pub fn sys_sched_setaffinity(pid: u64, len: u64, mask: u64) -> KResult<u64> {
     Ok(0)
 }
 
-// Scheduling priority: nice values are recorded per process but don't affect scheduling.
-// Every process runs as uid 0, so PRIO_USER matches all processes for uid 0.
-fn prio_targets(
-    which: u32,
-    who: u32,
-) -> KResult<alloc::vec::Vec<alloc::sync::Arc<crate::task::Process>>> {
+// Scheduling priority: nice values are recorded per thread but don't affect scheduling.
+
+/// A thread whose priority is asked for or set; None: the process's first, which ended.
+struct PrioTarget(Arc<crate::task::Process>, Option<Arc<crate::task::Task>>);
+
+impl PrioTarget {
+    fn nice(&self) -> &core::sync::atomic::AtomicI32 {
+        self.1.as_ref().map_or(&self.0.nice, |t| &t.nice)
+    }
+    fn ioprio(&self) -> &core::sync::atomic::AtomicU32 {
+        self.1.as_ref().map_or(&self.0.ioprio, |t| &t.ioprio)
+    }
+}
+
+fn prio_targets(which: u32, who: u32) -> KResult<alloc::vec::Vec<PrioTarget>> {
     let me = &current().process;
     let all = crate::task::all_processes()
         .into_iter()
         .filter(|p| p.pid > 0 && p.zombie.lock().is_none());
+    let threads = |p: Arc<crate::task::Process>| {
+        let v = p.threads.lock().clone();
+        v.into_iter().map(move |t| PrioTarget(p.clone(), Some(t)))
+    };
     let v: alloc::vec::Vec<_> = match which {
         0 => {
             if who == 0 {
-                alloc::vec![me.clone()]
+                alloc::vec![PrioTarget(me.clone(), Some(crate::task::current_arc()))]
             } else {
-                find_process(who).into_iter().collect()
+                crate::task::signal::by_number(who)
+                    .map(|(p, t)| PrioTarget(p, t))
+                    .into_iter()
+                    .collect()
             }
         }
         1 => {
@@ -523,7 +541,7 @@ fn prio_targets(
             } else {
                 crate::pidns::global_id(who)
             };
-            all.filter(|p| p.pgid() == pg).collect()
+            all.filter(|p| p.pgid() == pg).flat_map(threads).collect()
         }
         2 => {
             let uid = if who == 0 {
@@ -535,6 +553,7 @@ fn prio_targets(
             // task_pid_vnr); groups, by contrast, include hidden members.
             let ns = crate::pidns::current();
             all.filter(|p| p.cred.lock().uid == uid && ns.nr(p.pid) != 0)
+                .flat_map(threads)
                 .collect()
         }
         _ => return Err(EINVAL),
@@ -549,7 +568,7 @@ fn prio_targets(
 pub fn sys_getpriority(which: u32, who: u32) -> KResult<u64> {
     let n = prio_targets(which, who)?
         .iter()
-        .map(|p| p.nice.load(core::sync::atomic::Ordering::Relaxed))
+        .map(|p| p.nice().load(core::sync::atomic::Ordering::Relaxed))
         .min()
         .unwrap();
     Ok((20 - n) as u64)
@@ -579,16 +598,16 @@ pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> KResult<u64> {
     let nice = prio.clamp(-20, 19);
     let mut err = None;
     for p in prio_targets(which, who)? {
-        if let Err(e) = may_renice(&p) {
+        if let Err(e) = may_renice(&p.0) {
             err = Some(e);
             continue;
         }
         // Raising priority (lower nice) needs CAP_SYS_NICE.
-        if nice < p.nice.load(Relaxed) && !crate::task::cred::capable(CAP_SYS_NICE) {
+        if nice < p.nice().load(Relaxed) && !crate::task::cred::capable(CAP_SYS_NICE) {
             err = Some(EACCES);
             continue;
         }
-        p.nice.store(nice, Relaxed);
+        p.nice().store(nice, Relaxed);
     }
     err.map_or(Ok(0), Err)
 }
@@ -611,8 +630,8 @@ pub fn sys_ioprio_set(which: u32, who: u32, ioprio: u32) -> KResult<u64> {
         return Err(EINVAL);
     }
     for p in prio_targets(which - 1, who)? {
-        may_renice(&p)?;
-        p.ioprio
+        may_renice(&p.0)?;
+        p.ioprio()
             .store(ioprio, core::sync::atomic::Ordering::Relaxed);
     }
     Ok(0)
@@ -625,7 +644,7 @@ pub fn sys_ioprio_get(which: u32, who: u32) -> KResult<u64> {
     }
     let v: alloc::vec::Vec<u32> = prio_targets(which - 1, who)?
         .iter()
-        .map(|p| p.ioprio.load(core::sync::atomic::Ordering::Relaxed))
+        .map(|p| p.ioprio().load(core::sync::atomic::Ordering::Relaxed))
         .collect();
     if v.len() == 1 {
         return Ok(v[0] as u64);
@@ -713,13 +732,13 @@ fn set_sched(
     let unreset = cur.0 & SCHED_RESET_ON_FORK != 0 && full & SCHED_RESET_ON_FORK == 0;
     let unidle = cur.0 & !SCHED_RESET_ON_FORK == 5 && pol != 5;
     let nice = nice.filter(|_| !rt).map(|n| n.clamp(-20, 19));
-    let lowering = nice.is_some_and(|n| n < t.process.nice.load(Relaxed));
+    let lowering = nice.is_some_and(|n| n < t.nice.load(Relaxed));
     if (raising || unreset || unidle || lowering) && !privileged {
         return Err(EPERM);
     }
     *s = (full, prio as u32);
     if let Some(n) = nice {
-        t.process.nice.store(n, Relaxed);
+        t.nice.store(n, Relaxed);
     }
     Ok(0)
 }
@@ -747,7 +766,7 @@ pub fn sys_sched_getattr(pid: u32, attr: u64, size: u32, flags: u32) -> KResult<
     }
     let t = sched_target(pid)?;
     let (pol, prio) = *t.sched.lock();
-    let nice = t.process.nice.load(core::sync::atomic::Ordering::Relaxed);
+    let nice = t.nice.load(core::sync::atomic::Ordering::Relaxed);
     let n = (size as usize).min(56);
     let mut b = [0u8; 56];
     b[0..4].copy_from_slice(&(n as u32).to_le_bytes());
