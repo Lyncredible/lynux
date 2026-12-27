@@ -131,3 +131,5 @@ cmd:patch
 # Neighbours (absent hosts skip the iptools test)
 ?/usr/sbin/ip
 ?/usr/sbin/arp
+# Account tools at a terminal
+include:accounts.txt

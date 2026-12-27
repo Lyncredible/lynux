@@ -21,3 +21,6 @@ and real-time signals queue as on Linux.
   strace's signal line and python's sigqueue + sigwaitinfo.
 - Limits: the limit counts per pending set, not per user; kernel-sent
   signals (SIGPIPE, SIGALRM...) carry no details beyond SIGCHLD's.
+- [x] The first signal sure to end a process decides its status as it is sent; a
+  thread takes its own signals first, and those of faults before others; the
+  handlers of several run nested (test `fatalsig`, output as Linux 7.0's).

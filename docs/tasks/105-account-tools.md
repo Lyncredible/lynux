@@ -17,6 +17,9 @@
 - [x] pid 1 starts in session 0 with no controlling terminal, as on
   Linux (#189). The test still runs newgrp's password prompt under
   `setsid`, which works on both kernels.
+- [x] At a terminal (`account-tty`): passwords right and wrong, su, runuser, sg,
+  sudo, login, expired and locked accounts, held locks, vipw, and a read-only
+  or full /etc. Same 64 lines as Linux 7.0's, versions of Ubuntu 26.04.
 
 `tests/scripts/account-tools.sh` gave the same 32 lines on x86-64
 QEMU with Ubuntu 7.0.0-44-generic (`tools/linux-ref.sh`) and on Lynux.

@@ -35,11 +35,7 @@ impl SignalFd {
         let t = current();
         let mut i = t.inner.lock();
         let mut s = t.process.sig.lock();
-        let avail = (i.pending | s.shared_pending) & want;
-        if avail == 0 {
-            return None;
-        }
-        let sig = avail.trailing_zeros() + 1;
+        let sig = crate::task::signal::next(i.pending, s.shared_pending, want)?;
         let info = crate::task::signal::take_pending(t, &mut i, &mut s, sig);
         Some((sig, info))
     }

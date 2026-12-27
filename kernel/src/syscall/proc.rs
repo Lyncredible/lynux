@@ -551,7 +551,7 @@ fn exec_commit(
         let p = me.process.clone();
         let tid = me.tid;
         for o in others {
-            crate::task::signal::send_thread(&o, crate::task::signal::SIGKILL);
+            crate::task::signal::kill_thread(&o);
         }
         let _ = wait_event(&[&GROUP_EXEC_WAIT], None, false, || {
             let th = p.threads.lock();

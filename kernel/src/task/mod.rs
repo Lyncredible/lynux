@@ -169,6 +169,8 @@ pub struct Task {
     pub live_gen: AtomicU64,
     /// In an uninterruptible sleep that SIGKILL ends (TASK_KILLABLE).
     pub killable: AtomicBool,
+    /// Woken for a signal it hasn't looked at (TIF_SIGPENDING).
+    pub told: AtomicBool,
     /// Set once the thread enters exit and will never run user code again.
     pub exiting: AtomicBool,
     /// Pending rseq update/abort before resuming user mode.
@@ -387,6 +389,8 @@ pub struct Process {
     pub child_wait: WaitQueue,
     pub exit_code: AtomicI32,
     pub group_exiting: AtomicBool,
+    /// The signal it dies of, once one was sent that is sure to end it.
+    pub fatal: AtomicU32,
     /// Tid of the thread running exec; while set, the process's other
     /// threads exit thread-only at their next signal check (Linux:
     /// signal->group_exec_task).
@@ -495,6 +499,7 @@ impl Process {
             nice: AtomicI32::new(0),
             exit_code: AtomicI32::new(0),
             group_exiting: AtomicBool::new(false),
+            fatal: AtomicU32::new(0),
             exec_task: AtomicU32::new(0),
             exec_guard: SpinLock::new(()),
             stopped: AtomicBool::new(false),
@@ -704,6 +709,7 @@ pub fn new_task(
         direct: SpinLock::new(None),
         live_gen: AtomicU64::new(0),
         killable: AtomicBool::new(false),
+        told: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         rseq_notify: AtomicBool::new(false),
         notify: AtomicBool::new(false),

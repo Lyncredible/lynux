@@ -1,0 +1,10 @@
+# Account tools used at a terminal (tests/scripts/account-tty.py).
+?cmd:vipw
+?cmd:vigr
+?cmd:sg
+?cmd:expiry
+?cmd:runuser
+?cmd:login
+?cmd:nologin
+?cmd:chgpasswd
+?cmd:sudo
