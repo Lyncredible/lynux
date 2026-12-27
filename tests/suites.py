@@ -8530,6 +8530,22 @@ def register(test):
         '  threads made: 1',
         'TEST PASS sigstorm',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Signals judged as they are sent, against ones taken, handled or opened meanwhile. Output as Linux 7.0's.
+    test("sigloss", "init=/tests/sigloss", [
+        'case: it takes the signal, then opens it',
+        '  kill: lives, lost 0',
+        '  tgkill: lives, lost 0',
+        'case: SA_RESETHAND',
+        '  kill: lives, lost 0',
+        '  tgkill: lives, lost 0',
+        'case: blocked, then handled and open',
+        '  kill: lives, lost 0',
+        '  tgkill: lives, lost 0',
+        "case: a namespace's init",
+        '  takes it: lives, lost 0',
+        '  blocked, then handled: lives, lost 0',
+        'TEST PASS sigloss',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Signals for threads in sigtimedwait; one passed on by a thread that blocks it. Output as Linux 7.0's.
     test("sigwaits", "init=/tests/sigwaits", [
         'case: one waits for it, another has it open',

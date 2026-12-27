@@ -100,6 +100,13 @@ fn ignored(p: &Process, sig: u32) -> bool {
     a.handler == SIG_IGN || (a.handler == SIG_DFL && default_action(sig) == Default_::Ign)
 }
 
+/// Whether `sig`, sent to `p`, is dropped as ignored: no one `keeps` it. The
+/// two are looked at apart, so what is ignored must be so before and after:
+/// it may be handled first and then opened.
+fn dropped(p: &Process, sig: u32, keeps: impl Fn() -> bool) -> bool {
+    ignored(p, sig) && !keeps() && ignored(p, sig)
+}
+
 /// A synchronous fault (exception) signal's siginfo details.
 #[derive(Clone, Copy)]
 pub struct Fault {
@@ -289,8 +296,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
     job_control(p, sig);
     match t {
         Some(t) => {
-            let blocked = keeps(t, sig);
-            if ignored(p, sig) && !blocked {
+            if dropped(p, sig, || keeps(t, sig)) {
                 return false;
             }
             {
@@ -307,7 +313,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
             kick(t, sig);
         }
         None => {
-            if ignored(p, sig) && !blocked_anywhere(p, sig) {
+            if dropped(p, sig, || blocked_anywhere(p, sig)) {
                 return false;
             }
             {
@@ -530,7 +536,7 @@ pub fn send_process_via(
     // Blocked signals are queued even if ignored: the disposition may change
     // before they are unblocked, and signalfd/sigwait read them.
     // Tracers see ignored signals too.
-    if ignored(p, sig) && !blocked_anywhere(p, sig) {
+    if dropped(p, sig, || blocked_anywhere(p, sig)) {
         return Ok(());
     }
     let max = p.rlimits.lock()[11].0;
@@ -582,13 +588,16 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
     }
-    // One that waits for it in sigtimedwait, or did when picked, doesn't end by
-    // it: at any time it has it blocked by one of the two.
+    // In one look: it is still pending and fatal, and `t` has it open. One in
+    // sigtimedwait has it blocked by one of the two masks at any time.
     let ends = |t: &Arc<Task>| {
         wants(t, sig)
             && (sig == SIGKILL || {
                 let i = t.inner.lock();
-                (i.sigmask | i.real_blocked) & bit(sig) == 0
+                let s = p.sig.lock();
+                let pending = to.map_or(s.shared_pending, |_| i.pending);
+                pending & !(i.sigmask | i.real_blocked) & bit(sig) != 0
+                    && s.actions[sig as usize].handler == SIG_DFL
             })
     };
     let taken = match to {
@@ -618,8 +627,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
         return Ok(());
     }
     job_control(&t.process, sig);
-    let blocked = keeps(t, sig);
-    if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
+    if sig != SIGKILL && dropped(&t.process, sig, || keeps(t, sig)) {
         return Ok(());
     }
     let max = t.process.rlimits.lock()[11].0;
@@ -743,21 +751,20 @@ pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
     }
     // A blocked signal is queued, not ignored (Linux sig_ignored): its
     // handler may change before it is unblocked, or signalfd may read it.
-    let leader_blocks = target
-        .threads
-        .lock()
-        .iter()
-        .find(|t| t.tid() == target.pid)
-        .is_some_and(|t| {
-            let i = t.inner.lock();
-            (i.sigmask | i.real_blocked) & bit(sig) != 0
-        });
-    if leader_blocks {
-        return false;
-    }
+    // Mask and handler in one look: `i` is held for both.
+    let threads = target.threads.lock().clone();
+    let first = threads.iter().find(|t| t.tid() == target.pid);
+    let default = {
+        let i = first.map(|t| t.inner.lock());
+        if i.as_ref()
+            .is_some_and(|i| (i.sigmask | i.real_blocked) & bit(sig) != 0)
+        {
+            return false;
+        }
+        target.sig.lock().actions[sig as usize].handler == SIG_DFL
+    };
     let from_outside = ns.nr(current().pid()) == 0;
-    let drops = target.sig.lock().actions[sig as usize].handler == SIG_DFL
-        && !(from_outside && (sig == SIGKILL || sig == SIGSTOP));
+    let drops = default && !(from_outside && (sig == SIGKILL || sig == SIGSTOP));
     if drops {
         // SIGCONT continues it all the same (prepare_signal).
         job_control(target, sig);
