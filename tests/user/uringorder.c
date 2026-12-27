@@ -110,11 +110,16 @@ int main(void) {
     fflush(stdout);
     if (!fork()) {
         put(IORING_OP_POLL_ADD, e, 0, 0, 0, POLLIN, 2)->flags = IOSQE_IO_LINK, put(IORING_OP_READ, p[0], b[7], 5, 0, 0, 3), enter(2, 0), write(o[1], "x", 1);
-        read(go[0], b[0], 1), after(20), printf("  the child has %s\n", b[7]), write(o[1], "x", 1), _exit(0);
+        read(go[0], b[0], 1), after(20), write(o[1], b[7], 1), _exit(0);
     }
     read(o[0], b[0], 1);
     char *f = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ioctl(e, PERF_EVENT_IOC_ENABLE, 0), *f = 1, ioctl(e, PERF_EVENT_IOC_DISABLE, 0), after(5), write(go[1], "x", 1), read(o[0], b[0], 1), printf("  the parent has %s\n", b[7]), got("both"), close(e);
+    ioctl(e, PERF_EVENT_IOC_ENABLE, 0), *f = 1, ioctl(e, PERF_EVENT_IOC_DISABLE, 0), after(5), write(go[1], "x", 1), read(o[0], b[0], 1), n = 0;
+    // Whichever looks first is told, and its own READ follows.
+    struct io_uring_cqe *cq = (void *)(g + q.cq_off.cqes);
+    for (; *AT(q.cq_off.head) != *AT(q.cq_off.tail); ++*AT(q.cq_off.head)) n |= 1 << cq[*AT(q.cq_off.head) & (q.cq_entries - 1)].user_data;
+    int child = b[0][0] == 'd';
+    printf("  one is told: %s\n  the parent has %s\n", n == (child ? 12 : 2) ? "yes" : "no", b[7]), close(e);
     puts("case: a poll of what changes while others run");
     for (int multi = 0; multi < 2; multi++) {
         kind(2, p);
