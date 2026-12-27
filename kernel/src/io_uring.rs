@@ -975,7 +975,7 @@ impl BufRing {
     }
 
     /// The next buffers, for `max` bytes; 0: one buffer
-    /// (io_ring_buffers_peek).
+    /// (io_ring_buffers_peek). None if the first has no length.
     fn bunch(&self, max: u64) -> KResult<Bunch> {
         let mut r = self.clone();
         let tail = r.tail()?;
@@ -986,7 +986,7 @@ impl BufRing {
         let (_, first, bid) = r.entry()?;
         let n = match (max, first) {
             (0, _) => 1,
-            (_, 0) => return Err(ENOBUFS),
+            (_, 0) => 0,
             _ => there.min(max.div_ceil(first as u64).min(BUNDLE_MAX as u64) as usize),
         };
         let mut left = match max {
@@ -1022,13 +1022,18 @@ impl BufRing {
             }
             r.head = r.head.wrapping_add(1);
         }
-        b.last = r.head == tail;
+        b.last = b.bufs.len() == there;
         Ok(b)
     }
 
-    /// Use `n` bytes of `b`; whether the last one used is used up.
-    fn consume_bunch(&mut self, b: &Bunch, mut n: u64) -> KResult<bool> {
+    /// Use `n` bytes of `b`, or `whole`; whether the last one used is used up.
+    fn consume_bunch(&mut self, b: &Bunch, mut n: u64, whole: bool) -> KResult<bool> {
         if !self.inc {
+            // All, also those without a length behind.
+            if whole {
+                self.head = self.head.wrapping_add(b.bufs.len() as u16);
+                return Ok(true);
+            }
             let mut used = 0;
             for &(_, l) in &b.bufs {
                 if n == 0 {
@@ -1040,7 +1045,11 @@ impl BufRing {
             self.head = self.head.wrapping_add(used);
             return Ok(true);
         }
-        while n > 0 {
+        // The process may have changed them: no more than were picked.
+        for _ in 0..b.bufs.len() {
+            if n == 0 {
+                break;
+            }
             let len = self.entry()?.1 as u64;
             if len == 0 || !self.consume(n.min(len) as u32)? {
                 return Ok(false);
@@ -1455,11 +1464,7 @@ impl Ring {
         }
         let mut i = self.inner.lock();
         for (u, r, info) in v {
-            let flags = match info {
-                Some(More::Flags(f)) => f,
-                _ => 0,
-            };
-            self.post(&mut i, u, r, flags);
+            self.post(&mut i, u, r, flags_of(&info));
         }
     }
 
@@ -1617,6 +1622,14 @@ fn skip(v: &mut Vec<(u64, u64)>, mut n: u64) {
     v.drain(..whole);
 }
 
+/// The flags of a cancelled request's completion.
+fn flags_of(info: &Info) -> u32 {
+    match info {
+        Some(More::Flags(f)) => *f,
+        _ => 0,
+    }
+}
+
 /// `res` of a request cancelled, after writing its siginfo.
 fn untold(res: i32, info: &Info) -> i32 {
     match info {
@@ -1694,7 +1707,7 @@ impl Ring {
         let all =
             net && !sqe.select() && sqe.op_flags & MSG_WAITALL != 0 && matches!(ty, Some(1 | 5));
         if sqe.opcode == OP_SEND && sqe.bundle() && f.node.as_socket().is_some() {
-            return self.send_bunch(sqe, &f, dontwait, matches!(ty, Some(1 | 5)));
+            return self.send_bunch(sqe, &f, dontwait, ty == Some(1));
         }
         // What it goes on until.
         let goal = match msg {
@@ -1834,7 +1847,7 @@ impl Ring {
         };
         // A send takes all of it.
         let len = match sqe.opcode {
-            OP_SEND => b.full as u64,
+            OP_SEND => (b.full as u64).min(uaccess::MAX_RW_COUNT),
             _ => b.len,
         };
         Ok(Bunch {
@@ -1855,7 +1868,8 @@ impl Ring {
             _ => None,
         };
         let Some(mut r) = ring else { return flags };
-        let whole = r.consume_bunch(b, n).unwrap_or(true);
+        let send = sqe.opcode == OP_SEND;
+        let whole = r.consume_bunch(b, n, send).unwrap_or(true);
         if let Some(Group::Ring(g)) = self.inner.lock().groups.get_mut(&sqe.buf_index) {
             g.head = r.head;
         }
@@ -1877,7 +1891,18 @@ impl Ring {
             };
             let (mut done, mut flags, mut end) = (0, 0, false);
             for again in [false, true] {
-                let b = self.pick_bunch(sqe, max)?;
+                let b = match self.pick_bunch(sqe, max) {
+                    Ok(b) if !b.bufs.is_empty() => b,
+                    // What came is told of.
+                    r if again => {
+                        if r.is_ok() {
+                            flags &= !CQE_F_SOCK_NONEMPTY;
+                        }
+                        end = true;
+                        break;
+                    }
+                    r => return Err(r.err().unwrap_or(ENOBUFS)),
+                };
                 let r = net::recv_bufs(f, &b.bufs, sqe.op_flags & !MSG_WAITALL);
                 let n = match r {
                     Ok(n) if n > 0 => n,
@@ -1907,7 +1932,9 @@ impl Ring {
                 done += n;
                 end = b.last;
                 max = known(left);
-                if b.last || b.cut || max == 0 || n < b.len {
+                // A multishot one tells of no more than its length at once.
+                let full = multi && sqe.len != 0 && done >= sqe.len as u64;
+                if b.last || b.cut || full || max == 0 || n < b.len {
                     break;
                 }
             }
@@ -1924,7 +1951,9 @@ impl Ring {
     /// SEND with IORING_RECVSEND_BUNDLE: the buffers are used when picked,
     /// also if it waits or fails. Goes on until there are no more, unless it
     /// had to wait (io_send).
-    fn send_bunch(&self, sqe: &mut Sqe, f: &Arc<File>, dontwait: bool, all: bool) -> Outcome {
+    fn send_bunch(&self, sqe: &mut Sqe, f: &Arc<File>, dontwait: bool, stream: bool) -> Outcome {
+        // No more at once than may well fit: it is copied in each time.
+        const PART: u64 = 1 << 20;
         let mut again = false;
         let me = crate::task::current();
         loop {
@@ -1934,8 +1963,8 @@ impl Ring {
                     n => n as u64,
                 };
                 let b = match self.pick_bunch(sqe, max) {
-                    Ok(b) => b,
-                    Err(e) => return Outcome::Done(-e.0, 0),
+                    Ok(b) if !b.bufs.is_empty() => b,
+                    r => return Outcome::Done(-r.err().unwrap_or(ENOBUFS).0, 0),
                 };
                 sqe.sending = Some(Sending {
                     flags: self.used_bunch(sqe, &b, b.len),
@@ -1946,9 +1975,23 @@ impl Ring {
             let Some(s) = &sqe.sending else { continue };
             let (flags, last) = (s.flags, s.last);
             let generation = crate::task::wait::poll_generation();
-            let (fl, alen) = (sqe.op_flags | MSG_NOSIGNAL, sqe.file_index as u16 as u32);
+            let (mut fl, alen) = (sqe.op_flags | MSG_NOSIGNAL, sqe.file_index as u16 as u32);
+            let mut part = Vec::new();
+            let mut room = if stream { PART } else { u64::MAX };
+            for &(b, l) in &s.bufs {
+                if room == 0 {
+                    // Only the last byte of all is urgent.
+                    fl &= !crate::net::socket::MSG_OOB;
+                    break;
+                }
+                part.push((b, l.min(room)));
+                if l > room {
+                    fl &= !crate::net::socket::MSG_OOB;
+                }
+                room -= l.min(room);
+            }
             me.nowait.store(true, Ordering::Relaxed);
-            let r = sqe.stable(|| net::sendto_bufs(f, &s.bufs, fl, sqe.off, alen));
+            let r = sqe.stable(|| net::sendto_bufs(f, &part, fl, sqe.off, alen));
             me.nowait.store(false, Ordering::Relaxed);
             let res = match r {
                 Err(EAGAIN) if !dontwait => {
@@ -1966,7 +2009,7 @@ impl Ring {
                 Err(e) => -e.0,
                 Ok(n) => {
                     sqe.done += n as u32;
-                    if all
+                    if stream
                         && n > 0
                         && let Some(s) = &mut sqe.sending
                     {
@@ -3109,9 +3152,10 @@ impl Ring {
                             k.map(|k| i.pending.remove(k))
                         };
                         if let Some(p) = guarded {
-                            let r = untold(p.sqe.cancelled(), &p.sqe.info());
+                            let info = p.sqe.info();
+                            let r = untold(p.sqe.cancelled(), &info);
                             let mut i = self.inner.lock();
-                            self.post(&mut i, p.sqe.user_data, r, 0);
+                            self.post(&mut i, p.sqe.user_data, r, flags_of(&info));
                             if p.sqe.goes_on() {
                                 i.resume.push_back(p.chain);
                             } else {

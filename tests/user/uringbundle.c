@@ -1,6 +1,7 @@
 // io_uring sends and receives over several provided buffers (IORING_RECVSEND_BUNDLE).
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/time_types.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <stdio.h>
@@ -202,5 +203,40 @@ int main(void) {
     B(IORING_OP_RECV, p[0], 0, 0, 3), each(), got("a receive waits"), put(IORING_OP_ASYNC_CANCEL, 0, (void *)3, 0, 0, 0, 4), each(), got("cancelled");
     puts("case: linked"), close(p[0]), close(p[1]), pair(0, p), fresh(0), text(0, 10), text(1, 10), text(2, 10);
     B(IORING_OP_SEND, p[0], 15, 0, 1)->flags |= IOSQE_IO_LINK, put(IORING_OP_NOP, 0, 0, 0, 0, 0, 2), enter(2, 0), got("send"), in(p[1]);
+    for (int inc = 0; inc < 2; inc++) for (int more = 0; more < 2; more++) for (int way = 0; way < 6; way++) {
+        printf("case: a receive runs out of buffers, %s%s%s\n", (char *[]){"the length of the last", "one without a length next", "the length of one of two", "a length, provided the old way", "part of the last", "part of the last of two"}[way], inc ? ", incremental" : "", more ? ", multishot" : "");
+        close(p[0]), close(p[1]), pair(0, p), fresh(inc);
+        if (way == 3) put(IORING_OP_PROVIDE_BUFFERS, 1, mem, 10, 0, 0, 9)->buf_group = 2, each();
+        else add(0, way == 4 ? 20 : 10);
+        if (way == 5) add(1, 10);
+        if (way == 1) add(1, 0), add(2, 10);
+        if (way == 2) add(1, 10);
+        send(p[1], "abcdefghijklmnopqrstuvwxy", 25, 0);
+        B(IORING_OP_RECV, p[0], way == 1 ? 0 : way == 5 ? 15 : 10, more ? IORING_RECV_MULTISHOT : 0, 1)->buf_group = way == 3 ? 2 : 1, each(), got("25"), have(), in(p[0]);
+        send(p[1], "ABCDE", 5, 0), usleep(20000), got("5 more"), have(), in(p[0]);
+    }
+    for (int inc = 0; inc < 2; inc++) for (int way = 0; way < 3; way++) {
+        printf("case: a send of 15, %s%s\n", (char *[]){"part of the last", "all of the last", "of three"}[way], inc ? ", incremental" : ""), close(p[0]), close(p[1]), pair(0, p), fresh(inc);
+        text(0, 10), text(1, way == 1 ? 5 : 10), way == 2 ? text(2, 10) : 0, B(IORING_OP_SEND, p[0], 15, 0, 1), each(), got("send"), in(p[1]), B(IORING_OP_SEND, p[0], 15, 0, 2), each(), got("again"), in(p[1]);
+    }
+    puts("case: timed out while it waits");
+    struct __kernel_timespec ms60 = {0, 60000000};
+    for (int stream = 0; stream < 2; stream++) {
+        close(p[0]), close(p[1]), pair(!stream, p), fresh(0);
+        if (stream) for (int i = 0; i < 2; i++) r->bufs[i] = (struct io_uring_buf){(long)(big + (i << 20)), 1 << 20, i}, tail = i + 1, __atomic_store_n(&r->tail, tail, __ATOMIC_RELEASE);
+        else { while (send(p[0], "full", 4, MSG_DONTWAIT) == 4); text(0, 10), text(1, 10), text(2, 10); }
+        B(IORING_OP_SEND, p[0], stream ? 0 : 20, 0, 1)->flags |= IOSQE_IO_LINK, put(IORING_OP_LINK_TIMEOUT, -1, &ms60, 1, 0, 0, 2), enter(2, 0), got("waits"), usleep(100000), enter(0, 0), usleep(5000), enter(0, 0);
+        struct io_uring_cqe *c = (void *)(g + q.cq_off.cqes);
+        for (; *AT(q.cq_off.head) != *AT(q.cq_off.tail); ++*AT(q.cq_off.head)) {
+            struct io_uring_cqe *e = c + (*AT(q.cq_off.head) & (q.cq_entries - 1));
+            printf("  %d: %s flags %x\n", (int)e->user_data, e->res > 0 ? "some" : strerrorname_np(-e->res), e->flags);
+        }
+        got("then");
+    }
+    for (int inc = 0; inc < 2; inc++) {
+        printf("case: a last buffer without a length%s\n", inc ? ", incremental" : ""), close(p[0]), close(p[1]), pair(0, p), fresh(inc);
+        text(0, 10), text(1, 0), B(IORING_OP_SEND, p[0], 0, 0, 1), each(), got("send"), in(p[1]), text(2, 10), B(IORING_OP_SEND, p[0], 0, 0, 2), each(), got("send"), in(p[1]);
+        fresh(inc), add(0, 10), add(1, 0), add(2, 0), send(p[1], "abcdefghijklmno", 15, 0), B(IORING_OP_RECV, p[0], 25, 0, 3), each(), got("receive"), have(), in(p[0]);
+    }
     puts("TEST PASS uringbundle");
 }
