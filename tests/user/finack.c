@@ -28,7 +28,7 @@ int main(void) {
     int p[2], one = 1, zero = 0;
     char b[4096] = {0};
     setvbuf(stdout, 0, _IOLBF, 0), alarm(50);
-    // a: the one that gets the FIN.
+    // How long until the FIN is acknowledged; after data the sender repeats it in 10 ms.
     for (int shut = 0; shut < 2; shut++)
         for (int talk = 0; talk < 3; talk++)
             for (int data = 0; data < 3; data += 2) {
@@ -50,7 +50,7 @@ int main(void) {
                     int s0 = state(p[0]), s1 = state(p[1]), q1 = quick(p[1]);
                     while (unacked(p[0]) && now() - at < 300) usleep(500);
                     double took = now() - at;
-                    printf("%s%c %d>%d", r ? ", " : "", took < 12 ? '.' : took < 70 ? 'd' : 'D', q, q1);
+                    printf("%s%c %d>%d", r ? ", " : "", took < 25 ? '.' : took < 70 ? 'd' : 'D', q, q1);
                     if (!r) printf(" (states %d %d)", s0, s1);
                     close(p[0]), close(p[1]);
                 }
