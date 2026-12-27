@@ -6,7 +6,10 @@ use crate::cgroup::Cgroup;
 use crate::task::{self, Process};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 
 pub const OOM_SCORE_ADJ_MIN: i32 = -1000;
 pub const OOM_SCORE_ADJ_MAX: i32 = 1000;
@@ -24,7 +27,11 @@ fn rss(p: &Process) -> u64 {
 /// `total`; None if unkillable (init, a zombie, adj -1000).
 pub fn badness(p: &Process, total: u64) -> Option<i64> {
     let adj = p.oom_score_adj.load(Relaxed);
-    if p.pid == 1 || p.zombie.lock().is_some() || adj == OOM_SCORE_ADJ_MIN {
+    if p.pid == 1
+        || p.zombie.lock().is_some()
+        || p.oom_reaped.load(Relaxed)
+        || adj == OOM_SCORE_ADJ_MIN
+    {
         return None;
     }
     Some(rss(p) as i64 + adj as i64 * total as i64 / 1000)
@@ -41,10 +48,9 @@ pub fn score(p: &Process) -> i64 {
 
 /// A victim among `cands`: one already dying (wait for it) or the worst.
 fn select(cands: &[Arc<Process>], total: u64) -> Option<(Arc<Process>, bool)> {
-    if let Some(p) = cands
-        .iter()
-        .find(|p| p.oom_victim.load(Relaxed) && p.zombie.lock().is_none())
-    {
+    if let Some(p) = cands.iter().find(|p| {
+        p.oom_victim.load(Relaxed) && !p.oom_reaped.load(Relaxed) && p.zombie.lock().is_none()
+    }) {
         return Some((p.clone(), false));
     }
     cands
@@ -88,6 +94,37 @@ fn kill(p: &Arc<Process>, memcg: bool) {
     task::signal::send_process(p, task::signal::SIGKILL);
 }
 
+/// Take the memory of dying `p` if none of its threads runs its program any
+/// more, though one may stay long in its PTRACE_EVENT_EXIT stop (oom_reaper).
+fn reap(p: &Arc<Process>) -> bool {
+    let threads = p.threads.lock().clone();
+    if !p.ending() || threads.iter().any(|t| !t.parked.load(SeqCst)) || p.dumping.load(SeqCst) {
+        return false;
+    }
+    // One that still has it: `exiting` is set before it is let go.
+    let Some(mm) = threads
+        .iter()
+        .map(|t| (t.mm(), t.exiting.load(SeqCst)))
+        .find_map(|(mm, exiting)| (!exiting).then_some(mm))
+    else {
+        return false;
+    };
+    // Another process may use it too (CLONE_VM), by any of its threads.
+    let shared = |q: &Arc<Process>| {
+        let threads = q.threads.lock().clone();
+        !Arc::ptr_eq(p, q) && threads.iter().any(|t| Arc::ptr_eq(&t.mm(), &mm))
+    };
+    if !task::all_processes().iter().any(shared) {
+        let mut m = mm.inner.lock();
+        let all: Vec<(u64, u64)> = m.vmas.values().map(|v| (v.start, v.end)).collect();
+        for (start, end) in all {
+            m.drop_private(start, end);
+        }
+    }
+    p.oom_reaped.store(true, Relaxed);
+    true
+}
+
 /// Kill a victim among `cands` and wait for it to go; the caller then
 /// retries its fault. A victim that is the caller dies on its way back to
 /// user mode (SIGKILL), with this stack, and its references, unwound.
@@ -121,7 +158,7 @@ fn run(cands: Vec<Arc<Process>>, total: u64, memcg: Option<&Arc<Cgroup>>) {
     // Until it has exited and released its memory (bounded: an unkillable
     // sleeper must not hang us forever).
     for _ in 0..300 {
-        if victim.zombie.lock().is_some() || task::current().signal_pending() {
+        if victim.zombie.lock().is_some() || task::current().signal_pending() || reap(&victim) {
             break;
         }
         let _ = task::wait::sleep_ns(10_000_000);

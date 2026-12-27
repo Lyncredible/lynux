@@ -235,7 +235,7 @@ impl Fanotify {
         }
         let me = current();
         let pid = if self.init_flags & FAN_REPORT_TID != 0 {
-            crate::pidns::vnr(me.tid) as i32
+            crate::pidns::vnr(me.tid()) as i32
         } else {
             crate::pidns::vnr(me.process.pid) as i32
         };

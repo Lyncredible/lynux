@@ -643,7 +643,7 @@ fn attach(
                 return if flags & FLAG_TSYNC_ESRCH != 0 {
                     Err(ESRCH)
                 } else {
-                    Ok(Attached::Ret(crate::pidns::vnr(o.tid) as u64))
+                    Ok(Attached::Ret(crate::pidns::vnr(o.tid()) as u64))
                 };
             }
         }

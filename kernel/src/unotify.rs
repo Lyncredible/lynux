@@ -139,7 +139,7 @@ impl Listener {
             i.next_id = i.next_id.wrapping_add(1);
             i.notifs.push(Notif {
                 id,
-                tid: current().tid,
+                tid: current().tid(),
                 data,
                 state: St::Init,
                 ret: 0,

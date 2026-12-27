@@ -114,7 +114,7 @@ pub fn proc_timers(p: &Process) -> alloc::string::String {
             _ => "thread",
         };
         let (who, n) = match t.thread.as_ref().and_then(|w| w.upgrade()) {
-            Some(th) if notify & 4 != 0 => ("tid", crate::pidns::vnr(th.tid)),
+            Some(th) if notify & 4 != 0 => ("tid", crate::pidns::vnr(th.tid())),
             _ => ("pid", crate::pidns::vnr(p.pid)),
         };
         s += &alloc::format!(

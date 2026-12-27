@@ -320,7 +320,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
             }
             p.sig_head.wake(0);
             settle(p, None, sig);
-            wake_taker(p, sig);
+            wake_taker(p, None, sig);
         }
     }
     true
@@ -334,11 +334,13 @@ fn blocked_anywhere(p: &Process, sig: u32) -> bool {
 }
 
 /// Wake a thread that can take process-directed `sig`.
-fn wake_taker(p: &Process, sig: u32) {
+/// `first`: the one it was sent through is asked first (complete_signal).
+fn wake_taker(p: &Process, first: Option<&Arc<Task>>, sig: u32) {
     let threads = p.threads.lock().clone();
-    match threads
-        .iter()
-        .find(|t| t.inner.lock().sigmask & bit(sig) == 0)
+    match first
+        .into_iter()
+        .chain(threads.iter())
+        .find(|t| !t.exiting.load(Ordering::Relaxed) && t.inner.lock().sigmask & bit(sig) == 0)
     {
         Some(t) => kick(t, sig),
         // Blocked everywhere: any thread may be waiting for it (signalfd, sigwait).
@@ -422,7 +424,17 @@ fn queue(
 
 /// send_process with the sender's details (kill, sigqueue).
 pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KResult<()> {
-    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
+    send_process_via(p, None, sig, info)
+}
+
+/// send_process_info to the process of thread `via`, which takes it if it can.
+pub fn send_process_via(
+    p: &Arc<Process>,
+    via: Option<&Arc<Task>>,
+    sig: u32,
+    info: Option<Sender>,
+) -> KResult<()> {
+    if sig == 0 || sig > 64 || p.zombie.lock().is_some() || too_late(p, sig) {
         return Ok(());
     }
     job_control(p, sig);
@@ -451,7 +463,7 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KR
     // signalfd readiness.
     p.sig_head.wake(0);
     settle(p, None, sig);
-    wake_taker(p, sig);
+    wake_taker(p, via, sig);
     Ok(())
 }
 
@@ -472,7 +484,7 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
         return;
     }
     let threads = p.threads.lock().clone();
-    let first = to.or_else(|| threads.iter().find(|t| t.tid == p.pid));
+    let first = to.or_else(|| threads.iter().find(|t| t.tid() == p.pid));
     let traced = |t: &Arc<Task>| t.ptrace.traced.load(Ordering::Relaxed);
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
@@ -500,6 +512,8 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
             .compare_exchange(0, sig, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
     {
+        // As the list is now: no thread joins it any more (do_clone).
+        let threads = p.threads.lock().clone();
         threads.iter().for_each(kill_thread);
     }
 }
@@ -511,7 +525,7 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
 
 /// send_thread with the sender's details (tgkill, rt_tgsigqueueinfo).
 pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResult<()> {
-    if sig == 0 || sig > 64 {
+    if sig == 0 || sig > 64 || too_late(&t.process, sig) {
         return Ok(());
     }
     job_control(&t.process, sig);
@@ -595,6 +609,27 @@ fn kick(t: &Arc<Task>, sig: u32) {
     }
 }
 
+/// `t` acts on SIGKILL, which isn't pending for it any more.
+pub fn take_kill(t: &Task) {
+    let mut i = t.inner.lock();
+    let i = &mut *i;
+    i.plain &= !bit(SIGKILL);
+    i.notes.retain(|n| n.signo != SIGKILL);
+    set_bits(&mut i.pending, i.plain, &i.notes);
+}
+
+/// A process that is ending takes no more signals (prepare_signal),
+/// but SIGKILL for one dumping core.
+fn too_late(p: &Process, sig: u32) -> bool {
+    p.ending() && !(sig == SIGKILL && p.dumping.load(Ordering::SeqCst))
+}
+
+/// SIGKILL is pending for `t` itself: it is given to every thread once, as the
+/// process's end is settled.
+pub fn thread_killed(t: &Task) -> bool {
+    t.inner.lock().pending & bit(SIGKILL) != 0
+}
+
 /// SIGKILL is pending for `t` (or its process).
 pub fn fatal_pending(t: &Task) -> bool {
     t.inner.lock().pending & bit(SIGKILL) != 0
@@ -616,7 +651,7 @@ pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
         .threads
         .lock()
         .iter()
-        .find(|t| t.tid == target.pid)
+        .find(|t| t.tid() == target.pid)
         .is_some_and(|t| t.inner.lock().sigmask & bit(sig) != 0);
     if leader_blocks {
         return false;
@@ -636,37 +671,47 @@ pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
 pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     let me = current();
     let ns = crate::pidns::current();
+    if pid == 0 {
+        return kill_group(me.process.pgid(), sig);
+    } else if pid < -1 {
+        return kill_group(ns.global(pid.unsigned_abs()).ok_or(ESRCH)?, sig);
+    }
     let targets: alloc::vec::Vec<Arc<Process>> = if pid > 0 {
         alloc::vec![crate::pidns::find_process(pid as u32).ok_or(ESRCH)?]
-    } else if pid == -1 {
+    } else {
         crate::pidns::visible_processes()
             .into_iter()
             .filter(|p| ns.nr(p.pid) > 1 && p.pid != me.pid() && p.zombie.lock().is_none())
             .collect()
-    } else {
-        let pg = if pid == 0 {
-            me.process.pgid()
-        } else {
-            ns.global((-pid) as u32).ok_or(ESRCH)?
-        };
-        // Every member of the group, even outside the caller's namespace:
-        // Linux signals the group itself (struct pid), not visible numbers.
-        super::all_processes()
-            .into_iter()
-            .filter(|p| p.pgid() == pg && p.zombie.lock().is_none())
-            .collect()
     };
     // kill(-1) in the first pid namespace always has targets on Linux (its
     // kernel threads), so it never gives ESRCH there.
-    if targets.is_empty() && !(pid == -1 && ns.is_init()) {
+    if targets.is_empty() && !ns.is_init() {
         return Err(ESRCH);
     }
+    // kill(-1) ignores EPERM.
+    send_all(targets, sig, pid == -1)
+}
+
+/// Every member of the group `pg` (a global id), even outside the caller's
+/// namespace: Linux signals the group itself (struct pid), not numbers.
+pub fn kill_group(pg: u32, sig: u32) -> KResult<()> {
+    let targets: alloc::vec::Vec<Arc<Process>> = super::all_processes()
+        .into_iter()
+        .filter(|p| p.pgid() == pg && p.zombie.lock().is_none())
+        .collect();
+    if targets.is_empty() {
+        return Err(ESRCH);
+    }
+    send_all(targets, sig, false)
+}
+
+/// Only permitted targets get `sig`: EPERM if there were none, unless `any`.
+fn send_all(targets: alloc::vec::Vec<Arc<Process>>, sig: u32, mut any: bool) -> KResult<()> {
+    let me = current();
     if sig > 64 {
         return Err(EINVAL);
     }
-    // Only permitted targets get it. EPERM if there were none, except for
-    // kill(-1), which ignores EPERM (as Linux).
-    let mut any = pid == -1;
     for p in targets {
         if super::cred::may_signal(&me.process, &p, sig) {
             any = true;
@@ -796,7 +841,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     // threads are marked for death — at their next signal check they
     // exit thread-only, and the group lives on through the execing one.
     let exec_tid = t.process.exec_task.load(Ordering::Acquire);
-    if exec_tid != 0 && t.tid != exec_tid {
+    if exec_tid != 0 && t.tid() != exec_tid {
         super::exit::do_exit_thread();
     }
     loop {
@@ -819,7 +864,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             // de_thread(): a sibling already inside this loop must still
             // die thread-only — the execing thread waits for the last one.
             let et = t.process.exec_task.load(Ordering::Acquire);
-            if et != 0 && t.tid != et {
+            if et != 0 && t.tid() != et {
                 super::exit::do_exit_thread();
             }
             let by = match t.process.fatal.load(Ordering::SeqCst) {
@@ -841,7 +886,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             if sig == SIGKILL {
                 // Same de_thread() re-check as above, post-ptrace-stop.
                 let et = t.process.exec_task.load(Ordering::Acquire);
-                if et != 0 && t.tid != et {
+                if et != 0 && t.tid() != et {
                     super::exit::do_exit_thread();
                 }
                 super::exit::exit_group(sig as i32);
@@ -999,7 +1044,7 @@ fn begin_stop(t: &Task, sig: u32) {
         if there && x.state() == State::Stopped {
             x.set_state(State::Interruptible);
         }
-        if x.tid == t.tid {
+        if x.tid() == t.tid() {
         } else if x.state() == State::Interruptible {
             super::wake(x);
         } else {

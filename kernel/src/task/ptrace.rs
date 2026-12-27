@@ -56,6 +56,8 @@ pub struct St {
     pub exit: Option<i32>,
     /// Stop with PTRACE_EVENT_STOP before running (auto-attached, seized).
     pub start_stop: bool,
+    /// The number, as the tracer has it, that it had before it execed.
+    old_nr: Option<u32>,
 }
 
 pub struct PtraceTask {
@@ -98,6 +100,7 @@ impl PtraceTask {
                 sys_op: 0,
                 exit: None,
                 start_stop: false,
+                old_nr: None,
             }),
         }
     }
@@ -161,7 +164,7 @@ fn info(signo: u32, code: i32) -> Info {
 fn notice(signo: u32, code: u32) -> Info {
     let t = current();
     let tracer = t.ptrace.st.lock().tracer.upgrade();
-    let pid = tracer.map_or(0, |p| p.ns.lock().pid.nr(t.tid));
+    let pid = tracer.map_or(0, |p| p.ns.lock().pid.nr(t.tid()));
     let uid = t.process.cred.lock().uid;
     Info {
         addr: pid as u64 | (uid as u64) << 32,
@@ -211,7 +214,7 @@ fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
         true => (5, signal::stopped_by(&t.process).unwrap_or(0) as i32),
         false => (4, (status >> 8) & 0x7f),
     };
-    signal::tell_stop(&tracer, &t.process, t.tid, told);
+    signal::tell_stop(&tracer, &t.process, t.tid(), told);
     drop(tracer);
     let r = loop {
         let irq = crate::sync::irq_save();
@@ -224,7 +227,13 @@ fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
                 s.resume
             }
         };
-        if r.is_some() || sigkill_pending(&t) {
+        // One that ends by itself can still be killed; one killed already
+        // stays until the tracer lets it go on.
+        let killed = match status >> 16 == EVENT_EXIT as i32 {
+            true => signal::thread_killed(&t),
+            false => sigkill_pending(&t),
+        };
+        if r.is_some() || killed {
             t.set_state(State::Running);
             crate::sync::irq_restore(irq);
             break r.unwrap_or(Resume::Cont(0));
@@ -469,7 +478,7 @@ fn detach(t: &Arc<Task>, sig: u32) {
     t.ptrace.interrupt.store(false, Ordering::SeqCst);
     clear_debugregs(t);
     if let Some(tr) = tracer {
-        tr.tracees.lock().retain(|x| x.tid != t.tid);
+        tr.tracees.lock().retain(|x| x.tid() != t.tid());
     }
     // Back to the stop of its process, if that is stopped (__ptrace_unlink).
     signal::rejoin_stop(t);
@@ -522,14 +531,14 @@ pub fn on_exec(tf: &mut TrapFrame) {
     if !traced(t) {
         return;
     }
-    let (opts, seized) = {
-        let s = t.ptrace.st.lock();
-        (s.options, s.seized)
+    let (opts, seized, old) = {
+        let mut s = t.ptrace.st.lock();
+        (s.options, s.seized, s.old_nr.take())
     };
     if opts & O_TRACEEXEC != 0 {
         // The (former) thread id as the tracer numbers it.
         let tracer = t.ptrace.st.lock().tracer.upgrade();
-        let nr = tracer.map_or(t.tid, |tr| tr.ns.lock().pid.nr(t.tid));
+        let nr = old.unwrap_or_else(|| tracer.map_or(t.tid(), |tr| tr.ns.lock().pid.nr(t.tid())));
         event(tf, EVENT_EXEC, nr as u64);
     } else if !seized {
         signal::send_thread(&current_arc(), SIGTRAP);
@@ -539,27 +548,78 @@ pub fn on_exec(tf: &mut TrapFrame) {
 /// PTRACE_EVENT_EXIT stop (before the thread is torn down).
 pub fn exit_event(status: i32) {
     let t = current();
+    t.parked.store(true, Ordering::SeqCst);
     if traced(t) && t.ptrace.st.lock().options & O_TRACEEXIT != 0 {
+        // A core dump doesn't wait for the tracer (coredump_task_exit).
+        let p = &t.process;
+        let _ = super::wait::wait_event(&[&super::coredump::DONE], None, false, || {
+            (!p.dumping.load(Ordering::SeqCst)).then_some(())
+        });
+        // The SIGKILL it dies of is taken, and doesn't end the stop.
+        signal::take_kill(t);
         // Exiting never returns to the syscall path, so no live `&mut` aliases it.
         event(t.trap_frame(), EVENT_EXIT, status as u32 as u64);
     }
 }
 
+/// `t` is about to exchange its number `old` for its process's: a tracer is
+/// told of `old` once. The process's first thread, which ended, is nobody's
+/// any more.
+pub fn take_over(t: &Arc<Task>, old: u32) {
+    {
+        let mut s = t.ptrace.st.lock();
+        let tracer = s.tracer.upgrade();
+        s.old_nr = tracer.map(|tr| tr.ns.lock().pid.nr(old));
+    }
+    let first = t.process.first.lock().take();
+    let Some(first) = first else {
+        return;
+    };
+    // Not held along with `tracees`: wait_tracees takes them the other way.
+    let tracer = first.ptrace.st.lock().tracer.upgrade();
+    if let Some(tracer) = tracer {
+        tracer.tracees.lock().retain(|x| !Arc::ptr_eq(x, &first));
+        tracer.child_changed();
+    }
+}
+
 /// A traced thread exits: tracers that are not the parent of a thread-group
-/// leader collect the status through wait.
-pub fn on_exit(t: &Task, status: i32) {
+/// leader collect the status through wait. The first thread's comes with the
+/// process's end (delay_group_leader).
+pub fn on_exit(t: &Arc<Task>, status: i32) {
     if !traced(t) {
         return;
     }
-    let Some(tracer) = t.ptrace.st.lock().tracer.upgrade() else {
+    if t.tid() == t.process.pid {
+        *t.process.first.lock() = Some(t.clone());
+        return;
+    }
+    tell_exit(t, status);
+}
+
+/// The process ended with `status`: so did its first thread, for a tracer
+/// that isn't the parent.
+pub fn process_ended(p: &Process, status: i32) {
+    let first = p.first.lock().take();
+    let Some(first) = first else {
         return;
     };
-    let leader = t.tid == t.process.pid;
-    let is_parent = t.process.parent().is_some_and(|p| Arc::ptr_eq(&p, &tracer));
-    if !(leader && is_parent) {
-        t.ptrace.st.lock().exit = Some(status);
+    let tracer = first.ptrace.st.lock().tracer.upgrade();
+    let parent = p.parent();
+    if tracer.is_some_and(|tr| parent.is_none_or(|p| !Arc::ptr_eq(&p, &tr))) {
+        tell_exit(&first, status);
     }
-    tracer.child_changed();
+}
+
+fn tell_exit(t: &Task, status: i32) {
+    let tracer = {
+        let mut s = t.ptrace.st.lock();
+        s.exit = Some(status);
+        s.tracer.upgrade()
+    };
+    if let Some(tracer) = tracer {
+        tracer.child_changed();
+    }
 }
 
 /// The tracer exited: detach (or kill, with PTRACE_O_EXITKILL) its tracees.
@@ -600,7 +660,7 @@ pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool, take: bool) -> Optio
         let ok = match pid {
             -1 => true,
             0 => t.process.pgid() == me.pgid(),
-            p if p > 0 => t.tid == p as u32,
+            p if p > 0 => t.tid() == p as u32,
             p => t.process.pgid() == (-p) as u32,
         };
         if !ok {
@@ -609,14 +669,14 @@ pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool, take: bool) -> Optio
         *any = true;
         let exit = t.ptrace.st.lock().exit;
         if let Some(st) = exit {
-            let tid = t.tid;
+            let tid = t.tid();
             if take {
                 v.remove(i);
             }
             return Some((tid, st));
         }
         if let Some(st) = wait_stop(t, take) {
-            return Some((t.tid, st));
+            return Some((t.tid(), st));
         }
     }
     None

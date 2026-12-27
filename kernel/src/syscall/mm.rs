@@ -674,26 +674,7 @@ fn madvise_mm(
         }
     }
     if advice == MADV_DONTNEED || advice == MADV_FREE {
-        // Drop private anonymous pages so they read back as zero.
-        let mut a = addr;
-        while a < end {
-            let Some(v) = m.find(a) else {
-                a += PAGE;
-                continue;
-            };
-            let vend = v.end.min(end);
-            if v.file.is_none() || v.flags & MAP_PRIVATE != 0 {
-                let mut freed = alloc::vec::Vec::new();
-                crate::mm::paging::for_each_present(m.root, a, vend, &mut |va, e| {
-                    freed.push(*e & crate::mm::paging::ADDR_MASK);
-                    *e = 0;
-                    crate::mm::paging::invlpg(va);
-                });
-                m.release(freed);
-            }
-            a = vend;
-        }
-        m.mark_stale();
+        m.drop_private(addr, end);
     } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
         let write = advice == MADV_POPULATE_WRITE;
         let mut a = addr;

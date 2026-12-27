@@ -211,7 +211,7 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
             page
         };
         let ptid = if st.features & UFFD_FEATURE_THREAD_ID != 0 {
-            crate::pidns::vnr(current().tid)
+            crate::pidns::vnr(current().tid())
         } else {
             0
         };

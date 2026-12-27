@@ -8095,6 +8095,112 @@ def register(test):
         '  SIGTSTP: runs still still still',
         'TEST PASS stopall',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # What doesn't wait for a PTRACE_EVENT_EXIT stop, and a traced first thread that ends early. Output as Linux 7.0's.
+    test("exitstop", "init=/tests/exitstop", [
+        'case: another thread than the traced one execs',
+        '  a stranger waits: none 10',
+        '  the parent: pid 700',
+        '  pid 6057f',
+        '  a stranger waits: none 10',
+        '  the parent: pid 700',
+        'case: the traced thread ended before',
+        '  a stranger waits: 0, then pid 0, then none 10',
+        '  the parent: pid 0',
+        '  a stranger waits: 0, then none 10, then none 10',
+        '  the parent: pid 700',
+        'case: a core dump',
+        '  tid 67f',
+        '  tid 6057f, a core 0',
+        '  pid 6057f',
+        '  tid 86, pid 86',
+        'case: out of memory',
+        '  max 8',
+        '  another goes on: 1 400',
+        '  the victim: pid 6057f',
+        '  then pid 9',
+        'TEST PASS exitstop',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A signal ends a process while another of its threads makes threads: none is left. Output as Linux 7.0's.
+    test("clonekill", "init=/tests/clonekill", [
+        '  signal 9: 0 left, 0 with another status',
+        '  signal 15: 0 left, 0 with another status',
+        'TEST PASS clonekill',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A thread that isn't the first execs; PTRACE_EVENT_EXIT of killed threads. Output as Linux 7.0's.
+    test("execthr", "init=/tests/execthr", [
+        'case: numbers',
+        '  before 0 0 0',
+        '  gettid is the pid, tasks 1: the pid',
+        '  the old number: proc -2, tgkill -3, kill -3',
+        '  tgkill to the pid 0, tkill 0, priority 0',
+        '  a pidfd of the pid 1, main thread by number 1',
+        '  after 0 0 11',
+        "  signals: the thread's -3, the process's 0 0",
+        '  kill as a thread 0, wait pid 9, 11 11 11',
+        'case: tgkill',
+        '  old -3, pid 0, wait pid f',
+        'case: robust futexes',
+        "  held by the pid's number: 0, died",
+        '  held by the thread: tid',
+        'case: traced',
+        '  pid 6057f message number',
+        '  pid 4057f message tid',
+        '  pid 6057f message number',
+        '  pid 9',
+        'case: the exit stop',
+        '  threads 1: pid 6057f, then pid 9',
+        '  threads 2: pid 6057f, then pid 9',
+        '  threads 1: pid 6057f, killed again 0, then pid 9',
+        '  threads 2: pid 6057f, killed again 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  by itself: 6057f, killed tid 6057f',
+        'TEST PASS execthr',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # PIDFD_THREAD: pidfds of one thread. Output as Linux 7.0's.
+    test("pidfdthr", "init=/tests/pidfdthr", [
+        'case: opening',
+        '  the leader 1, as a thread 1; another -2, as a thread 1; flags -22',
+        '  leader: flags:\t02000002 self, F_GETFL 2',
+        '  leader as a thread: flags:\t02000202 self, F_GETFL 82',
+        '  thread: flags:\t02000202 thread, F_GETFL 82',
+        'case: signals',
+        '  fd 0 flags 0: 0, taken by leader',
+        '  fd 0 flags 1: 0, taken by leader',
+        '  fd 0 flags 2: 0, taken by leader',
+        '  fd 0 flags 3: -22, taken by none',
+        '  fd 0 flags 8: -22, taken by none',
+        '  fd 1 flags 0: 0, taken by leader',
+        '  fd 1 flags 1: 0, taken by leader',
+        '  fd 1 flags 2: 0, taken by leader',
+        '  fd 1 flags 3: -22, taken by none',
+        '  fd 1 flags 8: -22, taken by none',
+        '  fd 2 flags 0: 0, taken by thread',
+        '  fd 2 flags 1: 0, taken by thread',
+        '  fd 2 flags 2: 0, taken by thread',
+        '  fd 2 flags 3: -22, taken by none',
+        '  fd 2 flags 8: -22, taken by none',
+        'case: other uses',
+        '  waitid -10 -10, getfd 1 1',
+        "  a child's setns 0",
+        'case: a thread ends',
+        '  before 0 0 0',
+        '  after 0 0 11, signal -3',
+        '  thread: flags:\t02000202 Pid:\t-1, F_GETFL 82',
+        'case: the leader ends first',
+        '  1 1: 0 0, signals 0 0, as a thread 0, kill as thread 0, wait 0, then 1, 11 11',
+        'case: a thread execs',
+        '  during 0 0, after 11 11',
+        'case: a zombie',
+        '  1 1: 1 1, waitid as a thread 0, then 11 11, open -3 -3',
+        'case: clone',
+        '  1, a pidfd 1, 0, woken 1, later 11',
+        '  epoll 0, woken 1 with 11',
+        'TEST PASS pidfdthr',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # clone3's checks and options. Output as Linux 7.0's.
     test("clone3x", "init=/tests/clone3x", [
         'case: sizes',
@@ -30854,17 +30960,17 @@ def register(test):
     # Root filesystem on a GPT partition.
     test("partroot", "root=/dev/vda2 init=/bin/sh -- /tests/parts.sh root", ["TEST PASS partroot"],
          timeout=120, needs=B,
-         disks=[(512, "printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584\\n' | sfdisk -q $IMG"
-                      " && mkfs.ext4 -q -F -E offset=34603008 -d build/rootfs-base $IMG 480000", None)])
+         disks=[(1024, "printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584\\n' | sfdisk -q $IMG"
+                      " && mkfs.ext4 -q -F -E offset=34603008 -d build/rootfs-base $IMG 1000000", None)])
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
          timeout=120, needs=B, boots=2,
-         disks=[(512, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
+         disks=[(1024, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
                  FSCK + " && debugfs -R 'cat /root/marker' $IMG 2>/dev/null | tr '\\n' ' ' | grep -qx 'boot1 boot2 '")])
     # Booted ro, then remounted: written to only while rw, and left clean.
     test("diskroot-ro", "root=/dev/vda ro init=/bin/sh -- /tests/diskroot-ro.sh", ["TEST PASS diskroot-ro"],
          timeout=120, needs=B,
-         disks=[(512, "mkfs.ext4 -q -F -d build/rootfs-base $IMG"
+         disks=[(1024, "mkfs.ext4 -q -F -d build/rootfs-base $IMG"
                  " && for d in dev proc sys tmp run; do debugfs -w -R \"mkdir $d\" $IMG 2>/dev/null; done"
                  " && debugfs -w -R 'sif /usr/bin/mount uid 0' $IMG 2>/dev/null",  # it is setuid
                  FSCK + " && debugfs -R 'cat /new' $IMG 2>/dev/null | grep -qx written")])

@@ -143,7 +143,8 @@ impl IoPerm {
 }
 
 pub struct Task {
-    pub tid: u32,
+    /// See `tid`.
+    number: AtomicU32,
     pub process: Arc<Process>,
     state: AtomicU8,
     /// On a CPU (running, or still switching away): not to be picked.
@@ -158,6 +159,11 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Ending, before all but its PTRACE_EVENT_EXIT stop: it runs no more of
+    /// its program.
+    pub parked: AtomicBool,
+    /// Who polls its own pidfds (PIDFD_THREAD).
+    pub pid_head: Arc<crate::epoll::PollHead>,
     /// Its file operations do not wait, whatever O_NONBLOCK says: it tries
     /// one for io_uring.
     pub nowait: AtomicBool,
@@ -273,6 +279,18 @@ pub struct SchedStat {
 }
 
 impl Task {
+    /// Its number is gone: tell who polls pidfds of it, if any were made.
+    fn hang_up(&self) {
+        if Arc::strong_count(&self.pid_head) > 1 {
+            self.pid_head.wake(0);
+        }
+    }
+
+    /// Its global id. A thread that execs takes its process's (`take_over`).
+    pub fn tid(&self) -> u32 {
+        self.number.load(Ordering::Relaxed)
+    }
+
     /// SCHED_FIFO, SCHED_RR or SCHED_DEADLINE: such threads have no timer
     /// slack (Linux's rt_or_dl_task_policy).
     pub fn rt_policy(&self) -> bool {
@@ -456,6 +474,13 @@ pub struct Process {
     pub oom_score_adj_min: core::sync::atomic::AtomicI32,
     /// Chosen by the OOM killer and not yet gone.
     pub oom_victim: core::sync::atomic::AtomicBool,
+    /// Its memory was taken from it as it ended (MMF_OOM_SKIP).
+    pub oom_reaped: AtomicBool,
+    /// A thread writes its core dump.
+    pub dumping: AtomicBool,
+    /// Its first thread, traced, that ended before the others: its end is told
+    /// with the process's.
+    pub first: SpinLock<Option<Arc<Task>>>,
     /// Process and session keyrings.
     pub keys: SpinLock<crate::keys::ProcKeys>,
     /// /proc/PID/coredump_filter bits (Linux keeps them in the mm flags;
@@ -552,6 +577,9 @@ impl Process {
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
+            oom_reaped: AtomicBool::new(false),
+            dumping: AtomicBool::new(false),
+            first: SpinLock::new(None),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
             coredump_filter: AtomicU32::new(0x33),
             subreaper: AtomicBool::new(false),
@@ -759,7 +787,7 @@ pub fn new_task(
     fpu: FpuState,
 ) -> Arc<Task> {
     let t = Arc::new(Task {
-        tid,
+        number: AtomicU32::new(tid),
         process,
         state: AtomicU8::new(State::Runnable as u8),
         on_cpu: AtomicBool::new(false),
@@ -770,6 +798,8 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        parked: AtomicBool::new(false),
+        pid_head: Arc::new(crate::epoll::PollHead::new()),
         nowait: AtomicBool::new(false),
         kept: Default::default(),
         direct: SpinLock::new(None),
@@ -816,14 +846,51 @@ pub fn new_task(
     t
 }
 
-/// Forget an exited thread; a non-leader's PID-namespace numbers go too (a
-/// leader's stay with its zombie until it is reaped).
-pub fn unregister_task(tid: u32) {
-    let t = TASKS.lock().remove(&tid).and_then(|w| w.upgrade());
-    if let Some(t) = t.filter(|t| t.tid != t.process.pid) {
+/// Forget an exited thread, releasing its PID-namespace numbers (its
+/// process's are kept until that is reaped).
+pub fn unregister_task(t: &Task) {
+    let tid = t.tid();
+    {
+        let mut tasks = TASKS.lock();
+        // The number may have a new holder (`take_over`).
+        if tasks
+            .get(&tid)
+            .is_some_and(|w| core::ptr::eq(w.as_ptr(), t))
+        {
+            tasks.remove(&tid);
+        }
+    }
+    if tid != t.process.pid {
         let ns = t.process.ns.lock().pid.clone();
         crate::pidns::detach(&ns, tid);
+        t.hang_up();
     }
+}
+
+/// `t`, the last thread of its process, execs: it is the first from here on
+/// and has the process's number (de_thread). Its own goes.
+pub fn take_over(t: &Arc<Task>) {
+    let p = &t.process;
+    let old = t.tid();
+    if old == p.pid {
+        return;
+    }
+    ptrace::take_over(t, old);
+    {
+        let mut tasks = TASKS.lock();
+        tasks.remove(&old);
+        t.number.store(p.pid, Ordering::Relaxed);
+        tasks.insert(p.pid, Arc::downgrade(t));
+    }
+    p.exec_task.store(p.pid, Ordering::Release);
+    for c in p.children.lock().iter() {
+        let _ = c
+            .parent_tid
+            .compare_exchange(old, p.pid, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let ns = p.ns.lock().pid.clone();
+    crate::pidns::detach(&ns, old);
+    t.hang_up();
 }
 
 /// An idle task for this CPU, made current.
@@ -938,7 +1005,7 @@ pub fn schedule() {
     let cpu = crate::smp::this_cpu();
     cpu.need_resched.store(false, Ordering::Relaxed);
     let prev = current_arc();
-    let is_idle = prev.tid == 0;
+    let is_idle = prev.tid() == 0;
     let (next, requeue, requeue_any) = {
         let mut s = SCHED.lock();
         // Running (preempted), or Runnable: woken on this CPU before it
@@ -975,11 +1042,11 @@ pub fn schedule() {
         n.set_state(State::Running);
         n.on_cpu.store(true, Ordering::Relaxed);
         let from = n.cpu.swap(cpu.id, Ordering::Relaxed);
-        if from != cpu.id && n.tid != 0 && n.sched_stat.pcount.load(Ordering::Relaxed) != 0 {
+        if from != cpu.id && n.tid() != 0 && n.sched_stat.pcount.load(Ordering::Relaxed) != 0 {
             n.sched_stat.migrations.fetch_add(1, Ordering::Relaxed);
             cpu.ev[crate::smp::EV_MIGRATIONS].fetch_add(1, Ordering::Relaxed);
         }
-        cpu.idle_now.store(n.tid == 0, Ordering::SeqCst);
+        cpu.idle_now.store(n.tid() == 0, Ordering::SeqCst);
         let requeue_any = requeue;
         let requeue = requeue && !Arc::ptr_eq(&n, &prev);
         (n, requeue, requeue_any)
@@ -1137,14 +1204,14 @@ pub fn dump_tasks() {
             .unwrap_or_default();
         crate::kprintln!(
             "task {} pid {} {:?} {} on_cpu={} cpu={} affinity={:#x} queued={} rip={:#x}",
-            t.tid,
+            t.tid(),
             t.process.pid,
             t.state(),
             comm,
             t.on_cpu.load(Ordering::Relaxed),
             t.cpu.load(Ordering::Relaxed),
             t.affinity.load(Ordering::Relaxed),
-            queued.iter().filter(|q| q.tid == t.tid).count(),
+            queued.iter().filter(|q| q.tid() == t.tid()).count(),
             t.trap_frame().rip
         );
         let mut sp = unsafe { *t.ctx_rsp.get() };

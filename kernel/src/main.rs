@@ -357,7 +357,7 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         if syscall_trace_faults() {
             kprintln!(
                 "[{}] SIGSEGV at {:#x} rip={:#x} err={:#x}",
-                t.tid,
+                t.tid(),
                 addr,
                 tf.rip,
                 tf.error

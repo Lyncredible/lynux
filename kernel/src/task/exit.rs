@@ -22,12 +22,16 @@ pub fn exit_group(status: i32) -> ! {
             by => by as i32,
         };
         p.exit_code.store(status, Ordering::Relaxed);
+        // Once: another SIGKILL would end their PTRACE_EVENT_EXIT stops.
+        if p.fatal.load(Ordering::SeqCst) == 0 {
+            kill_others();
+        }
     }
-    kill_others();
     do_exit_thread()
 }
 
-/// SIGKILL the process's other threads.
+/// SIGKILL the process's other threads, for a core dump but those that were
+/// ending already.
 pub fn kill_others() {
     let t = current();
     let p = t.process.clone();
@@ -35,7 +39,8 @@ pub fn kill_others() {
         .threads
         .lock()
         .iter()
-        .filter(|x| x.tid != t.tid)
+        .filter(|x| x.tid() != t.tid())
+        .filter(|x| !(p.dumping.load(Ordering::SeqCst) && x.parked.load(Ordering::SeqCst)))
         .cloned()
         .collect();
     for o in others {
@@ -68,14 +73,14 @@ pub fn do_exit_thread() -> ! {
     crate::io_uring::exit();
     t.exiting.store(true, Ordering::SeqCst);
     super::signal::join_stop(t);
-    crate::syscall::futex::exit_pi(t.tid);
+    crate::syscall::futex::exit_pi(t.tid());
     let ctid = t.inner.lock().clear_child_tid;
     if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
         let _ = crate::uaccess::write::<u32>(ctid, 0);
         crate::syscall::futex::wake(ctid, 1);
     }
     release_vfork(t);
-    super::ptrace::on_exit(t, code);
+    super::ptrace::on_exit(&me, code);
     release_mm(t);
     // Close files now so pipe readers see EOF.
     let files = core::mem::take(&mut t.inner.lock().files);
@@ -93,8 +98,8 @@ pub fn do_exit_thread() -> ! {
     drop(filter);
     let (last, heir) = {
         let mut th = p.threads.lock();
-        th.retain(|x| x.tid != t.tid);
-        (th.is_empty(), th.first().map(|x| x.tid))
+        th.retain(|x| x.tid() != t.tid());
+        (th.is_empty(), th.first().map(|x| x.tid()))
     };
     release_fs(t);
     // Children this thread created now belong to another thread of the
@@ -104,7 +109,7 @@ pub fn do_exit_thread() -> ! {
             .children
             .lock()
             .iter()
-            .filter(|c| c.parent_tid.load(Ordering::Relaxed) == t.tid)
+            .filter(|c| c.parent_tid.load(Ordering::Relaxed) == t.tid())
             .cloned()
             .collect();
         for c in mine {
@@ -112,9 +117,9 @@ pub fn do_exit_thread() -> ! {
             send_pdeathsig(&c);
         }
     }
+    unregister_task(t);
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
-    unregister_task(t.tid);
     crate::perf::exit(t);
     super::acct::thread_exited(t);
     if last {
@@ -216,6 +221,7 @@ fn process_exit(p: &Arc<Process>) {
             }
         }
     }
+    super::ptrace::process_ended(p, status);
     crate::ns::release(p);
     *p.zombie.lock() = Some(status);
     p.pid_head.wake(0);

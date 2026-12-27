@@ -467,7 +467,7 @@ fn read(cg: &Cgroup, name: &str) -> String {
                 if name == "cgroup.procs" {
                     ids.push(crate::pidns::vnr(p.pid));
                 } else {
-                    ids.extend(p.threads.lock().iter().map(|t| crate::pidns::vnr(t.tid)));
+                    ids.extend(p.threads.lock().iter().map(|t| crate::pidns::vnr(t.tid())));
                 }
             }
             ids.retain(|&i| i != 0); // not visible from here
