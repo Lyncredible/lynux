@@ -8427,6 +8427,39 @@ def register(test):
         '  cwd/tmp EACCES ok cwd EACCES ok exe EACCES ok fd/9 EACCES ok fdinfo/9 EACCES ok maps ok ok status ok ok ns/uts EACCES ok',
         'TEST PASS procheld',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Nobody gets at the memory or descriptors of a set-user-ID program during its exec. Output as Linux 7.0's.
+    test("execwin", "init=/tests/execwin", [
+        '  mem: reached the new program 0 times',
+        '  maps: reached the new program 0 times',
+        '  environ: reached the new program 0 times',
+        '  auxv: reached the new program 0 times',
+        '  pagemap: reached the new program 0 times',
+        '  process_vm_readv: reached the new program 0 times',
+        '  pidfd_getfd: reached the new program 0 times',
+        'TEST PASS execwin',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # What a process may learn of another: capabilities, stat's addresses, perf events. Output as Linux 7.0's.
+    test("looks", "init=/tests/looks", [
+        'case: looking',
+        '  no effective, at one with: mem EACCES maps EACCES exe EACCES fdinfo EACCES io EACCES syscall EPERM personality EPERM, readv ok, kcmp ok, robust ok',
+        '    stat: vsize 1 rss 1 code 1 1 stack 0 sp 0 pc 0 wchan 0 data 0 0 brk 0 args 0 0 env 0 0',
+        '  no effective, at one without: mem ok maps ok exe ok fdinfo ok io ok syscall ok personality ok, readv ok, kcmp ok, robust ok',
+        '    stat: vsize 1 rss 1 code set set stack set sp 0 pc 0 wchan 1 data set set brk set args set set env set set',
+        '  no permitted, at one with: mem EACCES maps EACCES exe EACCES fdinfo EACCES io EACCES syscall EPERM personality EPERM, readv EPERM, kcmp EPERM, robust EPERM',
+        '    stat: vsize 1 rss 1 code 1 1 stack 0 sp 0 pc 0 wchan 0 data 0 0 brk 0 args 0 0 env 0 0',
+        "  user at root's: mem EACCES maps EACCES exe EACCES fdinfo EACCES io EACCES syscall EACCES personality EACCES, readv EPERM, kcmp EPERM, robust EPERM",
+        '    stat: vsize 1 rss 1 code 1 1 stack 0 sp 0 pc 0 wchan 0 data 0 0 brk 0 args 0 0 env 0 0',
+        '  user at its own: mem ok maps ok exe ok fdinfo ok io ok syscall ok personality ok, readv ok, kcmp ok, robust ok',
+        '    stat: vsize 1 rss 1 code set set stack set sp 0 pc 0 wchan 1 data set set brk set args set set env set set',
+        '  user at its undumpable: mem EACCES maps EACCES exe EACCES fdinfo EACCES io EACCES syscall EACCES personality EACCES, readv EPERM, kcmp EPERM, robust EPERM',
+        '    stat: vsize 1 rss 1 code 1 1 stack 0 sp 0 pc 0 wchan 0 data 0 0 brk 0 args 0 0 env 0 0',
+        'case: perf events across an exec',
+        '  plain: open ok, read ok, counted the program, exit 232',
+        '  set-user-ID: open ok, read ok, counted not the program, exit 0',
+        '  plain, enabled by it: open ok, read ok, counted the program, exit 232',
+        '  set-user-ID by root: open ok, read ok, counted the program, exit 0',
+        'TEST PASS looks',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',
