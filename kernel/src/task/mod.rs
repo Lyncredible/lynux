@@ -413,7 +413,7 @@ impl Task {
     }
     pub fn signal_pending(&self) -> bool {
         let i = self.inner.lock();
-        let shared = self.process.sig.lock().shared_pending;
+        let shared = self.process.sig.lock().shared_for(self);
         ((i.pending | shared) & !i.sigmask) != 0
             || (i.pending | shared) & signal::UNBLOCKABLE != 0
             || ptrace::interrupted(self)
@@ -427,6 +427,24 @@ pub struct SigState {
     pub shared_pending: SigSet,
     pub shared_plain: SigSet,
     pub shared_notes: alloc::vec::Vec<signal::Note>,
+    /// The thread picked for each of the shared signals: 0 if none was,
+    /// `signal::UNPICKED` until that is known.
+    pub takers: [u32; 65],
+    /// The last one picked, asked first the next time (curr_target).
+    pub picked: u32,
+}
+
+impl SigState {
+    /// The shared signals `t` looks at: those it was picked for, or all when
+    /// it was told to look (TIF_SIGPENDING).
+    pub fn shared_for(&self, t: &Task) -> SigSet {
+        if self.shared_pending == 0 || t.told.load(Ordering::Relaxed) {
+            return self.shared_pending;
+        }
+        let mine = |&s: &usize| self.takers[s] == 0 || self.takers[s] == t.tid();
+        let set = (1..65).filter(mine).fold(0, |m, s| m | 1 << (s - 1));
+        self.shared_pending & (set | signal::UNBLOCKABLE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,6 +605,8 @@ impl Process {
                 shared_pending: 0,
                 shared_plain: 0,
                 shared_notes: alloc::vec::Vec::new(),
+                takers: [0; 65],
+                picked: 0,
             }),
             zombie: SpinLock::new(None),
             ended: SpinLock::new(None),
@@ -948,6 +968,7 @@ pub fn take_over(t: &Arc<Task>) {
     }
     // The first thread is this one now.
     *p.ended.lock() = None;
+    p.sig.lock().takers = [0; 65];
     p.exec_task.store(p.pid, Ordering::Release);
     for c in p.children.lock().iter() {
         let _ = c

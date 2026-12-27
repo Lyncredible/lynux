@@ -318,6 +318,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                     return false;
                 }
                 s.shared_notes.push(note);
+                s.takers[sig as usize] = UNPICKED;
                 set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
             }
             p.sig_head.wake(0);
@@ -335,18 +336,91 @@ fn blocked_anywhere(p: &Process, sig: u32) -> bool {
         .any(|t| t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed))
 }
 
-/// Wake a thread that can take process-directed `sig`.
-/// `first`: the one it was sent through is asked first (complete_signal).
-fn wake_taker(p: &Process, first: Option<&Arc<Task>>, sig: u32) {
-    let threads = p.threads.lock().clone();
-    match first
-        .into_iter()
-        .chain(threads.iter())
-        .find(|t| !t.exiting.load(Ordering::Relaxed) && t.inner.lock().sigmask & bit(sig) == 0)
-    {
-        Some(t) => kick(t, sig),
-        // Blocked everywhere: any thread may be waiting for it (signalfd, sigwait).
-        None => threads.iter().for_each(|t| kick(t, sig)),
+/// No thread's number: which takes the signal is about to be known.
+pub const UNPICKED: u32 = u32::MAX;
+
+/// Whether `t` is one to take `sig` (wants_signal): not one that has another
+/// to look at first.
+fn wants(t: &Task, sig: u32) -> bool {
+    if t.exiting.load(Ordering::SeqCst) {
+        return false;
+    }
+    let i = t.inner.lock();
+    let others = (i.pending | t.process.sig.lock().shared_pending) & !i.sigmask & !bit(sig);
+    sig == SIGKILL
+        || i.sigmask & bit(sig) == 0
+            && t.state() != State::Stopped
+            && (t.on_cpu.load(Ordering::Relaxed) || others == 0 || !t.told.load(Ordering::Relaxed))
+}
+
+/// Pick and wake the thread to take process-directed `sig` (complete_signal):
+/// `via`, the one it was sent through (else the first), then from the last
+/// one picked on.
+fn wake_taker(p: &Process, via: Option<&Arc<Task>>, sig: u32) {
+    let open =
+        |t: &Arc<Task>| !t.exiting.load(Ordering::SeqCst) && t.inner.lock().sigmask & bit(sig) == 0;
+    for _ in 0..8 {
+        let threads = p.threads.lock().clone();
+        let first = via.or_else(|| threads.iter().find(|t| t.tid() == p.pid));
+        let t = match first.filter(|t| wants(t, sig)) {
+            Some(t) => Some(t.clone()),
+            None => {
+                let last = p.sig.lock().picked;
+                let at = threads.iter().position(|t| t.tid() == last).unwrap_or(0);
+                let mut ring = threads.iter().cycle().skip(at).take(threads.len());
+                let t = ring.find(|t| wants(t, sig)).cloned();
+                if let Some(t) = &t {
+                    p.sig.lock().picked = t.tid();
+                }
+                t
+            }
+        };
+        p.sig.lock().takers[sig as usize] = t.as_ref().map_or(0, |t| t.tid());
+        let Some(t) = t else {
+            // All have others to look at, or it is blocked everywhere: any
+            // thread may be waiting for it (signalfd, sigwait).
+            match threads.iter().find(|t| open(t)) {
+                Some(t) => kick(t, sig),
+                None => threads.iter().for_each(|t| kick(t, sig)),
+            }
+            return;
+        };
+        kick(&t, sig);
+        // It may have blocked it before it was the one to pass it on; not if
+        // it took it already, and has it blocked for the handler.
+        let left = {
+            let s = p.sig.lock();
+            s.shared_pending & bit(sig) != 0 && s.takers[sig as usize] == t.tid()
+        };
+        if !left || open(&t) {
+            return;
+        }
+    }
+    p.sig.lock().takers[sig as usize] = 0;
+    p.threads.lock().iter().for_each(|t| kick(t, sig));
+}
+
+/// The caller blocked signals, or is `ending`: those of its process it was
+/// picked for go to other threads (retarget_shared_pending). Those it
+/// unblocked it looks at (recalc_sigpending).
+pub fn mask_changed(ending: bool) {
+    let t = current();
+    let (lost, all) = {
+        let i = t.inner.lock();
+        let s = t.process.sig.lock();
+        if s.shared_pending == 0 {
+            return;
+        }
+        if !ending && s.shared_pending & !i.sigmask != 0 {
+            t.told.store(true, Ordering::Relaxed);
+        }
+        let gone = if ending { !0 } else { i.sigmask };
+        (s.shared_pending & gone, s.takers)
+    };
+    for sig in 1..65u32 {
+        if lost & bit(sig) != 0 && all[sig as usize] == t.tid() {
+            wake_taker(&t.process, None, sig);
+        }
     }
 }
 
@@ -461,6 +535,7 @@ pub fn send_process_via(
         )? {
             return Ok(());
         }
+        s.takers[sig as usize] = UNPICKED;
     }
     // signalfd readiness.
     p.sig_head.wake(0);
@@ -494,23 +569,9 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
     }
-    // wants_signal: not one that has another to look at first.
-    let wants = |t: &Arc<Task>| {
-        if t.exiting.load(Ordering::Relaxed) {
-            return false;
-        }
-        let i = t.inner.lock();
-        let others = (i.pending | p.sig.lock().shared_pending) & !i.sigmask & !bit(sig);
-        sig == SIGKILL
-            || i.sigmask & bit(sig) == 0
-                && t.state() != State::Stopped
-                && (t.on_cpu.load(Ordering::Relaxed)
-                    || others == 0
-                    || !t.told.load(Ordering::Relaxed))
-    };
     let taken = match to {
-        Some(t) => wants(t),
-        None => threads.iter().any(wants),
+        Some(t) => wants(t, sig),
+        None => threads.iter().any(|t| wants(t, sig)),
     };
     if taken
         && (p.fatal)
@@ -870,7 +931,7 @@ fn dequeue(t: &Task) -> Option<Dequeued> {
     let kill = (i.pending | s.shared_pending) & bit(SIGKILL) != 0;
     let sig = match kill {
         true => Some(SIGKILL),
-        false => next(i.pending, s.shared_pending, !i.sigmask | UNBLOCKABLE),
+        false => next(i.pending, s.shared_for(t), !i.sigmask | UNBLOCKABLE),
     };
     let Some(sig) = sig else {
         t.told.store(false, Ordering::Relaxed);
@@ -1010,9 +1071,14 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     }
     // If no handler is to run: transparently restart interrupted syscalls.
     restart_syscall(tf, None);
-    let mut i = t.inner.lock();
-    if let Some(m) = i.saved_mask.take() {
-        i.sigmask = m;
+    let saved = {
+        let mut i = t.inner.lock();
+        let saved = i.saved_mask.take();
+        i.sigmask = saved.unwrap_or(i.sigmask);
+        saved
+    };
+    if saved.is_some() {
+        mask_changed(false);
     }
 }
 
@@ -1325,6 +1391,7 @@ fn setup_frame(
         }
         i.sigmask = m & !UNBLOCKABLE;
     }
+    mask_changed(false);
     tf.rsp = frame;
     tf.rip = act.handler;
     tf.rdi = sig as u64;
@@ -1400,5 +1467,6 @@ pub fn sigreturn(tf: &mut TrapFrame) -> KResult<()> {
         fpu.restore();
     }
     current().inner.lock().sigmask = get(MASK_OFF) & !UNBLOCKABLE;
+    mask_changed(false);
     Ok(())
 }
