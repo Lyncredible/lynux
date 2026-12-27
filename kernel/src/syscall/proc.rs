@@ -80,11 +80,22 @@ fn do_clone(
     if flags & CLONE_THREAD != 0 && flags & crate::ns::ALL != 0 {
         return Err(EINVAL);
     }
+    // The new task has none of the caller's signals: they come first.
+    if crate::task::current().signal_pending() {
+        return Err(ERESTARTNOINTR);
+    }
     // kernel.threads-max: for everyone, root included (copy_process).
     if crate::task::nr_threads() >= crate::task::threads_max() as usize {
         return Err(EAGAIN);
     }
-    let kstack = crate::mm::kstack::Stack::new_or_kill().ok_or(ENOMEM)?;
+    // Not waited for with one pending.
+    let kstack =
+        crate::mm::kstack::Stack::new_or_kill().ok_or_else(|| {
+            match crate::task::current().signal_pending() {
+                true => ERESTARTNOINTR,
+                false => ENOMEM,
+            }
+        })?;
     let cgroup = me.process.cgroup.lock().clone();
     crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;

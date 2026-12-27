@@ -57,10 +57,13 @@ impl Stack {
     pub fn new_or_kill() -> Option<Stack> {
         for _ in 0..4 {
             let s = Stack::new();
-            if s.is_some() || frame::spare(NEEDS, 1) {
+            if s.is_some() {
                 return s;
             }
-            crate::oom::global();
+            // Else some was given back meanwhile.
+            if !frame::spare(NEEDS, 1) {
+                crate::oom::global();
+            }
         }
         Stack::new()
     }
