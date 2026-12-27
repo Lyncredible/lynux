@@ -750,7 +750,7 @@ fn exec_commit(
             numbers
                 .iter()
                 .chain([&p.pid])
-                .all(|&n| n == tid || find_task(n).is_none())
+                .all(|&n| n == tid || find_task(n).is_none_or(|t| !Arc::ptr_eq(&t.process, &p)))
                 .then_some(())
         });
     }

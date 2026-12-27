@@ -572,9 +572,12 @@ pub fn take_over(t: &Arc<Task>, old: u32) {
         s.old_nr = tracer.map(|tr| tr.ns.lock().pid.nr(old));
     }
     let first = t.process.first.lock().take();
-    if let Some(first) = first
-        && let Some(tracer) = first.ptrace.st.lock().tracer.upgrade()
-    {
+    let Some(first) = first else {
+        return;
+    };
+    // Not held along with `tracees`: wait_tracees takes them the other way.
+    let tracer = first.ptrace.st.lock().tracer.upgrade();
+    if let Some(tracer) = tracer {
         tracer.tracees.lock().retain(|x| !Arc::ptr_eq(x, &first));
         tracer.child_changed();
     }

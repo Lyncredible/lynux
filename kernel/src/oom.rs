@@ -101,12 +101,18 @@ fn reap(p: &Arc<Process>) -> bool {
     if !p.ending() || threads.iter().any(|t| !t.parked.load(SeqCst)) || p.dumping.load(SeqCst) {
         return false;
     }
-    let Some(mm) = threads.first().map(|t| t.mm()) else {
+    // One that still has it: `exiting` is set before it is let go.
+    let Some(mm) = threads
+        .iter()
+        .map(|t| (t.mm(), t.exiting.load(SeqCst)))
+        .find_map(|(mm, exiting)| (!exiting).then_some(mm))
+    else {
         return false;
     };
-    // Another process may use it too (CLONE_VM).
+    // Another process may use it too (CLONE_VM), by any of its threads.
     let shared = |q: &Arc<Process>| {
-        !Arc::ptr_eq(p, q) && q.main_thread().is_some_and(|t| Arc::ptr_eq(&t.mm(), &mm))
+        let threads = q.threads.lock().clone();
+        !Arc::ptr_eq(p, q) && threads.iter().any(|t| Arc::ptr_eq(&t.mm(), &mm))
     };
     if !task::all_processes().iter().any(shared) {
         let mut m = mm.inner.lock();

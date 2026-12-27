@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,14 @@ int main(int c, char **v) {
         printf("  threads %d: %s %x", 1 + (i & 1), who(r, k, 0), st);
         if (i & 2) kill(k, SIGKILL), usleep(20000), printf(", killed again %d", waitpid(k, &st, __WALL | WNOHANG));
         ptrace(PTRACE_CONT, k, 0, 0), r = waitpid(k, &st, __WALL), printf(", then %s %x\n", who(r, k, 0), st);
+    }
+    // Both on one CPU: the other thread's end doesn't end the stop.
+    for (int i = 0; i < 5; i++) {
+        k = fork();
+        if (!k) { cpu_set_t c; CPU_ZERO(&c); CPU_SET(0, &c); sched_setaffinity(0, sizeof c, &c); pthread_t x; pthread_create(&x, 0, holds, 0), pause(); }
+        usleep(20000), ptrace(PTRACE_SEIZE, k, 0, PTRACE_O_TRACEEXIT), kill(k, SIGKILL), usleep(100000);
+        int r = waitpid(k, &st, __WALL | WNOHANG);
+        printf("  one CPU: %s %x", who(r, k, 0), st), printf(", still %d", waitpid(k, &st, __WALL | WNOHANG)), printf(", goes on %d", E(ptrace(PTRACE_CONT, k, 0, 0))), r = waitpid(k, &st, __WALL), printf(", then %s %x\n", who(r, k, 0), st);
     }
     // It ends by itself, and is killed in the stop.
     k = fork();

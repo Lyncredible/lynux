@@ -8146,6 +8146,11 @@ def register(test):
         '  threads 2: pid 6057f, then pid 9',
         '  threads 1: pid 6057f, killed again 0, then pid 9',
         '  threads 2: pid 6057f, killed again 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
+        '  one CPU: pid 6057f, still 0, goes on 0, then pid 9',
         '  by itself: 6057f, killed tid 6057f',
         'TEST PASS execthr',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)

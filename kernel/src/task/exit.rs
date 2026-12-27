@@ -22,12 +22,16 @@ pub fn exit_group(status: i32) -> ! {
             by => by as i32,
         };
         p.exit_code.store(status, Ordering::Relaxed);
+        // Once: another SIGKILL would end their PTRACE_EVENT_EXIT stops.
+        if p.fatal.load(Ordering::SeqCst) == 0 {
+            kill_others();
+        }
     }
-    kill_others();
     do_exit_thread()
 }
 
-/// SIGKILL the process's other threads.
+/// SIGKILL the process's other threads, for a core dump but those that were
+/// ending already.
 pub fn kill_others() {
     let t = current();
     let p = t.process.clone();
@@ -36,6 +40,7 @@ pub fn kill_others() {
         .lock()
         .iter()
         .filter(|x| x.tid() != t.tid())
+        .filter(|x| !(p.dumping.load(Ordering::SeqCst) && x.parked.load(Ordering::SeqCst)))
         .cloned()
         .collect();
     for o in others {
