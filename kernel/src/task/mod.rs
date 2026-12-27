@@ -588,6 +588,41 @@ static TASKS: SpinLock<BTreeMap<u32, Weak<Task>>> = SpinLock::new(BTreeMap::new(
 static PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
 /// The next id to try, and whether ids have wrapped past pid_max (after
 /// which a candidate may still be in use).
+/// Ids given to new tasks that aren't registered yet.
+static CHOSEN: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
+
+/// A new task's id, nobody else's until its task is registered.
+pub struct NewTid {
+    pub id: u32,
+}
+
+impl NewTid {
+    pub fn any() -> NewTid {
+        let mut next = NEXT_TID.lock();
+        let id = next_free(&mut next);
+        CHOSEN.lock().push(id);
+        NewTid { id }
+    }
+
+    /// Id `id` itself; EEXIST if it is in use.
+    pub fn exactly(id: u32) -> crate::errno::KResult<NewTid> {
+        let mut next = NEXT_TID.lock();
+        if id_in_use(id) {
+            return Err(crate::errno::EEXIST);
+        }
+        // Ids past the cursor may be live from now on.
+        next.1 = true;
+        CHOSEN.lock().push(id);
+        Ok(NewTid { id })
+    }
+}
+
+impl Drop for NewTid {
+    fn drop(&mut self) {
+        CHOSEN.lock().retain(|&i| i != self.id);
+    }
+}
+
 static NEXT_TID: SpinLock<(u32, bool)> = SpinLock::new((1, false));
 
 /// kernel.pid_max: ids are handed out up to it, then again from 300
@@ -615,6 +650,9 @@ pub fn nr_threads() -> usize {
 
 /// An id still names a task, a zombie, a process group or a session.
 fn id_in_use(n: u32) -> bool {
+    if CHOSEN.lock().contains(&n) {
+        return true;
+    }
     if TASKS.lock().contains_key(&n) || PROCS.lock().contains_key(&n) {
         return true;
     }
@@ -663,7 +701,10 @@ pub fn set_last_tid(last: u32) {
 }
 
 pub fn alloc_tid() -> u32 {
-    let mut next = NEXT_TID.lock();
+    next_free(&mut NEXT_TID.lock())
+}
+
+fn next_free(next: &mut (u32, bool)) -> u32 {
     let max = PID_MAX.load(Ordering::Relaxed).max(301);
     for _ in 0..max {
         if next.0 >= max {
