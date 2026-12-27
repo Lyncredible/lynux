@@ -414,32 +414,62 @@ fn map_kind(name: &str) -> usize {
 
 /// /proc/<pid>/{uid,gid,projid}_map and setgroups for `pid`'s user namespace.
 fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
-    let ns_of = move || {
-        task::find_process(pid)
+    Arc::new(UserNsFile { pid, ino, name })
+}
+
+/// Opened, it stays with the user namespace the process had then.
+struct UserNsFile {
+    pid: u32,
+    ino: u64,
+    name: &'static str,
+}
+
+impl UserNsFile {
+    fn pinned(&self) -> KResult<Arc<CtlFile>> {
+        let (pid, name) = (self.pid, self.name);
+        let ns = task::find_process(pid)
             .map(|p| p.ns.lock().user.clone())
-            .ok_or(ESRCH)
-    };
-    Arc::new(CtlFile {
-        ino,
-        pos: CtlPos::Stream,
-        mode: 0o644,
-        owner: Box::new(move || dump_owner(pid)),
-        get: Arc::new(ok(move || {
-            let Ok(ns) = ns_of() else {
-                return Vec::new();
-            };
-            match name {
-                "setgroups" => ns.show_setgroups().as_bytes().to_vec(),
-                _ => ns
+            .ok_or(EINVAL)?;
+        let shown = ns.clone();
+        Ok(Arc::new(CtlFile {
+            ino: self.ino,
+            pos: CtlPos::Stream,
+            mode: 0o644,
+            owner: Box::new(move || dump_owner(pid)),
+            get: Arc::new(ok(move || match name {
+                "setgroups" => shown.show_setgroups().as_bytes().to_vec(),
+                _ => shown
                     .show_map(map_kind(name), &crate::userns::current())
                     .into_bytes(),
-            }
-        })),
-        put: Box::new(move |off, buf| match name {
-            "setgroups" => ns_of()?.write_setgroups(off, buf),
-            _ => ns_of()?.write_map(map_kind(name), off, buf),
-        }),
-    })
+            })),
+            put: Box::new(move |off, buf| match name {
+                "setgroups" => ns.write_setgroups(off, buf),
+                _ => ns.write_map(map_kind(name), off, buf),
+            }),
+        }))
+    }
+}
+
+impl Node for UserNsFile {
+    fn stat(&self) -> Stat {
+        owned(stat_of(self.ino, S_IFREG | 0o644, 0), Some(self.pid))
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(self.pinned()?)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
+        self.pinned()?.read_at(off, buf, nb)
+    }
+    /// O_TRUNC is ignored, as on Linux.
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn no_pwrite(&self) -> bool {
+        true
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }
 
 /// Owner of a process's sensitive files: its effective ids, or root while it
@@ -455,13 +485,22 @@ fn dump_owner(pid: u32) -> (u32, u32) {
 }
 
 /// /proc/<pid>/mem: the address space as a file; /proc/<pid>/auxv: its
-/// auxiliary vector. Both need ptrace read access, checked at open; the
-/// address space is the one at open time.
+/// auxiliary vector; /proc/<pid>/environ. They need ptrace read access,
+/// checked at open; the address space is the one at open time, empty once
+/// nobody runs in it (the auxiliary vector stays).
 struct MemFile {
     ino: u64,
     pid: u32,
-    auxv: bool,
-    mm: Option<Arc<crate::mm::vm::Mm>>,
+    what: MemPart,
+    mm: Option<alloc::sync::Weak<crate::mm::vm::Mm>>,
+    kept_auxv: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemPart {
+    All,
+    Auxv,
+    Environ,
 }
 
 impl Node for MemFile {
@@ -470,7 +509,16 @@ impl Node for MemFile {
         Stat {
             uid,
             gid,
-            ..stat_of(self.ino, S_IFREG | if self.auxv { 0o400 } else { 0o600 }, 0)
+            ..stat_of(
+                self.ino,
+                S_IFREG
+                    | if self.what == MemPart::All {
+                        0o600
+                    } else {
+                        0o400
+                    },
+                0,
+            )
         }
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
@@ -478,17 +526,30 @@ impl Node for MemFile {
         if !task::cred::may_access(&task::current().process, &p) {
             return Err(EACCES);
         }
+        let mm = thread_of(self.pid)?.mm();
+        let kept_auxv = match self.what {
+            MemPart::Auxv => mm.inner.lock().auxv.clone(),
+            _ => Vec::new(),
+        };
         Ok(Arc::new(MemFile {
             ino: self.ino,
             pid: self.pid,
-            auxv: self.auxv,
-            mm: Some(thread_of(self.pid)?.mm()),
+            what: self.what,
+            mm: Some(Arc::downgrade(&mm)),
+            kept_auxv,
         }))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
-        if self.auxv {
-            let mm = self.mm.as_ref().ok_or(EIO)?;
-            let mut v = mm.inner.lock().auxv.clone();
+        let mm = self.mm.as_ref().ok_or(EIO)?.upgrade();
+        if self.what == MemPart::Environ {
+            let v = mm.map(|m| cmdline_of(&m, true)).unwrap_or_default();
+            return Ok(copy_out(&v, off, buf));
+        }
+        if self.what == MemPart::Auxv {
+            let mut v = match mm {
+                Some(m) => m.inner.lock().auxv.clone(),
+                None => self.kept_auxv.clone(),
+            };
             // Up to and including AT_NULL.
             if let Some(i) = v.chunks(16).position(|e| e[..8] == [0; 8]) {
                 v.truncate((i + 1) * 16);
@@ -501,7 +562,7 @@ impl Node for MemFile {
         self.access(off, buf, task::ptrace::Access::ForceRead)
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        if self.auxv {
+        if self.what != MemPart::All {
             return Err(EINVAL);
         }
         let mut b = buf.to_vec();
@@ -514,11 +575,11 @@ impl Node for MemFile {
 
 impl MemFile {
     fn access(&self, off: u64, buf: &mut [u8], how: task::ptrace::Access) -> KResult<usize> {
-        let mm = self.mm.as_ref().ok_or(EIO)?;
-        if buf.is_empty() {
+        let mm = self.mm.as_ref().ok_or(EIO)?.upgrade();
+        let Some(mm) = mm.filter(|_| !buf.is_empty()) else {
             return Ok(0);
-        }
-        task::ptrace::access_mm(mm, off, buf, how).map_err(|_| EIO)
+        };
+        task::ptrace::access_mm(&mm, off, buf, how).map_err(|_| EIO)
     }
 }
 
@@ -528,7 +589,7 @@ impl MemFile {
 struct Pagemap {
     ino: u64,
     pid: u32,
-    mm: Option<Arc<crate::mm::vm::Mm>>,
+    mm: Option<alloc::sync::Weak<crate::mm::vm::Mm>>,
     show_pfn: bool,
 }
 
@@ -552,7 +613,7 @@ impl Node for Pagemap {
         Ok(Arc::new(Pagemap {
             ino: self.ino,
             pid: self.pid,
-            mm: Some(thread_of(self.pid)?.mm()),
+            mm: Some(Arc::downgrade(&thread_of(self.pid)?.mm())),
             show_pfn: task::cred::capable(task::cred::CAP_SYS_ADMIN),
         }))
     }
@@ -560,7 +621,9 @@ impl Node for Pagemap {
         if !off.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
             return Err(EINVAL);
         }
-        let mm = self.mm.as_ref().ok_or(EIO)?;
+        let Some(mm) = self.mm.as_ref().ok_or(EIO)?.upgrade() else {
+            return Ok(0);
+        };
         let start = (off / 8).saturating_mul(4096).min(TASK_SIZE);
         let n = (buf.len() / 8).min(((TASK_SIZE - start) / 4096) as usize);
         let m = mm.inner.lock();
@@ -633,7 +696,7 @@ fn clear_refs_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
             if !(1..=5).contains(&what) {
                 return Err(EINVAL);
             }
-            let t = thread_of(pid)?;
+            let t = thread_of(pid).map_err(|_| ESRCH)?;
             let mm = t.mm();
             if what == 5 {
                 let kb = task::acct::rss_pages(&mm) * 4;
@@ -680,6 +743,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         self_access: true,
         sized: false,
         parent: None,
+        of: Some((sel, Held::Empty)),
         root: None,
         list: Arc::new(move || {
             if access().is_err() {
@@ -885,11 +949,43 @@ struct Dir {
     /// The directory it was looked up in (`lookup` fills it in), so that ".."
     /// stays in the same mount, with its options.
     parent: Option<Arc<dyn Node>>,
+    /// What it shows, if that can end while the directory is open.
+    of: Option<(Sel, Held)>,
     /// The root of a mount: itself, as INSTANCES knows it by its address.
     root: Option<alloc::sync::Weak<Dir>>,
     list: Arc<dyn Fn() -> Vec<(String, Kind)> + Send + Sync>,
     get: Arc<dyn Fn(&str) -> KResult<Arc<dyn Node>> + Send + Sync>,
     order: DirOrder,
+}
+
+/// The process an open /proc/PID (or /proc/TID, with that thread's number)
+/// stands for in pidfd_send_signal: None if it isn't one, Some(None) once it
+/// was waited for.
+pub fn signalled(n: &dyn Node) -> Option<Option<(Arc<Process>, u32)>> {
+    match n.as_any().downcast_ref::<Dir>()?.of {
+        Some((sel, Held::Process)) => Some(
+            sel.process()
+                .filter(|_| sel.there())
+                .map(|p| (p, sel.tid.unwrap_or(sel.pid))),
+        ),
+        _ => None,
+    }
+}
+
+/// How an open directory is once the process or thread it shows has ended: it
+/// lists nothing and has no entries (ENOENT).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// No more than that (attr, ns, map_files, /proc/PID/task/TID).
+    Empty,
+    /// Nor can it be entered (task, fdinfo).
+    Closed,
+    /// So too /proc/PID, which can be signalled through (pidfd_send_signal).
+    Process,
+    /// It has no stat (fd).
+    Fds,
+    /// Listing it is EINVAL, a zombie's too (net).
+    Net,
 }
 
 /// How a procfs directory lists (getdents order).
@@ -913,6 +1009,15 @@ impl Dir {
 }
 
 impl Node for Dir {
+    fn held(&self, enter: bool) -> KResult<()> {
+        match self.of {
+            Some((_, Held::Empty | Held::Net)) | None => Ok(()),
+            Some((sel, _)) if sel.there() => Ok(()),
+            Some((_, Held::Closed | Held::Process)) if enter => Err(ESRCH),
+            Some((_, Held::Fds)) if !enter => Err(ENOENT),
+            _ => Ok(()),
+        }
+    }
     fn own_access(&self) -> bool {
         self.self_access && self.owner == Some(task::current().process.pid)
     }
@@ -947,6 +1052,9 @@ impl Node for Dir {
                 None => self.itself(),
             }),
             _ => {
+                if self.of.as_ref().is_some_and(|(sel, _)| !sel.there()) {
+                    return Err(ENOENT);
+                }
                 let n = (self.get)(name)?;
                 match n.as_any().downcast_ref::<Dir>() {
                     Some(d) => Ok(Arc::new(Dir {
@@ -959,6 +1067,13 @@ impl Node for Dir {
         }
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
+        match self.of {
+            Some((sel, Held::Net)) if !sel.there() || live_ns(sel.pid).is_none() => {
+                return Err(EINVAL);
+            }
+            Some((sel, _)) if !sel.there() => return Err(ENOENT),
+            _ => {}
+        }
         let mut l = (self.list)();
         match self.order {
             DirOrder::Name => l.sort_by(|a, b| a.0.cmp(&b.0)),
@@ -1018,6 +1133,8 @@ struct Sel {
     pid: u32,
     tid: Option<u32>,
     whole: bool,
+    /// The start of the process, as its number may be another's later.
+    start: u64,
 }
 
 impl Sel {
@@ -1025,10 +1142,21 @@ impl Sel {
     fn in_task(&self) -> bool {
         self.tid.is_some() && !self.whole
     }
+    fn process(&self) -> Option<Arc<Process>> {
+        task::find_process(self.pid).filter(|p| p.start_ns == self.start)
+    }
+    /// It has not ended: for a process, not been waited for.
+    fn there(&self) -> bool {
+        match self.tid {
+            None => self.process().is_some(),
+            Some(_) => self.thread().is_ok(),
+        }
+    }
     fn thread(&self) -> KResult<Arc<task::Task>> {
         match self.tid {
-            None => thread_of(self.pid),
-            Some(tid) => task::find_process(self.pid)
+            None => self.process().and_then(|p| p.main_thread()).ok_or(ENOENT),
+            Some(tid) => self
+                .process()
                 .and_then(|p| p.threads.lock().iter().find(|t| t.tid() == tid).cloned())
                 .ok_or(ENOENT),
         }
@@ -1054,6 +1182,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
         self_access: true,
         sized: true,
         parent: None,
+        of: Some((sel, Held::Fds)),
         root: None,
         list: Arc::new(move || {
             let Ok(t) = sel.thread() else {
@@ -1097,6 +1226,7 @@ fn fdinfo_dir(sel: Sel) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: Some((sel, Held::Closed)),
         root: None,
         list: Arc::new(move || {
             let Ok(t) = sel.thread() else {
@@ -1152,8 +1282,7 @@ fn fdinfo_text(f: &crate::fd::File, cloexec: bool, table: usize) -> String {
     )
 }
 
-fn cmdline_of(t: &task::Task, env: bool) -> Vec<u8> {
-    let mm = t.mm();
+fn cmdline_of(mm: &crate::mm::vm::Mm, env: bool) -> Vec<u8> {
     let (s, e, root) = {
         let m = mm.inner.lock();
         if env {
@@ -2025,35 +2154,120 @@ fn pid_numa_maps(t: &task::Task) -> String {
     s
 }
 
-/// A /proc/PID file read only by who may inspect the process (Linux
-/// ptrace_may_access, checked at read time); `admin`: also needs
-/// CAP_SYS_ADMIN (stack).
-struct Guarded {
-    pid: u32,
-    admin: bool,
-    inner: Arc<dyn Node>,
+/// A generated file of /proc/PID or a thread's. What it shows may end while
+/// it is open: reading it is ESRCH from then on.
+struct PidFile {
+    sel: Sel,
+    /// A GenFile or CtlFile.
+    file: Arc<dyn Node>,
+    /// Text made by a read from the start is there for the next ones
+    /// (seq_file); else each read makes its own.
+    seq: bool,
+    /// Reading needs access to the process (PTRACE_MODE_READ), and with
+    /// `Some(true)` CAP_SYS_ADMIN (io, syscall; stack).
+    guard: Option<bool>,
+    text: crate::sync::SpinLock<Option<Vec<u8>>>,
 }
 
-fn guarded(pid: u32, admin: bool, inner: Arc<dyn Node>) -> Arc<dyn Node> {
-    Arc::new(Guarded { pid, admin, inner })
-}
-
-impl Node for Guarded {
-    fn stat(&self) -> Stat {
-        self.inner.stat()
-    }
-    fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
-        let inner = self.inner.clone().open(f)?;
-        Ok(guarded(self.pid, self.admin, inner))
-    }
-    fn read_at(&self, off: u64, buf: &mut [u8], nb: bool) -> KResult<usize> {
-        let p = task::find_process(self.pid).ok_or(ESRCH)?;
-        if !task::cred::may_access(&task::current().process, &p)
-            || (self.admin && !task::cred::capable(21))
+impl PidFile {
+    /// `n`, the entry `name`, as one of these if it is a generated file.
+    fn of(sel: Sel, name: &str, n: Arc<dyn Node>) -> Arc<dyn Node> {
+        let any = n.as_any();
+        // Reading clear_refs is EINVAL and children empty whatever has ended.
+        if !(any.is::<GenFile>() || any.is::<CtlFile>())
+            || matches!(name, "clear_refs" | "children")
         {
-            return Err(EACCES);
+            return n;
         }
-        self.inner.read_at(off, buf, nb)
+        PidFile::with(
+            sel,
+            n,
+            !matches!(
+                name,
+                "cmdline"
+                    | "sessionid"
+                    | "loginuid"
+                    | "oom_adj"
+                    | "oom_score_adj"
+                    | "coredump_filter"
+            ),
+            match name {
+                "io" | "syscall" => Some(false),
+                "stack" => Some(true),
+                _ => None,
+            },
+        )
+    }
+    fn with(sel: Sel, file: Arc<dyn Node>, seq: bool, guard: Option<bool>) -> Arc<dyn Node> {
+        Arc::new(PidFile {
+            sel,
+            file,
+            seq,
+            guard,
+            text: crate::sync::SpinLock::new(None),
+        })
+    }
+    fn text(&self) -> KResult<Vec<u8>> {
+        if !self.sel.there() {
+            return Err(ESRCH);
+        }
+        if let Some(admin) = self.guard {
+            let p = self.sel.process().ok_or(ESRCH)?;
+            if !task::cred::may_access(&task::current().process, &p)
+                || (admin && !task::cred::capable(21))
+            {
+                return Err(EACCES);
+            }
+        }
+        let any = self.file.as_any();
+        if let Some(f) = any.downcast_ref::<GenFile>() {
+            return Ok((f.genf)());
+        }
+        (any.downcast_ref::<CtlFile>().ok_or(EINVAL)?.get)()
+    }
+}
+
+impl Node for PidFile {
+    fn stat(&self) -> Stat {
+        self.file.stat()
+    }
+    fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        Ok(PidFile::with(
+            self.sel,
+            self.file.clone(),
+            self.seq,
+            self.guard,
+        ))
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
+        if !self.seq {
+            return Ok(copy_out(&self.text()?, off, buf));
+        }
+        if off == 0 || self.text.lock().is_none() {
+            let v = self.text()?;
+            let n = copy_out(&v, off, buf);
+            let old = self.text.lock().replace(v);
+            drop(old);
+            return Ok(n);
+        }
+        let t = self.text.lock();
+        Ok(copy_out(t.as_deref().unwrap_or_default(), off, buf))
+    }
+    fn write_at(&self, off: u64, buf: &[u8], nb: bool) -> KResult<usize> {
+        if !self.sel.there() {
+            return Err(ESRCH);
+        }
+        match self.file.as_any().is::<CtlFile>() {
+            true => self.file.write_at(off, buf, nb),
+            false => Ok(buf.len()),
+        }
+    }
+    /// O_TRUNC is ignored, as on Linux.
+    fn truncate(&self, _len: u64) -> KResult<()> {
+        Ok(())
+    }
+    fn no_pwrite(&self) -> bool {
+        self.file.no_pwrite()
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -2182,6 +2396,7 @@ fn pid_dir(pid: u32) -> Arc<dyn Node> {
         pid,
         tid: None,
         whole: false,
+        start: task::find_process(pid).map_or(0, |p| p.start_ns),
     })
 }
 
@@ -2194,6 +2409,7 @@ fn tid_dir(t: &task::Task) -> Arc<dyn Node> {
         pid: t.process.pid,
         tid: Some(t.tid()),
         whole: true,
+        start: t.process.start_ns,
     })
 }
 
@@ -2563,6 +2779,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
             self_access: false,
             sized: false,
             parent: None,
+            of: Some((sel, Held::Empty)),
             root: None,
             list: Arc::new(move || {
                 let mut v: Vec<_> = files
@@ -2590,13 +2807,14 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
                     }
                 }
                 let i = files.iter().position(|(n, _)| *n == name).ok_or(ENOENT)?;
-                Ok(ctl(
+                let file = ctl(
                     sel.pid,
                     sel.ino(8, base + 1 + i as u32),
                     files[i].1,
                     || Err(EINVAL),
                     |_, _| Err(EINVAL),
-                ))
+                );
+                Ok(PidFile::with(sel, file, false, None))
             }),
         })
     }
@@ -2615,6 +2833,14 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: Some((
+            sel,
+            if sel.in_task() {
+                Held::Empty
+            } else {
+                Held::Process
+            },
+        )),
         root: None,
         list: Arc::new(move || {
             NAMES
@@ -2624,10 +2850,9 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 .collect()
         }),
         get: Arc::new(move |name| {
-            let p = task::find_process(pid).ok_or(ENOENT)?;
             // A zombie keeps its /proc/PID entries; a gone thread does not.
-            if sel.tid.is_some() {
-                sel.thread()?;
+            if !sel.there() {
+                return Err(ENOENT);
             }
             if !has_entry(sel, name) {
                 return Err(ENOENT);
@@ -2639,7 +2864,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
             let ino = sel.ino(3, idx as u32);
             let mode = NAMES[idx].2;
             use core::sync::atomic::Ordering::Relaxed;
-            Ok(match name {
+            let n: Arc<dyn Node> = match name {
                 "fd" => fd_dir(sel),
                 "fdinfo" => fdinfo_dir(sel),
                 "exe" => Arc::new(Link {
@@ -2675,14 +2900,11 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                         magic: None,
                     })
                 }
-                "cmdline" | "environ" => {
-                    let env = name == "environ";
-                    pidf(pid, ino, mode, move || {
-                        thread_of(pid)
-                            .map(|t| cmdline_of(&t, env))
-                            .unwrap_or_default()
-                    })
-                }
+                "cmdline" => pidf(pid, ino, mode, move || {
+                    thread_of(pid)
+                        .map(|t| cmdline_of(&t.mm(), false))
+                        .unwrap_or_default()
+                }),
                 "stat" => pidf(pid, ino, mode, move || {
                     let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
@@ -2719,32 +2941,38 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                         .map(|t| pid_smaps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
-                "smaps_rollup" => pidf(pid, ino, mode, move || {
-                    thread_of(pid)
-                        .map(|t| pid_smaps_rollup(&t).into_bytes())
-                        .unwrap_or_default()
-                }),
+                "smaps_rollup" => ctl(
+                    pid,
+                    ino,
+                    mode,
+                    move || {
+                        let p = sel.process().filter(|p| p.zombie.lock().is_none());
+                        let t = p.and_then(|p| p.main_thread()).ok_or(ESRCH)?;
+                        Ok(pid_smaps_rollup(&t).into_bytes())
+                    },
+                    |_, b| Ok(b.len()),
+                ),
                 "numa_maps" => pidf(pid, ino, mode, move || {
                     thread_of(pid)
                         .map(|t| pid_numa_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
                 "mounts" => Arc::new(MntFile {
-                    pid,
+                    sel,
                     ino,
                     mode,
                     polls: Polls::Reads,
                     show: mounts,
                 }),
                 "mountinfo" => Arc::new(MntFile {
-                    pid,
+                    sel,
                     ino,
                     mode,
                     polls: Polls::Reads,
                     show: mountinfo,
                 }),
-                "ns" => ns_dir(pid),
-                "net" => net_dir(pid),
+                "ns" => ns_dir(sel),
+                "net" => net_dir(sel),
                 "pagemap" => Arc::new(Pagemap {
                     ino,
                     pid,
@@ -2753,22 +2981,21 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 }),
                 "clear_refs" => clear_refs_file(pid, ino, mode),
                 "map_files" => map_files_dir(sel),
-                "mem" => Arc::new(MemFile {
+                "mem" | "auxv" | "environ" => Arc::new(MemFile {
                     ino,
                     pid,
-                    auxv: false,
+                    what: match name {
+                        "mem" => MemPart::All,
+                        "auxv" => MemPart::Auxv,
+                        _ => MemPart::Environ,
+                    },
                     mm: None,
+                    kept_auxv: Vec::new(),
                 }),
                 "cgroup" => pidf(pid, ino, mode, move || {
                     task::find_process(pid)
                         .map(|p| crate::cgroup::proc_cgroup(&p).into_bytes())
                         .unwrap_or_default()
-                }),
-                "auxv" => Arc::new(MemFile {
-                    ino,
-                    pid,
-                    auxv: true,
-                    mm: None,
                 }),
                 "uid_map" => userns_file(pid, ino, "uid_map"),
                 "gid_map" => userns_file(pid, ino, "gid_map"),
@@ -2798,34 +3025,26 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "sched" => ctl(pid, ino, mode, move || sched_text(sel), |_, b| Ok(b.len())),
                 "autogroup" => ctl(pid, ino, mode, || Ok(Vec::new()), |_, _| Err(EINVAL)),
                 "mountstats" => Arc::new(MntFile {
-                    pid,
+                    sel,
                     ino,
                     mode,
                     polls: Polls::AsOthers,
                     show: mountstats,
                 }),
                 "attr" => attr_dir(sel),
-                "io" => guarded(pid, false, pidf(pid, ino, mode, move || io_text(sel))),
-                "syscall" => guarded(
-                    pid,
-                    false,
-                    pidf(pid, ino, mode, move || {
-                        sel.thread()
-                            .map(|t| syscall_text(&t))
-                            .unwrap_or_default()
-                            .into_bytes()
-                    }),
-                ),
-                "stack" => guarded(
-                    pid,
-                    true,
-                    pidf(pid, ino, mode, move || {
-                        sel.thread()
-                            .map(|t| stack_text(&t))
-                            .unwrap_or_default()
-                            .into_bytes()
-                    }),
-                ),
+                "io" => pidf(pid, ino, mode, move || io_text(sel)),
+                "syscall" => pidf(pid, ino, mode, move || {
+                    sel.thread()
+                        .map(|t| syscall_text(&t))
+                        .unwrap_or_default()
+                        .into_bytes()
+                }),
+                "stack" => pidf(pid, ino, mode, move || {
+                    sel.thread()
+                        .map(|t| stack_text(&t))
+                        .unwrap_or_default()
+                        .into_bytes()
+                }),
                 "wchan" => pidf(pid, ino, mode, move || {
                     let ok = task::find_process(pid)
                         .is_some_and(|p| task::cred::may_access(&task::current().process, &p));
@@ -2864,18 +3083,17 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     let yn = if any { "yes" } else { "no" };
                     format!("ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\nksm_merge_any: {yn}\nksm_mergeable: {yn}\n").into_bytes()
                 }),
-                "task" => {
-                    let _ = &p;
-                    task_list_dir(pid)
-                }
+                "task" => task_list_dir(sel),
                 _ => return Err(ENOENT),
-            })
+            };
+            Ok(PidFile::of(sel, name, n))
         }),
     })
 }
 
 /// /proc/PID/task: one directory per thread.
-fn task_list_dir(pid: u32) -> Arc<dyn Node> {
+fn task_list_dir(sel: Sel) -> Arc<dyn Node> {
+    let pid = sel.pid;
     Arc::new(Dir {
         order: DirOrder::List,
         ino: ino_for(pid, 4, 0),
@@ -2886,6 +3104,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: Some((sel, Held::Closed)),
         root: None,
         list: Arc::new(move || {
             task::find_process(pid)
@@ -2907,6 +3126,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
                 pid,
                 tid: Some(t.tid()),
                 whole: false,
+                start: t.process.start_ns,
             }))
         }),
     })
@@ -3010,10 +3230,9 @@ struct MntView {
 }
 
 /// None for a dead process.
-fn mnt_view(pid: u32) -> Option<MntView> {
-    let ns = live_ns(pid)?.mnt;
-    let p = task::find_process(pid)?;
-    let t = p.threads.lock().first().cloned()?;
+fn mnt_view(sel: Sel) -> Option<MntView> {
+    let ns = live_ns(sel.pid)?.mnt;
+    let t = sel.thread().ok()?;
     let root = t.fs().lock().root_path.clone();
     Some(MntView { ns, root })
 }
@@ -3021,7 +3240,7 @@ fn mnt_view(pid: u32) -> Option<MntView> {
 /// /proc/PID/{mounts,mountinfo,mountstats}: opened, it stays with the
 /// namespace and root the process had then.
 struct MntFile {
-    pid: u32,
+    sel: Sel,
     ino: u64,
     mode: u32,
     polls: Polls,
@@ -3030,13 +3249,13 @@ struct MntFile {
 
 impl MntFile {
     fn pinned(&self) -> KResult<Arc<GenFile>> {
-        let (v, show) = (mnt_view(self.pid).ok_or(EINVAL)?, self.show);
+        let (v, show) = (mnt_view(self.sel).ok_or(EINVAL)?, self.show);
         Ok(Arc::new(GenFile {
             ino: self.ino,
             polls: self.polls,
             mode: self.mode,
             changes: (self.polls == Polls::Reads).then(|| v.ns.changes.clone()),
-            owner: Some(self.pid),
+            owner: Some(self.sel.pid),
             genf: Box::new(move || show(&v).into_bytes()),
         }))
     }
@@ -3044,7 +3263,10 @@ impl MntFile {
 
 impl Node for MntFile {
     fn stat(&self) -> Stat {
-        owned(stat_of(self.ino, S_IFREG | self.mode, 0), Some(self.pid))
+        owned(
+            stat_of(self.ino, S_IFREG | self.mode, 0),
+            Some(self.sel.pid),
+        )
     }
     fn open(self: Arc<Self>, f: u32) -> KResult<Arc<dyn Node>> {
         self.pinned()?.open(f)
@@ -3186,6 +3408,7 @@ fn small_dir(
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(move || {
             names
@@ -4370,7 +4593,8 @@ impl Node for NetFile {
 }
 
 /// /proc/<pid>/net: the process's network namespace.
-fn net_dir(pid: u32) -> Arc<dyn Node> {
+fn net_dir(sel: Sel) -> Arc<dyn Node> {
+    let pid = sel.pid;
     use crate::net::procnet::{DIRS, FILES};
     Arc::new(Dir {
         order: DirOrder::LenName,
@@ -4382,6 +4606,7 @@ fn net_dir(pid: u32) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: Some((sel, Held::Net)),
         root: None,
         list: Arc::new(move || {
             if live_ns(pid).is_none() {
@@ -4426,6 +4651,7 @@ fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(move || {
             files()
@@ -5473,6 +5699,7 @@ fn ddebug_dir(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| alloc::vec![("control".into(), Kind::File)]),
         get: Arc::new(|n| {
@@ -5585,6 +5812,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             self_access: false,
             sized: false,
             parent: None,
+            of: None,
             root: None,
             list: Arc::new(move || {
                 funcs()
@@ -5620,6 +5848,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
             self_access: false,
             sized: false,
             parent: None,
+            of: None,
             root: None,
             list: Arc::new(move || {
                 let mut v: Vec<(String, Kind)> = buses()
@@ -5650,6 +5879,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| alloc::vec![("pci".into(), Kind::Dir), ("input".into(), Kind::Dir)]),
         get: Arc::new(move |n| match n {
@@ -5664,6 +5894,7 @@ fn bus_root(ino: u64) -> Arc<dyn Node> {
                 self_access: false,
                 sized: false,
                 parent: None,
+                of: None,
                 root: None,
                 list: Arc::new(|| {
                     alloc::vec![
@@ -5801,6 +6032,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| {
             let mut v: Vec<(String, Kind)> = alloc::vec![("sg".into(), Kind::Dir)];
@@ -5820,6 +6052,7 @@ fn scsi_root(ino: u64) -> Arc<dyn Node> {
                 self_access: false,
                 sized: false,
                 parent: None,
+                of: None,
                 root: None,
                 list: Arc::new(|| {
                     SG_FILES
@@ -6025,6 +6258,7 @@ fn empty_dir(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(Vec::new),
         get: Arc::new(|_| Err(ENOENT)),
@@ -6043,6 +6277,7 @@ fn irq_dir(irq: usize) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(move || {
             let mut v: Vec<(String, Kind)> = IRQ_FILES
@@ -6078,6 +6313,7 @@ fn irq_root(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| {
             let mut v: Vec<(String, Kind)> = (0..16).map(|i| (format!("{i}"), Kind::Dir)).collect();
@@ -6469,6 +6705,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| {
             NAMES
@@ -6500,6 +6737,7 @@ fn tty_dir(ino: u64) -> Arc<dyn Node> {
                     self_access: false,
                     sized: false,
                     parent: None,
+                    of: None,
                     root: None,
                     list: Arc::new(Vec::new),
                     get: Arc::new(|_| Err(ENOENT)),
@@ -6575,6 +6813,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
         "kcore",
     ];
     Arc::new_cyclic(|me| Dir {
+        of: None,
         root: Some(me.clone()),
         order: DirOrder::List,
         ino: 1,
@@ -6663,6 +6902,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     self_access: false,
                     sized: false,
                     parent: None,
+                    of: None,
                     root: None,
                     list: Arc::new(|| {
                         ["msg", "sem", "shm"]
@@ -6768,6 +7008,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     self_access: false,
                     sized: false,
                     parent: None,
+                    of: None,
                     root: None,
                     list: Arc::new(|| PSI.iter().map(|n| (n.to_string(), Kind::File)).collect()),
                     get: Arc::new(|n| {
@@ -7980,6 +8221,7 @@ fn generic_dir(path: String, ino: u64) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(move || generic_children(&path)),
         get: Arc::new(move |n| generic_get(&p2, n).ok_or(ENOENT)),
@@ -7997,6 +8239,7 @@ fn sys_dir() -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(|| {
             alloc::vec![
@@ -8025,6 +8268,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 self_access: false,
                 sized: false,
                 parent: None,
+                of: None,
                 root: None,
                 list: Arc::new(|| {
                     VM_SYSCTL
@@ -8051,6 +8295,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 self_access: false,
                 sized: false,
                 parent: None,
+                of: None,
                 root: None,
                 list: Arc::new(|| {
                     let mut v: Vec<(String, Kind)> = FS_SYSCTL
@@ -8080,6 +8325,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             self_access: false,
                             sized: false,
                             parent: None,
+                            of: None,
                             root: None,
                             list: Arc::new(Vec::new),
                             get: Arc::new(|_| Err(ENOENT)),
@@ -8097,6 +8343,7 @@ fn sys_dir() -> Arc<dyn Node> {
                             self_access: false,
                             sized: false,
                             parent: None,
+                            of: None,
                             root: None,
                             list: Arc::new(|| {
                                 SYSCTLS
@@ -8161,6 +8408,7 @@ fn sys_dir() -> Arc<dyn Node> {
                 self_access: false,
                 sized: false,
                 parent: None,
+                of: None,
                 root: None,
                 list: Arc::new(|| {
                     [
@@ -8372,6 +8620,7 @@ fn sys_dir() -> Arc<dyn Node> {
                                 self_access: false,
                                 sized: false,
                                 parent: None,
+                                of: None,
                                 root: None,
                                 list: Arc::new(|| {
                                     RANDOM_SYSCTL
@@ -8454,7 +8703,8 @@ fn live_ns(pid: u32) -> Option<crate::ns::Namespaces> {
 }
 
 /// /proc/<pid>/ns: one magic link per namespace type.
-fn ns_dir(pid: u32) -> Arc<dyn Node> {
+fn ns_dir(sel: Sel) -> Arc<dyn Node> {
+    let pid = sel.pid;
     Arc::new(Dir {
         order: DirOrder::List,
         ino: ino_for(pid, 5, 0),
@@ -8465,6 +8715,7 @@ fn ns_dir(pid: u32) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: Some((sel, Held::Empty)),
         root: None,
         list: Arc::new(|| {
             // Linux's ns_entries order.

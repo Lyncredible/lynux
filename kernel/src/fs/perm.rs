@@ -134,6 +134,9 @@ fn overridden(kind: Kind, mode: u32, mask: u32, caps: u64) -> bool {
 
 /// `mask` (MAY_*) access to `n` as `uid`/`gid` with capabilities `caps`.
 pub fn check_as(n: &dyn Node, mask: u32, uid: u32, gid: u32, caps: u64) -> KResult<()> {
+    if mask & MAY_EXEC != 0 {
+        n.held(true)?;
+    }
     // Before any capability (inode_permission).
     if mask & MAY_WRITE != 0 && super::attr::immutable(n) {
         return Err(EPERM);

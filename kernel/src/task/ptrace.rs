@@ -521,6 +521,9 @@ pub fn on_clone(child: &Arc<Task>, flags: u64, sig: u32) -> Option<u32> {
         return None;
     }
     if !attach(child, &tracer, seized, opts) {
+        if opts & O_EXITKILL != 0 {
+            signal::send_thread(child, SIGKILL);
+        }
         return None;
     }
     if seized {

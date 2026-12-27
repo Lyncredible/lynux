@@ -1111,6 +1111,7 @@ fn stat_bytes(s: &Stat, blksize: u32) -> [u8; 144] {
 
 pub fn sys_fstat(fd: i32, buf: u64) -> KResult<u64> {
     let f = file(fd)?;
+    f.node.held(false)?;
     let (mut s, bs) = getattr(&f.node);
     s.dev = f.mnt().seen_dev(s.dev);
     uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
@@ -1129,6 +1130,7 @@ fn stat_flags(flags: u32) -> KResult<()> {
 pub fn sys_fstatat(dirfd: i32, p: u64, buf: u64, flags: u32) -> KResult<u64> {
     stat_flags(flags)?;
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
+    n.held(false)?;
     let (mut s, bs) = getattr(&n);
     s.dev = via.seen_dev(s.dev);
     uaccess::write_bytes(buf, &stat_bytes(&s, bs))?;
@@ -1151,6 +1153,7 @@ pub fn sys_statx(dirfd: i32, p: u64, flags: u32, mask: u32, buf: u64) -> KResult
     }
     stat_flags(flags)?;
     let (n, via) = lookup_flags_path(dirfd, p, flags)?;
+    n.held(false)?;
     let path = match &via {
         Via::Entry(r) => r.path.clone(),
         Via::Fd(f) => f.cur_path(),

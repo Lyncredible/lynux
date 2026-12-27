@@ -472,6 +472,12 @@ pub trait Node: Send + Sync {
         let _ = w;
         None
     }
+    /// What this directory shows may have ended while it was open: the error
+    /// of going through it (`enter`) or of stat, if there is one.
+    fn held(&self, enter: bool) -> KResult<()> {
+        let _ = enter;
+        Ok(())
+    }
     /// The calling process may access this node regardless of its mode.
     fn own_access(&self) -> bool {
         false
