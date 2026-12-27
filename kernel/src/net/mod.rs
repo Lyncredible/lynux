@@ -14,6 +14,7 @@ pub mod icmp;
 pub mod icmperr;
 pub mod iface;
 mod inroute;
+pub mod ipopts;
 pub mod mcast;
 pub mod neigh;
 pub mod netlink;
@@ -789,6 +790,10 @@ impl NetNs {
                 IpCidr::Ipv4(c) => Some(c.address()),
                 _ => None,
             })
+    }
+
+    pub fn link_exists(&self, index: u32) -> bool {
+        self.links.lock().iter().any(|l| l.index == index)
     }
 
     /// Whether there is a route to `ip` for `f`, which goes there, else why not.

@@ -955,7 +955,11 @@ impl SocketOps for RawSocket {
                 if self.proto != IPPROTO_ICMP {
                     return Err(EOPNOTSUPP);
                 }
-                st.icmp_filter = iv.ok_or(EINVAL)? as u32;
+                // Fewer replace the first bytes.
+                let mut b = st.icmp_filter.to_le_bytes();
+                let n = v.len().min(4);
+                b[..n].copy_from_slice(&v[..n]);
+                st.icmp_filter = u32::from_le_bytes(b);
             }
             (SOL_ICMPV6, ICMP6_FILTER) if self.v6 => {
                 if self.proto != IPPROTO_ICMPV6 {
