@@ -18,13 +18,18 @@ pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_FS: u64 = 0x200;
 pub const CLONE_FILES: u64 = 0x400;
 pub const CLONE_SIGHAND: u64 = 0x800;
+pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_VFORK: u64 = 0x4000;
 pub const CLONE_PARENT: u64 = 0x8000;
 pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+const CLONE_DETACHED: u64 = 0x400000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+// clone3 only:
+const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+const CLONE_INTO_CGROUP: u64 = 1 << 33;
 
 /// Write a u32 into another address space.
 fn write_u32_in(mm: &crate::mm::vm::Mm, addr: u64, v: u32) -> KResult<()> {
@@ -46,33 +51,142 @@ pub fn sys_clone(
     ctid: u64,
     tls: u64,
 ) -> KResult<u64> {
-    // CSIGNAL
-    let (flags, sig) = (flags & !0xff, flags as u32 & 0xff);
-    do_clone(tf, (flags, sig), stack, ptid, ctid, tls)
+    let a = CloneArgs {
+        // The upper half isn't clone's: clone3's flags are there.
+        flags: (flags as u32 & !0xff) as u64,
+        sig: flags as u32 & 0xff, // CSIGNAL
+        stack,
+        ptid,
+        ctid,
+        tls,
+        pidfd: ptid,
+        ..Default::default()
+    };
+    if flags & CLONE_PIDFD != 0 && flags & CLONE_DETACHED != 0 {
+        return Err(EINVAL);
+    }
+    do_clone(tf, a)
 }
 
+/// clone3(2): what copy_clone_args_from_user and clone3_args_valid check.
 pub fn sys_clone3(tf: &mut TrapFrame, args: u64, size: u64) -> KResult<u64> {
+    const KNOWN: usize = 88;
+    if size > 4096 {
+        return Err(E2BIG);
+    }
     if size < 64 {
         return Err(EINVAL);
     }
-    let a: [u64; 8] = uaccess::read(args)?;
-    // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
-    let stack = if a[5] != 0 { a[5] + a[6] } else { 0 };
-    if a[4] > 64 || a[0] & (CLONE_THREAD | CLONE_PARENT) != 0 && a[4] != 0 {
+    let mut b = alloc::vec![0u8; (size as usize).max(KNOWN)];
+    uaccess::read_bytes(args, &mut b[..size as usize])?;
+    if b[KNOWN..].iter().any(|&x| x != 0) {
+        return Err(E2BIG);
+    }
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    let (flags, sig, stack, stack_size) = (w(0), w(4), w(5), w(6));
+    let (tids, ntids, cgroup) = (w(8), w(9), w(10));
+    if ntids > crate::pidns::MAX_LEVEL as u64 || (tids == 0) != (ntids == 0) || sig > 64 {
         return Err(EINVAL);
     }
-    do_clone(tf, (a[0], a[4] as u32), stack, a[3], a[2], a[7])
+    let into = flags & CLONE_INTO_CGROUP != 0;
+    if into && (cgroup > i32::MAX as u64 || size < KNOWN as u64) {
+        return Err(EINVAL);
+    }
+    let mut set_tid = alloc::vec![0u8; ntids as usize * 4];
+    uaccess::read_bytes(tids, &mut set_tid)?;
+    // CSIGNAL but for CLONE_NEWTIME.
+    let known = 0xffff_ffff | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
+    if flags & !known != 0 || flags & (CLONE_DETACHED | 0x7f) != 0 {
+        return Err(EINVAL);
+    }
+    let both = CLONE_SIGHAND | CLONE_CLEAR_SIGHAND;
+    if flags & both == both || flags & (CLONE_THREAD | CLONE_PARENT) != 0 && sig != 0 {
+        return Err(EINVAL);
+    }
+    let end = stack.checked_add(stack_size);
+    if (stack == 0) != (stack_size == 0) || end.is_none_or(|e| e > crate::mm::vm::STACK_TOP) {
+        return Err(EINVAL);
+    }
+    let a = CloneArgs {
+        flags,
+        sig: sig as u32,
+        stack: stack + stack_size,
+        ptid: w(3),
+        ctid: w(2),
+        tls: w(7),
+        pidfd: w(1),
+        set_tid: set_tid
+            .chunks(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        cgroup: into.then_some(cgroup as i32),
+    };
+    do_clone(tf, a)
 }
 
-/// `sig`: the signal the parent gets when the child ends.
-fn do_clone(
-    tf: &mut TrapFrame,
-    (flags, sig): (u64, u32),
+/// What clone and clone3 ask for (kernel_clone_args).
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    /// The signal the parent gets when the child ends.
+    sig: u32,
+    /// Its top (0: the caller's).
     stack: u64,
     ptid: u64,
     ctid: u64,
     tls: u64,
-) -> KResult<u64> {
+    /// Where CLONE_PIDFD's descriptor goes.
+    pidfd: u64,
+    /// The child's numbers, from its own PID namespace up.
+    set_tid: Vec<i32>,
+    /// CLONE_INTO_CGROUP's descriptor.
+    cgroup: Option<i32>,
+}
+
+/// A descriptor reserved for CLONE_PIDFD, given back if the clone fails.
+struct NewPidfd {
+    fd: i32,
+    files: Arc<SpinLock<FdTable>>,
+}
+
+impl NewPidfd {
+    fn new(at: u64) -> KResult<NewPidfd> {
+        let files = current().files();
+        let limit = current().process.rlimits.lock()[7].0 as usize;
+        let fd = files.lock().reserve(limit)?;
+        let new = NewPidfd { fd, files };
+        uaccess::write::<i32>(at, fd)?;
+        Ok(new)
+    }
+
+    fn install(mut self, p: &Arc<Process>) {
+        let f = crate::pidfd::PidRef::of(p).file();
+        self.files.lock().install(self.fd, f, true);
+        self.fd = -1;
+    }
+}
+
+impl Drop for NewPidfd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            self.files.lock().unreserve(self.fd);
+        }
+    }
+}
+
+fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
+    let CloneArgs {
+        flags,
+        sig,
+        stack,
+        ptid,
+        ctid,
+        tls,
+        ..
+    } = args;
+    if flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0 && args.pidfd == ptid {
+        return Err(EINVAL);
+    }
     let me = current();
     if flags & CLONE_THREAD != 0 && flags & (CLONE_VM | CLONE_SIGHAND) != (CLONE_VM | CLONE_SIGHAND)
     {
@@ -102,8 +216,6 @@ fn do_clone(
                 false => ENOMEM,
             }
         })?;
-    let cgroup = me.process.cgroup.lock().clone();
-    crate::cgroup::charge_fork(&me.process)?;
     let (mut child_ns, new_user) = crate::ns::for_clone(flags)?;
     let pidns = if flags & CLONE_THREAD != 0 {
         // A thread joins its process: no switch of PID namespace.
@@ -120,7 +232,8 @@ fn do_clone(
         child_ns.pid = child_ns.pid_children.clone();
         child_ns.pid.clone()
     };
-    let tid = alloc_tid();
+    let new_tid = crate::pidns::choose(&pidns, &args.set_tid)?;
+    let tid = new_tid.id;
     crate::task::sync_bases();
     let (mm, files, fs, sigmask, fs_base, gs_base, comm) = {
         // Keep CLONE_FS from acquiring a new external reference between
@@ -163,10 +276,26 @@ fn do_clone(
         }
         Arc::new(SpinLock::new(c))
     };
+    let cgroup = match args.cgroup {
+        Some(fd) => {
+            let cg = crate::cgroup::to_enter(fd)?;
+            // Threads stay with their process.
+            if flags & CLONE_THREAD != 0 && !Arc::ptr_eq(&cg, &me.process.cgroup.lock()) {
+                return Err(EOPNOTSUPP);
+            }
+            cg
+        }
+        None => me.process.cgroup.lock().clone(),
+    };
+    crate::cgroup::charge_fork(&cgroup)?;
+    let pidfd = match flags & CLONE_PIDFD {
+        0 => None,
+        _ => Some(NewPidfd::new(args.pidfd)?),
+    };
     // PID-namespace numbers are taken only once nothing else can fail, so
     // every number given out (above all a namespace's 1) names a task.
     let process = if flags & CLONE_THREAD != 0 {
-        crate::pidns::attach(&pidns, tid)?;
+        crate::pidns::attach(&pidns, tid, &args.set_tid)?;
         me.process.clone()
     } else {
         let parent = if flags & CLONE_PARENT != 0 {
@@ -174,7 +303,7 @@ fn do_clone(
         } else {
             me.process.clone()
         };
-        crate::pidns::attach(&pidns, tid)?;
+        crate::pidns::attach(&pidns, tid, &args.set_tid)?;
         let p = Process::new(
             tid,
             Arc::downgrade(&parent),
@@ -194,6 +323,9 @@ fn do_clone(
         p.parent_exec_id
             .store(id.load(Ordering::Relaxed), Ordering::Relaxed);
         p.sig.lock().actions = me.process.sig.lock().actions;
+        if flags & CLONE_CLEAR_SIGHAND != 0 {
+            default_handlers(&p);
+        }
         *p.cgroup.lock() = cgroup.clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
@@ -334,7 +466,23 @@ fn do_clone(
         threads.push(child.clone());
     }
     if flags & CLONE_THREAD == 0 {
-        crate::cgroup::forked(&me.process, &process, &cgroup);
+        match args.cgroup {
+            Some(_) => {
+                cgroup.update_populated();
+                // Moved already, before it counted?
+                let now = process.cgroup.lock().clone();
+                now.update_populated();
+            }
+            None => crate::cgroup::forked(&me.process, &process, &cgroup),
+        }
+    }
+    drop(new_tid); // named by the task now
+    // The namespace's init died, and may have missed this one.
+    if pidns.dying() {
+        crate::task::signal::send_process(&process, crate::task::signal::SIGKILL);
+    }
+    if let Some(fd) = pidfd {
+        fd.install(&process);
     }
     // The parent sees the child's number in its namespace; the child its own.
     // The child exists now: a fault in these stores is ignored, as Linux.
@@ -366,6 +514,15 @@ fn do_clone(
         }
     }
     Ok(vtid as u64)
+}
+
+/// Every signal not ignored has its default action (flush_signal_handlers).
+fn default_handlers(p: &Process) {
+    for a in p.sig.lock().actions.iter_mut() {
+        if a.handler != crate::task::signal::SIG_IGN {
+            *a = SigAction::default();
+        }
+    }
 }
 
 /// Whether `p` is the init (number 1) of a PID namespace, including the
@@ -653,14 +810,7 @@ fn exec_commit(
     super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
     crate::task::cred::exec(&me.process, *next);
     me.process.exec_task.store(0, Ordering::Release);
-    {
-        let mut s = me.process.sig.lock();
-        for a in s.actions.iter_mut() {
-            if a.handler != crate::task::signal::SIG_IGN {
-                *a = SigAction::default();
-            }
-        }
-    }
+    default_handlers(&me.process);
     release_vfork(me);
     crate::ns::exec_enter_time();
     *tf = TrapFrame {

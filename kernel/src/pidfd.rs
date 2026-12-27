@@ -58,10 +58,12 @@ impl PidRef {
             ino: procfs_ino(),
         })
     }
+    pub fn file(&self) -> Arc<crate::fd::File> {
+        crate::fd::File::new(self.pidfd(), crate::fd::O_RDWR, "anon_inode:[pidfd]".into())
+    }
     /// A pidfd, installed with O_CLOEXEC.
     pub fn install(&self) -> KResult<i32> {
-        let f = crate::fd::File::new(self.pidfd(), crate::fd::O_RDWR, "anon_inode:[pidfd]".into());
-        crate::syscall::fs::install_fd(f, true).map(|fd| fd as i32)
+        crate::syscall::fs::install_fd(self.file(), true).map(|fd| fd as i32)
     }
 }
 

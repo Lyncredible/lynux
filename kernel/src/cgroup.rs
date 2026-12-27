@@ -300,10 +300,32 @@ pub fn forked(parent: &Process, child: &Process, first: &Arc<Cgroup>) {
     first.update_populated();
 }
 
-/// Before creating a task in `p`'s cgroup: EAGAIN when that would pass a
+/// The cgroup of directory `fd`, for a new process of the caller's
+/// (CLONE_INTO_CGROUP; cgroup_css_set_fork).
+pub fn to_enter(fd: i32) -> KResult<Arc<Cgroup>> {
+    let f = crate::syscall::fs::file(fd)?;
+    let cg = match f.node.as_any().downcast_ref::<Dir>() {
+        Some(d) => d.cg.clone(),
+        None => return Err(EBADF),
+    };
+    if cg.removed.load(Relaxed) {
+        return Err(ENOENT);
+    }
+    // Its cgroup.procs is root's to write.
+    let c = *task::current().process.cred.lock();
+    if c.euid != 0 && !task::cred::capable(task::cred::CAP_DAC_OVERRIDE) {
+        return Err(EACCES);
+    }
+    if !cg.is_root() && cg.subtree.load(Relaxed) & DOMAIN != 0 {
+        return Err(EBUSY);
+    }
+    Ok(cg)
+}
+
+/// Before creating a task in `cg`: EAGAIN when that would pass a
 /// pids.max on the way up (counted where the pids controller is on).
-pub fn charge_fork(p: &Process) -> KResult<()> {
-    let mut c = Some(p.cgroup.lock().clone());
+pub fn charge_fork(cg: &Arc<Cgroup>) -> KResult<()> {
+    let mut c = Some(cg.clone());
     while let Some(g) = c {
         let max = g.pids_max.load(Relaxed);
         if max != MAX && g.controllers() & PIDS != 0 && g.tasks() + 1 > max {

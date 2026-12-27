@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Nesting limit (Linux MAX_PID_NS_LEVEL).
-const MAX_LEVEL: u32 = 32;
+pub const MAX_LEVEL: u32 = 32;
 
 struct State {
     next: u32,
@@ -138,15 +138,54 @@ impl PidNs {
         }
     }
 
+    /// Whether its init, or an ancestor's, has died.
+    pub fn dying(&self) -> bool {
+        let mut n = Some(self);
+        while let Some(x) = n {
+            if x.st.lock().dead {
+                return true;
+            }
+            n = x.parent.as_deref();
+        }
+        false
+    }
+
     /// The namespace's init process (number 1), if alive.
     pub fn reaper(&self) -> Option<Arc<Process>> {
         task::find_process(self.global(1)?).filter(|p| p.zombie.lock().is_none())
     }
 }
 
-/// Number global id `g` in `ns` and each ancestor (a new task there).
-/// ENOMEM once the namespace's init has died, as Linux.
-pub fn attach(ns: &Arc<PidNs>, g: u32) -> KResult<()> {
+/// A new task's global id, for `ns`: free, or the one `want` has for the
+/// initial namespace. `want` (clone3's set_tid): numbers for `ns` and its
+/// ancestors in turn, checked here; `attach` takes them (alloc_pid).
+pub fn choose(ns: &Arc<PidNs>, want: &[i32]) -> KResult<task::NewTid> {
+    if want.len() > ns.level as usize + 1 {
+        return Err(EINVAL);
+    }
+    let max = task::PID_MAX.load(core::sync::atomic::Ordering::Relaxed);
+    let mut n: &PidNs = ns;
+    for &nr in want {
+        // The first of a namespace is its init.
+        if nr < 1 || nr as u32 >= max || nr != 1 && n.global(1).is_none() {
+            return Err(EINVAL);
+        }
+        use crate::task::cred::{CAP_CHECKPOINT_RESTORE, CAP_SYS_ADMIN, ns_capable};
+        if !ns_capable(&n.owner, CAP_CHECKPOINT_RESTORE) && !ns_capable(&n.owner, CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        if n.is_init() {
+            return task::NewTid::exactly(nr as u32);
+        }
+        n = n.parent.as_deref().unwrap();
+    }
+    Ok(task::NewTid::any())
+}
+
+/// Number global id `g` in `ns` and each ancestor (a new task there), as
+/// `want` says if it does (EEXIST). ENOMEM once the namespace's init has
+/// died, as Linux.
+pub fn attach(ns: &Arc<PidNs>, g: u32, want: &[i32]) -> KResult<()> {
     let mut done: Vec<&PidNs> = Vec::new();
     let mut n: &PidNs = ns;
     while !n.is_init() {
@@ -158,6 +197,22 @@ pub fn attach(ns: &Arc<PidNs>, g: u32) -> KResult<()> {
                     unattach_one(d, g);
                 }
                 return Err(ENOMEM);
+            }
+            if let Some(&nr) = want.get(done.len()) {
+                let nr = nr as u32;
+                if st.to_global.contains_key(&nr) {
+                    drop(st);
+                    for d in done {
+                        unattach_one(d, g);
+                    }
+                    return Err(EEXIST);
+                }
+                st.to_global.insert(nr, g);
+                st.to_local.insert(g, nr);
+                drop(st);
+                done.push(n);
+                n = n.parent.as_deref().unwrap();
+                continue;
             }
             // As alloc_pid's idr_alloc_cyclic: the first free number from
             // the cursor, wrapping at pid_max to 300 (or 1 if the cursor
