@@ -63,8 +63,10 @@ setsockopt accepted and forgot them.
   `tcpsysctl`, output as Linux 7.0's).
 - [ ] They are read as a socket is made or an option set, not at each timer:
   a change doesn't reach connections already there.
-- [ ] TCP_DELACK_MAX_US is kept but not used; tcp_synack_retries
-  and tcp_retries1 change nothing.
+- [ ] tcp_synack_retries and tcp_retries1 change nothing.
+- [x] When data is acknowledged, TCP_QUICKACK and TCP_DELACK_MAX_US (test
+  `quickack`, output as Linux 7.0's).
+- [ ] TCP_QUICKACK 0 set before connecting has no effect on the connection.
 - [x] Connections closed by their program: new data is answered with a reset,
   FIN-WAIT-2 ends after TCP_LINGER2 (tcp_fin_timeout), tcp_orphan_retries,
   and /proc/net/tcp shows them (test `tcporphan`, output as Linux 7.0's).

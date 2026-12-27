@@ -596,6 +596,8 @@ pub struct Tune {
     flow: smoltcp::phy::FlowMeta,
     /// SO_OOBINLINE
     urgent_inline: bool,
+    /// TCP_DELACK_MAX_US
+    ack_max: smoltcp::time::Duration,
 }
 
 impl Tune {
@@ -651,6 +653,7 @@ impl Tune {
         let secs = |n| Duration::from_secs((tcp(n) as i64).max(0) as u64);
         use smoltcp::time::Duration;
         Tune {
+            ack_max: Duration::from_micros(tcp(TCP_DELACK_MAX_US)),
             nodelay: st.nodelay,
             // smoltcp refuses a hop limit of 0 (Linux sends it): 1.
             hop: if v6 {
@@ -691,6 +694,7 @@ impl Tune {
 
     pub fn tcp(&self, t: &mut tcp::Socket) {
         t.set_nagle_enabled(!self.nodelay);
+        t.set_ack_delay_max(self.ack_max);
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
         t.set_flow(self.flow);
@@ -3415,6 +3419,16 @@ impl SocketOps for InetSocket {
                 st.nodelay = iv != 0;
                 self.retune(&st);
             }
+            (IPPROTO_TCP, TCP_QUICKACK) => {
+                set_stored(&mut st, self.stream, level, name, val)?;
+                if let Some(h) = st.handle.filter(|_| !st.listening) {
+                    let set = |s: &mut Stack| {
+                        s.sockets.get_mut::<tcp::Socket>(h).set_quick_acks(iv);
+                    };
+                    self.ns.with(set);
+                    drop(st);
+                }
+            }
             (SOL_SOCKET, 2 | 15) => {
                 // SO_REUSEADDR / SO_REUSEPORT
                 let bit = if name == 2 { REUSEADDR } else { REUSEPORT };
@@ -3459,6 +3473,7 @@ impl SocketOps for InetSocket {
                                 | TCP_USER_TIMEOUT
                                 | TCP_RTO_MAX_MS
                                 | TCP_RTO_MIN_US
+                                | TCP_DELACK_MAX_US
                         )
                 ) {
                     self.retune(&st);
@@ -3555,6 +3570,11 @@ impl SocketOps for InetSocket {
                 let mut v = c.as_bytes().to_vec();
                 v.resize(16, 0);
                 v
+            }
+            (IPPROTO_TCP, TCP_QUICKACK) if st.handle.is_some() && !st.listening => {
+                let h = st.handle.ok_or(EINVAL)?;
+                let quick = |s: &mut Stack| s.sockets.get::<tcp::Socket>(h).quick_acks();
+                int_opt(self.ns.with(quick) as i32)
             }
             (IPPROTO_TCP, TCP_MAXSEG) => {
                 let user = st.opts.get(&(IPPROTO_TCP, TCP_MAXSEG)).copied();
