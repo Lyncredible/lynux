@@ -176,10 +176,7 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   it received can be read meanwhile (test `tcpaddr`).
 - [x] Connecting or sending from an IPv4 address that is gone is ENETUNREACH; from
   an IPv6 one it is tried (test `goneaddr`).
-- [ ] Still sent from such an address: UDP to an IPv4 group or broadcast address,
-  or to this host with an interface given. A raw socket of IPPROTO_RAW with
-  IP_HDRINCL off too.
-- [ ] Bound to a subnet's broadcast address that goes away: Linux likely still
-  sends. IP_MTU without the source's address isn't checked against Linux.
+- [x] The same for datagrams to groups and broadcast addresses, and by a given
+  interface; which source they get otherwise (test `gonesend`).
 - [ ] What is resent while the address is gone counts in TCP_INFO, and giving up
   is ETIMEDOUT; Linux likely counts none and gives the route's error.
