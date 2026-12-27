@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,7 +131,8 @@ int main(int c, char **v) {
     int fs[] = {SIGCHLD, SIGUSR1, SIGRTMIN};
     for (int i = 0; i < 3; i++) {
         struct signalfd_siginfo f;
-        kid(0, fs[i], quit), usleep(20000), memset(&f, 0, sizeof f), read(sfd, &f, sizeof f), waitpid(-1, 0, __WALL);
+        struct pollfd pf = {sfd, POLLIN};
+        kid(0, fs[i], quit), poll(&pf, 1, 10000), memset(&f, 0, sizeof f), read(sfd, &f, sizeof f), waitpid(-1, 0, __WALL);
         printf("  %d code %d pid %s uid %d status %d int %d fd %d band %s\n", f.ssi_signo, f.ssi_code, who(f.ssi_pid), f.ssi_uid, f.ssi_status, f.ssi_int, f.ssi_fd, who(f.ssi_band));
     }
     close(sfd);
