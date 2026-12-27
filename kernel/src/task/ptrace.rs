@@ -133,7 +133,7 @@ fn tracer_capable(t: &Task, ns: &crate::userns::UserNs) -> bool {
 /// The memory of `t`, for what traces it: not that of a program that it may
 /// not read, or that isn't dumpable for another reason (ptrace_access_vm).
 fn traced_mm(t: &Task) -> KResult<Arc<Mm>> {
-    let l = t.process.looks();
+    let l = t.process.mem_attrs();
     if !l.dumpable.load(Ordering::Acquire) && !tracer_capable(t, &l.ns) {
         return Err(EIO);
     }

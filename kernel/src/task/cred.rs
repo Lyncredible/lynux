@@ -9,6 +9,7 @@ use crate::errno::*;
 use crate::userns::UserNs;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU32;
 
 pub const CAP_CHOWN: u32 = 0;
 pub const CAP_DAC_OVERRIDE: u32 = 1;
@@ -568,20 +569,41 @@ pub fn may_trace_me(parent: &Process, me: &Process) -> bool {
     Arc::ptr_eq(&pns, &ns) && held & !p.prm == 0 || cred_ns_capable(&p, &pns, &ns, CAP_SYS_PTRACE)
 }
 
-/// Who may look into a process's memory (Linux keeps it in the mm).
-pub struct Looks {
+/// What Linux keeps in the mm besides the mappings: one for all processes that
+/// share memory, a copy for a fork, a new one for an exec.
+pub struct MemAttrs {
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: core::sync::atomic::AtomicBool,
     /// The user namespace its program was started in, or the closest one above
     /// that has the owner of a program it couldn't read (mm->user_ns): where a
     /// capability is asked for to look into it while it isn't dumpable.
     pub ns: Arc<UserNs>,
+    /// syscall::prctl::MM_* (THP disable, KSM merge-any, MDWE).
+    pub flags: AtomicU32,
+    /// /proc/PID/coredump_filter bits.
+    pub core_filter: AtomicU32,
 }
 
-impl Looks {
-    pub fn new(dumpable: bool, ns: Arc<UserNs>) -> Arc<Self> {
-        let dumpable = dumpable.into();
-        Arc::new(Looks { dumpable, ns })
+impl MemAttrs {
+    /// Those of a first program.
+    pub fn first() -> Arc<Self> {
+        Arc::new(MemAttrs {
+            dumpable: true.into(),
+            ns: crate::userns::init(),
+            flags: 0.into(),
+            core_filter: 0x33.into(),
+        })
+    }
+    /// For new memory, in the place of this one's.
+    pub fn next(&self, dumpable: bool, ns: Arc<UserNs>) -> Arc<Self> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let flags = crate::syscall::prctl::mm_flags_inherited(self.flags.load(Relaxed));
+        Arc::new(MemAttrs {
+            dumpable: dumpable.into(),
+            ns,
+            flags: flags.into(),
+            core_filter: self.core_filter.load(Relaxed).into(),
+        })
     }
 }
 
@@ -633,7 +655,7 @@ fn access_by(caller: &Process, target: &Process, by: impl Fn(&Cred) -> Cred) -> 
         }
     }
     // It may hold what is not for its namespace: what it had before it joined.
-    let l = target.looks();
+    let l = target.mem_attrs();
     l.dumpable.load(core::sync::atomic::Ordering::Acquire) || held(&l.ns)
 }
 
