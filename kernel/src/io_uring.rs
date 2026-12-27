@@ -81,6 +81,10 @@ const CQE_F_MORE: u32 = 2;
 const TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
 /// Again and again: `off` times, or for ever with 0.
 const TIMEOUT_MULTISHOT: u32 = 1 << 6;
+// Of TIMEOUT_REMOVE.
+const TIMEOUT_UPDATE: u32 = 1 << 1;
+const LINK_TIMEOUT_UPDATE: u32 = 1 << 4;
+const TIMEOUT_UPDATES: u32 = TIMEOUT_UPDATE | LINK_TIMEOUT_UPDATE;
 const CQE_F_SOCK_NONEMPTY: u32 = 4;
 const CQE_F_BUF_MORE: u32 = 16;
 
@@ -408,6 +412,10 @@ impl Sqe {
                 k.keep(self.addr, 16)?;
                 k.read(|| read_timespec(self.addr))?;
             }
+            OP_TIMEOUT_REMOVE if self.op_flags & TIMEOUT_UPDATES != 0 => {
+                k.keep(self.off, 16)?;
+                k.read(|| read_timespec(self.off))?;
+            }
             OP_FUTEX_WAITV => {
                 k.keep(self.addr, self.len as usize * 24)?;
                 k.read(|| futex::check_waitv(self.addr, self.len))?;
@@ -622,6 +630,19 @@ impl Sqe {
                     return Err(EINVAL);
                 }
             }
+            OP_TIMEOUT_REMOVE => {
+                let known = match self.op_flags & TIMEOUT_UPDATES {
+                    0 => 0,
+                    _ => TIMEOUT_UPDATES | 1,
+                };
+                if self.len != 0
+                    || self.buf_index != 0
+                    || self.file_index != 0
+                    || self.op_flags & !known != 0
+                {
+                    return Err(EINVAL);
+                }
+            }
             OP_FUTEX_WAIT | OP_FUTEX_WAKE => {
                 if self.len != 0
                     || self.op_flags != 0
@@ -748,6 +769,8 @@ struct Pending {
     /// An armed link timeout: the `uid` of the request it guards. No key
     /// finds it (it is on Linux's ltimeout_list). Else 0.
     guards: u64,
+    /// A timeout's new time (ns), for a multishot one's next.
+    every: Option<u64>,
 }
 
 impl Inner {
@@ -851,6 +874,7 @@ impl Pending {
             chain,
             told: 0.into(),
             guards: 0,
+            every: None,
         }
     }
     /// What `f` is ready for, of `ev`.
@@ -1401,13 +1425,18 @@ impl Sqe {
     /// When this TIMEOUT or LINK_TIMEOUT is due (CLOCK_MONOTONIC ns).
     fn deadline(&self) -> KResult<u64> {
         let ns = self.stable(|| read_timespec(self.addr))?;
-        let now = crate::arch::time::monotonic_ns();
-        // IORING_TIMEOUT_ABS, by CLOCK_MONOTONIC unless _REALTIME.
-        Ok(match (self.op_flags & 1 != 0, self.op_flags & 8 != 0) {
-            (false, _) => now.saturating_add(ns),
-            (true, false) => ns,
-            (true, true) => now.saturating_add(ns.saturating_sub(crate::arch::time::realtime_ns())),
-        })
+        Ok(due(ns, self.op_flags & 1 != 0, self.op_flags & 8 != 0))
+    }
+}
+
+/// When a timeout of `ns` is due: `abs`, IORING_TIMEOUT_ABS, is by
+/// CLOCK_MONOTONIC unless `real` (_REALTIME).
+fn due(ns: u64, abs: bool, real: bool) -> u64 {
+    let now = crate::arch::time::monotonic_ns();
+    match (abs, real) {
+        (false, _) => now.saturating_add(ns),
+        (true, false) => ns,
+        (true, true) => now.saturating_add(ns.saturating_sub(crate::arch::time::realtime_ns())),
     }
 }
 
@@ -1438,12 +1467,16 @@ fn is_me(p: &Weak<crate::task::Process>) -> bool {
 
 fn read_timespec(addr: u64) -> KResult<u64> {
     let [s, ns]: [i64; 2] = uaccess::read(addr)?;
-    if s < 0 || !(0..1_000_000_000).contains(&ns) {
+    if s < 0 || ns < 0 {
         return Err(EINVAL);
     }
-    Ok((s as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ns as u64))
+    Ok(span(s, ns))
+}
+
+/// A timespec's nanoseconds, of which the second part may have any number;
+/// none if there are less.
+fn span(s: i64, ns: i64) -> u64 {
+    (s as i128 * 1_000_000_000 + ns as i128).clamp(0, i64::MAX as i128) as u64
 }
 
 enum Outcome {
@@ -2132,8 +2165,8 @@ impl Ring {
                 Ok(Outcome::Later(Wait::Timeout(Some(deadline), count)))
             }
             OP_TIMEOUT_REMOVE => {
-                if sqe.op_flags != 0 {
-                    return Err(EINVAL);
+                if sqe.op_flags & TIMEOUT_UPDATES != 0 {
+                    return done(self.update_timeout(sqe));
                 }
                 done(
                     self.cancel(|p| {
@@ -2152,6 +2185,28 @@ impl Ring {
             }
             _ => Err(EINVAL),
         }
+    }
+
+    /// Give a waiting timeout another time (io_timeout_update): it no longer
+    /// counts completions, and repeats after that time.
+    fn update_timeout(&self, sqe: &Sqe) -> KResult<u64> {
+        let ns = sqe.stable(|| read_timespec(sqe.off))?;
+        let link = sqe.op_flags & LINK_TIMEOUT_UPDATE != 0;
+        {
+            let mut i = self.inner.lock();
+            let its = |p: &&mut Pending| {
+                matches!(p.wait, Wait::Timeout(..))
+                    && p.sqe.user_data == sqe.addr
+                    && (p.guards != 0) == link
+            };
+            let p = i.pending.iter_mut().find(its).ok_or(ENOENT)?;
+            let real = p.sqe.op_flags & 8 != 0;
+            p.wait = Wait::Timeout(Some(due(ns, sqe.op_flags & 1 != 0, real)), None);
+            p.every = Some(ns);
+        }
+        // Who waits may have to wake up sooner.
+        poll_wake();
+        Ok(0)
     }
 
     /// Remove the first pending request matching, completing it with
@@ -2717,7 +2772,10 @@ impl Ring {
                         }
                     } else if next.sqe.op_flags & TIMEOUT_MULTISHOT != 0
                         && next.sqe.off != 1
-                        && let Ok(at) = next.sqe.deadline()
+                        && let Ok(at) = match next.every {
+                            Some(ns) => Ok(due(ns, false, false)),
+                            None => next.sqe.deadline(),
+                        }
                         && self.post_more(&next.sqe, etime, 0)
                     {
                         let mut next = next;
@@ -2799,10 +2857,23 @@ impl Ring {
         working(|| self.submit_batch(n))
     }
 
+    /// The end of a chain with a bad request, `l`: the first is told at once,
+    /// the others `late`, as task work.
+    fn post_chain(&self, l: &mut Vec<(u64, i32)>, late: &mut Vec<(u64, i32)>) {
+        let mut l = l.drain(..);
+        if let Some((u, r)) = l.next() {
+            self.post(&mut self.inner.lock(), u, r, 0);
+        }
+        late.extend(l);
+    }
+
     fn submit_batch(&self, n: u32) -> KResult<u32> {
         let mut submitted = 0;
         let mut deferred: VecDeque<VecDeque<Sqe>> = VecDeque::new();
         let mut chain: VecDeque<Sqe> = VecDeque::new();
+        // A chain with a bad request: all there is to tell.
+        let mut bad: Vec<(u64, i32)> = Vec::new();
+        let mut late = Vec::new();
         while submitted < n {
             let (head, tail) = {
                 let i = self.inner.lock();
@@ -2840,11 +2911,13 @@ impl Ring {
                 && (chain.back()).is_none_or(|b: &Sqe| b.opcode == OP_LINK_TIMEOUT);
             let ok = sqe.validate().and_then(|_| sqe.prepare());
             if let Err(e) = ok.and(if alone { Err(EINVAL) } else { Ok(()) }) {
-                let mut i = self.inner.lock();
-                self.post(&mut i, sqe.user_data, -e.0, 0);
-                for s in chain.drain(..) {
-                    self.post(&mut i, s.user_data, -ECANCELED.0, 0);
+                bad.extend(chain.drain(..).map(|s| (s.user_data, -ECANCELED.0)));
+                bad.push((sqe.user_data, -e.0));
+                // Its chain is read to the end.
+                if sqe.linked() {
+                    continue;
                 }
+                self.post_chain(&mut bad, &mut late);
                 if self.flags & SETUP_SUBMIT_ALL == 0 {
                     break;
                 }
@@ -2852,17 +2925,28 @@ impl Ring {
             }
             let _ = SQE_IO_DRAIN;
             let linked = sqe.linked();
+            if !bad.is_empty() {
+                bad.push((sqe.user_data, -ECANCELED.0));
+                if !linked {
+                    self.post_chain(&mut bad, &mut late);
+                }
+                continue;
+            }
             chain.push_back(sqe);
             if !linked {
                 let c = core::mem::take(&mut chain);
                 self.run_chain(c, &mut deferred, false, None);
             }
         }
+        self.post_chain(&mut bad, &mut late);
         // A chain still open at the end of the batch runs as it is.
         if !chain.is_empty() {
             self.run_chain(chain, &mut deferred, false, None);
         }
         // Task work: what the batch cancelled.
+        for (u, r) in late {
+            self.post(&mut self.inner.lock(), u, r, 0);
+        }
         self.post_later();
         while let Some(c) = deferred.pop_front() {
             self.run_chain(c, &mut deferred, true, None);
@@ -3182,7 +3266,8 @@ pub fn sys_io_uring_enter(
                 return Err(EINVAL);
             }
             let ts = if ts != 0 {
-                Some(read_timespec(ts)?)
+                let [s, ns]: [i64; 2] = uaccess::read(ts)?;
+                Some(span(s, ns))
             } else {
                 None
             };

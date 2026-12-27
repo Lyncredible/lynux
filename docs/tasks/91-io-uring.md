@@ -65,7 +65,9 @@ Was: io_uring_setup/enter/register returned ENOSYS.
 - [ ] Send and recv bundles (RECVSEND_BUNDLE, though IORING_FEAT advertises
   them); the I/O priority of reads and writes is ignored.
 - [ ] SQPOLL, IOPOLL, SQE128/CQE32, NO_MMAP, personalities, zero-copy
-  send, uring_cmd; TIMEOUT_REMOVE with UPDATE.
+  send, uring_cmd.
+- [x] TIMEOUT_REMOVE with IORING_TIMEOUT_UPDATE or LINK_TIMEOUT_UPDATE (test
+  `uringupd`, output as Linux 7.0's).
 - [ ] While one thread retries a request, its link timeout may expire in
   another without finding it. Cancelling many scans the list for each.
 - Tests: `iouring`, `iouring2`, `iouringbg`, `iouringbuf` (Linux output).
