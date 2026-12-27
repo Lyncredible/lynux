@@ -65,11 +65,13 @@ int main() {
     int tr = fork();
     if (!tr) {
         ptrace(PTRACE_SEIZE, k, 0, 0), sh[4] = 1;
-        told("tracer", k, 1000), usleep(50000);
+        told("tracer", k, 1000), sh[5] = 1;
+        while (!sh[6]) usleep(1000);
         int r = waitpid(k, &st, __WALL);
         printf("  it waits: %s %x\n", who(r, k), st), told("tracer again", k, 200), _exit(0);
     }
-    usleep(20000), told("parent before", k, 30), waitpid(tr, 0, 0), sig(500), printf("  parent: code %d by %s", si.si_code, who(si.si_pid, k)), told(", then", tr, 200), printf("  it waits: %d\n", waitpid(k, &st, 0) == k);
+    while (!sh[5]) usleep(1000);
+    told("parent before", k, 30), sh[6] = 1, waitpid(tr, 0, 0), sig(500), printf("  parent: code %d by %s", si.si_code, who(si.si_pid, k)), told(", then", tr, 200), printf("  it waits: %d\n", waitpid(k, &st, 0) == k);
     while (sig(50) > 0);
     puts("case: SIGCHLD ignored, by a tracer that is the parent");
     for (int i = 0; i < 2; i++) {
