@@ -363,6 +363,7 @@ fn job_control(p: &Arc<Process>, sig: u32) {
             for t in p.threads.lock().iter() {
                 t.stop.store(false, Ordering::SeqCst);
                 t.stop_taken.store(false, Ordering::SeqCst);
+                t.in_stop.store(false, Ordering::SeqCst);
                 // A seized one tells its tracer (ptrace_trap_notify).
                 if super::ptrace::notify_cont(t) && t.state() == State::Interruptible {
                     super::wake(t);
@@ -800,9 +801,13 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             stop_here(tf);
             continue;
         }
-        if super::ptrace::pending_traps(tf) {
-            stay_stopped(t);
-            continue;
+        match super::ptrace::pending_traps(tf) {
+            super::ptrace::Trap::None => {}
+            super::ptrace::Trap::Done => continue,
+            super::ptrace::Trap::Listen => {
+                stay_stopped(t);
+                continue;
+            }
         }
         let Some((mut sig, mut timer, mut fault)) = dequeue(t) else {
             break;
@@ -981,11 +986,16 @@ fn begin_stop(t: &Task, sig: u32) {
         *s = (sig, false);
     }
     for x in p.threads.lock().iter() {
-        let there = x.state() == State::Stopped && !x.ptrace.traced.load(Ordering::Relaxed);
-        if x.exiting.load(Ordering::SeqCst) || there {
+        // One that listens to its tracer tells it of this stop too.
+        let listens = x.ptrace.traced.load(Ordering::Relaxed);
+        let there = x.in_stop.load(Ordering::SeqCst);
+        if x.exiting.load(Ordering::SeqCst) || there && !listens {
             continue;
         }
         x.stop.store(true, Ordering::SeqCst);
+        if there && x.state() == State::Stopped {
+            x.set_state(State::Interruptible);
+        }
         if x.tid == t.tid {
         } else if x.state() == State::Interruptible {
             super::wake(x);
@@ -1001,6 +1011,17 @@ pub fn stopped_by(p: &Process) -> Option<u32> {
     p.stopped.load(Ordering::SeqCst).then_some(s.0)
 }
 
+/// Wake `t` from an interruptible sleep or its process's stop, but not from a
+/// ptrace stop, which only its tracer ends.
+pub fn rouse(t: &Arc<Task>) {
+    if t.in_stop.load(Ordering::SeqCst) && t.state() == State::Stopped {
+        t.set_state(State::Interruptible);
+    }
+    if t.state() == State::Interruptible {
+        super::wake(t);
+    }
+}
+
 /// `t`, whose tracer comes or goes, is to take part in the stop its process
 /// is in, again if it did.
 pub fn rejoin_stop(t: &Arc<Task>) {
@@ -1008,13 +1029,7 @@ pub fn rejoin_stop(t: &Arc<Task>) {
     let _s = p.stopping.lock();
     if p.stopped.load(Ordering::SeqCst) && !p.ending() && !t.exiting.load(Ordering::SeqCst) {
         t.stop.store(true, Ordering::SeqCst);
-        // Not from a ptrace stop, which only its tracer ends.
-        if t.state() == State::Stopped && !t.ptrace.st.lock().stopped {
-            t.set_state(State::Interruptible);
-        }
-        if t.state() == State::Interruptible {
-            super::wake(t);
-        }
+        rouse(t);
     }
 }
 
@@ -1065,6 +1080,7 @@ fn stay_stopped(t: &Task) {
             // between a new stop's start and this thread's mark for it.
             let _s = p.stopping.lock();
             let stays = p.stopped.load(Ordering::SeqCst) && !t.stop.load(Ordering::SeqCst);
+            t.in_stop.store(stays, Ordering::SeqCst);
             if stays {
                 t.set_state(State::Stopped);
             }
@@ -1079,6 +1095,8 @@ fn stay_stopped(t: &Task) {
         }
         crate::sync::irq_restore(irq);
         if !stays || called {
+            let _s = p.stopping.lock();
+            t.in_stop.store(false, Ordering::SeqCst);
             return;
         }
     }

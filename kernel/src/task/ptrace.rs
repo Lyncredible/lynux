@@ -12,6 +12,7 @@ pub const O_TRACEFORK: u32 = 2;
 pub const O_TRACEVFORK: u32 = 4;
 pub const O_TRACECLONE: u32 = 8;
 pub const O_TRACEEXEC: u32 = 0x10;
+const O_TRACEVFORKDONE: u32 = 0x20;
 pub const O_TRACEEXIT: u32 = 0x40;
 pub const O_EXITKILL: u32 = 0x10_0000;
 const O_MASK: u32 = 0xff | O_EXITKILL | 0x20_0000;
@@ -20,6 +21,7 @@ pub const EVENT_FORK: u32 = 1;
 pub const EVENT_VFORK: u32 = 2;
 pub const EVENT_CLONE: u32 = 3;
 pub const EVENT_EXEC: u32 = 4;
+const EVENT_VFORK_DONE: u32 = 5;
 pub const EVENT_EXIT: u32 = 6;
 pub const EVENT_SECCOMP: u32 = 7;
 pub const O_TRACESECCOMP: u32 = 0x80;
@@ -154,6 +156,19 @@ fn info(signo: u32, code: i32) -> Info {
     }
 }
 
+/// ptrace_do_notify: what is told of a stop that no signal made. `code`: its
+/// event above the signal.
+fn notice(signo: u32, code: u32) -> Info {
+    let t = current();
+    let tracer = t.ptrace.st.lock().tracer.upgrade();
+    let pid = tracer.map_or(0, |p| p.ns.lock().pid.nr(t.tid));
+    let uid = t.process.cred.lock().uid;
+    Info {
+        addr: pid as u64 | (uid as u64) << 32,
+        ..info(signo, code as i32)
+    }
+}
+
 const TF: u64 = 1 << 8;
 
 /// Set or clear the trap flag as the tracer's last resume asked.
@@ -243,7 +258,7 @@ pub fn syscall_stop(tf: &mut TrapFrame, entry: bool) {
         } else {
             2
         },
-        ..info(SIGTRAP, sig as i32)
+        ..notice(SIGTRAP, sig)
     };
     deliver(stop(tf, ((sig as i32) << 8) | 0x7f, i, false));
 }
@@ -289,7 +304,7 @@ pub fn signal_stop(
 }
 
 pub fn interrupted(t: &Task) -> bool {
-    traced(t) && t.ptrace.interrupt.load(Ordering::Relaxed)
+    traced(t) && t.ptrace.interrupt.load(Ordering::SeqCst)
 }
 
 pub fn is_traced() -> bool {
@@ -300,7 +315,7 @@ pub fn is_traced() -> bool {
 pub fn notify_cont(t: &Task) -> bool {
     let seized = traced(t) && t.ptrace.st.lock().seized;
     if seized {
-        t.ptrace.interrupt.store(true, Ordering::Relaxed);
+        t.ptrace.interrupt.store(true, Ordering::SeqCst);
     }
     seized
 }
@@ -316,36 +331,62 @@ pub fn by_parent(t: &Task) -> bool {
 
 /// Group-stop of a tracee: true if it should then stay job-control stopped.
 pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
-    let seized = current().ptrace.st.lock().seized;
+    let t = current();
+    let seized = {
+        let mut s = t.ptrace.st.lock();
+        if s.seized {
+            // One report for all that was asked (do_jobctl_trap).
+            s.start_stop = false;
+            t.ptrace.interrupt.store(false, Ordering::SeqCst);
+        }
+        s.seized
+    };
     let ev = if seized { (EVENT_STOP as i32) << 16 } else { 0 };
     matches!(
-        stop(tf, ((sig as i32) << 8) | 0x7f | ev, info(sig, 0), true),
+        stop(
+            tf,
+            ((sig as i32) << 8) | 0x7f | ev,
+            notice(sig, EVENT_STOP << 8 | sig),
+            true
+        ),
         Resume::Listen
     )
 }
 
+/// What `pending_traps` did.
+pub enum Trap {
+    /// Nothing was asked for.
+    None,
+    /// A stop, now over.
+    Done,
+    /// A stop, and it should now stay job-control stopped.
+    Listen,
+}
+
 /// PTRACE_EVENT_STOP traps requested by INTERRUPT, SIGCONT or auto-attach
 /// (seized): with the stop signal in a stopped process (do_jobctl_trap).
-/// True if it should then stay job-control stopped.
-pub fn pending_traps(tf: &mut TrapFrame) -> bool {
+pub fn pending_traps(tf: &mut TrapFrame) -> Trap {
     let t = current();
     if !traced(t) {
-        t.ptrace.interrupt.store(false, Ordering::Relaxed);
-        return false;
+        return Trap::None;
     }
     let start = core::mem::take(&mut t.ptrace.st.lock().start_stop);
-    if !(start | t.ptrace.interrupt.swap(false, Ordering::Relaxed)) {
-        return false;
+    if !(start | t.ptrace.interrupt.swap(false, Ordering::SeqCst)) {
+        return Trap::None;
     }
     let by = signal::stopped_by(&t.process);
     let sig = by.unwrap_or(SIGTRAP);
-    let st = ((((EVENT_STOP << 8) | sig) as i32) << 8) | 0x7f;
-    let r = stop(tf, st, info(sig, 0), by.is_some());
-    if matches!(r, Resume::Listen) {
-        return true;
+    let code = EVENT_STOP << 8 | sig;
+    // A signal given with its end is ignored, as with all events'.
+    match stop(
+        tf,
+        ((code as i32) << 8) | 0x7f,
+        notice(sig, code),
+        by.is_some(),
+    ) {
+        Resume::Listen => Trap::Listen,
+        _ => Trap::Done,
     }
-    deliver(r);
-    false
 }
 
 /// SECCOMP_RET_TRACE: a PTRACE_EVENT_SECCOMP stop with the filter's data,
@@ -362,9 +403,9 @@ pub fn seccomp_stop(tf: &mut TrapFrame, nr: u64, data: u64) -> bool {
     let st = ((((EVENT_SECCOMP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
     let i = Info {
         sys_op: 3, // PTRACE_SYSCALL_INFO_SECCOMP
-        ..info(SIGTRAP, 0)
+        ..notice(SIGTRAP, EVENT_SECCOMP << 8 | SIGTRAP)
     };
-    deliver(stop(tf, st, i, false));
+    stop(tf, st, i, false);
     true
 }
 
@@ -372,7 +413,7 @@ pub fn seccomp_stop(tf: &mut TrapFrame, nr: u64, data: u64) -> bool {
 pub fn event(tf: &mut TrapFrame, ev: u32, msg: u64) {
     current().ptrace.st.lock().event_msg = msg;
     let st = ((((ev << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-    deliver(stop(tf, st, info(SIGTRAP, 0), false));
+    stop(tf, st, notice(SIGTRAP, ev << 8 | SIGTRAP), false);
 }
 
 fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
@@ -384,6 +425,8 @@ fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
         s.exit = None;
     }
     t.ptrace.sys.store(false, Ordering::Relaxed);
+    // What an earlier tracer asked for.
+    t.ptrace.interrupt.store(false, Ordering::SeqCst);
     t.ptrace.traced.store(true, Ordering::Relaxed);
     tracer.tracees.lock().push(t.clone());
     // One in a stop has it told to the tracer.
@@ -455,6 +498,14 @@ pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
     Some(ev)
 }
 
+/// The vfork child `tid` has let its parent go on.
+pub fn vfork_done(tf: &mut TrapFrame, tid: u32) {
+    let t = current();
+    if traced(t) && t.ptrace.st.lock().options & O_TRACEVFORKDONE != 0 {
+        event(tf, EVENT_VFORK_DONE, tid as u64);
+    }
+}
+
 /// Successful execve.
 pub fn on_exec(tf: &mut TrapFrame) {
     let t = current();
@@ -520,12 +571,22 @@ pub fn tracer_exited(p: &Process) {
     }
 }
 
-/// wait4 support: a ptrace stop or tracee exit to report (tid, status).
-/// `any` is set if some tracee matches `pid`.
-/// `take`: what is told isn't told again.
+/// The ptrace stop of `t` that its tracer hasn't been told of. `take`: what is
+/// told isn't told again.
+pub fn wait_stop(t: &Task, take: bool) -> Option<i32> {
+    let mut s = t.ptrace.st.lock();
+    if !s.stopped || s.reported {
+        return None;
+    }
+    s.reported = take;
+    Some(s.status)
+}
+
+/// wait4 support: a ptrace stop or tracee exit to report (tid, status), of the
+/// newest tracee first. `any` is set if some tracee matches `pid`.
 pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool, take: bool) -> Option<(u32, i32)> {
     let mut v = me.tracees.lock();
-    for i in 0..v.len() {
+    for i in (0..v.len()).rev() {
         let t = &v[i];
         let ok = match pid {
             -1 => true,
@@ -537,18 +598,16 @@ pub fn wait_tracees(me: &Process, pid: i32, any: &mut bool, take: bool) -> Optio
             continue;
         }
         *any = true;
-        let mut s = t.ptrace.st.lock();
-        if let Some(st) = s.exit {
-            drop(s);
+        let exit = t.ptrace.st.lock().exit;
+        if let Some(st) = exit {
             let tid = t.tid;
             if take {
                 v.remove(i);
             }
             return Some((tid, st));
         }
-        if s.stopped && !s.reported {
-            s.reported = take;
-            return Some((t.tid, s.status));
+        if let Some(st) = wait_stop(t, take) {
+            return Some((t.tid, st));
         }
     }
     None
@@ -973,16 +1032,9 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             if !t.ptrace.st.lock().seized {
                 return Err(EIO);
             }
-            if !t.ptrace.st.lock().stopped {
-                t.ptrace.interrupt.store(true, Ordering::Relaxed);
-                // Listening, it sleeps as Stopped.
-                if t.state() == State::Stopped {
-                    t.set_state(State::Interruptible);
-                }
-                if t.state() == State::Interruptible {
-                    wake(&t);
-                }
-            }
+            // In a ptrace stop, for when that is over.
+            t.ptrace.interrupt.store(true, Ordering::SeqCst);
+            signal::rouse(&t);
             return Ok(0);
         }
         _ => {}
