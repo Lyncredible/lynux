@@ -510,16 +510,24 @@ pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
 /// dumpable and, in the same user namespace, its permitted capabilities are
 /// a subset of the caller's.
 pub fn may_access(caller: &Process, target: &Process) -> bool {
-    access_by(caller, target, |c| (c.uid, c.gid))
+    access_by(caller, target, |c| *c)
 }
 
 /// The same by the caller's filesystem ids, as /proc asks
-/// (PTRACE_MODE_FSCREDS).
+/// (PTRACE_MODE_FSCREDS), or in access(2) those it asks for.
 pub fn may_look(caller: &Process, target: &Process) -> bool {
-    access_by(caller, target, |c| (c.fsuid, c.fsgid))
+    let (uid, gid, eff) = crate::fs::perm::fs_ids();
+    access_by(caller, target, |c| Cred {
+        uid,
+        gid,
+        euid: if uid == c.fsuid { c.euid } else { uid },
+        eff,
+        ..*c
+    })
 }
 
-fn access_by(caller: &Process, target: &Process, ids: fn(&Cred) -> (u32, u32)) -> bool {
+/// By what `by` makes of the caller's credentials.
+fn access_by(caller: &Process, target: &Process, by: impl Fn(&Cred) -> Cred) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
     }
@@ -529,14 +537,13 @@ fn access_by(caller: &Process, target: &Process, ids: fn(&Cred) -> (u32, u32)) -
     // One lock at a time (two processes may check each other).
     let cns = caller.ns.lock().user.clone();
     let tns = target.ns.lock().user.clone();
-    let c = *caller.cred.lock();
+    let c = by(&caller.cred.lock());
     if cred_ns_capable(&c, &cns, &tns, CAP_SYS_PTRACE) {
         return true;
     }
     let t = *target.cred.lock();
-    let (uid, gid) = ids(&c);
-    let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == uid)
-        && [t.gid, t.egid, t.sgid].iter().all(|&g| g == gid);
+    let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
+        && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
     // The target may not hold permitted capabilities the caller lacks.
     ids && Arc::ptr_eq(&cns, &tns)
         && t.prm & !c.prm == 0
