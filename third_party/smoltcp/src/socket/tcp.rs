@@ -872,6 +872,9 @@ pub struct Socket<'a> {
     /// ACK or window updates (ie, no data) won't be sent until expiry.
     ack_delay_timer: AckDelayTimer,
 
+    /// Lynux
+    acks: Acks,
+
     /// Used for rate-limiting: No more challenge ACKs will be sent until this instant.
     challenge_ack_timer: Instant,
 
@@ -904,6 +907,131 @@ pub struct Socket<'a> {
 }
 
 const DEFAULT_MSS: usize = 536;
+
+/// Lynux: when data is acknowledged (Linux's icsk_ack): at once at first, then
+/// after a while, or when all was read.
+#[derive(Debug, Clone, Copy)]
+struct Acks {
+    /// So many more go at once,
+    quick: u8,
+    /// but if it is a conversation: data went out soon after some came.
+    pingpong: bool,
+    /// Small segments since the last one, 2 at most.
+    pushed: u8,
+    /// How long they wait, and for how long at most (TCP_DELACK_MAX_US).
+    ato: Duration,
+    max: Duration,
+    /// When data last came.
+    last: Option<Instant>,
+    /// The size of the peer's full segments, as far as known, and the last
+    /// one's.
+    seg: usize,
+    last_seg: usize,
+}
+
+const ATO_MIN: Duration = Duration::from_millis(40);
+
+impl Default for Acks {
+    fn default() -> Self {
+        Acks {
+            quick: 0,
+            pingpong: false,
+            pushed: 0,
+            ato: Duration::ZERO,
+            max: Duration::from_millis(200),
+            last: None,
+            seg: DEFAULT_MSS,
+            last_seg: 0,
+        }
+    }
+}
+
+impl Acks {
+    /// tcp_incr_quickack.
+    fn hurry(&mut self, window: usize) {
+        let n = (window / (2 * self.seg)).clamp(0, 16) as u8;
+        self.quick = self.quick.max(if n == 0 { 2 } else { n });
+    }
+
+    /// What had come already came again (tcp_enter_quickack_mode).
+    fn again(&mut self, window: usize) {
+        self.hurry(window);
+        self.pingpong = false;
+        self.ato = ATO_MIN;
+    }
+
+    /// `len` bytes came (tcp_event_data_recv); `end`: with PSH or FIN.
+    /// `opts`: the length of the TCP options.
+    fn received(
+        &mut self,
+        now: Instant,
+        (len, opts): (usize, usize),
+        end: bool,
+        window: usize,
+        rto: Duration,
+    ) {
+        // tcp_measure_rcv_mss.
+        let last = core::mem::take(&mut self.last_seg);
+        if len >= self.seg {
+            self.seg = len;
+            // Likely the end of what was written.
+            if end {
+                self.pushed = self.pushed.max(1);
+            }
+        } else {
+            if len + opts >= DEFAULT_MSS || len + opts >= 88 && !end {
+                self.last_seg = len;
+            }
+            if self.last_seg == len && last == len {
+                self.seg = len;
+            } else {
+                self.pushed = (self.pushed + 1).min(2);
+            }
+        }
+        let since = self.last.map_or(Duration::ZERO, |t| now - t);
+        if self.ato == Duration::ZERO {
+            self.hurry(window);
+            self.ato = ATO_MIN;
+        } else if since <= ATO_MIN / 2 {
+            self.ato = self.ato / 2 + ATO_MIN / 2;
+        } else if since < self.ato {
+            self.ato = (self.ato / 2 + since).min(rto);
+        } else if since > rto {
+            self.hurry(window);
+        }
+        self.last = Some(now);
+    }
+
+    /// A segment goes out, with news if `due` (tcp_event_ack_sent).
+    fn sent(&mut self, due: bool) {
+        if due && self.quick > 0 {
+            self.quick -= 1;
+            if self.quick == 0 {
+                self.ato = ATO_MIN;
+            }
+        }
+        self.pushed = 0;
+    }
+
+    /// Whether they go at once (tcp_in_quickack_mode).
+    fn at_once(&self) -> bool {
+        self.quick > 0 && !self.pingpong
+    }
+
+    /// When the next one goes (tcp_send_delayed_ack).
+    fn delay(&self, srtt: Option<Duration>) -> Duration {
+        let mut d = self.ato;
+        if d > ATO_MIN {
+            let max = match self.pingpong || self.pushed > 0 {
+                true => 200,
+                false => 500,
+            };
+            let max = Duration::from_millis(max);
+            d = d.min(srtt.map_or(max, |r| max.min(r.max(ATO_MIN))));
+        }
+        d.min(self.max)
+    }
+}
 
 /// Minimum MSS we accept from the remote, same value as Linux's `TCP_MIN_SND_MSS`.
 /// Without it, a peer advertising a tiny MSS could force segments to carry little
@@ -992,6 +1120,7 @@ impl<'a> Socket<'a> {
             tail_high: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
+            acks: Acks::default(),
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
@@ -1220,6 +1349,40 @@ impl<'a> Socket<'a> {
     /// By default, the ACK delay is set to 10ms.
     pub fn set_ack_delay(&mut self, duration: Option<Duration>) {
         self.ack_delay = duration
+    }
+
+    /// Lynux: TCP_DELACK_MAX_US.
+    pub fn set_ack_delay_max(&mut self, max: Duration) {
+        self.acks.max = max;
+    }
+
+    /// Lynux: TCP_QUICKACK, as set (__tcp_sock_set_quickack).
+    pub fn set_quick_acks(&mut self, val: i32) {
+        self.acks.pingpong = val == 0;
+        if val != 0
+            && matches!(self.state, State::Established | State::CloseWait)
+            && self.ack_to_transmit()
+        {
+            self.acks.pushed = self.acks.pushed.max(1);
+            self.ack_what_was_read(1);
+            self.acks.pingpong = val & 1 == 0;
+        }
+    }
+
+    /// Lynux: TCP_QUICKACK, as told.
+    pub fn quick_acks(&self) -> bool {
+        !self.acks.pingpong
+    }
+
+    /// Lynux: `n` bytes were read: if that was all, small segments are
+    /// acknowledged now (tcp_cleanup_rbuf).
+    fn ack_what_was_read(&mut self, n: usize) {
+        let small = self.acks.pushed > 1 || self.acks.pushed > 0 && !self.acks.pingpong;
+        if self.ack_to_transmit()
+            && (self.immediate_ack_to_transmit() || n > 0 && small && self.rx_buffer.is_empty())
+        {
+            self.ack_delay_timer = AckDelayTimer::Immediate;
+        }
     }
 
     /// Enable or disable Nagle's Algorithm.
@@ -1510,6 +1673,10 @@ impl<'a> Socket<'a> {
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
+        self.acks = Acks {
+            max: self.acks.max,
+            ..Acks::default()
+        };
         self.challenge_ack_timer = Instant::from_secs(0);
         self.keep_at = None;
         self.unheard_since = None;
@@ -2102,6 +2269,7 @@ impl<'a> Socket<'a> {
             // As much is there.
             self.rx_buffer.dequeue_allocated(off);
             self.remote_seq_no += off;
+            self.ack_what_was_read(off);
             self.pass_mark();
         }
         (n, mark == Some(next))
@@ -2343,6 +2511,8 @@ impl<'a> Socket<'a> {
         // to be received.
         reply_repr.seq_number = self.remote_last_seq;
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
+        let due = self.ack_to_transmit();
+        self.acks.sent(due);
         self.remote_last_ack = reply_repr.ack_number;
 
         // From RFC 1323:
@@ -2703,6 +2873,7 @@ impl<'a> Socket<'a> {
                             TcpControl::None | TcpControl::Psh | TcpControl::Fin
                         )
                     {
+                        self.acks.again(self.rx_buffer.window());
                         return Some(self.ack_reply(ip_repr, repr));
                     }
 
@@ -2902,6 +3073,10 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::CloseWait);
+                self.acks.pingpong = true;
+                if payload.is_empty() {
+                    self.ack_soon(cx.now());
+                }
             }
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
@@ -2916,6 +3091,7 @@ impl<'a> Socket<'a> {
             // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
             // if they also acknowledge our FIN.
             (State::FinWait1, TcpControl::Fin) => {
+                self.ack_delay_timer = AckDelayTimer::Immediate;
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 if ack_of_fin {
@@ -2930,6 +3106,7 @@ impl<'a> Socket<'a> {
 
             // FIN packets in FIN-WAIT-2 state change it to TIME-WAIT.
             (State::FinWait2, TcpControl::Fin) => {
+                self.ack_delay_timer = AckDelayTimer::Immediate;
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::TimeWait);
@@ -3259,28 +3436,13 @@ impl<'a> Socket<'a> {
         }
 
         // Handle delayed acks
-        if let Some(ack_delay) = self.ack_delay
-            && self.ack_to_transmit()
-        {
-            self.ack_delay_timer = match self.ack_delay_timer {
-                AckDelayTimer::Idle => {
-                    tcp_trace!("starting delayed ack timer");
-                    AckDelayTimer::Waiting(cx.now() + ack_delay)
-                }
-                AckDelayTimer::Waiting(_) if self.immediate_ack_to_transmit() => {
-                    tcp_trace!("delayed ack timer already started, forcing expiry");
-                    AckDelayTimer::Immediate
-                }
-                timer @ AckDelayTimer::Waiting(_) => {
-                    tcp_trace!("waiting until delayed ack timer expires");
-                    timer
-                }
-                AckDelayTimer::Immediate => {
-                    tcp_trace!("delayed ack timer already force-expired");
-                    AckDelayTimer::Immediate
-                }
-            };
-        }
+        let end = !matches!(repr.control, TcpControl::None);
+        let window = self.rx_buffer.window();
+        let rto = self.rtte.retransmission_timeout();
+        let opts = if repr.timestamp.is_some() { 12 } else { 0 };
+        self.acks
+            .received(cx.now(), (payload_len, opts), end, window, rto);
+        self.ack_soon(cx.now());
 
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
@@ -3452,6 +3614,33 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: acknowledge what came, now or later (__tcp_ack_snd_check).
+    fn ack_soon(&mut self, now: Instant) {
+        if self.ack_delay.is_some() && self.ack_to_transmit() {
+            let srtt = (self.stats.srtt > 0).then(|| Duration::from_micros(self.stats.srtt as u64));
+            let delay = self.acks.delay(srtt);
+            let at = now + delay;
+            self.ack_delay_timer = match self.ack_delay_timer {
+                _ if self.acks.at_once() || self.immediate_ack_to_transmit() => {
+                    AckDelayTimer::Immediate
+                }
+                AckDelayTimer::Idle => {
+                    tcp_trace!("starting delayed ack timer");
+                    AckDelayTimer::Waiting(at)
+                }
+                AckDelayTimer::Waiting(t) if t <= now + delay / 4 => AckDelayTimer::Immediate,
+                AckDelayTimer::Waiting(t) => {
+                    tcp_trace!("waiting until delayed ack timer expires");
+                    AckDelayTimer::Waiting(t.min(at))
+                }
+                AckDelayTimer::Immediate => {
+                    tcp_trace!("delayed ack timer already force-expired");
+                    AckDelayTimer::Immediate
+                }
+            };
+        }
+    }
+
     fn ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
             remote_last_ack < self.remote_seq_no + self.rx_buffer.len()
@@ -3468,11 +3657,11 @@ impl<'a> Socket<'a> {
     ///
     /// Note that the RFC above only says "at least 2*RMSS bytes", which is not a hard requirement.
     /// In practice, we follow the Linux kernel's empirical value of sending an ACK for every RMSS
-    /// byte of new data. For details, see
+    /// byte of new data (Lynux: as large as its segments are). For details, see
     /// <https://elixir.bootlin.com/linux/v6.11.4/source/net/ipv4/tcp_input.c#L5747>.
     fn immediate_ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_buffer.len()
+            remote_last_ack + self.acks.seg < self.remote_seq_no + self.rx_buffer.len()
         } else {
             false
         }
@@ -3953,6 +4142,27 @@ impl<'a> Socket<'a> {
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
         self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
+
+        // Lynux: one that waited in vain for data to go with it
+        // (tcp_delack_timer_handler).
+        if repr.payload.is_empty()
+            && self.ack_to_transmit()
+            && matches!(self.ack_delay_timer, AckDelayTimer::Waiting(t) if t <= cx.now())
+        {
+            let rto = self.rtte.retransmission_timeout();
+            self.acks.ato = match self.acks.pingpong {
+                true => ATO_MIN,
+                false => (self.acks.ato * 2).min(rto),
+            };
+            self.acks.pingpong = false;
+        }
+        let due = self.ack_to_transmit();
+        self.acks.sent(due);
+        if !repr.payload.is_empty()
+            && (self.acks.last).is_some_and(|t| cx.now() - t < self.acks.ato)
+        {
+            self.acks.pingpong = true;
+        }
 
         // Reset delayed-ack timer
         match self.ack_delay_timer {
