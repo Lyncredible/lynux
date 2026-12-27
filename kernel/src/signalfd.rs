@@ -3,7 +3,7 @@ use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::current;
-use crate::task::signal::{SIGCHLD, SIGKILL, SIGSTOP, bit, sigchld_info};
+use crate::task::signal::{SIGCHLD, SIGKILL, SIGSTOP, bit};
 use crate::task::wait::{WaitError, wait_event};
 use alloc::sync::Arc;
 
@@ -102,29 +102,26 @@ impl Node for SignalFd {
             rec[0..4].copy_from_slice(&s.to_le_bytes()); // ssi_signo
             if let Some(i) = timer {
                 let (code, a, b, value) = crate::task::signal::info_fields(i);
+                // SIL_POLL: SIGPOLL's, or by si_code (other exit signals).
+                let poll = matches!(i, crate::task::signal::Info::Sender(x)
+                    if x.poll || s != SIGCHLD && (1..=6).contains(&code));
                 rec[8..12].copy_from_slice(&code.to_le_bytes());
                 if let crate::task::signal::Info::Timer(_) = i {
                     rec[24..28].copy_from_slice(&a.to_le_bytes()); // ssi_tid
                     rec[32..36].copy_from_slice(&b.to_le_bytes()); // ssi_overrun
-                } else if let crate::task::signal::Info::Sender(s) = i
-                    && s.poll
-                {
-                    // SIGPOLL: ssi_fd and ssi_band only.
+                } else if poll {
+                    // ssi_fd and ssi_band only.
                     rec[20..24].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_fd
                     rec[28..32].copy_from_slice(&a.to_le_bytes()); // ssi_band
                 } else {
                     rec[12..16].copy_from_slice(&a.to_le_bytes()); // ssi_pid
                     rec[16..20].copy_from_slice(&b.to_le_bytes()); // ssi_uid
                 }
-                if !matches!(i, crate::task::signal::Info::Sender(s) if s.poll) {
+                if s == SIGCHLD && code > 0 {
+                    rec[40..44].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_status
+                } else if !poll {
                     rec[44..48].copy_from_slice(&(value as i32).to_le_bytes()); // ssi_int
                     rec[48..56].copy_from_slice(&value.to_le_bytes()); // ssi_ptr
-                }
-            } else if s == SIGCHLD {
-                if let Some((code, pid, status)) = sigchld_info(&t.process) {
-                    rec[8..12].copy_from_slice(&code.to_le_bytes());
-                    rec[12..16].copy_from_slice(&pid.to_le_bytes());
-                    rec[40..44].copy_from_slice(&status.to_le_bytes());
                 }
             } else {
                 rec[8..12].copy_from_slice(&0i32.to_le_bytes()); // SI_USER

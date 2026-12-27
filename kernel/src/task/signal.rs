@@ -376,7 +376,7 @@ fn job_control(p: &Arc<Process>, sig: u32) {
             was
         };
         if was {
-            notify_parent(p, SIGCHLD);
+            notify_parent(p, (6, SIGCONT as i32));
         }
     }
     if STOP_SET & bit(sig) != 0 {
@@ -546,9 +546,9 @@ pub fn sender(target: &Process, code: i32) -> Sender {
     }
 }
 
-/// Fill a 128-byte siginfo_t for `sig` being delivered (SIGCHLD and timer
-/// details; SI_USER otherwise).
-pub fn fill_siginfo(p: &Process, sig: u32, info: Option<Info>, fault: Option<Fault>, b: &mut [u8]) {
+/// Fill a 128-byte siginfo_t for `sig` being delivered (its queued details;
+/// SI_USER otherwise).
+pub fn fill_siginfo(sig: u32, info: Option<Info>, fault: Option<Fault>, b: &mut [u8]) {
     b[..128].fill(0);
     b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
     if let Some(f) = fault {
@@ -567,14 +567,6 @@ pub fn fill_siginfo(p: &Process, sig: u32, info: Option<Info>, fault: Option<Fau
         b[16..20].copy_from_slice(&a.to_le_bytes());
         b[20..24].copy_from_slice(&b2.to_le_bytes());
         b[24..32].copy_from_slice(&value.to_le_bytes());
-    } else if sig == SIGCHLD {
-        if let Some((code, pid, status)) = sigchld_info(p) {
-            // The child's number in the receiver's namespace.
-            let pid = p.ns.lock().pid.nr(pid);
-            b[8..12].copy_from_slice(&code.to_le_bytes());
-            b[16..20].copy_from_slice(&pid.to_le_bytes());
-            b[24..28].copy_from_slice(&status.to_le_bytes());
-        }
     }
 }
 
@@ -686,40 +678,51 @@ pub fn kill_pid(pid: i32, sig: u32) -> KResult<()> {
     if any { Ok(()) } else { Err(EPERM) }
 }
 
-pub fn notify_parent(p: &Arc<Process>, sig: u32) {
+/// SIGCHLD to `to`, the parent or tracer of `p`: its thread `tid` stopped or
+/// went on. `what`: si_code and si_status (do_notify_parent_cldstop).
+pub fn tell_stop(to: &Arc<Process>, p: &Process, tid: u32, what: (i32, i32)) {
+    let a = to.sig.lock().actions[SIGCHLD as usize];
+    if a.handler != SIG_IGN && a.flags & SA_NOCLDSTOP == 0 {
+        let _ = send_process_info(to, SIGCHLD, Some(child_info(to, p, tid, what)));
+    }
+}
+
+/// A child's siginfo for `to`.
+fn child_info(to: &Process, p: &Process, tid: u32, (code, status): (i32, i32)) -> Sender {
+    let ns = to.ns.lock().clone();
+    Sender {
+        code,
+        pid: ns.pid.nr(tid),
+        uid: ns.user.munge(p.cred.lock().uid, false),
+        value: status as u32 as u64,
+        poll: false,
+    }
+}
+
+/// Tell the parent of `p` that it stopped or goes on (`what`: as
+/// `tell_stop`'s).
+fn notify_parent(p: &Arc<Process>, what: (i32, i32)) {
     if let Some(parent) = p.parent() {
-        let a = parent.sig.lock().actions[SIGCHLD as usize];
-        let nocldstop = a.flags & SA_NOCLDSTOP != 0;
-        let is_exit = p.zombie.lock().is_some();
-        if is_exit || !nocldstop {
-            send_process(&parent, sig);
-        }
+        tell_stop(&parent, p, p.pid, what);
         parent.child_changed();
     }
 }
 
-/// SIGCHLD details (si_code, si_pid, si_status) from the first child with a
-/// reportable state change (no per-signal siginfo queue is kept).
-pub fn sigchld_info(p: &Process) -> Option<(i32, u32, i32)> {
-    for c in p.children.lock().iter() {
-        if let Some(st) = *c.zombie.lock() {
-            let (code, status) = if st & 0x7f == 0 {
-                (1, (st >> 8) & 0xff) // CLD_EXITED
-            } else if st & 0x80 != 0 {
-                (3, st & 0x7f) // CLD_DUMPED
-            } else {
-                (2, st & 0x7f) // CLD_KILLED
-            };
-            return Some((code, c.pid, status));
-        }
-        match *c.event.lock() {
-            _ if c.ending() => {}
-            ChildEvent::Stopped(sig) => return Some((5, c.pid, sig)),
-            ChildEvent::Continued => return Some((6, c.pid, SIGCONT as i32)),
-            _ => {}
-        }
+/// `p` ended with wait status `st`: `sig` to `parent` (do_notify_parent).
+pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, sig: u32, st: i32) {
+    let what = if st & 0x7f == 0 {
+        (1, (st >> 8) & 0xff) // CLD_EXITED
+    } else if st & 0x80 != 0 {
+        (3, st & 0x7f) // CLD_DUMPED
+    } else {
+        (2, st & 0x7f) // CLD_KILLED
+    };
+    // A child can't kill or stop the init of a PID namespace.
+    let spared = matches!(sig, SIGKILL | SIGSTOP) && crate::syscall::proc::is_ns_init(parent);
+    if !spared {
+        let _ = send_process_info(parent, sig, Some(child_info(parent, p, p.pid, what)));
     }
-    None
+    parent.child_changed();
 }
 
 /// The largest signal frame (AT_MINSIGSTKSZ): FPU/XSAVE state with its
@@ -1043,7 +1046,7 @@ pub fn rejoin_stop(t: &Arc<Task>) {
 /// traces it and hears by ptrace. False if the stop is over already.
 pub fn join_stop(t: &Task) -> bool {
     let p = t.process.clone();
-    let tell = {
+    let (tell, sig) = {
         let mut s = p.stopping.lock();
         if !t.stop.swap(false, Ordering::SeqCst) {
             return false;
@@ -1060,10 +1063,10 @@ pub fn join_stop(t: &Task) -> bool {
         if tell {
             *p.event.lock() = ChildEvent::Stopped(s.0 as i32);
         }
-        tell
+        (tell, s.0)
     };
     if tell {
-        notify_parent(&p, SIGCHLD);
+        notify_parent(&p, (5, sig as i32));
     }
     true
 }
@@ -1205,7 +1208,6 @@ fn setup_frame(
     put(&mut buf, MCTX_OFF + 184, fp);
     put(&mut buf, MASK_OFF, mask);
     fill_siginfo(
-        &t.process,
         sig,
         timer,
         fault,

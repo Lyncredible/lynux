@@ -205,7 +205,13 @@ fn stop_inner(status: i32, info: Info, group: bool) -> Resume {
         tr
     };
     tracer.child_changed();
-    signal::send_process(&tracer, SIGCHLD);
+    // CLD_STOPPED of a stop by job control or PTRACE_EVENT_STOP, else
+    // CLD_TRAPPED (do_notify_parent_cldstop).
+    let told = match group || status >> 16 == EVENT_STOP as i32 {
+        true => (5, signal::stopped_by(&t.process).unwrap_or(0) as i32),
+        false => (4, (status >> 8) & 0x7f),
+    };
+    signal::tell_stop(&tracer, &t.process, t.tid, told);
     drop(tracer);
     let r = loop {
         let irq = crate::sync::irq_save();
@@ -472,7 +478,7 @@ fn detach(t: &Arc<Task>, sig: u32) {
 
 /// clone(): auto-attach the child if the tracer asked for this kind of event.
 /// Returns the event to report from the parent once the child is running.
-pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
+pub fn on_clone(child: &Arc<Task>, flags: u64, sig: u32) -> Option<u32> {
     let me = current();
     if !traced(me) {
         return None;
@@ -484,7 +490,7 @@ pub fn on_clone(child: &Arc<Task>, flags: u64) -> Option<u32> {
     let thread = flags & crate::syscall::proc::CLONE_THREAD != 0;
     let (opt, ev) = if flags & crate::syscall::proc::CLONE_VFORK != 0 {
         (O_TRACEVFORK, EVENT_VFORK)
-    } else if !thread && flags & 0xff == SIGCHLD as u64 {
+    } else if !thread && sig == SIGCHLD {
         (O_TRACEFORK, EVENT_FORK)
     } else {
         (O_TRACECLONE, EVENT_CLONE)
@@ -775,14 +781,6 @@ fn siginfo(t: &Task) -> [u8; 128] {
     b[8..12].copy_from_slice(&s.si_code.to_le_bytes());
     b[16..24].copy_from_slice(&s.si_addr.to_le_bytes());
     b[24..32].copy_from_slice(&s.si_value.to_le_bytes());
-    // A kernel SIGCHLD (no queued sender details).
-    if s.si_signo == SIGCHLD && s.si_code == 0 && s.si_addr == 0 {
-        if let Some((code, pid, status)) = signal::sigchld_info(&t.process) {
-            b[8..12].copy_from_slice(&code.to_le_bytes());
-            b[16..20].copy_from_slice(&pid.to_le_bytes());
-            b[24..28].copy_from_slice(&status.to_le_bytes());
-        }
-    }
     b
 }
 
