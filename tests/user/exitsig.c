@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -57,7 +58,27 @@ static void stat8(const char *w, int p) {
     printf("  %s has %d\n", w, atoi(q));
 }
 static void execs(void) { usleep(20000), execl("/proc/self/exe", "x", "exit", NULL); }
+static void sleeps(void) { usleep(50000); }
+// The new image of a parent.
+static int after(char **v) {
+    kids[0] = atoi(v[2]), sigfillset(&all), setvbuf(stdout, 0, _IONBF, 0);
+    usleep(80000), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), puts("");
+    kid(1, SIGUSR1, quit), sigs("a child since"), waitpid(-1, 0, __WALL);
+    return 0;
+}
+static void by_init(void) {
+    static const int s[] = {SIGKILL, SIGSTOP, SIGTERM, SIGUSR1};
+    if (getpid() != 1) return;
+    sigset_t m;
+    sigemptyset(&m), sigprocmask(SIG_SETMASK, &m, 0);
+    for (int i = 0; i < 4; i++) { int st, p = kid(0, s[i], quit); printf("  init, with %d: waits %d\n", s[i], waitpid(-1, &st, __WALL) == p); }
+}
+static void by_other(void) {
+    sigset_t m;
+    sigemptyset(&m), sigprocmask(SIG_SETMASK, &m, 0), kid(0, SIGKILL, quit), usleep(50000), puts("  alive");
+}
 int main(int c, char **v) {
+    if (c > 2) return after(v);
     if (c > 1) return 4;
     setvbuf(stdout, 0, _IONBF, 0);
     if (fork()) { int st; while (wait(&st) > 0); return 0; }
@@ -94,6 +115,25 @@ int main(int c, char **v) {
     kid(0, SIGCHLD, quit), waitpid(kids[0], 0, 0), sigs("signals");
     puts("case: exec");
     kid(0, SIGUSR1, execs), usleep(100000), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), puts("");
+    puts("case: the parent execs");
+    for (int i = 0; i < 2; i++) {
+        int p = fork(), st;
+        if (!p) { char b[20]; sprintf(b, "%d", kid(0, i ? SIGCHLD : SIGUSR1, sleeps)), execl("/proc/self/exe", "x", "after", b, NULL); }
+        waitpid(p, &st, 0), printf("  it ended with %x\n", st), sigs("signals");
+    }
+    puts("case: signals that kill or stop");
+    int q = kid(0, CLONE_NEWPID | SIGCHLD, by_init), st;
+    printf("  init ended with %x\n", (waitpid(q, &st, 0), st));
+    q = kid(0, SIGCHLD, by_other), printf("  another ended with %x\n", (waitpid(q, &st, 0), st)), sigs("signals");
+    puts("case: signalfd");
+    int sfd = signalfd(-1, &all, SFD_NONBLOCK);
+    int fs[] = {SIGCHLD, SIGUSR1, SIGRTMIN};
+    for (int i = 0; i < 3; i++) {
+        struct signalfd_siginfo f;
+        kid(0, fs[i], quit), usleep(20000), memset(&f, 0, sizeof f), read(sfd, &f, sizeof f), waitpid(-1, 0, __WALL);
+        printf("  %d code %d pid %s uid %d status %d int %d fd %d band %s\n", f.ssi_signo, f.ssi_code, who(f.ssi_pid), f.ssi_uid, f.ssi_status, f.ssi_int, f.ssi_fd, who(f.ssi_band));
+    }
+    close(sfd);
     puts("case: ignored");
     signal(SIGCHLD, SIG_IGN), kid(0, SIGCHLD, quit), kid(1, SIGUSR1, quit), usleep(20000), sigs("signals"), printf("  waits:"), waits(0), waits(__WALL), waits(__WALL), puts("");
     signal(SIGCHLD, SIG_DFL), signal(SIGUSR1, SIG_IGN), kid(1, SIGUSR1, quit), usleep(20000), sigs("signals"), printf("  waits:"), waits(__WALL), puts(""), signal(SIGUSR1, SIG_DFL);
@@ -105,7 +145,7 @@ int main(int c, char **v) {
     sa.sa_flags = SA_NOCLDSTOP, sigaction(SIGCHLD, &sa, 0), kid(0, SIGCHLD, hold2), usleep(20000), kill(kids[0], SIGSTOP), sigs("stopped"), kill(kids[0], SIGCONT), sigs("continued"), kill(kids[0], SIGKILL), sigs("killed"), waitpid(-1, 0, 0);
     sa.sa_flags = 0, sa.sa_handler = SIG_IGN, sigaction(SIGCHLD, &sa, 0), kid(0, SIGCHLD, hold2), usleep(20000), kill(kids[0], SIGSTOP), sigs("ignored, stopped"), printf("  waits:"), waits(WUNTRACED), puts(""), kill(kids[0], SIGKILL), usleep(20000), sigaction(SIGCHLD, &dfl, 0), sigs("killed");
     puts("case: CLONE_PARENT");
-    pipe(fd), kid(0, SIGUSR1, sibling), read(fd[0], &kids[1], 4), stat8("first", kids[0]), stat8("second", kids[1]), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), waits(__WCLONE), puts("");
+    pipe(fd), kid(0, SIGRTMIN, sibling), read(fd[0], &kids[1], 4), stat8("first", kids[0]), stat8("second", kids[1]), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), waits(__WCLONE), puts("");
     kid(0, 200, hold2), stat8("200", kids[0]), kill(kids[0], SIGKILL), waitpid(kids[0], 0, __WALL), stat8("self", getpid());
     puts("case: traced");
     kid(0, SIGUSR1, hold2), usleep(20000), ptrace(PTRACE_SEIZE, kids[0], 0, 0), kill(kids[0], SIGWINCH), sigs("a signal"), printf("  waits:"), waits(0), puts("");

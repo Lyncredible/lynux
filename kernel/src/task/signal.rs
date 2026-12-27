@@ -708,9 +708,8 @@ fn notify_parent(p: &Arc<Process>, what: (i32, i32)) {
     }
 }
 
-/// `p` ended with wait status `st`: its exit signal to `parent`
-/// (do_notify_parent).
-pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, st: i32) {
+/// `p` ended with wait status `st`: `sig` to `parent` (do_notify_parent).
+pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, sig: u32, st: i32) {
     let what = if st & 0x7f == 0 {
         (1, (st >> 8) & 0xff) // CLD_EXITED
     } else if st & 0x80 != 0 {
@@ -718,8 +717,11 @@ pub fn notify_exit(p: &Arc<Process>, parent: &Arc<Process>, st: i32) {
     } else {
         (2, st & 0x7f) // CLD_KILLED
     };
-    let sig = p.exit_signal.load(Ordering::Relaxed);
-    let _ = send_process_info(parent, sig, Some(child_info(parent, p, p.pid, what)));
+    // A child can't kill or stop the init of a PID namespace.
+    let spared = matches!(sig, SIGKILL | SIGSTOP) && crate::syscall::proc::is_ns_init(parent);
+    if !spared {
+        let _ = send_process_info(parent, sig, Some(child_info(parent, p, p.pid, what)));
+    }
     parent.child_changed();
 }
 

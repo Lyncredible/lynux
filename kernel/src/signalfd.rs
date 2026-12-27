@@ -102,14 +102,15 @@ impl Node for SignalFd {
             rec[0..4].copy_from_slice(&s.to_le_bytes()); // ssi_signo
             if let Some(i) = timer {
                 let (code, a, b, value) = crate::task::signal::info_fields(i);
+                // SIL_POLL: SIGPOLL's, or by si_code (other exit signals).
+                let poll = matches!(i, crate::task::signal::Info::Sender(x)
+                    if x.poll || s != SIGCHLD && (1..=6).contains(&code));
                 rec[8..12].copy_from_slice(&code.to_le_bytes());
                 if let crate::task::signal::Info::Timer(_) = i {
                     rec[24..28].copy_from_slice(&a.to_le_bytes()); // ssi_tid
                     rec[32..36].copy_from_slice(&b.to_le_bytes()); // ssi_overrun
-                } else if let crate::task::signal::Info::Sender(s) = i
-                    && s.poll
-                {
-                    // SIGPOLL: ssi_fd and ssi_band only.
+                } else if poll {
+                    // ssi_fd and ssi_band only.
                     rec[20..24].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_fd
                     rec[28..32].copy_from_slice(&a.to_le_bytes()); // ssi_band
                 } else {
@@ -118,7 +119,7 @@ impl Node for SignalFd {
                 }
                 if s == SIGCHLD && code > 0 {
                     rec[40..44].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_status
-                } else if !matches!(i, crate::task::signal::Info::Sender(s) if s.poll) {
+                } else if !poll {
                     rec[44..48].copy_from_slice(&(value as i32).to_le_bytes()); // ssi_int
                     rec[48..56].copy_from_slice(&value.to_le_bytes()); // ssi_ptr
                 }

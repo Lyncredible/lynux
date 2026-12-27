@@ -182,11 +182,17 @@ fn do_clone(
             me.process.sid(),
         );
         p.parent_tid.store(me.tid, Ordering::Relaxed);
-        let sig = match flags & CLONE_PARENT {
-            0 => sig,
-            _ => me.process.exit_signal.load(Ordering::Relaxed),
+        let from = &me.process;
+        let (sig, id) = match flags & CLONE_PARENT {
+            0 => (sig, &from.exec_id),
+            _ => (
+                from.exit_signal.load(Ordering::Relaxed),
+                &from.parent_exec_id,
+            ),
         };
         p.exit_signal.store(sig, Ordering::Relaxed);
+        p.parent_exec_id
+            .store(id.load(Ordering::Relaxed), Ordering::Relaxed);
         p.sig.lock().actions = me.process.sig.lock().actions;
         *p.cgroup.lock() = cgroup.clone();
         *p.rlimits.lock() = *me.process.rlimits.lock();
@@ -642,6 +648,8 @@ fn exec_commit(
     me.process
         .exit_signal
         .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);
+    // Before it gains privileges: signals its children were given for it stop.
+    me.process.exec_id.fetch_add(1, Ordering::Release);
     super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
     crate::task::cred::exec(&me.process, *next);
     me.process.exec_task.store(0, Ordering::Release);
