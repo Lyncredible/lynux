@@ -64,7 +64,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("2 skipped", output)
 
-    @patch.object(run, "run_qemu", return_value=("ok", run.QEMU_PASS))
+    @patch.object(run, "run_qemu", return_value=("ok", "", run.QEMU_PASS))
     def test_selection(self, boot):
         run.test("offline", "", ["ok"])
         run.test("online", "", ["ok"], live=True)
@@ -78,12 +78,29 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("offline", output)
         self.assertEqual(boot.call_count, 2)
 
-    @patch.object(run, "run_qemu", return_value=("wrong", run.QEMU_PASS))
+    @patch.object(run, "run_qemu", return_value=("wrong", "", run.QEMU_PASS))
     def test_missing_output(self, boot):
         run.test("probe", "", ["expected"])
         code, output = self.invoke()
         self.assertEqual(code, 1)
         self.assertIn("missing=['expected']", output)
+
+    def test_exact_output(self):
+        run.test("probe", "", ["one", "two"])
+
+        def passes(output):
+            with patch.object(run, "run_qemu", return_value=(output, "qemu: warning", run.QEMU_PASS)):
+                return self.invoke()[0] == 0
+
+        self.assertTrue(passes("boot\r\none\r\n\r\ntwo\r\nend\r\n"))
+        between, longer = "one\nmore\ntwo\n", "one\ntwo and more\n"
+        self.assertFalse(passes(between))
+        self.assertFalse(passes(longer))
+        self.assertFalse(passes("not one\ntwo\n"))
+        with patch.object(run, "LOOSE", {"probe"}):
+            self.assertTrue(passes(between))
+            self.assertTrue(passes(longer))
+            self.assertFalse(passes("two\none\n"))
 
 
 if __name__ == "__main__":

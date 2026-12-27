@@ -38,6 +38,11 @@ static void hear(const char *who, int s) {
                 printf("    %s: %s\n", who, err(n));
             return;
         }
+        // QEMU's gateway, with an ICMP error for one we sent.
+        if (f.sin_addr.s_addr == inet_addr("10.0.2.2")) {
+            k--;
+            continue;
+        }
         printf("    %s: %d from %s", who, n, inet_ntoa(f.sin_addr));
         for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
             if (c->cmsg_type == IP_PKTINFO) {
