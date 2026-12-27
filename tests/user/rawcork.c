@@ -32,7 +32,9 @@ static void show(int r, int skip) {
         socklen_t l = sizeof f;
         int n = recvfrom(r, b, sizeof b, 0, (void *)&f, &l);
         if (n < 0) { printf(" err %d", errno); continue; }
-        printf(" [%d from %s: %.*s]", n, inet_ntoa(f.sin_addr), n - skip > 12 ? 12 : n - skip, b + skip);
+        printf(" [%d from %s", n, inet_ntoa(f.sin_addr));
+        if (skip == 20) printf(" to %s", inet_ntoa(*(struct in_addr *)(b + 16)));
+        printf(": %.*s]", n - skip > 12 ? 12 : n - skip, b + skip);
     }
     puts("");
 }
@@ -67,6 +69,25 @@ int main() {
     printf("  bad buffer: %d %d", a, b), show(r, 20);
     b = snd(s, "x", 1, 0, "127.0.0.1");
     printf("  then: %d", b), show(r, 20);
+    char cb[CMSG_SPACE(4)] = {0};
+    struct sockaddr_in one1 = lo("127.0.0.1"), two2 = lo("127.0.0.2");
+    struct iovec v = {"one", 3};
+    struct msghdr m = {&one1, sizeof one1, &v, 1, cb, sizeof cb};
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+    cm->cmsg_level = 0, cm->cmsg_type = IP_TOS, cm->cmsg_len = CMSG_LEN(4), *(int *)CMSG_DATA(cm) = 16;
+    for (int k = 0; k < 2; k++) {
+        cm->cmsg_type = k ? IP_TTL : IP_TOS;
+        for (int i = 0; i < 2; i++) {
+            char h[200];
+            int e1, e2;
+            m.msg_name = i ? &two2 : &one1;
+            if (!i) e1 = e(sendmsg(s, &m, MSG_MORE)), e2 = snd(s, "two", 3, 0, "127.0.0.2");
+            else e1 = snd(s, "two", 3, MSG_MORE, "127.0.0.1"), e2 = e(sendmsg(s, &m, 0));
+            printf("  %s with the %s: %d %d", k ? "TTL" : "TOS", i ? "last" : "first", e1, e2);
+            if (recv(r, h, 200, MSG_PEEK) > 0) printf(" ttl %d tos %d", h[8], h[1]);
+            show(r, 20);
+        }
+    }
     int ttl = 9;
     a = snd(s, "one", 3, MSG_MORE, "127.0.0.1"), setsockopt(s, 0, IP_TTL, &ttl, 4), b = snd(s, "two", 3, 0, "127.0.0.1");
     printf("  TTL changed: %d %d", a, b);
@@ -87,7 +108,9 @@ int main() {
     printf("  own header between: %d %d", a, b), show(r, 20);
     setsockopt(s, 0, IP_HDRINCL, &zero, 4), b = snd(s, "two", 3, 0, "127.0.0.1");
     printf("  then: %d", b), show(r, 20);
-    struct sockaddr_in to = lo("127.0.0.3");
+    struct sockaddr_in to = lo("127.0.0.3"), me = lo("127.0.0.2");
+    a = snd(s, "one", 3, MSG_MORE, "127.0.0.1"), bind(s, (void *)&me, sizeof me), b = snd(s, "two", 3, 0, "127.0.0.1");
+    printf("  bound between: %d %d", a, b), show(r, 20);
     connect(s, (void *)&to, sizeof to);
     a = snd(s, "one", 3, MSG_MORE, 0), b = snd(s, "two", 3, 0, 0);
     printf("  connected: %d %d", a, b), show(r, 20);

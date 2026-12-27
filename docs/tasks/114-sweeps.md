@@ -154,8 +154,11 @@ type x command):
 - [ ] TCP itself differs in what it shows: windows scaled by 3
   (Linux 8), a minimum timeout of 1 s (200 ms). Not kept: the slow start
   threshold, pacing, busy and limited times.
-- [ ] TCP_CC_INFO, TCP_ULP, TCP_FASTOPEN_KEY, TCP_RTO_MAX_MS and
-  TCP_WINDOW_CLAMP's neighbours.
+- [x] Every TCP option takes, refuses and keeps what Linux's does (test
+  `tcpsweep`); TCP_INQ works (`tcpinq`). Both match Linux 7.0.
+- [ ] Of those, repair mode (EPERM), MD5 and AO keys (ENOPROTOOPT), TLS (ENOENT) and
+  zero-copy receives (EINVAL) are refused; TCP_FASTOPEN*, TCP_SAVE_SYN,
+  TCP_TX_DELAY, TCP_NOTSENT_LOWAT and thin streams are kept without effect.
 - [ ] ioctls: FIGETBSZ, FIOQSIZE, FS_IOC_GETVERSION, FS_IOC_FIEMAP's
   EOPNOTSUPP, the filesystem UUID; every ioctl on an O_PATH descriptor is
   EBADF (FIOCLEX too); epoll and urandom give EINVAL for unknown ones;

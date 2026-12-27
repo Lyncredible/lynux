@@ -68,7 +68,8 @@ struct St {
     csum_off: i32,
 }
 
-/// A packet made of several sends (MSG_MORE): where the first said.
+/// A packet made of several sends (MSG_MORE): as the first said, but for
+/// IPv4's addresses.
 struct Corked {
     to: (IpAddress, u8),
     ctl: SendCtl,
@@ -792,7 +793,16 @@ impl SocketOps for RawSocket {
                     self.out(buf, to, &ctl, &flow, nb)?;
                     return Ok(buf.len());
                 }
-                self.fits(&self.st.lock(), buf, dest, &ctl, &flow)?;
+                let st = self.st.lock();
+                if let Some(e) = self.errors.take_if(false) {
+                    return Err(e);
+                }
+                if self.v6 {
+                    // Whatever the socket's is when the packet goes.
+                    ctl.src = Some(self.source(&st, dest, &ctl, &flow)?);
+                }
+                self.fits(&st, buf, dest, &ctl, &flow)?;
+                drop(st);
                 let data = buf.to_vec();
                 *c = Some(Corked {
                     to,
@@ -820,6 +830,11 @@ impl SocketOps for RawSocket {
             c.take()
         };
         if let Some(mut p) = held {
+            if !self.v6 {
+                // The addresses are the last send's.
+                p.ctl.src = Some(self.source(&self.st.lock(), dest, &ctl, &flow)?);
+                (p.to, p.flow) = (to, flow);
+            }
             if !self.v6 && !p.ctl.mc_ttl {
                 // Today's.
                 p.ctl.ttl = match p.to.0.is_multicast() {

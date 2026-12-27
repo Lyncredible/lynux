@@ -79,6 +79,10 @@ pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()>
     }
 }
 
+pub fn is_tcp(s: &dyn SocketOps) -> bool {
+    matches!(domain(s), AF_INET | AF_INET6) && own(s, SO_TYPE) == 1 && own(s, SO_PROTOCOL) == 6
+}
+
 fn own(s: &dyn SocketOps, name: i32) -> i32 {
     s.getsockopt(SOL_SOCKET, name)
         .ok()

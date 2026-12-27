@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 MAGIC = b"LYNXSYMS"
-SIZE = 1 << 20
+SIZE = 3 << 19
 
 
 def main(path):

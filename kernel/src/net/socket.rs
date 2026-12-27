@@ -563,6 +563,32 @@ const TCP_QUICKACK: i32 = 12;
 const TCP_INFO: i32 = 11;
 const TCP_CONGESTION: i32 = 13;
 const TCP_USER_TIMEOUT: i32 = 18;
+const TCP_MD5SIG: i32 = 14;
+const TCP_THIN_LINEAR_TIMEOUTS: i32 = 16;
+const TCP_THIN_DUPACK: i32 = 17;
+const TCP_REPAIR: i32 = 19;
+const TCP_REPAIR_QUEUE: i32 = 20;
+const TCP_QUEUE_SEQ: i32 = 21;
+const TCP_REPAIR_OPTIONS: i32 = 22;
+const TCP_FASTOPEN: i32 = 23;
+const TCP_TIMESTAMP: i32 = 24;
+const TCP_CC_INFO: i32 = 26;
+const TCP_SAVE_SYN: i32 = 27;
+const TCP_SAVED_SYN: i32 = 28;
+const TCP_REPAIR_WINDOW: i32 = 29;
+const TCP_FASTOPEN_CONNECT: i32 = 30;
+const TCP_ULP: i32 = 31;
+const TCP_MD5SIG_EXT: i32 = 32;
+const TCP_FASTOPEN_KEY: i32 = 33;
+const TCP_FASTOPEN_NO_COOKIE: i32 = 34;
+const TCP_ZEROCOPY_RECEIVE: i32 = 35;
+const TCP_INQ: i32 = 36;
+const TCP_TX_DELAY: i32 = 37;
+const TCP_AO_ADD_KEY: i32 = 38;
+const TCP_AO_DEL_KEY: i32 = 39;
+const TCP_AO_INFO: i32 = 40;
+const TCP_AO_GET_KEYS: i32 = 41;
+const TCP_AO_REPAIR: i32 = 42;
 pub const IP_TTL: i32 = 2;
 const IPV6_UNICAST_HOPS: i32 = 16;
 pub const IPV6_FLOWINFO: i32 = 11;
@@ -746,7 +772,11 @@ fn stored_opt(stream: bool, level: i32, name: i32) -> bool {
     match level {
         SOL_SOCKET => matches!(name, 5 | 6 | 9 | 10 | 12 | 13 | 18 | 19 | 29 | 36 | 46 | 60),
         IPPROTO_TCP => {
-            stream && matches!(name, 2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 37 | 44..=46)
+            stream
+                && matches!(
+                    name,
+                    2..=10 | 12 | 13 | 16 | 18 | 23 | 25 | 27 | 30 | 34 | 36 | 37 | 44..=46
+                )
         }
         0 => matches!(name, 1 | 2 | 8 | 10 | 11 | 12 | 13 | 15 | 19 | 20 | 24),
         IPPROTO_IPV6 => matches!(
@@ -826,6 +856,40 @@ fn retrans_to_secs(mut n: u8) -> i32 {
         period += timeout;
     }
     period
+}
+
+/// Whether a TCP socket in this state takes `v` for option `name`, given in
+/// `len` bytes. Repair mode, MD5 and AO keys and ULPs: not here.
+fn check_tcp(st: &St, name: i32, v: i32, len: usize) -> KResult<()> {
+    let connected = st.remote.is_some() && !st.listening;
+    let closed = !connected && !st.listening;
+    // A structure at least that long: there is no such option.
+    let keyed = |size| Err(if len < size { EINVAL } else { ENOPROTOOPT });
+    let fits = match name {
+        TCP_MD5SIG | TCP_MD5SIG_EXT => return keyed(216),
+        TCP_AO_ADD_KEY..=TCP_AO_INFO if connected => return Err(EISCONN),
+        TCP_AO_ADD_KEY => return keyed(288),
+        TCP_AO_DEL_KEY => return keyed(144),
+        TCP_AO_INFO => return keyed(56),
+        TCP_AO_REPAIR => st.listening || len >= 16,
+        TCP_REPAIR | TCP_REPAIR_QUEUE | TCP_REPAIR_WINDOW | TCP_TIMESTAMP => return Err(EPERM),
+        TCP_QUEUE_SEQ => !closed,
+        TCP_REPAIR_OPTIONS => false,
+        TCP_ULP => return Err(ENOENT),
+        TCP_THIN_LINEAR_TIMEOUTS | TCP_THIN_DUPACK | TCP_INQ => matches!(v, 0 | 1),
+        TCP_SAVE_SYN => matches!(v, 0..=2),
+        TCP_FASTOPEN => !connected && v >= 0,
+        TCP_FASTOPEN_CONNECT => closed && matches!(v, 0 | 1),
+        TCP_FASTOPEN_NO_COOKIE => !connected && matches!(v, 0 | 1),
+        TCP_WINDOW_CLAMP => closed || v != 0,
+        TCP_TX_DELAY => (0..1 << 28).contains(&v),
+        _ => true,
+    };
+    match (fits, name) {
+        (false, _) => Err(EINVAL),
+        (true, TCP_AO_REPAIR | TCP_QUEUE_SEQ) => Err(EPERM),
+        _ => Ok(()),
+    }
 }
 
 /// setsockopt for a kept option, validated as Linux does.
@@ -1001,6 +1065,8 @@ struct Conn {
 
 #[derive(Default)]
 struct St {
+    /// TCP_FASTOPEN_KEY
+    fastopen_key: Vec<u8>,
     handle: Option<SocketHandle>,
     port: u16,
     /// Address given to bind (None: any).
@@ -2882,7 +2948,7 @@ impl SocketOps for InetSocket {
             self.errors.put(e);
         }
     }
-    /// tcp_inq_hint: a FIN counts as one byte once the data is read.
+    /// tcp_inq_hint: a FIN counts as one byte.
     fn inq(&self) -> Option<usize> {
         if !self.stream {
             return None;
@@ -2891,7 +2957,7 @@ impl SocketOps for InetSocket {
         let h = st.handle?;
         Some(self.ns.with(|s| {
             let t = s.sockets.get::<tcp::Socket>(h);
-            t.recv_queue().max(t.fin_received() as usize)
+            t.recv_queue() + t.fin_received() as usize
         }))
     }
     /// tcp_ioctl and udp_ioctl.
@@ -2954,7 +3020,13 @@ impl SocketOps for InetSocket {
         }
         if self.stream {
             let (n, a, f) = self.recvfrom(buf, flags, nonblock)?;
-            return Ok((n, a, f, Ancillary::default()));
+            let mut anc = Ancillary::default();
+            let on = self.st.lock().opts.get(&(IPPROTO_TCP, TCP_INQ)) == Some(&1);
+            if let Some(left) = self.inq().filter(|_| on) {
+                let left = (left as i32).to_le_bytes().to_vec();
+                anc.extra.push((IPPROTO_TCP, TCP_INQ, left));
+            }
+            return Ok((n, a, f, anc));
         }
         let (n, a, f, m) = self.udp_recv(buf, flags, nonblock, true)?;
         let mut anc = Ancillary::default();
@@ -3583,8 +3655,22 @@ impl SocketOps for InetSocket {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .unwrap_or(0);
         let mut st = self.st.lock();
+        if level == IPPROTO_TCP && self.stream {
+            check_tcp(&st, name, iv, val.len())?;
+        }
         match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),
+            // For the next connection only.
+            (IPPROTO_TCP, TCP_MAXSEG) if st.remote.is_some() && !st.listening => {
+                set_stored(&mut St::default(), true, level, name, val)?;
+            }
+            // Taken, but always 0.
+            (IPPROTO_TCP, TCP_THIN_DUPACK) => {}
+            (IPPROTO_TCP, TCP_FASTOPEN_KEY) => st.fastopen_key = val.to_vec(),
+            (IPPROTO_TCP, TCP_FASTOPEN) => {
+                let most = self.ns.sysctl_ints("core/somaxconn", [4096])[0];
+                st.opts.insert((level, name), (iv as i64).min(most) as i32);
+            }
             // ip_setsockopt: not its level.
             (IPPROTO_IPV6, _) if !self.v6 => return Err(ENOPROTOOPT),
             (17, 1) if !self.stream => {
@@ -3754,6 +3840,17 @@ impl SocketOps for InetSocket {
                     super::tcpinfo::connection(t.state(), &t.info(), pmtu, hdr, super::now())
                 })
             }
+            (IPPROTO_TCP, TCP_AO_GET_KEYS) => return Err(ENOENT),
+            (
+                IPPROTO_TCP,
+                TCP_REPAIR_QUEUE | TCP_QUEUE_SEQ | TCP_REPAIR_WINDOW | TCP_ZEROCOPY_RECEIVE,
+            ) => return Err(EINVAL),
+            (IPPROTO_TCP, TCP_TIMESTAMP) => {
+                int_opt((crate::arch::time::monotonic_ns() / 1_000_000) as i32)
+            }
+            // No SYN is kept, cubic has nothing to say.
+            (IPPROTO_TCP, TCP_CC_INFO | TCP_SAVED_SYN | TCP_ULP) => Vec::new(),
+            (IPPROTO_TCP, TCP_FASTOPEN_KEY) => st.fastopen_key.clone(),
             (IPPROTO_TCP, TCP_CONGESTION) => {
                 // TCP_CA_NAME_MAX bytes, NUL-padded.
                 let c = if st.cong.is_empty() { "cubic" } else { st.cong };
@@ -3791,7 +3888,7 @@ impl SocketOps for InetSocket {
                 st.opts
                     .get(&(IPPROTO_TCP, TCP_WINDOW_CLAMP))
                     .copied()
-                    .unwrap_or(65535),
+                    .unwrap_or(65536),
             ),
             (0, IP_MTU) | (IPPROTO_IPV6, IPV6_MTU) => match st.remote {
                 Some(r) if !st.listening => {
