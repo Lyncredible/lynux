@@ -86,6 +86,7 @@ def register(test):
         "TEST PASS psitrig",
     ], initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
+    # Keys are listed by serial numbers, which are random.
     test("prockeys", "init=/tests/prockeys", [
         "SES I--Q---     1 perm 3f130000     0     0 keyring   ses1: 4",
         "K1  I--Q---     1 perm 3f010000     0     0 user      k1: 3",
@@ -104,7 +105,7 @@ def register(test):
         "ns sees k5 0",
         "ns users 0: 2 2/2 2/2 max 200 20000",
         "TEST PASS prockeys",
-    ], initrd="build/rootfs-base.cpio")
+    ], any_order=True, initrd="build/rootfs-base.cpio")
     # Output as Linux 7.0's.
     test("nlproc", "init=/tests/nlproc", [
         "bound header sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode",
@@ -29838,7 +29839,7 @@ def register(test):
         "ABI range-one  rc=0  39000|40010", "ABI ping  rc=0  1|0", "ABI somaxconn",
         "TEST PASS sysnet",
     ], initrd="build/rootfs-base.cpio", timeout=120)
-    test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "FLOCK WRITE", "0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("locktools", "init=/bin/sh -- /tests/locktools.sh", ["free ok", "held", "busy rc 1", "timeout rc 1", "FLOCK WRITE 0 0 0", "nested shared ok", "nested ex rc 1", "fd 8: 1", "fd 8: 0", "TEST PASS locktools"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("acltools", "init=/bin/sh -- /tests/acltools.sh", ["setfacl ok", "enforce ok", "default ok", "copy ok", "TEST PASS acltools"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("captools", "init=/bin/sh -- /tests/captools.sh", ["getcap ok", "file caps ok", "ambient ok", "securebits ok", "TEST PASS captools"],

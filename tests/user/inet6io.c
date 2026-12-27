@@ -159,6 +159,7 @@ int main(void) {
     ifa(s, SIOCSIFADDR, "::", 64, eth);
     ifa(s, SIOCSIFADDR, "fd00:3::1", 128, 1);
     ifa(s, SIOCSIFADDR, "fd00:4::1", 0, 1);
+    usleep(200000); // until fe80::1 isn't tentative
     addrs();
     ifa(s, SIOCDIFADDR, "fd00:3::1", 64, 1);
     ifa(s, SIOCDIFADDR, "fd00:3::1", 128, eth);
