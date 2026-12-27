@@ -4,7 +4,7 @@
 use crate::errno::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitQueue, poll_wake, wait_event};
+use crate::task::wait::{WaitQueue, wait_event};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -87,6 +87,7 @@ struct St {
 pub struct Inotify {
     st: SpinLock<St>,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
     ino: u64,
 }
 
@@ -98,6 +99,7 @@ impl Inotify {
                 ..Default::default()
             }),
             wq: WaitQueue::new(),
+            head: crate::epoll::PollHead::new(),
             ino: procfs_ino(),
         })
     }
@@ -116,13 +118,18 @@ impl Inotify {
                     cookie: 0,
                     name: String::new(),
                 });
-                crate::fasync::kill(self as *const _ as usize, crate::fasync::POLL_IN);
+                self.changed();
             }
             return;
         }
         st.q.push_back(e);
+        self.changed();
+    }
+
+    /// An event was queued.
+    fn changed(&self) {
         self.wq.wake_all();
-        poll_wake();
+        self.head.wake(0);
         crate::fasync::kill(self as *const _ as usize, crate::fasync::POLL_IN);
     }
 
@@ -497,6 +504,9 @@ impl Node for Inotify {
             Some(Ok(n))
         });
         r.unwrap_or(Err(ERESTARTSYS))
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         if self.st.lock().q.is_empty() {

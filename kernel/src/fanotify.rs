@@ -7,7 +7,7 @@ use crate::fd::{
 use crate::fs::{Kind, Node, POLL_READ, Stat, procfs_ino};
 use crate::sync::SpinLock;
 use crate::task::current;
-use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use crate::task::wait::{WaitError, WaitQueue, wait_event};
 use crate::uaccess;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -147,6 +147,7 @@ pub struct Fanotify {
     event_f_flags: u32,
     st: SpinLock<FanState>,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
 }
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -157,6 +158,7 @@ impl Fanotify {
         self.init_flags & FAN_UNLIMITED_QUEUE != 0
     }
 
+    /// Queue `ev`, and tell of it unless it only adds to the newest.
     fn push(&self, st: &mut FanState, ev: FanEvent) {
         if let Some(last) = st.q.back_mut()
             && last.node.is_some()
@@ -177,10 +179,17 @@ impl Fanotify {
                     path: String::new(),
                     pid: 0,
                 });
+                self.changed();
             }
             return;
         }
         st.q.push_back(ev);
+        self.changed();
+    }
+
+    fn changed(&self) {
+        self.wq.wake_all();
+        self.head.wake(0);
     }
 
     fn deliver_file(&self, f: &File, mask: u64, dir_key: Option<InodeKey>) {
@@ -240,9 +249,6 @@ impl Fanotify {
                 pid,
             },
         );
-        drop(st);
-        self.wq.wake_all();
-        poll_wake();
     }
 }
 
@@ -387,6 +393,9 @@ impl Node for Fanotify {
         }
         Ok(written)
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
+    }
     fn poll(&self) -> u16 {
         if self.st.lock().q.is_empty() {
             0
@@ -453,6 +462,7 @@ pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> KResult<u64> {
         event_f_flags,
         st: SpinLock::new(FanState::default()),
         wq: WaitQueue::new(),
+        head: crate::epoll::PollHead::new(),
     });
     INSTANCES.lock().push(Arc::downgrade(&inst));
     let fflags = O_RDONLY

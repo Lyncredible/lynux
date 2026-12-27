@@ -148,6 +148,9 @@ enum Hook {
     Hung,
     /// The same, if the epoll file it is of hears of all of its own.
     Nested,
+    /// From them, but the file does some of its work as it is asked
+    /// (io_uring's rings).
+    Asked,
     /// Not at all: the file is asked.
     None,
 }
@@ -183,7 +186,7 @@ impl Item {
     fn hung(&self) -> bool {
         match self.hook {
             Hook::Hung => true,
-            Hook::None => false,
+            Hook::Asked | Hook::None => false,
             Hook::Nested => self.file.upgrade().is_some_and(|f| {
                 let ep = f.node.as_any().downcast_ref::<Epoll>();
                 ep.is_some_and(|e| !e.asks())
@@ -237,7 +240,8 @@ impl Watch {
     pub fn new(f: &Arc<File>, events: u16) -> Option<Watch> {
         let mut heads = false;
         f.poll_heads(&mut |_| heads = true);
-        if !heads || f.node.as_any().is::<Epoll>() {
+        let any = f.node.as_any();
+        if !heads || any.is::<Epoll>() || any.is::<crate::io_uring::Ring>() {
             return None;
         }
         let ep = Epoll::new();
@@ -387,6 +391,8 @@ impl Epoll {
                 f.poll_heads(&mut |_| hook = Hook::Hung);
                 if f.node.as_any().is::<Epoll>() {
                     hook = Hook::Nested;
+                } else if f.node.as_any().is::<crate::io_uring::Ring>() {
+                    hook = Hook::Asked;
                 }
                 let i = Arc::new(Item {
                     fd,
@@ -457,7 +463,7 @@ impl Epoll {
             }
             drop(guard);
             // Ready already? Those that are asked are, by who waits.
-            if i.hung() && i.ready() != 0 {
+            if (i.hung() || i.hook == Hook::Asked) && i.ready() != 0 {
                 self.queue(&i);
                 self.head.tell(POLLIN);
             }
@@ -509,7 +515,13 @@ impl Epoll {
             for i in self.loose_items() {
                 let edge = i.events.load(Ordering::Relaxed) & EPOLLET != 0;
                 let told = edge && i.seen.load(Ordering::Relaxed) == now;
-                if !told && !i.queued.load(Ordering::Relaxed) && !i.hung() {
+                if told || i.queued.load(Ordering::Relaxed) || i.hung() {
+                    continue;
+                }
+                if edge && i.hook == Hook::Asked {
+                    // It is listed if that changes something.
+                    i.ready();
+                } else {
                     self.queue(&i);
                 }
             }

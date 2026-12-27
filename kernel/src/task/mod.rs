@@ -377,6 +377,8 @@ pub struct Process {
     pub sig: SpinLock<SigState>,
     /// Who polls a signalfd as this process (signalfd_wqh).
     pub sig_head: crate::epoll::PollHead,
+    /// Who polls its pidfds.
+    pub pid_head: Arc<crate::epoll::PollHead>,
     /// Wait status once all threads have exited (zombie).
     pub zombie: SpinLock<Option<i32>>,
     /// Pending stop/continue notification for the parent's wait4.
@@ -480,6 +482,7 @@ impl Process {
             pgid: AtomicU32::new(pgid),
             sid: AtomicU32::new(sid),
             sig_head: crate::epoll::PollHead::new(),
+            pid_head: Arc::new(crate::epoll::PollHead::new()),
             sig: SpinLock::new(SigState {
                 actions: [SigAction::default(); 65],
                 shared_pending: 0,
@@ -671,7 +674,7 @@ pub fn unregister_process(pid: u32) {
         let ns = p.ns.lock().pid.clone();
         crate::pidns::detach(&ns, pid);
         // Its pidfds hang up.
-        wait::poll_wake();
+        p.pid_head.wake(0);
     }
 }
 

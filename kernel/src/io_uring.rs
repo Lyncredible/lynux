@@ -1012,6 +1012,7 @@ pub struct Ring {
     work: AtomicBool,
     inner: SpinLock<Inner>,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
     ino: u64,
 }
 
@@ -1254,6 +1255,7 @@ impl Ring {
 
     fn notify(&self, i: &mut Inner) {
         self.wq.wake_all();
+        self.head.tell_by_ring(POLLIN);
         poll_wake();
         i.efd_due = true;
     }
@@ -2527,7 +2529,8 @@ impl Ring {
         i.efd_due |= tell;
         drop(i);
         if new {
-            crate::task::wait::poll_wake();
+            self.head.tell_by_ring(POLLIN);
+            poll_wake();
         }
         if tell {
             self.commit();
@@ -2880,6 +2883,9 @@ impl Node for Ring {
     fn read_at(&self, _off: u64, _buf: &mut [u8], _nb: bool) -> KResult<usize> {
         Err(EINVAL)
     }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
+    }
     fn poll(&self) -> u16 {
         // Without the lock when another ring asks, or this one; and io_uring
         // work doesn't lead to more, that could go on without end.
@@ -3077,6 +3083,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
             disabled: flags & SETUP_R_DISABLED != 0,
         }),
         wq: WaitQueue::new(),
+        head: crate::epoll::PollHead::new(),
         ino: crate::fs::procfs_ino(),
     });
     {

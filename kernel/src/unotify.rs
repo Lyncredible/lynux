@@ -6,7 +6,7 @@ use crate::fd::{File, O_CLOEXEC};
 use crate::fs::*;
 use crate::sync::SpinLock;
 use crate::task::current;
-use crate::task::wait::{WaitQueue, poll_wake, wait_event, wait_killable};
+use crate::task::wait::{WaitQueue, wait_event, wait_killable};
 use crate::uaccess;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -82,6 +82,7 @@ struct Inner {
 pub struct Listener {
     inner: SpinLock<Inner>,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
     /// No task uses the filter any more (POLLHUP; RECV fails).
     orphaned: AtomicBool,
     ino: u64,
@@ -106,20 +107,24 @@ impl Listener {
                 closed: false,
             }),
             wq: WaitQueue::new(),
+            head: crate::epoll::PollHead::new(),
             orphaned: AtomicBool::new(false),
             ino: procfs_ino(),
         })
     }
 
-    fn changed(&self) {
+    /// Wake who waits here, and tell pollers of `events`, if any.
+    fn changed(&self, events: u16) {
         self.wq.wake_all();
-        poll_wake();
+        if events != 0 {
+            self.head.wake(events);
+        }
     }
 
     /// The filter holding this listener is gone (its last task exited).
     pub fn orphan(&self) {
         self.orphaned.store(true, Ordering::SeqCst);
-        self.changed();
+        self.changed(POLLHUP);
     }
 
     /// The filtered task's side: queue a notification for `data` and wait
@@ -143,7 +148,7 @@ impl Listener {
             });
             id
         };
-        self.changed();
+        self.changed(POLLIN | POLLRDNORM);
         enum Ev {
             Add(AddFd),
             Done(Notif),
@@ -199,13 +204,13 @@ impl Listener {
                     if let Some(n) = &end {
                         n.refuse();
                     }
-                    self.changed();
+                    self.changed(0);
                     if let Some(n) = end {
                         return n.outcome();
                     }
                 }
                 Ok(Ev::Done(n)) => {
-                    self.changed();
+                    self.changed(0);
                     return n.outcome();
                 }
                 Err(_) => {
@@ -219,7 +224,7 @@ impl Listener {
                     } else {
                         drop(i);
                     }
-                    self.changed();
+                    self.changed(0);
                     return Outcome::Ret(err(ERESTARTSYS));
                 }
             }
@@ -254,10 +259,10 @@ impl Listener {
             {
                 n.state = St::Init;
             }
-            self.changed();
+            self.changed(POLLIN | POLLRDNORM);
             return Err(e);
         }
-        self.changed();
+        self.changed(POLLOUT | POLLWRNORM);
         Ok(0)
     }
 
@@ -283,7 +288,7 @@ impl Listener {
             val as u64
         };
         drop(i);
-        self.changed();
+        self.changed(0);
         Ok(0)
     }
 
@@ -336,7 +341,7 @@ impl Listener {
                 send: flags & ADDFD_SEND != 0,
             });
         }
-        self.changed();
+        self.changed(0);
         let done = || res.lock().take();
         if let Ok(r) = wait_event(&[&self.wq], None, true, done) {
             return r;
@@ -387,6 +392,12 @@ impl Node for Listener {
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
+    fn can_poll(&self) -> bool {
+        true
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
+    }
     fn poll(&self) -> u16 {
         let i = self.inner.lock();
         let mut r = 0;
@@ -425,7 +436,7 @@ impl Node for Listener {
             n.ret = err(ENOSYS);
         }
         drop(i);
-        self.changed();
+        self.changed(0);
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
