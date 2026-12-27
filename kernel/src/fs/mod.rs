@@ -382,6 +382,10 @@ pub trait Node: Send + Sync {
     fn poll(&self) -> u16 {
         POLL_READ | POLL_WRITE
     }
+    /// Whether `poll` uses up what it tells of.
+    fn poll_takes(&self) -> bool {
+        false
+    }
     /// What tells of every change of `poll`, if anything does (poll_wait).
     fn poll_heads(&self, _f: &mut dyn FnMut(&crate::epoll::PollHead)) {}
     /// Whether Linux's file has a poll operation: else epoll refuses it

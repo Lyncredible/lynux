@@ -438,6 +438,9 @@ impl Node for PerfFile {
     fn write_at(&self, _off: u64, _buf: &[u8], _nb: bool) -> KResult<usize> {
         Err(EINVAL)
     }
+    fn poll_takes(&self) -> bool {
+        true
+    }
     fn poll(&self) -> u16 {
         // perf_poll: POLLHUP without a buffer, else a pending wakeup.
         match &*self.ev.rb.lock() {
