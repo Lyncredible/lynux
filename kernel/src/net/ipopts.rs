@@ -126,7 +126,7 @@ fn kept(s: &dyn SocketOps, level: i32, name: i32) -> bool {
         }
         17 => matches!(name, 100..=104),
         41 => {
-            matches!(name, 2..=5 | 8 | 11 | 22 | 24 | 30 | 31 | 33 | 53 | 56 | 58 | 60 | 62 | 70 | 72 | 73 | 75..=78)
+            matches!(name, 2..=5 | 8 | 11 | 22 | 24 | 30 | 31 | 33 | 53 | 56 | 58 | 60 | 70 | 72 | 73 | 75..=78)
                 || is_type(s, RAW) && name == 26
         }
         _ => false,
@@ -166,7 +166,7 @@ pub fn set(s: &dyn SocketOps, level: i32, name: i32, val: &[u8]) -> Option<KResu
         .get(..4)
         .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
     match (level, name) {
-        // IPV6_ADDRFORM: only sockets with an IPv4 peer, not here.
+        // IPV6_ADDRFORM: refused for an IPv4 peer too, which Linux converts.
         (41, 1) if v != 2 => return Some(Err(EINVAL)),
         (41, 1) if is_type(s, RAW) => return Some(Err(ENOPROTOOPT)),
         (41, 1) => return Some(Err(s.peername().map_or(ENOTCONN, |_| EADDRNOTAVAIL))),

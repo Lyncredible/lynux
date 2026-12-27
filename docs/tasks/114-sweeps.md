@@ -21,6 +21,8 @@ type x command):
   `optnames`, Linux output).
 - [x] Every IP, IPv6 and UDP option takes, refuses and keeps what Linux's does, on
   each kind of socket (`net/ipopts.rs`, test `ipsweep`, matches Linux).
+- [ ] IPV6_ADDRFORM doesn't convert a socket with an IPv4-mapped peer; accepted
+  connections don't take the listener's kept options.
 - [ ] Of those, kept without effect: IP_OPTIONS, IP_MINTTL, IP_UNICAST_IF,
   IP_LOCAL_PORT_RANGE, IP_RECVFRAGSIZE, IP_CHECKSUM, IPV6_2292*, sticky
   headers, IPV6_ADDR_PREFERENCES, UDP_SEGMENT, UDP_GRO, UDP_NO_CHECK6_*.
