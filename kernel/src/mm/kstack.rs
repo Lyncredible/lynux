@@ -70,6 +70,10 @@ fn alloc() -> Option<usize> {
     if let Some(slot) = s.free.pop() {
         return Some(bottom(slot) as usize);
     }
+    // The rest is for what the kernel can't do without.
+    if !frame::spare(PAGES + 3, 1) {
+        return None;
+    }
     let slot = match s.holes.pop() {
         Some(slot) => slot,
         None if s.next < SLOTS => {

@@ -238,11 +238,12 @@ pub fn user_reserve_ok() -> bool {
     fa.free >= fa.reserve()
 }
 
-/// Whether the kernel can have `n` frames and leave half of that reserve.
-pub fn spare(n: usize) -> bool {
+/// Whether the kernel can have `n` frames and leave that reserve divided by
+/// `part`.
+pub fn spare(n: usize, part: usize) -> bool {
     let g = FA.lock();
     let fa = g.as_ref().unwrap();
-    fa.free >= n + fa.reserve() / 2
+    fa.free >= n + fa.reserve() / part
 }
 
 /// Allocate `n` contiguous frames aligned to `align` bytes (power of two,

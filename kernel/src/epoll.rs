@@ -59,6 +59,15 @@ impl PollHead {
     /// Something changed: `key` has the events it may have made, or 0 for
     /// any. Files may be locked, as this asks none.
     pub fn tell(&self, key: u16) {
+        self.tell_all(key, false);
+    }
+
+    /// The same, by a ring's completion.
+    pub fn tell_by_ring(&self, key: u16) {
+        self.tell_all(key, true);
+    }
+
+    fn tell_all(&self, key: u16, by_ring: bool) {
         let watch: Vec<Arc<Item>> = {
             let w = self.watch.lock();
             if w.is_empty() {
@@ -68,7 +77,9 @@ impl PollHead {
         };
         for i in watch {
             // One that waits for an EXCLUSIVE entry is enough.
-            if i.changed(key as u32) && i.events.load(Ordering::Relaxed) & EPOLLEXCLUSIVE != 0 {
+            if i.changed(key as u32, by_ring)
+                && i.events.load(Ordering::Relaxed) & EPOLLEXCLUSIVE != 0
+            {
                 break;
             }
         }
@@ -106,14 +117,6 @@ impl PollHead {
             && items
                 .iter()
                 .all(|i| (i.ep.upgrade()).is_none_or(|e| e.head.few_paths(depth + 1, count)))
-    }
-
-    /// The same, by a ring's completion.
-    pub fn tell_by_ring(&self, key: u16) {
-        for i in self.watch.lock().iter().filter_map(|w| w.upgrade()) {
-            i.by_ring.store(true, Ordering::Relaxed);
-        }
-        self.tell(key);
     }
 
     /// `tell`, and wake everyone who polls.
@@ -189,7 +192,7 @@ impl Item {
     }
 
     /// ep_poll_callback. Whether an EXCLUSIVE entry's epoll file took it.
-    fn changed(self: &Arc<Self>, key: u32) -> bool {
+    fn changed(self: &Arc<Self>, key: u32, by_ring: bool) -> bool {
         let events = self.events.load(Ordering::Relaxed);
         if events & !FLAGS == 0 || key != 0 && key & (events | EPOLLERR | EPOLLHUP) == 0 {
             return false;
@@ -199,6 +202,9 @@ impl Item {
         };
         if self.file.strong_count() == 0 {
             return false;
+        }
+        if by_ring {
+            self.by_ring.store(true, Ordering::Relaxed);
         }
         ep.queue(self);
         ep.head.tell(key as u16 | POLLIN);
