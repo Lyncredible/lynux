@@ -66,7 +66,9 @@ setsockopt accepted and forgot them.
 - [ ] tcp_synack_retries and tcp_retries1 change nothing.
 - [x] When data is acknowledged, TCP_QUICKACK and TCP_DELACK_MAX_US (test
   `quickack`; `finack` for FINs; output as Linux 7.0's).
-- [ ] TCP_CORK and MSG_MORE hold nothing back.
+- [x] TCP_CORK, MSG_MORE and SPLICE_F_MORE hold back less than a segment, for
+  200 ms at most (test `cork`, output as Linux 7.0's).
+- [ ] UDP_CORK and MSG_MORE on UDP and raw sockets.
 - [ ] TCP_QUICKACK 0 set before connecting has no effect on the connection.
 - [x] Connections closed by their program: new data is answered with a reset,
   FIN-WAIT-2 ends after TCP_LINGER2 (tcp_fin_timeout), tcp_orphan_retries,

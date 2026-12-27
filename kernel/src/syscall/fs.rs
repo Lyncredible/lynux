@@ -2260,6 +2260,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KResult<u64> {
 }
 
 const SPLICE_F_NONBLOCK: u32 = 2;
+const SPLICE_F_MORE: u32 = 4;
 
 fn splice_pipe_err(r: KResult<usize>) -> KResult<u64> {
     if r == Err(EPIPE) {
@@ -2385,7 +2386,15 @@ pub fn splice_files(
                     Some(o) => dst
                         .node
                         .write_at(o + done as u64, &data[done..], dst.nonblock()),
-                    None => dst.write(&data[done..]),
+                    None => match dst.node.as_socket() {
+                        Some(s) if flags & SPLICE_F_MORE != 0 => s.sendto(
+                            &data[done..],
+                            crate::net::socket::MSG_MORE | crate::net::socket::MSG_NOSIGNAL,
+                            None,
+                            dst.nonblock(),
+                        ),
+                        _ => dst.write(&data[done..]),
+                    },
                 };
                 match w {
                     Ok(0) => break,
