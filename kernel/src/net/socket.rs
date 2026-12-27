@@ -980,6 +980,9 @@ struct St {
     port: u16,
     /// Address given to bind (None: any).
     bound: Option<IpAddress>,
+    /// The same as a source (inet_saddr): no group, nor what was a broadcast
+    /// address then.
+    saddr: Option<IpAddress>,
     v6only: bool,
     /// IPv6: bound to an IPv4-mapped address, maybe ::ffff:0.0.0.0.
     mapped: bool,
@@ -1495,12 +1498,19 @@ impl InetSocket {
             let m = self.mc.st.lock();
             (m.ifindex, m.ifaddr)
         };
-        let dev = self.ns.mc_dev(group, ifaddr, ifindex).ok_or(ENETUNREACH)?;
+        // Without IP_MULTICAST_IF, by the interface of the source.
+        let own = match (ifindex, bound) {
+            (0, Some(a)) if ifaddr.is_unspecified() => self.ns.owner(a),
+            _ => None,
+        };
+        let dev = own.or_else(|| self.ns.mc_dev(group, ifaddr, ifindex));
+        let dev = dev.ok_or(ENETUNREACH)?;
         let src = match bound {
             Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
             _ if !ifaddr.is_unspecified() => ifaddr,
-            _ => self.ns.select_v4(dev).ok_or(ENETUNREACH)?,
+            _ => self.ns.group_source(dev),
         };
+        self.ns.check_own4(src)?;
         Ok((dev, src))
     }
 
@@ -1515,7 +1525,7 @@ impl InetSocket {
         nonblock: bool,
         ctl: &SendCtl,
     ) -> KResult<usize> {
-        let bound = self.st.lock().bound;
+        let bound = self.st.lock().saddr.filter(|_| !ctl.any);
         // IP_PKTINFO's interface over IP_MULTICAST_IF's (no default
         // lookup needed); the source: spec_dst, the bound address,
         // IP_MULTICAST_IF's address, else one picked on the interface.
@@ -1524,8 +1534,9 @@ impl InetSocket {
             let src = match bound {
                 Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
                 _ if !ifaddr.is_unspecified() => ifaddr,
-                _ => self.ns.select_v4(ctl.oif).ok_or(ENETUNREACH)?,
+                _ => self.ns.group_source(ctl.oif),
             };
+            self.ns.check_own4(src)?;
             (ctl.oif, src)
         } else {
             self.mc_out(group, bound)?
@@ -1563,7 +1574,7 @@ impl InetSocket {
         };
         // Bound to a group: not a source. The route an IPv6 connect found
         // before it had one stays.
-        let src = st.bound.filter(|b| !self.is_group(*b)).or(st.local);
+        let src = st.saddr.or(st.local);
         let src = src.filter(|s| {
             matches!(s, IpAddress::Ipv6(_)) == v6 && !(st.picked && st.remote == Some(to))
         });
@@ -1610,14 +1621,17 @@ impl InetSocket {
     }
 
     /// The interface to send to broadcast address `ip` on; EACCES without
-    /// SO_BROADCAST. None: not a broadcast address.
-    fn broadcast(&self, ip: IpAddress, oif: u32) -> KResult<Option<u32>> {
+    /// SO_BROADCAST. None: not a broadcast address. 255.255.255.255 goes by
+    /// the interface of `src`, if there is one.
+    fn broadcast(&self, ip: IpAddress, oif: u32, src: Option<IpAddress>) -> KResult<Option<u32>> {
         let IpAddress::Ipv4(a) = ip else {
             return Ok(None);
         };
         let dev = match a.is_broadcast() && oif != 0 {
             true => Some(oif),
-            false => self.ns.broadcast_dev(a),
+            false => (src.filter(|_| a.is_broadcast()))
+                .and_then(|s| self.ns.owner(s))
+                .or_else(|| self.ns.broadcast_dev(a)),
         };
         if dev.is_some() && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
             return Err(EACCES);
@@ -1726,7 +1740,7 @@ impl InetSocket {
         // With the UDP header.
         let fits = |mtu: u32| self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag);
         let given = ctl.src;
-        if ctl.src.is_none() && ctl.oif == 0 {
+        if ctl.src.is_none() && ctl.oif == 0 && !ctl.any {
             // Connected: from the address picked then (inet_saddr).
             let local = self.st.lock().local;
             ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
@@ -1741,13 +1755,19 @@ impl InetSocket {
             self.lo.take(&self.ns, a)?;
         }
         let tos = ctl.tos;
+        let bound = {
+            let st = self.st.lock();
+            st.saddr.filter(|_| !ctl.any)
+        };
+        if let (IpAddress::Ipv4(_), Some(IpAddress::Ipv4(a))) = (dest.addr, ctl.src.or(bound)) {
+            self.ns.check_own4(a)?;
+        }
         if let IpAddress::Ipv4(g) = dest.addr
             && g.is_multicast()
         {
             if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
                 return Err(e);
             }
-            let bound = self.st.lock().bound;
             let dev = match ctl.oif {
                 0 => self.mc_out(g, bound)?.0,
                 dev => dev,
@@ -1761,7 +1781,7 @@ impl InetSocket {
             }
             return self.mc_send(buf, g, dest.port, nonblock, &ctl);
         }
-        if let Some(dev) = self.broadcast(dest.addr, ctl.oif)?
+        if let Some(dev) = self.broadcast(dest.addr, ctl.oif, ctl.src.or(bound))?
             && let IpAddress::Ipv4(a) = dest.addr
         {
             fits(self.ns.dev_mtu(dev, true))?;
@@ -1771,13 +1791,14 @@ impl InetSocket {
             if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
                 return Err(EPIPE);
             }
-            let bound = self.st.lock().bound;
             if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
                 return Err(e);
             }
-            let src = match ctl.src.or(bound.filter(|b| !self.is_group(*b))) {
+            let src = match ctl.src.or(bound) {
                 Some(IpAddress::Ipv4(s)) => s,
-                _ => self.ns.link_v4(dev).ok_or(ENETUNREACH)?,
+                _ if a.is_broadcast() => self.ns.group_source(dev),
+                // The subnet's own.
+                _ => self.ns.route(a, dev)?.src.ok_or(ENETUNREACH)?,
             };
             let to = (a, dest.port);
             return self.send_many(buf, to, (dev, src), (ctl.ttl, true), nonblock, &ctl);
@@ -1785,7 +1806,6 @@ impl InetSocket {
         if flags & MSG_DONTROUTE != 0 {
             self.direct(dest.addr)?;
         }
-        let bound = self.st.lock().bound;
         // To another address of a subnet of lo's: from lo's own.
         if ctl.src.is_none()
             && bound.is_none()
@@ -1797,7 +1817,11 @@ impl InetSocket {
         }
         let mut flow = self.flow(&self.st.lock(), dest, ctl.oif);
         (flow.tos, flow.mark) = (ctl.tos, ctl.sent.mark);
-        flow.src = given.map_or(flow.src, bits);
+        flow.src = match given {
+            Some(a) => bits(a),
+            None if ctl.any => 0,
+            None => flow.src,
+        };
         if self.martian(ctl.src.or(bound), dest.addr, &flow) {
             return Err(EINVAL);
         }
@@ -1818,7 +1842,7 @@ impl InetSocket {
         if ctl.oif == 0 {
             self.reachable(dest.addr, &flow)?;
         }
-        if ctl.src.is_none() && bound.is_none_or(|b| self.is_group(b)) {
+        if ctl.src.is_none() && bound.is_none() {
             ctl.src = match dest.addr {
                 IpAddress::Ipv6(_) => Some(self.ns.source6(&flow)?),
                 IpAddress::Ipv4(_) if flow.src != 0 => self.st.lock().local,
@@ -1989,7 +2013,7 @@ impl InetSocket {
             (false, false) => OifRoute::Normal,
             _ => OifRoute::Lost,
         };
-        if ctl.src.is_none() {
+        if ctl.src.is_none() && flow.src == 0 {
             ctl.src = self.ns.select_v4(ctl.oif).map(IpAddress::Ipv4);
         }
         Ok(r)
@@ -2023,6 +2047,7 @@ impl InetSocket {
                 } as u8,
                 mc_ttl: false,
                 src: None,
+                any: false,
                 oif: 0,
                 sent: self.timeouts.opts.sent(),
             }
@@ -2114,13 +2139,12 @@ impl InetSocket {
     /// A socket bound to ::ffff:0.0.0.0 keeps the address it connected from
     /// (SOCK_BINDADDR_LOCK).
     fn keep_local(&self, st: &mut St) {
-        // So does a TCP one bound to a group. (A UDP one has the stack locked,
-        // which `is_group` can't be called with.)
-        let group = self.stream && st.bound.is_some_and(|b| self.is_group(b));
+        // So does a TCP one bound to a group.
+        let group = self.stream && st.bound.is_some() && st.saddr.is_none();
         if !(group || st.mapped && st.bound.is_none()) || st.local.is_none() {
             return;
         }
-        st.bound = st.local;
+        (st.bound, st.saddr) = (st.local, st.local);
         let mut ports = self.ns.ports.lock();
         for e in ports.iter_mut().filter(|e| e.who.ino == self.ino) {
             e.addr = st.bound;
@@ -2802,6 +2826,7 @@ impl SocketOps for InetSocket {
             return Err(EADDRNOTAVAIL);
         }
         self.ns.check_bind_port(port)?;
+        let saddr = (!ip.is_unspecified() && !self.is_group(ip)).then_some(ip);
         let mut st = self.st.lock();
         if st.port != 0 && !st.stale || self.stream && st.handle.is_some() {
             return Err(EINVAL);
@@ -2812,10 +2837,10 @@ impl SocketOps for InetSocket {
         let at = (bound, self.only_at(&st, bound));
         st.port = reserve(&self.ns, self.stream, at, port, st.reuse, &self.member)
             // The old address is gone all the same, as on Linux.
-            .inspect_err(|_| (st.bound, st.mapped) = (None, false))?;
+            .inspect_err(|_| (st.bound, st.saddr, st.mapped) = (None, None, false))?;
         st.v6only |= self.v6 && !mapped && bound.is_some();
         st.fixed = port != 0;
-        st.bound = bound;
+        (st.bound, st.saddr) = (bound, saddr);
         st.stale = false;
         if !self.stream {
             // Receive from now on, as Linux does once bound.
@@ -2863,13 +2888,13 @@ impl SocketOps for InetSocket {
                     let ep = dest_ep(self.st.lock().mapped, ip, port);
                     let src = {
                         let st = self.st.lock();
-                        st.bound.or(st.local)
+                        st.saddr.or(st.local)
                     };
                     match ep.addr {
                         IpAddress::Ipv4(g) if g.is_multicast() && !self.v6 => {
-                            self.mc_out(g, self.st.lock().bound)?;
+                            self.mc_out(g, src)?;
                         }
-                        _ if self.broadcast(ep.addr, 0)?.is_some() => {}
+                        _ if self.broadcast(ep.addr, 0, src)?.is_some() => {}
                         IpAddress::Ipv6(_) => {}
                         _ => {
                             let f = self.flow(&self.st.lock(), ep, self.dev());
@@ -2886,11 +2911,10 @@ impl SocketOps for InetSocket {
                     Some(ep)
                 }
             };
-            let named = self.st.lock().bound;
-            let bound = named.filter(|b| !self.is_group(*b));
+            let bound = self.st.lock().saddr;
             let many = match remote.map(|r| r.addr) {
                 Some(IpAddress::Ipv4(g)) if g.is_multicast() && !self.v6 => {
-                    Some(self.mc_out(g, named)?.1)
+                    Some(self.mc_out(g, bound)?.1)
                 }
                 Some(IpAddress::Ipv4(_)) => {
                     let f = self.flow(&self.st.lock(), remote.unwrap(), self.dev());
@@ -2979,7 +3003,7 @@ impl SocketOps for InetSocket {
                     .stamped(&self.ns),
                 IpListenEndpoint {
                     // A group isn't a source.
-                    addr: st.bound.filter(|b| !self.is_group(*b)),
+                    addr: st.saddr,
                     port: st.port,
                 },
             );

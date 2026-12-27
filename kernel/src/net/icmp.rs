@@ -526,9 +526,12 @@ impl SocketOps for IcmpSocket {
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
             flow.src = bits(a);
-        } else if let (Some(a), 0) = (via, flow.src) {
+        } else if let (Some(a), true) = (via, flow.src == 0 || ctl.any) {
             ctl.src = Some(a.into());
             flow.src = bits(a.into());
+        }
+        if ctl.any && ctl.src.is_none() {
+            flow.src = 0;
         }
         if self.ns.is_broadcast(dest) && !self.timeouts.opts.on(super::sockopt::BROADCAST) {
             self.ns.routable(dest, &flow)?;
@@ -538,7 +541,10 @@ impl SocketOps for IcmpSocket {
         let h = self.handle(&mut self.st.lock())?;
         let (ident, bound) = {
             let st = self.st.lock();
-            (st.ident, ctl.src.or(st.bound).or(st.local))
+            (
+                st.ident,
+                ctl.src.or(st.bound.or(st.local).filter(|_| !ctl.any)),
+            )
         };
         // The bound address, else the route's preferred source.
         let src = match (bound, dest) {

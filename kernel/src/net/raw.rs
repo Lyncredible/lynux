@@ -53,6 +53,8 @@ struct St {
     /// For sending packets of other protocols (IP_HDRINCL, IPPROTO_RAW).
     tx: Option<SocketHandle>,
     bound: Option<IpAddress>,
+    /// The same as a source (inet_saddr): no group or broadcast address.
+    saddr: Option<IpAddress>,
     remote: Option<IpAddress>,
     /// The port given with it: only told.
     port: u16,
@@ -340,7 +342,7 @@ impl RawSocket {
     /// The source address for a packet to `dest`: given with it, or the
     /// bound address, else the route's.
     fn source(&self, st: &St, dest: IpAddress, ctl: &SendCtl, flow: &Flow) -> KResult<IpAddress> {
-        let own = st.bound.or(st.local).filter(|&b| !self.is_group(b));
+        let own = st.saddr.or(st.local).filter(|_| !ctl.any);
         if let Some(a) = ctl.src.or(own) {
             return Ok(a);
         }
@@ -357,7 +359,7 @@ impl RawSocket {
 
     /// What the route of a packet to `dest` depends on.
     fn flow(&self, st: &St, dest: IpAddress, oif: u32) -> Flow {
-        let src = (st.bound).filter(|&b| !self.is_group(b)).or(st.local);
+        let src = st.saddr.or(st.local);
         Flow {
             src: src.map_or(0, bits),
             dst: bits(dest),
@@ -365,6 +367,7 @@ impl RawSocket {
             tos: st.head.tos,
             // Whatever the header it brings says.
             proto: if st.hdrincl { IPPROTO_RAW } else { self.proto },
+            any_src: st.hdrincl,
             ..self.timeouts.opts.flow()
         }
     }
@@ -538,9 +541,11 @@ impl SocketOps for RawSocket {
             return Err(EADDRNOTAVAIL);
         }
         self.lo.take(&self.ns, ip)?;
+        let bound = (!ip.is_unspecified()).then_some(ip);
+        let saddr = bound.filter(|&b| !self.is_group(b));
         let mut st = self.st.lock();
         self.rx(&mut st);
-        st.bound = (!ip.is_unspecified()).then_some(ip);
+        (st.bound, st.saddr) = (bound, saddr);
         self.set_ends(&st);
         Ok(())
     }
@@ -668,9 +673,12 @@ impl SocketOps for RawSocket {
         if let Some(a) = ctl.src {
             self.lo.take(&self.ns, a)?;
             flow.src = bits(a);
-        } else if let (Some(a), 0) = (via, flow.src) {
+        } else if let (Some(a), true) = (via, flow.src == 0 || ctl.any) {
             ctl.src = Some(a.into());
             flow.src = bits(a.into());
+        }
+        if ctl.any && ctl.src.is_none() {
+            flow.src = 0;
         }
         self.ns.routable(dest, &flow)?;
         if direct && matches!(dest, IpAddress::Ipv4(a) if !self.ns.on_link(a)) {
@@ -848,10 +856,8 @@ impl SocketOps for RawSocket {
         }
         match (level, name) {
             (SOL_IP, IP_HDRINCL) if !self.v6 => {
-                if self.proto != IPPROTO_RAW {
-                    st.hdrincl = iv.ok_or(EINVAL)? != 0;
-                    self.errors.set_header(st.hdrincl);
-                }
+                st.hdrincl = iv.ok_or(EINVAL)? != 0;
+                self.errors.set_header(st.hdrincl);
             }
             (SOL_IPV6, IPV6_HDRINCL) if self.v6 => {
                 st.hdrincl = iv.ok_or(EINVAL)? != 0;

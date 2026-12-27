@@ -560,12 +560,26 @@ impl NetNs {
         all.iter().any(|r| r.fam() == 2 && r.custom)
     }
 
+    /// ENETUNREACH if IPv4 packets can't leave from `src`: it isn't this
+    /// host's (any more).
+    pub fn check_own4(&self, src: Ipv4Addr) -> KResult<()> {
+        match src.is_unspecified() || self.addr_type(src) == LOCAL {
+            true => Ok(()),
+            false => Err(ENETUNREACH),
+        }
+    }
+
+    /// The source of packets to a group by interface `oif`: none if there is
+    /// but the loopback address.
+    pub fn group_source(&self, oif: u32) -> Ipv4Addr {
+        select(&self.links.lock(), oif, None, SCOPE_LINK).unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+
     /// The route `f` takes as sent from here: `route` by the policy rules.
     pub fn route_of(&self, f: &Flow) -> KResult<Hit> {
         let src = Ipv4Addr::from_bits(f.src as u32);
-        // Nor from one that isn't this host's, but by a header of its own.
-        if f.src != 0 && f.proto != 255 && self.addr_type(src) != LOCAL {
-            return Err(ENETUNREACH);
+        if !f.any_src {
+            self.check_own4(src)?;
         }
         let hit = self.route_by(f)?.0;
         // No packet leaves from a loopback address (__mkroute_output).

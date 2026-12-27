@@ -21,6 +21,8 @@ pub struct SendCtl {
     pub mc_ttl: bool,
     /// The source address IP_PKTINFO / IPV6_PKTINFO chose.
     pub src: Option<IpAddress>,
+    /// IP_PKTINFO chose none: one is picked, whatever the socket's.
+    pub any: bool,
     /// The interface they chose (0: none).
     pub oif: u32,
     /// IPV6_DONTFRAG, if given.
@@ -37,6 +39,7 @@ impl SendCtl {
             ttl: head.ttl,
             mc_ttl: false,
             src: None,
+            any: false,
             oif,
             dontfrag: None,
             sent,
@@ -82,15 +85,14 @@ impl SendCtl {
                         self.oif = idx;
                     }
                     let a = Ipv4Addr::from(<[u8; 4]>::try_from(&d[4..8]).unwrap());
+                    (self.src, self.any) = (None, true);
                     if !a.is_unspecified() {
-                        if !ns.is_local(IpAddress::Ipv4(a)) {
-                            return Err(ENETUNREACH);
-                        }
+                        ns.check_own4(a)?;
                         // A loopback source only goes out a loopback interface.
                         if a.is_loopback() && idx != 0 && !ns.is_loopback_link(idx) {
                             return Err(EINVAL);
                         }
-                        self.src = Some(IpAddress::Ipv4(a));
+                        (self.src, self.any) = (Some(IpAddress::Ipv4(a)), false);
                     }
                 }
                 // -1 goes out as 0xff, as Linux 7.0 sends it.

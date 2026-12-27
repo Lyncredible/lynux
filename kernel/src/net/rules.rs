@@ -76,6 +76,8 @@ pub struct Flow {
     /// A kernel id.
     pub uid: u32,
     pub label: u32,
+    /// The source needn't be this host's (FLOWI_FLAG_ANYSRC).
+    pub any_src: bool,
 }
 
 /// An address as in a `Flow`.
@@ -734,6 +736,7 @@ impl smoltcp::iface::Policy for Policy {
             dport: p.dport,
             uid: p.meta.uid.unwrap_or(self.root),
             label: 0,
+            any_src: false,
         };
         if v6 {
             let e = fib6::follow(&self.links, &self.v6, &self.fib6, &f).ok()?;
