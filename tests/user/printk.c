@@ -2,12 +2,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/klog.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define E(r) ({ long r_ = (r); r_ < 0 ? -errno : (int)r_; })
@@ -16,8 +19,9 @@ static char b[300];
 static const char *get(const char *f) { int fd = open(f, O_RDONLY), n = read(fd, b, 299); b[n > 0 ? n : 0] = 0, b[strcspn(b, "\n")] = 0, close(fd); return fd < 0 ? "none" : b; }
 static int put(const char *f, const char *s) { int fd = open(f, O_WRONLY); if (fd < 0) return -errno; int r = E(write(fd, s, strlen(s))); close(fd); return r; }
 static void log_(const char *s) { int fd = open("/dev/kmsg", O_WRONLY); write(fd, s, strlen(s)), close(fd), usleep(30000); }
-int main() {
+int main(int c_, char **v_) {
     setvbuf(stdout, 0, _IONBF, 0);
+    if (c_ > 1) return puts("  the new program runs"), 0;
     if (fork()) { int st; while (wait(&st) > 0); return 0; }
     prctl(PR_SET_NAME, "probe");
     put(D "printk", "4 4 1 7");
@@ -59,6 +63,23 @@ int main() {
     int rd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK), m;
     lseek(rd, 0, SEEK_END), log_("plain\n"), log_("<3>three\n"), log_("<30>thirty\n");
     while ((m = read(rd, b, 299)) > 0) b[m] = 0, printf("  prefix %d: %s", atoi(b), strchr(b, ';') + 1);
+    puts("case: offsets");
+    put(D "printk_devkmsg", "off\n");
+    static const struct { const char *s; int off; } o[] = {{"ff\n", 1}, {"ff\nx", 1}, {"n\nx", 1}, {"\nab", 2}, {"abcd", 9}, {"x", 9}, {"abc", 9}};
+    for (int i = 0; i < 7; i++) { int f = open(D "printk_devkmsg", O_WRONLY), r = E(pwrite(f, o[i].s, strlen(o[i].s), o[i].off)); close(f), printf("  %d: %d, '%s'\n", i, r, get(D "printk_devkmsg")); }
+    puts("case: the last use of a file ends in an exec");
+    put(D "printk_devkmsg", "ratelimit\n");
+    if (!fork()) {
+        int w = open("/dev/kmsg", O_WRONLY);
+        for (int j = 0; j < 30; j++) write(w, "mine\n", 5);
+        aio_context_t x = 0;
+        struct iocb q = {.aio_fildes = w, .aio_lio_opcode = IOCB_CMD_POLL, .aio_buf = POLLPRI}, *qs[] = {&q};
+        syscall(SYS_io_setup, 4, &x), printf("  submitted %d\n", (int)syscall(SYS_io_submit, x, 1, qs)), close(w);
+        execl("/proc/self/exe", "printk", "again", NULL), _exit(1);
+    }
+    wait(0), usleep(50000), lseek(rd, 0, SEEK_DATA);
+    for (m = 0; (m = read(rd, b, 299)) > 0;) if (b[m] = 0, strstr(b, "output lines")) c_ = 7;
+    printf("  told of those not kept: %d\n", c_ == 7);
     puts("case: dmesg_restrict");
     for (int v = 1; v >= 0; v--) {
         put(D "dmesg_restrict", v ? "1" : "0");

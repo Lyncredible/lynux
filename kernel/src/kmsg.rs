@@ -25,13 +25,13 @@ const OFF: u8 = 2;
 const BURST: u32 = 10;
 const PERIOD: u64 = 5_000_000_000;
 
-/// Set kernel.printk_devkmsg: one of the words and one more byte
-/// (devkmsg_sysctl_set_loglvl).
-pub fn set_writes(b: &[u8]) -> KResult<()> {
+/// Set kernel.printk_devkmsg to `text`: it begins with one of the words, and
+/// the write was of one more byte (devkmsg_sysctl_set_loglvl).
+pub fn set_writes(text: &[u8], written: usize) -> KResult<()> {
     let words: [(&[u8], u8); 3] = [(b"on", ON), (b"off", OFF), (b"ratelimit", RATELIMIT)];
     let (_, w) = words
         .iter()
-        .find(|(n, _)| b.starts_with(n) && b.len() == n.len() + 1)
+        .find(|(n, _)| text.starts_with(n) && written == n.len() + 1)
         .ok_or(EINVAL)?;
     WRITES.store(*w, Relaxed);
     Ok(())

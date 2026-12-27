@@ -7209,6 +7209,8 @@ struct Sysctl {
     ino: u64,
     /// A string entry (proc_dostring), else a number entry.
     string: bool,
+    /// Its writer is given empty writes too, which it may refuse.
+    empty: bool,
     mode: u32,
     get: Arc<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>,
     put: Box<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>,
@@ -7232,10 +7234,7 @@ impl Node for Sysctl {
         Ok(copy_out(&(self.get)()?, off, buf))
     }
     fn write_at(&self, off: u64, buf: &[u8], _nb: bool) -> KResult<usize> {
-        // An empty write does nothing, but where a text entry checks its
-        // length (printk_devkmsg).
-        let checks = self.string && self.put_len.is_some();
-        if buf.is_empty() && !checks {
+        if buf.is_empty() && !self.empty {
             return Ok(0);
         }
         if let Some(f) = &self.put_len {
@@ -7269,6 +7268,7 @@ fn vm_sysctl(i: usize) -> Arc<dyn Node> {
     Arc::new(Sysctl {
         ino: 201 + i as u64,
         string: !vm_numeric(name, def),
+        empty: false,
         mode,
         get: Arc::new(move || {
             let v = match name {
@@ -7673,6 +7673,10 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
         ino: 0x0100_0000 + i as u64,
         // By the entry's default, as its writes are parsed.
         string: !numeric_default(&sysctl_default(def)),
+        empty: matches!(
+            name,
+            "kernel/printk_devkmsg" | "kernel/dmesg_restrict" | "kernel/kptr_restrict"
+        ),
         mode,
         get: Arc::new(move || {
             // Reads as nothing at all where the feature is missing.
@@ -7734,12 +7738,17 @@ fn generic_sysctl(i: usize) -> Arc<dyn Node> {
         }),
         put_len: match name {
             "kernel/printk_devkmsg" => Some(Box::new(move |off, b| {
-                if off == 0 {
-                    crate::kmsg::set_writes(b)?;
-                    let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
-                    let v = String::from_utf8_lossy(&b[..end]).into_owned();
-                    GENERIC_VALUES.lock().insert(i, v);
+                // proc_dostring: a write within the text goes on from there,
+                // up to a newline; one past it changes nothing.
+                let mut all = GENERIC_VALUES.lock();
+                let mut v = all.get(&i).map_or(def, |v| v).as_bytes().to_vec();
+                if !b.is_empty() && off <= v.len() as u64 {
+                    v.truncate(off as usize);
+                    v.extend(b.iter().take_while(|&&c| c != b'\n' && c != 0));
+                    v.truncate(9);
                 }
+                crate::kmsg::set_writes(&v, b.len())?;
+                all.insert(i, String::from_utf8_lossy(&v).into_owned());
                 Ok(b.len())
             })),
             _ => generic_numbers(i),
@@ -7768,11 +7777,6 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
         return None;
     }
     Some(Box::new(move |off, b| {
-        // Past position 0 a number entry ignores the write
-        // (sysctl_writes_strict 1).
-        if off != 0 {
-            return Ok(b.len());
-        }
         // proc_dointvec_minmax_sysadmin.
         if matches!(name, "kernel/dmesg_restrict" | "kernel/kptr_restrict")
             && !crate::task::cred::ns_capable(
@@ -7781,6 +7785,11 @@ fn generic_numbers(i: usize) -> Option<PutLen> {
             )
         {
             return Err(EPERM);
+        }
+        // Past position 0 a number entry ignores the write
+        // (sysctl_writes_strict 1).
+        if off != 0 || b.is_empty() {
+            return Ok(b.len());
         }
         // A pair is read, checked and stored as one (Linux's
         // rt_constraints_mutex, uclamp_mutex), so two writes can't both
