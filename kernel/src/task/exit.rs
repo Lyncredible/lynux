@@ -104,6 +104,8 @@ pub fn do_exit_thread() -> ! {
     }
     let (last, heir) = {
         let mut th = p.threads.lock();
+        // In one go with leaving the list, for who adds them up.
+        super::acct::thread_exited(t);
         th.retain(|x| x.tid() != t.tid());
         (th.is_empty(), th.first().map(|x| x.tid()))
     };
@@ -134,7 +136,6 @@ pub fn do_exit_thread() -> ! {
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
     crate::perf::exit(t);
-    super::acct::thread_exited(t);
     if last {
         process_exit(&p);
     }

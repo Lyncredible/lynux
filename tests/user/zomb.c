@@ -56,7 +56,7 @@ static void all(int k) {
     puts("");
 }
 static void burn(void) { for (clock_t c = clock(); clock() - c < 40000;); }
-static void *other(void *a) { prctl(PR_SET_NAME, "second"); usleep(700000); return 0; }
+static void *other(void *a) { prctl(PR_SET_NAME, "second"); usleep(1500000); return 0; }
 int main() {
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     mkdir("/tmp", 0777), mkdir("/tmp/cg", 0755), mount("cg", "/tmp/cg", "cgroup2", 0, 0);
@@ -74,7 +74,8 @@ int main() {
             if (i) for (;;) pause();
             _exit(3);
         }
-        usleep(90000);
+        // Until it pauses, or its first thread is gone.
+        for (int n = 0; i && n < 5000 && (i == 1 ? strncmp(rd(k, "syscall"), "34 ", 3) : !strstr(rd(k, "stat"), ") Z")); n++) usleep(2000);
         if (i) show(k);
         if (i == 2) all(k);
         if (i == 1) kill(k, SIGKILL);

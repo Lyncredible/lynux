@@ -15,14 +15,8 @@ pub fn clock_ns(id: i32) -> KResult<u64> {
             crate::arch::time::monotonic_raw_ns(),
         )),
         1 | 6 | 7 | 9 => Ok(crate::ns::clock_to_ns(id, monotonic_ns())),
-        2 => {
-            let (u, s) = crate::task::acct::process_times(&current().process);
-            Ok(u + s)
-        }
-        3 => {
-            let (u, s) = current().times.get();
-            Ok(u + s)
-        }
+        2 => Ok(crate::task::acct::process_runtime(&current().process)),
+        3 => Ok(current().runtime_ns()),
         id if id < 0 => cpu_clock(id),
         _ => Err(EINVAL),
     }
@@ -32,7 +26,8 @@ pub fn clock_ns(id: i32) -> KResult<u64> {
 /// ~pid << 3 | type, with bit 2 set for a thread clock.
 fn cpu_clock(id: i32) -> KResult<u64> {
     let pid = (!(id >> 3)) as u32;
-    let (u, s) = if id & 4 != 0 {
+    // CPUCLOCK_SCHED is exact, the others count ticks.
+    let (ran, (u, s)) = if id & 4 != 0 {
         let t = if pid == 0 {
             Some(crate::task::current_arc())
         } else {
@@ -40,7 +35,8 @@ fn cpu_clock(id: i32) -> KResult<u64> {
             crate::pidns::find_task(pid)
                 .filter(|t| alloc::sync::Arc::ptr_eq(&t.process, &current().process))
         };
-        t.ok_or(EINVAL)?.times.get()
+        let t = t.ok_or(EINVAL)?;
+        (t.runtime_ns(), t.times.get())
     } else {
         // The caller's own thread number names its process, too.
         let p = if pid == 0 || pid == crate::pidns::vnr(current().tid()) {
@@ -48,12 +44,14 @@ fn cpu_clock(id: i32) -> KResult<u64> {
         } else {
             crate::pidns::find_process(pid)
         };
-        crate::task::acct::process_times(&*p.ok_or(EINVAL)?)
+        let p = p.ok_or(EINVAL)?;
+        use crate::task::acct::{process_runtime, process_ticks};
+        (process_runtime(&p), process_ticks(&p))
     };
     Ok(match id & 3 {
         0 => u + s, // CPUCLOCK_PROF
         1 => u,     // CPUCLOCK_VIRT
-        2 => u + s, // CPUCLOCK_SCHED
+        2 => ran,   // CPUCLOCK_SCHED
         _ => return Err(EINVAL),
     })
 }
@@ -804,10 +802,7 @@ fn cpu_sleep_until(id: i32, target: u64, abs: bool, rem: u64) -> KResult<u64> {
     const STEP: u64 = 10_000_000;
     // The sleeper's own time spent checking does not count: on Linux it
     // is asleep, so it never moves its own process clock.
-    let own = || {
-        let (u, s) = current().times.get();
-        u + s
-    };
+    let own = || current().runtime_ns();
     let pid = (!(id >> 3)) as u32;
     let mine = pid == 0
         || crate::pidns::find_process(pid)
@@ -815,10 +810,12 @@ fn cpu_sleep_until(id: i32, target: u64, abs: bool, rem: u64) -> KResult<u64> {
     process_clock(id)?;
     let own0 = own();
     loop {
+        // Read before the clock, not to take off more than it counted.
+        let ran = own() - own0;
         // A task gone since is no longer a clock to wait on.
         let mut now = cpu_clock(id)?;
         if mine {
-            now = now.saturating_sub(own() - own0);
+            now = now.saturating_sub(ran);
         }
         if now >= target {
             return Ok(0);

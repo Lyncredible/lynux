@@ -227,7 +227,7 @@ pub fn sys_getrusage(who: i32, buf: u64) -> KResult<u64> {
             p.cmaxrss_kb.load(core::sync::atomic::Ordering::Relaxed),
             p.child_ctr.get(),
         ),
-        1 => acct::rusage(t.times.get(), acct::note_rss(p, &t.mm()), t.ctr.get()),
+        1 => acct::rusage(t.cputime(), acct::note_rss(p, &t.mm()), t.ctr.get()),
         _ => return Err(EINVAL),
     };
     uaccess::write_bytes(buf, &b)?;

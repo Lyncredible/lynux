@@ -1363,6 +1363,28 @@ def register(test):
         'TEST PASS initsig',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("badargs", "init=/tests/badargs", ["behavior done", "all -1: 0 differ", "all 0: 0 differ", "TEST PASS badargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
+    # CPU time is exact, not in ticks. Output as Linux 7.0's.
+    test("cpuexact", "init=/tests/cpuexact", [
+        'case: short runs',
+        '  process clock 1, thread clock 1, getrusage 1 1, times 1',
+        'case: the clock moves',
+        '  the same twice 0, at most 3 ms on 1',
+        '  getrusage each 0.5 ms 1',
+        'case: it sleeps',
+        '  less than 1 ms 1',
+        'case: two threads',
+        "  the process's is theirs 1, getrusage 1",
+        'case: read while threads switch, start and end',
+        '  the clock went back 0 times, getrusage 0',
+        'case: a child',
+        '  wait4 1, children 1',
+        "case: a timer on the process's clock",
+        '  early 0, over a tick late 0',
+        'case: /proc',
+        "  stat like getrusage 1, schedstat like the thread's clock 1",
+        "  a busy program's time grows as its clock does 1",
+        'TEST PASS cpuexact',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("cputimers", "init=/tests/cputimers", ["virtual ok", "prof ok", "process clock ok", "thread clock ok", "rlimit ok", "cpu nanosleep ok", "TEST PASS cputimers"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     # Edge-triggered events of other files: pidfds, inotify, fanotify, queues, userfaultfds, rings, seccomp listeners. Output as Linux 7.0's.
     test("epollmore", "init=/tests/epollmore", [

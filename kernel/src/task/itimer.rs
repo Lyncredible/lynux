@@ -27,7 +27,7 @@ pub enum CpuSrc {
 }
 
 /// A CPU-time clock: the source and Linux's CPUCLOCK kind (0 PROF: user
-/// plus system, 1 VIRT: user only, 2 SCHED: user plus system).
+/// plus system, 1 VIRT: user only, both in ticks; 2 SCHED: exact).
 #[derive(Clone)]
 pub struct CpuClock {
     pub src: CpuSrc,
@@ -38,8 +38,12 @@ impl CpuClock {
     /// The clock's current value in ns; None once its process or thread
     /// is gone.
     fn now(&self) -> Option<u64> {
+        use super::acct::{process_runtime, process_ticks};
+        let sched = self.kind == 2;
         let (u, s) = match &self.src {
-            CpuSrc::Process(p) => super::acct::process_times(&*p.upgrade()?),
+            CpuSrc::Process(p) if sched => return Some(process_runtime(&*p.upgrade()?)),
+            CpuSrc::Thread(t) if sched => return Some(t.upgrade()?.runtime_ns()),
+            CpuSrc::Process(p) => process_ticks(&*p.upgrade()?),
             CpuSrc::Thread(t) => t.upgrade()?.times.get(),
         };
         Some(if self.kind == 1 { u } else { u + s })
