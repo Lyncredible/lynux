@@ -210,11 +210,20 @@ pub fn sendto_file(f: &File, buf: u64, len: u64, flags: u32, addr: u64, alen: u3
     let len = ubuf(buf, len)?;
     is_sock(f)?;
     let to = if addr != 0 {
-        Some(SockAddr::from_user(addr, alen)?)
+        Some(dest(f, addr, alen)?)
     } else {
         None
     };
     send_iov(f, &[(buf, len)], flags, to, Ancillary::default())
+}
+
+/// The address of a send.
+fn dest(f: &File, addr: u64, len: u32) -> KResult<SockAddr> {
+    // SO_DOMAIN AF_INET, SO_PROTOCOL IPPROTO_UDP
+    let is = |name, v: i32| {
+        (ops(f).getsockopt(SOL_SOCKET, name)).is_ok_and(|b| b[..] == v.to_le_bytes())
+    };
+    SockAddr::dest(addr, len, || is(39, 2) && is(38, 17))
 }
 
 /// io_uring's: send what several buffers hold.
@@ -225,7 +234,7 @@ pub fn sendto_bufs(f: &File, v: &[(u64, u64)], flags: u32, addr: u64, alen: u32)
     }
     let to = match addr {
         0 => None,
-        a => Some(SockAddr::from_user(a, alen)?),
+        a => Some(dest(f, a, alen)?),
     };
     send_iov(f, v, flags, to, Ancillary::default())
 }
@@ -662,7 +671,7 @@ fn write_control(h: &MsgHdr, anc: Ancillary, flags: u32) -> KResult<(u64, u32, V
 fn sendmsg_one(f: &File, m: u64, flags: u32) -> KResult<u64> {
     let h = read_msghdr(m)?;
     let to = if h.name != 0 && h.namelen != 0 {
-        Some(SockAddr::from_user(h.name, h.namelen)?)
+        Some(dest(f, h.name, h.namelen)?)
     } else {
         None
     };

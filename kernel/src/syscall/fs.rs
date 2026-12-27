@@ -667,6 +667,9 @@ pub fn gather(f: &File, v: &[(u64, u64)]) -> KResult<Vec<u8>> {
         let l = l as usize;
         if uaccess::read_bytes(b, &mut data[at..at + l]).is_err() {
             let ok = uaccess::accessible(b, l, false);
+            if let Some(s) = f.node.as_socket() {
+                s.bad_buffer();
+            }
             if at + ok == 0 || matches!(f.node.kind(), Kind::Fifo | Kind::Socket) {
                 return Err(EFAULT);
             }
