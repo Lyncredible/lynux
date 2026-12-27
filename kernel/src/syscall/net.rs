@@ -217,6 +217,40 @@ pub fn sendto_file(f: &File, buf: u64, len: u64, flags: u32, addr: u64, alen: u3
     send_iov(f, &[(buf, len)], flags, to, Ancillary::default())
 }
 
+/// io_uring's: send what several buffers hold.
+pub fn sendto_bufs(f: &File, v: &[(u64, u64)], flags: u32, addr: u64, alen: u32) -> KResult<u64> {
+    is_sock(f)?;
+    if v.iter().any(|&(b, l)| !uaccess::access_ok(b, l)) {
+        return Err(EFAULT);
+    }
+    let to = match addr {
+        0 => None,
+        a => Some(SockAddr::from_user(a, alen)?),
+    };
+    send_iov(f, v, flags, to, Ancillary::default())
+}
+
+/// io_uring's: receive into several buffers.
+pub fn recv_bufs(f: &File, v: &[(u64, u64)], flags: u32) -> KResult<u64> {
+    is_sock(f)?;
+    if v.iter().any(|&(b, l)| !uaccess::access_ok(b, l)) {
+        return Err(EFAULT);
+    }
+    let len: u64 = v.iter().map(|x| x.1).sum();
+    let (data, (n, ..)) = receive_by(f, len as usize, flags, |b, nb| {
+        ops(f).recvfrom(b, flags, nb)
+    })?;
+    if !discards(f, flags) {
+        let mut rest = &data[..n.min(data.len())];
+        for &(b, l) in v {
+            let (now, then) = rest.split_at(rest.len().min(l as usize));
+            uaccess::write_bytes(b, now)?;
+            rest = then;
+        }
+    }
+    Ok(n as u64)
+}
+
 /// Send what `iov` names: one message, or a stream's bytes in large pieces.
 fn send_iov(
     f: &File,

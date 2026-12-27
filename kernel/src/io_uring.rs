@@ -91,6 +91,10 @@ const CQE_F_BUF_MORE: u32 = 16;
 // sqe->ioprio of socket requests.
 const RECVSEND_POLL_FIRST: u16 = 1;
 const RECV_MULTISHOT: u16 = 2;
+/// Several buffers at once.
+const RECVSEND_BUNDLE: u16 = 16;
+/// The most of them (PEEK_MAX_IMPORT).
+const BUNDLE_MAX: usize = 256;
 const ACCEPT_MULTISHOT: u16 = 1;
 const ACCEPT_DONTWAIT: u16 = 2;
 const ACCEPT_POLL_FIRST: u16 = 4;
@@ -307,6 +311,10 @@ struct Sqe {
     addr3: u64,
     /// Not of the sqe: what a MSG_WAITALL request got done so far.
     done: u32,
+    /// A bundle being sent.
+    sending: Option<Sending>,
+    /// It waited for its file.
+    waited: bool,
     /// What its pointers named when it was submitted.
     kept: Option<Arc<uaccess::Kept>>,
     /// Which request it is; user data may be used again.
@@ -507,6 +515,8 @@ impl Sqe {
             gone: false,
             leaving: false,
             done: 0,
+            sending: None,
+            waited: false,
         }
     }
     fn linked(&self) -> bool {
@@ -519,6 +529,9 @@ impl Sqe {
             0 => -ECANCELED.0,
             n => n as i32,
         }
+    }
+    fn bundle(&self) -> bool {
+        self.select() && self.ioprio & RECVSEND_BUNDLE != 0
     }
     fn select(&self) -> bool {
         self.flags & SQE_BUFFER_SELECT != 0
@@ -540,8 +553,10 @@ impl Sqe {
         }
         let prio = match self.opcode {
             OP_READ | OP_WRITE | OP_READV | OP_WRITEV | OP_READ_FIXED | OP_WRITE_FIXED => u16::MAX,
-            OP_SEND | OP_SENDMSG => RECVSEND_POLL_FIRST,
-            OP_RECV | OP_RECVMSG => RECVSEND_POLL_FIRST | RECV_MULTISHOT,
+            OP_SENDMSG => RECVSEND_POLL_FIRST,
+            OP_SEND => RECVSEND_POLL_FIRST | RECVSEND_BUNDLE,
+            OP_RECVMSG => RECVSEND_POLL_FIRST | RECV_MULTISHOT,
+            OP_RECV => RECVSEND_POLL_FIRST | RECV_MULTISHOT | RECVSEND_BUNDLE,
             OP_ACCEPT => ACCEPT_MULTISHOT | ACCEPT_DONTWAIT | ACCEPT_POLL_FIRST,
             _ => 0,
         };
@@ -934,21 +949,105 @@ enum BufMem {
 impl BufRing {
     /// The entry at `head`, if the process has added it.
     fn peek(&self) -> KResult<Option<(u64, u32, u16)>> {
+        if self.tail()? == self.head {
+            return Ok(None);
+        }
+        self.entry().map(Some)
+    }
+
+    fn tail(&self) -> KResult<u16> {
         let tail = match &self.mem {
             BufMem::User(a) => uaccess::read::<u16>(a + 14)?,
             BufMem::Kernel(p) => unsafe {
                 core::ptr::read_volatile(crate::phys_to_virt(p.page(0)).add(14) as *const u16)
             },
         };
-        if tail == self.head {
-            return Ok(None);
-        }
         fence(Ordering::Acquire);
+        Ok(tail)
+    }
+
+    fn entry(&self) -> KResult<(u64, u32, u16)> {
         let [addr, w] = match &self.mem {
             BufMem::User(a) => uaccess::read::<[u64; 2]>(a + self.at())?,
             BufMem::Kernel(p) => unsafe { core::ptr::read_volatile(kptr(p, self.at())) },
         };
-        Ok(Some((addr, w as u32, (w >> 32) as u16)))
+        Ok((addr, w as u32, (w >> 32) as u16))
+    }
+
+    /// The next buffers, for `max` bytes; 0: one buffer
+    /// (io_ring_buffers_peek).
+    fn bunch(&self, max: u64) -> KResult<Bunch> {
+        let mut r = self.clone();
+        let tail = r.tail()?;
+        let there = tail.wrapping_sub(r.head).min(r.entries) as usize;
+        if there == 0 {
+            return Err(ENOBUFS);
+        }
+        let (_, first, bid) = r.entry()?;
+        let n = match (max, first) {
+            (0, _) => 1,
+            (_, 0) => return Err(ENOBUFS),
+            _ => there.min(max.div_ceil(first as u64).min(BUNDLE_MAX as u64) as usize),
+        };
+        let mut left = match max {
+            0 => i32::MAX as u64,
+            m => m,
+        };
+        let mut b = Bunch {
+            bufs: Vec::with_capacity(n),
+            len: 0,
+            bid,
+            last: false,
+            cut: false,
+            list: None,
+        };
+        for _ in 0..n {
+            let (addr, len, _) = r.entry()?;
+            let mut len = len as u64;
+            if len > left {
+                len = left;
+                if !r.inc {
+                    b.cut = true;
+                    // Only whole ones follow the first.
+                    if !b.bufs.is_empty() {
+                        break;
+                    }
+                }
+            }
+            b.bufs.push((addr, len));
+            b.len += len;
+            left -= len;
+            if left == 0 {
+                break;
+            }
+            r.head = r.head.wrapping_add(1);
+        }
+        b.last = r.head == tail;
+        Ok(b)
+    }
+
+    /// Use `n` bytes of `b`; whether the last one used is used up.
+    fn consume_bunch(&mut self, b: &Bunch, mut n: u64) -> KResult<bool> {
+        if !self.inc {
+            let mut used = 0;
+            for &(_, l) in &b.bufs {
+                if n == 0 {
+                    break;
+                }
+                n -= n.min(l);
+                used += 1;
+            }
+            self.head = self.head.wrapping_add(used);
+            return Ok(true);
+        }
+        while n > 0 {
+            let len = self.entry()?.1 as u64;
+            if len == 0 || !self.consume(n.min(len) as u32)? {
+                return Ok(false);
+            }
+            n -= n.min(len);
+        }
+        Ok(true)
     }
 
     /// Offset of the entry at `head`.
@@ -1006,6 +1105,29 @@ struct Picked {
     full: u32,
     bid: u16,
     ring: bool,
+}
+
+/// Buffers picked for a request with IORING_RECVSEND_BUNDLE.
+struct Bunch {
+    bufs: Vec<(u64, u64)>,
+    len: u64,
+    /// The first one's.
+    bid: u16,
+    /// There are no more.
+    last: bool,
+    /// The last one's length didn't fit.
+    cut: bool,
+    /// From a list: that one.
+    list: Option<Picked>,
+}
+
+/// A bundle being sent: its buffers are used already.
+#[derive(Clone)]
+struct Sending {
+    bufs: Vec<(u64, u64)>,
+    /// Of the completion.
+    flags: u32,
+    last: bool,
 }
 
 struct Inner {
@@ -1332,8 +1454,12 @@ impl Ring {
             *r = untold(*r, info);
         }
         let mut i = self.inner.lock();
-        for (u, r, _) in v {
-            self.post(&mut i, u, r, 0);
+        for (u, r, info) in v {
+            let flags = match info {
+                Some(More::Flags(f)) => f,
+                _ => 0,
+            };
+            self.post(&mut i, u, r, flags);
         }
     }
 
@@ -1459,18 +1585,42 @@ fn due(ns: u64, abs: bool, real: bool) -> u64 {
 }
 
 /// Where a WAITID that ends without a child writes zeros, and in whose memory.
-type Info = Option<(u64, Weak<crate::task::Process>)>;
+type Info = Option<More>;
+
+enum More {
+    /// Where waitid's siginfo goes, and whose memory that is.
+    Siginfo(u64, Weak<crate::task::Process>),
+    /// The completion's flags.
+    Flags(u32),
+}
 
 impl Sqe {
     fn info(&self) -> Info {
-        (self.opcode == OP_WAITID).then(|| (self.off, self.by.clone()))
+        match &self.sending {
+            Some(s) => Some(More::Flags(s.flags)),
+            None => (self.opcode == OP_WAITID).then(|| More::Siginfo(self.off, self.by.clone())),
+        }
     }
+}
+
+/// Take the first `n` bytes off `v`.
+fn skip(v: &mut Vec<(u64, u64)>, mut n: u64) {
+    let mut whole = 0;
+    for (b, l) in v.iter_mut() {
+        let now = n.min(*l);
+        (*b, *l, n) = (*b + now, *l - now, n - now);
+        if *l > 0 {
+            break;
+        }
+        whole += 1;
+    }
+    v.drain(..whole);
 }
 
 /// `res` of a request cancelled, after writing its siginfo.
 fn untold(res: i32, info: &Info) -> i32 {
     match info {
-        Some((at, by)) if is_me(by) => match tell_waitid(&Err(ECANCELED), *at) {
+        Some(More::Siginfo(at, by)) if is_me(by) => match tell_waitid(&Err(ECANCELED), *at) {
             Err(e) => -e.0,
             Ok(()) => res,
         },
@@ -1531,6 +1681,7 @@ impl Ring {
         };
         if sqe.ioprio & first != 0 {
             sqe.ioprio &= !first;
+            sqe.waited = true;
             return Outcome::Later(Wait::Ready(f, ev, 0));
         }
         if net && !msg {
@@ -1542,6 +1693,9 @@ impl Ring {
         // SOCK_STREAM and SOCK_SEQPACKET (io_net_retry).
         let all =
             net && !sqe.select() && sqe.op_flags & MSG_WAITALL != 0 && matches!(ty, Some(1 | 5));
+        if sqe.opcode == OP_SEND && sqe.bundle() && f.node.as_socket().is_some() {
+            return self.send_bunch(sqe, &f, dontwait, matches!(ty, Some(1 | 5)));
+        }
         // What it goes on until.
         let goal = match msg {
             true if all => sqe.msg_len(),
@@ -1663,6 +1817,178 @@ impl Ring {
         if whole { flags } else { flags | CQE_F_BUF_MORE }
     }
 
+    /// Pick buffers for a bundle of `max` bytes (0: one buffer).
+    fn pick_bunch(&self, sqe: &Sqe, max: u64) -> KResult<Bunch> {
+        let ring = match self.inner.lock().groups.get(&sqe.buf_index).ok_or(ENOENT)? {
+            Group::Ring(r) => Some(r.clone()),
+            Group::List(_) => None,
+        };
+        if let Some(r) = ring {
+            return r.bunch(max);
+        }
+        // One at a time.
+        let b = self.pick(sqe, max)?;
+        let last = match self.inner.lock().groups.get(&sqe.buf_index) {
+            Some(Group::List(l)) => l.is_empty(),
+            _ => true,
+        };
+        // A send takes all of it.
+        let len = match sqe.opcode {
+            OP_SEND => b.full as u64,
+            _ => b.len,
+        };
+        Ok(Bunch {
+            bufs: Vec::from([(b.addr, len)]),
+            len,
+            bid: b.bid,
+            last,
+            cut: false,
+            list: Some(b),
+        })
+    }
+
+    /// `n` bytes of `b` are used: the completion's flags.
+    fn used_bunch(&self, sqe: &Sqe, b: &Bunch, n: u64) -> u32 {
+        let flags = CQE_F_BUFFER | (b.bid as u32) << 16;
+        let ring = match self.inner.lock().groups.get(&sqe.buf_index) {
+            Some(Group::Ring(r)) if b.list.is_none() => Some(r.clone()),
+            _ => None,
+        };
+        let Some(mut r) = ring else { return flags };
+        let whole = r.consume_bunch(b, n).unwrap_or(true);
+        if let Some(Group::Ring(g)) = self.inner.lock().groups.get_mut(&sqe.buf_index) {
+            g.head = r.head;
+        }
+        if whole { flags } else { flags | CQE_F_BUF_MORE }
+    }
+
+    /// RECV with IORING_RECVSEND_BUNDLE: one buffer first, then those for
+    /// what is known to be left, told of together (io_recv_finish).
+    fn recv_bunch(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        const ANEW: u32 = CQE_F_SOCK_NONEMPTY | CQE_F_BUF_MORE;
+        let sock = f.node.as_socket().ok_or(ENOTSOCK)?;
+        let multi = sqe.ioprio & RECV_MULTISHOT != 0;
+        let mut left = None;
+        loop {
+            let known = |left: Option<u64>| left.filter(|&n| n > 1).unwrap_or(0);
+            let mut max = match sqe.len {
+                0 => known(left),
+                n => n as u64,
+            };
+            let (mut done, mut flags, mut end) = (0, 0, false);
+            for again in [false, true] {
+                let b = self.pick_bunch(sqe, max)?;
+                let r = net::recv_bufs(f, &b.bufs, sqe.op_flags & !MSG_WAITALL);
+                let n = match r {
+                    Ok(n) if n > 0 => n,
+                    r => {
+                        if let Some(b) = b.list {
+                            self.unpick(sqe, b);
+                        }
+                        if again {
+                            end = !matches!(r, Err(EAGAIN));
+                            break;
+                        }
+                        r?;
+                        let more = sock.inq().is_some_and(|q| q > 0);
+                        let flags = if more { CQE_F_SOCK_NONEMPTY } else { 0 };
+                        return Ok(Outcome::Done(0, flags));
+                    }
+                };
+                left = sock.inq().map(|n| n as u64);
+                let mut now = self.used_bunch(sqe, &b, n);
+                if left.is_some_and(|n| n > 0) {
+                    now |= CQE_F_SOCK_NONEMPTY;
+                }
+                flags = match again {
+                    true => flags & !ANEW | now & ANEW,
+                    false => now,
+                };
+                done += n;
+                end = b.last;
+                max = known(left);
+                if b.last || b.cut || max == 0 || n < b.len {
+                    break;
+                }
+            }
+            if !multi || end || !self.post_more(sqe, done as i32, flags) {
+                return Ok(Outcome::Done(done as i32, flags));
+            }
+            // Known to be empty: wait. Unknown (datagrams): try again.
+            if left == Some(0) {
+                return Err(EAGAIN);
+            }
+        }
+    }
+
+    /// SEND with IORING_RECVSEND_BUNDLE: the buffers are used when picked,
+    /// also if it waits or fails. Goes on until there are no more, unless it
+    /// had to wait (io_send).
+    fn send_bunch(&self, sqe: &mut Sqe, f: &Arc<File>, dontwait: bool, all: bool) -> Outcome {
+        let mut again = false;
+        let me = crate::task::current();
+        loop {
+            if sqe.sending.is_none() {
+                let max = match sqe.len {
+                    0 => i32::MAX as u64,
+                    n => n as u64,
+                };
+                let b = match self.pick_bunch(sqe, max) {
+                    Ok(b) => b,
+                    Err(e) => return Outcome::Done(-e.0, 0),
+                };
+                sqe.sending = Some(Sending {
+                    flags: self.used_bunch(sqe, &b, b.len),
+                    last: b.last,
+                    bufs: b.bufs,
+                });
+            }
+            let Some(s) = &sqe.sending else { continue };
+            let (flags, last) = (s.flags, s.last);
+            let generation = crate::task::wait::poll_generation();
+            let (fl, alen) = (sqe.op_flags | MSG_NOSIGNAL, sqe.file_index as u16 as u32);
+            me.nowait.store(true, Ordering::Relaxed);
+            let r = sqe.stable(|| net::sendto_bufs(f, &s.bufs, fl, sqe.off, alen));
+            me.nowait.store(false, Ordering::Relaxed);
+            let res = match r {
+                Err(EAGAIN) if !dontwait => {
+                    let ready = f.poll() & (POLLOUT | POLLERR | POLLHUP) != 0;
+                    if ready && !again {
+                        again = true;
+                        continue;
+                    }
+                    sqe.waited = true;
+                    // It may have become ready since, with no wakeup to come.
+                    let since = if ready { generation } else { 0 };
+                    return Outcome::Later(Wait::Ready(f.clone(), POLLOUT, since));
+                }
+                Err(_) if sqe.done > 0 => sqe.done as i32,
+                Err(e) => -e.0,
+                Ok(n) => {
+                    sqe.done += n as u32;
+                    if all
+                        && n > 0
+                        && let Some(s) = &mut sqe.sending
+                    {
+                        skip(&mut s.bufs, n);
+                        if !s.bufs.is_empty() {
+                            continue;
+                        }
+                    }
+                    sqe.done as i32
+                }
+            };
+            if res <= 0 || last || sqe.waited || !self.post_more(sqe, res, flags) {
+                return Outcome::Done(res, flags);
+            }
+            // The length was for the first.
+            sqe.len = 0;
+            sqe.done = 0;
+            sqe.sending = None;
+            again = false;
+        }
+    }
+
     /// Post a multishot request's completion with more to come; false when
     /// the CQ is full, which ends the request.
     fn post_more(&self, sqe: &Sqe, res: i32, flags: u32) -> bool {
@@ -1677,6 +2003,9 @@ impl Ring {
     /// RECV and RECVMSG: with their own or a provided buffer, once or
     /// multishot.
     fn recv(&self, sqe: &Sqe, f: &Arc<File>) -> KResult<Outcome> {
+        if sqe.bundle() {
+            return self.recv_bunch(sqe, f);
+        }
         let sock = f.node.as_socket().ok_or(ENOTSOCK)?;
         let msg = sqe.opcode == OP_RECVMSG;
         let multi = sqe.ioprio & RECV_MULTISHOT != 0;
