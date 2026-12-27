@@ -2,6 +2,7 @@
 //! reads (dmesg). Ring lines carry Linux's "<6>[secs.usecs] " prefix.
 use crate::sync::SpinLock;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 pub const LOG_SIZE: usize = 64 * 1024;
 
@@ -27,6 +28,48 @@ static LOCK: SpinLock<Log> = SpinLock::new(Log {
     clear: 0,
     at_line_start: true,
 });
+
+/// Linux's console_printk, as kernel.printk shows it: the level below which
+/// messages reach the console, that of /dev/kmsg writes without one, the
+/// lowest the first may be set to by syslog(2), and its default.
+pub static LEVELS: [AtomicI32; 4] = [
+    AtomicI32::new(7),
+    AtomicI32::new(4),
+    AtomicI32::new(1),
+    AtomicI32::new(7),
+];
+/// The console's level before SYSLOG_ACTION_CONSOLE_OFF, or -1.
+static SAVED: AtomicI32 = AtomicI32::new(-1);
+
+/// The boot parameters `quiet`, `debug` and `loglevel=`.
+pub fn boot_level(cmdline: &str) {
+    for a in cmdline.split(' ') {
+        let level = match a {
+            "quiet" => Some(4),
+            "debug" => Some(10),
+            _ => a.strip_prefix("loglevel=").and_then(|v| v.parse().ok()),
+        };
+        if let Some(l) = level {
+            LEVELS[0].store(l, Relaxed);
+        }
+    }
+}
+
+/// SYSLOG_ACTION_CONSOLE_OFF, _ON and _LEVEL.
+pub fn console_off() {
+    let _ = SAVED.compare_exchange(-1, LEVELS[0].load(Relaxed), Relaxed, Relaxed);
+    LEVELS[0].store(LEVELS[2].load(Relaxed), Relaxed);
+}
+pub fn console_on() {
+    let l = SAVED.swap(-1, Relaxed);
+    if l != -1 {
+        LEVELS[0].store(l, Relaxed);
+    }
+}
+pub fn console_level(l: i32) {
+    LEVELS[0].store(l.max(LEVELS[2].load(Relaxed)), Relaxed);
+    SAVED.store(-1, Relaxed);
+}
 
 /// Readers blocked in SYSLOG_ACTION_READ; `WRITTEN` says to wake them. The
 /// wake is left to the timer interrupt, as printing may happen anywhere
@@ -220,18 +263,27 @@ impl Write for Out<'_> {
         for b in s.bytes() {
             self.put(b, if b == 0 { b' ' } else { b });
         }
-        crate::vt::kwrite(s.as_bytes());
+        if self.shown() {
+            crate::vt::kwrite(s.as_bytes());
+        }
         Ok(())
     }
 }
 
 impl Out<'_> {
+    /// Whether the console shows it: a panic always.
+    fn shown(&self) -> bool {
+        self.0.is_none() || ((self.1.unwrap_or(6) & 7) as i32) < LEVELS[0].load(Relaxed)
+    }
+
     /// `b` to the console, `r` to the ring.
     fn put(&mut self, b: u8, r: u8) {
-        if b == b'\n' {
-            crate::serial::write_byte(b'\r');
+        if self.shown() {
+            if b == b'\n' {
+                crate::serial::write_byte(b'\r');
+            }
+            crate::serial::write_byte(b);
         }
-        crate::serial::write_byte(b);
         if let Some(log) = self.0.as_deref_mut() {
             if log.at_line_start {
                 log.at_line_start = false;

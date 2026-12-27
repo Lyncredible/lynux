@@ -192,6 +192,9 @@ int main(void) {
     // /dev/kmsg: one record per read, consecutive sequence numbers.
     int km = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
     CHECK(km >= 0);
+    // It writes more than the limit on each open file lets through.
+    int pd = open("/proc/sys/kernel/printk_devkmsg", O_WRONLY);
+    CHECK(write(pd, "on\n", 3) == 3 && close(pd) == 0);
     int kw = open("/dev/kmsg", O_WRONLY);
     CHECK(kw >= 0 && write(kw, "<5>kmsg-marker\n", 15) == 15);
     CHECK(find_record(km, "kmsg-marker") == (1 << 3 | 5)); // user.notice

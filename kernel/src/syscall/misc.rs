@@ -822,24 +822,29 @@ pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
     Ok(0)
 }
 
-/// syslog(2) (klogctl): the kernel log ring. As Linux with dmesg_restrict
-/// set (Ubuntu's default), every action needs CAP_SYSLOG.
+/// syslog(2) (klogctl): the kernel log ring.
 pub fn sys_syslog(ty: i32, buf: u64, len: i32) -> KResult<u64> {
-    const CAP_SYSLOG: u32 = 34;
-    if !crate::task::cred::ns_capable(&crate::userns::init(), CAP_SYSLOG) {
-        return Err(EPERM);
-    }
+    crate::kmsg::may_syslog(ty)?;
     let copy = |v: &[u8]| -> KResult<u64> {
         uaccess::write_bytes(buf, v)?;
         Ok(v.len() as u64)
     };
     match ty {
-        0 | 1 | 6 | 7 => Ok(0), // CLOSE, OPEN, CONSOLE_OFF/ON
+        0 | 1 => Ok(0), // CLOSE, OPEN
+        6 => {
+            crate::console::console_off();
+            Ok(0)
+        }
+        7 => {
+            crate::console::console_on();
+            Ok(0)
+        }
         8 => {
             // CONSOLE_LEVEL
             if !(1..=8).contains(&len) {
                 return Err(EINVAL);
             }
+            crate::console::console_level(len);
             Ok(0)
         }
         2..=4 => {

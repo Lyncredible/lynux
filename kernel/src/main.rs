@@ -114,6 +114,7 @@ pub extern "C" fn kernel_entry(start_info: u32) -> ! {
     }
     let cmdline = unsafe { cstr_at(si.cmdline_paddr) };
     kprintln!("cmdline: {}", cmdline);
+    console::boot_level(cmdline);
     let mm = unsafe {
         core::slice::from_raw_parts(
             phys_to_virt(si.memmap_paddr) as *const pvh::MemmapEntry,
