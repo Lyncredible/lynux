@@ -32,7 +32,7 @@ AREAS = {
     "kernel/src/tty.rs": "tty,pty,vt,console,zsh,sshd",
     "kernel/src/pty.rs": "tty,pty,sshd",
     "kernel/src/vt.rs": "tty,vt,console",
-    "kernel/src/task/signal.rs": "sig,sleep,ptrace,gdb,pidns,cputimers",
+    "kernel/src/task/signal.rs": "sig,stop,sleep,ptrace,gdb,pidns,cputimers",
     "kernel/src/io_uring.rs": "uring",
     "kernel/src/bpf/": "bpf,filter",
     "kernel/src/perf/": "perf",

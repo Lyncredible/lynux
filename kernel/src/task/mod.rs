@@ -456,6 +456,11 @@ pub struct Process {
 }
 
 impl Process {
+    /// Whether it is sure to end (SIGNAL_GROUP_EXIT).
+    pub fn ending(&self) -> bool {
+        self.fatal.load(Ordering::SeqCst) != 0 || self.group_exiting.load(Ordering::SeqCst)
+    }
+
     /// A child's state changed: wait4 and io_uring's WAITID look again.
     pub fn child_changed(&self) {
         self.child_wait.wake_all();
