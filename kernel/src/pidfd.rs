@@ -29,11 +29,18 @@ impl PidFd {
         }
         self.of.proc.upgrade().filter(|p| p.zombie.lock().is_none())
     }
+    /// Its live process, and the thread it stands for if not the first.
+    pub fn target(&self) -> Option<(Arc<Process>, Option<Arc<Task>>)> {
+        if self.of.task.is_some() {
+            return self.task().map(|t| (t.process.clone(), Some(t)));
+        }
+        self.live().map(|p| (p, None))
+    }
     /// The thread it stands for, if not a process's first; None once that
-    /// has exited.
+    /// has exited, or has its process's number by an exec.
     pub fn task(&self) -> Option<Arc<Task>> {
         let t = self.of.task.as_ref()?.upgrade()?;
-        crate::task::find_task(t.tid).filter(|q| Arc::ptr_eq(q, &t))
+        crate::task::find_task(self.of.id).filter(|q| Arc::ptr_eq(q, &t))
     }
     /// The number of its process or thread.
     pub fn id(&self) -> u32 {
@@ -91,13 +98,13 @@ impl PidRef {
     }
     /// PIDFD_THREAD
     pub fn of_thread(t: &Arc<Task>) -> PidRef {
-        if t.tid == t.process.pid {
+        if t.tid() == t.process.pid {
             return PidRef::first_of(&t.process);
         }
         PidRef {
             proc: Arc::downgrade(&t.process),
             task: Some(Arc::downgrade(t)),
-            id: t.tid,
+            id: t.tid(),
             thread: true,
             head: t.pid_head.clone(),
         }

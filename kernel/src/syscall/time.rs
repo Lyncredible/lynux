@@ -777,7 +777,7 @@ pub fn sys_timerfd_gettime(fd: i32, cur: u64) -> KResult<u64> {
 /// with no such task or kind. The clock is watched every 10 ms.
 fn cpu_nanosleep(id: i32, abs: bool, ns: u64, rem: u64) -> KResult<u64> {
     let pid = (!(id >> 3)) as u32;
-    if id & 4 != 0 && (pid == 0 || pid == crate::pidns::vnr(current().tid)) {
+    if id & 4 != 0 && (pid == 0 || pid == crate::pidns::vnr(current().tid())) {
         return Err(EINVAL);
     }
     let start = cpu_clock(id)?;

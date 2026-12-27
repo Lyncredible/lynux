@@ -68,8 +68,8 @@ fn core_name(sig: u32) -> Option<String> {
                 has_pid = true;
                 write!(out, "{}", p.pid)
             }
-            Some('i') => write!(out, "{}", crate::pidns::vnr(t.tid)),
-            Some('I') => write!(out, "{}", t.tid),
+            Some('i') => write!(out, "{}", crate::pidns::vnr(t.tid())),
+            Some('I') => write!(out, "{}", t.tid()),
             Some('u') => write!(out, "{}", c.uid),
             Some('g') => write!(out, "{}", c.gid),
             Some('s') => write!(out, "{sig}"),
@@ -122,7 +122,7 @@ fn prstatus(t: &Task, sig: u32) -> Vec<u8> {
     put(&mut b, 24, &mask.to_le_bytes());
     let p = &t.process;
     let vnr = crate::pidns::vnr;
-    put(&mut b, 32, &vnr(t.tid).to_le_bytes());
+    put(&mut b, 32, &vnr(t.tid()).to_le_bytes());
     let ppid = p.parent.lock().upgrade().map_or(0, |q| q.pid);
     put(&mut b, 36, &vnr(ppid).to_le_bytes());
     put(
@@ -255,14 +255,14 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
         }
         p.exit_code.store(sig as i32, Ordering::SeqCst);
         super::exit::kill_others();
-        for th in threads.iter().filter(|x| x.tid != t.tid) {
+        for th in threads.iter().filter(|x| x.tid() != t.tid()) {
             while th.state() != super::State::Dead {
                 super::yield_now();
             }
             th.wait_inactive();
         }
     }
-    if let Some(i) = threads.iter().position(|x| x.tid == t.tid) {
+    if let Some(i) = threads.iter().position(|x| x.tid() == t.tid()) {
         let me = threads.remove(i);
         threads.insert(0, me);
     }

@@ -1166,7 +1166,7 @@ impl Event {
         let st = self.attr.sample_type;
         let t = current();
         if st & S_TID != 0 {
-            r.q(t.process.pid as u64 | (t.tid as u64) << 32);
+            r.q(t.process.pid as u64 | (t.tid() as u64) << 32);
         }
         if st & S_TIME != 0 {
             r.q(self.time());
@@ -1206,7 +1206,7 @@ impl Event {
             r.q(tf.rip);
         }
         if st & S_TID != 0 {
-            r.q(t.process.pid as u64 | (t.tid as u64) << 32);
+            r.q(t.process.pid as u64 | (t.tid() as u64) << 32);
         }
         if st & S_TIME != 0 {
             r.q(self.time());
@@ -1317,7 +1317,7 @@ impl Event {
         let user = tf.from_user();
         (user && self.attr.bit(4))
             || (!user && self.attr.exclude_kernel())
-            || (self.attr.bit(7) && current().tid == 0)
+            || (self.attr.bit(7) && current().tid() == 0)
     }
 
     /// `n` more events (or ns): a sample each time the period runs out.
@@ -1419,7 +1419,7 @@ pub fn tick(tf: &crate::arch::TrapFrame) {
     if SAMPLING.load(Relaxed) == 0 || !crate::task::has_current() {
         return;
     }
-    let idle = current().tid == 0;
+    let idle = current().tid() == 0;
     for e in samplers() {
         let c = e.cfg();
         if c == SW_CPU_CLOCK || (c == SW_TASK_CLOCK && !idle) {

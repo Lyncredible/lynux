@@ -435,7 +435,7 @@ impl Sqe {
         }
         static UID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         self.uid = UID.fetch_add(1, Ordering::Relaxed);
-        self.tid = crate::task::current().tid;
+        self.tid = crate::task::current().tid();
         self.by = Arc::downgrade(&crate::task::current().process);
         Ok(())
     }
@@ -1235,8 +1235,8 @@ fn mine(sleep: bool) -> Vec<Arc<Ring>> {
 fn used(skip: u32) -> Vec<Arc<Ring>> {
     let t = crate::task::current();
     let used = |r: &Arc<Ring>| {
-        let its = |s: &Sqe| s.tid == t.tid && s.own();
-        r.submitter.load(Ordering::Relaxed) == t.tid || {
+        let its = |s: &Sqe| s.tid == t.tid() && s.own();
+        r.submitter.load(Ordering::Relaxed) == t.tid() || {
             let i = r.inner.lock();
             i.pending.iter().any(|p| its(&p.sqe)) || i.resume.iter().flatten().any(its)
         }
@@ -1357,7 +1357,7 @@ pub fn exit() {
     t.left_uring.store(true, Ordering::SeqCst);
     let left = |o: &Arc<crate::task::Task>| o.left_uring.load(Ordering::SeqCst);
     let last = t.process.threads.lock().iter().all(left);
-    let its = |s: &Sqe| s.own() && (last || s.tid == t.tid);
+    let its = |s: &Sqe| s.own() && (last || s.tid == t.tid());
     let tracked = |p: &Pending| {
         let ring = |f: &Arc<File>| f.node.as_any().is::<Ring>();
         matches!(p.wait, Wait::Futex(_)) || p.on().is_some_and(ring)
@@ -2994,7 +2994,7 @@ impl Ring {
         // Others see only their own requests: they don't take it back, unless
         // the submitter is gone.
         let by = self.submitter.load(Ordering::Relaxed);
-        let its = by == 0 || by == crate::task::current().tid;
+        let its = by == 0 || by == crate::task::current().tid();
         if !has && !its {
             return self.work.load(Ordering::Relaxed);
         }
@@ -3025,7 +3025,7 @@ impl Ring {
 
     /// The caller, whose requests were cancelled, submits no more.
     fn leave(&self) {
-        let tid = crate::task::current().tid;
+        let tid = crate::task::current().tid();
         let was = (self.submitter).compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
         if was.is_ok() && self.flags & SETUP_DEFER_TASKRUN != 0 {
             self.has_work();
@@ -3036,7 +3036,7 @@ impl Ring {
     fn allowed(&self) -> KResult<()> {
         match self.issuer.load(Ordering::Relaxed) {
             0 => Ok(()),
-            t if t == crate::task::current().tid => Ok(()),
+            t if t == crate::task::current().tid() => Ok(()),
             _ => Err(EEXIST),
         }
     }
@@ -3642,7 +3642,7 @@ pub fn sys_io_uring_setup(entries: u32, params: u64) -> KResult<u64> {
         array_off,
         submitter: AtomicU32::new(0),
         issuer: AtomicU32::new(match flags & (SETUP_SINGLE_ISSUER | SETUP_R_DISABLED) {
-            SETUP_SINGLE_ISSUER => crate::task::current().tid,
+            SETUP_SINGLE_ISSUER => crate::task::current().tid(),
             _ => 0,
         }),
         work: AtomicBool::new(false),
@@ -3777,7 +3777,7 @@ pub fn sys_io_uring_enter(
             .uses_uring
             .store(true, Ordering::Relaxed);
         ring.submitter
-            .store(crate::task::current().tid, Ordering::Relaxed);
+            .store(crate::task::current().tid(), Ordering::Relaxed);
         ring.submit(to_submit)?
     } else {
         0
@@ -4149,7 +4149,7 @@ pub fn sys_io_uring_register(fd: i32, op: u32, arg: u64, nr: u32) -> KResult<u64
             }
             i.disabled = false;
             if ring.flags & SETUP_SINGLE_ISSUER != 0 {
-                (ring.issuer).store(crate::task::current().tid, Ordering::Relaxed);
+                (ring.issuer).store(crate::task::current().tid(), Ordering::Relaxed);
             }
             Ok(0)
         }

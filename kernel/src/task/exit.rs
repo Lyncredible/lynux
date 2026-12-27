@@ -35,7 +35,7 @@ pub fn kill_others() {
         .threads
         .lock()
         .iter()
-        .filter(|x| x.tid != t.tid)
+        .filter(|x| x.tid() != t.tid())
         .cloned()
         .collect();
     for o in others {
@@ -68,7 +68,7 @@ pub fn do_exit_thread() -> ! {
     crate::io_uring::exit();
     t.exiting.store(true, Ordering::SeqCst);
     super::signal::join_stop(t);
-    crate::syscall::futex::exit_pi(t.tid);
+    crate::syscall::futex::exit_pi(t.tid());
     let ctid = t.inner.lock().clear_child_tid;
     if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
         let _ = crate::uaccess::write::<u32>(ctid, 0);
@@ -93,8 +93,8 @@ pub fn do_exit_thread() -> ! {
     drop(filter);
     let (last, heir) = {
         let mut th = p.threads.lock();
-        th.retain(|x| x.tid != t.tid);
-        (th.is_empty(), th.first().map(|x| x.tid))
+        th.retain(|x| x.tid() != t.tid());
+        (th.is_empty(), th.first().map(|x| x.tid()))
     };
     release_fs(t);
     // Children this thread created now belong to another thread of the
@@ -104,7 +104,7 @@ pub fn do_exit_thread() -> ! {
             .children
             .lock()
             .iter()
-            .filter(|c| c.parent_tid.load(Ordering::Relaxed) == t.tid)
+            .filter(|c| c.parent_tid.load(Ordering::Relaxed) == t.tid())
             .cloned()
             .collect();
         for c in mine {
@@ -112,9 +112,9 @@ pub fn do_exit_thread() -> ! {
             send_pdeathsig(&c);
         }
     }
+    unregister_task(t);
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
-    unregister_task(t.tid);
     crate::perf::exit(t);
     super::acct::thread_exited(t);
     if last {

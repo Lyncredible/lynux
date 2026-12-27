@@ -165,7 +165,7 @@ fn wait_for<T>(
     mut attempt: impl FnMut(&mut BTreeMap<usize, Inode>) -> Result<T, Lock>,
     wait: bool,
 ) -> KResult<T> {
-    let tid = crate::task::current().tid;
+    let tid = crate::task::current().tid();
     loop {
         let blocker = {
             let mut l = LOCKS.lock();

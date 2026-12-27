@@ -551,7 +551,7 @@ fn scm_creds(pid: i32, uid: u32, gid: u32) -> KResult<[u32; 3]> {
     } else {
         None
     };
-    Ok([t.ok_or(ESRCH)?.tid, ku, kg])
+    Ok([t.ok_or(ESRCH)?.tid(), ku, kg])
 }
 
 /// Close descriptors installed for a receive that did not complete: the

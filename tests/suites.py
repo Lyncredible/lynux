@@ -8095,6 +8095,35 @@ def register(test):
         '  SIGTSTP: runs still still still',
         'TEST PASS stopall',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A thread that isn't the first execs; PTRACE_EVENT_EXIT of killed threads. Output as Linux 7.0's.
+    test("execthr", "init=/tests/execthr", [
+        'case: numbers',
+        '  before 0 0 0',
+        '  gettid is the pid, tasks 1: the pid',
+        '  the old number: proc -2, tgkill -3, kill -3',
+        '  tgkill to the pid 0, tkill 0, priority 0',
+        '  a pidfd of the pid 1, main thread by number 1',
+        '  after 0 0 11',
+        "  signals: the thread's -3, the process's 0 0",
+        '  kill as a thread 0, wait pid 9, 11 11 11',
+        'case: tgkill',
+        '  old -3, pid 0, wait pid f',
+        'case: robust futexes',
+        "  held by the pid's number: 0, died",
+        '  held by the thread: tid',
+        'case: traced',
+        '  pid 6057f message number',
+        '  pid 4057f message tid',
+        '  pid 6057f message number',
+        '  pid 9',
+        'case: the exit stop',
+        '  threads 1: pid 6057f, then pid 9',
+        '  threads 2: pid 6057f, then pid 9',
+        '  threads 1: pid 6057f, killed again 0, then pid 9',
+        '  threads 2: pid 6057f, killed again 0, then pid 9',
+        '  by itself: 6057f, killed tid 6057f',
+        'TEST PASS execthr',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # PIDFD_THREAD: pidfds of one thread. Output as Linux 7.0's.
     test("pidfdthr", "init=/tests/pidfdthr", [
         'case: opening',

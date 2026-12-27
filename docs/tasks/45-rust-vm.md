@@ -40,6 +40,7 @@ this adds the Rust toolchain and the source so `cargo build` works in there.
   Regression test: `tests/user/execmt.c` (suite `execmt`) — spawn a sleeper
   and a spinner, exec ourselves; the child verifies the same pid and a
   single thread left.
+  The execing thread takes the process's number (test `execthr`).
 - `tests/server/90-test`: as dev over SSH — `cargo build --release
   --offline` in `~/lynux`, then the kernel binary must be an ELF. The
   `server`/`server-claude` suites expect `rust build ok` where the host has

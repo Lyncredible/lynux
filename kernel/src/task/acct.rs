@@ -106,7 +106,7 @@ pub fn reaped_counters(c: &Process) -> [u64; N] {
 pub fn block_io(write: bool, bytes: usize) {
     if has_current() {
         let t = current();
-        if t.tid != 0 {
+        if t.tid() != 0 {
             t.ctr
                 .inc(if write { OUBLOCK } else { INBLOCK }, bytes as u64 / 512);
         }
@@ -133,7 +133,7 @@ pub fn fault_done(t: &Task, blocks_before: u64) -> bool {
 pub fn tick(user: bool, ticks: Option<u64>) {
     let t = current();
     let st = &crate::smp::this_cpu().stat;
-    if t.tid == 0 {
+    if t.tid() == 0 {
         CPU_IDLE.fetch_add(1, Ordering::Relaxed);
         st[2].fetch_add(1, Ordering::Relaxed);
     } else {

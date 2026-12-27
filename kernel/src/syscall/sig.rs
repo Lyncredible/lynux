@@ -255,7 +255,7 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
     if tid.is_some_and(|t| t <= 0) || tid.is_some() && tgid <= 0 {
         return Err(EINVAL);
     }
-    let own = crate::pidns::vnr(me.tid) as i32;
+    let own = crate::pidns::vnr(me.tid()) as i32;
     if (info.code >= 0 || info.code == SI_TKILL) && tid.unwrap_or(tgid) != own {
         return Err(EPERM);
     }

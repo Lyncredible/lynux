@@ -249,7 +249,7 @@ fn waiter(key: (u64, u64), bitset: u32, target: Option<(u64, u64)>) -> Arc<Waite
         wq: WaitQueue::new(),
         key: SpinLock::new(key),
         pi: AtomicBool::new(false),
-        tid: current().tid,
+        tid: current().tid(),
         target,
         died: AtomicBool::new(false),
         first: None,
@@ -453,7 +453,7 @@ pub fn exit_robust_list() {
     let Ok([mut entry, offset, pending]) = uaccess::read::<[u64; 3]>(head) else {
         return;
     };
-    let tid = crate::pidns::vnr(current().tid);
+    let tid = crate::pidns::vnr(current().tid());
     for _ in 0..2048 {
         let ptr = entry & !1;
         if ptr == head {
@@ -812,7 +812,7 @@ fn user_cmpxchg(addr: u64, old: u32, new: u32) -> KResult<bool> {
 }
 
 fn me_vtid() -> u32 {
-    crate::pidns::vnr(current().tid)
+    crate::pidns::vnr(current().tid())
 }
 
 /// A waiter handed the lock: when its owner died, record that, as Linux.
@@ -872,7 +872,7 @@ fn lock_pi(addr: u64, sh: bool, deadline: Option<Deadline>, trylock: bool) -> KR
         if trylock {
             return Err(EAGAIN);
         }
-        f.pi_owner.store(ot.tid, Ordering::SeqCst);
+        f.pi_owner.store(ot.tid(), Ordering::SeqCst);
         if ot.exiting.load(Ordering::SeqCst) {
             if !q.iter().any(|w| w.pi.load(Ordering::Relaxed)) {
                 f.pi_owner.store(0, Ordering::Relaxed);
@@ -1032,7 +1032,7 @@ fn cmp_requeue_pi(addr: u64, nr_requeue: u32, addr2: u64, cmpval: u32, sh: bool)
             if uval & FUTEX_WAITERS == 0 && !user_cmpxchg(addr2, uval, uval | FUTEX_WAITERS)? {
                 return Err(EAGAIN);
             }
-            f2.pi_owner.store(ot.tid, Ordering::SeqCst);
+            f2.pi_owner.store(ot.tid(), Ordering::SeqCst);
             if ot.exiting.load(Ordering::SeqCst) {
                 if !q2.iter().any(|w| w.pi.load(Ordering::Relaxed)) {
                     f2.pi_owner.store(0, Ordering::Relaxed);

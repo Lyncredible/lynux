@@ -1023,7 +1023,7 @@ impl Sel {
         match self.tid {
             None => thread_of(self.pid),
             Some(tid) => task::find_process(self.pid)
-                .and_then(|p| p.threads.lock().iter().find(|t| t.tid == tid).cloned())
+                .and_then(|p| p.threads.lock().iter().find(|t| t.tid() == tid).cloned())
                 .ok_or(ENOENT),
         }
     }
@@ -1339,8 +1339,8 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     let (ign, caught) = sig_sets(p);
     let code = p.zombie.lock().unwrap_or(0);
     let state = thread_state(p, t);
-    let id = t.map_or(p.pid, |t| t.tid);
-    let is_main = t.is_none_or(|t| t.tid == p.pid);
+    let id = t.map_or(p.pid, |t| t.tid());
+    let is_main = t.is_none_or(|t| t.tid() == p.pid);
     let flags = 0x40_0000
         | if t.is_some_and(|t| t.forked.load(Relaxed)) {
             0x40
@@ -1520,7 +1520,7 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     let peak = p.hwm_kb.load(Relaxed).max(rss_kb);
     let ncpu = crate::smp::ncpus() as u32;
     let aff = t.map_or(u64::MAX, |t| t.affinity.load(Relaxed)) & crate::smp::online_mask();
-    let id = t.map_or(p.pid, |t| t.tid);
+    let id = t.map_or(p.pid, |t| t.tid());
     let state = thread_state(p, t);
     let queued = (pend | shd).count_ones();
     let mut o = String::new();
@@ -2319,7 +2319,7 @@ fn loginuid_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
         },
         move |off, buf| {
             let t = sel.thread()?;
-            if t.tid != task::current().tid {
+            if t.tid() != task::current().tid() {
                 return Err(EPERM);
             }
             if off != 0 {
@@ -2362,7 +2362,7 @@ fn timerslack_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
     const CAP_SYS_NICE: u32 = 23;
     let target = move || -> KResult<Arc<task::Task>> {
         let t = sel.thread().map_err(|_| ESRCH)?;
-        if t.tid != task::current().tid {
+        if t.tid() != task::current().tid() {
             let ns = t.process.ns.lock().user.clone();
             if !crate::task::cred::ns_capable(&ns, CAP_SYS_NICE) {
                 return Err(EPERM);
@@ -2424,7 +2424,7 @@ fn sched_text(sel: Sel) -> KResult<Vec<u8>> {
     let mut s = format!(
         "{} ({}, #threads: {})\n{}\n",
         comm,
-        crate::pidns::vnr(t.tid),
+        crate::pidns::vnr(t.tid()),
         nthreads,
         "-".repeat(67)
     );
@@ -2870,7 +2870,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
                     p.threads
                         .lock()
                         .iter()
-                        .map(|t| (vnr(t.tid).to_string(), Kind::Dir))
+                        .map(|t| (vnr(t.tid()).to_string(), Kind::Dir))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -2882,7 +2882,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
                 .ok_or(ENOENT)?;
             Ok(task_dir(Sel {
                 pid,
-                tid: Some(t.tid),
+                tid: Some(t.tid()),
             }))
         }),
     })
@@ -2924,7 +2924,7 @@ fn children_of(sel: Sel) -> String {
     let (Some(p), Some(tid)) = (task::find_process(sel.pid), sel.tid) else {
         return String::new();
     };
-    let threads: Vec<u32> = p.threads.lock().iter().map(|t| t.tid).collect();
+    let threads: Vec<u32> = p.threads.lock().iter().map(|t| t.tid()).collect();
     let mut out = String::new();
     for c in p.children.lock().iter() {
         let by = c.parent_tid.load(Relaxed);
@@ -6618,7 +6618,7 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
                     ino,
                     target: Box::new(|| {
                         let t = task::current();
-                        Ok(format!("{}/task/{}", vnr(t.pid()), vnr(t.tid)))
+                        Ok(format!("{}/task/{}", vnr(t.pid()), vnr(t.tid())))
                     }),
                     magic: None,
                 }),

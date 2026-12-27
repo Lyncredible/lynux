@@ -123,7 +123,7 @@ extern "C" fn syscall_handler(tf: &mut TrapFrame) {
         let t = crate::task::current();
         crate::kprintln!(
             "[{}] {}#{}({:#x}, {:#x}, {:#x}, {:#x}) = {:#x}",
-            t.tid,
+            t.tid(),
             name(nr),
             nr,
             a[0],
@@ -374,7 +374,7 @@ fn dispatch(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> KResult<u64> {
         172 => misc::sys_iopl(a[0] as u32),
         173 => misc::sys_ioperm(a[0], a[1], i(a[2])),
         179 => misc::sys_quotactl(a[0] as u32, a[1], a[2] as u32, a[3]),
-        186 => Ok(crate::pidns::vnr(crate::task::current().tid) as u64),
+        186 => Ok(crate::pidns::vnr(crate::task::current().tid()) as u64),
         200 => sig::sys_tkill(i(a[0]), a[1] as u32),
         201 => time::sys_time(a[0]),
         202 => futex::sys_futex(a[0], i(a[1]), a[2] as u32, a[3], a[4], a[5] as u32),

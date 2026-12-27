@@ -533,7 +533,7 @@ impl NsFile {
         }
         .ok_or(ESRCH)?;
         let t = crate::task::find_task(g).ok_or(ESRCH)?;
-        let want = if cmd & 1 == 0 { t.tid } else { t.process.pid };
+        let want = if cmd & 1 == 0 { t.tid() } else { t.process.pid };
         let r = if from {
             crate::pidns::vnr(want)
         } else {
