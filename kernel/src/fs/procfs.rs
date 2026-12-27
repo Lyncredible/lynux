@@ -1195,8 +1195,6 @@ fn cmdline_of(t: &task::Task, env: bool) -> Vec<u8> {
 fn thread_state(p: &Process, t: Option<&Arc<task::Task>>) -> char {
     if p.zombie.lock().is_some() {
         'Z'
-    } else if p.stopped.load(core::sync::atomic::Ordering::Relaxed) && !p.ending() {
-        'T'
     } else {
         match t {
             Some(t) if t.ptrace.st.lock().stopped => 't',

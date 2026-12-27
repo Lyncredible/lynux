@@ -67,6 +67,7 @@ pub fn do_exit_thread() -> ! {
     crate::syscall::futex::exit_robust_list();
     crate::io_uring::exit();
     t.exiting.store(true, Ordering::SeqCst);
+    super::signal::join_stop(t);
     crate::syscall::futex::exit_pi(t.tid);
     let ctid = t.inner.lock().clear_child_tid;
     if ctid != 0 && !p.group_exiting.load(Ordering::Relaxed) {
@@ -206,6 +207,7 @@ fn process_exit(p: &Arc<Process>) {
         init.child_changed();
         for c in children.iter() {
             send_pdeathsig(c);
+            signal::orphan_check(c, p);
             // A zombie tells its new parent (or is reaped if it ignores SIGCHLD).
             if c.zombie.lock().is_some() {
                 notify_or_reap(c, &init);
@@ -217,8 +219,10 @@ fn process_exit(p: &Arc<Process>) {
     p.pid_head.wake(0);
     let cg = p.cgroup.lock().clone();
     cg.update_populated();
+    signal::stop_ended(p);
     let parent = p.parent();
     if let Some(parent) = parent {
+        signal::orphan_check(p, &parent);
         notify_or_reap(p, &parent);
     }
 }

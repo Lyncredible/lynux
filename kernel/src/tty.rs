@@ -888,6 +888,9 @@ impl Tty {
         if blocked || ignored {
             return if sig == SIGTTIN { Err(EIO) } else { Ok(()) };
         }
+        if crate::task::signal::orphaned_pgrp(p) {
+            return Err(EIO);
+        }
         signal_pgrp(p.pgid(), sig);
         Err(ERESTARTSYS)
     }

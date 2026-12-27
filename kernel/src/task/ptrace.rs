@@ -292,6 +292,24 @@ pub fn is_traced() -> bool {
     traced(current())
 }
 
+/// SIGCONT came: a seized thread is to stop with PTRACE_EVENT_STOP.
+pub fn notify_cont(t: &Task) -> bool {
+    let seized = traced(t) && t.ptrace.st.lock().seized;
+    if seized {
+        t.ptrace.interrupt.store(true, Ordering::Relaxed);
+    }
+    seized
+}
+
+/// Whether the parent of `t`'s process traces it.
+pub fn by_parent(t: &Task) -> bool {
+    traced(t)
+        && match (t.ptrace.st.lock().tracer.upgrade(), t.process.parent()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            _ => false,
+        }
+}
+
 /// Group-stop of a tracee: true if it should then stay job-control stopped.
 pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
     let seized = current().ptrace.st.lock().seized;
@@ -357,7 +375,13 @@ fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
 }
 
 fn resume(t: &Arc<Task>, r: Resume) {
-    t.ptrace.st.lock().resume = Some(r);
+    {
+        let mut s = t.ptrace.st.lock();
+        s.resume = Some(r);
+        // The stop is over for wait and other requests, though it may not
+        // run yet.
+        s.stopped = false;
+    }
     if t.state() == State::Stopped {
         t.set_state(State::Interruptible);
         wake(t);

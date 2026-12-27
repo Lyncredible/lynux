@@ -171,6 +171,10 @@ pub struct Task {
     pub killable: AtomicBool,
     /// Woken for a signal it hasn't looked at (TIF_SIGPENDING).
     pub told: AtomicBool,
+    /// Its process stops: it is to take part (JOBCTL_STOP_PENDING).
+    pub stop: AtomicBool,
+    /// It took a stop signal, and no SIGCONT came since (JOBCTL_STOP_DEQUEUED).
+    pub stop_taken: AtomicBool,
     /// Set once the thread enters exit and will never run user code again.
     pub exiting: AtomicBool,
     /// Pending rseq update/abort before resuming user mode.
@@ -351,6 +355,7 @@ impl Task {
             || (i.pending | shared) & signal::UNBLOCKABLE != 0
             || self.ptrace.interrupt.load(Ordering::Relaxed)
             || self.notify.load(Ordering::Relaxed)
+            || self.stop.load(Ordering::SeqCst)
     }
 }
 
@@ -398,6 +403,9 @@ pub struct Process {
     /// Serialize ptrace attach with the final exec authorization check.
     pub exec_guard: SpinLock<()>,
     pub stopped: AtomicBool,
+    /// Held while a stop begins, a thread joins it, or SIGCONT ends it: the
+    /// signal, and whether the parent was told (once every thread stopped).
+    pub stopping: SpinLock<(u32, bool)>,
     pub exe: SpinLock<String>,
     /// The executable's path now (renames; deletion).
     pub exe_live: SpinLock<Option<Arc<crate::fs::live::LivePath>>>,
@@ -508,6 +516,7 @@ impl Process {
             exec_task: AtomicU32::new(0),
             exec_guard: SpinLock::new(()),
             stopped: AtomicBool::new(false),
+            stopping: SpinLock::new((0, false)),
             exe: SpinLock::new(String::new()),
             exe_live: SpinLock::new(None),
             rlimits: SpinLock::new(rl),
@@ -715,6 +724,8 @@ pub fn new_task(
         live_gen: AtomicU64::new(0),
         killable: AtomicBool::new(false),
         told: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        stop_taken: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         rseq_notify: AtomicBool::new(false),
         notify: AtomicBool::new(false),
