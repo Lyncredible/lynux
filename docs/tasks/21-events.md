@@ -27,7 +27,8 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   poll readable on exit. waitid (247) incl. P_PIDFD, WNOWAIT, WSTOPPED,
   WCONTINUED, PIDFD_NONBLOCK (EAGAIN), CLONE_PIDFD, PIDFD_THREAD (test `pidfdthr`).
 - [x] The thread that takes a process's signal is picked as it is sent, and
-  another once that one blocks it or ends (tests `sigpick`, `sigstorm`).
+  another once that one blocks it or ends (tests `sigpick`, `sigstorm`); one waiting in sigtimedwait can be picked
+  (test `sigwaits`).
 - [x] A child's CPU times in SIGCHLD; an ended process with a tracer that
   isn't its parent is the tracer's first, then the parent's (test
   `childsig`). Any thread's number names its process for kill, prlimit,

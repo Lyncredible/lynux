@@ -392,6 +392,7 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         plain: 0,
         notes: alloc::vec::Vec::new(),
         saved_mask: None,
+        real_blocked: 0,
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
             ctid
         } else {
