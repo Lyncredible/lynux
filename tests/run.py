@@ -20,7 +20,8 @@ ALONE = {"fatalsig", "stopall", "stoptrace", "stopdet", "unixqueue", "uringfull"
          "cgroup-tools", "tcprto", "tcpsysctl", "tcptail", "tcptw",
          "neighload", "keepcnt", "uringcancel"}
 
-# Tests whose `expect` lists only some of the output, or parts of lines.
+# Tests whose `expect` lists only some of the output, or parts of lines, or whose
+# output has kernel messages between (addrconf).
 LOOSE = set("""
     klog-ring kstack prockeys unotify fibtrie fibaddr badargs cputimers threadsoom oom
     pivot clock fsgsbase unixqueue ldt perf fdinfo procthread procent prctl vmaflags
