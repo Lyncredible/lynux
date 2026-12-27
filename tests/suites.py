@@ -1578,6 +1578,18 @@ def register(test):
         '  wait:',
         '  a fault: 2=1',
         '  a fault: 1=1',
+        'case: a poll and a multishot one of a perf event without its buffer',
+        '  wait:',
+        '  few completions',
+        'case: polls of a perf event by two processes',
+        '  the child has none',
+        '  the parent has none',
+        '  both: 1=1',
+        'case: a poll of what changes while others run',
+        '  wait:',
+        '  once: 1',
+        '  wait:',
+        '  multishot: 2001',
         'TEST PASS uringorder',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # io_uring sends and receives over several provided buffers. Output as Linux 7.0's.

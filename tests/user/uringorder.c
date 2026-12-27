@@ -92,5 +92,41 @@ int main(void) {
         }
         close(e), munmap(m, 3 * 4096);
     }
+    puts("case: a poll and a multishot one of a perf event without its buffer");
+    close(fd), memset(&q, 0, sizeof q), fd = syscall(SYS_io_uring_setup, 16, &q), g = mmap(0, 8192, 3, MAP_SHARED, fd, 0), s = mmap(0, 4096, 3, MAP_SHARED, fd, IORING_OFF_SQES);
+    struct perf_event_attr a = {.type = PERF_TYPE_SOFTWARE, .size = sizeof a, .config = PERF_COUNT_SW_PAGE_FAULTS, .sample_period = 1, .sample_type = PERF_SAMPLE_IP, .wakeup_events = 1, .disabled = 1, .exclude_kernel = 1, .exclude_hv = 1};
+    int e = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+    void *m = mmap(0, 3 * 4096, 3, MAP_SHARED, e, 0);
+    put(IORING_OP_POLL_ADD, e, 0, 0, 0, POLLIN, 1), put(IORING_OP_POLL_ADD, e, 0, IORING_POLL_ADD_MULTI, 0, POLLIN, 2), enter(2, 0), got("wait"), munmap(m, 3 * 4096);
+    int n = 0;
+    for (int i = 0; i < 5; i++) enter(0, 0);
+    for (; *AT(q.cq_off.head) != *AT(q.cq_off.tail); ++*AT(q.cq_off.head)) n++;
+    printf("  %s\n", n < 12 ? "few completions" : "many completions"), close(e);
+    puts("case: polls of a perf event by two processes");
+    close(fd), memset(&q, 0, sizeof q), fd = syscall(SYS_io_uring_setup, 16, &q), g = mmap(0, 8192, 3, MAP_SHARED, fd, 0), s = mmap(0, 4096, 3, MAP_SHARED, fd, IORING_OFF_SQES);
+    e = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0), m = mmap(0, 3 * 4096, 3, MAP_SHARED, e, 0), pipe(p), pipe(o), strcpy(b[7], "none");
+    int go[2];
+    pipe(go), write(p[1], "data", 5), put(IORING_OP_POLL_ADD, e, 0, 0, 0, POLLIN, 1), enter(1, 0);
+    fflush(stdout);
+    if (!fork()) {
+        put(IORING_OP_POLL_ADD, e, 0, 0, 0, POLLIN, 2)->flags = IOSQE_IO_LINK, put(IORING_OP_READ, p[0], b[7], 5, 0, 0, 3), enter(2, 0), write(o[1], "x", 1);
+        read(go[0], b[0], 1), after(20), printf("  the child has %s\n", b[7]), write(o[1], "x", 1), _exit(0);
+    }
+    read(o[0], b[0], 1);
+    char *f = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ioctl(e, PERF_EVENT_IOC_ENABLE, 0), *f = 1, ioctl(e, PERF_EVENT_IOC_DISABLE, 0), after(5), write(go[1], "x", 1), read(o[0], b[0], 1), printf("  the parent has %s\n", b[7]), got("both"), close(e);
+    puts("case: a poll of what changes while others run");
+    for (int multi = 0; multi < 2; multi++) {
+        kind(2, p);
+        put(IORING_OP_POLL_ADD, p[0], 0, multi ? IORING_POLL_ADD_MULTI : 0, 0, POLLIN | POLLRDHUP, 1), enter(1, 0);
+        put(IORING_OP_RECV, p[0], b[1], 8, 0, 0, 2)->flags = IOSQE_IO_LINK, put(IORING_OP_SHUTDOWN, p[1], 0, SHUT_WR, 0, 0, 3), enter(2, 0), got("wait");
+        // Linux shuts down in a worker thread.
+        write(p[1], "x", 1), after(20);
+        int all = 0;
+        for (int i = 0; i < 5; i++) enter(0, 0);
+        struct io_uring_cqe *c = (void *)(g + q.cq_off.cqes);
+        for (; *AT(q.cq_off.head) != *AT(q.cq_off.tail); ++*AT(q.cq_off.head)) if (c[*AT(q.cq_off.head) & (q.cq_entries - 1)].user_data == 1) all |= c[*AT(q.cq_off.head) & (q.cq_entries - 1)].res;
+        printf("  %s: %x\n", multi ? "multishot" : "once", all);
+    }
     puts("TEST PASS uringorder");
 }

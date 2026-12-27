@@ -3127,12 +3127,19 @@ impl Ring {
                         let same =
                             |p: &Pending| p.on().is_some_and(|o| Arc::ptr_eq(&o.node, &f.node));
                         if f.node.poll_takes() {
-                            // Only one is told: the newest.
+                            // Only one is told: the newest that may be now.
+                            let may = |p: &&Pending| match &p.wait {
+                                _ if !same(p) || !p.sqe.ours() => false,
+                                Wait::Poll(_, ev, Shots::Any(g)) => {
+                                    !task_work && *g != generation && told & (*ev | UNASKED) != 0
+                                }
+                                Wait::Poll(_, ev, _) => told & (*ev | UNASKED) != 0,
+                                _ => false,
+                            };
                             let had = p.told.swap(0, Ordering::Relaxed);
-                            if let Some(last) = i.pending.iter().rfind(|p| same(p)) {
-                                last.told.fetch_or(had, Ordering::Relaxed);
-                                woken.push((last.sqe.uid, told));
-                            }
+                            let to = i.pending.iter().rfind(may).unwrap_or(p);
+                            to.told.fetch_or(had, Ordering::Relaxed);
+                            woken.push((to.sqe.uid, told));
                             continue;
                         }
                         woken.push((p.sqe.uid, told));
@@ -3164,7 +3171,7 @@ impl Ring {
                     chain.push_front(next.sqe);
                     self.run_chain(chain, &mut deferred, true, Some(f));
                 }
-                Wait::Poll(.., ref shots) => {
+                Wait::Poll(ref f, ev, ref shots) => {
                     let (mut multi, mut none) = (true, false);
                     match shots {
                         Shots::One => multi = false,
@@ -3172,7 +3179,11 @@ impl Ring {
                         // Told by a completion, it could go on for ever.
                         Shots::Told(w) => (multi, none) = (!w.take(None), true),
                     }
-                    let m = told;
+                    // One that is told of changes: also of those since.
+                    let m = match shots {
+                        Shots::Told(_) => told | next.poll(f, ev),
+                        _ => told,
+                    };
                     none &= m == 0;
                     if none || multi && self.post_more(&next.sqe, m as i32, 0) {
                         let wait = match next.wait {
