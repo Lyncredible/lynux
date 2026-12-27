@@ -139,4 +139,12 @@ machine, time or pids are left out).
   opened for, nothing after an exec; `fdinfo` can be entered, and its files
   opened, only with access to the process, access(2) judging by the real user
   (test `procheld`).
+- [x] In an exec, what gets at another process's memory, descriptors, robust
+  list or events waits from the change of memory to that of credentials
+  (`cred::access_to`, Linux's `exec_update_lock`; test `execwin`).
+- [x] `stat` shows addresses, `wchan` and the exit code only with access to the
+  process; /proc judges by the caller's effective capabilities, system calls by
+  the permitted ones; perf events end at an exec that gains privileges (test
+  `looks`).
+- [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.

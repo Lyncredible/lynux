@@ -515,6 +515,9 @@ pub struct Process {
     /// threads exit thread-only at their next signal check (Linux:
     /// signal->group_exec_task).
     pub exec_task: AtomicU32,
+    /// From an exec's change of memory until its credentials are in place
+    /// (Linux's exec_update_lock): see `cred::access_to`.
+    pub exec_update: AtomicBool,
     /// Serialize ptrace attach with the final exec authorization check.
     pub exec_guard: SpinLock<()>,
     pub stopped: AtomicBool,
@@ -650,6 +653,7 @@ impl Process {
             group_exiting: AtomicBool::new(false),
             fatal: AtomicU32::new(0),
             exec_task: AtomicU32::new(0),
+            exec_update: AtomicBool::new(false),
             exec_guard: SpinLock::new(()),
             stopped: AtomicBool::new(false),
             stopping: SpinLock::new((0, false)),

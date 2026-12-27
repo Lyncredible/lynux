@@ -1363,10 +1363,8 @@ pub fn sys_process_vm(
             .and_then(|p| p.main_thread())
             .ok_or(ESRCH)?,
     };
-    if !super::cred::may_access(&current().process, &t.process) {
-        return Err(EPERM);
-    }
-    let mm = t.mm();
+    use super::cred;
+    let mm = cred::access_to(&t.process, cred::may_access, || t.mm())?.ok_or(EPERM)?;
     let total: usize = local
         .iter()
         .map(|x| x.1)

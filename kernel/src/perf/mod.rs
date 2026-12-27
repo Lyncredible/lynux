@@ -682,12 +682,17 @@ pub fn fork(parent: &Task, child: &Arc<Task>, thread: bool) {
     child.perf.lock().extend(evs);
 }
 
-/// `t` exits: its events stop counting it.
-pub fn exit(t: &Task) {
+/// The events of `t` stop counting it.
+pub fn leave(t: &Task) {
     let evs = core::mem::take(&mut *t.perf.lock());
     for e in evs {
         e.detach(t);
     }
+}
+
+/// `t` exits.
+pub fn exit(t: &Task) {
+    leave(t);
     // Events it owns stay; prctl no longer reaches them.
     t.perf_owned.lock().clear();
 }
@@ -999,6 +1004,13 @@ pub fn sys_perf_event_open(
     if let Some(t) = &task {
         ev.attach(t);
         t.perf.lock().push(ev.clone());
+        // An exec since the check may have let its events go before.
+        use crate::task::cred;
+        if cred::access_to(&t.process, cred::may_access, || ())?.is_none() {
+            ev.detach(t);
+            t.perf.lock().retain(|x| !Arc::ptr_eq(x, &ev));
+            return Err(EACCES);
+        }
     }
     if let Some(g) = &group {
         g.siblings.lock().push(ev.clone());

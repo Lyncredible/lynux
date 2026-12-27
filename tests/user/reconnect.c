@@ -14,6 +14,8 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -80,11 +82,26 @@ static int sport(void) {
 }
 // Block in `op` while the main thread disconnects.
 static int op, result, error;
+static volatile int tid;
+// Until that thread has slept for a while: it may start late.
+static void asleep(void) {
+    char p[60], b[200];
+    for (int n = 0, i = 0; n < 10 && i < 1000; i++) {
+        usleep(20000);
+        sprintf(p, "/proc/self/task/%d/stat", tid);
+        int f = tid ? open(p, O_RDONLY) : -1, r = f < 0 ? 0 : read(f, b, 199);
+        if (f >= 0)
+            close(f);
+        b[r > 0 ? r : 0] = 0;
+        n = strstr(b, ") S") ? n + 1 : 0;
+    }
+}
 static void *blocked(void *x) {
     static char big[1 << 20];
     struct pollfd p = {u, POLLIN, 0};
     struct sockaddr_in a = {AF_INET, htons(80), {inet_addr("127.0.0.1")}};
     int r;
+    tid = gettid();
     errno = 0;
     switch (op) {
     case 0: r = read(u, big, 10); break;
@@ -128,6 +145,8 @@ static void *server(void *x) {
     return 0;
 }
 int main(void) {
+    mkdir("/proc", 0755);
+    mount("proc", "/proc", "proc", 0, 0);
     setbuf(stdout, NULL);
     struct ifreq r = {.ifr_name = "lo", .ifr_flags = IFF_UP};
     ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &r);
@@ -296,8 +315,9 @@ int main(void) {
             listen(u, 1);
         else
             con("connect", AF_INET, "127.0.0.1", port);
+        tid = 0;
         pthread_create(&t, 0, blocked, 0);
-        usleep(200000);
+        asleep();
         unspec();
         pthread_join(t, 0);
         printf("  op %d: %d %s\n", op, result, name(error));
@@ -339,8 +359,9 @@ int main(void) {
         pthread_t t;
         new(0);
         op = 5;
+        tid = 0;
         pthread_create(&t, 0, blocked, 0);
-        usleep(200000);
+        asleep();
         if (k)
             shutdown(u, SHUT_RDWR);
         else

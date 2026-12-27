@@ -291,10 +291,8 @@ fn target(pid: u32) -> KResult<Arc<Mm>> {
             .and_then(|p| p.main_thread())
             .ok_or(ESRCH)?,
     };
-    if !crate::task::cred::may_access(&current().process, &t.process) {
-        return Err(EPERM);
-    }
-    Ok(t.mm())
+    use crate::task::cred;
+    cred::access_to(&t.process, cred::may_access, || t.mm())?.ok_or(EPERM)
 }
 
 pub fn sys_migrate_pages(pid: u32, maxnode: u64, old: u64, new: u64) -> KResult<u64> {
