@@ -146,5 +146,8 @@ machine, time or pids are left out).
   process; /proc judges by the caller's effective capabilities, system calls by
   the permitted ones; perf events end at an exec that gains privileges (test
   `looks`).
+- [x] An exec that gains capabilities (from the file, or root's again) makes the
+  process undumpable as one that gains ids does; a secure one clears the
+  parent-death signal (test `capexec`).
 - [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.

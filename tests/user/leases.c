@@ -169,17 +169,24 @@ int main(void) {
     // Blocking opener waits for the release; F_SETSIG picks the signal.
     fcntl(fd, F_SETSIG, RT);
     show("setlease rd 2", fcntl(fd, F_SETLEASE, F_RDLCK));
+    int told[2];
+    pipe(told);
     pid_t c = fork();
     if (c == 0) {
         double t = now();
         int f = open("/t/f", O_WRONLY);
-        printf("child blocking open: %d waited %d\n", f >= 0, now() - t > 0.15);
+        t = now() - t;
+        close(told[1]);
+        read(told[0], (char[1]){0}, 1); // its line first
+        printf("child blocking open: %d waited %d\n", f >= 0, t > 0.15);
         fflush(stdout);
         _exit(0);
     }
     drain("rt break signal", 1000);
     usleep(200000);
     show("release 2", fcntl(fd, F_SETLEASE, F_UNLCK));
+    fflush(stdout);
+    close(told[1]);
     waitpid(c, NULL, 0);
 
     // Truncation breaks a read lease too; a reader does not.

@@ -787,12 +787,9 @@ fn parse_range(name: &str) -> Option<(u64, u64)> {
 /// /proc/PID/map_files: a link per file-backed mapping, named by its
 /// range, to the mapped file.
 fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
-    let access = move || -> KResult<()> {
-        let p = task::find_process(sel.pid).ok_or(ENOENT)?;
-        if !task::cred::may_look(&task::current().process, &p) {
-            return Err(EACCES);
-        }
-        Ok(())
+    let memory = move || {
+        sel.memory()
+            .map_err(|e| if e == ESRCH { ENOENT } else { e })
     };
     Arc::new(Dir {
         order: DirOrder::List,
@@ -808,13 +805,9 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         of: Some((sel, Held::Empty)),
         root: None,
         list: Arc::new(move || {
-            if access().is_err() {
-                return Vec::new();
-            }
-            let Ok(t) = sel.thread() else {
+            let Ok(mm) = memory() else {
                 return Vec::new();
             };
-            let mm = t.mm();
             let m = mm.inner.lock();
             m.vmas
                 .values()
@@ -823,11 +816,9 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
                 .collect()
         }),
         get: Arc::new(move |name| {
-            access()?;
+            let mm = memory()?;
             let (start, end) = parse_range(name).ok_or(ENOENT)?;
             let own = Owner::look(sel, sel.ino(10, (start >> 12) as u32), S_IFLNK);
-            let t = sel.thread().map_err(|_| ENOENT)?;
-            let mm = t.mm();
             let m = mm.inner.lock();
             let v = m
                 .vmas
@@ -1526,10 +1517,10 @@ impl MemInfo {
 
 /// Of the address space of its thread `t`, if that has one still.
 fn mem_info(t: Option<&Arc<task::Task>>) -> MemInfo {
-    let Some(t) = t else {
-        return MemInfo::default();
-    };
-    let mm = t.mm();
+    t.map_or_else(MemInfo::default, |t| mem_of(&t.mm()))
+}
+
+fn mem_of(mm: &crate::mm::vm::Mm) -> MemInfo {
     let i = mm.inner.lock();
     let mut m = MemInfo {
         layout: i.layout,
@@ -1604,10 +1595,12 @@ fn pid_stat(p: &Arc<Process>, sel: Sel) -> String {
     let nice = facts.as_ref().map_or(0, |f| f.nice);
     // Its addresses are for those who may look into it; others see that there
     // is code.
-    let (mut m, may) = match sel.access(|| mem_info(sel.thread().ok().as_ref())) {
-        Ok(Some(m)) => (m, true),
-        _ => (mem_info(t), false),
+    let its = || sel.thread().ok().map(|t| t.mm());
+    let (mm, may) = match sel.access(its) {
+        Ok(Some(mm)) => (mm, true),
+        _ => (its(), false),
     };
+    let mut m = mm.map_or_else(MemInfo::default, |mm| mem_of(&mm));
     if !may {
         let code = (m.layout.end_code != 0) as u64;
         m.layout = Default::default();

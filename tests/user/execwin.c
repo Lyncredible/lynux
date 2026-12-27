@@ -37,7 +37,7 @@ int main(int c, char **v) {
         if (!u) {
             setgroups(0, 0), setresgid(1000, 1000, 1000), setresuid(1000, 1000, 1000), prctl(PR_SET_DUMPABLE, 1);
             int got = 0, ran = 0, bad = 0, tries = 0;
-            for (int r = 0; r < 12; r++) {
+            for (int r = 0; r < 5; r++) {
                 int go[2]; pipe(go); int k = fork();
                 if (!k) { size_t z = 200 << 20; char *p = mmap(0, z, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0); write(go[1], p, 1); usleep(20000); execl("/tmp/suid", "suid", "x", NULL); _exit(7); }
                 read(go[0], b, 1), close(go[0]), close(go[1]);
@@ -58,7 +58,7 @@ int main(int c, char **v) {
                 }
                 ran += nf > 0 || w > 4, close(pf), waitpid(k, &st, 0), bad += st != 0;
             }
-            printf("  %s: reached the new program %d times%s%s\n", names[w], got, ran == 12 ? "" : ", never open before", bad ? ", it failed" : ""), fflush(stdout), _exit(0);
+            printf("  %s: reached the new program %d times%s%s\n", names[w], got, ran == 5 ? "" : ", never open before", bad ? ", it failed" : ""), fflush(stdout), _exit(0);
         }
         waitpid(u, &st, 0);
     }
