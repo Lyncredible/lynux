@@ -73,6 +73,7 @@ pub struct UserfaultFd {
     mm: Weak<Mm>,
     state: SpinLock<UffdState>,
     read_wq: WaitQueue,
+    head: crate::epoll::PollHead,
     fault_wq: WaitQueue,
 }
 
@@ -223,7 +224,7 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         (st.wake_seq, id)
     };
     uffd.read_wq.wake_all();
-    poll_wake();
+    uffd.head.wake(0);
 
     let _ = wait_event(&[&uffd.fault_wq], None, true, || {
         if paging::get_pte(mm.root(), page).is_some() {
@@ -353,6 +354,9 @@ impl Node for UserfaultFd {
             features,
             UFFD_API_IOCTLS | UFFD_RANGE_IOCTLS
         )
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         let st = self.state.lock();
@@ -571,6 +575,7 @@ pub fn sys_userfaultfd(flags: u32) -> KResult<u64> {
             last_wake: (0, 0),
         }),
         read_wq: WaitQueue::new(),
+        head: crate::epoll::PollHead::new(),
         fault_wq: WaitQueue::new(),
     });
     mm.uffds.lock().push(Arc::downgrade(&uffd));

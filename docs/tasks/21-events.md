@@ -56,7 +56,9 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] The same for TCP, UDP, raw, ping, netlink and packet sockets (test
   `epollnet`, output as Linux 7.0's). TCP polls as writable once a third of its
   buffer is free.
-- [ ] The other files (pidfds, inotify, fanotify, io_uring, userfaultfd, ...)
+- [x] So do pidfds, inotify, fanotify, message queues, userfaultfds, seccomp
+  listeners and io_uring rings (test `epollmore`).
+- [ ] The other files (perf events, cgroup.events, ...)
   don't: epoll asks them each time, and unrelated wakeups repeat EPOLLET events.
 
 Tests: `epoll`, `inotify`, `procfd` (all checked against the host kernel), `events`

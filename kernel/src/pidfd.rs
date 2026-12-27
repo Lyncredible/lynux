@@ -7,6 +7,8 @@ use alloc::sync::{Arc, Weak};
 
 pub struct PidFd {
     proc: Weak<Process>,
+    /// The process's, which it may outlive.
+    head: Arc<crate::epoll::PollHead>,
     ino: u64,
 }
 
@@ -26,20 +28,33 @@ impl PidFd {
 }
 
 /// A process a pidfd can be made for later, even once it has exited.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PidRef {
     proc: Weak<Process>,
+    head: Arc<crate::epoll::PollHead>,
+}
+
+impl Default for PidRef {
+    /// Of a process that is gone.
+    fn default() -> PidRef {
+        PidRef {
+            proc: Weak::new(),
+            head: Arc::new(crate::epoll::PollHead::new()),
+        }
+    }
 }
 
 impl PidRef {
     pub fn of(p: &Arc<Process>) -> PidRef {
         PidRef {
             proc: Arc::downgrade(p),
+            head: p.pid_head.clone(),
         }
     }
     fn pidfd(&self) -> Arc<PidFd> {
         Arc::new(PidFd {
             proc: self.proc.clone(),
+            head: self.head.clone(),
             ino: procfs_ino(),
         })
     }
@@ -101,6 +116,9 @@ impl Node for PidFd {
     }
     fn is_stream(&self) -> bool {
         true
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         // pidfd_poll: POLLHUP once it was waited for.

@@ -4,7 +4,7 @@ use crate::errno::*;
 use crate::fd::*;
 use crate::fs::*;
 use crate::sync::SpinLock;
-use crate::task::wait::{WaitError, WaitQueue, poll_wake, wait_event};
+use crate::task::wait::{WaitError, WaitQueue, wait_event};
 use crate::task::{Process, current};
 use crate::uaccess;
 use alloc::collections::BTreeMap;
@@ -151,6 +151,7 @@ pub struct Queue {
     msgs: SpinLock<Msgs>,
     meta: SpinLock<Meta>,
     wq: WaitQueue,
+    head: crate::epoll::PollHead,
     linked: core::sync::atomic::AtomicBool,
 }
 
@@ -174,7 +175,7 @@ fn wait_map<T>(r: Result<KResult<T>, WaitError>) -> KResult<T> {
 impl Queue {
     fn changed(&self) {
         self.wq.wake_all();
-        poll_wake();
+        self.head.wake(0);
     }
     fn touch(&self) {
         let now = Timespec::now();
@@ -236,6 +237,9 @@ impl Node for Queue {
     }
     fn can_poll(&self) -> bool {
         true
+    }
+    fn poll_heads(&self, f: &mut dyn FnMut(&crate::epoll::PollHead)) {
+        f(&self.head)
     }
     fn poll(&self) -> u16 {
         let m = self.msgs.lock();
@@ -444,6 +448,7 @@ fn create(fs: &Arc<Fs>, name: &str, mode: u32, attr: Option<(i64, i64)>) -> KRes
             ctime: now,
         }),
         wq: WaitQueue::new(),
+        head: crate::epoll::PollHead::new(),
         linked: core::sync::atomic::AtomicBool::new(true),
     });
     d.insert(name.to_string(), q.clone());
