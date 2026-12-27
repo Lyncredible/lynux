@@ -774,6 +774,16 @@ struct Pending {
 }
 
 impl Inner {
+    /// What is linked behind `sqe`, that failed, is cancelled: quietly, if it
+    /// was to be silent itself (REQ_F_SKIP_LINK_CQES).
+    fn fail_links(&mut self, sqe: &Sqe, chain: VecDeque<Sqe>) {
+        if sqe.flags & SQE_CQE_SKIP_SUCCESS == 0 {
+            let c = -ECANCELED.0;
+            self.later
+                .extend(chain.into_iter().map(|s| (s.user_data, c, None)));
+        }
+    }
+
     /// Put `f` in the table: at `index` - 1 (0 is told), or in a free slot,
     /// which is told (io_fixed_fd_install).
     fn place(&mut self, f: Arc<File>, index: u32) -> KResult<u64> {
@@ -875,6 +885,14 @@ impl Pending {
             told: 0.into(),
             guards: 0,
             every: None,
+        }
+    }
+    /// A timeout that isn't over. One that is can't be cancelled or changed,
+    /// also before it is told of.
+    fn runs(&self) -> bool {
+        match self.wait {
+            Wait::Timeout(d, _) => d.is_none_or(|d| d > crate::arch::time::monotonic_ns()),
+            _ => false,
         }
     }
     /// What `f` is ready for, of `ev`.
@@ -2168,11 +2186,7 @@ impl Ring {
                 if sqe.op_flags & TIMEOUT_UPDATES != 0 {
                     return done(self.update_timeout(sqe));
                 }
-                done(
-                    self.cancel(|p| {
-                        matches!(p.wait, Wait::Timeout(..)) && p.sqe.user_data == sqe.addr
-                    }),
-                )
+                done(self.cancel(|p| p.runs() && p.sqe.user_data == sqe.addr))
             }
             OP_ASYNC_CANCEL => {
                 let fixed = sqe.flags & SQE_FIXED_FILE != 0;
@@ -2194,15 +2208,15 @@ impl Ring {
         let link = sqe.op_flags & LINK_TIMEOUT_UPDATE != 0;
         {
             let mut i = self.inner.lock();
-            let its = |p: &&mut Pending| {
-                matches!(p.wait, Wait::Timeout(..))
-                    && p.sqe.user_data == sqe.addr
-                    && (p.guards != 0) == link
-            };
-            let p = i.pending.iter_mut().find(its).ok_or(ENOENT)?;
+            let its =
+                |p: &Pending| p.runs() && p.sqe.user_data == sqe.addr && (p.guards != 0) == link;
+            let k = i.pending.iter().position(its).ok_or(ENOENT)?;
+            // Now the last of its name.
+            let mut p = i.pending.remove(k);
             let real = p.sqe.op_flags & 8 != 0;
             p.wait = Wait::Timeout(Some(due(ns, sqe.op_flags & 1 != 0, real)), None);
             p.every = Some(ns);
+            i.pending.push(p);
         }
         // Who waits may have to wake up sooner.
         poll_wake();
@@ -2256,7 +2270,7 @@ impl Ring {
                         && (!by_data || p.sqe.user_data == addr)
                 }
             };
-            if hit {
+            if hit && (p.runs() || !matches!(p.wait, Wait::Timeout(..))) {
                 let order = match &p.wait {
                     Wait::Ready(..) | Wait::Poll(..) => {
                         (0, bucket(p.sqe.user_data), usize::MAX - k)
@@ -2331,9 +2345,7 @@ impl Ring {
             }
             return;
         }
-        for s in p.chain {
-            i.later.push((s.user_data, res, None));
-        }
+        i.fail_links(&p.sqe, p.chain);
     }
 
     fn files_update(&self, i: &mut Inner, off: u32, fds: u64, n: u32) -> KResult<u64> {
@@ -2462,18 +2474,14 @@ impl Ring {
             }
             // Its link timeout, armed or not, is cancelled.
             let lt = i.disarm(sqe.uid).or(link_timeout);
-            if let Some(u) = lt {
-                self.post(&mut i, u, -ECANCELED.0, 0);
-            }
+            // These are task work on Linux.
+            i.later.extend(lt.map(|u| (u, -ECANCELED.0, None)));
             let timed = sqe.opcode == OP_TIMEOUT
                 && res == -ETIME.0
                 && sqe.op_flags & TIMEOUT_ETIME_SUCCESS != 0;
             let broken = res < 0 && !timed && sqe.flags & SQE_IO_HARDLINK == 0;
             if broken {
-                let c = -ECANCELED.0;
-                for s in chain.drain(..) {
-                    self.post(&mut i, s.user_data, c, 0);
-                }
+                i.fail_links(&sqe, core::mem::take(&mut chain));
             }
         }
         chain
@@ -2500,6 +2508,7 @@ impl Ring {
         mut now: bool,
         mut held: Option<Arc<File>>,
     ) {
+        let submitted = !now;
         // A loop: chains may be as long as the ring.
         while let Some(mut sqe) = chain.pop_front() {
             if !now || sqe.gone || sqe.leaving {
@@ -2539,6 +2548,13 @@ impl Ring {
                 Outcome::Done(r, flags) => {
                     let lt = link_timeout.map(|t| t.user_data);
                     chain = self.done(sqe, (r, flags), chain, lt);
+                    // What is linked runs as task work: after the batch.
+                    if submitted {
+                        if !chain.is_empty() {
+                            deferred.push_back(chain);
+                        }
+                        return;
+                    }
                     now = true;
                 }
                 Outcome::Later(w) => {
@@ -2857,14 +2873,17 @@ impl Ring {
         working(|| self.submit_batch(n))
     }
 
-    /// The end of a chain with a bad request, `l`: the first is told at once,
-    /// the others `late`, as task work.
-    fn post_chain(&self, l: &mut Vec<(u64, i32)>, late: &mut Vec<(u64, i32)>) {
+    /// The end of a chain with a bad request, `l`: the first is told of at
+    /// once, the others, unless `quiet`, as task work.
+    fn post_chain(&self, l: &mut Vec<(u64, i32)>, quiet: bool) {
         let mut l = l.drain(..);
+        let mut i = self.inner.lock();
         if let Some((u, r)) = l.next() {
-            self.post(&mut self.inner.lock(), u, r, 0);
+            self.post(&mut i, u, r, 0);
         }
-        late.extend(l);
+        if !quiet {
+            i.later.extend(l.map(|(u, r)| (u, r, None)));
+        }
     }
 
     fn submit_batch(&self, n: u32) -> KResult<u32> {
@@ -2873,7 +2892,15 @@ impl Ring {
         let mut chain: VecDeque<Sqe> = VecDeque::new();
         // A chain with a bad request: all there is to tell.
         let mut bad: Vec<(u64, i32)> = Vec::new();
-        let mut late = Vec::new();
+        // Whether only its first is told of, and the chain's last request.
+        let mut quiet = false;
+        let mut last = None;
+        // What is there now (io_submit_sqes).
+        let n = {
+            let i = self.inner.lock();
+            n.min(self.r32(R_SQ_TAIL).wrapping_sub(i.sq_head))
+                .min(self.sq_entries)
+        };
         while submitted < n {
             let (head, tail) = {
                 let i = self.inner.lock();
@@ -2897,7 +2924,7 @@ impl Ring {
             if idx >= self.sq_entries {
                 let d = self.r32(R_SQ_DROPPED);
                 self.w32(R_SQ_DROPPED, d.wrapping_add(1));
-                continue;
+                break;
             }
             let mut b = [0u8; 64];
             let src = ptr(&self.sqes, idx as u64 * 64);
@@ -2907,8 +2934,12 @@ impl Ring {
             // io_init_req: a bad request fails at submission, ending it
             // (unless IORING_SETUP_SUBMIT_ALL).
             // A LINK_TIMEOUT needs a request to guard, that has no other.
-            let alone = sqe.opcode == OP_LINK_TIMEOUT
-                && (chain.back()).is_none_or(|b: &Sqe| b.opcode == OP_LINK_TIMEOUT);
+            let alone =
+                sqe.opcode == OP_LINK_TIMEOUT && last.is_none_or(|op| op == OP_LINK_TIMEOUT);
+            if last.is_none() {
+                quiet = sqe.flags & SQE_CQE_SKIP_SUCCESS != 0;
+            }
+            last = sqe.linked().then_some(sqe.opcode);
             let ok = sqe.validate().and_then(|_| sqe.prepare());
             if let Err(e) = ok.and(if alone { Err(EINVAL) } else { Ok(()) }) {
                 bad.extend(chain.drain(..).map(|s| (s.user_data, -ECANCELED.0)));
@@ -2917,7 +2948,7 @@ impl Ring {
                 if sqe.linked() {
                     continue;
                 }
-                self.post_chain(&mut bad, &mut late);
+                self.post_chain(&mut bad, quiet);
                 if self.flags & SETUP_SUBMIT_ALL == 0 {
                     break;
                 }
@@ -2928,7 +2959,7 @@ impl Ring {
             if !bad.is_empty() {
                 bad.push((sqe.user_data, -ECANCELED.0));
                 if !linked {
-                    self.post_chain(&mut bad, &mut late);
+                    self.post_chain(&mut bad, quiet);
                 }
                 continue;
             }
@@ -2938,15 +2969,12 @@ impl Ring {
                 self.run_chain(c, &mut deferred, false, None);
             }
         }
-        self.post_chain(&mut bad, &mut late);
+        self.post_chain(&mut bad, quiet);
         // A chain still open at the end of the batch runs as it is.
         if !chain.is_empty() {
             self.run_chain(chain, &mut deferred, false, None);
         }
         // Task work: what the batch cancelled.
-        for (u, r) in late {
-            self.post(&mut self.inner.lock(), u, r, 0);
-        }
         self.post_later();
         while let Some(c) = deferred.pop_front() {
             self.run_chain(c, &mut deferred, true, None);

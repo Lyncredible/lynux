@@ -78,19 +78,30 @@ int main(void) {
         printf("case: chains with a bad request%s\n", all ? ", SUBMIT_ALL" : "");
         close(fd), memset(&q, 0, sizeof q), q.flags = all ? IORING_SETUP_SUBMIT_ALL : 0;
         fd = syscall(SYS_io_uring_setup, 16, &q), g = mmap(0, 8192, 3, MAP_SHARED, fd, 0), s = mmap(0, 4096, 3, MAP_SHARED, fd, IORING_OFF_SQES);
-        for (int k = 0; k < 6; k++) {
-            // n: a nop, N: linked, b: bad, B: bad and linked, H: hard-linked
-            const char *t[] = {"NBNn", "BNn", "Nbn", "NNBBn", "HBHn", "NB"};
+        for (int k = 0; k < 21; k++) {
+            // n: a nop, N: linked, b: bad, B: bad and linked, H: hard-linked, t: a link timeout, T: linked, S: linked, silent on success, Q: bad and so, F: linked, fails when run, G: and silent, d: an index out of range
+            const char *t[] = {"NBNn", "BNn", "Nbn", "NNBBn", "HBHn", "NB", "Bt", "NBt", "BNt", "BTt", "NTt", "Tn", "t", "SBn", "QNn", "NSBSn", "ndn", "FNn", "Ftn", "GNn", "NFNn", "Gt"};
             int n = 0;
             for (; t[k][n]; n++) {
                 char c = t[k][n];
                 put(IORING_OP_NOP, 0, 0, 0, 0, 0, n + 1);
                 struct io_uring_sqe *e = s + ((*AT(q.sq_off.tail) - 1) & 15);
                 e->flags = c == 'N' || c == 'B' ? IOSQE_IO_LINK : c == 'H' ? IOSQE_IO_HARDLINK : 0;
-                if (c == 'b' || c == 'B') e->opcode = 200;
+                if (strchr("TSQFG", c)) e->flags = IOSQE_IO_LINK | (c == 'T' || c == 'F' ? 0 : IOSQE_CQE_SKIP_SUCCESS);
+                if (strchr("bBQ", c)) e->opcode = 200;
+                if (strchr("tT", c)) e->opcode = IORING_OP_LINK_TIMEOUT, e->fd = -1, e->addr = (long)&far, e->len = 1;
+                if (c == 'F' || c == 'G') e->opcode = IORING_OP_READ, e->fd = 77;
+                if (c == 'd') AT(q.sq_off.array)[(*AT(q.sq_off.tail) - 1) & 15] = 99;
             }
             put(IORING_OP_NOP, 0, 0, 0, 0, 0, 9), printf("  submitted %d of %d\n", enter(n + 1, 0), n + 1), got(t[k]), each(), got("the rest");
         }
     }
+    puts("case: due, but not told"), close(fd), memset(&q, 0, sizeof q), q.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    fd = syscall(SYS_io_uring_setup, 16, &q), g = mmap(0, 8192, 3, MAP_SHARED, fd, 0), s = mmap(0, 4096, 3, MAP_SHARED, fd, IORING_OFF_SQES);
+    put(IORING_OP_TIMEOUT, -1, &t60, 1, 0, 0, 1), enter(1, 0), usleep(100000), UPD(&far, 0, 1, 2), enter(1, 0), got("updated"), after(20), got("then");
+    put(IORING_OP_TIMEOUT, -1, &t60, 1, 0, 0, 1), enter(1, 0), usleep(100000), put(IORING_OP_TIMEOUT_REMOVE, 0, (void *)1, 0, 0, 0, 2), enter(1, 0), got("removed"), after(20), got("then");
+    put(IORING_OP_TIMEOUT, -1, &t60, 1, 0, 0, 1), enter(1, 0), usleep(100000), put(IORING_OP_ASYNC_CANCEL, 0, (void *)1, 0, 0, 0, 2), enter(1, 0), got("cancelled"), after(20), got("then");
+    puts("case: a silent one cancelled"), put(IORING_OP_READ, p[0], b, 1, 0, 0, 1)->flags = IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS, put(IORING_OP_NOP, 0, 0, 0, 0, 0, 2), enter(2, 0), put(IORING_OP_ASYNC_CANCEL, 0, (void *)1, 0, 0, 0, 3), enter(1, 0), after(5), got("cancelled");
+    puts("case: two of a name, twice"), put(IORING_OP_TIMEOUT, -1, &far, 1, 0, 0, 1), put(IORING_OP_TIMEOUT, -1, &far, 1, 0, 0, 1), enter(2, 0), UPD(&t60, 0, 1, 2), UPD(&t60, 0, 1, 3), enter(2, 0), after(100), got("both?"), put(IORING_OP_TIMEOUT_REMOVE, 0, (void *)1, 0, 0, 0, 4), enter(1, 0), got("removed");
     puts("TEST PASS uringupd");
 }

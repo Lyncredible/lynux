@@ -131,13 +131,6 @@ fn wait_inner<T>(
     // at their deadline.
     let uring = interruptible && crate::io_uring::interrupts();
     loop {
-        let wake_at = match (
-            deadline,
-            uring.then(crate::io_uring::next_deadline).flatten(),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
         let irq = irq_save();
         // Mark ourselves asleep, then queue up, then check, so that a wakeup
         // racing with the check (from another CPU) is not lost. Asleep
@@ -154,6 +147,14 @@ fn wait_inner<T>(
         if uring {
             POLL_WAIT.add(&me);
         }
+        // Once queued: another thread may bring a timeout forward.
+        let wake_at = match (
+            deadline,
+            uring.then(crate::io_uring::next_deadline).flatten(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let tkey = wake_at.map(|d| {
             let k = (d, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
             TIMERS.lock().insert(k, Arc::downgrade(&me));
