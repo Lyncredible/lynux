@@ -593,11 +593,7 @@ impl Node for MemFile {
         self.own.of(stat_of(self.ino, S_IFREG | mode, 0))
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
-        if !task::cred::may_look(&task::current().process, &p) {
-            return Err(EACCES);
-        }
-        let mm = self.sel.thread().map_err(|_| ESRCH)?.mm();
+        let mm = self.sel.memory()?;
         let kept_auxv = match self.what {
             MemPart::Auxv => mm.inner.lock().auxv.clone(),
             _ => Vec::new(),
@@ -674,15 +670,11 @@ impl Node for Pagemap {
         self.own.of(stat_of(self.ino, S_IFREG | 0o400, 0))
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
-        if !task::cred::may_look(&task::current().process, &p) {
-            return Err(EACCES);
-        }
         Ok(Arc::new(Pagemap {
             ino: self.ino,
             own: self.own.clone(),
             sel: self.sel,
-            mm: Some(Arc::downgrade(&self.sel.thread().map_err(|_| ESRCH)?.mm())),
+            mm: Some(Arc::downgrade(&self.sel.memory()?)),
             show_pfn: task::cred::capable(task::cred::CAP_SYS_ADMIN),
         }))
     }
@@ -1236,6 +1228,20 @@ impl Sel {
         self.process()
             .is_none_or(|p| task::cred::may_look(&task::current().process, &p))
     }
+    /// What `take` gets of it, if the caller may look into it, also in the
+    /// middle of an exec (`cred::access_to`). None: it may not.
+    fn access<T>(&self, mut take: impl FnMut() -> T) -> KResult<Option<T>> {
+        match self.process() {
+            Some(p) => task::cred::access_to(&p, task::cred::may_look, take),
+            None => Ok(Some(take())),
+        }
+    }
+    /// Its memory now, for a file that keeps it.
+    fn memory(&self) -> KResult<Arc<crate::mm::vm::Mm>> {
+        self.process().ok_or(ESRCH)?;
+        let mm = self.access(|| self.thread().map(|t| t.mm()))?;
+        mm.ok_or(EACCES)?.map_err(|_| ESRCH)
+    }
     /// Under /proc/PID/task.
     fn in_task(&self) -> bool {
         self.tid.is_some() && !self.whole
@@ -1596,7 +1602,18 @@ fn pid_stat(p: &Arc<Process>, sel: Sel) -> String {
         ),
     };
     let nice = facts.as_ref().map_or(0, |f| f.nice);
-    let m = mem_info(t);
+    // Its addresses are for those who may look into it; others see that there
+    // is code.
+    let (mut m, may) = match sel.access(|| mem_info(sel.thread().ok().as_ref())) {
+        Ok(Some(m)) => (m, true),
+        _ => (mem_info(t), false),
+    };
+    if !may {
+        let code = (m.layout.end_code != 0) as u64;
+        m.layout = Default::default();
+        (m.layout.start_code, m.layout.end_code) = (code, code);
+        m.l = Default::default();
+    }
     let (mask, pend) = t
         .map(|t| {
             let i = t.inner.lock();
@@ -1616,7 +1633,7 @@ fn pid_stat(p: &Arc<Process>, sel: Sel) -> String {
     }
     // An ended first thread with others left waits for nothing.
     let ended = t.is_none() && p.zombie.lock().is_none();
-    let blocked = (state != 'R' && !ended) as u8;
+    let blocked = (may && state != 'R' && !ended) as u8;
     let (policy, rtprio) = facts.as_ref().map_or((0, 0), |f| f.sched);
     let cpu = t.map_or(0, |t| t.cpu.load(Relaxed));
     // task_prio
@@ -1676,7 +1693,7 @@ fn pid_stat(p: &Arc<Process>, sel: Sel) -> String {
         m.l[2],
         m.l[3],
         m.l[4],
-        code
+        if may { code } else { 0 }
     )
 }
 
@@ -2413,24 +2430,19 @@ impl PidFile {
                 None => Ok(Vec::new()),
             };
         }
-        if matches!(self.guard, Guard::Read | Guard::Lock | Guard::Admin) {
-            if matches!(self.guard, Guard::Admin) && !task::cred::capable(21) {
-                return Err(EACCES);
-            }
-            let p = self.sel.process().ok_or(ESRCH)?;
-            if !task::cred::may_look(&task::current().process, &p) {
-                return Err(if matches!(self.guard, Guard::Read) {
-                    EACCES
-                } else {
-                    EPERM
-                });
-            }
-        }
         let any = self.file.as_any();
-        if let Some(f) = any.downcast_ref::<GenFile>() {
-            return Ok((f.genf)());
-        }
-        (any.downcast_ref::<CtlFile>().ok_or(EINVAL)?.get)()
+        let text = || match any.downcast_ref::<GenFile>() {
+            Some(f) => Ok((f.genf)()),
+            None => (any.downcast_ref::<CtlFile>().ok_or(EINVAL)?.get)(),
+        };
+        let no = match self.guard {
+            Guard::Admin if !task::cred::capable(21) => return Err(EACCES),
+            Guard::Read => EACCES,
+            Guard::Lock | Guard::Admin => EPERM,
+            _ => return text(),
+        };
+        self.sel.process().ok_or(ESRCH)?;
+        self.sel.access(text)?.ok_or(no)?
     }
 }
 
@@ -2439,9 +2451,12 @@ impl Node for PidFile {
         self.own.of(self.file.stat())
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        let mm = self.show.and_then(|_| Some(self.sel.thread().ok()?.mm()));
-        let asks = matches!(self.guard, Guard::Open) || mm.is_some();
-        if asks && !self.sel.may_look() {
+        let mut mm = None;
+        if self.show.is_some() && self.sel.thread().is_ok() {
+            let of = self.sel.access(|| self.sel.thread().ok().map(|t| t.mm()))?;
+            mm = of.ok_or(EACCES)?;
+        }
+        if matches!(self.guard, Guard::Open) && !self.sel.may_look() {
             return Err(EACCES);
         }
         let n = PidFile {

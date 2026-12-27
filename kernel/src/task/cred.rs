@@ -520,10 +520,36 @@ pub fn may_look(caller: &Process, target: &Process) -> bool {
     access_by(caller, target, |c| Cred {
         uid,
         gid,
-        euid: if uid == c.fsuid { c.euid } else { uid },
         eff,
+        // What it holds is judged by the effective ones here.
+        prm: eff,
         ..*c
     })
+}
+
+/// What `take` gets of `target` (its memory, its descriptors), if `may` allows
+/// the caller to look into it; None: it doesn't. In an exec the new memory is
+/// there before the new credentials: what was taken then is taken again once
+/// they are, so that what is judged is never older than what was taken.
+pub fn access_to<T>(
+    target: &Process,
+    may: fn(&Process, &Process) -> bool,
+    mut take: impl FnMut() -> T,
+) -> KResult<Option<T>> {
+    use core::sync::atomic::Ordering::Acquire;
+    let me = &super::current().process;
+    let taken = loop {
+        let v = take();
+        if core::ptr::eq(&**me, target) || !target.exec_update.load(Acquire) {
+            break v;
+        }
+        drop(v);
+        super::wait::wait_killable(&[&super::exit::GROUP_EXEC_WAIT], || {
+            (!target.exec_update.load(Acquire)).then_some(())
+        })
+        .map_err(|_| EINTR)?;
+    };
+    Ok(may(me, target).then_some(taken))
 }
 
 /// By what `by` makes of the caller's credentials.

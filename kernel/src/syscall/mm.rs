@@ -699,16 +699,14 @@ pub fn sys_process_madvise(
         return Err(EINVAL);
     }
     let p = crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?;
-    let me = current();
-    if !alloc::sync::Arc::ptr_eq(&p, &me.process) && !crate::task::cred::may_access(&me.process, &p)
-    {
-        return Err(EPERM);
-    }
+    use crate::task::cred;
+    let mm = || p.main_thread().map(|t| t.mm());
+    let mm = cred::access_to(&p, cred::may_access, mm)?.ok_or(EPERM)?;
     let vecs = super::fs::iovecs(iov, vlen)?;
     if !madvise_valid(advice) {
         return Err(EINVAL);
     }
-    let mm = p.main_thread().ok_or(ESRCH)?.mm();
+    let mm = mm.ok_or(ESRCH)?;
     let mut total = 0u64;
     for (base, len) in vecs {
         if len == 0 {

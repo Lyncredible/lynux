@@ -781,6 +781,12 @@ fn exec_commit(
     // By its new number, as on Linux.
     super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);
+    // Until its credentials are the new ones, nobody gets at the new memory.
+    me.process.exec_update.store(true, Ordering::Release);
+    let updated = || {
+        me.process.exec_update.store(false, Ordering::Release);
+        GROUP_EXEC_WAIT.wake_all();
+    };
     let mut execfd_no = None;
     // Dropped without the lock: a file's end may need it.
     let mut old_mm = img.mm.clone();
@@ -819,6 +825,8 @@ fn exec_commit(
     if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
+            me.process.dumpable.store(false, Ordering::Relaxed);
+            updated();
             return Ok(());
         };
         // Into the new stack and the saved auxv.
@@ -845,6 +853,11 @@ fn exec_commit(
     me.process.exec_id.fetch_add(1, Ordering::Release);
     super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
     crate::task::cred::exec(&me.process, *next);
+    if !dumpable {
+        // Others' events don't count a program they may not look into.
+        crate::perf::leave(me);
+    }
+    updated();
     me.process.exec_task.store(0, Ordering::Release);
     default_handlers(&me.process);
     release_vfork(me);
@@ -1151,14 +1164,12 @@ pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
     }
     // Both of one look: `fd` may be another's by the next.
     let (p, t) = crate::pidfd::with(fd, |p| p.target())?.ok_or(ESRCH)?;
-    if !crate::task::cred::may_access(&current().process, &p) {
-        return Err(EPERM);
-    }
-    let t = match t {
-        Some(t) => t,
-        None => p.threads.lock().first().cloned().ok_or(ESRCH)?,
+    let files = || {
+        let t = t.clone().or_else(|| p.threads.lock().first().cloned());
+        t.map(|t| t.files())
     };
-    let f = t.files().lock().get(target)?;
+    let files = cred::access_to(&p, cred::may_access, files)?.ok_or(EPERM)?;
+    let f = files.ok_or(ESRCH)?.lock().get(target)?;
     super::fs::install_fd(f, true)
 }
 
@@ -1397,10 +1408,8 @@ pub fn sys_get_robust_list(tid: u32, head: u64, len: u64) -> KResult<u64> {
     } else {
         crate::pidns::find_task(tid).ok_or(ESRCH)?
     };
-    if !cred::may_access(&current().process, &target.process) {
-        return Err(EPERM);
-    }
-    let ptr = target.inner.lock().robust_list;
+    let list = || target.inner.lock().robust_list;
+    let ptr = cred::access_to(&target.process, cred::may_access, list)?.ok_or(EPERM)?;
     uaccess::write(len, ROBUST_HEAD_SIZE)?;
     uaccess::write(head, ptr)?;
     Ok(0)
