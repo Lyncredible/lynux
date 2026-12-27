@@ -794,9 +794,6 @@ impl SocketOps for RawSocket {
                     return Ok(buf.len());
                 }
                 let st = self.st.lock();
-                if let Some(e) = self.errors.take_if(false) {
-                    return Err(e);
-                }
                 if self.v6 {
                     // Whatever the socket's is when the packet goes.
                     ctl.src = Some(self.source(&st, dest, &ctl, &flow)?);

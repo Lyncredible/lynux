@@ -996,7 +996,7 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         // The argument comes before the name (do_tcp_setsockopt).
         match name {
             13 | 31 if len > 0 => _ = uaccess::read::<u8>(val)?, // TCP_CONGESTION, TCP_ULP
-            33 if matches!(len, 16 | 32) => {}                   // TCP_FASTOPEN_KEY
+            33 if matches!(len, 16 | 32) => _ = uaccess::read::<u8>(val)?, // TCP_FASTOPEN_KEY
             13 | 31 | 33 => return Err(EINVAL),
             _ if len < 4 => return Err(EINVAL),
             _ => _ = uaccess::read::<i32>(val)?,
