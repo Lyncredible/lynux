@@ -6,7 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const SIZE: usize = 1 << 20;
+const SIZE: usize = 3 << 19;
 const MAGIC: &[u8; 8] = b"LYNXSYMS";
 
 #[used]

@@ -992,6 +992,16 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
     if (len as i32) < 0 {
         return Err(EINVAL);
     }
+    if level == 6 && crate::net::optnames::is_tcp(ops(&f)) {
+        // The argument comes before the name (do_tcp_setsockopt).
+        match name {
+            13 | 31 if len > 0 => _ = uaccess::read::<u8>(val)?, // TCP_CONGESTION, TCP_ULP
+            33 if matches!(len, 16 | 32) => {}                   // TCP_FASTOPEN_KEY
+            13 | 31 | 33 => return Err(EINVAL),
+            _ if len < 4 => return Err(EINVAL),
+            _ => _ = uaccess::read::<i32>(val)?,
+        }
+    }
     check_name(&f, true, level, name, len as i32)?;
     if crate::net::timeout::Tstamp::is_option(level, name) {
         if (len as i32) < 4 {
@@ -1054,6 +1064,16 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
         uaccess::write::<u32>(val, p.hdrlen(ver)?)?;
         uaccess::write::<u32>(lenp, 4)?;
         return Ok(0);
+    }
+    // TCP_AO_INFO and TCP_AO_REPAIR look at the length first.
+    if level == 6 && matches!(name, 40 | 42) && crate::net::optnames::is_tcp(ops(&f)) {
+        let len: i32 = uaccess::read(lenp)?;
+        let listening = ops(&f).getsockopt(SOL_SOCKET, 30)? != [0; 4];
+        return Err(match name {
+            40 if len > 56 => E2BIG,
+            42 if len > 0 || listening => EPERM,
+            _ => EINVAL,
+        });
     }
     // The multicast filters name a membership in the buffer.
     use crate::net::socket::{IP_MSFILTER, InetSocket, MCAST_MSFILTER};
