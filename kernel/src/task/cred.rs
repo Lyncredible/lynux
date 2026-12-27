@@ -510,6 +510,16 @@ pub fn setfsid(p: &Process, v: u32, gid: bool) -> u32 {
 /// dumpable and, in the same user namespace, its permitted capabilities are
 /// a subset of the caller's.
 pub fn may_access(caller: &Process, target: &Process) -> bool {
+    access_by(caller, target, |c| (c.uid, c.gid))
+}
+
+/// The same by the caller's filesystem ids, as /proc asks
+/// (PTRACE_MODE_FSCREDS).
+pub fn may_look(caller: &Process, target: &Process) -> bool {
+    access_by(caller, target, |c| (c.fsuid, c.fsgid))
+}
+
+fn access_by(caller: &Process, target: &Process, ids: fn(&Cred) -> (u32, u32)) -> bool {
     if core::ptr::eq(caller, target) {
         return true;
     }
@@ -524,8 +534,9 @@ pub fn may_access(caller: &Process, target: &Process) -> bool {
         return true;
     }
     let t = *target.cred.lock();
-    let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == c.uid)
-        && [t.gid, t.egid, t.sgid].iter().all(|&g| g == c.gid);
+    let (uid, gid) = ids(&c);
+    let ids = [t.uid, t.euid, t.suid].iter().all(|&u| u == uid)
+        && [t.gid, t.egid, t.sgid].iter().all(|&g| g == gid);
     // The target may not hold permitted capabilities the caller lacks.
     ids && Arc::ptr_eq(&cns, &tns)
         && t.prm & !c.prm == 0

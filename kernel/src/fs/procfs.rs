@@ -97,12 +97,13 @@ fn pid_owned(st: Stat, sel: Sel) -> Stat {
 /// for a file open since before (Linux's pid_revalidate sets it in the inode
 /// all share).
 struct Owner {
-    /// The start of the process and the entry's number.
-    key: (u64, u64),
+    /// The start of the process, the entry's number, and its type, as those of
+    /// high descriptors run into others' numbers.
+    key: (u64, u64, u32),
     ids: crate::sync::SpinLock<(u32, u32)>,
 }
 
-type Owners = alloc::collections::BTreeMap<(u64, u64), alloc::sync::Weak<Owner>>;
+type Owners = alloc::collections::BTreeMap<(u64, u64, u32), alloc::sync::Weak<Owner>>;
 static OWNERS: crate::sync::SpinLock<Owners> = crate::sync::SpinLock::new(Owners::new());
 
 impl Owner {
@@ -110,7 +111,7 @@ impl Owner {
     fn look(sel: Sel, ino: u64, mode: u32) -> Arc<Owner> {
         let st = pid_owned(stat_of(ino, mode, 0), sel);
         let ids = (st.uid, st.gid);
-        let key = (sel.start, ino);
+        let key = (sel.start, ino, mode & S_IFMT);
         let new = Arc::new(Owner {
             key,
             ids: crate::sync::SpinLock::new(ids),
@@ -593,7 +594,7 @@ impl Node for MemFile {
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
-        if !task::cred::may_access(&task::current().process, &p) {
+        if !task::cred::may_look(&task::current().process, &p) {
             return Err(EACCES);
         }
         let mm = self.sel.thread().map_err(|_| ESRCH)?.mm();
@@ -674,7 +675,7 @@ impl Node for Pagemap {
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
-        if !task::cred::may_access(&task::current().process, &p) {
+        if !task::cred::may_look(&task::current().process, &p) {
             return Err(EACCES);
         }
         Ok(Arc::new(Pagemap {
@@ -796,7 +797,7 @@ fn parse_range(name: &str) -> Option<(u64, u64)> {
 fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
     let access = move || -> KResult<()> {
         let p = task::find_process(sel.pid).ok_or(ENOENT)?;
-        if !task::cred::may_access(&task::current().process, &p) {
+        if !task::cred::may_look(&task::current().process, &p) {
             return Err(EACCES);
         }
         Ok(())
@@ -832,6 +833,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         get: Arc::new(move |name| {
             access()?;
             let (start, end) = parse_range(name).ok_or(ENOENT)?;
+            let own = Owner::look(sel, sel.ino(10, (start >> 12) as u32), S_IFLNK);
             let t = sel.thread().map_err(|_| ENOENT)?;
             let mm = t.mm();
             let m = mm.inner.lock();
@@ -854,7 +856,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
                 | if v.fmode & 2 != 0 { 0o200 } else { 0 };
             Ok(Arc::new(MapFileLink {
                 ino: sel.ino(10, (start >> 12) as u32),
-                own: Owner::look(sel, sel.ino(10, (start >> 12) as u32), S_IFLNK),
+                own,
                 mode,
                 target,
                 node,
@@ -973,8 +975,9 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
 /// Symlink with computed target; optionally a magic link to an object.
 struct Link {
     ino: u64,
-    /// Whose it is, in /proc/PID.
-    of: Option<Arc<Owner>>,
+    /// Whose it is, in /proc/PID: reading or following it needs access to the
+    /// process, whatever the owner of the directory it is in.
+    of: Option<(Sel, Arc<Owner>)>,
     target: Box<dyn Fn() -> KResult<String> + Send + Sync>,
     magic: Option<Box<dyn Fn() -> Option<super::MagicTarget> + Send + Sync>>,
 }
@@ -983,14 +986,21 @@ impl Node for Link {
     fn stat(&self) -> Stat {
         let st = stat_of(self.ino, S_IFLNK | 0o777, 0);
         match &self.of {
-            Some(o) => o.of(st),
+            Some((_, o)) => o.of(st),
             None => st,
         }
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
+    fn follow_error(&self) -> Option<Errno> {
+        let (sel, _) = self.of.as_ref()?;
+        (!sel.may_look()).then_some(EACCES)
+    }
     fn readlink(&self) -> KResult<String> {
+        if let Some(e) = self.follow_error() {
+            return Err(e);
+        }
         (self.target)()
     }
     fn magic_link(&self) -> Option<super::MagicTarget> {
@@ -1216,6 +1226,12 @@ struct Sel {
 }
 
 impl Sel {
+    /// Whether the caller may look into it (PTRACE_MODE_READ_FSCREDS); of
+    /// what has ended there is nothing to protect.
+    fn may_look(&self) -> bool {
+        self.process()
+            .is_none_or(|p| task::cred::may_look(&task::current().process, &p))
+    }
     /// Under /proc/PID/task.
     fn in_task(&self) -> bool {
         self.tid.is_some() && !self.whole
@@ -1297,7 +1313,7 @@ fn fd_dir(sel: Sel) -> Arc<dyn Node> {
             let f = t.files().lock().get(fd).map_err(|_| ENOENT)?;
             let f2 = f.clone();
             Ok(Arc::new(Link {
-                of: Some(Owner::look(sel, sel.ino(2, fd as u32), S_IFLNK)),
+                of: Some((sel, Owner::look(sel, sel.ino(2, fd as u32), S_IFLNK))),
                 ino: sel.ino(2, fd as u32),
                 target: Box::new(move || Ok(file_desc(&f))),
                 magic: Some(Box::new(move || {
@@ -2289,14 +2305,27 @@ struct PidFile {
     /// Text made by a read from the start is there for the next ones
     /// (seq_file); else each read makes its own.
     seq: bool,
-    /// Reading needs access to the process (PTRACE_MODE_READ), and with
-    /// `Some(true)` CAP_SYS_ADMIN (io, syscall; stack).
-    guard: Option<bool>,
+    /// What reading or opening it needs.
+    guard: Guard,
     /// Opening it needs the text to be there (smaps_rollup).
     early: bool,
     /// Reading it doesn't look for the process.
     anyway: bool,
     text: crate::sync::SpinLock<Option<Vec<u8>>>,
+}
+
+/// The access to its process (PTRACE_MODE_READ) that a file asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    None,
+    /// At each read, else EACCES (io).
+    Read,
+    /// At each read, else EPERM (syscall, personality).
+    Lock,
+    /// At each read, and CAP_SYS_ADMIN before (stack).
+    Admin,
+    /// When it is opened, while the process has memory (maps).
+    Open,
 }
 
 impl PidFile {
@@ -2320,9 +2349,11 @@ impl PidFile {
                     | "coredump_filter"
             ),
             match name {
-                "io" | "syscall" => Some(false),
-                "stack" => Some(true),
-                _ => None,
+                "io" => Guard::Read,
+                "syscall" | "personality" => Guard::Lock,
+                "stack" => Guard::Admin,
+                "maps" | "smaps" | "smaps_rollup" | "numa_maps" => Guard::Open,
+                _ => Guard::None,
             },
             name == "smaps_rollup",
             matches!(name, "clear_refs" | "children"),
@@ -2333,7 +2364,7 @@ impl PidFile {
         own: Option<Arc<Owner>>,
         file: Arc<dyn Node>,
         seq: bool,
-        guard: Option<bool>,
+        guard: Guard,
         early: bool,
         anyway: bool,
     ) -> Arc<dyn Node> {
@@ -2354,12 +2385,17 @@ impl PidFile {
         if !self.anyway && !self.sel.there() {
             return Err(ESRCH);
         }
-        if let Some(admin) = self.guard {
-            let p = self.sel.process().ok_or(ESRCH)?;
-            if !task::cred::may_access(&task::current().process, &p)
-                || (admin && !task::cred::capable(21))
-            {
+        if !matches!(self.guard, Guard::None | Guard::Open) {
+            if self.guard == Guard::Admin && !task::cred::capable(21) {
                 return Err(EACCES);
+            }
+            let p = self.sel.process().ok_or(ESRCH)?;
+            if !task::cred::may_look(&task::current().process, &p) {
+                return Err(if self.guard == Guard::Read {
+                    EACCES
+                } else {
+                    EPERM
+                });
             }
         }
         let any = self.file.as_any();
@@ -2375,6 +2411,9 @@ impl Node for PidFile {
         self.own.of(self.file.stat())
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        if self.guard == Guard::Open && self.sel.thread().is_ok() && !self.sel.may_look() {
+            return Err(EACCES);
+        }
         if self.early {
             self.text()?;
         }
@@ -2963,7 +3002,15 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
                     || Err(EINVAL),
                     |_, _| Err(EINVAL),
                 );
-                Ok(PidFile::with(sel, None, file, false, None, false, false))
+                Ok(PidFile::with(
+                    sel,
+                    None,
+                    file,
+                    false,
+                    Guard::None,
+                    false,
+                    false,
+                ))
             }),
         })
     }
@@ -3018,7 +3065,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "fd" => fd_dir(sel),
                 "fdinfo" => fdinfo_dir(sel),
                 "exe" => Arc::new(Link {
-                    of: Some(Owner::look(sel, ino, S_IFLNK)),
+                    of: Some((sel, Owner::look(sel, ino, S_IFLNK))),
                     ino,
                     target: Box::new(move || {
                         let p = sel.thread()?.process.clone();
@@ -3034,7 +3081,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "cwd" | "root" => {
                     let is_cwd = name == "cwd";
                     Arc::new(Link {
-                        of: Some(Owner::look(sel, ino, S_IFLNK)),
+                        of: Some((sel, Owner::look(sel, ino, S_IFLNK))),
                         ino,
                         target: Box::new(move || {
                             let t = sel.thread()?;
@@ -3196,7 +3243,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 }),
                 "wchan" => pidf(ino, mode, move || {
                     let ok = task::find_process(pid)
-                        .is_some_and(|p| task::cred::may_access(&task::current().process, &p));
+                        .is_some_and(|p| task::cred::may_look(&task::current().process, &p));
                     let w = sel.thread().ok().filter(|_| ok).map(|t| wchan_of(&t));
                     w.unwrap_or("0").as_bytes().to_vec()
                 }),
@@ -4869,7 +4916,7 @@ impl Opts {
         let Some(p) = task::find_process(pid) else {
             return true;
         };
-        let ptraceable = || crate::task::cred::may_access(&task::current().process, &p);
+        let ptraceable = || crate::task::cred::may_look(&task::current().process, &p);
         if self.hidepid == 4 {
             return ptraceable();
         }
@@ -8930,7 +8977,10 @@ fn ns_dir(sel: Sel) -> Arc<dyn Node> {
                 .ok_or(ENOENT)?;
             let kind = crate::ns::KINDS[i];
             Ok(Arc::new(Link {
-                of: Some(Owner::look(sel, ino_for(pid, 5, 1 + i as u32), S_IFLNK)),
+                of: Some((
+                    sel,
+                    Owner::look(sel, ino_for(pid, 5, 1 + i as u32), S_IFLNK),
+                )),
                 ino: ino_for(pid, 5, 1 + i as u32),
                 target: Box::new(move || {
                     let p = sel.process().ok_or(EACCES)?;

@@ -130,3 +130,8 @@ machine, time or pids are left out).
   serial-port and VT counts).
 - [x] An open /proc/PID file, link, `fd`, `fdinfo`, `map_files`, `task` or `net`
   keeps the owner it had when its path was last looked up (test `procowner`).
+- [x] Following or reading `exe`, `cwd`, `root`, `fd/N` and `ns/*` of another
+  process needs PTRACE_MODE_READ access to it, as do opening `maps`, `smaps`
+  and `numa_maps` and reading `personality`, by the caller's filesystem ids
+  (test `procaccess`).
+- [ ] Inode numbers of descriptors from 1024 up run into other entries'.
