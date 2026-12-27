@@ -874,6 +874,14 @@ pub struct Socket<'a> {
 
     /// Lynux
     acks: Acks,
+    /// Lynux: TCP_CORK: less than a segment is held back.
+    pub cork: bool,
+    /// So is what was sent last (MSG_MORE), until the peer is heard,
+    more: bool,
+    /// but what is before this goes.
+    let_go: Option<TcpSeqNumber>,
+    /// It goes then if nothing is in flight.
+    held_till: Option<Instant>,
 
     /// Used for rate-limiting: No more challenge ACKs will be sent until this instant.
     challenge_ack_timer: Instant,
@@ -1121,6 +1129,10 @@ impl<'a> Socket<'a> {
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             acks: Acks::default(),
+            cork: false,
+            more: false,
+            let_go: None,
+            held_till: None,
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
@@ -1349,6 +1361,28 @@ impl<'a> Socket<'a> {
     /// By default, the ACK delay is set to 10ms.
     pub fn set_ack_delay(&mut self, duration: Option<Duration>) {
         self.ack_delay = duration
+    }
+
+    /// Lynux: whether more is to follow what was sent last (MSG_MORE).
+    pub fn more_follows(&mut self, more: bool) {
+        self.more = more;
+    }
+
+    /// Lynux: what was held back goes now (tcp_push_pending_frames).
+    pub fn let_go(&mut self) {
+        self.more = false;
+        self.let_go = Some(self.local_seq_no + self.tx_buffer.len());
+    }
+
+    /// Lynux: whether less than a segment, never sent, is held back.
+    fn holds_back(&self) -> bool {
+        let next = self.remote_last_seq;
+        (self.cork || self.more)
+            && matches!(self.state, State::Established | State::CloseWait)
+            && next < self.local_seq_no + self.tx_buffer.len()
+            && self.urgent_out.is_none()
+            && self.let_go.is_none_or(|to| to <= next)
+            && self.rtte.max_seq_sent.is_none_or(|max| max <= next)
     }
 
     /// Lynux: TCP_DELACK_MAX_US.
@@ -1673,6 +1707,7 @@ impl<'a> Socket<'a> {
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
+        (self.more, self.let_go, self.held_till) = (false, None, None);
         self.acks = Acks {
             max: self.acks.max,
             ..Acks::default()
@@ -3149,6 +3184,7 @@ impl<'a> Socket<'a> {
 
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
+        self.more = false;
 
         // Lynux: what was agreed on as the connection opened.
         if !self.stats.opened && self.state != State::SynReceived {
@@ -3596,6 +3632,9 @@ impl<'a> Socket<'a> {
         if self.nagle && data_in_flight && !can_send_full && !want_fin && !urgent {
             can_send = false;
         }
+        if !can_send_full && self.holds_back() {
+            can_send = false;
+        }
 
         // Can we actually send the FIN? We can send it if:
         // 1. We have unsent data that fits in the remote window.
@@ -3716,6 +3755,22 @@ impl<'a> Socket<'a> {
         self.congestion_controller
             .inner_mut()
             .pre_transmit(cx.now());
+
+        // Lynux: held back with nothing in flight: not for long
+        // (tcp_check_probe_timer).
+        if self.holds_back() && self.remote_last_seq == self.local_seq_no {
+            let wait = self.rtte.probe_delay(&self.limits);
+            let till = *self.held_till.get_or_insert(cx.now() + wait);
+            if cx.now() >= till {
+                self.let_go();
+                self.held_till = None;
+            }
+        } else {
+            self.held_till = None;
+        }
+        if self.let_go.is_some_and(|to| to <= self.local_seq_no) {
+            self.let_go = None;
+        }
 
         // Lynux: the peer keeps its half open (tcp_fin_timeout).
         if self.state == State::FinWait2 && self.fin_at.is_some_and(|at| cx.now() >= at) {
@@ -3971,6 +4026,7 @@ impl<'a> Socket<'a> {
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
+                    let mut held = false;
 
                     // Max amount of octets we're allowed to send according to the remote window.
                     let mut win_limit = if win_right_edge >= self.remote_last_seq {
@@ -3984,8 +4040,20 @@ impl<'a> Socket<'a> {
                         0
                     };
 
+                    // Lynux: an ACK doesn't take along what is held back.
+                    if win_limit > 0
+                        && self.holds_back()
+                        && (self.tx_buffer.len() - self.flight_size())
+                            .min(win_limit)
+                            .min(self.cwnd_remaining())
+                            < effective_mss
+                    {
+                        win_limit = 0;
+                        held = true;
+                    }
+
                     // To send a zero-window-probe, force the window limit to at least 1 byte.
-                    if win_limit == 0 && self.timer.should_zero_window_probe(cx.now()) {
+                    if win_limit == 0 && !held && self.timer.should_zero_window_probe(cx.now()) {
                         win_limit = 1;
                         is_zero_window_probe = true;
                     }
@@ -4296,6 +4364,13 @@ impl<'a> Socket<'a> {
                 delayed_ack_poll_at,
                 keep_poll_at,
                 self.tail_at.map_or(PollAt::Ingress, PollAt::Time),
+                match self.held_till {
+                    Some(at) => PollAt::Time(at),
+                    None if self.holds_back() && self.remote_last_seq == self.local_seq_no => {
+                        PollAt::Now
+                    }
+                    None => PollAt::Ingress,
+                },
                 match self.fin_at {
                     Some(at) if self.state == State::FinWait2 => PollAt::Time(at),
                     _ => PollAt::Ingress,

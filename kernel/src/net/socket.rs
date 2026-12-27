@@ -22,6 +22,7 @@ pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 
 pub const MSG_OOB: u32 = 1;
+pub const MSG_MORE: u32 = 0x8000;
 pub const MSG_PEEK: u32 = 2;
 pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
@@ -531,6 +532,7 @@ const SO_LINGER: i32 = 13;
 const SO_RCVLOWAT: i32 = 18;
 const SO_SNDLOWAT: i32 = 19;
 const TCP_MAXSEG: i32 = 2;
+const TCP_CORK: i32 = 3;
 const TCP_KEEPIDLE: i32 = 4;
 const TCP_KEEPINTVL: i32 = 5;
 const TCP_KEEPCNT: i32 = 6;
@@ -579,6 +581,7 @@ const SO_KEEPALIVE: i32 = 9;
 #[derive(Clone, Copy, Default)]
 pub struct Tune {
     pub nodelay: bool,
+    cork: bool,
     hop: Option<u8>,
     keepalive: Option<tcp::Keep>,
     /// IP_TOS and IPV6_TCLASS: a packet carries its family's (a
@@ -654,6 +657,7 @@ impl Tune {
         use smoltcp::time::Duration;
         Tune {
             ack_max: Duration::from_micros(tcp(TCP_DELACK_MAX_US)),
+            cork: get(IPPROTO_TCP, TCP_CORK) == Some(1),
             nodelay: st.nodelay,
             // smoltcp refuses a hop limit of 0 (Linux sends it): 1.
             hop: if v6 {
@@ -694,6 +698,7 @@ impl Tune {
 
     pub fn tcp(&self, t: &mut tcp::Socket) {
         t.set_nagle_enabled(!self.nodelay);
+        t.cork = self.cork;
         t.set_ack_delay_max(self.ack_max);
         t.set_hop_limit(self.hop);
         t.set_meta_id(super::rxmeta::tos_meta(self.tos4, self.tos6).id);
@@ -840,7 +845,7 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
             if stream { v.min(TCP_RCVLOWAT_CAP) } else { v }
         }
         // Flags.
-        (SOL_SOCKET, 5 | 6 | 9 | 10 | 29 | 46 | 60) => (v != 0) as i32,
+        (SOL_SOCKET, 5 | 6 | 9 | 10 | 29 | 46 | 60) | (IPPROTO_TCP, TCP_CORK) => (v != 0) as i32,
         (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL) if !(1..=32767).contains(&v) => {
             return Err(EINVAL);
         }
@@ -864,7 +869,7 @@ fn set_stored(st: &mut St, stream: bool, level: i32, name: i32, val: &[u8]) -> K
         (IPPROTO_TCP, TCP_LINGER2) => v.clamp(-1, 120),
         // At least half of SOCK_MIN_RCVBUF.
         (IPPROTO_TCP, TCP_WINDOW_CLAMP) if v != 0 => v.max(1152),
-        (IPPROTO_TCP, 3 | 12 | 16) => (v != 0) as i32,
+        (IPPROTO_TCP, 12 | 16) => (v != 0) as i32,
         (0, IP_TTL) if v == -1 => 64,
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if v == -1 => 64,
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if !(0..=255).contains(&v) => return Err(EINVAL),
@@ -1402,6 +1407,14 @@ impl InetSocket {
                 }
             }
         });
+    }
+
+    /// TCP: what is held back is sent.
+    fn let_go(&self, st: &St) {
+        if let Some(h) = st.handle.filter(|_| self.stream && !st.listening) {
+            self.ns
+                .with(|s| s.sockets.get_mut::<tcp::Socket>(h).let_go());
+        }
     }
 
     /// The IP version it takes connections and datagrams of; None: both.
@@ -2470,6 +2483,10 @@ impl InetSocket {
                         if n > 0 && flags & MSG_OOB != 0 {
                             t.mark_urgent();
                         }
+                        if n > 0 {
+                            // Not what filled the buffer.
+                            t.more_follows(flags & MSG_MORE != 0 && done + n == buf.len());
+                        }
                         Some(Ok(n))
                     } else if done == 0
                         && let Some(e) = self.errors.take()
@@ -3418,6 +3435,9 @@ impl SocketOps for InetSocket {
             (IPPROTO_TCP, TCP_NODELAY) => {
                 st.nodelay = iv != 0;
                 self.retune(&st);
+                if st.nodelay {
+                    self.let_go(&st);
+                }
             }
             (IPPROTO_TCP, TCP_QUICKACK) => {
                 set_stored(&mut st, self.stream, level, name, val)?;
@@ -3467,7 +3487,8 @@ impl SocketOps for InetSocket {
                         | (SOL_SOCKET, SO_KEEPALIVE)
                         | (
                             IPPROTO_TCP,
-                            TCP_KEEPIDLE
+                            TCP_CORK
+                                | TCP_KEEPIDLE
                                 | TCP_KEEPINTVL
                                 | TCP_KEEPCNT
                                 | TCP_USER_TIMEOUT
@@ -3479,6 +3500,9 @@ impl SocketOps for InetSocket {
                     self.retune(&st);
                 }
                 let v = st.opts.get(&(level, name)).copied().unwrap_or(0);
+                if (level, name, v) == (IPPROTO_TCP, TCP_CORK, 0) {
+                    self.let_go(&st);
+                }
                 self.errors.option(level, name, v);
                 if (level, name) == (0, IP_TOS) && v != was {
                     self.timeouts.opts.tos_priority(v as u8);
