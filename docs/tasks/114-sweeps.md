@@ -174,3 +174,5 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   to the newest alone.
 - [x] A TCP connection whose local address is removed goes on once it is back; what
   it received can be read meanwhile (test `tcpaddr`).
+- [x] Connecting or sending from an IPv4 address that is gone is ENETUNREACH; from
+  an IPv6 one it is tried (test `goneaddr`).

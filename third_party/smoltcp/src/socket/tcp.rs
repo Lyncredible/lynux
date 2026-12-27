@@ -11102,7 +11102,7 @@ mod test {
         new_addrs.push(IpCidr::new(OTHER_ADDR.into(), 24)).unwrap();
         s.cx.set_ip_addrs(new_addrs);
 
-        // Lynux: what is sent meanwhile is lost.
+        // Lynux: what is sent meanwhile is lost, and repeated later.
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Established);
