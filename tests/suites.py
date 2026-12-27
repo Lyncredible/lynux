@@ -8120,6 +8120,12 @@ def register(test):
         '  then pid 9',
         'TEST PASS exitstop',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A signal ends a process while another of its threads makes threads: none is left. Output as Linux 7.0's.
+    test("clonekill", "init=/tests/clonekill", [
+        '  signal 9: 0 left, 0 with another status',
+        '  signal 15: 0 left, 0 with another status',
+        'TEST PASS clonekill',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # A thread that isn't the first execs; PTRACE_EVENT_EXIT of killed threads. Output as Linux 7.0's.
     test("execthr", "init=/tests/execthr", [
         'case: numbers',

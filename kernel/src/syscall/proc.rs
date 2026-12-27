@@ -454,7 +454,9 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     }
     {
         let mut threads = process.threads.lock();
-        if process.exec_task.load(Ordering::Acquire) != 0 {
+        // Its end is settled: who does that looks at the list after saying so.
+        let ending = flags & CLONE_THREAD != 0 && process.ending();
+        if ending || process.exec_task.load(Ordering::Acquire) != 0 {
             drop(threads);
             crate::task::unregister_task(&child);
             return Err(EAGAIN);

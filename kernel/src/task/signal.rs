@@ -512,6 +512,8 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
             .compare_exchange(0, sig, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
     {
+        // As the list is now: no thread joins it any more (do_clone).
+        let threads = p.threads.lock().clone();
         threads.iter().for_each(kill_thread);
     }
 }
