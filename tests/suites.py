@@ -8519,6 +8519,7 @@ def register(test):
         '  fd: read -, opened again data',
         '  task: read -, opened again ESRCH',
         '  signal by the directory -3, stat in it -3',
+        '  children by the old file 0, by a new one data',
         '  the new one lives: 1',
         'TEST PASS pidreuse',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
@@ -8528,6 +8529,24 @@ def register(test):
         '  missed one by one: 0',
         '  threads made: 1',
         'TEST PASS sigstorm',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Signals for threads in sigtimedwait; one passed on by a thread that blocks it. Output as Linux 7.0's.
+    test("sigwaits", "init=/tests/sigwaits", [
+        'case: one waits for it, another has it open',
+        '  the first waits: 10, a handler ran 0',
+        '  another waits: -11, a handler ran 1',
+        '  by its number: 10, a handler ran 0',
+        'case: one waits for a signal that would end or is ignored',
+        '  USR1: a00',
+        '  CHLD: 1100',
+        '  URG: 1700',
+        '  TERM: f00',
+        'case: not one it waits for',
+        '  -4, a handler ran 1',
+        '  its mask after: USR1 1, USR2 0',
+        'case: the one woken blocks it for a handler',
+        '  taken 40, by the other or during the handler 40',
+        'TEST PASS sigwaits',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Which thread takes a signal sent to a process. Output as Linux 7.0's.
     test("sigpick", "init=/tests/sigpick", [

@@ -135,9 +135,12 @@ pub fn fault_done(t: &Task, blocks_before: u64) -> bool {
 fn on_time() -> bool {
     let at = &crate::smp::this_cpu().charged_at;
     let now = crate::arch::time::monotonic_ns();
-    let ok = now.saturating_sub(at.load(Ordering::Relaxed)) >= TICK_NS / 2;
+    let last = at.load(Ordering::Relaxed);
+    let ok = now.saturating_sub(last) >= TICK_NS / 2;
     if ok {
-        at.store(now, Ordering::Relaxed);
+        // When it was due: a late one isn't held against the next.
+        let due = (last + TICK_NS).max(now.saturating_sub(TICK_NS));
+        at.store(due.min(now), Ordering::Relaxed);
     }
     ok
 }

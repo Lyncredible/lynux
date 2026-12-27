@@ -289,8 +289,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
     job_control(p, sig);
     match t {
         Some(t) => {
-            let blocked =
-                t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed);
+            let blocked = keeps(t, sig);
             if ignored(p, sig) && !blocked {
                 return false;
             }
@@ -329,11 +328,15 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
     true
 }
 
+/// Whether `t` keeps an ignored `sig`: it has it blocked, but for a
+/// sigtimedwait maybe, or a tracer (sig_ignored).
+fn keeps(t: &Task, sig: u32) -> bool {
+    let i = t.inner.lock();
+    (i.sigmask | i.real_blocked) & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed)
+}
+
 fn blocked_anywhere(p: &Process, sig: u32) -> bool {
-    p.threads
-        .lock()
-        .iter()
-        .any(|t| t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed))
+    p.threads.lock().iter().any(|t| keeps(t, sig))
 }
 
 /// No thread's number: which takes the signal is about to be known.
@@ -377,11 +380,12 @@ fn wake_taker(p: &Process, via: Option<&Arc<Task>>, sig: u32) {
         };
         p.sig.lock().takers[sig as usize] = t.as_ref().map_or(0, |t| t.tid());
         let Some(t) = t else {
-            // All have others to look at, or it is blocked everywhere: any
-            // thread may be waiting for it (signalfd, sigwait).
-            match threads.iter().find(|t| open(t)) {
-                Some(t) => kick(t, sig),
-                None => threads.iter().for_each(|t| kick(t, sig)),
+            // All have others to look at: any of them may take it, and one
+            // may block it before. Or it is blocked everywhere: any thread
+            // may be waiting for it (signalfd).
+            let any = threads.iter().any(open);
+            for t in threads.iter().filter(|t| !any || open(t)) {
+                kick(t, sig);
             }
             return;
         };
@@ -405,6 +409,9 @@ fn wake_taker(p: &Process, via: Option<&Arc<Task>>, sig: u32) {
 /// unblocked it looks at (recalc_sigpending).
 pub fn mask_changed(ending: bool) {
     let t = current();
+    if ending && t.process.group_exiting.load(Ordering::Relaxed) {
+        return;
+    }
     let (lost, all) = {
         let i = t.inner.lock();
         let s = t.process.sig.lock();
@@ -569,9 +576,13 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
     }
+    // One that waits for it in sigtimedwait doesn't end by it.
+    let ends = |t: &Arc<Task>| {
+        wants(t, sig) && (sig == SIGKILL || t.inner.lock().real_blocked & bit(sig) == 0)
+    };
     let taken = match to {
-        Some(t) => wants(t, sig),
-        None => threads.iter().any(|t| wants(t, sig)),
+        Some(t) => ends(t),
+        None => threads.iter().any(ends),
     };
     if taken
         && (p.fatal)
@@ -595,7 +606,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
         return Ok(());
     }
     job_control(&t.process, sig);
-    let blocked = t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed);
+    let blocked = keeps(t, sig);
     if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
         return Ok(());
     }
@@ -951,6 +962,12 @@ const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 
 pub fn handle_signals(tf: &mut TrapFrame) {
+    // The mask from before a call like ppoll, back now, may open others.
+    while handle_pending(tf) {}
+}
+
+/// Whether there may be more to look at.
+fn handle_pending(tf: &mut TrapFrame) -> bool {
     let t = current();
     if t.process.group_exiting.load(Ordering::Relaxed) {
         super::exit::do_exit_thread();
@@ -1080,6 +1097,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     if saved.is_some() {
         mask_changed(false);
     }
+    saved.is_some() && t.signal_pending()
 }
 
 /// Linux's restart codes. `handler`: whether a handler is about to run,

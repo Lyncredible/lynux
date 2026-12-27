@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -25,12 +26,14 @@ int main() {
     for (int i = 0; i < N; i++) sprintf(p, "/proc/%d/%s", k, names[i]), h[i] = E(open(p, i == 4 || i == 1 || i == 3 ? O_RDWR : O_RDONLY)), o[i] = E(open(p, O_PATH | (i == 12 ? O_NOFOLLOW : 0)));
     sprintf(p, "/proc/%d", k);
     int d = open(p, O_RDONLY | O_DIRECTORY);
+    sprintf(p, "/proc/%d/task/%d/children", k, k);
+    int ch = E(open(p, O_RDONLY));
     kill(k, SIGKILL), waitpid(k, 0, 0);
     for (; n < 50 && !again; n++) {
         int f = open("/proc/sys/kernel/ns_last_pid", O_WRONLY);
         sprintf(p, "%d", k - 1), write(f, p, strlen(p)), close(f);
         int c = fork();
-        if (!c) for (;;) pause();
+        if (!c) { if (getpid() == k && !fork()) prctl(PR_SET_PDEATHSIG, SIGKILL); for (;;) pause(); }
         if (c == k) again = 1; else kill(c, SIGKILL), waitpid(c, 0, 0);
     }
     printf("case: the number is another's: %d\n", again);
@@ -43,6 +46,9 @@ int main() {
         puts("");
     }
     printf("  signal by the directory %d, stat in it %d\n", E(syscall(SYS_pidfd_send_signal, d, SIGKILL, 0, 0)), E(openat(d, "stat", O_RDONLY)));
+    usleep(20000), sprintf(p, "/proc/%d/task/%d/children", k, k);
+    int nw = open(p, O_RDONLY), r1 = E(read(ch, b, 64)), r2 = E(read(nw, b, 64));
+    printf("  children by the old file %s, by a new one %s\n", err(r1), err(r2));
     printf("  the new one lives: %d\n", waitpid(k, 0, WNOHANG) == 0), kill(k, SIGKILL);
     puts("TEST PASS pidreuse"), fflush(stdout);
 }

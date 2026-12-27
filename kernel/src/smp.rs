@@ -45,7 +45,7 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
     pub stat: [AtomicU64; 3],
-    /// When a tick was last charged to a thread.
+    /// When the tick last charged to a thread was due.
     pub charged_at: AtomicU64,
     /// Software event counts on this CPU (perf CPU-wide events): EV_*.
     pub ev: [AtomicU64; 4],

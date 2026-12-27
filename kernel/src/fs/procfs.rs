@@ -3223,7 +3223,7 @@ fn comm_file(sel: Sel, ino: u64) -> Arc<dyn Node> {
 /// (a dead creator's children count as the main thread's).
 fn children_of(sel: Sel) -> String {
     use core::sync::atomic::Ordering::Relaxed;
-    let (Some(p), Some(tid)) = (task::find_process(sel.pid), sel.tid) else {
+    let (Some(p), Some(tid)) = (sel.process(), sel.tid) else {
         return String::new();
     };
     let threads: Vec<u32> = p.threads.lock().iter().map(|t| t.tid()).collect();
@@ -8806,7 +8806,9 @@ fn ns_dir(sel: Sel) -> Arc<dyn Node> {
                 of: Some(sel),
                 ino: ino_for(pid, 5, 1 + i as u32),
                 target: Box::new(move || {
-                    let n = Some(sel.process().ok_or(EACCES)?.ns.lock().clone())
+                    let p = sel.process().ok_or(EACCES)?;
+                    let n = p.ns.lock().clone();
+                    let n = Some(n)
                         .filter(|n| {
                             !n.gone && sel.thread().is_ok() || matches!(kind, "user" | "pid")
                         })

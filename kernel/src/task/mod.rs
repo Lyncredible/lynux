@@ -64,6 +64,8 @@ pub struct TaskInner {
     pub notes: alloc::vec::Vec<signal::Note>,
     /// Mask to restore after a signal handler runs (sigsuspend/pselect).
     pub saved_mask: Option<SigSet>,
+    /// The mask while sigtimedwait has the signals it waits for open.
+    pub real_blocked: SigSet,
     pub clear_child_tid: u64,
     pub robust_list: u64,
     pub fs_base: u64,
@@ -336,7 +338,10 @@ impl Task {
                 s.runtime.load(Ordering::Acquire),
                 s.on_at.load(Ordering::Acquire),
             );
+            // The time is read between the two looks at `seq`.
+            unsafe { core::arch::x86_64::_mm_lfence() };
             let now = crate::arch::time::monotonic_ns();
+            unsafe { core::arch::x86_64::_mm_lfence() };
             if seq & 1 == 0 && s.seq.load(Ordering::Acquire) == seq {
                 return match at {
                     0 => ran,
@@ -1026,6 +1031,7 @@ fn make_idle() {
         plain: 0,
         notes: alloc::vec::Vec::new(),
         saved_mask: None,
+        real_blocked: 0,
         clear_child_tid: 0,
         robust_list: 0,
         fs_base: 0,
@@ -1179,6 +1185,7 @@ pub fn schedule() {
         // `seq` is odd before the time is read: who reads a later one retries.
         if !is_idle {
             prev.sched_stat.seq.fetch_add(1, Ordering::SeqCst);
+            unsafe { core::arch::x86_64::_mm_lfence() };
         }
         let now = crate::arch::time::monotonic_ns();
         if !is_idle {

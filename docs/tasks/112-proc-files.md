@@ -128,3 +128,6 @@ machine, time or pids are left out).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
+- [ ] An open /proc/PID file, link, `fd` or `map_files` keeps the owner it had
+  when its path was last looked up; here fstat works it out anew. fdinfo's
+  files belong to root here, on Linux to the process's user.

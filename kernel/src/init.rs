@@ -228,6 +228,7 @@ pub fn start(cmdline: &str) {
         plain: 0,
         notes: alloc::vec::Vec::new(),
         saved_mask: None,
+        real_blocked: 0,
         clear_child_tid: 0,
         robust_list: 0,
         fs_base: 0,

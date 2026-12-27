@@ -121,16 +121,32 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
         let info = crate::task::signal::take_pending(t, &mut i, &mut s, sig);
         Some((sig, info))
     };
-    // Temporarily unblock nothing: signals in `want` are normally blocked.
-    let r = wait_event(&[], deadline, true, || {
-        if let Some(s) = take() {
-            return Some(Ok(s));
+    let mut r = take().map(Ok).ok_or(WaitError::TimedOut);
+    if r.is_err() && deadline.is_none_or(|d| d > crate::arch::time::monotonic_ns()) {
+        // Open for it meanwhile, so that it can be the one picked.
+        {
+            let mut i = t.inner.lock();
+            i.real_blocked = i.sigmask;
+            i.sigmask &= !want;
         }
-        if t.signal_pending() {
-            return Some(Err(EINTR));
+        r = wait_event(&[], deadline, true, || {
+            if let Some(s) = take() {
+                return Some(Ok(s));
+            }
+            t.signal_pending().then_some(Err(EINTR))
+        });
+        {
+            let mut i = t.inner.lock();
+            i.sigmask = core::mem::take(&mut i.real_blocked);
         }
-        None
-    });
+        // One that came since it looked.
+        if !matches!(r, Ok(Ok(_)))
+            && let Some(s) = take()
+        {
+            r = Ok(Ok(s));
+        }
+        crate::task::signal::mask_changed(false);
+    }
     let (sig, timer) = match r {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(e),
