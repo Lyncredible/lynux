@@ -556,6 +556,19 @@ pub fn may_look(caller: &Process, target: &Process) -> bool {
     })
 }
 
+/// Whether `me` may have its parent trace it (PTRACE_TRACEME): `parent` holds
+/// what it holds, or CAP_SYS_PTRACE in its namespace.
+pub fn may_trace_me(parent: &Process, me: &Process) -> bool {
+    if !crate::landlock::may_ptrace(parent, me) {
+        return false;
+    }
+    let pns = parent.ns.lock().user.clone();
+    let ns = me.ns.lock().user.clone();
+    let p = *parent.cred.lock();
+    let held = me.cred.lock().prm;
+    Arc::ptr_eq(&pns, &ns) && held & !p.prm == 0 || cred_ns_capable(&p, &pns, &ns, CAP_SYS_PTRACE)
+}
+
 /// What `take` gets of `target` (its memory, its descriptors), if `may` allows
 /// the caller to look into it; None: it doesn't. In an exec the new memory is
 /// there before the new credentials: what was taken then is taken again once

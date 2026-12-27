@@ -8614,6 +8614,38 @@ def register(test):
         '  shared-fs,-0-0,-sgid2000: uid 0 0 0 gid 0 2000 2000, dumpable 0, secure 1',
         'TEST PASS unread',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Whose credentials count for a tracer: those the tracing began with. Output as Linux 7.0's.
+    test("tracecred", "init=/tests/tracecred", [
+        "case: a user's process execs a set-user-ID program",
+        '  traceme, user: ok, event 4, tracer 1000 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  traceme, user,-root-later,-user-again: ok, event 4, tracer 0 peeks ok, as a user ok, after an exec ok, gets uid 1000 1000, capabilities 0',
+        '  traceme, user,-root-later: ok, event 4, tracer 0 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  traceme, root: ok, event 4, tracer 0 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  traceme, root,-user-later: ok, event 4, tracer 1000 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  attach, user: ok, event 4, tracer 1000 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  attach, user,-root-later,-user-again: ok, event 4, tracer 0 peeks ok, as a user ok, after an exec ok, gets uid 1000 1000, capabilities 0',
+        '  attach, user,-root-later: ok, event 4, tracer 0 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  attach, root: ok, event 4, tracer 0 peeks ok, gets uid 1000 0, capabilities 1',
+        '  attach, root,-user-later: ok, event 4, tracer 1000 peeks ok, gets uid 1000 0, capabilities 1',
+        '  seize, user: ok, event 4, tracer 1000 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  seize, user,-root-later,-user-again: ok, event 4, tracer 0 peeks ok, as a user ok, after an exec ok, gets uid 1000 1000, capabilities 0',
+        '  seize, user,-root-later: ok, event 4, tracer 0 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  seize, root: ok, event 4, tracer 0 peeks ok, gets uid 1000 0, capabilities 1',
+        '  seize, root,-user-later: ok, event 4, tracer 1000 peeks ok, gets uid 1000 0, capabilities 1',
+        '  seize,-its-child, user: ok, event 4, tracer 1000 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  seize,-its-child, user,-root-later,-user-again: ok, event 4, tracer 0 peeks ok, as a user ok, after an exec ok, gets uid 1000 1000, capabilities 0',
+        '  seize,-its-child, user,-root-later: ok, event 4, tracer 0 peeks ok, gets uid 1000 1000, capabilities 0',
+        '  seize,-its-child, root: ok, event 4, tracer 0 peeks ok, gets uid 1000 0, capabilities 1',
+        '  seize,-its-child, root,-user-later: ok, event 4, tracer 1000 peeks ok, gets uid 1000 0, capabilities 1',
+        'case: PTRACE_TRACEME by who may do more than its parent',
+        '  both users: ok, again EPERM',
+        '  a user of root: ok, again EPERM',
+        '  root of a user: EPERM, again EPERM',
+        '  both root: ok, again EPERM',
+        '  another user: ok, again EPERM',
+        '  root of a root without capabilities: EPERM, again EPERM',
+        'TEST PASS tracecred',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',
