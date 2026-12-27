@@ -2528,6 +2528,12 @@ impl Ring {
                             _ => None,
                         };
                         chain = self.done(sqe, (-e.0, 0), chain, lt);
+                        if submitted {
+                            if !chain.is_empty() {
+                                deferred.push_back(chain);
+                            }
+                            return;
+                        }
                         (now, held) = (true, None);
                         continue;
                     }
@@ -2774,16 +2780,13 @@ impl Ring {
                             k.map(|k| i.pending.remove(k))
                         };
                         if let Some(p) = guarded {
-                            let c = -ECANCELED.0;
                             let r = untold(p.sqe.cancelled(), &p.sqe.info());
                             let mut i = self.inner.lock();
                             self.post(&mut i, p.sqe.user_data, r, 0);
                             if p.sqe.goes_on() {
                                 i.resume.push_back(p.chain);
                             } else {
-                                for s in p.chain {
-                                    self.post(&mut i, s.user_data, c, 0);
-                                }
+                                i.fail_links(&p.sqe, p.chain);
                             }
                         }
                     } else if next.sqe.op_flags & TIMEOUT_MULTISHOT != 0
@@ -2806,6 +2809,8 @@ impl Ring {
         }
         while let Some(c) = deferred.pop_front() {
             self.run_chain(c, &mut deferred, true, None);
+            // The next may sleep.
+            self.post_later();
         }
         self.post_later();
         self.resume();
@@ -2874,16 +2879,14 @@ impl Ring {
     }
 
     /// The end of a chain with a bad request, `l`: the first is told of at
-    /// once, the others, unless `quiet`, as task work.
-    fn post_chain(&self, l: &mut Vec<(u64, i32)>, quiet: bool) {
-        let mut l = l.drain(..);
+    /// once, the others, up to `told` in all, as task work.
+    fn post_chain(&self, l: &mut Vec<(u64, i32)>, told: usize) {
+        let mut l = l.drain(..).take(told);
         let mut i = self.inner.lock();
         if let Some((u, r)) = l.next() {
             self.post(&mut i, u, r, 0);
         }
-        if !quiet {
-            i.later.extend(l.map(|(u, r)| (u, r, None)));
-        }
+        i.later.extend(l.map(|(u, r)| (u, r, None)));
     }
 
     fn submit_batch(&self, n: u32) -> KResult<u32> {
@@ -2892,8 +2895,8 @@ impl Ring {
         let mut chain: VecDeque<Sqe> = VecDeque::new();
         // A chain with a bad request: all there is to tell.
         let mut bad: Vec<(u64, i32)> = Vec::new();
-        // Whether only its first is told of, and the chain's last request.
-        let mut quiet = false;
+        // How many of it are told of, and the chain's last request.
+        let mut told = usize::MAX;
         let mut last = None;
         // What is there now (io_submit_sqes).
         let n = {
@@ -2937,7 +2940,10 @@ impl Ring {
             let alone =
                 sqe.opcode == OP_LINK_TIMEOUT && last.is_none_or(|op| op == OP_LINK_TIMEOUT);
             if last.is_none() {
-                quiet = sqe.flags & SQE_CQE_SKIP_SUCCESS != 0;
+                told = match sqe.flags & SQE_CQE_SKIP_SUCCESS {
+                    0 => usize::MAX,
+                    _ => 1,
+                };
             }
             last = sqe.linked().then_some(sqe.opcode);
             let ok = sqe.validate().and_then(|_| sqe.prepare());
@@ -2948,18 +2954,22 @@ impl Ring {
                 if sqe.linked() {
                     continue;
                 }
-                self.post_chain(&mut bad, quiet);
+                self.post_chain(&mut bad, told);
                 if self.flags & SETUP_SUBMIT_ALL == 0 {
                     break;
                 }
                 continue;
+            }
+            // The first one's link timeout isn't silenced with the others.
+            if told == 1 && sqe.opcode == OP_LINK_TIMEOUT && bad.len() + chain.len() == 1 {
+                told = 2;
             }
             let _ = SQE_IO_DRAIN;
             let linked = sqe.linked();
             if !bad.is_empty() {
                 bad.push((sqe.user_data, -ECANCELED.0));
                 if !linked {
-                    self.post_chain(&mut bad, quiet);
+                    self.post_chain(&mut bad, told);
                 }
                 continue;
             }
@@ -2969,7 +2979,7 @@ impl Ring {
                 self.run_chain(c, &mut deferred, false, None);
             }
         }
-        self.post_chain(&mut bad, quiet);
+        self.post_chain(&mut bad, told);
         // A chain still open at the end of the batch runs as it is.
         if !chain.is_empty() {
             self.run_chain(chain, &mut deferred, false, None);
@@ -2978,6 +2988,8 @@ impl Ring {
         self.post_later();
         while let Some(c) = deferred.pop_front() {
             self.run_chain(c, &mut deferred, true, None);
+            // The next may sleep.
+            self.post_later();
         }
         self.resume();
         Ok(submitted)
