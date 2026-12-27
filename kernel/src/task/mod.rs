@@ -175,6 +175,8 @@ pub struct Task {
     pub stop: AtomicBool,
     /// It took a stop signal, and no SIGCONT came since (JOBCTL_STOP_DEQUEUED).
     pub stop_taken: AtomicBool,
+    /// It sleeps in its process's stop; changed under `Process::stopping`.
+    pub in_stop: AtomicBool,
     /// Set once the thread enters exit and will never run user code again.
     pub exiting: AtomicBool,
     /// Pending rseq update/abort before resuming user mode.
@@ -353,7 +355,7 @@ impl Task {
         let shared = self.process.sig.lock().shared_pending;
         ((i.pending | shared) & !i.sigmask) != 0
             || (i.pending | shared) & signal::UNBLOCKABLE != 0
-            || self.ptrace.interrupt.load(Ordering::Relaxed)
+            || ptrace::interrupted(self)
             || self.notify.load(Ordering::Relaxed)
             || self.stop.load(Ordering::SeqCst)
     }
@@ -726,6 +728,7 @@ pub fn new_task(
         told: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         stop_taken: AtomicBool::new(false),
+        in_stop: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         rseq_notify: AtomicBool::new(false),
         notify: AtomicBool::new(false),

@@ -337,13 +337,16 @@ fn do_clone(
     }
     if flags & CLONE_VFORK != 0 {
         // Killable, as Linux wait_for_vfork_done.
-        let _ = crate::task::wait::wait_killable(&[&VFORK_WAIT], || {
+        let done = crate::task::wait::wait_killable(&[&VFORK_WAIT], || {
             if child.vfork_done.load(Ordering::Relaxed) {
                 Some(())
             } else {
                 None
             }
         });
+        if done.is_ok() {
+            crate::task::ptrace::vfork_done(tf, vtid);
+        }
     }
     Ok(vtid as u64)
 }
@@ -951,9 +954,8 @@ fn look(
         }
     };
     let mut any = false;
-    if let Some(v) = crate::task::ptrace::wait_tracees(me, pid, &mut any, take) {
-        return Some(Ok(v));
-    }
+    // Children it traces come in their turn, before other tracees.
+    let traced = me.tracees.lock().clone();
     let children = me.children.lock();
     for c in children.iter() {
         if !matches(c) {
@@ -968,6 +970,10 @@ fn look(
             continue;
         }
         any = true;
+        let first = traced.iter().find(|t| t.tid == c.pid);
+        if let Some(st) = first.and_then(|t| crate::task::ptrace::wait_stop(t, take)) {
+            return Some(Ok((c.pid, st)));
+        }
         let mut ev = c.event.lock();
         match *ev {
             // Killed: neither stopped nor continued any more.
@@ -986,6 +992,10 @@ fn look(
             }
             _ => {}
         }
+    }
+    drop(children);
+    if let Some(v) = crate::task::ptrace::wait_tracees(me, pid, &mut any, take) {
+        return Some(Ok(v));
     }
     if !any {
         return Some(Err(ECHILD));
