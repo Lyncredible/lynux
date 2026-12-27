@@ -3062,9 +3062,12 @@ impl Ring {
         let now = crate::arch::time::monotonic_ns();
         let generation = crate::task::wait::poll_generation();
         let mut deferred = VecDeque::new();
+        // The requests one file woke, and what a poll was told then: the
+        // newest is tried first, and who gets nothing waits again, behind.
+        let mut woken: Vec<(u64, u16)> = Vec::new();
         loop {
             // Take one ready request out, run it unlocked.
-            let next = {
+            let (next, told) = {
                 let mut i = self.inner.lock();
                 let ready = |p: &Pending| match &p.wait {
                     Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev | UNASKED) != 0,
@@ -3076,7 +3079,35 @@ impl Ring {
                 };
                 // The newest wait for a child gets it.
                 let ready = |p: &Pending| p.sqe.ours() && ready(p);
-                let k = i.pending.iter().position(ready).map(|k| {
+                let mut k = None;
+                let next = woken.pop();
+                let fresh = next.is_none();
+                if let Some((uid, told)) = next {
+                    k = i.pending.iter().position(|p| p.sqe.uid == uid);
+                    let Some(at) = k else { continue };
+                    if told == 0 && !ready(&i.pending[at]) {
+                        let p = i.pending.remove(at);
+                        i.pending.push(p);
+                        continue;
+                    }
+                }
+                let k = k.or_else(|| i.pending.iter().position(ready));
+                if let Some(f) = k.filter(|_| fresh).and_then(|k| i.pending[k].on()) {
+                    let same = |p: &&Pending| {
+                        p.on()
+                            .is_some_and(|o| crate::fs::same_node(&o.node, &f.node))
+                            && ready(p)
+                    };
+                    woken.extend(i.pending.iter().filter(same).map(|p| {
+                        let told = match &p.wait {
+                            Wait::Poll(f, ev, Shots::One) => p.poll(f, *ev),
+                            _ => 0,
+                        };
+                        (p.sqe.uid, told)
+                    }));
+                    continue;
+                }
+                let k = k.map(|k| {
                     let child = |p: &Pending| matches!(p.wait, Wait::Child(_)) && ready(p);
                     match i.pending[k].wait {
                         Wait::Child(_) => i.pending.iter().rposition(child).unwrap_or(k),
@@ -3084,7 +3115,7 @@ impl Ring {
                     }
                 });
                 match k {
-                    Some(k) => i.pending.remove(k),
+                    Some(k) => (i.pending.remove(k), next.map_or(0, |n| n.1)),
                     None => break,
                 }
             };
@@ -3106,7 +3137,10 @@ impl Ring {
                         // Told by a completion, it could go on for ever.
                         Shots::Told(w) => (multi, none) = (!w.take(None), true),
                     }
-                    let m = next.poll(f, ev);
+                    let m = match told {
+                        0 => next.poll(f, ev),
+                        m => m,
+                    };
                     none &= m == 0;
                     if none || multi && self.post_more(&next.sqe, m as i32, 0) {
                         let wait = match next.wait {
