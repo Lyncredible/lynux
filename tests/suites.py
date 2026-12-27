@@ -30960,17 +30960,17 @@ def register(test):
     # Root filesystem on a GPT partition.
     test("partroot", "root=/dev/vda2 init=/bin/sh -- /tests/parts.sh root", ["TEST PASS partroot"],
          timeout=120, needs=B,
-         disks=[(512, "printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584\\n' | sfdisk -q $IMG"
-                      " && mkfs.ext4 -q -F -E offset=34603008 -d build/rootfs-base $IMG 480000", None)])
+         disks=[(1024, "printf 'label: gpt\\nstart=2048,size=65536\\nstart=67584\\n' | sfdisk -q $IMG"
+                      " && mkfs.ext4 -q -F -E offset=34603008 -d build/rootfs-base $IMG 1000000", None)])
     # Root filesystem on ext3 (image built from the base rootfs), two boots.
     test("diskroot", "root=/dev/vda init=/bin/sh -- /tests/diskroot.sh", ["TEST PASS diskroot"],
          timeout=120, needs=B, boots=2,
-         disks=[(512, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
+         disks=[(1024, "mkfs.ext3 -q -F -d build/rootfs-base $IMG",
                  FSCK + " && debugfs -R 'cat /root/marker' $IMG 2>/dev/null | tr '\\n' ' ' | grep -qx 'boot1 boot2 '")])
     # Booted ro, then remounted: written to only while rw, and left clean.
     test("diskroot-ro", "root=/dev/vda ro init=/bin/sh -- /tests/diskroot-ro.sh", ["TEST PASS diskroot-ro"],
          timeout=120, needs=B,
-         disks=[(512, "mkfs.ext4 -q -F -d build/rootfs-base $IMG"
+         disks=[(1024, "mkfs.ext4 -q -F -d build/rootfs-base $IMG"
                  " && for d in dev proc sys tmp run; do debugfs -w -R \"mkdir $d\" $IMG 2>/dev/null; done"
                  " && debugfs -w -R 'sif /usr/bin/mount uid 0' $IMG 2>/dev/null",  # it is setuid
                  FSCK + " && debugfs -R 'cat /new' $IMG 2>/dev/null | grep -qx written")])
