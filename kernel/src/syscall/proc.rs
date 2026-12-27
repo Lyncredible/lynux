@@ -159,8 +159,8 @@ impl NewPidfd {
         Ok(new)
     }
 
-    fn install(mut self, p: &Arc<Process>) {
-        let f = crate::pidfd::PidRef::of(p).file();
+    fn install(mut self, of: crate::pidfd::PidRef) {
+        let f = of.file(0);
         self.files.lock().install(self.fd, f, true);
         self.fd = -1;
     }
@@ -482,7 +482,10 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         crate::task::signal::send_process(&process, crate::task::signal::SIGKILL);
     }
     if let Some(fd) = pidfd {
-        fd.install(&process);
+        fd.install(match flags & CLONE_THREAD {
+            0 => crate::pidfd::PidRef::of(&process),
+            _ => crate::pidfd::PidRef::of_thread(&child),
+        });
     }
     // The parent sees the child's number in its namespace; the child its own.
     // The child exists now: a fault in these stores is ignored, as Linux.
@@ -1007,15 +1010,17 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
     if flags & !(crate::fd::O_NONBLOCK | crate::fd::O_EXCL) != 0 || pid <= 0 {
         return Err(EINVAL);
     }
-    let p = crate::pidns::find_process(pid as u32).ok_or(ESRCH)?;
-    super::fs::install_fd(
-        crate::fd::File::new(
-            crate::pidfd::PidFd::new(&p),
-            crate::fd::O_RDWR | (flags & crate::fd::O_NONBLOCK),
-            "anon_inode:[pidfd]".into(),
-        ),
-        true,
-    )
+    let p = crate::pidns::find_process(pid as u32);
+    let t = crate::pidns::find_task(pid as u32);
+    let of = match (p, t) {
+        (Some(p), _) if flags & crate::fd::O_EXCL != 0 => crate::pidfd::PidRef::first_of(&p),
+        (Some(p), _) => crate::pidfd::PidRef::of(&p),
+        (None, Some(t)) if flags & crate::fd::O_EXCL != 0 => crate::pidfd::PidRef::of_thread(&t),
+        // A thread, not a process.
+        (None, Some(_)) => return Err(ENOENT),
+        (None, None) => return Err(ESRCH),
+    };
+    super::fs::install_fd(of.file(flags & crate::fd::O_NONBLOCK), true)
 }
 
 /// pidfd_send_signal(2), in Linux's order: the flags (at most one of
@@ -1024,7 +1029,7 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> KResult<u64> {
 /// siginfo, then the target and the signal.
 pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResult<u64> {
     use crate::task::signal::{
-        SI_TKILL, Sender, init_drops, send_process_info, send_thread_info, sender,
+        SI_TKILL, Sender, init_drops, send_process_via, send_thread_info, sender,
     };
     const SIGNAL_THREAD: u32 = 1;
     const SIGNAL_PROCESS_GROUP: u32 = 4;
@@ -1032,12 +1037,12 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
         return Err(EINVAL);
     }
     let me = current_arc();
-    // The process the pidfd names (None once it has exited) and whether it
-    // names one thread (PIDFD_SELF_THREAD).
-    let (target, one_thread) = match fd {
-        -10000 => (Some(me.process.clone()), true),
-        -10001 => (Some(me.process.clone()), false),
-        _ => (crate::pidfd::with(fd, |p| p.live())?, false),
+    // The process the pidfd names (None once it has exited), the number of
+    // its thread meant, and whether it is for that alone (PIDFD_THREAD).
+    let (target, id, one_thread) = match fd {
+        -10000 => (Some(me.process.clone()), me.tid, true),
+        -10001 => (Some(me.process.clone()), me.process.pid, false),
+        _ => crate::pidfd::with(fd, |p| (p.live(), p.id(), p.by_thread()))?,
     };
     let thread = one_thread && flags == 0 || flags == SIGNAL_THREAD;
     let pgroup = flags == SIGNAL_PROCESS_GROUP;
@@ -1051,7 +1056,7 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
         // Arbitrary siginfo only to oneself (the calling thread's pid).
         let to_self = target
             .as_ref()
-            .is_some_and(|p| alloc::sync::Arc::ptr_eq(p, &me.process) && me.tid == p.pid)
+            .is_some_and(|p| alloc::sync::Arc::ptr_eq(p, &me.process) && me.tid == id)
             && !pgroup;
         if (code >= 0 || code == SI_TKILL) && !to_self {
             return Err(EPERM);
@@ -1073,7 +1078,7 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
     let sig = sig as u32;
     if pgroup {
         // kill(-pgid) for the group the process leads.
-        crate::task::signal::kill_pid(-(crate::pidns::vnr(p.pid) as i32), sig)?;
+        crate::task::signal::kill_pid(-(crate::pidns::vnr(id) as i32), sig)?;
         return Ok(0);
     }
     // The signal-0 probe is permission-checked too.
@@ -1085,15 +1090,12 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
     }
     // As Linux's prepare_kill_siginfo: SI_TKILL to a thread, else SI_USER.
     let info = given.or_else(|| Some(sender(&p, if thread { SI_TKILL } else { 0 })));
-    if thread {
-        let t = if one_thread && flags == 0 {
-            me.clone()
-        } else {
-            p.threads.lock().first().cloned().ok_or(ESRCH)?
-        };
-        send_thread_info(&t, sig, info)?;
-    } else {
-        send_process_info(&p, sig, info)?;
+    let t = p.threads.lock().iter().find(|t| t.tid == id).cloned();
+    match t {
+        Some(t) if thread => send_thread_info(&t, sig, info)?,
+        // The first thread ended before the others: nobody takes it.
+        None if thread => {}
+        t => send_process_via(&p, t.as_ref(), sig, info)?,
     }
     Ok(0)
 }
@@ -1106,7 +1108,10 @@ pub fn sys_pidfd_getfd(fd: i32, target: i32, flags: u32) -> KResult<u64> {
     if !crate::task::cred::may_access(&current().process, &p) {
         return Err(EPERM);
     }
-    let t = p.threads.lock().first().cloned().ok_or(ESRCH)?;
+    let t = match crate::pidfd::with(fd, |p| p.task())? {
+        Some(t) => t,
+        None => p.threads.lock().first().cloned().ok_or(ESRCH)?,
+    };
     let f = t.files().lock().get(target)?;
     super::fs::install_fd(f, true)
 }

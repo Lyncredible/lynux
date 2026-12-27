@@ -320,7 +320,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
             }
             p.sig_head.wake(0);
             settle(p, None, sig);
-            wake_taker(p, sig);
+            wake_taker(p, None, sig);
         }
     }
     true
@@ -334,10 +334,12 @@ fn blocked_anywhere(p: &Process, sig: u32) -> bool {
 }
 
 /// Wake a thread that can take process-directed `sig`.
-fn wake_taker(p: &Process, sig: u32) {
+/// `first`: the one it was sent through is asked first (complete_signal).
+fn wake_taker(p: &Process, first: Option<&Arc<Task>>, sig: u32) {
     let threads = p.threads.lock().clone();
-    match threads
-        .iter()
+    match first
+        .into_iter()
+        .chain(threads.iter())
         .find(|t| t.inner.lock().sigmask & bit(sig) == 0)
     {
         Some(t) => kick(t, sig),
@@ -422,6 +424,16 @@ fn queue(
 
 /// send_process with the sender's details (kill, sigqueue).
 pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KResult<()> {
+    send_process_via(p, None, sig, info)
+}
+
+/// send_process_info to the process of thread `via`, which takes it if it can.
+pub fn send_process_via(
+    p: &Arc<Process>,
+    via: Option<&Arc<Task>>,
+    sig: u32,
+    info: Option<Sender>,
+) -> KResult<()> {
     if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
         return Ok(());
     }
@@ -451,7 +463,7 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KR
     // signalfd readiness.
     p.sig_head.wake(0);
     settle(p, None, sig);
-    wake_taker(p, sig);
+    wake_taker(p, via, sig);
     Ok(())
 }
 

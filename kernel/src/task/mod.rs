@@ -158,6 +158,8 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Who polls its own pidfds (PIDFD_THREAD).
+    pub pid_head: Arc<crate::epoll::PollHead>,
     /// Its file operations do not wait, whatever O_NONBLOCK says: it tries
     /// one for io_uring.
     pub nowait: AtomicBool,
@@ -770,6 +772,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        pid_head: Arc::new(crate::epoll::PollHead::new()),
         nowait: AtomicBool::new(false),
         kept: Default::default(),
         direct: SpinLock::new(None),
@@ -823,6 +826,7 @@ pub fn unregister_task(tid: u32) {
     if let Some(t) = t.filter(|t| t.tid != t.process.pid) {
         let ns = t.process.ns.lock().pid.clone();
         crate::pidns::detach(&ns, tid);
+        t.pid_head.wake(0);
     }
 }
 
