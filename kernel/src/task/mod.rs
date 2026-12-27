@@ -393,9 +393,9 @@ pub struct Process {
     /// The signal its parent gets when it ends (0, or past 64: none).
     pub exit_signal: AtomicU32,
     /// How often it execed, and its parent's count when it was made: a
-    /// parent that execed since gets SIGCHLD.
-    pub exec_id: AtomicU32,
-    pub parent_exec_id: AtomicU32,
+    /// parent that execed since gets SIGCHLD. 64 bits, never to wrap.
+    pub exec_id: AtomicU64,
+    pub parent_exec_id: AtomicU64,
     /// Pending stop/continue notification for the parent's wait4.
     pub event: SpinLock<ChildEvent>,
     /// Woken when a child changes state.
@@ -516,8 +516,8 @@ impl Process {
             }),
             zombie: SpinLock::new(None),
             exit_signal: AtomicU32::new(signal::SIGCHLD),
-            exec_id: AtomicU32::new(0),
-            parent_exec_id: AtomicU32::new(0),
+            exec_id: AtomicU64::new(0),
+            parent_exec_id: AtomicU64::new(0),
             event: SpinLock::new(ChildEvent::None),
             child_wait: WaitQueue::new(),
             nice: AtomicI32::new(0),

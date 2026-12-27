@@ -58,11 +58,11 @@ static void stat8(const char *w, int p) {
     printf("  %s has %d\n", w, atoi(q));
 }
 static void execs(void) { usleep(20000), execl("/proc/self/exe", "x", "exit", NULL); }
-static void sleeps(void) { usleep(50000); }
+static void sleeps(void) { usleep(150000); }
 // The new image of a parent.
 static int after(char **v) {
     kids[0] = atoi(v[2]), sigfillset(&all), setvbuf(stdout, 0, _IONBF, 0);
-    usleep(80000), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), puts("");
+    usleep(250000), sigs("signals"), printf("  waits:"), waits(0), waits(__WCLONE), puts("");
     kid(1, SIGUSR1, quit), sigs("a child since"), waitpid(-1, 0, __WALL);
     return 0;
 }
