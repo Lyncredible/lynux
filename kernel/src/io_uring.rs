@@ -1242,15 +1242,24 @@ impl Ring {
         self.w32(R_CQ_TAIL, i.cq_tail);
     }
 
+    /// Move what fits into the CQ: only as a program asks for events.
     fn flush_overflow(&self, i: &mut Inner) {
+        let mut moved = false;
         while let Some(&(u, r, f)) = i.overflow.front() {
             if self.cq_ready(i) >= self.cq_entries {
-                return;
+                break;
             }
             i.overflow.pop_front();
             self.write_cqe(i, u, r, f);
+            moved = true;
         }
-        self.set_flag(R_SQ_FLAGS, SQ_CQ_OVERFLOW, false);
+        if i.overflow.is_empty() {
+            self.set_flag(R_SQ_FLAGS, SQ_CQ_OVERFLOW, false);
+        }
+        // Those who poll read what was there.
+        if moved {
+            self.notify(i);
+        }
     }
 
     fn notify(&self, i: &mut Inner) {
@@ -2608,7 +2617,6 @@ impl Ring {
             // Take one ready request out, run it unlocked.
             let next = {
                 let mut i = self.inner.lock();
-                self.flush_overflow(&mut i);
                 let ready = |p: &Pending| match &p.wait {
                     Wait::Ready(f, ev, g) => *g < generation && p.poll(f, *ev | UNASKED) != 0,
                     Wait::Poll(..) => p.polled(|g| !task_work && g != generation),
@@ -2900,7 +2908,8 @@ impl Node for Ring {
         } else if self.work.load(Ordering::Relaxed) {
             m |= POLLIN | crate::fs::POLLRDNORM;
         }
-        if self.r32(R_CQ_TAIL) != self.r32(R_CQ_HEAD) {
+        if self.r32(R_CQ_TAIL) != self.r32(R_CQ_HEAD) || self.r32(R_SQ_FLAGS) & SQ_CQ_OVERFLOW != 0
+        {
             m |= POLLIN | crate::fs::POLLRDNORM;
         }
         if self.r32(R_SQ_HEAD).wrapping_add(self.sq_entries) != self.r32(R_SQ_TAIL) {
@@ -3202,6 +3211,9 @@ pub fn sys_io_uring_enter(
         // Deferred work waits until events are asked for.
         if flags & ENTER_GETEVENTS != 0 || ring.flags & SETUP_DEFER_TASKRUN == 0 {
             ring.progress();
+            if flags & ENTER_GETEVENTS != 0 {
+                ring.flush_overflow(&mut ring.inner.lock());
+            }
         } else {
             ring.has_work();
         }
@@ -3252,7 +3264,8 @@ pub fn sys_io_uring_enter(
                 drop(rings);
                 ring.progress();
                 let sooner = next().is_some_and(|d| deadline.is_none_or(|was| d < was));
-                let i = ring.inner.lock();
+                let mut i = ring.inner.lock();
+                ring.flush_overflow(&mut i);
                 let ready = ring.cq_ready(&i) + i.overflow.len() as u32;
                 if ready >= want {
                     return Some(Ok(()));

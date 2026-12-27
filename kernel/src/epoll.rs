@@ -194,6 +194,18 @@ impl Item {
         }
     }
 
+    /// Not hung, but listed as it is asked, if that changes something.
+    fn tells(&self) -> bool {
+        match self.hook {
+            Hook::Asked => true,
+            Hook::Hung | Hook::None => false,
+            Hook::Nested => self.file.upgrade().is_some_and(|f| {
+                let ep = f.node.as_any().downcast_ref::<Epoll>();
+                ep.is_some_and(|e| e.loose_items().iter().all(|i| i.hung() || i.tells()))
+            }),
+        }
+    }
+
     /// ep_poll_callback. Whether an EXCLUSIVE entry's epoll file took it.
     fn changed(self: &Arc<Self>, key: u32, by_ring: bool) -> bool {
         let events = self.events.load(Ordering::Relaxed);
@@ -463,7 +475,7 @@ impl Epoll {
             }
             drop(guard);
             // Ready already? Those that are asked are, by who waits.
-            if (i.hung() || i.hook == Hook::Asked) && i.ready() != 0 {
+            if (i.hung() || i.tells()) && i.ready() != 0 {
                 self.queue(&i);
                 self.head.tell(POLLIN);
             }
@@ -518,8 +530,7 @@ impl Epoll {
                 if told || i.queued.load(Ordering::Relaxed) || i.hung() {
                     continue;
                 }
-                if edge && i.hook == Hook::Asked {
-                    // It is listed if that changes something.
+                if edge && i.tells() {
                     i.ready();
                 } else {
                     self.queue(&i);
