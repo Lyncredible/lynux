@@ -296,7 +296,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
     job_control(p, sig);
     match t {
         Some(t) => {
-            if dropped(p, sig, || keeps(t, sig)) {
+            if thread_drops(t, sig) {
                 return false;
             }
             {
@@ -337,8 +337,18 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
 /// Whether `t` keeps an ignored `sig`: it has it blocked, but for a
 /// sigtimedwait maybe, or a tracer (sig_ignored).
 fn keeps(t: &Task, sig: u32) -> bool {
-    let i = t.inner.lock();
+    kept(t, &t.inner.lock(), sig)
+}
+
+fn kept(t: &Task, i: &super::TaskInner, sig: u32) -> bool {
     (i.sigmask | i.real_blocked) & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed)
+}
+
+/// Whether `sig`, sent to `t` alone, is dropped as ignored: its mask and the
+/// handler in one look.
+fn thread_drops(t: &Task, sig: u32) -> bool {
+    let i = t.inner.lock();
+    !kept(t, &i, sig) && ignored(&t.process, sig)
 }
 
 fn blocked_anywhere(p: &Process, sig: u32) -> bool {
@@ -627,7 +637,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
         return Ok(());
     }
     job_control(&t.process, sig);
-    if sig != SIGKILL && dropped(&t.process, sig, || keeps(t, sig)) {
+    if sig != SIGKILL && thread_drops(t, sig) {
         return Ok(());
     }
     let max = t.process.rlimits.lock()[11].0;

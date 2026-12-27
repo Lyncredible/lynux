@@ -239,13 +239,13 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             uaccess::write::<i32>(a2, t.attrs.pdeathsig.load(Relaxed) as i32)?;
             Ok(0)
         }
-        3 => Ok(p.dumpable.load(Relaxed) as u64), // PR_GET_DUMPABLE
+        3 => Ok(p.dumpable() as u64), // PR_GET_DUMPABLE
         4 => {
             // PR_SET_DUMPABLE
             if a2 > 1 {
                 return Err(EINVAL);
             }
-            p.dumpable.store(a2 == 1, Relaxed);
+            p.set_dumpable(a2 == 1);
             Ok(0)
         }
         7 => Ok(p.cred.lock().keepcaps() as u64), // PR_GET_KEEPCAPS

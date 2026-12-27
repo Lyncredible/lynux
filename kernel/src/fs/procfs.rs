@@ -559,12 +559,12 @@ fn dump_owner(pid: u32) -> (u32, u32) {
     let Some(p) = task::find_process(pid) else {
         return (0, 0);
     };
-    if p.dumpable.load(core::sync::atomic::Ordering::Relaxed) {
+    let l = p.looks();
+    if l.dumpable.load(core::sync::atomic::Ordering::Acquire) {
         let c = *p.cred.lock();
         return (c.euid, c.egid);
     }
-    let ns = p.mem_ns.lock().clone();
-    let root = |gid| ns.down(0, gid).unwrap_or(0);
+    let root = |gid| l.ns.down(0, gid).unwrap_or(0);
     (root(false), root(true))
 }
 

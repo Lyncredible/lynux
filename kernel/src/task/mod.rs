@@ -553,13 +553,8 @@ pub struct Process {
     /// The parent thread that created it (/proc/PID/task/TID/children).
     pub parent_tid: AtomicU32,
     pub cred: SpinLock<cred::Cred>,
-    /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
-    pub dumpable: AtomicBool,
-    /// The user namespace its program was started in, or the closest one above
-    /// that has the owner of a program it couldn't read (Linux's
-    /// mm->user_ns): where a capability is asked for to look into it while it
-    /// isn't dumpable.
-    pub mem_ns: SpinLock<Arc<crate::userns::UserNs>>,
+    /// Who may look into its memory; of all processes that share it.
+    pub looks: SpinLock<Arc<cred::Looks>>,
     /// cgroup v2 membership (inherited from the forking process).
     pub cgroup: SpinLock<Arc<crate::cgroup::Cgroup>>,
     /// Supplementary groups (setgroups).
@@ -601,6 +596,15 @@ pub struct Process {
 }
 
 impl Process {
+    pub fn looks(&self) -> Arc<cred::Looks> {
+        self.looks.lock().clone()
+    }
+    pub fn dumpable(&self) -> bool {
+        self.looks().dumpable.load(Ordering::Acquire)
+    }
+    pub fn set_dumpable(&self, on: bool) {
+        self.looks().dumpable.store(on, Ordering::Release);
+    }
     /// Whether it is sure to end (SIGNAL_GROUP_EXIT).
     pub fn ending(&self) -> bool {
         self.fatal.load(Ordering::SeqCst) != 0 || self.group_exiting.load(Ordering::SeqCst)
@@ -679,8 +683,7 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             parent_tid: AtomicU32::new(0),
             cred: SpinLock::new(cred::Cred::default()),
-            dumpable: AtomicBool::new(true),
-            mem_ns: SpinLock::new(crate::userns::init()),
+            looks: SpinLock::new(cred::Looks::new(true, crate::userns::init())),
             cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),

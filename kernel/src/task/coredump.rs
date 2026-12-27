@@ -247,7 +247,7 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let t = current();
     let p = t.process.clone();
     let limit = p.rlimits.lock()[4].0;
-    if limit < PAGE || !p.dumpable.load(Ordering::Relaxed) {
+    if limit < PAGE || !p.dumpable() {
         return false;
     }
     let Some(name) = core_name(sig) else {

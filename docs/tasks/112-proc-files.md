@@ -151,12 +151,12 @@ machine, time or pids are left out).
   parent-death signal (test `capexec`).
 - [x] A process that joins a user namespace it doesn't own becomes undumpable;
   looking into an undumpable one takes CAP_SYS_PTRACE in the namespace its
-  program was started in (`mem_ns`), whose root owns its files (test `nslook`).
+  program was started in (`Looks::ns`), whose root owns its files (test `nslook`).
 - [x] A tracer can't read or write the memory of a program it may not read, nor
   of one whose ELF interpreter can't be read; an exec that may gain nothing
   lowers the ids only if it would change them (test `unread`).
-- [ ] Two processes that share memory (CLONE_VM) each have their own `dumpable`;
-  on Linux it is the memory's.
+- [x] `dumpable` and the namespace that goes with it are the memory's: shared by
+  processes that share that, new in an exec (`cred::Looks`, test `dumpshare`).
 - [x] What a traced process may gain and its tracer read goes by the credentials
   the tracing began with; PTRACE_TRACEME asks that the parent hold the caller's
   capabilities (test `tracecred`).
