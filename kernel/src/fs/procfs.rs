@@ -413,21 +413,23 @@ fn map_kind(name: &str) -> usize {
 }
 
 /// /proc/<pid>/{uid,gid,projid}_map and setgroups for `pid`'s user namespace.
-fn userns_file(pid: u32, ino: u64, name: &'static str) -> Arc<dyn Node> {
-    Arc::new(UserNsFile { pid, ino, name })
+fn userns_file(sel: Sel, ino: u64, name: &'static str) -> Arc<dyn Node> {
+    Arc::new(UserNsFile { sel, ino, name })
 }
 
 /// Opened, it stays with the user namespace the process had then.
 struct UserNsFile {
-    pid: u32,
+    sel: Sel,
     ino: u64,
     name: &'static str,
 }
 
 impl UserNsFile {
     fn pinned(&self) -> KResult<Arc<CtlFile>> {
-        let (pid, name) = (self.pid, self.name);
-        let ns = task::find_process(pid)
+        let (pid, name) = (self.sel.pid, self.name);
+        let ns = self
+            .sel
+            .process()
             .map(|p| p.ns.lock().user.clone())
             .ok_or(EINVAL)?;
         let shown = ns.clone();
@@ -452,7 +454,7 @@ impl UserNsFile {
 
 impl Node for UserNsFile {
     fn stat(&self) -> Stat {
-        owned(stat_of(self.ino, S_IFREG | 0o644, 0), Some(self.pid))
+        owned(stat_of(self.ino, S_IFREG | 0o644, 0), Some(self.sel.pid))
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self.pinned()?)
@@ -490,7 +492,7 @@ fn dump_owner(pid: u32) -> (u32, u32) {
 /// nobody runs in it (the auxiliary vector stays).
 struct MemFile {
     ino: u64,
-    pid: u32,
+    sel: Sel,
     what: MemPart,
     mm: Option<alloc::sync::Weak<crate::mm::vm::Mm>>,
     kept_auxv: Vec<u8>,
@@ -505,7 +507,7 @@ enum MemPart {
 
 impl Node for MemFile {
     fn stat(&self) -> Stat {
-        let (uid, gid) = dump_owner(self.pid);
+        let (uid, gid) = dump_owner(self.sel.pid);
         Stat {
             uid,
             gid,
@@ -522,18 +524,18 @@ impl Node for MemFile {
         }
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        let p = task::find_process(self.pid).ok_or(ESRCH)?;
+        let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
         if !task::cred::may_access(&task::current().process, &p) {
             return Err(EACCES);
         }
-        let mm = thread_of(self.pid)?.mm();
+        let mm = self.sel.thread().map_err(|_| ESRCH)?.mm();
         let kept_auxv = match self.what {
             MemPart::Auxv => mm.inner.lock().auxv.clone(),
             _ => Vec::new(),
         };
         Ok(Arc::new(MemFile {
             ino: self.ino,
-            pid: self.pid,
+            sel: self.sel,
             what: self.what,
             mm: Some(Arc::downgrade(&mm)),
             kept_auxv,
@@ -588,7 +590,7 @@ impl MemFile {
 /// soft-dirty 55, PFN 0-54 for CAP_SYS_ADMIN openers).
 struct Pagemap {
     ino: u64,
-    pid: u32,
+    sel: Sel,
     mm: Option<alloc::sync::Weak<crate::mm::vm::Mm>>,
     show_pfn: bool,
 }
@@ -598,7 +600,7 @@ const TASK_SIZE: u64 = 0x7fff_ffff_f000;
 
 impl Node for Pagemap {
     fn stat(&self) -> Stat {
-        let (uid, gid) = dump_owner(self.pid);
+        let (uid, gid) = dump_owner(self.sel.pid);
         Stat {
             uid,
             gid,
@@ -606,14 +608,14 @@ impl Node for Pagemap {
         }
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
-        let p = task::find_process(self.pid).ok_or(ESRCH)?;
+        let p = task::find_process(self.sel.pid).ok_or(ESRCH)?;
         if !task::cred::may_access(&task::current().process, &p) {
             return Err(EACCES);
         }
         Ok(Arc::new(Pagemap {
             ino: self.ino,
-            pid: self.pid,
-            mm: Some(Arc::downgrade(&thread_of(self.pid)?.mm())),
+            sel: self.sel,
+            mm: Some(Arc::downgrade(&self.sel.thread().map_err(|_| ESRCH)?.mm())),
             show_pfn: task::cred::capable(task::cred::CAP_SYS_ADMIN),
         }))
     }
@@ -685,9 +687,9 @@ fn pagemap_entry(m: &crate::mm::vm::MmInner, va: u64, show_pfn: bool) -> u64 {
 
 /// /proc/PID/clear_refs: 1-3 clear accessed bits, 4 soft-dirty state,
 /// 5 resets VmHWM.
-fn clear_refs_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
+fn clear_refs_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
     ctl(
-        pid,
+        sel.pid,
         ino,
         mode,
         || Err(EINVAL),
@@ -696,7 +698,7 @@ fn clear_refs_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
             if !(1..=5).contains(&what) {
                 return Err(EINVAL);
             }
-            let t = thread_of(pid).map_err(|_| ESRCH)?;
+            let t = sel.thread().map_err(|_| ESRCH)?;
             let mm = t.mm();
             if what == 5 {
                 let kb = task::acct::rss_pages(&mm) * 4;
@@ -749,7 +751,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
             if access().is_err() {
                 return Vec::new();
             }
-            let Ok(t) = thread_of(sel.pid) else {
+            let Ok(t) = sel.thread() else {
                 return Vec::new();
             };
             let mm = t.mm();
@@ -763,7 +765,7 @@ fn map_files_dir(sel: Sel) -> Arc<dyn Node> {
         get: Arc::new(move |name| {
             access()?;
             let (start, end) = parse_range(name).ok_or(ENOENT)?;
-            let t = thread_of(sel.pid).map_err(|_| ENOENT)?;
+            let t = sel.thread().map_err(|_| ENOENT)?;
             let mm = t.mm();
             let m = mm.inner.lock();
             let v = m
@@ -838,8 +840,9 @@ impl Node for MapFileLink {
 }
 
 /// /proc/<pid>/timens_offsets: the process's time namespace for children.
-fn timens_file(pid: u32, ino: u64) -> Arc<dyn Node> {
-    let ns_of = move || live_ns(pid).map(|n| n.time_children).ok_or(ESRCH);
+fn timens_file(sel: Sel, ino: u64) -> Arc<dyn Node> {
+    let pid = sel.pid;
+    let ns_of = move || live_ns(sel).map(|n| n.time_children).ok_or(ESRCH);
     Arc::new(CtlFile {
         ino,
         pos: CtlPos::Stream,
@@ -1068,7 +1071,7 @@ impl Node for Dir {
     }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         match self.of {
-            Some((sel, Held::Net)) if !sel.there() || live_ns(sel.pid).is_none() => {
+            Some((sel, Held::Net)) if !sel.there() || live_ns(sel).is_none() => {
                 return Err(EINVAL);
             }
             Some((sel, _)) if !sel.there() => return Err(ENOENT),
@@ -1119,12 +1122,6 @@ fn file_desc(f: &crate::fd::File) -> String {
     }
 }
 
-fn thread_of(pid: u32) -> KResult<Arc<task::Task>> {
-    task::find_process(pid)
-        .and_then(|p| p.main_thread())
-        .ok_or(ENOENT)
-}
-
 /// What a per-process directory shows: /proc/PID (`tid` None: the process,
 /// through its main thread) or /proc/PID/task/TID (that thread). `whole`:
 /// /proc/TID of another thread than the first, the process seen by it.
@@ -1148,13 +1145,23 @@ impl Sel {
     /// It has not ended: for a process, not been waited for.
     fn there(&self) -> bool {
         match self.tid {
-            None => self.process().is_some(),
-            Some(_) => self.thread().is_ok(),
+            Some(tid) if tid != self.pid => self.thread().is_ok(),
+            _ => self.process().is_some(),
         }
+    }
+    /// The thread, or what is kept of an ended first one.
+    fn facts(&self) -> KResult<task::Facts> {
+        if let Ok(t) = self.thread() {
+            return Ok(t.facts());
+        }
+        self.process()
+            .filter(|_| self.tid.is_none_or(|t| t == self.pid))
+            .and_then(|p| p.ended.lock().clone())
+            .ok_or(ESRCH)
     }
     fn thread(&self) -> KResult<Arc<task::Task>> {
         match self.tid {
-            None => self.process().and_then(|p| p.main_thread()).ok_or(ENOENT),
+            None => self.process().and_then(|p| p.first_thread()).ok_or(ENOENT),
             Some(tid) => self
                 .process()
                 .and_then(|p| p.threads.lock().iter().find(|t| t.tid() == tid).cloned())
@@ -1390,8 +1397,9 @@ impl MemInfo {
     }
 }
 
-fn mem_info(p: &Process) -> MemInfo {
-    let Some(t) = p.main_thread() else {
+/// Of the address space of its thread `t`, if that has one still.
+fn mem_info(t: Option<&Arc<task::Task>>) -> MemInfo {
+    let Some(t) = t else {
         return MemInfo::default();
     };
     let mm = t.mm();
@@ -1440,13 +1448,15 @@ fn mem_info(p: &Process) -> MemInfo {
 }
 
 /// /proc/PID/stat, or with `thread` /proc/PID/task/TID/stat: that
-/// thread's identity, state, counters and times (the process's if `whole`).
-fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> String {
+/// thread's identity, state, counters and times. An ended first thread keeps
+/// its identity.
+fn pid_stat(p: &Arc<Process>, sel: Sel) -> String {
     use core::sync::atomic::Ordering::Relaxed;
     use task::acct::{clock_t, process_counters, process_times};
-    let main = p.main_thread();
-    let t = thread.or(main.as_ref());
-    let comm = t.map(|t| t.inner.lock().comm.clone()).unwrap_or_default();
+    let thread = sel.thread().ok();
+    let t = thread.as_ref();
+    let facts = sel.facts().ok();
+    let comm = facts.as_ref().map_or("", |f| &f.comm);
     let ppid = vnr(p.parent().map(|x| x.pid).unwrap_or(0));
     let tty = crate::tty::ctty_nr(p.sid());
     let tpgid = crate::tty::ctty_pgrp(p.sid());
@@ -1455,8 +1465,8 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> 
     } else {
         tpgid
     };
-    let ((u, st), ctr, (cu, cs), cctr) = match thread.filter(|_| !whole) {
-        Some(t) => (t.times.get(), t.ctr.get(), (0, 0), [0; task::acct::N]),
+    let ((u, st), ctr, (cu, cs), cctr) = match facts.as_ref().filter(|_| sel.in_task()) {
+        Some(f) => (f.times, f.ctr, (0, 0), [0; task::acct::N]),
         None => (
             process_times(p),
             process_counters(p),
@@ -1465,7 +1475,7 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> 
         ),
     };
     let nice = t.map_or(&p.nice, |t| &t.nice).load(Relaxed);
-    let m = mem_info(p);
+    let m = mem_info(t);
     let (mask, pend) = t
         .map(|t| {
             let i = t.inner.lock();
@@ -1475,15 +1485,17 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> 
     let (ign, caught) = sig_sets(p);
     let code = p.zombie.lock().unwrap_or(0);
     let state = thread_state(p, t);
-    let id = t.map_or(p.pid, |t| t.tid());
-    let is_main = t.is_none_or(|t| t.tid() == p.pid);
-    let flags = 0x40_0000
-        | if t.is_some_and(|t| t.forked.load(Relaxed)) {
-            0x40
-        } else {
-            0
-        };
-    let blocked = (state != 'R') as u8;
+    let id = sel.tid.unwrap_or(p.pid);
+    let is_main = id == p.pid;
+    let forked = facts.as_ref().is_some_and(|f| f.forked);
+    let mut flags = 0x40_0000 | if forked { 0x40 } else { 0 };
+    if t.is_none() {
+        // PF_NOFREEZE, PF_POSTCOREDUMP, PF_EXITING; PF_SIGNALED
+        flags |= 0x800c | if code & 0x7f != 0 { 0x400 } else { 0 };
+    }
+    // An ended first thread with others left waits for nothing.
+    let ended = t.is_none() && p.zombie.lock().is_none();
+    let blocked = (state != 'R' && !ended) as u8;
     let (policy, rtprio) = t.map_or((0, 0), |t| *t.sched.lock());
     let cpu = t.map_or(0, |t| t.cpu.load(Relaxed));
     // Obsolete signal fields show only the first 31 signals, as Linux.
@@ -1509,7 +1521,7 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> 
         clock_t(cs),
         20 + nice,
         nice,
-        p.threads.lock().len(),
+        p.nr_threads(),
         clock_t(crate::ns::clock_to_ns(7, p.start_ns)),
         m.vsize,
         m.rss(),
@@ -1554,8 +1566,8 @@ fn sig_sets(p: &Process) -> (u64, u64) {
     (ign, caught)
 }
 
-fn pid_statm(p: &Process) -> String {
-    let m = mem_info(p);
+fn pid_statm(sel: Sel) -> String {
+    let m = mem_info(sel.thread().ok().as_ref());
     format!(
         "{} {} {} {} 0 {} 0\n",
         m.vsize / 4096,
@@ -1611,16 +1623,17 @@ fn mask_hex(mask: u64, bits: u32) -> String {
 
 /// /proc/PID/status, or with `thread` /proc/PID/task/TID/status. Fields
 /// and order as Linux 7.0.
-fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
+fn pid_status(p: &Arc<Process>, sel: Sel) -> String {
     use core::fmt::Write;
     use core::sync::atomic::Ordering::Relaxed;
-    let main = p.main_thread();
-    let t = thread.or(main.as_ref());
+    let thread = sel.thread().ok();
+    let t = thread.as_ref();
+    let facts = sel.facts().ok();
     let spec = t.map_or(("thread vulnerable", "conditional enabled"), |t| {
         crate::syscall::prctl::spec_status(t)
     });
-    let csw = t.map(|t| t.ctr.get()).unwrap_or_default();
-    let comm = t.map(|t| t.inner.lock().comm.clone()).unwrap_or_default();
+    let csw = facts.as_ref().map(|f| f.ctr).unwrap_or_default();
+    let comm = facts.as_ref().map_or("", |f| &f.comm);
     let (mask, pend) = t
         .map(|t| {
             let i = t.inner.lock();
@@ -1634,8 +1647,11 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
         .and_then(|t| t.ptrace.st.lock().tracer.upgrade())
         .map(|x| vnr(x.pid))
         .unwrap_or(0);
-    let umask = t.map_or(0o022, |t| t.fs().lock().umask);
-    let fdsize = t.map_or(64, |t| {
+    // An ended thread has no umask, memory or files.
+    let umask = t.map_or(String::new(), |t| {
+        format!("Umask:\t{:04o}\n", t.fs().lock().umask)
+    });
+    let fdsize = t.map_or(0, |t| {
         let n = t.files().lock().fds.len();
         if n <= 64 {
             64
@@ -1643,7 +1659,7 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
             (n.div_ceil(128)).next_power_of_two() * 128
         }
     });
-    let m = mem_info(p);
+    let m = mem_info(t);
     let cr = *p.cred.lock();
     let sc = t
         .map(|t| t.inner.lock().seccomp.clone())
@@ -1656,13 +1672,13 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     let peak = p.hwm_kb.load(Relaxed).max(rss_kb);
     let ncpu = crate::smp::ncpus() as u32;
     let aff = t.map_or(u64::MAX, |t| t.affinity.load(Relaxed)) & crate::smp::online_mask();
-    let id = t.map_or(p.pid, |t| t.tid());
+    let id = sel.tid.unwrap_or(p.pid);
     let state = thread_state(p, t);
     let queued = (pend | shd).count_ones();
     let mut o = String::new();
     let _ = write!(
         o,
-        "Name:\t{comm}\nUmask:\t{umask:04o}\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{tracer}\n",
+        "Name:\t{comm}\n{umask}State:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{tracer}\n",
         state_name(state),
         vnr(p.pid),
         vnr(id),
@@ -1692,7 +1708,7 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     let kb = |pages: u64| pages * 4;
     let lib = m.exec.saturating_sub(m.text());
     let locked_kb = m.locked / 1024;
-    for (name, v) in [
+    let vm = [
         ("VmPeak", m.vsize / 1024),
         ("VmSize", m.vsize / 1024),
         ("VmLck", locked_kb),
@@ -1709,13 +1725,18 @@ fn pid_status(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
         ("VmPTE", m.pte_kb),
         ("VmSwap", 0),
         ("HugetlbPages", 0),
-    ] {
+    ];
+    for (name, v) in vm.iter().filter(|_| t.is_some()) {
         let _ = writeln!(o, "{name}:\t{v:8} kB");
     }
     let _ = write!(
         o,
-        "CoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffffff\nThreads:\t{}\nSigQ:\t{queued}/{}\n",
-        p.threads.lock().len(),
+        "{}Threads:\t{}\nSigQ:\t{queued}/{}\n",
+        t.map_or(
+            "",
+            |_| "CoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffffff\n"
+        ),
+        p.nr_threads(),
         p.rlimits.lock()[11].0,
     );
     let _ = write!(
@@ -2166,6 +2187,8 @@ struct PidFile {
     /// Reading needs access to the process (PTRACE_MODE_READ), and with
     /// `Some(true)` CAP_SYS_ADMIN (io, syscall; stack).
     guard: Option<bool>,
+    /// Opening it needs the text to be there (smaps_rollup).
+    early: bool,
     text: crate::sync::SpinLock<Option<Vec<u8>>>,
 }
 
@@ -2196,14 +2219,22 @@ impl PidFile {
                 "stack" => Some(true),
                 _ => None,
             },
+            name == "smaps_rollup",
         )
     }
-    fn with(sel: Sel, file: Arc<dyn Node>, seq: bool, guard: Option<bool>) -> Arc<dyn Node> {
+    fn with(
+        sel: Sel,
+        file: Arc<dyn Node>,
+        seq: bool,
+        guard: Option<bool>,
+        early: bool,
+    ) -> Arc<dyn Node> {
         Arc::new(PidFile {
             sel,
             file,
             seq,
             guard,
+            early,
             text: crate::sync::SpinLock::new(None),
         })
     }
@@ -2232,11 +2263,15 @@ impl Node for PidFile {
         self.file.stat()
     }
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
+        if self.early {
+            self.text()?;
+        }
         Ok(PidFile::with(
             self.sel,
             self.file.clone(),
             self.seq,
             self.guard,
+            self.early,
         ))
     }
     fn read_at(&self, off: u64, buf: &mut [u8], _nb: bool) -> KResult<usize> {
@@ -2551,8 +2586,7 @@ fn loginuid_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
         ino,
         mode,
         move || {
-            let t = sel.thread()?;
-            let kid = t.attrs.loginuid.load(Relaxed);
+            let kid = sel.facts()?.loginuid;
             let uid = crate::userns::current().up(kid, false).unwrap_or(u32::MAX);
             Ok(format!("{uid}").into_bytes())
         },
@@ -2599,24 +2633,28 @@ fn loginuid_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
 fn timerslack_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
     use core::sync::atomic::Ordering::Relaxed;
     const CAP_SYS_NICE: u32 = 23;
-    let target = move || -> KResult<Arc<task::Task>> {
-        let t = sel.thread().map_err(|_| ESRCH)?;
-        if t.tid() != task::current().tid() {
-            let ns = t.process.ns.lock().user.clone();
+    let allowed = move || -> KResult<()> {
+        if sel.tid.unwrap_or(sel.pid) != task::current().tid() {
+            let p = sel.process().ok_or(ESRCH)?;
+            let ns = p.ns.lock().user.clone();
             if !crate::task::cred::ns_capable(&ns, CAP_SYS_NICE) {
                 return Err(EPERM);
             }
         }
-        Ok(t)
+        Ok(())
     };
     ctl(
         sel.pid,
         ino,
         mode,
-        move || Ok(format!("{}\n", target()?.attrs.slack_ns.load(Relaxed)).into_bytes()),
+        move || {
+            allowed()?;
+            Ok(format!("{}\n", sel.facts()?.slack_ns).into_bytes())
+        },
         move |_off, buf| {
             let mut v = kstrtou64(buf, 10)?;
-            let t = target()?;
+            allowed()?;
+            let t = sel.thread().map_err(|_| ESRCH)?;
             if t.rt_policy() {
                 v = 0;
             } else if v == 0 {
@@ -2629,22 +2667,22 @@ fn timerslack_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
 }
 
 /// /proc/PID/coredump_filter: 9 bits, written in any C base.
-fn coredump_filter_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
+fn coredump_filter_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
     use core::sync::atomic::Ordering::Relaxed;
     ctl(
-        pid,
+        sel.pid,
         ino,
         mode,
         move || {
-            Ok(task::find_process(pid)
-                .filter(|p| p.zombie.lock().is_none())
+            Ok(task::find_process(sel.pid)
+                .filter(|_| sel.thread().is_ok())
                 .map(|p| format!("{:08x}\n", p.coredump_filter.load(Relaxed)).into_bytes())
                 .unwrap_or_default())
         },
         move |_off, buf| {
             let v = kstrtou32(buf, 0)?;
-            let p = task::find_process(pid)
-                .filter(|p| p.zombie.lock().is_none())
+            let p = task::find_process(sel.pid)
+                .filter(|_| sel.thread().is_ok())
                 .ok_or(ESRCH)?;
             p.coredump_filter.store(v & 0x1ff, Relaxed);
             Ok(buf.len())
@@ -2655,34 +2693,30 @@ fn coredump_filter_file(pid: u32, ino: u64, mode: u32) -> Arc<dyn Node> {
 /// /proc/PID/sched: Linux's layout. Load tracking (PELT) and NUMA
 /// balancing aren't modelled: those fields are 0.
 fn sched_text(sel: Sel) -> KResult<Vec<u8>> {
-    use core::sync::atomic::Ordering::Relaxed;
-    let t = sel.thread()?;
-    let p = &t.process;
-    let comm = t.inner.lock().comm.clone();
-    let nthreads = p.threads.lock().len();
+    let f = sel.facts()?;
+    let p = sel.process().ok_or(ESRCH)?;
     let mut s = format!(
         "{} ({}, #threads: {})\n{}\n",
-        comm,
-        crate::pidns::vnr(t.tid()),
-        nthreads,
+        f.comm,
+        vnr(sel.tid.unwrap_or(sel.pid)),
+        p.nr_threads(),
         "-".repeat(67)
     );
     let pn = |s: &mut String, k: &str, ns: u64| {
         *s += &format!("{:<45}:{:>14}.{:06}\n", k, ns / 1_000_000, ns % 1_000_000)
     };
     let pv = |s: &mut String, k: &str, v: i64| *s += &format!("{:<45}:{:>21}\n", k, v);
-    let st = &t.sched_stat;
-    let run = t.runtime_ns();
-    pn(&mut s, "se.exec_start", st.ran_at.load(Relaxed));
+    let run = f.runtime;
+    pn(&mut s, "se.exec_start", f.ran_at);
     pn(&mut s, "se.vruntime", run);
     pn(&mut s, "se.sum_exec_runtime", run);
     pv(&mut s, "se.nr_migrations", 0);
-    let c = t.ctr.get();
+    let c = f.ctr;
     let (vol, invol) = (c[task::acct::NVCSW] as i64, c[task::acct::NIVCSW] as i64);
     pv(&mut s, "nr_switches", vol + invol);
     pv(&mut s, "nr_voluntary_switches", vol);
     pv(&mut s, "nr_involuntary_switches", invol);
-    let nice = t.nice.load(Relaxed);
+    let nice = f.nice;
     pv(&mut s, "se.load.weight", nice_weight(nice) as i64 * 1024);
     for k in [
         "se.avg.load_sum",
@@ -2700,7 +2734,7 @@ fn sched_text(sel: Sel) -> KResult<Vec<u8>> {
     pv(&mut s, "uclamp.max", 1024);
     pv(&mut s, "effective uclamp.min", 0);
     pv(&mut s, "effective uclamp.max", 1024);
-    let (policy, rtprio) = *t.sched.lock();
+    let (policy, rtprio) = f.sched;
     let policy = policy & 0xff;
     pv(&mut s, "policy", policy as i64);
     let prio = match policy {
@@ -2814,7 +2848,7 @@ fn attr_dir(sel: Sel) -> Arc<dyn Node> {
                     || Err(EINVAL),
                     |_, _| Err(EINVAL),
                 );
-                Ok(PidFile::with(sel, file, false, None))
+                Ok(PidFile::with(sel, file, false, None, false))
             }),
         })
     }
@@ -2870,7 +2904,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "exe" => Arc::new(Link {
                     ino,
                     target: Box::new(move || {
-                        let p = task::find_process(pid).ok_or(ENOENT)?;
+                        let p = sel.thread()?.process.clone();
                         let live = p.exe_live.lock().clone();
                         Ok(match live {
                             Some(l) if l.deleted() => l.get() + " (deleted)",
@@ -2901,43 +2935,36 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     })
                 }
                 "cmdline" => pidf(pid, ino, mode, move || {
-                    thread_of(pid)
+                    sel.thread()
                         .map(|t| cmdline_of(&t.mm(), false))
                         .unwrap_or_default()
                 }),
                 "stat" => pidf(pid, ino, mode, move || {
-                    let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
-                        .map(|p| pid_stat(&p, t.as_ref(), sel.whole).into_bytes())
+                        .map(|p| pid_stat(&p, sel).into_bytes())
                         .unwrap_or_default()
                 }),
                 "schedstat" => pidf(pid, ino, mode, move || {
-                    sel.thread()
-                        .map(|t| {
-                            let s = &t.sched_stat;
-                            let r = |a: &core::sync::atomic::AtomicU64| {
-                                a.load(core::sync::atomic::Ordering::Relaxed)
-                            };
-                            format!("{} {} {}\n", t.runtime_ns(), r(&s.run_delay), r(&s.pcount))
-                                .into_bytes()
+                    sel.facts()
+                        .map(|f| {
+                            format!("{} {} {}\n", f.runtime, f.run_delay, f.pcount).into_bytes()
                         })
                         .unwrap_or_default()
                 }),
                 "status" => pidf(pid, ino, mode, move || {
-                    let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
-                        .map(|p| pid_status(&p, t.as_ref()).into_bytes())
+                        .map(|p| pid_status(&p, sel).into_bytes())
                         .unwrap_or_default()
                 }),
                 "comm" => comm_file(sel, ino),
                 "children" => pidf(pid, ino, mode, move || children_of(sel).into_bytes()),
                 "maps" => pidf(pid, ino, mode, move || {
-                    thread_of(pid)
+                    sel.thread()
                         .map(|t| pid_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
                 "smaps" => pidf(pid, ino, mode, move || {
-                    thread_of(pid)
+                    sel.thread()
                         .map(|t| pid_smaps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
@@ -2947,13 +2974,13 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                     mode,
                     move || {
                         let p = sel.process().filter(|p| p.zombie.lock().is_none());
-                        let t = p.and_then(|p| p.main_thread()).ok_or(ESRCH)?;
+                        let t = p.and_then(|_| sel.thread().ok()).ok_or(ESRCH)?;
                         Ok(pid_smaps_rollup(&t).into_bytes())
                     },
                     |_, b| Ok(b.len()),
                 ),
                 "numa_maps" => pidf(pid, ino, mode, move || {
-                    thread_of(pid)
+                    sel.thread()
                         .map(|t| pid_numa_maps(&t).into_bytes())
                         .unwrap_or_default()
                 }),
@@ -2975,15 +3002,15 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "net" => net_dir(sel),
                 "pagemap" => Arc::new(Pagemap {
                     ino,
-                    pid,
+                    sel,
                     mm: None,
                     show_pfn: false,
                 }),
-                "clear_refs" => clear_refs_file(pid, ino, mode),
+                "clear_refs" => clear_refs_file(sel, ino, mode),
                 "map_files" => map_files_dir(sel),
                 "mem" | "auxv" | "environ" => Arc::new(MemFile {
                     ino,
-                    pid,
+                    sel,
                     what: match name {
                         "mem" => MemPart::All,
                         "auxv" => MemPart::Auxv,
@@ -2997,10 +3024,10 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                         .map(|p| crate::cgroup::proc_cgroup(&p).into_bytes())
                         .unwrap_or_default()
                 }),
-                "uid_map" => userns_file(pid, ino, "uid_map"),
-                "gid_map" => userns_file(pid, ino, "gid_map"),
-                "setgroups" => userns_file(pid, ino, "setgroups"),
-                "timens_offsets" => timens_file(pid, ino),
+                "uid_map" => userns_file(sel, ino, "uid_map"),
+                "gid_map" => userns_file(sel, ino, "gid_map"),
+                "setgroups" => userns_file(sel, ino, "setgroups"),
+                "timens_offsets" => timens_file(sel, ino),
                 "oom_score_adj" | "oom_adj" => oom_adj_file(pid, ino, name == "oom_adj"),
                 "oom_score" => pidf(pid, ino, mode, move || {
                     task::find_process(pid)
@@ -3009,7 +3036,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 }),
                 "statm" => pidf(pid, ino, mode, move || {
                     task::find_process(pid)
-                        .map(|p| pid_statm(&p).into_bytes())
+                        .map(|_| pid_statm(sel).into_bytes())
                         .unwrap_or_default()
                 }),
                 "limits" => pidf(pid, ino, mode, move || {
@@ -3035,8 +3062,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "io" => pidf(pid, ino, mode, move || io_text(sel)),
                 "syscall" => pidf(pid, ino, mode, move || {
                     sel.thread()
-                        .map(|t| syscall_text(&t))
-                        .unwrap_or_default()
+                        .map_or("-1 0x0 0x0\n".into(), |t| syscall_text(&t))
                         .into_bytes()
                 }),
                 "stack" => pidf(pid, ino, mode, move || {
@@ -3061,12 +3087,12 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "cpu_resctrl_groups" => pidf(pid, ino, mode, || b"res:\nmon:\n".to_vec()),
                 "loginuid" => loginuid_file(sel, ino, mode),
                 "sessionid" => pidf(pid, ino, mode, move || {
-                    sel.thread()
-                        .map(|t| format!("{}", t.attrs.sessionid.load(Relaxed)).into_bytes())
+                    sel.facts()
+                        .map(|f| format!("{}", f.sessionid).into_bytes())
                         .unwrap_or_default()
                 }),
-                "coredump_filter" => coredump_filter_file(pid, ino, mode),
-                "projid_map" => userns_file(pid, ino, "projid_map"),
+                "coredump_filter" => coredump_filter_file(sel, ino, mode),
+                "projid_map" => userns_file(sel, ino, "projid_map"),
                 "timers" => pidf(pid, ino, mode, move || {
                     task::find_process(pid)
                         .map(|p| task::itimer::proc_timers(&p).into_bytes())
@@ -3109,24 +3135,31 @@ fn task_list_dir(sel: Sel) -> Arc<dyn Node> {
         list: Arc::new(move || {
             task::find_process(pid)
                 .map(|p| {
-                    p.threads
-                        .lock()
-                        .iter()
-                        .map(|t| (vnr(t.tid()).to_string(), Kind::Dir))
+                    let v = p.threads.lock();
+                    let ended = v.first().is_none_or(|t| t.tid() != pid);
+                    ended
+                        .then_some(pid)
+                        .into_iter()
+                        .chain(v.iter().map(|t| t.tid()))
+                        .map(|t| (vnr(t).to_string(), Kind::Dir))
                         .collect()
                 })
                 .unwrap_or_default()
         }),
         get: Arc::new(move |n| {
             let tid: u32 = n.parse().map_err(|_| ENOENT)?;
-            let t = crate::pidns::find_task(tid)
-                .filter(|t| t.pid() == pid)
-                .ok_or(ENOENT)?;
+            // The first thread's stays once it has ended.
+            let t = match tid == vnr(pid) {
+                true => pid,
+                false => crate::pidns::find_task(tid)
+                    .filter(|t| t.pid() == pid)
+                    .ok_or(ENOENT)?
+                    .tid(),
+            };
             Ok(task_dir(Sel {
-                pid,
-                tid: Some(t.tid()),
+                tid: Some(t),
                 whole: false,
-                start: t.process.start_ns,
+                ..sel
             }))
         }),
     })
@@ -3141,8 +3174,8 @@ fn comm_file(sel: Sel, ino: u64) -> Arc<dyn Node> {
         mode: 0o644,
         owner: Box::new(move || dump_owner(sel.pid)),
         get: Arc::new(ok(move || {
-            sel.thread()
-                .map(|t| format!("{}\n", t.inner.lock().comm).into_bytes())
+            sel.facts()
+                .map(|f| format!("{}\n", f.comm).into_bytes())
                 .unwrap_or_default()
         })),
         put: Box::new(move |_off, buf| {
@@ -3231,7 +3264,7 @@ struct MntView {
 
 /// None for a dead process.
 fn mnt_view(sel: Sel) -> Option<MntView> {
-    let ns = live_ns(sel.pid)?.mnt;
+    let ns = live_ns(sel)?.mnt;
     let t = sel.thread().ok()?;
     let root = t.fs().lock().root_path.clone();
     Some(MntView { ns, root })
@@ -4545,11 +4578,11 @@ fn cpuinfo() -> String {
     out
 }
 
-/// A /proc/<pid>/net file. Opening it pins the process's network namespace
-/// for that open file (Linux seq_open_net); rereads refresh from it.
+/// A /proc/<pid>/net file, of the network namespace the process had when it
+/// was looked up (Linux PDE_NET).
 struct NetFile {
     ino: u64,
-    pid: u32,
+    net: Arc<crate::net::NetNs>,
     name: &'static str,
     /// In this /proc/net directory.
     dir: Option<&'static str>,
@@ -4557,7 +4590,7 @@ struct NetFile {
 
 impl NetFile {
     fn pinned(&self) -> KResult<Arc<GenFile>> {
-        let ns = live_ns(self.pid).ok_or(ENOENT)?.net;
+        let ns = self.net.clone();
         let (name, dir) = (self.name, self.dir);
         Ok(Arc::new(GenFile {
             ino: self.ino,
@@ -4609,7 +4642,7 @@ fn net_dir(sel: Sel) -> Arc<dyn Node> {
         of: Some((sel, Held::Net)),
         root: None,
         list: Arc::new(move || {
-            if live_ns(pid).is_none() {
+            if live_ns(sel).is_none() {
                 return Vec::new();
             }
             FILES
@@ -4619,14 +4652,14 @@ fn net_dir(sel: Sel) -> Arc<dyn Node> {
                 .collect()
         }),
         get: Arc::new(move |name| {
-            live_ns(pid).ok_or(ENOENT)?;
+            let net = live_ns(sel).ok_or(ENOENT)?.net;
             if let Some(d) = DIRS.iter().position(|n| *n == name) {
-                return Ok(net_subdir(pid, d));
+                return Ok(net_subdir(sel, d));
             }
             let i = FILES.iter().position(|n| *n == name).ok_or(ENOENT)?;
             Ok(Arc::new(NetFile {
                 ino: ino_for(pid, 6, 1 + i as u32),
-                pid,
+                net,
                 name: FILES[i],
                 dir: None,
             }))
@@ -4635,10 +4668,11 @@ fn net_dir(sel: Sel) -> Arc<dyn Node> {
 }
 
 /// /proc/<pid>/net/{dev_snmp6,netfilter,stat}.
-fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
+fn net_subdir(sel: Sel, d: usize) -> Arc<dyn Node> {
+    let pid = sel.pid;
     use crate::net::procnet::{DIRS, dir_files};
     let files = move || {
-        live_ns(pid)
+        live_ns(sel)
             .map(|n| dir_files(&n.net, DIRS[d]))
             .unwrap_or_default()
     };
@@ -4664,7 +4698,7 @@ fn net_subdir(pid: u32, d: usize) -> Arc<dyn Node> {
             let i = all.iter().position(|n| *n == name).ok_or(ENOENT)?;
             Ok(Arc::new(NetFile {
                 ino: ino_for(pid, 6, 200 + 100 * d as u32 + i as u32),
-                pid,
+                net: live_ns(sel).ok_or(ENOENT)?.net,
                 name: all[i],
                 dir: Some(DIRS[d]),
             }))
@@ -8696,10 +8730,10 @@ fn ns_of(pid: u32) -> Option<crate::ns::Namespaces> {
     task::find_process(pid).map(|p| p.ns.lock().clone())
 }
 
-/// As ns_of, None for a dead process, which has only a user and a PID
+/// As ns_of, None for a dead process or thread, which has only a user and a PID
 /// namespace.
-fn live_ns(pid: u32) -> Option<crate::ns::Namespaces> {
-    ns_of(pid).filter(|n| !n.gone)
+fn live_ns(sel: Sel) -> Option<crate::ns::Namespaces> {
+    ns_of(sel.pid).filter(|n| !n.gone && sel.thread().is_ok())
 }
 
 /// /proc/<pid>/ns: one magic link per namespace type.
@@ -8746,12 +8780,16 @@ fn ns_dir(sel: Sel) -> Arc<dyn Node> {
                 ino: ino_for(pid, 5, 1 + i as u32),
                 target: Box::new(move || {
                     let n = ns_of(pid)
-                        .filter(|n| !n.gone || matches!(kind, "user" | "pid"))
+                        .filter(|n| {
+                            !n.gone && sel.thread().is_ok() || matches!(kind, "user" | "pid")
+                        })
                         .ok_or(ENOENT)?;
                     Ok(crate::ns::NsFile::name(kind, &n))
                 }),
                 magic: Some(Box::new(move || {
-                    let n = ns_of(pid).filter(|n| !n.gone || matches!(kind, "user" | "pid"))?;
+                    let n = ns_of(pid).filter(|n| {
+                        !n.gone && sel.thread().is_ok() || matches!(kind, "user" | "pid")
+                    })?;
                     let name = crate::ns::NsFile::name(kind, &n);
                     Some((
                         crate::ns::NsFile::node(kind, n),

@@ -233,6 +233,25 @@ pub struct Task {
     pub ioprio: SpinLock<Arc<AtomicU32>>,
 }
 
+/// Of a thread, what its process keeps of the first one.
+#[derive(Clone)]
+pub struct Facts {
+    pub comm: String,
+    pub slack_ns: u64,
+    pub loginuid: u32,
+    pub sessionid: u32,
+    pub runtime: u64,
+    pub run_delay: u64,
+    pub pcount: u64,
+    pub ran_at: u64,
+    pub times: (u64, u64),
+    pub ctr: [u64; acct::N],
+    pub nice: i32,
+    pub sched: (u32, u32),
+    /// Created by fork/clone and not yet exec'ed.
+    pub forked: bool,
+}
+
 /// Per-thread attributes a clone inherits: timer slack (PR_SET_TIMERSLACK,
 /// /proc/PID/timerslack_ns; the default is the parent's slack at clone)
 /// and the audit login uid and session id (/proc/PID/loginuid, sessionid).
@@ -360,6 +379,26 @@ impl Task {
     pub fn fpu_state(&self) -> &mut FpuState {
         unsafe { &mut *self.fpu.get() }
     }
+    pub fn facts(&self) -> Facts {
+        use Ordering::Relaxed;
+        let s = &self.sched_stat;
+        let comm = self.inner.lock().comm.clone();
+        Facts {
+            comm,
+            slack_ns: self.attrs.slack_ns.load(Relaxed),
+            loginuid: self.attrs.loginuid.load(Relaxed),
+            sessionid: self.attrs.sessionid.load(Relaxed),
+            runtime: self.runtime_ns(),
+            run_delay: s.run_delay.load(Relaxed),
+            pcount: s.pcount.load(Relaxed),
+            ran_at: s.ran_at.load(Relaxed),
+            times: self.times.get(),
+            ctr: self.ctr.get(),
+            nice: self.nice.load(Relaxed),
+            sched: *self.sched.lock(),
+            forked: self.forked.load(Relaxed),
+        }
+    }
     pub fn mm(&self) -> Arc<Mm> {
         self.inner.lock().mm.clone()
     }
@@ -412,6 +451,8 @@ pub struct Process {
     pub pid_head: Arc<crate::epoll::PollHead>,
     /// Wait status once all threads have exited (zombie).
     pub zombie: SpinLock<Option<i32>>,
+    /// What /proc still shows of its first thread, once that has ended.
+    pub ended: SpinLock<Option<Facts>>,
     /// The signal its parent gets when it ends (0, or past 64: none).
     pub exit_signal: AtomicU32,
     /// How often it execed, and its parent's count when it was made: a
@@ -548,6 +589,7 @@ impl Process {
                 shared_notes: alloc::vec::Vec::new(),
             }),
             zombie: SpinLock::new(None),
+            ended: SpinLock::new(None),
             exit_signal: AtomicU32::new(signal::SIGCHLD),
             exec_id: AtomicU64::new(0),
             parent_exec_id: AtomicU64::new(0),
@@ -609,6 +651,16 @@ impl Process {
     }
     pub fn main_thread(&self) -> Option<Arc<Task>> {
         self.threads.lock().first().cloned()
+    }
+    /// Its first thread, unless that has ended (others may go on).
+    pub fn first_thread(&self) -> Option<Arc<Task>> {
+        self.main_thread().filter(|t| t.tid() == self.pid)
+    }
+    /// Its threads, with the first one until the process is waited for.
+    pub fn nr_threads(&self) -> usize {
+        let v = self.threads.lock();
+        let kept = v.first().is_none_or(|t| t.tid() != self.pid);
+        v.len() + kept as usize
     }
 }
 
@@ -894,6 +946,8 @@ pub fn take_over(t: &Arc<Task>) {
         t.number.store(p.pid, Ordering::Relaxed);
         tasks.insert(p.pid, Arc::downgrade(t));
     }
+    // The first thread is this one now.
+    *p.ended.lock() = None;
     p.exec_task.store(p.pid, Ordering::Release);
     for c in p.children.lock().iter() {
         let _ = c

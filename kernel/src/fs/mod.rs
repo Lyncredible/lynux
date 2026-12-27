@@ -473,7 +473,7 @@ pub trait Node: Send + Sync {
         None
     }
     /// What this directory shows may have ended while it was open: the error
-    /// of going through it (`enter`) or of stat, if there is one.
+    /// of any access to it (`enter`) or of stat, if there is one.
     fn held(&self, enter: bool) -> KResult<()> {
         let _ = enter;
         Ok(())

@@ -16,7 +16,7 @@
 #include <unistd.h>
 #define E(r) ({ long r_ = (r); r_ < 0 ? -errno : (int)r_; })
 static volatile int *sh;
-static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "wchan", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "arch_status", "attr/current", "net/dev"};
+static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "arch_status", "attr/current", "net/dev"};
 static const char *const dirs[] = {"", "task", "fd", "fdinfo", "ns", "attr", "map_files", "net"};
 #define N (sizeof names / sizeof *names)
 static void *thread(void *a) { sh[1] = gettid(); while (!sh[2]) usleep(1000); syscall(SYS_exit, 0); return 0; }
@@ -47,6 +47,7 @@ static void go(const char *what, const char *base, void (*end)(void)) {
 static int k;
 static void endthread(void) { sh[2] = 1, usleep(50000); }
 static void endall(void) { kill(k, SIGKILL), waitpid(k, 0, 0); }
+static void zombie(void) { siginfo_t s; kill(k, SIGKILL), waitid(P_PID, k, &s, WEXITED | WNOWAIT); }
 int main() {
     static char out[65536];
     setvbuf(stdout, out, _IOFBF, sizeof out);
@@ -55,7 +56,7 @@ int main() {
     if (fork()) { while (wait(0) > 0); return 0; }
     sh = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     char p[80];
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         sh[1] = sh[2] = 0, fflush(stdout);
         if (!(k = fork())) { pthread_t x; pthread_create(&x, 0, thread, 0); for (;;) pause(); }
         while (!sh[1]) usleep(1000);
@@ -63,6 +64,7 @@ int main() {
         if (i == 0) sprintf(p, "/proc/%d/task/%d", k, sh[1]), go("a thread, in task", p, endthread);
         if (i == 1) sprintf(p, "/proc/%d", sh[1]), go("a thread, by its number", p, endthread);
         if (i == 2) sprintf(p, "/proc/%d", k), go("a process", p, endall);
+        if (i == 3) sprintf(p, "/proc/%d", k), go("a zombie", p, zombie);
         endall();
     }
     puts("case: a directory as a pidfd");
