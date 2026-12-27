@@ -942,7 +942,7 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     if user && !cred::made_ns(&t.process.cred.lock(), &cur.user, &n.user) {
         // Before it is there: who has every capability there may not look into
         // what comes from outside.
-        t.process.dumpable.store(false, Ordering::Relaxed);
+        t.process.set_dumpable(false);
         t.attrs.pdeathsig.store(0, Ordering::Relaxed);
     }
     *t.process.ns.lock() = n;

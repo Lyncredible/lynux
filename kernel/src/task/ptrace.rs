@@ -133,11 +133,9 @@ fn tracer_capable(t: &Task, ns: &crate::userns::UserNs) -> bool {
 /// The memory of `t`, for what traces it: not that of a program that it may
 /// not read, or that isn't dumpable for another reason (ptrace_access_vm).
 fn traced_mm(t: &Task) -> KResult<Arc<Mm>> {
-    if !t.process.dumpable.load(Ordering::Relaxed) {
-        let home = t.process.mem_ns.lock().clone();
-        if !tracer_capable(t, &home) {
-            return Err(EIO);
-        }
+    let l = t.process.looks();
+    if !l.dumpable.load(Ordering::Acquire) && !tracer_capable(t, &l.ns) {
+        return Err(EIO);
     }
     Ok(t.mm())
 }
@@ -1095,11 +1093,10 @@ const USER_SIZE: u64 = 912;
 pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     let me = current_arc();
     if req == TRACEME {
-        if traced(&me) {
-            return Err(EPERM);
-        }
         let parent = me.process.parent().ok_or(EPERM)?;
-        if !super::cred::may_trace_me(&parent, &me.process) {
+        // Another may attach at the same time.
+        let _guard = me.process.exec_guard.lock();
+        if traced(&me) || !super::cred::may_trace_me(&parent, &me.process) {
             return Err(EPERM);
         }
         attach(&me, &parent, super::cred::current_cred(), false, 0);

@@ -423,8 +423,7 @@ fn update<R>(p: &Process, f: impl FnOnce(&mut Cred) -> KResult<R>) -> KResult<R>
     let old = *c;
     fix_caps(&old, &mut new, root);
     if (c.euid, c.egid, c.fsuid, c.fsgid) != (new.euid, new.egid, new.fsuid, new.fsgid) {
-        p.dumpable
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        p.set_dumpable(false);
         // The parent may not signal it any more (PR_SET_PDEATHSIG).
         if super::has_current() && core::ptr::eq(super::current().process.as_ref(), p) {
             super::current()
@@ -569,6 +568,23 @@ pub fn may_trace_me(parent: &Process, me: &Process) -> bool {
     Arc::ptr_eq(&pns, &ns) && held & !p.prm == 0 || cred_ns_capable(&p, &pns, &ns, CAP_SYS_PTRACE)
 }
 
+/// Who may look into a process's memory (Linux keeps it in the mm).
+pub struct Looks {
+    /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
+    pub dumpable: core::sync::atomic::AtomicBool,
+    /// The user namespace its program was started in, or the closest one above
+    /// that has the owner of a program it couldn't read (mm->user_ns): where a
+    /// capability is asked for to look into it while it isn't dumpable.
+    pub ns: Arc<UserNs>,
+}
+
+impl Looks {
+    pub fn new(dumpable: bool, ns: Arc<UserNs>) -> Arc<Self> {
+        let dumpable = dumpable.into();
+        Arc::new(Looks { dumpable, ns })
+    }
+}
+
 /// What `take` gets of `target` (its memory, its descriptors), if `may` allows
 /// the caller to look into it; None: it doesn't. In an exec the new memory is
 /// there before the new credentials: what was taken then is taken again once
@@ -617,10 +633,8 @@ fn access_by(caller: &Process, target: &Process, by: impl Fn(&Cred) -> Cred) -> 
         }
     }
     // It may hold what is not for its namespace: what it had before it joined.
-    target.dumpable.load(core::sync::atomic::Ordering::Relaxed) || {
-        let home = target.mem_ns.lock().clone();
-        held(&home)
-    }
+    let l = target.looks();
+    l.dumpable.load(core::sync::atomic::Ordering::Acquire) || held(&l.ns)
 }
 
 /// Whether `caller` may send `sig` to `target` (Linux kill_ok_by_cred):

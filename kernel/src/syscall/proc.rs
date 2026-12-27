@@ -4,7 +4,7 @@ use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::sync::SpinLock;
-use crate::task::cred::Unsafe;
+use crate::task::cred::{Looks, Unsafe};
 use crate::task::exit::{GROUP_EXEC_WAIT, VFORK_WAIT, exit_group, exit_status, release_vfork};
 use crate::task::signal::{SIGCHLD, SigAction};
 use crate::task::wait::{WaitError, wait_event};
@@ -337,11 +337,12 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             crate::task::cred::enter_ns(&mut p.cred.lock());
         }
         *p.groups.lock() = me.process.groups.lock().clone();
-        p.dumpable.store(
-            me.process.dumpable.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        *p.mem_ns.lock() = me.process.mem_ns.lock().clone();
+        let looks = me.process.looks();
+        *p.looks.lock() = if flags & CLONE_VM != 0 {
+            looks
+        } else {
+            Looks::new(me.process.dumpable(), looks.ns.clone())
+        };
         *p.ns.lock() = child_ns;
         p.oom_score_adj.store(
             me.process.oom_score_adj.load(Ordering::Relaxed),
@@ -842,8 +843,7 @@ fn exec_commit(
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
             // Its memory may be of a program that can't be read.
-            me.process.dumpable.store(false, Ordering::Relaxed);
-            *me.process.mem_ns.lock() = crate::userns::init();
+            *me.process.looks.lock() = Looks::new(false, crate::userns::init());
             updated();
             return Ok(());
         };
@@ -866,8 +866,8 @@ fn exec_commit(
     let gains = crate::task::cred::gains(old, next);
     let same = (next.euid, next.egid) == (next.uid, next.gid);
     let dumpable = unread.is_none() && same && !gains;
-    *me.process.mem_ns.lock() = unread.unwrap_or_else(crate::userns::current);
-    me.process.dumpable.store(dumpable, Ordering::Relaxed);
+    let home = unread.unwrap_or_else(crate::userns::current);
+    *me.process.looks.lock() = Looks::new(dumpable, home);
     me.process
         .exit_signal
         .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);
