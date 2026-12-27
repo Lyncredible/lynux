@@ -40,7 +40,7 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] /proc/PID of a zombie, or of a process whose first thread ended before
   others: the first thread's name, number, state and numbers stay (it counts
   in Threads and task/), its memory, files and namespaces are gone (tests
-  `zomb`, `pidreuse`).
+  `zomb`, `zombown`, `pidreuse`).
 - [ ] /proc/PID/fdinfo files held open past the end (not measured).
 - [x] Credentials: per-process real/effective/saved/fs uid and gid with the
   Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.

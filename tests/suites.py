@@ -8371,6 +8371,38 @@ def register(test):
         '  SIGKILL 0, a zombie 0, after the end -3',
         'TEST PASS procgone',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Owners of a zombie's /proc entries, its policy, an exec after the first thread ended, held links. Output as Linux 7.0's.
+    test("zombown", "init=/tests/zombown", [
+        "case: a user's own, alive",
+        '  . 1000 555 ok ok, status 1000 444 ok ok, stat 1000 444 ok ok, comm 1000 644 ok ok, cmdline 1000 444 ok ok',
+        '  environ 1000 400 ok ok, auxv 1000 400 ok ok, mem 1000 600 ok EIO, pagemap 1000 400 ok ok, maps 1000 444 ok ok',
+        '  io 1000 400 ok ok, syscall 1000 400 ok ok, stack 1000 400 ok EACCES, sched 1000 644 ok ok, limits 1000 444 ok ok',
+        '  oom_score_adj 1000 644 ok ok, clear_refs 1000 200 EACCES ok, fd 1000 500 ok ok, fdinfo 1000 555 ok ok, task 1000 555 ok ok',
+        '  ns 1000 511 ok ok, net 1000 555 ok ok, attr 1000 555 ok ok, map_files 1000 500 ok ok, exe 1000 777 ok ok',
+        '  cwd 1000 777 ok ok, ns/user 1000 777 ok ok, uid_map 1000 644 ok ok, mounts 1000 444 ok ok, wchan 1000 444 ok ok',
+        '  timerslack_ns 1000 666 ok EPERM',
+        'case: ended',
+        '  . 1000 555 ok ok, status 0 444 ok ok, stat 0 444 ok ok, comm 0 644 ok ok, cmdline 0 444 ok ok',
+        '  environ 0 400 EACCES ok, auxv 0 400 EACCES ok, mem 0 600 EACCES ok, pagemap 0 400 EACCES ok, maps 0 444 ok ok',
+        '  io 0 400 EACCES ok, syscall 0 400 EACCES ok, stack 0 400 EACCES ok, sched 0 644 ok ok, limits 0 444 ok ok',
+        '  oom_score_adj 0 644 ok ok, clear_refs 0 200 EACCES ok, fd 0 500 EACCES ok, fdinfo 1000 555 ok ok, task 1000 555 ok ok',
+        '  ns 0 511 EACCES ok, net 1000 555 ok ok, attr 1000 555 ok ok, map_files 0 500 EACCES ok, exe 0 777 ENOENT ok',
+        '  cwd 0 777 ENOENT ok, ns/user 0 777 ok ok, uid_map 0 644 ok ok, mounts 0 444 EINVAL ok, wchan 0 444 ok ok',
+        '  timerslack_ns 0 666 ok EPERM',
+        'case: policy and nice',
+        '  alive 27 7 0 0',
+        '  ended 27 7 0 0',
+        '  alive -6 0 5 1',
+        '  ended -6 0 5 1',
+        'case: another thread execs after the first ended',
+        '  comm before, state Z, threads 2, task/ links 4, cmdline ',
+        '  comm new, state S, threads 1, task/ links 3, cmdline ttt',
+        "case: links by O_PATH, the number then another's",
+        '  ns/user ok ns/pid ok ns/uts ENOENT exe ENOENT cwd ENOENT root ENOENT',
+        '  ns/user EACCES ns/pid EACCES ns/uts EACCES exe ENOENT cwd ENOENT root ENOENT',
+        '  again 1: ns/user EACCES ns/pid EACCES ns/uts EACCES exe ENOENT cwd ENOENT root ENOENT',
+        'TEST PASS zombown',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # /proc/PID of a zombie, and of a process whose first thread ended before another. Output as Linux 7.0's.
     test("zomb", "init=/tests/zomb", [
         'case: ended',
