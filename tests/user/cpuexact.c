@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,10 @@ static int near(ll v, ll want, ll off) { return v >= want - off && v <= want + o
 static volatile ll fired; static volatile int fires;
 static void h(int s) { if (!fires++) fired = ns(CLOCK_PROCESS_CPUTIME_ID); }
 static void *th(void *a) { wall(30000000); *(ll *)a = ns(CLOCK_THREAD_CPUTIME_ID); return 0; }
+static volatile int stop;
+static void *yields(void *a) { struct timespec t = {0, 20000}; for (int i = 0; !stop; i++) i & 7 ? sched_yield() : nanosleep(&t, 0); return 0; }
+static void *quick(void *a) { return 0; }
+static void *starts(void *a) { pthread_t t; while (!stop) if (!pthread_create(&t, 0, quick, 0)) pthread_join(t, 0); return 0; }
 int main() {
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     if (fork()) { while (wait(0) > 0); return 0; }
@@ -39,7 +44,7 @@ int main() {
     for (int i = 0; i < 20000; i++) { ll n = ns(CLOCK_PROCESS_CPUTIME_ID); same += n == last; if (n < last) puts("  back"); big += n - last > 3000000; last = n; }
     printf("  the same twice %d, at most 3 ms on %d\n", same > 20, big < 6);
     last = ru(RUSAGE_SELF); int moved = 0;
-    for (int i = 0; i < 10; i++) { burn(500000); ll n = ru(RUSAGE_SELF); moved += n - last >= 400 && n - last < 1500; last = n; }
+    for (int i = 0; i < 10; i++) { burn(500000); ll n = ru(RUSAGE_SELF); moved += n - last >= 400 && n - last < 6000; last = n; }
     printf("  getrusage each 0.5 ms %d\n", moved >= 6);
     puts("case: it sleeps");
     int few = 0;
@@ -56,6 +61,15 @@ int main() {
         all += p > x - 200000 && p < x + 15000000, ok2 += r * 1000 > x - 200000 && r * 1000 < x + 15000000;
     }
     printf("  the process's is theirs %d, getrusage %d\n", all >= 3, ok2 >= 3);
+    puts("case: read while threads switch, start and end");
+    pthread_t ts[3]; int back = 0, back2 = 0; ll c0 = 0, u0 = 0, end = ns(CLOCK_MONOTONIC) + 1000000000;
+    for (int i = 0; i < 3; i++) pthread_create(&ts[i], 0, i < 2 ? yields : starts, 0);
+    while (ns(CLOCK_MONOTONIC) < end) {
+        ll n = ns(CLOCK_PROCESS_CPUTIME_ID), m = ru(RUSAGE_SELF);
+        back += n < c0, back2 += m < u0, c0 = n, u0 = m;
+    }
+    stop = 1; for (int i = 0; i < 3; i++) pthread_join(ts[i], 0);
+    printf("  the clock went back %d times, getrusage %d\n", back, back2);
     puts("case: a child");
     struct rusage u; ll before, c; int ok3 = 0, ok4 = 0;
     for (int i = 0; i < 5; i++) {

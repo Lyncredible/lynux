@@ -1374,6 +1374,8 @@ def register(test):
         '  less than 1 ms 1',
         'case: two threads',
         "  the process's is theirs 1, getrusage 1",
+        'case: read while threads switch, start and end',
+        '  the clock went back 0 times, getrusage 0',
         'case: a child',
         '  wait4 1, children 1',
         "case: a timer on the process's clock",

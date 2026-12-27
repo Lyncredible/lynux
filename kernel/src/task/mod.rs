@@ -1176,11 +1176,14 @@ pub fn schedule() {
     cpu.ev[crate::smp::EV_CSW].fetch_add(1, Ordering::Relaxed);
     {
         // Voluntary: it sleeps; involuntary: preempted or yielding.
+        // `seq` is odd before the time is read: who reads a later one retries.
+        if !is_idle {
+            prev.sched_stat.seq.fetch_add(1, Ordering::SeqCst);
+        }
         let now = crate::arch::time::monotonic_ns();
         if !is_idle {
             let st = &prev.sched_stat;
             let at = st.ran_at.load(Ordering::Relaxed);
-            st.seq.fetch_add(1, Ordering::AcqRel);
             st.on_at.store(0, Ordering::Release);
             st.runtime
                 .fetch_add(now.saturating_sub(at), Ordering::Release);

@@ -130,11 +130,16 @@ pub fn fault_done(t: &Task, blocks_before: u64) -> bool {
     major
 }
 
-/// More ticks than it ran: after a stall of the host they come all at once,
-/// and aren't the time of what runs then.
-fn stalled(t: &Task) -> bool {
-    let (u, s) = t.times.get();
-    u + s > t.runtime_ns() + 2 * TICK_NS
+/// Whether this tick came on time. After a stall of the host the missed ones
+/// come all at once, and aren't the time of what runs then.
+fn on_time() -> bool {
+    let at = &crate::smp::this_cpu().charged_at;
+    let now = crate::arch::time::monotonic_ns();
+    let ok = now.saturating_sub(at.load(Ordering::Relaxed)) >= TICK_NS / 2;
+    if ok {
+        at.store(now, Ordering::Relaxed);
+    }
+    ok
 }
 
 /// Charge the tick to the running task (timer interrupt).
@@ -145,18 +150,19 @@ pub fn tick(user: bool, ticks: Option<u64>) {
     if t.tid() == 0 {
         CPU_IDLE.fetch_add(1, Ordering::Relaxed);
         st[2].fetch_add(1, Ordering::Relaxed);
-    } else if !stalled(t) {
-        if user {
-            t.times.user.fetch_add(TICK_NS, Ordering::Relaxed);
-            CPU_USER.fetch_add(1, Ordering::Relaxed);
-            st[0].fetch_add(1, Ordering::Relaxed);
+    } else {
+        let (all, i, times) = if user {
+            (&CPU_USER, 0, &t.times.user)
         } else {
-            t.times.sys.fetch_add(TICK_NS, Ordering::Relaxed);
-            CPU_SYS.fetch_add(1, Ordering::Relaxed);
-            st[1].fetch_add(1, Ordering::Relaxed);
+            (&CPU_SYS, 1, &t.times.sys)
+        };
+        all.fetch_add(1, Ordering::Relaxed);
+        st[i].fetch_add(1, Ordering::Relaxed);
+        if on_time() {
+            times.fetch_add(TICK_NS, Ordering::Relaxed);
+            crate::cgroup::charge_cpu(&t.process, user, TICK_NS);
+            cpu_limit(&t.process);
         }
-        crate::cgroup::charge_cpu(&t.process, user, TICK_NS);
-        cpu_limit(&t.process);
     }
     if ticks.is_some_and(|t| t.is_multiple_of(5 * crate::arch::time::HZ)) {
         // Every 5 s, as Linux: load = load*e + n*(1-e).

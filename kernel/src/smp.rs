@@ -45,6 +45,8 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
     pub stat: [AtomicU64; 3],
+    /// When a tick was last charged to a thread.
+    pub charged_at: AtomicU64,
     /// Software event counts on this CPU (perf CPU-wide events): EV_*.
     pub ev: [AtomicU64; 4],
     /// TLB shootdown: requests posted and handled (generations).
@@ -92,6 +94,7 @@ impl PerCpu {
             idle_now: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             stat: [const { AtomicU64::new(0) }; 3],
+            charged_at: AtomicU64::new(0),
             ev: [const { AtomicU64::new(0) }; 4],
             tlb_req: AtomicU64::new(0),
             tlb_done: AtomicU64::new(0),
