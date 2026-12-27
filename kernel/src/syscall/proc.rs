@@ -277,13 +277,16 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         Arc::new(SpinLock::new(c))
     };
     let cgroup = match args.cgroup {
-        Some(fd) => crate::cgroup::to_enter(fd)?,
+        Some(fd) => {
+            let cg = crate::cgroup::to_enter(fd)?;
+            // Threads stay with their process.
+            if flags & CLONE_THREAD != 0 && !Arc::ptr_eq(&cg, &me.process.cgroup.lock()) {
+                return Err(EOPNOTSUPP);
+            }
+            cg
+        }
         None => me.process.cgroup.lock().clone(),
     };
-    // Threads stay with their process.
-    if flags & CLONE_THREAD != 0 && !Arc::ptr_eq(&cgroup, &me.process.cgroup.lock()) {
-        return Err(EOPNOTSUPP);
-    }
     crate::cgroup::charge_fork(&cgroup)?;
     let pidfd = match flags & CLONE_PIDFD {
         0 => None,
