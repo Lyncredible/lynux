@@ -347,10 +347,11 @@ fn wake_taker(p: &Process, sig: u32) {
 }
 
 /// Job-control side effects of sending `sig` to `p` (any source, timers
-/// included): SIGCONT/SIGKILL resume a stopped process and drop pending
-/// stops; a stop signal drops a pending SIGCONT.
+/// included): SIGCONT resumes a stopped process and drops pending stops; a
+/// stop signal drops a pending SIGCONT. SIGKILL ends a stop once queued
+/// (settle): before, the process would run on.
 fn job_control(p: &Arc<Process>, sig: u32) {
-    if sig == SIGCONT || sig == SIGKILL {
+    if sig == SIGCONT {
         // Resume a stopped process; drop pending stop signals.
         if p.stopped.swap(false, Ordering::SeqCst) {
             *p.event.lock() = ChildEvent::Continued;
