@@ -763,6 +763,7 @@ pub(super) fn dir(path: String) -> Arc<dyn Node> {
         self_access: false,
         sized: false,
         parent: None,
+        of: None,
         root: None,
         list: Arc::new(move || children(&path)),
         get: Arc::new(move |n| {

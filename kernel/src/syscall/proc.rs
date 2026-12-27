@@ -507,6 +507,11 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     crate::perf::fork(current(), &child, flags & CLONE_THREAD != 0);
     *child.landlock.lock() = current().landlock.lock().clone();
     let ev = crate::task::ptrace::on_clone(&child, flags, sig);
+    // Killed before that by a tracer that ended (PTRACE_O_EXITKILL): the
+    // child, of no tracer now, goes too, as Linux makes none after a SIGKILL.
+    if ev.is_none() && flags & CLONE_THREAD == 0 && crate::task::signal::fatal_pending(me) {
+        crate::task::signal::send_process(&process, crate::task::signal::SIGKILL);
+    }
     spawn(child.clone());
     if let Some(ev) = ev {
         crate::task::ptrace::event(tf, ev, vtid as u64);
@@ -1069,7 +1074,14 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
     let (target, id, one_thread) = match fd {
         -10000 => (Some(me.process.clone()), me.tid(), true),
         -10001 => (Some(me.process.clone()), me.process.pid, false),
-        _ => crate::pidfd::with(fd, |p| (p.live(), p.id(), p.by_thread()))?,
+        _ => {
+            let f = crate::syscall::fs::io_file(fd)?;
+            match crate::fs::procfs::signalled(&*f.node) {
+                Some(Some((p, id))) => (Some(p), id, false),
+                Some(None) => return Err(ESRCH),
+                None => crate::pidfd::with(fd, |p| (p.live(), p.id(), p.by_thread()))?,
+            }
+        }
     };
     // From a PID namespace that doesn't have it (access_pidfd_pidns).
     if target.is_some() && crate::pidns::vnr(id) == 0 {

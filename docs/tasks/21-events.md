@@ -34,6 +34,13 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   getpgid, cgroup.procs and the like; nice values and I/O priorities are
   per thread (test `bytid`).
 - [x] /proc/TID of a thread that isn't the first, unlisted (test `proctid`).
+- [x] /proc/PID's files and directories held open past its end: ESRCH, text
+  already made still read; pidfd_send_signal takes the directory (test
+  `procgone`).
+- [ ] /proc/PID of a zombie, or of a process whose first thread ended before
+  others: the first thread's name, number, state and numbers stay (it counts
+  in Threads and task/), its memory, files and namespaces are gone.
+- [ ] /proc/PID/fdinfo files held open past the end (not measured).
 - [x] Credentials: per-process real/effective/saved/fs uid and gid with the
   Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.
   pidfd_getfd, process_vm_* and ptrace attach require privilege or matching
