@@ -1,4 +1,5 @@
-//! CPU-time accounting (tick sampling), load average and RSS.
+//! CPU-time accounting (exact run times, split by tick samples), load average
+//! and RSS.
 use super::*;
 use core::sync::atomic::AtomicU64;
 
@@ -90,8 +91,9 @@ fn sum(a: [u64; N], b: [u64; N]) -> [u64; N] {
 
 /// Counts of all live and exited threads of `p`.
 pub fn process_counters(p: &Process) -> [u64; N] {
+    let threads = p.threads.lock();
     let mut v = p.dead_ctr.get();
-    for t in p.threads.lock().iter() {
+    for t in threads.iter() {
         v = sum(v, t.ctr.get());
     }
     v
@@ -128,6 +130,13 @@ pub fn fault_done(t: &Task, blocks_before: u64) -> bool {
     major
 }
 
+/// More ticks than it ran: after a stall of the host they come all at once,
+/// and aren't the time of what runs then.
+fn stalled(t: &Task) -> bool {
+    let (u, s) = t.times.get();
+    u + s > t.runtime_ns() + 2 * TICK_NS
+}
+
 /// Charge the tick to the running task (timer interrupt).
 /// A scheduler tick on this CPU; `ticks`: the BSP's global tick count.
 pub fn tick(user: bool, ticks: Option<u64>) {
@@ -136,7 +145,7 @@ pub fn tick(user: bool, ticks: Option<u64>) {
     if t.tid() == 0 {
         CPU_IDLE.fetch_add(1, Ordering::Relaxed);
         st[2].fetch_add(1, Ordering::Relaxed);
-    } else {
+    } else if !stalled(t) {
         if user {
             t.times.user.fetch_add(TICK_NS, Ordering::Relaxed);
             CPU_USER.fetch_add(1, Ordering::Relaxed);
@@ -167,7 +176,7 @@ fn cpu_limit(p: &alloc::sync::Arc<Process>) {
     if soft == u64::MAX {
         return;
     }
-    let (u, s) = process_times(p);
+    let (u, s) = process_ticks(p);
     let secs = (u + s) / 1_000_000_000;
     if secs >= hard {
         super::signal::send_process(p, super::signal::SIGKILL);
@@ -182,10 +191,12 @@ fn cpu_limit(p: &alloc::sync::Arc<Process>) {
     }
 }
 
-/// (user, system) ns of all live and exited threads of `p`.
-pub fn process_times(p: &Process) -> (u64, u64) {
+/// (user, system) ticks, in ns, of all live and exited threads of `p`
+/// (thread_group_cputime's).
+pub fn process_ticks(p: &Process) -> (u64, u64) {
+    let threads = p.threads.lock();
     let (mut u, mut s) = p.dead_times.get();
-    for t in p.threads.lock().iter() {
+    for t in threads.iter() {
         let (a, b) = t.times.get();
         u += a;
         s += b;
@@ -193,9 +204,43 @@ pub fn process_times(p: &Process) -> (u64, u64) {
     (u, s)
 }
 
+/// How long the live and exited threads of `p` ran.
+pub fn process_runtime(p: &Process) -> u64 {
+    let threads = p.threads.lock();
+    let dead = p.dead_runtime.load(Ordering::Relaxed);
+    threads.iter().fold(dead, |n, t| n + t.runtime_ns())
+}
+
+/// That time as (user, system) (thread_group_cputime_adjusted).
+pub fn process_times(p: &Process) -> (u64, u64) {
+    adjust(&p.shown_times, process_ticks(p), process_runtime(p))
+}
+
+/// Split run time `ran` as the ticks were, neither part less than `shown`
+/// before (cputime_adjust).
+pub fn adjust(shown: &SpinLock<(u64, u64)>, ticks: (u64, u64), ran: u64) -> (u64, u64) {
+    let mut shown = shown.lock();
+    let (u0, s0) = *shown;
+    if u0 + s0 >= ran {
+        return (u0, s0);
+    }
+    let sys = match ticks {
+        (_, 0) => 0,
+        (0, _) => ran,
+        (u, s) => (ran as u128 * s as u128 / (u + s) as u128) as u64,
+    };
+    let sys = sys.max(s0);
+    let user = (ran - sys).max(u0);
+    *shown = (user, ran - user);
+    *shown
+}
+
 /// A thread exits: fold its time into the process.
 pub fn thread_exited(t: &Task) {
     t.process.dead_times.add(t.times.get());
+    t.process
+        .dead_runtime
+        .fetch_add(t.runtime_ns(), Ordering::Relaxed);
     t.process.dead_ctr.add(t.ctr.get());
 }
 

@@ -95,7 +95,9 @@ int main(void) {
     // ITIMER_PROF with an interval keeps firing while CPU time is spent.
     struct itimerval pr = {{0, 20000}, {0, 20000}};
     CHECK(setitimer(ITIMER_PROF, &pr, NULL) == 0);
-    burn(CLOCK_PROCESS_CPUTIME_ID, 300, 0);
+    // It counts ticks: fewer than the clock's time on a busy host.
+    for (long long e = cpu_ns(CLOCK_PROCESS_CPUTIME_ID) + 5000000000LL; got[SIGPROF] < 5 && cpu_ns(CLOCK_PROCESS_CPUTIME_ID) < e;)
+        ;
     struct itimerval off = {{0, 0}, {0, 0}}, old;
     CHECK(setitimer(ITIMER_PROF, &off, &old) == 0);
     CHECK(old.it_interval.tv_usec == 20000);

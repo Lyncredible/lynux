@@ -858,7 +858,7 @@ fn notify_parent(p: &Arc<Process>, what: (i32, i32)) {
 
 /// `p` ended with wait status `st`: `sig` to `parent` (do_notify_parent).
 pub fn notify_exit(p: &Process, parent: &Arc<Process>, sig: u32, st: i32) {
-    notify_end(p, p.pid, super::acct::process_times(p), parent, sig, st);
+    notify_end(p, p.pid, super::acct::process_ticks(p), parent, sig, st);
 }
 
 /// Thread `t` ended: SIGCHLD to its tracer.

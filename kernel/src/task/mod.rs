@@ -210,7 +210,10 @@ pub struct Task {
     /// access(2) in progress: (uid, gid, caps) used instead of the fs ids.
     pub access_cred: SpinLock<Option<(u32, u32, u64)>>,
     pub ptrace: ptrace::PtraceTask,
+    /// In ticks.
     pub times: acct::Times,
+    /// The last `cputime` told: neither part goes back.
+    pub shown_times: SpinLock<(u64, u64)>,
     pub ctr: acct::Counters,
     /// The syscall being run, plus one (0: none): kept through the stops on
     /// the way back to user mode, cleared on entry from user mode by an
@@ -294,6 +297,10 @@ impl TaskAttrs {
 #[derive(Default)]
 pub struct SchedStat {
     pub runtime: AtomicU64,
+    /// Since when it runs, 0 if it doesn't: that time isn't in `runtime` yet.
+    on_at: AtomicU64,
+    /// Odd while the two change.
+    seq: AtomicU32,
     pub run_delay: AtomicU64,
     pub pcount: AtomicU64,
     pub ran_at: AtomicU64,
@@ -323,12 +330,21 @@ impl Task {
     /// CPU time consumed, in ns, including the current stretch on a CPU.
     pub fn runtime_ns(&self) -> u64 {
         let s = &self.sched_stat;
-        let mut r = s.runtime.load(Ordering::Relaxed);
-        if self.on_cpu.load(Ordering::Acquire) && self.state() == State::Running {
-            let at = s.ran_at.load(Ordering::Relaxed);
-            r += crate::arch::time::monotonic_ns().saturating_sub(at);
+        loop {
+            let seq = s.seq.load(Ordering::Acquire);
+            let (ran, at) = (
+                s.runtime.load(Ordering::Acquire),
+                s.on_at.load(Ordering::Acquire),
+            );
+            let now = crate::arch::time::monotonic_ns();
+            if seq & 1 == 0 && s.seq.load(Ordering::Acquire) == seq {
+                return match at {
+                    0 => ran,
+                    _ => ran + now.saturating_sub(at),
+                };
+            }
+            core::hint::spin_loop();
         }
-        r
     }
     fn queued(&self) {
         self.sched_stat
@@ -379,6 +395,11 @@ impl Task {
     pub fn fpu_state(&self) -> &mut FpuState {
         unsafe { &mut *self.fpu.get() }
     }
+    /// (user, system) time it ran: exact, split as the ticks were
+    /// (task_cputime_adjusted).
+    pub fn cputime(&self) -> (u64, u64) {
+        acct::adjust(&self.shown_times, self.times.get(), self.runtime_ns())
+    }
     pub fn facts(&self) -> Facts {
         use Ordering::Relaxed;
         let s = &self.sched_stat;
@@ -392,7 +413,7 @@ impl Task {
             run_delay: s.run_delay.load(Relaxed),
             pcount: s.pcount.load(Relaxed),
             ran_at: s.ran_at.load(Relaxed),
-            times: self.times.get(),
+            times: self.cputime(),
             ctr: self.ctr.get(),
             nice: self.nice.load(Relaxed),
             sched: *self.sched.lock(),
@@ -508,6 +529,9 @@ pub struct Process {
     pub traces_no_more: AtomicBool,
     /// CPU time of exited threads, and of reaped children (ns).
     pub dead_times: acct::Times,
+    /// Exact run time of those threads.
+    pub dead_runtime: AtomicU64,
+    pub shown_times: SpinLock<(u64, u64)>,
     pub child_times: acct::Times,
     /// Event counts of exited threads, and of reaped children.
     pub dead_ctr: acct::Counters,
@@ -630,6 +654,8 @@ impl Process {
             tracees: SpinLock::new(Vec::new()),
             traces_no_more: AtomicBool::new(false),
             dead_times: acct::Times::default(),
+            dead_runtime: AtomicU64::new(0),
+            shown_times: SpinLock::new((0, 0)),
             child_times: acct::Times::default(),
             dead_ctr: acct::Counters::default(),
             child_ctr: acct::Counters::default(),
@@ -903,6 +929,7 @@ pub fn new_task(
         sched: SpinLock::new((0, 0)),
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
+        shown_times: SpinLock::new((0, 0)),
         ctr: acct::Counters::default(),
         sysno: AtomicU64::new(0),
         sched_stat: SchedStat::default(),
@@ -1153,8 +1180,11 @@ pub fn schedule() {
         if !is_idle {
             let st = &prev.sched_stat;
             let at = st.ran_at.load(Ordering::Relaxed);
+            st.seq.fetch_add(1, Ordering::AcqRel);
+            st.on_at.store(0, Ordering::Release);
             st.runtime
-                .fetch_add(now.saturating_sub(at), Ordering::Relaxed);
+                .fetch_add(now.saturating_sub(at), Ordering::Release);
+            st.seq.fetch_add(1, Ordering::Release);
             prev.ctr.inc(
                 if requeue_any {
                     acct::NIVCSW
@@ -1175,6 +1205,7 @@ pub fn schedule() {
         }
         st.pcount.fetch_add(1, Ordering::Relaxed);
         st.ran_at.store(now, Ordering::Relaxed);
+        st.on_at.store(now, Ordering::Release);
     }
     unsafe {
         (*prev.fpu.get()).save();

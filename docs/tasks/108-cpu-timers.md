@@ -18,5 +18,10 @@ Linux counts down some timers in CPU time rather than wall time.
   limit.
 - [x] Test cputimers burns CPU and checks each timer; it passes on the
   Linux reference kernel too.
-- [ ] CPU time is counted in whole timer ticks, so a CPU timer fires on
-  the tick after its deadline (Linux is finer with a tickless kernel).
+- [x] CPU time is exact in the clocks, getrusage, times, wait4 and
+  /proc/PID/stat, split into user and system as the ticks were (test
+  `cpuexact`). As on Linux, ITIMER_VIRTUAL, ITIMER_PROF, RLIMIT_CPU and
+  SIGCHLD's times count ticks, and timers are looked at each tick.
+- [ ] A cgroup's cpu.stat counts ticks.
+- [ ] On an overloaded host a thread's end or a madvise can take milliseconds
+  of CPU time, maybe waiting for a paused CPU to flush its TLB.
