@@ -75,6 +75,7 @@ int main(int c, char **v) {
     r = timed(k, &st), printf("  %s %x\n", who(r, k), st), ptrace(PTRACE_CONT, k, 0, 0);
     r = timed(sh[0], &st), printf("  %s %x", who(r, k), st), r = timed(k, &st), printf(", %s %x\n", who(r, k), st);
     puts("case: out of memory");
+    put("/proc/sys/kernel/printk", "1 4 1 7"); // its reports aren't output
     mkdir("/tmp/cg", 0755), mount("x", "/tmp/cg", "cgroup2", 0, 0), put("/tmp/cg/cgroup.subtree_control", "+memory"), mkdir("/tmp/cg/one", 0755);
     printf("  max %d", put("/tmp/cg/one/memory.max", "33554432")), put("/tmp/cg/one/memory.swap.max", "0"), puts("");
     sh[2] = 0, k = fork();
