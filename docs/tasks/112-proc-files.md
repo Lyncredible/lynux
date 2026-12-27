@@ -128,6 +128,15 @@ machine, time or pids are left out).
 - [x] tty/drivers, tty/ldiscs, consoles, execdomains, devices and misc for
   the devices Lynux has (`proc-files`, matching Linux 7.0 apart from the
   serial-port and VT counts).
-- [ ] An open /proc/PID file, link, `fd` or `map_files` keeps the owner it had
-  when its path was last looked up; here fstat works it out anew. fdinfo's
-  files belong to root here, on Linux to the process's user.
+- [x] An open /proc/PID file, link, `fd`, `fdinfo`, `map_files`, `task` or `net`
+  keeps the owner it had when its path was last looked up (test `procowner`).
+- [x] Following or reading `exe`, `cwd`, `root`, `fd/N` and `ns/*` of another
+  process needs PTRACE_MODE_READ access to it, as do opening `maps`, `smaps`
+  and `numa_maps` and reading `personality`, by the caller's filesystem ids
+  (test `procaccess`).
+- [x] A held `fd/N` link follows the descriptor and doesn't keep its file;
+  `maps`, `smaps`, `smaps_rollup` and `numa_maps` show the memory they were
+  opened for, nothing after an exec; `fdinfo` can be entered, and its files
+  opened, only with access to the process, access(2) judging by the real user
+  (test `procheld`).
+- [ ] Inode numbers of descriptors from 1024 up run into other entries'.

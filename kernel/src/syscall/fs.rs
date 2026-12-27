@@ -1655,6 +1655,9 @@ pub fn sys_readlinkat(dirfd: i32, p: u64, buf: u64, size: u64) -> KResult<u64> {
         let r = lookup_at(dirfd, &s, false)?;
         (r.node, r.mnt)
     };
+    if s.is_empty() && n.kind() != Kind::Symlink {
+        return Err(ENOENT);
+    }
     let t = n.readlink()?;
     crate::fs::touch_atime(&*n, || mnt.get());
     let b = &t.as_bytes()[..t.len().min(size as usize)];
