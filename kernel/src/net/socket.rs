@@ -1508,7 +1508,8 @@ impl InetSocket {
         let src = match bound {
             Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
             _ if !ifaddr.is_unspecified() => ifaddr,
-            _ => self.ns.group_source(dev),
+            // Whatever that is.
+            _ => return Ok((dev, self.ns.group_source(dev))),
         };
         self.ns.check_own4(src)?;
         Ok((dev, src))
@@ -1526,24 +1527,25 @@ impl InetSocket {
         ctl: &SendCtl,
     ) -> KResult<usize> {
         let bound = self.st.lock().saddr.filter(|_| !ctl.any);
+        let bound = ctl.src.or(bound);
         // IP_PKTINFO's interface over IP_MULTICAST_IF's (no default
         // lookup needed); the source: spec_dst, the bound address,
         // IP_MULTICAST_IF's address, else one picked on the interface.
-        let (dev, mut src) = if ctl.oif != 0 {
+        let (dev, src) = if ctl.oif != 0 {
             let ifaddr = self.mc.st.lock().ifaddr;
-            let src = match bound {
+            let given = match bound {
                 Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
-                _ if !ifaddr.is_unspecified() => ifaddr,
-                _ => self.ns.group_source(ctl.oif),
+                _ => ifaddr,
             };
-            self.ns.check_own4(src)?;
+            self.ns.check_own4(given)?;
+            let src = match given.is_unspecified() {
+                true => self.ns.group_source(ctl.oif),
+                false => given,
+            };
             (ctl.oif, src)
         } else {
             self.mc_out(group, bound)?
         };
-        if let Some(IpAddress::Ipv4(a)) = ctl.src {
-            src = a;
-        }
         // An IP_TTL control message counts for multicast too.
         let (ttl, mc_loop) = {
             let m = self.mc.st.lock();
@@ -1743,7 +1745,9 @@ impl InetSocket {
         if ctl.src.is_none() && ctl.oif == 0 && !ctl.any {
             // Connected: from the address picked then (inet_saddr).
             let local = self.st.lock().local;
-            ctl.src = local.filter(|a| matches!(a, IpAddress::Ipv6(_)) == v6);
+            // To a group maybe from none.
+            let ours = |a: &IpAddress| matches!(a, IpAddress::Ipv6(_)) == v6;
+            ctl.src = local.filter(|a| ours(a) && !a.is_unspecified());
         }
         let group = match v6 && dest.addr.is_multicast() {
             true => self.mc.st.lock().oif6,
@@ -1769,7 +1773,7 @@ impl InetSocket {
                 return Err(e);
             }
             let dev = match ctl.oif {
-                0 => self.mc_out(g, bound)?.0,
+                0 => self.mc_out(g, ctl.src.or(bound))?.0,
                 dev => dev,
             };
             fits(self.ns.dev_mtu(dev, true))?;

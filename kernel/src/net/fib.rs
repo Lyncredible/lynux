@@ -546,6 +546,18 @@ pub(super) fn follow(links: &[Link], rules: &Rules, fib: &Fib, f: &Flow) -> KRes
     })
 }
 
+impl Hit {
+    /// The source for what goes this way: to a group or 255.255.255.255 it
+    /// may be none.
+    pub fn source(&self) -> KResult<Ipv4Addr> {
+        match (self.src, self.ty) {
+            (Some(a), _) => Ok(a),
+            (None, MULTICAST | BROADCAST) => Ok(Ipv4Addr::UNSPECIFIED),
+            _ => Err(ENETUNREACH),
+        }
+    }
+}
+
 impl NetNs {
     /// Look for the route of `f` by the policy rules (fib_lookup).
     pub(super) fn find4(&self, links: &[Link], f: &Flow) -> KResult<Option<Found>> {

@@ -349,8 +349,7 @@ impl RawSocket {
         if let IpAddress::Ipv6(_) = dest {
             return self.ns.source6(flow);
         }
-        let src = self.ns.route_of(flow)?.src;
-        src.map(IpAddress::Ipv4).ok_or(ENETUNREACH)
+        self.ns.route_of(flow)?.source().map(IpAddress::Ipv4)
     }
 
     fn is_group(&self, a: IpAddress) -> bool {

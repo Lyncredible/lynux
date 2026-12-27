@@ -87,7 +87,6 @@ impl SendCtl {
                     let a = Ipv4Addr::from(<[u8; 4]>::try_from(&d[4..8]).unwrap());
                     (self.src, self.any) = (None, true);
                     if !a.is_unspecified() {
-                        ns.check_own4(a)?;
                         // A loopback source only goes out a loopback interface.
                         if a.is_loopback() && idx != 0 && !ns.is_loopback_link(idx) {
                             return Err(EINVAL);
