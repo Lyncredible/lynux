@@ -555,6 +555,11 @@ pub struct Process {
     pub cred: SpinLock<cred::Cred>,
     /// PR_SET_DUMPABLE; cleared by credential changes, set by exec.
     pub dumpable: AtomicBool,
+    /// The user namespace its program was started in, or the closest one above
+    /// that has the owner of a program it couldn't read (Linux's
+    /// mm->user_ns): where a capability is asked for to look into it while it
+    /// isn't dumpable.
+    pub mem_ns: SpinLock<Arc<crate::userns::UserNs>>,
     /// cgroup v2 membership (inherited from the forking process).
     pub cgroup: SpinLock<Arc<crate::cgroup::Cgroup>>,
     /// Supplementary groups (setgroups).
@@ -675,6 +680,7 @@ impl Process {
             parent_tid: AtomicU32::new(0),
             cred: SpinLock::new(cred::Cred::default()),
             dumpable: AtomicBool::new(true),
+            mem_ns: SpinLock::new(crate::userns::init()),
             cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),

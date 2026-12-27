@@ -939,6 +939,12 @@ fn join(src: &Namespaces, flags: u64) -> KResult<()> {
     }
     let left_ipc = !Arc::ptr_eq(&cur.ipc, &n.ipc);
     let time = n.time.clone();
+    if user && !cred::made_ns(&t.process.cred.lock(), &cur.user, &n.user) {
+        // Before it is there: who has every capability there may not look into
+        // what comes from outside.
+        t.process.dumpable.store(false, Ordering::Relaxed);
+        t.attrs.pdeathsig.store(0, Ordering::Relaxed);
+    }
     *t.process.ns.lock() = n;
     crate::vdso::sync_timens(&t.mm(), &time);
     if left_ipc {

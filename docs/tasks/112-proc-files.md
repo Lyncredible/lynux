@@ -149,5 +149,8 @@ machine, time or pids are left out).
 - [x] An exec that gains capabilities (from the file, or root's again) makes the
   process undumpable as one that gains ids does; a secure one clears the
   parent-death signal (test `capexec`).
+- [x] A process that joins a user namespace it doesn't own becomes undumpable;
+  looking into an undumpable one takes CAP_SYS_PTRACE in the namespace its
+  program was started in (`mem_ns`), whose root owns its files (test `nslook`).
 - [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.

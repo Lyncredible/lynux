@@ -552,16 +552,20 @@ impl Node for UserNsFile {
     }
 }
 
-/// Owner of a process's sensitive files: its effective ids, or root while it
-/// is not dumpable (Linux task_dump_owner).
+/// Owner of a process's sensitive files: its effective ids, or while it is not
+/// dumpable, root of the namespace its program was started in (Linux
+/// task_dump_owner).
 fn dump_owner(pid: u32) -> (u32, u32) {
-    task::find_process(pid)
-        .filter(|p| p.dumpable.load(core::sync::atomic::Ordering::Relaxed))
-        .map(|p| {
-            let c = *p.cred.lock();
-            (c.euid, c.egid)
-        })
-        .unwrap_or((0, 0))
+    let Some(p) = task::find_process(pid) else {
+        return (0, 0);
+    };
+    if p.dumpable.load(core::sync::atomic::Ordering::Relaxed) {
+        let c = *p.cred.lock();
+        return (c.euid, c.egid);
+    }
+    let ns = p.mem_ns.lock().clone();
+    let root = |gid| ns.down(0, gid).unwrap_or(0);
+    (root(false), root(true))
 }
 
 /// /proc/<pid>/mem: the address space as a file; /proc/<pid>/auxv: its

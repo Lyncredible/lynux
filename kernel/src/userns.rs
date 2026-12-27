@@ -155,6 +155,18 @@ impl UserNs {
         self.down(0, false).unwrap_or(INVALID)
     }
 
+    /// The closest of this and its ancestors where both ids are mapped.
+    pub fn having(self: &Arc<Self>, uid: u32, gid: u32) -> Arc<UserNs> {
+        let mut n = self;
+        while let Some(p) = &n.parent {
+            if n.up(uid, false).is_some() && n.up(gid, true).is_some() {
+                break;
+            }
+            n = p;
+        }
+        n.clone()
+    }
+
     /// Whether this is `ns` or one of its ancestors.
     pub fn covers(&self, ns: &UserNs) -> bool {
         let mut n = ns;
