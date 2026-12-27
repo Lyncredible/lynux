@@ -44,7 +44,7 @@ static void run(const char *w, void (*f)(int), int s, int how) {
         *turn = 0;
     }
     if (!died) kill(k, SIGKILL), waitpid(k, 0, 0);
-    printf("  %s: %s, lost %d%s\n", w, died ? "died" : "lives", *dead, n > 1000 ? "" : ", few rounds"), fflush(stdout);
+    printf("  %s: %s, lost %d%s\n", w, died ? "died" : "lives", *dead, n > 20 ? "" : ", few rounds"), fflush(stdout);
 }
 int main() {
     if (fork()) { while (wait(0) > 0); return 0; }
