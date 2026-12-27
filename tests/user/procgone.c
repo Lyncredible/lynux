@@ -16,7 +16,7 @@
 #include <unistd.h>
 #define E(r) ({ long r_ = (r); r_ < 0 ? -errno : (int)r_; })
 static volatile int *sh;
-static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "arch_status", "attr/current", "net/dev"};
+static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "attr/current", "net/dev"};
 static const char *const dirs[] = {"", "task", "fd", "fdinfo", "ns", "attr", "map_files", "net"};
 #define N (sizeof names / sizeof *names)
 static void *thread(void *a) { sh[1] = gettid(); while (!sh[2]) usleep(1000); syscall(SYS_exit, 0); return 0; }

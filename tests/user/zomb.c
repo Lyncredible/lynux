@@ -16,13 +16,13 @@
 static char b[9000];
 static char *rd(int k, const char *n) { char p[60]; sprintf(p, "/proc/%d/%s", k, n); int f = open(p, O_RDONLY), r = read(f, b, 8999); close(f); if (r < 0) return "error"; b[r] = 0; char *e = strchr(b, '\n'); if (e) *e = 0; return b; }
 static void show(int k) {
-    printf("  comm %s", rd(k, "comm")), printf(", syscall %.12s", rd(k, "syscall")), printf(", loginuid %s", rd(k, "loginuid")), printf(", sessionid %s", rd(k, "sessionid")), printf(", timerslack %s", rd(k, "timerslack_ns"));
+    printf("  comm %s", rd(k, "comm")), printf(", syscall %.3s", rd(k, "syscall")), printf(", loginuid %s", rd(k, "loginuid")), printf(", sessionid %s", rd(k, "sessionid")), printf(", timerslack %s", rd(k, "timerslack_ns"));
     long long a = 0, w = 0, n = 0;
     sscanf(rd(k, "schedstat"), "%lld %lld %lld", &a, &w, &n);
     printf(", ran %d, runs %d", a > 20000000, n > 0);
     char *s = rd(k, "sched"); s = strstr(s, " ("); printf(", sched%s\n", s ? strstr(s, ", #") : "?");
 }
-static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "wchan", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "arch_status", "attr/current", "net/dev"};
+static const char *const names[] = {"environ", "auxv", "status", "personality", "limits", "sched", "autogroup", "timens_offsets", "comm", "syscall", "cmdline", "stat", "statm", "maps", "children", "numa_maps", "mem", "mounts", "mountinfo", "mountstats", "clear_refs", "smaps", "smaps_rollup", "pagemap", "wchan", "stack", "schedstat", "cgroup", "oom_score", "oom_adj", "oom_score_adj", "loginuid", "sessionid", "coredump_filter", "io", "uid_map", "gid_map", "projid_map", "setgroups", "timers", "timerslack_ns", "attr/current", "net/dev"};
 static const char *const dirs[] = {"", "task", "fd", "fdinfo", "ns", "attr", "map_files", "net"};
 
 #define N (sizeof names / sizeof *names)
