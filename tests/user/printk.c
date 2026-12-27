@@ -77,7 +77,7 @@ int main(int c_, char **v_) {
         syscall(SYS_io_setup, 4, &x), printf("  submitted %d\n", (int)syscall(SYS_io_submit, x, 1, qs)), close(w);
         execl("/proc/self/exe", "printk", "again", NULL), _exit(1);
     }
-    wait(0), usleep(50000), lseek(rd, 0, SEEK_DATA);
+    wait(0), usleep(50000);
     for (m = 0; (m = read(rd, b, 299)) > 0;) if (b[m] = 0, strstr(b, "output lines")) c_ = 7;
     printf("  told of those not kept: %d\n", c_ == 7);
     puts("case: dmesg_restrict");

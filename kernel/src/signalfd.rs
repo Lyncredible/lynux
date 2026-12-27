@@ -117,6 +117,13 @@ impl Node for SignalFd {
                     rec[12..16].copy_from_slice(&a.to_le_bytes()); // ssi_pid
                     rec[16..20].copy_from_slice(&b.to_le_bytes()); // ssi_uid
                 }
+                if s == SIGCHLD
+                    && code > 0
+                    && let crate::task::signal::Info::Sender(x) = i
+                {
+                    rec[56..64].copy_from_slice(&x.times.0.to_le_bytes()); // ssi_utime
+                    rec[64..72].copy_from_slice(&x.times.1.to_le_bytes()); // ssi_stime
+                }
                 if s == SIGCHLD && code > 0 {
                     rec[40..44].copy_from_slice(&(value as u32).to_le_bytes()); // ssi_status
                 } else if !poll {

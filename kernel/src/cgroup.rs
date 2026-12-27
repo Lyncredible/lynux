@@ -564,7 +564,7 @@ fn write(cg: &Cgroup, name: &str, buf: &[u8]) -> KResult<()> {
             let p = if n == 0 {
                 task::current().process.clone()
             } else {
-                crate::pidns::find_process(n).ok_or(ESRCH)?
+                task::signal::by_number(n).ok_or(ESRCH)?.0
             };
             if cg.removed.load(Relaxed) {
                 return Err(ENOENT);

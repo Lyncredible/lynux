@@ -227,6 +227,10 @@ pub struct Task {
     /// Created by fork/clone and not yet exec'ed (PF_FORKNOEXEC).
     pub forked: AtomicBool,
     pub attrs: TaskAttrs,
+    /// Nice value (recorded for get/setpriority; the scheduler ignores it).
+    pub nice: AtomicI32,
+    /// ioprio_set value (class << 13 | level).
+    pub ioprio: AtomicU32,
 }
 
 /// Per-thread attributes a clone inherits: timer slack (PR_SET_TIMERSLACK,
@@ -436,8 +440,9 @@ pub struct Process {
     /// The executable's path now (renames; deletion).
     pub exe_live: SpinLock<Option<Arc<crate::fs::live::LivePath>>>,
     pub rlimits: SpinLock<[(u64, u64); 16]>,
-    /// Nice value (recorded for get/setpriority; the scheduler ignores it).
+    /// The first thread's nice value and I/O priority, once it has ended.
     pub nice: AtomicI32,
+    pub ioprio: AtomicU32,
     /// Threads traced by this process (kept until their exit is waited for).
     pub tracees: SpinLock<Vec<Arc<Task>>>,
     /// CPU time of exited threads, and of reaped children (ns).
@@ -462,8 +467,6 @@ pub struct Process {
     /// Supplementary groups (setgroups).
     pub groups: SpinLock<Vec<u32>>,
     pub ns: SpinLock<crate::ns::Namespaces>,
-    /// ioprio_set value (class << 13 | level).
-    pub ioprio: core::sync::atomic::AtomicU32,
     /// Used SEM_UNDO: Linux then allocates its undo list (kcmp KCMP_SYSVSEM).
     pub sem_undo: AtomicBool,
     /// personality(2) value; recorded only (no ASLR to disable).
@@ -476,6 +479,9 @@ pub struct Process {
     pub oom_victim: core::sync::atomic::AtomicBool,
     /// Its memory was taken from it as it ended (MMF_OOM_SKIP).
     pub oom_reaped: AtomicBool,
+    /// Ended, but known only to the tracer of its first thread until that has
+    /// waited for it (or is gone): then its parent is told.
+    pub held: AtomicBool,
     /// A thread writes its core dump.
     pub dumping: AtomicBool,
     /// Its first thread, traced, that ended before the others: its end is told
@@ -546,6 +552,7 @@ impl Process {
             event: SpinLock::new(ChildEvent::None),
             child_wait: WaitQueue::new(),
             nice: AtomicI32::new(0),
+            ioprio: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             group_exiting: AtomicBool::new(false),
             fatal: AtomicU32::new(0),
@@ -571,13 +578,13 @@ impl Process {
             cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
-            ioprio: core::sync::atomic::AtomicU32::new(0),
             sem_undo: AtomicBool::new(false),
             personality: core::sync::atomic::AtomicU32::new(0),
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
             oom_reaped: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             dumping: AtomicBool::new(false),
             first: SpinLock::new(None),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
@@ -829,6 +836,8 @@ pub fn new_task(
         landlock: SpinLock::new(None),
         forked: AtomicBool::new(true),
         attrs: TaskAttrs::new(),
+        nice: AtomicI32::new(0),
+        ioprio: AtomicU32::new(0),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

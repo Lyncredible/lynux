@@ -1,4 +1,5 @@
 //! Thread and process exit.
+use super::ptrace::Tracer;
 use super::signal::{self, SIGCHLD};
 use super::wait::WaitQueue;
 use super::*;
@@ -117,6 +118,13 @@ pub fn do_exit_thread() -> ! {
             send_pdeathsig(&c);
         }
     }
+    if t.tid() == p.pid {
+        // For who asks of it by the process's number.
+        p.nice
+            .store(t.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.ioprio
+            .store(t.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     unregister_task(t);
     // An execing thread awaits the group's other threads here.
     GROUP_EXEC_WAIT.wake_all();
@@ -216,12 +224,15 @@ fn process_exit(p: &Arc<Process>) {
             send_pdeathsig(c);
             signal::orphan_check(c, p);
             // A zombie tells its new parent (or is reaped if it ignores SIGCHLD).
-            if c.zombie.lock().is_some() {
-                notify_or_reap(c, &init);
+            if c.zombie.lock().is_some() && !c.held.load(Ordering::SeqCst) {
+                notify_or_reap(c, &init, false);
             }
         }
     }
-    super::ptrace::process_ended(p, status);
+    let tracer = super::ptrace::first_tracer(p);
+    if matches!(tracer, Tracer::Other(_)) {
+        p.held.store(true, Ordering::SeqCst);
+    }
     crate::ns::release(p);
     *p.zombie.lock() = Some(status);
     p.pid_head.wake(0);
@@ -231,13 +242,30 @@ fn process_exit(p: &Arc<Process>) {
     let parent = p.parent();
     if let Some(parent) = parent {
         signal::orphan_check(p, &parent);
-        notify_or_reap(p, &parent);
+        if !p.held.load(Ordering::SeqCst) {
+            notify_or_reap(p, &parent, matches!(tracer, Tracer::Parent));
+        }
+    }
+    if let Tracer::Other(first) = tracer
+        && !super::ptrace::tell_exit(&first, status)
+    {
+        release_held(p);
+    }
+}
+
+/// The tracer of ended `p` has waited for it, or is gone: its parent's turn.
+pub fn release_held(p: &Arc<Process>) {
+    if p.held.swap(false, Ordering::SeqCst)
+        && let Some(parent) = p.parent()
+    {
+        notify_or_reap(p, &parent, false);
     }
 }
 
 /// `p` became a zombie of `parent`: its exit signal. If that is SIGCHLD and the
-/// parent ignores it, or set SA_NOCLDWAIT, it is reaped.
-fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>) {
+/// parent ignores it, or set SA_NOCLDWAIT, it is reaped, unless the parent
+/// `traces` it.
+fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>, traces: bool) {
     let a = parent.sig.lock().actions[SIGCHLD as usize];
     // A parent that execed since is another program, perhaps with more
     // privileges than who chose the signal (do_notify_parent).
@@ -248,7 +276,7 @@ fn notify_or_reap(p: &Arc<Process>, parent: &Arc<Process>) {
     };
     let chld = sig == SIGCHLD;
     let ignored = chld && a.handler == signal::SIG_IGN;
-    if ignored || chld && a.flags & signal::SA_NOCLDWAIT != 0 {
+    if !traces && (ignored || chld && a.flags & signal::SA_NOCLDWAIT != 0) {
         parent.children.lock().retain(|c| c.pid != p.pid);
         if !ignored {
             signal::notify_exit(p, parent, sig, status_of(p));

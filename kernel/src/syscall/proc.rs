@@ -330,8 +330,6 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         *p.rlimits.lock() = *me.process.rlimits.lock();
         *p.exe.lock() = me.process.exe.lock().clone();
         *p.exe_live.lock() = me.process.exe_live.lock().clone();
-        p.nice
-            .store(me.process.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         *p.cred.lock() = *me.process.cred.lock();
         if new_user {
             crate::task::cred::enter_ns(&mut p.cred.lock());
@@ -342,12 +340,6 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             Ordering::Relaxed,
         );
         *p.ns.lock() = child_ns;
-        // SCHED_RESET_ON_FORK: the child starts with non-negative nice.
-        if me.sched.lock().0 & 0x4000_0000 != 0 && p.nice.load(Ordering::Relaxed) < 0 {
-            p.nice.store(0, Ordering::Relaxed);
-        }
-        p.ioprio
-            .store(me.process.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
         p.oom_score_adj.store(
             me.process.oom_score_adj.load(Ordering::Relaxed),
             Ordering::Relaxed,
@@ -444,6 +436,14 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     fpu.save();
     let child = new_task(kstack, tid, process.clone(), inner, &ctf, fpu);
     child.attrs.inherit(&me.attrs);
+    // SCHED_RESET_ON_FORK: the child starts with non-negative nice.
+    let reset = me.sched.lock().0 & 0x4000_0000 != 0;
+    let nice = me.nice.load(Ordering::Relaxed);
+    let nice = if reset { nice.max(0) } else { nice };
+    child.nice.store(nice, Ordering::Relaxed);
+    child
+        .ioprio
+        .store(me.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
     child
         .affinity
         .store(me.affinity.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1092,6 +1092,7 @@ pub fn sys_pidfd_send_signal(fd: i32, sig: i32, info: u64, flags: u32) -> KResul
             uid: w(20),
             value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
             poll: false,
+            times: (0, 0),
         })
     } else {
         None
@@ -1178,6 +1179,11 @@ fn look(
         // A zombie can only report exit. Counting it for a stop
         // or continue wait would sleep for an impossible event.
         if let Some(st) = *c.zombie.lock() {
+            if c.held.load(Ordering::SeqCst) {
+                // Its tracer's first, but it is there.
+                any = true;
+                continue;
+            }
             if exited {
                 return Some(Ok((c.pid, st)));
             }
@@ -1259,7 +1265,9 @@ fn wait_common(
         // Usage of the exited child (and its reaped children), reported even
         // with WNOWAIT; reaping and accounting happen only without it.
         let child = me.children.lock().iter().find(|c| c.pid == cpid).cloned();
-        if let Some(c) = &child {
+        // Or a tracee.
+        let ended = child.or_else(|| crate::task::find_process(cpid));
+        if let Some(c) = &ended {
             let t = crate::task::acct::process_times(c);
             let (cu, cs) = c.child_times.get();
             let rss = c.maxrss_kb.load(Ordering::Relaxed);
@@ -1276,6 +1284,8 @@ fn wait_common(
             if let Some(c) = child {
                 crate::task::acct::reaped(&me, &c);
                 unregister_process(cpid);
+            } else if let Some(p) = ended {
+                crate::task::exit::release_held(&p);
             }
         }
     }
@@ -1298,7 +1308,11 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> KResult<u64> {
     let target = if pid == 0 {
         me.clone()
     } else {
-        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
+        let (p, t) = crate::task::signal::by_number(pid as u32).ok_or(ESRCH)?;
+        if t.is_some_and(|t| t.tid() != p.pid) {
+            return Err(EINVAL);
+        }
+        p
     };
     if target.pid != me.pid && target.parent().is_none_or(|p| p.pid != me.pid) {
         return Err(ESRCH);
@@ -1326,7 +1340,7 @@ pub fn sys_getpgid(pid: i32) -> KResult<u64> {
     let p = if pid == 0 {
         current().process.clone()
     } else {
-        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
+        crate::task::signal::by_number(pid as u32).ok_or(ESRCH)?.0
     };
     Ok(crate::pidns::vnr(p.pgid()) as u64)
 }
@@ -1335,7 +1349,7 @@ pub fn sys_getsid(pid: i32) -> KResult<u64> {
     let p = if pid == 0 {
         current().process.clone()
     } else {
-        crate::pidns::find_process(pid as u32).ok_or(ESRCH)?
+        crate::task::signal::by_number(pid as u32).ok_or(ESRCH)?.0
     };
     Ok(crate::pidns::vnr(p.sid()) as u64)
 }
@@ -1413,7 +1427,9 @@ pub fn sys_unshare(flags: u64) -> KResult<u64> {
         if flags & crate::ns::CLONE_NEWNS != 0 {
             crate::ns::current().mnt.enter(&mut copy);
         }
-        i.fs = Arc::new(SpinLock::new(copy));
+        let old = core::mem::replace(&mut i.fs, Arc::new(SpinLock::new(copy)));
+        drop(i);
+        drop(old);
     }
     if flags & CLONE_FILES != 0 {
         let mut i = me.inner.lock();
@@ -1503,12 +1519,19 @@ pub fn sys_kcmp(pid1: i32, pid2: i32, ty: i32, idx1: u64, idx2: u64) -> KResult<
             Arc::as_ptr(&t2.fs()) as usize,
         ),
         KCMP_SIGHAND => (addr(p1), addr(p2)),
-        KCMP_IO | KCMP_SYSVSEM => {
-            let used = |p: &Process| match ty {
-                KCMP_IO => p.ioprio.load(Ordering::Relaxed) != 0,
-                _ => p.sem_undo.load(Ordering::Relaxed),
+        KCMP_IO => {
+            // A thread has an I/O context once it was given a priority.
+            let obj = |t: &Arc<Task>| match t.ioprio.load(Ordering::Relaxed) {
+                0 => 0,
+                _ => Arc::as_ptr(t) as usize,
             };
-            let obj = |p: &Process| if used(p) { addr(p) } else { 0 };
+            (obj(&t1), obj(&t2))
+        }
+        KCMP_SYSVSEM => {
+            let obj = |p: &Process| match p.sem_undo.load(Ordering::Relaxed) {
+                true => addr(p),
+                false => 0,
+            };
             if same(p1, p2) {
                 (0, 0)
             } else {

@@ -8204,6 +8204,49 @@ def register(test):
         '  0: -1 -1 0 -1 -1 -1 -1 -1 -1 1, open 0 -13 -13, printk -13',
         'TEST PASS printk',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # What SIGCHLD tells, whom it tells of a traced process, and signals by a thread's number. Output as Linux 7.0's.
+    test("childsig", "init=/tests/childsig", [
+        'case: times',
+        '  0: 17, time some, by waitid 0, usage 0.3 s',
+        '  1: 17, time some, by waitid 0, usage 0.3 s',
+        '  2: 17, time none, by waitid 0, usage 0.3 s',
+        '  stopped: code 5, time some',
+        '  goes on: code 6, time some',
+        "case: signals by a thread's number",
+        '  kill 0: 0, USR1: 0, got 1 by it',
+        '  rt_sigqueueinfo: 0, got 1 by it',
+        '  tkill: 0, got 1 by it',
+        '  tgkill with it as both: -3, group -3',
+        '  waitpid: -10, getpgid 1, getsid 1, setpgid -22, getpriority 0, sched_getscheduler 0, pidfd_open -2',
+        '  SIGKILL: 0  ; told: 17 code 2 status 9 by it',
+        "case: a tracer that isn't the parent",
+        '  tracer: 17 code 1 status 5 by it',
+        '  parent before: -11',
+        '  it waits: it 500',
+        '  tracer again: -11',
+        '  parent: code 1 by it  , then: -11',
+        '  it waits: 1',
+        'case: SIGCHLD ignored, by a tracer that is the parent',
+        '  seize 0, wait it 500  , told: 17 code 1 status 5 by it',
+        '  seize 0, wait it 500  , told: 17 code 1 status 5 by it',
+        'TEST PASS childsig',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Calls given the number of a thread that isn't its process's first. Output as Linux 7.0's.
+    test("bytid", "init=/tests/bytid", [
+        '  its own clocks: 0 0 0 22',
+        "  its priority: 0, then 7, the first's 0, its child's 7",
+        "case: by a thread's number",
+        '  getpgid 1, getsid 1, setpgid -22, as group -1',
+        "  prlimit 0, the process's 50",
+        "  capget 0, ioprio_set 0, get 3, the first's 0",
+        "  setpriority 0, get 5, the first's 0, the first's to 3: 0, get 5, the group's 3, all to 9: 0, get 9 9",
+        "  process_vm_readv 8 'before'",
+        "  clock_getcpuclockid 3, of the first 0, as a thread's -22",
+        '  kcmp 0, move_pages 0, get_robust_list 0',
+        '  cgroup.procs 0, moved, moved',
+        '  fcntl owner 0',
+        'TEST PASS bytid',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # A signal ends a process while another of its threads makes threads: none is left. Output as Linux 7.0's.
     test("clonekill", "init=/tests/clonekill", [
         '  signal 9: 0 left, 0 with another status',

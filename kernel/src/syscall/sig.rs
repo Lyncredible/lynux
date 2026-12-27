@@ -238,7 +238,7 @@ fn tkill(tgid: i32, tid: i32, sig: u32) -> KResult<u64> {
 /// caller's siginfo (si_code, si_pid, si_uid, si_value). Only kernel-like
 /// codes (>= 0, SI_TKILL) are refused, and only toward others (as Linux).
 pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KResult<u64> {
-    use crate::task::signal::{SI_TKILL, Sender, init_drops, send_process_info, send_thread_info};
+    use crate::task::signal::{SI_TKILL, Sender, init_drops, send_process_via, send_thread_info};
     let b: [u8; 32] = uaccess::read(uinfo)?;
     let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let info = Sender {
@@ -247,6 +247,7 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
         uid: w(20),
         value: u64::from_le_bytes(b[24..32].try_into().unwrap()),
         poll: false,
+        times: (0, 0),
     };
     // Linux's order: the ids (rt_tgsigqueueinfo), the self-only si_code
     // rule against the caller's own thread id, the target (ESRCH), then
@@ -259,15 +260,18 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
     if (info.code >= 0 || info.code == SI_TKILL) && tid.unwrap_or(tgid) != own {
         return Err(EPERM);
     }
-    let (proc_, thread) = match tid {
+    let (proc_, thread, via) = match tid {
         Some(tid) => {
             let t = crate::pidns::find_task(tid as u32).ok_or(ESRCH)?;
             if crate::pidns::vnr(t.pid()) != tgid as u32 {
                 return Err(ESRCH);
             }
-            (t.process.clone(), Some(t))
+            (t.process.clone(), Some(t), None)
         }
-        None => (crate::pidns::find_process(tgid as u32).ok_or(ESRCH)?, None),
+        None => {
+            let (p, via) = crate::task::signal::by_number(tgid as u32).ok_or(ESRCH)?;
+            (p, None, via)
+        }
     };
     if sig > 64 {
         return Err(EINVAL);
@@ -280,7 +284,7 @@ pub fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> KR
     }
     match thread {
         Some(t) => send_thread_info(&t, sig, Some(info))?,
-        None => send_process_info(&proc_, sig, Some(info))?,
+        None => send_process_via(&proc_, via.as_ref(), sig, Some(info))?,
     }
     Ok(0)
 }
