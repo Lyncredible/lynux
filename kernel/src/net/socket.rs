@@ -860,8 +860,9 @@ fn retrans_to_secs(mut n: u8) -> i32 {
 
 /// Whether a TCP socket in this state takes `v` for option `name`, given in
 /// `len` bytes. Repair mode, MD5 and AO keys and ULPs: not here.
-fn check_tcp(st: &St, name: i32, v: i32, len: usize) -> KResult<()> {
-    let connected = st.remote.is_some() && !st.listening;
+/// `over`: its connection has ended.
+fn check_tcp(st: &St, over: bool, name: i32, v: i32, len: usize) -> KResult<()> {
+    let connected = st.remote.is_some() && !st.listening && !over;
     let closed = !connected && !st.listening;
     // A structure at least that long: there is no such option.
     let keyed = |size| Err(if len < size { EINVAL } else { ENOPROTOOPT });
@@ -3656,7 +3657,14 @@ impl SocketOps for InetSocket {
             .unwrap_or(0);
         let mut st = self.st.lock();
         if level == IPPROTO_TCP && self.stream {
-            check_tcp(&st, name, iv, val.len())?;
+            let over = |h| {
+                self.ns.with(|s| {
+                    let t = s.sockets.get::<tcp::Socket>(h).state();
+                    matches!(t, tcp::State::Closed | tcp::State::TimeWait)
+                })
+            };
+            let over = st.remote.is_some() && st.handle.is_none_or(over);
+            check_tcp(&st, over, name, iv, val.len())?;
         }
         match (level, name) {
             (IPPROTO_TCP, _) if !self.stream => return Err(EOPNOTSUPP),

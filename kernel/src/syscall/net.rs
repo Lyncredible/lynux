@@ -996,13 +996,22 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
         // The argument comes before the name (do_tcp_setsockopt).
         match name {
             13 | 31 if len > 0 => _ = uaccess::read::<u8>(val)?, // TCP_CONGESTION, TCP_ULP
-            33 if matches!(len, 16 | 32) => {}                   // TCP_FASTOPEN_KEY
+            33 if matches!(len, 16 | 32) => _ = uaccess::read::<u8>(val)?, // TCP_FASTOPEN_KEY
             13 | 31 | 33 => return Err(EINVAL),
             _ if len < 4 => return Err(EINVAL),
             _ => _ = uaccess::read::<i32>(val)?,
         }
     }
+    use crate::net::{ipopts, optnames};
+    let ip = matches!(level, 0 | 17 | 41 | 58 | 255) && optnames::is_inet(ops(&f));
+    if ip {
+        ipopts::before(ops(&f), level, name, val, len)?;
+    }
     check_name(&f, true, level, name, len as i32)?;
+    let arg = match ip {
+        true => ipopts::argument(level, name, val, len)?,
+        false => None,
+    };
     if crate::net::timeout::Tstamp::is_option(level, name) {
         if (len as i32) < 4 {
             return Err(EINVAL);
@@ -1028,7 +1037,9 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
     if level == SOL_SOCKET && (len as i32) < if name == SO_BINDTODEVICE { 0 } else { 4 } {
         return Err(EINVAL);
     }
-    let v = if val != 0 || level == SOL_SOCKET && len > 0 {
+    let v = if let Some(v) = arg {
+        v
+    } else if val != 0 || level == SOL_SOCKET && len > 0 {
         // The longest option: MCAST_MSFILTER with its ten sources.
         uaccess::read_vec(val, (len as usize).min(144 + 10 * 128))?
     } else {
@@ -1040,6 +1051,10 @@ pub fn sys_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> KRe
     } else {
         None
     };
+    let shared = shared.or_else(|| match ip {
+        true => ipopts::set(ops(&f), level, name, &v),
+        false => None,
+    });
     shared.unwrap_or_else(|| ops(&f).setsockopt(level, name, &v))?;
     ops(&f).options_changed();
     Ok(0)
@@ -1141,13 +1156,28 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
                 .to_le_bytes()
                 .to_vec()
         }
-        None => ops(&f).getsockopt(level, name)?,
+        None => {
+            let ip = matches!(level, 0 | 17 | 41) && crate::net::optnames::is_inet(ops(&f));
+            let own = match ip {
+                true => {
+                    let len: i32 = uaccess::read(lenp)?;
+                    crate::net::ipopts::get(ops(&f), level, name, len.max(0) as usize)
+                }
+                false => None,
+            };
+            own.unwrap_or_else(|| ops(&f).getsockopt(level, name))?
+        }
     };
     let len: u32 = uaccess::read(lenp)?;
     if level == 6 && (len as i32) < 0 {
         return Err(EINVAL);
     }
-    let n = (len as usize).min(v.len());
+    let mut n = (len as usize).min(v.len());
+    // But IP_MULTICAST_IF.
+    if (level, name != 32) == (0, true) && (1..4).contains(&len) && v.len() == 4 && v[1..] == [0; 3]
+    {
+        n = 1; // ip_getsockopt: a byte
+    }
     uaccess::write_bytes(val, &v[..n])?;
     uaccess::write::<u32>(lenp, n as u32)?;
     Ok(0)

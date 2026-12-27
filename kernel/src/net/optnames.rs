@@ -70,6 +70,7 @@ pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()>
             ip6_get(name) || raw && matches!(name, 7 | 36) || !raw && proto == 6 && name == 6
         }),
         // ICMP_FILTER, ICMPV6_FILTER and IPV6_CHECKSUM.
+        255 if raw && !v6 && proto != 1 && name == 1 => Err(EOPNOTSUPP),
         255 if raw && !v6 => there(proto == 1 && name == 1),
         58 if raw && v6 => there(proto == 58 && name == 1),
         255 if raw => there(matches!(name, 7 | 36)),
@@ -79,8 +80,21 @@ pub fn check(s: &dyn SocketOps, set: bool, level: i32, name: i32) -> KResult<()>
     }
 }
 
+pub fn is_inet(s: &dyn SocketOps) -> bool {
+    matches!(domain(s), AF_INET | AF_INET6)
+}
+
+/// Whether its SO_TYPE is `ty`.
+pub fn is_type(s: &dyn SocketOps, ty: i32) -> bool {
+    own(s, SO_TYPE) == ty
+}
+
 pub fn is_tcp(s: &dyn SocketOps) -> bool {
-    matches!(domain(s), AF_INET | AF_INET6) && own(s, SO_TYPE) == 1 && own(s, SO_PROTOCOL) == 6
+    is_inet(s) && is_type(s, 1) && own(s, SO_PROTOCOL) == 6
+}
+
+pub fn is_udp(s: &dyn SocketOps) -> bool {
+    is_inet(s) && is_type(s, 2) && own(s, SO_PROTOCOL) == 17
 }
 
 fn own(s: &dyn SocketOps, name: i32) -> i32 {

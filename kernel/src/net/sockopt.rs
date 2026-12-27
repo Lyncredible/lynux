@@ -152,6 +152,8 @@ impl Header {
 
 pub struct Opts {
     pub(super) vals: SpinLock<Vals>,
+    /// IP, IPv6 and UDP options kept without effect: level, name (ipopts).
+    kept: SpinLock<alloc::collections::BTreeMap<(i32, i32), Vec<u8>>>,
     cookie: AtomicU64,
     /// SO_SNDBUF and SO_RCVBUF it was made with, but TCP's.
     bufs: (i64, i64),
@@ -165,6 +167,7 @@ impl Default for Opts {
     fn default() -> Opts {
         Opts {
             vals: Default::default(),
+            kept: Default::default(),
             cookie: AtomicU64::new(0),
             bufs: (
                 WMEM_DEFAULT.load(Ordering::Relaxed),
@@ -183,6 +186,15 @@ impl Default for Opts {
 }
 
 impl Opts {
+    pub fn keep(&self, level: i32, name: i32, v: Vec<u8>) {
+        self.kept.lock().insert((level, name), v);
+    }
+    pub fn kept(&self, level: i32, name: i32) -> Option<Vec<u8>> {
+        self.kept.lock().get(&(level, name)).cloned()
+    }
+    pub fn forget(&self, level: i32, name: i32) {
+        self.kept.lock().remove(&(level, name));
+    }
     /// SO_PASSCRED, SO_PASSPIDFD, SO_INQ: off unless set.
     pub fn on(&self, name: i32) -> bool {
         self.get(name).unwrap_or(0) != 0
