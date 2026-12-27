@@ -3,12 +3,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <linux/perf_event.h>
 #include <linux/time_types.h>
 #include <stdio.h>
 #include <string.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -73,6 +75,22 @@ int main(void) {
             if (k != 1) close(p[1]), after(20), got("closed");
             put(IORING_OP_ASYNC_CANCEL, p[0], 0, 0, 0, IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL, 8), enter(1, 0), after(5), got("all cancelled"), close(p[0]);
         }
+    }
+    for (int k = 0; k < 6; k++) {
+        printf("case: a perf event%s%s\n", (char *[]){"", ", multishot", ", two polls"}[k % 3], k > 2 ? ", DEFER_TASKRUN" : "");
+        close(fd), memset(&q, 0, sizeof q), q.flags = k > 2 ? IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN : 0;
+        fd = syscall(SYS_io_uring_setup, 16, &q), g = mmap(0, 8192, 3, MAP_SHARED, fd, 0), s = mmap(0, 4096, 3, MAP_SHARED, fd, IORING_OFF_SQES);
+        struct perf_event_attr a = {.type = PERF_TYPE_SOFTWARE, .size = sizeof a, .config = PERF_COUNT_SW_PAGE_FAULTS, .sample_period = 1, .sample_type = PERF_SAMPLE_IP, .wakeup_events = 1, .disabled = 1, .exclude_kernel = 1, .exclude_hv = 1};
+        int e = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+        void *m = mmap(0, 3 * 4096, 3, MAP_SHARED, e, 0);
+        printf("  open %d map %d\n", e >= 0, m != MAP_FAILED);
+        for (int i = 1; i < 2 + (k % 3 == 2); i++) put(IORING_OP_POLL_ADD, e, 0, k % 3 == 1 ? IORING_POLL_ADD_MULTI : 0, 0, POLLIN, i), enter(1, 0);
+        got("wait");
+        for (int i = 0; i < 2; i++) {
+            char *f = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            ioctl(e, PERF_EVENT_IOC_ENABLE, 0), *f = 1, ioctl(e, PERF_EVENT_IOC_DISABLE, 0), after(5), got("a fault");
+        }
+        close(e), munmap(m, 3 * 4096);
     }
     puts("TEST PASS uringorder");
 }
