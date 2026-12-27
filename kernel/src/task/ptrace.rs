@@ -432,7 +432,8 @@ pub fn event(tf: &mut TrapFrame, ev: u32, msg: u64) {
     stop(tf, st, notice(SIGTRAP, ev << 8 | SIGTRAP), false);
 }
 
-fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
+/// False if the tracer has ended.
+fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) -> bool {
     {
         let mut s = t.ptrace.st.lock();
         s.tracer = Arc::downgrade(tracer);
@@ -445,9 +446,21 @@ fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
     }
     t.ptrace.sys.store(false, Ordering::Relaxed);
     t.ptrace.traced.store(true, Ordering::Relaxed);
-    tracer.tracees.lock().push(t.clone());
+    let ended = {
+        let mut v = tracer.tracees.lock();
+        let ended = tracer.traces_no_more.load(Ordering::Relaxed);
+        if !ended {
+            v.push(t.clone());
+        }
+        ended
+    };
+    if ended {
+        detach(t, 0);
+        return false;
+    }
     // One in a stop has it told to the tracer.
     signal::rejoin_stop(t);
+    true
 }
 
 fn resume(t: &Arc<Task>, r: Resume) {
@@ -507,7 +520,9 @@ pub fn on_clone(child: &Arc<Task>, flags: u64, sig: u32) -> Option<u32> {
     if opts & opt == 0 {
         return None;
     }
-    attach(child, &tracer, seized, opts);
+    if !attach(child, &tracer, seized, opts) {
+        return None;
+    }
     if seized {
         child.ptrace.st.lock().start_stop = true;
     } else {
@@ -635,7 +650,12 @@ pub fn tell_exit(t: &Task, status: i32) -> bool {
 
 /// The tracer exited: detach (or kill, with PTRACE_O_EXITKILL) its tracees.
 pub fn tracer_exited(p: &Process) {
-    let v = core::mem::take(&mut *p.tracees.lock());
+    let v = {
+        let mut v = p.tracees.lock();
+        // Those not let go yet may still make children.
+        p.traces_no_more.store(true, Ordering::Relaxed);
+        core::mem::take(&mut *v)
+    };
     for t in v {
         if t.ptrace.st.lock().options & O_EXITKILL != 0 {
             signal::send_thread(&t, SIGKILL);

@@ -80,6 +80,7 @@ pub fn sys_clock_gettime(id: i32, tp: u64) -> KResult<u64> {
 
 pub fn sys_clock_getres(id: i32, tp: u64) -> KResult<u64> {
     clock_ns(id)?;
+    process_clock(id)?;
     if tp != 0 {
         // The _COARSE clocks tick (TICK_NSEC); the rest are high-resolution.
         let res = if matches!(id, 5 | 6) {
@@ -90,6 +91,16 @@ pub fn sys_clock_getres(id: i32, tp: u64) -> KResult<u64> {
         put_ts(tp, res)?;
     }
     Ok(0)
+}
+
+/// A process's CPU clock takes the number of a thread that isn't the first
+/// for reading only.
+fn process_clock(id: i32) -> KResult<()> {
+    let pid = (!(id >> 3)) as u32;
+    if id < 0 && id & 7 < 3 && pid != 0 && crate::pidns::find_process(pid).is_none() {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 /// settimeofday's timezone (minutes west, DST type), reported back.
@@ -801,10 +812,7 @@ fn cpu_sleep_until(id: i32, target: u64, abs: bool, rem: u64) -> KResult<u64> {
     let mine = pid == 0
         || crate::pidns::find_process(pid)
             .is_some_and(|p| alloc::sync::Arc::ptr_eq(&p, &current().process));
-    // Only reading takes the number of a thread that isn't the first.
-    if id < 0 && id & 4 == 0 && pid != 0 && crate::pidns::find_process(pid).is_none() {
-        return Err(EINVAL);
-    }
+    process_clock(id)?;
     let own0 = own();
     loop {
         // A task gone since is no longer a clock to wait on.

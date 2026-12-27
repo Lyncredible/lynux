@@ -123,7 +123,7 @@ pub fn do_exit_thread() -> ! {
         p.nice
             .store(t.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         p.ioprio
-            .store(t.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+            .store(t.ioprio.lock().load(Ordering::Relaxed), Ordering::Relaxed);
     }
     unregister_task(t);
     // An execing thread awaits the group's other threads here.

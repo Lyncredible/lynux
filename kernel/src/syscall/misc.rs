@@ -510,8 +510,12 @@ impl PrioTarget {
     fn nice(&self) -> &core::sync::atomic::AtomicI32 {
         self.1.as_ref().map_or(&self.0.nice, |t| &t.nice)
     }
-    fn ioprio(&self) -> &core::sync::atomic::AtomicU32 {
-        self.1.as_ref().map_or(&self.0.ioprio, |t| &t.ioprio)
+    fn ioprio(&self) -> Arc<core::sync::atomic::AtomicU32> {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        match &self.1 {
+            Some(t) => t.ioprio.lock().clone(),
+            None => Arc::new(AtomicU32::new(self.0.ioprio.load(Relaxed))),
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use crate::uaccess;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_FS: u64 = 0x200;
@@ -26,6 +26,7 @@ pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 const CLONE_DETACHED: u64 = 0x400000;
+const CLONE_IO: u64 = 0x8000_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 // clone3 only:
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
@@ -441,9 +442,14 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     let nice = me.nice.load(Ordering::Relaxed);
     let nice = if reset { nice.max(0) } else { nice };
     child.nice.store(nice, Ordering::Relaxed);
-    child
-        .ioprio
-        .store(me.ioprio.load(Ordering::Relaxed), Ordering::Relaxed);
+    // An I/O context is there to share once a priority was set.
+    let io = me.ioprio.lock().clone();
+    let prio = io.load(Ordering::Relaxed);
+    *child.ioprio.lock() = if flags & CLONE_IO != 0 && prio != 0 {
+        io
+    } else {
+        Arc::new(AtomicU32::new(prio))
+    };
     child
         .affinity
         .store(me.affinity.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1521,9 +1527,12 @@ pub fn sys_kcmp(pid1: i32, pid2: i32, ty: i32, idx1: u64, idx2: u64) -> KResult<
         KCMP_SIGHAND => (addr(p1), addr(p2)),
         KCMP_IO => {
             // A thread has an I/O context once it was given a priority.
-            let obj = |t: &Arc<Task>| match t.ioprio.load(Ordering::Relaxed) {
-                0 => 0,
-                _ => Arc::as_ptr(t) as usize,
+            let obj = |t: &Arc<Task>| {
+                let io = t.ioprio.lock().clone();
+                match io.load(Ordering::Relaxed) {
+                    0 => 0,
+                    _ => Arc::as_ptr(&io) as usize,
+                }
             };
             (obj(&t1), obj(&t2))
         }

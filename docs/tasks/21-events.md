@@ -33,7 +33,7 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
   `childsig`). Any thread's number names its process for kill, prlimit,
   getpgid, cgroup.procs and the like; nice values and I/O priorities are
   per thread (test `bytid`).
-- [ ] /proc/TID of a thread that isn't the first (unlisted on Linux).
+- [x] /proc/TID of a thread that isn't the first, unlisted (test `proctid`).
 - [x] Credentials: per-process real/effective/saved/fs uid and gid with the
   Linux set*id rules, PR_SET_DUMPABLE, auxv/`/proc/<pid>/status` ids.
   pidfd_getfd, process_vm_* and ptrace attach require privilege or matching
