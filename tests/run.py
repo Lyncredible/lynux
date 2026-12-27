@@ -45,7 +45,8 @@ TESTS = {}
 
 
 def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=None,
-         fixture=None, live=False, disks=(), boots=1, mem=None, cpus=None):
+         fixture=None, live=False, disks=(), boots=1, mem=None, cpus=None,
+         any_order=False):
     """`script`: list of (wait_for, send) pairs for interactive tests; the
     console output must contain `wait_for` (after the previous match) before
     `send` is typed: on the serial console, or for ("keys", text) on the
@@ -59,12 +60,13 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     as $IMG, or None) runs before boot and `check` after the last boot (non-zero
     exit fails the test). `boots`: boot count; each boot must pass (persistence),
     with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT. `mem`: QEMU memory size
-    (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2)."""
+    (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2).
+    `any_order`: the `expect` lines may come in any order."""
     if name in TESTS:
         raise ValueError("duplicate test name: %s" % name)
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
                        timeout=timeout, needs=needs, script=script, fixture=fixture, live=live,
-                       disks=list(disks), boots=boots, mem=mem, cpus=cpus)
+                       disks=list(disks), boots=boots, mem=mem, cpus=cpus, any_order=any_order)
 
 
 test("boot", "test=boot", ["TEST PASS boot"])
@@ -196,7 +198,15 @@ def boot_test(name, t, verbose, initrd):
             server.wait()
     dt = time.time() - start
     missing = [e for e in t["expect"] if e not in out]
-    ok = ok and not missing
+    # In order: a line that another case prints too doesn't count for this one.
+    late, at = None, 0
+    for i, e in enumerate([] if missing or t["any_order"] else t["expect"]):
+        found = out.find(e, at)
+        if found < 0:
+            late = (i, e)
+            break
+        at = found + len(e)
+    ok = ok and not missing and not late
     for (size, _, check), img in zip(t["disks"], imgs):
         if ok and check:
             r = subprocess.run(check, shell=True, env=dict(os.environ, IMG=img), capture_output=True, text=True)
@@ -206,6 +216,8 @@ def boot_test(name, t, verbose, initrd):
     msg = "%.1fs exit=%s" % (dt, code)
     if missing:
         msg += " missing=%r" % missing
+    if late:
+        msg += " not in order from line %d on: %r" % late
     if verbose or not ok:
         # Printed with the result, as tests run in parallel.
         msg += "\n" + out[-int(os.environ.get("LYNUX_TAIL", "6000")):]
