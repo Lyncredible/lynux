@@ -8040,6 +8040,38 @@ def register(test):
         '  name fd00::4',
         'TEST PASS goneaddr',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # How soon a FIN is acknowledged, and TCP_QUICKACK after one. Output as Linux 7.0's.
+    test("finack", "init=/tests/finack", [
+        'case: new, FIN alone',
+        '  . 1>1 (states 5 8), . 1>1, . 1>1, . 1>1',
+        'case: new, FIN after data',
+        '  d 1>0 (states 4 8), d 1>0, d 1>0, d 1>0',
+        'case: no quick ACKs left, FIN alone',
+        '  d 1>0 (states 4 8), d 1>0, d 1>0, d 1>0',
+        'case: no quick ACKs left, FIN after data',
+        '  . 1>0 (states 4 8), . 1>0, . 1>0, . 1>0',
+        'case: a conversation, FIN alone',
+        '  d 0>0 (states 4 8), d 0>0, d 0>0, d 0>0',
+        'case: a conversation, FIN after data',
+        '  . 0>0 (states 4 8), . 0>0, . 0>0, . 0>0',
+        'case: new, FIN alone, the other side closed before',
+        '  . 1>1 (states 7 7), . 1>1, . 1>1, . 1>1',
+        'case: new, FIN after data, the other side closed before',
+        '  . 1>1 (states 7 7), . 1>1, . 1>1, . 1>1',
+        'case: no quick ACKs left, FIN alone, the other side closed before',
+        '  . 1>1 (states 7 7), . 1>1, . 1>1, . 1>1',
+        'case: no quick ACKs left, FIN after data, the other side closed before',
+        '  . 1>1 (states 7 7), . 1>1, . 1>1, . 1>1',
+        'case: a conversation, FIN alone, the other side closed before',
+        '  . 0>0 (states 7 7), . 0>0, . 0>0, . 0>0',
+        'case: a conversation, FIN after data, the other side closed before',
+        '  . 0>0 (states 7 7), . 0>0, . 0>0, . 0>0',
+        'case: TCP_QUICKACK 2 with unread data, then read',
+        '  1: 1120/1 1120/1 1120/1 1120/1 1120/1 1120/1 ',
+        '  2: 1120/0 1120/0 1120/0 1120/0 1120/0 1120/0 ',
+        '  3: 1120/1 1120/1 1120/1 1120/1 1120/1 1120/1 ',
+        'TEST PASS finack',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # When TCP segments are acknowledged: at once, after a while, or once read. Output as Linux 7.0's.
     test("quickack", "init=/tests/quickack", [
         'case: one way, read',

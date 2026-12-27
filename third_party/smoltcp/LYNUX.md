@@ -104,6 +104,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
 - `src/socket/tcp.rs`: a connection outlives its local address.
 - `src/socket/tcp.rs`: `Acks`, when data is acknowledged (quick ACKs, a delay
   that adapts, or once all was read), as Linux does.
+  The unit tests `test_delayed_ack*` still expect 10 ms.
 - `src/socket/{mod,tcp,udp,raw}.rs`: `events`, what happened to a socket, for
   epoll; `has_room` and `full`, when a TCP socket polls as writable.
 
