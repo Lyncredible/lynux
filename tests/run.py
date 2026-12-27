@@ -3,7 +3,7 @@
 
 Usage: tests/run.py [-k PATTERN[,PATTERN...]] [--changed [BASE]] [-j JOBS] [-v]
 """
-import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, time
+import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile, time
 import suites
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
@@ -16,7 +16,7 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 
 # Tests that need the machine to themselves: they measure time or CPU use, or
 # take gigabytes. The others run in parallel.
-ALONE = {"fatalsig", "uringfull", "quickack", "finack", "cork", "highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
+ALONE = {"fatalsig", "unixqueue", "uringfull", "quickack", "finack", "cork", "highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
          "cgroup-tools", "tcprto", "tcpsysctl", "tcptail", "tcptw",
          "neighload", "keepcnt", "uringcancel"}
 
@@ -327,7 +327,9 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
             os.unlink(qmp_path)
         cmd = cmd + ["-qmp", "unix:%s,server=on,wait=off" % qmp_path]
     qmp = None
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    # QEMU's own messages go after the output: one could split a line of it.
+    said = tempfile.TemporaryFile()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, env=env)
     buf = bytearray()
     cond = threading.Condition()
 
@@ -373,7 +375,8 @@ def run_qemu(cmd, timeout, script, env=None, name="qemu"):
         p.wait()
         code = "timeout"
     th.join(5)
-    return buf.decode("utf-8", "replace"), code
+    said.seek(0)
+    return (buf + said.read()).decode("utf-8", "replace"), code
 
 
 def main(argv=None):
