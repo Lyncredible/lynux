@@ -1548,7 +1548,12 @@ impl InetSocket {
 
     /// Where IPv4 multicast to `group` goes out: the interface (by
     /// IP_MULTICAST_IF, else the route) and the source address.
-    fn mc_out(&self, group: Ipv4Addr, bound: Option<IpAddress>) -> KResult<(u32, Ipv4Addr)> {
+    fn mc_out(
+        &self,
+        group: Ipv4Addr,
+        bound: Option<IpAddress>,
+        oif: u32,
+    ) -> KResult<(u32, Ipv4Addr)> {
         let (ifindex, ifaddr) = {
             let m = self.mc.st.lock();
             (m.ifindex, m.ifaddr)
@@ -1558,7 +1563,10 @@ impl InetSocket {
             (0, Some(a)) if ifaddr.is_unspecified() => self.ns.owner(a),
             _ => None,
         };
-        let dev = own.or_else(|| self.ns.mc_dev(group, ifaddr, ifindex));
+        let dev = match oif {
+            0 => own.or_else(|| self.ns.mc_dev(group, ifaddr, ifindex)),
+            _ => Some(self.ns.route(group, oif)?.oif),
+        };
         let dev = dev.ok_or(ENETUNREACH)?;
         let src = match bound {
             Some(IpAddress::Ipv4(a)) if !a.is_multicast() => a,
@@ -1599,7 +1607,7 @@ impl InetSocket {
             };
             (ctl.oif, src)
         } else {
-            self.mc_out(group, bound)?
+            self.mc_out(group, bound, 0)?
         };
         // An IP_TTL control message counts for multicast too.
         let (ttl, mc_loop) = {
@@ -1919,6 +1927,9 @@ impl InetSocket {
         if let (IpAddress::Ipv4(_), Some(IpAddress::Ipv4(a))) = (dest.addr, ctl.src.or(bound)) {
             self.ns.check_own4(a)?;
         }
+        if let (IpAddress::Ipv4(a), true) = (dest.addr, ctl.oif != 0) {
+            self.ns.route(a, ctl.oif)?; // up
+        }
         if let IpAddress::Ipv4(g) = dest.addr
             && g.is_multicast()
         {
@@ -1926,7 +1937,7 @@ impl InetSocket {
                 return Err(e);
             }
             let dev = match ctl.oif {
-                0 => self.mc_out(g, ctl.src.or(bound))?.0,
+                0 => self.mc_out(g, ctl.src.or(bound), 0)?.0,
                 dev => dev,
             };
             fits(self.ns.dev_mtu(dev, true))?;
@@ -3054,7 +3065,7 @@ impl SocketOps for InetSocket {
                     };
                     match ep.addr {
                         IpAddress::Ipv4(g) if g.is_multicast() && !self.v6 => {
-                            self.mc_out(g, src)?;
+                            self.mc_out(g, src, self.dev())?;
                         }
                         _ if self.broadcast(ep.addr, 0, src)?.is_some() => {}
                         IpAddress::Ipv6(_) => {}
@@ -3081,7 +3092,7 @@ impl SocketOps for InetSocket {
             let bound = self.st.lock().saddr;
             let many = match remote.map(|r| r.addr) {
                 Some(IpAddress::Ipv4(g)) if g.is_multicast() && !self.v6 => {
-                    Some(self.mc_out(g, bound)?.1)
+                    Some(self.mc_out(g, bound, self.dev())?.1)
                 }
                 Some(IpAddress::Ipv4(_)) => {
                     let f = self.flow(&self.st.lock(), remote.unwrap(), self.dev());
