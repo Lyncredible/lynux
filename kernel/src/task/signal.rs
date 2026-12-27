@@ -582,9 +582,14 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
     }
-    // One that waits for it in sigtimedwait doesn't end by it.
+    // One that waits for it in sigtimedwait, or did when picked, doesn't end by
+    // it: at any time it has it blocked by one of the two.
     let ends = |t: &Arc<Task>| {
-        wants(t, sig) && (sig == SIGKILL || t.inner.lock().real_blocked & bit(sig) == 0)
+        wants(t, sig)
+            && (sig == SIGKILL || {
+                let i = t.inner.lock();
+                (i.sigmask | i.real_blocked) & bit(sig) == 0
+            })
     };
     let taken = match to {
         Some(t) => ends(t),

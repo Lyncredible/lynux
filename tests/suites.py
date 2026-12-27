@@ -8555,6 +8555,8 @@ def register(test):
         '  INT by tgkill from outside: 200',
         '  TERM by kill from inside: f00',
         '  INT by tgkill from inside: 200',
+        'case: many short waits, and signals all the while',
+        '  died 0 times',
         'case: not one it waits for',
         '  -4, a handler ran 1',
         '  its mask after: USR1 1, USR2 0',

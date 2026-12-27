@@ -69,6 +69,18 @@ int main() {
         if (i < 4) usleep(100000), i < 2 ? kill(k, sig) : syscall(SYS_tgkill, k, k, sig);
         int st; waitpid(k, &st, 0); printf("  %s by %s from %s: %x\n", sigabbrev_np(sig), i == 2 || i == 3 || i == 5 ? "tgkill" : "kill", i > 3 ? "inside" : "outside", st);
     }
+    puts("case: many short waits, and signals all the while");
+    fflush(stdout);
+    int died = 0; struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        sigset_t m; sigemptyset(&m), sigaddset(&m, SIGTERM), signal(SIGTERM, SIG_DFL), pthread_sigmask(SIG_BLOCK, &m, 0);
+        int k = fork(), st;
+        if (!k) for (unsigned i = 0;; i++) { struct timespec t = {0, 1 + i % 40 * 500}; sigtimedwait(&m, 0, &t); }
+        for (int i = 0; i < 20000 && k; i++) if (kill(k, SIGTERM), !(i & 63) && waitpid(k, &st, WNOHANG) == k) died++, k = 0;
+        if (k) kill(k, SIGKILL), waitpid(k, 0, 0);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+    } while (t1.tv_sec < t0.tv_sec + 3);
+    printf("  died %d times\n", died);
     puts("case: not one it waits for");
     on(SIGUSR2, h, 0), byh = 0, pthread_create(&c, 0, killer, (void *)SIGUSR2), pthread_sigmask(SIG_UNBLOCK, 0, 0);
     { sigset_t m; sigfillset(&m), sigdelset(&m, SIGUSR2); pthread_sigmask(SIG_SETMASK, &m, 0); }
