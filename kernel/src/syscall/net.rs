@@ -271,8 +271,7 @@ fn send_iov(
     use super::fs::{MESSAGE, by_message, gather};
     let total: u64 = iov.iter().map(|x| x.1).sum();
     if total <= MESSAGE as u64 {
-        let data = gather(f, iov).inspect_err(|_| ops(f).bad_buffer())?;
-        return send_anc(f, &data, flags, to, anc);
+        return send_anc(f, &gather(f, iov)?, flags, to, anc);
     }
     if by_message(f) {
         return Err(EMSGSIZE);

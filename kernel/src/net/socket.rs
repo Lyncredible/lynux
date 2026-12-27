@@ -1092,6 +1092,8 @@ struct Corked {
     ctl: SendCtl,
     flags: u32,
     data: Vec<u8>,
+    /// The socket was connected to another family since: it goes nowhere.
+    lost: bool,
 }
 
 /// What a UDP receive learned about its datagram, kept with that receive
@@ -1772,10 +1774,10 @@ impl InetSocket {
         let hold = {
             let mut c = self.cork.lock();
             let hold = c.on || flags & MSG_MORE != 0;
-            if !self.v6 && flags & MSG_OOB != 0 {
-                return Err(EOPNOTSUPP);
-            }
             if let Some(p) = c.pending.as_mut() {
+                if flags & MSG_OOB != 0 && matches!(p.dest.addr, IpAddress::Ipv4(_)) {
+                    return Err(EOPNOTSUPP);
+                }
                 // Wherever this one was to go.
                 if p.data.len() + buf.len() > longest(p.dest) {
                     c.pending = None;
@@ -1818,6 +1820,9 @@ impl InetSocket {
         };
         // IPv4 counts the IP header in its 16-bit length. IPv6 does not.
         let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
+        if !v6 && flags & MSG_OOB != 0 {
+            return Err(EOPNOTSUPP);
+        }
         if buf.len() > 0xffff && !v6 {
             return Err(EMSGSIZE);
         }
@@ -1836,13 +1841,19 @@ impl InetSocket {
         if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
-        self.send_lost(0)?; // bound
-        self.cork.lock().pending = Some(Corked {
+        self.send_lost(0, false)?; // bound
+        let mut c = self.cork.lock();
+        if c.pending.is_some() {
+            // Another thread's meanwhile.
+            return Err(EINVAL);
+        }
+        c.pending = Some(Corked {
             dest,
             scope,
             ctl,
             flags,
             data: buf.to_vec(),
+            lost: false,
         });
         Ok(buf.len())
     }
@@ -1852,6 +1863,9 @@ impl InetSocket {
         let Some(mut p) = self.cork.lock().pending.take() else {
             return Ok(());
         };
+        if p.lost {
+            return Ok(());
+        }
         if matches!(p.dest.addr, IpAddress::Ipv4(_)) && !p.ctl.mc_ttl {
             // Today's.
             p.ctl.ttl = self.send_ctl(false, &[])?.ttl;
@@ -1861,7 +1875,7 @@ impl InetSocket {
     }
 
     /// Send a datagram; `late`: held back before, so a shutdown since then
-    /// doesn't stop it.
+    /// doesn't stop it, nor does an error.
     fn udp_out(
         &self,
         buf: &[u8],
@@ -1872,6 +1886,10 @@ impl InetSocket {
         late: bool,
     ) -> KResult<usize> {
         let v6 = matches!(dest.addr, IpAddress::Ipv6(_));
+        if (ctl.src).is_some_and(|a| matches!(a, IpAddress::Ipv6(_)) != v6) {
+            return Err(EINVAL);
+        }
+        let pending = || (!late).then(|| self.errors.take()).flatten();
         let shut = || !late && self.shut_wr.load(core::sync::atomic::Ordering::Relaxed);
         let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
         // With the UDP header.
@@ -1912,7 +1930,7 @@ impl InetSocket {
                 dev => dev,
             };
             fits(self.ns.dev_mtu(dev, true))?;
-            if let Some(e) = self.errors.take() {
+            if let Some(e) = pending() {
                 return Err(e);
             }
             if shut() {
@@ -1924,7 +1942,7 @@ impl InetSocket {
             && let IpAddress::Ipv4(a) = dest.addr
         {
             fits(self.ns.dev_mtu(dev, true))?;
-            if let Some(e) = self.errors.take() {
+            if let Some(e) = pending() {
                 return Err(e);
             }
             if shut() {
@@ -1971,7 +1989,7 @@ impl InetSocket {
                 OifRoute::ViaLo => via_lo = true,
                 OifRoute::Lost => {
                     fits(self.ns.path_mtu(dest.addr, &flow))?;
-                    return self.send_lost(buf.len());
+                    return self.send_lost(buf.len(), late);
                 }
             }
             if let Some(a) = ctl.src {
@@ -2002,10 +2020,10 @@ impl InetSocket {
             ctl.ttl = self.mc.st.lock().hops6;
         }
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
-            return self.send_lost(buf.len());
+            return self.send_lost(buf.len(), late);
         }
         wait(self.timeouts.send.deadline(), || {
-            if let Some(e) = self.errors.take() {
+            if let Some(e) = pending() {
                 return Some(Err(e));
             }
             if shut() {
@@ -2096,11 +2114,11 @@ impl InetSocket {
 
     /// A datagram of `len` bytes that goes out of an interface where nobody
     /// takes it: gone, but the send still autobinds the socket.
-    fn send_lost(&self, len: usize) -> KResult<usize> {
-        if let Some(e) = self.errors.take() {
+    fn send_lost(&self, len: usize, late: bool) -> KResult<usize> {
+        if !late && let Some(e) = self.errors.take() {
             return Err(e);
         }
-        if self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+        if !late && self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(EPIPE);
         }
         let mut st = self.st.lock();
@@ -3054,6 +3072,7 @@ impl SocketOps for InetSocket {
                     self.lo.take(&self.ns, ep.addr)?;
                     // What is held back goes there too.
                     if let Some(p) = self.cork.lock().pending.as_mut() {
+                        p.lost |= p.dest.addr.version() != ep.addr.version();
                         p.dest = ep;
                     }
                     Some(ep)
@@ -3563,7 +3582,7 @@ impl SocketOps for InetSocket {
                 drop((c, st));
                 if iv == 0 {
                     // An error isn't told.
-                    let _ = self.uncork(true);
+                    let _ = self.uncork(false);
                 }
             }
             // UDP_ENCAP: none, UDP_ENCAP_ESPINUDP or _L2TPINUDP (ignored).

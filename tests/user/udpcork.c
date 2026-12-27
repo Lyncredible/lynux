@@ -139,5 +139,40 @@ int main(void) {
             res("send", sendto(s, "one", 3, 0, (void *)&a, al)), res("more", sendto(s, "two", 3, MSG_MORE, (void *)&a, al)), cork(0), got(), end();
         }
     }
+    puts("case: connected to another family");
+    for (int k = 0; k < 6; k++) {
+        static const char *const w[] = {"IPv4 to IPv6", "IPv4 with IP_PKTINFO to IPv6", "IPv6 to IPv4", "IPv6 with IPV6_PKTINFO to IPv4", "IPv4 to IPv6, UDP_CORK 0", "IPv6 to IPv4, UDP_CORK 0"};
+        int first4 = k < 2 || k == 4;
+        v6 = 1, begin(w[k], 0), close(r2);
+        struct sockaddr_in6 six = *(struct sockaddr_in6 *)&to, four = six;
+        inet_pton(AF_INET6, "::ffff:127.0.0.1", &four.sin6_addr);
+        r2 = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        struct sockaddr_in l = {AF_INET, six.sin6_port, {htonl(INADDR_LOOPBACK)}};
+        bind(r2, (void *)&l, sizeof l);
+        char c[64] = {0};
+        struct iovec io = {"one", 3};
+        struct msghdr m = {first4 ? &four : &six, sizeof six, &io, 1, 0, 0};
+        if (k == 1 || k == 3) {
+            m.msg_control = c, m.msg_controllen = first4 ? CMSG_SPACE(sizeof(struct in_pktinfo)) : CMSG_SPACE(sizeof(struct in6_pktinfo));
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            h->cmsg_level = first4 ? 0 : 41, h->cmsg_type = first4 ? IP_PKTINFO : IPV6_PKTINFO;
+            if (first4) h->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo)), ((struct in_pktinfo *)CMSG_DATA(h))->ipi_spec_dst.s_addr = htonl(INADDR_LOOPBACK);
+            else h->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo)), ((struct in6_pktinfo *)CMSG_DATA(h))->ipi6_addr = in6addr_loopback;
+        }
+        res("a", sendmsg(s, &m, MSG_MORE)), res("conn", connect(s, first4 ? (void *)&six : (void *)&four, sizeof six));
+        if (k < 4) res("b", send(s, "two", 3, 0)); else cork(0);
+        got(), res("c", send(s, "three", 5, 0)), got(), end();
+    }
+    puts("case: errors");
+    for (v6 = 0; v6 < 2; v6++) {
+        begin("a bad buffer for write", 1), out("one", MSG_MORE, 0), res("b", write(s, (void *)8, 5)), got(), res("c", out("three", 0, 0)), got(), end();
+        begin("a pending error, UDP_CORK 0", 0);
+        struct sockaddr_storage nobody;
+        close(rx(&nobody)), connect(s, (void *)&nobody, len), out("x", 0, 0), usleep(2000), connect(s, (void *)&to, len), cork(1), res("a", out("one", 0, 0)), res("a", out("one", 0, 0)), cork(0), got(), end();
+        begin("an error while held", 0), cork(1), connect(s, (void *)&nobody, len), out("x", 0, 0), cork(0), cork(1), connect(s, (void *)&to, len), out("one", 0, 0), usleep(2000), cork(0), got(), end();
+    }
+    v6 = 1, begin("MSG_OOB to an IPv4 address", 0);
+    struct sockaddr_in6 four = {AF_INET6, htons(9)};
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &four.sin6_addr), res("a", sendto(s, "x", 1, MSG_OOB, (void *)&four, sizeof four)), end();
     puts("TEST PASS udpcork");
 }
