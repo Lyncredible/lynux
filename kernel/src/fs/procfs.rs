@@ -1011,14 +1011,20 @@ fn thread_of(pid: u32) -> KResult<Arc<task::Task>> {
 }
 
 /// What a per-process directory shows: /proc/PID (`tid` None: the process,
-/// through its main thread) or /proc/PID/task/TID (that thread).
+/// through its main thread) or /proc/PID/task/TID (that thread). `whole`:
+/// /proc/TID of another thread than the first, the process seen by it.
 #[derive(Clone, Copy)]
 struct Sel {
     pid: u32,
     tid: Option<u32>,
+    whole: bool,
 }
 
 impl Sel {
+    /// Under /proc/PID/task.
+    fn in_task(&self) -> bool {
+        self.tid.is_some() && !self.whole
+    }
     fn thread(&self) -> KResult<Arc<task::Task>> {
         match self.tid {
             None => thread_of(self.pid),
@@ -1031,6 +1037,7 @@ impl Sel {
     fn ino(&self, kind: u32, extra: u32) -> u64 {
         match self.tid {
             None => ino_for(self.pid, kind, extra),
+            Some(tid) if self.whole => ino_for(tid, kind, extra),
             Some(tid) => ino_for(tid, kind + 16, extra),
         }
     }
@@ -1304,8 +1311,8 @@ fn mem_info(p: &Process) -> MemInfo {
 }
 
 /// /proc/PID/stat, or with `thread` /proc/PID/task/TID/stat: that
-/// thread's identity, state, counters and times.
-fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
+/// thread's identity, state, counters and times (the process's if `whole`).
+fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>, whole: bool) -> String {
     use core::sync::atomic::Ordering::Relaxed;
     use task::acct::{clock_t, process_counters, process_times};
     let main = p.main_thread();
@@ -1319,7 +1326,7 @@ fn pid_stat(p: &Arc<Process>, thread: Option<&Arc<task::Task>>) -> String {
     } else {
         tpgid
     };
-    let ((u, st), ctr, (cu, cs), cctr) = match thread {
+    let ((u, st), ctr, (cu, cs), cctr) = match thread.filter(|_| !whole) {
         Some(t) => (t.times.get(), t.ctr.get(), (0, 0), [0; task::acct::N]),
         None => (
             process_times(p),
@@ -2057,9 +2064,9 @@ impl Node for Guarded {
 /// I/O, of the thread, or of the process with its exited threads and
 /// reaped children.
 fn io_text(sel: Sel) -> Vec<u8> {
-    let c = match sel.tid {
-        Some(_) => sel.thread().map(|t| t.ctr.get()),
-        None => task::find_process(sel.pid)
+    let c = match sel.in_task() {
+        true => sel.thread().map(|t| t.ctr.get()),
+        false => task::find_process(sel.pid)
             .map(|p| task::acct::reaped_counters(&p))
             .ok_or(ENOENT),
     };
@@ -2171,7 +2178,23 @@ fn stack_text(t: &task::Task) -> String {
 }
 
 fn pid_dir(pid: u32) -> Arc<dyn Node> {
-    task_dir(Sel { pid, tid: None })
+    task_dir(Sel {
+        pid,
+        tid: None,
+        whole: false,
+    })
+}
+
+/// /proc/TID: unlisted, but there (proc_pid_lookup).
+fn tid_dir(t: &task::Task) -> Arc<dyn Node> {
+    if t.tid() == t.process.pid {
+        return pid_dir(t.process.pid);
+    }
+    task_dir(Sel {
+        pid: t.process.pid,
+        tid: Some(t.tid()),
+        whole: true,
+    })
 }
 
 /// Entries of /proc/PID (process) and /proc/PID/task/TID (thread), in
@@ -2240,8 +2263,8 @@ const NAMES: [(&str, Kind, u32); 57] = [
 fn has_entry(sel: Sel, name: &str) -> bool {
     match name {
         "task" | "timens_offsets" | "autogroup" | "mountstats" | "coredump_filter" | "timers"
-        | "timerslack_ns" | "map_files" => sel.tid.is_none(),
-        "children" => sel.tid.is_some(),
+        | "timerslack_ns" | "map_files" => !sel.in_task(),
+        "children" => sel.in_task(),
         _ => NAMES.iter().any(|(n, _, _)| *n == name),
     }
 }
@@ -2663,7 +2686,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "stat" => pidf(pid, ino, mode, move || {
                     let t = sel.tid.and_then(|_| sel.thread().ok());
                     task::find_process(pid)
-                        .map(|p| pid_stat(&p, t.as_ref()).into_bytes())
+                        .map(|p| pid_stat(&p, t.as_ref(), sel.whole).into_bytes())
                         .unwrap_or_default()
                 }),
                 "schedstat" => pidf(pid, ino, mode, move || {
@@ -2883,6 +2906,7 @@ fn task_list_dir(pid: u32) -> Arc<dyn Node> {
             Ok(task_dir(Sel {
                 pid,
                 tid: Some(t.tid()),
+                whole: false,
             }))
         }),
     })
@@ -6596,13 +6620,14 @@ fn root_with(inst: Arc<SpinLock<Opts>>) -> Arc<dyn Node> {
         get: Arc::new(move |name| {
             let o = go();
             if let Ok(nr) = name.parse::<u32>() {
-                let p = crate::pidns::find_process(nr)
-                    .filter(|p| p.pid > 0 && o.allows(p.pid, 2))
+                let (p, t) = crate::task::signal::by_number(nr)
+                    .filter(|(p, _)| p.pid > 0 && o.allows(p.pid, 2))
                     .ok_or(ENOENT)?;
+                let dir = t.map_or_else(|| pid_dir(p.pid), |t| tid_dir(&t));
                 if !o.allows(p.pid, 1) {
-                    return Ok(Arc::new(Denied(pid_dir(p.pid))));
+                    return Ok(Arc::new(Denied(dir)));
                 }
-                return Ok(pid_dir(p.pid));
+                return Ok(dir);
             }
             if o.subset_pid && !matches!(name, "self" | "thread-self") {
                 return Err(ENOENT);

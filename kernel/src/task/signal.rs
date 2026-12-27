@@ -304,7 +304,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 set_bits(&mut i.pending, i.plain, &i.notes);
             }
             p.sig_head.wake(0);
-            settle(p, Some(t), sig);
+            settle(p, Some(t), None, sig);
             kick(t, sig);
         }
         None => {
@@ -321,7 +321,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
             }
             p.sig_head.wake(0);
-            settle(p, None, sig);
+            settle(p, None, None, sig);
             wake_taker(p, None, sig);
         }
     }
@@ -464,7 +464,7 @@ pub fn send_process_via(
     }
     // signalfd readiness.
     p.sig_head.wake(0);
-    settle(p, None, sig);
+    settle(p, None, via, sig);
     wake_taker(p, via, sig);
     Ok(())
 }
@@ -477,7 +477,8 @@ pub fn kill_thread(t: &Arc<Task>) {
 
 /// `sig` was queued for `p`, or its thread `to`: if it is sure to end the
 /// process, that is settled now, whatever comes later (complete_signal).
-fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
+/// `via`: the thread `p` was named by, if not its first.
+fn settle(p: &Process, to: Option<&Arc<Task>>, via: Option<&Arc<Task>>, sig: u32) {
     let ends = sig == SIGKILL
         || matches!(default_action(sig), Default_::Term)
             && p.sig.lock().actions[sig as usize].handler == SIG_DFL
@@ -486,7 +487,9 @@ fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
         return;
     }
     let threads = p.threads.lock().clone();
-    let first = to.or_else(|| threads.iter().find(|t| t.tid() == p.pid));
+    let first = to
+        .or(via)
+        .or_else(|| threads.iter().find(|t| t.tid() == p.pid));
     let traced = |t: &Arc<Task>| t.ptrace.traced.load(Ordering::Relaxed);
     if sig != SIGKILL && first.is_some_and(traced) {
         return;
@@ -544,7 +547,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
         }
     }
     t.process.sig_head.wake(0);
-    settle(&t.process, Some(t), sig);
+    settle(&t.process, Some(t), None, sig);
     kick(t, sig);
     Ok(())
 }

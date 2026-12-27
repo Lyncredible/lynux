@@ -229,8 +229,8 @@ pub struct Task {
     pub attrs: TaskAttrs,
     /// Nice value (recorded for get/setpriority; the scheduler ignores it).
     pub nice: AtomicI32,
-    /// ioprio_set value (class << 13 | level).
-    pub ioprio: AtomicU32,
+    /// ioprio_set value (class << 13 | level), shared by CLONE_IO.
+    pub ioprio: SpinLock<Arc<AtomicU32>>,
 }
 
 /// Per-thread attributes a clone inherits: timer slack (PR_SET_TIMERSLACK,
@@ -445,6 +445,8 @@ pub struct Process {
     pub ioprio: AtomicU32,
     /// Threads traced by this process (kept until their exit is waited for).
     pub tracees: SpinLock<Vec<Arc<Task>>>,
+    /// It has ended, and takes no more of them (set under their lock).
+    pub traces_no_more: AtomicBool,
     /// CPU time of exited threads, and of reaped children (ns).
     pub dead_times: acct::Times,
     pub child_times: acct::Times,
@@ -564,6 +566,7 @@ impl Process {
             exe_live: SpinLock::new(None),
             rlimits: SpinLock::new(rl),
             tracees: SpinLock::new(Vec::new()),
+            traces_no_more: AtomicBool::new(false),
             dead_times: acct::Times::default(),
             child_times: acct::Times::default(),
             dead_ctr: acct::Counters::default(),
@@ -837,7 +840,7 @@ pub fn new_task(
         forked: AtomicBool::new(true),
         attrs: TaskAttrs::new(),
         nice: AtomicI32::new(0),
-        ioprio: AtomicU32::new(0),
+        ioprio: SpinLock::new(Arc::new(AtomicU32::new(0))),
     });
     *t.trap_frame() = *tf;
     // Switch frame: r15 r14 r13 r12 rbx rbp, return address.

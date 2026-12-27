@@ -8247,6 +8247,50 @@ def register(test):
         '  fcntl owner 0',
         'TEST PASS bytid',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # /proc/TID of a thread that isn't its process's first. Output as Linux 7.0's.
+    test("proctid", "init=/tests/proctid", [
+        'case: the directory',
+        '  listed 1 0, stat 0, links 9 9, mode 555',
+        "  another inode 1, as task's 0, entries as the first's 1, in task 1 and 1",
+        'case: files',
+        '  status: Tgid:first Ngid:0 Pid:other PPid:me TracerPid:0 Threads:2',
+        '  Name:\tother, comm other',
+        '  stat of the first: pid first, name (first), threads 2, time some',
+        '  stat of the other: pid other, name (other), threads 2, time some',
+        '  stat of task/first: pid first, name (first), threads 2, time none',
+        '  stat of task/other: pid other, name (other), threads 2, time some',
+        '  cmdline same, environ same, maps same, statm same, limits same, cgroup same',
+        '  mountinfo same, io same, oom_score_adj same, loginuid same, wchan differs, auxv same',
+        '  smaps_rollup same, timerslack_ns same, coredump_filter same, autogroup same, schedstat differs, syscall differs',
+        '  personality same',
+        '  exe same 1, fd 1, ns 1, attr 0, map_files 0, net 0',
+        "  comm written -22: othe  the first's first",
+        'case: the thread ends',
+        '  stat -2, the first 0',
+        'TEST PASS proctid',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # An ended process kept for its tracer, signals by a traced thread's number, shared I/O contexts. Output as Linux 7.0's.
+    test("heldend", "init=/tests/heldend", [
+        'case: the tracer ends without a wait',
+        '  0: before 0, after: it 500',
+        '  1: before 0, after: it 500',
+        '  2: before 0, after: it 500',
+        'case: the parent ends while the tracer keeps it',
+        "  0: the new parent's wait 0, told 1, then 1 500",
+        "  1: the new parent's wait 0, its wait 1 500, told 1, then 1 500",
+        'case: SIGTERM by the number of a traced thread',
+        '  traced first, named first: it f7f, held back 0, alive 1',
+        '  traced other, named first: it f',
+        '  traced first, named other: it f',
+        '  traced other, named other: it f7f, held back 0, alive 1',
+        'case: clocks and I/O contexts',
+        "  getres by the other's number: -22, as a thread's 0; by the first's 0",
+        '  0: same 1, its priority 0; set for it: same 0, mine 0',
+        '  1: same 0, its priority 16387; set for it: same 0, mine 16387',
+        '  2: same 1, its priority 0; set for it: same 0, mine 0',
+        '  3: same 1, its priority 16387; set for it: same 1, mine 16390',
+        'TEST PASS heldend',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # A signal ends a process while another of its threads makes threads: none is left. Output as Linux 7.0's.
     test("clonekill", "init=/tests/clonekill", [
         '  signal 9: 0 left, 0 with another status',
