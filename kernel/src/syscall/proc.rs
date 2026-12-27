@@ -52,7 +52,8 @@ pub fn sys_clone(
     tls: u64,
 ) -> KResult<u64> {
     let a = CloneArgs {
-        flags: flags & !0xff,
+        // The upper half isn't clone's: clone3's flags are there.
+        flags: (flags as u32 & !0xff) as u64,
         sig: flags as u32 & 0xff, // CSIGNAL
         stack,
         ptid,
@@ -279,6 +280,10 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         Some(fd) => crate::cgroup::to_enter(fd)?,
         None => me.process.cgroup.lock().clone(),
     };
+    // Threads stay with their process.
+    if flags & CLONE_THREAD != 0 && !Arc::ptr_eq(&cgroup, &me.process.cgroup.lock()) {
+        return Err(EOPNOTSUPP);
+    }
     crate::cgroup::charge_fork(&cgroup)?;
     let pidfd = match flags & CLONE_PIDFD {
         0 => None,
@@ -459,11 +464,20 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     }
     if flags & CLONE_THREAD == 0 {
         match args.cgroup {
-            Some(_) => cgroup.update_populated(),
+            Some(_) => {
+                cgroup.update_populated();
+                // Moved already, before it counted?
+                let now = process.cgroup.lock().clone();
+                now.update_populated();
+            }
             None => crate::cgroup::forked(&me.process, &process, &cgroup),
         }
     }
     drop(new_tid); // named by the task now
+    // The namespace's init died, and may have missed this one.
+    if pidns.dying() {
+        crate::task::signal::send_process(&process, crate::task::signal::SIGKILL);
+    }
     if let Some(fd) = pidfd {
         fd.install(&process);
     }

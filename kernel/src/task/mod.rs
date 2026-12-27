@@ -581,13 +581,6 @@ struct Sched {
     runq: VecDeque<Arc<Task>>,
 }
 
-static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
-    runq: VecDeque::new(),
-});
-static TASKS: SpinLock<BTreeMap<u32, Weak<Task>>> = SpinLock::new(BTreeMap::new());
-static PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
-/// The next id to try, and whether ids have wrapped past pid_max (after
-/// which a candidate may still be in use).
 /// Ids given to new tasks that aren't registered yet.
 static CHOSEN: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 
@@ -623,6 +616,13 @@ impl Drop for NewTid {
     }
 }
 
+static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
+    runq: VecDeque::new(),
+});
+static TASKS: SpinLock<BTreeMap<u32, Weak<Task>>> = SpinLock::new(BTreeMap::new());
+static PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
+/// The next id to try, and whether ids have wrapped past pid_max (after
+/// which a candidate may still be in use).
 static NEXT_TID: SpinLock<(u32, bool)> = SpinLock::new((1, false));
 
 /// kernel.pid_max: ids are handed out up to it, then again from 300

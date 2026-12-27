@@ -80,12 +80,27 @@ int main() {
     if (!p) _exit(0);
     printf("  clone: %d, a pidfd %d\n", p > 0 ? 1 : -errno, fd >= 0), waitpid(p, 0, 0), close(fd);
     printf("  clone, with a tid: %d\n", E(syscall(SYS_clone, CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD, 0, &fd, 0, 0)));
+    puts("case: clone, high flags");
+    long hf[] = {1l << 32 | SIGCHLD, (int)(CLONE_IO | SIGCHLD), 1l << 33 | SIGCHLD, 1l << 40 | SIGCHLD};
+    for (int i = 0; i < 4; i++) {
+        p = syscall(SYS_clone, hf[i], 0, 0, 0, 0);
+        if (!p) { struct sigaction u; sigaction(SIGUSR1, 0, &u), _exit(u.sa_handler == hand); }
+        waitpid(p, &st, 0), printf("  %lx: %d, handler %d\n", hf[i], p > 0 ? 1 : -errno, st >> 8);
+    }
     puts("case: cgroups");
     mkdir("/tmp", 0755), mkdir("/tmp/cg", 0755), printf("  mount %d\n", E(mount("x", "/tmp/cg", "cgroup2", 0, 0))), printf("  mkdir %d\n", E(mkdir("/tmp/cg/one", 0755)));
     int d = open("/tmp/cg/one", O_RDONLY), f = open("/tmp/cg/one/cgroup.procs", O_RDONLY), o = open("/", O_RDONLY), h = open("/tmp/cg/one", O_PATH);
     a = A(.flags = 0x200000000, .cg = d), p = E(syscall(SYS_clone3, &a, 88));
     if (!p) { char b[100]; int c = open("/proc/self/cgroup", O_RDONLY), k = read(c, b, 99); b[k] = 0, printf("  in %s", b), _exit(0); }
     waitpid(p, &st, 0), printf("  into one: %d\n", p > 0 ? 1 : p), one("a file", A(.flags = 0x200000000, .cg = f)), one("elsewhere", A(.flags = 0x200000000, .cg = o)), one("a path", A(.flags = 0x200000000, .cg = h)), one("none", A(.flags = 0x200000000, .cg = 99)), one("huge", A(.flags = 0x200000000, .cg = 1ull << 32)), one("without the flag", A(.cg = 99));
+    // A thread: its function is only to exit (it runs on this stack's copy).
+    int cgs[] = {d, open("/tmp/cg", O_RDONLY)};
+    for (int i = 0; i < 2; i++) {
+        a = (struct args){.flags = 0x200000000 | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND, .cg = cgs[i], .stack = (long)s, .ssize = 65536};
+        long rv = 435;
+        __asm__ volatile("syscall\n test %%rax, %%rax\n jnz 1f\n mov $60, %%eax\n xor %%edi, %%edi\n syscall\n1:" : "+a"(rv) : "D"(&a), "S"(88l) : "rcx", "r11", "memory");
+        printf("  a thread into %s: %ld\n", i ? "its own" : "another", rv > 0 ? 1 : rv), usleep(20000);
+    }
     int k = open("/tmp/cg/cgroup.subtree_control", O_WRONLY);
     printf("  pids %d", E(write(k, "+pids", 5))), k = open("/tmp/cg/one/pids.max", O_WRONLY), printf(", max %d\n", E(write(k, "0", 1))), one("full", A(.flags = 0x200000000, .cg = d));
     if (!fork()) setuid(1000), one("no privilege", A(.flags = 0x200000000, .cg = d)), _exit(0);

@@ -138,6 +138,18 @@ impl PidNs {
         }
     }
 
+    /// Whether its init, or an ancestor's, has died.
+    pub fn dying(&self) -> bool {
+        let mut n = Some(self);
+        while let Some(x) = n {
+            if x.st.lock().dead {
+                return true;
+            }
+            n = x.parent.as_deref();
+        }
+        false
+    }
+
     /// The namespace's init process (number 1), if alive.
     pub fn reaper(&self) -> Option<Arc<Process>> {
         task::find_process(self.global(1)?).filter(|p| p.zombie.lock().is_none())
