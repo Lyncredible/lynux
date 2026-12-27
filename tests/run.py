@@ -16,7 +16,7 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 
 # Tests that need the machine to themselves: they measure time or CPU use, or
 # take gigabytes. The others run in parallel.
-ALONE = {"fatalsig", "stopall", "stoptrace", "unixqueue", "uringfull", "quickack", "finack", "cork", "highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
+ALONE = {"fatalsig", "stopall", "stoptrace", "stopdet", "unixqueue", "uringfull", "quickack", "finack", "cork", "highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
          "cgroup-tools", "tcprto", "tcpsysctl", "tcptail", "tcptw",
          "neighload", "keepcnt", "uringcancel"}
 

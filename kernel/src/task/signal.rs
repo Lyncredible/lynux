@@ -772,7 +772,8 @@ fn dequeue(t: &Task) -> Option<Dequeued> {
     };
     let info = take_pending(t, &mut i, &mut s, sig);
     let fault = i.fault.take_if(|f| f.sig == sig);
-    if STOP_SET & bit(sig) != 0 {
+    // A tracer may make any signal a stop.
+    if STOP_SET & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed) {
         t.stop_taken.store(true, Ordering::SeqCst);
     }
     Some((sig, info, fault))
@@ -794,14 +795,14 @@ pub fn handle_signals(tf: &mut TrapFrame) {
     if exec_tid != 0 && t.tid != exec_tid {
         super::exit::do_exit_thread();
     }
-    super::ptrace::pending_traps(tf);
     loop {
         if t.stop.load(Ordering::SeqCst) && !t.process.ending() {
             stop_here(tf);
             continue;
         }
-        if t.ptrace.interrupt.load(Ordering::Relaxed) {
-            super::ptrace::pending_traps(tf);
+        if super::ptrace::pending_traps(tf) {
+            stay_stopped(t);
+            continue;
         }
         let Some((mut sig, mut timer, mut fault)) = dequeue(t) else {
             break;
@@ -822,7 +823,6 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
             let orig = sig;
-            t.stop_taken.store(true, Ordering::SeqCst);
             sig = super::ptrace::signal_stop(tf, sig, timer, fault);
             if sig != orig {
                 (timer, fault) = (None, None); // replaced by the tracer
@@ -995,20 +995,43 @@ fn begin_stop(t: &Task, sig: u32) {
     }
 }
 
+/// The signal that stopped `p`, if it is stopped.
+pub fn stopped_by(p: &Process) -> Option<u32> {
+    let s = p.stopping.lock();
+    p.stopped.load(Ordering::SeqCst).then_some(s.0)
+}
+
+/// `t`, whose tracer comes or goes, is to take part in the stop its process
+/// is in, again if it did.
+pub fn rejoin_stop(t: &Arc<Task>) {
+    let p = &t.process;
+    let _s = p.stopping.lock();
+    if p.stopped.load(Ordering::SeqCst) && !p.ending() && !t.exiting.load(Ordering::SeqCst) {
+        t.stop.store(true, Ordering::SeqCst);
+        // Not from a ptrace stop, which only its tracer ends.
+        if t.state() == State::Stopped && !t.ptrace.st.lock().stopped {
+            t.set_state(State::Interruptible);
+        }
+        if t.state() == State::Interruptible {
+            super::wake(t);
+        }
+    }
+}
+
 /// `t` has stopped, or ends: the last one to tells the parent, unless that
-/// traces it and hears by ptrace.
-pub fn join_stop(t: &Task) {
+/// traces it and hears by ptrace. False if the stop is over already.
+pub fn join_stop(t: &Task) -> bool {
     let p = t.process.clone();
     let tell = {
         let mut s = p.stopping.lock();
         if !t.stop.swap(false, Ordering::SeqCst) {
-            return;
+            return false;
         }
         let threads = p.threads.lock();
         let last = !(threads.iter()).any(|x| x.stop.load(Ordering::SeqCst));
         let first = threads.first().cloned();
         drop(threads);
-        let last = last && p.stopped.load(Ordering::SeqCst) && !s.1;
+        let last = last && p.stopped.load(Ordering::SeqCst) && !s.1 && !p.ending();
         s.1 |= last;
         let tell = last && !first.is_some_and(|f| super::ptrace::by_parent(&f));
         if tell {
@@ -1019,17 +1042,22 @@ pub fn join_stop(t: &Task) {
     if tell {
         notify_parent(&p, SIGCHLD);
     }
+    true
 }
 
 /// Take part in the stop of the current process, until SIGCONT or its end.
 fn stop_here(tf: &mut TrapFrame) {
     let t = current();
-    let p = &t.process;
-    let sig = p.stopping.lock().0;
-    join_stop(t);
-    if super::ptrace::is_traced() && !super::ptrace::group_stop(tf, sig) {
+    let sig = t.process.stopping.lock().0;
+    if !join_stop(t) || super::ptrace::is_traced() && !super::ptrace::group_stop(tf, sig) {
         return;
     }
+    stay_stopped(t);
+}
+
+/// Sleep until SIGCONT, the process's end, or an interrupt by the tracer.
+fn stay_stopped(t: &Task) {
+    let p = &t.process;
     loop {
         let irq = crate::sync::irq_save();
         let stays = {
@@ -1042,15 +1070,15 @@ fn stop_here(tf: &mut TrapFrame) {
             }
             stays
         };
-        // SIGKILL looks at the state once it is queued.
-        let dies = fatal_pending(t);
-        if stays && !dies {
+        // SIGKILL and PTRACE_INTERRUPT look at the state once they are noted.
+        let called = fatal_pending(t) || super::ptrace::interrupted(t);
+        if stays && !called {
             super::schedule();
         } else {
             super::set_running();
         }
         crate::sync::irq_restore(irq);
-        if !stays || dies {
+        if !stays || called {
             return;
         }
     }

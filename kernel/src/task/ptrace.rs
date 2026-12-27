@@ -288,6 +288,10 @@ pub fn signal_stop(
     }
 }
 
+pub fn interrupted(t: &Task) -> bool {
+    traced(t) && t.ptrace.interrupt.load(Ordering::Relaxed)
+}
+
 pub fn is_traced() -> bool {
     traced(current())
 }
@@ -320,18 +324,28 @@ pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
     )
 }
 
-/// PTRACE_EVENT_STOP traps requested by INTERRUPT or auto-attach (seized).
-pub fn pending_traps(tf: &mut TrapFrame) {
+/// PTRACE_EVENT_STOP traps requested by INTERRUPT, SIGCONT or auto-attach
+/// (seized): with the stop signal in a stopped process (do_jobctl_trap).
+/// True if it should then stay job-control stopped.
+pub fn pending_traps(tf: &mut TrapFrame) -> bool {
     let t = current();
     if !traced(t) {
         t.ptrace.interrupt.store(false, Ordering::Relaxed);
-        return;
+        return false;
     }
     let start = core::mem::take(&mut t.ptrace.st.lock().start_stop);
-    if start | t.ptrace.interrupt.swap(false, Ordering::Relaxed) {
-        let st = ((((EVENT_STOP << 8) | SIGTRAP) as i32) << 8) | 0x7f;
-        deliver(stop(tf, st, info(SIGTRAP, 0), false));
+    if !(start | t.ptrace.interrupt.swap(false, Ordering::Relaxed)) {
+        return false;
     }
+    let by = signal::stopped_by(&t.process);
+    let sig = by.unwrap_or(SIGTRAP);
+    let st = ((((EVENT_STOP << 8) | sig) as i32) << 8) | 0x7f;
+    let r = stop(tf, st, info(sig, 0), by.is_some());
+    if matches!(r, Resume::Listen) {
+        return true;
+    }
+    deliver(r);
+    false
 }
 
 /// SECCOMP_RET_TRACE: a PTRACE_EVENT_SECCOMP stop with the filter's data,
@@ -372,6 +386,8 @@ fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
     t.ptrace.sys.store(false, Ordering::Relaxed);
     t.ptrace.traced.store(true, Ordering::Relaxed);
     tracer.tracees.lock().push(t.clone());
+    // One in a stop has it told to the tracer.
+    signal::rejoin_stop(t);
 }
 
 fn resume(t: &Arc<Task>, r: Resume) {
@@ -403,6 +419,8 @@ fn detach(t: &Arc<Task>, sig: u32) {
     if let Some(tr) = tracer {
         tr.tracees.lock().retain(|x| x.tid != t.tid);
     }
+    // Back to the stop of its process, if that is stopped (__ptrace_unlink).
+    signal::rejoin_stop(t);
     resume(t, Resume::Cont(sig));
 }
 
@@ -957,6 +975,10 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             }
             if !t.ptrace.st.lock().stopped {
                 t.ptrace.interrupt.store(true, Ordering::Relaxed);
+                // Listening, it sleeps as Stopped.
+                if t.state() == State::Stopped {
+                    t.set_state(State::Interruptible);
+                }
                 if t.state() == State::Interruptible {
                     wake(&t);
                 }
