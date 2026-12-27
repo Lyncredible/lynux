@@ -8139,6 +8139,14 @@ def register(test):
         '  1: 1120/1 1120/1 1120/1 1120/1 1120/1 1120/1 ',
         '  2: 1120/0 1120/0 1120/0 1120/0 1120/0 1120/0 ',
         '  3: 1120/1 1120/1 1120/1 1120/1 1120/1 1120/1 ',
+        'case: a lost FIN, then data comes',
+        '  states 4 1, then 5 8, read 100 and 0',
+        'case: a lost FIN, then a FIN comes',
+        '  states 11 4, then 7 7, read 0 and 0',
+        'case: a lost FIN, then data and a FIN come',
+        '  states 11 4, then 7 7, read 100 and 0',
+        'case: a lost FIN, then data comes, and more was sent',
+        '  states 4 1, then 5 8, read 100 and 700',
         'TEST PASS finack',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # When TCP segments are acknowledged: at once, after a while, or once read. Output as Linux 7.0's.

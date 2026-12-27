@@ -1,6 +1,7 @@
 // How soon a FIN is acknowledged, and TCP_QUICKACK after one.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <linux/filter.h>
 #include <linux/tcp.h>
 #include <stdio.h>
 #include <string.h>
@@ -71,6 +72,21 @@ int main(void) {
             recv(p[1], b, 10, 0), usleep(300), printf("%d%d%d%d/%d ", u, u1, u2, unacked(p[0]), quick(p[1])), close(p[0]), close(p[1]);
         }
         puts("");
+    }
+    // The FIN is lost at first.
+    struct sock_filter none = {BPF_RET | BPF_K, 0, 0, 0};
+    struct sock_fprog f = {1, &none};
+    for (int k = 0; k < 4; k++) {
+        static const char *const w[] = {"data comes", "a FIN comes", "data and a FIN come", "data comes, and more was sent"};
+        printf("case: a lost FIN, then %s\n ", w[k]);
+        pair(p), setsockopt(p[1], 1, SO_ATTACH_FILTER, &f, sizeof f);
+        if (k == 3) send(p[0], b, 700, 0);
+        shutdown(p[0], SHUT_WR), usleep(1000);
+        if (k != 1) send(p[1], b, 100, 0);
+        if (k == 1 || k == 2) shutdown(p[1], SHUT_WR);
+        usleep(3000), printf(" states %d %d", state(p[0]), state(p[1])), setsockopt(p[1], 1, SO_DETACH_FILTER, &one, 4);
+        for (int i = 0; i < 2000 && state(p[0]) == 4; i++) usleep(1000);
+        usleep(300000), printf(", then %d %d", state(p[0]), state(p[1])), printf(", read %d", (int)recv(p[0], b, 200, MSG_DONTWAIT)), printf(" and %d\n", (int)recv(p[1], b, 1000, MSG_DONTWAIT)), close(p[0]), close(p[1]);
     }
     puts("TEST PASS finack");
 }

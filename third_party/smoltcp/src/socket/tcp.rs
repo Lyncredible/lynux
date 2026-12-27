@@ -3768,6 +3768,9 @@ impl<'a> Socket<'a> {
         } else {
             self.held_till = None;
         }
+        if self.let_go.is_some_and(|to| to <= self.local_seq_no) {
+            self.let_go = None;
+        }
 
         // Lynux: the peer keeps its half open (tcp_fin_timeout).
         if self.state == State::FinWait2 && self.fin_at.is_some_and(|at| cx.now() >= at) {
@@ -4038,8 +4041,13 @@ impl<'a> Socket<'a> {
                     };
 
                     // Lynux: an ACK doesn't take along what is held back.
-                    let left = self.local_seq_no + self.tx_buffer.len() - self.remote_last_seq;
-                    if win_limit > 0 && left < effective_mss && self.holds_back() {
+                    if win_limit > 0
+                        && self.holds_back()
+                        && (self.tx_buffer.len() - self.flight_size())
+                            .min(win_limit)
+                            .min(self.cwnd_remaining())
+                            < effective_mss
+                    {
                         win_limit = 0;
                         held = true;
                     }
