@@ -37,6 +37,10 @@ pub enum Resume {
 
 pub struct St {
     pub tracer: Weak<Process>,
+    /// The credentials the tracing began with (ptracer_cred): those of who
+    /// attached, or for PTRACE_TRACEME of the tracee. The tracer's may be
+    /// others for a while.
+    by: Option<By>,
     pub seized: bool,
     pub options: u32,
     /// In a ptrace-stop with wait status `status`.
@@ -85,6 +89,7 @@ impl PtraceTask {
             dr: Default::default(),
             st: SpinLock::new(St {
                 tracer: Weak::new(),
+                by: None,
                 seized: false,
                 options: 0,
                 stopped: false,
@@ -114,14 +119,15 @@ pub fn restrict_exec(t: &Task) -> bool {
     !tracer_capable(t, &target)
 }
 
-/// Whether what traces `t` has CAP_SYS_PTRACE in `ns` (ptracer_capable).
+type By = (super::cred::Cred, Arc<crate::userns::UserNs>);
+
+/// Whether who began to trace `t` had CAP_SYS_PTRACE in `ns`
+/// (ptracer_capable).
 fn tracer_capable(t: &Task, ns: &crate::userns::UserNs) -> bool {
-    let Some(tracer) = t.ptrace.st.lock().tracer.upgrade() else {
-        return false;
-    };
-    let its = tracer.ns.lock().user.clone();
-    let c = *tracer.cred.lock();
-    super::cred::cred_ns_capable(&c, &its, ns, super::cred::CAP_SYS_PTRACE)
+    let by = t.ptrace.st.lock().by.clone();
+    by.is_some_and(|(c, its)| {
+        super::cred::cred_ns_capable(&c, &its, ns, super::cred::CAP_SYS_PTRACE)
+    })
 }
 
 /// The memory of `t`, for what traces it: not that of a program that it may
@@ -450,10 +456,11 @@ pub fn event(tf: &mut TrapFrame, ev: u32, msg: u64) {
 }
 
 /// False if the tracer has ended.
-fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) -> bool {
+fn attach(t: &Arc<Task>, tracer: &Arc<Process>, by: By, seized: bool, options: u32) -> bool {
     {
         let mut s = t.ptrace.st.lock();
         s.tracer = Arc::downgrade(tracer);
+        s.by = Some(by);
         s.seized = seized;
         s.options = options;
         s.exit = None;
@@ -498,6 +505,7 @@ fn detach(t: &Arc<Task>, sig: u32) {
     let tracer = {
         let mut s = t.ptrace.st.lock();
         let tr = core::mem::take(&mut s.tracer);
+        s.by = None;
         s.seized = false;
         s.options = 0;
         tr.upgrade()
@@ -522,9 +530,9 @@ pub fn on_clone(child: &Arc<Task>, flags: u64, sig: u32) -> Option<u32> {
     if !traced(me) {
         return None;
     }
-    let (tracer, seized, opts) = {
+    let (tracer, by, seized, opts) = {
         let s = me.ptrace.st.lock();
-        (s.tracer.upgrade()?, s.seized, s.options)
+        (s.tracer.upgrade()?, s.by.clone()?, s.seized, s.options)
     };
     let thread = flags & crate::syscall::proc::CLONE_THREAD != 0;
     let (opt, ev) = if flags & crate::syscall::proc::CLONE_VFORK != 0 {
@@ -537,7 +545,7 @@ pub fn on_clone(child: &Arc<Task>, flags: u64, sig: u32) -> Option<u32> {
     if opts & opt == 0 {
         return None;
     }
-    if !attach(child, &tracer, seized, opts) {
+    if !attach(child, &tracer, by, seized, opts) {
         if opts & O_EXITKILL != 0 {
             signal::send_thread(child, SIGKILL);
         }
@@ -1091,7 +1099,10 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             return Err(EPERM);
         }
         let parent = me.process.parent().ok_or(EPERM)?;
-        attach(&me, &parent, false, 0);
+        if !super::cred::may_trace_me(&parent, &me.process) {
+            return Err(EPERM);
+        }
+        attach(&me, &parent, super::cred::current_cred(), false, 0);
         return Ok(0);
     }
     let t = crate::pidns::find_task(pid).ok_or(ESRCH)?;
@@ -1113,6 +1124,7 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
         attach(
             &t,
             &me.process,
+            super::cred::current_cred(),
             req == SEIZE,
             if req == SEIZE { data as u32 } else { 0 },
         );

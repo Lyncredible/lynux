@@ -157,6 +157,8 @@ machine, time or pids are left out).
   lowers the ids only if it would change them (test `unread`).
 - [ ] Two processes that share memory (CLONE_VM) each have their own `dumpable`;
   on Linux it is the memory's.
-- [ ] PTRACE_TRACEME doesn't ask that the parent have the caller's capabilities.
+- [x] What a traced process may gain and its tracer read goes by the credentials
+  the tracing began with; PTRACE_TRACEME asks that the parent hold the caller's
+  capabilities (test `tracecred`).
 - [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.
