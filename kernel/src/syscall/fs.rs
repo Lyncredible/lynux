@@ -3182,13 +3182,14 @@ pub(crate) fn with_sigmask<T>(sigmask: u64, f: impl FnOnce() -> KResult<T>) -> K
         i.sigmask = new & !crate::task::signal::UNBLOCKABLE;
         old
     };
+    crate::task::signal::mask_changed(false);
     let r = f();
-    let mut i = t.inner.lock();
     // Interrupted: the old mask comes back after signal delivery.
     if matches!(r, Err(EINTR | ERESTARTNOHAND)) {
-        i.saved_mask = Some(old);
+        t.inner.lock().saved_mask = Some(old);
     } else {
-        i.sigmask = old;
+        t.inner.lock().sigmask = old;
+        crate::task::signal::mask_changed(false);
     }
     r
 }

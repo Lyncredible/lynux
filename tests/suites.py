@@ -8500,6 +8500,30 @@ def register(test):
         '  the new one lives: 1',
         'TEST PASS pidreuse',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Every signal queued for a process is taken while its threads block, sleep, end and are made. Output as Linux 7.0's.
+    test("sigstorm", "init=/tests/sigstorm", [
+        '  all taken: 1, late 0, enough 1',
+        '  missed one by one: 0',
+        '  threads made: 1',
+        'TEST PASS sigstorm',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Which thread takes a signal sent to a process. Output as Linux 7.0's.
+    test("sigpick", "init=/tests/sigpick", [
+        'case: the first thread has it blocked',
+        '  all asleep: taken by 0 0 0 0 0 0 0 0 0, sleeps ended 0 0 0 0 0 0 0 0 0',
+        '  one in calls: taken by 0 0 0 0 0 0 0 0 0, sleeps ended',
+        '  one running: taken by 0 0 0 0 0 0 0 0 0, sleeps ended',
+        '  two blocked: taken by 1 1 1 1 1 1, sleeps ended 1 1 1 1 1 1',
+        '  one open: taken by 3 3 3, sleeps ended 3 3 3',
+        "  by the third's number: taken by 2 2 2 2, sleeps ended 2 2 2 2",
+        "  by the second's, blocked: taken by 3 3 3 3 3 3, sleeps ended 3 3 3 3 3 3",
+        'case: the first thread takes it',
+        '  all asleep: taken by 9 9 9, sleeps ended',
+        "  by the third's number: taken by 2 2 2, sleeps ended 2 2 2",
+        'case: pending, then unblocked',
+        '  held 0, taken by 2 of 1',
+        'TEST PASS sigpick',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # A signal ends a process while another of its threads makes threads: none is left. Output as Linux 7.0's.
     test("clonekill", "init=/tests/clonekill", [
         '  signal 9: 0 left, 0 with another status',

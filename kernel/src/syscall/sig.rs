@@ -47,6 +47,7 @@ pub fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: u64) -> KResult<u6
             _ => return Err(EINVAL),
         };
         t.inner.lock().sigmask = n & !UNBLOCKABLE;
+        crate::task::signal::mask_changed(false);
     }
     if old != 0 {
         uaccess::write(old, cur)?;
@@ -83,6 +84,7 @@ pub fn sys_rt_sigsuspend(set: u64, size: u64) -> KResult<u64> {
         i.saved_mask = Some(i.sigmask);
         i.sigmask = m & !UNBLOCKABLE;
     }
+    crate::task::signal::mask_changed(false);
     let _ = wait_event::<()>(&[], None, true, || None);
     // Restarts (with the mask restored) when no handler runs.
     Err(ERESTARTNOHAND)

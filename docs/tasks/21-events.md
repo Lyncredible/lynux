@@ -26,8 +26,8 @@ Gaps found by probing the extra rootfs (`selectors`/asyncio, `tail -f`, tar, ...
 - [x] pidfd_open, pidfd_send_signal, pidfd_getfd (434, 424, 438); pidfds
   poll readable on exit. waitid (247) incl. P_PIDFD, WNOWAIT, WSTOPPED,
   WCONTINUED, PIDFD_NONBLOCK (EAGAIN), CLONE_PIDFD, PIDFD_THREAD (test `pidfdthr`).
-  Gap: a signal for a process goes to whichever thread looks first; Linux
-  picks one as it is sent (complete_signal).
+- [x] The thread that takes a process's signal is picked as it is sent, and
+  another once that one blocks it or ends (tests `sigpick`, `sigstorm`).
 - [x] A child's CPU times in SIGCHLD; an ended process with a tracer that
   isn't its parent is the tracer's first, then the parent's (test
   `childsig`). Any thread's number names its process for kill, prlimit,

@@ -73,6 +73,7 @@ pub fn do_exit_thread() -> ! {
     crate::syscall::futex::exit_robust_list();
     crate::io_uring::exit();
     t.exiting.store(true, Ordering::SeqCst);
+    super::signal::mask_changed(true);
     super::signal::join_stop(t);
     crate::syscall::futex::exit_pi(t.tid());
     let ctid = t.inner.lock().clear_child_tid;
