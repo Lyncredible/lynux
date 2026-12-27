@@ -1,5 +1,5 @@
 //! Thread and process exit.
-use super::signal::{self, SIGCHLD, SIGKILL};
+use super::signal::{self, SIGCHLD};
 use super::wait::WaitQueue;
 use super::*;
 
@@ -15,7 +15,12 @@ pub static GROUP_EXEC_WAIT: WaitQueue = WaitQueue::new();
 /// frame is ever dropped: callers release what they hold first.
 pub fn exit_group(status: i32) -> ! {
     let p = &current().process;
-    if !p.group_exiting.swap(true, Ordering::Relaxed) {
+    if !p.group_exiting.swap(true, Ordering::SeqCst) {
+        // A signal already settled how it ends.
+        let status = match p.fatal.load(Ordering::SeqCst) {
+            0 => status,
+            by => by as i32,
+        };
         p.exit_code.store(status, Ordering::Relaxed);
     }
     kill_others();
@@ -34,7 +39,7 @@ pub fn kill_others() {
         .cloned()
         .collect();
     for o in others {
-        signal::send_thread(&o, SIGKILL);
+        signal::kill_thread(&o);
     }
 }
 
@@ -49,6 +54,10 @@ pub fn do_exit_thread() -> ! {
     let t = current();
     let me = current_arc();
     let p = t.process.clone();
+    let by = p.fatal.load(Ordering::SeqCst);
+    if by != 0 && !p.group_exiting.load(Ordering::SeqCst) {
+        p.exit_code.store(by as i32, Ordering::Relaxed);
+    }
     let code = if p.group_exiting.load(Ordering::Relaxed) || p.threads.lock().len() == 1 {
         p.exit_code.load(Ordering::Relaxed)
     } else {

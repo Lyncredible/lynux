@@ -302,6 +302,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 set_bits(&mut i.pending, i.plain, &i.notes);
             }
             p.sig_head.wake(0);
+            settle(p, Some(t), sig);
             kick(t, sig);
         }
         None => {
@@ -318,6 +319,7 @@ pub fn send_timer(p: &Arc<Process>, t: Option<&Arc<Task>>, note: Note) -> bool {
                 set_bits(&mut s.shared_pending, s.shared_plain, &s.shared_notes);
             }
             p.sig_head.wake(0);
+            settle(p, None, sig);
             wake_taker(p, sig);
         }
     }
@@ -433,8 +435,58 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, info: Option<Sender>) -> KR
     }
     // signalfd readiness.
     p.sig_head.wake(0);
+    settle(p, None, sig);
     wake_taker(p, sig);
     Ok(())
+}
+
+/// End one thread, if its process or an exec has decided so.
+pub fn kill_thread(t: &Arc<Task>) {
+    raise_thread(&mut t.inner.lock(), SIGKILL);
+    kick(t, SIGKILL);
+}
+
+/// `sig` was queued for `p`, or its thread `to`: if it is sure to end the
+/// process, that is settled now, whatever comes later (complete_signal).
+fn settle(p: &Process, to: Option<&Arc<Task>>, sig: u32) {
+    let ends = sig == SIGKILL
+        || matches!(default_action(sig), Default_::Term)
+            && p.sig.lock().actions[sig as usize].handler == SIG_DFL
+            && !crate::syscall::proc::is_ns_init(p);
+    if !ends || p.group_exiting.load(Ordering::Relaxed) || p.fatal.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let threads = p.threads.lock().clone();
+    let first = to.or_else(|| threads.iter().find(|t| t.tid == p.pid));
+    let traced = |t: &Arc<Task>| t.ptrace.traced.load(Ordering::Relaxed);
+    if sig != SIGKILL && first.is_some_and(traced) {
+        return;
+    }
+    // wants_signal: not one that has another to look at first.
+    let wants = |t: &Arc<Task>| {
+        if t.exiting.load(Ordering::Relaxed) {
+            return false;
+        }
+        let i = t.inner.lock();
+        let others = (i.pending | p.sig.lock().shared_pending) & !i.sigmask & !bit(sig);
+        sig == SIGKILL
+            || i.sigmask & bit(sig) == 0
+                && t.state() != State::Stopped
+                && (t.on_cpu.load(Ordering::Relaxed)
+                    || others == 0
+                    || !t.told.load(Ordering::Relaxed))
+    };
+    let taken = match to {
+        Some(t) => wants(t),
+        None => threads.iter().any(wants),
+    };
+    if taken
+        && (p.fatal)
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        threads.iter().for_each(kill_thread);
+    }
 }
 
 /// Send to one thread.
@@ -460,6 +512,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
         }
     }
     t.process.sig_head.wake(0);
+    settle(&t.process, Some(t), sig);
     kick(t, sig);
     Ok(())
 }
@@ -519,6 +572,7 @@ pub fn info_fields(i: Info) -> (i32, u32, u32, u64) {
 }
 
 fn kick(t: &Arc<Task>, sig: u32) {
+    t.told.store(true, Ordering::Relaxed);
     if sig == SIGKILL && t.state() == State::Stopped {
         // wake() leaves stopped tasks alone; SIGKILL ends any stop.
         t.set_state(State::Interruptible);
@@ -664,17 +718,37 @@ const MASK_OFF: u64 = UC_OFF + 296;
 const INFO_OFF: u64 = UC_OFF + 304;
 const FRAME_SIZE: u64 = INFO_OFF + 128;
 
+/// The signal of `want` a thread takes next: its own before its process's,
+/// those a fault raises before others (dequeue_signal).
+pub fn next(own: SigSet, shared: SigSet, want: SigSet) -> Option<u32> {
+    let faults = [SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS];
+    let faults = faults.iter().fold(0, |m, &s| m | bit(s));
+    let set = match own & want {
+        0 => shared & want,
+        m => m,
+    };
+    let set = match set & faults {
+        0 => set,
+        m => m,
+    };
+    (set != 0).then(|| set.trailing_zeros() + 1)
+}
+
 /// Pick a pending deliverable signal and dequeue it.
 type Dequeued = (u32, Option<Info>, Option<Fault>);
 
 fn dequeue(t: &Task) -> Option<Dequeued> {
     let mut i = t.inner.lock();
     let mut s = t.process.sig.lock();
-    let avail = (i.pending | s.shared_pending) & (!i.sigmask | UNBLOCKABLE);
-    if avail == 0 {
+    let kill = (i.pending | s.shared_pending) & bit(SIGKILL) != 0;
+    let sig = match kill {
+        true => Some(SIGKILL),
+        false => next(i.pending, s.shared_pending, !i.sigmask | UNBLOCKABLE),
+    };
+    let Some(sig) = sig else {
+        t.told.store(false, Ordering::Relaxed);
         return None;
-    }
-    let sig = avail.trailing_zeros() + 1;
+    };
     let info = take_pending(t, &mut i, &mut s, sig);
     let fault = i.fault.take_if(|f| f.sig == sig);
     Some((sig, info, fault))
@@ -705,7 +779,11 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             if et != 0 && t.tid != et {
                 super::exit::do_exit_thread();
             }
-            super::exit::exit_group(sig as i32);
+            let by = match t.process.fatal.load(Ordering::SeqCst) {
+                0 => SIGKILL,
+                by => by,
+            };
+            super::exit::exit_group(by as i32);
         }
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
@@ -779,11 +857,11 @@ pub fn handle_signals(tf: &mut TrapFrame) {
                 if act.flags & SA_RESETHAND != 0 {
                     t.process.sig.lock().actions[sig as usize] = SigAction::default();
                 }
-                return;
+                // Another signal's handler runs before this one does.
             }
         }
     }
-    // No handler ran: transparently restart interrupted syscalls.
+    // If no handler is to run: transparently restart interrupted syscalls.
     restart_syscall(tf, None);
     let mut i = t.inner.lock();
     if let Some(m) = i.saved_mask.take() {
