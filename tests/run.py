@@ -22,9 +22,9 @@ ALONE = {"fatalsig", "stopall", "stoptrace", "stopdet", "unixqueue", "uringfull"
 
 # Tests whose `expect` lists only some of the output, or parts of lines.
 LOOSE = set("""
-    klog-ring kstack prockeys unotify fibtrie fibaddr procscsi badargs cputimers threadsoom oom
-    pivot clock fsgsbase unixqueue tcpunread ldt perf fdinfo procthread procent prctl vmaflags
-    vmaname corefilter setmm fcaps unixperm acl tmpfile rawhdr rtlookup addrconf seals procmem
+    klog-ring kstack prockeys unotify fibtrie fibaddr badargs cputimers threadsoom oom
+    pivot clock fsgsbase unixqueue ldt perf fdinfo procthread procent prctl vmaflags
+    vmaname corefilter setmm fcaps unixperm acl tmpfile addrconf seals procmem
     staticpie procraw uprobe stackgrow archprctl landlock https-live zsh-interactive zsh-plugins
     account-tools fs-tools sysctl sys-tools proc-tools proc-files ramfs proc-net sysnet dotfiles
     avx cgroup-tools loopback ns-tools tools vt gdb iptools tcpdump mountcli server
@@ -73,7 +73,7 @@ def test(name, cmdline, expect=(), initrd="", timeout=60, needs=None, script=Non
     with $LYNUX_BOOT (1, 2, ...) passed as env.BOOT. `mem`: QEMU memory size
     (default 2G). `cpus`: QEMU CPU count (default: $LYNUX_SMP, else 2).
     `any_order`: the `expect` lines may come in any order. Unless the test is in
-    LOOSE, the output has them as whole lines, with no others between."""
+    LOOSE, the output has them as whole lines, with none but blank ones between."""
     if name in TESTS:
         raise ValueError("duplicate test name: %s" % name)
     TESTS[name] = dict(cmdline=cmdline, expect=list(expect), initrd=initrd,
@@ -87,6 +87,7 @@ test("irq", "test=irq", ["TEST PASS irq"])
 
 BUILTIN = set(TESTS)
 suites.register(test)
+assert LOOSE <= set(TESTS), LOOSE - set(TESTS)
 
 
 def programs(t):
@@ -155,9 +156,9 @@ def run_one(name, t, verbose):
 
 def differs(expect, out):
     """None if `out` has the lines `expect` from its first to its last and
-    nothing between, else the first difference."""
-    out = [l.rstrip() for l in out.replace("\r", "").split("\n")]
-    expect = [l.rstrip() for l in expect]
+    nothing between but blank ones, else the first difference."""
+    out = [l.rstrip() for l in out.replace("\r", "").split("\n") if l.strip()]
+    expect = [l.rstrip() for l in expect if l.strip()]
     if not expect:
         return None
     if expect[0] not in out:
