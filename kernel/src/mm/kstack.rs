@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 const PAGE: u64 = 4096;
 pub const SIZE: usize = 64 * 1024;
 const PAGES: usize = SIZE / PAGE as usize;
+/// With page tables.
+const NEEDS: usize = PAGES + 3;
 /// Within one PML4 entry, which every address space has from the start.
 const BASE: u64 = 0xffff_c900_0000_0000;
 const STRIDE: u64 = 2 * SIZE as u64;
@@ -50,6 +52,18 @@ impl Stack {
     pub fn new() -> Option<Stack> {
         alloc().map(Stack)
     }
+    /// For clone: without memory for one, a process is killed for it, maybe
+    /// the caller. With no lock held.
+    pub fn new_or_kill() -> Option<Stack> {
+        for _ in 0..4 {
+            let s = Stack::new();
+            if s.is_some() || frame::spare(NEEDS, 1) {
+                return s;
+            }
+            crate::oom::global();
+        }
+        Stack::new()
+    }
     /// Its lowest address, to be given to `free`.
     pub fn take(self) -> usize {
         core::mem::ManuallyDrop::new(self).0
@@ -71,7 +85,7 @@ fn alloc() -> Option<usize> {
         return Some(bottom(slot) as usize);
     }
     // The rest is for what the kernel can't do without.
-    if !frame::spare(PAGES + 3, 1) {
+    if !frame::spare(NEEDS, 1) {
         return None;
     }
     let slot = match s.holes.pop() {

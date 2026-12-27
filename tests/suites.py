@@ -1468,6 +1468,14 @@ def register(test):
         '  later: edge 0, 0 more, level 11, nested 0, eventfd -',
         'TEST PASS epollring',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Threads until memory runs out: a process is killed for them. Output as Linux 7.0's.
+    test("threadsoom", "init=/tests/threadsoom", [
+        '  ended 9, killed for memory: 1',
+        '  ended 9, killed for memory: 1',
+        '  the other process: still there',
+        '  memory is back',
+        'TEST PASS threadsoom',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=180)
     # Edge-triggered epoll on TCP, UDP and other network sockets, unix datagram connects and terminal flushes. Output as Linux 7.0's.
     test("epollnet", "init=/tests/epollnet", [
         'case: edge, TCP',
