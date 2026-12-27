@@ -53,6 +53,8 @@ static void look(int p) {
 static void all(int req, long arg) {
     for (int i = 0; i < 3; i++) ptrace(req, (int)n[8 + i], 0, arg);
 }
+// To its first thread: any could take one to the process.
+static void one(int p, int sig) { syscall(SYS_tgkill, p, p, sig); }
 static void group(const char *what, int sig, int mode) {
     // A leader (its parent in another session if mode is 0) and its child.
     int up[2], st;
@@ -100,19 +102,19 @@ int main() {
         int p = child(), st;
         all(seize ? PTRACE_SEIZE : PTRACE_ATTACH, 0);
         if (!seize) look(p), all(PTRACE_CONT, 0);
-        moving("at first"), kill(p, SIGSTOP), usleep(20000), look(p), moving("SIGSTOP");
+        moving("at first"), one(p, SIGSTOP), usleep(20000), look(p), moving("SIGSTOP");
         ptrace(PTRACE_CONT, p, 0, SIGSTOP), look(p), moving("passed on");
         all(PTRACE_CONT, 0), look(p), moving("continued by ptrace");
-        kill(p, SIGCONT), look(p), all(PTRACE_CONT, 0), moving("SIGCONT");
+        one(p, SIGCONT), look(p), all(PTRACE_CONT, 0), moving("SIGCONT");
         all(PTRACE_CONT, 0), look(p), all(PTRACE_CONT, 0), moving("and on");
         kill(p, SIGKILL), usleep(20000);
         while (waitpid(-1, &st, __WALL) > 0);
     }
     puts("case: seized, listening");
     int p = child(), st, bad = 0;
-    all(PTRACE_SEIZE, 0), kill(p, SIGSTOP), usleep(20000), look(p);
+    all(PTRACE_SEIZE, 0), one(p, SIGSTOP), usleep(20000), look(p);
     ptrace(PTRACE_CONT, p, 0, SIGSTOP), look(p), all(PTRACE_LISTEN, 0), moving("listening"), look(p);
-    kill(p, SIGCONT), look(p), all(PTRACE_CONT, 0), look(p), all(PTRACE_CONT, 0), moving("SIGCONT");
+    one(p, SIGCONT), look(p), all(PTRACE_CONT, 0), look(p), all(PTRACE_CONT, 0), moving("SIGCONT");
     kill(p, SIGKILL), usleep(20000);
     while (waitpid(-1, &st, __WALL) > 0);
     puts("case: threads come and go");
@@ -123,7 +125,7 @@ int main() {
         n[0]++;
     }
     usleep(20000);
-    for (int i = 0; i < 1000; i++) {
+    for (int i = 0; i < 10000; i++) {
         kill(p, SIGSTOP), waitpid(p, &st, WUNTRACED), bad += !WIFSTOPPED(st);
         long a = n[0];
         usleep(100), bad += a != n[0];

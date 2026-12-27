@@ -1030,20 +1030,29 @@ fn stop_here(tf: &mut TrapFrame) {
     if super::ptrace::is_traced() && !super::ptrace::group_stop(tf, sig) {
         return;
     }
-    let on = || {
-        // Another stop may have begun after a SIGCONT it didn't see.
-        p.stopped.load(Ordering::SeqCst) && !t.stop.load(Ordering::SeqCst) && !fatal_pending(t)
-    };
-    while on() {
+    loop {
         let irq = crate::sync::irq_save();
-        t.set_state(State::Stopped);
-        // It may have ended before the state was set.
-        if on() {
+        let stays = {
+            // Under the lock, as begin_stop counts who sleeps already: not
+            // between a new stop's start and this thread's mark for it.
+            let _s = p.stopping.lock();
+            let stays = p.stopped.load(Ordering::SeqCst) && !t.stop.load(Ordering::SeqCst);
+            if stays {
+                t.set_state(State::Stopped);
+            }
+            stays
+        };
+        // SIGKILL looks at the state once it is queued.
+        let dies = fatal_pending(t);
+        if stays && !dies {
             super::schedule();
         } else {
             super::set_running();
         }
         crate::sync::irq_restore(irq);
+        if !stays || dies {
+            return;
+        }
     }
 }
 
