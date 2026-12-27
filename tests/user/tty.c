@@ -47,17 +47,28 @@ int main(void) {
     // Background process group: tcsetpgrp raises SIGTTOU even without TOSTOP.
     struct termios t;
     CHECK(tcgetattr(0, &t) == 0 && !(t.c_lflag & TOSTOP));
+    int st;
     pid_t c = fork();
     if (c == 0) {
-        setpgid(0, 0);
-        tcsetpgrp(0, getpgrp());
-        _exit(3);
+        c = fork();
+        if (c == 0) {
+            setpgid(0, 0);
+            tcsetpgrp(0, getpgrp());
+            _exit(3);
+        }
+        CHECK(waitpid(c, &st, WUNTRACED) == c);
+        CHECK(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTTOU);
+        kill(c, SIGKILL);
+        _exit(waitpid(c, &st, 0) != c);
     }
-    int st;
-    CHECK(waitpid(c, &st, WUNTRACED) == c);
-    CHECK(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTTOU);
-    kill(c, SIGKILL);
-    waitpid(c, &st, 0);
+    CHECK(waitpid(c, &st, 0) == c && st == 0);
+    // A group that only pid 1 could continue isn't stopped.
+    c = fork();
+    if (c == 0) {
+        setpgid(0, 0);
+        _exit(tcsetpgrp(0, getpgrp()) == -1 && errno == EIO ? 0 : 1);
+    }
+    CHECK(waitpid(c, &st, 0) == c && st == 0);
     CHECK(tcgetpgrp(0) == getpgrp());
     // ...but is allowed when SIGTTOU is ignored.
     c = fork();

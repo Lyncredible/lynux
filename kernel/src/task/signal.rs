@@ -353,20 +353,33 @@ fn wake_taker(p: &Process, sig: u32) {
 fn job_control(p: &Arc<Process>, sig: u32) {
     if sig == SIGCONT && !p.ending() {
         // Resume a stopped process; drop pending stop signals.
-        if p.stopped.swap(false, Ordering::SeqCst) {
-            *p.event.lock() = ChildEvent::Continued;
-            notify_parent(p, SIGCHLD);
-        }
-        flush(p, STOP_SET, true);
-        for t in p.threads.lock().iter() {
-            if t.state() == State::Stopped {
-                t.set_state(State::Interruptible);
-                super::wake(t);
+        let was = {
+            let _s = p.stopping.lock();
+            let was = stop_ended(p);
+            if was {
+                *p.event.lock() = ChildEvent::Continued;
             }
+            flush(p, STOP_SET, true);
+            for t in p.threads.lock().iter() {
+                t.stop.store(false, Ordering::SeqCst);
+                t.stop_taken.store(false, Ordering::SeqCst);
+                // A seized one tells its tracer (ptrace_trap_notify).
+                if super::ptrace::notify_cont(t) && t.state() == State::Interruptible {
+                    super::wake(t);
+                }
+                if t.state() == State::Stopped {
+                    t.set_state(State::Interruptible);
+                    super::wake(t);
+                }
+            }
+            was
+        };
+        if was {
+            notify_parent(p, SIGCHLD);
         }
     }
     if STOP_SET & bit(sig) != 0 {
-        flush(p, bit(SIGCONT), false);
+        flush(p, bit(SIGCONT), true);
     }
 }
 
@@ -599,7 +612,7 @@ pub fn fatal_pending(t: &Task) -> bool {
 /// drops (Linux SIGNAL_UNKILLABLE): one it has no handler for, unless
 /// SIGKILL or SIGSTOP from an ancestor namespace (the initial namespace's
 /// init has none, so it drops them all).
-pub fn init_drops(target: &Process, sig: u32) -> bool {
+pub fn init_drops(target: &Arc<Process>, sig: u32) -> bool {
     let ns = target.ns.lock().pid.clone();
     if ns.nr(target.pid) != 1 || sig == 0 {
         return false;
@@ -616,8 +629,13 @@ pub fn init_drops(target: &Process, sig: u32) -> bool {
         return false;
     }
     let from_outside = ns.nr(current().pid()) == 0;
-    target.sig.lock().actions[sig as usize].handler == SIG_DFL
-        && !(from_outside && (sig == SIGKILL || sig == SIGSTOP))
+    let drops = target.sig.lock().actions[sig as usize].handler == SIG_DFL
+        && !(from_outside && (sig == SIGKILL || sig == SIGSTOP));
+    if drops {
+        // SIGCONT continues it all the same (prepare_signal).
+        job_control(target, sig);
+    }
+    drops
 }
 
 /// kill(2): `pid` in the caller's PID namespace; -1 is every process it
@@ -754,6 +772,9 @@ fn dequeue(t: &Task) -> Option<Dequeued> {
     };
     let info = take_pending(t, &mut i, &mut s, sig);
     let fault = i.fault.take_if(|f| f.sig == sig);
+    if STOP_SET & bit(sig) != 0 {
+        t.stop_taken.store(true, Ordering::SeqCst);
+    }
     Some((sig, info, fault))
 }
 
@@ -774,7 +795,17 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         super::exit::do_exit_thread();
     }
     super::ptrace::pending_traps(tf);
-    while let Some((mut sig, mut timer, mut fault)) = dequeue(t) {
+    loop {
+        if t.stop.load(Ordering::SeqCst) && !t.process.ending() {
+            stop_here(tf);
+            continue;
+        }
+        if t.ptrace.interrupt.load(Ordering::Relaxed) {
+            super::ptrace::pending_traps(tf);
+        }
+        let Some((mut sig, mut timer, mut fault)) = dequeue(t) else {
+            break;
+        };
         if sig == SIGKILL {
             // de_thread(): a sibling already inside this loop must still
             // die thread-only — the execing thread waits for the last one.
@@ -791,6 +822,7 @@ pub fn handle_signals(tf: &mut TrapFrame) {
         if super::ptrace::is_traced() {
             // Signal-delivery-stop: the tracer may suppress or replace it.
             let orig = sig;
+            t.stop_taken.store(true, Ordering::SeqCst);
             sig = super::ptrace::signal_stop(tf, sig, timer, fault);
             if sig != orig {
                 (timer, fault) = (None, None); // replaced by the tracer
@@ -828,8 +860,10 @@ pub fn handle_signals(tf: &mut TrapFrame) {
             SIG_DFL => match default_action(sig) {
                 Default_::Ign | Default_::Cont => continue,
                 Default_::Stop => {
-                    if !super::ptrace::is_traced() || super::ptrace::group_stop(tf, sig) {
-                        stop_process(sig);
+                    // SIGTSTP and the like don't stop a group nobody could
+                    // continue.
+                    if sig == SIGSTOP || !orphaned_pgrp(&t.process) {
+                        begin_stop(t, sig);
                     }
                     continue;
                 }
@@ -901,30 +935,137 @@ fn restart_syscall(tf: &mut TrapFrame, handler: Option<bool>) {
     tf.vector = 0; // only once
 }
 
-fn stop_process(sig: u32) {
-    let t = current();
+/// Stopped processes.
+static STOPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `p` is no longer stopped; whether it was.
+pub fn stop_ended(p: &Process) -> bool {
+    let was = p.stopped.swap(false, Ordering::SeqCst);
+    if was {
+        STOPPED.fetch_sub(1, Ordering::SeqCst);
+    }
+    was
+}
+
+/// `p` ended, or its parent `parent` did: if that leaves p's group with no
+/// one to continue it and a member is stopped, all of it gets SIGHUP and
+/// SIGCONT (kill_orphaned_pgrp).
+pub fn orphan_check(p: &Process, parent: &Process) {
+    let pg = p.pgid();
+    if STOPPED.load(Ordering::SeqCst) == 0
+        || parent.pgid() == pg
+        || parent.sid() != p.sid()
+        || !orphaned_pgrp(p)
+    {
+        return;
+    }
+    let mut group = super::all_processes();
+    group.retain(|q| q.pgid() == pg && q.zombie.lock().is_none());
+    if group.iter().any(|q| q.stopped.load(Ordering::SeqCst)) {
+        for sig in [SIGHUP, SIGCONT] {
+            group.iter().for_each(|q| send_process(q, sig));
+        }
+    }
+}
+
+/// `sig`, which `t` took, stops its process: every thread is to take part,
+/// unless a SIGCONT came after it (do_signal_stop).
+fn begin_stop(t: &Task, sig: u32) {
+    let p = &t.process;
+    let mut s = p.stopping.lock();
+    if !t.stop_taken.swap(false, Ordering::SeqCst) || p.ending() {
+        return;
+    }
+    if !p.stopped.swap(true, Ordering::SeqCst) {
+        STOPPED.fetch_add(1, Ordering::SeqCst);
+        *s = (sig, false);
+    }
+    for x in p.threads.lock().iter() {
+        let there = x.state() == State::Stopped && !x.ptrace.traced.load(Ordering::Relaxed);
+        if x.exiting.load(Ordering::SeqCst) || there {
+            continue;
+        }
+        x.stop.store(true, Ordering::SeqCst);
+        if x.tid == t.tid {
+        } else if x.state() == State::Interruptible {
+            super::wake(x);
+        } else {
+            super::kick_running(x);
+        }
+    }
+}
+
+/// `t` has stopped, or ends: the last one to tells the parent, unless that
+/// traces it and hears by ptrace.
+pub fn join_stop(t: &Task) {
     let p = t.process.clone();
-    if !p.stopped.swap(true, Ordering::Relaxed) {
-        *p.event.lock() = ChildEvent::Stopped(sig as i32);
+    let tell = {
+        let mut s = p.stopping.lock();
+        if !t.stop.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let threads = p.threads.lock();
+        let last = !(threads.iter()).any(|x| x.stop.load(Ordering::SeqCst));
+        let first = threads.first().cloned();
+        drop(threads);
+        let last = last && p.stopped.load(Ordering::SeqCst) && !s.1;
+        s.1 |= last;
+        let tell = last && !first.is_some_and(|f| super::ptrace::by_parent(&f));
+        if tell {
+            *p.event.lock() = ChildEvent::Stopped(s.0 as i32);
+        }
+        tell
+    };
+    if tell {
         notify_parent(&p, SIGCHLD);
     }
-    while p.stopped.load(Ordering::SeqCst) {
+}
+
+/// Take part in the stop of the current process, until SIGCONT or its end.
+fn stop_here(tf: &mut TrapFrame) {
+    let t = current();
+    let p = &t.process;
+    let sig = p.stopping.lock().0;
+    join_stop(t);
+    if super::ptrace::is_traced() && !super::ptrace::group_stop(tf, sig) {
+        return;
+    }
+    loop {
         let irq = crate::sync::irq_save();
-        t.set_state(State::Stopped);
-        // A SIGCONT may have come in before the state was set, or a signal
-        // that ends it.
-        if p.stopped.load(Ordering::SeqCst) && !fatal_pending(t) {
+        let stays = {
+            // Under the lock, as begin_stop counts who sleeps already: not
+            // between a new stop's start and this thread's mark for it.
+            let _s = p.stopping.lock();
+            let stays = p.stopped.load(Ordering::SeqCst) && !t.stop.load(Ordering::SeqCst);
+            if stays {
+                t.set_state(State::Stopped);
+            }
+            stays
+        };
+        // SIGKILL looks at the state once it is queued.
+        let dies = fatal_pending(t);
+        if stays && !dies {
             super::schedule();
         } else {
             super::set_running();
         }
         crate::sync::irq_restore(irq);
-        if t.inner.lock().pending & bit(SIGKILL) != 0
-            || p.sig.lock().shared_pending & bit(SIGKILL) != 0
-        {
-            break;
+        if !stays || dies {
+            return;
         }
     }
+}
+
+/// Whether no member of the process's group has its parent in another
+/// group of the session, one that could continue it (will_become_orphaned_pgrp).
+pub fn orphaned_pgrp(p: &Process) -> bool {
+    let pg = p.pgid();
+    !super::all_processes().iter().any(|q| {
+        q.pgid() == pg
+            && q.zombie.lock().is_none()
+            && q.parent()
+                .is_some_and(|x| x.pid != 1 && x.pgid() != pg && x.sid() == q.sid())
+    })
 }
 
 fn setup_frame(

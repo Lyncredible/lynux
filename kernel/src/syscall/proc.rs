@@ -310,6 +310,10 @@ fn do_clone(
             crate::task::unregister_task(tid);
             return Err(EAGAIN);
         }
+        // Born into a stop that began (begin_stop marks those in the list).
+        if flags & CLONE_THREAD != 0 && me.stop.load(Ordering::SeqCst) {
+            child.stop.store(true, Ordering::SeqCst);
+        }
         threads.push(child.clone());
     }
     if flags & CLONE_THREAD == 0 {
