@@ -347,10 +347,11 @@ fn wake_taker(p: &Process, sig: u32) {
 }
 
 /// Job-control side effects of sending `sig` to `p` (any source, timers
-/// included): SIGCONT/SIGKILL resume a stopped process and drop pending
-/// stops; a stop signal drops a pending SIGCONT.
+/// included): SIGCONT resumes a stopped process and drops pending stops; a
+/// stop signal drops a pending SIGCONT. SIGKILL ends a stop once queued
+/// (settle): before, the process would run on.
 fn job_control(p: &Arc<Process>, sig: u32) {
-    if sig == SIGCONT || sig == SIGKILL {
+    if sig == SIGCONT && !p.ending() {
         // Resume a stopped process; drop pending stop signals.
         if p.stopped.swap(false, Ordering::SeqCst) {
             *p.event.lock() = ChildEvent::Continued;
@@ -499,6 +500,7 @@ pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResul
     if sig == 0 || sig > 64 {
         return Ok(());
     }
+    job_control(&t.process, sig);
     let blocked = t.inner.lock().sigmask & bit(sig) != 0 || t.ptrace.traced.load(Ordering::Relaxed);
     if ignored(&t.process, sig) && sig != SIGKILL && !blocked {
         return Ok(());
@@ -692,6 +694,7 @@ pub fn sigchld_info(p: &Process) -> Option<(i32, u32, i32)> {
             return Some((code, c.pid, status));
         }
         match *c.event.lock() {
+            _ if c.ending() => {}
             ChildEvent::Stopped(sig) => return Some((5, c.pid, sig)),
             ChildEvent::Continued => return Some((6, c.pid, SIGCONT as i32)),
             _ => {}

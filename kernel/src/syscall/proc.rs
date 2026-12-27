@@ -966,6 +966,8 @@ fn look(
         any = true;
         let mut ev = c.event.lock();
         match *ev {
+            // Killed: neither stopped nor continued any more.
+            _ if c.ending() => {}
             ChildEvent::Stopped(sig) if options & WUNTRACED != 0 => {
                 if take {
                     *ev = ChildEvent::None;

@@ -188,7 +188,9 @@ int main(void) {
     drain("reader no signal", 200);
     c = fork();
     if (c == 0) {
-        show("child truncate", truncate("/t/f", 0));
+        int r = truncate("/t/f", 0);
+        usleep(200000); // its parent's lines first
+        show("child truncate", r);
         fflush(stdout);
         _exit(0);
     }

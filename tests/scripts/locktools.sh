@@ -13,6 +13,9 @@ wait
 flock -s f -c 'flock -s -n f -c "echo nested shared ok"'
 flock -x f -c 'flock -n f -c true; echo "nested ex rc $?"'
 exec 8>g
-flock -x 8 && lslocks -n -o TYPE,MODE -p $$
-flock -u 8 && lslocks -n -o TYPE,MODE -p $$ | wc -l
+# Not by lslocks -p: older ones, as CI's 2.39, seem to go by the locker's pid,
+# flock's own, which has ended.
+fd8() { echo "fd 8: $(grep -c 'lock:.*FLOCK  *ADVISORY  *WRITE' /proc/$$/fdinfo/8)"; }
+flock -x 8 && fd8
+flock -u 8 && fd8
 echo "TEST PASS locktools"

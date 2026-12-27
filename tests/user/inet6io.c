@@ -135,6 +135,20 @@ static void got(const char *w, int s) {
     int n = recvfrom(s, b, sizeof b, 0, (void *)&a, &l);
     printf("  %s: %s from %s%%%d\n", w, name(n < 0 ? errno : 0), inet_ntop(AF_INET6, &a.sin6_addr, x, sizeof x), a.sin6_scope_id);
 }
+// Wait until no address is tentative: 1 to 2 seconds.
+static void settled(void) {
+    for (int i = 0, wait = 1; wait && i < 100; i++) {
+        char b[200];
+        unsigned f;
+        FILE *p = fopen("/proc/net/if_inet6", "r");
+        for (wait = 0; p && fgets(b, sizeof b, p);)
+            wait |= sscanf(b, "%*s %*s %*s %*s %x", &f) == 1 && f & IFA_F_TENTATIVE;
+        if (p)
+            fclose(p);
+        if (wait)
+            usleep(50000);
+    }
+}
 int main(void) {
     setbuf(stdout, NULL);
     mkdir("/proc", 0755);
@@ -159,6 +173,7 @@ int main(void) {
     ifa(s, SIOCSIFADDR, "::", 64, eth);
     ifa(s, SIOCSIFADDR, "fd00:3::1", 128, 1);
     ifa(s, SIOCSIFADDR, "fd00:4::1", 0, 1);
+    settled();
     addrs();
     ifa(s, SIOCDIFADDR, "fd00:3::1", 64, 1);
     ifa(s, SIOCDIFADDR, "fd00:3::1", 128, eth);
