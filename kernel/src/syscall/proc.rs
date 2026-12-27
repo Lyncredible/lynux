@@ -688,7 +688,7 @@ pub fn sys_execve(
         p.clone()
     };
     let exe = (exe.unwrap_or(canon), exe_live);
-    exec_commit(tf, img, exe, &comm, &next, readable, &old, execfd)?;
+    exec_commit(tf, img, exe, &comm, (&next, secure), readable, &old, execfd)?;
     current().process.personality.store(per, Ordering::Relaxed);
     crate::task::ptrace::on_exec(tf);
     Ok(0)
@@ -717,7 +717,7 @@ fn exec_commit(
     img: crate::exec::Image,
     (path, live): (String, Option<Arc<crate::fs::live::LivePath>>),
     name: &str,
-    next: &crate::task::cred::Cred,
+    (next, secure): (&crate::task::cred::Cred, bool),
     readable: bool,
     old: &crate::task::cred::Cred,
     execfd: Option<Arc<crate::fd::File>>,
@@ -844,14 +844,16 @@ fn exec_commit(
     crate::task::itimer::exec(&me.process);
     crate::perf::exec(me);
     // An execute-only image must not be exposed through a core dump.
-    let dumpable = readable && next.euid == next.uid && next.egid == next.gid;
+    // Nor may who started it look into one that gains ids or capabilities.
+    let dumpable =
+        readable && next.euid == next.uid && next.egid == next.gid && next.prm & !old.prm == 0;
     me.process.dumpable.store(dumpable, Ordering::Relaxed);
     me.process
         .exit_signal
         .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);
     // Before it gains privileges: signals its children were given for it stop.
     me.process.exec_id.fetch_add(1, Ordering::Release);
-    super::prctl::exec(me, next.euid != next.uid || next.egid != next.gid);
+    super::prctl::exec(me, secure || next.prm & !old.prm != 0);
     crate::task::cred::exec(&me.process, *next);
     if !dumpable {
         // Others' events don't count a program they may not look into.

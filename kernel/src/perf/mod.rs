@@ -1006,10 +1006,10 @@ pub fn sys_perf_event_open(
         t.perf.lock().push(ev.clone());
         // An exec since the check may have let its events go before.
         use crate::task::cred;
-        if cred::access_to(&t.process, cred::may_access, || ())?.is_none() {
-            ev.detach(t);
-            t.perf.lock().retain(|x| !Arc::ptr_eq(x, &ev));
-            return Err(EACCES);
+        let may = cred::access_to(&t.process, cred::may_access, || ());
+        if !matches!(may, Ok(Some(()))) {
+            close(&ev);
+            return Err(may.err().unwrap_or(EACCES));
         }
     }
     if let Some(g) = &group {

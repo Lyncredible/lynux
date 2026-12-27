@@ -8460,6 +8460,22 @@ def register(test):
         '  set-user-ID by root: open ok, read ok, counted the program, exit 0',
         'TEST PASS looks',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # An exec that gains capabilities: undumpable, no parent-death signal, no events. Output as Linux 7.0's.
+    test("capexec", "init=/tests/capexec", [
+        'case: what an exec gains',
+        '  plain: dumpable 1, permitted 0 effective 0, secure 0, death signal 10, maps ok owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        '  file-capability: dumpable 0, permitted 2000 effective 2000, secure 1, death signal 0, maps EACCES owner 0, readv EPERM, late event EACCES, event ok left, exit 0',
+        '  permitted-only: dumpable 0, permitted 2000 effective 0, secure 1, death signal 0, maps EACCES owner 0, readv EPERM, late event EACCES, event ok left, exit 0',
+        '  inheritable,-not-had: dumpable 1, permitted 0 effective 0, secure 1, death signal 0, maps ok owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        '  inheritable,-had: dumpable 1, permitted 2000 effective 2000, secure 1, death signal 0, maps EACCES owner 1000, readv EPERM, late event EACCES, event EACCES left, exit 0',
+        '  file-capability-it-had: dumpable 1, permitted 2000 effective 2000, secure 1, death signal 0, maps EACCES owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        '  no-new-privileges: dumpable 1, permitted 0 effective 0, secure 1, death signal 0, maps ok owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        '  ambient: dumpable 1, permitted 2000 effective 2000, secure 0, death signal 10, maps EACCES owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        "  another-user's: dumpable 0, permitted 0 effective 0, secure 1, death signal 0, maps EACCES owner 0, readv EPERM, late event EACCES, event ok left, exit 0",
+        '  drops-what-it-had: dumpable 1, permitted 0 effective 0, secure 0, death signal 10, maps ok owner 1000, readv ok, late event ok, event ok counts it, exit 0',
+        '  root-regains: dumpable 0, permitted ffffffff effective ffffffff, secure 0, death signal 0, maps EACCES owner 0, readv EPERM, late event EACCES, event ok left, exit 0',
+        'TEST PASS capexec',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',
