@@ -355,7 +355,7 @@ impl Task {
         let shared = self.process.sig.lock().shared_pending;
         ((i.pending | shared) & !i.sigmask) != 0
             || (i.pending | shared) & signal::UNBLOCKABLE != 0
-            || self.ptrace.interrupt.load(Ordering::Relaxed)
+            || ptrace::interrupted(self)
             || self.notify.load(Ordering::Relaxed)
             || self.stop.load(Ordering::SeqCst)
     }

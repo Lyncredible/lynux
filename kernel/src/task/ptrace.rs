@@ -329,18 +329,19 @@ pub fn by_parent(t: &Task) -> bool {
         }
 }
 
+/// `t` joins its process's stop: a seized one tells of all that was asked of it
+/// in one report (do_jobctl_trap).
+pub fn joins_stop(t: &Task) {
+    let mut s = t.ptrace.st.lock();
+    if s.seized {
+        s.start_stop = false;
+        t.ptrace.interrupt.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Group-stop of a tracee: true if it should then stay job-control stopped.
 pub fn group_stop(tf: &mut TrapFrame, sig: u32) -> bool {
-    let t = current();
-    let seized = {
-        let mut s = t.ptrace.st.lock();
-        if s.seized {
-            // One report for all that was asked (do_jobctl_trap).
-            s.start_stop = false;
-            t.ptrace.interrupt.store(false, Ordering::SeqCst);
-        }
-        s.seized
-    };
+    let seized = current().ptrace.st.lock().seized;
     let ev = if seized { (EVENT_STOP as i32) << 16 } else { 0 };
     matches!(
         stop(
@@ -423,10 +424,11 @@ fn attach(t: &Arc<Task>, tracer: &Arc<Process>, seized: bool, options: u32) {
         s.seized = seized;
         s.options = options;
         s.exit = None;
+        // What an earlier tracer asked for.
+        s.start_stop = false;
+        t.ptrace.interrupt.store(false, Ordering::SeqCst);
     }
     t.ptrace.sys.store(false, Ordering::Relaxed);
-    // What an earlier tracer asked for.
-    t.ptrace.interrupt.store(false, Ordering::SeqCst);
     t.ptrace.traced.store(true, Ordering::Relaxed);
     tracer.tracees.lock().push(t.clone());
     // One in a stop has it told to the tracer.
@@ -458,6 +460,7 @@ fn detach(t: &Arc<Task>, sig: u32) {
     t.ptrace.traced.store(false, Ordering::Relaxed);
     t.ptrace.sys.store(false, Ordering::Relaxed);
     t.ptrace.step.store(false, Ordering::Relaxed);
+    t.ptrace.interrupt.store(false, Ordering::SeqCst);
     clear_debugregs(t);
     if let Some(tr) = tracer {
         tr.tracees.lock().retain(|x| x.tid != t.tid);
@@ -1008,7 +1011,15 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             if req == SEIZE { data as u32 } else { 0 },
         );
         if req == ATTACH {
-            signal::send_thread(&t, SIGSTOP);
+            // SEND_SIG_PRIV
+            let by = signal::Sender {
+                code: 0x80,
+                pid: 0,
+                uid: 0,
+                value: 0,
+                poll: false,
+            };
+            let _ = signal::send_thread_info(&t, SIGSTOP, Some(by));
         }
         return Ok(0);
     }
@@ -1183,6 +1194,10 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
             Ok(0)
         }
         GETSIGINFO => {
+            // An attached one has none in a group stop.
+            if group && !t.ptrace.st.lock().seized {
+                return Err(EINVAL);
+            }
             uaccess::write_bytes(data, &siginfo(&t))?;
             Ok(0)
         }

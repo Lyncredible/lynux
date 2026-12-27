@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -33,6 +34,8 @@ static void sig(int t, int s) { syscall(SYS_tgkill, p, t, s); }
 static void begin(const char *n) {
     printf("case: %s\n", n), memset((void *)sh, 0, 64);
     if (!(p = fork())) {
+        sigset_t m;
+        sigemptyset(&m), sigaddset(&m, SIGCHLD), sigprocmask(SIG_BLOCK, &m, 0);
         pthread_t t;
         pthread_create(&t, 0, work, 0), sh[0] = syscall(SYS_gettid);
         signal(SIGUSR1, count);
@@ -77,5 +80,35 @@ int main() {
     sh[5] = 1, see("vfork"), pt(PTRACE_CONT, a, SIGUSR1), see("then"), printf("  heard %d\n", sh[4]), pt(PTRACE_CONT, a, 0), see("then");
     sig(a, SIGSTOP), see("signal"), pt(PTRACE_CONT, a, SIGSTOP), see("delivered"), pt(PTRACE_CONT, a, SIGUSR1), see("then"), printf("  heard %d\n", sh[4]);
     sig(a, SIGUSR1), see("signal"), pt(PTRACE_CONT, a, SIGUSR1), see("then"), printf("  heard %d\n", sh[4]), end();
+    for (int k = 0; k < 2; k++) {
+        printf("case: let go with %s pending\n", k ? "SIGCONT's stop" : "an interrupt");
+        memset((void *)sh, 0, 64);
+        if (!(p = fork())) {
+            for (;;) {
+                usleep(1000), sh[2]++;
+                if (sh[5]) {
+                    int c = fork();
+                    if (!c) _exit(7);
+                    int st = 0, r = waitpid(c, &st, 0);
+                    struct rusage u;
+                    getrusage(RUSAGE_SELF, &u), sh[6] = u.ru_utime.tv_sec * 1000 + u.ru_utime.tv_usec / 1000 + u.ru_stime.tv_sec * 1000 + u.ru_stime.tv_usec / 1000;
+                    sh[4] = r == c ? st : -1, sh[5] = 0;
+                }
+            }
+        }
+        while (!sh[2]) usleep(1000);
+        a = p, b = 0, pt(PTRACE_SEIZE, a, 0), pt(PTRACE_INTERRUPT, a, 0), see("interrupted");
+        k ? kill(p, SIGCONT) : pt(PTRACE_INTERRUPT, a, 0);
+        printf("  let go %d\n", pt(PTRACE_DETACH, a, 0));
+        int n = sh[2];
+        usleep(200000), printf("  goes on %d\n", sh[2] > n + 10), sh[5] = 1;
+        for (int i = 0; i < 300 && sh[5]; i++) usleep(1000);
+        printf("  forked %d, child ended %x, busy %d\n", !sh[5], sh[4], sh[6] > 100), end();
+    }
+    begin("attached, not seized");
+    printf("  attach %d\n", pt(PTRACE_ATTACH, a, 0)), see("attached"), pt(PTRACE_CONT, a, 0);
+    sig(a, SIGSTOP), see("signal"), pt(PTRACE_CONT, a, SIGSTOP), see("delivered");
+    siginfo_t i;
+    printf("  siginfo %d", ptrace(PTRACE_GETSIGINFO, a, 0, &i) < 0 ? -errno : 0), printf(", continue %d\n", pt(PTRACE_CONT, a, 0)), see("then"), end();
     puts("TEST PASS stopmore");
 }

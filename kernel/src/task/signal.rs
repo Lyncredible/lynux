@@ -1014,6 +1014,12 @@ pub fn stopped_by(p: &Process) -> Option<u32> {
 /// Wake `t` from an interruptible sleep or its process's stop, but not from a
 /// ptrace stop, which only its tracer ends.
 pub fn rouse(t: &Arc<Task>) {
+    let _s = t.process.stopping.lock();
+    rouse_locked(t);
+}
+
+/// `rouse`, with the process's `stopping` held.
+fn rouse_locked(t: &Arc<Task>) {
     if t.in_stop.load(Ordering::SeqCst) && t.state() == State::Stopped {
         t.set_state(State::Interruptible);
     }
@@ -1029,7 +1035,7 @@ pub fn rejoin_stop(t: &Arc<Task>) {
     let _s = p.stopping.lock();
     if p.stopped.load(Ordering::SeqCst) && !p.ending() && !t.exiting.load(Ordering::SeqCst) {
         t.stop.store(true, Ordering::SeqCst);
-        rouse(t);
+        rouse_locked(t);
     }
 }
 
@@ -1042,6 +1048,8 @@ pub fn join_stop(t: &Task) -> bool {
         if !t.stop.swap(false, Ordering::SeqCst) {
             return false;
         }
+        // Not once it is over: SIGCONT has its own report.
+        super::ptrace::joins_stop(t);
         let threads = p.threads.lock();
         let last = !(threads.iter()).any(|x| x.stop.load(Ordering::SeqCst));
         let first = threads.first().cloned();
