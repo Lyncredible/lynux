@@ -315,10 +315,21 @@ pub fn file_caps(n: &dyn crate::fs::Node, ns: &UserNs) -> KResult<Option<FileCap
     }))
 }
 
+/// What an exec that is traced, shares fs state or has no_new_privs does with
+/// a gain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unsafe {
+    /// It is none of them.
+    No,
+    /// No more capabilities than the process holds.
+    Caps,
+    /// Nor other ids than its real ones.
+    Ids,
+}
+
 /// The credentials after exec (Linux cap_bprm_creds_from_file), from the
-/// current `old` ones and the effective ids `euid`/`egid` the file
-/// grants. `unsafe_exec`: traced, sharing fs state, or no_new_privs; a
-/// gain is then capped to what the process holds. Returns them and
+/// current `old` ones and the effective ids `euid`/`egid` it would have;
+/// `changed`: they aren't those it has, or a group it is in. Returns them and
 /// whether the exec is secure (AT_SECURE); EPERM if the file's forced
 /// capabilities can't all be granted.
 pub fn bprm_creds(
@@ -326,8 +337,9 @@ pub fn bprm_creds(
     root: u32,
     euid: u32,
     egid: u32,
+    changed: bool,
     fcaps: Option<FileCaps>,
-    unsafe_exec: bool,
+    how: Unsafe,
 ) -> KResult<(Cred, bool)> {
     let mut new = *old;
     (new.euid, new.egid) = (euid, egid);
@@ -351,18 +363,21 @@ pub fn bprm_creds(
             effective = true;
         }
     }
-    let is_setid = new.euid != old.uid || new.egid != old.gid;
     let gained = new.prm & !old.prm != 0;
-    if (is_setid || gained) && unsafe_exec {
+    if (changed || gained) && how != Unsafe::No {
+        if how == Unsafe::Ids {
+            (new.euid, new.egid) = (new.uid, new.gid);
+        }
         new.prm &= old.prm;
     }
     (new.suid, new.fsuid, new.sgid, new.fsgid) = (new.euid, new.euid, new.egid, new.egid);
-    if fcaps.is_some() || is_setid {
+    if fcaps.is_some() || changed {
         new.amb = 0;
     }
     new.prm |= new.amb;
     new.eff = if effective { new.prm } else { new.amb };
-    let secure = is_setid || (new.uid != root && (effective || new.prm & !new.amb != 0));
+    let other = (new.euid, new.egid) != (old.uid, old.gid);
+    let secure = changed || other || (new.uid != root && (effective || new.prm & !new.amb != 0));
     new.secbits &= !SECBIT_KEEP_CAPS;
     Ok((new, secure))
 }

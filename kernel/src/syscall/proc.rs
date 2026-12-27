@@ -4,6 +4,7 @@ use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::sync::SpinLock;
+use crate::task::cred::Unsafe;
 use crate::task::exit::{GROUP_EXEC_WAIT, VFORK_WAIT, exit_group, exit_status, release_vfork};
 use crate::task::signal::{SIGCHLD, SigAction};
 use crate::task::wait::{WaitError, wait_event};
@@ -609,9 +610,8 @@ pub fn sys_execve(
     // The personality(2) flags it doesn't keep (per_clear).
     let mut unsafe_flags = 0;
     let nosuid = cmnt & crate::fs::path::ATTR_NOSUID != 0;
-    if next.no_new_privs {
-        (next.euid, next.egid) = (next.uid, next.gid);
-    } else if st.mode & 0o6000 != 0
+    if !next.no_new_privs
+        && st.mode & 0o6000 != 0
         && ns.up(st.uid, false).is_some()
         && ns.up(st.gid, true).is_some()
         && !nosuid
@@ -625,42 +625,25 @@ pub fn sys_execve(
             unsafe_flags = crate::exec::PER_CLEAR_ON_SETID;
         }
     }
-    // Linux records secure execution before the unsafe-exec downgrade.
-    // The dynamic linker still needs AT_SECURE when tracing or CLONE_FS
-    // prevents a file from granting the requested effective IDs.
-    let setid = next.euid != next.uid || next.egid != next.gid;
-    let restricted = restricted_exec();
+    // What it has already isn't a change, though its real ids are others.
+    let member = |g| g == old.fsgid || current().process.groups.lock().contains(&g);
+    let changed = next.euid != old.euid || !member(next.egid);
+    let how = if !old.no_new_privs && !restricted_exec() {
+        Unsafe::No
+    } else if old.no_new_privs || !old.capable(crate::task::cred::CAP_SETUID) {
+        Unsafe::Ids
+    } else {
+        Unsafe::Caps
+    };
     // File capabilities (not on nosuid mounts), ambient, root's.
     let fcaps = if nosuid {
         None
     } else {
         crate::task::cred::file_caps(&*cnode, &ns)?
     };
-    let (mut next, secure) = crate::task::cred::bprm_creds(
-        &old,
-        ns.root(),
-        next.euid,
-        next.egid,
-        fcaps,
-        restricted || old.no_new_privs,
-    )?;
-    if setid && restricted {
-        (next.euid, next.egid) = (next.uid, next.gid);
-        (next.suid, next.fsuid, next.sgid, next.fsgid) = (next.uid, next.uid, next.gid, next.gid);
-    }
-    // Where a capability lets one look into it, when it isn't dumpable; None:
-    // here, and every file of it can be read.
-    let mut unread = None;
-    for n in [Some(&node), execfd.as_ref().map(|(n, _)| n)]
-        .into_iter()
-        .flatten()
-    {
-        if crate::fs::perm::check(&**n, crate::fs::perm::MAY_READ).is_err() {
-            let s = n.stat();
-            let ns = unread.unwrap_or_else(crate::userns::current);
-            unread = Some(ns.having(s.uid, s.gid));
-        }
-    }
+    let (next, secure) =
+        crate::task::cred::bprm_creds(&old, ns.root(), next.euid, next.egid, changed, fcaps, how)?;
+    let binary = execfd.as_ref().map(|(n, _)| n.clone());
     // A binfmt_misc O entry: the binary, open for the interpreter in the
     // lowest descriptor free once close-on-exec ones are gone.
     let execfd = match execfd {
@@ -691,6 +674,19 @@ pub fn sys_execve(
         execfd.is_some(),
         per,
     )?;
+    // Where a capability lets one look into it, when it isn't dumpable; None:
+    // here, and every file of it can be read.
+    let mut unread = None;
+    for n in [Some(&node), binary.as_ref(), img.interp.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if crate::fs::perm::check(&**n, crate::fs::perm::MAY_READ).is_err() {
+            let s = n.stat();
+            let ns = unread.unwrap_or_else(crate::userns::current);
+            unread = Some(ns.having(s.uid, s.gid));
+        }
+    }
     // comm is the basename of the filename passed to execve (fexecve: fd number).
     let comm = if p.is_empty() {
         alloc::format!("{}", dirfd)
@@ -698,12 +694,22 @@ pub fn sys_execve(
         p.clone()
     };
     let exe = (exe.unwrap_or(canon), exe_live);
-    exec_commit(tf, img, exe, &comm, (&next, secure), unread, &old, execfd)?;
+    exec_commit(
+        tf,
+        img,
+        exe,
+        &comm,
+        (&next, secure, how),
+        unread,
+        &old,
+        execfd,
+    )?;
     current().process.personality.store(per, Ordering::Relaxed);
     crate::task::ptrace::on_exec(tf);
     Ok(0)
 }
 
+/// Whether an exec may gain nothing, but for no_new_privs.
 fn restricted_exec() -> bool {
     let me = current();
     if crate::task::ptrace::restrict_exec(me) {
@@ -727,7 +733,7 @@ fn exec_commit(
     img: crate::exec::Image,
     (path, live): (String, Option<Arc<crate::fs::live::LivePath>>),
     name: &str,
-    (next, secure): (&crate::task::cred::Cred, bool),
+    (next, secure, how): (&crate::task::cred::Cred, bool, Unsafe),
     unread: Option<Arc<crate::userns::UserNs>>,
     old: &crate::task::cred::Cred,
     execfd: Option<Arc<crate::fd::File>>,
@@ -737,9 +743,9 @@ fn exec_commit(
         let _guard = me.process.exec_guard.lock();
         // A new tracer or fs sharer would invalidate the staged auxv.
         // Retry rather than installing a stack with the wrong IDs.
-        let changing = ((old.euid, old.egid) != (next.euid, next.egid) || next.prm & !old.prm != 0)
-            && !next.no_new_privs;
-        if (changing && restricted_exec()) || *me.process.cred.lock() != *old {
+        // What was there when `next` was made is in it already.
+        let changing = (old.euid, old.egid) != (next.euid, next.egid) || next.prm & !old.prm != 0;
+        if (changing && how == Unsafe::No && restricted_exec()) || *me.process.cred.lock() != *old {
             return Err(EAGAIN);
         }
         let threads = me.process.threads.lock();
@@ -835,7 +841,9 @@ fn exec_commit(
     if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
+            // Its memory may be of a program that can't be read.
             me.process.dumpable.store(false, Ordering::Relaxed);
+            *me.process.mem_ns.lock() = crate::userns::init();
             updated();
             return Ok(());
         };

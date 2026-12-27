@@ -110,13 +110,30 @@ pub fn restrict_exec(t: &Task) -> bool {
     if !traced(t) {
         return false;
     }
-    let Some(tracer) = t.ptrace.st.lock().tracer.upgrade() else {
-        return true;
-    };
-    let ns = tracer.ns.lock().user.clone();
-    let c = *tracer.cred.lock();
     let target = t.process.ns.lock().user.clone();
-    !super::cred::cred_ns_capable(&c, &ns, &target, super::cred::CAP_SYS_PTRACE)
+    !tracer_capable(t, &target)
+}
+
+/// Whether what traces `t` has CAP_SYS_PTRACE in `ns` (ptracer_capable).
+fn tracer_capable(t: &Task, ns: &crate::userns::UserNs) -> bool {
+    let Some(tracer) = t.ptrace.st.lock().tracer.upgrade() else {
+        return false;
+    };
+    let its = tracer.ns.lock().user.clone();
+    let c = *tracer.cred.lock();
+    super::cred::cred_ns_capable(&c, &its, ns, super::cred::CAP_SYS_PTRACE)
+}
+
+/// The memory of `t`, for what traces it: not that of a program that it may
+/// not read, or that isn't dumpable for another reason (ptrace_access_vm).
+fn traced_mm(t: &Task) -> KResult<Arc<Mm>> {
+    if !t.process.dumpable.load(Ordering::Relaxed) {
+        let home = t.process.mem_ns.lock().clone();
+        if !tracer_capable(t, &home) {
+            return Err(EIO);
+        }
+    }
+    Ok(t.mm())
 }
 
 fn traced(t: &Task) -> bool {
@@ -1152,13 +1169,13 @@ pub fn sys_ptrace(req: u64, pid: u32, addr: u64, data: u64) -> KResult<u64> {
     match req {
         PEEKTEXT | PEEKDATA => {
             let mut b = [0u8; 8];
-            access_mm(&t.mm(), addr, &mut b, Access::ForceRead).map_err(|_| EIO)?;
+            access_mm(&*traced_mm(&t)?, addr, &mut b, Access::ForceRead).map_err(|_| EIO)?;
             uaccess::write::<u64>(data, u64::from_le_bytes(b))?;
             Ok(0)
         }
         POKETEXT | POKEDATA => {
             let mut b = data.to_le_bytes();
-            access_mm(&t.mm(), addr, &mut b, Access::Force).map_err(|_| EIO)?;
+            access_mm(&*traced_mm(&t)?, addr, &mut b, Access::Force).map_err(|_| EIO)?;
             Ok(0)
         }
         PEEKUSER => {
