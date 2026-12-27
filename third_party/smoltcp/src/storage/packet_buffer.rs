@@ -255,6 +255,14 @@ impl<'a, H> PacketBuffer<'a, H> {
         ))
     }
 
+    /// Lynux: whether `n` packets of `size` bytes together, each at most `most`,
+    /// can be enqueued now.
+    pub fn has_room(&self, n: usize, size: usize, most: usize) -> bool {
+        // One more for padding.
+        self.metadata_ring.window() > n
+            && (self.payload_ring.is_empty() || self.payload_ring.window() >= size + most)
+    }
+
     /// Return the maximum number packets that can be stored.
     pub fn packet_capacity(&self) -> usize {
         self.metadata_ring.capacity()

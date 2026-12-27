@@ -174,6 +174,9 @@ pub struct PacketMeta {
     /// Lynux: SO_MARK's and SO_PRIORITY's values, for the driver.
     pub mark: u32,
     pub priority: u32,
+    /// Lynux: which UDP_SEGMENT send it is part of (0: none), and the size of
+    /// its parts.
+    pub train: (u32, u16),
     /// Lynux: received by the loopback interface; only told for groups.
     pub by_lo: bool,
     /// Lynux: received, only for raw sockets: the others have had it.

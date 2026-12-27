@@ -239,7 +239,8 @@ pub fn set(s: &dyn SocketOps, level: i32, name: i32, val: &[u8]) -> Option<KResu
     s.timeouts()
         .opts
         .keep(level, name, v.to_le_bytes().to_vec());
-    Some(Ok(()))
+    // The socket hears of UDP_GRO too.
+    ((level, name) != (17, 104)).then_some(Ok(()))
 }
 
 const PREFER_TMP: i32 = 1;

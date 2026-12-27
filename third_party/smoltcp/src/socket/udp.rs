@@ -148,6 +148,8 @@ pub struct Socket<'a> {
     unbound: bool,
     /// Lynux: see `set_device`.
     pub(crate) device: crate::iface::Device,
+    /// Lynux: see `set_gro`.
+    gro: bool,
     /// Lynux
     pub events: super::Events,
     #[cfg(feature = "async")]
@@ -170,6 +172,7 @@ impl<'a> Socket<'a> {
             choose: None,
             unbound: false,
             device: Default::default(),
+            gro: false,
             events: Default::default(),
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -221,6 +224,17 @@ impl<'a> Socket<'a> {
     /// Lynux: receive only by this interface.
     pub fn set_device(&mut self, device: crate::iface::Device) {
         self.device = device;
+    }
+
+    /// Lynux: tell which datagrams received were one send (`PacketMeta::train`).
+    pub fn set_gro(&mut self, on: bool) {
+        self.gro = on;
+    }
+
+    /// Lynux: whether `n` datagrams of `size` bytes together, each at most
+    /// `most`, can be sent now.
+    pub fn has_room(&self, n: usize, size: usize, most: usize) -> bool {
+        self.tx_buffer.has_room(n, size, most)
     }
 
     /// Lynux: take datagrams over this IP version only.
@@ -600,13 +614,16 @@ impl<'a> Socket<'a> {
     pub(crate) fn process(
         &mut self,
         cx: &mut Context,
-        meta: PacketMeta,
+        mut meta: PacketMeta,
         ip_repr: &IpRepr,
         repr: &UdpRepr,
         payload: &[u8],
     ) {
         debug_assert!(self.accepts(ip_repr, repr));
 
+        if !self.gro {
+            meta.train = (0, 0);
+        }
         let size = payload.len();
 
         let remote_endpoint = IpEndpoint {

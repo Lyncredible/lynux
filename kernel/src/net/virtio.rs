@@ -363,7 +363,7 @@ pub fn ktest_martian() {
 impl TxQueue {
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
     fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
-        if via_lo || sent.mark != 0 || sent.prio != 0 {
+        if via_lo || sent.mark != 0 || sent.prio != 0 || sent.train.0 != 0 {
             self.notes.push_back((self.pushed, via_lo, sent));
         }
         self.pushed += 1;
@@ -626,6 +626,7 @@ impl phy::TxToken for TxToken<'_> {
         self.0.sent = Sent {
             mark: meta.mark,
             prio: meta.priority,
+            train: meta.train,
         };
         self.0.whole = meta.whole;
     }
@@ -1159,6 +1160,7 @@ impl phy::Device for VirtioNet {
                 let tos = echo(&f).filter(|e| e.0).map(|e| e.1);
                 let mut m = phy::PacketMeta::default();
                 (m.id, m.by_lo, m.raw_only, m.ours) = (id, dev == 1, raws, ours);
+                m.train = sent.train;
                 return Some((RxToken(f, m), TxToken(&mut self.tx, tos)));
             }
         }

@@ -108,6 +108,8 @@ Changes, so the driver can set each packet's TOS / traffic class:
   The unit tests `test_delayed_ack*` still expect 10 ms.
 - `src/socket/{mod,tcp,udp,raw}.rs`: `events`, what happened to a socket, for
   epoll; `has_room` and `full`, when a TCP socket polls as writable.
+- `src/phy/mod.rs`, `src/socket/udp.rs`, `src/storage/packet_buffer.rs`:
+  `train`, `set_gro`, `has_room`, for UDP_SEGMENT and UDP_GRO.
 
 Check against the release:
 

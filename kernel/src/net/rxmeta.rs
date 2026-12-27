@@ -13,6 +13,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub struct Sent {
     pub mark: u32,
     pub prio: u32,
+    /// `PacketMeta::train`.
+    pub train: (u32, u16),
 }
 
 /// What is known of a received datagram.
