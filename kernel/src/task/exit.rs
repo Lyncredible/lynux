@@ -75,7 +75,7 @@ pub fn do_exit_thread() -> ! {
         crate::syscall::futex::wake(ctid, 1);
     }
     release_vfork(t);
-    super::ptrace::on_exit(t, code);
+    super::ptrace::on_exit(&me, code);
     release_mm(t);
     // Close files now so pipe readers see EOF.
     let files = core::mem::take(&mut t.inner.lock().files);
@@ -216,6 +216,7 @@ fn process_exit(p: &Arc<Process>) {
             }
         }
     }
+    super::ptrace::process_ended(p, status);
     crate::ns::release(p);
     *p.zombie.lock() = Some(status);
     p.pid_head.wake(0);

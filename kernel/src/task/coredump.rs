@@ -228,6 +228,19 @@ impl Seg {
     }
 }
 
+/// Woken when a dump is done.
+pub static DONE: super::wait::WaitQueue = super::wait::WaitQueue::new();
+
+/// `Process::dumping` while this lives.
+struct Dumping(Arc<super::Process>);
+
+impl Drop for Dumping {
+    fn drop(&mut self) {
+        self.0.dumping.store(false, Ordering::SeqCst);
+        DONE.wake_all();
+    }
+}
+
 /// Write a core dump for the current process dying of `sig`; whether a
 /// core file was made (as Linux, even one cut short by RLIMIT_CORE).
 pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
@@ -243,6 +256,7 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     // Registers of every thread: the others are killed first (the process
     // dies of `sig` anyway) and their state read once they are off their CPU.
     let mut threads: Vec<Arc<Task>> = p.threads.lock().clone();
+    let mut _dumping = None;
     if threads.len() > 1 {
         // One dumper: a thread that loses the election (another is already
         // dumping, or the group is exiting) just exits, as Linux's
@@ -254,9 +268,14 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
             super::exit::do_exit_thread();
         }
         p.exit_code.store(sig as i32, Ordering::SeqCst);
+        p.dumping.store(true, Ordering::SeqCst);
+        _dumping = Some(Dumping(p.clone()));
+        // Those that were ending before aren't part of it.
+        threads.retain(|x| !x.parked.load(Ordering::SeqCst));
         super::exit::kill_others();
         for th in threads.iter().filter(|x| x.tid() != t.tid()) {
-            while th.state() != super::State::Dead {
+            // Dead, or waiting for the dump to be done.
+            while th.state() != super::State::Dead && !th.parked.load(Ordering::SeqCst) {
                 super::yield_now();
             }
             th.wait_inactive();

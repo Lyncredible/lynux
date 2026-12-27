@@ -729,6 +729,7 @@ fn exec_commit(
             .cloned()
             .collect()
     };
+    let numbers: Vec<u32> = others.iter().map(|t| t.tid()).collect();
     if !others.is_empty() {
         // While the group exec is in progress, their SIGKILL is a
         // thread-only death (handle_signals checks exec_task).
@@ -744,9 +745,12 @@ fn exec_commit(
                     return None;
                 }
             }
-            // The process's number is free to take.
-            find_task(p.pid)
-                .is_none_or(|t| t.tid() == tid)
+            // They handed on their children, and the process's number is
+            // free to take.
+            numbers
+                .iter()
+                .chain([&p.pid])
+                .all(|&n| n == tid || find_task(n).is_none())
                 .then_some(())
         });
     }
@@ -757,8 +761,9 @@ fn exec_commit(
         return Err(EAGAIN);
     }
     crate::io_uring::exec();
-    super::futex::exit_pi(me.tid());
+    let old_tid = me.tid();
     crate::task::take_over(&current_arc());
+    super::futex::exit_pi(old_tid);
     // By its new number, as on Linux.
     super::futex::exit_robust_list();
     crate::mm::vm::activate(&img.mm);

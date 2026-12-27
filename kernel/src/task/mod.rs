@@ -159,6 +159,9 @@ pub struct Task {
     pub inner: SpinLock<TaskInner>,
     /// Set when a vfork child execs or exits.
     pub vfork_done: AtomicBool,
+    /// Ending, before all but its PTRACE_EVENT_EXIT stop: it runs no more of
+    /// its program.
+    pub parked: AtomicBool,
     /// Who polls its own pidfds (PIDFD_THREAD).
     pub pid_head: Arc<crate::epoll::PollHead>,
     /// Its file operations do not wait, whatever O_NONBLOCK says: it tries
@@ -471,6 +474,13 @@ pub struct Process {
     pub oom_score_adj_min: core::sync::atomic::AtomicI32,
     /// Chosen by the OOM killer and not yet gone.
     pub oom_victim: core::sync::atomic::AtomicBool,
+    /// Its memory was taken from it as it ended (MMF_OOM_SKIP).
+    pub oom_reaped: AtomicBool,
+    /// A thread writes its core dump.
+    pub dumping: AtomicBool,
+    /// Its first thread, traced, that ended before the others: its end is told
+    /// with the process's.
+    pub first: SpinLock<Option<Arc<Task>>>,
     /// Process and session keyrings.
     pub keys: SpinLock<crate::keys::ProcKeys>,
     /// /proc/PID/coredump_filter bits (Linux keeps them in the mm flags;
@@ -567,6 +577,9 @@ impl Process {
             oom_score_adj: core::sync::atomic::AtomicI32::new(0),
             oom_score_adj_min: core::sync::atomic::AtomicI32::new(0),
             oom_victim: core::sync::atomic::AtomicBool::new(false),
+            oom_reaped: AtomicBool::new(false),
+            dumping: AtomicBool::new(false),
+            first: SpinLock::new(None),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
             coredump_filter: AtomicU32::new(0x33),
             subreaper: AtomicBool::new(false),
@@ -785,6 +798,7 @@ pub fn new_task(
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
         vfork_done: AtomicBool::new(false),
+        parked: AtomicBool::new(false),
         pid_head: Arc::new(crate::epoll::PollHead::new()),
         nowait: AtomicBool::new(false),
         kept: Default::default(),

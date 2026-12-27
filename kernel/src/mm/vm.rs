@@ -747,6 +747,30 @@ impl MmInner {
         }
     }
 
+    /// Drop the private pages in [addr, end): anonymous ones read back as
+    /// zeros (MADV_DONTNEED).
+    pub fn drop_private(&mut self, addr: u64, end: u64) {
+        let mut a = addr;
+        while a < end {
+            let Some(v) = self.find(a) else {
+                a += 4096;
+                continue;
+            };
+            let vend = v.end.min(end);
+            if v.file.is_none() || v.flags & MAP_PRIVATE != 0 {
+                let mut freed = alloc::vec::Vec::new();
+                super::paging::for_each_present(self.root, a, vend, &mut |va, e| {
+                    freed.push(*e & super::paging::ADDR_MASK);
+                    *e = 0;
+                    super::paging::invlpg(va);
+                });
+                self.release(freed);
+            }
+            a = vend;
+        }
+        self.mark_stale();
+    }
+
     /// PTEs were downgraded: flush other CPUs' TLBs on unlock.
     pub fn mark_stale(&mut self) {
         self.stale = true;

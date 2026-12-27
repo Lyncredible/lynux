@@ -8095,6 +8095,31 @@ def register(test):
         '  SIGTSTP: runs still still still',
         'TEST PASS stopall',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # What doesn't wait for a PTRACE_EVENT_EXIT stop, and a traced first thread that ends early. Output as Linux 7.0's.
+    test("exitstop", "init=/tests/exitstop", [
+        'case: another thread than the traced one execs',
+        '  a stranger waits: none 10',
+        '  the parent: pid 700',
+        '  pid 6057f',
+        '  a stranger waits: none 10',
+        '  the parent: pid 700',
+        'case: the traced thread ended before',
+        '  a stranger waits: 0, then pid 0, then none 10',
+        '  the parent: pid 0',
+        '  a stranger waits: 0, then none 10, then none 10',
+        '  the parent: pid 700',
+        'case: a core dump',
+        '  tid 67f',
+        '  tid 6057f, a core 0',
+        '  pid 6057f',
+        '  tid 86, pid 86',
+        'case: out of memory',
+        '  max 8',
+        '  another goes on: 1 400',
+        '  the victim: pid 6057f',
+        '  then pid 9',
+        'TEST PASS exitstop',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # A thread that isn't the first execs; PTRACE_EVENT_EXIT of killed threads. Output as Linux 7.0's.
     test("execthr", "init=/tests/execthr", [
         'case: numbers',

@@ -434,7 +434,7 @@ pub fn send_process_via(
     sig: u32,
     info: Option<Sender>,
 ) -> KResult<()> {
-    if sig == 0 || sig > 64 || p.zombie.lock().is_some() {
+    if sig == 0 || sig > 64 || p.zombie.lock().is_some() || too_late(p, sig) {
         return Ok(());
     }
     job_control(p, sig);
@@ -523,7 +523,7 @@ pub fn send_thread(t: &Arc<Task>, sig: u32) {
 
 /// send_thread with the sender's details (tgkill, rt_tgsigqueueinfo).
 pub fn send_thread_info(t: &Arc<Task>, sig: u32, info: Option<Sender>) -> KResult<()> {
-    if sig == 0 || sig > 64 {
+    if sig == 0 || sig > 64 || too_late(&t.process, sig) {
         return Ok(());
     }
     job_control(&t.process, sig);
@@ -609,7 +609,17 @@ fn kick(t: &Arc<Task>, sig: u32) {
 
 /// `t` acts on SIGKILL, which isn't pending for it any more.
 pub fn take_kill(t: &Task) {
-    t.inner.lock().pending &= !bit(SIGKILL);
+    let mut i = t.inner.lock();
+    let i = &mut *i;
+    i.plain &= !bit(SIGKILL);
+    i.notes.retain(|n| n.signo != SIGKILL);
+    set_bits(&mut i.pending, i.plain, &i.notes);
+}
+
+/// A process that is ending takes no more signals (prepare_signal),
+/// but SIGKILL for one dumping core.
+fn too_late(p: &Process, sig: u32) -> bool {
+    p.ending() && !(sig == SIGKILL && p.dumping.load(Ordering::SeqCst))
 }
 
 /// SIGKILL is pending for `t` itself: it is given to every thread once, as the
