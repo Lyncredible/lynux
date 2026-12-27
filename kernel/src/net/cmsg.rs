@@ -28,6 +28,8 @@ pub struct SendCtl {
     pub oif: u32,
     /// IPV6_DONTFRAG, if given.
     pub dontfrag: Option<bool>,
+    /// UDP_SEGMENT: send it in datagrams of this size (0: as one).
+    pub gso: u16,
     /// The mark and priority.
     pub sent: super::rxmeta::Sent,
 }
@@ -43,6 +45,7 @@ impl SendCtl {
             any: false,
             oif,
             dontfrag: None,
+            gso: 0,
             sent,
         }
     }

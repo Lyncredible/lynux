@@ -254,6 +254,7 @@ impl Opts {
         super::rxmeta::Sent {
             mark: v(MARK),
             prio: v(PRIORITY),
+            train: (0, 0),
         }
     }
     /// IP_TOS became `tos`.

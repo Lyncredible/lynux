@@ -111,6 +111,8 @@ pub struct State {
     pub groups6: Vec<(Ipv6Addr, u32)>,
     pub q: VecDeque<Dgram>,
     qbytes: usize,
+    /// UDP_GRO
+    pub gro: bool,
 }
 
 impl Default for State {
@@ -133,6 +135,7 @@ impl Default for State {
             groups6: Vec::new(),
             q: VecDeque::new(),
             qbytes: 0,
+            gro: false,
         }
     }
 }
@@ -815,13 +818,25 @@ fn deliver(ns: u64, d: Sent, own: &[[u8; 16]]) -> Option<usize> {
             continue;
         }
         st.qbytes += d.data.len();
+        let mut sent = d.sent;
+        if !st.gro {
+            sent.train = (0, 0);
+        }
+        // Parts of one send are received together (UDP_GRO).
+        if let Some(last) = st.q.back_mut()
+            && sent.train.0 != 0
+            && last.sent.train == sent.train
+        {
+            last.data.extend_from_slice(d.data);
+            continue;
+        }
         st.q.push_back(Dgram {
             data: d.data.to_vec(),
             from: d.from,
             to: d.to,
             hops: d.hops,
             ifindex: d.ifindex,
-            sent: d.sent,
+            sent,
         });
         if let Some(e) = m.errors.upgrade() {
             e.head.tell(super::DATA_READY);
@@ -876,6 +891,7 @@ pub fn send_raw(
         let sent = super::rxmeta::Sent {
             mark: meta.mark,
             prio: meta.priority,
+            train: (0, 0),
         };
         s.dev.loop_group(pkt, dev, sent);
     }
@@ -934,6 +950,7 @@ pub fn send_whole(
     let sent = super::rxmeta::Sent {
         mark: meta.mark,
         prio: meta.priority,
+        train: (0, 0),
     };
     let (by, to) = match way {
         Whole::Here => {

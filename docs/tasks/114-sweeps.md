@@ -25,7 +25,10 @@ type x command):
   connections don't take the listener's kept options.
 - [ ] Of those, kept without effect: IP_OPTIONS, IP_MINTTL, IP_UNICAST_IF,
   IP_LOCAL_PORT_RANGE, IP_RECVFRAGSIZE, IP_CHECKSUM, IPV6_2292*, sticky
-  headers, IPV6_ADDR_PREFERENCES, UDP_SEGMENT, UDP_GRO, UDP_NO_CHECK6_*.
+  headers, IPV6_ADDR_PREFERENCES, UDP_NO_CHECK6_*.
+- [x] UDP_SEGMENT makes several datagrams of one send, and UDP_GRO receives them
+  as one (tests `udpgso`, `gsomtu`, `gsomore`, match Linux). Datagrams from the
+  wire aren't put together.
 - [x] SOL_SOCKET options are checked and kept for every kind of socket
   (`net/sockopt.rs`). Tests: `sockopts`, `sockvals` (match Linux).
 - [x] On unix sockets SO_PEERGROUPS, SO_PEERPIDFD, SO_PASSPIDFD,

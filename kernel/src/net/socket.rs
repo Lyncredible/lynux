@@ -1177,6 +1177,8 @@ struct RxMeta {
     /// TTL (hop limit) and TOS (traffic class), when seen arriving.
     hops: Option<(u8, u8)>,
     sent: super::rxmeta::Sent,
+    /// It is several of a send's datagrams, of this size (0: no).
+    gro: u16,
 }
 
 impl InetSocket {
@@ -1249,6 +1251,11 @@ impl InetSocket {
             if self.timeouts.opts.on(on) {
                 anc.extra.push((SOL_SOCKET, ty, v.to_ne_bytes().to_vec()));
             }
+        }
+        // udp_cmsg_recv
+        if m.gro != 0 && self.mc.st.lock().gro {
+            anc.extra
+                .push((17, UDP_GRO, (m.gro as i32).to_ne_bytes().to_vec()));
         }
         let Some((dst, spec, ifindex)) = m.dst else {
             return;
@@ -1563,8 +1570,9 @@ impl InetSocket {
 
     fn new_udp() -> udp::Socket<'static> {
         udp::Socket::new(
-            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 128 * 1024]),
-            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 128 * 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 256], vec![0u8; 128 * 1024]),
+            // More than MAX_SEGMENTS.
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 160], vec![0u8; 128 * 1024]),
         )
     }
 
@@ -1597,6 +1605,7 @@ impl InetSocket {
         u.set_choose(self.ino, self.member.clone());
         u.set_device(self.member.device.clone());
         u.set_place(self.member.place());
+        u.set_gro(self.mc.st.lock().gro);
         self.errors.set_only(self.only(st));
         self.mc_sync(st);
         Ok(h)
@@ -1803,6 +1812,7 @@ impl InetSocket {
                         meta: super::rxmeta::send_meta(tos, tos, Some(ttl)),
                     };
                     (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
+                    meta.meta.train = ctl.sent.train;
                     let r = u.send_slice(buf, meta);
                     Tune::of(&self.ns, &st, false).udp(u);
                     match r {
@@ -1949,6 +1959,34 @@ impl InetSocket {
         Ok(())
     }
 
+    /// A UDP option as set (0: never).
+    fn kept_udp(&self, name: i32) -> i32 {
+        let v = self.timeouts.opts.kept(17, name);
+        v.and_then(|v| Some(i32::from_le_bytes(v[..].try_into().ok()?)))
+            .unwrap_or(0)
+    }
+
+    /// Whether `len` bytes can go in datagrams of `gso` (0: in one) by an
+    /// interface with `mtu` (udp_send_skb, udp_v6_send_skb).
+    fn segments(&self, v6: bool, len: usize, gso: u16, mtu: u32) -> KResult<()> {
+        let gso = gso as usize;
+        if gso == 0 {
+            return Ok(());
+        }
+        let head = if v6 { 48 } else { 28 };
+        if head + len.min(gso) > mtu as usize {
+            return Err(EMSGSIZE);
+        }
+        let no_sum = match v6 {
+            true => self.kept_udp(101) != 0,
+            false => self.timeouts.opts.on(11), // SO_NO_CHECK
+        };
+        if len > gso * MAX_SEGMENTS || no_sum {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     /// Send a datagram; `late`: held back before, so a shutdown since then
     /// doesn't stop it, nor does an error.
     fn udp_out(
@@ -1967,8 +2005,21 @@ impl InetSocket {
         let pending = || (!late).then(|| self.errors.take()).flatten();
         let shut = || !late && self.shut_wr.load(core::sync::atomic::Ordering::Relaxed);
         let dontfrag = ctl.dontfrag.unwrap_or_else(|| self.errors.dontfrag());
-        // With the UDP header.
-        let fits = |mtu: u32| self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag);
+        // With the UDP header. In segments, only each has to fit.
+        let gso = ctl.gso;
+        let fits = |mtu: u32| {
+            let mtu = if gso != 0 { u32::MAX } else { mtu };
+            self.errors.fits(dest, 8 + buf.len(), mtu, dontfrag)
+        };
+        let segments = |mtu: u32| self.segments(v6, buf.len(), gso, mtu);
+        // Received together, unless too long for one packet of lo's
+        // (gso_features_check, with the Ethernet header).
+        let headers = if v6 { 62 } else { 42 };
+        if gso != 0 && buf.len() > gso as usize && headers + buf.len() < 65536 {
+            static TRAIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let id = TRAIN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ctl.sent.train = (id | 1 << 31, gso);
+        }
         let given = ctl.src;
         if ctl.src.is_none() && ctl.oif == 0 && !ctl.any {
             // Connected: from the address picked then (inet_saddr).
@@ -2014,7 +2065,8 @@ impl InetSocket {
             if shut() {
                 return Err(EPIPE);
             }
-            return self.mc_send(buf, g, dest.port, nonblock, &ctl);
+            segments(self.ns.dev_mtu(dev, true))?;
+            return each(buf, gso, |b| self.mc_send(b, g, dest.port, nonblock, &ctl));
         }
         if let Some(dev) = self.broadcast(dest.addr, ctl.oif, ctl.src.or(bound))?
             && let IpAddress::Ipv4(a) = dest.addr
@@ -2036,7 +2088,10 @@ impl InetSocket {
                 _ => self.ns.route(a, dev)?.src.ok_or(ENETUNREACH)?,
             };
             let to = (a, dest.port);
-            return self.send_many(buf, to, (dev, src), (ctl.ttl, true), nonblock, &ctl);
+            segments(self.ns.dev_mtu(dev, true))?;
+            return each(buf, gso, |b| {
+                self.send_many(b, to, (dev, src), (ctl.ttl, true), nonblock, &ctl)
+            });
         }
         if flags & MSG_DONTROUTE != 0 {
             self.direct(dest.addr)?;
@@ -2066,8 +2121,10 @@ impl InetSocket {
                 OifRoute::Normal => {}
                 OifRoute::ViaLo => via_lo = true,
                 OifRoute::Lost => {
-                    fits(self.ns.path_mtu(dest.addr, &flow))?;
-                    return self.send_lost(buf.len(), late);
+                    let mtu = self.ns.path_mtu(dest.addr, &flow);
+                    fits(mtu)?;
+                    let n = self.send_lost(buf.len(), late)?;
+                    return segments(mtu).map(|_| n);
                 }
             }
             if let Some(a) = ctl.src {
@@ -2087,7 +2144,8 @@ impl InetSocket {
         if let Some(e) = family_mismatch(self.only(&self.st.lock()), dest.addr) {
             return Err(e);
         }
-        fits(self.ns.path_mtu(dest.addr, &flow))?;
+        let mtu = self.ns.path_mtu(dest.addr, &flow);
+        fits(mtu)?;
         // To an IPv6 group: the interface, and whether sockets of this host
         // hear it.
         let group = match v6 {
@@ -2098,7 +2156,8 @@ impl InetSocket {
             ctl.ttl = self.mc.st.lock().hops6;
         }
         if ctl.oif == 0 && self.ns.lost(dest.addr, &flow) {
-            return self.send_lost(buf.len(), late);
+            let n = self.send_lost(buf.len(), late)?;
+            return segments(mtu).map(|_| n);
         }
         wait(self.timeouts.send.deadline(), || {
             if let Some(e) = pending() {
@@ -2106,6 +2165,9 @@ impl InetSocket {
             }
             if shut() {
                 return Some(Err(EPIPE));
+            }
+            if let Err(e) = segments(mtu) {
+                return Some(Err(e));
             }
             let mut st = self.st.lock();
             self.ns.with(|s| {
@@ -2119,7 +2181,7 @@ impl InetSocket {
                 };
                 // Once it is sent.
                 let from = ctl.src.or(st.bound).map(|a| IpEndpoint::new(a, st.port));
-                let copy = |s: &mut super::Stack| {
+                let copy = |s: &mut super::Stack, buf: &[u8]| {
                     if let (true, Some((ifindex, _)), Some(from)) = (here, group, from) {
                         let d = super::mcast::Sent {
                             from,
@@ -2134,58 +2196,72 @@ impl InetSocket {
                     }
                     Some(Ok(buf.len()))
                 };
-                if !wire {
-                    return copy(s);
+                let parts = parts(buf, gso);
+                if wire && parts.len() > 1 {
+                    let u = s.sockets.get::<udp::Socket>(h);
+                    if !u.has_room(parts.len(), buf.len(), gso as usize) {
+                        return nonblock.then_some(Err(EAGAIN));
+                    }
                 }
                 let tune = Tune::of(&self.ns, &st, v6);
-                if let IpAddress::Ipv6(dst) = dest.addr
-                    && buf.len() + 48 > super::STACK_MTU
-                {
-                    use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
-                    if group.is_none() && !s.iface.has_ip_addr(dest.addr) {
-                        return Some(Err(EMSGSIZE));
+                let send = |s: &mut super::Stack, buf: &[u8]| {
+                    if !wire {
+                        return copy(s, buf);
                     }
-                    let src = match ctl.src.or(st.bound) {
-                        Some(IpAddress::Ipv6(a)) => a,
-                        Some(_) => return Some(Err(EAFNOSUPPORT)),
-                        None => s.iface.get_source_address_ipv6(&dst),
-                    };
-                    let udp = UdpRepr {
-                        src_port: st.port,
-                        dst_port: dest.port,
-                    };
-                    let ip = Ipv6Repr {
-                        src_addr: src,
-                        dst_addr: dst,
-                        next_header: IpProtocol::Udp,
-                        payload_len: udp.header_len() + buf.len(),
-                        hop_limit: ctl.ttl,
-                    };
-                    s.dev.send_udp6(ip, udp, buf, tos, ctl.sent);
-                    return copy(s);
-                }
-                let u = s.sockets.get_mut::<udp::Socket>(h);
-                // A dual-stack sender can alternate families on each send.
-                tune.udp(u);
-                let mut meta = udp::UdpMetadata {
-                    endpoint: dest,
-                    local_address: ctl.src,
-                    meta: super::rxmeta::send_meta_via(tos, tos, Some(ctl.ttl), via_lo),
-                };
-                (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
-                meta.meta.flow = flow.meta();
-                match u.send_slice(buf, meta) {
-                    Ok(()) => {
-                        // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
-                        if matches!(dest.addr, smoltcp::wire::IpAddress::Ipv4(_)) {
-                            super::bump(&self.ns.stats.udp_out);
+                    if let IpAddress::Ipv6(dst) = dest.addr
+                        && buf.len() + 48 > super::STACK_MTU
+                    {
+                        use smoltcp::wire::{IpProtocol, Ipv6Repr, UdpRepr};
+                        if group.is_none() && !s.iface.has_ip_addr(dest.addr) {
+                            return Some(Err(EMSGSIZE));
                         }
-                        copy(s)
+                        let src = match ctl.src.or(st.bound) {
+                            Some(IpAddress::Ipv6(a)) => a,
+                            Some(_) => return Some(Err(EAFNOSUPPORT)),
+                            None => s.iface.get_source_address_ipv6(&dst),
+                        };
+                        let udp = UdpRepr {
+                            src_port: st.port,
+                            dst_port: dest.port,
+                        };
+                        let ip = Ipv6Repr {
+                            src_addr: src,
+                            dst_addr: dst,
+                            next_header: IpProtocol::Udp,
+                            payload_len: udp.header_len() + buf.len(),
+                            hop_limit: ctl.ttl,
+                        };
+                        s.dev.send_udp6(ip, udp, buf, tos, ctl.sent);
+                        return copy(s, buf);
                     }
-                    Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
-                    Err(udp::SendError::BufferFull) => None,
-                    Err(_) => Some(Err(ENETUNREACH)),
+                    let u = s.sockets.get_mut::<udp::Socket>(h);
+                    // A dual-stack sender can alternate families on each send.
+                    tune.udp(u);
+                    let mut meta = udp::UdpMetadata {
+                        endpoint: dest,
+                        local_address: ctl.src,
+                        meta: super::rxmeta::send_meta_via(tos, tos, Some(ctl.ttl), via_lo),
+                    };
+                    (meta.meta.mark, meta.meta.priority) = (ctl.sent.mark, ctl.sent.prio);
+                    (meta.meta.flow, meta.meta.train) = (flow.meta(), ctl.sent.train);
+                    match u.send_slice(buf, meta) {
+                        Ok(()) => copy(s, buf),
+                        Err(udp::SendError::BufferFull) if nonblock => Some(Err(EAGAIN)),
+                        Err(udp::SendError::BufferFull) => None,
+                        Err(_) => Some(Err(ENETUNREACH)),
+                    }
+                };
+                for part in parts {
+                    let r = send(s, part);
+                    if !matches!(r, Some(Ok(_))) {
+                        return r;
+                    }
                 }
+                // /proc/net/snmp's Udp is IPv4 only (mapped addresses are IPv4 here).
+                if !v6 {
+                    super::bump(&self.ns.stats.udp_out);
+                }
+                Some(Ok(buf.len()))
             })
         })
     }
@@ -2284,9 +2360,17 @@ impl InetSocket {
                 src: None,
                 any: false,
                 oif: 0,
+                gso: self.kept_udp(UDP_SEGMENT) as u16,
                 sent: self.timeouts.opts.sent(),
             }
         };
+        // udp_cmsg_send
+        for (_, ty, d) in extra.iter().filter(|c| c.0 == 17) {
+            match (*ty, &d[..]) {
+                (UDP_SEGMENT, &[a, b]) => ctl.gso = u16::from_ne_bytes([a, b]),
+                _ => return Err(EINVAL),
+            }
+        }
         ctl.read(&self.ns, v6, extra)?;
         Ok(ctl)
     }
@@ -2803,6 +2887,10 @@ impl InetSocket {
                             port: to.port,
                             hops,
                             sent: d.sent,
+                            gro: match d.sent.train.1 {
+                                size if d.data.len() > size as usize => size,
+                                _ => 0,
+                            },
                         };
                         if flags & MSG_PEEK == 0 {
                             m.pop();
@@ -2817,7 +2905,31 @@ impl InetSocket {
                 let off = self.timeouts.opts.peek_off().filter(|_| peek && report);
                 let (mut skip, mut nth) = (off.unwrap_or(0), 0);
                 loop {
-                    let r = if peek {
+                    // UDP_GRO: the datagrams of one send together.
+                    let train = u.peek_nth(if peek { nth } else { 0 });
+                    let train = train.map_or((0, 0), |(_, m)| m.meta.train);
+                    let (mut joined, mut parts) = (Vec::new(), 1);
+                    let r = if train.0 != 0 {
+                        let mut first = None;
+                        parts = 0;
+                        while let Ok((d, m)) = u.peek_nth(if peek { nth + parts } else { 0 })
+                            && m.meta.train == train
+                        {
+                            joined.extend_from_slice(d);
+                            let id = m.meta.id;
+                            first.get_or_insert((m.endpoint, m.local_address, id));
+                            if !peek {
+                                if parts > 0 {
+                                    super::rxmeta::take(id, false);
+                                }
+                                let _ = u.recv();
+                            }
+                            parts += 1;
+                        }
+                        first
+                            .map(|(from, to, id)| (&joined[..], from, to, id))
+                            .ok_or(udp::RecvError::Exhausted)
+                    } else if peek {
                         u.peek_nth(nth)
                             .map(|(d, m)| (d, m.endpoint, m.local_address, m.meta.id))
                     } else {
@@ -2847,8 +2959,9 @@ impl InetSocket {
                             match self.filter.accept(&p, 8) {
                                 None => {
                                     match nth {
-                                        0 if peek => discard(u),
-                                        _ => nth += peek as usize,
+                                        0 if peek => (0..parts).for_each(|_| discard(u)),
+                                        _ if peek => nth += parts,
+                                        _ => {}
                                     }
                                     continue;
                                 }
@@ -2866,7 +2979,7 @@ impl InetSocket {
                                     && note.is_some_and(|n| n.peeked) =>
                         {
                             skip -= d.len();
-                            nth += 1;
+                            nth += parts;
                         }
                         Ok((d, from, dst)) => {
                             // Received on the interface that owns the
@@ -2884,6 +2997,7 @@ impl InetSocket {
                                 port: to.port,
                                 hops,
                                 sent: note.map(|n| n.sent).unwrap_or_default(),
+                                gro: if parts > 1 { train.1 } else { 0 },
                                 group_from: None,
                             };
                             if flags & MSG_PEEK == 0
@@ -3690,6 +3804,14 @@ impl SocketOps for InetSocket {
                     let _ = self.uncork(false);
                 }
             }
+            // UDP_GRO
+            (17, 104) if !self.stream => {
+                self.mc.st.lock().gro = iv != 0;
+                if let Some(h) = st.handle {
+                    self.ns
+                        .with(|s| s.sockets.get_mut::<udp::Socket>(h).set_gro(iv != 0));
+                }
+            }
             // UDP_ENCAP: none, UDP_ENCAP_ESPINUDP or _L2TPINUDP (ignored).
             (17, 100) if !matches!(iv, 0 | 2 | 3) => return Err(ENOPROTOOPT),
             (IPPROTO_TCP, TCP_NODELAY) => {
@@ -4240,6 +4362,27 @@ fn fin_seen(s: tcp::State) -> bool {
 }
 
 /// Drop the next datagram queued on `u`, with its header note.
+/// UDP_SEGMENT
+const UDP_SEGMENT: i32 = 103;
+const UDP_GRO: i32 = 104;
+/// UDP_MAX_SEGMENTS
+const MAX_SEGMENTS: usize = 128;
+
+/// `buf` in parts of `gso` bytes (0: whole); one if it is empty.
+fn parts(buf: &[u8], gso: u16) -> impl ExactSizeIterator<Item = &[u8]> {
+    let size = if gso == 0 { usize::MAX } else { gso as usize };
+    let n = buf.len().div_ceil(size).max(1);
+    (0..n).map(move |i| &buf[i * size.min(buf.len())..buf.len().min((i + 1).saturating_mul(size))])
+}
+
+/// Send `buf` in such parts with `send`. Those after the first may be lost.
+fn each(buf: &[u8], gso: u16, mut send: impl FnMut(&[u8]) -> KResult<usize>) -> KResult<usize> {
+    let mut parts = parts(buf, gso);
+    parts.next().map_or(Ok(0), &mut send)?;
+    parts.try_for_each(|p| send(p).map(|_| ())).ok();
+    Ok(buf.len())
+}
+
 fn discard(u: &mut udp::Socket) {
     if let Ok((_, m)) = u.recv() {
         super::rxmeta::take(m.meta.id, false);
