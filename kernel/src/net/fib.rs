@@ -562,9 +562,13 @@ impl NetNs {
 
     /// The route `f` takes as sent from here: `route` by the policy rules.
     pub fn route_of(&self, f: &Flow) -> KResult<Hit> {
+        let src = Ipv4Addr::from_bits(f.src as u32);
+        // Nor from one that isn't this host's, but by a header of its own.
+        if f.src != 0 && f.proto != 255 && self.addr_type(src) != LOCAL {
+            return Err(ENETUNREACH);
+        }
         let hit = self.route_by(f)?.0;
         // No packet leaves from a loopback address (__mkroute_output).
-        let src = Ipv4Addr::from_bits(f.src as u32);
         if src.is_loopback() && !self.is_loopback_link(hit.oif) {
             return Err(EINVAL);
         }

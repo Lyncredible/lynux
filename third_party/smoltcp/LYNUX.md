@@ -101,6 +101,7 @@ Changes, so the driver can set each packet's TOS / traffic class:
   sequence numbers follow a clock (`set_isn_key`), as Linux's.
 - `src/wire/tcp.rs`, `src/socket/tcp.rs`: urgent data (`mark_urgent`,
   `urgent_byte`); `read` stops at the mark.
+- `src/socket/tcp.rs`: a connection outlives its local address.
 - `src/socket/{mod,tcp,udp,raw}.rs`: `events`, what happened to a socket, for
   epoll; `has_room` and `full`, when a TCP socket polls as writable.
 
