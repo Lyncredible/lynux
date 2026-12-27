@@ -1885,9 +1885,9 @@ impl Ring {
         let mut left = None;
         loop {
             let known = |left: Option<u64>| left.filter(|&n| n > 1).unwrap_or(0);
-            let mut max = match sqe.len {
-                0 => known(left),
-                n => n as u64,
+            let mut max = match (sqe.len as u64, known(left)) {
+                (n, 0) | (0, n) => n,
+                (n, left) => n.min(left),
             };
             let (mut done, mut flags, mut end) = (0, 0, false);
             for again in [false, true] {
@@ -3090,8 +3090,8 @@ impl Ring {
             };
             match next.wait {
                 Wait::Ready(..) | Wait::Poll(..) | Wait::Child(_) if next.sqe.gone => {
-                    let r = next.sqe.cancelled();
-                    self.finish(next.sqe, (r, 0), next.chain, &mut deferred, None);
+                    let r = (next.sqe.cancelled(), flags_of(&next.sqe.info()));
+                    self.finish(next.sqe, r, next.chain, &mut deferred, None);
                 }
                 Wait::Ready(f, ..) => {
                     let mut chain = next.chain;

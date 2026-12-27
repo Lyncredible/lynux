@@ -12,6 +12,11 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+// Not in older headers.
+#ifndef IORING_RECVSEND_BUNDLE
+#define IORING_RECVSEND_BUNDLE (1U << 4)
+#define IORING_FEAT_RECVSEND_BUNDLE (1U << 14)
+#endif
 static int fd;
 static char *g;
 static struct io_uring_sqe *s;
@@ -218,6 +223,12 @@ int main(void) {
     for (int inc = 0; inc < 2; inc++) for (int way = 0; way < 3; way++) {
         printf("case: a send of 15, %s%s\n", (char *[]){"part of the last", "all of the last", "of three"}[way], inc ? ", incremental" : ""), close(p[0]), close(p[1]), pair(0, p), fresh(inc);
         text(0, 10), text(1, way == 1 ? 5 : 10), way == 2 ? text(2, 10) : 0, B(IORING_OP_SEND, p[0], 15, 0, 1), each(), got("send"), in(p[1]), B(IORING_OP_SEND, p[0], 15, 0, 2), each(), got("again"), in(p[1]);
+    }
+    for (int inc = 0; inc < 2; inc++) {
+        printf("case: a multishot receive of 20%s\n", inc ? ", incremental" : ""), close(p[0]), close(p[1]), pair(0, p), fresh(inc);
+        for (int i = 0; i < 6; i++) add(i, 10);
+        B(IORING_OP_RECV, p[0], 20, IORING_RECV_MULTISHOT, 1), each();
+        send(p[1], "abcdefghijklmnopqrstuvwxy", 25, 0), usleep(20000), got("25"), have(), send(p[1], "ABCDE", 5, 0), usleep(20000), got("5"), have(), send(p[1], "0123456789abcdefghijklmnopqrstuvwxy", 35, 0), usleep(20000), got("35"), have();
     }
     puts("case: timed out while it waits");
     struct __kernel_timespec ms60 = {0, 60000000};
