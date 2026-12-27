@@ -97,6 +97,10 @@ pub fn do_exit_thread() -> ! {
     // are left).
     let filter = t.inner.lock().seccomp.filter.take();
     drop(filter);
+    if t.tid() == p.pid {
+        let facts = t.facts();
+        *p.ended.lock() = Some(facts);
+    }
     let (last, heir) = {
         let mut th = p.threads.lock();
         th.retain(|x| x.tid() != t.tid());
