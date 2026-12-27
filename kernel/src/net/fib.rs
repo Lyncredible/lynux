@@ -547,14 +547,9 @@ pub(super) fn follow(links: &[Link], rules: &Rules, fib: &Fib, f: &Flow) -> KRes
 }
 
 impl Hit {
-    /// The source for what goes this way: to a group or 255.255.255.255 it
-    /// may be none.
-    pub fn source(&self) -> KResult<Ipv4Addr> {
-        match (self.src, self.ty) {
-            (Some(a), _) => Ok(a),
-            (None, MULTICAST | BROADCAST) => Ok(Ipv4Addr::UNSPECIFIED),
-            _ => Err(ENETUNREACH),
-        }
+    /// The source for what goes this way, 0.0.0.0 if there is none.
+    pub fn source(&self) -> Ipv4Addr {
+        self.src.unwrap_or(Ipv4Addr::UNSPECIFIED)
     }
 }
 
@@ -617,7 +612,13 @@ impl NetNs {
 
     /// `route` by the policy rules; also what was found.
     pub(super) fn route_by(&self, f: &Flow) -> KResult<(Hit, Option<Found>)> {
-        self.route_as(f.to4(), f.oif, |links| self.find4(links, f))
+        let (to, src) = (f.to4(), Ipv4Addr::from_bits(f.src as u32));
+        let mut oif = f.oif;
+        // To a group or 255.255.255.255: by the source's own interface.
+        if oif == 0 && f.src != 0 && (to.is_multicast() || to.is_broadcast()) {
+            oif = self.owner(IpAddress::Ipv4(src)).unwrap_or(0);
+        }
+        self.route_as(to, oif, |links| self.find4(links, f))
     }
 
     /// The route to `dst` that `look` finds.

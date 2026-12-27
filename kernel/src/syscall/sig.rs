@@ -97,11 +97,16 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, ts: u64, size: u64) -> KResult<u
     if size != 8 {
         return Err(EINVAL);
     }
-    let want: u64 = uaccess::read(set)?;
+    let want = uaccess::read::<u64>(set)? & !UNBLOCKABLE;
     let deadline = if ts != 0 {
-        let s: i64 = uaccess::read(ts)?;
-        let ns: i64 = uaccess::read(ts + 8)?;
-        Some(crate::arch::time::monotonic_ns() + s as u64 * 1_000_000_000 + ns as u64)
+        let [s, ns]: [i64; 2] = uaccess::read(ts)?;
+        if s < 0 || !(0..1_000_000_000).contains(&ns) {
+            return Err(EINVAL);
+        }
+        let ns = (s as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ns as u64);
+        Some(crate::arch::time::monotonic_ns().saturating_add(ns))
     } else {
         None
     };

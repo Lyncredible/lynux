@@ -171,7 +171,7 @@ def load(manifest):
                     add(h)
             else:
                 add(line)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, PermissionError) as e:  # sudo may be unreadable
             if not optional:
                 sys.exit("missing: %s" % e)
 

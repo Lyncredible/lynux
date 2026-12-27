@@ -908,8 +908,9 @@ fn stop_process(sig: u32) {
     while p.stopped.load(Ordering::SeqCst) {
         let irq = crate::sync::irq_save();
         t.set_state(State::Stopped);
-        // A SIGCONT may have come in before the state was set.
-        if p.stopped.load(Ordering::SeqCst) {
+        // A SIGCONT may have come in before the state was set, or a signal
+        // that ends it.
+        if p.stopped.load(Ordering::SeqCst) && !fatal_pending(t) {
             super::schedule();
         } else {
             super::set_running();

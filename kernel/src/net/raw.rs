@@ -13,8 +13,8 @@ use super::mcast::Mc;
 use super::mcast::Whole;
 use super::rules::{Flow, bits};
 use super::socket::{
-    Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps, int_opt,
-    next_len, wait,
+    Ancillary, MSG_DONTWAIT, MSG_MORE, MSG_PEEK, MSG_TRUNC, SIOCINQ, SIOCOUTQ, SockAddr, SocketOps,
+    int_opt, next_len, wait,
 };
 use super::sockopt::Header;
 use crate::errno::*;
@@ -68,6 +68,14 @@ struct St {
     csum_off: i32,
 }
 
+/// A packet made of several sends (MSG_MORE): where the first said.
+struct Corked {
+    to: (IpAddress, u8),
+    ctl: SendCtl,
+    flow: Flow,
+    data: Vec<u8>,
+}
+
 pub struct RawSocket {
     /// Counted in /proc/slabinfo's sock_inode_cache.
     _live: super::SockLive,
@@ -87,6 +95,7 @@ pub struct RawSocket {
     drops: AtomicU32,
     lo: super::LoHolds,
     errors: Arc<Errors>,
+    cork: SpinLock<Option<Corked>>,
 }
 
 /// Every raw socket, for /proc/net/raw.
@@ -171,6 +180,7 @@ impl RawSocket {
             drops: AtomicU32::new(0),
             lo: Default::default(),
             errors,
+            cork: SpinLock::new(None),
         });
         s.errors.set_header(proto == IPPROTO_RAW);
         let w = Arc::downgrade(&s.errors);
@@ -349,7 +359,7 @@ impl RawSocket {
         if let IpAddress::Ipv6(_) = dest {
             return self.ns.source6(flow);
         }
-        self.ns.route_of(flow)?.source().map(IpAddress::Ipv4)
+        Ok(self.ns.route_of(flow)?.source().into())
     }
 
     fn is_group(&self, a: IpAddress) -> bool {
@@ -491,6 +501,84 @@ impl RawSocket {
         p.extend_from_slice(buf);
         Ok(p)
     }
+
+    /// Send `buf` as a packet.
+    fn out(
+        &self,
+        buf: &[u8],
+        (dest, proto): (IpAddress, u8),
+        ctl: &SendCtl,
+        flow: &Flow,
+        nb: bool,
+    ) -> KResult<()> {
+        let (pkt, h, whole) = {
+            let mut st = self.st.lock();
+            // sock_alloc_send_skb; else the packet's room is had otherwise.
+            if let Some(e) = self.errors.take_if(st.hdrincl) {
+                return Err(e);
+            }
+            let pkt = self.build(&st, buf, (dest, proto), ctl, flow)?;
+            let p = if self.v6 { pkt[6] } else { pkt[9] };
+            let src = match st.hdrincl {
+                true => self.source(&st, dest, ctl, flow).ok(),
+                false => None,
+            };
+            let whole = st.hdrincl.then(|| (src.unwrap_or(self.any()), dest, p));
+            (pkt, self.tx(&mut st, p), whole)
+        };
+        if self.ns.astray(dest, ctl.oif) {
+            return Ok(());
+        }
+        // Linux counts the ICMP messages it sends whatever the socket
+        // (icmp_out_count): ping falls back to a raw socket.
+        let ihl = (pkt[0] & 15) as usize * 4;
+        let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
+        let meta = super::rxmeta::raw_meta(&pkt, flow, ctl.sent);
+        let group = self.mc.group(&self.ns, dest, flow)?;
+        // The caller's header: where it goes is up to `dest`.
+        let way = match group {
+            _ if whole.is_none() => Whole::Here,
+            Some(by) if by.0 == 1 => Whole::Here,
+            None if self.ns.is_local(dest) => Whole::Here,
+            None => Whole::Out(Some(dest)),
+            // To an IPv4 group: the neighbour is the header's.
+            Some(by) if !self.v6 && dest.is_multicast() => {
+                let a = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                let ip = IpAddress::Ipv4(a);
+                Whole::Group(
+                    by,
+                    if a.is_multicast() {
+                        Some(ip)
+                    } else if a.is_unspecified() || self.ns.is_broadcast(ip) {
+                        Some(IpAddress::Ipv4(Ipv4Addr::BROADCAST))
+                    } else {
+                        (self.ns.on_link(a) && !self.ns.is_local(ip)).then_some(ip)
+                    },
+                )
+            }
+            Some(by) => Whole::Group(by, Some(dest)),
+        };
+        if whole.is_some() && !matches!(way, Whole::Here) && pkt.len() > 65535 - 40 {
+            return Err(EMSGSIZE);
+        }
+        wait(self.timeouts.send.deadline(), || {
+            self.ns.with(|s| {
+                match match whole {
+                    Some(to) => super::mcast::send_whole(s, h, &pkt, to, meta, way),
+                    None => super::mcast::send_raw(s, h, &pkt, meta, group),
+                } {
+                    Ok(()) => {
+                        if echo {
+                            super::bump(&self.ns.stats.icmp_out_echo);
+                        }
+                        Some(Ok(()))
+                    }
+                    Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
+                    Err(raw::SendError::BufferFull) => None,
+                }
+            })
+        })
+    }
 }
 
 impl Drop for RawSocket {
@@ -516,6 +604,9 @@ impl SocketOps for RawSocket {
             SIOCOUTQ => Ok(0),
             _ => Err(ENOTTY),
         }
+    }
+    fn bad_buffer(&self) {
+        *self.cork.lock() = None;
     }
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
@@ -686,73 +777,59 @@ impl SocketOps for RawSocket {
         if self.ns.is_broadcast(dest) && !on(BROADCAST) {
             return Err(EACCES);
         }
-        let (pkt, h, whole) = {
-            let mut st = self.st.lock();
-            // sock_alloc_send_skb; else the packet's room is had otherwise.
-            if let Some(e) = self.errors.take_if(st.hdrincl) {
-                return Err(e);
-            }
-            let pkt = self.build(&st, buf, (dest, proto), &ctl, &flow)?;
-            let p = if self.v6 { pkt[6] } else { pkt[9] };
-            let src = match st.hdrincl {
-                true => self.source(&st, dest, &ctl, &flow).ok(),
-                false => None,
-            };
-            let whole = st.hdrincl.then(|| (src.unwrap_or(self.any()), dest, p));
-            (pkt, self.tx(&mut st, p), whole)
-        };
-        if self.ns.astray(dest, oif) {
+        let to = (dest, proto);
+        // Its own header: a packet each.
+        if self.st.lock().hdrincl {
+            self.out(buf, to, &ctl, &flow, nb)?;
             return Ok(buf.len());
         }
-        // Linux counts the ICMP messages it sends whatever the socket
-        // (icmp_out_count): ping falls back to a raw socket.
-        let ihl = (pkt[0] & 15) as usize * 4;
-        let echo = !self.v6 && pkt[9] == IPPROTO_ICMP && pkt.get(ihl) == Some(&8);
-        let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
-        let group = self.mc.group(&self.ns, dest, &flow)?;
-        // The caller's header: where it goes is up to `dest`.
-        let way = match group {
-            _ if whole.is_none() => Whole::Here,
-            Some(by) if by.0 == 1 => Whole::Here,
-            None if self.ns.is_local(dest) => Whole::Here,
-            None => Whole::Out(Some(dest)),
-            // To an IPv4 group: the neighbour is the header's.
-            Some(by) if !self.v6 && dest.is_multicast() => {
-                let a = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-                let ip = IpAddress::Ipv4(a);
-                Whole::Group(
-                    by,
-                    if a.is_multicast() {
-                        Some(ip)
-                    } else if a.is_unspecified() || self.ns.is_broadcast(ip) {
-                        Some(IpAddress::Ipv4(Ipv4Addr::BROADCAST))
-                    } else {
-                        (self.ns.on_link(a) && !self.ns.is_local(ip)).then_some(ip)
-                    },
-                )
-            }
-            Some(by) => Whole::Group(by, Some(dest)),
-        };
-        if whole.is_some() && !matches!(way, Whole::Here) && pkt.len() > 65535 - 40 {
-            return Err(EMSGSIZE);
-        }
-        wait(self.timeouts.send.deadline(), || {
-            self.ns.with(|s| {
-                match match whole {
-                    Some(to) => super::mcast::send_whole(s, h, &pkt, to, meta, way),
-                    None => super::mcast::send_raw(s, h, &pkt, meta, group),
-                } {
-                    Ok(()) => {
-                        if echo {
-                            super::bump(&self.ns.stats.icmp_out_echo);
-                        }
-                        Some(Ok(buf.len()))
-                    }
-                    Err(raw::SendError::BufferFull) if nb => Some(Err(EAGAIN)),
-                    Err(raw::SendError::BufferFull) => None,
+        let more = f & MSG_MORE != 0;
+        let held = {
+            let mut c = self.cork.lock();
+            let Some(p) = c.as_mut() else {
+                if !more {
+                    drop(c);
+                    self.out(buf, to, &ctl, &flow, nb)?;
+                    return Ok(buf.len());
                 }
-            })
-        })
+                self.fits(&self.st.lock(), buf, dest, &ctl, &flow)?;
+                let data = buf.to_vec();
+                *c = Some(Corked {
+                    to,
+                    ctl,
+                    flow,
+                    data,
+                });
+                return Ok(buf.len());
+            };
+            let longest = 65535 - if self.v6 { 0 } else { 20 };
+            let fits = match p.data.len() + buf.len() > longest {
+                true => Err(EMSGSIZE),
+                false => {
+                    p.data.extend_from_slice(buf);
+                    self.fits(&self.st.lock(), &p.data, p.to.0, &p.ctl, &p.flow)
+                }
+            };
+            if let Err(e) = fits {
+                *c = None;
+                return Err(e);
+            }
+            if more {
+                return Ok(buf.len());
+            }
+            c.take()
+        };
+        if let Some(mut p) = held {
+            if !self.v6 && !p.ctl.mc_ttl {
+                // Today's.
+                p.ctl.ttl = match p.to.0.is_multicast() {
+                    true => self.mc.st.lock().ttl,
+                    false => SendCtl::new(self.st.lock().head, 0, self.timeouts.opts.sent()).ttl,
+                };
+            }
+            self.out(&p.data, p.to, &p.ctl, &p.flow, nb)?;
+        }
+        Ok(buf.len())
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
         let (n, a, f, _) = self.recvmsg(buf, flags, nb)?;

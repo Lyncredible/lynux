@@ -550,7 +550,7 @@ impl SocketOps for IcmpSocket {
         let src = match (bound, dest) {
             (Some(a), _) => a,
             (None, IpAddress::Ipv6(_)) => self.ns.source6(&flow)?,
-            _ => self.ns.route_of(&flow)?.source()?.into(),
+            _ => self.ns.route_of(&flow)?.source().into(),
         };
         // An IPv6 flow has the type and code for a port.
         let to = IpEndpoint::new(dest, (req as u16) << 8);

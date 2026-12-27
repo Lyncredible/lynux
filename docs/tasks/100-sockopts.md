@@ -70,7 +70,9 @@ setsockopt accepted and forgot them.
   200 ms at most (test `cork`, output as Linux 7.0's).
 - [x] UDP_CORK and MSG_MORE: several sends make one datagram (test `udpcork`,
   output as Linux 7.0's).
-- [ ] MSG_MORE on raw and ping sockets; route errors of a held datagram are told
+- [x] MSG_MORE on raw sockets (test `rawcork`, output as Linux 7.0's); ping
+  sockets ignore it.
+- [ ] Route errors of a held datagram are told
   by the last send, not the first.
 - [ ] TCP_QUICKACK 0 set before connecting has no effect on the connection.
 - [x] Connections closed by their program: new data is answered with a reset,
