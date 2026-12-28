@@ -377,6 +377,8 @@ struct IData {
     pages: BTreeMap<u64, u64>,
     /// Pages handed out to mmap: written back on fsync/sync/umount.
     mapped: bool,
+    /// Pages may be in page tables (get_page gave some).
+    faulted: bool,
 }
 
 struct DirEnt {
@@ -419,6 +421,9 @@ pub struct Fs {
     pub dev: u64,
     pub e: SpinLock<Ext>,
     nodes: SpinLock<BTreeMap<u32, Weak<Inode>>>,
+    /// Held (before `e`) while a file's size changes, until no mapping has
+    /// the pages cut off.
+    sizing: SpinLock<()>,
     me: Weak<Fs>,
 }
 
@@ -552,6 +557,7 @@ impl Ext {
                     raw,
                     pages: BTreeMap::new(),
                     mapped: false,
+                    faulted: false,
                 },
             );
         }
@@ -2096,6 +2102,7 @@ impl Ext {
                 raw,
                 pages: BTreeMap::new(),
                 mapped: false,
+                faulted: false,
             },
         );
         if self.extents && matches!(kind, Kind::File | Kind::Dir) {
@@ -2416,6 +2423,7 @@ impl Fs {
             dev,
             e: SpinLock::new(e),
             nodes: SpinLock::new(BTreeMap::new()),
+            sizing: SpinLock::new(()),
             me: me.clone(),
         }))
     }
@@ -2433,7 +2441,6 @@ impl Fs {
         if let Some(i) = n.get(&ino).and_then(|w| w.upgrade()) {
             return i;
         }
-        n.retain(|_, w| w.strong_count() > 0);
         let i = Arc::new(Inode {
             fs: self.me.upgrade().unwrap(),
             ino,
@@ -2570,12 +2577,8 @@ impl Inode {
         e.links_add(ino, if dir { -2 } else { -1 })?;
         e.iwrite(ino)?;
         if e.links(ino)? == 0 {
-            let live = self
-                .fs
-                .nodes
-                .lock()
-                .get(&ino)
-                .is_some_and(|w| w.strong_count() > 0);
+            let live = self.fs.nodes.lock().contains_key(&ino);
+            // One being dropped frees it itself.
             if !live {
                 e.free_inode(ino)?;
                 e.idata.remove(&ino);
@@ -2588,6 +2591,14 @@ impl Inode {
 impl Drop for Inode {
     fn drop(&mut self) {
         let mut e = self.fs.e.lock();
+        // Opened again while this waited: the new one has the inode now.
+        let mut nodes = self.fs.nodes.lock();
+        let me = self as *const Inode;
+        if nodes.get(&self.ino).is_none_or(|w| w.as_ptr() != me) {
+            return;
+        }
+        nodes.remove(&self.ino);
+        drop(nodes);
         if e.ro {
             e.idata.remove(&self.ino);
             return;
@@ -2718,6 +2729,7 @@ impl Node for Inode {
         let mut done = 0;
         while done < buf.len() {
             let k = (buf.len() - done).min(64 * 1024);
+            let _s = self.fs.sizing.lock();
             let mut e = self.ext();
             if e.kind(self.ino)? != Kind::File {
                 return Err(EINVAL);
@@ -2741,15 +2753,29 @@ impl Node for Inode {
     }
 
     fn truncate(&self, len: u64) -> KResult<()> {
+        let _s = self.fs.sizing.lock();
         let mut e = self.ext();
         if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
             return Err(EPERM);
         }
         match e.kind(self.ino)? {
             Kind::Dir => Err(EISDIR),
-            Kind::File => e.truncate(self.ino, len),
+            Kind::File => {
+                let shrinks = len < e.size(self.ino)?;
+                let r = e.truncate(self.ino, len);
+                let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
+                drop(e);
+                if shrinks && faulted {
+                    crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
+                }
+                r
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    fn map_key(&self) -> (usize, u64) {
+        (Arc::as_ptr(&self.fs) as *const u8 as usize, self.ino as u64)
     }
 
     fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
@@ -2760,7 +2786,9 @@ impl Node for Inode {
         if idx >= e.size(self.ino)?.div_ceil(PAGE as u64) {
             return Err(EFAULT); // cut off since
         }
-        e.page(self.ino, idx).map(crate::mm::frame::Page::of)
+        let p = e.page(self.ino, idx).map(crate::mm::frame::Page::of)?;
+        e.idata.get_mut(&self.ino).unwrap().faulted = true;
+        Ok(p)
     }
 
     fn map_shared_writable(&self) {

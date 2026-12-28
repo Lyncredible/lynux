@@ -900,7 +900,7 @@ pub fn sys_remap_file_pages(
 /// are zeroed on drop.
 struct SecretMemState {
     size: u64,
-    pages: alloc::vec::Vec<u64>,
+    pages: alloc::collections::BTreeMap<u64, u64>,
 }
 
 struct SecretMemNode {
@@ -911,7 +911,7 @@ struct SecretMemNode {
 impl Drop for SecretMemNode {
     fn drop(&mut self) {
         let st = self.state.get_mut();
-        for &p in st.pages.iter().filter(|&&p| p != 0) {
+        for &p in st.pages.values() {
             // SAFETY: HHDM maps every managed physical frame; zero secrets before freeing.
             unsafe {
                 core::ptr::write_bytes((p + crate::HHDM) as *mut u8, 0, PAGE as usize);
@@ -976,15 +976,15 @@ impl crate::fs::Node for SecretMemNode {
         if idx >= npages {
             return Err(EFAULT);
         }
-        let i = idx as usize;
-        if st.pages.len() <= i {
-            st.pages.resize(i + 1, 0);
-        }
-        if st.pages[i] == 0 {
-            let p = crate::mm::frame::alloc_user().ok_or(ENOMEM)?;
-            st.pages[i] = p;
-        }
-        Ok(crate::mm::frame::Page::of(st.pages[i]))
+        let p = match st.pages.get(&idx) {
+            Some(&p) => p,
+            None => {
+                let p = crate::mm::frame::alloc_user().ok_or(ENOMEM)?;
+                st.pages.insert(idx, p);
+                p
+            }
+        };
+        Ok(crate::mm::frame::Page::of(p))
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -1000,7 +1000,7 @@ pub fn sys_memfd_secret(flags: u32) -> KResult<u64> {
         ino: crate::fs::procfs_ino(),
         state: crate::sync::SpinLock::new(SecretMemState {
             size: 0,
-            pages: alloc::vec::Vec::new(),
+            pages: Default::default(),
         }),
     });
     let file = crate::fd::File::new(node, crate::fd::O_RDWR, "anon_inode:secretmem".into());
@@ -1027,7 +1027,16 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
             let m = mm.inner.lock();
             let v = m.find(at).ok_or(ENOMEM)?;
             let n = ((v.end - at) / PAGE).min(pages - done).min(PAGE);
-            let there = |i| crate::mm::paging::get_pte(m.root, at + i * PAGE).is_some() as u8;
+            // In memory, though perhaps not in these page tables.
+            let cached = |i| {
+                let idx = (v.offset + (at - v.start)) / PAGE + i;
+                v.file
+                    .as_ref()
+                    .is_some_and(|f| f.cached_pages(idx, idx) != 0)
+            };
+            let there = |i| {
+                (crate::mm::paging::get_pte(m.root, at + i * PAGE).is_some() || cached(i)) as u8
+            };
             (0..n).map(there).collect()
         };
         crate::uaccess::write_bytes(vec + done, &part)?;
