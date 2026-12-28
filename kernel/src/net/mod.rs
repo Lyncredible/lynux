@@ -565,7 +565,7 @@ impl NetNs {
         if !asks.is_empty() {
             self.with(|s| {
                 for f in asks {
-                    s.dev.send_frame(f, false, |_| false);
+                    s.dev.send_frame(f, false, |_| false, rxmeta::Csum::Proto);
                 }
             });
         }

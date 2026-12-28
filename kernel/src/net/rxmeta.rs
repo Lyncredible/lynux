@@ -15,6 +15,21 @@ pub struct Sent {
     pub prio: u32,
     /// `PacketMeta::train`.
     pub train: (u32, u16),
+    /// A packet socket's frame: its checksum state (`packet::tap`).
+    pub csum: Csum,
+}
+
+/// Where a frame's checksum stands, as a packet socket sees it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Csum {
+    /// Of the stack: loopback TCP and UDP are partial (`packet::tap`).
+    #[default]
+    Proto,
+    /// Done (CHECKSUM_NONE).
+    Done,
+    /// Left to do at (start, offset) from the link header, as a
+    /// virtio_net_hdr asked (CHECKSUM_PARTIAL).
+    At(u16, u16),
 }
 
 /// What is known of a received datagram.

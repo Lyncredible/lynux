@@ -6,6 +6,7 @@
 use super::DATA_READY;
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
+use super::rxmeta::Csum;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{SIOCINQ, SIOCOUTQ, int_opt, next_len, wait};
 use crate::epoll::PollHead;
@@ -33,17 +34,27 @@ const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_DROP_MEMBERSHIP: i32 = 2;
 const PACKET_RX_RING: i32 = 5;
 const PACKET_STATISTICS: i32 = 6;
+const PACKET_COPY_THRESH: i32 = 7;
 const PACKET_AUXDATA: i32 = 8;
 const PACKET_ORIGDEV: i32 = 9;
 const PACKET_VERSION: i32 = 10;
 const PACKET_HDRLEN: i32 = 11;
 const PACKET_RESERVE: i32 = 12;
+const PACKET_TX_RING: i32 = 13;
 const PACKET_LOSS: i32 = 14;
+const PACKET_VNET_HDR: i32 = 15;
 const PACKET_TIMESTAMP: i32 = 17;
 const PACKET_FANOUT: i32 = 18;
+const PACKET_TX_HAS_OFF: i32 = 19;
+const PACKET_QDISC_BYPASS: i32 = 20;
 const PACKET_ROLLOVER_STATS: i32 = 21;
 const PACKET_FANOUT_DATA: i32 = 22;
 const PACKET_IGNORE_OUTGOING: i32 = 23;
+const PACKET_VNET_HDR_SZ: i32 = 24;
+/// struct virtio_net_hdr; virtio_net_hdr_mrg_rxbuf adds num_buffers.
+const VNET_HDR: usize = 10;
+const VNET_HDR_MRG: usize = 12;
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 
 // Fanout types, and flags (the high byte of type_flags).
 const FANOUT_HASH: u8 = 0;
@@ -89,8 +100,9 @@ struct Frame {
     pkttype: u8,
     proto: u16,
     src: [u8; 6],
-    /// Checksum left to the device (loopback TCP/UDP: CHECKSUM_PARTIAL).
-    partial: bool,
+    /// Checksum left to the device (CHECKSUM_PARTIAL): its (start, offset)
+    /// from the link header.
+    csum: Option<(u16, u16)>,
     /// Charged to the receive buffer (truesize).
     charge: usize,
 }
@@ -116,6 +128,12 @@ struct Inner {
     /// The fanout group joined (left only by closing).
     fanout: Option<Arc<SpinLock<Group>>>,
     rollover: Option<Rollover>,
+    copy_thresh: i32,
+    /// PACKET_VNET_HDR(_SZ): a virtio_net_hdr before each frame, both ways.
+    vnet_hdr_sz: usize,
+    /// Kept for getsockopt: there are no offloads or queueing disciplines.
+    tx_has_off: bool,
+    qdisc_bypass: bool,
 }
 
 /// A PACKET_FANOUT group: one protocol hook whose frames go to one
@@ -244,6 +262,10 @@ impl PacketSocket {
                 rcvbuf: super::sockopt::RMEM_DEFAULT.load(Ordering::Relaxed) as usize,
                 fanout: None,
                 rollover: None,
+                copy_thresh: 0,
+                vnet_hdr_sz: 0,
+                tx_has_off: false,
+                qdisc_bypass: false,
             }),
             head: PollHead::new(),
             members: SpinLock::new(Vec::new()),
@@ -271,7 +293,7 @@ impl PacketSocket {
     }
 
     /// Offer a frame to this socket.
-    fn offer(&self, f: &[u8], ifindex: u32, pkttype: u8, partial: bool) {
+    fn offer(&self, f: &[u8], ifindex: u32, pkttype: u8, csum: Option<(u16, u16)>) {
         let ethertype = u16::from_be_bytes([f[12], f[13]]);
         {
             let i = self.inner.lock();
@@ -314,7 +336,7 @@ impl PacketSocket {
                 data: &f[off..off + keep],
                 orig: (f.len() - off) as u32,
                 raw: self.ty == SOCK_RAW,
-                partial,
+                partial: csum.is_some(),
                 sll: sll[..].try_into().unwrap(),
             };
             let losing = i.drops != 0;
@@ -346,7 +368,7 @@ impl PacketSocket {
             pkttype,
             proto: ethertype,
             src: f[6..12].try_into().unwrap(),
-            partial,
+            csum,
             charge,
         });
         self.head.tell(DATA_READY);
@@ -693,7 +715,13 @@ fn rollover(m: &[Arc<PacketSocket>], idx: usize, try_self: bool, len: usize) -> 
 }
 
 /// Deliver a frame to one member of group `g`.
-fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, partial: bool) {
+fn fanout_rcv(
+    g: &Arc<SpinLock<Group>>,
+    f: &[u8],
+    ifindex: u32,
+    pkttype: u8,
+    csum: Option<(u16, u16)>,
+) {
     let ethertype = u16::from_be_bytes([f[12], f[13]]);
     let (members, idx, flags) = {
         let mut gl = g.lock();
@@ -752,7 +780,7 @@ fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, par
     } else {
         idx
     };
-    members[idx].offer(f, ifindex, pkttype, partial);
+    members[idx].offer(f, ifindex, pkttype, csum);
 }
 
 /// Whether a loopback frame is real traffic Linux would show on lo (not
@@ -769,18 +797,91 @@ fn lo_visible(f: &[u8]) -> bool {
     }
 }
 
-/// TCP or UDP over loopback: checksum offloaded (CHECKSUM_PARTIAL).
-fn lo_partial(f: &[u8]) -> bool {
-    match u16::from_be_bytes([f[12], f[13]]) {
-        0x0800 => f.len() > ETH_HLEN + 9 && matches!(f[ETH_HLEN + 9], 6 | 17),
-        0x86dd => f.len() > ETH_HLEN + 6 && matches!(f[ETH_HLEN + 6], 6 | 17),
-        _ => false,
+/// The virtio_net_hdr for a received frame (virtio_net_hdr_from_skb): a
+/// checksum left to do is marked with where it goes; GSO is never used.
+/// Zero-padded to the mergeable size.
+fn vnet_rx(csum: Option<(u16, u16)>) -> [u8; VNET_HDR_MRG] {
+    let mut h = [0u8; VNET_HDR_MRG];
+    if let Some((start, off)) = csum {
+        h[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        h[6..8].copy_from_slice(&start.to_le_bytes());
+        h[8..10].copy_from_slice(&off.to_le_bytes());
+    }
+    h
+}
+
+/// A frame sent with a virtio_net_hdr of `sz` bytes before it
+/// (packet_snd_vnet_parse, virtio_net_hdr_to_skb): the header goes, and a
+/// checksum it asks for is done here, as skb_checksum_help would; the
+/// frame stays marked with where it was. GSO isn't supported.
+fn vnet_tx(buf: &[u8], sz: usize) -> KResult<(Vec<u8>, Option<(u16, u16)>)> {
+    if buf.len() < sz {
+        return Err(EINVAL);
+    }
+    let (h, data) = buf.split_at(sz);
+    let le = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]) as usize;
+    let (needs, gso, mut hdr_len) = (h[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0, h[1], le(2));
+    let (start, off) = (le(6), le(8));
+    if needs {
+        hdr_len = hdr_len.max(start + off + 2);
+    }
+    if hdr_len > data.len() || gso != 0 {
+        return Err(EINVAL);
+    }
+    let mut f = data.to_vec();
+    if !needs {
+        return Ok((f, None));
+    }
+    // The transport header comes after an IPv4 header at least.
+    if start < 20 || start + off + 2 > f.len() {
+        return Err(EINVAL);
+    }
+    // The field holds the pseudo-header's sum.
+    let mut sum: u32 = 0;
+    let (words, rest) = f[start..].as_chunks::<2>();
+    for w in words {
+        sum += u16::from_be_bytes(*w) as u32;
+    }
+    if let [b] = rest {
+        sum += (*b as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    // CSUM_MANGLED_0: a sum of zero is sent as all ones.
+    let x = match !(sum as u16) {
+        0 => 0xffff,
+        x => x,
+    };
+    f[start + off..start + off + 2].copy_from_slice(&x.to_be_bytes());
+    Ok((f, Some((start as u16, off as u16))))
+}
+
+/// TCP or UDP over loopback: checksum offloaded (CHECKSUM_PARTIAL), with
+/// where it goes.
+fn lo_csum(f: &[u8]) -> Option<(u16, u16)> {
+    let (start, proto) = match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if f.len() > ETH_HLEN + 9 && f[ETH_HLEN] & 15 >= 5 => {
+            (ETH_HLEN + (f[ETH_HLEN] & 15) as usize * 4, f[ETH_HLEN + 9])
+        }
+        0x86dd if f.len() > ETH_HLEN + 6 => (ETH_HLEN + 40, f[ETH_HLEN + 6]),
+        _ => return None,
+    };
+    match proto {
+        6 => Some((start as u16, 16)),
+        17 => Some((start as u16, 6)),
+        _ => None,
     }
 }
 
 /// A frame on namespace `ns`'s link: `lo` (loopback traffic), else the NIC;
 /// `out` when being sent.
 pub fn tap(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6]) {
+    tap_csum(ns, frame, lo, out, own_mac, Csum::Proto)
+}
+
+/// `tap` of a frame whose checksum state is known (`Sent::csum`).
+pub fn tap_csum(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6], csum: Csum) {
     if frame.len() < ETH_HLEN || lo && !lo_visible(frame) {
         return;
     }
@@ -798,10 +899,22 @@ pub fn tap(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6]) {
         return;
     }
     let mut f = frame.to_vec();
+    let given = match csum {
+        Csum::At(a, b) => Some((a, b)),
+        _ => None,
+    };
     let (ifindex, pkttype, partial) = if lo {
         f[..12].fill(0);
         let t = if out { PACKET_OUTGOING } else { PACKET_HOST };
-        (1, t, lo_partial(&f))
+        (
+            1,
+            t,
+            if csum == Csum::Proto {
+                lo_csum(&f)
+            } else {
+                given
+            },
+        )
     } else {
         let t = if out {
             PACKET_OUTGOING
@@ -814,7 +927,7 @@ pub fn tap(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6]) {
         } else {
             PACKET_OTHERHOST
         };
-        (2, t, false)
+        (2, t, given)
     };
     let mut groups: Vec<Arc<SpinLock<Group>>> = Vec::new();
     for s in socks {
@@ -890,6 +1003,7 @@ impl SocketOps for PacketSocket {
         Err(EOPNOTSUPP)
     }
     fn sendto(&self, buf: &[u8], _f: u32, to: Option<SockAddr>, _nb: bool) -> KResult<usize> {
+        let whole = buf.len();
         let (ifindex, proto, dst) = match to {
             None => {
                 let i = self.inner.lock();
@@ -912,6 +1026,14 @@ impl SocketOps for PacketSocket {
         if !up {
             return Err(ENETDOWN);
         }
+        let vnet = self.inner.lock().vnet_hdr_sz;
+        let fixed;
+        let (buf, given) = if vnet == 0 {
+            (buf, None)
+        } else {
+            fixed = vnet_tx(buf, vnet)?;
+            (&fixed.0[..], fixed.1)
+        };
         let frame = if self.ty == SOCK_RAW {
             if buf.len() < ETH_HLEN {
                 return Err(EINVAL);
@@ -935,9 +1057,11 @@ impl SocketOps for PacketSocket {
         self.sending.fetch_add(1, Ordering::SeqCst);
         // lo gives back the room first (skb_orphan).
         self.head.tell(POLL_SEND);
-        self.ns.with(|s| s.dev.send_frame(frame, lo, martian));
+        // packet_snd: CHECKSUM_NONE, but for a checksum the header left to do.
+        let csum = given.map_or(Csum::Done, |(a, b)| Csum::At(a, b));
+        self.ns.with(|s| s.dev.send_frame(frame, lo, martian, csum));
         self.sending.fetch_sub(1, Ordering::SeqCst);
-        Ok(buf.len())
+        Ok(whole)
     }
     fn recvfrom(&self, buf: &mut [u8], flags: u32, nb: bool) -> KResult<(usize, SockAddr, u32)> {
         self.recvmsg(buf, flags, nb).map(|(n, a, f, _)| (n, a, f))
@@ -978,6 +1102,15 @@ impl SocketOps for PacketSocket {
         if flags & MSG_PEEK == 0 {
             self.timeouts.received(crate::arch::time::realtime_ns());
         }
+        // packet_rcv_vnet: the frame is taken all the same.
+        let vnet = self.inner.lock().vnet_hdr_sz;
+        if buf.len() < vnet {
+            return Err(EINVAL);
+        }
+        let (head, buf) = buf.split_at_mut(vnet);
+        if vnet != 0 {
+            head.copy_from_slice(&vnet_rx(f.csum)[..vnet]);
+        }
         let n = f.data.len().min(buf.len());
         buf[..n].copy_from_slice(&f.data[..n]);
         let mf = if f.data.len() > buf.len() {
@@ -985,17 +1118,23 @@ impl SocketOps for PacketSocket {
         } else {
             0
         };
-        let r = if flags & MSG_TRUNC != 0 {
-            f.data.len()
-        } else {
-            n
-        };
+        let r = vnet
+            + if flags & MSG_TRUNC != 0 {
+                f.data.len()
+            } else {
+                n
+            };
         let addr = self.sll(f.ifindex, f.proto, f.hatype, f.pkttype, Some(f.src));
         let mut anc = Ancillary::default();
         if aux {
             // struct tpacket_auxdata.
             let mut a = Vec::with_capacity(20);
-            let status = TP_STATUS_USER | if f.partial { TP_STATUS_CSUMNOTREADY } else { 0 };
+            let status = TP_STATUS_USER
+                | if f.csum.is_some() {
+                    TP_STATUS_CSUMNOTREADY
+                } else {
+                    0
+                };
             a.extend_from_slice(&status.to_le_bytes());
             a.extend_from_slice(&(f.orig as u32).to_le_bytes());
             a.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
@@ -1084,6 +1223,7 @@ impl SocketOps for PacketSocket {
                 }
                 i.reserve = x;
             }
+            (SOL_PACKET, PACKET_RX_RING) if i.vnet_hdr_sz != 0 => return Err(EINVAL),
             (SOL_PACKET, PACKET_RX_RING) => {
                 let nonzero = v.get(4..8).is_some_and(|b| b != [0; 4]);
                 if let Some(r) = &i.ring
@@ -1096,6 +1236,49 @@ impl SocketOps for PacketSocket {
             }
             (SOL_PACKET, PACKET_LOSS) => i.loss = iv.ok_or(EINVAL)?,
             (SOL_PACKET, PACKET_TIMESTAMP) => i.timestamp = iv.ok_or(EINVAL)?,
+            // A tpacket_req (V1, V2) or tpacket_req3 must fit; there is no
+            // transmit ring yet.
+            (SOL_PACKET, PACKET_TX_RING) => {
+                let need = if i.version == super::tpacket::TPACKET_V3 {
+                    28
+                } else {
+                    16
+                };
+                return Err(if v.len() < need { EINVAL } else { ENOPROTOOPT });
+            }
+            (SOL_PACKET, PACKET_COPY_THRESH | PACKET_TX_HAS_OFF | PACKET_QDISC_BYPASS) => {
+                if v.len() != 4 {
+                    return Err(EINVAL);
+                }
+                let x = iv.unwrap();
+                match name {
+                    PACKET_COPY_THRESH => i.copy_thresh = x,
+                    // Not changed once a ring is set.
+                    PACKET_TX_HAS_OFF if i.ring.is_none() => i.tx_has_off = x != 0,
+                    PACKET_TX_HAS_OFF => {}
+                    _ => i.qdisc_bypass = x != 0,
+                }
+            }
+            (SOL_PACKET, PACKET_VNET_HDR | PACKET_VNET_HDR_SZ) => {
+                if self.ty != SOCK_RAW {
+                    return Err(EINVAL);
+                }
+                let x = iv.ok_or(EINVAL)?;
+                let sz = if name == PACKET_VNET_HDR_SZ {
+                    match x as usize {
+                        0 | VNET_HDR | VNET_HDR_MRG => x as usize,
+                        _ => return Err(EINVAL),
+                    }
+                } else if x != 0 {
+                    VNET_HDR
+                } else {
+                    0
+                };
+                if i.ring.is_some() {
+                    return Err(EBUSY);
+                }
+                i.vnet_hdr_sz = sz;
+            }
             _ => return Err(ENOPROTOOPT),
         }
         Ok(())
@@ -1144,6 +1327,11 @@ impl SocketOps for PacketSocket {
             (SOL_PACKET, PACKET_LOSS) => int_opt(i.loss),
             (SOL_PACKET, PACKET_TIMESTAMP) => int_opt(i.timestamp),
             (SOL_PACKET, PACKET_IGNORE_OUTGOING) => int_opt(i.ignore_outgoing as i32),
+            (SOL_PACKET, PACKET_COPY_THRESH) => int_opt(i.copy_thresh),
+            (SOL_PACKET, PACKET_VNET_HDR) => int_opt((i.vnet_hdr_sz != 0) as i32),
+            (SOL_PACKET, PACKET_VNET_HDR_SZ) => int_opt(i.vnet_hdr_sz as i32),
+            (SOL_PACKET, PACKET_TX_HAS_OFF) => int_opt(i.tx_has_off as i32),
+            (SOL_PACKET, PACKET_QDISC_BYPASS) => int_opt(i.qdisc_bypass as i32),
             (SOL_PACKET, PACKET_HDRLEN) => return Err(EINVAL),
             _ => return Err(ENOPROTOOPT),
         })

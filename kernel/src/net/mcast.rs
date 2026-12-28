@@ -935,6 +935,7 @@ pub fn send_raw(
             mark: meta.mark,
             prio: meta.priority,
             train: (0, 0),
+            csum: super::rxmeta::Csum::Proto,
         };
         s.dev.loop_group(pkt, dev, sent);
     }
@@ -994,6 +995,7 @@ pub fn send_whole(
         mark: meta.mark,
         prio: meta.priority,
         train: (0, 0),
+        csum: super::rxmeta::Csum::Proto,
     };
     let (by, to) = match way {
         Whole::Here => {
