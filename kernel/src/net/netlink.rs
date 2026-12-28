@@ -433,6 +433,9 @@ impl NetlinkSocket {
     /// datagrams; other replies (and acks) are datagrams of their own.
     /// Each passes the socket filter.
     fn queue(&self, msgs: Vec<(Vec<u8>, bool)>) -> KResult<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
         let dump = msgs.iter().any(|(_, d)| *d);
         let mut dgrams: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<u8> = Vec::new();
@@ -460,8 +463,14 @@ impl NetlinkSocket {
         {
             let mut i = self.inner.lock();
             if dump {
-                i.later.extend(dgrams);
-                i.refill();
+                // Its first datagram at once, whatever the queue holds
+                // (netlink_dump_start).
+                let mut d = dgrams.into_iter();
+                if let Some(first) = d.next() {
+                    i.queued += first.len();
+                    i.rx.push_back((first, 0));
+                }
+                i.later.extend(d);
             } else {
                 // Acks and errors go at once, ahead of the rest of a dump
                 // (netlink_unicast).

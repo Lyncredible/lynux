@@ -624,10 +624,10 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
     let same = |a: IpAddress, b: IpAddress| a == b || unmap(a) == unmap(b);
     let local_ok = |f: &Full| {
         f.head.local.port == me.port
-            && (same(f.head.local.addr, me.addr) || f.head.local.addr.is_unspecified())
+            && (same(f.head.local.addr, me.addr) || unmap(f.head.local.addr).is_unspecified())
             && dev_ok(f)
     };
-    let remote_set = |f: &Full| !f.head.remote.addr.is_unspecified();
+    let remote_set = |f: &Full| !unmap(f.head.remote.addr).is_unspecified();
     // The best match, scored as compute_score: its own address over the
     // wildcard, a device over none, for UDP a connected socket over one not,
     // and for an IPv4 lookup, IPv4 sockets before IPv6 ones that take IPv4
@@ -640,7 +640,8 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
             if !fam_ok || !want(&f) {
                 continue;
             }
-            let own = same(f.head.local.addr, me.addr) as u32 * 4;
+            // Linux looks up its own address before the wildcard's.
+            let own = same(f.head.local.addr, me.addr) as u32 * 16;
             let score = match tcp {
                 true => own + 1 + (f.head.ifindex != 0) as u32 + (f.d.v6 == v6) as u32,
                 false => {
@@ -687,10 +688,12 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
             // Connections of IPv6 sockets to IPv4 peers.
             g.extend(gone(ns, true));
         }
-        if let Some(g) = g
-            .into_iter()
-            .find(|g| g.head.local == me && g.head.remote == peer)
-        {
+        if let Some(g) = g.into_iter().find(|g| {
+            g.head.local.port == me.port
+                && g.head.remote.port == peer.port
+                && same(g.head.local.addr, me.addr)
+                && same(g.head.remote.addr, peer.addr)
+        }) {
             return if cookie_ok(g.head.cookie) {
                 Ok(Found::Gone(g))
             } else {
