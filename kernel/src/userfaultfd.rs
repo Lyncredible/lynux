@@ -3,7 +3,7 @@ use crate::errno::*;
 use crate::fd::{File, O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use crate::fs::{Node, POLLERR, POLLIN, Stat, procfs_ino};
 use crate::mm::frame;
-use crate::mm::paging::{self, U, USER_TOP};
+use crate::mm::paging::{self, U};
 use crate::mm::vm::{Mm, PAGE, PROT_WRITE};
 use crate::sync::SpinLock;
 use crate::task::current;
@@ -252,7 +252,7 @@ fn check_range(start: u64, len: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let end = start.checked_add(len).ok_or(EINVAL)?;
-    if end > USER_TOP {
+    if end > crate::mm::vm::STACK_TOP {
         return Err(EINVAL);
     }
     Ok(end)
@@ -402,7 +402,16 @@ impl Node for UserfaultFd {
                     return Err(EINVAL);
                 }
                 let mm = self.mm.upgrade().ok_or(EINVAL)?;
-                if !mm.inner.lock().covered(start, end) {
+                // The mappings there; not what comes into the holes later.
+                let there: Vec<(u64, u64)> = {
+                    let m = mm.inner.lock();
+                    let v = m
+                        .vmas
+                        .range(..end)
+                        .map(|(_, v)| (v.start.max(start), v.end.min(end)));
+                    v.filter(|r| r.0 < r.1).collect()
+                };
+                if there.is_empty() {
                     return Err(EINVAL);
                 }
                 // Cross-context overlap fails EBUSY; same-context re-registration merges.
@@ -422,7 +431,9 @@ impl Node for UserfaultFd {
                     if !st.initialized {
                         return Err(EINVAL);
                     }
-                    Self::add_range(&mut st.ranges, start, end);
+                    for (start, end) in there {
+                        Self::add_range(&mut st.ranges, start, end);
+                    }
                 }
                 uaccess::write::<u64>(arg + 24, UFFD_RANGE_IOCTLS)?;
                 Ok(0)

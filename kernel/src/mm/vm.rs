@@ -724,6 +724,9 @@ impl MmInner {
 
     /// Remove mappings in [start, end).
     pub fn unmap(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
@@ -753,7 +756,11 @@ impl MmInner {
         let mut a = addr;
         while a < end {
             let Some(v) = self.find(a) else {
-                a += 4096;
+                a = self
+                    .vmas
+                    .range(a..)
+                    .next()
+                    .map_or(end, |(&k, _)| k.min(end));
                 continue;
             };
             let vend = v.end.min(end);
@@ -881,13 +888,20 @@ impl MmInner {
         offset: u64,
         name: String,
     ) -> KResult<u64> {
-        let len = page_up(len);
-        if len == 0 || len > USER_TOP {
+        if len == 0 {
             return Err(EINVAL);
         }
+        let len = page_up(len); // may wrap to 0
+        if len == 0 || len > STACK_TOP {
+            return Err(ENOMEM);
+        }
+        let fits = |at: u64, top| at.checked_add(len).is_some_and(|e| e <= top);
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let start = if fixed {
-            if addr & (PAGE - 1) != 0 || addr + len > USER_TOP {
+            if !fits(addr, STACK_TOP) {
+                return Err(ENOMEM);
+            }
+            if addr & (PAGE - 1) != 0 {
                 return Err(EINVAL);
             }
             if flags & MAP_FIXED_NOREPLACE != 0 && !self.range_free(addr, addr + len) {
@@ -901,13 +915,13 @@ impl MmInner {
         } else if flags & MAP_32BIT != 0 {
             // Bottom-up in the low 2 GiB window; a hint must fit below it.
             let hint = page_up(addr);
-            if hint != 0 && hint + len <= LOW_END && self.range_free(hint, hint + len) {
+            if hint != 0 && fits(hint, LOW_END) && self.range_free(hint, hint + len) {
                 hint
             } else {
                 self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
             }
         } else if addr != 0
-            && page_down(addr) + len <= STACK_TOP
+            && fits(page_down(addr), STACK_TOP)
             && self.range_free(page_down(addr), page_down(addr) + len)
         {
             page_down(addr)
@@ -972,6 +986,9 @@ impl MmInner {
 
     /// Whether a sealed mapping overlaps [start, end).
     pub fn sealed(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
         let first = self.find(start).map_or(start, |v| v.start);
         self.vmas.range(first..end).any(|(_, v)| v.sealed)
     }

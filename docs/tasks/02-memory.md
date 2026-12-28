@@ -9,3 +9,6 @@
 - [x] Kernel stacks (64 KB) lie above unmapped holes: an overrun stops the kernel
   (test `kstack`). Unused ones are given back when there are many, or no memory.
 - [ ] The stacks the CPUs start on, and idle on, have no such hole.
+- [x] Addresses and lengths past the end of user memory, and sums that wrap, are
+  refused as on Linux by the calls that take them (test `farmem`).
+- [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

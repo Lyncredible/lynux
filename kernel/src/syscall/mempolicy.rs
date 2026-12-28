@@ -241,7 +241,7 @@ pub fn sys_mbind(
         return Err(EINVAL);
     }
     let end = start
-        .checked_add(len.checked_add(PAGE - 1).ok_or(EINVAL)? & !(PAGE - 1))
+        .checked_add(len.wrapping_add(PAGE - 1) & !(PAGE - 1))
         .ok_or(EINVAL)?;
     if end == start {
         return Ok(0);
@@ -249,7 +249,12 @@ pub fn sys_mbind(
     let p = new_policy(m, mflags, nodes)?;
     let mm = current().mm();
     let mut vm = mm.inner.lock();
-    if !vm.covered(start, end) {
+    // The default may go over holes, but not over nothing.
+    let there = match m {
+        MPOL_DEFAULT => !vm.range_free(start, end),
+        _ => vm.covered(start, end),
+    };
+    if !there {
         return Err(EFAULT);
     }
     vm.set_policy(start, end, p);
@@ -261,7 +266,7 @@ pub fn sys_set_mempolicy_home_node(start: u64, len: u64, node: u64, flags: u64) 
         return Err(EINVAL);
     }
     let end = start
-        .checked_add(len.checked_add(PAGE - 1).ok_or(EINVAL)? & !(PAGE - 1))
+        .checked_add(len.wrapping_add(PAGE - 1) & !(PAGE - 1))
         .ok_or(EINVAL)?;
     if end == start {
         return Ok(0);

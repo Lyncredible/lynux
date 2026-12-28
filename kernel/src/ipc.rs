@@ -485,16 +485,23 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
     let mm = current().mm();
     let at = {
         let mut m = mm.inner.lock();
+        let unit = huge.max(0x1000);
+        let len = (size + unit - 1) & !(unit - 1);
+        // The place asked for, or its error.
+        let place = || match addr.checked_add(len) {
+            _ if addr == 0 => Ok(()),
+            None if flg & SHM_REMAP == 0 => Err(EINVAL),
+            Some(e) if flg & SHM_REMAP == 0 && !m.range_free(addr, e) => Err(EINVAL),
+            Some(e) if e <= crate::mm::vm::STACK_TOP => Ok(()),
+            _ => Err(ENOMEM),
+        };
+        place()?;
+        if refused {
+            return Err(EACCES);
+        }
         if huge != 0 {
             // Huge pages: whole ones, at a huge page boundary.
-            let len = (size + huge - 1) & !(huge - 1);
             let at = crate::syscall::mm::huge_place(&m, addr, len, addr != 0, huge)?;
-            if addr != 0 && flg & SHM_REMAP == 0 && !m.range_free(at, at + len) {
-                return Err(EINVAL);
-            }
-            if refused {
-                return Err(EACCES);
-            }
             let at = m.mmap(
                 at,
                 len,
@@ -511,20 +518,6 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
                 s.lpid = pid();
             }
             return Ok(at);
-        }
-        let len = (size + 0xfff) & !0xfff;
-        if addr != 0 {
-            const TOP: u64 = crate::mm::paging::USER_TOP;
-            let end = addr.checked_add(len).ok_or(EINVAL)?;
-            if flg & SHM_REMAP == 0 && addr < TOP && !m.range_free(addr, end.min(TOP)) {
-                return Err(EINVAL);
-            }
-            if end > TOP {
-                return Err(ENOMEM);
-            }
-        }
-        if refused {
-            return Err(EACCES);
         }
         let flags = MAP_SHARED | if addr != 0 { MAP_FIXED } else { 0 };
         m.mmap(
