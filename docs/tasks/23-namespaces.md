@@ -143,18 +143,24 @@ the added address).
   netlink_dump, rtnetlink's too: it never fails for want of room, and
   another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
+- [x] Raw sockets over sock_diag (raw_diag, for `ss -w`): IPPROTO_RAW as
+  the protocol lists every raw socket of the family, whatever its state,
+  with INET_DIAG_PROTOCOL; a lookup by sdiag_raw_protocol and addresses
+  (no cookie check); SOCK_DESTROY (raw_abort) gives ECONNABORTED,
+  disconnects it, and takes it out of the table, so it receives nothing
+  more and isn't listed.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
-  AF_UNIX, netlink, packet or raw sockets (`ss -x` and `ss -w` use
-  /proc/net), and the caller's credentials are checked, not the opener's.
+  AF_UNIX, netlink or packet sockets (`ss -x` and `ss -0` use /proc/net),
+  and the caller's credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat`, `sockdiag` (C; also pass on real Linux, sockdiag
-with its inet, tcp and udp diag modules), `ns-tools` (`ss -tlnp` outside and
-in new namespaces).
+Tests: `procnet`, `netstat`, `sockdiag`, `rawdiag` (C; also pass on real
+Linux, the last two with its diag modules), `ns-tools` (`ss -tlnp` outside
+and in new namespaces).
 
 ## Part 7: time namespaces
 

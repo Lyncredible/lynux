@@ -66,6 +66,9 @@ struct St {
     icmp6_filter: [u32; 8],
     /// IPV6_CHECKSUM offset, or -1.
     csum_off: i32,
+    /// Taken out of the protocol's table by SOCK_DESTROY (raw_abort): it
+    /// receives nothing more and isn't listed.
+    unhashed: bool,
 }
 
 /// A packet made of several sends (MSG_MORE): as the first said, but for
@@ -109,7 +112,7 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> String {
         .lock()
         .iter()
         .filter_map(|w| w.upgrade())
-        .filter(|s| s.ns.id == ns.id && s.v6 == v6)
+        .filter(|s| s.ns.id == ns.id && s.v6 == v6 && !s.st.lock().unhashed)
         .collect();
     let mut out = String::from(if v6 {
         "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
@@ -145,11 +148,63 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> String {
     out
 }
 
+/// The raw sockets of namespace `ns` that sock_diag lists (raw_diag).
+pub fn diag_socks(ns: &NetNs, v6: bool) -> Vec<Arc<RawSocket>> {
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<RawSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    (all.into_iter())
+        .filter(|s| s.ns.id == ns.id && s.v6 == v6 && !s.st.lock().unhashed)
+        .collect()
+}
+
 fn smol_proto(p: u8) -> IpProtocol {
     IpProtocol::from(p)
 }
 
 impl RawSocket {
+    /// What sock_diag tells of it: the protocol as its local port.
+    pub fn diag(&self) -> super::sockdiag::Sock {
+        self.pull();
+        let rx: usize = self.pending.lock().iter().map(|(d, _)| d.len()).sum();
+        let st = self.st.lock();
+        super::sockdiag::Sock {
+            v6: self.v6,
+            stream: false,
+            state: if st.remote.is_some() { 1 } else { 7 },
+            local: IpEndpoint::new(
+                st.bound.or(st.local).unwrap_or_else(|| self.any()),
+                self.proto as u16,
+            ),
+            remote: IpEndpoint::new(st.remote.unwrap_or_else(|| self.any()), 0),
+            rq: rx as u32,
+            wq: 0,
+            uid: self.timeouts.opts.owner().0,
+            ino: self.ino,
+            shutdown: 0,
+            fixed: false,
+        }
+    }
+
+    pub fn diag_proto(&self) -> u8 {
+        self.proto
+    }
+
+    /// SOCK_DESTROY (raw_abort): ECONNABORTED, disconnected, and out of
+    /// the table.
+    pub fn diag_abort(&self) {
+        self.errors.put(crate::errno::ECONNABORTED);
+        let _ = self.connect(SockAddr::Unspec, true);
+        let h = {
+            let mut st = self.st.lock();
+            st.unhashed = true;
+            st.rx.take()
+        };
+        if let Some(h) = h {
+            self.ns.with(|s| _ = s.sockets.remove(h));
+        }
+        super::wake();
+    }
+
     pub fn is_v4(&self) -> bool {
         !self.v6
     }
@@ -256,6 +311,9 @@ impl RawSocket {
 
     /// The receiving handle (IPPROTO_RAW receives protocol 255).
     fn rx(&self, st: &mut St) -> Option<SocketHandle> {
+        if st.unhashed {
+            return None;
+        }
         if st.rx.is_none() {
             st.rx = Some(self.new_handle(Some(smol_proto(self.proto)), 64));
         }
