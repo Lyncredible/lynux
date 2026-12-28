@@ -537,7 +537,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         }
         let (start, end) = (v.start.max(at), v.end.min(old + old_len));
         let len = end - start;
-        m.room(needs)?;
+        // Checked above for the first.
+        if at != old {
+            m.room(needs)?;
+        }
         move_mapping(&mut m, start, len, dst + (start - old), len, dontunmap);
         at = end;
     }
