@@ -3666,6 +3666,9 @@ impl Node for Inode {
             if e.ro {
                 return Err(EROFS);
             }
+            if e.links(self.ino)? == 0 {
+                return Err(ENOENT);
+            }
             if e.find(self.ino, name)?.is_some() {
                 return Err(EEXIST);
             }
@@ -3722,6 +3725,10 @@ impl Node for Inode {
         Self::dir_check(&mut e, self.ino)?;
         if e.ro {
             return Err(EROFS);
+        }
+        // The directory may have been removed since the caller's check.
+        if e.links(self.ino)? == 0 {
+            return Err(ENOENT);
         }
         let kind = e.kind(ino)?;
         if kind == Kind::Dir {
