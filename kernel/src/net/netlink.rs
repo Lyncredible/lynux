@@ -303,6 +303,9 @@ struct Inner {
     pid: u32,
     /// Multicast groups: bit n - 1 for group n.
     groups: u64,
+    /// The group set exists (netlink_realloc_groups ran): what
+    /// NETLINK_LIST_MEMBERSHIPS lists.
+    group_set: bool,
     /// Datagrams, with the group each was for (0: none).
     rx: VecDeque<(Vec<u8>, u32)>,
     /// Notifications were lost: the next receive says ENOBUFS.
@@ -347,6 +350,7 @@ impl NetlinkSocket {
             inner: SpinLock::new(Inner {
                 pid: 0,
                 groups: 0,
+                group_set: false,
                 rx: VecDeque::new(),
                 overrun: false,
                 congested: false,
@@ -1944,6 +1948,8 @@ impl SocketOps for NetlinkSocket {
         let SockAddr::Netlink(pid, groups) = addr else {
             return Err(EINVAL);
         };
+        // netlink_realloc_groups comes before the checks.
+        self.inner.lock().group_set |= groups != 0;
         if groups as u64 & RTNLGRP_ADMIN != 0 {
             admin(&self.ns)?;
         }
@@ -2042,6 +2048,8 @@ impl SocketOps for NetlinkSocket {
         let val = u32_at(v, 0);
         match name {
             NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                // netlink_realloc_groups comes before the group is checked.
+                self.inner.lock().group_set = true;
                 if !(1..=RTNLGRP_MAX).contains(&val) {
                     return Err(EINVAL);
                 }
@@ -2084,8 +2092,14 @@ impl SocketOps for NetlinkSocket {
             (1, 7) | (1, 8) => int_opt(RCVBUF as i32), // SO_SNDBUF/RCVBUF
             (1, 38) => int_opt(self.proto as i32),     // SO_PROTOCOL
             (1, 39) => int_opt(AF_NETLINK as i32),     // SO_DOMAIN
+            // The whole length is told; only whole u32 words are copied
+            // (`sys_getsockopt`).
             (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) => {
-                self.inner.lock().groups.to_le_bytes().to_vec()
+                let i = self.inner.lock();
+                match i.group_set {
+                    true => i.groups.to_le_bytes().to_vec(),
+                    false => Vec::new(),
+                }
             }
             (SOL_NETLINK, n) if NETLINK_FLAGS.contains(&n) => {
                 int_opt((self.inner.lock().opts >> n & 1) as i32)
