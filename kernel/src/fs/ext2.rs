@@ -1985,34 +1985,19 @@ impl Ext {
             if !collapse && size + len > max {
                 return Err(EFBIG);
             }
-            // The mappings of everything from there on go. Whole pages move
-            // in the cache, so stores up to then aren't lost; others are
-            // read anew.
             let ps = PAGE as u64;
-            let (from, n) = (off / ps, len / ps);
             let whole = off.is_multiple_of(ps) && len.is_multiple_of(ps);
             if !whole {
                 self.sync_inode(ino)?;
             }
-            cut.from = Some(from);
-            let pages = &mut self.idata.get_mut(&ino).unwrap().pages;
-            cut.gone = pages.split_off(&from);
-            let keep = match (whole, collapse) {
-                (false, _) => BTreeMap::new(),
-                (_, true) => cut.gone.split_off(&(from + n)),
-                (_, false) => core::mem::take(&mut cut.gone),
-            };
             if collapse {
                 self.ext_remove(ino, lb(off / bs), lb(end / bs), lb(len / bs))?;
                 self.set_size(ino, size - len)?;
-                self.keep_pages(ino, keep, |i| i - n);
             } else {
                 let (mut exts, tree) = self.ext_load(ino)?;
                 let (at, by) = (lb(off / bs), len / bs);
-                if exts
-                    .last()
-                    .is_some_and(|e| (e.first + e.len) as u64 + by > max / bs)
-                {
+                let last = exts.last().map_or(0, |e| (e.first + e.len) as u64);
+                if last + by > max / bs {
                     return Err(EINVAL);
                 }
                 ext_split(&mut exts, at);
@@ -2021,7 +2006,20 @@ impl Ext {
                 }
                 self.ext_store(ino, &exts, tree)?;
                 self.set_size(ino, size + len)?;
-                self.keep_pages(ino, keep, |i| i + n);
+            }
+            // The mappings of everything from there on go. Whole pages move
+            // in the cache, so stores up to then aren't lost; others are
+            // read anew.
+            let (from, n) = (off / ps, len / ps);
+            let pages = &mut self.idata.get_mut(&ino).unwrap().pages;
+            cut.from = Some(from);
+            cut.gone = pages.split_off(&from);
+            if whole && collapse {
+                let keep = cut.gone.split_off(&(from + n));
+                pages.extend(keep.into_iter().map(|(i, p)| (i - n, p)));
+            } else if whole {
+                let keep = core::mem::take(&mut cut.gone);
+                pages.extend(keep.into_iter().map(|(i, p)| (i + n, p)));
             }
         } else {
             let mut clear = (0, 0);
@@ -2043,14 +2041,6 @@ impl Ext {
         }
         self.touch(ino, true, true)?;
         self.iwrite(ino)
-    }
-
-    /// Put cached pages back, moved.
-    fn keep_pages(&mut self, ino: u32, keep: BTreeMap<u64, u64>, to: impl Fn(u64) -> u64) {
-        let pages = &mut self.idata.get_mut(&ino).unwrap().pages;
-        for (i, p) in keep {
-            pages.insert(to(i), p);
-        }
     }
 
     /// The next byte from `off` on of data (or of a hole): written blocks,
