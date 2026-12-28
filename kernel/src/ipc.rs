@@ -453,7 +453,7 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> KResult<u64> {
 }
 
 pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
-    use crate::mm::vm::{MAP_FIXED, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+    use crate::mm::vm::*;
     let (mut prot, mut acc) = if flg & SHM_RDONLY != 0 {
         (PROT_READ, S_IRUGO)
     } else {
@@ -464,6 +464,14 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
         acc |= S_IXUGO;
     }
     prot = crate::syscall::mm::implied(prot);
+    // One attached to read is never to be written.
+    let ty = MAP_SHARED
+        | MAP_FREAD
+        | if flg & SHM_RDONLY != 0 {
+            MAP_NOMAYWRITE
+        } else {
+            MAP_FWRITE
+        };
     let mut addr = addr;
     if addr & 0xfff != 0 {
         if flg & SHM_RND == 0 {
@@ -506,7 +514,7 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
                 at,
                 len,
                 prot,
-                MAP_SHARED | MAP_FIXED,
+                ty | MAP_FIXED,
                 Some(node),
                 0,
                 format!("/SYSV{:08x} (deleted)", key as u32),
@@ -519,7 +527,7 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
             }
             return Ok(at);
         }
-        let flags = MAP_SHARED | if addr != 0 { MAP_FIXED } else { 0 };
+        let flags = ty | if addr != 0 { MAP_FIXED } else { 0 };
         m.mmap(
             addr,
             size,

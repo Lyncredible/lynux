@@ -2112,7 +2112,8 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
         (v.prot & PROT_READ != 0, "rd"),
         (v.prot & PROT_WRITE != 0, "wr"),
         (v.prot & PROT_EXEC != 0, "ex"),
-        (shared && maywrite, "sh"),
+        // Of a file opened to write, though a seal may forbid it.
+        (shared && (maywrite || v.fmode & 2 != 0), "sh"),
         (true, "mr"),
         (maywrite, "mw"),
         (vm & VM_NOMAYEXEC == 0, "me"),

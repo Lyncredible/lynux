@@ -15,5 +15,11 @@
   all their pages under the first, which made read-only file pages writable.
 - [x] Crafted programs can't stop the kernel (test `badelf`), nor can a return to an
   address the CPU refuses (`badrip`).
+- [x] What may never be written stays so when remap_file_pages makes it again, and
+  after a read-only shmat (test `rokept`); frames count 32 bits of references
+  (`manyrefs`).
+- [x] A system call whose memory goes away while it copies gets EFAULT, not a panic
+  (`uaccess::fixup`, test `copyrace`).
+- [ ] vm.max_map_count isn't enforced.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

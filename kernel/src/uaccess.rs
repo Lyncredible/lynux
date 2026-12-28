@@ -6,6 +6,73 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+// lynux_ucopy(to, from, len): what is left when a page is gone (0: all copied).
+// 4 and 8 bytes are moved at once.
+core::arch::global_asm!(
+    ".global lynux_ucopy",
+    "lynux_ucopy:",
+    "    cmp rdx, 8",
+    "    je 1f",
+    "    cmp rdx, 4",
+    "    je 2f",
+    "    mov rcx, rdx",
+    ".global lynux_ucopy_rep",
+    "lynux_ucopy_rep:",
+    "    rep movsb",
+    ".global lynux_ucopy_rep_out",
+    "lynux_ucopy_rep_out:",
+    "    mov rax, rcx",
+    "    ret",
+    ".global lynux_ucopy_one",
+    "lynux_ucopy_one:",
+    "1:",
+    "    mov rax, [rsi]",
+    "    mov [rdi], rax",
+    "    xor eax, eax",
+    "    ret",
+    "2:",
+    "    mov eax, [rsi]",
+    "    mov [rdi], eax",
+    "    xor eax, eax",
+    "    ret",
+    ".global lynux_ucopy_one_out",
+    "lynux_ucopy_one_out:",
+    "    mov rax, rdx",
+    "    ret",
+);
+
+unsafe extern "sysv64" {
+    fn lynux_ucopy(to: *mut u8, from: *const u8, len: usize) -> usize;
+    fn lynux_ucopy_rep();
+    fn lynux_ucopy_rep_out();
+    fn lynux_ucopy_one();
+    fn lynux_ucopy_one_out();
+}
+
+/// Where a copy goes on after a fault at `rip` that can't be resolved, if it
+/// is one of lynux_ucopy's.
+pub fn fixup(rip: u64) -> Option<u64> {
+    let at = |f: unsafe extern "sysv64" fn()| f as *const () as u64;
+    if rip == at(lynux_ucopy_rep) {
+        return Some(at(lynux_ucopy_rep_out));
+    }
+    let one = at(lynux_ucopy_one)..at(lynux_ucopy_one_out);
+    one.contains(&rip).then_some(one.end)
+}
+
+/// Copy between user and kernel memory. The user's pages were there, but
+/// another thread may have unmapped them since (EFAULT).
+///
+/// # Safety
+/// The kernel's side must be valid for `len` bytes, the user's checked by
+/// `prepare`.
+unsafe fn copy(to: *mut u8, from: *const u8, len: usize) -> KResult<()> {
+    match unsafe { lynux_ucopy(to, from, len) } {
+        0 => Ok(()),
+        _ => Err(EFAULT),
+    }
+}
+
 fn prepare(addr: u64, len: usize, write: bool) -> KResult<()> {
     if len == 0 {
         return Ok(());
@@ -97,14 +164,12 @@ pub fn read_bytes(addr: u64, buf: &mut [u8]) -> KResult<()> {
         return Ok(());
     }
     prepare(addr, buf.len(), false)?;
-    unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
-    Ok(())
+    unsafe { copy(buf.as_mut_ptr(), addr as *const u8, buf.len()) }
 }
 
 pub fn write_bytes(addr: u64, buf: &[u8]) -> KResult<()> {
     prepare(addr, buf.len(), true)?;
-    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), addr as *mut u8, buf.len()) };
-    Ok(())
+    unsafe { copy(addr as *mut u8, buf.as_ptr(), buf.len()) }
 }
 
 /// How much of [addr, addr+len) can be read or written, from its start.
@@ -162,13 +227,17 @@ pub fn read<T: Copy>(addr: u64) -> KResult<T> {
         return Ok(v);
     }
     prepare(addr, n, false)?;
-    Ok(unsafe { core::ptr::read_unaligned(addr as *const T) })
+    let mut v = core::mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        copy(v.as_mut_ptr() as *mut u8, addr as *const u8, n)?;
+        Ok(v.assume_init())
+    }
 }
 
 pub fn write<T: Copy>(addr: u64, v: T) -> KResult<()> {
     prepare(addr, core::mem::size_of::<T>(), true)?;
-    unsafe { core::ptr::write_unaligned(addr as *mut T, v) };
-    Ok(())
+    let from = &raw const v as *const u8;
+    unsafe { copy(addr as *mut u8, from, core::mem::size_of::<T>()) }
 }
 
 /// Read UTF-8 text, including the trailing NUL in the length limit.
@@ -197,18 +266,20 @@ pub fn read_cbytes(addr: u64, max: usize) -> KResult<Vec<u8>> {
     loop {
         // Validate one page at a time.
         let page_end = (a | 0xfff).checked_add(1).ok_or(EFAULT)?;
-        prepare(a, (page_end - a) as usize, false)?;
-        while a < page_end {
-            let b = unsafe { *(a as *const u8) };
-            if b == 0 {
-                return Ok(out);
-            }
-            out.push(b);
-            if out.len() >= max {
-                return Err(ENAMETOOLONG);
-            }
-            a += 1;
+        let mut buf = [0u8; 4096];
+        let page = &mut buf[..(page_end - a) as usize];
+        prepare(a, page.len(), false)?;
+        unsafe { copy(page.as_mut_ptr(), a as *const u8, page.len())? };
+        let end = page.iter().position(|&b| b == 0);
+        let part = &page[..end.unwrap_or(page.len())];
+        if out.len() + part.len() >= max {
+            return Err(ENAMETOOLONG);
         }
+        out.extend_from_slice(part);
+        if end.is_some() {
+            return Ok(out);
+        }
+        a = page_end;
     }
 }
 

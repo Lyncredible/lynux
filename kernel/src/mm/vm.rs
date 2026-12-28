@@ -573,7 +573,10 @@ impl MmInner {
             && a.flags & KEEP == b.flags & KEEP
             && (a.vm ^ b.vm) & !VM_SOFTDIRTY == 0
             && a.vm & VM_SPECIAL == 0
+            && a.fmode == b.fmode
             && a.name == b.name
+            // Attached segments don't (their mappings have a close).
+            && !(a.shared() && a.name.starts_with("/SYSV"))
             && a.anon_name == b.anon_name
             && a.policy == b.policy
             && a.sealed == b.sealed
