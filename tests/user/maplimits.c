@@ -22,13 +22,26 @@ static int count(void) { char b[65536]; int n = 0, r, f = open("/proc/self/maps"
 static void drop(void) { setresgid(1000, 1000, 1000), setresuid(1000, 1000, 1000); }
 static void low(const char *who) {
     printf("  %s:", who); static const ul at[] = {0, 4096, 61440, 65536}; for (int i = 0; i < 4; i++) { void *p = mmap((void *)at[i], 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); printf(" %lx %s", at[i], res((long)p)); if (p != MAP_FAILED) munmap(p, 4096); }
-    void *p = mmap((void *)4096, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); printf(", asked for 1000 %s", p == MAP_FAILED ? res(-1) : p == (void *)4096 ? "there" : "elsewhere");
+    void *p = mmap((void *)4096, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); printf(", asked for 1000 %s", p == MAP_FAILED ? res(-1) : p == (void *)4096 ? "there" : "elsewhere"); if (p != MAP_FAILED) munmap(p, 4096);
+    p = mmap((void *)4096, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0); printf(", the low 2 GB %s", p == MAP_FAILED ? res(-1) : p == (void *)4096 ? "there" : "elsewhere");
     mmap((void *)A, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); printf(", mremap to 1000 %s", res(syscall(SYS_mremap, A, 4096, 4096, 3, 4096))); int id = shmget(IPC_PRIVATE, 4096, 0600 | IPC_CREAT); printf(", shmat at 1000 %s\n", res((long)shmat(id, (void *)4096, 0))); shmctl(id, IPC_RMID, 0);
 }
+// A program without segments, whose interpreter grows the heap: 1 if it starts at 0, 2 if it grew, 4 if it can be written.
+#include <elf.h>
+#include <sys/personality.h>
+asm(".text\ncode: xor %edi,%edi\n mov $12,%eax\n syscall\n mov %rax,%rbx\n xor %ebp,%ebp\n test %rbx,%rbx\n jnz 1f\n or $1,%ebp\n1: lea 0x3000(%rbx),%rdi\n mov $12,%eax\n syscall\n cmp %rax,%rdi\n jne 2f\n or $2,%ebp\n movb $1,0x1000(%rbx)\n or $4,%ebp\n2: mov %ebp,%edi\n mov $60,%eax\n syscall\ncode_end:\n");
+extern char code[], code_end[];
+static void elf(const char *path, int interp) {
+    static char f[8192]; memset(f, 0, sizeof f); Elf64_Ehdr *e = (void *)f; Elf64_Phdr *h = (void *)(f + 64); memcpy(e->e_ident, "\177ELF\2\1\1", 7); e->e_type = ET_EXEC, e->e_machine = 62, e->e_version = 1, e->e_phoff = 64, e->e_ehsize = 64, e->e_phentsize = 56, e->e_phnum = 1, e->e_entry = 0x700000000;
+    if (interp) *h = (Elf64_Phdr){.p_type = PT_INTERP, .p_offset = 4096, .p_filesz = 5, .p_flags = 4}, strcpy(f + 4096, "/t/i"); else *h = (Elf64_Phdr){.p_type = PT_LOAD, .p_offset = 4096, .p_vaddr = 0x700000000, .p_filesz = 4096, .p_memsz = 4096, .p_flags = 5, .p_align = 4096}, memcpy(f + 4096, code, code_end - code);
+    int d = open(path, O_CREAT | O_WRONLY, 0755); write(d, f, sizeof f), close(d);
+}
+static void heap(const char *who) { int st, k; fflush(stdout); if (!(k = fork())) { if (*who == 'a') drop(); personality(ADDR_NO_RANDOMIZE); execl("/t/p", "p", NULL), _exit(99); } waitpid(k, &st, 0); printf("  %s: status %x\n", who, st); }
 static const struct { int a; const char *n; } adv[] = {{0, "NORMAL"}, {1, "RANDOM"}, {3, "WILLNEED"}, {4, "DONTNEED"}, {8, "FREE"}, {10, "DONTFORK"}, {12, "MERGEABLE"}, {14, "HUGEPAGE"}, {16, "DONTDUMP"}, {18, "WIPEONFORK"}, {20, "COLD"}, {21, "PAGEOUT"}, {22, "POPULATE_READ"}, {23, "POPULATE_WRITE"}, {24, "DONTNEED_LOCKED"}, {25, "COLLAPSE"}, {102, "GUARD_INSTALL"}, {103, "GUARD_REMOVE"}, {99, "99"}};
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0); mkdir("/proc", 0755), mount("p", "/proc", "proc", 0, 0); int st, k;
     puts("case: the lowest address"); fflush(stdout); if (!(k = fork())) low("root"), fflush(stdout), _exit(0); waitpid(k, &st, 0); if (!(k = fork())) drop(), low("a user"), fflush(stdout), _exit(0); waitpid(k, &st, 0);
+    puts("case: the heap of a program without segments"); mkdir("/t", 0755), mount("t", "/t", "tmpfs", 0, 0), elf("/t/p", 1), elf("/t/i", 0); heap("root"), heap("a user");
     puts("case: at most 200 mappings"); put("/proc/sys/vm/max_map_count", "200"); fflush(stdout);
     if (!(k = fork())) {
         mmap((void *)A, 1 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); int n = 0; char *p; while ((p = mmap((void *)(0x300000000ul + n * 8192ul), 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)) != MAP_FAILED && n < 1000) n++; printf("  mmap %s, %d there\n", res((long)p), count());

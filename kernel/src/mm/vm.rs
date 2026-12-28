@@ -9,6 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -73,9 +74,6 @@ pub const VM_NOMAYEXEC: u32 = 131072;
 pub const SD: u64 = 1 << 11;
 pub const SDWP: u64 = 1 << 52;
 
-/// Linux's accountable_mapping: private, writable, not MAP_NORESERVE.
-use core::sync::atomic::{AtomicU64, Ordering};
-
 /// vm.max_map_count: mappings a process may have.
 pub static MAX_MAP_COUNT: AtomicU64 = AtomicU64::new(65530);
 /// vm.mmap_min_addr: below it only CAP_SYS_RAWIO maps.
@@ -90,6 +88,7 @@ pub fn may_map_at(addr: u64) -> KResult<()> {
     Ok(())
 }
 
+/// Linux's accountable_mapping: private, writable, not MAP_NORESERVE.
 fn accountable(prot: u32, flags: u32) -> bool {
     prot & PROT_WRITE != 0 && flags & MAP_SHARED == 0 && flags & MAP_NORESERVE == 0
 }
@@ -1033,8 +1032,8 @@ impl MmInner {
             addr
         } else if flags & MAP_32BIT != 0 {
             // Bottom-up in the low 2 GiB window; a hint must fit below it.
-            let hint = page_up(addr);
-            if hint != 0 && fits(hint, LOW_END) && self.range_free(hint, hint + len) {
+            let hint = page_up(addr).max(min);
+            if addr != 0 && fits(hint, LOW_END) && self.range_free(hint, hint + len) {
                 hint
             } else {
                 self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
@@ -1470,7 +1469,10 @@ impl MmInner {
             return self.brk;
         }
         if new_end > old_end {
-            if !self.range_free(old_end, new_end) || self.room(0).is_err() {
+            if !self.range_free(old_end, new_end)
+                || self.room(0).is_err()
+                || may_map_at(old_end).is_err()
+            {
                 return self.brk;
             }
             // Merges with the heap there is, if it can.

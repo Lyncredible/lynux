@@ -9594,8 +9594,11 @@ def register(test):
     # The lowest address, and advice on locked or another's memory. Output as Linux 7.0's.
     test("maplimits", "init=/tests/maplimits", [
         'case: the lowest address',
-        '  root: 0 ok 1000 ok f000 ok 10000 ok, asked for 1000 elsewhere, mremap to 1000 ok, shmat at 1000 EINVAL',
-        '  a user: 0 EPERM 1000 EPERM f000 EPERM 10000 ok, asked for 1000 elsewhere, mremap to 1000 EPERM, shmat at 1000 EPERM',
+        '  root: 0 ok 1000 ok f000 ok 10000 ok, asked for 1000 elsewhere, the low 2 GB elsewhere, mremap to 1000 ok, shmat at 1000 EINVAL',
+        '  a user: 0 EPERM 1000 EPERM f000 EPERM 10000 ok, asked for 1000 elsewhere, the low 2 GB elsewhere, mremap to 1000 EPERM, shmat at 1000 EPERM',
+        'case: the heap of a program without segments',
+        '  root: status 700',
+        '  a user: status 100',
         'case: at most 200 mappings',
         '  mmap ENOMEM, 201 there',
         '  one more, next to another: ENOMEM, 201 there',

@@ -455,9 +455,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     }
     let mm = current().mm();
     let mut m = mm.inner.lock();
-    // Room for all it may split, before anything is done.
+    // Room for all that moving one may split, before anything is done.
+    let needs = if flags & MREMAP_DONTUNMAP != 0 { 5 } else { 4 };
     if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
-        m.room(if flags & MREMAP_DONTUNMAP != 0 { 5 } else { 4 })?;
+        m.room(needs)?;
     }
     // With a place given and the size kept, each mapping there is moved.
     let each = flags & MREMAP_FIXED != 0 && old_len == new_len;
@@ -536,6 +537,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         }
         let (start, end) = (v.start.max(at), v.end.min(old + old_len));
         let len = end - start;
+        m.room(needs)?;
         move_mapping(&mut m, start, len, dst + (start - old), len, dontunmap);
         at = end;
     }
