@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <linux/filter.h>
 #include <unistd.h>
 static void say(const char *w, long r) { printf("  %s: %s\n", w, r < 0 ? strerrorname_np(errno) : "ok"); }
 static int geti(int s, int o) { int v = -1; socklen_t l = 4; if (getsockopt(s, SOL_PACKET, o, &v, &l)) return -errno; return v; }
@@ -48,5 +49,13 @@ int main(void) {
     errno = 0; say("shorter than the header", sendto(p, pk, 8, 0, (void *)&to, sizeof to));
     errno = 0; say("only the header", sendto(p, pk, 10, 0, (void *)&to, sizeof to));
     drain(p, "seen", 10);
+    puts("case: odd ones");
+    { int q = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)); int one = 1; setsockopt(q, SOL_PACKET, PACKET_VNET_HDR, &one, 4); unsigned char b[10]; errno = 0; say("unbound, shorter than the header", sendto(q, b, 4, 0, 0, 0)); close(q); }
+    { int q = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP)); int one = 1; setsockopt(q, SOL_PACKET, PACKET_VNET_HDR, &one, 4); bind(q, (void *)&a, sizeof a); struct sock_filter k[] = {{BPF_RET | BPF_K, 0, 0, 20}}; struct sock_fprog fp = {1, k}; say("a filter keeping 20 bytes", setsockopt(q, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof fp));
+      sendto(l, "short", 5, 0, (void *)&u4, sizeof u4); drain(q, "kept 20", 10); close(q); }
+    { unsigned char z[64] = {0}; z[0] = 1, z[6] = 20, z[8] = 0; memcpy(z + 22, "\x08\x00", 2); errno = 0; n = sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to); printf("  short, a checksum at 20: %d %s\n", n, n < 0 ? strerrorname_np(errno) : ""); drain(p, "seen", 10);
+      z[6] = 19; errno = 0; say("a checksum at 19", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); z[0] = 0, z[6] = 0; z[2] = 40; errno = 0; say("hdr_len past the end", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); z[2] = 22; errno = 0; say("hdr_len at the end", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); drain(p, "seen", 10); z[2] = 0; z[1] = 1; errno = 0; say("GSO", sendto(p, z, 10 + 22, 0, (void *)&to, sizeof to)); drain(p, "seen", 10); }
+    { unsigned char z[64] = {0}; z[0] = 1, z[6] = 34, z[8] = 2; memcpy(z + 22, "\x08\x00", 2); unsigned char ic[] = {0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, 1, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 8, 0, 0, 0, 0x12, 0x34, 0, 1}; memcpy(z + 24, ic, sizeof ic); unsigned t = 0; for (int i = 0; i < 20; i += 2) t += z[24 + i] << 8 | z[25 + i]; t = (t & 0xffff) + (t >> 16); t = ~t & 0xffff; z[34] = t >> 8, z[35] = t;
+      n = sendto(p, z, 24 + sizeof ic, 0, (void *)&to, sizeof to); printf("  an echo, its checksum asked for: %d\n", n); drain(p, "seen", 10); }
     puts("TEST PASS vnethdr"); return 0;
 }

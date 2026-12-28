@@ -363,7 +363,12 @@ pub fn ktest_martian() {
 impl TxQueue {
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
     fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
-        if via_lo || sent.mark != 0 || sent.prio != 0 || sent.train.0 != 0 || sent.csum != 0 {
+        if via_lo
+            || sent.mark != 0
+            || sent.prio != 0
+            || sent.train.0 != 0
+            || sent.csum != super::rxmeta::Csum::Proto
+        {
             self.notes.push_back((self.pushed, via_lo, sent));
         }
         self.pushed += 1;
@@ -627,7 +632,7 @@ impl phy::TxToken for TxToken<'_> {
             mark: meta.mark,
             prio: meta.priority,
             train: meta.train,
-            csum: 0,
+            csum: super::rxmeta::Csum::Proto,
         };
         self.0.whole = meta.whole;
     }
@@ -1071,7 +1076,7 @@ impl VirtioNet {
         mut frame: Vec<u8>,
         lo: bool,
         martian: fn(&[u8]) -> bool,
-        csum: u8,
+        csum: super::rxmeta::Csum,
     ) {
         let t = &mut self.tx;
         super::packet::tap_csum(t.ns_id, &frame, lo, true, t.mac, csum);

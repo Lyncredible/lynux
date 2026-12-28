@@ -6,6 +6,7 @@
 use super::DATA_READY;
 use super::NetNs;
 use super::filter::{Packet, SockFilter};
+use super::rxmeta::Csum;
 use super::socket::{Ancillary, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SockAddr, SocketOps};
 use super::socket::{SIOCINQ, SIOCOUTQ, int_opt, next_len, wait};
 use crate::epoll::PollHead;
@@ -99,8 +100,9 @@ struct Frame {
     pkttype: u8,
     proto: u16,
     src: [u8; 6],
-    /// Checksum left to the device (loopback TCP/UDP: CHECKSUM_PARTIAL).
-    partial: bool,
+    /// Checksum left to the device (CHECKSUM_PARTIAL): its (start, offset)
+    /// from the link header.
+    csum: Option<(u16, u16)>,
     /// Charged to the receive buffer (truesize).
     charge: usize,
 }
@@ -291,7 +293,7 @@ impl PacketSocket {
     }
 
     /// Offer a frame to this socket.
-    fn offer(&self, f: &[u8], ifindex: u32, pkttype: u8, partial: bool) {
+    fn offer(&self, f: &[u8], ifindex: u32, pkttype: u8, csum: Option<(u16, u16)>) {
         let ethertype = u16::from_be_bytes([f[12], f[13]]);
         {
             let i = self.inner.lock();
@@ -334,7 +336,7 @@ impl PacketSocket {
                 data: &f[off..off + keep],
                 orig: (f.len() - off) as u32,
                 raw: self.ty == SOCK_RAW,
-                partial,
+                partial: csum.is_some(),
                 sll: sll[..].try_into().unwrap(),
             };
             let losing = i.drops != 0;
@@ -366,7 +368,7 @@ impl PacketSocket {
             pkttype,
             proto: ethertype,
             src: f[6..12].try_into().unwrap(),
-            partial,
+            csum,
             charge,
         });
         self.head.tell(DATA_READY);
@@ -713,7 +715,13 @@ fn rollover(m: &[Arc<PacketSocket>], idx: usize, try_self: bool, len: usize) -> 
 }
 
 /// Deliver a frame to one member of group `g`.
-fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, partial: bool) {
+fn fanout_rcv(
+    g: &Arc<SpinLock<Group>>,
+    f: &[u8],
+    ifindex: u32,
+    pkttype: u8,
+    csum: Option<(u16, u16)>,
+) {
     let ethertype = u16::from_be_bytes([f[12], f[13]]);
     let (members, idx, flags) = {
         let mut gl = g.lock();
@@ -772,7 +780,7 @@ fn fanout_rcv(g: &Arc<SpinLock<Group>>, f: &[u8], ifindex: u32, pkttype: u8, par
     } else {
         idx
     };
-    members[idx].offer(f, ifindex, pkttype, partial);
+    members[idx].offer(f, ifindex, pkttype, csum);
 }
 
 /// Whether a loopback frame is real traffic Linux would show on lo (not
@@ -790,81 +798,90 @@ fn lo_visible(f: &[u8]) -> bool {
 }
 
 /// The virtio_net_hdr for a received frame (virtio_net_hdr_from_skb): a
-/// checksum left to do is marked with where it goes, as on loopback; GSO is
-/// never used. Zero-padded to the mergeable size.
-fn vnet_rx(f: &[u8], partial: bool) -> [u8; VNET_HDR_MRG] {
+/// checksum left to do is marked with where it goes; GSO is never used.
+/// Zero-padded to the mergeable size.
+fn vnet_rx(csum: Option<(u16, u16)>) -> [u8; VNET_HDR_MRG] {
     let mut h = [0u8; VNET_HDR_MRG];
-    if partial {
-        let (start, proto) = match u16::from_be_bytes([f[12], f[13]]) {
-            0x0800 => (ETH_HLEN + (f[ETH_HLEN] & 15) as usize * 4, f[ETH_HLEN + 9]),
-            _ => (ETH_HLEN + 40, f[ETH_HLEN + 6]),
-        };
+    if let Some((start, off)) = csum {
         h[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-        h[6..8].copy_from_slice(&(start as u16).to_le_bytes());
-        let off: u16 = if proto == 6 { 16 } else { 6 };
+        h[6..8].copy_from_slice(&start.to_le_bytes());
         h[8..10].copy_from_slice(&off.to_le_bytes());
     }
     h
 }
 
 /// A frame sent with a virtio_net_hdr of `sz` bytes before it
-/// (virtio_net_hdr_to_skb): the header goes, and a checksum it asks for is
-/// done here, as by a device without offloads. GSO isn't supported.
-fn vnet_tx(buf: &[u8], sz: usize) -> KResult<(Vec<u8>, bool)> {
+/// (packet_snd_vnet_parse, virtio_net_hdr_to_skb): the header goes, and a
+/// checksum it asks for is done here, as skb_checksum_help would; the
+/// frame stays marked with where it was. GSO isn't supported.
+fn vnet_tx(buf: &[u8], sz: usize) -> KResult<(Vec<u8>, Option<(u16, u16)>)> {
     if buf.len() < sz {
         return Err(EINVAL);
     }
     let (h, data) = buf.split_at(sz);
-    let flags = h[0];
-    let gso = h[1];
     let le = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]) as usize;
+    let (needs, gso, mut hdr_len) = (h[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0, h[1], le(2));
     let (start, off) = (le(6), le(8));
-    if gso != 0 {
+    if needs {
+        hdr_len = hdr_len.max(start + off + 2);
+    }
+    if hdr_len > data.len() || gso != 0 {
         return Err(EINVAL);
     }
     let mut f = data.to_vec();
-    if flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
-        if start + off + 2 > f.len() {
-            return Err(EINVAL);
-        }
-        // skb_checksum_help: the field holds the pseudo-header's sum.
-        let mut sum: u32 = 0;
-        let (words, rest) = f[start..].as_chunks::<2>();
-        for w in words {
-            sum += u16::from_be_bytes(*w) as u32;
-        }
-        if let [b] = rest {
-            sum += (*b as u32) << 8;
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        let mut x = !(sum as u16);
-        if x == 0 && off == 6 {
-            x = 0xffff; // UDP: zero means no checksum
-        }
-        f[start + off..start + off + 2].copy_from_slice(&x.to_be_bytes());
+    if !needs {
+        return Ok((f, None));
     }
-    Ok((f, flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0))
+    // The transport header comes after an IPv4 header at least.
+    if start < 20 || start + off + 2 > f.len() {
+        return Err(EINVAL);
+    }
+    // The field holds the pseudo-header's sum.
+    let mut sum: u32 = 0;
+    let (words, rest) = f[start..].as_chunks::<2>();
+    for w in words {
+        sum += u16::from_be_bytes(*w) as u32;
+    }
+    if let [b] = rest {
+        sum += (*b as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    // CSUM_MANGLED_0: a sum of zero is sent as all ones.
+    let x = match !(sum as u16) {
+        0 => 0xffff,
+        x => x,
+    };
+    f[start + off..start + off + 2].copy_from_slice(&x.to_be_bytes());
+    Ok((f, Some((start as u16, off as u16))))
 }
 
-/// TCP or UDP over loopback: checksum offloaded (CHECKSUM_PARTIAL).
-fn lo_partial(f: &[u8]) -> bool {
-    match u16::from_be_bytes([f[12], f[13]]) {
-        0x0800 => f.len() > ETH_HLEN + 9 && matches!(f[ETH_HLEN + 9], 6 | 17),
-        0x86dd => f.len() > ETH_HLEN + 6 && matches!(f[ETH_HLEN + 6], 6 | 17),
-        _ => false,
+/// TCP or UDP over loopback: checksum offloaded (CHECKSUM_PARTIAL), with
+/// where it goes.
+fn lo_csum(f: &[u8]) -> Option<(u16, u16)> {
+    let (start, proto) = match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if f.len() > ETH_HLEN + 9 && f[ETH_HLEN] & 15 >= 5 => {
+            (ETH_HLEN + (f[ETH_HLEN] & 15) as usize * 4, f[ETH_HLEN + 9])
+        }
+        0x86dd if f.len() > ETH_HLEN + 6 => (ETH_HLEN + 40, f[ETH_HLEN + 6]),
+        _ => return None,
+    };
+    match proto {
+        6 => Some((start as u16, 16)),
+        17 => Some((start as u16, 6)),
+        _ => None,
     }
 }
 
 /// A frame on namespace `ns`'s link: `lo` (loopback traffic), else the NIC;
 /// `out` when being sent.
 pub fn tap(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6]) {
-    tap_csum(ns, frame, lo, out, own_mac, 0)
+    tap_csum(ns, frame, lo, out, own_mac, Csum::Proto)
 }
 
 /// `tap` of a frame whose checksum state is known (`Sent::csum`).
-pub fn tap_csum(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6], csum: u8) {
+pub fn tap_csum(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6], csum: Csum) {
     if frame.len() < ETH_HLEN || lo && !lo_visible(frame) {
         return;
     }
@@ -882,10 +899,22 @@ pub fn tap_csum(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6], cs
         return;
     }
     let mut f = frame.to_vec();
+    let given = match csum {
+        Csum::At(a, b) => Some((a, b)),
+        _ => None,
+    };
     let (ifindex, pkttype, partial) = if lo {
         f[..12].fill(0);
         let t = if out { PACKET_OUTGOING } else { PACKET_HOST };
-        (1, t, if csum == 0 { lo_partial(&f) } else { csum == 2 })
+        (
+            1,
+            t,
+            if csum == Csum::Proto {
+                lo_csum(&f)
+            } else {
+                given
+            },
+        )
     } else {
         let t = if out {
             PACKET_OUTGOING
@@ -898,7 +927,7 @@ pub fn tap_csum(ns: u64, frame: &[u8], lo: bool, out: bool, own_mac: [u8; 6], cs
         } else {
             PACKET_OTHERHOST
         };
-        (2, t, false)
+        (2, t, given)
     };
     let mut groups: Vec<Arc<SpinLock<Group>>> = Vec::new();
     for s in socks {
@@ -975,14 +1004,6 @@ impl SocketOps for PacketSocket {
     }
     fn sendto(&self, buf: &[u8], _f: u32, to: Option<SockAddr>, _nb: bool) -> KResult<usize> {
         let whole = buf.len();
-        let vnet = self.inner.lock().vnet_hdr_sz;
-        let fixed;
-        let (buf, partial) = if vnet == 0 {
-            (buf, false)
-        } else {
-            fixed = vnet_tx(buf, vnet)?;
-            (&fixed.0[..], fixed.1)
-        };
         let (ifindex, proto, dst) = match to {
             None => {
                 let i = self.inner.lock();
@@ -1005,6 +1026,14 @@ impl SocketOps for PacketSocket {
         if !up {
             return Err(ENETDOWN);
         }
+        let vnet = self.inner.lock().vnet_hdr_sz;
+        let fixed;
+        let (buf, given) = if vnet == 0 {
+            (buf, None)
+        } else {
+            fixed = vnet_tx(buf, vnet)?;
+            (&fixed.0[..], fixed.1)
+        };
         let frame = if self.ty == SOCK_RAW {
             if buf.len() < ETH_HLEN {
                 return Err(EINVAL);
@@ -1029,7 +1058,7 @@ impl SocketOps for PacketSocket {
         // lo gives back the room first (skb_orphan).
         self.head.tell(POLL_SEND);
         // packet_snd: CHECKSUM_NONE, but for a checksum the header left to do.
-        let csum = if partial { 2 } else { 1 };
+        let csum = given.map_or(Csum::Done, |(a, b)| Csum::At(a, b));
         self.ns.with(|s| s.dev.send_frame(frame, lo, martian, csum));
         self.sending.fetch_sub(1, Ordering::SeqCst);
         Ok(whole)
@@ -1080,7 +1109,7 @@ impl SocketOps for PacketSocket {
         }
         let (head, buf) = buf.split_at_mut(vnet);
         if vnet != 0 {
-            head.copy_from_slice(&vnet_rx(&f.data, f.partial)[..vnet]);
+            head.copy_from_slice(&vnet_rx(f.csum)[..vnet]);
         }
         let n = f.data.len().min(buf.len());
         buf[..n].copy_from_slice(&f.data[..n]);
@@ -1100,7 +1129,12 @@ impl SocketOps for PacketSocket {
         if aux {
             // struct tpacket_auxdata.
             let mut a = Vec::with_capacity(20);
-            let status = TP_STATUS_USER | if f.partial { TP_STATUS_CSUMNOTREADY } else { 0 };
+            let status = TP_STATUS_USER
+                | if f.csum.is_some() {
+                    TP_STATUS_CSUMNOTREADY
+                } else {
+                    0
+                };
             a.extend_from_slice(&status.to_le_bytes());
             a.extend_from_slice(&(f.orig as u32).to_le_bytes());
             a.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
