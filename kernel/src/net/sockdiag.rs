@@ -18,6 +18,7 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const AF_MAX: u8 = 46;
 const AF_UNSPEC: u8 = 0;
+const AF_UNIX: u8 = 1;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const NLM_F_MULTI: u16 = 2;
@@ -116,6 +117,9 @@ pub(super) fn request(
             }
             if b[0] >= AF_MAX {
                 return Err(EINVAL.into());
+            }
+            if b[0] == AF_UNIX {
+                return unix(ns, h, b, out);
             }
             if !matches!(b[0], AF_INET | AF_INET6) {
                 return Err(ENOENT.into());
@@ -899,4 +903,122 @@ fn run(bc: &[u8], e: &Entry) -> bool {
         at += step;
     }
     len == 0
+}
+
+// unix_diag: struct unix_diag_req and its attributes.
+const UNIX_REQ: usize = 24;
+const UNIX_DIAG_NAME: u16 = 0;
+const UNIX_DIAG_VFS: u16 = 1;
+const UNIX_DIAG_PEER: u16 = 2;
+const UNIX_DIAG_ICONS: u16 = 3;
+const UNIX_DIAG_RQLEN: u16 = 4;
+const UNIX_DIAG_MEMINFO: u16 = 5;
+const UNIX_DIAG_SHUTDOWN: u16 = 6;
+const UNIX_DIAG_UID: u16 = 7;
+
+/// unix_diag_handler_dump: a dump of the namespace's unix sockets in
+/// `udiag_states`, or one by inode and cookie. They can't be destroyed.
+fn unix(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done, Fail> {
+    if h.ty == SOCK_DESTROY {
+        return Err(EOPNOTSUPP.into());
+    }
+    if b.len() < UNIX_REQ {
+        return Err(EINVAL.into());
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+    let (states, ino, show) = (u32_at(4), u32_at(8), u32_at(12));
+    let cookie = u32_at(16) as u64 | (u32_at(20) as u64) << 32;
+    let (socks, embryos) = super::unix::diag_socks(ns.id);
+    if h.flags & NLM_F_DUMP != 0 {
+        for s in &socks {
+            let d = s.diag(&embryos);
+            if states & 1 << d.state != 0 {
+                out.push(unix_reply(h, NLM_F_MULTI, s, &d, show));
+            }
+        }
+        return Ok(Done::Dump(0, None));
+    }
+    // unix_diag_get_exact
+    if ino == 0 {
+        return Err(EINVAL.into());
+    }
+    let s = socks
+        .iter()
+        .find(|s| s.diag_ino() as u32 == ino)
+        .ok_or(ENOENT)?;
+    if cookie != u64::MAX && cookie != sock_cookie(&**s) {
+        return Err(ESTALE.into());
+    }
+    let d = s.diag(&embryos);
+    out.push(unix_reply(h, 0, s, &d, show));
+    Ok(Done::Ack)
+}
+
+/// SO_COOKIE.
+fn sock_cookie(s: &dyn SocketOps) -> u64 {
+    opt(s, 1, 57, 8)
+        .and_then(|v| Some(u64::from_le_bytes(v.get(..8)?.try_into().ok()?)))
+        .unwrap_or(0)
+}
+
+/// sk_diag_fill.
+fn unix_reply(
+    h: &Hdr,
+    flags: u16,
+    s: &super::unix::UnixSocket,
+    d: &super::unix::Diag,
+    show: u32,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64);
+    b.extend_from_slice(&[AF_UNIX, d.ty, d.state, 0]);
+    b.extend_from_slice(&(d.ino as u32).to_le_bytes());
+    let cookie = sock_cookie(s);
+    b.extend_from_slice(&(cookie as u32).to_le_bytes());
+    b.extend_from_slice(&((cookie >> 32) as u32).to_le_bytes());
+    let has = |bit: u32| show & bit != 0;
+    if has(1)
+        && let Some(n) = &d.name
+    {
+        attr(&mut b, UNIX_DIAG_NAME, n);
+    }
+    if has(2)
+        && let Some((dev, ino)) = d.vfs
+    {
+        let mut v = (ino as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(&(crate::fs::kdev(dev) as u32).to_le_bytes());
+        attr(&mut b, UNIX_DIAG_VFS, &v);
+    }
+    if has(4)
+        && let Some(p) = d.peer
+    {
+        attr(&mut b, UNIX_DIAG_PEER, &(p as u32).to_le_bytes());
+    }
+    if has(8)
+        && let Some(icons) = &d.icons
+    {
+        let v: Vec<u8> = icons
+            .iter()
+            .flat_map(|i| (*i as u32).to_le_bytes())
+            .collect();
+        attr(&mut b, UNIX_DIAG_ICONS, &v);
+    }
+    if has(16) {
+        let mut v = d.rq.0.to_le_bytes().to_vec();
+        v.extend_from_slice(&d.rq.1.to_le_bytes());
+        attr(&mut b, UNIX_DIAG_RQLEN, &v);
+    }
+    if has(32) {
+        let mut mem = opt(s, 1, 55, 36).unwrap_or_default(); // SO_MEMINFO
+        mem.resize(36, 0);
+        attr(&mut b, UNIX_DIAG_MEMINFO, &mem);
+    }
+    attr(&mut b, UNIX_DIAG_SHUTDOWN, &[d.shutdown]);
+    if has(64) {
+        attr(
+            &mut b,
+            UNIX_DIAG_UID,
+            &crate::userns::munge(d.uid, false).to_le_bytes(),
+        );
+    }
+    msg(h.ty, flags, h, &b)
 }
