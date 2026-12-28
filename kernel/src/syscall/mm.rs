@@ -87,12 +87,21 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
     // ksys_mmap_pgoff: the huge page size must be one the machine has
     // (EINVAL); none are reserved, so only MAP_NORESERVE goes on.
     let huge = if flags & MAP_ANONYMOUS != 0 && flags & MAP_HUGETLB != 0 {
+        // A length of 0, or one that wraps when rounded up, before that.
+        if let Ok(hs) = hugetlb_setup(sizelog, true)
+            && len.wrapping_add(hs - 1) & !(hs - 1) == 0
+        {
+            return Err(EINVAL);
+        }
         Some(hugetlb_setup(sizelog, flags & MAP_NORESERVE != 0)?)
     } else {
         None
     };
     if len == 0 {
         return Err(EINVAL);
+    }
+    if huge.is_none() && !(1..=STACK_TOP).contains(&page_up_wrap(len)) {
+        return Err(ENOMEM);
     }
     let ty = flags & 0xf;
     if ty != MAP_SHARED && ty != MAP_PRIVATE && ty != 3 {
@@ -133,6 +142,10 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
                     return Err(EPERM);
                 }
                 flags |= crate::mm::vm::MAP_NOMAYEXEC;
+            }
+            // file_mmap_ok
+            if k == Kind::File && off > (i64::MAX as u64 - len) & !(PAGE - 1) {
+                return Err(EOVERFLOW);
             }
             f.node.mmap_check(off, len)?;
             let node = f
@@ -180,7 +193,7 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
         if let Some(hs) = huge {
             // A hugetlbfs file of its own: the length rounds up to whole
             // huge pages, placed at a huge page boundary.
-            let len = len.checked_add(hs - 1).ok_or(ENOMEM)? & !(hs - 1);
+            let len = len.checked_add(hs - 1).ok_or(EINVAL)? & !(hs - 1);
             let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
             let at = huge_place(&m, addr, len, fixed, hs)?;
             // The size bits (MAP_HUGE_SHIFT) are not mapping flags.
@@ -220,7 +233,10 @@ pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let mm = current().mm();
-    let end = addr.saturating_add(page_up(len));
+    let end = addr.saturating_add(page_up_wrap(len));
+    if len > STACK_TOP || !(addr + 1..=STACK_TOP).contains(&end) {
+        return Err(EINVAL);
+    }
     {
         let mut m = mm.inner.lock();
         if m.sealed(addr, end) {
@@ -411,7 +427,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     const MREMAP_MAYMOVE: u32 = 1;
     const MREMAP_FIXED: u32 = 2;
     const MREMAP_DONTUNMAP: u32 = 4;
-    const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+    const TASK_SIZE: u64 = STACK_TOP;
     // Linux's do_mremap: both lengths are page-aligned (a huge one wraps
     // to 0), then check_mremap_params.
     let (old_len, new_len) = (page_up_wrap(old_len), page_up_wrap(new_len));
@@ -452,6 +468,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     if dontunmap && v.vm & (crate::mm::vm::VM_DONTEXPAND | crate::mm::vm::VM_SPECIAL) != 0 {
         return Err(EINVAL);
     }
+    // Its tail is unmapped first; nothing is there past the end of memory.
+    if old_len == 0 && !v.shared() || old.checked_add(old_len).is_none_or(|e| e > TASK_SIZE) {
+        return Err(EINVAL);
+    }
     if new_len <= old_len && flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 {
         m.unmap(old + new_len, old + old_len);
         return Ok(old);
@@ -463,7 +483,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
             .range(v.end..)
             .next()
             .is_none_or(|(&s, _)| s >= old + new_len);
-        if next_free {
+        if next_free && old + new_len <= TASK_SIZE {
             m.vmas.get_mut(&v.start).unwrap().end = old + new_len;
             return Ok(old);
         }
@@ -566,6 +586,8 @@ fn madvise_mm(
     const MADV_POPULATE_WRITE: u32 = 23;
     const MADV_HWPOISON: u32 = 100;
     const MADV_SOFT_OFFLINE: u32 = 101;
+    const MADV_COLD: u32 = 20;
+    const MADV_PAGEOUT: u32 = 21;
     const MADV_COLLAPSE: u32 = 25;
     if check_mapped && !madvise_valid(advice) {
         return Err(EINVAL);
@@ -673,18 +695,41 @@ fn madvise_mm(
             return Err(EINVAL);
         }
     }
+    if matches!(advice, MADV_FREE | MADV_COLD | MADV_PAGEOUT) {
+        // Refused at the first mapping it can't be for; those before it
+        // are done.
+        let first = m.find(addr).map_or(addr, |v| v.start);
+        let bad = m.vmas.range(first..end).map(|(_, v)| v).find(|v| {
+            v.vm & (VM_LOCKED | VM_SPECIAL | VM_HUGETLB) != 0
+                || advice == MADV_FREE && (v.file.is_some() || v.shared())
+        });
+        if let Some(at) = bad.map(|v| v.start) {
+            if advice == MADV_FREE {
+                m.drop_private(addr, at);
+            }
+            return Err(EINVAL);
+        }
+    }
     if advice == MADV_DONTNEED || advice == MADV_FREE {
         m.drop_private(addr, end);
     } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
         let write = advice == MADV_POPULATE_WRITE;
         let mut a = addr;
         while a < end {
+            if m.find(a).is_none() {
+                return Err(ENOMEM);
+            }
             m.fault(a, write)?;
             a += PAGE;
         }
         m.mark_stale();
     }
-    Ok(())
+    // Holes are told after the mapped parts are done.
+    if m.covered(addr, end) {
+        Ok(())
+    } else {
+        Err(ENOMEM)
+    }
 }
 
 /// process_madvise(2): apply madvise behavior to ranges of a process named by pidfd.
@@ -698,11 +743,15 @@ pub fn sys_process_madvise(
     if flags != 0 {
         return Err(EINVAL);
     }
-    let p = crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?;
+    let vecs = super::fs::iovecs(iov, vlen)?;
+    // PIDFD_SELF_THREAD, PIDFD_SELF_THREAD_GROUP
+    let p = match pidfd {
+        -10000 | -10001 => current().process.clone(),
+        _ => crate::pidfd::with(pidfd, |p| p.live())?.ok_or(ESRCH)?,
+    };
     use crate::task::cred;
     let mm = || p.main_thread().map(|t| t.mm());
     let mm = cred::access_to(&p, cred::may_access, mm)?.ok_or(EPERM)?;
-    let vecs = super::fs::iovecs(iov, vlen)?;
     if !madvise_valid(advice) {
         return Err(EINVAL);
     }
@@ -871,20 +920,27 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> KResult<u64> {
     if addr & (PAGE - 1) != 0 {
         return Err(EINVAL);
     }
-    let pages = page_up(len) / PAGE;
-    let mm = current().mm();
-    {
-        let m = mm.inner.lock();
-        let mut a = addr;
-        while a < addr + pages * PAGE {
-            let v = m.find(a).ok_or(ENOMEM)?;
-            a = v.end;
-        }
+    if !crate::uaccess::access_ok(addr, len) {
+        return Err(ENOMEM);
     }
-    let root = mm.root();
-    for i in 0..pages {
-        let present = crate::mm::paging::get_pte(root, addr + i * PAGE).is_some() as u8;
-        crate::uaccess::write(vec + i, present)?;
+    let pages = page_up(len) / PAGE;
+    if !crate::uaccess::access_ok(vec, pages) {
+        return Err(EFAULT);
+    }
+    let mm = current().mm();
+    // Told in parts, up to the first hole.
+    let mut done = 0;
+    while done < pages {
+        let at = addr + done * PAGE;
+        let part: alloc::vec::Vec<u8> = {
+            let m = mm.inner.lock();
+            let v = m.find(at).ok_or(ENOMEM)?;
+            let n = ((v.end - at) / PAGE).min(pages - done).min(PAGE);
+            let there = |i| crate::mm::paging::get_pte(m.root, at + i * PAGE).is_some() as u8;
+            (0..n).map(there).collect()
+        };
+        crate::uaccess::write_bytes(vec + done, &part)?;
+        done += part.len() as u64;
     }
     Ok(0)
 }
@@ -922,14 +978,14 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     if end < start {
         return Err(EINVAL);
     }
+    if start == end {
+        return Ok(0);
+    }
     if end > crate::mm::paging::USER_TOP {
         return Err(ENOMEM);
     }
     let mm = current().mm();
     let mut m = mm.inner.lock();
-    if start == end {
-        return Ok(0);
-    }
     if !m.covered(start, end) {
         return Err(ENOMEM);
     }

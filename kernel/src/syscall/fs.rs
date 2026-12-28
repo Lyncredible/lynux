@@ -906,6 +906,9 @@ pub fn iovecs(iov: u64, cnt: u64) -> KResult<Vec<(u64, u64)>> {
     if v.iter().any(|x| (x.1 as i64) < 0) {
         return Err(EINVAL);
     }
+    if let [one] = &mut v[..] {
+        one.1 = one.1.min(uaccess::MAX_RW_COUNT); // import_ubuf
+    }
     if !v.iter().all(|x| uaccess::access_ok(x.0, x.1)) {
         return Err(EFAULT);
     }
