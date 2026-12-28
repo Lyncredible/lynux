@@ -14,15 +14,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint};
 
 pub struct Row {
-    local: IpEndpoint,
-    remote: IpEndpoint,
-    state: u8,
-    tx: usize,
-    rx: usize,
-    uid: u32,
-    ino: u64,
+    pub(super) local: IpEndpoint,
+    pub(super) remote: IpEndpoint,
+    pub(super) state: u8,
+    pub(super) tx: usize,
+    pub(super) rx: usize,
+    pub(super) uid: u32,
+    pub(super) ino: u64,
     /// In TIME-WAIT, for so many ms more.
-    left: Option<u64>,
+    pub(super) left: Option<u64>,
 }
 
 impl Row {
@@ -199,7 +199,7 @@ const TCP_FIN_WAIT2: u8 = 5;
 const TCP_TIME_WAIT: u8 = 6;
 
 /// TCP connections closed by their programs: they have no inode.
-fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
+pub(super) fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
     use smoltcp::socket::tcp::{Socket, State};
     ns.with(|s| {
         let row = |(t, uid): (&Socket, u32)| {
@@ -220,7 +220,7 @@ fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
 }
 
 /// TCP connections in TIME-WAIT.
-fn time_waits(ns: &NetNs, v6: bool) -> Vec<Row> {
+pub(super) fn time_waits(ns: &NetNs, v6: bool) -> Vec<Row> {
     let now = super::now();
     ns.with(|s| {
         let all = s.iface.time_waits().values().filter(|w| w.v6 == v6);

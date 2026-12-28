@@ -1909,6 +1909,12 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: closed at once with nothing sent, as Linux drops a connection
+    /// in TIME-WAIT or FIN-WAIT-2 (inet_twsk_deschedule_put).
+    pub fn forget(&mut self) {
+        self.reset();
+    }
+
     /// Aborts the connection, if any.
     ///
     /// This function instantly closes the socket. One reset packet will be sent to the remote

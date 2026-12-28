@@ -1423,6 +1423,95 @@ impl InetSocket {
         }
     }
 
+    /// What NETLINK_SOCK_DIAG tells of it beyond its options: as
+    /// `proc_row`, also a TCP socket bound but neither listening nor
+    /// connected (TCP_CLOSE), and the listener's backlog in place of its tx
+    /// queue; with sk_shutdown and whether its port was given to bind.
+    pub(super) fn diag(&self) -> Option<super::sockdiag::Sock> {
+        let row = self.proc_row();
+        let st = self.st.lock();
+        let tcp_state = st
+            .handle
+            .filter(|_| self.stream)
+            .map(|h| self.ns.with(|s| s.sockets.get::<tcp::Socket>(h).state()));
+        let mut shutdown = 0u8;
+        if st.shut_rd || self.shut_rd.load(core::sync::atomic::Ordering::Relaxed) {
+            shutdown |= 1;
+        }
+        if st.shut_wr || self.shut_wr.load(core::sync::atomic::Ordering::Relaxed) {
+            shutdown |= 2;
+        }
+        {
+            use smoltcp::socket::tcp::State::*;
+            match tcp_state {
+                Some(CloseWait) => shutdown |= 1,
+                Some(FinWait1 | FinWait2) => shutdown |= 2,
+                Some(Closing | LastAck | TimeWait) => shutdown |= 3,
+                _ => {}
+            }
+        }
+        let (uid, ino) = self.proc_ids();
+        let mut d = super::sockdiag::Sock {
+            v6: self.v6,
+            stream: self.stream,
+            state: 0,
+            local: IpEndpoint::new(self.any_of(&st), 0),
+            remote: IpEndpoint::new(self.any_of(&st), 0),
+            rq: 0,
+            wq: 0,
+            uid,
+            ino,
+            shutdown,
+            fixed: st.fixed,
+        };
+        match row {
+            Some(r) => {
+                (d.local, d.remote, d.state) = (r.local, r.remote, r.state);
+                (d.rq, d.wq) = (r.rx as u32, r.tx as u32);
+                if st.listening {
+                    let max = self
+                        .ns
+                        .with(|s| s.listen_q.get(&self.ino).map_or(0, |q| q.max));
+                    d.wq = max as u32;
+                }
+            }
+            // Bound, and not connected: in Linux's bind table, as TCP_CLOSE.
+            None if self.stream
+                && st.port != 0
+                && !st.stale
+                && !st.listening
+                && (st.handle.is_none() || st.fixed)
+                && matches!(tcp_state, None | Some(smoltcp::socket::tcp::State::Closed)) =>
+            {
+                d.local = IpEndpoint::new(st.bound.unwrap_or(self.any_of(&st)), st.port);
+                d.state = 7;
+            }
+            None => return None,
+        }
+        Some(d)
+    }
+
+    /// SOCK_DESTROY (tcp_abort): closed at once, a connection reset, with
+    /// ECONNABORTED and both directions shut for its program; a port given
+    /// to bind stays bound. A UDP socket is disconnected (udp_abort).
+    pub(super) fn diag_abort(&self) {
+        if !self.stream {
+            // udp_abort: the error, then __udp_disconnect.
+            self.errors.put(ECONNABORTED);
+            let _ = SocketOps::connect(self, SockAddr::Unspec, true);
+            super::wake();
+            return;
+        }
+        let mut st = self.st.lock();
+        self.disconnect(&mut st);
+        st.err = ECONNABORTED.0;
+        (st.shut_rd, st.shut_wr) = (true, true);
+        self.shut_rd
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        self.errors.head.tell(0);
+        super::wake();
+    }
+
     pub(super) fn kind(&self) -> (bool, bool) {
         (self.stream, self.v6)
     }

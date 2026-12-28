@@ -24,6 +24,7 @@ use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
 
 pub const AF_NETLINK: u16 = 16;
 const NETLINK_ROUTE: u32 = 0;
+const NETLINK_SOCK_DIAG: u32 = 4;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -157,6 +158,9 @@ const NETLINK_FLAGS: [i32; 7] = [3, 4, 5, 8, 10, 11, 12];
 const RTNLGRP_MAX: u32 = 39;
 /// The groups that need CAP_NET_ADMIN: RTNLGRP_IPV4_MROUTE_R and IPV6's.
 const RTNLGRP_ADMIN: u64 = 1 << 29 | 1 << 30;
+/// sock_diag's groups: SKNLGRP_INET_TCP_DESTROY to SKNLGRP_INET6_UDP_DESTROY,
+/// as netlink_kernel_create counts them, never fewer than 32.
+const SKNLGRP_MAX: u32 = 32;
 
 /// Give `d` to each bound socket of namespace `net_id` in `group`
 /// (netlink_broadcast). One without room for it is told so instead. As on
@@ -170,9 +174,10 @@ pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
     for s in socks {
         let (heard, group) = {
             let i = s.inner.lock();
-            match s.proto == NETLINK_ROUTE && echo == Some(i.pid) {
-                true => (true, 0),
-                false => (i.pid != 0 && i.groups & 1 << (group - 1) != 0, group),
+            match (s.proto == NETLINK_ROUTE, echo == Some(i.pid)) {
+                (false, _) => (false, group),
+                (true, true) => (true, 0),
+                (true, false) => (i.pid != 0 && i.groups & 1 << (group - 1) != 0, group),
             }
         };
         if !heard {
@@ -308,6 +313,10 @@ struct Inner {
     group_set: bool,
     /// Datagrams, with the group each was for (0: none).
     rx: VecDeque<(Vec<u8>, u32)>,
+    /// The rest of a dump, a datagram queued at its start and one more on
+    /// each receive that leaves room (netlink_dump): a dump never fails for
+    /// want of it, and until it is all queued another is EBUSY.
+    later: VecDeque<Vec<u8>>,
     /// Notifications were lost: the next receive says ENOBUFS.
     overrun: bool,
     /// Since then the queue hasn't been empty; no more are taken.
@@ -317,6 +326,23 @@ struct Inner {
     queued: usize,
     /// Bytes charged to datagrams not yet queued (mq_notify cookies).
     reserved: usize,
+}
+
+impl Inner {
+    /// Queue the next datagram of a dump: at its start, or on a receive
+    /// that leaves the buffer at most half full (netlink_recvmsg). Whether
+    /// one was.
+    fn refill(&mut self) -> bool {
+        if !self.rx.is_empty() && self.queued + self.reserved > RCVBUF / 2 {
+            return false;
+        }
+        let Some(d) = self.later.pop_front() else {
+            return false;
+        };
+        self.queued += d.len();
+        self.rx.push_back((d, 0));
+        true
+    }
 }
 
 pub struct NetlinkSocket {
@@ -337,7 +363,7 @@ impl NetlinkSocket {
         if ty != 2 && ty != 3 {
             return Err(ESOCKTNOSUPPORT);
         }
-        if proto != NETLINK_ROUTE {
+        if proto != NETLINK_ROUTE && proto != NETLINK_SOCK_DIAG {
             return Err(EPROTONOSUPPORT);
         }
         let s = Arc::new(NetlinkSocket {
@@ -352,6 +378,7 @@ impl NetlinkSocket {
                 groups: 0,
                 group_set: false,
                 rx: VecDeque::new(),
+                later: VecDeque::new(),
                 overrun: false,
                 congested: false,
                 opts: 0,
@@ -365,6 +392,14 @@ impl NetlinkSocket {
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&s));
         Ok(s)
+    }
+
+    /// The family's multicast groups (netlink_kernel_cfg.groups).
+    fn ngroups(&self) -> u32 {
+        match self.proto {
+            NETLINK_ROUTE => RTNLGRP_MAX,
+            _ => SKNLGRP_MAX,
+        }
     }
 
     /// Claim port id `want`, or (0) the process id if free, else a negative one.
@@ -402,6 +437,10 @@ impl NetlinkSocket {
     /// datagrams; other replies (and acks) are datagrams of their own.
     /// Each passes the socket filter.
     fn queue(&self, msgs: Vec<(Vec<u8>, bool)>) -> KResult<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let dump = msgs.iter().any(|(_, d)| *d);
         let mut dgrams: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<u8> = Vec::new();
         for (m, dump) in msgs {
@@ -427,13 +466,26 @@ impl NetlinkSocket {
             .collect();
         {
             let mut i = self.inner.lock();
-            let n: usize = dgrams.iter().map(|m| m.len()).sum();
-            // Charges for datagrams still to come count too.
-            if i.queued + i.reserved + n > RCVBUF {
-                return Err(ENOBUFS);
+            if dump {
+                // Its first datagram at once, whatever the queue holds
+                // (netlink_dump_start).
+                let mut d = dgrams.into_iter();
+                if let Some(first) = d.next() {
+                    i.queued += first.len();
+                    i.rx.push_back((first, 0));
+                }
+                i.later.extend(d);
+            } else {
+                // Acks and errors go at once, ahead of the rest of a dump
+                // (netlink_unicast).
+                let n: usize = dgrams.iter().map(|m| m.len()).sum();
+                // Charges for datagrams still to come count too.
+                if i.queued + i.reserved + n > RCVBUF {
+                    return Err(ENOBUFS);
+                }
+                i.queued += n;
+                i.rx.extend(dgrams.into_iter().map(|d| (d, 0)));
             }
-            i.queued += n;
-            i.rx.extend(dgrams.into_iter().map(|d| (d, 0)));
         }
         self.head.tell(DATA_READY);
         super::wake();
@@ -459,9 +511,14 @@ impl NetlinkSocket {
                     // limit: wake it when this read is what frees room.
                     let full = i.queued + i.reserved > RCVBUF;
                     i.queued = i.queued.saturating_sub(m.len());
+                    let more = i.refill();
                     i.congested &= !i.rx.is_empty();
+                    // Not under the lock: those told may look at the queue.
+                    drop(i);
+                    if more {
+                        self.head.tell(DATA_READY);
+                    }
                     if full {
-                        drop(i);
                         super::wake();
                     }
                 }
@@ -495,8 +552,9 @@ impl NetlinkSocket {
             (i.pid, i.opts)
         };
         let mut off = 0;
-        let mut out = Vec::new();
         while off + 16 <= buf.len() {
+            // Each request's replies are queued before the next runs.
+            let mut out = Vec::new();
             let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
             if len < 16 || off + len > buf.len() {
                 break;
@@ -516,8 +574,19 @@ impl NetlinkSocket {
             } else {
                 let mut r = Vec::new();
                 let strict = opts & 1 << NETLINK_GET_STRICT_CHK != 0;
-                let res = route(&self.ns, &h, &m[16..], strict, &mut r);
+                let res = match self.proto {
+                    NETLINK_SOCK_DIAG => super::sockdiag::request(&self.ns, &h, &m[16..], &mut r),
+                    _ => route(&self.ns, &h, &m[16..], strict, &mut r),
+                };
                 let dump = matches!(res, Ok(Done::Dump(..)));
+                // netlink_dump_start: one dump at a time.
+                let res = match dump && !self.inner.lock().later.is_empty() {
+                    true => {
+                        r.clear();
+                        Err(Fail::from(EBUSY))
+                    }
+                    false => res,
+                };
                 if let Ok(Done::Dump(flags, f)) = &res {
                     r.push(done(&h, *flags, f.as_ref(), opts));
                 }
@@ -531,8 +600,9 @@ impl NetlinkSocket {
                 }
             }
             off += len.next_multiple_of(4);
+            self.queue(out)?;
         }
-        self.queue(out)
+        Ok(())
     }
 }
 
@@ -670,7 +740,7 @@ fn admin(ns: &NetNs) -> KResult<()> {
 }
 
 /// How a request ended that didn't fail.
-enum Done {
+pub(super) enum Done {
     Ack,
     /// A dump: flags for its end, and what cut it short.
     Dump(u16, Option<Fail>),
@@ -1948,9 +2018,14 @@ impl SocketOps for NetlinkSocket {
         let SockAddr::Netlink(pid, groups) = addr else {
             return Err(EINVAL);
         };
-        // netlink_realloc_groups comes before the checks.
+        // netlink_bind: groups only for those allowed them, then cut to
+        // the family's own; netlink_realloc_groups comes before the checks.
+        if groups != 0 && self.proto != NETLINK_ROUTE {
+            admin(&self.ns)?;
+        }
         self.inner.lock().group_set |= groups != 0;
-        if groups as u64 & RTNLGRP_ADMIN != 0 {
+        let groups = (groups as u64 & ((1u64 << self.ngroups()) - 1)) as u32;
+        if self.proto == NETLINK_ROUTE && groups as u64 & RTNLGRP_ADMIN != 0 {
             admin(&self.ns)?;
         }
         let mut i = self.inner.lock();
@@ -2048,13 +2123,20 @@ impl SocketOps for NetlinkSocket {
         let val = u32_at(v, 0);
         match name {
             NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                // Only rtnetlink lets anyone listen (NL_CFG_F_NONROOT_RECV);
                 // netlink_realloc_groups comes before the group is checked.
+                if self.proto != NETLINK_ROUTE {
+                    admin(&self.ns)?;
+                }
                 self.inner.lock().group_set = true;
-                if !(1..=RTNLGRP_MAX).contains(&val) {
+                if !(1..=self.ngroups()).contains(&val) {
                     return Err(EINVAL);
                 }
                 let bit = 1u64 << (val - 1);
-                if name == NETLINK_ADD_MEMBERSHIP && bit & RTNLGRP_ADMIN != 0 {
+                if self.proto == NETLINK_ROUTE
+                    && name == NETLINK_ADD_MEMBERSHIP
+                    && bit & RTNLGRP_ADMIN != 0
+                {
                     admin(&self.ns)?;
                 }
                 let mut i = self.inner.lock();

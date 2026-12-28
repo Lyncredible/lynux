@@ -48,6 +48,7 @@ impl Drop for SockLive {
 }
 pub mod raw;
 pub mod rxmeta;
+pub mod sockdiag;
 pub mod socket;
 pub mod sockopt;
 pub mod tcpinfo;
@@ -1408,6 +1409,26 @@ impl Stack {
                 let isn = w.next_isn();
                 waits.remove(&k);
                 Ok(Some(isn))
+            }
+        }
+    }
+
+    /// SOCK_DESTROY of a connection in TIME-WAIT, or an orphan waiting for
+    /// a FIN (tcp_abort of a timewait socket): gone, with nothing sent.
+    pub(crate) fn forget_time_wait(
+        &mut self,
+        local: smoltcp::wire::IpEndpoint,
+        remote: smoltcp::wire::IpEndpoint,
+    ) {
+        self.iface.time_waits().remove(&(local, remote));
+        use smoltcp::socket::tcp::{Socket, State};
+        for o in &self.orphans {
+            let t = self.sockets.get_mut::<Socket>(o.h);
+            if t.state() == State::FinWait2
+                && t.local_endpoint() == Some(local)
+                && t.remote_endpoint() == Some(remote)
+            {
+                t.forget();
             }
         }
     }
