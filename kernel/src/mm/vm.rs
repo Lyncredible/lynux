@@ -74,11 +74,31 @@ pub const SD: u64 = 1 << 11;
 pub const SDWP: u64 = 1 << 52;
 
 /// Linux's accountable_mapping: private, writable, not MAP_NORESERVE.
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// vm.max_map_count: mappings a process may have.
+pub static MAX_MAP_COUNT: AtomicU64 = AtomicU64::new(65530);
+/// vm.mmap_min_addr: below it only CAP_SYS_RAWIO maps.
+pub static MMAP_MIN_ADDR: AtomicU64 = AtomicU64::new(65536);
+
+/// Whether this task may map something at `addr` (cap_mmap_addr).
+pub fn may_map_at(addr: u64) -> KResult<()> {
+    let low = addr < MMAP_MIN_ADDR.load(Ordering::Relaxed);
+    if low && !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
 fn accountable(prot: u32, flags: u32) -> bool {
     prot & PROT_WRITE != 0 && flags & MAP_SHARED == 0 && flags & MAP_NORESERVE == 0
 }
 
 static ANON_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// In `Vma::anon`: inherited by a fork. Such memory only merges with its own
+/// pieces (Linux: an anon_vma_chain that isn't singular).
+const FORKED: u64 = 1 << 63;
 
 fn new_anon_id() -> u64 {
     ANON_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
@@ -153,6 +173,9 @@ pub struct Vma {
     /// first private page; split pieces share it; 0 = none yet. Mappings
     /// with different ones never merge.
     pub anon: u64,
+    /// Anonymous memory in use that mremap moved: how far back it was
+    /// (Linux keeps its vm_pgoff). It only merges with what moved alike.
+    pub moved: u64,
     /// The mapped file's path now (renames; " (deleted)").
     pub live: Option<Arc<crate::fs::live::LivePath>>,
 }
@@ -169,6 +192,30 @@ pub struct MemPolicy {
 }
 
 impl Vma {
+    /// Whether nothing that mprotect, madvise, mlock, mbind, mseal or prctl
+    /// changes differs.
+    fn same_kind(&self, o: &Vma) -> bool {
+        (self.prot, self.vm, self.sealed) == (o.prot, o.vm, o.sealed)
+            && self.policy == o.policy
+            && self.anon_name == o.anon_name
+    }
+
+    /// mprotect_fixup.
+    fn set_prot(&mut self, prot: u32) {
+        if self.prot == prot {
+            return;
+        }
+        if accountable(prot, self.flags) && self.vm & VM_SPECIAL == 0 {
+            self.vm |= VM_ACCOUNT;
+        } else if prot & PROT_WRITE == 0 && self.file.is_none() && !self.shared() && self.anon == 0
+        {
+            // Read-only again and never faulted: no longer accounted, so it
+            // merges with its neighbours.
+            self.vm &= !VM_ACCOUNT;
+        }
+        self.prot = prot;
+    }
+
     pub fn shared(&self) -> bool {
         self.flags & MAP_SHARED != 0
     }
@@ -439,7 +486,7 @@ impl Mm {
                     c.vm &= !(VM_LOCKED | VM_LOCKONFAULT);
                     // Each child mapping gets its own (Linux's anon_vma_fork).
                     if c.anon != 0 {
-                        c.anon = new_anon_id();
+                        c.anon = new_anon_id() | FORKED;
                     }
                     (k, c)
                 })
@@ -518,7 +565,7 @@ impl MmInner {
             return false;
         }
         let limit = crate::task::current().process.rlimits.lock()[3].0;
-        if v.end - page > limit {
+        if v.end - page > limit || page < MMAP_MIN_ADDR.load(Ordering::Relaxed) {
             return false;
         }
         if let Some((_, below)) = self.vmas.range(..page).next_back()
@@ -580,7 +627,10 @@ impl MmInner {
             && a.anon_name == b.anon_name
             && a.policy == b.policy
             && a.sealed == b.sealed
-            && (any_anon || a.anon == 0 || b.anon == 0 || a.anon == b.anon)
+            && a.moved == b.moved
+            && (a.anon == b.anon
+                || (a.anon | b.anon) & FORKED == 0
+                    && (any_anon || a.anon == 0 || b.anon == 0))
     }
 
     /// Merge compatible neighbouring mappings around [start, end), as
@@ -631,13 +681,13 @@ impl MmInner {
 
     /// Set `set` and clear `clear` VM_ flags on [start, end) (which must be
     /// mapped), splitting and merging mappings as needed.
-    pub fn set_vm(&mut self, start: u64, end: u64, set: u32, clear: u32) {
-        self.split_at(start);
-        self.split_at(end);
+    pub fn set_vm(&mut self, start: u64, end: u64, set: u32, clear: u32) -> KResult<()> {
+        self.split_for(start, end, |v| v.vm = (v.vm | set) & !clear)?;
         for (_, v) in self.vmas.range_mut(start..end) {
             v.vm = (v.vm | set) & !clear;
         }
         self.merge(start, end);
+        Ok(())
     }
 
     /// prctl(PR_SET_VMA_ANON_NAME) over [start, end): EBADF at a file
@@ -662,8 +712,9 @@ impl MmInner {
                 return Err(EBADF);
             }
             if v.anon_name != name {
-                self.split_at(a);
-                self.split_at(vend);
+                // As Linux's madvise_vma_behavior.
+                self.split_for(a, vend, |v| v.anon_name = name.clone())
+                    .map_err(|_| EAGAIN)?;
                 for (_, v) in self.vmas.range_mut(a..vend) {
                     v.anon_name = name.clone();
                 }
@@ -705,6 +756,66 @@ impl MmInner {
             .filter(|v| v.vm & VM_LOCKED != 0)
             .map(|v| v.end - v.start)
             .sum()
+    }
+
+    /// Whether `n` more mappings are within vm.max_map_count.
+    pub fn room(&self, n: u64) -> KResult<()> {
+        match self.vmas.len() as u64 + n <= MAX_MAP_COUNT.load(Ordering::Relaxed) {
+            true => Ok(()),
+            false => Err(ENOMEM),
+        }
+    }
+
+    /// Whether [start, end) may be unmapped: what cuts a mapping in two needs
+    /// room for one more.
+    pub fn unmap_room(&self, start: u64, end: u64) -> KResult<()> {
+        match self.find(start) {
+            Some(v) if v.start < start && v.end > end => self.room(1),
+            _ => Ok(()),
+        }
+    }
+
+    /// Split the mappings that `change` changes at `start` and `end`, while
+    /// there is room for more. A piece that will merge with its neighbour
+    /// needs none.
+    fn split_for(&mut self, start: u64, end: u64, change: impl Fn(&mut Vma)) -> KResult<()> {
+        for at in [start, end] {
+            let Some(v) = self.find(at).filter(|v| v.start < at) else {
+                continue;
+            };
+            let mut new = v.clone();
+            change(&mut new);
+            if new.same_kind(v) {
+                continue;
+            }
+            // What changes, and the neighbour it touches as it will be.
+            let merges = if at == start {
+                new.offset += at - v.start;
+                new.start = at;
+                self.vmas.get(&v.end).is_some_and(|n| {
+                    let mut n = n.clone();
+                    if n.start < end {
+                        change(&mut n);
+                    }
+                    v.end <= end && Self::mergeable(&new, &n, false)
+                })
+            } else {
+                new.end = at;
+                let p = self.vmas.range(..v.start).next_back();
+                p.is_some_and(|(_, p)| {
+                    let mut p = p.clone();
+                    if p.start >= start {
+                        change(&mut p);
+                    }
+                    v.start >= start && Self::mergeable(&p, &new, false)
+                })
+            };
+            if !merges {
+                self.room(1)?;
+            }
+            self.split_at(at);
+        }
+        Ok(())
     }
 
     /// Split VMAs so that `addr` is a boundary.
@@ -898,6 +1009,9 @@ impl MmInner {
         if len == 0 || len > STACK_TOP {
             return Err(ENOMEM);
         }
+        self.room(0)?;
+        // A hint below the lowest address is taken as that.
+        let min = page_up(MMAP_MIN_ADDR.load(Ordering::Relaxed));
         let fits = |at: u64, top| at.checked_add(len).is_some_and(|e| e <= top);
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let start = if fixed {
@@ -907,12 +1021,14 @@ impl MmInner {
             if addr & (PAGE - 1) != 0 {
                 return Err(EINVAL);
             }
+            may_map_at(addr)?;
             if flags & MAP_FIXED_NOREPLACE != 0 && !self.range_free(addr, addr + len) {
                 return Err(EEXIST);
             }
             if self.sealed(addr, addr + len) {
                 return Err(EPERM);
             }
+            self.unmap_room(addr, addr + len)?;
             self.unmap(addr, addr + len);
             addr
         } else if flags & MAP_32BIT != 0 {
@@ -923,11 +1039,12 @@ impl MmInner {
             } else {
                 self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
             }
-        } else if addr != 0
-            && fits(page_down(addr), STACK_TOP)
-            && self.range_free(page_down(addr), page_down(addr) + len)
+        } else if let hint = page_down(addr).max(min)
+            && page_down(addr) != 0
+            && fits(hint, STACK_TOP)
+            && self.range_free(hint, hint + len)
         {
-            page_down(addr)
+            hint
         } else {
             self.find_gap(len).ok_or(ENOMEM)?
         };
@@ -975,6 +1092,7 @@ impl MmInner {
             policy: MemPolicy::default(),
             vm,
             anon: 0,
+            moved: 0,
             anon_name: None,
             live: None,
         });
@@ -1002,11 +1120,11 @@ impl MmInner {
         while a < end {
             a = self.find(a).ok_or(ENOMEM)?.end;
         }
-        self.split_at(start);
-        self.split_at(end);
+        self.split_for(start, end, |v| v.sealed = true)?;
         for (_, v) in self.vmas.range_mut(start..end) {
             v.sealed = true;
         }
+        self.merge(start, end);
         Ok(())
     }
 
@@ -1038,12 +1156,13 @@ impl MmInner {
     }
 
     /// mbind(2): give [start, end) (fully mapped) the policy `p`.
-    pub fn set_policy(&mut self, start: u64, end: u64, p: MemPolicy) {
-        self.split_at(start);
-        self.split_at(end);
+    pub fn set_policy(&mut self, start: u64, end: u64, p: MemPolicy) -> KResult<()> {
+        self.split_for(start, end, |v| v.policy = p)?;
         for (_, v) in self.vmas.range_mut(start..end) {
             v.policy = p;
         }
+        self.merge(start, end);
+        Ok(())
     }
 
     /// The VMAs overlapping [start, end) (set_mempolicy_home_node).
@@ -1062,17 +1181,9 @@ impl MmInner {
             let v = self.find(a).ok_or(ENOMEM)?;
             a = v.end;
         }
-        self.split_at(start);
-        self.split_at(end);
+        self.split_for(start, end, |v| v.set_prot(prot))?;
         for (_, v) in self.vmas.range_mut(start..end) {
-            if accountable(prot, v.flags) && v.vm & VM_SPECIAL == 0 {
-                v.vm |= VM_ACCOUNT;
-            } else if prot & PROT_WRITE == 0 && v.file.is_none() && !v.shared() && v.anon == 0 {
-                // Read-only again and never faulted: no longer accounted
-                // (mprotect_fixup), so it merges with its neighbours.
-                v.vm &= !VM_ACCOUNT;
-            }
-            v.prot = prot;
+            v.set_prot(prot);
         }
         self.merge(start, end);
         let vmas = &self.vmas;
@@ -1359,43 +1470,29 @@ impl MmInner {
             return self.brk;
         }
         if new_end > old_end {
-            if !self.range_free(old_end, new_end) {
+            if !self.range_free(old_end, new_end) || self.room(0).is_err() {
                 return self.brk;
             }
-            // Extend (or create) the heap VMA.
-            let heap = self
-                .vmas
-                .range_mut(..old_end)
-                .next_back()
-                .map(|(_, v)| v)
-                .filter(|v| {
-                    v.end == old_end && v.name == "[heap]" && v.policy.mode == 0 && v.prot == prot
-                });
-            match heap {
-                Some(v) => {
-                    v.end = new_end;
-                    v.vm |= VM_SOFTDIRTY;
-                }
-                None => {
-                    let vm = self.def_vm | VM_ACCOUNT;
-                    self.insert_new(Vma {
-                        fmode: 0,
-                        start: old_end,
-                        end: new_end,
-                        prot,
-                        flags: MAP_PRIVATE | MAP_ANONYMOUS,
-                        file: None,
-                        offset: 0,
-                        name: "[heap]".into(),
-                        sealed: false,
-                        policy: MemPolicy::default(),
-                        vm,
-                        anon: 0,
-                        anon_name: None,
-                        live: None,
-                    })
-                }
-            }
+            // Merges with the heap there is, if it can.
+            let vm = self.def_vm | VM_ACCOUNT;
+            self.insert_new(Vma {
+                fmode: 0,
+                start: old_end,
+                end: new_end,
+                prot,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS,
+                file: None,
+                offset: 0,
+                name: "[heap]".into(),
+                sealed: false,
+                policy: MemPolicy::default(),
+                vm,
+                anon: 0,
+                moved: 0,
+                anon_name: None,
+                live: None,
+            });
+            self.merge(old_end, new_end);
         } else if new_end < old_end {
             self.unmap(new_end, old_end);
         }

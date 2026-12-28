@@ -6,7 +6,8 @@ pub const PAGE_SIZE: usize = 4096;
 
 struct FrameAlloc {
     bitmap: &'static mut [u64],
-    /// More than all page tables of a machine could hold: they don't wrap.
+    /// Each reference takes a mapping (Vma) of its own, so memory runs out
+    /// long before 32 bits do.
     refcnt: &'static mut [u32],
     /// Per frame: the memory cgroup it is charged to (0: none), from
     /// crate::cgroup::charge_frame.

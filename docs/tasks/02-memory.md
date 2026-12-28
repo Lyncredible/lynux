@@ -20,6 +20,8 @@
   (`manyrefs`).
 - [x] A system call whose memory goes away while it copies gets EFAULT, not a panic
   (`uaccess::fixup`, test `copyrace`).
-- [ ] vm.max_map_count isn't enforced.
+- [x] vm.max_map_count, vm.mmap_min_addr, and advice on locked or another's memory
+  (tests `maproom`, `maplimits`); merging after a fork or mremap (`forkmerge`).
+- [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

@@ -7960,6 +7960,18 @@ fn vm_numbers(i: usize) -> Option<PutLen> {
         if let Some(j) = partner {
             m.insert(j, "0".into());
         }
+        use crate::mm::vm::{MAX_MAP_COUNT, MMAP_MIN_ADDR};
+        let relaxed = core::sync::atomic::Ordering::Relaxed;
+        match name {
+            "max_map_count" => MAX_MAP_COUNT.store(cur[0] as u64, relaxed),
+            "mmap_min_addr" => {
+                if !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO) {
+                    return Err(EPERM);
+                }
+                MMAP_MIN_ADDR.store(cur[0] as u64, relaxed);
+            }
+            _ => {}
+        }
         let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
         m.insert(i, s.join("\t"));
         Ok(used)
