@@ -9879,6 +9879,8 @@ def register(test):
         '  within a page: a 0 c',
         '  over pages: 12000 zeros, 100 to 12099',
         '  after: size 4e20, blocks 32, data 0-1000 2000-4e20 ENXIO',
+        '  up to the end: size 1388, blocks 8, data 1000-1388 ENXIO',
+        '  past the end: size 1388, blocks 0, data ENXIO',
         'case: a memfd',
         '  ftruncate 1<<40: ok',
         '  ftruncate 1<<45: ok',
@@ -9903,6 +9905,8 @@ def register(test):
         '  within a page: a 0 c',
         '  over pages: 12000 zeros, 100 to 12099',
         '  after: size 4e20, blocks 32, data 0-1000 2000-4e20 ENXIO',
+        '  up to the end: size 1388, blocks 8, data 1000-1388 ENXIO',
+        '  past the end: size 1388, blocks 0, data ENXIO',
         'TEST PASS sparse',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # The same on ext4.
@@ -9978,6 +9982,24 @@ def register(test):
         '   EOPNOTSUPP',
         '   written there c, the file has 87',
         'TEST PASS cutmap',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # The same on ext4.
+    test("cutrace-ext4", "init=/tests/cutrace", [
+        'case: ext4',
+        '  written after it grew again: 0 lost, 0 signals',
+        '  forked meanwhile: 0 kept pages',
+        'TEST PASS cutrace',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio",
+         disks=[(32, "mkfs.ext4 -q -F $IMG", "e2fsck -fn $IMG")])
+    # Truncation racing with growth and fork. Output as Linux 7.0's.
+    test("cutrace", "init=/tests/cutrace", [
+        'case: tmpfs',
+        '  written after it grew again: 0 lost, 0 signals',
+        '  forked meanwhile: 0 kept pages',
+        'case: the root',
+        '  written after it grew again: 0 lost, 0 signals',
+        '  forked meanwhile: 0 kept pages',
+        'TEST PASS cutrace',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [

@@ -18,7 +18,7 @@ QEMU_PASS = 33  # isa-debug-exit (0x10 << 1) | 1
 # take gigabytes. The others run in parallel.
 ALONE = {"execwin", "sigpick", "sigloss", "sigwaits", "cpuexact", "fatalsig", "stopall", "stoptrace", "stopdet", "stopmore", "unixqueue", "uringfull", "quickack", "finack", "cork", "highmem", "proctools", "acct", "vt", "clockfreq", "tpacket", "cgroup",
          "cgroup-tools", "tcprto", "tcpsysctl", "tcptail", "tcptw",
-         "neighload", "keepcnt", "uringcancel"}
+         "neighload", "keepcnt", "uringcancel", "cutrace", "cutrace-ext4"}
 
 # Tests whose `expect` lists only some of the output, or parts of lines, or whose
 # output has kernel messages between (addrconf).

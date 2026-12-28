@@ -421,6 +421,9 @@ pub struct Fs {
     pub dev: u64,
     pub e: SpinLock<Ext>,
     nodes: SpinLock<BTreeMap<u32, Weak<Inode>>>,
+    /// Held (before `e`) while a file's size changes, until no mapping has
+    /// the pages cut off.
+    sizing: SpinLock<()>,
     me: Weak<Fs>,
 }
 
@@ -2420,6 +2423,7 @@ impl Fs {
             dev,
             e: SpinLock::new(e),
             nodes: SpinLock::new(BTreeMap::new()),
+            sizing: SpinLock::new(()),
             me: me.clone(),
         }))
     }
@@ -2592,6 +2596,12 @@ impl Inode {
 impl Drop for Inode {
     fn drop(&mut self) {
         let mut e = self.fs.e.lock();
+        // Opened again while this waited: the new one has the inode now.
+        let nodes = self.fs.nodes.lock();
+        if nodes.get(&self.ino).is_some_and(|w| w.strong_count() > 0) {
+            return;
+        }
+        drop(nodes);
         if e.ro {
             e.idata.remove(&self.ino);
             return;
@@ -2722,6 +2732,7 @@ impl Node for Inode {
         let mut done = 0;
         while done < buf.len() {
             let k = (buf.len() - done).min(64 * 1024);
+            let _s = self.fs.sizing.lock();
             let mut e = self.ext();
             if e.kind(self.ino)? != Kind::File {
                 return Err(EINVAL);
@@ -2745,6 +2756,8 @@ impl Node for Inode {
     }
 
     fn truncate(&self, len: u64) -> KResult<()> {
+        let _held;
+        let _s = self.fs.sizing.lock();
         let mut e = self.ext();
         if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
             return Err(EPERM);
@@ -2757,7 +2770,8 @@ impl Node for Inode {
                 let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
                 drop(e);
                 if shrinks && faulted {
-                    crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
+                    _held =
+                        crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
                 }
                 r
             }

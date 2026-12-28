@@ -119,67 +119,82 @@ pub const MMAP_BOTTOM: u64 = 0x1_0000;
 /// (VM_SHARED and VM_MAYWRITE): F_SEAL_WRITE is then refused (EBUSY).
 pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
     let key = Arc::as_ptr(node) as *const u8;
-    let mut seen: Vec<*const Mm> = Vec::new();
-    for p in crate::task::all_processes() {
-        let threads: Vec<_> = p.threads.lock().clone();
-        for t in threads {
-            let mm = t.mm();
-            let ptr = Arc::as_ptr(&mm);
-            if seen.contains(&ptr) {
-                continue;
-            }
-            seen.push(ptr);
-            let busy = mm.inner.lock().vmas.values().any(|v| {
-                v.flags & 0xf == MAP_SHARED
-                    && v.vm & VM_NOMAYWRITE == 0
-                    && v.file
-                        .as_ref()
-                        .is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
-            });
-            if busy {
-                return true;
-            }
-        }
-    }
-    false
+    mms_from(0).iter().any(|(_, mm)| {
+        mm.inner.lock().vmas.values().any(|v| {
+            v.flags & 0xf == MAP_SHARED
+                && v.vm & VM_NOMAYWRITE == 0
+                && v.file
+                    .as_ref()
+                    .is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
+        })
+    })
+}
+
+/// The last number given and every address space by its number (also those
+/// of no thread yet).
+type Mms = (u64, BTreeMap<u64, alloc::sync::Weak<Mm>>);
+static MMS: crate::sync::SpinLock<Mms> = crate::sync::SpinLock::new((0, BTreeMap::new()));
+
+fn mms_from(id: u64) -> Vec<(u64, Arc<Mm>)> {
+    let mms = MMS.lock();
+    let live = mms
+        .1
+        .range(id..)
+        .filter_map(|(&k, w)| Some((k, w.upgrade()?)));
+    live.collect()
 }
 
 /// The file with this map_key lost its pages: all from `from` on, private
-/// copies too (truncate), or those in `holes` (index and frame), private
-/// copies not (unmap_mapping_range). Called without the file's lock.
-pub fn cut_file(key: (usize, u64), from: u64, holes: Option<&BTreeMap<u64, u64>>) {
-    let mut seen: Vec<*const Mm> = Vec::new();
-    for p in crate::task::all_processes() {
-        let threads: Vec<_> = p.threads.lock().clone();
-        for t in threads {
-            let mm = t.mm();
-            if seen.contains(&Arc::as_ptr(&mm)) {
-                continue;
-            }
-            seen.push(Arc::as_ptr(&mm));
-            let mut m = mm.inner.lock();
-            let mut gone = Vec::new();
-            for v in m.vmas.values() {
-                if v.file.as_ref().is_none_or(|f| f.map_key() != key) {
-                    continue;
-                }
-                let at = v.start + (from * PAGE).saturating_sub(v.offset);
-                if at >= v.end {
-                    continue;
-                }
-                paging::for_each_present(m.root, at, v.end, &mut |va, e| {
-                    let frame = *e & paging::ADDR_MASK;
-                    let idx = (v.offset + (va - v.start)) / PAGE;
-                    if holes.is_none_or(|h| h.get(&idx) == Some(&frame)) {
-                        gone.push(frame);
-                        *e = 0;
-                        paging::invlpg(va);
-                    }
-                });
-            }
-            m.release(gone);
+/// copies too (truncate), or those in `holes` (index and frame, which the
+/// caller still holds), private copies not (unmap_mapping_range). Called
+/// without the lock get_page takes, but with one that keeps the file from
+/// growing: new private copies must not go. The caller drops what this
+/// returns after that lock, as the last reference to an address space may
+/// be there.
+#[must_use]
+pub fn cut_file(
+    key: (usize, u64),
+    from: u64,
+    holes: Option<&BTreeMap<u64, u64>>,
+) -> Vec<(u64, Arc<Mm>)> {
+    let mut held = Vec::new();
+    let mut next = 0;
+    loop {
+        // Again for those forked meanwhile from one not cut yet.
+        let new = mms_from(next);
+        let Some(&(last, _)) = new.last() else {
+            return held;
+        };
+        next = last + 1;
+        for (_, mm) in &new {
+            cut_mm(mm, key, from, holes);
         }
+        held.extend(new);
     }
+}
+
+fn cut_mm(mm: &Mm, key: (usize, u64), from: u64, holes: Option<&BTreeMap<u64, u64>>) {
+    let mut m = mm.inner.lock();
+    let mut gone = Vec::new();
+    for v in m.vmas.values() {
+        if v.file.as_ref().is_none_or(|f| f.map_key() != key) {
+            continue;
+        }
+        let at = v.start + (from * PAGE).saturating_sub(v.offset);
+        if at >= v.end {
+            continue;
+        }
+        paging::for_each_present(m.root, at, v.end, &mut |va, e| {
+            let frame = *e & paging::ADDR_MASK;
+            let idx = (v.offset + (va - v.start)) / PAGE;
+            if holes.is_none_or(|h| h.get(&idx) == Some(&frame)) {
+                gone.push(frame);
+                *e = 0;
+                paging::invlpg(va);
+            }
+        });
+    }
+    m.release(gone);
 }
 
 pub fn page_down(x: u64) -> u64 {
@@ -428,6 +443,8 @@ pub fn activate(mm: &Mm) {
 
 pub struct Mm {
     pub inner: MmLock,
+    /// Its number in MMS.
+    id: u64,
     /// Page table root (fixed for the Mm's life).
     root: u64,
     /// Active Linux AIO contexts belonging to this address space.
@@ -468,6 +485,7 @@ pub fn load_ldt(mm: &Mm) {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        MMS.lock().1.remove(&self.id);
         let m = self.inner.get_mut();
         paging::for_each_present(m.root, 0, USER_TOP, &mut |_, e| {
             frame::decref(*e & paging::ADDR_MASK);
@@ -480,8 +498,12 @@ impl Drop for Mm {
 impl Mm {
     pub fn new() -> KResult<Arc<Mm>> {
         let root = paging::new_root().ok_or(ENOMEM)?;
-        Ok(Arc::new(Mm {
+        let mut mms = MMS.lock();
+        mms.0 += 1;
+        let id = mms.0;
+        let mm = Arc::new(Mm {
             root,
+            id,
             aio: crate::sync::SpinLock::new(BTreeMap::new()),
             uffds: crate::sync::SpinLock::new(Vec::new()),
             ldt: crate::sync::SpinLock::new(None),
@@ -502,7 +524,9 @@ impl Mm {
                 env_end: 0,
                 auxv: Vec::new(),
             }),
-        }))
+        });
+        mms.1.insert(id, Arc::downgrade(&mm));
+        Ok(mm)
     }
 
     pub fn root(&self) -> u64 {

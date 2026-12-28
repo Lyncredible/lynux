@@ -1,6 +1,7 @@
 //! In-memory filesystem. File data lives in page frames so it can be mmapped.
 use super::*;
 use crate::mm::frame::{self, PAGE_SIZE};
+use crate::mm::vm::cut_file;
 use crate::phys_to_virt;
 use crate::sync::SpinLock;
 use alloc::collections::BTreeMap;
@@ -56,6 +57,8 @@ pub struct TmpNode {
     sysfs: bool,
     meta: SpinLock<Meta>,
     data: SpinLock<Data>,
+    /// Held while the size changes or pages go, until no mapping has them.
+    sizing: SpinLock<()>,
     me: Weak<TmpNode>,
     /// Pipe backing a FIFO node, created on first open.
     pub fifo: SpinLock<Option<Arc<dyn Node>>>,
@@ -76,6 +79,7 @@ pub struct TmpNode {
     pub show: SpinLock<Option<Show>>,
 }
 
+type Cut = Vec<(u64, Arc<crate::mm::vm::Mm>)>;
 pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
 pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -159,6 +163,7 @@ impl TmpNode {
                 btime: now,
             }),
             data: SpinLock::new(data),
+            sizing: SpinLock::new(()),
             me: me.clone(),
             fifo: SpinLock::new(None),
             linkable: core::sync::atomic::AtomicBool::new(false),
@@ -209,8 +214,9 @@ impl TmpNode {
     }
 
     /// Set the size, freeing whole pages past it and zeroing the tail of
-    /// the last partial one.
-    fn resize(&self, len: u64) -> KResult<()> {
+    /// the last partial one. With `sizing` held; the caller drops what this
+    /// returns after it.
+    fn resize(&self, len: u64) -> KResult<Cut> {
         let shrinks = {
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {
@@ -229,32 +235,31 @@ impl TmpNode {
             }
             len < core::mem::replace(size, len)
         };
-        if shrinks && self.mapped.load(Ordering::Relaxed) {
-            crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE_SIZE as u64), None);
-        }
+        let held = match shrinks && self.mapped.load(Ordering::Relaxed) {
+            true => cut_file(self.map_key(), len.div_ceil(PAGE_SIZE as u64), None),
+            false => Cut::new(),
+        };
         self.touch_mtime();
-        Ok(())
+        Ok(held)
     }
 
     /// Zero [start, end) within the file: whole pages are freed (holes),
-    /// partial ones zeroed. The size is kept.
-    fn punch(&self, start: u64, end: u64) {
+    /// partial ones zeroed. The size is kept. As `resize` for the lock.
+    fn punch(&self, start: u64, end: u64) -> Cut {
         let mut d = self.data.lock();
         let Data::File { pages, size } = &mut *d else {
-            return;
+            return Cut::new();
         };
-        let end = end.min(*size);
         let ps = PAGE_SIZE as u64;
+        let end = end.min(size.next_multiple_of(ps));
         // The pages wholly within, and what is cut of those at the ends.
         let (first, last) = (start.div_ceil(ps), end / ps);
         let mut gone = BTreeMap::new();
         if first < last {
-            gone = pages.split_off(&first);
-            pages.append(&mut gone.split_off(&last));
+            gone.extend(pages.range(first..last).map(|(&i, &p)| (i, p)));
         }
-        for &p in gone.values() {
-            frame::decref(p);
-            uncharge(self.dev, 1);
+        for i in gone.keys() {
+            pages.remove(i);
         }
         for i in [start / ps, last] {
             let (from, to) = (start.max(i * ps), end.min((i + 1) * ps));
@@ -265,9 +270,13 @@ impl TmpNode {
             }
         }
         drop(d);
-        if !gone.is_empty() && self.mapped.load(Ordering::Relaxed) {
-            crate::mm::vm::cut_file(self.map_key(), first, Some(&gone));
-        }
+        let held = match !gone.is_empty() && self.mapped.load(Ordering::Relaxed) {
+            true => cut_file(self.map_key(), first, Some(&gone)),
+            false => Cut::new(),
+        };
+        uncharge(self.dev, gone.len() as u64);
+        gone.into_values().for_each(frame::decref);
+        held
     }
 
     /// What of a write at `off` the seals allow: none under WRITE or
@@ -666,7 +675,7 @@ impl Node for TmpNode {
         let Data::File { pages, size } = &*d else {
             return None;
         };
-        if self.sealed() {
+        if self.sealed() || ramfs_mode(self.dev).is_some() {
             return None;
         }
         let ps = PAGE_SIZE as u64;
@@ -805,6 +814,7 @@ impl Node for TmpNode {
             off = 0;
         }
         let done = {
+            let _s = self.sizing.lock();
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {
                 return Err(EISDIR);
@@ -835,12 +845,15 @@ impl Node for TmpNode {
         if self.sealed() {
             return Ok(()); // as sysfs: accepted, nothing changes
         }
+        let _held;
+        let _s = self.sizing.lock();
         let seals = self.seals.load(Ordering::Relaxed);
         let size = self.size();
         if (len < size && seals & F_SEAL_SHRINK != 0) || (len > size && seals & F_SEAL_GROW != 0) {
             return Err(EPERM);
         }
-        self.resize(len)
+        _held = self.resize(len)?;
+        Ok(())
     }
 
     /// shmem_fallocate: KEEP_SIZE and PUNCH_HOLE (with KEEP_SIZE) only.
@@ -848,12 +861,14 @@ impl Node for TmpNode {
         if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
             return Err(EOPNOTSUPP);
         }
+        let _held;
+        let _s = self.sizing.lock();
         let seals = self.seals.load(Ordering::Relaxed);
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(EPERM);
             }
-            self.punch(off, off.saturating_add(len));
+            _held = self.punch(off, off.saturating_add(len));
             self.touch_mtime();
             return Ok(());
         }
@@ -862,7 +877,7 @@ impl Node for TmpNode {
             return Err(EPERM);
         }
         if mode & FALLOC_FL_KEEP_SIZE == 0 && end > self.size() {
-            self.resize(end)?;
+            _held = self.resize(end)?;
         }
         Ok(())
     }
