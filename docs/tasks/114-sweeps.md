@@ -19,6 +19,10 @@ type x command):
   0) on TCP, UDP and unix sockets. They fail now: ENOPROTOOPT, or
   EOPNOTSUPP for a level of another protocol (net/optnames.rs; test
   `optnames`, Linux output).
+- [x] NETLINK_LIST_MEMBERSHIPS is empty until groups are first joined or left,
+  then tells its whole length and copies whole words; IPV6_FLOWLABEL_MGR reads
+  check the request's action; IP_MSFILTER reads work on raw IPv4 sockets.
+  Test `optfix` matches Linux.
 - [x] Every IP, IPv6 and UDP option takes, refuses and keeps what Linux's does, on
   each kind of socket (`net/ipopts.rs`, test `ipsweep`, matches Linux).
 - [ ] IPV6_ADDRFORM doesn't convert a socket with an IPv4-mapped peer; accepted

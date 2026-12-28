@@ -1182,47 +1182,9 @@ struct RxMeta {
 }
 
 impl InetSocket {
-    /// IP_MSFILTER and MCAST_MSFILTER read: `val` names the membership and
-    /// has room for some of its sources; the bytes that replace it.
+    /// IP_MSFILTER and MCAST_MSFILTER read (`Mc::filter`).
     pub fn mc_filter(&self, name: i32, val: &[u8]) -> KResult<Vec<u8>> {
-        let int = |o: usize| u32::from_le_bytes(val[o..o + 4].try_into().unwrap());
-        let ip = |o: usize| Ipv4Addr::new(val[o], val[o + 1], val[o + 2], val[o + 3]);
-        let old = name == IP_MSFILTER;
-        let (mode, count, list) = if old { (8, 12, 16) } else { (136, 140, 144) };
-        if val.len() < list {
-            return Err(EINVAL);
-        }
-        if !old && u16::from_le_bytes([val[8], val[9]]) != AF_INET {
-            return Err(EINVAL);
-        }
-        let (g, a, i) = match old {
-            true => (ip(0), ip(4), 0),
-            false => (ip(12), Ipv4Addr::UNSPECIFIED, int(0)),
-        };
-        if !g.is_multicast() {
-            return Err(EINVAL);
-        }
-        let d = match old {
-            true => self.ns.mc_dev(g, a, i).ok_or(ENODEV)?,
-            false => i,
-        };
-        let mut m = self.mc.st.lock();
-        let g = m.group(g, d).ok_or(EADDRNOTAVAIL)?;
-        let srcs = g.srcs.as_deref().unwrap_or_default();
-        let mut out = val[..list].to_vec();
-        out[mode..mode + 4].copy_from_slice(&(g.include as u32).to_le_bytes());
-        out[count..count + 4].copy_from_slice(&(srcs.len() as u32).to_le_bytes());
-        for s in srcs.iter().take(int(count) as usize) {
-            if old {
-                out.extend_from_slice(&s.octets());
-            } else {
-                let at = out.len();
-                out.resize(at + 128, 0);
-                out[at..at + 2].copy_from_slice(&AF_INET.to_le_bytes());
-                out[at + 4..at + 8].copy_from_slice(&s.octets());
-            }
-        }
-        Ok(out)
+        self.mc.filter(&self.ns, name, val)
     }
 
     /// What a connection completing now copies from this listener.
