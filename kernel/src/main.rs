@@ -399,10 +399,9 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             let mapped = {
                 let mm = t.mm();
                 let m = mm.inner.lock();
-                let bad = |v: &mm::vm::Vma| {
-                    v.prot & if tf.error & 2 != 0 { 2 } else { 7 } == 0
-                        || tf.error & 0x10 != 0 && v.prot & 4 == 0
-                };
+                // access_error ignores an instruction fetch from a page
+                // that isn't present, as a guarded one isn't.
+                let bad = |v: &mm::vm::Vma| v.prot & if tf.error & 2 != 0 { 2 } else { 7 } == 0;
                 m.find(addr).is_some_and(|v| bad(v) || !m.guarded(addr))
             };
             (SIGSEGV, if mapped { 2 } else { 1 }, addr) // SEGV_ACCERR / MAPERR

@@ -23,6 +23,7 @@ static sigjmp_buf jb; static volatile int code, sig;
 static void on(int s, siginfo_t *i, void *u) { sig = s, code = i->si_code; siglongjmp(jb, 1); }
 static int rd(char *p) { if (sigsetjmp(jb, 1)) return -code - (sig == SIGBUS ? 100 : 0); return (unsigned char)*(volatile char *)p; }
 static int wr(char *p, int c) { if (sigsetjmp(jb, 1)) return -code - (sig == SIGBUS ? 100 : 0); *(volatile char *)p = c; return 1; }
+static int run(char *p) { if (sigsetjmp(jb, 1)) return -code - (sig == SIGBUS ? 100 : 0); ((void (*)(void))p)(); return 1; }
 static const char *er(long r) { return r < 0 ? strerrorname_np(errno) : "ok"; }
 static void look(const char *w, int n) { printf("  %s:", w); for (int i = 0; i < n; i++) printf(" %d", rd(A + i * PG)); puts(""); }
 static char *map(int n, int prot, int flags, int fd) { munmap(A, 64 * PG); return mmap(A, n * PG, prot, flags | MAP_FIXED, fd, 0); }
@@ -48,6 +49,7 @@ int main(void) {
         static const int fl[] = {MAP_SHARED, MAP_PRIVATE}; for (int k = 0; k < 2; k++) { map(8, 3, fl[k], f); printf("  %s\n", k ? "private" : "shared"); look("read", 8); adv("install", A + 2 * PG, 5 * PG, IN); look("read", 8); core(), pm(); char c = 99; pwrite(f, &c, 1, 2 * PG); ftruncate(f, 3 * PG); look("truncated", 8); ftruncate(f, 6 * PG); look("grown", 8); adv("DONTNEED", A, 8 * PG, MADV_DONTNEED); look("read", 8); if (!fork()) { look("child", 8); _exit(0); } wait(0); adv("remove", A, 8 * PG, OUT); look("read", 8); }
         int g = open("/tmp/f", O_RDONLY); map(4, 1, MAP_SHARED, g); adv("install in a read-only file", A, PG, IN); look("read", 2); }
     puts("case: shared memory"); map(8, 3, MAP_SHARED | MAP_ANONYMOUS, -1); fill(8); adv("install", A + 2 * PG, 2 * PG, IN); if (!fork()) { look("child", 5); _exit(0); } wait(0); look("read", 5); adv("REMOVE", A, 8 * PG, MADV_REMOVE); look("read", 5); adv("remove", A, 8 * PG, OUT); look("read", 5);
+    puts("case: running code"); map(8, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1); fill(8); adv("install", A + 2 * PG, PG, IN); printf("  in a guard %d, in data %d, past it %d\n", run(A + 2 * PG), run(A), run(A + 3 * PG)); mprotect(A, 8 * PG, 0); printf("  no access: in a guard %d, else %d\n", run(A + 2 * PG), run(A));
     puts("case: special mappings"); { FILE *f = fopen("/proc/self/maps", "r"); char l[256]; unsigned long a, b; while (fgets(l, 256, f)) if (sscanf(l, "%lx-%lx", &a, &b) == 2 && (strstr(l, "[vdso]") || strstr(l, "[vvar]"))) adv(strstr(l, "[vdso]") ? "vdso" : "vvar", (char *)a, PG, IN); fclose(f); }
     puts("case: grown stack"); map(20, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1); adv("install at its bottom", A, PG, IN); look("read", 2);
     fflush(stdout); _exit(0);
