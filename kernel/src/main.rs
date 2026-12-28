@@ -285,7 +285,9 @@ fn vsyscall(tf: &mut arch::TrapFrame, addr: u64) -> bool {
         return false;
     }
     // A bad entry or pointer: SIGSEGV from the kernel (SI_KERNEL, no address).
-    let segv = || {
+    // It isn't told as a page fault.
+    let segv = |tf: &mut arch::TrapFrame| {
+        (tf.vector, tf.error) = (0, 0);
         force_signal(&task::current_arc(), task::signal::SIGSEGV, 0x80, 0);
         true
     };
@@ -293,13 +295,13 @@ fn vsyscall(tf: &mut arch::TrapFrame, addr: u64) -> bool {
         0x000 => 96,
         0x400 => 201,
         0x800 => 309,
-        _ => return segv(),
+        _ => return segv(tf),
     };
     let Ok(ret) = uaccess::read::<u64>(tf.rsp) else {
-        return segv();
+        return segv(tf);
     };
     match syscall::vsyscall(tf, nr) {
-        Err(errno::EFAULT) => return segv(),
+        Err(errno::EFAULT) => return segv(tf),
         r => tf.rax = r.unwrap_or_else(|e| (-(e.0 as i64)) as u64),
     }
     tf.rip = ret;
@@ -386,9 +388,13 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
         16 | 19 => (SIGFPE, 0, tf.rip),
         3 => (SIGTRAP, SI_KERNEL, 0),
         6 => (SIGILL, 2, tf.rip), // ILL_ILLOPN
-        17 => (SIGBUS, 1, 0),     // BUS_ADRALN
+        11 | 12 => (SIGBUS, SI_KERNEL, 0),
+        17 => (SIGBUS, 1, 0), // BUS_ADRALN
         14 => {
             let addr = arch::read_cr2();
+            if addr >= mm::vm::STACK_TOP {
+                tf.error |= 1; // which kernel addresses are mapped isn't told
+            }
             let mapped = t.mm().inner.lock().find(addr).is_some();
             (SIGSEGV, if mapped { 2 } else { 1 }, addr) // SEGV_ACCERR / MAPERR
         }

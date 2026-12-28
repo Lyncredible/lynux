@@ -453,7 +453,9 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     }
     let mm = current().mm();
     let mut m = mm.inner.lock();
-    if m.sealed(old, old.saturating_add(old_len))
+    // With a place given and the size kept, each mapping there is moved.
+    let each = flags & MREMAP_FIXED != 0 && old_len == new_len;
+    if !each && m.sealed(old, old.saturating_add(old_len))
         || flags & MREMAP_FIXED != 0 && m.sealed(new_addr, new_addr.saturating_add(new_len))
     {
         return Err(EPERM);
@@ -476,6 +478,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         m.unmap(old + new_len, old + old_len);
         return Ok(old);
     }
+    // Only a tail that is cut off may be of other mappings.
+    if !each && old_len.min(new_len) > v.end - old {
+        return Err(EFAULT);
+    }
     // Grow in place if the following range is free and within the same VMA.
     if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 && v.end == old + old_len {
         let next_free = m
@@ -491,12 +497,39 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(ENOMEM);
     }
-    // Move: create new mapping, move page table entries.
     let dst = if flags & MREMAP_FIXED != 0 {
         m.unmap(new_addr, new_addr + new_len);
         new_addr
     } else {
         m.find_gap(new_len).ok_or(ENOMEM)?
+    };
+    if !each {
+        move_mapping(&mut m, old, old_len, dst, new_len, dontunmap);
+        return Ok(dst);
+    }
+    let mut at = old;
+    while at < old + old_len {
+        let next = m.vmas.range(at..old + old_len).next().map(|(&k, _)| k);
+        let Some(v) = m.find(at).or_else(|| next.and_then(|k| m.find(k))) else {
+            break;
+        };
+        // One that is sealed stops it there.
+        if v.sealed {
+            return Err(EPERM);
+        }
+        let (start, end) = (v.start.max(at), v.end.min(old + old_len));
+        let len = end - start;
+        move_mapping(&mut m, start, len, dst + (start - old), len, dontunmap);
+        at = end;
+    }
+    Ok(dst)
+}
+
+/// Move [old, old + old_len), of one mapping, to `dst`, where nothing is; it
+/// becomes `new_len` long. With `keep` the old mapping stays, without its pages.
+fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64, keep: bool) {
+    let Some(v) = m.find(old).cloned() else {
+        return;
     };
     let mut nv = v.clone();
     nv.offset = v.offset + (old - v.start);
@@ -509,14 +542,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         *e = 0;
         crate::mm::paging::invlpg(va);
     });
-    if dontunmap {
+    if keep {
         // Its pages are no longer there to be locked.
-        m.set_vm(
-            old,
-            old + old_len,
-            0,
-            crate::mm::vm::VM_LOCKED | crate::mm::vm::VM_LOCKONFAULT,
-        );
+        let locked = VM_LOCKED | VM_LOCKONFAULT;
+        m.set_vm(old, old + old_len, 0, locked);
     } else {
         m.unmap(old, old + old_len);
     }
@@ -535,7 +564,6 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         }
     }
     m.mark_stale();
-    Ok(dst)
 }
 
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> KResult<u64> {

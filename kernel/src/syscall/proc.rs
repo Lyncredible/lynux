@@ -671,6 +671,7 @@ pub fn sys_execve(
     }
     let per = current().process.personality.load(Ordering::Relaxed)
         & !(unsafe_flags | crate::exec::READ_IMPLIES_EXEC);
+    let mut begun = false;
     let img = crate::exec::load(
         &node,
         &ipath,
@@ -680,12 +681,13 @@ pub fn sys_execve(
         secure,
         execfd.is_some(),
         per,
-    )?;
-    if img.refused {
-        // Past the point of no return on Linux.
-        super::prctl::force_exit_sig(crate::task::signal::SIGSEGV);
-        return Err(EACCES);
-    }
+        &mut begun,
+    )
+    .inspect_err(|_| {
+        if begun {
+            super::prctl::force_exit_sig(crate::task::signal::SIGSEGV);
+        }
+    })?;
     // Where a capability lets one look into it, when it isn't dumpable; None:
     // here, and every file of it can be read.
     let mut unread = None;

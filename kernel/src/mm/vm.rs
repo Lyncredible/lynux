@@ -1050,6 +1050,9 @@ impl MmInner {
     }
 
     pub fn mprotect(&mut self, start: u64, end: u64, prot: u32) -> KResult<()> {
+        if start >= end {
+            return Ok(());
+        }
         // Every page in the range must be mapped.
         let mut a = start;
         while a < end {
