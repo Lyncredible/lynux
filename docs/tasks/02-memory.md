@@ -29,6 +29,9 @@
 - [ ] Shared futexes are known by their page's address, which another page can have later.
 - [x] tmpfs keeps only the pages a file has, so far ones cost nothing; SEEK_DATA and
   SEEK_HOLE there (test `sparse`).
-- [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
+- [x] Guard pages (MADV_GUARD_INSTALL and REMOVE), kept as ranges per address
+  space; MADV_REMOVE punches the file. Tests: `guard`, `guard2`, `madvrm`
+  (match Linux).
+- [ ] The PAGEMAP_SCAN ioctl is missing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

@@ -942,8 +942,6 @@ impl Node for TmpNode {
         // Not held with the data: a rename takes the two the other way round.
         let m = self.meta.lock().clone();
         let (size, blocks) = match &*self.data.lock() {
-            // simple_getattr on ramfs: nothing accounted.
-            Data::File { size, .. } if ramfs_mode(self.dev).is_some() => (*size, 0),
             // Allocated pages only: holes in sparse files take no space.
             Data::File { .. } if self.sealed() => (4096, 0), // sysfs attribute
             Data::File { size, pages, .. } => (*size, pages.len() as u64 * 8),
@@ -1177,11 +1175,11 @@ impl Node for TmpNode {
             self.inherit_flags(&n);
             entries.insert(name.to_string(), n.clone());
             order.insert(name.to_string(), link_seq());
+            if kind == Kind::Dir {
+                self.meta.lock().nlink += 1;
+            }
             n
         };
-        if kind == Kind::Dir {
-            self.meta.lock().nlink += 1;
-        }
         self.touch_mtime();
         Ok(n)
     }
@@ -1265,11 +1263,12 @@ impl Node for TmpNode {
             v.remove_dir()?;
             entries.remove(name);
             order.remove(name);
+            if dir {
+                self.meta.lock().nlink -= 1;
+            }
             v
         };
-        if dir {
-            self.meta.lock().nlink -= 1;
-        } else {
+        if !dir {
             let mut m = victim.meta.lock();
             m.nlink = m.nlink.saturating_sub(1);
         }
@@ -1292,6 +1291,9 @@ impl Node for TmpNode {
         newname: &str,
     ) -> KResult<Arc<dyn Node>> {
         self.check_mutable()?;
+        if ramfs_mode(self.dev).is_some() {
+            return Err(EINVAL);
+        }
         charge_inode(self.dev)?;
         let w = TmpNode::new(self.dev, Kind::CharDev, 0, 0, self.me.clone(), self.sysfs);
         self.inherit_flags(&w);

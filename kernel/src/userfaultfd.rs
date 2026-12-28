@@ -261,7 +261,7 @@ fn check_range(start: u64, len: u64) -> KResult<u64> {
 fn map_page(mm: &Arc<Mm>, va: u64, data: Option<&[u8]>) -> KResult<()> {
     let mut m = mm.inner.lock();
     let v = m.find(va).ok_or(ENOENT)?.clone();
-    if paging::get_pte(m.root, va).is_some() {
+    if m.guarded(va) || paging::get_pte(m.root, va).is_some() {
         return Err(EEXIST);
     }
     if !frame::user_reserve_ok() {

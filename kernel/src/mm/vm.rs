@@ -69,6 +69,12 @@ pub const VM_HUGE_1G: u32 = 65536;
 /// A file on a noexec mount: can never be executable.
 pub const VM_NOMAYEXEC: u32 = 131072;
 
+/// Has or had guard pages (VM_MAYBE_GUARD).
+pub const VM_GUARD: u32 = 262144;
+/// As many separate guarded ranges as an address space may have: they take
+/// kernel memory.
+const MAX_GUARDS: usize = 1 << 20;
+
 /// Software PTE bits for soft-dirty tracking: the page was written since
 /// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).
 pub const SD: u64 = 1 << 11;
@@ -359,6 +365,9 @@ pub struct MmInner {
     pub auxv: Vec<u8>,
     /// VM_ flags every new mapping gets (mlockall MCL_FUTURE).
     pub def_vm: u32,
+    /// Guarded pages (MADV_GUARD_INSTALL), start to end: any access is
+    /// SIGSEGV. All are mapped, none has a page.
+    guards: BTreeMap<u64, u64>,
 }
 
 /// The lock of an address space. Changes that leave other CPUs' TLB
@@ -534,6 +543,7 @@ impl Mm {
                 vmas: BTreeMap::new(),
                 layout: Layout::default(),
                 def_vm: 0,
+                guards: BTreeMap::new(),
                 brk_start: 0,
                 brk: 0,
                 exe: None,
@@ -583,6 +593,10 @@ impl Mm {
                 .filter(|v| v.vm & (VM_DONTCOPY | VM_WIPEONFORK) != 0)
                 .map(|v| (v.start, v.end))
                 .collect();
+            dst.guards = src.guards.clone();
+            for &(a, b) in &skip {
+                dst.clear_guard(a, b);
+            }
             dst.layout = src.layout;
             dst.brk_start = src.brk_start;
             dst.brk = src.brk;
@@ -702,7 +716,7 @@ impl MmInner {
             && file_ok
             && a.prot == b.prot
             && a.flags & KEEP == b.flags & KEEP
-            && (a.vm ^ b.vm) & !VM_SOFTDIRTY == 0
+            && (a.vm ^ b.vm) & !(VM_SOFTDIRTY | VM_GUARD) == 0
             && a.vm & VM_SPECIAL == 0
             && a.fmode == b.fmode
             && a.name == b.name
@@ -737,7 +751,7 @@ impl MmInner {
                 let a = self.vmas.get_mut(&cur).unwrap();
                 a.end = b.end;
                 a.anon = a.anon.max(b.anon);
-                a.vm |= b.vm & VM_SOFTDIRTY;
+                a.vm |= b.vm & (VM_SOFTDIRTY | VM_GUARD);
             } else {
                 cur = k;
             }
@@ -931,6 +945,7 @@ impl MmInner {
         for k in keys {
             self.vmas.remove(&k);
         }
+        self.clear_guard(start, end);
         let mut freed = Vec::new();
         paging::for_each_present(self.root, start, end, &mut |va, e| {
             freed.push(*e & paging::ADDR_MASK);
@@ -938,6 +953,100 @@ impl MmInner {
             paging::invlpg(va);
         });
         self.release(freed);
+    }
+
+    /// Whether the page at `addr` is a guard.
+    pub fn guarded(&self, addr: u64) -> bool {
+        let before = self.guards.range(..=addr).next_back();
+        before.is_some_and(|(_, &e)| addr < e)
+    }
+
+    /// The guarded parts of [start, end).
+    pub fn guards_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let first = self.guards.range(..=start).next_back();
+        let first = first.map_or(start, |(&a, _)| a);
+        let all = self.guards.range(first..end.max(first));
+        all.map(|(&a, &b)| (a.max(start), b.min(end)))
+            .filter(|(a, b)| a < b)
+            .collect()
+    }
+
+    fn add_guard(&mut self, start: u64, end: u64) -> KResult<()> {
+        let (mut s, mut e) = (start, end);
+        if let Some((&a, &b)) = self.guards.range(..=s).next_back()
+            && b >= s
+        {
+            (s, e) = (a, e.max(b));
+        }
+        while let Some((&a, &b)) = self.guards.range(s..=e).next() {
+            e = e.max(b);
+            self.guards.remove(&a);
+        }
+        if self.guards.len() >= MAX_GUARDS {
+            return Err(ENOMEM);
+        }
+        self.guards.insert(s, e);
+        Ok(())
+    }
+
+    /// Take the guards in [start, end) away.
+    pub fn clear_guard(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&a, &b)) = self.guards.range(..start).next_back()
+            && b > start
+        {
+            self.guards.insert(a, start);
+            if b > end {
+                self.guards.insert(end, b);
+            }
+        }
+        while let Some((&a, &b)) = self.guards.range(start..end).next() {
+            self.guards.remove(&a);
+            if b > end {
+                self.guards.insert(end, b);
+            }
+        }
+    }
+
+    /// Guard the mapped pages of [start, end); what they held goes.
+    pub fn install_guard(&mut self, start: u64, end: u64) -> KResult<()> {
+        let mut a = start;
+        while a < end {
+            let Some(v) = self.find(a) else {
+                let next = self.vmas.range(a..).next();
+                a = next.map_or(end, |(&k, _)| k.min(end));
+                continue;
+            };
+            let (first, vend) = (v.start, v.end.min(end));
+            if v.file.is_none() && !v.shared() && v.anon == 0 {
+                self.anon_prepare(first);
+            }
+            self.add_guard(a, vend)?;
+            if let Some(v) = self.vmas.get_mut(&first) {
+                v.vm |= VM_GUARD;
+            }
+            let mut freed = Vec::new();
+            paging::for_each_present(self.root, a, vend, &mut |va, e| {
+                freed.push(*e & paging::ADDR_MASK);
+                *e = 0;
+                paging::invlpg(va);
+            });
+            self.release(freed);
+            a = vend;
+        }
+        Ok(())
+    }
+
+    /// Guards of a mapping that moves by mremap.
+    pub fn move_guards(&mut self, moved: &[(u64, u64)], old: u64, dst: u64, new_len: u64) {
+        for &(a, b) in moved {
+            let (a, b) = (a - old, (b - old).min(new_len));
+            if a < b {
+                let _ = self.add_guard(dst + a, dst + b); // there were as many
+            }
+        }
     }
 
     /// Frames just unmapped: freed once other CPUs' TLBs are flushed.
@@ -1367,6 +1476,9 @@ impl MmInner {
         }
         let v = self.find(addr).ok_or(EFAULT)?.clone();
         if (v.prot == 0 && !force) || (write && v.prot & PROT_WRITE == 0) {
+            return Err(EFAULT);
+        }
+        if self.guarded(page) {
             return Err(EFAULT);
         }
         // No huge page to give, and no page of a regular file past its end.

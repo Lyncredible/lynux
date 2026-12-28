@@ -713,11 +713,16 @@ fn pagemap_entry(m: &crate::mm::vm::MmInner, va: u64, show_pfn: bool) -> u64 {
     let Some(v) = m.find(va) else {
         return 0;
     };
+    // As a swap entry (31: a marker) with the guard marker's value.
+    const GUARD: u64 = 1 << 62 | 1 << 58;
     let vma_sd = if v.vm & vm::VM_SOFTDIRTY != 0 {
         SOFT_DIRTY
     } else {
         0
     };
+    if m.guarded(va) {
+        return vma_sd | GUARD | if show_pfn { 4 << 5 | 31 } else { 0 };
+    }
     let Some(e) = paging::get_pte(m.root, va) else {
         return vma_sd;
     };
@@ -2106,7 +2111,7 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
     let shared = v.shared();
     let maywrite = vm & VM_NOMAYWRITE == 0;
     let special = vm & VM_SPECIAL != 0;
-    let flags: [(bool, &str); 24] = [
+    let flags: [(bool, &str); 25] = [
         (v.prot & PROT_READ != 0, "rd"),
         (v.prot & PROT_WRITE != 0, "wr"),
         (v.prot & PROT_EXEC != 0, "ex"),
@@ -2117,6 +2122,7 @@ fn vma_flags_str(v: &crate::mm::vm::Vma) -> String {
         (vm & VM_NOMAYEXEC == 0, "me"),
         (shared, "ms"),
         (v.flags & MAP_GROWSDOWN != 0, "gd"),
+        (vm & VM_GUARD != 0, "gu"),
         (vm & VM_LOCKED != 0, "lo"),
         (vm & VM_SEQ_READ != 0, "sr"),
         (vm & VM_RAND_READ != 0, "rr"),

@@ -232,11 +232,14 @@ fn open_node_r(
     let mut created = false;
     let r = if flags & O_CREAT != 0 {
         let (dir, dpath, name, mnt) = lookup_parent_at_r(dirfd, p, restrict)?;
+        if matches!(&*name, "." | "..") {
+            if restrict.is_some() {
+                lookup_at_r(dirfd, p, follow, restrict)?; // may be outside
+            }
+            return Err(if flags & O_EXCL != 0 { EEXIST } else { EISDIR });
+        }
         if p.ends_with('/') {
             return Err(EISDIR);
-        }
-        if matches!(&*name, "." | "..") {
-            return Err(if flags & O_EXCL != 0 { EEXIST } else { EISDIR });
         }
         match dir.lookup(&name) {
             Ok(n) => {
@@ -444,6 +447,10 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
         return Err(EINVAL);
     }
     let flags = flags as u32;
+    const PATH_FLAGS: u32 = O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC;
+    if flags & O_PATH != 0 && flags & !PATH_FLAGS != 0 {
+        return Err(EINVAL);
+    }
     let creating = flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE;
     if mode & !0o7777 != 0 || (mode != 0 && !creating) {
         return Err(EINVAL);

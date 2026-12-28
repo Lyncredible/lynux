@@ -89,8 +89,9 @@ fn key(addr: u64, shared: bool) -> KResult<(u64, u64)> {
         let Some(v) = m.find(addr) else {
             return Err(EFAULT);
         };
-        if v.shared() {
-            m.prefault(addr, 4, false)?;
+        let ours = !v.shared();
+        m.prefault(addr, 4, false)?;
+        if !ours {
             if let Some(e) = crate::mm::paging::get_pte(m.root, addr & !0xfff) {
                 return Ok((SHARED, (e & crate::mm::paging::ADDR_MASK) + (addr & 0xfff)));
             }
