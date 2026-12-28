@@ -63,7 +63,7 @@ int main(int c, char **v) {
         fflush(stdout); int u = fork(); if (!u) {
             if (i != 5 && i != 2) user(1000), prctl(PR_SET_DUMPABLE, 1); what = i, step = 0; if (i == 1) prctl(PR_SET_DUMPABLE, 0);
             if (j == 1) step = 3; int k = clone(kid, sk[0] + 65000, (j < 2 ? CLONE_VM : 0) | (j == 1 ? CLONE_VFORK : 0) | SIGCHLD, 0);
-            step = j == 1 ? 3 : 1; if (j == 2 || i == 3 || i == 4) usleep(200000); else if (!j) until(&step, 2);
+            if (j == 1) step = 3; else __sync_val_compare_and_swap(&step, 0, 1); if (j == 2 || i == 3 || i == 4) usleep(200000); else if (!j) until(&step, 2);
             printf("  %s, %s: parent %d", h[j], n[i], D); if (j == 0 && i != 3 && i != 4) printf(", child read %s, parent %s", look(k), look(getpid()));
             if (!j) prctl(PR_SET_DUMPABLE, 1); step = 3; if (j == 2) kill(k, SIGKILL); waitpid(k, &st, 0);
             if (j < 2) printf(", child had %d then %d", res[0], res[3]); if (!j) printf(", once parent sets it %d", res[4]); if (i == 1 && !j) printf(", before %d", res[1]); if (j < 2 && (i == 5 || i == 6)) printf(", call %s", oks(res[2])); puts(""), fflush(stdout), _exit(0);

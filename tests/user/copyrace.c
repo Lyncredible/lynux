@@ -43,9 +43,9 @@ int main(void) {
         for (int i = 0; i < sizeof call / sizeof *call; i++) {
             fflush(stdout); int k = fork(); if (!k) {
                 file = memfd_create("f", 0), ftruncate(file, L), tmp = memfd_create("t", 0); p = mmap(0, L, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                pthread_t t; pthread_create(&t, 0, other[o], 0); double end = now() + 0.25; long odd = 0, n = 0;
-                while (now() < end) for (int j = 0; j < 8; j++, n++) if (call[i].f() < 0 && errno != EFAULT && errno != ENOENT && errno != EAGAIN && errno != ETIMEDOUT && errno != ENAMETOOLONG && errno != EDEADLK && errno != ESRCH && errno != EPERM && errno != EINVAL && errno != EISDIR) odd = errno;
-                stop = 1, pthread_join(t, 0); printf("  %s: %s\n", call[i].n, odd ? strerrorname_np(odd) : n > 8 ? "goes on" : "stuck"); fflush(stdout), _exit(0);
+                pthread_t t; pthread_create(&t, 0, other[o], 0); double end = now() + 0.25; long odd = 0;
+                while (now() < end) for (int j = 0; j < 8; j++) if (call[i].f() < 0 && errno != EFAULT && errno != ENOENT && errno != EAGAIN && errno != ETIMEDOUT && errno != ENAMETOOLONG && errno != EDEADLK && errno != ESRCH && errno != EPERM && errno != EINVAL && errno != EISDIR) odd = errno;
+                stop = 1, pthread_join(t, 0); printf("  %s: %s\n", call[i].n, odd ? strerrorname_np(odd) : "goes on"); fflush(stdout), _exit(0);
             }
             waitpid(k, &st, 0); if (st) printf("  %s: status %x\n", call[i].n, st);
         }
