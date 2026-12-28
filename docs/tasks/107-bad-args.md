@@ -120,3 +120,8 @@ ENOSYS already matches exactly. This task tracks the rest.
 
 CPU-time timers (ITIMER_VIRTUAL, ITIMER_PROF and the process and thread
 CPU clocks for timer_create) are task 108.
+- [x] RENAME_EXCHANGE swaps the two (it deleted the target), a rename on
+  tmpfs replaces its target without a moment when neither is there, and
+  mount points can't be renamed or removed (EBUSY). Test: `renexch` (matches
+  Linux).
+- [ ] RENAME_WHITEOUT makes the whiteout after the rename, not in one step.

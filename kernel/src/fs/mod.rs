@@ -432,6 +432,10 @@ pub trait Node: Send + Sync {
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
         Err(ENOTDIR)
     }
+    /// Swap `name` here and `newdir/newname` (RENAME_EXCHANGE).
+    fn exchange(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        Err(EPERM)
+    }
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         Err(ENOTDIR)
     }

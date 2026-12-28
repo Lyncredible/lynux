@@ -1482,6 +1482,9 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
         let right = crate::landlock::remove_right(c.kind());
         crate::landlock::check_path(&dpath, Some(&dir), right)?;
         perm::may_delete(&*dir, &**c)?;
+        if (flags & AT_REMOVEDIR != 0) == (c.kind() == Kind::Dir) {
+            path::deny_mounted(c, &entry_path(&dpath, &name))?;
+        }
     }
     dir.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     crate::fs::live::removed(&entry_path(&dpath, &name));
@@ -1519,67 +1522,117 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     if !Arc::ptr_eq(&omnt, &nmnt) {
         return Err(EXDEV);
     }
-    deny_ro(&opath)?;
-    if oname == "." || oname == ".." || nname == "." || nname == ".." {
+    let exchange = flags & RENAME_EXCHANGE != 0;
+    let noreplace = flags & RENAME_NOREPLACE != 0;
+    if matches!(&*oname, "." | "..") {
         return Err(EBUSY);
     }
-    if flags & 1 != 0 && ndir.lookup(&nname).is_ok() {
-        return Err(EEXIST); // RENAME_NOREPLACE
+    if matches!(&*nname, "." | "..") {
+        return Err(if noreplace { EEXIST } else { EBUSY });
     }
+    deny_ro(&opath)?;
     let node = odir.lookup(&oname)?;
-    let target = ndir.lookup(&nname).ok();
-    if flags & 2 != 0 {
-        // RENAME_EXCHANGE: each entry moves to the other directory.
-        let t = target.as_ref().ok_or(ENOENT)?;
-        crate::landlock::check_reparent(&opath, &npath, node.kind(), true, None)?;
-        crate::landlock::check_reparent(&npath, &opath, t.kind(), true, None)?;
-    } else {
-        let replaced = target.as_ref().map(|t| t.kind());
-        crate::landlock::check_reparent(&opath, &npath, node.kind(), true, replaced)?;
+    let target = match ndir.lookup(&nname) {
+        Ok(_) if noreplace => return Err(EEXIST),
+        Ok(t) => Some(t),
+        Err(ENOENT) if exchange => return Err(ENOENT),
+        Err(ENOENT) => None,
+        Err(e) => return Err(e),
+    };
+    let is_dir = node.kind() == Kind::Dir;
+    let to_dir = target.as_ref().is_some_and(|t| t.kind() == Kind::Dir);
+    // A slash after the name asks for a directory.
+    if !is_dir && (os.ends_with('/') || !exchange && ns.ends_with('/'))
+        || exchange && !to_dir && ns.ends_with('/')
+    {
+        return Err(ENOTDIR);
+    }
+    let (from, to) = (entry_path(&opath, &oname), entry_path(&npath, &nname));
+    // Neither may contain the other.
+    if !same_node(&odir, &ndir) {
+        if is_dir && path::beneath(&npath, &from).is_some() {
+            return Err(EINVAL);
+        }
+        if to_dir && path::beneath(&opath, &to).is_some() {
+            return Err(if exchange { EINVAL } else { ENOTEMPTY });
+        }
+    }
+    match &target {
+        // Each entry moves to the other directory.
+        Some(t) if exchange => {
+            crate::landlock::check_reparent(&opath, &npath, node.kind(), true, None)?;
+            crate::landlock::check_reparent(&npath, &opath, t.kind(), true, None)?;
+        }
+        t => {
+            let replaced = t.as_ref().map(|t| t.kind());
+            crate::landlock::check_reparent(&opath, &npath, node.kind(), true, replaced)?;
+        }
+    }
+    // Both names already refer to the same inode: a successful no-op, with
+    // no events and no entry changes (as Linux).
+    if target.as_ref().is_some_and(|t| same_node(t, &node)) {
+        return Ok(0);
     }
     perm::may_delete(&*odir, &*node)?;
     match &target {
         Some(t) => perm::may_delete(&*ndir, &**t)?,
         None => perm::check(&*ndir, MAY_WRITE | MAY_EXEC)?,
     }
+    if target.is_some() && !exchange && is_dir != to_dir {
+        return Err(if is_dir { ENOTDIR } else { EISDIR });
+    }
     // Moving a directory to a new parent rewrites its "..".
-    if node.kind() == Kind::Dir && !same_node(&odir, &ndir) {
-        perm::check(&*node, MAY_WRITE)?;
-    }
-    odir.rename(&oname, &ndir, &nname)?;
-    // Both names already refer to the same inode: a successful no-op, with
-    // no events and no entry changes (as Linux).
-    if target.as_ref().is_some_and(|t| same_node(t, &node)) {
-        return Ok(0);
-    }
-    {
-        let (o, n) = (entry_path(&opath, &oname), entry_path(&npath, &nname));
-        let exchange = flags & 2 != 0;
-        if target.is_some() && !exchange {
-            crate::fs::live::removed(&n);
+    if !same_node(&odir, &ndir) {
+        if is_dir {
+            perm::check(&*node, MAY_WRITE)?;
         }
-        crate::fs::live::renamed(&o, &n, exchange);
+        if exchange && to_dir {
+            perm::check(&**target.as_ref().unwrap(), MAY_WRITE)?;
+        }
     }
+    path::deny_mounted(&node, &from)?;
+    if let Some(t) = &target {
+        path::deny_mounted(t, &to)?;
+    }
+    if exchange {
+        odir.exchange(&oname, &ndir, &nname)?;
+    } else {
+        odir.rename(&oname, &ndir, &nname)?;
+        if target.is_some() {
+            crate::fs::live::removed(&to);
+        }
+    }
+    crate::fs::live::renamed(&from, &to, exchange);
     {
         use crate::inotify::*;
-        if let Some(t) = &target {
-            unhash(&*ndir, &nname, &**t);
-        }
-        let c = cookie();
-        moved(&*node, &*odir, &oname, &*ndir, &nname);
-        renamed(&*odir, &*ndir);
-        dir_event(&*odir, &oname, Some(&*node), IN_MOVED_FROM, c);
-        dir_event(&*ndir, &nname, Some(&*node), IN_MOVED_TO, c);
-        self_event(&*node, IN_MOVE_SELF);
-        if let Some(t) = target {
-            unlinked(&t, 1);
+        let tell = |n: &Arc<dyn Node>, a: &Arc<dyn Node>, an: &str, b: &Arc<dyn Node>, bn: &str| {
+            let c = cookie();
+            moved(&**n, &**a, an, &**b, bn);
+            renamed(&**a, &**b);
+            dir_event(&**a, an, Some(&**n), IN_MOVED_FROM, c);
+            dir_event(&**b, bn, Some(&**n), IN_MOVED_TO, c);
+            self_event(&**n, IN_MOVE_SELF);
+        };
+        match &target {
+            Some(t) if exchange => {
+                tell(&node, &odir, &oname, &ndir, &nname);
+                tell(t, &ndir, &nname, &odir, &oname);
+            }
+            t => {
+                if let Some(t) = t {
+                    unhash(&*ndir, &nname, &**t);
+                }
+                tell(&node, &odir, &oname, &ndir, &nname);
+                if let Some(t) = t {
+                    unlinked(t, 1);
+                }
+            }
         }
     }
     // RENAME_WHITEOUT leaves a whiteout (a 0:0 character device) behind.
     if flags & RENAME_WHITEOUT != 0 {
         let w = odir.create(&oname, Kind::CharDev, 0, 0)?;
         perm::init_owner(&*odir, &*w);
-        crate::inotify::dir_event(&*odir, &oname, Some(&*w), crate::inotify::IN_CREATE, 0);
     }
     Ok(0)
 }

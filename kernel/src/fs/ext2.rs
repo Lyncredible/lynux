@@ -2549,6 +2549,42 @@ impl Ext {
         self.iwrite(dir)
     }
 
+    /// Make entry `e` of `dir` name inode `ino`.
+    fn set_entry(&mut self, dir: u32, e: &DirEnt, ino: u32, kind: Kind) -> KResult<()> {
+        let b = self.bmap(dir, e.lb, false)?;
+        let mut blk = self.bread(b)?;
+        p32(&mut blk, e.off, ino);
+        if self.filetype {
+            blk[e.off + 7] = ftype(kind);
+        }
+        self.dir_bwrite(dir, b, blk)?;
+        self.touch(dir, true, true)?;
+        self.iwrite(dir)
+    }
+
+    /// Directory `ino` went from directory `a` to `b`.
+    fn moved(&mut self, ino: u32, a: u32, b: u32) -> KResult<()> {
+        self.set_dotdot(ino, b)?;
+        self.links_add(a, -1)?;
+        self.iwrite(a)?;
+        self.links_add(b, 1)?;
+        self.iwrite(b)
+    }
+
+    /// Whether directory `d` is `above` or somewhere below it.
+    fn is_below(&mut self, mut d: u32, above: u32) -> KResult<bool> {
+        for _ in 0..4096 {
+            if d == above {
+                return Ok(true);
+            }
+            if d == ROOT_INO {
+                break;
+            }
+            d = self.find(d, "..")?.ok_or(EIO)?.ino;
+        }
+        Ok(false)
+    }
+
     fn set_dotdot(&mut self, dir: u32, parent: u32) -> KResult<()> {
         let e = self.find(dir, "..")?.ok_or(EIO)?;
         let b = self.bmap(dir, e.lb, false)?;
@@ -3660,17 +3696,9 @@ impl Node for Inode {
         let src = e.find(self.ino, name)?.ok_or(ENOENT)?;
         let kind = e.kind(src.ino)?;
         let is_dir = kind == Kind::Dir;
-        if is_dir && nd != self.ino {
-            // Refuse moving a directory into its own subtree.
-            let mut p = nd;
-            let mut hops = 0;
-            while p != ROOT_INO && hops < 4096 {
-                if p == src.ino {
-                    return Err(EINVAL);
-                }
-                p = e.find(p, "..")?.ok_or(EIO)?.ino;
-                hops += 1;
-            }
+        // Refuse moving a directory into its own subtree.
+        if is_dir && nd != self.ino && e.is_below(nd, src.ino)? {
+            return Err(EINVAL);
         }
         if let Some(dst) = e.find(nd, newname)? {
             if dst.ino == src.ino {
@@ -3686,26 +3714,56 @@ impl Node for Inode {
             if dkind == Kind::Dir && !e.is_empty_dir(dst.ino)? {
                 return Err(ENOTEMPTY);
             }
-            e.remove_entry(nd, &dst)?;
+            e.set_entry(nd, &dst, src.ino, kind)?;
             if dkind == Kind::Dir {
                 e.links_add(nd, -1)?;
                 e.iwrite(nd)?;
             }
             self.drop_link(&mut e, dst.ino, dkind == Kind::Dir)?;
+        } else {
+            e.add_entry(nd, newname, src.ino, kind)?;
         }
-        e.add_entry(nd, newname, src.ino, kind)?;
         // The old entry may have moved if both names live in the same directory.
         let src2 = e.find(self.ino, name)?.ok_or(EIO)?;
         e.remove_entry(self.ino, &src2)?;
         if is_dir && nd != self.ino {
-            e.set_dotdot(src.ino, nd)?;
-            e.links_add(self.ino, -1)?;
-            e.iwrite(self.ino)?;
-            e.links_add(nd, 1)?;
-            e.iwrite(nd)?;
+            e.moved(src.ino, self.ino, nd)?;
         }
         e.touch(src.ino, false, true)?;
         e.iwrite(src.ino)
+    }
+
+    /// ext4_cross_rename.
+    fn exchange(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        let (od, nd) = (self.ino, self.child(newdir)?);
+        let mut e = self.ext();
+        Self::dir_check(&mut e, od)?;
+        Self::dir_check(&mut e, nd)?;
+        if e.ro {
+            return Err(EROFS);
+        }
+        let a = e.find(od, name)?.ok_or(ENOENT)?;
+        let b = e.find(nd, newname)?.ok_or(ENOENT)?;
+        if a.ino == b.ino {
+            return Ok(());
+        }
+        let (ka, kb) = (e.kind(a.ino)?, e.kind(b.ino)?);
+        if od != nd
+            && (ka == Kind::Dir && e.is_below(nd, a.ino)?
+                || kb == Kind::Dir && e.is_below(od, b.ino)?)
+        {
+            return Err(EINVAL);
+        }
+        e.set_entry(nd, &b, a.ino, ka)?;
+        e.set_entry(od, &a, b.ino, kb)?;
+        for (ino, kind, from, to) in [(a.ino, ka, od, nd), (b.ino, kb, nd, od)] {
+            if kind == Kind::Dir && od != nd {
+                e.moved(ino, from, to)?;
+            }
+            e.touch(ino, false, true)?;
+            e.iwrite(ino)?;
+        }
+        Ok(())
     }
 
     fn xattr_get(&self, name: &str) -> KResult<Vec<u8>> {
