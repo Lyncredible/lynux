@@ -33652,6 +33652,9 @@ def register(test):
         '  bound to 1 and 3, room 64: ok len 8: 05 00 00 00 00 00 00 00',
         '  bound to 1 and 3, room 2: ok len 8: ee ee ee ee ee ee ee ee',
         '  bound to 1 and 3, room 6: ok len 8: 05 00 00 00 ee ee ee ee',
+        '  a negative length: EINVAL',
+        '  a flag in 2 bytes: EINVAL',
+        '  a flag, negative: EINVAL',
         'case: flow label requests',
         '  action 0, 32 bytes: ENOENT',
         '  action 1, 32 bytes: EINVAL',
@@ -33663,6 +33666,8 @@ def register(test):
         '  not a group: EINVAL',
         '  no such interface: ENODEV',
         '  not joined: EADDRNOTAVAIL',
+        '  MCAST_MSFILTER, not joined: EADDRNOTAVAIL',
+        '  MCAST_MSFILTER, short: EINVAL',
         'TEST PASS optfix',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [

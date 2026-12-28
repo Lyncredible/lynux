@@ -1948,6 +1948,8 @@ impl SocketOps for NetlinkSocket {
         let SockAddr::Netlink(pid, groups) = addr else {
             return Err(EINVAL);
         };
+        // netlink_realloc_groups comes before the checks.
+        self.inner.lock().group_set |= groups != 0;
         if groups as u64 & RTNLGRP_ADMIN != 0 {
             admin(&self.ns)?;
         }
@@ -1955,7 +1957,6 @@ impl SocketOps for NetlinkSocket {
         self.bind_pid(&mut i, pid)?;
         // The groups past 32 are only joined one by one.
         i.groups = i.groups >> 32 << 32 | groups as u64;
-        i.group_set |= groups != 0;
         Ok(())
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
