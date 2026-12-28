@@ -34368,6 +34368,7 @@ def register(test):
         '    attr 4 len 8: 0 3',
         '    attr 6 len 1: 00',
         ' done len 20 flags 2 val 0',
+        'listen unbound: -1 EINVAL',
         'TEST PASS unixdiag',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [

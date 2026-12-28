@@ -148,7 +148,13 @@ the added address).
   by inode and cookie (EINVAL for inode 0, ESTALE for a cookie that doesn't
   match), and NAME, VFS, PEER, ICONS, RQLEN, MEMINFO, SHUTDOWN and UID.
   Connections not yet accepted have no inode, as on Linux. SOCK_DESTROY is
-  EOPNOTSUPP.
+  EOPNOTSUPP. With it, as Linux: a listen backlog takes one connection past
+  it, capped by somaxconn; listen on an unbound socket is EINVAL; connecting
+  to a datagram socket connected elsewhere is EPERM; an accepted socket is
+  owned by who accepted it.
+- Limits on unix_diag: reconnecting a datagram socket keeps what it had
+  received (Linux drops it and resets the old peer), and fstat of a unix
+  socket shows uid 0.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory

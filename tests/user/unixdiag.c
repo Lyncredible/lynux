@@ -104,4 +104,5 @@ int main(void) {
     printf("listen(2) took %d\n", ok);
     REQ(NLM_F_DUMP, 1 << 10, UDIAG_SHOW_RQLEN); show("its queue", &q, q.h.nlmsg_len);
     listen(l0, 0); show("after listen(0)", &q, q.h.nlmsg_len); close(l0); }
+  { int u = socket(AF_UNIX, SOCK_STREAM, 0); errno = 0; int r = listen(u, 1); printf("listen unbound: %d %s\n", r, r ? strerrorname_np(errno) : ""); close(u); }
   puts("TEST PASS unixdiag"); return 0; }

@@ -919,8 +919,9 @@ impl SocketOps for UnixSocket {
         if self.ty == DGRAM {
             return Err(EOPNOTSUPP);
         }
+        // unix_listen: no listens on an unbound socket.
         if self.inner.lock().name.is_empty() {
-            self.autobind()?;
+            return Err(EINVAL);
         }
         let mut i = self.inner.lock();
         // sk_max_ack_backlog, at most somaxconn.
