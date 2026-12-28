@@ -48,6 +48,7 @@ impl Drop for SockLive {
 }
 pub mod raw;
 pub mod rxmeta;
+pub mod sockdiag;
 pub mod socket;
 pub mod sockopt;
 pub mod tcpinfo;

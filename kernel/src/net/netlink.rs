@@ -24,6 +24,7 @@ use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
 
 pub const AF_NETLINK: u16 = 16;
 const NETLINK_ROUTE: u32 = 0;
+const NETLINK_SOCK_DIAG: u32 = 4;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -334,7 +335,7 @@ impl NetlinkSocket {
         if ty != 2 && ty != 3 {
             return Err(ESOCKTNOSUPPORT);
         }
-        if proto != NETLINK_ROUTE {
+        if proto != NETLINK_ROUTE && proto != NETLINK_SOCK_DIAG {
             return Err(EPROTONOSUPPORT);
         }
         let s = Arc::new(NetlinkSocket {
@@ -512,7 +513,10 @@ impl NetlinkSocket {
             } else {
                 let mut r = Vec::new();
                 let strict = opts & 1 << NETLINK_GET_STRICT_CHK != 0;
-                let res = route(&self.ns, &h, &m[16..], strict, &mut r);
+                let res = match self.proto {
+                    NETLINK_SOCK_DIAG => super::sockdiag::request(&self.ns, &h, &m[16..], &mut r),
+                    _ => route(&self.ns, &h, &m[16..], strict, &mut r),
+                };
                 let dump = matches!(res, Ok(Done::Dump(..)));
                 if let Ok(Done::Dump(flags, f)) = &res {
                     r.push(done(&h, *flags, f.as_ref(), opts));
@@ -666,7 +670,7 @@ fn admin(ns: &NetNs) -> KResult<()> {
 }
 
 /// How a request ended that didn't fail.
-enum Done {
+pub(super) enum Done {
     Ack,
     /// A dump: flags for its end, and what cut it short.
     Dump(u16, Option<Fail>),

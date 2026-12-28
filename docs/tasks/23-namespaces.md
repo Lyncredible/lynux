@@ -110,8 +110,7 @@ same port outside).
 - [x] getifaddrs and if_nameindex work through glibc. `ip` and `ss` are in
   the rootfs.
 - [x] The NIC loops back ARP for every address the namespace has.
-- Limits: no multicast notifications (`ip monitor`), NETLINK_SOCK_DIAG, or
-  new devices.
+- Limits: no multicast notifications (`ip monitor`) or new devices.
 
 Tests: `netlink` (C; also passes on real Linux), `ns-tools` (`ip` reads the
 initial namespace, then configures uid 1000's new one and serves HTTP on
@@ -128,13 +127,27 @@ the added address).
   IFLA_STATS/STATS64 for `ip -s link`); sockstat, sockstat6 and snmp (IPv4
   packets, TCP opens and CurrEstab, UDP datagrams, ping echoes) for `ss -s`
   and `nstat`. Other counters (errors, segments, retransmits) read 0.
-- [x] `ss` falls back to these files (no NETLINK_SOCK_DIAG); `-p` finds
-  processes through the socket inodes.
+- [x] NETLINK_SOCK_DIAG (`sockdiag.rs`) for TCP and UDP over IPv4 and
+  IPv6, which `ss` reads first: SOCK_DIAG_BY_FAMILY dumps and lookups by
+  address and cookie, the older TCPDIAG_GETSOCK, the bytecode filter
+  (checked and run as inet_diag), INET_DIAG_REQ_PROTOCOL, the attributes
+  for SHUTDOWN, TOS, TCLASS, V6ONLY, MARK, CLASS_ID, CGROUP_ID, SOCKOPT,
+  MEMINFO, SKMEMINFO, INFO and CONG, sockets only bound (state 7, asked as
+  bit 13), and orphans and TIME-WAIT with made-up cookies. SOCK_DESTROY
+  closes a TCP socket (ECONNABORTED, a reset to its peer: `ss -K`); UDP's is
+  EOPNOTSUPP. Errors as Linux: EINVAL for short requests, families past
+  AF_MAX and bad bytecode, ENOENT for other families and protocols, ESTALE
+  for a UDP cookie that doesn't match.
+- [x] `-p` finds processes through the socket inodes.
+- Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
+  orphans carry no INFO, memory counts read 0, and no diag for AF_UNIX,
+  netlink, packet or raw sockets (`ss -x` and `ss -w` use /proc/net).
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat` (C; also pass on real Linux), `ns-tools` (`ss -tlnp`
-outside and in new namespaces).
+Tests: `procnet`, `netstat`, `sockdiag` (C; also pass on real Linux, sockdiag
+with its inet, tcp and udp diag modules), `ns-tools` (`ss -tlnp` outside and
+in new namespaces).
 
 ## Part 7: time namespaces
 
