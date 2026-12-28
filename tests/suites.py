@@ -10001,6 +10001,12 @@ def register(test):
         '  forked meanwhile: 0 kept pages',
         'TEST PASS cutrace',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Exits while files are cut. Output as Linux 7.0's.
+    test("cutexit", "init=/tests/cutexit", [
+        'case: attached',
+        '  still attached: 0',
+        'TEST PASS cutexit',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',

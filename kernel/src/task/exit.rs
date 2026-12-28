@@ -169,7 +169,7 @@ fn release_mm(t: &Task) {
     // empty one, and the old stays alive until loaded no more.
     let old = core::mem::replace(&mut t.inner.lock().mm, empty.clone());
     crate::mm::vm::activate(&empty);
-    drop(old);
+    crate::mm::vm::put(old);
 }
 
 /// Drop the thread's root and working directory before the parent can see

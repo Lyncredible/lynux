@@ -119,7 +119,7 @@ pub const MMAP_BOTTOM: u64 = 0x1_0000;
 /// (VM_SHARED and VM_MAYWRITE): F_SEAL_WRITE is then refused (EBUSY).
 pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
     let key = Arc::as_ptr(node) as *const u8;
-    mms_from(0).iter().any(|(_, mm)| {
+    let busy = |mm: Arc<Mm>| {
         mm.inner.lock().vmas.values().any(|v| {
             v.flags & 0xf == MAP_SHARED
                 && v.vm & VM_NOMAYWRITE == 0
@@ -127,6 +127,10 @@ pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
                     .as_ref()
                     .is_some_and(|f| Arc::as_ptr(f) as *const u8 == key)
         })
+    };
+    mms_from(0).iter().any(|(_, w)| {
+        let _w = WALK.lock();
+        w.upgrade().is_some_and(busy)
     })
 }
 
@@ -135,41 +139,46 @@ pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
 type Mms = (u64, BTreeMap<u64, alloc::sync::Weak<Mm>>);
 static MMS: crate::sync::SpinLock<Mms> = crate::sync::SpinLock::new((0, BTreeMap::new()));
 
-fn mms_from(id: u64) -> Vec<(u64, Arc<Mm>)> {
+/// Held while a walk over address spaces has one of them, so that `put`
+/// can wait for it.
+static WALK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+/// Give up an address space: if this was its last user, its mappings are
+/// gone on return, though a walk had it (the parent hears of an exit next).
+pub fn put(mm: Arc<Mm>) {
+    drop(mm);
+    drop(WALK.lock());
+}
+
+/// Those numbered `id` and up.
+fn mms_from(id: u64) -> Vec<(u64, alloc::sync::Weak<Mm>)> {
     let mms = MMS.lock();
-    let live = mms
-        .1
-        .range(id..)
-        .filter_map(|(&k, w)| Some((k, w.upgrade()?)));
-    live.collect()
+    mms.1.range(id..).map(|(&k, w)| (k, w.clone())).collect()
 }
 
 /// The file with this map_key lost its pages: all from `from` on, private
 /// copies too (truncate), or those in `holes` (index and frame, which the
 /// caller still holds), private copies not (unmap_mapping_range). Called
 /// without the lock get_page takes, but with one that keeps the file from
-/// growing: new private copies must not go. The caller drops what this
-/// returns after that lock, as the last reference to an address space may
-/// be there.
-#[must_use]
-pub fn cut_file(
-    key: (usize, u64),
-    from: u64,
-    holes: Option<&BTreeMap<u64, u64>>,
-) -> Vec<(u64, Arc<Mm>)> {
-    let mut held = Vec::new();
+/// growing: new private copies must not go. That one is never taken with
+/// an mm lock held, nor where a mapping's file is dropped.
+pub fn cut_file(key: (usize, u64), from: u64, holes: Option<&BTreeMap<u64, u64>>) {
     let mut next = 0;
     loop {
         // Again for those forked meanwhile from one not cut yet.
         let new = mms_from(next);
         let Some(&(last, _)) = new.last() else {
-            return held;
+            return;
         };
         next = last + 1;
-        for (_, mm) in &new {
-            cut_mm(mm, key, from, holes);
+        for (_, w) in new {
+            // The walk may run with interrupts off.
+            crate::smp::handle_tlb();
+            let _w = WALK.lock();
+            if let Some(mm) = w.upgrade() {
+                cut_mm(&mm, key, from, holes);
+            }
         }
-        held.extend(new);
     }
 }
 

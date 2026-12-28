@@ -2441,7 +2441,6 @@ impl Fs {
         if let Some(i) = n.get(&ino).and_then(|w| w.upgrade()) {
             return i;
         }
-        n.retain(|_, w| w.strong_count() > 0);
         let i = Arc::new(Inode {
             fs: self.me.upgrade().unwrap(),
             ino,
@@ -2578,12 +2577,8 @@ impl Inode {
         e.links_add(ino, if dir { -2 } else { -1 })?;
         e.iwrite(ino)?;
         if e.links(ino)? == 0 {
-            let live = self
-                .fs
-                .nodes
-                .lock()
-                .get(&ino)
-                .is_some_and(|w| w.strong_count() > 0);
+            let live = self.fs.nodes.lock().contains_key(&ino);
+            // One being dropped frees it itself.
             if !live {
                 e.free_inode(ino)?;
                 e.idata.remove(&ino);
@@ -2597,10 +2592,12 @@ impl Drop for Inode {
     fn drop(&mut self) {
         let mut e = self.fs.e.lock();
         // Opened again while this waited: the new one has the inode now.
-        let nodes = self.fs.nodes.lock();
-        if nodes.get(&self.ino).is_some_and(|w| w.strong_count() > 0) {
+        let mut nodes = self.fs.nodes.lock();
+        let me = self as *const Inode;
+        if nodes.get(&self.ino).is_none_or(|w| w.as_ptr() != me) {
             return;
         }
+        nodes.remove(&self.ino);
         drop(nodes);
         if e.ro {
             e.idata.remove(&self.ino);
@@ -2756,7 +2753,6 @@ impl Node for Inode {
     }
 
     fn truncate(&self, len: u64) -> KResult<()> {
-        let _held;
         let _s = self.fs.sizing.lock();
         let mut e = self.ext();
         if g32(e.raw(self.ino)?, I_FLAGS) & super::attr::IMMUTABLE_FL != 0 {
@@ -2770,8 +2766,7 @@ impl Node for Inode {
                 let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
                 drop(e);
                 if shrinks && faulted {
-                    _held =
-                        crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
+                    crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
                 }
                 r
             }

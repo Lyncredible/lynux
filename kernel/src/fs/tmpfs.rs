@@ -79,7 +79,6 @@ pub struct TmpNode {
     pub show: SpinLock<Option<Show>>,
 }
 
-type Cut = Vec<(u64, Arc<crate::mm::vm::Mm>)>;
 pub type Store = Arc<dyn Fn(&[u8]) -> KResult<()> + Send + Sync>;
 pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -214,9 +213,8 @@ impl TmpNode {
     }
 
     /// Set the size, freeing whole pages past it and zeroing the tail of
-    /// the last partial one. With `sizing` held; the caller drops what this
-    /// returns after it.
-    fn resize(&self, len: u64) -> KResult<Cut> {
+    /// the last partial one. With `sizing` held.
+    fn resize(&self, len: u64) -> KResult<()> {
         let shrinks = {
             let mut d = self.data.lock();
             let Data::File { pages, size } = &mut *d else {
@@ -235,20 +233,19 @@ impl TmpNode {
             }
             len < core::mem::replace(size, len)
         };
-        let held = match shrinks && self.mapped.load(Ordering::Relaxed) {
-            true => cut_file(self.map_key(), len.div_ceil(PAGE_SIZE as u64), None),
-            false => Cut::new(),
-        };
+        if shrinks && self.mapped.load(Ordering::Relaxed) {
+            cut_file(self.map_key(), len.div_ceil(PAGE_SIZE as u64), None);
+        }
         self.touch_mtime();
-        Ok(held)
+        Ok(())
     }
 
     /// Zero [start, end) within the file: whole pages are freed (holes),
     /// partial ones zeroed. The size is kept. As `resize` for the lock.
-    fn punch(&self, start: u64, end: u64) -> Cut {
+    fn punch(&self, start: u64, end: u64) {
         let mut d = self.data.lock();
         let Data::File { pages, size } = &mut *d else {
-            return Cut::new();
+            return;
         };
         let ps = PAGE_SIZE as u64;
         let end = end.min(size.next_multiple_of(ps));
@@ -270,13 +267,11 @@ impl TmpNode {
             }
         }
         drop(d);
-        let held = match !gone.is_empty() && self.mapped.load(Ordering::Relaxed) {
-            true => cut_file(self.map_key(), first, Some(&gone)),
-            false => Cut::new(),
-        };
+        if !gone.is_empty() && self.mapped.load(Ordering::Relaxed) {
+            cut_file(self.map_key(), first, Some(&gone));
+        }
         uncharge(self.dev, gone.len() as u64);
         gone.into_values().for_each(frame::decref);
-        held
     }
 
     /// What of a write at `off` the seals allow: none under WRITE or
@@ -845,15 +840,13 @@ impl Node for TmpNode {
         if self.sealed() {
             return Ok(()); // as sysfs: accepted, nothing changes
         }
-        let _held;
         let _s = self.sizing.lock();
         let seals = self.seals.load(Ordering::Relaxed);
         let size = self.size();
         if (len < size && seals & F_SEAL_SHRINK != 0) || (len > size && seals & F_SEAL_GROW != 0) {
             return Err(EPERM);
         }
-        _held = self.resize(len)?;
-        Ok(())
+        self.resize(len)
     }
 
     /// shmem_fallocate: KEEP_SIZE and PUNCH_HOLE (with KEEP_SIZE) only.
@@ -861,14 +854,13 @@ impl Node for TmpNode {
         if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
             return Err(EOPNOTSUPP);
         }
-        let _held;
         let _s = self.sizing.lock();
         let seals = self.seals.load(Ordering::Relaxed);
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
             if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(EPERM);
             }
-            _held = self.punch(off, off.saturating_add(len));
+            self.punch(off, off.saturating_add(len));
             self.touch_mtime();
             return Ok(());
         }
@@ -877,7 +869,7 @@ impl Node for TmpNode {
             return Err(EPERM);
         }
         if mode & FALLOC_FL_KEEP_SIZE == 0 && end > self.size() {
-            _held = self.resize(end)?;
+            self.resize(end)?;
         }
         Ok(())
     }

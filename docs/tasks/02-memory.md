@@ -25,7 +25,7 @@
 - [x] A page keeps a reference from the file's lock to the page table, so truncating at
   that moment doesn't free it (test `pagecut`).
 - [x] Truncating a file or punching a hole takes its pages from every mapping (test
-  `cutmap`, `cutrace`).
+  `cutmap`, `cutrace`, `cutexit`).
 - [ ] Shared futexes are known by their page's address, which another page can have later.
 - [x] tmpfs keeps only the pages a file has, so far ones cost nothing; SEEK_DATA and
   SEEK_HOLE there (test `sparse`). ext files are still told as all data, and have no
