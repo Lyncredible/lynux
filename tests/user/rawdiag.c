@@ -97,4 +97,13 @@ int main(void) {
   { int e = 0; socklen_t el = sizeof e; getsockopt(r3, SOL_SOCKET, SO_ERROR, &e, &el); char c; errno = 0; ssize_t n = recv(r3, &c, 1, MSG_DONTWAIT); int re = errno; errno = 0; ssize_t w = send(r3, "x", 1, 0); printf("destroyed: error %s, recv %zd %s, send %zd %s\n", strerrorname_np(e), n, n < 0 ? strerrorname_np(re) : "", w, w < 0 ? strerrorname_np(errno) : ""); }
   rawp = 253; dump("raw4, 253 after", AF_INET, IPPROTO_RAW, ~0u, 0);
   { unsigned v = 255; REQ(AF_INET, NLM_F_DUMP); q.r.sdiag_protocol = 6; struct rtattr *at = (void *)q.a; at->rta_type = INET_DIAG_REQ_PROTOCOL; at->rta_len = RTA_LENGTH(4); memcpy(RTA_DATA(at), &v, 4); q.h.nlmsg_len += RTA_SPACE(4); show("protocol attr raw", &q, q.h.nlmsg_len); }
+  { struct sockaddr_in n; socklen_t nl = sizeof n; getsockname(r3, (void *)&n, &nl); printf("destroyed one's name: %s\n", inet_ntoa(n.sin_addr)); }
+  { /* A disconnect takes a raw socket out of the table for good, as SOCK_DESTROY. */
+    int a1 = socket(AF_INET, SOCK_RAW, 254); note(a1); struct sockaddr_in me = {AF_INET, 0, {htonl(0x7f000001)}}; bind(a1, (void *)&me, sizeof me); connect(a1, (void *)&b, sizeof b);
+    int a2 = socket(AF_INET, SOCK_RAW, 254); struct sockaddr_in to = {AF_INET, htons(7), {htonl(0x7f000001)}}; connect(a2, (void *)&to, sizeof to); note(a2);
+    rawp = 0; dump("254s", AF_INET, IPPROTO_RAW, ~0u, 0);
+    struct sockaddr un = {AF_UNSPEC}; connect(a1, &un, sizeof un); struct sockaddr_in n; socklen_t nl = sizeof n; getsockname(a1, (void *)&n, &nl); printf("after a disconnect: name %s\n", inet_ntoa(n.sin_addr));
+    struct sockaddr_in lo = {AF_INET, 0, {htonl(0x7f000001)}}; sendto(a2, "hi", 2, 0, (void *)&lo, sizeof lo); usleep(50000); char c[64]; errno = 0; ssize_t k = recv(a1, c, sizeof c, MSG_DONTWAIT); printf("it receives: %zd %s\n", k, k < 0 ? strerrorname_np(errno) : "");
+    while (recv(a2, c, sizeof c, MSG_DONTWAIT) > 0) {}
+    dump("254s after", AF_INET, IPPROTO_RAW, ~0u, 0); close(a1); close(a2); }
   puts("TEST PASS rawdiag"); return 0; }

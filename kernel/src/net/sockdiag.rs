@@ -19,6 +19,8 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const AF_MAX: u8 = 46;
 const AF_UNSPEC: u8 = 0;
+const INET_DIAG_PROTOCOL: u16 = 10;
+const IPPROTO_RAW: u8 = 255;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const NLM_F_MULTI: u16 = 2;
@@ -38,8 +40,6 @@ const INET_DIAG_CONG: u16 = 4;
 const INET_DIAG_TOS: u16 = 5;
 const INET_DIAG_TCLASS: u16 = 6;
 const INET_DIAG_SKMEMINFO: u16 = 7;
-const INET_DIAG_PROTOCOL: u16 = 10;
-const IPPROTO_RAW: u8 = 255;
 const INET_DIAG_SHUTDOWN: u16 = 8;
 const INET_DIAG_SKV6ONLY: u16 = 11;
 const INET_DIAG_MARK: u16 = 15;
@@ -467,10 +467,11 @@ impl Full<'_> {
         let on = |level, name| (int(s, level, name) != 0) as u16;
         // An IPv6 raw socket takes no IPv4 options: inet's defaults, with
         // hdrincl for IPPROTO_RAW (inet6_create).
-        if let Some(p) = self.raw
-            && self.d.v6
-        {
-            return ((p == IPPROTO_RAW) as u16) << 3 | 1 << 4;
+        if self.raw.is_some() && self.d.v6 {
+            return on(41, 78) << 2 // IPV6_FREEBIND
+                | on(41, 36) << 3 // IPV6_HDRINCL
+                | 1 << 4 // mc_loop
+                | on(41, 75) << 5; // IPV6_TRANSPARENT
         }
         on(0, 11) // IP_RECVERR
             | (self.d.stream as u16) << 1 // is_icsk
@@ -1004,8 +1005,9 @@ fn raw_find(ns: &NetNs, r: &Req) -> KResult<Arc<RawSocket>> {
         true => IpAddress::Ipv6(core::net::Ipv6Addr::from(*b)),
     };
     let (src, dst) = (addr(&r.src), addr(&r.dst));
+    // Newest first, as the protocol's table holds them.
     let socks = super::raw::diag_socks(ns, v6);
-    let found = socks.into_iter().find(|s| {
+    let found = socks.into_iter().rev().find(|s| {
         let f = raw_full(s);
         s.diag_proto() == r.raw_proto
             && (f.head.remote.addr.is_unspecified() || f.head.remote.addr == dst)

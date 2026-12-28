@@ -66,8 +66,9 @@ struct St {
     icmp6_filter: [u32; 8],
     /// IPV6_CHECKSUM offset, or -1.
     csum_off: i32,
-    /// Taken out of the protocol's table by SOCK_DESTROY (raw_abort): it
-    /// receives nothing more and isn't listed.
+    /// Out of the protocol's table since a disconnect (__udp_disconnect,
+    /// also by SOCK_DESTROY's raw_abort), for good: it receives nothing
+    /// more, hears no ICMP errors and isn't listed.
     unhashed: bool,
 }
 
@@ -108,12 +109,7 @@ static ALL: SpinLock<Vec<Weak<RawSocket>>> = SpinLock::new(Vec::new());
 /// /proc/net/raw (or raw6) for namespace `ns`: Linux's format. The first
 /// column is the protocol (Linux: a hash bucket); the address is hidden.
 pub fn proc_net(ns: &NetNs, v6: bool) -> String {
-    let socks: Vec<Arc<RawSocket>> = ALL
-        .lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .filter(|s| s.ns.id == ns.id && s.v6 == v6 && !s.st.lock().unhashed)
-        .collect();
+    let socks = diag_socks(ns, v6);
     let mut out = String::from(if v6 {
         "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
     } else {
@@ -175,7 +171,7 @@ impl RawSocket {
                 st.bound.or(st.local).unwrap_or_else(|| self.any()),
                 self.proto as u16,
             ),
-            remote: IpEndpoint::new(st.remote.unwrap_or_else(|| self.any()), 0),
+            remote: IpEndpoint::new(st.remote.unwrap_or_else(|| self.any()), st.port),
             rq: rx as u32,
             wq: 0,
             uid: self.timeouts.opts.owner().0,
@@ -194,14 +190,6 @@ impl RawSocket {
     pub fn diag_abort(&self) {
         self.errors.put(crate::errno::ECONNABORTED);
         let _ = self.connect(SockAddr::Unspec, true);
-        let h = {
-            let mut st = self.st.lock();
-            st.unhashed = true;
-            st.rx.take()
-        };
-        if let Some(h) = h {
-            self.ns.with(|s| _ = s.sockets.remove(h));
-        }
         super::wake();
     }
 
@@ -311,10 +299,7 @@ impl RawSocket {
 
     /// The receiving handle (IPPROTO_RAW receives protocol 255).
     fn rx(&self, st: &mut St) -> Option<SocketHandle> {
-        if st.unhashed {
-            return None;
-        }
-        if st.rx.is_none() {
+        if st.rx.is_none() && !st.unhashed {
             st.rx = Some(self.new_handle(Some(smol_proto(self.proto)), 64));
         }
         st.rx
@@ -341,6 +326,9 @@ impl RawSocket {
     fn pull(&self) {
         let (h, bound, remote, icmpf, icmp6f) = {
             let mut st = self.st.lock();
+            if st.unhashed {
+                return;
+            }
             let Some(h) = self.rx(&mut st) else { return };
             (
                 h,
@@ -709,10 +697,25 @@ impl SocketOps for RawSocket {
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
         if let SockAddr::Unspec = addr {
+            // __udp_disconnect: the addresses go, and with no port lock (raw
+            // sockets have none) so does its place in the table, for good.
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
-            (st.remote, st.local) = (None, None);
+            (st.remote, st.local, st.bound, st.saddr) = (None, None, None, None);
+            st.unhashed = true;
             self.set_ends(&st);
+            let h = st.rx;
+            drop(st);
+            self.ns.with(|s| {
+                s.raw_errors.remove(&self.ino);
+                if let Some(h) = h {
+                    // Kept for sending until it is closed.
+                    let u = s.sockets.get_mut::<raw::Socket>(h);
+                    u.set_send_only();
+                    while u.recv_by().is_ok() {}
+                }
+            });
+            self.pending.lock().clear();
             return Ok(());
         }
         let ip = super::scope::or_loopback(self.ip_of(&addr)?);
