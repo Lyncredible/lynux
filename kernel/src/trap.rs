@@ -120,6 +120,13 @@ fn exception(tf: &mut TrapFrame) {
     if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
         return;
     }
+    if matches!(tf.vector, 13 | 14)
+        && !tf.from_user()
+        && let Some(rip) = crate::uaccess::fixup(tf.rip)
+    {
+        tf.rip = rip;
+        return;
+    }
     panic!(
         "{} (vector {}) err={:#x} rip={:#x} cr2={:#x} rsp={:#x}\n{:#x?}",
         EXC_NAMES[tf.vector as usize], tf.vector, tf.error, tf.rip, cr2, tf.rsp, tf

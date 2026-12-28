@@ -6,7 +6,8 @@ pub const PAGE_SIZE: usize = 4096;
 
 struct FrameAlloc {
     bitmap: &'static mut [u64],
-    refcnt: &'static mut [u16],
+    /// More than all page tables of a machine could hold: they don't wrap.
+    refcnt: &'static mut [u32],
     /// Per frame: the memory cgroup it is charged to (0: none), from
     /// crate::cgroup::charge_frame.
     owner: &'static mut [usize],
@@ -46,7 +47,7 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
     let top = ram_top.min(max_phys);
     let nframes = (top / PAGE_SIZE as u64) as usize;
     let words = nframes.div_ceil(64);
-    let owner_off = align_up((words * 8 + nframes * 2) as u64, 8);
+    let owner_off = align_up((words * 8 + nframes * 4) as u64, 8);
     let meta_bytes = align_up(owner_off + nframes as u64 * 8, PAGE_SIZE as u64);
     // Find a RAM spot for metadata not overlapping reserved ranges.
     let overlaps = |s: u64, e: u64| reserved.iter().any(|&(rs, re)| s < re && rs < e);
@@ -65,7 +66,7 @@ pub fn init(mm: &[pvh::MemmapEntry], reserved: &[(u64, u64)]) {
     let meta = meta.expect("no room for frame metadata");
     let bitmap = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(meta) as *mut u64, words) };
     let refcnt = unsafe {
-        core::slice::from_raw_parts_mut(phys_to_virt(meta + words as u64 * 8) as *mut u16, nframes)
+        core::slice::from_raw_parts_mut(phys_to_virt(meta + words as u64 * 8) as *mut u32, nframes)
     };
     let owner = unsafe {
         core::slice::from_raw_parts_mut(phys_to_virt(meta + owner_off) as *mut usize, nframes)
@@ -265,13 +266,13 @@ pub fn incref(p: u64) {
     let mut g = FA.lock();
     let fa = g.as_mut().unwrap();
     let f = (p / PAGE_SIZE as u64) as usize;
-    fa.refcnt[f] += 1;
+    fa.refcnt[f] = fa.refcnt[f].checked_add(1).expect("frame references");
 }
 
 /// References to a frame; the zero page counts as always shared.
-pub fn refcount(p: u64) -> u16 {
+pub fn refcount(p: u64) -> u32 {
     if is_zero(p) {
-        return u16::MAX;
+        return u32::MAX;
     }
     let g = FA.lock();
     g.as_ref().unwrap().refcnt[(p / PAGE_SIZE as u64) as usize]

@@ -812,7 +812,8 @@ pub fn sys_remap_file_pages(
     let mm = current().mm();
     let mut m = mm.inner.lock();
     let v = m.find(addr).ok_or(EINVAL)?.clone();
-    if !v.shared() || v.file.is_none() {
+    // Nor for one of a file that wasn't opened to write.
+    if !v.shared() || v.file.is_none() || v.vm & VM_NOMAYWRITE != 0 && v.fmode & 2 == 0 {
         return Err(EINVAL);
     }
     let len = if size == 0 {
@@ -827,8 +828,21 @@ pub fn sys_remap_file_pages(
     if m.sealed(addr, end) {
         return Err(EPERM);
     }
-    let flags = (v.flags & !MAP_FIXED_NOREPLACE) | MAP_FIXED;
+    // What may never be done with it stays so.
+    let mut flags = (v.flags & !MAP_FIXED_NOREPLACE) | MAP_FIXED;
+    for (is, flag) in [
+        (v.vm & VM_NOMAYWRITE != 0, MAP_NOMAYWRITE),
+        (v.vm & VM_NOMAYEXEC != 0, MAP_NOMAYEXEC),
+        (v.vm & VM_LOCKED != 0, MAP_LOCKED),
+        (v.fmode & 1 != 0, MAP_FREAD),
+        (v.fmode & 2 != 0, MAP_FWRITE),
+    ] {
+        flags |= if is { flag } else { 0 };
+    }
     m.mmap(addr, len, v.prot, flags, v.file, off, v.name)?;
+    if let Some(l) = v.live {
+        m.set_live(addr, end, &l);
+    }
     Ok(0)
 }
 
