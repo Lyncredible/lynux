@@ -1413,8 +1413,6 @@ impl Stack {
         }
     }
 
-    /// The connections closed by their programs that aren't over, with their
-    /// owners.
     /// SOCK_DESTROY of a connection in TIME-WAIT, or an orphan waiting for
     /// a FIN (tcp_abort of a timewait socket): gone, with nothing sent.
     pub(crate) fn forget_time_wait(
@@ -1435,6 +1433,8 @@ impl Stack {
         }
     }
 
+    /// The connections closed by their programs that aren't over, with their
+    /// owners.
     pub(crate) fn orphans(
         &self,
         v6: bool,

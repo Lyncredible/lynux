@@ -310,8 +310,9 @@ struct Inner {
     groups: u64,
     /// Datagrams, with the group each was for (0: none).
     rx: VecDeque<(Vec<u8>, u32)>,
-    /// The rest of a dump, queued as the reader makes room (netlink_dump):
-    /// a dump never fails for want of it.
+    /// The rest of a dump, a datagram queued at its start and one more on
+    /// each receive that leaves room (netlink_dump): a dump never fails for
+    /// want of it, and until it is all queued another is EBUSY.
     later: VecDeque<Vec<u8>>,
     /// Notifications were lost: the next receive says ENOBUFS.
     overrun: bool,
@@ -325,20 +326,19 @@ struct Inner {
 }
 
 impl Inner {
-    /// Move what fits of a dump into the queue, at least one datagram once
-    /// it is empty. Whether any moved.
+    /// Queue the next datagram of a dump: at its start, or on a receive
+    /// that leaves the buffer at most half full (netlink_recvmsg). Whether
+    /// one was.
     fn refill(&mut self) -> bool {
-        let mut moved = false;
-        while let Some(d) = self.later.front() {
-            if !self.rx.is_empty() && self.queued + self.reserved + d.len() > RCVBUF {
-                break;
-            }
-            let d = self.later.pop_front().unwrap_or_default();
-            self.queued += d.len();
-            self.rx.push_back((d, 0));
-            moved = true;
+        if !self.rx.is_empty() && self.queued + self.reserved > RCVBUF / 2 {
+            return false;
         }
-        moved
+        let Some(d) = self.later.pop_front() else {
+            return false;
+        };
+        self.queued += d.len();
+        self.rx.push_back((d, 0));
+        true
     }
 }
 
@@ -390,7 +390,6 @@ impl NetlinkSocket {
         Ok(s)
     }
 
-    /// Claim port id `want`, or (0) the process id if free, else a negative one.
     /// The family's multicast groups (netlink_kernel_cfg.groups).
     fn ngroups(&self) -> u32 {
         match self.proto {
@@ -399,6 +398,7 @@ impl NetlinkSocket {
         }
     }
 
+    /// Claim port id `want`, or (0) the process id if free, else a negative one.
     fn bind_pid(&self, i: &mut Inner, want: u32) -> KResult<()> {
         if i.pid != 0 {
             return if want == 0 || want == i.pid {
@@ -459,11 +459,12 @@ impl NetlinkSocket {
             .collect();
         {
             let mut i = self.inner.lock();
-            if dump || !i.later.is_empty() {
-                // In order, after any dump still being read.
+            if dump {
                 i.later.extend(dgrams);
                 i.refill();
             } else {
+                // Acks and errors go at once, ahead of the rest of a dump
+                // (netlink_unicast).
                 let n: usize = dgrams.iter().map(|m| m.len()).sum();
                 // Charges for datagrams still to come count too.
                 if i.queued + i.reserved + n > RCVBUF {
@@ -536,8 +537,9 @@ impl NetlinkSocket {
             (i.pid, i.opts)
         };
         let mut off = 0;
-        let mut out = Vec::new();
         while off + 16 <= buf.len() {
+            // Each request's replies are queued before the next runs.
+            let mut out = Vec::new();
             let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
             if len < 16 || off + len > buf.len() {
                 break;
@@ -562,6 +564,14 @@ impl NetlinkSocket {
                     _ => route(&self.ns, &h, &m[16..], strict, &mut r),
                 };
                 let dump = matches!(res, Ok(Done::Dump(..)));
+                // netlink_dump_start: one dump at a time.
+                let res = match dump && !self.inner.lock().later.is_empty() {
+                    true => {
+                        r.clear();
+                        Err(Fail::from(EBUSY))
+                    }
+                    false => res,
+                };
                 if let Ok(Done::Dump(flags, f)) = &res {
                     r.push(done(&h, *flags, f.as_ref(), opts));
                 }
@@ -575,8 +585,9 @@ impl NetlinkSocket {
                 }
             }
             off += len.next_multiple_of(4);
+            self.queue(out)?;
         }
-        self.queue(out)
+        Ok(())
     }
 }
 

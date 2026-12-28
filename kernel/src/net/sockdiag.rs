@@ -204,6 +204,14 @@ fn inet(
     Ok(Done::Dump(0, None))
 }
 
+/// An address with a v4-mapped IPv6 one as IPv4.
+fn unmap(a: IpAddress) -> IpAddress {
+    match a {
+        IpAddress::Ipv6(x) => x.to_ipv4_mapped().map_or(a, IpAddress::Ipv4),
+        a => a,
+    }
+}
+
 fn family(v6: bool) -> u8 {
     if v6 { AF_INET6 } else { AF_INET }
 }
@@ -612,14 +620,18 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
     let socks = full_socks(ns, tcp);
     // inet_sk_bound_dev_eq: a socket bound to a device only for it.
     let dev_ok = |f: &Full| f.head.ifindex == 0 || f.head.ifindex == r.ifindex;
+    // An IPv6 socket's IPv4 addresses are its v4-mapped ones.
+    let same = |a: IpAddress, b: IpAddress| a == b || unmap(a) == unmap(b);
     let local_ok = |f: &Full| {
         f.head.local.port == me.port
-            && (f.head.local.addr == me.addr || f.head.local.addr.is_unspecified())
+            && (same(f.head.local.addr, me.addr) || f.head.local.addr.is_unspecified())
             && dev_ok(f)
     };
+    let remote_set = |f: &Full| !f.head.remote.addr.is_unspecified();
     // The best match, scored as compute_score: its own address over the
-    // wildcard, a device over none, and for an IPv4 lookup, IPv4 sockets
-    // before IPv6 ones that take IPv4 too (not IPV6_V6ONLY).
+    // wildcard, a device over none, for UDP a connected socket over one not,
+    // and for an IPv4 lookup, IPv4 sockets before IPv6 ones that take IPv4
+    // too (not IPV6_V6ONLY).
     let pick = |want: &dyn Fn(&Full) -> bool| {
         let mut best: Option<(u32, Arc<InetSocket>, u64)> = None;
         for s in &socks {
@@ -628,9 +640,17 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
             if !fam_ok || !want(&f) {
                 continue;
             }
-            let score = (f.head.local.addr == me.addr) as u32 * 4
-                + (f.head.ifindex != 0) as u32 * 2
-                + (f.d.v6 == v6) as u32;
+            let own = same(f.head.local.addr, me.addr) as u32 * 4;
+            let score = match tcp {
+                true => own + 1 + (f.head.ifindex != 0) as u32 + (f.d.v6 == v6) as u32,
+                false => {
+                    own + 1
+                        + (f.d.v6 == v6) as u32
+                        + remote_set(&f) as u32 * 4
+                        + (f.head.remote.port != 0) as u32 * 4
+                        + (f.head.ifindex != 0) as u32 * 4
+                }
+            };
             if best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, s.clone(), f.head.cookie));
             }
@@ -641,12 +661,18 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
         // Not a socket only bound: Linux keeps those in the bind hash alone.
         true => pick(&|f| {
             !matches!(f.d.state, TCP_LISTEN | TCP_CLOSE)
-                && f.head.local == me
-                && f.head.remote == peer
+                && f.head.local.port == me.port
+                && f.head.remote.port == peer.port
+                && same(f.head.local.addr, me.addr)
+                && same(f.head.remote.addr, peer.addr)
                 && dev_ok(f)
         })
         .or_else(|| pick(&|f| f.d.state == TCP_LISTEN && local_ok(f))),
-        false => pick(&|f| local_ok(f) && (f.head.remote.port == 0 || f.head.remote == peer)),
+        false => pick(&|f| {
+            local_ok(f)
+                && (!remote_set(f) || same(f.head.remote.addr, peer.addr))
+                && (f.head.remote.port == 0 || f.head.remote.port == peer.port)
+        }),
     };
     if let Some((s, cookie)) = found {
         return if cookie_ok(cookie) {

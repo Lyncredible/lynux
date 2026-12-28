@@ -139,8 +139,9 @@ the added address).
   TIME-WAIT, and disconnects a UDP one. Errors as Linux: EINVAL for short
   requests, families past AF_MAX, bad bytecode and DCCPDIAG_GETSOCK, ENOENT
   for other families and protocols (MPTCP too), ESTALE for a UDP cookie that
-  doesn't match. A dump bigger than the receive buffer is queued as it is
-  read, as netlink_dump, rtnetlink's too. sock_diag sockets need
+  doesn't match. A dump is queued a datagram at a time as it is read, as
+  netlink_dump, rtnetlink's too: it never fails for want of room, and
+  another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
