@@ -51,11 +51,12 @@ static volatile int kpid;
 static int adj(void *x) { long how = (long)x; if (how & 1) oom(getpid(), "300"); kpid = getpid(), step = 1; if (how & 2) _exit(0); until(2); _exit(0); }
 static int borrower(void *x) { clone(adj, sk + 30000, CLONE_VM | CLONE_VFORK | SIGCHLD, x); if ((long)x & 2) step = 1, until(2); _exit(0); }
 // A program of one page that may be written and executed, and exits with 7.
-static void tiny(const char *f, int fl) {
-    struct { Elf64_Ehdr h; Elf64_Phdr p; unsigned char code[16]; } x = {0};
+static void tiny(const char *f, int fl, int bss) {
+    struct { Elf64_Ehdr h; Elf64_Phdr p, q; unsigned char code[16]; } x = {0};
     memcpy(x.h.e_ident, ELFMAG, 4), x.h.e_ident[4] = 2, x.h.e_ident[5] = 1, x.h.e_ident[6] = 1, x.h.e_type = ET_EXEC, x.h.e_machine = EM_X86_64, x.h.e_version = 1;
-    x.h.e_entry = 0x10000000 + (long)((char *)x.code - (char *)&x), x.h.e_phoff = sizeof x.h, x.h.e_ehsize = sizeof x.h, x.h.e_phentsize = sizeof x.p, x.h.e_phnum = 1;
-    x.p = (Elf64_Phdr){PT_LOAD, fl, 0, 0x10000000, 0x10000000, sizeof x, sizeof x, 4096}; memcpy(x.code, "\xbf\x07\0\0\0\xb8\x3c\0\0\0\x0f\x05", 12);
+    x.h.e_entry = 0x10000000 + (long)((char *)x.code - (char *)&x), x.h.e_phoff = sizeof x.h, x.h.e_ehsize = sizeof x.h, x.h.e_phentsize = sizeof x.p, x.h.e_phnum = bss ? 2 : 1;
+    x.p = (Elf64_Phdr){PT_LOAD, fl, 0, 0x10000000, 0x10000000, sizeof x, sizeof x, 4096}; x.q = (Elf64_Phdr){PT_LOAD, 7, 0, 0x10010000, 0x10010000, 0, 4096, 4096}; if (bss > 1) x.q = x.p, x.q.p_flags = 7, x.q.p_vaddr = 0x10010000, x.q.p_filesz = 16, x.q.p_memsz = 9000;
+    memcpy(x.code, "\xbf\x07\0\0\0\xb8\x3c\0\0\0\x0f\x05", 12);
     int o = open(f, O_CREAT | O_WRONLY, 0755); write(o, &x, sizeof x), close(o);
 }
 int main(int c, char **v) {
@@ -91,14 +92,15 @@ int main(int c, char **v) {
         }
         waitpid(u, &st, 0);
     }
-    puts("case: no new executable memory, by other ways"), fflush(stdout); mkdir("/tmp", 0777), tiny("/tmp/rwx", 7), tiny("/tmp/rx", 5), tiny("/tmp/wx", 3);
+    puts("case: no new executable memory, by other ways"), fflush(stdout); mkdir("/tmp", 0777), tiny("/tmp/rwx", 7, 0), tiny("/tmp/rx", 5, 0), tiny("/tmp/wx", 3, 0), tiny("/tmp/bss", 5, 1), tiny("/tmp/data", 5, 2);
     for (int j = 0; j < 3; j++) {
         int u = fork(); if (!u) {
             int id = shmget(IPC_PRIVATE, 8192, 0777 | IPC_CREAT); if (j) prctl(PR_SET_MDWE, j == 1 ? 1 : 3, 0, 0, 0); static const char *const w[] = {"off", "on", "on, not inherited"}; printf("  %s:", w[j]);
             static const struct { const char *n; int f; } a[] = {{"rw", 0}, {"rwx", SHM_EXEC}, {"rx", SHM_EXEC | SHM_RDONLY}};
             for (int i = 0; i < 3; i++) { void *p = shmat(id, 0, a[i].f); printf(" shmat %s %s", a[i].n, p == (void *)-1 ? strerrorname_np(errno) : "ok"); if (p != (void *)-1) printf(" then exec %s", oks(E(mprotect(p, 4096, 5)))); }
-            shmctl(id, IPC_RMID, 0); static const char *const f[] = {"/tmp/rwx", "/tmp/rx", "/tmp/wx"}; fflush(stdout);
-            for (int i = 0; i < 3; i++) { int k = fork(); if (!k) execl(f[i], "x", NULL), printf(" (%m)"), fflush(stdout), _exit(1); waitpid(k, &st, 0), printf(" program %s %s %d", f[i] + 5, WIFEXITED(st) ? "exits" : "killed", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st)), fflush(stdout); }
+            void *at = mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); printf(" at a mapping %s", shmat(id, at, SHM_EXEC) == (void *)-1 ? strerrorname_np(errno) : "ok"); printf(" replacing it %s", shmat(id, at, SHM_EXEC | SHM_REMAP) == (void *)-1 ? strerrorname_np(errno) : "ok"); printf(" unaligned %s", shmat(id, at + 5, SHM_EXEC) == (void *)-1 ? strerrorname_np(errno) : "ok"); printf(" too high %s", shmat(id, (void *)0x7ffffffff000, SHM_EXEC) == (void *)-1 ? strerrorname_np(errno) : "ok"); munmap(at, 4096); printf(" then there %s", oks(E(msync(at, 4096, MS_ASYNC))));
+            shmctl(id, IPC_RMID, 0); static const char *const f[] = {"/tmp/rwx", "/tmp/rx", "/tmp/wx", "/tmp/bss", "/tmp/data"}; fflush(stdout);
+            for (int i = 0; i < 5; i++) { int k = fork(); if (!k) execl(f[i], "x", NULL), printf(" (%m)"), fflush(stdout), _exit(1); waitpid(k, &st, 0), printf(" program %s %s %d", f[i] + 5, WIFEXITED(st) ? "exits" : "killed", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st)), fflush(stdout); }
             void *p = mmap(0, 4096, 7, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); printf(", mmap rwx %s", p == (void *)-1 ? strerrorname_np(errno) : "ok"); p = mmap(0, 4096, 5, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); printf(" rx %s", p == (void *)-1 ? strerrorname_np(errno) : "ok"); printf(" rx to rx %s", oks(E(mprotect(p, 4096, 5)))); printf(" rx to rwx %s\n", oks(E(mprotect(p, 4096, 7)))); fflush(stdout), _exit(0);
         }
         waitpid(u, &st, 0);

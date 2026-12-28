@@ -947,10 +947,10 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
                 return Err(EINVAL);
             };
             let privileged = crate::task::cred::capable(24); // CAP_SYS_RESOURCE
+            let _one = task::OOM_ADJ.lock();
             if v < p.oom_score_adj_min.load(Relaxed) && !privileged {
                 return Err(EACCES);
             }
-            let _one = task::OOM_ADJ.lock();
             let set = |p: &Process| {
                 p.oom_score_adj.store(v, Relaxed);
                 if privileged && !legacy {
@@ -960,7 +960,10 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
             set(&p);
             // And all that share its memory, but for a vfork child, which is
             // about to exec, and one that has ended.
-            let shares = |p: &Process| p.main_thread().is_some_and(|t| t.vfork_done.load(Relaxed));
+            let shares = |p: &Process| {
+                let threads = p.threads.lock();
+                threads.first().is_some_and(|t| t.vfork_done.load(Relaxed))
+            };
             if shares(&p) {
                 let attrs = p.mem_attrs();
                 for q in task::all_processes() {
