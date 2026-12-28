@@ -26,7 +26,7 @@ static void setup(int how) {
     mmap((void *)A, 4096, 3, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0); *(char *)A = 'a';
     if (how != 1) mmap((void *)(A + 4096), 4096, 1, MAP_PRIVATE | MAP_FIXED, ro, 0), *(volatile char *)(A + 4096);
     mmap((void *)(A + 8192), 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0), *(char *)(A + 8192) = 'c', *(char *)(A + 12288) = 'd';
-    if (how == 2) mseal((void *)(A + 8192), 4096, 0);
+    if (how == 2) syscall(462, A + 8192, 4096, 0); // mseal
 }
 static void one(const char *what, int how, ul at, ul ol, ul nl, int fl, ul to) {
     fflush(stdout); int st, k = fork(); if (k) { waitpid(k, &st, 0); if (st) printf("    status %x\n", st); return; }
