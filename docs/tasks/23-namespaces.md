@@ -146,21 +146,34 @@ the added address).
 - [x] Raw sockets over sock_diag (raw_diag, for `ss -w`): IPPROTO_RAW as
   the protocol lists every raw socket of the family, whatever its state,
   with INET_DIAG_PROTOCOL; a lookup by sdiag_raw_protocol and addresses
-  (no cookie check); SOCK_DESTROY (raw_abort) gives ECONNABORTED,
-  disconnects it, and takes it out of the table, so it receives nothing
-  more and isn't listed.
+  (no cookie check); SOCK_DESTROY (raw_abort) gives ECONNABORTED and
+  disconnects it. As on Linux, a raw socket's disconnect (connect to
+  AF_UNSPEC) drops its addresses and takes it out of the table for good:
+  it receives nothing more, hears no ICMP errors and isn't listed.
+- [x] AF_UNIX over sock_diag (unix_diag), for `ss -x`: dumps by state
+  (datagram sockets another connected to are ESTABLISHED, as Linux), lookups
+  by inode and cookie (EINVAL for inode 0, ESTALE for a cookie that doesn't
+  match), and NAME, VFS, PEER, ICONS, RQLEN, MEMINFO, SHUTDOWN and UID.
+  Connections not yet accepted have no inode, as on Linux. SOCK_DESTROY is
+  EOPNOTSUPP. With it, as Linux: a listen backlog takes one connection past
+  it, capped by somaxconn; listen on an unbound socket is EINVAL; connecting
+  to a datagram socket connected elsewhere is EPERM; an accepted socket is
+  owned by who accepted it.
+- Limits on unix_diag: reconnecting a datagram socket keeps what it had
+  received (Linux drops it and resets the old peer), and fstat of a unix
+  socket shows uid 0.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
-  AF_UNIX, netlink or packet sockets (`ss -x` and `ss -0` use /proc/net),
-  and the caller's credentials are checked, not the opener's.
+  netlink or packet sockets (`ss -0` uses /proc/net), and the caller's
+  credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat`, `sockdiag`, `rawdiag` (C; also pass on real
-Linux, the last two with its diag modules), `ns-tools` (`ss -tlnp` outside
-and in new namespaces).
+Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag` (C; also pass
+on real Linux, the last three with its diag modules), `ns-tools` (`ss -tlnp`
+outside and in new namespaces).
 
 ## Part 7: time namespaces
 
