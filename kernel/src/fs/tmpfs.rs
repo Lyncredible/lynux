@@ -404,6 +404,18 @@ impl TmpNode {
         }
     }
 
+    /// If this is a directory, nothing can be made in it from now on;
+    /// ENOTEMPTY if there is something.
+    fn remove_dir(&self) -> KResult<()> {
+        if let Data::Dir { entries, .. } = &*self.data.lock() {
+            if !entries.is_empty() {
+                return Err(ENOTEMPTY);
+            }
+            self.meta.lock().nlink = 0;
+        }
+        Ok(())
+    }
+
     /// Rename or exchange. Both directories stay locked throughout, so
     /// nobody finds a name missing.
     fn move_entry(
@@ -411,8 +423,9 @@ impl TmpNode {
         name: &str,
         newdir: &Arc<dyn Node>,
         newname: &str,
-        exchange: bool,
+        how: Move,
     ) -> KResult<()> {
+        let exchange = matches!(how, Move::Exchange);
         self.check_mutable()?;
         let nd = downcast(newdir).ok_or(EXDEV)?;
         if nd.dev != self.dev {
@@ -445,6 +458,9 @@ impl TmpNode {
             Data::Dir { entries, .. } => entries.get(n).cloned(),
             _ => None,
         };
+        if nd.meta.lock().nlink == 0 {
+            return Err(ENOENT); // removed
+        }
         src = get(from, name).ok_or(ENOENT)?;
         dst = get(to.as_deref().unwrap_or(from), newname);
         let src_dir = src.kind() == Kind::Dir;
@@ -462,19 +478,18 @@ impl TmpNode {
             Some(_) if exchange => {}
             Some(_) if src_dir && !dst_dir => return Err(ENOTDIR),
             Some(_) if !src_dir && dst_dir => return Err(EISDIR),
-            Some(d) => {
-                if let Data::Dir { entries, .. } = &*d.data.lock()
-                    && !entries.is_empty()
-                {
-                    return Err(ENOTEMPTY);
-                }
-            }
+            Some(d) => d.remove_dir()?,
             None => {}
         }
         if let Data::Dir { entries, order, .. } = &mut *from {
             match &dst {
                 Some(d) if exchange => {
                     entries.insert(name.to_string(), d.clone());
+                    order.insert(name.to_string(), link_seq());
+                }
+                _ if let Move::Whiteout(w) = &how => {
+                    entries.insert(name.to_string(), w.clone());
+                    order.insert(name.to_string(), link_seq());
                 }
                 _ => {
                     entries.remove(name);
@@ -484,9 +499,7 @@ impl TmpNode {
         }
         if let Data::Dir { entries, order, .. } = to.unwrap_or(from) {
             entries.insert(newname.to_string(), src.clone());
-            if !exchange {
-                order.insert(newname.to_string(), link_seq());
-            }
+            order.insert(newname.to_string(), link_seq());
         }
         // `n` goes from `a` to `b`.
         let moved = |n: &TmpNode, a: &TmpNode, b: &TmpNode| {
@@ -594,6 +607,13 @@ pub struct SbOpts {
     pub uid: u32,
     pub gid: u32,
     pub inode64: bool,
+}
+
+enum Move {
+    Plain,
+    Exchange,
+    /// Leaving this one in the old place.
+    Whiteout(Arc<TmpNode>),
 }
 
 /// Held by renames, the only ones to change a directory's parent and to
@@ -1149,6 +1169,9 @@ impl Node for TmpNode {
             if name.len() > 255 {
                 return Err(ENAMETOOLONG);
             }
+            if self.meta.lock().nlink == 0 {
+                return Err(ENOENT); // removed
+            }
             charge_inode(self.dev)?;
             let n = TmpNode::new(self.dev, kind, mode, rdev, self.me.clone(), self.sysfs);
             self.inherit_flags(&n);
@@ -1210,6 +1233,9 @@ impl Node for TmpNode {
             if entries.contains_key(name) {
                 return Err(EEXIST);
             }
+            if self.meta.lock().nlink == 0 {
+                return Err(ENOENT); // removed
+            }
             entries.insert(name.to_string(), t.arc());
             order.insert(name.to_string(), link_seq());
         }
@@ -1236,19 +1262,13 @@ impl Node for TmpNode {
             if !dir && is_dir {
                 return Err(EISDIR);
             }
-            if is_dir
-                && let Data::Dir { entries: e, .. } = &*v.data.lock()
-                && !e.is_empty()
-            {
-                return Err(ENOTEMPTY);
-            }
+            v.remove_dir()?;
             entries.remove(name);
             order.remove(name);
             v
         };
         if dir {
             self.meta.lock().nlink -= 1;
-            victim.meta.lock().nlink = 0;
         } else {
             let mut m = victim.meta.lock();
             m.nlink = m.nlink.saturating_sub(1);
@@ -1258,11 +1278,25 @@ impl Node for TmpNode {
     }
 
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
-        self.move_entry(name, newdir, newname, false)
+        self.move_entry(name, newdir, newname, Move::Plain)
     }
 
     fn exchange(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
-        self.move_entry(name, newdir, newname, true)
+        self.move_entry(name, newdir, newname, Move::Exchange)
+    }
+
+    fn rename_whiteout(
+        &self,
+        name: &str,
+        newdir: &Arc<dyn Node>,
+        newname: &str,
+    ) -> KResult<Arc<dyn Node>> {
+        self.check_mutable()?;
+        charge_inode(self.dev)?;
+        let w = TmpNode::new(self.dev, Kind::CharDev, 0, 0, self.me.clone(), self.sysfs);
+        self.inherit_flags(&w);
+        self.move_entry(name, newdir, newname, Move::Whiteout(w.clone()))?;
+        Ok(w)
     }
 
     /// tmpfs lists newest entries first; sysfs (kernfs) by name hash.
@@ -1271,6 +1305,9 @@ impl Node for TmpNode {
         let Data::Dir { entries, order, .. } = &*d else {
             return Err(ENOTDIR);
         };
+        if self.meta.lock().nlink == 0 {
+            return Err(ENOENT); // removed
+        }
         Ok(entries
             .iter()
             .map(|(k, v)| DirEntry {

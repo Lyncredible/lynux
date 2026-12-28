@@ -124,4 +124,7 @@ CPU clocks for timer_create) are task 108.
   tmpfs replaces its target without a moment when neither is there, and
   mount points can't be renamed or removed (EBUSY). Test: `renexch` (matches
   Linux).
-- [ ] RENAME_WHITEOUT makes the whiteout after the rename, not in one step.
+- [x] RENAME_WHITEOUT makes the whiteout in the same step.
+- [ ] A rename on ext doesn't check the limit on a directory's links (EMLINK).
+- [ ] A file with a mount on it is known by its path: after its directory is
+  renamed it can be removed.

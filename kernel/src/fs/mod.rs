@@ -432,6 +432,16 @@ pub trait Node: Send + Sync {
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
         Err(ENOTDIR)
     }
+    /// Rename, leaving a whiteout (a 0:0 character device) in the old place:
+    /// returned.
+    fn rename_whiteout(
+        &self,
+        name: &str,
+        newdir: &Arc<dyn Node>,
+        newname: &str,
+    ) -> KResult<Arc<dyn Node>> {
+        Err(EINVAL)
+    }
     /// Swap `name` here and `newdir/newname` (RENAME_EXCHANGE).
     fn exchange(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
         Err(EPERM)

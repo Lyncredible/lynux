@@ -2586,6 +2586,8 @@ impl Ext {
     }
 
     fn set_dotdot(&mut self, dir: u32, parent: u32) -> KResult<()> {
+        // An index's root has its checksum elsewhere.
+        self.clear_index(dir)?;
         let e = self.find(dir, "..")?.ok_or(EIO)?;
         let b = self.bmap(dir, e.lb, false)?;
         let mut blk = self.bread(b)?;
@@ -3113,6 +3115,86 @@ impl Inode {
         }
         Ok(())
     }
+    /// Rename, leaving a whiteout if `whiteout`: returned.
+    fn move_entry(
+        &self,
+        name: &str,
+        newdir: &Arc<dyn Node>,
+        newname: &str,
+        whiteout: bool,
+    ) -> KResult<Option<Arc<dyn Node>>> {
+        let nd = self.child(newdir)?;
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        Self::dir_check(&mut e, nd)?;
+        if e.ro {
+            return Err(EROFS);
+        }
+        if e.links(nd)? == 0 {
+            return Err(ENOENT); // removed
+        }
+        let src = e.find(self.ino, name)?.ok_or(ENOENT)?;
+        let kind = e.kind(src.ino)?;
+        let is_dir = kind == Kind::Dir;
+        // Refuse moving a directory into its own subtree.
+        if is_dir && nd != self.ino && e.is_below(nd, src.ino)? {
+            return Err(EINVAL);
+        }
+        let dst = e.find(nd, newname)?;
+        if let Some(dst) = &dst {
+            if dst.ino == src.ino {
+                return Ok(None);
+            }
+            let dkind = e.kind(dst.ino)?;
+            if is_dir && dkind != Kind::Dir {
+                return Err(ENOTDIR);
+            }
+            if !is_dir && dkind == Kind::Dir {
+                return Err(EISDIR);
+            }
+            if dkind == Kind::Dir && !e.is_empty_dir(dst.ino)? {
+                return Err(ENOTEMPTY);
+            }
+        }
+        // Before anything changes: it may be out of space.
+        let white = match whiteout {
+            true => {
+                let w = e.new_inode(self.ino, Kind::CharDev, 0, 0, 0)?;
+                p16(e.raw(w)?, I_LINKS, 1);
+                e.iwrite(w)?;
+                Some(w)
+            }
+            false => None,
+        };
+        if let Some(dst) = dst {
+            let dir = e.kind(dst.ino)? == Kind::Dir;
+            e.set_entry(nd, &dst, src.ino, kind)?;
+            if dir {
+                e.links_add(nd, -1)?;
+                e.iwrite(nd)?;
+            }
+            self.drop_link(&mut e, dst.ino, dir)?;
+        } else if let Err(err) = e.add_entry(nd, newname, src.ino, kind) {
+            if let Some(w) = white {
+                let _ = e.free_inode(w);
+                e.idata.remove(&w);
+            }
+            return Err(err);
+        }
+        // The old entry may have moved if both names live in the same directory.
+        let src2 = e.find(self.ino, name)?.ok_or(EIO)?;
+        match white {
+            Some(w) => e.set_entry(self.ino, &src2, w, Kind::CharDev)?,
+            None => e.remove_entry(self.ino, &src2)?,
+        }
+        if is_dir && nd != self.ino {
+            e.moved(src.ino, self.ino, nd)?;
+        }
+        e.touch(src.ino, false, true)?;
+        e.iwrite(src.ino)?;
+        Ok(white.map(|w| self.fs.iget(&e, w) as Arc<dyn Node>))
+    }
+
     /// Drop one link to `ino`; frees it now if unreferenced, else when last closed.
     fn drop_link(&self, e: &mut Ext, ino: u32, dir: bool) -> KResult<()> {
         e.links_add(ino, if dir { -2 } else { -1 })?;
@@ -3463,6 +3545,9 @@ impl Node for Inode {
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
         let mut e = self.ext();
         Self::dir_check(&mut e, self.ino)?;
+        if e.links(self.ino)? == 0 {
+            return Err(ENOENT); // removed
+        }
         let ents = e.dir_entries(self.ino)?;
         let bs = e.bs as u64;
         let mut v = Vec::with_capacity(ents.len());
@@ -3557,7 +3642,7 @@ impl Node for Inode {
                 return Err(EROFS);
             }
             if e.links(self.ino)? == 0 {
-                return Err(ENOENT);
+                return Err(EPERM); // removed
             }
             // Link count 0: freed when the last reference goes.
             let ino = e.new_inode(self.ino, Kind::File, mode, 0, 0)?;
@@ -3686,51 +3771,16 @@ impl Node for Inode {
     }
 
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
-        let nd = self.child(newdir)?;
-        let mut e = self.ext();
-        Self::dir_check(&mut e, self.ino)?;
-        Self::dir_check(&mut e, nd)?;
-        if e.ro {
-            return Err(EROFS);
-        }
-        let src = e.find(self.ino, name)?.ok_or(ENOENT)?;
-        let kind = e.kind(src.ino)?;
-        let is_dir = kind == Kind::Dir;
-        // Refuse moving a directory into its own subtree.
-        if is_dir && nd != self.ino && e.is_below(nd, src.ino)? {
-            return Err(EINVAL);
-        }
-        if let Some(dst) = e.find(nd, newname)? {
-            if dst.ino == src.ino {
-                return Ok(());
-            }
-            let dkind = e.kind(dst.ino)?;
-            if is_dir && dkind != Kind::Dir {
-                return Err(ENOTDIR);
-            }
-            if !is_dir && dkind == Kind::Dir {
-                return Err(EISDIR);
-            }
-            if dkind == Kind::Dir && !e.is_empty_dir(dst.ino)? {
-                return Err(ENOTEMPTY);
-            }
-            e.set_entry(nd, &dst, src.ino, kind)?;
-            if dkind == Kind::Dir {
-                e.links_add(nd, -1)?;
-                e.iwrite(nd)?;
-            }
-            self.drop_link(&mut e, dst.ino, dkind == Kind::Dir)?;
-        } else {
-            e.add_entry(nd, newname, src.ino, kind)?;
-        }
-        // The old entry may have moved if both names live in the same directory.
-        let src2 = e.find(self.ino, name)?.ok_or(EIO)?;
-        e.remove_entry(self.ino, &src2)?;
-        if is_dir && nd != self.ino {
-            e.moved(src.ino, self.ino, nd)?;
-        }
-        e.touch(src.ino, false, true)?;
-        e.iwrite(src.ino)
+        self.move_entry(name, newdir, newname, false).map(drop)
+    }
+
+    fn rename_whiteout(
+        &self,
+        name: &str,
+        newdir: &Arc<dyn Node>,
+        newname: &str,
+    ) -> KResult<Arc<dyn Node>> {
+        self.move_entry(name, newdir, newname, true)?.ok_or(EINVAL)
     }
 
     /// ext4_cross_rename.

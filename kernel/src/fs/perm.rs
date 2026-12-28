@@ -100,6 +100,25 @@ pub fn cap_fsetid(s: &Stat) -> bool {
     cap_on(CAP_FSETID, s)
 }
 
+/// Whether the caller may make a file in `dir`: its ids must be known to
+/// the filesystem (EOVERFLOW), then as for any change.
+pub fn may_make(dir: &dyn super::Node) -> KResult<()> {
+    let (uid, gid, _) = fs_ids();
+    if !super::path::owner_known(dir, uid, gid) {
+        return Err(EOVERFLOW);
+    }
+    check(dir, MAY_WRITE | MAY_EXEC)
+}
+
+/// Whether the caller may make a name in `dir` (Linux may_create): not in
+/// a removed one.
+pub fn may_create(dir: &dyn super::Node) -> KResult<()> {
+    if dir.stat().nlink == 0 {
+        return Err(ENOENT);
+    }
+    may_make(dir)
+}
+
 /// Before a write or truncate (Linux file_remove_privs): setuid, and
 /// setgid with group execute, cleared unless CAP_FSETID; file
 /// capabilities always removed.
