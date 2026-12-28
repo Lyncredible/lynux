@@ -14,8 +14,8 @@
 - [x] The same on ext: flags on disk enforced, kept and inherited; writes
   through descriptors from before a file became immutable fail too. Test:
   `inodeflags-ext4` (Linux output).
-- [ ] ext: changing the extents flag doesn't convert the file (EOPNOTSUPP,
-  as Linux where it can't); SYNC, DIRSYNC, JOURNAL_DATA and DAX are kept
+- [x] ext: changing the extents flag converts the file, where Linux can (test `extfalloc`).
+- [ ] ext: SYNC, DIRSYNC, JOURNAL_DATA and DAX are kept
   without effect; project ids are refused.
 - [ ] ext4: FIEMAP, FIFREEZE and FITHAW.
 - [x] statfs types of every filesystem, pipes, sockets and anonymous inodes;

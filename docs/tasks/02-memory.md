@@ -28,8 +28,7 @@
   `cutmap`, `cutrace`, `cutexit`).
 - [ ] Shared futexes are known by their page's address, which another page can have later.
 - [x] tmpfs keeps only the pages a file has, so far ones cost nothing; SEEK_DATA and
-  SEEK_HOLE there (test `sparse`). ext files are still told as all data, and have no
-  fallocate modes.
+  SEEK_HOLE there (test `sparse`).
 - [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.
