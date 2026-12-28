@@ -191,3 +191,15 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   interface; which source they get otherwise (test `gonesend`).
 - [ ] What is resent while the address is gone counts in TCP_INFO, and giving up
   is ETIMEDOUT; Linux likely counts none and gives the route's error.
+- [x] Packet socket options PACKET_COPY_THRESH, PACKET_TX_HAS_OFF,
+  PACKET_QDISC_BYPASS (kept), and PACKET_VNET_HDR(_SZ): a virtio_net_hdr
+  before each frame both ways, marking loopback checksums left to do; a
+  sent header's checksum is done at once. A frame from a packet socket keeps
+  its checksum state on loopback (none, or the header's). Test `vnethdr`
+  matches Linux. The getsockopt and setsockopt sweeps (Dec 28) differ from
+  Linux only in values that change from run to run, TCP_REPAIR (EPERM here),
+  IP_MSFILTER on raw sockets, IPv6 option 32 and NETLINK_LIST_MEMBERSHIPS's
+  length.
+- [ ] PACKET_TX_RING (EINVAL for a short request, else ENOPROTOOPT); a header
+  asking for GSO (EINVAL); the header with a receive ring (EINVAL here). A
+  sent frame's checksum is done, where on Linux loopback it stays partial.

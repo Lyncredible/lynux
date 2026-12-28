@@ -15,6 +15,9 @@ pub struct Sent {
     pub prio: u32,
     /// `PacketMeta::train`.
     pub train: (u32, u16),
+    /// A packet socket's frame: its checksum is done (1) or left to do (2,
+    /// a virtio_net_hdr asked); 0 goes by the protocol (`packet::tap`).
+    pub csum: u8,
 }
 
 /// What is known of a received datagram.

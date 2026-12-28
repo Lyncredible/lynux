@@ -1,0 +1,52 @@
+// Packet socket options: PACKET_VNET_HDR(_SZ) headers both ways,
+// PACKET_COPY_THRESH, PACKET_TX_HAS_OFF, PACKET_QDISC_BYPASS, PACKET_TX_RING.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static void say(const char *w, long r) { printf("  %s: %s\n", w, r < 0 ? strerrorname_np(errno) : "ok"); }
+static int geti(int s, int o) { int v = -1; socklen_t l = 4; if (getsockopt(s, SOL_PACKET, o, &v, &l)) return -errno; return v; }
+static void seti(const char *w, int s, int o, int v, int len) { errno = 0; int r = setsockopt(s, SOL_PACKET, o, &v, len); printf("  %s: %s, now %d\n", w, r ? strerrorname_np(errno) : "ok", geti(s, o)); }
+static void head(const char *w, unsigned char *b, int n, int hl) { printf("  %s: %d bytes, header", w, n); for (int i = 0; i < hl; i++) printf(" %02x", b[i]); printf(", ethertype %02x%02x\n", b[hl + 12], b[hl + 13]); }
+static int lo;
+static void drain(int p, const char *w, int hl) { unsigned char b[2048]; for (int i = 0; i < 4; i++) { int n = recv(p, b, sizeof b, MSG_DONTWAIT); if (n < 0) break; head(w, b, n, hl); } }
+int main(void) {
+    setvbuf(stdout, 0, _IOLBF, 0);
+    int l = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "lo"); ioctl(l, SIOCGIFFLAGS, &r); r.ifr_flags |= IFF_UP; ioctl(l, SIOCSIFFLAGS, &r); lo = if_nametoindex("lo");
+    puts("case: options"); int p = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP)), d = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
+    printf("  defaults: vnet %d sz %d thresh %d has_off %d bypass %d\n", geti(p, PACKET_VNET_HDR), geti(p, PACKET_VNET_HDR_SZ), geti(p, PACKET_COPY_THRESH), geti(p, PACKET_TX_HAS_OFF), geti(p, PACKET_QDISC_BYPASS));
+    seti("thresh 5", p, PACKET_COPY_THRESH, 5, 4); seti("thresh, 8 bytes", p, PACKET_COPY_THRESH, 6, 8); seti("thresh, 2 bytes", p, PACKET_COPY_THRESH, 6, 2); seti("thresh -1", p, PACKET_COPY_THRESH, -1, 4);
+    seti("has_off 7", p, PACKET_TX_HAS_OFF, 7, 4); seti("has_off, 8 bytes", p, PACKET_TX_HAS_OFF, 0, 8); seti("bypass 3", p, PACKET_QDISC_BYPASS, 3, 4); seti("bypass, 3 bytes", p, PACKET_QDISC_BYPASS, 0, 3);
+    seti("vnet sz 12", p, PACKET_VNET_HDR_SZ, 12, 4); seti("vnet sz 11", p, PACKET_VNET_HDR_SZ, 11, 4); seti("vnet sz 10", p, PACKET_VNET_HDR_SZ, 10, 8); seti("vnet sz 0", p, PACKET_VNET_HDR_SZ, 0, 4); seti("vnet 5", p, PACKET_VNET_HDR, 5, 4); seti("vnet, 2 bytes", p, PACKET_VNET_HDR, 0, 2); seti("vnet 0", p, PACKET_VNET_HDR, 0, 4);
+    seti("vnet on dgram", d, PACKET_VNET_HDR, 1, 4); seti("vnet sz on dgram", d, PACKET_VNET_HDR_SZ, 10, 4);
+    { int v = 0; errno = 0; say("tx ring, an int", setsockopt(p, SOL_PACKET, PACKET_TX_RING, &v, 4)); }
+    { struct tpacket_req q = {4096, 2, 4096, 2}; int one = 1; seti("vnet before a ring", p, PACKET_VNET_HDR, 1, 4); }
+    puts("case: received");
+    struct sockaddr_ll a = {AF_PACKET, htons(ETH_P_IP), lo}; bind(p, (void *)&a, sizeof a);
+    struct sockaddr_in u4 = {AF_INET, htons(9999), {htonl(0x7f000001)}}; int u = socket(AF_INET, SOCK_DGRAM, 0); bind(u, (void *)&u4, sizeof u4);
+    sendto(l, "hello", 5, 0, (void *)&u4, sizeof u4); drain(p, "udp", 10);
+    int one = 1, ts = socket(AF_INET, SOCK_STREAM, 0); setsockopt(ts, SOL_SOCKET, SO_REUSEADDR, &one, 4); struct sockaddr_in t4 = u4; t4.sin_port = htons(9998); bind(ts, (void *)&t4, sizeof t4); listen(ts, 1); int tc = socket(AF_INET, SOCK_STREAM, 0); connect(tc, (void *)&t4, sizeof t4); usleep(100000); drain(p, "tcp", 10);
+    { unsigned char b[8]; errno = 0; sendto(l, "x", 1, 0, (void *)&u4, sizeof u4); say("a buffer smaller than the header", recv(p, b, 8, MSG_DONTWAIT)); drain(p, "then", 10); }
+    { unsigned char b[30]; sendto(l, "x", 1, 0, (void *)&u4, sizeof u4); int n = recv(p, b, 30, MSG_DONTWAIT | MSG_TRUNC); printf("  truncated: %d\n", n); }
+    seti("vnet sz 12", p, PACKET_VNET_HDR_SZ, 12, 4); sendto(l, "again", 5, 0, (void *)&u4, sizeof u4); drain(p, "udp, 12", 12);
+    seti("vnet sz 10", p, PACKET_VNET_HDR_SZ, 10, 4);
+    puts("case: sent"); { char c[100]; while (recv(u, c, 100, MSG_DONTWAIT) > 0); }
+    unsigned char pk[64] = {0}; memcpy(pk + 22, "\x08\x00", 2); unsigned char ip[] = {0x45, 0, 0, 33, 0, 0, 0x40, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 0x27, 0x0f, 0x27, 0x0f, 0, 13, 0, 0, 'w', 'o', 'r', 'l', 'd'};
+    memcpy(pk + 24, ip, sizeof ip); unsigned s = 0; for (int i = 0; i < 20; i += 2) s += pk[24 + i] << 8 | pk[25 + i]; s = (s & 0xffff) + (s >> 16); s = ~s & 0xffff; pk[34] = s >> 8, pk[35] = s;
+    struct sockaddr_ll to = {AF_PACKET, htons(ETH_P_IP), lo}; char g[100]; int n;
+    n = sendto(p, pk, 24 + sizeof ip, 0, (void *)&to, sizeof to); printf("  no checksum: sent %d\n", n); n = recv(u, g, 100, MSG_DONTWAIT); printf("    udp got %d %.*s\n", n, n > 0 ? n : 0, g);
+    { unsigned ps = 0x7f00 + 0x0001 + 0x7f00 + 0x0001 + 17 + 13; ps = (ps & 0xffff) + (ps >> 16); pk[0] = 1, pk[6] = 34, pk[8] = 6; pk[40] = ps >> 8, pk[41] = ps; n = sendto(p, pk, 24 + sizeof ip, 0, (void *)&to, sizeof to); printf("  checksum asked for: sent %d\n", n); n = recv(u, g, 100, MSG_DONTWAIT); printf("    udp got %d %.*s\n", n, n > 0 ? n : 0, g); }
+    { pk[6] = 60; errno = 0; say("checksum past the end", sendto(p, pk, 24 + sizeof ip, 0, (void *)&to, sizeof to)); pk[0] = 0; }
+    errno = 0; say("shorter than the header", sendto(p, pk, 8, 0, (void *)&to, sizeof to));
+    errno = 0; say("only the header", sendto(p, pk, 10, 0, (void *)&to, sizeof to));
+    drain(p, "seen", 10);
+    puts("TEST PASS vnethdr"); return 0;
+}

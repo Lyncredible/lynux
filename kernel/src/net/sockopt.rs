@@ -255,6 +255,7 @@ impl Opts {
             mark: v(MARK),
             prio: v(PRIORITY),
             train: (0, 0),
+            csum: 0,
         }
     }
     /// IP_TOS became `tos`.
