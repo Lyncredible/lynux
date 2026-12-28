@@ -4,7 +4,7 @@ use crate::arch::TrapFrame;
 use crate::errno::*;
 use crate::fd::FdTable;
 use crate::sync::SpinLock;
-use crate::task::cred::{Looks, Unsafe};
+use crate::task::cred::Unsafe;
 use crate::task::exit::{GROUP_EXEC_WAIT, VFORK_WAIT, exit_group, exit_status, release_vfork};
 use crate::task::signal::{SIGCHLD, SigAction};
 use crate::task::wait::{WaitError, wait_event};
@@ -337,11 +337,11 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             crate::task::cred::enter_ns(&mut p.cred.lock());
         }
         *p.groups.lock() = me.process.groups.lock().clone();
-        let looks = me.process.looks();
-        *p.looks.lock() = if flags & CLONE_VM != 0 {
-            looks
+        let attrs = me.process.mem_attrs();
+        *p.mem_attrs.lock() = if flags & CLONE_VM != 0 {
+            attrs
         } else {
-            Looks::new(me.process.dumpable(), looks.ns.clone())
+            attrs.next(me.process.dumpable(), attrs.ns.clone())
         };
         *p.ns.lock() = child_ns;
         p.oom_score_adj.store(
@@ -360,14 +360,6 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
         }
         p.personality.store(
             me.process.personality.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        p.coredump_filter.store(
-            me.process.coredump_filter.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        p.mm_flags.store(
-            super::prctl::mm_flags_inherited(me.process.mm_flags.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
         parent.children.lock().push(p.clone());
@@ -440,6 +432,8 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
     let mut fpu = switch::FpuState::new();
     fpu.save();
     let child = new_task(kstack, tid, process.clone(), inner, &ctf, fpu);
+    let own = flags & CLONE_VFORK == 0;
+    child.vfork_done.store(own, Ordering::Relaxed);
     child.attrs.inherit(&me.attrs);
     // SCHED_RESET_ON_FORK: the child starts with non-negative nice.
     let reset = me.sched.lock().0 & 0x4000_0000 != 0;
@@ -487,6 +481,18 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             }
             None => crate::cgroup::forked(&me.process, &process, &cgroup),
         }
+    }
+    if flags & (CLONE_VM | CLONE_THREAD | CLONE_VFORK) == CLONE_VM {
+        // It may have been set for all that share the memory since the copy,
+        // which this one is among from here on.
+        let _one = crate::task::OOM_ADJ.lock();
+        let of = |v: &core::sync::atomic::AtomicI32| v.load(Ordering::Relaxed);
+        let (adj, min) = (
+            of(&me.process.oom_score_adj),
+            of(&me.process.oom_score_adj_min),
+        );
+        process.oom_score_adj.store(adj, Ordering::Relaxed);
+        process.oom_score_adj_min.store(min, Ordering::Relaxed);
     }
     drop(new_tid); // named by the task now
     // The namespace's init died, and may have missed this one.
@@ -675,6 +681,11 @@ pub fn sys_execve(
         execfd.is_some(),
         per,
     )?;
+    if img.refused {
+        // Past the point of no return on Linux.
+        super::prctl::force_exit_sig(crate::task::signal::SIGSEGV);
+        return Err(EACCES);
+    }
     // Where a capability lets one look into it, when it isn't dumpable; None:
     // here, and every file of it can be read.
     let mut unread = None;
@@ -843,7 +854,8 @@ fn exec_commit(
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);
             // Its memory may be of a program that can't be read.
-            *me.process.looks.lock() = Looks::new(false, crate::userns::init());
+            let attrs = me.process.mem_attrs().next(false, crate::userns::init());
+            *me.process.mem_attrs.lock() = attrs;
             updated();
             return Ok(());
         };
@@ -867,7 +879,8 @@ fn exec_commit(
     let same = (next.euid, next.egid) == (next.uid, next.gid);
     let dumpable = unread.is_none() && same && !gains;
     let home = unread.unwrap_or_else(crate::userns::current);
-    *me.process.looks.lock() = Looks::new(dumpable, home);
+    let attrs = me.process.mem_attrs().next(dumpable, home);
+    *me.process.mem_attrs.lock() = attrs;
     me.process
         .exit_signal
         .store(crate::task::signal::SIGCHLD, Ordering::Relaxed);

@@ -151,14 +151,18 @@ machine, time or pids are left out).
   parent-death signal (test `capexec`).
 - [x] A process that joins a user namespace it doesn't own becomes undumpable;
   looking into an undumpable one takes CAP_SYS_PTRACE in the namespace its
-  program was started in (`Looks::ns`), whose root owns its files (test `nslook`).
+  program was started in (`MemAttrs::ns`), whose root owns its files (test `nslook`).
 - [x] A tracer can't read or write the memory of a program it may not read, nor
   of one whose ELF interpreter can't be read; an exec that may gain nothing
   lowers the ids only if it would change them (test `unread`).
 - [x] `dumpable` and the namespace that goes with it are the memory's: shared by
-  processes that share that, new in an exec (`cred::Looks`, test `dumpshare`).
+  processes that share that, new in an exec (`cred::MemAttrs`, test `dumpshare`).
 - [x] What a traced process may gain and its tracer read goes by the credentials
   the tracing began with; PTRACE_TRACEME asks that the parent hold the caller's
   capabilities (test `tracecred`).
+- [x] So are MDWE, PR_SET_THP_DISABLE, PR_SET_MEMORY_MERGE and the core dump
+  filter; `oom_score_adj` is set for all processes that share the memory, but
+  not by or for a vfork child or an ended one. MDWE holds for shmat and a
+  program's segments too (test `mmshare`).
 - [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.

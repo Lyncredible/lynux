@@ -159,7 +159,7 @@ pub struct Task {
     ctx_rsp: UnsafeCell<u64>,
     fpu: UnsafeCell<FpuState>,
     pub inner: SpinLock<TaskInner>,
-    /// Set when a vfork child execs or exits.
+    /// False for a vfork child, until it execs or exits.
     pub vfork_done: AtomicBool,
     /// Ending, before all but its PTRACE_EVENT_EXIT stop: it runs no more of
     /// its program.
@@ -553,8 +553,8 @@ pub struct Process {
     /// The parent thread that created it (/proc/PID/task/TID/children).
     pub parent_tid: AtomicU32,
     pub cred: SpinLock<cred::Cred>,
-    /// Who may look into its memory; of all processes that share it.
-    pub looks: SpinLock<Arc<cred::Looks>>,
+    /// Of all processes that share its memory.
+    pub mem_attrs: SpinLock<Arc<cred::MemAttrs>>,
     /// cgroup v2 membership (inherited from the forking process).
     pub cgroup: SpinLock<Arc<crate::cgroup::Cgroup>>,
     /// Supplementary groups (setgroups).
@@ -582,13 +582,8 @@ pub struct Process {
     pub first: SpinLock<Option<Arc<Task>>>,
     /// Process and session keyrings.
     pub keys: SpinLock<crate::keys::ProcKeys>,
-    /// /proc/PID/coredump_filter bits (Linux keeps them in the mm flags;
-    /// kept across fork and exec).
-    pub coredump_filter: AtomicU32,
     /// PR_SET_CHILD_SUBREAPER: adopts orphaned descendants (not inherited).
     pub subreaper: AtomicBool,
-    /// syscall::prctl::MM_* (THP disable, KSM merge-any, MDWE).
-    pub mm_flags: AtomicU32,
     /// PR_TIMER_CREATE_RESTORE_IDS: timer_create takes the id asked for.
     pub timer_restore_ids: AtomicBool,
     /// PR_FUTEX_HASH slots (0: the global hash).
@@ -596,14 +591,14 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn looks(&self) -> Arc<cred::Looks> {
-        self.looks.lock().clone()
+    pub fn mem_attrs(&self) -> Arc<cred::MemAttrs> {
+        self.mem_attrs.lock().clone()
     }
     pub fn dumpable(&self) -> bool {
-        self.looks().dumpable.load(Ordering::Acquire)
+        self.mem_attrs().dumpable.load(Ordering::Acquire)
     }
     pub fn set_dumpable(&self, on: bool) {
-        self.looks().dumpable.store(on, Ordering::Release);
+        self.mem_attrs().dumpable.store(on, Ordering::Release);
     }
     /// Whether it is sure to end (SIGNAL_GROUP_EXIT).
     pub fn ending(&self) -> bool {
@@ -683,7 +678,7 @@ impl Process {
             start_ns: crate::arch::time::monotonic_ns(),
             parent_tid: AtomicU32::new(0),
             cred: SpinLock::new(cred::Cred::default()),
-            looks: SpinLock::new(cred::Looks::new(true, crate::userns::init())),
+            mem_attrs: SpinLock::new(cred::MemAttrs::first()),
             cgroup: SpinLock::new(crate::cgroup::root()),
             groups: SpinLock::new(Vec::new()),
             ns: SpinLock::new(crate::ns::init()),
@@ -697,9 +692,7 @@ impl Process {
             dumping: AtomicBool::new(false),
             first: SpinLock::new(None),
             keys: SpinLock::new(crate::keys::ProcKeys::default()),
-            coredump_filter: AtomicU32::new(0x33),
             subreaper: AtomicBool::new(false),
-            mm_flags: AtomicU32::new(0),
             timer_restore_ids: AtomicBool::new(false),
             futex_slots: AtomicU32::new(0),
         })
@@ -884,6 +877,9 @@ pub fn find_process(pid: u32) -> Option<Arc<Process>> {
     PROCS.lock().get(&pid).and_then(|w| w.upgrade())
 }
 
+/// One change of oom_score_adj, for all that share memory, at a time.
+pub static OOM_ADJ: SpinLock<()> = SpinLock::new(());
+
 pub fn all_processes() -> Vec<Arc<Process>> {
     PROCS.lock().values().filter_map(|w| w.upgrade()).collect()
 }
@@ -923,7 +919,7 @@ pub fn new_task(
         ctx_rsp: UnsafeCell::new(0),
         fpu: UnsafeCell::new(fpu),
         inner: SpinLock::new(inner),
-        vfork_done: AtomicBool::new(false),
+        vfork_done: AtomicBool::new(true),
         parked: AtomicBool::new(false),
         pid_head: Arc::new(crate::epoll::PollHead::new()),
         nowait: AtomicBool::new(false),

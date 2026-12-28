@@ -329,7 +329,8 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
     let mm = t.mm();
     let filter = t
         .process
-        .coredump_filter
+        .mem_attrs()
+        .core_filter
         .load(core::sync::atomic::Ordering::Relaxed);
     let segs: Vec<Seg> = {
         let m = mm.inner.lock();

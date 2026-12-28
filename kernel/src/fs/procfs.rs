@@ -559,7 +559,7 @@ fn dump_owner(pid: u32) -> (u32, u32) {
     let Some(p) = task::find_process(pid) else {
         return (0, 0);
     };
-    let l = p.looks();
+    let l = p.mem_attrs();
     if l.dumpable.load(core::sync::atomic::Ordering::Acquire) {
         let c = *p.cred.lock();
         return (c.euid, c.egid);
@@ -950,9 +950,24 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
             if v < p.oom_score_adj_min.load(Relaxed) && !privileged {
                 return Err(EACCES);
             }
-            p.oom_score_adj.store(v, Relaxed);
-            if privileged && !legacy {
-                p.oom_score_adj_min.store(v, Relaxed);
+            let _one = task::OOM_ADJ.lock();
+            let set = |p: &Process| {
+                p.oom_score_adj.store(v, Relaxed);
+                if privileged && !legacy {
+                    p.oom_score_adj_min.store(v, Relaxed);
+                }
+            };
+            set(&p);
+            // And all that share its memory, but for a vfork child, which is
+            // about to exec, and one that has ended.
+            let shares = |p: &Process| p.main_thread().is_some_and(|t| t.vfork_done.load(Relaxed));
+            if shares(&p) {
+                let attrs = p.mem_attrs();
+                for q in task::all_processes() {
+                    if q.pid != 1 && Arc::ptr_eq(&attrs, &q.mem_attrs()) && shares(&q) {
+                        set(&q);
+                    }
+                }
             }
             Ok(buf.len())
         }),
@@ -2878,7 +2893,7 @@ fn coredump_filter_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
         move || {
             Ok(task::find_process(sel.pid)
                 .filter(|_| sel.thread().is_ok())
-                .map(|p| format!("{:08x}\n", p.coredump_filter.load(Relaxed)).into_bytes())
+                .map(|p| format!("{:08x}\n", p.mem_attrs().core_filter.load(Relaxed)).into_bytes())
                 .unwrap_or_default())
         },
         move |_off, buf| {
@@ -2886,7 +2901,7 @@ fn coredump_filter_file(sel: Sel, ino: u64, mode: u32) -> Arc<dyn Node> {
             let p = task::find_process(sel.pid)
                 .filter(|_| sel.thread().is_ok())
                 .ok_or(ESRCH)?;
-            p.coredump_filter.store(v & 0x1ff, Relaxed);
+            p.mem_attrs().core_filter.store(v & 0x1ff, Relaxed);
             Ok(buf.len())
         },
     )
@@ -3300,7 +3315,7 @@ fn task_dir(sel: Sel) -> Arc<dyn Node> {
                 "ksm_merging_pages" => pidf(ino, mode, || b"0\n".to_vec()),
                 "ksm_stat" => pidf(ino, mode, move || {
                     let any = task::find_process(pid).is_some_and(|p| {
-                        p.mm_flags.load(Relaxed) & crate::syscall::prctl::MM_MERGE_ANY != 0
+                        p.mem_attrs().flags.load(Relaxed) & crate::syscall::prctl::MM_MERGE_ANY != 0
                     });
                     let yn = if any { "yes" } else { "no" };
                     format!("ksm_rmap_items 0\nksm_zero_pages 0\nksm_merging_pages 0\nksm_process_profit 0\nksm_merge_any: {yn}\nksm_mergeable: {yn}\n").into_bytes()

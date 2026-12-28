@@ -20,7 +20,7 @@ pub const SSB_NOEXEC: u32 = 64;
 pub const IB_DISABLE: u32 = 128;
 pub const IB_FORCE: u32 = 256;
 
-// Process::mm_flags (Linux keeps these in the mm; kept across fork and
+// MemAttrs::flags (Linux keeps these in the mm; kept across fork and
 // exec, except MDWE with NO_INHERIT).
 pub const MM_THP_DISABLE: u32 = 1;
 pub const MM_MERGE_ANY: u32 = 2;
@@ -36,12 +36,17 @@ pub fn mm_flags_inherited(old: u32) -> u32 {
     }
 }
 
+/// Whether MDWE holds in the memory of a new program.
+pub fn mdwe_inherited() -> bool {
+    mm_flags_inherited(current().process.mem_attrs().flags.load(Relaxed)) & MM_MDWE != 0
+}
+
 /// Memory-deny-write-execute (PR_SET_MDWE): may a mapping with protection
 /// `old` get `new`? Mappings may not be writable and executable, nor become
 /// executable.
 pub fn mdwe_denies(old: u32, new: u32) -> bool {
     use crate::mm::vm::{PROT_EXEC, PROT_WRITE};
-    current().process.mm_flags.load(Relaxed) & MM_MDWE != 0
+    current().process.mem_attrs().flags.load(Relaxed) & MM_MDWE != 0
         && new & PROT_EXEC != 0
         && (new & PROT_WRITE != 0 || old & PROT_EXEC == 0)
 }
@@ -106,7 +111,7 @@ pub fn user_dispatch(tf: &crate::arch::TrapFrame, nr: u64) -> bool {
 }
 
 /// Kill the process with `sig` whatever its disposition (force_exit_sig).
-fn force_exit_sig(sig: u32) {
+pub fn force_exit_sig(sig: u32) {
     let t = current_arc();
     {
         let mut s = t.process.sig.lock();
@@ -196,9 +201,6 @@ pub fn exec(t: &Task, secure: bool) {
     if secure {
         t.attrs.pdeathsig.store(0, Relaxed);
     }
-    let p = &t.process;
-    p.mm_flags
-        .store(mm_flags_inherited(p.mm_flags.load(Relaxed)), Relaxed);
 }
 
 /// Set this thread's TSC-faulting state on the CPU (and remember it).
@@ -430,15 +432,15 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             // PR_SET_THP_DISABLE
             zero(&[a3, a4, a5])?;
             if a2 != 0 {
-                p.mm_flags.fetch_or(MM_THP_DISABLE, Relaxed);
+                p.mem_attrs().flags.fetch_or(MM_THP_DISABLE, Relaxed);
             } else {
-                p.mm_flags.fetch_and(!MM_THP_DISABLE, Relaxed);
+                p.mem_attrs().flags.fetch_and(!MM_THP_DISABLE, Relaxed);
             }
             Ok(0)
         }
         42 => {
             zero(&[a2, a3, a4, a5])?;
-            Ok((p.mm_flags.load(Relaxed) & MM_THP_DISABLE != 0) as u64)
+            Ok((p.mem_attrs().flags.load(Relaxed) & MM_THP_DISABLE != 0) as u64)
         }
         47 => {
             // PR_CAP_AMBIENT
@@ -541,35 +543,35 @@ pub fn sys_prctl(op: i32, a2: u64, a3: u64, a4: u64, a5: u64) -> KResult<u64> {
             if a2 & !3 != 0 || a2 == 2 {
                 return Err(EINVAL);
             }
-            let cur = mdwe_bits(p.mm_flags.load(Relaxed));
+            let cur = mdwe_bits(p.mem_attrs().flags.load(Relaxed));
             if cur != 0 && cur != a2 {
                 return Err(EPERM);
             }
             if a2 & 2 != 0 {
-                p.mm_flags.fetch_or(MM_MDWE_NO_INHERIT, Relaxed);
+                p.mem_attrs().flags.fetch_or(MM_MDWE_NO_INHERIT, Relaxed);
             }
             if a2 & 1 != 0 {
-                p.mm_flags.fetch_or(MM_MDWE, Relaxed);
+                p.mem_attrs().flags.fetch_or(MM_MDWE, Relaxed);
             }
             Ok(0)
         }
         66 => {
             zero(&[a2, a3, a4, a5])?;
-            Ok(mdwe_bits(p.mm_flags.load(Relaxed)))
+            Ok(mdwe_bits(p.mem_attrs().flags.load(Relaxed)))
         }
         67 => {
             // PR_SET_MEMORY_MERGE (KSM is not implemented: recorded only).
             zero(&[a3, a4, a5])?;
             if a2 != 0 {
-                p.mm_flags.fetch_or(MM_MERGE_ANY, Relaxed);
+                p.mem_attrs().flags.fetch_or(MM_MERGE_ANY, Relaxed);
             } else {
-                p.mm_flags.fetch_and(!MM_MERGE_ANY, Relaxed);
+                p.mem_attrs().flags.fetch_and(!MM_MERGE_ANY, Relaxed);
             }
             Ok(0)
         }
         68 => {
             zero(&[a2, a3, a4, a5])?;
-            Ok((p.mm_flags.load(Relaxed) & MM_MERGE_ANY != 0) as u64)
+            Ok((p.mem_attrs().flags.load(Relaxed) & MM_MERGE_ANY != 0) as u64)
         }
         77 => {
             // PR_TIMER_CREATE_RESTORE_IDS: OFF 0, ON 1, GET 2

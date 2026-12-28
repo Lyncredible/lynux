@@ -481,6 +481,9 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> KResult<u64> {
         s.perm.check(&ns, acc)?;
         (s.node.clone(), s.size, s.perm.key, s.huge)
     };
+    if crate::syscall::prctl::mdwe_denies(prot, prot) {
+        return Err(EACCES);
+    }
     let mm = current().mm();
     let at = {
         let mut m = mm.inner.lock();
