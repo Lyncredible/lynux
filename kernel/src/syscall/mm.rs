@@ -1,6 +1,7 @@
 //! Memory-management syscalls.
 use crate::errno::*;
 use crate::fs::Kind;
+use crate::fs::attr;
 use crate::mm::vm::*;
 use crate::task::current;
 use alloc::string::String;
@@ -506,6 +507,12 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(ENOMEM);
     }
+    let over = if flags & MREMAP_FIXED != 0 {
+        new_len
+    } else {
+        0
+    };
+    m.guard_move_room(old, old + old_len, new_addr, new_addr + over)?;
     let dst = if flags & MREMAP_FIXED != 0 {
         crate::mm::vm::may_map_at(new_addr)?;
         m.unmap(new_addr, new_addr + new_len);
@@ -777,6 +784,7 @@ fn madvise_mm(
         const PUNCH: u32 = 2;
         const KEEP: u32 = 1;
         for (f, off, len) in parts {
+            attr::deny_change(&*f)?;
             f.fallocate(PUNCH | KEEP, off, len)?;
         }
         return end_with;
@@ -805,7 +813,7 @@ fn madvise_mm(
             }
             match advice {
                 MADV_GUARD_INSTALL => m.install_guard(addr, at)?,
-                MADV_GUARD_REMOVE => m.clear_guard(addr, at),
+                MADV_GUARD_REMOVE => m.remove_guard(addr, at)?,
                 _ => {}
             }
             return Err(EINVAL);
@@ -816,7 +824,7 @@ fn madvise_mm(
     } else if advice == MADV_GUARD_INSTALL {
         m.install_guard(addr, end)?;
     } else if advice == MADV_GUARD_REMOVE {
-        m.clear_guard(addr, end);
+        m.remove_guard(addr, end)?;
     } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
         let write = advice == MADV_POPULATE_WRITE;
         let mut a = addr;
@@ -1160,11 +1168,12 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     }
     if onfault == 0 {
         // As Linux, pages that cannot be populated (past EOF) are skipped.
-        m.populate(start, end);
         // But a guard page is an error.
-        if !m.guards_in(start, end).is_empty() {
+        if let Some(&(guard, _)) = m.guards_in(start, end).first() {
+            m.populate(start, guard);
             return Err(ENOMEM);
         }
+        m.populate(start, end);
     }
     Ok(0)
 }

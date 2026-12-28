@@ -73,7 +73,7 @@ pub const VM_NOMAYEXEC: u32 = 131072;
 pub const VM_GUARD: u32 = 262144;
 /// As many separate guarded ranges as an address space may have: they take
 /// kernel memory.
-const MAX_GUARDS: usize = 1 << 20;
+const MAX_GUARDS: usize = 1 << 18;
 
 /// Software PTE bits for soft-dirty tracking: the page was written since
 /// clear_refs 4 (SD), or was write-protected by it to notice that (SDWP).
@@ -867,6 +867,7 @@ impl MmInner {
     /// Whether [start, end) may be unmapped: what cuts a mapping in two needs
     /// room for one more.
     pub fn unmap_room(&self, start: u64, end: u64) -> KResult<()> {
+        self.guard_room(start, end, 1)?;
         match self.find(start) {
             Some(v) if v.start < start && v.end > end => self.room(1),
             _ => Ok(()),
@@ -971,19 +972,41 @@ impl MmInner {
             .collect()
     }
 
-    fn add_guard(&mut self, start: u64, end: u64) -> KResult<()> {
+    /// ENOMEM if taking [start, end) out of a guarded range would leave two
+    /// and there is no room for `n` more.
+    pub fn guard_room(&self, start: u64, end: u64, n: usize) -> KResult<()> {
+        let before = self.guards.range(..start).next_back();
+        if before.is_some_and(|(_, &e)| e > end) && self.guards.len() + n > MAX_GUARDS {
+            return Err(ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// The same for mremap, moving [start, end) over [dst, dst_end).
+    pub fn guard_move_room(&self, start: u64, end: u64, dst: u64, dst_end: u64) -> KResult<()> {
+        self.guard_room(dst, dst_end, 3)?;
+        if self.guards.len() + 3 > MAX_GUARDS && !self.guards_in(start, end).is_empty() {
+            return Err(ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// Guard [start, end); if `limit`, ENOMEM before anything changes when
+    /// there are too many ranges.
+    fn add_guard(&mut self, start: u64, end: u64, limit: bool) -> KResult<()> {
         let (mut s, mut e) = (start, end);
-        if let Some((&a, &b)) = self.guards.range(..=s).next_back()
-            && b >= s
-        {
+        let before = self.guards.range(..=s).next_back();
+        let before = before.map(|(&a, &b)| (a, b)).filter(|&(_, b)| b >= s);
+        let joins = before.is_some() || self.guards.range(s..=e).next().is_some();
+        if limit && !joins && self.guards.len() >= MAX_GUARDS {
+            return Err(ENOMEM);
+        }
+        if let Some((a, b)) = before {
             (s, e) = (a, e.max(b));
         }
         while let Some((&a, &b)) = self.guards.range(s..=e).next() {
             e = e.max(b);
             self.guards.remove(&a);
-        }
-        if self.guards.len() >= MAX_GUARDS {
-            return Err(ENOMEM);
         }
         self.guards.insert(s, e);
         Ok(())
@@ -1023,7 +1046,7 @@ impl MmInner {
             if v.file.is_none() && !v.shared() && v.anon == 0 {
                 self.anon_prepare(first);
             }
-            self.add_guard(a, vend)?;
+            self.add_guard(a, vend, true)?;
             if let Some(v) = self.vmas.get_mut(&first) {
                 v.vm |= VM_GUARD;
             }
@@ -1039,12 +1062,20 @@ impl MmInner {
         Ok(())
     }
 
+    /// MADV_GUARD_REMOVE.
+    pub fn remove_guard(&mut self, start: u64, end: u64) -> KResult<()> {
+        self.guard_room(start, end, 1)?;
+        self.clear_guard(start, end);
+        Ok(())
+    }
+
     /// Guards of a mapping that moves by mremap.
     pub fn move_guards(&mut self, moved: &[(u64, u64)], old: u64, dst: u64, new_len: u64) {
         for &(a, b) in moved {
             let (a, b) = (a - old, (b - old).min(new_len));
             if a < b {
-                let _ = self.add_guard(dst + a, dst + b); // there were as many
+                // mremap made sure of room.
+                let _ = self.add_guard(dst + a, dst + b, false);
             }
         }
     }

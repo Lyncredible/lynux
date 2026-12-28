@@ -8,6 +8,8 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #define A ((char *)0x200000000)
 #define PG 4096
@@ -29,5 +31,6 @@ int main(void) {
     puts("case: private anonymous"); mmap(A, 8 * PG, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); fill(); rm("private", 0, PG); look(); munmap(A, 8 * PG); rm("nothing", 0, PG);
     files(open("/tmp/f", O_CREAT | O_RDWR, 0600), "tmpfs"); files(memfd_create("m", MFD_ALLOW_SEALING), "memfd"); files(open("/r/f", O_CREAT | O_RDWR, 0600), "ramfs");
     puts("case: others"); { int f = open("/tmp/f", O_RDONLY); ftruncate(open("/tmp/f", O_RDWR), 8 * PG); mmap(A, 8 * PG, 1, MAP_SHARED | MAP_FIXED, f, 0); rm("opened read-only", 0, PG); int m = memfd_create("m", MFD_ALLOW_SEALING); ftruncate(m, 8 * PG); mmap(A, 8 * PG, 3, MAP_SHARED | MAP_FIXED, m, 0); fill(); fcntl(m, F_ADD_SEALS, 0x10); rm("future write sealed", 0, PG); look(); munmap(A, 8 * PG); mmap(A, 8 * PG, 1, MAP_SHARED | MAP_FIXED, m, 0); rm("mapped after the seal", 1, PG); f = open("/tmp/g", O_CREAT | O_RDWR, 0600); ftruncate(f, 8 * PG); mmap(A, 8 * PG, 3, MAP_SHARED | MAP_FIXED, f, 0); mount(0, "/tmp", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0); fill(); rm("mount read-only now", 0, PG); }
+    for (int k = 0; k < 2; k++) { mount(0, "/tmp", 0, MS_REMOUNT | MS_BIND, 0); int f = open(k ? "/tmp/h" : "/tmp/i", O_CREAT | O_RDWR, 0600); ftruncate(f, 8 * PG); mmap(A, 8 * PG, 3, MAP_SHARED | MAP_FIXED, f, 0); fill(); int g = k ? FS_APPEND_FL : FS_IMMUTABLE_FL; printf("  flag %s\n", er(ioctl(f, FS_IOC_SETFLAGS, &g))); rm(k ? "append-only" : "immutable", 1, PG); look(); }
     puts("TEST PASS madvrm"); return 0;
 }

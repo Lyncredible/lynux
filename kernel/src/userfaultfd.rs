@@ -182,7 +182,8 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         let Some(v) = m.find(addr) else {
             return FaultAction::None;
         };
-        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
+        // A guard page isn't missing.
+        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) || m.guarded(page) {
             return FaultAction::None;
         }
     }
