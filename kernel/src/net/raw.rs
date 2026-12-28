@@ -150,6 +150,15 @@ fn smol_proto(p: u8) -> IpProtocol {
 }
 
 impl RawSocket {
+    pub fn is_v4(&self) -> bool {
+        !self.v6
+    }
+
+    /// IP_MSFILTER and MCAST_MSFILTER read, on an IPv4 socket (`Mc::filter`).
+    pub fn mc_filter(&self, name: i32, val: &[u8]) -> Option<KResult<Vec<u8>>> {
+        (!self.v6).then(|| self.mc.filter(&self.ns, name, val))
+    }
+
     pub fn new(v6: bool, proto: u32) -> KResult<Arc<RawSocket>> {
         let ns = super::current();
         if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_RAW) {

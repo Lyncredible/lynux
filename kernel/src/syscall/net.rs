@@ -1092,15 +1092,21 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
     }
     // The multicast filters name a membership in the buffer.
     use crate::net::socket::{IP_MSFILTER, InetSocket, MCAST_MSFILTER};
+    let inet = f.node.as_any().downcast_ref::<InetSocket>();
+    let raw = f.node.as_any().downcast_ref::<crate::net::raw::RawSocket>();
     if level == 0
         && matches!(name, IP_MSFILTER | MCAST_MSFILTER)
-        && let Some(s) = f.node.as_any().downcast_ref::<InetSocket>()
+        && (inet.is_some() || raw.is_some_and(|r| r.is_v4()))
     {
         let len: i32 = uaccess::read(lenp)?;
         let head = if name == IP_MSFILTER { 16 } else { 144 };
         let v = uaccess::read_vec(val, (len.max(0) as usize).min(head))?;
         // As long as the caller's count allows, not `len` (as Linux).
-        let v = s.mc_filter(name, &v)?;
+        let v = match (inet, raw) {
+            (Some(s), _) => s.mc_filter(name, &v)?,
+            (_, Some(r)) => r.mc_filter(name, &v).unwrap()?,
+            _ => unreachable!(),
+        };
         uaccess::write_bytes(val, &v)?;
         uaccess::write::<u32>(lenp, v.len() as u32)?;
         return Ok(0);
@@ -1159,6 +1165,13 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
         None => {
             let ip = matches!(level, 0 | 17 | 41) && crate::net::optnames::is_inet(ops(&f));
             let own = match ip {
+                // IPV6_FLOWLABEL_MGR takes a request: only IPV6_FL_A_GET.
+                true if (level, name) == (41, 32)
+                    && uaccess::read::<i32>(lenp)? >= 32
+                    && uaccess::read::<u8>(val + 20)? != 0 =>
+                {
+                    return Err(EINVAL);
+                }
                 true => {
                     let len: i32 = uaccess::read(lenp)?;
                     crate::net::ipopts::get(ops(&f), level, name, len.max(0) as usize)
@@ -1177,6 +1190,12 @@ pub fn sys_getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> KR
     if (level, name != 32) == (0, true) && (1..4).contains(&len) && v.len() == 4 && v[1..] == [0; 3]
     {
         n = 1; // ip_getsockopt: a byte
+    }
+    // NETLINK_LIST_MEMBERSHIPS: the words that fit, and the whole length.
+    if (level, name) == (270, 9) && crate::net::optnames::is_netlink(ops(&f)) {
+        uaccess::write_bytes(val, &v[..n / 4 * 4])?;
+        uaccess::write::<u32>(lenp, v.len() as u32)?;
+        return Ok(0);
     }
     uaccess::write_bytes(val, &v[..n])?;
     uaccess::write::<u32>(lenp, n as u32)?;

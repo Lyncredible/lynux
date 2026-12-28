@@ -288,7 +288,7 @@ pub fn get(s: &dyn SocketOps, level: i32, name: i32, len: usize) -> Option<KResu
             return int(port as i32);
         }
         // The multicast filters, with less than a name.
-        (0, 41 | 48) if raw => return Some(Err(EINVAL)),
+        (0, 48) if raw => return Some(Err(EINVAL)),
         (41, 1) if raw => return Some(Err(ENOPROTOOPT)),
         (41, 1) => {
             return match s.peername() {

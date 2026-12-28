@@ -84,6 +84,10 @@ pub fn is_inet(s: &dyn SocketOps) -> bool {
     matches!(domain(s), AF_INET | AF_INET6)
 }
 
+pub fn is_netlink(s: &dyn SocketOps) -> bool {
+    domain(s) == 16 // AF_NETLINK
+}
+
 /// Whether its SO_TYPE is `ty`.
 pub fn is_type(s: &dyn SocketOps, ty: i32) -> bool {
     own(s, SO_TYPE) == ty
