@@ -255,6 +255,7 @@ impl Opts {
             mark: v(MARK),
             prio: v(PRIORITY),
             train: (0, 0),
+            csum: super::rxmeta::Csum::Proto,
         }
     }
     /// IP_TOS became `tos`.

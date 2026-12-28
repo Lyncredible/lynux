@@ -363,7 +363,12 @@ pub fn ktest_martian() {
 impl TxQueue {
     /// Queue a frame for ourselves; `via_lo` as in `rxmeta::record`.
     fn push_looped(&mut self, f: Vec<u8>, via_lo: bool, sent: Sent) {
-        if via_lo || sent.mark != 0 || sent.prio != 0 || sent.train.0 != 0 {
+        if via_lo
+            || sent.mark != 0
+            || sent.prio != 0
+            || sent.train.0 != 0
+            || sent.csum != super::rxmeta::Csum::Proto
+        {
             self.notes.push_back((self.pushed, via_lo, sent));
         }
         self.pushed += 1;
@@ -627,6 +632,7 @@ impl phy::TxToken for TxToken<'_> {
             mark: meta.mark,
             prio: meta.priority,
             train: meta.train,
+            csum: super::rxmeta::Csum::Proto,
         };
         self.0.whole = meta.whole;
     }
@@ -1065,21 +1071,34 @@ impl TxQueue {
 impl VirtioNet {
     /// A frame from a packet socket: onto lo (delivered to the stack unless
     /// `martian` rejects it) or the wire.
-    pub fn send_frame(&mut self, mut frame: Vec<u8>, lo: bool, martian: fn(&[u8]) -> bool) {
+    pub fn send_frame(
+        &mut self,
+        mut frame: Vec<u8>,
+        lo: bool,
+        martian: fn(&[u8]) -> bool,
+        csum: super::rxmeta::Csum,
+    ) {
         let t = &mut self.tx;
-        super::packet::tap(t.ns_id, &frame, lo, true, t.mac);
+        super::packet::tap_csum(t.ns_id, &frame, lo, true, t.mac, csum);
         if !lo {
             t.reclaim();
             t.wire(&frame);
             return;
         }
         if martian(&frame) {
-            super::packet::tap(t.ns_id, &frame, true, false, t.mac);
+            super::packet::tap_csum(t.ns_id, &frame, true, false, t.mac, csum);
             return;
         }
         // lo takes any destination: address it to the stack.
         frame[..6].copy_from_slice(&t.mac);
-        t.push_looped(frame, false, Sent::default());
+        t.push_looped(
+            frame,
+            false,
+            Sent {
+                csum,
+                ..Sent::default()
+            },
+        );
     }
 }
 
@@ -1099,7 +1118,7 @@ impl phy::Device for VirtioNet {
                 if is_ip4(&f) {
                     super::bump(&self.tx.stats.ip_in);
                 }
-                super::packet::tap(self.tx.ns_id, &f, true, false, self.tx.mac);
+                super::packet::tap_csum(self.tx.ns_id, &f, true, false, self.tx.mac, sent.csum);
                 f
             } else if let Some((f, on, by, own)) = self.tx.groups.pop_front() {
                 (dev, ours) = (on, own.is_some());
