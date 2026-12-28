@@ -143,18 +143,24 @@ the added address).
   netlink_dump, rtnetlink's too: it never fails for want of room, and
   another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
+- [x] AF_UNIX over sock_diag (unix_diag), for `ss -x`: dumps by state
+  (datagram sockets another connected to are ESTABLISHED, as Linux), lookups
+  by inode and cookie (EINVAL for inode 0, ESTALE for a cookie that doesn't
+  match), and NAME, VFS, PEER, ICONS, RQLEN, MEMINFO, SHUTDOWN and UID.
+  Connections not yet accepted have no inode, as on Linux. SOCK_DESTROY is
+  EOPNOTSUPP.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
-  AF_UNIX, netlink, packet or raw sockets (`ss -x` and `ss -w` use
-  /proc/net), and the caller's credentials are checked, not the opener's.
+  netlink, packet or raw sockets (`ss -w` and `ss -0` use /proc/net), and
+  the caller's credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat`, `sockdiag` (C; also pass on real Linux, sockdiag
-with its inet, tcp and udp diag modules), `ns-tools` (`ss -tlnp` outside and
-in new namespaces).
+Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag` (C; also pass on real
+Linux, the last two with its diag modules), `ns-tools` (`ss -tlnp` outside
+and in new namespaces).
 
 ## Part 7: time namespaces
 

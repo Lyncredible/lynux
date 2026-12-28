@@ -216,6 +216,11 @@ struct Inner {
     listen_cred: Option<Arc<Peer>>,
     /// SO_PEERCRED of a datagram socketpair (set by socketpair only).
     pair_cred: Option<Arc<Peer>>,
+    /// The (dev, ino) of the file a path name made, for sock_diag.
+    vfs: Option<(u64, u64)>,
+    /// A datagram socket another connected to: TCP_ESTABLISHED for
+    /// sock_diag, as the one that connected (unix_dgram_connect).
+    dgram_est: bool,
 }
 
 pub struct UnixSocket {
@@ -300,6 +305,118 @@ pub fn proc_net(net_id: u64) -> String {
     out
 }
 
+/// What sock_diag tells of a unix socket (unix_diag's sk_diag_fill).
+pub struct Diag {
+    pub ty: u8,
+    /// TCP_LISTEN, TCP_ESTABLISHED or TCP_CLOSE.
+    pub state: u8,
+    pub ino: u64,
+    /// As bound: a path with its NUL, or an abstract name after its NUL.
+    pub name: Option<Vec<u8>>,
+    pub vfs: Option<(u64, u64)>,
+    /// The peer's inode, 0 if it has none (closed, or not yet accepted).
+    pub peer: Option<u64>,
+    /// A listener's waiting connections: their clients' inodes.
+    pub icons: Option<Vec<u64>>,
+    /// Queued to read and written but not yet read; for a listener, the
+    /// waiting connections and the backlog.
+    pub rq: (u32, u32),
+    /// sk_shutdown: RCV_SHUTDOWN 1, SEND_SHUTDOWN 2.
+    pub shutdown: u8,
+    pub uid: u32,
+}
+
+/// The unix sockets of namespace `net_id` that sock_diag lists: not the
+/// server ends of connections still to be accepted, which have no inode on
+/// Linux. With the addresses of those, which also stand for no inode.
+pub fn diag_socks(net_id: u64) -> (Vec<Arc<UnixSocket>>, Vec<usize>) {
+    let all: Vec<Arc<UnixSocket>> = ALL
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|s| s.net.id == net_id)
+        .collect();
+    let mut embryos = Vec::new();
+    for s in &all {
+        if let Conn::Listening { backlog, .. } = &s.inner.lock().conn {
+            embryos.extend(backlog.iter().map(|e| Arc::as_ptr(e) as usize));
+        }
+    }
+    let socks = all
+        .into_iter()
+        .filter(|s| !embryos.contains(&(Arc::as_ptr(s) as usize)))
+        .collect();
+    (socks, embryos)
+}
+
+impl UnixSocket {
+    pub fn diag_ino(&self) -> u64 {
+        self.ino
+    }
+
+    /// sk_diag_fill's view; `embryos` from diag_socks.
+    pub fn diag(&self, embryos: &[usize]) -> Diag {
+        let ino_of = |w: &Weak<UnixSocket>| match w.upgrade() {
+            Some(p) if !embryos.contains(&(Arc::as_ptr(&p) as usize)) => p.ino,
+            _ => 0,
+        };
+        let i = self.inner.lock();
+        let name = match i.name.strip_prefix('@') {
+            _ if i.name.is_empty() => None,
+            Some(a) => Some([&[0u8][..], a.as_bytes()].concat()),
+            None => Some([i.name.as_bytes(), &[0]].concat()),
+        };
+        let (state, peer, icons, rq) = match &i.conn {
+            Conn::Listening { backlog, max } => {
+                let icons = backlog.iter().map(|e| match &e.inner.lock().conn {
+                    Conn::Connected { peer, .. } => ino_of(peer),
+                    _ => 0,
+                });
+                let icons = icons.collect();
+                (10, None, Some(icons), (backlog.len() as u32, *max as u32))
+            }
+            Conn::Connected { peer, .. } => (1, Some(ino_of(peer)), None, (0, 0)),
+            Conn::None => match &i.dgram_peer {
+                Some((p, _)) => (1, Some(ino_of(p)), None, (0, 0)),
+                None if i.dgram_est => (1, None, None, (0, 0)),
+                None => (7, None, None, (0, 0)),
+            },
+        };
+        let (rx_eof, peer_gone, peer_no_read) = match &i.conn {
+            Conn::Connected { tx, .. } => {
+                let t = tx.st.lock();
+                (self.rx.st.lock().eof, t.closed, t.no_read)
+            }
+            _ => (false, false, false),
+        };
+        let mut shutdown = (i.shut_rd || rx_eof) as u8 | ((i.shut_wr || peer_no_read) as u8) << 1;
+        if peer_gone && self.ty != DGRAM {
+            shutdown = 3;
+        }
+        let vfs = i.vfs;
+        drop(i);
+        let rq = match state {
+            10 => rq,
+            _ => {
+                let n = |c| self.queue_ioctl(c).unwrap_or(0) as u32;
+                (n(SIOCINQ), n(SIOCOUTQ))
+            }
+        };
+        Diag {
+            ty: self.ty as u8,
+            state,
+            ino: self.ino,
+            name,
+            vfs,
+            peer,
+            icons,
+            rq,
+            shutdown,
+            uid: self.timeouts.opts.owner().0,
+        }
+    }
+}
+
 fn inode_key(st: &Stat) -> String {
     alloc::format!("#{}:{}", st.dev, st.ino)
 }
@@ -341,6 +458,8 @@ impl UnixSocket {
                 passcred: false,
                 listen_cred: None,
                 pair_cred: None,
+                vfs: None,
+                dgram_est: false,
             }),
             accept_wq: Arc::new(WaitQueue::new()),
             ino: crate::fs::procfs_ino(),
@@ -654,7 +773,9 @@ impl SocketOps for UnixSocket {
             perm::init_owner(&*dir, &*n);
             crate::fs::acl::apply(&*n, inh);
             crate::inotify::dir_event(&*dir, &base, Some(&*n), crate::inotify::IN_CREATE, 0);
-            inode_key(&n.stat())
+            let st = n.stat();
+            self.inner.lock().vfs = Some((st.dev, st.ino));
+            inode_key(&st)
         };
         let mut names = NAMES.lock();
         if names.get(&key).is_some_and(|w| w.strong_count() > 0) {
@@ -668,6 +789,7 @@ impl SocketOps for UnixSocket {
     fn connect(&self, addr: SockAddr, nonblock: bool) -> KResult<()> {
         let SockAddr::Unix(name) = addr else {
             if self.ty == DGRAM && addr == SockAddr::Unspec {
+                self.inner.lock().dgram_est = false;
                 let had = self.inner.lock().dgram_peer.take();
                 if had.is_some() {
                     self.rx.head.wake(POLL_SEND);
@@ -684,6 +806,7 @@ impl SocketOps for UnixSocket {
             return Err(EPROTOTYPE);
         }
         if self.ty == DGRAM {
+            dst.inner.lock().dgram_est = true;
             let new = Some((Arc::downgrade(&dst), name));
             let had = core::mem::replace(&mut self.inner.lock().dgram_peer, new);
             // The one before may have been full.
@@ -711,6 +834,7 @@ impl SocketOps for UnixSocket {
             let lcred = di.listen_cred.clone();
             let passcred = di.passcred;
             let dname = di.name.clone();
+            let dvfs = di.vfs;
             match &mut di.conn {
                 Conn::Listening { backlog, max } => {
                     let lcred = lcred.unwrap_or_else(my_cred);
@@ -722,6 +846,7 @@ impl SocketOps for UnixSocket {
                     // half set up (SO_PEERCRED would fail).
                     let s = UnixSocket::new_in(self.ty, self.net.clone());
                     s.inner.lock().name = dname.clone();
+                    s.inner.lock().vfs = dvfs;
                     s.inner.lock().passcred = passcred;
                     s.timeouts.opts.take_scm(&dst.timeouts.opts);
                     Self::connect_to(&me, &s, my_cred(), lcred);
