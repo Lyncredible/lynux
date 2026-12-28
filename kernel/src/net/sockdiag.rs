@@ -985,7 +985,7 @@ fn unix_reply(
         && let Some((dev, ino)) = d.vfs
     {
         let mut v = (ino as u32).to_le_bytes().to_vec();
-        v.extend_from_slice(&kdev(dev).to_le_bytes());
+        v.extend_from_slice(&(crate::fs::kdev(dev) as u32).to_le_bytes());
         attr(&mut b, UNIX_DIAG_VFS, &v);
     }
     if has(4)
@@ -1008,8 +1008,9 @@ fn unix_reply(
         attr(&mut b, UNIX_DIAG_RQLEN, &v);
     }
     if has(32) {
-        let mem = opt(s, 1, 55, 36).unwrap_or_else(|| alloc::vec![0; 36]); // SO_MEMINFO
-        attr(&mut b, UNIX_DIAG_MEMINFO, &mem[..36]);
+        let mut mem = opt(s, 1, 55, 36).unwrap_or_default(); // SO_MEMINFO
+        mem.resize(36, 0);
+        attr(&mut b, UNIX_DIAG_MEMINFO, &mem);
     }
     attr(&mut b, UNIX_DIAG_SHUTDOWN, &[d.shutdown]);
     if has(64) {
@@ -1020,12 +1021,4 @@ fn unix_reply(
         );
     }
     msg(h.ty, flags, h, &b)
-}
-
-/// The kernel's dev_t (MAJOR << 20 | MINOR) of a device number as stat
-/// gives it.
-fn kdev(d: u64) -> u32 {
-    let major = (d >> 8 & 0xfff) | (d >> 32 & !0xfff);
-    let minor = (d & 0xff) | (d >> 12 & !0xff);
-    (major << 20 | minor) as u32
 }

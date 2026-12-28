@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
 #include <linux/netlink.h>
@@ -36,7 +37,7 @@ static void show(const char *w, void *req, int len) {
         unsigned char *p = (void *)(a + 1); int pl = a->nla_len - sizeof *a; unsigned *u = (void *)p;
         out("    attr %d len %d:", a->nla_type, pl);
         switch (a->nla_type) {
-        case UNIX_DIAG_NAME: if (!p[0] && pl == 6) out(" (autobound)"); else out(" %s%.*s", p[0] ? "" : "@", pl - !p[0], p + !p[0]); break;
+        case UNIX_DIAG_NAME: if (!p[0] && pl == 6 && strspn((char *)p + 1, "0123456789abcdef") == 5) out(" (autobound)"); else out(" %s%.*s", p[0] ? "" : "@", pl - !p[0], p + !p[0]); break;
         case UNIX_DIAG_VFS: out(" %s", u[0] == pathino ? "the path's inode" : "other"); out(", dev %s", u[1] == pathdev ? "the path's" : "other"); break;
         case UNIX_DIAG_PEER: out(" #%d", ino_id(u[0])); break;
         case UNIX_DIAG_ICONS: for (int i = 0; i < pl / 4; i++) out(" #%d", ino_id(u[i])); break;
@@ -55,7 +56,8 @@ int main(void) {
   puts("case: unix_diag");
   mkdir("/tmp", 0777);
   int ls = socket(AF_UNIX, SOCK_STREAM, 0); note(ls); struct sockaddr_un a = {AF_UNIX, "/tmp/ud.sock"}; unlink(a.sun_path); bind(ls, (void *)&a, sizeof a); listen(ls, 7);
-  { struct stat st; stat(a.sun_path, &st); pathino = st.st_ino; pathdev = st.st_dev; }
+  /* VFS has the kernel's dev_t, MAJOR << 20 | MINOR. */
+  { struct stat st; stat(a.sun_path, &st); pathino = st.st_ino; pathdev = major(st.st_dev) << 20 | minor(st.st_dev); }
   int c1 = socket(AF_UNIX, SOCK_STREAM, 0); note(c1); connect(c1, (void *)&a, sizeof a);
   int c2 = socket(AF_UNIX, SOCK_STREAM, 0); note(c2); connect(c2, (void *)&a, sizeof a);
   int ac = accept(ls, 0, 0); note(ac); write(c1, "hello", 5); write(ac, "abc", 3); shutdown(ac, SHUT_WR);
@@ -86,4 +88,17 @@ int main(void) {
     int f = socket(AF_UNIX, SOCK_DGRAM, 0); note(f); connect(f, (void *)&x, sizeof x); send(f, "hello", 5, 0); send(f, "!", 1, 0);
     int g = socket(AF_UNIX, SOCK_STREAM, 0); note(g); struct sockaddr_un au = {AF_UNIX}; bind(g, (void *)&au, sizeof(sa_family_t));
     REQ(NLM_F_DUMP, ~0u, UDIAG_SHOW_NAME | UDIAG_SHOW_PEER | UDIAG_SHOW_RQLEN); show("datagrams and an autobound one", &q, q.h.nlmsg_len); }
+  { int t1 = socket(AF_UNIX, SOCK_DGRAM, 0); note(t1); struct sockaddr_un x1 = {AF_UNIX, "\0ud-t1"}; bind(t1, (void *)&x1, offsetof(struct sockaddr_un, sun_path) + 6);
+    int t2 = socket(AF_UNIX, SOCK_DGRAM, 0); note(t2); struct sockaddr_un x2 = {AF_UNIX, "\0ud-t2"}; bind(t2, (void *)&x2, offsetof(struct sockaddr_un, sun_path) + 6);
+    int k = socket(AF_UNIX, SOCK_DGRAM, 0); note(k); connect(k, (void *)&x1, offsetof(struct sockaddr_un, sun_path) + 6);
+    REQ(NLM_F_DUMP, ~0u, UDIAG_SHOW_NAME | UDIAG_SHOW_PEER); show("a datagram socket connected to t1", &q, q.h.nlmsg_len);
+    connect(k, (void *)&x2, offsetof(struct sockaddr_un, sun_path) + 6); show("then to t2", &q, q.h.nlmsg_len);
+    struct sockaddr_un un = {AF_UNSPEC}; connect(k, (void *)&un, sizeof(sa_family_t)); show("then to none", &q, q.h.nlmsg_len);
+    connect(t2, (void *)&un, sizeof(sa_family_t)); show("t2 disconnects, having no peer", &q, q.h.nlmsg_len);
+    close(t1); close(t2); close(k); }
+  { int l0 = socket(AF_UNIX, SOCK_STREAM, 0); note(l0); struct sockaddr_un x = {AF_UNIX, "\0ud-l0"}; bind(l0, (void *)&x, offsetof(struct sockaddr_un, sun_path) + 6); listen(l0, 2);
+    int ok = 0; for (int i = 0; i < 5; i++) { int c = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0); if (connect(c, (void *)&x, offsetof(struct sockaddr_un, sun_path) + 6) == 0) ok++; }
+    printf("listen(2) took %d\n", ok);
+    REQ(NLM_F_DUMP, 1 << 10, UDIAG_SHOW_RQLEN); show("its queue", &q, q.h.nlmsg_len);
+    listen(l0, 0); show("after listen(0)", &q, q.h.nlmsg_len); close(l0); }
   puts("TEST PASS unixdiag"); return 0; }
