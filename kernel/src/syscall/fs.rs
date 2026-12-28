@@ -1873,7 +1873,6 @@ pub fn fallocate_file(f: &File, mode: i32, off: i64, len: i64) -> KResult<u64> {
         return Err(EFBIG);
     }
     f.node.fallocate(mode, off as u64, len as u64)?;
-    crate::fs::perm::kill_priv(&*f.node);
     Ok(0)
 }
 

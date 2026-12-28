@@ -1144,11 +1144,11 @@ impl Ext {
     /// ext4 extent lookup (read-only support).
     fn extent_map(&mut self, ino: u32, lb: u64) -> KResult<u32> {
         let mut node = self.raw(ino)?[I_BLOCK..I_BLOCK + 60].to_vec();
-        loop {
-            if g16(&node, 0) != 0xF30A {
+        for _ in 0..6 {
+            let n = g16(&node, 2) as usize;
+            if g16(&node, 0) != EXT_MAGIC || 12 + 12 * n > node.len() {
                 return Err(EIO);
             }
-            let n = g16(&node, 2) as usize;
             let depth = g16(&node, 6);
             if depth == 0 {
                 for i in 0..n {
@@ -1179,6 +1179,7 @@ impl Ext {
             let Some(b) = next else { return Ok(0) };
             node = self.bread(b as u32)?;
         }
+        Err(EIO)
     }
 
     // ---- extent trees (written by rebuilding the whole tree) ----
@@ -1198,7 +1199,6 @@ impl Ext {
         let root = self.raw(ino)?[I_BLOCK..I_BLOCK + 60].to_vec();
         let (mut exts, mut blocks) = (Vec::new(), Vec::new());
         self.ext_walk(&root, 0, 6, &mut exts, &mut blocks)?;
-        exts.sort_by_key(|e| e.first);
         Ok((exts, blocks))
     }
 
@@ -1220,6 +1220,10 @@ impl Ext {
         }
         for i in 0..n {
             let e = &node[12 + 12 * i..24 + 12 * i];
+            // A damaged tree may loop.
+            if blocks.len() > g32(&self.sb, S_BLOCKS) as usize {
+                return Err(EIO);
+            }
             if depth == 0 {
                 let raw = g16(e, 4) as u32;
                 let start = (g16(e, 6) as u64) << 32 | g32(e, 8) as u64;
@@ -1228,11 +1232,17 @@ impl Ext {
                 } else {
                     (raw, false)
                 };
-                if start + len as u64 > g32(&self.sb, S_BLOCKS) as u64 {
+                // In order, apart, and within the disk and the block numbers.
+                let first = g32(e, 0);
+                let after = exts.last().map_or(0, |p| p.first + p.len);
+                if start + len as u64 > g32(&self.sb, S_BLOCKS) as u64
+                    || first < after
+                    || first.checked_add(len).is_none()
+                {
                     return Err(EIO);
                 }
                 exts.push(Extent {
-                    first: g32(e, 0),
+                    first,
                     len,
                     uninit,
                     start: start as u32,
@@ -1667,6 +1677,11 @@ impl Ext {
 
     /// The blocks a file has, in order, and those of its block map.
     fn blocks_of(&mut self, ino: u32) -> KResult<(Vec<Extent>, Vec<u32>)> {
+        self.blocks_in(ino, 0, u64::MAX)
+    }
+
+    /// Those within [from, to) at least.
+    fn blocks_in(&mut self, ino: u32, from: u64, to: u64) -> KResult<(Vec<Extent>, Vec<u32>)> {
         if g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL != 0 {
             return self.ext_load(ino);
         }
@@ -1675,7 +1690,7 @@ impl Ext {
         for slot in 0..15usize {
             let level = slot.saturating_sub(11) as u32;
             let b = g32(self.raw(ino)?, I_BLOCK + 4 * slot);
-            self.ind_blocks(b, level, base, &mut v)?;
+            self.ind_blocks(b, level, base, (from, to), &mut v)?;
             base += per.pow(level);
         }
         Ok(v)
@@ -1686,17 +1701,24 @@ impl Ext {
         b: u32,
         level: u32,
         base: u64,
+        (from, to): (u64, u64),
         v: &mut (Vec<Extent>, Vec<u32>),
     ) -> KResult<()> {
-        if b == 0 {
+        let span = self.per().pow(level);
+        if b == 0 || base >= to || base + span <= from {
             return Ok(());
+        }
+        // A damaged map may loop.
+        if v.0.len().max(v.1.len()) > g32(&self.sb, S_BLOCKS) as usize {
+            return Err(EIO);
         }
         if level > 0 {
             v.1.push(b);
             let (blk, per) = (self.bread(b)?, self.per());
             for i in 0..per {
                 let p = g32(&blk, i as usize * 4);
-                self.ind_blocks(p, level - 1, base + i * per.pow(level - 1), v)?;
+                let at = base + i * per.pow(level - 1);
+                self.ind_blocks(p, level - 1, at, (from, to), v)?;
             }
             return Ok(());
         }
@@ -1778,8 +1800,14 @@ impl Ext {
 
     /// Give the holes of an extent file in [from, to) unwritten blocks, and
     /// make the written ones in `clear` unwritten. Says up to where there
-    /// are blocks now, less than `to` if the disk is full.
-    fn prealloc(&mut self, ino: u32, from: u32, to: u32, clear: (u32, u32)) -> KResult<u32> {
+    /// are blocks now, and why it isn't `to`.
+    fn prealloc(
+        &mut self,
+        ino: u32,
+        from: u32,
+        to: u32,
+        clear: (u32, u32),
+    ) -> KResult<(u32, Errno)> {
         let (mut exts, tree) = self.ext_load(ino)?;
         if clear.0 < clear.1 {
             ext_split(&mut exts, clear.0);
@@ -1800,6 +1828,7 @@ impl Ext {
         }
         let mut goal = (ino - 1) / self.ipg * self.bpg + self.first_data;
         let mut new = Vec::new();
+        let mut why = ENOSPC;
         let mut at = from;
         let mut i = 0;
         while at < to {
@@ -1813,8 +1842,13 @@ impl Ext {
             if at >= end {
                 continue;
             }
-            let Ok((start, len)) = self.alloc_run(goal, (end - at).min(EXT_INIT_MAX - 1)) else {
-                break;
+            let run = self.alloc_run(goal, (end - at).min(EXT_INIT_MAX - 1));
+            let (start, len) = match run {
+                Ok(r) => r,
+                Err(e) => {
+                    why = e;
+                    break;
+                }
             };
             new.push(Extent {
                 first: at,
@@ -1826,21 +1860,35 @@ impl Ext {
             at += len;
             goal = start + len;
         }
-        let n: i64 = new.iter().map(|e| e.len as i64).sum();
-        out.extend(new.iter().copied());
-        out.sort_by_key(|e| e.first);
-        ext_merge(&mut out);
-        self.blocks_add(ino, n)?;
-        if let Err((e, touched)) = self.ext_store_inner(ino, &out, tree) {
-            if !touched {
+        loop {
+            let n: i64 = new.iter().map(|e| e.len as i64).sum();
+            let mut all = out.clone();
+            all.extend(new.iter().copied());
+            all.sort_by_key(|e| e.first);
+            ext_merge(&mut all);
+            self.blocks_add(ino, n)?;
+            let Err((e, touched)) = self.ext_store_inner(ino, &all, tree.clone()) else {
+                break;
+            };
+            if touched {
+                return Err(e);
+            }
+            self.blocks_add(ino, -n)?;
+            // A full disk: some of the new blocks are for the tree instead.
+            if e != ENOSPC || new.is_empty() {
                 for x in new {
                     self.free_range(x.start, x.len)?;
                 }
-                self.blocks_add(ino, -n)?;
+                return Err(e);
             }
-            return Err(e);
+            let last = new.last_mut().unwrap();
+            last.len -= 1;
+            let b = last.start + last.len;
+            (at, why) = (last.first + last.len, e);
+            new.pop_if(|x| x.len == 0);
+            self.free_range(b, 1)?;
         }
-        Ok(at.min(to))
+        Ok((at.min(to), why))
     }
 
     /// Take the cached pages within the bytes [from, to), and zero what is
@@ -1891,7 +1939,25 @@ impl Ext {
         Ok(())
     }
 
-    /// ext4_fallocate; `cut`: what the file's mappings are to lose, also
+    /// Whether `ino` can have fallocate's `mode` at all, up to `end`.
+    fn may_fallocate(&mut self, ino: u32, mode: u32, end: u64) -> KResult<()> {
+        const PUNCH: u32 = super::FALLOC_FL_PUNCH_HOLE;
+        // KEEP_SIZE, PUNCH_HOLE, COLLAPSE_RANGE, ZERO_RANGE, INSERT_RANGE.
+        const MODES: u32 = 0x3b;
+        if end > u32::MAX as u64 * self.bs as u64 {
+            return Err(EFBIG);
+        }
+        let extents = g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL != 0;
+        if self.kind(ino)? != Kind::File || mode & !MODES != 0 || !extents && mode & PUNCH == 0 {
+            return Err(EOPNOTSUPP);
+        }
+        match self.ro {
+            true => Err(EROFS),
+            false => Ok(()),
+        }
+    }
+
+    /// ext4_fallocate (after may_fallocate); `cut`: what the file's mappings are to lose, also
     /// after an error.
     fn fallocate(&mut self, ino: u32, mode: u32, off: u64, len: u64, cut: &mut Cut) -> KResult<()> {
         use super::{FALLOC_FL_KEEP_SIZE as KEEP, FALLOC_FL_PUNCH_HOLE as PUNCH};
@@ -1900,19 +1966,6 @@ impl Ext {
         const INSERT: u32 = 0x20;
         let (bs, end) = (self.bs as u64, off + len);
         let max = u32::MAX as u64 * bs;
-        if end > max {
-            return Err(EFBIG);
-        }
-        if mode & !(KEEP | PUNCH | COLLAPSE | ZERO | INSERT) != 0 {
-            return Err(EOPNOTSUPP);
-        }
-        let extents = g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL != 0;
-        if !extents && mode & PUNCH == 0 {
-            return Err(EOPNOTSUPP);
-        }
-        if self.ro {
-            return Err(EROFS);
-        }
         let size = self.size(ino)?;
         let lb = |x: u64| x as u32;
         if mode & PUNCH != 0 {
@@ -1932,29 +1985,43 @@ impl Ext {
             if !collapse && size + len > max {
                 return Err(EFBIG);
             }
-            // Everything from there on is read anew.
-            self.sync_inode(ino)?;
-            let from = off / PAGE as u64;
+            // The mappings of everything from there on go. Whole pages move
+            // in the cache, so stores up to then aren't lost; others are
+            // read anew.
+            let ps = PAGE as u64;
+            let (from, n) = (off / ps, len / ps);
+            let whole = off.is_multiple_of(ps) && len.is_multiple_of(ps);
+            if !whole {
+                self.sync_inode(ino)?;
+            }
             cut.from = Some(from);
-            cut.gone = self.idata.get_mut(&ino).unwrap().pages.split_off(&from);
+            let pages = &mut self.idata.get_mut(&ino).unwrap().pages;
+            cut.gone = pages.split_off(&from);
+            let keep = match (whole, collapse) {
+                (false, _) => BTreeMap::new(),
+                (_, true) => cut.gone.split_off(&(from + n)),
+                (_, false) => core::mem::take(&mut cut.gone),
+            };
             if collapse {
                 self.ext_remove(ino, lb(off / bs), lb(end / bs), lb(len / bs))?;
                 self.set_size(ino, size - len)?;
+                self.keep_pages(ino, keep, |i| i - n);
             } else {
                 let (mut exts, tree) = self.ext_load(ino)?;
-                let (at, n) = (lb(off / bs), len / bs);
+                let (at, by) = (lb(off / bs), len / bs);
                 if exts
                     .last()
-                    .is_some_and(|e| (e.first + e.len) as u64 + n > max / bs)
+                    .is_some_and(|e| (e.first + e.len) as u64 + by > max / bs)
                 {
                     return Err(EINVAL);
                 }
                 ext_split(&mut exts, at);
                 for e in exts.iter_mut().filter(|e| e.first >= at) {
-                    e.first += n as u32;
+                    e.first += by as u32;
                 }
                 self.ext_store(ino, &exts, tree)?;
                 self.set_size(ino, size + len)?;
+                self.keep_pages(ino, keep, |i| i + n);
             }
         } else {
             let mut clear = (0, 0);
@@ -1963,38 +2030,51 @@ impl Ext {
                 clear = (lb(off.div_ceil(bs)), lb(end / bs));
             }
             let to = lb(end.div_ceil(bs));
-            let got = self.prealloc(ino, lb(off / bs), to, clear)?;
+            let (got, why) = self.prealloc(ino, lb(off / bs), to, clear)?;
             let end = end.min(got as u64 * bs);
-            if mode & KEEP == 0 && end > size {
+            if mode & KEEP == 0 && end > size && got > lb(off / bs) {
                 self.set_size(ino, end)?;
             }
             if got < to {
                 self.touch(ino, true, true)?;
                 self.iwrite(ino)?;
-                return Err(ENOSPC);
+                return Err(why);
             }
         }
         self.touch(ino, true, true)?;
         self.iwrite(ino)
     }
 
+    /// Put cached pages back, moved.
+    fn keep_pages(&mut self, ino: u32, keep: BTreeMap<u64, u64>, to: impl Fn(u64) -> u64) {
+        let pages = &mut self.idata.get_mut(&ino).unwrap().pages;
+        for (i, p) in keep {
+            pages.insert(to(i), p);
+        }
+    }
+
     /// The next byte from `off` on of data (or of a hole): written blocks,
-    /// and pages in memory of unwritten ones (iomap_seek_data).
-    fn seek_data(&mut self, ino: u32, off: i64, hole: bool) -> KResult<u64> {
+    /// and pages in memory of unwritten ones (iomap_seek_data). Err: not
+    /// before that offset; block maps are read in parts.
+    fn seek_data(&mut self, ino: u32, off: i64, hole: bool) -> KResult<Result<u64, i64>> {
         let size = self.size(ino)?;
         let Some(off) = u64::try_from(off).ok().filter(|&o| o < size) else {
             return Err(ENXIO);
         };
         let (bs, ps) = (self.bs as u64, PAGE as u64);
+        let mut to = u64::MAX;
+        if g32(self.raw(ino)?, I_FLAGS) & EXTENTS_FL == 0 {
+            to = off / bs + (1 << 16);
+        }
         let mut at = off;
-        for e in self.blocks_of(ino)?.0 {
+        for e in self.blocks_in(ino, off / bs, to)?.0 {
             let (start, end) = (e.first as u64 * bs, (e.first + e.len) as u64 * bs);
             if end <= at {
                 continue;
             }
             if start > at {
                 if hole {
-                    return Ok(at);
+                    return Ok(Ok(at));
                 }
                 at = start;
             }
@@ -2003,20 +2083,32 @@ impl Ext {
             }
             if !e.uninit {
                 if !hole {
-                    return Ok(at);
+                    return Ok(Ok(at));
                 }
                 at = end;
                 continue;
             }
+            let pages = &self.idata[&ino].pages;
+            if !hole {
+                match pages.range(at / ps..end.div_ceil(ps)).next() {
+                    Some((&i, _)) if i * ps < size => return Ok(Ok(at.max(i * ps))),
+                    _ => at = end,
+                }
+                continue;
+            }
             while at < end.min(size) {
-                if self.idata[&ino].pages.contains_key(&(at / ps)) != hole {
-                    return Ok(at);
+                if !pages.contains_key(&(at / ps)) {
+                    return Ok(Ok(at));
                 }
                 at = ((at / ps + 1) * ps).min(end);
             }
         }
+        let next = to.saturating_mul(bs);
         match hole {
-            true => Ok(at.min(size)),
+            // It ended within the part, or goes on after it.
+            true if at < next.min(size) => Ok(Ok(at)),
+            _ if next < size => Ok(Err(next as i64)),
+            true => Ok(Ok(size)),
             false => Err(ENXIO),
         }
     }
@@ -3186,31 +3278,56 @@ impl Node for Inode {
     }
 
     fn fallocate(&self, mode: u32, off: u64, len: u64) -> KResult<()> {
-        let _s = self.fs.sizing.lock();
-        let mut e = self.ext();
-        if e.kind(self.ino)? != Kind::File {
-            return Err(EOPNOTSUPP);
-        }
-        let mut cut = Cut::default();
-        let r = e.fallocate(self.ino, mode, off, len, &mut cut);
-        let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
-        drop(e);
-        if faulted {
-            let holes = cut.from.is_none().then_some(&cut.gone);
-            let first = cut.from.or(cut.gone.keys().next().copied());
-            if let Some(first) = first {
-                crate::mm::vm::cut_file(self.map_key(), first, holes);
+        const MOVES: u32 = 0x28; // COLLAPSE_RANGE, INSERT_RANGE
+        // The locks turn interrupts off: 128 MB at a time.
+        const PART: u64 = 128 << 20;
+        let end = off + len;
+        self.ext().may_fallocate(self.ino, mode, end)?;
+        super::perm::kill_priv(self);
+        let mut at = off;
+        loop {
+            let to = match mode & MOVES {
+                0 => end.min((at / PART + 1) * PART),
+                _ => end,
+            };
+            let _s = self.fs.sizing.lock();
+            let mut e = self.ext();
+            let mut cut = Cut::default();
+            let r = e.fallocate(self.ino, mode, at, to - at, &mut cut);
+            let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
+            let size = e.size(self.ino);
+            drop(e);
+            if faulted {
+                let holes = cut.from.is_none().then_some(&cut.gone);
+                let first = cut.from.or(cut.gone.keys().next().copied());
+                if let Some(first) = first {
+                    crate::mm::vm::cut_file(self.map_key(), first, holes);
+                }
             }
+            cut.gone.into_values().for_each(frame::decref);
+            r?;
+            let punch = mode & super::FALLOC_FL_PUNCH_HOLE != 0;
+            if to == end || punch && to >= size? {
+                return Ok(());
+            }
+            if crate::task::signal::fatal_pending(crate::task::current()) {
+                return Err(EINTR);
+            }
+            at = to;
         }
-        cut.gone.into_values().for_each(frame::decref);
-        r
     }
 
-    fn seek_data(&self, off: i64, hole: bool) -> Option<KResult<u64>> {
-        let mut e = self.ext();
-        match e.kind(self.ino) {
-            Ok(Kind::File) => Some(e.seek_data(self.ino, off, hole)),
-            _ => None,
+    fn seek_data(&self, mut off: i64, hole: bool) -> Option<KResult<u64>> {
+        loop {
+            let mut e = self.ext();
+            if !matches!(e.kind(self.ino), Ok(Kind::File)) {
+                return None;
+            }
+            match e.seek_data(self.ino, off, hole) {
+                Ok(Ok(at)) => return Some(Ok(at)),
+                Ok(Err(next)) => off = next,
+                Err(e) => return Some(Err(e)),
+            }
         }
     }
 

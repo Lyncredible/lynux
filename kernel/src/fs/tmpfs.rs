@@ -224,10 +224,13 @@ impl TmpNode {
                 return Err(EISDIR);
             };
             let keep = len.div_ceil(PAGE_SIZE as u64);
-            raw.split_off(&keep);
-            for p in pages.split_off(&keep).into_values() {
-                frame::decref(p);
-                uncharge(self.dev, 1);
+            // Growing keeps what is reserved past the end.
+            if len <= *size {
+                raw.split_off(&keep);
+                for p in pages.split_off(&keep).into_values() {
+                    frame::decref(p);
+                    uncharge(self.dev, 1);
+                }
             }
             if !len.is_multiple_of(PAGE_SIZE as u64)
                 && len < *size
@@ -282,13 +285,23 @@ impl TmpNode {
                 e => break e,
             }
         };
-        let mut d = self.data.lock();
-        if let Data::File { pages, raw, .. } = &mut *d {
-            let mine: Vec<u64> = raw.range(first..at).copied().collect();
-            for i in mine {
+        // Those still unused are this call's. Nothing here allocates.
+        let mut more = true;
+        while more {
+            let mut d = self.data.lock();
+            let Data::File { pages, raw, .. } = &mut *d else {
+                break;
+            };
+            for _ in 0..64 {
+                let Some(&i) = raw.range(first..at.max(first)).next() else {
+                    more = false;
+                    break;
+                };
                 raw.remove(&i);
-                frame::decref(pages.remove(&i).unwrap());
-                uncharge(self.dev, 1);
+                if let Some(p) = pages.remove(&i) {
+                    frame::decref(p);
+                    uncharge(self.dev, 1);
+                }
             }
         }
         r
@@ -594,7 +607,8 @@ fn charge_inode(dev: u64) -> KResult<()> {
 
 /// A page for instance `dev` (ENOSPC past its size limit or out of memory).
 fn alloc_page(dev: u64) -> KResult<u64> {
-    if !charge(dev) {
+    // The kernel needs memory of its own, also to give this back.
+    if !frame::user_reserve_ok() || !charge(dev) {
         return Err(ENOSPC);
     }
     let p = frame::alloc().ok_or_else(|| {
@@ -914,6 +928,7 @@ impl Node for TmpNode {
         {
             return Err(EOPNOTSUPP);
         }
+        super::perm::kill_priv(self);
         let seals = || self.seals.load(Ordering::Relaxed);
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
             let _s = self.sizing.lock();

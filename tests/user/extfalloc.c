@@ -2,10 +2,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -22,6 +24,8 @@ static void show(int f) {
 }
 static int fresh(int n, int tail) { unlink("/d/f"); int f = open("/d/f", O_CREAT | O_RDWR, 0600); static char w[65536]; for (int i = 0; i < n; i++) memset(w, 'a' + i % 26, bs), pwrite(f, w, bs, (long)i * bs); if (tail) memset(w, 'z', tail), pwrite(f, w, tail, (long)n * bs); fsync(f); return f; }
 static void one(const char *n, int blocks, int tail, int mode, long off, long len) { int f = fresh(blocks, tail); printf("  %s: %s\n", n, res(fallocate(f, mode, off, len))); show(f); fsync(f); close(f); }
+static volatile char *map, val; static volatile int go; static long at;
+static void *store(void *x) { while (!go) ; map[at] = val; return 0; }
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0); mkdir("/proc", 0755), mount("p", "/proc", "proc", 0, 0), mkdir("/dev", 0755), mkdir("/d", 0755); char l[99]; int maj, min; FILE *q = fopen("/proc/partitions", "r");
     while (fgets(l, 99, q)) if (strstr(l, " vda") && sscanf(l, "%d %d", &maj, &min) == 2) unlink("/dev/vda"), mknod("/dev/vda", S_IFBLK | 0600, makedev(maj, min));
@@ -38,7 +42,8 @@ int main(int argc, char **argv) {
     puts("case: times"); static const struct { const char *n; int mode; long off, len; } T[] = {{"allocate", 0, 0, 8}, {"keep", KEEP, 0, 8}, {"nothing new", 0, 0, 1}, {"punch", PUNCH | KEEP, 0, 1}, {"punch past the end", PUNCH | KEEP, 9, 1}, {"zero", ZERO, 0, 1}, {"collapse", COLLAPSE, 0, 1}, {"insert", INSERT, 1, 1}};
     for (int i = 0; i < 8; i++) { f = fresh(3, 0); struct timespec old[2] = {{1000, 0}, {1000, 0}}; futimens(f, old); fchmod(f, 06755); struct stat x, y; fstat(f, &x); usleep(20000); int r = fallocate(f, T[i].mode, T[i].off * B, T[i].len * B); fstat(f, &y); printf("  %s: %s%s%s, mode %o\n", T[i].n, res(r), y.st_mtime != 1000 ? ", mtime" : "", y.st_ctim.tv_sec != x.st_ctim.tv_sec || y.st_ctim.tv_nsec != x.st_ctim.tv_nsec ? ", ctime" : "", y.st_mode & 07777); close(f); }
     puts("case: by another"); chmod("/d", 0777); for (int i = 0; i < 8; i++) { f = fresh(3, 0); fchmod(f, 06777); struct stat y; fflush(stdout); if (!fork()) { setgid(1000), setuid(1000); int g = open("/d/f", O_RDWR); int r = fallocate(g, T[i].mode, T[i].off * B, T[i].len * B); fstat(f, &y); printf("  %s: %s, mode %o\n", T[i].n, res(r), y.st_mode & 07777); fflush(stdout); _exit(0); } wait(0); close(f); }
-    puts("case: a full disk"); f = fresh(1, 0); printf("  more than there is: %s\n", res(fallocate(f, 0, 0, 1l << 30))); printf("  write to it: %s\n", res(pwrite(f, "x", 1, 9 * B))); ftruncate(f, 0), fsync(f); printf("  after a cut: %s\n", res(fallocate(f, 0, 0, 1 << 20))); close(f);
+    puts("case: a full disk"); f = fresh(1, 0); printf("  more than there is: %s\n", res(fallocate(f, 0, 0, 1l << 30))); printf("  write to it: %s\n", res(pwrite(f, "x", 1, 9 * B))); int g = open("/d/g", O_CREAT | O_RDWR, 0600); pwrite(g, b, 1, 0); while (!fallocate(f, 1, 0, 1l << 30)); printf("  past the end: %s", res(fallocate(g, 0, 5 * B, B))); fstat(g, &s); printf(", size %ld\n", (long)s.st_size); fchmod(f, 06777); fflush(stdout); if (!fork()) { setgid(1000), setuid(1000); f = open("/d/f", O_RDWR); printf("  zeroed by another: %s", res(fallocate(f, ZERO, B / 2, 1l << 30))); fstat(f, &s); printf(", mode %o\n", s.st_mode & 07777); fflush(stdout); _exit(0); } wait(0); close(g), unlink("/d/g"); ftruncate(f, 0), fsync(f); printf("  after a cut: %s\n", res(fallocate(f, 0, 0, 1 << 20))); close(f);
+    puts("case: stores meanwhile"); f = fresh(8, 0); map = mmap(0, 65536, 3, MAP_SHARED, f, 0); int lost[2] = {}; for (int r = 1; r <= 1000; r++) { pthread_t t; long far = 5 * 4096; at = far; char v = r % 100 + 1; char x = 0, y = 0; val = v; memset(b, 0, 8 * 4096), pwrite(f, b, 8 * 4096, 0), ftruncate(f, 8 * 4096); go = 0; pthread_create(&t, 0, store, 0); int ins = r & 1; go = 1; for (volatile int d = r % 97 * 8; d > 0; d--) ; fallocate(f, ins ? INSERT : COLLAPSE, 0, 4096); pthread_join(t, 0); pread(f, &x, 1, far), pread(f, &y, 1, far + (ins ? 4096 : -4096)); lost[ins] += x != v && y != v; } printf("  lost: %d, %d\n", lost[0], lost[1]); munmap((void *)map, 65536), close(f);
     puts("case: conversion"); static const struct { const char *n; int blocks; long hole; int extra; } C[] = {{"empty", 0, 0, 0}, {"three", 3, 0, 0}, {"twelve", 12, 0, 0}, {"thirteen", 13, 0, 0}, {"late", 5, 3, 0}, {"two parts", 5, 1, 1}, {"reserved", 2, 0, 2}};
     for (int i = 0; i < 7; i++) { f = fresh(C[i].blocks, 0); if (C[i].hole && !C[i].extra) fallocate(f, PUNCH | KEEP, 0, C[i].hole * B); if (C[i].extra == 1) fallocate(f, PUNCH | KEEP, B, B); if (C[i].extra == 2) fallocate(f, 0, 0, 5 * B); int fl = 0, g = 0; ioctl(f, FS_IOC_GETFLAGS, &fl); g = fl & ~FS_EXTENT_FL; printf("  %s: off %s", C[i].n, res(ioctl(f, FS_IOC_SETFLAGS, &g))); ioctl(f, FS_IOC_GETFLAGS, &g); printf(" %x", g); if (!(g & FS_EXTENT_FL)) { g |= FS_EXTENT_FL; printf(", on %s", res(ioctl(f, FS_IOC_SETFLAGS, &g))); ioctl(f, FS_IOC_GETFLAGS, &g); printf(" %x", g); } puts(""); show(f); close(f); }
     f = fresh(0, 0); { int fl = 0; ioctl(f, FS_IOC_GETFLAGS, &fl), fl &= ~FS_EXTENT_FL, ioctl(f, FS_IOC_SETFLAGS, &fl); for (int i = 0; i < 30; i++) if (i % 7 != 3) memset(b, 'a' + i % 26, B), pwrite(f, b, B, (long)i * B); fsync(f); show(f); fl |= FS_EXTENT_FL; printf("  a longer one: on %s\n", res(ioctl(f, FS_IOC_SETFLAGS, &fl))); show(f); memset(b, 'Z', B), pwrite(f, b, B, 3l * B), show(f), close(f); }

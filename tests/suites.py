@@ -10174,7 +10174,11 @@ def register(test):
         'case: a full disk',
         '  more than there is: ENOSPC',
         '  write to it: ok',
+        '  past the end: ENOSPC, size 0',
+        '  zeroed by another: ENOSPC, mode 777',
         '  after a cut: ok',
+        'case: stores meanwhile',
+        '  lost: 0, 0',
         'case: conversion',
         '  empty: off ok 0, on ok 80000',
         '    size 0, blocks 0:',
@@ -10391,7 +10395,11 @@ def register(test):
         'case: a full disk',
         '  more than there is: ENOSPC',
         '  write to it: ok',
+        '  past the end: ENOSPC, size 0',
+        '  zeroed by another: ENOSPC, mode 777',
         '  after a cut: ok',
+        'case: stores meanwhile',
+        '  lost: 0, 0',
         'case: conversion',
         '  empty: off ok 0, on ok 80000',
         '    size 0, blocks 0:',
@@ -10498,6 +10506,20 @@ def register(test):
         '  then: size 32768, blocks 64, free 242, data 0-8 ENXIO',
         '  write sealed: ok',
         'TEST PASS shfalloc',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Reserving more memory than there is. (Linux kills the test for it: only the first part is its output.) Output as Linux 7.0's.
+    test("fallfull", "init=/tests/fallfull", [
+        'case: a reservation, then growing below it',
+        '  20 pages: blocks 34',
+        '  32 pages: blocks 34',
+        '  33 pages: blocks 34',
+        '  33 pages: blocks 33',
+        '  32 pages: blocks 32',
+        '  40 pages: blocks 32',
+        'case: too much',
+        '  refused or killed: yes',
+        '  memory is back',
+        'TEST PASS fallfull',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
