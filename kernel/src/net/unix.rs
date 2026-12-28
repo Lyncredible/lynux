@@ -639,21 +639,18 @@ impl SocketOps for UnixSocket {
         let key = if name.starts_with('@') {
             self.abstract_key(&name)
         } else {
-            let (dir, dpath, base) =
-                crate::syscall::fs::lookup_parent_at(crate::syscall::fs::AT_FDCWD, &name)?;
-            crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SOCK)?;
-            let umask = crate::task::current().fs().lock().umask;
+            let at = crate::syscall::fs::AT_FDCWD;
+            let used = |e| if e == EEXIST { EADDRINUSE } else { e };
             // As mknod: an existing name first, then write+search on the
             // directory; owned like any new file.
-            if dir.lookup(&base).is_ok() {
-                return Err(EADDRINUSE);
-            }
+            let (dir, dpath, base, _) =
+                crate::syscall::fs::new_name(at, &name, false).map_err(used)?;
+            crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SOCK)?;
+            let umask = crate::task::current().fs().lock().umask;
             use crate::fs::perm;
-            perm::check(&*dir, perm::MAY_WRITE | perm::MAY_EXEC)?;
+            perm::may_create(&*dir)?;
             let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::Socket, 0o777, umask);
-            let n = dir
-                .create(&base, Kind::Socket, m, 0)
-                .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
+            let n = dir.create(&base, Kind::Socket, m, 0).map_err(used)?;
             perm::init_owner(&*dir, &*n);
             crate::fs::acl::apply(&*n, inh);
             crate::inotify::dir_event(&*dir, &base, Some(&*n), crate::inotify::IN_CREATE, 0);

@@ -89,6 +89,32 @@ pub fn lookup_parent_at(dirfd: i32, p: &str) -> KResult<(Arc<dyn Node>, String, 
     Ok((dir, dpath, name))
 }
 
+const NAME_MAX: usize = 255;
+
+/// The place for a new entry, a directory if `dir` (Linux filename_create):
+/// EEXIST before EROFS.
+pub fn new_name(
+    dirfd: i32,
+    p: &str,
+    dir: bool,
+) -> KResult<(Arc<dyn Node>, String, String, Arc<path::MntFlags>)> {
+    let r = lookup_parent_at_r(dirfd, p, None)?;
+    if matches!(&*r.2, "." | "..") {
+        return Err(EEXIST);
+    }
+    if r.2.len() > NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    match r.0.lookup(&r.2) {
+        Ok(_) => return Err(EEXIST),
+        Err(ENOENT) if p.ends_with('/') && !dir => return Err(ENOENT),
+        Err(ENOENT) => {}
+        Err(e) => return Err(e),
+    }
+    deny_ro(&r.1)?;
+    Ok(r)
+}
+
 /// EROFS if resolved path `p` is on a read-only mount.
 pub(super) fn deny_ro(p: &str) -> KResult<()> {
     if p.is_empty() {
@@ -206,6 +232,12 @@ fn open_node_r(
     let mut created = false;
     let r = if flags & O_CREAT != 0 {
         let (dir, dpath, name, mnt) = lookup_parent_at_r(dirfd, p, restrict)?;
+        if p.ends_with('/') {
+            return Err(EISDIR);
+        }
+        if matches!(&*name, "." | "..") {
+            return Err(if flags & O_EXCL != 0 { EEXIST } else { EISDIR });
+        }
         match dir.lookup(&name) {
             Ok(n) => {
                 if flags & O_EXCL != 0 {
@@ -248,9 +280,9 @@ fn open_node_r(
                 if name == "." {
                     return Err(EISDIR);
                 }
-                perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
                 deny_ro(&dpath)?;
                 crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_REG)?;
+                perm::may_create(&*dir)?;
                 let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::File, mode, umask);
                 let n = dir.create(&name, Kind::File, m, 0)?;
                 perm::init_owner(&*dir, &*n);
@@ -276,7 +308,7 @@ fn open_node_r(
     if flags & O_DIRECTORY != 0 && kind != Kind::Dir {
         return Err(ENOTDIR);
     }
-    if kind == Kind::Dir && flags & O_ACCMODE != O_RDONLY {
+    if kind == Kind::Dir && (flags & O_ACCMODE != O_RDONLY || flags & O_CREAT != 0) {
         return Err(EISDIR);
     }
     if flags & O_CREAT != 0
@@ -358,7 +390,7 @@ fn open_node_r(
 
 pub fn sys_openat(dirfd: i32, p: u64, flags: u32, mode: u32) -> KResult<u64> {
     // Linux's build_open_flags checks the flags before the path is read.
-    open_flags_check(flags)?;
+    let flags = open_flags_check(flags)?;
     let s = user_path(p)?;
     if flags & O_TMPFILE == O_TMPFILE {
         return open_tmpfile(&lookup_at(dirfd, &s, true)?, flags, mode);
@@ -428,7 +460,7 @@ pub fn sys_openat2(dirfd: i32, p: u64, how: u64, size: u64) -> KResult<u64> {
     if resolve & path::RESOLVE_CACHED != 0 {
         return Err(EAGAIN);
     }
-    open_flags_check(flags)?;
+    let flags = open_flags_check(flags)?;
     let s = user_path(p)?;
     let restrict = Some(path::Restrict { flags: resolve });
     if flags & O_TMPFILE == O_TMPFILE {
@@ -458,7 +490,7 @@ fn file_flags(flags: u32) -> u32 {
 /// then build_open_flags): with O_PATH only its own flags count;
 /// O_DIRECTORY with O_CREAT is EINVAL, and O_TMPFILE (__O_TMPFILE here)
 /// needs O_DIRECTORY and write access.
-fn open_flags_check(flags: u32) -> KResult<()> {
+fn open_flags_check(flags: u32) -> KResult<u32> {
     let mut f = flags;
     if f & O_PATH != 0 {
         f &= O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC;
@@ -468,7 +500,7 @@ fn open_flags_check(flags: u32) -> KResult<()> {
     {
         return Err(EINVAL);
     }
-    Ok(())
+    Ok(f)
 }
 
 /// O_TMPFILE in the already resolved directory `dir`: an unnamed file on
@@ -479,7 +511,8 @@ fn open_tmpfile(dir: &Resolved, flags: u32, mode: u32) -> KResult<u64> {
     if dir.node.kind() != Kind::Dir {
         return Err(ENOTDIR);
     }
-    perm::check(&*dir.node, MAY_WRITE | MAY_EXEC)?;
+    deny_ro(&dir.path)?;
+    perm::may_make(&*dir.node)?;
     let umask = current().fs().lock().umask;
     let (m, inh) = crate::fs::acl::create_mode(&*dir.node, Kind::File, mode & 0o7777, umask);
     let n: Arc<dyn Node> = match dir.node.create_tmpfile(m, flags & O_EXCL == 0) {
@@ -1420,12 +1453,9 @@ pub fn sys_chroot(p: u64) -> KResult<u64> {
 
 pub fn sys_mkdirat(dirfd: i32, p: u64, mode: u32) -> KResult<u64> {
     let s = user_path(p)?;
-    let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
-    if name == "." || name == ".." || dir.lookup(&name).is_ok() {
-        return Err(EEXIST);
-    }
+    let (dir, dpath, name, _) = new_name(dirfd, &s, true)?;
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_DIR)?;
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
+    perm::may_create(&*dir)?;
     let umask = current().fs().lock().umask;
     let (m, inh) = crate::fs::acl::create_mode(&*dir, Kind::Dir, mode & 0o7777, umask);
     let n = dir.create(&name, Kind::Dir, m, 0)?;
@@ -1445,7 +1475,7 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
         _ => return Err(EINVAL),
     }
     let s = user_path(p)?;
-    let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
+    let (dir, dpath, name, _) = new_name(dirfd, &s, false)?;
     let umask = current().fs().lock().umask;
     let kind = if mode & S_IFMT == 0 {
         Kind::File
@@ -1453,13 +1483,14 @@ pub fn sys_mknodat(dirfd: i32, p: u64, mode: u32, dev: u64) -> KResult<u64> {
         Kind::from_mode(mode)
     };
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::make_right(kind))?;
-    // Device nodes need privilege (CAP_MKNOD).
+    perm::may_create(&*dir)?;
+    // Device nodes need privilege (CAP_MKNOD), but for a whiteout.
     if matches!(kind, Kind::CharDev | Kind::BlockDev)
+        && !(kind == Kind::CharDev && dev as u32 == 0)
         && !crate::task::cred::capable(crate::task::cred::CAP_MKNOD)
     {
         return Err(EPERM);
     }
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
     let (m, inh) = crate::fs::acl::create_mode(&*dir, kind, mode & 0o7777, umask);
     let n = dir.create(&name, kind, m, dev)?;
     perm::init_owner(&*dir, &*n);
@@ -1476,6 +1507,9 @@ pub fn sys_unlinkat(dirfd: i32, p: u64, flags: u32) -> KResult<u64> {
     let (dir, dpath, name) = lookup_parent_at(dirfd, &s)?;
     if name == "." {
         return Err(EINVAL);
+    }
+    if name.len() > NAME_MAX {
+        return Err(ENAMETOOLONG);
     }
     let child = dir.lookup(&name).ok();
     if let Some(c) = &child {
@@ -1531,7 +1565,13 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
         return Err(if noreplace { EEXIST } else { EBUSY });
     }
     deny_ro(&opath)?;
+    if oname.len() > NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
     let node = odir.lookup(&oname)?;
+    if nname.len() > NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
     let target = match ndir.lookup(&nname) {
         Ok(_) if noreplace => return Err(EEXIST),
         Ok(t) => Some(t),
@@ -1560,8 +1600,10 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     match &target {
         // Each entry moves to the other directory.
         Some(t) if exchange => {
-            crate::landlock::check_reparent(&opath, &npath, node.kind(), true, None)?;
-            crate::landlock::check_reparent(&npath, &opath, t.kind(), true, None)?;
+            let a = crate::landlock::check_reparent(&opath, &npath, node.kind(), true, None);
+            let b = crate::landlock::check_reparent(&npath, &opath, t.kind(), true, None);
+            // EACCES rather than EXDEV.
+            if b == Err(EACCES) { b } else { a.and(b) }?;
         }
         t => {
             let replaced = t.as_ref().map(|t| t.kind());
@@ -1576,7 +1618,7 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     perm::may_delete(&*odir, &*node)?;
     match &target {
         Some(t) => perm::may_delete(&*ndir, &**t)?,
-        None => perm::check(&*ndir, MAY_WRITE | MAY_EXEC)?,
+        None => perm::may_create(&*ndir)?,
     }
     if target.is_some() && !exchange && is_dir != to_dir {
         return Err(if is_dir { ENOTDIR } else { EISDIR });
@@ -1597,7 +1639,12 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
     if exchange {
         odir.exchange(&oname, &ndir, &nname)?;
     } else {
-        odir.rename(&oname, &ndir, &nname)?;
+        if flags & RENAME_WHITEOUT != 0 {
+            let w = odir.rename_whiteout(&oname, &ndir, &nname)?;
+            perm::init_owner(&*odir, &*w);
+        } else {
+            odir.rename(&oname, &ndir, &nname)?;
+        }
         if target.is_some() {
             crate::fs::live::removed(&to);
         }
@@ -1629,11 +1676,6 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<
             }
         }
     }
-    // RENAME_WHITEOUT leaves a whiteout (a 0:0 character device) behind.
-    if flags & RENAME_WHITEOUT != 0 {
-        let w = odir.create(&oname, Kind::CharDev, 0, 0)?;
-        perm::init_owner(&*odir, &*w);
-    }
     Ok(0)
 }
 
@@ -1651,11 +1693,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         },
     )?;
     let ns = user_path(np)?;
-    let (dir, dpath, name, dmnt) = lookup_parent_at_r(nd, &ns, None)?;
-    deny_ro(&dpath)?;
-    if dir.lookup(&name).is_ok() {
-        return Err(EEXIST);
-    }
+    let (dir, dpath, name, dmnt) = new_name(nd, &ns, false)?;
     let mnt = match &via {
         Via::Entry(r) => r.mnt.clone(),
         Via::Fd(f) => f.mnt(),
@@ -1675,7 +1713,7 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
         Some((d, _)) => d,
     };
     crate::landlock::check_reparent(src_dir, &dpath, target.kind(), false, None)?;
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
+    perm::may_create(&*dir)?;
     attr::deny_change(&*target)?;
     dir.link(&name, &target)?;
     crate::inotify::self_event(&*target, crate::inotify::IN_ATTRIB);
@@ -1685,13 +1723,13 @@ pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> KResult<u64
 
 pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> KResult<u64> {
     let t = user_path(target)?;
-    let ns = user_path(np)?;
-    let (dir, dpath, name) = lookup_parent_at(nd, &ns)?;
-    if dir.lookup(&name).is_ok() {
-        return Err(EEXIST);
+    if t.is_empty() {
+        return Err(ENOENT);
     }
+    let ns = user_path(np)?;
+    let (dir, dpath, name, _) = new_name(nd, &ns, false)?;
     crate::landlock::check_path(&dpath, Some(&dir), crate::landlock::FS_MAKE_SYM)?;
-    perm::check(&*dir, MAY_WRITE | MAY_EXEC)?;
+    perm::may_create(&*dir)?;
     let n = dir.symlink(&name, &t)?;
     perm::init_owner(&*dir, &*n);
     crate::inotify::dir_event(&*dir, &name, Some(&*n), crate::inotify::IN_CREATE, 0);

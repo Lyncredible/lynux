@@ -789,7 +789,7 @@ pub fn display_path(p: &str) -> String {
 
 /// The user namespace owning each filesystem instance created in a user
 /// namespace (tmpfs); others belong to the initial one.
-/// Entries go once the filesystem's root node or the namespace is gone.
+/// Entries go once the filesystem's root node is gone.
 type SbOwner = (
     u64,
     alloc::sync::Weak<dyn Node>,
@@ -799,21 +799,39 @@ static SB_OWNER: SpinLock<Vec<SbOwner>> = SpinLock::new(Vec::new());
 
 pub fn set_sb_owner(dev: u64, root: &Arc<dyn Node>, owner: &Arc<crate::userns::UserNs>) {
     let mut o = SB_OWNER.lock();
-    o.retain(|(d, r, w)| *d != dev && r.strong_count() > 0 && w.strong_count() > 0);
+    o.retain(|(d, r, _)| *d != dev && r.strong_count() > 0);
     if !owner.is_init() {
         o.push((dev, Arc::downgrade(root), Arc::downgrade(owner)));
     }
 }
 
+/// The user namespace owning filesystem `dev`; None: the initial one.
+/// It may have ended, with a file or directory still open.
+fn sb_owner(dev: u64) -> Option<alloc::sync::Weak<crate::userns::UserNs>> {
+    let o = SB_OWNER.lock();
+    let mut o = o.iter();
+    o.find(|(d, r, _)| *d == dev && r.strong_count() > 0)
+        .map(|(_, _, w)| w.clone())
+}
+
+/// Whether the filesystem of `dir` can record these ids as an owner
+/// (fsuidgid_has_mapping); none, once its namespace has ended.
+pub fn owner_known(dir: &dyn Node, uid: u32, gid: u32) -> bool {
+    if SB_OWNER.lock().is_empty() {
+        return true;
+    }
+    let Some(ns) = sb_owner(dir.stat().dev) else {
+        return true;
+    };
+    ns.upgrade()
+        .is_some_and(|ns| ns.up(uid, false).is_some() && ns.up(gid, true).is_some())
+}
+
 /// Superblock-wide changes (remount, reconfigure) need CAP_SYS_ADMIN in
 /// the user namespace owning the filesystem, not only the mount namespace.
 pub fn sb_admin(dev: u64) -> KResult<()> {
-    let owner = SB_OWNER
-        .lock()
-        .iter()
-        .find(|(d, r, _)| *d == dev && r.strong_count() > 0)
-        .and_then(|(_, _, w)| w.upgrade())
-        .unwrap_or_else(crate::userns::init);
+    let owner = sb_owner(dev).and_then(|w| w.upgrade());
+    let owner = owner.unwrap_or_else(crate::userns::init);
     if crate::task::cred::ns_capable(&owner, crate::ns::CAP_SYS_ADMIN) {
         Ok(())
     } else {

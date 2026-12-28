@@ -21,8 +21,11 @@
   `rootmnt` (matches Linux), `diskroot-ro`.
 - [ ] proc and sysfs never allow exec on
   Linux (SB_I_NOEXEC); MS_REC and AT_RECURSIVE change one mount.
-- [ ] Creating a file needs the caller's IDs mapped in the filesystem's user
-  namespace (EOVERFLOW).
+- [x] Creating a file needs the caller's IDs mapped in the filesystem's user
+  namespace (EOVERFLOW), and what exists is EEXIST before EROFS. O_TMPFILE is
+  EROFS on a read-only mount. Tests: `idmapfs`, `idmapord` (match Linux).
+- [x] Nothing is made in or moved to a removed directory (ENOENT). Test:
+  `deaddir` (matches Linux), which also moves indexed ext4 directories.
 - [ ] A mount covers its directory in every mount that shows it, where on
   Linux only in its parent. So copies need no submounts (MS_REC,
   AT_RECURSIVE), but binds can form a loop, and a copy shows what a locked
