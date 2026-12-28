@@ -11,4 +11,9 @@
 - [ ] The stacks the CPUs start on, and idle on, have no such hole.
 - [x] Addresses and lengths past the end of user memory, and sums that wrap, are
   refused as on Linux by the calls that take them (test `farmem`).
+- [x] mremap over several mappings moves each on its own (test `remapmany`); it put
+  all their pages under the first, which made read-only file pages writable.
+- [x] Crafted programs can't stop the kernel (test `badelf`), nor can a return to an
+  address the CPU refuses (`badrip`).
+- [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

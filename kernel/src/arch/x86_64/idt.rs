@@ -74,6 +74,29 @@ trap_common:
     push %r14
     push %r15
     cld
+    // A fault at the iretq below, on the way to an address or segment that
+    // can't be: the user's GS is in place already, and the frame it went by is
+    // above this one. The registers join it, as if the fault came from there.
+    testb $3, 144(%rsp)
+    jnz 4f
+    mov 120(%rsp), %rax
+    sub $11, %rax
+    cmp $2, %rax
+    ja 4f
+    lea trap_iretq(%rip), %rax
+    cmp %rax, 136(%rsp)
+    jne 4f
+    swapgs
+    mov 160(%rsp), %rdi
+    sub $136, %rdi
+    mov $16, %ecx
+3:
+    mov (%rsp,%rcx,8), %rax
+    mov %rax, (%rdi,%rcx,8)
+    dec %ecx
+    jns 3b
+    mov %rdi, %rsp
+4:
     mov %rsp, %rdi
     call trap_handler
 .global trap_return
@@ -99,6 +122,8 @@ trap_return:
     swapgs
 2:
     add $16, %rsp
+.global trap_iretq
+trap_iretq:
     iretq
 "#,
     options(att_syntax)

@@ -63,17 +63,15 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 fn parse(node: &Arc<dyn Node>) -> KResult<Elf> {
     let h = read_full(node, 0, 64)?;
-    if &h[0..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 || u16_at(&h, 18) != 62 {
+    // The class and the byte order aren't looked at, as on Linux.
+    if &h[0..4] != b"\x7fELF" || u16_at(&h, 18) != 62 {
         return Err(ENOEXEC);
     }
     let ty = u16_at(&h, 16);
-    if ty != ET_EXEC && ty != ET_DYN {
-        return Err(ENOEXEC);
-    }
     let phoff = u64_at(&h, 32);
     let phentsize = u16_at(&h, 54) as usize;
     let phnum = u16_at(&h, 56);
-    if phentsize != 56 || phnum == 0 || phnum > 128 {
+    if phentsize != 56 || phnum == 0 || phnum as usize * 56 > 65536 {
         return Err(ENOEXEC);
     }
     let ph = read_full(node, phoff, phentsize * phnum as usize)?;
@@ -100,6 +98,22 @@ fn parse(node: &Arc<dyn Node>) -> KResult<Elf> {
     })
 }
 
+/// Whether the program's segments can all be in user memory, at `bias`.
+fn check_segments(elf: &Elf, bias: u64) -> KResult<()> {
+    for p in elf.phdrs.iter().filter(|p| p.ty == PT_LOAD) {
+        let fits = |at: u64| at < STACK_TOP && p.memsz <= STACK_TOP - at;
+        if p.filesz > p.memsz || !fits(p.vaddr) || !fits(bias.wrapping_add(p.vaddr)) {
+            return Err(EINVAL);
+        }
+        let end = p.offset.checked_add(p.filesz);
+        let apart = p.offset.wrapping_sub(p.vaddr) & (PAGE - 1) != 0;
+        if p.filesz > 0 && (apart || end.is_none_or(|e| e > i64::MAX as u64)) {
+            return Err(EINVAL);
+        }
+    }
+    Ok(())
+}
+
 /// Map all PT_LOAD segments at `bias`. Returns the highest mapped address.
 fn load_segments(
     m: &mut MmInner,
@@ -108,6 +122,7 @@ fn load_segments(
     bias: u64,
     name: &str,
 ) -> KResult<u64> {
+    check_segments(elf, bias)?;
     let mut top = 0;
     for ph in elf.phdrs.iter().filter(|p| p.ty == PT_LOAD) {
         let mut prot = 0;
@@ -136,7 +151,7 @@ fn load_segments(
             )?;
         }
         // Zero the tail of the last file page that belongs to bss.
-        if ph.memsz > ph.filesz && file_end & (PAGE - 1) != 0 {
+        if ph.filesz > 0 && ph.memsz > ph.filesz && file_end & (PAGE - 1) != 0 {
             let len = page_up(file_end) - file_end;
             let was = prot;
             if was & PROT_WRITE == 0 {
@@ -170,6 +185,7 @@ fn load_segments(
     Ok(top)
 }
 
+/// The pages from its lowest segment to the end of its highest; (0, 0) with none.
 fn load_bias_span(elf: &Elf) -> (u64, u64) {
     let lo = elf
         .phdrs
@@ -182,10 +198,47 @@ fn load_bias_span(elf: &Elf) -> (u64, u64) {
         .phdrs
         .iter()
         .filter(|p| p.ty == PT_LOAD)
-        .map(|p| page_up(p.vaddr + p.memsz))
+        .map(|p| page_up(p.vaddr.saturating_add(p.memsz).min(STACK_TOP)))
         .max()
         .unwrap_or(0);
     (lo, hi)
+}
+
+struct Interp {
+    node: Arc<dyn Node>,
+    path: String,
+    elf: Elf,
+}
+
+/// The interpreter `elf` names, opened and its headers read.
+fn open_interp(node: &Arc<dyn Node>, elf: &Elf) -> KResult<Option<Interp>> {
+    let Some(ip) = elf.phdrs.iter().find(|p| p.ty == PT_INTERP) else {
+        return Ok(None);
+    };
+    if !(2..=4096).contains(&ip.filesz) {
+        return Err(ENOEXEC);
+    }
+    if ip
+        .offset
+        .checked_add(ip.filesz)
+        .is_none_or(|e| e > i64::MAX as u64)
+    {
+        return Err(EINVAL);
+    }
+    let short = |e| if e == ENOEXEC { EIO } else { e };
+    let raw = read_full(node, ip.offset, ip.filesz as usize).map_err(short)?;
+    if raw.last() != Some(&0) {
+        return Err(ENOEXEC);
+    }
+    let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    let path = core::str::from_utf8(name).map_err(|_| ENOEXEC)?.to_string();
+    let fsx = crate::task::current().fs().lock().clone();
+    let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &path, true)?;
+    crate::fs::perm::may_exec(&*r.node, r.mnt.get())?;
+    crate::fs::touch_atime(&*r.node, || r.mnt.get());
+    let elf = parse(&r.node).map_err(|e| if e == ENOEXEC { ELIBBAD } else { e })?;
+    let node = r.node;
+    Ok(Some(Interp { node, path, elf }))
 }
 
 pub struct Image {
@@ -195,9 +248,6 @@ pub struct Image {
     /// AT_EXECFD's value: its stack address and its auxv index, for exec to
     /// fill in once it has the descriptor.
     pub execfd_at: Option<(u64, usize)>,
-    /// A segment is both to be written and executed, which the new memory won't
-    /// have (PR_SET_MDWE).
-    pub refused: bool,
     /// Its ELF interpreter.
     pub interp: Option<Arc<dyn Node>>,
 }
@@ -237,6 +287,8 @@ fn cpuid_edx1() -> u64 {
 
 /// Build a new address space for `node` (already resolved; `path` for AT_EXECFN;
 /// proposed credentials are private until the old threads have exited).
+/// `begun` tells whether an error came past the point of no return, where Linux
+/// can only kill the process.
 pub fn load(
     node: &Arc<dyn Node>,
     path: &str,
@@ -246,12 +298,18 @@ pub fn load(
     secure: bool,
     execfd: bool,
     personality: u32,
+    begun: &mut bool,
 ) -> KResult<Image> {
     if node.kind() != Kind::File {
         return Err(EACCES);
     }
     let elf = parse(node)?;
+    if elf.ty != ET_EXEC && elf.ty != ET_DYN {
+        return Err(ENOEXEC);
+    }
+    let interp = open_interp(node, &elf)?;
     let mm = Mm::new()?;
+    *begun = true;
     let mut m = mm.inner.lock();
     // setup_new_exec: the mmap area ends below the stack's rlimit.
     let stack_rlimit = crate::task::current().process.rlimits.lock()[3].0;
@@ -281,9 +339,13 @@ pub fn load(
         0
     } else if static_pie {
         let (lo, hi) = load_bias_span(&elf);
-        m.find_gap(hi - lo).ok_or(ENOMEM)? - lo
+        let gap = m.find_gap(hi.saturating_sub(lo)).ok_or(ENOMEM)?;
+        gap.wrapping_sub(lo)
     } else {
-        (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
+        // Where its first segment goes.
+        let first = elf.phdrs.iter().find(|p| p.ty == PT_LOAD);
+        let at = (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1);
+        at.wrapping_sub(first.map_or(0, |p| page_down(p.vaddr)))
     };
     let denies = crate::syscall::prctl::mdwe_inherited();
     // One with nothing from the file is made as the heap is, which isn't asked.
@@ -291,7 +353,9 @@ pub fn load(
         let mut all = e.phdrs.iter();
         all.any(|p| p.ty == PT_LOAD && p.flags & 3 == 3 && p.filesz > 0)
     };
-    let mut refused = denies && both(&elf);
+    if denies && both(&elf) {
+        return Err(EACCES);
+    }
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     m.set_live_node(node, &crate::fs::live::LivePath::new(path.into()));
     {
@@ -333,35 +397,27 @@ pub fn load(
         .find(|p| p.ty == PT_PHDR)
         .map(|p| bias + p.vaddr)
         .unwrap_or(bias + lo + elf.phoff);
-    let mut entry = bias + elf.entry;
+    let mut entry = bias.wrapping_add(elf.entry);
     let mut interp_base = 0;
-    let mut interp = None;
-    if let Some(ip) = elf.phdrs.iter().find(|p| p.ty == PT_INTERP) {
-        let raw = read_full(node, ip.offset, ip.filesz as usize)?;
-        let ipath = core::str::from_utf8(&raw)
-            .map_err(|_| ENOEXEC)?
-            .trim_end_matches('\0')
-            .to_string();
-        let t = crate::task::current();
-        let fsx = t.fs().lock().clone();
-        let r = crate::fs::path::resolve(&fsx.root, &fsx.cwd, &ipath, true)?;
-        let inode = r.node;
-        crate::fs::perm::may_exec(&*inode, r.mnt.get())?;
-        crate::fs::touch_atime(&*inode, || r.mnt.get());
-        let ielf = parse(&inode)?;
-        let (ilo, ihi) = load_bias_span(&ielf);
-        let ibase = if ielf.ty == ET_DYN {
-            m.find_gap(ihi - ilo).ok_or(ENOMEM)? - ilo
-        } else {
-            0
-        };
-        refused |= denies && both(&ielf);
-        load_segments(&mut m, &inode, &ielf, ibase, &ipath)?;
-        m.set_live_node(&inode, &crate::fs::live::LivePath::new(ipath.clone()));
-        interp_base = ibase;
-        entry = ibase + ielf.entry;
-        interp = Some(inode);
+    if let Some(ip) = &interp {
+        let ielf = &ip.elf;
+        if ielf.ty != ET_EXEC && ielf.ty != ET_DYN || denies && both(ielf) {
+            return Err(ENOEXEC);
+        }
+        let (ilo, ihi) = load_bias_span(ielf);
+        if ielf.ty == ET_DYN {
+            let gap = m.find_gap(ihi.saturating_sub(ilo)).ok_or(ENOMEM)?;
+            interp_base = gap.wrapping_sub(ilo);
+        }
+        load_segments(&mut m, &ip.node, ielf, interp_base, &ip.path)?;
+        let path = crate::fs::live::LivePath::new(ip.path.clone());
+        m.set_live_node(&ip.node, &path);
+        entry = interp_base.wrapping_add(ielf.entry);
     }
+    if entry >= STACK_TOP {
+        return Err(EINVAL);
+    }
+    let interp = interp.map(|i| i.node);
     // map_vdso: [vvar] (4 pages), [vvar_vclock] (2), then the 2-page
     // [vdso] holding the linux-vdso.so.1 image, top-down after the
     // interpreter.
@@ -486,6 +542,7 @@ pub fn load(
     // The exec argument budget excludes auxv, alignment and random gaps.
     // Check only that the completed stack fits the reserved mapping here.
     if total > STACK_SIZE as usize {
+        *begun = false; // counted before that on Linux
         return Err(E2BIG);
     }
     // As Linux's setup_arg_pages: the stack starts as the pages the
@@ -525,7 +582,6 @@ pub fn load(
         entry,
         sp,
         execfd_at,
-        refused,
         interp,
     })
 }
