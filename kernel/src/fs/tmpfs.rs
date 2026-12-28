@@ -19,6 +19,7 @@ pub fn new_dev() -> u64 {
     minor & 0xff | (minor & !0xff) << 12
 }
 
+#[derive(Clone)]
 struct Meta {
     mode: u32,
     uid: u32,
@@ -387,6 +388,140 @@ impl TmpNode {
         self.seals.store(seals, Ordering::Relaxed);
     }
 
+    /// This directory and those above it; they stay so under RENAMES.
+    fn line(&self) -> Vec<*const TmpNode> {
+        let (mut v, mut cur) = (Vec::new(), self.arc());
+        loop {
+            v.push(Arc::as_ptr(&cur));
+            let p = match &*cur.data.lock() {
+                Data::Dir { parent, .. } => parent.upgrade(),
+                _ => None,
+            };
+            match p {
+                Some(p) if !Arc::ptr_eq(&p, &cur) => cur = p,
+                _ => return v,
+            }
+        }
+    }
+
+    /// Rename or exchange. Both directories stay locked throughout, so
+    /// nobody finds a name missing.
+    fn move_entry(
+        &self,
+        name: &str,
+        newdir: &Arc<dyn Node>,
+        newname: &str,
+        exchange: bool,
+    ) -> KResult<()> {
+        self.check_mutable()?;
+        let nd = downcast(newdir).ok_or(EXDEV)?;
+        if nd.dev != self.dev {
+            return Err(EXDEV);
+        }
+        if self.kind() != Kind::Dir || nd.kind() != Kind::Dir {
+            return Err(ENOTDIR);
+        }
+        // Dropped after the locks.
+        let (src, dst);
+        let _r = RENAMES.lock();
+        let (up, nup) = (self.line(), nd.line());
+        let same = core::ptr::eq(self, nd);
+        // The upper one first, as unlink takes a directory and then its
+        // child.
+        let (mut first, mut second);
+        let (from, to) = if same {
+            first = self.data.lock();
+            (&mut *first, None)
+        } else if up.contains(&(nd as *const _)) {
+            first = nd.data.lock();
+            second = self.data.lock();
+            (&mut *second, Some(&mut *first))
+        } else {
+            first = self.data.lock();
+            second = nd.data.lock();
+            (&mut *first, Some(&mut *second))
+        };
+        let get = |d: &Data, n: &str| match d {
+            Data::Dir { entries, .. } => entries.get(n).cloned(),
+            _ => None,
+        };
+        src = get(from, name).ok_or(ENOENT)?;
+        dst = get(to.as_deref().unwrap_or(from), newname);
+        let src_dir = src.kind() == Kind::Dir;
+        // Refuse moving a directory into its own subtree.
+        if nup.contains(&Arc::as_ptr(&src)) {
+            return Err(EINVAL);
+        }
+        let dst_dir = dst.as_ref().is_some_and(|d| d.kind() == Kind::Dir);
+        match &dst {
+            Some(d) if Arc::ptr_eq(d, &src) => return Ok(()),
+            Some(d) if up.contains(&Arc::as_ptr(d)) => {
+                return Err(if exchange { EINVAL } else { ENOTEMPTY });
+            }
+            None if exchange => return Err(ENOENT),
+            Some(_) if exchange => {}
+            Some(_) if src_dir && !dst_dir => return Err(ENOTDIR),
+            Some(_) if !src_dir && dst_dir => return Err(EISDIR),
+            Some(d) => {
+                if let Data::Dir { entries, .. } = &*d.data.lock()
+                    && !entries.is_empty()
+                {
+                    return Err(ENOTEMPTY);
+                }
+            }
+            None => {}
+        }
+        if let Data::Dir { entries, order, .. } = &mut *from {
+            match &dst {
+                Some(d) if exchange => {
+                    entries.insert(name.to_string(), d.clone());
+                }
+                _ => {
+                    entries.remove(name);
+                    order.remove(name);
+                }
+            }
+        }
+        if let Data::Dir { entries, order, .. } = to.unwrap_or(from) {
+            entries.insert(newname.to_string(), src.clone());
+            if !exchange {
+                order.insert(newname.to_string(), link_seq());
+            }
+        }
+        // `n` goes from `a` to `b`.
+        let moved = |n: &TmpNode, a: &TmpNode, b: &TmpNode| {
+            if let Data::Dir { parent, .. } = &mut *n.data.lock() {
+                *parent = b.me.clone();
+                a.meta.lock().nlink -= 1;
+                b.meta.lock().nlink += 1;
+            }
+        };
+        if !same {
+            moved(&src, self, nd);
+        }
+        let now = Timespec::now();
+        src.meta.lock().ctime = now;
+        if let Some(d) = &dst {
+            if exchange && !same {
+                moved(d, nd, self);
+            } else if !exchange && dst_dir {
+                nd.meta.lock().nlink -= 1;
+            }
+            let mut m = d.meta.lock();
+            m.ctime = now;
+            if !exchange {
+                m.nlink = if dst_dir {
+                    0
+                } else {
+                    m.nlink.saturating_sub(1)
+                };
+            }
+        }
+        self.touch_mtime();
+        nd.touch_mtime();
+        Ok(())
+    }
+
     fn touch_mtime(&self) {
         let now = Timespec::now();
         let mut m = self.meta.lock();
@@ -460,6 +595,10 @@ pub struct SbOpts {
     pub gid: u32,
     pub inode64: bool,
 }
+
+/// Held by renames, the only ones to change a directory's parent and to
+/// lock two unrelated directories.
+static RENAMES: SpinLock<()> = SpinLock::new(());
 
 /// Mounted tmpfs instances by device. An entry goes once its root is gone.
 /// Instances without one (the initial root, memfd) are unlimited and
@@ -780,7 +919,8 @@ impl Node for TmpNode {
     }
 
     fn stat(&self) -> Stat {
-        let m = self.meta.lock();
+        // Not held with the data: a rename takes the two the other way round.
+        let m = self.meta.lock().clone();
         let (size, blocks) = match &*self.data.lock() {
             // simple_getattr on ramfs: nothing accounted.
             Data::File { size, .. } if ramfs_mode(self.dev).is_some() => (*size, 0),
@@ -1118,83 +1258,11 @@ impl Node for TmpNode {
     }
 
     fn rename(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
-        self.check_mutable()?;
-        let nd = downcast(newdir).ok_or(EXDEV)?;
-        if nd.dev != self.dev {
-            return Err(EXDEV);
-        }
-        if nd.kind() != Kind::Dir {
-            return Err(ENOTDIR);
-        }
-        let src = {
-            let d = self.data.lock();
-            let Data::Dir { entries, .. } = &*d else {
-                return Err(ENOTDIR);
-            };
-            entries.get(name).ok_or(ENOENT)?.clone()
-        };
-        let src_dir = src.kind() == Kind::Dir;
-        // Refuse moving a directory into its own subtree.
-        if src_dir {
-            let mut cur = nd.arc();
-            loop {
-                if Arc::ptr_eq(&cur, &src) {
-                    return Err(EINVAL);
-                }
-                let p = match &*cur.data.lock() {
-                    Data::Dir { parent, .. } => parent.upgrade(),
-                    _ => None,
-                };
-                match p {
-                    Some(p) if !Arc::ptr_eq(&p, &cur) => cur = p,
-                    _ => break,
-                }
-            }
-        }
-        let existing = match nd.lookup(newname) {
-            Ok(e) => Some(e),
-            Err(ENOENT) => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(existing) = existing {
-            if let Some(e) = downcast(&existing)
-                && core::ptr::eq(e, &*src)
-            {
-                return Ok(());
-            }
-            let ex_dir = existing.kind() == Kind::Dir;
-            if src_dir && !ex_dir {
-                return Err(ENOTDIR);
-            }
-            if !src_dir && ex_dir {
-                return Err(EISDIR);
-            }
-            nd.unlink(newname, ex_dir)?;
-        }
-        {
-            let mut d = self.data.lock();
-            if let Data::Dir { entries, order, .. } = &mut *d {
-                entries.remove(name);
-                order.remove(name);
-            }
-        }
-        {
-            let mut d = nd.data.lock();
-            if let Data::Dir { entries, order, .. } = &mut *d {
-                entries.insert(newname.to_string(), src.clone());
-                order.insert(newname.to_string(), link_seq());
-            }
-        }
-        if src_dir {
-            if let Data::Dir { parent, .. } = &mut *src.data.lock() {
-                *parent = nd.me.clone();
-            }
-            self.meta.lock().nlink -= 1;
-            nd.meta.lock().nlink += 1;
-        }
-        self.touch_mtime();
-        nd.touch_mtime();
-        Ok(())
+        self.move_entry(name, newdir, newname, false)
+    }
+
+    fn exchange(&self, name: &str, newdir: &Arc<dyn Node>, newname: &str) -> KResult<()> {
+        self.move_entry(name, newdir, newname, true)
     }
 
     /// tmpfs lists newest entries first; sysfs (kernfs) by name hash.

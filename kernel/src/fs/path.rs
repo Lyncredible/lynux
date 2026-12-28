@@ -1061,6 +1061,19 @@ fn mounted_on(n: &Arc<dyn Node>, dev: u64) -> Option<(Arc<dyn Node>, Arc<MntFlag
         .map(|m| (m.root.clone(), m.flags.clone()))
 }
 
+/// EBUSY if entry `n`, with the caller's path `path`, has something mounted
+/// on it in the caller's namespace.
+pub fn deny_mounted(n: &Arc<dyn Node>, path: &str) -> KResult<()> {
+    let (k, dir) = (key(n), n.kind() == Kind::Dir);
+    let abs = abs_path(&root_path(), path);
+    // A file has other names, which nothing is mounted on.
+    let on = |m: &Mount| (dir || m.info.target == abs) && key(&m.point) == k;
+    if table().mounts.lock().iter().any(on) {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
 /// What is above a directory on the way up.
 enum Above {
     /// It is not its mount's root: its parent directory.
