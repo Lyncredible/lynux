@@ -52,6 +52,7 @@ pub mod pipe;
 pub mod pty;
 pub mod pvh;
 pub mod qemu;
+pub mod rng;
 pub mod rtc;
 pub mod seccomp;
 pub mod serial;

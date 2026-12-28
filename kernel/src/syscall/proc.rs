@@ -851,7 +851,7 @@ fn exec_commit(
         (old, closed)
     };
     drop(old_files);
-    drop(old_mm);
+    crate::mm::vm::put(old_mm);
     if let (Some(r), Some((at, idx))) = (execfd_no, img.execfd_at) {
         let Ok(fd) = r else {
             crate::task::signal::send_process(&me.process, crate::task::signal::SIGKILL);

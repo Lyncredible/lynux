@@ -55,6 +55,9 @@ impl Node for Simple {
         if self.rdev == 0x107 {
             Err(ENOSPC)
         } else {
+            if matches!(self.rdev, 0x108 | 0x109) {
+                crate::rng::add_entropy(buf);
+            }
             Ok(buf.len())
         }
     }
@@ -69,7 +72,7 @@ impl Node for Simple {
     }
 }
 
-/// Linux random_ioctl. The pool is always full, and added entropy unused.
+/// Linux random_ioctl. The pool is always full.
 fn random_ioctl(cmd: u32, arg: u64) -> KResult<u64> {
     use crate::uaccess;
     const RNDGETENTCNT: u32 = 0x8004_5200;
@@ -106,9 +109,14 @@ fn random_ioctl(cmd: u32, arg: u64) -> KResult<u64> {
             for off in (0..len as usize).step_by(b.len()) {
                 let n = b.len().min(len as usize - off);
                 uaccess::read_bytes(arg + 8 + off as u64, &mut b[..n])?;
+                crate::rng::add_entropy(&b[..n]);
             }
         }
-        RNDZAPENTCNT | RNDCLEARPOOL | RNDRESEEDCRNG => admin()?,
+        RNDZAPENTCNT | RNDCLEARPOOL => admin()?,
+        RNDRESEEDCRNG => {
+            admin()?;
+            crate::rng::reseed();
+        }
         _ => return Err(EINVAL),
     }
     Ok(0)
@@ -126,48 +134,4 @@ pub fn open(inode: Arc<dyn Node>, rdev: u64, flags: u32) -> KResult<Arc<dyn Node
     }
 }
 
-static RNG: crate::sync::SpinLock<u64> = crate::sync::SpinLock::new(0);
-
-fn rdrand() -> Option<u64> {
-    for _ in 0..10 {
-        let v: u64;
-        let ok: u8;
-        unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok) };
-        if ok != 0 {
-            return Some(v);
-        }
-    }
-    None
-}
-
-pub fn has_rdrand() -> bool {
-    let ecx: u32;
-    unsafe {
-        core::arch::asm!("push rbx", "cpuid", "pop rbx", inout("eax") 1u32 => _, out("ecx") ecx, out("edx") _);
-    }
-    ecx & (1 << 30) != 0
-}
-
-pub fn random_u64() -> u64 {
-    if has_rdrand()
-        && let Some(v) = rdrand()
-    {
-        return v;
-    }
-    let mut s = RNG.lock();
-    if *s == 0 {
-        *s = crate::arch::msr::rdtsc() | 1;
-    }
-    // xorshift64*
-    *s ^= *s >> 12;
-    *s ^= *s << 25;
-    *s ^= *s >> 27;
-    s.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ crate::arch::msr::rdtsc()
-}
-
-pub fn fill_random(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(8) {
-        let v = random_u64().to_le_bytes();
-        chunk.copy_from_slice(&v[..chunk.len()]);
-    }
-}
+pub use crate::rng::{fill_random, random_u64};

@@ -21,6 +21,7 @@ pub fn run(name: &str) -> ! {
             crate::net::init();
             crate::net::addrconf::ktest()
         }
+        "rng" => crate::rng::ktest(),
         "icmp" => {
             crate::net::init();
             crate::net::icmp::ktest()

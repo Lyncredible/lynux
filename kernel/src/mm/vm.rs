@@ -161,7 +161,9 @@ fn mms_from(id: u64) -> Vec<(u64, alloc::sync::Weak<Mm>)> {
 /// caller still holds), private copies not (unmap_mapping_range). Called
 /// without the lock get_page takes, but with one that keeps the file from
 /// growing: new private copies must not go. That one is never taken with
-/// an mm lock held, nor where a mapping's file is dropped.
+/// an mm lock held, nor where a file is dropped: the last reference to an
+/// address space, and to what it maps or polls by aio, may go here, with
+/// interrupts off. So no such close may sleep, or cut or write a file.
 pub fn cut_file(key: (usize, u64), from: u64, holes: Option<&BTreeMap<u64, u64>>) {
     let mut next = 0;
     loop {
@@ -496,9 +498,17 @@ impl Drop for Mm {
     fn drop(&mut self) {
         MMS.lock().1.remove(&self.id);
         let m = self.inner.get_mut();
+        let mut n = 0u32;
         paging::for_each_present(m.root, 0, USER_TOP, &mut |_, e| {
             frame::decref(*e & paging::ADDR_MASK);
             *e = 0;
+            // A walk may do this with interrupts off.
+            n += 1;
+            if n.is_multiple_of(1024) {
+                let irq = crate::sync::irq_save();
+                crate::smp::handle_tlb();
+                crate::sync::irq_restore(irq);
+            }
         });
         paging::free_root(m.root);
     }

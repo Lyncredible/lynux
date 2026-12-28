@@ -25,6 +25,9 @@ ENOSYS already matches exactly. This task tracks the rest.
   - epoll_pwait ignored sigsetsize, and epoll_ctl allowed an epoll fd to
     watch itself.
   - getrandom ignored its flags and stopped at 1 MiB.
+- [x] Random numbers come from ChaCha20 that erases its key (`kernel/src/rng.rs`), seeded
+  by RDRAND and the TSC and mixed with what is written to /dev/random. Without RDRAND
+  the seed is only the TSC.
   - flock with LOCK_MAND failed; Linux ignores it and returns 0.
   - fsconfig, statx, fstatat, unlinkat, linkat, fchownat, dup3, flock,
     inotify_add_watch and io_uring_register now check flags before the
