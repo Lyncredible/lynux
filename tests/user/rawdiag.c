@@ -102,7 +102,9 @@ int main(void) {
     int a1 = socket(AF_INET, SOCK_RAW, 254); note(a1); struct sockaddr_in me = {AF_INET, 0, {htonl(0x7f000001)}}; bind(a1, (void *)&me, sizeof me); connect(a1, (void *)&b, sizeof b);
     int a2 = socket(AF_INET, SOCK_RAW, 254); struct sockaddr_in to = {AF_INET, htons(7), {htonl(0x7f000001)}}; connect(a2, (void *)&to, sizeof to); note(a2);
     rawp = 0; dump("254s", AF_INET, IPPROTO_RAW, ~0u, 0);
-    struct sockaddr un = {AF_UNSPEC}; connect(a1, &un, sizeof un); struct sockaddr_in n; socklen_t nl = sizeof n; getsockname(a1, (void *)&n, &nl); printf("after a disconnect: name %s\n", inet_ntoa(n.sin_addr));
+    { struct sockaddr_in lo1 = {AF_INET, 0, {htonl(0x7f000001)}}; int a3 = socket(AF_INET, SOCK_RAW, 254); struct sockaddr_in src2 = {AF_INET, 0, {htonl(0x7f000002)}}; bind(a3, (void *)&src2, sizeof src2); sendto(a3, "early", 5, 0, (void *)&lo1, sizeof lo1); close(a3); usleep(50000); }
+    struct sockaddr un = {AF_UNSPEC}; connect(a1, &un, sizeof un);
+    { char e[64]; errno = 0; ssize_t k0 = recv(a1, e, sizeof e, MSG_DONTWAIT); printf("what came before: %zd %s\n", k0, k0 < 0 ? strerrorname_np(errno) : ""); } struct sockaddr_in n; socklen_t nl = sizeof n; getsockname(a1, (void *)&n, &nl); printf("after a disconnect: name %s\n", inet_ntoa(n.sin_addr));
     struct sockaddr_in lo = {AF_INET, 0, {htonl(0x7f000001)}}; sendto(a2, "hi", 2, 0, (void *)&lo, sizeof lo); usleep(50000); char c[64]; errno = 0; ssize_t k = recv(a1, c, sizeof c, MSG_DONTWAIT); printf("it receives: %zd %s\n", k, k < 0 ? strerrorname_np(errno) : "");
     while (recv(a2, c, sizeof c, MSG_DONTWAIT) > 0) {}
     dump("254s after", AF_INET, IPPROTO_RAW, ~0u, 0); close(a1); close(a2); }

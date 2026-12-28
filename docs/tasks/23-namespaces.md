@@ -149,7 +149,9 @@ the added address).
   (no cookie check); SOCK_DESTROY (raw_abort) gives ECONNABORTED and
   disconnects it. As on Linux, a raw socket's disconnect (connect to
   AF_UNSPEC) drops its addresses and takes it out of the table for good:
-  it receives nothing more, hears no ICMP errors and isn't listed.
+  it receives nothing more, hears no ICMP errors and isn't listed. What
+  it had received can still be read. IP_FREEBIND and IP_TRANSPARENT (and
+  IPv6's) aren't kept on raw sockets, so their SOCKOPT bits read 0.
 - [x] AF_UNIX over sock_diag (unix_diag), for `ss -x`: dumps by state
   (datagram sockets another connected to are ESTABLISHED, as Linux), lookups
   by inode and cookie (EINVAL for inode 0, ESTALE for a cookie that doesn't

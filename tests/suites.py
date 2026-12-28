@@ -34160,6 +34160,7 @@ def register(test):
         '    attr 22 len 2: 58 00',
         '    attr 10 len 1: ff',
         ' done len 20 flags 2 val 0',
+        'what came before: 25 ',
         'after a disconnect: name 0.0.0.0',
         'it receives: -1 EAGAIN',
         '254s after',

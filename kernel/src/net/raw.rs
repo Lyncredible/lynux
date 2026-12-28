@@ -699,9 +699,12 @@ impl SocketOps for RawSocket {
         if let SockAddr::Unspec = addr {
             // __udp_disconnect: the addresses go, and with no port lock (raw
             // sockets have none) so does its place in the table, for good.
+            // What came before stays to be read.
+            self.pull();
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
             (st.remote, st.local, st.bound, st.saddr) = (None, None, None, None);
+            st.port = 0;
             st.unhashed = true;
             self.set_ends(&st);
             let h = st.rx;
@@ -715,7 +718,6 @@ impl SocketOps for RawSocket {
                     while u.recv_by().is_ok() {}
                 }
             });
-            self.pending.lock().clear();
             return Ok(());
         }
         let ip = super::scope::or_loopback(self.ip_of(&addr)?);
