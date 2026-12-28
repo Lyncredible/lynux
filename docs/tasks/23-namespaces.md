@@ -133,15 +133,21 @@ the added address).
   (checked and run as inet_diag), INET_DIAG_REQ_PROTOCOL, the attributes
   for SHUTDOWN, TOS, TCLASS, V6ONLY, MARK, CLASS_ID, CGROUP_ID, SOCKOPT,
   MEMINFO, SKMEMINFO, INFO and CONG, sockets only bound (state 7, asked as
-  bit 13), and orphans and TIME-WAIT with made-up cookies. SOCK_DESTROY
-  closes a TCP socket (ECONNABORTED, a reset to its peer: `ss -K`); UDP's is
-  EOPNOTSUPP. Errors as Linux: EINVAL for short requests, families past
-  AF_MAX and bad bytecode, ENOENT for other families and protocols, ESTALE
-  for a UDP cookie that doesn't match.
+  bit 13), and orphans and TIME-WAIT with made-up cookies. IPv4 lookups find
+  IPv6 sockets that take IPv4 too, best match first. SOCK_DESTROY closes a
+  TCP socket (ECONNABORTED, a reset to its peer: `ss -K`), drops one in
+  TIME-WAIT, and disconnects a UDP one. Errors as Linux: EINVAL for short
+  requests, families past AF_MAX, bad bytecode and DCCPDIAG_GETSOCK, ENOENT
+  for other families and protocols (MPTCP too), ESTALE for a UDP cookie that
+  doesn't match. A dump bigger than the receive buffer is queued as it is
+  read, as netlink_dump, rtnetlink's too. sock_diag sockets need
+  CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
-  orphans carry no INFO, memory counts read 0, and no diag for AF_UNIX,
-  netlink, packet or raw sockets (`ss -x` and `ss -w` use /proc/net).
+  orphans carry no INFO or MEMINFO and their filter sees no mark, memory
+  counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
+  AF_UNIX, netlink, packet or raw sockets (`ss -x` and `ss -w` use
+  /proc/net), and the caller's credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 

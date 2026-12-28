@@ -1531,8 +1531,15 @@ impl InetSocket {
 
     /// SOCK_DESTROY (tcp_abort): closed at once, a connection reset, with
     /// ECONNABORTED and both directions shut for its program; a port given
-    /// to bind stays bound.
+    /// to bind stays bound. A UDP socket is disconnected (udp_abort).
     pub(super) fn diag_abort(&self) {
+        if !self.stream {
+            // udp_abort: the error, then __udp_disconnect.
+            self.errors.put(ECONNABORTED);
+            let _ = SocketOps::connect(self, SockAddr::Unspec, true);
+            super::wake();
+            return;
+        }
         let mut st = self.st.lock();
         self.disconnect(&mut st);
         st.err = ECONNABORTED.0;

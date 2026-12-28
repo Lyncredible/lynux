@@ -74,7 +74,7 @@ pub struct Sock {
 /// What the request asks (struct inet_diag_req_v2).
 struct Req {
     family: u8,
-    proto: u8,
+    proto: u32,
     ext: u8,
     states: u32,
     sport: u16,
@@ -128,8 +128,7 @@ pub(super) fn request(
             let dump = h.ty == SOCK_DIAG_BY_FAMILY && h.flags & NLM_F_DUMP != 0;
             if h.ty == SOCK_DESTROY {
                 return match r.proto {
-                    6 => destroy(ns, &r).map(|_| Done::Ack).map_err(Fail::from),
-                    17 => Err(EOPNOTSUPP.into()),
+                    6 | 17 => destroy(ns, &r).map(|_| Done::Ack).map_err(Fail::from),
                     _ => Err(ENOENT.into()),
                 };
             }
@@ -144,7 +143,7 @@ fn parse(b: &[u8], attrs: &[u8]) -> KResult<Req> {
     let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let mut r = Req {
         family: b[0],
-        proto: b[1],
+        proto: b[1] as u32,
         ext: b[2],
         states: u32_at(4),
         sport: u16::from_be_bytes([b[8], b[9]]),
@@ -165,7 +164,9 @@ fn parse(b: &[u8], attrs: &[u8]) -> KResult<Req> {
         let data = &attrs[off + 4..off + len];
         match ty {
             INET_DIAG_REQ_PROTOCOL if data.len() != 4 => return Err(EINVAL),
-            INET_DIAG_REQ_PROTOCOL => r.proto = data[0],
+            INET_DIAG_REQ_PROTOCOL => {
+                r.proto = u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+            }
             INET_DIAG_REQ_BYTECODE => r.bc = Some(data.to_vec()),
             _ => {}
         }
@@ -363,7 +364,7 @@ impl Full<'_> {
         if admin {
             attr(&mut b, INET_DIAG_MARK, &int(s, 1, 36).to_le_bytes());
         }
-        if has(INET_DIAG_TOS) || has(INET_DIAG_TCLASS) {
+        if has(INET_DIAG_TCLASS) {
             // No net_cls classid: the priority (SO_PRIORITY).
             attr(&mut b, INET_DIAG_CLASS_ID, &int(s, 1, 12).to_le_bytes());
         }
@@ -570,7 +571,10 @@ enum Found {
 
 /// tcp_diag_find_one_icsk and the UDP lookups: the socket the id names,
 /// if its cookie is the one given.
-fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
+/// `as_tcp`: the request's addresses as TCP's lookup takes them, src the
+/// socket's own (for UDP, udp_diag_destroy); else as udp_dump_one, the other
+/// way round.
+fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
     if !matches!(r.family, AF_INET | AF_INET6) {
         return Err(EINVAL);
     }
@@ -578,7 +582,7 @@ fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
     // An AF_INET6 request with v4-mapped addresses looks up IPv4 sockets.
     let v4m = |a: &[u8; 16]| a[..10] == [0; 10] && a[10..12] == [0xff; 2];
     let (v6, src, dst) = match r.family {
-        AF_INET6 if tcp && v4m(&r.src) && v4m(&r.dst) => {
+        AF_INET6 if as_tcp && v4m(&r.src) && v4m(&r.dst) => {
             let (mut s, mut d) = ([0u8; 16], [0u8; 16]);
             s[..4].copy_from_slice(&r.src[12..]);
             d[..4].copy_from_slice(&r.dst[12..]);
@@ -592,7 +596,7 @@ fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
     };
     // TCP: a connection from dst to src, or a listener on src; UDP (its
     // addresses the other way round): the socket on dst that src reaches.
-    let (me, peer) = match tcp {
+    let (me, peer) = match as_tcp {
         true => (
             IpEndpoint::new(addr(&src), r.sport),
             IpEndpoint::new(addr(&dst), r.dport),
@@ -604,27 +608,44 @@ fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
     };
     // sock_diag_check_cookie: none given is ~0 in both words.
     let cookie_ok = |c: u64| r.cookie == u64::MAX || r.cookie == c;
-    let stale = if tcp { ENOENT } else { ESTALE };
+    let stale = if as_tcp { ENOENT } else { ESTALE };
     let socks = full_socks(ns, tcp);
+    // inet_sk_bound_dev_eq: a socket bound to a device only for it.
+    let dev_ok = |f: &Full| f.head.ifindex == 0 || f.head.ifindex == r.ifindex;
     let local_ok = |f: &Full| {
         f.head.local.port == me.port
             && (f.head.local.addr == me.addr || f.head.local.addr.is_unspecified())
-            && (r.ifindex == 0 || f.head.ifindex == 0 || f.head.ifindex == r.ifindex)
+            && dev_ok(f)
     };
+    // The best match, scored as compute_score: its own address over the
+    // wildcard, a device over none, and for an IPv4 lookup, IPv4 sockets
+    // before IPv6 ones that take IPv4 too (not IPV6_V6ONLY).
     let pick = |want: &dyn Fn(&Full) -> bool| {
+        let mut best: Option<(u32, Arc<InetSocket>, u64)> = None;
         for s in &socks {
-            if let Some(f) = full(s)
-                && f.d.v6 == v6
-                && want(&f)
-            {
-                return Some((s.clone(), f.head.cookie));
+            let Some(f) = full(s) else { continue };
+            let fam_ok = f.d.v6 == v6 || (!v6 && int(s.as_ref(), 41, 26) == 0); // IPV6_V6ONLY
+            if !fam_ok || !want(&f) {
+                continue;
+            }
+            let score = (f.head.local.addr == me.addr) as u32 * 4
+                + (f.head.ifindex != 0) as u32 * 2
+                + (f.d.v6 == v6) as u32;
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, s.clone(), f.head.cookie));
             }
         }
-        None
+        best.map(|(_, s, c)| (s, c))
     };
     let found = match tcp {
-        true => pick(&|f| f.d.state != TCP_LISTEN && f.head.local == me && f.head.remote == peer)
-            .or_else(|| pick(&|f| f.d.state == TCP_LISTEN && local_ok(f))),
+        // Not a socket only bound: Linux keeps those in the bind hash alone.
+        true => pick(&|f| {
+            !matches!(f.d.state, TCP_LISTEN | TCP_CLOSE)
+                && f.head.local == me
+                && f.head.remote == peer
+                && dev_ok(f)
+        })
+        .or_else(|| pick(&|f| f.d.state == TCP_LISTEN && local_ok(f))),
         false => pick(&|f| local_ok(f) && (f.head.remote.port == 0 || f.head.remote == peer)),
     };
     if let Some((s, cookie)) = found {
@@ -635,7 +656,11 @@ fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
         };
     }
     if tcp {
-        let g = gone(ns, v6);
+        let mut g = gone(ns, v6);
+        if !v6 {
+            // Connections of IPv6 sockets to IPv4 peers.
+            g.extend(gone(ns, true));
+        }
         if let Some(g) = g
             .into_iter()
             .find(|g| g.head.local == me && g.head.remote == peer)
@@ -652,7 +677,7 @@ fn find(ns: &NetNs, r: &Req) -> KResult<Found> {
 
 /// tcp_diag_dump_one and udp_diag_dump_one.
 fn one(ns: &NetNs, h: &Hdr, r: &Req, admin: bool, out: &mut Vec<Vec<u8>>) -> KResult<()> {
-    match find(ns, r)? {
+    match find(ns, r, r.proto == 6)? {
         Found::Full(s) => {
             let f = full(&s).ok_or(ENOENT)?;
             out.push(f.reply(h, 0, r.ext, admin));
@@ -662,16 +687,20 @@ fn one(ns: &NetNs, h: &Hdr, r: &Req, admin: bool, out: &mut Vec<Vec<u8>>) -> KRe
     Ok(())
 }
 
-/// SOCK_DESTROY of a TCP socket (tcp_diag_destroy, tcp_abort): it is
-/// closed, ECONNABORTED for its program.
+/// SOCK_DESTROY (tcp_diag_destroy and tcp_abort, udp_diag_destroy and
+/// udp_abort): the socket is closed, ECONNABORTED for its program.
 fn destroy(ns: &NetNs, r: &Req) -> KResult<()> {
-    let found = find(ns, r)?;
+    // udp_diag_destroy takes the addresses as TCP does, not as
+    // udp_dump_one, and a cookie that doesn't match is ENOENT.
+    let found = find(ns, r, true)?;
     if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
         return Err(EPERM);
     }
     match found {
         Found::Full(s) => s.diag_abort(),
-        // Already without its program: tcp_abort does nothing more.
+        // A connection in TIME-WAIT or waiting for a FIN is dropped; other
+        // orphans are dead already, which tcp_abort leaves.
+        Found::Gone(g) if g.tw => ns.with(|s| s.forget_time_wait(g.head.local, g.head.remote)),
         Found::Gone(_) => {}
     }
     Ok(())
