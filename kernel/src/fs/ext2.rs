@@ -1237,6 +1237,7 @@ impl Ext {
                 let after = exts.last().map_or(0, |p| p.first + p.len);
                 if start + len as u64 > g32(&self.sb, S_BLOCKS) as u64
                     || first < after
+                    || len == 0
                     || first.checked_add(len).is_none()
                 {
                     return Err(EIO);
@@ -1860,6 +1861,7 @@ impl Ext {
             at += len;
             goal = start + len;
         }
+        let mut give = 1;
         loop {
             let n: i64 = new.iter().map(|e| e.len as i64).sum();
             let mut all = out.clone();
@@ -1881,12 +1883,20 @@ impl Ext {
                 }
                 return Err(e);
             }
-            let last = new.last_mut().unwrap();
-            last.len -= 1;
-            let b = last.start + last.len;
-            (at, why) = (last.first + last.len, e);
-            new.pop_if(|x| x.len == 0);
-            self.free_range(b, 1)?;
+            why = e;
+            let mut more = give;
+            while more > 0
+                && let Some(last) = new.last_mut()
+            {
+                let n = last.len.min(more);
+                last.len -= n;
+                more -= n;
+                at = last.first + last.len;
+                let b = last.start + last.len;
+                new.pop_if(|x| x.len == 0);
+                self.free_range(b, n)?;
+            }
+            give *= 2;
         }
         Ok((at.min(to), why))
     }
@@ -1957,7 +1967,7 @@ impl Ext {
         }
     }
 
-    /// ext4_fallocate (after may_fallocate); `cut`: what the file's mappings are to lose, also
+    /// ext4_fallocate; `cut`: what the file's mappings are to lose, also
     /// after an error.
     fn fallocate(&mut self, ino: u32, mode: u32, off: u64, len: u64, cut: &mut Cut) -> KResult<()> {
         use super::{FALLOC_FL_KEEP_SIZE as KEEP, FALLOC_FL_PUNCH_HOLE as PUNCH};
@@ -1965,6 +1975,8 @@ impl Ext {
         const ZERO: u32 = 0x10;
         const INSERT: u32 = 0x20;
         let (bs, end) = (self.bs as u64, off + len);
+        // The block map may have been converted since it was asked first.
+        self.may_fallocate(ino, mode, end)?;
         let max = u32::MAX as u64 * bs;
         let size = self.size(ino)?;
         let lb = |x: u64| x as u32;
@@ -3269,7 +3281,8 @@ impl Node for Inode {
 
     fn fallocate(&self, mode: u32, off: u64, len: u64) -> KResult<()> {
         const MOVES: u32 = 0x28; // COLLAPSE_RANGE, INSERT_RANGE
-        // The locks turn interrupts off: 128 MB at a time.
+        // The locks turn interrupts off: 128 MB at a time. A truncation may
+        // come between, where Linux's waits.
         const PART: u64 = 128 << 20;
         let end = off + len;
         self.ext().may_fallocate(self.ino, mode, end)?;

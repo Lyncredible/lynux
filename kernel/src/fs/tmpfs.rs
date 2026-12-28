@@ -608,12 +608,15 @@ fn charge_inode(dev: u64) -> KResult<()> {
 /// A page for instance `dev` (ENOSPC past its size limit or out of memory).
 fn alloc_page(dev: u64) -> KResult<u64> {
     // The kernel needs memory of its own, also to give this back.
-    if !frame::user_reserve_ok() || !charge(dev) {
+    if !frame::user_reserve_ok() {
+        return Err(ENOMEM);
+    }
+    if !charge(dev) {
         return Err(ENOSPC);
     }
     let p = frame::alloc().ok_or_else(|| {
         uncharge(dev, 1);
-        ENOSPC
+        ENOMEM
     })?;
     // shmem pages count in the allocating task's memory cgroup.
     crate::cgroup::charge_frame(p);
