@@ -942,8 +942,6 @@ impl Node for TmpNode {
         // Not held with the data: a rename takes the two the other way round.
         let m = self.meta.lock().clone();
         let (size, blocks) = match &*self.data.lock() {
-            // simple_getattr on ramfs: nothing accounted.
-            Data::File { size, .. } if ramfs_mode(self.dev).is_some() => (*size, 0),
             // Allocated pages only: holes in sparse files take no space.
             Data::File { .. } if self.sealed() => (4096, 0), // sysfs attribute
             Data::File { size, pages, .. } => (*size, pages.len() as u64 * 8),
