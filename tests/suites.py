@@ -9816,6 +9816,30 @@ def register(test):
         "  shared, read: status 0, another's memory its own",
         'TEST PASS pagecut',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # Where a hint for mmap leads. Output as Linux 7.0's.
+    test("hints", "init=/tests/hints", [
+        '  1: elsewhere',
+        '  fff: elsewhere',
+        '  1000: 10000',
+        '  ffff: 10000',
+        '  10000: 10000',
+        '  20001: 20000',
+        '  20fff: 20000',
+        '  7ffffffff000: elsewhere',
+        '  fffffffffffff001: elsewhere',
+        '  ffffffffffffffff: elsewhere',
+        '  low, 1: elsewhere',
+        '  low, fff: elsewhere',
+        '  low, 1000: 10000',
+        '  low, ffff: 10000',
+        '  low, 10000: 10000',
+        '  low, 20001: 20000',
+        '  low, 20fff: 20000',
+        '  low, 7ffffffff000: elsewhere',
+        '  low, fffffffffffff001: elsewhere',
+        '  low, ffffffffffffffff: elsewhere',
+        'TEST PASS hints',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',

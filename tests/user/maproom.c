@@ -26,9 +26,9 @@ static long go(int i) {
     case 10: return madvise(M, P, 1); case 11: return madvise(a, P, 1); case 12: return mlock(M, P); case 13: return mlock(a + L - P, P);
     case 14: return prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, M, P, "x"); case 15: return bind_(M, P); case 16: return syscall(462, M, P, 0);
     case 17: return (long)mremap(M, 2 * P, P, 0); case 18: return (long)mremap(M, P, P, 3, far); case 19: return (long)mremap(a, L, L, 3, far); case 20: return (long)mremap(M, P, P, 3, (char *)0x240000000ul + P);
-    case 21: return (long)mremap(a, L, L + P, 0); case 22: return (long)mremap(M, P, 2 * P, 1); case 23: return (long)mremap((char *)0x260000000ul, 0, P, 1); case 24: return (long)mremap(M, P, P, 5, 0);
+    case 21: return (long)mremap(a, L, L + P, 0); case 22: return (long)mremap(M, P, 2 * P, 1); case 23: return (long)mremap((char *)0x260000000ul, 0, P, 1); case 24: return syscall(SYS_mremap, M, P, P, 5, 0);
     case 25: return syscall(SYS_remap_file_pages, (char *)0x260000000ul + P, P, 0, 3, 0); case 26: { char *b = sbrk(0); return syscall(SYS_brk, b + 65536) == (long)b + 65536 ? 0 : (errno = ENOMEM, -1); }
-    case 27: return (long)mremap(M, P, P, 7, far); case 28: return (long)mremap(a, L, L, 5, 0); case 29: return (long)mremap(a, P, 2 * P, 1); case 30: mmap(a + L, P, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); return (long)mremap(a + L - P, P, 2 * P, 1);
+    case 27: return (long)mremap(M, P, P, 7, far); case 28: return syscall(SYS_mremap, a, L, L, 5, 0); case 29: return (long)mremap(a, P, 2 * P, 1); case 30: mmap(a + L, P, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); return (long)mremap(a + L - P, P, 2 * P, 1);
     case 31: return (long)mremap((char *)0x240000000ul, 65536, 131072, 1); case 32: return (long)mremap(M, P, 2 * P, 3, far); case 33: return (long)mremap(M, 2 * P, P, 3, far); case 34: return (long)mremap(a, L, P, 0);
     case 35: return mprotect((char *)0x240000000ul - P, 3 * P, 1); case 36: return munmap((char *)0x240000000ul - P, 3 * P);
     case 37: return madvise(M, P, 4); case 38: return pkey_mprotect(M, P, 1, -1); case 39: return mlockall(1); case 40: return munlockall(); case 41: return (long)mmap(0, P, 1, MAP_SHARED | MAP_ANONYMOUS, -1, 0); case 42: return (long)mmap(a + L, P, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);

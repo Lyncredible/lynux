@@ -1014,7 +1014,7 @@ impl MmInner {
         }
         self.room(0)?;
         // A hint below the lowest address is taken as that.
-        let min = page_up(MMAP_MIN_ADDR.load(Ordering::Relaxed));
+        let hint = page_down(addr).max(page_up(MMAP_MIN_ADDR.load(Ordering::Relaxed)));
         let fits = |at: u64, top| at.checked_add(len).is_some_and(|e| e <= top);
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let start = if fixed {
@@ -1036,16 +1036,12 @@ impl MmInner {
             addr
         } else if flags & MAP_32BIT != 0 {
             // Bottom-up in the low 2 GiB window; a hint must fit below it.
-            let hint = page_up(addr).max(min);
-            if addr != 0 && fits(hint, LOW_END) && self.range_free(hint, hint + len) {
+            if page_down(addr) != 0 && fits(hint, LOW_END) && self.range_free(hint, hint + len) {
                 hint
             } else {
                 self.find_gap_low(len, LOW_BEGIN, LOW_END).ok_or(ENOMEM)?
             }
-        } else if let hint = page_down(addr).max(min)
-            && page_down(addr) != 0
-            && fits(hint, STACK_TOP)
-            && self.range_free(hint, hint + len)
+        } else if page_down(addr) != 0 && fits(hint, STACK_TOP) && self.range_free(hint, hint + len)
         {
             hint
         } else {

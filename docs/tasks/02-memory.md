@@ -25,6 +25,7 @@
 - [x] A page keeps a reference from the file's lock to the page table, so truncating at
   that moment doesn't free it (test `pagecut`).
 - [ ] Truncating a file leaves its pages in the mappings that have them: no SIGBUS there.
+- [ ] Shared futexes are known by their page's address, which another page can have later.
 - [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

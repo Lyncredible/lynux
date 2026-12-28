@@ -402,16 +402,16 @@ pub fn dump(sig: u32, fault: Option<super::signal::Fault>) -> bool {
             {
                 let m = mm.inner.lock();
                 crate::mm::paging::for_each_present(m.root, s.start, s.end, &mut |va, e| {
-                    pages.push((va, *e & crate::mm::paging::ADDR_MASK));
+                    let p = *e & crate::mm::paging::ADDR_MASK;
+                    pages.push((va, crate::mm::frame::Page::of(p)));
                 });
             }
             for (va, pa) in pages {
                 if !w.ok || w.cut {
                     break;
                 }
-                // The other threads are gone and this one is here: the
-                // frames stay mapped.
-                let src = crate::phys_to_virt(pa);
+                // A process that shares the memory may unmap it meanwhile.
+                let src = crate::phys_to_virt(pa.addr());
                 unsafe { core::ptr::copy_nonoverlapping(src, page.as_mut_ptr(), PAGE as usize) };
                 w.at(off + (va - s.start), &page);
             }
