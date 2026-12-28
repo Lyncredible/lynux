@@ -6,6 +6,7 @@ import shutil
 def register(test):
     test("vfs", "test=vfs", ["TEST PASS vfs"], initrd="build/vfs.cpio")
     test("icmp-validate", "test=icmp", ["TEST PASS icmp"])
+    test("rng-vector", "test=rng", ["TEST PASS rng"])
     test("dad-validate", "test=dad", ["TEST PASS dad"])
     test("ip6-reasm", "test=reasm", ["TEST PASS reasm"])
     # Forged frames from the wire: loopback, own and IPv4-mapped sources.

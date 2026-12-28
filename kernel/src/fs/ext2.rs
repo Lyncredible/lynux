@@ -2429,14 +2429,16 @@ impl Fs {
     }
 
     pub fn root(&self) -> Arc<dyn Node> {
-        self.iget(ROOT_INO)
+        self.iget(&self.e.lock(), ROOT_INO)
     }
 
     pub fn read_only(&self) -> bool {
         self.e.lock().ro
     }
 
-    fn iget(&self, ino: u32) -> Arc<Inode> {
+    /// The node of an inode in use. `_e`: held since that was seen, or the
+    /// last link could go and free it before.
+    fn iget(&self, _e: &Ext, ino: u32) -> Arc<Inode> {
         let mut n = self.nodes.lock();
         if let Some(i) = n.get(&ino).and_then(|w| w.upgrade()) {
             return i;
@@ -2841,29 +2843,25 @@ impl Node for Inode {
         }
         let ino = u32::from_le_bytes(fh[0..4].try_into().unwrap());
         let generation = u32::from_le_bytes(fh[4..8].try_into().unwrap());
-        {
-            let mut e = self.ext();
-            if (ino < e.first_ino && ino != ROOT_INO) || ino > e.groups * e.ipg {
-                return Err(ESTALE);
-            }
-            let r = e.raw(ino).map_err(|_| ESTALE)?;
-            if g16(r, I_LINKS) == 0 || g16(r, I_MODE) == 0 {
-                return Err(ESTALE);
-            }
-            if generation != 0 && g32(r, 100) != generation {
-                return Err(ESTALE);
-            }
+        let mut e = self.ext();
+        if (ino < e.first_ino && ino != ROOT_INO) || ino > e.groups * e.ipg {
+            return Err(ESTALE);
         }
-        Ok(self.fs.iget(ino))
+        let r = e.raw(ino).map_err(|_| ESTALE)?;
+        if g16(r, I_LINKS) == 0 || g16(r, I_MODE) == 0 {
+            return Err(ESTALE);
+        }
+        if generation != 0 && g32(r, 100) != generation {
+            return Err(ESTALE);
+        }
+        Ok(self.fs.iget(&e, ino))
     }
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {
-        let ino = {
-            let mut e = self.ext();
-            Self::dir_check(&mut e, self.ino)?;
-            e.find(self.ino, name)?.ok_or(ENOENT)?.ino
-        };
-        Ok(self.fs.iget(ino))
+        let mut e = self.ext();
+        Self::dir_check(&mut e, self.ino)?;
+        let ino = e.find(self.ino, name)?.ok_or(ENOENT)?.ino;
+        Ok(self.fs.iget(&e, ino))
     }
 
     fn readdir(&self) -> KResult<Vec<DirEntry>> {
@@ -2896,7 +2894,7 @@ impl Node for Inode {
     }
 
     fn create(&self, name: &str, kind: Kind, mode: u32, rdev: u64) -> KResult<Arc<dyn Node>> {
-        let ino = {
+        let n = {
             let mut e = self.ext();
             Self::dir_check(&mut e, self.ino)?;
             if e.ro {
@@ -2950,13 +2948,13 @@ impl Node for Inode {
                 }
                 return Err(err);
             }
-            ino
+            self.fs.iget(&e, ino)
         };
-        Ok(self.fs.iget(ino))
+        Ok(n)
     }
 
     fn create_tmpfile(&self, mode: u32, linkable: bool) -> KResult<Arc<dyn Node>> {
-        let ino = {
+        let n = {
             let mut e = self.ext();
             Self::dir_check(&mut e, self.ino)?;
             if e.ro {
@@ -2972,16 +2970,16 @@ impl Node for Inode {
             if linkable {
                 e.linkable.insert(ino);
             }
-            ino
+            self.fs.iget(&e, ino)
         };
-        Ok(self.fs.iget(ino))
+        Ok(n)
     }
 
     fn symlink(&self, name: &str, target: &str) -> KResult<Arc<dyn Node>> {
         if target.len() >= 4096 {
             return Err(ENAMETOOLONG);
         }
-        let ino = {
+        let n = {
             let mut e = self.ext();
             Self::dir_check(&mut e, self.ino)?;
             if e.ro {
@@ -3011,9 +3009,9 @@ impl Node for Inode {
                 e.idata.remove(&ino);
                 return Err(err);
             }
-            ino
+            self.fs.iget(&e, ino)
         };
-        Ok(self.fs.iget(ino))
+        Ok(n)
     }
 
     fn readlink(&self) -> KResult<String> {
