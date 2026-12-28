@@ -4,7 +4,7 @@ use crate::mm::frame::{self, PAGE_SIZE};
 use crate::mm::vm::cut_file;
 use crate::phys_to_virt;
 use crate::sync::SpinLock;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::sync::Weak;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +35,8 @@ enum Data {
     File {
         /// The frames of the pages it has, by index.
         pages: BTreeMap<u64, u64>,
+        /// Those fallocate gave it and nobody used yet: holes to lseek.
+        raw: BTreeSet<u64>,
         size: u64,
     },
     Dir {
@@ -135,6 +137,7 @@ impl TmpNode {
         let data = match kind {
             Kind::File => Data::File {
                 pages: BTreeMap::new(),
+                raw: BTreeSet::new(),
                 size: 0,
             },
             Kind::Dir => Data::Dir {
@@ -217,10 +220,11 @@ impl TmpNode {
     fn resize(&self, len: u64) -> KResult<()> {
         let shrinks = {
             let mut d = self.data.lock();
-            let Data::File { pages, size } = &mut *d else {
+            let Data::File { pages, raw, size } = &mut *d else {
                 return Err(EISDIR);
             };
             let keep = len.div_ceil(PAGE_SIZE as u64);
+            raw.split_off(&keep);
             for p in pages.split_off(&keep).into_values() {
                 frame::decref(p);
                 uncharge(self.dev, 1);
@@ -240,11 +244,61 @@ impl TmpNode {
         Ok(())
     }
 
+    /// Give the bytes [off, end) pages (shmem_fallocate), all or none.
+    fn reserve(&self, off: u64, end: u64) -> KResult<()> {
+        let ps = PAGE_SIZE as u64;
+        let (first, last) = (off / ps, end.div_ceil(ps));
+        let max = LIMITS.lock().get(&self.dev).map_or(0, |l| l.pages);
+        if max != 0 && last - first > max {
+            return Err(ENOSPC);
+        }
+        let mut at = first;
+        let r = loop {
+            if at == last {
+                return Ok(());
+            }
+            if crate::task::signal::fatal_pending(crate::task::current()) {
+                break Err(EINTR);
+            }
+            // The locks turn interrupts off: some at a time.
+            let _s = self.sizing.lock();
+            let mut d = self.data.lock();
+            let Data::File { pages, raw, .. } = &mut *d else {
+                return Err(EISDIR);
+            };
+            let part = last.min(at + 64);
+            let r = (at..part).try_for_each(|i| {
+                at = i;
+                if pages.contains_key(&i) {
+                    raw.remove(&i);
+                    return Ok(());
+                }
+                pages.insert(i, alloc_page(self.dev)?);
+                raw.insert(i);
+                Ok(())
+            });
+            match r {
+                Ok(()) => at = part,
+                e => break e,
+            }
+        };
+        let mut d = self.data.lock();
+        if let Data::File { pages, raw, .. } = &mut *d {
+            let mine: Vec<u64> = raw.range(first..at).copied().collect();
+            for i in mine {
+                raw.remove(&i);
+                frame::decref(pages.remove(&i).unwrap());
+                uncharge(self.dev, 1);
+            }
+        }
+        r
+    }
+
     /// Zero [start, end) within the file: whole pages are freed (holes),
     /// partial ones zeroed. The size is kept. As `resize` for the lock.
     fn punch(&self, start: u64, end: u64) {
         let mut d = self.data.lock();
-        let Data::File { pages, size } = &mut *d else {
+        let Data::File { pages, raw, size } = &mut *d else {
             return;
         };
         let ps = PAGE_SIZE as u64;
@@ -257,6 +311,7 @@ impl TmpNode {
         }
         for i in gone.keys() {
             pages.remove(i);
+            raw.remove(i);
         }
         for i in [start / ps, last] {
             let (from, to) = (start.max(i * ps), end.min((i + 1) * ps));
@@ -667,7 +722,7 @@ impl Node for TmpNode {
     }
     fn seek_data(&self, off: i64, hole: bool) -> Option<KResult<u64>> {
         let d = self.data.lock();
-        let Data::File { pages, size } = &*d else {
+        let Data::File { pages, raw, size } = &*d else {
             return None;
         };
         if self.sealed() || ramfs_mode(self.dev).is_some() {
@@ -678,18 +733,17 @@ impl Node for TmpNode {
             return Some(Err(ENXIO));
         };
         let i = off / ps;
+        let mut used = pages.range(i..).map(|(&k, _)| k);
+        let mut used = used.by_ref().filter(|k| !raw.contains(k));
         let at = if hole {
             let mut next = i;
-            for &k in pages.range(i..).map(|(k, _)| k) {
-                if k != next {
-                    break;
-                }
+            while used.next() == Some(next) {
                 next += 1;
             }
             (next * ps).max(off).min(*size)
         } else {
-            match pages.range(i..).next() {
-                Some((&k, _)) if k * ps < *size => (k * ps).max(off),
+            match used.next() {
+                Some(k) if k * ps < *size => (k * ps).max(off),
                 _ => return Some(Err(ENXIO)),
             }
         };
@@ -697,7 +751,9 @@ impl Node for TmpNode {
     }
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         match &*self.data.lock() {
-            Data::File { pages, .. } if first <= last => pages.range(first..=last).count() as u64,
+            Data::File { pages, raw, .. } if first <= last => {
+                (pages.range(first..=last).count() - raw.range(first..=last).count()) as u64
+            }
             _ => 0,
         }
     }
@@ -713,7 +769,7 @@ impl Node for TmpNode {
             Data::File { size, .. } if ramfs_mode(self.dev).is_some() => (*size, 0),
             // Allocated pages only: holes in sparse files take no space.
             Data::File { .. } if self.sealed() => (4096, 0), // sysfs attribute
-            Data::File { size, pages } => (*size, pages.len() as u64 * 8),
+            Data::File { size, pages, .. } => (*size, pages.len() as u64 * 8),
             Data::Symlink(s) => (s.len() as u64, 0),
             // Only tmpfs counts entries (BOGO_DIRENT_SIZE).
             Data::Dir { .. } if self.sealed() || ramfs_mode(self.dev).is_some() => (0, 0),
@@ -770,7 +826,7 @@ impl Node for TmpNode {
             return Ok(n);
         }
         let d = self.data.lock();
-        let Data::File { pages, size } = &*d else {
+        let Data::File { pages, size, .. } = &*d else {
             return Err(if matches!(&*d, Data::Dir { .. }) {
                 EISDIR
             } else {
@@ -811,7 +867,7 @@ impl Node for TmpNode {
         let done = {
             let _s = self.sizing.lock();
             let mut d = self.data.lock();
-            let Data::File { pages, size } = &mut *d else {
+            let Data::File { pages, raw, size } = &mut *d else {
                 return Err(EISDIR);
             };
             let mut done = 0;
@@ -824,6 +880,7 @@ impl Node for TmpNode {
                     Err(_) if done > 0 => break,
                     Err(e) => return Err(e),
                 };
+                raw.remove(&(pi as u64));
                 let dst =
                     unsafe { core::slice::from_raw_parts_mut(phys_to_virt(p).add(po), chunk) };
                 dst.copy_from_slice(&buf[done..done + chunk]);
@@ -851,13 +908,16 @@ impl Node for TmpNode {
 
     /// shmem_fallocate: KEEP_SIZE and PUNCH_HOLE (with KEEP_SIZE) only.
     fn fallocate(&self, mode: u32, off: u64, len: u64) -> KResult<()> {
-        if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
+        if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0
+            || self.sysfs
+            || ramfs_mode(self.dev).is_some()
+        {
             return Err(EOPNOTSUPP);
         }
-        let _s = self.sizing.lock();
-        let seals = self.seals.load(Ordering::Relaxed);
+        let seals = || self.seals.load(Ordering::Relaxed);
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            let _s = self.sizing.lock();
+            if seals() & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(EPERM);
             }
             self.punch(off, off.saturating_add(len));
@@ -865,12 +925,18 @@ impl Node for TmpNode {
             return Ok(());
         }
         let end = off + len;
-        if seals & F_SEAL_GROW != 0 && end > self.size() {
+        if seals() & F_SEAL_GROW != 0 && end > self.size() {
             return Err(EPERM);
         }
+        self.reserve(off, end)?;
+        let _s = self.sizing.lock();
         if mode & FALLOC_FL_KEEP_SIZE == 0 && end > self.size() {
+            if seals() & F_SEAL_GROW != 0 {
+                return Err(EPERM);
+            }
             self.resize(end)?;
         }
+        self.touch_mtime();
         Ok(())
     }
 
@@ -880,14 +946,16 @@ impl Node for TmpNode {
 
     fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let mut d = self.data.lock();
-        let Data::File { pages, size } = &mut *d else {
+        let Data::File { pages, raw, size } = &mut *d else {
             return Err(ENODEV);
         };
         if idx >= size.div_ceil(PAGE_SIZE as u64) {
             return Err(EFAULT); // cut off since
         }
         self.mapped.store(true, Ordering::Relaxed);
-        page_of(pages, idx, self.dev).map(crate::mm::frame::Page::of)
+        let p = page_of(pages, idx, self.dev)?;
+        raw.remove(&idx);
+        Ok(crate::mm::frame::Page::of(p))
     }
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {

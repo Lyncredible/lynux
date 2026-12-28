@@ -26,7 +26,7 @@ Was: F_ADD_SEALS/F_GET_SEALS returned 0; memfd_create checked no flags
 - [x] Test `seals` (identical to Linux 7.0).
 
 ## Remaining
-- Punching a hole does not unmap the range from existing mappings.
 - memfd_noexec is global, not per PID namespace.
 - MFD_HUGETLB gives an ordinary memfd.
-- ext2/3/4 fallocate modes (punch, zero, collapse, insert).
+- [x] fallocate reserves pages on tmpfs (all or none; test `shfalloc`) and has all of
+  ext4's modes on ext (`extfalloc`); block-mapped files only punch, as on Linux.

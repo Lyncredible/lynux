@@ -27,7 +27,7 @@ static void show(const char *n) {
 }
 static void run(const char *fs, const char *path) {
     printf("case: %s\n", fs); static const char *const op[] = {"cut to 0", "cut to 1 page", "cut within page 1", "cut and grown", "punched", "punched within", "cut by another", "opened with O_TRUNC", "cut, then written", "collapse", "zeroed"};
-    for (int i = 0; i < 11; i++) { if (disk && (i == 4 || i == 5 || i > 8)) continue; fflush(stdout); int k = fork(), st; if (!k) {
+    for (int i = 0; i < 11; i++) { fflush(stdout); int k = fork(), st; if (!k) {
         f = *path == 'm' ? memfd_create("m", 0) : open(path, O_CREAT | O_RDWR | O_TRUNC, 0600); static char b[4 * P]; for (int j = 0; j < 4; j++) memset(b + j * P, 'a' + j, P); pwrite(f, b, sizeof b, 0);
         sh = mmap(0, 4 * P, 3, MAP_SHARED, f, 0), ro = mmap(0, 4 * P, 1, MAP_SHARED, f, 0), pr = mmap(0, 4 * P, 3, MAP_PRIVATE, f, 0); for (int j = 0; j < 4; j++) (void)*(volatile char *)(sh + j * P), (void)*(volatile char *)(ro + j * P), (void)*(volatile char *)(pr + j * P); pr[P + 100] = 'P', pr[3 * P + 100] = 'P';
         struct sigaction a = {.sa_sigaction = h, .sa_flags = SA_SIGINFO}; sigaction(SIGBUS, &a, 0), sigaction(SIGSEGV, &a, 0); errno = 0; int c;
