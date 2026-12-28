@@ -286,7 +286,11 @@ pub fn load(
         (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
     };
     let denies = crate::syscall::prctl::mdwe_inherited();
-    let both = |e: &Elf| e.phdrs.iter().any(|p| p.ty == PT_LOAD && p.flags & 3 == 3);
+    // One with nothing from the file is made as the heap is, which isn't asked.
+    let both = |e: &Elf| {
+        let mut all = e.phdrs.iter();
+        all.any(|p| p.ty == PT_LOAD && p.flags & 3 == 3 && p.filesz > 0)
+    };
     let mut refused = denies && both(&elf);
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     m.set_live_node(node, &crate::fs::live::LivePath::new(path.into()));

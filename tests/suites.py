@@ -8758,9 +8758,9 @@ def register(test):
         '  a clone that ended, written to it: child 500, parent 0',
         '  a clone that ended, written to its parent: child 0, parent 500',
         'case: no new executable memory, by other ways',
-        '  off: shmat rw ok then exec ok shmat rwx ok then exec ok shmat rx ok then exec ok program rwx exits 7 program rx exits 7 program wx exits 7, mmap rwx ok rx ok rx to rx ok rx to rwx ok',
-        '  on: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok program rwx killed 11 program rx exits 7 program wx killed 11, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
-        '  on, not inherited: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok program rwx exits 7 program rx exits 7 program wx exits 7, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
+        '  off: shmat rw ok then exec ok shmat rwx ok then exec ok shmat rx ok then exec ok at a mapping EINVAL replacing it ok unaligned EINVAL too high ENOMEM then there ENOMEM program rwx exits 7 program rx exits 7 program wx exits 7 program bss exits 7 program data exits 7, mmap rwx ok rx ok rx to rx ok rx to rwx ok',
+        '  on: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok at a mapping EINVAL replacing it EACCES unaligned EINVAL too high ENOMEM then there ENOMEM program rwx killed 11 program rx exits 7 program wx killed 11 program bss exits 7 program data killed 11, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
+        '  on, not inherited: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok at a mapping EINVAL replacing it EACCES unaligned EINVAL too high ENOMEM then there ENOMEM program rwx exits 7 program rx exits 7 program wx exits 7 program bss exits 7 program data exits 7, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
         'TEST PASS mmshare',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
