@@ -95,6 +95,9 @@ int main(void) {
     connect(k, (void *)&x2, offsetof(struct sockaddr_un, sun_path) + 6); show("then to t2", &q, q.h.nlmsg_len);
     struct sockaddr_un un = {AF_UNSPEC}; connect(k, (void *)&un, sizeof(sa_family_t)); show("then to none", &q, q.h.nlmsg_len);
     connect(t2, (void *)&un, sizeof(sa_family_t)); show("t2 disconnects, having no peer", &q, q.h.nlmsg_len);
+    connect(k, (void *)&x2, offsetof(struct sockaddr_un, sun_path) + 6); connect(t2, (void *)&un, sizeof(sa_family_t)); show("t2 disconnects while k is connected to it", &q, q.h.nlmsg_len);
+    connect(t2, (void *)&x1, offsetof(struct sockaddr_un, sun_path) + 6); int k2 = socket(AF_UNIX, SOCK_DGRAM, 0); errno = 0; int r = connect(k2, (void *)&x2, offsetof(struct sockaddr_un, sun_path) + 6);
+    printf("connect to t2, connected to t1: %d %s\n", r, r ? strerrorname_np(errno) : ""); close(k2);
     close(t1); close(t2); close(k); }
   { int l0 = socket(AF_UNIX, SOCK_STREAM, 0); note(l0); struct sockaddr_un x = {AF_UNIX, "\0ud-l0"}; bind(l0, (void *)&x, offsetof(struct sockaddr_un, sun_path) + 6); listen(l0, 2);
     int ok = 0; for (int i = 0; i < 5; i++) { int c = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0); if (connect(c, (void *)&x, offsetof(struct sockaddr_un, sun_path) + 6) == 0) ok++; }

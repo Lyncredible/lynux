@@ -838,8 +838,18 @@ impl SocketOps for UnixSocket {
             return Err(EPROTOTYPE);
         }
         if self.ty == DGRAM {
-            // unix_dgram_connect: both ends TCP_ESTABLISHED.
-            dst.inner.lock().dgram_est = true;
+            // unix_dgram_connect: not to one connected elsewhere
+            // (unix_may_send); both ends TCP_ESTABLISHED.
+            {
+                let mut d = dst.inner.lock();
+                if d.dgram_peer
+                    .as_ref()
+                    .is_some_and(|(p, _)| !Weak::ptr_eq(p, &self.me))
+                {
+                    return Err(EPERM);
+                }
+                d.dgram_est = true;
+            }
             let new = Some((Arc::downgrade(&dst), name));
             let had = {
                 let mut i = self.inner.lock();
@@ -914,7 +924,7 @@ impl SocketOps for UnixSocket {
         }
         let mut i = self.inner.lock();
         // sk_max_ack_backlog, at most somaxconn.
-        let max = backlog.min(4096);
+        let max = backlog.min(self.net.somaxconn());
         match &mut i.conn {
             Conn::None => {
                 i.conn = Conn::Listening {
