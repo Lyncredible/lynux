@@ -3511,7 +3511,7 @@ impl Node for Ring {
             _ => Err(EINVAL),
         }
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let off = idx * PAGE;
         let within = (off & !OFF_MASK) / PAGE;
         let frames = match off & OFF_MASK {
@@ -3519,7 +3519,8 @@ impl Node for Ring {
             OFF_SQES => &self.sqes,
             _ => return Err(EINVAL),
         };
-        frames.get(within as usize).copied().ok_or(EINVAL)
+        let p = frames.get(within as usize).ok_or(EINVAL)?;
+        Ok(crate::mm::frame::Page::of(*p))
     }
     fn fdinfo(&self) -> alloc::string::String {
         let i = self.inner.lock();

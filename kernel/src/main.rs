@@ -336,7 +336,7 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             if tf.error & 0x10 != 0 && m.find(addr).is_some_and(|v| v.prot & 4 == 0) {
                 Err(errno::EFAULT)
             } else {
-                m.fault(addr, write)
+                m.user_fault(addr, write)
             }
         };
         match r {
@@ -350,8 +350,7 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
                 oom::global();
                 return true;
             }
-            // No page to give: past a file's end, or an unbacked huge page.
-            Err(_) if mm.inner.lock().sigbus_at(addr, write) => {
+            Err(mm::vm::NO_PAGE) => {
                 force_signal(&t, SIGBUS, 2, addr); // BUS_ADRERR
                 return true;
             }

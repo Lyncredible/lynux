@@ -474,8 +474,8 @@ fn dump_fill(v: &crate::mm::vm::Vma, filter: u32) -> Fill {
     }
     // The first page of an ELF file, to tell what was mapped.
     if bit(4) && v.offset == 0 && v.prot & PROT_READ != 0 {
-        let elf = f.get_page(0).is_ok_and(|pa| {
-            let p = crate::phys_to_virt(pa) as *const [u8; 4];
+        let elf = f.get_page(0).is_ok_and(|p| {
+            let p = crate::phys_to_virt(p.addr()) as *const [u8; 4];
             unsafe { *p == *b"\x7fELF" }
         });
         if elf {

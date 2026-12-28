@@ -95,6 +95,10 @@ fn accountable(prot: u32, flags: u32) -> bool {
 
 static ANON_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+/// The mapping has no page to give there: past the file's end, a full
+/// filesystem, an unbacked huge page.
+pub const NO_PAGE: Errno = ENXIO;
+
 /// In `Vma::anon`: inherited by a fork. Such memory only merges with its own
 /// pieces (Linux: an anon_vma_chain that isn't singular).
 const FORKED: u64 = 1 << 63;
@@ -1250,22 +1254,6 @@ impl MmInner {
         Ok(())
     }
 
-    /// Handle a page fault at `addr`. Returns Err(EFAULT) for SIGSEGV.
-    /// A fault at `addr` that failed is SIGBUS rather than SIGSEGV: an
-    /// unbacked huge page, or a file page wholly past the end of the file.
-    pub fn sigbus_at(&self, addr: u64, write: bool) -> bool {
-        let Some(v) = self.find(addr) else {
-            return false;
-        };
-        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
-            return false;
-        }
-        v.vm & VM_HUGETLB != 0
-            || v.file
-                .as_ref()
-                .is_some_and(|f| past_eof(v, f, page_down(addr)))
-    }
-
     /// munmap would split a huge page mapping off a huge page boundary.
     pub fn hugetlb_split_bad(&self, start: u64, end: u64) -> bool {
         let first = self.find(start).map_or(start, |v| v.start);
@@ -1282,6 +1270,14 @@ impl MmInner {
     }
 
     pub fn fault(&mut self, addr: u64, write: bool) -> KResult<()> {
+        self.fault_as(addr, write, false).map_err(|e| match e {
+            NO_PAGE => EFAULT,
+            e => e,
+        })
+    }
+
+    /// The program's own fault: NO_PAGE is SIGBUS, EFAULT SIGSEGV.
+    pub fn user_fault(&mut self, addr: u64, write: bool) -> KResult<()> {
         self.fault_as(addr, write, false)
     }
 
@@ -1298,7 +1294,7 @@ impl MmInner {
         }
         // No huge page to give, and no page of a regular file past its end.
         if v.vm & VM_HUGETLB != 0 || v.file.as_ref().is_some_and(|f| past_eof(&v, f, page)) {
-            return Err(EFAULT);
+            return Err(NO_PAGE);
         }
         let root = self.root;
         // A private page of its own: the mapping gets an anonymous identity.
@@ -1349,23 +1345,24 @@ impl MmInner {
                     return Err(ENOMEM);
                 }
                 let idx = (v.offset + (page - v.start)) / PAGE;
-                let fp = f.get_page(idx).map_err(|_| EFAULT)?;
+                let fp = f.get_page(idx).map_err(|e| match e {
+                    ENOMEM => e,
+                    _ => NO_PAGE,
+                })?;
                 if v.shared() {
-                    frame::incref(fp);
                     // Charged when the page was allocated (shmem); this
                     // only feeds the memory.max check.
                     crate::oom::charged();
-                    paging::map(root, page, fp, v.pte_flags(writable) | sd);
+                    Self::map_page(root, page, fp, v.pte_flags(writable) | sd)?;
                 } else if write {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
                     crate::oom::charged();
-                    copy_page(n, fp);
+                    copy_page(n, fp.addr());
                     paging::map(root, page, n, v.pte_flags(true) | sd);
                 } else {
-                    frame::incref(fp);
                     crate::oom::charged();
                     let cow = if writable { COW } else { 0 };
-                    paging::map(root, page, fp, v.pte_flags(false) | cow);
+                    Self::map_page(root, page, fp, v.pte_flags(false) | cow)?;
                 }
             }
             None if !write => {
@@ -1391,6 +1388,14 @@ impl MmInner {
             }
         }
         paging::invlpg(page);
+        Ok(())
+    }
+
+    fn map_page(root: u64, at: u64, p: frame::Page, flags: u64) -> KResult<()> {
+        if !paging::map(root, at, p.addr(), flags) {
+            return Err(ENOMEM);
+        }
+        let _ = p.into_raw();
         Ok(())
     }
 
@@ -1430,9 +1435,9 @@ impl MmInner {
         let page = page_down(addr);
         if write && v.prot & PROT_WRITE != 0 {
             // An ordinary write fault does it (CoW included).
-            self.prefault_as(page, write, true)?;
+            self.prefault_as(page, write, true).map_err(|_| EFAULT)?;
         } else if paging::get_pte(self.root, page).is_none() {
-            self.fault_as(page, false, true)?;
+            self.fault_as(page, false, true).map_err(|_| EFAULT)?;
         }
         let e = paging::get_pte(self.root, page).ok_or(EFAULT)?;
         let old = e & paging::ADDR_MASK;

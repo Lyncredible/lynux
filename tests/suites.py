@@ -9808,6 +9808,14 @@ def register(test):
         '  named, twice: 14-16 rw-p 16-17 rw-p 17-20 rw-p 32-36 rw-p 40-43 rw-p 50-51 rw-p 51-54 rw-p 60-64 rw-p 100-104 rw-p 110-112 rw-p 112-113 rw-p 120-122 rw-p 122-123 rw-p 157-158 rw-p 165-167 rw-p 175-179 rw-p 180-184 rw-p 190-194 rw-p',
         'TEST PASS forkmerge',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    # A file cut off while others fault its pages in. Output as Linux 7.0's.
+    test("pagecut", "init=/tests/pagecut", [
+        "  shared, written: status 0, another's memory its own",
+        "  private, written: status 0, another's memory its own",
+        "  holes punched: status 0, another's memory its own",
+        "  shared, read: status 0, another's memory its own",
+        'TEST PASS pagecut',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
     test("procaccess", "init=/tests/procaccess", [
         'case: nothing changes',

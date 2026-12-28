@@ -1221,9 +1221,10 @@ impl Node for PacketSocket {
         };
         Ok(Some(m))
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let i = self.inner.lock();
-        i.ring.as_ref().and_then(|r| r.page(idx)).ok_or(EINVAL)
+        let p = i.ring.as_ref().and_then(|r| r.page(idx)).ok_or(EINVAL)?;
+        Ok(crate::mm::frame::Page::of(p))
     }
     fn as_socket(&self) -> Option<&dyn SocketOps> {
         Some(self)

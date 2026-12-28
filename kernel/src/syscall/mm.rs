@@ -970,7 +970,7 @@ impl crate::fs::Node for SecretMemNode {
         st.size = size;
         Ok(())
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let mut st = self.state.lock();
         let npages = st.size.div_ceil(PAGE);
         if idx >= npages {
@@ -984,7 +984,7 @@ impl crate::fs::Node for SecretMemNode {
             let p = crate::mm::frame::alloc_user().ok_or(ENOMEM)?;
             st.pages[i] = p;
         }
-        Ok(st.pages[i])
+        Ok(crate::mm::frame::Page::of(st.pages[i]))
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self

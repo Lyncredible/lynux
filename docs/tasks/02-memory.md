@@ -22,6 +22,9 @@
   (`uaccess::fixup`, test `copyrace`).
 - [x] vm.max_map_count, vm.mmap_min_addr, and advice on locked or another's memory
   (tests `maproom`, `maplimits`); merging after a fork or mremap (`forkmerge`).
+- [x] A page keeps a reference from the file's lock to the page table, so truncating at
+  that moment doesn't free it (test `pagecut`).
+- [ ] Truncating a file leaves its pages in the mappings that have them: no SIGBUS there.
 - [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

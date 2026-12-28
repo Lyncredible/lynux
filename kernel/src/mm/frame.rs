@@ -270,6 +270,31 @@ pub fn incref(p: u64) {
     fa.refcnt[f] = fa.refcnt[f].checked_add(1).expect("frame references");
 }
 
+/// A counted reference to a frame.
+pub struct Page(u64);
+
+impl Page {
+    /// Another reference to `p`, which something must hold meanwhile (the
+    /// lock of the object it is of).
+    pub fn of(p: u64) -> Page {
+        incref(p);
+        Page(p)
+    }
+    pub fn addr(&self) -> u64 {
+        self.0
+    }
+    /// The reference, now the caller's to drop.
+    pub fn into_raw(self) -> u64 {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        decref(self.0);
+    }
+}
+
 /// References to a frame; the zero page counts as always shared.
 pub fn refcount(p: u64) -> u32 {
     if is_zero(p) {

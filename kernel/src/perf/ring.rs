@@ -329,8 +329,9 @@ impl Node for RingMap {
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
-        self.ring.frame(idx).ok_or(EINVAL)
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
+        let p = self.ring.frame(idx).ok_or(EINVAL)?;
+        Ok(crate::mm::frame::Page::of(p))
     }
     fn mmap_vm_flags(&self) -> u32 {
         // VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP (perf_mmap).
