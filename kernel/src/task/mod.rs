@@ -877,6 +877,9 @@ pub fn find_process(pid: u32) -> Option<Arc<Process>> {
     PROCS.lock().get(&pid).and_then(|w| w.upgrade())
 }
 
+/// One change of oom_score_adj, for all that share memory, at a time.
+pub static OOM_ADJ: SpinLock<()> = SpinLock::new(());
+
 pub fn all_processes() -> Vec<Arc<Process>> {
     PROCS.lock().values().filter_map(|w| w.upgrade()).collect()
 }

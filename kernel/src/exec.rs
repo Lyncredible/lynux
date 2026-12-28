@@ -195,6 +195,9 @@ pub struct Image {
     /// AT_EXECFD's value: its stack address and its auxv index, for exec to
     /// fill in once it has the descriptor.
     pub execfd_at: Option<(u64, usize)>,
+    /// A segment is both to be written and executed, which the new memory won't
+    /// have (PR_SET_MDWE).
+    pub refused: bool,
     /// Its ELF interpreter.
     pub interp: Option<Arc<dyn Node>>,
 }
@@ -282,6 +285,9 @@ pub fn load(
     } else {
         (PIE_BASE + rnd_if(crate::mm::vm::mmap_rnd())) & !(align - 1)
     };
+    let denies = crate::syscall::prctl::mdwe_inherited();
+    let both = |e: &Elf| e.phdrs.iter().any(|p| p.ty == PT_LOAD && p.flags & 3 == 3);
+    let mut refused = denies && both(&elf);
     let top = load_segments(&mut m, node, &elf, bias, path)?;
     m.set_live_node(node, &crate::fs::live::LivePath::new(path.into()));
     {
@@ -345,6 +351,7 @@ pub fn load(
         } else {
             0
         };
+        refused |= denies && both(&ielf);
         load_segments(&mut m, &inode, &ielf, ibase, &ipath)?;
         m.set_live_node(&inode, &crate::fs::live::LivePath::new(ipath.clone()));
         interp_base = ibase;
@@ -514,6 +521,7 @@ pub fn load(
         entry,
         sp,
         execfd_at,
+        refused,
         interp,
     })
 }

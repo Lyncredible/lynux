@@ -482,6 +482,18 @@ fn do_clone(tf: &mut TrapFrame, args: CloneArgs) -> KResult<u64> {
             None => crate::cgroup::forked(&me.process, &process, &cgroup),
         }
     }
+    if flags & (CLONE_VM | CLONE_THREAD | CLONE_VFORK) == CLONE_VM {
+        // It may have been set for all that share the memory since the copy,
+        // which this one is among from here on.
+        let _one = crate::task::OOM_ADJ.lock();
+        let of = |v: &core::sync::atomic::AtomicI32| v.load(Ordering::Relaxed);
+        let (adj, min) = (
+            of(&me.process.oom_score_adj),
+            of(&me.process.oom_score_adj_min),
+        );
+        process.oom_score_adj.store(adj, Ordering::Relaxed);
+        process.oom_score_adj_min.store(min, Ordering::Relaxed);
+    }
     drop(new_tid); // named by the task now
     // The namespace's init died, and may have missed this one.
     if pidns.dying() {
@@ -669,6 +681,11 @@ pub fn sys_execve(
         execfd.is_some(),
         per,
     )?;
+    if img.refused {
+        // Past the point of no return on Linux.
+        super::prctl::force_exit_sig(crate::task::signal::SIGSEGV);
+        return Err(EACCES);
+    }
     // Where a capability lets one look into it, when it isn't dumpable; None:
     // here, and every file of it can be read.
     let mut unread = None;

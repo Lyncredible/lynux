@@ -162,6 +162,7 @@ machine, time or pids are left out).
   capabilities (test `tracecred`).
 - [x] So are MDWE, PR_SET_THP_DISABLE, PR_SET_MEMORY_MERGE and the core dump
   filter; `oom_score_adj` is set for all processes that share the memory, but
-  not by a vfork child (test `mmshare`).
+  not by or for a vfork child or an ended one. MDWE holds for shmat and a
+  program's segments too (test `mmshare`).
 - [ ] kcmp doesn't wait for an exec under way.
 - [ ] Inode numbers of descriptors from 1024 up run into other entries'.

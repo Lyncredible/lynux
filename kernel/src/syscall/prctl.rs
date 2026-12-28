@@ -36,6 +36,11 @@ pub fn mm_flags_inherited(old: u32) -> u32 {
     }
 }
 
+/// Whether MDWE holds in the memory of a new program.
+pub fn mdwe_inherited() -> bool {
+    mm_flags_inherited(current().process.mem_attrs().flags.load(Relaxed)) & MM_MDWE != 0
+}
+
 /// Memory-deny-write-execute (PR_SET_MDWE): may a mapping with protection
 /// `old` get `new`? Mappings may not be writable and executable, nor become
 /// executable.
@@ -106,7 +111,7 @@ pub fn user_dispatch(tf: &crate::arch::TrapFrame, nr: u64) -> bool {
 }
 
 /// Kill the process with `sig` whatever its disposition (force_exit_sig).
-fn force_exit_sig(sig: u32) {
+pub fn force_exit_sig(sig: u32) {
     let t = current_arc();
     {
         let mut s = t.process.sig.lock();

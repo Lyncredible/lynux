@@ -950,6 +950,7 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
             if v < p.oom_score_adj_min.load(Relaxed) && !privileged {
                 return Err(EACCES);
             }
+            let _one = task::OOM_ADJ.lock();
             let set = |p: &Process| {
                 p.oom_score_adj.store(v, Relaxed);
                 if privileged && !legacy {
@@ -957,13 +958,13 @@ fn oom_adj_file(pid: u32, ino: u64, legacy: bool) -> Arc<dyn Node> {
                 }
             };
             set(&p);
-            // And those it shares its memory with, but not from a vfork child,
-            // which is about to exec.
-            let borrows = |t: Arc<task::Task>| !t.vfork_done.load(Relaxed);
-            if !p.main_thread().is_some_and(borrows) {
+            // And all that share its memory, but for a vfork child, which is
+            // about to exec, and one that has ended.
+            let shares = |p: &Process| p.main_thread().is_some_and(|t| t.vfork_done.load(Relaxed));
+            if shares(&p) {
                 let attrs = p.mem_attrs();
                 for q in task::all_processes() {
-                    if q.pid != 1 && Arc::ptr_eq(&attrs, &q.mem_attrs()) {
+                    if q.pid != 1 && Arc::ptr_eq(&attrs, &q.mem_attrs()) && shares(&q) {
                         set(&q);
                     }
                 }

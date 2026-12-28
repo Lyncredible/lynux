@@ -8750,6 +8750,17 @@ def register(test):
         '  the parent sets it: mdwe 0 write-to-exec ok thp-off 0 merge 0 filter 00000033 oom 0 oom_adj 0 slack 12345 dumpable 1',
         '  after an exec: mdwe 0 write-to-exec ok thp-off 0 merge 0 filter 00000033 oom 0 oom_adj 0 slack 12345 dumpable 1',
         '  a vfork child sets it and execs: mdwe 0 write-to-exec ok thp-off 0 merge 0 filter 00000033 oom 0 oom_adj 0 slack 50000 dumpable 1',
+        'case: oom_score_adj reaches',
+        '  a vfork child, written to its parent: child 0, parent 500, grandparent 500',
+        '  a vfork child with its own: child 300, parent 500, grandparent 500',
+        '  a vfork child that ended, written to it: child 500, parent 0, grandparent 0',
+        '  a clone, written to it: child 500, parent 500',
+        '  a clone that ended, written to it: child 500, parent 0',
+        '  a clone that ended, written to its parent: child 0, parent 500',
+        'case: no new executable memory, by other ways',
+        '  off: shmat rw ok then exec ok shmat rwx ok then exec ok shmat rx ok then exec ok program rwx exits 7 program rx exits 7 program wx exits 7, mmap rwx ok rx ok rx to rx ok rx to rwx ok',
+        '  on: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok program rwx killed 11 program rx exits 7 program wx killed 11, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
+        '  on, not inherited: shmat rw ok then exec EACCES shmat rwx EACCES shmat rx ok then exec ok program rwx exits 7 program rx exits 7 program wx exits 7, mmap rwx EACCES rx ok rx to rx ok rx to rwx EACCES',
         'TEST PASS mmshare',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # What a user may reach of another process through /proc/PID entries, also ones held open. Output as Linux 7.0's.
