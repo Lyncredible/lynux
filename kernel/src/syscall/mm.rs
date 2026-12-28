@@ -53,7 +53,8 @@ pub fn huge_place(
 pub fn mark_hugetlb(m: &mut crate::mm::vm::MmInner, start: u64, len: u64, size: u64) {
     use crate::mm::vm::{VM_HUGE_1G, VM_HUGETLB};
     let set = VM_HUGETLB | if size > HUGE_2M { VM_HUGE_1G } else { 0 };
-    m.set_vm(start, start + len, set, 0);
+    // Whole: nothing is split.
+    let _ = m.set_vm(start, start + len, set, 0);
 }
 
 /// `prot`, with PROT_EXEC if it has PROT_READ and the process has
@@ -246,6 +247,7 @@ pub fn sys_munmap(addr: u64, len: u64) -> KResult<u64> {
         if m.hugetlb_split_bad(addr, end) {
             return Err(EINVAL);
         }
+        m.unmap_room(addr, end)?;
         m.unmap(addr, end);
     }
     crate::userfaultfd::notify_unmap(&mm, addr, end);
@@ -453,6 +455,11 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     }
     let mm = current().mm();
     let mut m = mm.inner.lock();
+    // Room for all that moving one may split, before anything is done.
+    let needs = if flags & MREMAP_DONTUNMAP != 0 { 5 } else { 4 };
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        m.room(needs)?;
+    }
     // With a place given and the size kept, each mapping there is moved.
     let each = flags & MREMAP_FIXED != 0 && old_len == new_len;
     if !each && m.sealed(old, old.saturating_add(old_len))
@@ -475,6 +482,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         return Err(EINVAL);
     }
     if new_len <= old_len && flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 {
+        m.unmap_room(old + new_len, old + old_len)?;
         m.unmap(old + new_len, old + old_len);
         return Ok(old);
     }
@@ -491,6 +499,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
             .is_none_or(|(&s, _)| s >= old + new_len);
         if next_free && old + new_len <= TASK_SIZE {
             m.vmas.get_mut(&v.start).unwrap().end = old + new_len;
+            m.merge(old, old + new_len);
             return Ok(old);
         }
     }
@@ -498,10 +507,19 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         return Err(ENOMEM);
     }
     let dst = if flags & MREMAP_FIXED != 0 {
+        crate::mm::vm::may_map_at(new_addr)?;
         m.unmap(new_addr, new_addr + new_len);
         new_addr
     } else {
-        m.find_gap(new_len).ok_or(ENOMEM)?
+        m.room(2)?;
+        // MREMAP_DONTUNMAP: the new address is a hint (checked above).
+        let hint = if dontunmap { new_addr } else { 0 };
+        if hint != 0 && m.range_free(hint, hint + new_len) {
+            crate::mm::vm::may_map_at(hint)?;
+            hint
+        } else {
+            m.find_gap(new_len).ok_or(ENOMEM)?
+        }
     };
     if !each {
         move_mapping(&mut m, old, old_len, dst, new_len, dontunmap);
@@ -519,6 +537,10 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         }
         let (start, end) = (v.start.max(at), v.end.min(old + old_len));
         let len = end - start;
+        // Checked above for the first.
+        if at != old {
+            m.room(needs)?;
+        }
         move_mapping(&mut m, start, len, dst + (start - old), len, dontunmap);
         at = end;
     }
@@ -535,6 +557,9 @@ fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64,
     nv.offset = v.offset + (old - v.start);
     nv.start = dst;
     nv.end = dst + new_len;
+    if v.file.is_none() && v.anon != 0 {
+        nv.moved = v.moved.wrapping_add(old).wrapping_sub(dst);
+    }
     let root = m.root;
     let mut moves = alloc::vec::Vec::new();
     crate::mm::paging::for_each_present(root, old, old + old_len, &mut |va, e| {
@@ -545,7 +570,8 @@ fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64,
     if keep {
         // Its pages are no longer there to be locked.
         let locked = VM_LOCKED | VM_LOCKONFAULT;
-        m.set_vm(old, old + old_len, 0, locked);
+        // There was room for it.
+        let _ = m.set_vm(old, old + old_len, 0, locked);
     } else {
         m.unmap(old, old + old_len);
     }
@@ -563,6 +589,7 @@ fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64,
             m.release(alloc::vec![e & crate::mm::paging::ADDR_MASK]);
         }
     }
+    m.merge(dst, dst + new_len);
     m.mark_stale();
 }
 
@@ -617,6 +644,8 @@ fn madvise_mm(
     const MADV_COLD: u32 = 20;
     const MADV_PAGEOUT: u32 = 21;
     const MADV_COLLAPSE: u32 = 25;
+    const MADV_DONTNEED_LOCKED: u32 = 24;
+    const MADV_GUARD_INSTALL: u32 = 102;
     if check_mapped && !madvise_valid(advice) {
         return Err(EINVAL);
     }
@@ -709,7 +738,7 @@ fn madvise_mm(
                 12 if v.shared() || v.vm & VM_SPECIAL != 0 => set = 0, // MERGEABLE: ignored
                 _ => {}
             }
-            m.set_vm(a, vend, set, clear);
+            m.set_vm(a, vend, set, clear).map_err(|_| EAGAIN)?;
             a = vend;
         }
         return if hole { Err(ENOMEM) } else { Ok(()) };
@@ -723,22 +752,31 @@ fn madvise_mm(
             return Err(EINVAL);
         }
     }
-    if matches!(advice, MADV_FREE | MADV_COLD | MADV_PAGEOUT) {
+    let drops = matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED | MADV_FREE);
+    // Mappings it isn't for.
+    let never = match advice {
+        MADV_DONTNEED => VM_LOCKED,
+        MADV_FREE | MADV_COLD | MADV_PAGEOUT | MADV_GUARD_INSTALL => {
+            VM_LOCKED | VM_SPECIAL | VM_HUGETLB
+        }
+        _ => 0,
+    };
+    if never != 0 {
         // Refused at the first mapping it can't be for; those before it
         // are done.
         let first = m.find(addr).map_or(addr, |v| v.start);
-        let bad = m.vmas.range(first..end).map(|(_, v)| v).find(|v| {
-            v.vm & (VM_LOCKED | VM_SPECIAL | VM_HUGETLB) != 0
-                || advice == MADV_FREE && (v.file.is_some() || v.shared())
-        });
+        let bad =
+            m.vmas.range(first..end).map(|(_, v)| v).find(|v| {
+                v.vm & never != 0 || advice == MADV_FREE && (v.file.is_some() || v.shared())
+            });
         if let Some(at) = bad.map(|v| v.start) {
-            if advice == MADV_FREE {
+            if drops && at > addr {
                 m.drop_private(addr, at);
             }
             return Err(EINVAL);
         }
     }
-    if advice == MADV_DONTNEED || advice == MADV_FREE {
+    if drops {
         m.drop_private(addr, end);
     } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
         let write = advice == MADV_POPULATE_WRITE;
@@ -780,10 +818,19 @@ pub fn sys_process_madvise(
     use crate::task::cred;
     let mm = || p.main_thread().map(|t| t.mm());
     let mm = cred::access_to(&p, cred::may_access, mm)?.ok_or(EPERM)?;
+    let mm = mm.ok_or(ESRCH)?;
+    // On another's memory: only what doesn't change what is there.
+    if !alloc::sync::Arc::ptr_eq(&mm, &current().mm()) {
+        if !matches!(advice, 3 | 20 | 21 | 25) {
+            return Err(EINVAL); // not WILLNEED, COLD, PAGEOUT or COLLAPSE
+        }
+        if !cred::capable(cred::CAP_SYS_NICE) {
+            return Err(EPERM);
+        }
+    }
     if !madvise_valid(advice) {
         return Err(EINVAL);
     }
-    let mm = mm.ok_or(ESRCH)?;
     let mut total = 0u64;
     for (base, len) in vecs {
         if len == 0 {
@@ -843,6 +890,8 @@ pub fn sys_remap_file_pages(
     if let Some(l) = v.live {
         m.set_live(addr, end, &l);
     }
+    // Nor does what madvise or its maker said of it change.
+    let _ = m.set_vm(addr, end, v.vm & !VM_SOFTDIRTY, 0);
     Ok(0)
 }
 
@@ -921,7 +970,7 @@ impl crate::fs::Node for SecretMemNode {
         st.size = size;
         Ok(())
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let mut st = self.state.lock();
         let npages = st.size.div_ceil(PAGE);
         if idx >= npages {
@@ -935,7 +984,7 @@ impl crate::fs::Node for SecretMemNode {
             let p = crate::mm::frame::alloc_user().ok_or(ENOMEM)?;
             st.pages[i] = p;
         }
-        Ok(st.pages[i])
+        Ok(crate::mm::frame::Page::of(st.pages[i]))
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self
@@ -1032,7 +1081,7 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
         return Err(ENOMEM);
     }
     if !lock {
-        m.set_vm(start, end, 0, VM_LOCKED | VM_LOCKONFAULT);
+        m.set_vm(start, end, 0, VM_LOCKED | VM_LOCKONFAULT)?;
         return Ok(0);
     }
     if !crate::task::cred::capable(CAP_IPC_LOCK) {
@@ -1057,7 +1106,7 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
         let v = m.find(a).ok_or(ENOMEM)?;
         let (vend, special) = (v.end.min(end), v.vm & VM_SPECIAL != 0);
         if !special {
-            m.set_vm(a, vend, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault);
+            m.set_vm(a, vend, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault)?;
         }
         a = vend;
     }
@@ -1102,7 +1151,7 @@ pub fn sys_mlockall(flags: u32) -> KResult<u64> {
             .map(|v| (v.start, v.end))
             .collect();
         for &(a, e) in &ranges {
-            m.set_vm(a, e, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault);
+            m.set_vm(a, e, VM_LOCKED | onfault, VM_LOCKONFAULT & !onfault)?;
         }
         if onfault == 0 {
             for (a, e) in ranges {
@@ -1120,7 +1169,7 @@ pub fn sys_munlockall() -> KResult<u64> {
     m.def_vm &= !(VM_LOCKED | VM_LOCKONFAULT);
     let ranges: alloc::vec::Vec<(u64, u64)> = m.vmas.values().map(|v| (v.start, v.end)).collect();
     for (a, e) in ranges {
-        m.set_vm(a, e, 0, VM_LOCKED | VM_LOCKONFAULT);
+        m.set_vm(a, e, 0, VM_LOCKED | VM_LOCKONFAULT)?;
     }
     Ok(0)
 }

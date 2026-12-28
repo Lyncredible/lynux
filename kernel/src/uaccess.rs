@@ -266,9 +266,10 @@ pub fn read_cbytes(addr: u64, max: usize) -> KResult<Vec<u8>> {
     loop {
         // Validate one page at a time.
         let page_end = (a | 0xfff).checked_add(1).ok_or(EFAULT)?;
-        let mut buf = [0u8; 4096];
-        let page = &mut buf[..(page_end - a) as usize];
-        prepare(a, page.len(), false)?;
+        let mut buf = [0u8; 256];
+        let n = buf.len().min((page_end - a) as usize).min(max - out.len());
+        let page = &mut buf[..n];
+        prepare(a, n, false)?;
         unsafe { copy(page.as_mut_ptr(), a as *const u8, page.len())? };
         let end = page.iter().position(|&b| b == 0);
         let part = &page[..end.unwrap_or(page.len())];
@@ -279,7 +280,7 @@ pub fn read_cbytes(addr: u64, max: usize) -> KResult<Vec<u8>> {
         if end.is_some() {
             return Ok(out);
         }
-        a = page_end;
+        a += n as u64;
     }
 }
 

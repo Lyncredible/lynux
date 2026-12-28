@@ -2752,12 +2752,15 @@ impl Node for Inode {
         }
     }
 
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let mut e = self.ext();
         if e.kind(self.ino)? != Kind::File {
             return Err(ENODEV);
         }
-        e.page(self.ino, idx)
+        if idx >= e.size(self.ino)?.div_ceil(PAGE as u64) {
+            return Err(EFAULT); // cut off since
+        }
+        e.page(self.ino, idx).map(crate::mm::frame::Page::of)
     }
 
     fn map_shared_writable(&self) {

@@ -120,7 +120,8 @@ fn exception(tf: &mut TrapFrame) {
     if tf.vector == 14 && !tf.from_user() && crate::kernel_page_fault(tf, cr2) {
         return;
     }
-    if matches!(tf.vector, 13 | 14)
+    if tf.vector == 14
+        && cr2 < crate::mm::paging::USER_TOP
         && !tf.from_user()
         && let Some(rip) = crate::uaccess::fixup(tf.rip)
     {

@@ -735,10 +735,10 @@ fn pagemap_entry(m: &crate::mm::vm::MmInner, va: u64, show_pfn: bool) -> u64 {
     }
     // A page of the file (or shared anonymous memory), not a private copy;
     // the page cache's own reference isn't a mapping.
-    let cached = v
-        .file
-        .as_ref()
-        .is_some_and(|f| f.get_page((v.offset + (va - v.start)) / 4096) == Ok(fp));
+    let cached = v.file.as_ref().is_some_and(|f| {
+        f.get_page((v.offset + (va - v.start)) / 4096)
+            .is_ok_and(|p| p.addr() == fp)
+    });
     if cached || (v.file.is_none() && v.shared()) {
         r |= FILE;
     }
@@ -1430,13 +1430,12 @@ fn fdinfo_text(f: &crate::fd::File, cloexec: bool, table: usize) -> String {
 }
 
 fn cmdline_of(mm: &crate::mm::vm::Mm, env: bool) -> Vec<u8> {
-    let (s, e, root) = {
-        let m = mm.inner.lock();
-        if env {
-            (m.env_start, m.env_end, m.root)
-        } else {
-            (m.arg_start, m.arg_end, m.root)
-        }
+    // Held to the end: the pages may be unmapped otherwise.
+    let m = mm.inner.lock();
+    let (s, e, root) = if env {
+        (m.env_start, m.env_end, m.root)
+    } else {
+        (m.arg_start, m.arg_end, m.root)
     };
     let byte = |a: u64| {
         crate::mm::paging::translate(root, a).map(|pa| unsafe { *crate::phys_to_virt(pa) })
@@ -1451,7 +1450,6 @@ fn cmdline_of(mm: &crate::mm::vm::Mm, env: bool) -> Vec<u8> {
     let mut e = e;
     if !env && byte(e - 1).is_some_and(|c| c != 0) {
         proctitle = true;
-        let m = mm.inner.lock();
         if m.env_start == e && m.env_end >= m.env_start {
             e = m.env_end;
         }
@@ -2055,10 +2053,10 @@ fn vma_stats(root: u64, v: &crate::mm::vm::Vma) -> VmaStats {
         }
         // Mappings of the page (Linux's mapcount): the page cache's own
         // reference to a file page doesn't count.
-        let cached = v
-            .file
-            .as_ref()
-            .is_some_and(|f| f.get_page((v.offset + (va - v.start)) / 4096) == Ok(fp));
+        let cached = v.file.as_ref().is_some_and(|f| {
+            f.get_page((v.offset + (va - v.start)) / 4096)
+                .is_ok_and(|p| p.addr() == fp)
+        });
         let rc = (crate::mm::frame::refcount(fp) as u64)
             .saturating_sub(cached as u64)
             .max(1);
@@ -7959,6 +7957,18 @@ fn vm_numbers(i: usize) -> Option<PutLen> {
         };
         if let Some(j) = partner {
             m.insert(j, "0".into());
+        }
+        use crate::mm::vm::{MAX_MAP_COUNT, MMAP_MIN_ADDR};
+        let relaxed = core::sync::atomic::Ordering::Relaxed;
+        match name {
+            "max_map_count" => MAX_MAP_COUNT.store(cur[0] as u64, relaxed),
+            "mmap_min_addr" => {
+                if !crate::task::cred::capable(crate::task::cred::CAP_SYS_RAWIO) {
+                    return Err(EPERM);
+                }
+                MMAP_MIN_ADDR.store(cur[0] as u64, relaxed);
+            }
+            _ => {}
         }
         let s: Vec<String> = cur.iter().map(|v| format!("{v}")).collect();
         m.insert(i, s.join("\t"));

@@ -20,6 +20,7 @@ pub fn procfs_ino() -> u64 {
 pub mod tmpfs;
 
 use crate::errno::*;
+use crate::mm::frame::Page;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -357,8 +358,9 @@ pub trait Node: Send + Sync {
     fn mmap_vm_flags(&self) -> u32 {
         0
     }
-    /// Physical frame holding page `idx` of the file (allocated if needed).
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    /// Page `idx` of the file (allocated if needed). The reference is taken
+    /// under the file's lock: it may be cut off at any time.
+    fn get_page(&self, idx: u64) -> KResult<Page> {
         Err(ENODEV)
     }
     /// Positional writes (pwrite) are refused with ESPIPE, as for Linux
@@ -593,9 +595,12 @@ impl Node for MappedPages {
     fn open(self: Arc<Self>, _f: u32) -> KResult<Arc<dyn Node>> {
         Ok(self)
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<Page> {
         let i = idx.checked_sub(self.first).ok_or(EINVAL)?;
-        self.pages.get(i as usize).copied().ok_or(EINVAL)
+        self.pages
+            .get(i as usize)
+            .map(|&p| Page::of(p))
+            .ok_or(EINVAL)
     }
     fn as_any(&self) -> &dyn core::any::Any {
         self

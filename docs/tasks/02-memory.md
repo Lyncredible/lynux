@@ -20,6 +20,12 @@
   (`manyrefs`).
 - [x] A system call whose memory goes away while it copies gets EFAULT, not a panic
   (`uaccess::fixup`, test `copyrace`).
-- [ ] vm.max_map_count isn't enforced.
+- [x] vm.max_map_count, vm.mmap_min_addr, and advice on locked or another's memory
+  (tests `maproom`, `maplimits`); merging after a fork or mremap (`forkmerge`).
+- [x] A page keeps a reference from the file's lock to the page table, so truncating at
+  that moment doesn't free it (test `pagecut`).
+- [ ] Truncating a file leaves its pages in the mappings that have them: no SIGBUS there.
+- [ ] Shared futexes are known by their page's address, which another page can have later.
+- [ ] MADV_GUARD_INSTALL succeeds but guards nothing.
 - [ ] cs and ss of a signal frame or a tracer are ignored.
 - [ ] vm.overcommit_memory does nothing: memory beyond all RAM can be mapped.

@@ -836,11 +836,14 @@ impl Node for TmpNode {
         (self.kind() == Kind::File && !self.sysfs && !self.sealed()).then_some(&self.seals)
     }
 
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         let mut d = self.data.lock();
-        let Data::File { pages, .. } = &mut *d else {
+        let Data::File { pages, size } = &mut *d else {
             return Err(ENODEV);
         };
+        if idx >= size.div_ceil(PAGE_SIZE as u64) {
+            return Err(EFAULT); // cut off since
+        }
         let i = idx as usize;
         if pages.len() <= i {
             pages.resize(i + 1, 0);
@@ -848,7 +851,7 @@ impl Node for TmpNode {
         if pages[i] == 0 {
             pages[i] = alloc_page(self.dev)?;
         }
-        Ok(pages[i])
+        Ok(crate::mm::frame::Page::of(pages[i]))
     }
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Node>> {

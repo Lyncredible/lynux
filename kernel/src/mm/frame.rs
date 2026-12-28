@@ -6,7 +6,8 @@ pub const PAGE_SIZE: usize = 4096;
 
 struct FrameAlloc {
     bitmap: &'static mut [u64],
-    /// More than all page tables of a machine could hold: they don't wrap.
+    /// Each reference takes a mapping (Vma) of its own, so memory runs out
+    /// long before 32 bits do.
     refcnt: &'static mut [u32],
     /// Per frame: the memory cgroup it is charged to (0: none), from
     /// crate::cgroup::charge_frame.
@@ -267,6 +268,31 @@ pub fn incref(p: u64) {
     let fa = g.as_mut().unwrap();
     let f = (p / PAGE_SIZE as u64) as usize;
     fa.refcnt[f] = fa.refcnt[f].checked_add(1).expect("frame references");
+}
+
+/// A counted reference to a frame.
+pub struct Page(u64);
+
+impl Page {
+    /// Another reference to `p`, which something must hold meanwhile (the
+    /// lock of the object it is of).
+    pub fn of(p: u64) -> Page {
+        incref(p);
+        Page(p)
+    }
+    pub fn addr(&self) -> u64 {
+        self.0
+    }
+    /// The reference, now the caller's to drop.
+    pub fn into_raw(self) -> u64 {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        decref(self.0);
+    }
 }
 
 /// References to a frame; the zero page counts as always shared.

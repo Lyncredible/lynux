@@ -257,7 +257,7 @@ pub fn sys_mbind(
     if !there {
         return Err(EFAULT);
     }
-    vm.set_policy(start, end, p);
+    vm.set_policy(start, end, p)?;
     Ok(0)
 }
 

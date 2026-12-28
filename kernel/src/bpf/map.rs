@@ -369,9 +369,12 @@ impl Node for MapNode {
         }
         Ok(())
     }
-    fn get_page(&self, idx: u64) -> KResult<u64> {
+    fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
         match &*self.map.data.lock() {
-            Data::Array(p) => p.get(idx as usize).copied().ok_or(EINVAL),
+            Data::Array(p) => {
+                let p = p.get(idx as usize).ok_or(EINVAL)?;
+                Ok(crate::mm::frame::Page::of(*p))
+            }
             _ => Err(EINVAL),
         }
     }
