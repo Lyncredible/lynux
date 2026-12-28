@@ -38,7 +38,15 @@ pub fn ioctl(f: &File, cmd: u32, arg: u64) -> Option<KResult<u64>> {
         }
         FIOQSIZE => match kind() {
             Some(Kind::File | Kind::Dir | Kind::Symlink) => {
-                uaccess::write::<u64>(arg, f.node.stat().blocks * 512).map(|_| 0)
+                // inode_get_bytes: ramfs keeps no i_blocks, though its stat
+                // counts the cached pages.
+                let st = f.node.stat();
+                let q = if crate::fs::tmpfs::ramfs_mode(st.dev).is_some() {
+                    0
+                } else {
+                    st.blocks * 512
+                };
+                uaccess::write::<u64>(arg, q).map(|_| 0)
             }
             _ => Err(ENOTTY),
         },

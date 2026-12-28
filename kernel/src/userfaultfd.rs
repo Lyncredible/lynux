@@ -182,7 +182,8 @@ pub fn handle_fault(mm: &Arc<Mm>, addr: u64, write: bool) -> FaultAction {
         let Some(v) = m.find(addr) else {
             return FaultAction::None;
         };
-        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) {
+        // A guard page isn't missing.
+        if v.prot == 0 || (write && v.prot & PROT_WRITE == 0) || m.guarded(page) {
             return FaultAction::None;
         }
     }
@@ -261,7 +262,7 @@ fn check_range(start: u64, len: u64) -> KResult<u64> {
 fn map_page(mm: &Arc<Mm>, va: u64, data: Option<&[u8]>) -> KResult<()> {
     let mut m = mm.inner.lock();
     let v = m.find(va).ok_or(ENOENT)?.clone();
-    if paging::get_pte(m.root, va).is_some() {
+    if m.guarded(va) || paging::get_pte(m.root, va).is_some() {
         return Err(EEXIST);
     }
     if !frame::user_reserve_ok() {

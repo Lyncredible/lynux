@@ -395,7 +395,15 @@ pub fn user_exception(tf: &mut arch::TrapFrame) -> bool {
             if addr >= mm::vm::STACK_TOP {
                 tf.error |= 1; // which kernel addresses are mapped isn't told
             }
-            let mapped = t.mm().inner.lock().find(addr).is_some();
+            // A guard page is as if not mapped, if the access was allowed.
+            let mapped = {
+                let mm = t.mm();
+                let m = mm.inner.lock();
+                // access_error ignores an instruction fetch from a page
+                // that isn't present, as a guarded one isn't.
+                let bad = |v: &mm::vm::Vma| v.prot & if tf.error & 2 != 0 { 2 } else { 7 } == 0;
+                m.find(addr).is_some_and(|v| bad(v) || !m.guarded(addr))
+            };
             (SIGSEGV, if mapped { 2 } else { 1 }, addr) // SEGV_ACCERR / MAPERR
         }
         _ => (SIGSEGV, SI_KERNEL, 0),

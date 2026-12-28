@@ -1,6 +1,7 @@
 //! Memory-management syscalls.
 use crate::errno::*;
 use crate::fs::Kind;
+use crate::fs::attr;
 use crate::mm::vm::*;
 use crate::task::current;
 use alloc::string::String;
@@ -506,6 +507,12 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     if flags & MREMAP_MAYMOVE == 0 {
         return Err(ENOMEM);
     }
+    let over = if flags & MREMAP_FIXED != 0 {
+        new_len
+    } else {
+        0
+    };
+    m.guard_move_room(old, old + old_len, new_addr, new_addr + over)?;
     let dst = if flags & MREMAP_FIXED != 0 {
         crate::mm::vm::may_map_at(new_addr)?;
         m.unmap(new_addr, new_addr + new_len);
@@ -561,6 +568,8 @@ fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64,
         nv.moved = v.moved.wrapping_add(old).wrapping_sub(dst);
     }
     let root = m.root;
+    let guards = m.guards_in(old, old + old_len);
+    m.clear_guard(old, old + old_len);
     let mut moves = alloc::vec::Vec::new();
     crate::mm::paging::for_each_present(root, old, old + old_len, &mut |va, e| {
         moves.push((va - old, *e));
@@ -576,6 +585,7 @@ fn move_mapping(m: &mut MmInner, old: u64, old_len: u64, dst: u64, new_len: u64,
         m.unmap(old, old + old_len);
     }
     m.insert(nv);
+    m.move_guards(&guards, old, dst, new_len);
     for (off, e) in moves {
         if off < new_len {
             // Moved PTEs are soft-dirty (move_soft_dirty_pte).
@@ -646,6 +656,7 @@ fn madvise_mm(
     const MADV_COLLAPSE: u32 = 25;
     const MADV_DONTNEED_LOCKED: u32 = 24;
     const MADV_GUARD_INSTALL: u32 = 102;
+    const MADV_GUARD_REMOVE: u32 = 103;
     if check_mapped && !madvise_valid(advice) {
         return Err(EINVAL);
     }
@@ -744,13 +755,39 @@ fn madvise_mm(
         return if hole { Err(ENOMEM) } else { Ok(()) };
     }
     if advice == MADV_REMOVE {
-        let first = m.find(addr).map_or(addr, |v| v.start);
-        if m.vmas
-            .range(first..end)
-            .any(|(_, v)| !v.shared() || v.file.is_none())
-        {
-            return Err(EINVAL);
+        // Each mapping's part of its file is punched out, in order, up to
+        // the first refused.
+        let mut parts = alloc::vec::Vec::new();
+        let mut end_with = Ok(());
+        let mut a = addr;
+        while a < end {
+            let Some(v) = m.find(a) else {
+                end_with = Err(ENOMEM);
+                a = m.vmas.range(a..).next().map_or(end, |(&k, _)| k.min(end));
+                continue;
+            };
+            let vend = v.end.min(end);
+            match &v.file {
+                Some(_) if v.vm & VM_LOCKED != 0 => end_with = Err(EINVAL),
+                Some(_) if !v.shared() || v.vm & VM_NOMAYWRITE != 0 => end_with = Err(EACCES),
+                Some(f) => {
+                    parts.push((f.clone(), v.offset + (a - v.start), vend - a));
+                    a = vend;
+                    continue;
+                }
+                None => end_with = Err(EINVAL),
+            }
+            break;
         }
+        // It unmaps the pages everywhere, here too.
+        drop(m);
+        const PUNCH: u32 = 2;
+        const KEEP: u32 = 1;
+        for (f, off, len) in parts {
+            attr::deny_change(&*f)?;
+            f.fallocate(PUNCH | KEEP, off, len)?;
+        }
+        return end_with;
     }
     let drops = matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED | MADV_FREE);
     // Mappings it isn't for.
@@ -759,6 +796,7 @@ fn madvise_mm(
         MADV_FREE | MADV_COLD | MADV_PAGEOUT | MADV_GUARD_INSTALL => {
             VM_LOCKED | VM_SPECIAL | VM_HUGETLB
         }
+        MADV_GUARD_REMOVE => VM_SPECIAL | VM_HUGETLB,
         _ => 0,
     };
     if never != 0 {
@@ -773,11 +811,20 @@ fn madvise_mm(
             if drops && at > addr {
                 m.drop_private(addr, at);
             }
+            match advice {
+                MADV_GUARD_INSTALL => m.install_guard(addr, at)?,
+                MADV_GUARD_REMOVE => m.remove_guard(addr, at)?,
+                _ => {}
+            }
             return Err(EINVAL);
         }
     }
     if drops {
         m.drop_private(addr, end);
+    } else if advice == MADV_GUARD_INSTALL {
+        m.install_guard(addr, end)?;
+    } else if advice == MADV_GUARD_REMOVE {
+        m.remove_guard(addr, end)?;
     } else if advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE {
         let write = advice == MADV_POPULATE_WRITE;
         let mut a = addr;
@@ -1121,6 +1168,11 @@ pub fn sys_mlock(addr: u64, len: u64, flags: u32, lock: bool) -> KResult<u64> {
     }
     if onfault == 0 {
         // As Linux, pages that cannot be populated (past EOF) are skipped.
+        // But a guard page is an error.
+        if let Some(&(guard, _)) = m.guards_in(start, end).first() {
+            m.populate(start, guard);
+            return Err(ENOMEM);
+        }
         m.populate(start, end);
     }
     Ok(0)
