@@ -358,6 +358,15 @@ pub trait Node: Send + Sync {
     fn mmap_vm_flags(&self) -> u32 {
         0
     }
+    /// The next byte of data from `off` on, or of a hole (lseek's SEEK_DATA
+    /// and SEEK_HOLE); None: it is all data.
+    fn seek_data(&self, _off: i64, _hole: bool) -> Option<KResult<u64>> {
+        None
+    }
+    /// What tells whether two mappings are of the same file.
+    fn map_key(&self) -> (usize, u64) {
+        (self as *const Self as *const u8 as usize, 0)
+    }
     /// Page `idx` of the file (allocated if needed). The reference is taken
     /// under the file's lock: it may be cut off at any time.
     fn get_page(&self, idx: u64) -> KResult<Page> {

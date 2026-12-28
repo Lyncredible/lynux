@@ -1044,6 +1044,7 @@ pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> KResult<u64> {
     let mut pos = f.pos.lock();
     let size = f.node.seek_end() as i64;
     let new = match whence {
+        3 | 4 if let Some(r) = f.node.seek_data(off, whence == 4) => r? as i64,
         0 => off,
         1 => *pos as i64 + off,
         2 => size + off,

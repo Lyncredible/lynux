@@ -377,6 +377,8 @@ struct IData {
     pages: BTreeMap<u64, u64>,
     /// Pages handed out to mmap: written back on fsync/sync/umount.
     mapped: bool,
+    /// Pages may be in page tables (get_page gave some).
+    faulted: bool,
 }
 
 struct DirEnt {
@@ -552,6 +554,7 @@ impl Ext {
                     raw,
                     pages: BTreeMap::new(),
                     mapped: false,
+                    faulted: false,
                 },
             );
         }
@@ -2096,6 +2099,7 @@ impl Ext {
                 raw,
                 pages: BTreeMap::new(),
                 mapped: false,
+                faulted: false,
             },
         );
         if self.extents && matches!(kind, Kind::File | Kind::Dir) {
@@ -2747,9 +2751,22 @@ impl Node for Inode {
         }
         match e.kind(self.ino)? {
             Kind::Dir => Err(EISDIR),
-            Kind::File => e.truncate(self.ino, len),
+            Kind::File => {
+                let shrinks = len < e.size(self.ino)?;
+                let r = e.truncate(self.ino, len);
+                let faulted = e.idata.get(&self.ino).is_some_and(|d| d.faulted);
+                drop(e);
+                if shrinks && faulted {
+                    crate::mm::vm::cut_file(self.map_key(), len.div_ceil(PAGE as u64), None);
+                }
+                r
+            }
             _ => Err(EINVAL),
         }
+    }
+
+    fn map_key(&self) -> (usize, u64) {
+        (Arc::as_ptr(&self.fs) as *const u8 as usize, self.ino as u64)
     }
 
     fn get_page(&self, idx: u64) -> KResult<crate::mm::frame::Page> {
@@ -2760,7 +2777,9 @@ impl Node for Inode {
         if idx >= e.size(self.ino)?.div_ceil(PAGE as u64) {
             return Err(EFAULT); // cut off since
         }
-        e.page(self.ino, idx).map(crate::mm::frame::Page::of)
+        let p = e.page(self.ino, idx).map(crate::mm::frame::Page::of)?;
+        e.idata.get_mut(&self.ino).unwrap().faulted = true;
+        Ok(p)
     }
 
     fn map_shared_writable(&self) {

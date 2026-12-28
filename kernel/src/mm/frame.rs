@@ -280,6 +280,10 @@ impl Page {
         incref(p);
         Page(p)
     }
+    /// The reference of a frame just allocated.
+    pub fn new(p: u64) -> Page {
+        Page(p)
+    }
     pub fn addr(&self) -> u64 {
         self.0
     }

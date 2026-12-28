@@ -459,7 +459,10 @@ pub fn mask_changed(ending: bool) {
 /// (settle): before, the process would run on.
 fn job_control(p: &Arc<Process>, sig: u32) {
     if sig == SIGCONT && !p.ending() {
-        // Resume a stopped process; drop pending stop signals.
+        // Resume a stopped process; drop pending stop signals. Its threads
+        // wake once the parent is told: one with a tracer stops again and
+        // tells that.
+        let mut woken = alloc::vec::Vec::new();
         let was = {
             let _s = p.stopping.lock();
             let was = stop_ended(p);
@@ -473,11 +476,11 @@ fn job_control(p: &Arc<Process>, sig: u32) {
                 t.in_stop.store(false, Ordering::SeqCst);
                 // A seized one tells its tracer (ptrace_trap_notify).
                 if super::ptrace::notify_cont(t) && t.state() == State::Interruptible {
-                    super::wake(t);
+                    woken.push(t.clone());
                 }
                 if t.state() == State::Stopped {
                     t.set_state(State::Interruptible);
-                    super::wake(t);
+                    woken.push(t.clone());
                 }
             }
             was
@@ -485,6 +488,7 @@ fn job_control(p: &Arc<Process>, sig: u32) {
         if was {
             notify_parent(p, (6, SIGCONT as i32));
         }
+        woken.iter().for_each(super::wake);
     }
     if STOP_SET & bit(sig) != 0 {
         flush(p, bit(SIGCONT), true);

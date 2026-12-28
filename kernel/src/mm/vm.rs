@@ -144,6 +144,44 @@ pub fn mapped_maywrite(node: &Arc<dyn Node>) -> bool {
     false
 }
 
+/// The file with this map_key lost its pages: all from `from` on, private
+/// copies too (truncate), or those in `holes` (index and frame), private
+/// copies not (unmap_mapping_range). Called without the file's lock.
+pub fn cut_file(key: (usize, u64), from: u64, holes: Option<&BTreeMap<u64, u64>>) {
+    let mut seen: Vec<*const Mm> = Vec::new();
+    for p in crate::task::all_processes() {
+        let threads: Vec<_> = p.threads.lock().clone();
+        for t in threads {
+            let mm = t.mm();
+            if seen.contains(&Arc::as_ptr(&mm)) {
+                continue;
+            }
+            seen.push(Arc::as_ptr(&mm));
+            let mut m = mm.inner.lock();
+            let mut gone = Vec::new();
+            for v in m.vmas.values() {
+                if v.file.as_ref().is_none_or(|f| f.map_key() != key) {
+                    continue;
+                }
+                let at = v.start + (from * PAGE).saturating_sub(v.offset);
+                if at >= v.end {
+                    continue;
+                }
+                paging::for_each_present(m.root, at, v.end, &mut |va, e| {
+                    let frame = *e & paging::ADDR_MASK;
+                    let idx = (v.offset + (va - v.start)) / PAGE;
+                    if holes.is_none_or(|h| h.get(&idx) == Some(&frame)) {
+                        gone.push(frame);
+                        *e = 0;
+                        paging::invlpg(va);
+                    }
+                });
+            }
+            m.release(gone);
+        }
+    }
+}
+
 pub fn page_down(x: u64) -> u64 {
     x & !(PAGE - 1)
 }
@@ -1354,7 +1392,7 @@ impl MmInner {
                     let n = frame::alloc_user().ok_or(ENOMEM)?;
                     crate::oom::charged();
                     copy_page(n, fp.addr());
-                    paging::map(root, page, n, v.pte_flags(true) | sd);
+                    Self::map_page(root, page, frame::Page::new(n), v.pte_flags(true) | sd)?;
                 } else {
                     crate::oom::charged();
                     let cow = if writable { COW } else { 0 };
