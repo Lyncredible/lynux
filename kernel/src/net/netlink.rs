@@ -498,12 +498,14 @@ impl NetlinkSocket {
                     // limit: wake it when this read is what frees room.
                     let full = i.queued + i.reserved > RCVBUF;
                     i.queued = i.queued.saturating_sub(m.len());
-                    if i.refill() {
+                    let more = i.refill();
+                    i.congested &= !i.rx.is_empty();
+                    // Not under the lock: those told may look at the queue.
+                    drop(i);
+                    if more {
                         self.head.tell(DATA_READY);
                     }
-                    i.congested &= !i.rx.is_empty();
                     if full {
-                        drop(i);
                         super::wake();
                     }
                 }

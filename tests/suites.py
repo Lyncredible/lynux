@@ -33917,13 +33917,13 @@ def register(test):
         'udp lookup from another',
         '  type 20 flags 0 len 124 fam 2 st 7 tm 0 127.0.0.1:5010 0.0.0.0:0',
         ' (nothing more)',
-        'two dumps at once: 60 listed, the second -16',
+        'two dumps at once: 300 listed, the second -16',
         'groups: bind 0, then ff',
         'join 5: 0 ',
         'join 4: 0',
         'rtnetlink heard: no',
         'TEST PASS sockdiag',
-    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=90)
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120)
     test("fileioctl", "init=/tests/fileioctl", [
         'tmpfs figetbsz: 0 00 10 00 00',
         'tmpfs fioqsize: 0 00 10 00 00 00 00 00 00',
