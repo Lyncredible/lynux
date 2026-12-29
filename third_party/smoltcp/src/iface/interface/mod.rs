@@ -162,6 +162,9 @@ pub struct InterfaceInner {
     ours: bool,
     /// Lynux: see `Interface::set_no_echo`.
     no_echo: [bool; 4],
+    /// Lynux: datagrams UDP sockets had no room for (UDP_MIB_RCVBUFERRORS),
+    /// IPv4 and IPv6.
+    pub(crate) udp_rcvbuf_errors: [u64; 2],
     /// Lynux: see `Interface::set_noarp`.
     noarp: Option<HardwareAddress>,
 
@@ -296,6 +299,12 @@ impl Interface {
     /// group or broadcast address, any IPv6 one, those to a group.
     pub fn set_no_echo(&mut self, which: usize, on: bool) {
         self.inner.no_echo[which] = on;
+    }
+
+    /// Lynux: datagrams dropped as their UDP socket's receive buffer was
+    /// full, IPv4 and IPv6 ones.
+    pub fn udp_rcvbuf_errors(&self) -> [u64; 2] {
+        self.inner.udp_rcvbuf_errors
     }
 
     /// Lynux: this host's addresses on other interfaces than the loopback one.
@@ -455,6 +464,7 @@ impl Interface {
                 group_by_lo: false,
                 ours: false,
                 no_echo: [false, true, false, false],
+                udp_rcvbuf_errors: [0; 2],
                 noarp: None,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),

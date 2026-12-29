@@ -123,3 +123,21 @@ setsockopt accepted and forgot them.
   listener reads it as each SYN comes.
 - [ ] Rounding the window to the scale can move its right edge left by up
   to a unit (Linux never shrinks it).
+
+## UDP receive buffer
+
+- [x] Each datagram queued on a UDP socket is charged what Linux charges
+  one that came over lo (skb truesize: its sk_buff and a small or kmalloc
+  head, the data past SKB_MAX_ALLOC in pages, IPv6 fragments past lo's
+  MTU). One that would take the charge past SO_RCVBUF is dropped, unless
+  nothing is queued (__udp_enqueue_schedule_skb), and counted in the
+  socket's drops (/proc/net/udp, SO_MEMINFO) and Udp RcvbufErrors and
+  InErrors in /proc/net/snmp. What is read is given back once it reaches a
+  quarter of the buffer or nothing is left (udp_rmem_release), so
+  SO_MEMINFO's rmem_alloc keeps it until then and /proc/net/udp and
+  sock_diag show the rest (udp_rqueue_get). The queue grows as the buffer
+  allows (`udprmem`, Linux output).
+- [ ] Datagrams from other interfaces are charged as if they came over lo
+  (Linux: what the driver gave them); skb_condense under pressure, IPv6's
+  Udp6 counters (/proc/net/snmp6 reads 0) and SO_RXQ_OVFL's drop count
+  are missing.

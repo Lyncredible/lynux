@@ -23,6 +23,8 @@ pub struct Row {
     pub(super) ino: u64,
     /// In TIME-WAIT, for so many ms more.
     pub(super) left: Option<u64>,
+    /// UDP: datagrams dropped (sk_drops).
+    pub(super) drops: u32,
 }
 
 impl Row {
@@ -44,6 +46,7 @@ impl Row {
             uid,
             ino,
             left: None,
+            drops: 0,
         }
     }
 }
@@ -135,12 +138,14 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
             0,
             r.ino,
         );
+        let udp;
         out.push_str(if r.left.is_some() {
             "3 0000000000000000"
         } else if stream {
             "1 0000000000000000 100 0 0 10 0"
         } else {
-            "2 0000000000000000 0"
+            udp = format!("2 0000000000000000 {}", r.drops);
+            &udp
         });
         pad(&mut out, width);
     }
@@ -214,6 +219,7 @@ pub(super) fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
                 uid: if t.state() == State::FinWait2 { 0 } else { uid },
                 ino: 0,
                 left: None,
+                drops: 0,
             })
         };
         s.orphans(v6).filter_map(row).collect()
@@ -270,6 +276,7 @@ pub(super) fn backlog_handles(ns: &NetNs, v6: bool) -> Vec<(Row, smoltcp::iface:
                     uid,
                     ino: 0,
                     left: None,
+                    drops: 0,
                 };
                 rows.push((row, h));
             }
@@ -292,6 +299,7 @@ pub(super) fn time_waits(ns: &NetNs, v6: bool) -> Vec<Row> {
             uid: 0,
             ino: 0,
             left: Some(w.until.total_millis().saturating_sub(now.total_millis()) as u64),
+            drops: 0,
         };
         all.map(row).collect()
     })
@@ -553,21 +561,23 @@ pub fn snmp(ns: &NetNs) -> String {
             ("InCsumErrors", 0),
         ],
     );
-    let udp = |i, o| {
+    let udp = |i, o, full| {
         [
             ("InDatagrams", i),
             ("NoPorts", 0),
-            ("InErrors", 0),
+            ("InErrors", full),
             ("OutDatagrams", o),
-            ("RcvbufErrors", 0),
+            ("RcvbufErrors", full),
             ("SndbufErrors", 0),
             ("InCsumErrors", 0),
             ("IgnoredMulti", 0),
             ("MemErrors", 0),
         ]
     };
-    table(&mut out, "Udp", &udp(g(&s.udp_in), g(&s.udp_out)));
-    table(&mut out, "UdpLite", &udp(0, 0));
+    // Datagrams with no room in their socket's receive buffer.
+    let full = ns.with(|s| s.iface.udp_rcvbuf_errors()[0]) as i64;
+    table(&mut out, "Udp", &udp(g(&s.udp_in), g(&s.udp_out), full));
+    table(&mut out, "UdpLite", &udp(0, 0, 0));
     out
 }
 

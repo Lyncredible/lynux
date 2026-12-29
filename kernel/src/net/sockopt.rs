@@ -681,7 +681,18 @@ pub fn get(s: &dyn SocketOps, name: i32, len: usize) -> Option<KResult<Vec<u8>>>
         BPF_EXTENSIONS => int_opt(64),
         MEMINFO => {
             let mut v = Vec::new();
-            for n in [0, val(RCVBUF), 0, val(SNDBUF), 0, 0, 0, 0, 0] {
+            let (rmem, drops) = s.meminfo().unwrap_or((0, 0));
+            for n in [
+                rmem as i64,
+                val(RCVBUF),
+                0,
+                val(SNDBUF),
+                0,
+                0,
+                0,
+                0,
+                drops as i64,
+            ] {
                 v.extend((n as u32).to_le_bytes());
             }
             v
