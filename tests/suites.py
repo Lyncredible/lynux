@@ -34808,6 +34808,26 @@ def register(test):
         'all closed                   used +0 RAW 0 RAW6 0 protocols RAW 0 RAWv6 0 PACKET 0 PING 0 NETLINK 0',
         'TEST PASS sockstatn',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
+    test("sockstattcp", "init=/tests/sockstattcp", [
+        'case: sockstat tcp',
+        'listener                 used +1 TCP inuse +1 orphan +0 alloc +1 TCP6 +0',
+        'connected, not accepted  used +3 TCP inuse +3 orphan +0 alloc +3 TCP6 +0',
+        'two not accepted         used +5 TCP inuse +5 orphan +0 alloc +5 TCP6 +0',
+        'one accepted             used +5 TCP inuse +5 orphan +0 alloc +5 TCP6 +0',
+        'client closed (FIN_WAIT2) used +4 TCP inuse +4 orphan +0 alloc +4 TCP6 +0',
+        'server closed (TIME_WAIT) used +3 TCP inuse +3 orphan +0 alloc +3 TCP6 +0',
+        'filled yes',
+        'full, not read           used +5 TCP inuse +5 orphan +0 alloc +5 TCP6 +0',
+        'writer closed (FIN_WAIT1) used +5 TCP inuse +5 orphan +1 alloc +5 TCP6 +0',
+        'reader closed            used +4 TCP inuse +4 orphan +1 alloc +4 TCP6 +0',
+        'reset in backlog         used +5 TCP inuse +4 orphan +1 alloc +5 TCP6 +0',
+        'listener closed          used +1 TCP inuse +1 orphan +0 alloc +1 TCP6 +0',
+        'unaccepted client closed used +0 TCP inuse +0 orphan +0 alloc +0 TCP6 +0',
+        'v6 listener              used +1 TCP inuse +0 orphan +0 alloc +1 TCP6 +1',
+        'v4 client, not accepted  used +3 TCP inuse +1 orphan +0 alloc +3 TCP6 +2',
+        'v6 done                  used +0 TCP inuse +0 orphan +0 alloc +0 TCP6 +0',
+        'TEST PASS sockstattcp',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [
         'tmpfs figetbsz: 0 00 10 00 00',
         'tmpfs fioqsize: 0 00 10 00 00 00 00 00 00',

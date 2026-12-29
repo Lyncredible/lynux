@@ -40,5 +40,10 @@
 - [x] sockstat's "sockets: used" counts ping, raw and packet sockets too,
   RAW and RAW6 the raw sockets while hashed, and /proc/net/protocols counts
   RAW, RAWv6 and PACKET (`sockstatn`); netlink sockets count unbound too.
-  Not yet counted: TCP orphans and connections not yet accepted.
+  TCP connections not yet accepted, and orphans but in FIN_WAIT2, count in
+  "sockets: used", TCP inuse and alloc and /proc/net/protocols
+  (`sockstattcp`); one reset before it is accepted leaves inuse. FIN_WAIT2
+  orphans are always left out, as with Linux's default tcp_fin_timeout
+  (Linux keeps them when the wait is over 60 s), and /proc/net/tcp still
+  doesn't list connections not yet accepted.
 - [ ] The other /proc/net files tracked in task 112.
