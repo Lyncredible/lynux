@@ -10,6 +10,45 @@ use crate::socket::WakerRegistration;
 use crate::storage::Empty;
 use crate::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, UdpRepr};
 
+/// Lynux: what UDP sockets' receive rings have grown by, together.
+static RINGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Lynux: and how far they may (udp_mem's limit).
+pub static RINGS_MAX: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(64 << 20);
+
+impl Drop for Socket<'_> {
+    fn drop(&mut self) {
+        RINGS.fetch_sub(self.grown, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Lynux: what Linux charges a socket for a datagram of `len` bytes that
+/// came over the loopback interface (skb truesize): its sk_buff and a head
+/// from the small-head cache or kmalloc, with the data past SKB_MAX_ALLOC
+/// in page fragments (ip_append_data).
+fn truesize(len: usize, v6: bool) -> usize {
+    const SK_BUFF: usize = 256;
+    const SHINFO: usize = 320;
+    const SMALL_HEAD: usize = 704;
+    // LL_RESERVED_SPACE(lo) and the 15 bytes of alignment.
+    const EXTRA: usize = 16 + 15;
+    let ip = if v6 { 40 } else { 20 };
+    // Past lo's MTU, IPv6 fragments it: the first carries what fits, paged,
+    // the second the few bytes left, in a small head.
+    if v6 && len + 8 + ip > 65536 {
+        return 2 * (SMALL_HEAD + SK_BUFF) + 65480;
+    }
+    let linear = len + 8 + ip + EXTRA;
+    let (head, paged) = if linear < 16384 - SHINFO {
+        (linear, 0)
+    } else {
+        (ip + 8 + EXTRA, len)
+    };
+    let obj = head.next_multiple_of(64) + SHINFO;
+    let alloc = if obj <= SMALL_HEAD { SMALL_HEAD } else { obj.next_power_of_two() };
+    alloc + SK_BUFF + paged
+}
+
 /// Metadata for a sent or received UDP packet.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -152,6 +191,23 @@ pub struct Socket<'a> {
     gro: bool,
     /// Lynux
     pub events: super::Events,
+    /// Lynux: what each queued datagram is charged (skb truesize), in order.
+    charges: alloc::collections::VecDeque<u32>,
+    /// Lynux: sk_rmem_alloc: what is charged, with what was read but not yet
+    /// given back (forward_deficit).
+    rmem: usize,
+    deficit: usize,
+    /// Lynux: sk_rcvbuf.
+    rcvbuf: usize,
+    /// Lynux: datagrams dropped for want of room (sk_drops).
+    drops: u32,
+    /// Lynux: how many queued datagrams a reader takes before memory is
+    /// given back anyway (those in Linux's reader_queue).
+    reader: usize,
+    /// Lynux: what the receive ring has grown by, counted in RINGS.
+    grown: usize,
+    /// Lynux: its first size, to go back to once empty.
+    first: (usize, usize),
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -161,6 +217,7 @@ pub struct Socket<'a> {
 impl<'a> Socket<'a> {
     /// Create an UDP socket with the given buffers.
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
+        let first = (rx_buffer.packet_capacity(), rx_buffer.payload_capacity());
         Socket {
             endpoint: IpListenEndpoint::default(),
             peer: None,
@@ -174,6 +231,14 @@ impl<'a> Socket<'a> {
             device: Default::default(),
             gro: false,
             events: Default::default(),
+            charges: Default::default(),
+            rmem: 0,
+            deficit: 0,
+            rcvbuf: 212_992,
+            drops: 0,
+            reader: 0,
+            grown: 0,
+            first,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -339,6 +404,8 @@ impl<'a> Socket<'a> {
         // Reset the RX and TX buffers of the socket.
         self.tx_buffer.reset();
         self.rx_buffer.reset();
+        self.charges.clear();
+        (self.rmem, self.deficit, self.reader) = (0, 0, 0);
 
         #[cfg(feature = "async")]
         {
@@ -484,6 +551,19 @@ impl<'a> Socket<'a> {
     pub fn recv(&mut self) -> Result<(&[u8], UdpMetadata), RecvError> {
         let (remote_endpoint, payload_buf) =
             self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
+        // udp_rmem_release: given back once a quarter of the buffer is, or
+        // the reader has taken all it had; it then takes what came since.
+        if self.reader == 0 {
+            self.reader = self.charges.len();
+        }
+        self.reader = self.reader.saturating_sub(1);
+        self.deficit += self.charges.pop_front().unwrap_or(0) as usize;
+        if self.deficit >= self.rcvbuf >> 2 || self.reader == 0 {
+            self.rmem -= self.deficit.min(self.rmem);
+            self.deficit = 0;
+            // And it splices what came since into the reader's queue.
+            self.reader = self.charges.len();
+        }
 
         net_trace!(
             "udp:{}:{}: receive {} buffered octets",
@@ -576,6 +656,89 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// Lynux: SO_RCVBUF, which bounds what may be charged.
+    pub fn set_rcvbuf(&mut self, n: usize) {
+        self.rcvbuf = n;
+    }
+
+    /// Lynux: sk_rmem_alloc (SO_MEMINFO).
+    pub fn rmem_alloc(&self) -> usize {
+        self.rmem
+    }
+
+    /// Lynux: udp_rqueue_get, what /proc/net/udp and sock_diag show queued.
+    pub fn rqueue(&self) -> usize {
+        self.rmem - self.deficit
+    }
+
+    /// Lynux: datagrams dropped for want of room (sk_drops).
+    pub fn drops(&self) -> u32 {
+        self.drops
+    }
+
+    /// Lynux: what a receive ring of `packets` and `bytes` takes.
+    fn ring_size((packets, bytes): (usize, usize)) -> usize {
+        packets * core::mem::size_of::<PacketMetadata>() + bytes
+    }
+
+    /// Lynux: more room for datagrams, in the ring that ran out, as far as
+    /// the receive buffer can use, while UDP sockets together stay within
+    /// RINGS_MAX (udp_mem). False: no more.
+    fn grow(&mut self, size: usize) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (pc, bc) = (self.rx_buffer.packet_capacity(), self.rx_buffer.payload_capacity());
+        let (packets, bytes) = if !self.rx_buffer.has_room(1, 0, 0) {
+            // Each charged at least SMALL_HEAD + SK_BUFF, and padding.
+            ((pc * 2).min(self.rcvbuf / 960 + 4).max(pc), bc)
+        } else {
+            let used = self.rx_buffer.payload_bytes_count();
+            let want = (bc * 2).max(2 * (used + size));
+            (pc, want.min(2 * (self.rcvbuf + 65_535)).max(bc))
+        };
+        if (packets, bytes) == (pc, bc) {
+            return false;
+        }
+        let grown = Self::ring_size((packets, bytes)).saturating_sub(Self::ring_size(self.first));
+        // Rings only grow, so this is what RINGS gains.
+        debug_assert!(grown >= self.grown);
+        let more = grown - self.grown;
+        if RINGS.fetch_add(more, Relaxed) + more > RINGS_MAX.load(Relaxed) {
+            RINGS.fetch_sub(more, Relaxed);
+            return false;
+        }
+        let mut m = alloc::vec::Vec::new();
+        let mut p = alloc::vec::Vec::new();
+        if m.try_reserve_exact(packets).is_err() || p.try_reserve_exact(bytes).is_err() {
+            RINGS.fetch_sub(more, Relaxed);
+            return false;
+        }
+        m.resize(packets, PacketMetadata::EMPTY);
+        p.resize(bytes, 0u8);
+        let mut b = PacketBuffer::new(m, p);
+        while let Ok((m, p)) = self.rx_buffer.dequeue() {
+            let put = b.enqueue(p.len(), m).map(|to| to.copy_from_slice(p));
+            debug_assert!(put.is_ok(), "udp: a datagram lost growing");
+        }
+        self.rx_buffer = b;
+        self.grown = grown;
+        true
+    }
+
+    /// Lynux: back to its first ring, once empty.
+    fn shrink(&mut self) {
+        let (packets, bytes) = self.first;
+        let mut m = alloc::vec::Vec::new();
+        let mut p = alloc::vec::Vec::new();
+        if m.try_reserve_exact(packets).is_err() || p.try_reserve_exact(bytes).is_err() {
+            return;
+        }
+        m.resize(packets, PacketMetadata::EMPTY);
+        p.resize(bytes, 0u8);
+        self.rx_buffer = PacketBuffer::new(m, p);
+        RINGS.fetch_sub(self.grown, core::sync::atomic::Ordering::Relaxed);
+        self.grown = 0;
+    }
+
     /// How well this socket matches a datagram: by local address and peer,
     /// then as Linux's compute_score has it. None: not at all.
     pub(crate) fn score(&self, ip_repr: &IpRepr, repr: &UdpRepr) -> Option<((bool, bool), u8)> {
@@ -644,12 +807,41 @@ impl<'a> Socket<'a> {
             meta,
         };
 
-        match self.rx_buffer.enqueue(size, metadata) {
-            Ok(buf) => {
-                buf.copy_from_slice(payload);
+        // __udp_enqueue_schedule_skb: no more than the receive buffer, but
+        // always one datagram.
+        let v6 = ip_repr.version() == IpVersion::Ipv6;
+        let charge = truesize(size, v6);
+        if self.rmem + charge > self.rcvbuf && (self.rcvbuf > i32::MAX as usize >> 1 || self.rmem != 0) {
+            self.drops = self.drops.wrapping_add(1);
+            cx.udp_rcvbuf_errors[v6 as usize] += 1;
+            net_trace!("udp:{}:{}: receive buffer full", self.endpoint, remote_endpoint);
+            return;
+        }
+        let mut put = |b: &mut PacketBuffer<'a>| {
+            b.enqueue(size, metadata)
+                .map(|buf| buf.copy_from_slice(payload))
+                .is_ok()
+        };
+        // Back to its first ring once all was read.
+        if self.charges.is_empty() && self.rx_buffer.is_empty() && self.grown != 0 {
+            self.shrink();
+        }
+        let mut queued = put(&mut self.rx_buffer);
+        while !queued && self.grow(size) {
+            queued = put(&mut self.rx_buffer);
+        }
+        if !queued {
+            // __udp_enqueue_schedule_skb: udp_rmem_schedule failed.
+            self.drops = self.drops.wrapping_add(1);
+            cx.udp_mem_errors[v6 as usize] += 1;
+        }
+        match queued {
+            true => {
+                self.charges.push_back(charge as u32);
+                self.rmem += charge;
                 self.events.data = true;
             }
-            Err(_) => net_trace!(
+            false => net_trace!(
                 "udp:{}:{}: buffer full, dropped incoming packet",
                 self.endpoint,
                 remote_endpoint

@@ -209,6 +209,10 @@ pub trait SocketOps: Send + Sync {
     /// A setsockopt succeeded (listeners refresh what new connections
     /// copy).
     fn options_changed(&self) {}
+    /// SO_MEMINFO's receive memory and drops, where kept (UDP).
+    fn meminfo(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// Make `e` the pending error.
     fn set_error(&self, _e: Errno) {}
     /// When the data of the last receive arrived (CLOCK_REALTIME ns), for
@@ -1458,21 +1462,16 @@ impl InetSocket {
             let code = super::procnet::tcp_code(state)?;
             Some(Row::new(self, l?, r.unwrap_or(unspec), code, tx, rx))
         } else {
-            let (ep, tx, rx) = self.ns.with(|s| {
+            let (ep, tx, rx, drops) = self.ns.with(|s| {
                 let u = s.sockets.get::<udp::Socket>(h);
-                (u.endpoint(), u.send_queue(), u.recv_queue())
+                (u.endpoint(), u.send_queue(), u.rqueue(), u.drops())
             });
             let local = IpEndpoint::new(ep.addr.or(bound).unwrap_or(self.any_of(&st)), ep.port);
             // A connected UDP socket is ESTABLISHED, else CLOSE.
             let code = if remote.is_some() { 1 } else { 7 };
-            Some(Row::new(
-                self,
-                local,
-                remote.unwrap_or(unspec),
-                code,
-                tx,
-                rx,
-            ))
+            let mut row = Row::new(self, local, remote.unwrap_or(unspec), code, tx, rx);
+            row.drops = drops;
+            Some(row)
         }
     }
 
@@ -1608,6 +1607,12 @@ impl InetSocket {
         let ino = self.ino;
         let stream = self.stream;
         if !stream {
+            // SO_RCVBUF: what its datagrams may take.
+            if let Some(h) = st.handle {
+                let n = self.timeouts.opts.rcvbuf();
+                self.ns
+                    .with(|s| s.sockets.get_mut::<udp::Socket>(h).set_rcvbuf(n));
+            }
             return;
         }
         self.ns.with(|s| {
@@ -1707,6 +1712,7 @@ impl InetSocket {
             }
         };
         let u = s.sockets.get_mut::<udp::Socket>(h);
+        u.set_rcvbuf(self.timeouts.opts.rcvbuf());
         u.rebind(ep);
         u.set_only(self.only(st));
         u.set_choose(self.ino, self.member.clone());
@@ -3310,6 +3316,13 @@ impl SocketOps for InetSocket {
     fn timeouts(&self) -> &super::timeout::Timeouts {
         &self.timeouts
     }
+    fn meminfo(&self) -> Option<(u32, u32)> {
+        let h = self.st.lock().handle.filter(|_| !self.stream)?;
+        Some(self.ns.with(|s| {
+            let u = s.sockets.get::<udp::Socket>(h);
+            (u.rmem_alloc() as u32, u.drops())
+        }))
+    }
     fn options_changed(&self) {
         let st = self.st.lock();
         // SO_MARK, SO_BINDTODEVICE.
@@ -4635,7 +4648,7 @@ impl Drop for InetSocket {
                     let state = if udp_remote { 1 } else { 7 };
                     if n.heard {
                         s.gone
-                            .push(n.message(state, u.recv_queue() as u32, u32::MAX, None));
+                            .push(n.message(state, u.rqueue() as u32, u32::MAX, None));
                     }
                     while u.can_recv() {
                         discard(u);
