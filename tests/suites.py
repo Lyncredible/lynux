@@ -34879,6 +34879,9 @@ def register(test):
         'client rcvbuf 65536    client snd 8 rcv 1, server snd 1 rcv 8',
         'client rcvbuf 1M       client snd 8 rcv 5, server snd 5 rcv 8',
         'listener rcvbuf 8192   client snd 0 rcv 8, server snd 8 rcv 0',
+        'client clamp 16384     client snd 8 rcv 0, server snd 0 rcv 8',
+        'client clamp 300000    client snd 8 rcv 3, server snd 3 rcv 8',
+        'client lock, no rcvbuf client snd 8 rcv 1, server snd 1 rcv 8',
         'TEST PASS wscale',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [

@@ -664,7 +664,10 @@ impl Tune {
     fn for_tcp(ns: &super::NetNs, st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
         let v6 = addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_)));
-        let mut tune = Self::of(ns, st, v6).with(opts).stamped(ns).scaled(ns, opts);
+        let mut tune = Self::of(ns, st, v6)
+            .with(opts)
+            .stamped(ns)
+            .scaled(ns, st, opts);
         tune.flow.no_source = st.picked;
         tune
     }
@@ -672,15 +675,20 @@ impl Tune {
     /// tcp_select_initial_window: the window may grow to tcp_rmem's maximum
     /// (or rmem_max, if more), or to a receive buffer set before; the scale
     /// offered is what fits that in 16 bits.
-    fn scaled(mut self, ns: &super::NetNs, opts: &super::sockopt::Opts) -> Tune {
-        let space = match opts.get(super::sockopt::BUF_LOCK).unwrap_or(0) & 2 {
-            0 => {
-                let max = ns.sysctl_ints("ipv4/tcp_rmem", [4096, 131072, 13990592])[2];
-                max.max(super::sockopt::RMEM_MAX.load(core::sync::atomic::Ordering::Relaxed))
-            }
-            // Doubled when set; tcp_full_space has about half for data.
-            _ => opts.get(super::sockopt::RCVBUF).unwrap_or(0) / 2,
+    fn scaled(mut self, ns: &super::NetNs, st: &St, opts: &super::sockopt::Opts) -> Tune {
+        let rmem = ns.sysctl_ints("ipv4/tcp_rmem", [4096, 131072, 13990592]);
+        let mut space = match opts.get(super::sockopt::BUF_LOCK).unwrap_or(0) & 2 {
+            0 => rmem[2].max(super::sockopt::RMEM_MAX.load(core::sync::atomic::Ordering::Relaxed)),
+            // Doubled when set (else tcp_rmem's default); tcp_full_space
+            // has half for data.
+            _ => opts.get(super::sockopt::RCVBUF).unwrap_or(rmem[1]) / 2,
         };
+        // TCP_WINDOW_CLAMP
+        if let Some(&c) = st.opts.get(&(IPPROTO_TCP, TCP_WINDOW_CLAMP))
+            && c > 0
+        {
+            space = space.min(c as i64);
+        }
         let log2 = 63 - (space.max(1) as u64).leading_zeros() as i64;
         self.wscale = Some((log2 - 15).clamp(0, 14) as u8);
         self
@@ -3438,7 +3446,7 @@ impl SocketOps for InetSocket {
                 Tune::of(&self.ns, &st, matches!(remote.addr, IpAddress::Ipv6(_)))
                     .with(&self.timeouts.opts)
                     .stamped(&self.ns)
-                    .scaled(&self.ns, &self.timeouts.opts),
+                    .scaled(&self.ns, &st, &self.timeouts.opts),
                 IpListenEndpoint {
                     // A group isn't a source.
                     addr: st.saddr,

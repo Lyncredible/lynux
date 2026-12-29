@@ -1689,11 +1689,15 @@ impl<'a> Socket<'a> {
     pub fn set_win_shift(&mut self, shift: Option<u8>) {
         self.win_shift_cfg = shift.map(|s| s.min(14));
         if matches!(self.state, State::Closed | State::Listen) {
-            let rx_cap_log2 =
-                mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
-            self.remote_win_shift = (self.win_shift_cfg)
-                .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
+            self.remote_win_shift = self.default_win_shift();
         }
+    }
+
+    /// The window scale offered: as set, else what the buffer needs.
+    fn default_win_shift(&self) -> u8 {
+        let rx_cap_log2 =
+            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+        (self.win_shift_cfg).unwrap_or(rx_cap_log2.saturating_sub(16) as u8)
     }
 
     fn reset(&mut self) {
@@ -2812,7 +2816,11 @@ impl<'a> Socket<'a> {
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            // Lynux: never past what the buffer can take (a SYN's window is
+            // kept unscaled, so read with the shift it can be far more).
+            let end = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+            let cap = window_start + self.rx_buffer.window();
+            if end > cap { cap } else { end }
         } else {
             window_start
         };
@@ -3020,6 +3028,9 @@ impl<'a> Socket<'a> {
                 self.unacked.clear();
                 self.tsval_generator = self.tsval_wanted;
                 self.last_remote_tsval = 0;
+                // The scale offered, whatever the last SYN asked.
+                self.remote_win_shift = self.default_win_shift();
+                self.remote_win_scale = None;
                 self.set_state(State::Listen);
                 return None;
             }
