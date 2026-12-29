@@ -6,6 +6,7 @@
 use super::netlink::{Done, Hdr, attr, msg};
 use super::nlcheck::Fail;
 use super::procnet::{Row, orphans, time_waits};
+use super::raw::RawSocket;
 use super::socket::{InetSocket, SocketOps};
 use super::{NetNs, ipopts, sockopt};
 use crate::errno::*;
@@ -18,6 +19,8 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 const AF_MAX: u8 = 46;
 const AF_UNSPEC: u8 = 0;
+const INET_DIAG_PROTOCOL: u16 = 10;
+const IPPROTO_RAW: u8 = 255;
 const AF_UNIX: u8 = 1;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
@@ -77,6 +80,8 @@ struct Req {
     family: u8,
     proto: u32,
     ext: u8,
+    /// sdiag_raw_protocol, for raw lookups.
+    raw_proto: u8,
     states: u32,
     sport: u16,
     dport: u16,
@@ -133,6 +138,7 @@ pub(super) fn request(
             if h.ty == SOCK_DESTROY {
                 return match r.proto {
                     6 | 17 => destroy(ns, &r).map(|_| Done::Ack).map_err(Fail::from),
+                    255 => raw_destroy(ns, &r).map(|_| Done::Ack).map_err(Fail::from),
                     _ => Err(ENOENT.into()),
                 };
             }
@@ -149,6 +155,7 @@ fn parse(b: &[u8], attrs: &[u8]) -> KResult<Req> {
         family: b[0],
         proto: b[1] as u32,
         ext: b[2],
+        raw_proto: b[3],
         states: u32_at(4),
         sport: u16::from_be_bytes([b[8], b[9]]),
         dport: u16::from_be_bytes([b[10], b[11]]),
@@ -188,6 +195,9 @@ fn inet(
     out: &mut Vec<Vec<u8>>,
 ) -> Result<Done, Fail> {
     let admin = crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN);
+    if r.proto == IPPROTO_RAW as u32 {
+        return raw(ns, h, &r, dump, admin, out);
+    }
     if !dump {
         return match r.proto {
             6 | 17 => one(ns, h, &r, admin, out)
@@ -314,10 +324,12 @@ impl Head {
 /// connection-oriented (inet_connection_sock), so with TCP_INFO and
 /// congestion control.
 struct Full<'a> {
-    s: &'a InetSocket,
+    s: &'a dyn SocketOps,
     d: Sock,
     head: Head,
     full: bool,
+    /// A raw socket's protocol (INET_DIAG_PROTOCOL).
+    raw: Option<u8>,
 }
 
 /// Every socket of the namespace that a dump of `r` lists, in its order.
@@ -348,7 +360,45 @@ fn full<'a>(s: &'a InetSocket) -> Option<Full<'a>> {
     };
     // A TCP socket only bound is reported without its connection's state.
     let full = d.stream && d.state != TCP_CLOSE;
-    Some(Full { s, d, head, full })
+    Some(Full {
+        s,
+        d,
+        head,
+        full,
+        raw: None,
+    })
+}
+
+/// SO_COOKIE.
+fn sock_cookie(s: &dyn SocketOps) -> u64 {
+    opt(s, 1, 57, 8)
+        .and_then(|v| Some(u64::from_le_bytes(v.get(..8)?.try_into().ok()?)))
+        .unwrap_or(0)
+}
+
+fn raw_full(s: &RawSocket) -> Full<'_> {
+    let d = s.diag();
+    let head = Head {
+        v6: d.v6,
+        state: d.state,
+        timer: 0,
+        expires: 0,
+        local: d.local,
+        remote: d.remote,
+        ifindex: int(s, 1, 62), // SO_BINDTOIFINDEX
+        cookie: sock_cookie(s),
+        rq: d.rq,
+        wq: d.wq,
+        uid: d.uid,
+        ino: d.ino,
+    };
+    Full {
+        s,
+        d,
+        head,
+        full: false,
+        raw: Some(s.diag_proto()),
+    }
 }
 
 impl Full<'_> {
@@ -396,6 +446,9 @@ impl Full<'_> {
         if has(INET_DIAG_SKMEMINFO) {
             attr(&mut b, INET_DIAG_SKMEMINFO, &mem[..36]);
         }
+        if let Some(p) = self.raw {
+            attr(&mut b, INET_DIAG_PROTOCOL, &[p]);
+        }
         if self.full {
             if has(INET_DIAG_INFO) {
                 let info = opt(s, 6, 11, 280).unwrap_or_default(); // TCP_INFO
@@ -416,9 +469,18 @@ impl Full<'_> {
     fn sockopt(&self) -> u16 {
         let s = self.s;
         let on = |level, name| (int(s, level, name) != 0) as u16;
+        // An IPv6 raw socket takes no IPv4 options: inet's defaults, with
+        // hdrincl for IPPROTO_RAW (inet6_create).
+        if self.raw.is_some() && self.d.v6 {
+            return on(41, 78) << 2 // IPV6_FREEBIND
+                | on(41, 36) << 3 // IPV6_HDRINCL
+                | 1 << 4 // mc_loop
+                | on(41, 75) << 5; // IPV6_TRANSPARENT
+        }
         on(0, 11) // IP_RECVERR
             | (self.d.stream as u16) << 1 // is_icsk
             | on(0, 15) << 2 // IP_FREEBIND
+            | on(0, 3) << 3 // IP_HDRINCL
             | on(0, 34) << 4 // IP_MULTICAST_LOOP
             | on(0, 19) << 5 // IP_TRANSPARENT
             | on(0, 49) << 6 // IP_MULTICAST_ALL
@@ -905,6 +967,73 @@ fn run(bc: &[u8], e: &Entry) -> bool {
     len == 0
 }
 
+/// raw_diag: a dump of the family's raw sockets, whatever their state and
+/// protocol (sdiag_raw_protocol is for lookups), or the one a lookup names.
+fn raw(
+    ns: &NetNs,
+    h: &Hdr,
+    r: &Req,
+    dump: bool,
+    admin: bool,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<Done, Fail> {
+    // raw_diag_get_hinfo
+    if !matches!(r.family, AF_INET | AF_INET6) {
+        return Err(EINVAL.into());
+    }
+    if !dump {
+        let s = raw_find(ns, r)?;
+        out.push(raw_full(&s).reply(h, 0, r.ext, admin));
+        return Ok(Done::Ack);
+    }
+    if let Some(bc) = &r.bc {
+        audit(bc, admin)?;
+    }
+    for s in super::raw::diag_socks(ns, r.family == AF_INET6) {
+        let f = raw_full(&s);
+        let (sport, dport) = (f.head.local.port, f.head.remote.port);
+        if wanted(r, f.d.v6, sport, Some(dport), || f.entry()) {
+            out.push(f.reply(h, NLM_F_MULTI, r.ext, admin));
+        }
+    }
+    Ok(Done::Dump(0, None))
+}
+
+/// raw_sock_get (raw_v4_match, raw_v6_match): of the protocol asked, not
+/// connected elsewhere, bound to the source or nothing, and to the device
+/// or none. Cookies aren't checked.
+fn raw_find(ns: &NetNs, r: &Req) -> KResult<Arc<RawSocket>> {
+    let v6 = r.family == AF_INET6;
+    let addr = |b: &[u8; 16]| match v6 {
+        false => IpAddress::Ipv4(core::net::Ipv4Addr::new(b[0], b[1], b[2], b[3])),
+        true => IpAddress::Ipv6(core::net::Ipv6Addr::from(*b)),
+    };
+    let (src, dst) = (addr(&r.src), addr(&r.dst));
+    // Newest first, as the protocol's table holds them.
+    let socks = super::raw::diag_socks(ns, v6);
+    let found = socks.into_iter().rev().find(|s| {
+        let f = raw_full(s);
+        s.diag_proto() == r.raw_proto
+            && (f.head.remote.addr.is_unspecified() || f.head.remote.addr == dst)
+            && (f.head.local.addr.is_unspecified() || f.head.local.addr == src)
+            && (f.head.ifindex == 0 || f.head.ifindex == r.ifindex)
+    });
+    found.ok_or(ENOENT)
+}
+
+/// raw_diag_destroy: raw_abort.
+fn raw_destroy(ns: &NetNs, r: &Req) -> KResult<()> {
+    if !matches!(r.family, AF_INET | AF_INET6) {
+        return Err(EINVAL);
+    }
+    let s = raw_find(ns, r)?;
+    if !crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN) {
+        return Err(EPERM);
+    }
+    s.diag_abort();
+    Ok(())
+}
+
 // unix_diag: struct unix_diag_req and its attributes.
 const UNIX_REQ: usize = 24;
 const UNIX_DIAG_NAME: u16 = 0;
@@ -952,13 +1081,6 @@ fn unix(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done, F
     let d = s.diag(&embryos);
     out.push(unix_reply(h, 0, s, &d, show));
     Ok(Done::Ack)
-}
-
-/// SO_COOKIE.
-fn sock_cookie(s: &dyn SocketOps) -> u64 {
-    opt(s, 1, 57, 8)
-        .and_then(|v| Some(u64::from_le_bytes(v.get(..8)?.try_into().ok()?)))
-        .unwrap_or(0)
 }
 
 /// sk_diag_fill.

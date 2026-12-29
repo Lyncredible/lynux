@@ -143,6 +143,15 @@ the added address).
   netlink_dump, rtnetlink's too: it never fails for want of room, and
   another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
+- [x] Raw sockets over sock_diag (raw_diag, for `ss -w`): IPPROTO_RAW as
+  the protocol lists every raw socket of the family, whatever its state,
+  with INET_DIAG_PROTOCOL; a lookup by sdiag_raw_protocol and addresses
+  (no cookie check); SOCK_DESTROY (raw_abort) gives ECONNABORTED and
+  disconnects it. As on Linux, a raw socket's disconnect (connect to
+  AF_UNSPEC) drops its addresses and takes it out of the table for good:
+  it receives nothing more, hears no ICMP errors and isn't listed. What
+  it had received can still be read. IP_FREEBIND and IP_TRANSPARENT (and
+  IPv6's) aren't kept on raw sockets, so their SOCKOPT bits read 0.
 - [x] AF_UNIX over sock_diag (unix_diag), for `ss -x`: dumps by state
   (datagram sockets another connected to are ESTABLISHED, as Linux), lookups
   by inode and cookie (EINVAL for inode 0, ESTALE for a cookie that doesn't
@@ -159,14 +168,14 @@ the added address).
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
-  netlink, packet or raw sockets (`ss -w` and `ss -0` use /proc/net), and
-  the caller's credentials are checked, not the opener's.
+  netlink or packet sockets (`ss -0` uses /proc/net), and the caller's
+  credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag` (C; also pass on real
-Linux, the last two with its diag modules), `ns-tools` (`ss -tlnp` outside
-and in new namespaces).
+Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag` (C; also pass
+on real Linux, the last three with its diag modules), `ns-tools` (`ss -tlnp`
+outside and in new namespaces).
 
 ## Part 7: time namespaces
 
