@@ -194,6 +194,13 @@ pub struct PacketSocket {
 /// Every packet socket, for the tap.
 static ALL: SpinLock<Vec<Weak<PacketSocket>>> = SpinLock::new(Vec::new());
 
+/// The packet sockets of namespace `net_id`, for sock_diag.
+pub fn diag_socks(net_id: u64) -> Vec<Arc<PacketSocket>> {
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<PacketSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    all.into_iter().filter(|s| s.ns.id == net_id).collect()
+}
+
 /// /proc/net/packet for namespace `net_id`. Linux's refcount is 3 for a
 /// socket hooked to a protocol (running), else 2; the address is hidden.
 pub fn proc_net(net_id: u64) -> String {
@@ -607,6 +614,81 @@ impl PacketSocket {
             (None, false) => {}
         }
         Ok(())
+    }
+}
+
+impl PacketSocket {
+    /// A classic filter's instructions (sock_diag_put_filterinfo): none for
+    /// an eBPF one.
+    pub fn diag_filter(&self) -> Option<Vec<u8>> {
+        match self.filter.getsockopt(26, u32::MAX)? {
+            Ok((v, _)) if !v.is_empty() => Some(v),
+            _ => None,
+        }
+    }
+
+    /// (type, protocol, inode) for packet_diag_msg.
+    pub fn diag_head(&self) -> (u8, u16, u64) {
+        (self.ty as u8, self.inner.lock().proto, self.ino)
+    }
+
+    /// sk_diag_fill's attributes asked for by `show` (PACKET_SHOW_*), but
+    /// MEMINFO and FILTER, which sock_diag adds.
+    pub fn diag_attrs(&self, show: u32, b: &mut Vec<u8>) {
+        use super::netlink::attr;
+        let i = self.inner.lock();
+        if show & 1 != 0 {
+            // PDI_RUNNING, _AUXDATA, _ORIGDEV, _VNETHDR, _LOSS.
+            let flags = (i.proto != 0) as u32
+                | (i.auxdata as u32) << 1
+                | (i.origdev as u32) << 2
+                | ((i.vnet_hdr_sz != 0) as u32) << 3
+                | ((i.loss != 0) as u32) << 4;
+            let info = [
+                i.ifindex,
+                i.version as u32,
+                i.reserve as u32,
+                i.copy_thresh as u32,
+                i.timestamp as u32,
+                flags,
+            ];
+            let v: Vec<u8> = info.iter().flat_map(|x| x.to_le_bytes()).collect();
+            attr(b, 0, &v); // PACKET_DIAG_INFO
+        }
+        let fanout = i.fanout.as_ref().map(|g| {
+            let g = g.lock();
+            g.id as u32 | (g.ty as u32) << 16 | (g.flags as u32) << 24
+        });
+        let ring = i.ring.as_ref().map(|r| r.diag());
+        drop(i);
+        if show & 2 != 0 {
+            // The newest first, as Linux's list.
+            let mut v = Vec::new();
+            for m in self.members.lock().iter().rev() {
+                v.extend_from_slice(&m.ifindex.to_le_bytes());
+                v.extend_from_slice(&m.count.to_le_bytes());
+                v.extend_from_slice(&m.ty.to_le_bytes());
+                v.extend_from_slice(&(m.addr.len() as u16).to_le_bytes());
+                let mut a = [0u8; 32];
+                a[..m.addr.len().min(32)].copy_from_slice(&m.addr[..m.addr.len().min(32)]);
+                v.extend_from_slice(&a);
+            }
+            attr(b, 1, &v); // PACKET_DIAG_MCLIST
+        }
+        if show & 4 != 0
+            && let Some(r) = ring
+        {
+            let v: Vec<u8> = r.iter().flat_map(|x| x.to_le_bytes()).collect();
+            attr(b, 2, &v); // PACKET_DIAG_RX_RING; no TX ring here
+        }
+        if show & 8 != 0
+            && let Some(f) = fanout
+        {
+            attr(b, 4, &f.to_le_bytes()); // PACKET_DIAG_FANOUT
+        }
+        if show & 1 != 0 {
+            attr(b, 5, &crate::userns::munge(self.uid, false).to_le_bytes()); // PACKET_DIAG_UID
+        }
     }
 }
 
