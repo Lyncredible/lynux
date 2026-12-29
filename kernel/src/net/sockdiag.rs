@@ -79,6 +79,82 @@ pub struct Sock {
     pub fixed: bool,
 }
 
+/// A TCP or UDP socket that is going: what its SKNLGRP_INET*_DESTROY group
+/// hears once it is freed (sock_diag_broadcast_destroy, with
+/// inet_diag_handler_get_info's message). Ports and addresses are as the
+/// socket had them; the rest, as it ended.
+#[derive(Clone)]
+pub(crate) struct GoneNote {
+    pub v6: bool,
+    pub stream: bool,
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+    pub ifindex: u32,
+    pub cookie: u64,
+    /// For TCP_INFO: the path's MTU and the headers' size.
+    pub pmtu: u32,
+    pub hdr: u32,
+    /// TCP: the peer's FIN came, which counts in rcv_nxt.
+    pub fin: bool,
+}
+
+/// SKNLGRP_INET_TCP_DESTROY and those after it.
+fn gone_group(v6: bool, stream: bool) -> u32 {
+    1 + (!stream) as u32 + 2 * v6 as u32
+}
+
+impl GoneNote {
+    /// The group and the message: SOCK_DIAG_BY_FAMILY with neither sequence
+    /// nor port, the protocol, and TCP's TCP_INFO.
+    pub(crate) fn message(
+        &self,
+        state: u8,
+        rq: u32,
+        wq: u32,
+        info: Option<Vec<u8>>,
+    ) -> (u32, Vec<u8>) {
+        let head = Head {
+            v6: self.v6,
+            state,
+            timer: 0,
+            expires: 0,
+            local: self.local,
+            remote: self.remote,
+            ifindex: self.ifindex,
+            cookie: self.cookie,
+            rq,
+            wq,
+            uid: 0,
+            ino: 0,
+        };
+        let mut b = head.body();
+        // Left zeroed, in any namespace.
+        b[64..68].fill(0);
+        attr(
+            &mut b,
+            INET_DIAG_PROTOCOL,
+            &[if self.stream { 6 } else { 17 }],
+        );
+        if self.stream {
+            attr(
+                &mut b,
+                INET_DIAG_INFO,
+                &info.unwrap_or_else(super::tcpinfo::unused),
+            );
+        }
+        let h = Hdr {
+            ty: SOCK_DIAG_BY_FAMILY,
+            flags: 0,
+            seq: 0,
+            pid: 0,
+        };
+        (
+            gone_group(self.v6, self.stream),
+            msg(SOCK_DIAG_BY_FAMILY, 0, &h, &b),
+        )
+    }
+}
+
 /// What the request asks (struct inet_diag_req_v2).
 struct Req {
     family: u8,

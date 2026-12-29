@@ -172,17 +172,26 @@ const SKNLGRP_MAX: u32 = 32;
 /// Linux, one without a port id gets nothing. The rtnetlink socket with port
 /// id `echo` gets it whatever its groups (nlmsg_notify).
 pub(super) fn publish(net_id: u64, group: u32, d: &[u8], echo: Option<u32>) {
+    deliver(net_id, NETLINK_ROUTE, group, d, echo);
+}
+
+/// To NETLINK_SOCK_DIAG's `group` (SKNLGRP_*).
+pub(super) fn publish_diag(net_id: u64, group: u32, d: &[u8]) {
+    deliver(net_id, NETLINK_SOCK_DIAG, group, d, None);
+}
+
+fn deliver(net_id: u64, proto: u32, group: u32, d: &[u8], echo: Option<u32>) {
     let socks: Vec<_> = (SOCKS.lock().iter())
         .filter_map(|w| w.upgrade())
-        .filter(|s| s.ns.id == net_id)
+        .filter(|s| s.ns.id == net_id && s.proto == proto)
         .collect();
     for s in socks {
         let (heard, group) = {
             let i = s.inner.lock();
-            match (s.proto == NETLINK_ROUTE, echo == Some(i.pid)) {
-                (false, _) => (false, group),
-                (true, true) => (true, 0),
-                (true, false) => (i.pid != 0 && i.groups & 1 << (group - 1) != 0, group),
+            if echo == Some(i.pid) {
+                (true, 0)
+            } else {
+                (i.pid != 0 && i.groups & 1 << (group - 1) != 0, group)
             }
         };
         if !heard {
@@ -472,6 +481,12 @@ impl NetlinkSocket {
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&s));
         Ok(s)
+    }
+
+    /// Anyone may join its groups (NL_CFG_F_NONROOT_RECV): rtnetlink's and
+    /// sock_diag's.
+    fn nonroot_recv(&self) -> bool {
+        matches!(self.proto, NETLINK_ROUTE | NETLINK_SOCK_DIAG)
     }
 
     /// The family's multicast groups (netlink_kernel_cfg.groups).
@@ -2105,7 +2120,7 @@ impl SocketOps for NetlinkSocket {
         };
         // netlink_bind: groups only for those allowed them, then cut to
         // the family's own; netlink_realloc_groups comes before the checks.
-        if groups != 0 && self.proto != NETLINK_ROUTE {
+        if groups != 0 && !self.nonroot_recv() {
             admin(&self.ns)?;
         }
         self.inner.lock().group_set |= groups != 0;
@@ -2114,6 +2129,10 @@ impl SocketOps for NetlinkSocket {
             admin(&self.ns)?;
         }
         let mut i = self.inner.lock();
+        // Bound already (also by a send): only to the same port id.
+        if i.pid != 0 && pid != i.pid {
+            return Err(EINVAL);
+        }
         self.bind_pid(&mut i, pid)?;
         // The groups past 32 are only joined one by one.
         i.groups = i.groups >> 32 << 32 | groups as u64;
@@ -2229,9 +2248,9 @@ impl SocketOps for NetlinkSocket {
         let val = u32_at(v, 0);
         match name {
             NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
-                // Only rtnetlink lets anyone listen (NL_CFG_F_NONROOT_RECV);
+                // Only some let anyone listen (NL_CFG_F_NONROOT_RECV);
                 // netlink_realloc_groups comes before the group is checked.
-                if self.proto != NETLINK_ROUTE {
+                if !self.nonroot_recv() {
                     admin(&self.ns)?;
                 }
                 self.inner.lock().group_set = true;

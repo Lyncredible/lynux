@@ -2555,6 +2555,55 @@ impl InetSocket {
         }
     }
 
+    /// Its destroy notice's head, for `local` and `remote`.
+    fn gone_note(
+        &self,
+        st: &St,
+        local: IpEndpoint,
+        remote: IpEndpoint,
+    ) -> super::sockdiag::GoneNote {
+        let (pmtu, hdr) = match st.remote {
+            Some(r) => (self.tcp_mtu(r.addr), if self.v6 { 60 } else { 40 }),
+            None => (1500, 40),
+        };
+        super::sockdiag::GoneNote {
+            v6: self.v6,
+            stream: self.stream,
+            local,
+            remote,
+            ifindex: self
+                .timeouts
+                .opts
+                .bound
+                .0
+                .load(core::sync::atomic::Ordering::Relaxed),
+            cookie: self.timeouts.opts.cookie(),
+            pmtu,
+            hdr,
+            fin: false,
+        }
+    }
+
+    /// No address and no port.
+    fn unspec(&self) -> IpEndpoint {
+        let a = if self.v6 {
+            IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED)
+        };
+        IpEndpoint::new(a, 0)
+    }
+
+    /// Where it is bound: the address given to bind (else none) and its port.
+    fn bound_end(&self, st: &St) -> IpEndpoint {
+        IpEndpoint::new(st.bound.unwrap_or(self.unspec().addr), st.port)
+    }
+
+    /// A listener's destroy notice, for it and its connections not accepted.
+    fn listener_note(&self, st: &St) -> super::sockdiag::GoneNote {
+        self.gone_note(st, self.bound_end(st), self.unspec())
+    }
+
     /// tcp_disconnect: a fresh socket again, but for its options, a port
     /// given to bind, and an error to report.
     fn disconnect(&self, st: &mut St) {
@@ -2566,10 +2615,11 @@ impl InetSocket {
         }
         let h = st.handle.take();
         let who = (self.timeouts.opts.owner().0, self.v6);
+        let of = self.listener_note(st);
         let reset = self.ns.with(|s| {
             self.epoch
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            s.drop_listener(self.ino);
+            s.drop_listener(self.ino, &of);
             use tcp::State::*;
             let mut reset = false;
             if let Some(h) = h {
@@ -2580,7 +2630,7 @@ impl InetSocket {
                         reset = true;
                         t.abort();
                         // Until the RST is out.
-                        s.orphan(h, core::mem::take(&mut held), who);
+                        s.orphan(h, core::mem::take(&mut held), who, None);
                     }
                     state => {
                         reset = state == SynSent;
@@ -4365,6 +4415,29 @@ fn longest(to: IpEndpoint) -> usize {
 impl Drop for InetSocket {
     fn drop(&mut self) {
         let mut held = self.lo.drain();
+        // What its destroy notice says (SKNLGRP_INET*_DESTROY), and what
+        // its connections not yet accepted say.
+        let (note, of, unspec, kept) = {
+            let st = self.st.lock();
+            let local = st
+                .local
+                .map_or(self.bound_end(&st), |a| IpEndpoint::new(a, st.port));
+            let remote = st.remote.unwrap_or(self.unspec());
+            let of = self.listener_note(&st);
+            (
+                self.gone_note(&st, local, remote),
+                of,
+                self.unspec(),
+                st.bound.is_some(),
+            )
+        };
+        // As tcp_disconnect leaves it: the source only if bound to it, and
+        // no peer port.
+        let cut = |n: &super::sockdiag::GoneNote| super::sockdiag::GoneNote {
+            local: IpEndpoint::new(if kept { n.local.addr } else { unspec.addr }, n.local.port),
+            remote: IpEndpoint::new(n.remote.addr, 0),
+            ..n.clone()
+        };
         let st = self.st.get_mut();
         let listening = st.listening;
         // SO_LINGER on with a zero timeout: reset, not FIN (tcp_close).
@@ -4373,10 +4446,12 @@ impl Drop for InetSocket {
         let stream = self.stream;
         if h.is_none() && !listening {
             release(&self.ns, self.ino);
-            if !held.is_empty() {
-                self.ns
-                    .with(|s| held.into_iter().for_each(|a| s.release_lo(a)));
-            }
+            let wq = if stream { 0 } else { u32::MAX };
+            let m = note.message(7, 0, wq, None);
+            self.ns.with(|s| {
+                s.gone.push(m);
+                held.into_iter().for_each(|a| s.release_lo(a))
+            });
             return;
         }
         let ino = self.ino;
@@ -4395,13 +4470,25 @@ impl Drop for InetSocket {
         let ends = st.local.zip(st.remote);
         let ends = ends.map(|(l, r)| (IpEndpoint::new(l, st.port), r));
         let mut tie = None;
+        let udp_remote = st.remote.is_some();
+        let udp_bound = st.bound.or(st.local);
         self.ns.with(|s| {
-            s.drop_listener(ino);
+            s.drop_listener(ino, &of);
+            if listening {
+                s.gone.push(of.message(7, 0, 0, None));
+            }
             if let Some(h) = h {
                 if stream {
                     s.tcp_errors.remove(&h);
                     let t = s.sockets.get_mut::<tcp::Socket>(h);
+                    let (rq, wq) = (t.recv_queue() as u32, t.send_queue() as u32);
+                    let info = || {
+                        let i = t.info();
+                        super::tcpinfo::connection(tcp::State::Closed, &i, note.pmtu, note.hdr, now)
+                    };
                     if t.state() == tcp::State::Closed {
+                        let m = note.message(7, rq, wq, Some(info()));
+                        s.gone.push(m);
                         s.sockets.remove(h);
                         // In TIME-WAIT, maybe.
                         tie = ends
@@ -4410,20 +4497,41 @@ impl Drop for InetSocket {
                     } else {
                         // Unread data or a zero linger reset the connection
                         // (tcp_close); else the FIN exchange.
-                        if reset || t.recv_queue() > 0 {
+                        let mut later = None;
+                        if rq > 0 {
+                            // Freed at once, closed with what was unread.
+                            let m = note.message(7, rq, wq, Some(info()));
                             t.abort();
+                            s.gone.push(m);
+                        } else if reset {
+                            // Disconnected first: its sequence moves past
+                            // the peer's largest window.
+                            let w = t.info().remote_window as u32;
+                            t.abort();
+                            s.gone.push(cut(&note).message(7, 0, wq + w + 2, None));
                         } else {
                             t.limits.orphan = Some(orphan_retries);
                             t.limits.orphan_waits = orphan_waits;
+                            // The peer's FIN may have come already.
+                            use tcp::State::*;
+                            let fin = matches!(t.state(), CloseWait | Closing | LastAck | TimeWait);
                             t.close_orphan(now, fin_wait);
+                            later = Some(super::sockdiag::GoneNote { fin, ..note });
                         }
                         // Its addresses stay until the FIN exchange ends (or
                         // the RST goes out).
-                        tie = Some(s.orphan(h, core::mem::take(&mut held), who));
+                        tie = Some(s.orphan(h, core::mem::take(&mut held), who, later));
                     }
                 } else {
                     // Unread datagrams go, and their header notes with them.
                     let u = s.sockets.get_mut::<udp::Socket>(h);
+                    let ep = u.endpoint();
+                    let local =
+                        IpEndpoint::new(ep.addr.or(udp_bound).unwrap_or(unspec.addr), ep.port);
+                    let n = super::sockdiag::GoneNote { local, ..note };
+                    let state = if udp_remote { 1 } else { 7 };
+                    s.gone
+                        .push(n.message(state, u.recv_queue() as u32, u32::MAX, None));
                     while u.can_recv() {
                         discard(u);
                     }
