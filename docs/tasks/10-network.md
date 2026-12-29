@@ -31,5 +31,10 @@
 - [x] netstat (TcpExt, IpExt, MPTcpExt keys; IpExt octets), snmp6,
   softnet_stat, psched, ptype, arp, and the udplite(6), icmp(6) and
   rt_cache headers.
-- [ ] ping sockets in icmp(6), and the other /proc/net files
-  tracked in task 112.
+- [x] ping sockets in icmp(6): the sockets bound to an identifier, as
+  udp's lines (`procicmp`), and counted in /proc/net/protocols. As on
+  Linux, a disconnect gives back an identifier that bind didn't name, and a
+  receive takes none. The slot is the bucket of the identifier alone
+  (Linux mixes in a per-namespace value), and the receive queue counts the
+  replies' bytes, not their buffers.
+- [ ] The other /proc/net files tracked in task 112.

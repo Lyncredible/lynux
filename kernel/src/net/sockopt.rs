@@ -192,6 +192,11 @@ pub(super) fn new_cookie() -> u64 {
 }
 
 impl Opts {
+    /// SO_RCVBUF: as set, or the one it was made with (not for TCP).
+    pub(super) fn rcvbuf(&self) -> usize {
+        self.get(RCVBUF).unwrap_or(self.bufs.1).max(0) as usize
+    }
+
     pub fn keep(&self, level: i32, name: i32, v: Vec<u8>) {
         self.kept.lock().insert((level, name), v);
     }

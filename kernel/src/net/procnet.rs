@@ -147,7 +147,7 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
 }
 
 /// End the last line of `out`, space-padded to `width` columns.
-fn pad(out: &mut String, width: usize) {
+pub(super) fn pad(out: &mut String, width: usize) {
     let line = out.len() - out.rfind('\n').map_or(0, |i| i + 1);
     for _ in line..width {
         out.push(' ');
@@ -1169,7 +1169,6 @@ fn softnet_stat() -> String {
 
 /// The empty socket tables Linux prints a header for (no such sockets).
 const UDPLITE_HDR: &str = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            \n";
-const ICMP_HDR: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops             \n";
 const V6_HDR: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
 const RT_CACHE_HDR: &str = "Iface\tDestination\tGateway \tFlags\t\tRefCnt\tUse\tMetric\tSource\t\tMTU\tWindow\tIRTT\tTOS\tHHRef\tHHUptod\tSpecDst                          \n";
 
@@ -1240,7 +1239,7 @@ const PROTOS: [(&str, u32, &str); 12] = [
 ];
 
 /// protocols: each row's socket count is the namespace's in-use count, as
-/// Linux's sock_prot_inuse_get (0 for packet, ping and raw sockets).
+/// Linux's sock_prot_inuse_get (0 for packet and raw sockets).
 fn protocols(ns: &NetNs) -> String {
     let mut out = String::from(PROTO_HDR);
     for (name, size, rest) in PROTOS {
@@ -1252,6 +1251,8 @@ fn protocols(ns: &NetNs) -> String {
             "UNIX-STREAM" => super::unix::count_type(ns.id, true),
             "UNIX" => super::unix::count_type(ns.id, false),
             "NETLINK" => netlink::count(ns.id),
+            "PING" => super::icmp::inuse(ns, false),
+            "PINGv6" => super::icmp::inuse(ns, true),
             _ => 0,
         };
         out += &format!("{name:<9} {size:>4} {n:>6}{rest}\n");
@@ -1391,8 +1392,9 @@ pub fn file(ns: &NetNs, name: &str) -> Option<String> {
         "arp" => super::neigh::proc_net(ns),
         "ptype" => "Type Device      Function\n0800          ip_rcv\n0806          arp_rcv\n86dd          ipv6_rcv\n".into(),
         "udplite" => UDPLITE_HDR.into(),
-        "icmp" => ICMP_HDR.into(),
-        "udplite6" | "icmp6" => V6_HDR.into(),
+        "icmp" => super::icmp::proc_net(ns, false),
+        "icmp6" => super::icmp::proc_net(ns, true),
+        "udplite6" => V6_HDR.into(),
         "rt_cache" => RT_CACHE_HDR.into(),
         "protocols" => protocols(ns),
         "igmp" => igmp(ns),

@@ -38,6 +38,71 @@ static IDENTS: SpinLock<BTreeMap<(u64, bool, u16), u32>> = SpinLock::new(BTreeMa
 
 type Reply = (Vec<u8>, Got);
 
+/// Every ping socket, for /proc/net/icmp and icmp6.
+static ALL: SpinLock<Vec<alloc::sync::Weak<IcmpSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/icmp or icmp6 (ping_seq_show): the sockets bound to an
+/// identifier, as udp's lines with the identifier for the port and its
+/// hash bucket for the slot. The receive queue counts the replies' bytes,
+/// not their buffers' size.
+pub fn proc_net(ns: &NetNs, v6: bool) -> alloc::string::String {
+    use super::procnet::{hex, pad};
+    use core::fmt::Write;
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<IcmpSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let mut out = alloc::string::String::from(if v6 {
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    } else {
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    });
+    let width = if v6 { 0 } else { 127 };
+    pad(&mut out, width);
+    for s in all.iter().filter(|s| s.v6 == v6 && s.ns.id == ns.id) {
+        let (ident, local, remote, port) = {
+            let st = s.st.lock();
+            if st.handle.is_none() {
+                continue;
+            }
+            let local = st.bound.or(st.local).unwrap_or(s.any());
+            (st.ident, local, st.remote, st.port)
+        };
+        // Replies that came, read or not (sk_rmem_alloc).
+        let _ = s.next(true);
+        let rx: usize = s.pending.lock().iter().map(|r| r.0.len()).sum();
+        let _ = write!(
+            out,
+            "{:5}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+            // The hash bucket (ping_hashfn, PING_HTABLE_MASK).
+            ident & 63,
+            hex(local, v6),
+            ident,
+            hex(remote.unwrap_or(s.any()), v6),
+            port,
+            if remote.is_some() { 1 } else { 7 },
+            0,
+            rx,
+            crate::userns::munge(s.timeouts.opts.owner().0, false),
+            0,
+            s.ino,
+        );
+        pad(&mut out, width);
+    }
+    drop(all);
+    out
+}
+
+/// The ping sockets of a namespace bound to an identifier
+/// (sock_prot_inuse_get of ping_prot or pingv6_prot).
+pub fn inuse(ns: &NetNs, v6: bool) -> usize {
+    let all: Vec<Arc<IcmpSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all
+        .iter()
+        .filter(|s| s.v6 == v6 && s.ns.id == ns.id && s.st.lock().handle.is_some())
+        .count();
+    drop(all);
+    n
+}
+
 #[derive(Default)]
 struct St {
     handle: Option<SocketHandle>,
@@ -46,6 +111,9 @@ struct St {
     remote: Option<IpAddress>,
     /// The port given with it: only told.
     port: u16,
+    /// The identifier was given to bind (SOCK_BINDPORT_LOCK): a disconnect
+    /// keeps it.
+    ident_given: bool,
     /// The source since a connect.
     local: Option<IpAddress>,
     head: Header,
@@ -90,7 +158,7 @@ impl IcmpSocket {
         let timeouts = super::timeout::Timeouts::default();
         let errors = Arc::new(Errors::new(v6, &timeouts.opts));
         let ns = super::current();
-        Arc::new(IcmpSocket {
+        let s = Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
             v6,
             mc: Mc::new(ns.id, false, v6, timeouts.opts.bound.clone(), &errors),
@@ -103,7 +171,11 @@ impl IcmpSocket {
             filter: Default::default(),
             lo: Default::default(),
             errors,
-        })
+        });
+        let mut all = ALL.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        s
     }
 
     fn ip_of(&self, a: SockAddr) -> KResult<(IpAddress, u16)> {
@@ -166,6 +238,30 @@ impl IcmpSocket {
         Ok(h)
     }
 
+    /// Leave the identifier and drop the smoltcp socket (ping_unhash).
+    fn unhash(&self, st: &mut St) {
+        // What has come stays readable.
+        self.pull(st, &mut self.pending.lock());
+        let Some(h) = st.handle.take() else {
+            return;
+        };
+        {
+            let mut ids = IDENTS.lock();
+            let key = (self.ns.id, self.v6, st.ident);
+            if let Some(n) = ids.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    ids.remove(&key);
+                }
+            }
+        }
+        st.ident = 0;
+        self.ns.with(|s| {
+            s.raw_errors.remove(&self.ino);
+            s.sockets.remove(h);
+        });
+    }
+
     fn reply_type(&self) -> u8 {
         if self.v6 { ECHO_REPLY6 } else { ECHO_REPLY }
     }
@@ -173,14 +269,31 @@ impl IcmpSocket {
     /// Take (or with `peek`, look at) the next echo reply to our identifier
     /// and bound address. Anything else (our own requests looped back,
     /// other sockets' replies) is dropped.
-    fn next(&self, h: SocketHandle, peek: bool) -> Option<Reply> {
-        let want = self.reply_type();
-        let (ident, bound) = {
-            let st = self.st.lock();
-            (st.ident, st.bound)
-        };
+    ///
+    /// The socket's state is held throughout, so that its smoltcp socket
+    /// can't go (a disconnect, `unhash`) while it is read; replies already
+    /// taken are served with no identifier too, as Linux keeps its queue.
+    fn next(&self, peek: bool) -> Option<Reply> {
+        let st = self.st.lock();
         let mut q = self.pending.lock();
         if q.is_empty() {
+            self.pull(&st, &mut q);
+        }
+        if peek {
+            q.front().cloned()
+        } else {
+            q.pop_front()
+        }
+    }
+
+    /// Move the echo replies waiting in the smoltcp socket, if any, to `q`.
+    fn pull(&self, st: &St, q: &mut VecDeque<Reply>) {
+        let want = self.reply_type();
+        let (ident, bound) = (st.ident, st.bound);
+        let Some(h) = st.handle else {
+            return;
+        };
+        {
             let mut got = Vec::new();
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
@@ -225,13 +338,14 @@ impl IcmpSocket {
                     false => self.ns.iif(self.ns.is_local(g.src)),
                 };
                 g.sum = Some(sum32(&data));
+                // At most a receive buffer's worth waits (sock_queue_rcv_skb
+                // drops past sk_rcvbuf), counted here in bytes of replies.
+                let queued: usize = q.iter().map(|r| r.0.len()).sum();
+                if queued + data.len() > self.timeouts.opts.rcvbuf() {
+                    continue;
+                }
                 q.push_back((data, g));
             }
-        }
-        if peek {
-            q.front().cloned()
-        } else {
-            q.pop_front()
         }
     }
 }
@@ -395,6 +509,7 @@ impl SocketOps for IcmpSocket {
             return Err(EINVAL);
         }
         st.ident = ident;
+        st.ident_given = ident != 0;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
         self.errors.set_ends(st.bound, None);
@@ -404,8 +519,13 @@ impl SocketOps for IcmpSocket {
         if let SockAddr::Unspec = addr {
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
-            (st.remote, st.local) = (None, None);
+            (st.remote, st.local, st.port) = (None, None, 0);
             self.errors.set_ends(st.bound, None);
+            // __udp_disconnect: an identifier that wasn't given to bind is
+            // given back; the next send takes another.
+            if !st.ident_given {
+                self.unhash(&mut st);
+            }
             return Ok(());
         }
         if self.v6 {
@@ -538,10 +658,11 @@ impl SocketOps for IcmpSocket {
             return Err(EACCES);
         }
         self.ns.routable(dest, &flow)?;
-        let h = self.handle(&mut self.st.lock())?;
-        let (ident, bound) = {
-            let st = self.st.lock();
+        let (h, ident, bound) = {
+            let mut st = self.st.lock();
+            let h = self.handle(&mut st)?;
             (
+                h,
                 st.ident,
                 ctl.src.or(st.bound.or(st.local).filter(|_| !ctl.any)),
             )
@@ -574,6 +695,13 @@ impl SocketOps for IcmpSocket {
         let meta = super::rxmeta::raw_meta(&pkt, &flow, ctl.sent);
         let group = self.mc.group(&self.ns, dest, &flow)?;
         wait(self.timeouts.send.deadline(), || {
+            // Held, so that a disconnect can't take the smoltcp socket away;
+            // one taken while waiting drops the packet.
+            // The identifier too: the slot may be ours again with another.
+            let st = self.st.lock();
+            if st.handle != Some(h) || st.ident != ident {
+                return Some(Ok(buf.len()));
+            }
             self.ns
                 .with(|s| match super::mcast::send_raw(s, h, &pkt, meta, group) {
                     Ok(()) => {
@@ -601,13 +729,14 @@ impl SocketOps for IcmpSocket {
             return self.errors.read_plain(&self.ns, buf);
         }
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let h = self.handle(&mut self.st.lock())?;
+        // inet_recvmsg binds nothing: with no identifier yet, nothing comes
+        // until a send or a connect takes one.
         let peek = flags & MSG_PEEK != 0;
         let (pkt, got) = wait(self.timeouts.recv.deadline(), || {
             if let Some(e) = self.errors.take() {
                 return Some(Err(e));
             }
-            match self.next(h, peek) {
+            match self.next(peek) {
                 Some(p) => Some(Ok(p)),
                 None if nb => Some(Err(EAGAIN)),
                 None => None,
@@ -741,8 +870,7 @@ impl Node for IcmpSocket {
         f(&self.errors.head);
     }
     fn poll(&self) -> u16 {
-        let h = self.st.lock().handle;
-        let readable = h.is_some_and(|h| self.next(h, true).is_some());
+        let readable = self.next(true).is_some();
         let err = if self.errors.any() { POLLERR } else { 0 };
         POLL_SEND | err | if readable { POLL_READ } else { 0 }
     }
@@ -760,11 +888,11 @@ pub fn ktest() {
     let ns = super::init_ns();
     for v6 in [false, true] {
         let sock = IcmpSocket::new(v6);
-        let h = {
+        {
             let mut st = sock.st.lock();
             st.ident = 777;
-            sock.handle(&mut st).unwrap()
-        };
+            sock.handle(&mut st).unwrap();
+        }
         let lo = if v6 {
             IpAddress::Ipv6(Ipv6Addr::LOCALHOST)
         } else {
@@ -798,9 +926,9 @@ pub fn ktest() {
             sock.poll() & POLLIN != 0,
             "valid reply not delivered (v6={v6})"
         );
-        let (m, got) = sock.next(h, false).unwrap();
+        let (m, got) = sock.next(false).unwrap();
         let from = got.src;
         assert!(from == lo && &m[8..] == b"ktest");
-        assert!(sock.next(h, false).is_none());
+        assert!(sock.next(false).is_none());
     }
 }
