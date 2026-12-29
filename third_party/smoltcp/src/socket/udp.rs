@@ -561,6 +561,7 @@ impl<'a> Socket<'a> {
         if self.deficit >= self.rcvbuf >> 2 || self.reader == 0 {
             self.rmem -= self.deficit.min(self.rmem);
             self.deficit = 0;
+            // And it splices what came since into the reader's queue.
             self.reader = self.charges.len();
         }
 
@@ -698,7 +699,9 @@ impl<'a> Socket<'a> {
             return false;
         }
         let grown = Self::ring_size((packets, bytes)).saturating_sub(Self::ring_size(self.first));
-        let more = grown.saturating_sub(self.grown);
+        // Rings only grow, so this is what RINGS gains.
+        debug_assert!(grown >= self.grown);
+        let more = grown - self.grown;
         if RINGS.fetch_add(more, Relaxed) + more > RINGS_MAX.load(Relaxed) {
             RINGS.fetch_sub(more, Relaxed);
             return false;
@@ -717,7 +720,6 @@ impl<'a> Socket<'a> {
             debug_assert!(put.is_ok(), "udp: a datagram lost growing");
         }
         self.rx_buffer = b;
-        RINGS.fetch_sub(self.grown, Relaxed);
         self.grown = grown;
         true
     }
@@ -725,10 +727,14 @@ impl<'a> Socket<'a> {
     /// Lynux: back to its first ring, once empty.
     fn shrink(&mut self) {
         let (packets, bytes) = self.first;
-        self.rx_buffer = PacketBuffer::new(
-            alloc::vec![PacketMetadata::EMPTY; packets],
-            alloc::vec![0u8; bytes],
-        );
+        let mut m = alloc::vec::Vec::new();
+        let mut p = alloc::vec::Vec::new();
+        if m.try_reserve_exact(packets).is_err() || p.try_reserve_exact(bytes).is_err() {
+            return;
+        }
+        m.resize(packets, PacketMetadata::EMPTY);
+        p.resize(bytes, 0u8);
+        self.rx_buffer = PacketBuffer::new(m, p);
         RINGS.fetch_sub(self.grown, core::sync::atomic::Ordering::Relaxed);
         self.grown = 0;
     }
@@ -817,7 +823,7 @@ impl<'a> Socket<'a> {
                 .is_ok()
         };
         // Back to its first ring once all was read.
-        if self.charges.is_empty() && self.grown != 0 {
+        if self.charges.is_empty() && self.rx_buffer.is_empty() && self.grown != 0 {
             self.shrink();
         }
         let mut queued = put(&mut self.rx_buffer);

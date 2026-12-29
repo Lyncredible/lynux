@@ -137,7 +137,8 @@ setsockopt accepted and forgot them.
   (udp_rmem_release and its reader_queue), so
   SO_MEMINFO's rmem_alloc keeps it until then and /proc/net/udp and
   sock_diag show the rest (udp_rqueue_get). The queue grows as the buffer
-  allows, up to 64 MiB more for all UDP sockets together (udp_mem); past
+  allows, up to 64 MiB more for all UDP sockets together (udp_mem, which
+  doesn't follow net.ipv4.udp_mem yet); past
   that, or with no memory, a datagram is dropped and counted in MemErrors
   and InErrors. Once empty it goes back to its first size (`udprmem`,
   Linux output).
