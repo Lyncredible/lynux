@@ -1,8 +1,9 @@
-//! NETLINK_SOCK_DIAG for TCP and UDP sockets (Linux's sock_diag, inet_diag,
-//! tcp_diag and udp_diag): SOCK_DIAG_BY_FAMILY dumps and lookups for
-//! AF_INET and AF_INET6, the older TCPDIAG_GETSOCK, and the bytecode filter
-//! that `ss` sends. Other families have no handler (ENOENT), as on a Linux
-//! without their diag modules.
+//! NETLINK_SOCK_DIAG (Linux's sock_diag with inet_diag, tcp_diag, udp_diag,
+//! raw_diag, unix_diag and packet_diag): SOCK_DIAG_BY_FAMILY dumps and
+//! lookups for AF_INET and AF_INET6, the older TCPDIAG_GETSOCK and the
+//! bytecode filter that `ss` sends, and dumps for AF_UNIX and AF_PACKET.
+//! Other families have no handler (ENOENT), as on a Linux without their
+//! diag modules.
 use super::netlink::{Done, Hdr, attr, msg};
 use super::nlcheck::Fail;
 use super::procnet::{Row, orphans, time_waits};
@@ -22,6 +23,7 @@ const AF_UNSPEC: u8 = 0;
 const INET_DIAG_PROTOCOL: u16 = 10;
 const IPPROTO_RAW: u8 = 255;
 const AF_UNIX: u8 = 1;
+const AF_PACKET: u8 = 17;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const NLM_F_MULTI: u16 = 2;
@@ -125,6 +127,9 @@ pub(super) fn request(
             }
             if b[0] == AF_UNIX {
                 return unix(ns, h, b, out);
+            }
+            if b[0] == AF_PACKET {
+                return packet(ns, h, b, out);
             }
             if !matches!(b[0], AF_INET | AF_INET6) {
                 return Err(ENOENT.into());
@@ -1143,4 +1148,51 @@ fn unix_reply(
         );
     }
     msg(h.ty, flags, h, &b)
+}
+
+/// packet_diag_handler_dump: dumps only, with no protocol; nothing can be
+/// destroyed.
+fn packet(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done, Fail> {
+    if h.ty == SOCK_DESTROY {
+        return Err(EOPNOTSUPP.into());
+    }
+    // struct packet_diag_req
+    if b.len() < 20 {
+        return Err(EINVAL.into());
+    }
+    if b[1] != 0 {
+        return Err(EINVAL.into());
+    }
+    if h.flags & NLM_F_DUMP == 0 {
+        return Err(EOPNOTSUPP.into());
+    }
+    let show = u32::from_le_bytes(b[8..12].try_into().unwrap_or_default());
+    // may_report_filterinfo
+    let admin = crate::task::cred::ns_capable(&ns.owner, crate::task::cred::CAP_NET_ADMIN);
+    for s in super::packet::diag_socks(ns.id) {
+        let (ty, proto, ino) = s.diag_head();
+        let mut m = alloc::vec![AF_PACKET, ty];
+        m.extend_from_slice(&proto.to_le_bytes());
+        m.extend_from_slice(&(ino as u32).to_le_bytes());
+        let cookie = sock_cookie(&*s);
+        m.extend_from_slice(&(cookie as u32).to_le_bytes());
+        m.extend_from_slice(&((cookie >> 32) as u32).to_le_bytes());
+        s.diag_attrs(show, &mut m);
+        if show & 0x10 != 0 {
+            let mut mem = opt(&*s, 1, 55, 36).unwrap_or_default(); // SO_MEMINFO
+            mem.resize(36, 0);
+            attr(&mut m, 6, &mem); // PACKET_DIAG_MEMINFO
+        }
+        if show & 0x20 != 0 {
+            // sock_diag_put_filterinfo: an empty attribute for a caller who
+            // may not see filters.
+            if !admin {
+                attr(&mut m, 7, &[]); // PACKET_DIAG_FILTER
+            } else if let Some(f) = s.diag_filter() {
+                attr(&mut m, 7, &f);
+            }
+        }
+        out.push(msg(h.ty, NLM_F_MULTI, h, &m));
+    }
+    Ok(Done::Dump(0, None))
 }
