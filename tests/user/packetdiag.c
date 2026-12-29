@@ -1,5 +1,5 @@
 // NETLINK_SOCK_DIAG for AF_PACKET (packet_diag): dumps with INFO, MCLIST,
-// RX_RING, TX_RING, FANOUT, UID, MEMINFO and FILTER.
+// RX_RING, FANOUT, UID, MEMINFO and FILTER.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>

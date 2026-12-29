@@ -216,7 +216,7 @@ pub fn proc_net(net_id: u64) -> String {
             let i = s.inner.lock();
             (i.proto, i.ifindex, i.queued)
         };
-        let run = (proto != 0) as u32;
+        let run = s.running(proto, ifindex) as u32;
         let _ = writeln!(
             out,
             "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
@@ -286,6 +286,13 @@ impl PacketSocket {
     }
 
     /// (hatype, MAC, mtu, up) of link `ifindex`.
+    /// Hooked to the stack (po->running): a protocol, and the device bound
+    /// to, if any, up; Linux unhooks a socket whose device goes down. Takes
+    /// the links lock, so never under `inner`.
+    fn running(&self, proto: u16, ifindex: u32) -> bool {
+        proto != 0 && (ifindex == 0 || self.link(ifindex).is_some_and(|l| l.3))
+    }
+
     fn link(&self, ifindex: u32) -> Option<(u16, [u8; 6], u32, bool)> {
         self.ns
             .links
@@ -637,9 +644,13 @@ impl PacketSocket {
     pub fn diag_attrs(&self, show: u32, b: &mut Vec<u8>) {
         use super::netlink::attr;
         let i = self.inner.lock();
+        let (proto, ifindex) = (i.proto, i.ifindex);
+        drop(i);
+        let running = show & 1 != 0 && self.running(proto, ifindex);
+        let i = self.inner.lock();
         if show & 1 != 0 {
             // PDI_RUNNING, _AUXDATA, _ORIGDEV, _VNETHDR, _LOSS.
-            let flags = (i.proto != 0) as u32
+            let flags = running as u32
                 | (i.auxdata as u32) << 1
                 | (i.origdev as u32) << 2
                 | ((i.vnet_hdr_sz != 0) as u32) << 3
@@ -654,6 +665,7 @@ impl PacketSocket {
             ];
             let v: Vec<u8> = info.iter().flat_map(|x| x.to_le_bytes()).collect();
             attr(b, 0, &v); // PACKET_DIAG_INFO
+            attr(b, 5, &crate::userns::munge(self.uid, false).to_le_bytes()); // PACKET_DIAG_UID
         }
         let fanout = i.fanout.as_ref().map(|g| {
             let g = g.lock();
@@ -685,9 +697,6 @@ impl PacketSocket {
             && let Some(f) = fanout
         {
             attr(b, 4, &f.to_le_bytes()); // PACKET_DIAG_FANOUT
-        }
-        if show & 1 != 0 {
-            attr(b, 5, &crate::userns::munge(self.uid, false).to_le_bytes()); // PACKET_DIAG_UID
         }
     }
 }

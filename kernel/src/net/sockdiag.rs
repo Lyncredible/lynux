@@ -1,8 +1,9 @@
-//! NETLINK_SOCK_DIAG for TCP and UDP sockets (Linux's sock_diag, inet_diag,
-//! tcp_diag and udp_diag): SOCK_DIAG_BY_FAMILY dumps and lookups for
-//! AF_INET and AF_INET6, the older TCPDIAG_GETSOCK, and the bytecode filter
-//! that `ss` sends. Other families have no handler (ENOENT), as on a Linux
-//! without their diag modules.
+//! NETLINK_SOCK_DIAG (Linux's sock_diag with inet_diag, tcp_diag, udp_diag,
+//! raw_diag, unix_diag and packet_diag): SOCK_DIAG_BY_FAMILY dumps and
+//! lookups for AF_INET and AF_INET6, the older TCPDIAG_GETSOCK and the
+//! bytecode filter that `ss` sends, and dumps for AF_UNIX and AF_PACKET.
+//! Other families have no handler (ENOENT), as on a Linux without their
+//! diag modules.
 use super::netlink::{Done, Hdr, attr, msg};
 use super::nlcheck::Fail;
 use super::procnet::{Row, orphans, time_waits};
@@ -1182,11 +1183,14 @@ fn packet(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done,
             mem.resize(36, 0);
             attr(&mut m, 6, &mem); // PACKET_DIAG_MEMINFO
         }
-        if show & 0x20 != 0
-            && admin
-            && let Some(f) = s.diag_filter()
-        {
-            attr(&mut m, 7, &f); // PACKET_DIAG_FILTER
+        if show & 0x20 != 0 {
+            // sock_diag_put_filterinfo: an empty attribute for a caller who
+            // may not see filters.
+            if !admin {
+                attr(&mut m, 7, &[]); // PACKET_DIAG_FILTER
+            } else if let Some(f) = s.diag_filter() {
+                attr(&mut m, 7, &f);
+            }
         }
         out.push(msg(h.ty, NLM_F_MULTI, h, &m));
     }
