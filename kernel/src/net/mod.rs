@@ -1028,6 +1028,7 @@ impl Stack {
         use smoltcp::socket::tcp;
         let socks = &mut self.sockets;
         let user_to = &mut self.user_to;
+        let ends = &mut self.ends;
         for q in self.listen_q.values_mut() {
             let idle = |s: &SocketSet<'static>, h: SocketHandle| {
                 s.get::<tcp::Socket>(h).state() == tcp::State::Listen
@@ -1052,9 +1053,13 @@ impl Stack {
             for &h in &q.handles {
                 if !q.snaps.contains_key(&h) && ListenQ::ready(socks, h) {
                     let own = q.snap.lock().clone().own();
-                    socks
-                        .get_mut::<tcp::Socket>(h)
-                        .set_filter(own.filter.for_tcp());
+                    let t = socks.get_mut::<tcp::Socket>(h);
+                    t.set_filter(own.filter.for_tcp());
+                    // A new connection: how an earlier one between the same
+                    // ends ended says nothing of it.
+                    if let (Some(l), Some(r)) = (t.local_endpoint(), t.remote_endpoint()) {
+                        ends.retain(|e| e.0 != (r.addr, r.port, l.port));
+                    }
                     q.snaps.insert(h, own);
                 }
             }
@@ -1192,17 +1197,29 @@ impl Stack {
     }
 
     /// SOCK_DESTROY of a connection not yet accepted (tcp_abort): reset, and
-    /// ECONNABORTED for the program that accepts it.
-    pub(crate) fn abort_child(&mut self, h: SocketHandle) {
+    /// ECONNABORTED for the program that accepts it. Only if `h` is still
+    /// that connection, waiting in a backlog: a slot is reused once freed.
+    pub(crate) fn abort_child(
+        &mut self,
+        h: SocketHandle,
+        local: smoltcp::wire::IpEndpoint,
+        remote: smoltcp::wire::IpEndpoint,
+    ) -> bool {
+        let waiting = (self.listen_q.values()).any(|q| q.handles.contains(&h))
+            && ListenQ::ready(&self.sockets, h);
+        if !waiting {
+            return false;
+        }
         let t = self.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
-        let (Some(local), Some(remote)) = (t.local_endpoint(), t.remote_endpoint()) else {
-            return;
-        };
+        if t.local_endpoint() != Some(local) || t.remote_endpoint() != Some(remote) {
+            return false;
+        }
         t.abort();
         self.note_end(
             (remote.addr, remote.port, local.port),
             TcpEnd::Error(crate::errno::ECONNABORTED),
         );
+        true
     }
 
     /// How the connection (remote endpoint, local port) ended, if seen.

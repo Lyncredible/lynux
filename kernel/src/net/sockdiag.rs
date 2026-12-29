@@ -842,12 +842,13 @@ fn destroy(ns: &NetNs, r: &Req) -> KResult<()> {
         Found::Gone(g) if g.tw => ns.with(|s| s.forget_time_wait(g.head.local, g.head.remote)),
         // One not yet accepted is reset, if it is still waiting: its
         // program will find it closed.
-        Found::Gone(Gone { child: Some(h), .. }) => ns.with(|s| {
-            let waiting = s.listen_q.values().any(|q| q.handles.contains(&h));
-            if waiting {
-                s.abort_child(h);
-            }
-        }),
+        Found::Gone(Gone {
+            child: Some(h),
+            head,
+            ..
+        }) => {
+            ns.with(|s| s.abort_child(h, head.local, head.remote));
+        }
         Found::Gone(_) => {}
     }
     Ok(())

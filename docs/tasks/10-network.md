@@ -49,5 +49,7 @@
   sock_diag dumps with inode 0 and the listener's owner (`proctcpq`). A
   lookup finds one before its listener, and SOCK_DESTROY resets it, with
   ECONNABORTED for the program that accepts it. Their diag replies have
-  only the head (no tcp_info), and half-open handshakes aren't listed.
+  only the head (no tcp_info), and half-open handshakes aren't listed. One
+  destroyed after its peer's FIN reads EOF, as on Linux, but its SO_ERROR
+  stays 0 where Linux gives ECONNABORTED.
 - [ ] The other /proc/net files tracked in task 112.

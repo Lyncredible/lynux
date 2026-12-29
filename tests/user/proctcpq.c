@@ -20,7 +20,7 @@ static unsigned cookie7[2];
 static unsigned long inos[16]; static int nino;
 static void note(int fd) { struct stat st; fstat(fd, &st); inos[nino++] = st.st_ino; }
 static const char *who(unsigned long ino) { static char b[8][16]; static int k; k = (k + 1) % 8; if (!ino) return "0"; for (int i = 0; i < nino; i++) if (inos[i] == ino) { snprintf(b[k], 16, "#%d", i + 1); return b[k]; } return "?"; }
-static const char *port(unsigned p) { static char b[8][16]; static int k; k = (k + 1) % 8; if (!p) return "0"; if (p == lport) return "L"; if (p == l6port) return "L6"; if (p == cport) return "C"; if (p == c6port) return "C6"; if (p == c7port) return "C7"; if (!p) return "0"; return "eph"; }
+static const char *port(unsigned p) { static char b[8][16]; static int k; k = (k + 1) % 8; if (!p) return "0"; if (p == lport) return "L"; if (p == l6port) return "L6"; if (p == cport) return "C"; if (p == c6port) return "C6"; if (p == c7port) return "C7"; return "eph"; }
 static char *rows[32]; static int nr;
 static int cmp(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
 static void dump(const char *f) {
