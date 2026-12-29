@@ -58,26 +58,26 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> alloc::string::String {
     let width = if v6 { 0 } else { 127 };
     pad(&mut out, width);
     for s in all.iter().filter(|s| s.v6 == v6 && s.ns.id == ns.id) {
-        let (ident, local, remote) = {
+        let (h, ident, local, remote, port) = {
             let st = s.st.lock();
-            if st.handle.is_none() {
+            let Some(h) = st.handle else {
                 continue;
-            }
-            (
-                st.ident,
-                st.bound.or(st.local).unwrap_or(s.any()),
-                st.remote,
-            )
+            };
+            let local = st.bound.or(st.local).unwrap_or(s.any());
+            (h, st.ident, local, st.remote, st.port)
         };
+        // Replies that came, read or not (sk_rmem_alloc).
+        let _ = s.next(h, true);
         let rx: usize = s.pending.lock().iter().map(|r| r.0.len()).sum();
         let _ = write!(
             out,
-            "{:5}: {}:{:04X} {}:0000 {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+            "{:5}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
             // The hash bucket (ping_hashfn, PING_HTABLE_MASK).
             ident & 63,
             hex(local, v6),
             ident,
             hex(remote.unwrap_or(s.any()), v6),
+            port,
             if remote.is_some() { 1 } else { 7 },
             0,
             rx,
@@ -91,6 +91,18 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> alloc::string::String {
     out
 }
 
+/// The ping sockets of a namespace bound to an identifier
+/// (sock_prot_inuse_get of ping_prot or pingv6_prot).
+pub fn inuse(ns: &NetNs, v6: bool) -> usize {
+    let all: Vec<Arc<IcmpSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all
+        .iter()
+        .filter(|s| s.v6 == v6 && s.ns.id == ns.id && s.st.lock().handle.is_some())
+        .count();
+    drop(all);
+    n
+}
+
 #[derive(Default)]
 struct St {
     handle: Option<SocketHandle>,
@@ -99,6 +111,9 @@ struct St {
     remote: Option<IpAddress>,
     /// The port given with it: only told.
     port: u16,
+    /// The identifier was given to bind (SOCK_BINDPORT_LOCK): a disconnect
+    /// keeps it.
+    ident_given: bool,
     /// The source since a connect.
     local: Option<IpAddress>,
     head: Header,
@@ -221,6 +236,28 @@ impl IcmpSocket {
         });
         st.handle = Some(h);
         Ok(h)
+    }
+
+    /// Leave the identifier and drop the smoltcp socket (ping_unhash).
+    fn unhash(&self, st: &mut St) {
+        let Some(h) = st.handle.take() else {
+            return;
+        };
+        {
+            let mut ids = IDENTS.lock();
+            let key = (self.ns.id, self.v6, st.ident);
+            if let Some(n) = ids.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    ids.remove(&key);
+                }
+            }
+        }
+        st.ident = 0;
+        self.ns.with(|s| {
+            s.raw_errors.remove(&self.ino);
+            s.sockets.remove(h);
+        });
     }
 
     fn reply_type(&self) -> u8 {
@@ -452,6 +489,7 @@ impl SocketOps for IcmpSocket {
             return Err(EINVAL);
         }
         st.ident = ident;
+        st.ident_given = ident != 0;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
         self.errors.set_ends(st.bound, None);
@@ -461,8 +499,13 @@ impl SocketOps for IcmpSocket {
         if let SockAddr::Unspec = addr {
             self.timeouts.opts.set_dev(0);
             let mut st = self.st.lock();
-            (st.remote, st.local) = (None, None);
+            (st.remote, st.local, st.port) = (None, None, 0);
             self.errors.set_ends(st.bound, None);
+            // __udp_disconnect: an identifier that wasn't given to bind is
+            // given back; the next send takes another.
+            if !st.ident_given {
+                self.unhash(&mut st);
+            }
             return Ok(());
         }
         if self.v6 {
@@ -658,7 +701,18 @@ impl SocketOps for IcmpSocket {
             return self.errors.read_plain(&self.ns, buf);
         }
         let nb = nb || flags & MSG_DONTWAIT != 0;
-        let h = self.handle(&mut self.st.lock())?;
+        // inet_recvmsg binds nothing: with no identifier yet, nothing can
+        // come until a send or a connect takes one.
+        let h = match self.st.lock().handle {
+            Some(h) => h,
+            None if nb => return Err(EAGAIN),
+            None => wait(self.timeouts.recv.deadline(), || {
+                if let Some(e) = self.errors.take() {
+                    return Some(Err(e));
+                }
+                self.st.lock().handle.map(Ok)
+            })?,
+        };
         let peek = flags & MSG_PEEK != 0;
         let (pkt, got) = wait(self.timeouts.recv.deadline(), || {
             if let Some(e) = self.errors.take() {

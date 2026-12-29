@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -13,7 +14,7 @@
 #include <arpa/inet.h>
 static unsigned long inos[32]; static int nino;
 static void note(int fd) { struct stat st; fstat(fd, &st); inos[nino++] = st.st_ino; }
-static unsigned auto4, auto6;
+static unsigned auto4, auto6, auto7;
 static char *rows[32]; static int nr;
 static int cmp(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
 static void dump(const char *f) {
@@ -24,7 +25,7 @@ static void dump(const char *f) {
     if (sscanf(l, "%d: %63s %63s %7s %31s %31s %15s %u %d %u %d %31s %d", &sl, loc, rem, st, txrx, trtm, retr, &uid, &to, &ino, &ref, ptr, &drops) != 13) { printf(" bad: %s", l); continue; }
     int id = -1; for (int k = 0; k < nino; k++) if (inos[k] == ino) id = k + 1;
     char *c = strrchr(loc, ':'); unsigned port = strtoul(c + 1, 0, 16); char ps[16];
-    if (port == auto4 || port == auto6) strcpy(ps, "AUTO"); else snprintf(ps, sizeof ps, "%04X", port);
+    if (port == auto4 || port == auto6 || port == auto7) strcpy(ps, "AUTO"); else snprintf(ps, sizeof ps, "%04X", port);
     *c = 0;
     // The slot is a hash bucket; v6 lines aren't padded, so their length
     // follows the inode number.
@@ -48,7 +49,15 @@ int main(void) {
   { struct sockaddr_in6 me; socklen_t ml = sizeof me; getsockname(f6, (void *)&me, &ml); auto6 = ntohs(me.sin6_port); }
   struct icmp6_hdr e6 = {0}; e6.icmp6_type = ICMP6_ECHO_REQUEST; memcpy(pl, &e6, sizeof e6); printf("send f %zd\n", send(f6, pl, 64, 0)); usleep(200000); printf("recv f %zd\n", recv(f6, pl, 64, MSG_DONTWAIT));
   int g = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6); note(g); struct sockaddr_in6 any6 = {AF_INET6, htons(0x77)}; printf("bind g %d\n", bind(g, (void *)&any6, sizeof any6));
+  int h = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(h); struct sockaddr_in t5 = {AF_INET, htons(5), {htonl(INADDR_LOOPBACK)}}; printf("connect h %d\n", connect(h, (void *)&t5, sizeof t5));
+  { struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(h, (void *)&me, &ml); auto7 = ntohs(me.sin_port); printf("h port %s\n", me.sin_port ? "set" : "0"); }
+  int i = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(i); printf("connect i %d\n", connect(i, (void *)&to, sizeof to)); struct sockaddr un = {AF_UNSPEC}; printf("disconnect i %d\n", connect(i, &un, sizeof un));
+  { struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(i, (void *)&me, &ml); printf("i port %s\n", me.sin_port ? "set" : "0"); }
+  int j = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(j); { char x[8]; int r = recv(j, x, 8, MSG_DONTWAIT); printf("recv j %d %s\n", r, r < 0 ? strerror(errno) : ""); struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(j, (void *)&me, &ml); printf("j port %s\n", me.sin_port ? "set" : "0"); }
+  int k = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(k); struct sockaddr_in sk = {AF_INET, htons(0x55)}; printf("bind k %d\n", bind(k, (void *)&sk, sizeof sk)); printf("connect k %d\n", connect(k, (void *)&to, sizeof to)); printf("disconnect k %d\n", connect(k, &un, sizeof un));
   dump("/proc/net/icmp"); dump("/proc/net/icmp6");
+  { FILE *p = fopen("/proc/net/protocols", "r"); char l[512]; while (p && fgets(l, sizeof l, p)) if (!strncmp(l, "PING", 4)) { char n[16]; int sz, cnt; sscanf(l, "%15s %d %d", n, &sz, &cnt); printf("protocols %s %d\n", n, cnt); } if (p) fclose(p); }
+  close(h); close(i); close(j); close(k);
   close(a); close(b); close(c); close(d); close(f6); close(g);
   dump("/proc/net/icmp");
   puts("TEST PASS procicmp"); return 0; }
