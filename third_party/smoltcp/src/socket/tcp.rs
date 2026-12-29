@@ -866,7 +866,7 @@ pub struct Socket<'a> {
     /// it from tcp_rmem's maximum or a receive buffer set before).
     win_shift_cfg: Option<u8>,
     /// Lynux: offer and take window scaling (net.ipv4.tcp_window_scaling).
-    pub win_scaling: bool,
+    win_scaling: bool,
     tail_at: Option<Instant>,
     tail_due: bool,
     tail_high: Option<TcpSeqNumber>,
@@ -1696,13 +1696,22 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Lynux: offer and take window scaling, or neither, from the next
+    /// handshake on.
+    pub fn set_win_scaling(&mut self, on: bool) {
+        self.win_scaling = on;
+        if matches!(self.state, State::Closed | State::Listen) {
+            self.remote_win_shift = self.default_win_shift();
+        }
+    }
+
     /// The window scale offered: as set, else what the buffer needs.
     fn default_win_shift(&self) -> u8 {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
         if !self.win_scaling {
             return 0;
         }
+        let rx_cap_log2 =
+            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
         (self.win_shift_cfg).unwrap_or(rx_cap_log2.saturating_sub(16) as u8)
     }
 

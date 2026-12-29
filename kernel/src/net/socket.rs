@@ -644,7 +644,7 @@ pub struct Tune {
     /// The window scale offered (tcp_select_initial_window's rcv_wscale).
     wscale: Option<u8>,
     /// net.ipv4.tcp_window_scaling
-    win_scaling: bool,
+    pub win_scaling: bool,
     /// TCP_DELACK_MAX_US
     ack_max: smoltcp::time::Duration,
 }
@@ -782,7 +782,7 @@ impl Tune {
         t.tail_probe = self.tail;
         t.urgent_inline = self.urgent_inline;
         t.set_keep(super::now(), self.keepalive);
-        t.win_scaling = self.win_scaling;
+        t.set_win_scaling(self.win_scaling);
         t.set_win_shift(self.wscale);
     }
 

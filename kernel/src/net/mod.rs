@@ -1021,6 +1021,19 @@ impl Stack {
         }
     }
 
+    /// net.ipv4.tcp_window_scaling, which counts as a SYN arrives: for the
+    /// listeners' coming connections.
+    pub fn set_win_scaling(&mut self, on: bool) {
+        for q in self.listen_q.values_mut() {
+            q.tune.win_scaling = on;
+            for &h in &q.handles {
+                self.sockets
+                    .get_mut::<smoltcp::socket::tcp::Socket>(h)
+                    .set_win_scaling(on);
+            }
+        }
+    }
+
     /// Keep listeners' Listen-state sockets in line with their backlog:
     /// up to SPARE of them, but never more than the free accept-queue room,
     /// so a full queue admits no new connection (queued ones are kept).

@@ -119,6 +119,7 @@ setsockopt accepted and forgot them.
   connections), no more than TCP_WINDOW_CLAMP, so 8 by default (`wscale`).
   A segment past what the receive buffer can take is trimmed, whatever was
   advertised.
-- [x] net.ipv4.tcp_window_scaling=0 offers no scale and takes none.
+- [x] net.ipv4.tcp_window_scaling=0 offers no scale and takes none; a
+  listener reads it as each SYN comes.
 - [ ] Rounding the window to the scale can move its right edge left by up
   to a unit (Linux never shrinks it).
