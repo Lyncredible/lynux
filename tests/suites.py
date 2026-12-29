@@ -35070,6 +35070,7 @@ def register(test):
         '  one read: rmem 960',
         '  proc tx 00000000 rx 000003C0 drops 1',
         '  got 2 rmem after 0',
+        'interleaved: 2880 2880 | 2880 2880 | 5760 2880 | 5760 5760 | 2880 2880 2880 0',
         'v6 three: rmem 26048',
         'v4 to v6 any? 16000 rmem 26048',
         'TEST PASS udprmem',

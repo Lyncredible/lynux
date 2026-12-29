@@ -561,23 +561,27 @@ pub fn snmp(ns: &NetNs) -> String {
             ("InCsumErrors", 0),
         ],
     );
-    let udp = |i, o, full| {
+    let udp = |i, o, full, mem| {
         [
             ("InDatagrams", i),
             ("NoPorts", 0),
-            ("InErrors", full),
+            ("InErrors", full + mem),
             ("OutDatagrams", o),
             ("RcvbufErrors", full),
             ("SndbufErrors", 0),
             ("InCsumErrors", 0),
             ("IgnoredMulti", 0),
-            ("MemErrors", 0),
+            ("MemErrors", mem),
         ]
     };
     // Datagrams with no room in their socket's receive buffer.
-    let full = ns.with(|s| s.iface.udp_rcvbuf_errors()[0]) as i64;
-    table(&mut out, "Udp", &udp(g(&s.udp_in), g(&s.udp_out), full));
-    table(&mut out, "UdpLite", &udp(0, 0, 0));
+    let (full, mem) = ns.with(|s| (s.iface.udp_rcvbuf_errors()[0], s.iface.udp_mem_errors()[0]));
+    table(
+        &mut out,
+        "Udp",
+        &udp(g(&s.udp_in), g(&s.udp_out), full as i64, mem as i64),
+    );
+    table(&mut out, "UdpLite", &udp(0, 0, 0, 0));
     out
 }
 

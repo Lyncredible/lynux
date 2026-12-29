@@ -62,6 +62,20 @@ int main(void) {
   run(10, 100, 4096); snmp("after rcvbuf 4096");
   run(30000, 20, 0); snmp("after 30000s");
   run(0, 5, 0); run(16000, 3, 0); run(1, 3, 1);
+  // A reader that keeps up with a writer: memory comes back as each batch
+  // it took is read.
+  {
+    int r = socket(AF_INET, SOCK_DGRAM, 0), s = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}; socklen_t al = sizeof a; bind(r, (void *)&a, al); getsockname(r, (void *)&a, &al);
+    printf("interleaved:");
+    for (int round = 0; round < 4; round++) {
+      for (int i = 0; i < 3; i++) sendto(s, buf, 100, 0, (void *)&a, al);
+      usleep(5000);
+      for (int i = 0; i < 2; i++) { recv(r, buf, sizeof buf, 0); printf(" %u", rmem(r)); }
+      printf(" |");
+    }
+    while (recv(r, buf, sizeof buf, MSG_DONTWAIT) >= 0) printf(" %u", rmem(r));
+    printf("\n"); close(r); close(s);
+  }
   { int r = socket(AF_INET6, SOCK_DGRAM, 0), t = socket(AF_INET6, SOCK_DGRAM, 0); struct sockaddr_in6 a = {AF_INET6}; a.sin6_addr = in6addr_loopback; socklen_t al = sizeof a; bind(r, (void *)&a, al); getsockname(r, (void *)&a, &al);
     for (int z = 0; z < 3; z++) { sendto(t, buf, z * 7000 + 100, 0, (void *)&a, al); } usleep(20000); printf("v6 three: rmem %u\n", rmem(r));
     int v4 = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in6 m = a; inet_pton(AF_INET6, "::ffff:127.0.0.1", &m.sin6_addr); struct sockaddr_in b = {AF_INET, a.sin6_port, {htonl(INADDR_LOOPBACK)}}; (void)m;
