@@ -248,7 +248,45 @@ fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize, usize) {
     let orphans = orphans(ns, v6);
     let left = orphans.iter().filter(|r| r.state != TCP_FIN_WAIT2).count();
     let tw = ns.with(|s| s.iface.time_waits().values().filter(|w| w.v6 == v6).count());
-    (used + left, left, tw + orphans.len() - left)
+    (
+        used + left + unaccepted(ns, v6),
+        left,
+        tw + orphans.len() - left,
+    )
+}
+
+/// Established connections in the listen backlogs of a family's listeners,
+/// not yet accepted: Linux has made their sockets already.
+fn unaccepted(ns: &NetNs, v6: bool) -> usize {
+    let mine: alloc::collections::BTreeSet<u64> = {
+        let socks: Vec<Arc<InetSocket>> =
+            ns.inet.lock().iter().filter_map(|w| w.upgrade()).collect();
+        (socks.iter())
+            .filter(|s| s.kind() == (true, v6))
+            .map(|s| s.proc_ids().1)
+            .collect()
+    };
+    ns.with(|s| {
+        (s.listen_q.iter())
+            .filter(|(ino, _)| mine.contains(ino))
+            .map(|(_, q)| {
+                (q.handles.iter())
+                    .filter(|&&h| super::ListenQ::ready(&s.sockets, h))
+                    .count()
+            })
+            .sum()
+    })
+}
+
+/// TCP sockets that Linux has and that have no InetSocket here: those not
+/// yet accepted, and orphans but in FIN_WAIT2 (which become timewait ones).
+fn tcp_extra(ns: &NetNs) -> usize {
+    let left = [orphans(ns, false), orphans(ns, true)]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.state != TCP_FIN_WAIT2)
+        .count();
+    left + unaccepted(ns, false) + unaccepted(ns, true)
 }
 
 fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {
@@ -286,21 +324,19 @@ pub fn sockstat(ns: &NetNs) -> String {
         .count();
     // sock_inuse_get: every socket of the namespace.
     let used = inet
+        + tcp_extra(ns)
         + super::unix::count(ns.id)
         + netlink::count(ns.id)
         + super::icmp::count(ns)
         + super::raw::count(ns)
         + super::packet::diag_socks(ns.id).len();
-    let alloc: usize = super::ALL
-        .lock()
-        .iter()
+    // tcp_sockets_allocated: every namespace's.
+    let nss: Vec<Arc<NetNs>> = super::ALL.lock().clone();
+    let alloc: usize = (nss.iter())
         .map(|n| {
-            n.inet
-                .lock()
-                .iter()
-                .filter_map(|w| w.upgrade())
-                .filter(|s| s.kind().0)
-                .count()
+            let socks: Vec<Arc<InetSocket>> =
+                n.inet.lock().iter().filter_map(|w| w.upgrade()).collect();
+            socks.iter().filter(|s| s.kind().0).count() + tcp_extra(n)
         })
         .sum();
     let (tcp, _, tw) = inuse(ns, true, false);
