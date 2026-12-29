@@ -38,6 +38,59 @@ static IDENTS: SpinLock<BTreeMap<(u64, bool, u16), u32>> = SpinLock::new(BTreeMa
 
 type Reply = (Vec<u8>, Got);
 
+/// Every ping socket, for /proc/net/icmp and icmp6.
+static ALL: SpinLock<Vec<alloc::sync::Weak<IcmpSocket>>> = SpinLock::new(Vec::new());
+
+/// /proc/net/icmp or icmp6 (ping_seq_show): the sockets bound to an
+/// identifier, as udp's lines with the identifier for the port and its
+/// hash bucket for the slot. The receive queue counts the replies' bytes,
+/// not their buffers' size.
+pub fn proc_net(ns: &NetNs, v6: bool) -> alloc::string::String {
+    use super::procnet::{hex, pad};
+    use core::fmt::Write;
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<IcmpSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let mut out = alloc::string::String::from(if v6 {
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    } else {
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    });
+    let width = if v6 { 0 } else { 127 };
+    pad(&mut out, width);
+    for s in all.iter().filter(|s| s.v6 == v6 && s.ns.id == ns.id) {
+        let (ident, local, remote) = {
+            let st = s.st.lock();
+            if st.handle.is_none() {
+                continue;
+            }
+            (
+                st.ident,
+                st.bound.or(st.local).unwrap_or(s.any()),
+                st.remote,
+            )
+        };
+        let rx: usize = s.pending.lock().iter().map(|r| r.0.len()).sum();
+        let _ = write!(
+            out,
+            "{:5}: {}:{:04X} {}:0000 {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+            // The hash bucket (ping_hashfn, PING_HTABLE_MASK).
+            ident & 63,
+            hex(local, v6),
+            ident,
+            hex(remote.unwrap_or(s.any()), v6),
+            if remote.is_some() { 1 } else { 7 },
+            0,
+            rx,
+            crate::userns::munge(s.timeouts.opts.owner().0, false),
+            0,
+            s.ino,
+        );
+        pad(&mut out, width);
+    }
+    drop(all);
+    out
+}
+
 #[derive(Default)]
 struct St {
     handle: Option<SocketHandle>,
@@ -90,7 +143,7 @@ impl IcmpSocket {
         let timeouts = super::timeout::Timeouts::default();
         let errors = Arc::new(Errors::new(v6, &timeouts.opts));
         let ns = super::current();
-        Arc::new(IcmpSocket {
+        let s = Arc::new(IcmpSocket {
             _live: super::SockLive::new(),
             v6,
             mc: Mc::new(ns.id, false, v6, timeouts.opts.bound.clone(), &errors),
@@ -103,7 +156,11 @@ impl IcmpSocket {
             filter: Default::default(),
             lo: Default::default(),
             errors,
-        })
+        });
+        let mut all = ALL.lock();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&s));
+        s
     }
 
     fn ip_of(&self, a: SockAddr) -> KResult<(IpAddress, u16)> {
