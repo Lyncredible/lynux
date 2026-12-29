@@ -179,15 +179,37 @@ the added address).
   received (Linux drops it and resets the old peer), and fstat of a unix
   socket shows uid 0.
 - [x] `-p` finds processes through the socket inodes.
+- [x] Notices of destroyed TCP and UDP sockets (`ss -E`): the
+  SKNLGRP_INET{,6}_{TCP,UDP}_DESTROY groups, which anyone may join
+  (NL_CFG_F_NONROOT_RECV), hear each socket as Linux frees it: at close, or
+  for a FIN exchange once it waits for the peer's FIN or is in TIME-WAIT.
+  The message is inet_diag_handler_get_info's: state CLOSE (a connected
+  UDP socket stays ESTABLISHED), no inode or uid, the protocol and TCP's
+  TCP_INFO. A zero linger and a listener's connections not yet accepted are
+  disconnected first (the source kept only if bound, also by the listener,
+  no peer port, no options agreed, the send queue past the peer's window);
+  unread data closes as it was. A socket disconnected before (connect to
+  AF_UNSPEC) tells of that connection; after SOCK_DESTROY, of the whole
+  connection. Handshakes not yet done tell nothing. Binding a bound netlink
+  socket again to another port id is EINVAL.
+- Limits on destroy notices: UDP's queue is counted in bytes, not memory
+  (Linux: 960 for a short datagram); a disconnect moves the send queue
+  past the peer's window now, not its largest; a FIN counts in rcv_nxt even
+  if the program read the end; an orphan tells as it waits for the FIN even
+  when tcp_fin_timeout is over 60 s (Linux keeps it longer), and only if
+  someone was listening when it was closed; connections not yet accepted
+  that were already reset tell nothing; a socket bound again after a
+  disconnect tells its old source.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
-  counts read 0, no notices of destroyed sockets (`ss -E`), and the
-  caller's credentials are checked, not the opener's.
+  counts read 0, and the caller's credentials are checked, not the
+  opener's.
 - Limits: no /proc/net/netstat or snmp6. Connections waiting in a listen
   backlog are listed (task 10), with only their head.
 
 Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag`, `packetdiag`,
-`nldiag` (C; also pass on real Linux, the last five with its diag modules), `ns-tools` (`ss -tlnp`
+`nldiag`, `diagdestroy` (C; also pass on real Linux, the last six with its
+diag modules), `ns-tools` (`ss -tlnp`
 outside and in new namespaces).
 
 ## Part 7: time namespaces

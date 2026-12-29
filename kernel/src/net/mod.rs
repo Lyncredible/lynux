@@ -72,6 +72,9 @@ pub struct Stack {
     pub dev: virtio::VirtioNet,
     pub sockets: SocketSet<'static>,
     orphans: Vec<Orphan>,
+    /// sock_diag's destroy notices to send once the stack is free: the
+    /// SKNLGRP_* group and the message.
+    pub(crate) gone: Vec<(u32, Vec<u8>)>,
     /// How many urgent bytes were announced to the connections that had any.
     urgents: alloc::collections::BTreeMap<SocketHandle, u32>,
     /// net.ipv4.tcp_max_tw_buckets
@@ -322,6 +325,7 @@ fn new_stack(mut dev: virtio::VirtioNet) -> Stack {
         dev,
         sockets: SocketSet::new(Vec::new()),
         orphans: Vec::new(),
+        gone: Vec::new(),
         urgents: Default::default(),
         tw_max: 8192,
         lo_extra: alloc::collections::BTreeMap::new(),
@@ -839,12 +843,17 @@ impl NetNs {
 
     /// Run `f` on the stack, then push any resulting packets out.
     pub fn with<R>(&self, f: impl FnOnce(&mut Stack) -> R) -> R {
-        let (r, changed) = {
+        let (r, changed, gone) = {
             let mut s = self.stack.lock();
             let r = f(&mut s);
-            (r, s.poll())
+            let changed = s.poll();
+            (r, changed, core::mem::take(&mut s.gone))
         };
-        if changed {
+        let told = !gone.is_empty();
+        for (group, m) in gone {
+            netlink::publish_diag(self.id, group, &m);
+        }
+        if changed || told {
             wake();
         }
         r
@@ -989,11 +998,15 @@ struct Orphan {
     who: (u32, bool),
     /// Keeps its port claimed.
     tie: Arc<()>,
+    /// What its destroy notice says, until sent: as Linux frees the socket
+    /// once it waits for the peer's FIN or is in TIME-WAIT, or closed.
+    note: Option<sockdiag::GoneNote>,
 }
 
 impl Stack {
-    /// A listener is gone: reset the connections nobody accepted.
-    pub(crate) fn drop_listener(&mut self, ino: u64) {
+    /// A listener is gone: reset the connections nobody accepted. `of`:
+    /// the listener, as its destroy notice has it.
+    pub(crate) fn drop_listener(&mut self, ino: u64, of: &sockdiag::GoneNote) {
         use smoltcp::socket::tcp;
         for h in self
             .listen_q
@@ -1005,8 +1018,41 @@ impl Stack {
             if matches!(t.state(), tcp::State::Listen | tcp::State::Closed) {
                 self.sockets.remove(h);
             } else {
+                // A handshake not yet done is a request sock: freed unheard.
+                let heard = of.heard && t.state() != tcp::State::SynReceived;
+                // inet_child_forget: tcp_disconnect, which keeps the source
+                // only if the listener was bound to it, and forgets the peer's
+                // port; its sequence moves past the peer's window.
+                let remote = t.remote_endpoint();
+                let window = t.info().remote_window as u32;
+                // Its path: lo's for a peer of ours.
+                let info = remote.map(|r| {
+                    let ours = matches!(r.addr, IpAddress::Ipv4(a) if a.is_loopback())
+                        || self.iface.has_ip_addr(r.addr);
+                    let pmtu = if ours { 65535 } else { 1500 };
+                    let hdr = if r.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
+                        60
+                    } else {
+                        40
+                    };
+                    tcpinfo::disconnected(tcpinfo::connection(
+                        tcp::State::Closed,
+                        &t.info(),
+                        pmtu,
+                        hdr,
+                        now(),
+                    ))
+                });
                 t.abort();
-                self.orphan(h, Vec::new(), (0, false)); // until the RST is out
+                if let Some(r) = remote.filter(|_| heard) {
+                    let n = sockdiag::GoneNote {
+                        remote: smoltcp::wire::IpEndpoint::new(r.addr, 0),
+                        cookie: sockopt::new_cookie(),
+                        ..of.clone()
+                    };
+                    self.gone.push(n.message(7, 0, window + 2, info));
+                }
+                self.orphan(h, Vec::new(), (0, false), None); // until the RST is out
             }
         }
     }
@@ -1276,11 +1322,13 @@ impl Stack {
 
     /// An orphaned TCP socket keeps `held` until its shutdown is done.
     /// `who`: its owner, and whether it is an IPv6 one.
+    /// `note`: its destroy notice, to send as Linux would free it.
     pub(crate) fn orphan(
         &mut self,
         h: SocketHandle,
         held: Vec<Ipv4Addr>,
         who: (u32, bool),
+        note: Option<sockdiag::GoneNote>,
     ) -> Arc<()> {
         let tie = Arc::new(());
         let o = Orphan {
@@ -1288,9 +1336,31 @@ impl Stack {
             held,
             who,
             tie: tie.clone(),
+            note,
         };
         self.orphans.push(o);
         tie
+    }
+
+    /// The destroy notices of orphans that Linux would have freed: those
+    /// waiting for the peer's FIN, in TIME-WAIT or closed.
+    fn tell_gone(&mut self) {
+        use smoltcp::socket::tcp::State::*;
+        for o in &mut self.orphans {
+            let Some(n) = &mut o.note else { continue };
+            let t = self.sockets.get::<smoltcp::socket::tcp::Socket>(o.h);
+            let state = t.state();
+            n.fin |= matches!(state, CloseWait | LastAck | Closing | TimeWait);
+            if !matches!(state, FinWait2 | TimeWait | Closed) {
+                continue;
+            }
+            let rq = t.recv_queue() as u32 + n.fin as u32;
+            let wq = t.send_queue() as u32;
+            let info = tcpinfo::connection(Closed, &t.info(), n.pmtu, n.hdr, now());
+            let m = n.message(7, rq, wq, Some(info));
+            self.gone.push(m);
+            o.note = None;
+        }
     }
 
     /// Tell owners of new urgent data (sk_send_sigurg), once the stack isn't
@@ -1657,6 +1727,7 @@ impl Stack {
         self.note_arrivals();
         changed |= self.note_urgents();
         changed |= self.tell();
+        self.tell_gone();
         self.time_waits();
         // Reap orphaned sockets once fully closed.
         let socks = &mut self.sockets;
@@ -1712,7 +1783,7 @@ pub fn tick() {
     let mut changed = false;
     // `all` keeps these from being freed here, too: it drops only what
     // nobody else holds.
-    let (mut due, mut told) = (Vec::new(), Vec::new());
+    let (mut due, mut told, mut gone) = (Vec::new(), Vec::new(), Vec::new());
     let mut left = (LO_LEFT.load(Ordering::Relaxed) + LO_SHARE).min(LO_SHARE);
     let first = LO_FIRST.load(Ordering::Relaxed) % all.len().max(1);
     let mut put_off = None;
@@ -1722,6 +1793,9 @@ pub fn tick() {
         let links = n.links.try_lock().map(|l| neigh::indexes(&l));
         if let Some(mut s) = n.stack.try_lock() {
             changed |= s.poll();
+            if !s.gone.is_empty() {
+                gone.push((n.clone(), core::mem::take(&mut s.gone)));
+            }
             let lo = s.lo_neighs_due();
             if lo && left <= 0 {
                 put_off = put_off.or(Some(i));
@@ -1747,6 +1821,12 @@ pub fn tick() {
         }
     }
     drop(all);
+    for (n, notes) in gone {
+        for (group, m) in notes {
+            netlink::publish_diag(n.id, group, &m);
+        }
+        changed = true;
+    }
     if let Some(i) = put_off {
         LO_FIRST.store(i, Ordering::Relaxed);
     }

@@ -315,7 +315,7 @@ impl Opts {
         *vals = new;
     }
     /// SO_COOKIE: unique, given on first use.
-    fn cookie(&self) -> u64 {
+    pub(super) fn cookie(&self) -> u64 {
         let c = self.cookie.load(Ordering::Relaxed);
         if c != 0 {
             return c;
