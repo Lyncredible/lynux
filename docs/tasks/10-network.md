@@ -37,4 +37,7 @@
   receive takes none. The slot is the bucket of the identifier alone
   (Linux mixes in a per-namespace value), and the receive queue counts the
   replies' bytes, not their buffers.
+- [x] sockstat's "sockets: used" counts ping, raw and packet sockets too,
+  RAW and RAW6 the raw sockets while hashed, and /proc/net/protocols counts
+  RAW, RAWv6 and PACKET (`sockstatn`).
 - [ ] The other /proc/net files tracked in task 112.

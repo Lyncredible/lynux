@@ -34790,6 +34790,22 @@ def register(test):
         '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops             ',
         'TEST PASS procicmp',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
+    test("sockstatn", "init=/tests/sockstatn", [
+        'case: sockstat counts',
+        'ping                         used +1 RAW 0 RAW6 0 protocols RAW 0 RAWv6 0 PACKET 0 PING 0',
+        'ping connected               used +1 RAW 0 RAW6 0 protocols RAW 0 RAWv6 0 PACKET 0 PING 1',
+        'ping6                        used +2 RAW 0 RAW6 0 protocols RAW 0 RAWv6 0 PACKET 0 PING 1',
+        'raw udp                      used +3 RAW 1 RAW6 0 protocols RAW 1 RAWv6 0 PACKET 0 PING 1',
+        'raw 0                        used +3 RAW 1 RAW6 0 protocols RAW 1 RAWv6 0 PACKET 0 PING 1',
+        'raw 255                      used +4 RAW 2 RAW6 0 protocols RAW 2 RAWv6 0 PACKET 0 PING 1',
+        'raw6 icmpv6                  used +5 RAW 2 RAW6 1 protocols RAW 2 RAWv6 1 PACKET 0 PING 1',
+        'raw udp disconnected         used +5 RAW 1 RAW6 1 protocols RAW 1 RAWv6 1 PACKET 0 PING 1',
+        'packet                       used +6 RAW 1 RAW6 1 protocols RAW 1 RAWv6 1 PACKET 1 PING 1',
+        'packet 0                     used +7 RAW 1 RAW6 1 protocols RAW 1 RAWv6 1 PACKET 2 PING 1',
+        'ping closed                  used +6 RAW 1 RAW6 1 protocols RAW 1 RAWv6 1 PACKET 2 PING 0',
+        'all closed                   used +0 RAW 0 RAW6 0 protocols RAW 0 RAWv6 0 PACKET 0 PING 0',
+        'TEST PASS sockstatn',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [
         'tmpfs figetbsz: 0 00 10 00 00',
         'tmpfs fioqsize: 0 00 10 00 00 00 00 00 00',
