@@ -239,7 +239,9 @@ pub(super) fn time_waits(ns: &NetNs, v6: bool) -> Vec<Row> {
 }
 
 /// (in use, closed by their programs, time-wait) sockets of a kind: those
-/// /proc/net lists. Linux counts those waiting for a FIN with the last.
+/// /proc/net lists, the orphans but in FIN_WAIT2 and the connections not
+/// yet accepted but reset. Linux counts those waiting for a FIN with the
+/// last.
 fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize, usize) {
     let used = rows(ns, stream, v6).len();
     if !stream {
@@ -249,15 +251,16 @@ fn inuse(ns: &NetNs, stream: bool, v6: bool) -> (usize, usize, usize) {
     let left = orphans.iter().filter(|r| r.state != TCP_FIN_WAIT2).count();
     let tw = ns.with(|s| s.iface.time_waits().values().filter(|w| w.v6 == v6).count());
     (
-        used + left + unaccepted(ns, v6),
+        used + left + unaccepted(ns, v6, false),
         left,
         tw + orphans.len() - left,
     )
 }
 
 /// Established connections in the listen backlogs of a family's listeners,
-/// not yet accepted: Linux has made their sockets already.
-fn unaccepted(ns: &NetNs, v6: bool) -> usize {
+/// not yet accepted: Linux has made their sockets already. One reset since
+/// is still allocated but no longer hashed: counted only with `reset`.
+fn unaccepted(ns: &NetNs, v6: bool, reset: bool) -> usize {
     let mine: alloc::collections::BTreeSet<u64> = {
         let socks: Vec<Arc<InetSocket>> =
             ns.inet.lock().iter().filter_map(|w| w.upgrade()).collect();
@@ -272,6 +275,11 @@ fn unaccepted(ns: &NetNs, v6: bool) -> usize {
             .map(|(_, q)| {
                 (q.handles.iter())
                     .filter(|&&h| super::ListenQ::ready(&s.sockets, h))
+                    .filter(|&&h| {
+                        reset
+                            || s.sockets.get::<smoltcp::socket::tcp::Socket>(h).state()
+                                != smoltcp::socket::tcp::State::Closed
+                    })
                     .count()
             })
             .sum()
@@ -286,7 +294,7 @@ fn tcp_extra(ns: &NetNs) -> usize {
         .flatten()
         .filter(|r| r.state != TCP_FIN_WAIT2)
         .count();
-    left + unaccepted(ns, false) + unaccepted(ns, true)
+    left + unaccepted(ns, false, true) + unaccepted(ns, true, true)
 }
 
 fn rows(ns: &NetNs, stream: bool, v6: bool) -> Vec<Row> {

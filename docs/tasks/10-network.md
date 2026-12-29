@@ -42,5 +42,8 @@
   RAW, RAWv6 and PACKET (`sockstatn`); netlink sockets count unbound too.
   TCP connections not yet accepted, and orphans but in FIN_WAIT2, count in
   "sockets: used", TCP inuse and alloc and /proc/net/protocols
-  (`sockstattcp`).
+  (`sockstattcp`); one reset before it is accepted leaves inuse. FIN_WAIT2
+  orphans are always left out, as with Linux's default tcp_fin_timeout
+  (Linux keeps them when the wait is over 60 s), and /proc/net/tcp still
+  doesn't list connections not yet accepted.
 - [ ] The other /proc/net files tracked in task 112.
