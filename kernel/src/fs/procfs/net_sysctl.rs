@@ -270,6 +270,10 @@ fn store(path: &str, new: String) -> KResult<()> {
         let on = ns.sysctl_ints(path, [0]) != [0];
         ns.with(|s| s.iface.keep_from_reset(on));
     }
+    if path == "ipv4/tcp_window_scaling" {
+        let on = ns.sysctl_ints(path, [1]) != [0];
+        ns.with(|s| s.set_win_scaling(on));
+    }
     if path == "ipv4/tcp_timestamps" {
         ns.with(|s| {
             let on = ns.sysctl_ints(path, [1]) != [0];
