@@ -31,7 +31,7 @@ static void show(const char *w, void *req, int len) {
       if (h->nlmsg_type == NLMSG_DONE) { flush(); printf(" done len %u flags %x val %d\n", h->nlmsg_len, h->nlmsg_flags, *(int *)NLMSG_DATA(h)); done = 1; break; }
       if (h->nlmsg_type == NLMSG_ERROR) { flush(); printf(" error %d flags %x\n", *(int *)NLMSG_DATA(h), h->nlmsg_flags); done = 1; break; }
       struct netlink_diag_msg *m = NLMSG_DATA(h); char who[16];
-      if (m->ndiag_ino == self) strcpy(who, "self"); else if (m->ndiag_ino == 0) strcpy(who, "kernel"); else { int id = ino_id(m->ndiag_ino); if (id < 0) continue; snprintf(who, 16, "#%d", id); }
+      if (m->ndiag_ino == self) strcpy(who, "self"); else { int id = ino_id(m->ndiag_ino); if (id > 0) snprintf(who, 16, "#%d", id); else if (m->ndiag_portid == 0 && m->ndiag_ino) strcpy(who, "kernel"); else continue; }
       if (m->ndiag_protocol != NETLINK_ROUTE && m->ndiag_protocol != NETLINK_SOCK_DIAG) continue;
       endmsg(); out("  type %d flags %x len %u fam %d ty %d proto %d state %d port %s dport %s dgroup %u %s cookie %s\n", h->nlmsg_type, h->nlmsg_flags, h->nlmsg_len, m->ndiag_family, m->ndiag_type, m->ndiag_protocol, m->ndiag_state, port(m->ndiag_portid), port(m->ndiag_dst_portid), m->ndiag_dst_group, who, (m->ndiag_cookie[0] || m->ndiag_cookie[1]) ? "set" : "0");
       int al = h->nlmsg_len - NLMSG_LENGTH(sizeof *m);
@@ -57,6 +57,9 @@ int main(void) {
   { int one = 1; int o[] = {NETLINK_PKTINFO, NETLINK_NO_ENOBUFS, NETLINK_CAP_ACK, NETLINK_EXT_ACK, NETLINK_GET_STRICT_CHK, NETLINK_BROADCAST_ERROR, NETLINK_LISTEN_ALL_NSID}; for (int i = 0; i < 7; i++) setsockopt(d, SOL_NETLINK, o[i], &one, 4); }
   int e = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); note(e); struct sockaddr_nl se = {AF_NETLINK, 0, 4321, 0}; printf("bind e %d\n", bind(e, (void *)&se, sizeof se)); struct sockaddr_nl k = {AF_NETLINK, 0, 0, 0}; printf("connect e %d\n", connect(e, (void *)&k, sizeof k));
   int f = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); note(f); printf("connect f %d\n", connect(f, (void *)&k, sizeof k));
+  int gs = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); note(gs); struct sockaddr_nl kg = {AF_NETLINK, 0, 0, 1 << 3}; printf("connect g %d\n", connect(gs, (void *)&kg, sizeof kg));
+  { struct sockaddr_nl pa = {0}; socklen_t pl = sizeof pa; int r = getpeername(gs, (void *)&pa, &pl); printf("peer g %d pid %u groups %x\n", r, pa.nl_pid, pa.nl_groups); }
+  int h = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); note(h); printf("connect h %d\n", connect(h, (void *)&k, sizeof k)); struct sockaddr un = {AF_UNSPEC}; printf("disconnect h %d\n", connect(h, &un, sizeof un));
   struct { struct nlmsghdr h; struct netlink_diag_req r; char pad[32]; } q;
 #define REQ(flags, proto, show_) memset(&q, 0, sizeof q); q.h = (struct nlmsghdr){sizeof(struct nlmsghdr) + sizeof(struct netlink_diag_req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | (flags), 3, 0}; q.r.sdiag_family = AF_NETLINK; q.r.sdiag_protocol = proto; q.r.ndiag_show = show_
   REQ(NLM_F_DUMP, NDIAG_PROTO_ALL, 0); show("all, nothing shown", &q, q.h.nlmsg_len);

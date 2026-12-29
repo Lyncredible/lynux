@@ -1226,6 +1226,24 @@ fn netlink(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done
     let mut socks = super::netlink::diag_socks(ns.id);
     socks.retain(|(_, d)| want == 255 || d.proto == want);
     socks.sort_by_key(|(_, d)| (d.proto, d.pid));
+    // The kernel's sockets come first: SOCK_DGRAM, port 0, no groups.
+    for (proto, ino, cookie) in super::netlink::kernel_socks(ns.id) {
+        if want != 255 && proto != want {
+            continue;
+        }
+        let mut m = alloc::vec![AF_NETLINK, 2, proto, 7];
+        m.extend_from_slice(&[0u8; 12]);
+        m.extend_from_slice(&(ino as u32).to_le_bytes());
+        m.extend_from_slice(&(cookie as u32).to_le_bytes());
+        m.extend_from_slice(&((cookie >> 32) as u32).to_le_bytes());
+        if show & 1 != 0 {
+            attr(&mut m, 0, &[0u8; 36]); // NETLINK_DIAG_MEMINFO
+        }
+        if show & 8 != 0 {
+            attr(&mut m, 4, &0u32.to_le_bytes()); // NETLINK_DIAG_FLAGS
+        }
+        out.push(msg(h.ty, NLM_F_MULTI, h, &m));
+    }
     let mut rows: Vec<(u8, bool, usize)> = Vec::new();
     for (k, (_, d)) in socks.iter().enumerate() {
         if d.pid != 0 {
@@ -1239,7 +1257,7 @@ fn netlink(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done
     for (_, _, k) in rows {
         let (s, d) = &socks[k];
         // struct netlink_diag_msg
-        let mut m = alloc::vec![AF_NETLINK, d.ty, d.proto, if d.connected { 1 } else { 7 }];
+        let mut m = alloc::vec![AF_NETLINK, d.ty, d.proto, d.state];
         m.extend_from_slice(&d.pid.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes()); // dst_portid: the kernel
         m.extend_from_slice(&d.dst_group.to_le_bytes());

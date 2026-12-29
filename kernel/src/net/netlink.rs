@@ -222,7 +222,7 @@ static SOCKS: SpinLock<Vec<alloc::sync::Weak<NetlinkSocket>>> = SpinLock::new(Ve
 pub struct Diag {
     pub ty: u8,
     pub proto: u8,
-    pub connected: bool,
+    pub state: u8,
     pub pid: u32,
     pub dst_group: u32,
     pub ino: u64,
@@ -249,13 +249,13 @@ pub fn diag_socks(net_id: u64) -> Vec<(Arc<NetlinkSocket>, Diag)> {
             Diag {
                 ty: s.ty as u8,
                 proto: s.proto as u8,
-                connected: i.connected,
+                state: i.state,
                 pid: i.pid,
                 dst_group: i.dst_group,
                 ino: s.ino,
                 groups: i.groups,
                 group_set: i.group_set,
-                flags: (i.dumping || !i.later.is_empty()) as u32
+                flags: (i.dumping != 0 || !i.later.is_empty()) as u32
                     | on(NETLINK_PKTINFO) << 1
                     | on(NETLINK_BROADCAST_ERROR) << 2
                     | on(NETLINK_NO_ENOBUFS) << 3
@@ -266,6 +266,20 @@ pub fn diag_socks(net_id: u64) -> Vec<(Arc<NetlinkSocket>, Diag)> {
         v.push((s, d));
     }
     v
+}
+
+/// The kernel's own socket of each protocol in a namespace, as netlink_diag
+/// lists it: (protocol, inode, cookie), given on first use.
+pub fn kernel_socks(net_id: u64) -> [(u8, u64, u64); 2] {
+    static KERNEL: SpinLock<alloc::collections::BTreeMap<(u64, u32), (u64, u64)>> =
+        SpinLock::new(alloc::collections::BTreeMap::new());
+    let mut k = KERNEL.lock();
+    [NETLINK_ROUTE, NETLINK_SOCK_DIAG].map(|p| {
+        let (ino, cookie) = *k
+            .entry((net_id, p))
+            .or_insert_with(|| (crate::fs::procfs_ino(), super::sockopt::new_cookie()));
+        (p as u8, ino, cookie)
+    })
 }
 
 /// /proc/net/netlink as Linux's netlink_seq_show: the kernel's rtnetlink
@@ -377,13 +391,14 @@ struct Inner {
     queued: usize,
     /// Bytes charged to datagrams not yet queued (mq_notify cookies).
     reserved: usize,
-    /// Connected to the kernel (NETLINK_CONNECTED), with the group sends go
-    /// to (ffs of the address's groups).
-    connected: bool,
+    /// sk_state: TCP_CLOSE (7) until a connect, then NETLINK_CONNECTED (1),
+    /// or NETLINK_UNCONNECTED (0) once disconnected with AF_UNSPEC.
+    state: u8,
+    /// The group sends go to (ffs of the connected address's groups).
     dst_group: u32,
-    /// A sock_diag request of this socket is being answered: with `later`,
+    /// sock_diag requests of this socket being answered: with `later`,
     /// netlink_diag's CB_RUNNING.
-    dumping: bool,
+    dumping: u32,
 }
 
 impl Inner {
@@ -437,9 +452,9 @@ impl NetlinkSocket {
                 group_set: false,
                 rx: VecDeque::new(),
                 later: VecDeque::new(),
-                connected: false,
+                state: 7,
                 dst_group: 0,
-                dumping: false,
+                dumping: 0,
                 overrun: false,
                 congested: false,
                 opts: 0,
@@ -637,9 +652,9 @@ impl NetlinkSocket {
                 let strict = opts & 1 << NETLINK_GET_STRICT_CHK != 0;
                 let res = match self.proto {
                     NETLINK_SOCK_DIAG => {
-                        self.inner.lock().dumping = true;
+                        self.inner.lock().dumping += 1;
                         let res = super::sockdiag::request(&self.ns, &h, &m[16..], &mut r);
-                        self.inner.lock().dumping = false;
+                        self.inner.lock().dumping -= 1;
                         res
                     }
                     _ => route(&self.ns, &h, &m[16..], strict, &mut r),
@@ -2105,14 +2120,19 @@ impl SocketOps for NetlinkSocket {
             // netlink_connect: AF_UNSPEC disconnects and binds nothing.
             SockAddr::Unspec => {
                 let mut i = self.inner.lock();
-                i.connected = false;
+                i.state = 0;
                 i.dst_group = 0;
                 Ok(())
             }
             SockAddr::Netlink(0, groups) => {
+                // Sending to a group needs NL_CFG_F_NONROOT_SEND, which
+                // neither protocol has.
+                if groups != 0 {
+                    admin(&self.ns).map_err(|_| EPERM)?;
+                }
                 let mut i = self.inner.lock();
                 self.bind_pid(&mut i, 0)?;
-                i.connected = true;
+                i.state = 1;
                 i.dst_group = if groups == 0 {
                     0
                 } else {
@@ -2187,7 +2207,9 @@ impl SocketOps for NetlinkSocket {
         Ok(SockAddr::Netlink(i.pid, i.groups as u32))
     }
     fn peername(&self) -> KResult<SockAddr> {
-        Ok(SockAddr::Netlink(0, 0))
+        // netlink_getname: the kernel, and the connected group as a mask.
+        let g = self.inner.lock().dst_group;
+        Ok(SockAddr::Netlink(0, if g == 0 { 0 } else { 1 << (g - 1) }))
     }
     fn filter(&self) -> Option<&super::filter::SockFilter> {
         Some(&self.filter)

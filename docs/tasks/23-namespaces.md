@@ -144,11 +144,15 @@ the added address).
   another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
 - [x] Netlink sockets over sock_diag (netlink_diag, for `ss -A netlink`):
-  dumps of one protocol or all, bound sockets then group members (a bound
-  member comes twice, as Linux 7.0), with GROUPS, MEMINFO and FLAGS
-  (CB_RUNNING while a dump is under way); a protocol of 32 or more ends the
-  dump with ENOENT, a lookup or SOCK_DESTROY is EOPNOTSUPP. Connecting with
-  AF_UNSPEC now disconnects without binding, as on Linux.
+  dumps of one protocol or all: the kernel's own sockets, bound sockets,
+  then group members (a bound member comes twice, as Linux 7.0), with
+  GROUPS, MEMINFO and FLAGS (CB_RUNNING while a dump is under way); a
+  protocol of 32 or more ends the dump with ENOENT, a lookup or SOCK_DESTROY
+  is EOPNOTSUPP. Connecting with AF_UNSPEC disconnects without binding
+  (state NETLINK_UNCONNECTED), connecting with groups needs CAP_NET_ADMIN,
+  and getpeername gives the connected group, as on Linux. Limits: a
+  connected group isn't sent to, and connecting to a user port is
+  ECONNREFUSED.
 - [x] Packet sockets over sock_diag (packet_diag, for `ss -0`): dumps with
   INFO, MCLIST (newest first), RX_RING, FANOUT, UID, MEMINFO and FILTER
   (classic programs, for CAP_NET_ADMIN); a protocol is EINVAL, a lookup or
