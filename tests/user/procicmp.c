@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -33,6 +35,8 @@ static void dump(const char *f) {
   }
   qsort(rows, nr, sizeof *rows, cmp); for (int i = 0; i < nr; i++) { fputs(rows[i], stdout); free(rows[i]); }
   fclose(p); }
+static int blocked; static int blocked_ret, blocked_err;
+static void *reader(void *x) { (void)x; char b[64]; blocked_ret = recv(blocked, b, 64, 0); blocked_err = errno; return 0; }
 int main(void) {
   setvbuf(stdout, 0, _IOLBF, 0);
   { int f = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY); if (write(f, "0 2147483647", 12) != 12) puts("range not set"); close(f); }
@@ -55,6 +59,14 @@ int main(void) {
   { struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(i, (void *)&me, &ml); printf("i port %s\n", me.sin_port ? "set" : "0"); }
   int j = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(j); { char x[8]; int r = recv(j, x, 8, MSG_DONTWAIT); printf("recv j %d %s\n", r, r < 0 ? strerror(errno) : ""); struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(j, (void *)&me, &ml); printf("j port %s\n", me.sin_port ? "set" : "0"); }
   int k = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); note(k); struct sockaddr_in sk = {AF_INET, htons(0x55)}; printf("bind k %d\n", bind(k, (void *)&sk, sizeof sk)); printf("connect k %d\n", connect(k, (void *)&to, sizeof to)); printf("disconnect k %d\n", connect(k, &un, sizeof un));
+  // Replies that came stay readable after a disconnect.
+  { int m = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); connect(m, (void *)&to, sizeof to); struct icmphdr e4 = {ICMP_ECHO, 0, 0, {{0, htons(2)}}}; char q[64] = {0}; memcpy(q, &e4, sizeof e4); send(m, q, 64, 0); usleep(200000);
+    printf("disconnect m %d\n", connect(m, &un, sizeof un)); printf("recv m %zd\n", recv(m, q, 64, MSG_DONTWAIT)); int r = recv(m, q, 64, MSG_DONTWAIT); printf("recv m again %d %s\n", r, r < 0 ? strerror(errno) : ""); close(m); }
+  // A receive waiting while another thread disconnects.
+  { blocked = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); connect(blocked, (void *)&to, sizeof to); struct timeval tv = {0, 400000}; setsockopt(blocked, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    pthread_t t; pthread_create(&t, 0, reader, 0); usleep(100000); printf("disconnect blocked %d\n", connect(blocked, &un, sizeof un));
+    int o = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); connect(o, (void *)&to, sizeof to); struct icmphdr e4 = {ICMP_ECHO, 0, 0, {{0, htons(3)}}}; char q[64] = {0}; memcpy(q, &e4, sizeof e4); send(o, q, 64, 0);
+    pthread_join(t, 0); printf("blocked recv %d %s\n", blocked_ret, blocked_ret < 0 ? strerror(blocked_err) : ""); close(o); close(blocked); }
   dump("/proc/net/icmp"); dump("/proc/net/icmp6");
   { FILE *p = fopen("/proc/net/protocols", "r"); char l[512]; while (p && fgets(l, sizeof l, p)) if (!strncmp(l, "PING", 4)) { char n[16]; int sz, cnt; sscanf(l, "%15s %d %d", n, &sz, &cnt); printf("protocols %s %d\n", n, cnt); } if (p) fclose(p); }
   close(h); close(i); close(j); close(k);
