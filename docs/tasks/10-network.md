@@ -46,5 +46,8 @@
   orphans are always left out, as with Linux's default tcp_fin_timeout
   (Linux keeps them when the wait is over 60 s).
 - [x] Connections not yet accepted are listed in /proc/net/tcp(6) and
-  sock_diag dumps with inode 0 and the listener's owner (`proctcpq`).
+  sock_diag dumps with inode 0 and the listener's owner (`proctcpq`). A
+  lookup finds one before its listener, and SOCK_DESTROY resets it, with
+  ECONNABORTED for the program that accepts it. Their diag replies have
+  only the head (no tcp_info), and half-open handshakes aren't listed.
 - [ ] The other /proc/net files tracked in task 112.

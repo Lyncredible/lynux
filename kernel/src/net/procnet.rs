@@ -223,6 +223,14 @@ pub(super) fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
 /// Established connections waiting in the backlogs of a family's listeners:
 /// Linux lists their sockets with inode 0 and the listener's owner.
 pub(super) fn backlog(ns: &NetNs, v6: bool) -> Vec<Row> {
+    backlog_handles(ns, v6)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// `backlog`, with each connection's smoltcp socket.
+pub(super) fn backlog_handles(ns: &NetNs, v6: bool) -> Vec<(Row, smoltcp::iface::SocketHandle)> {
     use smoltcp::socket::tcp::Socket;
     let mine: alloc::collections::BTreeMap<u64, u32> = {
         let socks: Vec<Arc<InetSocket>> =
@@ -253,7 +261,7 @@ pub(super) fn backlog(ns: &NetNs, v6: bool) -> Vec<Row> {
                 else {
                     continue;
                 };
-                rows.push(Row {
+                let row = Row {
                     local,
                     remote,
                     state,
@@ -262,7 +270,8 @@ pub(super) fn backlog(ns: &NetNs, v6: bool) -> Vec<Row> {
                     uid,
                     ino: 0,
                     left: None,
-                });
+                };
+                rows.push((row, h));
             }
         }
         rows

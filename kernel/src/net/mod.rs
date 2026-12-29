@@ -1191,6 +1191,20 @@ impl Stack {
         self.ends.push_back((k, how));
     }
 
+    /// SOCK_DESTROY of a connection not yet accepted (tcp_abort): reset, and
+    /// ECONNABORTED for the program that accepts it.
+    pub(crate) fn abort_child(&mut self, h: SocketHandle) {
+        let t = self.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
+        let (Some(local), Some(remote)) = (t.local_endpoint(), t.remote_endpoint()) else {
+            return;
+        };
+        t.abort();
+        self.note_end(
+            (remote.addr, remote.port, local.port),
+            TcpEnd::Error(crate::errno::ECONNABORTED),
+        );
+    }
+
     /// How the connection (remote endpoint, local port) ended, if seen.
     pub(crate) fn tcp_end(&self, remote: smoltcp::wire::IpEndpoint, port: u16) -> Option<TcpEnd> {
         let k = (remote.addr, remote.port, port);

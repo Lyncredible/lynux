@@ -507,6 +507,8 @@ struct Gone {
     head: Head,
     tw: bool,
     shutdown: u8,
+    /// One not yet accepted: its smoltcp socket, live.
+    child: Option<smoltcp::iface::SocketHandle>,
 }
 
 fn gone(ns: &NetNs, v6: bool) -> Vec<Gone> {
@@ -523,7 +525,7 @@ fn gone(ns: &NetNs, v6: bool) -> Vec<Gone> {
     };
     let mut all = Vec::new();
     // Not yet accepted: open both ways, their program not yet known.
-    for r in super::procnet::backlog(ns, v6) {
+    for (r, h) in super::procnet::backlog_handles(ns, v6) {
         all.push(Gone {
             head: Head {
                 v6,
@@ -540,7 +542,9 @@ fn gone(ns: &NetNs, v6: bool) -> Vec<Gone> {
                 ino: 0,
             },
             tw: false,
-            shutdown: 0,
+            // The peer's FIN has come (CLOSE_WAIT): RCV_SHUTDOWN.
+            shutdown: (r.state == 8) as u8,
+            child: Some(h),
         });
     }
     for r in orphans(ns, v6).iter().chain(time_waits(ns, v6).iter()) {
@@ -564,6 +568,7 @@ fn gone(ns: &NetNs, v6: bool) -> Vec<Gone> {
             tw,
             // Closed by its program.
             shutdown: 3,
+            child: None,
         });
     }
     all
@@ -756,6 +761,13 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
         }
         best.map(|(_, s, c)| (s, c))
     };
+    let full_ok = |found: (Arc<InetSocket>, u64)| {
+        if cookie_ok(found.1) {
+            Ok(Found::Full(found.0))
+        } else {
+            Err(stale)
+        }
+    };
     let found = match tcp {
         // Not a socket only bound: Linux keeps those in the bind hash alone.
         true => pick(&|f| {
@@ -765,21 +777,18 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
                 && same(f.head.local.addr, me.addr)
                 && same(f.head.remote.addr, peer.addr)
                 && dev_ok(f)
-        })
-        .or_else(|| pick(&|f| f.d.state == TCP_LISTEN && local_ok(f))),
+        }),
         false => pick(&|f| {
             local_ok(f)
                 && (!remote_set(f) || same(f.head.remote.addr, peer.addr))
                 && (f.head.remote.port == 0 || f.head.remote.port == peer.port)
         }),
     };
-    if let Some((s, cookie)) = found {
-        return if cookie_ok(cookie) {
-            Ok(Found::Full(s))
-        } else {
-            Err(stale)
-        };
+    if let Some(f) = found {
+        return full_ok(f);
     }
+    // inet_lookup: the established table (connections not yet accepted,
+    // orphans and those in TIME-WAIT among them) before the listeners.
     if tcp {
         let mut g = gone(ns, v6);
         if !v6 {
@@ -797,6 +806,9 @@ fn find(ns: &NetNs, r: &Req, as_tcp: bool) -> KResult<Found> {
             } else {
                 Err(stale)
             };
+        }
+        if let Some(f) = pick(&|f| f.d.state == TCP_LISTEN && local_ok(f)) {
+            return full_ok(f);
         }
     }
     Err(ENOENT)
@@ -828,6 +840,14 @@ fn destroy(ns: &NetNs, r: &Req) -> KResult<()> {
         // A connection in TIME-WAIT or waiting for a FIN is dropped; other
         // orphans are dead already, which tcp_abort leaves.
         Found::Gone(g) if g.tw => ns.with(|s| s.forget_time_wait(g.head.local, g.head.remote)),
+        // One not yet accepted is reset, if it is still waiting: its
+        // program will find it closed.
+        Found::Gone(Gone { child: Some(h), .. }) => ns.with(|s| {
+            let waiting = s.listen_q.values().any(|q| q.handles.contains(&h));
+            if waiting {
+                s.abort_child(h);
+            }
+        }),
         Found::Gone(_) => {}
     }
     Ok(())
