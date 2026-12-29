@@ -69,6 +69,9 @@ pub struct Ring {
     head: u32,
     // V3.
     tov_ns: u64,
+    /// tp_sizeof_priv and tp_feature_req_word, for sock_diag.
+    priv_size: u32,
+    features: u32,
     first_off: u32,
     /// Where the next packet goes in the current block (from its start).
     blk_off: u32,
@@ -115,10 +118,10 @@ impl Ring {
         if block_size == 0 || !(block_size as u64).is_multiple_of(PAGE) {
             return Err(EINVAL);
         }
-        let (tov, priv_size) = if ver == TPACKET_V3 {
-            (w(16), w(20))
+        let (tov, priv_size, features) = if ver == TPACKET_V3 {
+            (w(16), w(20), w(24))
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         if ver == TPACKET_V3 && priv_size as u64 >= block_size as u64 - BLK_HDR as u64 {
             return Err(EINVAL);
@@ -165,6 +168,8 @@ impl Ring {
             reserve,
             head: 0,
             tov_ns: if tov == 0 { DEFAULT_TOV_MS } else { tov as u64 } * 1_000_000,
+            priv_size,
+            features,
             first_off: (BLK_HDR + priv_size).next_multiple_of(8),
             blk_off: 0,
             pkts: 0,
@@ -179,6 +184,30 @@ impl Ring {
             r.open_block(0);
         }
         Ok(Some(r))
+    }
+
+    /// struct packet_diag_ring: the request, V3's own fields 0 before V3.
+    pub fn diag(&self) -> [u32; 7] {
+        let v3 = self.ver == TPACKET_V3;
+        let tmo = if v3 {
+            (self.tov_ns / 1_000_000) as u32
+        } else {
+            0
+        };
+        let (sp, ft) = if v3 {
+            (self.priv_size, self.features)
+        } else {
+            (0, 0)
+        };
+        [
+            self.block_size,
+            self.block_nr,
+            self.frame_size,
+            self.frame_nr,
+            tmo,
+            sp,
+            ft,
+        ]
     }
 
     pub fn size(&self) -> u64 {

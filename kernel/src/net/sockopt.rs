@@ -185,6 +185,12 @@ impl Default for Opts {
     }
 }
 
+/// A socket cookie not yet given (sock_gen_cookie).
+pub(super) fn new_cookie() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Opts {
     /// SO_RCVBUF: as set, or the one it was made with (not for TCP).
     pub(super) fn rcvbuf(&self) -> usize {
@@ -310,12 +316,11 @@ impl Opts {
     }
     /// SO_COOKIE: unique, given on first use.
     fn cookie(&self) -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let c = self.cookie.load(Ordering::Relaxed);
         if c != 0 {
             return c;
         }
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let n = new_cookie();
         match self
             .cookie
             .compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed)
