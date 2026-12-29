@@ -136,9 +136,13 @@ const RCVBUF: usize = 212992;
 /// Port ids in use: (namespace, protocol, port id).
 static PORTS: SpinLock<BTreeSet<(u64, u32, u32)>> = SpinLock::new(BTreeSet::new());
 
-/// How many netlink sockets namespace `net_id` has (bound ones).
+/// How many netlink sockets namespace `net_id` has, bound or not.
 pub fn count(net_id: u64) -> usize {
-    PORTS.lock().iter().filter(|p| p.0 == net_id).count()
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<NetlinkSocket>> = SOCKS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all.iter().filter(|s| s.ns.id == net_id).count();
+    drop(all);
+    n
 }
 
 const SOL_NETLINK: i32 = 270;
