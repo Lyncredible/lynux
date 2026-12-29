@@ -44,6 +44,7 @@
   "sockets: used", TCP inuse and alloc and /proc/net/protocols
   (`sockstattcp`); one reset before it is accepted leaves inuse. FIN_WAIT2
   orphans are always left out, as with Linux's default tcp_fin_timeout
-  (Linux keeps them when the wait is over 60 s), and /proc/net/tcp still
-  doesn't list connections not yet accepted.
+  (Linux keeps them when the wait is over 60 s).
+- [x] Connections not yet accepted are listed in /proc/net/tcp(6) and
+  sock_diag dumps with inode 0 and the listener's owner (`proctcpq`).
 - [ ] The other /proc/net files tracked in task 112.

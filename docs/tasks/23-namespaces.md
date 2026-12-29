@@ -183,8 +183,8 @@ the added address).
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, no notices of destroyed sockets (`ss -E`), and the
   caller's credentials are checked, not the opener's.
-- Limits: connections waiting in a listen backlog are not listed; no
-  /proc/net/netstat or snmp6.
+- Limits: no /proc/net/netstat or snmp6. Connections waiting in a listen
+  backlog are listed (task 10), with only their head.
 
 Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag`, `packetdiag`,
 `nldiag` (C; also pass on real Linux, the last five with its diag modules), `ns-tools` (`ss -tlnp`

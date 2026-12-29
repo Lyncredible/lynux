@@ -500,8 +500,9 @@ impl Full<'_> {
     }
 }
 
-/// A socket without its program: an orphan, or one in TIME-WAIT. Those in
-/// FIN-WAIT-2 or TIME-WAIT are timewait sockets, with only their head.
+/// A socket without its program: one not yet accepted, an orphan, or one in
+/// TIME-WAIT. Those in FIN-WAIT-2 or TIME-WAIT are timewait sockets, with
+/// only their head.
 struct Gone {
     head: Head,
     tw: bool,
@@ -521,6 +522,27 @@ fn gone(ns: &NetNs, v6: bool) -> Vec<Gone> {
         x ^ (r.local.port as u64) << 16 ^ r.remote.port as u64
     };
     let mut all = Vec::new();
+    // Not yet accepted: open both ways, their program not yet known.
+    for r in super::procnet::backlog(ns, v6) {
+        all.push(Gone {
+            head: Head {
+                v6,
+                state: r.state,
+                timer: 0,
+                expires: 0,
+                local: r.local,
+                remote: r.remote,
+                ifindex: 0,
+                cookie: cookie(&r),
+                rq: r.rx as u32,
+                wq: r.tx as u32,
+                uid: r.uid,
+                ino: 0,
+            },
+            tw: false,
+            shutdown: 0,
+        });
+    }
     for r in orphans(ns, v6).iter().chain(time_waits(ns, v6).iter()) {
         let tw = r.left.is_some() || r.state == TCP_FIN_WAIT2;
         let expires = r.left.unwrap_or(if tw { 60_000 } else { 0 }) as u32;
