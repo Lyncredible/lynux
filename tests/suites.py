@@ -34617,6 +34617,7 @@ def register(test):
         'recv m again -1 Resource temporarily unavailable',
         'disconnect blocked 0',
         'blocked recv -1 Resource temporarily unavailable',
+        'o recv 64',
         '/proc/net/icmp',
         '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops             ',
         ' 00000000:0055 00000000:0000 07 00000000:00000000 00:00000000 00000000 uid 0 timeout 0 #10 ref 2 drops 0 | len 128',

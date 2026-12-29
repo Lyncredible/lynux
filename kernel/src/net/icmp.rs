@@ -279,7 +279,6 @@ impl IcmpSocket {
         if q.is_empty() {
             self.pull(&st, &mut q);
         }
-        drop(st);
         if peek {
             q.front().cloned()
         } else {
@@ -339,6 +338,12 @@ impl IcmpSocket {
                     false => self.ns.iif(self.ns.is_local(g.src)),
                 };
                 g.sum = Some(sum32(&data));
+                // At most a receive buffer's worth waits (sock_queue_rcv_skb
+                // drops past sk_rcvbuf), counted here in bytes of replies.
+                let queued: usize = q.iter().map(|r| r.0.len()).sum();
+                if queued + data.len() > self.timeouts.opts.rcvbuf() {
+                    continue;
+                }
                 q.push_back((data, g));
             }
         }
@@ -692,8 +697,9 @@ impl SocketOps for IcmpSocket {
         wait(self.timeouts.send.deadline(), || {
             // Held, so that a disconnect can't take the smoltcp socket away;
             // one taken while waiting drops the packet.
+            // The identifier too: the slot may be ours again with another.
             let st = self.st.lock();
-            if st.handle != Some(h) {
+            if st.handle != Some(h) || st.ident != ident {
                 return Some(Ok(buf.len()));
             }
             self.ns

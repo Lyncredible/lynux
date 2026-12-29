@@ -65,8 +65,11 @@ int main(void) {
   // A receive waiting while another thread disconnects.
   { blocked = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); connect(blocked, (void *)&to, sizeof to); struct timeval tv = {0, 400000}; setsockopt(blocked, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     pthread_t t; pthread_create(&t, 0, reader, 0); usleep(100000); printf("disconnect blocked %d\n", connect(blocked, &un, sizeof un));
+    // Another kind of socket where its smoltcp socket was.
+    int u = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in ul = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}; bind(u, (void *)&ul, sizeof ul);
     int o = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); connect(o, (void *)&to, sizeof to); struct icmphdr e4 = {ICMP_ECHO, 0, 0, {{0, htons(3)}}}; char q[64] = {0}; memcpy(q, &e4, sizeof e4); send(o, q, 64, 0);
-    pthread_join(t, 0); printf("blocked recv %d %s\n", blocked_ret, blocked_ret < 0 ? strerror(blocked_err) : ""); close(o); close(blocked); }
+    pthread_join(t, 0); printf("blocked recv %d %s\n", blocked_ret, blocked_ret < 0 ? strerror(blocked_err) : "");
+    printf("o recv %zd\n", recv(o, q, 64, MSG_DONTWAIT)); close(o); close(u); close(blocked); }
   dump("/proc/net/icmp"); dump("/proc/net/icmp6");
   { FILE *p = fopen("/proc/net/protocols", "r"); char l[512]; while (p && fgets(l, sizeof l, p)) if (!strncmp(l, "PING", 4)) { char n[16]; int sz, cnt; sscanf(l, "%15s %d %d", n, &sz, &cnt); printf("protocols %s %d\n", n, cnt); } if (p) fclose(p); }
   close(h); close(i); close(j); close(k);
