@@ -145,6 +145,7 @@ const SOL_NETLINK: i32 = 270;
 const NETLINK_ADD_MEMBERSHIP: i32 = 1;
 const NETLINK_DROP_MEMBERSHIP: i32 = 2;
 const NETLINK_PKTINFO: i32 = 3;
+const NETLINK_BROADCAST_ERROR: i32 = 4;
 const NETLINK_NO_ENOBUFS: i32 = 5;
 const NETLINK_LISTEN_ALL_NSID: i32 = 8;
 const NETLINK_LIST_MEMBERSHIPS: i32 = 9;
@@ -216,6 +217,56 @@ pub(super) fn is_heard(net_id: u64, group: u32) -> bool {
 
 /// Every netlink socket, for /proc/net/netlink.
 static SOCKS: SpinLock<Vec<alloc::sync::Weak<NetlinkSocket>>> = SpinLock::new(Vec::new());
+
+/// What netlink_diag reports of a socket.
+pub struct Diag {
+    pub ty: u8,
+    pub proto: u8,
+    pub connected: bool,
+    pub pid: u32,
+    pub dst_group: u32,
+    pub ino: u64,
+    pub groups: u64,
+    /// The group set exists: a GROUPS attribute.
+    pub group_set: bool,
+    /// NDIAG_FLAG_*.
+    pub flags: u32,
+}
+
+/// The netlink sockets of namespace `net_id`, with what netlink_diag says
+/// of each.
+pub fn diag_socks(net_id: u64) -> Vec<(Arc<NetlinkSocket>, Diag)> {
+    // Dropped once the list is free: the last reference may be among them.
+    let all: Vec<Arc<NetlinkSocket>> = SOCKS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let mut v = Vec::new();
+    for s in all {
+        if s.ns.id != net_id {
+            continue;
+        }
+        let d = {
+            let i = s.inner.lock();
+            let on = |o: i32| (i.opts & 1 << o != 0) as u32;
+            Diag {
+                ty: s.ty as u8,
+                proto: s.proto as u8,
+                connected: i.connected,
+                pid: i.pid,
+                dst_group: i.dst_group,
+                ino: s.ino,
+                groups: i.groups,
+                group_set: i.group_set,
+                flags: (i.dumping || !i.later.is_empty()) as u32
+                    | on(NETLINK_PKTINFO) << 1
+                    | on(NETLINK_BROADCAST_ERROR) << 2
+                    | on(NETLINK_NO_ENOBUFS) << 3
+                    | on(NETLINK_LISTEN_ALL_NSID) << 4
+                    | on(NETLINK_CAP_ACK) << 5,
+            }
+        };
+        v.push((s, d));
+    }
+    v
+}
 
 /// /proc/net/netlink as Linux's netlink_seq_show: the kernel's rtnetlink
 /// socket, then the namespace's bound sockets by protocol and port id.
@@ -326,6 +377,13 @@ struct Inner {
     queued: usize,
     /// Bytes charged to datagrams not yet queued (mq_notify cookies).
     reserved: usize,
+    /// Connected to the kernel (NETLINK_CONNECTED), with the group sends go
+    /// to (ffs of the address's groups).
+    connected: bool,
+    dst_group: u32,
+    /// A sock_diag request of this socket is being answered: with `later`,
+    /// netlink_diag's CB_RUNNING.
+    dumping: bool,
 }
 
 impl Inner {
@@ -379,6 +437,9 @@ impl NetlinkSocket {
                 group_set: false,
                 rx: VecDeque::new(),
                 later: VecDeque::new(),
+                connected: false,
+                dst_group: 0,
+                dumping: false,
                 overrun: false,
                 congested: false,
                 opts: 0,
@@ -575,7 +636,12 @@ impl NetlinkSocket {
                 let mut r = Vec::new();
                 let strict = opts & 1 << NETLINK_GET_STRICT_CHK != 0;
                 let res = match self.proto {
-                    NETLINK_SOCK_DIAG => super::sockdiag::request(&self.ns, &h, &m[16..], &mut r),
+                    NETLINK_SOCK_DIAG => {
+                        self.inner.lock().dumping = true;
+                        let res = super::sockdiag::request(&self.ns, &h, &m[16..], &mut r);
+                        self.inner.lock().dumping = false;
+                        res
+                    }
                     _ => route(&self.ns, &h, &m[16..], strict, &mut r),
                 };
                 let dump = matches!(res, Ok(Done::Dump(..)));
@@ -2036,9 +2102,23 @@ impl SocketOps for NetlinkSocket {
     }
     fn connect(&self, addr: SockAddr, _nb: bool) -> KResult<()> {
         match addr {
-            SockAddr::Netlink(0, _) | SockAddr::Unspec => {
+            // netlink_connect: AF_UNSPEC disconnects and binds nothing.
+            SockAddr::Unspec => {
                 let mut i = self.inner.lock();
-                self.bind_pid(&mut i, 0)
+                i.connected = false;
+                i.dst_group = 0;
+                Ok(())
+            }
+            SockAddr::Netlink(0, groups) => {
+                let mut i = self.inner.lock();
+                self.bind_pid(&mut i, 0)?;
+                i.connected = true;
+                i.dst_group = if groups == 0 {
+                    0
+                } else {
+                    groups.trailing_zeros() + 1
+                };
+                Ok(())
             }
             SockAddr::Netlink(..) => Err(ECONNREFUSED),
             _ => Err(EINVAL),
