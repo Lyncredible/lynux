@@ -1018,19 +1018,39 @@ impl Stack {
             if matches!(t.state(), tcp::State::Listen | tcp::State::Closed) {
                 self.sockets.remove(h);
             } else {
+                // A handshake not yet done is a request sock: freed unheard.
+                let heard = of.heard && t.state() != tcp::State::SynReceived;
                 // inet_child_forget: tcp_disconnect, which keeps the source
                 // only if the listener was bound to it, and forgets the peer's
                 // port; its sequence moves past the peer's window.
                 let remote = t.remote_endpoint();
                 let window = t.info().remote_window as u32;
+                // Its path: lo's for a peer of ours.
+                let info = remote.map(|r| {
+                    let ours = matches!(r.addr, IpAddress::Ipv4(a) if a.is_loopback())
+                        || self.iface.has_ip_addr(r.addr);
+                    let pmtu = if ours { 65535 } else { 1500 };
+                    let hdr = if r.addr.version() == smoltcp::wire::IpVersion::Ipv6 {
+                        60
+                    } else {
+                        40
+                    };
+                    tcpinfo::disconnected(tcpinfo::connection(
+                        tcp::State::Closed,
+                        &t.info(),
+                        pmtu,
+                        hdr,
+                        now(),
+                    ))
+                });
                 t.abort();
-                if let Some(r) = remote {
+                if let Some(r) = remote.filter(|_| heard) {
                     let n = sockdiag::GoneNote {
                         remote: smoltcp::wire::IpEndpoint::new(r.addr, 0),
                         cookie: sockopt::new_cookie(),
                         ..of.clone()
                     };
-                    self.gone.push(n.message(7, 0, window + 2, None));
+                    self.gone.push(n.message(7, 0, window + 2, info));
                 }
                 self.orphan(h, Vec::new(), (0, false), None); // until the RST is out
             }

@@ -96,10 +96,12 @@ pub(crate) struct GoneNote {
     pub hdr: u32,
     /// TCP: the peer's FIN came, which counts in rcv_nxt.
     pub fin: bool,
+    /// Someone was in its group as it closed (sock_diag_has_destroy_listeners).
+    pub heard: bool,
 }
 
 /// SKNLGRP_INET_TCP_DESTROY and those after it.
-fn gone_group(v6: bool, stream: bool) -> u32 {
+pub(super) fn gone_group(v6: bool, stream: bool) -> u32 {
     1 + (!stream) as u32 + 2 * v6 as u32
 }
 

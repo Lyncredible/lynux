@@ -217,6 +217,18 @@ fn deliver(net_id: u64, proto: u32, group: u32, d: &[u8], echo: Option<u32>) {
     }
 }
 
+/// Whether a socket of the namespace is in sock_diag's `group`.
+pub(super) fn diag_heard(net_id: u64, group: u32) -> bool {
+    // Dropped once the list is free: the last reference may be among them.
+    let socks: Vec<_> = SOCKS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    socks.iter().any(|s| {
+        s.ns.id == net_id && s.proto == NETLINK_SOCK_DIAG && {
+            let i = s.inner.lock();
+            i.pid != 0 && i.groups & 1 << (group - 1) != 0
+        }
+    })
+}
+
 /// Whether a socket of the namespace is in rtnetlink's `group`.
 pub(super) fn is_heard(net_id: u64, group: u32) -> bool {
     // Dropped once the list is free: the last reference may be among them.
@@ -2125,14 +2137,16 @@ impl SocketOps for NetlinkSocket {
         }
         self.inner.lock().group_set |= groups != 0;
         let groups = (groups as u64 & ((1u64 << self.ngroups()) - 1)) as u32;
+        // Bound already (also by a send): only to the same port id, checked
+        // before rtnetlink_bind's.
+        let bound = self.inner.lock().pid;
+        if bound != 0 && pid != bound {
+            return Err(EINVAL);
+        }
         if self.proto == NETLINK_ROUTE && groups as u64 & RTNLGRP_ADMIN != 0 {
             admin(&self.ns)?;
         }
         let mut i = self.inner.lock();
-        // Bound already (also by a send): only to the same port id.
-        if i.pid != 0 && pid != i.pid {
-            return Err(EINVAL);
-        }
         self.bind_pid(&mut i, pid)?;
         // The groups past 32 are only joined one by one.
         i.groups = i.groups >> 32 << 32 | groups as u64;

@@ -186,15 +186,18 @@ the added address).
   The message is inet_diag_handler_get_info's: state CLOSE (a connected
   UDP socket stays ESTABLISHED), no inode or uid, the protocol and TCP's
   TCP_INFO. A zero linger and a listener's connections not yet accepted are
-  disconnected first (the source kept only if bound, no peer port, the
-  send queue past the peer's window); unread data closes as it was. Binding
-  a bound netlink socket again to another port id is EINVAL.
+  disconnected first (the source kept only if bound, also by the listener,
+  no peer port, no options agreed, the send queue past the peer's window);
+  unread data closes as it was. A socket disconnected before (connect to
+  AF_UNSPEC) tells of that connection; after SOCK_DESTROY, of the whole
+  connection. Handshakes not yet done tell nothing. Binding a bound netlink
+  socket again to another port id is EINVAL.
 - Limits on destroy notices: UDP's queue is counted in bytes, not memory
   (Linux: 960 for a short datagram); a disconnect moves the send queue
   past the peer's window now, not its largest; a FIN counts in rcv_nxt even
-  if the program read the end; connections not yet accepted that were
-  already reset, raw, ping and UDP-Lite sockets tell nothing (Linux: only
-  the last three).
+  if the program read the end; an orphan tells as it waits for the FIN even
+  when tcp_fin_timeout is over 60 s (Linux keeps it longer); connections
+  not yet accepted that were already reset tell nothing.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, and the caller's credentials are checked, not the

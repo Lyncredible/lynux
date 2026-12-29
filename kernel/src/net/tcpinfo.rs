@@ -76,6 +76,13 @@ pub fn unused() -> Vec<u8> {
 
 /// A connection, whose path carries `pmtu` with `hdr` octets of IP and TCP
 /// headers.
+/// As tcp_disconnect leaves it: the options the peer agreed to are gone.
+pub fn disconnected(mut v: Vec<u8>) -> Vec<u8> {
+    v[5] = 0; // tcpi_options
+    v[6] = 0; // tcpi_snd_wscale, tcpi_rcv_wscale
+    v
+}
+
 pub fn connection(s: State, i: &Info, pmtu: u32, hdr: u32, now: Instant) -> Vec<u8> {
     let st = &i.stats;
     let mut o = Out::new(state(s));

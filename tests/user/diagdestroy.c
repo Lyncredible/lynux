@@ -33,7 +33,7 @@ static void drain(int n, const char *w) {
       for (struct nlattr *a = (void *)(m + 1); al >= (int)sizeof *a && a->nla_len >= sizeof *a && a->nla_len <= al; al -= NLA_ALIGN(a->nla_len), a = (void *)((char *)a + NLA_ALIGN(a->nla_len))) {
         unsigned char *d = (void *)(a + 1); printf(" %d/%d", a->nla_type, a->nla_len - 4);
         if (a->nla_type == 10) printf("=%d", d[0]);
-        if (a->nla_type == 2) printf("(st %d ca %d opt %x)", d[0], d[1], d[5]); }
+        if (a->nla_type == 2) { unsigned *u = (void *)d; printf("(st %d ca %d opt %x pmtu %u advmss %u)", d[0], d[1], d[5], u[15], u[21]); } }
       printf("\n"); } } }
 int main(void) {
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -66,6 +66,37 @@ int main(void) {
     int c3 = socket(AF_INET, SOCK_STREAM, 0); connect(c3, (void *)&b, sizeof b); struct sockaddr_in cc; socklen_t ccl = sizeof cc; getsockname(c3, (void *)&cc, &ccl); ports[nport++] = ntohs(cc.sin_port);
     usleep(20000); close(l2); usleep(100000); drain(n, "listener with a child closed");
     close(c3); usleep(100000); drain(n, "reset client closed");
+  }
+  // Connections that end before the close.
+  {
+    int l4 = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in b = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}; bind(l4, (void *)&b, sizeof b); listen(l4, 8); socklen_t bl = sizeof b; getsockname(l4, (void *)&b, &bl); ports[nport++] = ntohs(b.sin_port);
+    int c[5], sv[5];
+    for (int i = 0; i < 5; i++) { c[i] = socket(AF_INET, SOCK_STREAM, 0); connect(c[i], (void *)&b, sizeof b); struct sockaddr_in x; socklen_t xl = sizeof x; getsockname(c[i], (void *)&x, &xl); ports[nport++] = ntohs(x.sin_port); sv[i] = accept(l4, 0, 0); }
+    usleep(20000); drain(n, "five pairs up");
+    struct sockaddr un = {AF_UNSPEC}; printf("disconnect %d\n", connect(c[0], &un, sizeof un)); usleep(20000); drain(n, "client disconnected");
+    close(c[0]); usleep(50000); drain(n, "disconnected client closed");
+    close(sv[0]); usleep(50000); drain(n, "its reset server closed");
+    // SOCK_DESTROY, then close.
+    {
+      struct { struct nlmsghdr h; struct inet_diag_req_v2 r; } q = {{sizeof q, SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, 7, 0}, {AF_INET, IPPROTO_TCP, 0, 0, ~0u}};
+      struct sockaddr_in x; socklen_t xl = sizeof x; getsockname(sv[1], (void *)&x, &xl); q.r.id.idiag_sport = x.sin_port; memcpy(q.r.id.idiag_src, &x.sin_addr, 4);
+      getpeername(sv[1], (void *)&x, &xl); q.r.id.idiag_dport = x.sin_port; memcpy(q.r.id.idiag_dst, &x.sin_addr, 4); q.r.id.idiag_cookie[0] = q.r.id.idiag_cookie[1] = ~0u;
+      int d = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG); send(d, &q, sizeof q, 0); char a[512]; int l = recv(d, a, sizeof a, 0); struct nlmsgerr *e = NLMSG_DATA((struct nlmsghdr *)a); printf("destroy %d err %d\n", l > 0, e->error); close(d);
+      usleep(20000); drain(n, "server destroyed"); close(sv[1]); usleep(50000); drain(n, "destroyed server closed"); close(c[1]); usleep(50000); drain(n, "its client closed");
+    }
+    // A zero linger on an accepted socket: its listener's address stays.
+    { struct linger lg = {1, 0}; setsockopt(sv[2], SOL_SOCKET, SO_LINGER, &lg, sizeof lg); close(sv[2]); usleep(50000); drain(n, "accepted, zero linger"); close(c[2]); usleep(50000); drain(n, "its client closed"); }
+    // Unread data and the peer's FIN.
+    { send(c[3], "xy", 2, 0); shutdown(c[3], SHUT_WR); usleep(50000); close(sv[3]); usleep(50000); drain(n, "unread data and a FIN"); close(c[3]); usleep(50000); drain(n, "its client closed"); }
+    close(l4); usleep(50000); drain(n, "listener closed"); close(sv[4]); usleep(50000); close(c[4]); usleep(100000); drain(n, "last pair closed");
+  }
+  // An IPv6 socket with an IPv4 peer.
+  {
+    int l = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in b = {AF_INET, 0, {htonl(INADDR_LOOPBACK)}}; bind(l, (void *)&b, sizeof b); listen(l, 1); socklen_t bl = sizeof b; getsockname(l, (void *)&b, &bl); ports[nport++] = ntohs(b.sin_port);
+    int c6 = socket(AF_INET6, SOCK_STREAM, 0); struct sockaddr_in6 m = {AF_INET6, b.sin_port}; inet_pton(AF_INET6, "::ffff:127.0.0.1", &m.sin6_addr); connect(c6, (void *)&m, sizeof m); struct sockaddr_in6 x; socklen_t xl = sizeof x; getsockname(c6, (void *)&x, &xl); ports[nport++] = ntohs(x.sin6_port);
+    int a = accept(l, 0, 0); usleep(20000); drain(n, "mapped pair up");
+    struct linger lg = {1, 0}; setsockopt(a, SOL_SOCKET, SO_LINGER, &lg, sizeof lg); close(a); usleep(50000); drain(n, "its server reset");
+    close(c6); usleep(50000); drain(n, "mapped client closed"); close(l); usleep(50000); drain(n, "its listener closed");
   }
   // Connected UDP keeps its peer.
   {
