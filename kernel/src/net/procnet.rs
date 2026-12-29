@@ -111,6 +111,7 @@ pub fn inet(ns: &NetNs, stream: bool, v6: bool) -> String {
     pad(&mut out, width);
     let mut rows: Vec<Row> = socks.iter().filter_map(|s| s.proc_row()).collect();
     if stream {
+        rows.extend(backlog(ns, v6));
         rows.extend(orphans(ns, v6));
         rows.extend(time_waits(ns, v6));
     }
@@ -216,6 +217,64 @@ pub(super) fn orphans(ns: &NetNs, v6: bool) -> Vec<Row> {
             })
         };
         s.orphans(v6).filter_map(row).collect()
+    })
+}
+
+/// Established connections waiting in the backlogs of a family's listeners:
+/// Linux lists their sockets with inode 0 and the listener's owner.
+pub(super) fn backlog(ns: &NetNs, v6: bool) -> Vec<Row> {
+    backlog_handles(ns, v6)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// `backlog`, with each connection's smoltcp socket.
+pub(super) fn backlog_handles(ns: &NetNs, v6: bool) -> Vec<(Row, smoltcp::iface::SocketHandle)> {
+    use smoltcp::socket::tcp::Socket;
+    let mine: alloc::collections::BTreeMap<u64, u32> = {
+        let socks: Vec<Arc<InetSocket>> =
+            ns.inet.lock().iter().filter_map(|w| w.upgrade()).collect();
+        (socks.iter())
+            .filter(|s| s.kind() == (true, v6))
+            .map(|s| {
+                let (uid, ino) = s.proc_ids();
+                (ino, uid)
+            })
+            .collect()
+    };
+    ns.with(|s| {
+        let mut rows = Vec::new();
+        for (ino, q) in s.listen_q.iter() {
+            let Some(&uid) = mine.get(ino) else {
+                continue;
+            };
+            for &h in q
+                .handles
+                .iter()
+                .filter(|&&h| super::ListenQ::ready(&s.sockets, h))
+            {
+                let t = s.sockets.get::<Socket>(h);
+                // A reset one is no longer hashed: not listed.
+                let (Some(local), Some(remote), Some(state)) =
+                    (t.local_endpoint(), t.remote_endpoint(), tcp_code(t.state()))
+                else {
+                    continue;
+                };
+                let row = Row {
+                    local,
+                    remote,
+                    state,
+                    tx: t.send_queue(),
+                    rx: t.recv_queue(),
+                    uid,
+                    ino: 0,
+                    left: None,
+                };
+                rows.push((row, h));
+            }
+        }
+        rows
     })
 }
 
