@@ -2583,6 +2583,7 @@ impl InetSocket {
         st: &St,
         local: IpEndpoint,
         remote: IpEndpoint,
+        heard: bool,
     ) -> super::sockdiag::GoneNote {
         // As TCP_INFO: an IPv6 socket's IPv4 peers have IPv4 headers.
         let (pmtu, hdr) = match st.remote {
@@ -2592,9 +2593,8 @@ impl InetSocket {
             Some(r) => (self.tcp_mtu(r.addr), 40),
             None => (1500, 40),
         };
-        let group = super::sockdiag::gone_group(self.v6, self.stream);
         super::sockdiag::GoneNote {
-            heard: super::netlink::diag_heard(self.ns.id, group),
+            heard,
             v6: self.v6,
             stream: self.stream,
             local,
@@ -2628,8 +2628,14 @@ impl InetSocket {
     }
 
     /// A listener's destroy notice, for it and its connections not accepted.
-    fn listener_note(&self, st: &St) -> super::sockdiag::GoneNote {
-        self.gone_note(st, self.bound_end(st), self.unspec())
+    fn listener_note(&self, st: &St, heard: bool) -> super::sockdiag::GoneNote {
+        self.gone_note(st, self.bound_end(st), self.unspec(), heard)
+    }
+
+    /// Someone is in its destroy group (sock_diag_has_destroy_listeners).
+    fn heard(&self) -> bool {
+        let group = super::sockdiag::gone_group(self.v6, self.stream);
+        super::netlink::diag_heard(self.ns.id, group)
     }
 
     /// tcp_disconnect: a fresh socket again, but for its options, a port
@@ -2643,8 +2649,9 @@ impl InetSocket {
         }
         let h = st.handle.take();
         let who = (self.timeouts.opts.owner().0, self.v6);
-        let of = self.listener_note(st);
-        let ended = self.gone_note(st, of.local, of.remote);
+        let heard = self.heard();
+        let of = self.listener_note(st, heard);
+        let ended = self.gone_note(st, of.local, of.remote, heard);
         let mut last = None;
         let reset = self.ns.with(|s| {
             self.epoch
@@ -2655,25 +2662,26 @@ impl InetSocket {
             if let Some(h) = h {
                 s.tcp_errors.remove(&h);
                 let t = s.sockets.get_mut::<tcp::Socket>(h);
+                // What its destroy notice will say, in any state.
+                if let (Some(l), Some(r)) = (t.local_endpoint(), t.remote_endpoint()) {
+                    last = Some(Last {
+                        local: l,
+                        remote: r,
+                        unacked: t.send_queue() as u32,
+                        window: t.info().remote_window as u32,
+                        aborted: false,
+                        info: super::tcpinfo::connection(
+                            Closed,
+                            &t.info(),
+                            ended.pmtu,
+                            ended.hdr,
+                            super::now(),
+                        ),
+                    });
+                }
                 match t.state() {
                     Established | CloseWait | FinWait1 | FinWait2 | SynReceived => {
                         reset = true;
-                        if let (Some(l), Some(r)) = (t.local_endpoint(), t.remote_endpoint()) {
-                            last = Some(Last {
-                                local: l,
-                                remote: r,
-                                unacked: t.send_queue() as u32,
-                                window: t.info().remote_window as u32,
-                                aborted: false,
-                                info: super::tcpinfo::connection(
-                                    Closed,
-                                    &t.info(),
-                                    ended.pmtu,
-                                    ended.hdr,
-                                    super::now(),
-                                ),
-                            });
-                        }
                         t.abort();
                         // Until the RST is out.
                         s.orphan(h, core::mem::take(&mut held), who, None);
@@ -2698,7 +2706,11 @@ impl InetSocket {
             st.stale = true;
         }
         (st.remote, st.local, st.snap) = (None, None, None);
-        st.last = last;
+        // Again with no connection: still the last one, now disconnected.
+        st.last = last.or(st.last.take().map(|l| Last {
+            aborted: false,
+            ..l
+        }));
         st.picked = false;
         (st.listening, st.connecting, st.over) = (false, false, false);
         (st.shut_rd, st.shut_wr) = (false, false);
@@ -4466,6 +4478,7 @@ fn longest(to: IpEndpoint) -> usize {
 impl Drop for InetSocket {
     fn drop(&mut self) {
         let mut held = self.lo.drain();
+        let heard = self.heard();
         // What its destroy notice says (SKNLGRP_INET*_DESTROY), and what
         // its connections not yet accepted say.
         let (note, of, unspec, kept, last) = {
@@ -4474,11 +4487,11 @@ impl Drop for InetSocket {
                 .local
                 .map_or(self.bound_end(&st), |a| IpEndpoint::new(a, st.port));
             let remote = st.remote.unwrap_or(self.unspec());
-            let of = self.listener_note(&st);
+            let of = self.listener_note(&st, heard);
             let kept = st.bound.is_some() || st.addr_lock;
             let last = (st.last.clone()).filter(|_| st.remote.is_none() && st.handle.is_none());
             (
-                self.gone_note(&st, local, remote),
+                self.gone_note(&st, local, remote, heard),
                 of,
                 self.unspec(),
                 kept,

@@ -196,8 +196,10 @@ the added address).
   (Linux: 960 for a short datagram); a disconnect moves the send queue
   past the peer's window now, not its largest; a FIN counts in rcv_nxt even
   if the program read the end; an orphan tells as it waits for the FIN even
-  when tcp_fin_timeout is over 60 s (Linux keeps it longer); connections
-  not yet accepted that were already reset tell nothing.
+  when tcp_fin_timeout is over 60 s (Linux keeps it longer), and only if
+  someone was listening when it was closed; connections not yet accepted
+  that were already reset tell nothing; a socket bound again after a
+  disconnect tells its old source.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
   counts read 0, and the caller's credentials are checked, not the
