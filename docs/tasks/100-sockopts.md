@@ -110,3 +110,10 @@ setsockopt accepted and forgot them.
 - [ ] After the first SIOCGSTAMP, raw and packet sockets give the time of the
   read, not of arrival.
 - Test: `tcpopts` (Linux output).
+
+## Window scale
+
+- [x] The window scale a TCP socket offers is Linux's
+  (tcp_select_initial_window): from tcp_rmem's maximum or rmem_max, or
+  from SO_RCVBUF set before the connection (a listener's goes to its
+  connections), so 8 by default (`wscale`).

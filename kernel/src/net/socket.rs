@@ -641,6 +641,8 @@ pub struct Tune {
     flow: smoltcp::phy::FlowMeta,
     /// SO_OOBINLINE
     urgent_inline: bool,
+    /// The window scale offered (tcp_select_initial_window's rcv_wscale).
+    wscale: Option<u8>,
     /// TCP_DELACK_MAX_US
     ack_max: smoltcp::time::Duration,
 }
@@ -662,9 +664,26 @@ impl Tune {
     fn for_tcp(ns: &super::NetNs, st: &St, v6: bool, opts: &super::sockopt::Opts) -> Tune {
         let addr = st.remote.map(|ep| ep.addr).or(st.bound);
         let v6 = addr.map_or(v6, |ip| matches!(ip, IpAddress::Ipv6(_)));
-        let mut tune = Self::of(ns, st, v6).with(opts).stamped(ns);
+        let mut tune = Self::of(ns, st, v6).with(opts).stamped(ns).scaled(ns, opts);
         tune.flow.no_source = st.picked;
         tune
+    }
+
+    /// tcp_select_initial_window: the window may grow to tcp_rmem's maximum
+    /// (or rmem_max, if more), or to a receive buffer set before; the scale
+    /// offered is what fits that in 16 bits.
+    fn scaled(mut self, ns: &super::NetNs, opts: &super::sockopt::Opts) -> Tune {
+        let space = match opts.get(super::sockopt::BUF_LOCK).unwrap_or(0) & 2 {
+            0 => {
+                let max = ns.sysctl_ints("ipv4/tcp_rmem", [4096, 131072, 13990592])[2];
+                max.max(super::sockopt::RMEM_MAX.load(core::sync::atomic::Ordering::Relaxed))
+            }
+            // Doubled when set; tcp_full_space has about half for data.
+            _ => opts.get(super::sockopt::RCVBUF).unwrap_or(0) / 2,
+        };
+        let log2 = 63 - (space.max(1) as u64).leading_zeros() as i64;
+        self.wscale = Some((log2 - 15).clamp(0, 14) as u8);
+        self
     }
 
     fn stamped(mut self, ns: &super::NetNs) -> Tune {
@@ -730,6 +749,7 @@ impl Tune {
                 }),
             flow: Default::default(),
             urgent_inline: false,
+            wscale: None,
         }
     }
 
@@ -750,6 +770,7 @@ impl Tune {
         t.tail_probe = self.tail;
         t.urgent_inline = self.urgent_inline;
         t.set_keep(super::now(), self.keepalive);
+        t.set_win_shift(self.wscale);
     }
 
     fn udp(&self, u: &mut udp::Socket) {
@@ -3416,7 +3437,8 @@ impl SocketOps for InetSocket {
             let (mut tune, local) = (
                 Tune::of(&self.ns, &st, matches!(remote.addr, IpAddress::Ipv6(_)))
                     .with(&self.timeouts.opts)
-                    .stamped(&self.ns),
+                    .stamped(&self.ns)
+                    .scaled(&self.ns, &self.timeouts.opts),
                 IpListenEndpoint {
                     // A group isn't a source.
                     addr: st.saddr,

@@ -34872,6 +34872,15 @@ def register(test):
         'accepted recv -1 Software caused connection abort',
         'TEST PASS proctcpq',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
+    test("wscale", "init=/tests/wscale", [
+        'case: tcp window scale',
+        'default                client snd 8 rcv 8, server snd 8 rcv 8',
+        'client rcvbuf 4096     client snd 8 rcv 0, server snd 0 rcv 8',
+        'client rcvbuf 65536    client snd 8 rcv 1, server snd 1 rcv 8',
+        'client rcvbuf 1M       client snd 8 rcv 5, server snd 5 rcv 8',
+        'listener rcvbuf 8192   client snd 0 rcv 8, server snd 8 rcv 0',
+        'TEST PASS wscale',
+    ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio")
     test("fileioctl", "init=/tests/fileioctl", [
         'tmpfs figetbsz: 0 00 10 00 00',
         'tmpfs fioqsize: 0 00 10 00 00 00 00 00 00',

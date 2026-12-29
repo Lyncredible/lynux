@@ -862,6 +862,9 @@ pub struct Socket<'a> {
     /// before the retransmission timer ends (tcp_send_loss_probe): when, that
     /// it is due, and what was sent by then.
     pub tail_probe: bool,
+    /// The window scale to offer, if not the receive buffer's (Linux picks
+    /// it from tcp_rmem's maximum or a receive buffer set before).
+    win_shift_cfg: Option<u8>,
     tail_at: Option<Instant>,
     tail_due: bool,
     tail_high: Option<TcpSeqNumber>,
@@ -1123,6 +1126,7 @@ impl<'a> Socket<'a> {
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
             tail_probe: false,
+            win_shift_cfg: None,
             tail_at: None,
             tail_due: false,
             tail_high: None,
@@ -1680,6 +1684,18 @@ impl<'a> Socket<'a> {
         self.state
     }
 
+    /// Offer window scale `shift` (at most 14) from the next connection on,
+    /// or the receive buffer's with None.
+    pub fn set_win_shift(&mut self, shift: Option<u8>) {
+        self.win_shift_cfg = shift.map(|s| s.min(14));
+        if matches!(self.state, State::Closed | State::Listen) {
+            let rx_cap_log2 =
+                mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            self.remote_win_shift = (self.win_shift_cfg)
+                .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
+        }
+    }
+
     fn reset(&mut self) {
         self.events.state |= self.state != State::Closed;
         let rx_cap_log2 =
@@ -1703,7 +1719,8 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = (self.win_shift_cfg)
+            .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;

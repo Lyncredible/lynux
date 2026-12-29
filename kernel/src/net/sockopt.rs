@@ -18,7 +18,7 @@ pub const BROADCAST: i32 = 6;
 const REUSEADDR: i32 = 2;
 const TYPE: i32 = 3;
 const SNDBUF: i32 = 7;
-const RCVBUF: i32 = 8;
+pub(super) const RCVBUF: i32 = 8;
 const KEEPALIVE: i32 = 9;
 pub const PRIORITY: i32 = 12;
 const LINGER: i32 = 13;
@@ -59,7 +59,7 @@ use super::filter::{
 const PREFER_BUSY_POLL: i32 = 69;
 const BUSY_POLL_BUDGET: i32 = 70;
 const NETNS_COOKIE: i32 = 71;
-const BUF_LOCK: i32 = 72;
+pub(super) const BUF_LOCK: i32 = 72;
 const RESERVE_MEM: i32 = 73;
 const TXREHASH: i32 = 74;
 pub const RCVMARK: i32 = 75;
