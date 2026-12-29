@@ -143,6 +143,16 @@ the added address).
   netlink_dump, rtnetlink's too: it never fails for want of room, and
   another dump while one is unread is EBUSY. sock_diag sockets need
   CAP_NET_ADMIN for groups and hear no rtnetlink notifications.
+- [x] Netlink sockets over sock_diag (netlink_diag, for `ss -A netlink`):
+  dumps of one protocol or all: the kernel's own sockets, bound sockets,
+  then group members (a bound member comes twice, as Linux 7.0), with
+  GROUPS, MEMINFO and FLAGS (CB_RUNNING while a dump is under way); a
+  protocol of 32 or more ends the dump with ENOENT, a lookup or SOCK_DESTROY
+  is EOPNOTSUPP. Connecting with AF_UNSPEC disconnects without binding
+  (state NETLINK_UNCONNECTED), connecting with groups needs CAP_NET_ADMIN,
+  and getpeername gives the connected group, as on Linux. Limits: a
+  connected group isn't sent to, and connecting to a user port is
+  ECONNREFUSED.
 - [x] Packet sockets over sock_diag (packet_diag, for `ss -0`): dumps with
   INFO, MCLIST (newest first), RX_RING, FANOUT, UID, MEMINFO and FILTER
   (classic programs, for CAP_NET_ADMIN); a protocol is EINVAL, a lookup or
@@ -171,14 +181,13 @@ the added address).
 - [x] `-p` finds processes through the socket inodes.
 - Limits on SOCK_DIAG: no timers but TIME-WAIT's, cgroup id always 1,
   orphans carry no INFO or MEMINFO and their filter sees no mark, memory
-  counts read 0, no notices of destroyed sockets (`ss -E`), no diag for
-  netlink sockets (`ss -A netlink` uses /proc/net), and the caller's
-  credentials are checked, not the opener's.
+  counts read 0, no notices of destroyed sockets (`ss -E`), and the
+  caller's credentials are checked, not the opener's.
 - Limits: connections waiting in a listen backlog are not listed; no
   /proc/net/netstat or snmp6.
 
-Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag`, `packetdiag`
-(C; also pass on real Linux, the last four with its diag modules), `ns-tools` (`ss -tlnp`
+Tests: `procnet`, `netstat`, `sockdiag`, `unixdiag`, `rawdiag`, `packetdiag`,
+`nldiag` (C; also pass on real Linux, the last five with its diag modules), `ns-tools` (`ss -tlnp`
 outside and in new namespaces).
 
 ## Part 7: time namespaces

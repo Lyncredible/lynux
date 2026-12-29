@@ -1,7 +1,8 @@
 //! NETLINK_SOCK_DIAG (Linux's sock_diag with inet_diag, tcp_diag, udp_diag,
-//! raw_diag, unix_diag and packet_diag): SOCK_DIAG_BY_FAMILY dumps and
+//! raw_diag, unix_diag, packet_diag and netlink_diag): SOCK_DIAG_BY_FAMILY dumps and
 //! lookups for AF_INET and AF_INET6, the older TCPDIAG_GETSOCK and the
-//! bytecode filter that `ss` sends, and dumps for AF_UNIX and AF_PACKET.
+//! bytecode filter that `ss` sends, and dumps for AF_UNIX, AF_PACKET and
+//! AF_NETLINK.
 //! Other families have no handler (ENOENT), as on a Linux without their
 //! diag modules.
 use super::netlink::{Done, Hdr, attr, msg};
@@ -23,6 +24,7 @@ const AF_UNSPEC: u8 = 0;
 const INET_DIAG_PROTOCOL: u16 = 10;
 const IPPROTO_RAW: u8 = 255;
 const AF_UNIX: u8 = 1;
+const AF_NETLINK: u8 = 16;
 const AF_PACKET: u8 = 17;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
@@ -130,6 +132,9 @@ pub(super) fn request(
             }
             if b[0] == AF_PACKET {
                 return packet(ns, h, b, out);
+            }
+            if b[0] == AF_NETLINK {
+                return netlink(ns, h, b, out);
             }
             if !matches!(b[0], AF_INET | AF_INET6) {
                 return Err(ENOENT.into());
@@ -1191,6 +1196,85 @@ fn packet(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done,
             } else if let Some(f) = s.diag_filter() {
                 attr(&mut m, 7, &f);
             }
+        }
+        out.push(msg(h.ty, NLM_F_MULTI, h, &m));
+    }
+    Ok(Done::Dump(0, None))
+}
+
+/// netlink_diag_handler_dump: dumps only, of one protocol or all
+/// (NDIAG_PROTO_ALL); nothing can be destroyed. Each protocol lists its
+/// bound sockets, then its group members, bound or not, as Linux 7.0 walks
+/// the hash and then mc_list (a bound member comes twice).
+fn netlink(ns: &NetNs, h: &Hdr, b: &[u8], out: &mut Vec<Vec<u8>>) -> Result<Done, Fail> {
+    if h.ty == SOCK_DESTROY {
+        return Err(EOPNOTSUPP.into());
+    }
+    // struct netlink_diag_req
+    if b.len() < 20 {
+        return Err(EINVAL.into());
+    }
+    if h.flags & NLM_F_DUMP == 0 {
+        return Err(EOPNOTSUPP.into());
+    }
+    let want = b[1];
+    if want != 255 && want >= 32 {
+        // MAX_LINKS
+        return Ok(Done::Dump(0, Some(ENOENT.into())));
+    }
+    let show = u32::from_le_bytes(b[8..12].try_into().unwrap_or_default());
+    let mut socks = super::netlink::diag_socks(ns.id);
+    socks.retain(|(_, d)| want == 255 || d.proto == want);
+    socks.sort_by_key(|(_, d)| (d.proto, d.pid));
+    // The kernel's sockets come first: SOCK_DGRAM, port 0, no groups.
+    for (proto, ino, cookie) in super::netlink::kernel_socks(ns.id) {
+        if want != 255 && proto != want {
+            continue;
+        }
+        let mut m = alloc::vec![AF_NETLINK, 2, proto, 7];
+        m.extend_from_slice(&[0u8; 12]);
+        m.extend_from_slice(&(ino as u32).to_le_bytes());
+        m.extend_from_slice(&(cookie as u32).to_le_bytes());
+        m.extend_from_slice(&((cookie >> 32) as u32).to_le_bytes());
+        if show & 1 != 0 {
+            attr(&mut m, 0, &[0u8; 36]); // NETLINK_DIAG_MEMINFO
+        }
+        if show & 8 != 0 {
+            attr(&mut m, 4, &0u32.to_le_bytes()); // NETLINK_DIAG_FLAGS
+        }
+        out.push(msg(h.ty, NLM_F_MULTI, h, &m));
+    }
+    let mut rows: Vec<(u8, bool, usize)> = Vec::new();
+    for (k, (_, d)) in socks.iter().enumerate() {
+        if d.pid != 0 {
+            rows.push((d.proto, false, k));
+        }
+        if d.groups != 0 {
+            rows.push((d.proto, true, k));
+        }
+    }
+    rows.sort_by_key(|r| (r.0, r.1));
+    for (_, _, k) in rows {
+        let (s, d) = &socks[k];
+        // struct netlink_diag_msg
+        let mut m = alloc::vec![AF_NETLINK, d.ty, d.proto, d.state];
+        m.extend_from_slice(&d.pid.to_le_bytes());
+        m.extend_from_slice(&0u32.to_le_bytes()); // dst_portid: the kernel
+        m.extend_from_slice(&d.dst_group.to_le_bytes());
+        m.extend_from_slice(&(d.ino as u32).to_le_bytes());
+        let cookie = sock_cookie(&**s);
+        m.extend_from_slice(&(cookie as u32).to_le_bytes());
+        m.extend_from_slice(&((cookie >> 32) as u32).to_le_bytes());
+        if show & 2 != 0 && d.group_set {
+            attr(&mut m, 1, &d.groups.to_le_bytes()); // NETLINK_DIAG_GROUPS
+        }
+        if show & 1 != 0 {
+            let mut mem = opt(&**s, 1, 55, 36).unwrap_or_default(); // SO_MEMINFO
+            mem.resize(36, 0);
+            attr(&mut m, 0, &mem); // NETLINK_DIAG_MEMINFO
+        }
+        if show & 8 != 0 {
+            attr(&mut m, 4, &d.flags.to_le_bytes()); // NETLINK_DIAG_FLAGS
         }
         out.push(msg(h.ty, NLM_F_MULTI, h, &m));
     }
