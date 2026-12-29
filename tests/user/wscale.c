@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -32,4 +33,9 @@ int main(void) {
   one("listener rcvbuf 8192", 0, 8192);
   clamp = 16384; one("client clamp 16384", 0, 0); clamp = 300000; one("client clamp 300000", 0, 0); clamp = 0;
   lockonly = 1; one("client lock, no rcvbuf", 0, 0); lockonly = 0;
+  // net.ipv4.tcp_window_scaling=0: none offered, and none taken.
+  { int f = open("/proc/sys/net/ipv4/tcp_window_scaling", O_WRONLY); if (write(f, "0", 1) != 1) puts("not set"); close(f); }
+  one("window scaling off", 0, 0);
+  { int f = open("/proc/sys/net/ipv4/tcp_window_scaling", O_WRONLY); if (write(f, "1", 1) != 1) puts("not set"); close(f); }
+  one("window scaling on again", 0, 0);
   puts("TEST PASS wscale"); return 0; }

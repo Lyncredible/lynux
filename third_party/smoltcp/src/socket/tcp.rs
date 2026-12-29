@@ -865,6 +865,8 @@ pub struct Socket<'a> {
     /// The window scale to offer, if not the receive buffer's (Linux picks
     /// it from tcp_rmem's maximum or a receive buffer set before).
     win_shift_cfg: Option<u8>,
+    /// Lynux: offer and take window scaling (net.ipv4.tcp_window_scaling).
+    pub win_scaling: bool,
     tail_at: Option<Instant>,
     tail_due: bool,
     tail_high: Option<TcpSeqNumber>,
@@ -1127,6 +1129,7 @@ impl<'a> Socket<'a> {
             pending_fast_retransmit: false,
             tail_probe: false,
             win_shift_cfg: None,
+            win_scaling: true,
             tail_at: None,
             tail_due: false,
             tail_high: None,
@@ -1697,13 +1700,14 @@ impl<'a> Socket<'a> {
     fn default_win_shift(&self) -> u8 {
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+        if !self.win_scaling {
+            return 0;
+        }
         (self.win_shift_cfg).unwrap_or(rx_cap_log2.saturating_sub(16) as u8)
     }
 
     fn reset(&mut self) {
         self.events.state |= self.state != State::Closed;
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -1723,8 +1727,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = (self.win_shift_cfg)
-            .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
+        self.remote_win_shift = self.default_win_shift();
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -3069,7 +3072,7 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
-                self.remote_win_scale = repr.window_scale;
+                self.remote_win_scale = repr.window_scale.filter(|_| self.win_scaling);
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
                     self.remote_win_shift = 0;
@@ -3118,7 +3121,7 @@ impl<'a> Socket<'a> {
                 self.remote_last_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
                 self.remote_has_sack = repr.sack_permitted;
-                self.remote_win_scale = repr.window_scale;
+                self.remote_win_scale = repr.window_scale.filter(|_| self.win_scaling);
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
                     self.remote_win_shift = 0;
@@ -4009,7 +4012,7 @@ impl<'a> Socket<'a> {
                 repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
-                    repr.window_scale = Some(self.remote_win_shift);
+                    repr.window_scale = self.win_scaling.then_some(self.remote_win_shift);
                     repr.sack_permitted = true;
                 } else {
                     repr.sack_permitted = self.remote_has_sack;

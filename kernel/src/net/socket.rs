@@ -643,6 +643,8 @@ pub struct Tune {
     urgent_inline: bool,
     /// The window scale offered (tcp_select_initial_window's rcv_wscale).
     wscale: Option<u8>,
+    /// net.ipv4.tcp_window_scaling
+    win_scaling: bool,
     /// TCP_DELACK_MAX_US
     ack_max: smoltcp::time::Duration,
 }
@@ -689,6 +691,7 @@ impl Tune {
         {
             space = space.min(c as i64);
         }
+        self.win_scaling = ns.sysctl_ints("ipv4/tcp_window_scaling", [1]) != [0];
         let log2 = 63 - (space.max(1) as u64).leading_zeros() as i64;
         self.wscale = Some((log2 - 15).clamp(0, 14) as u8);
         self
@@ -758,6 +761,7 @@ impl Tune {
             flow: Default::default(),
             urgent_inline: false,
             wscale: None,
+            win_scaling: true,
         }
     }
 
@@ -778,6 +782,7 @@ impl Tune {
         t.tail_probe = self.tail;
         t.urgent_inline = self.urgent_inline;
         t.set_keep(super::now(), self.keepalive);
+        t.win_scaling = self.win_scaling;
         t.set_win_shift(self.wscale);
     }
 
