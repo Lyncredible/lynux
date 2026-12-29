@@ -284,7 +284,13 @@ pub fn sockstat(ns: &NetNs) -> String {
         .iter()
         .filter(|w| w.strong_count() > 0)
         .count();
-    let used = inet + super::unix::count(ns.id) + netlink::count(ns.id);
+    // sock_inuse_get: every socket of the namespace.
+    let used = inet
+        + super::unix::count(ns.id)
+        + netlink::count(ns.id)
+        + super::icmp::count(ns)
+        + super::raw::count(ns)
+        + super::packet::diag_socks(ns.id).len();
     let alloc: usize = super::ALL
         .lock()
         .iter()
@@ -307,18 +313,20 @@ pub fn sockstat(ns: &NetNs) -> String {
         .filter(|r| r.state != TCP_FIN_WAIT2)
         .count();
     format!(
-        "sockets: used {used}\nTCP: inuse {} orphan {} tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+        "sockets: used {used}\nTCP: inuse {} orphan {} tw {} alloc {alloc} mem 0\nUDP: inuse {udp} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse 0 memory 0\n",
         tcp,
         left,
         tw + tw6,
+        super::raw::diag_socks(ns, false).len(),
     )
 }
 
 pub fn sockstat6(ns: &NetNs) -> String {
     format!(
-        "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n",
+        "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n",
         inuse(ns, true, true).0,
-        inuse(ns, false, true).0
+        inuse(ns, false, true).0,
+        super::raw::diag_socks(ns, true).len(),
     )
 }
 
@@ -1239,7 +1247,8 @@ const PROTOS: [(&str, u32, &str); 12] = [
 ];
 
 /// protocols: each row's socket count is the namespace's in-use count, as
-/// Linux's sock_prot_inuse_get (0 for packet and raw sockets).
+/// Linux's sock_prot_inuse_get: raw sockets while hashed, packet sockets
+/// all along.
 fn protocols(ns: &NetNs) -> String {
     let mut out = String::from(PROTO_HDR);
     for (name, size, rest) in PROTOS {
@@ -1252,6 +1261,9 @@ fn protocols(ns: &NetNs) -> String {
             "UNIX" => super::unix::count_type(ns.id, false),
             "NETLINK" => netlink::count(ns.id),
             "PING" => super::icmp::inuse(ns, false),
+            "RAW" => super::raw::diag_socks(ns, false).len(),
+            "RAWv6" => super::raw::diag_socks(ns, true).len(),
+            "PACKET" => super::packet::diag_socks(ns.id).len(),
             "PINGv6" => super::icmp::inuse(ns, true),
             _ => 0,
         };

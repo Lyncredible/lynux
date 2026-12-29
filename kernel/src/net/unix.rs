@@ -255,21 +255,22 @@ static ALL: SpinLock<Vec<Weak<UnixSocket>>> = SpinLock::new(Vec::new());
 /// (flags __SO_ACCEPTCON when listening; state 01 unconnected, 03 connected).
 /// How many unix sockets namespace `net_id` has.
 pub fn count(net_id: u64) -> usize {
-    ALL.lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .filter(|s| s.net.id == net_id)
-        .count()
+    // Dropped once the list is free: a last drop closes the files it carries.
+    let all: Vec<Arc<UnixSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all.iter().filter(|s| s.net.id == net_id).count();
+    drop(all);
+    n
 }
 
 /// How many stream (or other) unix sockets namespace `net_id` has: Linux
 /// counts them under protocols UNIX-STREAM and UNIX.
 pub fn count_type(net_id: u64, stream: bool) -> usize {
-    ALL.lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
+    let all: Vec<Arc<UnixSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = (all.iter())
         .filter(|s| s.net.id == net_id && (s.ty == 1) == stream)
-        .count()
+        .count();
+    drop(all);
+    n
 }
 
 pub fn proc_net(net_id: u64) -> String {

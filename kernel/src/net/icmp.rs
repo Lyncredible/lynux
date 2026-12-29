@@ -91,6 +91,15 @@ pub fn proc_net(ns: &NetNs, v6: bool) -> alloc::string::String {
     out
 }
 
+/// The ping sockets of a namespace, of both families, bound or not: for
+/// sockstat's "sockets: used".
+pub fn count(ns: &NetNs) -> usize {
+    let all: Vec<Arc<IcmpSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all.iter().filter(|s| s.ns.id == ns.id).count();
+    drop(all);
+    n
+}
+
 /// The ping sockets of a namespace bound to an identifier
 /// (sock_prot_inuse_get of ping_prot or pingv6_prot).
 pub fn inuse(ns: &NetNs, v6: bool) -> usize {

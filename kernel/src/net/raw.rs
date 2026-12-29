@@ -153,6 +153,15 @@ pub fn diag_socks(ns: &NetNs, v6: bool) -> Vec<Arc<RawSocket>> {
         .collect()
 }
 
+/// The raw sockets of a namespace, hashed or not, of both families: for
+/// sockstat's "sockets: used".
+pub fn count(ns: &NetNs) -> usize {
+    let all: Vec<Arc<RawSocket>> = ALL.lock().iter().filter_map(|w| w.upgrade()).collect();
+    let n = all.iter().filter(|s| s.ns.id == ns.id).count();
+    drop(all);
+    n
+}
+
 fn smol_proto(p: u8) -> IpProtocol {
     IpProtocol::from(p)
 }
