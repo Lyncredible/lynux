@@ -37,7 +37,7 @@ metadata=build/abi/inputs.txt
         dpkg-query -W bash coreutils gnu-coreutils passwd zsh 2>/dev/null || :
     fi
 } > "$metadata"
-for name in chsh gnu-tools account-tools account-tty sysctl sys-tools sysnet proc-tools proc-files proc-net ramfs fs-tools; do
+for name in chsh gnu-tools gnu-fs account-tools account-tty sysctl sys-tools sysnet proc-tools proc-files proc-net ramfs fs-tools; do
     base=build/abi/$name
     image=$ref.cpio
     [ $name = account-tty ] && image=build/abi/tty.cpio

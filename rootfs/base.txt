@@ -171,6 +171,7 @@ cmd:findmnt
 # GNU coreutils regression. Ubuntu with uutils defaults ships the GNU
 # binaries with a gnu prefix. On earlier releases use the normal names.
 cmd:install
+cmd:chgrp
 cmd:truncate
 ?cmd:gnuid
 ?cmd:gnuls
@@ -178,6 +179,13 @@ cmd:truncate
 ?cmd:gnucp
 ?cmd:gnuln
 ?cmd:gnumv
+?cmd:gnuchgrp
+?cmd:gnudf
+?cmd:gnudu
+?cmd:gnusync
+?cmd:gnumkdir
+?cmd:gnumkfifo
+?cmd:gnurm
 ?cmd:gnuchmod
 ?cmd:gnuchown
 ?cmd:gnustat

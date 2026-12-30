@@ -36600,6 +36600,17 @@ def register(test):
         'ABI locale ANSI_X3.4-1968 UTF-8',
         'TEST PASS fs-tools',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=120),
+    test("gnu-fs", "init=/bin/sh -- /tests/gnu-fs.sh", [
+        'ABI sparse 2097152 16 8192 4194304 8192 4186112',
+        'ABI copy 2 2097152 16 2097152 4194304 16384 4177920',
+        'ABI preserved 1234 2750 1700000000 user::rwx,user:1000:r--,group::r-x,mask::r-x,other::---,,',
+        'ABI special fifo 620 symbolic link 5',
+        'ABI refused same=1 excl=1 directory=1',
+        'ABI released 4194304 0 4194304',
+        'ABI filled rc=1 4194304 8192 4194304 4194304 0',
+        'ABI truncated 4194304 0 4194304',
+        'TEST PASS gnu-fs',
+    ], initrd="build/rootfs-base.cpio", timeout=120)
     test("gnu-tools", "init=/bin/sh -- /tests/gnu-tools.sh", [
         "ABI copy 640 2 16 1700000001", "ABI owner 1000 1001 640",
         "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",
