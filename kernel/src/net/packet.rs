@@ -1316,11 +1316,6 @@ impl SocketOps for PacketSocket {
                 }
                 i.reserve = x;
             }
-            (SOL_PACKET, PACKET_RX_RING)
-                if i.vnet_hdr_sz != 0 && i.version == super::tpacket::TPACKET_V3 =>
-            {
-                return Err(EINVAL);
-            }
             (SOL_PACKET, PACKET_RX_RING) => {
                 let nonzero = v.get(4..8).is_some_and(|b| b != [0; 4]);
                 if let Some(r) = &i.ring

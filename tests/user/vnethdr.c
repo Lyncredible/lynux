@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <linux/filter.h>
 #include <unistd.h>
@@ -59,12 +60,12 @@ int main(void) {
     { unsigned char z[64] = {0}; z[0] = 1, z[6] = 34, z[8] = 2; memcpy(z + 22, "\x08\x00", 2); unsigned char ic[] = {0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, 1, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 8, 0, 0, 0, 0x12, 0x34, 0, 1}; memcpy(z + 24, ic, sizeof ic); unsigned t = 0; for (int i = 0; i < 20; i += 2) t += z[24 + i] << 8 | z[25 + i]; t = (t & 0xffff) + (t >> 16); t = ~t & 0xffff; z[34] = t >> 8, z[35] = t;
       n = sendto(p, z, 24 + sizeof ic, 0, (void *)&to, sizeof to); printf("  an echo, its checksum asked for: %d\n", n); drain(p, "seen", 10); }
     /* Receive rings place the virtio header immediately before tp_mac. */
-    for (int i = 0; i < 4; i++) {
-        int v = i % 2;
-        unsigned frame = i < 2 ? 2048 : 64;
+    for (int i = 0; i < 6; i++) {
+        int v = i < 4 ? i % 2 : TPACKET_V3;
+        unsigned frame = i == 2 || i == 3 ? 64 : 2048;
         int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
-        int sz = v == TPACKET_V1 ? 10 : 12;
-        struct tpacket_req req = {4096, 1, frame, 4096 / frame};
+        int sz = i % 2 == 0 ? 10 : 12;
+        struct tpacket_req3 req = {4096, 1, frame, 4096 / frame, 10};
         if (bind(fd, (void *)&a, sizeof a) ||
             setsockopt(fd, SOL_PACKET, PACKET_VERSION, &v, sizeof v) ||
             setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR_SZ, &sz, sizeof sz) ||
@@ -75,13 +76,27 @@ int main(void) {
         unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (page == MAP_FAILED) return 1;
         sendto(l, "hello", 5, 0, (void *)&u4, sizeof u4);
-        struct tpacket_hdr *h = (void *)page;
-        struct tpacket2_hdr *h2 = (void *)page;
-        int mac = v ? h2->tp_mac : h->tp_mac;
+        struct pollfd ready = {fd, POLLIN};
+        if (poll(&ready, 1, 2000) != 1) return 1;
+        unsigned char *pkt = page;
+        unsigned mac, net, snap;
+        if (v == TPACKET_V3) {
+            struct tpacket_block_desc *block = (void *)page;
+            unsigned off = block->hdr.bh1.offset_to_first_pkt;
+            if (!block->hdr.bh1.num_pkts || off > 2048) return 1;
+            pkt += off;
+            struct tpacket3_hdr *h = (void *)pkt;
+            mac = h->tp_mac; net = h->tp_net; snap = h->tp_snaplen;
+        } else if (v == TPACKET_V2) {
+            struct tpacket2_hdr *h = (void *)pkt;
+            mac = h->tp_mac; net = h->tp_net; snap = h->tp_snaplen;
+        } else {
+            struct tpacket_hdr *h = (void *)pkt;
+            mac = h->tp_mac; net = h->tp_net; snap = h->tp_snaplen;
+        }
         if (mac < sz || mac > 2000) return 1;
-        printf("  ring V%d mac %d net %d snap %u\n", v + 1, mac,
-               v ? h2->tp_net : h->tp_net, v ? h2->tp_snaplen : h->tp_snaplen);
-        if (mac + 14 <= frame) head("ring", page + mac - sz, sz, sz);
+        printf("  ring V%d mac %u net %u snap %u\n", v + 1, mac, net, snap);
+        if (mac + 14 <= frame) head("ring", pkt + mac - sz, sz, sz);
         munmap(page, 4096);
         close(fd);
     }
