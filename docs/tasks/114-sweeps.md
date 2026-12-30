@@ -189,6 +189,9 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
   that is bound to no address or the one it came to (ping_lookup); ping
   sockets share identifiers, as made with SO_REUSEADDR. Test `pingident`
   matches Linux.
+- [ ] Ping sockets: the source a connect picked doesn't narrow which
+  replies they take (Linux sets rcv_saddr), and ICMP errors pick the newest
+  socket by inode, not by when it took the identifier.
 - [x] A TCP connection whose local address is removed goes on once it is back; what
   it received can be read meanwhile (test `tcpaddr`).
 - [x] Connecting or sending from an IPv4 address that is gone is ENETUNREACH; from

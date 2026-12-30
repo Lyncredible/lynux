@@ -35088,6 +35088,7 @@ def register(test):
         '  bind e to another address 0',
         '  e elsewhere: a=0 b=1 c=0',
         "  to e's: a=0 b=1 c=0",
+        '  e pinged from its address: a=0 b=0 c=1',
         'v6',
         '  same identifier: 0 0',
         '  a then b: 0 0',

@@ -529,13 +529,11 @@ impl SocketOps for IcmpSocket {
         st.ident_given = ident != 0;
         self.handle(&mut st)?;
         st.bound = (!ip.is_unspecified()).then_some(ip);
-        if let (Some(h), Some(b)) = (st.handle, st.bound) {
+        if let Some(h) = st.handle {
+            let bound = st.bound;
             self.ns.with(|s| {
                 let u = s.sockets.get_mut::<raw::Socket>(h);
-                u.set_ping(u.ping().map(|p| raw::Ping {
-                    bound: Some(b),
-                    ..p
-                }));
+                u.set_ping(u.ping().map(|p| raw::Ping { bound, ..p }));
             });
         }
         self.errors.set_ends(st.bound, None);

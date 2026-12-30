@@ -1230,11 +1230,11 @@ impl InterfaceInner {
         let by_lo = self.came_by_lo(ip_repr);
         // Lynux: an echo reply goes to the newest ping socket with its
         // identifier, bound to none or the address it came to.
-        let reply = match ip_repr.version() {
-            IpVersion::Ipv4 => 0,
-            IpVersion::Ipv6 => 129,
+        let (reply, icmp) = match ip_repr.version() {
+            IpVersion::Ipv4 => (0, IpProtocol::Icmp),
+            IpVersion::Ipv6 => (129, IpProtocol::Icmpv6),
         };
-        let ident = (ip_payload.len() >= 8 && ip_payload[0] == reply)
+        let ident = (ip_repr.next_header() == icmp && ip_payload.len() >= 8 && ip_payload[0] == reply)
             .then(|| u16::from_be_bytes([ip_payload[4], ip_payload[5]]));
         let dst = ip_repr.dst_addr();
         let pinged = |r: &raw::Socket| {

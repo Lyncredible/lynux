@@ -38,7 +38,7 @@ int main(void) {
     close(s[2]); ping(s[0], v6, lo, 4); who("c closed", s, 2);
     int e = mk(v6, 1); printf("  bind e to another address %d\n", bnd(e, v6, v6 ? "::1" : "127.0.0.2", 2000)); int all[3] = {s[0], s[1], e};
     ping(s[0], v6, lo, 5); who("e elsewhere", all, 3);
-    if (!v6) { ping(s[0], v6, "127.0.0.2", 6); who("to e's", all, 3); }
+    if (!v6) { ping(s[0], v6, "127.0.0.2", 6); who("to e's", all, 3); ping(e, v6, "127.0.0.1", 7); who("e pinged from its address", all, 3); }
     close(e); close(s[0]); close(s[1]);
   }
   // A v6 socket bound to the same ident doesn't take v4's.
