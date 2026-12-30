@@ -218,7 +218,8 @@ Socket queue ioctls (FIONREAD, SIOCOUTQ, ...) are in task 100.
 - [x] PACKET_VNET_HDR and PACKET_VNET_HDR_SZ on V1 and V2 receive rings.
   `vnethdr` compares offsets, captured length and checksum metadata with Linux.
   A 64-byte frame publishes the offsets with zero captured bytes.
-- [ ] Check virtio headers on V3 rings against Linux.
+- [x] V3 receive blocks include virtio headers in the packet stride. The
+  `vnethdr` test checks both header sizes against Linux after block retirement.
 - [ ] PACKET_TX_RING (EINVAL for a short request, else ENOPROTOOPT); a header
   asking for GSO (EINVAL). A checksum left partial (loopback TCP and
   UDP, or a sent header's) holds the finished sum here, only the

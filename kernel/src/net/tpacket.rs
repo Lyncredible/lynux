@@ -253,14 +253,22 @@ impl Ring {
     }
 
     /// Where the frame's data and network header go (macoff, netoff).
-    fn offsets(&self, raw: bool) -> (u32, u32) {
+    fn offsets(&self, c: &Capture) -> (u32, u32) {
         let hdrlen = tp_hdrlen(self.ver);
-        if raw {
-            let net = align16(hdrlen + 16) + self.reserve;
+        if c.raw {
+            let net = align16(hdrlen + 16) + self.reserve + c.vnet.len() as u32;
             (net - 14, net)
         } else {
             let net = align16(hdrlen) + 16 + self.reserve;
             (net, net)
+        }
+    }
+
+    // Linux reserves the configured size but places the basic
+    // virtio_net_hdr immediately before tp_mac even for size 12.
+    fn write_vnet(&self, mac: u32, c: &Capture) {
+        if !c.vnet.is_empty() {
+            self.write(mac - 10, &c.vnet[..10]);
         }
     }
 
@@ -273,19 +281,13 @@ impl Ring {
         if self.r32(base) != TP_STATUS_KERNEL {
             return false;
         }
-        let (mac, net) = self.offsets(c.raw);
-        let extra = c.vnet.len() as u32;
-        let (mac, net) = (mac + extra, net + extra);
-        if extra != 0 {
-            // Linux reserves the configured size but places the basic
-            // virtio_net_hdr immediately before tp_mac even for size 12.
-            if net > u16::MAX as u32 {
-                return false;
-            }
-            // A short frame still publishes the descriptor with snaplen 0.
-            if mac <= self.frame_size {
-                self.write(base + mac - 10, &c.vnet[..10]);
-            }
+        let (mac, net) = self.offsets(c);
+        if !c.vnet.is_empty() && net > u16::MAX as u32 {
+            return false;
+        }
+        // A short frame still publishes the descriptor with snaplen 0.
+        if mac <= self.frame_size {
+            self.write_vnet(base + mac, c);
         }
         let snap = (c.data.len() as u32).min(self.frame_size.saturating_sub(mac));
         self.write(base + mac, &c.data[..snap as usize]);
@@ -388,7 +390,10 @@ impl Ring {
             }
             self.open_block(self.head);
         }
-        let (mac, net) = self.offsets(c.raw);
+        let (mac, net) = self.offsets(c);
+        if !c.vnet.is_empty() && net > u16::MAX as u32 {
+            return false;
+        }
         let max = self.block_size - self.first_off;
         let snap = (c.data.len() as u32).min(max.saturating_sub(mac));
         let total = (mac + snap).next_multiple_of(8);
@@ -404,6 +409,7 @@ impl Ring {
         }
         let base = self.blk(self.head);
         let p = base + self.blk_off;
+        self.write_vnet(p + mac, c);
         self.write(p + mac, &c.data[..snap as usize]);
         let (sec, nsec) = now_real();
         let mut status = TP_STATUS_USER;
