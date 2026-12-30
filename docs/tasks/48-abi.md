@@ -11,7 +11,9 @@ and untested cases separately from verified matches.
 - [ ] Compare return values, errno, output structures and observable side effects.
 - [ ] Cover ELF loading, signals, threads, credentials, namespaces and process lifetime.
 - [ ] Cover memory, filesystems, devices, ioctl, procfs, sysfs, sockets and netlink.
-- [x] Compare distro chsh and a first GNU coreutils workload (below).
+- [x] Compare distro chsh and the GNU coreutils workloads below.
+- [x] Check sparse copies, disk usage, metadata and full-filesystem
+  behavior with the distro GNU binaries on a size-limited tmpfs.
 - [x] Extend the comparison to account creation and removal, passwords,
   terminal prompts, and failures including a full or read-only /etc.
   See [105](105-account-tools.md).
@@ -46,6 +48,10 @@ Reference run on x86-64 QEMU/KVM (2 CPUs, 2 GiB, as Lynux) with Ubuntu 7.0.0-48-
   symlinks, mode 0640 and mtime 1700000001. Changing ownership via a
   hard link, resizing the file, its SHA-256 and the unprivileged uid
   matched. The script also compares the restored bytes.
+- `gnu-fs` checks a 2 MiB sparse file that occupies 8192 bytes, hard links,
+  ACL and group preservation, timestamps, symlinks and FIFO copies. Failed
+  operations leave the originals intact. GNU dd runs out of space at 4 MiB,
+  and truncating the partial output returns the space reported by df.
 - `proc-tools` covers process tools; see [110](110-proc-tools.md).
 - `proc-files` covers /proc file layouts; see [112](112-proc-files.md).
 - `chsh` checks root and uid 1000 changes and the exit status and
