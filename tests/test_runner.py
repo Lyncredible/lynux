@@ -47,6 +47,24 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("2 failed", output)
 
+    @patch.object(run, "slim_initrd", side_effect=AssertionError("unexpected repack"))
+    @patch.object(run, "boot_test", return_value=(True, "ok"))
+    def test_exact_image(self, boot, slim):
+        run.test("probe", "quiet", initrd="default.cpio", needs="default.cpio")
+        run.test("another-probe", "")
+        image = os.path.join(run.ROOT, "same.cpio")
+        with open(image, "wb") as f:
+            f.write(b"test")
+        code, output = self.invoke("--image", "probe", image)
+        self.assertEqual(code, 0, output)
+        boot.assert_called_once()
+        self.assertEqual(boot.call_args.args[0], "probe")
+        self.assertEqual(boot.call_args.args[-1], image)
+        self.assertEqual(run.TESTS["probe"]["initrd"], "default.cpio")
+        self.assertEqual(self.invoke("--image", "unknown", image)[0], 2)
+        self.assertEqual(self.invoke("--image", "probe", "missing.cpio")[0], 1)
+        self.assertEqual(self.invoke("--image", "probe", image, "-k", "probe")[0], 2)
+
     def test_programs(self):
         # Of the test programs, only those a test names are in its image.
         run.test("one", "init=/tests/one")

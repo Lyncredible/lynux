@@ -12,19 +12,30 @@ and untested cases separately from verified matches.
 - [ ] Cover ELF loading, signals, threads, credentials, namespaces and process lifetime.
 - [ ] Cover memory, filesystems, devices, ioctl, procfs, sysfs, sockets and netlink.
 - [x] Compare distro chsh and a first GNU coreutils workload (below).
-- [ ] Extend command-line comparisons beyond this initial set, including other
-  account tools and their failure paths.
+- [x] Extend the comparison to account creation and removal, passwords,
+  terminal prompts, and failures including a full or read-only /etc.
+  See [105](105-account-tools.md).
+- [x] Compare the same initramfs on both kernels and retain the inputs
+  and versions for a reference run.
 - [ ] Track architecture-specific ABIs and compatibility modes beyond native x86-64.
 - [ ] Resolve observed netstat packet-count and AVX core inspection CI failures.
 - [ ] Audit outstanding gaps and open pull requests before completion.
 
 ## Repeating the command-line comparison
 
-Run `make test-abi` on a KVM host. It boots each script twice using the
-same base initramfs. `tests/compare-tools.sh` requires success from both
-guests, compares the ordered `ABI` lines, and keeps both logs under
-`build/abi/`. The ordinary CI suite checks Lynux against the expected
-results. These scripts modify disposable guest filesystems.
+Run `make test-abi` on a KVM host. For each group, `tools/linux-ref.sh`
+adds the reference init and script to the group image and boots Linux.
+`tests/compare-tools.sh` boots Lynux with that exact archive via
+`tests/run.py --image TEST INITRD`. It requires both guests to pass and
+compares the ordered `ABI` lines. The two kernels use different init
+programs. Linux starts the script through refinit and Lynux starts it
+through /bin/sh as PID 1. The scripts modify disposable guest filesystems.
+
+`build/abi/` holds both logs and the extracted observations. `inputs.txt`
+records the run time, VM settings, QEMU and Linux versions, distro package
+versions when available, and SHA-256 digests of both kernels and each
+combined image. The launcher reuses the image path for the next group.
+CI checks the Lynux results against the recorded expectations.
 
 Reference run on x86-64 QEMU/KVM (2 CPUs, 2 GiB, as Lynux) with Ubuntu 7.0.0-48-generic
 (`lsm=capability,landlock`), Ubuntu 26.04.1 userspace, GNU coreutils
