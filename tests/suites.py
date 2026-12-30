@@ -8144,6 +8144,16 @@ def register(test):
         'TEST PASS exitstop',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # The console's log level, limits on /dev/kmsg, dmesg_restrict (Linux's console lines without their times). Output as Linux 7.0's.
+    for arg, mode, written, writer in [
+        ("off", "off", -22, -1),
+        ("on", "on", -22, 0),
+        ("ratelimit", "ratelimit", -22, 0),
+        ("bad", "ratelimit", 3, 0),
+        ("offXYZ", "off", -22, -1),
+    ]:
+        test(f"bootkmsg-{arg}", f"printk.devkmsg={arg} init=/tests/bootkmsg", [
+            f"mode {mode}", f"write {written}", f"open writer {writer}", "TEST PASS bootkmsg",
+        ], initrd="build/rootfs-base.cpio")
     test("printk", "init=/tests/printk", [
         'case: files',
         "  printk: 0 644 '4\t4\t1\t7'",

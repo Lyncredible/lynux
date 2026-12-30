@@ -8220,7 +8220,10 @@ fn sysctl_default(def: &str) -> String {
 }
 
 fn generic_sysctl(i: usize) -> Arc<dyn Node> {
-    let (name, mode, def) = GENERIC_SYSCTL[i];
+    let (name, mode, mut def) = GENERIC_SYSCTL[i];
+    if name == "kernel/printk_devkmsg" {
+        def = crate::kmsg::mode_name();
+    }
     Arc::new(Sysctl {
         ino: 0x0100_0000 + i as u64,
         // By the entry's default, as its writes are parsed.
