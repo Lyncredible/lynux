@@ -41,7 +41,7 @@ pub static LEVELS: [AtomicI32; 4] = [
 /// The console's level before SYSLOG_ACTION_CONSOLE_OFF, or -1.
 static SAVED: AtomicI32 = AtomicI32::new(-1);
 
-/// The boot parameters `quiet`, `debug` and `loglevel=`.
+/// Console and /dev/kmsg boot parameters.
 pub fn boot_level(cmdline: &str) {
     for a in cmdline.split(' ') {
         let level = match a {
@@ -51,6 +51,9 @@ pub fn boot_level(cmdline: &str) {
         };
         if a == "--" {
             break; // the rest is init's
+        }
+        if let Some(value) = a.strip_prefix("printk.devkmsg=") {
+            crate::kmsg::boot_mode(value);
         }
         if let Some(l) = level {
             LEVELS[0].store(l, Relaxed);

@@ -11,7 +11,7 @@ use crate::task::wait::{WaitError, wait_event};
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 pub const RDEV: u64 = 0x10b;
 const CAP_SYSLOG: u32 = 34;
@@ -19,21 +19,37 @@ const CAP_SYSLOG: u32 = 34;
 /// kernel.printk_devkmsg: what becomes of writes.
 static WRITES: AtomicU8 = AtomicU8::new(RATELIMIT);
 const RATELIMIT: u8 = 0;
-const ON: u8 = 1;
 const OFF: u8 = 2;
 /// A file's writes within PERIOD that are kept, when limited.
 const BURST: u32 = 10;
 const PERIOD: u64 = 5_000_000_000;
 
+static BOOT_LOCKED: AtomicBool = AtomicBool::new(false);
+const MODES: [&str; 3] = ["ratelimit", "on", "off"];
+
+/// Linux accepts a recognized prefix and locks the sysctl until reboot.
+pub fn boot_mode(value: &str) {
+    if let Some(mode) = MODES.iter().position(|name| value.starts_with(name)) {
+        WRITES.store(mode as u8, Relaxed);
+        BOOT_LOCKED.store(true, Relaxed);
+    }
+}
+
+pub fn mode_name() -> &'static str {
+    MODES[WRITES.load(Relaxed) as usize]
+}
+
 /// Set kernel.printk_devkmsg to `text`: it begins with one of the words, and
 /// the write was of one more byte (devkmsg_sysctl_set_loglvl).
 pub fn set_writes(text: &[u8], written: usize) -> KResult<()> {
-    let words: [(&[u8], u8); 3] = [(b"on", ON), (b"off", OFF), (b"ratelimit", RATELIMIT)];
-    let (_, w) = words
+    if BOOT_LOCKED.load(Relaxed) {
+        return Err(EINVAL);
+    }
+    let w = MODES
         .iter()
-        .find(|(n, _)| text.starts_with(n) && written == n.len() + 1)
+        .position(|n| text.starts_with(n.as_bytes()) && written == n.len() + 1)
         .ok_or(EINVAL)?;
-    WRITES.store(*w, Relaxed);
+    WRITES.store(w as u8, Relaxed);
     Ok(())
 }
 

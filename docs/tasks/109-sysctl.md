@@ -109,8 +109,10 @@ with its mode and default.
 - [x] kernel.printk (with syslog(2)'s console actions and the boot's
   quiet, debug and loglevel=), printk_devkmsg and dmesg_restrict (test
   `printk`, output as Linux 7.0's).
-- [ ] The console's lines carry no "[time] " (printk.time); printk.devkmsg=
-  at boot (it locks printk_devkmsg) isn't known; printk_delay
+- [x] `printk.devkmsg=` sets the initial /dev/kmsg policy and locks the
+  sysctl on a recognized prefix. `bootkmsg` checks all three modes, an
+  unrecognized value and a recognized prefix against Linux.
+- [ ] The console's lines carry no "[time] " (printk.time). printk_delay
   and printk_ratelimit change nothing; kernel messages are all of level 6.
 - [ ] Most other stored values (panic, sysrq and so on) change nothing.
 - [x] The default hostname is "(none)", as Linux's (it was "lynux").
