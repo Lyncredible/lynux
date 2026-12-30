@@ -60,6 +60,12 @@ static void progress(int rr) {
     CHECK(munmap((void *)ran, 4096) == 0);
 }
 
+static void set_ctl(const char *name, const char *value) {
+    int fd = open(name, O_WRONLY);
+    CHECK(fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value));
+    close(fd);
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     alarm(15);
@@ -73,9 +79,13 @@ int main(void) {
     policy(SCHED_OTHER, 0);
     progress(1);
     // Leave bandwidth for the fair child even with a second CPU idle.
-    int fd = open(DIR "sched_rt_runtime_us", O_WRONLY);
-    CHECK(fd >= 0 && write(fd, "100000", 6) == 6);
-    close(fd);
+    set_ctl(DIR "sched_rt_runtime_us", "100000");
+    progress(0);
+    // One tick spans a full period. A FIFO loop must still be throttled.
+    set_ctl(DIR "sched_rt_runtime_us", "-1");
+    set_ctl(DIR "sched_rt_period_us", "1000");
+    set_ctl(DIR "sched_rt_runtime_us", "500");
+    puts("short period");
     progress(0);
     puts("TEST PASS rtslice");
 }

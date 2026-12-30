@@ -1245,7 +1245,10 @@ fn dispatch(yielding: bool) {
         let bit = 1u64 << cpu.id;
         let (policy, priority) = *prev.sched.lock();
         let was_rt = cpu.rt_priority.load(Ordering::Relaxed) != 0;
-        let throttled = cpu.sched().rt_budget.charge(was_rt);
+        let throttled = cpu
+            .sched()
+            .rt_budget
+            .charge(was_rt, crate::arch::time::monotonic_ns());
         cpu.rt_throttled.store(throttled, Ordering::Relaxed);
         let stay = requeue
             && prev.affinity.load(Ordering::Relaxed) & bit != 0
@@ -1500,8 +1503,11 @@ pub fn tick(bsp: bool) {
     let n = c.ticks.fetch_add(1, Ordering::Relaxed) + 1;
     let running_rt = c.rt_priority.load(Ordering::Relaxed) != 0;
     let throttled = c.rt_throttled.load(Ordering::Relaxed);
-    let budget_changed =
-        (running_rt || throttled) && c.sched().rt_budget.charge(running_rt) != throttled;
+    let budget_changed = (running_rt || throttled)
+        && c.sched()
+            .rt_budget
+            .charge(running_rt, crate::arch::time::monotonic_ns())
+            != throttled;
     let expired = running_rt
         && current().sched.lock().0 & 0xff == 2
         && current().rr_ticks.fetch_add(1, Ordering::Relaxed) + 1

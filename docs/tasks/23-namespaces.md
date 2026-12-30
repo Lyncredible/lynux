@@ -32,7 +32,9 @@ as on Linux.
   `sched_rt_runtime_us`. A negative runtime disables throttling. Changing
   `sched_rr_timeslice_ms` affects dispatch and `sched_rr_get_interval`.
   `rtslice` exercises the sysctl parser, RR peer rotation and progress
-  for fair tasks on a CPU with RT work.
+  for fair tasks on a CPU with RT work. `make test-rt` checks accounting
+  across short periods with fixed tick times, including overshoot and idle
+  time. It is included in `make test`.
 - [ ] RT runtime sharing across CPUs and per-cgroup bandwidth control.
 - [ ] Weight fair tasks by nice and account for SCHED_IDLE and SCHED_BATCH
   in dispatch. The fair class still uses round-robin dispatch.

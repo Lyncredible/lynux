@@ -3308,6 +3308,8 @@ def register(test):
         '100: 3 ok read 100 interval 0.100000000',
         'RR peer ran 1',
         'fair child ran 1',
+        'short period',
+        'fair child ran 1',
         'TEST PASS rtslice',
     ], initrd="build/rootfs-base.cpio")
     test("rtdispatch", "init=/tests/rtdispatch", [
