@@ -47,6 +47,7 @@ pub fn tp_hdrlen(ver: i32) -> u32 {
 pub struct Capture<'a> {
     /// From the link header (SOCK_RAW) or the network header (SOCK_DGRAM).
     pub data: &'a [u8],
+    pub vnet: &'a [u8],
     /// Its length before the filter trimmed it.
     pub orig: u32,
     /// The link header precedes `data` in the frame (SOCK_RAW).
@@ -273,6 +274,19 @@ impl Ring {
             return false;
         }
         let (mac, net) = self.offsets(c.raw);
+        let extra = c.vnet.len() as u32;
+        let (mac, net) = (mac + extra, net + extra);
+        if extra != 0 {
+            // Linux reserves the configured size but places the basic
+            // virtio_net_hdr immediately before tp_mac even for size 12.
+            if net > u16::MAX as u32 {
+                return false;
+            }
+            // A short frame still publishes the descriptor with snaplen 0.
+            if mac <= self.frame_size {
+                self.write(base + mac - 10, &c.vnet[..10]);
+            }
+        }
         let snap = (c.data.len() as u32).min(self.frame_size.saturating_sub(mac));
         self.write(base + mac, &c.data[..snap as usize]);
         let (sec, nsec) = now_real();

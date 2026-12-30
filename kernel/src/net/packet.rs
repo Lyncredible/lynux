@@ -346,7 +346,9 @@ impl PacketSocket {
         if i.ring.is_some() {
             let src: [u8; 6] = f[6..12].try_into().unwrap();
             let sll = self.sll(ifindex, ethertype, hatype, pkttype, Some(src));
+            let hdr = vnet_rx(csum);
             let c = super::tpacket::Capture {
+                vnet: &hdr[..i.vnet_hdr_sz],
                 data: &f[off..off + keep],
                 orig: (f.len() - off) as u32,
                 raw: self.ty == SOCK_RAW,
@@ -1314,7 +1316,11 @@ impl SocketOps for PacketSocket {
                 }
                 i.reserve = x;
             }
-            (SOL_PACKET, PACKET_RX_RING) if i.vnet_hdr_sz != 0 => return Err(EINVAL),
+            (SOL_PACKET, PACKET_RX_RING)
+                if i.vnet_hdr_sz != 0 && i.version == super::tpacket::TPACKET_V3 =>
+            {
+                return Err(EINVAL);
+            }
             (SOL_PACKET, PACKET_RX_RING) => {
                 let nonzero = v.get(4..8).is_some_and(|b| b != [0; 4]);
                 if let Some(r) = &i.ring
