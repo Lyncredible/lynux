@@ -661,10 +661,7 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
         && let Some(mut info) = detached_info(f)
     {
         let (ro, attrs) = apply_attrs(&info, set, clr);
-        if ro
-            && !info.ro
-            && path::detached_id(&f.path).is_some_and(|(id, _)| path::detached_has_writers(id))
-        {
+        if ro && !info.ro && path::mount_has_writers(&r.mnt) {
             return Err(EBUSY);
         }
         r.mnt.set(ro, attrs)?;
@@ -680,7 +677,7 @@ pub fn sys_mount_setattr(dfd: i32, p: u64, flags: u32, uattr: u64, size: usize) 
     }
     let cur = path::mount_with_flags(&r.mnt).ok_or(EINVAL)?;
     let (ro, attrs) = apply_attrs(&cur, set, clr);
-    if ro && !cur.ro && path::mount_has_writers(&cur.target) {
+    if ro && !cur.ro && path::mount_has_writers(&r.mnt) {
         return Err(EBUSY);
     }
     path::set_mount_flags(&r.mnt, ro, attrs)?;

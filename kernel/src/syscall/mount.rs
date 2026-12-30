@@ -252,7 +252,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> K
             }
             path::set_sb_ro(dev, ro);
         }
-        if ro && !info.ro && path::mount_has_writers(&info.target) {
+        if ro && !info.ro && path::mount_has_writers(&t.mnt) {
             return Err(EBUSY);
         }
         // The access time flags stay unless one is given.
