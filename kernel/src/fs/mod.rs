@@ -335,10 +335,17 @@ pub trait Node: Send + Sync {
     fn seek_end(&self) -> u64 {
         self.stat().size
     }
+    /// SB_I_NOEXEC is a filesystem property, independent of MS_NOEXEC.
+    fn sb_noexec(&self) -> bool {
+        self.stat().dev == procfs::PROC_DEV
+    }
     /// Whether a mapping at byte offset `off` may be made (mmap fails
     /// otherwise).
     fn mmap_check(&self, off: u64, len: u64) -> KResult<()> {
-        let _ = (off, len);
+        let st = self.stat();
+        if st.dev == procfs::PROC_DEV {
+            return Err(procfs::mmap_error(self.as_any(), st.ino));
+        }
         Ok(())
     }
     /// The node a new mapping holds instead of this one (None: this one),

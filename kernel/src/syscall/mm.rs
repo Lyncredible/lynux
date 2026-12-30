@@ -81,9 +81,15 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
     if off & (PAGE - 1) != 0 {
         return Err(EINVAL);
     }
-    if flags & MAP_ANONYMOUS != 0
-        || super::fs::file(fd)?.mnt().get() & crate::fs::path::ATTR_NOEXEC == 0
-    {
+    let backing = if flags & MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        Some(super::fs::file(fd)?)
+    };
+    let noexec = backing
+        .as_ref()
+        .is_some_and(|f| crate::fs::perm::noexec(&*f.node, f.mnt().get()));
+    if !noexec {
         prot = implied(prot);
     }
     // ksys_mmap_pgoff: the huge page size must be one the machine has
@@ -114,10 +120,7 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
         return Err(EACCES);
     }
     let mut live = None;
-    let (file, name) = if flags & MAP_ANONYMOUS != 0 {
-        (None, String::new())
-    } else {
-        let f = super::fs::file(fd)?;
+    let (file, name) = if let Some(f) = backing {
         let k = f.node.kind();
         let ring = k == Kind::Socket && f.node.as_any().is::<crate::net::packet::PacketSocket>();
         if k != Kind::File && k != Kind::CharDev && !ring {
@@ -139,7 +142,7 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
             if ty == MAP_SHARED && f.writable() && crate::fs::attr::append_only(&*f.node) {
                 return Err(EACCES);
             }
-            if k == Kind::File && f.mnt().get() & crate::fs::path::ATTR_NOEXEC != 0 {
+            if k == Kind::File && noexec {
                 if prot & PROT_EXEC != 0 {
                     return Err(EPERM);
                 }
@@ -182,6 +185,8 @@ pub fn sys_mmap(addr: u64, len: u64, mut prot: u32, flags: u32, fd: i32, off: u6
             }
             (Some(node), f.path.clone())
         }
+    } else {
+        (None, String::new())
     };
     let flags = if file.is_none() {
         flags | MAP_ANONYMOUS

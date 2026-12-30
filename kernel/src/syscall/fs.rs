@@ -1295,8 +1295,8 @@ pub fn sys_faccessat(dirfd: i32, p: u64, mode: u32, flags: u32) -> KResult<u64> 
         if mode & MAY_EXEC != 0
             && n.kind() == Kind::File
             && match &via {
-                Via::Entry(r) => r.mnt.get() & path::ATTR_NOEXEC != 0,
-                Via::Fd(f) => f.mnt().get() & path::ATTR_NOEXEC != 0,
+                Via::Entry(r) => perm::noexec(&*n, r.mnt.get()),
+                Via::Fd(f) => perm::noexec(&*n, f.mnt().get()),
                 Via::Cwd => false,
             }
         {

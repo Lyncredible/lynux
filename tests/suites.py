@@ -33283,6 +33283,24 @@ def register(test):
         'TEST PASS mntlocks',
     ], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     # Output as Linux 7.0's.
+    test("pseudomap", "init=/tests/pseudomap", [
+        '/tmp/p/version noexec=0 read=EIO exec=EPERM shared=EIO write=EIO',
+        '/tmp/p/self/status noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/self/maps noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/self/mounts noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/net/dev noexec=0 read=EIO exec=EPERM shared=EIO write=EIO',
+        '/tmp/p/sys/kernel/hostname noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/sys/kernel/ostype noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/sys/kernel/printk noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/sys/fs/pipe-max-size noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        '/tmp/p/self/exe noexec=0 read=ok exec=ok shared=ok write=ok',
+        '/tmp/s/devices/system/cpu/online noexec=0 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        'sysfs executable mode: access=13 fd=13 exec=13',
+        '/tmp/p/version noexec=1 read=EIO exec=EPERM shared=EIO write=EIO',
+        '/tmp/p/self/exe noexec=0 read=ok exec=ok shared=ok write=ok',
+        '/tmp/s/devices/system/cpu/online noexec=1 read=ENODEV exec=EPERM shared=ENODEV write=ENODEV',
+        'TEST PASS pseudomap',
+    ], initrd="build/rootfs-base.cpio")
     test("mntflags", "init=/tests/mntflags", [
         'plain: ok',
         'plain: rw,relatime | rw,relatime | statfs 1020',
