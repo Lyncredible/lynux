@@ -36533,7 +36533,8 @@ def register(test):
         "ABI hash ccb438ef4ddb61916f9f7c1dc74de0c7aa323b69dbda3b5c02c85d25d82c27d0  renamed/file",
         "ABI uid 1000", "TEST PASS gnu-tools",
     ], initrd="build/rootfs-base.cpio")
-    test("sysctl", "init=/bin/sh -- /tests/sysctl.sh", [
+    test("sysctl", "loglevel=1 init=/bin/sh -- /tests/sysctl.sh", [
+        "ABI val kernel/printk 1 4 1 7",
         "ABI boot_id stable", "ABI uuid fresh", "ABI file-nr 3 1 1 1", "ABI user-ns 1",
         "ABI wrap 398 399 in-range", "Operation not permitted", "ABI last-pid-skip skipped",
         "ABI last-pid-zero not-init", "ABI hostname rc=0 box1 box1",

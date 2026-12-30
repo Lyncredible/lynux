@@ -4,6 +4,8 @@ Programs read and write /proc/sys directly (sysctl, systemd, tuning
 scripts). The fs, kernel and user trees now hold every entry of Linux 7.0,
 with its mode and default.
 
+- [x] Boot the sysctl comparison with the reference guest's `loglevel=1`
+  and assert all four values of `kernel/printk` in the local and CI test.
 - [x] All entries of /proc/sys/fs, kernel and user and their
   subdirectories (fs/epoll, fanotify, inotify, quota, verity; kernel/keys,
   pty, random, seccomp, firmware_config, usermodehelper), with Linux's
