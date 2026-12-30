@@ -3296,6 +3296,15 @@ def register(test):
     test("ptrace", "init=/tests/ptrace", ["TEST PASS ptrace"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("execargs", "init=/tests/execargs", ["bytes and empty argv ok", "string and vector limits ok",
          "shared stack budget ok", "TEST PASS execargs"], initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
+    test("rtdispatch", "init=/tests/rtdispatch", [
+        'lower after yield 0',
+        'equal after ticks 0',
+        'higher after wake 1',
+        'equal after yield 2',
+        'after demotion 6',
+        'dispatch order febdca',
+        'TEST PASS rtdispatch',
+    ], initrd="build/rootfs-base.cpio")
     test("schedparam", "init=/tests/schedparam", ["intervals ok", "priorities ok", "TEST PASS schedparam"],
          initrd="build/rootfs-base.cpio", needs="build/rootfs-base.cpio", timeout=60)
     test("nsids", "init=/tests/nsids", ["init ids ok", "new ids ok", "listns ok", "listns live ok", "mnt info ok", "pid translation ok", "TEST PASS nsids"],

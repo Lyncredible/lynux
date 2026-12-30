@@ -717,39 +717,37 @@ fn set_sched(
     use core::sync::atomic::Ordering::Relaxed;
     may_renice(&t.process)?;
     let privileged = crate::task::cred::capable(CAP_SYS_NICE);
-    let mut s = t.sched.lock();
-    let cur = *s;
-    let full = policy.unwrap_or(cur.0);
-    let pol = full & !SCHED_RESET_ON_FORK;
-    let ok = match pol {
-        0 | 3 | 5 => prio == 0,
-        1 | 2 => (1..=99).contains(&prio),
-        _ => return Err(EINVAL),
-    };
-    if !ok {
-        return Err(EINVAL);
-    }
-    let rt = matches!(pol, 1 | 2);
-    let raising = rt && (cur.0 & !SCHED_RESET_ON_FORK != pol || prio as u32 > cur.1);
-    // Clearing RESET_ON_FORK is also privileged, and so is leaving
-    // SCHED_IDLE (treated as nice 20; RLIMIT_NICE is 0).
-    let unreset = cur.0 & SCHED_RESET_ON_FORK != 0 && full & SCHED_RESET_ON_FORK == 0;
-    let unidle = cur.0 & !SCHED_RESET_ON_FORK == 5 && pol != 5;
-    let nice = nice.filter(|_| !rt).map(|n| n.clamp(-20, 19));
-    let lowering = nice.is_some_and(|n| n < t.nice.load(Relaxed));
-    if (raising || unreset || unidle || lowering) && !privileged {
-        return Err(EPERM);
-    }
-    *s = (full, prio as u32);
-    if let Some(n) = nice {
-        t.nice.store(n, Relaxed);
-    }
+    crate::task::update_sched(t, |cur| {
+        let full = policy.unwrap_or(cur.0);
+        let pol = full & !SCHED_RESET_ON_FORK;
+        let ok = match pol {
+            0 | 3 | 5 => prio == 0,
+            1 | 2 => (1..=99).contains(&prio),
+            _ => return Err(EINVAL),
+        };
+        if !ok {
+            return Err(EINVAL);
+        }
+        let rt = matches!(pol, 1 | 2);
+        let raising = rt && (cur.0 & !SCHED_RESET_ON_FORK != pol || prio as u32 > cur.1);
+        // Clearing RESET_ON_FORK is also privileged, and so is leaving
+        // SCHED_IDLE (treated as nice 20; RLIMIT_NICE is 0).
+        let unreset = cur.0 & SCHED_RESET_ON_FORK != 0 && full & SCHED_RESET_ON_FORK == 0;
+        let unidle = cur.0 & !SCHED_RESET_ON_FORK == 5 && pol != 5;
+        let nice = nice.filter(|_| !rt).map(|n| n.clamp(-20, 19));
+        let lowering = nice.is_some_and(|n| n < t.nice.load(Relaxed));
+        if (raising || unreset || unidle || lowering) && !privileged {
+            return Err(EPERM);
+        }
+        if let Some(n) = nice {
+            t.nice.store(n, Relaxed);
+        }
+        Ok((full, prio as u32))
+    })?;
     Ok(0)
 }
 
 const SCHED_FLAG_RESET_ON_FORK: u64 = 1;
-/// SCHED_RR's time slice (Linux RR_TIMESLICE, 100 ms).
-const RR_SLICE_NS: i64 = 100_000_000;
 
 /// EEVDF's base slice, scaled as Linux SCHED_TUNABLESCALING_LOG:
 /// 0.7 ms * (1 + ilog2(min(CPUs, 8))).
@@ -837,7 +835,7 @@ pub fn sys_sched_rr_get_interval(pid: u32, ts: u64) -> KResult<u64> {
     // As Linux: RR_TIMESLICE for SCHED_RR, none for SCHED_FIFO, and a fair
     // task's slice in whole jiffies (HZ 1000).
     let ns = match pol & !SCHED_RESET_ON_FORK {
-        2 => RR_SLICE_NS,
+        2 => i64::from(crate::task::RR_SLICE_MS) * 1_000_000,
         1 => 0,
         _ => (fair_slice_ns() / 1_000_000 * 1_000_000) as i64,
     };

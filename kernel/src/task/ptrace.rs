@@ -590,6 +590,9 @@ pub fn on_exec(tf: &mut TrapFrame) {
 pub fn exit_event(status: i32) {
     let t = current();
     t.parked.store(true, Ordering::SeqCst);
+    if t.process.dumping.load(Ordering::SeqCst) {
+        super::coredump::PARKED.wake_all();
+    }
     if traced(t) && t.ptrace.st.lock().options & O_TRACEEXIT != 0 {
         // A core dump doesn't wait for the tracer (coredump_task_exit).
         let p = &t.process;

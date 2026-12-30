@@ -1,4 +1,4 @@
-//! Tasks (threads), processes (thread groups) and the round-robin scheduler.
+//! Tasks (threads), processes (thread groups) and the scheduler.
 pub mod acct;
 pub mod coredump;
 pub mod cred;
@@ -207,8 +207,10 @@ pub struct Task {
     /// returning to user mode.
     pub oom_check: AtomicBool,
     /// Scheduling policy (with SCHED_RESET_ON_FORK) and RT priority, per
-    /// thread. The scheduler itself is round-robin; these are bookkeeping.
+    /// thread. All non-RT policies have priority zero.
     pub sched: SpinLock<(u32, u32)>,
+    /// A SCHED_RR task keeps the remainder of its slice across preemption.
+    rr_ticks: AtomicU32,
     /// access(2) in progress: (uid, gid, caps) used instead of the fs ids.
     pub access_cred: SpinLock<Option<(u32, u32, u64)>>,
     pub ptrace: ptrace::PtraceTask,
@@ -728,6 +730,28 @@ struct Sched {
     runq: VecDeque<Arc<Task>>,
 }
 
+/// The timer runs at 1000 Hz.
+pub const RR_SLICE_MS: u32 = 100;
+
+impl Sched {
+    /// Highest RT priority first, then the ordinary round-robin queue.
+    /// Preemption by a higher priority preserves a task's place among
+    /// peers. A wakeup, yield or expired RR interval goes to the back.
+    fn enqueue(&mut self, t: Arc<Task>, front: bool) -> u32 {
+        let priority = t.sched.lock().1;
+        if priority == 0 {
+            self.runq.push_back(t);
+        } else {
+            let pos = self.runq.partition_point(|other| {
+                let p = other.sched.lock().1;
+                p > priority || (p == priority && !front)
+            });
+            self.runq.insert(pos, t);
+        }
+        priority
+    }
+}
+
 /// Ids given to new tasks that aren't registered yet.
 static CHOSEN: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 
@@ -941,6 +965,7 @@ pub fn new_task(
         oom_check: AtomicBool::new(false),
         access_cred: SpinLock::new(None),
         sched: SpinLock::new((0, 0)),
+        rr_ticks: AtomicU32::new(0),
         ptrace: ptrace::PtraceTask::new(),
         times: acct::Times::default(),
         shown_times: SpinLock::new((0, 0)),
@@ -1080,8 +1105,76 @@ pub fn init_idle_ap() {
     make_idle();
 }
 
+/// Prefer an idle CPU, otherwise preempt a lower-priority task on an
+/// allowed CPU. The run queue and affinity are checked again on dispatch.
+fn kick(cpus: u64, priority: u32) {
+    if priority == 0 {
+        crate::smp::kick_idle(cpus);
+        return;
+    }
+    let mut lowest = priority;
+    let mut target = None;
+    for i in 0..crate::smp::ncpus() {
+        if cpus & (1 << i) == 0 {
+            continue;
+        }
+        let cpu = crate::smp::cpu(i);
+        if cpu.idle_now.load(Ordering::SeqCst) {
+            target = Some(cpu.id);
+            break;
+        }
+        let p = cpu.rt_priority.load(Ordering::Relaxed);
+        if p < lowest {
+            lowest = p;
+            target = Some(cpu.id);
+        }
+    }
+    if let Some(id) = target {
+        if id == crate::smp::cpu_id() {
+            set_need_resched();
+        } else {
+            crate::smp::send_resched(id);
+        }
+    }
+}
+
+/// Keep policy updates and the resulting queue order atomic. The queue
+/// lock always nests outside the thread policy lock.
+pub fn update_sched(
+    t: &Task,
+    update: impl FnOnce((u32, u32)) -> crate::errno::KResult<(u32, u32)>,
+) -> crate::errno::KResult<()> {
+    let mut s = SCHED.lock();
+    let mut policy = t.sched.lock();
+    let old = *policy;
+    *policy = update(old)?;
+    if old.0 & 0xff != policy.0 & 0xff {
+        t.rr_ticks.store(0, Ordering::Relaxed);
+    }
+    if policy.1 == old.1 {
+        return Ok(());
+    }
+    let lowered = policy.1 < old.1;
+    drop(policy);
+    if let Some(i) = s.runq.iter().position(|x| core::ptr::eq(&**x, t)) {
+        let queued = s.runq.remove(i).unwrap();
+        let priority = s.enqueue(queued, lowered);
+        drop(s);
+        kick(t.affinity.load(Ordering::Relaxed), priority);
+    } else if t.on_cpu.load(Ordering::Relaxed) {
+        let c = t.cpu.load(Ordering::Relaxed);
+        drop(s);
+        if c == crate::smp::cpu_id() {
+            set_need_resched();
+        } else {
+            crate::smp::send_resched(c);
+        }
+    }
+    Ok(())
+}
+
 pub fn wake(t: &Arc<Task>) {
-    {
+    let priority = {
         let mut s = SCHED.lock();
         match t.state() {
             State::Interruptible | State::Uninterruptible => {
@@ -1090,14 +1183,15 @@ pub fn wake(t: &Arc<Task>) {
                 // away): schedule() keeps it, or finish_switch() queues it.
                 // Queueing it here too would pile up an entry per wakeup.
                 t.queued();
-                if !t.on_cpu.load(Ordering::Acquire) {
-                    s.runq.push_back(t.clone());
+                if t.on_cpu.load(Ordering::Acquire) {
+                    return;
                 }
+                s.enqueue(t.clone(), false)
             }
             _ => return,
         }
-    }
-    crate::smp::kick_idle(t.affinity.load(Ordering::Relaxed));
+    };
+    kick(t.affinity.load(Ordering::Relaxed), priority);
 }
 
 /// Make a task running on another CPU enter the kernel soon (to notice a
@@ -1115,8 +1209,8 @@ pub fn spawn(t: Arc<Task>) {
     t.set_state(State::Runnable);
     t.queued();
     let cpus = t.affinity.load(Ordering::Relaxed);
-    SCHED.lock().runq.push_back(t);
-    crate::smp::kick_idle(cpus);
+    let priority = SCHED.lock().enqueue(t, false);
+    kick(cpus, priority);
 }
 
 /// The current task stays on the CPU after deciding not to sleep (its
@@ -1130,6 +1224,10 @@ pub fn set_running() {
 
 /// Pick the next task and switch to it. May be called with interrupts disabled.
 pub fn schedule() {
+    dispatch(false);
+}
+
+fn dispatch(yielding: bool) {
     let irq = crate::sync::irq_save();
     let cpu = crate::smp::this_cpu();
     cpu.need_resched.store(false, Ordering::Relaxed);
@@ -1144,6 +1242,14 @@ pub fn schedule() {
             prev.set_state(State::Runnable);
         }
         let bit = 1u64 << cpu.id;
+        let stay = requeue && prev.affinity.load(Ordering::Relaxed) & bit != 0;
+        let (policy, priority) = *prev.sched.lock();
+        let expired = policy & 0xff == 2 && prev.rr_ticks.load(Ordering::Relaxed) >= RR_SLICE_MS;
+        if expired {
+            prev.rr_ticks.store(0, Ordering::Relaxed);
+        }
+        let front = priority != 0 && !yielding && !expired;
+        cpu.sched().requeue_front = front;
         // Skip entries for tasks that were woken twice or died, and leave
         // ones still switching away on another CPU.
         let mut n = None;
@@ -1160,12 +1266,18 @@ pub fn schedule() {
                 i += 1;
                 continue;
             }
+            if stay && priority != 0 {
+                let candidate = t.sched.lock().1;
+                if candidate < priority || (candidate == priority && front) {
+                    break;
+                }
+            }
             n = s.runq.remove(i);
             break;
         }
         let n = match n {
             Some(t) => t,
-            None if requeue && prev.affinity.load(Ordering::Relaxed) & bit != 0 => prev.clone(),
+            None if stay => prev.clone(),
             None => cpu.sched().idle.clone().unwrap(),
         };
         n.set_state(State::Running);
@@ -1176,6 +1288,7 @@ pub fn schedule() {
             cpu.ev[crate::smp::EV_MIGRATIONS].fetch_add(1, Ordering::Relaxed);
         }
         cpu.idle_now.store(n.tid() == 0, Ordering::SeqCst);
+        cpu.rt_priority.store(n.sched.lock().1, Ordering::Relaxed);
         let requeue_any = requeue;
         let requeue = requeue && !Arc::ptr_eq(&n, &prev);
         (n, requeue, requeue_any)
@@ -1279,6 +1392,7 @@ fn finish_switch() {
         return;
     };
     let requeue = core::mem::take(&mut sc.requeue);
+    let front = requeue && sc.requeue_front;
     let mut s = SCHED.lock();
     // Off the CPU and queued (if runnable) under the lock, so a concurrent
     // wake() queues it itself or sees it queued here, never neither.
@@ -1286,9 +1400,9 @@ fn finish_switch() {
     if requeue || prev.state() == State::Runnable {
         // Preempted, or woken while switching away.
         let cpus = prev.affinity.load(Ordering::Relaxed);
-        s.runq.push_back(prev);
+        let priority = s.enqueue(prev, front);
         drop(s);
-        crate::smp::kick_idle(cpus);
+        kick(cpus, priority);
     }
 }
 
@@ -1305,7 +1419,7 @@ extern "C" fn schedule_tail() {
 }
 
 pub fn yield_now() {
-    schedule();
+    dispatch(true);
 }
 
 /// Idle loop of each CPU.
@@ -1376,7 +1490,10 @@ pub fn tick(bsp: bool) {
     }
     let c = crate::smp::this_cpu();
     let n = c.ticks.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_multiple_of(10) {
+    let expired = c.rt_priority.load(Ordering::Relaxed) != 0
+        && current().sched.lock().0 & 0xff == 2
+        && current().rr_ticks.fetch_add(1, Ordering::Relaxed) + 1 >= RR_SLICE_MS;
+    if n.is_multiple_of(10) || expired {
         c.need_resched.store(true, Ordering::Relaxed);
     }
 }

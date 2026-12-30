@@ -20,6 +20,8 @@ pub struct CpuSched {
     pub prev: Option<Arc<Task>>,
     /// `prev` was preempted while runnable: put it back on the run queue.
     pub requeue: bool,
+    /// Keep the previous task ahead of equal-priority peers.
+    pub requeue_front: bool,
 }
 
 pub const EV_MINFLT: usize = 0;
@@ -41,6 +43,8 @@ pub struct PerCpu {
     pub need_resched: AtomicBool,
     /// Running its idle task.
     pub idle_now: AtomicBool,
+    /// Dispatch priority, 0 for a fair or idle task.
+    pub rt_priority: AtomicU32,
     /// Ticks of this CPU's scheduler timer.
     pub ticks: AtomicU64,
     /// Ticks spent in user, system and idle (for /proc/stat).
@@ -92,6 +96,7 @@ impl PerCpu {
             online: AtomicBool::new(false),
             need_resched: AtomicBool::new(false),
             idle_now: AtomicBool::new(false),
+            rt_priority: AtomicU32::new(0),
             ticks: AtomicU64::new(0),
             stat: [const { AtomicU64::new(0) }; 3],
             charged_at: AtomicU64::new(0),
@@ -104,6 +109,7 @@ impl PerCpu {
                 idle: None,
                 prev: None,
                 requeue: false,
+                requeue_front: false,
             }),
             tss: UnsafeCell::new(Tss::new()),
             io_bitmap: UnsafeCell::new(None),
