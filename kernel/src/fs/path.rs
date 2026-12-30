@@ -882,8 +882,10 @@ pub fn mount_has_writers(mnt: &Arc<MntFlags>) -> bool {
     WRITERS.lock().values().any(|m| Arc::ptr_eq(m, mnt))
 }
 
-pub fn sb_has_writers(dev: u64) -> bool {
-    WRITERS.lock().values().any(|m| m.dev == dev)
+/// A read-only superblock must have neither writers nor inodes still
+/// waiting to be removed. A read-only bind needs only the first check.
+pub fn sb_busy_for_ro(dev: u64) -> bool {
+    super::tmpfs::has_unlinked(dev) || WRITERS.lock().values().any(|m| m.dev == dev)
 }
 
 /// Devices whose superblock is read-only (remount ro, fspick): every

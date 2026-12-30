@@ -88,6 +88,24 @@ pub type Show = Arc<dyn Fn() -> String + Send + Sync>;
 /// Every live node by (dev, ino), for file handles (shmem's ilookup5).
 static BY_INO: SpinLock<BTreeMap<(u64, u64), Weak<TmpNode>>> = SpinLock::new(BTreeMap::new());
 
+/// Linux s_remove_count: unlinked inodes that have not been evicted.
+/// Even an O_PATH descriptor or a mapping can keep one around.
+static REMOVED: SpinLock<BTreeMap<u64, usize>> = SpinLock::new(BTreeMap::new());
+
+pub fn has_unlinked(dev: u64) -> bool {
+    REMOVED.lock().contains_key(&dev)
+}
+
+fn forget_unlinked(dev: u64) {
+    let mut removed = REMOVED.lock();
+    if let Some(count) = removed.get_mut(&dev) {
+        *count -= 1;
+        if *count == 0 {
+            removed.remove(&dev);
+        }
+    }
+}
+
 /// Live tmpfs inodes (fs.inode-nr and friends).
 pub fn node_count() -> usize {
     BY_INO.lock().len()
@@ -110,6 +128,9 @@ fn zero(p: u64, from: usize, to: usize) {
 
 impl Drop for TmpNode {
     fn drop(&mut self) {
+        if self.meta.get_mut().nlink == 0 {
+            forget_unlinked(self.dev);
+        }
         BY_INO.lock().remove(&(self.dev, self.ino));
         if let Some(e) = LIMITS.lock().get_mut(&self.dev) {
             e.iused = e.iused.saturating_sub(1);
@@ -201,7 +222,7 @@ impl TmpNode {
     /// Its link count is 0, as Linux's shmem_file_setup.
     pub fn new_anon_file() -> Arc<TmpNode> {
         let n = TmpNode::new(1, Kind::File, 0o600, 0, Weak::new(), false);
-        n.meta.lock().nlink = 0;
+        n.drop_link(&mut n.meta.lock(), true);
         n
     }
 
@@ -404,6 +425,17 @@ impl TmpNode {
         }
     }
 
+    /// Clear all links for a directory or new O_TMPFILE, one for unlink.
+    fn drop_link(&self, m: &mut Meta, all: bool) {
+        if m.nlink == 0 {
+            return;
+        }
+        m.nlink = if all { 0 } else { m.nlink - 1 };
+        if m.nlink == 0 {
+            *REMOVED.lock().entry(self.dev).or_default() += 1;
+        }
+    }
+
     /// If this is a directory, nothing can be made in it from now on;
     /// ENOTEMPTY if there is something.
     fn remove_dir(&self) -> KResult<()> {
@@ -411,7 +443,7 @@ impl TmpNode {
             if !entries.is_empty() {
                 return Err(ENOTEMPTY);
             }
-            self.meta.lock().nlink = 0;
+            self.drop_link(&mut self.meta.lock(), true);
         }
         Ok(())
     }
@@ -522,12 +554,8 @@ impl TmpNode {
             }
             let mut m = d.meta.lock();
             m.ctime = now;
-            if !exchange {
-                m.nlink = if dst_dir {
-                    0
-                } else {
-                    m.nlink.saturating_sub(1)
-                };
+            if !exchange && !dst_dir {
+                d.drop_link(&mut m, false);
             }
         }
         self.touch_mtime();
@@ -1188,7 +1216,7 @@ impl Node for TmpNode {
         self.check_mutable()?;
         charge_inode(self.dev)?;
         let n = TmpNode::new(self.dev, Kind::File, mode, 0, Weak::new(), self.sysfs);
-        n.meta.lock().nlink = 0;
+        n.drop_link(&mut n.meta.lock(), true);
         n.linkable.store(linkable, Ordering::Relaxed);
         self.inherit_flags(&n);
         Ok(n)
@@ -1219,10 +1247,6 @@ impl Node for TmpNode {
         if t.kind() == Kind::Dir {
             return Err(EPERM);
         }
-        // An unlinked file stays so, but for an O_TMPFILE one (once).
-        if t.meta.lock().nlink == 0 && !t.linkable.swap(false, Ordering::Relaxed) {
-            return Err(ENOENT);
-        }
         {
             let mut d = self.data.lock();
             let Data::Dir { entries, order, .. } = &mut *d else {
@@ -1234,10 +1258,18 @@ impl Node for TmpNode {
             if self.meta.lock().nlink == 0 {
                 return Err(ENOENT); // removed
             }
+            let mut m = t.meta.lock();
+            if m.nlink == 0 {
+                // Only an O_TMPFILE inode can acquire its first link.
+                if !t.linkable.swap(false, Ordering::Relaxed) {
+                    return Err(ENOENT);
+                }
+                forget_unlinked(t.dev);
+            }
+            m.nlink += 1;
             entries.insert(name.to_string(), t.arc());
             order.insert(name.to_string(), link_seq());
         }
-        t.meta.lock().nlink += 1;
         self.touch_mtime();
         Ok(())
     }
@@ -1269,8 +1301,7 @@ impl Node for TmpNode {
             v
         };
         if !dir {
-            let mut m = victim.meta.lock();
-            m.nlink = m.nlink.saturating_sub(1);
+            victim.drop_link(&mut victim.meta.lock(), false);
         }
         self.touch_mtime();
         Ok(())

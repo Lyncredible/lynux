@@ -427,6 +427,13 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
             }
             if cmd == FSCONFIG_CMD_RECONFIGURE {
                 let (node, dev) = s.pick.clone().ok_or(EBUSY)?;
+                // Refuse the transition before changing any filesystem options.
+                if let Some(ro) = s.ro {
+                    path::sb_admin(dev)?;
+                    if ro && !path::sb_ro(dev) && path::sb_busy_for_ro(dev) {
+                        return Err(EBUSY);
+                    }
+                }
                 if s.fstype == "tmpfs"
                     && (s.opts.pages.is_some()
                         || s.opts.inodes.is_some()
@@ -455,10 +462,6 @@ pub fn sys_fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> KResul
                     crate::fs::procfs::reconfigure(dev, s.opts.proc);
                 }
                 if let Some(ro) = s.ro {
-                    path::sb_admin(dev)?;
-                    if ro && !path::sb_ro(dev) && path::sb_has_writers(dev) {
-                        return Err(EBUSY);
-                    }
                     if let Some(fs) = ext2::fs_of(&node) {
                         fs.remount(ro)?;
                     }
